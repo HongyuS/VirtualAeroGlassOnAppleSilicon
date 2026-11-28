@@ -133,6 +133,8 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_RMAP2M_HEAD (6400ULL << 20) // EL1 rw: u32 per 2 MiB chunk (512 GB / 2 MiB = 262,144 = 1 MB)
 #define OFF_RMAP2M_NODES (6401ULL << 20) // EL1 rw: 16 MB = 2M 8-byte RmapNodes
 #define RMAP2M_NODES ((16ULL << 20) / 8)
+// Striped 5-level shadow PT lock arrays (6420..6421 MB, EL1 rw, lazily paged).
+#define OFF_STRIPED_LOCKS (6420ULL << 20)
 
 typedef struct {
     uint64_t rip; // 0 empty, 1 tombstone, else guest rip (atomic release/acquire)
@@ -579,6 +581,9 @@ typedef struct {
     uint64_t prof_fill_kind[4];
     // Earliest EL1-owned Hyper-V direct-mode STIMER0..3 deadline in cntvct_el0 ticks (0 = none armed).
     uint64_t hv_stimer_deadline_cnt;
+    // Fine-grained shadow PT lock ablation switch (LC_HVDBT_GLOBAL_MON_LOCK=1 forces legacy global mon_lock). Append-only.
+    uint32_t global_mon_lock;
+    uint32_t global_mon_lock_pad;
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.
