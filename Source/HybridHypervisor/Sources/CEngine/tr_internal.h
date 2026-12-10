@@ -143,6 +143,7 @@ enum {
     OP_XSETBV,
     OP_LSL,
     OP_LAR,
+    OP_AAD, // 32-bit BCD adjust before division (D5 imm8)
 };
 
 typedef struct {
