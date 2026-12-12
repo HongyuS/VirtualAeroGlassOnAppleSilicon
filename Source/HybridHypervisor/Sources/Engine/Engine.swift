@@ -435,7 +435,7 @@ public final class Engine {
             switch off {
             case kOffMonText..<kOffMonData: attrs = apEL1RO | uxn  // monitor text: EL1 execute
             case kOffCC..<(kOffCC + kCC0Size), kOffCC2..<(kOffCC2 + kCCSize): attrs = apEL1RW | pxn  // stubs, islands and code: EL0 execute-only
-            case kOffCtx..<kOffCtxEnd: attrs = apRW | uxn | pxn
+            case kOffCtx..<kOffCtxEnd, kOffL1Cache..<(kOffL1Cache + kL1CacheTotalBytes): attrs = apRW | uxn | pxn
             case kOffHash..<kOffRStacks, kOffSharedHash..<(kOffSharedHash + kSharedHashBytes), kOffConst..<(kOffConst + (2 << 20)):
                 attrs = apRO | uxn | pxn
             default: attrs = apEL1RW | uxn | pxn

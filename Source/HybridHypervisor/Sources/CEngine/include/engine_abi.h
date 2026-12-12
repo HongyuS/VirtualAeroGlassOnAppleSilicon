@@ -135,6 +135,11 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define RMAP2M_NODES ((16ULL << 20) / 8)
 // Striped 5-level shadow PT lock arrays (6420..6421 MB, EL1 rw, lazily paged).
 #define OFF_STRIPED_LOCKS (6420ULL << 20)
+// Per-vCPU L1 indirect/ret lookup cache (6424..6428 MB, EL0/EL1 rw, 2 MiB aligned, lazily paged).
+#define OFF_L1_CACHE (6424ULL << 20)
+#define L1_CACHE_ENTRIES 4096ULL
+#define L1_CACHE_BYTES (L1_CACHE_ENTRIES * 16ULL)
+#define L1_CACHE_TOTAL_BYTES (MAX_VCPUS * L1_CACHE_BYTES)
 
 typedef struct {
     uint64_t rip; // 0 empty, 1 tombstone, else guest rip (atomic release/acquire)
@@ -158,6 +163,10 @@ typedef struct {
 #define STUB_OFF_REP_PAGE_STOS 0x380ULL
 #define STUB_OFF_REP_PAGE_STOS_HEAD 0x3C0ULL
 #define STUB_OFF_REP_PAGE_END 0x400ULL
+// Per-vCPU L1 lookup stubs (placed after _stub_lookup_shared 0x400..~0x5B0, before X87 stubs at 0x1000).
+#define STUB_OFF_LOOKUP_L1      0x700ULL
+#define STUB_OFF_LOOKUP_L1_FAST 0x800ULL
+#define STUB_OFF_RET_MISS_L1    0x840ULL
 // Hybrid EL0 x87/MXCSR fast-path stubs (vectors.s). Placed after _stub_lookup_shared (0x400..~0x600).
 #define STUB_OFF_X87_START      0x1000ULL
 #define STUB_OFF_X87_LOAD_M32   0x1000ULL
@@ -392,8 +401,8 @@ typedef struct {
     uint32_t x87_fast;   // +312
     uint32_t x87_mode;   // +316: X87_MODE_ACCURATE/BALANCED/FAST
     uint32_t seg_fast_mask;    // +320: bit sr (0,3,4,5) valid for EL0 live-GDT unchanged-selector reload (CPL 0)
-    uint32_t seg_fast_pad;     // +324
-    uint64_t rsvd_el0_1;       // +328
+    uint32_t mon_fp_mode;      // +324: MON_FP_* mode bits read by SAVE_ALL / _mon_enter_guest
+    uint64_t l1_cache_va;      // +328: PRIV_VA + OFF_L1_CACHE + cpu_index * L1_CACHE_BYTES
 
     // Host request block.
     uint64_t req_a[6]; // +344
@@ -589,9 +598,18 @@ typedef struct {
     uint32_t global_mon_lock_pad;
     // Architectural debug registers DR0..DR7. Append-only to preserve all earlier assembly/emitter offsets.
     uint64_t dr[8];
+    // Set by host/translator on init when resident 32-bit x87 mode is disabled (VAG_X87_RES=0 / LC_HVDBT_NO_X87_RES=1).
+    uint32_t x87_res_disabled, x87_res_pad;
 } EngineCtx;
+
+#define MON_FP_RES_X87_BIT    1
+#define MON_FP_RELOAD_X87_BIT 3
+#define MON_FP_RES_X87        (1u << MON_FP_RES_X87_BIT)
+#define MON_FP_RELOAD_X87     (1u << MON_FP_RELOAD_X87_BIT)
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.
+#define CTX_MON_FP_MODE_OFFSET 324
+#define CTX_L1_CACHE_OFFSET 328
 #define CTX_CODE_GEN_OFFSET 30680
 #define CTX_CODE_SYNCED_OFFSET 30688
 #define CTX_SHARED_SLOT_ACTIVE_OFFSET 31484
@@ -625,6 +643,8 @@ _Static_assert(__builtin_offsetof(EngineCtx, shared_pt_cache) == CTX_SHARED_PT_C
 _Static_assert(__builtin_offsetof(EngineCtx, x87_fast) == CTX_X87_FAST_OFFSET, "update CTX_X87_FAST in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, x87_mode) == CTX_X87_MODE_OFFSET, "update CTX_X87_MODE in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, seg_fast_mask) == 320, "seg_fast_mask offset changed");
+_Static_assert(__builtin_offsetof(EngineCtx, mon_fp_mode) == CTX_MON_FP_MODE_OFFSET, "update CTX_MON_FP_MODE in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, l1_cache_va) == CTX_L1_CACHE_OFFSET, "update CTX_L1_CACHE in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, req_a) == 336, "req_a offset changed");
 _Static_assert(__builtin_offsetof(EngineCtx, cr0) == CTX_CR0_OFFSET, "update CTX_CR0 in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, mm) == CTX_MM_OFFSET, "update CTX_MM in Monitor/vectors.s");

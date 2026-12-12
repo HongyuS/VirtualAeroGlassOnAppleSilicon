@@ -696,6 +696,7 @@ static u32 f_cmp(F a, F b, bool quiet_only) {
 
 // Flush any lazy IEEE-double register shadows (fp_d[0..7], marked by x87_fast[7:0]) back to 80-bit mm[]/fp_exp[].
 static void x87_flush_d(void) {
+    mon_x87_leave_resident();
     u32 mask = c->x87_fast & 0xFFu;
     if (!mask)
         return;
@@ -794,6 +795,11 @@ static bool f80_to_f64_bits(u64 m, u16 se, u64 *out) {
 
 // Recompute pre-checked EL0 fast-path bits (x87_fast[15:8]) and warm clean/double slots according to X87Mode.
 static void x87_fast_sync(void) {
+    if (c->mon_fp_mode & MON_FP_RES_X87) {
+        if (!(c->mon_fp_mode & MON_FP_RELOAD_X87))
+            mon_x87_spill(c->fp_d);
+        c->mon_fp_mode |= MON_FP_RELOAD_X87;
+    }
     u32 d_mask = c->x87_fast & 0xFFu;
     u32 tags = c->fp_tags;
     if (c->x87_mode == X87_MODE_BALANCED) {
@@ -1814,6 +1820,7 @@ static inline u64 get64(const u8 *p) { return (u64)get32(p) | (u64)get32(p + 4) 
 
 // xsave / xsaveopt / xrstor for x87 (bit 0), SSE (bit 1), and AVX YMM_Hi128 (bit 2).
 static void do_xsave(bool save) {
+    mon_x87_leave_resident();
     u8 *area = me->fx_area;
     u64 va = c->x[R_S0];
     bool wide = c->x[R_S2];

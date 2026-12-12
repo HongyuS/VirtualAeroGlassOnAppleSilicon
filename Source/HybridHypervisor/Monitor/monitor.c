@@ -22,6 +22,10 @@ void mon_fp_restore(void *);
 void mon_fp_save_all(void *);
 void mon_ymm_save(void *);
 void mon_ymm_restore(void *);
+void mon_x87_spill(void *);
+void mon_x87_reload(const void *);
+void mon_xmm8_15_save(void *);
+void mon_xmm8_15_restore(const void *);
 _Static_assert(YMM_PINNED == 8 && V_YMM_HI == 16, "update mon_ymm_save and mon_ymm_restore in Monitor/vectors.s");
 void mon_enter_guest(void);
 _Noreturn void mon_restart(void);
@@ -216,6 +220,10 @@ typedef struct {
     u32 pool_slab[32];
     u32 rmap_slab_cnt;
     u32 rmap_slab[128];
+    u64 wow64_xmm8_15[8][2] __attribute__((aligned(16)));
+    bool wow64_xmm_saved;
+    u32 l1_user_view;
+    u64 l1_gen;
 } MonCpu;
 _Static_assert(MAX_CONC_MIRRORS == MAX_VIEWS && POOL_SLAB_CAP == 32 && RMAP_SLAB_CAP == 128, "MonCpu slab/lock sizes");
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
@@ -258,6 +266,8 @@ static u32 mon_lock_owner __attribute__((aligned(64)));
 static u32 pool_alloc_lock_word __attribute__((aligned(64)));
 static u32 rmap_alloc_lock_word __attribute__((aligned(64)));
 static u32 rmap2m_alloc_lock_word __attribute__((aligned(64)));
+static u64 l1_view_gen[MAX_VIEWS];
+static u32 split_cas_lock __attribute__((aligned(64)));
 static inline void hostcall(u64 code);
 static void inv_batch_flush(void);
 static void flush_pending_view_forgets(void);
@@ -1657,7 +1667,45 @@ static u64 rip_here(u64 pc) {
     return rip;
 }
 
-// ---- Stops ----
+// ---- Resident 32-bit x87 & Stops ----
+// Resident 32-bit mode borrows d8..d15 and w8/w9 at EL0 across blocks while keeping
+// WoW64 q8..q15 backed up in me->wow64_xmm8_15 and c->x[8..9] untouched by SAVE_ALL.
+static void mon_x87_leave_resident(void) {
+    u32 mode = c->mon_fp_mode;
+    if (mode & MON_FP_RES_X87) {
+        if (!(mode & MON_FP_RELOAD_X87))
+            mon_x87_spill(c->fp_d);
+        c->mon_fp_mode = mode & ~(MON_FP_RES_X87 | MON_FP_RELOAD_X87);
+        if (me->wow64_xmm_saved) {
+            mon_xmm8_15_restore(me->wow64_xmm8_15);
+            me->wow64_xmm_saved = false;
+        }
+    }
+}
+
+static void mon_x87_prepare_enter(void) {
+    bool want = c->compat && (c->x87_mode >= X87_MODE_BALANCED) && !c0->x87_res_disabled;
+    if (want) {
+        if (!(c->mon_fp_mode & MON_FP_RES_X87)) {
+            if (!is_legacy32() && !me->wow64_xmm_saved) {
+                mon_xmm8_15_save(me->wow64_xmm8_15);
+                me->wow64_xmm_saved = true;
+            }
+            c->mon_fp_mode |= MON_FP_RES_X87 | MON_FP_RELOAD_X87;
+        }
+    } else {
+        mon_x87_leave_resident();
+    }
+}
+
+static inline void l1_cache_clear_mine(void) {
+    u64 *l1 = (u64 *)c->l1_cache_va;
+    if (!l1)
+        return;
+    for (u32 i = 0; i < L1_CACHE_ENTRIES; i++)
+        __atomic_store_n(&l1[i * 2 + 1], 0ULL, __ATOMIC_RELAXED);
+}
+
 // A stop this instruction can come back from, in hybrid mode. The state is precise at every rip passed to stop: nothing guest-visible changes
 // before an instruction's last access. Stops with no rip are about the engine's own limits, and stay final.
 static void irq_deliver_now(u64 rip, u32 apic_vector);
@@ -2009,6 +2057,7 @@ static void view_drop(u32 best) {
         if (__atomic_load_n(&views[i].ring_peer, __ATOMIC_RELAXED) == best + 1u)
             __atomic_store_n(&views[i].ring_peer, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&v->rs_gen, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&l1_view_gen[best], 1, __ATOMIC_RELEASE);
     if (smp && me->pending_drop_count < 8) {
         // Reserve slot as dropping (valid == 2) and run HC_VIEW_DROP after mon_unlock()
         // so host translatorLock waits never serialize other vCPUs on mon_lock.
@@ -2352,6 +2401,14 @@ static void view_activate(View *v, bool need_isb) {
     c->rs_top = view_rs_top(vi);
     c->x[R_HASH] = v->hash_va;
     c->view = vi;
+    if (v->cpl == 3) {
+        u64 lg = __atomic_load_n(&l1_view_gen[vi], __ATOMIC_ACQUIRE);
+        if (vi != me->l1_user_view || lg != me->l1_gen) {
+            l1_cache_clear_mine();
+            me->l1_user_view = vi;
+            me->l1_gen = lg;
+        }
+    }
     if (v->cpl == 3 && v->shared_slot_mask) {
         u32 sgen = v->shared_slot_gen;
         if (me->last_shared_view != vi + 1 || me->last_shared_gen != sgen) {
@@ -2411,6 +2468,12 @@ static void reset_my_return_stacks(void) {
         me->rs_gen_seen[i] = __atomic_load_n(&views[i].rs_gen, __ATOMIC_ACQUIRE);
     }
     c->x[R_RS] = c->rs_top;
+    me->l1_user_view = ~0u;
+    if (views[c->view].cpl == 3) {
+        l1_cache_clear_mine();
+        me->l1_user_view = c->view;
+        me->l1_gen = __atomic_load_n(&l1_view_gen[c->view], __ATOMIC_ACQUIRE);
+    }
     me->lstar_arm = 0;
     me->sysenter_arm = 0;
     me->pf_arm = 0;
@@ -5680,8 +5743,37 @@ static void handle_data_abort(bool lower) {
     u32 dfsc = esr & 0x3f;
     bool write = esr & (1 << 6);
     View *v = view_current();
-    if ((dfsc & 0x3c) == 0x20 || dfsc == 0x21)
+    if ((dfsc & 0x3c) == 0x20 || dfsc == 0x21) {
+        if (dfsc == 0x21 && (far & 0xfffULL) <= 0xff8ULL && (far & 7ULL) != 0) {
+            u64 gva = is_legacy32() ? (u32)far : far;
+            u32 arm_insn = *(u32 *)c->elr;
+            if (canonical(gva) && (arm_insn & 0xFFE0FC00u) == 0xC8E0FC00u) {
+                u32 rs = (arm_insn >> 16) & 31u;
+                u32 rt = arm_insn & 31u;
+                if (rs < 31u && rt < 31u && (!(c->mon_fp_mode & MON_FP_RES_X87) || (rs != 8u && rs != 9u && rt != 8u && rt != 9u))) {
+                    u32 access = 2u | (c->cpl == 3 ? 4u : 0u);
+                    Walk w = x86_walk(c->cr3, gva, access, true);
+                    if (w.ok && is_ram(w.gpa) && !is_direct(w.gpa) &&
+                        !(__atomic_load_n(&page_info[w.gpa >> 12], __ATOMIC_ACQUIRE) & (PI_PT | PI_CODE))) {
+                        u64 expect = c->x[rs], desired = c->x[rt], cur = 0;
+                        u8 *p = (u8 *)RAM(w.gpa);
+                        while (__atomic_exchange_n(&split_cas_lock, 1u, __ATOMIC_ACQUIRE))
+                            __asm__ volatile("yield");
+                        memcpy(&cur, p, 8);
+                        if (cur == expect) {
+                            memcpy(p, &desired, 8);
+                            __asm__ volatile("dmb ish" ::: "memory");
+                        }
+                        __atomic_store_n(&split_cas_lock, 0u, __ATOMIC_RELEASE);
+                        c->x[rs] = cur;
+                        c->elr += 4;
+                        return;
+                    }
+                }
+            }
+        }
         stop(STOP_UNSUPPORTED, rip_here(c->elr), 3, far, esr); // an alignment fault: split locked access
+    }
     // The return-stack guard: drop all the entries and retry the one ARM store.
     u64 rs_base = PRIV_VA + engine_off_rstacks(cpu_index());
     if (far >= rs_base && far < rs_base + MAX_VIEWS * RSTACK_SLOT) {
@@ -6800,6 +6892,8 @@ static u64 next_boundary_pc(u64 pc) {
 }
 
 static void host_resync(void) {
+    me->wow64_xmm_saved = false;
+    c->mon_fp_mode = 0;
     c->x87_fast &= ~0xFFu;
     c->seg_fast_mask = 0;
     me->xsave_gpa_page = 0;
@@ -6834,13 +6928,17 @@ static void sync_host_irq(bool can_acknowledge) {
 static void exit_check(bool after_sync_progress, bool refresh_host_irq);
 
 // Reached through mon_restart with the monitor's stack reset: a stop abandons whatever called it.
-void mon_after_stop(void) {
+static void mon_after_stop_body(void) {
     if (mon_resync) {
         mon_resync = false;
         host_resync();
     }
     deliver_depth = 0;
     exit_check(false, false);
+}
+void mon_after_stop(void) {
+    mon_after_stop_body();
+    mon_x87_prepare_enter();
 }
 
 // Called on every way out of the monitor. If an interrupt is due and the pc is at an x86 boundary, take it. Otherwise step ARM
@@ -9861,7 +9959,7 @@ static bool retry_unknown_code_fetch(void) {
     return true;
 }
 
-void mon_sync(void) {
+static void mon_sync_body(void) {
     u32 ec = (u32)(c->esr >> 26);
     u32 n = (u32)c->esr & 0xffff;
     bool prof = c->profile_el1 != 0;
@@ -10554,7 +10652,12 @@ void mon_sync(void) {
     }
 }
 
-void mon_irq(void) {
+void mon_sync(void) {
+    mon_sync_body();
+    mon_x87_prepare_enter();
+}
+
+static void mon_irq_body(void) {
     c->irq_ack_gen++;
     if (me->smc_held)
         __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
@@ -10574,11 +10677,21 @@ void mon_irq(void) {
     }
 }
 
+void mon_irq(void) {
+    mon_irq_body();
+    mon_x87_prepare_enter();
+}
+
 void mon_fiq(void) { stop(STOP_MONITOR_FAULT, 0, 0, 0, c->elr); }
 
 // Set by the host once: runs first, on the initial entry.
 void mon_init(void) {
     zap_why = KILL_RECLAIM;
+    me->wow64_xmm_saved = false;
+    c->mon_fp_mode = 0;
+    me->l1_user_view = ~0u;
+    me->l1_gen = 0;
+    c->l1_cache_va = PRIV_VA + OFF_L1_CACHE + (u64)cpu_index() * L1_CACHE_BYTES;
     c->irq_shadow_rip = ~0ULL;
     c->seg_fast_mask = 0;
     me->xsave_gpa_page = 0;
@@ -10628,6 +10741,7 @@ void mon_init(void) {
             c->x[i] = (u32)c->x[i];
     c->elr = translate_here(entry, 0, 0, false);
     exit_check(false, false);
+    mon_x87_prepare_enter();
     mon_enter_guest();
 }
 

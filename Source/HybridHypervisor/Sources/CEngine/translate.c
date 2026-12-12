@@ -8,8 +8,9 @@
 #include <sys/sysctl.h>
 #include "tr_internal.h"
 
-#define MAX_INSNS 96
+#define MAX_INSNS 384
 #define MAX_PENDING (MAX_INSNS * 2)
+#define MAX_FWD_FIX (MAX_INSNS * 2)
 #define MAP_BITS 23
 #define MAP_SIZE (1u << MAP_BITS)
 
@@ -18,6 +19,10 @@ bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_has_cssc, tr_hy
 u32 tr_x87_stubs_mask;
 u32 tr_x87_mode = X87_MODE_ACCURATE;
 bool tr_x87_turbo;
+bool tr_x87_resident;
+static bool tr_no_x87_res;
+static bool tr_no_l1_lookup;
+static bool tr_no_fwd_dag;
 bool tr_fpcr_merges_scalar;
 bool tr_profile_shift_helpers;
 bool tr_inline_shr8;
@@ -731,6 +736,52 @@ typedef struct {
 static Pending pend[MAX_PENDING];
 static int pend_count;
 
+typedef struct {
+    u32 *site;
+    int target_idx;
+    int form; // 0: 19-bit b.cond/cbz, 1: 26-bit b, 2: 14-bit tbz
+} FwdFix;
+static FwdFix fwd_fix[MAX_FWD_FIX];
+static int fwd_count;
+
+static void add_fwd(u32 *site, int target_idx, int form) {
+    if (fwd_count < MAX_FWD_FIX) {
+        fwd_fix[fwd_count].site = site;
+        fwd_fix[fwd_count].target_idx = target_idx;
+        fwd_fix[fwd_count].form = form;
+        fwd_count++;
+    }
+}
+
+static inline bool use_native_l1(int cpl) {
+    return cpl == 3 && !tr_no_l1_lookup;
+}
+
+typedef struct {
+    PcMap *dst;
+    u32 *n;
+    u32 cap;
+    u32 *start;
+    u64 base_rip;
+    bool overflow;
+} TrX87PcMapCtx;
+
+static void tr_x87_pcm_cb(void *vctx, u64 insn_rip) {
+    TrX87PcMapCtx *c = (TrX87PcMapCtx *)vctx;
+    if (*c->n >= c->cap) {
+        c->overflow = true;
+        return;
+    }
+    u16 aw = (u16)(tr_cc - c->start);
+    if (*c->n > 0 && c->dst[*c->n - 1].arm_word == aw) {
+        c->dst[*c->n - 1].rip_off = (u16)(insn_rip - c->base_rip);
+        return;
+    }
+    c->dst[*c->n].arm_word = aw;
+    c->dst[*c->n].rip_off = (u16)(insn_rip - c->base_rip);
+    (*c->n)++;
+}
+
 void emit_stop(u64 rip, const char *why) {
     compile_inputs_reject(TR_CI_UNSUPPORTED);
     (void)rip;
@@ -767,7 +818,10 @@ static void stub_lit(u64 target) {
 static void emit_indirect_tail(void) {
     // x16 holds the x86 target. Lookup returns the translation in x22, and the branch stays here so that each site has
     // its own predictor entry.
-    bl_rel((int)((i64)(STUB(tr_stub_lookup) - tr_cc_va(tr_cc)) / 4));
+    u64 stub_va = use_native_l1(tr_cpl)
+                      ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_LOOKUP_L1_FAST)
+                      : STUB(tr_stub_lookup);
+    bl_rel((int)((i64)(stub_va - tr_cc_va(tr_cc)) / 4));
     br(S2);
 }
 
@@ -783,6 +837,13 @@ static u32 *internal_target(u64 target, int upto) {
     return NULL;
 }
 
+static int forward_target_idx(u64 target, int from_idx) {
+    for (int i = from_idx + 1; i < insn_total; i++)
+        if (block_insns[i].rip == target)
+            return i;
+    return -1;
+}
+
 u32 *tr_internal_target(u64 target, int upto) { return internal_target(target, upto); }
 
 static void emit_monitor_op(const Insn *in);
@@ -791,17 +852,24 @@ static void emit_control(const Insn *in, int idx, int live_after) {
     switch (in->op) {
         case OP_JCC: {
             u32 *back = internal_target(in->target, idx);
+            int fwd = back ? -1 : forward_target_idx(in->target, idx);
             int acc = x86_to_arm_cc[in->cc];
             if (acc < 0) {
                 emit_parity(S4);
                 if (back) {
                     cbz(in->cc == 10, 0, S4, (int)(back - tr_cc));
+                } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+                    add_fwd(tr_cc, fwd, 0);
+                    cbz(in->cc == 10, 0, S4, 0);
                 } else {
                     add_pending(tr_cc, in->target, SVC_JCC, 0);
                     cbz(in->cc == 10, 0, S4, 0);
                 }
             } else if (back) {
                 b_cond(acc, (int)(back - tr_cc));
+            } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+                add_fwd(tr_cc, fwd, 0);
+                b_cond(acc, 0);
             } else {
                 add_pending(tr_cc, in->target, SVC_JCC, 0);
                 b_cond(acc, 0);
@@ -810,6 +878,7 @@ static void emit_control(const Insn *in, int idx, int live_after) {
         }
         case OP_JRCXZ: {
             u32 *back = internal_target(in->target, idx);
+            int fwd = back ? -1 : forward_target_idx(in->target, idx);
             int sub = in->sub;
             int sf = in->addr32 ? 0 : 1; // with 67h the count is ecx
             if (in->addr16) { // 32-bit code with 67h: the count is cx, and ecx's top half stays
@@ -823,8 +892,12 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                     over = tr_cc;
                     b_cond(sub == 3 ? 1 : 0, 0);
                 }
-                if (!back)
-                    add_pending(tr_cc, in->target, SVC_JCC, 0);
+                if (!back) {
+                    if (fwd >= 0 && fwd_count < MAX_FWD_FIX)
+                        add_fwd(tr_cc, fwd, 0);
+                    else
+                        add_pending(tr_cc, in->target, SVC_JCC, 0);
+                }
                 cbz(sub >= 2, 0, S0, back ? (int)(back - tr_cc) : 0);
                 if (over)
                     *over |= ((u32)(tr_cc - over) & 0x7ffff) << 5;
@@ -833,18 +906,30 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             if (sub >= 2)
                 add_imm(sf, 1, 0, 1, 1, 1);
             if (sub == 0 || sub == 1) {
-                if (!back)
-                    add_pending(tr_cc, in->target, SVC_JCC, 0);
+                if (!back) {
+                    if (fwd >= 0 && fwd_count < MAX_FWD_FIX)
+                        add_fwd(tr_cc, fwd, 0);
+                    else
+                        add_pending(tr_cc, in->target, SVC_JCC, 0);
+                }
                 cbz(0, sub == 1 ? 0 : 1, 1, back ? (int)(back - tr_cc) : 0);
             } else if (sub == 2) {
-                if (!back)
-                    add_pending(tr_cc, in->target, SVC_JCC, 0);
+                if (!back) {
+                    if (fwd >= 0 && fwd_count < MAX_FWD_FIX)
+                        add_fwd(tr_cc, fwd, 0);
+                    else
+                        add_pending(tr_cc, in->target, SVC_JCC, 0);
+                }
                 cbz(1, sf, 1, back ? (int)(back - tr_cc) : 0);
             } else {
                 u32 *over = tr_cc;
                 b_cond(sub == 3 ? 1 : 0, 0); // loope leaves when ZF is clear, loopne when it is set
-                if (!back)
-                    add_pending(tr_cc, in->target, SVC_JCC, 0);
+                if (!back) {
+                    if (fwd >= 0 && fwd_count < MAX_FWD_FIX)
+                        add_fwd(tr_cc, fwd, 0);
+                    else
+                        add_pending(tr_cc, in->target, SVC_JCC, 0);
+                }
                 cbz(1, sf, 1, back ? (int)(back - tr_cc) : 0);
                 *over |= ((u32)(tr_cc - over) & 0x7ffff) << 5;
             }
@@ -854,8 +939,12 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             if (idx + 1 < insn_total && block_insns[idx + 1].rip == in->target)
                 break; // followed same-page forward jump: falls straight into the next emitted instruction
             u32 *back = internal_target(in->target, idx);
+            int fwd = back ? -1 : forward_target_idx(in->target, idx);
             if (back) {
                 b_rel((int)(back - tr_cc));
+            } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+                add_fwd(tr_cc, fwd, 1);
+                b_rel(0);
             } else {
                 add_pending(tr_cc, in->target, SVC_DIRECT, 1);
                 b_rel(0);
@@ -887,7 +976,10 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 E(0xF8000C00u | ((u32)-8 & 0x1ff) << 12 | 4 << 5 | S1);
             adr_words(AD, 4);
             E(0xA9800000u | ((u32)-2 & 0x7f) << 15 | AD << 10 | RS << 5 | S1);
-            bl_rel((int)((i64)(STUB(tr_stub_lookup) - tr_cc_va(tr_cc)) / 4));
+            u64 stub_va = use_native_l1(tr_cpl)
+                              ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_LOOKUP_L1_FAST)
+                              : STUB(tr_stub_lookup);
+            bl_rel((int)((i64)(stub_va - tr_cc_va(tr_cc)) / 4));
             E(0xD63F0000u | S2 << 5); // blr x22
             // landing pad: the next instruction (adr above counts from the adr: push, stp, bl, blr, then here)
             break;
@@ -913,15 +1005,18 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                     add_reg(!tr_compat, 0, 0, 4, 4, S1, 0);
                 }
             }
+            u64 ret_va = use_native_l1(tr_cpl)
+                             ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_RET_MISS_L1)
+                             : STUB(tr_stub_ret_miss);
             if (cfg.no_return_prediction) { // the guest's value decides, by lookup
-                b_rel((int)((i64)(STUB(tr_stub_ret_miss) - tr_cc_va(tr_cc)) / 4));
+                b_rel((int)((i64)(ret_va - tr_cc_va(tr_cc)) / 4));
                 break;
             }
             E(0xA8C00000u | 2 << 15 | LR << 10 | RS << 5 | S1); // ldp x17, x30, [x26], #16
             logic_reg(1, 2, 0, S1, S1, S0);
             cbz(1, 1, S1, 2);
             ret_reg(LR);
-            b_rel((int)((i64)(STUB(tr_stub_ret_miss) - tr_cc_va(tr_cc)) / 4));
+            b_rel((int)((i64)(ret_va - tr_cc_va(tr_cc)) / 4));
             break;
         }
         default:
@@ -935,6 +1030,8 @@ static void fix(u32 *site, int form, u32 *to) {
     i64 d = to - site;
     if (form == 0)
         *site = (*site & ~(0x7ffffu << 5)) | ((u32)d & 0x7ffff) << 5;
+    else if (form == 2)
+        *site = (*site & ~(0x3fffu << 5)) | ((u32)d & 0x3fff) << 5;
     else
         *site = (*site & 0xFC000000u) | ((u32)d & 0x3ffffff);
 }
@@ -968,8 +1065,8 @@ static bool part_full(int part) {
     u32 first_map = part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
     u32 max_blocks = (u32)(part ? BLOCKS_MAX_1 : BLOCKS_MAX);
     u32 max_pcmap = (u32)(part ? PCMAP_ENTRIES_1 : PCMAP_ENTRIES);
-    return (u8 *)cc_cursor[part] - (u8 *)start > (long)(cc_limit[part] - 0x40000) || hblock_count[part] >= max_blocks - 2 ||
-           pc_map_used[part] + MAX_INSNS >= first_map + max_pcmap;
+    return (u8 *)cc_cursor[part] - (u8 *)start > (long)(cc_limit[part] - 0x80000) || hblock_count[part] >= max_blocks - 2 ||
+           pc_map_used[part] + MAX_INSNS * 4 >= first_map + max_pcmap;
 }
 
 bool tr_needs_flush(void) { return part_full(0) || part_full(1); }
@@ -1346,7 +1443,7 @@ static int stack_run_len(const Insn *list, int n) {
         return 0;
     if (run_pop(&list[0])) {
         int k = 1;
-        while (k < n && k < RUN_MAX && run_pop(&list[k]))
+        while (k < n && k < RUN_MAX && list[k].rip == list[k - 1].next && run_pop(&list[k]))
             k++;
         return k >= 2 ? k : 0;
     }
@@ -1355,6 +1452,8 @@ static int stack_run_len(const Insn *list, int n) {
     u32 written = 0; // registers a copy of rsp has set: a later push of one reads the new value, so the run stops before it
     int k = 0, pushes = 0, last_push = 0;
     for (; k < n && k < RUN_MAX; k++) {
+        if (k > 0 && list[k].rip != list[k - 1].next)
+            break;
         if (run_push(&list[k])) {
             if (written >> list[k].rm & 1)
                 break;
@@ -1432,6 +1531,192 @@ static u32 *emit_stack_run(const Insn *list, int len) {
     b_rel(0);
     *other_page |= ((u32)(tr_cc - other_page) & 0x7ffff) << 5;
     return done;
+}
+
+static bool is_monitor_or_stop_op(u8 op) {
+    switch (op) {
+        case OP_BAD: case OP_UD:
+        case OP_SYSCALL: case OP_SYSRET: case OP_IRET: case OP_INT: case OP_INT3:
+        case OP_HLT: case OP_CPUID: case OP_RDTSC: case OP_RDTSCP:
+        case OP_RDMSR: case OP_WRMSR: case OP_CLI: case OP_STI:
+        case OP_MOV_CR: case OP_MOV_DR: case OP_INVLPG: case OP_INVPCID:
+        case OP_WBINVD: case OP_CLTS: case OP_LGDT: case OP_LTR:
+        case OP_MOV_SEG: case OP_IN: case OP_OUT: case OP_SWAPGS:
+        case OP_SYSENTER: case OP_SYSEXIT: case OP_FAR:
+        case OP_FXSAVE: case OP_FXRSTOR: case OP_XSAVE: case OP_XRSTOR:
+        case OP_XSETBV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool is_uncond_term_op(u8 op) {
+    return op == OP_JMP || op == OP_JMPI || op == OP_RET || op == OP_BAD || op == OP_UD || op == OP_IRET;
+}
+
+static int idx_of_rip(const Insn *list, int count, u64 target) {
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (list[mid].rip < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < count && list[lo].rip == target) ? lo : -1;
+}
+
+static int linear_find_rip(const Insn *list, int count, u64 target) {
+    for (int i = 0; i < count; i++)
+        if (list[i].rip == target)
+            return i;
+    return -1;
+}
+
+static bool overlaps_any(const Insn *list, int count, u64 start_rip, u64 end_rip) {
+    for (int i = 0; i < count; i++)
+        if (!(end_rip <= list[i].rip || start_rip >= list[i].next))
+            return true;
+    return false;
+}
+
+static int est_insn_words(const Insn *in) {
+    if (in->op == OP_VEX || in->op == OP_BMI) return 24;
+    if (in->op == OP_SSE || in->op == OP_X87 || in->op == OP_STRING) return 16;
+    return 4;
+}
+
+// 32-bit Forward-DAG expansion: pulls short forward JCC/JMP arms on the same page into
+// this superblock so diamond branches stay internal AArch64 branches with zero SVC_JCC exits.
+#define MAX_DAG_BLOCKS 12
+static void expand_forward_dag(Insn *list, int *count_p, int key, u64 entry_rip, u64 page) {
+    if (!tr_compat || tr_no_fwd_dag)
+        return;
+    int count = *count_p;
+    bool has_outer_backedge = false;
+    for (int i = 0; i < count; i++) {
+        u8 op = list[i].op;
+        if ((op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) && list[i].target == entry_rip) {
+            has_outer_backedge = true;
+            break;
+        }
+    }
+    int max_dag_blocks = tr_cpl == 0 ? 4 : MAX_DAG_BLOCKS;
+    int max_dag_insns = tr_cpl == 0 ? 96 : 256;
+    u64 max_dag_span = tr_cpl == 0 ? 384 : 1024;
+    int max_est_words = tr_cpl == 0 ? 1200 : 2600;
+    if (count <= 0 || count >= max_dag_insns)
+        return;
+    int est_words = 0;
+    u64 max_end = entry_rip;
+    for (int i = 0; i < count; i++) {
+        if (is_monitor_or_stop_op(list[i].op) || list[i].op == OP_POPF)
+            return;
+        est_words += est_insn_words(&list[i]);
+        if (list[i].next > max_end)
+            max_end = list[i].next;
+    }
+    if (est_words >= max_est_words)
+        return;
+
+    u64 loop_end = has_outer_backedge ? list[count - 1].next : ~0ULL;
+    u64 q[MAX_DAG_BLOCKS * 2];
+    int qh = 0, qt = 0;
+    for (int i = 0; i < count; i++) {
+        u8 op = list[i].op;
+        if (op != OP_JCC && op != OP_JRCXZ && op != OP_JMP)
+            continue;
+        u64 t = list[i].target;
+        if (t <= list[i].rip || t < entry_rip || t >= entry_rip + max_dag_span || t >= loop_end)
+            continue;
+        if ((t & ~0xfffULL) != page || (t & 0xfffULL) > 4096 - 16)
+            continue;
+        if (t < max_end && linear_find_rip(list, count, t) >= 0)
+            continue;
+        bool dup = false;
+        for (int k = 0; k < qt; k++)
+            if (q[k] == t) { dup = true; break; }
+        if (!dup && qt < MAX_DAG_BLOCKS * 2)
+            q[qt++] = t;
+    }
+
+    int blocks_added = 0;
+    Insn tmp[MAX_INSNS];
+    while (qh < qt && blocks_added < max_dag_blocks && count < max_dag_insns && est_words < max_est_words) {
+        u64 t = q[qh++];
+        if (t < max_end && linear_find_rip(list, count, t) >= 0)
+            continue;
+        u32 hit = map_find(key, t);
+        if (hit && !hblocks[hit - 1].dead)
+            continue;
+        int tc = 0, test_w = 0;
+        u64 spc = t;
+        bool ok = true;
+        while (count + tc < max_dag_insns && est_words + test_w < max_est_words) {
+            if (spc < max_end && linear_find_rip(list, count, spc) >= 0)
+                break;
+            if ((spc & ~0xfffULL) != page || (spc & 0xfffULL) > 4096 - 15) {
+                ok = false;
+                break;
+            }
+            x86_decode(spc, &tmp[tc]);
+            Insn *in = &tmp[tc];
+            if (in->next > page + 4096 || in->next <= in->rip ||
+                is_monitor_or_stop_op(in->op) || in->op == OP_POPF) {
+                ok = false;
+                break;
+            }
+            if (in->rip < max_end && overlaps_any(list, count, in->rip, in->next)) {
+                ok = false;
+                break;
+            }
+            test_w += est_insn_words(in);
+            spc = in->next;
+            tc++;
+            if (insn_is_terminator(in))
+                break;
+        }
+        if (!ok || tc == 0)
+            continue;
+        memcpy(&list[count], tmp, (size_t)tc * sizeof(Insn));
+        int base = count;
+        count += tc;
+        est_words += test_w;
+        blocks_added++;
+        if (tmp[tc - 1].next > max_end)
+            max_end = tmp[tc - 1].next;
+        for (int i = base; i < count; i++) {
+            u8 op = list[i].op;
+            if (op != OP_JCC && op != OP_JRCXZ && op != OP_JMP)
+                continue;
+            u64 cand = list[i].target;
+            if (cand <= list[i].rip || cand < entry_rip || cand >= entry_rip + max_dag_span || cand >= loop_end)
+                continue;
+            if ((cand & ~0xfffULL) != page || (cand & 0xfffULL) > 4096 - 16)
+                continue;
+            if (cand < max_end && linear_find_rip(list, count, cand) >= 0)
+                continue;
+            bool dup = false;
+            for (int k = 0; k < qt; k++)
+                if (q[k] == cand) { dup = true; break; }
+            if (!dup && qt < MAX_DAG_BLOCKS * 2)
+                q[qt++] = cand;
+        }
+    }
+
+    if (blocks_added > 0) {
+        for (int i = 1; i < count; i++) {
+            Insn cur = list[i];
+            int j = i - 1;
+            while (j >= 0 && list[j].rip > cur.rip) {
+                list[j + 1] = list[j];
+                j--;
+            }
+            list[j + 1] = cur;
+        }
+        *count_p = count;
+    }
 }
 
 static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool single) {
@@ -1528,65 +1813,118 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         tr_cc = cc_cursor[1];
     }
 
+    if (!single && tr_compat && count > 0 && count < MAX_INSNS && res.frames[1] == ~0ULL)
+        expand_forward_dag(list, &count, key, rip, page);
+
     Insn *last = &list[count - 1];
-    bool fallthrough_end = !(last->op == OP_JMP || last->op == OP_JMPI || last->op == OP_RET || last->op == OP_BAD ||
-                             last->op == OP_UD || last->op == OP_IRET);
-    int live;
-    if (last->op == OP_JMP)
-        live = flags_needed_at(last->target, page, 2, list, count);
-    else if (!fallthrough_end)
-        live = F_ARITH;
-    else
-        live = flags_needed_at(last->next, page, 2, list, count);
-    static u8 live_after[MAX_INSNS];
-    for (int i = count - 1; i >= 0; i--) {
-        Insn *in = &list[i];
-        if (in->op == OP_JCC || in->op == OP_JRCXZ)
-            live |= flags_needed_at(in->target, page, 2, list, count);
-        else if (in->op == OP_CALL || in->op == OP_CALLI)
-            live = (in->op == OP_CALL && (in->target & ~0xfffULL) == page)
-                ? flags_needed_at(in->target, page, 1, list, count)
-                : F_ARITH;
-        else if (in->op == OP_JMP) {
-            if (!(i < count - 1 && list[i + 1].rip == in->target) && i != count - 1)
-                live = F_ARITH;
-        } else if (in->op == OP_JMPI || in->op == OP_RET)
-            live = i == count - 1 ? live : F_ARITH;
-        live_after[i] = (u8)(cfg.all_flags_live ? F_ARITH : live);
-        live = (live & ~in->writes) | insn_reads(in);
+    bool fallthrough_end = !is_uncond_term_op(last->op);
+
+    int tgt_idx[MAX_INSNS], fall_idx[MAX_INSNS];
+    u8 ext_tgt_live[MAX_INSNS], ext_fall_live[MAX_INSNS];
+    bool is_target[MAX_INSNS];
+    memset(is_target, 0, (size_t)count * sizeof(bool));
+    for (int i = 0; i < count; i++) {
+        const Insn *in = &list[i];
+        tgt_idx[i] = -1;
+        fall_idx[i] = -1;
+        ext_tgt_live[i] = 0;
+        ext_fall_live[i] = 0;
+        if (in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) {
+            int ti = idx_of_rip(list, count, in->target);
+            tgt_idx[i] = ti;
+            if (ti >= 0)
+                is_target[ti] = true;
+            else
+                ext_tgt_live[i] = (u8)flags_needed_at(in->target, page, in->op == OP_JMP ? 3 : 2, list, count);
+        } else if (in->op == OP_CALL) {
+            if (!tr_precise_flags && (in->target & ~0xfffULL) == page && ((in->target + 15) & ~0xfffULL) == page)
+                ext_tgt_live[i] = (u8)flags_needed_at(in->target, page, 2, list, count);
+            else
+                ext_tgt_live[i] = F_ARITH;
+        }
+        if (!is_uncond_term_op(in->op)) {
+            if (i + 1 < count && list[i + 1].rip == in->next) {
+                fall_idx[i] = i + 1;
+            } else {
+                int fi = idx_of_rip(list, count, in->next);
+                fall_idx[i] = fi;
+                if (fi >= 0)
+                    is_target[fi] = true;
+                else
+                    ext_fall_live[i] = (u8)flags_needed_at(in->next, page, 2, list, count);
+            }
+        }
+        if (i > 0 && (is_uncond_term_op(list[i - 1].op) || list[i - 1].next != in->rip))
+            is_target[i] = true;
+    }
+
+    static u8 live_after[MAX_INSNS], live_before[MAX_INSNS];
+    if (cfg.all_flags_live) {
+        memset(live_after, F_ARITH, (size_t)count);
+        memset(live_before, F_ARITH, (size_t)count);
+    } else {
+        memset(live_after, 0, (size_t)count);
+        memset(live_before, 0, (size_t)count);
+        bool changed = true;
+        for (int pass = 0; pass < 8 && changed; pass++) {
+            changed = false;
+            for (int i = count - 1; i >= 0; i--) {
+                const Insn *in = &list[i];
+                u8 out_f;
+                if (in->op == OP_JMP) {
+                    out_f = tgt_idx[i] >= 0 ? live_before[tgt_idx[i]] : ext_tgt_live[i];
+                } else if (is_uncond_term_op(in->op) || in->op == OP_CALLI) {
+                    out_f = F_ARITH;
+                } else if (in->op == OP_CALL) {
+                    out_f = ext_tgt_live[i];
+                } else if (in->op == OP_JCC || in->op == OP_JRCXZ) {
+                    u8 f = fall_idx[i] >= 0 ? live_before[fall_idx[i]] : ext_fall_live[i];
+                    u8 t = tgt_idx[i] >= 0 ? live_before[tgt_idx[i]] : ext_tgt_live[i];
+                    out_f = f | t;
+                } else {
+                    out_f = fall_idx[i] >= 0 ? live_before[fall_idx[i]] : ext_fall_live[i];
+                }
+                u8 lb = (u8)((out_f & ~in->writes) | insn_reads(in));
+                if (out_f != live_after[i] || lb != live_before[i]) {
+                    live_after[i] = out_f;
+                    live_before[i] = lb;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            memset(live_after, F_ARITH, (size_t)count);
+            memset(live_before, F_ARITH, (size_t)count);
+        }
     }
 
     block_insns = list;
     insn_total = count;
     pend_count = 0;
+    fwd_count = 0;
     u32 *start = tr_cc;
     if (ctx_ptr->vcpu_count > 1) // a kill patches the entry word under peers running it: nop to svc is a change the architecture allows, an arbitrary word isn't
         E(0xD503201Fu);
     u32 map0 = pc_map_used[cur_part];
+    u32 first_map_part = cur_part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
+    u32 max_pcmap_part = (u32)(cur_part ? PCMAP_ENTRIES_1 : PCMAP_ENTRIES);
     u32 *last_arm = NULL;
     int last_op = -1;
     tr_alignment_forget();
     tr_track_forget();
+    tr_ad_page = ~0ULL;
     u32 *run_done = NULL;
     int run_end = -1;
     for (int i = 0; i < count; i++) {
         const Insn *in = &list[i];
-        if (i == run_end) {
-            *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
-            run_done = NULL;
-        }
         insn_arm[i] = tr_cc;
         // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
-        bool joined = !tr_alignment_keeps(in);
-        bool cfg_join = false;
-        for (int j = 0; j < count; j++) {
-            bool hit = (list[j].op == OP_JCC || list[j].op == OP_JMP || list[j].op == OP_JRCXZ) && list[j].target == in->rip;
-            cfg_join |= hit;
-            if (j >= i)
-                joined |= (list[j].target == in->rip);
-        }
-        if (joined)
+        bool joined = is_target[i] || !tr_alignment_keeps(in);
+        bool cfg_join = is_target[i];
+        if (joined) {
             tr_alignment_forget();
+            tr_ad_page = ~0ULL;
+        }
         if (cfg_join)
             tr_track_forget();
         if (last_arm)
@@ -1600,31 +1938,62 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         stats.insns++;
         if (!run_done && !single) {
             int len = stack_run_len(in, count - i);
-            bool entered = false; // a branch in the block to a later member would arrive with rsp not yet moved
-            for (int j = 0; j < count && len; j++)
-                for (int k = 1; k < len; k++)
-                    entered |= list[j].target == list[i + k].rip;
-            if (len && !entered) {
+            for (int k = 1; k < len; k++) {
+                if (is_target[i + k]) {
+                    len = 0;
+                    break;
+                }
+            }
+            if (len) {
                 run_done = emit_stack_run(in, len);
                 run_end = i + len;
             }
         }
-        if (tr_x87_turbo && !single && in->op == OP_X87) {
-            int n = emit_x87_fldcw_fist_bracket(list, i, count);
-            if (n == 0)
-                n = emit_x87_turbo_region(list, live_after, i, count);
+        int span_end = i + 1;
+        while (span_end < count && !is_target[span_end] && list[span_end].rip == list[span_end - 1].next)
+            span_end++;
+        if (tr_x87_resident && !single && in->op == OP_X87 && !cfg.all_flags_live && !tr_precise_flags) {
+            TrX87PcMapCtx pcm_ctx = {
+                .dst = pc_map,
+                .n = &pc_map_used[cur_part],
+                .cap = first_map_part + max_pcmap_part,
+                .start = start,
+                .base_rip = rip,
+                .overflow = false,
+            };
+            int n = emit_x87_try_fold(list, i, span_end, is_target, live_after,
+                                      &tr_zext8_mask, &tr_zext16_mask, tr_x87_pcm_cb, &pcm_ctx);
             if (n > 0) {
+                tr_track_forget();
+                tr_ad_page = ~0ULL;
                 for (int k = i + 1; k < i + n; k++) {
                     insn_arm[k] = NULL;
                     stats.op_insns[list[k].op & 127]++;
                     stats.insns++;
                 }
                 i += n - 1;
-                continue;
+                goto check_non_adj;
             }
         }
-        if (!single && in->op == OP_SSE) {
-            int n = emit_aes_chain(list, i, count);
+        if (!tr_x87_resident && tr_x87_turbo && !single && in->op == OP_X87) {
+            int n = (i + 2 < span_end)
+                        ? emit_x87_fldcw_fist_bracket(list, i, span_end)
+                        : 0;
+            if (n == 0)
+                n = emit_x87_turbo_region(list, live_after, i, span_end);
+            if (n > 0) {
+                tr_track_forget();
+                for (int k = i + 1; k < i + n; k++) {
+                    insn_arm[k] = NULL;
+                    stats.op_insns[list[k].op & 127]++;
+                    stats.insns++;
+                }
+                i += n - 1;
+                goto check_non_adj;
+            }
+        }
+        if (!single && in->op == OP_SSE && span_end > i + 1) {
+            int n = emit_aes_chain(list, i, span_end);
             if (n > 0) {
                 tr_alignment_forget();
                 for (int k = i + 1; k < i + n; k++) {
@@ -1634,71 +2003,75 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 }
                 tr_track_forget();
                 i += n - 1;
-                continue;
+                goto check_non_adj;
             }
         }
-        if (!single && !run_done && in->op == OP_MOV && i + 1 < count) {
+        if (!single && !run_done && in->op == OP_MOV && i + 1 < count && !is_target[i + 1] && in->next == list[i + 1].rip) {
             const Insn *next = &list[i + 1];
-            bool targeted = false;
-            for (int b = 0; b < count; b++) {
-                if ((list[b].op == OP_JCC || list[b].op == OP_JMP || list[b].op == OP_JRCXZ) &&
-                    list[b].target == next->rip) {
-                    targeted = true;
-                    break;
-                }
-            }
-            if (!targeted && tr_try_emit_mov_alu_fusion(in, next, live_after[i + 1])) {
+            if (tr_try_emit_mov_alu_fusion(in, next, live_after[i + 1])) {
                 insn_arm[i + 1] = NULL;
                 stats.op_insns[next->op & 127]++;
                 stats.insns++;
                 tr_track_update(in);
                 tr_track_update(next);
                 i++;
-                continue;
+                goto check_non_adj;
             }
         }
-        if (!single && in->op == OP_ALU && i + 1 < count) {
+        if (!single && in->op == OP_ALU && i + 1 < count && !is_target[i + 1] && in->next == list[i + 1].rip) {
             const Insn *next = &list[i + 1];
             if (next->op == OP_JCC && (next->cc == 4 || next->cc == 5) && live_after[i + 1] == 0 &&
                 !in->memop && in->rm_reg && (in->sz == 4 || in->sz == 8) && !in->high_rm) {
-                bool targeted = false;
-                for (int b = 0; b < count; b++) {
-                    if ((list[b].op == OP_JCC || list[b].op == OP_JMP || list[b].op == OP_JRCXZ) &&
-                        list[b].target == next->rip) {
-                        targeted = true;
-                        break;
+                int nz = (next->cc == 5) ? 1 : 0;
+                int sf = (in->sz == 8) ? 1 : 0;
+                bool fused = false;
+                if ((in->sub == ALU_TEST && !in->has_imm && in->reg == in->rm && !in->high_reg) ||
+                    (in->sub == ALU_CMP && in->has_imm && in->imm == 0)) {
+                    u32 *back = internal_target(next->target, i + 1);
+                    int fwd = back ? -1 : forward_target_idx(next->target, i + 1);
+                    if (back) {
+                        cbz(nz, sf, in->rm, (int)(back - tr_cc));
+                    } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+                        add_fwd(tr_cc, fwd, 0);
+                        cbz(nz, sf, in->rm, 0);
+                    } else {
+                        add_pending(tr_cc, next->target, SVC_JCC, 0);
+                        cbz(nz, sf, in->rm, 0);
                     }
-                }
-                if (!targeted) {
-                    int nz = (next->cc == 5) ? 1 : 0;
-                    int sf = (in->sz == 8) ? 1 : 0;
-                    bool fused = false;
-                    if ((in->sub == ALU_TEST && !in->has_imm && in->reg == in->rm && !in->high_reg) ||
-                        (in->sub == ALU_CMP && in->has_imm && in->imm == 0)) {
+                    fused = true;
+                } else if (in->sub == ALU_TEST && in->has_imm) {
+                    u64 mask = sf ? (u64)in->imm : (u32)in->imm;
+                    if (mask && (mask & (mask - 1)) == 0) {
                         u32 *back = internal_target(next->target, i + 1);
-                        if (!back)
-                            add_pending(tr_cc, next->target, SVC_JCC, 0);
-                        cbz(nz, sf, in->rm, back ? (int)(back - tr_cc) : 0);
-                        fused = true;
-                    } else if (in->sub == ALU_TEST && in->has_imm) {
-                        u64 mask = sf ? (u64)in->imm : (u32)in->imm;
-                        if (mask && (mask & (mask - 1)) == 0) {
-                            u32 *back = internal_target(next->target, i + 1);
-                            if (back && (back - tr_cc) >= -8192 && (back - tr_cc) < 8192) {
-                                tbz(nz, in->rm, __builtin_ctzll(mask), (int)(back - tr_cc));
+                        int fwd = back ? -1 : forward_target_idx(next->target, i + 1);
+                        if (back && (back - tr_cc) >= -8192 && (back - tr_cc) < 8192) {
+                            tbz(nz, in->rm, __builtin_ctzll(mask), (int)(back - tr_cc));
+                            fused = true;
+                        } else if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
+                            bool fwd_ok = true;
+                            for (int fk = i + 2; fk < fwd; fk++) {
+                                u8 fop = list[fk].op;
+                                if (fop == OP_VEX || fop == OP_BMI || fop == OP_SSE || fop == OP_X87 || fop == OP_STRING) {
+                                    fwd_ok = false;
+                                    break;
+                                }
+                            }
+                            if (fwd_ok) {
+                                add_fwd(tr_cc, fwd, 2);
+                                tbz(nz, in->rm, __builtin_ctzll(mask), 0);
                                 fused = true;
                             }
                         }
                     }
-                    if (fused) {
-                        insn_arm[i + 1] = NULL;
-                        stats.op_insns[OP_JCC]++;
-                        stats.insns++;
-                        tr_track_update(in);
-                        tr_track_update(next);
-                        i++;
-                        continue;
-                    }
+                }
+                if (fused) {
+                    insn_arm[i + 1] = NULL;
+                    stats.op_insns[OP_JCC]++;
+                    stats.insns++;
+                    tr_track_update(in);
+                    tr_track_update(next);
+                    i++;
+                    goto check_non_adj;
                 }
             }
         }
@@ -1727,7 +2100,12 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 emit_vex(in, live_after[i]);
                 break;
             case OP_X87:
-                emit_x87(in);
+                if (tr_x87_resident) {
+                    emit_x87_res(in);
+                    tr_ad_page = ~0ULL;
+                } else {
+                    emit_x87(in);
+                }
                 break;
             case OP_SYSCALL:
             case OP_SYSRET:
@@ -1965,9 +2343,38 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 break;
         }
         tr_track_update(in);
+    check_non_adj:;
+        if (run_done && i + 1 == run_end) {
+            *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
+            run_done = NULL;
+        }
+        const Insn *end_in = &list[i];
+        if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip) {
+            u32 *back = internal_target(end_in->next, i);
+            int fwd = back ? -1 : forward_target_idx(end_in->next, i);
+            if (back) {
+                b_rel((int)(back - tr_cc));
+            } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+                add_fwd(tr_cc, fwd, 1);
+                b_rel(0);
+            } else {
+                add_pending(tr_cc, end_in->next, SVC_DIRECT, 1);
+                b_rel(0);
+            }
+        }
     }
     if (run_done)
         *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
+    for (int i = 0; i < fwd_count; i++) {
+        u32 *to = insn_arm[fwd_fix[i].target_idx];
+        if (!to) {
+            add_pending(fwd_fix[i].site, list[fwd_fix[i].target_idx].rip,
+                        fwd_fix[i].form == 1 ? SVC_DIRECT : SVC_JCC,
+                        fwd_fix[i].form == 1 ? 1 : 0);
+            continue;
+        }
+        fix(fwd_fix[i].site, fwd_fix[i].form, to);
+    }
     u32 *tail = tr_cc;
     if (last_arm)
         stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
@@ -2736,6 +3143,11 @@ void tr_init(const TrConfig *config) {
     const char *x87_turbo_env = getenv("VAG_X87_TURBO");
     if (x87_turbo_env && x87_turbo_env[0])
         tr_x87_turbo = x87_turbo_env[0] != '0';
+    tr_no_x87_res = (getenv("VAG_X87_RES") && getenv("VAG_X87_RES")[0] == '0') ||
+                    (getenv("LC_HVDBT_NO_X87_RES") && getenv("LC_HVDBT_NO_X87_RES")[0] == '1');
+    ctx_ptr->x87_res_disabled = tr_no_x87_res ? 1u : 0u;
+    tr_no_l1_lookup = getenv("VAG_L1_LOOKUP") && getenv("VAG_L1_LOOKUP")[0] == '0';
+    tr_no_fwd_dag = getenv("VAG_FWD_DAG") && getenv("VAG_FWD_DAG")[0] == '0';
     tr_no_bulk_rep = cfg.no_bulk_rep;
     tr_profile_shift_helpers = cfg.profile_shift_helpers;
     tr_inline_shr8 = cfg.inline_shr8;
@@ -2813,6 +3225,7 @@ static void shared_hash_insert(u32 key, u64 rip, u64 arm) {
 TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single) {
     tr_compat = compat; // the asking vCPU's: ctx_ptr is the first vCPU's, whatever it is running
     tr_has_avx = has_avx;
+    tr_x87_resident = compat && (tr_x87_mode >= X87_MODE_BALANCED) && !tr_no_x87_res;
     tr_fpcr_merges_scalar = ctx_ptr->fpcr_merges_scalar != 0;
     if (view > view_high)
         view_high = view;
@@ -3052,6 +3465,37 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
     }
 }
 
+static void l1_cache_invalidate_rip(u64 rip) {
+    if (!cfg.priv || !rip)
+        return;
+    // Dekker pair with _stub_lookup_l1's stp -> dmb ish -> ldr [hash_slot]:
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    u32 vc = ctx_ptr->vcpu_count ? ctx_ptr->vcpu_count : 1;
+    if (vc > MAX_VCPUS)
+        vc = MAX_VCPUS;
+    u64 slot = (rip ^ (rip >> 4)) & (L1_CACHE_ENTRIES - 1);
+    u64 idx = slot * 2;
+    for (u32 vi = 0; vi < vc; vi++) {
+        u64 *l1 = (u64 *)(cfg.priv + OFF_L1_CACHE + (u64)vi * L1_CACHE_BYTES);
+        if (__atomic_load_n(&l1[idx + 1], __ATOMIC_RELAXED) == rip)
+            __atomic_store_n(&l1[idx + 1], 0ULL, __ATOMIC_RELEASE);
+    }
+}
+
+static void l1_cache_clear_all_vcpus(void) {
+    if (!cfg.priv)
+        return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    u32 vc = ctx_ptr->vcpu_count ? ctx_ptr->vcpu_count : 1;
+    if (vc > MAX_VCPUS)
+        vc = MAX_VCPUS;
+    for (u32 vi = 0; vi < vc; vi++) {
+        u64 *l1 = (u64 *)(cfg.priv + OFF_L1_CACHE + (u64)vi * L1_CACHE_BYTES);
+        for (size_t i = 0; i < L1_CACHE_ENTRIES; i++)
+            __atomic_store_n(&l1[i * 2 + 1], 0ULL, __ATOMIC_RELEASE);
+    }
+}
+
 static void hash_remove(int view, u64 rip) {
     u64 *t = hash_table(view);
     u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
@@ -3061,6 +3505,7 @@ static void hash_remove(int view, u64 rip) {
             return;
         if (key == rip) {
             t[h * 2] = 1; // tombstone: nonzero and never a valid target of a lookup that matters
+            l1_cache_invalidate_rip(rip);
             return;
         }
     }
@@ -3078,6 +3523,7 @@ static void hash_remove_profiled(int view, u64 rip) {
             break;
         if (key == rip) {
             t[h * 2] = 1;
+            l1_cache_invalidate_rip(rip);
             removed = 1;
             break;
         }
@@ -3100,6 +3546,7 @@ static void hash_remove_entry(int view, u64 rip, u64 arm, bool sample) {
         if (key == rip) {
             if (t[h * 2 + 1] == arm) {
                 t[h * 2] = 1;
+                l1_cache_invalidate_rip(rip);
                 removed = 1;
             }
             break;
@@ -3228,6 +3675,7 @@ int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
 void tr_view_forget(int view) {
     hash_empty(view);
     hash_slots_used[view] = 0;
+    l1_cache_clear_all_vcpus();
     stats.hash_forgets++;
 }
 
@@ -3293,6 +3741,7 @@ void tr_view_drop(int view) {
     view_head[view] = 0;
     memset(hash_table(view), 0, HASH_BYTES);
     hash_slots_used[view] = 0;
+    l1_cache_clear_all_vcpus();
 }
 
 void tr_flush_all(void) {
@@ -3379,6 +3828,8 @@ void tr_flush_parked(bool everything) {
         if (hash_slots_used[v])
             memset(hash_table(v), 0, HASH_BYTES);
     memset(hash_slots_used, 0, sizeof hash_slots_used);
+    if (cfg.priv)
+        memset(cfg.priv + OFF_L1_CACHE, 0, L1_CACHE_TOTAL_BYTES);
     membership_clear_all(); // Both full and private-part flushes empty ALL view hashes before any block index is reused.
     // Return the reused span to zeros (UDF). A core may prefetch past the
     // cursor before the next translation lands there, and with old code left

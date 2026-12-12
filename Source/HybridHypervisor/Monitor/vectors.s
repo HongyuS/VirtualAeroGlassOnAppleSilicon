@@ -15,6 +15,8 @@
 .set CTX_KERN_PML4_IDX, 31624
 .set CTX_X87_FAST, 312
 .set CTX_X87_MODE, 316
+.set CTX_MON_FP_MODE, 324
+.set CTX_L1_CACHE, 328
 .set CTX_CR0, 416
 .set CTX_MM, 4704
 .set CTX_FP_EXP, 4768
@@ -25,6 +27,8 @@
 .set CTX_FP_D, 31656
 .set CTX_SHARED_PT_EPOCH, 49160
 .set CTX_SHARED_PT_CACHE, 49168
+.set MON_FP_RES_X87_BIT, 1
+.set MON_FP_RELOAD_X87_BIT, 3
 .set SVC_LOOKUP_MISS, 4
 .set SVC_REP_PAGE, 71
 .set HASH_MASK, 0x7FFF
@@ -35,7 +39,18 @@
     stp x2, x3, [x18, #16]
     stp x4, x5, [x18, #32]
     stp x6, x7, [x18, #48]
+    ldr w0, [x18, #CTX_MON_FP_MODE]
+    tbz w0, #MON_FP_RES_X87_BIT, 2f
+    // Resident 32-bit x87: sync w8={fsw,fp_tags,fp_top} and w9[7:0]=x87_fast[7:0].
+    // Do NOT overwrite c->x[8..9] so WoW64 64-bit R8/R9 stay preserved across traps.
+    str w8, [x18, #CTX_FP_TOP]
+    ldr w0, [x18, #CTX_X87_FAST]
+    bfi w0, w9, #0, #8
+    str w0, [x18, #CTX_X87_FAST]
+    b 3f
+2:
     stp x8, x9, [x18, #64]
+3:
     stp x10, x11, [x18, #80]
     stp x12, x13, [x18, #96]
     stp x14, x15, [x18, #112]
@@ -114,10 +129,20 @@ Lserror:
 // The host starts every vCPU here, and every monitor path leaves here.
     .globl _mon_enter_guest
 _mon_enter_guest:
+    ldr w0, [x18, #CTX_MON_FP_MODE]
+    tbz w0, #MON_FP_RELOAD_X87_BIT, 2f
+    bic w1, w0, #(1 << MON_FP_RELOAD_X87_BIT)
+    str w1, [x18, #CTX_MON_FP_MODE]
+    movz x1, #CTX_FP_D
+    add x1, x18, x1
+    ldp d8, d9, [x1, #0]
+    ldp d10, d11, [x1, #16]
+    ldp d12, d13, [x1, #32]
+    ldp d14, d15, [x1, #48]
+2:
     ldp x0, x1, [x18, #CTX_ELR]
     msr elr_el1, x0
     msr spsr_el1, x1
-    ldp x0, x1, [x18, #0]
     ldp x2, x3, [x18, #16]
     ldp x4, x5, [x18, #32]
     ldp x6, x7, [x18, #48]
@@ -133,6 +158,25 @@ _mon_enter_guest:
     ldp x26, x27, [x18, #208]
     ldp x28, x29, [x18, #224]
     ldr x30, [x18, #240]
+    ldr w0, [x18, #CTX_MON_FP_MODE]
+    tbz w0, #MON_FP_RES_X87_BIT, 3f
+    ldr w8, [x18, #CTX_FP_TOP]
+    ldr w1, [x18, #CTX_X87_FAST]
+    ldrh w9, [x18, #CTX_FCW]
+    lsl w9, w9, #16
+    and w1, w1, #0xff
+    orr w9, w9, w1
+    ldr w1, [x18, #CTX_CR0]
+    tst w1, #0xc
+    cset w1, eq
+    bfi w9, w1, #8, #1
+    movz w1, #0x0c3f
+    and w1, w1, w9, lsr #16
+    cmp w1, #0x3f
+    cset w1, eq
+    bfi w9, w1, #9, #1
+3:
+    ldp x0, x1, [x18, #0]
     // ERET alone does not discard instructions an H15 core fetched before
     // another vCPU's write: relinks, lookups and stale-fetch retries return here.
     isb
@@ -173,6 +217,38 @@ _mon_fp_restore:
     ldp q10, q11, [x0, #160]
     ldp q12, q13, [x0, #192]
     ldp q14, q15, [x0, #224]
+    ret
+
+    .globl _mon_x87_spill // x0: EngineCtx.fp_d (64 bytes)
+_mon_x87_spill:
+    stp d8, d9, [x0, #0]
+    stp d10, d11, [x0, #16]
+    stp d12, d13, [x0, #32]
+    stp d14, d15, [x0, #48]
+    ret
+
+    .globl _mon_x87_reload // x0: EngineCtx.fp_d (64 bytes)
+_mon_x87_reload:
+    ldp d8, d9, [x0, #0]
+    ldp d10, d11, [x0, #16]
+    ldp d12, d13, [x0, #32]
+    ldp d14, d15, [x0, #48]
+    ret
+
+    .globl _mon_xmm8_15_save // x0: 128 bytes
+_mon_xmm8_15_save:
+    stp q8, q9, [x0, #0]
+    stp q10, q11, [x0, #32]
+    stp q12, q13, [x0, #64]
+    stp q14, q15, [x0, #96]
+    ret
+
+    .globl _mon_xmm8_15_restore // x0: 128 bytes
+_mon_xmm8_15_restore:
+    ldp q8, q9, [x0, #0]
+    ldp q10, q11, [x0, #32]
+    ldp q12, q13, [x0, #64]
+    ldp q14, q15, [x0, #96]
     ret
 
 // Save all 32 live guest NEON registers q0..q31 into a 512-byte buffer in x0.
@@ -498,6 +574,79 @@ Lshared_probe:
     b 6b
 9:  svc #SVC_LOOKUP_MISS
     brk #0
+
+    .org _stub_base + 0x700
+// Pure-native CPL=3 lookup with tear-free fill into per-vCPU OFF_L1_CACHE (CTX_L1_CACHE).
+// Entry: x16 = x86 target (0 -> _stub_lookup_shared/SVC_LOOKUP_MISS). Returns translation in x22.
+// Keeps NZCV, x16, x18, x19, x24, x26, x30. Clobbers x17, x20, x23.
+    .globl _stub_lookup_l1
+_stub_lookup_l1:
+    cbz x16, 2f
+    crc32cx w17, wzr, x16
+    and w17, w17, #HASH_MASK
+1:  add x23, x19, x17, lsl #4
+    ldp x20, x22, [x23]
+    cbz x20, 2f
+    eor x20, x20, x16
+    cbnz x20, 3f
+    cbz x22, 2f
+    eor x20, x22, x22
+    ldr x20, [x23, x20]
+    eor x20, x20, x16
+    cbnz x20, 2f
+    // Code publication ISB check (keeps x23 = hash slot ptr for tear-free L1 fill).
+    eor x20, x22, x22
+    add x20, x18, x20
+    ldr x17, [x20, #CTX_CODE_GEN]
+    ldr x20, [x18, #CTX_CODE_SYNCED]
+    eor x20, x20, x17
+    cbnz x20, 4f
+5:  // Tear-free fill into per-vCPU OFF_L1_CACHE using (rip ^ (rip >> 4)) & 0xFFF.
+    ldr x20, [x18, #CTX_L1_CACHE]
+    cbz x20, 7f
+    eor x17, x16, x16, lsr #4
+    ubfiz x17, x17, #4, #12
+    add x20, x20, x17
+    stp x22, x16, [x20]
+    dmb ish
+    ldr x17, [x23]
+    eor x17, x17, x16
+    cbnz x17, 6f
+7:  ret
+6:  str xzr, [x20, #8]
+    b 2f
+4:  str x17, [x18, #CTX_CODE_SYNCED]
+    isb
+    b 5b
+3:  add w17, w17, #1
+    and w17, w17, #HASH_MASK
+    b 1b
+2:  b _stub_lookup_shared
+    brk #0
+
+    .org _stub_base + 0x800
+// Fast per-vCPU L1 probe stub for CPL=3 OP_CALLI / OP_JMPI.
+// Entry: x16 = x86 target. Returns translation in x22. Preserves NZCV, x16, x18, x19, x24, x26, x30.
+    .globl _stub_lookup_l1_fast
+_stub_lookup_l1_fast:
+    cbz x16, _stub_lookup_l1
+    ldr x20, [x18, #CTX_L1_CACHE]
+    cbz x20, _stub_lookup_l1
+    eor x17, x16, x16, lsr #4
+    ubfiz x17, x17, #4, #12
+    add x20, x20, x17
+    ldp x22, x23, [x20]
+    eor x23, x23, x16
+    cbnz x23, _stub_lookup_l1
+    ret
+
+    .org _stub_base + 0x840
+// CPL=3 return-stack miss: probe per-vCPU L1 before falling back to L2/shared hash.
+    .globl _stub_ret_miss_l1
+_stub_ret_miss_l1:
+    ldr x26, [x18, #CTX_RS_TOP]
+    bl _stub_lookup_l1_fast
+    br x22
 
 // ---- Hybrid EL0 x87 stubs ----
 // Strict invariants:

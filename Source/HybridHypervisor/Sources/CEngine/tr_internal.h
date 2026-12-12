@@ -177,6 +177,8 @@ extern bool tr_single_step;
 extern u32 tr_x87_stubs_mask;
 extern u32 tr_x87_mode;
 extern bool tr_x87_turbo;
+extern bool tr_x87_resident;
+extern u64 tr_ad_page;
 extern bool tr_fpcr_merges_scalar;
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
@@ -325,6 +327,11 @@ bool tr_alignment_keeps(const Insn *in);
 int emit_aes_chain(const Insn *list, int start_idx, int count);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 void emit_x87(const Insn *in); // OP_X87
+void emit_x87_res(const Insn *in); // OP_X87 resident 32-bit mode
+typedef void (*X87PcMapFn)(void *ctx, u64 insn_rip);
+int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
+                      const u8 *live_after, u32 *zext8, u32 *zext16,
+                      X87PcMapFn pcm_cb, void *pcm_ctx);
 u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: fxsave and fxrstor at EL0, the monitor call the caller emits next as the slow path
 int emit_x87_fldcw_fist_bracket(const Insn *list, int start_idx, int count);
 int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx, int count);

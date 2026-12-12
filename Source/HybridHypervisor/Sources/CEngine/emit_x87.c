@@ -3156,6 +3156,8 @@ stop_scan:
 // (x87_fast[7:0]), the CR4 and EFER settings it leaves to QEMU, and an MXCSR image it must refuse. S0: the image.
 // Returns the branch over the monitor call, for the caller to land.
 u32 *emit_fx_inline(bool save, bool wide) {
+    if (tr_x87_resident)
+        return NULL;
     enum { MRS_FPSR = 0xD53B4420u, MSR_FPSR = 0xD51B4420u, MSR_FPCR = 0xD51B4400u, STP = 0xA9000000u, LDP = 0xA9400000u, STR_Q = 0x3D800000u, LDR_Q = 0x3DC00000u };
     Addr state = {.base = CTX, .imm = offsetof(EngineCtx, fp_top)}; // top, tags, fsw, fcw and fop: eight bytes together
     Addr fip = {.base = CTX, .imm = offsetof(EngineCtx, fip)}, fdp = {.base = CTX, .imm = offsetof(EngineCtx, fdp)};
