@@ -26,6 +26,10 @@ bool tr_recip_tables;
 int tr_cpl;
 bool tr_compat;
 bool tr_single_step;
+u32 tr_const_gpr_mask;
+u64 tr_const_gpr[16];
+u32 tr_zext8_mask;
+u32 tr_zext16_mask;
 u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;
 
 static TrConfig cfg;
@@ -1126,6 +1130,201 @@ static void link_block(u32 idx) {
 static bool tr_timing;
 void tr_set_timing(bool on) { tr_timing = on; }
 
+static inline void tr_track_forget(void) {
+    tr_const_gpr_mask = 0;
+    tr_zext8_mask = 0;
+    tr_zext16_mask = 0;
+}
+
+static inline void tr_track_clobber(int r) {
+    u32 bit = ~(1u << r);
+    tr_const_gpr_mask &= bit;
+    tr_zext8_mask &= bit;
+    tr_zext16_mask &= bit;
+}
+
+static inline void tr_track_set_const(int r, u64 v) {
+    tr_const_gpr[r] = v;
+    tr_const_gpr_mask |= 1u << r;
+    if (v <= 0xFFu)
+        tr_zext8_mask |= 1u << r;
+    else
+        tr_zext8_mask &= ~(1u << r);
+    if (v <= 0xFFFFu)
+        tr_zext16_mask |= 1u << r;
+    else
+        tr_zext16_mask &= ~(1u << r);
+}
+
+static void tr_track_update(const Insn *in) {
+    switch (in->op) {
+        case OP_NOP:
+        case OP_JCC:
+        case OP_JMP:
+        case OP_JRCXZ:
+        case OP_RET:
+        case OP_UD:
+        case OP_BAD:
+        case OP_FENCE:
+        case OP_PREFETCH:
+        case OP_CLFLUSH:
+            return;
+        case OP_SSE:
+        case OP_VEX:
+            if (!tr_alignment_keeps(in))
+                tr_track_forget();
+            return;
+        case OP_MOV: {
+            if (!in->to_reg && !in->rm_reg)
+                return;
+            int rd = in->to_reg ? in->reg : in->rm;
+            bool hi = in->to_reg ? in->high_reg : in->high_rm;
+            if (!hi && (in->sz == 4 || in->sz == 8)) {
+                if (in->has_imm) {
+                    tr_track_set_const(rd, in->sz == 8 ? (u64)in->imm : (u32)in->imm);
+                    return;
+                }
+                if (in->rm_reg) {
+                    int rs = in->to_reg ? in->rm : in->reg;
+                    bool rs_hi = in->to_reg ? in->high_rm : in->high_reg;
+                    if (!rs_hi) {
+                        if ((tr_const_gpr_mask >> rs) & 1u) {
+                            tr_track_set_const(rd, in->sz == 8 ? tr_const_gpr[rs] : (u32)tr_const_gpr[rs]);
+                            return;
+                        }
+                        tr_const_gpr_mask &= ~(1u << rd);
+                        if ((tr_zext8_mask >> rs) & 1u) tr_zext8_mask |= 1u << rd; else tr_zext8_mask &= ~(1u << rd);
+                        if ((tr_zext16_mask >> rs) & 1u) tr_zext16_mask |= 1u << rd; else tr_zext16_mask &= ~(1u << rd);
+                        return;
+                    }
+                }
+            }
+            tr_track_clobber(rd);
+            return;
+        }
+        case OP_MOVZX: {
+            int rd = in->reg;
+            if (in->sz >= 4) {
+                if (in->srcsz == 1) {
+                    if (in->rm_reg && !in->high_rm && ((tr_const_gpr_mask >> in->rm) & 1u)) {
+                        tr_track_set_const(rd, (u8)tr_const_gpr[in->rm]);
+                    } else {
+                        tr_const_gpr_mask &= ~(1u << rd);
+                        tr_zext8_mask |= 1u << rd;
+                        tr_zext16_mask |= 1u << rd;
+                    }
+                    return;
+                }
+                if (in->srcsz == 2) {
+                    if (in->rm_reg && ((tr_const_gpr_mask >> in->rm) & 1u)) {
+                        tr_track_set_const(rd, (u16)tr_const_gpr[in->rm]);
+                    } else {
+                        tr_const_gpr_mask &= ~(1u << rd);
+                        tr_zext8_mask &= ~(1u << rd);
+                        tr_zext16_mask |= 1u << rd;
+                    }
+                    return;
+                }
+                if (in->srcsz == 4 && in->rm_reg) {
+                    if ((tr_const_gpr_mask >> in->rm) & 1u) {
+                        tr_track_set_const(rd, (u32)tr_const_gpr[in->rm]);
+                    } else {
+                        tr_const_gpr_mask &= ~(1u << rd);
+                        if ((tr_zext8_mask >> in->rm) & 1u) tr_zext8_mask |= 1u << rd; else tr_zext8_mask &= ~(1u << rd);
+                        if ((tr_zext16_mask >> in->rm) & 1u) tr_zext16_mask |= 1u << rd; else tr_zext16_mask &= ~(1u << rd);
+                    }
+                    return;
+                }
+            }
+            tr_track_clobber(rd);
+            return;
+        }
+        case OP_ALU: {
+            if (in->sub == ALU_CMP || in->sub == ALU_TEST || (!in->to_reg && !in->rm_reg))
+                return;
+            int rd = in->to_reg ? in->reg : in->rm;
+            bool hi = in->to_reg ? in->high_reg : in->high_rm;
+            if (!hi && (in->sz == 4 || in->sz == 8)) {
+                if ((in->sub == ALU_XOR || in->sub == ALU_SUB) && !in->has_imm &&
+                    in->rm_reg && in->reg == in->rm && !in->high_reg && !in->high_rm) {
+                    tr_track_set_const(rd, 0);
+                    return;
+                }
+                if (in->has_imm) {
+                    u64 m = in->sz == 8 ? (u64)in->imm : (u32)in->imm;
+                    if ((tr_const_gpr_mask >> rd) & 1u) {
+                        u64 prev = in->sz == 8 ? tr_const_gpr[rd] : (u32)tr_const_gpr[rd];
+                        if (in->sub == ALU_ADD) {
+                            u64 v = prev + m;
+                            tr_track_set_const(rd, in->sz == 8 ? v : (u32)v);
+                            return;
+                        }
+                        if (in->sub == ALU_SUB) {
+                            u64 v = prev - m;
+                            tr_track_set_const(rd, in->sz == 8 ? v : (u32)v);
+                            return;
+                        }
+                        if (in->sub == ALU_AND) { tr_track_set_const(rd, prev & m); return; }
+                        if (in->sub == ALU_OR)  { tr_track_set_const(rd, prev | m); return; }
+                        if (in->sub == ALU_XOR) { tr_track_set_const(rd, prev ^ m); return; }
+                    }
+                    if (in->sub == ALU_AND) {
+                        tr_const_gpr_mask &= ~(1u << rd);
+                        if ((m & ~0xFFULL) == 0) {
+                            tr_zext8_mask |= 1u << rd;
+                            tr_zext16_mask |= 1u << rd;
+                            return;
+                        }
+                        if ((m & ~0xFFFFULL) == 0) {
+                            tr_zext8_mask &= ~(1u << rd);
+                            tr_zext16_mask |= 1u << rd;
+                            return;
+                        }
+                    }
+                }
+            }
+            tr_track_clobber(rd);
+            return;
+        }
+        case OP_INCDEC:
+        case OP_NEG:
+        case OP_NOT:
+        case OP_SHIFT:
+            if (in->rm_reg)
+                tr_track_clobber(in->rm);
+            return;
+        case OP_LEA:
+        case OP_MOVSX:
+        case OP_BSF:
+        case OP_BSR:
+        case OP_POPCNT:
+        case OP_TZCNT:
+        case OP_LZCNT:
+            tr_track_clobber(in->reg);
+            return;
+        case OP_BMI:
+            if (in->sub == BMI_BLSR || in->sub == BMI_BLSMSK || in->sub == BMI_BLSI)
+                tr_track_clobber(in->vvvv);
+            else if (in->sub == BMI_MULX) {
+                tr_track_clobber(in->reg);
+                tr_track_clobber(in->vvvv);
+            } else
+                tr_track_clobber(in->reg);
+            return;
+        case OP_PUSH:
+        case OP_PUSHF:
+            tr_track_clobber(4);
+            return;
+        case OP_POP:
+            tr_track_clobber(4);
+            if (in->rm_reg)
+                tr_track_clobber(in->rm);
+            return;
+        default:
+            tr_track_forget();
+            return;
+    }
+}
 
 // ---- Runs of pushes or of pops ----
 // Each push and pop moves rsp with write-back, so a prologue or epilogue is one long chain through x4. A run instead goes through offsets
@@ -1135,15 +1334,15 @@ void tr_set_timing(bool on) { tr_timing = on; }
 // the path otherwise, so the PC map puts them all on the first instruction, and the ordinary code keeps every instruction's boundary.
 enum { RUN_MAX = 16 };
 
-static bool run_push(const Insn *in) { return in->op == OP_PUSH && in->rm_reg && !in->sub && !in->has_imm && in->sz == 8 && in->rm != 4; }
-static bool run_pop(const Insn *in) { return in->op == OP_POP && in->rm_reg && in->sz == 8 && in->rm != 4; }
-static bool run_rsp_copy(const Insn *in) { // mov %rsp, r64
-    return in->op == OP_MOV && in->rm_reg && !in->has_imm && in->sz == 8 && (in->to_reg ? in->rm : in->reg) == 4 && (in->to_reg ? in->reg : in->rm) != 4;
+static bool run_push(const Insn *in) { return in->op == OP_PUSH && in->rm_reg && !in->sub && !in->has_imm && in->sz == (tr_compat ? 4 : 8) && in->rm != 4; }
+static bool run_pop(const Insn *in) { return in->op == OP_POP && in->rm_reg && in->sz == (tr_compat ? 4 : 8) && in->rm != 4; }
+static bool run_rsp_copy(const Insn *in) { // mov %esp/%rsp, r32/r64
+    return in->op == OP_MOV && in->rm_reg && !in->has_imm && in->sz == (tr_compat ? 4 : 8) && (in->to_reg ? in->rm : in->reg) == 4 && (in->to_reg ? in->reg : in->rm) != 4;
 }
 
 // How many instructions from here make a run: two or more pushes, with copies of rsp among them, or two or more pops.
 static int stack_run_len(const Insn *list, int n) {
-    if (tr_compat || n < 2)
+    if (n < 2)
         return 0;
     if (run_pop(&list[0])) {
         int k = 1;
@@ -1172,9 +1371,11 @@ static int stack_run_len(const Insn *list, int n) {
 // The fast path for a run of len instructions, then a branch to the ordinary code. Returns the branch to patch with the run's end.
 static u32 *emit_stack_run(const Insn *list, int len) {
     bool pop = list[0].op == OP_POP;
+    int step = tr_compat ? 4 : 8;
+    int sf = tr_compat ? 0 : 1;
     int total = 0;
     for (int k = 0; k < len; k++)
-        total += run_rsp_copy(&list[k]) ? 0 : 8;
+        total += run_rsp_copy(&list[k]) ? 0 : step;
     // Same page: the lowest and highest bytes the run touches.
     if (pop) {
         add_imm(1, 0, 0, S0, 4, (u32)total - 1);
@@ -1188,25 +1389,45 @@ static u32 *emit_stack_run(const Insn *list, int len) {
     u32 *other_page = tr_cc;
     cbz(1, 1, S0, 0);
     int off = 0;
-    for (int k = 0; k < len; k++) { // in order: x86's stores go out in this order, and the first is the slot the first instruction touches
+    for (int k = 0; k < len; k++) { // in order: stores/loads stay in one page so pairstp/pairldp keep fault precision
         if (run_rsp_copy(&list[k]))
             continue;
+        bool can_pair = (k + 1 < len && !run_rsp_copy(&list[k + 1]) && (!pop || list[k].rm != list[k + 1].rm));
+        if (can_pair) {
+            int rt1, rt2, base_off;
+            if (pop) {
+                rt1 = list[k].rm;
+                rt2 = list[k + 1].rm;
+                base_off = off;
+                off += 2 * step;
+            } else {
+                off += 2 * step;
+                base_off = -off;
+                rt1 = list[k + 1].rm;
+                rt2 = list[k].rm;
+            }
+            i32 imm7 = base_off >> (2 + sf);
+            u32 opc = (sf ? 0xA9000000u : 0x29000000u) | (pop ? (1u << 22) : 0u);
+            E(opc | ((u32)imm7 & 0x7fu) << 15 | (u32)rt2 << 10 | 4u << 5 | (u32)rt1);
+            k++;
+            continue;
+        }
         if (pop) {
-            ldst(1, 8, list[k].rm, (Addr){.base = 4, .imm = off});
-            off += 8;
+            ldst(1, step, list[k].rm, (Addr){.base = 4, .imm = off});
+            off += step;
         } else {
-            off += 8;
-            ldst(0, 8, list[k].rm, (Addr){.base = 4, .imm = -off});
+            off += step;
+            ldst(0, step, list[k].rm, (Addr){.base = 4, .imm = -off});
         }
     }
     off = 0;
     for (int k = 0; k < len; k++) { // registers last, so a store the monitor restarts from the first instruction reads them as they were
         if (run_rsp_copy(&list[k]))
-            add_imm(1, 1, 0, list[k].to_reg ? list[k].reg : list[k].rm, 4, (u32)off);
+            add_imm(sf, 1, 0, list[k].to_reg ? list[k].reg : list[k].rm, 4, (u32)off);
         else
-            off += 8;
+            off += step;
     }
-    add_imm(1, pop ? 0 : 1, 0, 4, 4, (u32)total);
+    add_imm(sf, pop ? 0 : 1, 0, 4, 4, (u32)total);
     u32 *done = tr_cc;
     b_rel(0);
     *other_page |= ((u32)(tr_cc - other_page) & 0x7ffff) << 5;
@@ -1345,6 +1566,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     u32 *last_arm = NULL;
     int last_op = -1;
     tr_alignment_forget();
+    tr_track_forget();
     u32 *run_done = NULL;
     int run_end = -1;
     for (int i = 0; i < count; i++) {
@@ -1356,10 +1578,17 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         insn_arm[i] = tr_cc;
         // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
         bool joined = !tr_alignment_keeps(in);
-        for (int j = i; j < count && !joined; j++)
-            joined = list[j].target == in->rip;
+        bool cfg_join = false;
+        for (int j = 0; j < count; j++) {
+            bool hit = (list[j].op == OP_JCC || list[j].op == OP_JMP || list[j].op == OP_JRCXZ) && list[j].target == in->rip;
+            cfg_join |= hit;
+            if (j >= i)
+                joined |= (list[j].target == in->rip);
+        }
         if (joined)
             tr_alignment_forget();
+        if (cfg_join)
+            tr_track_forget();
         if (last_arm)
             stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
         last_arm = tr_cc;
@@ -1403,7 +1632,28 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     stats.op_insns[list[k].op & 127]++;
                     stats.insns++;
                 }
+                tr_track_forget();
                 i += n - 1;
+                continue;
+            }
+        }
+        if (!single && !run_done && in->op == OP_MOV && i + 1 < count) {
+            const Insn *next = &list[i + 1];
+            bool targeted = false;
+            for (int b = 0; b < count; b++) {
+                if ((list[b].op == OP_JCC || list[b].op == OP_JMP || list[b].op == OP_JRCXZ) &&
+                    list[b].target == next->rip) {
+                    targeted = true;
+                    break;
+                }
+            }
+            if (!targeted && tr_try_emit_mov_alu_fusion(in, next, live_after[i + 1])) {
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[next->op & 127]++;
+                stats.insns++;
+                tr_track_update(in);
+                tr_track_update(next);
+                i++;
                 continue;
             }
         }
@@ -1444,6 +1694,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         insn_arm[i + 1] = NULL;
                         stats.op_insns[OP_JCC]++;
                         stats.insns++;
+                        tr_track_update(in);
+                        tr_track_update(next);
                         i++;
                         continue;
                     }
@@ -1712,6 +1964,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 emit_int(in, live_after[i]);
                 break;
         }
+        tr_track_update(in);
     }
     if (run_done)
         *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
@@ -2179,12 +2432,7 @@ static void emit_monitor_op(const Insn *in) {
             break;
         }
         case OP_MOV_SEG: {
-            if (in->pop_seg) { // the monitor moves the stack, once the load is accepted
-                movimm(S0, (u64)in->sub | (u64)in->sz << 8);
-                Addr a = {.base = 4};
-                ldst(1, in->sz, S1, a);
-                svc(SVC_MOV_SEG_WRITE);
-            } else if (in->to_reg) {
+            if (in->to_reg) {
                 Addr from = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + in->sub * 2};
                 ldst(1, 2, S0, from);
                 if (in->rm_reg)
@@ -2192,14 +2440,17 @@ static void emit_monitor_op(const Insn *in) {
                 else
                     ldst(0, 2, S0, addr_prepare(in, 2));
             } else {
-                if (in->rm_reg)
+                if (in->pop_seg)
+                    ldst(1, in->sz, S1, (Addr){.base = 4});
+                else if (in->rm_reg)
                     mov_reg(1, S1, in->rm);
                 else
                     ldst(1, 2, S1, addr_prepare(in, 2));
-                if ((in->sub == 0 || in->sub == 3 || in->sub == 4 || in->sub == 5) &&
-                    (tr_cpl == 0 || !tr_compat || in->sub == 4 || in->sub == 5)) {
-                    // Zero-WP EL0 MOV SEG fast path: unchanged null reloads (64-bit, any CPL) and unchanged
-                    // valid GDT reloads (CPL 0) verify the live GDT descriptor directly without write-protect traps.
+                bool can_fast = (in->sub == 0 || in->sub == 3 || in->sub == 4 || in->sub == 5) &&
+                                (in->pop_seg ? (tr_cpl == 0) : (tr_cpl == 0 || !tr_compat || in->sub == 4 || in->sub == 5));
+                if (can_fast) {
+                    // Zero-WP EL0 MOV/POP SEG fast path: unchanged null reloads (64-bit, any CPL),
+                    // unchanged valid GDT reloads (CPL 0), and CPL 0 changed FS reloads (0x30 <-> 0x3B).
                     ubfx(0, S2, S1, 0, 16);
                     Addr cur = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, seg_sel) + in->sub * 2};
                     ldst(1, 2, S3, cur);
@@ -2253,6 +2504,8 @@ static void emit_monitor_op(const Insn *in) {
                             if (in->sub == 5)
                                 mov_reg(1, R_GS, XZR);
                         }
+                        if (in->pop_seg)
+                            add_imm(!tr_compat, 0, 0, 4, 4, (u32)in->sz);
                         done1 = tr_cc;
                         b_rel(0);
                     } else if (fast_null) {
@@ -2264,22 +2517,84 @@ static void emit_monitor_op(const Insn *in) {
                         *fast_null |= ((u32)(tr_cc - fast_null) & 0x7ffff) << 5;
                         if (in->sub == 4 || in->sub == 5)
                             mov_reg(1, in->sub == 4 ? R_FS : R_GS, XZR);
+                        if (in->pop_seg)
+                            add_imm(!tr_compat, 0, 0, 4, 4, (u32)in->sz);
                         done2 = tr_cc;
                         b_rel(0);
                     }
-                    *need_svc_diff |= ((u32)(tr_cc - need_svc_diff) & 0x7ffff) << 5;
+                    u32 *fs_ch_null = NULL, *fs_ch_ti = NULL, *fs_ch_lim = NULL, *fs_ch_attr = NULL, *fs_ch_dpl = NULL;
+                    u32 *done3 = NULL;
+                    if (tr_cpl == 0 && in->sub == 4) {
+                        *need_svc_diff |= ((u32)(tr_cc - need_svc_diff) & 0x7ffff) << 5;
+                        need_svc_diff = NULL;
+                        lsr_imm(0, S3, S2, 2);
+                        fs_ch_null = tr_cc; cbz(0, 0, S3, 0); // null -> svc
+                        fs_ch_ti = tr_cc; E(0x37000000u | 2u << 19 | S2); // tbnz w22, #2 -> LDT
+                        lsr_imm(1, S0, S2, 3);
+                        lsl_imm(1, S0, S0, 3);
+                        add_imm(1, 0, 0, S3, S0, 7);
+                        Addr gl = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, gdtr_limit)};
+                        ldst(1, 4, S5, gl);
+                        add_reg(1, 1, 0, S3, S5, S3, 0);
+                        fs_ch_lim = tr_cc; tbz(1, S3, 63, 0);
+                        Addr gb = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, gdtr_base)};
+                        ldst(1, 8, S3, gb);
+                        add_reg(1, 0, 0, S3, S3, S0, 0);
+                        ldst(1, 8, S0, (Addr){.base = S3}); // d = S0
+                        ubfx(1, S3, S0, 43, 5); // [P, DPL1, DPL0, S, CODE]
+                        movimm(S4, 0x13);
+                        logic_reg(0, 0, 0, S5, S3, S4);
+                        movimm(S4, 0x12);
+                        logic_reg(0, 2, 0, S5, S5, S4);
+                        fs_ch_attr = tr_cc; cbz(1, 0, S5, 0); // require P=1, S=1, CODE=0
+                        ubfx(0, S4, S3, 2, 2); // DPL
+                        movimm(S5, 3);
+                        logic_reg(0, 0, 0, S5, S2, S5); // RPL
+                        add_reg(0, 1, 0, S5, S4, S5, 0); // DPL - RPL
+                        fs_ch_dpl = tr_cc; tbz(1, S5, 31, 0); // require DPL >= RPL
+                        ldst(0, 2, S2, cur); // seg_sel[4] = sel
+                        Addr sb = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, seg_bad)};
+                        ldst(1, 4, S5, sb);
+                        movimm(S3, (1u << 4) | (1u << 12));
+                        logic_reg(0, 0, 1, S5, S5, S3);
+                        add_imm(0, 1, 0, S3, S4, 3);
+                        u32 *is_dpl3 = tr_cc; cbz(0, 0, S3, 0);
+                        movimm(S3, 1u << 4);
+                        logic_reg(0, 1, 0, S5, S5, S3);
+                        *is_dpl3 |= ((u32)(tr_cc - is_dpl3) & 0x7ffff) << 5;
+                        ldst(0, 4, S5, sb);
+                        Addr fm = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, seg_fast_mask)};
+                        ldst(1, 4, S5, fm);
+                        movimm(S3, 1u << 4);
+                        logic_reg(0, 0, 1, S5, S5, S3);
+                        ldst(0, 4, S5, fm);
+                        ubfx(1, R_FS, S0, 16, 24);
+                        ubfx(1, S3, S0, 56, 8);
+                        bfi(1, R_FS, S3, 24, 8);
+                        if (in->pop_seg)
+                            add_imm(!tr_compat, 0, 0, 4, 4, (u32)in->sz);
+                        done3 = tr_cc;
+                        b_rel(0);
+                    }
+                    if (need_svc_diff) *need_svc_diff |= ((u32)(tr_cc - need_svc_diff) & 0x7ffff) << 5;
                     if (need_svc_ti) *need_svc_ti |= ((u32)(tr_cc - need_svc_ti) & 0x3fff) << 5;
                     if (need_svc_mask) *need_svc_mask |= ((u32)(tr_cc - need_svc_mask) & 0x3fff) << 5;
                     if (need_svc_lim) *need_svc_lim |= ((u32)(tr_cc - need_svc_lim) & 0x3fff) << 5;
                     if (need_svc_desc) *need_svc_desc |= ((u32)(tr_cc - need_svc_desc) & 0x7ffff) << 5;
                     if (need_svc_cpl) *need_svc_cpl |= (u32)(tr_cc - need_svc_cpl) & 0x3ffffff;
-                    movimm(S0, in->sub);
+                    if (fs_ch_null) *fs_ch_null |= ((u32)(tr_cc - fs_ch_null) & 0x7ffff) << 5;
+                    if (fs_ch_ti) *fs_ch_ti |= ((u32)(tr_cc - fs_ch_ti) & 0x3fff) << 5;
+                    if (fs_ch_lim) *fs_ch_lim |= ((u32)(tr_cc - fs_ch_lim) & 0x3fff) << 5;
+                    if (fs_ch_attr) *fs_ch_attr |= ((u32)(tr_cc - fs_ch_attr) & 0x7ffff) << 5;
+                    if (fs_ch_dpl) *fs_ch_dpl |= ((u32)(tr_cc - fs_ch_dpl) & 0x3fff) << 5;
+                    movimm(S0, (u64)in->sub | (in->pop_seg ? (u64)in->sz << 8 : 0));
                     svc(SVC_MOV_SEG_WRITE);
                     if (done1) *done1 |= (u32)(tr_cc - done1) & 0x3ffffff;
                     if (done2) *done2 |= (u32)(tr_cc - done2) & 0x3ffffff;
+                    if (done3) *done3 |= (u32)(tr_cc - done3) & 0x3ffffff;
                     break;
                 }
-                movimm(S0, in->sub);
+                movimm(S0, (u64)in->sub | (in->pop_seg ? (u64)in->sz << 8 : 0));
                 svc(SVC_MOV_SEG_WRITE);
             }
             break;
@@ -2329,7 +2644,7 @@ static void emit_monitor_op(const Insn *in) {
             int r = addr_reg(in);
             if (r != S0)
                 mov_reg(1, S0, r);
-            movimm(S2, in->sz == 8);
+            movimm(S2, in->sz == 8 && !tr_compat);
             ubfx(1, S1, S0, 0, is_xsave ? 6 : 4);
             cbz(0, 1, S1, 2);
             svc(SVC_GP0);

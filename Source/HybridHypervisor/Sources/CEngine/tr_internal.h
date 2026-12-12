@@ -184,6 +184,10 @@ extern bool tr_page_rep;
 extern bool tr_recip_tables;
 extern int tr_cpl;
 extern bool tr_compat; // the block being built is 32-bit user code
+extern u32 tr_const_gpr_mask;
+extern u64 tr_const_gpr[16];
+extern u32 tr_zext8_mask;
+extern u32 tr_zext16_mask;
 static inline void E(u32 v) { *tr_cc++ = v; }
 
 // Global to the block being built.
@@ -314,6 +318,7 @@ void emit_parity(int rd); // rd = 1 if PF set, from R_PF. Clobbers S4 and S5 unl
 void emit_stop(u64 rip, const char *why);
 
 void emit_int(const Insn *in, int live); // every non-control x86 op
+bool tr_try_emit_mov_alu_fusion(const Insn *mov_in, const Insn *op_in, int op_live);
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void tr_alignment_forget(void); // emit_sse.c: the 16-byte alignments a block has checked
 bool tr_alignment_keeps(const Insn *in);

@@ -2507,7 +2507,7 @@ static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u
 }
 
 static bool try_install_cont_64k(const Walk *w, u64 va, u64 *slot, u64 gpa, bool want_write) {
-    if (w->walk_mode != 0)
+    if (w->walk_mode == 2)
         return false;
     u64 *grp = (u64 *)((u64)slot & ~127ULL);
     for (u32 k = 0; k < 16; k++)
@@ -2529,7 +2529,8 @@ static bool try_install_cont_64k(const Walk *w, u64 va, u64 *slot, u64 gpa, bool
             return false;
         u64 *guest_l0 = (u64 *)((u64)w->leaf & ~0xfffULL);
         u32 grp_idx = (u32)(((va >> 12) & 0x1ffu) & ~15u);
-        bool upper_write = ((w->read[3] & w->read[2] & w->read[1] & X_RW) != 0) ||
+        bool upper_write = ((w->walk_mode == 1 ? (w->read[1] & X_RW)
+                                               : (w->read[3] & w->read[2] & w->read[1] & X_RW)) != 0) ||
                            (c->cpl != 3 && !(c->cr0 & (1ULL << 16)));
         bool all_rw = upper_write;
         bool all_ro = true;
@@ -2623,7 +2624,7 @@ static u64 *shadow_install_slot(u64 va, u64 *slot, const Walk *w, bool want_writ
         old = *slot;
     }
     u8 pi = gpa < c->ram_size ? page_info[gpa >> 12] : 0;
-    if (!old && !is_legacy32() && gpa < c->ram_size && !(c->hugepages_disabled & 2u) && !(pi & PI_DIRECT) && !(smp && me->tracked_new) &&
+    if (!old && gpa < c->ram_size && !(c->hugepages_disabled & 2u) && !(pi & PI_DIRECT) && !(smp && me->tracked_new) &&
         try_install_cont_64k(w, va, slot, gpa, want_write))
         return slot;
     u64 pte = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK);
@@ -5687,7 +5688,7 @@ static void handle_data_abort(bool lower) {
         c->x[R_RS] = c->rs_top;
         return;
     }
-    if (c->compat && c->cpl == 3 && far >= (1ULL << 32)) {
+    if (c->compat && far >= (1ULL << 32)) {
         u64 rip = rip_here(c->elr);
         c->elr = translate_here(rip, 0, 0, true);
         return;

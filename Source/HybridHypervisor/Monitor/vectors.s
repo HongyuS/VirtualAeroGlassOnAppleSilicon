@@ -519,13 +519,11 @@ Lshared_probe:
 .endif
 .endm
 
-// Convert 80-bit (mm_x, exp_w/exp_x != x24,x29) to IEEE double in vd; slow on Inf/NaN/denormal/low-bits.
+// Convert 80-bit (mm_x, exp_w/exp_x != x24,x29) to IEEE double in vd; slow on Inf/NaN/denormal/low-bits (accurate).
 .macro X87_F80_TO_D vd, mm_x, exp_w, exp_x, slow
     and w24, \exp_w, #0x7FFF
     cbz w24, L_f80_zero_\@
     tbz \mm_x, #63, \slow
-    and x29, \mm_x, #0x7FF
-    cbnz x29, \slow
     mov w29, #15360
     sub w24, w24, w29
     cbz w24, \slow
@@ -533,7 +531,26 @@ Lshared_probe:
     cbnz w29, \slow
     eor w29, w24, #2047
     cbz w29, \slow
+    and x29, \mm_x, #0x7FF
+    cbz x29, L_f80_exact_\@
+    ldr w29, [x18, #CTX_X87_MODE]
+    cbz w29, \slow
+    and x29, \mm_x, #0x7FF
+    add x29, x29, #0x3FF
+    tbz \mm_x, #11, L_f80_notie_\@
+    add x29, x29, #1
+L_f80_notie_\@:
     lsr \mm_x, \mm_x, #11
+    add \mm_x, \mm_x, x29, lsr #11
+    tbz \mm_x, #53, L_f80_pack_\@
+    lsr \mm_x, \mm_x, #1
+    add w24, w24, #1
+    eor w29, w24, #2047
+    cbz w29, \slow
+    b L_f80_pack_\@
+L_f80_exact_\@:
+    lsr \mm_x, \mm_x, #11
+L_f80_pack_\@:
     bfi \mm_x, x24, #52, #11
     lsr x29, \exp_x, #15
     bfi \mm_x, x29, #63, #1
@@ -858,27 +875,27 @@ _stub_x87_store:
 
     .org _stub_base + 0x1400
     X87_ARITH_M32_STUB _stub_x87_fadd_m32,  fadd, 0
-    .org _stub_base + 0x1580
+    .org _stub_base + 0x15C0
     X87_ARITH_M32_STUB _stub_x87_fmul_m32,  fmul, 0
-    .org _stub_base + 0x1700
+    .org _stub_base + 0x1780
     X87_ARITH_M32_STUB _stub_x87_fsub_m32,  fsub, 0
-    .org _stub_base + 0x1880
+    .org _stub_base + 0x1940
     X87_ARITH_M32_STUB _stub_x87_fsubr_m32, fsub, 1
-    .org _stub_base + 0x1A00
+    .org _stub_base + 0x1B00
     X87_ARITH_M32_STUB _stub_x87_fdiv_m32,  fdiv, 0
-    .org _stub_base + 0x1B80
+    .org _stub_base + 0x1CC0
     X87_ARITH_M32_STUB _stub_x87_fdivr_m32, fdiv, 1
-    .org _stub_base + 0x1D00
-    X87_ARITH_M64_STUB _stub_x87_fadd_m64,  fadd, 0
     .org _stub_base + 0x1E80
+    X87_ARITH_M64_STUB _stub_x87_fadd_m64,  fadd, 0
+    .org _stub_base + 0x2040
     X87_ARITH_M64_STUB _stub_x87_fmul_m64,  fmul, 0
-    .org _stub_base + 0x2000
+    .org _stub_base + 0x2200
     X87_ARITH_M64_STUB _stub_x87_fsub_m64,  fsub, 0
-    .org _stub_base + 0x2180
+    .org _stub_base + 0x23C0
     X87_ARITH_M64_STUB _stub_x87_fsubr_m64, fsub, 1
-    .org _stub_base + 0x2300
+    .org _stub_base + 0x2580
     X87_ARITH_M64_STUB _stub_x87_fdiv_m64,  fdiv, 0
-    .org _stub_base + 0x2480
+    .org _stub_base + 0x2740
     X87_ARITH_M64_STUB _stub_x87_fdivr_m64, fdiv, 1
 
 // 5. Dedicated FADD/FMUL/FSUB/FSUBR/FDIV/FDIVR reg stubs: w17 = rm | (dst_is_rm << 3) | (pop << 4).
@@ -964,22 +981,22 @@ _stub_x87_store:
     ret
 .endm
 
-    .org _stub_base + 0x2600
+    .org _stub_base + 0x2900
     X87_ARITH_REG_STUB _stub_x87_fadd_reg,  fadd, 0
-    .org _stub_base + 0x2800
+    .org _stub_base + 0x2B80
     X87_ARITH_REG_STUB _stub_x87_fmul_reg,  fmul, 0
-    .org _stub_base + 0x2A00
-    X87_ARITH_REG_STUB _stub_x87_fsub_reg,  fsub, 0
-    .org _stub_base + 0x2C00
-    X87_ARITH_REG_STUB _stub_x87_fsubr_reg, fsub, 1
     .org _stub_base + 0x2E00
+    X87_ARITH_REG_STUB _stub_x87_fsub_reg,  fsub, 0
+    .org _stub_base + 0x3080
+    X87_ARITH_REG_STUB _stub_x87_fsubr_reg, fsub, 1
+    .org _stub_base + 0x3300
     X87_ARITH_REG_STUB _stub_x87_fdiv_reg,  fdiv, 0
-    .org _stub_base + 0x3000
+    .org _stub_base + 0x3580
     X87_ARITH_REG_STUB _stub_x87_fdivr_reg, fdiv, 1
 
 // 6. FCOM/FCOMP mem32/mem64: x16 = mem bits, w17 = pop_count | (mem64 << 2).
 // Preserves x20 (AD) and restores x16 on slow exit.
-    .org _stub_base + 0x3200
+    .org _stub_base + 0x3800
     .globl _stub_x87_cmp_mem
 _stub_x87_cmp_mem:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1042,7 +1059,7 @@ _stub_x87_cmp_mem:
     ret
 
 // 7. FCOM/FCOMP/FUCOM/FUCOMP/FCOMPP reg: w17 = pop_count (0..2) | (rm << 2).
-    .org _stub_base + 0x3400
+    .org _stub_base + 0x3A00
     .globl _stub_x87_cmp_reg
 _stub_x87_cmp_reg:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1115,7 +1132,7 @@ _stub_x87_cmp_reg:
     ret
 
 // 8. Register-simple ops: w17 = kind (0:fldz, 1:fld1, 2:fld st, 3:fxch, 4:fchs, 5:fabs, 6:fst st, 7:fstp st) | (rm << 3).
-    .org _stub_base + 0x3600
+    .org _stub_base + 0x3C80
     .globl _stub_x87_reg_simple
 _stub_x87_reg_simple:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1318,7 +1335,7 @@ _stub_x87_reg_simple:
     ret
 
 // 9. FSQRT (D9 FA)
-    .org _stub_base + 0x3A00
+    .org _stub_base + 0x4000
     .globl _stub_x87_fsqrt
 _stub_x87_fsqrt:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1360,7 +1377,7 @@ _stub_x87_fsqrt:
     ret
 
 // 10. FILD m32 (DB /0): w16 = int32, preserves x20 (AD) and x16 on slow exit.
-    .org _stub_base + 0x3B80
+    .org _stub_base + 0x41C0
     .globl _stub_x87_fild32
 _stub_x87_fild32:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1388,7 +1405,7 @@ _stub_x87_fild32:
     ret
 
 // 11. FNSTSW AX (DF E0): returns w16 = FSW on w24 = 0.
-    .org _stub_base + 0x3C00
+    .org _stub_base + 0x4240
     .globl _stub_x87_fnstsw
 _stub_x87_fnstsw:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1405,7 +1422,7 @@ _stub_x87_fnstsw:
 // 12. FIST/FISTP/FISTTP m32/m16int (DB /1,/2,/3 and DF /1,/2,/3):
 // w17 = (pop ? 1 : 0) | (trunc ? 2 : 0) | (is16 ? 4 : 0), preserves x20 (AD).
 // Returns w24 = 0 with w16 = int result and w23 = new fp_top (not yet written to CTX_FP_TOP).
-    .org _stub_base + 0x3C80
+    .org _stub_base + 0x4280
     .globl _stub_x87_fist32
 _stub_x87_fist32:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1477,7 +1494,7 @@ _stub_x87_fist32:
     ret
 
 // 13. FRNDINT (D9 FC).
-    .org _stub_base + 0x3F00
+    .org _stub_base + 0x4480
     .globl _stub_x87_frndint
 _stub_x87_frndint:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1537,7 +1554,7 @@ _stub_x87_frndint:
     ret
 
 // 14. FLDCW m16 (D9 /5): w16 = new cw. Preserves x20 (AD) and x16 on slow exit.
-    .org _stub_base + 0x4180
+    .org _stub_base + 0x4640
     .globl _stub_x87_fldcw
 _stub_x87_fldcw:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1593,7 +1610,7 @@ _stub_x87_fldcw:
     ret
 
 // 15. FNSTCW m16 (D9 /7): returns w16 = FCW on w24 = 0, preserves x20 (AD).
-    .org _stub_base + 0x4280
+    .org _stub_base + 0x4740
     .globl _stub_x87_fnstcw
 _stub_x87_fnstcw:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1605,7 +1622,7 @@ _stub_x87_fnstcw:
     ret
 
 // 16. FWAIT (9B): checks (CR0 & 0xA) != 0xA and FSW.ES == 0.
-    .org _stub_base + 0x4300
+    .org _stub_base + 0x4780
     .globl _stub_x87_fwait
 _stub_x87_fwait:
     ldr x24, [x18, #CTX_CR0]
@@ -1621,7 +1638,7 @@ _stub_x87_fwait:
     ret
 
 // 17. LDMXCSR m32 (0F AE /2): w16 = mxcsr, preserves x20 (AD) and x16 on slow exit.
-    .org _stub_base + 0x4380
+    .org _stub_base + 0x47C0
     .globl _stub_x87_ldmxcsr
 _stub_x87_ldmxcsr:
     ldr x24, [x18, #CTX_CR0]
@@ -1704,7 +1721,7 @@ _stub_x87_ldmxcsr:
     ret
 
 // 18. STMXCSR m32 (0F AE /3): returns w16 = mxcsr on w24 = 0, preserves x20 (AD).
-    .org _stub_base + 0x4500
+    .org _stub_base + 0x4900
     .globl _stub_x87_stmxcsr
 _stub_x87_stmxcsr:
     ldr x24, [x18, #CTX_CR0]
@@ -1724,7 +1741,7 @@ _stub_x87_stmxcsr:
 
 // 19. FISTP/FISTTP m64 (DF /7, DD /1): w17 = (pop ? 1 : 0) | (trunc ? 2 : 0), preserves x20 (AD).
 // Returns w24 = 0 with x16 = int64 result and w23 = new fp_top (not yet written to CTX_FP_TOP).
-    .org _stub_base + 0x4600
+    .org _stub_base + 0x4940
     .globl _stub_x87_fist64
 _stub_x87_fist64:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1801,7 +1818,7 @@ _stub_x87_fist64:
     ret
 
 // 20. FCOMI/FUCOMI/FCOMIP/FUCOMIP (DB E8..F7, DF E8..F7): w17 = (pop ? 1 : 0) | (rm << 2).
-    .org _stub_base + 0x4780
+    .org _stub_base + 0x4B40
     .globl _stub_x87_fcomi
 _stub_x87_fcomi:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1860,7 +1877,7 @@ _stub_x87_fcomi:
     ret
 
 // 21. FILD m16/m64 (DF /0, DF /5): w17 = is64 (0 or 1), x16 = operand. Preserves x20 (AD) and x16 on slow exit.
-    .org _stub_base + 0x4980
+    .org _stub_base + 0x4DC0
     .globl _stub_x87_fild_ex
 _stub_x87_fild_ex:
     ldr w29, [x18, #CTX_X87_FAST]
@@ -1898,7 +1915,7 @@ _stub_x87_fild_ex:
     ret
 
 // 22. MISC x87 (w17[2:0]: 0=FFREE rm=w17[5:3], 1=FTST, 2..6=FLDL2T/L2E/PI/LG2/LN2).
-    .org _stub_base + 0x4AC0
+    .org _stub_base + 0x4E80
     .globl _stub_x87_misc
 _stub_x87_misc:
     and w29, w17, #7
@@ -1998,7 +2015,7 @@ L_x87_cst_tbl:
 //   - w17 == 0x80: Turbo core mode from emit_x87_turbo_region(); input(s) in d24 (and d25),
 //     output(s) in d24 (and d25 for fsincos), w24 = 0 ok / 1 fallback.
 //     MUST preserve d16..d23 (resident ymm0-7 upper halves), x22, x23, x29, NZCV, and execute no bl.
-    .org _stub_base + 0x4E00
+    .org _stub_base + 0x5100
     .balign 8
 L_x87_trans_consts:
     // #0..#24: trig reduction
@@ -2285,7 +2302,7 @@ L_tr_ok_\@:
 .endm
 
 // 23. FSIN (D9 FE)
-    .org _stub_base + 0x5200
+    .org _stub_base + 0x5400
     .globl _stub_x87_fsin
 _stub_x87_fsin:
     tbnz w17, #7, L_fsin_core
@@ -2317,7 +2334,7 @@ L_fsin_core:
     ret
 
 // 24. FCOS (D9 FF)
-    .org _stub_base + 0x5600
+    .org _stub_base + 0x5780
     .globl _stub_x87_fcos
 _stub_x87_fcos:
     tbnz w17, #7, L_fcos_core
@@ -2352,7 +2369,7 @@ L_fcos_core:
     ret
 
 // 25. FSINCOS (D9 FB): returns d24 = sin(x), d25 = cos(x).
-    .org _stub_base + 0x5A00
+    .org _stub_base + 0x5B00
     .globl _stub_x87_fsincos
 _stub_x87_fsincos:
     tbnz w17, #7, L_fsincos_core
@@ -2400,7 +2417,7 @@ L_fsincos_core:
     ret
 
 // 26. FPTAN (D9 F2): returns d24 = tan(x); wrapper also pushes 1.0.
-    .org _stub_base + 0x5E00
+    .org _stub_base + 0x5E80
     .globl _stub_x87_fptan
 _stub_x87_fptan:
     tbnz w17, #7, L_fptan_core
@@ -2462,7 +2479,7 @@ L_fptan_core:
     ret
 
 // 27. FPATAN (D9 F3): x = d24 (ST0), y = d25 (ST1) -> d24 = atan2(y, x).
-    .org _stub_base + 0x6300
+    .org _stub_base + 0x6280
     .globl _stub_x87_fpatan
 _stub_x87_fpatan:
     tbnz w17, #7, L_fpatan_core
@@ -2620,7 +2637,7 @@ L_fpatan_core:
     ret
 
 // 28. F2XM1 (D9 F0): x = d24 -> d24 = 2^x - 1.
-    .org _stub_base + 0x6880
+    .org _stub_base + 0x6700
     .globl _stub_x87_f2xm1
 _stub_x87_f2xm1:
     tbnz w17, #7, L_f2xm1_core
@@ -2726,7 +2743,7 @@ L_f2xm1_core:
 .endm
 
 // 29. FYL2X (D9 F1): x = d24 (ST0), y = d25 (ST1) -> d24 = y * log2(x).
-    .org _stub_base + 0x6C80
+    .org _stub_base + 0x6980
     .globl _stub_x87_fyl2x
 _stub_x87_fyl2x:
     tbnz w17, #7, L_fyl2x_core
@@ -2813,7 +2830,7 @@ L_fyl2x_core:
     ret
 
 // 30. FYL2XP1 (D9 F9): x = d24 (ST0), y = d25 (ST1) -> d24 = y * log2(1 + x).
-    .org _stub_base + 0x7200
+    .org _stub_base + 0x6D80
     .globl _stub_x87_fyl2xp1
 _stub_x87_fyl2xp1:
     tbnz w17, #7, L_fyl2xp1_core
@@ -2872,7 +2889,7 @@ L_fyl2xp1_core:
 
 // 31. FSCALE (D9 FD): d24 (ST0) = ST0 * 2^trunc(ST1 (d25)). Never modifies NZCV.
 // L_fscale_core uses ONLY x16, x20, x24, d24, d26 (never x29/x22/x23/d16..d23/d25; caller saves d26 if live in Turbo).
-    .org _stub_base + 0x7700
+    .org _stub_base + 0x7100
     .globl _stub_x87_fscale
 _stub_x87_fscale:
     tbnz w17, #7, L_fscale_core

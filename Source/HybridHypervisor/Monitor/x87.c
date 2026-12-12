@@ -1923,21 +1923,29 @@ static void do_xsave(bool save) {
                 put32(dst + 24, mxcsr_read());
                 put32(dst + 28, 0xFFFF);
             }
-            if (rfbm & 2ULL)
-                mon_fp_save(dst + 160);
+            if (rfbm & 2ULL) {
+                if (c->compat) {
+                    u8 tmp_xmm[256];
+                    mon_fp_save(tmp_xmm);
+                    memcpy(dst + 160, tmp_xmm, 128);
+                } else {
+                    mon_fp_save(dst + 160);
+                }
+            }
             if (!direct && !fp_area_write(va, area, 416)) {
                 if (c->x87_fast & 0xFFu)
                     x87_flush_d();
                 stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va, 0);
             }
         }
+        u32 ymm_len = c->compat ? 128u : 256u;
         if (rfbm & 4ULL)
             mon_ymm_save(c->ymm_hi); // ymm0-7's upper halves are in registers (v16-v23)
         if (direct) {
             memset(direct + 512, 0, 64);
             put64(direct + 512, xstate_bv);
             if (rfbm & 4ULL)
-                memcpy(direct + 576, c->ymm_hi, 256);
+                memcpy(direct + 576, c->ymm_hi, ymm_len);
         } else {
             memset(hdr, 0, 64);
             put64(hdr, xstate_bv);
@@ -1947,7 +1955,7 @@ static void do_xsave(bool save) {
                 stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 512, 0);
             }
             if (rfbm & 4ULL) {
-                if (!fp_area_write(va + 576, c->ymm_hi, 256)) {
+                if (!fp_area_write(va + 576, c->ymm_hi, ymm_len)) {
                     if (c->x87_fast & 0xFFu)
                         x87_flush_d();
                     stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 576, 0);
@@ -2003,8 +2011,9 @@ static void do_xsave(bool save) {
             }
         }
     }
+    u32 ymm_len = c->compat ? 128u : 256u;
     if (to_restore & 4ULL) {
-        if (!direct && !guest_read(va + 576, area + 576, 256, uflag)) {
+        if (!direct && !guest_read(va + 576, area + 576, ymm_len, uflag)) {
             if (c->x87_fast & 0xFFu)
                 x87_flush_d();
             stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 576, 0);
@@ -2047,17 +2056,31 @@ static void do_xsave(bool save) {
         memset(c->fp_exp, 0, sizeof(c->fp_exp));
     }
     if (to_restore & 2ULL) {
-        mon_fp_restore(src + 160);
+        if (c->compat) {
+            u8 tmp_xmm[256];
+            mon_fp_save(tmp_xmm);
+            memcpy(tmp_xmm, src + 160, 128);
+            mon_fp_restore(tmp_xmm);
+        } else {
+            mon_fp_restore(src + 160);
+        }
     } else if (to_init & 2ULL) {
-        memset(area + 160, 0, 256);
-        mon_fp_restore(area + 160);
+        if (c->compat) {
+            u8 tmp_xmm[256];
+            mon_fp_save(tmp_xmm);
+            memset(tmp_xmm, 0, 128);
+            mon_fp_restore(tmp_xmm);
+        } else {
+            memset(area + 160, 0, 256);
+            mon_fp_restore(area + 160);
+        }
     }
     if (rfbm & 6ULL)
         mxcsr_apply(mx);
     if (to_restore & 4ULL) {
-        memcpy(c->ymm_hi, src + 576, 256);
+        memcpy(c->ymm_hi, src + 576, ymm_len);
     } else if (to_init & 4ULL) {
-        memset(c->ymm_hi, 0, 256);
+        memset(c->ymm_hi, 0, ymm_len);
     }
     if (rfbm & 4ULL)
         mon_ymm_restore(c->ymm_hi);
