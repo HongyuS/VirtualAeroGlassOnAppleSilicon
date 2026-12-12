@@ -43,12 +43,20 @@ typedef struct {
     uint64_t arm; // guest VA of the translation
     uint64_t fetch_fault_va; // nonzero: the instruction runs onto this unmapped or non-executable page
     uint64_t frames[2]; // GPA frames the block was read from (second is ~0 when unused)
+    uint64_t page1; // guest VA page of frames[1]; 0 when unused
     bool flushed; // the code cache was reset to make room: every pointer into it is stale
     int key; // the translation domain of the target: tr_link needs it
     uint64_t unprotected; // nonzero: nothing translated, as this frame must be write-protected first (gpa + 1)
 } TrResult;
 
 void tr_init(const TrConfig *config);
+
+// Per-vCPU paging mode bits for host instruction-fetch walks and block keying (thread-local on the calling vCPU thread).
+#define TR_WALK_LEGACY32 (1U << 0) // EFER.LMA == 0 (32-bit legacy protected mode)
+#define TR_WALK_PAE      (1U << 1) // CR4.PAE == 1
+#define TR_WALK_PSE      (1U << 2) // CR4.PSE == 1
+#define TR_WALK_NXE      (1U << 3) // EFER.NXE == 1
+void tr_set_walk_mode(uint32_t flags);
 
 // Translates x86 `rip` in the given view. `cr3` and `cpl` describe the view. With `single` the block is exactly one
 // instruction, never registered for lookup: it runs once after a self-modifying write.

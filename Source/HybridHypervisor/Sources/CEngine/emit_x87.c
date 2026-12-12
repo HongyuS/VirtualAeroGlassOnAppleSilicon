@@ -200,11 +200,8 @@ static void emit_f80_to_d(int vd, int mm_reg, int exp_reg, u32 **slow, int *nslo
     u32 *done_zero = tr_cc; b_rel(0);
 
     *not_zero |= (u32)(tr_cc - not_zero) << 5;
-    // non-zero: require integer bit 63 set and low 11 bits zero
+    // non-zero: require integer bit 63 set
     slow[(*nslow)++] = tr_cc; tbz(0, mm_reg, 63, 0);
-    movimm(S5, 0x7FF);
-    logic_reg(1, 0, 0, S5, mm_reg, S5);
-    slow[(*nslow)++] = tr_cc; cbz(1, 1, S5, 0);
     // double biased exp = S4 - 15360, must be in [1..2046]
     movimm(S5, 15360);
     add_reg(0, 1, 0, S4, S4, S5, 0); // S4 = e_dbl
@@ -214,14 +211,59 @@ static void emit_f80_to_d(int vd, int mm_reg, int exp_reg, u32 **slow, int *nslo
     movimm(S5, 2047);
     logic_reg(0, 2, 0, S5, S5, S4);
     slow[(*nslow)++] = tr_cc; cbz(0, 0, S5, 0); // e_dbl == 2047
-    // Assemble IEEE double in mm_reg
-    lsr_imm(1, mm_reg, mm_reg, 11);
+    if (tr_x87_mode == X87_MODE_ACCURATE) {
+        movimm(S5, 0x7FF);
+        logic_reg(1, 0, 0, S5, mm_reg, S5);
+        slow[(*nslow)++] = tr_cc; cbz(1, 1, S5, 0);
+        lsr_imm(1, mm_reg, mm_reg, 11);
+    } else {
+        movimm(S5, 0x7FF);
+        logic_reg(1, 0, 0, S5, mm_reg, S5);
+        u32 *exact = tr_cc; cbz(0, 1, S5, 0);
+        add_imm(1, 0, 0, S5, S5, 0x3FF);
+        u32 *no_tie = tr_cc; tbz(0, mm_reg, 11, 0);
+        add_imm(1, 0, 0, S5, S5, 1);
+        x87_land(no_tie);
+        lsr_imm(1, mm_reg, mm_reg, 11);
+        lsr_imm(1, S5, S5, 11);
+        add_reg(1, 0, 0, mm_reg, mm_reg, S5, 0);
+        u32 *no_carry = tr_cc; tbz(0, mm_reg, 53, 0);
+        lsr_imm(1, mm_reg, mm_reg, 1);
+        add_imm(0, 0, 0, S4, S4, 1);
+        movimm(S5, 2047);
+        logic_reg(0, 2, 0, S5, S5, S4);
+        slow[(*nslow)++] = tr_cc; cbz(0, 0, S5, 0);
+        x87_land(no_carry);
+        u32 *rounded = tr_cc; b_rel(0);
+        *exact |= (u32)(tr_cc - exact) << 5;
+        lsr_imm(1, mm_reg, mm_reg, 11);
+        *rounded |= (u32)(tr_cc - rounded);
+    }
     bfi(1, mm_reg, S4, 52, 11);
     lsr_imm(1, S5, exp_reg, 15);
     bfi(1, mm_reg, S5, 63, 1);
 
     *done_zero |= (u32)(tr_cc - done_zero);
     E(0x9E670000u | (u32)mm_reg << 5 | (u32)vd); // fmov d_vd, x_mm
+}
+
+// Load physical x87 slot `slot_reg` as IEEE double into `vd`, preferring cached fp_d[slot] when x87_fast bit is set.
+// Clobbers S0, S1, S4, S5. Never modifies NZCV.
+static void emit_x87_load_st_d(int slot_reg, int vd, u32 **slow, int *nslow) {
+    ldst(1, 1, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    var_shift(0, 1, S5, S5, slot_reg);
+    u32 *not_fast = tr_cc; tbz(0, S5, 0, 0);
+    add_reg(1, 0, 0, S5, CTX, slot_reg, 3);
+    ldst(1, 8, S0, (Addr){.base = S5, .imm = CTX_FP_D_OFFSET});
+    E(0x9E670000u | (u32)S0 << 5 | (u32)vd); // fmov d_vd, x0
+    u32 *loaded = tr_cc; b_rel(0);
+    x87_land(not_fast);
+    add_reg(1, 0, 0, S5, CTX, slot_reg, 3);
+    ldst(1, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, S5, CTX, slot_reg, 1);
+    ldst(1, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
+    emit_f80_to_d(vd, S0, S1, slow, nslow);
+    *loaded |= (u32)(tr_cc - loaded);
 }
 
 // Convert IEEE double in d-reg `vd` to 80-bit (mm in S0, fp_exp in S1).
@@ -498,7 +540,8 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
     u32 esc = in->sub, m = in->opc, reg = (m >> 3) & 7, rm = m & 7;
     if (reg == 2 || reg == 3)
         return false; // fcom/fcomp
-    if (is_mem && esc != 0 && esc != 4)
+    bool is_int = (is_mem && (esc == 2 || esc == 6));
+    if (is_mem && esc != 0 && esc != 4 && !is_int)
         return false;
     if (!is_mem && esc != 0 && esc != 4 && esc != 6)
         return false;
@@ -508,7 +551,7 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
     bool dst_is_rm = (!is_mem && (esc == 4 || esc == 6));
     bool pop = (!is_mem && esc == 6);
     u32 op = dst_is_rm ? (reg >= 4 ? (reg ^ 1) : reg) : reg;
-    if (tr_x87_stubs_mask & (is_mem ? 0x008u : 0x010u)) {
+    if (!is_int && (tr_x87_stubs_mask & (is_mem ? 0x008u : 0x010u))) {
         static const u64 m32_stubs[8] = {
             STUB_OFF_X87_FADD_M32, STUB_OFF_X87_FMUL_M32, 0, 0,
             STUB_OFF_X87_FSUB_M32, STUB_OFF_X87_FSUBR_M32, STUB_OFF_X87_FDIV_M32, STUB_OFF_X87_FDIVR_M32,
@@ -569,8 +612,12 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
     slow[nslow++] = tr_cc; tbz(1, S3, 23, 0); // FSW.ES
 
     if (is_mem) {
-        // S0 holds loaded m32 or m64; unpack to V_S1
-        if (mem64) {
+        // S0 holds loaded m32/m64/int32/int16; unpack to V_S1
+        if (is_int) {
+            if (esc == 6)
+                sbfx(0, S0, S0, 0, 16); // sxth w0, w0
+            E(0x1E620000u | (u32)S0 << 5 | (u32)V_S1); // scvtf d25, w0
+        } else if (mem64) {
             ubfx(1, S4, S0, 52, 11);
             u32 *m_nz = tr_cc; cbz(1, 0, S4, 0);
             lsl_imm(1, S5, S0, 1);
@@ -599,11 +646,7 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
         // Load ST(0) into V_S0
         ubfx(0, S2, S3, 0, 3); // slot_dst = top
         emit_x87_check_tag(S2, false, slow, &nslow);
-        add_reg(1, 0, 0, S5, CTX, S2, 3);
-        ldst(1, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
-        add_reg(1, 0, 0, S5, CTX, S2, 1);
-        ldst(1, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
-        emit_f80_to_d(V_S0, S0, S1, slow, &nslow);
+        emit_x87_load_st_d(S2, V_S0, slow, &nslow);
     } else {
         // Register form: load ST(0) -> V_S0, ST(rm) -> V_S1
         ubfx(0, S2, S3, 0, 3); // top
@@ -611,16 +654,8 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
         add_imm(0, 0, 0, AD, S3, rm);
         ubfx(0, AD, AD, 0, 3); // slot rm
         emit_x87_check_tag(AD, false, slow, &nslow);
-        add_reg(1, 0, 0, S5, CTX, S2, 3);
-        ldst(1, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
-        add_reg(1, 0, 0, S5, CTX, S2, 1);
-        ldst(1, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
-        emit_f80_to_d(dst_is_rm ? V_S1 : V_S0, S0, S1, slow, &nslow);
-        add_reg(1, 0, 0, S5, CTX, AD, 3);
-        ldst(1, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
-        add_reg(1, 0, 0, S5, CTX, AD, 1);
-        ldst(1, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
-        emit_f80_to_d(dst_is_rm ? V_S0 : V_S1, S0, S1, slow, &nslow);
+        emit_x87_load_st_d(S2, dst_is_rm ? V_S1 : V_S0, slow, &nslow);
+        emit_x87_load_st_d(AD, dst_is_rm ? V_S0 : V_S1, slow, &nslow);
         if (dst_is_rm) {
             mov_reg(0, S4, S2);
             mov_reg(0, S2, AD);
@@ -651,15 +686,34 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
         movimm(S4, 1u << 21);
         logic_reg(0, 1, 0, S3, S3, S4);
         *no_pe |= (u32)(tr_cc - no_pe) << 5;
+        emit_d_to_f80(V_S0, slow, &nslow);
+        add_reg(1, 0, 0, S5, CTX, S2, 3);
+        ldst(0, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
+        add_reg(1, 0, 0, S5, CTX, S2, 1);
+        ldst(0, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
+    } else {
+        E(0x9E660000u | (u32)V_S0 << 5 | (u32)S0); // fmov x0, d24
+        if (tr_x87_mode < X87_MODE_FAST) {
+            ubfx(1, S4, S0, 52, 11);
+            u32 *r_nz = tr_cc; cbz(1, 0, S4, 0);
+            lsl_imm(1, S5, S0, 1);
+            slow[nslow++] = tr_cc; cbz(1, 1, S5, 0);
+            u32 *r_ok = tr_cc; b_rel(0);
+            *r_nz |= (u32)(tr_cc - r_nz) << 5;
+            movimm(S5, 2047);
+            logic_reg(0, 2, 0, S5, S5, S4);
+            slow[nslow++] = tr_cc; cbz(0, 0, S5, 0);
+            *r_ok |= (u32)(tr_cc - r_ok);
+        }
+        add_reg(1, 0, 0, S5, CTX, S2, 3);
+        ldst(0, 8, S0, (Addr){.base = S5, .imm = CTX_FP_D_OFFSET});
+        movimm(S1, 1);
+        var_shift(0, 0, S1, S1, S2);
+        ldst(1, 1, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+        logic_reg(0, 1, 0, S5, S5, S1);
+        ldst(0, 1, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
     }
 
-    emit_d_to_f80(V_S0, slow, &nslow);
-
-    // Commit result to dst slot S2
-    add_reg(1, 0, 0, S5, CTX, S2, 3);
-    ldst(0, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
-    add_reg(1, 0, 0, S5, CTX, S2, 1);
-    ldst(0, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
     if (pop) {
         // Clear old top (AD) tag and increment top
         movimm(S1, 1);
@@ -699,8 +753,10 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
 static bool emit_x87_compare(const Insn *in, bool is_mem, bool mem64) {
     u32 esc = in->sub, m = in->opc, reg = (m >> 3) & 7, rm = m & 7;
     int pop_count = 0;
+    bool is_int = false;
     if (is_mem) {
-        if ((esc != 0 && esc != 4) || (reg != 2 && reg != 3))
+        is_int = (esc == 2 || esc == 6);
+        if ((esc != 0 && esc != 4 && !is_int) || (reg != 2 && reg != 3))
             return false;
         pop_count = (reg == 3) ? 1 : 0;
     } else {
@@ -714,7 +770,7 @@ static bool emit_x87_compare(const Insn *in, bool is_mem, bool mem64) {
         } else
             return false;
     }
-    if (tr_x87_stubs_mask & (is_mem ? 0x020u : 0x040u)) {
+    if (!is_int && (tr_x87_stubs_mask & (is_mem ? 0x020u : 0x040u))) {
         if (is_mem)
             emit_x87_stub_call(in, STUB_OFF_X87_CMP_MEM, true, (u32)pop_count | ((u32)mem64 << 2));
         else
@@ -733,7 +789,11 @@ static bool emit_x87_compare(const Insn *in, bool is_mem, bool mem64) {
     emit_x87_guard(slow, &nslow, 0, false);
 
     if (is_mem) {
-        if (mem64) {
+        if (is_int) {
+            if (esc == 6)
+                sbfx(0, S0, S0, 0, 16);
+            E(0x1E620000u | (u32)S0 << 5 | (u32)V_S1); // scvtf d25, w0
+        } else if (mem64) {
             ubfx(1, S4, S0, 52, 11);
             u32 *m_nz = tr_cc; cbz(1, 0, S4, 0);
             lsl_imm(1, S5, S0, 1);
@@ -761,27 +821,15 @@ static bool emit_x87_compare(const Insn *in, bool is_mem, bool mem64) {
         }
         ubfx(0, S2, S3, 0, 3); // top
         emit_x87_check_tag(S2, false, slow, &nslow);
-        add_reg(1, 0, 0, S5, CTX, S2, 3);
-        ldst(1, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
-        add_reg(1, 0, 0, S5, CTX, S2, 1);
-        ldst(1, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
-        emit_f80_to_d(V_S0, S0, S1, slow, &nslow);
+        emit_x87_load_st_d(S2, V_S0, slow, &nslow);
     } else {
         ubfx(0, S2, S3, 0, 3); // top
         emit_x87_check_tag(S2, false, slow, &nslow);
         add_imm(0, 0, 0, AD, S3, rm);
         ubfx(0, AD, AD, 0, 3); // slot rm
         emit_x87_check_tag(AD, false, slow, &nslow);
-        add_reg(1, 0, 0, S5, CTX, S2, 3);
-        ldst(1, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
-        add_reg(1, 0, 0, S5, CTX, S2, 1);
-        ldst(1, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
-        emit_f80_to_d(V_S0, S0, S1, slow, &nslow);
-        add_reg(1, 0, 0, S5, CTX, AD, 3);
-        ldst(1, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
-        add_reg(1, 0, 0, S5, CTX, AD, 1);
-        ldst(1, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
-        emit_f80_to_d(V_S1, S0, S1, slow, &nslow);
+        emit_x87_load_st_d(S2, V_S0, slow, &nslow);
+        emit_x87_load_st_d(AD, V_S1, slow, &nslow);
     }
 
     // All slow checks passed; V_S0 = a, V_S1 = b (both finite doubles).
@@ -1042,6 +1090,162 @@ static bool emit_x87_fcmov(const Insn *in) {
     return true;
 }
 
+// Fast EL0 path for FLD m80 (DB /5): LOAD80 has already put low 64b in S0 and 16b exp in S1.
+static void emit_x87_load_m80(const Insn *in) {
+    u32 *slow[8];
+    int nslow = 0;
+    E(0x9E670000u | (u32)S0 << 5 | (u32)V_S2); // fmov d26, x0
+    E(0x1E270000u | (u32)S1 << 5 | (u32)V_S1); // fmov s25, w1
+    emit_x87_guard(slow, &nslow, 0, false);
+    add_imm(0, 1, 0, S2, S3, 1);
+    ubfx(0, S2, S2, 0, 3);
+    emit_x87_check_tag(S2, true, slow, &nslow); // S1 = tag bit << 8
+    E(0x9E660000u | (u32)V_S2 << 5 | (u32)S0); // fmov x0, d26
+    E(0x1E260000u | (u32)V_S1 << 5 | (u32)S4); // fmov w4, s25
+    add_reg(1, 0, 0, S5, CTX, S2, 3);
+    ldst(0, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, S5, CTX, S2, 1);
+    ldst(0, 2, S4, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
+    // Invalidate fp_d cache bit for S2 and clear fast_all_d (bit 15).
+    ldst(1, 2, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    lsr_imm(0, S0, S1, 8);
+    movimm(S4, 1u << 15);
+    logic_reg(0, 1, 0, S0, S0, S4);
+    logic_reg(0, 0, 1, S5, S5, S0);
+    ldst(0, 2, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    emit_x87_meta(in, true);
+    movimm(S0, (1u << 25) | 7);
+    logic_reg(0, 0, 1, S3, S3, S0);
+    logic_reg(0, 1, 0, S3, S3, S2);
+    logic_reg(0, 1, 0, S3, S3, S1);
+    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+
+    u32 *done = tr_cc; b_rel(0);
+    for (int i = 0; i < nslow; i++) *slow[i] |= (u32)(tr_cc - slow[i]) << 5;
+    E(0x9E660000u | (u32)V_S2 << 5 | (u32)S0);
+    E(0x1E260000u | (u32)V_S1 << 5 | (u32)S1);
+    call_monitor(in);
+    *done |= (u32)(tr_cc - done);
+}
+
+// Fast EL0 path for FSTP m80 (DB /7). AD holds guest address.
+static void emit_x87_store_m80(const Insn *in) {
+    u32 *slow[12];
+    int nslow = 0;
+    emit_x87_guard(slow, &nslow, 0, false);
+    ubfx(0, S2, S3, 0, 3); // top
+    emit_x87_check_tag(S2, false, slow, &nslow);
+    ldst(1, 1, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    var_shift(0, 1, S5, S5, S2);
+    u32 *use_mm = tr_cc; tbz(0, S5, 0, 0);
+    add_reg(1, 0, 0, S5, CTX, S2, 3);
+    ldst(1, 8, S0, (Addr){.base = S5, .imm = CTX_FP_D_OFFSET});
+    E(0x9E670000u | (u32)S0 << 5 | (u32)V_S0); // fmov d24, x0
+    emit_d_to_f80(V_S0, slow, &nslow); // produces S0 = mm, S1 = fp_exp
+    u32 *ready = tr_cc; b_rel(0);
+    x87_land(use_mm);
+    add_reg(1, 0, 0, S5, CTX, S2, 3);
+    ldst(1, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, S5, CTX, S2, 1);
+    ldst(1, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
+    *ready |= (u32)(tr_cc - ready);
+
+    Addr a = {.base = AD}, hi = {.base = AD, .imm = 8};
+    ldst(1, 8, S4, a);
+    ldst(0, 8, S4, a);
+    ldst(0, 2, S1, hi);
+    ldst(0, 8, S0, a);
+
+    movimm(S1, 1);
+    var_shift(0, 0, S1, S1, S2);
+    ldst(1, 1, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    logic_reg(0, 0, 1, S5, S5, S1);
+    ldst(0, 1, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    lsl_imm(0, S1, S1, 8);
+    logic_reg(0, 0, 1, S3, S3, S1);
+    add_imm(0, 0, 0, S2, S2, 1);
+    ubfx(0, S2, S2, 0, 3);
+    movimm(S0, (1u << 25) | 7);
+    logic_reg(0, 0, 1, S3, S3, S0);
+    logic_reg(0, 1, 0, S3, S3, S2);
+    emit_x87_meta(in, true);
+    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+
+    u32 *done = tr_cc; b_rel(0);
+    for (int i = 0; i < nslow; i++) *slow[i] |= (u32)(tr_cc - slow[i]) << 5;
+    call_monitor(in);
+    ldst(1, 8, S4, a);
+    ldst(0, 8, S4, a);
+    ldst(0, 2, S1, hi);
+    ldst(0, 8, S0, a);
+    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    *done |= (u32)(tr_cc - done);
+}
+
+static void emit_x87_inc_dec_stp(const Insn *in, bool inc) {
+    u32 *slow[4];
+    int nslow = 0;
+    emit_x87_guard(slow, &nslow, 0, false);
+    ubfx(0, S2, S3, 0, 3);
+    add_imm(0, inc ? 0 : 1, 0, S2, S2, 1);
+    ubfx(0, S2, S2, 0, 3);
+    movimm(S0, (1u << 25) | 7);
+    logic_reg(0, 0, 1, S3, S3, S0);
+    logic_reg(0, 1, 0, S3, S3, S2);
+    emit_x87_meta(in, false);
+    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    u32 *done = tr_cc; b_rel(0);
+    for (int i = 0; i < nslow; i++) *slow[i] |= (u32)(tr_cc - slow[i]) << 5;
+    call_monitor(in);
+    *done |= (u32)(tr_cc - done);
+}
+
+static void emit_x87_fnclex(const Insn *in) {
+    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
+    movimm(S5, 0xC);
+    logic_reg(1, 0, 0, S1, S1, S5);
+    u32 *s0 = tr_cc; cbz(1, 1, S1, 0);
+    ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    u32 *s1 = tr_cc; tbz(1, S3, 23, 0); // if FSW.ES was set, let monitor recompute x87_fast
+    movimm(S0, 0x80FF0000u);
+    logic_reg(0, 0, 1, S3, S3, S0);
+    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    u32 *done = tr_cc; b_rel(0);
+    *s0 |= (u32)(tr_cc - s0) << 5;
+    x87_land(s1);
+    call_monitor(in);
+    *done |= (u32)(tr_cc - done);
+}
+
+static void emit_x87_fninit(const Insn *in) {
+    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
+    movimm(S5, 0xC);
+    logic_reg(1, 0, 0, S1, S1, S5);
+    u32 *s0 = tr_cc; cbz(1, 1, S1, 0);
+    E(0xD53B4400u | S1); // mrs x1, fpcr
+    movimm(S5, 3ULL << 22);
+    logic_reg(1, 0, 0, S1, S1, S5);
+    u32 *s1 = tr_cc; cbz(1, 1, S1, 0);
+    movimm(S0, 0x37Fu);
+    ldst(0, 2, S0, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
+    ldst(0, 4, XZR, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    ldst(0, 2, XZR, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fop)});
+    ldst(0, 8, XZR, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fip)});
+    ldst(0, 8, XZR, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fdp)});
+    ldst(0, 2, XZR, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcs)});
+    ldst(0, 2, XZR, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fds)});
+    u32 fast_val = (tr_x87_mode == X87_MODE_ACCURATE) ? 0x0D00u
+                 : (tr_x87_mode == X87_MODE_BALANCED) ? 0x7F00u
+                                                      : 0xFF00u;
+    movimm(S0, fast_val);
+    ldst(0, 4, S0, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    u32 *done = tr_cc; b_rel(0);
+    *s0 |= (u32)(tr_cc - s0) << 5;
+    *s1 |= (u32)(tr_cc - s1) << 5;
+    call_monitor(in);
+    *done |= (u32)(tr_cc - done);
+}
+
 void emit_x87(const Insn *in) {
     if (in->rm_reg) {
         if (in->sub == 8) { // fwait
@@ -1120,6 +1324,18 @@ void emit_x87(const Insn *in) {
             emit_x87_stub_call(in, STUB_OFF_X87_FCOMI, true, (in->sub == 7 ? 1u : 0u) | ((in->opc & 7u) << 2));
             return;
         }
+        if ((tr_hybrid || tr_x87_stubs_mask) && in->sub == 1 && (in->opc == 0xF6 || in->opc == 0xF7)) {
+            emit_x87_inc_dec_stp(in, in->opc == 0xF7);
+            return;
+        }
+        if ((tr_hybrid || tr_x87_stubs_mask) && in->sub == 3 && in->opc == 0xE2) {
+            emit_x87_fnclex(in);
+            return;
+        }
+        if ((tr_hybrid || tr_x87_stubs_mask) && in->sub == 3 && in->opc == 0xE3) {
+            emit_x87_fninit(in);
+            return;
+        }
         if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_fcmov(in))
             return;
         if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_reg_simple(in))
@@ -1180,10 +1396,18 @@ void emit_x87(const Insn *in) {
         emit_x87_store_normal(in, in->sub == 5, reg == 3);
         return;
     }
-    if ((tr_hybrid || tr_x87_stubs_mask) && (in->sub == 0 || in->sub == 4) && emit_x87_compare(in, true, in->sub == 4)) {
+    if ((tr_hybrid || tr_x87_stubs_mask) && (in->sub == 0 || in->sub == 4 || in->sub == 2 || in->sub == 6) && emit_x87_compare(in, true, in->sub == 4)) {
         return;
     }
-    if ((tr_hybrid || tr_x87_stubs_mask) && (in->sub == 0 || in->sub == 4) && emit_x87_arith_f64(in, true, in->sub == 4)) {
+    if ((tr_hybrid || tr_x87_stubs_mask) && (in->sub == 0 || in->sub == 4 || in->sub == 2 || in->sub == 6) && emit_x87_arith_f64(in, true, in->sub == 4)) {
+        return;
+    }
+    if (tr_x87_mode >= X87_MODE_BALANCED && in->sub == 3 && reg == 5) { // fld m80
+        emit_x87_load_m80(in);
+        return;
+    }
+    if (tr_x87_mode >= X87_MODE_BALANCED && in->sub == 3 && reg == 7) { // fstp m80
+        emit_x87_store_m80(in);
         return;
     }
     if ((tr_hybrid || tr_x87_stubs_mask) && in->sub == 3 && reg == 0) { // fild m32 (DB /0)
@@ -2932,6 +3156,8 @@ stop_scan:
 // (x87_fast[7:0]), the CR4 and EFER settings it leaves to QEMU, and an MXCSR image it must refuse. S0: the image.
 // Returns the branch over the monitor call, for the caller to land.
 u32 *emit_fx_inline(bool save, bool wide) {
+    if (tr_x87_resident)
+        return NULL;
     enum { MRS_FPSR = 0xD53B4420u, MSR_FPSR = 0xD51B4420u, MSR_FPCR = 0xD51B4400u, STP = 0xA9000000u, LDP = 0xA9400000u, STR_Q = 0x3D800000u, LDR_Q = 0x3DC00000u };
     Addr state = {.base = CTX, .imm = offsetof(EngineCtx, fp_top)}; // top, tags, fsw, fcw and fop: eight bytes together
     Addr fip = {.base = CTX, .imm = offsetof(EngineCtx, fip)}, fdp = {.base = CTX, .imm = offsetof(EngineCtx, fdp)};

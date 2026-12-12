@@ -22,6 +22,10 @@ void mon_fp_restore(void *);
 void mon_fp_save_all(void *);
 void mon_ymm_save(void *);
 void mon_ymm_restore(void *);
+void mon_x87_spill(void *);
+void mon_x87_reload(const void *);
+void mon_xmm8_15_save(void *);
+void mon_xmm8_15_restore(const void *);
 _Static_assert(YMM_PINNED == 8 && V_YMM_HI == 16, "update mon_ymm_save and mon_ymm_restore in Monitor/vectors.s");
 void mon_enter_guest(void);
 _Noreturn void mon_restart(void);
@@ -110,6 +114,12 @@ static inline void pool_zero_page(u64 *p) {
     }
 }
 
+#define POOL_SLAB_CAP 32u
+#define POOL_SLAB_BATCH 16u
+#define RMAP_SLAB_CAP 128u
+#define RMAP_SLAB_BATCH 64u
+#define MAX_CONC_MIRRORS MAX_VIEWS
+
 // ---- One vCPU's own state ----
 // x18 picks the vCPU. EngineCtx is reachable from EL0, so what the monitor keeps for itself sits at a fixed distance from it, in EL1 memory, with the stack at the
 // slot's top. The defines keep the old names: this state was statics, and a static in this file is now shared by every vCPU, so it must either move here or be locked.
@@ -193,7 +203,29 @@ typedef struct {
     u64 pt_old, retain_cr3, retain_slot[4], retain_val[4];
     bool pt_old_valid;
     u32 retain_n;
+    // Fine-grained concurrent shadow PT state (per-vCPU; read_active isolated on its own cache line).
+    u32 read_active __attribute__((aligned(64)));
+    u32 read_depth;
+    u32 held_mirror_cnt;
+    u32 held_mirror_locks[2];
+    u32 held_pt_cnt;
+    u16 held_pt_locks[MAX_VIEWS];
+    u32 held_rmap_lock; // bucket + 1, or 0
+    u32 held_rmap2m_lock; // bucket + 1, or 0
+    u8 held_pool_alloc_lock;
+    u8 held_rmap_alloc_lock;
+    u8 held_rmap2m_alloc_lock;
+    u8 in_zap_table_local;
+    u32 pool_slab_cnt;
+    u32 pool_slab[32];
+    u32 rmap_slab_cnt;
+    u32 rmap_slab[128];
+    u64 wow64_xmm8_15[8][2] __attribute__((aligned(16)));
+    bool wow64_xmm_saved;
+    u32 l1_user_view;
+    u64 l1_gen;
 } MonCpu;
+_Static_assert(MAX_CONC_MIRRORS == MAX_VIEWS && POOL_SLAB_CAP == 32 && RMAP_SLAB_CAP == 128, "MonCpu slab/lock sizes");
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
 _Static_assert(OFF_MON_CPU + MAX_VCPUS * CTX_SLOT <= OFF_PT, "per-vCPU slots run past their region");
@@ -222,54 +254,303 @@ typedef struct HvFastStimer HvFastStimer;
 #define xfl (me->xfl)
 
 // ---- Shared state ----
-// One lock over views, the shadow pool, rmap, mirrors and page_info, with no cost beyond a load at one vCPU.
-// Nested takers just count, and `stop` lets go, since it abandons the stack that took it.
-// FIFO admission bounds reacquisition starvation: a busy vCPU must not keep
-// overtaking the compositor's vCPU during cold translation/page-table bursts.
-// At most MAX_VCPUS tickets are outstanding, so equality remains valid across
-// u32 wrap. Reentrance and abandoned-stack release consume only the outer ticket.
-static u32 mon_next_ticket __attribute__((aligned(128)));
-static u32 mon_serving_ticket __attribute__((aligned(128)));
+// Two-tier / 5-level deadlock-free shadow PT lock hierarchy:
+//   Level 0: Distributed per-vCPU Dekker RW-lock (`mon_lock` = exclusive writer, `mon_read_lock` = zero-contention reader).
+//   Level 1: Striped guest-PT-frame mirror seqlocks (`mirror_locks[1024]`).
+//   Level 2: Striped per-(view, 2 MiB VA) shadow-slot locks (`pt_locks[1024]`), acquired in ascending bucket order.
+//   Level 3: Striped reverse-map frame locks (`rmap_locks[1024]`, `rmap2m_locks[256]`).
+//   Level 4: Leaf-only global slab-refill locks (`pool_alloc_lock`, `rmap_alloc_lock`, `rmap2m_alloc_lock`).
+// Setting LC_HVDBT_GLOBAL_MON_LOCK=1 (c->global_mon_lock) forces every path back to exclusive `mon_lock`.
+static u32 mon_lock_word __attribute__((aligned(64)));
+static u32 mon_lock_owner __attribute__((aligned(64)));
+static u32 pool_alloc_lock_word __attribute__((aligned(64)));
+static u32 rmap_alloc_lock_word __attribute__((aligned(64)));
+static u32 rmap2m_alloc_lock_word __attribute__((aligned(64)));
+static u64 l1_view_gen[MAX_VIEWS];
+static u32 split_cas_lock __attribute__((aligned(64)));
 static inline void hostcall(u64 code);
 static void inv_batch_flush(void);
 static void flush_pending_view_forgets(void);
 static void flush_pending_view_drops(void);
+_Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
 #define smp (c0->vcpu_count > 1)
-static inline void mon_lock(void) {
-    if (!smp || me->lock_depth++)
+
+typedef struct {
+    u32 word;
+    u32 pad[15];
+} __attribute__((aligned(64))) PadLock;
+_Static_assert(sizeof(PadLock) == 64, "PadLock must be one 64-byte cache line");
+
+#define PT_LOCK_BUCKETS 1024u
+#define MIRROR_LOCK_BUCKETS 1024u
+#define RMAP_LOCK_BUCKETS 1024u
+#define RMAP2M_LOCK_BUCKETS 256u
+#define PT_LOCKS_OFF OFF_STRIPED_LOCKS
+#define MIRROR_LOCKS_OFF (PT_LOCKS_OFF + (u64)PT_LOCK_BUCKETS * 64ULL)
+#define RMAP_LOCKS_OFF (MIRROR_LOCKS_OFF + (u64)MIRROR_LOCK_BUCKETS * 64ULL)
+#define RMAP2M_LOCKS_OFF (RMAP_LOCKS_OFF + (u64)RMAP_LOCK_BUCKETS * 64ULL)
+_Static_assert(RMAP2M_LOCKS_OFF + (u64)RMAP2M_LOCK_BUCKETS * 64ULL <= PRIV_SIZE, "striped locks overflow PRIV_SIZE");
+
+static PadLock *const pt_locks = (PadLock *)(PRIV_VA + PT_LOCKS_OFF);
+static PadLock *const mirror_locks = (PadLock *)(PRIV_VA + MIRROR_LOCKS_OFF);
+static PadLock *const rmap_locks = (PadLock *)(PRIV_VA + RMAP_LOCKS_OFF);
+static PadLock *const rmap2m_locks = (PadLock *)(PRIV_VA + RMAP2M_LOCKS_OFF);
+
+static inline u32 pt_lock_bucket(u32 view, u64 va_2m) {
+    return ((u32)(va_2m ^ (va_2m >> 10) ^ (va_2m >> 20)) ^ (view * 131u)) & (PT_LOCK_BUCKETS - 1u);
+}
+static inline u32 mirror_lock_bucket(u32 fr) {
+    return (fr ^ (fr >> 10)) & (MIRROR_LOCK_BUCKETS - 1u);
+}
+static inline u32 rmap_lock_bucket(u32 fr) {
+    return (fr ^ (fr >> 10)) & (RMAP_LOCK_BUCKETS - 1u);
+}
+static inline u32 rmap2m_lock_bucket(u32 fr2m) {
+    return fr2m & (RMAP2M_LOCK_BUCKETS - 1u);
+}
+
+static inline void spin_seq_lock(u32 *word) {
+    u32 s = __atomic_load_n(word, __ATOMIC_RELAXED) & ~1u;
+    if (__builtin_expect(__atomic_compare_exchange_n(word, &s, s + 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
         return;
-    u64 waiting_from = 0, last_yield = 0;
-    u32 ticket = __atomic_fetch_add(&mon_next_ticket, 1, __ATOMIC_RELAXED);
+    u64 waiting_from = RSR(cntvct_el0), last_yield = waiting_from;
     for (u32 spins = 1;; spins++) {
-        u32 serving = __atomic_load_n(&mon_serving_ticket, __ATOMIC_ACQUIRE);
-        if (serving == ticket) {
-            if (waiting_from)
-                __atomic_fetch_add(&c0->stat_mon_wait, RSR(cntvct_el0) - waiting_from, __ATOMIC_RELAXED); // all vCPUs' time, for the tally
-            me->lock_from = RSR(cntvct_el0);
-            me->lock_site = 0;
+        s = __atomic_load_n(word, __ATOMIC_RELAXED);
+        if (!(s & 1u) &&
+            __atomic_compare_exchange_n(word, &s, s + 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_fetch_add(&c0->stat_mon_wait, RSR(cntvct_el0) - waiting_from, __ATOMIC_RELAXED);
             return;
         }
-        if (!waiting_from)
-            waiting_from = last_yield = RSR(cntvct_el0);
-        __asm__ volatile("isb");
-        if (!(spins & 0xFF)) {
+        __asm__ volatile("yield");
+        if (!(spins & 0xFFF)) {
             u64 now = RSR(cntvct_el0);
-            // Break ticket-lock convoy: wait >= 500 us (12000 ticks) before HC_YIELD,
-            // and keep the next-in-line waiter awake for 1 ms (24000 ticks) so it grabs
-            // the lock immediately on release instead of sleeping 60 us in sched_yield().
-            u32 dist = ticket - serving;
-            u64 thresh = (dist == 1 && (now - waiting_from) < 24000) ? 24000 : 12000;
-            if (now - last_yield >= thresh) {
+            if (now - last_yield >= 12000) {
                 last_yield = now;
                 hostcall(HC_YIELD);
             }
         }
     }
 }
+static inline void spin_seq_unlock(u32 *word) {
+    u32 next_seq = __atomic_load_n(word, __ATOMIC_RELAXED) + 1u;
+    __atomic_store_n(word, next_seq, __ATOMIC_RELEASE);
+}
+
+static inline void mirror_lock_acquire(u32 b) {
+    if (!smp || me->lock_depth)
+        return;
+    spin_seq_lock(&mirror_locks[b].word);
+    me->held_mirror_locks[0] = b;
+    me->held_mirror_cnt = 1u;
+}
+static inline void mirror_lock_acquire_many(const u32 *buckets, u32 cnt) {
+    if (!smp || me->lock_depth)
+        return;
+    for (u32 i = 0; i < cnt; i++) {
+        spin_seq_lock(&mirror_locks[buckets[i]].word);
+        me->held_mirror_locks[me->held_mirror_cnt++] = buckets[i];
+    }
+}
+static inline void mirror_locks_release_all(void) {
+    while (me->held_mirror_cnt) {
+        u32 b = me->held_mirror_locks[--me->held_mirror_cnt];
+        spin_seq_unlock(&mirror_locks[b].word);
+    }
+}
+static inline void mirror_lock_release(void) { mirror_locks_release_all(); }
+static inline void pt_lock_acquire_one(u32 b) {
+    if (!smp || me->lock_depth)
+        return;
+    spin_seq_lock(&pt_locks[b].word);
+    me->held_pt_locks[0] = (u16)b;
+    me->held_pt_cnt = 1u;
+}
+static inline void pt_lock_acquire_bitset(const u64 *bmask) {
+    if (!smp || me->lock_depth)
+        return;
+    for (u32 w = 0; w < PT_LOCK_BUCKETS / 64u; w++) {
+        u64 m = bmask[w];
+        while (m) {
+            u32 bit = (u32)__builtin_ctzll(m);
+            m &= m - 1ULL;
+            u32 b = (w << 6) | bit;
+            spin_seq_lock(&pt_locks[b].word);
+            me->held_pt_locks[me->held_pt_cnt++] = (u16)b;
+        }
+    }
+}
+static inline void pt_locks_release_all(void) {
+    while (me->held_pt_cnt) {
+        u32 b = me->held_pt_locks[--me->held_pt_cnt];
+        spin_seq_unlock(&pt_locks[b].word);
+    }
+}
+static inline void rmap_lock_acquire(u32 b) {
+    if (!smp || me->lock_depth)
+        return;
+    spin_seq_lock(&rmap_locks[b].word);
+    me->held_rmap_lock = b + 1u;
+}
+static inline void rmap_lock_release(void) {
+    if (me->held_rmap_lock) {
+        u32 b = me->held_rmap_lock - 1u;
+        me->held_rmap_lock = 0;
+        spin_seq_unlock(&rmap_locks[b].word);
+    }
+}
+static inline void rmap2m_lock_acquire(u32 b) {
+    if (!smp || me->lock_depth)
+        return;
+    spin_seq_lock(&rmap2m_locks[b].word);
+    me->held_rmap2m_lock = b + 1u;
+}
+static inline void rmap2m_lock_release(void) {
+    if (me->held_rmap2m_lock) {
+        u32 b = me->held_rmap2m_lock - 1u;
+        me->held_rmap2m_lock = 0;
+        spin_seq_unlock(&rmap2m_locks[b].word);
+    }
+}
+static inline void pool_alloc_lock_acquire(void) {
+    if (!smp || me->lock_depth)
+        return;
+    spin_seq_lock(&pool_alloc_lock_word);
+    me->held_pool_alloc_lock = 1u;
+}
+static inline void pool_alloc_lock_release(void) {
+    if (me->held_pool_alloc_lock) {
+        me->held_pool_alloc_lock = 0;
+        spin_seq_unlock(&pool_alloc_lock_word);
+    }
+}
+static inline void rmap_alloc_lock_acquire(void) {
+    if (!smp || me->lock_depth)
+        return;
+    spin_seq_lock(&rmap_alloc_lock_word);
+    me->held_rmap_alloc_lock = 1u;
+}
+static inline void rmap_alloc_lock_release(void) {
+    if (me->held_rmap_alloc_lock) {
+        me->held_rmap_alloc_lock = 0;
+        spin_seq_unlock(&rmap_alloc_lock_word);
+    }
+}
+static inline void rmap2m_alloc_lock_acquire(void) {
+    if (!smp || me->lock_depth)
+        return;
+    spin_seq_lock(&rmap2m_alloc_lock_word);
+    me->held_rmap2m_alloc_lock = 1u;
+}
+static inline void rmap2m_alloc_lock_release(void) {
+    if (me->held_rmap2m_alloc_lock) {
+        me->held_rmap2m_alloc_lock = 0;
+        spin_seq_unlock(&rmap2m_alloc_lock_word);
+    }
+}
+
+static inline void mon_read_lock(void) {
+    if (!smp || me->lock_depth)
+        return;
+    if (me->read_depth++)
+        return;
+    if (__builtin_expect(!(__atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) & 1u), 1)) {
+        // Dekker pair with mon_lock(): SEQ_CST store (STLR) + SEQ_CST load (LDAR) ordered on ARMv8.
+        __atomic_store_n(&me->read_active, 1u, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(!(__atomic_load_n(&mon_lock_word, __ATOMIC_SEQ_CST) & 1u), 1))
+            return;
+        __atomic_store_n(&me->read_active, 0u, __ATOMIC_RELEASE);
+    }
+    u64 waiting_from = RSR(cntvct_el0), last_yield = waiting_from;
+    for (u32 spins = 1;; spins++) {
+        if (!(__atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) & 1u)) {
+            __atomic_store_n(&me->read_active, 1u, __ATOMIC_SEQ_CST);
+            if (!(__atomic_load_n(&mon_lock_word, __ATOMIC_SEQ_CST) & 1u)) {
+                __atomic_fetch_add(&c0->stat_mon_wait, RSR(cntvct_el0) - waiting_from, __ATOMIC_RELAXED);
+                return;
+            }
+            __atomic_store_n(&me->read_active, 0u, __ATOMIC_RELEASE);
+        }
+        __asm__ volatile("yield");
+        if (!(spins & 0xFFF)) {
+            u64 now = RSR(cntvct_el0);
+            if (now - last_yield >= 12000) {
+                last_yield = now;
+                hostcall(HC_YIELD);
+            }
+        }
+    }
+}
+static inline void mon_read_unlock(void) {
+    if (!smp || me->lock_depth)
+        return;
+    if (me->read_depth && !--me->read_depth)
+        __atomic_store_n(&me->read_active, 0u, __ATOMIC_RELEASE);
+}
+
+static inline void mon_lock(void) {
+    if (!smp || me->lock_depth++)
+        return;
+    if (me->read_depth)
+        stop(STOP_MONITOR_FAULT, 0, 0x10cd, me->read_depth, c->elr);
+    u64 waiting_from = 0, last_yield = 0;
+    // mon_lock_word is a TTAS writer seqlock: even = no exclusive writer, odd = writer active.
+    u32 s = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) & ~1u;
+    if (__builtin_expect(__atomic_compare_exchange_n(&mon_lock_word, &s, s + 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED), 1)) {
+        __atomic_store_n(&mon_lock_owner, cpu_index(), __ATOMIC_RELAXED);
+    } else {
+        waiting_from = last_yield = RSR(cntvct_el0);
+        for (u32 spins = 1;; spins++) {
+            s = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED);
+            if (!(s & 1u) &&
+                __atomic_compare_exchange_n(&mon_lock_word, &s, s + 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&mon_lock_owner, cpu_index(), __ATOMIC_RELAXED);
+                break;
+            }
+            __asm__ volatile("yield");
+            if (!(spins & 0xFFF)) {
+                u64 now = RSR(cntvct_el0);
+                if (now - last_yield >= 12000) {
+                    last_yield = now;
+                    hostcall(HC_YIELD);
+                }
+            }
+        }
+    }
+    if (!c->global_mon_lock) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        u32 my_cpu = cpu_index();
+        u32 ncpus = c0->vcpu_count;
+        for (u32 cpu = 0; cpu < ncpus; cpu++) {
+            if (cpu == my_cpu)
+                continue;
+            MonCpu *om = (MonCpu *)(PRIV_VA + OFF_MON_CPU + (u64)cpu * CTX_SLOT);
+            if (__builtin_expect(__atomic_load_n(&om->read_active, __ATOMIC_SEQ_CST) != 0, 0)) {
+                if (!waiting_from)
+                    waiting_from = last_yield = RSR(cntvct_el0);
+                for (u32 rspins = 1; __atomic_load_n(&om->read_active, __ATOMIC_ACQUIRE) != 0; rspins++) {
+                    __asm__ volatile("yield");
+                    if (!(rspins & 0xFFF)) {
+                        u64 now = RSR(cntvct_el0);
+                        if (now - last_yield >= 12000) {
+                            last_yield = now;
+                            hostcall(HC_YIELD);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    u64 now = RSR(cntvct_el0);
+    if (waiting_from)
+        __atomic_fetch_add(&c0->stat_mon_wait, now - waiting_from, __ATOMIC_RELAXED);
+    me->lock_from = now;
+    me->lock_site = 0;
+}
 static inline void mon_unlock(void) {
     if (smp && me->lock_depth && !--me->lock_depth) {
         __atomic_fetch_add(&c0->stat_mon_hold[me->lock_site], RSR(cntvct_el0) - me->lock_from, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&mon_serving_ticket, 1, __ATOMIC_RELEASE);
+        u32 next_seq = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&mon_lock_word, next_seq, __ATOMIC_RELEASE);
         if (c->inv_count)
             inv_batch_flush();
         if (me->pending_forget_count)
@@ -284,10 +565,30 @@ static inline void mon_unlock(void) {
         if (smp && !me->lock_depth) \
             stop(STOP_MONITOR_FAULT, 0, 0x10cc, 0, c->elr); \
     } while (0)
+#define LOCK_OR_READ_REQUIRED() \
+    do { \
+        if (smp && !me->lock_depth && !me->read_depth) \
+            stop(STOP_MONITOR_FAULT, 0, 0x10ce, 0, c->elr); \
+    } while (0)
 static inline void mon_unlock_all(void) {
-    if (smp && me->lock_depth) {
+    if (!smp)
+        return;
+    // Release any fine-grained locks strictly in reverse lock-hierarchy order (4 -> 3 -> 2 -> 1 -> 0).
+    rmap2m_alloc_lock_release();
+    rmap_alloc_lock_release();
+    pool_alloc_lock_release();
+    rmap2m_lock_release();
+    rmap_lock_release();
+    pt_locks_release_all();
+    mirror_lock_release();
+    if (me->read_depth) {
+        me->read_depth = 0;
+        __atomic_store_n(&me->read_active, 0u, __ATOMIC_RELEASE);
+    }
+    if (me->lock_depth) {
         me->lock_depth = 0;
-        __atomic_fetch_add(&mon_serving_ticket, 1, __ATOMIC_RELEASE);
+        u32 next_seq = __atomic_load_n(&mon_lock_word, __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&mon_lock_word, next_seq, __ATOMIC_RELEASE);
         if (c->inv_count)
             inv_batch_flush();
         if (me->pending_forget_count)
@@ -297,12 +598,11 @@ static inline void mon_unlock_all(void) {
     }
 }
 // Bumped when blocks die, so that every other vCPU drops its return stacks at its next way out of the monitor, which any x86 serialising event or interrupt passes through.
-static u32 rs_epoch_shared;
-// Monotonic sequence bumped under mon_lock on every page-table mutation or view/shadow drop so handle_data_abort can reuse its unlocked x86_walk safely.
+static u32 rs_epoch_shared __attribute__((aligned(64)));
+// Monotonic sequence bumped on every page-table mutation or view/shadow drop so handle_data_abort can reuse its unlocked x86_walk safely.
 static u64 pt_write_seq;
 
 // ---- Host calls ----
-_Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
 
 static inline void hostcall(u64 code) {
     if (code != HC_CPUID)
@@ -455,17 +755,124 @@ static inline bool is_direct(u64 gpa) {
 }
 
 
+#define POOL_MARGIN 16u
+#define POOL_CONC_RESERVE (POOL_MARGIN + MAX_VCPUS * 4u)
+
+static inline bool pool_slab_enabled(void) {
+    u32 limit = c->pool_limit ? c->pool_limit : POOL_PAGES;
+    return smp && !c->global_mon_lock && limit >= 1024u;
+}
+
+static void pool_drain_all_slabs(void) {
+    LOCK_REQUIRED();
+    u32 ncpus = smp ? c0->vcpu_count : 1u;
+    for (u32 cpu = 0; cpu < ncpus; cpu++) {
+        MonCpu *m = (MonCpu *)(PRIV_VA + OFF_MON_CPU + (u64)cpu * CTX_SLOT);
+        while (m->pool_slab_cnt) {
+            u32 idx = m->pool_slab[--m->pool_slab_cnt];
+            *(u32 *)pool_page(idx) = pool_free_head;
+            pool_free_head = idx + 1u;
+            pool_free_count++;
+        }
+    }
+}
+
+static bool pool_pop_page_concurrent(u32 *idx_out) {
+    LOCK_OR_READ_REQUIRED();
+    if (me->pool_slab_cnt) {
+        *idx_out = me->pool_slab[--me->pool_slab_cnt];
+        return true;
+    }
+    u32 limit = c->pool_limit ? c->pool_limit : POOL_PAGES;
+    pool_alloc_lock_acquire();
+    u32 avail = pool_free_count + (limit > pool_next ? limit - pool_next : 0u);
+    if (avail <= POOL_CONC_RESERVE) {
+        pool_alloc_lock_release();
+        return false;
+    }
+    u32 want = pool_slab_enabled() ? POOL_SLAB_BATCH : 1u;
+    u32 can = avail - POOL_CONC_RESERVE;
+    if (want > can)
+        want = can;
+    u32 got = 0, first = 0;
+    while (got < want) {
+        u32 idx;
+        if (pool_free_head) {
+            idx = pool_free_head - 1u;
+            pool_free_head = *(u32 *)pool_page(idx);
+            pool_free_count--;
+        } else if (pool_next < limit) {
+            idx = pool_next++;
+        } else {
+            break;
+        }
+        if (got == 0) {
+            first = idx;
+        } else if (me->pool_slab_cnt < POOL_SLAB_CAP) {
+            me->pool_slab[me->pool_slab_cnt++] = idx;
+        } else {
+            *(u32 *)pool_page(idx) = pool_free_head;
+            pool_free_head = idx + 1u;
+            pool_free_count++;
+            break;
+        }
+        got++;
+    }
+    pool_alloc_lock_release();
+    if (!got)
+        return false;
+    *idx_out = first;
+    return true;
+}
+
+static void pool_push_page_concurrent(u32 idx) {
+    LOCK_OR_READ_REQUIRED();
+    if (pool_slab_enabled() && !me->lock_depth) {
+        if (me->pool_slab_cnt < POOL_SLAB_CAP) {
+            me->pool_slab[me->pool_slab_cnt++] = idx;
+            return;
+        }
+        pool_alloc_lock_acquire();
+        *(u32 *)pool_page(idx) = pool_free_head;
+        pool_free_head = idx + 1u;
+        pool_free_count++;
+        for (u32 k = 0; k < POOL_SLAB_BATCH && me->pool_slab_cnt; k++) {
+            u32 p = me->pool_slab[--me->pool_slab_cnt];
+            *(u32 *)pool_page(p) = pool_free_head;
+            pool_free_head = p + 1u;
+            pool_free_count++;
+        }
+        pool_alloc_lock_release();
+        return;
+    }
+    pool_alloc_lock_acquire();
+    *(u32 *)pool_page(idx) = pool_free_head;
+    pool_free_head = idx + 1u;
+    pool_free_count++;
+    pool_alloc_lock_release();
+}
+
 static u32 pool_alloc(u32 view, u32 level, u64 guest_table, u64 va_base) {
     LOCK_REQUIRED();
+    u32 limit = c->pool_limit ? c->pool_limit : POOL_PAGES;
     u32 idx;
-    if (pool_free_head) {
+    if (me->pool_slab_cnt) {
+        idx = me->pool_slab[--me->pool_slab_cnt];
+    } else if (pool_free_head) {
         idx = pool_free_head - 1;
         pool_free_head = *(u32 *)pool_page(idx);
         pool_free_count--;
-    } else if (pool_next < (c->pool_limit ? c->pool_limit : POOL_PAGES)) {
+    } else if (pool_next < limit) {
         idx = pool_next++;
     } else {
-        stop(STOP_SHADOW_FULL, 0, 1, pool_next, 0); // pool_reclaim runs first on every path that allocates
+        pool_drain_all_slabs();
+        if (pool_free_head) {
+            idx = pool_free_head - 1;
+            pool_free_head = *(u32 *)pool_page(idx);
+            pool_free_count--;
+        } else {
+            stop(STOP_SHADOW_FULL, 0, 1, pool_next, 0); // pool_reclaim runs first on every path that allocates
+        }
     }
     pool_zero_page(pool_page(idx));
     ShadowDesc *d = &desc[idx];
@@ -529,9 +936,19 @@ static inline u32 view_asid(u32 v) {
     return asid8 ? (u32)(__atomic_load_n(&views[v].asid_id, __ATOMIC_RELAXED) & ASID8_MASK) : v + 1;
 }
 
+// ---- x86 mode helpers ----
+static inline bool is_legacy32(void) { return !(c->efer & (1ULL << 10)); } // MSR_EFER.LMA == 0
+static inline bool is_pae32(void) { return is_legacy32() && (c->cr4 & (1ULL << 5)); }
+static inline bool is_nonpae32(void) { return is_legacy32() && !(c->cr4 & (1ULL << 5)); }
+static inline bool view_is_legacy32(u32 vmode) { return (vmode & 16u) != 0; }
+static inline bool view_is_pae32(u32 vmode) { return (vmode & 48u) == 48u; }
+static inline bool view_is_nonpae32(u32 vmode) { return (vmode & 48u) == 16u; }
+static inline u8 view_walk_mode(u32 vmode) { return !view_is_legacy32(vmode) ? 0u : (view_is_pae32(vmode) ? 1u : 2u); }
+
 // ---- x86 page walk ----
 typedef struct {
     bool ok;
+    u8 walk_mode; // 0=long64, 1=pae32, 2=nonpae32
     u32 fault_err; // x86 page-fault error code when !ok
     u64 gpa; // of the addressed byte
     u64 *leaf; // alias pointer to the leaf entry
@@ -551,12 +968,191 @@ static inline bool canonical(u64 va) { return (u64)((i64)(va << 16) >> 16) == va
 static void track_root(View *v, u64 va, const Walk *w);
 // walk_any_tables: the tables may be a dead process's, freed and poisoned: a slot pointing outside RAM just ends the walk
 
-static Walk x86_walk(u64 cr3, u64 va, u32 access, bool set_ad) {
+static Walk x86_walk_mode(u64 cr3, u64 va, u32 access, bool set_ad, u8 mode) {
     Walk w = {0};
+    w.walk_mode = mode;
     w.user = true;
     w.write = true;
     w.all_tracked = true;
     w.fault_err = access & (2 | 4 | 16);
+    if (mode == 1) {
+        // 32-bit PAE paging: 32-byte-aligned 4-entry PDPT (level 2), 512x8B PD (level 1, 2 MiB PS), 512x8B PT (level 0).
+        va = (u32)va;
+        bool nxe = (c->efer & (1ULL << 11)) != 0;
+        if (!nxe && !(c->cr4 & (1ULL << 20)))
+            w.fault_err &= ~16u;
+        u64 pdpt = cr3 & 0xffffffe0ULL;
+        if (!is_ram(pdpt)) {
+            if (walk_any_tables)
+                return w;
+            stop(STOP_UNSUPPORTED, 0, 1, pdpt, va);
+        }
+        if (!(page_info[pdpt >> 12] & PI_PT))
+            w.all_tracked = false;
+        u64 *ep2 = (u64 *)RAM(pdpt + ((va >> 30) & 3u) * 8u);
+        u64 pdpte = *ep2;
+        w.chain[3] = NULL;
+        w.read[3] = X_P | X_RW | X_US;
+        w.chain[2] = ep2;
+        w.read[2] = pdpte;
+        if (!(pdpte & X_P))
+            return w;
+        u64 table = pdpte & X_ADDR;
+        for (int level = 1; level >= 0; level--) {
+            if (!is_ram(table)) {
+                if (walk_any_tables)
+                    return w;
+                stop(STOP_UNSUPPORTED, 0, 1, table, va);
+            }
+            if (!(page_info[table >> 12] & PI_PT))
+                w.all_tracked = false;
+            u64 *ep = (u64 *)RAM(table + ((va >> (12 + 9 * level)) & 0x1ffu) * 8u);
+            u64 e = *ep;
+            w.chain[level] = ep;
+            w.read[level] = e;
+            if (!(e & X_P))
+                return w;
+            w.user = w.user && (e & X_US);
+            w.write = w.write && (e & X_RW);
+            if (nxe && (e & X_NX))
+                w.nx = true;
+            if (level == 0 || (e & X_PS)) {
+                u64 size = 1ULL << (12 + 9 * level);
+                u64 base = level ? (e & X_ADDR & ~(size - 1) & ~(1ULL << 12)) : (e & X_ADDR);
+                w.gpa = base | (va & (size - 1));
+                w.leaf = ep;
+                w.leaf_level = level;
+                w.dirty = (e & X_D) != 0;
+                w.fault_err |= 1;
+                if (!(access & 4) && !(c->cr0 & (1ULL << 16)))
+                    w.write = true; // Ring 0 ignores R/W when CR0.WP=0
+                if ((access & 4) && !w.user)
+                    return w;
+                if ((access & 2) && !w.write)
+                    return w;
+                if ((access & 16) && w.nx)
+                    return w;
+                if ((access & 16) && !(access & 4) && w.user && (c->cr4 & (1ULL << 20)))
+                    return w; // SMEP
+                if (set_ad) {
+                    for (int l = 1; l >= level; l--) {
+                        u64 cur = w.read[l];
+                        u64 want = cur | X_A | (l == level && (access & 2) ? X_D : 0);
+                        if (want != cur) {
+                            if (!__atomic_compare_exchange_n(w.chain[l], &cur, want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                                return x86_walk_mode(cr3, va, access, set_ad, 1);
+                            w.read[l] = want;
+                        }
+                    }
+                    w.dirty = w.dirty || (access & 2);
+                }
+                w.ok = true;
+                return w;
+            }
+            table = e & X_ADDR;
+        }
+        return w;
+    }
+    if (mode == 2) {
+        // 32-bit non-PAE paging: 1024x4B PD (level 1, optional 4 MiB PSE/PSE-36), 1024x4B PT (level 0). No NX.
+        va = (u32)va;
+        if (!(c->cr4 & (1ULL << 20)))
+            w.fault_err &= ~16u;
+        w.chain[3] = NULL;
+        w.read[3] = X_P | X_RW | X_US;
+        w.chain[2] = NULL;
+        w.read[2] = X_P | X_RW | X_US;
+        u64 pd = cr3 & 0xfffff000ULL;
+        if (!is_ram(pd)) {
+            if (walk_any_tables)
+                return w;
+            stop(STOP_UNSUPPORTED, 0, 1, pd, va);
+        }
+        if (!(page_info[pd >> 12] & PI_PT))
+            w.all_tracked = false;
+        u32 *ep1 = (u32 *)RAM(pd + ((va >> 22) & 0x3ffu) * 4u);
+        u32 pde = *ep1;
+        w.chain[1] = (u64 *)ep1;
+        w.read[1] = (u64)pde;
+        if (!(pde & X_P))
+            return w;
+        w.user = (pde & X_US) != 0;
+        w.write = (pde & X_RW) != 0;
+        if ((c->cr4 & (1ULL << 4)) && (pde & X_PS)) {
+            u64 base = (u64)(pde & 0xffc00000u) | (((u64)(pde >> 13) & 0xffu) << 32);
+            w.gpa = base | (va & 0x3fffffu);
+            w.leaf = (u64 *)ep1;
+            w.leaf_level = 1;
+            w.dirty = (pde & X_D) != 0;
+            w.fault_err |= 1;
+            if (!(access & 4) && !(c->cr0 & (1ULL << 16)))
+                w.write = true;
+            if ((access & 4) && !w.user)
+                return w;
+            if ((access & 2) && !w.write)
+                return w;
+            if ((access & 16) && !(access & 4) && w.user && (c->cr4 & (1ULL << 20)))
+                return w; // SMEP
+            if (set_ad) {
+                u32 cur1 = pde;
+                u32 want1 = cur1 | (u32)X_A | ((access & 2) ? (u32)X_D : 0u);
+                if (want1 != cur1) {
+                    if (!__atomic_compare_exchange_n(ep1, &cur1, want1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                        return x86_walk_mode(cr3, va, access, set_ad, 2);
+                    w.read[1] = (u64)want1;
+                }
+                w.dirty = w.dirty || (access & 2);
+            }
+            w.ok = true;
+            return w;
+        }
+        u64 pt = (u64)(pde & 0xfffff000u);
+        if (!is_ram(pt)) {
+            if (walk_any_tables)
+                return w;
+            stop(STOP_UNSUPPORTED, 0, 1, pt, va);
+        }
+        if (!(page_info[pt >> 12] & PI_PT))
+            w.all_tracked = false;
+        u32 *ep0 = (u32 *)RAM(pt + ((va >> 12) & 0x3ffu) * 4u);
+        u32 pte = *ep0;
+        w.chain[0] = (u64 *)ep0;
+        w.read[0] = (u64)pte;
+        if (!(pte & X_P))
+            return w;
+        w.user = w.user && (pte & X_US);
+        w.write = w.write && (pte & X_RW);
+        w.gpa = (u64)(pte & 0xfffff000u) | (va & 0xfffu);
+        w.leaf = (u64 *)ep0;
+        w.leaf_level = 0;
+        w.dirty = (pte & X_D) != 0;
+        w.fault_err |= 1;
+        if (!(access & 4) && !(c->cr0 & (1ULL << 16)))
+            w.write = true;
+        if ((access & 4) && !w.user)
+            return w;
+        if ((access & 2) && !w.write)
+            return w;
+        if ((access & 16) && !(access & 4) && w.user && (c->cr4 & (1ULL << 20)))
+            return w; // SMEP
+        if (set_ad) {
+            u32 cur1 = pde, want1 = cur1 | (u32)X_A;
+            if (want1 != cur1) {
+                if (!__atomic_compare_exchange_n(ep1, &cur1, want1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                    return x86_walk_mode(cr3, va, access, set_ad, 2);
+                w.read[1] = (u64)want1;
+            }
+            u32 cur0 = pte, want0 = cur0 | (u32)X_A | ((access & 2) ? (u32)X_D : 0u);
+            if (want0 != cur0) {
+                if (!__atomic_compare_exchange_n(ep0, &cur0, want0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                    return x86_walk_mode(cr3, va, access, set_ad, 2);
+                w.read[0] = (u64)want0;
+            }
+            w.dirty = w.dirty || (access & 2);
+        }
+        w.ok = true;
+        return w;
+    }
     if (!canonical(va)) {
         w.fault_err = ~0u; // #GP, not #PF
         return w;
@@ -613,7 +1209,7 @@ static Walk x86_walk(u64 cr3, u64 va, u32 access, bool set_ad) {
                     u64 want = w.read[l] | X_A | (l == level && (access & 2) ? X_D : 0);
                     if (want != w.read[l]) {
                         if (!__atomic_compare_exchange_n(w.chain[l], &w.read[l], want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-                            return x86_walk(cr3, va, access, set_ad);
+                            return x86_walk_mode(cr3, va, access, set_ad, 0);
                         w.read[l] = want;
                     }
                 }
@@ -625,6 +1221,11 @@ static Walk x86_walk(u64 cr3, u64 va, u32 access, bool set_ad) {
         table = e & X_ADDR;
     }
     return w;
+}
+
+static inline Walk x86_walk(u64 cr3, u64 va, u32 access, bool set_ad) {
+    u8 mode = is_legacy32() ? (is_pae32() ? 1u : 2u) : 0u;
+    return x86_walk_mode(cr3, va, access, set_ad, mode);
 }
 
 // Guest memory through the walker, for frames and descriptor tables. Returns false on a fault.
@@ -662,22 +1263,98 @@ static bool guest_write(u64 va, const void *in, u32 n, u32 access) {
 }
 
 // ---- rmap: who maps this frame writable ----
-static inline void rmap_add_desc(u64 gpa, u64 *pte, ShadowDesc *d) {
-    if (gpa >= c->ram_size)
-        return;
+static inline bool rmap_slab_enabled(void) {
+    return smp && !c->global_mon_lock;
+}
+
+static void rmap_drain_all_slabs(void) {
     LOCK_REQUIRED();
-    u32 node;
-    if (rmap_free) {
-        node = rmap_free;
-        rmap_free = rmap_nodes[node].next;
-        rmap_free_count--;
-    } else {
-        if (rmap_next >= RMAP_NODES)
-            stop(STOP_SHADOW_FULL, 0, 2, 0, 0);
-        node = rmap_next++;
+    u32 ncpus = smp ? c0->vcpu_count : 1u;
+    for (u32 cpu = 0; cpu < ncpus; cpu++) {
+        MonCpu *m = (MonCpu *)(PRIV_VA + OFF_MON_CPU + (u64)cpu * CTX_SLOT);
+        while (m->rmap_slab_cnt) {
+            u32 node = m->rmap_slab[--m->rmap_slab_cnt];
+            rmap_nodes[node].next = rmap_free;
+            rmap_free = node;
+            rmap_free_count++;
+        }
     }
+}
+
+static u32 rmap_node_alloc_try(void) {
+    LOCK_OR_READ_REQUIRED();
+    if (me->rmap_slab_cnt)
+        return me->rmap_slab[--me->rmap_slab_cnt];
+    rmap_alloc_lock_acquire();
+    u32 want = (rmap_slab_enabled() && !me->lock_depth) ? RMAP_SLAB_BATCH : 1u;
+    u32 first = 0, got = 0;
+    while (got < want) {
+        u32 node = 0;
+        if (rmap_free) {
+            node = rmap_free;
+            rmap_free = rmap_nodes[node].next;
+            rmap_free_count--;
+        } else if (rmap_next < RMAP_NODES) {
+            node = rmap_next++;
+        } else {
+            break;
+        }
+        if (got == 0)
+            first = node;
+        else if (me->rmap_slab_cnt < RMAP_SLAB_CAP)
+            me->rmap_slab[me->rmap_slab_cnt++] = node;
+        else {
+            rmap_nodes[node].next = rmap_free;
+            rmap_free = node;
+            rmap_free_count++;
+            break;
+        }
+        got++;
+    }
+    rmap_alloc_lock_release();
+    if (!first && (!smp || me->lock_depth)) {
+        rmap_drain_all_slabs();
+        if (rmap_free) {
+            first = rmap_free;
+            rmap_free = rmap_nodes[first].next;
+            rmap_free_count--;
+        }
+    }
+    return first;
+}
+
+static void rmap_node_free(u32 node) {
+    if (!node)
+        return;
+    if (rmap_slab_enabled() && !me->lock_depth) {
+        if (me->rmap_slab_cnt < RMAP_SLAB_CAP) {
+            me->rmap_slab[me->rmap_slab_cnt++] = node;
+            return;
+        }
+        rmap_alloc_lock_acquire();
+        rmap_nodes[node].next = rmap_free;
+        rmap_free = node;
+        rmap_free_count++;
+        for (u32 k = 0; k < RMAP_SLAB_BATCH && me->rmap_slab_cnt; k++) {
+            u32 n = me->rmap_slab[--me->rmap_slab_cnt];
+            rmap_nodes[n].next = rmap_free;
+            rmap_free = n;
+            rmap_free_count++;
+        }
+        rmap_alloc_lock_release();
+        return;
+    }
+    rmap_alloc_lock_acquire();
+    rmap_nodes[node].next = rmap_free;
+    rmap_free = node;
+    rmap_free_count++;
+    rmap_alloc_lock_release();
+}
+
+static inline void rmap_insert_node_desc(u64 gpa, u64 *pte, u32 node, ShadowDesc *d) {
     u32 slot_idx = (u32)(((u64)pte - POOL_VA) >> 3);
     u32 fr = (u32)(gpa >> 12);
+    rmap_lock_acquire(rmap_lock_bucket(fr));
     u32 old_head = rmap_head[fr];
     rmap_nodes[node].pte = slot_idx;
     rmap_nodes[node].prev = 0;
@@ -686,7 +1363,22 @@ static inline void rmap_add_desc(u64 gpa, u64 *pte, ShadowDesc *d) {
         rmap_nodes[old_head].prev = node;
     rmap_head[fr] = node;
     pte_rmap[slot_idx] = node;
-    d->rw_count++;
+    rmap_lock_release();
+    __atomic_fetch_add(&d->rw_count, 1, __ATOMIC_RELAXED);
+}
+
+static inline void rmap_insert_node(u64 gpa, u64 *pte, u32 node) {
+    rmap_insert_node_desc(gpa, pte, node, &desc[pool_index(pte)]);
+}
+
+static inline void rmap_add_desc(u64 gpa, u64 *pte, ShadowDesc *d) {
+    if (gpa >= c->ram_size)
+        return;
+    LOCK_OR_READ_REQUIRED();
+    u32 node = rmap_node_alloc_try();
+    if (!node)
+        stop(STOP_SHADOW_FULL, 0, 2, 0, 0);
+    rmap_insert_node_desc(gpa, pte, node, d);
 }
 static void rmap_add(u64 gpa, u64 *pte) {
     rmap_add_desc(gpa, pte, &desc[pool_index(pte)]);
@@ -694,13 +1386,16 @@ static void rmap_add(u64 gpa, u64 *pte) {
 static void rmap_remove(u64 gpa, u64 *pte) {
     if (gpa >= c->ram_size)
         return;
+    LOCK_OR_READ_REQUIRED();
     u32 slot_idx = (u32)(((u64)pte - POOL_VA) >> 3);
-    u32 node = pte_rmap[slot_idx];
-    if (!node)
-        return;
-    pte_rmap[slot_idx] = 0;
-    desc[pool_index(pte)].rw_count--;
     u32 fr = (u32)(gpa >> 12);
+    rmap_lock_acquire(rmap_lock_bucket(fr));
+    u32 node = pte_rmap[slot_idx];
+    if (!node) {
+        rmap_lock_release();
+        return;
+    }
+    pte_rmap[slot_idx] = 0;
     RmapNode *n = &rmap_nodes[node];
     if (n->prev)
         rmap_nodes[n->prev].next = n->next;
@@ -708,46 +1403,74 @@ static void rmap_remove(u64 gpa, u64 *pte) {
         rmap_head[fr] = n->next;
     if (n->next)
         rmap_nodes[n->next].prev = n->prev;
-    n->next = rmap_free;
-    rmap_free = node;
-    rmap_free_count++;
+    rmap_lock_release();
+    __atomic_fetch_sub(&desc[pool_index(pte)].rw_count, 1, __ATOMIC_RELAXED);
+    rmap_node_free(node);
 }
-static void rmap2m_add(u64 base_gpa, u64 *pte) {
-    if (base_gpa >= c->ram_size)
-        return;
-    LOCK_REQUIRED();
-    u32 node;
+
+static u32 rmap2m_node_alloc_try(void) {
+    LOCK_OR_READ_REQUIRED();
+    rmap2m_alloc_lock_acquire();
+    u32 node = 0;
     if (rmap2m_free) {
         node = rmap2m_free;
         rmap2m_free = rmap2m_nodes[node].next;
         rmap2m_free_count--;
-    } else {
-        if (rmap2m_next >= RMAP2M_NODES)
-            stop(STOP_SHADOW_FULL, 0, 2, 0, 0);
+    } else if (rmap2m_next < RMAP2M_NODES) {
         node = rmap2m_next++;
     }
+    rmap2m_alloc_lock_release();
+    return node;
+}
+
+static void rmap2m_node_free(u32 node) {
+    if (!node)
+        return;
+    rmap2m_alloc_lock_acquire();
+    rmap2m_nodes[node].next = rmap2m_free;
+    rmap2m_free = node;
+    rmap2m_free_count++;
+    rmap2m_alloc_lock_release();
+}
+
+static inline void rmap2m_insert_node(u64 base_gpa, u64 *pte, u32 node) {
     u32 fr2m = (u32)(base_gpa >> 21);
     rmap2m_nodes[node].pte = (u32)(((u64)pte - POOL_VA) >> 3);
+    rmap2m_lock_acquire(rmap2m_lock_bucket(fr2m));
     rmap2m_nodes[node].next = rmap2m_head[fr2m];
     rmap2m_head[fr2m] = node;
+    rmap2m_lock_release();
+}
+
+static void rmap2m_add(u64 base_gpa, u64 *pte) {
+    if (base_gpa >= c->ram_size)
+        return;
+    LOCK_OR_READ_REQUIRED();
+    u32 node = rmap2m_node_alloc_try();
+    if (!node)
+        stop(STOP_SHADOW_FULL, 0, 2, 0, 0);
+    rmap2m_insert_node(base_gpa, pte, node);
 }
 static void rmap2m_remove(u64 base_gpa, u64 *pte) {
     if (base_gpa >= c->ram_size)
         return;
+    LOCK_OR_READ_REQUIRED();
     u32 fr2m = (u32)(base_gpa >> 21), want = (u32)(((u64)pte - POOL_VA) >> 3);
+    u32 dead = 0;
+    rmap2m_lock_acquire(rmap2m_lock_bucket(fr2m));
     u32 *link = &rmap2m_head[fr2m];
     while (*link) {
         Rmap2mNode *n = &rmap2m_nodes[*link];
         if (n->pte == want) {
-            u32 dead = *link;
+            dead = *link;
             *link = n->next;
-            n->next = rmap2m_free;
-            rmap2m_free = dead;
-            rmap2m_free_count++;
-            return;
+            break;
         }
         link = &n->next;
     }
+    rmap2m_lock_release();
+    if (dead)
+        rmap2m_node_free(dead);
 }
 
 static inline u64 *rmap_pte(u32 v) { return (u64 *)(POOL_VA + (u64)v * 8); }
@@ -777,6 +1500,7 @@ static void break_cont_group(u64 *pte, const ShadowDesc *d, bool remove_self_rma
 static void write_protect_frame(u64 gpa) {
     if (gpa >= c->ram_size)
         return;
+    LOCK_REQUIRED();
     u32 fr = (u32)(gpa >> 12);
     u32 it = rmap_head[fr];
     rmap_head[fr] = 0;
@@ -943,7 +1667,45 @@ static u64 rip_here(u64 pc) {
     return rip;
 }
 
-// ---- Stops ----
+// ---- Resident 32-bit x87 & Stops ----
+// Resident 32-bit mode borrows d8..d15 and w8/w9 at EL0 across blocks while keeping
+// WoW64 q8..q15 backed up in me->wow64_xmm8_15 and c->x[8..9] untouched by SAVE_ALL.
+static void mon_x87_leave_resident(void) {
+    u32 mode = c->mon_fp_mode;
+    if (mode & MON_FP_RES_X87) {
+        if (!(mode & MON_FP_RELOAD_X87))
+            mon_x87_spill(c->fp_d);
+        c->mon_fp_mode = mode & ~(MON_FP_RES_X87 | MON_FP_RELOAD_X87);
+        if (me->wow64_xmm_saved) {
+            mon_xmm8_15_restore(me->wow64_xmm8_15);
+            me->wow64_xmm_saved = false;
+        }
+    }
+}
+
+static void mon_x87_prepare_enter(void) {
+    bool want = c->compat && (c->x87_mode >= X87_MODE_BALANCED) && !c0->x87_res_disabled;
+    if (want) {
+        if (!(c->mon_fp_mode & MON_FP_RES_X87)) {
+            if (!is_legacy32() && !me->wow64_xmm_saved) {
+                mon_xmm8_15_save(me->wow64_xmm8_15);
+                me->wow64_xmm_saved = true;
+            }
+            c->mon_fp_mode |= MON_FP_RES_X87 | MON_FP_RELOAD_X87;
+        }
+    } else {
+        mon_x87_leave_resident();
+    }
+}
+
+static inline void l1_cache_clear_mine(void) {
+    u64 *l1 = (u64 *)c->l1_cache_va;
+    if (!l1)
+        return;
+    for (u32 i = 0; i < L1_CACHE_ENTRIES; i++)
+        __atomic_store_n(&l1[i * 2 + 1], 0ULL, __ATOMIC_RELAXED);
+}
+
 // A stop this instruction can come back from, in hybrid mode. The state is precise at every rip passed to stop: nothing guest-visible changes
 // before an instruction's last access. Stops with no rip are about the engine's own limits, and stay final.
 static void irq_deliver_now(u64 rip, u32 apic_vector);
@@ -1203,8 +1965,11 @@ static void view_build(u32 idx, u64 key, u32 cpl) {
         v->kern_pml4_idx[s] = 0;
         v->kern_pml4_key[s] = 0;
     }
-    u32 r0 = pool_alloc(idx, 3, key & X_ADDR, 0);
-    u32 r1 = pool_alloc(idx, 3, key & X_ADDR, 0xFFFF000000000000ULL); // upper half of the same guest table
+    bool leg32 = view_is_legacy32(cpl);
+    u64 r0_gt = leg32 ? (key & ~0xfffULL) : (key & X_ADDR);
+    u64 r1_gt = leg32 ? ~0ULL : (key & X_ADDR);
+    u32 r0 = pool_alloc(idx, 3, r0_gt, 0);
+    u32 r1 = pool_alloc(idx, 3, r1_gt, 0xFFFF000000000000ULL); // upper half of the same guest table (unused in legacy32)
     v->root0 = (u64)pool_page(r0);
     v->root1 = (u64)pool_page(r1);
     ((u64 *)v->root0)[(PRIV_VA >> 39) & 0x1ff] = hole_entry_priv;
@@ -1292,6 +2057,7 @@ static void view_drop(u32 best) {
         if (__atomic_load_n(&views[i].ring_peer, __ATOMIC_RELAXED) == best + 1u)
             __atomic_store_n(&views[i].ring_peer, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&v->rs_gen, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&l1_view_gen[best], 1, __ATOMIC_RELEASE);
     if (smp && me->pending_drop_count < 8) {
         // Reserve slot as dropping (valid == 2) and run HC_VIEW_DROP after mon_unlock()
         // so host translatorLock waits never serialize other vCPUs on mon_lock.
@@ -1309,7 +2075,6 @@ static void zap_entry(u64 *e, const ShadowDesc *d);
 
 // Every path that allocates shadow tables comes through here first, while it holds no pointer into them. Old views go first; if the running
 // view and the keepers fill the pool alone, their shadows are dropped and refill on demand, and their translations go with their marks.
-#define POOL_MARGIN 16
 static void shadow_drop_all(void) {
     __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&shadow_evict_seq, 1, __ATOMIC_RELEASE);
@@ -1330,7 +2095,12 @@ static void shadow_drop_all(void) {
 }
 
 static void pool_reclaim(void) {
+    LOCK_REQUIRED();
     u32 limit = c->pool_limit ? c->pool_limit : POOL_PAGES;
+    if (pool_free_count + (limit > pool_next ? limit - pool_next : 0) < POOL_MARGIN)
+        pool_drain_all_slabs();
+    if (!rmap_free && rmap_next + 4096 >= RMAP_NODES)
+        rmap_drain_all_slabs();
     while (pool_free_count + (limit > pool_next ? limit - pool_next : 0) < POOL_MARGIN ||
            (!rmap_free && rmap_next + 4096 >= RMAP_NODES)) {
         c->stat_pool_reclaim++;
@@ -1347,7 +2117,7 @@ static void pool_reclaim(void) {
 static View *view_find_locked(u64 cr3_key, u32 cpl) {
     static u16 hints[4096]; // the last view found under this hash, so that a guest crossing tables at every syscall doesn't scan them all under the lock
     for (;;) {
-        u16 *hint = &hints[(cr3_key >> 12 ^ cr3_key >> 24 ^ cpl * 37) & 4095];
+        u16 *hint = &hints[(cr3_key >> 12 ^ cr3_key >> 24 ^ ((cr3_key >> 5) & 0x7f) ^ cpl * 37) & 4095];
         View *hinted = &views[*hint];
         if (hinted->cr3 == cr3_key && hinted->cpl == cpl && hinted->valid == 1)
             return hinted;
@@ -1519,9 +2289,15 @@ static View *domain_keeper(u64 pml4e_target, View *requester) {
     return requester;
 }
 
-static inline u32 view_mode(void) { return c->cpl | (c->compat ? 4 : 0) | ((c->cpl == 0 && !(c->cr0 & (1ULL << 16))) ? 8 : 0); }
+static inline u32 view_mode(void) {
+    return c->cpl | (c->compat ? 4u : 0u) | ((c->cpl == 0 && !(c->cr0 & (1ULL << 16))) ? 8u : 0u) |
+           (is_legacy32() ? 16u : 0u) | (is_pae32() ? 32u : 0u);
+}
 // The table alone: shadows are always in step, so a PCID separates nothing here, and XNU gives one address space a PCID per CPU, which would be a view per CPU.
-static inline u64 cr3_key(u64 cr3) { return cr3 & X_ADDR; }
+// In 32-bit PAE, CR3 is 32-byte aligned and multiple 32-bit processes can share one 4 KiB page for their 32-byte PDPTs.
+static inline u64 cr3_key(u64 cr3) {
+    return is_pae32() ? (cr3 & 0xffffffe0ULL) : (is_legacy32() ? (cr3 & 0xfffff000ULL) : (cr3 & X_ADDR));
+}
 
 static View *view_current(void) { return &views[c->view]; }
 
@@ -1625,6 +2401,14 @@ static void view_activate(View *v, bool need_isb) {
     c->rs_top = view_rs_top(vi);
     c->x[R_HASH] = v->hash_va;
     c->view = vi;
+    if (v->cpl == 3) {
+        u64 lg = __atomic_load_n(&l1_view_gen[vi], __ATOMIC_ACQUIRE);
+        if (vi != me->l1_user_view || lg != me->l1_gen) {
+            l1_cache_clear_mine();
+            me->l1_user_view = vi;
+            me->l1_gen = lg;
+        }
+    }
     if (v->cpl == 3 && v->shared_slot_mask) {
         u32 sgen = v->shared_slot_gen;
         if (me->last_shared_view != vi + 1 || me->last_shared_gen != sgen) {
@@ -1684,6 +2468,12 @@ static void reset_my_return_stacks(void) {
         me->rs_gen_seen[i] = __atomic_load_n(&views[i].rs_gen, __ATOMIC_ACQUIRE);
     }
     c->x[R_RS] = c->rs_top;
+    me->l1_user_view = ~0u;
+    if (views[c->view].cpl == 3) {
+        l1_cache_clear_mine();
+        me->l1_user_view = c->view;
+        me->l1_gen = __atomic_load_n(&l1_view_gen[c->view], __ATOMIC_ACQUIRE);
+    }
     me->lstar_arm = 0;
     me->sysenter_arm = 0;
     me->pf_arm = 0;
@@ -1720,6 +2510,8 @@ static inline bool chunk_64k_clean_ram(u64 base_gpa) {
 }
 
 static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u64 **parent_out) {
+    if (w->walk_mode != 0)
+        va = (u32)va;
     bool high = va >> 47;
     u64 table_va = high ? v->root1 : v->root0;
     u32 vi = (u32)(v - views);
@@ -1739,7 +2531,24 @@ static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u
         if (!(*e & 1)) {
             int child = level - 1;
             // The child mirrors the guest table this entry points at. Below a large page there is none: it is a fracture.
-            u64 gt = level > w->leaf_level ? (w->read[level] & X_ADDR) : ~0ULL; // what the walk read: the live entry may be gone already
+            u64 gt;
+            if (w->walk_mode == 1) { // pae32
+                if (level == 3)
+                    gt = ~0ULL;
+                else if (level == 2)
+                    gt = w->read[2] & X_ADDR;
+                else
+                    gt = w->leaf_level == 0 ? (w->read[1] & X_ADDR) : ~0ULL;
+            } else if (w->walk_mode == 2) { // nonpae32
+                if (level == 3)
+                    gt = ~0ULL;
+                else if (level == 2)
+                    gt = v->cr3 & 0xfffff000ULL;
+                else
+                    gt = w->leaf_level == 0 ? (w->read[1] & 0xfffff000ULL) : ~0ULL;
+            } else {
+                gt = level > w->leaf_level ? (w->read[level] & X_ADDR) : ~0ULL; // what the walk read: the live entry may be gone already
+            }
             u64 mask = ~((1ULL << (12 + 9 * (child + 1))) - 1);
             u64 base = va & mask;
             u32 idx = pool_alloc(vi, (u32)child, gt, base);
@@ -1761,6 +2570,8 @@ static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u
 }
 
 static bool try_install_cont_64k(const Walk *w, u64 va, u64 *slot, u64 gpa, bool want_write) {
+    if (w->walk_mode == 2)
+        return false;
     u64 *grp = (u64 *)((u64)slot & ~127ULL);
     for (u32 k = 0; k < 16; k++)
         if (grp[k])
@@ -1781,7 +2592,8 @@ static bool try_install_cont_64k(const Walk *w, u64 va, u64 *slot, u64 gpa, bool
             return false;
         u64 *guest_l0 = (u64 *)((u64)w->leaf & ~0xfffULL);
         u32 grp_idx = (u32)(((va >> 12) & 0x1ffu) & ~15u);
-        bool upper_write = ((w->read[3] & w->read[2] & w->read[1] & X_RW) != 0) ||
+        bool upper_write = ((w->walk_mode == 1 ? (w->read[1] & X_RW)
+                                               : (w->read[3] & w->read[2] & w->read[1] & X_RW)) != 0) ||
                            (c->cpl != 3 && !(c->cr0 & (1ULL << 16)));
         bool all_rw = upper_write;
         bool all_ro = true;
@@ -1808,15 +2620,24 @@ static bool try_install_cont_64k(const Walk *w, u64 va, u64 *slot, u64 gpa, bool
             return false;
         writable = all_rw;
     }
-    if (writable && (u64)rmap_free_count + (RMAP_NODES - rmap_next) < 64)
-        return false;
+    u32 nodes[16];
+    if (writable) {
+        for (u32 k = 0; k < 16; k++) {
+            nodes[k] = rmap_node_alloc_try();
+            if (!nodes[k]) {
+                for (u32 j = 0; j < k; j++)
+                    rmap_node_free(nodes[j]);
+                return false;
+            }
+        }
+    }
     u64 attr = PTE_VALID | PTE_CONT | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (writable ? AP_RW : AP_RO);
     ShadowDesc *grp_desc = &desc[pool_index(grp)];
     for (u32 k = 0; k < 16; k++) {
         u64 kgpa = base64_gpa + ((u64)k << 12);
         grp[k] = kgpa | attr;
         if (writable)
-            rmap_add_desc(kgpa, &grp[k], grp_desc);
+            rmap_insert_node_desc(kgpa, &grp[k], nodes[k], grp_desc);
     }
     c->stat_hp_64k_fills++;
     return true;
@@ -1887,6 +2708,8 @@ static u64 *shadow_install_slot(u64 va, u64 *slot, const Walk *w, bool want_writ
 
 // Installs a shadow mapping for va: 2 MiB L2 Block (for clean x86 large pages), 64 KiB PTE_CONT, or 4 KiB leaf.
 static u64 *shadow_install(View *v, u64 va, const Walk *w, bool want_write) {
+    if (w->walk_mode != 0)
+        va = (u32)va;
     track_root(v, va, w);
     if (w->leaf_level >= 1 && !(c->hugepages_disabled & 1u)) {
         u64 base_gpa = w->gpa & ~0x1fffffULL;
@@ -1912,15 +2735,15 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write) 
     u32 base8 = idx & ~7u;
     bool wp_off = (c->cpl == 0 && !(c->cr0 & (1ULL << 16)));
     u64 ram_size = c->ram_size;
-    u32 leaf_slot0 = (u32)(((u64)leaf - POOL_VA) >> 3);
     u64 rmap_gpas[8];
     u32 rmap_js[8];
+    u32 rmap_rnodes[8];
     u32 rmap_cnt = 0;
     if (w->leaf_level >= 1) {
         bool allow_w = w->write || wp_off;
         u32 base = (!want_write && !allow_w) ? (idx & ~31u) : base8;
         u32 end = (!want_write && !allow_w) ? (base + 32) : (base8 + 8);
-        bool can_rw = allow_w && w->dirty && (rmap_free != 0 || rmap_next + 4096 < RMAP_NODES);
+        bool can_rw = allow_w && w->dirty && (me->rmap_slab_cnt >= 8 || rmap_free != 0 || rmap_next + 4096 < RMAP_NODES);
         u64 chunk_gpa = (w->gpa & ~0xfffULL) - (u64)(idx - base) * 4096;
         for (u32 j = base; j < end; j++) {
             if (j == idx || leaf[j])
@@ -1928,34 +2751,91 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write) 
             u64 gj = chunk_gpa + (u64)(j - base) * 4096;
             if (!is_ram(gj) && !is_direct(gj))
                 continue;
-            u8 pij = gj < ram_size ? page_info[gj >> 12] : 0;
+            u8 pij = gj < ram_size ? __atomic_load_n(&page_info[gj >> 12], __ATOMIC_ACQUIRE) : 0;
             bool in8 = (j >= base8 && j < base8 + 8);
             bool rwj = in8 && can_rw && !(pij & (PI_CODE | PI_PT));
-            leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+            u32 rnode = 0;
             if (rwj && gj < ram_size && !(pij & PI_DIRECT)) {
-                __builtin_prefetch(&rmap_head[gj >> 12], 1, 0);
-                __builtin_prefetch(&pte_rmap[leaf_slot0 + j], 1, 0);
+                rnode = rmap_node_alloc_try();
+                if (!rnode)
+                    rwj = false;
+            }
+            leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+            if (rnode) {
                 rmap_gpas[rmap_cnt] = gj;
-                rmap_js[rmap_cnt++] = j;
+                rmap_js[rmap_cnt] = j;
+                rmap_rnodes[rmap_cnt++] = rnode;
             }
         }
         if (rmap_cnt) {
             ShadowDesc *leaf_desc = &desc[pool_index(leaf)];
             for (u32 k = 0; k < rmap_cnt; k++)
-                rmap_add_desc(rmap_gpas[k], &leaf[rmap_js[k]], leaf_desc);
+                rmap_insert_node_desc(rmap_gpas[k], &leaf[rmap_js[k]], rmap_rnodes[k], leaf_desc);
+        }
+        return;
+    }
+    if (w->leaf_level == 0 && w->walk_mode == 2) {
+        ShadowDesc *leaf_desc = &desc[pool_index(leaf)];
+        const u32 *gpt = (const u32 *)((u64)w->leaf & ~0xfffULL) + (((leaf_desc->va_base >> 21) & 1u) ? 512u : 0u);
+        bool parent_user = (w->read[1] & X_US) != 0;
+        bool parent_write = (w->read[1] & X_RW) != 0;
+        bool need_user = c->cpl == 3;
+        if (need_user && !parent_user)
+            return;
+        bool expand_ro = !want_write && !w->write && !wp_off;
+        u32 base = expand_ro ? (idx & ~31u) : base8;
+        u32 end = expand_ro ? (base + 32) : (base8 + 8);
+        bool rmap_room = me->rmap_slab_cnt >= 8 || rmap_free != 0 || rmap_next + 4096 < RMAP_NODES;
+        for (u32 j = base; j < end; j++) {
+            if (j == idx || leaf[j])
+                continue;
+            u32 ge = __atomic_load_n(&gpt[j], __ATOMIC_RELAXED);
+            if ((ge & (u32)(X_P | X_A)) != (u32)(X_P | X_A))
+                continue;
+            if (need_user && !(ge & (u32)X_US))
+                continue;
+            bool in8 = (j >= base8 && j < base8 + 8);
+            bool allow_w = (parent_write && (ge & (u32)X_RW)) || wp_off;
+            if (!in8 && allow_w)
+                continue; // never install AP_RO on writable outer pages (avoids dirty-upgrade storms)
+            u64 gj = (u64)(ge & 0xfffff000u);
+            if (!is_ram(gj) && !is_direct(gj))
+                continue;
+            u8 pij = gj < ram_size ? __atomic_load_n(&page_info[gj >> 12], __ATOMIC_ACQUIRE) : 0;
+            bool rwj = in8 && allow_w && (ge & (u32)X_D) && rmap_room && !(pij & (PI_CODE | PI_PT));
+            u32 rnode = 0;
+            if (rwj && gj < ram_size && !(pij & PI_DIRECT)) {
+                rnode = rmap_node_alloc_try();
+                if (!rnode)
+                    rwj = false;
+            }
+            leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+            if (rnode) {
+                rmap_gpas[rmap_cnt] = gj;
+                rmap_js[rmap_cnt] = j;
+                rmap_rnodes[rmap_cnt++] = rnode;
+            }
+        }
+        if (rmap_cnt) {
+            for (u32 k = 0; k < rmap_cnt; k++)
+                rmap_insert_node_desc(rmap_gpas[k], &leaf[rmap_js[k]], rmap_rnodes[k], leaf_desc);
         }
         return;
     }
     const u64 *gpt = (const u64 *)((u64)w->leaf & ~0xfffULL);
-    bool parent_user = (w->read[3] & w->read[2] & w->read[1] & X_US) != 0;
-    bool parent_write = (w->read[3] & w->read[2] & w->read[1] & X_RW) != 0;
+    bool parent_user = w->walk_mode == 1
+        ? ((w->read[1] & X_US) != 0)
+        : ((w->read[3] & w->read[2] & w->read[1] & X_US) != 0);
+    bool parent_write = w->walk_mode == 1
+        ? ((w->read[1] & X_RW) != 0)
+        : ((w->read[3] & w->read[2] & w->read[1] & X_RW) != 0);
     bool need_user = c->cpl == 3;
     if (need_user && !parent_user)
         return;
     bool expand_ro = !want_write && !w->write && !wp_off;
     u32 base = expand_ro ? (idx & ~31u) : base8;
     u32 end = expand_ro ? (base + 32) : (base8 + 8);
-    bool rmap_room = rmap_free != 0 || rmap_next + 4096 < RMAP_NODES;
+    bool rmap_room = me->rmap_slab_cnt >= 8 || rmap_free != 0 || rmap_next + 4096 < RMAP_NODES;
     for (u32 j = base; j < end; j++) {
         if (j == idx || leaf[j])
             continue;
@@ -1971,27 +2851,32 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write) 
         u64 gj = ge & X_ADDR;
         if (!is_ram(gj) && !is_direct(gj))
             continue;
-        u8 pij = gj < ram_size ? page_info[gj >> 12] : 0;
+        u8 pij = gj < ram_size ? __atomic_load_n(&page_info[gj >> 12], __ATOMIC_ACQUIRE) : 0;
         bool rwj = in8 && allow_w && (ge & X_D) && rmap_room && !(pij & (PI_CODE | PI_PT));
-        leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+        u32 rnode = 0;
         if (rwj && gj < ram_size && !(pij & PI_DIRECT)) {
-            __builtin_prefetch(&rmap_head[gj >> 12], 1, 0);
-            __builtin_prefetch(&pte_rmap[leaf_slot0 + j], 1, 0);
+            rnode = rmap_node_alloc_try();
+            if (!rnode)
+                rwj = false;
+        }
+        leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+        if (rnode) {
             rmap_gpas[rmap_cnt] = gj;
-            rmap_js[rmap_cnt++] = j;
+            rmap_js[rmap_cnt] = j;
+            rmap_rnodes[rmap_cnt++] = rnode;
         }
     }
     if (rmap_cnt) {
         ShadowDesc *leaf_desc = &desc[pool_index(leaf)];
         for (u32 k = 0; k < rmap_cnt; k++)
-            rmap_add_desc(rmap_gpas[k], &leaf[rmap_js[k]], leaf_desc);
+            rmap_insert_node_desc(rmap_gpas[k], &leaf[rmap_js[k]], rmap_rnodes[k], leaf_desc);
     }
 }
 
 static void track_root(View *v, u64 va, const Walk *w) {
     (void)va;
     (void)w;
-    u64 gt = v->cr3 & X_ADDR;
+    u64 gt = v->cr3 & ~0xfffULL;
     if (gt < c->ram_size && !(page_info[gt >> 12] & PI_PT)) {
         page_info[gt >> 12] |= PI_PT;
         write_protect_frame(gt);
@@ -2049,6 +2934,8 @@ static void shim_fault(u32 vector, u32 err, u64 rip, u64 cr2) {
 }
 
 static void raise_pf(u64 va, u32 err, u64 rip) {
+    if (is_legacy32())
+        va = (u32)va;
     if (!c->model_kernel)
         shim_fault(14, err, rip, va);
     c->cr2 = va;
@@ -2318,6 +3205,8 @@ static void sync_host_irq(bool can_acknowledge);
 
 static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
     stack_check();
+    if (is_legacy32())
+        rip = (u32)rip;
     me->last_tr_single = false;
     u32 attempts = 0;
     bool no_busy = false;
@@ -2340,7 +3229,7 @@ again:;
         }
         // Lock-free fast path targeting an already-validated shared kernel PML4 or shared 1 GB user directory
         // in this view: avoids x86_walk() and mon_lock() for both direct links and indirect/return lookups.
-        if (!c->tr_flushed) {
+        if (!is_legacy32() && !c->tr_flushed) {
             u32 fast_key = 0;
             if (c->cpl == 0 && (rip >> 47) && c->kern_pml4_active) {
                 u32 pml4 = (u32)((rip >> 39) & 0x1ff);
@@ -2387,17 +3276,27 @@ again:;
     }
     if (c->hybrid && !is_ram(w.gpa))
         stop(STOP_FALLBACK, rip, FB_FETCH_NOT_RAM, w.gpa, 0);
+    if (c->hybrid && (c->dr[7] & 0xffULL)) {
+        for (u32 i = 0; i < 4; i++) {
+            if (!((c->dr[7] >> (i * 2)) & 3ULL))
+                continue;
+            u64 bp_va = c->compat ? (u32)c->dr[i] : c->dr[i];
+            if ((bp_va & ~0xfffULL) == (rip & ~0xfffULL) ||
+                ((c->dr[7] >> (16 + i * 4)) & 3ULL) != 0)
+                stop(STOP_FALLBACK, rip, FB_DR, i, bp_va);
+        }
+    }
     int shared = -1;
     bool need_shared_row = false;
     bool take_pre_lock = false;
-    if (!single && c->share_user) {
+    if (!single && c->share_user && !is_legacy32()) {
         bool compat_shared = c->compat && engine_shared_compat_address(rip) && w.leaf_level <= 0;
         bool user64_shared = !c->compat && c->cpl == 3 && engine_shared_user_address(rip) && w.leaf_level <= 1;
         bool kern64_shared = !c->compat && c->cpl == 0 && (rip >> 47);
         if (compat_shared) {
             take_pre_lock = true;
         } else if (kern64_shared) {
-            if (!c->tr_flushed) {
+            if (!is_legacy32() && !c->tr_flushed) {
                 u32 dk = 0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu);
                 u64 arm = shared_hash_lookup(dk, rip);
                 if (arm && *(u32 *)arm != 0 && *(u32 *)arm != (0xD4000001u | SVC_DEAD << 5))
@@ -2421,7 +3320,7 @@ again:;
                 take_pre_lock = true;
             } else {
                 need_shared_row = true;
-                if (!c->tr_flushed) {
+                if (!is_legacy32() && !c->tr_flushed) {
                     u64 arm = shared_hash_lookup(reg_dk, rip);
                     if (arm && *(u32 *)arm != 0 && *(u32 *)arm != (0xD4000001u | SVC_DEAD << 5))
                         take_pre_lock = true;
@@ -2434,7 +3333,7 @@ again:;
         me->lock_site = 2;
         shared = shared_row(&w, v, rip);
         need_shared_row = false;
-        if (!c->tr_flushed) {
+        if (!is_legacy32() && !c->tr_flushed) {
             u32 domain_key = 0;
             bool is_kern_shared = false;
             bool is_l2_user = false;
@@ -2539,7 +3438,7 @@ again:;
         no_busy = true; // nothing to take after all: wait for the translator this time
         goto again;
     }
-    u64 fault = c->req_r[1];
+    u64 fault = c->req_r[0] ? 0 : c->req_r[1];
     if (fault) {
         if (!c->model_kernel)
             shim_fault(14, 0x10, rip, fault - 1);
@@ -2620,6 +3519,9 @@ again:;
         need_shared_row = false;
     }
     track_root(v, rip, &w);
+    u64 page1_va = (c->req_r[0] && c->req_r[3])
+                       ? c->req_r[1]
+                       : (is_legacy32() ? (u32)((rip & ~0xfffULL) + 4096) : ((rip & ~0xfffULL) + 4096));
     if (shared >= 0) { // this view just needs its own path down to the shared directory/PT slot, so a change above it reaches zap_entry
         u64 sdir = shared_seen[shared].directory;
         bool is_l2_user = !(sdir & (SHARED_COMPAT_TAG | SHARED_USER_PT_TAG));
@@ -2628,7 +3530,7 @@ again:;
         v->sees_shared = 1;
         shared_mark(shared, rip, v);
         if (c->req_r[3])
-            shared_mark(shared, (rip & ~0xfffULL) + 4096, v);
+            shared_mark(shared, page1_va, v);
         if (is_l2_user) {
             view_shared_slot_set(v, (u32)((rip - SHARED_USER_BASE) >> 30),
                 0x40000000u | (u32)((sdir >> 12) & 0x3FFFFFFFu));
@@ -2640,14 +3542,14 @@ again:;
                 }
             }
         }
-    } else if (c->share_user && c->cpl == 0 && (rip >> 47)) {
+    } else if (!is_legacy32() && c->share_user && c->cpl == 0 && (rip >> 47)) {
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
         shadow_slot(v, rip, &w, 2, 0);
         v->sees_shared = 1;
         View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
         mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
         if (c->req_r[3]) {
-            u64 next = (rip & ~0xfffULL) + 4096;
+            u64 next = page1_va;
             Walk w2 = x86_walk(c->cr3, next, 0, false);
             if (w2.ok)
                 mark_x_slot(shadow_slot(keeper, next, &w2, 0, 0));
@@ -2656,16 +3558,18 @@ again:;
             0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu));
     } else {
         mark_x_slot(shadow_slot(v, rip, &w, 0, 0));
-        if (c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
+        if (!is_legacy32() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
             View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
             if (keeper != v)
                 mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
         }
         if (c->req_r[3]) { // a straddling instruction: a change to the next page's mapping must invalidate this block as well
-            u64 next = (rip & ~0xfffULL) + 4096;
+            u64 next = page1_va;
             Walk w2 = x86_walk(c->cr3, next, 0, false);
-            if (w2.ok)
+            if (w2.ok) {
+                track_root(v, next, &w2);
                 mark_x_slot(shadow_slot(v, next, &w2, 0, 0));
+            }
         }
     }
     if (smp) {
@@ -2674,7 +3578,8 @@ again:;
         Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
         bool moved = !now.ok || (now.gpa & ~0xfffULL) != (c->req_r[2] & ~1ULL);
         if (c->req_r[3]) { // a block that runs onto the next page
-            Walk next = x86_walk(c->cr3, (rip & ~0xfffULL) + 4096, 16 | (c->cpl == 3 ? 4 : 0), false);
+            u64 next_va = page1_va;
+            Walk next = x86_walk(c->cr3, next_va, 16 | (c->cpl == 3 ? 4 : 0), false);
             moved = moved || !next.ok || (next.gpa & ~0xfffULL) != (c->req_r[3] & ~1ULL);
         }
         if (newly_code || moved) {
@@ -2769,7 +3674,8 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
                 bool unmoved = false;
                 if ((v & 1) && zap_why == KILL_PT_FLOOD) {
                     walk_any_tables = true;
-                    Walk now = x86_walk(views[d->view].cr3, va, 0, false);
+                    u8 wmode = view_walk_mode(views[d->view].cpl);
+                    Walk now = x86_walk_mode(views[d->view].cr3, va, 0, false, wmode);
                     walk_any_tables = false;
                     unmoved = now.ok && (now.gpa & ~0xfffULL) == (v & PTE_ADDR);
                 }
@@ -2957,6 +3863,7 @@ static void zap_table(u32 idx) {
             desc[d->next_mirror - 1].prev_mirror = d->prev_mirror;
         d->next_mirror = 0;
         d->prev_mirror = 0;
+        d->guest_table = ~0ULL;
     }
 
     *(u32 *)t = pool_free_head;
@@ -3061,7 +3968,19 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
         next = d->next_mirror;
         if (retain && d->view == c->view)
             continue;
-        if (d->level == 0 && t[i] && exec_same64 && (t[i] & PTE_X_MARK) && c->hybrid) {
+        u32 vmode = views[d->view].cpl;
+        bool v_leg32 = view_is_legacy32(vmode);
+        bool v_pae32 = view_is_pae32(vmode);
+        bool v_nonpae32 = view_is_nonpae32(vmode);
+        if (v_nonpae32) {
+            // An 8-byte gpa_slot covers two adjacent 4-byte guest entries k0 and k0+1 (both share the same half/quad).
+            u32 k0 = (u32)(((gpa_slot & 0xfffULL) >> 2) & ~1ULL);
+            if (d->level == 0 && (k0 >> 9) != ((d->va_base >> 21) & 1u))
+                continue;
+            if (d->level == 1 && (k0 >> 8) != ((d->va_base >> 30) & 3u))
+                continue;
+        }
+        if (!v_nonpae32 && d->level == 0 && t[i] && exec_same64 && (t[i] & PTE_X_MARK) && c->hybrid) {
             u64 v = t[i];
             t[i] = PTE_X_MARK;
             if (v & 1) {
@@ -3077,7 +3996,8 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
             continue;
         }
         // A user table of an address space no vCPU is in: it is being torn down or its frame reused, and every store would trap. It refills if that address space ever runs.
-        bool nobody_home = d->view != c->view && d->va_base >> 47 == 0 && !view_pinned(d->view);
+        bool is_user_va = v_leg32 ? (d->va_base < 0x80000000ULL) : ((d->va_base >> 47) == 0);
+        bool nobody_home = d->view != c->view && is_user_va && !view_pinned(d->view);
         if (pt_flood_decision(d, nobody_home)) {
             u64 *parent = d->parent;
             ShadowDesc pd = desc[pool_index(parent)];
@@ -3095,6 +4015,23 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
         }
         if (d->level == 3) {
             View *v = &views[d->view];
+            if (v_pae32) {
+                if (d->va_base == 0 && gpa_slot >= v->cr3 && gpa_slot < v->cr3 + 32ULL) {
+                    u64 *r = (u64 *)v->root0;
+                    if (r[0]) {
+                        ShadowDesc rd = *d;
+                        rd.level = 3;
+                        zap_why = KILL_PT_TABLE;
+                        zap_entry(&r[0], &rd);
+                        zap_why = KILL_PT_LEAF;
+                        __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb" : : "r"((u64)view_asid(d->view) << 48));
+                        next = d->next_mirror;
+                    }
+                }
+                continue;
+            }
+            if (v_nonpae32)
+                continue; // PD is mirrored at level == 1 (1 GiB quads)
             // The user half of a root going to zero with nobody in it: the address space is gone and its frame is being cleared, one trap per slot. It rebuilds if it was not gone.
             if (nobody_home && i < 256 && !*(u64 *)RAM((u64)fr << 12 | (u64)i << 3) && !v->keeper) {
                 view_drop(d->view);
@@ -3113,6 +4050,44 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
                 zap_why = KILL_PT_TABLE;
                 zap_entry(&r[i], &rd); // zap_table already broadcasts tlbi aside1is for d->view
                 zap_why = KILL_PT_LEAF;
+                next = d->next_mirror;
+            }
+            continue;
+        }
+        if (v_nonpae32) {
+            u32 k0 = (u32)(((gpa_slot & 0xfffULL) >> 2) & ~1ULL);
+            if (d->level == 0) {
+                u32 half = (u32)((d->va_base >> 21) & 1u);
+                for (u32 k = k0; k <= k0 + 1u; k++) {
+                    if ((k >> 9) == half) {
+                        u32 s = k & 511u;
+                        if (t[s]) {
+                            zap_why = KILL_PT_LEAF;
+                            zap_entry(&t[s], d);
+                        }
+                    }
+                }
+            } else if (d->level == 1) {
+                u32 quad = (u32)((d->va_base >> 30) & 3u);
+                bool zapped = false;
+                for (u32 k = k0; k <= k0 + 1u; k++) {
+                    if ((k >> 8) == quad) {
+                        u32 base_s = (k & 255u) * 2u;
+                        for (u32 sub = 0; sub < 2u; sub++) {
+                            if (t[base_s + sub]) {
+                                zap_why = KILL_PT_TABLE;
+                                zap_entry(&t[base_s + sub], d);
+                                zapped = true;
+                            }
+                        }
+                    }
+                }
+                if (zapped) {
+                    zap_why = KILL_PT_LEAF;
+                    __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb" : : "r"((u64)view_asid(d->view) << 48));
+                    c->stat_pt_writes_zap++;
+                    next = d->next_mirror;
+                }
             }
             continue;
         }
@@ -3150,6 +4125,7 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
             zap_entry(&t[i], d);
             if (table) {
                 c->stat_pt_writes_zap++;
+                next = d->next_mirror;
             }
         }
     }
@@ -3877,21 +4853,33 @@ static void step_off(void) {
 // (QEMU pulls c->apic_tpr on HC_IRQ / MMIO / exit). Lowering TPR only exits to QEMU when a
 // higher-priority IRR vector is known to be waiting or irq_line is already asserted.
 static inline void hybrid_write_tpr(u32 new_tpr) {
-    u32 old_tpr = c->apic_tpr;
     new_tpr &= 0xffu;
-    __atomic_store_n(&c->apic_tpr, new_tpr, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&c->hybrid_apic_vapic, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&c->apic_tpr, new_tpr, __ATOMIC_RELEASE);
+        c->req_a[0] = c->hybrid_apic_page + 0x80;
+        c->req_a[1] = 4;
+        c->req_a[2] = 1;
+        c->req_a[3] = new_tpr;
+        c->req_a[4] = 0;
+        hostcall(HC_MMIO);
+        return;
+    }
+    u32 old_tpr = __atomic_load_n(&c->apic_tpr, __ATOMIC_RELAXED);
+    if (new_tpr != old_tpr)
+        __atomic_store_n(&c->apic_tpr, new_tpr, __ATOMIC_SEQ_CST);
     if (!c->hybrid || !c->hybrid_apic_page)
         return;
-    if ((new_tpr & 0xf0u) < (old_tpr & 0xf0u)) {
-        u32 irr_prio = __atomic_load_n(&c->apic_irr_prio, __ATOMIC_ACQUIRE);
-        if (irr_prio > (new_tpr & 0xf0u) || __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
-            c->req_a[0] = c->hybrid_apic_page + 0x80;
-            c->req_a[1] = 4;
-            c->req_a[2] = 1;
-            c->req_a[3] = new_tpr;
-            c->req_a[4] = 0;
-            hostcall(HC_MMIO);
-        }
+    u32 irr_prio = __atomic_load_n(&c->apic_irr_prio, __ATOMIC_SEQ_CST);
+    bool irq_live = __atomic_load_n(&c->irq_line, __ATOMIC_SEQ_CST) != 0;
+    bool unmasked = (new_tpr & 0xf0u) < (old_tpr & 0xf0u) && (irr_prio > (new_tpr & 0xf0u) || irq_live);
+    bool masked_live = (new_tpr & 0xf0u) > (old_tpr & 0xf0u) && irq_live && irr_prio <= (new_tpr & 0xf0u);
+    if (unmasked || masked_live) {
+        c->req_a[0] = c->hybrid_apic_page + 0x80;
+        c->req_a[1] = 4;
+        c->req_a[2] = 1;
+        c->req_a[3] = new_tpr;
+        c->req_a[4] = 0;
+        hostcall(HC_MMIO);
     }
 }
 
@@ -3975,25 +4963,831 @@ static inline void mmu_observe_store(u32 kind, u64 before, u64 after) {
     c->stat_mmu_store_unchanged[kind] += before == after;
 }
 
+static inline bool walk_still_valid(const Walk *w) {
+    if (w->walk_mode == 2) {
+        for (int l = 1; l >= w->leaf_level; l--) {
+            u32 cur = __atomic_load_n((const u32 *)w->chain[l], __ATOMIC_ACQUIRE);
+            if ((cur & ~(u32)X_A) != ((u32)w->read[l] & ~(u32)X_A))
+                return false;
+        }
+        return true;
+    }
+    if (w->walk_mode == 1) {
+        if (__atomic_load_n(w->chain[2], __ATOMIC_ACQUIRE) != w->read[2])
+            return false;
+        for (int l = 1; l >= w->leaf_level; l--) {
+            if ((__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE) & ~X_A) != (w->read[l] & ~X_A))
+                return false;
+        }
+        return true;
+    }
+    for (int l = 3; l >= w->leaf_level; l--) {
+        if (!(w->retained & (1u << l)) &&
+            (__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE) & ~X_A) != (w->read[l] & ~X_A))
+            return false;
+    }
+    return true;
+}
+
+static inline bool pte_arch_same(u64 old_val, u64 next_val, u32 lvl) {
+    u64 mask = lvl == 0u ? (X_P | X_RW | X_US | X_NX | X_ADDR) : (X_P | X_RW | X_US | X_PS | X_NX | X_ADDR);
+    return ((old_val ^ next_val) & mask) == 0;
+}
+
+static inline void shadow_init_l0_concurrent(u32 idx, u32 vi, u64 gt, u64 va_base, u64 *l1_slot) {
+    pool_zero_page(pool_page(idx));
+    ShadowDesc *d = &desc[idx];
+    d->guest_table = gt;
+    d->va_base = va_base;
+    d->view = vi;
+    d->level = 0;
+    d->next_mirror = 0;
+    d->prev_mirror = 0;
+    d->writes = 0;
+    d->rw_count = 0;
+    d->xmark_count = 0;
+    d->parent = l1_slot;
+    if (gt != ~0ULL && gt < c->ram_size) {
+        u32 fr = (u32)(gt >> 12);
+        u32 old_head = mirror_head[fr];
+        d->next_mirror = old_head;
+        if (old_head)
+            desc[old_head - 1].prev_mirror = idx + 1u;
+        mirror_head[fr] = idx + 1u;
+    }
+    __asm__ volatile("dsb ishst" : : : "memory");
+    __atomic_store_n(l1_slot, VA_TO_IPA((u64)pool_page(idx)) | PTE_VALID, __ATOMIC_RELEASE);
+}
+
+// Concurrent shadow fill under mon_read_lock + per-(view, 2 MiB) pt_lock (+ per-vCPU pool/rmap slabs).
+// Returns true if the fault was completely handled (or should retry); returns false to fall back to exclusive mon_lock().
+static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in, u32 access, bool write, bool perm) {
+    Walk lw = *w_in;
+    Walk *wp = &lw;
+    u32 vi = (u32)(v - views);
+    mon_read_lock();
+    u64 gt_root = v->cr3 & X_ADDR;
+    if (gt_root < c->ram_size && !(__atomic_load_n(&page_info[gt_root >> 12], __ATOMIC_ACQUIRE) & PI_PT)) {
+        mon_read_unlock();
+        return false;
+    }
+    // Walk existing upper shadow levels L3 -> L2 -> L1 (immutable while mon_read_lock is held).
+    u64 table_va = (far >> 47) ? v->root1 : v->root0;
+    u64 v3 = __atomic_load_n(&((u64 *)table_va)[(far >> 39) & 0x1ff], __ATOMIC_ACQUIRE);
+    if (!is_table_desc(v3)) {
+        mon_read_unlock();
+        return false;
+    }
+    u64 l2_va = IPA_TO_VA(v3 & PTE_ADDR);
+    ShadowDesc *d2 = &desc[pool_index((void *)l2_va)];
+    if (__atomic_load_n(&d2->writes, __ATOMIC_RELAXED))
+        __atomic_store_n(&d2->writes, 0u, __ATOMIC_RELAXED);
+    u64 v2 = __atomic_load_n(&((u64 *)l2_va)[(far >> 30) & 0x1ff], __ATOMIC_ACQUIRE);
+    if (!is_table_desc(v2)) {
+        mon_read_unlock();
+        return false;
+    }
+    u64 l1_va = IPA_TO_VA(v2 & PTE_ADDR);
+    ShadowDesc *d1 = &desc[pool_index((void *)l1_va)];
+    if (__atomic_load_n(&d1->writes, __ATOMIC_RELAXED))
+        __atomic_store_n(&d1->writes, 0u, __ATOMIC_RELAXED);
+    u64 *l1_slot = &((u64 *)l1_va)[(far >> 21) & 0x1ff];
+
+    // If L1 slot needs a brand-new L0 table mirroring a guest L0 table frame, acquire mirror_lock BEFORE pt_lock (Level 1 -> Level 2).
+    u64 l1_peek = __atomic_load_n(l1_slot, __ATOMIC_ACQUIRE);
+    bool want_2m_peek = wp->leaf_level >= 1 && !(c->hugepages_disabled & 1u) && chunk_2m_clean_ram(wp->gpa & ~0x1fffffULL);
+    u64 held_gt = ~0ULL;
+    if (!want_2m_peek && !is_table_desc(l1_peek)) {
+        u64 gt = wp->leaf_level == 0 ? (wp->read[1] & X_ADDR) : ~0ULL;
+        if (gt != ~0ULL && gt < c->ram_size) {
+            if (!(__atomic_load_n(&page_info[gt >> 12], __ATOMIC_ACQUIRE) & PI_PT)) {
+                mon_read_unlock();
+                return false; // needs brand-new PI_PT write-protection + tracked_new under exclusive mon_lock
+            }
+            mirror_lock_acquire(mirror_lock_bucket((u32)(gt >> 12)));
+            if (!(__atomic_load_n(&page_info[gt >> 12], __ATOMIC_ACQUIRE) & PI_PT)) {
+                mirror_lock_release();
+                mon_read_unlock();
+                return false; // PI_PT was concurrently cleared; fall back to mon_lock() to re-protect
+            }
+            held_gt = gt;
+        }
+    }
+
+    pt_lock_acquire_one(pt_lock_bucket(vi, far >> 21));
+
+    if (!walk_still_valid(wp)) {
+        MmuWalkSample ws = mmu_walk_begin(true);
+        *wp = x86_walk(c->cr3, far, access, true);
+        mmu_walk_end(true, ws);
+        if (!wp->ok || (!is_ram(wp->gpa) && !is_direct(wp->gpa))) {
+            pt_locks_release_all();
+            mirror_lock_release();
+            mon_read_unlock();
+            return true; // retry guest access
+        }
+    }
+
+    u64 gpa = wp->gpa & ~0xfffULL;
+    u8 pi = gpa < c->ram_size ? __atomic_load_n(&page_info[gpa >> 12], __ATOMIC_ACQUIRE) : 0;
+    if (write && (pi & (PI_CODE | PI_PT))) {
+        pt_locks_release_all();
+        mirror_lock_release();
+        mon_read_unlock();
+        return false;
+    }
+
+    u32 asid = view_asid(vi);
+    // Path A: 2 MiB L2 Block install / upgrade.
+    if (wp->leaf_level >= 1 && !(c->hugepages_disabled & 1u)) {
+        u64 base_gpa = wp->gpa & ~0x1fffffULL;
+        if (chunk_2m_clean_ram(base_gpa)) {
+            u64 old1 = *l1_slot;
+            if (!(old1 & 1) || is_block_desc(old1)) {
+                bool allow_write = wp->write || (c->cpl == 0 && !(c->cr0 & (1ULL << 16)));
+                if (is_block_desc(old1) && (old1 & PTE_ADDR) == base_gpa &&
+                    (!write || (old1 & AP_RO) == AP_RW || !allow_write || !wp->dirty)) {
+                    if (perm)
+                        c->stat_dirty++;
+                    else
+                        c->stat_fills++;
+                    pt_locks_release_all();
+                    mirror_lock_release();
+                    mon_read_unlock();
+                    if (perm)
+                        tlbi_va_local(asid, far & ~0x1fffffULL);
+                    else
+                        __asm__ volatile("dsb ishst");
+                    return true;
+                }
+                bool writable = allow_write && wp->dirty;
+                bool was_rw = is_block_desc(old1) && (old1 & AP_RO) == AP_RW && (old1 & PTE_ADDR) == base_gpa;
+                u32 rnode2m = (writable && !was_rw) ? rmap2m_node_alloc_try() : 0u;
+                if (!writable || was_rw || rnode2m != 0u) {
+                    if (is_block_desc(old1) && (old1 & PTE_ADDR) != base_gpa) {
+                        if ((old1 & AP_RO) == AP_RW && (old1 & PTE_ADDR) < c->ram_size)
+                            rmap2m_remove(old1 & PTE_ADDR, l1_slot);
+                        *l1_slot = 0;
+                        tlbi_va(asid, far & ~0x1fffffULL);
+                        old1 = 0;
+                        was_rw = false;
+                    }
+                    *l1_slot = base_gpa | PTE_BLOCK | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (writable ? AP_RW : AP_RO);
+                    if (writable && !was_rw)
+                        rmap2m_insert_node(base_gpa, l1_slot, rnode2m);
+                    else if (!writable && was_rw)
+                        rmap2m_remove(base_gpa, l1_slot);
+                    if (!(old1 & 1))
+                        c->stat_hp_2m_fills++;
+                    if (perm)
+                        c->stat_dirty++;
+                    else {
+                        c->stat_fills++;
+                        if (__builtin_expect(c->profile_el1 != 0, 0))
+                            c->prof_fill_kind[(far >> 47) ? 2 : engine_shared_user_address(far) ? 1 : far < (1ULL << 32) ? 3 : 0]++;
+                    }
+                    pt_locks_release_all();
+                    mirror_lock_release();
+                    mon_read_unlock();
+                    if (perm)
+                        tlbi_va_local(asid, far & ~0x1fffffULL);
+                    else
+                        __asm__ volatile("dsb ishst");
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Path B: L0 Shadow Table (4 KiB / 64 KiB PTE_CONT + neighbor prefill).
+    u64 l1e = *l1_slot;
+    if (!is_table_desc(l1e)) {
+        u64 gt = wp->leaf_level == 0 ? (wp->read[1] & X_ADDR) : ~0ULL;
+        if (gt != ~0ULL && gt < c->ram_size && gt != held_gt) {
+            pt_locks_release_all();
+            mirror_lock_release();
+            mon_read_unlock();
+            return false; // need mirror_lock(gt) before pt_lock
+        }
+        u32 idx;
+        if (!pool_pop_page_concurrent(&idx)) {
+            pt_locks_release_all();
+            mirror_lock_release();
+            mon_read_unlock();
+            return false; // pool low: fall back to mon_lock() -> pool_reclaim()
+        }
+        if (is_block_desc(l1e)) {
+            // Break-Before-Make Zap-on-Split of existing 2 MiB L2 Block before publishing L0 child table.
+            if ((l1e & AP_RO) == AP_RW && (l1e & PTE_ADDR) < c->ram_size)
+                rmap2m_remove(l1e & PTE_ADDR, l1_slot);
+            *l1_slot = 0;
+            tlbi_va(asid, far & ~0x1fffffULL);
+            c->stat_hp_2m_splits++;
+        }
+        shadow_init_l0_concurrent(idx, vi, gt, far & ~0x1fffffULL, l1_slot);
+        l1e = *l1_slot;
+    }
+    mirror_lock_release();
+
+    u64 *shadow_l0 = (u64 *)IPA_TO_VA(l1e & PTE_ADDR);
+    ShadowDesc *d0 = &desc[pool_index(shadow_l0)];
+    if (__atomic_load_n(&d0->writes, __ATOMIC_RELAXED))
+        __atomic_store_n(&d0->writes, 0u, __ATOMIC_RELAXED);
+    u64 *slot = &shadow_l0[(far >> 12) & 0x1ffu];
+    u64 old = *slot;
+    bool allow_write = wp->write || (c->cpl == 0 && !(c->cr0 & (1ULL << 16)));
+    bool writable = allow_write && wp->dirty && !(pi & (PI_CODE | PI_PT));
+    bool need_rmap = writable && gpa < c->ram_size && !(pi & PI_DIRECT);
+    u32 rnode = 0;
+
+    if ((old & 1) && (old & PTE_CONT)) {
+        if ((old & PTE_ADDR) == gpa && (!write || (old & AP_RO) == AP_RW)) {
+            if (perm)
+                c->stat_dirty++;
+            else {
+                shadow_prefill_neighbors(slot, wp, write);
+                c->stat_fills++;
+            }
+            pt_locks_release_all();
+            mon_read_unlock();
+            if (perm)
+                tlbi_va_local(asid, far);
+            else
+                __asm__ volatile("dsb ishst");
+            return true;
+        }
+        if (need_rmap) {
+            rnode = rmap_node_alloc_try();
+            if (!rnode) {
+                pt_locks_release_all();
+                mon_read_unlock();
+                return false;
+            }
+        }
+        break_cont_group(slot, d0, true);
+        old = *slot;
+    }
+
+    bool did_cont = false;
+    if (!old && gpa < c->ram_size && !(c->hugepages_disabled & 2u) && !(pi & PI_DIRECT) &&
+        try_install_cont_64k(wp, far, slot, gpa, write)) {
+        if (rnode)
+            rmap_node_free(rnode);
+        did_cont = true;
+    } else {
+        bool was_rw = (old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) == gpa;
+        if (need_rmap && !was_rw && !rnode) {
+            rnode = rmap_node_alloc_try();
+            if (!rnode) {
+                pt_locks_release_all();
+                mon_read_unlock();
+                return false;
+            }
+        }
+        u64 pte = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | (writable ? AP_RW : AP_RO);
+        if ((old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) != gpa)
+            rmap_remove(old & PTE_ADDR, slot);
+        *slot = pte;
+        if (need_rmap && !was_rw) {
+            rmap_insert_node_desc(gpa, slot, rnode, d0);
+            rnode = 0;
+        }
+        if (rnode)
+            rmap_node_free(rnode);
+    }
+
+    if (perm) {
+        c->stat_dirty++;
+    } else {
+        if (!did_cont)
+            shadow_prefill_neighbors(slot, wp, write);
+        c->stat_fills++;
+        if (__builtin_expect(c->profile_el1 != 0, 0))
+            c->prof_fill_kind[(far >> 47) ? 2 : engine_shared_user_address(far) ? 1 : far < (1ULL << 32) ? 3 : 0]++;
+    }
+    pt_locks_release_all();
+    mon_read_unlock();
+    if (perm)
+        tlbi_va_local(asid, far);
+    else
+        __asm__ volatile("dsb ishst");
+    return true;
+}
+
+static inline void mirror_unlink_locked(u32 fr, u32 idx) {
+    ShadowDesc *d = &desc[idx];
+    if (d->prev_mirror)
+        desc[d->prev_mirror - 1].next_mirror = d->next_mirror;
+    else if (mirror_head[fr] == idx + 1u)
+        mirror_head[fr] = d->next_mirror;
+    if (d->next_mirror)
+        desc[d->next_mirror - 1].prev_mirror = d->prev_mirror;
+    d->next_mirror = 0;
+    d->prev_mirror = 0;
+}
+
+static inline void l0_scan_page(const u64 *t, bool *has_xmark, bool *has_rw) {
+    u64 or_all = 0, any_rw = 0;
+    for (u32 j = 0; j < 512u; j++) {
+        u64 e = t[j];
+        or_all |= e;
+        any_rw |= (u64)((e & (1ULL | AP_RO)) == (1ULL | AP_RW));
+    }
+    *has_xmark = (or_all & PTE_X_MARK) != 0;
+    *has_rw = any_rw != 0;
+}
+
+static void l0_deferred_cleanup(u32 idx, bool has_rw) {
+    if (has_rw) {
+        u64 *t = pool_page(idx);
+        for (u32 j = 0; j < 512u; j++) {
+            u64 sv = t[j];
+            if ((sv & (1ULL | AP_RO)) == (1ULL | AP_RW) && (sv & PTE_ADDR) < c->ram_size)
+                rmap_remove(sv & PTE_ADDR, &t[j]);
+        }
+    }
+    pool_push_page_concurrent(idx);
+}
+
+// Concurrent PI_PT 64-bit guest page-table write (plain aligned 8B store / 64-bit CAS / SWP / LSE).
+// Supports:
+//   - Level-0 (PT) leaf updates + concurrent pt_flood / nobody_home L0 unshadow (when zero PTE_X_MARK),
+//   - Level-1 (PD) 2 MiB L2 Block zap + concurrent child L0 table unshadow (when zero PTE_X_MARK).
+// Runs under mon_read_lock + ascending mirror_locks + ascending pt_locks, deferring 512-entry rmap_remove
+// and pool_slab return until after pt_locks & mirror_locks are released (still under mon_read_lock).
+static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32 access) {
+    if (me->retain_n != 0)
+        return false;
+    Walk lw = *w_in;
+    Walk *wp = &lw;
+    if (!is_ram(wp->gpa) || (wp->gpa & 7ULL))
+        return false;
+    u32 word = *(u32 *)c->elr;
+    ArmAccess a;
+    u32 kind = 0; // 1=plain64, 2=cas64, 3=swp64, 4=lse64
+    if (arm_decode(word, &a) && !a.load && a.bytes == 8 && !arm_splits(arm_address(word, &a), &a)) {
+        kind = 1u;
+    } else if ((word & 0xFFE0FC00u) == 0xC8E0FC00u) {
+        kind = 2u;
+    } else if ((word & 0xFFE0FC00u) == 0xF8E08000u) {
+        kind = 3u;
+    } else if ((word & 0xFF20CC00u) == 0xF8200000u && !(far & 7ULL)) {
+        kind = 4u;
+    } else {
+        return false;
+    }
+
+    mon_read_lock();
+    if (!walk_still_valid(wp)) {
+        MmuWalkSample ws = mmu_walk_begin(true);
+        *wp = x86_walk(c->cr3, far, access, true);
+        mmu_walk_end(true, ws);
+        if (!wp->ok || (!is_ram(wp->gpa) && !is_direct(wp->gpa))) {
+            mon_read_unlock();
+            return true; // retry guest access
+        }
+        if (!is_ram(wp->gpa) || (wp->gpa & 7ULL)) {
+            mon_read_unlock();
+            return false;
+        }
+    }
+    u32 fr = (u32)(wp->gpa >> 12);
+    u8 pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
+    if (!(pi & PI_PT) || (pi & PI_CODE)) {
+        mon_read_unlock();
+        return false;
+    }
+    u32 slot_i = (u32)((wp->gpa & 0xfffULL) >> 3);
+    u64 *slot8 = (u64 *)RAM(wp->gpa);
+
+    // Determine Level-1 mirror_locks in strictly ascending order.
+    u32 b_main = mirror_lock_bucket(fr);
+    u32 m_buckets[2];
+    u32 nm_locks = 1u;
+    m_buckets[0] = b_main;
+    u32 it_peek = __atomic_load_n(&mirror_head[fr], __ATOMIC_ACQUIRE);
+    if (it_peek && __atomic_load_n(&desc[it_peek - 1u].level, __ATOMIC_RELAXED) == 1u) {
+        u64 peek_ge = __atomic_load_n(slot8, __ATOMIC_ACQUIRE);
+        if ((peek_ge & X_P) && !(peek_ge & X_PS)) {
+            u64 cg = peek_ge & X_ADDR;
+            if (cg < c->ram_size) {
+                u32 b_child = mirror_lock_bucket((u32)(cg >> 12));
+                if (b_child < b_main) {
+                    m_buckets[0] = b_child;
+                    m_buckets[1] = b_main;
+                    nm_locks = 2u;
+                } else if (b_child > b_main) {
+                    m_buckets[1] = b_child;
+                    nm_locks = 2u;
+                }
+            }
+        }
+    }
+    mirror_lock_acquire_many(m_buckets, nm_locks);
+
+    u32 it = mirror_head[fr];
+    if (!it) {
+        // Stale PI_PT: mirror list already empty while holding mirror_lock(fr); clear atomically and retry under mon_lock/fault-free.
+        __atomic_and_fetch(&page_info[fr], (u8)~PI_PT, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
+        c->stat_pt_stale++;
+        mirror_locks_release_all();
+        mon_read_unlock();
+        return false; // lets mon_lock execute the store without trapping again
+    }
+    u32 m_idx[MAX_CONC_MIRRORS];
+    u64 pt_bmask[PT_LOCK_BUCKETS / 64u];
+    memset(pt_bmask, 0, sizeof(pt_bmask));
+    u32 nm = 0;
+    u32 lvl = desc[it - 1u].level;
+    if (lvl > 1u || (c->compat && c->cpl == 0 && lvl >= 1u)) {
+        mirror_locks_release_all();
+        mon_read_unlock();
+        return false;
+    }
+    for (; it; it = desc[it - 1u].next_mirror) {
+        if (nm >= MAX_CONC_MIRRORS) {
+            mirror_locks_release_all();
+            mon_read_unlock();
+            return false;
+        }
+        ShadowDesc *d = &desc[it - 1u];
+        if (d->level != lvl) {
+            mirror_locks_release_all();
+            mon_read_unlock();
+            return false;
+        }
+        u32 pb;
+        if (lvl == 1u) {
+            bool nobody_home = d->view != c->view && (d->va_base >> 47) == 0 && !view_pinned(d->view);
+            if (nobody_home || d->writes >= PT_FLOOD_WRITES) {
+                mirror_locks_release_all();
+                mon_read_unlock();
+                return false; // L1 table flood/teardown stays on exclusive mon_lock
+            }
+            pb = pt_lock_bucket(d->view, (d->va_base >> 21) + (u64)slot_i);
+        } else {
+            pb = pt_lock_bucket(d->view, d->va_base >> 21);
+        }
+        pt_bmask[pb >> 6] |= 1ULL << (pb & 63u);
+        m_idx[nm] = it - 1u;
+        nm++;
+    }
+
+    // Acquire all unique pt_locks in strictly ascending order via 128-byte bitset.
+    pt_lock_acquire_bitset(pt_bmask);
+
+    // Pre-mutation safety audit holding Level 0 + Level 1 + Level 2 locks.
+    u8 m_flags[MAX_CONC_MIRRORS]; // bit 0: nobody_home, bit 1: has_rw
+    u32 m_child_idx[MAX_CONC_MIRRORS];
+    if (lvl == 0u) {
+        for (u32 k = 0; k < nm; k++) {
+            ShadowDesc *d = &desc[m_idx[k]];
+            u64 *t = pool_page(m_idx[k]);
+            bool nobody_home = d->view != c->view && (d->va_base >> 47) == 0 && !view_pinned(d->view);
+            m_flags[k] = nobody_home ? 1u : 0u;
+            m_child_idx[k] = ~0u;
+            bool may_flood = (d->writes >= PT_FLOOD_WRITES) ||
+                             (nobody_home && !(c->keeper_inactive_guard && views[d->view].keeper));
+            if (may_flood) {
+                if (!d->parent || !is_table_desc(*d->parent) || (*d->parent & PTE_ADDR) != VA_TO_IPA((u64)t)) {
+                    pt_locks_release_all();
+                    mirror_locks_release_all();
+                    mon_read_unlock();
+                    return false;
+                }
+                if (views[d->view].sees_shared && (views[d->view].cpl & 4) && d->va_base < (1ULL << 32)) {
+                    pt_locks_release_all();
+                    mirror_locks_release_all();
+                    mon_read_unlock();
+                    return false;
+                }
+                bool has_xmark = false, has_rw = false;
+                l0_scan_page(t, &has_xmark, &has_rw);
+                if (has_xmark) {
+                    pt_locks_release_all();
+                    mirror_locks_release_all();
+                    mon_read_unlock();
+                    return false;
+                }
+                if (has_rw)
+                    m_flags[k] |= 2u;
+            } else if (t[slot_i] & PTE_X_MARK) {
+                pt_locks_release_all();
+                mirror_locks_release_all();
+                mon_read_unlock();
+                return false;
+            }
+        }
+    } else {
+        for (u32 k = 0; k < nm; k++) {
+            ShadowDesc *d = &desc[m_idx[k]];
+            u64 *t = pool_page(m_idx[k]);
+            u64 sv = t[slot_i];
+            m_flags[k] = 0u;
+            m_child_idx[k] = ~0u;
+            if (!sv || is_block_desc(sv))
+                continue;
+            if (!is_table_desc(sv)) {
+                pt_locks_release_all();
+                mirror_locks_release_all();
+                mon_read_unlock();
+                return false;
+            }
+            if (views[d->view].sees_shared && (views[d->view].cpl & 4) && pte_va(&t[slot_i], d) < (1ULL << 32)) {
+                pt_locks_release_all();
+                mirror_locks_release_all();
+                mon_read_unlock();
+                return false;
+            }
+            u32 cidx = pool_index((void *)IPA_TO_VA(sv & PTE_ADDR));
+            ShadowDesc *cd = &desc[cidx];
+            if (cd->level != 0u) {
+                pt_locks_release_all();
+                mirror_locks_release_all();
+                mon_read_unlock();
+                return false;
+            }
+            if (cd->guest_table != ~0ULL && cd->guest_table < c->ram_size) {
+                u32 cb = mirror_lock_bucket((u32)(cd->guest_table >> 12));
+                bool held = false;
+                for (u32 bi = 0; bi < nm_locks; bi++)
+                    if (m_buckets[bi] == cb) { held = true; break; }
+                if (!held) {
+                    pt_locks_release_all();
+                    mirror_locks_release_all();
+                    mon_read_unlock();
+                    return false;
+                }
+            }
+            bool has_xmark = false, has_rw = false;
+            l0_scan_page(pool_page(cidx), &has_xmark, &has_rw);
+            if (has_xmark) {
+                pt_locks_release_all();
+                mirror_locks_release_all();
+                mon_read_unlock();
+                return false;
+            }
+            m_child_idx[k] = cidx;
+            if (has_rw)
+                m_flags[k] |= 2u;
+        }
+    }
+
+    // Execute the atomic 64-bit guest RAM update while holding mirror_locks + all mirrors' pt_locks.
+    u64 old_val = 0, next_val = 0;
+    bool run_zap = false;
+    u32 rs = (word >> 16) & 31u, rt = word & 31u;
+    if (kind == 1u) {
+        u64 val = a.rt == 31 ? 0 : c->x[a.rt];
+        old_val = __atomic_exchange_n(slot8, val, __ATOMIC_SEQ_CST);
+        next_val = val;
+        if (c->pte_same64) {
+            c->stat_pte_same64_exchanges++;
+            if (old_val == next_val)
+                c->stat_pte_same64_equal++;
+            else
+                c->stat_pte_same64_changed++;
+        }
+        run_zap = true;
+    } else if (kind == 2u) {
+        u64 rs_v = rs == 31 ? 0 : c->x[rs], rt_v = rt == 31 ? 0 : c->x[rt];
+        u64 expected = rs_v;
+        bool changed = __atomic_compare_exchange_n(slot8, &expected, rt_v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        old_val = expected;
+        next_val = changed ? rt_v : old_val;
+        run_zap = next_val != old_val;
+    } else if (kind == 3u) {
+        u64 rs_v = rs == 31 ? 0 : c->x[rs];
+        old_val = __atomic_exchange_n(slot8, rs_v, __ATOMIC_SEQ_CST);
+        next_val = rs_v;
+        run_zap = next_val != old_val;
+    } else {
+        u32 op = (word >> 12) & 3u;
+        u64 v = rs == 31 ? 0 : c->x[rs];
+        old_val = op == 0 ? __atomic_fetch_add(slot8, v, __ATOMIC_SEQ_CST) :
+                  op == 1 ? __atomic_fetch_and(slot8, ~v, __ATOMIC_SEQ_CST) :
+                  op == 2 ? __atomic_fetch_xor(slot8, v, __ATOMIC_SEQ_CST) :
+                            __atomic_fetch_or(slot8, v, __ATOMIC_SEQ_CST);
+        next_val = op == 0 ? old_val + v : op == 1 ? old_val & ~v : op == 2 ? old_val ^ v : old_val | v;
+        run_zap = next_val != old_val;
+    }
+
+    u32 detached_idx[MAX_CONC_MIRRORS];
+    u8 detached_rw[MAX_CONC_MIRRORS];
+    u32 n_detached = 0;
+    u64 tlbi_asid_mask[MAX_VIEWS / 64u] = {0};
+    u64 tlbi_va_ops[MAX_CONC_MIRRORS];
+    u32 n_tlbi_va = 0;
+    u32 clear_pi_pt_frs[8];
+    u32 n_clear_pi_pt = 0;
+
+    bool same64 = c->pte_same64 && (old_val == next_val);
+    bool arch_diff = !pte_arch_same(old_val, next_val, lvl);
+    if (run_zap && !same64 && arch_diff)
+        __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
+
+    bool demand_fill = c->hybrid && !(old_val & X_P) && (next_val & X_P) &&
+                       !(next_val & 0x000FFF0000000000ULL) &&
+                       ((next_val & X_ADDR) >= 0x1000ULL) && ((next_val & X_ADDR) < c->ram_size);
+    if (run_zap && !demand_fill && (arch_diff || lvl == 0u)) {
+        if (lvl == 0u) {
+            bool unlinked_any = false;
+            for (u32 k = 0; k < nm; k++) {
+                ShadowDesc *d = &desc[m_idx[k]];
+                bool nobody_home = (m_flags[k] & 1u) != 0;
+                if (pt_flood_decision(d, nobody_home)) {
+                    *d->parent = 0;
+                    mirror_unlink_locked(fr, m_idx[k]);
+                    unlinked_any = true;
+                    d->parent = 0;
+                    d->guest_table = ~0ULL;
+                    c->stat_pt_unshadow++;
+                    detached_idx[n_detached] = m_idx[k];
+                    detached_rw[n_detached] = (m_flags[k] >> 1) & 1u;
+                    n_detached++;
+                    tlbi_asid_mask[d->view >> 6] |= 1ULL << (d->view & 63u);
+                } else if (arch_diff) {
+                    u64 *pte = &pool_page(m_idx[k])[slot_i];
+                    u64 sv = *pte;
+                    if (!sv)
+                        continue;
+                    if (same64) {
+                        c->stat_pte_same64_leaf_skips++;
+                        continue;
+                    }
+                    if ((sv & 1) && (sv & PTE_CONT)) {
+                        break_cont_group(pte, d, true);
+                    } else {
+                        *pte = 0;
+                        if (sv & 1) {
+                            if ((sv & AP_RO) == AP_RW && (sv & PTE_ADDR) < c->ram_size)
+                                rmap_remove(sv & PTE_ADDR, pte);
+                            if (n_tlbi_va < MAX_CONC_MIRRORS)
+                                tlbi_va_ops[n_tlbi_va++] = ((u64)view_asid(d->view) << 48) | ((pte_va(pte, d) >> 12) & ((1ULL << 44) - 1));
+                            else
+                                tlbi_va(view_asid(d->view), pte_va(pte, d));
+                        }
+                    }
+                } else if (same64) {
+                    u64 *pte = &pool_page(m_idx[k])[slot_i];
+                    if (*pte)
+                        c->stat_pte_same64_leaf_skips++;
+                }
+            }
+            if (unlinked_any) {
+                __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
+                if (!mirror_head[fr] && n_clear_pi_pt < 8u)
+                    clear_pi_pt_frs[n_clear_pi_pt++] = fr;
+            }
+        } else if (arch_diff) {
+            for (u32 k = 0; k < nm; k++) {
+                ShadowDesc *d = &desc[m_idx[k]];
+                d->writes++;
+                u64 *pte = &pool_page(m_idx[k])[slot_i];
+                u64 sv = *pte;
+                if (!sv)
+                    continue;
+                if (is_block_desc(sv)) {
+                    *pte = 0;
+                    if ((sv & AP_RO) == AP_RW && (sv & PTE_ADDR) < c->ram_size)
+                        rmap2m_remove(sv & PTE_ADDR, pte);
+                    if (n_tlbi_va < MAX_CONC_MIRRORS)
+                        tlbi_va_ops[n_tlbi_va++] = ((u64)view_asid(d->view) << 48) | ((pte_va(pte, d) >> 12) & ((1ULL << 44) - 1));
+                    else
+                        tlbi_va(view_asid(d->view), pte_va(pte, d));
+                    c->stat_pt_writes_zap++;
+                } else if (is_table_desc(sv)) {
+                    u32 cidx = m_child_idx[k];
+                    ShadowDesc *cd = &desc[cidx];
+                    *pte = 0;
+                    if (cd->guest_table != ~0ULL && cd->guest_table < c->ram_size) {
+                        u32 cfr = (u32)(cd->guest_table >> 12);
+                        mirror_unlink_locked(cfr, cidx);
+                        if (!mirror_head[cfr] && n_clear_pi_pt < 8u) {
+                            bool dup = false;
+                            for (u32 ci = 0; ci < n_clear_pi_pt; ci++)
+                                if (clear_pi_pt_frs[ci] == cfr) { dup = true; break; }
+                            if (!dup)
+                                clear_pi_pt_frs[n_clear_pi_pt++] = cfr;
+                        }
+                    }
+                    cd->parent = 0;
+                    cd->guest_table = ~0ULL;
+                    c->stat_pt_writes_zap++;
+                    detached_idx[n_detached] = cidx;
+                    detached_rw[n_detached] = (m_flags[k] >> 1) & 1u;
+                    n_detached++;
+                    tlbi_asid_mask[d->view >> 6] |= 1ULL << (d->view & 63u);
+                }
+            }
+        }
+        // Strict ARMv8 BBM: invalidate TLB & intermediate walk caches BEFORE clearing PI_PT or releasing pt_locks.
+        bool did_tlbi = false;
+        if (n_tlbi_va) {
+            __asm__ volatile("dsb ishst" : : : "memory");
+            for (u32 ti = 0; ti < n_tlbi_va; ti++)
+                __asm__ volatile("tlbi vae1is, %0" : : "r"(tlbi_va_ops[ti]) : "memory");
+            did_tlbi = true;
+        }
+        for (u32 w = 0; w < MAX_VIEWS / 64u; w++) {
+            u64 m = tlbi_asid_mask[w];
+            while (m) {
+                if (!did_tlbi) {
+                    __asm__ volatile("dsb ishst" : : : "memory");
+                    did_tlbi = true;
+                }
+                u32 bit = (u32)__builtin_ctzll(m);
+                m &= m - 1ULL;
+                u32 vi = (w << 6) | bit;
+                __asm__ volatile("tlbi aside1is, %0" : : "r"((u64)view_asid(vi) << 48) : "memory");
+            }
+        }
+        if (did_tlbi)
+            __asm__ volatile("dsb ish\n isb" : : : "memory");
+        for (u32 ci = 0; ci < n_clear_pi_pt; ci++) {
+            u32 cfr = clear_pi_pt_frs[ci];
+            if (!mirror_head[cfr]) {
+                __atomic_and_fetch(&page_info[cfr], (u8)~PI_PT, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
+            }
+        }
+    }
+
+    pt_locks_release_all();
+    mirror_locks_release_all();
+
+    // Deferred 512-entry rmap_remove + pool_slab return runs in parallel under mon_read_lock().
+    for (u32 k = 0; k < n_detached; k++)
+        l0_deferred_cleanup(detached_idx[k], detached_rw[k] != 0);
+
+    mon_read_unlock();
+
+    c->stat_pt_writes++;
+    if (kind == 1u) {
+        arm_finish(&a, 0);
+    } else if (kind == 2u) {
+        if (rs != 31)
+            c->x[rs] = old_val;
+        c->elr += 4;
+    } else {
+        if (rt != 31)
+            c->x[rt] = old_val;
+        c->elr += 4;
+    }
+    return true;
+}
+
 static void handle_data_abort(bool lower) {
     (void)lower;
     u64 far = c->far, esr = c->esr;
     u32 dfsc = esr & 0x3f;
     bool write = esr & (1 << 6);
     View *v = view_current();
-    if ((dfsc & 0x3c) == 0x20 || dfsc == 0x21)
+    if ((dfsc & 0x3c) == 0x20 || dfsc == 0x21) {
+        if (dfsc == 0x21 && (far & 0xfffULL) <= 0xff8ULL && (far & 7ULL) != 0) {
+            u64 gva = is_legacy32() ? (u32)far : far;
+            u32 arm_insn = *(u32 *)c->elr;
+            if (canonical(gva) && (arm_insn & 0xFFE0FC00u) == 0xC8E0FC00u) {
+                u32 rs = (arm_insn >> 16) & 31u;
+                u32 rt = arm_insn & 31u;
+                if (rs < 31u && rt < 31u && (!(c->mon_fp_mode & MON_FP_RES_X87) || (rs != 8u && rs != 9u && rt != 8u && rt != 9u))) {
+                    u32 access = 2u | (c->cpl == 3 ? 4u : 0u);
+                    Walk w = x86_walk(c->cr3, gva, access, true);
+                    if (w.ok && is_ram(w.gpa) && !is_direct(w.gpa) &&
+                        !(__atomic_load_n(&page_info[w.gpa >> 12], __ATOMIC_ACQUIRE) & (PI_PT | PI_CODE))) {
+                        u64 expect = c->x[rs], desired = c->x[rt], cur = 0;
+                        u8 *p = (u8 *)RAM(w.gpa);
+                        while (__atomic_exchange_n(&split_cas_lock, 1u, __ATOMIC_ACQUIRE))
+                            __asm__ volatile("yield");
+                        memcpy(&cur, p, 8);
+                        if (cur == expect) {
+                            memcpy(p, &desired, 8);
+                            __asm__ volatile("dmb ish" ::: "memory");
+                        }
+                        __atomic_store_n(&split_cas_lock, 0u, __ATOMIC_RELEASE);
+                        c->x[rs] = cur;
+                        c->elr += 4;
+                        return;
+                    }
+                }
+            }
+        }
         stop(STOP_UNSUPPORTED, rip_here(c->elr), 3, far, esr); // an alignment fault: split locked access
+    }
     // The return-stack guard: drop all the entries and retry the one ARM store.
     u64 rs_base = PRIV_VA + engine_off_rstacks(cpu_index());
     if (far >= rs_base && far < rs_base + MAX_VIEWS * RSTACK_SLOT) {
         c->x[R_RS] = c->rs_top;
         return;
     }
-    if (c->compat && c->cpl == 3 && far >= (1ULL << 32)) {
+    if (c->compat && far >= (1ULL << 32)) {
         u64 rip = rip_here(c->elr);
         c->elr = translate_here(rip, 0, 0, true);
         return;
     }
+    if (is_legacy32())
+        far = (u32)far;
     if (!canonical(far)) {
         if (!c->model_kernel)
             shim_fault(13, 0, rip_here(c->elr), far);
@@ -4045,9 +5839,9 @@ static void handle_data_abort(bool lower) {
                 }
             }
             c->stat_mmio_vm++;
-        } else if (reg == 0x80) { // TPR (legacy non-vapic mode): keep the monitor's copy current, and sync lazily
+        } else if (reg == 0x80 && !__atomic_load_n(&c->hybrid_apic_vapic, __ATOMIC_ACQUIRE)) { // TPR (legacy non-vapic mode): keep the monitor's copy current, and sync lazily; bypass to QEMU when KVM-VAPIC owns TPR in guest RAM
             if (a.load)
-                r = c->apic_tpr;
+                r = __atomic_load_n(&c->apic_tpr, __ATOMIC_ACQUIRE);
             else
                 hybrid_write_tpr((u32)val);
             c->stat_mmio_vm++;
@@ -4105,6 +5899,20 @@ static void handle_data_abort(bool lower) {
         arm_finish(&a, r);
         return;
     }
+    bool perm = (dfsc & 0x3c) == 0x0c;
+    // Fine-grained concurrent shadow PT paths (disabled when LC_HVDBT_GLOBAL_MON_LOCK=1 or in legacy 32-bit paging).
+    if (smp && !c->global_mon_lock && !is_legacy32()) {
+        u64 gpa_peek = w.gpa & ~0xfffULL;
+        u8 pi_peek = gpa_peek < c->ram_size ? __atomic_load_n(&page_info[gpa_peek >> 12], __ATOMIC_ACQUIRE) : 0;
+        if (!(write && (pi_peek & (PI_CODE | PI_PT)))) {
+            if (handle_data_abort_fill_concurrent(v, far, &w, access, write, perm))
+                return;
+        } else if (write && (pi_peek & PI_PT) && !(pi_peek & PI_CODE) &&
+                   !c->profile_mmu_observations && !in_rep_stub(c->elr)) {
+            if (handle_data_abort_pt_write_concurrent(far, &w, access))
+                return;
+        }
+    }
     mon_lock();
     me->lock_site = 4;
     if (smp && (!w.all_tracked || __atomic_load_n(&pt_write_seq, __ATOMIC_RELAXED) != walk_seq)) {
@@ -4112,13 +5920,7 @@ static void handle_data_abort(bool lower) {
         // Even when !w.all_tracked, shadow_slot() below write-protects the tables and re-verifies
         // all 4 PTEs after write-protection is active, so an eager full re-walk here is only
         // needed if a PTE actually changed since the unlocked walk.
-        bool stale = false;
-        for (int l = 3; l >= w.leaf_level; l--) {
-            if (!(w.retained & (1u << l)) && __atomic_load_n(w.chain[l], __ATOMIC_RELAXED) != w.read[l]) {
-                stale = true;
-                break;
-            }
-        }
+        bool stale = !walk_still_valid(&w);
         if (stale) {
             walk_sample = mmu_walk_begin(true);
             w = x86_walk(c->cr3, far, access, true);
@@ -4191,17 +5993,17 @@ static void handle_data_abort(bool lower) {
                 }
                 if (observe_plain)
                     mmu_observe_store(1, old, val);
-                if (c->hybrid && !(old & X_P) && (val & X_P) &&
+                if (!is_legacy32() && c->hybrid && !(old & X_P) && (val & X_P) &&
                     !(val & 0x000FFF0000000000ULL) && (val & X_ADDR) >= 0x1000ULL && (val & X_ADDR) < c->ram_size) {
                     arm_finish(&a, 0);
                     mon_unlock();
                     return;
                 }
                 me->pt_old = old;
-                me->pt_old_valid = true;
-                bool same64 = c->pte_same64 && (old == val);
+                me->pt_old_valid = !is_legacy32();
+                bool same64 = !is_legacy32() && c->pte_same64 && (old == val);
                 u64 exec_mask = c->hybrid ? (X_P | X_US | X_NX | X_ADDR) : (X_P | X_US | X_NX | X_A | X_ADDR);
-                bool exec_same64 = !same64 && ((old ^ val) & exec_mask) == 0 && (val & X_P) && !(val & X_NX);
+                bool exec_same64 = !is_legacy32() && !same64 && ((old ^ val) & exec_mask) == 0 && (val & X_P) && !(val & X_NX);
                 pt_slot_changed_impl(w.gpa & ~7ULL, same64, exec_same64);
                 arm_finish(&a, 0);
                 mon_unlock();
@@ -4210,7 +6012,7 @@ static void handle_data_abort(bool lower) {
             if (n == 8)
                 *(u64 *)RAM(w.gpa) = val;
             else if (n == 4 && !(w.gpa & 3)) // one piece: another vCPU can read the table while this runs
-                *(u32 *)RAM(w.gpa) = (u32)val;
+                __atomic_store_n((u32 *)RAM(w.gpa), (u32)val, __ATOMIC_SEQ_CST);
             else
                 memcpy(RAM(w.gpa), &val, n);
             if (observe_plain)
@@ -4248,18 +6050,20 @@ static void handle_data_abort(bool lower) {
                 next = is_cas ? (changed ? (u32)rt_v : old) : (u32)rs_v;
             }
             if (next != old) {
-                bool demand_fill = c->hybrid && wide_atomic && !(old & X_P) &&
+                bool demand_fill = !is_legacy32() && c->hybrid && wide_atomic && !(old & X_P) &&
                     (next & X_P) && !(next & 0x000FFF0000000000ULL) && (next & X_ADDR) >= 0x1000ULL && (next & X_ADDR) < c->ram_size;
                 if (!demand_fill) {
                     bool exec_same = false;
-                    if (wide_atomic) {
-                        exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX);
-                    } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P)) {
-                        u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
-                        exec_same = (full & X_P) && !(full & X_NX);
+                    if (!is_legacy32()) {
+                        if (wide_atomic) {
+                            exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX);
+                        } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P)) {
+                            u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
+                            exec_same = (full & X_P) && !(full & X_NX);
+                        }
                     }
                     me->pt_old = old;
-                    me->pt_old_valid = wide_atomic;
+                    me->pt_old_valid = wide_atomic && !is_legacy32();
                     pt_slot_changed_impl(w.gpa & ~7ULL, false, exec_same);
                 }
             }
@@ -4296,18 +6100,20 @@ static void handle_data_abort(bool lower) {
             if (!wide) next = (u32)next;
             mmu_observe_store(wide ? 3 : 2, old, next);
             if (next != old) {
-                bool demand_fill = c->hybrid && wide && !(old & X_P) &&
+                bool demand_fill = !is_legacy32() && c->hybrid && wide && !(old & X_P) &&
                     (next & X_P) && !(next & 0x000FFF0000000000ULL) && (next & X_ADDR) >= 0x1000ULL && (next & X_ADDR) < c->ram_size;
                 if (!demand_fill) {
                     bool exec_same = false;
-                    if (wide) {
-                        exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX);
-                    } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P)) {
-                        u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
-                        exec_same = (full & X_P) && !(full & X_NX);
+                    if (!is_legacy32()) {
+                        if (wide) {
+                            exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX);
+                        } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P)) {
+                            u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
+                            exec_same = (full & X_P) && !(full & X_NX);
+                        }
                     }
                     me->pt_old = old;
-                    me->pt_old_valid = wide;
+                    me->pt_old_valid = wide && !is_legacy32();
                     pt_slot_changed_impl(w.gpa & ~7ULL, false, exec_same);
                 }
             }
@@ -4350,22 +6156,13 @@ static void handle_data_abort(bool lower) {
         return;
     }
     pool_reclaim();
-    bool perm = (dfsc & 0x3c) == 0x0c;
     me->tracked_new = false;
     track_root(v, far, &w);
     if (w.leaf_level >= 1 && !(c->hugepages_disabled & 1u)) {
         u64 base_gpa = w.gpa & ~0x1fffffULL;
         if (chunk_2m_clean_ram(base_gpa)) {
             u64 *l1_slot = shadow_slot(v, far, &w, 1, 0);
-            bool stale_2m = false;
-            if (smp && me->tracked_new) {
-                for (int l = 3; l >= w.leaf_level; l--) {
-                    if (!(w.retained & (1u << l)) && __atomic_load_n(w.chain[l], __ATOMIC_ACQUIRE) != w.read[l]) {
-                        stale_2m = true;
-                        break;
-                    }
-                }
-            }
+            bool stale_2m = smp && me->tracked_new && !walk_still_valid(&w);
             if (stale_2m) {
                 walk_sample = mmu_walk_begin(true);
                 w = x86_walk(c->cr3, far, access, true);
@@ -4442,15 +6239,9 @@ static void handle_data_abort(bool lower) {
     u64 *slot = shadow_slot(v, far, &w, 0, 0);
     u64 *installed;
     if (smp && me->tracked_new) {
-        // Table frame(s) are now write-protected; fast-verify the 4 walked guest PTEs before paying
+        // Table frame(s) are now write-protected; fast-verify the walked guest PTEs before paying
         // for a second full x86_walk() + shadow_slot() under mon_lock.
-        bool changed = false;
-        for (int l = 3; l >= w.leaf_level; l--) {
-            if (!(w.retained & (1u << l)) && __atomic_load_n(w.chain[l], __ATOMIC_ACQUIRE) != w.read[l]) {
-                changed = true;
-                break;
-            }
-        }
+        bool changed = !walk_still_valid(&w);
         if (!changed) {
             installed = shadow_install_slot(far, slot, &w, write);
         } else {
@@ -4558,6 +6349,8 @@ static bool guest_read_cached_sup(u64 va, void *out, u32 n, u64 *c_va, u64 *c_gp
 // XNU's 32-bit user selectors are in the LDT.
 static bool desc_read(u32 sel, u64 *out) {
     u32 idx = sel & ~7u;
+    if ((sel & 4) && !(c->ldtr & ~3u))
+        return false;
     if (idx + 7 > ((sel & 4) ? c->ldt_limit : c->gdtr_limit))
         return false;
     if (!(sel & 4))
@@ -4655,8 +6448,8 @@ static inline void set_mode_ring_fast(u32 cpl, bool compat) {
 }
 
 // Whether entering compatibility mode with this CS and SS can stay here. False: it raised #GP or #SS, or it never returns because TCG takes the instruction at `here`.
-static bool compat_entry_ok(u64 cd, u32 ss, u32 cpl, u64 here) {
-    if ((cpl != 0 && cpl != 3) || !(cd & DESC_D) || !desc_flat(cd) || engine_compat_segments_bad(c->seg_bad,cpl))
+static bool compat_entry_ok_with(u64 cd, u32 ss, u32 cpl, u32 seg_bad, u64 here) {
+    if ((cpl != 0 && cpl != 3) || !(cd & DESC_D) || !desc_flat(cd) || engine_compat_segments_bad(seg_bad, cpl))
         stop(STOP_UNSUPPORTED, here, 8, ss, cd);
     u64 sd;
     if (!(ss & ~3u)) {
@@ -4674,6 +6467,10 @@ static bool compat_entry_ok(u64 cd, u32 ss, u32 cpl, u64 here) {
     if (!desc_flat(sd) || !(sd & DESC_D) || (sd & DESC_CONFORMING))
         stop(STOP_UNSUPPORTED, here, 8, ss, sd);
     return true;
+}
+
+static bool compat_entry_ok(u64 cd, u32 ss, u32 cpl, u64 here) {
+    return compat_entry_ok_with(cd, ss, cpl, c->seg_bad, here);
 }
 
 static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int) {
@@ -4707,6 +6504,135 @@ static void deliver(u32 vector, u32 err, bool has_err, u64 ret_rip, bool sw_int)
     if (deliver_depth >= 3)
         stop(STOP_TRIPLE_FAULT, ret_rip, vector, err, c->cr2);
     deliver_depth++;
+    if (is_legacy32()) {
+        ret_rip = (u32)ret_rip;
+        u64 fault_rip = (sw_int && deliver_depth == 1) ? (u32)rip_here(c->elr - 4) : ret_rip;
+        u32 ext = sw_int ? 0u : 1u;
+        u64 gate;
+        if ((vector * 8u + 7u) > c->idtr_limit) {
+            if (vector == 8)
+                stop(STOP_TRIPLE_FAULT, fault_rip, vector, err, c->cr2);
+            deliver(vector == 13 ? 8 : 13, vector == 13 ? 0 : (vector * 8u + 2u + ext), true, fault_rip, false);
+            deliver_depth--;
+            return;
+        }
+        if (!guest_read(c->idtr_base + (u64)vector * 8u, &gate, 8, 0)) {
+            if (vector == 8)
+                stop(STOP_TRIPLE_FAULT, fault_rip, vector, err, c->cr2);
+            deliver(8, 0, true, fault_rip, false);
+            deliver_depth--;
+            return;
+        }
+        u32 attr = (u32)(gate >> 32);
+        u32 type = (attr >> 8) & 15u, sbit = (attr >> 12) & 1u, dpl = (attr >> 13) & 3u;
+        bool present = (attr & 0x8000u) != 0;
+        if (sbit || (type != 5u && type != 6u && type != 7u && type != 14u && type != 15u)) {
+            deliver(13, vector * 8u + 2u + ext, true, fault_rip, false);
+            deliver_depth--;
+            return;
+        }
+        if (sw_int && dpl < c->cpl) {
+            deliver(13, vector * 8u + 2u, true, fault_rip, false);
+            deliver_depth--;
+            return;
+        }
+        if (!present) {
+            deliver(11, vector * 8u + 2u + ext, true, fault_rip, false);
+            deliver_depth--;
+            return;
+        }
+        if (type == 5u || type == 6u || type == 7u) {
+            // Task gates (e.g. #DF/NMI/#MC) and 16-bit gates hand cleanly to TCG.
+            deliver_depth--;
+            stop(STOP_UNSUPPORTED, fault_rip, 20, vector, 0);
+        }
+        u64 target = (gate & 0xffffULL) | ((gate >> 32) & 0xffff0000ULL);
+        u32 sel = (u32)((gate >> 16) & 0xffffu);
+        u64 cdesc;
+        if (!(sel & ~3u) || !desc_read(sel, &cdesc) || !(cdesc & DESC_S) || !(cdesc & DESC_CODE) || desc_dpl(cdesc) > c->cpl) {
+            deliver(13, (sel & ~3u) + ext, true, fault_rip, false);
+            deliver_depth--;
+            return;
+        }
+        if (!(cdesc & DESC_P)) {
+            deliver(11, (sel & ~3u) + ext, true, fault_rip, false);
+            deliver_depth--;
+            return;
+        }
+        u32 new_cpl = (cdesc & DESC_CONFORMING) ? c->cpl : desc_dpl(cdesc);
+        if ((new_cpl != 0 && new_cpl != 3) || (cdesc & DESC_L) || !(cdesc & DESC_D) || !desc_flat(cdesc)) {
+            deliver_depth--;
+            stop(STOP_UNSUPPORTED, fault_rip, 20, sel, cdesc);
+        }
+        u32 esp = (u32)c->x[4], old_esp = esp;
+        u32 eflags = (u32)rflags_get();
+        u32 old_cs = c->seg_sel[1], old_ss = c->seg_sel[2];
+        u32 new_ss = old_ss;
+        bool switched = new_cpl < c->cpl;
+        if (switched) {
+            u32 off = 4u + 8u * new_cpl;
+            u32 tss_esp = 0;
+            u16 tss_ss = 0;
+            if (off + 5u > c->tss_limit ||
+                !guest_read(c->tss_base + off, &tss_esp, 4, 0) ||
+                !guest_read(c->tss_base + off + 4u, &tss_ss, 2, 0)) {
+                deliver(10, (c->tr & ~3u) + ext, true, fault_rip, false);
+                deliver_depth--;
+                return;
+            }
+            u64 sd;
+            if (!(tss_ss & ~3u) || (tss_ss & 3u) != new_cpl || !desc_read(tss_ss, &sd) || desc_dpl(sd) != new_cpl ||
+                !(sd & DESC_S) || (sd & DESC_CODE) || !(sd & DESC_RW)) {
+                deliver(10, (tss_ss & ~3u) + ext, true, fault_rip, false);
+                deliver_depth--;
+                return;
+            }
+            if (!(sd & DESC_P)) {
+                deliver(12, (tss_ss & ~3u) + ext, true, fault_rip, false);
+                deliver_depth--;
+                return;
+            }
+            if (!desc_flat(sd) || !(sd & DESC_D) || (sd & DESC_CONFORMING)) {
+                deliver_depth--;
+                stop(STOP_UNSUPPORTED, fault_rip, 20, tss_ss, sd);
+            }
+            esp = tss_esp;
+            new_ss = (u32)((tss_ss & ~3u) | new_cpl);
+        }
+        u32 frame[6];
+        int n = 0;
+        if (has_err)
+            frame[n++] = err;
+        frame[n++] = (u32)ret_rip;
+        frame[n++] = old_cs & 0xffffu;
+        frame[n++] = eflags;
+        if (switched) {
+            frame[n++] = old_esp;
+            frame[n++] = old_ss & 0xffffu;
+        }
+        esp -= (u32)n * 4u;
+        if (!guest_write(esp, frame, (u32)n * 4u, new_cpl == 3 ? 4u : 0u)) {
+            if (vector == 8)
+                stop(STOP_TRIPLE_FAULT, ret_rip, vector, err, esp);
+            c->cr2 = esp;
+            deliver(8, 0, true, ret_rip, false);
+            deliver_depth--;
+            return;
+        }
+        c->seg_sel[1] = (u16)((sel & ~3u) | new_cpl);
+        if (switched)
+            c->seg_sel[2] = (u16)new_ss;
+        c->x[4] = (u64)esp;
+        u64 keep = (u64)eflags & ~(RF_TF | RF_NT | RF_RF | RF_VM);
+        if (type == 14u)
+            keep &= ~RF_IF;
+        rflags_set(keep);
+        set_mode(new_cpl, true);
+        c->halted = 0;
+        deliver_depth--;
+        c->elr = translate_here(target, 0, 0, false);
+        return;
+    }
     u64 gate[2];
     if ((vector * 16 + 15) > c->idtr_limit ||
         !guest_read_cached_sup(c->idtr_base + vector * 16, gate, 16, &me->idt_base_va, &me->idt_page_gpa, &me->idt_cr3, &me->idt_pt_seq)) {
@@ -4967,6 +6893,8 @@ static u64 next_boundary_pc(u64 pc) {
 }
 
 static void host_resync(void) {
+    me->wow64_xmm_saved = false;
+    c->mon_fp_mode = 0;
     c->x87_fast &= ~0xFFu;
     c->seg_fast_mask = 0;
     me->xsave_gpa_page = 0;
@@ -5001,13 +6929,17 @@ static void sync_host_irq(bool can_acknowledge) {
 static void exit_check(bool after_sync_progress, bool refresh_host_irq);
 
 // Reached through mon_restart with the monitor's stack reset: a stop abandons whatever called it.
-void mon_after_stop(void) {
+static void mon_after_stop_body(void) {
     if (mon_resync) {
         mon_resync = false;
         host_resync();
     }
     deliver_depth = 0;
     exit_check(false, false);
+}
+void mon_after_stop(void) {
+    mon_after_stop_body();
+    mon_x87_prepare_enter();
 }
 
 // Called on every way out of the monitor. If an interrupt is due and the pc is at an x86 boundary, take it. Otherwise step ARM
@@ -5150,7 +7082,7 @@ static void do_syscall(void) {
         hostcall(HC_SYSCALL);
         return;
     }
-    if (!(c->efer & 1)) {
+    if (!(c->efer & 1) || is_legacy32()) {
         x86_ud();
         return;
     }
@@ -5185,20 +7117,21 @@ static void do_syscall(void) {
     c->elr = arm;
 }
 
-// The 32-bit fast path XNU's libsystem takes. The hidden parts of CS and SS come from the instruction, not a table: hvdbt.c forces CS's size bits to match.
+// The 32-bit fast path XNU's libsystem and 32-bit OS kernels take. The hidden parts of CS and SS come from the instruction, not a table: hvdbt.c forces CS's size bits to match.
 static void do_sysenter(void) {
     u16 cs = (u16)(c->sysenter_cs & 0xfffc);
     if (!cs) {
         raise_gp(0, rip_here(c->elr - 4));
         return;
     }
+    bool leg32 = is_legacy32();
     note_event('S', 0, c->x[0], 1);
     c->rflags_sys &= ~(RF_IF | RF_RF | RF_VM);
     c->seg_sel[1] = cs;
     c->seg_sel[2] = (u16)(cs + 8);
-    c->x[4] = c->sysenter_esp;
-    set_mode_ring_fast(0, false);
-    u64 eip = c->sysenter_eip;
+    c->x[4] = leg32 ? (u32)c->sysenter_esp : c->sysenter_esp;
+    set_mode_ring_fast(0, leg32);
+    u64 eip = leg32 ? (u32)c->sysenter_eip : c->sysenter_eip;
     u64 arm = 0;
     if (!c->tr_flushed && me->sysenter_arm && me->sysenter_view == c->view && me->sysenter_rip == eip &&
         me->sysenter_cr3 == views[c->view].cr3 && *(u32 *)me->sysenter_arm != 0 && *(u32 *)me->sysenter_arm != (0xD4000001u | SVC_DEAD << 5)) {
@@ -5251,11 +7184,12 @@ static u64 translate_cached(u64 rip) {
     return arm;
 }
 
-// From a 64-bit kernel, normally to 32-bit code. The selectors follow from IA32_SYSENTER_CS, and no table is read.
+// From a 64-bit or legacy 32-bit kernel to 32-bit (or 64-bit) user code. The selectors follow from IA32_SYSENTER_CS, and no table is read.
 static void do_sysexit(void) {
-    bool op64 = c->x[R_S0];
+    bool leg32 = is_legacy32();
+    bool op64 = !leg32 && c->x[R_S0];
     u16 cs = (u16)c->sysenter_cs;
-    if (!(cs & 0xfffc)) {
+    if (c->cpl != 0 || !(cs & 0xfffc)) {
         raise_gp(0, rip_here(c->elr - 4));
         return;
     }
@@ -5278,7 +7212,7 @@ static void do_sysexit(void) {
 static void do_sysret(void) {
     u64 rip = c->x[1];
     u64 op64 = c->x[R_S0];
-    if (!(c->efer & 1)) {
+    if (!(c->efer & 1) || is_legacy32()) {
         x86_ud();
         return;
     }
@@ -5301,7 +7235,119 @@ static void do_sysret(void) {
     c->elr = translate_cached(rip);
 }
 
+static void raise_range_fault(u64 va, u32 n, u32 access, u64 here);
+
 static void do_iret(void) {
+    u64 here = rip_here(c->elr - 4);
+    if (is_legacy32() && c->x[R_S0] == 4) {
+        u64 cur = rflags_get();
+        // Nested-task hardware task switch or non-0/3 rings stay on TCG.
+        if ((cur & RF_NT) || (c->cpl != 0 && c->cpl != 3))
+            stop(STOP_UNSUPPORTED, here, 7, 4, cur);
+        c->stat_iret++;
+        u32 access = c->cpl == 3 ? 4u : 0u;
+        u32 esp = (u32)c->x[4];
+        u32 f[3];
+        if (!guest_read(esp, f, 12, access)) {
+            raise_range_fault(esp, 12, access, here);
+            return;
+        }
+        u32 eip = f[0], cs = f[1] & 0xffffu, efl = f[2];
+        note_event('I', here, eip, cs);
+        if (efl & RF_VM)
+            stop(STOP_UNSUPPORTED, here, 7, cs, efl);
+        if (!(cs & ~3u)) {
+            raise_gp(0, here);
+            return;
+        }
+        u32 new_cpl = cs & 3u;
+        if (new_cpl < c->cpl) {
+            raise_gp(cs & ~3u, here);
+            return;
+        }
+        u64 cd;
+        if (!desc_read(cs, &cd) || !(cd & DESC_S) || !(cd & DESC_CODE)) {
+            raise_gp(cs & ~3u, here);
+            return;
+        }
+        u32 dpl_cs = desc_dpl(cd);
+        bool conforming = (cd & DESC_CONFORMING) != 0;
+        if (conforming ? (dpl_cs > new_cpl) : (dpl_cs != new_cpl)) {
+            raise_gp(cs & ~3u, here);
+            return;
+        }
+        if (!(cd & DESC_P)) {
+            deliver(11, cs & ~3u, true, here, false);
+            return;
+        }
+        if ((new_cpl != 0 && new_cpl != 3) || (cd & DESC_L) || !(cd & DESC_D) || !desc_flat(cd))
+            stop(STOP_UNSUPPORTED, here, 7, cs, cd);
+        u32 new_esp = esp + 12u;
+        u32 new_ss = c->seg_sel[SEG_SS];
+        bool outer_return = new_cpl > c->cpl;
+        u16 cleared_mask = 0;
+        static const u8 dsregs[4] = {SEG_ES, SEG_DS, SEG_FS, SEG_GS};
+        if (outer_return) {
+            u32 outer[2];
+            if (!guest_read(esp + 12u, outer, 8, access)) {
+                raise_range_fault(esp + 12u, 8, access, here);
+                return;
+            }
+            new_esp = outer[0];
+            new_ss = outer[1] & 0xffffu;
+            // Compute post-nulling seg_bad before mutating any state so a nulled DS/ES bails cleanly to TCG,
+            // while a nulled Ring-0 FS/GS (e.g. 0x30 -> 0) stays in EL1 cleanly.
+            u32 post_seg_bad = c->seg_bad;
+            for (int i = 0; i < 4; i++) {
+                u32 sr = dsregs[i];
+                u16 s = c->seg_sel[sr];
+                if (!(s & ~3u))
+                    continue;
+                u64 d = 0;
+                bool ok = desc_read(s, &d);
+                bool conf_code = ok && (d & DESC_S) && (d & DESC_CODE) && (d & DESC_CONFORMING);
+                if (!ok || !(d & DESC_S) || (!conf_code && desc_dpl(d) < new_cpl)) {
+                    cleared_mask |= (u16)(1u << i);
+                    u32 m = (1u << sr) | (1u << (sr + 8));
+                    post_seg_bad = (post_seg_bad & ~m) | engine_compat_segment_bad(sr, 0, 0, 0, 0);
+                }
+            }
+            if (!compat_entry_ok_with(cd, new_ss, new_cpl, post_seg_bad, here))
+                return;
+        }
+        u32 iopl = (u32)(cur >> 12) & 3u;
+        u64 mask = RF_ARITH | RF_DF | RF_TF | RF_NT | RF_RF | RF_AC | (1ULL << 21);
+        if (c->cpl == 0)
+            mask |= RF_IOPL | RF_IF | RF_VM;
+        else if (c->cpl <= iopl)
+            mask |= RF_IF;
+        u64 fl = (cur & ~mask) | ((u64)efl & mask) | RFLAGS_FIXED;
+        if (fl & (RF_TF | RF_VM))
+            stop(STOP_UNSUPPORTED, here, 9, fl, 0);
+        if (new_cpl == 3)
+            note_wait_returned(eip, efl);
+        rflags_set(fl);
+        c->x[4] = (u64)new_esp;
+        c->seg_sel[1] = (u16)cs;
+        if (outer_return) {
+            c->seg_sel[SEG_SS] = (u16)new_ss;
+            c->seg_fast_mask = 0;
+            for (int i = 0; i < 4; i++) {
+                if (cleared_mask & (1u << i)) {
+                    u32 sr = dsregs[i];
+                    c->seg_sel[sr] = 0;
+                    seg_note(sr, 0, 0);
+                    if (sr == SEG_FS)
+                        c->x[R_FS] = 0;
+                    else if (sr == SEG_GS)
+                        c->x[R_GS] = 0;
+                }
+            }
+        }
+        set_mode(new_cpl, true);
+        c->elr = translate_here(eip, 0, 0, false);
+        return;
+    }
     if (c->compat && c->x[R_S0] == 4) { // 32-bit code's own: no change of ring or mode here, or TCG has it
         u64 here = rip_here(c->elr - 4);
         // XNU normally returns through its 64-bit interrupt trampoline.
@@ -5391,9 +7437,13 @@ static void do_iret(void) {
 
 // The page of [va, va + n) that refused the access, as the fault it is.
 static void raise_range_fault(u64 va, u32 n, u32 access, u64 here) {
+    if (is_legacy32())
+        va = (u32)va;
     Walk w = x86_walk(c->cr3, va, access, false);
     if (w.ok) {
         va = (va | 0xfff) + 1;
+        if (is_legacy32())
+            va = (u32)va;
         w = x86_walk(c->cr3, va, access, false);
     }
     if (w.ok)
@@ -5579,7 +7629,9 @@ static void do_far(void) {
         deliver(11, sel & ~3u, true, rip_here(c->elr - 4), false);
         return;
     }
-    bool to_compat = !(cd & DESC_L);
+    bool to_compat = is_legacy32() ? true : !(cd & DESC_L);
+    if (is_legacy32() && (cd & DESC_L))
+        stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 18, sel, cd);
     if (to_compat && !(cd & DESC_D))
         stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 18, sel, cd);
     if (to_compat) {
@@ -6051,16 +8103,122 @@ static void do_popf(void) {
     c->x[4] = next_rsp;
 }
 
-// Unsupported CR4 bits stop rather than half work. MCE, PCE, FSGSBASE and OSXSAVE ask nothing of this monitor: it raises no machine checks, and rdpmc,
+// Unsupported CR4 bits stop rather than half work. VME (bit 0) only affects VM86 mode (which is refused to TCG). MCE, PCE, FSGSBASE and OSXSAVE ask nothing of this monitor: it raises no machine checks, and rdpmc,
 // {rd,wr}{fs,gs}base and the xsave family stop anyway, where CR4 is checked by whoever runs them.
-#define CR4_OK ((1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 16) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
+#define CR4_OK ((1ULL << 0) | (1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 16) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
+
+#define DR6_BD      (1ULL << 13)
+#define DR6_FIXED_1 0xffff0ff0ULL
+#define DR7_GD      (1ULL << 13)
+#define DR7_FIXED_1 0x00000400ULL
+
+static bool dr_state_needs_tcg(const u64 dr[8]) {
+    u64 dr7 = dr[7];
+    if (!(dr7 & 0xffULL))
+        return false;
+    for (u32 i = 0; i < 4; i++) {
+        if (!((dr7 >> (i * 2)) & 3ULL))
+            continue;
+        if (((dr7 >> (16 + i * 4)) & 3ULL) != 0)
+            return true; // data watchpoint or I/O breakpoint -> TCG
+        u64 addr = c->compat ? (u32)dr[i] : dr[i];
+        Walk w = x86_walk(c->cr3, addr, 0, false);
+        if (w.ok)
+            return true; // execution breakpoint on a mapped page -> TCG
+    }
+    return false;
+}
+
+static void do_mov_dr_read(void) {
+    u64 here = rip_here(c->elr - 4);
+    if (c->cpl != 0) {
+        raise_gp(0, here);
+        return;
+    }
+    u32 reg = (u32)c->x[R_S0];
+    if (reg >= 8) {
+        deliver(6, 0, false, here, false);
+        return;
+    }
+    if (reg == 4 || reg == 5) {
+        if (c->cr4 & (1ULL << 3)) { // CR4.DE
+            deliver(6, 0, false, here, false);
+            return;
+        }
+        reg += 2;
+    }
+    if (c->dr[7] & DR7_GD) {
+        c->dr[7] &= ~DR7_GD;
+        c->dr[6] |= DR6_BD;
+        deliver(1, 0, false, here, false);
+        return;
+    }
+    u64 val = c->dr[reg];
+    if (reg == 6)
+        val = (u32)val | DR6_FIXED_1;
+    else if (reg == 7)
+        val = (u32)val | DR7_FIXED_1;
+    c->x[R_S0] = c->compat ? (u32)val : val;
+}
+
+static void do_mov_dr_write(void) {
+    u64 here = rip_here(c->elr - 4);
+    if (c->cpl != 0) {
+        raise_gp(0, here);
+        return;
+    }
+    u32 reg = (u32)c->x[R_S0];
+    u64 val = c->x[R_S1];
+    if (reg >= 8) {
+        deliver(6, 0, false, here, false);
+        return;
+    }
+    if (reg == 4 || reg == 5) {
+        if (c->cr4 & (1ULL << 3)) { // CR4.DE
+            deliver(6, 0, false, here, false);
+            return;
+        }
+        reg += 2;
+    }
+    if (c->dr[7] & DR7_GD) {
+        c->dr[7] &= ~DR7_GD;
+        c->dr[6] |= DR6_BD;
+        deliver(1, 0, false, here, false);
+        return;
+    }
+    if (c->compat)
+        val = (u32)val;
+    if (reg >= 6 && (val >> 32)) {
+        raise_gp(0, here);
+        return;
+    }
+    u64 next_dr = val;
+    if (reg == 6)
+        next_dr = (u32)val | DR6_FIXED_1;
+    else if (reg == 7)
+        next_dr = (u32)val | DR7_FIXED_1;
+    if (c->hybrid && (reg < 4 || reg == 7)) {
+        u64 saved = c->dr[reg];
+        c->dr[reg] = next_dr;
+        if (dr_state_needs_tcg(c->dr)) {
+            c->dr[reg] = saved;
+            stop(STOP_FALLBACK, here, FB_DR, reg, next_dr);
+        }
+        return;
+    }
+    c->dr[reg] = next_dr;
+}
 
 static void do_mov_cr_write(void) {
     u64 cr = c->x[R_S0], v = c->x[R_S1];
+    u64 here = rip_here(c->elr - 4);
+    bool leg32 = is_legacy32();
     switch (cr) {
         case 0: {
+            if (leg32)
+                v = (u32)v;
             if ((v & 0x80000001ULL) != 0x80000001ULL)
-                stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 10, v, 0); // paging or protection off
+                stop(STOP_UNSUPPORTED, here, 10, v, 0); // paging or protection off
             pt_retain_release();
             u64 old = c->cr0;
             c->cr0 = v;
@@ -6074,30 +8232,49 @@ static void do_mov_cr_write(void) {
             break;
         }
         case 2:
-            c->cr2 = v;
+            c->cr2 = leg32 ? (u32)v : v;
             break;
         case 3: {
             c->stat_cr3++;
             pt_retain_release();
             u64 next = next_rip_lit();
             note_event('C', next, v, 0);
-            c->cr3 = v & ~(1ULL << 63);
+            c->cr3 = leg32 ? (u32)v : (v & ~(1ULL << 63));
             // The shadow stays in step with x86 tables through write protection, so a flush needs no work: the x86 TLB
             // may always be emptier than software assumed, and here it simply never holds a stale entry.
             view_switch(cr3_key(c->cr3), view_mode());
+            if (c->hybrid && dr_state_needs_tcg(c->dr))
+                stop(STOP_FALLBACK, next, FB_DR, 3, c->cr3);
             c->elr = translate_cached(next);
             break;
         }
-        case 4:
+        case 4: {
+            if (leg32)
+                v = (u32)v;
             if (v & ~CR4_OK)
-                stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 11, v, 0);
+                stop(STOP_UNSUPPORTED, here, 11, v, 0);
             pt_retain_release();
+            u64 changed = c->cr4 ^ v;
             c->cr4 = v;
+            if (changed & ((1ULL << 5) | (1ULL << 4) | (1ULL << 20))) {
+                mon_lock();
+                shadow_drop_all();
+                mon_unlock();
+                view_switch(cr3_key(c->cr3), view_mode());
+                u64 next = next_rip_lit();
+                if (c->hybrid && dr_state_needs_tcg(c->dr))
+                    stop(STOP_FALLBACK, next, FB_DR, 4, c->cr4);
+                c->elr = translate_here(next, 0, 0, false);
+            }
             break;
+        }
         case 8:
             if (c->hybrid && !c->apic_enabled)
-                stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CR8, 0, 0);
-            c->apic_tpr = (u32)(v & 15) << 4;
+                stop(STOP_FALLBACK, here, FB_CR8, 0, 0);
+            if (c->hybrid)
+                hybrid_write_tpr((u32)(v & 15) << 4);
+            else
+                c->apic_tpr = (u32)(v & 15) << 4;
             break;
     }
 }
@@ -6863,8 +9040,11 @@ static bool try_hv_vmcall(u64 rip) {
         }
     }
 
-    u64 in_ctrl = c->x[1]; // RCX
-    u64 in_param = c->x[2]; // RDX
+    bool leg32 = is_legacy32();
+    // Hyper-V TLFS 3.3: 64-bit uses RCX (ctrl), RDX (input GPA), RAX (result);
+    // 32-bit uses EDX:EAX (ctrl), EBX:ECX (input GPA), EDX:EAX (result).
+    u64 in_ctrl = leg32 ? (((u64)(u32)c->x[2] << 32) | (u32)c->x[0]) : c->x[1];
+    u64 in_param = leg32 ? (((u64)(u32)c->x[3] << 32) | (u32)c->x[1]) : c->x[2];
     u32 code = (u32)(in_ctrl & 0xFFFFu);
     bool fast = ((in_ctrl >> 16) & 1u) != 0;
     u32 var_head = (u32)((in_ctrl >> 17) & 0x3FFu);
@@ -6965,7 +9145,12 @@ static bool try_hv_vmcall(u64 rip) {
                 break;
         }
     }
-    c->x[0] = result;
+    if (leg32) {
+        c->x[0] = (u32)result;
+        c->x[2] = (u32)(result >> 32);
+    } else {
+        c->x[0] = result;
+    }
     c->elr = translate_here(rip + 3, 0, 0, false);
     return true;
 }
@@ -7080,9 +9265,17 @@ static bool wrmsr(u32 m, u64 v) {
     if (msr_is_hv_range(m))
         return hv_wrmsr(m, v);
     switch (m) {
-        case MSR_EFER:
-            c->efer = v;
+        case MSR_EFER: {
+            u64 changed = c->efer ^ v;
+            // LMA (bit 10) is hardware-maintained read-only; LME (bit 8) changes while CR0.PG=1 are rejected before wrmsr.
+            c->efer = (v & ~(1ULL << 10)) | (c->efer & (1ULL << 10));
+            if (changed & (1ULL << 11)) {
+                mon_lock();
+                shadow_drop_all();
+                mon_unlock();
+            }
             return true;
+        }
         case MSR_STAR:
             c->star = v;
             return true;
@@ -7598,6 +9791,8 @@ static void rep_page_copy(u8 *dst, const u8 *src, u32 bytes, u32 size, bool movs
 
 static bool rep_page_tracked(const Walk *w) {
     LOCK_REQUIRED();
+    if (w->walk_mode != 0)
+        return false;
     for (int level = 3; level >= w->leaf_level; level--) {
         u64 address = (u64)w->chain[level];
         if (address < RAM_ALIAS_VA)
@@ -7765,7 +9960,7 @@ static bool retry_unknown_code_fetch(void) {
     return true;
 }
 
-void mon_sync(void) {
+static void mon_sync_body(void) {
     u32 ec = (u32)(c->esr >> 26);
     u32 n = (u32)c->esr & 0xffff;
     bool prof = c->profile_el1 != 0;
@@ -8135,8 +10330,15 @@ void mon_sync(void) {
             }
             case SVC_WRMSR: {
                 u32 msr = (u32)c->x[1];
+                u64 val = (u64)(u32)c->x[2] << 32 | (u32)c->x[0];
+                if (msr == MSR_EFER && ((c->efer ^ val) & (1ULL << 8))) {
+                    // Toggling EFER.LME while CR0.PG=1 raises #GP(0) (let TCG decide in hybrid mode).
+                    if (c->hybrid)
+                        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_WRMSR, msr, 0);
+                    x86_gp0();
+                    break;
+                }
                 if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr)) {
-                    u64 val = (u64)(u32)c->x[2] << 32 | (u32)c->x[0];
                     if (msr >= 0x800 && msr <= 0x83F && c->apic_enabled && c->apic_x2apic) {
                         if (!vapic_write_reg((msr - 0x800) << 4, val, true))
                             x86_gp0();
@@ -8149,7 +10351,7 @@ void mon_sync(void) {
                         break;
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_WRMSR, msr, 0);
                 }
-                if (!wrmsr(msr, (u64)(u32)c->x[2] << 32 | (u32)c->x[0]))
+                if (!wrmsr(msr, val))
                     x86_gp0();
                 break;
             }
@@ -8188,6 +10390,12 @@ void mon_sync(void) {
             case SVC_MOV_CR_WRITE:
                 do_mov_cr_write();
                 break;
+            case SVC_MOV_DR_READ:
+                do_mov_dr_read();
+                break;
+            case SVC_MOV_DR_WRITE:
+                do_mov_dr_write();
+                break;
             case SVC_INVLPG:
             case SVC_INVPCID:
                 pt_retain_release(); // ends what pt_retain_begin kept, as it would end a TLB entry
@@ -8202,12 +10410,12 @@ void mon_sync(void) {
                 x87_fast_sync();
                 break;
             case SVC_LGDT:
-                c->gdtr_base = c->x[R_S0];
+                c->gdtr_base = is_legacy32() ? (u32)c->x[R_S0] : c->x[R_S0];
                 c->gdtr_limit = (u32)c->x[R_S1];
                 c->seg_fast_mask = 0;
                 break;
             case SVC_LIDT:
-                c->idtr_base = c->x[R_S0];
+                c->idtr_base = is_legacy32() ? (u32)c->x[R_S0] : c->x[R_S0];
                 c->idtr_limit = (u32)c->x[R_S1];
                 break;
             case SVC_SGDT:
@@ -8219,9 +10427,28 @@ void mon_sync(void) {
                 c->x[R_S1] = c->idtr_limit;
                 break;
             case SVC_LTR: {
-                u64 d[2];
+                u64 d[2] = {0, 0};
                 u32 sel = (u32)c->x[R_S0] & 0xffff;
                 u32 idx = sel & ~7u;
+                if (is_legacy32()) {
+                    if (!(sel & ~3u) || (sel & 4) || idx + 7 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, &d[0], 8, 0)) {
+                        raise_gp(sel & ~3u, rip_here(c->elr - 4));
+                        break;
+                    }
+                    u32 type = (u32)((d[0] >> 40) & 0x1fu);
+                    if (type != 9u && type != 11u) {
+                        raise_gp(sel & ~3u, rip_here(c->elr - 4));
+                        break;
+                    }
+                    if (!(d[0] & DESC_P)) {
+                        deliver(11, sel & ~3u, true, rip_here(c->elr - 4), false);
+                        break;
+                    }
+                    c->tr = (u16)sel;
+                    c->tss_base = desc_base(d[0]);
+                    c->tss_limit = (u32)desc_limit(d[0]);
+                    break;
+                }
                 if (idx + 15 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, d, 16, 0)) {
                     raise_gp(sel & ~3u, rip_here(c->elr - 4));
                     break;
@@ -8237,6 +10464,23 @@ void mon_sync(void) {
             case SVC_LLDT: {
                 u64 d[2] = {0, 0};
                 u32 sel = (u32)c->x[R_S0] & 0xffff, idx = sel & ~7u;
+                if (is_legacy32()) {
+                    if (sel & ~3u) {
+                        if ((sel & 4) || idx + 7 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, &d[0], 8, 0) || ((d[0] >> 40) & 0x1fu) != 2u) {
+                            raise_gp(sel & ~3u, rip_here(c->elr - 4));
+                            break;
+                        }
+                        if (!(d[0] & DESC_P)) {
+                            deliver(11, sel & ~3u, true, rip_here(c->elr - 4), false);
+                            break;
+                        }
+                    }
+                    c->ldtr = (u16)sel;
+                    c->ldt_base = (sel & ~3u) ? desc_base(d[0]) : 0;
+                    c->ldt_limit = (sel & ~3u) ? (u32)desc_limit(d[0]) : 0;
+                    c->seg_fast_mask = 0;
+                    break;
+                }
                 if ((sel & ~3u) && ((sel & 4) || idx + 15 > c->gdtr_limit || !guest_read(c->gdtr_base + idx, d, 16, 0) || ((d[0] >> 40) & 0x1f) != 2)) {
                     raise_gp(sel & ~3u, rip_here(c->elr - 4));
                     break;
@@ -8409,7 +10653,12 @@ void mon_sync(void) {
     }
 }
 
-void mon_irq(void) {
+void mon_sync(void) {
+    mon_sync_body();
+    mon_x87_prepare_enter();
+}
+
+static void mon_irq_body(void) {
     c->irq_ack_gen++;
     if (me->smc_held)
         __atomic_store_n(&me->smc_held, 0, __ATOMIC_RELEASE);
@@ -8429,11 +10678,21 @@ void mon_irq(void) {
     }
 }
 
+void mon_irq(void) {
+    mon_irq_body();
+    mon_x87_prepare_enter();
+}
+
 void mon_fiq(void) { stop(STOP_MONITOR_FAULT, 0, 0, 0, c->elr); }
 
 // Set by the host once: runs first, on the initial entry.
 void mon_init(void) {
     zap_why = KILL_RECLAIM;
+    me->wow64_xmm_saved = false;
+    c->mon_fp_mode = 0;
+    me->l1_user_view = ~0u;
+    me->l1_gen = 0;
+    c->l1_cache_va = PRIV_VA + OFF_L1_CACHE + (u64)cpu_index() * L1_CACHE_BYTES;
     c->irq_shadow_rip = ~0ULL;
     c->seg_fast_mask = 0;
     me->xsave_gpa_page = 0;
@@ -8478,8 +10737,12 @@ void mon_init(void) {
     fp_trap_sync();
     x87_fast_sync();
     u64 entry = c->req_a[0];
+    if (c->compat)
+        for (int i = 0; i < 8; i++)
+            c->x[i] = (u32)c->x[i];
     c->elr = translate_here(entry, 0, 0, false);
     exit_check(false, false);
+    mon_x87_prepare_enter();
     mon_enter_guest();
 }
 

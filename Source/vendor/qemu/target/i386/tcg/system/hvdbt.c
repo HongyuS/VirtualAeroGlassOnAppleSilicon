@@ -62,7 +62,7 @@
 /* The lowest address in x86-64's kernel half. */
 #define HVDBT_KERNEL_ADDR_MIN 0xffff800000000000ULL
 /* What the monitor's CR4_OK allows. */
-#define ENGINE_CR4 (CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
+#define ENGINE_CR4 (CR4_VME_MASK | CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
                     CR4_OSXMMEXCPT_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK | CR4_FSGSBASE_MASK)
 #define OTHER_INTERRUPTS (CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI | CPU_INTERRUPT_INIT | CPU_INTERRUPT_SIPI | CPU_INTERRUPT_MCE)
 
@@ -1481,9 +1481,13 @@ static bool hvdbt_read_descriptor(CPUState *cs, uint16_t sel, uint32_t *e, unsig
 {
     CPUX86State *env = cpu_env(cs);
     uint64_t table = sel & 4 ? env->ldt.base : env->gdt.base;
+    uint64_t addr = table + (sel & ~7);
     uint8_t bytes[16];
 
-    if (cpu_memory_rw_debug(cs, table + (sel & ~7), bytes, words * 4, false)) {
+    if (!(env->hflags & HF_LMA_MASK)) {
+        addr = (uint32_t)addr;
+    }
+    if (cpu_memory_rw_debug(cs, addr, bytes, words * 4, false)) {
         return false;
     }
     for (unsigned i = 0; i < words; i++) {
@@ -1538,12 +1542,19 @@ static uint32_t hvdbt_seg_bad(CPUX86State *env)
 static void hvdbt_put_state(CPUState *cs)
 {
     CPUX86State *env = cpu_env(cs);
+    bool lma = !!(env->hflags & HF_LMA_MASK);
     /* TCG owns the architectural state here. Every input to engine_set_state
      * is populated below; the engine's internal APIC state stays in place.
      * Don't read the old FPSR and 16 SIMD registers just to overwrite them. */
     EngineX86State s = { 0 };
 
-    memcpy(s.gpr, env->regs, sizeof s.gpr);
+    if (lma) {
+        memcpy(s.gpr, env->regs, sizeof s.gpr);
+    } else {
+        for (int i = 0; i < 8; i++) {
+            s.gpr[i] = (uint32_t)env->regs[i];
+        }
+    }
     {
         APICCommonState *apic = X86_CPU(cs)->apic_state;
         bool mapped = apic && (apic->apicbase & MSR_IA32_APICBASE_ENABLE) && !(apic->apicbase & MSR_IA32_APICBASE_EXTD);
@@ -1552,39 +1563,39 @@ static void hvdbt_put_state(CPUState *cs)
         s.hybrid_icr_hi = apic ? apic->icr[1] : 0;
         s.apic_tpr = apic ? apic->tpr : 0;
     }
-    s.rip = env->eip;
-    s.rflags = env->eflags; /* cpu_exec_exit made it whole */
-    s.cr0 = env->cr[0];
-    s.cr2 = env->cr[2];
-    s.cr3 = env->cr[3];
-    s.cr4 = env->cr[4];
+    s.rip = lma ? env->eip : (uint32_t)env->eip;
+    s.rflags = lma ? env->eflags : (uint32_t)env->eflags; /* cpu_exec_exit made it whole */
+    s.cr0 = lma ? env->cr[0] : (uint32_t)env->cr[0];
+    s.cr2 = lma ? env->cr[2] : (uint32_t)env->cr[2];
+    s.cr3 = lma ? env->cr[3] : (uint32_t)env->cr[3];
+    s.cr4 = lma ? env->cr[4] : (uint32_t)env->cr[4];
     s.efer = env->efer;
     s.star = env->star;
     s.lstar = env->lstar;
     s.cstar = env->cstar;
     s.sfmask = env->fmask;
-    s.fs_base = env->segs[R_FS].base;
-    s.gs_base = env->segs[R_GS].base;
+    s.fs_base = lma ? env->segs[R_FS].base : (uint32_t)env->segs[R_FS].base;
+    s.gs_base = lma ? env->segs[R_GS].base : (uint32_t)env->segs[R_GS].base;
     s.kernel_gs_base = env->kernelgsbase;
     s.tsc_aux = env->tsc_aux;
-    s.gdt_base = env->gdt.base;
+    s.gdt_base = lma ? env->gdt.base : (uint32_t)env->gdt.base;
     s.gdt_limit = env->gdt.limit;
-    s.idt_base = env->idt.base;
+    s.idt_base = lma ? env->idt.base : (uint32_t)env->idt.base;
     s.idt_limit = env->idt.limit;
-    s.tss_base = env->tr.base;
+    s.tss_base = lma ? env->tr.base : (uint32_t)env->tr.base;
     s.tss_limit = env->tr.limit;
     for (int i = 0; i < 6; i++) {
         s.sel[i] = env->segs[i].selector; /* the same order: es cs ss ds fs gs */
     }
     s.tr = env->tr.selector;
     s.ldtr = env->ldt.selector;
-    s.ldt_base = env->ldt.base;
+    s.ldt_base = lma ? env->ldt.base : (uint32_t)env->ldt.base;
     s.ldt_limit = env->ldt.limit;
     s.compat = !(env->hflags & HF_CS64_MASK);
     s.seg_bad = hvdbt_seg_bad(env);
     s.sysenter_cs = env->sysenter_cs;
-    s.sysenter_esp = env->sysenter_esp;
-    s.sysenter_eip = env->sysenter_eip;
+    s.sysenter_esp = lma ? env->sysenter_esp : (uint32_t)env->sysenter_esp;
+    s.sysenter_eip = lma ? env->sysenter_eip : (uint32_t)env->sysenter_eip;
     s.cpl = env->hflags & HF_CPL_MASK;
     update_mxcsr_from_sse_status(env);
     s.mxcsr = env->mxcsr;
@@ -1610,6 +1621,9 @@ static void hvdbt_put_state(CPUState *cs)
     s.fip = env->fpip;
     s.fdp = env->fpdp;
     s.irq_shadow = (env->hflags & HF_INHIBIT_IRQ_MASK) ? 1 : 0;
+    for (int i = 0; i < 8; i++) {
+        s.dr[i] = lma ? env->dr[i] : (uint32_t)env->dr[i];
+    }
     engine_set_state(HV(cs)->engine, &s);
 
     /* Sync QEMU's local APIC into the engine's in-VM APIC so x2APIC/xAPIC
@@ -1767,54 +1781,67 @@ static void hvdbt_get_state(CPUState *cs)
             apic_poll_irq(apic);
         }
     }
-    memcpy(env->regs, s.gpr, sizeof s.gpr);
-    env->eip = s.rip;
-    env->eflags = s.rflags; /* cpu_exec_enter splits it again */
-    env->cr[0] = s.cr0;
-    env->cr[2] = s.cr2;
-    env->cr[3] = s.cr3;
-    env->cr[4] = s.cr4;
-    env->efer = s.efer | MSR_EFER_LMA;
+    bool lma = !!(s.efer & MSR_EFER_LMA);
+    if (lma) {
+        memcpy(env->regs, s.gpr, sizeof s.gpr);
+    } else {
+        for (int i = 0; i < 8; i++) {
+            env->regs[i] = (uint32_t)s.gpr[i];
+        }
+    }
+    env->eip = lma ? s.rip : (uint32_t)s.rip;
+    env->eflags = lma ? s.rflags : (uint32_t)s.rflags; /* cpu_exec_enter splits it again */
+    env->cr[0] = lma ? s.cr0 : (uint32_t)s.cr0;
+    env->cr[2] = lma ? s.cr2 : (uint32_t)s.cr2;
+    env->cr[3] = lma ? s.cr3 : (uint32_t)s.cr3;
+    env->cr[4] = lma ? s.cr4 : (uint32_t)s.cr4;
+    env->efer = s.efer;
     env->star = s.star;
     env->lstar = s.lstar;
     env->cstar = s.cstar;
     env->fmask = s.sfmask;
     env->sysenter_cs = s.sysenter_cs;
-    env->sysenter_esp = s.sysenter_esp;
-    env->sysenter_eip = s.sysenter_eip;
+    env->sysenter_esp = lma ? s.sysenter_esp : (uint32_t)s.sysenter_esp;
+    env->sysenter_eip = lma ? s.sysenter_eip : (uint32_t)s.sysenter_eip;
     env->kernelgsbase = s.kernel_gs_base;
     env->tsc_aux = s.tsc_aux;
-    env->gdt.base = s.gdt_base;
+    env->gdt.base = lma ? s.gdt_base : (uint32_t)s.gdt_base;
     env->gdt.limit = s.gdt_limit;
-    env->idt.base = s.idt_base;
+    env->idt.base = lma ? s.idt_base : (uint32_t)s.idt_base;
     env->idt.limit = s.idt_limit;
-    env->hflags |= HF_LMA_MASK; /* for the page walks below */
+    if (lma) {
+        env->hflags |= HF_LMA_MASK; /* for the page walks below */
+    } else {
+        env->hflags &= ~HF_LMA_MASK;
+    }
 
     if (env->tr.selector != s.tr) {
         env->tr.selector = s.tr;
         env->tr.flags = DESC_P_MASK | (11 << DESC_TYPE_SHIFT);
     }
-    env->tr.base = s.tss_base;
+    env->tr.base = lma ? s.tss_base : (uint32_t)s.tss_base;
     env->tr.limit = s.tss_limit;
     if (env->ldt.selector != s.ldtr) { /* the monitor's lldt keeps only the selector */
         uint32_t e[4] = { 0, 0, 0, 0 };
         if (s.ldtr & ~3) {
-            hvdbt_read_descriptor(cs, s.ldtr & ~4, e, 4);
+            hvdbt_read_descriptor(cs, s.ldtr & ~4, e, lma ? 4 : 2);
         }
-        cpu_x86_load_seg_cache(env, R_LDTR, s.ldtr, hvdbt_desc_base(e) | ((uint64_t)e[2] << 32), hvdbt_desc_limit(e), e[1]);
+        uint64_t ldt_base = hvdbt_desc_base(e) | (lma ? ((uint64_t)e[2] << 32) : 0);
+        cpu_x86_load_seg_cache(env, R_LDTR, s.ldtr, ldt_base, hvdbt_desc_limit(e), e[1]);
     }
-    env->ldt.base = s.ldt_base;
+    env->ldt.base = lma ? s.ldt_base : (uint32_t)s.ldt_base;
     env->ldt.limit = s.ldt_limit;
     for (int i = 0; i < 6; i++) {
         hvdbt_load_segment(cs, i, s.sel[i], s.cpl);
     }
     /* sysenter and sysexit take these from the instruction, whatever the table says of the selector. */
-    env->segs[R_CS].flags = (env->segs[R_CS].flags & ~(DESC_L_MASK | DESC_B_MASK)) | (s.compat ? DESC_B_MASK : DESC_L_MASK);
-    if (s.compat) {
+    bool cs32 = s.compat || !lma;
+    env->segs[R_CS].flags = (env->segs[R_CS].flags & ~(DESC_L_MASK | DESC_B_MASK)) | (cs32 ? DESC_B_MASK : DESC_L_MASK);
+    if (cs32) {
         env->segs[R_SS].flags |= DESC_B_MASK;
     }
-    env->segs[R_FS].base = s.fs_base;
-    env->segs[R_GS].base = s.gs_base;
+    env->segs[R_FS].base = lma ? s.fs_base : (uint32_t)s.fs_base;
+    env->segs[R_GS].base = lma ? s.gs_base : (uint32_t)s.gs_base;
     env->xcr0 = s.xcr0;
     x86_update_hflags(env);
     env->hflags = (env->hflags & ~(HF_INHIBIT_IRQ_MASK | HF_SMAP_MASK | HF_UMIP_MASK)) |
@@ -1844,6 +1871,29 @@ static void hvdbt_get_state(CPUState *cs)
     env->fpds = s.fds;
     env->fpip = s.fip;
     env->fpdp = s.fdp;
+    {
+        bool dr_addr_changed = false;
+        for (int i = 0; i < 4; i++) {
+            target_ulong nv = lma ? s.dr[i] : (uint32_t)s.dr[i];
+            if (env->dr[i] != nv) {
+                env->dr[i] = nv;
+                dr_addr_changed = true;
+            }
+        }
+        env->dr[4] = lma ? s.dr[4] : (uint32_t)s.dr[4];
+        env->dr[5] = lma ? s.dr[5] : (uint32_t)s.dr[5];
+        env->dr[6] = (uint32_t)s.dr[6] | DR6_FIXED_1;
+        uint32_t new_dr7 = (uint32_t)s.dr[7] | DR7_FIXED_1;
+        if ((uint32_t)env->dr[7] != new_dr7) {
+            if (dr_addr_changed && (env->dr[7] & 0xff)) {
+                cpu_x86_update_dr7(env, (uint32_t)(env->dr[7] & ~0xffu));
+            }
+            cpu_x86_update_dr7(env, new_dr7);
+        } else if (dr_addr_changed && (new_dr7 & 0xff)) {
+            cpu_x86_update_dr7(env, new_dr7 & ~0xffu);
+            cpu_x86_update_dr7(env, new_dr7);
+        }
+    }
     /* Defer the TCG soft-TLB / tb_jmp_cache flush until TCG actually executes:
      * ENGINE_RUN_BOUNDARY exits that re-enter hvdbt_run without running TCG
      * never touch TCG's soft TLB or jump cache. */
@@ -2156,6 +2206,11 @@ static bool hvdbt_create_secondary(CPUState *cs)
  */
 static bool hvdbt_ap_state_live(CPUX86State *env)
 {
+    if (!(env->hflags & HF_LMA_MASK)) {
+        return (uint32_t)env->regs[R_ESP] >= 0x80000000u &&
+               (uint32_t)env->idt.base >= 0x80000000u &&
+               (uint32_t)env->gdt.base >= 0x80000000u;
+    }
     /* Vista (NT 6.0) brings APs into the 64-bit kernel with CR4=0x6b8
      * (and transiently 0x638 during global TLB flushes) before enabling
      * CR4.MCE, whereas boot snapshots have rsp=0 and low/stale GDT/IDT.
@@ -2164,6 +2219,44 @@ static bool hvdbt_ap_state_live(CPUX86State *env)
            env->idt.base >= HVDBT_KERNEL_ADDR_MIN &&
            env->gdt.base >= HVDBT_KERNEL_ADDR_MIN &&
            (env->cr[4] & (CR4_MCE_MASK | CR4_OSFXSR_MASK));
+}
+
+static bool hvdbt_legacy32_enabled(void)
+{
+    static int enabled = -1;
+    if (unlikely(enabled < 0)) {
+        const char *s = getenv("LC_HVDBT_32BIT");
+        enabled = (!s || strcmp(s, "0") != 0) ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
+static bool hvdbt_has_active_debugger(CPUState *cs)
+{
+    CPUX86State *env = cpu_env(cs);
+    if (cpu_single_stepping(cs) || !QTAILQ_EMPTY(&cs->watchpoints) ||
+        (env->hflags & HF_IOBPT_MASK)) {
+        return true;
+    }
+    if (QTAILQ_EMPTY(&cs->breakpoints)) {
+        return false;
+    }
+    bool lma = !!(env->hflags & HF_LMA_MASK);
+    CPUBreakpoint *bp;
+    QTAILQ_FOREACH(bp, &cs->breakpoints, entry) {
+        if (!(bp->flags & BP_CPU)) {
+            return true; /* GDB or non-CPU breakpoint always stays on TCG */
+        }
+        /* Guest DR0..3 execution breakpoint: only refuse HVDBT if the target page
+         * is mapped in the current page tables (32-bit Windows can leave DR7 enabled
+         * with unmapped null-page values in DR0..3). */
+        vaddr va = lma ? bp->pc : (uint32_t)bp->pc;
+        TranslateForDebugResult page;
+        if (cpu_translate_for_debug(cs, va & TARGET_PAGE_MASK, &page)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
@@ -2189,14 +2282,20 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
     }
     /*
      * Firmware and boot loaders run identity-mapped, and XNU's vstart is the first thing in the high half. An application processor gets there through TCG's real mode, and
-     * waits on TCG until the first vCPU has made the VM.
+     * waits on TCG until the first vCPU has made the VM. For legacy 32-bit protected mode, wait for high-half kernel entry (>= 0x80000000).
      */
-    if (!cpu->engine && ((int64_t)pc >= 0 || (cs->cpu_index && !__atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE)))) {
+    bool legacy32_enabled = hvdbt_legacy32_enabled();
+    bool legacy32_paged = !(flags & HF_LMA_MASK) &&
+                          (env->cr[0] & CR0_PE_MASK) &&
+                          (env->cr[0] & CR0_PG_MASK);
+    bool early_ready = (int64_t)pc < 0 ||
+                       (legacy32_enabled && legacy32_paged && (uint32_t)pc >= 0x80000000u);
+    if (!cpu->engine && (!early_ready || (cs->cpu_index && !__atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE)))) {
         cpu->tcg_ran = true;
         return false;
     }
     if (cpu->until_kernel) {
-        if ((int64_t)pc >= 0) {
+        if (!early_ready) {
             cpu->tcg_ran = true;
             return false;
         }
@@ -2232,15 +2331,20 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
         }
     } else if (!(flags & HF_CS64_MASK)) {
         const SegmentCache *cseg = &env->segs[R_CS], *sseg = &env->segs[R_SS];
-        if (!(flags & HF_LMA_MASK)) {
+        if (!(flags & HF_LMA_MASK) && !legacy32_enabled) {
             snprintf(why, sizeof why, "refused: not in long mode");
+        } else if (!(flags & HF_LMA_MASK) &&
+                   (!(env->cr[0] & CR0_PE_MASK) || !(env->cr[0] & CR0_PG_MASK))) {
+            snprintf(why, sizeof why, "refused: unpaged or real mode");
+        } else if ((flags & VM_MASK) || (env->eflags & VM_MASK)) {
+            snprintf(why, sizeof why, "refused: VM86 mode");
         } else if (!(flags & HF_CS32_MASK) || !(flags & HF_SS32_MASK)) {
             snprintf(why, sizeof why, "refused: 16-bit code or stack");
             guarded_transition = (flags & HF_CS32_MASK) && !(flags & HF_CPL_MASK);
         } else if ((flags & HF_CPL_MASK) != 0 && (flags & HF_CPL_MASK) != 3) {
             snprintf(why, sizeof why, "refused: compatibility mode in ring 1 or 2");
         } else if (cseg->base || cseg->limit != 0xffffffff || sseg->base || sseg->limit != 0xffffffff || (sseg->flags & DESC_E_MASK) ||
-                   engine_compat_segments_bad(hvdbt_seg_bad(env),flags & HF_CPL_MASK)) {
+                   engine_compat_segments_bad(hvdbt_seg_bad(env), flags & HF_CPL_MASK)) {
             snprintf(why, sizeof why, "refused: compatibility mode, non-flat segments");
             guarded_transition = true;
         }
@@ -2253,7 +2357,7 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
         snprintf(why, sizeof why, "refused: TF set");
     } else if (env->cr[4] & ~ENGINE_CR4) {
         snprintf(why, sizeof why, "refused: CR4 bits 0x%" PRIx64, (uint64_t)env->cr[4] & ~ENGINE_CR4);
-    } else if (!QTAILQ_EMPTY(&cs->breakpoints) || cpu_single_stepping(cs)) {
+    } else if (hvdbt_has_active_debugger(cs)) {
         snprintf(why, sizeof why, "refused: debugger attached");
     }
     ok = !why[0];
@@ -2303,11 +2407,13 @@ static unsigned hvdbt_adaptive_quota(uint8_t step)
 /* Side-effect-free read of guest instruction bytes across up to two RAM pages. */
 static size_t hvdbt_read_guest_code(CPUState *cs, vaddr pc, uint8_t *out, size_t max_len)
 {
+    CPUX86State *env = cpu_env(cs);
+    bool lma = !!(env->hflags & HF_LMA_MASK);
     uint8_t *ram = memory_region_get_ram_ptr(current_machine->ram);
     size_t got = 0;
 
     while (got < max_len) {
-        vaddr va = pc + got;
+        vaddr va = lma ? (pc + got) : (uint32_t)(pc + got);
         TranslateForDebugResult page;
         if (!cpu_translate_for_debug(cs, va & TARGET_PAGE_MASK, &page)) {
             break;
@@ -2377,8 +2483,9 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
     }
     if (cpu->fallback_quantum && cpu->fallback_left > 0 && !exact) {
         CPUX86State *env = cpu_env(cs);
+        uint64_t cur_cr3 = (flags & HF_LMA_MASK) ? env->cr[3] : (uint32_t)env->cr[3];
         bool trip = cpu->fallback_hard_tripped ||
-            env->cr[3] != cpu->fallback_entry_cr3 ||
+            cur_cr3 != cpu->fallback_entry_cr3 ||
             (uint8_t)(flags & HF_CPL_MASK) != cpu->fallback_entry_cpl;
         if (!trip) {
             uint8_t peek[16];
@@ -2417,7 +2524,7 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
             }
             cpu->fallback_left = hvdbt_adaptive_quota(cpu->fallback_step);
             CPUX86State *env = cpu_env(cs);
-            cpu->fallback_entry_cr3 = env->cr[3];
+            cpu->fallback_entry_cr3 = (flags & HF_LMA_MASK) ? env->cr[3] : (uint32_t)env->cr[3];
             cpu->fallback_entry_cpl = (uint8_t)(flags & HF_CPL_MASK);
             cpu->fallback_hard_tripped = false;
         }
@@ -2451,8 +2558,10 @@ static void hvdbt_prepare_step(CPUState *cs)
     CPUX86State *env = cpu_env(cs);
     HvCpu *cpu = HV(cs);
     unsigned instructions = 1;
+    bool lma = !!(env->hflags & HF_LMA_MASK);
     bool allow_extend = !(env->hflags & HF_INHIBIT_IRQ_MASK) &&
-        (env->hflags & HF_LMA_MASK) &&
+        (env->cr[0] & CR0_PG_MASK) &&
+        (lma || (env->cr[0] & CR0_PE_MASK)) &&
         ((env->hflags & HF_CS64_MASK) || (env->hflags & HF_CS32_MASK));
 
     hvdbt_flush_stale_tlb(cs);
@@ -2464,19 +2573,20 @@ static void hvdbt_prepare_step(CPUState *cs)
 
     if (allow_extend) {
         uint8_t buf[144];
-        size_t got = hvdbt_read_guest_code(cs, env->eip, buf, sizeof(buf));
+        vaddr pc = lma ? env->eip : (uint32_t)env->eip;
+        size_t got = hvdbt_read_guest_code(cs, pc, buf, sizeof(buf));
         if (got > 0) {
             int cpl = (int)(env->hflags & HF_CPL_MASK);
             bool compat = !(env->hflags & HF_CS64_MASK);
             EngineFallbackProbe probe;
 
-            engine_probe_fallback_lookahead(env->eip, buf, got, cpl, compat,
+            engine_probe_fallback_lookahead(pc, buf, got, cpl, compat,
                                             HVDBT_FALLBACK_LOOKAHEAD_INSNS, &probe);
 
             if (!probe.current_is_priv_or_io) {
                 int64_t now_ns = g_get_monotonic_time() * 1000LL;
-                uint64_t rip = env->eip;
-                uint64_t cr3 = env->cr[3];
+                uint64_t rip = pc;
+                uint64_t cr3 = lma ? env->cr[3] : (uint32_t)env->cr[3];
                 bool same_rip_repeat = false;
                 uint8_t repeat_streak = 0;
                 int match = -1;
@@ -2762,7 +2872,12 @@ static void hvdbt_find_kernel(CPUState *cs)
     CPUX86State *env = cpu_env(cs);
     uint32_t head[8];
 
-    for (uint64_t at = env->eip & ~0xfffULL; at > env->eip - (64ULL << 20); at -= 4096) {
+    if (!(env->hflags & HF_LMA_MASK)) {
+        return;
+    }
+    uint64_t start = env->eip & ~0xfffULL;
+    uint64_t limit = start > (64ULL << 20) ? start - (64ULL << 20) : 0;
+    for (uint64_t at = start; at > limit; at -= 4096) {
         if (!cpu_memory_rw_debug(cs, at, head, sizeof head, false) && head[0] == 0xfeedfacf && head[3] == 2 /* MH_EXECUTE */) {
             g_autofree char *line = g_strdup_printf("kernel header at 0x%" PRIx64 ", slide 0x%" PRIx64, at, at - unslid_base);
             hv.kernel_base = at;

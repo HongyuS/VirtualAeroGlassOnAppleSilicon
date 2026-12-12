@@ -371,18 +371,12 @@ static void shuffle16(int rd, int s, int imm, bool high) {
 
 // pmovmskb, movmskps and movmskpd: gather sign bits through a multiply, no NZCV.
 static void emit_pmovmskb(int rd, int s) {
-    u32 enc;
-    logimm(0x8080808080808080ULL, 1, &enc);
-    movimm(S2, 0x0002040810204081ULL);
-    umov_d(S0, s, 0);
-    umov_d(S1, s, 1);
-    E(0x92000000u | enc | S0 << 5 | S0);
-    E(0x92000000u | enc | S1 << 5 | S1);
-    mul(1, S0, S0, S2);
-    mul(1, S1, S1, S2);
-    lsr_imm(1, S0, S0, 56);
-    lsr_imm(1, S1, S1, 56);
-    logic_sh(1, 1, 0, rd, S0, S1, 0, 8);
+    RR(0x6F090400u, V_S0, s);                  // ushr v24.16b, vs.16b, #7
+    RR(0x6F191400u, V_S0, V_S0);               // usra v24.8h, v24.8h, #7
+    RR(0x6F321400u, V_S0, V_S0);               // usra v24.4s, v24.4s, #14
+    RR(0x6F641400u, V_S0, V_S0);               // usra v24.2d, v24.2d, #28
+    ins_elem(V_S0, 1, V_S0, 8, 1);             // ins v24.b[1], v24.b[8]
+    E(0x0E023C00u | (u32)V_S0 << 5 | (u32)rd); // umov w_rd, v24.h[0]
 }
 
 // SSSE3: opcode from the 0F 38 or 0F 3A map, 66 prefix checked by the decoder.
@@ -1162,6 +1156,13 @@ static void mm_ldst(bool load, int v, int mm) {
 }
 // TOP cleared and every tag valid; emms empties every tag and leaves TOP.
 static void mmx_enter(void) {
+    if (tr_x87_resident) {
+        u32 enc;
+        E(0x72800000u | (0xFF00u << 5) | 8u); // movk w8, #0xFF00
+        logimm(0xFFFFFF00ULL, 0, &enc);
+        E(0x12000000u | enc | (9u << 5) | 9u); // and w9, w9, #0xFFFFFF00
+        return;
+    }
     Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_top)};
     movimm(S1, 0xFF00);
     ldst(0, 2, S1, a);
@@ -1174,6 +1175,14 @@ static void mmx_enter(void) {
     }
 }
 static void mmx_emms(void) {
+    if (tr_x87_resident) {
+        u32 enc;
+        logimm(0xFFFF00FFULL, 0, &enc);
+        E(0x12000000u | enc | (8u << 5) | 8u); // and w8, w8, #0xFFFF00FF
+        logimm(0xFFFFFF00ULL, 0, &enc);
+        E(0x12000000u | enc | (9u << 5) | 9u); // and w9, w9, #0xFFFFFF00
+        return;
+    }
     Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_tags)};
     ldst(0, 1, XZR, a);
     if (tr_x87_mode == X87_MODE_FAST) {
@@ -1190,7 +1199,10 @@ static void mmx_emms(void) {
     }
 }
 static void emit_x87_flush_d_guard(void) {
-    ldst(1, 1, S4, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    if (tr_x87_resident)
+        ubfx(0, S4, 9, 0, 8);
+    else
+        ldst(1, 1, S4, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
     u32 *clean = tr_cc;
     cbz(0, 0, S4, 0);
     svc(SVC_X87_FLUSH_D);
@@ -1696,9 +1708,10 @@ void emit_sse(const Insn *in, int live) {
             break;
         case 0x2A: {
             if (pfx == 0 || pfx == 0x66) { // cvtpi2ps / cvtpi2pd (MMX/m64 -> XMM)
-                if (in->rm_reg)
+                if (in->rm_reg) {
+                    emit_x87_flush_d_guard();
                     mm_ldst(true, V_S0, in->rm & 7);
-                else
+                } else
                     vldst(3, true, V_S0, addr_prepare(in, 8));
                 if (pfx == 0) {
                     RR(0x0E21D800u, V_S0, V_S0); // scvtf.2s
@@ -1730,6 +1743,7 @@ void emit_sse(const Insn *in, int live) {
         case 0x2C:
         case 0x2D: {
             if (pfx == 0 || pfx == 0x66) { // cvttps2pi/cvtps2pi / cvttpd2pi/cvtpd2pi (XMM/m -> MMX)
+                emit_x87_flush_d_guard();
                 if (pfx == 0) {
                     int s = src_op(in, 3, false);
                     RR(opc == 0x2C ? 0x0E21E800u : 0x2E21E800u, V_S0, s); // frint32z/x.2s

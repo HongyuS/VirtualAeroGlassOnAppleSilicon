@@ -247,7 +247,11 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             p += 2;
         } else if (d_compat && opc == 0x63) {
             set_bad(in, "arpl");
-        } else if (d_compat && (opc == 0x27 || opc == 0x2F || opc == 0x37 || opc == 0x3F || opc == 0xD4 || opc == 0xD5 || opc == 0xD6)) {
+        } else if (d_compat && opc == 0xD5) {
+            in->op = OP_AAD;
+            in->writes = F_ARITH;
+            IMM(1);
+        } else if (d_compat && (opc == 0x27 || opc == 0x2F || opc == 0x37 || opc == 0x3F || opc == 0xD4 || opc == 0xD6)) {
             set_bad(in, "BCD adjust or salc");
         } else if (d_compat && (opc == 0x62 || opc == 0xCE)) {
             set_bad(in, "bound or into");
@@ -649,9 +653,14 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                     vl = (v2 >> 2) & 1;
                     vpp = v2 & 3;
                 }
+                if (d_compat) {
+                    vr = 0;
+                    vx = 0;
+                    vb = 0;
+                }
                 u8 mand = vpp == 1 ? 0x66 : vpp == 2 ? 0xF3 : vpp == 3 ? 0xF2 : 0;
-                rex = (vw << 3) | (vr << 2) | (vx << 1) | vb;
-                w = vw ? 8 : 4;
+                rex = (d_compat ? 0 : (vw << 3)) | (vr << 2) | (vx << 1) | vb;
+                w = d_compat ? 4 : (vw ? 8 : 4);
                 in->vvvv = vvvv;
                 in->vex_map = vmap;
                 in->vex_l = vl != 0;
@@ -664,13 +673,14 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                     u8 vop = *p++;
                     in->opc = vop;
                     bool is_bmi = false;
-                    // 32-bit code reaches xmm0-7 and eight general registers. TCG keeps what the encodings beyond that do, and what W means for a
-                    // general register there, gathers, whose element addresses would need wrapping at 4 GB, and BMI's 32-bit forms: none matters to speed.
-                    bool compat_tcg = d_compat && (vb || vvvv >= 8 || (vmap == 2 && (vop >= 0xF0 || (vop >= 0x90 && vop <= 0x93))) || (vmap == 3 && vop == 0xF0) ||
-                                                    (vw && ((vmap == 1 && (vop == 0x6E || vop == 0x7E || vop == 0x2A || vop == 0x2C || vop == 0x2D)) ||
-                                                            (vmap == 3 && (vop == 0x16 || vop == 0x22)))));
+                    // In 32-bit mode VEX.W is ignored for GPR-width conversion/move ops.
+                    if (d_compat && ((vmap == 1 && (vop == 0x6E || vop == 0x7E || vop == 0x2A || vop == 0x2C || vop == 0x2D)) ||
+                                     (vmap == 3 && (vop == 0x16 || vop == 0x22))))
+                        in->vex_w = false;
+                    // 32-bit code checks vvvv >= 8 (#UD in 32-bit) and keeps gathers in TCG (4 GB element address wrap).
+                    bool compat_tcg = d_compat && (vvvv >= 8 || (vmap == 2 && vop >= 0x90 && vop <= 0x93));
                     if (compat_tcg) {
-                        set_bad(in, "VEX in 32-bit code beyond eight registers, W on a general register, a gather or BMI");
+                        set_bad(in, "VEX in 32-bit code with vvvv>=8 or gather");
                     } else if (vmap == 2) {
                         if (vop == 0xF2 && mand == 0) {
                             is_bmi = true;
@@ -954,8 +964,9 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             u8 m = *p++;
             in->op = OP_MOV_DR;
             in->to_reg = opc == 0x21;
+            in->rm_reg = true;
             in->rm = (m & 7) | ((rex & 1) << 3);
-            in->reg = ((m >> 3) & 7);
+            in->reg = ((m >> 3) & 7) | ((rex & 4) << 1);
         } else if (opc == 0x30) {
             in->op = OP_WRMSR;
         } else if (opc == 0x31) {
@@ -1118,9 +1129,9 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                     in->op = OP_LDMXCSR;
                 } else if (s == 3) {
                     in->op = OP_STMXCSR;
-                } else if ((s == 4 || s == 6) && !d_compat && d_has_tzcnt) {
+                } else if ((s == 4 || s == 6) && d_has_tzcnt) {
                     in->op = OP_XSAVE;
-                } else if (s == 5 && !d_compat && d_has_tzcnt) {
+                } else if (s == 5 && d_has_tzcnt) {
                     in->op = OP_XRSTOR;
                 } else if (s == 7) {
                     in->op = OP_CLFLUSH;
@@ -1424,7 +1435,6 @@ static bool x86_insn_natively_supported(const Insn *in, bool compat) {
     switch (in->op) {
         case OP_BAD:
         case OP_UD:
-        case OP_MOV_DR:
         case OP_HLT:
             return false;
         case OP_STRING:

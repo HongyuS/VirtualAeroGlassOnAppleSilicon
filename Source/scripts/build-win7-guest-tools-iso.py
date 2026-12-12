@@ -19,17 +19,27 @@ REQUIRED_DRIVER_FILES = (
     'viogpuap.exe',
 )
 
+REQUIRED_DRIVER_FILES_X86 = (
+    'viogpu3d.sys',
+    'neptune_umd.dll',
+    'viogpu3d.inf',
+    'viogpu3d.cat',
+    'vgpusrv.exe',
+    'viogpuap.exe',
+)
 
-def find_latest_driver_pkg(win7_drivers_dir: Path) -> Path:
+
+def find_latest_driver_pkg(win7_drivers_dir: Path, suffix: str = '', required_files=REQUIRED_DRIVER_FILES) -> Path:
     candidates = []
+    pattern = re.compile(rf'pkg(\d+){re.escape(suffix)}$')
     for entry in win7_drivers_dir.iterdir():
         if not entry.is_dir():
             continue
-        m = re.fullmatch(r'pkg(\d+)', entry.name)
-        if m and all((entry / f).is_file() for f in REQUIRED_DRIVER_FILES):
+        m = pattern.fullmatch(entry.name)
+        if m and all((entry / f).is_file() for f in required_files):
             candidates.append((int(m.group(1)), entry))
     if not candidates:
-        raise FileNotFoundError(f'No complete signed pkgNNNNN directory found under {win7_drivers_dir}')
+        raise FileNotFoundError(f'No complete signed pkgNNNNN{suffix} directory found under {win7_drivers_dir}')
     candidates.sort(key=lambda item: item[0])
     return candidates[-1][1]
 
@@ -65,22 +75,42 @@ def main() -> int:
     source = Path(__file__).resolve().parents[1]
     win7_dir = source / 'Build/Win7-Drivers'
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--drivers', type=Path, help='Path to signed pkgNNNNN driver directory')
+    parser.add_argument('--drivers', type=Path, help='Path to signed pkgNNNNN x64 driver directory')
+    parser.add_argument('--drivers-x86', type=Path, help='Path to signed pkgNNNNN-x86 x86 driver directory')
     parser.add_argument('--agent', type=Path, default=win7_dir / 'agent/vag-agent.exe',
-                        help='Path to vag-agent.exe')
+                        help='Path to x64 vag-agent.exe')
+    parser.add_argument('--agent-x86', type=Path, default=win7_dir / 'agent/vag-agent-x86.exe',
+                        help='Path to x86 vag-agent-x86.exe')
     parser.add_argument('--output', type=Path, default=win7_dir / 'VirtualAeroGlassTools.iso',
                         help='Output ISO path')
     args = parser.parse_args()
 
-    driver_dir = (args.drivers.resolve() if args.drivers else find_latest_driver_pkg(win7_dir))
+    driver_dir = (args.drivers.resolve() if args.drivers else find_latest_driver_pkg(win7_dir, '', REQUIRED_DRIVER_FILES))
     for name in REQUIRED_DRIVER_FILES:
         p = driver_dir / name
         if not p.is_file():
-            raise FileNotFoundError(f'Missing required driver file: {p}')
+            raise FileNotFoundError(f'Missing required x64 driver file: {p}')
+
+    driver_dir_x86 = None
+    if args.drivers_x86:
+        driver_dir_x86 = args.drivers_x86.resolve()
+        for name in REQUIRED_DRIVER_FILES_X86:
+            p = driver_dir_x86 / name
+            if not p.is_file():
+                raise FileNotFoundError(f'Missing required x86 driver file: {p}')
+    else:
+        try:
+            driver_dir_x86 = find_latest_driver_pkg(win7_dir, '-x86', REQUIRED_DRIVER_FILES_X86)
+        except FileNotFoundError:
+            driver_dir_x86 = None
 
     agent_exe = args.agent.resolve()
     if not agent_exe.is_file():
-        raise FileNotFoundError(f'Missing Windows Guest Agent executable: {agent_exe}')
+        raise FileNotFoundError(f'Missing Windows x64 Guest Agent executable: {agent_exe}')
+
+    agent_exe_x86 = args.agent_x86.resolve() if args.agent_x86 else None
+    if agent_exe_x86 is not None and not agent_exe_x86.is_file():
+        agent_exe_x86 = None
 
     tools_src = source / 'tools/WinGuestTools'
     install_bat = tools_src / 'InstallTools.bat'
@@ -94,27 +124,42 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix='vag-tools-iso-') as tmp:
         stage = Path(tmp) / 'VAG_TOOLS'
         (stage / 'drivers/viogpu3d').mkdir(parents=True)
+        if driver_dir_x86 is not None:
+            (stage / 'drivers/viogpu3d-x86').mkdir(parents=True)
         (stage / 'agent').mkdir(parents=True)
         (stage / 'cert').mkdir(parents=True)
 
         for name in REQUIRED_DRIVER_FILES:
             shutil.copy2(driver_dir / name, stage / 'drivers/viogpu3d' / name)
 
+        if driver_dir_x86 is not None:
+            for name in REQUIRED_DRIVER_FILES_X86:
+                shutil.copy2(driver_dir_x86 / name, stage / 'drivers/viogpu3d-x86' / name)
+
         shutil.copy2(agent_exe, stage / 'agent/vag-agent.exe')
+        if agent_exe_x86 is not None:
+            shutil.copy2(agent_exe_x86, stage / 'agent/vag-agent-x86.exe')
         write_crlf_file(install_bat, stage / 'InstallTools.bat')
         write_crlf_file(readme_txt, stage / 'README.txt')
 
         extract_cert_from_cat(driver_dir / 'viogpu3d.cat', stage / 'cert/WDKTestCert.cer')
 
         driver_ver = parse_driver_version(driver_dir / 'viogpu3d.inf')
-        write_crlf_file(
-            None,
-            stage / 'VERSION.txt',
-            f'Product=Virtual Aero Glass Guest Tools\n'
-            f'DriverPackage={driver_dir.name}\n'
-            f'DriverVer={driver_ver}\n'
-            f'Agent=vag-agent.exe\n',
-        )
+        version_lines = [
+            'Product=Virtual Aero Glass Guest Tools',
+            f'DriverPackage={driver_dir.name}',
+            f'DriverVer={driver_ver}',
+            'Agent=vag-agent.exe',
+        ]
+        if driver_dir_x86 is not None:
+            driver_ver_x86 = parse_driver_version(driver_dir_x86 / 'viogpu3d.inf')
+            version_lines.extend([
+                f'DriverPackageX86={driver_dir_x86.name}',
+                f'DriverVerX86={driver_ver_x86}',
+            ])
+        if agent_exe_x86 is not None:
+            version_lines.append('AgentX86=vag-agent-x86.exe')
+        write_crlf_file(None, stage / 'VERSION.txt', '\n'.join(version_lines) + '\n')
 
         lines = []
         for path in sorted(stage.rglob('*')):

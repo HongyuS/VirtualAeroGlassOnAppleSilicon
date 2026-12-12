@@ -133,6 +133,13 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_RMAP2M_HEAD (6400ULL << 20) // EL1 rw: u32 per 2 MiB chunk (512 GB / 2 MiB = 262,144 = 1 MB)
 #define OFF_RMAP2M_NODES (6401ULL << 20) // EL1 rw: 16 MB = 2M 8-byte RmapNodes
 #define RMAP2M_NODES ((16ULL << 20) / 8)
+// Striped 5-level shadow PT lock arrays (6420..6421 MB, EL1 rw, lazily paged).
+#define OFF_STRIPED_LOCKS (6420ULL << 20)
+// Per-vCPU L1 indirect/ret lookup cache (6424..6428 MB, EL0/EL1 rw, 2 MiB aligned, lazily paged).
+#define OFF_L1_CACHE (6424ULL << 20)
+#define L1_CACHE_ENTRIES 4096ULL
+#define L1_CACHE_BYTES (L1_CACHE_ENTRIES * 16ULL)
+#define L1_CACHE_TOTAL_BYTES (MAX_VCPUS * L1_CACHE_BYTES)
 
 typedef struct {
     uint64_t rip; // 0 empty, 1 tombstone, else guest rip (atomic release/acquire)
@@ -156,56 +163,60 @@ typedef struct {
 #define STUB_OFF_REP_PAGE_STOS 0x380ULL
 #define STUB_OFF_REP_PAGE_STOS_HEAD 0x3C0ULL
 #define STUB_OFF_REP_PAGE_END 0x400ULL
+// Per-vCPU L1 lookup stubs (placed after _stub_lookup_shared 0x400..~0x5B0, before X87 stubs at 0x1000).
+#define STUB_OFF_LOOKUP_L1      0x700ULL
+#define STUB_OFF_LOOKUP_L1_FAST 0x800ULL
+#define STUB_OFF_RET_MISS_L1    0x840ULL
 // Hybrid EL0 x87/MXCSR fast-path stubs (vectors.s). Placed after _stub_lookup_shared (0x400..~0x600).
 #define STUB_OFF_X87_START      0x1000ULL
 #define STUB_OFF_X87_LOAD_M32   0x1000ULL
 #define STUB_OFF_X87_LOAD_M64   0x1100ULL
 #define STUB_OFF_X87_STORE      0x1200ULL
 #define STUB_OFF_X87_FADD_M32   0x1400ULL
-#define STUB_OFF_X87_FMUL_M32   0x1580ULL
-#define STUB_OFF_X87_FSUB_M32   0x1700ULL
-#define STUB_OFF_X87_FSUBR_M32  0x1880ULL
-#define STUB_OFF_X87_FDIV_M32   0x1A00ULL
-#define STUB_OFF_X87_FDIVR_M32  0x1B80ULL
-#define STUB_OFF_X87_FADD_M64   0x1D00ULL
-#define STUB_OFF_X87_FMUL_M64   0x1E80ULL
-#define STUB_OFF_X87_FSUB_M64   0x2000ULL
-#define STUB_OFF_X87_FSUBR_M64  0x2180ULL
-#define STUB_OFF_X87_FDIV_M64   0x2300ULL
-#define STUB_OFF_X87_FDIVR_M64  0x2480ULL
-#define STUB_OFF_X87_FADD_REG   0x2600ULL
-#define STUB_OFF_X87_FMUL_REG   0x2800ULL
-#define STUB_OFF_X87_FSUB_REG   0x2A00ULL
-#define STUB_OFF_X87_FSUBR_REG  0x2C00ULL
-#define STUB_OFF_X87_FDIV_REG   0x2E00ULL
-#define STUB_OFF_X87_FDIVR_REG  0x3000ULL
-#define STUB_OFF_X87_CMP_MEM    0x3200ULL
-#define STUB_OFF_X87_CMP_REG    0x3400ULL
-#define STUB_OFF_X87_REG_SIMPLE 0x3600ULL
-#define STUB_OFF_X87_FSQRT      0x3A00ULL
-#define STUB_OFF_X87_FILD32     0x3B80ULL
-#define STUB_OFF_X87_FNSTSW     0x3C00ULL
-#define STUB_OFF_X87_FIST32     0x3C80ULL
-#define STUB_OFF_X87_FRNDINT    0x3F00ULL
-#define STUB_OFF_X87_FLDCW      0x4180ULL
-#define STUB_OFF_X87_FNSTCW     0x4280ULL
-#define STUB_OFF_X87_FWAIT      0x4300ULL
-#define STUB_OFF_X87_LDMXCSR    0x4380ULL
-#define STUB_OFF_X87_STMXCSR    0x4500ULL
-#define STUB_OFF_X87_FIST64     0x4600ULL
-#define STUB_OFF_X87_FCOMI      0x4780ULL
-#define STUB_OFF_X87_FILD_EX    0x4980ULL
-#define STUB_OFF_X87_MISC       0x4AC0ULL
-#define STUB_OFF_X87_TRANS_CONSTS 0x4E00ULL
-#define STUB_OFF_X87_FSIN       0x5200ULL
-#define STUB_OFF_X87_FCOS       0x5600ULL
-#define STUB_OFF_X87_FSINCOS    0x5A00ULL
-#define STUB_OFF_X87_FPTAN      0x5E00ULL
-#define STUB_OFF_X87_FPATAN     0x6300ULL
-#define STUB_OFF_X87_F2XM1      0x6880ULL
-#define STUB_OFF_X87_FYL2X      0x6C80ULL
-#define STUB_OFF_X87_FYL2XP1    0x7200ULL
-#define STUB_OFF_X87_FSCALE     0x7700ULL
+#define STUB_OFF_X87_FMUL_M32   0x15C0ULL
+#define STUB_OFF_X87_FSUB_M32   0x1780ULL
+#define STUB_OFF_X87_FSUBR_M32  0x1940ULL
+#define STUB_OFF_X87_FDIV_M32   0x1B00ULL
+#define STUB_OFF_X87_FDIVR_M32  0x1CC0ULL
+#define STUB_OFF_X87_FADD_M64   0x1E80ULL
+#define STUB_OFF_X87_FMUL_M64   0x2040ULL
+#define STUB_OFF_X87_FSUB_M64   0x2200ULL
+#define STUB_OFF_X87_FSUBR_M64  0x23C0ULL
+#define STUB_OFF_X87_FDIV_M64   0x2580ULL
+#define STUB_OFF_X87_FDIVR_M64  0x2740ULL
+#define STUB_OFF_X87_FADD_REG   0x2900ULL
+#define STUB_OFF_X87_FMUL_REG   0x2B80ULL
+#define STUB_OFF_X87_FSUB_REG   0x2E00ULL
+#define STUB_OFF_X87_FSUBR_REG  0x3080ULL
+#define STUB_OFF_X87_FDIV_REG   0x3300ULL
+#define STUB_OFF_X87_FDIVR_REG  0x3580ULL
+#define STUB_OFF_X87_CMP_MEM    0x3800ULL
+#define STUB_OFF_X87_CMP_REG    0x3A00ULL
+#define STUB_OFF_X87_REG_SIMPLE 0x3C80ULL
+#define STUB_OFF_X87_FSQRT      0x4000ULL
+#define STUB_OFF_X87_FILD32     0x41C0ULL
+#define STUB_OFF_X87_FNSTSW     0x4240ULL
+#define STUB_OFF_X87_FIST32     0x4280ULL
+#define STUB_OFF_X87_FRNDINT    0x4480ULL
+#define STUB_OFF_X87_FLDCW      0x4640ULL
+#define STUB_OFF_X87_FNSTCW     0x4740ULL
+#define STUB_OFF_X87_FWAIT      0x4780ULL
+#define STUB_OFF_X87_LDMXCSR    0x47C0ULL
+#define STUB_OFF_X87_STMXCSR    0x4900ULL
+#define STUB_OFF_X87_FIST64     0x4940ULL
+#define STUB_OFF_X87_FCOMI      0x4B40ULL
+#define STUB_OFF_X87_FILD_EX    0x4DC0ULL
+#define STUB_OFF_X87_MISC       0x4E80ULL
+#define STUB_OFF_X87_TRANS_CONSTS 0x5100ULL
+#define STUB_OFF_X87_FSIN       0x5400ULL
+#define STUB_OFF_X87_FCOS       0x5780ULL
+#define STUB_OFF_X87_FSINCOS    0x5B00ULL
+#define STUB_OFF_X87_FPTAN      0x5E80ULL
+#define STUB_OFF_X87_FPATAN     0x6280ULL
+#define STUB_OFF_X87_F2XM1      0x6700ULL
+#define STUB_OFF_X87_FYL2X      0x6980ULL
+#define STUB_OFF_X87_FYL2XP1    0x6D80ULL
+#define STUB_OFF_X87_FSCALE     0x7100ULL
 #define STUB_OFF_X87_END        0x7a00ULL
 #define STUBS_RESERVED_BYTES    0x8000ULL
 
@@ -292,6 +303,8 @@ enum {
     SVC_X87_FLUSH_D = 76, // internal only: flush lazy EL0 fp_d[8] shadows to mm[]/fp_exp[]
     SVC_LSL = 77, // x16 selector -> x16 limit, x17 valid(ZF)
     SVC_LAR = 78, // x16 selector -> x16 access rights, x17 valid(ZF)
+    SVC_MOV_DR_READ = 79, // x16 dr number (0..7), result in x16
+    SVC_MOV_DR_WRITE = 80, // x16 dr number (0..7), x17 value
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -358,6 +371,7 @@ enum {
     FB_CLTS, // only with LC_HVDBT_CLTS_TCG=1, to compare
     FB_VMPORT, // the VMware backdoor port: its device model reads and writes the CPU's registers, which only TCG's CPU can show it
     FB_X87, // an x87 operation with an exception unmasked or pending (only TCG raises #MF), or fsin/fcos of an argument the monitor leaves to TCG; a[3] its opcode
+    FB_DR, // debug register write or mapping activating a watchpoint or mapped execution breakpoint
 };
 
 // What the kernel model just did, for a person reading the tally: delivery, iret, syscall, sysret, CR3 writes, oldest overwritten. Hybrid only.
@@ -387,8 +401,8 @@ typedef struct {
     uint32_t x87_fast;   // +312
     uint32_t x87_mode;   // +316: X87_MODE_ACCURATE/BALANCED/FAST
     uint32_t seg_fast_mask;    // +320: bit sr (0,3,4,5) valid for EL0 live-GDT unchanged-selector reload (CPL 0)
-    uint32_t seg_fast_pad;     // +324
-    uint64_t rsvd_el0_1;       // +328
+    uint32_t mon_fp_mode;      // +324: MON_FP_* mode bits read by SAVE_ALL / _mon_enter_guest
+    uint64_t l1_cache_va;      // +328: PRIV_VA + OFF_L1_CACHE + cpu_index * L1_CACHE_BYTES
 
     // Host request block.
     uint64_t req_a[6]; // +344
@@ -579,9 +593,23 @@ typedef struct {
     uint64_t prof_fill_kind[4];
     // Earliest EL1-owned Hyper-V direct-mode STIMER0..3 deadline in cntvct_el0 ticks (0 = none armed).
     uint64_t hv_stimer_deadline_cnt;
+    // Fine-grained shadow PT lock ablation switch (LC_HVDBT_GLOBAL_MON_LOCK=1 forces legacy global mon_lock). Append-only.
+    uint32_t global_mon_lock;
+    uint32_t global_mon_lock_pad;
+    // Architectural debug registers DR0..DR7. Append-only to preserve all earlier assembly/emitter offsets.
+    uint64_t dr[8];
+    // Set by host/translator on init when resident 32-bit x87 mode is disabled (VAG_X87_RES=0 / LC_HVDBT_NO_X87_RES=1).
+    uint32_t x87_res_disabled, x87_res_pad;
 } EngineCtx;
+
+#define MON_FP_RES_X87_BIT    1
+#define MON_FP_RELOAD_X87_BIT 3
+#define MON_FP_RES_X87        (1u << MON_FP_RES_X87_BIT)
+#define MON_FP_RELOAD_X87     (1u << MON_FP_RELOAD_X87_BIT)
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.
+#define CTX_MON_FP_MODE_OFFSET 324
+#define CTX_L1_CACHE_OFFSET 328
 #define CTX_CODE_GEN_OFFSET 30680
 #define CTX_CODE_SYNCED_OFFSET 30688
 #define CTX_SHARED_SLOT_ACTIVE_OFFSET 31484
@@ -615,6 +643,8 @@ _Static_assert(__builtin_offsetof(EngineCtx, shared_pt_cache) == CTX_SHARED_PT_C
 _Static_assert(__builtin_offsetof(EngineCtx, x87_fast) == CTX_X87_FAST_OFFSET, "update CTX_X87_FAST in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, x87_mode) == CTX_X87_MODE_OFFSET, "update CTX_X87_MODE in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, seg_fast_mask) == 320, "seg_fast_mask offset changed");
+_Static_assert(__builtin_offsetof(EngineCtx, mon_fp_mode) == CTX_MON_FP_MODE_OFFSET, "update CTX_MON_FP_MODE in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, l1_cache_va) == CTX_L1_CACHE_OFFSET, "update CTX_L1_CACHE in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, req_a) == 336, "req_a offset changed");
 _Static_assert(__builtin_offsetof(EngineCtx, cr0) == CTX_CR0_OFFSET, "update CTX_CR0 in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, mm) == CTX_MM_OFFSET, "update CTX_MM in Monitor/vectors.s");

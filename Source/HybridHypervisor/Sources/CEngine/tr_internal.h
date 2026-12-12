@@ -143,6 +143,7 @@ enum {
     OP_XSETBV,
     OP_LSL,
     OP_LAR,
+    OP_AAD, // 32-bit BCD adjust before division (D5 imm8)
 };
 
 typedef struct {
@@ -176,6 +177,8 @@ extern bool tr_single_step;
 extern u32 tr_x87_stubs_mask;
 extern u32 tr_x87_mode;
 extern bool tr_x87_turbo;
+extern bool tr_x87_resident;
+extern u64 tr_ad_page;
 extern bool tr_fpcr_merges_scalar;
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
@@ -183,6 +186,10 @@ extern bool tr_page_rep;
 extern bool tr_recip_tables;
 extern int tr_cpl;
 extern bool tr_compat; // the block being built is 32-bit user code
+extern u32 tr_const_gpr_mask;
+extern u64 tr_const_gpr[16];
+extern u32 tr_zext8_mask;
+extern u32 tr_zext16_mask;
 static inline void E(u32 v) { *tr_cc++ = v; }
 
 // Global to the block being built.
@@ -313,12 +320,22 @@ void emit_parity(int rd); // rd = 1 if PF set, from R_PF. Clobbers S4 and S5 unl
 void emit_stop(u64 rip, const char *why);
 
 void emit_int(const Insn *in, int live); // every non-control x86 op
+bool tr_try_emit_mov_alu_fusion(const Insn *mov_in, const Insn *op_in, int op_live);
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void tr_alignment_forget(void); // emit_sse.c: the 16-byte alignments a block has checked
 bool tr_alignment_keeps(const Insn *in);
 int emit_aes_chain(const Insn *list, int start_idx, int count);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
+#define CALL_SUB_FTOL2_SSE 1
 void emit_x87(const Insn *in); // OP_X87
+void emit_x87_res(const Insn *in); // OP_X87 resident 32-bit mode
+void emit_x87_fstp_cvttsd2si(const Insn *fstp_in, int dst_gpr);
+typedef void (*X87PcMapFn)(void *ctx, u64 insn_rip);
+typedef void (*X87CallEmitFn)(void *ctx, const Insn *in, int idx);
+int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
+                      const u8 *live_after, u32 *zext8, u32 *zext16,
+                      X87PcMapFn pcm_cb, void *pcm_ctx,
+                      X87CallEmitFn call_cb, void *call_ctx);
 u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: fxsave and fxrstor at EL0, the monitor call the caller emits next as the slow path
 int emit_x87_fldcw_fist_bracket(const Insn *list, int start_idx, int count);
 int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx, int count);

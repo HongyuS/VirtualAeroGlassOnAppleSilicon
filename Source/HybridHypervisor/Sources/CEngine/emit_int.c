@@ -134,7 +134,7 @@ Addr addr_prepare(const Insn *in, int access) {
     Addr a = {0};
     int segr = in->seg == 1 ? R_FS : in->seg == 2 ? R_GS : -1;
     if (in->addr32 || in->riprel) {
-        if (tr_compat && tr_cpl == 3 && in->addr32 && !in->riprel && !in->addr16 && !tr_single_step) {
+        if (tr_compat && in->addr32 && !in->riprel && !in->addr16 && !tr_single_step) {
             if (segr >= 0) {
                 if (in->no_base && in->no_index && in->disp >= 0 && !(in->disp & (access - 1)) && (in->disp >> log2sz(access)) < 4096) {
                     a.base = segr;
@@ -562,6 +562,10 @@ static void emit_alu(const Insn *in, int live) {
             }
         }
         if (use_imm && !arith && alu != ALU_ADC && alu != ALU_SBB) {
+            if (!live && alu == ALU_AND && !mem && dst_is_reg && !dst_high &&
+                (((u64)imm == 0xFFULL && ((tr_zext8_mask >> dst_gpr) & 1u)) ||
+                 ((u64)imm == 0xFFFFULL && ((tr_zext16_mask >> dst_gpr) & 1u))))
+                return;
             u32 enc;
             if (logimm((u64)imm, sf, &enc)) {
                 u32 opc = alu == ALU_OR ? 1 : alu == ALU_XOR ? 2 : sets ? 3 : 0;
@@ -2035,6 +2039,13 @@ static void emit_movx(const Insn *in) {
     if (in->rm_reg) {
         int src = gpr_read(in->rm, ss, in->high_rm, S0);
         if (sz >= 4) {
+            if (!sx && !in->high_rm &&
+                ((ss == 1 && ((tr_zext8_mask >> in->rm) & 1u)) ||
+                 (ss == 2 && ((tr_zext16_mask >> in->rm) & 1u)))) {
+                if (rd != in->rm)
+                    mov_reg(0, rd, in->rm);
+                return;
+            }
             if (!sx && ss == 4)
                 mov_reg(0, rd, src);
             else if (sx)
@@ -2250,7 +2261,7 @@ static void emit_pop(const Insn *in) {
                 ldst(1, sz, 4, a);
             else {
                 ldst(1, 2, S0, a);
-                add_imm(1, 0, 0, 4, 4, 2);
+                add_imm(!tr_compat, 0, 0, 4, 4, 2);
                 bfi(1, 4, S0, 0, 16);
             }
             return;
@@ -2263,7 +2274,7 @@ static void emit_pop(const Insn *in) {
             Addr a = {.base = 4};
             ldst(1, 2, S0, a);
             bfi(1, in->rm, S0, 0, 16);
-            add_imm(1, 0, 0, 4, 4, 2);
+            add_imm(!tr_compat, 0, 0, 4, 4, 2);
         }
         return;
     }
@@ -2271,7 +2282,7 @@ static void emit_pop(const Insn *in) {
     Addr s = {.base = 4};
     ldst(1, sz, S2, s);
     Insn t = *in;
-    add_imm(1, 0, 0, S3, 4, sz);
+    add_imm(!tr_compat, 0, 0, S3, 4, sz);
     if (!t.no_base && t.base == 4)
         t.base = S3;
     if (!t.no_index && t.index == 4)
@@ -2279,7 +2290,7 @@ static void emit_pop(const Insn *in) {
     int addr = addr_reg(&t);
     Addr d = {.base = addr};
     ldst(0, sz, S2, d);
-    add_imm(1, 0, 0, 4, 4, sz);
+    add_imm(!tr_compat, 0, 0, 4, 4, sz);
 }
 
 static void emit_bmi(const Insn *in, int live) {
@@ -2390,44 +2401,99 @@ static void emit_bmi(const Insn *in, int live) {
         case BMI_RORX:
             extr(sf, in->reg, src, src, (int)in->imm & (width - 1));
             break;
-        case BMI_PEXT: {
-            mov_reg(sf, S1, in->vvvv); // src
-            mov_reg(sf, S2, src);      // mask
-            mov_reg(1, S3, XZR);       // res = 0
-            movimm(S4, 1);             // outbit = 1
-            u32 *skip = tr_cc;
-            cbz(0, 1, S2, 0);
-            u32 *loop = tr_cc;
-            add_reg(1, 1, 0, S5, XZR, S2, 0);
-            logic_reg(1, 0, 0, S5, S2, S5); // lsbit
-            logic_reg(1, 0, 0, S5, S1, S5); // src & lsbit
-            cbz(0, 1, S5, 2);
-            logic_reg(1, 1, 0, S3, S3, S4);
-            lsl_imm(1, S4, S4, 1);
-            add_imm(1, 1, 0, S5, S2, 1);
-            logic_reg(1, 0, 0, S2, S2, S5);
-            cbz(1, 1, S2, (int)(loop - tr_cc));
-            *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
-            mov_reg(sf, in->reg, S3);
-            break;
-        }
+        case BMI_PEXT:
         case BMI_PDEP: {
-            mov_reg(sf, S1, in->vvvv); // src
-            mov_reg(sf, S2, src);      // mask
-            mov_reg(1, S3, XZR);       // res = 0
-            u32 *skip = tr_cc;
-            cbz(0, 1, S2, 0);
-            u32 *loop = tr_cc;
-            add_reg(1, 1, 0, S5, XZR, S2, 0);
-            logic_reg(1, 0, 0, S5, S2, S5); // lsbit
-            tbz(0, S1, 0, 2);
-            logic_reg(1, 1, 0, S3, S3, S5);
-            lsr_imm(1, S1, S1, 1);
-            add_imm(1, 1, 0, S5, S2, 1);
-            logic_reg(1, 0, 0, S2, S2, S5);
-            cbz(1, 1, S2, (int)(loop - tr_cc));
-            *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
-            mov_reg(sf, in->reg, S3);
+            if (in->rm_reg && ((tr_const_gpr_mask >> in->rm) & 1u)) {
+                u64 mask = sf ? tr_const_gpr[in->rm] : (u32)tr_const_gpr[in->rm];
+                struct { u8 lsb, width, pext_pos; } runs[8];
+                int nruns = 0;
+                u64 m = mask;
+                u8 dst_pos = 0;
+                while (m && nruns < 7) {
+                    u8 lsb = (u8)__builtin_ctzll(m);
+                    u64 shifted = m >> lsb;
+                    u8 rw = (shifted == ~0ULL) ? 64u : (u8)__builtin_ctzll(~shifted);
+                    runs[nruns].lsb = lsb;
+                    runs[nruns].width = rw;
+                    runs[nruns].pext_pos = dst_pos;
+                    nruns++;
+                    dst_pos += rw;
+                    u64 bits = (rw == 64) ? ~0ULL : (((1ULL << rw) - 1ULL) << lsb);
+                    m &= ~bits;
+                }
+                if (!m && nruns <= 6) {
+                    if (nruns == 0) {
+                        mov_reg(sf, in->reg, XZR);
+                    } else if (in->sub == BMI_PEXT) {
+                        if (nruns == 1) {
+                            ubfx(sf, in->reg, in->vvvv, runs[0].lsb, runs[0].width);
+                        } else {
+                            for (int r = 0; r < nruns; r++) {
+                                if (r == 0) {
+                                    ubfx(sf, S3, in->vvvv, runs[0].lsb, runs[0].width);
+                                } else {
+                                    ubfx(sf, S1, in->vvvv, runs[r].lsb, runs[r].width);
+                                    bfi(sf, S3, S1, runs[r].pext_pos, runs[r].width);
+                                }
+                            }
+                            mov_reg(sf, in->reg, S3);
+                        }
+                    } else {
+                        if (nruns == 1 && runs[0].lsb == 0 && runs[0].width == width) {
+                            mov_reg(sf, in->reg, in->vvvv);
+                        } else {
+                            mov_reg(sf, S3, XZR);
+                            for (int r = 0; r < nruns; r++) {
+                                if (runs[r].pext_pos == 0) {
+                                    bfi(sf, S3, in->vvvv, runs[r].lsb, runs[r].width);
+                                } else {
+                                    ubfx(sf, S1, in->vvvv, runs[r].pext_pos, runs[r].width);
+                                    bfi(sf, S3, S1, runs[r].lsb, runs[r].width);
+                                }
+                            }
+                            mov_reg(sf, in->reg, S3);
+                        }
+                    }
+                    break;
+                }
+            }
+            if (in->sub == BMI_PEXT) {
+                mov_reg(sf, S1, in->vvvv); // src
+                mov_reg(sf, S2, src);      // mask
+                mov_reg(1, S3, XZR);       // res = 0
+                movimm(S4, 1);             // outbit = 1
+                u32 *skip = tr_cc;
+                cbz(0, 1, S2, 0);
+                u32 *loop = tr_cc;
+                add_reg(1, 1, 0, S5, XZR, S2, 0);
+                logic_reg(1, 0, 0, S5, S2, S5); // lsbit
+                logic_reg(1, 0, 0, S5, S1, S5); // src & lsbit
+                cbz(0, 1, S5, 2);
+                logic_reg(1, 1, 0, S3, S3, S4);
+                lsl_imm(1, S4, S4, 1);
+                add_imm(1, 1, 0, S5, S2, 1);
+                logic_reg(1, 0, 0, S2, S2, S5);
+                cbz(1, 1, S2, (int)(loop - tr_cc));
+                *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
+                mov_reg(sf, in->reg, S3);
+            } else {
+                mov_reg(sf, S1, in->vvvv); // src
+                mov_reg(sf, S2, src);      // mask
+                mov_reg(1, S3, XZR);       // res = 0
+                u32 *skip = tr_cc;
+                cbz(0, 1, S2, 0);
+                u32 *loop = tr_cc;
+                add_reg(1, 1, 0, S5, XZR, S2, 0);
+                logic_reg(1, 0, 0, S5, S2, S5); // lsbit
+                tbz(0, S1, 0, 2);
+                logic_reg(1, 1, 0, S3, S3, S5);
+                lsr_imm(1, S1, S1, 1);
+                add_imm(1, 1, 0, S5, S2, 1);
+                logic_reg(1, 0, 0, S2, S2, S5);
+                cbz(1, 1, S2, (int)(loop - tr_cc));
+                *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
+                mov_reg(sf, in->reg, S3);
+            }
             break;
         }
     }
@@ -2525,12 +2591,12 @@ void emit_int(const Insn *in, int live) {
                 movimm(S2, 1);
                 add_reg(1, 1, 0, S1, S2, S1, 1); // 1, or -1 with DF
                 ldst(0, 8, S1, df);
-                add_imm(1, 0, 0, 4, 4, sz);
+                add_imm(!tr_compat, 0, 0, 4, 4, sz);
                 done = tr_cc;
                 b_rel(0);
                 *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
             }
-            add_imm(1, 0, 0, S1, 4, sz);
+            add_imm(!tr_compat, 0, 0, S1, 4, sz);
             movimm(S2, (u64)sz);
             svc(SVC_POPF);
             if (done)
@@ -2541,17 +2607,17 @@ void emit_int(const Insn *in, int live) {
             // All stores go below rsp through a scratch pointer; registers change only after the last one.
             int level = in->sub, size = (int)in->imm;
             Addr a = {.base = S0};
-            add_imm(1, 1, 0, S0, 4, sz);
+            add_imm(!tr_compat, 1, 0, S0, 4, sz);
             ldst(0, sz, 5, a);
             mov_reg(1, S3, S0);
             for (int i = 1; i < level; i++) {
                 Addr prev = {.base = 5, .imm = -(i64)i * sz};
                 ldst(1, sz, S1, prev);
-                add_imm(1, 1, 0, S0, S0, sz);
+                add_imm(!tr_compat, 1, 0, S0, S0, sz);
                 ldst(0, sz, S1, a);
             }
             if (level) {
-                add_imm(1, 1, 0, S0, S0, sz);
+                add_imm(!tr_compat, 1, 0, S0, S0, sz);
                 ldst(0, sz, S3, a);
             }
             movimm(S2, (u64)size);
@@ -2746,6 +2812,15 @@ void emit_int(const Insn *in, int live) {
                 E(0x38606800u | S0 << 16 | 3 << 5 | S0); // ldrb w16, [x3, x16]
             bfi(1, 0, S0, 0, 8);
             break;
+        case OP_AAD:
+            ubfx(0, S0, 0, 8, 8);
+            movimm(S1, (u64)(u8)in->imm);
+            ubfx(0, S2, 0, 0, 8);
+            E(0x1B000000u | (u32)S1 << 16 | (u32)S2 << 10 | (u32)S0 << 5 | (u32)S0); // madd wS0, wS0, wS1, wS2
+            ubfx(0, S0, S0, 0, 8);
+            bfi(1, 0, S0, 0, 16);
+            alu_flags(ALU_OR, 1, live, S0, S0, S0);
+            break;
         case OP_CRC32: {
             int width = in->srcsz ? in->srcsz : sz, src = S0;
             if (in->rm_reg)
@@ -2848,4 +2923,139 @@ void emit_int(const Insn *in, int live) {
         default:
             emit_stop(in->rip, "no emitter for this instruction");
     }
+}
+
+bool tr_try_emit_mov_alu_fusion(const Insn *mov_in, const Insn *op_in, int op_live) {
+    if (mov_in->op != OP_MOV || mov_in->has_imm || mov_in->memop || !mov_in->rm_reg ||
+        mov_in->high_reg || mov_in->high_rm || (mov_in->sz != 4 && mov_in->sz != 8))
+        return false;
+    int dst = mov_in->to_reg ? mov_in->reg : mov_in->rm;
+    int src = mov_in->to_reg ? mov_in->rm : mov_in->reg;
+    if (dst == src)
+        return false;
+    int sz = mov_in->sz, sf = sz == 8;
+    int live = op_live;
+    if (live & F_A)
+        live |= F_P;
+
+    if (op_in->op == OP_SHIFT && !op_in->memop && op_in->rm_reg && !op_in->high_rm &&
+        !op_in->by_cl && op_in->has_imm && op_in->sz == sz && op_in->rm == dst && !live) {
+        int kind = op_in->sub == SH_SAL ? SH_SHL : op_in->sub;
+        if (kind != SH_SHL && kind != SH_SHR && kind != SH_SAR)
+            return false;
+        int count = (int)op_in->imm & (sf ? 63 : 31);
+        if (count == 0)
+            mov_reg(sf, dst, src);
+        else if (kind == SH_SHL)
+            lsl_imm(sf, dst, src, count);
+        else if (kind == SH_SHR)
+            lsr_imm(sf, dst, src, count);
+        else
+            asr_imm(sf, dst, src, count);
+        return true;
+    }
+
+    if (op_in->op != OP_ALU || op_in->lock || op_in->memop || !op_in->rm_reg || op_in->sz != sz ||
+        op_in->high_reg || op_in->high_rm)
+        return false;
+    int alu = op_in->sub;
+    if (alu == ALU_CMP || alu == ALU_TEST || alu == ALU_ADC || alu == ALU_SBB)
+        return false;
+    int op_dst = op_in->to_reg ? op_in->reg : op_in->rm;
+    if (op_dst != dst)
+        return false;
+
+    bool sets = live != 0;
+    bool arith = (alu == ALU_ADD || alu == ALU_SUB);
+    if (op_in->has_imm) {
+        i64 imm = (u64)op_in->imm;
+        if (sz == 4)
+            imm &= 0xffffffffLL;
+        if (arith) {
+            bool sub = alu != ALU_ADD;
+            i64 simm = sf ? (i64)op_in->imm : (i64)(i32)op_in->imm;
+            bool neg = simm < 0;
+            u64 mag = neg ? (0ULL - (u64)simm) : (u64)simm;
+            int sh12 = -1;
+            u32 imm12 = 0;
+            if (mag < 4096) {
+                sh12 = 0;
+                imm12 = (u32)mag;
+            } else if ((mag & 0xfffULL) == 0 && (mag >> 12) < 4096) {
+                sh12 = 1;
+                imm12 = (u32)(mag >> 12);
+            }
+            if (sh12 >= 0) {
+                bool arm_sub = neg ? !sub : sub;
+                if (live & F_A) {
+                    u32 enc;
+                    if (logimm((u64)imm & 0x10, 1, &enc))
+                        E(0xD2000000u | enc | (u32)src << 5 | R_AF);
+                    else
+                        mov_reg(1, R_AF, src);
+                }
+                add_imm_sh(sf, arm_sub, sets, dst, src, imm12, sh12);
+                if (live & F_P)
+                    mov_reg(0, R_PF, dst);
+                if (!sub && (live & F_C))
+                    cfinv();
+                return true;
+            }
+        } else {
+            u32 enc;
+            if (logimm((u64)imm, sf, &enc)) {
+                u32 opc = alu == ALU_OR ? 1 : alu == ALU_XOR ? 2 : sets ? 3 : 0;
+                E((u32)sf << 31 | opc << 29 | 0x12000000u | enc | (u32)src << 5 | (u32)dst);
+                if (sets && (alu == ALU_OR || alu == ALU_XOR))
+                    logic_reg(sf, 3, 0, XZR, dst, dst);
+                if (live & F_A)
+                    mov_reg(0, R_AF, dst);
+                if (live & F_P)
+                    mov_reg(0, R_PF, dst);
+                if (live & F_C)
+                    cfinv();
+                return true;
+            }
+        }
+        int r2 = imm_to(op_in, S1);
+        if (arith) {
+            if (live & F_A)
+                logic_reg(1, 2, 0, R_AF, src, r2);
+            add_reg(sf, alu != ALU_ADD, sets, dst, src, r2, 0);
+            if (alu == ALU_ADD && (live & F_C))
+                cfinv();
+        } else {
+            logic_reg(sf, alu == ALU_AND ? (sets ? 3 : 0) : alu == ALU_OR ? 1 : 2, 0, dst, src, r2);
+            if (sets && alu != ALU_AND)
+                logic_reg(sf, 3, 0, XZR, dst, dst);
+            if (live & F_A)
+                mov_reg(0, R_AF, dst);
+            if (live & F_C)
+                cfinv();
+        }
+        if (live & F_P)
+            mov_reg(0, R_PF, dst);
+        return true;
+    }
+
+    int op2 = op_in->to_reg ? op_in->rm : op_in->reg;
+    int r2 = (op2 == dst) ? src : op2;
+    if (arith) {
+        if (live & F_A)
+            logic_reg(1, 2, 0, R_AF, src, r2);
+        add_reg(sf, alu != ALU_ADD, sets, dst, src, r2, 0);
+        if (alu == ALU_ADD && (live & F_C))
+            cfinv();
+    } else {
+        logic_reg(sf, alu == ALU_AND ? (sets ? 3 : 0) : alu == ALU_OR ? 1 : 2, 0, dst, src, r2);
+        if (sets && alu != ALU_AND)
+            logic_reg(sf, 3, 0, XZR, dst, dst);
+        if (live & F_A)
+            mov_reg(0, R_AF, dst);
+        if (live & F_C)
+            cfinv();
+    }
+    if (live & F_P)
+        mov_reg(0, R_PF, dst);
+    return true;
 }

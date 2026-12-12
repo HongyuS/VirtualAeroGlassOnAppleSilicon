@@ -28,6 +28,25 @@ echo   Virtual Aero Glass - Windows Guest Tools Installer
 echo ============================================================
 echo.
 
+set "ARCH=x64"
+if /I "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 set "ARCH=x86"
+if /I "%ARCH%"=="x86" (
+    set "DRV_INF=%ROOT%drivers\viogpu3d-x86\viogpu3d.inf"
+    set "AGENT_SRC=%ROOT%agent\vag-agent-x86.exe"
+) else (
+    set "DRV_INF=%ROOT%drivers\viogpu3d\viogpu3d.inf"
+    set "AGENT_SRC=%ROOT%agent\vag-agent.exe"
+)
+echo Target architecture: %ARCH%
+if not exist "%DRV_INF%" (
+    echo ERROR: Driver INF not found for %ARCH%: %DRV_INF%
+    goto :fail
+)
+if not exist "%AGENT_SRC%" (
+    echo ERROR: Guest Agent executable not found for %ARCH%: %AGENT_SRC%
+    goto :fail
+)
+
 if not exist "%ROOT%cert\WDKTestCert.cer" goto :skip_cert
 echo [1/5] Installing driver test certificate...
 certutil -addstore -f Root "%ROOT%cert\WDKTestCert.cer" >nul
@@ -57,8 +76,8 @@ if errorlevel 1 (
     )
 )
 
-echo [3/5] Installing WDDM 1.1 Aero Glass display driver...
-pnputil -i -a "%ROOT%drivers\viogpu3d\viogpu3d.inf"
+echo [3/5] Installing WDDM 1.1 Aero Glass display driver (%ARCH%)...
+pnputil -i -a "%DRV_INF%"
 set "PNPRC=%errorlevel%"
 if not "%PNPRC%"=="0" if not "%PNPRC%"=="3010" if not "%PNPRC%"=="259" (
     echo ERROR: pnputil failed with exit code %PNPRC%.
@@ -73,11 +92,11 @@ sc config WebClient start= auto >nul 2>&1
 net stop WebClient >nul 2>&1
 net start WebClient >nul 2>&1
 
-echo [5/5] Installing Virtual Aero Glass Guest Agent...
+echo [5/5] Installing Virtual Aero Glass Guest Agent (%ARCH%)...
 if not exist "%AGENT_DIR%" mkdir "%AGENT_DIR%"
 taskkill /F /IM vag-agent.exe >nul 2>&1
 ping -n 2 127.0.0.1 >nul
-copy /Y "%ROOT%agent\vag-agent.exe" "%AGENT_DIR%\vag-agent.exe" >nul
+copy /Y "%AGENT_SRC%" "%AGENT_DIR%\vag-agent.exe" >nul
 if errorlevel 1 (
     echo ERROR: Failed to copy vag-agent.exe.
     goto :fail
