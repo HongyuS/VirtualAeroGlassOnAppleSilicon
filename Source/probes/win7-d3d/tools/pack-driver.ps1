@@ -1,5 +1,6 @@
 param(
   [Parameter(Mandatory=$true)][string]$Minor,   # e.g. 58074
+  [ValidateSet('x64','x86')][string]$Arch = 'x64',
   [string]$Date = (Get-Date).ToUniversalTime().ToString('MM/dd/yyyy'),
   [string]$Repo = '',
   [string]$SrcDir = '',
@@ -7,6 +8,8 @@ param(
   [string]$KmdPath = '',
   [string]$Umd64Path = '',
   [string]$Umd86Path = '',
+  [string]$VgpusrvPath = '',
+  [string]$ViogpuapPath = '',
   [string]$Pfx = '',
   [string]$PfxPassword = $env:VAG_PFX_PASSWORD
 )
@@ -20,15 +23,25 @@ if (-not $Repo) {
   }
 }
 if (-not $SrcDir) { $SrcDir = Join-Path $Repo 'Source\Build\Win7-Drivers\viogpu3d' }
-if (-not $OutPkgDir) { $OutPkgDir = Join-Path $Repo ("Source\Build\Win7-Drivers\pkg" + $Minor) }
-if (-not $KmdPath) { $KmdPath = Join-Path $Repo 'Source\Build\GPU-src\viogpu-wddm\viogpu3d\objfre_win10_amd64\amd64\viogpu3d.sys' }
+if (-not $OutPkgDir) {
+  $pkgSuffix = if ($Arch -eq 'x86') { '-x86' } else { '' }
+  $OutPkgDir = Join-Path $Repo ("Source\Build\Win7-Drivers\pkg" + $Minor + $pkgSuffix)
+}
+if (-not $KmdPath) {
+  if ($Arch -eq 'x86') {
+    $KmdPath = Join-Path $Repo 'Source\Build\GPU-src\viogpu-wddm\viogpu3d\objfre_win10_x86\i386\viogpu3d.sys'
+  } else {
+    $KmdPath = Join-Path $Repo 'Source\Build\GPU-src\viogpu-wddm\viogpu3d\objfre_win10_amd64\amd64\viogpu3d.sys'
+  }
+}
 if (-not $Umd64Path) { $Umd64Path = 'C:\Dev\build\mesa-win7-x64\src\virtio\neptune\triton\neptune_umd.dll' }
 if (-not $Umd86Path) { $Umd86Path = 'C:\Dev\build\mesa-win7-x86\src\virtio\neptune\triton\neptune_umd.dll' }
 
 New-Item -ItemType Directory -Force -Path $OutPkgDir | Out-Null
-$infSrc = Join-Path $SrcDir 'viogpu3d.inf'
+$infName = if ($Arch -eq 'x86') { 'viogpu3d_x86.inf' } else { 'viogpu3d.inf' }
+$infSrc = Join-Path $Repo ("Source\vendor\win7-drivers\" + $infName)
 if (-not (Test-Path $infSrc)) {
-  $infSrc = Join-Path $Repo 'Source\vendor\win7-drivers\viogpu3d.inf'
+  $infSrc = Join-Path $SrcDir $infName
 }
 Copy-Item -Force $infSrc (Join-Path $OutPkgDir 'viogpu3d.inf')
 Copy-Item -Force $KmdPath (Join-Path $OutPkgDir 'viogpu3d.sys')
@@ -45,10 +58,23 @@ if ($Umd86Path -and (Test-Path $Umd86Path)) {
     Copy-Item -Force $Umd86Path $dst86
   }
 }
-foreach ($f in @('neptune_umd.dll','neptune_umd_x86.dll','vgpusrv.exe','viogpuap.exe')) {
-  Copy-Item -Force (Join-Path $SrcDir $f) (Join-Path $OutPkgDir $f)
+if ($Arch -eq 'x86') {
+  if (-not $VgpusrvPath) { $VgpusrvPath = Join-Path $Repo 'Source\Build\GPU-src\viogpu-wddm\viogpusc\objfre_win10_x86\i386\vgpusrv.exe' }
+  if (-not $ViogpuapPath) { $ViogpuapPath = Join-Path $Repo 'Source\Build\GPU-src\viogpu-wddm\viogpuap\objfre_win10_x86\i386\viogpuap.exe' }
+  $umd86Src = if ($Umd86Path -and (Test-Path $Umd86Path)) { $Umd86Path } else { Join-Path $SrcDir 'neptune_umd_x86.dll' }
+  Copy-Item -Force $umd86Src (Join-Path $OutPkgDir 'neptune_umd.dll')
+  Copy-Item -Force $VgpusrvPath (Join-Path $OutPkgDir 'vgpusrv.exe')
+  Copy-Item -Force $ViogpuapPath (Join-Path $OutPkgDir 'viogpuap.exe')
+  $hashFiles = @('viogpu3d.sys','neptune_umd.dll','vgpusrv.exe','viogpuap.exe')
+  $infOs = '7_X86'
+} else {
+  foreach ($f in @('neptune_umd.dll','neptune_umd_x86.dll','vgpusrv.exe','viogpuap.exe')) {
+    Copy-Item -Force (Join-Path $SrcDir $f) (Join-Path $OutPkgDir $f)
+  }
+  $hashFiles = @('viogpu3d.sys','neptune_umd.dll','neptune_umd_x86.dll')
+  $infOs = '7_X64'
 }
-foreach ($f in @('viogpu3d.sys','neptune_umd.dll','neptune_umd_x86.dll')) {
+foreach ($f in $hashFiles) {
   $p = Join-Path $OutPkgDir $f
   $h = (Get-FileHash -Algorithm SHA256 $p).Hash.Substring(0,12)
   $fi = Get-Item $p
@@ -70,7 +96,7 @@ if (-not $kits) {
   throw "Windows Kits 10 bin directory with x86\Inf2Cat.exe and x64\signtool.exe not found under $kitsBinRoot"
 }
 
-& (Join-Path $kits 'x86\Inf2Cat.exe') /os:7_X64 ('/driver:' + $OutPkgDir) | Select-Object -Last 2
+& (Join-Path $kits 'x86\Inf2Cat.exe') ('/os:' + $infOs) ('/driver:' + $OutPkgDir) | Select-Object -Last 2
 if ($LASTEXITCODE -ne 0) { throw 'Inf2Cat failed' }
 
 $cat = Join-Path $OutPkgDir 'viogpu3d.cat'
