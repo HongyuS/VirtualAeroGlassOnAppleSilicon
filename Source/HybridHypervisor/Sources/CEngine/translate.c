@@ -94,6 +94,7 @@ typedef struct {
     u32 view;
     u32 entry_word; // arm_off
     u64 frame[2]; // ~0 when unused
+    u64 page1;    // virtual page for frame[1] (rip_page + 4096 or inlined callee page)
     u32 next_on_frame[2]; // block index + 1
     u32 next_on_page[2]; // block index + 1: the x86 pages it was read from, for a change to their mappings
     u32 next_in_view; // block index + 1: blocks of one view, not of a shared kernel domain
@@ -782,6 +783,12 @@ static void tr_x87_pcm_cb(void *vctx, u64 insn_rip) {
     (*c->n)++;
 }
 
+static void emit_control(const Insn *in, int idx, int live_after);
+static void tr_x87_call_cb(void *vctx, const Insn *in, int idx) {
+    (void)vctx;
+    emit_control(in, idx, 0);
+}
+
 void emit_stop(u64 rip, const char *why) {
     compile_inputs_reject(TR_CI_UNSUPPORTED);
     (void)rip;
@@ -1212,8 +1219,8 @@ static void link_block(u32 idx) {
     u32 *head = &page_head[page_slot(hb->rip)];
     hb->next_on_page[0] = *head;
     *head = idx + 1;
-    if (hb->frame[1] != ~0ULL) { // it runs on into the next page
-        head = &page_head[page_slot(hb->rip + 4096)];
+    if (hb->frame[1] != ~0ULL) { // it runs on into the second page (sequential or cross-page callee)
+        head = &page_head[page_slot(hb->page1)];
         hb->next_on_page[1] = *head;
         *head = idx + 1;
     }
@@ -1813,8 +1820,54 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         tr_cc = cc_cursor[1];
     }
 
+    u64 page1_va = (walk_paging_flags & TR_WALK_LEGACY32) ? (u32)(page + 4096) : (page + 4096);
+    bool no_reuse_block = false;
     if (!single && tr_compat && count > 0 && count < MAX_INSNS && res.frames[1] == ~0ULL)
         expand_forward_dag(list, &count, key, rip, page);
+
+    // Recognize MSVC _ftol2_sse fast path callees (same-page or cross-page) for 32-bit resident folding.
+    if (tr_compat && !single && tr_x87_resident && !(key & KEY_DOMAIN) && !cfg.all_flags_live && !tr_precise_flags) {
+        for (int k = 0; k < count; k++) {
+            Insn *in = &list[k];
+            if (in->op != OP_CALL || in->sub != 0)
+                continue;
+            u64 t = in->target, cal_page = t & ~0xfffULL;
+            if ((t & 0xfffULL) + 28 > 4096)
+                continue;
+            u64 cal_gpa = 0;
+            if (!fetch_walk(t, &cal_gpa))
+                continue;
+            u64 cal_frame = cal_gpa & ~0xfffULL;
+            if (!is_ram(cal_gpa))
+                continue;
+            if (cal_frame == res.frames[0] && cal_page != page)
+                continue;
+            if (cal_frame != res.frames[0]) {
+                if (cal_page == page || page_slot(cal_page) == page_slot(page))
+                    continue;
+                if (res.frames[1] != ~0ULL && (res.frames[1] != cal_frame || page1_va != cal_page))
+                    continue;
+            }
+            const u8 *b = ram_at(cal_gpa);
+            if (b[0] == 0x83 && b[1] == 0x3d && b[6] == 0x00 && b[7] == 0x74 &&
+                memcmp(b + 9, "\x55\x8b\xec\x83\xec\x08\x83\xe4\xf8\xdd\x1c\x24\xf2\x0f\x2c\x04\x24\xc9\xc3", 19) == 0) {
+                if (cal_frame != res.frames[0]) {
+                    if (frame_unprotected(t, &frame)) {
+                        compile_inputs_reject(TR_CI_UNPROTECTED);
+                        compile_inputs_finish();
+                        res.unprotected = frame + 1;
+                        return res;
+                    }
+                    res.frames[1] = cal_frame;
+                    page1_va = cal_page;
+                } else if (t < fetch_lo || t + 28 > fetch_hi) {
+                    no_reuse_block = true;
+                }
+                in->sub = CALL_SUB_FTOL2_SSE;
+                in->imm = (i64)(u64)((u32)b[2] | ((u32)b[3] << 8) | ((u32)b[4] << 16) | ((u32)b[5] << 24));
+            }
+        }
+    }
 
     Insn *last = &list[count - 1];
     bool fallthrough_end = !is_uncond_term_op(last->op);
@@ -1875,6 +1928,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     out_f = tgt_idx[i] >= 0 ? live_before[tgt_idx[i]] : ext_tgt_live[i];
                 } else if (is_uncond_term_op(in->op) || in->op == OP_CALLI) {
                     out_f = F_ARITH;
+                } else if (in->op == OP_CALL && in->sub == CALL_SUB_FTOL2_SSE) {
+                    out_f = fall_idx[i] >= 0 ? live_before[fall_idx[i]] : ext_fall_live[i];
                 } else if (in->op == OP_CALL) {
                     out_f = ext_tgt_live[i];
                 } else if (in->op == OP_JCC || in->op == OP_JRCXZ) {
@@ -1884,7 +1939,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 } else {
                     out_f = fall_idx[i] >= 0 ? live_before[fall_idx[i]] : ext_fall_live[i];
                 }
-                u8 lb = (u8)((out_f & ~in->writes) | insn_reads(in));
+                u8 lb = (in->op == OP_CALL && in->sub == CALL_SUB_FTOL2_SSE)
+                            ? 0
+                            : (u8)((out_f & ~in->writes) | insn_reads(in));
                 if (out_f != live_after[i] || lb != live_before[i]) {
                     live_after[i] = out_f;
                     live_before[i] = lb;
@@ -1952,7 +2009,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         int span_end = i + 1;
         while (span_end < count && !is_target[span_end] && list[span_end].rip == list[span_end - 1].next)
             span_end++;
-        if (tr_x87_resident && !single && in->op == OP_X87 && !cfg.all_flags_live && !tr_precise_flags) {
+        if (tr_x87_resident && !single &&
+            (in->op == OP_X87 || (in->op == OP_CALL && in->sub == CALL_SUB_FTOL2_SSE && live_after[i] == 0)) &&
+            !cfg.all_flags_live && !tr_precise_flags) {
             TrX87PcMapCtx pcm_ctx = {
                 .dst = pc_map,
                 .n = &pc_map_used[cur_part],
@@ -1962,7 +2021,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 .overflow = false,
             };
             int n = emit_x87_try_fold(list, i, span_end, is_target, live_after,
-                                      &tr_zext8_mask, &tr_zext16_mask, tr_x87_pcm_cb, &pcm_ctx);
+                                      &tr_zext8_mask, &tr_zext16_mask, tr_x87_pcm_cb, &pcm_ctx,
+                                      tr_x87_call_cb, NULL);
             if (n > 0) {
                 tr_track_forget();
                 tr_ad_page = ~0ULL;
@@ -1972,6 +2032,26 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     stats.insns++;
                 }
                 i += n - 1;
+                goto check_non_adj;
+            }
+        }
+        if (tr_x87_resident && !single && in->op == OP_X87 && !in->rm_reg &&
+            in->sub == 5 && ((in->opc >> 3) & 7) == 3 && i + 1 < span_end) {
+            const Insn *next = &list[i + 1];
+            if (next->op == OP_SSE && next->sub == 0 && next->pfx == 0xF2 && next->opc == 0x2C &&
+                !next->rm_reg && next->sz == 4 &&
+                next->seg == in->seg && next->addr16 == in->addr16 && next->addr32 == in->addr32 &&
+                next->riprel == in->riprel && next->no_base == in->no_base && next->no_index == in->no_index &&
+                (in->no_base || next->base == in->base) &&
+                (in->no_index || (next->index == in->index && next->scale == in->scale)) &&
+                next->disp == in->disp) {
+                emit_x87_fstp_cvttsd2si(in, next->reg);
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[next->op & 127]++;
+                stats.insns++;
+                tr_track_forget();
+                tr_ad_page = ~0ULL;
+                i++;
                 goto check_non_adj;
             }
         }
@@ -2489,12 +2569,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     last_tr_block = hb;
     hb->frame[0] = res.frames[0];
     hb->frame[1] = res.frames[1];
+    hb->page1 = page1_va;
     hb->cpl = (u8)cpl;
     hb->compat = tr_compat;
     hb->avx = tr_has_avx;
     hb->first_word = *start;
     hb->on_frame = hb->on_page = hb->on_view = true;
-    if (!single)
+    if (!single && !no_reuse_block)
         remember_reads(hb, rip);
     link_block(idx);
     BlockEntry *be = &block_table[cur_part ? BLOCK_TABLE_PART2 + (idx - BLOCK_BASE(1)) : idx];
@@ -2519,6 +2600,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     stats.exit_words += (u64)(tr_cc - tail);
     res.arm = tr_cc_va(start);
     res.key = key;
+    res.page1 = (res.frames[1] != ~0ULL) ? page1_va : 0;
     if (tr_timing)
         stats.translate_ns += mach_absolute_time() - t0;
     return res;
@@ -3247,6 +3329,7 @@ TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx
             r.arm = tr_cc_va(cc_base + hblocks[hit - 1].entry_word);
             r.frames[0] = hblocks[hit - 1].frame[0];
             r.frames[1] = hblocks[hit - 1].frame[1];
+            r.page1 = hblocks[hit - 1].frame[1] != ~0ULL ? hblocks[hit - 1].page1 : 0;
             r.key = hit_key;
             if (hit_key & KEY_DOMAIN)
                 shared_hash_insert((u32)hit_key, rip, r.arm);
@@ -3693,7 +3776,7 @@ int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, boo
             continue;
         }
         u64 first = hb->rip & ~0xfffULL;
-        bool here = first == page || (hb->frame[1] != ~0ULL && first + 4096 == page);
+        bool here = first == page || (hb->frame[1] != ~0ULL && hb->page1 == page);
         if (here && (IS_KEY_PFN_USER(hb->view) || ((hb->view & KEY_DOMAIN) && !keeper))) { // only this view's sight of it changed: the block stands for the others
             hash_remove(view, hb->rip);
         } else if (here && ((int)hb->view == view || (hb->view & KEY_DOMAIN))) {

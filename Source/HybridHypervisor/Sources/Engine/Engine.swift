@@ -897,6 +897,7 @@ public final class Engine {
             let result = tr_translate(view, c.pointee.req_a.5, Int32(c.pointee.cpl), c.pointee.compat != 0, hasAVX, rip, c.pointee.req_a.4 & 1 != 0)
             if let tally, c.pointee.cpl == 3, (c.pointee.efer & (1 << 10)) != 0, tr_stats().blocks != coldBefore { tally.coldUserBlock(rip: rip, cr3: c.pointee.req_a.5) }
             if result.fetch_fault_va != 0 {
+                c.pointee.req_r.0 = 0
                 c.pointee.req_r.1 = result.fetch_fault_va + 1
                 return nil
             }
@@ -908,7 +909,7 @@ public final class Engine {
                 return nil
             }
             c.pointee.req_r.0 = result.arm
-            c.pointee.req_r.1 = 0
+            c.pointee.req_r.1 = result.frames.1 == ~0 ? 0 : result.page1
             c.pointee.req_r.2 = result.frames.0 == ~0 ? 0 : result.frames.0 | 1
             c.pointee.req_r.3 = result.frames.1 == ~0 ? 0 : result.frames.1 | 1
             if result.flushed {

@@ -43,6 +43,7 @@ typedef struct {
     uint64_t arm; // guest VA of the translation
     uint64_t fetch_fault_va; // nonzero: the instruction runs onto this unmapped or non-executable page
     uint64_t frames[2]; // GPA frames the block was read from (second is ~0 when unused)
+    uint64_t page1; // guest VA page of frames[1]; 0 when unused
     bool flushed; // the code cache was reset to make room: every pointer into it is stale
     int key; // the translation domain of the target: tr_link needs it
     uint64_t unprotected; // nonzero: nothing translated, as this frame must be write-protected first (gpa + 1)

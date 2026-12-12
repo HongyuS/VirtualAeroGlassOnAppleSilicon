@@ -3438,7 +3438,7 @@ again:;
         no_busy = true; // nothing to take after all: wait for the translator this time
         goto again;
     }
-    u64 fault = c->req_r[1];
+    u64 fault = c->req_r[0] ? 0 : c->req_r[1];
     if (fault) {
         if (!c->model_kernel)
             shim_fault(14, 0x10, rip, fault - 1);
@@ -3519,6 +3519,9 @@ again:;
         need_shared_row = false;
     }
     track_root(v, rip, &w);
+    u64 page1_va = (c->req_r[0] && c->req_r[3])
+                       ? c->req_r[1]
+                       : (is_legacy32() ? (u32)((rip & ~0xfffULL) + 4096) : ((rip & ~0xfffULL) + 4096));
     if (shared >= 0) { // this view just needs its own path down to the shared directory/PT slot, so a change above it reaches zap_entry
         u64 sdir = shared_seen[shared].directory;
         bool is_l2_user = !(sdir & (SHARED_COMPAT_TAG | SHARED_USER_PT_TAG));
@@ -3527,7 +3530,7 @@ again:;
         v->sees_shared = 1;
         shared_mark(shared, rip, v);
         if (c->req_r[3])
-            shared_mark(shared, (rip & ~0xfffULL) + 4096, v);
+            shared_mark(shared, page1_va, v);
         if (is_l2_user) {
             view_shared_slot_set(v, (u32)((rip - SHARED_USER_BASE) >> 30),
                 0x40000000u | (u32)((sdir >> 12) & 0x3FFFFFFFu));
@@ -3546,7 +3549,7 @@ again:;
         View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
         mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
         if (c->req_r[3]) {
-            u64 next = (rip & ~0xfffULL) + 4096;
+            u64 next = page1_va;
             Walk w2 = x86_walk(c->cr3, next, 0, false);
             if (w2.ok)
                 mark_x_slot(shadow_slot(keeper, next, &w2, 0, 0));
@@ -3561,12 +3564,12 @@ again:;
                 mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
         }
         if (c->req_r[3]) { // a straddling instruction: a change to the next page's mapping must invalidate this block as well
-            u64 next = (rip & ~0xfffULL) + 4096;
-            if (is_legacy32())
-                next = (u32)next;
+            u64 next = page1_va;
             Walk w2 = x86_walk(c->cr3, next, 0, false);
-            if (w2.ok)
+            if (w2.ok) {
+                track_root(v, next, &w2);
                 mark_x_slot(shadow_slot(v, next, &w2, 0, 0));
+            }
         }
     }
     if (smp) {
@@ -3575,9 +3578,7 @@ again:;
         Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
         bool moved = !now.ok || (now.gpa & ~0xfffULL) != (c->req_r[2] & ~1ULL);
         if (c->req_r[3]) { // a block that runs onto the next page
-            u64 next_va = (rip & ~0xfffULL) + 4096;
-            if (is_legacy32())
-                next_va = (u32)next_va;
+            u64 next_va = page1_va;
             Walk next = x86_walk(c->cr3, next_va, 16 | (c->cpl == 3 ? 4 : 0), false);
             moved = moved || !next.ok || (next.gpa & ~0xfffULL) != (c->req_r[3] & ~1ULL);
         }

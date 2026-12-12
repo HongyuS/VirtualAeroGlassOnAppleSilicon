@@ -371,18 +371,12 @@ static void shuffle16(int rd, int s, int imm, bool high) {
 
 // pmovmskb, movmskps and movmskpd: gather sign bits through a multiply, no NZCV.
 static void emit_pmovmskb(int rd, int s) {
-    u32 enc;
-    logimm(0x8080808080808080ULL, 1, &enc);
-    movimm(S2, 0x0002040810204081ULL);
-    umov_d(S0, s, 0);
-    umov_d(S1, s, 1);
-    E(0x92000000u | enc | S0 << 5 | S0);
-    E(0x92000000u | enc | S1 << 5 | S1);
-    mul(1, S0, S0, S2);
-    mul(1, S1, S1, S2);
-    lsr_imm(1, S0, S0, 56);
-    lsr_imm(1, S1, S1, 56);
-    logic_sh(1, 1, 0, rd, S0, S1, 0, 8);
+    RR(0x6F090400u, V_S0, s);                  // ushr v24.16b, vs.16b, #7
+    RR(0x6F191400u, V_S0, V_S0);               // usra v24.8h, v24.8h, #7
+    RR(0x6F321400u, V_S0, V_S0);               // usra v24.4s, v24.4s, #14
+    RR(0x6F641400u, V_S0, V_S0);               // usra v24.2d, v24.2d, #28
+    ins_elem(V_S0, 1, V_S0, 8, 1);             // ins v24.b[1], v24.b[8]
+    E(0x0E023C00u | (u32)V_S0 << 5 | (u32)rd); // umov w_rd, v24.h[0]
 }
 
 // SSSE3: opcode from the 0F 38 or 0F 3A map, 66 prefix checked by the decoder.
