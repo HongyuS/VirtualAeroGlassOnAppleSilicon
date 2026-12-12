@@ -324,7 +324,7 @@ bool tr_try_emit_mov_alu_fusion(const Insn *mov_in, const Insn *op_in, int op_li
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
 void tr_alignment_forget(void); // emit_sse.c: the 16-byte alignments a block has checked
 bool tr_alignment_keeps(const Insn *in);
-int emit_aes_chain(const Insn *list, int start_idx, int count);
+int emit_aes_chain(const Insn *list, int start_idx, int count, u32 **done_branch);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 #define CALL_SUB_FTOL2_SSE 1
 void emit_x87(const Insn *in); // OP_X87

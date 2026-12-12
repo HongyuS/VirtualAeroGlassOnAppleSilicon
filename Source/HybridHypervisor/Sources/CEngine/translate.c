@@ -2072,18 +2072,24 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 goto check_non_adj;
             }
         }
-        if (!single && in->op == OP_SSE && span_end > i + 1) {
-            int n = emit_aes_chain(list, i, span_end);
+        if (!run_done && !single && in->op == OP_SSE && span_end > i + 1) {
+            u32 *aes_done = NULL;
+            int n = emit_aes_chain(list, i, span_end, &aes_done);
             if (n > 0) {
-                tr_alignment_forget();
-                for (int k = i + 1; k < i + n; k++) {
-                    insn_arm[k] = NULL;
-                    stats.op_insns[list[k].op & 127]++;
-                    stats.insns++;
+                if (aes_done) {
+                    run_done = aes_done;
+                    run_end = i + n;
+                } else {
+                    tr_alignment_forget();
+                    for (int k = i + 1; k < i + n; k++) {
+                        insn_arm[k] = NULL;
+                        stats.op_insns[list[k].op & 127]++;
+                        stats.insns++;
+                    }
+                    tr_track_forget();
+                    i += n - 1;
+                    goto check_non_adj;
                 }
-                tr_track_forget();
-                i += n - 1;
-                goto check_non_adj;
             }
         }
         if (!single && !run_done && in->op == OP_MOV && i + 1 < count && !is_target[i + 1] && in->next == list[i + 1].rip) {
@@ -2427,6 +2433,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         if (run_done && i + 1 == run_end) {
             *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
             run_done = NULL;
+            tr_alignment_forget();
+            tr_track_forget();
+            tr_ad_page = ~0ULL;
         }
         const Insn *end_in = &list[i];
         if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip) {
