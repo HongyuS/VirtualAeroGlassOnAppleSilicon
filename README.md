@@ -1,6 +1,9 @@
 # Virtual Aero Glass on Apple silicon
 
 Run **Windows 7 SP1** (**x64** and **x86**, plus experimental **Windows Vista**) on Apple silicon with genuine **WDDM 1.1 Aero Glass** and **D3D9Ex / D3D10.1 / D3D11** hardware acceleration via DXMT & Metal.
+<p align="center">
+  <a href="https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases/latest/download/VirtualAeroGlass.zip"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Aero Glass"></a>
+</p>
 
 Virtual Aero Glass pairs [Hybrid Hypervisor](Source/HybridHypervisor) (64-bit long mode and native 32-bit legacy protected mode dynamic binary translation on Hypervisor.framework with AVX/AVX2/FMA3/BMI, resident 32-bit x87, and Hyper-V enlightenments) with a custom `viogpu3d` WDDM 1.1 kernel/user-mode driver stack (`neptune_umd`) backed by `virglrenderer`, DXMT, and Metal. Windows 7 achieves native **Aero Glass** desktop compositing, ProMotion high-refresh-rate output (`Auto / 60 / 75 / 90 / 120 / 144 Hz`), and a **7.9** graphics score in Windows Experience Index (`winsat formal`).
 
@@ -16,16 +19,11 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 
 ## Quick Start (Windows 7 x64 / x86 Aero Glass)
 
-1. **Download or build** `VirtualAeroGlass.zip` (and optionally `VirtualAeroGlassTools.iso`) from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases), or see [docs/BUILDING.md](docs/BUILDING.md) to compile from source.
-   - *Note*: If the release was built with ad-hoc signing (no Apple Developer ID), clear macOS quarantine once after extracting:
-     ```bash
-     xattr -cr "/Applications/Virtual Aero Glass.app"
-     ```
+1. **Download** `VirtualAeroGlass.zip` from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases) (or see [docs/BUILDING.md](docs/BUILDING.md) to build from source).
 2. **Create a Windows 7 SP1 x64 or x86 VM** in Virtual Aero Glass and install Windows 7.
 3. **Install Guest Tools & WDDM 1.1 Drivers**:
-   - Mount the dual-architecture `VirtualAeroGlassTools.iso` inside the VM (bundled in `Virtual Aero Glass.app/Contents/Resources/Runtime/VirtualAeroGlassTools.iso`, or attached as a separate Release asset).
-   - Open the mounted CD drive in Windows 7 and run **`InstallTools.bat` as Administrator** (or run `InstallTools.bat /quiet /norestart` from an elevated Command Prompt).
-   - `InstallTools.bat` automatically detects 64-bit vs. 32-bit Windows, installs the driver test-signing certificate, enables `bcdedit /set testsigning on`, installs the matching 64-bit or 32-bit `viogpu3d` WDDM 1.1 driver (`viogpu3d.sys` + `neptune_umd.dll` / `neptune_umd_x86.dll`), configures WebClient shared folders, and installs `vag-agent.exe`.
+   - Choose **Actions → Install Guest Tools…** from the menu bar to mount the built-in dual-architecture Guest Tools ISO.
+   - Open the mounted CD drive in Windows 7 and run **`InstallTools.bat` as Administrator** (it auto-detects x64 vs. x86, enables `testsigning`, installs the `viogpu3d` WDDM 1.1 driver and `vag-agent.exe`, and configures shared folders).
 4. **Reboot Windows 7** and run `winsat formal` (or click *Rate this computer* in System Properties) if Aero Glass is not yet active; Aero Glass compositing activates natively with zero registry hacks.
 
 ## Documentation
