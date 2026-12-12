@@ -6006,18 +6006,20 @@ static void handle_data_abort(bool lower) {
             if (!wide) next = (u32)next;
             mmu_observe_store(wide ? 3 : 2, old, next);
             if (next != old) {
-                bool demand_fill = c->hybrid && wide && !(old & X_P) &&
+                bool demand_fill = !is_legacy32() && c->hybrid && wide && !(old & X_P) &&
                     (next & X_P) && !(next & 0x000FFF0000000000ULL) && (next & X_ADDR) >= 0x1000ULL && (next & X_ADDR) < c->ram_size;
                 if (!demand_fill) {
                     bool exec_same = false;
-                    if (wide) {
-                        exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX);
-                    } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P)) {
-                        u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
-                        exec_same = (full & X_P) && !(full & X_NX);
+                    if (!is_legacy32()) {
+                        if (wide) {
+                            exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX);
+                        } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P)) {
+                            u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
+                            exec_same = (full & X_P) && !(full & X_NX);
+                        }
                     }
                     me->pt_old = old;
-                    me->pt_old_valid = wide;
+                    me->pt_old_valid = wide && !is_legacy32();
                     pt_slot_changed_impl(w.gpa & ~7ULL, false, exec_same);
                 }
             }
@@ -8938,8 +8940,11 @@ static bool try_hv_vmcall(u64 rip) {
         }
     }
 
-    u64 in_ctrl = c->x[1]; // RCX
-    u64 in_param = c->x[2]; // RDX
+    bool leg32 = is_legacy32();
+    // Hyper-V TLFS 3.3: 64-bit uses RCX (ctrl), RDX (input GPA), RAX (result);
+    // 32-bit uses EDX:EAX (ctrl), EBX:ECX (input GPA), EDX:EAX (result).
+    u64 in_ctrl = leg32 ? (((u64)(u32)c->x[2] << 32) | (u32)c->x[0]) : c->x[1];
+    u64 in_param = leg32 ? (((u64)(u32)c->x[3] << 32) | (u32)c->x[1]) : c->x[2];
     u32 code = (u32)(in_ctrl & 0xFFFFu);
     bool fast = ((in_ctrl >> 16) & 1u) != 0;
     u32 var_head = (u32)((in_ctrl >> 17) & 0x3FFu);
@@ -9040,7 +9045,12 @@ static bool try_hv_vmcall(u64 rip) {
                 break;
         }
     }
-    c->x[0] = result;
+    if (leg32) {
+        c->x[0] = (u32)result;
+        c->x[2] = (u32)(result >> 32);
+    } else {
+        c->x[0] = result;
+    }
     c->elr = translate_here(rip + 3, 0, 0, false);
     return true;
 }
