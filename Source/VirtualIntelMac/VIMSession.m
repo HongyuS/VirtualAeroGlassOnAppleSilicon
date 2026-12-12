@@ -40,6 +40,7 @@
 #import "VIMClipboardBridge.h"
 #import "VIMSharedFolderServer.h"
 #import "VIMWindowsGuestAgent.h"
+#import "VIMUpdateChecker.h"
 #import "VIMWindowGeometry.h"
 #import "../compat/VIMForceTermination.h"
 #import "../compat/VIMTigerSoftwareUpdatePolicy.h"
@@ -350,6 +351,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property VIMWindowsGuestAgent *windowsAgent;
 @property BOOL windowsSharesSyncPending;
 @property BOOL windowsSharesSyncInFlight;
+@property BOOL windowsToolsUpdateChecked;
 @property BOOL windowsDiagnosticClipboardBypass;
 @property VIMNetworkClient *networkClient;
 @property BOOL networkStarting;
@@ -2582,6 +2584,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSArray *folders=[self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[];
         state[@"SharedFolderCount"]=@(folders.count);
         state[@"ClipboardEnabled"]=@(self.clipboardSharingEnabled);
+        NSDictionary *toolsState=[self guestToolsUpdateState];
+        state[@"BundledGuestTools"]=toolsState[@"Bundled"]?:@{};
+        state[@"GuestToolsUpdateAvailable"]=toolsState[@"Available"]?:@NO;
         finish(state);return;
     }
     if([command[@"Action"] isEqual:@"sync-shared-folders"]) {
@@ -4288,17 +4293,75 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [NSNotificationCenter.defaultCenter postNotificationName:@"VIMNetworkChanged" object:s.machine];
         if(s.windowsAgent.isConnected&&!s.windowsSharesSyncInFlight) {
             NSArray *folders=[s.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?s.machine.editableConfiguration[@"SharedFolders"]:@[];
-            BOOL shouldMount=folders.count>0&&s.sharedFolderServer.port>0&&s.networkLinkConnected&&[VIMNetworkMode(self.machine.configuration) isEqual:@"shared"];
+            BOOL shouldMount=folders.count>0&&s.sharedFolderServer.port>0&&s.networkLinkConnected&&[VIMNetworkMode(s.machine.configuration) isEqual:@"shared"];
             BOOL isMounted=s.windowsAgent.mountedDrive.length>0;
             if(s.windowsSharesSyncPending||(shouldMount!=isMounted)) {
                 [s syncWindowsSharedFoldersWithCompletion:nil];
             }
+        }
+        if(s.windowsAgent.isConnected&&!s.windowsToolsUpdateChecked&&(s.windowsAgent.agentVersion.length||s.windowsAgent.driverVersion.length)) {
+            [s checkWindowsGuestToolsVersion];
         }
     };
     NSError *err=nil;
     if(![agent startWithSocketPath:[self.runtimeDirectory stringByAppendingPathComponent:@"win-agent"] error:&err]) {
         [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Windows Guest Agent socket connect deferred: %@\n",err.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
+}
+- (nullable NSDictionary<NSString *, id> *)bundledGuestToolsVersionInfo {
+    NSMutableArray<NSString *> *candidates=[NSMutableArray new];
+    NSString *bundled=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GuestToolsVersion.json"];
+    if(bundled.length)[candidates addObject:bundled];
+    NSString *root=VIMDevelopmentSourceRoot();
+    if(root.length)[candidates addObject:[root stringByAppendingPathComponent:@"Build/Win7-Drivers/VirtualAeroGlassTools.version.json"]];
+    for(NSString *path in candidates) {
+        NSData *data=[NSData dataWithContentsOfFile:path];
+        if(!data.length)continue;
+        id obj=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if([obj isKindOfClass:NSDictionary.class])return obj;
+    }
+    return nil;
+}
+- (NSDictionary<NSString *, id> *)guestToolsUpdateState {
+    NSDictionary *bundled=[self bundledGuestToolsVersionInfo];
+    if(!bundled)return @{@"Bundled":@{},@"Available":@NO,@"Signature":@""};
+    NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
+    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *guestAgent=self.windowsAgent.agentVersion?:@"";
+    NSString *guestDriver=self.windowsAgent.driverVersion?:@"";
+    BOOL agentOutdated=bundledAgent.length&&guestAgent.length&&
+        ([VIMUpdateChecker compareVersion:bundledAgent toVersion:guestAgent]==NSOrderedDescending);
+    BOOL driverOutdated=bundledDriver.length&&guestDriver.length&&
+        ([VIMUpdateChecker compareVersion:bundledDriver toVersion:guestDriver]==NSOrderedDescending);
+    NSString *sig=[NSString stringWithFormat:@"%@|%@",bundledDriver,bundledAgent];
+    return @{@"Bundled":bundled,@"Available":@(agentOutdated||driverOutdated),@"Signature":sig};
+}
+- (void)checkWindowsGuestToolsVersion {
+    if(self.windowsToolsUpdateChecked)return;
+    self.windowsToolsUpdateChecked=YES;
+    NSDictionary *state=[self guestToolsUpdateState];
+    if(![state[@"Available"] boolValue])return;
+    NSString *sig=state[@"Signature"]?:@"";
+    if(self.diagnosticDirectory.length||!sig.length)return;
+    if([[NSUserDefaults.standardUserDefaults stringForKey:@"VIMDismissedGuestToolsVersion"] isEqualToString:sig])return;
+    NSDictionary *bundled=state[@"Bundled"];
+    NSString *bundledDriver=bundled[@"driver_version"]?:@"";
+    NSString *bundledAgent=bundled[@"agent_version"]?:@"";
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=VIMLocalized(@"session.guest-tools-update-available", @"Guest Tools Update Available");
+    alert.informativeText=[NSString stringWithFormat:
+        VIMLocalized(@"session.guest-tools-update-available-info", @"A newer version of Virtual Aero Glass Guest Tools (driver %@, agent %@) is bundled with this app. Open Actions → Install Guest Tools… to update Windows."),
+        bundledDriver.length?bundledDriver:@"-",bundledAgent.length?bundledAgent:@"-"];
+    [alert addButtonWithTitle:VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…")];
+    [alert addButtonWithTitle:VIMLocalized(@"updatechecker.remind-me-later", @"Remind Me Later")];
+    [alert addButtonWithTitle:VIMLocalized(@"updatechecker.skip-this-version", @"Skip This Version")];
+    VIMPresentAlert(alert,self.window,^(NSModalResponse response){
+        if(response==NSAlertFirstButtonReturn) {
+            [self installGuestTools:nil];
+        } else if(response==NSAlertThirdButtonReturn) {
+            [NSUserDefaults.standardUserDefaults setObject:sig forKey:@"VIMDismissedGuestToolsVersion"];
+        }
+    });
 }
 - (void)syncWindowsSharedFoldersWithCompletion:(void (^_Nullable)(BOOL ok,NSString *_Nullable err))completion {
     if(!self.machine.windowsGuest||!self.task.running){if(completion)completion(NO,@"VM not running");return;}
@@ -5044,7 +5107,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.smbService stop];self.smbService=nil;
     [self.sharedFolderServer stop];self.sharedFolderServer=nil;
     [self.windowsAgent stop];self.windowsAgent=nil;
-    self.windowsSharesSyncPending=NO;self.windowsSharesSyncInFlight=NO;
+    self.windowsSharesSyncPending=NO;self.windowsSharesSyncInFlight=NO;self.windowsToolsUpdateChecked=NO;
     [self.clipboard stop];self.clipboard=nil;self.clipboardPending=NO;self.clipboardConfiguredBoot=nil;
     [self.powerBridge stop];self.powerBridge=nil;self.powerConfiguredBoot=nil;self.powerRetryAfter=nil;
     self.sleepActivity=nil;

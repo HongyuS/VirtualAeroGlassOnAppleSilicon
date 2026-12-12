@@ -9,6 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy, nullable) NSString *guestOS;
 @property(nonatomic, readonly, copy, nullable) NSString *guestUser;
 @property(nonatomic, readonly, copy, nullable) NSString *guestHostname;
+@property(nonatomic, readonly, copy, nullable) NSString *agentVersion;
+@property(nonatomic, readonly, copy, nullable) NSString *driverVersion;
 @property(nonatomic, copy, nullable) BOOL (^exchangeAllowed)(void);
 @property(nonatomic, copy, nullable) void (^statusDidChange)(void);
 

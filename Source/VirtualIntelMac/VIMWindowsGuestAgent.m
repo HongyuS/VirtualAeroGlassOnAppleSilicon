@@ -15,6 +15,8 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 @property(nonatomic, readwrite, copy, nullable) NSString *guestOS;
 @property(nonatomic, readwrite, copy, nullable) NSString *guestUser;
 @property(nonatomic, readwrite, copy, nullable) NSString *guestHostname;
+@property(nonatomic, readwrite, copy, nullable) NSString *agentVersion;
+@property(nonatomic, readwrite, copy, nullable) NSString *driverVersion;
 
 @property(copy) NSString *socketPath;
 @property NSInputStream *input;
@@ -53,6 +55,8 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         @"GuestOS": self.guestOS ?: @"",
         @"GuestUser": self.guestUser ?: @"",
         @"GuestHostname": self.guestHostname ?: @"",
+        @"AgentVersion": self.agentVersion ?: @"",
+        @"DriverVersion": self.driverVersion ?: @"",
         @"ClipboardSent": @(self.clipSentCount),
         @"ClipboardReceived": @(self.clipRecvCount),
     };
@@ -312,6 +316,11 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         self.guestOS = [msg[@"os"] isKindOfClass:NSString.class] ? msg[@"os"] : nil;
         self.guestUser = [msg[@"user"] isKindOfClass:NSString.class] ? msg[@"user"] : nil;
         self.guestHostname = [msg[@"hostname"] isKindOfClass:NSString.class] ? msg[@"hostname"] : nil;
+        NSString *agentVer = [msg[@"agentVersion"] isKindOfClass:NSString.class] ? msg[@"agentVersion"] :
+            ([msg[@"version"] isKindOfClass:NSString.class] ? msg[@"version"] : nil);
+        self.agentVersion = agentVer.length ? agentVer : nil;
+        NSString *drvVer = [msg[@"driverVersion"] isKindOfClass:NSString.class] ? msg[@"driverVersion"] : nil;
+        self.driverVersion = drvVer.length ? drvVer : nil;
         if (self.statusDidChange) self.statusDidChange();
         return;
     }

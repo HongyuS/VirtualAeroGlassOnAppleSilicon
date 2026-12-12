@@ -5,6 +5,7 @@ from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -37,9 +38,32 @@ def main() -> int:
     parser.add_argument('--win7-drivers', type=Path, help='Pre-signed Win7 driver pkgNNNNN directory')
     parser.add_argument('--win7-agent', type=Path, help='Pre-built vag-agent.exe path')
     parser.add_argument('--guest-tools-iso', type=Path, help='Pre-built VirtualAeroGlassTools.iso path')
+    parser.add_argument('--tools-version-json', type=Path, help='Pre-built GuestToolsVersion.json metadata path')
     parser.add_argument('--without-guest-tools', action='store_true')
+    parser.add_argument('--marketing-version', default=os.environ.get('VAG_MARKETING_VERSION', ''),
+                        help='Release SemVer (e.g. 2.4.0 or v2.4.0-beta.1) injected into app Info.plist')
+    parser.add_argument('--build-number', default=os.environ.get('VAG_BUILD_NUMBER', ''),
+                        help='Numeric CFBundleVersion injected into app Info.plist')
+    parser.add_argument('--release-tag', default=os.environ.get('VAG_RELEASE_TAG', ''),
+                        help='Git release tag recorded in release-manifest.json')
+    parser.add_argument('--update-signing-key', type=Path,
+                        default=(Path(os.environ['VAG_UPDATE_SIGNING_KEY']) if os.environ.get('VAG_UPDATE_SIGNING_KEY') else None),
+                        help='Optional ECDSA P-256 PEM private key to sign VirtualAeroGlass.zip in release-manifest.json')
+    parser.add_argument('--update-public-key-spki', default=os.environ.get('VAG_UPDATE_PUBLIC_KEY_SPKI', ''),
+                        help='Optional base64 DER SPKI ECDSA P-256 public key to embed in Info.plist')
     parser.add_argument('--signing-identity', default=os.environ.get('VIM_CODESIGN_IDENTITY', '-'))
     args = parser.parse_args()
+
+    release_version = args.marketing_version.strip()
+    if release_version.startswith('v') and len(release_version) > 1 and release_version[1].isdigit():
+        release_version = release_version[1:]
+    if release_version and not re.fullmatch(r'[0-9]{1,9}(\.[0-9]{1,9}){0,3}(-[0-9A-Za-z.-]+)?', release_version):
+        parser.error(f'Invalid --marketing-version: {args.marketing_version}')
+    marketing_core = release_version.split('-', 1)[0] if release_version else ''
+
+    build_number = args.build_number.strip()
+    if build_number and not re.fullmatch(r'[0-9]{1,9}', build_number):
+        parser.error(f'Invalid --build-number: {args.build_number}')
 
     package_release = args.package_release or args.fresh_release
     if package_release:
@@ -60,6 +84,8 @@ def main() -> int:
         'CODE_SIGNING_ALLOWED=NO',
         'ARCHS=arm64',
         'ONLY_ACTIVE_ARCH=YES',
+        *([f'MARKETING_VERSION={marketing_core}'] if marketing_core else []),
+        *([f'CURRENT_PROJECT_VERSION={build_number}'] if build_number else []),
         'build',
     ]
     print(f'Building Virtual Aero Glass ({args.configuration})…', flush=True)
@@ -72,6 +98,18 @@ def main() -> int:
     built_app = derived / 'Build/Products' / args.configuration / 'Virtual Aero Glass.app'
     if not built_app.is_dir():
         sys.exit(f'Expected built app missing at {built_app}')
+
+    info_plist = built_app / 'Contents/Info.plist'
+    if release_version:
+        subprocess.run(['/usr/libexec/PlistBuddy', '-c', 'Delete :VIMReleaseVersion', str(info_plist)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['/usr/libexec/PlistBuddy', '-c', f'Add :VIMReleaseVersion string {release_version}', str(info_plist)],
+                       check=True)
+    if args.update_public_key_spki.strip():
+        subprocess.run(['/usr/libexec/PlistBuddy', '-c', 'Delete :VIMUpdatePublicKeySPKI', str(info_plist)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['/usr/libexec/PlistBuddy', '-c', f'Add :VIMUpdatePublicKeySPKI string {args.update_public_key_spki.strip()}', str(info_plist)],
+                       check=True)
 
     if args.ui_only:
         target = args.output.resolve() if args.output else built_app
@@ -112,6 +150,8 @@ def main() -> int:
         pkg_cmd += ['--win7-agent', str(args.win7_agent)]
     if args.guest_tools_iso:
         pkg_cmd += ['--guest-tools-iso', str(args.guest_tools_iso)]
+    if args.tools_version_json:
+        pkg_cmd += ['--tools-version-json', str(args.tools_version_json)]
     if args.without_guest_tools:
         pkg_cmd.append('--without-guest-tools')
     subprocess.run(pkg_cmd, check=True)
@@ -125,7 +165,28 @@ def main() -> int:
             subprocess.run(['/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', str(stage), str(zip_path)], check=True)
         subprocess.run(['/usr/bin/unzip', '-tq', str(zip_path)], check=True)
         sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-        (release_dir / 'SHA256SUMS').write_text(f'{sha}  {zip_path.name}\n', encoding='utf-8')
+        sums_lines = [f'{sha}  {zip_path.name}']
+
+        manifest_path = release_dir / 'release-manifest.json'
+        manifest_cmd = [
+            sys.executable, str(source / 'scripts/write-release-manifest.py'),
+            '--app', str(out_app),
+            '--zip', str(zip_path),
+            '--output', str(manifest_path),
+        ]
+        if args.release_tag.strip():
+            manifest_cmd += ['--tag', args.release_tag.strip()]
+        if args.guest_tools_iso and args.guest_tools_iso.is_file():
+            manifest_cmd += ['--tools-iso', str(args.guest_tools_iso)]
+        if args.tools_version_json and args.tools_version_json.is_file():
+            manifest_cmd += ['--tools-version-json', str(args.tools_version_json)]
+        if args.update_signing_key:
+            manifest_cmd += ['--ecdsa-key', str(args.update_signing_key)]
+        subprocess.run(manifest_cmd, check=True)
+        manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        sums_lines.append(f'{manifest_sha}  {manifest_path.name}')
+
+        (release_dir / 'SHA256SUMS').write_text('\n'.join(sums_lines) + '\n', encoding='utf-8')
         print(f'Release package ready: {zip_path}\nSHA256: {sha}')
     else:
         print(f'Packaged app ready: {out_app}')

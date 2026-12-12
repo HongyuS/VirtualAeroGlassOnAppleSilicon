@@ -67,6 +67,7 @@
 @property NSTimeInterval activatedAt;
 @property (strong) NSTimer *quitTimer;
 @property (strong) NSButton *updatesCheckbox;
+@property (strong) NSButton *prereleaseUpdatesCheckbox;
 @property (strong) NSTextField *updateResult;
 @property BOOL quitConfirmationPending;
 @property BOOL quitApproved;
@@ -132,6 +133,12 @@
         dispatch_async(dispatch_get_main_queue(),^{VIMPresentError(layoutError,self.window);});
     [VIMNewMachineWindow prewarmLibraryCapacity];
     self.updateChecker = [VIMUpdateChecker new];
+    self.updateChecker.hasRunningMachines = ^BOOL { return VIMSession.hasRunningMachines; };
+    self.updateChecker.runningMachineNames = ^NSArray<NSString *> * { return VIMSession.runningMachineNames; };
+    self.updateChecker.requestShutdownAll = ^{ [VIMSession requestShutdownAll]; };
+    self.updateChecker.hasActiveMaintenance = ^BOOL {
+        return [VIMDiskMaintenance hasActiveOperation] || [VIMSnapshotManager hasActiveOperation] || VIMNewMachineWindow.isCreating;
+    };
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateResultChanged:) name:@"VIMUpdateResultChanged" object:nil];
     if (!self.window) self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 920, 560)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -537,14 +544,25 @@
         NSButton *updates=[NSButton checkboxWithTitle:VIMLocalized(@"app.automatically-check-for-updates", @"Automatically check for updates") target:self action:@selector(toggleAutomaticUpdates:)];
         self.updatesCheckbox=updates;
         updates.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMAutomaticUpdateChecks"];
+        NSButton *prereleases=[NSButton checkboxWithTitle:VIMLocalized(@"app.include-prerelease-updates", @"Include pre-release (Beta) versions") target:self action:@selector(togglePrereleaseUpdates:)];
+        self.prereleaseUpdatesCheckbox=prereleases;
+        prereleases.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMIncludePrereleaseUpdates"]?NSControlStateValueOn:NSControlStateValueOff;
+        NSString *curVer=[VIMUpdateChecker currentInstalledVersion];
+        NSString *curBuild=[VIMUpdateChecker currentBuildNumber];
+        NSString *verStr=curBuild.length?[NSString stringWithFormat:VIMLocalized(@"app.current-version-with-build", @"Current version: %@ (build %@)"),curVer.length?curVer:@"-",curBuild]:[NSString stringWithFormat:VIMLocalized(@"app.current-version", @"Current version: %@"),curVer.length?curVer:@"-"];
+        NSTextField *versionLabel=[NSTextField wrappingLabelWithString:verStr];versionLabel.textColor=NSColor.secondaryLabelColor;
         NSButton *showLibrary=[NSButton buttonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") target:self action:@selector(revealLibrary:)];
         NSTextField *explanation=[NSTextField wrappingLabelWithString:VIMLocalized(@"app.changing-libraries-does-not-move-existing-macs-setups-already-in", @"Changing libraries does not move existing Macs. Setups already in progress keep their original location.")];explanation.textColor=NSColor.secondaryLabelColor;
         NSButton *downloads=[NSButton buttonWithTitle:VIMLocalized(@"app.show-downloads-in-finder", @"Show Downloads in Finder") target:self action:@selector(revealDownloads:)];
         NSStackView *libraryActions=[NSStackView stackViewWithViews:@[showLibrary,downloads]];libraryActions.spacing=12;
         NSButton *check=[NSButton buttonWithTitle:VIMLocalized(@"app.check-now", @"Check Now") target:self action:@selector(checkForUpdates:)];
+        self.updateResult=[NSTextField wrappingLabelWithString:[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@""];
+        self.updateResult.textColor=NSColor.secondaryLabelColor;
+        self.updateResult.preferredMaxLayoutWidth=280;
+        NSStackView *checkRow=[NSStackView stackViewWithViews:@[check,self.updateResult]];checkRow.spacing=10;checkRow.alignment=NSLayoutAttributeCenterY;
         NSButton *diagnostics=[NSButton buttonWithTitle:VIMLocalized(@"app.export-diagnostics", @"Export Diagnostics…") target:self action:@selector(exportDiagnostics:)];
         NSStackView *library=[NSStackView stackViewWithViews:[libraryControls arrayByAddingObjectsFromArray:@[libraryActions,explanation]]];library.orientation=NSUserInterfaceLayoutOrientationVertical;library.alignment=NSLayoutAttributeLeading;library.spacing=8;
-        NSStackView *updateGroup=[NSStackView stackViewWithViews:@[updates,check]];updateGroup.orientation=NSUserInterfaceLayoutOrientationVertical;updateGroup.alignment=NSLayoutAttributeLeading;updateGroup.spacing=10;
+        NSStackView *updateGroup=[NSStackView stackViewWithViews:@[updates,prereleases,versionLabel,checkRow]];updateGroup.orientation=NSUserInterfaceLayoutOrientationVertical;updateGroup.alignment=NSLayoutAttributeLeading;updateGroup.spacing=8;
         NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:@"Virtual Machines folder:"],library],@[[NSTextField labelWithString:VIMLocalized(@"app.updates", @"Updates:")],updateGroup],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
         grid.columnSpacing=14;grid.rowSpacing=24;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:0].width=150;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         for(NSInteger row=0;row<3;row++)[grid rowAtIndex:row].yPlacement=NSGridCellPlacementTop;
@@ -633,6 +651,12 @@
     for(NSMenuItem *item in NSApp.mainMenu.itemArray.firstObject.submenu.itemArray)
         if(item.action==@selector(toggleAutomaticUpdates:))item.state=enabled;
     if (enabled) [self.updateChecker checkManually:NO];
+}
+- (void)togglePrereleaseUpdates:(NSButton *)sender {
+    BOOL enabled = sender.state == NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMIncludePrereleaseUpdates"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMUpdateLatestETag"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMUpdateLatestCachedURL"];
 }
 - (void)visitProject:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"]];

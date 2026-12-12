@@ -442,6 +442,60 @@ std::string BuildStatusJson(bool& outChanged) {
     return j;
 }
 
+static constexpr const char* kAgentVersion = "1.1";
+
+std::string ReadInstalledDisplayDriverVersion() {
+    static const wchar_t* kDisplayClass =
+        L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    HKEY rootKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kDisplayClass, 0, KEY_READ, &rootKey) != ERROR_SUCCESS) {
+        return "";
+    }
+    auto readRegStr = [](HKEY k, const wchar_t* name) -> std::wstring {
+        DWORD type = 0, bytes = 0;
+        if (RegQueryValueExW(k, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+            (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t) || bytes > 4096) {
+            return L"";
+        }
+        std::wstring buf(bytes / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &bytes) != ERROR_SUCCESS) {
+            return L"";
+        }
+        size_t nul = buf.find(L'\0');
+        if (nul != std::wstring::npos) buf.resize(nul);
+        return buf;
+    };
+    auto containsInsensitive = [](const std::wstring& hay, const wchar_t* needle) -> bool {
+        if (hay.empty()) return false;
+        std::wstring low = hay;
+        for (auto& ch : low) ch = (wchar_t)towlower(ch);
+        return low.find(needle) != std::wstring::npos;
+    };
+
+    std::string foundVersion;
+    for (int i = 0; i < 32; ++i) {
+        wchar_t sub[16] = {};
+        swprintf(sub, 16, L"%04d", i);
+        HKEY subKey = nullptr;
+        if (RegOpenKeyExW(rootKey, sub, 0, KEY_READ, &subKey) != ERROR_SUCCESS) continue;
+        std::wstring matchId = readRegStr(subKey, L"MatchingDeviceId");
+        std::wstring infPath = readRegStr(subKey, L"InfPath");
+        std::wstring desc = readRegStr(subKey, L"DriverDesc");
+        std::wstring ver = readRegStr(subKey, L"DriverVersion");
+        RegCloseKey(subKey);
+        if (!ver.empty() &&
+            (containsInsensitive(matchId, L"ven_1af4&dev_1050") ||
+             containsInsensitive(infPath, L"viogpu3d") ||
+             containsInsensitive(desc, L"virtio") ||
+             containsInsensitive(desc, L"virtual aero glass"))) {
+            foundVersion = WideToUtf8(ver);
+            break;
+        }
+    }
+    RegCloseKey(rootKey);
+    return foundVersion;
+}
+
 void SendHelloAndStatus() {
     g_lastStatusSignature.clear();
     wchar_t host[256] = {}, user[256] = {};
@@ -460,8 +514,11 @@ void SendHelloAndStatus() {
     else if (osv.dwMajorVersion >= 10) osName = "Windows 10/11";
     else if (osv.dwMajorVersion == 6) osName = "Windows 8";
 
-    std::string hello = "{\"type\":\"hello\",\"protocol\":1,\"version\":\"1.0\",\"os\":" +
-        JsonEscape(osName) + ",\"hostname\":" + JsonEscape(WideToUtf8(host)) +
+    std::string drvVer = ReadInstalledDisplayDriverVersion();
+    std::string hello = "{\"type\":\"hello\",\"protocol\":1,\"version\":" +
+        JsonEscape(kAgentVersion) + ",\"agentVersion\":" + JsonEscape(kAgentVersion) +
+        ",\"driverVersion\":" + JsonEscape(drvVer) +
+        ",\"os\":" + JsonEscape(osName) + ",\"hostname\":" + JsonEscape(WideToUtf8(host)) +
         ",\"user\":" + JsonEscape(WideToUtf8(user)) + "}";
     EnqueueMessage(hello);
     bool dummy = false;

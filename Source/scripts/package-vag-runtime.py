@@ -2,8 +2,10 @@
 """Package self-contained Virtual Aero Glass Runtime (QEMU, Neptune/DXMT/ANGLE, Guest Tools ISO) into an .app."""
 import argparse
 from collections import deque
+import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -180,6 +182,46 @@ def verify_portability(app: Path) -> None:
                 raise RuntimeError(f'External LC_RPATH in {path}: {rp}')
 
 
+def extract_guest_tools_metadata_from_iso(iso_path: Path, out_json: Path) -> None:
+    sibling = iso_path.with_suffix('.version.json')
+    if sibling.is_file():
+        shutil.copy2(sibling, out_json)
+        return
+    res = subprocess.run(
+        ['hdiutil', 'attach', '-nobrowse', '-readonly', '-plist', str(iso_path)],
+        capture_output=True,
+        check=True,
+    )
+    mount_point = None
+    try:
+        plist = plistlib.loads(res.stdout)
+        for ent in plist.get('system-entities', []):
+            if ent.get('mount-point'):
+                mount_point = Path(ent['mount-point'])
+                break
+        if mount_point and (mount_point / 'VERSION.txt').is_file():
+            kv: dict[str, str] = {}
+            for line in (mount_point / 'VERSION.txt').read_text(encoding='utf-8', errors='replace').splitlines():
+                if '=' in line:
+                    k, v = line.split('=', 1)
+                    kv[k.strip()] = v.strip()
+            dv = kv.get('DriverVer', '')
+            dotted = dv.split(',', 1)[1].strip() if ',' in dv else dv
+            out_json.write_text(
+                json.dumps({
+                    'product': kv.get('Product', 'Virtual Aero Glass Guest Tools'),
+                    'driver_package': kv.get('DriverPackage', ''),
+                    'driver_ver': dv,
+                    'driver_version': dotted,
+                    'agent_version': kv.get('AgentVersion', '1.0'),
+                }, indent=2) + '\n',
+                encoding='utf-8',
+            )
+    finally:
+        if mount_point:
+            subprocess.run(['hdiutil', 'detach', '-quiet', str(mount_point)], check=False)
+
+
 def main() -> int:
     source = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -189,6 +231,7 @@ def main() -> int:
     parser.add_argument('--qemu-src', type=Path, default=source / 'vendor/qemu')
     parser.add_argument('--gpu-build', type=Path, default=source / 'Build/GPU-arm64')
     parser.add_argument('--guest-tools-iso', type=Path, help='Existing VirtualAeroGlassTools.iso path')
+    parser.add_argument('--tools-version-json', type=Path, help='Existing GuestToolsVersion.json path')
     parser.add_argument('--win7-drivers', type=Path, help='Signed Win7 pkgNNNNN directory for ISO build')
     parser.add_argument('--win7-agent', type=Path, help='vag-agent.exe path for ISO build')
     parser.add_argument('--without-guest-tools', action='store_true')
@@ -271,10 +314,20 @@ def main() -> int:
     # Package Guest Tools ISO
     if not args.without_guest_tools:
         iso_dst = runtime / 'VirtualAeroGlassTools.iso'
+        vjson_dst = runtime / 'GuestToolsVersion.json'
         if args.guest_tools_iso:
-            shutil.copy2(args.guest_tools_iso.resolve(), iso_dst)
+            src_iso = args.guest_tools_iso.resolve()
+            shutil.copy2(src_iso, iso_dst)
+            if args.tools_version_json and args.tools_version_json.is_file():
+                shutil.copy2(args.tools_version_json.resolve(), vjson_dst)
+            else:
+                extract_guest_tools_metadata_from_iso(src_iso, vjson_dst)
         else:
-            cmd = [sys.executable, str(source / 'scripts/build-win7-guest-tools-iso.py'), '--output', str(iso_dst)]
+            cmd = [
+                sys.executable, str(source / 'scripts/build-win7-guest-tools-iso.py'),
+                '--output', str(iso_dst),
+                '--version-json-out', str(vjson_dst),
+            ]
             if args.win7_drivers:
                 cmd += ['--drivers', str(args.win7_drivers)]
             if args.win7_agent:

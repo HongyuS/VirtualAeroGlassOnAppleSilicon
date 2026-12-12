@@ -2,6 +2,7 @@
 """Build VirtualAeroGlassTools.iso from pre-signed Win7 WDDM drivers and Guest Agent."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import re
 import shutil
@@ -65,6 +66,15 @@ def parse_driver_version(inf_path: Path) -> str:
     return m.group(1).strip() if m else 'unknown'
 
 
+def detect_default_agent_version(source: Path) -> str:
+    agent_cpp = source / 'tools/WinGuestAgent/vag_agent.cpp'
+    if agent_cpp.is_file():
+        m = re.search(r'kAgentVersion\s*=\s*"([^"]+)"', agent_cpp.read_text(encoding='utf-8', errors='replace'))
+        if m:
+            return m.group(1).strip()
+    return '1.1'
+
+
 def write_crlf_file(src: Path | None, dst: Path, text: str | None = None) -> None:
     content = src.read_text(encoding='utf-8') if src is not None else (text or '')
     normalized = content.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '\r\n')
@@ -81,6 +91,10 @@ def main() -> int:
                         help='Path to x64 vag-agent.exe')
     parser.add_argument('--agent-x86', type=Path, default=win7_dir / 'agent/vag-agent-x86.exe',
                         help='Path to x86 vag-agent-x86.exe')
+    parser.add_argument('--agent-version', default=detect_default_agent_version(source),
+                        help='Agent semantic version recorded in VERSION.txt')
+    parser.add_argument('--version-json-out', type=Path,
+                        help='Optional path to write GuestToolsVersion.json metadata alongside the ISO')
     parser.add_argument('--output', type=Path, default=win7_dir / 'VirtualAeroGlassTools.iso',
                         help='Output ISO path')
     args = parser.parse_args()
@@ -145,11 +159,13 @@ def main() -> int:
         extract_cert_from_cat(driver_dir / 'viogpu3d.cat', stage / 'cert/WDKTestCert.cer')
 
         driver_ver = parse_driver_version(driver_dir / 'viogpu3d.inf')
+        driver_dotted = driver_ver.split(',', 1)[1].strip() if ',' in driver_ver else driver_ver
         version_lines = [
             'Product=Virtual Aero Glass Guest Tools',
             f'DriverPackage={driver_dir.name}',
             f'DriverVer={driver_ver}',
             'Agent=vag-agent.exe',
+            f'AgentVersion={args.agent_version}',
         ]
         if driver_dir_x86 is not None:
             driver_ver_x86 = parse_driver_version(driver_dir_x86 / 'viogpu3d.inf')
@@ -176,6 +192,18 @@ def main() -> int:
             check=True,
         )
         shutil.move(str(tmp_iso), str(output_iso))
+
+    if args.version_json_out:
+        meta = {
+            'product': 'Virtual Aero Glass Guest Tools',
+            'driver_package': driver_dir.name,
+            'driver_ver': driver_ver,
+            'driver_version': driver_dotted,
+            'agent_version': args.agent_version,
+        }
+        vjson = args.version_json_out.resolve()
+        vjson.parent.mkdir(parents=True, exist_ok=True)
+        vjson.write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
 
     print(f'Built Guest Tools ISO ({driver_dir.name}): {output_iso} ({output_iso.stat().st_size} bytes)')
     return 0
