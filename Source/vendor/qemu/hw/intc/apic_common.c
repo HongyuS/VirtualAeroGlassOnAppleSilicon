@@ -279,7 +279,21 @@ static void apic_common_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    /* Note: We need at least 1M to map the VAPIC option ROM */
+    /*
+     * Note: We need at least 1M to map the VAPIC option ROM.
+     * Under HVDBT (LC_HVDBT=1), the in-engine vAPIC (hvdbt.c in_engine_apic)
+     * already handles APIC TPR/EOI/ISR/IRR/Fixed-IPI locklessly via HC_APIC_KICK
+     * whenever !apic->vapic_paddr; enabling kvmvapic binary-patches 32-bit
+     * Windows HAL (XP/2003/Win7 x86) into BQL-serialized OUT 0x7e exits and
+     * forces vapic_paddr != 0, disabling the in-engine APIC fast path.
+     * Leave kvmvapic untouched when LC_HVDBT is unset (legacy TCG mode) or when
+     * LC_HVDBT_ALLOW_VAPIC is set.
+     */
+    const char *hvdbt_env = getenv("LC_HVDBT");
+    if (hvdbt_env && !strcmp(hvdbt_env, "1") &&
+        !getenv("LC_HVDBT_ALLOW_VAPIC")) {
+        s->vapic_control &= ~VAPIC_ENABLE_MASK;
+    }
     if (!vapic && s->vapic_control & VAPIC_ENABLE_MASK &&
             current_machine->ram_size >= 1024 * 1024) {
         vapic = sysbus_create_simple("kvmvapic", -1, NULL);

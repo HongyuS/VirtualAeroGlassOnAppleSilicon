@@ -26,6 +26,7 @@
 #include <math.h>
 #include <SDL.h>
 #include <SDL_thread.h>
+#include "qemu/atomic.h"
 #include "qemu/bswap.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
@@ -38,9 +39,8 @@
 #ifndef _WIN32
 #ifdef __sun__
 #define _POSIX_PTHREAD_SEMANTICS 1
-#elif defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__DragonFly__)
-#include <pthread.h>
 #endif
+#include <pthread.h>
 #endif
 
 #include "audio_int.h"
@@ -67,6 +67,10 @@ struct AudioSdl {
 };
 
 
+#ifdef CONFIG_DARWIN
+typedef struct SDLOpenRequest SDLOpenRequest;
+#endif
+
 typedef struct SDLVoiceOut {
     HWVoiceOut hw;
     int exit;
@@ -82,6 +86,8 @@ typedef struct SDLVoiceOut {
 #ifdef CONFIG_DARWIN
     SDL_AudioSpec spec_req;
     int64_t reopen_retry_ns;
+    int64_t reopen_backoff_ns;
+    SDLOpenRequest *reopen_req;
 #endif
     /* Explicit, bounded synthetic-tone diagnosis only; never retain PCM. */
     bool continuity_valid;
@@ -330,54 +336,343 @@ static int sdl_to_audfmt(int sdlfmt, AudioFormat *fmt, bool *big_endian)
     return 0;
 }
 
+/*
+ * When coreaudiod doesn't answer, SDL_OpenAudioDevice can wait forever, and
+ * QEMU opens voices during device setup, so the VM never starts. Open on a
+ * detached thread with a bounded deadline; if abandoned, the thread cleans up
+ * whenever Core Audio responds. Devices open paused, so a late one never calls
+ * back into a voice.
+ */
+#define SDL_OPEN_TIMEOUT_SECONDS    5
+
+static const char *sdl_selected_device(int rec)
+{
+    /*
+     * The embedding app resolves its persisted Core Audio UID against the
+     * current device list before launch. NULL retains SDL's default routing;
+     * an unavailable named device must fail instead of changing microphones.
+     */
+    const char *selected = getenv(rec ? "VIM_AUDIO_INPUT_DEVICE" :
+                                        "VIM_AUDIO_OUTPUT_DEVICE");
+    return selected && *selected ? selected : NULL;
+}
+
+#ifndef _WIN32
+typedef struct SDLOpenRequest {
+    char *device;
+    int rec;
+    SDL_AudioSpec req, obt;
+    SDL_AudioDeviceID devid;
+    char error[256];
+    int64_t start_ns;
+    int64_t done_ns;
+    bool done, abandoned;
+    pthread_mutex_t lock;
+    pthread_cond_t finished;
+} SDLOpenRequest;
+
+/*
+ * Cap concurrent SDL_OpenAudioDevice threads to one per direction (0 = output,
+ * 1 = input). If coreaudiod wedges and a request is abandoned, the slot stays
+ * occupied until that thread actually exits SDL_OpenAudioDevice /
+ * SDL_CloseAudioDevice, preventing thread leaks and repeated BQL stalls.
+ */
+static int sdl_open_in_flight[2];
+
+static void sdl_open_request_free(SDLOpenRequest *open)
+{
+    pthread_cond_destroy(&open->finished);
+    pthread_mutex_destroy(&open->lock);
+    g_free(open->device);
+    g_free(open);
+}
+
+static void *sdl_open_thread(void *opaque)
+{
+    SDLOpenRequest *open = opaque;
+    int dir = !!open->rec;
+    SDL_AudioDeviceID devid = SDL_OpenAudioDevice(open->device, open->rec,
+                                                  &open->req, &open->obt, 0);
+    int64_t done_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    pthread_mutex_lock(&open->lock);
+    bool abandoned = open->abandoned;
+    open->devid = devid;
+    open->done_ns = done_ns;
+    open->done = true;
+    if (!devid) {
+        g_strlcpy(open->error, SDL_GetError(), sizeof(open->error));
+    }
+    if (!abandoned) {
+        qatomic_dec(&sdl_open_in_flight[dir]);
+    }
+    pthread_cond_signal(&open->finished);
+    pthread_mutex_unlock(&open->lock);
+
+    if (abandoned) {
+        if (devid) {
+            SDL_CloseAudioDevice(devid);
+        }
+        sdl_open_request_free(open);
+        qatomic_dec(&sdl_open_in_flight[dir]);
+    }
+    return NULL;
+}
+
+static SDLOpenRequest *sdl_open_request_start(const char *device, int rec,
+                                              const SDL_AudioSpec *req,
+                                              const char **error,
+                                              bool *busy)
+{
+    int dir = !!rec;
+    SDLOpenRequest *open;
+    pthread_t thread;
+    sigset_t new, old;
+    int err, restore_err;
+
+    if (busy) {
+        *busy = false;
+    }
+    if (qatomic_cmpxchg(&sdl_open_in_flight[dir], 0, 1) != 0) {
+        if (busy) {
+            *busy = true;
+        }
+        *error = "Core Audio open already in progress";
+        return NULL;
+    }
+
+    /* Make sure potential threads created by SDL don't hog signals. */
+    err = sigfillset(&new);
+    if (err) {
+        qatomic_dec(&sdl_open_in_flight[dir]);
+        *error = strerror(errno);
+        return NULL;
+    }
+    err = pthread_sigmask(SIG_BLOCK, &new, &old);
+    if (err) {
+        qatomic_dec(&sdl_open_in_flight[dir]);
+        *error = strerror(err);
+        return NULL;
+    }
+
+    open = g_new0(SDLOpenRequest, 1);
+    open->device = g_strdup(device);
+    open->rec = rec;
+    open->req = *req;
+    open->start_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    pthread_mutex_init(&open->lock, NULL);
+    pthread_cond_init(&open->finished, NULL);
+
+    err = pthread_create(&thread, NULL, sdl_open_thread, open);
+
+    restore_err = pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (restore_err) {
+        error_report("sdl: pthread_sigmask (restore) failed: %s",
+                     strerror(restore_err));
+        /* We have failed to restore original signal mask, all bets are off,
+           so exit the process */
+        exit(EXIT_FAILURE);
+    }
+
+    if (err) {
+        sdl_open_request_free(open);
+        qatomic_dec(&sdl_open_in_flight[dir]);
+        *error = "could not start a thread";
+        return NULL;
+    }
+    pthread_detach(thread);
+    return open;
+}
+
+static bool sdl_open_request_wait(SDLOpenRequest *open, int timeout_ms,
+                                  bool abandon_on_timeout)
+{
+    bool done;
+
+    pthread_mutex_lock(&open->lock);
+    if (!open->done && timeout_ms > 0) {
+        struct timespec deadline;
+
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += timeout_ms / 1000;
+        deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        while (!open->done &&
+               pthread_cond_timedwait(&open->finished, &open->lock,
+                                      &deadline) == 0) {
+        }
+    }
+    done = open->done;
+    if (!done && abandon_on_timeout) {
+        open->abandoned = true;
+    }
+    pthread_mutex_unlock(&open->lock);
+    return done;
+}
+
+#ifdef CONFIG_DARWIN
+static void sdl_open_request_abandon(SDLOpenRequest *open)
+{
+    bool done;
+
+    pthread_mutex_lock(&open->lock);
+    done = open->done;
+    open->abandoned = !done;
+    pthread_mutex_unlock(&open->lock);
+
+    if (done) {
+        if (open->devid) {
+            SDL_CloseAudioDevice(open->devid);
+        }
+        sdl_open_request_free(open);
+    }
+}
+#endif
+
+/* Returns 0 with the reason in error, within SDL_OPEN_TIMEOUT_SECONDS. */
+static SDL_AudioDeviceID sdl_open_bounded(const char *device, int rec,
+                                          SDL_AudioSpec *req,
+                                          SDL_AudioSpec *obt,
+                                          const char **error)
+{
+    static char reason[256];
+    SDLOpenRequest *open;
+    SDL_AudioDeviceID devid;
+
+    open = sdl_open_request_start(device, rec, req, error, NULL);
+    if (!open) {
+        return 0;
+    }
+
+    if (!sdl_open_request_wait(open, SDL_OPEN_TIMEOUT_SECONDS * 1000, true)) {
+        *error = "Core Audio didn't answer";
+        return 0;
+    }
+
+    devid = open->devid;
+    if (devid) {
+        *obt = open->obt;
+    } else {
+        g_strlcpy(reason, open->error, sizeof(reason));
+        *error = reason;
+    }
+    sdl_open_request_free(open);
+    return devid;
+}
+#endif /* !_WIN32 */
+
 static SDL_AudioDeviceID sdl_open(SDL_AudioSpec *req, SDL_AudioSpec *obt,
                                   int rec)
 {
+    /* QEMU retries a failed voice. Stay silent in that direction until the next launch. */
+    static bool failed[2];
+    const char *open_error = NULL;
     SDL_AudioDeviceID devid;
+
+    if (failed[!!rec]) {
+        return 0;
+    }
+
 #ifndef _WIN32
-    int err;
-    sigset_t new, old;
-
-    /* Make sure potential threads created by SDL don't hog signals.  */
-    err = sigfillset (&new);
-    if (err) {
-        error_report("sdl: sigfillset failed: %s", strerror (errno));
-        return 0;
-    }
-    err = pthread_sigmask (SIG_BLOCK, &new, &old);
-    if (err) {
-        error_report("sdl: pthread_sigmask failed: %s", strerror (err));
-        return 0;
-    }
-#endif
-
-    /* The embedding app resolves its persisted Core Audio UID against the
-     * current device list before launch. NULL retains SDL's default routing;
-     * an unavailable named device must fail instead of changing microphones. */
-    const char *selected = getenv(rec ? "VIM_AUDIO_INPUT_DEVICE" :
-                                      "VIM_AUDIO_OUTPUT_DEVICE");
-    devid = SDL_OpenAudioDevice(selected && *selected ? selected : NULL,
-                               rec, req, obt, 0);
+    devid = sdl_open_bounded(sdl_selected_device(rec), rec, req, obt,
+                             &open_error);
+#else
+    devid = SDL_OpenAudioDevice(sdl_selected_device(rec), rec, req, obt, 0);
     if (!devid) {
-        error_report("SDL_OpenAudioDevice for %s failed: %s",
-                   rec ? "recording" : "playback", SDL_GetError());
-    }
-
-#ifndef _WIN32
-    err = pthread_sigmask (SIG_SETMASK, &old, NULL);
-    if (err) {
-        error_report("sdl: pthread_sigmask (restore) failed: %s",
-                     strerror (errno));
-        /* We have failed to restore original signal mask, all bets are off,
-           so exit the process */
-        exit (EXIT_FAILURE);
+        open_error = SDL_GetError();
     }
 #endif
+    if (!devid) {
+        failed[!!rec] = true;
+        error_report("SDL_OpenAudioDevice for %s failed: %s",
+                     rec ? "recording" : "playback", open_error);
+    }
     return devid;
 }
 
+#ifdef CONFIG_DARWIN
+#define SDL_REOPEN_WAIT_MS              200
+#define SDL_REOPEN_BACKOFF_MIN_NS       NANOSECONDS_PER_SECOND
+#define SDL_REOPEN_TIMEOUT_BACKOFF_NS   \
+    ((int64_t)SDL_OPEN_TIMEOUT_SECONDS * NANOSECONDS_PER_SECOND)
+#define SDL_REOPEN_BACKOFF_MAX_NS       (30LL * NANOSECONDS_PER_SECOND)
+#define SDL_REOPEN_STALE_NS             \
+    ((int64_t)SDL_AUDIO_SILENCE_SUSPEND_MS * (NANOSECONDS_PER_SECOND / 1000))
+
+static void sdl_reopen_backoff(SDLVoiceOut *sdl, int64_t now, int64_t min_ns)
+{
+    int64_t next = sdl->reopen_backoff_ns ?
+        sdl->reopen_backoff_ns * 2 : min_ns;
+    if (next < min_ns) {
+        next = min_ns;
+    }
+    if (next > SDL_REOPEN_BACKOFF_MAX_NS) {
+        next = SDL_REOPEN_BACKOFF_MAX_NS;
+    }
+    sdl->reopen_backoff_ns = next;
+    sdl->reopen_retry_ns = now + next;
+}
+
+static void sdl_abandon_reopen_out(SDLVoiceOut *sdl)
+{
+    SDLOpenRequest *req = sdl->reopen_req;
+
+    if (!req) {
+        return;
+    }
+    sdl->reopen_req = NULL;
+    sdl_open_request_abandon(req);
+}
+
+/*
+ * Non-blocking housekeeping for an in-flight asynchronous reopen while the
+ * voice stays silent: abandon past the 5s timeout, or close a paused device
+ * that completed and went unclaimed past SDL_REOPEN_STALE_NS so CoreAudio
+ * does not keep an idle AudioQueue alive.
+ */
+static void sdl_reap_idle_reopen_out(SDLVoiceOut *sdl)
+{
+    SDLOpenRequest *req = sdl->reopen_req;
+    int64_t now;
+    bool done;
+    int64_t done_ns;
+
+    if (!req) {
+        return;
+    }
+    pthread_mutex_lock(&req->lock);
+    done = req->done;
+    done_ns = req->done_ns;
+    pthread_mutex_unlock(&req->lock);
+    now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    if (done) {
+        if (!req->devid) {
+            error_report("SDL_OpenAudioDevice for playback failed: %s",
+                         req->error);
+            sdl->reopen_req = NULL;
+            sdl_open_request_free(req);
+            sdl_reopen_backoff(sdl, now, SDL_REOPEN_BACKOFF_MIN_NS);
+        } else if (now - done_ns >= SDL_REOPEN_STALE_NS) {
+            sdl_abandon_reopen_out(sdl);
+        }
+    } else if (now - req->start_ns >= SDL_REOPEN_TIMEOUT_BACKOFF_NS) {
+        error_report("SDL_OpenAudioDevice for playback failed: "
+                     "Core Audio didn't answer");
+        sdl_abandon_reopen_out(sdl);
+        sdl_reopen_backoff(sdl, now, SDL_REOPEN_TIMEOUT_BACKOFF_NS);
+    }
+}
+#endif
+
 static void sdl_close_out(SDLVoiceOut *sdl)
 {
+#ifdef CONFIG_DARWIN
+    sdl_abandon_reopen_out(sdl);
+#endif
     if (sdl->initialized) {
         SDL_LockAudioDevice(sdl->devid);
         sdl->exit = 1;
@@ -394,23 +689,70 @@ static void sdl_close_out(SDLVoiceOut *sdl)
 #ifdef CONFIG_DARWIN
 static bool sdl_reopen_out(SDLVoiceOut *sdl)
 {
-    SDL_AudioSpec obt;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    SDLOpenRequest *req = sdl->reopen_req;
+    bool done;
 
     if (sdl->devid) {
         return true;
     }
-    if (sdl->reopen_retry_ns && now < sdl->reopen_retry_ns) {
+    if (!req) {
+        const char *open_error = NULL;
+        bool busy = false;
+
+        if (sdl->reopen_retry_ns && now < sdl->reopen_retry_ns) {
+            return false;
+        }
+        req = sdl_open_request_start(sdl_selected_device(0), 0,
+                                     &sdl->spec_req, &open_error, &busy);
+        if (!req) {
+            if (!busy) {
+                error_report("SDL_OpenAudioDevice for playback failed: %s",
+                             open_error);
+            }
+            sdl_reopen_backoff(sdl, now,
+                               busy ? SDL_REOPEN_TIMEOUT_BACKOFF_NS :
+                                      SDL_REOPEN_BACKOFF_MIN_NS);
+            return false;
+        }
+        sdl->reopen_req = req;
+        /*
+         * Wait briefly so healthy CoreAudio opens (typically 5-30 ms) resume
+         * playback on the current buffer without stalling BQL for 5 seconds
+         * if coreaudiod is wedged; later ticks poll non-blockingly until the
+         * request completes or hits the 5s timeout.
+         */
+        done = sdl_open_request_wait(req, SDL_REOPEN_WAIT_MS, false);
+        now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    } else {
+        done = sdl_open_request_wait(req, 0, false);
+    }
+
+    if (!done) {
+        if (now - req->start_ns >= SDL_REOPEN_TIMEOUT_BACKOFF_NS) {
+            error_report("SDL_OpenAudioDevice for playback failed: "
+                         "Core Audio didn't answer");
+            sdl_abandon_reopen_out(sdl);
+            sdl_reopen_backoff(sdl, now, SDL_REOPEN_TIMEOUT_BACKOFF_NS);
+        }
         return false;
     }
+
+    sdl->reopen_req = NULL;
+    if (!req->devid) {
+        error_report("SDL_OpenAudioDevice for playback failed: %s",
+                     req->error);
+        sdl_open_request_free(req);
+        sdl_reopen_backoff(sdl, now, SDL_REOPEN_BACKOFF_MIN_NS);
+        return false;
+    }
+
     sdl->exit = 0;
-    sdl->devid = sdl_open(&sdl->spec_req, &obt, 0);
-    if (!sdl->devid) {
-        sdl->reopen_retry_ns = now + NANOSECONDS_PER_SECOND;
-        return false;
-    }
+    sdl->devid = req->devid;
     sdl->reopen_retry_ns = 0;
+    sdl->reopen_backoff_ns = 0;
     sdl->initialized = 1;
+    sdl_open_request_free(req);
     return true;
 }
 #endif
@@ -708,6 +1050,11 @@ static size_t sdl_put_buffer_out(HWVoiceOut *hw, void *buf, size_t size)
             SDL_PauseAudioDevice(sdl->devid, 0);
         }
     }
+#ifdef CONFIG_DARWIN
+    else if (sdl->reopen_req) {
+        sdl_reap_idle_reopen_out(sdl);
+    }
+#endif
 
     return ret;
 }
@@ -794,6 +1141,8 @@ static int sdl_init_out(HWVoiceOut *hw, struct audsettings *as)
     sdl->spec_req.channels = obt.channels;
     sdl->spec_req.samples = obt.samples;
     sdl->reopen_retry_ns = 0;
+    sdl->reopen_backoff_ns = 0;
+    sdl->reopen_req = NULL;
     if (sdl_silence_suspend_enabled()) {
         /*
          * Defer holding an active CoreAudio AudioQueue until playback is
@@ -830,6 +1179,9 @@ static void sdl_enable_out(HWVoiceOut *hw, bool enable)
             SDL_PauseAudioDevice(sdl->devid, 0);
         }
     } else {
+#ifdef CONFIG_DARWIN
+        sdl_abandon_reopen_out(sdl);
+#endif
         if (sdl->devid) {
             SDL_PauseAudioDevice(sdl->devid, 1);
         }
