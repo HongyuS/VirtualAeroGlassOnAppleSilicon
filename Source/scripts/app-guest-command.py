@@ -43,6 +43,8 @@ Use DIRECTORY --stage-probe to transfer DIRECTORY/Transfer.bin using the
 production private staging path (a new private guest directory).
 Use DIRECTORY --input-json JSON_ARRAY to exercise the production guest input
 handler in the visible app, without host UI automation or another QMP client.
+Use DIRECTORY --input-sequence JSON_OBJECT for an atomic timed sequence of
+mouse/keyboard steps executed on the app main queue.
 Use DIRECTORY --pointer-workload JSON_OBJECT for the existing finite real-window
 host-input/presented-pixel diagnostic; calibrate its marker before using timing.
 Use DIRECTORY --key-workload JSON_OBJECT for finite app-owned desktop shortcuts
@@ -114,6 +116,7 @@ def main():
                {"Action": "usb-disconnect", "LocationID": int(sys.argv[3], 0)} if sys.argv[2] == "--usb-disconnect" else
                {"Action": "clipboard", **({"Enabled": sys.argv[3] == "on"} if len(sys.argv) == 4 and sys.argv[3] in ("on", "off") else {})} if sys.argv[2] == "--clipboard" else
                {"Action": "input", "Events": json.loads(sys.argv[3])} if sys.argv[2] == "--input-json" else
+               {**json.loads(sys.argv[3]), "Action": "input-sequence"} if sys.argv[2] == "--input-sequence" and len(sys.argv) == 4 else
                {**json.loads(sys.argv[3]), "Action": "pointer-workload"} if sys.argv[2] == "--pointer-workload" and len(sys.argv) == 4 else
                {**json.loads(sys.argv[3]), "Action": "key-workload"} if sys.argv[2] == "--key-workload" and len(sys.argv) == 4 else
                {"Action": "display-buffer-count", "Count": int(sys.argv[3])} if sys.argv[2] == "--display-buffer-count" and len(sys.argv) == 4 and sys.argv[3] in ("2", "3") else
@@ -157,6 +160,7 @@ def main():
         json.dump(command, file)
     temporary.replace(request)
     deadline = time.monotonic() + 120
+    poll_start = time.monotonic()
     while time.monotonic() < deadline:
         if result.exists():
             response = json.loads(result.read_text())
@@ -165,7 +169,7 @@ def main():
                 return int(bool(response.get("Error")) or response.get("ExitCode", 0))
         if binding and session_file.exists() and json.loads(session_file.read_text()).get('Session')!=command['Session']:
             raise SystemExit("The VM session changed before this result was observed. No request was replayed; inspect the current session before another command.")
-        time.sleep(0.25)
+        time.sleep(0.02 if (time.monotonic() - poll_start) < 2.0 else 0.1)
     raise SystemExit("No result yet. The command may still run; do not repeat a write.")
 
 if __name__ == "__main__":

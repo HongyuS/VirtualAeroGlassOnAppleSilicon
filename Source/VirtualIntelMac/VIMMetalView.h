@@ -24,8 +24,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL guestHasNaturalScrolling;
 /// Invoked when the user drops host files onto the VM display.
 @property(nonatomic, copy, nullable) void (^fileDropHandler)(NSArray<NSURL *> *urls, CGPoint normalizedPoint);
+@property(nonatomic, readonly) BOOL windowVisiblyPresented;
 - (void)releaseInputCapture;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
+/// Explicit diagnostic helper: capture the next incoming guest frame offscreen
+/// into lastGuestTexture even while occluded, minimized, or screen-locked.
+- (void)captureNextOccludedFramePNG:(void (^)(NSData *_Nullable png))completion;
+- (void)cancelPendingOccludedCapture;
 - (void)releasePressedKeys;
 /// After disconnecting the producer, retire shared frame storage. Submitted
 /// Metal commands retain their resources until GPU completion.

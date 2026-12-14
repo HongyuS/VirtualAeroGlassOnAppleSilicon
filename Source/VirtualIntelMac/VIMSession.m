@@ -90,6 +90,9 @@ static BOOL VIMSkipsDevelopmentPowerConfirmation(void) {
     return [NSUserDefaults.standardUserDefaults boolForKey:@"VIMSkipPowerConfirmation"]||
         [NSProcessInfo.processInfo.arguments containsObject:@"--development-no-power-confirmation"];
 }
+static BOOL VIMLaunchedInBackground(void) {
+    return [NSProcessInfo.processInfo.arguments containsObject:@"--background"];
+}
 typedef NS_ENUM(NSUInteger,VIMBootOperation) {VIMBootStart,VIMBootPrepare,VIMBootInstall,VIMBootRepair};
 static NSString *SessionKey(VIMMachine *machine) {return machine.configuration[@"Identifier"]?:machine.URL.URLByResolvingSymlinksInPath.path;}
 static NSString *VIMOptionPath(NSString *path) { return [path stringByReplacingOccurrencesOfString:@"," withString:@",,"]; }
@@ -370,6 +373,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL audioChoicesPending;
 @property NSArray<NSString *> *guestIPAddresses;
 @property NSTimer *statusTimer;
+@property NSTimer *diagnosticTimer;
 @property BOOL statusPending;
 @property BOOL runStateQueryFailed;
 @property NSString *lastRunState;
@@ -429,7 +433,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // without NSActivityLatencyCritical so macOS App Nap and timer coalescing
     // engage when hidden, minimized, occluded, paused, or stopped. QEMU elevates
     // TASK_FOREGROUND_APPLICATION independently during guest compute bursts.
-    BOOL active=self.task.running&&!halted&&(windowVisible||focused||self.sleepActivity!=nil);
+    BOOL active=self.task.running&&!halted&&(windowVisible||focused||self.sleepActivity!=nil||self.diagnosticDirectory.length>0);
     NSLock *lock=self.vmActivityLock;
     if(!lock){lock=[NSLock new];self.vmActivityLock=lock;}
     [lock lock];
@@ -463,7 +467,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     VIMSession *session=sessions[key];
     if(!session){session=[[self alloc] initWithWindow:nil];session.machine=machine;sessions[key]=session;[session showStoppedScreen];}
     else if(!session.task.running){session.machine=machine;[session showStoppedScreen];}
-    [session showWindow:nil];[session.window makeKeyAndOrderFront:nil];[session updateVMActivity];
+    if(VIMLaunchedInBackground())[session.window orderBack:nil];
+    else { [session showWindow:nil];[session.window makeKeyAndOrderFront:nil]; }
+    [session updateVMActivity];
 }
 - (void)ensureWindow {
     [self refreshAudioChoices];
@@ -689,7 +695,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!sessions)sessions=[NSMutableDictionary dictionary];
     NSString *key=SessionKey(machine);
     VIMSession *existing=sessions[key];
-    if(existing.task.running||existing.networkStarting) { [existing showWindow:nil];[existing.window makeKeyAndOrderFront:nil];[existing.displayView updateWindowVisibility];[existing updateVMActivity];return YES; }
+    if(existing.task.running||existing.networkStarting) {
+        if(VIMLaunchedInBackground())[existing.window orderBack:nil];
+        else { [existing showWindow:nil];[existing.window makeKeyAndOrderFront:nil]; }
+        [existing.displayView updateWindowVisibility];[existing updateVMActivity];return YES;
+    }
     NSError *cleanupError=nil;
     [machine retryInstallerCleanup:&cleanupError];
     // Cleanup may have retired routing even when deletion failed. Reload before
@@ -1874,6 +1884,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
+        session.displayView.inputHandler=nil;
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{
         session.status.stringValue=[NSString stringWithFormat:VIMLocalized(@"ui.stopped-exit-d", @"Stopped (exit %d)"),task.terminationStatus];
         session.displayView.displaySleeping=YES;
@@ -1964,7 +1975,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
     }
     [self updateInstallationActivity];
-    [self showWindow:nil];[self.window makeKeyAndOrderFront:nil];
+    if(VIMLaunchedInBackground())[self.window orderBack:nil];
+    else { [self showWindow:nil];[self.window makeKeyAndOrderFront:nil]; }
     [self.displayView updateWindowVisibility];
     [self updateVMActivity];
     if(windowsGuest) {
@@ -2083,6 +2095,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 NSDictionary *identity=@{@"Session":session.runtimeDirectory.lastPathComponent};
                 [[NSJSONSerialization dataWithJSONObject:identity options:0 error:nil]
                     writeToFile:[session.diagnosticDirectory stringByAppendingPathComponent:@"Session.json"] atomically:YES];
+                session.diagnosticTimer=[NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer){
+                    [weakSelf serviceDiagnosticRequest];
+                }];
             }
         }
     }];
@@ -2119,7 +2134,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Framebuffer/emulator reports need no guest agent. Explicit process-only
     // inspection can also coexist with a provisioning child on the existing
     // multiplexed owner; it never stages files or changes that transaction.
-    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic"] containsObject:command[@"Action"]?:@""];
+    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic",@"input",@"input-sequence",@"menu-state"] containsObject:command[@"Action"]?:@""];
     if(!stale&&!independent&&(self.guestPending||self.preparing||self.bootPolicyPending||self.clipboardPending))return;
     NSString *consumed=[self.diagnosticDirectory stringByAppendingPathComponent:@"Running.json"];
     if(rename(request.fileSystemRepresentation,consumed.fileSystemRepresentation))return;
@@ -2138,10 +2153,38 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     };
     if(stale){finish(@{@"Error":@"This diagnostic belongs to another or unknown VM session. No command was sent. Retry deliberately against the current session."});return;}
     if([command[@"Action"] isEqual:@"capture"]){
-        [self.displayView capturePNG:^(NSData *png){
-            BOOL saved=[png writeToFile:[self.diagnosticDirectory stringByAppendingPathComponent:@"Frame.png"] atomically:YES];
-            finish(@{@"Captured":@(saved)});
-        }];return;
+        if(self.displayView.windowVisiblyPresented) {
+            [self.displayView capturePNG:^(NSData *png){
+                BOOL saved=[png writeToFile:[self.diagnosticDirectory stringByAppendingPathComponent:@"Frame.png"] atomically:YES];
+                finish(@{@"Captured":@(saved)});
+            }];return;
+        }
+        __weak VIMSession *weakSelf=self;
+        __block BOOL finished=NO;
+        void (^emit)(NSData *,BOOL)=^(NSData *png,BOOL fallback){
+            if(finished)return;
+            finished=YES;
+            VIMSession *session=weakSelf;
+            if(session&&session.task.running&&!session.displayView.windowVisiblyPresented)
+                [session.displayConnection requestWindowVisible:NO];
+            BOOL saved=session?[png writeToFile:[session.diagnosticDirectory stringByAppendingPathComponent:@"Frame.png"] atomically:YES]:NO;
+            finish(@{@"Captured":@(saved),@"OccludedWake":@YES,@"Fallback":@(fallback)});
+        };
+        [self.displayView captureNextOccludedFramePNG:^(NSData *png){ emit(png,NO); }];
+        if(self.task.running) {
+            // Toggle NO->YES so vim-display.c transitions window_occluded and
+            // kicks a fresh guest frame even if already unoccluded.
+            [self.displayConnection requestWindowVisible:NO];
+            [self.displayConnection requestWindowVisible:YES];
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,600*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+            if(finished)return;
+            VIMSession *session=weakSelf;
+            if(!session)return;
+            [session.displayView cancelPendingOccludedCapture];
+            [session.displayView capturePNG:^(NSData *png){ emit(png,YES); }];
+        });
+        return;
     }
     if([command[@"Action"] isEqual:@"cursor-state"]){finish([self.displayView cursorDiagnostics]);return;}
     if([command[@"Action"] isEqual:@"display-fingerprint"]){
@@ -2567,6 +2610,95 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             finish(@{@"Error":@"Invalid guest input event."});return;
         }
         self.displayView.inputHandler(events);finish(@{@"Queued":@YES});return;
+    }
+    if([command[@"Action"] isEqual:@"input-sequence"]) {
+        NSArray *steps=command[@"Steps"];
+        if(!self.task.running||!self.displayView.inputHandler||![steps isKindOfClass:NSArray.class]||!steps.count||steps.count>256) {
+            finish(@{@"Error":@"The guest is not ready for this input sequence."});return;
+        }
+        NSMutableArray<NSDictionary *> *validated=[NSMutableArray arrayWithCapacity:steps.count];
+        double totalDelayMs=0;
+        for(id rawStep in steps) {
+            if(![rawStep isKindOfClass:NSDictionary.class]){finish(@{@"Error":@"Invalid input sequence step."});return;}
+            NSArray *events=rawStep[@"Events"];
+            if(![events isKindOfClass:NSArray.class]||!events.count||events.count>16){finish(@{@"Error":@"Invalid input sequence step events."});return;}
+            for(id event in events) {
+                if(![event isKindOfClass:NSDictionary.class]||![@[@"abs",@"btn",@"key"] containsObject:event[@"type"]]||![event[@"data"] isKindOfClass:NSDictionary.class]) {
+                    finish(@{@"Error":@"Invalid guest input event."});return;
+                }
+            }
+            double delayMs=0;
+            id rawDelay=rawStep[@"DelayMs"];
+            if(rawDelay) {
+                if(![rawDelay isKindOfClass:NSNumber.class]){finish(@{@"Error":@"Invalid step delay."});return;}
+                delayMs=[rawDelay doubleValue];
+                if(!(delayMs>=0&&delayMs<=1000)){finish(@{@"Error":@"Step delay must be between 0 and 1000 ms."});return;}
+            }
+            totalDelayMs+=delayMs;
+            if(totalDelayMs>15000){finish(@{@"Error":@"Input sequence total delay exceeds 15000 ms."});return;}
+            [validated addObject:@{@"Events":events,@"DelayMs":@(delayMs)}];
+        }
+        if([command[@"Focus"] boolValue]) {
+            [NSApp activateIgnoringOtherApps:YES];
+            [self.window makeKeyAndOrderFront:nil];
+            [self.window makeFirstResponder:self.displayView];
+        }
+        __weak VIMSession *weakSelf=self;
+        NSMutableSet<NSString *> *heldKeys=[NSMutableSet set];
+        NSMutableSet<NSString *> *heldButtons=[NSMutableSet set];
+        __block void (^runStep)(NSUInteger)=nil;
+        __block BOOL completed=NO;
+        void (^releaseHeld)(VIMMetalView *)=^(VIMMetalView *view){
+            if(!view.inputHandler||(!heldKeys.count&&!heldButtons.count))return;
+            NSMutableArray *cleanup=[NSMutableArray array];
+            for(NSString *code in heldKeys)[cleanup addObject:@{@"type":@"key",@"data":@{@"down":@NO,@"key":@{@"type":@"qcode",@"data":code}}}];
+            for(NSString *btn in heldButtons)[cleanup addObject:@{@"type":@"btn",@"data":@{@"button":btn,@"down":@NO}}];
+            [heldKeys removeAllObjects];[heldButtons removeAllObjects];
+            if(cleanup.count)view.inputHandler(cleanup);
+        };
+        void (^execOne)(NSUInteger)=^(NSUInteger index){
+            if(completed)return;
+            VIMSession *session=weakSelf;
+            void (^handler)(NSArray *)=session.displayView.inputHandler;
+            if(!session||!session.task.running||!handler) {
+                completed=YES;
+                if(session&&session.displayView)releaseHeld(session.displayView);
+                runStep=nil;
+                finish(@{@"Error":@"The guest stopped accepting input mid-sequence."});
+                return;
+            }
+            NSArray *events=validated[index][@"Events"];
+            for(NSDictionary *ev in events) {
+                NSString *type=ev[@"type"]; NSDictionary *data=ev[@"data"];
+                if([type isEqual:@"key"]) {
+                    NSString *qc=data[@"key"][@"data"];
+                    if([qc isKindOfClass:NSString.class]) {
+                        if([data[@"down"] boolValue])[heldKeys addObject:qc]; else [heldKeys removeObject:qc];
+                    }
+                } else if([type isEqual:@"btn"]) {
+                    NSString *btn=data[@"button"];
+                    if([btn isKindOfClass:NSString.class]) {
+                        if([data[@"down"] boolValue])[heldButtons addObject:btn]; else [heldButtons removeObject:btn];
+                    }
+                }
+            }
+            handler(events);
+            if(index+1>=validated.count) {
+                completed=YES;
+                runStep=nil;
+                finish(@{@"Executed":@(validated.count)});
+                return;
+            }
+            runStep(index+1);
+        };
+        runStep=^(NSUInteger index){
+            if(completed)return;
+            double delayMs=[validated[index][@"DelayMs"] doubleValue];
+            if(delayMs<=0)execOne(index);
+            else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delayMs*NSEC_PER_MSEC)),dispatch_get_main_queue(),^{execOne(index);});
+        };
+        runStep(0);
+        return;
     }
     if([command[@"Action"] isEqual:@"clipboard"]) {
         NSNumber *enabled=command[@"Enabled"];NSError *error=nil;
@@ -4921,9 +5053,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSError *error=nil;if(![VIMSession openMachine:self.machine error:&error])VIMPresentError(error,self.window);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
+    [self.displayView releaseInputCapture];
     if(self.networkStarting){[self cleanUp];return YES;}
     if(!self.task.running)return YES;
-    [self.displayView releasePressedKeys];
     NSAlert *alert=[NSAlert new];alert.messageText=self.machine.windowsGuest?@"Close this virtual machine’s window?":VIMLocalized(@"session.close-this-mac-s-window", @"Close this Mac’s window?");
     VIMSetAppAlertIcon(alert);
     alert.informativeText=self.machine.windowsGuest?[NSString stringWithFormat:@"Keep it running in the background, or shut down %@. Save your work inside %@ before shutting down. You can return to it from the library.",VIMOperatingSystemName(self.machine.guest),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this Mac before shutting down. You can return to it from the library.");
@@ -5119,6 +5251,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.handoffTimer invalidate];self.handoffTimer=nil;
     [self.guestTimer invalidate];self.guestTimer=nil;[self.guestAgent close];
     [self.statusTimer invalidate];self.statusTimer=nil;
+    [self.diagnosticTimer invalidate];self.diagnosticTimer=nil;
     [self.performanceTimer invalidate];self.performanceTimer=nil;
     [self.thumbnailTimer invalidate];self.thumbnailTimer=nil;
     if(self.performancePopover.shown)[self.performancePopover close];
