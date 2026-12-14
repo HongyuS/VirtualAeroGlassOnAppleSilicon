@@ -198,7 +198,7 @@ typedef struct {
     bool last_tr_single;
     bool hw_bp_ok, hw_bp_active;
     CpuidCacheEntry cpuid_cache[16];
-    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
+    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0, cpuid_lma;
     u8 fx_area[832] __attribute__((aligned(16))); // fxsave/xsave save formats, one at a time
     // Directory entries this vCPU cleared in its own address space from a 32-bit kernel, kept for it as a TLB keeps them
     // until its next CR0, CR3 or CR4 write or INVLPG: see pt_retain_begin. pt_old is the slot's value before the store being applied.
@@ -6164,6 +6164,11 @@ static void handle_data_abort(bool lower) {
         } else if (reg == 0xb0 && !a.load) { // hybrid LAPIC EOI fast path (legacy non-vapic mode)
             hybrid_apic_eoi_fast(0);
             c->stat_mmio_vm++;
+        } else if (c->hybrid && a.load && reg >= 0x100 && reg <= 0x170 && !(reg & 15) &&
+                   !__atomic_load_n(&c->hybrid_apic_vapic, __ATOMIC_ACQUIRE)) {
+            // Hybrid LAPIC ISR MMIO fast read: c->apic_isr is authoritative across QEMU ack and deferred fast EOI.
+            r = c->apic_isr[(reg - 0x100) >> 4];
+            c->stat_mmio_vm++;
         } else if (reg == 0x300 || reg == 0x310) { // the kernel reads both and writes both for each IPI, and only the last write needs QEMU
             if (a.load)
                 r = reg == 0x300 ? c->apic_icr_lo : c->apic_icr_hi;
@@ -6211,6 +6216,12 @@ static void handle_data_abort(bool lower) {
             c->stat_mmio++;
             hostcall(HC_MMIO);
             r = c->req_r[0];
+            // QEMU's IRR excludes fast IPIs posted to EL1. Observe both
+            // pending sets without consuming or moving a posted interrupt.
+            if (c->hybrid && a.load && reg >= 0x200 && reg <= 0x270 && !(reg & 15)) {
+                u32 word = (reg - 0x200) >> 4;
+                r |= c->apic_irr[word] | __atomic_load_n(&c->apic_host_irr[word], __ATOMIC_ACQUIRE);
+            }
         }
         arm_finish(&a, r);
         return;
@@ -7126,6 +7137,20 @@ static void note_apply(u32 fr) {
     }
 }
 
+static void notes_drain_ring_locked(void) {
+    u32 head = __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE);
+    u32 tail = __atomic_load_n(&c0->note_tail, __ATOMIC_RELAXED);
+    while (tail != head) {
+        u32 v = __atomic_load_n(&c0->note_ring_ext[tail % NOTE_RING_EXT_LEN], __ATOMIC_ACQUIRE);
+        if (!v)
+            break; // reserved, not stored yet: never advance tail past an unwritten slot
+        __atomic_store_n(&c0->note_ring_ext[tail % NOTE_RING_EXT_LEN], 0, __ATOMIC_RELEASE);
+        tail++;
+        __atomic_store_n(&c0->note_tail, tail, __ATOMIC_RELEASE);
+        note_apply(v - 1u);
+    }
+}
+
 // One ring for the VM, in the first context, and any vCPU may drain it. A note is only looked at on the way out of the monitor, and what reaches the monitor first is not
 // a guest that has acted on the write: that takes an interrupt or a serialising instruction, which come through here.
 static void notes_drain(void) {
@@ -7134,57 +7159,45 @@ static void notes_drain(void) {
         return;
     u64 observed_at = c->profile_mmu_observations ? RSR(cntvct_el0) : 0;
     mon_lock();
-    // Overflow: drain exact recorded frames from the 2-level overflow bitmap (plus any pending ring slots)
-    // instead of rescanning and invalidating every PI_CODE/PI_PT frame in guest RAM.
+    notes_drain_ring_locked();
+    // Overflow: drain exact recorded frames from the 2-level overflow bitmap (looping while note_overflow
+    // re-asserts) instead of rescanning all of guest RAM or jumping note_tail past in-flight ring slots.
     if (__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE)) {
         u64 before_code = c->stat_note_code, before_tables = c->stat_note_pt;
         if (observed_at)
             c->note_rescans.active_start_ticks = observed_at + c->tsc_counter_offset;
-        __atomic_store_n(&c0->note_overflow, 0, __ATOMIC_SEQ_CST);
-        u32 head = __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE);
-        for (u32 i = 0; i < NOTE_RING_EXT_LEN; i++) {
-            u32 v = __atomic_exchange_n(&c0->note_ring_ext[i], 0, __ATOMIC_ACQ_REL);
-            if (v)
-                note_apply(v - 1);
-        }
-        __atomic_store_n(&c0->note_tail, head, __ATOMIC_RELEASE);
         u64 *note_l0 = (u64 *)PRIV(OFF_NOTE_BITMAP);
         u64 *note_l1 = (u64 *)PRIV(OFF_NOTE_L1);
         u32 max_fr = (u32)(c->ram_size >> 12);
         u32 l1_words = ((max_fr + 4095u) >> 12);
-        for (u32 w1 = 0; w1 < l1_words; w1++) {
-            u64 b1 = __atomic_load_n(&note_l1[w1], __ATOMIC_RELAXED);
-            if (!b1)
-                continue;
-            b1 = __atomic_exchange_n(&note_l1[w1], 0, __ATOMIC_ACQ_REL);
-            while (b1) {
-                u32 idx1 = (u32)__builtin_ctzll(b1);
-                b1 &= b1 - 1;
-                u32 w0 = (w1 << 6) | idx1;
-                u64 b0 = __atomic_exchange_n(&note_l0[w0], 0, __ATOMIC_ACQ_REL);
-                while (b0) {
-                    u32 idx0 = (u32)__builtin_ctzll(b0);
-                    b0 &= b0 - 1;
-                    u32 fr = (w0 << 6) | idx0;
-                    if (fr < max_fr && (page_info[fr] & (PI_CODE | PI_PT)))
-                        note_apply(fr);
+        do {
+            __atomic_store_n(&c0->note_overflow, 0, __ATOMIC_SEQ_CST);
+            for (u32 w1 = 0; w1 < l1_words; w1++) {
+                if (!__atomic_load_n(&note_l1[w1], __ATOMIC_SEQ_CST))
+                    continue;
+                u64 b1 = __atomic_exchange_n(&note_l1[w1], 0ULL, __ATOMIC_SEQ_CST);
+                while (b1) {
+                    u32 idx1 = (u32)__builtin_ctzll(b1);
+                    b1 &= b1 - 1ULL;
+                    u32 w0 = (w1 << 6) | idx1;
+                    u64 b0 = __atomic_exchange_n(&note_l0[w0], 0ULL, __ATOMIC_SEQ_CST);
+                    while (b0) {
+                        u32 idx0 = (u32)__builtin_ctzll(b0);
+                        b0 &= b0 - 1ULL;
+                        u32 fr = (w0 << 6) | idx0;
+                        if (fr < max_fr && (page_info[fr] & (PI_CODE | PI_PT)))
+                            note_apply(fr);
+                    }
                 }
             }
-        }
+            notes_drain_ring_locked();
+        } while (__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE));
         mon_unlock();
         if (observed_at)
             engine_note_rescan_record(&c->note_rescans,
                 observed_at + c->tsc_counter_offset, RSR(cntvct_el0) - observed_at,
                 c->stat_note_code - before_code, c->stat_note_pt - before_tables);
         return;
-    }
-    u32 head = __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE);
-    while (c0->note_tail != head) {
-        u32 v = __atomic_exchange_n(&c0->note_ring_ext[c0->note_tail % NOTE_RING_EXT_LEN], 0, __ATOMIC_ACQ_REL);
-        if (!v)
-            break; // reserved, not stored yet: its kick comes after the store
-        note_apply(v - 1);
-        __atomic_store_n(&c0->note_tail, c0->note_tail + 1, __ATOMIC_RELEASE);
     }
     mon_unlock();
 }
@@ -8456,8 +8469,8 @@ static void do_popf(void) {
 }
 
 // Unsupported CR4 bits stop rather than half work. VME (bit 0) only affects VM86 mode (which is refused to TCG). MCE, PCE, FSGSBASE and OSXSAVE ask nothing of this monitor: it raises no machine checks, and rdpmc,
-// {rd,wr}{fs,gs}base and the xsave family stop anyway, where CR4 is checked by whoever runs them.
-#define CR4_OK ((1ULL << 0) | (1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 16) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
+// {rd,wr}{fs,gs}base and the xsave family stop anyway, where CR4 is checked by whoever runs them. UMIP (bit 11) is enforced natively in EL1/EL0.
+#define CR4_OK ((1ULL << 0) | (1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 11) | (1ULL << 16) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
 
 #define DR6_BD      (1ULL << 13)
 #define DR6_FIXED_1 0xffff0ff0ULL
@@ -9516,6 +9529,14 @@ static bool msr_is_hv_range(u32 m) {
     return hv_active() && m >= 0x40000000u && m <= 0x400001FFu;
 }
 
+static bool msr_is_spec_read(u32 m) {
+    return (m == 0x10au || m == 0x48u) && c->msr_arch_capabilities != 0;
+}
+
+static bool msr_is_spec_write(u32 m) {
+    return (m == 0x48u || m == 0x49u || m == 0x10au) && c->msr_arch_capabilities != 0;
+}
+
 // Read-only thermal, RAPL, C-state residency, and perf-limit MSRs that return 0 in QEMU TCG.
 // Handled directly in EL1 (with CPL==0 enforced) to avoid HC_RDMSR exits from monitoring tools.
 static bool msr_is_zero_read(u32 m) {
@@ -9606,6 +9627,18 @@ static bool rdmsr(u32 m, u64 *v) {
         case MSR_TSC_DEADLINE:
             *v = c->apic_tsc_deadline;
             return true;
+        case 0x10au: // MSR_IA32_ARCH_CAPABILITIES
+            if (c->msr_arch_capabilities != 0) {
+                *v = c->msr_arch_capabilities;
+                return true;
+            }
+            break;
+        case 0x48u: // MSR_IA32_SPEC_CTRL
+            if (c->msr_arch_capabilities != 0) {
+                *v = c->msr_spec_ctrl;
+                return true;
+            }
+            break;
     }
     c->req_a[0] = m;
     hostcall(HC_RDMSR);
@@ -9667,6 +9700,25 @@ static bool wrmsr(u32 m, u64 v) {
             c->apic_base = v & 0xFFFFF000ULL;
             c->apic_enabled = (v >> 11) & 1;
             return true;
+        case 0x48u: // MSR_IA32_SPEC_CTRL (IBRS | STIBP | SSBD | BHI_DIS_S)
+            if (c->msr_arch_capabilities != 0) {
+                if (v & ~0x407ULL)
+                    return false;
+                c->msr_spec_ctrl = v;
+                return true;
+            }
+            break;
+        case 0x49u: // MSR_IA32_PRED_CMD (IBPB): write-only fast NOP in EL1
+            if (c->msr_arch_capabilities != 0) {
+                if (v & ~1ULL)
+                    return false;
+                return true;
+            }
+            break;
+        case 0x10au: // MSR_IA32_ARCH_CAPABILITIES: read-only
+            if (c->msr_arch_capabilities != 0)
+                return false;
+            break;
         case MSR_TSC_DEADLINE: {
             c->apic_tsc_deadline = v;
             if (((c->apic_lvt_timer >> 17) & 3) == 2) {
@@ -10595,10 +10647,12 @@ static void mon_sync_body(void) {
                 // here at every call but this one. So a leaf asked again with no call between has the answer the host would give. Leaves
                 // 4xxxxxxx are calls with effects, VIMV among them: never kept, and they drop the rest.
                 u32 leaf = (u32)c->x[0], subleaf = (u32)c->x[1];
-                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0) {
+                u64 lma = (c->efer >> 10) & 1ULL;
+                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0 || lma != me->cpuid_lma) {
                     me->cpuid_stamp++;
                     me->cpuid_cr4 = c->cr4;
                     me->cpuid_xcr0 = c->xcr0;
+                    me->cpuid_lma = lma;
                 }
                 u8 osx = (u8)((c->cr4 >> 18) & 1);
                 u32 slot = (leaf ^ (leaf >> 4) ^ (subleaf * 31u)) & 15u;
@@ -10656,7 +10710,7 @@ static void mon_sync_body(void) {
                     c->x[2] = 0;
                     break;
                 }
-                if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr)) {
+                if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr) && !msr_is_spec_read(msr)) {
                     if (msr >= 0x800 && msr <= 0x83F && c->apic_enabled && c->apic_x2apic) {
                         if (vapic_read_reg((msr - 0x800) << 4, &v, true)) {
                             c->x[0] = (u32)v;
@@ -10693,7 +10747,7 @@ static void mon_sync_body(void) {
                     x86_gp0();
                     break;
                 }
-                if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr)) {
+                if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr) && !msr_is_spec_write(msr)) {
                     if (msr >= 0x800 && msr <= 0x83F && c->apic_enabled && c->apic_x2apic) {
                         if (!vapic_write_reg((msr - 0x800) << 4, val, true))
                             x86_gp0();
@@ -10774,10 +10828,18 @@ static void mon_sync_body(void) {
                 c->idtr_limit = (u32)c->x[R_S1];
                 break;
             case SVC_SGDT:
+                if (c->cpl > 0 && (c->cr4 & (1ULL << 11))) {
+                    x86_gp0();
+                    break;
+                }
                 c->x[R_S0] = c->gdtr_base;
                 c->x[R_S1] = c->gdtr_limit;
                 break;
             case SVC_SIDT:
+                if (c->cpl > 0 && (c->cr4 & (1ULL << 11))) {
+                    x86_gp0();
+                    break;
+                }
                 c->x[R_S0] = c->idtr_base;
                 c->x[R_S1] = c->idtr_limit;
                 break;
@@ -10814,6 +10876,10 @@ static void mon_sync_body(void) {
                 break;
             }
             case SVC_STR:
+                if (c->cpl > 0 && (c->cr4 & (1ULL << 11))) {
+                    x86_gp0();
+                    break;
+                }
                 c->x[R_S0] = c->tr;
                 break;
             case SVC_LLDT: {
@@ -10847,6 +10913,10 @@ static void mon_sync_body(void) {
                 break;
             }
             case SVC_SLDT:
+                if (c->cpl > 0 && (c->cr4 & (1ULL << 11))) {
+                    x86_gp0();
+                    break;
+                }
                 c->x[R_S0] = c->ldtr;
                 break;
             case SVC_MOV_SEG_READ:
@@ -10868,6 +10938,7 @@ static void mon_sync_body(void) {
                     u32 seq1 = __atomic_load_n(&c0->pm_tmr_seq, __ATOMIC_ACQUIRE);
                     u32 en = __atomic_load_n(&c0->pm_tmr_enabled, __ATOMIC_ACQUIRE);
                     u64 base_ns = __atomic_load_n(&c0->pm_tmr_base_ns, __ATOMIC_ACQUIRE);
+                    u64 floor_tick = __atomic_load_n(&c0->pm_tmr_floor_tick, __ATOMIC_ACQUIRE);
                     u32 seq2 = __atomic_load_n(&c0->pm_tmr_seq, __ATOMIC_ACQUIRE);
                     if (!(seq1 & 1u) && seq1 == seq2 && en) {
                         u64 host_ns = (RSR(cntvct_el0) + c->tsc_counter_offset) * 125 / 3;
@@ -10879,6 +10950,8 @@ static void mon_sync_body(void) {
                             u64 rem = ns - sec * 1000000000ULL;
                             ticks = sec * 3579545ULL + (rem * 3579545ULL) / 1000000000ULL;
                         }
+                        if (ticks < floor_tick)
+                            ticks = floor_tick;
                         c->x[R_S0] = (u32)(ticks & 0xffffffu);
                         break;
                     }

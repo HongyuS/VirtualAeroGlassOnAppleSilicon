@@ -389,18 +389,21 @@ def assemble_matrix(tmp_dir: Path):
     )
     out = subprocess.check_output(["objdump", "-d", "--no-show-raw-insn", str(obj_path)], text=True)
     raw = subprocess.check_output(["objdump", "-d", str(obj_path)], text=True)
-    # Parse label -> hex bytes of first instruction
+    # Parse label -> full hex bytes of the case's single instruction.
+    # llvm-objdump emits standalone prefix lines (e.g. `f0  lock`) and wraps
+    # long encodings across multiple lines, so accumulate every byte line until
+    # the next label.
     hex_by_case = {}
     cur = None
     for line in raw.splitlines():
-        m = re.match(r"^[0-9a-f]+\s+<_case_(\d+)>:", line)
+        m = re.match(r"^[0-9a-f]+\s+<_case_(\d+|end)>:", line)
         if m:
-            cur = int(m.group(1))
+            cur = None if m.group(1) == "end" else int(m.group(1))
             continue
-        if cur is not None and cur not in hex_by_case:
+        if cur is not None:
             m2 = re.match(r"^\s*[0-9a-f]+:\s+((?:[0-9a-f]{2}\s+)+)", line)
             if m2:
-                hex_by_case[cur] = re.sub(r"\s+", "", m2.group(1))
+                hex_by_case[cur] = hex_by_case.get(cur, "") + re.sub(r"\s+", "", m2.group(1))
     return hex_by_case
 
 
@@ -433,12 +436,30 @@ def scan_binary_corpus(probe_bin: Path, paths, max_insns_per_bin: int = 80000):
             continue
         batch = []
         insns_seen = 0
+        pending_hx = ""
+        standalone_prefixes = {"lock", "rep", "repz", "repe", "repnz", "repne", "data16", "cs", "ds", "es", "fs", "gs", "ss"}
         for line in proc.stdout:
             m = re.match(r"^\s*[0-9a-f]+:\s+((?:[0-9a-f]{2}\s+)+)\s*(.*)$", line)
             if not m:
+                pending_hx = ""
                 continue
             hx = re.sub(r"\s+", "", m.group(1))
-            mnem = m.group(2).strip().split()[0] if m.group(2).strip() else "?"
+            rest = m.group(2).strip()
+            if not rest:
+                # Wrapped byte continuation of previous instruction.
+                if batch:
+                    tag, prev_hx, cpl, compat, avx = batch[-1]
+                    merged = prev_hx + hx
+                    if len(merged) <= 30:
+                        idx_s, mnem_s, _ = tag.split("|", 2)
+                        batch[-1] = (f"{idx_s}|{mnem_s}|{merged}", merged, cpl, compat, avx)
+                continue
+            mnem = rest.split()[0]
+            if mnem in standalone_prefixes and len(rest.split()) == 1:
+                pending_hx += hx
+                continue
+            hx = pending_hx + hx
+            pending_hx = ""
             if len(hx) == 0 or len(hx) > 30 or mnem.startswith("."):
                 continue
             batch.append((f"{insns_seen}|{mnem}|{hx}", hx, 3, 0, 1))

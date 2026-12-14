@@ -113,12 +113,13 @@ void engine_ctx_set_hpet(void *ctx, bool enabled, uint64_t base_ns) {
     __atomic_store_n(&c->hpet_seq, seq + 2, __ATOMIC_RELEASE);
 }
 
-void engine_ctx_set_pm_tmr(void *ctx, bool enabled, uint64_t base_ns) {
+void engine_ctx_set_pm_tmr(void *ctx, bool enabled, uint64_t base_ns, uint64_t floor_tick) {
     EngineCtx *c = ctx;
     uint32_t seq = __atomic_load_n(&c->pm_tmr_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&c->pm_tmr_seq, seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&c->pm_tmr_enabled, enabled ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&c->pm_tmr_base_ns, base_ns, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->pm_tmr_floor_tick, floor_tick, __ATOMIC_RELEASE);
     __atomic_store_n(&c->pm_tmr_seq, seq + 2, __ATOMIC_RELEASE);
 }
 
@@ -131,10 +132,14 @@ void engine_ctx_apic_eoi_ptrs(void *ctx, uint32_t **isr, uint32_t **tmr, uint32_
 }
 
 // Puts each frame of a written range that holds code or page tables on the monitor's list. True if there were any: the vCPU then needs a kick.
+// Uses unconditional SEQ_CST 2-level bitmap publication + bounded CAS reservation on note_head so full-ring
+// overflow neither leaves permanent zero holes nor misses concurrent lower-frame writes.
 bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t gpa, uint64_t bytes) {
     EngineCtx *c = ctx;
     bool any = false;
-    uint64_t top = gpa + bytes < c->ram_size ? gpa + bytes : c->ram_size;
+    if (!bytes || gpa >= c->ram_size)
+        return false;
+    uint64_t top = (bytes < c->ram_size - gpa) ? (gpa + bytes) : c->ram_size;
     uint8_t *priv = (uint8_t *)ctx - OFF_CTX;
     uint64_t *note_l0 = (uint64_t *)(priv + OFF_NOTE_BITMAP);
     uint64_t *note_l1 = (uint64_t *)(priv + OFF_NOTE_L1);
@@ -143,16 +148,23 @@ bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t g
         if (!(__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & (PI_CODE | PI_PT)))
             continue;
         any = true;
-        uint32_t slot = __atomic_fetch_add(&c->note_head, 1, __ATOMIC_ACQ_REL);
-        uint32_t depth = slot - __atomic_load_n(&c->note_tail, __ATOMIC_ACQUIRE);
-        if (depth >= NOTE_RING_EXT_LEN / 2) {
-            __atomic_fetch_or(&note_l0[fr >> 6], 1ULL << (fr & 63), __ATOMIC_RELEASE);
-            __atomic_fetch_or(&note_l1[fr >> 12], 1ULL << ((fr >> 6) & 63), __ATOMIC_RELEASE);
+        // Publish 2-level bitmap bits with SEQ_CST before ring reservation or overflow flag
+        // so concurrent overflow drains can never miss fr.
+        __atomic_fetch_or(&note_l0[fr >> 6], 1ULL << (fr & 63u), __ATOMIC_SEQ_CST);
+        __atomic_fetch_or(&note_l1[fr >> 12], 1ULL << ((fr >> 6) & 63u), __ATOMIC_SEQ_CST);
+        uint32_t head = __atomic_load_n(&c->note_head, __ATOMIC_ACQUIRE);
+        for (;;) {
+            uint32_t tail = __atomic_load_n(&c->note_tail, __ATOMIC_ACQUIRE);
+            if ((uint32_t)(head - tail) >= NOTE_RING_EXT_LEN) {
+                __atomic_store_n(&c->note_overflow, 1, __ATOMIC_SEQ_CST);
+                break;
+            }
+            if (__atomic_compare_exchange_n(&c->note_head, &head, head + 1u, true,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&c->note_ring_ext[head % NOTE_RING_EXT_LEN], fr + 1u, __ATOMIC_RELEASE);
+                break;
+            }
         }
-        if (depth >= NOTE_RING_EXT_LEN)
-            __atomic_store_n(&c->note_overflow, 1, __ATOMIC_RELEASE);
-        else
-            __atomic_store_n(&c->note_ring_ext[slot % NOTE_RING_EXT_LEN], fr + 1, __ATOMIC_RELEASE);
     }
     return any;
 }

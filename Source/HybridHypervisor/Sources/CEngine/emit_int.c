@@ -3385,17 +3385,19 @@ static void emit_rle_fill_upto63(int dst_reg, int len_reg, int fill_reg) {
 
 static void emit_string(const Insn *in, int live) {
     int sz = in->sz, sub = in->sub, ls = log2sz(sz);
-    if ((in->addr32 && !tr_compat) || in->addr16 || in->seg) {
+    if (in->addr16 || in->seg) {
         emit_stop(in->rip, "string instruction with an address-size or segment override");
         return;
     }
-    int sf = !tr_compat;
+    bool addr32_64 = (!tr_compat && in->addr32);
+    int cnt_sf = (!tr_compat && !in->addr32) ? 1 : 0;
+    int sf = cnt_sf;
     u32 *start = tr_cc;
     u32 *skip = 0;
-    Addr rsi = {.base = 6}, rdi = {.base = 7};
+    Addr rsi = {.base = addr32_64 ? S3 : 6}, rdi = {.base = addr32_64 ? AD : 7};
     u32 *const_done = NULL, *const_done_bwd = NULL, *const_done_rle = NULL, *const_done_pg_rle = NULL;
     bool skip_dyn_fast = false;
-    if (in->rep && ((tr_const_gpr_mask >> 1) & 1u) && (sub == 0 || sub == 2)) {
+    if (in->rep && !addr32_64 && ((tr_const_gpr_mask >> 1) & 1u) && (sub == 0 || sub == 2)) {
         u64 cnt = tr_compat ? (u32)tr_const_gpr[1] : tr_const_gpr[1];
         if (cnt == 0)
             return;
@@ -3692,7 +3694,7 @@ static void emit_string(const Insn *in, int live) {
         u32 *swar_br_stop = NULL;
         u32 *cmps_swar_mismatch = NULL;
         u32 *cmps_swar_eq_done = NULL;
-        if (in->rep == 0xF2 && sub == 4 && sz == 1 && !tr_no_bulk_rep) {
+        if (in->rep == 0xF2 && sub == 4 && sz == 1 && !tr_no_bulk_rep && !addr32_64) {
             tr_ad_cache_forget();
             u32 *to_byte_neg = tr_cc;
             tbz(1, S4, 63, 0);
@@ -3730,7 +3732,7 @@ static void emit_string(const Insn *in, int live) {
             *to_byte_page |= ((u32)(tr_cc - to_byte_page) & 0x7ffffu) << 5;
             *swar_rem |= ((u32)(tr_cc - swar_rem) & 0x7ffffu) << 5;
             *swar_pg2 |= ((u32)(tr_cc - swar_pg2) & 0x7ffffu) << 5;
-        } else if (in->rep == 0xF3 && sub == 1 && sz == 1 && !tr_no_bulk_rep) {
+        } else if (in->rep == 0xF3 && sub == 1 && sz == 1 && !tr_no_bulk_rep && !addr32_64) {
             u32 *c_neg = tr_cc;
             tbz(1, S4, 63, 0);
             lsr_imm(sf, S2, 1, 3);
@@ -3773,6 +3775,12 @@ static void emit_string(const Insn *in, int live) {
             *c_pg2 |= ((u32)(tr_cc - c_pg2) & 0x3fffu) << 5;
         }
         u32 *elem = tr_cc;
+        if (addr32_64) {
+            tr_ad_cache_forget();
+            if (sub == 1)
+                mov_reg(0, S3, 6); // zero-extend ESI without mutating RSI before memop
+            mov_reg(0, AD, 7);     // zero-extend EDI without mutating RDI before memop
+        }
         if (sub == 4) {
             ldst(1, sz, S0, rdi);
             add_reg(sf, 0, 0, 7, 7, S4, 0);
@@ -3855,15 +3863,17 @@ static void emit_string(const Insn *in, int live) {
     u32 *pos_fast_entry = NULL;
     if (in->rep && !skip_dyn_fast) {
         skip = tr_cc;
-        cbz(0, 1, 1, 0);
+        cbz(0, cnt_sf, 1, 0);
     }
-    if (in->rep && !skip_dyn_fast && !tr_no_bulk_rep && (sub == 0 || sub == 2)) {
+    if (in->rep && !skip_dyn_fast && !tr_no_bulk_rep && !addr32_64 && (sub == 0 || sub == 2)) {
         // Preload DF before length branching; keep DF==+1 (<64B) fast path active in both 64-bit and 32-bit compat.
         E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
         neg_df = tr_cc;
         tbz(1, S4, 63, 0); // tbnz S4, #63 -> generic loop on DF == -1
         if (tr_compat) {
-            // Fast DF==+1 paths (bulk, 8B inline, post-index tail) advance 64-bit x6/x7: fall back on 4 GB wrap.
+            // Fast DF==+1 paths (bulk, 8B inline, post-index tail) advance 64-bit x6/x7 and use x1:
+            // zero-extend ECX before 64-bit checks and fall back on 4 GB wrap.
+            mov_reg(0, 1, 1);
             add_reg(1, 0, 0, S0, 7, 1, ls);
             lsr_imm(1, S0, S0, 32);
             wraps[0] = tr_cc;
@@ -3991,6 +4001,13 @@ static void emit_string(const Insn *in, int live) {
     if (ls)
         lsl_imm(1, S4, S4, ls);
     u32 *element = tr_cc;
+    if (addr32_64) {
+        tr_ad_cache_forget();
+        if (sub == 0 || sub == 1 || sub == 3)
+            mov_reg(0, S3, 6); // zero-extend ESI without mutating RSI before memop
+        if (sub == 0 || sub == 1 || sub == 2 || sub == 4)
+            mov_reg(0, AD, 7); // zero-extend EDI without mutating RDI before memop
+    }
     switch (sub) {
         case 0: // movs
             ldst(1, sz, S2, rsi);
@@ -4027,10 +4044,10 @@ static void emit_string(const Insn *in, int live) {
             break;
     }
     if (in->rep) {
-        add_imm(1, 1, 0, 1, 1, 1);
+        add_imm(cnt_sf, 1, 0, 1, 1, 1);
         // Registers are exact after every element; check for interrupts at start every 16 elements.
         gen_done = tr_cc;
-        cbz(0, 1, 1, 0);
+        cbz(0, cnt_sf, 1, 0);
         and_imm_w(S0, 1, 15);
         cbz(1, 0, S0, (int)(element - tr_cc));
         b_rel((int)((const_done ? gen_start : start) - tr_cc));

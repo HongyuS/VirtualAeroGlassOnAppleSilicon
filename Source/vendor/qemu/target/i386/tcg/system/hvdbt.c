@@ -63,7 +63,7 @@
 #define HVDBT_KERNEL_ADDR_MIN 0xffff800000000000ULL
 /* What the monitor's CR4_OK allows. */
 #define ENGINE_CR4 (CR4_VME_MASK | CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
-                    CR4_OSXMMEXCPT_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK | CR4_FSGSBASE_MASK)
+                    CR4_OSXMMEXCPT_MASK | CR4_UMIP_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK | CR4_FSGSBASE_MASK)
 #define OTHER_INTERRUPTS (CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI | CPU_INTERRUPT_INIT | CPU_INTERRUPT_SIPI | CPU_INTERRUPT_MCE)
 
 static struct {
@@ -77,6 +77,8 @@ static struct {
     bool hpet_fast;
     bool pm_tmr_synced;
     bool pm_tmr_fast;
+    uint64_t pm_tmr_last_base_ns;
+    uint64_t pm_tmr_floor_tick;
     uint64_t qos_busy_mask;
     uint32_t qos_compute_active;
     uint64_t qos_idle_since_ns;
@@ -356,11 +358,22 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
     return v;
 }
 
+static inline uint64_t hvdbt_ns_to_pm_tmr_ticks(int64_t virt_ns)
+{
+    if (virt_ns <= 0) {
+        return 0;
+    }
+    uint64_t ns = (uint64_t)virt_ns;
+    uint64_t sec = ns / 1000000000ULL;
+    uint64_t rem = ns - sec * 1000000000ULL;
+    return sec * 3579545ULL + (rem * 3579545ULL) / 1000000000ULL;
+}
+
 /* Calibrate the monitor's HPET main counter fast path against QEMU's HPET (0xfed000f0, 10 ns/tick).
- * Caller holds BQL and hv.engine is valid. Disabled cleanly if -no-hpet, HPET_CFG_ENABLE==0, or ENGINE_HPET_FAST=0. */
+ * Caller holds BQL and hv.engine is valid. Disabled cleanly if -no-hpet, HPET_CFG_ENABLE==0, paused, or ENGINE_HPET_FAST=0. */
 static bool hvdbt_sync_hpet(void)
 {
-    if (!hv.engine || !hv.hpet_fast) {
+    if (!hv.engine || !hv.hpet_fast || !runstate_is_running()) {
         if (hv.engine) {
             engine_set_hpet(hv.engine, false, 0);
         }
@@ -398,9 +411,9 @@ static bool hvdbt_sync_hpet(void)
 /* Calibrate the monitor's ACPI PM1a timer fast path (port 0x608, 3579545 Hz) against QEMU's acpi-tmr. */
 static bool hvdbt_sync_pm_tmr(void)
 {
-    if (!hv.engine || !hv.pm_tmr_fast) {
+    if (!hv.engine || !hv.pm_tmr_fast || !runstate_is_running()) {
         if (hv.engine) {
-            engine_set_pm_tmr(hv.engine, false, 0);
+            engine_set_pm_tmr(hv.engine, false, 0, hv.pm_tmr_floor_tick);
         }
         return false;
     }
@@ -414,7 +427,7 @@ static bool hvdbt_sync_pm_tmr(void)
         is_pm_tmr = name && !strcmp(name, "acpi-tmr");
     }
     if (!is_pm_tmr) {
-        engine_set_pm_tmr(hv.engine, false, 0);
+        engine_set_pm_tmr(hv.engine, false, 0, hv.pm_tmr_floor_tick);
         return false;
     }
     uint64_t t0 = mach_absolute_time();
@@ -422,8 +435,44 @@ static bool hvdbt_sync_pm_tmr(void)
     uint64_t t1 = mach_absolute_time();
     uint64_t host_ns = (t0 + (t1 - t0) / 2) * 125 / 3;
     uint64_t base_ns = (uint64_t)virt_ns - host_ns;
-    engine_set_pm_tmr(hv.engine, true, base_ns);
+    uint64_t floor_tick = hvdbt_ns_to_pm_tmr_ticks(virt_ns);
+    if (hv.pm_tmr_floor_tick > floor_tick) {
+        floor_tick = hv.pm_tmr_floor_tick;
+    }
+    if (hv.pm_tmr_synced) {
+        uint64_t t1_ns = t1 * 125 / 3;
+        uint64_t prev_tick = hvdbt_ns_to_pm_tmr_ticks((int64_t)(t1_ns + hv.pm_tmr_last_base_ns));
+        if (prev_tick > floor_tick) {
+            floor_tick = prev_tick;
+        }
+    }
+    hv.pm_tmr_last_base_ns = base_ns;
+    hv.pm_tmr_floor_tick = floor_tick;
+    engine_set_pm_tmr(hv.engine, true, base_ns, floor_tick);
     return true;
+}
+
+/* Invalidate fast timer calibrations whenever QEMU pauses/stops so resume recalibrates against
+ * QEMU_CLOCK_VIRTUAL instead of extrapolating stale host offsets across paused time. */
+static void hvdbt_vm_state_change(void *opaque, bool running, RunState state)
+{
+    (void)opaque;
+    (void)state;
+    if (!running) {
+        if (hv.pm_tmr_synced) {
+            uint64_t now_ns = mach_absolute_time() * 125 / 3;
+            uint64_t prev_tick = hvdbt_ns_to_pm_tmr_ticks((int64_t)(now_ns + hv.pm_tmr_last_base_ns));
+            if (prev_tick > hv.pm_tmr_floor_tick) {
+                hv.pm_tmr_floor_tick = prev_tick;
+            }
+        }
+        hv.hpet_synced = false;
+        hv.pm_tmr_synced = false;
+        if (hv.engine) {
+            engine_set_hpet(hv.engine, false, 0);
+            engine_set_pm_tmr(hv.engine, false, 0, hv.pm_tmr_floor_tick);
+        }
+    }
 }
 
 static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t value)
@@ -788,6 +837,17 @@ static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
     }
 }
 
+static void hvdbt_fill_cpuid16(uint32_t out[4])
+{
+    uint32_t base_mhz = 0;
+    uint32_t max_mhz = 0;
+    x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
+    out[0] = base_mhz & 0xffffu;
+    out[1] = max_mhz & 0xffffu;
+    out[2] = max_mhz > 0 ? 100u : 0u;
+    out[3] = 0;
+}
+
 static inline void hvdbt_apply_cpuid_overrides(CPUX86State *env, uint32_t leaf,
                                                uint32_t out[4])
 {
@@ -804,24 +864,51 @@ static inline void hvdbt_apply_cpuid_overrides(CPUX86State *env, uint32_t leaf,
         x86_host_freq_get_cpuid15(env->user_tsc_khz,
                                   &out[0], &out[1], &out[2], &out[3]);
     } else if (leaf == 0x16 && !custom_tsc) {
-        uint32_t base_mhz = 0;
-        uint32_t max_mhz = 0;
-        x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
-        out[0] = base_mhz & 0xffffu;
-        out[1] = max_mhz & 0xffffu;
-        out[2] = max_mhz > 0 ? 100u : 0u;
-        out[3] = 0;
+        hvdbt_fill_cpuid16(out);
     } else if (leaf == 0x80000007) {
         out[3] |= (1u << 8); /* Invariant TSC: Apple Silicon cntvct_el0 is constant-rate */
     }
+}
+
+static void hvdbt_query_cpuid(CPUX86State *env, uint32_t leaf, uint32_t subleaf,
+                            uint32_t out[4])
+{
+    bool custom_tsc = env->user_tsc_khz > 0;
+    uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
+    bool raised_basic = env->cpuid_level < min_level;
+    bool clamped_basic = raised_basic &&
+                         ((leaf > min_level && leaf < 0x40000000u) ||
+                          (leaf >= 0x80000000u && leaf < 0xC0000000u &&
+                           leaf > env->cpuid_xlevel) ||
+                          (leaf >= 0xC0000000u && leaf > env->cpuid_xlevel2));
+
+    /* Intel SDM Vol. 2A: out-of-range basic/extended leaves clamp to the
+     * highest advertised basic leaf (min_level when HVDBT raises CPUID(0).EAX),
+     * while unimplemented leaves within the advertised range read as zero. */
+    if (clamped_basic) {
+        memset(out, 0, 4 * sizeof(*out));
+        if (min_level == 0x16u) {
+            hvdbt_fill_cpuid16(out);
+        } else {
+            x86_host_freq_get_cpuid15(env->user_tsc_khz,
+                                      &out[0], &out[1], &out[2], &out[3]);
+        }
+        return;
+    }
+
+    if (leaf > env->cpuid_level && leaf <= min_level) {
+        memset(out, 0, 4 * sizeof(*out));
+    } else {
+        cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    }
+    hvdbt_apply_cpuid_overrides(env, leaf, out);
 }
 
 static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
 {
     CPUState *cs = opaque;
     CPUX86State *env = cpu_env(cs);
-    cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
-    hvdbt_apply_cpuid_overrides(env, leaf, out);
+    hvdbt_query_cpuid(env, leaf, subleaf, out);
 }
 
 static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
@@ -837,8 +924,7 @@ static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64
     (void)cpl;
     env->cr[4] = cr4;
     env->xcr0 = xcr0;
-    cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
-    hvdbt_apply_cpuid_overrides(env, leaf, out);
+    hvdbt_query_cpuid(env, leaf, subleaf, out);
 }
 
 static int hvdbt_qos_policy(void)
@@ -1701,6 +1787,11 @@ static void hvdbt_put_state(CPUState *cs)
     if (!hv.pm_tmr_synced) {
         hv.pm_tmr_synced = hvdbt_sync_pm_tmr();
     }
+    {
+        uint64_t arch_cap = (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES)
+                            ? env->features[FEAT_ARCH_CAPABILITIES] : 0;
+        engine_set_spec_msrs(HV(cs)->engine, arch_cap, env->spec_ctrl);
+    }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
     uint32_t khz = x86_host_freq_tsc_khz(env->user_tsc_khz);
@@ -1815,6 +1906,9 @@ static void hvdbt_get_state(CPUState *cs)
     env->sysenter_esp = lma ? s.sysenter_esp : (uint32_t)s.sysenter_esp;
     env->sysenter_eip = lma ? s.sysenter_eip : (uint32_t)s.sysenter_eip;
     env->kernelgsbase = s.kernel_gs_base;
+    if (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES) {
+        env->spec_ctrl = engine_get_spec_ctrl(HV(cs)->engine);
+    }
     env->tsc_aux = s.tsc_aux;
     env->gdt.base = lma ? s.gdt_base : (uint32_t)s.gdt_base;
     env->gdt.limit = s.gdt_limit;
@@ -2051,9 +2145,11 @@ static void hvdbt_reset(void *opaque)
     engine_forget_all(hv.engine);
     hv.hpet_synced = false;
     hv.pm_tmr_synced = false;
+    hv.pm_tmr_last_base_ns = 0;
+    hv.pm_tmr_floor_tick = 0;
     if (hv.engine) {
         engine_set_hpet(hv.engine, false, 0);
-        engine_set_pm_tmr(hv.engine, false, 0);
+        engine_set_pm_tmr(hv.engine, false, 0, 0);
     }
     if (hvdbt_qos_policy() == 0) {
         __atomic_store_n(&hv.qos_busy_mask, 0ULL, __ATOMIC_SEQ_CST);
@@ -2153,6 +2249,7 @@ static bool hvdbt_create(CPUState *cs)
         flatview_for_each_range(address_space_to_flatview(&address_space_memory), hvdbt_mark_device, ms);
     }
     qemu_register_reset(hvdbt_reset, NULL);
+    qemu_add_vm_change_state_handler(hvdbt_vm_state_change, NULL);
     __atomic_store_n(&hv.engine, engine, __ATOMIC_RELEASE);
     if (!getenv("LC_HVDBT_NO_DIRECT")) {
         BQL_LOCK_GUARD();
