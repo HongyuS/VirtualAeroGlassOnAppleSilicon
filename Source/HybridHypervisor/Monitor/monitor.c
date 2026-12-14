@@ -10881,6 +10881,7 @@ static void mon_sync_body(void) {
                     u32 seq1 = __atomic_load_n(&c0->pm_tmr_seq, __ATOMIC_ACQUIRE);
                     u32 en = __atomic_load_n(&c0->pm_tmr_enabled, __ATOMIC_ACQUIRE);
                     u64 base_ns = __atomic_load_n(&c0->pm_tmr_base_ns, __ATOMIC_ACQUIRE);
+                    u64 floor_tick = __atomic_load_n(&c0->pm_tmr_floor_tick, __ATOMIC_ACQUIRE);
                     u32 seq2 = __atomic_load_n(&c0->pm_tmr_seq, __ATOMIC_ACQUIRE);
                     if (!(seq1 & 1u) && seq1 == seq2 && en) {
                         u64 host_ns = (RSR(cntvct_el0) + c->tsc_counter_offset) * 125 / 3;
@@ -10892,6 +10893,8 @@ static void mon_sync_body(void) {
                             u64 rem = ns - sec * 1000000000ULL;
                             ticks = sec * 3579545ULL + (rem * 3579545ULL) / 1000000000ULL;
                         }
+                        if (ticks < floor_tick)
+                            ticks = floor_tick;
                         c->x[R_S0] = (u32)(ticks & 0xffffffu);
                         break;
                     }

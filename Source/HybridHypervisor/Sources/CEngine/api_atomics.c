@@ -113,12 +113,13 @@ void engine_ctx_set_hpet(void *ctx, bool enabled, uint64_t base_ns) {
     __atomic_store_n(&c->hpet_seq, seq + 2, __ATOMIC_RELEASE);
 }
 
-void engine_ctx_set_pm_tmr(void *ctx, bool enabled, uint64_t base_ns) {
+void engine_ctx_set_pm_tmr(void *ctx, bool enabled, uint64_t base_ns, uint64_t floor_tick) {
     EngineCtx *c = ctx;
     uint32_t seq = __atomic_load_n(&c->pm_tmr_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&c->pm_tmr_seq, seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&c->pm_tmr_enabled, enabled ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&c->pm_tmr_base_ns, base_ns, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->pm_tmr_floor_tick, floor_tick, __ATOMIC_RELEASE);
     __atomic_store_n(&c->pm_tmr_seq, seq + 2, __ATOMIC_RELEASE);
 }
 

@@ -608,6 +608,8 @@ typedef struct {
     // Per-vCPU spill slots for fused AES-NI chains with >8 distinct memory round keys
     // so preloading all keys before mutating dst[] stays strictly in v24..v31 without touching v16..v23 (V_YMM_HI).
     uint64_t aes_key_scratch[9][2] __attribute__((aligned(16)));
+    // Monotonic floor (full ticks) for the hybrid ACPI PM-Timer EL1 fast path (published under pm_tmr_seq). Append-only.
+    uint64_t pm_tmr_floor_tick;
 } EngineCtx;
 
 #define MON_FP_RES_X87_BIT    1

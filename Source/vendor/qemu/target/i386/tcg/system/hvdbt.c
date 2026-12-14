@@ -77,6 +77,8 @@ static struct {
     bool hpet_fast;
     bool pm_tmr_synced;
     bool pm_tmr_fast;
+    uint64_t pm_tmr_last_base_ns;
+    uint64_t pm_tmr_floor_tick;
     uint64_t qos_busy_mask;
     uint32_t qos_compute_active;
     uint64_t qos_idle_since_ns;
@@ -356,11 +358,22 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
     return v;
 }
 
+static inline uint64_t hvdbt_ns_to_pm_tmr_ticks(int64_t virt_ns)
+{
+    if (virt_ns <= 0) {
+        return 0;
+    }
+    uint64_t ns = (uint64_t)virt_ns;
+    uint64_t sec = ns / 1000000000ULL;
+    uint64_t rem = ns - sec * 1000000000ULL;
+    return sec * 3579545ULL + (rem * 3579545ULL) / 1000000000ULL;
+}
+
 /* Calibrate the monitor's HPET main counter fast path against QEMU's HPET (0xfed000f0, 10 ns/tick).
- * Caller holds BQL and hv.engine is valid. Disabled cleanly if -no-hpet, HPET_CFG_ENABLE==0, or ENGINE_HPET_FAST=0. */
+ * Caller holds BQL and hv.engine is valid. Disabled cleanly if -no-hpet, HPET_CFG_ENABLE==0, paused, or ENGINE_HPET_FAST=0. */
 static bool hvdbt_sync_hpet(void)
 {
-    if (!hv.engine || !hv.hpet_fast) {
+    if (!hv.engine || !hv.hpet_fast || !runstate_is_running()) {
         if (hv.engine) {
             engine_set_hpet(hv.engine, false, 0);
         }
@@ -398,9 +411,9 @@ static bool hvdbt_sync_hpet(void)
 /* Calibrate the monitor's ACPI PM1a timer fast path (port 0x608, 3579545 Hz) against QEMU's acpi-tmr. */
 static bool hvdbt_sync_pm_tmr(void)
 {
-    if (!hv.engine || !hv.pm_tmr_fast) {
+    if (!hv.engine || !hv.pm_tmr_fast || !runstate_is_running()) {
         if (hv.engine) {
-            engine_set_pm_tmr(hv.engine, false, 0);
+            engine_set_pm_tmr(hv.engine, false, 0, hv.pm_tmr_floor_tick);
         }
         return false;
     }
@@ -414,7 +427,7 @@ static bool hvdbt_sync_pm_tmr(void)
         is_pm_tmr = name && !strcmp(name, "acpi-tmr");
     }
     if (!is_pm_tmr) {
-        engine_set_pm_tmr(hv.engine, false, 0);
+        engine_set_pm_tmr(hv.engine, false, 0, hv.pm_tmr_floor_tick);
         return false;
     }
     uint64_t t0 = mach_absolute_time();
@@ -422,8 +435,44 @@ static bool hvdbt_sync_pm_tmr(void)
     uint64_t t1 = mach_absolute_time();
     uint64_t host_ns = (t0 + (t1 - t0) / 2) * 125 / 3;
     uint64_t base_ns = (uint64_t)virt_ns - host_ns;
-    engine_set_pm_tmr(hv.engine, true, base_ns);
+    uint64_t floor_tick = hvdbt_ns_to_pm_tmr_ticks(virt_ns);
+    if (hv.pm_tmr_floor_tick > floor_tick) {
+        floor_tick = hv.pm_tmr_floor_tick;
+    }
+    if (hv.pm_tmr_synced) {
+        uint64_t t1_ns = t1 * 125 / 3;
+        uint64_t prev_tick = hvdbt_ns_to_pm_tmr_ticks((int64_t)(t1_ns + hv.pm_tmr_last_base_ns));
+        if (prev_tick > floor_tick) {
+            floor_tick = prev_tick;
+        }
+    }
+    hv.pm_tmr_last_base_ns = base_ns;
+    hv.pm_tmr_floor_tick = floor_tick;
+    engine_set_pm_tmr(hv.engine, true, base_ns, floor_tick);
     return true;
+}
+
+/* Invalidate fast timer calibrations whenever QEMU pauses/stops so resume recalibrates against
+ * QEMU_CLOCK_VIRTUAL instead of extrapolating stale host offsets across paused time. */
+static void hvdbt_vm_state_change(void *opaque, bool running, RunState state)
+{
+    (void)opaque;
+    (void)state;
+    if (!running) {
+        if (hv.pm_tmr_synced) {
+            uint64_t now_ns = mach_absolute_time() * 125 / 3;
+            uint64_t prev_tick = hvdbt_ns_to_pm_tmr_ticks((int64_t)(now_ns + hv.pm_tmr_last_base_ns));
+            if (prev_tick > hv.pm_tmr_floor_tick) {
+                hv.pm_tmr_floor_tick = prev_tick;
+            }
+        }
+        hv.hpet_synced = false;
+        hv.pm_tmr_synced = false;
+        if (hv.engine) {
+            engine_set_hpet(hv.engine, false, 0);
+            engine_set_pm_tmr(hv.engine, false, 0, hv.pm_tmr_floor_tick);
+        }
+    }
 }
 
 static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t value)
@@ -2088,9 +2137,11 @@ static void hvdbt_reset(void *opaque)
     engine_forget_all(hv.engine);
     hv.hpet_synced = false;
     hv.pm_tmr_synced = false;
+    hv.pm_tmr_last_base_ns = 0;
+    hv.pm_tmr_floor_tick = 0;
     if (hv.engine) {
         engine_set_hpet(hv.engine, false, 0);
-        engine_set_pm_tmr(hv.engine, false, 0);
+        engine_set_pm_tmr(hv.engine, false, 0, 0);
     }
     if (hvdbt_qos_policy() == 0) {
         __atomic_store_n(&hv.qos_busy_mask, 0ULL, __ATOMIC_SEQ_CST);
@@ -2190,6 +2241,7 @@ static bool hvdbt_create(CPUState *cs)
         flatview_for_each_range(address_space_to_flatview(&address_space_memory), hvdbt_mark_device, ms);
     }
     qemu_register_reset(hvdbt_reset, NULL);
+    qemu_add_vm_change_state_handler(hvdbt_vm_state_change, NULL);
     __atomic_store_n(&hv.engine, engine, __ATOMIC_RELEASE);
     if (!getenv("LC_HVDBT_NO_DIRECT")) {
         BQL_LOCK_GUARD();
