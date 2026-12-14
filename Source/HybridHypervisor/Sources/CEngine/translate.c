@@ -3776,6 +3776,196 @@ static void detect_peel_mmx_loop_spill(const Insn *list, int loop_L, int loop_R,
     }
 }
 
+static bool ymm_op_drops_cache(const Insn *in) {
+    u8 op = in->op;
+    if (op == OP_VEX)
+        return tr_vex_cache_preserved_slots(in) == 0;
+    return op == OP_SSE || op == OP_X87 || op == OP_LDMXCSR || op == OP_STMXCSR ||
+           op == OP_FXSAVE || op == OP_FXRSTOR || op == OP_XSAVE || op == OP_XRSTOR ||
+           op == OP_STRING || op == OP_JCC || op == OP_JRCXZ || op == OP_JMP ||
+           op == OP_JMPI || op == OP_CALL || op == OP_CALLI || op == OP_RET ||
+           op == OP_FAR || is_monitor_or_stop_op(op);
+}
+
+// O(N) backward pass over [ph_lo..ph_hi] computing per-instruction Belady next-use distances
+// and rewrite-before-flush masks for YMM8..15.
+static void compute_ymm_hints(const Insn *list, int ph_lo, int ph_hi, const bool *is_target,
+                              int loop_L, u8 ph_kind, YmmInsnHint *hints) {
+    u16 next_rd[8], next_wr[8];
+    for (int r = 0; r < 8; r++) {
+        next_rd[r] = 0xFFFFu;
+        next_wr[r] = 0xFFFFu;
+    }
+    for (int i = ph_hi; i >= ph_lo; i--) {
+        const Insn *in = &list[i];
+        u8 rw_mask = 0;
+        for (int r = 0; r < 8; r++) {
+            hints[i].next_use[r] = next_rd[r];
+            if (next_wr[r] <= 11u)
+                rw_mask |= (u8)(1u << r);
+        }
+        hints[i].rewrite_mask = rw_mask;
+
+        // Advance distances by 1 for instruction i - 1.
+        for (int r = 0; r < 8; r++) {
+            if (next_rd[r] < 0xFFFEu) next_rd[r]++;
+            if (next_wr[r] < 0xFFFEu) next_wr[r]++;
+        }
+
+        if (ymm_op_drops_cache(in)) {
+            for (int r = 0; r < 8; r++) {
+                next_rd[r] = 0xFFFFu;
+                next_wr[r] = 0xFFFFu;
+            }
+        } else if (in->op == OP_VEX) {
+            u8 rd = 0, wr = 0;
+            bool full_wr = false;
+            tr_vex_ymm8_15_access(in, &rd, &wr, &full_wr);
+            for (int r = 0; r < 8; r++) {
+                if (((wr >> r) & 1u) && full_wr)
+                    next_rd[r] = 0xFFFFu;
+                if ((rd >> r) & 1u)
+                    next_rd[r] = 1u;
+                if ((wr >> r) & 1u)
+                    next_wr[r] = 1u;
+            }
+        }
+        // Any non-cache-safe or faulting instruction flushes dirty slots BEFORE executing,
+        // so writes from i - 1 or earlier cannot defer past instruction i.
+        if (!tr_vex_is_cache_safe_nonfaulting(in)) {
+            for (int r = 0; r < 8; r++)
+                next_wr[r] = 0xFFFFu;
+        }
+        // A CFG join before instruction i resets non-pinned cache state before i executes.
+        bool cfg_join = is_target[i] && !(i == loop_L && ph_kind == 2);
+        if (cfg_join) {
+            for (int r = 0; r < 8; r++) {
+                next_rd[r] = 0xFFFFu;
+                next_wr[r] = 0xFFFFu;
+            }
+        }
+    }
+}
+
+// Detect live-in (loop-carried / loop-invariant) YMM8..15 registers inside a unique inner loop
+// [loop_L..loop_R] that can be pinned CLEAN (write-through) in {v26..v31} across Pass 1 iterations.
+static int detect_peel_ymm_loop(const Insn *list, int loop_L, int loop_R, const bool *is_target,
+                                u8 *out_regs) {
+    int max_slots = 6;
+    u8 uncond_killed = 0;
+    u8 live_in = 0;
+    u16 rd_cnt[8] = {0}, wr_cnt[8] = {0};
+    bool prefix_open = true;
+
+    for (int k = loop_L; k <= loop_R; k++) {
+        const Insn *kin = &list[k];
+        if (k > loop_L && is_target[k])
+            prefix_open = false;
+        u8 op = kin->op;
+        if (op == OP_SSE || op == OP_X87 || op == OP_LDMXCSR || op == OP_STMXCSR ||
+            op == OP_FXSAVE || op == OP_FXRSTOR || op == OP_XSAVE || op == OP_XRSTOR ||
+            op == OP_STRING || op == OP_CALL || op == OP_CALLI || op == OP_RET ||
+            op == OP_FAR || is_monitor_or_stop_op(op))
+            return 0;
+        if (op == OP_VEX) {
+            int keep = tr_vex_cache_preserved_slots(kin);
+            if (keep < max_slots)
+                max_slots = keep;
+            if (max_slots == 0)
+                return 0;
+            u8 rd = 0, wr = 0;
+            bool full_wr = false;
+            tr_vex_ymm8_15_access(kin, &rd, &wr, &full_wr);
+            for (int r = 0; r < 8; r++) {
+                if ((rd >> r) & 1u) {
+                    rd_cnt[r]++;
+                    if (!((uncond_killed >> r) & 1u))
+                        live_in |= (u8)(1u << r);
+                }
+                if ((wr >> r) & 1u) {
+                    wr_cnt[r]++;
+                    if (prefix_open && full_wr)
+                        uncond_killed |= (u8)(1u << r);
+                }
+            }
+        }
+        if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP)
+            prefix_open = false;
+    }
+
+    if (!live_in || max_slots <= 0)
+        return 0;
+
+    // Rank live-in registers by read frequency (ties: read-only constants first).
+    u8 order[8];
+    int ncand = 0;
+    for (int r = 0; r < 8; r++) {
+        if ((live_in >> r) & 1u)
+            order[ncand++] = (u8)r;
+    }
+    for (int a = 0; a < ncand; a++) {
+        for (int b = a + 1; b < ncand; b++) {
+            int ra = order[a], rb = order[b];
+            bool b_better = (rd_cnt[rb] > rd_cnt[ra]) ||
+                            (rd_cnt[rb] == rd_cnt[ra] && wr_cnt[rb] == 0 && wr_cnt[ra] > 0);
+            if (b_better) {
+                order[a] = (u8)rb;
+                order[b] = (u8)ra;
+            }
+        }
+    }
+
+    int cnt = ncand < max_slots ? ncand : max_slots;
+    // Guarantee every VEX instruction inside the loop has enough dynamic scratch slots
+    // for any unpinned YMM8..15 operands so Pass 1 never falls back to flush_and_drop().
+    while (cnt > 0) {
+        u8 pin_bits = 0;
+        for (int s = 0; s < cnt; s++)
+            pin_bits |= (u8)(1u << order[s]);
+        int dyn_avail = max_slots - cnt;
+        bool slack_ok = true;
+        for (int k = loop_L; k <= loop_R; k++) {
+            const Insn *kin = &list[k];
+            if (kin->op != OP_VEX || !kin->vex_l)
+                continue;
+            u8 rd = 0, wr = 0;
+            bool full_wr = false;
+            tr_vex_ymm8_15_access(kin, &rd, &wr, &full_wr);
+            u8 unpinned_used = (u8)((rd | wr) & ~pin_bits);
+            if (!unpinned_used)
+                continue;
+            int nunp = __builtin_popcount((unsigned)unpinned_used);
+            int map = kin->vex_map, opc = kin->opc, pfx = kin->pfx;
+            bool is_fma = (map == 2 && pfx == 0x66 &&
+                           ((opc >= 0x98 && opc <= 0x9E) || (opc >= 0xA8 && opc <= 0xAE) || (opc >= 0xB8 && opc <= 0xBE)) &&
+                           ((opc & 1) == 0));
+            bool is_madd = (map == 1 && pfx == 0x66 && (opc == 0xF5 || opc == 0xE4 || opc == 0xE5));
+            bool is_shuf = (map == 1 && pfx == 0x66 && opc == 0x70 && kin->rm_reg);
+            bool is_vblend = (map == 3 && pfx == 0x66 && (opc == 0x4A || opc == 0x4B || opc == 0x4C));
+            int need = 0;
+            if (is_fma)
+                need = nunp;
+            else if (is_madd)
+                need = nunp >= 2 ? 1 : 0;
+            else if (is_shuf)
+                need = ((rd & ~pin_bits) != 0) ? 1 : 0;
+            else if (is_vblend)
+                need = nunp >= 2 ? 1 : 0;
+            if (need > dyn_avail) {
+                slack_ok = false;
+                break;
+            }
+        }
+        if (slack_ok)
+            break;
+        cnt--;
+    }
+
+    for (int s = 0; s < cnt; s++)
+        out_regs[s] = (u8)(8 + order[s]);
+    return cnt;
+}
+
 static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool single) {
     (void)view;
     u64 t0 = tr_timing ? mach_absolute_time() : 0;
@@ -4558,6 +4748,43 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                                    &peel_mmx_loop_spill_mm, &peel_mmx_loop_tail_idx);
     }
 
+    u8 peel_ymm_regs[6] = {0};
+    int peel_ymm_cnt = 0;
+    if (tr_opt_ymm_cache && !single && !tr_compat && tr_has_avx &&
+        has_unique_loop && peel_neon_touched && (loop_R - loop_L + 1) >= 2 && (loop_R - loop_L + 1) <= 64 &&
+        (pc_map_used[cur_part] + (u32)(count + (loop_R - loop_L + 1) + 8) <= first_map_part + max_pcmap_part)) {
+        // Verify unique single back-edge to loop_L and loop safety (matching peel_self_loop rules).
+        int y_back = 0;
+        bool y_ok = true;
+        for (int k = loop_L; k <= loop_R; k++) {
+            u8 op = list[k].op;
+            if (op == OP_CALL || op == OP_CALLI || op == OP_JMPI || op == OP_RET ||
+                op == OP_X87 || op == OP_STRING || op == OP_PUSH || op == OP_POP ||
+                op == OP_PUSHA || op == OP_LEAVE || op == OP_ENTER ||
+                op == OP_POPF || op == OP_BAD || op == OP_UD || is_monitor_or_stop_op(op)) {
+                y_ok = false;
+                break;
+            }
+            if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) {
+                if (tgt_idx[k] == loop_L)
+                    y_back++;
+                else if (tgt_idx[k] >= 0 && (tgt_idx[k] < loop_L || (tgt_idx[k] > loop_L && tgt_idx[k] <= k))) {
+                    y_ok = false;
+                    break;
+                }
+            }
+            if (k + 1 < count && !is_uncond_term_op(op) && list[k].next != list[k + 1].rip && fall_idx[k] == loop_L)
+                y_back++;
+        }
+        if (y_ok && y_back > 0 && y_back <= 16) {
+            peel_ymm_cnt = detect_peel_ymm_loop(list, loop_L, loop_R, is_target, peel_ymm_regs);
+            if (peel_ymm_cnt > 0)
+                peel_self_loop = true;
+        }
+    }
+
+    static YmmInsnHint ymm_hints[MAX_INSNS];
+
     typedef struct {
         int lo, hi;
         u8 kind; // 0 = normal/prologue, 1 = peel_pass0, 2 = peel_pass1, 3 = epilogue
@@ -4579,6 +4806,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     u32 *mmx_epilogue_fix_site = NULL;
     u32 *run_done = NULL;
     int run_end = -1;
+    u32 *ymm_last_pcmap_cc = NULL;
     for (int ph = 0; ph < nphases; ph++) {
         int ph_lo = phases[ph].lo, ph_hi = phases[ph].hi;
         u8 ph_kind = phases[ph].kind;
@@ -4586,15 +4814,27 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         tr_peel_loop_rip = (ph_kind == 1) ? list[loop_L].rip : 0;
         tr_peel_phase_lo = ph_lo;
 
+        if (tr_opt_ymm_cache && !single && !tr_compat && tr_has_avx)
+            compute_ymm_hints(list, ph_lo, ph_hi, is_target, loop_L, ph_kind, ymm_hints);
+
         if (ph_kind == 2) {
             deopt_active = false;
             deopt_kill = -1;
             mmx_deopt_active = false;
             mmx_deopt_kill = -1;
-            u32 *fast_entry = tr_cc;
+            u32 *preload_entry = tr_cc;
             for (int pf = 0; pf < peel_fix_count; pf++)
-                fix(peel_fix[pf].site, peel_fix[pf].form, fast_entry);
+                fix(peel_fix[pf].site, peel_fix[pf].form, preload_entry);
             peel_fix_count = 0;
+            if (peel_ymm_cnt > 0) {
+                pc_map[pc_map_used[cur_part]].arm_word = (u16)(preload_entry - start);
+                pc_map[pc_map_used[cur_part]].rip_off = (u16)(list[loop_L].rip - rip);
+                pc_map_used[cur_part]++;
+                tr_ymm_cache_emit_preload(peel_ymm_regs, peel_ymm_cnt);
+                while (((uintptr_t)tr_cc & 15) != 0)
+                    E(0xD503201Fu); // nop: 16B-align Pass 1 hot loop header (fast_entry)
+            }
+            u32 *fast_entry = tr_cc;
             last_arm = NULL;
             tr_ad_page = ~0ULL;
             tr_osxsave_checked = false;
@@ -4604,6 +4844,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             tr_sse_set_neon_touched(peel_neon_touched);
             tr_sse_set_mmx_state(peel_mmx_entered, peel_mmx_exp_mask);
             tr_alignment_restore(&peel_align);
+            if (peel_ymm_cnt > 0)
+                tr_ymm_cache_pin_loop(peel_ymm_regs, peel_ymm_cnt);
             stk_cache_forget();
             for (int h = 0; h < peel_stk_cnt; h++) {
                 stk_cache[h] = (StkSlot){
@@ -4618,12 +4860,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 (u32)(fast_entry - start) < 65000u && deopt_cnt < 255u &&
                 flag_deopt_used[cur_part] < first_deopt_part + max_deopt_part) {
                 deopt_cur = peel_hdr_fd;
-                deopt_cur.arm_lo = (u16)(fast_entry - start);
+                deopt_cur.arm_lo = (u16)(preload_entry - start);
                 deopt_kill = peel_hdr_kill;
                 deopt_active = true;
             }
             run_done = NULL;
             run_end = -1;
+            ymm_last_pcmap_cc = NULL;
         } else if (ph_kind == 3 && peel_self_loop) {
             // Entering epilogue after either Pass 0 or Pass 1: reset straight-line invariants.
             deopt_active = false;
@@ -4701,6 +4944,10 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_alignment_forget();
                 tr_track_forget();
                 tr_sse_state_forget();
+                if (ph_kind == 2 && peel_ymm_cnt > 0) {
+                    tr_sse_set_neon_touched(peel_neon_touched);
+                    tr_ymm_cache_pin_loop(peel_ymm_regs, peel_ymm_cnt);
+                }
                 byte_mask_xmm = 0;
                 if ((ph_kind == 1 || ph_kind == 2) && peel_stk_cnt > 0)
                     stk_cache_forget_non_hoisted();
@@ -4709,17 +4956,23 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
             if (tr_ymm_cache_has_dirty() &&
                 (!tr_vex_is_cache_safe_nonfaulting(in) || single || deopt_active || mmx_deopt_active ||
-                 tr_ymm_cache_dirty_run() >= 8)) {
+                 tr_ymm_cache_dirty_run() >= 12 ||
+                 (ymm_last_pcmap_cc && (tr_cc - ymm_last_pcmap_cc) >= 40))) {
                 tr_ymm_cache_flush_dirty();
             }
             if (in->op == OP_SSE || in->op == OP_X87 || in->op == OP_LDMXCSR || in->op == OP_STMXCSR ||
                 in->op == OP_FXSAVE || in->op == OP_FXRSTOR || in->op == OP_XSAVE || in->op == OP_XRSTOR ||
-                in->op == OP_STRING || in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP ||
-                in->op == OP_JMPI || in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_RET ||
-                in->op == OP_FAR || is_monitor_or_stop_op(in->op)) {
+                in->op == OP_STRING || in->op == OP_JMPI || in->op == OP_CALL || in->op == OP_CALLI ||
+                in->op == OP_RET || in->op == OP_FAR || is_monitor_or_stop_op(in->op)) {
                 tr_ymm_cache_flush_and_drop();
+            } else if (in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) {
+                if (ph_kind == 2 && peel_ymm_cnt > 0)
+                    tr_ymm_cache_drop_unpinned();
+                else
+                    tr_ymm_cache_flush_and_drop();
             }
             tr_ymm_cache_set_defer(!single && !deopt_active && !mmx_deopt_active);
+            tr_ymm_cache_set_hint((tr_opt_ymm_cache && !single && !tr_compat && tr_has_avx) ? &ymm_hints[i] : NULL);
             insn_arm[i] = tr_cc;
             if (joined)
                 tr_ad_page = ~0ULL;
@@ -4732,6 +4985,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
                 pc_map[pc_map_used[cur_part]].rip_off = (u16)(in->rip - rip);
                 pc_map_used[cur_part]++;
+                ymm_last_pcmap_cc = tr_cc;
             }
             stats.insns++;
             tr_zext32_cur = zext32_before[i];
@@ -5007,7 +5261,10 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         }
                         *br_zero |= ((u32)(tr_cc - br_zero) & 0x7ffffu) << 5;
                     }
-                    tr_ymm_cache_reset();
+                    if (ph_kind == 2 && peel_ymm_cnt > 0)
+                        tr_ymm_cache_drop_unpinned();
+                    else
+                        tr_ymm_cache_reset();
                     tr_sse_mark_neon_used();
                     insn_arm[i + 1] = NULL;
                     insn_arm[i + 2] = NULL;
@@ -6782,7 +7039,10 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             !(tr_peel_pass0 && i == ph_hi)) {
             if (tr_ymm_cache_has_dirty())
                 tr_ymm_cache_flush_dirty();
-            tr_ymm_cache_reset();
+            if (ph_kind == 2 && peel_ymm_cnt > 0)
+                tr_ymm_cache_drop_unpinned();
+            else
+                tr_ymm_cache_reset();
             u32 *back = internal_target(end_in->next, i);
             int fwd = back ? -1 : forward_target_idx(end_in->next, i);
             if (try_add_peel_fix(tr_cc, end_in->next, 1)) {

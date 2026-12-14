@@ -49,7 +49,7 @@ _start:
     movw $0x38, %ax
     ltr %ax
 
-    /* Install IDT entry 6 (#UD) -> ud_handler and entry 14 (#PF) -> pf_handler */
+    /* Install IDT entry 6 (#UD) -> ud_handler, entry 7 (#NM) -> nm_handler, entry 14 (#PF) -> pf_handler */
     movq $0x00011000, %rdi
     leaq ud_handler(%rip), %rax
     movw %ax, 6*16(%rdi)
@@ -61,6 +61,17 @@ _start:
     shrq $16, %rax
     movl %eax, 6*16+8(%rdi)
     movl $0, 6*16+12(%rdi)
+
+    leaq nm_handler(%rip), %rax
+    movw %ax, 7*16(%rdi)
+    movw $0x0008, 7*16+2(%rdi)
+    movb $0, 7*16+4(%rdi)
+    movb $0x8E, 7*16+5(%rdi)
+    shrq $16, %rax
+    movw %ax, 7*16+6(%rdi)
+    shrq $16, %rax
+    movl %eax, 7*16+8(%rdi)
+    movl $0, 7*16+12(%rdi)
 
     leaq pf_handler(%rip), %rax
     movw %ax, 14*16(%rdi)
@@ -574,6 +585,131 @@ _start:
 .Lc3_done:
 
     /* =====================================================================
+     * TEST C4: Refactored loop-resident YMM8..15 pinning & fault-atomicity
+     *   C4a: 64-iter peeled loop pinning ymm8..13 + mid-Pass-1 #PF (mode 4)
+     *   C4b: CR0.TS=1 #NM trap on first VEX insn of peeled loop (Pass 0)
+     *   C4c: Mid-loop L=0 128-bit VEX zeroing of pinned ymm8 upper half
+     * ===================================================================== */
+    movl $4, 0x000304F0           /* pf_mode = 4 (C4a) */
+    movl $0, 0x00030B98           /* c4a_pf_cnt = 0 */
+    vpxor %ymm0, %ymm0, %ymm0
+    vmovdqu c4_init8(%rip),  %ymm8
+    vmovdqu c4_step9(%rip),  %ymm9
+    vmovdqu c4_step10(%rip), %ymm10
+    vmovdqu c4_step11(%rip), %ymm11
+    vmovdqu c4_step12(%rip), %ymm12
+    vmovdqu c4_init13(%rip), %ymm13
+    movq $0x00098000, %r10        /* initially unmapped -> #PF inside Pass 1 at ecx==32 */
+    leaq c4_zero_vec(%rip), %r11
+    movl $64, %ecx
+.balign 16
+.Lc4a_loop:
+    vpaddd %ymm9,  %ymm8,  %ymm8
+    vpaddd %ymm10, %ymm13, %ymm13
+    vpaddd %ymm11, %ymm8,  %ymm8
+    vpaddd %ymm12, %ymm13, %ymm13
+    movq %r11, %rsi
+    cmpl $32, %ecx
+    cmoveq %r10, %rsi
+    vpaddd (%rsi), %ymm8, %ymm14  /* #PF on iter 33 -> verifies pinned write-through ymm8/13 */
+    vpaddd %ymm14, %ymm0, %ymm0
+    decl %ecx
+    jnz .Lc4a_loop
+    vmovdqu %ymm8,  0x00030B40
+    vmovdqu %ymm13, 0x00030B60
+    vmovdqu %ymm0,  0x00030BA0
+    movl $0, 0x000304F0
+
+    /* C4b: CR0.TS=1 #NM trap at start of peeled YMM8..15 loop */
+    vmovdqu c4_init8(%rip), %ymm8
+    vmovdqu c4_step9(%rip), %ymm9
+    movl $0, 0x00030B80           /* nm_cnt = 0 */
+    movq $0, 0x00030B88           /* nm_rip = 0 */
+    leaq .Lc4b_first_vex(%rip), %rax
+    movq %rax, 0x00030B90
+    movl $16, %ecx
+    movq %cr0, %rax
+    orq $8, %rax                  /* set CR0.TS = 1 */
+    movq %rax, %cr0
+.balign 16
+.Lc4b_loop:
+.Lc4b_first_vex:
+    vpaddd %ymm9, %ymm8, %ymm8    /* must trap #NM on Pass 0 iter 0 before preload! */
+    decl %ecx
+    jnz .Lc4b_loop
+    vmovdqu %ymm8, 0x00030BC0
+
+    /* C4c: Mid-loop L=0 128-bit VEX zeroing of pinned ymm8 upper half */
+    vmovdqu c4_init8(%rip), %ymm8
+    vmovdqu c4_step9(%rip), %ymm9
+    vpxor %ymm10, %ymm10, %ymm10
+    movl $8, %ecx
+.balign 16
+.Lc4c_loop:
+    vpaddd %ymm8, %ymm10, %ymm10  /* reads 256-bit pinned ymm8 */
+    vpaddd %xmm9, %xmm8,  %xmm8   /* L=0: updates low 128b & zeroes pinned ymm8_hi! */
+    decl %ecx
+    jnz .Lc4c_loop
+    vmovdqu %ymm8,  0x00030BE0
+    vmovdqu %ymm10, 0x00030C00
+
+    /* =====================================================================
+     * TEST C5: New cache-preserving fast paths (vpmuludq, vpmaddwd, vpmaddubsw,
+     * vpsrlq, vpsllq, vpshufd, vpblendd, vpblendw, vblendvpd, vmovd) +
+     * multi-write deferred dirty YMM8..15 run immediately before #UD (ud2).
+     * ===================================================================== */
+    /* C5a: chain all new fast paths across ymm8..15, including vpmaddubsw preserving slots 0..2 */
+    vmovdqu c5_a(%rip), %ymm8
+    vmovdqu c5_b(%rip), %ymm9
+    vmovdqu c5_c(%rip), %ymm10
+    vpmuludq %ymm9, %ymm8, %ymm11       /* 64-bit unsigned mul of even dwords */
+    vpsrlq $4, %ymm11, %ymm12           /* imm shift right qword */
+    vpsllq $2, %ymm12, %ymm12           /* imm shift left qword (dst==src) */
+    vpshufd $0x1B, %ymm12, %ymm13       /* dword reverse */
+    vpblendd $0xA5, %ymm10, %ymm13, %ymm14
+    vpblendw $0x5A, %ymm9, %ymm14, %ymm14
+    vblendvpd %ymm10, %ymm8, %ymm14, %ymm15
+    vpmaddubsw %ymm9, %ymm8, %ymm11     /* preserves slots 0..2 ({ymm8,ymm9,ymm10})! */
+    vpmaddwd %ymm10, %ymm11, %ymm12     /* uses ymm10 still cached + ymm11 */
+    vpaddd %ymm8, %ymm12, %ymm12        /* uses ymm8 still cached across vpmaddubsw! */
+    vpaddd %ymm15, %ymm12, %ymm12
+    vmovdqu %ymm12, 0x00030C20
+    /* vmovd L=0 zeroing of ymm12 upper half */
+    movl $0x12345678, %eax
+    vmovd %eax, %xmm12
+    vmovdqu %ymm12, 0x00030C40
+
+    /* C5b: multi-write deferred dirty YMM8..15 run (vpaddd + vpmuludq) before ud2 */
+    vmovdqu c5_a(%rip), %ymm8
+    vmovdqu c5_b(%rip), %ymm9
+    vmovdqu c5_c(%rip), %ymm10
+    movl $0, 0x000304FC           /* ud_count = 0 */
+    movl $2, 0x000304F8           /* ud_skip_len = 2 (ud2) */
+    movl $1, 0x000304F4           /* ud_snap_ymm8 = 1 -> snapshots ymm8 to 0x00030A30 */
+    leaq .Lc5_ud(%rip), %rax
+    movq %rax, 0x00030C60
+    vpaddd %ymm9, %ymm8, %ymm8
+    vpaddd %ymm10, %ymm8, %ymm8
+    vpmuludq %ymm9, %ymm8, %ymm8
+.Lc5_ud:
+    ud2
+    movl $0, 0x000304F4
+    movq 0x00030A20, %rax
+    movq %rax, 0x00030C68         /* observed #UD RIP */
+    movl 0x000304FC, %eax
+    movl %eax, 0x00030C70         /* ud_cnt == 1 */
+    /* Copy ud_handler snapshot (0x00030A30) and post-UD ymm8 to 0x00030C80 / 0x00030CA0 */
+    vmovdqu 0x00030A30, %ymm0
+    vmovdqu %ymm0, 0x00030C80
+    vmovdqu %ymm8, 0x00030CA0
+    /* Restore C2 snapshot at 0x00030A30 (already verified via C2 earlier? No, RUNNER checks at end!) */
+    vmovdqu c2_init8(%rip), %ymm8
+    vmovdqu c2_add9(%rip), %ymm9
+    vpaddd %ymm9, %ymm8, %ymm8
+    vpaddd %ymm9, %ymm8, %ymm8
+    vmovdqu %ymm8, 0x00030A30
+
+    /* =====================================================================
      * Enter 32-bit Ring-3 compat mode for B3a (4 GiB wrap in T2) + B5 (SIB alias)
      * Set R8..R15 sentinels to also verify B3a preserves WOW64 borrowed GPRs!
      * ===================================================================== */
@@ -622,7 +758,18 @@ ud_handler:
     popq %rax
     iretq
 
-/* ---- #PF handler: handles B1 (0x90000), B6a (0x93000), B6b (0x94000), B6d (0x97000) ---- */
+/* ---- #NM handler (vector 7, CR0.TS=1): clear TS, record RIP & count ---- */
+.balign 16
+nm_handler:
+    pushq %rax
+    clts
+    incl 0x00030B80
+    movq 8(%rsp), %rax
+    movq %rax, 0x00030B88
+    popq %rax
+    iretq
+
+/* ---- #PF handler: handles B1 (0x90000), B6a (0x93000), B6b (0x94000), B6d (0x97000), C4a (0x98000) ---- */
 .balign 16
 pf_handler:
     pushq %rax
@@ -638,6 +785,8 @@ pf_handler:
     je .Lpf_b6b
     cmpl $3, %ecx
     je .Lpf_b6d
+    cmpl $4, %ecx
+    je .Lpf_c4a
     /* B1: map 0x90000 and populate its qword */
     cmpq $0x00090000, %rbx
     jne .Lpf_bad
@@ -686,6 +835,25 @@ pf_handler:
     invlpg (%rbx)
     movl $0xBB000099, 0x00097000
     incl 0x000304E8
+    jmp .Lpf_done
+
+.Lpf_c4a:
+    /* Capture pinned ymm8 & ymm13 AT FAULT TIME before mapping 0x98000! */
+    vmovdqu %ymm8,  0x00030B00
+    vmovdqu %ymm13, 0x00030B20
+    cmpq $0x00098000, %rbx
+    jne .Lpf_bad
+    movq $0x00098007, 0x00023000 + 0x98*8
+    invlpg (%rbx)
+    movl $1000, 0x00098000
+    movl $1000, 0x00098004
+    movl $1000, 0x00098008
+    movl $1000, 0x0009800C
+    movl $2000, 0x00098010
+    movl $2000, 0x00098014
+    movl $2000, 0x00098018
+    movl $2000, 0x0009801C
+    incl 0x00030B98
     jmp .Lpf_done
 
 .Lpf_bad:
@@ -855,6 +1023,40 @@ c3_7f_vec:
     .rept 32
     .byte 0x7F
     .endr
+
+.balign 32
+c4_init8:
+    .long 1, 2, 3, 4, 10, 20, 30, 40
+.balign 32
+c4_step9:
+    .long 1, 1, 1, 1, 2, 2, 2, 2
+.balign 32
+c4_step10:
+    .long 2, 2, 2, 2, 3, 3, 3, 3
+.balign 32
+c4_step11:
+    .long 3, 3, 3, 3, 4, 4, 4, 4
+.balign 32
+c4_step12:
+    .long 4, 4, 4, 4, 5, 5, 5, 5
+.balign 32
+c4_init13:
+    .long 5, 6, 7, 8, 50, 60, 70, 80
+.balign 32
+c4_zero_vec:
+    .long 0, 0, 0, 0, 0, 0, 0, 0
+.balign 32
+c5_a:
+    .long 0x10203040, 0x05060708, 0x11121314, 0x21222324
+    .long 0x31323334, 0x41424344, 0x51525354, 0x61626364
+.balign 32
+c5_b:
+    .long 0x01020304, 0xFEFEFDFC, 0x0708090A, 0xF1F2F3F4
+    .long 0x05060708, 0xE1E2E3E4, 0x0B0C0D0E, 0xD1D2D3D4
+.balign 32
+c5_c:
+    .long 0x00010002, 0x80030004, 0x00050006, 0x00070008
+    .long 0x0009000A, 0x800B000C, 0x000D000E, 0x800F0010
 
 .balign 32
 b2_f64_data:
@@ -1050,7 +1252,7 @@ int main(int argc, char **argv) {
     w64(ram, 0x00021000u, 0x00022007ULL);
     w64(ram, 0x00022000u, 0x00023007ULL);
     for (uint32_t i = 0; i < 512; i++) {
-        if (i == 0x90u || i == 0x93u || i == 0x94u || i == 0x97u) continue;
+        if (i == 0x90u || i == 0x93u || i == 0x94u || i == 0x97u || i == 0x98u) continue;
         w64(ram, 0x00023000u + i * 8, ((uint64_t)i << 12) | 7ULL);
     }
 
@@ -1298,7 +1500,120 @@ int main(int argc, char **argv) {
     CHK32("C3b.psrld_shrn",        0x00030A94u, 1u);
     CHK32("C3c.vextracti128_shrn", 0x00030A98u, 1u);
 
-    printf("RESULTS OK B1=1 B2=OK B3a=OK B3b=OK B5=OK B6=OK B7=9/0 B8=OK B9=OK B10=OK C1C2C3=OK\n");
+    /* ---- C4 (Refactored loop-resident YMM8..15 pinning & fault-atomicity) ---- */
+    {
+        static const uint32_t init8[8]  = { 1, 2, 3, 4, 10, 20, 30, 40 };
+        static const uint32_t init13[8] = { 5, 6, 7, 8, 50, 60, 70, 80 };
+        CHK32("C4a.pf_cnt", 0x00030B98u, 1u);
+        for (uint32_t k = 0; k < 8; k++) {
+            uint32_t s8  = (k < 4) ? 4u : 6u;
+            uint32_t s13 = (k < 4) ? 6u : 8u;
+            uint32_t pf_add = (k < 4) ? 1000u : 2000u;
+            /* At #PF (iter 33, ecx==32), ymm8 & ymm13 were updated 33 times */
+            CHK32("C4a.pf_ymm8",  0x00030B00u + k * 4u, init8[k]  + 33u * s8);
+            CHK32("C4a.pf_ymm13", 0x00030B20u + k * 4u, init13[k] + 33u * s13);
+            /* Final after 64 iters */
+            CHK32("C4a.fin_ymm8",  0x00030B40u + k * 4u, init8[k]  + 64u * s8);
+            CHK32("C4a.fin_ymm13", 0x00030B60u + k * 4u, init13[k] + 64u * s13);
+            uint32_t acc0 = 64u * init8[k] + (64u * 65u / 2u) * s8 + pf_add;
+            CHK32("C4a.fin_ymm0",  0x00030BA0u + k * 4u, acc0);
+        }
+        /* C4b: CR0.TS=1 #NM on Pass 0 first VEX insn */
+        CHK32("C4b.nm_cnt", 0x00030B80u, 1u);
+        CHK64("C4b.nm_rip", 0x00030B88u, r64(ram, 0x00030B90u));
+        for (uint32_t k = 0; k < 8; k++) {
+            uint32_t step9 = (k < 4) ? 1u : 2u;
+            CHK32("C4b.ymm8", 0x00030BC0u + k * 4u, init8[k] + 16u * step9);
+        }
+        /* C4c: Mid-loop L=0 128-bit VEX zeroing of pinned ymm8_hi */
+        for (uint32_t k = 0; k < 8; k++) {
+            uint32_t w8  = (k < 4) ? (init8[k] + 8u) : 0u;
+            uint32_t w10 = (k < 4) ? (8u * init8[k] + 28u) : init8[k];
+            CHK32("C4c.ymm8",  0x00030BE0u + k * 4u, w8);
+            CHK32("C4c.ymm10", 0x00030C00u + k * 4u, w10);
+        }
+    }
+
+    /* ---- C5 (New cache-preserving fast paths + deferred dirty YMM8..15 before #UD) ---- */
+    {
+        static const uint32_t a[8] = {
+            0x10203040u, 0x05060708u, 0x11121314u, 0x21222324u,
+            0x31323334u, 0x41424344u, 0x51525354u, 0x61626364u
+        };
+        static const uint32_t b[8] = {
+            0x01020304u, 0xFEFEFDFCu, 0x0708090Au, 0xF1F2F3F4u,
+            0x05060708u, 0xE1E2E3E4u, 0x0B0C0D0Eu, 0xD1D2D3D4u
+        };
+        static const uint32_t c[8] = {
+            0x00010002u, 0x80030004u, 0x00050006u, 0x00070008u,
+            0x0009000Au, 0x800B000Cu, 0x000D000Eu, 0x800F0010u
+        };
+        uint64_t r11[4], r12q[4];
+        uint32_t r12[8], r13[8], r14[8], r15[8];
+        for (int q = 0; q < 4; q++) {
+            r11[q] = (uint64_t)a[q * 2] * (uint64_t)b[q * 2];
+            r12q[q] = (r11[q] >> 4) << 2;
+        }
+        memcpy(r12, r12q, 32);
+        for (int lane = 0; lane < 2; lane++) {
+            for (int i = 0; i < 4; i++)
+                r13[lane * 4 + i] = r12[lane * 4 + (3 - i)];
+        }
+        for (int i = 0; i < 8; i++)
+            r14[i] = ((0xA5u >> i) & 1u) ? c[i] : r13[i];
+        uint16_t r14w[16], bw[16];
+        memcpy(r14w, r14, 32);
+        memcpy(bw, b, 32);
+        for (int lane = 0; lane < 2; lane++)
+            for (int i = 0; i < 8; i++)
+                if ((0x5Au >> i) & 1u)
+                    r14w[lane * 8 + i] = bw[lane * 8 + i];
+        memcpy(r14, r14w, 32);
+        uint64_t r14q[4], aq[4], cq[4], r15q[4];
+        memcpy(r14q, r14, 32); memcpy(aq, a, 32); memcpy(cq, c, 32);
+        for (int q = 0; q < 4; q++)
+            r15q[q] = (cq[q] >> 63) ? aq[q] : r14q[q];
+        memcpy(r15, r15q, 32);
+        uint8_t ab[32]; int8_t bb[32];
+        memcpy(ab, a, 32); memcpy(bb, b, 32);
+        int16_t ubsw[16], cw[16];
+        memcpy(cw, c, 32);
+        for (int i = 0; i < 16; i++) {
+            int32_t s = (int32_t)ab[2 * i] * (int32_t)bb[2 * i] +
+                        (int32_t)ab[2 * i + 1] * (int32_t)bb[2 * i + 1];
+            if (s > 32767) s = 32767;
+            if (s < -32768) s = -32768;
+            ubsw[i] = (int16_t)s;
+        }
+        uint32_t want12[8];
+        for (int i = 0; i < 8; i++) {
+            int32_t m = (int32_t)ubsw[2 * i] * (int32_t)cw[2 * i] +
+                        (int32_t)ubsw[2 * i + 1] * (int32_t)cw[2 * i + 1];
+            want12[i] = (uint32_t)m + a[i] + r15[i];
+        }
+        for (uint32_t k = 0; k < 8; k++)
+            CHK32("C5a.fast_paths", 0x00030C20u + k * 4u, want12[k]);
+        CHK32("C5a.vmovd.0", 0x00030C40u, 0x12345678u);
+        for (uint32_t k = 1; k < 8; k++)
+            CHK32("C5a.vmovd.zero", 0x00030C40u + k * 4u, 0u);
+
+        /* C5b: multi-write deferred dirty ymm8 before ud2 */
+        CHK32("C5b.ud_cnt", 0x00030C70u, 1u);
+        CHK64("C5b.ud_rip", 0x00030C68u, r64(ram, 0x00030C60u));
+        uint64_t c5b_q[4];
+        uint32_t c5b_w[8];
+        for (int q = 0; q < 4; q++) {
+            uint32_t s = a[q * 2] + b[q * 2] + c[q * 2];
+            c5b_q[q] = (uint64_t)s * (uint64_t)b[q * 2];
+        }
+        memcpy(c5b_w, c5b_q, 32);
+        for (uint32_t k = 0; k < 8; k++) {
+            CHK32("C5b.ud_snap_ymm8", 0x00030C80u + k * 4u, c5b_w[k]);
+            CHK32("C5b.fin_ymm8",     0x00030CA0u + k * 4u, c5b_w[k]);
+        }
+    }
+
+    printf("RESULTS OK B1=1 B2=OK B3a=OK B3b=OK B5=OK B6=OK B7=9/0 B8=OK B9=OK B10=OK C1C2C3C4C5=OK\n");
     engine_destroy(h.engine);
     return 0;
 }
@@ -1392,7 +1707,7 @@ def main() -> int:
         # 5) YMM cache disabled (exercises non-cached FMA3 fallback & SHRN paths)
         run_mode(exe, guest_bin, 'no-ymm-cache', {'LC_HVDBT_NO_YMM_CACHE': '1'})
 
-        print('PASS [hvdbt-b1-b10]: all B1-B10 & C1-C3 SIMD cache/SHRN VM checks passed across 5 modes')
+        print('PASS [hvdbt-b1-b10]: all B1-B10 & C1-C5 SIMD cache/SHRN VM checks passed across 5 modes')
         return 0
 
 

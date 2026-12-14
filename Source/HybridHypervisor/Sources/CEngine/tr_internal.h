@@ -395,13 +395,23 @@ bool tr_sse_mmx_ready(int mm);
 void tr_emit_mm_store_d28(int mm);
 int emit_aes_chain(const Insn *list, int start_idx, int count, u32 **done_branch);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
+typedef struct {
+    u16 next_use[8]; // distance to next read of ymm8..15 before drop/overwrite/exit (0xFFFF = none)
+    u8 rewrite_mask; // bit r (0..7): ymm(8+r) will be written again before next flush point (safe to defer STR)
+} YmmInsnHint;
 void tr_ymm_cache_reset(void);
 bool tr_ymm_cache_has_dirty(void);
 int tr_ymm_cache_dirty_run(void);
 void tr_ymm_cache_set_defer(bool allow_defer);
+void tr_ymm_cache_set_hint(const YmmInsnHint *hint);
 void tr_ymm_cache_flush_dirty(void);
 void tr_ymm_cache_flush_and_drop(void);
+void tr_ymm_cache_drop_unpinned(void);
+void tr_ymm_cache_emit_preload(const u8 *regs, int cnt);
+void tr_ymm_cache_pin_loop(const u8 *regs, int cnt);
 bool tr_vex_is_cache_safe_nonfaulting(const Insn *in);
+int tr_vex_cache_preserved_slots(const Insn *in);
+void tr_vex_ymm8_15_access(const Insn *in, u8 *out_rd, u8 *out_wr, bool *out_full_wr);
 #define CALL_SUB_FTOL2_SSE 1
 void emit_x87(const Insn *in); // OP_X87
 void emit_x87_res(const Insn *in); // OP_X87 resident 32-bit mode
