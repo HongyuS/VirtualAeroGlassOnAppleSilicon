@@ -596,6 +596,10 @@ for control in (0x1F80, 0x3F80, 0x5F80, 0x7F80, 0x9F80, 0x1FC0, 0xFFC0):
          [f"movl ${control},64(%r15)", "ldmxcsr 64(%r15)", "ldmxcsr 64(%r15)", "cvtss2si %xmm2,%eax", "divps %xmm2,%xmm9", "stmxcsr 68(%r15)"], ALL, FP)
 
 # New forms go here, at the end: a form's index seeds its inputs, so one in the middle changes what all later ones are tried on.
+# Rosetta keeps no ES or B, so only the masked end of this compares: hybrid.c checks the word in between.
+form("x87 fldcw masks a raised flag again",
+     ["fld1", "fldz", "fdivrp", "movw $0x340,32(%r15)", "fldcw 32(%r15)", "movw $0x37F,32(%r15)", "fldcw 32(%r15)", "fnstsw 40(%r15)"],
+     ALL, X87)
 out = [".text", ".globl _fuzz_forms", ".p2align 4"]
 for i, (name, body, mask, kind) in enumerate(forms):
     out.append(f"Lf{i}:")
