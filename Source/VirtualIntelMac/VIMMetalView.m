@@ -112,9 +112,15 @@
 @property CGFloat wheelRemainderY;
 @property(nonatomic, copy, nullable) void (^pendingOccludedCapture)(NSData *_Nullable png);
 @property(nonatomic, strong, nullable) id<MTLTexture> offscreenCaptureTexture;
+@property NSImage *guestCursorImage;
+@property NSPoint guestCursorHotspotPoints;
+@property NSImageView *relativeCursorView;
+@property NSPoint relativeCursorPoint;
+@property BOOL cursorDecoupled;
 - (void)routeCapturedKey:(NSEvent *)event;
 - (BOOL)releaseKeysTapped:(NSEvent *)event;
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
+- (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative;
 - (void)cancelPendingSurface;
 - (void)drainPendingSurface;
 @end
@@ -495,6 +501,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.windowVisibilityChanged)self.windowVisibilityChanged(visible);
 }
 - (void)dealloc {
+    if(_cursorDecoupled){CGAssociateMouseAndMouseCursorPosition(true);_cursorDecoupled=NO;}
     [self setHostCursorHidden:NO];
     [self cancelPendingSurface];
     void (^pendingCapture)(NSData *)=_pendingOccludedCapture;
@@ -576,6 +583,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self refreshNativeCursor];
 }
 - (void)releaseInputCapture {
+    self.relativeMouseMode=NO;
     self.inputCaptured=NO;self.releaseArmed=NO;[self releasePressedKeys];
     self.wheelRemainderX=0;self.wheelRemainderY=0;
     if(self.pausesSystemShortcuts){VIMSetSystemShortcutsPaused(NO);self.pausesSystemShortcuts=NO;}
@@ -606,6 +614,12 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self.window makeFirstResponder:self];[self captureInput];return self.inputCaptured;
 }
 - (void)routeCapturedKey:(NSEvent *)event {
+    if(self.relativeMouseSupported&&event.type==NSEventTypeKeyDown&&
+       (event.modifierFlags&NSEventModifierFlagDeviceIndependentFlagsMask)==(NSEventModifierFlagCommand|NSEventModifierFlagShift)&&
+       [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"m"]) {
+        self.relativeMouseMode=!self.relativeMouseMode;
+        return;
+    }
     if([self releaseKeysTapped:event]) {
         [self releaseInputCapture];
         // Releasing capture alone leaves AppKit's first responder forwarding
@@ -709,13 +723,73 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     _softwareCursor=value;
     [self refreshNativeCursor];
 }
+- (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative {
+    if(relative) {
+        if(self.window) {
+            NSRect onScreen=[self.window convertRectToScreen:[self convertRect:self.bounds toView:nil]];
+            NSScreen *primary=NSScreen.screens.firstObject;
+            if(primary) {
+                CGFloat top=NSMaxY(primary.frame);
+                CGWarpMouseCursorPosition(CGPointMake(NSMidX(onScreen),top-NSMidY(onScreen)));
+            }
+        }
+        CGAssociateMouseAndMouseCursorPosition(false);
+        self.cursorDecoupled=YES;
+    } else if(self.cursorDecoupled) {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        self.cursorDecoupled=NO;
+    }
+}
+- (void)setRelativeMouseMode:(BOOL)value {
+    if(value&&(!self.relativeMouseSupported||![self canCaptureInput]))return;
+    if(_relativeMouseMode==value)return;
+    _relativeMouseMode=value;
+    if(value) {
+        CGRect frame=self.presentationLayer.frame;
+        self.relativeCursorPoint=NSMakePoint(NSMidX(frame),NSMidY(frame));
+        if(self.window){[self.window makeFirstResponder:self];[self captureInput];}
+        if(!self.inputCaptured) {
+            _relativeMouseMode=NO;
+            [self refreshNativeCursor];[self updateRelativeCursorView];
+            return;
+        }
+        [self applyRelativeMouseWarpAndAssociation:YES];
+    } else {
+        [self applyRelativeMouseWarpAndAssociation:NO];
+    }
+    [self refreshNativeCursor];[self updateRelativeCursorView];
+    if(self.relativeMouseModeObserver)self.relativeMouseModeObserver();
+}
+- (void)updateRelativeCursorView {
+    if(!self.relativeMouseMode||!self.guestCursorVisible||!self.guestCursorImage){self.relativeCursorView.hidden=YES;return;}
+    if(!self.relativeCursorView) {
+        self.relativeCursorView=[[NSImageView alloc] initWithFrame:NSZeroRect];
+        self.relativeCursorView.imageScaling=NSImageScaleNone;self.relativeCursorView.editable=NO;
+        [self addSubview:self.relativeCursorView];
+    }
+    self.relativeCursorView.image=self.guestCursorImage;
+    NSSize size=self.guestCursorImage.size;
+    self.relativeCursorView.frame=NSMakeRect(self.relativeCursorPoint.x-self.guestCursorHotspotPoints.x,
+        self.relativeCursorPoint.y-(size.height-self.guestCursorHotspotPoints.y),size.width,size.height);
+    self.relativeCursorView.hidden=NO;
+}
+- (void)setGuestCursorTrackedPosition:(NSPoint)guestPixelPosition {
+    CGSize pixels=self.guestPixelSize.width>0&&self.guestPixelSize.height>0?self.guestPixelSize:self.presentationLayer.drawableSize;
+    CGRect frame=self.presentationLayer.frame;
+    if(pixels.width<=0||pixels.height<=0||frame.size.width<=0||frame.size.height<=0)return;
+    CGFloat normalizedX=MAX(0,MIN(1,guestPixelPosition.x/pixels.width)),
+            normalizedY=MAX(0,MIN(1,guestPixelPosition.y/pixels.height));
+    self.relativeCursorPoint=NSMakePoint(frame.origin.x+normalizedX*frame.size.width,
+        frame.origin.y+(1-normalizedY)*frame.size.height);
+    if(self.relativeMouseMode)[self updateRelativeCursorView];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)setGuestCursorVisible:(BOOL)visible {
     // QEMU also reports visibility while the mouse moves. Reinstalling the
     // identical cursor invalidates AppKit's cursor rectangles and registers
     // its image with WindowServer on every report, even during window drags.
     if(_guestCursorVisible==visible)return;
-    self.cursorVisibilityUpdates++;_guestCursorVisible=visible;[self refreshNativeCursor];
+    self.cursorVisibilityUpdates++;_guestCursorVisible=visible;[self refreshNativeCursor];[self updateRelativeCursorView];
 }
 - (void)setGuestCursorPixels:(NSData *)pixels width:(NSUInteger)width height:(NSUInteger)height hotspot:(NSPoint)hotspot {
     if(!width||!height||width>256||height>256||pixels.length!=width*height*4||!isfinite(hotspot.x)||!isfinite(hotspot.y)||hotspot.x<0||hotspot.y<0||hotspot.x>=width||hotspot.y>=height)return;
@@ -726,10 +800,12 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     self.cursorPixelsPerPoint=0;[self updateGuestCursorScale];
 }
 - (void)clearGuestCursor {
-    BOOL hadState=self.guestCursor!=nil||self.cursorPixels!=nil||!self.guestCursorVisible;
+    BOOL hadState=self.guestCursor!=nil||self.cursorPixels!=nil||self.guestCursorImage!=nil||!self.guestCursorVisible;
     self.guestCursor=nil;self.cursorPixels=nil;self.cursorSize=NSZeroSize;
     self.cursorHotspot=NSZeroPoint;self.cursorPixelsPerPoint=0;
+    self.guestCursorImage=nil;self.guestCursorHotspotPoints=NSZeroPoint;
     self.guestCursorVisible=YES;
+    [self updateRelativeCursorView];
     if(hadState)[self refreshNativeCursor];
 }
 - (void)updateGuestCursorScale {
@@ -747,7 +823,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         kCGBitmapByteOrder32Little|(CGBitmapInfo)kCGImageAlphaPremultipliedFirst,provider,NULL,NO,kCGRenderingIntentDefault);
     if(cg) {
         NSImage *image=[[NSImage alloc] initWithCGImage:cg size:NSMakeSize(width/scale,height/scale)];
-        self.guestCursor=[[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(hotspot.x/scale,hotspot.y/scale)];
+        NSPoint hotspotPoints=NSMakePoint(hotspot.x/scale,hotspot.y/scale);
+        self.guestCursor=[[NSCursor alloc] initWithImage:image hotSpot:hotspotPoints];
+        self.guestCursorImage=image;self.guestCursorHotspotPoints=hotspotPoints;[self updateRelativeCursorView];
         CGImageRelease(cg);[self refreshNativeCursor];
     }
     CGColorSpaceRelease(color);CGDataProviderRelease(provider);
@@ -774,7 +852,10 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     return [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
 }
 - (NSCursor *)effectiveCursorAtPoint:(NSPoint)point {
-    if(!self.window.isKeyWindow||!NSApp.isActive||self.hiddenOrHasHiddenAncestor||![self pointInsideGuestContent:point])
+    if(!self.window.isKeyWindow||!NSApp.isActive||self.hiddenOrHasHiddenAncestor)
+        return NSCursor.arrowCursor;
+    if(self.relativeMouseMode)return [self ensureHiddenCursor];
+    if(![self pointInsideGuestContent:point])
         return NSCursor.arrowCursor;
     // Software cursor guests draw the cursor into the framebuffer. Whenever
     // mouseMoved: is driving the guest pointer inside the active guest content
@@ -801,7 +882,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         return;
     }
     BOOL active=self.window.isKeyWindow&&NSApp.isActive;
-    if(!active||![self pointInsideGuestContent:point]) {
+    if(!active||(!self.relativeMouseMode&&![self pointInsideGuestContent:point])) {
         [self setHostCursorHidden:NO];
         if(active&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
             if(NSCursor.currentCursor!=NSCursor.arrowCursor)[NSCursor.arrowCursor set];
@@ -974,6 +1055,14 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self emit:events];
 }
 - (void)mouseMoved:(NSEvent *)event {
+    if(self.relativeMouseMode) {
+        if(!self.window.isKeyWindow)return;
+        [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
+        int dx=(int)MAX(-127,MIN(127,llround(event.deltaX))),dy=(int)MAX(-127,MIN(127,llround(event.deltaY)));
+        if(dx||dy)[self emit:@[@{@"type":@"rel",@"data":@{@"axis":@"x",@"value":@(dx)}},
+                               @{@"type":@"rel",@"data":@{@"axis":@"y",@"value":@(dy)}}]];
+        return;
+    }
     if(!self.window.isKeyWindow||event.window!=self.window)return;
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];CGRect frame=self.presentationLayer.frame;
     if(frame.size.width<=0||frame.size.height<=0)return;
@@ -994,6 +1083,12 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
                  @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}]];
 }
 - (void)button:(NSString *)button event:(NSEvent *)event down:(BOOL)down {
+    if(self.relativeMouseMode) {
+        if(down&&!self.window.isKeyWindow)return;
+        [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];
+        [self emit:@[@{@"type":@"btn",@"data":@{@"button":button,@"down":@(down)}}]];
+        return;
+    }
     if(down&&(event.window!=self.window||
        !CGRectContainsPoint(self.presentationLayer.frame,[self convertPoint:event.locationInWindow fromView:nil])))return;
     [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];[self mouseMoved:event];
