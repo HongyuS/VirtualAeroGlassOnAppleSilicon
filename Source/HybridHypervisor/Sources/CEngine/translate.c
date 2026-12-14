@@ -16,6 +16,7 @@
 
 u32 *tr_cc;
 bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_has_cssc, tr_hybrid, tr_no_bulk_rep;
+bool tr_opt_ymm_cache = true, tr_opt_pmovmskb_shrn = true;
 u32 tr_x87_stubs_mask;
 u32 tr_x87_mode = X87_MODE_ACCURATE;
 bool tr_x87_turbo;
@@ -2781,23 +2782,28 @@ static void compute_muldiv_hi_live(const Insn *list, int count, const bool *is_t
     }
 }
 
-static u16 update_byte_mask_xmm(u16 mask, const Insn *in) {
+// Low 16 bits: xmm[r] (low 128b) bytes are all 0x00 or 0xFF.
+// High 16 bits (16+r): ymm[r] (full 256b) bytes are all 0x00 or 0xFF.
+static u32 update_byte_mask_xmm(u32 mask, const Insn *in) {
     switch (in->op) {
-        case OP_SSE:
+        case OP_SSE: {
+            u32 rbit = 1u << (in->reg & 15);
+            u32 ybit = 1u << (16 + (in->reg & 15));
             if (in->sub == 0) {
-                if (in->pfx == 0x66 && (in->opc == 0x74 || in->opc == 0x64))
-                    return (u16)(mask | (1u << (in->reg & 15)));
+                if (in->pfx == 0x66 && (in->opc == 0x74 || in->opc == 0x75 || in->opc == 0x76 ||
+                                        in->opc == 0x64 || in->opc == 0x65 || in->opc == 0x66))
+                    return (mask & ~ybit) | rbit;
                 if (in->rm_reg && (in->opc == 0x28 || in->opc == 0x10 || in->opc == 0x6F) &&
                     (in->pfx == 0 || in->pfx == 0x66 || (in->opc == 0x6F && in->pfx == 0xF3))) {
-                    u16 bit = (u16)((mask >> (in->rm & 15)) & 1u);
-                    mask &= (u16)~(1u << (in->reg & 15));
-                    return (u16)(mask | (bit << (in->reg & 15)));
+                    u32 bit = (mask >> (in->rm & 15)) & 1u;
+                    return (mask & ~(rbit | ybit)) | (bit << (in->reg & 15));
                 }
                 if (in->rm_reg && (in->opc == 0x29 || in->opc == 0x11 || in->opc == 0x7F) &&
                     (in->pfx == 0 || in->pfx == 0x66 || (in->opc == 0x7F && in->pfx == 0xF3))) {
-                    u16 bit = (u16)((mask >> (in->reg & 15)) & 1u);
-                    mask &= (u16)~(1u << (in->rm & 15));
-                    return (u16)(mask | (bit << (in->rm & 15)));
+                    u32 bit = (mask >> (in->reg & 15)) & 1u;
+                    u32 dm = 1u << (in->rm & 15);
+                    u32 dy = 1u << (16 + (in->rm & 15));
+                    return (mask & ~(dm | dy)) | (bit << (in->rm & 15));
                 }
                 if ((!in->rm_reg && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
                                       in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
@@ -2807,14 +2813,75 @@ static u16 update_byte_mask_xmm(u16 mask, const Insn *in) {
                     return mask;
                 if (in->opc == 0x77)
                     return 0; // emms
+            } else if (in->sub == 3 && in->pfx == 0x66 && (in->opc == 0x29 || in->opc == 0x37)) {
+                return (mask & ~ybit) | rbit; // pcmpeqq / pcmpgtq
             }
-            return (u16)(mask & ~(1u << (in->reg & 15)));
-        case OP_VEX:
-            if (in->vex_map == 1 && !in->vex_l && in->pfx == 0x66 && (in->opc == 0x74 || in->opc == 0x64))
-                return (u16)(mask | (1u << (in->reg & 15)));
+            u32 kill = rbit | ybit;
+            if (in->sub == 0 && in->rm_reg &&
+                (in->opc == 0x71 || in->opc == 0x72 || in->opc == 0x73 ||
+                 in->opc == 0x11 || in->opc == 0x29 || in->opc == 0x7F || in->opc == 0xD6)) {
+                int rm = in->rm & 15;
+                kill |= (1u << rm) | (1u << (16 + rm));
+            }
+            if (in->sub == 5 && (in->opc == 0x60 || in->opc == 0x62))
+                kill |= (1u << 0) | (1u << 16); // pcmpestrm / pcmpistrm write XMM0
+            return mask & ~kill;
+        }
+        case OP_VEX: {
+            int d = in->reg & 15;
+            u32 rbit = 1u << d, ybit = 1u << (16 + d);
             if (in->vex_map == 1 && in->opc == 0x77)
                 return 0; // vzeroall / vzeroupper
-            return (u16)(mask & ~(1u << (in->reg & 15)));
+            if (in->vex_map == 1 &&
+                ((!in->rm_reg && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
+                                  in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
+                                  in->opc == 0xD6 || in->opc == 0xE7)) ||
+                 in->opc == 0x2E || in->opc == 0x2F || in->opc == 0x50 ||
+                 in->opc == 0xC5 || in->opc == 0xD7 || in->opc == 0xF7))
+                return mask;
+            if (in->vex_map == 2 && (in->opc == 0x0E || in->opc == 0x0F || in->opc == 0x17 ||
+                                     in->opc == 0x2E || in->opc == 0x2F))
+                return mask; // vtestps/pd, vptest, vmaskmov store
+            if ((in->vex_map == 1 && in->pfx == 0x66 &&
+                 (in->opc == 0x74 || in->opc == 0x75 || in->opc == 0x76 ||
+                  in->opc == 0x64 || in->opc == 0x65 || in->opc == 0x66)) ||
+                (in->vex_map == 2 && in->pfx == 0x66 && (in->opc == 0x29 || in->opc == 0x37)))
+                return mask | rbit | ybit; // both L=0 (upper zeroed) and L=1 have all 32 bytes in {0x00, 0xFF}
+            if (in->vex_map == 1 && in->rm_reg && in->pfx == 0x66 &&
+                (in->opc == 0xDB || in->opc == 0xDF || in->opc == 0xEB || in->opc == 0xEF)) {
+                int sh = in->vex_l ? 16 : 0;
+                bool both = (((mask >> (sh + (in->vvvv & 15))) & 1u) != 0) &&
+                            (((mask >> (sh + (in->rm & 15))) & 1u) != 0);
+                return both ? (mask | rbit | ybit) : (mask & ~(rbit | ybit));
+            }
+            if (in->vex_map == 1 && in->rm_reg &&
+                (in->opc == 0x28 || in->opc == 0x10 || in->opc == 0x6F ||
+                 in->opc == 0x29 || in->opc == 0x11 || in->opc == 0x7F) &&
+                (in->pfx == 0 || in->pfx == 0x66 || ((in->opc == 0x6F || in->opc == 0x7F) && in->pfx == 0xF3))) {
+                bool ld = (in->opc == 0x10 || in->opc == 0x28 || in->opc == 0x6F);
+                int dst = (ld ? in->reg : in->rm) & 15;
+                int src = (ld ? in->rm : in->reg) & 15;
+                u32 db = (1u << dst) | (1u << (16 + dst));
+                int sh = in->vex_l ? 16 : 0;
+                bool sm = ((mask >> (sh + src)) & 1u) != 0;
+                return sm ? (mask | db) : (mask & ~db);
+            }
+            u32 kill = rbit | ybit;
+            if ((in->vex_map == 1 && (in->opc == 0x71 || in->opc == 0x72 || in->opc == 0x73)) ||
+                (in->vex_map == 2 && in->opc >= 0x90 && in->opc <= 0x93)) {
+                int v = in->vvvv & 15;
+                kill |= (1u << v) | (1u << (16 + v)); // vpsrl*/vpsra*/vpsll* imm8 & vgather* mask
+            }
+            if (in->rm_reg &&
+                ((in->vex_map == 1 && (in->opc == 0x11 || in->opc == 0x29 || in->opc == 0x7F || in->opc == 0xD6)) ||
+                 (in->vex_map == 3 && (in->opc == 0x19 || in->opc == 0x39 || in->opc == 0x1D)))) {
+                int rm = in->rm & 15;
+                kill |= (1u << rm) | (1u << (16 + rm)); // store-direction reg moves, vextractf128/i128, vcvtps2ph
+            }
+            if (in->vex_map == 3 && (in->opc == 0x60 || in->opc == 0x62))
+                kill |= (1u << 0) | (1u << 16); // vpcmpestrm / vpcmpistrm write YMM0
+            return mask & ~kill;
+        }
         case OP_X87:
         case OP_CALL:
         case OP_CALLI:
@@ -4203,7 +4270,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     stk_cache_forget();
     tr_sse_state_forget();
     tr_ad_page = ~0ULL;
-    u16 byte_mask_xmm = 0;
+    u32 byte_mask_xmm = 0;
 
     int loop_L = -1, loop_R = -1;
     bool has_unique_loop = !single && find_unique_inner_loop(list, count, tgt_idx, fall_idx, &loop_L, &loop_R);
@@ -4623,13 +4690,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             bool keep_stk_hoist = peel_stk_guarded && (ph_kind == 1 || ph_kind == 2);
             const Insn *in = &list[i];
             u8 eff_live = live_after[i];
-            insn_arm[i] = tr_cc;
             // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
             bool joined = is_target[i] || !tr_alignment_keeps(in);
             bool cfg_join = is_target[i] && !(i == loop_L && ph_kind == 2);
-            if (joined)
-                tr_ad_page = ~0ULL;
             if (cfg_join) {
+                bool prev_fell_through = (i > ph_lo && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip);
+                if (prev_fell_through && tr_ymm_cache_has_dirty())
+                    tr_ymm_cache_flush_dirty();
                 tr_osxsave_checked = false;
                 tr_alignment_forget();
                 tr_track_forget();
@@ -4640,14 +4707,32 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 else
                     stk_cache_forget();
             }
+            if (tr_ymm_cache_has_dirty() &&
+                (!tr_vex_is_cache_safe_nonfaulting(in) || single || deopt_active || mmx_deopt_active ||
+                 tr_ymm_cache_dirty_run() >= 8)) {
+                tr_ymm_cache_flush_dirty();
+            }
+            if (in->op == OP_SSE || in->op == OP_X87 || in->op == OP_LDMXCSR || in->op == OP_STMXCSR ||
+                in->op == OP_FXSAVE || in->op == OP_FXRSTOR || in->op == OP_XSAVE || in->op == OP_XRSTOR ||
+                in->op == OP_STRING || in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP ||
+                in->op == OP_JMPI || in->op == OP_CALL || in->op == OP_CALLI || in->op == OP_RET ||
+                in->op == OP_FAR || is_monitor_or_stop_op(in->op)) {
+                tr_ymm_cache_flush_and_drop();
+            }
+            tr_ymm_cache_set_defer(!single && !deopt_active && !mmx_deopt_active);
+            insn_arm[i] = tr_cc;
+            if (joined)
+                tr_ad_page = ~0ULL;
             if (last_arm)
                 stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
             last_arm = tr_cc;
             last_op = in->op;
             stats.op_insns[in->op & 127]++;
-            pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
-            pc_map[pc_map_used[cur_part]].rip_off = (u16)(in->rip - rip);
-            pc_map_used[cur_part]++;
+            if (!tr_ymm_cache_has_dirty()) {
+                pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
+                pc_map[pc_map_used[cur_part]].rip_off = (u16)(in->rip - rip);
+                pc_map_used[cur_part]++;
+            }
             stats.insns++;
             tr_zext32_cur = zext32_before[i];
             if (ph_kind == 1 && peel_stk_cnt > 0) {
@@ -4855,14 +4940,17 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 goto check_non_adj;
             }
         }
-        if (!single && !run_done && !deopt_active && in->op == OP_SSE && in->sub == 0 && in->pfx == 0x66 && in->opc == 0xD7 &&
-            in->rm_reg && ((byte_mask_xmm >> (in->rm & 15)) & 1u)) {
+        if (tr_opt_pmovmskb_shrn && !single && !run_done && !deopt_active && in->rm_reg &&
+            ((in->op == OP_SSE && in->sub == 0 && in->pfx == 0x66 && in->opc == 0xD7) ||
+             (in->op == OP_VEX && in->vex_map == 1 && in->pfx == 0x66 && in->opc == 0xD7 && in->vvvv == 0))) {
+            bool pm_256 = (in->op == OP_VEX) && in->vex_l;
+            bool known_mask = ((byte_mask_xmm >> ((in->rm & 15) + (pm_256 ? 16 : 0))) & 1u) != 0;
             if (i + 1 < span_end) {
                 const Insn *nx = &list[i + 1];
                 if ((nx->op == OP_TZCNT || nx->op == OP_BSF) && !nx->memop && nx->rm_reg &&
                     !nx->high_rm && !nx->high_reg && nx->rm == in->reg && nx->reg == in->reg &&
                     (nx->sz == 4 || nx->sz == 8) && live_after[i + 1] == 0) {
-                    tr_emit_shrn_pmovmskb_bitscan(in->rm, nx);
+                    tr_emit_shrn_pmovmskb_bitscan(in->rm, pm_256, known_mask, nx);
                     insn_arm[i + 1] = NULL;
                     stats.op_insns[nx->op & 127]++;
                     stats.insns++;
@@ -4884,26 +4972,42 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                                      !in1->high_rm && !in1->high_reg && (in1->sz == 4 || in1->sz == 8) &&
                                      ((in1->sub == ALU_TEST && !in1->has_imm && in1->reg == in->reg && in1->rm == in->reg) ||
                                       (in1->sub == ALU_CMP && in1->has_imm && in1->imm == 0 && in1->rm == in->reg)));
-                if (is_zero_test && in2->op == OP_JCC && in2->cc == 4 && live_after[i + 2] == 0) {
-                    tr_emit_shrn_pmovmskb_head(in->rm);
-                    u32 *br_match = tr_cc;
-                    cbz(1, 1, S0, 0); // cbnz x16, L_match
+                if (is_zero_test && in2->op == OP_JCC && (in2->cc == 4 || in2->cc == 5) && live_after[i + 2] == 0) {
+                    tr_emit_shrn_pmovmskb_head(in->rm, pm_256, known_mask);
                     mov_reg(0, in->reg, XZR);
                     u32 *back = internal_target(in2->target, i + 2);
                     int fwd = back ? -1 : forward_target_idx(in2->target, i + 2);
-                    if (try_add_peel_fix(tr_cc, in2->target, 1)) {
-                        b_rel(0);
-                    } else if (back) {
-                        b_rel((int)(back - tr_cc));
-                    } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
-                        add_fwd(tr_cc, fwd, 1);
-                        b_rel(0);
+                    if (in2->cc == 4) {
+                        if (try_add_peel_fix(tr_cc, in2->target, 0)) {
+                            cbz(0, 1, S0, 0);
+                        } else if (back) {
+                            cbz(0, 1, S0, (int)(back - tr_cc));
+                        } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+                            add_fwd(tr_cc, fwd, 0);
+                            cbz(0, 1, S0, 0);
+                        } else {
+                            add_pending(tr_cc, in2->target, SVC_JCC, 0);
+                            cbz(0, 1, S0, 0);
+                        }
+                        tr_emit_pmovmskb_exact(in->reg, in->rm, pm_256);
                     } else {
-                        add_pending(tr_cc, in2->target, SVC_DIRECT, 1);
-                        b_rel(0);
+                        u32 *br_zero = tr_cc;
+                        cbz(0, 1, S0, 0);
+                        tr_emit_pmovmskb_exact(in->reg, in->rm, pm_256);
+                        if (try_add_peel_fix(tr_cc, in2->target, 1)) {
+                            b_rel(0);
+                        } else if (back) {
+                            b_rel((int)(back - tr_cc));
+                        } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+                            add_fwd(tr_cc, fwd, 1);
+                            b_rel(0);
+                        } else {
+                            add_pending(tr_cc, in2->target, SVC_DIRECT, 1);
+                            b_rel(0);
+                        }
+                        *br_zero |= ((u32)(tr_cc - br_zero) & 0x7ffffu) << 5;
                     }
-                    *br_match |= ((u32)(tr_cc - br_match) & 0x7ffff) << 5;
-                    tr_emit_pmovmskb_exact(in->reg, in->rm);
+                    tr_ymm_cache_reset();
                     tr_sse_mark_neon_used();
                     insn_arm[i + 1] = NULL;
                     insn_arm[i + 2] = NULL;
@@ -6676,6 +6780,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         const Insn *end_in = &list[i];
         if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip &&
             !(tr_peel_pass0 && i == ph_hi)) {
+            if (tr_ymm_cache_has_dirty())
+                tr_ymm_cache_flush_dirty();
+            tr_ymm_cache_reset();
             u32 *back = internal_target(end_in->next, i);
             int fwd = back ? -1 : forward_target_idx(end_in->next, i);
             if (try_add_peel_fix(tr_cc, end_in->next, 1)) {
@@ -6691,6 +6798,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
         }
     }
+    if (tr_ymm_cache_has_dirty())
+        tr_ymm_cache_flush_dirty();
+    tr_ymm_cache_reset();
     if (run_done)
         *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
     int keep_fwd = 0;
@@ -7582,6 +7692,10 @@ void tr_init(const TrConfig *config) {
     tr_no_flag_deopt = getenv("VAG_FLAG_DEOPT") && getenv("VAG_FLAG_DEOPT")[0] == '0';
     const char *no_afp = getenv("LC_HVDBT_NO_AFP");
     tr_no_afp = (no_afp && strcmp(no_afp, "1") == 0);
+    const char *no_ymm_cache = getenv("LC_HVDBT_NO_YMM_CACHE");
+    tr_opt_ymm_cache = !(no_ymm_cache && strcmp(no_ymm_cache, "1") == 0);
+    const char *no_pm_shrn = getenv("LC_HVDBT_NO_PMOVMSKB_SHRN");
+    tr_opt_pmovmskb_shrn = !(no_pm_shrn && strcmp(no_pm_shrn, "1") == 0);
     tr_no_bulk_rep = cfg.no_bulk_rep;
     tr_profile_shift_helpers = cfg.profile_shift_helpers;
     tr_inline_shr8 = cfg.inline_shr8;

@@ -497,6 +497,83 @@ _start:
     movq %rax, 0x00030818         /* want 0x1122334455667789 */
 
     /* =====================================================================
+     * TEST C1 (Commit 8): 256-bit mem-op FMA3 with d == vvvv >= 8
+     * (tests alias safety when LC_HVDBT_NO_YMM_CACHE=1 or YMM cache enabled)
+     * ===================================================================== */
+    vmovups c1_fma_init(%rip), %ymm8
+    vfmadd132ps c1_fma_mem(%rip), %ymm8, %ymm8
+    vmovups %ymm8, 0x00030A00
+
+    /* =====================================================================
+     * TEST C2 (Commit 8): Dirty YMM8..15 run immediately before non-memop OP_VEX #UD
+     * Verifies dirty ymm8_hi is flushed before #UD, exact #UD RIP is reported,
+     * and the preceding dirty vpaddd is never double-executed.
+     * ===================================================================== */
+    movl $0, 0x000304FC
+    vmovdqu c2_init8(%rip), %ymm8
+    vmovdqu c2_add9(%rip), %ymm9
+    movl $1, 0x000304F4           /* enable ud_handler RIP + ymm8 snapshot */
+    movl $4, 0x000304F8           /* C5 FC 2B D0 = 4 bytes */
+    vpaddd %ymm9, %ymm8, %ymm8    /* dirty ymm8_hi: [101..104 | 1010,2020,3030,4040] */
+.Lc2_ud1:
+    .byte 0xC5, 0xFC, 0x2B, 0xD0  /* reg-form vmovntps -> fast-path #UD */
+    leaq .Lc2_ud1(%rip), %rax
+    movq %rax, 0x00030A28
+    movq 0x00030A20, %rax
+    movq %rax, 0x00030A50
+    movl $6, 0x000304F8           /* C4 E3 79 39 C8 00 = 6 bytes */
+    vpaddd %ymm9, %ymm8, %ymm8    /* dirty ymm8_hi: [201..204 | 2010,4020,6030,8040] */
+.Lc2_ud2:
+    .byte 0xC4, 0xE3, 0x79, 0x39, 0xC8, 0x00  /* vextracti128 L=0 -> fallback #UD */
+    leaq .Lc2_ud2(%rip), %rax
+    movq %rax, 0x00030A58
+    movq 0x00030A20, %rax
+    movq %rax, 0x00030A60
+    movl $0, 0x000304F4
+    movl 0x000304FC, %eax
+    movl %eax, 0x00030A68         /* want 2 UDs */
+    vmovdqu %ymm8, 0x00030A70
+
+    /* =====================================================================
+     * TEST C3 (Commit 8): known_mask invalidation on vvvv/rm destinations
+     * (vpsrld/psrld/vextracti128 turning 0xFF bytes into 0x7F must not skip CMLT)
+     * ===================================================================== */
+    movl $0, 0x00030A90
+    vpcmpeqb %ymm0, %ymm0, %ymm0
+    vpsrld $25, %ymm0, %ymm0      /* every dword = 0x0000007F -> all byte MSBs 0 */
+    vpmovmskb %ymm0, %eax
+    testl %eax, %eax
+    je .Lc3a_ok
+    movl $0xBAD1, 0x00030A90
+    jmp .Lc3b
+.Lc3a_ok:
+    movl $1, 0x00030A90
+.Lc3b:
+    movl $0, 0x00030A94
+    pcmpeqb %xmm0, %xmm0
+    psrld $25, %xmm0              /* every dword = 0x0000007F -> all byte MSBs 0 */
+    pmovmskb %xmm0, %eax
+    testl %eax, %eax
+    je .Lc3b_ok
+    movl $0xBAD2, 0x00030A94
+    jmp .Lc3c
+.Lc3b_ok:
+    movl $1, 0x00030A94
+.Lc3c:
+    movl $0, 0x00030A98
+    vmovdqu c3_7f_vec(%rip), %ymm2
+    vpcmpeqb %ymm1, %ymm1, %ymm1
+    vextracti128 $1, %ymm2, %xmm1 /* writes rm=xmm1 (0x7F bytes, hi zeroed) -> all byte MSBs 0 */
+    vpmovmskb %ymm1, %eax
+    testl %eax, %eax
+    je .Lc3c_ok
+    movl $0xBAD3, 0x00030A98
+    jmp .Lc3_done
+.Lc3c_ok:
+    movl $1, 0x00030A98
+.Lc3_done:
+
+    /* =====================================================================
      * Enter 32-bit Ring-3 compat mode for B3a (4 GiB wrap in T2) + B5 (SIB alias)
      * Set R8..R15 sentinels to also verify B3a preserves WOW64 borrowed GPRs!
      * ===================================================================== */
@@ -534,6 +611,12 @@ _start:
 ud_handler:
     pushq %rax
     incl 0x000304FC
+    movq 8(%rsp), %rax
+    movq %rax, 0x00030A20         /* capture exact faulting RIP */
+    cmpl $0, 0x000304F4
+    je .Lud_nosnap
+    vmovdqu %ymm8, 0x00030A30     /* verify dirty ymm8_hi was flushed before #UD */
+.Lud_nosnap:
     movl 0x000304F8, %eax
     addq %rax, 8(%rsp)            /* advance saved RIP past illegal instruction */
     popq %rax
@@ -752,6 +835,26 @@ gate64_after_compat:
     outl %eax, $0xF4
 .Lhalt:
     jmp .Lhalt
+
+.balign 32
+c1_fma_init:
+    .long 0x3F800000, 0x40000000, 0x40400000, 0x40800000 /* 1.0, 2.0, 3.0, 4.0 */
+    .long 0x40A00000, 0x40C00000, 0x40E00000, 0x41000000 /* 5.0, 6.0, 7.0, 8.0 */
+.balign 32
+c1_fma_mem:
+    .long 0x40000000, 0x40000000, 0x40000000, 0x40000000 /* 2.0 x4 */
+    .long 0x40400000, 0x40400000, 0x40400000, 0x40400000 /* 3.0 x4 */
+.balign 32
+c2_init8:
+    .long 1, 2, 3, 4, 10, 20, 30, 40
+.balign 32
+c2_add9:
+    .long 100, 100, 100, 100, 1000, 2000, 3000, 4000
+.balign 32
+c3_7f_vec:
+    .rept 32
+    .byte 0x7F
+    .endr
 
 .balign 32
 b2_f64_data:
@@ -1176,7 +1279,26 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 8; i++)
         CHK64("B3a.R8_R15", 0x00030940u + (uint32_t)i * 8u, r8_want[i]);
 
-    printf("RESULTS OK B1=1 B2=OK B3a=OK B3b=OK B5=OK B6=OK B7=9/0 B8=OK B9=OK B10=OK\n");
+    /* ---- C1/C2/C3 (Commit 8 YMM cache & VPMOVMSKB SHRN edge-case verification) ---- */
+    static const uint32_t c1_want[8] = {
+        0x40400000u, 0x40C00000u, 0x41100000u, 0x41400000u, /* 3.0, 6.0, 9.0, 12.0 */
+        0x41A00000u, 0x41C00000u, 0x41E00000u, 0x42000000u, /* 20.0, 24.0, 28.0, 32.0 */
+    };
+    for (int i = 0; i < 8; i++)
+        CHK32("C1.fma132_mem", 0x00030A00u + (uint32_t)i * 4u, c1_want[i]);
+    CHK32("C2.ud_cnt",  0x00030A68u, 2u);
+    CHK64("C2.ud1_rip", 0x00030A50u, r64(ram, 0x00030A28u));
+    CHK64("C2.ud2_rip", 0x00030A60u, r64(ram, 0x00030A58u));
+    static const uint32_t c2_want[8] = { 201u, 202u, 203u, 204u, 2010u, 4020u, 6030u, 8040u };
+    for (int i = 0; i < 8; i++) {
+        CHK32("C2.ud_snap_ymm8", 0x00030A30u + (uint32_t)i * 4u, c2_want[i]);
+        CHK32("C2.final_ymm8",   0x00030A70u + (uint32_t)i * 4u, c2_want[i]);
+    }
+    CHK32("C3a.vpsrld_shrn",       0x00030A90u, 1u);
+    CHK32("C3b.psrld_shrn",        0x00030A94u, 1u);
+    CHK32("C3c.vextracti128_shrn", 0x00030A98u, 1u);
+
+    printf("RESULTS OK B1=1 B2=OK B3a=OK B3b=OK B5=OK B6=OK B7=9/0 B8=OK B9=OK B10=OK C1C2C3=OK\n");
     engine_destroy(h.engine);
     return 0;
 }
@@ -1267,8 +1389,10 @@ def main() -> int:
         run_mode(exe, guest_bin, 'precise-flags', {'LC_HVDBT_PRECISE_FLAGS': '1'})
         # 4) Precise flags + simulated Apple M1
         run_mode(exe, guest_bin, 'precise-no-afp-m1', {'LC_HVDBT_PRECISE_FLAGS': '1', 'LC_HVDBT_NO_AFP': '1'})
+        # 5) YMM cache disabled (exercises non-cached FMA3 fallback & SHRN paths)
+        run_mode(exe, guest_bin, 'no-ymm-cache', {'LC_HVDBT_NO_YMM_CACHE': '1'})
 
-        print('PASS [hvdbt-b1-b10]: all B1-B10 VM checks passed across native AFP, M1(!AFP), fast-flags, and precise-flags')
+        print('PASS [hvdbt-b1-b10]: all B1-B10 & C1-C3 SIMD cache/SHRN VM checks passed across 5 modes')
         return 0
 
 

@@ -176,6 +176,7 @@ bool insn_is_terminator(const Insn *in);
 // ---- emit state ----
 extern u32 *tr_cc; // write cursor
 extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_has_cssc, tr_hybrid, tr_no_bulk_rep;
+extern bool tr_opt_ymm_cache, tr_opt_pmovmskb_shrn;
 extern bool tr_muldiv_hi_live;
 extern bool tr_single_step;
 extern u32 tr_x87_stubs_mask;
@@ -362,9 +363,9 @@ void tr_emit_fcmp_only(const Insn *in);
 bool tr_try_emit_mov_shufps_fusion(const Insn *mov_in, const Insn *shuf_in);
 bool tr_try_emit_mov_sse_alu_fusion(const Insn *mov_in, const Insn *alu_in);
 bool tr_try_emit_pshufd_punpckldq_fusion(const Insn *in0, const Insn *in1, const Insn *in2);
-void tr_emit_shrn_pmovmskb_head(int xmm_src);
-void tr_emit_shrn_pmovmskb_bitscan(int xmm_src, const Insn *bs_in);
-void tr_emit_pmovmskb_exact(int rd, int xmm_src);
+void tr_emit_shrn_pmovmskb_head(int xmm_src, bool is256, bool known_mask);
+void tr_emit_shrn_pmovmskb_bitscan(int xmm_src, bool is256, bool known_mask, const Insn *bs_in);
+void tr_emit_pmovmskb_exact(int rd, int xmm_src, bool is256);
 typedef struct {
     u8 base, index, scale, seg, form, low, bits;
 } AlignEntry;
@@ -394,6 +395,13 @@ bool tr_sse_mmx_ready(int mm);
 void tr_emit_mm_store_d28(int mm);
 int emit_aes_chain(const Insn *list, int start_idx, int count, u32 **done_branch);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
+void tr_ymm_cache_reset(void);
+bool tr_ymm_cache_has_dirty(void);
+int tr_ymm_cache_dirty_run(void);
+void tr_ymm_cache_set_defer(bool allow_defer);
+void tr_ymm_cache_flush_dirty(void);
+void tr_ymm_cache_flush_and_drop(void);
+bool tr_vex_is_cache_safe_nonfaulting(const Insn *in);
 #define CALL_SUB_FTOL2_SSE 1
 void emit_x87(const Insn *in); // OP_X87
 void emit_x87_res(const Insn *in); // OP_X87 resident 32-bit mode

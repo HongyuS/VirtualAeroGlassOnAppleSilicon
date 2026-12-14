@@ -44,6 +44,146 @@ static u8 tr_mmx_exp_set_mask;
 static bool tr_mmx_fp_d_flushed;
 static bool tr_mmx_defer_store;
 
+// Tier-1 dynamic register cache for upper 128 bits of YMM8..YMM15 across straight-line AVX runs.
+// Uses {v26..v31} while hot AVX fast-path ops use only V_S0 (v24) and V_S1 (v25) as scratch.
+#define YMM_CACHE_SLOTS 6
+static const u8 ymm_cache_vreg[YMM_CACHE_SLOTS] = {26, 27, 28, 29, 30, 31};
+typedef struct {
+    int8_t xreg; // 8..15, or -1 if empty
+    bool dirty;
+    u32 age;
+} YmmCacheSlot;
+static YmmCacheSlot ymm_cache[YMM_CACHE_SLOTS];
+static u32 ymm_cache_clk;
+static int ymm_dirty_run_cnt;
+static bool ymm_cache_allow_defer = true;
+
+void tr_ymm_cache_reset(void) {
+    for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
+        ymm_cache[s].xreg = -1;
+        ymm_cache[s].dirty = false;
+        ymm_cache[s].age = 0;
+    }
+    ymm_cache_clk = 0;
+    ymm_dirty_run_cnt = 0;
+    ymm_cache_allow_defer = true;
+}
+
+bool tr_ymm_cache_has_dirty(void) {
+    for (int s = 0; s < YMM_CACHE_SLOTS; s++)
+        if (ymm_cache[s].xreg >= YMM_PINNED && ymm_cache[s].dirty)
+            return true;
+    return false;
+}
+
+int tr_ymm_cache_dirty_run(void) { return ymm_dirty_run_cnt; }
+
+void tr_ymm_cache_set_defer(bool allow_defer) { ymm_cache_allow_defer = allow_defer; }
+
+static void ymm_cache_store_slot(int s) {
+    Addr a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, ymm_hi) + ymm_cache[s].xreg * 16};
+    vldst(4, false, ymm_cache_vreg[s], a);
+    ymm_cache[s].dirty = false;
+}
+
+void tr_ymm_cache_flush_dirty(void) {
+    // Emit individual 128-bit STR q, [CTX, #off] rather than paired 256-bit STP so subsequent
+    // 128-bit LDR reloads at loop heads hit Apple Silicon's same-width store-to-load forwarding path.
+    for (int s = 0; s < YMM_CACHE_SLOTS; s++)
+        if (ymm_cache[s].xreg >= YMM_PINNED && ymm_cache[s].dirty)
+            ymm_cache_store_slot(s);
+    ymm_dirty_run_cnt = 0;
+}
+
+void tr_ymm_cache_flush_and_drop(void) {
+    tr_ymm_cache_flush_dirty();
+    for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
+        ymm_cache[s].xreg = -1;
+        ymm_cache[s].dirty = false;
+    }
+}
+
+static void ymm_cache_drop_xreg(int reg) {
+    for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
+        if (ymm_cache[s].xreg == (int8_t)reg) {
+            ymm_cache[s].xreg = -1;
+            ymm_cache[s].dirty = false;
+            return;
+        }
+    }
+}
+
+static void ymm_cache_mark_written(int reg) {
+    if (reg < YMM_PINNED)
+        return;
+    for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
+        if (ymm_cache[s].xreg == (int8_t)reg) {
+            if (!ymm_cache_allow_defer || tr_single_step) {
+                ymm_cache_store_slot(s);
+            } else {
+                ymm_cache[s].dirty = true;
+                ymm_dirty_run_cnt++;
+            }
+            return;
+        }
+    }
+}
+
+static int ymm_cache_get(int reg, bool load_if_miss, bool will_write, u8 *pin_mask) {
+    if (reg < YMM_PINNED) {
+        if (will_write)
+            tr_ymm_hi_zero_mask &= (u16)~(1u << reg);
+        return V_YMM_HI + reg;
+    }
+    if (!tr_opt_ymm_cache || tr_single_step)
+        return -1;
+    for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
+        if (ymm_cache[s].xreg == (int8_t)reg) {
+            ymm_cache[s].age = ++ymm_cache_clk;
+            if (will_write)
+                tr_ymm_hi_zero_mask &= (u16)~(1u << reg);
+            if (pin_mask)
+                *pin_mask |= (u8)(1u << s);
+            return ymm_cache_vreg[s];
+        }
+    }
+    int best = -1;
+    for (int s = 0; s < YMM_CACHE_SLOTS; s++) {
+        if (pin_mask && (*pin_mask & (1u << s)))
+            continue;
+        if (ymm_cache[s].xreg < 0) {
+            best = s;
+            break;
+        }
+        if (best < 0 ||
+            (!ymm_cache[s].dirty && ymm_cache[best].dirty) ||
+            (ymm_cache[s].dirty == ymm_cache[best].dirty && ymm_cache[s].age < ymm_cache[best].age)) {
+            best = s;
+        }
+    }
+    if (best < 0)
+        return -1;
+    if (ymm_cache[best].xreg >= YMM_PINNED && ymm_cache[best].dirty)
+        ymm_cache_store_slot(best);
+    ymm_cache[best].xreg = (int8_t)reg;
+    ymm_cache[best].dirty = false;
+    ymm_cache[best].age = ++ymm_cache_clk;
+    if (pin_mask)
+        *pin_mask |= (u8)(1u << best);
+    int vreg = ymm_cache_vreg[best];
+    if (load_if_miss) {
+        if ((tr_ymm_hi_zero_mask >> reg) & 1u) {
+            E(0x4F00E400u | (u32)vreg); // movi vreg.16b, #0
+        } else {
+            Addr a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, ymm_hi) + reg * 16};
+            vldst(4, true, vreg, a);
+        }
+    }
+    if (will_write)
+        tr_ymm_hi_zero_mask &= (u16)~(1u << reg);
+    return vreg;
+}
+
 void tr_alignment_forget(void) { aligned_count = 0; }
 
 void tr_sse_state_forget(void) {
@@ -56,6 +196,7 @@ void tr_sse_state_forget(void) {
     tr_mmx_exp_set_mask = 0;
     tr_mmx_fp_d_flushed = false;
     tr_mmx_defer_store = false;
+    tr_ymm_cache_reset();
 }
 
 void tr_sse_set_neon_touched(bool touched) { tr_neon_touched = touched; }
@@ -769,31 +910,116 @@ static void emit_pmovmskb(int rd, int s) {
     E(0x0E023C00u | (u32)V_S0 << 5 | (u32)rd); // umov w_rd, v24.h[0]
 }
 
-void tr_emit_pmovmskb_exact(int rd, int xmm_src) {
-    emit_pmovmskb(rd, xmm_src);
-}
+static void ymm_hi_ldst(bool load, int v, int ymm);
 
-void tr_emit_shrn_pmovmskb_head(int xmm_src) {
-    E(0x0F0C8400u | (u32)xmm_src << 5 | V_S0); // shrn.8b v24, vs.8h, #4
-    umov_d(S0, V_S0, 0);                       // umov x16, v24.d[0]
-}
-
-void tr_emit_shrn_pmovmskb_bitscan(int xmm_src, const Insn *bs_in) {
-    tr_emit_shrn_pmovmskb_head(xmm_src);
-    if (tr_has_cssc) {
-        ctz(1, S1, S0);
-    } else {
-        rbit(1, S1, S0);
-        clz(1, S1, S1);
+void tr_emit_pmovmskb_exact(int rd, int xmm_src, bool is256) {
+    if (!is256) {
+        emit_pmovmskb(rd, xmm_src);
+        return;
     }
-    lsr_imm(1, S1, S1, 2);
-    add_imm(1, 1, 1, XZR, S0, 0); // cmp x16, #0
-    if (bs_in->op == OP_TZCNT && tr_has_tzcnt) {
-        movimm(S2, (u64)(bs_in->sz * 8));
-        csel(bs_in->sz == 8, bs_in->reg, S1, S2, 1);
+    emit_pmovmskb(S3, xmm_src);
+    u8 pin = 0;
+    int hi = ymm_cache_get(xmm_src, true, false, &pin);
+    if (hi < 0) {
+        ymm_hi_ldst(true, V_S1, xmm_src);
+        hi = V_S1;
+    }
+    emit_pmovmskb(S0, hi);
+    logic_sh(0, 1, 0, rd, S3, S0, 0, 16);
+}
+
+void tr_emit_shrn_pmovmskb_head(int xmm_src, bool is256, bool known_mask) {
+    if (!is256) {
+        if (known_mask) {
+            E(0x0F0C8400u | (u32)xmm_src << 5 | V_S0); // shrn v24.8b, src.8h, #4
+        } else {
+            RR(0x4E20A800u, V_S0, xmm_src);            // cmlt v24.16b, src.16b, #0
+            E(0x0F0C8400u | (u32)V_S0 << 5 | V_S0);    // shrn v24.8b, v24.8h, #4
+        }
+        E(0x9E660000u | (u32)V_S0 << 5 | S0);          // fmov x16, d24
     } else {
-        // BSF (or TZCNT without BMI1): leave destination unchanged on zero source.
-        csel(1, bs_in->reg, S1, bs_in->reg, 1);
+        u8 pin = 0;
+        int hi = ymm_cache_get(xmm_src, true, false, &pin);
+        if (hi < 0) {
+            ymm_hi_ldst(true, V_S1, xmm_src);
+            hi = V_S1;
+        }
+        RRR(0x4EA01C00u, V_S0, xmm_src, hi);           // orr v24.16b, src_lo, src_hi
+        if (!known_mask)
+            RR(0x4E20A800u, V_S0, V_S0);               // cmlt v24.16b, v24.16b, #0
+        E(0x0F0C8400u | (u32)V_S0 << 5 | V_S0);        // shrn v24.8b, v24.8h, #4
+        E(0x9E660000u | (u32)V_S0 << 5 | S0);          // fmov x16, d24
+    }
+}
+
+void tr_emit_shrn_pmovmskb_bitscan(int xmm_src, bool is256, bool known_mask, const Insn *bs_in) {
+    if (!is256) {
+        tr_emit_shrn_pmovmskb_head(xmm_src, false, known_mask);
+        if (tr_has_cssc) {
+            ctz(1, S1, S0);
+        } else {
+            rbit(1, S1, S0);
+            clz(1, S1, S1);
+        }
+        lsr_imm(1, S1, S1, 2);
+        add_imm(1, 1, 1, XZR, S0, 0); // cmp x16, #0
+        if (bs_in->op == OP_TZCNT && tr_has_tzcnt) {
+            movimm(S2, (u64)(bs_in->sz * 8));
+            csel(bs_in->sz == 8, bs_in->reg, S1, S2, 1);
+        } else {
+            // BSF (or TZCNT without BMI1): pm_rd was zeroed by pmovmskb on zero mask.
+            csel(bs_in->sz == 8, bs_in->reg, S1, XZR, 1);
+        }
+        return;
+    }
+    // 256-bit VPMOVMSKB + TZCNT/BSF: SHRN low 16B into S0, high 16B into S1.
+    if (known_mask) {
+        E(0x0F0C8400u | (u32)xmm_src << 5 | V_S0);
+    } else {
+        RR(0x4E20A800u, V_S0, xmm_src);
+        E(0x0F0C8400u | (u32)V_S0 << 5 | V_S0);
+    }
+    E(0x9E660000u | (u32)V_S0 << 5 | S0); // fmov x16, d24
+    u8 pin = 0;
+    int hi = ymm_cache_get(xmm_src, true, false, &pin);
+    if (hi < 0) {
+        ymm_hi_ldst(true, V_S1, xmm_src);
+        hi = V_S1;
+    }
+    if (known_mask) {
+        E(0x0F0C8400u | (u32)hi << 5 | V_S1);
+    } else {
+        RR(0x4E20A800u, V_S1, hi);
+        E(0x0F0C8400u | (u32)V_S1 << 5 | V_S1);
+    }
+    E(0x9E660000u | (u32)V_S1 << 5 | S1); // fmov x17, d25
+    if (tr_has_cssc) {
+        ctz(1, S2, S0);
+        ctz(1, S3, S1);
+    } else {
+        rbit(1, S2, S0);
+        clz(1, S2, S2);
+        rbit(1, S3, S1);
+        clz(1, S3, S3);
+    }
+    lsr_imm(1, S2, S2, 2);
+    lsr_imm(1, S3, S3, 2);
+    add_imm(1, 0, 0, S3, S3, 16);
+    add_imm(1, 1, 1, XZR, S0, 0); // cmp S0, #0
+    csel(1, S2, S2, S3, 1);       // S2 = (S0 != 0) ? lo_idx : hi_idx (32 if both zero)
+    if (bs_in->op == OP_TZCNT && tr_has_tzcnt) {
+        if (bs_in->sz == 4) {
+            mov_reg(0, bs_in->reg, S2);
+        } else {
+            logic_reg(1, 1, 0, S0, S0, S1);
+            add_imm(1, 1, 1, XZR, S0, 0);
+            movimm(S3, 64);
+            csel(1, bs_in->reg, S2, S3, 1);
+        }
+    } else {
+        logic_reg(1, 1, 0, S0, S0, S1);
+        add_imm(1, 1, 1, XZR, S0, 0);
+        csel(bs_in->sz == 8, bs_in->reg, S2, XZR, 1);
     }
 }
 
@@ -3434,9 +3660,11 @@ static void ymm_hi_ldst(bool load, int v, int ymm) {
 }
 
 static void ymm_hi_zero(int ymm) {
+    if (ymm >= YMM_PINNED)
+        ymm_cache_drop_xreg(ymm);
     if ((tr_ymm_hi_zero_mask >> ymm) & 1u)
         return;
-    int v = ymm_pinned(ymm) ? V_YMM_HI + ymm : V_V0;
+    int v = ymm_pinned(ymm) ? V_YMM_HI + ymm : V_S0;
     vzero(v);
     ymm_hi_ldst(false, v, ymm);
     tr_ymm_hi_zero_mask |= (u16)(1u << ymm);
@@ -3706,6 +3934,122 @@ static void vex_lanes(const Insn *in, const Insn *hi, int sse_sub, int live) {
     ymm_hi_ldst(false, hd, d);
 }
 
+// Direct 3-operand NEON encoding for hot in-lane packed AVX/AVX2 binary ops (Map 1 & Map 2).
+// Uses only V_S0 (v24) and V_S1 (v25) as scratch so the 6-slot YMM8..15 cache {v26..v31} stays live.
+static bool vex_direct_binop_enc(const Insn *in, u32 *out_enc, bool *out_swap_ab) {
+    int map = in->vex_map, opc = in->opc, pfx = in->pfx;
+    *out_swap_ab = false;
+    if (map == 1) {
+        if (pfx == 0 || pfx == 0x66) {
+            u32 fsz = pfx == 0x66 ? (1u << 22) : 0u;
+            switch (opc) {
+                case 0x54: *out_enc = 0x4E201C00u; return true; // vandps/pd
+                case 0x55: *out_enc = 0x4E601C00u; *out_swap_ab = true; return true; // vandnps/pd (~vvvv & rm)
+                case 0x56: *out_enc = 0x4EA01C00u; return true; // vorps/pd
+                case 0x57: *out_enc = 0x6E201C00u; return true; // vxorps/pd
+                case 0x58: *out_enc = 0x4E20D400u | fsz; return true; // vaddps/pd
+                case 0x59: *out_enc = 0x6E20DC00u | fsz; return true; // vmulps/pd
+                case 0x5C: *out_enc = 0x4EA0D400u | fsz; return true; // vsubps/pd
+                case 0x5D:
+                    if (!tr_fpcr_merges_scalar) return false;
+                    *out_enc = 0x4EA0F400u | fsz; return true; // vminps/pd
+                case 0x5E: *out_enc = 0x6E20FC00u | fsz; return true; // vdivps/pd
+                case 0x5F:
+                    if (!tr_fpcr_merges_scalar) return false;
+                    *out_enc = 0x4E20F400u | fsz; return true; // vmaxps/pd
+            }
+        }
+        if (pfx == 0x66) {
+            switch (opc) {
+                case 0x60: case 0x61: case 0x62: case 0x6C:
+                case 0x68: case 0x69: case 0x6A: case 0x6D: {
+                    u32 sz = (opc == 0x60 || opc == 0x68) ? 0u : (opc == 0x61 || opc == 0x69) ? 1u : (opc == 0x62 || opc == 0x6A) ? 2u : 3u;
+                    bool hi = opc >= 0x68 && opc != 0x6C;
+                    *out_enc = (hi ? 0x4E007800u : 0x4E003800u) | (sz << 22);
+                    return true;
+                }
+                case 0x64: case 0x65: case 0x66:
+                    *out_enc = 0x4E203400u | ((u32)(opc - 0x64) << 22); return true; // vpcmpgtb/w/d
+                case 0x74: case 0x75: case 0x76:
+                    *out_enc = 0x6E208C00u | ((u32)(opc - 0x74) << 22); return true; // vpcmpeqb/w/d
+                case 0xD4: *out_enc = 0x4EE08400u; return true; // vpaddq
+                case 0xD5: *out_enc = 0x4E609C00u; return true; // vpmullw
+                case 0xD8: *out_enc = 0x6E202C00u; return true; // vpsubusb
+                case 0xD9: *out_enc = 0x6E602C00u; return true; // vpsubusw
+                case 0xDA: *out_enc = 0x6E206C00u; return true; // vpminub
+                case 0xDB: *out_enc = 0x4E201C00u; return true; // vpand
+                case 0xDC: *out_enc = 0x6E200C00u; return true; // vpaddusb
+                case 0xDD: *out_enc = 0x6E600C00u; return true; // vpaddusw
+                case 0xDE: *out_enc = 0x6E206400u; return true; // vpmaxub
+                case 0xDF: *out_enc = 0x4E601C00u; *out_swap_ab = true; return true; // vpandn
+                case 0xE0: *out_enc = 0x6E201400u; return true; // vpavgb
+                case 0xE3: *out_enc = 0x6E601400u; return true; // vpavgw
+                case 0xE8: *out_enc = 0x4E202C00u; return true; // vpsubsb
+                case 0xE9: *out_enc = 0x4E602C00u; return true; // vpsubsw
+                case 0xEA: *out_enc = 0x4E606C00u; return true; // vpminsw
+                case 0xEB: *out_enc = 0x4EA01C00u; return true; // vpor
+                case 0xEC: *out_enc = 0x4E200C00u; return true; // vpaddsb
+                case 0xED: *out_enc = 0x4E600C00u; return true; // vpaddsw
+                case 0xEE: *out_enc = 0x4E606400u; return true; // vpmaxsw
+                case 0xEF: *out_enc = 0x6E201C00u; return true; // vpxor
+                case 0xF8: *out_enc = 0x6E208400u; return true; // vpsubb
+                case 0xF9: *out_enc = 0x6E608400u; return true; // vpsubw
+                case 0xFA: *out_enc = 0x6EA08400u; return true; // vpsubd
+                case 0xFB: *out_enc = 0x6EE08400u; return true; // vpsubq
+                case 0xFC: *out_enc = 0x4E208400u; return true; // vpaddb
+                case 0xFD: *out_enc = 0x4E608400u; return true; // vpaddw
+                case 0xFE: *out_enc = 0x4EA08400u; return true; // vpaddd
+            }
+        }
+    } else if (map == 2 && pfx == 0x66) {
+        switch (opc) {
+            case 0x29: *out_enc = 0x6EE08C00u; return true; // vpcmpeqq
+            case 0x37: *out_enc = 0x4EE03400u; return true; // vpcmpgtq
+            case 0x38: *out_enc = 0x4E206C00u; return true; // vpminsb
+            case 0x39: *out_enc = 0x4EA06C00u; return true; // vpminsd
+            case 0x3A: *out_enc = 0x6E606C00u; return true; // vpminuw
+            case 0x3B: *out_enc = 0x6EA06C00u; return true; // vpminud
+            case 0x3C: *out_enc = 0x4E206400u; return true; // vpmaxsb
+            case 0x3D: *out_enc = 0x4EA06400u; return true; // vpmaxsd
+            case 0x3E: *out_enc = 0x6E606400u; return true; // vpmaxuw
+            case 0x3F: *out_enc = 0x6EA06400u; return true; // vpmaxud
+            case 0x40: *out_enc = 0x4EA09C00u; return true; // vpmulld
+        }
+    }
+    return false;
+}
+
+// True iff `in` is a register-only OP_VEX guaranteed to take a cache-preserving, non-#UD,
+// non-faulting fast path in emit_vex_body(). Used by translate.c to decide whether dirty
+// YMM8..15 cache slots must be flushed (and pc_map restored) before emitting `in`.
+bool tr_vex_is_cache_safe_nonfaulting(const Insn *in) {
+    if (in->op != OP_VEX || in->memop || !in->rm_reg)
+        return false;
+    int map = in->vex_map, opc = in->opc, pfx = in->pfx;
+    // 1) Zeroing idioms
+    if (map == 1 && in->vvvv == in->rm &&
+        ((opc == 0xEF && pfx == 0x66) || (opc == 0x57 && (pfx == 0 || pfx == 0x66))))
+        return true;
+    // 2) Direct 3-operand packed binary ops
+    u32 bin_enc = 0;
+    bool swap_ab = false;
+    if (vex_direct_binop_enc(in, &bin_enc, &swap_ab))
+        return true;
+    // 3) Reg-reg moves (explicitly excluding 0x2B/0xE7/0xF0 which #UD on rm_reg)
+    if (map == 1 && (opc == 0x10 || opc == 0x11 || opc == 0x28 || opc == 0x29 || opc == 0x6F || opc == 0x7F))
+        return true;
+    // 5) Reg-reg broadcasts
+    if (map == 2 && pfx == 0x66 &&
+        (opc == 0x18 || opc == 0x19 || opc == 0x58 || opc == 0x59 || opc == 0x78 || opc == 0x79))
+        return true;
+    // 6) Reg-reg packed non-alternating FMA3 (when YMM cache fast path is active)
+    if (tr_opt_ymm_cache && !tr_single_step && map == 2 && pfx == 0x66 &&
+        ((opc >= 0x98 && opc <= 0x9E) || (opc >= 0xA8 && opc <= 0xAE) || (opc >= 0xB8 && opc <= 0xBE)) &&
+        ((opc & 1) == 0))
+        return true;
+    return false;
+}
+
 static void emit_vex_body(const Insn *in, int live) {
     int map = in->vex_map, opc = in->opc, pfx = in->pfx;
     int d = in->reg, vvvv = in->vvvv;
@@ -3713,10 +4057,282 @@ static void emit_vex_body(const Insn *in, int live) {
     tr_mmx_cached_reg = -1; // V_VA (28) / V_VB (29) aliases MMX scratch
 
     // Touch NEON once per straight-line run so CR0.TS=1 always traps #NM before any memory/GPR/GP side effect.
+    // Uses V_S0 (v24) so the 6-slot YMM8..15 cache {v26..v31} is untouched.
     if (!tr_neon_touched) {
-        E(0x4F00E400u | V_V0); // movi #0
+        E(0x4F00E400u | V_S0); // movi v24.16b, #0
         tr_neon_touched = true;
     }
+
+    // ---- Cache-preserving hot fast paths (use only V_S0/V_S1 as scratch) ----
+    // 1) Zeroing idioms: vpxor / vxorps / vxorpd with rm_reg && vvvv == rm
+    if (map == 1 && in->rm_reg && vvvv == in->rm &&
+        ((opc == 0xEF && pfx == 0x66) || (opc == 0x57 && (pfx == 0 || pfx == 0x66)))) {
+        vzero(d);
+        if (L && d >= YMM_PINNED && tr_opt_ymm_cache && !tr_single_step) {
+            u8 pin = 0;
+            int hd = ymm_cache_get(d, false, true, &pin);
+            if (hd >= 0) {
+                vzero(hd);
+                ymm_cache_mark_written(d);
+                return;
+            }
+        }
+        ymm_hi_zero(d);
+        return;
+    }
+
+    // 2) Direct 3-operand packed binary ALU/FP/bitwise/compare/unpack (Map 1 & Map 2)
+    {
+        u32 bin_enc = 0;
+        bool swap_ab = false;
+        if (vex_direct_binop_enc(in, &bin_enc, &swap_ab)) {
+            if (!in->rm_reg) {
+                int r = addr_reg(in);
+                if (L)
+                    E(0xAD400000u | (u32)V_S1 << 10 | (u32)r << 5 | (u32)V_S0); // ldp q24, q25, [r]
+                else
+                    vldst(4, true, V_S0, (Addr){.base = r});
+                RRR(bin_enc, d, swap_ab ? V_S0 : vvvv, swap_ab ? vvvv : V_S0);
+                if (L) {
+                    u8 pin = 0;
+                    int ha = ymm_cache_get(vvvv, true, false, &pin);
+                    if (ha < 0) {
+                        ymm_hi_ldst(true, V_S0, vvvv);
+                        ha = V_S0;
+                    }
+                    int hd = ymm_cache_get(d, false, true, &pin);
+                    int out_h = hd >= 0 ? hd : V_S0;
+                    RRR(bin_enc, out_h, swap_ab ? V_S1 : ha, swap_ab ? ha : V_S1);
+                    if (hd >= 0) {
+                        if (d >= YMM_PINNED)
+                            ymm_cache_mark_written(d);
+                    } else {
+                        ymm_hi_ldst(false, out_h, d);
+                    }
+                } else {
+                    ymm_hi_zero(d);
+                }
+            } else {
+                RRR(bin_enc, d, swap_ab ? in->rm : vvvv, swap_ab ? vvvv : in->rm);
+                if (L) {
+                    u8 pin = 0;
+                    int ha = ymm_cache_get(vvvv, true, false, &pin);
+                    if (ha < 0) {
+                        ymm_hi_ldst(true, V_S0, vvvv);
+                        ha = V_S0;
+                    }
+                    int hb = (in->rm == vvvv) ? ha : ymm_cache_get(in->rm, true, false, &pin);
+                    if (hb < 0) {
+                        ymm_hi_ldst(true, V_S1, in->rm);
+                        hb = V_S1;
+                    }
+                    int hd = ymm_cache_get(d, false, true, &pin);
+                    int out_h = hd >= 0 ? hd : V_S0;
+                    RRR(bin_enc, out_h, swap_ab ? hb : ha, swap_ab ? ha : hb);
+                    if (hd >= 0) {
+                        if (d >= YMM_PINNED)
+                            ymm_cache_mark_written(d);
+                    } else {
+                        ymm_hi_ldst(false, out_h, d);
+                    }
+                } else {
+                    ymm_hi_zero(d);
+                }
+            }
+            return;
+        }
+    }
+
+    // 3) Moves: vmovups/upd/dqu/aps/apd/dqa/lddqu/movnt* (cache-preserving, B6a-safe)
+    if (map == 1 && (opc == 0x10 || opc == 0x11 || opc == 0x28 || opc == 0x29 || opc == 0x6F || opc == 0x7F ||
+                     opc == 0x2B || opc == 0xE7 || opc == 0xF0)) {
+        if ((opc == 0x10 || opc == 0x11) && (pfx == 0xF3 || pfx == 0xF2)) {
+            int kind = pfx == 0xF3 ? 2 : 3;
+            int bytes = pfx == 0xF3 ? 4 : 8;
+            if (in->rm_reg) {
+                int dst = opc == 0x10 ? d : in->rm;
+                int lo_src = opc == 0x10 ? in->rm : d;
+                int t = dst == lo_src && dst != vvvv ? V_S0 : dst;
+                vmov(t, vvvv);
+                ins_elem(t, 0, lo_src, 0, bytes);
+                vmov(dst, t);
+                ymm_hi_zero(dst);
+            } else if (opc == 0x10) {
+                vldst(kind, true, d, addr_prepare(in, bytes));
+                ymm_hi_zero(d);
+            } else {
+                vldst(kind, false, d, addr_prepare(in, bytes));
+            }
+            return;
+        }
+        bool load = (opc == 0x10 || opc == 0x28 || opc == 0x6F || opc == 0xF0);
+        bool aligned = (opc == 0x28 || opc == 0x29 || opc == 0x2B || opc == 0xE7 ||
+                        ((opc == 0x6F || opc == 0x7F) && pfx == 0x66));
+        if (in->rm_reg) {
+            if (opc == 0x2B || opc == 0xE7 || opc == 0xF0) { svc(SVC_UD); return; }
+            int dst = load ? d : in->rm;
+            int src = load ? in->rm : d;
+            vmov(dst, src);
+            if (L) {
+                u8 pin = 0;
+                int hs = ymm_cache_get(src, true, false, &pin);
+                if (hs < 0) {
+                    ymm_hi_ldst(true, V_S0, src);
+                    hs = V_S0;
+                }
+                int hd = ymm_cache_get(dst, false, true, &pin);
+                if (hd >= 0) {
+                    vmov(hd, hs);
+                    if (dst >= YMM_PINNED)
+                        ymm_cache_mark_written(dst);
+                } else {
+                    ymm_hi_ldst(false, hs, dst);
+                }
+            } else {
+                ymm_hi_zero(dst);
+            }
+            return;
+        }
+        int r = addr_reg(in);
+        bool aligned_const = in->riprel && !in->seg && !((in->next + (u64)in->disp) & (L ? 31 : 15));
+        if (aligned && !aligned_const && (in->riprel || !aligned_already(in, L ? 5 : 4))) {
+            if (L) align32(r);
+            else align16(r);
+        }
+        if (load) {
+            if (L) {
+                if (aligned && d < YMM_PINNED) {
+                    // 32-byte aligned loads cannot straddle a 4 KiB page boundary, so a single LDP
+                    // directly into (XMM[d], YMM_HI[d]) is fault-atomic.
+                    E(0xAD400000u | (u32)(V_YMM_HI + d) << 10 | (u32)r << 5 | (u32)d);
+                    tr_ymm_hi_zero_mask &= (u16)~(1u << d);
+                } else {
+                    // Stage both halves in V_S0/V_S1 so a cross-page #PF on the upper 16 bytes
+                    // leaves XMM[d], YMM_HI[d], and the YMM8..15 cache untouched before replay.
+                    E(0xAD400000u | (u32)V_S1 << 10 | (u32)r << 5 | (u32)V_S0); // ldp q24, q25, [r]
+                    vmov(d, V_S0);
+                    u8 pin = 0;
+                    int hd = ymm_cache_get(d, false, true, &pin);
+                    if (hd >= 0) {
+                        vmov(hd, V_S1);
+                        if (d >= YMM_PINNED)
+                            ymm_cache_mark_written(d);
+                    } else {
+                        ymm_hi_ldst(false, V_S1, d);
+                    }
+                }
+            } else {
+                vldst(4, true, d, (Addr){.base = r});
+                ymm_hi_zero(d);
+            }
+        } else {
+            if (L) {
+                u8 pin = 0;
+                int hd = ymm_cache_get(d, true, false, &pin);
+                if (hd < 0) {
+                    ymm_hi_ldst(true, V_S0, d);
+                    hd = V_S0;
+                }
+                E(0xAD000000u | (u32)hd << 10 | (u32)r << 5 | (u32)d); // stp
+            } else {
+                vldst(4, false, d, (Addr){.base = r});
+            }
+        }
+        return;
+    }
+
+    // 4) Standalone VPMOVMSKB (cache-preserving)
+    if (map == 1 && opc == 0xD7) {
+        if (!in->rm_reg || pfx != 0x66 || vvvv != 0) { svc(SVC_UD); return; }
+        tr_emit_pmovmskb_exact(d, in->rm, L);
+        return;
+    }
+
+    // 5) Broadcasts (vbroadcastss/sd, vpbroadcastb/w/d/q, vbroadcastf128/i128) — cache-preserving
+    if (map == 2 && pfx == 0x66 && (opc == 0x18 || opc == 0x19 || opc == 0x58 || opc == 0x59 || opc == 0x78 || opc == 0x79)) {
+        int bytes = (opc == 0x78) ? 1 : (opc == 0x79) ? 2 : (opc == 0x18 || opc == 0x58) ? 4 : 8;
+        int src = in->rm;
+        if (!in->rm_reg) {
+            src = V_S0;
+            if (bytes >= 4) {
+                vldst(bytes == 8 ? 3 : 2, true, V_S0, addr_prepare(in, bytes));
+            } else {
+                ldst(1, bytes, S0, addr_prepare(in, bytes));
+                fmov_to_d(V_S0, S0);
+            }
+        }
+        E(0x4E000400u | (u32)bytes << 16 | (u32)src << 5 | (u32)d); // dup v.T, v_src[0]
+        if (L) {
+            u8 pin = 0;
+            int hd = ymm_cache_get(d, false, true, &pin);
+            if (hd >= 0) {
+                vmov(hd, d);
+                if (d >= YMM_PINNED)
+                    ymm_cache_mark_written(d);
+            } else {
+                ymm_hi_ldst(false, d, d);
+            }
+        } else {
+            ymm_hi_zero(d);
+        }
+        return;
+    }
+
+    // 6) Packed non-alternating FMA3 (Map 2, 0x98/9A/9C/9E, 0xA8/AA/AC/AE, 0xB8/BA/BC/BE) — cache-preserving
+    if (map == 2 && pfx == 0x66 &&
+        ((opc >= 0x98 && opc <= 0x9E) || (opc >= 0xA8 && opc <= 0xAE) || (opc >= 0xB8 && opc <= 0xBE)) &&
+        ((opc & 1) == 0)) {
+        int ord = (opc - 0x90) >> 4; // 0=132, 1=213, 2=231
+        int var = opc & 0xF;         // 8=madd, A=msub, C=nmadd, E=nmsub
+        bool negate = (var == 0xA || var == 0xE);
+        // For memory-operand 256-bit FMA, V_S1 holds op3.hi during the low lane; handle directly
+        // whenever low lane needs no V_S1 scratch (always true for vfmadd231/vfnmadd231 with vvvv != d).
+        int lo_a = ord == 0 ? d : vvvv;
+        int lo_b = ord == 1 ? d : (in->rm_reg ? in->rm : V_S0);
+        int lo_c = ord == 0 ? vvvv : ord == 1 ? (in->rm_reg ? in->rm : V_S0) : d;
+        bool low_needs_s1 = (lo_a == d || lo_b == d) && (d != lo_c || negate);
+        if (tr_opt_ymm_cache && !tr_single_step && (in->rm_reg || !L || !low_needs_s1)) {
+            if (!in->rm_reg) {
+                int r = addr_reg(in);
+                if (L)
+                    E(0xAD400000u | (u32)V_S1 << 10 | (u32)r << 5 | (u32)V_S0); // ldp q24, q25, [r]
+                else
+                    vldst(4, true, V_S0, (Addr){.base = r});
+            }
+            emit_vex_fma_packed_lane(d, lo_a, lo_b, lo_c, var, W);
+            if (L) {
+                u8 pin = 0;
+                int h1 = ymm_cache_get(d, true, true, &pin);
+                int h2 = (vvvv == d) ? h1 : ymm_cache_get(vvvv, true, false, &pin);
+                int h3 = in->rm_reg ? ((in->rm == d) ? h1 : (in->rm == vvvv) ? h2 : ymm_cache_get(in->rm, true, false, &pin)) : V_S1;
+                if (h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    int ha = ord == 0 ? h1 : h2;
+                    int hb = ord == 1 ? h1 : h3;
+                    int hc = ord == 0 ? h2 : ord == 1 ? h3 : h1;
+                    emit_vex_fma_packed_lane(h1, ha, hb, hc, var, W);
+                    if (d >= YMM_PINNED)
+                        ymm_cache_mark_written(d);
+                    return;
+                }
+                // Defensive alias-safe fallback (unreachable while cache has >=3 slots).
+                int hd = ymm_hi_at(d, V_VC);
+                int dh = ymm_hi_in(d, V_VC);
+                int vh = (vvvv == d) ? dh : ymm_hi_in(vvvv, V_VD);
+                int rmh = in->rm_reg ? ((in->rm == d) ? dh : (in->rm == vvvv) ? vh : ymm_hi_in(in->rm, V_VB)) : V_S1;
+                int ha = ord == 0 ? dh : vh;
+                int hb = ord == 1 ? dh : rmh;
+                int hc = ord == 0 ? vh : ord == 1 ? rmh : dh;
+                emit_vex_fma_packed_lane(hd, ha, hb, hc, var, W);
+                ymm_hi_ldst(false, hd, d);
+            } else {
+                ymm_hi_zero(d);
+            }
+            return;
+        }
+    }
+
+    // All remaining OP_VEX forms may use v26..v31 freely: flush & drop the YMM8..15 cache first.
+    tr_ymm_cache_flush_and_drop();
 
     // ---- Map 1 (0F) ----
     if (map == 1) {
@@ -3734,78 +4350,6 @@ static void emit_vex_body(const Insn *in, int live) {
             for (int i = 0; i < 16 - YMM_PINNED; i += 2) // stp at i * 16 bytes
                 E(0xAD000000u | (u32)i << 15 | (u32)V_V0 << 10 | (u32)S0 << 5 | (u32)V_V0);
             tr_ymm_hi_zero_mask = 0xFFFFu;
-            return;
-        }
-
-        // Fast-path zeroing idioms: vpxor / vxorps / vxorpd with rm_reg && vvvv == rm
-        if (in->rm_reg && vvvv == in->rm &&
-            ((opc == 0xEF && pfx == 0x66) || (opc == 0x57 && (pfx == 0 || pfx == 0x66)))) {
-            vzero(d);
-            ymm_hi_zero(d);
-            return;
-        }
-
-        // Moves: vmovups/upd/dqu/aps/apd/dqa/lddqu/movnt*
-        if (opc == 0x10 || opc == 0x11 || opc == 0x28 || opc == 0x29 || opc == 0x6F || opc == 0x7F ||
-            opc == 0x2B || opc == 0xE7 || opc == 0xF0) {
-            // Scalar vmovss / vmovsd (0x10 / 0x11 with F3 / F2)
-            if ((opc == 0x10 || opc == 0x11) && (pfx == 0xF3 || pfx == 0xF2)) {
-                int kind = pfx == 0xF3 ? 2 : 3;
-                int bytes = pfx == 0xF3 ? 4 : 8;
-                if (in->rm_reg) {
-                    int dst = opc == 0x10 ? d : in->rm;
-                    int lo_src = opc == 0x10 ? in->rm : d;
-                    int t = dst == lo_src && dst != vvvv ? V_VA : dst;
-                    vmov(t, vvvv);
-                    ins_elem(t, 0, lo_src, 0, bytes);
-                    vmov(dst, t);
-                    ymm_hi_zero(dst);
-                } else if (opc == 0x10) {
-                    vldst(kind, true, d, addr_prepare(in, bytes));
-                    ymm_hi_zero(d);
-                } else {
-                    vldst(kind, false, d, addr_prepare(in, bytes));
-                }
-                return;
-            }
-            bool load = (opc == 0x10 || opc == 0x28 || opc == 0x6F || opc == 0xF0);
-            bool aligned = (opc == 0x28 || opc == 0x29 || opc == 0x2B || opc == 0xE7 ||
-                            ((opc == 0x6F || opc == 0x7F) && pfx == 0x66));
-            if (in->rm_reg) {
-                if (opc == 0x2B || opc == 0xE7 || opc == 0xF0) { svc(SVC_UD); return; }
-                int dst = load ? d : in->rm;
-                int src = load ? in->rm : d;
-                vmov(dst, src);
-                if (L)
-                    ymm_hi_ldst(false, ymm_hi_in(src, V_VA), dst);
-                else
-                    ymm_hi_zero(dst);
-                return;
-            }
-            int r = addr_reg(in);
-            if (aligned && (in->riprel || !aligned_already(in, L ? 5 : 4))) {
-                if (L) align32(r);
-                else align16(r);
-            }
-            if (load) {
-                if (L) {
-                    // Stage low 128b in scratch so a cross-page #PF on the upper 16 bytes
-                    // never leaves destination XMM[d] partially overwritten before replay.
-                    int h = ymm_hi_at(d, V_VA);
-                    int lo_tmp = (h == V_VA) ? V_VB : V_VA;
-                    E(0xAD400000u | (u32)h << 10 | (u32)r << 5 | (u32)lo_tmp); // ldp q_lo_tmp, q_h, [r]
-                    vmov(d, lo_tmp);
-                    ymm_hi_ldst(false, h, d);
-                } else {
-                    vldst(4, true, d, (Addr){.base = r});
-                    ymm_hi_zero(d);
-                }
-            } else {
-                if (L)
-                    E(0xAD000000u | (u32)ymm_hi_in(d, V_VA) << 10 | (u32)r << 5 | (u32)d); // stp
-                else
-                    vldst(4, false, d, (Addr){.base = r});
-            }
             return;
         }
 
