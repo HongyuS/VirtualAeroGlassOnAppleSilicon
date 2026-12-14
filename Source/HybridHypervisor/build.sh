@@ -9,6 +9,15 @@ gen=$here/Sources/CEngine/generated
 out=$here/.build/images
 mkdir -p "$gen" "$out"
 
+# ---- External Zydis decoder (managed via Source/vendor/upstream-sources.json) ----
+prepare_zydis="${VIM_SOURCE_ROOT:-$here/..}/scripts/prepare-zydis.py"
+if [[ -f "$prepare_zydis" ]]; then
+    python3 "$prepare_zydis" --dest "$gen/zydis"
+elif [[ ! -f "$gen/zydis/.zydis-stamp" ]]; then
+    print -u2 "Missing $gen/zydis and $prepare_zydis; run Source/scripts/prepare-zydis.py or set VIM_SOURCE_ROOT."
+    exit 1
+fi
+
 # ---- Monitor: freestanding arm64, linked at its private VA ----
 cc=(xcrun clang -target arm64-apple-macos11 -march=armv8.5-a+crc -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only
     -fno-unwind-tables -fno-asynchronous-unwind-tables -ffixed-x18 -Wall -Wextra -Wno-unused-function

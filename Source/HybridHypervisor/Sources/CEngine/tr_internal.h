@@ -168,6 +168,9 @@ extern const u8 cc_reads[16];
 // Reads up to n guest bytes at va. Returns the count readable (may stop at an unmapped page).
 int tr_fetch(u64 va, u8 *out, int n);
 void x86_decode(u64 rip, Insn *in);
+extern int (*tr_zydis_insn_len_fn)(const u8 *b, int avail, bool compat, bool *out_is_ud);
+int x86_zydis_insn_len(const u8 *b, int avail, bool compat, bool *out_is_ud);
+int x86_zydis_format_insn(u64 rip, const u8 *b, int avail, bool compat, char *out, size_t out_sz);
 bool insn_is_terminator(const Insn *in);
 
 // ---- emit state ----

@@ -15,8 +15,9 @@ mkdir -p "$package"
 # files contain absolute module-cache paths and fail after relocation. Keep
 # this output's own .build so ordinary incremental builds still work. Remove
 # deleted source files too, rather than silently compiling stale experiments.
-/usr/bin/rsync -a --delete --exclude=/.build --exclude=/.git \
+/usr/bin/rsync -a --delete --exclude=/.build --exclude=/.git --exclude=/Sources/CEngine/generated \
     "$source_root/HybridHypervisor/" "$package/"
+export VIM_SOURCE_ROOT="$source_root"
 export VIM_QEMU_SOURCE="$source_root/vendor/qemu"
 if [[ "$mode" == --with-tests ]]; then
     zsh "$package/build.sh" release

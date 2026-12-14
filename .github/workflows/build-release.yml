@@ -120,6 +120,7 @@ jobs:
           path: |
             Source/Build/GPU-arm64
             Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
+            Source/Build/Vendor-src/zydis
           key: xcode-27-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
 
       - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)

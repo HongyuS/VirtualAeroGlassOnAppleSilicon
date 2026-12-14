@@ -323,7 +323,10 @@ def main() -> int:
 
     hybrid_pkg = hybrid_build / 'Package'
     if want_hybrid:
-        run([str(source_root / 'scripts/build-hybrid-engine'), str(hybrid_build), '--library-only'])
+        hybrid_env = os.environ.copy()
+        if args.skip_fetch:
+            hybrid_env['VIM_ZYDIS_SKIP_FETCH'] = '1'
+        run([str(source_root / 'scripts/build-hybrid-engine'), str(hybrid_build), '--library-only'], env=hybrid_env)
 
     if want_qemu:
         if not (hybrid_pkg / '.build/release/libEngine.a').is_file():

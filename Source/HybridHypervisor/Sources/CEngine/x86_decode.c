@@ -5,6 +5,8 @@
 #include "engine_api.h"
 #include "tr_internal.h"
 
+int (*tr_zydis_insn_len_fn)(const u8 *b, int avail, bool compat, bool *out_is_ud) = NULL;
+
 const signed char x86_to_arm_cc[16] = {6, 7, 3, 2, 0, 1, 9, 8, 4, 5, -1, -1, 11, 10, 13, 12};
 const u8 cc_reads[16] = {F_V, F_V, F_C,   F_C,   F_Z,       F_Z,       F_C | F_Z,       F_C | F_Z,
                          F_N, F_N, F_P,   F_P,   F_N | F_V, F_N | F_V, F_N | F_V | F_Z, F_N | F_V | F_Z};
@@ -1249,6 +1251,19 @@ void x86_decode(u64 rip, Insn *in) {
         in->next = fault_va;
         in->target = fault_va;
         set_bad(in, "FETCH_FAULT");
+    } else if (tr_zydis_insn_len_fn && (in->op == OP_BAD || (in->op == OP_UD && got < 15))) {
+        bool is_ud = false;
+        int zlen = tr_zydis_insn_len_fn(b, got, tr_compat, &is_ud);
+        if (zlen < 0) {
+            u64 fault_va = rip + got;
+            memset(in, 0, sizeof *in);
+            in->rip = rip;
+            in->next = fault_va;
+            in->target = fault_va;
+            set_bad(in, "FETCH_FAULT");
+        } else if (zlen > 0 && in->op == OP_BAD && strcmp(in->why, "FETCH_FAULT") != 0) {
+            in->next = rip + (u64)zlen;
+        }
     }
     if (in->op == OP_MOVSX || in->op == OP_MOVZX || in->op == OP_LEA || in->op == OP_CMOV || in->op == OP_IMUL) {
         // Size prefix is honoured; nothing else to fix up.
