@@ -816,12 +816,27 @@ static inline void hvdbt_apply_cpuid_overrides(CPUX86State *env, uint32_t leaf,
     }
 }
 
+static void hvdbt_query_cpuid(CPUX86State *env, uint32_t leaf, uint32_t subleaf,
+                            uint32_t out[4])
+{
+    bool custom_tsc = env->user_tsc_khz > 0;
+    uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
+
+    /* QEMU aliases out-of-range leaves to cpuid_level. Start the extra
+     * basic leaves advertised by HVDBT at zero before applying overrides. */
+    if (leaf > env->cpuid_level && leaf <= min_level) {
+        memset(out, 0, 4 * sizeof(*out));
+    } else {
+        cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    }
+    hvdbt_apply_cpuid_overrides(env, leaf, out);
+}
+
 static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
 {
     CPUState *cs = opaque;
     CPUX86State *env = cpu_env(cs);
-    cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
-    hvdbt_apply_cpuid_overrides(env, leaf, out);
+    hvdbt_query_cpuid(env, leaf, subleaf, out);
 }
 
 static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
@@ -837,8 +852,7 @@ static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64
     (void)cpl;
     env->cr[4] = cr4;
     env->xcr0 = xcr0;
-    cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
-    hvdbt_apply_cpuid_overrides(env, leaf, out);
+    hvdbt_query_cpuid(env, leaf, subleaf, out);
 }
 
 static int hvdbt_qos_policy(void)
