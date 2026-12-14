@@ -93,6 +93,7 @@
 @property(nonatomic) BOOL ownsResponderFocus;
 @property id keyMonitor;
 @property id focusObserver;
+@property id windowCloseObserver;
 @property id becomeKeyObserver;
 @property id appBecomeActiveObserver;
 @property id appResignActiveObserver;
@@ -440,15 +441,20 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             return [view recaptureOnReleaseTap:event]?nil:event;
         }];
         self.appBecomeActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
-        self.appResignActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
+        self.appResignActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];}];
         self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf setHostCursorHidden:NO];}];
         self.menuEndTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
     }
     return self;
 }
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    if(newWindow!=self.window)[self releaseInputCapture];
+    [super viewWillMoveToWindow:newWindow];
+}
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     if(self.focusObserver){[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];self.focusObserver=nil;}
+    if(self.windowCloseObserver){[NSNotificationCenter.defaultCenter removeObserver:self.windowCloseObserver];self.windowCloseObserver=nil;}
     if(self.becomeKeyObserver){[NSNotificationCenter.defaultCenter removeObserver:self.becomeKeyObserver];self.becomeKeyObserver=nil;}
     if(self.occlusionObserver){[NSNotificationCenter.defaultCenter removeObserver:self.occlusionObserver];self.occlusionObserver=nil;}
     if(self.miniaturizeObserver){[NSNotificationCenter.defaultCenter removeObserver:self.miniaturizeObserver];self.miniaturizeObserver=nil;}
@@ -458,6 +464,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.window) {
         __weak VIMMetalView *weakSelf=self;
         self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];}];
+        self.windowCloseObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];}];
         self.becomeKeyObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
         self.occlusionObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
         self.miniaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidMiniaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
@@ -499,6 +506,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     }
     if(self.keyMonitor)[NSEvent removeMonitor:self.keyMonitor];
     if(self.focusObserver)[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];
+    if(self.windowCloseObserver)[NSNotificationCenter.defaultCenter removeObserver:self.windowCloseObserver];
     if(self.becomeKeyObserver)[NSNotificationCenter.defaultCenter removeObserver:self.becomeKeyObserver];
     if(self.occlusionObserver)[NSNotificationCenter.defaultCenter removeObserver:self.occlusionObserver];
     if(self.miniaturizeObserver)[NSNotificationCenter.defaultCenter removeObserver:self.miniaturizeObserver];
@@ -553,7 +561,16 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     self.presentationLayer.displaySyncEnabled=YES;
     [self refreshNativeCursor];
 }
+@synthesize inputHandler=_inputHandler;
+- (void)setInputHandler:(void (^)(NSArray<NSDictionary *> *))inputHandler {
+    if(!inputHandler&&_inputHandler)[self releaseInputCapture];
+    _inputHandler=[inputHandler copy];
+}
+- (BOOL)canCaptureInput {
+    return self.inputHandler&&NSApp.isActive&&self.window.isKeyWindow&&!self.window.attachedSheet;
+}
 - (void)captureInput {
+    if(![self canCaptureInput]||self.window.firstResponder!=self)return;
     self.inputCaptured=YES;
     if(!self.pausesSystemShortcuts&&VIMSetSystemShortcutsPaused(YES))self.pausesSystemShortcuts=YES;
     [self refreshNativeCursor];
@@ -584,9 +601,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 // something else in the window (a text field) has keyboard focus.
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event {
     NSResponder *focus=self.window.firstResponder;
-    if(self.inputCaptured||!self.window.isKeyWindow||(focus&&focus!=self&&focus!=self.window))return NO;
+    if(self.inputCaptured||![self canCaptureInput]||(focus&&focus!=self&&focus!=self.window))return NO;
     if(![self releaseKeysTapped:event])return NO;
-    [self.window makeFirstResponder:self];[self captureInput];return YES;
+    [self.window makeFirstResponder:self];[self captureInput];return self.inputCaptured;
 }
 - (void)routeCapturedKey:(NSEvent *)event {
     if([self releaseKeysTapped:event]) {

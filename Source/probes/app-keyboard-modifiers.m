@@ -5,20 +5,34 @@
 @interface VIMMetalView (InputFixture)
 - (void)routeCapturedKey:(NSEvent *)event;
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
+- (BOOL)canCaptureInput;
 - (void)captureInput;
 @end
 // Exercise production routing without pausing the host's system shortcuts.
 // Never post a key to the host or another process.
 @interface VIMInputFixtureView : VIMMetalView
+@property BOOL simulatedAppActive;
 @end
 @implementation VIMInputFixtureView
-- (void)captureInput {[self setValue:@YES forKey:@"inputCaptured"];}
+- (instancetype)initWithFrame:(NSRect)frame {
+    if((self=[super initWithFrame:frame]))_simulatedAppActive=YES;
+    return self;
+}
+- (BOOL)canCaptureInput {
+    return self.inputHandler&&self.simulatedAppActive&&self.window.isKeyWindow&&!self.window.attachedSheet;
+}
+- (void)captureInput {
+    if(self.window&&(![self canCaptureInput]||self.window.firstResponder!=self))return;
+    [self setValue:@YES forKey:@"inputCaptured"];
+}
 @end
 // Stands in for the frontmost VM window, which only a running app can have.
 @interface VIMKeyFixtureWindow : NSWindow
+@property NSWindow *simulatedAttachedSheet;
 @end
 @implementation VIMKeyFixtureWindow
 - (BOOL)isKeyWindow {return YES;}
+- (NSWindow *)attachedSheet {return self.simulatedAttachedSheet?:[super attachedSheet];}
 @end
 
 // Direct method test only: never injects events into another app or the OS.
@@ -34,7 +48,7 @@ static NSEvent *Key(unsigned short key, BOOL down, NSString *characters) {
 }
 int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    VIMMetalView *view=[[VIMInputFixtureView alloc] initWithFrame:NSMakeRect(0,0,32,32)];
+    VIMInputFixtureView *view=[[VIMInputFixtureView alloc] initWithFrame:NSMakeRect(0,0,32,32)];
     [view captureInput];
     NSMutableArray *events=[NSMutableArray array];
     __block NSArray *lastBatch=nil;
@@ -67,7 +81,7 @@ int main(void) { @autoreleasepool {
     [view flagsChanged:Flags(55,NSEventModifierFlagCommand|NX_DEVICERCMDKEYMASK)];
     NSCAssert(events.count==count,@"Duplicate left release while right is held is idempotent");
     [view flagsChanged:Flags(54,0)];NSCAssert(![[view valueForKey:@"pressedKeys"] count],@"Both sides released");
-    NSWindow *window=[[VIMKeyFixtureWindow alloc] initWithContentRect:NSMakeRect(0,0,100,100) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    VIMKeyFixtureWindow *window=[[VIMKeyFixtureWindow alloc] initWithContentRect:NSMakeRect(0,0,100,100) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     window.contentView=view;[window makeFirstResponder:view];[events removeAllObjects];
     [view releaseInputCapture];[events removeAllObjects];
     NSCAssert(![view performKeyEquivalent:key]&&!events.count,@"Uncaptured Command-Q belongs to the host, not the guest");
@@ -120,6 +134,49 @@ int main(void) { @autoreleasepool {
     [view keyDown:Key(95,YES,@",")];[events removeAllObjects];[view releaseInputCapture];
     NSDictionary *commaValue=@{@"type":@"number",@"data":@0x5c};
     NSCAssert([events[0][@"data"][@"key"] isEqual:commaValue]&&![events[0][@"data"][@"down"] boolValue],@"Focus loss must release numeric keys without inventing a QCode");
+    // Lifecycle hardening: inactive app, detached handler, attached sheet,
+    // window close, and view removal must release or refuse input capture.
+    {
+        VIMMetalView *realView=[[VIMMetalView alloc] initWithFrame:NSMakeRect(0,0,32,32)];
+        realView.inputHandler=^(NSArray *batch){};
+        VIMKeyFixtureWindow *bgWindow=[[VIMKeyFixtureWindow alloc] initWithContentRect:NSMakeRect(0,0,100,100) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        bgWindow.contentView=realView;[bgWindow makeFirstResponder:realView];
+        NSCAssert(!NSApp.isActive,@"Headless test app stands in for an inactive/--background app");
+        [realView captureInput];
+        NSCAssert(!realView.inputCaptured&&![[realView valueForKey:@"pausesSystemShortcuts"] boolValue],@"Production captureInput refuses to capture or pause global hotkeys while app is inactive");
+        bgWindow.contentView=nil;
+    }
+    void (^savedHandler)(NSArray *)=view.inputHandler;
+    [window makeFirstResponder:view];[view captureInput];
+    NSCAssert(view.inputCaptured,@"Active fixture window captures input");
+    view.inputHandler=nil;
+    NSCAssert(!view.inputCaptured,@"Clearing inputHandler releases capture");
+    [view recaptureOnReleaseTap:Flags(59,0)];[view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)];
+    NSCAssert(![view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl)]&&!view.inputCaptured,@"Tap cannot recapture after inputHandler is cleared");
+    view.inputHandler=savedHandler;
+    [window makeFirstResponder:view];[view captureInput];
+    NSCAssert(view.inputCaptured,@"Restored inputHandler allows capture again");
+    view.simulatedAppActive=NO;
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidResignActiveNotification object:NSApp];
+    NSCAssert(!view.inputCaptured,@"App resigning active releases capture");
+    [view recaptureOnReleaseTap:Flags(59,0)];[view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)];
+    NSCAssert(![view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl)]&&!view.inputCaptured,@"Tap cannot recapture while app is inactive");
+    view.simulatedAppActive=YES;
+    window.simulatedAttachedSheet=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,40,40) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    [window makeFirstResponder:view];[view captureInput];
+    NSCAssert(!view.inputCaptured,@"Attached sheet blocks captureInput");
+    [view recaptureOnReleaseTap:Flags(59,0)];[view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)];
+    NSCAssert(![view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl)]&&!view.inputCaptured,@"Attached sheet blocks recapture tap");
+    window.simulatedAttachedSheet=nil;
+    [window makeFirstResponder:view];[view captureInput];
+    NSCAssert(view.inputCaptured,@"Dismissing sheet allows capture again");
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowWillCloseNotification object:window];
+    NSCAssert(!view.inputCaptured,@"Window close notification releases capture");
+    [window makeFirstResponder:view];[view captureInput];
+    NSCAssert(view.inputCaptured,@"Re-captured before detaching from window");
+    window.contentView=[NSView new];
+    NSCAssert(!view.inputCaptured,@"Removing view from its window releases capture");
+    window.contentView=view;[window makeFirstResponder:view];
     [view captureInput];[events removeAllObjects];view.appleISOKeyboard=YES;
     for(NSNumber *code in @[@10,@50]) {
         [view keyDown:Key(code.unsignedShortValue,YES,@"§")];[view keyUp:Key(code.unsignedShortValue,NO,@"§")];

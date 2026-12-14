@@ -1884,6 +1884,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
+        session.displayView.inputHandler=nil;
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{
         session.status.stringValue=[NSString stringWithFormat:VIMLocalized(@"ui.stopped-exit-d", @"Stopped (exit %d)"),task.terminationStatus];
         session.displayView.displaySleeping=YES;
@@ -5052,9 +5053,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSError *error=nil;if(![VIMSession openMachine:self.machine error:&error])VIMPresentError(error,self.window);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
+    [self.displayView releaseInputCapture];
     if(self.networkStarting){[self cleanUp];return YES;}
     if(!self.task.running)return YES;
-    [self.displayView releasePressedKeys];
     NSAlert *alert=[NSAlert new];alert.messageText=self.machine.windowsGuest?@"Close this virtual machine’s window?":VIMLocalized(@"session.close-this-mac-s-window", @"Close this Mac’s window?");
     VIMSetAppAlertIcon(alert);
     alert.informativeText=self.machine.windowsGuest?[NSString stringWithFormat:@"Keep it running in the background, or shut down %@. Save your work inside %@ before shutting down. You can return to it from the library.",VIMOperatingSystemName(self.machine.guest),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this Mac before shutting down. You can return to it from the library.");
