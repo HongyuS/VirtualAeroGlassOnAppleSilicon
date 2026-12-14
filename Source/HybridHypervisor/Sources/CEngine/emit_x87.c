@@ -1988,7 +1988,8 @@ static void emit_x87_load_d_fast(const Insn *in, bool is64) {
     x87_land(done);
 }
 
-// Inline FILD m16/m32 into fp_d[] in balanced/fast. Preserves S0 and AD on slow exit.
+// Inline FILD m16/m32/m64 into fp_d[] in balanced/fast (and exact 80-bit mm[]/fp_exp[] for |v| >= 2^53 in balanced).
+// Preserves S0 and AD on slow exit.
 static void emit_x87_fild_fast(const Insn *in, int bytes) {
     u32 *slow[2];
     ldst(1, 4, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
@@ -2000,7 +2001,16 @@ static void emit_x87_fild_fast(const Insn *in, int bytes) {
     var_shift(0, 0, S1, S1, S2);
     logic_reg(0, 0, 0, S4, S3, S1);
     slow[1] = tr_cc; cbz(1, 0, S4, 0);
-    if (bytes == 2) {
+    u32 *wide_80 = NULL;
+    u32 *commit_top = NULL;
+    if (bytes == 8) {
+        if (tr_x87_mode < X87_MODE_FAST) {
+            sbfx(1, S4, S0, 0, 54);
+            logic_reg(1, 2, 0, S4, S4, S0);
+            wide_80 = tr_cc; cbz(1, 1, S4, 0); // outside [-2^53, 2^53 - 1] -> exact 80-bit inline
+        }
+        v_scvtf_d_x(V_S0, S0);
+    } else if (bytes == 2) {
         sbfx(0, S4, S0, 0, 16);
         v_scvtf_d_w(V_S0, S4);
     } else {
@@ -2011,6 +2021,29 @@ static void emit_x87_fild_fast(const Insn *in, int bytes) {
     lsr_imm(0, S4, S1, 8);
     logic_reg(0, 1, 0, S5, S5, S4);
     ldst(0, 1, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    if (wide_80) {
+        commit_top = tr_cc; b_rel(0);
+        x87_land(wide_80);
+        // Exact integer-only 80-bit conversion for non-zero int64 outside [-2^53, 2^53 - 1] (0 FPSR/EL1 touch).
+        lsr_imm(0, S4, S1, 8);
+        bfi(0, S5, XZR, 15, 1);
+        logic_reg(0, 0, 1, S5, S5, S4);
+        ldst(0, 2, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+        asr_imm(1, S5, S0, 63);
+        logic_reg(1, 2, 0, S0, S0, S5);
+        add_reg(1, 1, 0, S0, S0, S5, 0);
+        clz(1, S4, S0);
+        var_shift(1, 0, S0, S0, S4);
+        add_reg(0, 1, 0, S4, XZR, S4, 0);
+        add_imm_sh(0, 0, 0, S4, S4, 4, 1);
+        add_imm(0, 0, 0, S4, S4, 62);
+        bfi(0, S4, S5, 15, 1);
+        add_reg(1, 0, 0, S5, CTX, S2, 3);
+        ldst(0, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
+        add_reg(1, 0, 0, S5, CTX, S2, 1);
+        ldst(0, 2, S4, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
+        x87_land(commit_top);
+    }
     bfi(0, S3, XZR, 25, 1);
     bfi(0, S3, S2, 0, 3);
     logic_reg(0, 1, 0, S3, S3, S1);
@@ -2021,19 +2054,27 @@ static void emit_x87_fild_fast(const Insn *in, int bytes) {
     x87_land(done);
 }
 
-// Inline FIST/FISTP/FISTTP m16/m32/m64 from fp_d[] in balanced/fast.
+// Inline FIST/FISTP/FISTTP m16/m32/m64 from fp_d[] (and exact 80-bit mm[]/fp_exp[] for exact int64) in balanced/fast.
 // Rejects NaN, Inf, subnormals, and out-of-range values to monitor before any memory store.
 static void emit_x87_fist_fast(const Insn *in, int bits, bool chop, bool pop) {
-    u32 *slow[6];
+    u32 *slow[14];
     int nslow = 0;
     ldst(1, 4, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
     slow[nslow++] = tr_cc; tbz(0, S5, 8, 0);
     ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     ubfx(0, S2, S3, 0, 3);
     ubfx(0, S0, S3, 8, 8);
-    logic_reg(0, 0, 0, S0, S0, S5);
-    var_shift(0, 1, S1, S0, S2);
-    slow[nslow++] = tr_cc; tbz(0, S1, 0, 0);
+    u32 *use_exact80 = NULL;
+    if (bits == 64) {
+        var_shift(0, 1, S1, S0, S2);
+        slow[nslow++] = tr_cc; tbz(0, S1, 0, 0); // empty -> monitor
+        var_shift(0, 1, S1, S5, S2);
+        use_exact80 = tr_cc; tbz(0, S1, 0, 0);   // exact 80-bit slot (e.g. wide FILD m64)
+    } else {
+        logic_reg(0, 0, 0, S0, S0, S5);
+        var_shift(0, 1, S1, S0, S2);
+        slow[nslow++] = tr_cc; tbz(0, S1, 0, 0);
+    }
     add_reg(1, 0, 0, S1, CTX, S2, 3);
     ldst(1, 8, S0, (Addr){.base = S1, .imm = CTX_FP_D_OFFSET});
     ubfx(1, S4, S0, 52, 11);
@@ -2097,7 +2138,44 @@ static void emit_x87_fist_fast(const Insn *in, int bits, bool chop, bool pop) {
         logic_reg(0, 1, 0, S3, S3, S4); // FSW.C1
         x87_land(no_c1);
     }
+    u32 *e80_store = NULL;
+    u32 *e80_zero_store = NULL;
+    if (use_exact80) {
+        e80_store = tr_cc; b_rel(0);
+        x87_land(use_exact80);
+        // Exact 80-bit integer fast path for (-2^63, 2^63) with zero fractional bits (0 FPSR/EL1 touch).
+        add_reg(1, 0, 0, S1, CTX, S2, 3);
+        ldst(1, 8, S0, (Addr){.base = S1, .imm = offsetof(EngineCtx, mm)});
+        add_reg(1, 0, 0, S1, CTX, S2, 1);
+        ldst(1, 2, S4, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_exp)});
+        ubfx(0, S1, S4, 0, 15);
+        u32 *e80_nz = tr_cc; cbz(1, 0, S1, 0);
+        slow[nslow++] = tr_cc; cbz(1, 1, S0, 0); // denormal -> monitor
+        movimm(S0, 0);
+        bfi(0, S3, XZR, 25, 1);
+        e80_zero_store = tr_cc; b_rel(0);
+
+        x87_land(e80_nz);
+        slow[nslow++] = tr_cc; tbz(0, S0, 63, 0); // unnormal -> monitor
+        movimm(S5, 16383);
+        add_reg(0, 1, 0, S1, S1, S5, 0); // S1 = e = exp - 16383
+        lsr_imm(0, S5, S1, 6);
+        slow[nslow++] = tr_cc; cbz(1, 0, S5, 0); // e < 0 or e >= 64 -> monitor
+        add_imm(0, 0, 0, S5, S1, 1);
+        slow[nslow++] = tr_cc; tbz(1, S5, 6, 0); // e == 63 (|x| >= 2^63) -> monitor
+        var_shift(1, 0, S5, S0, S5);             // fractional bits: mm << (e + 1)
+        slow[nslow++] = tr_cc; cbz(1, 1, S5, 0); // non-zero fraction -> monitor
+        movimm(S5, 63);
+        add_reg(0, 1, 0, S5, S5, S1, 0);         // 63 - e
+        var_shift(1, 1, S0, S0, S5);             // exact integer magnitude
+        u32 *e80_pos = tr_cc; tbz(0, S4, 15, 0);
+        add_reg(1, 1, 0, S0, XZR, S0, 0);        // negate
+        x87_land(e80_pos);
+        bfi(0, S3, XZR, 25, 1);                  // clear C1
+    }
     x87_land(exact); x87_land(zero_store);
+    if (e80_store) x87_land(e80_store);
+    if (e80_zero_store) x87_land(e80_zero_store);
     ldst(0, bits / 8, S0, (Addr){.base = AD});
     if (pop) {
         movimm(S1, 0x100);
@@ -2405,8 +2483,8 @@ void emit_x87(const Insn *in) {
                 emit_x87_fild32(in);
                 return;
             }
-        } else if (in->sub == 7 && reg == 0 && tr_x87_mode >= X87_MODE_BALANCED && (tr_x87_stubs_mask & 0x100000u)) {
-            emit_x87_fild_fast(in, 2);
+        } else if (in->sub == 7 && (reg == 0 || reg == 5) && tr_x87_mode >= X87_MODE_BALANCED && (tr_x87_stubs_mask & 0x100000u)) {
+            emit_x87_fild_fast(in, reg == 5 ? 8 : 2);
             return;
         } else if (tr_x87_stubs_mask & 0x100000u) {
             emit_x87_stub_call(in, STUB_OFF_X87_FILD_EX, true, reg == 5 ? 1u : 0u);
@@ -2534,6 +2612,7 @@ enum {
     TK_FLD_M64,
     TK_FILD_M32,
     TK_FILD_M16,
+    TK_FILD_M64,
     TK_FLDZ,
     TK_FLD1,
     TK_FLDCST,
@@ -2699,6 +2778,7 @@ static TurboOp classify_turbo_x87(const Insn *in) {
         if (esc == 5 && reg == 0) { t.kind = TK_FLD_M64; return t; }
         if (esc == 3 && reg == 0) { t.kind = TK_FILD_M32; return t; }
         if (esc == 7 && reg == 0) { t.kind = TK_FILD_M16; return t; }
+        if (esc == 7 && reg == 5) { t.kind = TK_FILD_M64; return t; }
         if ((esc == 0 || esc == 4 || esc == 2 || esc == 6) && reg != 2 && reg != 3) {
             t.kind = TK_ARITH_MEM;
             t.mem64 = (esc == 4);
@@ -2841,7 +2921,8 @@ static bool turbo_is_terminal(u8 kind) {
 
 static bool turbo_touches_mem(u8 kind) {
     return kind == TK_FLD_M32 || kind == TK_FLD_M64 || kind == TK_FILD_M32 || kind == TK_FILD_M16 ||
-           kind == TK_ARITH_MEM || kind == TK_CMP_MEM || kind == TK_STORE_MEM || kind == TK_FIST_MEM;
+           kind == TK_FILD_M64 || kind == TK_ARITH_MEM || kind == TK_CMP_MEM || kind == TK_STORE_MEM ||
+           kind == TK_FIST_MEM;
 }
 
 static void emit_slot_d_addr(int reg_phys, int k) {
@@ -3113,7 +3194,7 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
     bool need_store32 = false, need_hybrid_f64 = false, seen_mem_store = false, seen_mem_load = false, seen_flag_write = false;
     bool seen_irreversible = false;
     u32 gpr_live_in_read = 0, gpr_killed = 0, gpr_written = 0;
-    int int_streak = 0, int_total = 0, trans_count = 0;
+    int int_streak = 0, int_total = 0, trans_count = 0, fild64_count = 0;
     int x87_ops = 0;
     int last_x87_idx = -1;
 
@@ -3171,6 +3252,10 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
             if (seen_mem_load || t.kind != TK_STORE_MEM)
                 break;
         }
+        if (t.kind == TK_FILD_M64 && !fast_mode) {
+            if (seen_mem_store || seen_irreversible || seen_flag_write || gpr_written != 0 || fild64_count >= 8)
+                break;
+        }
         if (t.kind == TK_FIST_MEM) {
             if (seen_mem_store || seen_irreversible || seen_flag_write || gpr_written != 0)
                 break;
@@ -3224,6 +3309,7 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
             case TK_FLD_M64:
             case TK_FILD_M32:
             case TK_FILD_M16:
+            case TK_FILD_M64:
             case TK_FLDZ:
             case TK_FLD1:
                 PUSH_ONE();
@@ -3360,8 +3446,10 @@ int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx,
         int_streak = 0;
         x87_ops++;
         last_x87_idx = i;
+        if (t.kind == TK_FILD_M64)
+            fild64_count++;
         if (t.kind == TK_FLD_M32 || t.kind == TK_FLD_M64 || t.kind == TK_FILD_M32 ||
-            t.kind == TK_FILD_M16 || t.kind == TK_ARITH_MEM || t.kind == TK_CMP_MEM)
+            t.kind == TK_FILD_M16 || t.kind == TK_FILD_M64 || t.kind == TK_ARITH_MEM || t.kind == TK_CMP_MEM)
             seen_mem_load = true;
         if (t.kind == TK_STORE_MEM || t.kind == TK_FIST_MEM)
             seen_mem_store = true;
@@ -3418,7 +3506,7 @@ stop_scan:
         for (int idx = 0; idx < body_end; idx++) {
             TurboOp t = ops[idx];
             switch (t.kind) {
-                case TK_FLD_M32: case TK_FLD_M64: case TK_FILD_M32: case TK_FILD_M16:
+                case TK_FLD_M32: case TK_FLD_M64: case TK_FILD_M32: case TK_FILD_M16: case TK_FILD_M64:
                 case TK_FLDZ: case TK_FLD1: case TK_FLDCST: case TK_FLD_ST:
                     sim_top = (sim_top - 1) & 7;
                     if (sim_reg[sim_top] == 0xFF) {
@@ -3606,6 +3694,23 @@ stop_scan:
                 if (reg_of[emit_top] == 0xFF)
                     reg_of[emit_top] = turbo_alloc_reg(&free_regs);
                 v_scvtf_d_w(reg_of[emit_top], S0);
+                dirty |= 1u << emit_top;
+                c1_dirty = true;
+                break;
+            }
+            case TK_FILD_M64: {
+                Addr a = region_mutated ? (Addr){.base = addr_reg(in)} : addr_prepare(in, 8);
+                ldst(1, 8, S0, a);
+                if (!fast_mode) {
+                    sbfx(1, S4, S0, 0, 54);
+                    logic_reg(1, 2, 0, S4, S4, S0);
+                    slow_b[nslow++] = tr_cc;
+                    cbz(1, 1, S4, 0);
+                }
+                emit_top = (emit_top - 1) & 7;
+                if (reg_of[emit_top] == 0xFF)
+                    reg_of[emit_top] = turbo_alloc_reg(&free_regs);
+                v_scvtf_d_x(reg_of[emit_top], S0);
                 dirty |= 1u << emit_top;
                 c1_dirty = true;
                 break;
