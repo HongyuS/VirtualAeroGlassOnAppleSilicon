@@ -29,15 +29,78 @@ static void align16(int r) {
     svc(SVC_GP0);
 }
 
-// Alignments this block has checked already, by address form, kept while nothing can have written a general register: see tr_alignment_keeps and the
-// block loop in translate.c. A later operand whose displacement differs by a multiple of the alignment is aligned too and needs no check of its
+// Alignments this block has checked already, by address form, kept while the base/index GPRs remain aligned.
+// A later operand whose displacement differs by a multiple of the alignment is aligned too and needs no check of its
 // own. Unrolled vector loops are mostly these, and each check is a branch.
-static struct {
-    u8 base, index, scale, seg, form, low, bits; // low: the displacement's low five bits. bits: 4 after a 16-byte check, 5 after a 32-byte one
-} aligned_seen[4];
+static AlignEntry aligned_seen[8];
 static int aligned_count;
+static bool tr_neon_touched;
+static u16 tr_ymm_hi_zero_mask;
+static u16 tr_xmm_hi96_zero;
+static u16 tr_xmm_hi64_zero;
+static bool tr_mmx_entered;
+static int tr_mmx_cached_reg = -1;
+static u8 tr_mmx_exp_set_mask;
+static bool tr_mmx_fp_d_flushed;
+static bool tr_mmx_defer_store;
 
 void tr_alignment_forget(void) { aligned_count = 0; }
+
+void tr_sse_state_forget(void) {
+    tr_neon_touched = false;
+    tr_ymm_hi_zero_mask = 0;
+    tr_xmm_hi96_zero = 0;
+    tr_xmm_hi64_zero = 0;
+    tr_mmx_entered = false;
+    tr_mmx_cached_reg = -1;
+    tr_mmx_exp_set_mask = 0;
+    tr_mmx_fp_d_flushed = false;
+    tr_mmx_defer_store = false;
+}
+
+void tr_sse_set_neon_touched(bool touched) { tr_neon_touched = touched; }
+bool tr_sse_get_neon_touched(void) { return tr_neon_touched; }
+void tr_sse_mark_neon_used(void) { tr_neon_touched = true; }
+void tr_sse_set_mmx_state(bool entered, u8 exp_mask) {
+    tr_mmx_entered = entered;
+    tr_mmx_exp_set_mask = exp_mask;
+    tr_mmx_fp_d_flushed = entered;
+    tr_mmx_cached_reg = -1;
+    tr_mmx_defer_store = false;
+}
+void tr_mmx_set_defer_store(bool defer) { tr_mmx_defer_store = defer; }
+bool tr_sse_mmx_ready(int mm) {
+    return tr_mmx_entered && ((tr_mmx_exp_set_mask >> (mm & 7)) & 1u) != 0;
+}
+
+bool tr_insn_is_mmx_op(const Insn *in, int *out_write_mm) {
+    if (in->op != OP_SSE || in->sub >= 3 || in->pfx != 0)
+        return false;
+    if (in->sub == 1 || in->sub == 2) {
+        if (out_write_mm)
+            *out_write_mm = in->reg & 7;
+        return true;
+    }
+    int opc = in->opc;
+    bool intop = (opc >= 0x60 && opc <= 0x76) || (opc >= 0xD1 && opc <= 0xFE && opc != 0xE6);
+    if (!(intop || opc == 0x7E || opc == 0x7F || opc == 0xC4 || opc == 0xC5))
+        return false; // excludes 0x77 (emms)
+    if (opc == 0x6C || opc == 0x6D || opc == 0xD6 || opc == 0xF0 || opc == 0xF7 ||
+        (opc == 0xE7 && in->rm_reg) || ((opc == 0xC5 || opc == 0xD7) && !in->rm_reg) ||
+        (opc == 0x73 && ((in->reg & 7) == 3 || (in->reg & 7) == 7)))
+        return false;
+    if (out_write_mm) {
+        if (opc == 0x7E || opc == 0xE7 || opc == 0xC5 || opc == 0xD7)
+            *out_write_mm = -1;
+        else if (opc == 0x7F)
+            *out_write_mm = in->rm_reg ? (in->rm & 7) : -1;
+        else if (opc == 0x71 || opc == 0x72 || opc == 0x73)
+            *out_write_mm = in->rm & 7;
+        else
+            *out_write_mm = in->reg & 7;
+    }
+    return true;
+}
 
 // Plain vector instructions, none of which writes a general register or a segment base.
 bool tr_alignment_keeps(const Insn *in) {
@@ -52,25 +115,231 @@ bool tr_alignment_keeps(const Insn *in) {
            (o >= 0xD0 && o != 0xD7);
 }
 
+static void aligned_kill_gpr(int gpr) {
+    int w = 0;
+    int n = aligned_count < 8 ? aligned_count : 8;
+    for (int i = 0; i < n; i++) {
+        bool hit_base = !(aligned_seen[i].form & 1) && aligned_seen[i].base == gpr;
+        bool hit_idx = !(aligned_seen[i].form & 2) && aligned_seen[i].index == gpr;
+        if (!hit_base && !hit_idx)
+            aligned_seen[w++] = aligned_seen[i];
+    }
+    aligned_count = w;
+}
+
+void tr_alignment_update(const Insn *in) {
+    if (!aligned_count)
+        return;
+    if (tr_alignment_keeps(in))
+        return;
+    switch (in->op) {
+        case OP_NOP:
+        case OP_PREFETCH:
+        case OP_FENCE:
+        case OP_JCC:
+        case OP_JMP:
+        case OP_CLC:
+        case OP_STC:
+        case OP_CMC:
+        case OP_CLD:
+        case OP_STD:
+        case OP_STMXCSR:
+        case OP_LDMXCSR:
+            return;
+        case OP_CMPXCHG8B:
+            aligned_kill_gpr(0);
+            aligned_kill_gpr(2);
+            return;
+        case OP_ALU:
+            if (in->sub == ALU_CMP || in->sub == ALU_TEST)
+                return;
+            if (!in->memop && in->rm_reg && !in->high_rm && !in->high_reg) {
+                int dst = in->to_reg ? in->reg : in->rm;
+                if ((in->sub == ALU_ADD || in->sub == ALU_SUB) && in->rm_reg && in->has_imm &&
+                    (in->sz == 8 || (tr_compat && in->sz == 4))) {
+                    int w = 0;
+                    int n = aligned_count < 8 ? aligned_count : 8;
+                    for (int i = 0; i < n; i++) {
+                        u64 mask = (1ULL << aligned_seen[i].bits) - 1ULL;
+                        bool hit_base = !(aligned_seen[i].form & 1) && aligned_seen[i].base == dst;
+                        bool hit_idx = !(aligned_seen[i].form & 2) && aligned_seen[i].index == dst;
+                        bool keep = true;
+                        if (hit_base && (((u64)in->imm) & mask) != 0)
+                            keep = false;
+                        if (hit_idx && ((((u64)in->imm) << aligned_seen[i].scale) & mask) != 0)
+                            keep = false;
+                        if (keep)
+                            aligned_seen[w++] = aligned_seen[i];
+                    }
+                    aligned_count = w;
+                    return;
+                }
+                if (in->sz >= 2 || !in->high_rm) {
+                    aligned_kill_gpr(dst);
+                    return;
+                }
+            } else if (!in->to_reg && !in->rm_reg) {
+                return; // memory destination ALU writes no GPR
+            }
+            break;
+        case OP_MOV:
+            if (!in->to_reg && !in->rm_reg)
+                return; // store to memory writes no GPR
+            if (in->to_reg) {
+                aligned_kill_gpr(in->high_reg ? (in->reg - 4) : in->reg);
+                return;
+            }
+            if (in->rm_reg) {
+                aligned_kill_gpr(in->high_rm ? (in->rm - 4) : in->rm);
+                return;
+            }
+            break;
+        case OP_LEA:
+            if (!in->riprel && !in->seg && !in->addr16 && in->no_index && !in->no_base &&
+                in->base == in->reg && (in->sz == 8 || (tr_compat && in->sz == 4))) {
+                int w = 0;
+                int n = aligned_count < 8 ? aligned_count : 8;
+                for (int i = 0; i < n; i++) {
+                    u64 mask = (1ULL << aligned_seen[i].bits) - 1ULL;
+                    bool hit_base = !(aligned_seen[i].form & 1) && aligned_seen[i].base == in->reg;
+                    bool hit_idx = !(aligned_seen[i].form & 2) && aligned_seen[i].index == in->reg;
+                    bool keep = true;
+                    if (hit_base && (((u64)in->disp) & mask) != 0)
+                        keep = false;
+                    if (hit_idx)
+                        keep = false;
+                    if (keep)
+                        aligned_seen[w++] = aligned_seen[i];
+                }
+                aligned_count = w;
+                return;
+            }
+            aligned_kill_gpr(in->reg);
+            return;
+        case OP_MOVZX:
+        case OP_MOVSX:
+        case OP_CMOV:
+        case OP_BSF:
+        case OP_BSR:
+        case OP_TZCNT:
+        case OP_LZCNT:
+        case OP_POPCNT:
+        case OP_IMUL:
+            aligned_kill_gpr(in->reg);
+            return;
+        case OP_SETCC:
+        case OP_INCDEC:
+        case OP_SHIFT:
+        case OP_NEG:
+        case OP_NOT:
+        case OP_BSWAP:
+            if (in->rm_reg) {
+                aligned_kill_gpr(in->high_rm ? (in->rm - 4) : in->rm);
+                return;
+            }
+            if (!in->memop)
+                return;
+            if (in->op == OP_SETCC || in->op == OP_INCDEC || in->op == OP_SHIFT || in->op == OP_NEG || in->op == OP_NOT)
+                return; // memory destination
+            break;
+        case OP_PUSH:
+            aligned_kill_gpr(4); // RSP
+            return;
+        case OP_POP:
+            if (in->rm_reg) {
+                aligned_kill_gpr(4);
+                aligned_kill_gpr(in->rm);
+                return;
+            }
+            break;
+        default:
+            break;
+    }
+    tr_alignment_forget();
+}
+
 // bits: 4 for a 16-byte alignment, 5 for 32. A 32-byte check answers for 16 as well.
 static bool aligned_already(const Insn *in, int bits) {
     u8 form = (u8)(in->no_base | in->no_index << 1 | in->addr32 << 2 | in->addr16 << 3), low = (u8)(in->disp & 31);
-    for (int i = 0; i < aligned_count && i < 4; i++)
+    int n = aligned_count < 8 ? aligned_count : 8;
+    for (int i = 0; i < n; i++)
         if (aligned_seen[i].base == in->base && aligned_seen[i].index == in->index && aligned_seen[i].scale == in->scale &&
             aligned_seen[i].seg == in->seg && aligned_seen[i].form == form && aligned_seen[i].bits >= bits &&
             !((aligned_seen[i].low ^ low) & ((1 << bits) - 1)))
             return true;
-    aligned_seen[aligned_count++ & 3] = (typeof(aligned_seen[0])){in->base, in->index, in->scale, in->seg, form, low, (u8)bits};
+    aligned_seen[aligned_count++ & 7] = (AlignEntry){in->base, in->index, in->scale, in->seg, form, low, (u8)bits};
+    return false;
+}
+
+void tr_alignment_save(AlignSnapshot *out) {
+    int n = aligned_count < 8 ? aligned_count : 8;
+    out->count = n;
+    for (int i = 0; i < n; i++)
+        out->entries[i] = aligned_seen[i];
+}
+
+void tr_alignment_restore(const AlignSnapshot *in) {
+    int n = in->count < 8 ? in->count : 8;
+    aligned_count = n;
+    for (int i = 0; i < n; i++)
+        aligned_seen[i] = in->entries[i];
+}
+
+void tr_alignment_record_entry(const Insn *in, int bits) {
+    (void)aligned_already(in, bits);
+}
+
+bool tr_alignment_known(const Insn *in, int bits) {
+    if (in->riprel)
+        return !in->seg && !((in->next + (u64)in->disp) & ((1ULL << bits) - 1ULL));
+    if (in->addr16)
+        return false;
+    return aligned_already(in, bits);
+}
+
+bool tr_insn_checked_align(const Insn *in, int *out_bits) {
+    if (in->rm_reg || !in->memop || in->riprel || in->addr16)
+        return false;
+    if (in->op == OP_CMPXCHG8B && in->sz == 8) {
+        *out_bits = 4;
+        return true;
+    }
+    if (in->op == OP_VEX) {
+        if (in->vex_map == 1 && (in->opc == 0x28 || in->opc == 0x29 || in->opc == 0x2B || in->opc == 0xE7 ||
+                                 ((in->opc == 0x6F || in->opc == 0x7F) && in->pfx == 0x66))) {
+            *out_bits = in->vex_l ? 5 : 4;
+            return true;
+        }
+        return false;
+    }
+    if (in->op != OP_SSE || in->sub != 0)
+        return false;
+    int o = in->opc, p = in->pfx;
+    bool aligned_16 =
+        o == 0x28 || o == 0x29 || o == 0x2B || o == 0xE7 ||
+        ((o == 0x6F || o == 0x7F) && p == 0x66) ||
+        (o >= 0x51 && o <= 0x5F && (p == 0 || p == 0x66)) ||
+        (o >= 0x60 && o <= 0x6D && p == 0x66) ||
+        (o == 0x70 && p == 0x66) ||
+        (o >= 0x74 && o <= 0x76 && p == 0x66) ||
+        (o == 0xC2 && (p == 0 || p == 0x66)) ||
+        (o == 0xC6 && (p == 0 || p == 0x66)) ||
+        (o >= 0xD0 && o <= 0xFE && o != 0xD6 && o != 0xD7 && o != 0xF0 && o != 0xF7 && p == 0x66);
+    if (aligned_16) {
+        *out_bits = 4;
+        return true;
+    }
     return false;
 }
 
 static Addr mem16(const Insn *in, bool check) {
-    int r = addr_reg(in);
     // RIP-relative addresses without FS/GS have known low bits. Address-size
     // truncation preserves them, so an aligned constant cannot take #GP here.
     bool aligned_constant = in->riprel && !in->seg && !((in->next + (u64)in->disp) & 15);
-    if (check && !aligned_constant && (in->riprel || !aligned_already(in, 4)))
-        align16(r);
+    if (!check || aligned_constant || (!in->riprel && aligned_already(in, 4)))
+        return addr_prepare(in, 16);
+    int r = addr_reg(in);
+    align16(r);
     Addr a = {.base = r};
     return a;
 }
@@ -94,6 +363,7 @@ static void vmov(int rd, int rn) {
     if (rd != rn)
         E(0x4EA01C00u | rn << 16 | rn << 5 | rd);
 }
+static void vzero(int v) { E(0x4F00E400u | (u32)v); } // movi: an eor of a register with itself still waits for that register
 // ins: lane sizes 1,2,4,8 bytes
 static void ins_elem(int rd, int di, int rn, int si, int bytes) {
     int ls = log2sz(bytes);
@@ -150,7 +420,7 @@ static void emit_cmp_pred(const Insn *in) {
     u32 sz = isd ? 1u << 22 : 0;
     u32 eq = (kind == 4 ? 0x4E20E400u : 0x5E20E400u) | sz, ge = (kind == 4 ? 0x6E20E400u : 0x7E20E400u) | sz,
         gt = (kind == 4 ? 0x6EA0E400u : 0x7EA0E400u) | sz;
-    int t = V_S0;
+    int t = (kind == 4 && pred != 3 && pred != 7) ? d : V_S0;
     switch (pred) {
         case 0:
             RRR(eq, t, d, s);
@@ -182,9 +452,10 @@ static void emit_cmp_pred(const Insn *in) {
             E(0x6E205800u | t << 5 | t);
             break;
     }
-    if (kind == 4)
-        vmov(d, t);
-    else
+    if (kind == 4) {
+        if (t != d)
+            vmov(d, t);
+    } else
         ins_elem(d, 0, t, 0, kind == 2 ? 4 : 8);
 }
 
@@ -215,7 +486,7 @@ static void emit_shift_imm(const Insn *in, int esize, int kind) {
         return;
     }
     if (kind != 2 && n >= esize) {
-        E(0x6E201C00u | d << 16 | d << 5 | d); // eor: zero
+        vzero(d);
         return;
     }
     if (kind == 2 && n >= esize)
@@ -292,13 +563,58 @@ static void shuffle32(int rd, int a, int b, int imm) {
                 E(0x6E000000u | (u32)a << 16 | (u32)(4 * i0) << 11 | (u32)a << 5 | (u32)rd);
             return;
         }
-        u32 op = imm == 0x50 ? 0x4E803800u : imm == 0xFA ? 0x4E807800u : imm == 0xA0 ? 0x4E802800u : imm == 0xF5 ? 0x4E806800u : 0; // zip1, zip2, trn1, trn2
+        u32 op = imm == 0x50 ? 0x4E803800u : imm == 0xFA ? 0x4E807800u : imm == 0xA0 ? 0x4E802800u :
+                 imm == 0xF5 ? 0x4E806800u : imm == 0x88 ? 0x4E801800u : imm == 0xDD ? 0x4E805800u : 0; // zip1, zip2, trn1, trn2, uzp1, uzp2
         if (op) {
             RRR(op, rd, a, a);
             return;
         }
         if (imm == 0xB1) {
             RR(0x4EA00800u, rd, a); // rev64
+            return;
+        }
+        if (imm == 0x1B) {
+            RR(0x4EA00800u, rd, a); // rev64.4s -> [1, 0, 3, 2]
+            E(0x6E004000u | (u32)rd << 16 | (u32)rd << 5 | (u32)rd); // ext.16b #8 -> [3, 2, 1, 0]
+            return;
+        }
+        if (imm == 0xC9) {
+            RR(0x4EA00800u, V_S0, a);                               // rev64.4s v24, a      -> [1, 0, 3, 2]
+            E(0x6E004000u | (u32)a << 16 | (u32)a << 5 | V_S1);     // ext.16b  v25, a,a,#8 -> [2, 3, 0, 1]
+            RRR(0x4E803800u, rd, V_S0, V_S1);                       // zip1.4s  rd, v24,v25 -> [1, 2, 0, 3]
+            return;
+        }
+        if (imm == 0xD2) {
+            E(0x6E002000u | (u32)a << 16 | (u32)a << 5 | V_S0); // ext.16b v24, a, a, #4
+            RRR(0x4E805800u, rd, V_S0, a);                      // uzp2.4s rd, v24, a
+            return;
+        }
+        if (imm == 0xE8) { // [0, 2, 2, 3]: common pmuludq combine
+            if (rd == a) {
+                ins_elem(rd, 1, a, 2, 4);
+                return;
+            }
+            vmov(rd, a);
+            ins_elem(rd, 1, a, 2, 4);
+            return;
+        }
+        if (imm == 0xD8) { // [0, 2, 1, 3]
+            E(0x6E002000u | (u32)a << 16 | (u32)a << 5 | (u32)V_S0); // ext.16b v24, va, va, #4 -> [1, 2, 3, 0]
+            RRR(0x4E801800u, rd, a, V_S0);                            // uzp1.4s rd, va, v24  -> [0, 2, 1, 3]
+            return;
+        }
+        if (imm == 0x72) { // [2, 0, 3, 1]
+            RRR(0x4E801800u, V_S0, a, a);
+            RRR(0x4E805800u, V_S1, a, a);
+            RR(0x4EA00800u, V_S0, V_S0); // [2, 0, 2, 0]
+            RR(0x4EA00800u, V_S1, V_S1); // [3, 1, 3, 1]
+            RRR(0x4EC03800u, rd, V_S0, V_S1); // zip1.2d
+            return;
+        }
+        if (imm == 0x8D) { // [1, 3, 0, 2]
+            RRR(0x4E805800u, V_S0, a, a);
+            RRR(0x4E801800u, V_S1, a, a);
+            RRR(0x4EC03800u, rd, V_S0, V_S1); // zip1.2d
             return;
         }
         int idx[4] = {i0, i1, i2, i3}, kept = 0;
@@ -309,6 +625,40 @@ static void shuffle32(int rd, int a, int b, int imm) {
             for (int k = 0; k < 4; k++)
                 if (idx[k] != k)
                     ins_elem(rd, k, a, idx[k], 4);
+            return;
+        }
+    } else {
+        if (imm == 0x44) {
+            RRR(0x4EC03800u, rd, a, b); // zip1.2d
+            return;
+        }
+        if (imm == 0xEE) {
+            RRR(0x4EC07800u, rd, a, b); // zip2.2d
+            return;
+        }
+        if (imm == 0x4E) {
+            E(0x6E004000u | (u32)b << 16 | (u32)a << 5 | (u32)rd); // ext.16b rd, a, b, #8
+            return;
+        }
+        if (imm == 0x1B) {
+            E(0x6E004000u | (u32)b << 16 | (u32)a << 5 | (u32)rd); // ext.16b rd, a, b, #8 -> [a2,a3,b0,b1]
+            RR(0x4EA00800u, rd, rd);                               // rev64.4s rd, rd -> [a3,a2,b1,b0]
+            return;
+        }
+        if (i0 == i1 && i2 == i3) {
+            if (imm == 0x00 || imm == 0xAA) {
+                RRR(0x4E802800u, rd, a, b); // trn1.4s
+                RRR(imm == 0x00 ? 0x4E803800u : 0x4E807800u, rd, rd, rd); // zip1/zip2.4s
+                return;
+            }
+            if (imm == 0x55 || imm == 0xFF) {
+                RRR(0x4E806800u, rd, a, b); // trn2.4s
+                RRR(imm == 0x55 ? 0x4E803800u : 0x4E807800u, rd, rd, rd); // zip1/zip2.4s
+                return;
+            }
+            E(0x4E040400u | (u32)i0 << 19 | (u32)a << 5 | V_S0); // dup.4s v24, a[i0]
+            E(0x4E040400u | (u32)i2 << 19 | (u32)b << 5 | V_S1); // dup.4s v25, b[i2]
+            RRR(0x4EC03800u, rd, V_S0, V_S1);                    // zip1.2d rd, v24, v25
             return;
         }
     }
@@ -361,6 +711,24 @@ static void shuffle16(int rd, int s, int imm, bool high) {
         else
             RRR(op, V_S0, x, x);
     } else {
+        int diff = 0;
+        for (int k = 0; k < 4; k++)
+            if (idx[k] != k)
+                diff++;
+        if (rd != s && diff <= 3) {
+            vmov(rd, s);
+            for (int k = 0; k < 4; k++)
+                if (idx[k] != k)
+                    ins_elem(rd, base + k, s, base + idx[k], 2);
+            return;
+        }
+        if (rd == s && diff <= 2) {
+            vmov(V_S0, s);
+            for (int k = 0; k < 4; k++)
+                if (idx[k] != k)
+                    ins_elem(rd, base + k, V_S0, base + idx[k], 2);
+            return;
+        }
         E(0x0E020400u | (u32)(base + idx[0]) << 18 | (u32)s << 5 | V_S0);
         for (int k = 1; k < 4; k++)
             if (idx[k] != idx[0])
@@ -380,6 +748,215 @@ static void emit_pmovmskb(int rd, int s) {
     E(0x0E023C00u | (u32)V_S0 << 5 | (u32)rd); // umov w_rd, v24.h[0]
 }
 
+void tr_emit_pmovmskb_exact(int rd, int xmm_src) {
+    emit_pmovmskb(rd, xmm_src);
+}
+
+void tr_emit_shrn_pmovmskb_head(int xmm_src) {
+    E(0x0F0C8400u | (u32)xmm_src << 5 | V_S0); // shrn.8b v24, vs.8h, #4
+    umov_d(S0, V_S0, 0);                       // umov x16, v24.d[0]
+}
+
+void tr_emit_shrn_pmovmskb_bitscan(int xmm_src, const Insn *bs_in) {
+    tr_emit_shrn_pmovmskb_head(xmm_src);
+    if (tr_has_cssc) {
+        ctz(1, S1, S0);
+    } else {
+        rbit(1, S1, S0);
+        clz(1, S1, S1);
+    }
+    lsr_imm(1, S1, S1, 2);
+    add_imm(1, 1, 1, XZR, S0, 0); // cmp x16, #0
+    if (bs_in->op == OP_TZCNT && tr_has_tzcnt) {
+        movimm(S2, (u64)(bs_in->sz * 8));
+        csel(bs_in->sz == 8, bs_in->reg, S1, S2, 1);
+    } else {
+        // BSF (or TZCNT without BMI1): leave destination unchanged on zero source.
+        csel(1, bs_in->reg, S1, bs_in->reg, 1);
+    }
+}
+
+bool tr_try_emit_mov_shufps_fusion(const Insn *mov_in, const Insn *shuf_in) {
+    if (mov_in->op != OP_SSE || mov_in->sub != 0 || !mov_in->rm_reg)
+        return false;
+    int m_dst, m_src;
+    if (mov_in->opc == 0x28 || mov_in->opc == 0x10 || mov_in->opc == 0x6F) {
+        m_dst = mov_in->reg;
+        m_src = mov_in->rm;
+    } else if (mov_in->opc == 0x29 || mov_in->opc == 0x11 || mov_in->opc == 0x7F) {
+        m_dst = mov_in->rm;
+        m_src = mov_in->reg;
+    } else {
+        return false;
+    }
+    if (mov_in->opc == 0x6F || mov_in->opc == 0x7F) {
+        if (mov_in->pfx != 0x66 && mov_in->pfx != 0xF3)
+            return false;
+    } else if (mov_in->opc == 0x28 || mov_in->opc == 0x29) {
+        if (mov_in->pfx != 0 && mov_in->pfx != 0x66)
+            return false;
+    } else {
+        // movups/movupd only (not movss/movsd)
+        if (mov_in->pfx != 0 && mov_in->pfx != 0x66)
+            return false;
+    }
+    if (shuf_in->op != OP_SSE || shuf_in->sub != 0 || shuf_in->pfx != 0 ||
+        shuf_in->opc != 0xC6 || !shuf_in->rm_reg)
+        return false;
+    if (shuf_in->reg != m_dst || shuf_in->rm != m_src)
+        return false;
+    shuffle32(m_dst, m_src, m_src, (int)shuf_in->imm & 0xff);
+    return true;
+}
+
+// Fuse reg-reg 128-bit SSE move + reg-reg 2-op SSE ALU into 3-op NEON directly writing m_dst.
+// Both instructions are register-only, so hardware fault semantics are identical.
+bool tr_try_emit_mov_sse_alu_fusion(const Insn *mov_in, const Insn *alu_in) {
+    if (mov_in->op != OP_SSE || mov_in->sub != 0 || !mov_in->rm_reg)
+        return false;
+    int m_dst, m_src;
+    if (mov_in->opc == 0x28 || mov_in->opc == 0x10 || mov_in->opc == 0x6F) {
+        m_dst = mov_in->reg;
+        m_src = mov_in->rm;
+    } else if (mov_in->opc == 0x29 || mov_in->opc == 0x11 || mov_in->opc == 0x7F) {
+        m_dst = mov_in->rm;
+        m_src = mov_in->reg;
+    } else {
+        return false;
+    }
+    if (mov_in->opc == 0x6F || mov_in->opc == 0x7F) {
+        if (mov_in->pfx != 0x66 && mov_in->pfx != 0xF3)
+            return false;
+    } else if (mov_in->pfx != 0 && mov_in->pfx != 0x66) {
+        return false;
+    }
+    if (m_dst == m_src)
+        return false;
+    if (alu_in->op != OP_SSE || alu_in->sub != 0 || !alu_in->rm_reg)
+        return false;
+    u8 pfx = alu_in->pfx, opc = alu_in->opc;
+    // Fuse reg-reg 128-bit move + SSE2 immediate vector shift (modifies alu_in->rm in place).
+    if (pfx == 0x66 && alu_in->rm == m_dst && (opc == 0x71 || opc == 0x72 || opc == 0x73)) {
+        int sub = alu_in->reg & 7;
+        int n = (int)(alu_in->imm & 0xff);
+        if (opc == 0x73 && (sub == 3 || sub == 7)) {
+            if (n > 15) {
+                vzero(m_dst);
+                return true;
+            }
+            if (n == 0) {
+                vmov(m_dst, m_src);
+                return true;
+            }
+            vzero(V_S0);
+            if (sub == 3)
+                E(0x6E000000u | V_S0 << 16 | (u32)n << 11 | (u32)m_src << 5 | (u32)m_dst);
+            else
+                E(0x6E000000u | (u32)m_src << 16 | (u32)(16 - n) << 11 | V_S0 << 5 | (u32)m_dst);
+            return true;
+        }
+        int kind = sub == 6 ? 0 : sub == 2 ? 1 : (sub == 4 && opc != 0x73) ? 2 : -1;
+        if (kind < 0)
+            return false;
+        int esize = opc == 0x71 ? 16 : opc == 0x72 ? 32 : 64;
+        if (kind != 2 && n >= esize) {
+            vzero(m_dst);
+            return true;
+        }
+        if (kind == 2 && n >= esize)
+            n = esize - 1;
+        if (kind == 0)
+            E(0x4F005400u | (u32)(esize + n) << 16 | (u32)m_src << 5 | (u32)m_dst);
+        else if (n == 0)
+            vmov(m_dst, m_src);
+        else
+            E((kind == 1 ? 0x6F000400u : 0x4F000400u) | (u32)(2 * esize - n) << 16 | (u32)m_src << 5 | (u32)m_dst);
+        return true;
+    }
+    if (alu_in->reg != m_dst || alu_in->rm == m_dst)
+        return false;
+    int s = alu_in->rm;
+    if (pfx == 0 || pfx == 0x66) {
+        u32 fsz = (pfx == 0x66) ? (1u << 22) : 0u;
+        switch (opc) {
+            case 0x54: RRR(0x4E201C00u, m_dst, m_src, s); return true; // and
+            case 0x55: RRR(0x4E601C00u, m_dst, s, m_src); return true; // bic ~m_src & s
+            case 0x56: RRR(0x4EA01C00u, m_dst, m_src, s); return true; // orr
+            case 0x57: RRR(0x6E201C00u, m_dst, m_src, s); return true; // eor
+            case 0x58: RRR(0x4E20D400u | fsz, m_dst, m_src, s); return true; // fadd
+            case 0x59: RRR(0x6E20DC00u | fsz, m_dst, m_src, s); return true; // fmul
+            case 0x5C: RRR(0x4EA0D400u | fsz, m_dst, m_src, s); return true; // fsub
+            case 0x5D: RRR(0x4EA0F400u | fsz, m_dst, m_src, s); return true; // fmin
+            case 0x5E: RRR(0x6E20FC00u | fsz, m_dst, m_src, s); return true; // fdiv
+            case 0x5F: RRR(0x4E20F400u | fsz, m_dst, m_src, s); return true; // fmax
+        }
+    }
+    if (pfx == 0x66) {
+        switch (opc) {
+            case 0x60: case 0x61: case 0x62: case 0x6C:
+            case 0x68: case 0x69: case 0x6A: case 0x6D: {
+                u32 sz = (opc == 0x60 || opc == 0x68) ? 0 : (opc == 0x61 || opc == 0x69) ? 1 : (opc == 0x62 || opc == 0x6A) ? 2 : 3;
+                bool hi = opc >= 0x68 && opc != 0x6C;
+                RRR((hi ? 0x4E007800u : 0x4E003800u) | sz << 22, m_dst, m_src, s);
+                return true;
+            }
+            case 0x64: case 0x65: case 0x66:
+                RRR(0x4E203400u | (u32)(opc - 0x64) << 22, m_dst, m_src, s);
+                return true; // pcmpgtb/w/d
+            case 0x74: case 0x75: case 0x76:
+                RRR(0x6E208C00u | (u32)(opc - 0x74) << 22, m_dst, m_src, s);
+                return true; // pcmpeqb/w/d
+            case 0xD4: RRR(0x4EE08400u, m_dst, m_src, s); return true; // paddq
+            case 0xD5: RRR(0x4E609C00u, m_dst, m_src, s); return true; // pmullw
+            case 0xD8: RRR(0x6E202C00u, m_dst, m_src, s); return true; // psubusb
+            case 0xD9: RRR(0x6E602C00u, m_dst, m_src, s); return true; // psubusw
+            case 0xDA: RRR(0x6E206C00u, m_dst, m_src, s); return true; // pminub
+            case 0xDB: RRR(0x4E201C00u, m_dst, m_src, s); return true; // pand
+            case 0xDC: RRR(0x6E200C00u, m_dst, m_src, s); return true; // paddusb
+            case 0xDD: RRR(0x6E600C00u, m_dst, m_src, s); return true; // paddusw
+            case 0xDE: RRR(0x6E206400u, m_dst, m_src, s); return true; // pmaxub
+            case 0xDF: RRR(0x4E601C00u, m_dst, s, m_src); return true; // pandn
+            case 0xE0: RRR(0x6E201400u, m_dst, m_src, s); return true; // pavgb
+            case 0xE3: RRR(0x6E601400u, m_dst, m_src, s); return true; // pavgw
+            case 0xE8: RRR(0x4E202C00u, m_dst, m_src, s); return true; // psubsb
+            case 0xE9: RRR(0x4E602C00u, m_dst, m_src, s); return true; // psubsw
+            case 0xEA: RRR(0x4E606C00u, m_dst, m_src, s); return true; // pminsw
+            case 0xEB: RRR(0x4EA01C00u, m_dst, m_src, s); return true; // por
+            case 0xEC: RRR(0x4E200C00u, m_dst, m_src, s); return true; // paddsb
+            case 0xED: RRR(0x4E600C00u, m_dst, m_src, s); return true; // paddsw
+            case 0xEE: RRR(0x4E606400u, m_dst, m_src, s); return true; // pmaxsw
+            case 0xEF: RRR(0x6E201C00u, m_dst, m_src, s); return true; // pxor
+            case 0xF8: RRR(0x6E208400u, m_dst, m_src, s); return true; // psubb
+            case 0xF9: RRR(0x6E608400u, m_dst, m_src, s); return true; // psubw
+            case 0xFA: RRR(0x6EA08400u, m_dst, m_src, s); return true; // psubd
+            case 0xFB: RRR(0x6EE08400u, m_dst, m_src, s); return true; // psubq
+            case 0xFC: RRR(0x4E208400u, m_dst, m_src, s); return true; // paddb
+            case 0xFD: RRR(0x4E608400u, m_dst, m_src, s); return true; // paddw
+            case 0xFE: RRR(0x4EA08400u, m_dst, m_src, s); return true; // paddd
+        }
+    }
+    return false;
+}
+
+bool tr_try_emit_pshufd_punpckldq_fusion(const Insn *in0, const Insn *in1, const Insn *in2) {
+    if (in0->op != OP_SSE || in0->sub != 0 || in0->pfx != 0x66 || in0->opc != 0x70 || !in0->rm_reg)
+        return false;
+    if (in1->op != OP_SSE || in1->sub != 0 || in1->pfx != 0x66 || in1->opc != 0x70 || !in1->rm_reg)
+        return false;
+    if (in2->op != OP_SSE || in2->sub != 0 || in2->pfx != 0x66 || in2->opc != 0x62 || !in2->rm_reg)
+        return false;
+    u32 imm0 = (u32)(in0->imm & 0xff), imm1 = (u32)(in1->imm & 0xff);
+    if ((imm0 & 0xf) != 0x8 || (imm1 & 0xf) != 0x8)
+        return false;
+    int dst0 = in0->reg, src0 = in0->rm;
+    int dst1 = in1->reg, src1 = in1->rm;
+    if (dst1 == dst0 || src1 == dst0 || in2->reg != dst0 || in2->rm != dst1)
+        return false;
+    RRR(0x4E802800u, dst0, src0, src1); // trn1 dst0.4s, src0.4s, src1.4s -> {src0[0], src1[0], src0[2], src1[2]}
+    shuffle32(dst1, src1, src1, (int)imm1);
+    return true;
+}
+
 // SSSE3: opcode from the 0F 38 or 0F 3A map, 66 prefix checked by the decoder.
 static void emit_ssse3(const Insn *in) {
     int opc = in->opc, d = in->reg;
@@ -387,9 +964,9 @@ static void emit_ssse3(const Insn *in) {
     if (in->sub == 2) { // palignr
         int n = (int)(in->imm & 0xff);
         if (n >= 32) {
-            E(0x6E201C00u | d << 16 | d << 5 | d);
+            vzero(d);
         } else if (n >= 16) {
-            E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
+            vzero(V_S0);
             if (n > 16)
                 E(0x6E000000u | V_S0 << 16 | (u32)(n - 16) << 11 | d << 5 | d);
         } else if (n == 0) {
@@ -591,24 +1168,71 @@ static void emit_pcmpistri_eq_each(int d, int s, int imm, int live) {
     }
 }
 
-static void vzero(int v);
-
-// Shared 128-bit dot-product helper for DPPS/DPPD and VDPPS/VDPPD.
+// Shared 128-bit dot-product helper for DPPS/DPPD and VDPPS/VDPPD using pairwise FADDP.
 static void emit_dp_128(int out, int a, int b, bool dbl, int imm) {
     int n = dbl ? 2 : 4, bytes = dbl ? 8 : 4;
+    int src_mask = (imm >> 4) & (dbl ? 3 : 15);
+    int dst_mask = imm & (dbl ? 3 : 15);
+    if (src_mask == 0 || dst_mask == 0) {
+        vzero(out);
+        return;
+    }
     u32 ftype = dbl ? 1u << 22 : 0;
     RRR(0x6E20DC00u | ftype, V_S0, a, b); // fmul
-    vzero(V_S1); // sum = +0.0
     for (int i = 0; i < n; i++) {
-        if ((imm >> (4 + i)) & 1) {
-            ins_elem(V_S2, 0, V_S0, i, bytes);
-            RRR(0x1E202800u | ftype, V_S1, V_S1, V_S2); // scalar fadd
+        if (!((src_mask >> i) & 1)) {
+            if (dbl)
+                E(0x4E081C00u | (u32)i << 20 | (u32)XZR << 5 | V_S0); // ins v_s0.d[i], xzr
+            else
+                E(0x4E041C00u | (u32)i << 19 | (u32)XZR << 5 | V_S0); // ins v_s0.s[i], wzr
         }
     }
-    vzero(out);
-    for (int i = 0; i < n; i++)
-        if ((imm >> i) & 1)
-            ins_elem(out, i, V_S1, 0, bytes);
+    int full_mask = dbl ? 3 : 15;
+    int sum_dst = (dst_mask == full_mask) ? out : V_S0;
+    if (!dbl) {
+        RRR(0x6E20D400u, V_S0, V_S0, V_S0);     // faddp.4s
+        RRR(0x6E20D400u, sum_dst, V_S0, V_S0);  // faddp.4s
+    } else {
+        RRR(0x6E60D400u, sum_dst, V_S0, V_S0);  // faddp.2d
+    }
+    if (dst_mask == full_mask)
+        return;
+    int pop = __builtin_popcount((unsigned)dst_mask);
+    if (pop == 1) {
+        vzero(out);
+        ins_elem(out, __builtin_ctz((unsigned)dst_mask), V_S0, 0, bytes);
+        return;
+    }
+    vmov(out, V_S0);
+    for (int i = 0; i < n; i++) {
+        if (!((dst_mask >> i) & 1)) {
+            if (dbl)
+                E(0x4E081C00u | (u32)i << 20 | (u32)XZR << 5 | out);
+            else
+                E(0x4E041C00u | (u32)i << 19 | (u32)XZR << 5 | out);
+        }
+    }
+}
+
+// Fast PTEST/VPTEST/VTESTPS/VTESTPD NZCV synthesis using umaxp.4s -> fmov -> cmp/rmif (no msr nzcv).
+static void emit_ptest_nzcv(int and_v, int bic_v, bool check_cf, int live) {
+    RRR(0x6EA0A400u, V_S0, and_v, and_v);         // umaxp.4s v24, and_v, and_v
+    E(0x9E660000u | (u32)V_S0 << 5 | S0);         // fmov x16, d24
+    if (check_cf) {
+        RRR(0x6EA0A400u, V_S1, bic_v, bic_v);     // umaxp.4s v25, bic_v, bic_v
+        E(0x9E660000u | (u32)V_S1 << 5 | S1);     // fmov x17, d25
+        add_imm(1, 1, 1, XZR, S1, 0);             // cmp x17, #0
+        cset(S2, 1);                              // S2 = (bic != 0) = !x86_CF = ARM C
+        add_imm(1, 1, 1, XZR, S0, 0);             // cmp x16, #0 -> Z=(and==0), V=0
+        rmif(S2, 63, 10);                         // clear N=0 and insert C while keeping Z, V=0
+    } else {
+        add_imm(1, 1, 1, XZR, S0, 0);             // cmp x16, #0 -> Z=(and==0), C=1, V=0
+        rmif(XZR, 0, 8);                          // clear N=0 while keeping Z, C=1, V=0
+    }
+    if (live & (F_P | F_A)) {
+        movimm(R_PF, 1);                          // odd low byte -> PF=0, AF=0
+        mov_reg(1, R_AF, R_PF);
+    }
 }
 
 // PHMINPOSUW / VPHMINPOSUW: 8x u16 horizontal min + lowest index in lane 0/1, lanes 2..7 zeroed.
@@ -649,6 +1273,7 @@ static void emit_mpsadbw_128(int out, int a, int b, int imm) {
 
 // MASKMOVDQU / VMASKMOVDQU (16 bytes) and MASKMOVQ (8 bytes): conditional byte stores to [RDI/EDI], zero flag clobber.
 static void emit_maskmov_bytes(const Insn *in, int src_v, int mask_v, bool is_128) {
+    tr_ad_cache_forget();
     mov_reg(in->addr32 ? 0 : 1, AD, 7); // RDI or zero-extended EDI
     if (in->seg)
         add_reg(1, 0, 0, AD, AD, in->seg == 1 ? R_FS : R_GS, 0);
@@ -709,10 +1334,18 @@ static void emit_sse41(const Insn *in, int live) {
                 bool dbl = opc & 1, report = !(imm & 4) && !(imm & 8);
                 if (opc >= 0x0A) {
                     int s = src_op(in, dbl ? 3 : 2, false);
-                    if (report)
+                    bool use_scratch = !tr_fpcr_merges_scalar || s != d;
+                    int rd = use_scratch ? V_S0 : d;
+                    if (report) {
+                        if (tr_fpcr_merges_scalar)
+                            vzero(V_S1);
                         E(0x1E244000u | (dbl ? 1u << 22 : 0) | 6u << 15 | (u32)s << 5 | V_S1);
-                    E(0x1E244000u | (dbl ? 1u << 22 : 0) | rmode << 15 | (u32)s << 5 | V_S0);
-                    ins_elem(d, 0, V_S0, 0, dbl ? 8 : 4);
+                    }
+                    if (use_scratch && tr_fpcr_merges_scalar)
+                        vzero(V_S0); // break FPCR.NEP=1 3-cycle upper-lane merge chain on d
+                    E(0x1E244000u | (dbl ? 1u << 22 : 0) | rmode << 15 | (u32)s << 5 | rd);
+                    if (use_scratch)
+                        ins_elem(d, 0, V_S0, 0, dbl ? 8 : 4);
                 } else {
                     int s = src_op(in, 4, true);
                     static const u32 packed[8] = {0x4E218800u, 0x4EA18800u, 0x4E219800u, 0x4EA19800u, 0, 0, 0x6E219800u, 0x6EA19800u};
@@ -758,10 +1391,17 @@ static void emit_sse41(const Insn *in, int live) {
             }
             case 0x21: { // insertps: count_s, count_d, zero mask
                 int s = src_op(in, 2, false);
-                ins_elem(V_S0, 0, s, in->rm_reg ? (imm >> 6) & 3 : 0, 4);
-                ins_elem(d, (imm >> 4) & 3, V_S0, 0, 4);
+                int zmask = imm & 0xF;
+                if (zmask == 0xF) {
+                    vzero(d);
+                    return;
+                }
+                int src_lane = in->rm_reg ? ((imm >> 6) & 3) : 0;
+                int dst_lane = (imm >> 4) & 3;
+                if (!((zmask >> dst_lane) & 1))
+                    ins_elem(d, dst_lane, s, src_lane, 4);
                 for (int i = 0; i < 4; i++)
-                    if ((imm >> i) & 1)
+                    if ((zmask >> i) & 1)
                         E(0x4E041C00u | (u32)i << 19 | (u32)XZR << 5 | d);
                 return;
             }
@@ -776,11 +1416,20 @@ static void emit_sse41(const Insn *in, int live) {
                 emit_mpsadbw_128(d, d, s, imm);
                 return;
             }
-            case 0x44: { // pclmulqdq
+            case 0x44: { // pclmulqdq: direct PMULL / PMULL2 without lane moves when aligned halves match
                 int s = src_op(in, 4, true);
-                ins_elem(V_S0, 0, d, imm & 1, 8);
-                ins_elem(V_S1, 0, s, (imm >> 4) & 1, 8);
-                RRR(0x0EE0E000u, d, V_S0, V_S1);
+                int hi_d = imm & 1, hi_s = (imm >> 4) & 1;
+                if (!hi_d && !hi_s) {
+                    RRR(0x0EE0E000u, d, d, s);
+                } else if (hi_d && hi_s) {
+                    RRR(0x4EE0E000u, d, d, s);
+                } else if (hi_d) {
+                    E(0x6E004000u | (u32)d << 16 | (u32)d << 5 | V_S0); // ext.16b v24, d, d, #8
+                    RRR(0x0EE0E000u, d, V_S0, s);
+                } else {
+                    E(0x6E004000u | (u32)s << 16 | (u32)s << 5 | V_S1); // ext.16b v25, s, s, #8
+                    RRR(0x0EE0E000u, d, d, V_S1);
+                }
                 return;
             }
             case 0xDF: { // aeskeygenassist: aese does ShiftRows and SubBytes, and the table puts each byte back where the x86 result wants it
@@ -803,14 +1452,15 @@ static void emit_sse41(const Insn *in, int live) {
         svc(SVC_UD);
         return;
     }
-    if ((opc >= 0x20 && opc <= 0x25) || (opc >= 0x30 && opc <= 0x35)) { // pmovsx, pmovzx: widen by one step at a time
+    if ((opc >= 0x20 && opc <= 0x25) || (opc >= 0x30 && opc <= 0x35)) { // pmovsx, pmovzx: widen directly from s into d
         static const u8 kind[6] = {3, 2, 1, 3, 2, 3}, from[6] = {0, 0, 0, 1, 1, 2}, to[6] = {1, 2, 3, 2, 3, 3};
         int k = opc & 7, s = src_op(in, kind[k], false);
         u32 base = opc < 0x30 ? 0x0F00A400u : 0x2F00A400u;
-        vmov(V_S0, s);
-        for (int w = from[k]; w < to[k]; w++)
-            RR(base | 1u << (19 + w), V_S0, V_S0);
-        vmov(d, V_S0);
+        int cur = s;
+        for (int w = from[k]; w < to[k]; w++) {
+            RR(base | 1u << (19 + w), d, cur);
+            cur = d;
+        }
         return;
     }
     if (opc == 0x2A) { // movntdqa
@@ -830,24 +1480,9 @@ static void emit_sse41(const Insn *in, int live) {
             return;
         case 0x17: { // ptest: ZF from d AND s, CF from NOT d AND s, the rest clear
             RRR(0x4E201C00u, V_S0, d, s);
-            RRR(0x4E601C00u, V_S1, s, d); // bic
-            umov_d(S0, V_S0, 0);
-            umov_d(S1, V_S0, 1);
-            logic_sh(1, 1, 0, S0, S0, S1, 0, 0);
-            umov_d(S1, V_S1, 0);
-            umov_d(S2, V_S1, 1);
-            logic_sh(1, 1, 0, S1, S1, S2, 0, 0);
-            add_imm(1, 1, 1, XZR, S0, 0);
-            cset(S0, 0);
-            add_imm(1, 1, 1, XZR, S1, 0);
-            cset(S1, 1); // the engine keeps x86 CF inverted in C
-            lsl_imm(1, S0, S0, 30);
-            logic_sh(1, 1, 0, S0, S0, S1, 0, 29);
-            E(0xD51B4200u | S0); // msr nzcv
-            if (live & (F_P | F_A)) {
-                movimm(R_PF, 1); // an odd low byte: PF clear
-                mov_reg(1, R_AF, R_PF);
-            }
+            if (live & F_C)
+                RRR(0x4E601C00u, V_S1, s, d); // bic
+            emit_ptest_nzcv(V_S0, V_S1, (live & F_C) != 0, live);
             return;
         }
         case 0x28: // pmuldq: the low half of each 64-bit lane, signed
@@ -1224,15 +1859,131 @@ static int try_aes_chain_k(const Insn *list, int start_idx, int count, int k, u3
     return total;
 }
 
+static int try_aes_reg_chain_k(const Insn *list, int start_idx, int count, int k) {
+    if (start_idx + 2 * k > count)
+        return 0;
+    u8 dst[4];
+    u32 dst_mask = 0;
+    const Insn *chain[15][4];
+    bool round_last[15];
+    bool chain_dec = false;
+
+    for (int j = 0; j < k; j++) {
+        const Insn *in = &list[start_idx + j];
+        bool d = false, l = false;
+        if (!aes_is_op(in, &d, &l) || !in->rm_reg)
+            return 0;
+        u32 bit = 1u << in->reg;
+        if (dst_mask & bit)
+            return 0;
+        if (j == 0) {
+            chain_dec = d;
+            round_last[0] = l;
+        } else if (d != chain_dec || l != round_last[0]) {
+            return 0;
+        }
+        dst_mask |= bit;
+        dst[j] = in->reg;
+        chain[0][j] = in;
+    }
+    for (int j = 0; j < k; j++) {
+        if (dst_mask & (1u << chain[0][j]->rm))
+            return 0;
+    }
+
+    int rounds = 1;
+    for (int r = 1; r < 15 && !round_last[r - 1]; r++) {
+        int base_idx = start_idx + r * k;
+        if (base_idx + k > count)
+            break;
+        bool r_last = false, ok = true;
+        for (int j = 0; j < k; j++) {
+            const Insn *in = &list[base_idx + j];
+            bool d = false, l = false;
+            if (!aes_is_op(in, &d, &l) || !in->rm_reg || d != chain_dec ||
+                in->reg != dst[j] || (dst_mask & (1u << in->rm))) {
+                ok = false;
+                break;
+            }
+            if (j == 0)
+                r_last = l;
+            else if (l != r_last) {
+                ok = false;
+                break;
+            }
+            chain[r][j] = in;
+        }
+        if (!ok)
+            break;
+        round_last[r] = r_last;
+        rounds = r + 1;
+    }
+    if (rounds < 2)
+        return 0;
+
+    int total = rounds * k;
+    if (aes_has_branch_into(list, count, list[start_idx + 1].rip, list[start_idx + total - 1].rip))
+        return 0;
+
+    // Zero V_S0 once (also traps #NM if CR0.TS=1 before mutating dst[]).
+    E(0x6E201C00u | (u32)V_S0 << 16 | (u32)V_S0 << 5 | (u32)V_S0);
+    for (int j = 0; j < k; j++) {
+        RR(chain_dec ? 0x4E285800u : 0x4E284800u, dst[j], V_S0);
+        if (!round_last[0])
+            RR(chain_dec ? 0x4E287800u : 0x4E286800u, dst[j], dst[j]);
+    }
+    for (int r = 1; r < rounds; r++) {
+        for (int j = 0; j < k; j++) {
+            RR(chain_dec ? 0x4E285800u : 0x4E284800u, dst[j], chain[r - 1][j]->rm);
+            if (!round_last[r])
+                RR(chain_dec ? 0x4E287800u : 0x4E286800u, dst[j], dst[j]);
+        }
+    }
+    for (int j = 0; j < k; j++)
+        RRR(0x6E201C00u, dst[j], dst[j], chain[rounds - 1][j]->rm);
+    return total;
+}
+
 int emit_aes_chain(const Insn *list, int start_idx, int count, u32 **done_branch) {
     *done_branch = NULL;
-    if (!aes_is_sse_xor(&list[start_idx]))
+    if (aes_is_sse_xor(&list[start_idx])) {
+        int max_k = 0;
+        u32 seen_dst = 0;
+        while (max_k < 8 && start_idx + max_k < count) {
+            const Insn *in = &list[start_idx + max_k];
+            if (!aes_is_sse_xor(in))
+                break;
+            u32 bit = 1u << in->reg;
+            if (seen_dst & bit)
+                break;
+            seen_dst |= bit;
+            max_k++;
+        }
+        if (max_k > 1) {
+            int n = try_aes_chain_k(list, start_idx, count, max_k, done_branch);
+            if (n > 0) {
+                tr_xmm_hi96_zero &= (u16)~seen_dst;
+                tr_xmm_hi64_zero &= (u16)~seen_dst;
+                return n;
+            }
+        }
+        int n1 = try_aes_chain_k(list, start_idx, count, 1, done_branch);
+        if (n1 > 0) {
+            u16 bit = (u16)(1u << list[start_idx].reg);
+            tr_xmm_hi96_zero &= (u16)~bit;
+            tr_xmm_hi64_zero &= (u16)~bit;
+        }
+        return n1;
+    }
+    bool d = false, l = false;
+    if (!aes_is_op(&list[start_idx], &d, &l) || !list[start_idx].rm_reg)
         return 0;
     int max_k = 0;
     u32 seen_dst = 0;
-    while (max_k < 8 && start_idx + max_k < count) {
+    while (max_k < 4 && start_idx + max_k < count) {
         const Insn *in = &list[start_idx + max_k];
-        if (!aes_is_sse_xor(in))
+        bool d2 = false, l2 = false;
+        if (!aes_is_op(in, &d2, &l2) || !in->rm_reg || d2 != d || l2 != l)
             break;
         u32 bit = 1u << in->reg;
         if (seen_dst & bit)
@@ -1241,11 +1992,20 @@ int emit_aes_chain(const Insn *list, int start_idx, int count, u32 **done_branch
         max_k++;
     }
     if (max_k > 1) {
-        int n = try_aes_chain_k(list, start_idx, count, max_k, done_branch);
-        if (n > 0)
+        int n = try_aes_reg_chain_k(list, start_idx, count, max_k);
+        if (n > 0) {
+            tr_xmm_hi96_zero &= (u16)~seen_dst;
+            tr_xmm_hi64_zero &= (u16)~seen_dst;
             return n;
+        }
     }
-    return try_aes_chain_k(list, start_idx, count, 1, done_branch);
+    int n1 = try_aes_reg_chain_k(list, start_idx, count, 1);
+    if (n1 > 0) {
+        u16 bit = (u16)(1u << list[start_idx].reg);
+        tr_xmm_hi96_zero &= (u16)~bit;
+        tr_xmm_hi64_zero &= (u16)~bit;
+    }
+    return n1;
 }
 
 // MMX: the operands in vectors whose upper halves are zero, the xmm form of the operation on those, and the low half written back. Every
@@ -1256,9 +2016,26 @@ static void mm_ldst(bool load, int v, int mm) {
     if (load)
         return;
     // An MMX write leaves the register reading as a NaN to x87 code, whatever it held.
-    Addr e = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, fp_exp) + mm * 2};
-    movimm(S1, 0xFFFF);
-    ldst(0, 2, S1, e);
+    if (!((tr_mmx_exp_set_mask >> mm) & 1u)) {
+        Addr e = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, fp_exp) + mm * 2};
+        movimm(S1, 0xFFFF);
+        ldst(0, 2, S1, e);
+        tr_mmx_exp_set_mask |= (u8)(1u << mm);
+    }
+}
+
+void tr_emit_mm_store_d28(int mm) {
+    mm_ldst(false, 28, mm & 7);
+}
+
+static void mm_load_cached(int v, int mm) {
+    if (v == 28 && tr_mmx_cached_reg == mm)
+        return;
+    if (v != 28 && tr_mmx_cached_reg == mm) {
+        vmov(v, 28);
+        return;
+    }
+    mm_ldst(true, v, mm);
 }
 // TOP cleared and every tag valid; emms empties every tag and leaves TOP.
 static void mmx_enter(void) {
@@ -1296,15 +2073,14 @@ static void mmx_emms(void) {
         ldst(1, 2, S1, f);
         movimm(S4, 0x80FF);
         logic_reg(0, 0, 1, S1, S1, S4); // clear fp_d valid mask and fast_all_d
-        u32 *no_f64 = tr_cc;
-        tbz(0, S1, 9, 0);               // bit 9 = f64_ok
-        movimm(S4, 0x8000);
-        logic_reg(0, 1, 0, S1, S1, S4); // empty stack -> fast_all_d = 1
-        *no_f64 |= (u32)(tr_cc - no_f64) << 5;
+        ubfx(0, S4, S1, 9, 1);          // bit 9 = f64_ok
+        logic_sh(0, 1, 0, S1, S1, S4, 0, 15); // empty stack & f64_ok -> fast_all_d = 1
         ldst(0, 2, S1, f);
     }
 }
 static void emit_x87_flush_d_guard(void) {
+    if (tr_x87_mode == X87_MODE_ACCURATE || tr_mmx_fp_d_flushed)
+        return; // lazy fp_d shadows are unused in ACCURATE and already flushed after emms/MMX entry
     if (tr_x87_resident)
         ubfx(0, S4, 9, 0, 8);
     else
@@ -1313,6 +2089,7 @@ static void emit_x87_flush_d_guard(void) {
     cbz(0, 0, S4, 0);
     svc(SVC_X87_FLUSH_D);
     *clean |= (u32)(tr_cc - clean) << 5;
+    tr_mmx_fp_d_flushed = true;
 }
 // Returns 1 if (reg == rm) always produces all-zero, 2 if all-ones, 0 otherwise.
 static inline int sse_same_reg_const(int opc) {
@@ -1327,50 +2104,78 @@ void emit_sse(const Insn *in, int live);
 static void emit_mmx(const Insn *in, int live) {
     enum { A = 28, B = 29 }; // the operations use v24-v27 and V_MEM
     int opc = in->opc, dm = in->reg & 7, sm = in->rm & 7, write = dm;
+    bool defer = tr_mmx_defer_store;
+    tr_mmx_defer_store = false;
     if (opc == 0x6C || opc == 0x6D || opc == 0xD6 || opc == 0xF0) {
         svc(SVC_UD);
         return;
     }
-    if (opc != 0x77 || tr_x87_mode != X87_MODE_FAST)
+    if (opc == 0x77) {
+        if (tr_x87_mode != X87_MODE_FAST && !tr_mmx_entered)
+            emit_x87_flush_d_guard();
+        vzero(A); // touch NEON first (unconditionally) so CR0.TS still raises #NM without loading from CTX
+        mmx_emms();
+        tr_mmx_entered = false;
+        tr_mmx_cached_reg = -1;
+        tr_mmx_exp_set_mask = 0;
+        return;
+    }
+    if (!tr_mmx_entered)
         emit_x87_flush_d_guard();
     Insn t = *in;
     t.pfx = 0x66;
     switch (opc) {
-        case 0x77:
-            mm_ldst(true, A, 0);
-            mmx_emms();
-            return;
         case 0xF7:
             if (!in->rm_reg) {
                 svc(SVC_UD);
                 return;
             }
-            mm_ldst(true, A, dm);
-            mm_ldst(true, B, sm);
+            if (tr_mmx_cached_reg == sm && dm != sm) {
+                vmov(B, A);
+                mm_load_cached(A, dm);
+            } else {
+                mm_load_cached(A, dm);
+                if (sm == dm)
+                    vmov(B, A);
+                else
+                    mm_load_cached(B, sm);
+            }
             emit_maskmov_bytes(in, A, B, false);
-            mmx_enter();
-            return;
-        case 0x6C:
-        case 0x6D:
-        case 0xD6:
-        case 0xF0:
-            svc(SVC_UD);
+            tr_mmx_cached_reg = dm;
+            if (!tr_mmx_entered) {
+                mmx_enter();
+                tr_mmx_entered = true;
+            }
             return;
         case 0x6E:
             t.reg = A;
             emit_sse(&t, live);
             break;
         case 0x7E:
-            mm_ldst(true, A, dm);
+            mm_load_cached(A, dm);
+            tr_mmx_cached_reg = dm;
             t.reg = A;
             emit_sse(&t, live);
-            mmx_enter();
+            if (!tr_mmx_entered) {
+                mmx_enter();
+                tr_mmx_entered = true;
+            }
             return;
         case 0x6F:
-            if (in->rm_reg)
-                mm_ldst(true, A, sm);
-            else
+            if (in->rm_reg) {
+                if (dm == sm) {
+                    mm_load_cached(A, sm);
+                    if (!tr_mmx_entered) {
+                        mmx_enter();
+                        tr_mmx_entered = true;
+                    }
+                    tr_mmx_cached_reg = dm;
+                    return;
+                }
+                mm_load_cached(A, sm);
+            } else {
                 vldst(3, true, A, addr_prepare(in, 8));
+            }
             break;
         case 0xE7:
         case 0x7F:
@@ -1378,13 +2183,19 @@ static void emit_mmx(const Insn *in, int live) {
                 svc(SVC_UD);
                 return;
             }
-            mm_ldst(true, A, dm);
+            mm_load_cached(A, dm);
             if (in->rm_reg) {
-                mm_ldst(false, A, sm);
+                if (!defer)
+                    mm_ldst(false, A, sm);
+                tr_mmx_cached_reg = sm;
             } else {
                 vldst(3, false, A, addr_prepare(in, 8));
+                tr_mmx_cached_reg = dm;
             }
-            mmx_enter();
+            if (!tr_mmx_entered) {
+                mmx_enter();
+                tr_mmx_entered = true;
+            }
             return;
         case 0x71:
         case 0x72:
@@ -1393,13 +2204,13 @@ static void emit_mmx(const Insn *in, int live) {
                 svc(SVC_UD);
                 return;
             }
-            mm_ldst(true, A, sm);
+            mm_load_cached(A, sm);
             t.rm = A;
             emit_sse(&t, live);
             write = sm;
             break;
         case 0xC4:
-            mm_ldst(true, A, dm);
+            mm_load_cached(A, dm);
             t.reg = A;
             t.imm &= 3;
             emit_sse(&t, live);
@@ -1410,11 +2221,14 @@ static void emit_mmx(const Insn *in, int live) {
                 svc(SVC_UD);
                 return;
             }
-            mm_ldst(true, B, sm);
+            mm_load_cached(B, sm);
             t.rm = B;
             t.imm &= 3;
             emit_sse(&t, live); // the destination is a general register
-            mmx_enter();
+            if (!tr_mmx_entered) {
+                mmx_enter();
+                tr_mmx_entered = true;
+            }
             return;
         default: { // two operands, the second register or memory
             int ckind = (in->rm_reg && dm == sm) ? sse_same_reg_const(opc) : 0;
@@ -1422,13 +2236,28 @@ static void emit_mmx(const Insn *in, int live) {
                 E((ckind == 1 ? 0x0F00E400u : 0x0F07E7E0u) | (u32)A); // movi dA.8b, #0 / #0xff
                 break;
             }
-            mm_ldst(true, A, dm);
-            if (in->rm_reg)
-                mm_ldst(true, B, sm);
-            else
-                vldst(3, true, B, addr_prepare(in, 8));
+            bool direct_self = in->rm_reg && sm == dm &&
+                               !((opc >= 0x68 && opc <= 0x6A) || opc == 0x63 || opc == 0x67 || opc == 0x6B || opc == 0x70);
+            int src_v = B;
+            if (direct_self) {
+                mm_load_cached(A, dm);
+                src_v = A;
+            } else if (in->rm_reg && tr_mmx_cached_reg == sm && dm != sm) {
+                vmov(B, A);
+                mm_load_cached(A, dm);
+            } else {
+                mm_load_cached(A, dm);
+                if (in->rm_reg) {
+                    if (sm == dm)
+                        vmov(B, A);
+                    else
+                        mm_load_cached(B, sm);
+                } else {
+                    vldst(3, true, B, addr_prepare(in, 8));
+                }
+            }
             t.reg = A;
-            t.rm = B;
+            t.rm = (u8)src_v;
             t.rm_reg = true;
             if (opc == 0x70) {
                 t.pfx = 0xF2; // pshuflw treats the low half as pshufw does
@@ -1442,19 +2271,36 @@ static void emit_mmx(const Insn *in, int live) {
             emit_sse(&t, live);
         }
     }
-    mm_ldst(false, A, write);
-    mmx_enter();
+    if (!defer)
+        mm_ldst(false, A, write);
+    tr_mmx_cached_reg = write;
+    if (!tr_mmx_entered) {
+        mmx_enter();
+        tr_mmx_entered = true;
+    }
 }
 
 static void emit_mmx_ssse3(const Insn *in) {
     enum { A = 28, B = 29 };
-    emit_x87_flush_d_guard();
+    bool defer = tr_mmx_defer_store;
+    tr_mmx_defer_store = false;
+    if (!tr_mmx_entered)
+        emit_x87_flush_d_guard();
     int opc = in->opc, dm = in->reg & 7, sm = in->rm & 7;
-    mm_ldst(true, A, dm);
-    if (in->rm_reg)
-        mm_ldst(true, B, sm);
-    else
-        vldst(3, true, B, addr_prepare(in, 8));
+    if (in->rm_reg && tr_mmx_cached_reg == sm && dm != sm) {
+        vmov(B, A);
+        mm_load_cached(A, dm);
+    } else {
+        mm_load_cached(A, dm);
+        if (in->rm_reg) {
+            if (sm == dm)
+                vmov(B, A);
+            else
+                mm_load_cached(B, sm);
+        } else {
+            vldst(3, true, B, addr_prepare(in, 8));
+        }
+    }
     if (in->sub == 2) {
         int n = (int)(in->imm & 0xff);
         if (n >= 16) {
@@ -1483,8 +2329,13 @@ static void emit_mmx_ssse3(const Insn *in) {
         }
         emit_ssse3(&t);
     }
-    mm_ldst(false, A, dm);
-    mmx_enter();
+    if (!defer)
+        mm_ldst(false, A, dm);
+    tr_mmx_cached_reg = dm;
+    if (!tr_mmx_entered) {
+        mmx_enter();
+        tr_mmx_entered = true;
+    }
 }
 
 static void movi32(int rd, u32 imm8, int lsl) { E(0x4F000400u | (u32)(lsl / 8) << 13 | (imm8 >> 5) << 16 | (imm8 & 31) << 5 | (u32)rd); } // movi v.4s
@@ -1636,7 +2487,14 @@ static void emit_sha_ni(const Insn *in) {
     }
 }
 
-void emit_sse(const Insn *in, int live) {
+void tr_emit_fcmp_only(const Insn *in) {
+    bool isd = in->pfx == 0x66;
+    int s = src_op(in, isd ? 3 : 2, false);
+    // fcmp is quiet, fcmpe signals on every NaN: ucomis and comis respectively.
+    E((in->opc == 0x2E ? 0x1E202000u : 0x1E202010u) | (isd ? 1u << 22 : 0) | (u32)s << 16 | (u32)in->reg << 5);
+}
+
+static void emit_sse_body(const Insn *in, int live) {
     int opc = in->opc, pfx = in->pfx, d = in->reg;
     if (in->op == OP_SSE && in->sub >= 6) {
         emit_sha_ni(in);
@@ -1866,15 +2724,20 @@ void emit_sse(const Insn *in, int live) {
             }
             bool x = in->sz == 8, isd = pfx == 0xF2;
             int s = src_op(in, isd ? 3 : 2, false);
-            u32 frint = (opc == 0x2C ? (x ? 0x1E294000u : 0x1E284000u) : (x ? 0x1E29C000u : 0x1E28C000u)) | (isd ? 1u << 22 : 0);
-            if (tr_fpcr_merges_scalar)
-                E(0x6F00E400u | V_S0); // movi #0: under NEP a scalar result keeps its register's upper lanes, which would chain every conversion to the one before
-            RR(frint, V_S0, s);
-            RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), S0, V_S0);
-            if (x)
-                mov_reg(1, d, S0);
-            else
-                mov_reg(0, d, S0);
+            int tmp = in->rm_reg ? V_S0 : V_MEM;
+            bool hi_zero = in->rm_reg && (((isd ? tr_xmm_hi64_zero : tr_xmm_hi96_zero) >> s) & 1u);
+            if (in->rm_reg && tr_fpcr_merges_scalar && hi_zero) {
+                // Upper lane(s) of s are proven +0.0, so vector frint32/64 overwrites all 128 bits
+                // of V_S0 with zero dependency on prior V_S0 (no movi #0) and identical FPSR behavior.
+                u32 vfrint = (isd ? 0x4E61E800u : 0x0E21E800u) | (opc == 0x2D ? 0x20000000u : 0u) | (x ? 0x1000u : 0u);
+                RR(vfrint, tmp, s);
+            } else {
+                u32 frint = (opc == 0x2C ? (x ? 0x1E294000u : 0x1E284000u) : (x ? 0x1E29C000u : 0x1E28C000u)) | (isd ? 1u << 22 : 0);
+                if (in->rm_reg && tr_fpcr_merges_scalar)
+                    E(0x6F00E400u | V_S0); // movi #0: under NEP a scalar result keeps its register's upper lanes
+                RR(frint, tmp, s);
+            }
+            RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), d, tmp);
             break;
         }
         case 0x2E:
@@ -2104,10 +2967,10 @@ void emit_sse(const Insn *in, int live) {
             if (opc == 0x73 && (sub == 3 || sub == 7)) {
                 int n = (int)(in->imm & 0xff), rm = in->rm;
                 if (n > 15) {
-                    E(0x6E201C00u | rm << 16 | rm << 5 | rm);
+                    vzero(rm);
                     break;
                 }
-                E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
+                vzero(V_S0);
                 if (n == 0)
                     break;
                 if (sub == 3)
@@ -2215,18 +3078,27 @@ void emit_sse(const Insn *in, int live) {
                     svc(SVC_UD);
                     break;
                 }
-                emit_x87_flush_d_guard();
-                mm_ldst(true, V_S0, in->rm & 7);
+                if (!tr_mmx_entered)
+                    emit_x87_flush_d_guard();
+                mm_load_cached(V_S0, in->rm & 7);
                 RR(0x1E604000u, d, V_S0); // fmov d_d, d_s0 (zeroes upper 64 bits)
-                mmx_enter();
+                if (!tr_mmx_entered) {
+                    mmx_enter();
+                    tr_mmx_entered = true;
+                }
             } else if (pfx == 0xF2) { // movdq2q mm, xmm
                 if (!in->rm_reg) {
                     svc(SVC_UD);
                     break;
                 }
-                emit_x87_flush_d_guard();
+                if (!tr_mmx_entered)
+                    emit_x87_flush_d_guard();
                 mm_ldst(false, in->rm, d & 7);
-                mmx_enter();
+                tr_mmx_cached_reg = -1;
+                if (!tr_mmx_entered) {
+                    mmx_enter();
+                    tr_mmx_entered = true;
+                }
             } else if (pfx != 0x66) {
                 svc(SVC_UD);
             } else if (in->rm_reg)
@@ -2394,6 +3266,122 @@ void emit_sse(const Insn *in, int live) {
     }
 }
 
+static void update_xmm_hi_zero(const Insn *in) {
+    if (in->op != OP_SSE)
+        return;
+    int opc = in->opc, pfx = in->pfx, d = in->reg;
+    u16 db = (u16)(1u << (d & 15));
+    if (in->sub) {
+        tr_xmm_hi96_zero &= (u16)~db;
+        tr_xmm_hi64_zero &= (u16)~db;
+        return;
+    }
+    bool intop = (opc >= 0x60 && opc <= 0x76) || (opc >= 0xD1 && opc <= 0xFE && opc != 0xE6);
+    if (pfx == 0 && (intop || opc == 0x77 || opc == 0x7E || opc == 0x7F || opc == 0xC4 || opc == 0xC5))
+        return; // MMX does not touch XMM registers
+    switch (opc) {
+        case 0x13: case 0x17: case 0x29: case 0x2B: case 0x2C: case 0x2D:
+        case 0x2E: case 0x2F: case 0x50: case 0x7F: case 0xC5: case 0xD7: case 0xE7:
+            return; // store / GPR dest / flag-only
+        case 0x11:
+            if (!in->rm_reg)
+                return;
+            u16 rmb = (u16)(1u << (in->rm & 15));
+            if (pfx == 0xF3)
+                return; // movss reg, reg preserves upper 96 (and 64) bits
+            if (pfx == 0xF2) {
+                tr_xmm_hi96_zero &= (u16)~rmb;
+                return;
+            }
+            if (tr_xmm_hi96_zero & db) tr_xmm_hi96_zero |= rmb; else tr_xmm_hi96_zero &= (u16)~rmb;
+            if (tr_xmm_hi64_zero & db) tr_xmm_hi64_zero |= rmb; else tr_xmm_hi64_zero &= (u16)~rmb;
+            return;
+        case 0x7E:
+            if (pfx == 0x66)
+                return; // movd/movq r/m, xmm
+            if (pfx == 0xF3) { // movq xmm, xmm/m64 zeroes upper 64 bits
+                tr_xmm_hi96_zero &= (u16)~db;
+                tr_xmm_hi64_zero |= db;
+                return;
+            }
+            break;
+        case 0xD6:
+            if (pfx == 0xF3) {
+                tr_xmm_hi96_zero &= (u16)~db;
+                tr_xmm_hi64_zero |= db;
+            } else if (pfx == 0x66 && in->rm_reg) {
+                u16 rmb = (u16)(1u << (in->rm & 15));
+                tr_xmm_hi96_zero &= (u16)~rmb;
+                tr_xmm_hi64_zero |= rmb;
+            }
+            return;
+        case 0x10:
+            if (!in->rm_reg) {
+                if (pfx == 0xF3) {
+                    tr_xmm_hi96_zero |= db;
+                    tr_xmm_hi64_zero |= db;
+                    return;
+                }
+                if (pfx == 0xF2) {
+                    tr_xmm_hi96_zero &= (u16)~db;
+                    tr_xmm_hi64_zero |= db;
+                    return;
+                }
+                break;
+            }
+            if (pfx == 0xF3)
+                return;
+            if (pfx == 0xF2) {
+                tr_xmm_hi96_zero &= (u16)~db;
+                return;
+            }
+            u16 srcb = (u16)(1u << (in->rm & 15));
+            if (tr_xmm_hi96_zero & srcb) tr_xmm_hi96_zero |= db; else tr_xmm_hi96_zero &= (u16)~db;
+            if (tr_xmm_hi64_zero & srcb) tr_xmm_hi64_zero |= db; else tr_xmm_hi64_zero &= (u16)~db;
+            return;
+        case 0x28: case 0x6F:
+            if (in->rm_reg) {
+                u16 srcb = (u16)(1u << (in->rm & 15));
+                if (tr_xmm_hi96_zero & srcb) tr_xmm_hi96_zero |= db; else tr_xmm_hi96_zero &= (u16)~db;
+                if (tr_xmm_hi64_zero & srcb) tr_xmm_hi64_zero |= db; else tr_xmm_hi64_zero &= (u16)~db;
+                return;
+            }
+            break;
+        case 0x6E:
+            if (in->sz == 4) {
+                tr_xmm_hi96_zero |= db;
+                tr_xmm_hi64_zero |= db;
+            } else {
+                tr_xmm_hi96_zero &= (u16)~db;
+                tr_xmm_hi64_zero |= db;
+            }
+            return;
+        case 0x2A: case 0x51: case 0x52: case 0x53: case 0x58: case 0x59:
+        case 0x5A: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+            if (pfx == 0xF3)
+                return; // scalar single preserves upper 96 & 64 bits
+            if (pfx == 0xF2) {
+                tr_xmm_hi96_zero &= (u16)~db;
+                return; // scalar double preserves upper 64 bits
+            }
+            break;
+        default:
+            if (pfx == 0x66 && in->rm_reg && d == in->rm && sse_same_reg_const(opc) == 1) {
+                tr_xmm_hi96_zero |= db;
+                tr_xmm_hi64_zero |= db;
+                return;
+            }
+            break;
+    }
+    tr_xmm_hi96_zero &= (u16)~db;
+    tr_xmm_hi64_zero &= (u16)~db;
+}
+
+void emit_sse(const Insn *in, int live) {
+    emit_sse_body(in, live);
+    update_xmm_hi_zero(in);
+}
+
 // ---- AVX / AVX2 / FMA3 / F16C (OP_VEX) ----
 // ymm0-15 have their low halves in v0-v15. The upper halves of ymm0-7 are v16-v23 (YMM_PINNED and V_YMM_HI in engine_abi.h) and those of
 // ymm8-15 are in EngineCtx.ymm_hi. V_VA, V_VB and V_VC are registers emit_sse never touches, so they hold operands across a lane handed to
@@ -2401,12 +3389,12 @@ void emit_sse(const Insn *in, int live) {
 // helper that uses V_S2 (emit_dp_128, emit_mpsadbw_128, emit_vex_vshift_lane).
 enum { V_VA = 28, V_VB = 29, V_VC = 31, V_VD = V_MEM, V_V0 = V_S2, V_V1 = 27 };
 
-static void vzero(int v) { E(0x4F00E400u | (u32)v); } // movi: an eor of a register with itself still waits for that register
-
 static bool ymm_pinned(int ymm) { return ymm < YMM_PINNED; }
 
 // An upper half copied to or from v: a move for a register that has its own, the context for the rest.
 static void ymm_hi_ldst(bool load, int v, int ymm) {
+    if (!load)
+        tr_ymm_hi_zero_mask &= (u16)~(1u << ymm);
     if (ymm_pinned(ymm)) {
         if (load)
             vmov(v, V_YMM_HI + ymm);
@@ -2419,9 +3407,12 @@ static void ymm_hi_ldst(bool load, int v, int ymm) {
 }
 
 static void ymm_hi_zero(int ymm) {
+    if ((tr_ymm_hi_zero_mask >> ymm) & 1u)
+        return;
     int v = ymm_pinned(ymm) ? V_YMM_HI + ymm : V_V0;
     vzero(v);
     ymm_hi_ldst(false, v, ymm);
+    tr_ymm_hi_zero_mask |= (u16)(1u << ymm);
 }
 
 // The register an upper half can be read from: its own, or tmp loaded.
@@ -2433,7 +3424,10 @@ static int ymm_hi_in(int ymm, int tmp) {
 }
 
 // The register to build an upper half in: its own, or tmp, which ymm_hi_ldst then stores.
-static int ymm_hi_at(int ymm, int tmp) { return ymm_pinned(ymm) ? V_YMM_HI + ymm : tmp; }
+static int ymm_hi_at(int ymm, int tmp) {
+    tr_ymm_hi_zero_mask &= (u16)~(1u << ymm);
+    return ymm_pinned(ymm) ? V_YMM_HI + ymm : tmp;
+}
 
 static void align32(int r) {
     ubfx(1, S0, r, 0, 5);
@@ -2452,7 +3446,8 @@ static void vex_load_rm(const Insn *in, int lo_v, int hi_v, bool check) {
         return;
     }
     int r = addr_reg(in);
-    if (check) {
+    bool aligned_const = in->riprel && !in->seg && !((in->next + (u64)in->disp) & (in->vex_l ? 31 : 15));
+    if (check && !aligned_const && (in->riprel || !aligned_already(in, in->vex_l ? 5 : 4))) {
         if (in->vex_l) align32(r);
         else align16(r);
     }
@@ -2554,43 +3549,31 @@ static void emit_vex_cmp_lane(int dst, int a, int b, int kind, bool isd, int pre
 }
 
 // Emit VEX ptest / vtestps / vtestpd flags from accumulated (and_v, bic_v) vectors.
-static void emit_vex_ptest_flags(int and_v, int bic_v, int live) {
-    umov_d(S0, and_v, 0);
-    umov_d(S1, and_v, 1);
-    logic_sh(1, 1, 0, S0, S0, S1, 0, 0);
-    umov_d(S1, bic_v, 0);
-    umov_d(S2, bic_v, 1);
-    logic_sh(1, 1, 0, S1, S1, S2, 0, 0);
-    add_imm(1, 1, 1, XZR, S0, 0);
-    cset(S0, 0); // ZF = (and == 0)
-    add_imm(1, 1, 1, XZR, S1, 0);
-    cset(S1, 1); // ARM C = !CF = (bic != 0)
-    lsl_imm(1, S0, S0, 30);
-    logic_sh(1, 1, 0, S0, S0, S1, 0, 29);
-    E(0xD51B4200u | S0); // msr nzcv
-    if (live & (F_P | F_A)) {
-        movimm(R_PF, 1);
-        mov_reg(1, R_AF, R_PF);
-    }
+static void emit_vex_ptest_flags(int and_v, int bic_v, bool check_cf, int live) {
+    emit_ptest_nzcv(and_v, bic_v, check_cf, live);
 }
 
 // AVX2 variable shift on one 128-bit lane: dst = src << / >> cnt.
 // kind: 0 = left (vpsllv), 1 = logical right (vpsrlv), 2 = arithmetic right (vpsravd).
+// Caller must pre-load V_S0 with the per-lane clamp bound via emit_vex_vshift_init_clamp(is64).
+static void emit_vex_vshift_init_clamp(bool is64) {
+    if (!is64) {
+        E(0x4F010400u | (u32)V_S0); // movi v24.4s, #32
+    } else {
+        movimm(S0, 64);
+        E(0x4E080C00u | (u32)S0 << 5 | (u32)V_S0); // dup v24.2d, x16
+    }
+}
+
 static void emit_vex_vshift_lane(int dst, int src, int cnt, bool is64, int kind) {
     if (!is64) {
         // Clamp each 32-bit unsigned shift count to 32 (so USHL/SSHL yields 0 / sign-bit).
-        movimm(S0, 0x0000002000000020ULL);
-        fmov_to_d(V_S0, S0);
-        ins_x(V_S0, 1, S0);
         RRR(0x6EA06C00u, V_S1, cnt, V_S0); // umin .4s
         if (kind)
             RR(0x6EA0B800u, V_S1, V_S1); // neg .4s
         RRR((kind == 2 ? 0x4EA04400u : 0x6EA04400u), dst, src, V_S1);
     } else {
         // 64-bit lanes: clamp unsigned count to 64 via cmhi + bit.
-        movimm(S0, 64);
-        fmov_to_d(V_S0, S0);
-        ins_x(V_S0, 1, S0);
         RRR(0x6EE03400u, V_S2, cnt, V_S0); // cmhi .2d (cnt > 64)
         vmov(V_S1, cnt);
         RRR(0x6EA01C00u, V_S1, V_S0, V_S2); // bit: replace >64 with 64
@@ -2636,38 +3619,35 @@ static void emit_vex_fma_packed_lane(int dst, int a, int b, int c, int var, bool
     RRR((sub_ab ? 0x4EA0CC00u : 0x4E20CC00u) | sz, dst, a, b); // fmls or fmla
 }
 
-// 256-bit vpermd / vpermps: indices in idx_v, 32-byte table in {V_V0, V_V1}, which tbl needs consecutive.
-static void emit_vex_permd_lane(int dst, int idx_v) {
-    // Convert 4 x 32-bit indices (each & 7) into 16 byte indices for 2-reg TBL over {V_V0, V_V1}.
-    // Step 1: mask low 3 bits and multiply by 4 (byte offset of each dword).
-    movimm(S0, 0x0000000700000007ULL);
-    fmov_to_d(V_S0, S0);
-    ins_x(V_S0, 1, S0);
-    RRR(0x4E201C00u, V_S1, idx_v, V_S0); // and .16b
-    E(0x4F225400u | (u32)V_S1 << 5 | (u32)V_S1); // shl .4s, #2
-    // Step 2: broadcast byte 0->0..3, byte 4->4..7, byte 8->8..11, byte 12->12..15 via TBL.
-    movimm(S0, 0x0404040400000000ULL);
-    fmov_to_d(V_S0, S0);
-    movimm(S0, 0x0C0C0C0C08080808ULL);
-    ins_x(V_S0, 1, S0);
-    RRR(0x4E000000u, V_S1, V_S1, V_S0); // tbl V_S1.16b, {V_S1.16b}, V_S0.16b
-    // Step 3: add {0,1,2,3} to each dword.
-    movimm(S0, 0x0302010003020100ULL);
-    fmov_to_d(V_S0, S0);
-    ins_x(V_S0, 1, S0);
-    RRR(0x4E208400u, V_S1, V_S1, V_S0); // add .16b
-    // Step 4: 2-register TBL from {V_V0, V_V1}.
-    E(0x4E002000u | (u32)V_S1 << 16 | (u32)V_V0 << 5 | (u32)dst);
+// 256-bit vpermd / vpermps: indices in (idx_lo, idx_hi), 32-byte table in {V_V0, V_V1}.
+static void emit_vex_permd_256(int d, int idx_lo, int idx_hi) {
+    // V_S0 = 7 (.4s), V_VC = 0x04040404 (.4s), V_VD = 0x03020100 (.4s). Must not clobber V_V0/V_V1 (table)!
+    E(0x4F0004E0u | (u32)V_S0); // movi v24.4s, #7
+    movimm(S0, 0x04040404ULL);
+    E(0x4E040C00u | (u32)S0 << 5 | (u32)V_VC); // dup v31.4s, w16
+    movimm(S0, 0x03020100ULL);
+    E(0x4E040C00u | (u32)S0 << 5 | (u32)V_VD); // dup v30.4s, w16
+    int hd = ymm_hi_at(d, V_VB);
+    for (int lane = 0; lane < 2; lane++) {
+        int idx_v = lane ? idx_hi : idx_lo;
+        int out = lane ? hd : d;
+        RRR(0x4E201C00u, V_S1, idx_v, V_S0); // and .16b (idx & 7)
+        RRR(0x4EA09C00u, V_S1, V_S1, V_VC);  // mul .4s (broadcast byte offset to all 4 bytes of each dword)
+        RRR(0x4EA08400u, V_S1, V_S1, V_VD);  // add .4s (+ 0x03020100 -> exact TBL byte indices)
+        E(0x4E002000u | (u32)V_S1 << 16 | (u32)V_V0 << 5 | (u32)out); // tbl out.16b, {V_V0, V_V1}, V_S1
+    }
+    ymm_hi_ldst(false, hd, d);
 }
 
 // Helper: emit 16-bit/32-bit/64-bit widening for one lane of vpmovsx/vpmovzx.
 static void emit_vex_pmovx_lane(int dst, int src, int k, bool is_zx) {
     static const u8 from[6] = {0, 0, 0, 1, 1, 2}, to[6] = {1, 2, 3, 2, 3, 3};
     u32 base = is_zx ? 0x2F00A400u : 0x0F00A400u;
-    vmov(V_S0, src);
-    for (int w = from[k]; w < to[k]; w++)
-        RR(base | 1u << (19 + w), V_S0, V_S0);
-    vmov(dst, V_S0);
+    int cur = src;
+    for (int w = from[k]; w < to[k]; w++) {
+        RR(base | 1u << (19 + w), dst, cur);
+        cur = dst;
+    }
 }
 
 // One lane through emit_sse: dst = a op b, whichever of the three are one register. tmp is neither a nor b. A chain of register moves
@@ -2699,13 +3679,17 @@ static void vex_lanes(const Insn *in, const Insn *hi, int sse_sub, int live) {
     ymm_hi_ldst(false, hd, d);
 }
 
-void emit_vex(const Insn *in, int live) {
+static void emit_vex_body(const Insn *in, int live) {
     int map = in->vex_map, opc = in->opc, pfx = in->pfx;
     int d = in->reg, vvvv = in->vvvv;
     bool L = in->vex_l, W = in->vex_w;
+    tr_mmx_cached_reg = -1; // V_VA (28) / V_VB (29) aliases MMX scratch
 
-    // Touch NEON immediately so CR0.TS=1 always traps #NM before any memory/GPR/GP side effect.
-    E(0x4F00E400u | V_V0); // movi #0
+    // Touch NEON once per straight-line run so CR0.TS=1 always traps #NM before any memory/GPR/GP side effect.
+    if (!tr_neon_touched) {
+        E(0x4F00E400u | V_V0); // movi #0
+        tr_neon_touched = true;
+    }
 
     // ---- Map 1 (0F) ----
     if (map == 1) {
@@ -2716,11 +3700,13 @@ void emit_vex(const Insn *in, int live) {
             }
             for (int i = 0; i < YMM_PINNED; i++)
                 vzero(V_YMM_HI + i);
+            vzero(V_V0);
             // The upper halves kept in the context, by paired 32-byte stores.
             movimm(S0, (u64)__builtin_offsetof(EngineCtx, ymm_hi) + YMM_PINNED * 16);
             add_reg(1, 0, 0, S0, CTX, S0, 0);
             for (int i = 0; i < 16 - YMM_PINNED; i += 2) // stp at i * 16 bytes
                 E(0xAD000000u | (u32)i << 15 | (u32)V_V0 << 10 | (u32)S0 << 5 | (u32)V_V0);
+            tr_ymm_hi_zero_mask = 0xFFFFu;
             return;
         }
 
@@ -3085,24 +4071,29 @@ void emit_vex(const Insn *in, int live) {
     if (map == 2) {
         // vptest (0x17), vtestps (0x0E), vtestpd (0x0F)
         if (opc == 0x17 || opc == 0x0E || opc == 0x0F) {
+            bool check_cf = (live & F_C) != 0;
             Halves s = vex_rm(in, V_VA, V_VB);
             RRR(0x4E201C00u, V_V0, d, s.lo); // d_lo & s_lo
-            RRR(0x4E601C00u, V_V1, s.lo, d); // s_lo & ~d_lo
+            if (check_cf)
+                RRR(0x4E601C00u, V_V1, s.lo, d); // s_lo & ~d_lo
             if (L) {
                 int dh = ymm_hi_in(d, V_VC);
                 RRR(0x4E201C00u, V_S0, dh, s.hi);
-                RRR(0x4E601C00u, V_S1, s.hi, dh);
                 RRR(0x4EA01C00u, V_V0, V_V0, V_S0);
-                RRR(0x4EA01C00u, V_V1, V_V1, V_S1);
+                if (check_cf) {
+                    RRR(0x4E601C00u, V_S1, s.hi, dh);
+                    RRR(0x4EA01C00u, V_V1, V_V1, V_S1);
+                }
             }
             if (opc != 0x17) {
                 movimm(S0, opc == 0x0E ? 0x8000000080000000ULL : 0x8000000000000000ULL);
                 fmov_to_d(V_S0, S0);
                 ins_x(V_S0, 1, S0);
                 RRR(0x4E201C00u, V_V0, V_V0, V_S0);
-                RRR(0x4E201C00u, V_V1, V_V1, V_S0);
+                if (check_cf)
+                    RRR(0x4E201C00u, V_V1, V_V1, V_S0);
             }
-            emit_vex_ptest_flags(V_V0, V_V1, live);
+            emit_vex_ptest_flags(V_V0, V_V1, check_cf, live);
             return;
         }
 
@@ -3153,7 +4144,8 @@ void emit_vex(const Insn *in, int live) {
         if (opc == 0x2A) {
             if (in->rm_reg) { svc(SVC_UD); return; }
             int r = addr_reg(in);
-            bool checked = !in->riprel && aligned_already(in, L ? 5 : 4);
+            bool aligned_const = in->riprel && !in->seg && !((in->next + (u64)in->disp) & (L ? 31 : 15));
+            bool checked = aligned_const || (!in->riprel && aligned_already(in, L ? 5 : 4));
             if (L) {
                 int h = ymm_hi_at(d, V_VA);
                 if (!checked)
@@ -3172,31 +4164,41 @@ void emit_vex(const Insn *in, int live) {
         // vpmovsx* (0x20..0x25) and vpmovzx* (0x30..0x35)
         if ((opc >= 0x20 && opc <= 0x25) || (opc >= 0x30 && opc <= 0x35)) {
             static const u8 bytes128[6] = {8, 4, 2, 8, 4, 8};
+            static const u8 from[6] = {0, 0, 0, 1, 1, 2};
             int k = opc & 7;
             bool is_zx = opc >= 0x30;
             int nbytes = bytes128[k] * (L ? 2 : 1);
-            if (in->rm_reg) {
-                vmov(V_VA, in->rm);
-            } else if (nbytes == 16) {
-                vldst(4, true, V_VA, addr_prepare(in, 16));
-            } else if (nbytes == 8) {
-                vldst(3, true, V_VA, addr_prepare(in, 8));
-            } else if (nbytes == 4) {
-                vldst(2, true, V_VA, addr_prepare(in, 4));
-            } else {
-                ldst(1, 2, S0, addr_prepare(in, 2));
-                fmov_to_d(V_VA, S0);
+            int src_v = in->rm_reg ? in->rm : V_VA;
+            if (!in->rm_reg) {
+                if (nbytes == 16)
+                    vldst(4, true, V_VA, addr_prepare(in, 16));
+                else if (nbytes == 8)
+                    vldst(3, true, V_VA, addr_prepare(in, 8));
+                else if (nbytes == 4)
+                    vldst(2, true, V_VA, addr_prepare(in, 4));
+                else {
+                    ldst(1, 2, S0, addr_prepare(in, 2));
+                    fmov_to_d(V_VA, S0);
+                }
             }
             if (!L) {
-                emit_vex_pmovx_lane(d, V_VA, k, is_zx);
+                emit_vex_pmovx_lane(d, src_v, k, is_zx);
                 ymm_hi_zero(d);
+            } else if (bytes128[k] == 8) {
+                // Single-step 256-bit widening (8->16, 16->32, 32->64): emit high-half uxtl2/sxtl2 first so d==src_v works in place.
+                u32 base = is_zx ? 0x2F00A400u : 0x0F00A400u;
+                u32 sh = 1u << (19 + from[k]);
+                int hd = ymm_hi_at(d, V_VB);
+                RR(base | 0x40000000u | sh, hd, src_v);
+                RR(base | sh, d, src_v);
+                ymm_hi_ldst(false, hd, d);
             } else {
-                int half = bytes128[k]; // 2, 4, or 8 bytes per lane
-                // ext: the upper lane's bytes brought down. An insert would keep the rest of V_VB and wait for whatever wrote it last.
-                E(0x6E000000u | (u32)V_VA << 16 | (u32)half << 11 | (u32)V_VA << 5 | (u32)V_VB);
-                emit_vex_pmovx_lane(d, V_VA, k, is_zx);
-                emit_vex_pmovx_lane(V_VB, V_VB, k, is_zx);
-                ymm_hi_ldst(false, V_VB, d);
+                int half = bytes128[k]; // 2 or 4 bytes per lane
+                E(0x6E000000u | (u32)src_v << 16 | (u32)half << 11 | (u32)src_v << 5 | (u32)V_VB);
+                emit_vex_pmovx_lane(d, src_v, k, is_zx);
+                int hd = ymm_hi_at(d, V_VB);
+                emit_vex_pmovx_lane(hd, V_VB, k, is_zx);
+                ymm_hi_ldst(false, hd, d);
             }
             return;
         }
@@ -3207,33 +4209,41 @@ void emit_vex(const Insn *in, int live) {
             vex_load_rm(in, V_VB, V_VD, false);
             vmov(V_VA, vvvv);
             if (L) ymm_hi_ldst(true, V_VC, vvvv);
+            if (!isd) {
+                E(0x4F000460u | (u32)V_S0); // movi v24.4s, #3
+                movimm(S0, 0x04040404ULL);
+                E(0x4E040C00u | (u32)S0 << 5 | (u32)V_V0); // dup v26.4s, w16
+                movimm(S0, 0x03020100ULL);
+                E(0x4E040C00u | (u32)S0 << 5 | (u32)V_V1); // dup v27.4s, w16
+                RRR(0x4E201C00u, V_S1, V_VB, V_S0);
+                RRR(0x4EA09C00u, V_S1, V_S1, V_V0);
+                RRR(0x4EA08400u, V_S1, V_S1, V_V1);
+                RRR(0x4E000000u, d, V_VA, V_S1);
+                if (L) {
+                    int hd = ymm_hi_at(d, V_VA);
+                    RRR(0x4E201C00u, V_S1, V_VD, V_S0);
+                    RRR(0x4EA09C00u, V_S1, V_S1, V_V0);
+                    RRR(0x4EA08400u, V_S1, V_S1, V_V1);
+                    RRR(0x4E000000u, hd, V_VC, V_S1);
+                    ymm_hi_ldst(false, hd, d);
+                } else {
+                    ymm_hi_zero(d);
+                }
+                return;
+            }
             for (int lane = 0; lane < (L ? 2 : 1); lane++) {
                 int src = lane ? V_VC : V_VA;
                 int ctl = lane ? V_VD : V_VB;
                 int out = lane ? V_V1 : V_V0;
-                if (!isd) {
-                    // 4x32-bit in-lane: ctl[1:0] per 32-bit lane -> TBL over src
-                    movimm(S0, 0x0000000300000003ULL);
-                    fmov_to_d(V_S0, S0); ins_x(V_S0, 1, S0);
-                    RRR(0x4E201C00u, V_S1, ctl, V_S0);
-                    E(0x4F225400u | (u32)V_S1 << 5 | (u32)V_S1); // shl .4s, #2
-                    movimm(S0, 0x0404040400000000ULL); fmov_to_d(V_S0, S0);
-                    movimm(S0, 0x0C0C0C0C08080808ULL); ins_x(V_S0, 1, S0);
-                    RRR(0x4E000000u, V_S1, V_S1, V_S0);
-                    movimm(S0, 0x0302010003020100ULL); fmov_to_d(V_S0, S0); ins_x(V_S0, 1, S0);
-                    RRR(0x4E208400u, V_S1, V_S1, V_S0);
-                    RRR(0x4E000000u, out, src, V_S1);
-                } else {
-                    // 2x64-bit in-lane: BIT 1 of each 64-bit control element selects lane 0 or 1!
-                    umov_d(S0, ctl, 0);
-                    umov_d(S1, ctl, 1);
-                    ins_elem(out, 0, src, 0, 8);
-                    tbz(0, S0, 1, 2);
-                    ins_elem(out, 0, src, 1, 8);
-                    ins_elem(out, 1, src, 0, 8);
-                    tbz(0, S1, 1, 2);
-                    ins_elem(out, 1, src, 1, 8);
-                }
+                // 2x64-bit in-lane: BIT 1 of each 64-bit control element selects lane 0 or 1!
+                umov_d(S0, ctl, 0);
+                umov_d(S1, ctl, 1);
+                ins_elem(out, 0, src, 0, 8);
+                tbz(0, S0, 1, 2);
+                ins_elem(out, 0, src, 1, 8);
+                ins_elem(out, 1, src, 0, 8);
+                tbz(0, S1, 1, 2);
+                ins_elem(out, 1, src, 1, 8);
             }
             vmov(d, V_V0);
             if (L) ymm_hi_ldst(false, V_V1, d);
@@ -3247,10 +4257,7 @@ void emit_vex(const Insn *in, int live) {
             vex_load_rm(in, V_V0, V_V1, false); // the table
             vmov(V_VA, vvvv);
             ymm_hi_ldst(true, V_VB, vvvv);
-            emit_vex_permd_lane(V_VC, V_VA);
-            emit_vex_permd_lane(V_VD, V_VB);
-            vmov(d, V_VC);
-            ymm_hi_ldst(false, V_VD, d);
+            emit_vex_permd_256(d, V_VA, V_VB);
             return;
         }
 
@@ -3258,13 +4265,15 @@ void emit_vex(const Insn *in, int live) {
         if (opc == 0x45 || opc == 0x46 || opc == 0x47) {
             int kind = opc == 0x47 ? 0 : opc == 0x45 ? 1 : 2;
             if (kind == 2 && W) { svc(SVC_UD); return; }
-            vex_load_rm(in, V_VB, V_VD, false);
-            vmov(V_VA, vvvv);
-            if (L) ymm_hi_ldst(true, V_VC, vvvv);
-            emit_vex_vshift_lane(d, V_VA, V_VB, W, kind);
+            Halves s = vex_rm(in, V_VB, V_VD);
+            emit_vex_vshift_init_clamp(W);
+            emit_vex_vshift_lane(d, vvvv, s.lo, W, kind);
             if (L) {
-                emit_vex_vshift_lane(V_VC, V_VC, V_VD, W, kind);
-                ymm_hi_ldst(false, V_VC, d);
+                int vhi = ymm_hi_in(vvvv, V_VA);
+                int dhi = ymm_hi_at(d, V_VC);
+                emit_vex_vshift_lane(dhi, vhi, s.hi, W, kind);
+                if (!ymm_pinned(d))
+                    ymm_hi_ldst(false, dhi, d);
             } else {
                 ymm_hi_zero(d);
             }
@@ -3716,4 +4725,12 @@ void emit_vex(const Insn *in, int live) {
     }
 
     bad(in, "unhandled OP_VEX");
+}
+
+void emit_vex(const Insn *in, int live) {
+    tr_xmm_hi96_zero = 0;
+    tr_xmm_hi64_zero = 0;
+    emit_vex_body(in, live);
+    tr_xmm_hi96_zero = 0;
+    tr_xmm_hi64_zero = 0;
 }

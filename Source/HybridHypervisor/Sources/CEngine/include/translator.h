@@ -50,6 +50,7 @@ typedef struct {
 } TrResult;
 
 void tr_init(const TrConfig *config);
+void x86_zydis_register(void);
 
 // Per-vCPU paging mode bits for host instruction-fetch walks and block keying (thread-local on the calling vCPU thread).
 #define TR_WALK_LEGACY32 (1U << 0) // EFER.LMA == 0 (32-bit legacy protected mode)

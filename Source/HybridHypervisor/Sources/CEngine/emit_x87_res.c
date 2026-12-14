@@ -1801,6 +1801,7 @@ static bool try_fast_reg(const Insn *in) {
 }
 
 void emit_x87_res(const Insn *in) {
+    tr_ad_cache_forget();
     if (in->rm_reg) {
         if (try_fast_reg(in))
             return;
@@ -2007,6 +2008,7 @@ void emit_x87_res(const Insn *in) {
 }
 
 void emit_x87_fstp_cvttsd2si(const Insn *in, int dst_gpr) {
+    tr_ad_cache_forget();
     SlowList sl = {.n = 0};
     emit_x87_guard(&sl);
     emit_st_phys_nonempty(S0, 0, &sl);
@@ -3443,7 +3445,7 @@ static void emit_x87_fold_fast_span(const Insn *list, int idx, int end, const u8
         bool cls_write = false;
         u8 cls_width = 0;
         bool has_cls = x87_memop_classify(&list[k], &cls_write, &cls_width);
-        bool skip_trap_sync = has_cls && x87_safe_mem_hit(&list[k], cls_write, cls_width, sm, sm_n, pgs, pg_n, pgs_rw, pg_rw_n);
+        bool skip_trap_sync = (tr_x87_mode >= X87_MODE_FAST) && has_cls && x87_safe_mem_hit(&list[k], cls_write, cls_width, sm, sm_n, pgs, pg_n, pgs_rw, pg_rw_n);
 
         // Materialize pending register/w8/w9 state only before possibly-faulting memory accesses;
         // repeated identical-EA/const-page memory accesses already survived #PF earlier in this span.
@@ -3477,9 +3479,9 @@ static void emit_x87_fold_fast_span(const Insn *list, int idx, int end, const u8
             u32 *to_cold1 = tr_cc;
             cbz(0, 0, S0, 0);
             ubfx(0, S1, 4, 0, 12);
-            add_imm(0, 1, 1, XZR, S1, 24);
+            add_imm(0, 1, 0, S1, S1, 24); // sub w17, w17, #24 (no NZCV touch)
             u32 *to_cold2 = tr_cc;
-            b_cond(3, 0); // cc/lo: (esp & 0xfff) < 24 -> cold
+            tbz(1, S1, 31, 0);            // tbnz w17, #31, to_cold2 (negative iff < 24)
 
             int d0 = 8 + xf.cur_top;
             E(0x1E694000u | ((u32)d0 << 5) | V_S0);   // frint32z d24, d0
@@ -3488,7 +3490,7 @@ static void emit_x87_fold_fast_span(const Insn *list, int idx, int end, const u8
             b_rel(0);
 
             patch_cbz_here(to_cold1);
-            *to_cold2 |= ((u32)(tr_cc - to_cold2) & 0x7ffffu) << 5;
+            *to_cold2 |= ((u32)(tr_cc - to_cold2) & 0x3fffu) << 5;
             X87FoldState tmp_xf = xf;
             xf_sync_w8_w9(&tmp_xf);
             if (pcm_cb)
@@ -3572,6 +3574,7 @@ int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_targe
                       const u8 *live_after, u32 *zext8, u32 *zext16,
                       X87PcMapFn pcm_cb, void *pcm_ctx,
                       X87CallEmitFn call_cb, void *call_ctx) {
+    tr_ad_cache_forget();
     if (!tr_x87_resident || tr_single_step || idx >= count ||
         (list[idx].op != OP_X87 && !is_ftol2_fold_call(&list[idx], live_after, idx)))
         return 0;

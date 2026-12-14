@@ -335,6 +335,8 @@ static void hvdbt_name_device(uint64_t gpa)
     engine_tally_note(hv.engine, line);
 }
 
+static bool hvdbt_sync_hpet(void);
+
 static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
 {
     uint64_t v = 0;
@@ -345,6 +347,9 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
     }
     hvdbt_name_device(gpa);
     address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
+    if (hv.hpet_fast && !hv.hpet_synced && (gpa == 0xfed000f0ULL || gpa == 0xfed000f4ULL)) {
+        hv.hpet_synced = hvdbt_sync_hpet();
+    }
     hvdbt_after_device(opaque);
     bql_unlock();
     hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
@@ -353,13 +358,13 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
 
 /* Calibrate the monitor's HPET main counter fast path against QEMU's HPET (0xfed000f0, 10 ns/tick).
  * Caller holds BQL and hv.engine is valid. Disabled cleanly if -no-hpet, HPET_CFG_ENABLE==0, or ENGINE_HPET_FAST=0. */
-static void hvdbt_sync_hpet(void)
+static bool hvdbt_sync_hpet(void)
 {
     if (!hv.engine || !hv.hpet_fast) {
         if (hv.engine) {
             engine_set_hpet(hv.engine, false, 0);
         }
-        return;
+        return false;
     }
     bool is_hpet = false;
     {
@@ -372,13 +377,13 @@ static void hvdbt_sync_hpet(void)
     }
     if (!is_hpet) {
         engine_set_hpet(hv.engine, false, 0);
-        return;
+        return false;
     }
     uint32_t cfg = 0;
     address_space_read(&address_space_memory, 0xfed00010ULL, MEMTXATTRS_UNSPECIFIED, &cfg, 4);
     if (!(cfg & 1u)) {
         engine_set_hpet(hv.engine, false, 0);
-        return;
+        return false;
     }
     uint64_t t0 = mach_absolute_time();
     uint64_t ticks = 0;
@@ -387,16 +392,17 @@ static void hvdbt_sync_hpet(void)
     uint64_t host_ns = (t0 + (t1 - t0) / 2) * 125 / 3;
     uint64_t base_ns = ticks * 10ULL - host_ns;
     engine_set_hpet(hv.engine, true, base_ns);
+    return true;
 }
 
 /* Calibrate the monitor's ACPI PM1a timer fast path (port 0x608, 3579545 Hz) against QEMU's acpi-tmr. */
-static void hvdbt_sync_pm_tmr(void)
+static bool hvdbt_sync_pm_tmr(void)
 {
     if (!hv.engine || !hv.pm_tmr_fast) {
         if (hv.engine) {
             engine_set_pm_tmr(hv.engine, false, 0);
         }
-        return;
+        return false;
     }
     bool is_pm_tmr = false;
     {
@@ -409,7 +415,7 @@ static void hvdbt_sync_pm_tmr(void)
     }
     if (!is_pm_tmr) {
         engine_set_pm_tmr(hv.engine, false, 0);
-        return;
+        return false;
     }
     uint64_t t0 = mach_absolute_time();
     int64_t virt_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -417,6 +423,7 @@ static void hvdbt_sync_pm_tmr(void)
     uint64_t host_ns = (t0 + (t1 - t0) / 2) * 125 / 3;
     uint64_t base_ns = (uint64_t)virt_ns - host_ns;
     engine_set_pm_tmr(hv.engine, true, base_ns);
+    return true;
 }
 
 static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t value)
@@ -430,7 +437,7 @@ static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t
     hvdbt_name_device(gpa);
     address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &value, size);
     if ((gpa & ~0xfffULL) == 0xfed00000ULL) {
-        hvdbt_sync_hpet();
+        hv.hpet_synced = hvdbt_sync_hpet();
     }
     if (!HV(cs)->in_engine_apic) {
         APICCommonState *apic = X86_CPU(cs)->apic_state;
@@ -452,6 +459,9 @@ static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
         hvdbt_sync_tpr(opaque, false);
     }
     address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, size);
+    if (port == 0x608 && size == 4 && hv.pm_tmr_fast && !hv.pm_tmr_synced) {
+        hv.pm_tmr_synced = hvdbt_sync_pm_tmr();
+    }
     hvdbt_after_device(opaque);
     bql_unlock();
     hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
@@ -522,6 +532,9 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
         hvdbt_sync_tpr(opaque, false);
     }
     address_space_write(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &value, size);
+    if (port == 0x604 && hv.pm_tmr_fast && !hv.pm_tmr_synced) {
+        hv.pm_tmr_synced = hvdbt_sync_pm_tmr();
+    }
     hvdbt_after_device(opaque);
     bql_unlock();
     hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
@@ -1683,12 +1696,10 @@ static void hvdbt_put_state(CPUState *cs)
         hvdbt_publish_irr_prio(cs);
     }
     if (!hv.hpet_synced) {
-        hv.hpet_synced = true;
-        hvdbt_sync_hpet();
+        hv.hpet_synced = hvdbt_sync_hpet();
     }
     if (!hv.pm_tmr_synced) {
-        hv.pm_tmr_synced = true;
-        hvdbt_sync_pm_tmr();
+        hv.pm_tmr_synced = hvdbt_sync_pm_tmr();
     }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */

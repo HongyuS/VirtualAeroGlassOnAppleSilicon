@@ -17,6 +17,7 @@
 .set CTX_X87_MODE, 316
 .set CTX_MON_FP_MODE, 324
 .set CTX_L1_CACHE, 328
+.set CTX_VCPU_COUNT, 556
 .set CTX_CR0, 416
 .set CTX_MM, 4704
 .set CTX_FP_EXP, 4768
@@ -31,7 +32,7 @@
 .set MON_FP_RELOAD_X87_BIT, 3
 .set SVC_LOOKUP_MISS, 4
 .set SVC_REP_PAGE, 71
-.set HASH_MASK, 0x7FFF
+.set HASH_MASK, 0xFFFF
 .set SHARED_HASH_MASK, 0x3FFFFF
 
 .macro SAVE_ALL
@@ -289,6 +290,11 @@ _mon_ymm_restore:
     ldp q22, q23, [x0, #96]
     ret
 
+    .globl _mon_read_d28
+_mon_read_d28:
+    fmov x0, d28
+    ret
+
 // ---- EL0 stubs. Fixed offsets, the translator calls them by address; see EngineLayout. ----
     .section __EL0,__stubs,regular,pure_instructions
     .p2align 12
@@ -297,14 +303,13 @@ _stub_base:
 // x16: x86 target. Returns the translation in x22. Keeps NZCV. Clobbers x17, x20, x23.
     .globl _stub_lookup
 _stub_lookup:
-    crc32cx w17, wzr, x16
+    eor x17, x16, x16, lsr #16
     and w17, w17, #HASH_MASK
 1:  add x23, x19, x17, lsl #4
     ldp x20, x22, [x23]
-    cbz x20, 2f
-    eor x20, x20, x16
-    cbnz x20, 3f
-    cbz x22, 2f // a matching key whose value isn't there: let the monitor resolve it, never branch to 0
+    eor x23, x20, x16
+    cbnz x23, 3f
+    cbz x22, 2f // a matching key whose value isn't there (or x16==0 hitting an empty slot): let the monitor resolve it, never branch to 0
     // A hit may be code another vCPU or the host published after this vCPU last
     // synchronized. Only its own ISB makes its fetch of that code current: Apple M3
     // (H15) cores otherwise run instructions fetched before the write. The host
@@ -320,7 +325,8 @@ _stub_lookup:
 4:  str x17, [x18, #CTX_CODE_SYNCED]
     isb
     ret
-3:  add w17, w17, #1
+3:  cbz x20, 2f
+    add w17, w17, #1
     and w17, w17, #HASH_MASK
     b 1b
 2:  b _stub_lookup_shared
@@ -367,19 +373,11 @@ _stub_pushf:
 // x16: the byte for sahf. Keeps V. Clobbers x17, x20.
     .globl _stub_sahf
 _stub_sahf:
-    mrs x17, nzcv
-    and x17, x17, #(1 << 28)
-    ubfx x20, x16, #7, #1
-    orr x17, x17, x20, lsl #31
-    ubfx x20, x16, #6, #1
-    orr x17, x17, x20, lsl #30
-    ubfx x20, x16, #0, #1
-    eor x20, x20, #1
-    orr x17, x17, x20, lsl #29
-    msr nzcv, x17
-    ubfx x20, x16, #2, #1
-    eor x21, x20, #1
-    and x20, x16, #0x10
+    rmif x16, #4, #0xc
+    orn w17, wzr, w16
+    rmif x17, #63, #2
+    ubfx x21, x17, #2, #1
+    and w20, w16, #0x10
     eor x25, x21, x20
     ret
     .org _stub_base + 0x200
@@ -582,7 +580,7 @@ Lshared_probe:
     .globl _stub_lookup_l1
 _stub_lookup_l1:
     cbz x16, 2f
-    crc32cx w17, wzr, x16
+    eor x17, x16, x16, lsr #16
     and w17, w17, #HASH_MASK
 1:  add x23, x19, x17, lsl #4
     ldp x20, x22, [x23]
@@ -601,13 +599,18 @@ _stub_lookup_l1:
     ldr x20, [x18, #CTX_CODE_SYNCED]
     eor x20, x20, x17
     cbnz x20, 4f
-5:  // Tear-free fill into per-vCPU OFF_L1_CACHE using (rip ^ (rip >> 4)) & 0xFFF.
-    ldr x20, [x18, #CTX_L1_CACHE]
-    cbz x20, 7f
+5:  // Tear-free fill into per-vCPU OFF_L1_CACHE using (rip ^ (rip >> 4)) & 0xFFF, tagged with view via (x19 << 35).
+    lsr x17, x16, #48
+    cbnz x17, 7f
+    add x20, x18, #0xE00, lsl #12
     eor x17, x16, x16, lsr #4
     ubfiz x17, x17, #4, #12
     add x20, x20, x17
-    stp x22, x16, [x20]
+    eor x17, x16, x19, lsl #35
+    stp x22, x17, [x20]
+    ldr w17, [x18, #CTX_VCPU_COUNT]
+    sub w17, w17, #1
+    cbz w17, 7f
     dmb ish
     ldr x17, [x23]
     eor x17, x17, x16
@@ -629,14 +632,16 @@ _stub_lookup_l1:
 // Entry: x16 = x86 target. Returns translation in x22. Preserves NZCV, x16, x18, x19, x24, x26, x30.
     .globl _stub_lookup_l1_fast
 _stub_lookup_l1_fast:
-    cbz x16, _stub_lookup_l1
-    ldr x20, [x18, #CTX_L1_CACHE]
-    cbz x20, _stub_lookup_l1
+    sub x23, x16, #1
+    lsr x23, x23, #48
+    cbnz x23, _stub_lookup_l1
     eor x17, x16, x16, lsr #4
+    add x20, x18, #0xE00, lsl #12
     ubfiz x17, x17, #4, #12
     add x20, x20, x17
     ldp x22, x23, [x20]
-    eor x23, x23, x16
+    eor x17, x16, x19, lsl #35
+    eor x23, x23, x17
     cbnz x23, _stub_lookup_l1
     ret
 

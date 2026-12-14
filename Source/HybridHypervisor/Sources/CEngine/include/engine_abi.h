@@ -51,7 +51,7 @@
 // Exact per-frame DMA/TCG write overflow bitmaps (128..146 MB, lazily paged; 16 MB L0 = 1 bit/frame up to 512 GB, 256 KB L1 = 1 bit/64 L0 words).
 #define OFF_NOTE_BITMAP (128ULL << 20)
 #define OFF_NOTE_L1 (144ULL << 20)
-#define HASH_ENTRIES (1ULL << 15)
+#define HASH_ENTRIES (1ULL << 16)
 #define HASH_BYTES (HASH_ENTRIES * 16)
 // The region where XNU nests its shared libraries (dyld shared cache), whatever process maps it.
 // Snow Leopard..Sierra slide up into 0x7FFFC0000000..0x7FFFFEFFFFFF (2 MB L1 page tables);
@@ -126,20 +126,25 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_PTE_RMAP (3968ULL << 20) // EL1 rw: u32 rmap node index per shadow pool PTE slot (3968..4480 MB, 512 MB)
 #define OFF_SHADOW_POOL (4480ULL << 20) // EL1 rw: 1024 MB = 262,144 4 KB shadow pages (4480..5504 MB)
 #define SHADOW_POOL_BYTES (1024ULL << 20)
-// Per-view indirect-branch tables (256 MB) and per-vCPU return stacks (512 MB) (5504..6272 MB < 8192 MB PRIV_SIZE, lazily paged).
-#define OFF_HASH (5504ULL << 20) // EL0 ro, per view: 512 * 512 KB = 256 MB (5504..5760 MB)
-#define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 64 * 512 * 16 KB = 512 MB (5760..6272 MB)
-// Stage-1 2 MiB L2 Block + 64 KiB PTE_CONT rmap tables (6400..6417 MB, lazily paged).
-#define OFF_RMAP2M_HEAD (6400ULL << 20) // EL1 rw: u32 per 2 MiB chunk (512 GB / 2 MiB = 262,144 = 1 MB)
-#define OFF_RMAP2M_NODES (6401ULL << 20) // EL1 rw: 16 MB = 2M 8-byte RmapNodes
+// Per-view indirect-branch tables (512 MB) and per-vCPU return stacks (512 MB) (5504..6528 MB < 8192 MB PRIV_SIZE, lazily paged).
+#define OFF_HASH (5504ULL << 20) // EL0 ro, per view: 512 * 1 MB = 512 MB (5504..6016 MB)
+#define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 64 * 512 * 16 KB = 512 MB (6016..6528 MB)
+// Stage-1 2 MiB L2 Block + 64 KiB PTE_CONT rmap tables (6560..6577 MB, lazily paged).
+#define OFF_RMAP2M_HEAD (6560ULL << 20) // EL1 rw: u32 per 2 MiB chunk (512 GB / 2 MiB = 262,144 = 1 MB)
+#define OFF_RMAP2M_NODES (6561ULL << 20) // EL1 rw: 16 MB = 2M 8-byte RmapNodes
 #define RMAP2M_NODES ((16ULL << 20) / 8)
-// Striped 5-level shadow PT lock arrays (6420..6421 MB, EL1 rw, lazily paged).
-#define OFF_STRIPED_LOCKS (6420ULL << 20)
-// Per-vCPU L1 indirect/ret lookup cache (6424..6428 MB, EL0/EL1 rw, 2 MiB aligned, lazily paged).
-#define OFF_L1_CACHE (6424ULL << 20)
+// Striped 5-level shadow PT lock arrays (6580..6581 MB, EL1 rw, lazily paged).
+#define OFF_STRIPED_LOCKS (6580ULL << 20)
+// Per-vCPU L1 indirect/ret lookup cache (20..24 MB, EL0/EL1 rw, 2 MiB aligned, lazily paged; 14 MiB above OFF_CTX).
+#define OFF_L1_CACHE (20ULL << 20)
 #define L1_CACHE_ENTRIES 4096ULL
 #define L1_CACHE_BYTES (L1_CACHE_ENTRIES * 16ULL)
 #define L1_CACHE_TOTAL_BYTES (MAX_VCPUS * L1_CACHE_BYTES)
+// Cold-path deferred flag reconstruction metadata (6592..6640 MB, host/EL1 rw, lazily paged).
+#define OFF_FLAG_DEOPT (6592ULL << 20)
+#define FLAG_DEOPT_BYTES (32ULL << 20)
+#define OFF_FLAG_DEOPT2 (6624ULL << 20)
+#define FLAG_DEOPT_BYTES_1 (16ULL << 20)
 
 typedef struct {
     uint64_t rip; // 0 empty, 1 tombstone, else guest rip (atomic release/acquire)
@@ -613,6 +618,7 @@ _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing p
 // Monitor/vectors.s reads these from x18 with fixed offsets.
 #define CTX_MON_FP_MODE_OFFSET 324
 #define CTX_L1_CACHE_OFFSET 328
+#define CTX_VCPU_COUNT_OFFSET 556
 #define CTX_CODE_GEN_OFFSET 30680
 #define CTX_CODE_SYNCED_OFFSET 30688
 #define CTX_SHARED_SLOT_ACTIVE_OFFSET 31484
@@ -648,6 +654,13 @@ _Static_assert(__builtin_offsetof(EngineCtx, x87_mode) == CTX_X87_MODE_OFFSET, "
 _Static_assert(__builtin_offsetof(EngineCtx, seg_fast_mask) == 320, "seg_fast_mask offset changed");
 _Static_assert(__builtin_offsetof(EngineCtx, mon_fp_mode) == CTX_MON_FP_MODE_OFFSET, "update CTX_MON_FP_MODE in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, l1_cache_va) == CTX_L1_CACHE_OFFSET, "update CTX_L1_CACHE in Monitor/vectors.s");
+_Static_assert(OFF_PT + PT_STATIC_BYTES <= OFF_L1_CACHE && OFF_L1_CACHE + L1_CACHE_TOTAL_BYTES <= OFF_NOTE_BITMAP,
+               "OFF_L1_CACHE must sit cleanly between OFF_PT and OFF_NOTE_BITMAP");
+_Static_assert((OFF_L1_CACHE - OFF_CTX) == (14ULL << 20) && L1_CACHE_BYTES == CTX_SLOT,
+               "update L1_CACHE_CTX_DELTA in Monitor/vectors.s");
+_Static_assert(__builtin_offsetof(EngineCtx, vcpu_count) == CTX_VCPU_COUNT_OFFSET, "update CTX_VCPU_COUNT in Monitor/vectors.s");
+_Static_assert(HASH_BYTES == (1ULL << 20) && MAX_VIEWS <= 512, "update L1 view-tag shift (x19 << 35) in Monitor/vectors.s");
+_Static_assert(OFF_RSTACKS + (uint64_t)MAX_VCPUS * MAX_VIEWS * RSTACK_SLOT <= OFF_RMAP2M_HEAD, "return stacks overlap OFF_RMAP2M_HEAD");
 _Static_assert(__builtin_offsetof(EngineCtx, req_a) == 336, "req_a offset changed");
 _Static_assert(__builtin_offsetof(EngineCtx, cr0) == CTX_CR0_OFFSET, "update CTX_CR0 in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, mm) == CTX_MM_OFFSET, "update CTX_MM in Monitor/vectors.s");
@@ -663,6 +676,7 @@ _Static_assert(__builtin_offsetof(EngineCtx, hybrid) == CTX_HYBRID_OFFSET, "upda
 // separates them from compat directory keys (0xC0000000 | i).
 #define KEY_PFN_USER 0x60000000u
 #define KEY_PFN_COMPAT 0x01000000u
+#define KEY_PFN_KERN 0x02000000u
 #define IS_KEY_PFN_USER(k) (((uint32_t)(k) & 0xE0000000u) == KEY_PFN_USER)
 
 enum {
@@ -686,3 +700,43 @@ typedef struct {
     uint16_t arm_word;
     uint16_t rip_off;
 } PcMap;
+
+enum {
+    FDEOPT_LOGIC       = 1,  // AND/OR/XOR: result in dst; CF=0, OF=0, AF=0, ZF/SF/PF from dst
+    FDEOPT_ADD         = 2,  // ADD: old = new - s
+    FDEOPT_SUB         = 3,  // SUB: old = new + s
+    FDEOPT_INC         = 4,  // INC: old = new - 1, preserves CF from c->spsr
+    FDEOPT_DEC         = 5,  // DEC: old = new + 1, preserves CF from c->spsr
+    FDEOPT_CONST_EQ    = 6,  // CMP/TEST+JNE fallthrough: ZF=1, PF=1, SF=CF=OF=AF=0
+    FDEOPT_SHL         = 7,  // SHL/SAL $imm (1..bits-1): old in R_PF (FDEOPT_F_OLD_PF) or src
+    FDEOPT_SHR         = 8,  // SHR $imm (1..bits-1)
+    FDEOPT_SAR         = 9,  // SAR $imm (1..bits-1)
+    FDEOPT_IMUL_NO_OVF = 10, // IMUL proven not to overflow: CF=0, OF=0, preserves N/Z/PF/AF
+    FDEOPT_IMUL        = 11, // IMUL dst, src, imm (dst != src): CF=OF=signed overflow, preserves N/Z/PF/AF
+    FDEOPT_MMX_SPILL   = 12, // Deferred MMX store: c->mm[dst&7] = d28, c->fp_exp[dst&7] = 0xFFFF
+    FDEOPT_SHL_CL      = 13, // SHL/SAL %cl: old in R_PF (FDEOPT_F_OLD_PF), count in src (low bits)
+    FDEOPT_SHR_CL      = 14, // SHR %cl
+    FDEOPT_SAR_CL      = 15, // SAR %cl
+    FDEOPT_ROL         = 16, // ROL $imm (1..bits-1): result in dst, preserves SF/ZF/PF/AF (+ OF if n!=1)
+    FDEOPT_ROR         = 17, // ROR $imm (1..bits-1): result in dst, preserves SF/ZF/PF/AF (+ OF if n!=1)
+};
+#define FDEOPT_F_IMM    1u
+#define FDEOPT_F_MEMVAL 0x02u // result kept in R_PF (x21), untouched by safe middle insns
+#define FDEOPT_F_OLD_PF 0x04u // pre-op operand kept in R_PF (x21) for standalone shifts
+#define FDEOPT_F_CF0    0x08u // preceding op cleared CF=0 (for INC/DEC)
+#define FDEOPT_F_CMP    0x10u // CMP (with FDEOPT_SUB) / TEST (with FDEOPT_LOGIC): dst was not written
+#define FDEOPT_REG_PF   16u   // sentinel register encoding: read snapshot from c->x[R_PF]
+#define FDEOPT_REG_AF   17u   // sentinel register encoding: read snapshot from c->x[R_AF]
+
+// Deferred flag reconstruction entry keyed by [arm_lo, arm_hi) word offsets from BlockEntry.arm_off.
+typedef struct {
+    uint16_t arm_lo;
+    uint16_t arm_hi;
+    uint8_t  op;
+    uint8_t  sz;
+    uint8_t  dst;
+    uint8_t  src;
+    uint8_t  flags;
+    uint8_t  pad[3];
+    int32_t  imm;
+} FlagDeopt;

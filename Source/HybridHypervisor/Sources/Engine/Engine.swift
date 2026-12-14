@@ -313,6 +313,7 @@ public final class Engine {
         config.stub_ret_miss = stubs + 0x80
         config.stub_pushf = stubs + 0x100
         config.stub_sahf = stubs + 0x180
+        x86_zydis_register()
         tr_init(&config)
         ctx.pointee.vcpu_count = 1
         gate.engines = [self]

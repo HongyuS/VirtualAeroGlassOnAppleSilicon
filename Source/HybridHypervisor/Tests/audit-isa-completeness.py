@@ -331,17 +331,39 @@ ISA_MATRIX = [
 
 def build_probe(tmp_dir: Path) -> Path:
     probe_bin = tmp_dir / "audit-isa-probe"
+    zydis_dir = CENGINE / "generated" / "zydis"
+    zydis_sources = sorted((zydis_dir / "src").glob("*.c"))
+    if not zydis_sources:
+        raise FileNotFoundError(
+            f"Minimal Zydis sources not found under {zydis_dir / 'src'}; "
+            "run Source/scripts/prepare-zydis.py first."
+        )
     sources = [
         HERE / "audit-isa-probe.c",
         CENGINE / "translate.c",
         CENGINE / "x86_decode.c",
+        CENGINE / "x86_zydis.c",
         CENGINE / "emit_int.c",
         CENGINE / "emit_sse.c",
         CENGINE / "emit_x87.c",
+        CENGINE / "emit_x87_res.c",
+        *zydis_sources,
     ]
     cmd = [
         "clang", "-O2", "-Wall", "-Wno-unused-function",
+        "-march=armv8.5-a+crc",
         f"-I{CENGINE}", f"-I{CENGINE / 'include'}",
+        f"-I{zydis_dir / 'include'}",
+        f"-I{zydis_dir / 'zycore' / 'include'}",
+        f"-I{zydis_dir / 'src'}",
+        "-DZYDIS_STATIC_BUILD",
+        "-DZYCORE_STATIC_BUILD",
+        "-DZYDIS_MINIMAL_MODE",
+        "-DZYDIS_DISABLE_ENCODER",
+        "-DZYDIS_DISABLE_FORMATTER",
+        "-DZYDIS_DISABLE_AVX512",
+        "-DZYDIS_DISABLE_KNC",
+        "-DZYDIS_DISABLE_SEGMENT",
         *[str(s) for s in sources],
         "-o", str(probe_bin),
     ]

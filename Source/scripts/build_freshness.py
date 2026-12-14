@@ -16,7 +16,7 @@ import sys
 SCHEMA = 1
 DEPENDENCY_RECIPES = ('build-universal-dependencies.py', 'usb_dependency_state.py',
                       'deployment_target.py', 'build_freshness.py')
-RUNTIME_RECIPES = ('build-app-runtime.py', 'build-pvg-oop-helper', 'build_signing.py', 'build-hybrid-engine')
+RUNTIME_RECIPES = ('build-app-runtime.py', 'build-pvg-oop-helper', 'build_signing.py', 'build-hybrid-engine', 'prepare-zydis.py')
 FIRMWARE_RECIPES = ('build-guest-firmware.py', 'firmware_source.py', 'build_freshness.py')
 
 
@@ -98,6 +98,7 @@ def snapshot(source, component, qemu=None):
                         for p in (source/'vendor/patches').glob('libusb-*.patch'))
         if component == 'runtime':
             paths += ['scripts/' + p for p in RUNTIME_RECIPES]
+            paths += ['vendor/upstream-sources.json']
             paths += ['compat/PVGHostAIRRepair.m', 'compat/PVGAIRMetadata.h']
         groups = [(p, source / p) for p in paths]
         if component == 'runtime':
