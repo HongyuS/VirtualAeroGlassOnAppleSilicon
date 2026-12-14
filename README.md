@@ -5,17 +5,18 @@ Run **Windows 7 SP1** (**x64** and **x86**, plus experimental **Windows Vista**)
   <a href="https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases/latest/download/VirtualAeroGlass.zip"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Aero Glass"></a>
 </p>
 
-Virtual Aero Glass pairs [Hybrid Hypervisor](Source/HybridHypervisor) (64-bit long mode and native 32-bit legacy protected mode dynamic binary translation on Hypervisor.framework with AVX/AVX2/FMA3/BMI, resident 32-bit x87, and Hyper-V enlightenments) with a custom `viogpu3d` WDDM 1.1 kernel/user-mode driver stack (`neptune_umd`) backed by `virglrenderer`, DXMT, and Metal. Windows 7 achieves native **Aero Glass** desktop compositing, ProMotion high-refresh-rate output (`Auto / 60 / 75 / 90 / 120 / 144 Hz`), and a **7.9** graphics score in Windows Experience Index (`winsat formal`).
+Virtual Aero Glass pairs [Hybrid Hypervisor](Source/HybridHypervisor) (64-bit long mode and native 32-bit legacy protected mode dynamic binary translation on Hypervisor.framework with AVX/AVX2/FMA3/BMI, Tier-1 `YMM8..15` register caching, resident 32-bit x87, `IA32_ARCH_CAPABILITIES` KVA Shadow immunity, and Hyper-V enlightenments) with a custom `viogpu3d` WDDM 1.1 kernel/user-mode driver stack (`neptune_umd`) backed by `virglrenderer`, DXMT, and Metal. Windows 7 achieves native **Aero Glass** desktop compositing, ProMotion high-refresh-rate output (`Auto / 60 / 75 / 90 / 120 / 144 Hz`), and a **7.9** graphics score in Windows Experience Index (`winsat formal`).
 
 Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBuddy, Parallels Desktop, Microsoft, or Apple. Contributions are welcome!
 
 ## Recommended Project: AotianNeo/VirtualIntelMacOnAppleSilicon
 
 > [!TIP]
-> **Looking for the best CPU performance or a cleaner Windows GPU setup without Test Mode?**
-> We strongly recommend checking out [**AotianNeo/VirtualIntelMacOnAppleSilicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon):
-> - **Outstanding CPU performance**: It delivers industry-leading x86 and x86_64 dynamic binary translation throughput on Apple silicon — many of our recent 32-bit legacy protected mode, x87, and translator optimizations are built directly on `AotianNeo`'s innovations.
-> - **Off-the-shelf GPU driver route with no Test Mode required**: Unlike Virtual Aero Glass's custom test-signed `viogpu3d` WDDM 1.1 driver (which requires `bcdedit /set testsigning on`), `AotianNeo`'s GPU route works directly with ready-to-use signed drivers without enabling Windows Test Signing Mode, avoiding Test Mode watermarks and compatibility quirks.
+> **Looking for broader Windows version support or an off-the-shelf signed GPU driver without Windows Test Mode?**
+> We warmly recommend checking out [**AotianNeo/VirtualIntelMacOnAppleSilicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon):
+> - **Off-the-shelf signed GPU driver route (no Test Mode required)**: Unlike Virtual Aero Glass's custom test-signed `viogpu3d` WDDM 1.1 driver (which requires `bcdedit /set testsigning on`), `AotianNeo`'s GPU route works directly with ready-to-use signed drivers without enabling Windows Test Signing Mode, avoiding Test Mode watermarks and compatibility quirks.
+> - **Broader Windows guest support (Windows XP through Windows 11)**: Supports a full range of Windows guests from Windows XP to Windows 11, whereas Virtual Aero Glass focuses specifically on Windows 7 SP1 (plus experimental Windows Vista) WDDM 1.1 Aero Glass.
+> - **Pioneering HVDBT breakthroughs**: `AotianNeo` pioneered major Hybrid Hypervisor advances — including parallel translation, a disk AOT code cache, a Tier-2 hot-loop recompiler, and Legacy32/translator innovations — that directly inspired many of the CPU, MMU, and device improvements in this repository.
 
 ## Quick Start (Windows 7 x64 / x86 Aero Glass)
 
@@ -30,7 +31,7 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 
 - [**Building from Source**](docs/BUILDING.md) — Pinned upstream repos (`ANGLE`, `libepoxy`, `DXMT`, `virglrenderer`, `viogpu-wddm`, `mesa`), canonical patches, and end-to-end Windows + macOS build instructions.
 - [**Windows 7 Aero Glass Architecture**](docs/ARCHITECTURE-WIN7-AERO.md) — WDDM 1.1 (`1105`) / `DxgkDdiRenderKm` invariants, primary allocation contract, host SHM Metal scanout, and ProMotion VSync pipeline.
-- [**Benchmarks & Optimizations**](docs/BENCHMARKS.md) — Verified WEI 7.9, 3DMark 06/Vantage/11, PCMark 7/Vantage results and HybridHypervisor / DXMT / D3D9-on-D3D11 highlights.
+- [**Benchmarks & Optimizations**](docs/BENCHMARKS.md) — Verified dual-arch x64 & x86 benchmarks (WEI 7.9, 3DMark 06/Vantage/11, PCMark 7/Vantage, Cinebench R15, Unigine Heaven/Valley, CPU-Z, 7-Zip, CoreMark, Whetstone, STREAM, SQLite, x264, Stockfish, y-cruncher, Super PI, DiskSpd, CrystalDiskMark) and Hybrid Hypervisor / DXMT / D3D9-on-D3D11 highlights.
 - [**CI Builds, Test-Signing & Apple Notarization**](docs/CI-SIGNING.md) — Automated GitHub Actions workflow, persistent Windows test-signing `.pfx` setup, and macOS Developer ID + Notarization secrets guide.
 
 ## Frequently Asked Questions
@@ -46,7 +47,7 @@ Virtual Aero Glass requires macOS 27 Golden Gate on Apple silicon.
 
 ### What kind of performance does Virtual Aero Glass offer?
 
-On Apple silicon hosts, Virtual Aero Glass uses Hybrid Hypervisor for CPU workloads — including `Accurate / Balanced / Fast` x87 modes, native 32-bit resident x87 register pipelining, AVX/AVX2/FMA3, and Hyper-V enlightenments — paired with Metal-backed DXMT/ANGLE for Windows D3D9–D3D11 workloads. See the Windows 7 3DMark, PCMark, and WEI 7.9 benchmarks below and in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+On Apple silicon hosts, Virtual Aero Glass uses Hybrid Hypervisor for CPU workloads — including `Accurate` (108/108 SDM-exact) / `Balanced` / `Fast` x87 modes, native 32-bit resident x87 register pipelining, AVX/AVX2/FMA3 with Tier-1 `YMM8..15` register caching and 256-bit `VPMOVMSKB` `SHRN` fusion, `IA32_ARCH_CAPABILITIES` KVA Shadow immunity, and Hyper-V enlightenments — paired with Metal-backed DXMT/ANGLE for Windows D3D9–D3D11 workloads. See the Windows 7 3DMark, PCMark, Cinebench R15, Unigine, CPU-Z, CrystalDiskMark, and WEI 7.9 benchmarks below and in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### What if I encounter crashes, bugs, or other issues?
 
@@ -57,37 +58,46 @@ If the issue remains, [open a GitHub issue](https://github.com/HongyuS/VirtualAe
 ## Screenshots
 
 <p align="center">
-  <a href="Source/screenshots/3DMark06_Score.png"><img src="Source/screenshots/3DMark06_Score.png" alt="3DMark 06 score: 26041" width="32%"></a>
-  <a href="Source/screenshots/3DMarkVantage_Score.png"><img src="Source/screenshots/3DMarkVantage_Score.png" alt="3DMark Vantage Performance score: P49433" width="32%"></a>
-  <a href="Source/screenshots/3DMark11_Score.png"><img src="Source/screenshots/3DMark11_Score.png" alt="3DMark 11 Performance score: P14010" width="32%"></a>
+  <a href="Source/screenshots/3DMark06_Score.png"><img src="Source/screenshots/3DMark06_Score.png" alt="3DMark 06 score: 40118 (SM2.0 14003, HDR/SM3.0 17903, CPU 16601)" width="32%"></a>
+  <a href="Source/screenshots/3DMarkVantage_Score.png"><img src="Source/screenshots/3DMarkVantage_Score.png" alt="3DMark Vantage Performance score: P49433 (GPU 70548, CPU 26046)" width="32%"></a>
+  <a href="Source/screenshots/3DMark11_Score.png"><img src="Source/screenshots/3DMark11_Score.png" alt="3DMark 11 Performance score: P14010 (Graphics 14221, Physics 13955, Combined 12679)" width="32%"></a>
 </p>
 <p align="center">
-  <a href="Source/screenshots/PCMark7_Score.png"><img src="Source/screenshots/PCMark7_Score.png" alt="PCMark 7 score: 6075" width="32%"></a>
-  <a href="Source/screenshots/PCMarkVantage_x86_Score.png"><img src="Source/screenshots/PCMarkVantage_x86_Score.png" alt="PCMark Vantage x86 score: 13353" width="32%"></a>
-  <a href="Source/screenshots/PCMarkVantage_x64_Score.png"><img src="Source/screenshots/PCMarkVantage_x64_Score.png" alt="PCMark Vantage x64 score: 16409" width="32%"></a>
+  <a href="Source/screenshots/PCMark7_Score.png"><img src="Source/screenshots/PCMark7_Score.png" alt="PCMark 7 score: 6962" width="32%"></a>
+  <a href="Source/screenshots/PCMarkVantage_x64_Score.png"><img src="Source/screenshots/PCMarkVantage_x64_Score.png" alt="PCMark Vantage x64 score: 15895" width="32%"></a>
+  <a href="Source/screenshots/PCMarkVantage_x86_Score.png"><img src="Source/screenshots/PCMarkVantage_x86_Score.png" alt="PCMark Vantage x86 score: 13335" width="32%"></a>
 </p>
 <p align="center">
-  <a href="Source/screenshots/WEI_ControlPanel.png"><img src="Source/screenshots/WEI_ControlPanel.png" alt="Windows Experience Index base score: 7.9" width="32%"></a>
+  <a href="Source/screenshots/WEI_ControlPanel.png"><img src="Source/screenshots/WEI_ControlPanel.png" alt="Windows Experience Index base score: 7.9 (all subscores 7.9)" width="32%"></a>
+  <a href="Source/screenshots/CinebenchR15_Score.png"><img src="Source/screenshots/CinebenchR15_Score.png" alt="Cinebench R15 64-bit CPU score: 3158 cb (12C/12T)" width="32%"></a>
+  <a href="Source/screenshots/CPUZ_x64_Score.png"><img src="Source/screenshots/CPUZ_x64_Score.png" alt="CPU-Z 3.02.1 x64 benchmark: 745.2 single-thread / 8687.4 multi-thread (11.66x)" width="32%"></a>
+</p>
+<p align="center">
+  <a href="Source/screenshots/UnigineHeaven_D3D11.png"><img src="Source/screenshots/UnigineHeaven_D3D11.png" alt="Unigine Heaven 4.0 Direct3D 11 on Windows 7 Aero Glass (77.31 FPS avg)" width="32%"></a>
+  <a href="Source/screenshots/UnigineValley_D3D11.png"><img src="Source/screenshots/UnigineValley_D3D11.png" alt="Unigine Valley 1.0 Direct3D 11 on Windows 7 Aero Glass (61.11 FPS avg)" width="32%"></a>
+  <a href="Source/screenshots/CrystalDiskMark_x64.png"><img src="Source/screenshots/CrystalDiskMark_x64.png" alt="CrystalDiskMark 6.0.2 x64: 2409.7 MB/s read, 2498.5 MB/s write sequential" width="32%"></a>
 </p>
 
 ## Technical Overview
 
-- **CPU Emulation (`Hybrid Hypervisor`)**: As a high-performance full-system x86 and x86_64 dynamic binary translation engine on `arm64` hosts (permissively licensed under MIT), [Hybrid Hypervisor](Source/HybridHypervisor) [translates x86/x86_64 instructions into AArch64 blocks](Source/HybridHypervisor/Sources/CEngine/translate.c) and executes them inside a [Hypervisor.framework virtual machine](Source/HybridHypervisor/Sources/Engine/Engine.swift) using hardware-backed shadow paging, 5-level fine-grained shadow PT locking, and x86-compatible memory ordering. An [in-VM EL1 monitor](Source/HybridHypervisor/Monitor/monitor.c) accelerates page-table updates, exceptions, Hyper-V enlightenments, and both 64-bit long mode and native 32-bit legacy protected mode (Non-PAE & PAE). [QEMU's handoff layer](Source/vendor/qemu/target/i386/tcg/system/hvdbt.c) synchronizes CPU state whenever execution falls back to TCG, while QEMU emulates PC devices and timers through the engine's [C interface](Source/HybridHypervisor/Sources/Engine/EngineAPI.swift).
+- **CPU Emulation (`Hybrid Hypervisor`)**: As a high-performance full-system x86 and x86_64 dynamic binary translation engine on `arm64` hosts (permissively licensed under MIT), [Hybrid Hypervisor](Source/HybridHypervisor) [translates x86/x86_64 instructions into AArch64 blocks](Source/HybridHypervisor/Sources/CEngine/translate.c) — backed by a vendored minimal **Zydis v4.1.1** decoder for SDM-exact fallback decoding, fault-exact deferred flag deoptimization, refactored Tier-1 `YMM8..15` register caching with 256-bit `VPMOVMSKB` `SHRN` fusion, and 108/108 SDM-exact `accurate` x87 plus inline `FILD m64`/`FISTTP` — and executes them inside a [Hypervisor.framework virtual machine](Source/HybridHypervisor/Sources/Engine/Engine.swift) using hardware-backed shadow paging, 5-level fine-grained shadow PT locking, linearizable `note_ring` SMC tracking, and x86-compatible memory ordering. An [in-VM EL1 monitor](Source/HybridHypervisor/Monitor/monitor.c) accelerates page-table updates, exceptions, `IA32_ARCH_CAPABILITIES` / `SPEC_CTRL` / `PRED_CMD` KVA Shadow immunity, Hyper-V enlightenments, and both 64-bit long mode and native 32-bit legacy protected mode (Non-PAE & PAE). [QEMU's handoff layer](Source/vendor/qemu/target/i386/tcg/system/hvdbt.c) synchronizes CPU state whenever execution falls back to TCG, while QEMU emulates PC devices and timers through the engine's [C interface](Source/HybridHypervisor/Sources/Engine/EngineAPI.swift).
 - **Windows WDDM 1.1 & D3D9–D3D11 Graphics Stack**: A custom Windows 7 WDDM 1.1 (`1105`) driver stack (`viogpu3d.sys` KMD + `neptune_umd.dll` / `neptune_umd_x86.dll` UMD, including `D3D9Ex`-on-`D3D11` via `tritonDDI9`) forwards Direct3D command streams over VirtIO-GPU to [`virglrenderer`](docs/ARCHITECTURE-WIN7-AERO.md) → `DXMT` → host `Metal`, with shared-memory Metal scanout and ProMotion VSync pacing.
-- **Devices, Storage & Guest Integration**: Includes QCOW2 online `TRIM`/`UNMAP` and L2/refcount caching, QEMU optimizations to reduce [audio skips and crackling](Source/vendor/qemu/hw/audio/hda-codec.c), [USB passthrough](Source/USBHelper/main.m), [slirp/bridged networking](Source/NetworkHelper/main.m), WebClient shared folder integration, and `vag-agent`.
+- **Devices, Input, Storage & Guest Integration**: Includes **macOS Host Battery & AC Passthrough (`acpi-battery`)**, **3D Relative Mouse Mode (`Cmd+Shift+M`)**, **Unified ICH9 USB2/UHCI Companion Passthrough (`useUSB2Only`)** for stock Vista/Win7 inbox USB drivers, CoreAudio 5 s bounded open timeout and async reopen protection alongside [HDA crackling fixes](Source/vendor/qemu/hw/audio/hda-codec.c), QCOW2 online `TRIM`/`UNMAP` and L2/refcount caching, [USB passthrough](Source/USBHelper/main.m), [slirp/bridged networking](Source/NetworkHelper/main.m), WebClient shared folder integration, and `vag-agent`.
 
 ## Highlights
 
-- **Native 32-Bit Windows 7 (x86) & WoW64 Acceleration**: Added native 32-bit Legacy Protected Mode (Non-PAE & PAE) and DR virtualization, a dual-arch 32-bit/64-bit WDDM 1.1 Guest Tools ISO, and 3-phase 32-bit CPU optimizations (EL0 x87 fast paths, PAE 64 KB `PTE_CONT` hugepage coalescing, resident 32-bit x87 register pipeline with static TOP folding, forward-DAG expansion, per-vCPU L1 indirect/ret lookup, cross-page `_ftol2_sse` inline folding, stack-slot forwarding, and NEON `pmovmskb`) — lifting CPU-Z `17.01.32` (12T) by ~2.6x–2.75x on both native Windows 7 x86 (`30.0 / 344.5` → `80.5 / 946.5`) and WoW64 (`31.2 / 362.3` → `82.3 / 947.2`) with zero x64 regression (`720.0 / 8046.6` → `732.6 / 8361.8`).
-- **Scalable MMU & HybridHypervisor 2.3 Engine**: 5-level fine-grained shadow page-table locks, expanded 750 MB code cache, up to 64 vCPUs and 512 GiB guest RAM limits, AVX / AVX2 / FMA3 / F16C / BMI1 / BMI2 / XSAVE / FSGSBASE / RDRAND ISA support (`Haswell-noTSX` for Windows 7; opt-out via `VIM_WIN_NO_AVX=1`), in-engine vAPIC + Hyper-V enlightenments, HPET seqlock, 64-bit PCI `high_direct`, and Stage-1 2M + 64K `PTE_CONT`.
-- **QCOW2 Online TRIM/UNMAP & App Experience**: Enabled `l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap` and `rotation_rate=1` for automatic host space reclamation, along with Performance HUD (`⌘⌥P` / toolbar speedometer), Offline Snapshots manager (`Actions → Snapshots…`), Full Screen Menu Bar toggle, Multiple Libraries support, and lifted UI CPU/RAM caps.
+- **Cross-Arch HVDBT, AVX2/FMA3 & SDM-Exact x87 Engine**: Vendored minimal **Zydis v4.1.1** decoder (`288/288` ISA completeness audit), fault-exact deferred flag deoptimization, refactored Tier-1 `YMM8..15` register cache (smart write-through, Belady/bypass eviction, loop-resident pinning, and 13 expanded cache-preserving VEX fast paths) with 256-bit `VPMOVMSKB` `SHRN` fusion, **108/108 SDM-exact `accurate` x87** inline paths plus inline `FILD m64` and `FISTTP` across x64 turbo and 32-bit resident pipelines (`7.88×` faster on Win7 x86), `IA32_ARCH_CAPABILITIES` KVA Shadow immunity (`KvaShadowEnabled=0`), and linearizable `note_ring` overflow with bounded CAS and `SEQ_CST` bitmaps.
+- **Native 32-Bit Windows 7 (x86) & WoW64 Acceleration**: Native 32-bit Legacy Protected Mode (Non-PAE & PAE) and DR virtualization, a dual-arch 32-bit/64-bit WDDM 1.1 Guest Tools ISO, and 3-phase 32-bit CPU optimizations (EL0 x87 fast paths, PAE 64 KB `PTE_CONT` hugepage coalescing, resident 32-bit x87 register pipeline with static TOP folding, forward-DAG expansion, 64K indirect-branch hash table, cross-page `_ftol2_sse` inline folding, stack-slot forwarding, and NEON `pmovmskb`) — lifting CPU-Z `17.01.32` by ~2.6×–2.75× on native Win7 x86 (`80.2 / 892.7`, up to `80.5 / 946.5`) and WoW64 (`81.4 / 896.1`, up to `82.3 / 947.2`), while Win7 x64 reaches **`745.2–750.7` ST / `8,687.4` MT** (`11.66×` scaling) in CPU-Z and **`3,158 cb`** in Cinebench R15.
+- **Windows 7 Gaming, Power & USB Passthrough**: **macOS Host Battery & AC Passthrough (`acpi-battery`, `PNP0C0A`/`ACPI0003`)** via event-driven IOKit power notifications, **3D Relative Mouse Mode (`Cmd+Shift+M`)** with deterministic HID pointer selection for 3D games, **Unified ICH9 USB2/UHCI Companion Passthrough (`useUSB2Only`)** routing Low/Full/High-speed USB devices natively to stock Vista/Win7 inbox drivers, and CoreAudio 5 s timeout + async reopen protection against wedged `coreaudiod`.
+- **Scalable MMU, Online TRIM/UNMAP & App Experience**: 5-level fine-grained shadow page-table locks, expanded 750 MB code cache, up to 64 vCPUs and 512 GiB guest RAM limits, AVX / AVX2 / FMA3 / F16C / BMI1 / BMI2 / XSAVE / FSGSBASE / RDRAND ISA support (`Haswell-noTSX` for Windows 7; opt-out via `VIM_WIN_NO_AVX=1`), in-engine vAPIC + Hyper-V enlightenments, QCOW2 `l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap` + `rotation_rate=1` (~2.70 GB/s sequential and 25.5k 4K IOPS in DiskSpd), Performance HUD (`⌘⌥P`), Offline Snapshots manager (`Actions → Snapshots…`), Full Screen Menu Bar toggle, Multiple Libraries support, and lifted UI CPU/RAM caps.
 
 ## Credits
 
-Virtual Aero Glass builds on upstream [VirtualIntelMacOnAppleSilicon](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon) (2.3 release by [nfzerox](https://github.com/nfzerox)), [AotianNeo/VirtualIntelMacOnAppleSilicon](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon) (for exceptional CPU performance, Legacy32/translator breakthroughs, and PR #66/#67/#71/#72 contributions), [Hybrid Hypervisor](Source/HybridHypervisor) by Sam Henri Gold, and these open source projects:
+Virtual Aero Glass builds on upstream [VirtualIntelMacOnAppleSilicon](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon) (2.3 release by [nfzerox](https://github.com/nfzerox)), [AotianNeo/VirtualIntelMacOnAppleSilicon](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon) (for pioneering HVDBT, Legacy32/translator, and device breakthroughs as well as PR #66/#67/#71/#72 contributions), [Hybrid Hypervisor](Source/HybridHypervisor) by Sam Henri Gold, and these open source projects:
 
 - [QEMU](https://www.qemu.org) provides x86 / x86_64 emulation and virtual hardware devices alongside Hybrid Hypervisor.
 - [Hybrid Hypervisor](Source/HybridHypervisor), invented by Sam Henri Gold, powers the dynamic binary translation engine on Apple silicon.
+- [Zydis](https://github.com/zyantific/zydis) (`v4.1.1`, minimal decoder mode) provides Intel-SDM-exact fallback x86/x86_64 instruction decoding in Hybrid Hypervisor.
 - [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) ([utmapp fork](https://github.com/utmapp/virglrenderer)) bridges VirtIO-GPU 3D commands from Windows to host rendering backends.
 - [DXMT](https://github.com/3Shain/dxmt) ([utmapp fork](https://github.com/utmapp/dxmt)) translates Direct3D 10/11 (and `D3D9Ex`-on-`D3D11`) workloads onto Apple Metal.
 - [ANGLE](https://chromium.googlesource.com/angle/angle) and [libepoxy](https://github.com/anholt/libepoxy) ([utmapp forks](https://github.com/utmapp)) provide host OpenGL ES / EGL interop for `virglrenderer`.
