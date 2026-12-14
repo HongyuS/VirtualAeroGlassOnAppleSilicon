@@ -209,6 +209,8 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
         NSFileManager *fm=NSFileManager.defaultManager;
         for(NSString *child in @[@"",@"Machines",@"Downloads",@"Installers"])
             if(![fm createDirectoryAtURL:[override URLByAppendingPathComponent:child] withIntermediateDirectories:YES attributes:nil error:error])return NO;
+        NSURL *marker=[override URLByAppendingPathComponent:LayoutMarker];
+        if(![fm fileExistsAtPath:marker.path]&&!WriteLocationPlist(@{@"FormatVersion":@2},marker,error))return NO;
         return YES;
     }
     // Create the standard library even when the user currently uses an external
@@ -242,6 +244,14 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
         [defaults removeObjectForKey:old];
     }
     [defaults setObject:root.path forKey:@"VIMLibraryPath"];
+    if(!VIMMultipleLibrariesEnabled())return YES;
+    [self saveAllURLs:self.allURLs];
+    // Prepare any additional mounted libraries without failing if an external
+    // drive is currently disconnected.
+    for(NSURL *extra in self.allURLs) {
+        if([extra.path isEqual:root.path])continue;
+        if([fm fileExistsAtPath:extra.path])PrepareRoot(extra,extra,NULL);
+    }
     return YES;
 }
 + (BOOL)validateAndPrepareLibraryURL:(NSURL *)URL resolvedURL:(NSURL **)resolved error:(NSError **)error {
