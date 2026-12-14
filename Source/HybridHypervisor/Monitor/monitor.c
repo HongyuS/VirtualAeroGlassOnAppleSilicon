@@ -198,7 +198,7 @@ typedef struct {
     bool last_tr_single;
     bool hw_bp_ok, hw_bp_active;
     CpuidCacheEntry cpuid_cache[16];
-    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
+    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0, cpuid_lma;
     u8 fx_area[832] __attribute__((aligned(16))); // fxsave/xsave save formats, one at a time
     // Directory entries this vCPU cleared in its own address space from a 32-bit kernel, kept for it as a TLB keeps them
     // until its next CR0, CR3 or CR4 write or INVLPG: see pt_retain_begin. pt_old is the slot's value before the store being applied.
@@ -6164,6 +6164,11 @@ static void handle_data_abort(bool lower) {
         } else if (reg == 0xb0 && !a.load) { // hybrid LAPIC EOI fast path (legacy non-vapic mode)
             hybrid_apic_eoi_fast(0);
             c->stat_mmio_vm++;
+        } else if (c->hybrid && a.load && reg >= 0x100 && reg <= 0x170 && !(reg & 15) &&
+                   !__atomic_load_n(&c->hybrid_apic_vapic, __ATOMIC_ACQUIRE)) {
+            // Hybrid LAPIC ISR MMIO fast read: c->apic_isr is authoritative across QEMU ack and deferred fast EOI.
+            r = c->apic_isr[(reg - 0x100) >> 4];
+            c->stat_mmio_vm++;
         } else if (reg == 0x300 || reg == 0x310) { // the kernel reads both and writes both for each IPI, and only the last write needs QEMU
             if (a.load)
                 r = reg == 0x300 ? c->apic_icr_lo : c->apic_icr_hi;
@@ -10601,10 +10606,12 @@ static void mon_sync_body(void) {
                 // here at every call but this one. So a leaf asked again with no call between has the answer the host would give. Leaves
                 // 4xxxxxxx are calls with effects, VIMV among them: never kept, and they drop the rest.
                 u32 leaf = (u32)c->x[0], subleaf = (u32)c->x[1];
-                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0) {
+                u64 lma = (c->efer >> 10) & 1ULL;
+                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0 || lma != me->cpuid_lma) {
                     me->cpuid_stamp++;
                     me->cpuid_cr4 = c->cr4;
                     me->cpuid_xcr0 = c->xcr0;
+                    me->cpuid_lma = lma;
                 }
                 u8 osx = (u8)((c->cr4 >> 18) & 1);
                 u32 slot = (leaf ^ (leaf >> 4) ^ (subleaf * 31u)) & 15u;
