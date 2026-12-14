@@ -1090,18 +1090,35 @@ static bool emit_x87_fcmov(const Insn *in) {
     return true;
 }
 
-// Fast EL0 path for FLD m80 (DB /5): LOAD80 has already put low 64b in S0 and 16b exp in S1.
+// Store 80-bit value (mm_reg, exp_reg) to [AD]. Probe [AD] before writing hi only when
+// crossing a 4KB page boundary; preserves NZCV on both fast and cross-page paths.
+static void emit_x87_store80_at_ad(int mm_reg, int exp_reg, int tmp_reg) {
+    Addr a = {.base = AD}, hi = {.base = AD, .imm = 8};
+    u32 enc;
+    logimm(0xfff, 0, &enc);
+    E(0x12000000u | enc | (u32)AD << 5 | (u32)tmp_reg);
+    add_imm(0, 0, 0, tmp_reg, tmp_reg, 9);
+    u32 *same_page = tr_cc;
+    tbz(0, tmp_reg, 12, 0);
+    ldst(1, 8, tmp_reg, a);
+    ldst(0, 8, tmp_reg, a);
+    x87_land(same_page);
+    ldst(0, 2, exp_reg, hi);
+    ldst(0, 8, mm_reg, a);
+}
+
+// Fast EL0 path for FLD m80 (DB /5). AD holds guest address; LOAD80 is deferred until
+// guard & stack-tag checks pass on the fast path, or before call_monitor on slow path.
 static void emit_x87_load_m80(const Insn *in) {
     u32 *slow[8];
     int nslow = 0;
-    E(0x9E670000u | (u32)S0 << 5 | (u32)V_S2); // fmov d26, x0
-    E(0x1E270000u | (u32)S1 << 5 | (u32)V_S1); // fmov s25, w1
+    Addr a = {.base = AD}, hi = {.base = AD, .imm = 8};
     emit_x87_guard(slow, &nslow, 0, false);
     add_imm(0, 1, 0, S2, S3, 1);
     ubfx(0, S2, S2, 0, 3);
     emit_x87_check_tag(S2, true, slow, &nslow); // S1 = tag bit << 8
-    E(0x9E660000u | (u32)V_S2 << 5 | (u32)S0); // fmov x0, d26
-    E(0x1E260000u | (u32)V_S1 << 5 | (u32)S4); // fmov w4, s25
+    ldst(1, 8, S0, a);
+    ldst(1, 2, S4, hi);
     add_reg(1, 0, 0, S5, CTX, S2, 3);
     ldst(0, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
     add_reg(1, 0, 0, S5, CTX, S2, 1);
@@ -1122,8 +1139,8 @@ static void emit_x87_load_m80(const Insn *in) {
 
     u32 *done = tr_cc; b_rel(0);
     for (int i = 0; i < nslow; i++) *slow[i] |= (u32)(tr_cc - slow[i]) << 5;
-    E(0x9E660000u | (u32)V_S2 << 5 | (u32)S0);
-    E(0x1E260000u | (u32)V_S1 << 5 | (u32)S1);
+    ldst(1, 8, S0, a);
+    ldst(1, 2, S1, hi);
     call_monitor(in);
     *done |= (u32)(tr_cc - done);
 }
@@ -1150,11 +1167,7 @@ static void emit_x87_store_m80(const Insn *in) {
     ldst(1, 2, S1, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
     *ready |= (u32)(tr_cc - ready);
 
-    Addr a = {.base = AD}, hi = {.base = AD, .imm = 8};
-    ldst(1, 8, S4, a);
-    ldst(0, 8, S4, a);
-    ldst(0, 2, S1, hi);
-    ldst(0, 8, S0, a);
+    emit_x87_store80_at_ad(S0, S1, S4);
 
     movimm(S1, 1);
     var_shift(0, 0, S1, S1, S2);
@@ -1174,12 +1187,89 @@ static void emit_x87_store_m80(const Insn *in) {
     u32 *done = tr_cc; b_rel(0);
     for (int i = 0; i < nslow; i++) *slow[i] |= (u32)(tr_cc - slow[i]) << 5;
     call_monitor(in);
-    ldst(1, 8, S4, a);
-    ldst(0, 8, S4, a);
-    ldst(0, 2, S1, hi);
-    ldst(0, 8, S0, a);
+    emit_x87_store80_at_ad(S0, S1, S4);
     ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     *done |= (u32)(tr_cc - done);
+}
+
+// Fused bit-exact EL0 path for FLD m80 + FSTP m80 in both accurate and balanced modes.
+// Fast-paths normalized finite values and signed zero, committing fault-exact FLD state before
+// the FSTP store so a store #PF sees the pushed top/mm/fp_exp and maps to in_fstp->rip.
+bool tr_try_emit_x87_fld_fstp_m80(const Insn *in_fld, const Insn *in_fstp,
+                                  X87PcMapFn pcm_cb, void *pcm_ctx) {
+    if (in_fld->op != OP_X87 || in_fld->rm_reg || in_fld->sub != 3 || ((in_fld->opc >> 3) & 7) != 5)
+        return false;
+    if (in_fstp->op != OP_X87 || in_fstp->rm_reg || in_fstp->sub != 3 || ((in_fstp->opc >> 3) & 7) != 7)
+        return false;
+
+    u32 *slow[10];
+    int nslow = 0;
+    E(0x4F00E400u | V_MEM); // #NM ahead of any operand #PF when CR0.TS=1
+    emit_x87_guard(slow, &nslow, 0, false);
+    add_imm(0, 1, 0, S2, S3, 1);
+    ubfx(0, S2, S2, 0, 3);
+    emit_x87_check_tag(S2, true, slow, &nslow);
+
+    int r = addr_reg(in_fld);
+    if (r != AD)
+        mov_reg(1, AD, r);
+    ldst(1, 8, S0, (Addr){.base = AD});
+    ldst(1, 2, S4, (Addr){.base = AD, .imm = 8});
+
+    ubfx(0, S5, S4, 0, 15);
+    u32 *not_zero = tr_cc; cbz(1, 0, S5, 0);
+    slow[nslow++] = tr_cc; cbz(1, 1, S0, 0); // denormal -> slow
+    u32 *val_ok = tr_cc; b_rel(0);
+    x87_land(not_zero);
+    slow[nslow++] = tr_cc; tbz(0, S0, 63, 0); // unnormal -> slow
+    add_imm(0, 0, 0, S5, S5, 1);
+    slow[nslow++] = tr_cc; tbz(1, S5, 15, 0); // Inf / NaN -> slow
+    *val_ok |= (u32)(tr_cc - val_ok);
+
+    // Push exact 80-bit value so a #PF on FSTP observes exact x87 stack state.
+    add_reg(1, 0, 0, S5, CTX, S2, 3);
+    ldst(0, 8, S0, (Addr){.base = S5, .imm = offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, S5, CTX, S2, 1);
+    ldst(0, 2, S4, (Addr){.base = S5, .imm = offsetof(EngineCtx, fp_exp)});
+    ldst(1, 2, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    logic_sh(0, 0, 1, S5, S5, S1, 1, 8);
+    bfi(0, S5, XZR, 15, 1);
+    ldst(0, 2, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
+    movimm(S5, (1u << 25) | 7);
+    logic_reg(0, 0, 1, S5, S3, S5);
+    logic_reg(0, 1, 0, S5, S5, S2);
+    logic_reg(0, 1, 0, S5, S5, S1);
+    ldst(0, 4, S5, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+
+    int mm_out = S0;
+    if (tr_x87_mode == X87_MODE_ACCURATE) {
+        mov_reg(1, S1, S0);
+        mm_out = S1;
+        emit_x87_meta(in_fld, true);
+    }
+
+    int w = addr_reg(in_fstp);
+    if (w != AD)
+        mov_reg(1, AD, w);
+    if (pcm_cb)
+        pcm_cb(pcm_ctx, in_fstp->rip);
+    emit_x87_store80_at_ad(mm_out, S4, S5);
+
+    bfi(0, S3, XZR, 25, 1);
+    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    if (tr_x87_mode == X87_MODE_ACCURATE)
+        emit_x87_meta(in_fstp, true);
+
+    u32 *done = tr_cc; b_rel(0);
+    for (int i = 0; i < nslow; i++) *slow[i] |= (u32)(tr_cc - slow[i]) << 5;
+    if (pcm_cb)
+        pcm_cb(pcm_ctx, in_fld->rip);
+    emit_x87(in_fld);
+    if (pcm_cb)
+        pcm_cb(pcm_ctx, in_fstp->rip);
+    emit_x87(in_fstp);
+    *done |= (u32)(tr_cc - done);
+    return true;
 }
 
 static void emit_x87_inc_dec_stp(const Insn *in, bool inc) {
@@ -1247,6 +1337,7 @@ static void emit_x87_fninit(const Insn *in) {
 }
 
 void emit_x87(const Insn *in) {
+    tr_ad_cache_forget();
     if (in->rm_reg) {
         if (in->sub == 8) { // fwait
             if (tr_x87_stubs_mask & 0x8000u) {
@@ -1368,8 +1459,10 @@ void emit_x87(const Insn *in) {
             ldst(1, 8, S0, a);
             break;
         case LOAD80:
-            ldst(1, 8, S0, a);
-            ldst(1, 2, S1, hi);
+            if (!(tr_x87_mode >= X87_MODE_BALANCED && in->sub == 3 && reg == 5)) {
+                ldst(1, 8, S0, a);
+                ldst(1, 2, S1, hi);
+            }
             break;
         case AREA_READ:
         case AREA_WRITE: {
@@ -1911,6 +2004,7 @@ static bool match_x87_cmp_jcc_tail(const Insn *in_mid, const Insn *in_jcc,
 // A5: Macro-fuse `fldcw [mem1]; fist/fistp [mem2]; fldcw [mem3]` when `mem1` sets RC=3 (truncate)
 // with all exceptions masked and `mem3` restores the unchanged `c->fcw` without overlapping `mem2`.
 int emit_x87_fldcw_fist_bracket(const Insn *list, int start_idx, int count) {
+    tr_ad_cache_forget();
     if (start_idx + 2 >= count || !tr_can_add_pending())
         return 0;
     const Insn *in1 = &list[start_idx];
@@ -2051,6 +2145,7 @@ static inline void turbo_free_slot(u8 reg_of[8], u32 *free_regs, int s) {
 }
 
 int emit_x87_turbo_region(const Insn *list, const u8 *live_after, int start_idx, int count) {
+    tr_ad_cache_forget();
     if (!tr_can_add_pending())
         return 0;
 
@@ -3156,6 +3251,7 @@ stop_scan:
 // (x87_fast[7:0]), the CR4 and EFER settings it leaves to QEMU, and an MXCSR image it must refuse. S0: the image.
 // Returns the branch over the monitor call, for the caller to land.
 u32 *emit_fx_inline(bool save, bool wide) {
+    tr_ad_cache_forget();
     if (tr_x87_resident)
         return NULL;
     enum { MRS_FPSR = 0xD53B4420u, MSR_FPSR = 0xD51B4420u, MSR_FPCR = 0xD51B4400u, STP = 0xA9000000u, LDP = 0xA9400000u, STR_Q = 0x3D800000u, LDR_Q = 0x3DC00000u };

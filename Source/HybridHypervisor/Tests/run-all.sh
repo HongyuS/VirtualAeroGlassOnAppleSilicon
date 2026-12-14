@@ -94,6 +94,8 @@ python3 "$here/test-rcl-popf.py" > /dev/null && echo "pass rcl and rcr at every 
 python3 "$here/test-vex-forms.py" > /dev/null && echo "pass every VEX form, registers of both halves and every aliasing" || { echo "FAIL VEX forms"; fail=1; }
 python3 "$here/test-ymm-survives.py" > /dev/null && ENGINE_RECIP_TABLES=1 python3 "$here/test-ymm-survives.py" > /dev/null && VAG_X87_MODE=balanced python3 "$here/test-ymm-survives.py" > /dev/null && VAG_X87_MODE=fast python3 "$here/test-ymm-survives.py" > /dev/null && echo "pass ymm upper halves through every other inline path" || { echo "FAIL ymm upper halves clobbered"; fail=1; }
 python3 "$here/audit-isa-completeness.py" --strict --skip-corpus > /dev/null && echo "pass ISA completeness audit (Haswell-noTSX/Penryn)" || { echo "FAIL ISA completeness audit"; fail=1; }
+python3 "$here/test-flag-deopt.py" > /dev/null && echo "pass decoded-input flag deoptimization" || { echo "FAIL decoded-input flag deoptimization"; fail=1; }
+python3 "$here/test-opt-crossarch.py" > /dev/null && echo "pass cross-arch translation optimizations vs Rosetta" || { echo "FAIL cross-arch translation optimizations"; fail=1; }
 check_same corpus-O0 t_corpus_O0
 check_same corpus-O1 t_corpus_O1
 check_same corpus-O2 t_corpus_O2

@@ -176,6 +176,7 @@ bool insn_is_terminator(const Insn *in);
 // ---- emit state ----
 extern u32 *tr_cc; // write cursor
 extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_has_i8mm, tr_has_cssc, tr_hybrid, tr_no_bulk_rep;
+extern bool tr_muldiv_hi_live;
 extern bool tr_single_step;
 extern u32 tr_x87_stubs_mask;
 extern u32 tr_x87_mode;
@@ -193,6 +194,21 @@ extern u32 tr_const_gpr_mask;
 extern u64 tr_const_gpr[16];
 extern u32 tr_zext8_mask;
 extern u32 tr_zext16_mask;
+extern u16 tr_zext32_cur;
+extern bool tr_edx_is_cdq, tr_rdx_is_cqo;
+
+// True when a 32-bit signed immediate IMUL cannot overflow int32 due to known 8/16-bit zero-extension of rm.
+static inline bool imul32_imm_no_ovf(const Insn *in) {
+    if (in->op != OP_IMUL || in->sz != 4 || !in->has_imm || !in->rm_reg || in->high_rm)
+        return false;
+    i64 simm = (i64)(i32)in->imm;
+    u64 amag = simm < 0 ? (u64)(-simm) : (u64)simm;
+    if (((tr_zext8_mask >> in->rm) & 1u) && amag <= 8421504ULL)
+        return true;
+    if (((tr_zext16_mask >> in->rm) & 1u) && amag <= 32768ULL)
+        return true;
+    return false;
+}
 static inline void E(u32 v) { *tr_cc++ = v; }
 
 // Global to the block being built.
@@ -211,6 +227,11 @@ static inline void add_reg_sh(int sf, int sub, int s, int rd, int rn, int rm, in
 }
 static inline void add_reg(int sf, int sub, int s, int rd, int rn, int rm, int lsl) {
     add_reg_sh(sf, sub, s, rd, rn, rm, 0, lsl);
+}
+// option: 0 uxtb, 1 uxth, 2 uxtw, 3 uxtx, 4 sxtb, 5 sxth, 6 sxtw, 7 sxtx; imm3 in 0..4
+static inline void add_ext(int sf, int sub, int s, int rd, int rn, int rm, int opt, int imm3) {
+    E((u32)sf << 31 | (u32)sub << 30 | (u32)s << 29 | 0x0B200000u | (u32)rm << 16 |
+      (u32)(opt & 7) << 13 | (u32)(imm3 & 7) << 10 | (u32)rn << 5 | (u32)rd);
 }
 static inline void adc(int sf, int sub, int s, int rd, int rn, int rm) {
     E((u32)sf << 31 | sub << 30 | s << 29 | 0x1A000000u | rm << 16 | rn << 5 | rd);
@@ -307,12 +328,15 @@ typedef struct {
     bool reg_form;
 } Addr;
 Addr addr_prepare(const Insn *in, int access);
+void tr_ad_cache_forget(void);
+void tr_ad_cache_set_enabled(bool enabled);
+void tr_ad_cache_kill_gpr(int reg);
 // Leaves the effective address in AD (or returns a reg holding it).
 int addr_reg(const Insn *in);
 // opc: 0 store, 1 load, 2 signed load to 64, 3 signed load to 32. sz 1,2,4,8.
 void ldst(int opc, int sz, int rt, Addr a);
 void vldst(int kind, bool load, int rt, Addr a);
-static inline int log2sz(int sz) { return sz == 8 ? 3 : sz == 4 ? 2 : sz == 2 ? 1 : 0; }
+static inline int log2sz(int sz) { return sz == 16 ? 4 : sz == 8 ? 3 : sz == 4 ? 2 : sz == 2 ? 1 : 0; }
 
 // Exact load/store of guest GPRs (handles ah..bh).
 int gpr_read(int reg, int sz, bool high, int scratch);
@@ -320,13 +344,54 @@ void gpr_write(int reg, int sz, bool high, int src);
 
 // Pushes the condition on `reg`: nonzero iff cc holds, via branches-free flags. PF conditions use lazy state.
 void emit_parity(int rd); // rd = 1 if PF set, from R_PF. Clobbers S4 and S5 unless rd is one of them.
+void tr_emit_parity_raw_bit0(int rd, int src_r); // bit 0 = 0 iff even parity (PF=1)
+void tr_emit_parity_from_reg(int rd, int src_r, bool invert);
 void emit_stop(u64 rip, const char *why);
 
 void emit_int(const Insn *in, int live); // every non-control x86 op
+void emit_alu_mem_rmw_cached(const Insn *in, int cached_r, int live);
+int tr_try_emit_same_addr_rmw_run(const Insn *list, int idx, int span_end, const u8 *arch_live_after, const u8 *live_after);
 bool tr_try_emit_mov_alu_fusion(const Insn *mov_in, const Insn *op_in, int op_live);
+bool tr_try_emit_shift_alu(const Insn *sh_in, int sh_live, const Insn *alu_in, int alu_live);
+bool tr_can_fuse_bt_adc0(const Insn *bt_in, const Insn *adc_in);
+void tr_emit_bt_bit_to_s3(const Insn *bt_in);
+void tr_emit_adc0_with_s3_flags(int sz, int rm, int live);
+bool tr_try_emit_bt_adc0(const Insn *bt_in, const Insn *adc_in);
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
+void tr_emit_fcmp_only(const Insn *in);
+bool tr_try_emit_mov_shufps_fusion(const Insn *mov_in, const Insn *shuf_in);
+bool tr_try_emit_mov_sse_alu_fusion(const Insn *mov_in, const Insn *alu_in);
+bool tr_try_emit_pshufd_punpckldq_fusion(const Insn *in0, const Insn *in1, const Insn *in2);
+void tr_emit_shrn_pmovmskb_head(int xmm_src);
+void tr_emit_shrn_pmovmskb_bitscan(int xmm_src, const Insn *bs_in);
+void tr_emit_pmovmskb_exact(int rd, int xmm_src);
+typedef struct {
+    u8 base, index, scale, seg, form, low, bits;
+} AlignEntry;
+
+typedef struct {
+    AlignEntry entries[8];
+    int count;
+} AlignSnapshot;
+
+void tr_emit_cmp_test_low8(const Insn *in, int rd);
+bool tr_alignment_known(const Insn *in, int bits);
 void tr_alignment_forget(void); // emit_sse.c: the 16-byte alignments a block has checked
+void tr_alignment_update(const Insn *in);
 bool tr_alignment_keeps(const Insn *in);
+bool tr_insn_checked_align(const Insn *in, int *out_bits);
+void tr_alignment_save(AlignSnapshot *out);
+void tr_alignment_restore(const AlignSnapshot *in);
+void tr_alignment_record_entry(const Insn *in, int bits);
+void tr_sse_state_forget(void);
+void tr_sse_set_neon_touched(bool touched);
+bool tr_sse_get_neon_touched(void);
+void tr_sse_mark_neon_used(void);
+void tr_sse_set_mmx_state(bool entered, u8 exp_mask);
+bool tr_insn_is_mmx_op(const Insn *in, int *out_write_mm);
+void tr_mmx_set_defer_store(bool defer);
+bool tr_sse_mmx_ready(int mm);
+void tr_emit_mm_store_d28(int mm);
 int emit_aes_chain(const Insn *list, int start_idx, int count, u32 **done_branch);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 #define CALL_SUB_FTOL2_SSE 1
@@ -335,6 +400,8 @@ void emit_x87_res(const Insn *in); // OP_X87 resident 32-bit mode
 void emit_x87_fstp_cvttsd2si(const Insn *fstp_in, int dst_gpr);
 typedef void (*X87PcMapFn)(void *ctx, u64 insn_rip);
 typedef void (*X87CallEmitFn)(void *ctx, const Insn *in, int idx);
+bool tr_try_emit_x87_fld_fstp_m80(const Insn *in_fld, const Insn *in_fstp,
+                                  X87PcMapFn pcm_cb, void *pcm_ctx);
 int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
                       const u8 *live_after, u32 *zext8, u32 *zext16,
                       X87PcMapFn pcm_cb, void *pcm_ctx,

@@ -22,7 +22,9 @@ bool tr_x87_turbo;
 bool tr_x87_resident;
 static bool tr_no_x87_res;
 static bool tr_no_l1_lookup;
+static bool tr_no_inline_hash;
 static bool tr_no_fwd_dag;
+static bool tr_no_flag_deopt;
 bool tr_fpcr_merges_scalar;
 bool tr_profile_shift_helpers;
 bool tr_inline_shr8;
@@ -35,6 +37,8 @@ u32 tr_const_gpr_mask;
 u64 tr_const_gpr[16];
 u32 tr_zext8_mask;
 u32 tr_zext16_mask;
+u16 tr_zext32_cur;
+bool tr_edx_is_cdq, tr_rdx_is_cqo;
 u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;
 
 static TrConfig cfg;
@@ -42,13 +46,17 @@ static u32 *cc_base;
 static u64 cc_limit[2];
 static BlockEntry *block_table;
 static PcMap *pc_map;
+static FlagDeopt *flag_deopt;
 // The code cache has two parts, each with its share of the block table and pc maps. Shared domains go in the first: the kernel and system libraries, which every
 // process needs and which live long. Blocks of one view go in the second, and most die with their process, unusable until a reset. Links join blocks of one key, so
 // none crosses between the parts, and the second can reset alone without taking the first with it.
 // Part 0 spans 500 MB (two 250 MB banks, each with its own midpoint stubs+islands at +124 MB and +374 MB); Part 1 spans 250 MB (stubs at +124 MB).
 #define PCMAP_ENTRIES (PCMAP_BYTES / sizeof(PcMap))
 #define PCMAP_ENTRIES_1 (PCMAP_BYTES_1 / sizeof(PcMap))
+#define FLAG_DEOPT_ENTRIES (FLAG_DEOPT_BYTES / sizeof(FlagDeopt))
+#define FLAG_DEOPT_ENTRIES_1 (FLAG_DEOPT_BYTES_1 / sizeof(FlagDeopt))
 static u32 pc_map_used[2] = {0, (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)};
+static u32 flag_deopt_used[2] = {0, (OFF_FLAG_DEOPT2 - OFF_FLAG_DEOPT) / sizeof(FlagDeopt)};
 static u32 *cc_cursor[2];
 static u32 *island_cursor[3]; // 0 = Part 0 bank A (OFF_STUBS), 1 = Part 0 bank B (OFF_STUBS_0B), 2 = Part 1 (OFF_STUBS2)
 static u32 shared_hash_used;
@@ -287,8 +295,16 @@ static int walk_cpl;
 static bool fetch_walk(u64 va, u64 *gpa);
 
 static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
-    if ((walk_paging_flags & TR_WALK_LEGACY32) || !cfg.share_user_pfn || cpl != 3 || !frame_first_cr3)
+    bool is_leg32_kern = (walk_paging_flags & TR_WALK_LEGACY32) && cpl == 0 && (u32)rip >= 0x80000000u;
+    if (!cfg.share_user_pfn || (cpl != 3 && !is_leg32_kern) || !frame_first_cr3)
         return 0;
+    if (cpl == 3) {
+        bool in_shared_dll_va = tr_compat
+            ? ((u32)rip >= 0x50000000u)
+            : ((rip >= 0x50000000ULL && rip < 0x100000000ULL) || rip >= 0x70000000000ULL);
+        if (!in_shared_dll_va)
+            return 0;
+    }
     walk_cr3 = cr3;
     walk_cpl = cpl;
     u64 gpa = 0;
@@ -297,7 +313,9 @@ static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
     u64 pfn = gpa >> 12;
     if (pfn >= frame_first_cr3_count || pfn > 0x00FFFFFFULL)
         return 0;
-    u32 tag = (u32)((cr3 >> 12) & 0x7FFFFFFFu);
+    u32 tag = (walk_paging_flags & TR_WALK_PAE)
+                  ? (u32)((cr3 >> 5) & 0x7FFFFFFFu)
+                  : (u32)((cr3 >> 12) & 0x7FFFFFFFu);
     if (!tag)
         tag = 1;
     u32 seen = frame_first_cr3[pfn];
@@ -309,12 +327,18 @@ static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
         return 0;
     if (!(seen & FRAME_SHARED_BIT))
         frame_first_cr3[pfn] = FRAME_SHARED_BIT;
-    return (int)(KEY_PFN_USER | (tr_compat ? KEY_PFN_COMPAT : 0u) | (u32)pfn);
+    return (int)(KEY_PFN_USER | (tr_compat ? KEY_PFN_COMPAT : 0u) | (is_leg32_kern ? KEY_PFN_KERN : 0u) | (u32)pfn);
 }
 
 static int block_key(int view, u64 cr3, int cpl, u64 rip, bool single) {
-    if (walk_paging_flags & TR_WALK_LEGACY32)
+    if (walk_paging_flags & TR_WALK_LEGACY32) {
+        if (!single) {
+            int pfn_shared = pfn_user_key(cr3, cpl, rip);
+            if (pfn_shared)
+                return pfn_shared;
+        }
         return view;
+    }
     if (cpl == 0 && (rip >> 47)) {
         u64 table = cr3 & 0x000FFFFFFFFFF000ULL;
         if (is_ram(table)) {
@@ -822,9 +846,80 @@ static void stub_lit(u64 target) {
     E((u32)(target >> 32));
 }
 
+#define MAX_L1_MISS 64
+typedef struct {
+    u32 *cbz0;
+    u32 *cbz_base;
+    u32 *cbnz_tag;
+    u32 *br_site;
+    bool is_call;
+    bool is_hash_inline;
+} L1MissSite;
+static L1MissSite l1_miss[MAX_L1_MISS];
+static int l1_miss_count;
+
+// Inline 64K view-hash fast probe matching _stub_lookup (keeps per-site br/blr for Apple indirect BTB
+// and enforces the M3/M4 address-dependent code_gen/code_synced ISB check).
+static L1MissSite *emit_inline_hash_probe(bool is_call) {
+    _Static_assert(HASH_ENTRIES == (1ULL << 16), "inline hash probe assumes 64K hash table");
+    tr_ad_cache_forget();
+    L1MissSite *m = &l1_miss[l1_miss_count++];
+    m->is_call = is_call;
+    m->is_hash_inline = true;
+    m->br_site = NULL;
+    bool need_sync = ctx_ptr->vcpu_count > 1;
+    if (need_sync)
+        ldst(1, 8, S4, (Addr){.base = CTX, .imm = CTX_CODE_SYNCED_OFFSET});
+    logic_sh(1, 2, 0, S1, S0, S0, 1, 16);                               // eor x17, x16, x16, lsr #16
+    add_ext(1, 0, 0, S3, R_HASH, S1, 1, 4);                             // add x23, x19, w17, uxth #4
+    E(0xA9400000u | (u32)S2 << 10 | (u32)S3 << 5 | (u32)AD);            // ldp x20, x22, [x23]
+    logic_reg(1, 2, 0, S3, AD, S0);                                     // eor x23, x20, x16
+    m->cbnz_tag = tr_cc;
+    cbz(1, 1, S3, 0);                                                   // cbnz x23, L_miss
+    m->cbz0 = tr_cc;
+    cbz(0, 1, S2, 0);                                                   // cbz x22, L_miss
+    if (need_sync) {
+        logic_reg(1, 2, 0, S3, S2, S2);                                 // address dependency on x22
+        add_reg(1, 0, 0, S3, CTX, S3, 0);
+        ldst(1, 8, S1, (Addr){.base = S3, .imm = CTX_CODE_GEN_OFFSET});
+        logic_reg(1, 2, 0, S3, S4, S1);
+        m->cbz_base = tr_cc;
+        cbz(1, 1, S3, 0);                                               // cbnz x23, L_miss
+    } else {
+        m->cbz_base = NULL;
+    }
+    return m;
+}
+
 static void emit_indirect_tail(void) {
     // x16 holds the x86 target. Lookup returns the translation in x22, and the branch stays here so that each site has
-    // its own predictor entry.
+    // its own predictor entry. Using shared STUB_OFF_LOOKUP_L1_FAST keeps I-cache compact at indirect calls/jumps.
+    if (0 && use_native_l1(tr_cpl) && !tr_single_step && l1_miss_count < MAX_L1_MISS) {
+        L1MissSite *m = &l1_miss[l1_miss_count++];
+        m->is_call = false;
+        m->is_hash_inline = false;
+        m->br_site = NULL;
+        m->cbz0 = tr_cc;
+        cbz(0, 1, S0, 0);
+        Addr al1 = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, l1_cache_va)};
+        ldst(1, 8, AD, al1);
+        m->cbz_base = tr_cc;
+        cbz(0, 1, AD, 0);
+        logic_sh(1, 2, 0, S1, S0, S0, 1, 4);   // eor x17, x16, x16, lsr #4
+        bitfield(1, 2, S1, S1, 60, 11);        // ubfiz x17, x17, #4, #12
+        add_reg(1, 0, 0, AD, AD, S1, 0);       // add x20, x20, x17
+        E(0xA9400000u | (u32)S3 << 10 | (u32)AD << 5 | S2); // ldp x22, x23, [x20]
+        logic_reg(1, 2, 0, S3, S3, S0);        // eor x23, x23, x16
+        m->cbnz_tag = tr_cc;
+        cbz(1, 1, S3, 0);                      // cbnz x23, L_miss
+        br(S2);
+        return;
+    }
+    if (!use_native_l1(tr_cpl) && !tr_single_step && !tr_no_inline_hash && l1_miss_count < MAX_L1_MISS) {
+        emit_inline_hash_probe(false);
+        br(S2);
+        return;
+    }
     u64 stub_va = use_native_l1(tr_cpl)
                       ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_LOOKUP_L1_FAST)
                       : STUB(tr_stub_lookup);
@@ -836,9 +931,29 @@ static const Insn *block_insns;
 static u32 *insn_arm[MAX_INSNS];
 static int insn_total;
 
-// If target is an instruction already emitted in this block, returns where.
+typedef struct {
+    u32 *site;
+    int form;
+} PeelFix;
+static bool tr_peel_pass0;
+static u64 tr_peel_loop_rip;
+static int tr_peel_phase_lo;
+static PeelFix peel_fix[16];
+static int peel_fix_count;
+
+static inline bool try_add_peel_fix(u32 *site, u64 target, int form) {
+    if (tr_peel_pass0 && target == tr_peel_loop_rip && peel_fix_count < 16) {
+        peel_fix[peel_fix_count++] = (PeelFix){site, form};
+        return true;
+    }
+    return false;
+}
+
+// If target is an instruction already emitted in this block phase, returns where.
 static u32 *internal_target(u64 target, int upto) {
-    for (int i = 0; i <= upto && i < insn_total; i++)
+    if (tr_peel_pass0 && target == tr_peel_loop_rip)
+        return NULL;
+    for (int i = tr_peel_phase_lo; i <= upto && i < insn_total; i++)
         if (block_insns[i].rip == target)
             return insn_arm[i];
     return NULL;
@@ -853,7 +968,118 @@ static int forward_target_idx(u64 target, int from_idx) {
 
 u32 *tr_internal_target(u64 target, int upto) { return internal_target(target, upto); }
 
+static void emit_branch_cond_target(u64 target, int idx, int acc) {
+    u32 *back = internal_target(target, idx);
+    int fwd = back ? -1 : forward_target_idx(target, idx);
+    if (try_add_peel_fix(tr_cc, target, 0)) {
+        b_cond(acc, 0);
+    } else if (back) {
+        b_cond(acc, (int)(back - tr_cc));
+    } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+        add_fwd(tr_cc, fwd, 0);
+        b_cond(acc, 0);
+    } else {
+        add_pending(tr_cc, target, SVC_JCC, 0);
+        b_cond(acc, 0);
+    }
+}
+
+static void emit_branch_cbz_target(u64 target, int idx, int nz, int sf, int rt) {
+    u32 *back = internal_target(target, idx);
+    int fwd = back ? -1 : forward_target_idx(target, idx);
+    if (try_add_peel_fix(tr_cc, target, 0)) {
+        cbz(nz, sf, rt, 0);
+    } else if (back) {
+        cbz(nz, sf, rt, (int)(back - tr_cc));
+    } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+        add_fwd(tr_cc, fwd, 0);
+        cbz(nz, sf, rt, 0);
+    } else {
+        add_pending(tr_cc, target, SVC_JCC, 0);
+        cbz(nz, sf, rt, 0);
+    }
+}
+
+static bool can_emit_branch_tbz_target(u64 target, int idx, const Insn *list) {
+    if (tr_peel_pass0 && target == tr_peel_loop_rip && peel_fix_count < 16)
+        return true;
+    u32 *back = internal_target(target, idx);
+    if (back)
+        return (back - tr_cc) >= -8190 && (back - tr_cc) < 8190;
+    int fwd = forward_target_idx(target, idx);
+    if (fwd >= 0 && (fwd - idx) <= 48 && fwd_count < MAX_FWD_FIX) {
+        for (int fk = idx + 1; fk < fwd; fk++) {
+            u8 fop = list[fk].op;
+            if (fop == OP_VEX || fop == OP_BMI || fop == OP_SSE || fop == OP_X87 || fop == OP_STRING)
+                return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool try_emit_branch_tbz_target(u64 target, int idx, int nz, int rt, int bit, const Insn *list) {
+    u32 *back = internal_target(target, idx);
+    int fwd = back ? -1 : forward_target_idx(target, idx);
+    if (try_add_peel_fix(tr_cc, target, 2)) {
+        tbz(nz, rt, bit, 0);
+        return true;
+    }
+    if (back && (back - tr_cc) >= -8192 && (back - tr_cc) < 8192) {
+        tbz(nz, rt, bit, (int)(back - tr_cc));
+        return true;
+    }
+    if (fwd >= 0 && (fwd - idx) <= 48 && fwd_count < MAX_FWD_FIX) {
+        for (int fk = idx + 1; fk < fwd; fk++) {
+            u8 fop = list[fk].op;
+            if (fop == OP_VEX || fop == OP_BMI || fop == OP_SSE || fop == OP_X87 || fop == OP_STRING)
+                return false;
+        }
+        add_fwd(tr_cc, fwd, 2);
+        tbz(nz, rt, bit, 0);
+        return true;
+    }
+    return false;
+}
+
+static inline int fcmp_x86_to_arm_cc(int cc) {
+    switch (cc) {
+        case 2: return 11;  // B/C -> LT (ordered < or unordered)
+        case 3: return 10;  // AE/NC -> GE (ordered >=)
+        case 6: return 13;  // BE -> LE (ordered <= or unordered)
+        case 7: return 12;  // A -> GT (ordered >)
+        case 10: return 6;  // P -> VS (unordered)
+        case 11: return 7;  // NP -> VC (ordered)
+        default: return -1;
+    }
+}
+
 static void emit_monitor_op(const Insn *in);
+
+static void emit_branch_cbz_target(u64 target, int idx, int nz, int sf, int rt);
+static bool can_emit_branch_tbz_target(u64 target, int idx, const Insn *list);
+static bool try_emit_branch_tbz_target(u64 target, int idx, int nz, int rt, int bit, const Insn *list);
+
+static void emit_parity_branch_from(int src_r, int cc, u64 target, int idx, const Insn *list) {
+    if (tr_has_cssc) {
+        ubfx(0, S4, src_r, 0, 8);
+        cnt(0, S4, S4);
+        int nz = (cc == 10) ? 0 : 1;
+        if (can_emit_branch_tbz_target(target, idx, list) &&
+            try_emit_branch_tbz_target(target, idx, nz, S4, 0, list))
+            return;
+        ubfx(0, S4, S4, 0, 1);
+        emit_branch_cbz_target(target, idx, nz, 0, S4);
+        return;
+    }
+    tr_emit_parity_raw_bit0(S4, src_r);
+    int nz = (cc == 10) ? 1 : 0;
+    if (can_emit_branch_tbz_target(target, idx, list) &&
+        try_emit_branch_tbz_target(target, idx, nz, S4, 0, list))
+        return;
+    ubfx(0, S4, S4, 0, 1);
+    emit_branch_cbz_target(target, idx, nz, 0, S4);
+}
 
 static void emit_control(const Insn *in, int idx, int live_after) {
     switch (in->op) {
@@ -862,16 +1088,18 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             int fwd = back ? -1 : forward_target_idx(in->target, idx);
             int acc = x86_to_arm_cc[in->cc];
             if (acc < 0) {
-                emit_parity(S4);
-                if (back) {
-                    cbz(in->cc == 10, 0, S4, (int)(back - tr_cc));
-                } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
-                    add_fwd(tr_cc, fwd, 0);
-                    cbz(in->cc == 10, 0, S4, 0);
-                } else {
-                    add_pending(tr_cc, in->target, SVC_JCC, 0);
-                    cbz(in->cc == 10, 0, S4, 0);
+                if (can_emit_branch_tbz_target(in->target, idx, block_insns)) {
+                    emit_parity_branch_from(R_PF, in->cc, in->target, idx, block_insns);
+                    break;
                 }
+                if (tr_has_cssc) {
+                    emit_parity_branch_from(R_PF, in->cc, in->target, idx, block_insns);
+                    break;
+                }
+                emit_parity(S4);
+                emit_branch_cbz_target(in->target, idx, in->cc == 10 ? 1 : 0, 0, S4);
+            } else if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                b_cond(acc, 0);
             } else if (back) {
                 b_cond(acc, (int)(back - tr_cc));
             } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
@@ -899,7 +1127,8 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                     over = tr_cc;
                     b_cond(sub == 3 ? 1 : 0, 0);
                 }
-                if (!back) {
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                } else if (!back) {
                     if (fwd >= 0 && fwd_count < MAX_FWD_FIX)
                         add_fwd(tr_cc, fwd, 0);
                     else
@@ -913,7 +1142,8 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             if (sub >= 2)
                 add_imm(sf, 1, 0, 1, 1, 1);
             if (sub == 0 || sub == 1) {
-                if (!back) {
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                } else if (!back) {
                     if (fwd >= 0 && fwd_count < MAX_FWD_FIX)
                         add_fwd(tr_cc, fwd, 0);
                     else
@@ -921,7 +1151,8 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 }
                 cbz(0, sub == 1 ? 0 : 1, 1, back ? (int)(back - tr_cc) : 0);
             } else if (sub == 2) {
-                if (!back) {
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                } else if (!back) {
                     if (fwd >= 0 && fwd_count < MAX_FWD_FIX)
                         add_fwd(tr_cc, fwd, 0);
                     else
@@ -931,7 +1162,8 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             } else {
                 u32 *over = tr_cc;
                 b_cond(sub == 3 ? 1 : 0, 0); // loope leaves when ZF is clear, loopne when it is set
-                if (!back) {
+                if (try_add_peel_fix(tr_cc, in->target, 0)) {
+                } else if (!back) {
                     if (fwd >= 0 && fwd_count < MAX_FWD_FIX)
                         add_fwd(tr_cc, fwd, 0);
                     else
@@ -947,7 +1179,9 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 break; // followed same-page forward jump: falls straight into the next emitted instruction
             u32 *back = internal_target(in->target, idx);
             int fwd = back ? -1 : forward_target_idx(in->target, idx);
-            if (back) {
+            if (try_add_peel_fix(tr_cc, in->target, 1)) {
+                b_rel(0);
+            } else if (back) {
                 b_rel((int)(back - tr_cc));
             } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
                 add_fwd(tr_cc, fwd, 1);
@@ -981,14 +1215,50 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 E(0xB8000C00u | ((u32)-4 & 0x1ff) << 12 | 4 << 5 | S1);
             else
                 E(0xF8000C00u | ((u32)-8 & 0x1ff) << 12 | 4 << 5 | S1);
-            adr_words(AD, 4);
-            E(0xA9800000u | ((u32)-2 & 0x7f) << 15 | AD << 10 | RS << 5 | S1);
-            u64 stub_va = use_native_l1(tr_cpl)
-                              ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_LOOKUP_L1_FAST)
-                              : STUB(tr_stub_lookup);
-            bl_rel((int)((i64)(stub_va - tr_cc_va(tr_cc)) / 4));
-            E(0xD63F0000u | S2 << 5); // blr x22
-            // landing pad: the next instruction (adr above counts from the adr: push, stp, bl, blr, then here)
+            if (0 && use_native_l1(tr_cpl) && !tr_single_step && l1_miss_count < MAX_L1_MISS) {
+                u32 *adr_site = tr_cc;
+                adr_words(AD, 0);
+                E(0xA9800000u | ((u32)-2 & 0x7f) << 15 | AD << 10 | RS << 5 | S1);
+                L1MissSite *m = &l1_miss[l1_miss_count++];
+                m->is_call = true;
+                m->is_hash_inline = false;
+                m->cbz0 = tr_cc;
+                cbz(0, 1, S0, 0);
+                Addr al1 = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, l1_cache_va)};
+                ldst(1, 8, AD, al1);
+                m->cbz_base = tr_cc;
+                cbz(0, 1, AD, 0);
+                logic_sh(1, 2, 0, S1, S0, S0, 1, 4);   // eor x17, x16, x16, lsr #4
+                bitfield(1, 2, S1, S1, 60, 11);        // ubfiz x17, x17, #4, #12
+                add_reg(1, 0, 0, AD, AD, S1, 0);       // add x20, x20, x17
+                E(0xA9400000u | (u32)S3 << 10 | (u32)AD << 5 | S2); // ldp x22, x23, [x20]
+                logic_reg(1, 2, 0, S3, S3, S0);        // eor x23, x23, x16
+                m->cbnz_tag = tr_cc;
+                cbz(1, 1, S3, 0);                      // cbnz x23, L_miss
+                m->br_site = tr_cc;
+                E(0xD63F0000u | S2 << 5);              // blr x22
+                int pad_words = (int)(tr_cc - adr_site);
+                *adr_site |= ((u32)pad_words & 0x7ffffu) << 5;
+            } else if (!use_native_l1(tr_cpl) && !tr_single_step && !tr_no_inline_hash && l1_miss_count < MAX_L1_MISS) {
+                u32 *adr_site = tr_cc;
+                adr_words(AD, 0);
+                E(0xA9800000u | ((u32)-2 & 0x7f) << 15 | AD << 10 | RS << 5 | S1);
+                L1MissSite *m = emit_inline_hash_probe(true);
+                m->br_site = tr_cc;
+                E(0xD63F0000u | S2 << 5); // blr x22
+                int pad_words = (int)(tr_cc - adr_site);
+                *adr_site |= ((u32)pad_words & 0x7ffffu) << 5;
+            } else {
+                tr_ad_cache_forget();
+                adr_words(AD, 4);
+                E(0xA9800000u | ((u32)-2 & 0x7f) << 15 | AD << 10 | RS << 5 | S1);
+                u64 stub_va = use_native_l1(tr_cpl)
+                                  ? STUB(PRIV_VA + OFF_STUBS + STUB_OFF_LOOKUP_L1_FAST)
+                                  : STUB(tr_stub_lookup);
+                bl_rel((int)((i64)(stub_va - tr_cc_va(tr_cc)) / 4));
+                E(0xD63F0000u | S2 << 5); // blr x22
+            }
+            // landing pad: the next instruction
             break;
         }
         case OP_JMPI:
@@ -997,6 +1267,7 @@ static void emit_control(const Insn *in, int idx, int live_after) {
             else
                 ldst(1, in->sz, S0, addr_prepare(in, in->sz));
             emit_indirect_tail();
+            tr_ad_cache_forget();
             break;
         case OP_RET: {
             // shortcut: post-index leaves esp past 4 GB for a stack at the very top of memory. No XNU process has one, as the commpage sits there
@@ -1065,6 +1336,438 @@ static u32 *get_or_alloc_island(int bank, HostBlock *to, u64 arm) {
     if (to)
         to->island_word[slot] = (u32)(isl - cc_base);
     return isl;
+}
+
+// ---- Cold-Path Deferred Flag Reconstruction (FlagDeopt) ----
+static inline void commit_deopt_slot(bool *active, FlagDeopt *cur, u32 *cnt, u32 *used,
+                                     u32 first_part, u32 max_part, const u32 *start) {
+    if (!*active)
+        return;
+    u32 hi_word = (u32)(tr_cc - start);
+    if (hi_word > cur->arm_lo && hi_word <= 65535u &&
+        *cnt < 255u && *used < first_part + max_part) {
+        cur->arm_hi = (u16)hi_word;
+        flag_deopt[(*used)++] = *cur;
+        (*cnt)++;
+    }
+    *active = false;
+}
+
+static bool can_defer_flag_insn(const Insn *in, FlagDeopt *out) {
+    if (in->lock || (in->sz != 4 && in->sz != 8) || in->high_reg || in->high_rm)
+        return false;
+    memset(out, 0, sizeof *out);
+    out->sz = in->sz;
+    if (!in->rm_reg) {
+        if (in->op == OP_INCDEC && !in->to_reg) {
+            out->op = (in->sub == 0) ? FDEOPT_INC : FDEOPT_DEC;
+            out->flags = FDEOPT_F_IMM | FDEOPT_F_MEMVAL;
+            out->imm = 1;
+            return true;
+        }
+        if (in->op == OP_ALU && in->to_reg && in->reg < 16) {
+            if (in->sub == ALU_AND || in->sub == ALU_OR || in->sub == ALU_XOR) {
+                out->op = FDEOPT_LOGIC;
+                out->dst = in->reg;
+                return true;
+            }
+            if (in->sub == ALU_ADD || in->sub == ALU_SUB) {
+                out->op = (in->sub == ALU_ADD) ? FDEOPT_ADD : FDEOPT_SUB;
+                out->dst = in->reg;
+                out->src = FDEOPT_REG_AF;
+                return true;
+            }
+            return false;
+        }
+        if (in->op == OP_ALU && !in->to_reg &&
+            (in->sub == ALU_AND || in->sub == ALU_OR || in->sub == ALU_XOR ||
+             in->sub == ALU_ADD || in->sub == ALU_SUB)) {
+            out->op = (in->sub == ALU_ADD) ? FDEOPT_ADD :
+                      (in->sub == ALU_SUB) ? FDEOPT_SUB : FDEOPT_LOGIC;
+            out->flags = FDEOPT_F_MEMVAL | (in->has_imm ? FDEOPT_F_IMM : 0);
+            out->src = in->reg;
+            out->imm = (i32)in->imm;
+            return in->has_imm || out->src < 16;
+        }
+        return false;
+    }
+    if (in->memop)
+        return false;
+    if (in->op == OP_INCDEC) {
+        out->op = (in->sub == 0) ? FDEOPT_INC : FDEOPT_DEC;
+        out->dst = in->rm;
+        out->flags = FDEOPT_F_IMM;
+        out->imm = 1;
+        return out->dst < 16;
+    }
+    if (in->op == OP_SHIFT) {
+        if (in->rm >= 16)
+            return false;
+        if (in->sub == SH_ROL || in->sub == SH_ROR) {
+            if (in->memop || !in->has_imm || in->by_cl)
+                return false;
+            int n = (int)(in->imm & (in->sz == 8 ? 63 : 31));
+            if (n == 0)
+                return false;
+            out->op = (in->sub == SH_ROL) ? FDEOPT_ROL : FDEOPT_ROR;
+            out->dst = in->rm;
+            out->flags = FDEOPT_F_IMM;
+            out->imm = n;
+            return true;
+        }
+        if (in->sub < SH_SHL)
+            return false;
+        int kind = (in->sub == SH_SAL) ? SH_SHL : in->sub;
+        if (in->by_cl) {
+            if (in->rm == 1)
+                return false;
+            out->op = (kind == SH_SHL) ? FDEOPT_SHL_CL : (kind == SH_SHR) ? FDEOPT_SHR_CL : FDEOPT_SAR_CL;
+            out->dst = in->rm;
+            out->src = 1;
+            out->flags = FDEOPT_F_OLD_PF;
+            return true;
+        }
+        if (!in->has_imm)
+            return false;
+        int n = (int)(in->imm & (in->sz == 8 ? 63 : 31));
+        if (n == 0)
+            return false;
+        out->op = (kind == SH_SHL) ? FDEOPT_SHL : (kind == SH_SHR) ? FDEOPT_SHR : FDEOPT_SAR;
+        out->dst = in->rm;
+        out->flags = FDEOPT_F_OLD_PF;
+        out->imm = n;
+        return true;
+    }
+    if (in->op == OP_IMUL) {
+        if (!in->has_imm)
+            return false;
+        if (imul32_imm_no_ovf(in)) {
+            out->op = FDEOPT_IMUL_NO_OVF;
+            out->flags = FDEOPT_F_IMM;
+            return true;
+        }
+        if (in->reg != in->rm && in->reg < 16 && in->rm < 16) {
+            out->op = FDEOPT_IMUL;
+            out->dst = in->reg;
+            out->src = in->rm;
+            out->flags = FDEOPT_F_IMM;
+            out->imm = (i32)in->imm;
+            return true;
+        }
+        return false;
+    }
+    if (in->op != OP_ALU)
+        return false;
+    u8 op = 0;
+    if (in->sub == ALU_AND || in->sub == ALU_OR || in->sub == ALU_XOR)
+        op = FDEOPT_LOGIC;
+    else if (in->sub == ALU_ADD)
+        op = FDEOPT_ADD;
+    else if (in->sub == ALU_SUB)
+        op = FDEOPT_SUB;
+    else
+        return false;
+    out->op = op;
+    if (in->to_reg) {
+        out->dst = in->reg;
+        out->src = in->rm;
+    } else if (in->has_imm) {
+        out->dst = in->rm;
+        out->flags = FDEOPT_F_IMM;
+        out->imm = (i32)in->imm;
+    } else {
+        out->dst = in->rm;
+        out->src = in->reg;
+    }
+    // FDEOPT_ADD/SUB reconstruct old_dst from new_dst and src; if src aliases dst, old src is lost.
+    if ((op == FDEOPT_ADD || op == FDEOPT_SUB) && !(out->flags & FDEOPT_F_IMM) && out->dst == out->src)
+        return false;
+    return out->dst < 16 && ((out->flags & FDEOPT_F_IMM) || out->src < 16);
+}
+
+static bool build_cmp_test_deopt(const Insn *in, FlagDeopt *out, u8 *mem_save) {
+    *mem_save = 0;
+    if (in->lock || (in->sz != 4 && in->sz != 8) || in->high_reg || in->high_rm || in->op != OP_ALU)
+        return false;
+    memset(out, 0, sizeof *out);
+    out->sz = in->sz;
+    if (in->sub == ALU_TEST) {
+        if (in->memop || !in->rm_reg)
+            return false;
+        if (!in->has_imm && in->reg == in->rm) {
+            out->op = FDEOPT_LOGIC;
+            out->dst = in->rm;
+            return out->dst < 16;
+        }
+        out->op = FDEOPT_LOGIC;
+        out->flags = FDEOPT_F_CMP | (in->has_imm ? FDEOPT_F_IMM : 0);
+        if (in->to_reg) {
+            out->dst = in->reg;
+            out->src = in->rm;
+        } else if (in->has_imm) {
+            out->dst = in->rm;
+            out->imm = (i32)in->imm;
+        } else {
+            out->dst = in->rm;
+            out->src = in->reg;
+        }
+        return out->dst < 16 && ((out->flags & FDEOPT_F_IMM) || out->src < 16);
+    }
+    if (in->sub == ALU_CMP) {
+        out->op = FDEOPT_SUB;
+        out->flags = FDEOPT_F_CMP;
+        if (!in->rm_reg && !in->to_reg) {
+            *mem_save = 1;
+            out->dst = FDEOPT_REG_PF;
+            if (in->has_imm) {
+                out->flags |= FDEOPT_F_IMM;
+                out->imm = (i32)in->imm;
+                return true;
+            }
+            out->src = in->reg;
+            return out->src < 16;
+        }
+        if (!in->rm_reg && in->to_reg && !in->has_imm) {
+            *mem_save = 2;
+            out->dst = in->reg;
+            out->src = FDEOPT_REG_AF;
+            return out->dst < 16;
+        }
+        if (in->memop || !in->rm_reg)
+            return false;
+        if (in->to_reg) {
+            out->dst = in->reg;
+            out->src = in->rm;
+        } else if (in->has_imm) {
+            out->dst = in->rm;
+            out->flags |= FDEOPT_F_IMM;
+            out->imm = (i32)in->imm;
+        } else {
+            out->dst = in->rm;
+            out->src = in->reg;
+        }
+        return out->dst < 16 && ((out->flags & FDEOPT_F_IMM) || out->src < 16);
+    }
+    return false;
+}
+
+static bool insn_may_write_gpr(const Insn *in, int r) {
+    switch (in->op) {
+        case OP_NOP:
+        case OP_PREFETCH:
+        case OP_CLFLUSH:
+        case OP_FENCE:
+            return false;
+        case OP_MOV:
+        case OP_MOVZX:
+        case OP_MOVSX:
+        case OP_LEA:
+        case OP_MOVBE: {
+            if (in->op != OP_MOVBE && !in->to_reg) {
+                if (!in->rm_reg)
+                    return false;
+                int dst = in->high_rm ? (in->rm - 4) : in->rm;
+                return dst == r;
+            }
+            if (in->op == OP_MOVBE && !in->to_reg)
+                return false;
+            int dst = in->high_reg ? (in->reg - 4) : in->reg;
+            return dst == r;
+        }
+        case OP_SSE:
+            // Only memory stores or GPR-targeting SSE ops write GPRs; whitelist pure XMM forms.
+            if (in->sub == 0 && (in->opc == 0x2C || in->opc == 0x2D || in->opc == 0x50 || in->opc == 0xD7 ||
+                                 in->opc == 0xC5 || in->opc == 0x7E))
+                return true;
+            if (in->sub == 2 && (in->opc == 0x14 || in->opc == 0x15 || in->opc == 0x16 || in->opc == 0x17 ||
+                                 in->opc == 0x20 || in->opc == 0x22))
+                return true;
+            return false;
+        case OP_VEX:
+            // Conservatively check VEX ops that can write a GPR (VPMOVMSKB, PEXTRB/W/D/Q, VMOVD r32, xmm).
+            if (in->sub == 0 && (in->opc == 0xD7 || in->opc == 0x7E || in->opc == 0x50 || in->opc == 0x2C || in->opc == 0x2D))
+                return true;
+            if (in->sub == 2 && (in->opc == 0x14 || in->opc == 0x15 || in->opc == 0x16 || in->opc == 0x17))
+                return true;
+            return false;
+        default:
+            return true;
+    }
+}
+
+static bool deopt_safe_middle_insn(const Insn *in, u8 deopt_op) {
+    if (in->lock || in->writes != 0)
+        return false;
+    switch (in->op) {
+        case OP_MOV:
+        case OP_MOVZX:
+        case OP_MOVSX:
+        case OP_LEA:
+        case OP_NOP:
+        case OP_PREFETCH:
+        case OP_CLFLUSH:
+        case OP_FENCE:
+        case OP_MOVBE:
+        case OP_BSWAP:
+            return true;
+        case OP_SSE: {
+            // INC/DEC and IMUL preserve existing flags (e.g. CF/NZCV); allow only pure FP/cvt ops proven never to touch NZCV.
+            bool keep_spsr = (deopt_op == FDEOPT_INC || deopt_op == FDEOPT_DEC ||
+                              deopt_op == FDEOPT_IMUL_NO_OVF || deopt_op == FDEOPT_IMUL ||
+                              deopt_op == FDEOPT_ROL || deopt_op == FDEOPT_ROR);
+            if (keep_spsr) {
+                return in->sub == 0 && (in->opc == 0x10 || in->opc == 0x11 ||
+                       in->opc == 0x58 || in->opc == 0x59 || in->opc == 0x5C ||
+                       in->opc == 0x5E || in->opc == 0x2C || in->opc == 0x2D);
+            }
+            return in->sub != 5; // exclude non-SSE traps/sub=5 forms
+        }
+        case OP_VEX:
+            if (deopt_op == FDEOPT_INC || deopt_op == FDEOPT_DEC ||
+                deopt_op == FDEOPT_IMUL_NO_OVF || deopt_op == FDEOPT_IMUL ||
+                deopt_op == FDEOPT_ROL || deopt_op == FDEOPT_ROR)
+                return false;
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool is_uncond_flag_killer(const Insn *in, u8 need_writes) {
+    if (in->lock || (in->writes & need_writes) != need_writes)
+        return false;
+    if (in->op == OP_ALU)
+        return (in->sub != ALU_ADC && in->sub != ALU_SBB) || !(need_writes & F_C);
+    if (in->op == OP_NEG)
+        return true;
+    if (in->op == OP_INCDEC)
+        return !(need_writes & F_C);
+    if (in->op == OP_SHIFT && !in->by_cl && in->has_imm &&
+        (in->sub >= SH_SHL || in->sub == SH_ROL || in->sub == SH_ROR)) {
+        int n = (int)(in->imm & (in->sz == 8 ? 63 : 31));
+        if (n != 0 && !((in->sub == SH_ROL || in->sub == SH_ROR) && (need_writes & F_V) && n != 1))
+            return true;
+    }
+    return false;
+}
+
+static inline bool is_uncond_term_op(u8 op);
+
+static int find_flag_deopt_kill_ex(const Insn *list, int scan_start, int span_end, int ph_hi,
+                                   const u8 *live_before, u64 page, const Insn *block_list, int count,
+                                   u8 need_writes, bool has_prior_pf, bool has_prior_af,
+                                   FlagDeopt *cand, bool *save_dst_pf, bool *save_src_af) {
+    *save_dst_pf = false;
+    *save_src_af = false;
+    bool seen_memop = false;
+    int kill_idx = -1;
+    bool join_kill = false;
+    for (int k = scan_start; k < span_end; k++) {
+        const Insn *nk = &list[k];
+        if (nk->reads & need_writes)
+            return -1;
+        if ((seen_memop || nk->memop) && k + 1 < span_end && tr_can_fuse_bt_adc0(nk, &list[k + 1])) {
+            kill_idx = k;
+            break;
+        }
+        if (nk->op == OP_CALL && nk->sub == 0) {
+            seen_memop = true;
+            if ((nk->target & ~0xfffULL) == page && ((nk->target + 15) & ~0xfffULL) == page &&
+                flags_needed_at(nk->target, page, 2, block_list, count) == 0) {
+                kill_idx = k;
+                break;
+            }
+            return -1;
+        }
+        seen_memop |= nk->memop;
+        if (nk->writes != 0) {
+            if (seen_memop && is_uncond_flag_killer(nk, need_writes)) {
+                kill_idx = k;
+                break;
+            }
+            return -1;
+        }
+        if (!deopt_safe_middle_insn(nk, cand->op))
+            return -1;
+    }
+    if (kill_idx < 0) {
+        if (seen_memop && span_end <= ph_hi && span_end - 1 >= scan_start &&
+            list[span_end - 1].next == list[span_end].rip &&
+            !is_uncond_term_op(list[span_end - 1].op) && list[span_end - 1].op != OP_JCC &&
+            list[span_end - 1].op != OP_JRCXZ && list[span_end - 1].op != OP_CALL &&
+            list[span_end - 1].op != OP_CALLI && (live_before[span_end] & need_writes) == 0) {
+            join_kill = true;
+            kill_idx = span_end - 1;
+        } else {
+            return -1;
+        }
+    }
+    int last_mem = -1;
+    for (int m = scan_start; m <= kill_idx; m++) {
+        if (list[m].memop || list[m].op == OP_CALL)
+            last_mem = m;
+    }
+    bool is_cl_shift = (cand->op >= FDEOPT_SHL_CL && cand->op <= FDEOPT_SAR_CL);
+    bool preserve_pf_af = (cand->op == FDEOPT_ROL || cand->op == FDEOPT_ROR ||
+                           cand->op == FDEOPT_IMUL || cand->op == FDEOPT_IMUL_NO_OVF);
+    bool need_dst = !(cand->flags & (FDEOPT_F_MEMVAL | FDEOPT_F_OLD_PF)) &&
+                    cand->op != FDEOPT_CONST_EQ && cand->op != FDEOPT_IMUL_NO_OVF &&
+                    cand->op != FDEOPT_IMUL && cand->op < FDEOPT_SHL && cand->dst < 16;
+    if (cand->op >= FDEOPT_SHL && cand->op <= FDEOPT_SAR_CL)
+        need_dst = false;
+    if (cand->op == FDEOPT_ROL || cand->op == FDEOPT_ROR)
+        need_dst = (cand->dst < 16);
+    bool need_src = !(cand->flags & (FDEOPT_F_IMM | FDEOPT_F_OLD_PF)) &&
+                    cand->op != FDEOPT_CONST_EQ && cand->op != FDEOPT_IMUL_NO_OVF &&
+                    (cand->op != FDEOPT_LOGIC || (cand->flags & FDEOPT_F_CMP)) && cand->src < 16;
+    if (cand->op == FDEOPT_IMUL || is_cl_shift)
+        need_src = (cand->src < 16);
+    bool pf_used = has_prior_pf || preserve_pf_af || ((cand->flags & (FDEOPT_F_MEMVAL | FDEOPT_F_OLD_PF)) != 0) ||
+                   (cand->dst == FDEOPT_REG_PF);
+    bool af_used = has_prior_af || preserve_pf_af || (cand->src == FDEOPT_REG_AF);
+    int scan_last = join_kill ? kill_idx : (kill_idx - 1);
+    for (int k = scan_start; k <= scan_last; k++) {
+        const Insn *nk = &list[k];
+        if (need_dst && insn_may_write_gpr(nk, cand->dst)) {
+            if (k < last_mem) {
+                if (pf_used)
+                    return -1;
+                *save_dst_pf = true;
+                pf_used = true;
+            }
+        }
+        if (need_src && insn_may_write_gpr(nk, cand->src)) {
+            if (k < last_mem) {
+                if (af_used || is_cl_shift)
+                    return -1;
+                *save_src_af = true;
+                af_used = true;
+            }
+        }
+    }
+    if (*save_dst_pf)
+        cand->dst = FDEOPT_REG_PF;
+    if (*save_src_af)
+        cand->src = FDEOPT_REG_AF;
+    return kill_idx;
+}
+
+static int find_flag_deopt_kill(const Insn *list, int i, int span_end, int ph_hi,
+                                const u8 *live_before, u64 page, const Insn *block_list, int count,
+                                FlagDeopt *cand, bool *save_dst_pf, bool *save_src_af) {
+    u8 need = (cand->op >= FDEOPT_SHL_CL && cand->op <= FDEOPT_SAR_CL) ? F_ARITH : list[i].writes;
+    return find_flag_deopt_kill_ex(list, i + 1, span_end, ph_hi, live_before, page, block_list, count,
+                                   need, false, false, cand, save_dst_pf, save_src_af);
+}
+
+static int find_const_eq_kill(const Insn *list, int start_k, int span_end, int ph_hi,
+                              const u8 *live_before, u64 page, const Insn *block_list, int count) {
+    FlagDeopt dummy;
+    memset(&dummy, 0, sizeof dummy);
+    dummy.op = FDEOPT_CONST_EQ;
+    bool spf = false, saf = false;
+    return find_flag_deopt_kill_ex(list, start_k, span_end, ph_hi, live_before, page, block_list, count,
+                                   F_ARITH, false, false, &dummy, &spf, &saf);
 }
 
 static bool part_full(int part) {
@@ -1234,10 +1937,20 @@ static void link_block(u32 idx) {
 static bool tr_timing;
 void tr_set_timing(bool on) { tr_timing = on; }
 
+static inline void tr_track_clear_cdq_if(int r) {
+    if (r == 0 || r == 2) {
+        tr_edx_is_cdq = false;
+        tr_rdx_is_cqo = false;
+    }
+}
+
 static inline void tr_track_forget(void) {
     tr_const_gpr_mask = 0;
     tr_zext8_mask = 0;
     tr_zext16_mask = 0;
+    tr_edx_is_cdq = false;
+    tr_rdx_is_cqo = false;
+    tr_ad_cache_forget();
 }
 
 static inline void tr_track_clobber(int r) {
@@ -1245,6 +1958,7 @@ static inline void tr_track_clobber(int r) {
     tr_const_gpr_mask &= bit;
     tr_zext8_mask &= bit;
     tr_zext16_mask &= bit;
+    tr_track_clear_cdq_if(r);
 }
 
 static inline void tr_track_set_const(int r, u64 v) {
@@ -1258,14 +1972,109 @@ static inline void tr_track_set_const(int r, u64 v) {
         tr_zext16_mask |= 1u << r;
     else
         tr_zext16_mask &= ~(1u << r);
+    tr_track_clear_cdq_if(r);
 }
 
-static void tr_track_update(const Insn *in) {
+static void tr_ad_cache_update(const Insn *in) {
     switch (in->op) {
         case OP_NOP:
         case OP_JCC:
         case OP_JMP:
+        case OP_FENCE:
+        case OP_PREFETCH:
+        case OP_CLFLUSH:
+        case OP_CLC:
+        case OP_STC:
+        case OP_CMC:
+        case OP_CLD:
+        case OP_STD:
+        case OP_STMXCSR:
+        case OP_LDMXCSR:
+            return;
         case OP_JRCXZ:
+            if (in->sub >= 2)
+                tr_ad_cache_kill_gpr(1);
+            return;
+        case OP_SSE:
+        case OP_VEX:
+            if (tr_alignment_keeps(in))
+                return;
+            if (in->op == OP_SSE && in->sub == 0 &&
+                (((in->opc == 0x2C || in->opc == 0x2D) && (in->pfx == 0xF2 || in->pfx == 0xF3)) ||
+                 in->opc == 0x50 || in->opc == 0xD7 || in->opc == 0xC5)) {
+                tr_ad_cache_kill_gpr(in->reg);
+                return;
+            }
+            tr_ad_cache_forget();
+            return;
+        case OP_MOV:
+            if (!in->to_reg && !in->rm_reg)
+                return;
+            tr_ad_cache_kill_gpr(in->to_reg ? (in->high_reg ? in->reg - 4 : in->reg)
+                                            : (in->high_rm ? in->rm - 4 : in->rm));
+            return;
+        case OP_ALU:
+            if (in->sub == ALU_CMP || in->sub == ALU_TEST || (!in->to_reg && !in->rm_reg))
+                return;
+            tr_ad_cache_kill_gpr(in->to_reg ? (in->high_reg ? in->reg - 4 : in->reg)
+                                            : (in->high_rm ? in->rm - 4 : in->rm));
+            return;
+        case OP_INCDEC:
+        case OP_SHIFT:
+        case OP_NEG:
+        case OP_NOT:
+        case OP_SETCC:
+            if (in->rm_reg)
+                tr_ad_cache_kill_gpr(in->high_rm ? (in->rm - 4) : in->rm);
+            return;
+        case OP_MOVZX:
+        case OP_MOVSX:
+        case OP_LEA:
+        case OP_CMOV:
+        case OP_IMUL:
+        case OP_BSF:
+        case OP_BSR:
+        case OP_TZCNT:
+        case OP_LZCNT:
+        case OP_POPCNT:
+            tr_ad_cache_kill_gpr(in->reg);
+            return;
+        case OP_BSWAP:
+            tr_ad_cache_kill_gpr(in->rm);
+            return;
+        case OP_BMI:
+            if (in->sub == BMI_BLSR || in->sub == BMI_BLSMSK || in->sub == BMI_BLSI)
+                tr_ad_cache_kill_gpr(in->vvvv);
+            else if (in->sub == BMI_MULX) {
+                tr_ad_cache_kill_gpr(in->reg);
+                tr_ad_cache_kill_gpr(in->vvvv);
+            } else {
+                tr_ad_cache_kill_gpr(in->reg);
+            }
+            return;
+        case OP_PUSH:
+            tr_ad_cache_kill_gpr(4);
+            return;
+        case OP_PUSHF:
+            tr_ad_cache_forget();
+            return;
+        case OP_POP:
+            tr_ad_cache_kill_gpr(4);
+            if (in->rm_reg)
+                tr_ad_cache_kill_gpr(in->rm);
+            return;
+        default:
+            tr_ad_cache_forget();
+            return;
+    }
+}
+
+static void tr_track_update(const Insn *in) {
+    tr_ad_cache_update(in);
+    switch (in->op) {
+        case OP_NOP:
+        case OP_JCC:
+        case OP_JMP:
         case OP_RET:
         case OP_UD:
         case OP_BAD:
@@ -1273,10 +2082,21 @@ static void tr_track_update(const Insn *in) {
         case OP_PREFETCH:
         case OP_CLFLUSH:
             return;
+        case OP_JRCXZ:
+            if (in->sub >= 2)
+                tr_track_clobber(1);
+            return;
         case OP_SSE:
         case OP_VEX:
-            if (!tr_alignment_keeps(in))
-                tr_track_forget();
+            if (tr_alignment_keeps(in))
+                return;
+            if (in->op == OP_SSE && in->sub == 0 &&
+                (((in->opc == 0x2C || in->opc == 0x2D) && (in->pfx == 0xF2 || in->pfx == 0xF3)) ||
+                 in->opc == 0x50 || in->opc == 0xD7 || in->opc == 0xC5)) {
+                tr_track_clobber(in->reg);
+                return;
+            }
+            tr_track_forget();
             return;
         case OP_MOV: {
             if (!in->to_reg && !in->rm_reg)
@@ -1297,13 +2117,14 @@ static void tr_track_update(const Insn *in) {
                             return;
                         }
                         tr_const_gpr_mask &= ~(1u << rd);
+                        tr_track_clear_cdq_if(rd);
                         if ((tr_zext8_mask >> rs) & 1u) tr_zext8_mask |= 1u << rd; else tr_zext8_mask &= ~(1u << rd);
                         if ((tr_zext16_mask >> rs) & 1u) tr_zext16_mask |= 1u << rd; else tr_zext16_mask &= ~(1u << rd);
                         return;
                     }
                 }
             }
-            tr_track_clobber(rd);
+            tr_track_clobber(hi ? (rd - 4) : rd);
             return;
         }
         case OP_MOVZX: {
@@ -1314,6 +2135,7 @@ static void tr_track_update(const Insn *in) {
                         tr_track_set_const(rd, (u8)tr_const_gpr[in->rm]);
                     } else {
                         tr_const_gpr_mask &= ~(1u << rd);
+                        tr_track_clear_cdq_if(rd);
                         tr_zext8_mask |= 1u << rd;
                         tr_zext16_mask |= 1u << rd;
                     }
@@ -1324,6 +2146,7 @@ static void tr_track_update(const Insn *in) {
                         tr_track_set_const(rd, (u16)tr_const_gpr[in->rm]);
                     } else {
                         tr_const_gpr_mask &= ~(1u << rd);
+                        tr_track_clear_cdq_if(rd);
                         tr_zext8_mask &= ~(1u << rd);
                         tr_zext16_mask |= 1u << rd;
                     }
@@ -1334,6 +2157,7 @@ static void tr_track_update(const Insn *in) {
                         tr_track_set_const(rd, (u32)tr_const_gpr[in->rm]);
                     } else {
                         tr_const_gpr_mask &= ~(1u << rd);
+                        tr_track_clear_cdq_if(rd);
                         if ((tr_zext8_mask >> in->rm) & 1u) tr_zext8_mask |= 1u << rd; else tr_zext8_mask &= ~(1u << rd);
                         if ((tr_zext16_mask >> in->rm) & 1u) tr_zext16_mask |= 1u << rd; else tr_zext16_mask &= ~(1u << rd);
                     }
@@ -1374,6 +2198,7 @@ static void tr_track_update(const Insn *in) {
                     }
                     if (in->sub == ALU_AND) {
                         tr_const_gpr_mask &= ~(1u << rd);
+                        tr_track_clear_cdq_if(rd);
                         if ((m & ~0xFFULL) == 0) {
                             tr_zext8_mask |= 1u << rd;
                             tr_zext16_mask |= 1u << rd;
@@ -1387,7 +2212,7 @@ static void tr_track_update(const Insn *in) {
                     }
                 }
             }
-            tr_track_clobber(rd);
+            tr_track_clobber(hi ? (rd - 4) : rd);
             return;
         }
         case OP_INCDEC:
@@ -1395,7 +2220,7 @@ static void tr_track_update(const Insn *in) {
         case OP_NOT:
         case OP_SHIFT:
             if (in->rm_reg)
-                tr_track_clobber(in->rm);
+                tr_track_clobber(in->high_rm ? (in->rm - 4) : in->rm);
             return;
         case OP_LEA:
         case OP_MOVSX:
@@ -1424,6 +2249,13 @@ static void tr_track_update(const Insn *in) {
             if (in->rm_reg)
                 tr_track_clobber(in->rm);
             return;
+        case OP_CWD:
+            tr_track_clobber(2);
+            if (in->sz == 4)
+                tr_edx_is_cdq = true;
+            else if (in->sz == 8)
+                tr_rdx_is_cqo = true;
+            return;
         default:
             tr_track_forget();
             return;
@@ -1446,13 +2278,13 @@ static bool run_rsp_copy(const Insn *in) { // mov %esp/%rsp, r32/r64
 
 // How many instructions from here make a run: two or more pushes, with copies of rsp among them, or two or more pops.
 static int stack_run_len(const Insn *list, int n) {
-    if (n < 2)
+    if (n < 4)
         return 0;
     if (run_pop(&list[0])) {
         int k = 1;
         while (k < n && k < RUN_MAX && list[k].rip == list[k - 1].next && run_pop(&list[k]))
             k++;
-        return k >= 2 ? k : 0;
+        return k >= 4 ? k : 0;
     }
     if (!run_push(&list[0]))
         return 0;
@@ -1471,59 +2303,95 @@ static int stack_run_len(const Insn *list, int n) {
         else
             break;
     }
-    return pushes >= 2 ? last_push : 0; // a trailing copy stays out: it can go with the next instruction as usual
+    return pushes >= 4 ? last_push : 0; // avoid 5x expansion on short 2-3 reg sequences
 }
 
-// The fast path for a run of len instructions, then a branch to the ordinary code. Returns the branch to patch with the run's end.
-static u32 *emit_stack_run(const Insn *list, int len) {
+// The fast path for a run of len instructions, then a branch to the ordinary code (or straight fall-through when ool).
+typedef struct {
+    u32 *branch_site;
+    u32 *resume_at;
+    int start_idx;
+    int len;
+    bool is_tbz;
+} StackRunSlow;
+static StackRunSlow stack_runs[16];
+static int stack_run_count;
+
+static u32 *emit_stack_run(const Insn *list, int len, bool ool, bool use_tbz, u32 **branch_out) {
     bool pop = list[0].op == OP_POP;
     int step = tr_compat ? 4 : 8;
     int sf = tr_compat ? 0 : 1;
-    int total = 0;
+    u8 regs[RUN_MAX];
+    int nregs = 0;
     for (int k = 0; k < len; k++)
-        total += run_rsp_copy(&list[k]) ? 0 : step;
+        if (!run_rsp_copy(&list[k]))
+            regs[nregs++] = list[k].rm;
+    int total = nregs * step;
     // Same page: the lowest and highest bytes the run touches.
-    if (pop) {
-        add_imm(1, 0, 0, S0, 4, (u32)total - 1);
-        logic_reg(1, 2, 0, S0, S0, 4);
+    u32 enc4k = 0;
+    logimm(0xfffULL, 0, &enc4k);
+    E(0x12000000u | enc4k | (4u << 5) | S0);
+    u32 *other_page = NULL;
+    if (ool && !use_tbz) {
+        if (pop) {
+            add_imm(0, 1, 1, XZR, S0, (u32)(4096 - total));
+            other_page = tr_cc;
+            b_cond(8, 0); // b.hi slow
+        } else {
+            add_imm(0, 1, 1, XZR, S0, (u32)total);
+            other_page = tr_cc;
+            b_cond(3, 0); // b.lo slow
+        }
+        *branch_out = other_page;
+    } else if (pop) {
+        add_imm(0, 0, 0, S0, S0, (u32)total - 1);
+        other_page = tr_cc;
+        tbz(1, S0, 12, 0); // tbnz w16, #12, slow (preserves NZCV)
+        if (ool)
+            *branch_out = other_page;
     } else {
-        add_imm(1, 1, 0, S0, 4, (u32)total);
-        add_imm(1, 1, 0, S1, 4, 1);
-        logic_reg(1, 2, 0, S0, S0, S1);
+        add_imm(0, 1, 0, S0, S0, (u32)total);
+        other_page = tr_cc;
+        tbz(1, S0, 31, 0); // tbnz w16, #31, slow (preserves NZCV)
+        if (ool)
+            *branch_out = other_page;
     }
-    lsr_imm(1, S0, S0, 12);
-    u32 *other_page = tr_cc;
-    cbz(1, 1, S0, 0);
     int off = 0;
-    for (int k = 0; k < len; k++) { // in order: stores/loads stay in one page so pairstp/pairldp keep fault precision
-        if (run_rsp_copy(&list[k]))
-            continue;
-        bool can_pair = (k + 1 < len && !run_rsp_copy(&list[k + 1]) && (!pop || list[k].rm != list[k + 1].rm));
+    int m = 0;
+    // For odd push runs, emit regs[0] first so the fault-restarting [rsp - step] slot
+    // is stored first and subsequent pairs align with the epilogue's ldp pairs for STL forwarding.
+    if (!pop && (nregs & 1)) {
+        off = step;
+        ldst(0, step, regs[0], (Addr){.base = 4, .imm = -off});
+        m = 1;
+    }
+    for (; m < nregs; m++) { // in order, pairing across reg-reg rsp copies so prologues pair push rbp + first push
+        bool can_pair = (m + 1 < nregs) && (!pop || regs[m] != regs[m + 1]);
         if (can_pair) {
             int rt1, rt2, base_off;
             if (pop) {
-                rt1 = list[k].rm;
-                rt2 = list[k + 1].rm;
+                rt1 = regs[m];
+                rt2 = regs[m + 1];
                 base_off = off;
                 off += 2 * step;
             } else {
                 off += 2 * step;
                 base_off = -off;
-                rt1 = list[k + 1].rm;
-                rt2 = list[k].rm;
+                rt1 = regs[m + 1];
+                rt2 = regs[m];
             }
             i32 imm7 = base_off >> (2 + sf);
             u32 opc = (sf ? 0xA9000000u : 0x29000000u) | (pop ? (1u << 22) : 0u);
             E(opc | ((u32)imm7 & 0x7fu) << 15 | (u32)rt2 << 10 | 4u << 5 | (u32)rt1);
-            k++;
+            m++;
             continue;
         }
         if (pop) {
-            ldst(1, step, list[k].rm, (Addr){.base = 4, .imm = off});
+            ldst(1, step, regs[m], (Addr){.base = 4, .imm = off});
             off += step;
         } else {
             off += step;
-            ldst(0, step, list[k].rm, (Addr){.base = 4, .imm = -off});
+            ldst(0, step, regs[m], (Addr){.base = 4, .imm = -off});
         }
     }
     off = 0;
@@ -1534,9 +2402,11 @@ static u32 *emit_stack_run(const Insn *list, int len) {
             off += step;
     }
     add_imm(sf, pop ? 0 : 1, 0, 4, 4, (u32)total);
+    if (ool)
+        return NULL;
     u32 *done = tr_cc;
     b_rel(0);
-    *other_page |= ((u32)(tr_cc - other_page) & 0x7ffff) << 5;
+    *other_page |= ((u32)(tr_cc - other_page) & 0x3fffu) << 5;
     return done;
 }
 
@@ -1594,11 +2464,11 @@ static int est_insn_words(const Insn *in) {
     return 4;
 }
 
-// 32-bit Forward-DAG expansion: pulls short forward JCC/JMP arms on the same page into
+// Forward-DAG expansion: pulls short forward JCC/JMP arms on the same page into
 // this superblock so diamond branches stay internal AArch64 branches with zero SVC_JCC exits.
 #define MAX_DAG_BLOCKS 12
 static void expand_forward_dag(Insn *list, int *count_p, int key, u64 entry_rip, u64 page) {
-    if (!tr_compat || tr_no_fwd_dag)
+    if (tr_no_fwd_dag || (!tr_compat && tr_cpl != 3))
         return;
     int count = *count_p;
     bool has_outer_backedge = false;
@@ -1609,10 +2479,10 @@ static void expand_forward_dag(Insn *list, int *count_p, int key, u64 entry_rip,
             break;
         }
     }
-    int max_dag_blocks = tr_cpl == 0 ? 4 : MAX_DAG_BLOCKS;
-    int max_dag_insns = tr_cpl == 0 ? 96 : 256;
-    u64 max_dag_span = tr_cpl == 0 ? 384 : 1024;
-    int max_est_words = tr_cpl == 0 ? 1200 : 2600;
+    int max_dag_blocks = tr_cpl == 0 ? 4 : (tr_compat ? MAX_DAG_BLOCKS : 6);
+    int max_dag_insns = tr_cpl == 0 ? 96 : (tr_compat ? 256 : 128);
+    u64 max_dag_span = tr_cpl == 0 ? 384 : (tr_compat ? 1024 : 512);
+    int max_est_words = tr_cpl == 0 ? 1200 : (tr_compat ? 2600 : 1600);
     if (count <= 0 || count >= max_dag_insns)
         return;
     int est_words = 0;
@@ -1726,6 +2596,1118 @@ static void expand_forward_dag(Insn *list, int *count_p, int key, u64 entry_rip,
     }
 }
 
+// CrossArchitecture-style MulDivAnalysis (high_reg_is_liveout): returns true if RDX (sz>=2) or AH (sz==1)
+// produced by OP_DIV / OP_MUL at idx may be observed before being overwritten in the straight-line block.
+static inline bool md_touches_reg_or_ah(int r, int sz, bool high, int target_reg, bool check_ah) {
+    if (check_ah) {
+        if (high)
+            return r == 4; // AH
+        return r == 0 && sz >= 2; // AX/EAX/RAX
+    }
+    int phys = high ? r - 4 : r;
+    return phys == target_reg;
+}
+
+static bool md_insn_reads_target(const Insn *n, int target_reg, bool check_ah) {
+    if (n->memop || n->op == OP_LEA || n->op == OP_PREFETCH || n->op == OP_CLFLUSH) {
+        if (n->addr16)
+            return true;
+        if (!n->riprel && !n->no_base && n->base == target_reg)
+            return true;
+        if (!n->riprel && !n->no_index && n->index == target_reg)
+            return true;
+    }
+    switch (n->op) {
+        case OP_NOP:
+        case OP_PREFETCH:
+        case OP_FENCE:
+        case OP_CLC:
+        case OP_STC:
+        case OP_CMC:
+        case OP_CLD:
+        case OP_STD:
+        case OP_CLFLUSH:
+            return false;
+        case OP_MOV:
+            if (n->has_imm)
+                return false;
+            if (n->to_reg)
+                return n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+            return md_touches_reg_or_ah(n->reg, n->sz, n->high_reg, target_reg, check_ah);
+        case OP_LEA:
+        case OP_SETCC:
+            return false;
+        case OP_MOVZX:
+        case OP_MOVSX:
+            return n->rm_reg && md_touches_reg_or_ah(n->rm, n->srcsz, n->high_rm, target_reg, check_ah);
+        case OP_ALU:
+            if (!n->has_imm && n->rm_reg && (n->sub == ALU_XOR || n->sub == ALU_SUB) &&
+                n->reg == n->rm && n->high_reg == n->high_rm)
+                return false; // xor r, r / sub r, r zeroes without reading
+            if (n->to_reg) {
+                if (md_touches_reg_or_ah(n->reg, n->sz, n->high_reg, target_reg, check_ah))
+                    return true;
+                return n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+            }
+            if (n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah))
+                return true;
+            return !n->has_imm && md_touches_reg_or_ah(n->reg, n->sz, n->high_reg, target_reg, check_ah);
+        case OP_INCDEC:
+        case OP_NEG:
+        case OP_NOT:
+        case OP_BSWAP:
+            return n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+        case OP_SHIFT:
+            if (n->by_cl && md_touches_reg_or_ah(1, 1, false, target_reg, check_ah))
+                return true;
+            return n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+        case OP_CMOV:
+            // CMOV conditionally preserves dst (reads dst too).
+            if (md_touches_reg_or_ah(n->reg, n->sz, n->high_reg, target_reg, check_ah))
+                return true;
+            return n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+        case OP_BSF:
+        case OP_BSR:
+            // BSF/BSR leave dst unchanged on zero input (reads dst).
+            if (md_touches_reg_or_ah(n->reg, n->sz, n->high_reg, target_reg, check_ah))
+                return true;
+            return n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+        case OP_TZCNT:
+        case OP_LZCNT:
+        case OP_POPCNT:
+        case OP_MOVBE:
+            if (n->op == OP_MOVBE && !n->to_reg)
+                return md_touches_reg_or_ah(n->reg, n->sz, n->high_reg, target_reg, check_ah);
+            return n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+        case OP_IMUL:
+            if (!n->has_imm && md_touches_reg_or_ah(n->reg, n->sz, n->high_reg, target_reg, check_ah))
+                return true;
+            return n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+        case OP_MUL:
+            // One-operand mul/imul reads RAX (only AL for 8-bit) and rm, never RDX unless rm is RDX.
+            if (target_reg == 0 && (!check_ah || n->sz >= 2))
+                return true;
+            return n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+        case OP_CWD:
+            return !check_ah && target_reg == 0;
+        case OP_PUSH:
+            if (target_reg == 4)
+                return true;
+            return !n->has_imm && n->rm_reg && md_touches_reg_or_ah(n->rm, n->sz, n->high_rm, target_reg, check_ah);
+        case OP_POP:
+            return target_reg == 4;
+        case OP_CBW:
+            // cbw (sz==2) reads AL only and writes AH; cwde/cdqe read AX/EAX.
+            if (!check_ah)
+                return target_reg == 0;
+            return n->sz != 2;
+        default:
+            return true;
+    }
+}
+
+static bool md_insn_kills_target(const Insn *n, int muldiv_sz, int target_reg, bool check_ah) {
+    int need_sz = check_ah ? 2 : (muldiv_sz == 2 ? 2 : 4);
+    switch (n->op) {
+        case OP_MOV:
+        case OP_LEA:
+        case OP_MOVZX:
+        case OP_MOVSX:
+        case OP_TZCNT:
+        case OP_LZCNT:
+        case OP_POPCNT:
+        case OP_IMUL:
+            if (n->op == OP_MOV && !n->to_reg) {
+                if (!n->rm_reg)
+                    return false;
+                if (check_ah && n->high_rm && n->rm == 4 && n->sz == 1)
+                    return true;
+                return !n->high_rm && n->rm == target_reg && n->sz >= need_sz;
+            }
+            if (n->op == OP_MOV && n->to_reg && check_ah && n->high_reg && n->reg == 4 && n->sz == 1)
+                return true;
+            return !n->high_reg && n->reg == target_reg && n->sz >= need_sz;
+        case OP_ALU:
+            if (!n->has_imm && n->rm_reg && (n->sub == ALU_XOR || n->sub == ALU_SUB) &&
+                n->reg == n->rm && n->high_reg == n->high_rm) {
+                if (check_ah && n->high_reg && n->reg == 4 && n->sz == 1)
+                    return true;
+                return !n->high_reg && n->reg == target_reg && n->sz >= need_sz;
+            }
+            return false;
+        case OP_POP:
+            return n->rm_reg && n->rm == target_reg && n->sz >= need_sz;
+        case OP_CBW:
+            return check_ah && n->sz == 2;
+        case OP_MUL:
+            if (check_ah)
+                return true;
+            return target_reg == 2 && n->sz >= need_sz;
+        case OP_CWD:
+            return !check_ah && target_reg == 2 && n->sz >= need_sz;
+        default:
+            return false;
+    }
+}
+
+static void compute_muldiv_hi_live(const Insn *list, int count, const bool *is_target, u8 *hi_live) {
+    bool has_md = false;
+    for (int i = 0; i < count; i++) {
+        hi_live[i] = 1;
+        if (list[i].op == OP_DIV || list[i].op == OP_MUL)
+            has_md = true;
+    }
+    if (!has_md)
+        return;
+    for (int i = 0; i < count; i++) {
+        if (list[i].op != OP_DIV && list[i].op != OP_MUL)
+            continue;
+        bool check_ah = list[i].sz == 1;
+        int target_reg = check_ah ? 0 : 2;
+        u8 live = 1;
+        for (int k = i + 1; k < count; k++) {
+            if (is_target[k] || list[k].rip != list[k - 1].next)
+                break;
+            const Insn *n = &list[k];
+            if (md_insn_reads_target(n, target_reg, check_ah))
+                break;
+            if (md_insn_kills_target(n, list[i].sz, target_reg, check_ah)) {
+                live = 0;
+                break;
+            }
+        }
+        hi_live[i] = live;
+    }
+}
+
+static u16 update_byte_mask_xmm(u16 mask, const Insn *in) {
+    switch (in->op) {
+        case OP_SSE:
+            if (in->sub == 0) {
+                if (in->pfx == 0x66 && (in->opc == 0x74 || in->opc == 0x64))
+                    return (u16)(mask | (1u << (in->reg & 15)));
+                if (in->rm_reg && (in->opc == 0x28 || in->opc == 0x10 || in->opc == 0x6F) &&
+                    (in->pfx == 0 || in->pfx == 0x66 || (in->opc == 0x6F && in->pfx == 0xF3))) {
+                    u16 bit = (u16)((mask >> (in->rm & 15)) & 1u);
+                    mask &= (u16)~(1u << (in->reg & 15));
+                    return (u16)(mask | (bit << (in->reg & 15)));
+                }
+                if (in->rm_reg && (in->opc == 0x29 || in->opc == 0x11 || in->opc == 0x7F) &&
+                    (in->pfx == 0 || in->pfx == 0x66 || (in->opc == 0x7F && in->pfx == 0xF3))) {
+                    u16 bit = (u16)((mask >> (in->reg & 15)) & 1u);
+                    mask &= (u16)~(1u << (in->rm & 15));
+                    return (u16)(mask | (bit << (in->rm & 15)));
+                }
+                if ((!in->rm_reg && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
+                                      in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
+                                      in->opc == 0xD6 || in->opc == 0xE7)) ||
+                    in->opc == 0x2E || in->opc == 0x2F || in->opc == 0x50 ||
+                    in->opc == 0xC5 || in->opc == 0xD7 || in->opc == 0xF7)
+                    return mask;
+                if (in->opc == 0x77)
+                    return 0; // emms
+            }
+            return (u16)(mask & ~(1u << (in->reg & 15)));
+        case OP_VEX:
+            if (in->vex_map == 1 && !in->vex_l && in->pfx == 0x66 && (in->opc == 0x74 || in->opc == 0x64))
+                return (u16)(mask | (1u << (in->reg & 15)));
+            if (in->vex_map == 1 && in->opc == 0x77)
+                return 0; // vzeroall / vzeroupper
+            return (u16)(mask & ~(1u << (in->reg & 15)));
+        case OP_X87:
+        case OP_CALL:
+        case OP_CALLI:
+        case OP_SYSCALL:
+        case OP_SYSRET:
+        case OP_IRET:
+        case OP_INT:
+        case OP_INT3:
+        case OP_FXRSTOR:
+        case OP_XRSTOR:
+            return 0;
+        default:
+            return mask;
+    }
+}
+
+#define MAX_STK_SLOTS 8
+#define LEG32_BORROW_SLOTS 6
+#define LEG32_BORROW_BASE 10 // ARM64 x10..x15 (unused in 32-bit x86; w8/w9 used by emit_x87_res.c)
+
+typedef struct {
+    u8 base;       // 4 (ESP/RSP) or 5 (EBP/RBP)
+    u8 sz;         // 4 or 8
+    i32 disp;
+    int8_t gpr_alias;  // guest GPR (0..15) holding exact value, or -1
+    int8_t mirror_reg; // ARM64 x10..x15 in TR_WALK_LEGACY32, or -1
+    bool valid;
+    bool hoisted;
+} StkSlot;
+
+static StkSlot stk_cache[MAX_STK_SLOTS];
+static int stk_hoist_cnt;
+static int stk_borrow_limit = LEG32_BORROW_SLOTS;
+static u32 stk_mirror_rr;
+
+static inline bool stk_is_leg32_borrow(void) {
+    return tr_cpl == 3 && tr_compat && (walk_paging_flags & TR_WALK_LEGACY32) && !tr_single_step;
+}
+
+static inline bool stk_is_frame_mem(const Insn *in) {
+    return tr_cpl == 3 && !tr_single_step && in->memop && !in->rm_reg && !in->seg && !in->addr16 &&
+           !in->riprel && !in->no_base && in->no_index && (in->base == 4 || in->base == 5) &&
+           !in->lock && (in->sz == 4 || (!tr_compat && in->sz == 8)) &&
+           in->disp >= -2048 && in->disp <= 2048;
+}
+
+static void stk_cache_forget(void) {
+    for (int i = 0; i < MAX_STK_SLOTS; i++) {
+        stk_cache[i].valid = false;
+        stk_cache[i].hoisted = false;
+        stk_cache[i].gpr_alias = -1;
+        stk_cache[i].mirror_reg = -1;
+    }
+    stk_hoist_cnt = 0;
+    stk_borrow_limit = LEG32_BORROW_SLOTS;
+}
+
+static void stk_cache_forget_non_hoisted(void) {
+    for (int i = 0; i < MAX_STK_SLOTS; i++) {
+        if (stk_cache[i].valid && stk_cache[i].hoisted && stk_cache[i].mirror_reg >= 0) {
+            stk_cache[i].gpr_alias = -1;
+        } else {
+            stk_cache[i].valid = false;
+            stk_cache[i].hoisted = false;
+            stk_cache[i].gpr_alias = -1;
+            stk_cache[i].mirror_reg = -1;
+        }
+    }
+}
+
+static void stk_cache_kill_base(int base) {
+    for (int i = 0; i < MAX_STK_SLOTS; i++) {
+        if (stk_cache[i].valid && stk_cache[i].base == base) {
+            stk_cache[i].valid = false;
+            stk_cache[i].hoisted = false;
+            stk_cache[i].gpr_alias = -1;
+            stk_cache[i].mirror_reg = -1;
+        }
+    }
+}
+
+static void stk_cache_kill_gpr(int r) {
+    if (r == 4 || r == 5)
+        stk_cache_kill_base(r);
+    for (int i = 0; i < MAX_STK_SLOTS; i++) {
+        if (!stk_cache[i].valid)
+            continue;
+        if (stk_cache[i].gpr_alias == r) {
+            stk_cache[i].gpr_alias = -1;
+            if (stk_cache[i].mirror_reg < 0)
+                stk_cache[i].valid = false;
+        }
+    }
+}
+
+static void stk_cache_kill_store_ex(u8 base, i32 disp, u8 sz, bool keep_hoisted) {
+    i64 w0 = disp, w1 = (i64)disp + sz;
+    for (int i = 0; i < MAX_STK_SLOTS; i++) {
+        if (!stk_cache[i].valid)
+            continue;
+        if (stk_cache[i].base != base) {
+            if (keep_hoisted && stk_cache[i].hoisted && stk_cache[i].mirror_reg >= 0) {
+                stk_cache[i].gpr_alias = -1;
+                continue;
+            }
+            // Unknown ESP vs EBP delta: invalidate other stack base conservatively.
+            stk_cache[i].valid = false;
+            stk_cache[i].hoisted = false;
+            stk_cache[i].gpr_alias = -1;
+            stk_cache[i].mirror_reg = -1;
+            continue;
+        }
+        i64 s0 = stk_cache[i].disp, s1 = (i64)stk_cache[i].disp + stk_cache[i].sz;
+        if (w0 < s1 && s0 < w1) {
+            stk_cache[i].valid = false;
+            stk_cache[i].hoisted = false;
+            stk_cache[i].gpr_alias = -1;
+            stk_cache[i].mirror_reg = -1;
+        }
+    }
+}
+
+static void stk_cache_kill_store(u8 base, i32 disp, u8 sz) {
+    stk_cache_kill_store_ex(base, disp, sz, false);
+}
+
+static int stk_cache_find(u8 base, i32 disp, u8 sz) {
+    for (int i = 0; i < MAX_STK_SLOTS; i++) {
+        if (stk_cache[i].valid && stk_cache[i].base == base && stk_cache[i].disp == disp &&
+            stk_cache[i].sz == sz && (stk_cache[i].gpr_alias >= 0 || stk_cache[i].mirror_reg >= 0))
+            return i;
+    }
+    return -1;
+}
+
+static int stk_alloc_slot_idx(void) {
+    for (int i = 0; i < MAX_STK_SLOTS; i++)
+        if (!stk_cache[i].valid)
+            return i;
+    for (int i = 0; i < MAX_STK_SLOTS; i++)
+        if (!stk_cache[i].hoisted)
+            return i;
+    return 0;
+}
+
+static int8_t stk_alloc_mirror_reg(void) {
+    if (!stk_is_leg32_borrow() || stk_hoist_cnt >= stk_borrow_limit)
+        return -1;
+    u32 used = 0;
+    for (int i = 0; i < MAX_STK_SLOTS; i++) {
+        if (stk_cache[i].valid && stk_cache[i].mirror_reg >= LEG32_BORROW_BASE)
+            used |= 1u << (stk_cache[i].mirror_reg - LEG32_BORROW_BASE);
+    }
+    for (int k = stk_hoist_cnt; k < stk_borrow_limit; k++) {
+        if (!(used & (1u << k)))
+            return (int8_t)(LEG32_BORROW_BASE + k);
+    }
+    int avail = stk_borrow_limit - stk_hoist_cnt;
+    int8_t reg = (int8_t)(LEG32_BORROW_BASE + stk_hoist_cnt + (int)(stk_mirror_rr++ % (u32)avail));
+    for (int i = 0; i < MAX_STK_SLOTS; i++) {
+        if (stk_cache[i].valid && stk_cache[i].mirror_reg == reg) {
+            stk_cache[i].mirror_reg = -1;
+            if (stk_cache[i].gpr_alias < 0)
+                stk_cache[i].valid = false;
+        }
+    }
+    return reg;
+}
+
+static void stk_cache_record(u8 base, i32 disp, u8 sz, int gpr, bool emit_mirror) {
+    int idx = stk_cache_find(base, disp, sz);
+    if (idx < 0) {
+        idx = stk_alloc_slot_idx();
+        stk_cache[idx] = (StkSlot){
+            .base = base, .sz = sz, .disp = disp,
+            .gpr_alias = (int8_t)gpr, .mirror_reg = -1, .valid = true, .hoisted = false
+        };
+    } else {
+        stk_cache[idx].gpr_alias = (int8_t)gpr;
+    }
+    if (emit_mirror && stk_is_leg32_borrow() && stk_cache[idx].mirror_reg < 0)
+        stk_cache[idx].mirror_reg = stk_alloc_mirror_reg();
+    if (emit_mirror && stk_cache[idx].mirror_reg >= 0 && stk_cache[idx].mirror_reg != gpr)
+        mov_reg(sz == 8, stk_cache[idx].mirror_reg, gpr);
+}
+
+// Forward intra-span demand check: returns true only when a later instruction in [idx+1..span_end)
+// will actually read (base, disp, sz) from mirror_reg (after orig_gpr is modified, or when orig_gpr < 0).
+static bool stk_slot_needs_mirror(const Insn *list, int idx, int span_end, const bool *is_target,
+                                  u8 base, i32 disp, u8 sz, int orig_gpr) {
+    if (!stk_is_leg32_borrow())
+        return false;
+    bool gpr_alive = (orig_gpr >= 0);
+    i64 s0 = disp, s1 = (i64)disp + sz;
+    for (int k = idx + 1; k < span_end; k++) {
+        if (is_target[k])
+            return false;
+        const Insn *prev = &list[k - 1];
+        if (k > idx + 1 && (is_uncond_term_op(prev->op) || prev->next != list[k].rip))
+            return false;
+        const Insn *n = &list[k];
+        if (n->op == OP_MOV && stk_is_frame_mem(n) && !n->high_reg) {
+            if (n->to_reg) {
+                if (n->base == base && (i32)n->disp == disp && n->sz == sz) {
+                    if (!gpr_alive)
+                        return true;
+                }
+                if (n->reg == base)
+                    return false;
+                if (n->reg == orig_gpr)
+                    gpr_alive = false;
+                continue;
+            }
+            if (n->base != base)
+                return false;
+            i64 w0 = (i32)n->disp, w1 = w0 + n->sz;
+            if (w0 < s1 && s0 < w1)
+                return false;
+            continue;
+        }
+        if (n->op == OP_ALU && stk_is_frame_mem(n) && !n->high_reg) {
+            if (n->to_reg || n->sub == ALU_CMP || n->sub == ALU_TEST) {
+                if (n->base == base && (i32)n->disp == disp && n->sz == sz) {
+                    if (!gpr_alive)
+                        return true;
+                }
+                if (n->to_reg) {
+                    if (n->reg == base)
+                        return false;
+                    if (n->reg == orig_gpr)
+                        gpr_alive = false;
+                }
+                continue;
+            }
+            if (!n->lock && n->sz == 4 &&
+                (n->sub == ALU_ADD || n->sub == ALU_SUB || n->sub == ALU_AND ||
+                 n->sub == ALU_OR || n->sub == ALU_XOR)) {
+                if (n->base != base)
+                    return false;
+                if ((i32)n->disp == disp && sz == 4 && !gpr_alive)
+                    return true;
+                i64 w0 = (i32)n->disp, w1 = w0 + 4;
+                if (w0 < s1 && s0 < w1)
+                    return false;
+                continue;
+            }
+            return false;
+        }
+        if (n->op == OP_INCDEC && stk_is_frame_mem(n) && !n->lock && n->sz == 4) {
+            if (n->base != base)
+                return false;
+            if ((i32)n->disp == disp && sz == 4 && !gpr_alive)
+                return true;
+            i64 w0 = (i32)n->disp, w1 = w0 + 4;
+            if (w0 < s1 && s0 < w1)
+                return false;
+            continue;
+        }
+        switch (n->op) {
+            case OP_NOP:
+            case OP_PREFETCH:
+            case OP_FENCE:
+            case OP_CLC:
+            case OP_STC:
+            case OP_CMC:
+            case OP_CLD:
+            case OP_STD:
+            case OP_JCC:
+            case OP_JMP:
+            case OP_STMXCSR:
+            case OP_LDMXCSR:
+                break;
+            case OP_SSE:
+            case OP_VEX:
+                if (!tr_alignment_keeps(n))
+                    return false;
+                if (n->memop) {
+                    bool is_store = (n->op == OP_SSE && (n->opc == 0x11 || n->opc == 0x13 || n->opc == 0x17 ||
+                                                          n->opc == 0x29 || n->opc == 0x2B || n->opc == 0x7F ||
+                                                          n->opc == 0xD6 || n->opc == 0xE7)) ||
+                                    (n->op == OP_VEX && (n->opc == 0x11 || n->opc == 0x13 || n->opc == 0x17 ||
+                                                          n->opc == 0x29 || n->opc == 0x2B || n->opc == 0x7F ||
+                                                          n->opc == 0xD6 || n->opc == 0xE7 ||
+                                                          (n->vex_map == 2 && (n->opc == 0x8E || n->opc == 0x8F ||
+                                                                                n->opc == 0x90 || n->opc == 0x91 ||
+                                                                                n->opc == 0x92 || n->opc == 0x93))));
+                    if (is_store)
+                        return false;
+                }
+                break;
+            case OP_MOV:
+                if (n->memop && !n->to_reg && !n->rm_reg)
+                    return false;
+                if (n->to_reg || n->rm_reg) {
+                    int dst = n->to_reg ? (n->high_reg ? n->reg - 4 : n->reg)
+                                        : (n->high_rm ? n->rm - 4 : n->rm);
+                    if (dst == base)
+                        return false;
+                    if (dst == orig_gpr)
+                        gpr_alive = false;
+                } else {
+                    return false;
+                }
+                break;
+            case OP_ALU:
+                if (!n->to_reg && !n->rm_reg) {
+                    if (n->sub == ALU_CMP || n->sub == ALU_TEST)
+                        break;
+                    return false;
+                }
+                if (n->sub == ALU_CMP || n->sub == ALU_TEST)
+                    break;
+                if (n->to_reg || n->rm_reg) {
+                    int dst = n->to_reg ? (n->high_reg ? n->reg - 4 : n->reg)
+                                        : (n->high_rm ? n->rm - 4 : n->rm);
+                    if (dst == base)
+                        return false;
+                    if (dst == orig_gpr)
+                        gpr_alive = false;
+                } else {
+                    return false;
+                }
+                break;
+            case OP_INCDEC:
+            case OP_SHIFT:
+            case OP_NEG:
+            case OP_NOT:
+            case OP_SETCC:
+                if (n->rm_reg) {
+                    int dst = n->high_rm ? (n->rm - 4) : n->rm;
+                    if (dst == base)
+                        return false;
+                    if (dst == orig_gpr)
+                        gpr_alive = false;
+                } else {
+                    return false;
+                }
+                break;
+            case OP_CMOV:
+            case OP_IMUL:
+            case OP_BSF:
+            case OP_BSR:
+            case OP_TZCNT:
+            case OP_LZCNT:
+            case OP_POPCNT:
+                if (stk_is_frame_mem(n) && n->base == base && (i32)n->disp == disp && n->sz == sz && !gpr_alive)
+                    return true;
+                // fallthrough
+            case OP_MOVSX:
+                if (n->op == OP_MOVSX && n->sz == 8 && n->srcsz == 4 &&
+                    stk_is_frame_mem(n) && n->base == base && (i32)n->disp == disp && sz == 4 && !gpr_alive)
+                    return true;
+                // fallthrough
+            case OP_MOVZX:
+            case OP_LEA:
+                if (n->reg == base)
+                    return false;
+                if (n->reg == orig_gpr)
+                    gpr_alive = false;
+                break;
+            case OP_BSWAP:
+                if (n->rm == base)
+                    return false;
+                if (n->rm == orig_gpr)
+                    gpr_alive = false;
+                break;
+            case OP_PUSH:
+                if (stk_is_frame_mem(n) && !n->has_imm && !n->sub && n->base == base && (i32)n->disp == disp && n->sz == sz && !gpr_alive)
+                    return true;
+                return false;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+static void stk_cache_record_scratch_mirror(u8 base, i32 disp, u8 sz, int scratch_reg) {
+    if (!stk_is_leg32_borrow())
+        return;
+    int idx = stk_cache_find(base, disp, sz);
+    int8_t m = (idx >= 0 && stk_cache[idx].mirror_reg >= 0) ? stk_cache[idx].mirror_reg : stk_alloc_mirror_reg();
+    if (m < 0)
+        return;
+    if (idx < 0) {
+        idx = stk_alloc_slot_idx();
+        stk_cache[idx] = (StkSlot){
+            .base = base, .sz = sz, .disp = disp,
+            .gpr_alias = -1, .mirror_reg = m, .valid = true, .hoisted = false
+        };
+    } else {
+        stk_cache[idx].gpr_alias = -1;
+        stk_cache[idx].mirror_reg = m;
+    }
+    mov_reg(sz == 8, m, scratch_reg);
+}
+
+static void stk_cache_update_ex(const Insn *in, bool keep_hoisted) {
+    switch (in->op) {
+        case OP_NOP:
+        case OP_PREFETCH:
+        case OP_FENCE:
+        case OP_CLC:
+        case OP_STC:
+        case OP_CMC:
+        case OP_CLD:
+        case OP_STD:
+        case OP_JCC:
+        case OP_JMP:
+        case OP_STMXCSR:
+        case OP_LDMXCSR:
+            return;
+        case OP_SSE:
+        case OP_VEX:
+            if (!tr_alignment_keeps(in)) {
+                if (keep_hoisted) stk_cache_forget_non_hoisted(); else stk_cache_forget();
+                return;
+            }
+            if (in->memop) {
+                bool is_store = (in->op == OP_SSE && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
+                                                      in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
+                                                      in->opc == 0xD6 || in->opc == 0xE7)) ||
+                                (in->op == OP_VEX && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
+                                                      in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
+                                                      in->opc == 0xD6 || in->opc == 0xE7 ||
+                                                      (in->vex_map == 2 && (in->opc == 0x8E || in->opc == 0x8F ||
+                                                                            in->opc == 0x90 || in->opc == 0x91 ||
+                                                                            in->opc == 0x92 || in->opc == 0x93))));
+                if (is_store) {
+                    if (keep_hoisted) stk_cache_forget_non_hoisted(); else stk_cache_forget();
+                }
+            }
+            return;
+        case OP_MOV:
+            if (in->memop && !in->to_reg && !in->rm_reg) {
+                if (stk_is_frame_mem(in))
+                    stk_cache_kill_store_ex(in->base, (i32)in->disp, in->sz, keep_hoisted);
+                else if (keep_hoisted)
+                    stk_cache_forget_non_hoisted();
+                else
+                    stk_cache_forget();
+                return;
+            }
+            if (in->to_reg || in->rm_reg) {
+                int dst = in->to_reg ? (in->high_reg ? in->reg - 4 : in->reg)
+                                     : (in->high_rm ? in->rm - 4 : in->rm);
+                stk_cache_kill_gpr(dst);
+                return;
+            }
+            if (keep_hoisted) stk_cache_forget_non_hoisted(); else stk_cache_forget();
+            return;
+        case OP_ALU:
+            if (!in->to_reg && !in->rm_reg) {
+                if (in->sub == ALU_CMP || in->sub == ALU_TEST)
+                    return;
+                if (stk_is_frame_mem(in))
+                    stk_cache_kill_store_ex(in->base, (i32)in->disp, in->sz, keep_hoisted);
+                else if (keep_hoisted)
+                    stk_cache_forget_non_hoisted();
+                else
+                    stk_cache_forget();
+                return;
+            }
+            if (in->sub == ALU_CMP || in->sub == ALU_TEST)
+                return;
+            if (in->to_reg || in->rm_reg) {
+                int dst = in->to_reg ? (in->high_reg ? in->reg - 4 : in->reg)
+                                     : (in->high_rm ? in->rm - 4 : in->rm);
+                stk_cache_kill_gpr(dst);
+                return;
+            }
+            if (keep_hoisted) stk_cache_forget_non_hoisted(); else stk_cache_forget();
+            return;
+        case OP_INCDEC:
+        case OP_SHIFT:
+        case OP_NEG:
+        case OP_NOT:
+        case OP_SETCC:
+            if (in->rm_reg) {
+                stk_cache_kill_gpr(in->high_rm ? (in->rm - 4) : in->rm);
+                return;
+            }
+            if (stk_is_frame_mem(in))
+                stk_cache_kill_store_ex(in->base, (i32)in->disp, in->sz, keep_hoisted);
+            else if (keep_hoisted)
+                stk_cache_forget_non_hoisted();
+            else
+                stk_cache_forget();
+            return;
+        case OP_MOVZX:
+        case OP_MOVSX:
+        case OP_LEA:
+        case OP_CMOV:
+        case OP_BSF:
+        case OP_BSR:
+        case OP_TZCNT:
+        case OP_LZCNT:
+        case OP_POPCNT:
+        case OP_IMUL:
+            stk_cache_kill_gpr(in->reg);
+            return;
+        case OP_BSWAP:
+            stk_cache_kill_gpr(in->rm);
+            return;
+        case OP_CWD:
+            stk_cache_kill_gpr(2);
+            return;
+        case OP_CBW:
+            stk_cache_kill_gpr(0);
+            return;
+        case OP_MUL:
+        case OP_DIV:
+            stk_cache_kill_gpr(0);
+            stk_cache_kill_gpr(2);
+            return;
+        case OP_SHD:
+            if (in->rm_reg) {
+                stk_cache_kill_gpr(in->rm);
+                return;
+            }
+            if (stk_is_frame_mem(in))
+                stk_cache_kill_store_ex(in->base, (i32)in->disp, in->sz, keep_hoisted);
+            else if (keep_hoisted)
+                stk_cache_forget_non_hoisted();
+            else
+                stk_cache_forget();
+            return;
+        case OP_BT:
+            if (in->sub == 0)
+                return;
+            if (in->rm_reg) {
+                stk_cache_kill_gpr(in->rm);
+                return;
+            }
+            if (stk_is_frame_mem(in))
+                stk_cache_kill_store_ex(in->base, (i32)in->disp, in->sz, keep_hoisted);
+            else if (keep_hoisted)
+                stk_cache_forget_non_hoisted();
+            else
+                stk_cache_forget();
+            return;
+        case OP_MOVBE:
+            if (in->to_reg) {
+                stk_cache_kill_gpr(in->reg);
+                return;
+            }
+            if (stk_is_frame_mem(in))
+                stk_cache_kill_store_ex(in->base, (i32)in->disp, in->sz, keep_hoisted);
+            else if (keep_hoisted)
+                stk_cache_forget_non_hoisted();
+            else
+                stk_cache_forget();
+            return;
+        default:
+            if (keep_hoisted) stk_cache_forget_non_hoisted(); else stk_cache_forget();
+            return;
+    }
+}
+
+static inline void stk_cache_update(const Insn *in) {
+    stk_cache_update_ex(in, false);
+}
+
+static bool stk_cache_safe_in_loop(const Insn *in, u8 base, bool *is_store, i64 *slo, i64 *shi,
+                                   bool *is_nf_store, u8 *nf_width) {
+    *is_store = false;
+    *slo = 0;
+    *shi = 0;
+    *is_nf_store = false;
+    *nf_width = 0;
+    if (in->lock)
+        return false;
+    switch (in->op) {
+        case OP_NOP:
+        case OP_PREFETCH:
+        case OP_FENCE:
+        case OP_CLC:
+        case OP_STC:
+        case OP_CMC:
+        case OP_CLD:
+        case OP_STD:
+        case OP_JCC:
+        case OP_JMP:
+        case OP_LDMXCSR:
+            return true;
+        case OP_SSE:
+        case OP_VEX:
+            if (!tr_alignment_keeps(in))
+                return false;
+            if (in->memop) {
+                bool st = (in->op == OP_SSE && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
+                                                in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
+                                                in->opc == 0xD6 || in->opc == 0xE7)) ||
+                          (in->op == OP_VEX && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
+                                                in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
+                                                in->opc == 0xD6 || in->opc == 0xE7 ||
+                                                (in->vex_map == 2 && (in->opc == 0x8E || in->opc == 0x8F ||
+                                                                      in->opc == 0x90 || in->opc == 0x91 ||
+                                                                      in->opc == 0x92 || in->opc == 0x93))));
+                if (st)
+                    return false;
+            }
+            return true;
+        case OP_MOV:
+            if (in->memop && !in->to_reg && !in->rm_reg) {
+                if (stk_is_frame_mem(in) && in->base == base) {
+                    *is_store = true;
+                    *slo = in->disp;
+                    *shi = (i64)in->disp + in->sz;
+                    return true;
+                }
+                if (in->seg || in->addr16 || in->riprel || in->sz < 1 || in->sz > 8)
+                    return false;
+                *is_nf_store = true;
+                *nf_width = in->sz;
+            }
+            return true;
+        case OP_ALU:
+            if (!in->to_reg && !in->rm_reg && in->sub != ALU_CMP && in->sub != ALU_TEST) {
+                if (stk_is_frame_mem(in) && in->base == base) {
+                    *is_store = true;
+                    *slo = in->disp;
+                    *shi = (i64)in->disp + in->sz;
+                    return true;
+                }
+                if (in->seg || in->addr16 || in->riprel || in->sz < 1 || in->sz > 8)
+                    return false;
+                *is_nf_store = true;
+                *nf_width = in->sz;
+            }
+            return true;
+        case OP_INCDEC:
+        case OP_SHIFT:
+        case OP_NEG:
+        case OP_NOT:
+        case OP_SETCC:
+        case OP_SHD:
+            if (!in->rm_reg) {
+                if (stk_is_frame_mem(in) && in->base == base) {
+                    *is_store = true;
+                    *slo = in->disp;
+                    *shi = (i64)in->disp + in->sz;
+                    return true;
+                }
+                if (in->seg || in->addr16 || in->riprel || in->sz < 1 || in->sz > 8)
+                    return false;
+                *is_nf_store = true;
+                *nf_width = in->sz;
+            }
+            return true;
+        case OP_BT:
+            if (in->sub != 0 && !in->rm_reg) {
+                if (stk_is_frame_mem(in) && in->base == base) {
+                    *is_store = true;
+                    *slo = in->disp;
+                    *shi = (i64)in->disp + in->sz;
+                    return true;
+                }
+                if (in->seg || in->addr16 || in->riprel || in->sz < 1 || in->sz > 8)
+                    return false;
+                *is_nf_store = true;
+                *nf_width = in->sz;
+            }
+            return true;
+        case OP_MOVBE:
+            if (!in->to_reg) {
+                if (stk_is_frame_mem(in) && in->base == base) {
+                    *is_store = true;
+                    *slo = in->disp;
+                    *shi = (i64)in->disp + in->sz;
+                    return true;
+                }
+                if (in->seg || in->addr16 || in->riprel || in->sz < 1 || in->sz > 8)
+                    return false;
+                *is_nf_store = true;
+                *nf_width = in->sz;
+            }
+            return true;
+        case OP_MOVZX:
+        case OP_MOVSX:
+        case OP_LEA:
+        case OP_CMOV:
+        case OP_BSF:
+        case OP_BSR:
+        case OP_TZCNT:
+        case OP_LZCNT:
+        case OP_POPCNT:
+        case OP_IMUL:
+        case OP_BSWAP:
+        case OP_CWD:
+        case OP_CBW:
+        case OP_MUL:
+        case OP_DIV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool stk_insn_can_hit_cache(const Insn *in) {
+    if (in->op == OP_MOV)
+        return !in->high_reg && in->to_reg;
+    if (in->op == OP_ALU)
+        return !in->high_reg && (in->to_reg || in->sub == ALU_CMP || in->sub == ALU_TEST);
+    return in->op == OP_IMUL || in->op == OP_CMOV ||
+           in->op == OP_BSF || in->op == OP_BSR ||
+           in->op == OP_TZCNT || in->op == OP_LZCNT || in->op == OP_POPCNT;
+}
+
+static bool find_unique_inner_loop(const Insn *list, int count, const int *tgt_idx, const int *fall_idx,
+                                   int *out_L, int *out_R) {
+    int L = -1, R = -1;
+    for (int k = 0; k < count; k++) {
+        u8 op = list[k].op;
+        if ((op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) && tgt_idx[k] >= 0 && tgt_idx[k] <= k) {
+            if (L < 0)
+                L = tgt_idx[k];
+            else if (tgt_idx[k] != L)
+                return false;
+            if (k > R)
+                R = k;
+        }
+        if (k + 1 < count && !is_uncond_term_op(op) && list[k].next != list[k + 1].rip &&
+            fall_idx[k] >= 0 && fall_idx[k] <= k) {
+            if (L < 0)
+                L = fall_idx[k];
+            else if (fall_idx[k] != L)
+                return false;
+            if (k > R)
+                R = k;
+        }
+    }
+    if (L < 0 || R <= L)
+        return false;
+    // Enforce single entry at L and no epilogue backedges into [0 .. R].
+    for (int j = 0; j < count; j++) {
+        if (j >= L && j <= R)
+            continue;
+        int t = tgt_idx[j], f = fall_idx[j];
+        if (t > L && t <= R)
+            return false;
+        if (f > L && f <= R)
+            return false;
+        if (j > R && ((t >= 0 && t <= R) || (f >= 0 && f <= R)))
+            return false;
+    }
+    *out_L = L;
+    *out_R = R;
+    return true;
+}
+
+// Tail-duplicate short 1..3-insn diamond merge tails ending in an unconditional flag killer
+// so both incoming arms obtain private straight-line FlagDeopt / shift-alu spans.
+static void duplicate_flag_deopt_diamonds(Insn *list, int *count_io) {
+    for (int dup_pass = 0; dup_pass < 2; dup_pass++) {
+        int n = *count_io;
+        if (n < 4 || n >= MAX_INSNS - 4)
+            break;
+        int tmp_tgt[MAX_INSNS];
+        int ref_cnt[MAX_INSNS];
+        memset(ref_cnt, 0, (size_t)n * sizeof(int));
+        for (int p = 0; p < n; p++) {
+            const Insn *ip = &list[p];
+            tmp_tgt[p] = -1;
+            if (ip->op == OP_JCC || ip->op == OP_JRCXZ || ip->op == OP_JMP) {
+                int ti = idx_of_rip(list, n, ip->target);
+                tmp_tgt[p] = ti;
+                if (ti >= 0)
+                    ref_cnt[ti]++;
+            }
+            if (!is_uncond_term_op(ip->op) && p + 1 < n && ip->next != list[p + 1].rip) {
+                int fi = idx_of_rip(list, n, ip->next);
+                if (fi >= 0)
+                    ref_cnt[fi]++;
+            }
+        }
+        bool did_one = false;
+        for (int j = 1; j < n; j++) {
+            const Insn *jmp = &list[j];
+            if (jmp->op != OP_JMP || ref_cnt[j] != 0)
+                continue;
+            const Insn *prev_j = &list[j - 1];
+            if (is_uncond_term_op(prev_j->op) || prev_j->op == OP_CALL || prev_j->op == OP_CALLI ||
+                prev_j->op == OP_JCC || prev_j->op == OP_JRCXZ || prev_j->riprel ||
+                is_monitor_or_stop_op(prev_j->op) || prev_j->next != jmp->rip)
+                continue;
+            int m = tmp_tgt[j];
+            if (m <= j || m >= n || ref_cnt[m] != 1)
+                continue;
+            if (is_uncond_term_op(list[m - 1].op) || list[m - 1].next != list[m].rip)
+                continue;
+            bool seen_memop = false;
+            int found_k = -1;
+            int max_k = (m + 4 < n) ? (m + 4) : n;
+            for (int k = m; k < max_k; k++) {
+                const Insn *ik = &list[k];
+                if (k > m && (ref_cnt[k] != 0 || ik->rip != list[k - 1].next))
+                    break;
+                if (ik->reads != 0)
+                    break;
+                if (k > m && seen_memop && is_uncond_flag_killer(ik, F_ARITH)) {
+                    found_k = k;
+                    break;
+                }
+                if (k - m >= 3 || !deopt_safe_middle_insn(ik, FDEOPT_INC))
+                    break;
+                seen_memop |= ik->memop;
+            }
+            if (found_k < 0)
+                continue;
+            int tail_end = found_k;
+            if (found_k + 1 < n && ref_cnt[found_k + 1] == 0 &&
+                list[found_k + 1].rip == list[found_k].next &&
+                list[found_k + 1].op == OP_JCC &&
+                list[found_k].op == OP_ALU &&
+                (list[found_k].sub == ALU_CMP || list[found_k].sub == ALU_TEST)) {
+                u64 jtgt = list[found_k + 1].target;
+                bool self_ref = false;
+                for (int t = m; t <= found_k + 1; t++) {
+                    if (list[t].rip == jtgt) {
+                        self_ref = true;
+                        break;
+                    }
+                }
+                if (!self_ref)
+                    tail_end = found_k + 1;
+            }
+            int len = tail_end - m + 1;
+            if (len < 2 || len > 5 || n + len - 1 > MAX_INSNS)
+                continue;
+            Insn tail_buf[5];
+            memcpy(tail_buf, &list[m], (size_t)len * sizeof(Insn));
+            list[j - 1].next = tail_buf[0].rip;
+            memmove(&list[j + len], &list[j + 1], (size_t)(n - (j + 1)) * sizeof(Insn));
+            memcpy(&list[j], tail_buf, (size_t)len * sizeof(Insn));
+            *count_io = n + len - 1;
+            did_one = true;
+            break;
+        }
+        if (!did_one)
+            break;
+    }
+}
+
+static inline bool mmx_overwrites_blind(const Insn *in, int mm) {
+    return in->op == OP_SSE && in->sub == 0 && in->pfx == 0 &&
+           ((in->opc == 0x6F && (in->reg & 7) == mm && (!in->rm_reg || (in->rm & 7) != mm)) ||
+            (in->opc == 0x6E && (in->reg & 7) == mm));
+}
+
+static inline bool mmx_spill_safe_tail_op(u8 op) {
+    return op == OP_ALU || op == OP_INCDEC || op == OP_MOV || op == OP_LEA ||
+           op == OP_NOP || op == OP_SHIFT;
+}
+
+static void detect_peel_mmx_loop_spill(const Insn *list, int loop_L, int loop_R, int count,
+                                       const int *tgt_idx, const bool *is_target,
+                                       int *out_mm, int *out_tail_idx) {
+    *out_mm = -1;
+    *out_tail_idx = -1;
+    if (loop_R + 1 >= count || list[loop_R].op != OP_JCC || tgt_idx[loop_R] != loop_L ||
+        list[loop_R].next != list[loop_R + 1].rip)
+        return;
+    for (int k = loop_L + 1; k < loop_R; k++) {
+        u8 op = list[k].op;
+        if (is_target[k] || op == OP_JCC || op == OP_JRCXZ || op == OP_JMP)
+            return;
+    }
+    if (list[loop_L].op != OP_SSE || list[loop_L].sub != 0 || list[loop_L].pfx != 0 ||
+        (list[loop_L].opc != 0x6F && list[loop_L].opc != 0x6E))
+        return;
+    int mm = list[loop_L].reg & 7;
+    if (!mmx_overwrites_blind(&list[loop_L], mm))
+        return;
+    int tail_store = -1;
+    for (int k = loop_R - 1; k > loop_L; k--) {
+        if (list[k].op == OP_SSE) {
+            if (list[k].sub == 0 && list[k].pfx == 0 && list[k].opc == 0x7F &&
+                !list[k].rm_reg && (list[k].reg & 7) == mm)
+                tail_store = k;
+            break;
+        }
+        if (!mmx_spill_safe_tail_op(list[k].op))
+            return;
+    }
+    if (tail_store <= loop_L)
+        return;
+    int prev_w = -1;
+    if (tr_insn_is_mmx_op(&list[tail_store - 1], &prev_w) && prev_w == mm) {
+        *out_mm = mm;
+        *out_tail_idx = tail_store - 1;
+    }
+}
+
 static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool single) {
     (void)view;
     u64 t0 = tr_timing ? mach_absolute_time() : 0;
@@ -1822,11 +3804,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
 
     u64 page1_va = (walk_paging_flags & TR_WALK_LEGACY32) ? (u32)(page + 4096) : (page + 4096);
     bool no_reuse_block = false;
-    if (!single && tr_compat && count > 0 && count < MAX_INSNS && res.frames[1] == ~0ULL)
+    if (!single && (tr_compat || tr_cpl == 3) && count > 0 && count < MAX_INSNS && res.frames[1] == ~0ULL)
         expand_forward_dag(list, &count, key, rip, page);
+    if (!single && tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live && count >= 4 && count < MAX_INSNS - 4)
+        duplicate_flag_deopt_diamonds(list, &count);
 
     // Recognize MSVC _ftol2_sse fast path callees (same-page or cross-page) for 32-bit resident folding.
-    if (tr_compat && !single && tr_x87_resident && !(key & KEY_DOMAIN) && !cfg.all_flags_live && !tr_precise_flags) {
+    if (tr_compat && !single && tr_x87_resident && !(key & KEY_DOMAIN) && !cfg.all_flags_live) {
         for (int k = 0; k < count; k++) {
             Insn *in = &list[k];
             if (in->op != OP_CALL || in->sub != 0)
@@ -1955,13 +3939,258 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         }
     }
 
+    static u8 arch_live_after[MAX_INSNS], arch_live_before[MAX_INSNS];
+    if (cfg.all_flags_live) {
+        memset(arch_live_after, F_ARITH, (size_t)count);
+        memset(arch_live_before, F_ARITH, (size_t)count);
+    } else {
+        memset(arch_live_after, 0, (size_t)count);
+        memset(arch_live_before, 0, (size_t)count);
+        bool changed = true;
+        for (int pass = 0; pass < 8 && changed; pass++) {
+            changed = false;
+            for (int i = count - 1; i >= 0; i--) {
+                const Insn *in = &list[i];
+                u8 out_f;
+                if (in->op == OP_JMP) {
+                    out_f = tgt_idx[i] >= 0 ? arch_live_before[tgt_idx[i]] : ext_tgt_live[i];
+                } else if (is_uncond_term_op(in->op) || in->op == OP_CALLI) {
+                    out_f = F_ARITH;
+                } else if (in->op == OP_CALL && in->sub == CALL_SUB_FTOL2_SSE) {
+                    out_f = fall_idx[i] >= 0 ? arch_live_before[fall_idx[i]] : ext_fall_live[i];
+                } else if (in->op == OP_CALL) {
+                    out_f = ext_tgt_live[i];
+                } else if (in->op == OP_JCC || in->op == OP_JRCXZ) {
+                    u8 f = fall_idx[i] >= 0 ? arch_live_before[fall_idx[i]] : ext_fall_live[i];
+                    u8 t = tgt_idx[i] >= 0 ? arch_live_before[tgt_idx[i]] : ext_tgt_live[i];
+                    out_f = f | t;
+                } else {
+                    out_f = fall_idx[i] >= 0 ? arch_live_before[fall_idx[i]] : ext_fall_live[i];
+                }
+                u8 lb = (in->op == OP_CALL && in->sub == CALL_SUB_FTOL2_SSE)
+                            ? 0
+                            : (u8)((out_f & ~in->writes) | in->reads);
+                if (out_f != arch_live_after[i] || lb != arch_live_before[i]) {
+                    arch_live_after[i] = out_f;
+                    arch_live_before[i] = lb;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            memset(arch_live_after, F_ARITH, (size_t)count);
+            memset(arch_live_before, F_ARITH, (size_t)count);
+        }
+    }
+
+    static u8 muldiv_hi_live[MAX_INSNS];
+    compute_muldiv_hi_live(list, count, is_target, muldiv_hi_live);
+
+    static u16 zext32_before[MAX_INSNS];
+    if (tr_compat || single) {
+        memset(zext32_before, 0, (size_t)count * sizeof(u16));
+    } else {
+        static bool zseen[MAX_INSNS];
+        for (int i = 0; i < count; i++) {
+            zext32_before[i] = i == 0 ? 0 : 0xFFFFu;
+            zseen[i] = (i == 0);
+        }
+        bool zchg = true;
+        for (int pass = 0; pass < 8 && zchg; pass++) {
+            zchg = false;
+            for (int i = 0; i < count; i++) {
+                if (!zseen[i])
+                    continue;
+                const Insn *in = &list[i];
+                u16 m = zext32_before[i];
+                u16 out = 0;
+                switch (in->op) {
+                    case OP_NOP:
+                    case OP_JCC:
+                    case OP_JMP:
+                    case OP_RET:
+                    case OP_FENCE:
+                    case OP_PREFETCH:
+                    case OP_CLFLUSH:
+                        out = m;
+                        break;
+                    case OP_JRCXZ:
+                        out = (in->sub == 0) ? m : (u16)(m & ~(1u << 1));
+                        break;
+                    case OP_BT:
+                        if (in->sub == 0)
+                            out = m;
+                        else if (in->rm_reg) {
+                            int r = in->high_rm ? (in->rm - 4) : in->rm;
+                            out = (!in->high_rm && in->sz == 4) ? (u16)(m | (1u << r)) : (u16)(m & ~(1u << r));
+                        } else
+                            out = m;
+                        break;
+                    case OP_PUSH:
+                        out = (u16)(m & ~(1u << 4));
+                        break;
+                    case OP_POP:
+                        out = (u16)(m & ~((1u << 4) | (in->rm_reg ? (1u << (in->high_rm ? (in->rm - 4) : in->rm)) : 0u)));
+                        break;
+                    case OP_MOV: {
+                        if (!in->to_reg && !in->rm_reg) {
+                            out = m;
+                            break;
+                        }
+                        int rd = in->to_reg ? in->reg : in->rm;
+                        bool hi = in->to_reg ? in->high_reg : in->high_rm;
+                        if (!hi && in->sz == 4) {
+                            out = (u16)(m | (1u << rd));
+                        } else if (!hi && in->sz == 8) {
+                            if (in->has_imm)
+                                out = ((u64)in->imm <= 0xFFFFFFFFULL) ? (u16)(m | (1u << rd)) : (u16)(m & ~(1u << rd));
+                            else if (in->rm_reg) {
+                                int rs = in->to_reg ? in->rm : in->reg;
+                                bool rhi = in->to_reg ? in->high_rm : in->high_reg;
+                                out = (!rhi && ((m >> rs) & 1u)) ? (u16)(m | (1u << rd)) : (u16)(m & ~(1u << rd));
+                            } else
+                                out = (u16)(m & ~(1u << rd));
+                        } else {
+                            int r = hi ? (rd - 4) : rd;
+                            out = (u16)(m & ~(1u << r));
+                        }
+                        break;
+                    }
+                    case OP_MOVZX:
+                        out = (in->sz == 4 || (in->sz == 8 && in->srcsz <= 4))
+                                  ? (u16)(m | (1u << in->reg))
+                                  : (u16)(m & ~(1u << in->reg));
+                        break;
+                    case OP_MOVSX:
+                    case OP_LEA:
+                    case OP_IMUL:
+                    case OP_POPCNT:
+                    case OP_TZCNT:
+                    case OP_LZCNT:
+                        out = (in->sz == 4) ? (u16)(m | (1u << in->reg)) : (u16)(m & ~(1u << in->reg));
+                        break;
+                    case OP_BSWAP:
+                        out = (in->sz == 4) ? (u16)(m | (1u << in->rm)) : (u16)(m & ~(1u << in->rm));
+                        break;
+                    case OP_CRC32:
+                        out = (u16)(m | (1u << in->reg));
+                        break;
+                    case OP_ALU: {
+                        if (in->sub == ALU_CMP || in->sub == ALU_TEST || (!in->to_reg && !in->rm_reg)) {
+                            out = m;
+                            break;
+                        }
+                        int rd = in->to_reg ? in->reg : in->rm;
+                        bool hi = in->to_reg ? in->high_reg : in->high_rm;
+                        if (!hi && in->sz == 4)
+                            out = (u16)(m | (1u << rd));
+                        else if (!hi && in->sz == 8 && in->sub == ALU_AND && in->has_imm && (u64)in->imm <= 0xFFFFFFFFULL)
+                            out = (u16)(m | (1u << rd));
+                        else {
+                            int r = hi ? (rd - 4) : rd;
+                            out = (u16)(m & ~(1u << r));
+                        }
+                        break;
+                    }
+                    case OP_INCDEC:
+                    case OP_NEG:
+                    case OP_NOT:
+                    case OP_SHIFT:
+                    case OP_SHD:
+                        if (!in->rm_reg) {
+                            out = m;
+                        } else {
+                            int r = in->high_rm ? (in->rm - 4) : in->rm;
+                            if (!in->high_rm && in->sz == 4)
+                                out = (u16)(m | (1u << r));
+                            else if (!in->high_rm && in->op == OP_SHIFT && in->sz == 8 &&
+                                     in->sub == SH_SHR && in->has_imm && (in->imm & 63) >= 32)
+                                out = (u16)(m | (1u << r));
+                            else
+                                out = (u16)(m & ~(1u << r));
+                        }
+                        break;
+                    case OP_SETCC:
+                        if (!in->rm_reg)
+                            out = m;
+                        else {
+                            int r = in->high_rm ? (in->rm - 4) : in->rm;
+                            out = (u16)(m & ~(1u << r));
+                        }
+                        break;
+                    case OP_CMOV:
+                    case OP_BSF:
+                    case OP_BSR:
+                        out = (u16)(m & ~(1u << in->reg));
+                        break;
+                    case OP_SSE:
+                    case OP_VEX:
+                        out = tr_alignment_keeps(in) ? m : 0;
+                        break;
+                    default:
+                        out = 0;
+                        break;
+                }
+                int succ[2] = {tgt_idx[i], fall_idx[i]};
+                for (int si = 0; si < 2; si++) {
+                    int s = succ[si];
+                    if (s < 0)
+                        continue;
+                    if (!zseen[s]) {
+                        zext32_before[s] = out;
+                        zseen[s] = true;
+                        zchg = true;
+                    } else {
+                        u16 nw = (u16)(zext32_before[s] & out);
+                        if (nw != zext32_before[s]) {
+                            zext32_before[s] = nw;
+                            zchg = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (zchg) {
+            memset(zext32_before, 0, (size_t)count * sizeof(u16));
+        } else {
+            for (int i = 0; i < count; i++)
+                if (!zseen[i])
+                    zext32_before[i] = 0;
+        }
+    }
+
     block_insns = list;
     insn_total = count;
     pend_count = 0;
     fwd_count = 0;
+    l1_miss_count = 0;
+    stack_run_count = 0;
+    bool tr_osxsave_checked = false;
     u32 *start = tr_cc;
     if (ctx_ptr->vcpu_count > 1) // a kill patches the entry word under peers running it: nop to svc is a change the architecture allows, an arbitrary word isn't
         E(0xD503201Fu);
+    u32 first_deopt_part = cur_part ? (OFF_FLAG_DEOPT2 - OFF_FLAG_DEOPT) / sizeof(FlagDeopt) : 0;
+    u32 max_deopt_part = (u32)(cur_part ? FLAG_DEOPT_ENTRIES_1 : FLAG_DEOPT_ENTRIES);
+    u32 deopt0 = flag_deopt_used[cur_part];
+    u32 deopt_cnt = 0;
+    bool deopt_active = false;
+    int deopt_kill = -1;
+    FlagDeopt deopt_cur;
+    memset(&deopt_cur, 0, sizeof deopt_cur);
+    bool mmx_deopt_active = false;
+    int mmx_deopt_kill = -1;
+    FlagDeopt mmx_deopt_cur;
+    memset(&mmx_deopt_cur, 0, sizeof mmx_deopt_cur);
+
+    typedef struct {
+        u32 *cbz_site;
+        u64 target;
+        int target_idx;
+        bool is_dec;
+    } IncDecExit;
+    IncDecExit incdec_exits[MAX_PENDING];
+    int incdec_exit_count = 0;
+
     u32 map0 = pc_map_used[cur_part];
     u32 first_map_part = cur_part ? (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap) : 0;
     u32 max_pcmap_part = (u32)(cur_part ? PCMAP_ENTRIES_1 : PCMAP_ENTRIES);
@@ -1969,32 +4198,475 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     int last_op = -1;
     tr_alignment_forget();
     tr_track_forget();
+    tr_ad_cache_set_enabled(true);
+    stk_cache_forget();
+    tr_sse_state_forget();
     tr_ad_page = ~0ULL;
+    u16 byte_mask_xmm = 0;
+
+    int loop_L = -1, loop_R = -1;
+    bool has_unique_loop = !single && find_unique_inner_loop(list, count, tgt_idx, fall_idx, &loop_L, &loop_R);
+
+    // 1-iteration inner-loop peeling: if [loop_L..loop_R] has a unique loop header and preserves
+    // prefix-verified alignment checks and/or MMX/NEON state across iterations, emit iteration 0
+    // once and jump backedges to an optimized fast loop body [loop_L..loop_R].
+    bool peel_self_loop = false;
+    AlignSnapshot peel_align = {0};
+    bool peel_neon_touched = false;
+    bool peel_mmx_entered = false;
+    u8 peel_mmx_exp_mask = 0;
+    typedef struct {
+        u8 base;
+        u8 reg;
+        i32 disp;
+        int first_idx;
+    } PeelStkSlot;
+    PeelStkSlot peel_stk[5];
+    int peel_stk_cnt = 0;
+    bool peel_stk_guarded = false;
+    u8 peel_stk_guard_base = 0;
+    i32 peel_stk_min_off = 0;
+    bool peel_stk_nf_mask[MAX_INSNS];
+    memset(peel_stk_nf_mask, 0, (size_t)count * sizeof(bool));
+    typedef struct {
+        u32 *cbz_site;
+        u32 *ret_site;
+        u8 active_cnt;
+    } PeelStkReload;
+    PeelStkReload peel_stk_reloads[32];
+    int peel_stk_reload_count = 0;
+    bool peel_hdr_deopt_ok = false;
+    FlagDeopt peel_hdr_fd = {0};
+    int peel_hdr_kill = -1;
+    u8 peel_hdr_flive = 0;
+    if (has_unique_loop && (loop_R - loop_L + 1) >= 2 && (loop_R - loop_L + 1) <= 64 &&
+        (pc_map_used[cur_part] + (u32)(count + (loop_R - loop_L + 1) + 8) <= first_map_part + max_pcmap_part)) {
+        int backL_cnt = 0;
+        bool ok = true;
+        for (int k = loop_L; k <= loop_R; k++) {
+            u8 op = list[k].op;
+            if (op == OP_CALL || op == OP_CALLI || op == OP_JMPI || op == OP_RET ||
+                op == OP_X87 || op == OP_STRING || op == OP_PUSH || op == OP_POP ||
+                op == OP_PUSHA || op == OP_LEAVE || op == OP_ENTER ||
+                op == OP_POPF || op == OP_BAD || op == OP_UD || is_monitor_or_stop_op(op)) {
+                ok = false;
+                break;
+            }
+            if (op == OP_JCC || op == OP_JRCXZ || op == OP_JMP) {
+                if (tgt_idx[k] == loop_L)
+                    backL_cnt++;
+                else if (tgt_idx[k] >= 0 && (tgt_idx[k] < loop_L || (tgt_idx[k] > loop_L && tgt_idx[k] <= k))) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (k + 1 < count && !is_uncond_term_op(op) && list[k].next != list[k + 1].rip && fall_idx[k] == loop_L)
+                backL_cnt++;
+        }
+        if (ok && backL_cnt > 0 && backL_cnt <= 16) {
+            tr_alignment_forget();
+            bool prefix_open = true;
+            for (int k = loop_L; k <= loop_R; k++) {
+                const Insn *kin = &list[k];
+                if (k > loop_L && is_target[k])
+                    prefix_open = false;
+                int w_mm = -1;
+                bool is_mmx = tr_insn_is_mmx_op(kin, &w_mm);
+                if (prefix_open) {
+                    int bits = 0;
+                    if (tr_insn_checked_align(kin, &bits))
+                        tr_alignment_record_entry(kin, bits);
+                    if ((kin->op == OP_SSE && kin->sub != 5) || kin->op == OP_VEX)
+                        peel_neon_touched = true;
+                    if (is_mmx) {
+                        peel_mmx_entered = true;
+                        if (w_mm >= 0)
+                            peel_mmx_exp_mask |= (u8)(1u << w_mm);
+                    }
+                }
+                if (kin->op == OP_JCC || kin->op == OP_JRCXZ || kin->op == OP_JMP)
+                    prefix_open = false;
+                tr_alignment_update(kin);
+                if ((kin->op == OP_SSE && kin->sub == 0 && kin->pfx == 0 && kin->opc == 0x77) ||
+                    kin->op == OP_X87 || kin->op == OP_VEX) {
+                    peel_mmx_entered = false;
+                    peel_mmx_exp_mask = 0;
+                }
+            }
+            tr_alignment_save(&peel_align);
+            if (peel_align.count > 0 || peel_mmx_entered)
+                peel_self_loop = true;
+            tr_alignment_forget();
+
+            // 32-bit x86 (TR_WALK_LEGACY32): hoist loop-invariant 32-bit [ESP/EBP+disp] reads into x10..x14 (or x10..x13 + x15 alias guard).
+            if (stk_is_leg32_borrow() && (loop_R - loop_L + 1) <= 48) {
+                static const u8 cand_bases[2] = {5, 4};
+                int best_nf = 999;
+                for (int bi = 0; bi < 2; bi++) {
+                    u8 B = cand_bases[bi];
+                    bool base_ok = true;
+                    bool has_progress = false;
+                    i64 store_lo[48], store_hi[48];
+                    int nstores = 0;
+                    int nf_store_count = 0;
+                    u8 nf_max_width = 0;
+                    bool nf_mask[48];
+                    memset(nf_mask, 0, sizeof(nf_mask));
+                    tr_alignment_forget();
+                    for (int k = loop_L; k <= loop_R; k++) {
+                        const Insn *kin = &list[k];
+                        if (insn_may_write_gpr(kin, B)) {
+                            base_ok = false;
+                            break;
+                        }
+                        bool is_st = false, is_nf_st = false;
+                        u8 nf_w = 0;
+                        i64 slo = 0, shi = 0;
+                        if (!stk_cache_safe_in_loop(kin, B, &is_st, &slo, &shi, &is_nf_st, &nf_w)) {
+                            base_ok = false;
+                            break;
+                        }
+                        if (is_st) {
+                            store_lo[nstores] = slo;
+                            store_hi[nstores] = shi;
+                            nstores++;
+                            has_progress = true;
+                        }
+                        if (is_nf_st) {
+                            nf_mask[k - loop_L] = true;
+                            nf_store_count++;
+                            if (nf_w > nf_max_width)
+                                nf_max_width = nf_w;
+                            has_progress = true;
+                        }
+                        if (!has_progress &&
+                            (kin->op == OP_INCDEC || kin->op == OP_SHIFT || kin->op == OP_LEA ||
+                             kin->op == OP_IMUL || kin->op == OP_NEG || kin->op == OP_NOT ||
+                             (kin->op == OP_ALU && kin->sub != ALU_CMP && kin->sub != ALU_TEST))) {
+                            for (int r = 0; r < 8; r++) {
+                                if (r != B && insn_may_write_gpr(kin, r)) {
+                                    has_progress = true;
+                                    break;
+                                }
+                            }
+                        }
+                        tr_alignment_update(kin);
+                    }
+                    tr_alignment_forget();
+                    if (!base_ok || !has_progress || nf_store_count > 4)
+                        continue;
+                    int max_cand = (nf_store_count > 0) ? 4 : 5;
+                    PeelStkSlot cand[5];
+                    int ncand = 0;
+                    for (int k = loop_L; k <= loop_R && ncand < max_cand; k++) {
+                        const Insn *kin = &list[k];
+                        if (k > loop_L && is_target[k])
+                            break;
+                        if (stk_is_frame_mem(kin) && kin->base == B && kin->sz == 4 && stk_insn_can_hit_cache(kin)) {
+                            i32 d = (i32)kin->disp;
+                            bool enc_ok = (d >= 0 && !(d & 3) && d < 16384) || (d >= -256 && d < 256);
+                            if (enc_ok) {
+                                bool alias = false;
+                                for (int s = 0; s < nstores; s++) {
+                                    if ((i64)d < store_hi[s] && store_lo[s] < (i64)d + 4) {
+                                        alias = true;
+                                        break;
+                                    }
+                                }
+                                bool dup = false;
+                                for (int c = 0; c < ncand; c++) {
+                                    if (cand[c].disp == d) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!alias && !dup) {
+                                    cand[ncand] = (PeelStkSlot){
+                                        .base = B,
+                                        .reg = (u8)(LEG32_BORROW_BASE + ncand),
+                                        .disp = d,
+                                        .first_idx = k,
+                                    };
+                                    ncand++;
+                                }
+                            }
+                        }
+                        if (kin->op == OP_JMP ||
+                            ((kin->op == OP_JCC || kin->op == OP_JRCXZ) && tgt_idx[k] >= loop_L && tgt_idx[k] <= loop_R) ||
+                            (k + 1 < count && !is_uncond_term_op(kin->op) && kin->next != list[k + 1].rip && fall_idx[k] == loop_L))
+                            break;
+                    }
+                    if (ncand == 0)
+                        continue;
+                    i32 cand_min_off = 0;
+                    if (nf_store_count > 0) {
+                        int total_reads = 0;
+                        for (int k = loop_L; k <= loop_R; k++) {
+                            const Insn *kin = &list[k];
+                            if (stk_is_frame_mem(kin) && kin->base == B && kin->sz == 4 && stk_insn_can_hit_cache(kin)) {
+                                for (int c = 0; c < ncand; c++) {
+                                    if (cand[c].disp == (i32)kin->disp) {
+                                        total_reads++;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (total_reads < nf_store_count * 2 && !(ncand >= 2 && nf_store_count <= 2))
+                            continue;
+                        i32 min_disp = cand[0].disp, max_end = cand[0].disp + 4;
+                        for (int c = 1; c < ncand; c++) {
+                            if (cand[c].disp < min_disp) min_disp = cand[c].disp;
+                            if (cand[c].disp + 4 > max_end) max_end = cand[c].disp + 4;
+                        }
+                        cand_min_off = min_disp - ((i32)nf_max_width - 1);
+                        if (max_end - cand_min_off > 4096 || cand_min_off < -4095 || cand_min_off > 4095)
+                            continue;
+                    }
+                    if (ncand > peel_stk_cnt || (ncand == peel_stk_cnt && nf_store_count < best_nf)) {
+                        memcpy(peel_stk, cand, (size_t)ncand * sizeof(cand[0]));
+                        peel_stk_cnt = ncand;
+                        peel_stk_guarded = (nf_store_count > 0);
+                        peel_stk_guard_base = B;
+                        peel_stk_min_off = cand_min_off;
+                        best_nf = nf_store_count;
+                        for (int k = loop_L; k <= loop_R; k++)
+                            peel_stk_nf_mask[k] = nf_mask[k - loop_L];
+                    }
+                }
+                if (peel_stk_cnt > 0)
+                    peel_self_loop = true;
+            }
+            // 19A: peeled-loop backedge CMP/TEST + JCC FlagDeopt across [loop_R-1..loop_R] -> loop_L
+            if (!single && tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                backL_cnt == 1 && !is_target[loop_R] && loop_R - loop_L >= 2 && loop_R - loop_L <= 48 &&
+                deopt_cnt + (u32)(2 * (loop_R - loop_L + 2) + 8) <= 255u &&
+                flag_deopt_used[cur_part] + (u32)(2 * (loop_R - loop_L + 2) + 8) <= first_deopt_part + max_deopt_part &&
+                pc_map_used[cur_part] + 8u < first_map_part + max_pcmap_part &&
+                (u32)(tr_cc - start) < 40000u) {
+                const Insn *cmp_in = &list[loop_R - 1];
+                const Insn *jcc_in = &list[loop_R];
+                if (cmp_in->next == jcc_in->rip &&
+                    cmp_in->op == OP_ALU && (cmp_in->sub == ALU_CMP || cmp_in->sub == ALU_TEST) &&
+                    !cmp_in->lock && !cmp_in->memop && jcc_in->op == OP_JCC &&
+                    tgt_idx[loop_R] == loop_L && jcc_in->cc != 10 && jcc_in->cc != 11 &&
+                    x86_to_arm_cc[jcc_in->cc] >= 0 && live_after[loop_R] != 0) {
+                    u8 tlive = live_before[loop_L];
+                    u8 flive = (fall_idx[loop_R] >= 0) ? live_before[fall_idx[loop_R]] : ext_fall_live[loop_R];
+                    if (tlive == 0 && flive != 0) {
+                        peel_hdr_flive = flive;
+                        peel_hdr_kill = -1;
+                        peel_hdr_deopt_ok = true;
+                        peel_self_loop = true;
+                    } else if (tlive != 0 && arch_live_before[loop_L] == 0) {
+                        u8 hdr_ms = 0;
+                        bool hdr_spf = false, hdr_saf = false;
+                        if (build_cmp_test_deopt(cmp_in, &peel_hdr_fd, &hdr_ms) && !hdr_ms) {
+                            int hdr_span_end = loop_L + 1;
+                            while (hdr_span_end < loop_R - 1 && !is_target[hdr_span_end] &&
+                                   list[hdr_span_end].rip == list[hdr_span_end - 1].next)
+                                hdr_span_end++;
+                            int hk = find_flag_deopt_kill_ex(list, loop_L, hdr_span_end, hdr_span_end - 1, live_before,
+                                                             page, list, count, cmp_in->writes, false, false,
+                                                             &peel_hdr_fd, &hdr_spf, &hdr_saf);
+                            if (hk >= loop_L && hk < hdr_span_end && !hdr_spf && !hdr_saf) {
+                                peel_hdr_kill = hk;
+                                peel_hdr_flive = flive;
+                                peel_hdr_deopt_ok = true;
+                                peel_self_loop = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    int peel_mmx_loop_spill_mm = -1;
+    int peel_mmx_loop_tail_idx = -1;
+    if (peel_self_loop && peel_mmx_entered && !cfg.all_flags_live &&
+        (!tr_precise_flags || !tr_no_flag_deopt)) {
+        detect_peel_mmx_loop_spill(list, loop_L, loop_R, count, tgt_idx, is_target,
+                                   &peel_mmx_loop_spill_mm, &peel_mmx_loop_tail_idx);
+    }
+
+    typedef struct {
+        int lo, hi;
+        u8 kind; // 0 = normal/prologue, 1 = peel_pass0, 2 = peel_pass1, 3 = epilogue
+    } TrPhase;
+    TrPhase phases[4];
+    int nphases = 0;
+    if (peel_self_loop) {
+        if (loop_L > 0)
+            phases[nphases++] = (TrPhase){0, loop_L - 1, 0};
+        phases[nphases++] = (TrPhase){loop_L, loop_R, 1};
+        phases[nphases++] = (TrPhase){loop_L, loop_R, 2};
+        if (loop_R + 1 < count)
+            phases[nphases++] = (TrPhase){loop_R + 1, count - 1, 3};
+    } else {
+        phases[nphases++] = (TrPhase){0, count - 1, 0};
+    }
+
+    peel_fix_count = 0;
+    u32 *mmx_epilogue_fix_site = NULL;
     u32 *run_done = NULL;
     int run_end = -1;
-    for (int i = 0; i < count; i++) {
-        const Insn *in = &list[i];
-        insn_arm[i] = tr_cc;
-        // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
-        bool joined = is_target[i] || !tr_alignment_keeps(in);
-        bool cfg_join = is_target[i];
-        if (joined) {
-            tr_alignment_forget();
+    for (int ph = 0; ph < nphases; ph++) {
+        int ph_lo = phases[ph].lo, ph_hi = phases[ph].hi;
+        u8 ph_kind = phases[ph].kind;
+        tr_peel_pass0 = (ph_kind == 1);
+        tr_peel_loop_rip = (ph_kind == 1) ? list[loop_L].rip : 0;
+        tr_peel_phase_lo = ph_lo;
+
+        if (ph_kind == 2) {
+            deopt_active = false;
+            deopt_kill = -1;
+            mmx_deopt_active = false;
+            mmx_deopt_kill = -1;
+            u32 *fast_entry = tr_cc;
+            for (int pf = 0; pf < peel_fix_count; pf++)
+                fix(peel_fix[pf].site, peel_fix[pf].form, fast_entry);
+            peel_fix_count = 0;
+            last_arm = NULL;
             tr_ad_page = ~0ULL;
-        }
-        if (cfg_join)
+            tr_osxsave_checked = false;
             tr_track_forget();
-        if (last_arm)
-            stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
-        last_arm = tr_cc;
-        last_op = in->op;
-        stats.op_insns[in->op & 127]++;
-        pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
-        pc_map[pc_map_used[cur_part]].rip_off = (u16)(in->rip - rip);
-        pc_map_used[cur_part]++;
-        stats.insns++;
+            byte_mask_xmm = 0;
+            tr_sse_state_forget();
+            tr_sse_set_neon_touched(peel_neon_touched);
+            tr_sse_set_mmx_state(peel_mmx_entered, peel_mmx_exp_mask);
+            tr_alignment_restore(&peel_align);
+            stk_cache_forget();
+            for (int h = 0; h < peel_stk_cnt; h++) {
+                stk_cache[h] = (StkSlot){
+                    .base = peel_stk[h].base, .sz = 4, .disp = peel_stk[h].disp,
+                    .gpr_alias = -1, .mirror_reg = (int8_t)peel_stk[h].reg,
+                    .valid = true, .hoisted = true
+                };
+            }
+            stk_hoist_cnt = peel_stk_cnt;
+            stk_borrow_limit = peel_stk_guarded ? (LEG32_BORROW_SLOTS - 1) : LEG32_BORROW_SLOTS;
+            if (peel_hdr_deopt_ok && peel_hdr_kill >= loop_L &&
+                (u32)(fast_entry - start) < 65000u && deopt_cnt < 255u &&
+                flag_deopt_used[cur_part] < first_deopt_part + max_deopt_part) {
+                deopt_cur = peel_hdr_fd;
+                deopt_cur.arm_lo = (u16)(fast_entry - start);
+                deopt_kill = peel_hdr_kill;
+                deopt_active = true;
+            }
+            run_done = NULL;
+            run_end = -1;
+        } else if (ph_kind == 3 && peel_self_loop) {
+            // Entering epilogue after either Pass 0 or Pass 1: reset straight-line invariants.
+            deopt_active = false;
+            deopt_kill = -1;
+            mmx_deopt_active = false;
+            mmx_deopt_kill = -1;
+            if (peel_mmx_loop_spill_mm >= 0) {
+                if (mmx_epilogue_fix_site) {
+                    fix(mmx_epilogue_fix_site, 1, tr_cc);
+                    mmx_epilogue_fix_site = NULL;
+                }
+                u32 epi_lo = (u32)(tr_cc - start);
+                tr_emit_mm_store_d28(peel_mmx_loop_spill_mm);
+                if (tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                    deopt_cnt < 255u && flag_deopt_used[cur_part] < first_deopt_part + max_deopt_part) {
+                    u32 epi_hi = (u32)(tr_cc - start);
+                    if (epi_hi > epi_lo && epi_hi <= 65535u) {
+                        FlagDeopt fd = {
+                            .arm_lo = (u16)epi_lo,
+                            .arm_hi = (u16)epi_hi,
+                            .op = FDEOPT_MMX_SPILL,
+                            .dst = (u8)peel_mmx_loop_spill_mm,
+                        };
+                        flag_deopt[flag_deopt_used[cur_part]++] = fd;
+                        deopt_cnt++;
+                    }
+                }
+            }
+            last_arm = NULL;
+            tr_ad_page = ~0ULL;
+            tr_osxsave_checked = false;
+            tr_alignment_forget();
+            tr_track_forget();
+            tr_sse_state_forget();
+            stk_cache_forget();
+            byte_mask_xmm = 0;
+            run_done = NULL;
+            run_end = -1;
+        } else if (ph_kind == 1) {
+            if (loop_L > 0) {
+                // Entering Pass 0 from prologue: backedge target resets CFG invariants cleanly.
+                tr_osxsave_checked = false;
+                tr_alignment_forget();
+                tr_track_forget();
+                tr_sse_state_forget();
+                byte_mask_xmm = 0;
+                stk_cache_forget();
+            }
+            stk_hoist_cnt = peel_stk_cnt;
+            stk_borrow_limit = peel_stk_guarded ? (LEG32_BORROW_SLOTS - 1) : LEG32_BORROW_SLOTS;
+            if (peel_stk_guarded && peel_stk_cnt > 0) {
+                if (peel_stk_min_off == 0)
+                    mov_reg(0, LEG32_BORROW_BASE + 5, peel_stk_guard_base);
+                else if (peel_stk_min_off > 0)
+                    add_imm(0, 0, 0, LEG32_BORROW_BASE + 5, peel_stk_guard_base, (u32)peel_stk_min_off);
+                else
+                    add_imm(0, 1, 0, LEG32_BORROW_BASE + 5, peel_stk_guard_base, (u32)(-peel_stk_min_off));
+            }
+        }
+
+        for (int i = ph_lo; i <= ph_hi; i++) {
+            int emit_i = i;
+            bool emit_rmw_coalesced = false;
+            bool keep_stk_hoist = peel_stk_guarded && (ph_kind == 1 || ph_kind == 2);
+            const Insn *in = &list[i];
+            u8 eff_live = live_after[i];
+            insn_arm[i] = tr_cc;
+            // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
+            bool joined = is_target[i] || !tr_alignment_keeps(in);
+            bool cfg_join = is_target[i] && !(i == loop_L && ph_kind == 2);
+            if (joined)
+                tr_ad_page = ~0ULL;
+            if (cfg_join) {
+                tr_osxsave_checked = false;
+                tr_alignment_forget();
+                tr_track_forget();
+                tr_sse_state_forget();
+                byte_mask_xmm = 0;
+                if ((ph_kind == 1 || ph_kind == 2) && peel_stk_cnt > 0)
+                    stk_cache_forget_non_hoisted();
+                else
+                    stk_cache_forget();
+            }
+            if (last_arm)
+                stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
+            last_arm = tr_cc;
+            last_op = in->op;
+            stats.op_insns[in->op & 127]++;
+            pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
+            pc_map[pc_map_used[cur_part]].rip_off = (u16)(in->rip - rip);
+            pc_map_used[cur_part]++;
+            stats.insns++;
+            tr_zext32_cur = zext32_before[i];
+            if (ph_kind == 1 && peel_stk_cnt > 0) {
+                for (int h = 0; h < peel_stk_cnt; h++) {
+                    if (peel_stk[h].first_idx == i) {
+                        Addr ha = {.base = peel_stk[h].base, .imm = peel_stk[h].disp};
+                        ldst(1, 4, peel_stk[h].reg, ha);
+                        int idx = stk_cache_find(peel_stk[h].base, peel_stk[h].disp, 4);
+                        if (idx < 0)
+                            idx = stk_alloc_slot_idx();
+                        stk_cache[idx] = (StkSlot){
+                            .base = peel_stk[h].base, .sz = 4, .disp = peel_stk[h].disp,
+                            .gpr_alias = -1, .mirror_reg = (int8_t)peel_stk[h].reg,
+                            .valid = true, .hoisted = true
+                        };
+                    }
+                }
+            }
         if (!run_done && !single) {
-            int len = stack_run_len(in, count - i);
+            int len = stack_run_len(in, ph_hi + 1 - i);
             for (int k = 1; k < len; k++) {
                 if (is_target[i + k]) {
                     len = 0;
@@ -2002,16 +4674,38 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 }
             }
             if (len) {
-                run_done = emit_stack_run(in, len);
+                bool use_tbz = (live_before[i] != 0);
+                bool ool_range_ok = use_tbz
+                                        ? (ph_kind == 0 && (count - i) <= 40 && (u64)(tr_cc - start) < 1500u)
+                                        : ((u64)(tr_cc - start) < 32000u);
+                bool can_ool = ool_range_ok && !tr_peel_pass0 &&
+                               !deopt_active && !mmx_deopt_active &&
+                               stack_run_count < 16 &&
+                               pc_map_used[cur_part] + (u32)len + 64u < first_map_part + max_pcmap_part;
+                if (can_ool) {
+                    u32 *branch_site = NULL;
+                    emit_stack_run(in, len, true, use_tbz, &branch_site);
+                    stack_runs[stack_run_count++] = (StackRunSlow){branch_site, tr_cc, i, len, use_tbz};
+                    tr_track_forget();
+                    stk_cache_forget();
+                    for (int k = i + 1; k < i + len; k++) {
+                        insn_arm[k] = NULL;
+                        stats.op_insns[list[k].op & 127]++;
+                        stats.insns++;
+                    }
+                    i += len - 1;
+                    goto check_non_adj;
+                }
+                run_done = emit_stack_run(in, len, false, false, NULL);
                 run_end = i + len;
             }
         }
         int span_end = i + 1;
-        while (span_end < count && !is_target[span_end] && list[span_end].rip == list[span_end - 1].next)
+        while (span_end <= ph_hi && !is_target[span_end] && list[span_end].rip == list[span_end - 1].next)
             span_end++;
         if (tr_x87_resident && !single &&
             (in->op == OP_X87 || (in->op == OP_CALL && in->sub == CALL_SUB_FTOL2_SSE && live_after[i] == 0)) &&
-            !cfg.all_flags_live && !tr_precise_flags) {
+            !cfg.all_flags_live && !deopt_active && !mmx_deopt_active) {
             TrX87PcMapCtx pcm_ctx = {
                 .dst = pc_map,
                 .n = &pc_map_used[cur_part],
@@ -2020,12 +4714,17 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 .base_rip = rip,
                 .overflow = false,
             };
+            tr_ad_cache_set_enabled(false);
             int n = emit_x87_try_fold(list, i, span_end, is_target, live_after,
                                       &tr_zext8_mask, &tr_zext16_mask, tr_x87_pcm_cb, &pcm_ctx,
                                       tr_x87_call_cb, NULL);
+            tr_ad_cache_set_enabled(true);
             if (n > 0) {
                 tr_track_forget();
+                stk_cache_forget();
+                tr_sse_state_forget();
                 tr_ad_page = ~0ULL;
+                byte_mask_xmm = 0;
                 for (int k = i + 1; k < i + n; k++) {
                     insn_arm[k] = NULL;
                     stats.op_insns[list[k].op & 127]++;
@@ -2045,24 +4744,63 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 (in->no_base || next->base == in->base) &&
                 (in->no_index || (next->index == in->index && next->scale == in->scale)) &&
                 next->disp == in->disp) {
+                tr_ad_cache_set_enabled(false);
                 emit_x87_fstp_cvttsd2si(in, next->reg);
+                tr_ad_cache_set_enabled(true);
                 insn_arm[i + 1] = NULL;
                 stats.op_insns[next->op & 127]++;
                 stats.insns++;
                 tr_track_forget();
+                stk_cache_forget();
+                tr_sse_state_forget();
                 tr_ad_page = ~0ULL;
+                byte_mask_xmm = 0;
+                i++;
+                goto check_non_adj;
+            }
+        }
+        if (!single && !run_done && in->op == OP_X87 && !in->rm_reg &&
+            in->sub == 3 && ((in->opc >> 3) & 7) == 5 && i + 1 < span_end && !is_target[i + 1] &&
+            list[i + 1].op == OP_X87 && !list[i + 1].rm_reg &&
+            list[i + 1].sub == 3 && ((list[i + 1].opc >> 3) & 7) == 7 &&
+            pc_map_used[cur_part] + 4u < first_map_part + max_pcmap_part) {
+            TrX87PcMapCtx pcm_ctx = {
+                .dst = pc_map,
+                .n = &pc_map_used[cur_part],
+                .cap = first_map_part + max_pcmap_part,
+                .start = start,
+                .base_rip = rip,
+                .overflow = false,
+            };
+            tr_ad_cache_set_enabled(false);
+            bool did_m80 = tr_try_emit_x87_fld_fstp_m80(in, &list[i + 1], tr_x87_pcm_cb, &pcm_ctx);
+            tr_ad_cache_set_enabled(true);
+            if (did_m80) {
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[OP_X87]++;
+                stats.insns++;
+                tr_track_forget();
+                stk_cache_forget();
+                tr_sse_state_forget();
+                tr_ad_page = ~0ULL;
+                byte_mask_xmm = 0;
                 i++;
                 goto check_non_adj;
             }
         }
         if (!tr_x87_resident && tr_x87_turbo && !single && in->op == OP_X87) {
+            tr_ad_cache_set_enabled(false);
             int n = (i + 2 < span_end)
                         ? emit_x87_fldcw_fist_bracket(list, i, span_end)
                         : 0;
             if (n == 0)
                 n = emit_x87_turbo_region(list, live_after, i, span_end);
+            tr_ad_cache_set_enabled(true);
             if (n > 0) {
                 tr_track_forget();
+                stk_cache_forget();
+                tr_sse_state_forget();
+                byte_mask_xmm = 0;
                 for (int k = i + 1; k < i + n; k++) {
                     insn_arm[k] = NULL;
                     stats.op_insns[list[k].op & 127]++;
@@ -2087,68 +4825,833 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         stats.insns++;
                     }
                     tr_track_forget();
+                    if ((ph_kind == 1 || ph_kind == 2) && peel_stk_cnt > 0)
+                        stk_cache_forget_non_hoisted();
+                    else
+                        stk_cache_forget();
+                    tr_sse_mark_neon_used();
                     i += n - 1;
                     goto check_non_adj;
                 }
             }
         }
-        if (!single && !run_done && in->op == OP_MOV && i + 1 < count && !is_target[i + 1] && in->next == list[i + 1].rip) {
+        if (!single && !run_done && in->op == OP_SSE && i + 1 < span_end) {
             const Insn *next = &list[i + 1];
-            if (tr_try_emit_mov_alu_fusion(in, next, live_after[i + 1])) {
+            if (tr_try_emit_mov_shufps_fusion(in, next) || tr_try_emit_mov_sse_alu_fusion(in, next)) {
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[next->op & 127]++;
+                stats.insns++;
+                byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, next);
+                tr_track_update(in);
+                tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update(in);
+                stk_cache_update(next);
+                tr_sse_mark_neon_used();
+                i++;
+                goto check_non_adj;
+            }
+        }
+        if (!single && !run_done && !deopt_active && in->op == OP_SSE && in->sub == 0 && in->pfx == 0x66 && in->opc == 0xD7 &&
+            in->rm_reg && ((byte_mask_xmm >> (in->rm & 15)) & 1u)) {
+            if (i + 1 < span_end) {
+                const Insn *nx = &list[i + 1];
+                if ((nx->op == OP_TZCNT || nx->op == OP_BSF) && !nx->memop && nx->rm_reg &&
+                    !nx->high_rm && !nx->high_reg && nx->rm == in->reg && nx->reg == in->reg &&
+                    (nx->sz == 4 || nx->sz == 8) && live_after[i + 1] == 0) {
+                    tr_emit_shrn_pmovmskb_bitscan(in->rm, nx);
+                    insn_arm[i + 1] = NULL;
+                    stats.op_insns[nx->op & 127]++;
+                    stats.insns++;
+                    tr_track_update(in);
+                    tr_track_update(nx);
+                    tr_alignment_update(in);
+                    tr_alignment_update(nx);
+                    stk_cache_update(in);
+                    stk_cache_update(nx);
+                    tr_sse_mark_neon_used();
+                    i++;
+                    goto check_non_adj;
+                }
+            }
+            if (i + 2 < span_end) {
+                const Insn *in1 = &list[i + 1];
+                const Insn *in2 = &list[i + 2];
+                bool is_zero_test = (in1->op == OP_ALU && !in1->memop && in1->rm_reg &&
+                                     !in1->high_rm && !in1->high_reg && (in1->sz == 4 || in1->sz == 8) &&
+                                     ((in1->sub == ALU_TEST && !in1->has_imm && in1->reg == in->reg && in1->rm == in->reg) ||
+                                      (in1->sub == ALU_CMP && in1->has_imm && in1->imm == 0 && in1->rm == in->reg)));
+                if (is_zero_test && in2->op == OP_JCC && in2->cc == 4 && live_after[i + 2] == 0) {
+                    tr_emit_shrn_pmovmskb_head(in->rm);
+                    u32 *br_match = tr_cc;
+                    cbz(1, 1, S0, 0); // cbnz x16, L_match
+                    mov_reg(0, in->reg, XZR);
+                    u32 *back = internal_target(in2->target, i + 2);
+                    int fwd = back ? -1 : forward_target_idx(in2->target, i + 2);
+                    if (try_add_peel_fix(tr_cc, in2->target, 1)) {
+                        b_rel(0);
+                    } else if (back) {
+                        b_rel((int)(back - tr_cc));
+                    } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
+                        add_fwd(tr_cc, fwd, 1);
+                        b_rel(0);
+                    } else {
+                        add_pending(tr_cc, in2->target, SVC_DIRECT, 1);
+                        b_rel(0);
+                    }
+                    *br_match |= ((u32)(tr_cc - br_match) & 0x7ffff) << 5;
+                    tr_emit_pmovmskb_exact(in->reg, in->rm);
+                    tr_sse_mark_neon_used();
+                    insn_arm[i + 1] = NULL;
+                    insn_arm[i + 2] = NULL;
+                    stats.op_insns[in1->op & 127]++;
+                    stats.op_insns[in2->op & 127]++;
+                    stats.insns += 2;
+                    tr_track_update(in);
+                    tr_track_update(in1);
+                    tr_track_update(in2);
+                    tr_alignment_update(in);
+                    tr_alignment_update(in1);
+                    tr_alignment_update(in2);
+                    stk_cache_update(in);
+                    stk_cache_update(in1);
+                    stk_cache_update(in2);
+                    i += 2;
+                    goto check_non_adj;
+                }
+            }
+        }
+        if (!single && !run_done && in->op == OP_SHIFT && i + 1 < span_end) {
+            const Insn *next = &list[i + 1];
+            bool fused = false;
+            bool opened_deopt = false;
+            FlagDeopt cand;
+            int kill2 = -1;
+            u32 d_slots = (deopt_active ? 1u : 0u) + (mmx_deopt_active ? 1u : 0u) + 2u;
+            if (tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                (!deopt_active || i == deopt_kill) && live_after[i] == 0 && live_after[i + 1] != 0 &&
+                deopt_cnt + d_slots <= 255u &&
+                flag_deopt_used[cur_part] + d_slots <= first_deopt_part + max_deopt_part &&
+                (u32)(tr_cc - start) < 65000u &&
+                can_defer_flag_insn(next, &cand)) {
+                bool spf = false, saf = false;
+                kill2 = find_flag_deopt_kill(list, i + 1, span_end, ph_hi, live_before, page, list, count, &cand, &spf, &saf);
+                if (kill2 > i + 1 && !spf && !saf && tr_try_emit_shift_alu(in, 0, next, 0)) {
+                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                      first_deopt_part, max_deopt_part, start);
+                    deopt_cur = cand;
+                    deopt_cur.arm_lo = (u16)(tr_cc - start);
+                    deopt_kill = kill2;
+                    deopt_active = true;
+                    fused = true;
+                    opened_deopt = true;
+                }
+            }
+            if (!opened_deopt && tr_try_emit_shift_alu(in, live_after[i], next, live_after[i + 1]))
+                fused = true;
+            if (fused) {
                 insn_arm[i + 1] = NULL;
                 stats.op_insns[next->op & 127]++;
                 stats.insns++;
                 tr_track_update(in);
                 tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update(in);
+                stk_cache_update(next);
                 i++;
                 goto check_non_adj;
             }
         }
-        if (!single && in->op == OP_ALU && i + 1 < count && !is_target[i + 1] && in->next == list[i + 1].rip) {
+        if (!single && !run_done && in->op == OP_MOV && i + 1 < span_end) {
             const Insn *next = &list[i + 1];
-            if (next->op == OP_JCC && (next->cc == 4 || next->cc == 5) && live_after[i + 1] == 0 &&
-                !in->memop && in->rm_reg && (in->sz == 4 || in->sz == 8) && !in->high_rm) {
-                int nz = (next->cc == 5) ? 1 : 0;
-                int sf = (in->sz == 8) ? 1 : 0;
-                bool fused = false;
-                if ((in->sub == ALU_TEST && !in->has_imm && in->reg == in->rm && !in->high_reg) ||
-                    (in->sub == ALU_CMP && in->has_imm && in->imm == 0)) {
-                    u32 *back = internal_target(next->target, i + 1);
-                    int fwd = back ? -1 : forward_target_idx(next->target, i + 1);
-                    if (back) {
-                        cbz(nz, sf, in->rm, (int)(back - tr_cc));
-                    } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
-                        add_fwd(tr_cc, fwd, 0);
-                        cbz(nz, sf, in->rm, 0);
-                    } else {
-                        add_pending(tr_cc, next->target, SVC_JCC, 0);
-                        cbz(nz, sf, in->rm, 0);
+            bool fused = false;
+            bool opened_deopt = false;
+            u32 d_slots = (deopt_active ? 1u : 0u) + (mmx_deopt_active ? 1u : 0u) + 2u;
+            if (tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                (!deopt_active || i == deopt_kill || i + 1 == deopt_kill) &&
+                live_after[i + 1] != 0 && !in->has_imm && !in->memop && in->rm_reg &&
+                !in->high_reg && !in->high_rm && (in->sz == 4 || in->sz == 8) &&
+                deopt_cnt + d_slots <= 255u &&
+                flag_deopt_used[cur_part] + d_slots <= first_deopt_part + max_deopt_part &&
+                (u32)(tr_cc - start) < 65000u) {
+                int mov_dst = in->to_reg ? in->reg : in->rm;
+                int mov_src = in->to_reg ? in->rm : in->reg;
+                FlagDeopt cand;
+                bool has_cand = false;
+                if (next->op == OP_SHIFT && !next->memop && next->rm_reg && !next->high_rm &&
+                    !next->by_cl && next->has_imm && next->sz == in->sz && next->rm == mov_dst &&
+                    mov_dst != mov_src && next->sub >= SH_SHL && mov_dst < 16 && mov_src < 16) {
+                    int kind = (next->sub == SH_SAL) ? SH_SHL : next->sub;
+                    int sh_n = (int)(next->imm & (in->sz == 8 ? 63 : 31));
+                    if (sh_n != 0) {
+                        memset(&cand, 0, sizeof cand);
+                        cand.op = (kind == SH_SHL) ? FDEOPT_SHL : (kind == SH_SHR) ? FDEOPT_SHR : FDEOPT_SAR;
+                        cand.sz = in->sz;
+                        cand.dst = (u8)mov_dst;
+                        cand.src = (u8)mov_src;
+                        cand.imm = sh_n;
+                        has_cand = true;
                     }
-                    fused = true;
-                } else if (in->sub == ALU_TEST && in->has_imm) {
-                    u64 mask = sf ? (u64)in->imm : (u32)in->imm;
-                    if (mask && (mask & (mask - 1)) == 0) {
-                        u32 *back = internal_target(next->target, i + 1);
-                        int fwd = back ? -1 : forward_target_idx(next->target, i + 1);
-                        if (back && (back - tr_cc) >= -8192 && (back - tr_cc) < 8192) {
-                            tbz(nz, in->rm, __builtin_ctzll(mask), (int)(back - tr_cc));
-                            fused = true;
-                        } else if (fwd >= 0 && (fwd - (i + 1)) <= 48 && fwd_count < MAX_FWD_FIX) {
-                            bool fwd_ok = true;
-                            for (int fk = i + 2; fk < fwd; fk++) {
-                                u8 fop = list[fk].op;
-                                if (fop == OP_VEX || fop == OP_BMI || fop == OP_SSE || fop == OP_X87 || fop == OP_STRING) {
-                                    fwd_ok = false;
-                                    break;
-                                }
+                } else {
+                    has_cand = can_defer_flag_insn(next, &cand);
+                }
+                if (has_cand) {
+                    bool spf = false, saf = false;
+                    int kill2 = find_flag_deopt_kill(list, i + 1, span_end, ph_hi, live_before, page, list, count, &cand, &spf, &saf);
+                    if (kill2 > i + 1 && !spf && !saf && tr_try_emit_mov_alu_fusion(in, next, 0)) {
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                          first_deopt_part, max_deopt_part, start);
+                        deopt_cur = cand;
+                        deopt_cur.arm_lo = (u16)(tr_cc - start);
+                        deopt_kill = kill2;
+                        deopt_active = true;
+                        fused = true;
+                        opened_deopt = true;
+                    }
+                }
+            }
+            if (!opened_deopt && !(deopt_active && i + 1 == deopt_kill && live_after[i + 1] != 0) &&
+                tr_try_emit_mov_alu_fusion(in, next, live_after[i + 1]))
+                fused = true;
+            if (fused) {
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[next->op & 127]++;
+                stats.insns++;
+                tr_track_update(in);
+                tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update(in);
+                stk_cache_update(next);
+                i++;
+                goto check_non_adj;
+            }
+        }
+        if (!single && !run_done && !(deopt_active && i == deopt_kill && (tgt_idx[i + 1] < 0 || fall_idx[i + 1] < 0)) && in->op == OP_ALU && i + 1 < span_end) {
+            const Insn *next = &list[i + 1];
+            const Insn *alu_in = in;
+            Insn stk_alu_tmp;
+            if (stk_is_frame_mem(in) && !in->high_reg && (in->sub == ALU_CMP || in->sub == ALU_TEST)) {
+                int hit = stk_cache_find(in->base, (i32)in->disp, in->sz);
+                if (hit >= 0) {
+                    int src_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
+                    stk_alu_tmp = *in;
+                    stk_alu_tmp.memop = false;
+                    stk_alu_tmp.rm_reg = true;
+                    stk_alu_tmp.rm = (u8)src_r;
+                    stk_alu_tmp.high_rm = false;
+                    alu_in = &stk_alu_tmp;
+                }
+            }
+            if (!alu_in->rm_reg && !alu_in->to_reg && alu_in->op == OP_ALU && alu_in->sub == ALU_CMP &&
+                alu_in->has_imm && alu_in->imm == 0 && !alu_in->lock && (alu_in->sz == 4 || alu_in->sz == 8) &&
+                next->op == OP_JCC && (next->cc == 4 || next->cc == 5)) {
+                bool ok_dead = (live_after[i + 1] == 0);
+                FlagDeopt mcmp_deopt;
+                u8 mem_save = 0;
+                bool mspf = false, msaf = false;
+                int mkill = -1;
+                u32 mslots = (deopt_active ? 1u : 0u) + (mmx_deopt_active ? 1u : 0u) + 2u;
+                if (!ok_dead && tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                    (!deopt_active || i == deopt_kill) && arch_live_after[i + 1] == 0 &&
+                    deopt_cnt + mslots <= 255u &&
+                    flag_deopt_used[cur_part] + mslots <= first_deopt_part + max_deopt_part &&
+                    pc_map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
+                    (u32)(tr_cc - start) < 65000u &&
+                    build_cmp_test_deopt(alu_in, &mcmp_deopt, &mem_save) && mem_save == 1) {
+                    u8 tlive = tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1];
+                    if (tlive == 0)
+                        mkill = find_flag_deopt_kill_ex(list, i + 2, span_end, ph_hi, live_before, page, list, count,
+                                                        alu_in->writes, true, false, &mcmp_deopt, &mspf, &msaf);
+                }
+                if (ok_dead || (mkill >= i + 2 && !mspf && !msaf)) {
+                    ldst(1, alu_in->sz, S0, addr_prepare(alu_in, alu_in->sz));
+                    if (!ok_dead) {
+                        if (deopt_active) {
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                              first_deopt_part, max_deopt_part, start);
+                            deopt_kill = -1;
+                        }
+                        mov_reg(alu_in->sz == 8, R_PF, S0);
+                    }
+                    insn_arm[i + 1] = NULL;
+                    stats.op_insns[OP_JCC]++;
+                    stats.insns++;
+                    emit_branch_cbz_target(next->target, i + 1, next->cc == 5 ? 1 : 0, alu_in->sz == 8, S0);
+                    if (!ok_dead) {
+                        deopt_cur = mcmp_deopt;
+                        deopt_cur.arm_lo = (u16)(tr_cc - start);
+                        deopt_kill = mkill;
+                        deopt_active = true;
+                    }
+                    tr_track_update(in);
+                    tr_track_update(next);
+                    tr_alignment_update(in);
+                    tr_alignment_update(next);
+                    stk_cache_update(in);
+                    stk_cache_update(next);
+                    i++;
+                    goto check_non_adj;
+                }
+            }
+            // Case B: short forward skip (`test r,r`/`cmp r,0; je/jne`) with taken_live != 0 inside block.
+            if (tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                (!deopt_active || i == deopt_kill) && live_after[i + 1] != 0 &&
+                !alu_in->memop && alu_in->rm_reg && !alu_in->high_rm && (alu_in->sz == 4 || alu_in->sz == 8) &&
+                alu_in->rm < 16 && next->op == OP_JCC && (next->cc == 4 || next->cc == 5) &&
+                ((alu_in->sub == ALU_TEST && !alu_in->has_imm && alu_in->reg == alu_in->rm && !alu_in->high_reg) ||
+                 (alu_in->sub == ALU_CMP && alu_in->has_imm && alu_in->imm == 0))) {
+                int ti = tgt_idx[i + 1];
+                u32 cslots = (deopt_active ? 1u : 0u) + (mmx_deopt_active ? 1u : 0u) + 2u;
+                if (ti > i + 1 && ti <= ph_hi && is_target[ti] &&
+                    deopt_cnt + cslots <= 255u &&
+                    flag_deopt_used[cur_part] + cslots <= first_deopt_part + max_deopt_part &&
+                    (u32)(tr_cc - start) < 65000u) {
+                    bool skip_ok = true;
+                    for (int m = 0; m < count && skip_ok; m++) {
+                        if ((m != i + 1 && tgt_idx[m] == ti) || (m != ti - 1 && fall_idx[m] == ti))
+                            skip_ok = false;
+                    }
+                    bool skip_mem = false;
+                    for (int m = i + 2; m < ti && skip_ok; m++) {
+                        if (is_target[m] || list[m].next != list[m + 1].rip ||
+                            is_uncond_term_op(list[m].op) || list[m].op == OP_JCC || list[m].op == OP_JRCXZ ||
+                            list[m].op == OP_CALL || list[m].op == OP_CALLI ||
+                            (list[m].reads & F_ARITH) || list[m].writes != 0 ||
+                            !deopt_safe_middle_insn(&list[m], FDEOPT_SUB))
+                            skip_ok = false;
+                        skip_mem |= list[m].memop;
+                    }
+                    if (skip_ok && list[ti - 1].next != list[ti].rip)
+                        skip_ok = false;
+                    if (skip_ok) {
+                        int span2_end = ti + 1;
+                        while (span2_end <= ph_hi && !is_target[span2_end] && list[span2_end].rip == list[span2_end - 1].next)
+                            span2_end++;
+                        FlagDeopt cb_deopt;
+                        memset(&cb_deopt, 0, sizeof cb_deopt);
+                        cb_deopt.op = (alu_in->sub == ALU_TEST) ? FDEOPT_LOGIC : FDEOPT_SUB;
+                        cb_deopt.sz = alu_in->sz;
+                        cb_deopt.dst = FDEOPT_REG_PF;
+                        cb_deopt.flags = (alu_in->sub == ALU_TEST) ? 0 : (FDEOPT_F_CMP | FDEOPT_F_IMM);
+                        bool spf = false, saf = false;
+                        int kill2 = find_flag_deopt_kill_ex(list, ti, span2_end, ph_hi, live_before, page, list, count,
+                                                            F_ARITH, true, false, &cb_deopt, &spf, &saf);
+                        (void)skip_mem;
+                        if (kill2 >= ti && !spf && !saf) {
+                            if (deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
                             }
-                            if (fwd_ok) {
-                                add_fwd(tr_cc, fwd, 2);
-                                tbz(nz, in->rm, __builtin_ctzll(mask), 0);
+                            mov_reg(alu_in->sz == 8, R_PF, alu_in->rm);
+                            insn_arm[i + 1] = NULL;
+                            stats.op_insns[OP_JCC]++;
+                            stats.insns++;
+                            emit_branch_cbz_target(next->target, i + 1, next->cc == 5 ? 1 : 0, alu_in->sz == 8, alu_in->rm);
+                            deopt_cur = cb_deopt;
+                            deopt_cur.arm_lo = (u16)(tr_cc - start);
+                            deopt_kill = kill2;
+                            deopt_active = true;
+                            tr_track_update(in);
+                            tr_track_update(next);
+                            tr_alignment_update(in);
+                            tr_alignment_update(next);
+                            stk_cache_update(in);
+                            stk_cache_update(next);
+                            i++;
+                            goto check_non_adj;
+                        }
+                    }
+                }
+            }
+            bool peel_hdr_edge = peel_hdr_deopt_ok && (ph_kind == 1 || ph_kind == 2) &&
+                                 i == loop_R - 1 && (!deopt_active || i == deopt_kill) &&
+                                 alu_in != &stk_alu_tmp;
+            bool cmp_jcc_deopt = false;
+            FlagDeopt jcc_deopt;
+            u8 jcc_mem_save = 0;
+            bool jcc_spf = false, jcc_saf = false;
+            int jcc_kill2 = -1;
+            if (!peel_hdr_edge && live_after[i + 1] != 0 && tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                (!deopt_active || i == deopt_kill) && arch_live_after[i + 1] == 0 &&
+                !(alu_in == &stk_alu_tmp && tr_compat && alu_in->rm >= LEG32_BORROW_BASE + stk_hoist_cnt) &&
+                next->op == OP_JCC && next->cc != 10 && next->cc != 11) {
+                u32 cslots = (deopt_active ? 1u : 0u) + (mmx_deopt_active ? 1u : 0u) + 2u;
+                u8 tlive = tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1];
+                if (tlive == 0 && deopt_cnt + cslots <= 255u &&
+                    flag_deopt_used[cur_part] + cslots <= first_deopt_part + max_deopt_part &&
+                    pc_map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
+                    (u32)(tr_cc - start) < 65000u &&
+                    build_cmp_test_deopt(alu_in, &jcc_deopt, &jcc_mem_save)) {
+                    jcc_kill2 = find_flag_deopt_kill_ex(list, i + 2, span_end, ph_hi, live_before, page, list, count,
+                                                        alu_in->writes, (jcc_mem_save & 1) != 0,
+                                                        (jcc_mem_save & 2) != 0, &jcc_deopt, &jcc_spf, &jcc_saf);
+                    if (jcc_kill2 >= i + 2)
+                        cmp_jcc_deopt = true;
+                }
+            }
+            bool fused = false;
+            if (next->op == OP_JCC && (next->cc == 4 || next->cc == 5) &&
+                (live_after[i + 1] == 0 || cmp_jcc_deopt || peel_hdr_edge) &&
+                !alu_in->memop && alu_in->rm_reg) {
+                int nz = (next->cc == 5) ? 1 : 0;
+                if ((alu_in->sz == 4 || alu_in->sz == 8) && !alu_in->high_rm) {
+                    int sf = (alu_in->sz == 8) ? 1 : 0;
+                    if ((alu_in->sub == ALU_TEST && !alu_in->has_imm && alu_in->reg == alu_in->rm && !alu_in->high_reg) ||
+                        (alu_in->sub == ALU_CMP && alu_in->has_imm && alu_in->imm == 0)) {
+                        if (cmp_jcc_deopt) {
+                            if (deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
+                            }
+                            if (jcc_spf)
+                                mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->to_reg ? alu_in->reg : alu_in->rm);
+                            if (jcc_saf)
+                                mov_reg(jcc_deopt.sz == 8, R_AF, alu_in->to_reg ? alu_in->rm : alu_in->reg);
+                        } else if (peel_hdr_edge && deopt_active) {
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                              first_deopt_part, max_deopt_part, start);
+                            deopt_kill = -1;
+                        }
+                        emit_branch_cbz_target(next->target, i + 1, nz, sf, alu_in->rm);
+                        fused = true;
+                    } else if (alu_in->sub == ALU_TEST && alu_in->has_imm) {
+                        u64 mask = sf ? (u64)alu_in->imm : (u32)alu_in->imm;
+                        if (mask && (mask & (mask - 1)) == 0 &&
+                            can_emit_branch_tbz_target(next->target, i + 1, list)) {
+                            if (cmp_jcc_deopt) {
+                                if (deopt_active) {
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                      first_deopt_part, max_deopt_part, start);
+                                    deopt_kill = -1;
+                                }
+                                if (jcc_spf)
+                                    mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->to_reg ? alu_in->reg : alu_in->rm);
+                                if (jcc_saf)
+                                    mov_reg(jcc_deopt.sz == 8, R_AF, alu_in->to_reg ? alu_in->rm : alu_in->reg);
+                            } else if (peel_hdr_edge && deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
+                            }
+                            fused = try_emit_branch_tbz_target(next->target, i + 1, nz, alu_in->rm, __builtin_ctzll(mask), list);
+                        }
+                    }
+                } else if (alu_in->sz == 1 || alu_in->sz == 2) {
+                    if (alu_in->sub == ALU_TEST && alu_in->has_imm) {
+                        u64 mask = (alu_in->sz == 1) ? ((u32)alu_in->imm & 0xffu) : ((u32)alu_in->imm & 0xffffu);
+                        if (mask && (mask & (mask - 1)) == 0 &&
+                            can_emit_branch_tbz_target(next->target, i + 1, list)) {
+                            int gpr = alu_in->high_rm ? (alu_in->rm - 4) : alu_in->rm;
+                            int bit = __builtin_ctzll(mask) + (alu_in->high_rm ? 8 : 0);
+                            if (cmp_jcc_deopt) {
+                                if (deopt_active) {
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                      first_deopt_part, max_deopt_part, start);
+                                    deopt_kill = -1;
+                                }
+                                if (jcc_spf)
+                                    mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->to_reg ? alu_in->reg : alu_in->rm);
+                            } else if (peel_hdr_edge && deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
+                            }
+                            fused = try_emit_branch_tbz_target(next->target, i + 1, nz, gpr, bit, list);
+                        }
+                    } else if (!alu_in->high_rm) {
+                        u32 mask = (alu_in->sz == 1) ? 0xffu : 0xffffu;
+                        u32 zmask = (alu_in->sz == 1) ? tr_zext8_mask : tr_zext16_mask;
+                        if (((zmask >> alu_in->rm) & 1u) &&
+                            ((alu_in->sub == ALU_TEST && !alu_in->has_imm && alu_in->reg == alu_in->rm && !alu_in->high_reg) ||
+                             (alu_in->sub == ALU_CMP && alu_in->has_imm && (((u32)alu_in->imm & mask) == 0)))) {
+                            if (peel_hdr_edge && deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
+                            }
+                            emit_branch_cbz_target(next->target, i + 1, nz, 0, alu_in->rm);
+                            fused = true;
+                        }
+                    }
+                }
+            } else if (next->op == OP_JCC && (live_after[i + 1] == 0 || cmp_jcc_deopt || peel_hdr_edge) &&
+                       !alu_in->memop && alu_in->rm_reg && !alu_in->high_rm && (alu_in->sz == 4 || alu_in->sz == 8)) {
+                if ((next->cc == 8 || next->cc == 9 || next->cc == 12 || next->cc == 13) &&
+                    ((alu_in->sub == ALU_TEST && !alu_in->has_imm && alu_in->reg == alu_in->rm && !alu_in->high_reg) ||
+                     (alu_in->sub == ALU_CMP && alu_in->has_imm && alu_in->imm == 0))) {
+                    int signbit = (alu_in->sz == 8) ? 63 : 31;
+                    int nz = (next->cc == 8 || next->cc == 12) ? 1 : 0;
+                    if (can_emit_branch_tbz_target(next->target, i + 1, list)) {
+                        if (cmp_jcc_deopt) {
+                            if (deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
+                            }
+                            if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
+                        } else if (peel_hdr_edge && deopt_active) {
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                              first_deopt_part, max_deopt_part, start);
+                            deopt_kill = -1;
+                        }
+                        fused = try_emit_branch_tbz_target(next->target, i + 1, nz, alu_in->rm, signbit, list);
+                    }
+                } else if (alu_in->sub == ALU_CMP && alu_in->has_imm) {
+                    int sf = (alu_in->sz == 8) ? 1 : 0;
+                    u64 uimm = sf ? (u64)alu_in->imm : (u32)alu_in->imm;
+                    u64 all1 = sf ? ~0ULL : 0xffffffffULL;
+                    if (next->cc == 2 || next->cc == 3) {
+                        if (uimm == (1ULL << (sf ? 63 : 31)) &&
+                            can_emit_branch_tbz_target(next->target, i + 1, list)) {
+                            if (cmp_jcc_deopt) {
+                                if (deopt_active) {
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                      first_deopt_part, max_deopt_part, start);
+                                    deopt_kill = -1;
+                                }
+                                if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
+                            } else if (peel_hdr_edge && deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
+                            }
+                            fused = try_emit_branch_tbz_target(next->target, i + 1, next->cc == 3 ? 1 : 0, alu_in->rm, sf ? 63 : 31, list);
+                        }
+                        if (!fused && uimm >= 4096 && (uimm & (uimm - 1)) == 0 &&
+                            !((uimm & 0xfffULL) == 0 && (uimm >> 12) < 4096)) {
+                            u64 mask = (~(uimm - 1)) & all1;
+                            u32 enc;
+                            if (logimm(mask, sf, &enc)) {
+                                if (cmp_jcc_deopt) {
+                                    if (deopt_active) {
+                                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                          first_deopt_part, max_deopt_part, start);
+                                        deopt_kill = -1;
+                                    }
+                                    if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
+                                } else if (peel_hdr_edge && deopt_active) {
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                      first_deopt_part, max_deopt_part, start);
+                                    deopt_kill = -1;
+                                }
+                                E((u32)sf << 31 | 3u << 29 | 0x12000000u | enc | (u32)alu_in->rm << 5 | XZR);
+                                emit_branch_cond_target(next->target, i + 1, next->cc == 2 ? 0 : 1);
+                                fused = true;
+                            }
+                        }
+                    } else if (next->cc == 6 || next->cc == 7) {
+                        if (uimm == (all1 >> 1) &&
+                            can_emit_branch_tbz_target(next->target, i + 1, list)) {
+                            if (cmp_jcc_deopt) {
+                                if (deopt_active) {
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                      first_deopt_part, max_deopt_part, start);
+                                    deopt_kill = -1;
+                                }
+                                if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
+                            } else if (peel_hdr_edge && deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
+                            }
+                            fused = try_emit_branch_tbz_target(next->target, i + 1, next->cc == 7 ? 1 : 0, alu_in->rm, sf ? 63 : 31, list);
+                        }
+                        if (!fused && uimm >= 4095 && uimm != all1 && (((uimm + 1) & uimm) == 0)) {
+                            u64 mask = (~uimm) & all1;
+                            u32 enc;
+                            if (logimm(mask, sf, &enc)) {
+                                if (cmp_jcc_deopt) {
+                                    if (deopt_active) {
+                                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                          first_deopt_part, max_deopt_part, start);
+                                        deopt_kill = -1;
+                                    }
+                                    if (jcc_spf) mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->rm);
+                                } else if (peel_hdr_edge && deopt_active) {
+                                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                      first_deopt_part, max_deopt_part, start);
+                                    deopt_kill = -1;
+                                }
+                                E((u32)sf << 31 | 3u << 29 | 0x12000000u | enc | (u32)alu_in->rm << 5 | XZR);
+                                emit_branch_cond_target(next->target, i + 1, next->cc == 6 ? 0 : 1);
                                 fused = true;
                             }
                         }
                     }
+                } else if (alu_in->sub == ALU_ADD && alu_in->has_imm && !alu_in->memop &&
+                           (next->cc == 2 || next->cc == 3) && live_after[i + 1] == 0) {
+                    int sf = (alu_in->sz == 8) ? 1 : 0;
+                    i64 simm = sf ? (i64)alu_in->imm : (i64)(i32)alu_in->imm;
+                    if (simm < 0) {
+                        u64 mag = 0ULL - (u64)simm;
+                        int sh12 = -1;
+                        u32 imm12 = 0;
+                        if (mag < 4096) {
+                            sh12 = 0;
+                            imm12 = (u32)mag;
+                        } else if ((mag & 0xfffULL) == 0 && (mag >> 12) < 4096) {
+                            sh12 = 1;
+                            imm12 = (u32)(mag >> 12);
+                        }
+                        if (sh12 >= 0) {
+                            add_imm_sh(sf, 1, 1, alu_in->rm, alu_in->rm, imm12, sh12);
+                            emit_branch_cond_target(next->target, i + 1, next->cc == 2 ? 2 : 3);
+                            fused = true;
+                        }
+                    }
+                }
+            }
+            if (!fused && (cmp_jcc_deopt || peel_hdr_edge) && x86_to_arm_cc[next->cc] >= 0) {
+                if (alu_in->memop) {
+                    // Load may #PF: emit CMP before committing prior FlagDeopt or overwriting R_PF/R_AF.
+                    emit_int(alu_in, insn_reads(next));
+                    if (deopt_active) {
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                          first_deopt_part, max_deopt_part, start);
+                        deopt_kill = -1;
+                    }
+                    if (cmp_jcc_deopt) {
+                        if (jcc_mem_save & 1)
+                            mov_reg(jcc_deopt.sz == 8, R_PF, S0);
+                        if (jcc_mem_save & 2)
+                            mov_reg(jcc_deopt.sz == 8, R_AF, S0);
+                        if (jcc_spf)
+                            mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->reg);
+                        if (jcc_saf)
+                            mov_reg(jcc_deopt.sz == 8, R_AF, alu_in->reg);
+                    }
+                } else {
+                    if (deopt_active) {
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                          first_deopt_part, max_deopt_part, start);
+                        deopt_kill = -1;
+                    }
+                    if (cmp_jcc_deopt) {
+                        if (jcc_spf)
+                            mov_reg(jcc_deopt.sz == 8, R_PF, alu_in->to_reg ? alu_in->reg : alu_in->rm);
+                        if (jcc_saf)
+                            mov_reg(jcc_deopt.sz == 8, R_AF, alu_in->to_reg ? alu_in->rm : alu_in->reg);
+                    }
+                    emit_int(alu_in, insn_reads(next));
+                }
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[OP_JCC]++;
+                stats.insns++;
+                emit_branch_cond_target(next->target, i + 1, x86_to_arm_cc[next->cc]);
+                if (cmp_jcc_deopt) {
+                    deopt_cur = jcc_deopt;
+                    deopt_cur.arm_lo = (u16)(tr_cc - start);
+                    deopt_kill = jcc_kill2;
+                    deopt_active = true;
+                } else if (peel_hdr_flive != 0) {
+                    emit_int(alu_in, peel_hdr_flive);
+                }
+                tr_track_update(in);
+                tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update(in);
+                stk_cache_update(next);
+                i++;
+                goto check_non_adj;
+            }
+            if (fused) {
+                if (cmp_jcc_deopt) {
+                    deopt_cur = jcc_deopt;
+                    deopt_cur.arm_lo = (u16)(tr_cc - start);
+                    deopt_kill = jcc_kill2;
+                    deopt_active = true;
+                } else if (peel_hdr_edge && peel_hdr_flive != 0) {
+                    emit_int(alu_in, peel_hdr_flive);
+                }
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[OP_JCC]++;
+                stats.insns++;
+                tr_track_update(in);
+                tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update(in);
+                stk_cache_update(next);
+                i++;
+                goto check_non_adj;
+            }
+            if ((alu_in->sub == ALU_CMP || alu_in->sub == ALU_TEST) && !alu_in->lock &&
+                next->op == OP_JCC && (next->cc == 10 || next->cc == 11) && live_after[i + 1] == 0 &&
+                (!deopt_active || i == deopt_kill)) {
+                int src_r;
+                if (alu_in->sub == ALU_TEST && !alu_in->memop && alu_in->rm_reg &&
+                    !alu_in->has_imm && !alu_in->high_rm && !alu_in->high_reg && alu_in->reg == alu_in->rm) {
+                    src_r = alu_in->rm;
+                } else {
+                    tr_emit_cmp_test_low8(alu_in, S0);
+                    src_r = S0;
+                }
+                if (deopt_active) {
+                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                      first_deopt_part, max_deopt_part, start);
+                    deopt_kill = -1;
+                }
+                emit_parity_branch_from(src_r, next->cc, next->target, i + 1, list);
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[OP_JCC]++;
+                stats.insns++;
+                tr_track_update(in);
+                tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update(in);
+                stk_cache_update(next);
+                i++;
+                goto check_non_adj;
+            }
+            if (alu_in->sub == ALU_TEST && !alu_in->memop && alu_in->rm_reg &&
+                !alu_in->has_imm && !alu_in->high_rm && !alu_in->high_reg && alu_in->reg == alu_in->rm &&
+                next->op == OP_SETCC && next->rm_reg && (next->cc == 10 || next->cc == 11) &&
+                live_after[i + 1] == 0) {
+                tr_emit_parity_from_reg(S0, alu_in->rm, next->cc == 11);
+                gpr_write(next->rm, 1, next->high_rm, S0);
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[OP_SETCC]++;
+                stats.insns++;
+                tr_track_update(in);
+                tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update(in);
+                stk_cache_update(next);
+                i++;
+                goto check_non_adj;
+            }
+        }
+        // DEC/INC reg + JE/JNE cold-exit flag sinking.
+        if (!single && !run_done && !peel_self_loop && !deopt_active && !cfg.all_flags_live &&
+            in->op == OP_INCDEC && in->rm_reg && !in->memop && !in->lock &&
+            (in->sz == 4 || in->sz == 8) && !in->high_rm &&
+            i + 1 < span_end && list[i + 1].op == OP_JCC && (list[i + 1].cc == 4 || list[i + 1].cc == 5)) {
+            const Insn *next = &list[i + 1];
+            u8 tlive = tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1];
+            u8 flive = fall_idx[i + 1] >= 0 ? live_before[fall_idx[i + 1]] : ext_fall_live[i + 1];
+            int sf = (in->sz == 8) ? 1 : 0;
+            bool is_dec = (in->sub != 0);
+            if (next->cc == 4 && flive == 0 && tlive != 0 && incdec_exit_count < 32 &&
+                pend_count + incdec_exit_count + 16 < MAX_PENDING) {
+                add_imm(sf, is_dec, 0, in->rm, in->rm, 1);
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[OP_JCC]++;
+                stats.insns++;
+                incdec_exits[incdec_exit_count].cbz_site = tr_cc;
+                incdec_exits[incdec_exit_count].target = next->target;
+                incdec_exits[incdec_exit_count].target_idx = forward_target_idx(next->target, i + 1);
+                incdec_exits[incdec_exit_count].is_dec = is_dec;
+                incdec_exit_count++;
+                cbz(0, sf, in->rm, 0);
+                tr_track_update(in);
+                tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update(in);
+                stk_cache_update(next);
+                i++;
+                goto check_non_adj;
+            }
+            if (next->cc == 5 && tlive == 0 && flive != 0) {
+                add_imm(sf, is_dec, 0, in->rm, in->rm, 1);
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[OP_JCC]++;
+                stats.insns++;
+                emit_branch_cbz_target(next->target, i + 1, 1, sf, in->rm);
+                movimm(S0, 0x4);
+                rmif(S0, 0, 0xD);
+                mov_reg(0, R_PF, XZR);
+                if (is_dec)
+                    mov_reg(1, R_AF, XZR);
+                else
+                    movimm(R_AF, 0x10);
+                tr_track_update(in);
+                tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update(in);
+                stk_cache_update(next);
+                i++;
+                goto check_non_adj;
+            }
+        }
+        if (!single && !run_done && (!deopt_active || i == deopt_kill) && in->op == OP_SHD &&
+            !in->lock && (in->sz == 4 || in->sz == 8) && in->has_imm && i + 1 < span_end) {
+            int sh_bits = in->sz * 8, sh_n = (int)in->imm & (sh_bits - 1);
+            const Insn *next = &list[i + 1];
+            if (sh_n != 0 && next->op == OP_SETCC && next->rm_reg &&
+                (next->cc == 2 || next->cc == 3) && live_after[i + 1] == 0) {
+                int sf = in->sz == 8;
+                bool right = in->sub == 1;
+                int bit = right ? (sh_n - 1) : (sh_bits - sh_n);
+                if (!in->rm_reg) {
+                    Addr a = addr_prepare(in, in->sz);
+                    ldst(1, in->sz, S0, a);
+                    ubfx(sf, S3, S0, bit, 1);
+                    if (right)
+                        extr(sf, S2, in->reg, S0, sh_n);
+                    else
+                        extr(sf, S2, S0, in->reg, sh_bits - sh_n);
+                    ldst(0, in->sz, S2, a);
+                } else {
+                    ubfx(sf, S3, in->rm, bit, 1);
+                    if (right)
+                        extr(sf, in->rm, in->reg, in->rm, sh_n);
+                    else
+                        extr(sf, in->rm, in->rm, in->reg, sh_bits - sh_n);
+                }
+                if (deopt_active) {
+                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                      first_deopt_part, max_deopt_part, start);
+                    deopt_kill = -1;
+                }
+                if (next->cc == 3) {
+                    movimm(S1, 1);
+                    logic_reg(0, 2, 0, S3, S3, S1);
+                }
+                gpr_write(next->rm, 1, next->high_rm, S3);
+                insn_arm[i + 1] = NULL;
+                stats.op_insns[OP_SETCC]++;
+                stats.insns++;
+                byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, next);
+                tr_track_update(in);
+                tr_track_update(next);
+                tr_alignment_update(in);
+                tr_alignment_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
+                i++;
+                goto check_non_adj;
+            }
+        }
+        if (!single && !run_done && in->op == OP_BT && in->sub == 0 && !in->lock &&
+            (in->sz == 4 || in->sz == 8) && i + 1 < span_end) {
+            const Insn *next = &list[i + 1];
+            if (!in->memop && in->rm_reg && next->op == OP_JCC && (next->cc == 2 || next->cc == 3) && live_after[i + 1] == 0) {
+                int nz = (next->cc == 2) ? 1 : 0;
+                bool fused = false;
+                if (in->has_imm) {
+                    int bit = (int)in->imm & (in->sz * 8 - 1);
+                    fused = try_emit_branch_tbz_target(next->target, i + 1, nz, in->rm, bit, list);
+                } else {
+                    var_shift(in->sz == 8, 1, S3, in->rm, in->reg);
+                    if (!try_emit_branch_tbz_target(next->target, i + 1, nz, S3, 0, list)) {
+                        u32 enc;
+                        logimm(1ULL, 0, &enc);
+                        E(0x72000000u | enc | (u32)S3 << 5 | XZR);
+                        emit_branch_cond_target(next->target, i + 1, nz ? 1 : 0);
+                    }
+                    fused = true;
                 }
                 if (fused) {
                     insn_arm[i + 1] = NULL;
@@ -2156,17 +5659,198 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     stats.insns++;
                     tr_track_update(in);
                     tr_track_update(next);
+                    tr_alignment_update(in);
+                    tr_alignment_update(next);
+                    stk_cache_update(in);
+                    stk_cache_update(next);
+                    i++;
+                    goto check_non_adj;
+                }
+            }
+            if (tr_can_fuse_bt_adc0(in, next) && (!deopt_active || i == deopt_kill)) {
+                if (live_after[i + 1] == 0) {
+                    tr_emit_bt_bit_to_s3(in);
+                    if (deopt_active) {
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                          first_deopt_part, max_deopt_part, start);
+                        deopt_kill = -1;
+                    }
+                    add_reg(next->sz == 8, 0, 0, next->rm, next->rm, S3, 0);
+                    insn_arm[i + 1] = NULL;
+                    stats.op_insns[OP_ALU]++;
+                    stats.insns++;
+                    tr_track_update(in);
+                    tr_track_update(next);
+                    tr_alignment_update(in);
+                    tr_alignment_update(next);
+                    stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
+                    i++;
+                    goto check_non_adj;
+                }
+                u32 d_slots = (deopt_active ? 1u : 0u) + (mmx_deopt_active ? 1u : 0u) + 2u;
+                if (tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                    arch_live_after[i + 1] == 0 && next->rm < 16 &&
+                    deopt_cnt + d_slots <= 255u &&
+                    flag_deopt_used[cur_part] + d_slots <= first_deopt_part + max_deopt_part &&
+                    (u32)(tr_cc - start) < 65000u) {
+                    FlagDeopt bt_deopt;
+                    memset(&bt_deopt, 0, sizeof bt_deopt);
+                    bt_deopt.op = FDEOPT_ADD;
+                    bt_deopt.sz = next->sz;
+                    bt_deopt.dst = next->rm;
+                    bt_deopt.src = FDEOPT_REG_AF;
+                    bool bspf = false, bsaf = false;
+                    int bkill = find_flag_deopt_kill_ex(list, i + 2, span_end, ph_hi, live_before, page, list, count,
+                                                        F_ARITH, false, true, &bt_deopt, &bspf, &bsaf);
+                    if (bkill >= i + 2 && !bsaf) {
+                        tr_emit_bt_bit_to_s3(in);
+                        if (deopt_active) {
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                              first_deopt_part, max_deopt_part, start);
+                            deopt_kill = -1;
+                        }
+                        mov_reg(next->sz == 8, R_AF, S3);
+                        add_reg(next->sz == 8, 0, 0, next->rm, next->rm, S3, 0);
+                        if (bspf)
+                            mov_reg(next->sz == 8, R_PF, next->rm);
+                        deopt_cur = bt_deopt;
+                        deopt_cur.arm_lo = (u16)(tr_cc - start);
+                        deopt_kill = bkill;
+                        deopt_active = true;
+                        insn_arm[i + 1] = NULL;
+                        stats.op_insns[OP_ALU]++;
+                        stats.insns++;
+                        tr_track_update(in);
+                        tr_track_update(next);
+                        tr_alignment_update(in);
+                        tr_alignment_update(next);
+                        stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                        stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
+                        i++;
+                        goto check_non_adj;
+                    }
+                }
+                if (deopt_active && i == deopt_kill) {
+                    tr_emit_bt_bit_to_s3(in);
+                    commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                      first_deopt_part, max_deopt_part, start);
+                    deopt_kill = -1;
+                    tr_emit_adc0_with_s3_flags(next->sz, next->rm, live_after[i + 1]);
+                    insn_arm[i + 1] = NULL;
+                    stats.op_insns[OP_ALU]++;
+                    stats.insns++;
+                    tr_track_update(in);
+                    tr_track_update(next);
+                    tr_alignment_update(in);
+                    tr_alignment_update(next);
+                    stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
+                    i++;
+                    goto check_non_adj;
+                }
+            }
+        }
+        if (!single && !run_done && in->op == OP_SSE && in->sub == 0 &&
+            (in->opc == 0x2E || in->opc == 0x2F) && (in->pfx == 0 || in->pfx == 0x66) && i + 1 < span_end) {
+            const Insn *next = &list[i + 1];
+            if (i + 2 < span_end && next->op == OP_JCC && next->cc == 10 &&
+                list[i + 2].op == OP_JCC && (list[i + 2].cc == 4 || list[i + 2].cc == 5) &&
+                live_after[i + 2] == 0) {
+                const Insn *next2 = &list[i + 2];
+                if (next2->cc == 5 && next->target == next2->target) {
+                    tr_emit_fcmp_only(in);
+                    tr_sse_mark_neon_used();
+                    emit_branch_cond_target(next2->target, i + 2, 1); // NE
+                    insn_arm[i + 1] = NULL;
+                    insn_arm[i + 2] = NULL;
+                    stats.op_insns[OP_JCC] += 2;
+                    stats.insns += 2;
+                    tr_track_update(in);
+                    tr_track_update(next);
+                    tr_track_update(next2);
+                    tr_alignment_update(in);
+                    tr_alignment_update(next);
+                    tr_alignment_update(next2);
+                    stk_cache_update(in);
+                    stk_cache_update(next);
+                    stk_cache_update(next2);
+                    i += 2;
+                    goto check_non_adj;
+                } else if ((tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1]) == 0) {
+                    tr_emit_fcmp_only(in);
+                    tr_sse_mark_neon_used();
+                    emit_branch_cond_target(next->target, i + 1, 6); // VS
+                    emit_branch_cond_target(next2->target, i + 2, next2->cc == 4 ? 0 : 1); // EQ / NE
+                    insn_arm[i + 1] = NULL;
+                    insn_arm[i + 2] = NULL;
+                    stats.op_insns[OP_JCC] += 2;
+                    stats.insns += 2;
+                    tr_track_update(in);
+                    tr_track_update(next);
+                    tr_track_update(next2);
+                    tr_alignment_update(in);
+                    tr_alignment_update(next);
+                    tr_alignment_update(next2);
+                    stk_cache_update(in);
+                    stk_cache_update(next);
+                    stk_cache_update(next2);
+                    i += 2;
+                    goto check_non_adj;
+                }
+            }
+            if (live_after[i + 1] == 0 &&
+                (next->op == OP_JCC ||
+                 ((next->op == OP_SETCC || next->op == OP_CMOV) && (next->rm_reg || !tr_precise_flags)))) {
+                int fcc = fcmp_x86_to_arm_cc(next->cc);
+                if (fcc >= 0) {
+                    tr_emit_fcmp_only(in);
+                    tr_sse_mark_neon_used();
+                    if (next->op == OP_JCC) {
+                        emit_branch_cond_target(next->target, i + 1, fcc);
+                    } else if (next->op == OP_SETCC) {
+                        cset(S0, fcc);
+                        if (next->rm_reg)
+                            gpr_write(next->rm, 1, next->high_rm, S0);
+                        else
+                            ldst(0, 1, S0, addr_prepare(next, 1));
+                    } else { // OP_CMOV
+                        int src = next->rm;
+                        if (!next->rm_reg) {
+                            ldst(1, next->sz, S0, addr_prepare(next, next->sz));
+                            src = S0;
+                        }
+                        if (next->sz >= 4) {
+                            csel(next->sz == 8, next->reg, src, next->reg, fcc);
+                        } else {
+                            csel(0, S1, src, next->reg, fcc);
+                            bfi(1, next->reg, S1, 0, 16);
+                        }
+                    }
+                    insn_arm[i + 1] = NULL;
+                    stats.op_insns[next->op & 127]++;
+                    stats.insns++;
+                    tr_track_update(in);
+                    tr_track_update(next);
+                    tr_alignment_update(in);
+                    tr_alignment_update(next);
+                    stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                     i++;
                     goto check_non_adj;
                 }
             }
         }
         switch (in->op) {
+            case OP_CALL:
+            case OP_CALLI:
+                emit_control(in, i, live_after[i]);
+                tr_sse_state_forget();
+                tr_osxsave_checked = false;
+                break;
             case OP_JCC:
             case OP_JRCXZ:
             case OP_JMP:
-            case OP_CALL:
-            case OP_CALLI:
             case OP_JMPI:
             case OP_RET:
                 emit_control(in, i, live_after[i]);
@@ -2179,19 +5863,119 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 break;
             case OP_SSE:
             case OP_LDMXCSR:
-            case OP_STMXCSR:
+            case OP_STMXCSR: {
+                if (in->op == OP_SSE && !single && !run_done && i + 2 < span_end &&
+                    tr_try_emit_pshufd_punpckldq_fusion(in, &list[i + 1], &list[i + 2])) {
+                    tr_sse_mark_neon_used();
+                    insn_arm[i + 1] = NULL;
+                    insn_arm[i + 2] = NULL;
+                    for (int k = 1; k < 3; k++) {
+                        stats.op_insns[list[i + k].op & 127]++;
+                        stats.insns++;
+                    }
+                    for (int k = 0; k < 3; k++) {
+                        byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, &list[i + k]);
+                        tr_track_update(&list[i + k]);
+                        tr_alignment_update(&list[i + k]);
+                        stk_cache_update(&list[i + k]);
+                    }
+                    i += 2;
+                    goto check_non_adj;
+                }
+                int w_mm = -1, w_mm2 = -1;
+                bool defer_mmx = false;
+                int new_mmx_kill = -1;
+                bool emit_p1_mmx_guard = (ph_kind == 2 && i == loop_L && peel_mmx_loop_spill_mm >= 0 &&
+                                          tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live && !run_done);
+                u32 p1_guard_lo = (u32)(tr_cc - start);
+                u32 mmx_slots = (mmx_deopt_active ? 1u : 0u) + (emit_p1_mmx_guard ? 2u : 1u) + 2u;
+                bool mmx_room = tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                                (!mmx_deopt_active || i == mmx_deopt_kill) &&
+                                deopt_cnt + mmx_slots <= 255u &&
+                                flag_deopt_used[cur_part] + mmx_slots <= first_deopt_part + max_deopt_part &&
+                                (u32)(tr_cc - start) < 65000u;
+                if (!single && !run_done && tr_insn_is_mmx_op(in, &w_mm) && w_mm >= 0) {
+                    if (i + 1 < span_end && list[i + 1].rm_reg &&
+                        tr_insn_is_mmx_op(&list[i + 1], &w_mm2) && w_mm2 == w_mm &&
+                        !(list[i + 1].sub == 0 && list[i + 1].opc == 0x6F &&
+                          (list[i + 1].reg & 7) == (list[i + 1].rm & 7))) {
+                        if (!tr_precise_flags) {
+                            defer_mmx = true;
+                        } else if (mmx_room && tr_sse_mmx_ready(w_mm)) {
+                            defer_mmx = true;
+                            new_mmx_kill = i + 1;
+                        }
+                    } else if (i + 2 < span_end &&
+                               list[i + 1].op == OP_SSE && list[i + 1].sub == 0 && list[i + 1].pfx == 0 &&
+                               list[i + 1].opc == 0x7F && !list[i + 1].rm_reg && (list[i + 1].reg & 7) == w_mm &&
+                               mmx_overwrites_blind(&list[i + 2], w_mm)) {
+                        if (!tr_precise_flags) {
+                            defer_mmx = true;
+                        } else if (mmx_room && tr_sse_mmx_ready(w_mm)) {
+                            defer_mmx = true;
+                            new_mmx_kill = i + 2;
+                        }
+                    } else if ((ph_kind == 1 || ph_kind == 2) && peel_mmx_loop_spill_mm == w_mm &&
+                               i == peel_mmx_loop_tail_idx) {
+                        if (!tr_precise_flags) {
+                            defer_mmx = true;
+                        } else if (mmx_room && tr_sse_mmx_ready(w_mm)) {
+                            defer_mmx = true;
+                            new_mmx_kill = loop_R;
+                        }
+                    }
+                    if (defer_mmx)
+                        tr_mmx_set_defer_store(true);
+                }
                 emit_sse(in, live_after[i]);
+                if (defer_mmx)
+                    tr_mmx_set_defer_store(false);
+                if (mmx_deopt_active && i >= mmx_deopt_kill) {
+                    commit_deopt_slot(&mmx_deopt_active, &mmx_deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                      first_deopt_part, max_deopt_part, start);
+                    mmx_deopt_kill = -1;
+                }
+                if (emit_p1_mmx_guard &&
+                    deopt_cnt + 2u <= 255u &&
+                    flag_deopt_used[cur_part] + 2u <= first_deopt_part + max_deopt_part) {
+                    u32 p1_hi = (u32)(tr_cc - start);
+                    if (p1_hi > p1_guard_lo && p1_hi <= 65535u) {
+                        FlagDeopt fd = {
+                            .arm_lo = (u16)p1_guard_lo,
+                            .arm_hi = (u16)p1_hi,
+                            .op = FDEOPT_MMX_SPILL,
+                            .dst = (u8)peel_mmx_loop_spill_mm,
+                        };
+                        flag_deopt[flag_deopt_used[cur_part]++] = fd;
+                        deopt_cnt++;
+                    }
+                }
+                if (new_mmx_kill > i && !mmx_deopt_active) {
+                    memset(&mmx_deopt_cur, 0, sizeof mmx_deopt_cur);
+                    mmx_deopt_cur.op = FDEOPT_MMX_SPILL;
+                    mmx_deopt_cur.dst = (u8)w_mm;
+                    mmx_deopt_cur.arm_lo = (u16)(tr_cc - start);
+                    mmx_deopt_kill = new_mmx_kill;
+                    mmx_deopt_active = true;
+                }
+                if (in->op == OP_SSE && in->sub != 5)
+                    tr_sse_mark_neon_used();
                 break;
+            }
             case OP_VEX:
                 emit_vex(in, live_after[i]);
                 break;
             case OP_X87:
+                tr_ad_cache_set_enabled(false);
                 if (tr_x87_resident) {
                     emit_x87_res(in);
+                    tr_ad_cache_forget();
                     tr_ad_page = ~0ULL;
                 } else {
                     emit_x87(in);
                 }
+                tr_ad_cache_set_enabled(true);
+                tr_sse_state_forget();
                 break;
             case OP_SYSCALL:
             case OP_SYSRET:
@@ -2207,6 +5991,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             case OP_CLI:
             case OP_STI:
                 emit_monitor_op(in);
+                tr_sse_state_forget();
+                tr_osxsave_checked = false;
                 break;
             case OP_MOV_CR:
                 if (!in->to_reg && tr_cpl == 0) {
@@ -2334,6 +6120,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     }
                 }
                 emit_monitor_op(in);
+                tr_sse_state_forget();
+                tr_osxsave_checked = false;
                 break;
             case OP_MOV_DR:
             case OP_INVLPG:
@@ -2356,6 +6144,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             case OP_XSAVE:
             case OP_XRSTOR:
                 emit_monitor_op(in);
+                tr_sse_state_forget();
+                tr_osxsave_checked = false;
                 break;
             case OP_RDRAND:
             case OP_RDSEED: {
@@ -2409,39 +6199,487 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
             case OP_XGETBV: {
                 // XGETBV: requires CR4.OSXSAVE (bit 18), else #UD; only ECX==0 (XCR0) is supported, else #GP(0).
-                Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)};
-                ldst(1, 8, S0, a);
-                tbz(1, S0, 18, 2); // tbnz x16, #18, +2
-                svc(SVC_UD);
-                cbz(0, 0, 1, 2);   // cbz w1 (ecx), +2
-                svc(SVC_GP0);
-                a.imm = __builtin_offsetof(EngineCtx, xcr0);
-                ldst(1, 8, S0, a);
-                mov_reg(0, 0, S0);       // eax = low 32 bits
-                lsr_imm(1, 2, S0, 32);   // edx = high 32 bits
+                // Load cr4 (once per checked region) and full 64-bit xcr0 upfront in parallel so #UD/#GP checks hide load latency.
+                Addr axcr0 = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, xcr0)};
+                if (!tr_osxsave_checked) {
+                    Addr acr = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)};
+                    ldst(1, 8, S0, acr);
+                    ldst(1, 8, S1, axcr0);
+                    tbz(1, S0, 18, 2); // tbnz x16, #18, +2
+                    svc(SVC_UD);
+                    tr_osxsave_checked = true;
+                } else {
+                    ldst(1, 8, S1, axcr0);
+                }
+                if (!(((tr_const_gpr_mask >> 1) & 1u) && (u32)tr_const_gpr[1] == 0)) {
+                    cbz(0, 0, 1, 2);   // cbz w1 (ecx), +2
+                    svc(SVC_GP0);
+                }
+                mov_reg(0, 0, S1);     // eax = low 32 bits
+                lsr_imm(1, 2, S1, 32); // edx = high 32 bits
                 break;
             }
             case OP_XSETBV:
+                tr_osxsave_checked = false;
                 svc(SVC_XSETBV);
                 break;
             default:
-                emit_int(in, live_after[i]);
+                if (!single && !run_done && in->op == OP_MOV && stk_is_frame_mem(in) && !in->high_reg) {
+                    if (in->to_reg) {
+                        int hit = stk_cache_find(in->base, (i32)in->disp, in->sz);
+                        if (hit >= 0) {
+                            int src_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
+                            if (!(in->sz == 8 && in->reg == src_r))
+                                mov_reg(in->sz == 8, in->reg, src_r);
+                            stk_cache_kill_gpr(in->reg);
+                            if (in->reg != in->base) {
+                                if (stk_cache[hit].valid)
+                                    stk_cache[hit].gpr_alias = (int8_t)in->reg;
+                                else
+                                    stk_cache_record(in->base, (i32)in->disp, in->sz, in->reg, false);
+                            }
+                            byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                            tr_track_update(in);
+                            tr_alignment_update(in);
+                            goto check_non_adj;
+                        }
+                        emit_int(in, live_after[i]);
+                        stk_cache_kill_gpr(in->reg);
+                        if (in->reg != in->base) {
+                            bool need_mirror = stk_slot_needs_mirror(list, i, span_end, is_target,
+                                                                     in->base, (i32)in->disp, in->sz, in->reg);
+                            stk_cache_record(in->base, (i32)in->disp, in->sz, in->reg, need_mirror);
+                        }
+                        byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                        tr_track_update(in);
+                        tr_alignment_update(in);
+                        goto check_non_adj;
+                    } else if (!in->has_imm) {
+                        emit_int(in, live_after[i]);
+                        stk_cache_kill_store_ex(in->base, (i32)in->disp, in->sz, keep_stk_hoist && peel_stk_nf_mask[i]);
+                        bool need_mirror = stk_slot_needs_mirror(list, i, span_end, is_target,
+                                                                 in->base, (i32)in->disp, in->sz, in->reg);
+                        stk_cache_record(in->base, (i32)in->disp, in->sz, in->reg, need_mirror);
+                        byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                        tr_track_update(in);
+                        tr_alignment_update(in);
+                        goto check_non_adj;
+                    } else {
+                        emit_int(in, live_after[i]);
+                        stk_cache_kill_store_ex(in->base, (i32)in->disp, in->sz, keep_stk_hoist && peel_stk_nf_mask[i]);
+                        if (stk_is_leg32_borrow() &&
+                            stk_slot_needs_mirror(list, i, span_end, is_target,
+                                                  in->base, (i32)in->disp, in->sz, -1)) {
+                            u64 m = in->sz == 8 ? (u64)in->imm : (u32)in->imm;
+                            stk_cache_record_scratch_mirror(in->base, (i32)in->disp, in->sz, m ? S0 : XZR);
+                        }
+                        byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                        tr_track_update(in);
+                        tr_alignment_update(in);
+                        goto check_non_adj;
+                    }
+                } else if (!single && !run_done && stk_is_frame_mem(in) &&
+                           ((in->op == OP_IMUL) || (in->op == OP_CMOV) ||
+                            (in->op == OP_PUSH && !in->has_imm && !in->sub) ||
+                            (in->op == OP_MOVSX && in->sz == 8 && in->srcsz == 4) ||
+                            (in->op == OP_BSF) || (in->op == OP_BSR) ||
+                            (in->op == OP_TZCNT) || (in->op == OP_LZCNT) ||
+                            (in->op == OP_POPCNT))) {
+                    u8 slot_sz = (in->op == OP_MOVSX) ? in->srcsz : in->sz;
+                    int hit = stk_cache_find(in->base, (i32)in->disp, slot_sz);
+                    if (hit >= 0) {
+                        int src_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
+                        Insn tmp = *in;
+                        tmp.memop = false;
+                        tmp.rm_reg = true;
+                        tmp.rm = (u8)src_r;
+                        tmp.high_rm = false;
+                        emit_int(&tmp, eff_live);
+                        break;
+                    }
+                } else if (!single && !run_done && in->op == OP_ALU && stk_is_frame_mem(in) &&
+                           !in->high_reg && (in->to_reg || in->sub == ALU_CMP || in->sub == ALU_TEST)) {
+                    int hit = stk_cache_find(in->base, (i32)in->disp, in->sz);
+                    if (hit >= 0) {
+                        int src_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
+                        Insn tmp = *in;
+                        tmp.memop = false;
+                        tmp.rm_reg = true;
+                        tmp.rm = (u8)src_r;
+                        tmp.high_rm = false;
+                        emit_int(&tmp, eff_live);
+                        break;
+                    }
+                } else if (!single && !run_done && stk_is_frame_mem(in) &&
+                           !in->lock && (in->sz == 4 || (!tr_compat && in->sz == 8)) &&
+                           ((in->op == OP_INCDEC && !in->rm_reg) ||
+                            (in->op == OP_ALU && !in->to_reg && !in->rm_reg && !in->high_reg &&
+                             (in->sub == ALU_ADD || in->sub == ALU_SUB || in->sub == ALU_AND ||
+                              in->sub == ALU_OR || in->sub == ALU_XOR)))) {
+                    u8 slot_sz = in->sz;
+                    int hit = stk_cache_find(in->base, (i32)in->disp, slot_sz);
+                    if (hit >= 0) {
+                        int cached_r = stk_cache[hit].gpr_alias >= 0 ? stk_cache[hit].gpr_alias : stk_cache[hit].mirror_reg;
+                        if (in->op == OP_INCDEC) {
+                            Addr wa = addr_prepare(in, slot_sz);
+                            int sf = (slot_sz == 8);
+                            add_imm(sf, in->sub, 0, S2, cached_r, 1);
+                            ldst(0, slot_sz, S2, wa);
+                            if (eff_live) {
+                                if (eff_live & F_C)
+                                    cset(S4, 2);
+                                if (eff_live & F_A)
+                                    mov_reg(1, R_AF, cached_r);
+                                add_imm(sf, in->sub, 1, XZR, cached_r, 1);
+                                if (eff_live & (F_P | F_A))
+                                    mov_reg(0, R_PF, S2);
+                                if (eff_live & F_C)
+                                    rmif(S4, 63, 2);
+                            }
+                        } else {
+                            emit_alu_mem_rmw_cached(in, cached_r, eff_live);
+                        }
+                        stk_cache_kill_store_ex(in->base, (i32)in->disp, slot_sz, keep_stk_hoist && peel_stk_nf_mask[i]);
+                        if (stk_is_leg32_borrow() && slot_sz == 4 &&
+                            stk_slot_needs_mirror(list, i, span_end, is_target, in->base, (i32)in->disp, 4, -1))
+                            stk_cache_record_scratch_mirror(in->base, (i32)in->disp, 4, S2);
+                        byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                        tr_track_update(in);
+                        tr_alignment_update(in);
+                        goto check_non_adj;
+                    }
+                }
+                if (!single && !run_done && !deopt_active && tr_cpl == 3 && span_end > i + 1) {
+                    int rcnt = tr_try_emit_same_addr_rmw_run(list, i, span_end, arch_live_after, live_after);
+                    if (rcnt > 0) {
+                        emit_rmw_coalesced = true;
+                        for (int k = 1; k < rcnt; k++) {
+                            insn_arm[i + k] = NULL;
+                            stats.op_insns[list[i + k].op & 127]++;
+                            stats.insns++;
+                        }
+                        for (int k = 0; k < rcnt; k++) {
+                            byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, &list[i + k]);
+                            tr_track_update(&list[i + k]);
+                            tr_alignment_update(&list[i + k]);
+                        }
+                        if (stk_is_leg32_borrow() && stk_is_frame_mem(in) && in->sz == 4) {
+                            stk_cache_kill_store_ex(in->base, (i32)in->disp, 4, keep_stk_hoist && peel_stk_nf_mask[i]);
+                            if (stk_slot_needs_mirror(list, i + rcnt - 1, span_end, is_target,
+                                                      in->base, (i32)in->disp, 4, -1))
+                                stk_cache_record_scratch_mirror(in->base, (i32)in->disp, 4, S2);
+                        } else {
+                            for (int k = 0; k < rcnt; k++)
+                                stk_cache_update_ex(&list[i + k], keep_stk_hoist && peel_stk_nf_mask[i + k]);
+                        }
+                        i += rcnt - 1;
+                        goto check_non_adj;
+                    }
+                }
+                tr_muldiv_hi_live = muldiv_hi_live[i] != 0;
+                u32 need_slots = (deopt_active ? 2u : 1u) + (mmx_deopt_active ? 1u : 0u);
+                if (tr_precise_flags && !tr_no_flag_deopt && !single && !cfg.all_flags_live && !run_done &&
+                    (!deopt_active || i == deopt_kill) &&
+                    in->op == OP_ALU && (in->sub == ALU_CMP || in->sub == ALU_TEST) && !in->lock &&
+                    eff_live != 0 && eff_live != F_Z &&
+                    i + 1 < span_end && list[i + 1].op == OP_JCC && list[i + 1].cc == 5 &&
+                    deopt_cnt + need_slots <= 255u &&
+                    flag_deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
+                    pc_map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
+                    (u32)(tr_cc - start) < 65000u) {
+                    const Insn *jcc = &list[i + 1];
+                    u8 taken_live = tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1];
+                    if (taken_live == 0) {
+                        int kill2 = find_const_eq_kill(list, i + 2, span_end, ph_hi, live_before, page, list, count);
+                        if (kill2 >= i + 2) {
+                            emit_int(in, F_Z);
+                            if (deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
+                            }
+                            byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                            tr_track_update(in);
+                            tr_alignment_update(in);
+                            stk_cache_update(in);
+                            insn_arm[i + 1] = NULL;
+                            stats.op_insns[OP_JCC]++;
+                            stats.insns++;
+                            emit_branch_cond_target(jcc->target, i + 1, 1);
+                            memset(&deopt_cur, 0, sizeof deopt_cur);
+                            deopt_cur.op = FDEOPT_CONST_EQ;
+                            deopt_cur.arm_lo = (u16)(tr_cc - start);
+                            deopt_kill = kill2;
+                            deopt_active = true;
+                            i++;
+                            tr_muldiv_hi_live = true;
+                            byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, jcc);
+                            tr_track_update(jcc);
+                            tr_alignment_update(jcc);
+                            stk_cache_update(jcc);
+                            goto check_non_adj;
+                        }
+                    }
+                }
+                // AND/OR/XOR + INC/DEC reg -> FDEOPT_F_CF0.
+                if (tr_precise_flags && !tr_no_flag_deopt && !single && !cfg.all_flags_live && !run_done &&
+                    (!deopt_active || i == deopt_kill) &&
+                    in->op == OP_ALU && (in->sub == ALU_AND || in->sub == ALU_OR || in->sub == ALU_XOR) &&
+                    !in->lock && (in->sz == 4 || in->sz == 8) && !in->high_reg && !in->high_rm &&
+                    i + 1 < span_end && list[i + 1].op == OP_INCDEC && list[i + 1].rm_reg &&
+                    !list[i + 1].memop && !list[i + 1].lock &&
+                    (list[i + 1].sz == 4 || list[i + 1].sz == 8) &&
+                    deopt_cnt + need_slots <= 255u &&
+                    flag_deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
+                    pc_map_used[cur_part] + 1u < first_map_part + max_pcmap_part &&
+                    (u32)(tr_cc - start) < 65000u) {
+                    const Insn *next_inc = &list[i + 1];
+                    FlagDeopt inc_deopt;
+                    bool inc_spf = false, inc_saf = false;
+                    if (can_defer_flag_insn(next_inc, &inc_deopt)) {
+                        int inc_kill = find_flag_deopt_kill_ex(list, i + 2, span_end, ph_hi, live_before, page, list, count,
+                                                               F_ARITH, false, false, &inc_deopt, &inc_spf, &inc_saf);
+                        if (inc_kill >= i + 2 && !inc_saf) {
+                            emit_int(in, 0);
+                            if (deopt_active) {
+                                commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                                  first_deopt_part, max_deopt_part, start);
+                                deopt_kill = -1;
+                            }
+                            byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                            tr_track_update(in);
+                            tr_alignment_update(in);
+                            stk_cache_update(in);
+                            insn_arm[i + 1] = NULL;
+                            stats.op_insns[OP_INCDEC]++;
+                            stats.insns++;
+                            emit_int(next_inc, 0);
+                            if (inc_spf)
+                                mov_reg(inc_deopt.sz == 8, R_PF, next_inc->rm);
+                            deopt_cur = inc_deopt;
+                            deopt_cur.flags |= FDEOPT_F_CF0;
+                            deopt_cur.arm_lo = (u16)(tr_cc - start);
+                            deopt_kill = inc_kill;
+                            deopt_active = true;
+                            tr_track_update(next_inc);
+                            tr_alignment_update(next_inc);
+                            stk_cache_update(next_inc);
+                            tr_muldiv_hi_live = true;
+                            i++;
+                            goto check_non_adj;
+                        }
+                    }
+                }
+                // Separated CMP + 1 safe middle insn + JCC: emit only JCC flags and protect middle memop via FlagDeopt.
+                if (!single && !run_done && (!deopt_active || i == deopt_kill) &&
+                    in->op == OP_ALU && in->sub == ALU_CMP && !in->lock &&
+                    (in->sz == 4 || in->sz == 8) && !in->high_reg && !in->high_rm &&
+                    i + 2 < span_end && list[i + 1].writes == 0 &&
+                    deopt_safe_middle_insn(&list[i + 1], FDEOPT_INC) &&
+                    list[i + 2].op == OP_JCC && list[i + 2].cc != 10 && list[i + 2].cc != 11 &&
+                    x86_to_arm_cc[list[i + 2].cc] >= 0) {
+                    const Insn *mid = &list[i + 1];
+                    const Insn *jcc = &list[i + 2];
+                    u8 jreads = insn_reads(jcc);
+                    if (live_after[i + 2] == 0 && !mid->memop) {
+                        emit_int(in, jreads);
+                        tr_muldiv_hi_live = true;
+                        break;
+                    }
+                    FlagDeopt sep_deopt;
+                    u8 sep_mem_save = 0;
+                    bool sep_spf = false, sep_saf = false;
+                    int sep_kill = -1;
+                    bool sep_ok = tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                                  deopt_cnt + need_slots <= 255u &&
+                                  flag_deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
+                                  (u32)(tr_cc - start) < 65000u &&
+                                  build_cmp_test_deopt(in, &sep_deopt, &sep_mem_save) && !sep_mem_save &&
+                                  !(sep_deopt.dst < 16 && insn_may_write_gpr(mid, sep_deopt.dst)) &&
+                                  !(!(sep_deopt.flags & FDEOPT_F_IMM) && insn_may_write_gpr(mid, sep_deopt.src));
+                    if (sep_ok && live_after[i + 2] == 0 && mid->memop) {
+                        sep_kill = i + 1;
+                    } else if (sep_ok && live_after[i + 2] != 0 && arch_live_after[i + 2] == 0) {
+                        u8 tlive = tgt_idx[i + 2] >= 0 ? live_before[tgt_idx[i + 2]] : ext_tgt_live[i + 2];
+                        if (tlive == 0) {
+                            int k2 = find_flag_deopt_kill_ex(list, i + 3, span_end, ph_hi, live_before, page, list, count,
+                                                             in->writes, false, false, &sep_deopt, &sep_spf, &sep_saf);
+                            if (k2 >= i + 3 && !sep_spf && !sep_saf)
+                                sep_kill = k2;
+                        }
+                    }
+                    if (sep_kill > i) {
+                        emit_int(in, jreads);
+                        if (deopt_active) {
+                            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                              first_deopt_part, max_deopt_part, start);
+                            deopt_kill = -1;
+                        }
+                        deopt_cur = sep_deopt;
+                        deopt_cur.arm_lo = (u16)(tr_cc - start);
+                        deopt_kill = sep_kill;
+                        deopt_active = true;
+                        tr_muldiv_hi_live = true;
+                        break;
+                    }
+                }
+                FlagDeopt next_deopt;
+                int kill2 = -1;
+                bool save_dst_pf = false, save_src_af = false;
+                if (tr_precise_flags && !tr_no_flag_deopt && !single && !cfg.all_flags_live && !run_done &&
+                    (!deopt_active || i == deopt_kill) && eff_live != 0 &&
+                    deopt_cnt + need_slots <= 255u &&
+                    flag_deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
+                    (u32)(tr_cc - start) < 65000u &&
+                    can_defer_flag_insn(in, &next_deopt)) {
+                    bool pf_res = (next_deopt.flags & (FDEOPT_F_MEMVAL | FDEOPT_F_OLD_PF)) != 0 ||
+                                  next_deopt.op == FDEOPT_ROL || next_deopt.op == FDEOPT_ROR ||
+                                  next_deopt.op == FDEOPT_IMUL || next_deopt.op == FDEOPT_IMUL_NO_OVF;
+                    bool af_res = (next_deopt.src == FDEOPT_REG_AF) ||
+                                  next_deopt.op == FDEOPT_ROL || next_deopt.op == FDEOPT_ROR ||
+                                  next_deopt.op == FDEOPT_IMUL || next_deopt.op == FDEOPT_IMUL_NO_OVF;
+                    bool is_cl_sh = (next_deopt.op >= FDEOPT_SHL_CL && next_deopt.op <= FDEOPT_SAR_CL);
+                    u8 need_w = is_cl_sh ? F_ARITH : in->writes;
+                    kill2 = find_flag_deopt_kill_ex(list, i + 1, span_end, ph_hi, live_before, page, list, count,
+                                                    need_w, pf_res, af_res, &next_deopt, &save_dst_pf, &save_src_af);
+                }
+                if (kill2 > i) {
+                    int nd_dst_gpr = (in->op == OP_ALU && in->to_reg) ? in->reg : in->rm;
+                    int nd_src_gpr = (in->op == OP_ALU && in->to_reg) ? in->rm : in->reg;
+                    if (!in->memop && deopt_active) {
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                          first_deopt_part, max_deopt_part, start);
+                        deopt_kill = -1;
+                    }
+                    if (next_deopt.op >= FDEOPT_SHL_CL && next_deopt.op <= FDEOPT_SAR_CL) {
+                        u32 enc = 0;
+                        logimm((next_deopt.sz == 8) ? 63ULL : 31ULL, 0, &enc);
+                        E(0x12000000u | enc | (1u << 5) | (u32)S5);
+                        u32 *clz = tr_cc;
+                        cbz(0, 0, S5, 0);
+                        mov_reg(next_deopt.sz == 8, R_PF, nd_dst_gpr);
+                        *clz |= ((u32)(tr_cc - clz) & 0x7ffffu) << 5;
+                    } else if (next_deopt.flags & FDEOPT_F_OLD_PF) {
+                        mov_reg(next_deopt.sz == 8, R_PF, nd_dst_gpr);
+                    }
+                    if (!in->memop && save_src_af)
+                        mov_reg(next_deopt.sz == 8, R_AF, nd_src_gpr);
+                    emit_int(in, 0);
+                    if (deopt_active) {
+                        commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                                          first_deopt_part, max_deopt_part, start);
+                        deopt_kill = -1;
+                    }
+                    if (next_deopt.flags & FDEOPT_F_MEMVAL)
+                        mov_reg(next_deopt.sz == 8, R_PF, S2);
+                    if (save_dst_pf)
+                        mov_reg(next_deopt.sz == 8, R_PF, nd_dst_gpr);
+                    if (in->op == OP_ALU && in->to_reg && !in->rm_reg &&
+                        (in->sub == ALU_ADD || in->sub == ALU_SUB))
+                        mov_reg(next_deopt.sz == 8, R_AF, S0);
+                    else if (in->memop && save_src_af)
+                        mov_reg(next_deopt.sz == 8, R_AF, nd_src_gpr);
+                    deopt_cur = next_deopt;
+                    deopt_cur.arm_lo = (u16)(tr_cc - start);
+                    deopt_kill = kill2;
+                    deopt_active = true;
+                } else {
+                    emit_int(in, eff_live);
+                }
+                tr_muldiv_hi_live = true;
+                if (!single && !run_done && stk_is_leg32_borrow() &&
+                    stk_is_frame_mem(in) && !in->lock && in->sz == 4 &&
+                    ((in->op == OP_INCDEC && !in->rm_reg) ||
+                     (in->op == OP_ALU && !in->to_reg && !in->rm_reg &&
+                      in->sub != ALU_CMP && in->sub != ALU_TEST))) {
+                    stk_cache_kill_store_ex(in->base, (i32)in->disp, 4, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    if (stk_slot_needs_mirror(list, i, span_end, is_target, in->base, (i32)in->disp, 4, -1))
+                        stk_cache_record_scratch_mirror(in->base, (i32)in->disp, 4, S2);
+                    byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
+                    tr_track_update(in);
+                    tr_alignment_update(in);
+                    goto check_non_adj;
+                }
                 break;
         }
+        byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
         tr_track_update(in);
+        tr_alignment_update(in);
+        stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
     check_non_adj:;
+        if (deopt_active && i >= deopt_kill) {
+            commit_deopt_slot(&deopt_active, &deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                              first_deopt_part, max_deopt_part, start);
+            deopt_kill = -1;
+        }
+        if (mmx_deopt_active && i >= mmx_deopt_kill &&
+            !(ph_kind == 1 && i == ph_hi && peel_mmx_loop_spill_mm >= 0)) {
+            commit_deopt_slot(&mmx_deopt_active, &mmx_deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                              first_deopt_part, max_deopt_part, start);
+            mmx_deopt_kill = -1;
+        }
+        if (keep_stk_hoist && peel_stk_cnt > 0 && peel_stk_reload_count < 32) {
+            for (int m = emit_i; m <= i; m++) {
+                if (emit_rmw_coalesced && m > emit_i)
+                    break;
+                if (!peel_stk_nf_mask[m])
+                    continue;
+                int active_cnt = 0;
+                if (ph_kind == 2) {
+                    active_cnt = peel_stk_cnt;
+                } else {
+                    for (int h = 0; h < peel_stk_cnt; h++) {
+                        if (peel_stk[h].first_idx <= m)
+                            active_cnt++;
+                    }
+                }
+                if (active_cnt <= 0)
+                    continue;
+                const Insn *st = &list[m];
+                if (!st->no_base && st->no_index && !st->seg && !st->addr16 && !st->riprel &&
+                    st->disp >= -4095 && st->disp <= 4095) {
+                    add_reg(0, 1, 0, S1, st->base, LEG32_BORROW_BASE + 5, 0);
+                    if (st->disp > 0)
+                        add_imm(0, 0, 0, S1, S1, (u32)st->disp);
+                    else if (st->disp < 0)
+                        add_imm(0, 1, 0, S1, S1, (u32)(-st->disp));
+                } else {
+                    int ea_r = addr_reg(st);
+                    add_reg(0, 1, 0, S1, ea_r, LEG32_BORROW_BASE + 5, 0);
+                }
+                lsr_imm(0, S1, S1, 12);
+                u32 *cbz_site = tr_cc;
+                cbz(0, 0, S1, 0);
+                peel_stk_reloads[peel_stk_reload_count++] = (PeelStkReload){
+                    .cbz_site = cbz_site,
+                    .ret_site = tr_cc,
+                    .active_cnt = (u8)active_cnt,
+                };
+                if (peel_stk_reload_count >= 32)
+                    break;
+            }
+        }
         if (run_done && i + 1 == run_end) {
             *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
             run_done = NULL;
             tr_alignment_forget();
             tr_track_forget();
+            if ((ph_kind == 1 || ph_kind == 2) && peel_stk_cnt > 0)
+                stk_cache_forget_non_hoisted();
+            else
+                stk_cache_forget();
+            tr_sse_state_forget();
             tr_ad_page = ~0ULL;
+            byte_mask_xmm = 0;
         }
         const Insn *end_in = &list[i];
-        if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip) {
+        if (i + 1 < count && !is_uncond_term_op(end_in->op) && end_in->next != list[i + 1].rip &&
+            !(tr_peel_pass0 && i == ph_hi)) {
             u32 *back = internal_target(end_in->next, i);
             int fwd = back ? -1 : forward_target_idx(end_in->next, i);
-            if (back) {
+            if (try_add_peel_fix(tr_cc, end_in->next, 1)) {
+                b_rel(0);
+            } else if (back) {
                 b_rel((int)(back - tr_cc));
             } else if (fwd >= 0 && fwd_count < MAX_FWD_FIX) {
                 add_fwd(tr_cc, fwd, 1);
@@ -2454,16 +6692,53 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     }
     if (run_done)
         *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
-    for (int i = 0; i < fwd_count; i++) {
-        u32 *to = insn_arm[fwd_fix[i].target_idx];
-        if (!to) {
-            add_pending(fwd_fix[i].site, list[fwd_fix[i].target_idx].rip,
-                        fwd_fix[i].form == 1 ? SVC_DIRECT : SVC_JCC,
-                        fwd_fix[i].form == 1 ? 1 : 0);
+    int keep_fwd = 0;
+    for (int f = 0; f < fwd_count; f++) {
+        if (fwd_fix[f].target_idx > ph_hi) {
+            fwd_fix[keep_fwd++] = fwd_fix[f];
             continue;
         }
-        fix(fwd_fix[i].site, fwd_fix[i].form, to);
+        u32 *to = insn_arm[fwd_fix[f].target_idx];
+        if (!to) {
+            add_pending(fwd_fix[f].site, list[fwd_fix[f].target_idx].rip,
+                        fwd_fix[f].form == 1 ? SVC_DIRECT : SVC_JCC,
+                        fwd_fix[f].form == 1 ? 1 : 0);
+            continue;
+        }
+        fix(fwd_fix[f].site, fwd_fix[f].form, to);
     }
+    fwd_count = keep_fwd;
+    if (ph_kind == 1) {
+        const Insn *loop_tail = &list[ph_hi];
+        if (!is_uncond_term_op(loop_tail->op)) {
+            if (ph_hi + 1 < count) {
+                int ep_idx = (loop_tail->next == list[ph_hi + 1].rip) ? (ph_hi + 1) : fall_idx[ph_hi];
+                if (ep_idx > ph_hi && peel_mmx_loop_spill_mm >= 0) {
+                    mmx_epilogue_fix_site = tr_cc;
+                    b_rel(0);
+                } else if (ep_idx > ph_hi && fwd_count < MAX_FWD_FIX) {
+                    add_fwd(tr_cc, ep_idx, 1);
+                    b_rel(0);
+                } else {
+                    add_pending(tr_cc, loop_tail->next, SVC_DIRECT, 1);
+                    b_rel(0);
+                }
+            } else {
+                add_pending(tr_cc, last->next, SVC_DIRECT, 1);
+                b_rel(0);
+            }
+        }
+        if (mmx_deopt_active) {
+            commit_deopt_slot(&mmx_deopt_active, &mmx_deopt_cur, &deopt_cnt, &flag_deopt_used[cur_part],
+                              first_deopt_part, max_deopt_part, start);
+            mmx_deopt_kill = -1;
+        }
+    }
+    }
+    tr_peel_pass0 = false;
+    tr_peel_loop_rip = 0;
+    tr_peel_phase_lo = 0;
+    tr_zext32_cur = 0;
     u32 *tail = tr_cc;
     if (last_arm)
         stats.op_words[last_op & 127] += (u64)(tr_cc - last_arm);
@@ -2488,6 +6763,31 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             svc(SVC_DIRECT);
             stub_lit(last->next);
         }
+    }
+    for (int e = 0; e < incdec_exit_count; e++) {
+        fix(incdec_exits[e].cbz_site, 0, tr_cc);
+        movimm(S0, 0x4);
+        rmif(S0, 0, 0xD);
+        mov_reg(0, R_PF, XZR);
+        if (incdec_exits[e].is_dec)
+            mov_reg(1, R_AF, XZR);
+        else
+            movimm(R_AF, 0x10);
+        int ti = incdec_exits[e].target_idx;
+        if (ti >= 0 && insn_arm[ti])
+            b_rel((int)(insn_arm[ti] - tr_cc));
+        else {
+            add_pending(tr_cc, incdec_exits[e].target, SVC_DIRECT, 1);
+            b_rel(0);
+        }
+    }
+    for (int r = 0; r < peel_stk_reload_count; r++) {
+        fix(peel_stk_reloads[r].cbz_site, 0, tr_cc);
+        for (int h = 0; h < peel_stk_reloads[r].active_cnt; h++) {
+            Addr ha = {.base = peel_stk[h].base, .imm = peel_stk[h].disp};
+            ldst(1, 4, peel_stk[h].reg, ha);
+        }
+        b_rel((int)(peel_stk_reloads[r].ret_site - tr_cc));
     }
     for (int i = 0; i < pend_count; i++) {
         if (!single) {
@@ -2543,6 +6843,33 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             E((u32)(stub - pend[i].site));
         fix(pend[i].site, pend[i].form, stub);
     }
+    for (int i = 0; i < l1_miss_count; i++) {
+        u32 *stub = tr_cc;
+        u64 miss_va = l1_miss[i].is_hash_inline ? STUB(tr_stub_lookup) : STUB(PRIV_VA + OFF_STUBS + STUB_OFF_LOOKUP_L1);
+        bl_rel((int)((i64)(miss_va - tr_cc_va(tr_cc)) / 4));
+        if (l1_miss[i].is_call)
+            b_rel((int)(l1_miss[i].br_site - tr_cc));
+        else
+            br(S2);
+        fix(l1_miss[i].cbz0, 0, stub);
+        if (l1_miss[i].cbz_base)
+            fix(l1_miss[i].cbz_base, 0, stub);
+        fix(l1_miss[i].cbnz_tag, 0, stub);
+    }
+    for (int k = 0; k < stack_run_count; k++) {
+        u32 *stub = tr_cc;
+        fix(stack_runs[k].branch_site, stack_runs[k].is_tbz ? 2 : 0, stub);
+        tr_track_forget();
+        tr_zext32_cur = 0;
+        for (int m = 0; m < stack_runs[k].len; m++) {
+            const Insn *sin = &list[stack_runs[k].start_idx + m];
+            pc_map[pc_map_used[cur_part]].arm_word = (u16)(tr_cc - start);
+            pc_map[pc_map_used[cur_part]].rip_off = (u16)(sin->rip - rip);
+            pc_map_used[cur_part]++;
+            emit_int(sin, 0);
+        }
+        b_rel((int)(stack_runs[k].resume_at - tr_cc));
+    }
     compile_inputs_finish();
     (void)tail;
 
@@ -2594,6 +6921,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     be->arm_words = (u32)(tr_cc - start);
     be->map_off = map0;
     be->map_count = pc_map_used[cur_part] - map0;
+    be->pad = deopt_cnt ? ((deopt0 << 8) | (deopt_cnt & 0xFFu)) : 0u;
     if (!single) {
         map_insert((int)hb->view, rip, idx + 1);
         hb->registered = true;
@@ -3020,11 +7348,13 @@ static void emit_monitor_op(const Insn *in) {
                         done2 = tr_cc;
                         b_rel(0);
                     }
+                    u32 *fs_ch_entry = NULL;
                     u32 *fs_ch_null = NULL, *fs_ch_ti = NULL, *fs_ch_lim = NULL, *fs_ch_attr = NULL, *fs_ch_dpl = NULL;
                     u32 *done3 = NULL;
                     if (tr_cpl == 0 && in->sub == 4) {
                         *need_svc_diff |= ((u32)(tr_cc - need_svc_diff) & 0x7ffff) << 5;
                         need_svc_diff = NULL;
+                        fs_ch_entry = tr_cc;
                         lsr_imm(0, S3, S2, 2);
                         fs_ch_null = tr_cc; cbz(0, 0, S3, 0); // null -> svc
                         fs_ch_ti = tr_cc; E(0x37000000u | 2u << 19 | S2); // tbnz w22, #2 -> LDT
@@ -3076,9 +7406,9 @@ static void emit_monitor_op(const Insn *in) {
                     }
                     if (need_svc_diff) *need_svc_diff |= ((u32)(tr_cc - need_svc_diff) & 0x7ffff) << 5;
                     if (need_svc_ti) *need_svc_ti |= ((u32)(tr_cc - need_svc_ti) & 0x3fff) << 5;
-                    if (need_svc_mask) *need_svc_mask |= ((u32)(tr_cc - need_svc_mask) & 0x3fff) << 5;
+                    if (need_svc_mask) *need_svc_mask |= ((u32)((fs_ch_entry ? fs_ch_entry : tr_cc) - need_svc_mask) & 0x3fff) << 5;
                     if (need_svc_lim) *need_svc_lim |= ((u32)(tr_cc - need_svc_lim) & 0x3fff) << 5;
-                    if (need_svc_desc) *need_svc_desc |= ((u32)(tr_cc - need_svc_desc) & 0x7ffff) << 5;
+                    if (need_svc_desc) *need_svc_desc |= ((u32)((fs_ch_entry ? fs_ch_entry : tr_cc) - need_svc_desc) & 0x7ffff) << 5;
                     if (need_svc_cpl) *need_svc_cpl |= (u32)(tr_cc - need_svc_cpl) & 0x3ffffff;
                     if (fs_ch_null) *fs_ch_null |= ((u32)(tr_cc - fs_ch_null) & 0x7ffff) << 5;
                     if (fs_ch_ti) *fs_ch_ti |= ((u32)(tr_cc - fs_ch_ti) & 0x3fff) << 5;
@@ -3195,6 +7525,7 @@ void tr_init(const TrConfig *config) {
     shared_hash_used = 0;
     block_table = (BlockEntry *)(cfg.priv + OFF_BLOCKS);
     pc_map = (PcMap *)(cfg.priv + OFF_PCMAP);
+    flag_deopt = (FlagDeopt *)(cfg.priv + OFF_FLAG_DEOPT);
     ctx_ptr = (EngineCtx *)(cfg.priv + OFF_CTX);
     compile_inputs_init();
     tr_precise_flags = cfg.precise_flags;
@@ -3237,8 +7568,11 @@ void tr_init(const TrConfig *config) {
     tr_no_x87_res = (getenv("VAG_X87_RES") && getenv("VAG_X87_RES")[0] == '0') ||
                     (getenv("LC_HVDBT_NO_X87_RES") && getenv("LC_HVDBT_NO_X87_RES")[0] == '1');
     ctx_ptr->x87_res_disabled = tr_no_x87_res ? 1u : 0u;
-    tr_no_l1_lookup = getenv("VAG_L1_LOOKUP") && getenv("VAG_L1_LOOKUP")[0] == '0';
+    const char *l1_env = getenv("VAG_L1_LOOKUP");
+    tr_no_l1_lookup = !(l1_env && l1_env[0] == '1');
+    tr_no_inline_hash = getenv("VAG_NO_INLINE_HASH") && getenv("VAG_NO_INLINE_HASH")[0] == '1';
     tr_no_fwd_dag = getenv("VAG_FWD_DAG") && getenv("VAG_FWD_DAG")[0] == '0';
+    tr_no_flag_deopt = getenv("VAG_FLAG_DEOPT") && getenv("VAG_FLAG_DEOPT")[0] == '0';
     tr_no_bulk_rep = cfg.no_bulk_rep;
     tr_profile_shift_helpers = cfg.profile_shift_helpers;
     tr_inline_shr8 = cfg.inline_shr8;
@@ -3482,6 +7816,10 @@ static inline u32 crc32c64(u64 v) {
     return c;
 }
 
+static inline u32 view_hash_slot(u64 rip) {
+    return (u32)(rip ^ (rip >> 16)) & (HASH_ENTRIES - 1);
+}
+
 // A lookup ends at an empty slot, in the stub and in the monitor, so a table must always have some. It is only a cache of the block map: when it fills, start again.
 static u32 hash_slots_used[MAX_VIEWS];
 
@@ -3524,6 +7862,9 @@ static void membership_clear_all(void) {
     }
 }
 
+static void l1_cache_invalidate_rip(u64 rip);
+static void l1_cache_clear_all_vcpus(void);
+
 void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
     if (cfg.invalidation_membership) {
         membership_track(view, rip, arm);
@@ -3532,15 +7873,21 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
     u64 *t = hash_table(view);
     if (hash_slots_used[view] >= HASH_ENTRIES / 4 * 3) {
         hash_empty(view);
+        l1_cache_clear_all_vcpus();
         hash_slots_used[view] = 0;
         stats.hash_refills++;
     }
-    u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
+    u32 h = view_hash_slot(rip);
     u32 tombstone = ~0u;
     for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
         u64 key = t[h * 2];
         if (key == rip) {
-            t[h * 2 + 1] = arm;
+            if (t[h * 2 + 1] != arm) {
+                __atomic_store_n(&t[h * 2], 1ULL, __ATOMIC_RELEASE);
+                l1_cache_invalidate_rip(rip);
+                t[h * 2 + 1] = arm;
+                __atomic_store_n(&t[h * 2], rip, __ATOMIC_RELEASE);
+            }
             return;
         }
         if (key == 1 && tombstone == ~0u)
@@ -3558,7 +7905,7 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
 }
 
 static void l1_cache_invalidate_rip(u64 rip) {
-    if (!cfg.priv || !rip)
+    if (tr_no_l1_lookup || !cfg.priv || !rip)
         return;
     // Dekker pair with _stub_lookup_l1's stp -> dmb ish -> ldr [hash_slot]:
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -3569,13 +7916,13 @@ static void l1_cache_invalidate_rip(u64 rip) {
     u64 idx = slot * 2;
     for (u32 vi = 0; vi < vc; vi++) {
         u64 *l1 = (u64 *)(cfg.priv + OFF_L1_CACHE + (u64)vi * L1_CACHE_BYTES);
-        if (__atomic_load_n(&l1[idx + 1], __ATOMIC_RELAXED) == rip)
+        if ((__atomic_load_n(&l1[idx + 1], __ATOMIC_RELAXED) & 0x0000FFFFFFFFFFFFULL) == rip)
             __atomic_store_n(&l1[idx + 1], 0ULL, __ATOMIC_RELEASE);
     }
 }
 
 static void l1_cache_clear_all_vcpus(void) {
-    if (!cfg.priv)
+    if (tr_no_l1_lookup || !cfg.priv)
         return;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     u32 vc = ctx_ptr->vcpu_count ? ctx_ptr->vcpu_count : 1;
@@ -3590,7 +7937,7 @@ static void l1_cache_clear_all_vcpus(void) {
 
 static void hash_remove(int view, u64 rip) {
     u64 *t = hash_table(view);
-    u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
+    u32 h = view_hash_slot(rip);
     for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
         u64 key = t[h * 2];
         if (key == 0)
@@ -3606,7 +7953,7 @@ static void hash_remove(int view, u64 rip) {
 // The disabled path continues to use hash_remove unchanged, with no per-probe profiling branch.
 static void hash_remove_profiled(int view, u64 rip) {
     u64 *t = hash_table(view);
-    u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
+    u32 h = view_hash_slot(rip);
     u64 probes = 0, removed = 0;
     for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
         u64 key = t[h * 2];
@@ -3628,7 +7975,7 @@ static void hash_remove_profiled(int view, u64 rip) {
 // Conservative bits can outlive a hash entry or view. Never remove a different block that now has the same RIP.
 static void hash_remove_entry(int view, u64 rip, u64 arm, bool sample) {
     u64 *t = hash_table(view);
-    u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
+    u32 h = view_hash_slot(rip);
     u64 probes = 0, removed = 0;
     for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
         u64 key = t[h * 2];
@@ -3788,6 +8135,7 @@ int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, boo
         bool here = first == page || (hb->frame[1] != ~0ULL && hb->page1 == page);
         if (here && (IS_KEY_PFN_USER(hb->view) || ((hb->view & KEY_DOMAIN) && !keeper))) { // only this view's sight of it changed: the block stands for the others
             hash_remove(view, hb->rip);
+            l1_cache_invalidate_rip(hb->rip);
         } else if (here && ((int)hb->view == view || (hb->view & KEY_DOMAIN))) {
             if (hb->rip >> 47)
                 stats.killed_kernel[why]++;
@@ -3934,6 +8282,7 @@ void tr_flush_parked(bool everything) {
     hblock_count[1] = 0;
     last_tr_block = NULL;
     pc_map_used[1] = (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap);
+    flag_deopt_used[1] = (OFF_FLAG_DEOPT2 - OFF_FLAG_DEOPT) / sizeof(FlagDeopt);
     read_copied[1] = READ_COPY_BYTES / 2;
     ctx_ptr->block_count_private = 0;
     if (everything) {
@@ -3943,6 +8292,7 @@ void tr_flush_parked(bool everything) {
         cc_cursor[0] = cc_base;
         hblock_count[0] = 0;
         pc_map_used[0] = 0;
+        flag_deopt_used[0] = 0;
         read_copied[0] = 1;
         ctx_ptr->block_count = 0;
         return;

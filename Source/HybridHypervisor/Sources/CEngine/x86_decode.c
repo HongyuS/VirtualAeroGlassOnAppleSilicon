@@ -433,7 +433,7 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             bool rot = in->sub < SH_SHL, thru = in->sub == SH_RCL || in->sub == SH_RCR;
             if (opc >= 0xD2) {
                 in->by_cl = true;
-                in->reads = F_ARITH; // a zero count leaves every flag as it was
+                in->reads = thru ? F_C : 0; // writes=0 already preserves live flags across a zero count
                 in->writes = 0;
             } else {
                 in->has_imm = true;
@@ -1096,7 +1096,7 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             in->sub = opc >= 0xAC;
             if (opc & 1) {
                 in->by_cl = true;
-                in->reads = F_ARITH;
+                in->reads = 0; // writes=0 already preserves live flags across a zero count
             } else {
                 in->has_imm = true;
                 in->imm = *p++;
