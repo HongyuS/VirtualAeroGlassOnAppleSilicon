@@ -412,6 +412,27 @@ static void fp_arith(const Insn *in, FpOp op) {
     }
 }
 
+// x86 MIN/MAX returns src2 on NaN or signed zeros (dst < src ? dst : src, or dst > src ? dst : src).
+// On M2+ (FEAT_AFP / FPCR.AH=1), ARM64 FMIN/FMAX matches x86 directly; on M1 (!tr_fpcr_merges_scalar), use FCMGT + BSL.
+static void fp_minmax(const Insn *in, bool is_max) {
+    if (tr_fpcr_merges_scalar) {
+        fp_arith(in, is_max ? fp_max : fp_min);
+        return;
+    }
+    int kind = in->pfx == 0xF3 ? 2 : in->pfx == 0xF2 ? 3 : 4;
+    int s = src_op(in, kind, true);
+    int d = in->reg;
+    bool isd = kind == 3 || (kind == 4 && in->pfx == 0x66);
+    u32 fsz = isd ? 1u << 22 : 0;
+    u32 gt = (kind == 4 ? 0x6EA0E400u : 0x7EA0E400u) | fsz;
+    RRR(gt, V_S1, is_max ? d : s, is_max ? s : d);
+    RRR(0x6E601C00u, V_S1, d, s); // bsl v25.16b, v_d.16b, v_s.16b
+    if (kind == 4)
+        vmov(d, V_S1);
+    else
+        ins_elem(d, 0, V_S1, 0, 1 << kind);
+}
+
 // x86 cmpps predicates (hardware masks imm8 to 3 bits for legacy SSE).
 static void emit_cmp_pred(const Insn *in) {
     int kind = in->pfx == 0xF3 ? 2 : in->pfx == 0xF2 ? 3 : 4;
@@ -886,9 +907,13 @@ bool tr_try_emit_mov_sse_alu_fusion(const Insn *mov_in, const Insn *alu_in) {
             case 0x58: RRR(0x4E20D400u | fsz, m_dst, m_src, s); return true; // fadd
             case 0x59: RRR(0x6E20DC00u | fsz, m_dst, m_src, s); return true; // fmul
             case 0x5C: RRR(0x4EA0D400u | fsz, m_dst, m_src, s); return true; // fsub
-            case 0x5D: RRR(0x4EA0F400u | fsz, m_dst, m_src, s); return true; // fmin
+            case 0x5D:
+                if (!tr_fpcr_merges_scalar) return false;
+                RRR(0x4EA0F400u | fsz, m_dst, m_src, s); return true; // fmin
             case 0x5E: RRR(0x6E20FC00u | fsz, m_dst, m_src, s); return true; // fdiv
-            case 0x5F: RRR(0x4E20F400u | fsz, m_dst, m_src, s); return true; // fmax
+            case 0x5F:
+                if (!tr_fpcr_merges_scalar) return false;
+                RRR(0x4E20F400u | fsz, m_dst, m_src, s); return true; // fmax
         }
     }
     if (pfx == 0x66) {
@@ -2853,13 +2878,13 @@ static void emit_sse_body(const Insn *in, int live) {
             fp_arith(in, fp_sub);
             break;
         case 0x5D:
-            fp_arith(in, fp_min);
+            fp_minmax(in, false);
             break;
         case 0x5E:
             fp_arith(in, fp_div);
             break;
         case 0x5F:
-            fp_arith(in, fp_max);
+            fp_minmax(in, true);
             break;
         case 0x7C: // haddpd, haddps
         case 0x7D: { // hsubpd, hsubps
@@ -3764,8 +3789,12 @@ static void emit_vex_body(const Insn *in, int live) {
             }
             if (load) {
                 if (L) {
+                    // Stage low 128b in scratch so a cross-page #PF on the upper 16 bytes
+                    // never leaves destination XMM[d] partially overwritten before replay.
                     int h = ymm_hi_at(d, V_VA);
-                    E(0xAD400000u | (u32)h << 10 | (u32)r << 5 | (u32)d); // ldp
+                    int lo_tmp = (h == V_VA) ? V_VB : V_VA;
+                    E(0xAD400000u | (u32)h << 10 | (u32)r << 5 | (u32)lo_tmp); // ldp q_lo_tmp, q_h, [r]
+                    vmov(d, lo_tmp);
                     ymm_hi_ldst(false, h, d);
                 } else {
                     vldst(4, true, d, (Addr){.base = r});
@@ -4345,8 +4374,18 @@ static void emit_vex_body(const Insn *in, int live) {
             int idx_per_lane = idx64 ? 2 : 4;
             int count = (!idx64 && !data64) ? (L ? 8 : 4) : (L ? 4 : 2);
             int vidx = in->index;
+            // Intel SDM Vol. 2: #UD if any two of dest, idx, mask specify the same register.
+            if (d == vidx || d == vvvv || vidx == vvvv) {
+                svc(SVC_UD);
+                return;
+            }
             bool need_vidx_hi = (count > idx_per_lane);
             bool need_mask_hi = (count > data_per_lane);
+            // Stage destination in V_VA (lo) and V_VD (hi) so a mid-gather #PF never leaves
+            // partial destination elements or a partially cleared mask before replay.
+            vmov(V_VA, d);
+            if (L)
+                ymm_hi_ldst(true, V_VD, d);
             if (need_vidx_hi)
                 ymm_hi_ldst(true, V_VC, vidx);
             if (need_mask_hi)
@@ -4379,33 +4418,23 @@ static void emit_vex_body(const Insn *in, int live) {
                 if (in->seg)
                     add_reg(1, 0, 0, S2, S2, in->seg == 1 ? R_FS : R_GS, 0);
                 ldst(1, data_bytes, S0, (Addr){.base = S2});
-                if (!m_hi) {
-                    if (data64) {
-                        ins_x(d, m_lane, S0);
-                        ins_x(vvvv, m_lane, XZR);
-                    } else {
-                        E(0x4E041C00u | (u32)(m_lane << 3) << 16 | (u32)S0 << 5 | (u32)d);
-                        E(0x4E041C00u | (u32)(m_lane << 3) << 16 | (u32)XZR << 5 | (u32)vvvv);
-                    }
-                } else {
-                    for (int k = 0; k < 2; k++) { // the element into d, then zero into its mask
-                        int y = k ? vvvv : d, x = k ? XZR : S0;
-                        if (!ymm_pinned(y))
-                            ldst(0, data_bytes, x, (Addr){.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, ymm_hi) + y * 16 + m_lane * data_bytes});
-                        else if (data64)
-                            ins_x(V_YMM_HI + y, m_lane, x);
-                        else
-                            E(0x4E041C00u | (u32)(m_lane << 3) << 16 | (u32)x << 5 | (u32)(V_YMM_HI + y));
-                    }
-                }
+                int dv = m_hi ? V_VD : V_VA;
+                if (data64)
+                    ins_x(dv, m_lane, S0);
+                else
+                    E(0x4E041C00u | (u32)(m_lane << 3) << 16 | (u32)S0 << 5 | (u32)dv);
                 *skip |= ((u32)(tr_cc - skip) & 0x3fff) << 5;
             }
-            vzero(vvvv);
-            ymm_hi_zero(vvvv);
-            if (!L || (idx64 && !data64))
+            // All masked loads succeeded: atomically commit staged destination and zero mask.
+            vmov(d, V_VA);
+            if (L && !(idx64 && !data64))
+                ymm_hi_ldst(false, V_VD, d);
+            else
                 ymm_hi_zero(d);
             if (!L && idx64 && !data64)
                 ins_x(d, 1, XZR); // 128-bit VPGATHERQD / VGATHERQPS zeroes bits 127:64 of dst
+            vzero(vvvv);
+            ymm_hi_zero(vvvv);
             return;
         }
 

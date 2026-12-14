@@ -26,6 +26,7 @@ static bool tr_no_inline_hash;
 static bool tr_no_fwd_dag;
 static bool tr_no_flag_deopt;
 bool tr_fpcr_merges_scalar;
+static bool tr_no_afp;
 bool tr_profile_shift_helpers;
 bool tr_inline_shr8;
 bool tr_page_rep;
@@ -7573,6 +7574,8 @@ void tr_init(const TrConfig *config) {
     tr_no_inline_hash = getenv("VAG_NO_INLINE_HASH") && getenv("VAG_NO_INLINE_HASH")[0] == '1';
     tr_no_fwd_dag = getenv("VAG_FWD_DAG") && getenv("VAG_FWD_DAG")[0] == '0';
     tr_no_flag_deopt = getenv("VAG_FLAG_DEOPT") && getenv("VAG_FLAG_DEOPT")[0] == '0';
+    const char *no_afp = getenv("LC_HVDBT_NO_AFP");
+    tr_no_afp = (no_afp && strcmp(no_afp, "1") == 0);
     tr_no_bulk_rep = cfg.no_bulk_rep;
     tr_profile_shift_helpers = cfg.profile_shift_helpers;
     tr_inline_shr8 = cfg.inline_shr8;
@@ -7651,7 +7654,7 @@ TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx
     tr_compat = compat; // the asking vCPU's: ctx_ptr is the first vCPU's, whatever it is running
     tr_has_avx = has_avx;
     tr_x87_resident = compat && (tr_x87_mode >= X87_MODE_BALANCED) && !tr_no_x87_res;
-    tr_fpcr_merges_scalar = ctx_ptr->fpcr_merges_scalar != 0;
+    tr_fpcr_merges_scalar = !tr_no_afp && ctx_ptr->fpcr_merges_scalar != 0;
     if (view > view_high)
         view_high = view;
     int key = block_key(view, cr3, cpl, rip, single);
