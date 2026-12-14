@@ -13,6 +13,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// PVG display power is independent of the emulator's system run state.
 @property(nonatomic) BOOL guestDisplaySleeping;
 @property(nonatomic) BOOL softwareCursor;
+@property(nonatomic) BOOL relativeMouseSupported;
+@property(nonatomic) BOOL relativeMouseMode;
+@property(nonatomic, copy, nullable) void (^relativeMouseModeObserver)(void);
 /// Compositor sampling only; no guest mode, pixel copy or extra render pass.
 @property(nonatomic) BOOL nearestNeighborScaling;
 @property(nonatomic,readonly) BOOL inputCaptured;
@@ -39,6 +42,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// fallback storage and the current guest/system power state.
 - (void)invalidatePresentation;
 - (void)setGuestCursorVisible:(BOOL)visible;
+- (void)setGuestCursorTrackedPosition:(NSPoint)guestPixelPosition;
 - (void)setGuestCursorPixels:(NSData *)pixels width:(NSUInteger)width height:(NSUInteger)height hotspot:(NSPoint)hotspot;
 - (void)clearGuestCursor;
 /// Read-only development snapshot; no guest calls or screen capture.

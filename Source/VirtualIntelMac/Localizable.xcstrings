@@ -25125,6 +25125,57 @@
           }
         }
       }
+    },
+    "session.relative-mouse" : {
+      "comment" : "VIMSession.m: Toolbar label when relative mouse mode is active.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Relative Mouse"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "相对鼠标"
+          }
+        }
+      }
+    },
+    "session.tablet-mouse" : {
+      "comment" : "VIMSession.m: Toolbar label when absolute tablet pointer mode is active.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tablet Mouse"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "绝对指针"
+          }
+        }
+      }
+    },
+    "session.relative-mouse-for-games" : {
+      "comment" : "VIMSession.m: Controls menu item toggling relative mouse mode.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Relative Mouse (for Games)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "相对鼠标（游戏模式）"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

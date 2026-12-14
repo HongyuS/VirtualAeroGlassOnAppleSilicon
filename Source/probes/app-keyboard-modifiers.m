@@ -7,11 +7,15 @@
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
 - (BOOL)canCaptureInput;
 - (void)captureInput;
+- (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative;
 @end
 // Exercise production routing without pausing the host's system shortcuts.
 // Never post a key to the host or another process.
 @interface VIMInputFixtureView : VIMMetalView
 @property BOOL simulatedAppActive;
+@property NSUInteger relativeDecoupleCount;
+@property NSUInteger relativeAssociateCount;
+@property BOOL simulatedDecoupled;
 @end
 @implementation VIMInputFixtureView
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -24,6 +28,15 @@
 - (void)captureInput {
     if(self.window&&(![self canCaptureInput]||self.window.firstResponder!=self))return;
     [self setValue:@YES forKey:@"inputCaptured"];
+}
+- (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative {
+    if(relative) {
+        self.relativeDecoupleCount++;
+        self.simulatedDecoupled=YES;
+    } else if(self.simulatedDecoupled) {
+        self.relativeAssociateCount++;
+        self.simulatedDecoupled=NO;
+    }
 }
 @end
 // Stands in for the frontmost VM window, which only a running app can have.
@@ -183,7 +196,67 @@ int main(void) { @autoreleasepool {
     }
     NSCAssert([events[0][@"data"][@"key"][@"data"] isEqual:@"grave_accent"]&&[events[2][@"data"][@"key"][@"data"] isEqual:@"less"],@"Virtual ISO reverses Apple's USB-to-Carbon swap exactly once");
     NSCAssert([VIMKeyboardLayoutName(kKeyboardANSI) isEqual:@"ansi"]&&[VIMKeyboardLayoutName(kKeyboardISO) isEqual:@"iso"]&&[VIMKeyboardLayoutName(kKeyboardJIS) isEqual:@"jis"],@"Preserve each physical keyboard kind independently of language");
+    // Relative mouse mode: --background/inactive refusal, relativeMouseSupported
+    // gating, Cmd+Shift+M toggle, 3-state clearGuestCursor sprite hiding, and
+    // focus/lifecycle re-association without warping the host cursor in tests.
+    {
+        VIMMetalView *bgView=[[VIMMetalView alloc] initWithFrame:NSMakeRect(0,0,32,32)];
+        bgView.inputHandler=^(NSArray *batch){};
+        bgView.relativeMouseSupported=YES;
+        VIMKeyFixtureWindow *bgWindow=[[VIMKeyFixtureWindow alloc] initWithContentRect:NSMakeRect(0,0,100,100) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        bgWindow.contentView=bgView;[bgWindow makeFirstResponder:bgView];
+        bgView.relativeMouseMode=YES;
+        NSCAssert(!bgView.relativeMouseMode&&![[bgView valueForKey:@"cursorDecoupled"] boolValue],@"Production relativeMouseMode refuses to warp or decouple pointer while app is inactive/--background");
+        bgWindow.contentView=nil;
+    }
+    [window makeFirstResponder:view];[view captureInput];[events removeAllObjects];
+    NSEvent *cmdShiftM=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:(NSEventModifierFlagCommand|NSEventModifierFlagShift) timestamp:0 windowNumber:window.windowNumber
+        context:nil characters:@"M" charactersIgnoringModifiers:@"m" isARepeat:NO keyCode:46];
+    view.relativeMouseSupported=NO;
+    view.relativeMouseMode=YES;
+    NSCAssert(!view.relativeMouseMode&&!view.relativeDecoupleCount,@"Unsupported guest refuses relativeMouseMode");
+    [view routeCapturedKey:cmdShiftM];
+    NSCAssert(!view.relativeMouseMode&&events.count>0,@"Unsupported guest forwards Cmd+Shift+M to guest instead of toggling relative mode");
+    [events removeAllObjects];
+    __block NSUInteger observerCalls=0;
+    view.relativeMouseSupported=YES;
+    view.relativeMouseModeObserver=^{observerCalls++;};
+    [view routeCapturedKey:cmdShiftM];
+    NSCAssert(view.relativeMouseMode&&view.relativeDecoupleCount==1&&view.simulatedDecoupled&&observerCalls==1&&!events.count,@"Cmd+Shift+M enables relative mouse mode without forwarding M to guest");
+    uint8_t cursorBytes[4*4*4];memset(cursorBytes,0xff,sizeof(cursorBytes));
+    [view setGuestCursorPixels:[NSData dataWithBytes:cursorBytes length:sizeof(cursorBytes)] width:4 height:4 hotspot:NSMakePoint(1,1)];
+    [view setGuestCursorVisible:YES];
+    NSImageView *sprite=[view valueForKey:@"relativeCursorView"];
+    NSCAssert(sprite&&!sprite.hidden,@"Hardware cursor glyph shows relativeCursorView while visible in relative mode");
+    [view clearGuestCursor];
+    NSCAssert(sprite.hidden&&![view valueForKey:@"guestCursorImage"],@"clearGuestCursor (operation 5 0x0) clears guestCursorImage and hides relativeCursorView");
+    [events removeAllObjects];
+    NSEvent *clickDown=[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(20,20)
+        modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+    [view mouseDown:clickDown];
+    NSCAssert(events.count==1&&[events[0][@"type"] isEqual:@"btn"],@"Relative mode click emits btn without abs motion");
+    [events removeAllObjects];
+    [view releaseInputCapture];
+    NSCAssert(!view.relativeMouseMode&&!view.simulatedDecoupled&&view.relativeAssociateCount==1&&observerCalls==2,@"releaseInputCapture disables relative mouse mode and re-associates host cursor");
+    [window makeFirstResponder:view];[view captureInput];
+    view.relativeMouseMode=YES;
+    NSCAssert(view.relativeMouseMode&&view.relativeDecoupleCount==2,@"Re-entering relative mode succeeds while active");
+    view.simulatedAppActive=NO;
+    [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidResignActiveNotification object:NSApp];
+    NSCAssert(!view.relativeMouseMode&&!view.simulatedDecoupled&&view.relativeAssociateCount==2,@"Resigning active exits relative mode and re-associates host cursor");
+    view.simulatedAppActive=YES;
+    window.simulatedAttachedSheet=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,40,40) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    view.relativeMouseMode=YES;
+    NSCAssert(!view.relativeMouseMode&&!view.simulatedDecoupled,@"Attached sheet blocks entering relative mouse mode");
+    window.simulatedAttachedSheet=nil;
+    [window makeFirstResponder:view];[view captureInput];
+    view.relativeMouseMode=YES;
+    NSCAssert(view.relativeMouseMode&&view.relativeDecoupleCount==3,@"Sheet dismissal allows relative mode again");
+    view.inputHandler=nil;
+    NSCAssert(!view.relativeMouseMode&&!view.simulatedDecoupled&&view.relativeAssociateCount==3,@"Clearing inputHandler exits relative mode and re-associates host cursor");
+    view.relativeMouseModeObserver=nil;
     printf("Host physical keyboard: %s\n",VIMHostKeyboardLayout().UTF8String);
-    puts("PASS: modifiers, shortcut/focus release, ISO/JIS language and punctuation keys, keypad and F13-F20; no host input injection");
+    puts("PASS: modifiers, shortcut/focus release, relative mouse lifecycle, ISO/JIS language and punctuation keys, keypad and F13-F20; no host input injection");
     return 0;
 }}
