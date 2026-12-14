@@ -109,6 +109,8 @@
 @property BOOL releaseArmed,releaseSpoiled;
 @property CGFloat wheelRemainderX;
 @property CGFloat wheelRemainderY;
+@property(nonatomic, copy, nullable) void (^pendingOccludedCapture)(NSData *_Nullable png);
+@property(nonatomic, strong, nullable) id<MTLTexture> offscreenCaptureTexture;
 - (void)routeCapturedKey:(NSEvent *)event;
 - (BOOL)releaseKeysTapped:(NSEvent *)event;
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
@@ -469,6 +471,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     return window!=nil && window.visible && !window.miniaturized &&
         (window.occlusionState & NSWindowOcclusionStateVisible)!=0;
 }
+- (BOOL)windowVisiblyPresented { return [self isWindowVisiblyPresented]; }
 - (void)updateWindowVisibility {
     NSAssert(NSThread.isMainThread,@"Window visibility is main-thread owned");
     BOOL visible=[self isWindowVisiblyPresented];
@@ -487,6 +490,10 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)dealloc {
     [self setHostCursorHidden:NO];
     [self cancelPendingSurface];
+    void (^pendingCapture)(NSData *)=_pendingOccludedCapture;
+    _pendingOccludedCapture=nil;
+    _offscreenCaptureTexture=nil;
+    if(pendingCapture)pendingCapture(nil);
     if(@available(macOS 14.0,*)) {
         if(_promotionDisplayLink){[_promotionDisplayLink invalidate];_promotionDisplayLink=nil;}
     }
@@ -628,6 +635,23 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         dispatch_async(dispatch_get_main_queue(),^{completion(png);});
     }];[command commit];
 }
+- (void)cancelPendingOccludedCapture {
+    self.pendingOccludedCapture=nil;
+}
+- (void)retirePendingOccludedCapture {
+    void (^pending)(NSData *)=self.pendingOccludedCapture;
+    self.pendingOccludedCapture=nil;
+    self.offscreenCaptureTexture=nil;
+    if(pending)pending(nil);
+}
+- (void)captureNextOccludedFramePNG:(void (^)(NSData *_Nullable png))completion {
+    NSAssert(NSThread.isMainThread,@"Occluded capture is main-thread owned");
+    if(self.displaySleeping){completion(nil);return;}
+    if([self isWindowVisiblyPresented]){[self capturePNG:completion];return;}
+    void (^prior)(NSData *)=self.pendingOccludedCapture;
+    self.pendingOccludedCapture=completion;
+    if(prior)prior(nil);
+}
 - (BOOL)displaySleeping {return _displaySleeping||_guestDisplaySleeping;}
 - (void)retireSleepingFrame {
     if(self.displaySleeping) {
@@ -636,6 +660,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         self.lastGuestTexture=nil;
         self.presentationLayer.hidden=YES;
         [self cancelPendingSurface];
+        [self retirePendingOccludedCapture];
     }
     // A running CPU is not proof that the guest display has resumed. Keep the
     // layer black until a new frame completes; never expose the pre-sleep image.
@@ -654,11 +679,13 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;
     self.presentationLayer.hidden=YES;self.frameBuffer=nil;
     [self cancelPendingSurface];
+    [self retirePendingOccludedCapture];
 }
 - (void)invalidatePresentation {
     NSAssert(NSThread.isMainThread,@"Presentation is main-thread owned");
     self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;self.presentationLayer.hidden=YES;
     [self cancelPendingSurface];
+    [self retirePendingOccludedCapture];
 }
 - (void)setSoftwareCursor:(BOOL)value {
     if(_softwareCursor==value)return;
@@ -1143,7 +1170,54 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if (self.displaySleeping || width < 320 || height < 200 ||
         width > 8192 || height > 8192 || (!sourceTexture && (!self.frameBuffer || stride < width * 4 || stride % 256 ||
         stride > self.frameBuffer.length / height))) { completion(NO); return; }
-    if (![self isWindowVisiblyPresented]) { completion(NO); return; }
+    if (![self isWindowVisiblyPresented]) {
+        void (^occludedCapture)(NSData *) = self.pendingOccludedCapture;
+        if (!occludedCapture) { completion(NO); return; }
+        self.pendingOccludedCapture = nil;
+        MTLPixelFormat fmt = sourceTexture ? sourceTexture.pixelFormat : MTLPixelFormatBGRA8Unorm;
+        id<MTLTexture> offscreen = self.offscreenCaptureTexture;
+        if (!offscreen || offscreen.width != width || offscreen.height != height || offscreen.pixelFormat != fmt) {
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:width height:height mipmapped:NO];
+            desc.storageMode = MTLStorageModePrivate;
+            desc.usage = MTLTextureUsageShaderRead;
+            offscreen = [self.device newTextureWithDescriptor:desc];
+            self.offscreenCaptureTexture = offscreen;
+        }
+        id<MTLCommandBuffer> command = offscreen ? [self.queue commandBuffer] : nil;
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        if (!command || !blit) {
+            completion(NO);
+            [self capturePNG:occludedCapture];
+            return;
+        }
+        if (sourceTexture) {
+            [blit copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(width, height, 1) toTexture:offscreen destinationSlice:0
+                destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        } else {
+            [blit copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
+                sourceBytesPerImage:stride * height sourceSize:MTLSizeMake(width, height, 1)
+                toTexture:offscreen destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        [blit endEncoding];
+        NSUInteger epoch = self.displayEpoch;
+        __weak VIMMetalView *weakSelf = self;
+        [command addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                VIMMetalView *strongSelf = weakSelf;
+                if (!strongSelf) { completion(NO); occludedCapture(nil); return; }
+                BOOL ok = (finished.status == MTLCommandBufferStatusCompleted && epoch == strongSelf.displayEpoch && !strongSelf.displaySleeping);
+                if (ok) {
+                    strongSelf.lastGuestTexture = offscreen;
+                    strongSelf.guestPixelSize = CGSizeMake(width, height);
+                }
+                completion(ok);
+                [strongSelf capturePNG:occludedCapture];
+            });
+        }];
+        [command commit];
+        return;
+    }
     if(self.frameInFlight) {
         // CPU shared storage has one writer and its own ACK backpressure;
         // never retain it as a mutable queued image. GPU versions are
