@@ -493,9 +493,11 @@ static void emit_x87_store_normal(const Insn *in, bool is64, bool pop) {
         *f_ok |= (u32)(tr_cc - f_ok);
         ldst(0, 4, S0, (Addr){.base = AD});
     } else {
+        E(0xD53B4420u | S1); // mrs xS1, fpsr (preserve guest SSE MXCSR flags)
         E(0xD51B443Fu); // msr fpsr, xzr
         E(0x1E624000u | (u32)V_S0 << 5 | (u32)V_S0); // fcvt s24, d24
         E(0xD53B4420u | S5); // mrs x5, fpsr
+        E(0xD51B4420u | S1); // msr fpsr, xS1 (restore before any slow branch)
         movimm(S4, 0x0F); // IOC | DZC | OFC | UFC
         logic_reg(0, 0, 0, S4, S5, S4);
         slow[nslow++] = tr_cc; cbz(1, 0, S4, 0);
@@ -664,8 +666,10 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
     }
 
     // Now V_S0 = a, V_S1 = b, S2 = dst physical slot (and if pop, AD = old top physical slot)
-    if (tr_x87_mode == X87_MODE_ACCURATE)
+    if (tr_x87_mode == X87_MODE_ACCURATE) {
+        E(0xD53B4420u | S1); // mrs xS1, fpsr (preserve guest SSE MXCSR flags)
         E(0xD51B443Fu); // msr fpsr, xzr
+    }
     u32 rn = (op == 5 || op == 7) ? (u32)V_S1 : (u32)V_S0;
     u32 rm_v = (op == 5 || op == 7) ? (u32)V_S0 : (u32)V_S1;
     if (op == 0)
@@ -678,6 +682,7 @@ static bool emit_x87_arith_f64(const Insn *in, bool is_mem, bool mem64) {
         E(0x1E601800u | rm_v << 16 | rn << 5 | (u32)V_S0); // fdiv d24, rn, rm
     if (tr_x87_mode == X87_MODE_ACCURATE) {
         E(0xD53B4420u | S5); // mrs x5, fpsr
+        E(0xD51B4420u | S1); // msr fpsr, xS1 (restore before any slow branch)
         movimm(S4, 0x0F); // IOC | DZC | OFC | UFC
         logic_reg(0, 0, 0, S4, S5, S4);
         slow[nslow++] = tr_cc; cbz(1, 0, S4, 0);
@@ -934,11 +939,14 @@ static void emit_x87_fsqrt(const Insn *in) {
     slow[nslow++] = tr_cc; tbz(1, S1, 15, 0); // negative (incl. -0.0) -> slow
     emit_f80_to_d(V_S0, S0, S1, slow, &nslow);
 
-    if (tr_x87_mode == X87_MODE_ACCURATE)
+    if (tr_x87_mode == X87_MODE_ACCURATE) {
+        E(0xD53B4420u | S1); // mrs xS1, fpsr (preserve guest SSE MXCSR flags)
         E(0xD51B443Fu); // msr fpsr, xzr
+    }
     E(0x1E61C000u | (u32)V_S0 << 5 | (u32)V_S0); // fsqrt d24, d24
     if (tr_x87_mode == X87_MODE_ACCURATE) {
         E(0xD53B4420u | S5); // mrs x5, fpsr
+        E(0xD51B4420u | S1); // msr fpsr, xS1 (restore before any slow branch)
         movimm(S4, 0x0F);
         logic_reg(0, 0, 0, S4, S5, S4);
         slow[nslow++] = tr_cc; cbz(1, 0, S4, 0);
@@ -1372,7 +1380,7 @@ void emit_x87(const Insn *in) {
             gpr_write(0, 2, false, S0);
             return;
         }
-        if ((tr_hybrid || tr_x87_stubs_mask) && in->sub == 1 && in->opc == 0xFA) { // fsqrt
+        if (tr_x87_mode >= X87_MODE_BALANCED && (tr_hybrid || tr_x87_stubs_mask) && in->sub == 1 && in->opc == 0xFA) { // fsqrt
             emit_x87_fsqrt(in);
             return;
         }
@@ -1433,7 +1441,7 @@ void emit_x87(const Insn *in) {
             return;
         if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_compare(in, false, false))
             return;
-        if ((tr_hybrid || tr_x87_stubs_mask) && emit_x87_arith_f64(in, false, false))
+        if (tr_x87_mode >= X87_MODE_BALANCED && (tr_hybrid || tr_x87_stubs_mask) && emit_x87_arith_f64(in, false, false))
             return;
         call_monitor(in);
         return;
@@ -1492,7 +1500,7 @@ void emit_x87(const Insn *in) {
     if ((tr_hybrid || tr_x87_stubs_mask) && (in->sub == 0 || in->sub == 4 || in->sub == 2 || in->sub == 6) && emit_x87_compare(in, true, in->sub == 4)) {
         return;
     }
-    if ((tr_hybrid || tr_x87_stubs_mask) && (in->sub == 0 || in->sub == 4 || in->sub == 2 || in->sub == 6) && emit_x87_arith_f64(in, true, in->sub == 4)) {
+    if (tr_x87_mode >= X87_MODE_BALANCED && (tr_hybrid || tr_x87_stubs_mask) && (in->sub == 0 || in->sub == 4 || in->sub == 2 || in->sub == 6) && emit_x87_arith_f64(in, true, in->sub == 4)) {
         return;
     }
     if (tr_x87_mode >= X87_MODE_BALANCED && in->sub == 3 && reg == 5) { // fld m80
@@ -2524,19 +2532,16 @@ stop_scan:
     }
 
     // 1. Entry guard (never modifies NZCV; leaves x22=entry_top, w23=fp_top, w29=x87_fast).
+    // Check mode bits (9/12/13) and per-slot fp_d shadow validity rather than bit 15 (fast_all_d),
+    // which an earlier fld m80 clears until the next monitor call.
     u32 *slow_b[32];
     int nslow = 0;
     ldst(1, 4, S5, (Addr){.base = CTX, .imm = CTX_X87_FAST_OFFSET});
-    if (fast_mode) {
+    slow_b[nslow++] = tr_cc;
+    tbz(0, S5, need_store32 ? 12 : 9, 0);
+    if (need_hybrid_f64 && !need_store32) {
         slow_b[nslow++] = tr_cc;
-        tbz(0, S5, 15, 0);
-    } else {
-        slow_b[nslow++] = tr_cc;
-        tbz(0, S5, need_store32 ? 12 : 9, 0);
-        if (need_hybrid_f64 && !need_store32) {
-            slow_b[nslow++] = tr_cc;
-            tbz(0, S5, 13, 0);
-        }
+        tbz(0, S5, 13, 0);
     }
     ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     ubfx(0, S2, S3, 0, 3); // entry_top (0..7)
@@ -2561,17 +2566,13 @@ stop_scan:
         cbz(1, 0, S2, 0); // cbnz w22, L_top_nz_prologue
         ubfx(0, S0, S3, 8, 8);
         if (read_entry) {
-            int chk_reg = S0;
-            if (!fast_mode) {
-                logic_reg(0, 0, 0, S1, S0, S5);
-                chk_reg = S1;
-            }
+            logic_reg(0, 0, 0, S1, S0, S5);
             if ((read_entry & (read_entry - 1)) == 0) {
                 slow_b[nslow++] = tr_cc;
-                tbz(0, chk_reg, __builtin_ctz(read_entry), 0);
+                tbz(0, S1, __builtin_ctz(read_entry), 0);
             } else {
                 movimm(S4, read_entry);
-                logic_reg(0, 0, 1, S4, S4, chk_reg);
+                logic_reg(0, 0, 1, S4, S4, S1);
                 slow_b[nslow++] = tr_cc;
                 cbz(1, 0, S4, 0);
             }
@@ -3133,58 +3134,31 @@ stop_scan:
     if (need_top_pro) {
         *top_nz_pro |= (u32)(tr_cc - top_nz_pro) << 5;
         ubfx(0, S0, S3, 8, 8); // tags[7:0], upper bits zeroed
-        if (fast_mode) {
+        if (read_entry) {
+            logic_reg(0, 0, 0, S1, S0, S5); // occ & fp_d_valid
+            logic_sh(0, 1, 0, S1, S1, S1, 0, 8);
+            var_shift(0, 1, S1, S1, S2); // bit k is occ(k) && fp_d_valid(k)
+            if ((read_entry & (read_entry - 1)) == 0) {
+                slow_b[nslow++] = tr_cc;
+                tbz(0, S1, __builtin_ctz(read_entry), 0);
+            } else {
+                movimm(S4, read_entry);
+                logic_reg(0, 0, 1, S4, S4, S1);
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S4, 0);
+            }
+        }
+        if (need_emp) {
             logic_sh(0, 1, 0, S0, S0, S0, 0, 8);
             var_shift(0, 1, S0, S0, S2); // bit k is occ(k)
-            if (read_entry) {
-                if ((read_entry & (read_entry - 1)) == 0) {
-                    slow_b[nslow++] = tr_cc;
-                    tbz(0, S0, __builtin_ctz(read_entry), 0);
-                } else {
-                    movimm(S4, read_entry);
-                    logic_reg(0, 0, 1, S4, S4, S0);
-                    slow_b[nslow++] = tr_cc;
-                    cbz(1, 0, S4, 0);
-                }
-            }
-            if (need_emp) {
-                if ((need_emp & (need_emp - 1)) == 0) {
-                    slow_b[nslow++] = tr_cc;
-                    tbz(1, S0, __builtin_ctz(need_emp), 0);
-                } else {
-                    movimm(S1, need_emp);
-                    logic_reg(0, 0, 0, S1, S0, S1);
-                    slow_b[nslow++] = tr_cc;
-                    cbz(1, 0, S1, 0);
-                }
-            }
-        } else {
-            if (read_entry) {
-                logic_reg(0, 0, 0, S1, S0, S5); // occ & fp_d_valid
-                logic_sh(0, 1, 0, S1, S1, S1, 0, 8);
-                var_shift(0, 1, S1, S1, S2); // bit k is occ(k) && fp_d_valid(k)
-                if ((read_entry & (read_entry - 1)) == 0) {
-                    slow_b[nslow++] = tr_cc;
-                    tbz(0, S1, __builtin_ctz(read_entry), 0);
-                } else {
-                    movimm(S4, read_entry);
-                    logic_reg(0, 0, 1, S4, S4, S1);
-                    slow_b[nslow++] = tr_cc;
-                    cbz(1, 0, S4, 0);
-                }
-            }
-            if (need_emp) {
-                logic_sh(0, 1, 0, S0, S0, S0, 0, 8);
-                var_shift(0, 1, S0, S0, S2); // bit k is occ(k)
-                if ((need_emp & (need_emp - 1)) == 0) {
-                    slow_b[nslow++] = tr_cc;
-                    tbz(1, S0, __builtin_ctz(need_emp), 0);
-                } else {
-                    movimm(S1, need_emp);
-                    logic_reg(0, 0, 0, S1, S0, S1);
-                    slow_b[nslow++] = tr_cc;
-                    cbz(1, 0, S1, 0);
-                }
+            if ((need_emp & (need_emp - 1)) == 0) {
+                slow_b[nslow++] = tr_cc;
+                tbz(1, S0, __builtin_ctz(need_emp), 0);
+            } else {
+                movimm(S1, need_emp);
+                logic_reg(0, 0, 0, S1, S0, S1);
+                slow_b[nslow++] = tr_cc;
+                cbz(1, 0, S1, 0);
             }
         }
         for (int k = 0; k < 8; k++) {
