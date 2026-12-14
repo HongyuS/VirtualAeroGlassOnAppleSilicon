@@ -1345,7 +1345,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-device",@"piix3-usb-uhci,id=uhci",
             @"-device",@"usb-kbd,id=keyboard,bus=uhci.0,port=1",
             @"-device",@"usb-tablet,id=tablet,bus=uhci.0,port=2",
-            @"-device",@"ich9-usb-ehci1,id=usb",
+            @"-device",@"ich9-usb-ehci1,id=usb,addr=0x1d.7,multifunction=on",
+            @"-device",@"ich9-usb-uhci1,masterbus=usb.0,firstport=0,addr=0x1d.0,multifunction=on",
+            @"-device",@"ich9-usb-uhci2,masterbus=usb.0,firstport=2,addr=0x1d.1,multifunction=on",
+            @"-device",@"ich9-usb-uhci3,masterbus=usb.0,firstport=4,addr=0x1d.2,multifunction=on",
             @"-device",@"qemu-xhci,id=xhci",
             @"-device",@"ahci,id=ahci0",
             @"-drive",[NSString stringWithFormat:@"id=system,if=none,format=qcow2,l2-cache-size=16M,refcount-cache-size=4M,discard=unmap,detect-zeroes=unmap,file=%@",path(@"Disk")],
@@ -1380,8 +1383,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if([VIMAudioSelection(config,NO) isEqual:@"disabled"])[audio appendString:@",out.voices=0"];
             [baseArguments addObjectsFromArray:@[@"-audiodev",audio]];
             // Vista's in-box HDA driver lacks MSI and is unreliable here; use USB audio.
+            // Attach to usb.0 (EHCI + UHCI companions) port 2 so it uses inbox USB
+            // drivers instead of falling back to xhci.0 (leaving port 1 for relative
+            // mouse and ports 4-6 for additional disc images).
             if([self.machine.guest isEqual:@"vista"])
-                [baseArguments addObjectsFromArray:@[@"-device",@"usb-audio,audiodev=audio0,multi=off"]];
+                [baseArguments addObjectsFromArray:@[@"-device",@"usb-audio,bus=usb.0,port=2,audiodev=audio0,multi=off"]];
             else
                 [baseArguments addObjectsFromArray:@[@"-device",@"intel-hda,id=hda",@"-device",[audioInput isEqual:@"disabled"]?@"hda-output,bus=hda.0,audiodev=audio0":@"hda-duplex,bus=hda.0,audiodev=audio0"]];
         }
@@ -4109,6 +4115,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!self.usbClient) {
         self.usbClient=[VIMUSBClient new];
         self.usbClient.useUSB2Storage=[@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.machine.guest]||self.machine.windowsGuest;
+        self.usbClient.useUSB2Only=self.machine.windowsGuest;
     }
 }
 - (void)toggleUSBDevice:(NSMenuItem *)sender {
