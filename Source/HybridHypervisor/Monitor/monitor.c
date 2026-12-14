@@ -7137,6 +7137,20 @@ static void note_apply(u32 fr) {
     }
 }
 
+static void notes_drain_ring_locked(void) {
+    u32 head = __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE);
+    u32 tail = __atomic_load_n(&c0->note_tail, __ATOMIC_RELAXED);
+    while (tail != head) {
+        u32 v = __atomic_load_n(&c0->note_ring_ext[tail % NOTE_RING_EXT_LEN], __ATOMIC_ACQUIRE);
+        if (!v)
+            break; // reserved, not stored yet: never advance tail past an unwritten slot
+        __atomic_store_n(&c0->note_ring_ext[tail % NOTE_RING_EXT_LEN], 0, __ATOMIC_RELEASE);
+        tail++;
+        __atomic_store_n(&c0->note_tail, tail, __ATOMIC_RELEASE);
+        note_apply(v - 1u);
+    }
+}
+
 // One ring for the VM, in the first context, and any vCPU may drain it. A note is only looked at on the way out of the monitor, and what reaches the monitor first is not
 // a guest that has acted on the write: that takes an interrupt or a serialising instruction, which come through here.
 static void notes_drain(void) {
@@ -7145,57 +7159,45 @@ static void notes_drain(void) {
         return;
     u64 observed_at = c->profile_mmu_observations ? RSR(cntvct_el0) : 0;
     mon_lock();
-    // Overflow: drain exact recorded frames from the 2-level overflow bitmap (plus any pending ring slots)
-    // instead of rescanning and invalidating every PI_CODE/PI_PT frame in guest RAM.
+    notes_drain_ring_locked();
+    // Overflow: drain exact recorded frames from the 2-level overflow bitmap (looping while note_overflow
+    // re-asserts) instead of rescanning all of guest RAM or jumping note_tail past in-flight ring slots.
     if (__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE)) {
         u64 before_code = c->stat_note_code, before_tables = c->stat_note_pt;
         if (observed_at)
             c->note_rescans.active_start_ticks = observed_at + c->tsc_counter_offset;
-        __atomic_store_n(&c0->note_overflow, 0, __ATOMIC_SEQ_CST);
-        u32 head = __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE);
-        for (u32 i = 0; i < NOTE_RING_EXT_LEN; i++) {
-            u32 v = __atomic_exchange_n(&c0->note_ring_ext[i], 0, __ATOMIC_ACQ_REL);
-            if (v)
-                note_apply(v - 1);
-        }
-        __atomic_store_n(&c0->note_tail, head, __ATOMIC_RELEASE);
         u64 *note_l0 = (u64 *)PRIV(OFF_NOTE_BITMAP);
         u64 *note_l1 = (u64 *)PRIV(OFF_NOTE_L1);
         u32 max_fr = (u32)(c->ram_size >> 12);
         u32 l1_words = ((max_fr + 4095u) >> 12);
-        for (u32 w1 = 0; w1 < l1_words; w1++) {
-            u64 b1 = __atomic_load_n(&note_l1[w1], __ATOMIC_RELAXED);
-            if (!b1)
-                continue;
-            b1 = __atomic_exchange_n(&note_l1[w1], 0, __ATOMIC_ACQ_REL);
-            while (b1) {
-                u32 idx1 = (u32)__builtin_ctzll(b1);
-                b1 &= b1 - 1;
-                u32 w0 = (w1 << 6) | idx1;
-                u64 b0 = __atomic_exchange_n(&note_l0[w0], 0, __ATOMIC_ACQ_REL);
-                while (b0) {
-                    u32 idx0 = (u32)__builtin_ctzll(b0);
-                    b0 &= b0 - 1;
-                    u32 fr = (w0 << 6) | idx0;
-                    if (fr < max_fr && (page_info[fr] & (PI_CODE | PI_PT)))
-                        note_apply(fr);
+        do {
+            __atomic_store_n(&c0->note_overflow, 0, __ATOMIC_SEQ_CST);
+            for (u32 w1 = 0; w1 < l1_words; w1++) {
+                if (!__atomic_load_n(&note_l1[w1], __ATOMIC_SEQ_CST))
+                    continue;
+                u64 b1 = __atomic_exchange_n(&note_l1[w1], 0ULL, __ATOMIC_SEQ_CST);
+                while (b1) {
+                    u32 idx1 = (u32)__builtin_ctzll(b1);
+                    b1 &= b1 - 1ULL;
+                    u32 w0 = (w1 << 6) | idx1;
+                    u64 b0 = __atomic_exchange_n(&note_l0[w0], 0ULL, __ATOMIC_SEQ_CST);
+                    while (b0) {
+                        u32 idx0 = (u32)__builtin_ctzll(b0);
+                        b0 &= b0 - 1ULL;
+                        u32 fr = (w0 << 6) | idx0;
+                        if (fr < max_fr && (page_info[fr] & (PI_CODE | PI_PT)))
+                            note_apply(fr);
+                    }
                 }
             }
-        }
+            notes_drain_ring_locked();
+        } while (__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE));
         mon_unlock();
         if (observed_at)
             engine_note_rescan_record(&c->note_rescans,
                 observed_at + c->tsc_counter_offset, RSR(cntvct_el0) - observed_at,
                 c->stat_note_code - before_code, c->stat_note_pt - before_tables);
         return;
-    }
-    u32 head = __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE);
-    while (c0->note_tail != head) {
-        u32 v = __atomic_exchange_n(&c0->note_ring_ext[c0->note_tail % NOTE_RING_EXT_LEN], 0, __ATOMIC_ACQ_REL);
-        if (!v)
-            break; // reserved, not stored yet: its kick comes after the store
-        note_apply(v - 1);
-        __atomic_store_n(&c0->note_tail, c0->note_tail + 1, __ATOMIC_RELEASE);
     }
     mon_unlock();
 }
