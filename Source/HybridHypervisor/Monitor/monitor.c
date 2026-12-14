@@ -8469,8 +8469,8 @@ static void do_popf(void) {
 }
 
 // Unsupported CR4 bits stop rather than half work. VME (bit 0) only affects VM86 mode (which is refused to TCG). MCE, PCE, FSGSBASE and OSXSAVE ask nothing of this monitor: it raises no machine checks, and rdpmc,
-// {rd,wr}{fs,gs}base and the xsave family stop anyway, where CR4 is checked by whoever runs them.
-#define CR4_OK ((1ULL << 0) | (1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 16) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
+// {rd,wr}{fs,gs}base and the xsave family stop anyway, where CR4 is checked by whoever runs them. UMIP (bit 11) is enforced natively in EL1/EL0.
+#define CR4_OK ((1ULL << 0) | (1ULL << 5) | (1ULL << 7) | (1ULL << 9) | (1ULL << 10) | (1ULL << 11) | (1ULL << 16) | (1ULL << 17) | (1ULL << 20) | (1ULL << 3) | (1ULL << 4) | (1ULL << 2) | (1ULL << 6) | (1ULL << 8) | (1ULL << 18))
 
 #define DR6_BD      (1ULL << 13)
 #define DR6_FIXED_1 0xffff0ff0ULL
@@ -9529,6 +9529,14 @@ static bool msr_is_hv_range(u32 m) {
     return hv_active() && m >= 0x40000000u && m <= 0x400001FFu;
 }
 
+static bool msr_is_spec_read(u32 m) {
+    return (m == 0x10au || m == 0x48u) && c->msr_arch_capabilities != 0;
+}
+
+static bool msr_is_spec_write(u32 m) {
+    return (m == 0x48u || m == 0x49u || m == 0x10au) && c->msr_arch_capabilities != 0;
+}
+
 // Read-only thermal, RAPL, C-state residency, and perf-limit MSRs that return 0 in QEMU TCG.
 // Handled directly in EL1 (with CPL==0 enforced) to avoid HC_RDMSR exits from monitoring tools.
 static bool msr_is_zero_read(u32 m) {
@@ -9619,6 +9627,18 @@ static bool rdmsr(u32 m, u64 *v) {
         case MSR_TSC_DEADLINE:
             *v = c->apic_tsc_deadline;
             return true;
+        case 0x10au: // MSR_IA32_ARCH_CAPABILITIES
+            if (c->msr_arch_capabilities != 0) {
+                *v = c->msr_arch_capabilities;
+                return true;
+            }
+            break;
+        case 0x48u: // MSR_IA32_SPEC_CTRL
+            if (c->msr_arch_capabilities != 0) {
+                *v = c->msr_spec_ctrl;
+                return true;
+            }
+            break;
     }
     c->req_a[0] = m;
     hostcall(HC_RDMSR);
@@ -9680,6 +9700,25 @@ static bool wrmsr(u32 m, u64 v) {
             c->apic_base = v & 0xFFFFF000ULL;
             c->apic_enabled = (v >> 11) & 1;
             return true;
+        case 0x48u: // MSR_IA32_SPEC_CTRL (IBRS | STIBP | SSBD | BHI_DIS_S)
+            if (c->msr_arch_capabilities != 0) {
+                if (v & ~0x407ULL)
+                    return false;
+                c->msr_spec_ctrl = v;
+                return true;
+            }
+            break;
+        case 0x49u: // MSR_IA32_PRED_CMD (IBPB): write-only fast NOP in EL1
+            if (c->msr_arch_capabilities != 0) {
+                if (v & ~1ULL)
+                    return false;
+                return true;
+            }
+            break;
+        case 0x10au: // MSR_IA32_ARCH_CAPABILITIES: read-only
+            if (c->msr_arch_capabilities != 0)
+                return false;
+            break;
         case MSR_TSC_DEADLINE: {
             c->apic_tsc_deadline = v;
             if (((c->apic_lvt_timer >> 17) & 3) == 2) {
@@ -10671,7 +10710,7 @@ static void mon_sync_body(void) {
                     c->x[2] = 0;
                     break;
                 }
-                if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr)) {
+                if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr) && !msr_is_spec_read(msr)) {
                     if (msr >= 0x800 && msr <= 0x83F && c->apic_enabled && c->apic_x2apic) {
                         if (vapic_read_reg((msr - 0x800) << 4, &v, true)) {
                             c->x[0] = (u32)v;
@@ -10708,7 +10747,7 @@ static void mon_sync_body(void) {
                     x86_gp0();
                     break;
                 }
-                if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr)) {
+                if (c->hybrid && !msr_is_monitors(msr) && !msr_is_hv_range(msr) && !msr_is_spec_write(msr)) {
                     if (msr >= 0x800 && msr <= 0x83F && c->apic_enabled && c->apic_x2apic) {
                         if (!vapic_write_reg((msr - 0x800) << 4, val, true))
                             x86_gp0();
@@ -10789,10 +10828,18 @@ static void mon_sync_body(void) {
                 c->idtr_limit = (u32)c->x[R_S1];
                 break;
             case SVC_SGDT:
+                if (c->cpl > 0 && (c->cr4 & (1ULL << 11))) {
+                    x86_gp0();
+                    break;
+                }
                 c->x[R_S0] = c->gdtr_base;
                 c->x[R_S1] = c->gdtr_limit;
                 break;
             case SVC_SIDT:
+                if (c->cpl > 0 && (c->cr4 & (1ULL << 11))) {
+                    x86_gp0();
+                    break;
+                }
                 c->x[R_S0] = c->idtr_base;
                 c->x[R_S1] = c->idtr_limit;
                 break;
@@ -10829,6 +10876,10 @@ static void mon_sync_body(void) {
                 break;
             }
             case SVC_STR:
+                if (c->cpl > 0 && (c->cr4 & (1ULL << 11))) {
+                    x86_gp0();
+                    break;
+                }
                 c->x[R_S0] = c->tr;
                 break;
             case SVC_LLDT: {
@@ -10862,6 +10913,10 @@ static void mon_sync_body(void) {
                 break;
             }
             case SVC_SLDT:
+                if (c->cpl > 0 && (c->cr4 & (1ULL << 11))) {
+                    x86_gp0();
+                    break;
+                }
                 c->x[R_S0] = c->ldtr;
                 break;
             case SVC_MOV_SEG_READ:

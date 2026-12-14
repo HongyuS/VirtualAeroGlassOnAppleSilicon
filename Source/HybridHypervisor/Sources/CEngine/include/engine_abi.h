@@ -610,6 +610,9 @@ typedef struct {
     uint64_t aes_key_scratch[9][2] __attribute__((aligned(16)));
     // Monotonic floor (full ticks) for the hybrid ACPI PM-Timer EL1 fast path (published under pm_tmr_seq). Append-only.
     uint64_t pm_tmr_floor_tick;
+    // Architectural vulnerability immunity & speculation control MSRs (EL1 fast path, 0 TCG fallback). Append-only.
+    uint64_t msr_arch_capabilities;
+    uint64_t msr_spec_ctrl;
 } EngineCtx;
 
 #define MON_FP_RES_X87_BIT    1

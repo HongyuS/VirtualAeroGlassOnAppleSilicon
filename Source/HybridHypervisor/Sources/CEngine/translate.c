@@ -7227,6 +7227,12 @@ static void emit_monitor_op(const Insn *in) {
                     ubfx(0, S0, S0, 0, 24);
                 svc(in->sub == 0 ? SVC_LGDT : SVC_LIDT);
             } else {
+                if (tr_cpl != 0) {
+                    Addr cr4a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, cr4)};
+                    ldst(1, 8, S0, cr4a);
+                    tbz(0, S0, 11, 2);
+                    svc(SVC_GP0);
+                }
                 mov_reg(1, S2, r);
                 Addr from = {.base = CTX, .imm = in->sub == 2 ? __builtin_offsetof(EngineCtx, gdtr_base) : __builtin_offsetof(EngineCtx, idtr_base)};
                 ldst(1, 8, S0, from);

@@ -155,6 +155,9 @@ void engine_set_irr_prio(EngineHandle *engine, uint32_t prio);
 void engine_set_hpet(EngineHandle *engine, bool enabled, uint64_t base_ns);
 // Hybrid ACPI PM timer fast path (port 0x608): publish (enabled, base_ns, floor_tick) onto c0 under a seqlock.
 void engine_set_pm_tmr(EngineHandle *engine, bool enabled, uint64_t base_ns, uint64_t floor_tick);
+// Hybrid: mirror IA32_ARCH_CAPABILITIES (0x10A) and IA32_SPEC_CTRL (0x48) into EL1 fast path.
+void engine_set_spec_msrs(EngineHandle *engine, uint64_t arch_capabilities, uint64_t spec_ctrl);
+uint64_t engine_get_spec_ctrl(EngineHandle *engine);
 void engine_apic_eoi_ptrs(EngineHandle *engine, uint32_t **isr, uint32_t **tmr, uint32_t **vapic, uint32_t **pending);
 void engine_set_stop(EngineHandle *engine);
 
