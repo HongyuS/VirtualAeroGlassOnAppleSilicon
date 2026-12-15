@@ -128,9 +128,11 @@ def main():
     if has_gpu_stack:
         lib_dir.mkdir(parents=True, exist_ok=True)
         libexec_dir.mkdir(parents=True, exist_ok=True)
+        # Bundle MIT-licensed host backends only; never bundle Apple's proprietary D3DMetal.framework.
         gpu_libs = [
             gpu_prefix / "lib/libvirglrenderer.1.dylib",
             gpu_prefix / "lib/libdxmt-native.dylib",
+            gpu_prefix / "lib/libd3dmetal-native.dylib",
             gpu_prefix / "lib/libepoxy.0.dylib",
             angle_lib / "libEGL.dylib",
             angle_lib / "libGLESv2.dylib",
@@ -164,7 +166,7 @@ def main():
                     stderr=subprocess.DEVNULL,
                 )
             for old_prefix in (str(gpu_prefix / "lib"), str(angle_lib), "/usr/local/lib"):
-                for name in ("libvirglrenderer.1.dylib", "libdxmt-native.dylib", "libepoxy.0.dylib", "libEGL.dylib", "libGLESv2.dylib"):
+                for name in ("libvirglrenderer.1.dylib", "libdxmt-native.dylib", "libd3dmetal-native.dylib", "libepoxy.0.dylib", "libEGL.dylib", "libGLESv2.dylib"):
                     subprocess.run(
                         ["install_name_tool", "-change", f"{old_prefix}/{name}", f"@rpath/{name}", str(binary)],
                         check=False,

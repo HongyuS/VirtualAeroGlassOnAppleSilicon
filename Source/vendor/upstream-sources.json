@@ -22,6 +22,12 @@
     "branch": "main",
     "patch": "Source/vendor/patches/dxmt-win7-stability-rgb32.patch"
   },
+  "d3dmetal_native": {
+    "url": "https://github.com/utmapp/d3dmetal-native.git",
+    "commit": "af1ee1710711fadff41dead87960d0f1336c1047",
+    "branch": "main",
+    "patch": "Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch"
+  },
   "virglrenderer": {
     "url": "https://github.com/utmapp/virglrenderer.git",
     "commit": "dd0652b13e589c4c124ea79123a3adcd85173f4f",
