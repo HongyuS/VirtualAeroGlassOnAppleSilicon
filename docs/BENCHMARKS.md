@@ -11,7 +11,7 @@ All benchmarks below were measured on **Windows 7 SP1 (x64 & x86)** with **zero-
 | **Windows Experience Index (`winsat formal`, 60 Hz)** | **7.9 Base** | CPU `7.9`, Memory `7.9`, Aero Graphics `7.9`, Gaming `7.9`, Primary Disk `7.9` (`VideoEncode=7.9`) | [WEI_ControlPanel.png](../Source/screenshots/WEI_ControlPanel.png) |
 | **3DMark 06** (DX9, `1280×1024`) | **`40,118`** | SM2.0 `14,003` (`GT1 118.19`, `GT2 115.20 fps`), HDR/SM3.0 `17,903` (`HDR1 232.03`, `HDR2 126.03 fps`), CPU `16,601` (`CPU1 5.713`, `CPU2 7.718 fps`) | [3DMark06_Score.png](../Source/screenshots/3DMark06_Score.png) |
 | **3DMark Vantage** (DX10, Performance + F1–F6) | **`P49,433`** *(`pkg58143`)* | GPU `70,548` (`GT1 190.83`, `GT2 223.02 FPS`), CPU `26,046` (`CPU1 4088.06`, `CPU2 22.37 OPS`), FT4 GPU Cloth `58.00 FPS` | [3DMarkVantage_Score.png](../Source/screenshots/3DMarkVantage_Score.png) |
-| **3DMark 11** (DX11, Performance `1280×720`) | **`P14,010`** *(`pkg58143`)* | Graphics `14,221` (`144.78` / `75.72` / `86.06` / `30.34 FPS`), Physics `13,955` (`44.30 FPS`), Combined `12,679` (`58.97 FPS`); on `76df7855` (12T): **Physics peak `18,179`** (`57.71 FPS`, GT1 `148.54` / GT2 `75.06` / GT3 `84.00 FPS`, `P13,479`) | [3DMark11_Score.png](../Source/screenshots/3DMark11_Score.png) |
+| **3DMark 11** (DX11, Performance `1280×720`) | **`P14,360`** *(DXMT v0.81)* / **`P24,790`** *(ARM64 D3DMetal 4.0b4)* | DXMT v0.81 (`pkg58151`): Graphics `13,574` (`147.26 / 74.19 / 83.74 / 28.12 FPS`), Physics `18,516`, Combined `15,925` (`0` WPF black lines); optional ARM64 D3DMetal 4.0b4: Graphics **`29,630`** (`173.38 / 155.80 / 187.76 / 73.87 FPS`), Physics `17,530`, Combined `15,458` | [3DMark11_Score.png](../Source/screenshots/3DMark11_Score.png) |
 | **PCMark 7** (`PCMark suite`, 60 Hz Aero ON) | **`6,962`** | `Graphics - DirectX 9`: `153.53 fps`, Video playback `23.96 fps`, Data decrypting `290.13 MB/s` | [PCMark7_Score.png](../Source/screenshots/PCMark7_Score.png) |
 | **PCMark Vantage x64** (`1440×810`, all 8 `Status=0`) | **`15,895`** | Memories `8,450`, TV & Movies `7,143`, Gaming `18,369`, Music `12,194`, Comm `20,629`, Prod `18,608`, HDD `10,488` | [PCMarkVantage_x64_Score.png](../Source/screenshots/PCMarkVantage_x64_Score.png) |
 | **PCMark Vantage x86** (`1440×810`, all 8 `Status=0`) | **`13,335`** | Memories `6,216`, TV & Movies `5,726`, Gaming `16,894`, Music `8,220`, Comm `15,675`, Prod `15,661`, HDD `10,443` | [PCMarkVantage_x86_Score.png](../Source/screenshots/PCMarkVantage_x86_Score.png) |
@@ -56,6 +56,24 @@ Measured on `06d4aea5` / `ad4db52b` / `76df7855` (12 vCPUs on Apple M4 Max, `X87
 - **Core HVDBT, Minimal Zydis v4.1.1 & `IA32_ARCH_CAPABILITIES` KVA Shadow Immunity**:
   - Vendored minimal **Zydis v4.1.1** decoder (`288/288` ISA completeness audit), fault-exact deferred flag deoptimization, 64K indirect-branch hash table, lock-free CPL0 present-PTE software-bit CAS, 5-level fine-grained shadow PT locks, linearizable `note_ring` overflow (bounded CAS + `SEQ_CST` 2-level bitmap), and `IA32_ARCH_CAPABILITIES` / `SPEC_CTRL` / `PRED_CMD` hardware immunity advertising (`KvaShadowEnabled=0` in Windows 7, reducing `nt_yield_execution` latency `-4.9%`).
   - Paired with native EL0 `LSL`/`LAR`/`MOV CR8`/`MOV SEG`/inline `RDTSCP`/`FXSAVE`/`FXRSTOR`, EL1 ACPI PM timer (`0x608`), `DBGBVR0_EL1` hardware breakpoint boundary stepping, EL1 `CPUID` cache, native 32-bit `tr_compat` addressing, and AES-NI round-chain fusion.
-- **D3D9Ex-on-D3D11 Bridge (`tritonDDI9*`) & DXMT / Metal**:
-  - Zero-IPC shared-memory command rings, coalesced dirty-range `UpdateSubresource`, static fan index buffers, draw-state caching, YUV/DXVA2 video processor support (for VMR9 / PCMark Vantage TV & Movies), and adaptive DWM-queued presentation pacing.
-  - `DXGI_FORMAT_R32G32B32_*` Texture1D/2D emulation onto `RGBA32` Metal textures, Stream Output / indexed SO vertex pulling (`AIRCONV_VERSION 34`), safe immediate-context drain on teardown (`WaitUntilGPUIdle`), and persistent `DXMT_SHADER_CACHE_PATH` shader caching.
+- **D3D8/D3D9Ex-on-D3D11 Bridge (`tritonDDI9*`), DXMT v0.81 & Optional Pure-ARM64 Apple D3DMetal 4.0b4+**:
+  - Zero-IPC shared-memory command rings (plus exact-slice `UpdateSubresource` default-ring fallback for D3DMetal), coalesced dirty-range uploads, opaque-alpha sampling enforcement (eliminating 3DMark 11 WPF black vertical lines), fixed-function half-pixel & integer vertex unpacking, static fan index buffers, draw-state caching, YUV/DXVA2 video processor support (for VMR9 / PCMark Vantage TV & Movies), and adaptive DWM-queued presentation pacing.
+  - Upgraded host DXMT to `3Shain/dxmt` **v0.81** (`ca4f7fb1`, `AIRCONV_VERSION 35`): cross-dimension `CopySubresourceRegion`, `DXGI_FORMAT_R32G32B32_*` emulation with synthetic alpha=1.0 on typeless float SRVs, multi-slot / indexed VS & GS Stream Output, zero-viewport SO Metal validation safety, safe immediate-context drain on teardown (`WaitUntilGPUIdle`), and persistent `DXMT_SHADER_CACHE_PATH` shader caching.
+
+---
+
+## 4. DirectX Backend Comparison (`pkg58151`, Win7 SP1 on Apple M4 Max)
+
+Apples-to-apples comparison on identical `viogpu3d` / `neptune_umd` driver **`8.17.1.58151`** (`12` vCPUs, pure `arm64`, zero Rosetta 2, `100%` Health Gate pass):
+
+| Benchmark / Metric | Legacy DXMT (`1fe2e75`) | **DXMT v0.81 (`ca4f7fb1`, Built-in)** | **ARM64 Apple D3DMetal 4.0b4 (Optional)** |
+|---|---|---|---|
+| **3DMark 11 Performance (`720p`, D3D11)** | `P13,981` (GFX `13,304`) | **`P14,360` (`+2.7%`)** (GFX `13,574`, Comb `15,925` `+9.0%`) | **`P24,790` (GFX `29,630`, `2.18×`, GT4 `2.63×`)** |
+| **Unigine Heaven 4.0 D3D11 (`720p`)** | `78.33 FPS` | **`79.56 FPS` (`+1.6%`)** | **`105.09 FPS` (`1.32×`)** |
+| **Unigine Heaven 4.0 D3D9 (`720p`)** | `228.17 FPS` | **`235.44 FPS` (`+3.2%`, `4.34×` vs D3DMetal)** | `54.24 FPS` |
+| **3DMark 06 (`1280×1024`, D3D9)** | `39,875` | **`40,800` (`+2.3%`, SM3 `18,454` `+5.2%`, `2.28×`)** | `17,928` |
+| **`winsat dwm -v` (Win7 x64 / x86)** | `479,011 MB/s` | **`472,062` / `473,710 MB/s` (`~1.85×`)** | `253,791` / `257,570 MB/s` |
+| **Layer 0 `npt_backend_test`** | `316/0/1` | **`324/0/1`** (`MTL_DEBUG_LAYER=1`: `0` errs) | `300/2/3` (`--filter guards`: `24/0/0`) |
+| **Layer 2 `vag-dxtest` (x64 + wow64 + x86)** | `60/60 (100%)` | **`60/60 (100%)`** | `57/60` (only upstream `dx11.rgb32_texture2d`) |
+
+> Built-in **DXMT v0.81** is recommended as the everyday default (zero setup, 100% pixel-diff conformance, fastest Aero DWM and DX8/DX9 performance). Optional pure-`arm64` **Apple D3DMetal 4.0b4+** (user-supplied via **D3DMetal Setup…**) excels on heavy DirectX 11 workloads.
