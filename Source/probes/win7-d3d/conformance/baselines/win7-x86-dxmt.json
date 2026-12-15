@@ -1,0 +1,2465 @@
+{
+  "schema_version": 1,
+  "timestamp": "2026-12-15T08:51:38Z",
+  "backend": "dxmt",
+  "suites_requested": [
+    "wine",
+    "pixel"
+  ],
+  "arches_requested": [
+    "x86"
+  ],
+  "include_warp": true,
+  "mtl_debug": false,
+  "single_threaded": true,
+  "wine_filter": null,
+  "pixel_filter": null,
+  "environment": {
+    "host_os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "host_arch": "arm64",
+    "host_backend_session": {
+      "detected": "dxmt",
+      "markers": [
+        "libdxmt-native.dylib"
+      ],
+      "workaround_flags": null,
+      "abi_version": 1
+    },
+    "guest": {
+      "is64": false,
+      "caption": "Microsoft Windows 7 \u65d7\u8230\u7248",
+      "version": "6.1.7601",
+      "sp": "1",
+      "os_arch": "32-bit",
+      "gpu_name": "Red Hat VirtIO GPU 3D controller (Win7 WDDM 1.1)",
+      "gpu_driver": "8.17.1.58151",
+      "gpu_err": "0",
+      "boot_id": "20261215164907",
+      "elevated": true,
+      "host": "APPLESEED-PC",
+      "user": "Appleseed"
+    }
+  },
+  "layer0": {
+    "ran": false
+  },
+  "wine": {
+    "ran": true,
+    "modules": {
+      "x86/d3d8/stateblock": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d8",
+        "module": "stateblock",
+        "exe": "d3d8_test_x86.exe",
+        "hal": {
+          "exit_code": 0,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 48277,
+          "launch_error": null,
+          "summary_found": true,
+          "executed": 9283,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 0,
+          "parsed_failure_instances": 0,
+          "unique_failure_locations": 0,
+          "skipped": 0,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {}
+        },
+        "warp": null,
+        "classification": {
+          "has_warp_oracle": false,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 0,
+          "win7_os_expected_assertions": 0,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 0,
+          "unclassified_assertions": 0
+        }
+      },
+      "x86/d3d8/visual": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d8",
+        "module": "visual",
+        "exe": "d3d8_test_x86.exe",
+        "hal": {
+          "exit_code": -1,
+          "exit_code_saturated": false,
+          "timed_out": true,
+          "duration_ms": 480781,
+          "launch_error": null,
+          "summary_found": false,
+          "executed": 0,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 97,
+          "parsed_failure_instances": 97,
+          "unique_failure_locations": 10,
+          "skipped": 0,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {
+            "visual.c:1336": {
+              "file": "visual.c",
+              "line": 1336,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Untransformed vertex with linear vertex fog has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:1342": {
+              "file": "visual.c",
+              "line": 1342,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Transformed vertex with linear table fog has color 00ffff00"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:1377": {
+              "file": "visual.c",
+              "line": 1377,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Fogged out quad has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:1405": {
+              "file": "visual.c",
+              "line": 1405,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Partially fogged quad has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:1407": {
+              "file": "visual.c",
+              "line": 1407,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Fogged out quad has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:1723": {
+              "file": "visual.c",
+              "line": 1723,
+              "kind": "failed",
+              "count": 87,
+              "samples": [
+                "fog vs0 ps1 fvm0 ftm3 2: got color 00ff0000, expected 00df2000 +-5%",
+                "fog vs0 ps1 fvm0 ftm3 3: got color 00ff0000, expected 00bf4000 +-5%",
+                "fog vs0 ps1 fvm0 ftm3 4: got color 00ff0000, expected 009f6000 +-5%"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2685": {
+              "file": "visual.c",
+              "line": 2685,
+              "kind": "failed",
+              "count": 2,
+              "samples": [
+                "expp_test: Got unexpected color 0x00d6d6d6, expected 0x00404040.",
+                "logp_test: Got unexpected color 0x00000000, expected 0x00ffffff."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2802": {
+              "file": "visual.c",
+              "line": 2802,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Offscreen failed: Got color 0x00ff0000, expected 0x00ffffff."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2805": {
+              "file": "visual.c",
+              "line": 2805,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Offscreen failed: Got color 0x00ff0000, expected 0x00ff00ff."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2977": {
+              "file": "visual.c",
+              "line": 2977,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "DSTALPHA on texture returned color 007f0080, expected 0x000000ff"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            }
+          }
+        },
+        "warp": null,
+        "classification": {
+          "has_warp_oracle": false,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 0,
+          "win7_os_expected_assertions": 0,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 10,
+          "unclassified_assertions": 97
+        }
+      },
+      "x86/d3d9/d3d9ex": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d9",
+        "module": "d3d9ex",
+        "exe": "d3d9_test_x86.exe",
+        "hal": {
+          "exit_code": 2,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 78164,
+          "launch_error": null,
+          "summary_found": true,
+          "executed": 2618,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 2,
+          "parsed_failure_instances": 2,
+          "unique_failure_locations": 2,
+          "skipped": 2,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {
+            "d3d9ex.c:687": {
+              "file": "d3d9ex.c",
+              "line": 687,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Test 2: Got unexpected hr 0x8876086c."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "d3d9ex.c:705": {
+              "file": "d3d9ex.c",
+              "line": 705,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Test 2: Got unexpected surface pointer 00000000."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            }
+          }
+        },
+        "warp": null,
+        "classification": {
+          "has_warp_oracle": false,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 0,
+          "win7_os_expected_assertions": 0,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 2,
+          "unclassified_assertions": 2
+        }
+      },
+      "x86/d3d9/device": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d9",
+        "module": "device",
+        "exe": "d3d9_test_x86.exe",
+        "hal": {
+          "exit_code": 1,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 232104,
+          "launch_error": null,
+          "summary_found": true,
+          "executed": 157317,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 1,
+          "parsed_failure_instances": 1,
+          "unique_failure_locations": 1,
+          "skipped": 11,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {
+            "device.c:11143": {
+              "file": "device.c",
+              "line": 11143,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected hr 0x8876086a."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            }
+          }
+        },
+        "warp": null,
+        "classification": {
+          "has_warp_oracle": false,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 0,
+          "win7_os_expected_assertions": 0,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 1,
+          "unclassified_assertions": 1
+        }
+      },
+      "x86/d3d9/stateblock": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d9",
+        "module": "stateblock",
+        "exe": "d3d9_test_x86.exe",
+        "hal": {
+          "exit_code": 0,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 103087,
+          "launch_error": null,
+          "summary_found": true,
+          "executed": 14738,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 0,
+          "parsed_failure_instances": 0,
+          "unique_failure_locations": 0,
+          "skipped": 0,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {}
+        },
+        "warp": null,
+        "classification": {
+          "has_warp_oracle": false,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 0,
+          "win7_os_expected_assertions": 0,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 0,
+          "unclassified_assertions": 0
+        }
+      },
+      "x86/d3d9/visual": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d9",
+        "module": "visual",
+        "exe": "d3d9_test_x86.exe",
+        "hal": {
+          "exit_code": -1,
+          "exit_code_saturated": false,
+          "timed_out": true,
+          "duration_ms": 480144,
+          "launch_error": null,
+          "summary_found": false,
+          "executed": 0,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 84,
+          "parsed_failure_instances": 84,
+          "unique_failure_locations": 37,
+          "skipped": 8,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {
+            "visual.c:199": {
+              "file": "visual.c",
+              "line": 199,
+              "kind": "failed",
+              "count": 6,
+              "samples": [
+                "point_match(64, 64, 7) failed, expected point size 15.",
+                "point_match(128, 64, 15) failed, expected point size 31.",
+                "point_match(192, 64, 15) failed, expected point size 31."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2345": {
+              "file": "visual.c",
+              "line": 2345,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Untransformed vertex with linear vertex fog has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2351": {
+              "file": "visual.c",
+              "line": 2351,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Transformed vertex with linear table fog has color 00ffff00"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2410": {
+              "file": "visual.c",
+              "line": 2410,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Untransformed vertex with vertex fog and z = 0.1 has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2412": {
+              "file": "visual.c",
+              "line": 2412,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Untransformed vertex with vertex fog and z = 1.0 has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2450": {
+              "file": "visual.c",
+              "line": 2450,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Reversed vertex fog: z=0.1 has color 0x000000ff, expected 0x0000ff00 or 0x0000fe00"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2454": {
+              "file": "visual.c",
+              "line": 2454,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Reversed vertex fog: z=0.7 has color 0x000000ff"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2458": {
+              "file": "visual.c",
+              "line": 2458,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Reversed vertex fog: z=0.4 has color 0x000000ff"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2512": {
+              "file": "visual.c",
+              "line": 2512,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Fogged out quad has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2543": {
+              "file": "visual.c",
+              "line": 2543,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Partially fogged quad has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2545": {
+              "file": "visual.c",
+              "line": 2545,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Fogged out quad has color 00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2944": {
+              "file": "visual.c",
+              "line": 2944,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Offscreen failed: Got color 0x00ff0000, expected 0x00ffffff."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:2947": {
+              "file": "visual.c",
+              "line": 2947,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Offscreen failed: Got color 0x00ff0000, expected 0x00ff00ff."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:4801": {
+              "file": "visual.c",
+              "line": 4801,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "MaxMip 1, no mipfilter has color 0x0000ff00."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:4803": {
+              "file": "visual.c",
+              "line": 4803,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "MaxMip 2, no mipfilter has color 0x000000ff."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:4805": {
+              "file": "visual.c",
+              "line": 4805,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "MaxMip 3, no mipfilter has color 0x000000ff."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:4906": {
+              "file": "visual.c",
+              "line": 4906,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "MaxMip 0, LOD 1, none mipfilter has color 0x00ff0000."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:4908": {
+              "file": "visual.c",
+              "line": 4908,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "MaxMip 1, LOD 2, point mipfilter has color 0x0000ff00."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:4912": {
+              "file": "visual.c",
+              "line": 4912,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "MaxMip 2, LOD 1, none mipfilter has color 0x000000ff."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:5090": {
+              "file": "visual.c",
+              "line": 5090,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "R32F with value 0.0 has color 00000000, expected 0x0000ffff"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:5169": {
+              "file": "visual.c",
+              "line": 5169,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "D3DFMT_G16R16 with value 0x00ffff00 has color 00ef0f00, expected 0x00f00fff"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:8532": {
+              "file": "visual.c",
+              "line": 8532,
+              "kind": "failed",
+              "count": 3,
+              "samples": [
+                "Format R5G6R5, got unexpected colour 0x007b7d7b.",
+                "Format A1R5G5R5, got unexpected colour 0x007b7d7b.",
+                "Format X1R5G5R5, got unexpected colour 0x007b7b7b."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:8556": {
+              "file": "visual.c",
+              "line": 8556,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Format A1R5G5R5, got unexpected colour 0x003a3d3a."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:8852": {
+              "file": "visual.c",
+              "line": 8852,
+              "kind": "failed",
+              "count": 4,
+              "samples": [
+                "Test 7 shading has color0 00ff0000, expected 000dca28.",
+                "Test 9 shading has color0 00ff0000, expected 000dca28.",
+                "Test 13 shading has color0 00ff0000, expected 000dca28."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:8854": {
+              "file": "visual.c",
+              "line": 8854,
+              "kind": "failed",
+              "count": 4,
+              "samples": [
+                "Test 7 shading has color1 0000ff00, expected 000d45c7.",
+                "Test 9 shading has color1 000000ff, expected 000d45c7.",
+                "Test 13 shading has color1 0000ff00, expected 000d45c7."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:9029": {
+              "file": "visual.c",
+              "line": 9029,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "DSTALPHA on texture returned color 007f0080, expected 0x000000ff"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11327": {
+              "file": "visual.c",
+              "line": 11327,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "pSprite: Pixel (64-4),(64-4) has color 0x000000ff, expected 0x00ff0000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11329": {
+              "file": "visual.c",
+              "line": 11329,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "pSprite: Pixel (64-4),(64+4) has color 0x000000ff, expected 0x00000000"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11331": {
+              "file": "visual.c",
+              "line": 11331,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "pSprite: Pixel (64+4),(64+4) has color 0x000000ff, expected 0x0000ff00"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11333": {
+              "file": "visual.c",
+              "line": 11333,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "pSprite: Pixel (64+4),(64-4) has color 0x000000ff, expected 0x00ffff00"
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11490": {
+              "file": "visual.c",
+              "line": 11490,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Setup 0: test 3 (expected size 0): Got unexpected color 0x00ff0000 at (64, 64)."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11556": {
+              "file": "visual.c",
+              "line": 11556,
+              "kind": "failed",
+              "count": 7,
+              "samples": [
+                "Setup 0: test 0 (expected size 32): Expected 0x00ff0000, got 0xff00ffff at (49, 49).",
+                "Setup 0: test 1 (expected size 45): Expected 0x00ff0000, got 0xff00ffff at (43, 43).",
+                "Setup 0: test 2 (expected size 63): Expected 0x00ff0000, got 0xff00ffff at (34, 34)."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11564": {
+              "file": "visual.c",
+              "line": 11564,
+              "kind": "failed",
+              "count": 7,
+              "samples": [
+                "Setup 0: test 0 (expected size 32): Got unexpected color 0xff00ffff (case 0, 0, size 32).",
+                "Setup 0: test 1 (expected size 45): Got unexpected color 0xff00ffff (case 0, 1, size 45).",
+                "Setup 0: test 2 (expected size 63): Got unexpected color 0xff00ffff (case 0, 2, size 63)."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11567": {
+              "file": "visual.c",
+              "line": 11567,
+              "kind": "failed",
+              "count": 7,
+              "samples": [
+                "Setup 0: test 0 (expected size 32): Got unexpected color 0xff00ffff (case 0, 0, size 32).",
+                "Setup 0: test 1 (expected size 45): Got unexpected color 0xff00ffff (case 0, 1, size 45).",
+                "Setup 0: test 2 (expected size 63): Got unexpected color 0xff00ffff (case 0, 2, size 63)."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11571": {
+              "file": "visual.c",
+              "line": 11571,
+              "kind": "failed",
+              "count": 6,
+              "samples": [
+                "Setup 0: test 0 (expected size 32): Got unexpected color 0xff00ffff (case 0, 0, size 32).",
+                "Setup 0: test 1 (expected size 45): Got unexpected color 0xff00ffff (case 0, 1, size 45).",
+                "Setup 0: test 2 (expected size 63): Got unexpected color 0xff00ffff (case 0, 2, size 63)."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:11574": {
+              "file": "visual.c",
+              "line": 11574,
+              "kind": "failed",
+              "count": 6,
+              "samples": [
+                "Setup 0: test 0 (expected size 32): Got unexpected color 0xff00ffff (case 0, 0, size 32).",
+                "Setup 0: test 1 (expected size 45): Got unexpected color 0xff00ffff (case 0, 1, size 45).",
+                "Setup 0: test 2 (expected size 63): Got unexpected color 0xff00ffff (case 0, 2, size 63)."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "visual.c:12008": {
+              "file": "visual.c",
+              "line": 12008,
+              "kind": "failed",
+              "count": 7,
+              "samples": [
+                "Offscreen failed for D3DFMT_G16R16: Got color 0x00ffffff, expected 0x001820ff.",
+                "Offscreen failed for D3DFMT_R16F: Got color 0x00ffffff, expected 0x0018ffff.",
+                "Offscreen failed for D3DFMT_G16R16F: Got color 0x00ffffff, expected 0x001820ff."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            }
+          }
+        },
+        "warp": null,
+        "classification": {
+          "has_warp_oracle": false,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 0,
+          "win7_os_expected_assertions": 0,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 37,
+          "unclassified_assertions": 84
+        }
+      },
+      "x86/d3d10core/d3d10core": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d10core",
+        "module": "d3d10core",
+        "exe": "d3d10core_test_x86.exe",
+        "hal": {
+          "exit_code": -1073741819,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 92296,
+          "launch_error": null,
+          "summary_found": false,
+          "executed": 0,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 13,
+          "parsed_failure_instances": 13,
+          "unique_failure_locations": 13,
+          "skipped": 8,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": true,
+          "crashes": [
+            {
+              "pid": "0eb8",
+              "module": "d3d10core",
+              "code": "c0000005",
+              "address": "6f6783f0",
+              "last_test": {
+                "file": "d3d10core.c",
+                "line": 1282
+              }
+            }
+          ],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {
+            "d3d10core.c:4841": {
+              "file": "d3d10core.c",
+              "line": 4841,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected query result 0x0000000090000000."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4925": {
+              "file": "d3d10core.c",
+              "line": 4925,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAVertices count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4926": {
+              "file": "d3d10core.c",
+              "line": 4926,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4927": {
+              "file": "d3d10core.c",
+              "line": 4927,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected VSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4930": {
+              "file": "d3d10core.c",
+              "line": 4930,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4932": {
+              "file": "d3d10core.c",
+              "line": 4932,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4945": {
+              "file": "d3d10core.c",
+              "line": 4945,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAVertices count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4946": {
+              "file": "d3d10core.c",
+              "line": 4946,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4947": {
+              "file": "d3d10core.c",
+              "line": 4947,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected VSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4950": {
+              "file": "d3d10core.c",
+              "line": 4950,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4952": {
+              "file": "d3d10core.c",
+              "line": 4952,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4953": {
+              "file": "d3d10core.c",
+              "line": 4953,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected PSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:8248": {
+              "file": "d3d10core.c",
+              "line": 8248,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got 1.00000000e+00, expected 0.00000000e+00 at (0, 0), sub-resource 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            }
+          }
+        },
+        "warp": {
+          "exit_code": -1073741819,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 349376,
+          "launch_error": null,
+          "summary_found": false,
+          "executed": 0,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 13,
+          "parsed_failure_instances": 13,
+          "unique_failure_locations": 13,
+          "skipped": 8,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": true,
+          "crashes": [
+            {
+              "pid": "0e04",
+              "module": "d3d10core",
+              "code": "c0000005",
+              "address": "6f7883f0",
+              "last_test": {
+                "file": "d3d10core.c",
+                "line": 1282
+              }
+            }
+          ],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {
+            "d3d10core.c:4841": {
+              "file": "d3d10core.c",
+              "line": 4841,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected query result 0x0000000090000000."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4925": {
+              "file": "d3d10core.c",
+              "line": 4925,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAVertices count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4926": {
+              "file": "d3d10core.c",
+              "line": 4926,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4927": {
+              "file": "d3d10core.c",
+              "line": 4927,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected VSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4930": {
+              "file": "d3d10core.c",
+              "line": 4930,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4932": {
+              "file": "d3d10core.c",
+              "line": 4932,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4945": {
+              "file": "d3d10core.c",
+              "line": 4945,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAVertices count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4946": {
+              "file": "d3d10core.c",
+              "line": 4946,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4947": {
+              "file": "d3d10core.c",
+              "line": 4947,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected VSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4950": {
+              "file": "d3d10core.c",
+              "line": 4950,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4952": {
+              "file": "d3d10core.c",
+              "line": 4952,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:4953": {
+              "file": "d3d10core.c",
+              "line": 4953,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected PSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d10core.c:8248": {
+              "file": "d3d10core.c",
+              "line": 8248,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got 1.00000000e+00, expected 0.00000000e+00 at (0, 0), sub-resource 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            }
+          }
+        },
+        "classification": {
+          "has_warp_oracle": true,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 13,
+          "win7_os_expected_assertions": 13,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 0,
+          "unclassified_assertions": 0
+        }
+      },
+      "x86/d3d10_1/d3d10_1": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d10_1",
+        "module": "d3d10_1",
+        "exe": "d3d10_1_test_x86.exe",
+        "hal": {
+          "exit_code": 3,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 39029,
+          "launch_error": null,
+          "summary_found": true,
+          "executed": 580,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 3,
+          "parsed_failure_instances": 3,
+          "unique_failure_locations": 3,
+          "skipped": 5,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {
+            "d3d10_1.c:166": {
+              "file": "d3d10_1.c",
+              "line": 166,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "d3d10_1.c:233": {
+              "file": "d3d10_1.c",
+              "line": 233,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected swapchain pointer deadbeef."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            },
+            "d3d10_1.c:240": {
+              "file": "d3d10_1.c",
+              "line": 240,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected swapchain pointer deadbeef."
+              ],
+              "warp_tag": "UNCLASSIFIED"
+            }
+          }
+        },
+        "warp": null,
+        "classification": {
+          "has_warp_oracle": false,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 0,
+          "win7_os_expected_assertions": 0,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 3,
+          "unclassified_assertions": 3
+        }
+      },
+      "x86/d3d10_1/reflection": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d10_1",
+        "module": "reflection",
+        "exe": "d3d10_1_test_x86.exe",
+        "hal": {
+          "exit_code": 0,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 4740,
+          "launch_error": null,
+          "summary_found": true,
+          "executed": 662,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 0,
+          "parsed_failure_instances": 0,
+          "unique_failure_locations": 0,
+          "skipped": 0,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {}
+        },
+        "warp": null,
+        "classification": {
+          "has_warp_oracle": false,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 0,
+          "win7_os_expected_assertions": 0,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 0,
+          "unclassified_assertions": 0
+        }
+      },
+      "x86/d3d11/d3d11": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "d3d11",
+        "module": "d3d11",
+        "exe": "d3d11_test_x86.exe",
+        "hal": {
+          "exit_code": -1,
+          "exit_code_saturated": false,
+          "timed_out": true,
+          "duration_ms": 480203,
+          "launch_error": null,
+          "summary_found": false,
+          "executed": 0,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 79,
+          "parsed_failure_instances": 79,
+          "unique_failure_locations": 33,
+          "skipped": 21,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [
+            {
+              "pid": "0ed8",
+              "module": "d3d11",
+              "executed": 4,
+              "todo": 0,
+              "flaky": 0,
+              "failed": 0,
+              "skipped": 0
+            }
+          ],
+          "failures": {
+            "d3d11.c:1625": {
+              "file": "d3d11.c",
+              "line": 1625,
+              "kind": "failed",
+              "count": 19,
+              "samples": [
+                "Got unexpected result {0.00000000e+00, 0.00000000e+00, 0.00000000e+00, 0.00000000e+00} at 8.",
+                "Got unexpected result {0.00000000e+00, 0.00000000e+00, 0.00000000e+00, 0.00000000e+00} at 9.",
+                "Got unexpected result {0.00000000e+00, 0.00000000e+00, 0.00000000e+00, 0.00000000e+00} at 10."
+              ],
+              "warp_tag": "HAL_ONLY_FAIL"
+            },
+            "d3d11.c:2220": {
+              "file": "d3d11.c",
+              "line": 2220,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2445": {
+              "file": "d3d11.c",
+              "line": 2445,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2449": {
+              "file": "d3d11.c",
+              "line": 2449,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2450": {
+              "file": "d3d11.c",
+              "line": 2450,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2451": {
+              "file": "d3d11.c",
+              "line": 2451,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2558": {
+              "file": "d3d11.c",
+              "line": 2558,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2563": {
+              "file": "d3d11.c",
+              "line": 2563,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6266": {
+              "file": "d3d11.c",
+              "line": 6266,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected query result 0x0000000090000000."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6390": {
+              "file": "d3d11.c",
+              "line": 6390,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAVertices count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6391": {
+              "file": "d3d11.c",
+              "line": 6391,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6392": {
+              "file": "d3d11.c",
+              "line": 6392,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected VSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6395": {
+              "file": "d3d11.c",
+              "line": 6395,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6397": {
+              "file": "d3d11.c",
+              "line": 6397,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6413": {
+              "file": "d3d11.c",
+              "line": 6413,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAVertices count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6414": {
+              "file": "d3d11.c",
+              "line": 6414,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6415": {
+              "file": "d3d11.c",
+              "line": 6415,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected VSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6418": {
+              "file": "d3d11.c",
+              "line": 6418,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6420": {
+              "file": "d3d11.c",
+              "line": 6420,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6421": {
+              "file": "d3d11.c",
+              "line": 6421,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected PSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6790": {
+              "file": "d3d11.c",
+              "line": 6790,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives storage needed 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6802": {
+              "file": "d3d11.c",
+              "line": 6802,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives written 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6804": {
+              "file": "d3d11.c",
+              "line": 6804,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives storage needed 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6819": {
+              "file": "d3d11.c",
+              "line": 6819,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives written 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6821": {
+              "file": "d3d11.c",
+              "line": 6821,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives storage needed 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6836": {
+              "file": "d3d11.c",
+              "line": 6836,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives written 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6838": {
+              "file": "d3d11.c",
+              "line": 6838,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives storage needed 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:8844": {
+              "file": "d3d11.c",
+              "line": 8844,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected colour 0x007f0080."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:10933": {
+              "file": "d3d11.c",
+              "line": 10933,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got 1.00000000e+00, expected 0.00000000e+00 at (0, 0), sub-resource 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:14058": {
+              "file": "d3d11.c",
+              "line": 14058,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected value 0."
+              ],
+              "warp_tag": "HAL_ONLY_FAIL"
+            },
+            "d3d11.c:14084": {
+              "file": "d3d11.c",
+              "line": 14084,
+              "kind": "failed",
+              "count": 18,
+              "samples": [
+                "Failed to find value {0x00000000, 0x00000000, 0x00000000, 0x00000000}.",
+                "Failed to find value {0x00000001, 0x00000000, 0x00000001, 0x00000000}.",
+                "Failed to find value {0x00000002, 0x00000000, 0x00000002, 0x00000000}."
+              ],
+              "warp_tag": "HAL_ONLY_FAIL"
+            },
+            "d3d11.c:14621": {
+              "file": "d3d11.c",
+              "line": 14621,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got colour 0xff002685 at (1, 1), expected 0xff8080ff."
+              ],
+              "warp_tag": "HAL_ONLY_FAIL"
+            },
+            "d3d11.c:14671": {
+              "file": "d3d11.c",
+              "line": 14671,
+              "kind": "failed",
+              "count": 12,
+              "samples": [
+                "Got colour 0xff2b0f35 at (0, 0), expected 0xc1752752.",
+                "Got colour 0xff6177d4 at (1, 0), expected 0xc39859a9.",
+                "Got colour 0x7f000021 at (2, 0), expected 0xff79c08e."
+              ],
+              "warp_tag": "HAL_ONLY_FAIL"
+            }
+          }
+        },
+        "warp": {
+          "exit_code": -1,
+          "exit_code_saturated": false,
+          "timed_out": true,
+          "duration_ms": 480126,
+          "launch_error": null,
+          "summary_found": false,
+          "executed": 0,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 28,
+          "parsed_failure_instances": 28,
+          "unique_failure_locations": 28,
+          "skipped": 19,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": false,
+          "crashes": [],
+          "fatal_messages": [],
+          "child_summaries": [
+            {
+              "pid": "0cd4",
+              "module": "d3d11",
+              "executed": 4,
+              "todo": 0,
+              "flaky": 0,
+              "failed": 0,
+              "skipped": 0
+            }
+          ],
+          "failures": {
+            "d3d11.c:2220": {
+              "file": "d3d11.c",
+              "line": 2220,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2445": {
+              "file": "d3d11.c",
+              "line": 2445,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2449": {
+              "file": "d3d11.c",
+              "line": 2449,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2450": {
+              "file": "d3d11.c",
+              "line": 2450,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2451": {
+              "file": "d3d11.c",
+              "line": 2451,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2558": {
+              "file": "d3d11.c",
+              "line": 2558,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:2563": {
+              "file": "d3d11.c",
+              "line": 2563,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got hr 0x80004002, expected 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6266": {
+              "file": "d3d11.c",
+              "line": 6266,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected query result 0x0000000090000000."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6390": {
+              "file": "d3d11.c",
+              "line": 6390,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAVertices count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6391": {
+              "file": "d3d11.c",
+              "line": 6391,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6392": {
+              "file": "d3d11.c",
+              "line": 6392,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected VSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6395": {
+              "file": "d3d11.c",
+              "line": 6395,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6397": {
+              "file": "d3d11.c",
+              "line": 6397,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6413": {
+              "file": "d3d11.c",
+              "line": 6413,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAVertices count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6414": {
+              "file": "d3d11.c",
+              "line": 6414,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected IAPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6415": {
+              "file": "d3d11.c",
+              "line": 6415,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected VSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6418": {
+              "file": "d3d11.c",
+              "line": 6418,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6420": {
+              "file": "d3d11.c",
+              "line": 6420,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected CPrimitives count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6421": {
+              "file": "d3d11.c",
+              "line": 6421,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected PSInvocations count: 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6790": {
+              "file": "d3d11.c",
+              "line": 6790,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives storage needed 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6802": {
+              "file": "d3d11.c",
+              "line": 6802,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives written 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6804": {
+              "file": "d3d11.c",
+              "line": 6804,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives storage needed 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6819": {
+              "file": "d3d11.c",
+              "line": 6819,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives written 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6821": {
+              "file": "d3d11.c",
+              "line": 6821,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives storage needed 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6836": {
+              "file": "d3d11.c",
+              "line": 6836,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives written 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:6838": {
+              "file": "d3d11.c",
+              "line": 6838,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected primitives storage needed 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:8844": {
+              "file": "d3d11.c",
+              "line": 8844,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got unexpected colour 0x007f0080."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            },
+            "d3d11.c:10933": {
+              "file": "d3d11.c",
+              "line": 10933,
+              "kind": "failed",
+              "count": 1,
+              "samples": [
+                "Got 1.00000000e+00, expected 0.00000000e+00 at (0, 0), sub-resource 0."
+              ],
+              "warp_tag": "WIN7_OS_EXPECTED"
+            }
+          }
+        },
+        "classification": {
+          "has_warp_oracle": true,
+          "hal_only_locations": 5,
+          "hal_only_assertions": 51,
+          "win7_os_expected_locations": 28,
+          "win7_os_expected_assertions": 28,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 0,
+          "unclassified_assertions": 0
+        }
+      },
+      "x86/dxgi/dxgi": {
+        "arch": "x86",
+        "pe_arch": "x86",
+        "suite": "dxgi",
+        "module": "dxgi",
+        "exe": "dxgi_test_x86.exe",
+        "hal": {
+          "exit_code": -1073741819,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 36177,
+          "launch_error": null,
+          "summary_found": false,
+          "executed": 0,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 0,
+          "parsed_failure_instances": 0,
+          "unique_failure_locations": 0,
+          "skipped": 3,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": true,
+          "crashes": [
+            {
+              "pid": "0e04",
+              "module": "dxgi",
+              "code": "c0000005",
+              "address": "00000000",
+              "last_test": {
+                "file": "dxgi.c",
+                "line": 5789
+              }
+            }
+          ],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {}
+        },
+        "warp": {
+          "exit_code": -1073741819,
+          "exit_code_saturated": false,
+          "timed_out": false,
+          "duration_ms": 100468,
+          "launch_error": null,
+          "summary_found": false,
+          "executed": 0,
+          "todo": 0,
+          "flaky": 0,
+          "failed": 0,
+          "parsed_failure_instances": 0,
+          "unique_failure_locations": 0,
+          "skipped": 3,
+          "silenced": {
+            "todos": 0,
+            "skips": 0,
+            "traces": 0
+          },
+          "crashed": true,
+          "crashes": [
+            {
+              "pid": "0d68",
+              "module": "dxgi",
+              "code": "c0000005",
+              "address": "00000000",
+              "last_test": {
+                "file": "dxgi.c",
+                "line": 5789
+              }
+            }
+          ],
+          "fatal_messages": [],
+          "child_summaries": [],
+          "failures": {}
+        },
+        "classification": {
+          "has_warp_oracle": true,
+          "hal_only_locations": 0,
+          "hal_only_assertions": 0,
+          "win7_os_expected_locations": 0,
+          "win7_os_expected_assertions": 0,
+          "warp_only_locations": 0,
+          "warp_only_assertions": 0,
+          "unclassified_locations": 0,
+          "unclassified_assertions": 0
+        }
+      }
+    },
+    "totals": {
+      "modules": 11,
+      "executed": 185198,
+      "failed": 279,
+      "skipped": 58,
+      "todo": 0,
+      "flaky": 0,
+      "hal_only_locations": 5,
+      "hal_only_assertions": 51,
+      "win7_os_expected_locations": 41,
+      "win7_os_expected_assertions": 41,
+      "warp_only_locations": 0,
+      "unclassified_locations": 53,
+      "crashes": 2,
+      "timeouts": 3
+    },
+    "manifest": {
+      "wine_tag": "wine-11.0",
+      "wine_commit": "db11d0fe6a169c457e23d007e20404643d067aa8",
+      "built_at_utc": "2026-12-14T16:35:14Z",
+      "binary_count": 11
+    }
+  },
+  "pixel": {
+    "ran": true,
+    "arches": {
+      "x86": {
+        "exit_code": 0,
+        "timed_out": false,
+        "crashed": false,
+        "crash_code": null,
+        "duration_ms": 163650,
+        "launch_error": null,
+        "json_parsed": true,
+        "passed": 21,
+        "failed": 0,
+        "skipped": 0,
+        "diff_pngs": [],
+        "tests": [
+          {
+            "name": "dx8.xyzrhw_and_tl",
+            "suite": "dx8",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 553.26,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x61f28459",
+            "ref_crc": "0x61f28459",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=0)"
+          },
+          {
+            "name": "dx8.tss_modulate_managed",
+            "suite": "dx8",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 572.01,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xa56b12eb",
+            "ref_crc": "0xa56b12eb",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=0)"
+          },
+          {
+            "name": "dx8.stateblock_copyrects",
+            "suite": "dx8",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 401.49,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xe03b9636",
+            "ref_crc": "0xe03b9636",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=0)"
+          },
+          {
+            "name": "dx9_align.ff_vs_halfpixel",
+            "suite": "dx9",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 302.92,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xcc26f3e2",
+            "ref_crc": "0xcc26f3e2",
+            "diff_png": "",
+            "detail": "exact/within tol=0 (max_diff=0)"
+          },
+          {
+            "name": "dx9_align.vs_alignment_parity",
+            "suite": "dx9",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 333.23,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xbb422eaa",
+            "ref_crc": "0xbb422eaa",
+            "diff_png": "",
+            "detail": "exact/within tol=0 (max_diff=0)"
+          },
+          {
+            "name": "dx9_align.border_sampler_right_edge",
+            "suite": "dx9",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 323.23,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x73f28b99",
+            "ref_crc": "0x73f28b99",
+            "diff_png": "",
+            "detail": "exact/within tol=0 (max_diff=0)"
+          },
+          {
+            "name": "dx9_align.tss_tex_transform_and_const",
+            "suite": "dx9",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 316.18,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x8d46a80f",
+            "ref_crc": "0x8d46a80f",
+            "diff_png": "",
+            "detail": "exact/within tol=0 (max_diff=0)"
+          },
+          {
+            "name": "dx9_align.vpos_center",
+            "suite": "dx9",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 285.09,
+            "max_diff": 1,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x51c15f94",
+            "ref_crc": "0x1d2e1dd9",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=1)"
+          },
+          {
+            "name": "dx9_align.partial_texblt_and_x8r8g8b8",
+            "suite": "dx9",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 299.69,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xe7959812",
+            "ref_crc": "0xe7959812",
+            "diff_png": "",
+            "detail": "exact/within tol=0 (max_diff=0)"
+          },
+          {
+            "name": "dx9ex.presentex_and_state",
+            "suite": "dx9ex",
+            "status": "PASS",
+            "oracle": "NONE",
+            "duration_ms": 308.28,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": null,
+            "ref_crc": null,
+            "diff_png": "",
+            "detail": "PresentEx=0x00000000 CheckDeviceState=0x00000000"
+          },
+          {
+            "name": "dx9ex.shared_texture_openresource",
+            "suite": "dx9ex",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 383.25,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xe102326f",
+            "ref_crc": "0xe102326f",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=0)"
+          },
+          {
+            "name": "dx9ex.d3d10level9_fl9x",
+            "suite": "dx9ex",
+            "status": "PASS",
+            "oracle": "WARP",
+            "duration_ms": 790.33,
+            "max_diff": 1,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xb5b32546",
+            "ref_crc": "0xfb584c1c",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=1)"
+          },
+          {
+            "name": "dx9ex.dxva2_nv12_probe",
+            "suite": "dx9ex",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 296.71,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x2380fb6d",
+            "ref_crc": "0x2380fb6d",
+            "diff_png": "",
+            "detail": "NV12->ARGB OK top=(255,0,0) bot=(214,214,214)"
+          },
+          {
+            "name": "dx10.draw_blend_srv",
+            "suite": "dx10",
+            "status": "PASS",
+            "oracle": "WARP",
+            "duration_ms": 275.84,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xa4394162",
+            "ref_crc": "0xa4394162",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=0)"
+          },
+          {
+            "name": "dx10_1.fl10_1_msaa",
+            "suite": "dx10",
+            "status": "PASS",
+            "oracle": "WARP",
+            "duration_ms": 262.05,
+            "max_diff": 1,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x4b3ca492",
+            "ref_crc": "0x4bfe6af9",
+            "diff_png": "",
+            "detail": "exact/within tol=16 (max_diff=1)"
+          },
+          {
+            "name": "dx11.basic_cbuf_tex_srgb_depth",
+            "suite": "dx11",
+            "status": "PASS",
+            "oracle": "WARP",
+            "duration_ms": 268.15,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xc37a9c1f",
+            "ref_crc": "0xc37a9c1f",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=0)"
+          },
+          {
+            "name": "dx11.rgb32_texture2d",
+            "suite": "dx11",
+            "status": "PASS",
+            "oracle": "WARP",
+            "duration_ms": 256.67,
+            "max_diff": 1,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x564efabe",
+            "ref_crc": "0x55727630",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=1)"
+          },
+          {
+            "name": "dx11.stream_output_vs_and_gs",
+            "suite": "dx11",
+            "status": "PASS",
+            "oracle": "WARP",
+            "duration_ms": 253.83,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0xfdb5dd6c",
+            "ref_crc": "0xfdb5dd6c",
+            "diff_png": "",
+            "detail": "VS-only SO (24f) + GS+SO (24f) exact match vs WARP"
+          },
+          {
+            "name": "dx11.compute_uav_atomic",
+            "suite": "dx11",
+            "status": "PASS",
+            "oracle": "GOLDEN",
+            "duration_ms": 223.49,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x61dca364",
+            "ref_crc": "0x61dca364",
+            "diff_png": "",
+            "detail": "UAV=[4,10,11,12,13]"
+          },
+          {
+            "name": "dx11.bc1_texture_upload",
+            "suite": "dx11",
+            "status": "PASS",
+            "oracle": "WARP",
+            "duration_ms": 245.43,
+            "max_diff": 0,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x9c3590c2",
+            "ref_crc": "0x9c3590c2",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=0)"
+          },
+          {
+            "name": "dx11.deferred_context_cmdlist",
+            "suite": "dx11",
+            "status": "PASS",
+            "oracle": "WARP",
+            "duration_ms": 249.56,
+            "max_diff": 1,
+            "mismatch_pixels": 0,
+            "diff_pct": null,
+            "crc": "0x8d35e8b4",
+            "ref_crc": "0x648da941",
+            "diff_png": "",
+            "detail": "exact/within tol=2 (max_diff=1)"
+          }
+        ],
+        "exe": "vag_dxtest_x86.exe"
+      }
+    }
+  },
+  "health_gate": {
+    "passed": true,
+    "violations": [],
+    "counts": {
+      "session_crashes": 0,
+      "metal_validation_errors": 0,
+      "kmd_fatals": 0,
+      "tr_stub_events": 0,
+      "tdr_4101_events": 0,
+      "app_crash_1000_events": 0,
+      "new_wer_dumps": 0
+    },
+    "details": {
+      "tdr_4101_events": [],
+      "app_crash_1000_events": [],
+      "new_wer_dumps": [],
+      "tr_stub_unique_counts": {}
+    }
+  }
+}

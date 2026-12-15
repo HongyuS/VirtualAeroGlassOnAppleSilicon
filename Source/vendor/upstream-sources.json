@@ -46,5 +46,24 @@
     "branch": "v4.1.1",
     "tag": "v4.1.1",
     "patch": null
+  },
+  "wine_tests": {
+    "url": "https://github.com/wine-mirror/wine.git",
+    "commit": "db11d0fe6a169c457e23d007e20404643d067aa8",
+    "branch": "wine-11.0",
+    "tag": "wine-11.0",
+    "sparse_paths": [
+      "include",
+      "dlls/winecrt0",
+      "dlls/d3d10_1/d3d10_1.spec",
+      "dlls/d3dcompiler_43/tests",
+      "dlls/d3d8/tests",
+      "dlls/d3d9/tests",
+      "dlls/d3d10core/tests",
+      "dlls/d3d10_1/tests",
+      "dlls/d3d11/tests",
+      "dlls/dxgi/tests"
+    ],
+    "patch": null
   }
 }
