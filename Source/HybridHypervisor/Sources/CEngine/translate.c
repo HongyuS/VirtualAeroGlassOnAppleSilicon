@@ -7072,8 +7072,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         u32 *to = insn_arm[fwd_fix[f].target_idx];
         if (!to) {
             add_pending(fwd_fix[f].site, list[fwd_fix[f].target_idx].rip,
-                        fwd_fix[f].form == 1 ? SVC_DIRECT : SVC_JCC,
-                        fwd_fix[f].form == 1 ? 1 : 0);
+                        fwd_fix[f].form == 0 ? SVC_JCC : SVC_DIRECT,
+                        fwd_fix[f].form);
             continue;
         }
         fix(fwd_fix[f].site, fwd_fix[f].form, to);
