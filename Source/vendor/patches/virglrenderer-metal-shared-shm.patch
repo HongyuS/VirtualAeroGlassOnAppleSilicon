@@ -45,6 +45,43 @@ index 58b116c..070a4b8 100644
  
     posix_spawn_file_actions_t file_actions;
     if (posix_spawn_file_actions_init(&file_actions) != 0) {
+diff --git a/src/neptune/neptune-protocol/npt_protocol_transport.h b/src/neptune/neptune-protocol/npt_protocol_transport.h
+index 4a3200c..86600a2 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_transport.h
++++ b/src/neptune/neptune-protocol/npt_protocol_transport.h
+@@ -273,12 +273,14 @@ struct npt_cmd_resource_update {
+    uint32_t box_right;
+    uint32_t box_bottom;
+    uint32_t box_back;
+-   /* Explicit so the body has no implicit padding before context_id:
+-    * the host decodes the body apart from the header. */
+-   uint32_t pad;
+-   /* 0 = the device's immediate context.  Otherwise the host id of the
+-    * deferred ID3D11DeviceContext the update is recorded on, so it takes
+-    * effect when that context's command list executes.  D3D12 sends 0. */
++   /* Optional D3D11_COPY_FLAGS (D3D11_COPY_NO_OVERWRITE=1, D3D11_COPY_DISCARD=2)
++    * forwarded to ID3D11DeviceContext1::UpdateSubresource1 when nonzero.
++    * Occupies the former 4-byte padding slot so wire layout is unchanged and
++    * legacy zero-filled callers keep UpdateSubresource semantics. */
++   uint32_t copy_flags;
++   /* 0 = recover the device's immediate context from the resource.
++    * Otherwise the host id of the immediate or deferred ID3D11DeviceContext
++    * to execute/record the update on.  D3D12 sends 0. */
+    uint64_t context_id;
+    /* followed by `byte_size` bytes of payload */
+ };
+diff --git a/src/neptune/npt_dispatch.c b/src/neptune/npt_dispatch.c
+index 0ac935f..d3c1a9b 100644
+--- a/src/neptune/npt_dispatch.c
++++ b/src/neptune/npt_dispatch.c
+@@ -234,6 +234,7 @@ npt_dispatch_resource_update(struct npt_context *ctx,
+    npt_resource_update(ctx, cmd.context_id, header->object_id,
+                        cmd.subresource,
+                        cmd.row_pitch, cmd.depth_pitch, cmd.byte_size,
++                       cmd.copy_flags,
+                        !!cmd.has_box,
+                        cmd.box_left, cmd.box_top, cmd.box_front,
+                        cmd.box_right, cmd.box_bottom, cmd.box_back,
 diff --git a/src/neptune/npt_library.c b/src/neptune/npt_library.c
 index dd04782..4cad4ec 100644
 --- a/src/neptune/npt_library.c
@@ -254,6 +291,122 @@ index b7ff91f..893a6dc 100644
     /* Every D3D12 backend takes DXBC.  DXIL is claimed only for a backend
      * the UMD's DXIL path is validated on, which no Linux backend is, and
      * nothing a backend reports can stand in for that validation.
+diff --git a/src/neptune/npt_resource.c b/src/neptune/npt_resource.c
+index 50d6624..df4d89d 100644
+--- a/src/neptune/npt_resource.c
++++ b/src/neptune/npt_resource.c
+@@ -24,11 +24,54 @@
+ #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
+ #include "neptune-protocol/npt_protocol_host_id3d12resource.h"
+ 
++static void
++npt_d3d11_invoke_update_subresource(void *d3d11_ctx, bool is_ctx1,
++                                    void *resource,
++                                    uint32_t subresource,
++                                    const D3D11_BOX *box_arg,
++                                    const void *payload,
++                                    uint32_t row_pitch,
++                                    uint32_t depth_pitch,
++                                    uint32_t copy_flags)
++{
++   if (copy_flags) {
++      if (is_ctx1) {
++         PFN_ID3D11DeviceContext1_UpdateSubresource1 update1 =
++            NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext1_UpdateSubresource1,
++                              npt_com_vtable(d3d11_ctx),
++                              NPT_VTBL_ID3D11DeviceContext1_UpdateSubresource1);
++         update1(d3d11_ctx, resource, subresource, box_arg, payload,
++                 row_pitch, depth_pitch, copy_flags);
++         return;
++      }
++      void *ctx1 = NULL;
++      if (NPT_SUCCEEDED(npt_com_query_interface(d3d11_ctx,
++                                                &NPT_IID_ID3D11DeviceContext1,
++                                                &ctx1)) &&
++          ctx1) {
++         PFN_ID3D11DeviceContext1_UpdateSubresource1 update1 =
++            NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext1_UpdateSubresource1,
++                              npt_com_vtable(ctx1),
++                              NPT_VTBL_ID3D11DeviceContext1_UpdateSubresource1);
++         update1(ctx1, resource, subresource, box_arg, payload,
++                 row_pitch, depth_pitch, copy_flags);
++         npt_com_release(ctx1);
++         return;
++      }
++   }
++   PFN_ID3D11DeviceContext_UpdateSubresource update =
++      NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_UpdateSubresource,
++                        npt_com_vtable(d3d11_ctx),
++                        NPT_VTBL_ID3D11DeviceContext_UpdateSubresource);
++   update(d3d11_ctx, resource, subresource, box_arg, payload,
++          row_pitch, depth_pitch);
++}
++
+ void
+ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+                     uint64_t resource_id, uint32_t subresource,
+                     uint32_t row_pitch, uint32_t depth_pitch,
+-                    UNUSED uint32_t byte_size,
++                    UNUSED uint32_t byte_size, uint32_t copy_flags,
+                     bool has_box,
+                     uint32_t box_left, uint32_t box_top, uint32_t box_front,
+                     uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
+@@ -102,18 +145,18 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+    }
+ 
+    if (context_id) {
+-      void *deferred = npt_context_lookup_object(
++      void *d3d11_ctx = npt_context_lookup_object(
+          ctx, NULL, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+-      if (!deferred) {
++      if (!d3d11_ctx) {
+          npt_log("resource_update: no context 0x%" PRIx64, context_id);
+          return;
+       }
+-      PFN_ID3D11DeviceContext_UpdateSubresource update =
+-         NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_UpdateSubresource,
+-                           npt_com_vtable(deferred),
+-                           NPT_VTBL_ID3D11DeviceContext_UpdateSubresource);
+-      update(deferred, resource, subresource, box_arg, payload, row_pitch,
+-             depth_pitch);
++      const bool is_ctx1 = copy_flags &&
++         npt_context_object_is(ctx, context_id,
++                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT1);
++      npt_d3d11_invoke_update_subresource(d3d11_ctx, is_ctx1, resource,
++                                          subresource, box_arg, payload,
++                                          row_pitch, depth_pitch, copy_flags);
+       return;
+    }
+ 
+@@ -140,12 +183,9 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+       return;
+    }
+ 
+-   PFN_ID3D11DeviceContext_UpdateSubresource update =
+-      NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_UpdateSubresource,
+-                        npt_com_vtable(imm_ctx),
+-                        NPT_VTBL_ID3D11DeviceContext_UpdateSubresource);
+-   update(imm_ctx, resource, subresource, box_arg, payload,
+-          row_pitch, depth_pitch);
++   npt_d3d11_invoke_update_subresource(imm_ctx, false, resource, subresource,
++                                       box_arg, payload, row_pitch,
++                                       depth_pitch, copy_flags);
+ 
+    npt_com_release(imm_ctx);
+    npt_com_release(device);
+diff --git a/src/neptune/npt_resource.h b/src/neptune/npt_resource.h
+index 7284986..2fe7888 100644
+--- a/src/neptune/npt_resource.h
++++ b/src/neptune/npt_resource.h
+@@ -30,7 +30,7 @@ void
+ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+                     uint64_t resource_id, uint32_t subresource,
+                     uint32_t row_pitch, uint32_t depth_pitch,
+-                    uint32_t byte_size,
++                    uint32_t byte_size, uint32_t copy_flags,
+                     bool has_box,
+                     uint32_t box_left, uint32_t box_top, uint32_t box_front,
+                     uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
 diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
 index 11e2187..a833863 100644
 --- a/src/proxy/proxy_context.c
