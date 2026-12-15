@@ -16,7 +16,7 @@ static NSString * const VIMUpdateDefaultsSkippedKey = @"VIMSkippedReleaseVersion
 static NSString * const VIMUpdateDefaultsPrereleaseKey = @"VIMIncludePrereleaseUpdates";
 
 static NSError *VIMUpdateError(NSInteger code, NSString *message) {
-    return [NSError errorWithDomain:@"VirtualAeroGlass.Updater" code:code userInfo:@{NSLocalizedDescriptionKey: message ?: @"Update failed."}];
+    return [NSError errorWithDomain:@"VirtualAeroGlass.Updater" code:code userInfo:@{NSLocalizedDescriptionKey: message ?: VIMLocalized(@"updatechecker.update-failed", @"Update failed.")}];
 }
 
 static NSString *VIMShellSingleQuote(NSString *path) {
@@ -198,7 +198,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
 + (nullable NSString *)sha256HexForFileAtURL:(NSURL *)fileURL error:(NSError **)error {
     NSInputStream *stream = [NSInputStream inputStreamWithURL:fileURL];
     if (!stream) {
-        if (error) *error = VIMUpdateError(1, @"Failed to open downloaded archive for checksum verification.");
+        if (error) *error = VIMUpdateError(1, VIMLocalized(@"updatechecker.open-archive-failed", @"Failed to open downloaded archive for checksum verification."));
         return nil;
     }
     [stream open];
@@ -210,7 +210,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
         if (readLen < 0) {
             NSError *se = stream.streamError;
             [stream close];
-            if (error) *error = se ?: VIMUpdateError(2, @"Failed while hashing downloaded archive.");
+            if (error) *error = se ?: VIMUpdateError(2, VIMLocalized(@"updatechecker.hash-archive-failed", @"Failed while hashing downloaded archive."));
             return nil;
         }
         if (readLen == 0) break;
@@ -980,7 +980,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
         if (![ditto launchAndReturnError:&verifyErr]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [fm removeItemAtURL:cacheDir error:nil];
-                [self failDownloadWithMessage:verifyErr.localizedDescription ?: @"ditto extraction failed."];
+                [self failDownloadWithMessage:verifyErr.localizedDescription ?: VIMLocalized(@"updatechecker.extract-failed", @"Could not extract the downloaded update.")];
             });
             return;
         }
@@ -988,7 +988,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
         if (ditto.terminationStatus != 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [fm removeItemAtURL:cacheDir error:nil];
-                [self failDownloadWithMessage:VIMLocalized(@"updatechecker.extract-failed", @"Failed to extract update archive.")];
+                [self failDownloadWithMessage:VIMLocalized(@"updatechecker.extract-failed", @"Could not extract the downloaded update.")];
             });
             return;
         }
@@ -1127,7 +1127,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
     NSError *stageErr = nil;
     if (![fm moveItemAtPath:verifiedApp.path toPath:stagedSameVol error:&stageErr]) {
         if (![fm copyItemAtPath:verifiedApp.path toPath:stagedSameVol error:&stageErr]) {
-            [self failDownloadWithMessage:stageErr.localizedDescription ?: @"Failed to stage update on destination volume."];
+            [self failDownloadWithMessage:stageErr.localizedDescription ?: VIMLocalized(@"updatechecker.stage-failed", @"Failed to stage update on destination volume.")];
             return;
         }
     }
@@ -1143,7 +1143,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
     NSError *launchErr = nil;
     if (![helper launchAndReturnError:&launchErr]) {
         [fm removeItemAtPath:stagedSameVol error:nil];
-        [self failDownloadWithMessage:launchErr.localizedDescription ?: @"Failed to launch update helper."];
+        [self failDownloadWithMessage:launchErr.localizedDescription ?: VIMLocalized(@"updatechecker.launch-helper-failed", @"Failed to launch update helper.")];
         return;
     }
 

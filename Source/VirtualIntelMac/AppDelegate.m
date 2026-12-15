@@ -169,7 +169,7 @@
         action:@selector(checkForUpdates:) keyEquivalent:@""];
     check.target = self; [appMenu insertItem:check atIndex:MIN(2, appMenu.numberOfItems)];
     NSMenu *help = [[NSMenu alloc] initWithTitle:VIMLocalized(@"app.help", @"Help")];
-    [help addItemWithTitle:@"Virtual Aero Glass Project" action:@selector(visitProject:) keyEquivalent:@""].target = self;
+    [help addItemWithTitle:VIMLocalized(@"app.project-menu", @"Virtual Aero Glass Project") action:@selector(visitProject:) keyEquivalent:@""].target = self;
     [help addItemWithTitle:VIMLocalized(@"app.get-help-from-community", @"Get Help from Community") action:@selector(reportIssue:) keyEquivalent:@""].target = self;
     [help addItemWithTitle:VIMLocalized(@"app.report-an-issue", @"Report an Issue…") action:@selector(reportIssue:) keyEquivalent:@""].target = self;
     NSMenuItem *helpItem = nil;
@@ -305,8 +305,8 @@
     }
     int translated=0;size_t translatedSize=sizeof(translated);
     if(sysctlbyname("sysctl.proc_translated",&translated,&translatedSize,NULL,0)==0&&translated) {
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.turn-off-rosetta-for-virtual-intel-mac", @"Turn off Rosetta for Virtual Intel Mac");
-        alert.informativeText=VIMLocalized(@"app.virtual-intel-mac-needs-to-run-natively-on-this-apple", @"Virtual Intel Mac needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again.");
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.turn-off-rosetta-for-virtual-intel-mac", @"Turn off Rosetta for Virtual Aero Glass");
+        alert.informativeText=VIMLocalized(@"app.virtual-intel-mac-needs-to-run-natively-on-this-apple", @"Virtual Aero Glass needs to run natively on this Apple silicon Mac. Quit the app, select it in Finder, and choose File → Get Info. Turn off “Open using Rosetta”, then open the app again.");
         [alert addButtonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder")];[alert addButtonWithTitle:VIMLocalized(@"app.not-now", @"Not Now")];
         VIMPresentAlert(alert,NSApp.mainWindow,^(NSModalResponse response){if(response==NSAlertFirstButtonReturn)[NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[NSBundle.mainBundle.bundleURL]];});
     }
@@ -366,7 +366,7 @@
     for(NSURL *URL in URLs) {
         NSError *error=nil;
         if(!URL.isFileURL||![URL.pathExtension.lowercaseString isEqual:@"vintelmac"]) {
-            error=[NSError errorWithDomain:@"VirtualIntelMac.Documents" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"app.choose-a-virtual-intel-mac-package-vintelmac", @"Choose a Virtual Intel Mac package (.vintelmac).")}];
+            error=[NSError errorWithDomain:@"VirtualIntelMac.Documents" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"app.choose-a-virtual-intel-mac-package-vintelmac", @"Choose a Virtual Aero Glass package (.vintelmac).")}];
         } else {
             [self.libraryController registerPackageURL:URL];
             VIMMachine *machine=[VIMMachine loadURL:URL error:&error];
@@ -550,7 +550,7 @@
         } else {
             self.libraryLocationPopup=[NSPopUpButton new];self.libraryLocationPopup.target=self;
             self.libraryLocationPopup.action=@selector(libraryLocationChanged:);self.libraryLocationPopup.autoenablesItems=NO;
-            self.libraryLocationPopup.accessibilityLabel=@"Virtual Machines folder";
+            self.libraryLocationPopup.accessibilityLabel=VIMLocalized(@"app.virtual-machines-folder", @"Virtual Machines folder");
             [self.libraryLocationPopup.widthAnchor constraintEqualToConstant:400].active=YES;
             self.libraryLocationPopup.cell.lineBreakMode=NSLineBreakByTruncatingMiddle;
             libraryControls=@[self.libraryLocationPopup];
@@ -578,7 +578,7 @@
         NSButton *diagnostics=[NSButton buttonWithTitle:VIMLocalized(@"app.export-diagnostics", @"Export Diagnostics…") target:self action:@selector(exportDiagnostics:)];
         NSStackView *library=[NSStackView stackViewWithViews:[libraryControls arrayByAddingObjectsFromArray:@[libraryActions,explanation]]];library.orientation=NSUserInterfaceLayoutOrientationVertical;library.alignment=NSLayoutAttributeLeading;library.spacing=8;
         NSStackView *updateGroup=[NSStackView stackViewWithViews:@[updates,prereleases,versionLabel,checkRow]];updateGroup.orientation=NSUserInterfaceLayoutOrientationVertical;updateGroup.alignment=NSLayoutAttributeLeading;updateGroup.spacing=8;
-        NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:@"Virtual Machines folder:"],library],@[[NSTextField labelWithString:VIMLocalized(@"app.updates", @"Updates:")],updateGroup],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
+        NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"app.virtual-machines-folder-label", @"Virtual Machines folder:")],library],@[[NSTextField labelWithString:VIMLocalized(@"app.updates", @"Updates:")],updateGroup],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
         grid.columnSpacing=14;grid.rowSpacing=24;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:0].width=150;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         for(NSInteger row=0;row<3;row++)[grid rowAtIndex:row].yPlacement=NSGridCellPlacementTop;
         [grid rowAtIndex:2].yPlacement=NSGridCellPlacementCenter;

@@ -178,7 +178,7 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
         [self.spinner startAnimation:nil];
     } else {
         [self.spinner stopAnimation:nil];
-        if(running)self.statusLabel.stringValue=VIMLocalized(@"snapshots.shut-down-to-manage", @"Shut down this virtual Mac to take, restore, or delete snapshots.");
+        if(running)self.statusLabel.stringValue=VIMLocalized(@"snapshots.shut-down-to-manage", @"Shut down this virtual machine to take, restore, or delete snapshots.");
         else if(!self.roots.count)self.statusLabel.stringValue=VIMLocalized(@"snapshots.empty-hint", @"No snapshots yet. Take a snapshot to save the current disk and firmware state, or branch from any earlier snapshot.");
         else self.statusLabel.stringValue=VIMLocalized(@"snapshots.branch-hint", @"Restoring an earlier snapshot makes it the parent for new snapshots, letting you branch and compare states.");
     }

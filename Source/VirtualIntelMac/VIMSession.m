@@ -604,7 +604,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         group.subitems=items;
         if(@available(macOS 26.0,*))return group;
         group.view=[[VIMDeviceToolbarControl alloc] initWithItems:items];
-        NSMenuItem *overflow=[[NSMenuItem alloc] initWithTitle:@"Devices" action:nil keyEquivalent:@""];
+        NSMenuItem *overflow=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"session.devices", @"Devices") action:nil keyEquivalent:@""];
         overflow.submenu=[NSMenu new];
         for(NSToolbarItem *child in items) {
             NSMenuItem *entry=[[NSMenuItem alloc] initWithTitle:child.label action:child.action keyEquivalent:@""];
@@ -618,8 +618,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         BOOL relative=self.displayView.relativeMouseMode;
         NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
         item.label=relative?VIMLocalized(@"session.relative-mouse", @"Relative Mouse"):VIMLocalized(@"session.tablet-mouse", @"Tablet Mouse");
-        item.toolTip=relative?@"Using a relative mouse, for games with their own cursor or aim. Click to switch back to the tablet pointer for normal use.":
-            @"Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M).";
+        item.toolTip=relative?VIMLocalized(@"session.relative-mouse.tooltip", @"Using a relative mouse, for games with their own cursor or aim. Click to switch back to the tablet pointer for normal use."):
+            VIMLocalized(@"session.tablet-mouse.tooltip", @"Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M).");
         item.image=[NSImage imageWithSystemSymbolName:relative?@"computermouse.fill":@"computermouse" accessibilityDescription:item.label];
         item.target=self;item.action=@selector(toggleRelativeMouse:);return item;
     }
@@ -631,9 +631,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSDictionary *devices=@{@"GuestApps":@[VIMLocalized(@"menu.download-apps", @"Download Apps…"),@"appstore",@"downloadApps:"],@"GuestCPU":@[VIMLocalizedLabel(@"CPU & Memory"),@"cpu",@"showCPUSettings:"],@"GuestStats":@[VIMLocalized(@"session.performance", @"Performance"),@"speedometer",@"togglePerformanceHUD:"],@"GuestSharing":@[VIMLocalized(@"session.shared-folders", @"Shared Folders"),@"folder",@"showSharingSettings:"]};
     NSArray *device=devices[identifier];if(device){NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=device[0];item.toolTip=device[0];item.image=[identifier isEqual:@"GuestApps"]?VIMAppsSymbolImage():[NSImage imageWithSystemSymbolName:device[1] accessibilityDescription:device[0]];item.target=self;item.action=NSSelectorFromString(device[2]);return item;}
     if([identifier isEqual:@"GuestOptical"]) {
-        NSMenuToolbarItem *item=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];item.label=@"CD/DVD";item.toolTip=@"CD/DVD";item.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];
+        NSMenuToolbarItem *item=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];item.label=VIMLocalizedLabel(@"CD/DVD");item.toolTip=item.label;item.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];
         item.showsIndicator=NO;
-        item.menu=WithToolbarMenuTitle([self deviceMenuForKind:@"CD/DVD"],@"CD/DVD");return item;
+        item.menu=WithToolbarMenuTitle([self deviceMenuForKind:@"CD/DVD"],item.label);return item;
     }
     if([identifier isEqual:@"GuestNetwork"]||[identifier isEqual:@"GuestAudio"]) {
         BOOL network=[identifier isEqual:@"GuestNetwork"];
@@ -642,13 +642,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         item.image=[NSImage imageWithSystemSymbolName:network?@"network":@"speaker.wave.2" accessibilityDescription:nil];item.menu=WithToolbarMenuTitle([self deviceMenuForKind:network?@"Network":@"Sound Output"],item.label);return item;
     }
     if([identifier isEqual:@"GuestUSB"]) {
-        NSMenuToolbarItem *item=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];item.label=@"USB";item.toolTip=self.machine.windowsGuest?@"Connect USB devices to this virtual machine":VIMLocalized(@"session.connect-usb-devices-to-this-mac", @"Connect USB devices to this Mac");
+        NSMenuToolbarItem *item=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];item.label=VIMLocalizedLabel(@"USB");item.toolTip=self.machine.windowsGuest?VIMLocalized(@"session.connect-usb-devices-to-this-vm", @"Connect USB devices to this virtual machine"):VIMLocalized(@"session.connect-usb-devices-to-this-mac", @"Connect USB devices to this Mac");
         item.showsIndicator=NO;
-        item.image=VIMSystemSymbolImage(@"cable.connector",@"USB");
-        item.menu=WithToolbarMenuTitle([self deviceMenuForKind:@"USB"],@"USB");return item;
+        item.image=VIMSystemSymbolImage(@"cable.connector",item.label);
+        item.menu=WithToolbarMenuTitle([self deviceMenuForKind:@"USB"],item.label);return item;
     }
     if([identifier isEqual:@"GuestControls"]) {
-        NSMenuToolbarItem *controls=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];controls.label=VIMLocalized(@"ui.controls", @"Controls");controls.toolTip=self.machine.windowsGuest?@"Control this virtual machine":VIMLocalized(@"session.control-this-mac", @"Control this Mac");
+        NSMenuToolbarItem *controls=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];controls.label=VIMLocalized(@"ui.controls", @"Controls");controls.toolTip=self.machine.windowsGuest?VIMLocalized(@"session.control-this-vm", @"Control this virtual machine"):VIMLocalized(@"session.control-this-mac", @"Control this Mac");
         controls.showsIndicator=NO;
         controls.image=[NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:nil];
         NSMenu *menu=[[NSMenu alloc] initWithTitle:VIMLocalized(@"ui.controls", @"Controls")];
@@ -663,7 +663,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         menu.delegate=self;controls.menu=menu;return controls;
     }
-    NSToolbarItem *gear=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];gear.label=VIMLocalized(@"ui.configure.label", @"Configure");gear.toolTip=self.machine.windowsGuest?@"Configure this virtual machine":VIMLocalized(@"session.configure-this-mac", @"Configure this Mac");
+    NSToolbarItem *gear=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];gear.label=VIMLocalized(@"ui.configure.label", @"Configure");gear.toolTip=self.machine.windowsGuest?VIMLocalized(@"session.configure-this-vm", @"Configure this virtual machine"):VIMLocalized(@"session.configure-this-mac", @"Configure this Mac");
     gear.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];gear.target=self;gear.action=@selector(configureMachine:);return gear;
 }
 - (void)showStoppedScreen {
@@ -991,7 +991,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL appleSilicon=NO;
     int translated=0;size_t translatedSize=sizeof(translated);
     if(sysctlbyname("sysctl.proc_translated",&translated,&translatedSize,NULL,0)==0&&translated) {
-        if(error)*error=VIMSessionError(VIMLocalized(@"session.open-the-apple-silicon-version-of-virtual-intel-mac-the", @"Open the Apple silicon version of Virtual Intel Mac. The Intel app cannot use hardware virtualization through Rosetta."));
+        if(error)*error=VIMSessionError(VIMLocalized(@"session.open-the-apple-silicon-version-of-virtual-intel-mac-the", @"Open the Apple silicon version of Virtual Aero Glass. The Intel app cannot use hardware virtualization through Rosetta."));
         return NO;
     }
 #endif
@@ -3902,7 +3902,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                             if(installError) {
                                 BOOL restored=[outcome[@"Phase"] isEqual:@"rolled-back"];
                                 [current.guestProgress updateMode:restored?@"failed":@"working" fraction:restored?0:-1
-                                    message:restored?VIMLocalized(@"session.setup-couldn-t-finish-the-original-system-files-were-restored", @"Setup couldn’t finish. The original system files were restored."):VIMLocalized(@"session.setup-status-couldn-t-be-confirmed-keep-this-mac-running", @"Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Virtual Intel Mac app.")
+                                    message:restored?VIMLocalized(@"session.setup-couldn-t-finish-the-original-system-files-were-restored", @"Setup couldn’t finish. The original system files were restored."):VIMLocalized(@"session.setup-status-couldn-t-be-confirmed-keep-this-mac-running", @"Setup status couldn’t be confirmed. Keep this Mac running and check Session Details in the Virtual Aero Glass app.")
                                     completion:nil];
                             }
                             [current.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Installation: %@\n",result] dataUsingEncoding:NSUTF8StringEncoding]];
@@ -4317,7 +4317,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
     for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
     NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
-    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Intel Mac, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
+    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Aero Glass, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
     void (^connect)(void)=^{
         VIMSession *session=weakSelf;if(!session.task.running)return;
         session.usbOperationPending=YES;
@@ -4806,7 +4806,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 NSString *baseURL=[NSString stringWithFormat:@"http://10.0.2.2:%u/_vag_drop/%@/",s.sharedFolderServer.port,dropID];
                 [s.windowsAgent sendDroppedFiles:entries baseURL:baseURL dropID:dropID completion:^(BOOL ok,NSArray<NSString *> *saved,NSString *err){
                     cleanup();
-                    if(!ok&&!completion)VIMPresentError(VIMSessionError(err?:@"Could not transfer dropped files."),s.window);
+                    if(!ok&&!completion)VIMPresentError(VIMSessionError(err?:VIMLocalized(@"session.drop-files-failed", @"Could not transfer dropped files.")),s.window);
                     if(completion)completion(ok,saved,err);
                 }];
             } else if(entries.count==1&&![entries[0][@"dir"] boolValue]&&totalBytes<=16*1024*1024) {
@@ -4814,12 +4814,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 NSData *data=[NSData dataWithContentsOfFile:[dropDir stringByAppendingPathComponent:rel]];
                 [s.windowsAgent sendDroppedFileInline:data?:NSData.data relativePath:rel dropID:dropID completion:^(BOOL ok,NSArray<NSString *> *saved,NSString *err){
                     cleanup();
-                    if(!ok&&!completion)VIMPresentError(VIMSessionError(err?:@"Could not transfer dropped file."),s.window);
+                    if(!ok&&!completion)VIMPresentError(VIMSessionError(err?:VIMLocalized(@"session.drop-file-failed", @"Could not transfer dropped file.")),s.window);
                     if(completion)completion(ok,saved,err);
                 }];
             } else {
                 cleanup();
-                NSString *msg=@"Connect Shared Network to drop folders or files larger than 16 MB.";
+                NSString *msg=VIMLocalized(@"session.drop-requires-shared-network", @"Connect Shared Network to drop folders or files larger than 16 MB.");
                 if(!completion)VIMPresentError(VIMSessionError(msg),s.window);
                 if(completion)completion(NO,nil,msg);
             }
@@ -5033,7 +5033,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // identified from its contents, not this extension, before connecting.
     panel.allowedContentTypes=@[[UTType typeWithFilenameExtension:@"iso"],[UTType typeWithFilenameExtension:@"cdr"],
         [UTType typeWithFilenameExtension:@"toast"],[UTType typeWithFilenameExtension:@"dmg"]];
-    panel.allowsMultipleSelection=slot==NSNotFound;panel.prompt=@"Connect";
+    panel.allowsMultipleSelection=slot==NSNotFound;panel.prompt=VIMLocalized(@"ui.connect", @"Connect");
     panel.message=VIMLocalized(@"vimsession.choose-an-iso-cdr-toast-or-unencrypted-dmg-image", @"Choose an ISO, CDR, Toast, or unencrypted DMG image.");
     [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse response){
         if(response!=NSModalResponseOK)return;
@@ -5118,7 +5118,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSString *root=VIMDevelopmentSourceRoot();
     NSString *tool=root.length?[NSDictionary dictionaryWithContentsOfFile:[root stringByAppendingPathComponent:@"Build/RuntimeLocation.plist"]][@"Directory"]:
         [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/bin"];
-    if(!tool.length){completion(VIMSessionError(VIMLocalized(@"session.open-the-complete-virtual-intel-mac-app-to-connect-disk", @"Open the complete Virtual Intel Mac app to connect disk images.")));return;}
+    if(!tool.length){completion(VIMSessionError(VIMLocalized(@"session.open-the-complete-virtual-intel-mac-app-to-connect-disk", @"Open the complete Virtual Aero Glass app to connect disk images.")));return;}
     VIMCheckOpticalImage(path,format,[tool stringByAppendingPathComponent:@"qemu-img"],apply);
 }
 - (void)ensureImageDevice:(NSUInteger)slot format:(NSString *)format completion:(void (^)(NSError *))completion {
@@ -5272,7 +5272,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL repair=[NSFileManager.defaultManager fileExistsAtPath:journal.path];
     NSAlert *alert=[NSAlert new];alert.messageText=repair?VIMLocalized(@"session.repair-graphics-support", @"Repair graphics support?"):VIMLocalized(@"session.finish-graphics-setup", @"Finish graphics setup?");
     VIMSetInstallerAlertIcon(alert,self.machine.guest);
-    alert.informativeText=repair?VIMLocalized(@"session.save-your-work-first-we-ll-check-the-previous-installation", @"Save your work first. We’ll check the previous installation, retain its recovery records, and prepare fresh graphics support for this macOS build. Keep this Mac running until repair finishes, then restart it. An unfinished or uncertain installation will not be replaced."):VIMLocalized(@"session.save-your-work-in-this-mac-first-virtual-intel-mac", @"Save your work in this Mac first. Virtual Intel Mac will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again.");
+    alert.informativeText=repair?VIMLocalized(@"session.save-your-work-first-we-ll-check-the-previous-installation", @"Save your work first. We’ll check the previous installation, retain its recovery records, and prepare fresh graphics support for this macOS build. Keep this Mac running until repair finishes, then restart it. An unfinished or uncertain installation will not be replaced."):VIMLocalized(@"session.save-your-work-in-this-mac-first-virtual-intel-mac", @"Save your work in this Mac first. Virtual Aero Glass will prepare and install its graphics support. This can take several minutes. Keep this Mac running until setup finishes, then shut it down and open it again.");
     [alert addButtonWithTitle:repair?VIMLocalized(@"ui.repair", @"Repair"):VIMLocalized(@"session.finish-setup", @"Finish Setup")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if(response!=NSAlertFirstButtonReturn||!self.task.running)return;
@@ -5359,7 +5359,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     if(!self.task.running)return;
                     if(error) {
                         self.shutdownRequested=NO;self.shutdownButton.enabled=YES;
-                        self.guestStatus.stringValue=@"The shutdown request couldn’t be sent. Choose Shut Down inside Windows, or use Force Stop.";
+                        self.guestStatus.stringValue=VIMLocalized(@"session.windows-shutdown-failed", @"The shutdown request couldn’t be sent. Choose Shut Down inside Windows, or use Force Stop.");
                         self.guestStatus.toolTip=error.localizedDescription;
                         [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] ACPI shutdown failed: %@\n",error.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
                         return;
@@ -5648,23 +5648,25 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSUInteger pw=[snap[@"PixelWidth"] unsignedIntegerValue],ph=[snap[@"PixelHeight"] unsignedIntegerValue];
     double scale=[snap[@"BackingScale"] doubleValue];
     NSString *cs=snap[@"ColorSpace"]?:@"sRGB";
-    NSString *pacing=fps>0?[NSString stringWithFormat:@" (p50 %.1f ms · p90 %.1f ms)",p50,p90]:@" (idle)";
-    self.perfDisplayLabel.stringValue=[NSString stringWithFormat:@"Display: %lu FPS%@\n%lux%lu (%.0f×) · %@",
+    NSString *pacing=fps>0?[NSString stringWithFormat:@" (p50 %.1f ms · p90 %.1f ms)",p50,p90]:VIMLocalized(@"session.perf.idle", @" (idle)");
+    self.perfDisplayLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.display", @"Display: %lu FPS%@\n%lux%lu (%.0f×) · %@"),
         (unsigned long)fps,pacing,(unsigned long)pw,(unsigned long)ph,scale,cs];
     if(self.machine.windowsGuest) {
         NSString *gpuPref=NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:self.machine.editableConfiguration[@"WindowsGPU"];
         BOOL stdVga=[gpuPref isEqual:@"vga"];
-        NSString *gpuName=stdVga?@"Standard VGA":@"Neptune VirtIO-GPU (Metal / DXMT)";
-        NSString *api=stdVga?@"2D Framebuffer":@"D3D9Ex / D3D10.1 / Aero Glass";
-        self.perfGPULabel.stringValue=[NSString stringWithFormat:@"GPU: %@\n%@",gpuName,api];
+        NSString *activeBackend=self.forceDXMTFallback?@"dxmt":(VIMResolveRequestedNeptuneBackend(self.machine,NULL,NULL)?:@"dxmt");
+        NSString *gpuName=stdVga?VIMLocalized(@"session.perf.standard-vga", @"Standard VGA"):
+            ([activeBackend isEqual:@"d3dmetal"]?@"Neptune VirtIO-GPU (Metal / D3DMetal)":@"Neptune VirtIO-GPU (Metal / DXMT)");
+        NSString *api=stdVga?VIMLocalized(@"session.perf.2d-framebuffer", @"2D Framebuffer"):@"D3D8–D3D11 / Aero Glass";
+        self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu", @"GPU: %@\n%@"),gpuName,api];
     } else {
         NSString *gpuName=self.machine.preMetalGuest?@"OpenGL":@"Apple Metal PVG";
         NSString *opencl=self.machine.preMetalGuest?@"OpenCL 1.2":([self.machine.guest isEqual:@"mojave"]?@"Metal + OpenCL 1.2":@"Metal");
-        self.perfGPULabel.stringValue=[NSString stringWithFormat:@"GPU: %@\n%@",gpuName,opencl];
+        self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu", @"GPU: %@\n%@"),gpuName,opencl];
     }
     NSUInteger vcpus=MAX(1,[self.machine.configuration[@"CPUCount"] unsignedIntegerValue]);
     NSUInteger memMiB=[self.machine.configuration[@"MemoryMiB"] unsignedIntegerValue];
-    NSString *cpuText=[NSString stringWithFormat:@"CPU: %lu vCPU · %.1f GB RAM",(unsigned long)vcpus,memMiB/1024.0];
+    NSString *cpuText=[NSString stringWithFormat:VIMLocalized(@"session.perf.cpu-basic", @"CPU: %lu vCPU · %.1f GB RAM"),(unsigned long)vcpus,memMiB/1024.0];
     if(self.task.running&&self.task.processIdentifier>0) {
         struct proc_taskinfo info;
         if(proc_pidinfo(self.task.processIdentifier,PROC_PIDTASKINFO,0,&info,sizeof(info))==(int)sizeof(info)) {
@@ -5676,7 +5678,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
             self.perfLastCPUNanos=totalNanos;self.perfLastSampleTime=now;
             double rssMB=(double)info.pti_resident_size/(1024.0*1024.0);
-            cpuText=[NSString stringWithFormat:@"CPU: %lu vCPU · Host %.0f%% · RSS %.0f MB / %.1f GB",
+            cpuText=[NSString stringWithFormat:VIMLocalized(@"session.perf.cpu-live", @"CPU: %lu vCPU · Host %.0f%% · RSS %.0f MB / %.1f GB"),
                 (unsigned long)vcpus,cpuPct,rssMB,memMiB/1024.0];
         }
     }

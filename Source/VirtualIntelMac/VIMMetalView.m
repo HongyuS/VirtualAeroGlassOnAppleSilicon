@@ -1,5 +1,6 @@
 #import "VIMMetalView.h"
 #import "VIMDisplayFingerprint.h"
+#import "VIMLocalization.h"
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
@@ -1192,7 +1193,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if (mapping == MAP_FAILED || !self.device || !self.queue) {
         if (mapping != MAP_FAILED) munmap(mapping, length);
         if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Display" code:1
-            userInfo:@{NSLocalizedDescriptionKey:@"The shared graphics surface could not be opened."}];
+            userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"metalview.shared-surface-open-failed", @"The shared graphics surface could not be opened.")}];
         return NO;
     }
     id<MTLBuffer> buffer = [self.device newBufferWithBytesNoCopy:mapping length:length
@@ -1202,7 +1203,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if (!buffer) {
         munmap(mapping, length);
         if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Display" code:2
-            userInfo:@{NSLocalizedDescriptionKey:@"Metal could not import the shared graphics memory."}];
+            userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"metalview.shared-memory-import-failed", @"Metal could not import the shared graphics memory.")}];
         return NO;
     }
     self.frameBuffer = buffer; return YES;

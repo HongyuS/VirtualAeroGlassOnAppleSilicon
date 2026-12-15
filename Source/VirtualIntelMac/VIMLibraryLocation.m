@@ -37,7 +37,7 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
     int lock=open([root URLByAppendingPathComponent:@".LibraryLayout.lock"].fileSystemRepresentation,O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
     struct stat info;
     if(lock<0||fstat(lock,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||flock(lock,LOCK_EX|LOCK_NB)) {
-        if(lock>=0)close(lock);return LocationError(error,EBUSY,VIMLocalized(@"librarylocation.another-copy-of-virtual-intel-mac-is-organizing-this-library", @"Another copy of Virtual Intel Mac is organizing this library. Try again after it finishes."));
+        if(lock>=0)close(lock);return LocationError(error,EBUSY,VIMLocalized(@"librarylocation.another-copy-of-virtual-intel-mac-is-organizing-this-library", @"Another copy of Virtual Aero Glass is organizing this library. Try again after it finishes."));
     }
     NSMutableArray<NSNumber *> *locks=[NSMutableArray new];
     BOOL (^finish)(BOOL)=^BOOL(BOOL result){for(NSNumber *fd in locks)close(fd.intValue);close(lock);return result;};
@@ -300,7 +300,7 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
     NSMutableArray<NSURL *> *all=[self.allURLs mutableCopy];
     NSUInteger index=[all indexOfObjectPassingTest:^BOOL(NSURL *item,NSUInteger idx,BOOL *stop){return [item.path isEqual:target.path];}];
     if(index==NSNotFound)return YES;
-    if(all.count<=1)return LocationError(error,1,VIMLocalized(@"librarylocation.keep-at-least-one-library-folder", @"Keep at least one Virtual Intel Mac library folder."));
+    if(all.count<=1)return LocationError(error,1,VIMLocalized(@"librarylocation.keep-at-least-one-library-folder", @"Keep at least one Virtual Aero Glass library folder."));
     [all removeObjectAtIndex:index];
     [self saveAllURLs:all];
     if([self.rootURL.path isEqual:target.path]) {
@@ -335,7 +335,7 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
         if (response != NSModalResponseOK) { completion(NO); return; }
         NSURL *chosen=[self rootURLForLibrary:panel.URL];
         if([chosen isEqual:self.rootURL]){completion(NO);return;}
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"vimlibrarylocation.use-this-virtual-macs-folder", @"Use this Virtual Intel Mac folder?");
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"vimlibrarylocation.use-this-virtual-macs-folder", @"Use this Virtual Aero Glass folder?");
         alert.informativeText=VIMLocalized(@"vimlibrarylocation.existing-virtual-macs-and-installers-will-stay-in-their", @"Existing virtual Macs and installers will stay in their current folder. You can move them to the new folder in Finder.");
         alert.icon=NSApp.applicationIconImage;
         [alert addButtonWithTitle:VIMLocalized(@"vimlibrarylocation.use-folder", @"Use Folder")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];

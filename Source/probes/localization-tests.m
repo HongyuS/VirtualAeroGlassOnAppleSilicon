@@ -18,7 +18,7 @@ int main(int argc, const char *argv[]) {
         NSString *title = [NSString stringWithFormat:VIMLocalized(@"library.remove.named", @"Remove “%@”"), name];
         Check([title isEqual:chinese ? @"移除“My Mac / 测试”" : @"Remove “My Mac / 测试”"], @"Formatting changed the user's machine name");
         Check([VIMLocalizedLabel(@"Date Created") isEqual:chinese ? @"创建日期" : @"Date Created"], @"Sort label was not localized");
-        Check([VIMLocalizedLabel(@"macOS Release") isEqual:chinese ? @"macOS版本" : @"macOS Release"], @"Release sorting was not localized");
+        Check([VIMLocalizedLabel(@"macOS Release") isEqual:chinese ? @"操作系统" : @"Operating System"], @"Release sorting was not localized");
         Check([VIMLocalized(@"settings.best-for-retina-display", @"Best for Retina display") isEqual:chinese?@"最适合Retina显示屏":@"Best for Retina display"], @"Retina must retain its product name");
         Check([VIMLocalized(@"ui.retina-resolution", @"Retina Resolution") isEqual:chinese?@"分辨率":@"Retina Resolution"], @"Wrong outer resolution-menu label");
         Check([VIMLocalizedLabel(@"Hardware") isEqual:chinese ? @"硬件" : @"Hardware"], @"Settings category was not localized");
@@ -26,9 +26,12 @@ int main(int argc, const char *argv[]) {
         Check([VIMLocalized(@"settings.cpu.backend.hybrid", @"Hybrid Hypervisor") isEqual:chinese?@"融合式硬件加速虚拟化":@"Hybrid Hypervisor"], @"Wrong Hybrid Hypervisor terminology");
         Check([VIMLocalized(@"settings.cpu.backend.tcg", @"TCG Emulation") isEqual:chinese?@"软件TCG模拟器":@"TCG Emulation"], @"Wrong TCG terminology");
         Check([VIMLocalized(@"settings.opengl.passthrough", @"Passthrough OpenGL") isEqual:chinese?@"透传OpenGL":@"Passthrough OpenGL"], @"Wrong Passthrough OpenGL terminology");
-        Check([VIMLocalized(@"app.name", @"Virtual Intel Mac") isEqual:chinese?@"虚拟Intel Mac":@"Virtual Intel Mac"], @"Wrong localized application name");
+        Check([VIMLocalized(@"app.name", @"Virtual Aero Glass") isEqual:chinese?@"虚拟机":@"Virtual Aero Glass"], @"Wrong localized application name");
         for(NSString *key in @[@"CFBundleName",@"CFBundleDisplayName"])
-            Check([[NSBundle.mainBundle objectForInfoDictionaryKey:key] isEqual:chinese?@"虚拟Intel Mac":@"Virtual Intel Mac"], @"Finder/application bundle name was not localized");
+            Check([[NSBundle.mainBundle objectForInfoDictionaryKey:key] isEqual:@"Virtual Aero Glass"], @"Finder/application bundle name was not localized");
+        Check([VIMLocalized(@"snapshots.take-snapshot", @"Take Snapshot…") isEqual:chinese?@"拍摄快照…":@"Take Snapshot…"], @"Snapshots UI was not localized");
+        Check([VIMLocalized(@"session.performance-monitor", @"Performance Monitor") isEqual:chinese?@"性能监视器":@"Performance Monitor"], @"Performance Monitor UI was not localized");
+        Check([VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:") isEqual:chinese?@"DirectX后端：":@"DirectX Backend:"], @"DirectX Backend UI was not localized");
         Check([VIMLocalized(@"updatechecker.view-release", @"View Releases") isEqual:chinese?@"查看发布版本":@"View Releases"], @"Release browsing is unavailable when already up to date");
         NSString *credit=VIMLocalized(@"vimmachinesettings.hybrid-hypervisor-is-invented-by-sam-henri-gold-the", @"Hybrid Hypervisor is developed by Sam Henri Gold.");
         Check([credit containsString:@"Sam Henri Gold"], @"The developer's name must retain its correct spelling");

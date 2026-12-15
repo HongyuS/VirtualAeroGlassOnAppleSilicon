@@ -144,7 +144,7 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
     NSString *key=package.path;
     @synchronized(VIMActiveSnapshotPackages()) {
         if([VIMActiveSnapshotPackages() containsObject:key]) {
-            dispatch_async(dispatch_get_main_queue(),^{completion(nil,VIMSnapshotError(VIMLocalized(@"snapshots.operation-in-progress", @"A snapshot operation is already in progress for this virtual Mac.")));});
+            dispatch_async(dispatch_get_main_queue(),^{completion(nil,VIMSnapshotError(VIMLocalized(@"snapshots.operation-in-progress", @"A snapshot operation is already in progress for this virtual machine.")));});
             return;
         }
         [VIMActiveSnapshotPackages() addObject:key];
@@ -157,7 +157,7 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
         int sessionLock=VIMAcquireFileLock([package URLByAppendingPathComponent:@"State/Session.lock"]);
         if(sessionLock<0) {
             @synchronized(VIMActiveSnapshotPackages()){[VIMActiveSnapshotPackages() removeObject:key];}
-            dispatch_async(dispatch_get_main_queue(),^{completion(nil,VIMSnapshotError(VIMLocalized(@"snapshots.shut-down-before-snapshots", @"Shut down this virtual Mac before taking, restoring, or deleting snapshots.")));});
+            dispatch_async(dispatch_get_main_queue(),^{completion(nil,VIMSnapshotError(VIMLocalized(@"snapshots.shut-down-before-snapshots", @"Shut down this virtual machine before taking, restoring, or deleting snapshots.")));});
             return;
         }
         int configLock=VIMAcquireFileLock([package URLByAppendingPathComponent:@"State/Configuration.lock"]);
@@ -186,7 +186,7 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
     if(!qemuImage){completion(nil,VIMSnapshotError(VIMLocalized(@"snapshots.disk-tool-missing", @"The disk snapshot tool is missing from this build.")));return;}
     [self runLockedOperationForMachine:machine block:^(NSURL *package, NSURL *diskURL, NSURL *nvramURL, void (^finish)(id, NSError *)) {
         NSFileManager *fm=NSFileManager.defaultManager;
-        if(![fm fileExistsAtPath:diskURL.path]){finish(nil,VIMSnapshotError(VIMLocalized(@"snapshots.disk-missing", @"This virtual Mac’s disk image is missing.")));return;}
+        if(![fm fileExistsAtPath:diskURL.path]){finish(nil,VIMSnapshotError(VIMLocalized(@"snapshots.disk-missing", @"This virtual machine’s disk image is missing.")));return;}
         NSString *identifier=NSUUID.UUID.UUIDString;
         NSString *cleanHex=[[identifier stringByReplacingOccurrencesOfString:@"-" withString:@""] lowercaseString];
         NSString *tag=[@"vim-" stringByAppendingString:[cleanHex substringToIndex:MIN(12,cleanHex.length)]];

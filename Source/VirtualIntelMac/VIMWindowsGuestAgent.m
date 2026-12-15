@@ -1,4 +1,5 @@
 #import "VIMWindowsGuestAgent.h"
+#import "VIMLocalization.h"
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -136,17 +137,17 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     if (self.pendingShutdownCompletion) {
         void (^cb)(NSError *) = self.pendingShutdownCompletion;
         self.pendingShutdownCompletion = nil;
-        cb([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Agent stopped"}]);
+        cb([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:1 userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"winagent.stopped", @"Agent stopped")}]);
     }
     if (self.pendingMountCompletion) {
         void (^cb)(BOOL, NSString *) = self.pendingMountCompletion;
         self.pendingMountCompletion = nil;
-        cb(NO, @"Agent stopped");
+        cb(NO, VIMLocalized(@"winagent.stopped", @"Agent stopped"));
     }
     NSArray *drops = self.pendingDrops.allValues;
     [self.pendingDrops removeAllObjects];
     for (void (^cb)(BOOL, NSArray<NSString *> *, NSString *) in drops) {
-        cb(NO, nil, @"Agent stopped");
+        cb(NO, nil, VIMLocalized(@"winagent.stopped", @"Agent stopped"));
     }
 }
 
@@ -189,7 +190,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 
 - (void)requestShutdownWithCompletion:(void (^)(NSError *_Nullable))completion {
     if (!self.connected) {
-        if (completion) completion([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Windows Guest Agent is not connected"}]);
+        if (completion) completion([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:2 userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected")}]);
         return;
     }
     self.pendingShutdownCompletion = completion;
@@ -200,14 +201,14 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         if (s && s.pendingShutdownCompletion) {
             void (^cb)(NSError *) = s.pendingShutdownCompletion;
             s.pendingShutdownCompletion = nil;
-            cb([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:3 userInfo:@{NSLocalizedDescriptionKey: @"Windows Guest Agent shutdown timed out"}]);
+            cb([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:3 userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"winagent.shutdown-timeout", @"Windows Guest Agent shutdown timed out")}]);
         }
     });
 }
 
 - (void)syncSharedFoldersURL:(nullable NSString *)url enabled:(BOOL)enabled completion:(void (^_Nullable)(BOOL, NSString *_Nullable))completion {
     if (!self.connected) {
-        if (completion) completion(NO, @"Windows Guest Agent is not connected");
+        if (completion) completion(NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
         return;
     }
     if (completion) self.pendingMountCompletion = completion;
@@ -219,7 +220,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
                   dropID:(NSString *)dropID
               completion:(void (^)(BOOL, NSArray<NSString *> *_Nullable, NSString *_Nullable))completion {
     if (!self.connected) {
-        if (completion) completion(NO, nil, @"Windows Guest Agent is not connected");
+        if (completion) completion(NO, nil, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
         return;
     }
     if (completion) self.pendingDrops[dropID] = [completion copy];
@@ -231,7 +232,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
                        dropID:(NSString *)dropID
                    completion:(void (^)(BOOL, NSArray<NSString *> *_Nullable, NSString *_Nullable))completion {
     if (!self.connected) {
-        if (completion) completion(NO, nil, @"Windows Guest Agent is not connected");
+        if (completion) completion(NO, nil, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
         return;
     }
     if (completion) self.pendingDrops[dropID] = [completion copy];
