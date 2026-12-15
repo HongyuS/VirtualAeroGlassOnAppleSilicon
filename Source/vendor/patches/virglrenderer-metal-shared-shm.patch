@@ -1,3 +1,259 @@
+diff --git a/server/render_worker.c b/server/render_worker.c
+index 58b116c..070a4b8 100644
+--- a/server/render_worker.c
++++ b/server/render_worker.c
+@@ -455,14 +455,12 @@ render_worker_jail_detach_workers(struct render_worker_jail *jail)
+ #if defined(ENABLE_RENDER_SERVER_WORKER_PROCESS) && defined(__APPLE__)
+ 
+ #include <crt_externs.h>
+-#include <mach/machine.h>
+ #include <spawn.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+ #include "render_context.h"
+-#include "virglrenderer.h"
+ 
+ /* On macOS, fork() without exec() inherits stale XPC connections
+  * (Mach port based), breaking Metal shader compilation in worker
+@@ -505,24 +503,9 @@ render_worker_spawn(const struct render_context_args *ctx_args)
+       return -1;
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+ 
+-   /* The universal server binary carries one neptune D3D backend per slice:
+-    * x86_64 = d3dmetal-native (Apple D3DMetal is x86_64-only, runs under
+-    * Rosetta), arm64 = dxmt-native (native).  NPT_BACKEND selects the slice
+-    * for neptune workers; unset or "d3dmetal" keeps the historical x86_64
+-    * behavior.  Requesting a slice only matters for a universal binary;
+-    * CPU_TYPE_ANY last lets a thin build fall back to normal grading
+-    * instead of failing with EBADARCH. */
+-   if (ctx_args->init_flags & VIRGL_RENDERER_NEPTUNE) {
+-      const char *backend = getenv("NPT_BACKEND");
+-      const bool use_dxmt = backend && !strcmp(backend, "dxmt");
+-      if (backend && *backend && !use_dxmt && strcmp(backend, "d3dmetal"))
+-         render_log("unknown NPT_BACKEND '%s', using d3dmetal", backend);
+-      cpu_type_t cpu_pref[] = { use_dxmt ? CPU_TYPE_ARM64 : CPU_TYPE_X86_64,
+-                                CPU_TYPE_ANY };
+-      cpu_subtype_t cpu_subpref[] = { CPU_SUBTYPE_ANY, CPU_SUBTYPE_ANY };
+-      size_t ocount = 0;
+-      posix_spawnattr_setarchpref_np(&attr, 2, cpu_pref, cpu_subpref, &ocount);
+-   }
++   /* Both DXMT (default) and Apple D3DMetal 4.0b4+ run natively on arm64.
++    * Backend selection happens at runtime via NPT_BACKEND in
++    * npt_library_names.h rather than forcing a Rosetta x86_64 slice. */
+ 
+    posix_spawn_file_actions_t file_actions;
+    if (posix_spawn_file_actions_init(&file_actions) != 0) {
+diff --git a/src/neptune/npt_library.c b/src/neptune/npt_library.c
+index dd04782..4cad4ec 100644
+--- a/src/neptune/npt_library.c
++++ b/src/neptune/npt_library.c
+@@ -24,7 +24,7 @@ static void *
+ npt_library_open(const char *env_var, const char *default_name)
+ {
+    const char *path = getenv(env_var);
+-   if (!path)
++   if (!path || !path[0])
+       path = default_name;
+ 
+    dlerror(); /* clear */
+@@ -202,8 +202,19 @@ npt_library_init(struct npt_d3d_library *lib)
+    setenv("DXVK_WSI_DRIVER", "Headless", 0);
+ #endif
+ 
+-   lib->d3d11_module = npt_library_open("NPT_D3D11_LIBRARY_PATH",
+-                                         NPT_D3D11_LIBRARY_DEFAULT);
++#ifdef __APPLE__
++   {
++      const char *backend = getenv("NPT_BACKEND");
++      if (backend && backend[0] &&
++          strcmp(backend, "dxmt") && strcmp(backend, "d3dmetal"))
++         npt_log("unknown NPT_BACKEND '%s', defaulting to dxmt", backend);
++   }
++#endif
++   const char *d3d11_default = NPT_D3D11_LIBRARY_DEFAULT;
++   const char *dxgi_default  = NPT_DXGI_LIBRARY_DEFAULT;
++   const char *d3d12_default = NPT_D3D12_LIBRARY_DEFAULT;
++
++   lib->d3d11_module = npt_library_open(NPT_D3D11_LIBRARY_ENV, d3d11_default);
+    if (lib->d3d11_module) {
+       lib->pfn_D3D11CreateDevice =
+          ((union { void *p; PFN_D3D11CreateDevice f; }){
+@@ -244,8 +255,7 @@ npt_library_init(struct npt_d3d_library *lib)
+       }
+    }
+ 
+-   lib->dxgi_module = npt_library_open("NPT_DXGI_LIBRARY_PATH",
+-                                        NPT_DXGI_LIBRARY_DEFAULT);
++   lib->dxgi_module = npt_library_open(NPT_DXGI_LIBRARY_ENV, dxgi_default);
+    if (lib->dxgi_module) {
+       lib->pfn_CreateDXGIFactory1 =
+          ((union { void *p; PFN_CreateDXGIFactory1 f; }){
+@@ -281,8 +291,7 @@ npt_library_init(struct npt_d3d_library *lib)
+       }
+    }
+ 
+-   lib->d3d12_module = npt_library_open("NPT_D3D12_LIBRARY_PATH",
+-                                         NPT_D3D12_LIBRARY_DEFAULT);
++   lib->d3d12_module = npt_library_open(NPT_D3D12_LIBRARY_ENV, d3d12_default);
+    if (lib->d3d12_module) {
+       lib->pfn_D3D12CreateDevice =
+          ((union { void *p; PFN_D3D12CreateDevice f; }){
+@@ -327,16 +336,16 @@ npt_library_init(struct npt_d3d_library *lib)
+    }
+ 
+    if (lib->d3d11_module) {
+-      const char *p = getenv("NPT_D3D11_LIBRARY_PATH");
+-      npt_log("loaded D3D11 library: %s", p ? p : NPT_D3D11_LIBRARY_DEFAULT);
++      const char *p = getenv(NPT_D3D11_LIBRARY_ENV);
++      npt_log("loaded D3D11 library: %s", (p && p[0]) ? p : d3d11_default);
+    }
+    if (lib->dxgi_module) {
+-      const char *p = getenv("NPT_DXGI_LIBRARY_PATH");
+-      npt_log("loaded DXGI library: %s", p ? p : NPT_DXGI_LIBRARY_DEFAULT);
++      const char *p = getenv(NPT_DXGI_LIBRARY_ENV);
++      npt_log("loaded DXGI library: %s", (p && p[0]) ? p : dxgi_default);
+    }
+    if (lib->d3d12_module) {
+-      const char *p = getenv("NPT_D3D12_LIBRARY_PATH");
+-      npt_log("loaded D3D12 library: %s", p ? p : NPT_D3D12_LIBRARY_DEFAULT);
++      const char *p = getenv(NPT_D3D12_LIBRARY_ENV);
++      npt_log("loaded D3D12 library: %s", (p && p[0]) ? p : d3d12_default);
+    }
+ 
+ #ifdef __APPLE__
+diff --git a/src/neptune/npt_library_names.h b/src/neptune/npt_library_names.h
+index c8ba978..98c7f4e 100644
+--- a/src/neptune/npt_library_names.h
++++ b/src/neptune/npt_library_names.h
+@@ -8,28 +8,43 @@
+ 
+ /*
+  * Env-var names and default names of the host D3D backend libraries.
+- * Kept free of includes and separate from npt_library.h because the
+- * capset probe needs them in proxy-only builds, which must not link the
+- * renderer.
++ * Kept separate from npt_library.h because the capset probe needs them in
++ * proxy-only builds, which must not link the renderer.
+  *
+  * On darwin all three slots name one backend umbrella, dlopened and
+- * dlsym'd at runtime: libd3dmetal-native on the x86_64 slice,
+- * libdxmt-native on the arm64 slice.  DXMT has no D3D12 entry point, so
+- * that slot's dlsym fails and the D3D12 paths degrade cleanly.
++ * dlsym'd at runtime on native arm64: libdxmt-native.dylib by default
++ * (NPT_BACKEND unset or "dxmt"), or libd3dmetal-native.dylib when
++ * NPT_BACKEND=d3dmetal.  Explicit NPT_D3D*_LIBRARY_PATH env overrides
++ * always take precedence.  DXMT has no D3D12 entry point, so that slot's
++ * dlsym fails and the D3D12 paths degrade cleanly.
+  */
+ 
+ #define NPT_D3D11_LIBRARY_ENV "NPT_D3D11_LIBRARY_PATH"
+ #define NPT_DXGI_LIBRARY_ENV  "NPT_DXGI_LIBRARY_PATH"
+ #define NPT_D3D12_LIBRARY_ENV "NPT_D3D12_LIBRARY_PATH"
+ 
+-#if defined(__APPLE__) && defined(__aarch64__)
+-#define NPT_D3D11_LIBRARY_DEFAULT "libdxmt-native.dylib"
+-#define NPT_DXGI_LIBRARY_DEFAULT  "libdxmt-native.dylib"
+-#define NPT_D3D12_LIBRARY_DEFAULT "libdxmt-native.dylib"
+-#elif defined(__APPLE__)
+-#define NPT_D3D11_LIBRARY_DEFAULT "libd3dmetal-native.dylib"
+-#define NPT_DXGI_LIBRARY_DEFAULT  "libd3dmetal-native.dylib"
+-#define NPT_D3D12_LIBRARY_DEFAULT "libd3dmetal-native.dylib"
++#if defined(__APPLE__)
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++
++static inline bool
++npt_darwin_backend_is_d3dmetal(void)
++{
++   const char *backend = getenv("NPT_BACKEND");
++   return backend && !strcmp(backend, "d3dmetal");
++}
++
++static inline const char *
++npt_darwin_backend_library(void)
++{
++   return npt_darwin_backend_is_d3dmetal() ? "libd3dmetal-native.dylib"
++                                           : "libdxmt-native.dylib";
++}
++
++#define NPT_D3D11_LIBRARY_DEFAULT (npt_darwin_backend_library())
++#define NPT_DXGI_LIBRARY_DEFAULT  (npt_darwin_backend_library())
++#define NPT_D3D12_LIBRARY_DEFAULT (npt_darwin_backend_library())
+ #else
+ #define NPT_D3D11_LIBRARY_DEFAULT "libd3d11.so"
+ #define NPT_DXGI_LIBRARY_DEFAULT  "libdxgi.so"
+diff --git a/src/neptune/npt_renderer.c b/src/neptune/npt_renderer.c
+index b7ff91f..893a6dc 100644
+--- a/src/neptune/npt_renderer.c
++++ b/src/neptune/npt_renderer.c
+@@ -47,7 +47,7 @@ npt_capset_probe_d3d12(void)
+ 
+ #ifdef HAVE_DLFCN_H
+    const char *path = getenv(NPT_D3D12_LIBRARY_ENV);
+-   if (!path)
++   if (!path || !path[0])
+       path = NPT_D3D12_LIBRARY_DEFAULT;
+ 
+    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+@@ -70,9 +70,9 @@ npt_capset_probe_d3d12(void)
+  *
+  * The capset is filled in the QEMU process before any worker has the
+  * backend dlopen'ed, so the backend cannot be asked -- but it is already
+- * determined, since render_worker.c picks the slice from NPT_BACKEND and
+- * QEMU's environment propagates down.  Mirror that parse and answer from
+- * a fixed per-backend table.
++ * determined, since npt_library_names.h picks the backend library from
++ * NPT_BACKEND and QEMU's environment propagates down.  Mirror that parse
++ * and answer from a fixed per-backend table.
+  *
+  * npt_capset_caps_override replaces the whole derived word, the D3D12
+  * bit included, where that mirroring cannot hold.
+@@ -80,23 +80,33 @@ npt_capset_probe_d3d12(void)
+ static uint32_t
+ npt_capset_backend_caps(void)
+ {
++#if defined(__APPLE__)
++   if (npt_darwin_backend_is_d3dmetal()) {
++      /* Optional native arm64 D3DMetal 4.0b4+ backend (NPT_BACKEND=d3dmetal).
++       * It has none of the DXMT bits; its shader front end (Metal Shader
++       * Converter) takes DXIL natively, and it is the backend the UMD's DXIL
++       * path is validated on. */
++      return VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL;
++   }
++   /* DXMT is the built-in default backend on Darwin (NPT_BACKEND unset or
++    * "dxmt"), matching npt_library_names.h.  Not EXTENDED_RESOURCE_SHARING:
++    * DXMT reports the cap but fails every SHARED_NTHANDLE texture create, so
++    * advertising it would only move an app's failure from the cap check to
++    * create time. */
++   return VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_TBDR |
++          VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MSAA_RTV_FORCED_SC1 |
++          VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MAP_DEFAULT_BUFFERS |
++          VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_SHADER_CACHE |
++          VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D11_EXTERNAL_BUFFERS;
++#else
+    const char *backend = getenv("NPT_BACKEND");
+    if (backend && !strcmp(backend, "dxmt")) {
+-      /* Not EXTENDED_RESOURCE_SHARING: DXMT reports the cap but fails
+-       * every SHARED_NTHANDLE texture create, so advertising it would
+-       * only move an app's failure from the cap check to create time. */
+       return VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_TBDR |
+              VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MSAA_RTV_FORCED_SC1 |
+              VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MAP_DEFAULT_BUFFERS |
+              VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_SHADER_CACHE |
+              VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D11_EXTERNAL_BUFFERS;
+    }
+-#if defined(__APPLE__)
+-   /* D3DMetal, the darwin default slice.  It has none of the DXMT bits;
+-    * its shader front end (Metal Shader Converter) takes DXIL natively,
+-    * and it is the backend the UMD's DXIL path is validated on. */
+-   return VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL;
+-#else
+    /* Every D3D12 backend takes DXBC.  DXIL is claimed only for a backend
+     * the UMD's DXIL path is validated on, which no Linux backend is, and
+     * nothing a backend reports can stand in for that validation.
 diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
 index 11e2187..a833863 100644
 --- a/src/proxy/proxy_context.c

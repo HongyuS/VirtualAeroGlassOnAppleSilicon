@@ -17,6 +17,7 @@
 #import "VIMFeatureFlags.h"
 #import "VIMUSBClient.h"
 #import "VIMNetworkClient.h"
+#import "VIMD3DMetalSetupWindow.h"
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <stdint.h>
@@ -162,6 +163,8 @@
         if([item.keyEquivalent isEqual:@","])[appMenu removeItem:item];
     NSMenuItem *settings=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.settings", @"Settings…") action:@selector(showSettings:) keyEquivalent:@","];
     settings.target=self;[appMenu insertItem:settings atIndex:MIN(2,appMenu.numberOfItems)];
+    NSMenuItem *d3dmetalSetup=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"menu.d3dmetal-setup", @"D3DMetal Setup…") action:@selector(showD3DMetalSetup:) keyEquivalent:@""];
+    d3dmetalSetup.target=self;[appMenu insertItem:d3dmetalSetup atIndex:MIN(3,appMenu.numberOfItems)];
     NSMenuItem *check = [[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.check-for-updates-2", @"Check for Updates…")
         action:@selector(checkForUpdates:) keyEquivalent:@""];
     check.target = self; [appMenu insertItem:check atIndex:MIN(2, appMenu.numberOfItems)];
@@ -223,6 +226,17 @@
         }
     }
     if([arguments containsObject:@"--about"])[self showAbout:nil];
+    if([arguments containsObject:@"--d3dmetal-setup"])[self showD3DMetalSetup:nil];
+    NSUInteger backendOption=[arguments indexOfObject:@"--neptune-backend"];
+    if(backendOption!=NSNotFound) {
+        NSString *backendValue=backendOption+1<arguments.count?[arguments[backendOption+1] lowercaseString]:@"";
+        if(![@[@"dxmt",@"d3dmetal"] containsObject:backendValue]) {
+            NSString *message=@"--neptune-backend requires dxmt or d3dmetal.";
+            fprintf(stderr,"%s\n",message.UTF8String);
+            VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Arguments" code:64 userInfo:@{NSLocalizedDescriptionKey:message}],nil);
+            return;
+        }
+    }
     for(NSUInteger openIndex=1;openIndex<arguments.count;openIndex++) {
         BOOL prepare=[arguments[openIndex] isEqual:@"--prepare-vm"];
         BOOL install=[arguments[openIndex] isEqual:@"--install-vm"];
@@ -347,6 +361,7 @@
 - (void)showInstallers:(id)sender { [VIMNewMachineWindow showWithInstaller:nil guest:nil]; }
 - (void)newMac:(id)sender { [VIMNewMachineWindow showWithInstaller:nil guest:nil]; }
 - (void)showLibrary:(id)sender { [self.libraryController showLibrary]; }
+- (IBAction)showD3DMetalSetup:(id)sender { [VIMD3DMetalSetupWindow showFromWindow:NSApp.keyWindow?:self.window]; }
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)URLs {
     for(NSURL *URL in URLs) {
         NSError *error=nil;

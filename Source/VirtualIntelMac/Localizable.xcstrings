@@ -14928,8 +14928,7 @@
       }
     },
     "session.relative-mouse" : {
-      "comment" : "VIMSession.m: Relative Mouse",
-      "extractionState" : "manual",
+      "comment" : "VIMSession.m: Toolbar label when relative mouse mode is active.",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -14946,8 +14945,7 @@
       }
     },
     "session.relative-mouse-for-games" : {
-      "comment" : "VIMSession.m: Relative Mouse (for Games)",
-      "extractionState" : "manual",
+      "comment" : "VIMSession.m: Controls menu item toggling relative mouse mode.",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -14958,7 +14956,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "相对鼠标（用于游戏）"
+            "value" : "相对鼠标（游戏模式）"
           }
         }
       }
@@ -15684,8 +15682,7 @@
       }
     },
     "session.tablet-mouse" : {
-      "comment" : "VIMSession.m: Tablet Mouse",
-      "extractionState" : "manual",
+      "comment" : "VIMSession.m: Toolbar label when absolute tablet pointer mode is active.",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -15696,7 +15693,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "数位板鼠标"
+            "value" : "绝对指针"
           }
         }
       }
@@ -25126,53 +25123,1948 @@
         }
       }
     },
-    "session.relative-mouse" : {
-      "comment" : "VIMSession.m: Toolbar label when relative mouse mode is active.",
+    "d3dmetal.error.copied-invalid" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Relative Mouse"
+            "value" : "Copied D3DMetal.framework failed post-copy verification."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "相对鼠标"
+            "value" : "复制后的D3DMetal.framework未通过校验。"
           }
         }
       }
     },
-    "session.tablet-mouse" : {
-      "comment" : "VIMSession.m: Toolbar label when absolute tablet pointer mode is active.",
+    "d3dmetal.error.copy-failed" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tablet Mouse"
+            "value" : "Failed to copy D3DMetal.framework into Application Support."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "绝对指针"
+            "value" : "无法将D3DMetal.framework复制到Application Support目录。"
           }
         }
       }
     },
-    "session.relative-mouse-for-games" : {
-      "comment" : "VIMSession.m: Controls menu item toggling relative mouse mode.",
+    "d3dmetal.error.dmg-import-failed" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Relative Mouse (for Games)"
+            "value" : "Failed to import D3DMetal.framework from the disk image."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "相对鼠标（游戏模式）"
+            "value" : "无法从磁盘映像导入D3DMetal.framework。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.dmg-mount-failed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not mount the selected disk image: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法挂载所选磁盘映像：%@"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.dmg-no-framework" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal.framework was not found inside this disk image. Select Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此磁盘映像中未找到D3DMetal.framework。请选择Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本DMG。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.dmg-no-volume" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The mounted disk image did not expose a readable volume."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已挂载的磁盘映像未提供可读宗卷。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.dmg-timeout" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Timed out while mounting the disk image."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "挂载磁盘映像超时。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.dmg-unreadable" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The selected disk image (.dmg) could not be read."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取所选磁盘映像(.dmg)。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.invalid-framework" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The selected D3DMetal.framework is not compatible."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所选D3DMetal.framework不兼容。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.macos-too-old" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@ requires macOS %@ or newer (this Mac is running macOS %@)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@需要macOS %@或更高版本（当前Mac运行macOS %@）。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.missing-main-binary" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal.framework/Versions/A/D3DMetal is missing. Select a complete Apple D3DMetal 4.0 beta 4 or newer framework bundle."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缺少D3DMetal.framework/Versions/A/D3DMetal。请选择完整的Apple D3DMetal 4.0 beta 4或更高版本框架。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.missing-support-dylibs" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@ is incomplete (missing: %@). Select a complete Apple D3DMetal 4.0 beta 4 or newer framework."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@不完整（缺少：%@）。请选择完整的Apple D3DMetal 4.0 beta 4或更高版本框架。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.missing-version" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not read version information from D3DMetal.framework/Resources/Info.plist. Native ARM64 D3DMetal 4.0 beta 4 or newer is required."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法从D3DMetal.framework/Resources/Info.plist读取版本信息。需要原生ARM64版D3DMetal 4.0 beta 4或更高版本。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.not-configured" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No D3DMetal.framework is configured. Import Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer, or continue using built-in DXMT."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚未配置D3DMetal.framework。请导入Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本，或继续使用内置DXMT。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.not-found-at-path" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No D3DMetal.framework bundle was found at “%@”."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在“%@”未找到D3DMetal.framework。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.partial-arm64" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@ is missing native ARM64 slices (%lu of %lu required binaries have arm64). Apple D3DMetal 4.0 beta 4 or newer is required."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@缺少原生ARM64架构（%lu/%lu个必需二进制包含arm64）。需要Apple D3DMetal 4.0 beta 4或更高版本。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.replace-failed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to replace existing D3DMetal.framework."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法替换现有的D3DMetal.framework。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.source-version-too-old" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detected D3DMetal %@ (source version %@). Native ARM64 D3DMetal 4.0 beta 4 or newer is required."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "检测到D3DMetal %@（源码版本%@）。需要原生ARM64版D3DMetal 4.0 beta 4或更高版本。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.version-too-old" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detected D3DMetal %@. Native ARM64 D3DMetal 4.0 beta 4 or newer is required (4.0 beta 3 and older are incompatible)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "检测到D3DMetal %@。需要原生ARM64版D3DMetal 4.0 beta 4或更高版本（4.0 beta 3及更早版本不兼容）。"
+          }
+        }
+      }
+    },
+    "d3dmetal.error.x86-only" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detected D3DMetal %@ (x86_64-only). Native ARM64 D3DMetal 4.0 beta 4 or newer is required."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "检测到D3DMetal %@（仅x86_64）。需要原生ARM64版D3DMetal 4.0 beta 4或更高版本。"
+          }
+        }
+      }
+    },
+    "d3dmetal.fallback.alert-detail" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@\n\nOpen D3DMetal Setup to configure Apple D3DMetal 4.0 beta 4 or newer (native ARM64), or continue starting this virtual machine with the built-in DXMT backend."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@\n\n可打开D3DMetal设置以配置原生ARM64版Apple D3DMetal 4.0 beta 4或更高版本，或使用内置DXMT后端继续启动此虚拟机。"
+          }
+        }
+      }
+    },
+    "d3dmetal.fallback.alert-title" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple D3DMetal Is Not Ready"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple D3DMetal未就绪"
+          }
+        }
+      }
+    },
+    "d3dmetal.fallback.continue-dxmt" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continue with Built-in DXMT"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用内置DXMT继续"
+          }
+        }
+      }
+    },
+    "d3dmetal.fallback.open-setup" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open D3DMetal Setup…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开D3DMetal设置…"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.abi-mismatch" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unexpected d3dmetal-native ABI version %u (expected %u)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "d3dmetal-native ABI版本%u不匹配（预期%u）。"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.crashed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The isolated D3DMetal self-test crashed with signal %d. This framework is incompatible with this macOS version."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "隔离的D3DMetal自检因信号%d崩溃。此框架与当前macOS版本不兼容。"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.create-device-failed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3D11CreateDevice failed (HRESULT 0x%08x)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3D11CreateDevice失败(HRESULT 0x%08x)。"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.dlopen-failed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to load libd3dmetal-native.dylib: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法加载libd3dmetal-native.dylib：%@"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.init-failed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "dmn_init failed with status %d while loading D3DMetal.framework."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加载D3DMetal.framework时dmn_init失败（状态码%d）。"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.missing-abi" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "libd3dmetal-native.dylib does not export dmn_native_abi_version."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "libd3dmetal-native.dylib未导出dmn_native_abi_version。"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.missing-bridge" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Built-in libd3dmetal-native.dylib bridge library was not found in this app build."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此应用构建中未找到内置的libd3dmetal-native.dylib桥接库。"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.missing-d3d11" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "libd3dmetal-native.dylib does not export D3D11CreateDevice."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "libd3dmetal-native.dylib未导出D3D11CreateDevice。"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.missing-helper" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Self-test helper executable could not be located."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到自检辅助程序。"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.timeout" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal self-test timed out while initializing Metal/D3D11."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "初始化Metal/D3D11时D3DMetal自检超时。"
+          }
+        }
+      }
+    },
+    "d3dmetal.selftest.unexpected-exit" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal self-test failed (exit code %d)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal自检失败（退出码%d）。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.alert.copy-recommended" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy to Application Support"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制到Application Support"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.alert.import-failed-title" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could Not Import D3DMetal.framework"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法导入D3DMetal.framework"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.alert.incompatible-title" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Incompatible D3DMetal.framework"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不兼容的D3DMetal.framework"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.alert.install-mode-detail" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Validated %lu/5 native ARM64 binaries (macOS %@+).\n%@\n\nCopy into Virtual Aero Glass’s Application Support folder so it stays available even if the original location moves, or reference it in place."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已验证%lu/5个原生ARM64二进制（需要macOS %@+）。\n%@\n\n可复制到Virtual Aero Glass的Application Support文件夹以防原路径移动，或直接原地引用。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.alert.install-mode-title" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use D3DMetal %@ (ARM64)?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用D3DMetal %@ (ARM64)？"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.alert.use-in-place" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use in Place"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原地引用"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.auto-detect" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto-Detect"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动检测"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.busy.copying" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copying D3DMetal.framework into Application Support…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在将D3DMetal.framework复制到Application Support…"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.busy.importing-dmg" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mounting DMG read-only, validating ARM64 slices, and importing…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在只读挂载DMG、校验ARM64架构并导入…"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.busy.selftest" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Running isolated ARM64 D3DMetal self-test…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在运行隔离的ARM64 D3DMetal自检…"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.busy.validating" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Validating D3DMetal.framework…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在校验D3DMetal.framework…"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.checklist-heading" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Status"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "状态"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.choose-framework" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose Framework…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择框架…"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.detect.choose-below" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a compatible ARM64 D3DMetal 4.0 beta 4+ installation below:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在下方选择一个兼容的ARM64 D3DMetal 4.0 beta 4+安装："
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.detect.found-many-title" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Found %lu Compatible D3DMetal Installations"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找到%lu个兼容的D3DMetal安装"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.detect.found-one-title" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Found Compatible D3DMetal %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找到兼容的D3DMetal %@"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.detect.import-hint" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import from Apple DMG…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请下载Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本DMG，然后点击“从Apple DMG导入…”。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.detect.incompatible-header" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Incompatible local copies skipped:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已跳过不兼容的本地副本："
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.detect.none-detail" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No local D3DMetal.framework was found in standard paths. Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import from Apple DMG…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未在常见路径找到本地D3DMetal.framework。请下载Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本DMG，然后点击“从Apple DMG导入…”。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.detect.none-title" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Compatible ARM64 D3DMetal 4.0 beta 4+ Found"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未找到兼容的ARM64 D3DMetal 4.0 beta 4+"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.detect.use-selected" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configure Selected…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置所选项…"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.done" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Done"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完成"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.footer.default" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Built-in DXMT is ready with zero setup."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内置DXMT开箱即用。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.footer.invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unavailable. Windows VMs will use built-in DXMT."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不可用，Windows虚拟机将继续使用内置DXMT。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.footer.ready" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ready. Select Apple D3DMetal in a VM’s Display settings to use it."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已就绪，可在虚拟机“显示器”设置中选择Apple D3DMetal。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.footer.selftest-fail" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Self-test failed. See status checklist for details."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自检失败，请查看状态清单了解详情。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.footer.selftest-pass" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Self-test passed on %@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在%@上通过自检。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.header-subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional ARM64 backend for faster DirectX 11. Built-in DXMT remains the default."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选原生ARM64后端，用于加速DirectX 11；默认仍使用内置DXMT。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.header-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple D3DMetal"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple D3DMetal"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.import-dmg" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import DMG…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导入DMG…"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.license-banner" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires native ARM64 D3DMetal 4.0 beta 4 or later (4.0 beta 3 and older are x86_64-only). Supplied directly by you under Apple’s license and never bundled."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要原生ARM64版D3DMetal 4.0 beta 4及以上（4.0 beta 3及更旧版本仅支持x86_64）。由您按Apple许可自行提供，应用不内置也不分发。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.origin.external" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "External"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "外部引用"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.origin.managed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Managed"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "托管副本"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.panel.choose" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.panel.choose-framework-message" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose an existing Apple D3DMetal.framework (version 4.0 beta 4 or newer with native ARM64 binaries)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择现有的Apple D3DMetal.framework（4.0 beta 4或更高版本且包含原生ARM64二进制）。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.panel.import" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导入"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.panel.import-dmg-message" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Select Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer (.dmg). The disk image will be mounted read-only, validated, copied into Application Support, and detached immediately."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本(.dmg)。磁盘映像将以只读方式挂载、校验、复制到Application Support并立即卸载。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.remove" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.remove-confirm-external" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This clears the saved external D3DMetal.framework path from Virtual Aero Glass. The external framework on disk will not be deleted."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此操作仅清除Virtual Aero Glass中保存的外部D3DMetal.framework路径，不会删除磁盘上的外部框架。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.remove-confirm-managed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This deletes Virtual Aero Glass’s user-imported copy of D3DMetal.framework from Application Support and resets the saved path. External installations such as CrossOver are never modified."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此操作将删除Application Support中由用户导入的D3DMetal.framework副本并清除已保存路径，不会影响CrossOver等外部安装。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.remove-confirm-title" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove D3DMetal Configuration?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除D3DMetal配置？"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.row.arm64" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Architecture:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "架构："
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.row.minos" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "macOS:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "macOS："
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.row.path" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Framework:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "框架："
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.row.selftest" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Self-Test:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自检："
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.row.version" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版本："
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.run-selftest" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Run Self-Test"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "运行自检"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.arm64-ok" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Native ARM64 (%lu/%lu)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "原生ARM64（%lu/%lu）"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.arm64-partial" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Partial ARM64 (%lu/%lu)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分ARM64（%lu/%lu）"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.arm64-pending" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires native ARM64 (5/5)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要原生ARM64（5/5）"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.arm64-x86only" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x86_64 only (0/%lu ARM64)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅x86_64（0/%lu ARM64）"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.host-os" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Running macOS %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前macOS %@"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.minos-bad" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires macOS %@+ (current %@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要macOS %@+（当前 %@）"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.minos-ok" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "macOS %@+ · Compatible"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要macOS %@+ · 兼容"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.not-configured" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not configured"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未配置"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.requires-4b4" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires 4.0 beta 4+"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要4.0 beta 4+"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.selftest-blocked" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires compatible 4.0b4+ framework"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要兼容的4.0b4+ 框架"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.selftest-fail" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Self-test failed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自检失败。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.selftest-pass" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Passed · %@ (D3D %@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通过 · %@ (D3D %@)"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.selftest-ready" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not run yet"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚未运行"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.selftest-unconfigured" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not configured"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未配置"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.version-bad" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · Requires ≥ 4.0b4"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · 需要 ≥ 4.0b4"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.status.version-ok" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · Compatible"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · 兼容"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.window-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple D3DMetal Setup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple D3DMetal设置"
+          }
+        }
+      }
+    },
+    "d3dmetal.source.configured" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configured Framework"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已配置框架"
+          }
+        }
+      }
+    },
+    "d3dmetal.source.crossover-3" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver (GPTk 3)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver (GPTk 3)"
+          }
+        }
+      }
+    },
+    "d3dmetal.source.crossover-4" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver (GPTk 4)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver (GPTk 4)"
+          }
+        }
+      }
+    },
+    "d3dmetal.source.crossover-preview-3" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver Preview (GPTk 3)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver Preview (GPTk 3)"
+          }
+        }
+      }
+    },
+    "d3dmetal.source.crossover-preview-4" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver Preview (GPTk 4)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CrossOver Preview (GPTk 4)"
+          }
+        }
+      }
+    },
+    "d3dmetal.source.library-frameworks" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "/Library/Frameworks"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "/Library/Frameworks"
+          }
+        }
+      }
+    },
+    "d3dmetal.source.managed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass Runtime"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass运行时"
+          }
+        }
+      }
+    },
+    "d3dmetal.source.utm" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UTM"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UTM"
+          }
+        }
+      }
+    },
+    "d3dmetal.source.whisky" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Whisky"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Whisky"
+          }
+        }
+      }
+    },
+    "menu.d3dmetal-setup" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal Setup…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal设置…"
+          }
+        }
+      }
+    },
+    "settings.directx-backend.d3dmetal" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple D3DMetal"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple D3DMetal"
+          }
+        }
+      }
+    },
+    "settings.directx-backend.dxmt" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DXMT (Built-in)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DXMT（内置）"
+          }
+        }
+      }
+    },
+    "settings.directx-backend.hint-dxmt" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Built-in and ready. Best for Aero Glass and DX8–DX11."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内置且开箱即用，最适合Aero Glass与DX8–DX11。"
+          }
+        }
+      }
+    },
+    "settings.directx-backend.hint-missing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not configured. Requires Apple D3DMetal 4.0b4+ (ARM64)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚未配置，需要原生ARM64版D3DMetal 4.0b4+。"
+          }
+        }
+      }
+    },
+    "settings.directx-backend.hint-ready" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@ ready. Faster DX11; user-supplied."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@ 已就绪，可显著提升DX11性能。"
+          }
+        }
+      }
+    },
+    "settings.directx-backend.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DirectX Backend"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DirectX后端"
+          }
+        }
+      }
+    },
+    "settings.directx-backend.setup-button" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configure…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置…"
+          }
+        }
+      }
+    },
+    "settings.directx-backend.setup-tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Apple D3DMetal Setup…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开Apple D3DMetal设置…"
+          }
+        }
+      }
+    },
+    "settings.directx-backend.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DirectX Backend:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DirectX后端："
+          }
+        }
+      }
+    },
+    "settings.directx-backend.tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose the host DirectX backend. DXMT is built in; Apple D3DMetal is optional and user-supplied."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择宿主机DirectX后端。DXMT已内置；Apple D3DMetal为可选项，需自行提供。"
           }
         }
       }

@@ -1,0 +1,697 @@
+diff --git a/include/native/windows/windows_base.h b/include/native/windows/windows_base.h
+index 5e11eef..d9916cb 100644
+--- a/include/native/windows/windows_base.h
++++ b/include/native/windows/windows_base.h
+@@ -219,8 +219,13 @@ typedef struct RGNDATA {
+  * arguments in %rcx/%rdx and every method saves xmm6-15 (MS callee-saved).
+  * All COM methods and D3D entry points must therefore be ms_abi. The GFXT
+  * host interface is plain SysV and unaffected. */
++#if defined(__x86_64__)
+ #define STDMETHODCALLTYPE __attribute__((ms_abi))
+ #define __stdcall __attribute__((ms_abi))
++#else
++#define STDMETHODCALLTYPE
++#define __stdcall
++#endif
+ 
+ #define CONST const
+ #define CONST_VTBL const
+@@ -307,7 +312,11 @@ typedef struct RGNDATA {
+ 
+ #define D3D11_ERROR_DEFERRED_CONTEXT_MAP_WITHOUT_INITIAL_DISCARD ((HRESULT)0x887C0004)
+ 
++#if defined(__x86_64__)
+ #define WINAPI __attribute__((ms_abi))
++#else
++#define WINAPI
++#endif
+ #define WINUSERAPI
+ 
+ #define RGB(r,g,b)          ((COLORREF)(((BYTE)(r)|((WORD)((BYTE)(g))<<8))|(((DWORD)(BYTE)(b))<<16)))
+diff --git a/meson.build b/meson.build
+index b89747b..0b059d8 100644
+--- a/meson.build
++++ b/meson.build
+@@ -11,9 +11,8 @@ project('d3dmetal-native', ['c', 'cpp', 'objcpp'],
+ if host_machine.system() != 'darwin'
+   error('d3dmetal-native targets macOS only')
+ endif
+-if host_machine.cpu_family() != 'x86_64'
+-  error('D3DMetal.framework is x86_64-only; configure with ' +
+-        '--cross-file build-macos-x86_64.txt')
++if host_machine.cpu_family() not in ['x86_64', 'aarch64']
++  error('d3dmetal-native targets x86_64 or aarch64 macOS only')
+ endif
+ 
+ add_project_arguments('-std=gnu++17', '-fno-objc-arc', language: 'objcpp')
+diff --git a/src/dmn_com_hooks.cpp b/src/dmn_com_hooks.cpp
+index 0729bcd..2f53c20 100644
+--- a/src/dmn_com_hooks.cpp
++++ b/src/dmn_com_hooks.cpp
+@@ -252,7 +252,16 @@ HRESULT vend_pod_owned(Pod pod, HANDLE* out) {
+  * is validated by the evict-contract meson test against the vendored
+  * framework, not re-probed at runtime. */
+ 
+-enum EvictKind { EV_TEX, EV_BUF, EV_FENCE, EV_UNSHARED, EV_SPARSE };
++enum EvictKind { EV_TEX, EV_BUF, EV_FENCE, EV_UNSHARED, EV_SPARSE, EV_CTX_IB };
++
++/* Per-context index-buffer presence tracking (defense-in-depth for D3DMetal
++ * 4.0b4 SIGSEGV in EncodeDrawIndexedInstanced when DrawIndexed* runs without a
++ * valid bound index buffer). Keyed by ID3D11DeviceContext* identity; cleared on
++ * context creation, IASetIndexBuffer(NULL/invalid), ClearState,
++ * FinishCommandList(FALSE), ExecuteCommandList(FALSE), and context destruction. */
++std::mutex g_ctx_ib_mtx;
++std::unordered_set<void*> g_ctx_has_ib;
++std::unordered_set<void*> g_ctx_ib_watched;
+ 
+ /* {7D3A1F7B-9C44-4A6E-8F21-5D0E6B3CA942} — private-data slot for the sentinel. */
+ const GUID kDmnEvictGuid = {0x7d3a1f7b, 0x9c44, 0x4a6e,
+@@ -265,6 +274,7 @@ const char* evict_kind_name(int kind) {
+     case EV_FENCE: return "fence";
+     case EV_UNSHARED: return "unshareable";
+     case EV_SPARSE: return "sparse-reserved";
++    case EV_CTX_IB: return "context-ib";
+     default:       return "?";
+     }
+ }
+@@ -296,6 +306,13 @@ void evict_identity(void* id, int kind) {
+     case EV_SPARSE:
+         dmn_sparse_unregister(id);
+         break;
++    case EV_CTX_IB:
++        {
++            std::lock_guard<std::mutex> lk(g_ctx_ib_mtx);
++            g_ctx_has_ib.erase(id);
++            g_ctx_ib_watched.erase(id);
++        }
++        return;
+     }
+     close_owned_fd(id);
+     free_pod(id);
+@@ -648,6 +665,18 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CheckFeatureSupport(ID3D11Device*, D3D11_FE
+     UINT);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateBlendState1(ID3D11Device1*,
+     const D3D11_BLEND_DESC1*, ID3D11BlendState1**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView(ID3D11Device*,
++    ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC*,
++    ID3D11ShaderResourceView**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(ID3D11Device*,
++    ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC*,
++    ID3D11UnorderedAccessView**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView(ID3D11Device*,
++    ID3D11Resource*, const D3D11_RENDER_TARGET_VIEW_DESC*,
++    ID3D11RenderTargetView**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDepthStencilView(ID3D11Device*,
++    ID3D11Resource*, const D3D11_DEPTH_STENCIL_VIEW_DESC*,
++    ID3D11DepthStencilView**);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView1(ID3D11Device3*,
+     ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC1*,
+     ID3D11ShaderResourceView1**);
+@@ -657,6 +686,14 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView1(ID3D11Device3*,
+ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(ID3D11Device3*,
+     ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC1*,
+     ID3D11UnorderedAccessView1**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext(ID3D11Device*,
++    UINT, ID3D11DeviceContext**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext1(ID3D11Device1*,
++    UINT, ID3D11DeviceContext1**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext2(ID3D11Device2*,
++    UINT, ID3D11DeviceContext2**);
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext3(ID3D11Device3*,
++    UINT, ID3D11DeviceContext3**);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResource(ID3D11Device*, HANDLE, REFIID, void**);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResource1(ID3D11Device1*, HANDLE, REFIID, void**);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResourceByName(ID3D11Device1*, LPCWSTR, DWORD,
+@@ -666,6 +703,38 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateFence(ID3D11Device5*, UINT64, D3D11_F
+ HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedFence(ID3D11Device5*, HANDLE, REFIID, void**);
+ HRESULT STDMETHODCALLTYPE hook_ctx_Signal(ID3D11DeviceContext4*, ID3D11Fence*, UINT64);
+ HRESULT STDMETHODCALLTYPE hook_ctx_Wait(ID3D11DeviceContext4*, ID3D11Fence*, UINT64);
++void STDMETHODCALLTYPE hook_ctx_IASetIndexBuffer(ID3D11DeviceContext*,
++    ID3D11Buffer*, DXGI_FORMAT, UINT);
++void STDMETHODCALLTYPE hook_ctx_ClearState(ID3D11DeviceContext*);
++HRESULT STDMETHODCALLTYPE hook_ctx_FinishCommandList(ID3D11DeviceContext*,
++    WINBOOL, ID3D11CommandList**);
++void STDMETHODCALLTYPE hook_ctx_ExecuteCommandList(ID3D11DeviceContext*,
++    ID3D11CommandList*, WINBOOL);
++void STDMETHODCALLTYPE hook_ctx_DrawIndexed(ID3D11DeviceContext*, UINT, UINT, INT);
++void STDMETHODCALLTYPE hook_ctx_DrawIndexedInstanced(ID3D11DeviceContext*,
++    UINT, UINT, UINT, INT, UINT);
++void STDMETHODCALLTYPE hook_ctx_DrawIndexedInstancedIndirect(ID3D11DeviceContext*,
++    ID3D11Buffer*, UINT);
++void STDMETHODCALLTYPE hook_ctx_DrawInstancedIndirect(ID3D11DeviceContext*,
++    ID3D11Buffer*, UINT);
++void STDMETHODCALLTYPE hook_ctx_DispatchIndirect(ID3D11DeviceContext*,
++    ID3D11Buffer*, UINT);
++void STDMETHODCALLTYPE hook_ctx_ClearRenderTargetView(ID3D11DeviceContext*,
++    ID3D11RenderTargetView*, const FLOAT[4]);
++void STDMETHODCALLTYPE hook_ctx_ClearDepthStencilView(ID3D11DeviceContext*,
++    ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
++void STDMETHODCALLTYPE hook_ctx_ClearUnorderedAccessViewUint(ID3D11DeviceContext*,
++    ID3D11UnorderedAccessView*, const UINT[4]);
++void STDMETHODCALLTYPE hook_ctx_ClearUnorderedAccessViewFloat(ID3D11DeviceContext*,
++    ID3D11UnorderedAccessView*, const FLOAT[4]);
++void STDMETHODCALLTYPE hook_ctx_UpdateSubresource(ID3D11DeviceContext*,
++    ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
++void STDMETHODCALLTYPE hook_ctx_UpdateSubresource1(ID3D11DeviceContext1*,
++    ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT, UINT);
++void STDMETHODCALLTYPE hook_ctx_ResolveSubresource(ID3D11DeviceContext*,
++    ID3D11Resource*, UINT, ID3D11Resource*, UINT, DXGI_FORMAT);
++void STDMETHODCALLTYPE hook_ctx_CopyStructureCount(ID3D11DeviceContext*,
++    ID3D11Buffer*, UINT, ID3D11UnorderedAccessView*);
+ 
+ /* DXGI resource exports + keyed-mutex QI (patched per shared resource). */
+ HRESULT STDMETHODCALLTYPE hook_GetSharedHandle(IDXGIResource*, HANDLE*);
+@@ -803,9 +872,17 @@ DMN_HOOK_STATE(d3d11_CheckFeatureSupport);
+ DMN_HOOK_STATE(d3d11_CheckMultisampleQualityLevels);
+ DMN_HOOK_STATE(d3d11_CheckMultisampleQualityLevels1);
+ DMN_HOOK_STATE(d3d11_CreateBlendState1);
++DMN_HOOK_STATE(d3d11_CreateShaderResourceView);
++DMN_HOOK_STATE(d3d11_CreateUnorderedAccessView);
++DMN_HOOK_STATE(d3d11_CreateRenderTargetView);
++DMN_HOOK_STATE(d3d11_CreateDepthStencilView);
+ DMN_HOOK_STATE(d3d11_CreateShaderResourceView1);
+ DMN_HOOK_STATE(d3d11_CreateRenderTargetView1);
+ DMN_HOOK_STATE(d3d11_CreateUnorderedAccessView1);
++DMN_HOOK_STATE(d3d11_CreateDeferredContext);
++DMN_HOOK_STATE(d3d11_CreateDeferredContext1);
++DMN_HOOK_STATE(d3d11_CreateDeferredContext2);
++DMN_HOOK_STATE(d3d11_CreateDeferredContext3);
+ DMN_HOOK_STATE(d3d11_OpenSharedResource);
+ DMN_HOOK_STATE(d3d11_OpenSharedResource1);
+ DMN_HOOK_STATE(d3d11_OpenSharedResourceByName);
+@@ -813,6 +890,23 @@ DMN_HOOK_STATE(d3d11_CreateFence);
+ DMN_HOOK_STATE(d3d11_OpenSharedFence);
+ DMN_HOOK_STATE(ctx_Signal);
+ DMN_HOOK_STATE(ctx_Wait);
++DMN_HOOK_STATE(ctx_IASetIndexBuffer);
++DMN_HOOK_STATE(ctx_ClearState);
++DMN_HOOK_STATE(ctx_FinishCommandList);
++DMN_HOOK_STATE(ctx_ExecuteCommandList);
++DMN_HOOK_STATE(ctx_DrawIndexed);
++DMN_HOOK_STATE(ctx_DrawIndexedInstanced);
++DMN_HOOK_STATE(ctx_DrawIndexedInstancedIndirect);
++DMN_HOOK_STATE(ctx_DrawInstancedIndirect);
++DMN_HOOK_STATE(ctx_DispatchIndirect);
++DMN_HOOK_STATE(ctx_ClearRenderTargetView);
++DMN_HOOK_STATE(ctx_ClearDepthStencilView);
++DMN_HOOK_STATE(ctx_ClearUnorderedAccessViewUint);
++DMN_HOOK_STATE(ctx_ClearUnorderedAccessViewFloat);
++DMN_HOOK_STATE(ctx_UpdateSubresource);
++DMN_HOOK_STATE(ctx_UpdateSubresource1);
++DMN_HOOK_STATE(ctx_ResolveSubresource);
++DMN_HOOK_STATE(ctx_CopyStructureCount);
+ DMN_HOOK_STATE(GetSharedHandle);
+ DMN_HOOK_STATE(res_CreateSharedHandle);
+ DMN_HOOK_STATE(res_QueryInterface);
+@@ -1023,6 +1117,7 @@ void record_texture_pod(IUnknown* tex, const dxn_shared_texture& pod,
+                         bool init_kmtx) {
+     void* id = dmn_com_identity(tex);
+     dxn_shared_texture rec = pod;
++    rec.meta.misc_flags &= ~DXN_MISC_LINEAR_EXPORT;
+     rec.fd = register_owned_fd(id, pod.fd);
+     {
+         std::lock_guard<std::mutex> lk(g_reg_mtx);
+@@ -1240,7 +1335,7 @@ HRESULT import_texture_d3d11(ID3D11Device* dev, const dxn_shared_texture* pod,
+                        ? pod->meta.bind_flags
+                        : (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+     td.CPUAccessFlags = pod->meta.cpu_access_flags;
+-    td.MiscFlags = pod->meta.misc_flags;
++    td.MiscFlags = pod->meta.misc_flags & ~DXN_MISC_LINEAR_EXPORT;
+ 
+     /* Initial data, pointing at the sentinel. Creating the texture with none
+      * leaves D3DMetal treating it as undefined, and the first render pass that
+@@ -1505,6 +1600,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture2D(
+         return E_FAIL;
+     if (desc && !d3d11_format_ok(desc->Format))
+         return E_INVALIDARG;
++    /* Strip the vendor linear-export bit before forwarding to D3DMetal and
++     * before recording the public texture description (dxn_shared.h); all
++     * d3dmetal-native shared textures are already exported linear. */
++    D3D11_TEXTURE2D_DESC clean_desc;
++    if (desc && (desc->MiscFlags & DXN_MISC_LINEAR_EXPORT)) {
++        clean_desc = *desc;
++        clean_desc.MiscFlags &= ~DXN_MISC_LINEAR_EXPORT;
++        desc = &clean_desc;
++    }
+     /* is_armed: a consumer reconstruct is mid-flight; pass straight to the
+      * swizzle instead of re-detecting a producer create. */
+     if (!desc || dmn_share_is_armed() || !is_shared_misc(desc->MiscFlags))
+@@ -1541,6 +1645,12 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture2D1(
+         return E_FAIL;
+     if (desc && !d3d11_format_ok(desc->Format))
+         return E_INVALIDARG;
++    D3D11_TEXTURE2D_DESC1 clean_desc;
++    if (desc && (desc->MiscFlags & DXN_MISC_LINEAR_EXPORT)) {
++        clean_desc = *desc;
++        clean_desc.MiscFlags &= ~DXN_MISC_LINEAR_EXPORT;
++        desc = &clean_desc;
++    }
+     if (!desc || dmn_share_is_armed() || !is_shared_misc(desc->MiscFlags))
+         return orig(This, desc, init, out);
+     if (!share_shape_ok(desc->MipLevels, desc->ArraySize, desc->SampleDesc.Count,
+@@ -1663,6 +1773,64 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateBlendState1(
+     return S_OK;
+ }
+ 
++/* == View creation crash guards ============================================
++ * D3DMetal 4.0b4 casts ID3D11Resource* to D3D11Texture* without null-checking
++ * in CreateRenderTargetView/CreateDepthStencilView (SIGSEGV at this+0x40 on an
++ * ID3D11Buffer or NULL resource) and dereferences NULL resources in SRV/UAV
++ * creates. Validate resource presence and dimension before forwarding. */
++
++static D3D11_RESOURCE_DIMENSION resource_dim(ID3D11Resource* res) {
++    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
++    if (res)
++        res->GetType(&dim);
++    return dim;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView(
++        ID3D11Device* This, ID3D11Resource* res,
++        const D3D11_SHADER_RESOURCE_VIEW_DESC* desc,
++        ID3D11ShaderResourceView** out) {
++    if (!res)
++        return E_INVALIDARG;
++    auto orig = DMN_ORIG(d3d11_CreateShaderResourceView, This);
++    return orig ? orig(This, res, desc, out) : E_FAIL;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(
++        ID3D11Device* This, ID3D11Resource* res,
++        const D3D11_UNORDERED_ACCESS_VIEW_DESC* desc,
++        ID3D11UnorderedAccessView** out) {
++    if (!res)
++        return E_INVALIDARG;
++    auto orig = DMN_ORIG(d3d11_CreateUnorderedAccessView, This);
++    return orig ? orig(This, res, desc, out) : E_FAIL;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView(
++        ID3D11Device* This, ID3D11Resource* res,
++        const D3D11_RENDER_TARGET_VIEW_DESC* desc,
++        ID3D11RenderTargetView** out) {
++    if (!res || resource_dim(res) == D3D11_RESOURCE_DIMENSION_BUFFER ||
++        (desc && desc->ViewDimension == D3D11_RTV_DIMENSION_BUFFER))
++        return E_INVALIDARG;
++    auto orig = DMN_ORIG(d3d11_CreateRenderTargetView, This);
++    return orig ? orig(This, res, desc, out) : E_FAIL;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDepthStencilView(
++        ID3D11Device* This, ID3D11Resource* res,
++        const D3D11_DEPTH_STENCIL_VIEW_DESC* desc,
++        ID3D11DepthStencilView** out) {
++    if (!res)
++        return E_INVALIDARG;
++    const D3D11_RESOURCE_DIMENSION dim = resource_dim(res);
++    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER ||
++        dim == D3D11_RESOURCE_DIMENSION_TEXTURE3D)
++        return E_INVALIDARG;
++    auto orig = DMN_ORIG(d3d11_CreateDepthStencilView, This);
++    return orig ? orig(This, res, desc, out) : E_FAIL;
++}
++
+ /* == Create*View1 repair ===================================================
+  * D3DMetal answers E_NOTIMPL for the ID3D11Device3 view creates
+  * (CreateShaderResourceView1 / CreateRenderTargetView1 /
+@@ -1682,6 +1850,8 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView1(
+         ID3D11Device3* This, ID3D11Resource* res,
+         const D3D11_SHADER_RESOURCE_VIEW_DESC1* desc1,
+         ID3D11ShaderResourceView1** out) {
++    if (!res)
++        return E_INVALIDARG;
+     auto orig = DMN_ORIG(d3d11_CreateShaderResourceView1, This);
+     if (!orig)
+         return E_FAIL;
+@@ -1718,6 +1888,9 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView1(
+         ID3D11Device3* This, ID3D11Resource* res,
+         const D3D11_RENDER_TARGET_VIEW_DESC1* desc1,
+         ID3D11RenderTargetView1** out) {
++    if (!res || resource_dim(res) == D3D11_RESOURCE_DIMENSION_BUFFER ||
++        (desc1 && desc1->ViewDimension == D3D11_RTV_DIMENSION_BUFFER))
++        return E_INVALIDARG;
+     auto orig = DMN_ORIG(d3d11_CreateRenderTargetView1, This);
+     if (!orig)
+         return E_FAIL;
+@@ -1754,6 +1927,8 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
+         ID3D11Device3* This, ID3D11Resource* res,
+         const D3D11_UNORDERED_ACCESS_VIEW_DESC1* desc1,
+         ID3D11UnorderedAccessView1** out) {
++    if (!res)
++        return E_INVALIDARG;
+     auto orig = DMN_ORIG(d3d11_CreateUnorderedAccessView1, This);
+     if (!orig)
+         return E_FAIL;
+@@ -1786,6 +1961,254 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
+     return hr;
+ }
+ 
++/* == D3D11 context safety & NULL-IB guards ================================= */
++static void ctx_ib_set(ID3D11DeviceContext* ctx, bool bound) {
++    bool need_watch = false;
++    {
++        std::lock_guard<std::mutex> lk(g_ctx_ib_mtx);
++        if (bound) {
++            g_ctx_has_ib.insert((void*)ctx);
++            need_watch = g_ctx_ib_watched.insert((void*)ctx).second;
++        } else {
++            g_ctx_has_ib.erase((void*)ctx);
++        }
++    }
++    if (need_watch)
++        attach_evict_sentinel(ctx, (void*)ctx, EV_CTX_IB);
++}
++
++static bool ctx_ib_bound(ID3D11DeviceContext* ctx) {
++    std::lock_guard<std::mutex> lk(g_ctx_ib_mtx);
++    return g_ctx_has_ib.count((void*)ctx) != 0;
++}
++
++static void patch_d3d11_context(ID3D11DeviceContext* ctx) {
++    if (!ctx)
++        return;
++    {
++        std::lock_guard<std::mutex> lk(g_ctx_ib_mtx);
++        g_ctx_has_ib.erase((void*)ctx);
++    }
++    DMN_PATCH(ctx, ID3D11DeviceContext, IASetIndexBuffer, ctx_IASetIndexBuffer);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearState, ctx_ClearState);
++    DMN_PATCH(ctx, ID3D11DeviceContext, FinishCommandList, ctx_FinishCommandList);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ExecuteCommandList, ctx_ExecuteCommandList);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DrawIndexed, ctx_DrawIndexed);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DrawIndexedInstanced, ctx_DrawIndexedInstanced);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DrawIndexedInstancedIndirect, ctx_DrawIndexedInstancedIndirect);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DrawInstancedIndirect, ctx_DrawInstancedIndirect);
++    DMN_PATCH(ctx, ID3D11DeviceContext, DispatchIndirect, ctx_DispatchIndirect);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearRenderTargetView, ctx_ClearRenderTargetView);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearDepthStencilView, ctx_ClearDepthStencilView);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearUnorderedAccessViewUint, ctx_ClearUnorderedAccessViewUint);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ClearUnorderedAccessViewFloat, ctx_ClearUnorderedAccessViewFloat);
++    DMN_PATCH(ctx, ID3D11DeviceContext, UpdateSubresource, ctx_UpdateSubresource);
++    DMN_PATCH(ctx, ID3D11DeviceContext, ResolveSubresource, ctx_ResolveSubresource);
++    DMN_PATCH(ctx, ID3D11DeviceContext, CopyStructureCount, ctx_CopyStructureCount);
++
++    ID3D11DeviceContext1* c1 = nullptr;
++    if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1),
++                                      reinterpret_cast<void**>(&c1))) && c1) {
++        DMN_PATCH(c1, ID3D11DeviceContext1, UpdateSubresource1, ctx_UpdateSubresource1);
++        c1->Release();
++    }
++}
++
++void STDMETHODCALLTYPE hook_ctx_IASetIndexBuffer(
++        ID3D11DeviceContext* This, ID3D11Buffer* buf, DXGI_FORMAT fmt, UINT offset) {
++    const bool valid_ib = (buf != nullptr &&
++                           (fmt == DXGI_FORMAT_R16_UINT || fmt == DXGI_FORMAT_R32_UINT));
++    ctx_ib_set(This, valid_ib);
++    if (auto orig = DMN_ORIG(ctx_IASetIndexBuffer, This))
++        orig(This, buf, fmt, offset);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearState(ID3D11DeviceContext* This) {
++    ctx_ib_set(This, false);
++    if (auto orig = DMN_ORIG(ctx_ClearState, This))
++        orig(This);
++}
++
++HRESULT STDMETHODCALLTYPE hook_ctx_FinishCommandList(
++        ID3D11DeviceContext* This, WINBOOL restore, ID3D11CommandList** out) {
++    auto orig = DMN_ORIG(ctx_FinishCommandList, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, restore, out);
++    if (SUCCEEDED(hr) && !restore)
++        ctx_ib_set(This, false);
++    return hr;
++}
++
++void STDMETHODCALLTYPE hook_ctx_ExecuteCommandList(
++        ID3D11DeviceContext* This, ID3D11CommandList* cl, WINBOOL restore) {
++    if (!cl) {
++        if (!restore)
++            ctx_ib_set(This, false);
++        return;
++    }
++    if (auto orig = DMN_ORIG(ctx_ExecuteCommandList, This))
++        orig(This, cl, restore);
++    if (!restore)
++        ctx_ib_set(This, false);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DrawIndexed(
++        ID3D11DeviceContext* This, UINT index_count, UINT start_index, INT base_vertex) {
++    if (!ctx_ib_bound(This) || index_count == 0)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DrawIndexed, This))
++        orig(This, index_count, start_index, base_vertex);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DrawIndexedInstanced(
++        ID3D11DeviceContext* This, UINT index_count, UINT instance_count,
++        UINT start_index, INT base_vertex, UINT start_instance) {
++    if (!ctx_ib_bound(This) || index_count == 0 || instance_count == 0)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DrawIndexedInstanced, This))
++        orig(This, index_count, instance_count, start_index, base_vertex, start_instance);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DrawIndexedInstancedIndirect(
++        ID3D11DeviceContext* This, ID3D11Buffer* args_buf, UINT offset) {
++    if (!ctx_ib_bound(This) || !args_buf)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DrawIndexedInstancedIndirect, This))
++        orig(This, args_buf, offset);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DrawInstancedIndirect(
++        ID3D11DeviceContext* This, ID3D11Buffer* args_buf, UINT offset) {
++    if (!args_buf)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DrawInstancedIndirect, This))
++        orig(This, args_buf, offset);
++}
++
++void STDMETHODCALLTYPE hook_ctx_DispatchIndirect(
++        ID3D11DeviceContext* This, ID3D11Buffer* args_buf, UINT offset) {
++    if (!args_buf)
++        return;
++    if (auto orig = DMN_ORIG(ctx_DispatchIndirect, This))
++        orig(This, args_buf, offset);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearRenderTargetView(
++        ID3D11DeviceContext* This, ID3D11RenderTargetView* rtv, const FLOAT color[4]) {
++    if (!rtv || !color)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ClearRenderTargetView, This))
++        orig(This, rtv, color);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearDepthStencilView(
++        ID3D11DeviceContext* This, ID3D11DepthStencilView* dsv,
++        UINT flags, FLOAT depth, UINT8 stencil) {
++    if (!dsv)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ClearDepthStencilView, This))
++        orig(This, dsv, flags, depth, stencil);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearUnorderedAccessViewUint(
++        ID3D11DeviceContext* This, ID3D11UnorderedAccessView* uav, const UINT values[4]) {
++    if (!uav || !values)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ClearUnorderedAccessViewUint, This))
++        orig(This, uav, values);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ClearUnorderedAccessViewFloat(
++        ID3D11DeviceContext* This, ID3D11UnorderedAccessView* uav, const FLOAT values[4]) {
++    if (!uav || !values)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ClearUnorderedAccessViewFloat, This))
++        orig(This, uav, values);
++}
++
++void STDMETHODCALLTYPE hook_ctx_UpdateSubresource(
++        ID3D11DeviceContext* This, ID3D11Resource* dst, UINT dst_sub,
++        const D3D11_BOX* dst_box, const void* src_data,
++        UINT src_row_pitch, UINT src_depth_pitch) {
++    if (!dst || !src_data)
++        return;
++    if (auto orig = DMN_ORIG(ctx_UpdateSubresource, This))
++        orig(This, dst, dst_sub, dst_box, src_data, src_row_pitch, src_depth_pitch);
++}
++
++void STDMETHODCALLTYPE hook_ctx_UpdateSubresource1(
++        ID3D11DeviceContext1* This, ID3D11Resource* dst, UINT dst_sub,
++        const D3D11_BOX* dst_box, const void* src_data,
++        UINT src_row_pitch, UINT src_depth_pitch, UINT copy_flags) {
++    if (!dst || !src_data)
++        return;
++    if (auto orig = DMN_ORIG(ctx_UpdateSubresource1, This))
++        orig(This, dst, dst_sub, dst_box, src_data, src_row_pitch, src_depth_pitch, copy_flags);
++}
++
++void STDMETHODCALLTYPE hook_ctx_ResolveSubresource(
++        ID3D11DeviceContext* This, ID3D11Resource* dst, UINT dst_sub,
++        ID3D11Resource* src, UINT src_sub, DXGI_FORMAT fmt) {
++    if (!dst || !src)
++        return;
++    if (auto orig = DMN_ORIG(ctx_ResolveSubresource, This))
++        orig(This, dst, dst_sub, src, src_sub, fmt);
++}
++
++void STDMETHODCALLTYPE hook_ctx_CopyStructureCount(
++        ID3D11DeviceContext* This, ID3D11Buffer* dst, UINT dst_offset,
++        ID3D11UnorderedAccessView* src_uav) {
++    if (!dst || !src_uav)
++        return;
++    if (auto orig = DMN_ORIG(ctx_CopyStructureCount, This))
++        orig(This, dst, dst_offset, src_uav);
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext(
++        ID3D11Device* This, UINT flags, ID3D11DeviceContext** out) {
++    auto orig = DMN_ORIG(d3d11_CreateDeferredContext, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, flags, out);
++    if (SUCCEEDED(hr) && out && *out)
++        patch_d3d11_context(*out);
++    return hr;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext1(
++        ID3D11Device1* This, UINT flags, ID3D11DeviceContext1** out) {
++    auto orig = DMN_ORIG(d3d11_CreateDeferredContext1, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, flags, out);
++    if (SUCCEEDED(hr) && out && *out)
++        patch_d3d11_context(*out);
++    return hr;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext2(
++        ID3D11Device2* This, UINT flags, ID3D11DeviceContext2** out) {
++    auto orig = DMN_ORIG(d3d11_CreateDeferredContext2, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, flags, out);
++    if (SUCCEEDED(hr) && out && *out)
++        patch_d3d11_context(*out);
++    return hr;
++}
++
++HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext3(
++        ID3D11Device3* This, UINT flags, ID3D11DeviceContext3** out) {
++    auto orig = DMN_ORIG(d3d11_CreateDeferredContext3, This);
++    if (!orig)
++        return E_FAIL;
++    HRESULT hr = orig(This, flags, out);
++    if (SUCCEEDED(hr) && out && *out)
++        patch_d3d11_context(*out);
++    return hr;
++}
++
+ /* D3D11 shares only 2D textures (D3D11_RESOURCE_MISC_SHARED: "The only
+  * resources that can be shared are 2D non-mipmapped textures"). */
+ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture1D(
+@@ -3704,6 +4127,11 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+         DMN_PATCH(d0, ID3D11Device, CreateTexture1D, d3d11_CreateTexture1D);
+         DMN_PATCH(d0, ID3D11Device, CreateTexture3D, d3d11_CreateTexture3D);
+         DMN_PATCH(d0, ID3D11Device, CreateBuffer, d3d11_CreateBuffer);
++        DMN_PATCH(d0, ID3D11Device, CreateShaderResourceView, d3d11_CreateShaderResourceView);
++        DMN_PATCH(d0, ID3D11Device, CreateUnorderedAccessView, d3d11_CreateUnorderedAccessView);
++        DMN_PATCH(d0, ID3D11Device, CreateRenderTargetView, d3d11_CreateRenderTargetView);
++        DMN_PATCH(d0, ID3D11Device, CreateDepthStencilView, d3d11_CreateDepthStencilView);
++        DMN_PATCH(d0, ID3D11Device, CreateDeferredContext, d3d11_CreateDeferredContext);
+         DMN_PATCH(d0, ID3D11Device, OpenSharedResource, d3d11_OpenSharedResource);
+         /* Format capability reporting (dmn_formats.mm) — replaces D3DMetal's
+          * all-bits-or-nothing answer. */
+@@ -3711,11 +4139,12 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+         DMN_PATCH(d0, ID3D11Device, CheckFeatureSupport, d3d11_CheckFeatureSupport);
+         DMN_PATCH(d0, ID3D11Device, CheckMultisampleQualityLevels,
+                   d3d11_CheckMultisampleQualityLevels);
+-        /* The context Wait hook must exist before a consumer waits on an
+-         * imported fence, so patch at device creation (per-class vtable). */
++        /* The context Wait hook and NULL-IB / NULL-arg safety guards must exist
++         * before draws or fence waits run, so patch at device creation. */
+         ID3D11DeviceContext* ctx = nullptr;
+         d0->GetImmediateContext(&ctx);
+         if (ctx) {
++            patch_d3d11_context(ctx);
+             ID3D11DeviceContext4* c4 = nullptr;
+             if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext4),
+                                               reinterpret_cast<void**>(&c4))) && c4) {
+@@ -3730,6 +4159,7 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+     ID3D11Device1* d1 = nullptr;
+     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device1),
+                                       reinterpret_cast<void**>(&d1))) && d1) {
++        DMN_PATCH(d1, ID3D11Device1, CreateDeferredContext1, d3d11_CreateDeferredContext1);
+         DMN_PATCH(d1, ID3D11Device1, OpenSharedResource1, d3d11_OpenSharedResource1);
+         DMN_PATCH(d1, ID3D11Device1, OpenSharedResourceByName, d3d11_OpenSharedResourceByName);
+         /* Repairs a 4.0b1 CreateBlendState1 that answers S_OK with no state. */
+@@ -3739,6 +4169,7 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+     ID3D11Device2* d2 = nullptr;
+     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device2),
+                                       reinterpret_cast<void**>(&d2))) && d2) {
++        DMN_PATCH(d2, ID3D11Device2, CreateDeferredContext2, d3d11_CreateDeferredContext2);
+         DMN_PATCH(d2, ID3D11Device2, CheckMultisampleQualityLevels1,
+                   d3d11_CheckMultisampleQualityLevels1);
+         d2->Release();
+@@ -3747,6 +4178,7 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device3),
+                                       reinterpret_cast<void**>(&d3))) && d3) {
+         DMN_PATCH(d3, ID3D11Device3, CreateTexture2D1, d3d11_CreateTexture2D1);
++        DMN_PATCH(d3, ID3D11Device3, CreateDeferredContext3, d3d11_CreateDeferredContext3);
+         /* Repairs the E_NOTIMPL ...View1 creates (D3D11.3 DDI-tier UMDs). */
+         DMN_PATCH(d3, ID3D11Device3, CreateShaderResourceView1, d3d11_CreateShaderResourceView1);
+         DMN_PATCH(d3, ID3D11Device3, CreateRenderTargetView1, d3d11_CreateRenderTargetView1);
+diff --git a/src/dmn_hook.h b/src/dmn_hook.h
+index 5c373ed..c4db168 100644
+--- a/src/dmn_hook.h
++++ b/src/dmn_hook.h
+@@ -30,8 +30,13 @@ size_t dmn_vindex(F m) {
+                   "unexpected pointer-to-member-function representation");
+     union { F fn; uintptr_t w[2]; } u;
+     u.fn = m;
+-    /* For a virtual function, w[0] == vtable byte offset + 1. */
++#if defined(__aarch64__) || defined(__arm64__)
++    /* ARM64 C++ ABI: w[0] == vtable byte offset, bit 0 of w[1] == is_virtual. */
++    return u.w[0] / sizeof(void*);
++#else
++    /* x86_64 Itanium C++ ABI: w[0] == vtable byte offset + 1. */
+     return (u.w[0] - 1) / sizeof(void*);
++#endif
+ }
+ 
+ /* == One hooked method ===================================================== */
+diff --git a/src/dmn_private.h b/src/dmn_private.h
+index 9564723..268c339 100644
+--- a/src/dmn_private.h
++++ b/src/dmn_private.h
+@@ -19,7 +19,11 @@
+ /* D3DMetal's D3D/DXGI/D3DCompile exports use the Microsoft x64 calling
+  * convention (they are called directly from Wine PE code). GFXT_Initialize
+  * and the whole GFXT host interface are plain SysV. */
++#if defined(__x86_64__)
+ #define DMN_MS_ABI __attribute__((ms_abi))
++#else
++#define DMN_MS_ABI
++#endif
+ 
+ class GFXTOSInterface;
+ 
+diff --git a/src/dmn_share_metal.mm b/src/dmn_share_metal.mm
+index eef73fc..2e6b3d7 100644
+--- a/src/dmn_share_metal.mm
++++ b/src/dmn_share_metal.mm
+@@ -2215,6 +2215,7 @@ id swz_dev_newqdesc(id self, SEL _cmd, id desc) {
+ void swizzle_device_class(Class cls) {
+     static const SwizzleJob jobs[] = {
+         { @selector(newTextureWithDescriptor:), (IMP)swz_dev_newtex },
++        { @selector(newSharedTextureWithDescriptor:), (IMP)swz_dev_newtex },
+         { @selector(newBufferWithLength:options:), (IMP)swz_dev_newbuf },
+         { @selector(newHeapWithDescriptor:), (IMP)swz_dev_newheap },
+         { @selector(newCommandQueue), (IMP)swz_dev_newq },

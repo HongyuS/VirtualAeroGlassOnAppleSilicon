@@ -116,6 +116,7 @@ static BOOL SettingsValid(NSDictionary *c) {
     if(c[@"DisplayScalingFilter"]&&![@[@"linear",@"nearest"] containsObject:c[@"DisplayScalingFilter"]])return NO;
     if(c[@"DynamicResolutionEnabled"]&&![c[@"DynamicResolutionEnabled"] isKindOfClass:NSNumber.class])return NO;
     if(c[@"DisplayRefreshRate"]&&![@[@"auto",@"60",@"75",@"90",@"120",@"144"] containsObject:c[@"DisplayRefreshRate"]])return NO;
+    if(c[@"NeptuneBackend"]&&![@[@"dxmt",@"d3dmetal"] containsObject:c[@"NeptuneBackend"]])return NO;
     for(NSString *key in @[@"AudioOutputDevice",@"AudioInputDevice"])
         if(c[key]&&(![c[key] isKindOfClass:NSString.class]||[c[key] length]>1024))return NO;
     if(c[@"SharedFolders"]) {
@@ -134,7 +135,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled",@"SharedFolders"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"PassPowerStatus"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"DisplayRefreshRate",@"NeptuneBackend",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"PassPowerStatus"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
@@ -268,6 +269,10 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
 }
 - (NSString *)guest { return self.configuration[@"Guest"]; }
 - (BOOL)windowsGuest { return VIMIsWindowsGuest(self.guest); }
+- (NSString *)neptuneBackend {
+    id value=self.configuration[@"NeptuneBackend"];
+    return [value isKindOfClass:NSString.class]&&[value isEqual:@"d3dmetal"]?@"d3dmetal":@"dxmt";
+}
 - (BOOL)preMetalGuest {return VIMGuestUsesOpenGLDesktop(self.guest);}
 - (BOOL)passthroughOpenGLEnabled {
     id choice=self.configuration[@"PassthroughOpenGLEnabled"]?:self.configuration[@"LegacyDirectGLBridge"];
@@ -1149,6 +1154,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         @"DisplayScalingFilter":@"nearest",
         @"DynamicResolutionEnabled":@YES,
         @"DisplayRefreshRate":@"auto",
+        @"NeptuneBackend":@"dxmt",
         @"AudioEnabled":@YES,
         @"NetworkConnected":@YES,
     } mutableCopy];

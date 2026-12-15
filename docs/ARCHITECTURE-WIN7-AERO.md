@@ -1,6 +1,6 @@
 # Windows 7 Aero Glass Architecture
 
-This document summarizes the key architectural mechanisms enabling **zero-hack Windows 7 SP1 x64 WDDM 1.1 Aero Glass** and **D3D9Ex / D3D10.1 / D3D11 hardware acceleration** on Apple silicon via `HybridHypervisor`, `QEMU`, `virglrenderer`, `DXMT`, and `Metal`.
+This document summarizes the key architectural mechanisms enabling **zero-hack Windows 7 SP1 x64/x86 WDDM 1.1 Aero Glass** and **D3D8 / D3D9Ex / D3D10.1 / D3D11 hardware acceleration** on Apple silicon via `HybridHypervisor`, `QEMU`, `virglrenderer`, built-in `DXMT v0.81` (or optional pure-`arm64` user-supplied `Apple D3DMetal 4.0b4+`), and `Metal`.
 
 ---
 
@@ -18,9 +18,10 @@ Windows 7 Guest (x86_64 under HybridHypervisor 2.3)
   └── viogpu3d.sys (WDDM 1.1 KMD, KMTQAITYPE_DRIVERVERSION = 1105 + DxgkDdiRenderKm)
         │  VirtIO-GPU PCI BAR / 40-bit high_direct hostmem + VidPn flip scanout
         ▼
-macOS Host (arm64)
+macOS Host (pure arm64, zero Rosetta 2)
   ├── QEMU (virtio-vga-gl, blob=true, hostmem=2G, phase-locked ns refresh timer)
-  │     ├── virgl_render_server (Neptune server -> DXMT native -> Apple Metal)
+  │     ├── virgl_render_server (NPT_BACKEND=dxmt -> libdxmt-native [v0.81, built-in default]
+  │     │                        or NPT_BACKEND=d3dmetal -> libd3dmetal-native [MIT] -> user-supplied Apple D3DMetal 4.0b4+)
   │     └── SHM-backed linear MTLTexture export (VIRGL_RESOURCE_FD_SHM)
   └── Virtual Aero Glass.app (VIMDisplayConnection -> VIMMetalView CAMetalLayer)
 ```
@@ -52,11 +53,12 @@ When `dxgkrnl` creates the desktop primary allocation itself, `pCreateAllocation
 
 ---
 
-## 4. Host Shared-Memory Metal Scanout (`virglrenderer` + `DXMT`)
+## 4. Host Shared-Memory Metal Scanout & Selectable Neptune Backends
 
 - **Shared texture export**: When `(gr->base.bind & VIRGL_BIND_SHARED) != 0`, `virglrenderer` (`vrend_metal.m`) creates a 256-byte row-aligned linear `MTLTexture` backed by macOS POSIX shared memory (`shm_open` with a short name `< 31` chars) and exports it via `VIRGL_RESOURCE_FD_SHM`.
 - **`fstat` size query**: On macOS, `lseek(..., SEEK_END)` returns `ESPIPE` on POSIX `shm_open` file descriptors; `proxy_context_attach_resource` uses `fstat()` to query the backing size cleanly.
-- **RGB32 format emulation in DXMT**: Metal lacks 96-bit `R32G32B32_*` texture formats. The DXMT patch (`dxmt-win7-stability-rgb32.patch`) emulates `DXGI_FORMAT_R32G32B32_{FLOAT,UINT,SINT,TYPELESS}` textures using `RGBA32` Metal textures while preserving 12-byte guest texel pitches and draining the immediate encoding thread safely on context teardown.
+- **Built-in DXMT v0.81 (`NPT_BACKEND=dxmt`, default)**: Rebased onto `3Shain/dxmt` `v0.81` (`ca4f7fb1`) via layered patches (`dxmt-utm-native-abi.patch` + `dxmt-win7-stability-rgb32.patch`), providing `R32G32B32_*` Texture1D/2D emulation with synthetic alpha=1.0 on typeless float SRVs, cross-dimension `CopySubresourceRegion`, multi-slot / indexed VS & GS Stream Output, zero-viewport SO Metal validation safety, and safe immediate-context teardown.
+- **Optional Pure-ARM64 Apple D3DMetal 4.0b4+ (`NPT_BACKEND=d3dmetal`)**: Dynamically loads the MIT-licensed `libd3dmetal-native.dylib` bridge shim, which in turn `dlopen`s a user-supplied, native `arm64` Apple `D3DMetal.framework` (`>= 4.0b4`, validated across all 5 Mach-O binaries, `LC_SOURCE_VERSION`, and `LC_BUILD_VERSION` `minos`). Apple's proprietary `D3DMetal.framework` is never bundled or redistributed; `dmn_com_hooks.cpp` guards upstream D3DMetal 4.0b4 NULL-IB draw and Buffer-RTV/DSV SIGSEGVs and swizzles shared-texture creation for linear scanout export.
 
 ---
 

@@ -15,14 +15,16 @@ This guide covers building the complete **Virtual Aero Glass** stack from source
 
 All external GPU and Windows driver components are pinned to exact commits and canonical patches in [`Source/vendor/upstream-sources.json`](../Source/vendor/upstream-sources.json):
 
-| Component | Upstream Repository | Pinned Commit | Branch | Canonical Patch |
-|---|---|---|---|---|
-| **ANGLE** | `utmapp/WebKit` (`Source/ThirdParty/ANGLE`) | `6a7f464047e` | `main` | — |
-| **libepoxy** | `utmapp/libepoxy` | `15d904dcb1d` | `macos-venus` | — |
-| **DXMT** | `utmapp/dxmt` | `1fe2e752c98` | `main` | [`dxmt-win7-stability-rgb32.patch`](../Source/vendor/patches/dxmt-win7-stability-rgb32.patch) |
-| **virglrenderer** | `utmapp/virglrenderer` | `dd0652b13e5` | `macos-next` | [`virglrenderer-metal-shared-shm.patch`](../Source/vendor/patches/virglrenderer-metal-shared-shm.patch) |
-| **WDDM KMD** | `utmapp/viogpu-wddm` | `d25bb08c4a9` | `neptune` | [`viogpu-wddm-win7-wddm11.patch`](../Source/vendor/patches/viogpu-wddm-win7-wddm11.patch) |
-| **Triton / Neptune UMD** | `utmapp/mesa` | `68b837cda82` | `neptune` | [`mesa-triton-win7-ddi.patch`](../Source/vendor/patches/mesa-triton-win7-ddi.patch) |
+| Component | Upstream Repository | Pinned Commit | Branch / Tag | License | Canonical Patch |
+|---|---|---|---|---|---|
+| **ANGLE** | `utmapp/WebKit` (`Source/ThirdParty/ANGLE`) | `6a7f464047e` | `main` | BSD-3-Clause | — |
+| **libepoxy** | `utmapp/libepoxy` | `15d904dcb1d` | `macos-venus` | MIT | — |
+| **DXMT** | `3Shain/dxmt` | `ca4f7fb1865` | `v0.81` | LGPL-2.1-or-later | [`dxmt-utm-native-abi.patch`](../Source/vendor/patches/dxmt-utm-native-abi.patch) → [`dxmt-win7-stability-rgb32.patch`](../Source/vendor/patches/dxmt-win7-stability-rgb32.patch) |
+| **d3dmetal-native** | `utmapp/d3dmetal-native` | `af1ee171071` | `main` | MIT | [`d3dmetal-native-arm64-d3dm4.patch`](../Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch) |
+| **virglrenderer** | `utmapp/virglrenderer` | `dd0652b13e5` | `macos-next` | MIT | [`virglrenderer-metal-shared-shm.patch`](../Source/vendor/patches/virglrenderer-metal-shared-shm.patch) |
+| **WDDM KMD** | `utmapp/viogpu-wddm` | `d25bb08c4a9` | `neptune` | BSD-3-Clause | [`viogpu-wddm-win7-wddm11.patch`](../Source/vendor/patches/viogpu-wddm-win7-wddm11.patch) |
+| **Triton / Neptune UMD** | `utmapp/mesa` | `68b837cda82` | `neptune` | MIT | [`mesa-triton-win7-ddi.patch`](../Source/vendor/patches/mesa-triton-win7-ddi.patch) |
+| **Wine DX Tests *(optional)*** | `wine-mirror/wine` | `db11d0fe6a1` | `wine-11.0` | LGPL-2.1-or-later | Fetched on demand by `build-wine-dx-tests.py` (never committed or bundled) |
 
 ---
 
@@ -78,11 +80,12 @@ Run [`Source/scripts/build-host-runtime.py`](../Source/scripts/build-host-runtim
 python3 Source/scripts/build-host-runtime.py
 ```
 
-This fetches and patches `ANGLE`, `libepoxy`, `DXMT`, and `virglrenderer`, builds `Source/HybridHypervisor`, and configures + builds `qemu-system-x86_64` and `qemu-img` in `Source/Build/QEMU-arm64/`.
+This fetches and patches `ANGLE`, `libepoxy`, `DXMT v0.81`, `d3dmetal-native` (MIT bridge shim), and `virglrenderer`, builds `Source/HybridHypervisor`, and configures + builds `qemu-system-x86_64` and `qemu-img` in `Source/Build/QEMU-arm64/`.
 
 You can also rebuild a single component via `--component`:
 ```bash
 python3 Source/scripts/build-host-runtime.py --component dxmt --skip-fetch
+python3 Source/scripts/build-host-runtime.py --component d3dmetal --skip-fetch
 python3 Source/scripts/build-host-runtime.py --component qemu --skip-fetch
 ```
 
@@ -110,7 +113,7 @@ python3 Source/scripts/build-app --configuration Release \
   --guest-tools-iso Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso
 ```
 
-`package-vag-runtime.py` relocates all Homebrew/local dylibs into `Contents/Resources/Runtime/lib/`, verifies there are zero external `/opt/homebrew` or `/Users/` references, signs nested helpers and binaries inside-out (with `com.apple.security.hypervisor` + `com.apple.security.cs.allow-jit` entitlements on `qemu-system-x86_64`), and runs a clean-environment smoke check.
+`package-vag-runtime.py` relocates all Homebrew/local dylibs into `Contents/Resources/Runtime/lib/`, bundles only open-source runtime libraries (`libdxmt-native.dylib`, MIT `libd3dmetal-native.dylib`, `libvirglrenderer.1.dylib`, ANGLE, libepoxy), enforces a hard portability & compliance check rejecting any external `/opt/homebrew` / `/Users/` references or proprietary Apple `D3DMetal.framework` binaries, signs nested helpers and binaries inside-out (with `com.apple.security.hypervisor` + `com.apple.security.cs.allow-jit` entitlements on `qemu-system-x86_64`), and runs a clean-environment smoke check.
 
 ---
 

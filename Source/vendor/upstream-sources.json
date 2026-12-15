@@ -17,10 +17,20 @@
     "patch": null
   },
   "dxmt": {
-    "url": "https://github.com/utmapp/dxmt.git",
-    "commit": "1fe2e752c98207518a99c9322482f63ebb9f0232",
+    "url": "https://github.com/3Shain/dxmt.git",
+    "commit": "ca4f7fb1865e8b5bf4e09026ed1763898b2e6709",
+    "branch": "v0.81",
+    "tag": "v0.81",
+    "patches": [
+      "Source/vendor/patches/dxmt-utm-native-abi.patch",
+      "Source/vendor/patches/dxmt-win7-stability-rgb32.patch"
+    ]
+  },
+  "d3dmetal_native": {
+    "url": "https://github.com/utmapp/d3dmetal-native.git",
+    "commit": "af1ee1710711fadff41dead87960d0f1336c1047",
     "branch": "main",
-    "patch": "Source/vendor/patches/dxmt-win7-stability-rgb32.patch"
+    "patch": "Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch"
   },
   "virglrenderer": {
     "url": "https://github.com/utmapp/virglrenderer.git",
@@ -45,6 +55,25 @@
     "commit": "a2278f1d254e492f6a6b39f6cb5d1f5d515659dc",
     "branch": "v4.1.1",
     "tag": "v4.1.1",
+    "patch": null
+  },
+  "wine_tests": {
+    "url": "https://github.com/wine-mirror/wine.git",
+    "commit": "db11d0fe6a169c457e23d007e20404643d067aa8",
+    "branch": "wine-11.0",
+    "tag": "wine-11.0",
+    "sparse_paths": [
+      "include",
+      "dlls/winecrt0",
+      "dlls/d3d10_1/d3d10_1.spec",
+      "dlls/d3dcompiler_43/tests",
+      "dlls/d3d8/tests",
+      "dlls/d3d9/tests",
+      "dlls/d3d10core/tests",
+      "dlls/d3d10_1/tests",
+      "dlls/d3d11/tests",
+      "dlls/dxgi/tests"
+    ],
     "patch": null
   }
 }

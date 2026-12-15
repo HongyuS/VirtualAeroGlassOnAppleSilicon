@@ -200,8 +200,11 @@
         snapshots.image=[NSImage imageWithSystemSymbolName:@"clock.arrow.circlepath" accessibilityDescription:nil];snapshots.enabled=session!=nil;
     }
     NSMenuItem *configure=[self add:VIMLocalized(@"library.configure", @"Configure…") action:@selector(configureMachine:) key:@"" to:actions target:session];configure.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];configure.enabled=session!=nil;
+    [actions addItem:NSMenuItem.separatorItem];
+    NSMenuItem *d3dmetal=[self add:VIMLocalized(@"menu.d3dmetal-setup", @"D3DMetal Setup…") action:@selector(showD3DMetalSetup:) key:@"" to:actions target:NSApp.delegate];
+    d3dmetal.image=[NSImage imageWithSystemSymbolName:@"cube.transparent" accessibilityDescription:nil];d3dmetal.enabled=YES;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-    if(@available(macOS 27.0,*)){configure.preferredImageVisibility=NSMenuItemImageVisibilityVisible;snapshots.preferredImageVisibility=NSMenuItemImageVisibilityVisible;}
+    if(@available(macOS 27.0,*)){configure.preferredImageVisibility=NSMenuItemImageVisibilityVisible;snapshots.preferredImageVisibility=NSMenuItemImageVisibilityVisible;d3dmetal.preferredImageVisibility=NSMenuItemImageVisibilityVisible;}
 #endif
     for(NSString *name in @[@"Network",@"Sound Output",@"Microphone",@"CD/DVD",@"USB",@"Sharing",@"Keyboard"]) {
         if([name isEqual:@"Sharing"]&&!session)continue;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch, patch, and build the host macOS runtime components (ANGLE, libepoxy, DXMT, virglrenderer, HybridHypervisor, QEMU)."""
+"""Fetch, patch, and build the host macOS runtime components (ANGLE, libepoxy, DXMT, D3DMetal, virglrenderer, HybridHypervisor, QEMU)."""
 import argparse
 import json
 import os
@@ -96,21 +96,39 @@ def ensure_repo(name: str, spec: dict, src_dir: Path, repo_root: Path, skip_fetc
             if head != commit:
                 print(f'Warning: {dest} is at {head}, expected {commit} (skipping destructive reset).', flush=True)
 
-        patch_rel = spec.get('patch')
-        if patch_rel:
-            patch_path = (repo_root / patch_rel).resolve()
-            if not patch_path.is_file():
-                raise FileNotFoundError(f'Missing patch file: {patch_path}')
-            rev_check = subprocess.run(
-                ['git', 'apply', '--reverse', '--check', str(patch_path)],
+        patch_rels = list(spec.get('patches') or [])
+        if spec.get('patch'):
+            patch_rels.append(spec['patch'])
+        if patch_rels:
+            patch_paths = []
+            for patch_rel in patch_rels:
+                patch_path = (repo_root / patch_rel).resolve()
+                if not patch_path.is_file():
+                    raise FileNotFoundError(f'Missing patch file: {patch_path}')
+                patch_paths.append((patch_rel, patch_path))
+
+            # If the final patch in an ordered stack is already applied, the full stack is present.
+            last_rel, last_path = patch_paths[-1]
+            top_rev_check = subprocess.run(
+                ['git', 'apply', '--reverse', '--check', str(last_path)],
                 cwd=str(dest),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            if rev_check.returncode != 0:
-                run(['git', 'apply', str(patch_path)], cwd=dest)
+            if top_rev_check.returncode == 0:
+                print(f'Patch stack already applied in {dest}: {", ".join(r for r, _ in patch_paths)}', flush=True)
             else:
-                print(f'Patch already applied in {dest}: {patch_rel}', flush=True)
+                for patch_rel, patch_path in patch_paths:
+                    rev_check = subprocess.run(
+                        ['git', 'apply', '--reverse', '--check', str(patch_path)],
+                        cwd=str(dest),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    if rev_check.returncode != 0:
+                        run(['git', 'apply', str(patch_path)], cwd=dest)
+                    else:
+                        print(f'Patch already applied in {dest}: {patch_rel}', flush=True)
 
     if not dest.is_dir():
         raise FileNotFoundError(f'Source checkout missing for {name}: {dest}')
@@ -123,6 +141,7 @@ def gpu_outputs_ready(gpu_build: Path, angle_include: Path) -> bool:
         gpu_build / 'ANGLE.xcarchive/Products/usr/local/lib/libGLESv2.dylib',
         gpu_build / 'lib/libepoxy.0.dylib',
         gpu_build / 'lib/libdxmt-native.dylib',
+        gpu_build / 'lib/libd3dmetal-native.dylib',
         gpu_build / 'lib/libvirglrenderer.1.dylib',
         gpu_build / 'libexec/virgl_render_server',
         angle_include,
@@ -229,7 +248,7 @@ def main() -> int:
     parser.add_argument('--src-dir', type=Path, default=source_root / 'Build/GPU-src',
                         help='Checkout directory for upstream GPU dependencies')
     parser.add_argument('--gpu-build', type=Path, default=source_root / 'Build/GPU-arm64',
-                        help='Prefix / output directory for ANGLE, libepoxy, DXMT, and virglrenderer')
+                        help='Prefix / output directory for ANGLE, libepoxy, DXMT, D3DMetal, and virglrenderer')
     parser.add_argument('--qemu-build', type=Path, default=source_root / 'Build/QEMU-arm64',
                         help='QEMU build directory')
     parser.add_argument('--hybrid-build', type=Path, default=source_root / 'Build/HybridEngine',
@@ -237,13 +256,13 @@ def main() -> int:
     parser.add_argument('--llvm-prefix', type=Path,
                         help='Path to Homebrew llvm@15 prefix (auto-detected if omitted)')
     parser.add_argument('--component',
-                        choices=('all', 'gpu', 'angle', 'libepoxy', 'dxmt', 'virglrenderer', 'hybrid', 'qemu'),
+                        choices=('all', 'gpu', 'angle', 'libepoxy', 'dxmt', 'd3dmetal', 'virglrenderer', 'hybrid', 'qemu'),
                         default='all',
                         help='Build only a specific component or the full runtime')
     parser.add_argument('--skip-fetch', action='store_true',
                         help='Reuse existing checkouts in --src-dir without cloning or patching')
     parser.add_argument('--skip-gpu-if-present', action='store_true',
-                        help='Skip building ANGLE/libepoxy/DXMT/virglrenderer when all expected outputs already exist')
+                        help='Skip building ANGLE/libepoxy/DXMT/D3DMetal/virglrenderer when all expected outputs already exist')
     args = parser.parse_args()
 
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
@@ -258,6 +277,7 @@ def main() -> int:
     want_angle = want_gpu or comp == 'angle'
     want_epoxy = want_gpu or comp == 'libepoxy'
     want_dxmt = want_gpu or comp == 'dxmt'
+    want_d3dmetal = want_gpu or comp == 'd3dmetal'
     want_virgl = want_gpu or comp == 'virglrenderer'
     want_hybrid = comp in ('all', 'hybrid')
     want_qemu = comp in ('all', 'qemu')
@@ -265,7 +285,7 @@ def main() -> int:
     angle_include = src_dir / 'WebKit/Source/ThirdParty/ANGLE/include'
     if args.skip_gpu_if_present and gpu_outputs_ready(gpu_build, angle_include):
         print(f'GPU runtime outputs already present in {gpu_build}; skipping GPU build.', flush=True)
-        want_angle = want_epoxy = want_dxmt = want_virgl = False
+        want_angle = want_epoxy = want_dxmt = want_d3dmetal = want_virgl = False
 
     gpu_build.mkdir(parents=True, exist_ok=True)
 
@@ -297,6 +317,19 @@ def main() -> int:
             [
                 '-Dbuildtype=release',
                 f'-Dnative_llvm_path={llvm_prefix}',
+                f'-Dprefix={gpu_build}',
+            ],
+        )
+
+    if want_d3dmetal:
+        d3dmetal_dir = ensure_repo('d3dmetal-native', manifest['d3dmetal_native'], src_dir, repo_root, args.skip_fetch)
+        meson_build_install(
+            d3dmetal_dir,
+            d3dmetal_dir / 'build-arm64',
+            [
+                '-Dbuildtype=release',
+                '-Dtests=disabled',
+                '-Ddev_framework_path=/Library/Frameworks/D3DMetal.framework/Versions/A/D3DMetal',
                 f'-Dprefix={gpu_build}',
             ],
         )

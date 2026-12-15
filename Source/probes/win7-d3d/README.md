@@ -23,6 +23,15 @@ d3dprobe.exe d10           rem single step: dxgi | dx9 | dx9dev | d10 | d10_0 | 
 ### `diag-aero-win7.bat`
 Self-contained elevated `.bat` + PowerShell report for adapter status, `uxsms`/`Themes`, DWM composition state, WinSAT store, and Application event log. Supports `-Enable`, `-Force`, `-ForceAero`, and `-Winsat`.
 
+## Conformance Testing (DX8–DX11)
+
+For full DirectX 8 / 9 / 9Ex / 10 / 10.1 / 11 / DXGI conformance testing across `DXMT` and optional pure-`arm64` `Apple D3DMetal 4.0b4+`, see:
+
+- [`conformance/README.md`](conformance/README.md) — Four-layer conformance overview, mandatory Health Gate, and verified Win7 x64 / x86 baselines (`conformance/baselines/win7-*.json`)
+- [`host-native/README.md`](host-native/README.md) — Layer 0 pure-`arm64` host backend gate (`npt_backend_test`)
+- [`dxtest/README.md`](dxtest/README.md) — Layer 2 self-contained pixel-diff suite (`vag_dxtest_{x86,x64}.exe`)
+- `tools/dx-regression-runner.py` — Layer 3 automated runner wired to `win7-ctl.py` + `relay-server.py`
+
 ## Tools (`tools/`)
 
 | Tool | Purpose |

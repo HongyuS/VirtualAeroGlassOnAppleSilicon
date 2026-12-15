@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package self-contained Virtual Aero Glass Runtime (QEMU, Neptune/DXMT/ANGLE, Guest Tools ISO) into an .app."""
+"""Package self-contained Virtual Aero Glass Runtime (QEMU, Neptune/DXMT/D3DMetal-native/ANGLE, Guest Tools ISO) into an .app."""
 import argparse
 from collections import deque
 import json
@@ -167,8 +167,27 @@ def bundle_sdl3_if_needed(rt_lib: Path, copied_libs: dict[str, Path],
 
 def verify_portability(app: Path) -> None:
     forbidden = ('/opt/homebrew', '/usr/local/', '/Users/')
+    # Hard license boundary: Apple's proprietary D3DMetal.framework and shader compiler
+    # dylibs are user-supplied at runtime and must never be redistributed inside the .app.
+    forbidden_apple_names = {
+        'd3dmetal.framework',
+        'd3dmetal',
+        'libmetalirconverter.dylib',
+        'libdxcompiler.dylib',
+        'libdxilconv.dylib',
+        'libdxccontainer.dylib',
+    }
+    forbidden_apple_deps = (
+        'D3DMetal.framework',
+        'libmetalirconverter.dylib',
+        'libdxcompiler.dylib',
+        'libdxilconv.dylib',
+        'libdxccontainer.dylib',
+    )
     magics = (b'\xca\xfe\xba\xbe', b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe')
     for path in sorted(app.rglob('*')):
+        if path.name.lower() in forbidden_apple_names:
+            raise RuntimeError(f'Forbidden Apple proprietary D3DMetal file inside app bundle: {path}')
         if not path.is_file() or path.is_symlink():
             continue
         with path.open('rb') as f:
@@ -177,6 +196,8 @@ def verify_portability(app: Path) -> None:
         for dep in otool_deps(path):
             if any(bad in dep for bad in forbidden):
                 raise RuntimeError(f'Unrelocated external dependency in {path}: {dep}')
+            if any(bad in dep for bad in forbidden_apple_deps):
+                raise RuntimeError(f'Forbidden Apple D3DMetal dependency linked in {path}: {dep}')
         for rp in otool_rpaths(path):
             if any(bad in rp for bad in forbidden):
                 raise RuntimeError(f'External LC_RPATH in {path}: {rp}')
@@ -267,7 +288,8 @@ def main() -> int:
     # Copy QEMU BIOS/ROMs
     copy_pc_bios(qemu_build, qemu_src, rt_bios)
 
-    # Copy Neptune/virgl/DXMT/ANGLE host graphics runtime
+    # Copy Neptune/virgl/DXMT/D3DMetal-native/ANGLE host graphics runtime
+    # (MIT-licensed shims only; never bundle Apple's proprietary D3DMetal.framework).
     render_server = gpu_build / 'libexec/virgl_render_server'
     if not render_server.is_file():
         raise FileNotFoundError(f'Missing virgl_render_server: {render_server}')
@@ -277,6 +299,7 @@ def main() -> int:
     gpu_libs = [
         gpu_build / 'lib/libvirglrenderer.1.dylib',
         gpu_build / 'lib/libdxmt-native.dylib',
+        gpu_build / 'lib/libd3dmetal-native.dylib',
         gpu_build / 'lib/libepoxy.0.dylib',
         angle_lib / 'libEGL.dylib',
         angle_lib / 'libGLESv2.dylib',

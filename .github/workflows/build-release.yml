@@ -114,14 +114,14 @@ jobs:
         run: |
           brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb
 
-      - name: Cache host GPU runtime (ANGLE, libepoxy, DXMT, virglrenderer)
+      - name: Cache host GPU runtime (ANGLE, libepoxy, DXMT, d3dmetal-native, virglrenderer)
         uses: actions/cache@v6
         with:
           path: |
             Source/Build/GPU-arm64
             Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
             Source/Build/Vendor-src/zydis
-          key: xcode-27-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
+          key: xcode-27-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
 
       - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)
         run: |

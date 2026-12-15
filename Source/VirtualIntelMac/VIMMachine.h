@@ -7,6 +7,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSString *guest;
 /// Windows Vista / Windows 7 guest (SeaBIOS + Hybrid Hypervisor).
 @property(nonatomic, readonly) BOOL windowsGuest;
+/// DirectX host backend for Windows guests: @"dxmt" (built-in default) or @"d3dmetal" (optional).
+@property(nonatomic, readonly) NSString *neptuneBackend;
 /// PassthroughOpenGL family; independent of developer instrumentation flags.
 @property(nonatomic, readonly) BOOL preMetalGuest;
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;
