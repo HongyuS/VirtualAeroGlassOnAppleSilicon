@@ -42,6 +42,8 @@
 #import "VIMWindowsGuestAgent.h"
 #import "VIMUpdateChecker.h"
 #import "VIMWindowGeometry.h"
+#import "VIMD3DMetalManager.h"
+#import "VIMD3DMetalSetupWindow.h"
 #import "../compat/VIMForceTermination.h"
 #import "../compat/VIMTigerSoftwareUpdatePolicy.h"
 #import <ImageIO/ImageIO.h>
@@ -98,6 +100,47 @@ static NSString *SessionKey(VIMMachine *machine) {return machine.configuration[@
 static NSString *VIMOptionPath(NSString *path) { return [path stringByReplacingOccurrencesOfString:@"," withString:@",,"]; }
 static NSError *VIMSessionError(NSString *message) {
     return [NSError errorWithDomain:@"VirtualIntelMac.Session" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+static NSString *_Nullable VIMResolveRequestedNeptuneBackend(VIMMachine *machine,BOOL *outExplicitOverride,NSError **error) {
+    if(outExplicitOverride)*outExplicitOverride=NO;
+    NSArray<NSString *> *arguments=NSProcessInfo.processInfo.arguments;
+    NSUInteger cliIndex=[arguments indexOfObject:@"--neptune-backend"];
+    if(cliIndex!=NSNotFound) {
+        NSString *value=cliIndex+1<arguments.count?[arguments[cliIndex+1] lowercaseString]:@"";
+        if(![@[@"dxmt",@"d3dmetal"] containsObject:value]) {
+            if(error)*error=VIMSessionError(@"--neptune-backend requires dxmt or d3dmetal.");
+            return nil;
+        }
+        if(outExplicitOverride)*outExplicitOverride=YES;
+        return value;
+    }
+    NSString *envBackend=NSProcessInfo.processInfo.environment[@"VIM_NEPTUNE_BACKEND"];
+    if(envBackend.length) {
+        NSString *value=[envBackend stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+        if(![@[@"dxmt",@"d3dmetal"] containsObject:value]) {
+            if(error)*error=VIMSessionError(@"VIM_NEPTUNE_BACKEND must be dxmt or d3dmetal.");
+            return nil;
+        }
+        if(outExplicitOverride)*outExplicitOverride=YES;
+        return value;
+    }
+    return machine.neptuneBackend;
+}
+static BOOL VIMNeptuneLaunchIsAutomated(BOOL explicitOverride) {
+    if(explicitOverride)return YES;
+    NSArray<NSString *> *arguments=NSProcessInfo.processInfo.arguments;
+    return [arguments containsObject:@"--guest-diagnostics"]||
+           [arguments containsObject:@"--guest-diagnostics-root"]||
+           [arguments containsObject:@"--background"];
+}
+static BOOL VIMHasD3DMetalBridgeInLibPaths(NSString *colonSeparatedPaths) {
+    if(!colonSeparatedPaths.length)return NO;
+    NSFileManager *fm=NSFileManager.defaultManager;
+    for(NSString *dir in [colonSeparatedPaths componentsSeparatedByString:@":"]) {
+        if(!dir.length)continue;
+        if([fm isReadableFileAtPath:[dir stringByAppendingPathComponent:@"libd3dmetal-native.dylib"]])return YES;
+    }
+    return NO;
 }
 static BOOL VIMApplyAudioDeviceEnvironment(NSMutableDictionary *environment,NSDictionary *config,NSString *audioInput,NSError **error) {
     // Never inherit a developer's routing override into an unrelated VM.
@@ -314,6 +357,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL verifiedUpdateRepair;
 @property BOOL explicitRepair;
 @property BOOL repairArchivePending;
+@property BOOL forceDXMTFallback;
 @property(nonatomic) BOOL preparing;
 @property VIMInstallationActivity *sleepActivity;
 @property id vmActivity;
@@ -660,11 +704,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return [self requestMachine:machine operation:VIMBootRepair error:error];
 }
 + (BOOL)performBootOperation:(VIMBootOperation)operation machine:(VIMMachine *)machine error:(NSError **)error {
+    return [self performBootOperation:operation machine:machine forceDXMT:NO error:error];
+}
++ (BOOL)performBootOperation:(VIMBootOperation)operation machine:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT error:(NSError **)error {
     if([VIMDiskMaintenance isMaintainingPackage:machine.URL]) {
         if(error)*error=VIMSessionError(VIMLocalized(@"diskmaintenance.wait-for-this-mac-s-disk-maintenance-to-finish-before-starting-it", @"Wait for this Mac’s disk maintenance to finish before starting it."));return NO;
     }
     switch(operation) {
-        case VIMBootStart:return [self openMachineAfterHostCheck:machine error:error];
+        case VIMBootStart:return [self openMachineAfterHostCheck:machine forceDXMT:forceDXMT error:error];
         case VIMBootPrepare:return [self prepareMachineAfterHostCheck:machine error:error];
         case VIMBootInstall:return [self installMachineAfterHostCheck:machine error:error];
         case VIMBootRepair:return [self repairMachineAfterHostCheck:machine error:error];
@@ -673,10 +720,60 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 + (BOOL)requestMachine:(VIMMachine *)machine operation:(VIMBootOperation)operation error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(machine.windowsGuest) {
+        VIMSession *existing=sessions[SessionKey(machine)];
+        if(!existing.task.running&&!existing.networkStarting) {
+            NSString *gpuPref=NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:machine.configuration[@"WindowsGPU"];
+            if(![gpuPref isEqual:@"vga"]) {
+                BOOL explicitOverride=NO;
+                NSError *backendError=nil;
+                NSString *requestedBackend=VIMResolveRequestedNeptuneBackend(machine,&explicitOverride,&backendError);
+                if(!requestedBackend) {
+                    NSString *msg=backendError.localizedDescription?:@"Invalid Neptune backend.";
+                    fprintf(stderr,"[Virtual Intel Mac] %s\n",msg.UTF8String);
+                    if(error)*error=backendError?:VIMSessionError(msg);
+                    return NO;
+                }
+                if([requestedBackend isEqual:@"d3dmetal"]) {
+                    NSString *frameworkPath=[VIMD3DMetalManager resolvedFrameworkPathForEnvironment:NSProcessInfo.processInfo.environment];
+                    VIMD3DMetalValidationResult *validation=[VIMD3DMetalManager validateFrameworkAtPath:frameworkPath];
+                    NSString *bridgeLib=[VIMD3DMetalManager bundledD3DMetalNativeLibraryPath];
+                    if(!validation.valid||!bridgeLib.length) {
+                        NSString *reason=!validation.valid
+                            ?(validation.failureReason?:VIMLocalized(@"d3dmetal.error.invalid-framework", @"The selected D3DMetal.framework is not compatible."))
+                            :VIMLocalized(@"d3dmetal.selftest.missing-bridge", @"Built-in libd3dmetal-native.dylib bridge library was not found in this app build.");
+                        if(VIMNeptuneLaunchIsAutomated(explicitOverride)) {
+                            fprintf(stderr,"[Virtual Intel Mac] D3DMetal launch failed: %s\n",reason.UTF8String);
+                            if(error)*error=VIMSessionError(reason);
+                            return NO;
+                        }
+                        NSWindow *window=existing.window?:NSApp.mainWindow;
+                        NSAlert *alert=[NSAlert new];
+                        alert.alertStyle=NSAlertStyleWarning;
+                        alert.messageText=VIMLocalized(@"d3dmetal.fallback.alert-title", @"Apple D3DMetal Is Not Ready");
+                        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"d3dmetal.fallback.alert-detail", @"%@\n\nOpen D3DMetal Setup to configure Apple D3DMetal 4.0 beta 4 or newer (native ARM64), or continue starting this virtual machine with the built-in DXMT backend."),reason];
+                        [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.fallback.open-setup", @"Open D3DMetal Setup…")];
+                        [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.fallback.continue-dxmt", @"Continue with Built-in DXMT")];
+                        [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+                        VIMPresentAlert(alert,window,^(NSModalResponse response){
+                            if(response==NSAlertFirstButtonReturn) {
+                                [VIMD3DMetalSetupWindow showFromWindow:window];
+                            } else if(response==NSAlertSecondButtonReturn) {
+                                NSError *failure=nil;
+                                if(![self performBootOperation:operation machine:machine forceDXMT:YES error:&failure])
+                                    VIMPresentError(failure,window);
+                            }
+                        });
+                        return YES;
+                    }
+                }
+            }
+        }
+    }
     // These guests use the native host PassthroughOpenGL executor, not the
     // Intel PVG helper. Their TCG CPU does not require Rosetta to be installed.
     if(!VIMGuestRequiresPVGHostSupport(machine.guest))
-        return [self performBootOperation:operation machine:machine error:error];
+        return [self performBootOperation:operation machine:machine forceDXMT:NO error:error];
     NSString *notice=VIMHostUpdateNoticeForGuest(NSProcessInfo.processInfo.operatingSystemVersion,machine.guest);
     if(notice){VIMPresentHostUpdateRequiredAlert(notice,sessions[SessionKey(machine)].window?:NSApp.mainWindow);return YES;}
 #if defined(__arm64__)
@@ -706,6 +803,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 #endif
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine error:(NSError **)error {
+    return [self openMachineAfterHostCheck:machine forceDXMT:NO error:error];
+}
++ (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
     if(![machine applyPendingChanges:error])return NO;
     machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
@@ -725,6 +825,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Each boot owns fresh asynchronous transports; only the native window is
     // transferred, so callbacks from an old boot cannot mutate the new one.
     VIMSession *session=[[self alloc] initWithWindow:existing.window];session.machine=machine;
+    session.forceDXMTFallback=forceDXMT;
     if(![VIMNetworkMode(machine.configuration) isEqual:@"shared"]) {
         session.networkClient=[VIMNetworkClient new];session.networkStarting=YES;
         if(existing)existing.window=nil;sessions[key]=session;[session showStoppedScreen];
@@ -1801,15 +1902,44 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 }];
             }
             if(windowsNeptuneGPU) {
+                NSString *neptuneBackend=self.forceDXMTFallback?@"dxmt":VIMResolveRequestedNeptuneBackend(self.machine,NULL,error);
+                if(!neptuneBackend){[self cleanUp];return NO;}
                 environment[@"VIM_DISPLAY_GL"]=@"1";
-                environment[@"NPT_BACKEND"]=@"dxmt";
                 environment[@"ANGLE_DEFAULT_PLATFORM"]=@"metal";
                 environment[@"DYLD_FALLBACK_LIBRARY_PATH"]=neptuneLibPath;
                 environment[@"RENDER_SERVER_EXEC_PATH"]=neptuneRenderServer;
-                if(![environment[@"DXMT_SHADER_CACHE_PATH"] length]) {
-                    NSString *cacheDir=[self.machine.URL.path stringByAppendingPathComponent:@"State/dxmt-shader-cache"];
-                    [NSFileManager.defaultManager createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
-                    environment[@"DXMT_SHADER_CACHE_PATH"]=cacheDir;
+                if([neptuneBackend isEqual:@"d3dmetal"]) {
+                    NSString *resolvedFramework=[VIMD3DMetalManager resolvedFrameworkPathForEnvironment:NSProcessInfo.processInfo.environment];
+                    VIMD3DMetalValidationResult *validation=[VIMD3DMetalManager validateFrameworkAtPath:resolvedFramework];
+                    if(!validation.valid) {
+                        NSString *reason=validation.failureReason?:VIMLocalized(@"d3dmetal.error.invalid-framework", @"The selected D3DMetal.framework is not compatible.");
+                        [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] Neptune backend d3dmetal rejected: %@\n",reason] dataUsingEncoding:NSUTF8StringEncoding]];
+                        fprintf(stderr,"[Virtual Intel Mac] D3DMetal launch failed: %s\n",reason.UTF8String);
+                        if(error)*error=VIMSessionError(reason);
+                        [self cleanUp];return NO;
+                    }
+                    if(!VIMHasD3DMetalBridgeInLibPaths(neptuneLibPath)) {
+                        NSString *reason=VIMLocalized(@"d3dmetal.selftest.missing-bridge", @"Built-in libd3dmetal-native.dylib bridge library was not found in this app build.");
+                        [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] Neptune backend d3dmetal unavailable: %@\n",reason] dataUsingEncoding:NSUTF8StringEncoding]];
+                        fprintf(stderr,"[Virtual Intel Mac] D3DMetal launch failed: %s\n",reason.UTF8String);
+                        if(error)*error=VIMSessionError(reason);
+                        [self cleanUp];return NO;
+                    }
+                    environment[@"NPT_BACKEND"]=@"d3dmetal";
+                    environment[@"D3DMETAL_FRAMEWORK_PATH"]=validation.frameworkPath;
+                    [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] Neptune backend: d3dmetal (%@, %@)\n",
+                        validation.displayVersion,validation.frameworkPath] dataUsingEncoding:NSUTF8StringEncoding]];
+                } else {
+                    environment[@"NPT_BACKEND"]=@"dxmt";
+                    [environment removeObjectForKey:@"D3DMETAL_FRAMEWORK_PATH"];
+                    [environment removeObjectForKey:@"VAG_D3DMETAL_FRAMEWORK_PATH"];
+                    if(![environment[@"DXMT_SHADER_CACHE_PATH"] length]) {
+                        NSString *cacheDir=[self.machine.URL.path stringByAppendingPathComponent:@"State/dxmt-shader-cache"];
+                        [NSFileManager.defaultManager createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+                        environment[@"DXMT_SHADER_CACHE_PATH"]=cacheDir;
+                    }
+                    [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] Neptune backend: dxmt (%@)\n",
+                        self.forceDXMTFallback?@"fallback from d3dmetal":@"built-in"] dataUsingEncoding:NSUTF8StringEncoding]];
                 }
                 if(!environment[@"VIRGL_LOG_LEVEL"])environment[@"VIRGL_LOG_LEVEL"]=@"info";
             }

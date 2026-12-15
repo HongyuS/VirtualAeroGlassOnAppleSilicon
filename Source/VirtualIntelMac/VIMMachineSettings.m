@@ -15,6 +15,8 @@
 #import "VIMConfigurationTabs.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMHostSupport.h"
+#import "VIMD3DMetalManager.h"
+#import "VIMD3DMetalSetupWindow.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -240,6 +242,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         self.guestUsername=[NSUserDefaults.standardUserDefaults stringForKey:[@"VIMGuestUsername-" stringByAppendingString:machine.URL.path]]?:@"";
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMLibraryChanged" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMNetworkChanged" object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:VIMD3DMetalConfigurationChangedNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(packageRelocated:) name:@"VIMMachineRelocated" object:nil];
         window.title=[NSString stringWithFormat:VIMLocalized(@"ui.configuration", @"“%@” Configuration"),machine.name];
         NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:@"VIMConfigurationToolbar"];
@@ -517,6 +520,49 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSNumber *dynVal=c[@"DynamicResolutionEnabled"];
             autoFit.state=(dynVal?dynVal.boolValue:YES)?NSControlStateValueOn:NSControlStateValueOff;
             [rows addObject:@[NSGridCell.emptyContentView,autoFit]];
+
+            NSPopUpButton *backendPopup=[NSPopUpButton new];
+            backendPopup.accessibilityLabel=VIMLocalized(@"settings.directx-backend.label", @"DirectX Backend");
+            [backendPopup addItemWithTitle:VIMLocalized(@"settings.directx-backend.dxmt", @"DXMT (Built-in)")];
+            backendPopup.lastItem.representedObject=@"dxmt";
+            [backendPopup addItemWithTitle:VIMLocalized(@"settings.directx-backend.d3dmetal", @"Apple D3DMetal")];
+            backendPopup.lastItem.representedObject=@"d3dmetal";
+            NSString *currentBackend=[c[@"NeptuneBackend"] isEqual:@"d3dmetal"]?@"d3dmetal":@"dxmt";
+            for(NSMenuItem *item in backendPopup.itemArray)if([item.representedObject isEqual:currentBackend])[backendPopup selectItem:item];
+            backendPopup.target=self;backendPopup.action=@selector(neptuneBackendChanged:);
+            backendPopup.toolTip=VIMLocalized(@"settings.directx-backend.tooltip", @"Choose the host DirectX backend. DXMT is built in; Apple D3DMetal is optional and user-supplied.");
+
+            VIMD3DMetalValidationResult *d3dmStatus=[VIMD3DMetalManager validateConfiguredFramework];
+            NSString *hintText=nil;
+            NSString *hintToolTip=nil;
+            NSColor *hintColor=NSColor.secondaryLabelColor;
+            if([currentBackend isEqual:@"d3dmetal"]) {
+                if(d3dmStatus.valid) {
+                    hintText=[NSString stringWithFormat:VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready. Faster DX11; user-supplied."),d3dmStatus.displayVersion];
+                    hintColor=NSColor.systemGreenColor;
+                } else {
+                    hintText=VIMLocalized(@"settings.directx-backend.hint-missing", @"Not configured. Requires Apple D3DMetal 4.0b4+ (ARM64).");
+                    hintToolTip=d3dmStatus.failureReason;
+                    hintColor=NSColor.systemOrangeColor;
+                }
+            } else {
+                hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in and ready. Best for Aero Glass and DX8–DX11.");
+            }
+            NSTextField *backendHint=VIMText(hintText,NO);
+            backendHint.font=[NSFont systemFontOfSize:11];
+            backendHint.textColor=hintColor;
+            backendHint.toolTip=hintToolTip;
+            [backendHint.widthAnchor constraintEqualToConstant:285].active=YES;
+            NSButton *setupButton=[self button:VIMLocalized(@"settings.directx-backend.setup-button", @"Configure…") action:@selector(openD3DMetalSetup:)];
+            setupButton.toolTip=VIMLocalized(@"settings.directx-backend.setup-tooltip", @"Open Apple D3DMetal Setup…");
+            NSStackView *backendRow=[NSStackView stackViewWithViews:@[backendPopup,setupButton]];
+            backendRow.spacing=8;
+            backendRow.alignment=NSLayoutAttributeCenterY;
+            NSStackView *backendColumn=VIMColumn(@[backendRow,backendHint]);
+            backendColumn.spacing=4;
+            NSTextField *backendLabel=[NSTextField labelWithString:VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:")];
+            labelWidth=MAX(labelWidth,backendLabel.intrinsicContentSize.width);
+            [rows addObject:@[backendLabel,backendColumn]];
         }
         NSPopUpButton *renderer=nil;
         if([self.machine.guest isEqual:@"mojave"]) {
@@ -530,6 +576,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         // The grid must own both controls before their cross-view constraint.
         if(renderer)[renderer.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
         if(refreshPopup)[refreshPopup.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
+        if(self.machine.windowsGuest)[sampling rowAtIndex:sampling.numberOfRows-1].rowAlignment=NSGridRowAlignmentFirstBaseline;
         sampling.columnSpacing=12;sampling.rowSpacing=16;
         [sampling columnAtIndex:0].width=labelWidth;
         [sampling columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
@@ -1227,6 +1274,18 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self commitSettings:@{@"DynamicResolutionEnabled":@(sender.state==NSControlStateValueOn)}])
         [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
 }
+- (void)neptuneBackendChanged:(NSPopUpButton *)sender {
+    NSString *backend=sender.selectedItem.representedObject;
+    if(![backend isKindOfClass:NSString.class])return;
+    if([self commitSettings:@{@"NeptuneBackend":backend}])[self render];
+}
+- (void)openD3DMetalSetup:(id)sender {
+    (void)sender;
+    __weak typeof(self) weakSelf=self;
+    [VIMD3DMetalSetupWindow showFromWindow:self.window completion:^{
+        [weakSelf render];
+    }];
+}
 - (void)restoreDefaults:(id)sender {
     if(self.hardwareIndex==3) {
         if(![self commitSettings:@{@"MACAddress":@"",@"BridgeInterface":@""}])return;
@@ -1234,7 +1293,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     BOOL retina=VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
     NSDictionary *displayDefaults=self.machine.windowsGuest?
-        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"nearest",@"DisplayRefreshRate":@"auto",@"DynamicResolutionEnabled":@YES}:
+        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"nearest",@"DisplayRefreshRate":@"auto",@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
         @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":retina?@"linear":@"nearest"};
     NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096,@"X87Mode":@"balanced"}:(self.hardwareIndex==1?displayDefaults:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {
