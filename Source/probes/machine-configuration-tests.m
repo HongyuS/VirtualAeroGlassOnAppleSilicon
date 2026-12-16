@@ -539,6 +539,48 @@ static void TestMachineCollections(NSURL *root) {
     }
     puts("PASS: two-writer shared-folder and image-slot edits preserve independent changes and reject stale selections");
 }
+static void TestSettingsNotifications(void) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class locked:YES];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    __block unsigned edits = 0, scans = 0;
+    __block NSDictionary *lastInfo = nil;
+    id library = [center addObserverForName:@"VIMLibraryChanged" object:nil queue:nil
+                                usingBlock:^(NSNotification *note) { scans++; }];
+    id settings = [center addObserverForName:VIMMachineSettingsChanged object:fixture.machine queue:nil
+                                 usingBlock:^(NSNotification *note) {
+        edits++;
+        lastInfo = note.userInfo;
+        // Lock must already be released when the notification is delivered.
+        NSError *err = nil;
+        NSDictionary *values = [fixture.machine editableConfigurationWithError:&err];
+        NSCAssert(!err && values != nil, @"Configuration lock must be released before VIMMachineSettingsChanged");
+    }];
+    @try {
+        NSCAssert([fixture.machine saveSettings:@{@"ClipboardEnabled":@NO} error:nil], @"Queue valid edit");
+        NSCAssert(edits == 1 && !scans &&
+                  [lastInfo[@"Identifier"] isEqual:fixture.machine.configuration[@"Identifier"]] &&
+                  [lastInfo[@"Keys"] isEqual:[NSSet setWithObject:@"ClipboardEnabled"]] &&
+                  [lastInfo[@"Changes"] isEqual:@{@"ClipboardEnabled":@NO}] &&
+                  ![lastInfo[@"Published"] boolValue],
+                  @"Queued edit posts targeted VIMMachineSettingsChanged without VIMLibraryChanged");
+        NSCAssert(![fixture.machine saveSettings:@{@"ClipboardEnabled":@2} error:nil] && edits == 1 && !scans,
+                  @"Rejected edit must not post VIMMachineSettingsChanged");
+        NSCAssert([fixture.machine saveSettingsWithResult:@{}].state == VIMSettingsUnchanged && edits == 1 && !scans,
+                  @"Unchanged edit must not post VIMMachineSettingsChanged");
+        [fixture unlock];
+        NSCAssert([fixture.machine saveSettings:@{@"CPUCount":@4} error:nil], @"Publish stopped edit");
+        NSCAssert(edits == 2 && !scans &&
+                  [lastInfo[@"Keys"] isEqual:[NSSet setWithObject:@"CPUCount"]] &&
+                  [lastInfo[@"Published"] boolValue],
+                  @"Published edit sets Published=@YES without broad library scan");
+    } @finally {
+        [center removeObserver:settings];
+        [center removeObserver:library];
+        [fixture tearDown];
+    }
+    puts("PASS: VIMMachineSettingsChanged delivers targeted keys outside locks without VIMLibraryChanged");
+}
+
 static void CheckModernSetupProfiles(NSURL *root) {
     for(NSString *guest in @[@"mojave",@"catalina",@"bigsur"]){
         NSCAssert([VIMAutomaticSetup supportsGuest:guest],@"Modern creation controls are supported");
@@ -819,6 +861,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     TestMachineValidation();
     TestMachineLifecycle(root);
     TestMachineCollections(root);
+    TestSettingsNotifications();
     CheckUpdateRepairs(root);
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);

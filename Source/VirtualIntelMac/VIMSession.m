@@ -1523,7 +1523,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(removed.count) {
                 NSError *failure=nil;
                 if(![session.machine saveCollectionEdit:VIMForgetImages(removed) error:&failure])VIMPresentError(failure,session.window);
-                else [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
             }
         }
         NSData *json=[NSJSONSerialization dataWithJSONObject:event options:0 error:NULL];
@@ -2465,7 +2464,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(unavailableImages.count) {
         NSError *failure=nil;
         BOOL forgotten=[self.machine saveCollectionEdit:VIMForgetImages(unavailableImages) error:&failure];
-        if(forgotten)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
         NSAlert *alert=[NSAlert new];
         alert.messageText=forgotten?(unavailableImages.count==1?VIMLocalized(@"session.an-unavailable-image-was-disconnected", @"An unavailable image was disconnected"):VIMLocalized(@"session.unavailable-images-were-disconnected", @"Unavailable images were disconnected")):VIMLocalized(@"session.an-image-couldn-t-be-found", @"An image couldn’t be found");
         NSMutableArray *names=[NSMutableArray new];
@@ -4672,7 +4670,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         alert.informativeText=VIMLocalized(@"session.your-selection-is-saved-it-will-take-effect-the-next", @"Your selection is saved. It will take effect the next time this virtual Mac starts.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(alert,self.window,nil);
     }
-    else [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
 }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     NSString *kind=[menu isKindOfClass:VIMLiveDeviceMenu.class]?((VIMLiveDeviceMenu *)menu).deviceKind:menu.identifier;
@@ -4827,6 +4824,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(error)VIMPresentError(error,self.window);
     }];
 }
+- (NSString *)machineIdentifier {return SessionKey(self.machine);}
 - (BOOL)supportsRetinaDisplay {return !self.machine.windowsGuest&&VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);}
 - (BOOL)windowsGuest {return self.machine.windowsGuest;}
 - (BOOL)dynamicResolutionEnabled {
@@ -4856,17 +4854,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     session.displayView.nearestNeighborScaling=[session.displayScalingFilter isEqual:@"nearest"];
-    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
 }
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     [session syncWindowsRefreshRate];
-    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
 }
 + (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     if(session.dynamicResolutionEnabled){session.lastRequestedSize=NSZeroSize;[session scheduleResize];}
-    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
 }
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
@@ -4893,7 +4888,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL next=!self.dynamicResolutionEnabled;
     NSError *error=nil;
     if(![self.machine saveSettings:@{@"DynamicResolutionEnabled":@(next)} error:&error]){VIMPresentError(error,self.window);return;}
-    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
     if(next){self.lastRequestedSize=NSZeroSize;[self scheduleResize];}
 }
 - (void)resetToRecommendedWindowSize:(id)sender {
@@ -4917,7 +4911,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!self.task.running||self.machine.windowsGuest) {
         if(![self.machine saveSettings:settings error:&error]){completion(nil,error);return;}
         self.displayMode=mode;self.retinaEnabled=![mode isEqual:@"scaled"];
-        [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
         if(self.task.running&&self.machine.windowsGuest){self.lastRequestedSize=NSZeroSize;[self scheduleResize];}
         completion(nil,nil);return;
     }
@@ -4941,7 +4934,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [self.log writeData:[@"\n[Virtual Intel Mac] Host-assembled Big Sur selected its desktop display mode.\n" dataUsingEncoding:NSUTF8StringEncoding]];
             self.hostAssemblyDisplayBootstrap=NO;
             if(saveError)failure=saveError;
-            [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
         } else {self.lastRequestedSize=NSZeroSize;[self scheduleResize];}
         completion(observed,failure);
         [self refreshGuestStatus];
@@ -5421,7 +5413,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.restart-to-change-networks", @"Restart to change networks");alert.informativeText=VIMLocalized(@"session.your-network-selection-is-saved-and-will-take-effect-the", @"Your network selection is saved and will take effect the next time this virtual Mac starts. Its current connection stays active until then.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(alert,window,nil);completion(nil);
     } else [self setNetworkConnected:connected machine:machine completion:completion];
-    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
 }
 - (void)toggleDeviceToolbar:(id)sender {
     NSString *key=[@"VIMExpandedToolbar-" stringByAppendingString:SessionKey(self.machine)];[NSUserDefaults.standardUserDefaults setBool:![self deviceToolbarExpanded] forKey:key];[self installWindowControls:self.task.running];
@@ -5529,7 +5520,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     void (^save)(NSError *)=^(NSError *failure){
         NSError *error=failure;
         if(!error)[machine saveCollectionEdit:VIMImageSlotEdit(slot,expected,path) error:&error];
-        if(!error)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
         completion(error);
     };
     void (^apply)(NSError *)=^(NSError *error){
