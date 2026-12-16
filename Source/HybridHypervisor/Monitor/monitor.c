@@ -10368,9 +10368,9 @@ static void do_lsl_lar(bool is_lsl) {
     c->spsr |= NZCV_Z;
 }
 
-#define HLT_POLL_STEP_TICKS 120u  // 5 us initial step on rapid (<100 us) wakeups
-#define HLT_POLL_MAX_TICKS  960u  // 40 us max adaptive poll window (covers SMP IPIs & GPU completions with 2.5x lower worst-case burn)
-#define HLT_FAST_WAKE_TICKS 2400u // < 100 us sleep grows poll; >= 100 us resets to 0 for zero idle burn
+#define HLT_POLL_STEP_TICKS 240u  // 10 us initial step on rapid (<100 us) wakeups
+#define HLT_POLL_MAX_TICKS  2400u // 100 us max adaptive poll window of the 24 MHz counter
+#define HLT_FAST_WAKE_TICKS 2400u // < 100 us sleep grows poll; >= 100 us decays poll gradually (>>= 1)
 static bool retry_unknown_code_fetch(void) {
     // See engine_code_fetch_can_retry: a stale fetch of translated code that
     // another vCPU has just written. Re-synchronize this executing alias and
@@ -10627,7 +10627,7 @@ static void mon_sync_body(void) {
                                     u32 grown = me->hlt_poll_ticks ? me->hlt_poll_ticks * 2u : HLT_POLL_STEP_TICKS;
                                     me->hlt_poll_ticks = grown > HLT_POLL_MAX_TICKS ? HLT_POLL_MAX_TICKS : grown;
                                 } else {
-                                    me->hlt_poll_ticks = 0;
+                                    me->hlt_poll_ticks >>= 1;
                                 }
                             }
                         }
