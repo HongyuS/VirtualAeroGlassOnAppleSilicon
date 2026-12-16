@@ -60,8 +60,6 @@ static FlagDeopt *flag_deopt;
 static u32 pc_map_used[2] = {0, (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)};
 static u32 flag_deopt_used[2] = {0, (OFF_FLAG_DEOPT2 - OFF_FLAG_DEOPT) / sizeof(FlagDeopt)};
 static u32 *cc_cursor[2];
-static u32 *cc_zeroed_to[2];
-static u32 *cc_dirty_end[2];
 static u32 *island_cursor[3]; // 0 = Part 0 bank A (OFF_STUBS), 1 = Part 0 bank B (OFF_STUBS_0B), 2 = Part 1 (OFF_STUBS2)
 static u32 shared_hash_used;
 int cur_part;
@@ -138,7 +136,6 @@ static u64 frame_first_cr3_count;
 #define PAGE_HEADS (1u << 18)
 static u32 *page_head[2]; // by x86 page number, modulo PAGE_HEADS, split by part: block index + 1
 static u32 view_head[MAX_VIEWS]; // block index + 1
-static void ensure_code_cleared(int part, u32 *cursor);
 
 static inline u32 page_slot(u64 va) { return (u32)(va >> 12) & (PAGE_HEADS - 1); }
 
@@ -3989,7 +3986,6 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     }
     cur_part = KEY_PART(key);
     cc_skip_stubs(cur_part);
-    ensure_code_cleared(cur_part, cc_cursor[cur_part]);
     tr_cc = cc_cursor[cur_part];
     int count = 0;
     u64 pc = rip, page = rip & ~0xfffULL, frame;
@@ -4063,7 +4059,6 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         key = view;
         cur_part = 1;
         cc_skip_stubs(1);
-        ensure_code_cleared(1, cc_cursor[1]);
         tr_cc = cc_cursor[1];
     }
 
@@ -7907,8 +7902,6 @@ void tr_init(const TrConfig *config) {
     tr_cc = cc_base;
     cc_cursor[0] = cc_base;
     cc_cursor[1] = cc_base + CC_PART2_WORD;
-    cc_zeroed_to[0] = cc_dirty_end[0] = cc_cursor[0];
-    cc_zeroed_to[1] = cc_dirty_end[1] = cc_cursor[1];
     island_cursor[0] = cc_base + (OFF_STUBS - OFF_CC + STUBS_RESERVED_BYTES) / 4;
     island_cursor[1] = cc_base + (OFF_STUBS_0B - OFF_CC + STUBS_RESERVED_BYTES) / 4;
     island_cursor[2] = cc_base + (OFF_STUBS2 - OFF_CC + STUBS_RESERVED_BYTES) / 4;
@@ -8114,7 +8107,6 @@ void tr_lookup_tail(uint64_t site, uint64_t target) {
         return;
     cur_part = (u32)(s - cc_base) >= CC_PART2_WORD; // in reach of its site
     cc_skip_stubs(cur_part);
-    ensure_code_cleared(cur_part, cc_cursor[cur_part]);
     tr_cc = cc_cursor[cur_part];
     u32 *tail = tr_cc;
     i64 dt = tail - s;
@@ -8678,24 +8670,9 @@ static void clear_islands(int part) {
     island_cursor[2] = isl_base;
 }
 
-// Keep at least 256 KB of zeroed (UDF) + icache-invalidated guard words strictly ahead of cursor
-// so speculative prefetch past a newly emitted block can never reach stale code from a prior epoch,
-// without paying a ~50 ms stop-the-world icache flush across 250 MB during code cache reset.
-static void ensure_code_cleared(int part, u32 *cursor) {
-    if (cc_zeroed_to[part] >= cc_dirty_end[part])
-        return;
-    const size_t guard_words = (256u << 10) / 4;
-    const size_t chunk_words = (1024u << 10) / 4;
-    u32 *need = cursor + guard_words;
-    if (need <= cc_zeroed_to[part])
-        return;
-    u32 *target = cc_zeroed_to[part] + chunk_words;
-    if (target < need)
-        target = need;
-    if (target > cc_dirty_end[part])
-        target = cc_dirty_end[part];
-    clear_code_range(part, cc_zeroed_to[part], target);
-    cc_zeroed_to[part] = target;
+static void clear_code(int part, u32 *from, u32 *to) {
+    clear_code_range(part, from, to);
+    clear_islands(part);
 }
 
 void tr_flush_parked(bool everything) {
@@ -8736,25 +8713,24 @@ void tr_flush_parked(bool everything) {
     // membership bits remain a valid superset of any surviving Part 0 view-hash entries.
     if (everything)
         membership_clear_all();
-    // Schedule lazy zero+icache clearing of the reused span, immediately priming a 1 MB
-    // UDF guard ahead of the reset cursor while vCPUs are parked.
-    if (cc_cursor[1] > cc_dirty_end[1])
-        cc_dirty_end[1] = cc_cursor[1];
-    clear_islands(1);
+    // Return the entire reused span to zeros (UDF #0) and invalidate icache
+    // while all vCPUs are parked. A core may prefetch past the cursor before
+    // the next translation lands there; on Apple M3/M4 (H15/H16, CTR_EL0.DIC=1),
+    // a remote vCPU can enter a newly translated block via an OP_CALL return
+    // direct link (`b P`) without passing through `_stub_lookup` or executing
+    // ISB (see monitor-code-fault.h). Leaving prior-epoch ARM64 instructions in
+    // place past a lazy guard lets that stale fetch execute silently instead of
+    // trapping UDF #0 -> retry_unknown_code_fetch() -> ISB (proven by the
+    // PCMark 7 .NET JIT 0xc0000005 minidump on Apple M4 Max).
+    clear_code(1, cc_base + CC_PART2_WORD, cc_cursor[1]);
     cc_cursor[1] = cc_base + CC_PART2_WORD;
-    cc_zeroed_to[1] = cc_cursor[1];
-    ensure_code_cleared(1, cc_cursor[1]);
     if (everything) {
-        if (cc_cursor[0] > cc_dirty_end[0])
-            cc_dirty_end[0] = cc_cursor[0];
-        clear_islands(0);
+        clear_code(0, cc_base, cc_cursor[0]);
         if (cfg.priv) {
             memset(cfg.priv + OFF_SHARED_HASH, 0, SHARED_HASH_BYTES);
             shared_hash_used = 0;
         }
         cc_cursor[0] = cc_base;
-        cc_zeroed_to[0] = cc_cursor[0];
-        ensure_code_cleared(0, cc_cursor[0]);
     }
     hblock_count[1] = 0;
     last_tr_block = NULL;
