@@ -1,6 +1,6 @@
 # Windows 7 Aero Glass Architecture
 
-This document summarizes the key architectural mechanisms enabling **zero-hack Windows 7 SP1 x64/x86 WDDM 1.1 Aero Glass** and **D3D8 / D3D9Ex / D3D10.1 / D3D11 hardware acceleration** on Apple silicon via `HybridHypervisor`, `QEMU`, `virglrenderer`, built-in `DXMT v0.81` (or optional pure-`arm64` user-supplied `Apple D3DMetal 4.0b4+`), and `Metal`.
+This document summarizes the key architectural mechanisms enabling **zero-hack Windows 7 SP1 x64/x86 WDDM 1.1 Aero Glass** and **D3D8 / D3D9Ex / D3D10.1 / D3D11 hardware acceleration** on Apple silicon via `HybridHypervisor`, `QEMU`, `virglrenderer`, built-in **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt) @ [a6921ad](https://github.com/HongyuS/dxmt/commit/a6921addf2d0c5b09de12cb2421fbfdc0acb4e0b), or optional pure-`arm64` user-supplied `Apple D3DMetal 4.0b4+`), and `Metal`.
 
 ---
 
@@ -20,7 +20,7 @@ Windows 7 Guest (x86_64 under HybridHypervisor 2.3)
         ▼
 macOS Host (pure arm64, zero Rosetta 2)
   ├── QEMU (virtio-vga-gl, blob=true, hostmem=2G, phase-locked ns refresh timer)
-  │     ├── virgl_render_server (NPT_BACKEND=dxmt -> libdxmt-native [v0.81, built-in default]
+  │     ├── virgl_render_server (NPT_BACKEND=dxmt -> libdxmt-native [HongyuS/dxmt neptune, built-in default]
   │     │                        or NPT_BACKEND=d3dmetal -> libd3dmetal-native [MIT] -> user-supplied Apple D3DMetal 4.0b4+)
   │     └── SHM-backed linear MTLTexture export (VIRGL_RESOURCE_FD_SHM)
   └── Virtual Aero Glass.app (VIMDisplayConnection -> VIMMetalView CAMetalLayer)
@@ -57,7 +57,7 @@ When `dxgkrnl` creates the desktop primary allocation itself, `pCreateAllocation
 
 - **Shared texture export**: When `(gr->base.bind & VIRGL_BIND_SHARED) != 0`, `virglrenderer` (`vrend_metal.m`) creates a 256-byte row-aligned linear `MTLTexture` backed by macOS POSIX shared memory (`shm_open` with a short name `< 31` chars) and exports it via `VIRGL_RESOURCE_FD_SHM`.
 - **`fstat` size query**: On macOS, `lseek(..., SEEK_END)` returns `ESPIPE` on POSIX `shm_open` file descriptors; `proxy_context_attach_resource` uses `fstat()` to query the backing size cleanly.
-- **Built-in DXMT (`NPT_BACKEND=dxmt`, default)**: Fetched directly from the dedicated LGPL-2.1-or-later native fork [`HongyuS/dxmt`](https://github.com/HongyuS/dxmt) (`neptune` branch, based on `3Shain/dxmt` `v0.81` + `utmapp/dxmt` native ABI), providing `R32G32B32_*` Texture1D/2D emulation with synthetic alpha=1.0 on typeless float SRVs, cross-dimension `CopySubresourceRegion`, multi-slot / indexed VS & GS Stream Output, zero-viewport SO Metal validation safety, safe immediate-context teardown, and Apple Silicon DX11 CB/GS/tessellation optimizations — with zero LGPL DXMT patch code stored in this MIT repository.
+- **Built-in DXMT (`NPT_BACKEND=dxmt`, default)**: Fetched directly from the dedicated LGPL-2.1-or-later native fork [HongyuS/dxmt](https://github.com/HongyuS/dxmt) ([neptune](https://github.com/HongyuS/dxmt/tree/neptune) branch @ [a6921ad](https://github.com/HongyuS/dxmt/commit/a6921addf2d0c5b09de12cb2421fbfdc0acb4e0b), based on [3Shain/dxmt v0.81](https://github.com/3Shain/dxmt/releases/tag/v0.81) + [utmapp/dxmt](https://github.com/utmapp/dxmt) native ABI), providing `R32G32B32_*` Texture1D/2D emulation with synthetic alpha=1.0 on typeless float SRVs, cross-dimension `CopySubresourceRegion`, multi-slot / indexed VS & GS Stream Output, zero-viewport SO Metal validation safety, safe immediate-context teardown, and Apple Silicon Tier 1–3 DX11 optimizations (CB suballocation, queue-wide `MTLResidencySet`, two-pass TBDR `StoreActionDontCare`/`MultisampleResolve`, `airconv` LLVM & narrow-varying passes, wide GS Object TG, and packed-strip tessellation) — with zero LGPL DXMT patch code stored in this MIT repository.
 - **Optional Pure-ARM64 Apple D3DMetal 4.0b4+ (`NPT_BACKEND=d3dmetal`)**: Dynamically loads the MIT-licensed `libd3dmetal-native.dylib` bridge shim, which in turn `dlopen`s a user-supplied, native `arm64` Apple `D3DMetal.framework` (`>= 4.0b4`, validated across all 5 Mach-O binaries, `LC_SOURCE_VERSION`, and `LC_BUILD_VERSION` `minos`). Apple's proprietary `D3DMetal.framework` is never bundled or redistributed; `dmn_com_hooks.cpp` guards upstream D3DMetal 4.0b4 NULL-IB draw and Buffer-RTV/DSV SIGSEGVs and swizzles shared-texture creation for linear scanout export.
 
 ---
@@ -66,7 +66,7 @@ When `dxgkrnl` creates the desktop primary allocation itself, `pCreateAllocation
 
 - **WDDM 1.1 sync fallback**: `npt_renderer_virtgpu_win32.c` avoids WDDM 1.2+ `D3DKMTSignalSynchronizationObject2` (`Flags.EnqueueCpuEvent`), which fails with `0xc000000d` on Windows 7, falling back to `D3DDDI_CPU_NOTIFICATION` sync objects for `virtgpu_drain` and cross-process shared surfaces.
 - **Version-bounded callback tables**: `tritonCreateDevice` copies `D3DDDI_DEVICECALLBACKS` bounded strictly by `pArgs->Interface` so WDDM 1.1 runtimes never trigger out-of-bounds reads past the Win7 callback struct size.
-- **D3D9Ex-on-D3D11 Bridge (`tritonDDI9*.c`)**: Translates D3D9Ex DDI calls (used by `winsat formal`, DWM shared surface redirection, VMR9/DXVA2 video playback, WPF, and DX9 games) onto an internal Neptune D3D11 device inside `neptune_umd.dll` / `neptune_umd_x86.dll`, including SM2/SM3 → SM4 DXBC shader translation and zero-IPC shared-memory command rings.
+- **D3D9Ex-on-D3D11 Bridge (`tritonDDI9*.c`)**: Translates D3D9Ex DDI calls (used by `winsat formal`, DWM shared surface redirection, VMR9/DXVA2 video playback, WPF, and DX9 games) onto an internal Neptune D3D11 device inside `neptune_umd.dll` / `neptune_umd_x86.dll`, including SM2/SM3 → SM4 DXBC shader translation, zero-IPC shared-memory command rings for DXMT, and wire-compatible `UpdateSubresource1` `CopyFlags` (`COPY_DISCARD` / `COPY_NO_OVERWRITE`) + `512K/256K/512K` dynamic rings with `fastPresentStreak` hysteresis for non-external-buffer backends (Apple D3DMetal).
 - **Static CRT (`/MT`)**: Both x64 and x86 UMDs link statically against the MSVC CRT so they depend only on core Win7 system DLLs (`KERNEL32.dll`, `USER32.dll`, `GDI32.dll`).
 
 ---
