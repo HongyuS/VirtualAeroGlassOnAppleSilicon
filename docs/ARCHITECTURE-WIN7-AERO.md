@@ -7,7 +7,7 @@ This document summarizes the key architectural mechanisms enabling **zero-hack W
 ## 1. End-to-End Graphics & Compositing Data Path
 
 ```text
-Windows 7 Guest (x86_64 under HybridHypervisor 2.3)
+Windows 7 Guest (x86_64 & native 32-bit x86 under HybridHypervisor 2.3)
   ├── DWM (dwm.exe / dwmcore.dll, D3D10.1 FL 10_1)
   ├── D3D11 / D3D10.1 / D3D10 / D3D9Ex Apps (x64 & x86 WOW64)
   │     │
@@ -75,4 +75,12 @@ When `dxgkrnl` creates the desktop primary allocation itself, `pCreateAllocation
 
 - **Phase-locked nanosecond refresh**: QEMU `ui/console.c` uses a nanosecond `DisplayState.gui_timer` (`timer_new_ns`) so fractional refresh intervals such as 120 Hz (`8.333 ms`) or 75 Hz (`13.333 ms`) do not drift or beat against 1 ms integer truncation.
 - **EDID / DisplayID propagation**: Host display refresh settings (`Auto / 60 / 75 / 90 / 120 / 144 Hz`) propagate through QEMU `virtio-gpu` EDID/DisplayID blocks into `viogpu3d.sys`, with high-resolution waitable timers in `FlipThread` avoiding Windows 7's default 15.625 ms `KeSetTimer` quantization.
-- **Non-blocking Metal presentation**: `VIMMetalView` supports asynchronous `nextDrawable` acquisition off the AppKit main thread and disables `CAMetalLayer.displaySyncEnabled` during `inLiveResize` so window resizing stays responsive.
+- **Non-blocking Metal presentation & DPI sync**: `VIMMetalView` supports asynchronous `nextDrawable` acquisition off the AppKit main thread, disables `CAMetalLayer.displaySyncEnabled` during `inLiveResize`, and detects ProMotion refresh rates via `NSScreen` (`maximumFramesPerSecond` / `minimumRefreshInterval`) first before falling back to `CVDisplayLink`. Auto-Fit logical target dimensions persist across refresh/Retina switches, and optional Windows DPI sync updates `LogPixels` (100% / 125% / 150%) through `vag-agent`.
+
+---
+
+## 7. Guest Integration & Modern HTTPS (`COM2` + WebDAV)
+
+- **Driverless COM2 `vag-agent` (v1.2)**: Runs inside the interactive Windows user session over standard `isa-serial` COM2 (JSON-Lines, zero third-party VirtIO-serial drivers). `InstallTools.bat` registers `VAGGuestAgent` at `/SC ONLOGON /RL LIMITED` so mapped `Z:` WebDAV drives stay visible to non-elevated Windows Explorer.
+- **Least-privilege on-demand elevation**: Privileged operations (`sync-clock` after macOS host wake or VM pause/resume, and `apply-tls-fix` for Schannel TLS 1.2 + bundled Root CA installation via `InstallTLSFix.bat`) delegate to on-demand `NT AUTHORITY\SYSTEM` (`S-1-5-18`) Scheduled Tasks (`VAGClockSync`, `VAGApplyTLSFix`) registered with an authenticated-user invoke ACL.
+- **Zero-copy WebDAV & drag-and-drop**: Host `VIMSharedFolderServer` serves shared folders (`Z:`) and zero-copy drag-and-drop transfer tokens over localhost WebDAV Class 2 (with reversible Win32 filename sanitization, progress reporting, and cancel/rollback), falling back automatically to backpressure-controlled COM2 inline chunks when WebDAV is unavailable.

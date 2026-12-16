@@ -3,7 +3,7 @@
 This guide covers building the complete **Virtual Aero Glass** stack from source:
 
 1. **Windows 7 Guest Drivers & Guest Agent** (x64 & x86 `viogpu3d.sys`, `neptune_umd.dll`, `neptune_umd_x86.dll`, `vag-agent.exe`, `vag-agent-x86.exe`) on Windows.
-2. **macOS Host Runtime** (`ANGLE`, `libepoxy`, `DXMT`, `virglrenderer`, `HybridHypervisor`, `QEMU`) on Apple silicon.
+2. **macOS Host Runtime** (`ANGLE`, `libepoxy`, `DXMT`, `d3dmetal-native`, `virglrenderer`, `HybridHypervisor`, `QEMU`) on Apple silicon.
 3. **Self-Contained `Virtual Aero Glass.app` + `VirtualAeroGlass.dmg` / `.zip` + `VirtualAeroGlassTools.iso`** release bundle.
 
 > [!NOTE]
@@ -99,18 +99,20 @@ python3 Source/scripts/build-win7-guest-tools-iso.py \
   --drivers-x86 Source/Build/Win7-Drivers/pkg58200-x86 \
   --agent Source/Build/Win7-Drivers/agent/vag-agent.exe \
   --agent-x86 Source/Build/Win7-Drivers/agent/vag-agent-x86.exe \
+  --version-json-out Source/Build/Win7-Drivers/VirtualAeroGlassTools.version.json \
   --output Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso
 ```
 
-The script automatically extracts the public X.509 certificate from `viogpu3d.cat` into `cert/WDKTestCert.cer` inside the ISO so `InstallTools.bat` can trust it automatically in the guest.
+The script automatically extracts the public X.509 certificate from `viogpu3d.cat` into `cert/WDKTestCert.cer`, bundles `InstallTools.bat`, `InstallTLSFix.bat`, and trusted Root CA certificates (`certs/root_*.cer`, sourced from `--root-certs` or macOS `/etc/ssl/cert.pem`, or omitted with `--no-root-certs`), and writes `GuestToolsVersion.json` metadata when `--version-json-out` is passed.
 
 ### 3.3 Build & Package `Virtual Aero Glass.app`
 ```bash
 python3 Source/scripts/build-app --fresh-release \
-  --guest-tools-iso Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso
+  --guest-tools-iso Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso \
+  --tools-version-json Source/Build/Win7-Drivers/VirtualAeroGlassTools.version.json
 ```
 
-This produces `Virtual Aero Glass.app`, `VirtualAeroGlass.zip`, `VirtualAeroGlass.dmg` (via [`build-dmg.py`](../Source/scripts/build-dmg.py) when present), `release-manifest.json`, and `SHA256SUMS`.
+This produces `Virtual Aero Glass.app`, `VirtualAeroGlass.zip`, `VirtualAeroGlass.dmg` (via [`build-dmg.py`](../Source/scripts/build-dmg.py), or skip with `--skip-dmg`), `release-manifest.json`, and `SHA256SUMS`. Pass `--marketing-version`, `--build-number`, and `--release-tag` to inject release version metadata, and `--update-signing-key` / `--update-public-key-spki` to sign update manifests (see [CI-SIGNING.md](./CI-SIGNING.md)).
 
 Or build an unsigned/ad-hoc `.app` directly into `Source/Build/Products/Virtual Aero Glass.app`:
 ```bash
@@ -124,7 +126,7 @@ python3 Source/scripts/build-app --configuration Release \
 
 ## 4. Troubleshooting Notes
 
-- **Missing UCRT on Windows 7 SP1**: Stock Windows 7 lacks Windows 10 Universal CRT (`api-ms-win-crt-*.dll`). Every Windows guest binary (`neptune_umd.dll`, `neptune_umd_x86.dll`, `vag-agent.exe`, `d3dprobe.exe`) **must** be linked with `/MT` (`-Db_vscrt=mt` in Meson).
+- **Missing UCRT on Windows 7 SP1**: Stock Windows 7 lacks Windows 10 Universal CRT (`api-ms-win-crt-*.dll`). Every Windows guest binary (`neptune_umd.dll`, `neptune_umd_x86.dll`, `vag-agent.exe`, `vag-agent-x86.exe`, `d3dprobe.exe`) **must** be linked with `/MT` (`-Db_vscrt=mt` in Meson).
 - **`Inf2Cat` date rejection**: `Inf2Cat.exe` fails if `DriverVer` in `viogpu3d.inf` is ahead of the build host's UTC clock. `build-win7-drivers.ps1` and `pack-driver.ps1` default to the current UTC date.
 - **Ad-hoc signed `.app` Gatekeeper prompt**: Builds signed with `--signing-identity -` (without a Developer ID certificate) may trigger macOS quarantine warnings when downloaded. Clear quarantine attributes once with:
   ```bash

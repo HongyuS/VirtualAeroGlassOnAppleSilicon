@@ -1,6 +1,6 @@
 # Windows 7 D3D / Aero Probes & Three-Channel Harness
 
-Diagnostic tools and test harness for the Windows 7 x64 WDDM display driver (`viogpu3d.sys` + `neptune_umd.dll`).
+Diagnostic tools and test harness for the Windows 7 x64 & x86 WDDM display driver (`viogpu3d.sys` + `neptune_umd.dll` / `neptune_umd_x86.dll`).
 
 ## Guest Probes
 
@@ -41,7 +41,7 @@ For full DirectX 8 / 9 / 9Ex / 10 / 10.1 / 11 / DXGI conformance testing across 
 | `install-win7-agent.ps1` | Registers `win7-agent.ps1` as a persistent elevated `ONLOGON` Scheduled Task (`VAGWin7Agent`) and optionally trusts `wdk-test.cer` |
 | `win7-ctl.py` | Unified 3-channel host CLI (`status`, `screenshot`, `click`, `key`, `type`, `exec`, `stage-pkg`, `install-pkg`, `wait-agent`, `logs`, `collect`) |
 | `build-kmd.cmd` | Builds `viogpu3d.sys` via MSBuild inside the VMPal build VM |
-| `pack-driver.ps1` | Packages `viogpu3d.inf` + KMD + x64/x86 UMD + services, runs `Inf2Cat /os:7_X64`, and signs with `WDKTestCert` |
+| `pack-driver.ps1` | Packages `viogpu3d.inf` + KMD + x64/x86 UMD + services, runs `Inf2Cat` (`/os:7_X64` or `/os:7_X86`), and signs with `WDKTestCert` (see `Source/scripts/build-win7-drivers.ps1` for full dual-arch builds) |
 | `capture-dwm-debug.ps1` | Captures `OutputDebugString` via DBWIN while restarting `uxsms` |
 | `kmt-probe.ps1` | Calls `D3DKMTOpenAdapterFromHdc` and `D3DKMTQueryAdapterInfo` per info type |
 | `dwm-trace.cmd` | Captures `Microsoft-Windows-Dwm-Core` ETW trace during `uxsms` restart |
