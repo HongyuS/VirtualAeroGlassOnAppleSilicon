@@ -4366,9 +4366,10 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
                 continue;
             }
             if (exec_same64 && d->level == 0 && (t[i] & PTE_X_MARK)) {
-                // Only X_A/X_D/X_RW or software bits changed (e.g., XNU pmap_clear_refmod); the page stays
-                // present, executable, with identical X_US and physical frame. Drop only the data shadow PTE
-                // and preserve PTE_X_MARK so live code translations survive without HC_VIEW_INVALIDATE_VA.
+                // Only X_A (0->1)/X_D/X_RW or software bits changed; the page stays
+                // present, executable, with identical X_US and physical frame (X_A 1->0 working-set aging
+                // is excluded so PTE_X_MARK is invalidated and future fetches re-set X_A). Drop only the
+                // data shadow PTE and preserve PTE_X_MARK so live code translations survive without HC_VIEW_INVALIDATE_VA.
                 u64 v = t[i];
                 t[i] = PTE_X_MARK;
                 if (v & 1) {
@@ -4523,7 +4524,8 @@ static void pt_write_range(u64 gpa, const u8 *buf, u32 len) {
                 me->pt_old_valid = true;
                 bool same64 = c->pte_same64 && (old == val);
                 u64 exec_mask = c->hybrid ? (X_P | X_US | X_NX | X_ADDR) : (X_P | X_US | X_NX | X_A | X_ADDR);
-                bool exec_same64 = !same64 && ((old ^ val) & exec_mask) == 0 && (val & X_P) && !(val & X_NX);
+                bool exec_same64 = !same64 && ((old ^ val) & exec_mask) == 0 && (val & X_P) && !(val & X_NX) &&
+                                   !((old & X_A) && !(val & X_A));
                 pt_slot_changed_impl(gpa, same64, exec_same64);
             }
         } else {
@@ -6330,7 +6332,8 @@ static void handle_data_abort(bool lower) {
                 me->pt_old_valid = !is_legacy32();
                 bool same64 = !is_nonpae32() && c->pte_same64 && (old == val);
                 u64 exec_mask = c->hybrid ? (X_P | X_US | X_NX | X_ADDR) : (X_P | X_US | X_NX | X_A | X_ADDR);
-                bool exec_same64 = !is_nonpae32() && !same64 && ((old ^ val) & exec_mask) == 0 && (val & X_P) && !(val & X_NX);
+                bool exec_same64 = !is_nonpae32() && !same64 && ((old ^ val) & exec_mask) == 0 && (val & X_P) && !(val & X_NX) &&
+                                   !((old & X_A) && !(val & X_A));
                 pt_slot_changed_impl(w.gpa & ~7ULL, same64, exec_same64);
                 arm_finish(&a, 0);
                 mon_unlock();
@@ -6356,7 +6359,8 @@ static void handle_data_abort(bool lower) {
                     bool same32 = c->pte_same64 && (old32 == val32);
                     bool exec_same32 = false;
                     if (c->hybrid && !same32 && !(w.gpa & 7) &&
-                        ((old32 ^ val32) & (X_P | X_US | 0xFFFFF000u)) == 0 && (val32 & X_P)) {
+                        ((old32 ^ val32) & (X_P | X_US | 0xFFFFF000u)) == 0 && (val32 & X_P) &&
+                        !((old32 & X_A) && !(val32 & X_A))) {
                         u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
                         exec_same32 = (full & X_P) && !(full & X_NX);
                     }
@@ -6409,8 +6413,10 @@ static void handle_data_abort(bool lower) {
                     bool exec_same = false;
                     if (!is_nonpae32()) {
                         if (wide_atomic) {
-                            exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX);
-                        } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P)) {
+                            exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX) &&
+                                        !((old & X_A) && !(next & X_A));
+                        } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P) &&
+                                   !((old & X_A) && !(next & X_A))) {
                             u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
                             exec_same = (full & X_P) && !(full & X_NX);
                         }
@@ -6459,8 +6465,10 @@ static void handle_data_abort(bool lower) {
                     bool exec_same = false;
                     if (!is_nonpae32()) {
                         if (wide) {
-                            exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX);
-                        } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P)) {
+                            exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX) &&
+                                        !((old & X_A) && !(next & X_A));
+                        } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P) &&
+                                   !((old & X_A) && !(next & X_A))) {
                             u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
                             exec_same = (full & X_P) && !(full & X_NX);
                         }
