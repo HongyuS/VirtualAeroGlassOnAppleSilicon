@@ -625,6 +625,22 @@ static void emit_alu(const Insn *in, int live) {
     int sz = in->sz, sf = sz == 8, alu = in->sub;
     bool narrow = sz < 4, wb = alu != ALU_CMP && alu != ALU_TEST;
     bool mem = !in->rm_reg;
+
+    // Fast path: narrow (8/16-bit) sbb r, r (AL..R15B, AH/CH/DH/BH, AX..R15W) -> 2..4 ARM64 insns, zero AD clobber!
+    if (narrow && alu == ALU_SBB && !mem && !in->has_imm &&
+        in->reg == in->rm && in->high_reg == in->high_rm) {
+        if (live & F_A)
+            mov_reg(1, R_AF, XZR);
+        if (live & F_NZCV)
+            adc(0, 1, 1, S2, XZR, XZR); // sbcs wS2, wzr, wzr (exact N,Z,C,V and wS2 = -CF)
+        else
+            adc(0, 1, 0, S2, XZR, XZR); // sbc wS2, wzr, wzr
+        if (live & (F_P | F_A))
+            mov_reg(0, R_PF, S2);
+        gpr_write(in->reg, sz, in->high_reg, S2);
+        return;
+    }
+
     Addr a = {0};
     if (mem) {
         a = addr_prepare(in, sz);
