@@ -122,6 +122,36 @@ static inline void fabs_d(int dd, int dn) { E(0x1E60C000u | (u32)dn << 5 | (u32)
 static inline void fmadd_d(int dd, int dn, int dm, int da) { E(0x1F400000u | (u32)dm << 16 | (u32)da << 10 | (u32)dn << 5 | (u32)dd); }
 static inline void fmsub_d(int dd, int dn, int dm, int da) { E(0x1F408000u | (u32)dm << 16 | (u32)da << 10 | (u32)dn << 5 | (u32)dd); }
 static inline void fcmp_d(int dn, int dm) { E(0x1E602000u | (u32)dm << 16 | (u32)dn << 5); }
+static inline void fcsel_d(int dd, int dn, int dm, int cond) {
+    E(0x1E600C00u | (u32)dm << 16 | (u32)cond << 12 | (u32)dn << 5 | (u32)dd);
+}
+
+// ARM64 condition codes for FCMOVcc reg 0..2 (x86 CF = !ARM_C, ZF = ARM_Z):
+//   DA (esc==2): 0=B(LO), 1=E(EQ), 2=BE(LS)
+//   DB (esc==3): 0=NB(HS), 1=NE(NE), 2=NBE(HI)
+static const u8 k_fcmov_arm_cc[2][3] = {
+    {3, 0, 9},
+    {2, 1, 8},
+};
+
+// Branch past FCMOVU/FCMOVNU move body when x86 PF condition is NOT met.
+// Clobbers tmp0 and tmp1 (tmp0 only when tr_has_cssc). Preserves NZCV, PFR, AFR.
+static u32 *emit_fcmov_skip_pf(int esc, int tmp0, int tmp1) {
+    if (tr_has_cssc) {
+        ubfx(0, tmp0, PFR, 0, 8);
+        cnt(0, tmp0, tmp0); // bit 0 == 0 iff even parity (PF==1), 1 iff odd parity (PF==0)
+        u32 *skip = tr_cc;
+        tbz(esc == 2 ? 1 : 0, tmp0, 0, 0); // DA(U): skip if odd (bit0==1); DB(NU): skip if even (bit0==0)
+        return skip;
+    }
+    logic_sh(0, 2, 0, tmp0, PFR, PFR, 1, 4);
+    ubfx(0, tmp0, tmp0, 0, 4);
+    movimm(tmp1, 0x9669);
+    var_shift(0, 1, tmp1, tmp1, tmp0); // bit 0 == 1 iff even parity (PF==1), 0 iff odd parity (PF==0)
+    u32 *skip = tr_cc;
+    tbz(esc == 3 ? 1 : 0, tmp1, 0, 0); // DA(U): skip if bit0==0; DB(NU): skip if bit0==1
+    return skip;
+}
 static inline void scvtf_d_w(int dd, int wn) { E(0x1E620000u | (u32)wn << 5 | (u32)dd); }
 static inline void scvtf_d_x(int dd, int xn) { E(0x9E620000u | (u32)xn << 5 | (u32)dd); }
 static inline void frintn_d(int dd, int dn) { E(0x1E644000u | (u32)dn << 5 | (u32)dd); }
@@ -1770,6 +1800,82 @@ static bool try_fast_reg(const Insn *in) {
         return true;
     }
 
+    // DA/DB C0..DF: FCMOVB, FCMOVE, FCMOVBE, FCMOVU, FCMOVNB, FCMOVNE, FCMOVNBE, FCMOVNU
+    if ((esc == 2 || esc == 3) && reg <= 3 && tr_x87_mode != X87_MODE_ACCURATE) {
+        SlowList sl = {.n = 0};
+        emit_x87_guard(&sl);
+        emit_st_phys_nonempty(S0, 0, &sl);
+        if (rm != 0) {
+            emit_st_phys_nonempty(AD, rm, &sl);
+
+            u32 *skip_move;
+            if (reg < 3) {
+                skip_move = tr_cc;
+                b_cond(k_fcmov_arm_cc[esc == 3][reg] ^ 1, 0);
+            } else {
+                skip_move = emit_fcmov_skip_pf(esc, S1, S2);
+            }
+
+            // Move taken: copy fp_d/d(8+AD) -> ST(0) when src double-cached, else preserve exact 80-bit mm/fp_exp.
+            if (tr_x87_resident) {
+                movimm(S5, 1);
+                var_shift(0, 0, S5, S5, AD);
+                logic_reg(0, 0, 0, S2, 9, S5);
+            } else {
+                ldst(1, 8, S4, (Addr){.base = CTX, .imm = offsetof(EngineCtx, x87_fast)});
+                movimm(S5, 1);
+                var_shift(0, 0, S5, S5, AD);
+                logic_reg(0, 0, 0, S2, S4, S5);
+            }
+            u32 *use_80 = tr_cc;
+            cbz(0, 0, S2, 0);
+
+            if (tr_x87_resident) {
+                res_dyn_xfer(0, V_S0, AD);
+                res_dyn_xfer(1, S0, V_S0);
+                movimm(S5, 1);
+                var_shift(0, 0, S5, S5, S0);
+                logic_reg(0, 1, 0, 9, 9, S5);
+            } else {
+                add_reg(1, 0, 0, S1, CTX, AD, 3);
+                ldst(1, 8, S2, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_d)});
+                add_reg(1, 0, 0, S1, CTX, S0, 3);
+                ldst(0, 8, S2, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_d)});
+                movimm(S5, 1);
+                var_shift(0, 0, S5, S5, S0);
+                logic_reg(0, 1, 0, S4, S4, S5);
+                ldst(0, 8, S4, (Addr){.base = CTX, .imm = offsetof(EngineCtx, x87_fast)});
+            }
+            u32 *copy_done = tr_cc;
+            b_rel(0);
+
+            patch_cbz_here(use_80);
+            add_reg(1, 0, 0, S1, CTX, AD, 3);
+            ldst(1, 8, S2, (Addr){.base = S1, .imm = offsetof(EngineCtx, mm)});
+            add_reg(1, 0, 0, S1, CTX, S0, 3);
+            ldst(0, 8, S2, (Addr){.base = S1, .imm = offsetof(EngineCtx, mm)});
+            add_reg(1, 0, 0, S1, CTX, AD, 1);
+            ldst(1, 2, S2, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_exp)});
+            add_reg(1, 0, 0, S1, CTX, S0, 1);
+            ldst(0, 2, S2, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_exp)});
+            emit_clear_cached_bit(S0);
+
+            patch_b(copy_done);
+            if (reg < 3)
+                patch_cbz_here(skip_move);
+            else
+                *skip_move |= ((u32)(tr_cc - skip_move) & 0x3fffu) << 5;
+        }
+        bfi(0, sr, XZR, 25, 1); // clear FSW.C1
+        emit_commit_sw();
+        u32 *done = tr_cc;
+        b_rel(0);
+        patch_slow(&sl);
+        call_monitor(in);
+        patch_b(done);
+        return true;
+    }
+
     // DE D9 (FCOMPP) / DA E9 (FUCOMPP)
     if ((esc == 6 && m == 0xD9) || (esc == 2 && m == 0xE9)) {
         SlowList sl = {.n = 0};
@@ -2140,6 +2246,7 @@ typedef struct {
     u8 committed_valid;
     u8 committed_valid_known;
     u8 vreg_map[8];    // logical slot p currently stored in d(8 + vreg_map[p])
+    bool c1_dirty;     // pending FSW.C1 clear (w8[25])
     bool s3_pg_valid;
     u32 s3_pg;
     bool s2_valid;
@@ -2326,6 +2433,7 @@ static bool x87_insn_foldable(const Insn *in) {
         if (esc == 1 && (m == 0xE0 || m == 0xE1)) return true; // FCHS/FABS
         if (esc == 5 && reg == 0) return true; // FFREE ST(i)
         if (esc == 5 && (reg == 2 || reg == 3)) return true; // FST/FSTP ST(i)
+        if ((esc == 2 || esc == 3) && reg <= 3) return tr_x87_mode != X87_MODE_ACCURATE && (tr_x87_fold_mask & 4u) != 0; // FCMOVcc
         if ((esc == 6 && m == 0xD9) || (esc == 2 && m == 0xE9)) return (tr_x87_fold_mask & 4u) != 0; // FCOMPP/FUCOMPP
         if ((esc == 3 || esc == 7) && (reg == 5 || reg == 6)) return (tr_x87_fold_mask & 4u) != 0; // FCOMI*
         if ((esc == 0 && (reg == 2 || reg == 3)) || (esc == 5 && (reg == 4 || reg == 5))) return (tr_x87_fold_mask & 4u) != 0; // FCOM*
@@ -2436,6 +2544,10 @@ static void xf_sync_w8_w9(X87FoldState *xf) {
         xf->committed_valid &= (u8)~vclr;
         xf->committed_valid_known |= vclr;
     }
+    if (xf->c1_dirty) {
+        bfi(0, 8, XZR, 25, 1);
+        xf->c1_dirty = false;
+    }
 }
 
 typedef struct {
@@ -2509,6 +2621,13 @@ static bool x87_dry_run_step(const Insn *in, int *top, u8 sym[8], u8 entry_req[8
                 sym[t] = SYM_FREE;
                 *top = (t + 1) & 7;
             }
+            return true;
+        }
+        if ((esc == 2 || esc == 3) && reg <= 3) { // FCMOVcc
+            u8 s = (u8)((t + rm) & 7);
+            if (sym[t] == SYM_FREE || sym[s] == SYM_FREE) return false;
+            if (sym[t] == SYM_UNK) { sym[t] = SYM_OCC; entry_req[t] = 1; *entry_valid |= (u8)(1u << t); }
+            if (sym[s] == SYM_UNK) { sym[s] = SYM_OCC; entry_req[s] = 1; *entry_valid |= (u8)(1u << s); }
             return true;
         }
         if ((esc == 6 && m == 0xD9) || (esc == 2 && m == 0xE9)) { // FCOMPP/FUCOMPP
@@ -2660,7 +2779,7 @@ static bool build_x87_fold_plan_ex(const Insn *list, int idx, int count, const b
                     rel_depth++;
                 } else if (esc == 1 && m >= 0xE8 && m <= 0xEE) {
                     rel_depth++;
-                } else if (esc == 1 && reg == 1) {
+                } else if ((esc == 1 && reg == 1) || ((esc == 2 || esc == 3) && reg <= 3)) {
                     int n = -rel_depth + rm + 1;
                     if (n > max_needed) max_needed = n;
                 } else if (esc == 1 && (m == 0xE0 || m == 0xE1 || m == 0xE4 || m == 0xFA || m == 0xFC)) {
@@ -2931,6 +3050,10 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         if (esc == 8 || (esc == 1 && m == 0xD0))
             return;
         if (esc == 7 && m == 0xE0) { // FNSTSW AX (always reflect xf->cur_top directly)
+            if (xf->c1_dirty) {
+                bfi(0, 8, XZR, 25, 1);
+                xf->c1_dirty = false;
+            }
             lsr_imm(0, S0, 8, 16);
             if (xf->cur_top == 0) {
                 bfi(0, S0, XZR, 11, 3);
@@ -3036,12 +3159,28 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
             fmov_d_x(V_S1, XZR);
             xf->s2_valid = false;
             emit_fcom_body_regs(xf->cur_top, d0, V_S1, false, preserve_nzcv);
+            xf->c1_dirty = false;
+            return;
+        }
+        if ((esc == 2 || esc == 3) && reg <= 3) { // FCMOVcc
+            if (rm != 0) {
+                int d0 = xf_d(xf, 0), di = xf_d(xf, rm);
+                if (reg < 3) {
+                    fcsel_d(d0, di, d0, k_fcmov_arm_cc[esc == 3][reg]);
+                } else {
+                    u32 *skip = emit_fcmov_skip_pf(esc, S0, S1);
+                    fmov_d(d0, di);
+                    *skip |= ((u32)(tr_cc - skip) & 0x3fffu) << 5;
+                }
+            }
+            xf->c1_dirty = true;
             return;
         }
         if ((esc == 6 && m == 0xD9) || (esc == 2 && m == 0xE9)) { // FCOMPP / FUCOMPP
             int d0 = xf_d(xf, 0), d1 = xf_d(xf, 1);
             xf->s2_valid = false;
             emit_fcom_body_regs(xf->cur_top, d0, d1, false, preserve_nzcv);
+            xf->c1_dirty = false;
             u8 p0 = xf->cur_top, p1 = (u8)((p0 + 1) & 7);
             xf->cur_tags &= (u8)~((1u << p0) | (1u << p1));
             xf->cur_tag_known |= (u8)((1u << p0) | (1u << p1));
@@ -3077,6 +3216,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
             int d0 = xf_d(xf, 0), di = xf_d(xf, rm);
             xf->s2_valid = false;
             emit_fcom_body_regs(xf->cur_top, d0, di, false, preserve_nzcv);
+            xf->c1_dirty = false;
             if (reg & 1) {
                 u8 p0 = xf->cur_top;
                 xf->cur_tags &= (u8)~(1u << p0);
@@ -3245,6 +3385,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         if (reg == 2 || reg == 3) {
             xf->s2_valid = false;
             emit_fcom_body_regs(xf->cur_top, d0, V_S1, false, preserve_nzcv);
+            xf->c1_dirty = false;
             if (reg == 3) {
                 u8 p0 = xf->cur_top;
                 xf->cur_tags &= (u8)~(1u << p0);
@@ -3304,6 +3445,10 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
         return;
     }
     if (in->sub == 5 && reg == 7) { // FNSTSW m16
+        if (xf->c1_dirty) {
+            bfi(0, 8, XZR, 25, 1);
+            xf->c1_dirty = false;
+        }
         xf->ea_valid[1] = false;
         Addr a = addr_prepare(in, 2);
         lsr_imm(0, S0, 8, 16);
