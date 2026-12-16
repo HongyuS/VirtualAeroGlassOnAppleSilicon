@@ -3,6 +3,7 @@
 #import "VIMMachineSettings.h"
 #import "VIMSettingsIcon.h"
 #import "VIMMachine.h"
+#import "VIMMachineCollections.h"
 #import "VIMCPUBackend.h"
 #import "VIMGuestProductImage.h"
 #import "VIMSession.h"
@@ -121,6 +122,7 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 
 @interface VIMConfigurationWindow : NSWindowController <NSToolbarDelegate,NSTableViewDelegate,NSTableViewDataSource,NSTextFieldDelegate,NSTextViewDelegate,NSWindowDelegate,NSTabViewDelegate>
 @property VIMMachine *machine;
+@property NSDictionary *renderValues;
 @property(copy) void (^completion)(void);
 @property NSString *section;
 @property NSInteger hardwareIndex;
@@ -255,7 +257,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)dealloc {[NSNotificationCenter.defaultCenter removeObserver:self];}
 - (void)sessionStateChanged:(NSNotification *)notification {
-    VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];if(fresh)self.machine=fresh;
+    VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];
+    if([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])self.machine=fresh;
     if(!self.window.firstResponder||![self.window.firstResponder isKindOfClass:NSTextView.class]){
         self.guestUsername=[NSUserDefaults.standardUserDefaults stringForKey:[@"VIMGuestUsername-" stringByAppendingString:self.machine.URL.path]]?:@"";
         [self render];
@@ -263,7 +266,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)packageRelocated:(NSNotification *)note {
     if(![note.userInfo[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])return;
-    VIMMachine *fresh=[VIMMachine loadURL:note.userInfo[@"URL"] error:nil];if(fresh)self.machine=fresh;
+    VIMMachine *fresh=[VIMMachine loadURL:note.userInfo[@"URL"] error:nil];
+    if([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])self.machine=fresh;
     self.window.title=[NSString stringWithFormat:VIMLocalized(@"ui.configuration", @"“%@” Configuration"),self.machine.name];[self render];
 }
 - (void)readStorageSizes {
@@ -313,7 +317,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (NSButton *)toggle:(NSString *)key title:(NSString *)title {
     NSButton *button=[NSButton checkboxWithTitle:title target:self action:@selector(saveToggle:)];
-    button.identifier=key;id value=self.machine.editableConfiguration[key];
+    button.identifier=key;id value=(self.renderValues?:self.machine.editableConfiguration)[key];
     button.state=value?[value boolValue]:([@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled"] containsObject:key]?NSControlStateValueOn:NSControlStateValueOff);
     self.fields[key]=button;return button;
 }
@@ -333,7 +337,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSStackView *identity=[NSStackView stackViewWithViews:@[mark,os]];identity.spacing=8;
     NSScrollView *description=[NSScrollView new];description.borderType=NSBezelBorder;description.hasVerticalScroller=YES;description.autohidesScrollers=YES;
     self.descriptionEditor=[[NSTextView alloc] initWithFrame:NSMakeRect(0,0,450,54)];self.descriptionEditor.font=[NSFont systemFontOfSize:13];self.descriptionEditor.richText=NO;
-    self.descriptionEditor.textContainerInset=NSMakeSize(4,4);self.descriptionEditor.delegate=self;self.descriptionEditor.string=self.machine.editableConfiguration[@"Description"]?:@"";
+    self.descriptionEditor.textContainerInset=NSMakeSize(4,4);self.descriptionEditor.delegate=self;self.descriptionEditor.string=(self.renderValues?:self.machine.editableConfiguration)[@"Description"]?:@"";
     description.documentView=self.descriptionEditor;self.descriptionEditor.autoresizingMask=NSViewWidthSizable;
     [description.heightAnchor constraintEqualToConstant:58].active=YES;
     NSTextField *descriptionLabel=[NSTextField labelWithString:VIMLocalized(@"settings.description", @"Description:")];
@@ -379,7 +383,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSStackView *row=[NSStackView stackViewWithViews:@[total,right]];row.alignment=NSLayoutAttributeTop;row.spacing=8;[right.widthAnchor constraintEqualToAnchor:row.widthAnchor constant:-88].active=YES;return row;
 }
 - (NSView *)hardware {
-    NSDictionary *c=self.machine.editableConfiguration;
+    NSDictionary *c=self.renderValues?:self.machine.editableConfiguration;
     if(self.hardwareIndex==0) {
 #if defined(__arm64__)
         BOOL appleSilicon=YES;
@@ -793,7 +797,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSString *key=files?@"FileSharingEnabled":@"SSHEnabled";
     NSString *portKey=files?@"FileSharingPort":@"SSHPort";
     NSDictionary *ports=VIMSuggestedForwardPorts(self.machine.URL.URLByDeletingLastPathComponent,self.machine.URL);
-    NSNumber *port=self.machine.editableConfiguration[portKey]?:ports[portKey];
+    NSNumber *port=(self.renderValues?:self.machine.editableConfiguration)[portKey]?:ports[portKey];
     NSButton *enabled=[self toggle:key title:files?VIMLocalized(@"settings.allow-connections-to-this-virtual-mac-s-shared-files", @"Allow connections to this virtual machine’s shared files"):VIMLocalized(@"settings.allow-ssh-connections-to-this-virtual-mac", @"Allow SSH connections to this virtual machine")];
     NSString *address=files?[VIMSMBService URLForMachine:self.machine].absoluteString:
         [NSString stringWithFormat:@"ssh -p %@ -l '%@' 127.0.0.1",port,self.guestUsername];
@@ -846,7 +850,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     return VIMColumn(views);
 }
 - (NSView *)windowsFileSharingPane {
-    NSArray<NSDictionary *> *sharedFolders=[self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[];
+    NSDictionary *c=self.renderValues?:self.machine.editableConfiguration;
+    NSArray<NSDictionary *> *sharedFolders=[c[@"SharedFolders"] isKindOfClass:NSArray.class]?c[@"SharedFolders"]:@[];
     NSMutableArray *views=[NSMutableArray new];
     [views addObject:VIMText(VIMLocalized(@"settings.zero-config-shared-folders", @"Shared Folders"),YES)];
     [views addObject:VIMText(VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."),NO)];
@@ -858,9 +863,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSTextField *nameLabel=VIMText([NSString stringWithFormat:@"%@ (%@)",name,path.stringByAbbreviatingWithTildeInPath],NO);
         nameLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;nameLabel.maximumNumberOfLines=1;nameLabel.toolTip=path;
         NSButton *roCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.read-only", @"Read-Only") target:self action:@selector(toggleSharedFolderReadOnly:)];
-        roCheck.state=ro?NSControlStateValueOn:NSControlStateValueOff;roCheck.tag=(NSInteger)idx;
+        roCheck.state=ro?NSControlStateValueOn:NSControlStateValueOff;roCheck.cell.representedObject=entry;
         NSButton *removeBtn=[self button:VIMLocalized(@"ui.remove", @"Remove") action:@selector(removeSharedFolder:)];
-        removeBtn.tag=(NSInteger)idx;
+        removeBtn.cell.representedObject=entry;
         NSStackView *row=[NSStackView stackViewWithViews:@[nameLabel,roCheck,removeBtn]];
         row.spacing=8;row.alignment=NSLayoutAttributeCenterY;
         [views addObject:row];
@@ -917,7 +922,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)toggleAdvancedSharing:(id)sender {
     [self.window makeFirstResponder:nil];if(self.invalidField)return;
     BOOL files=self.hardwareIndex==0;NSString *key=files?@"FileSharingEnabled":@"SSHEnabled",*portKey=files?@"FileSharingPort":@"SSHPort";
-    NSDictionary *c=self.machine.editableConfiguration;
+    NSDictionary *c=self.renderValues?:self.machine.editableConfiguration;
     NSButton *allowed=[NSButton checkboxWithTitle:files?VIMLocalized(@"settings.allow-connections-to-shared-files", @"Allow connections to shared files"):VIMLocalized(@"settings.allow-ssh-connections", @"Allow SSH connections") target:nil action:nil];allowed.state=c[key]?[c[key] boolValue]:YES;
     NSNumber *port=c[portKey]?:VIMSuggestedForwardPorts(self.machine.URL.URLByDeletingLastPathComponent,self.machine.URL)[portKey];
     NSTextField *field=[NSTextField textFieldWithString:port.stringValue];[field.widthAnchor constraintEqualToConstant:100].active=YES;
@@ -1038,6 +1043,14 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)render {
     if(self.maintenanceWindow)return;
+    // Show one consistent projection and identify any blocked pending group
+    // once, even when a pane builds several controls from that projection.
+    NSError *error=nil;
+    self.renderValues=[self.machine editableConfigurationWithError:&error];
+    @try { [self renderWithSettingsError:error]; }
+    @finally { self.renderValues=nil; }
+}
+- (void)renderWithSettingsError:(NSError *)error {
     // AppKit can finish laying out an outgoing table during a section switch.
     // Retire its callbacks before replacing the body; each table also owns
     // its immutable row model instead of consulting the new section's list.
@@ -1048,7 +1061,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     CGFloat width=660;
     NSRect frame=self.window.frame;CGFloat top=NSMaxY(frame);[self.window setContentSize:NSMakeSize(width,height)];frame=self.window.frame;frame.origin.y=top-NSHeight(frame);[self.window setFrame:frame display:YES];
     self.fields=[NSMutableDictionary dictionary];self.descriptionEditor=nil;VIMConfigurationDocument *content=[VIMConfigurationDocument new];content.drawsWindowBackground=YES;self.window.contentView=content;
-    self.feedback=VIMText(@"",NO);self.feedback.textColor=NSColor.systemRedColor;
+    self.feedback=VIMText(error.localizedDescription?:@"",NO);self.feedback.textColor=NSColor.systemRedColor;
     self.feedback.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:self.feedback];
     CGFloat left=24;
     if(![self.section isEqual:@"General"]) {
@@ -1074,12 +1087,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         // table, which makes the newly selected row immediately turn inactive.
         [self.window makeFirstResponder:table];
         if([self.section isEqual:@"Sharing"]) {
-            self.feedback.hidden=YES;
+            self.feedback.hidden=!error;
+            if(error) [NSLayoutConstraint activateConstraints:@[
+                [self.feedback.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:left],
+                [self.feedback.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
+                [self.feedback.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12]]];
             NSView *tabs=[self sharing];tabs.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:tabs];
             [NSLayoutConstraint activateConstraints:@[[tabs.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:left],
                 [tabs.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
                 [tabs.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
-                [tabs.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12]]];
+                [tabs.bottomAnchor constraintEqualToAnchor:(error?self.feedback.topAnchor:content.bottomAnchor) constant:-12]]];
             [content layoutSubtreeIfNeeded];
             return;
         }
@@ -1119,7 +1136,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [pane.bottomAnchor constraintEqualToAnchor:document.bottomAnchor constant:-6]]];
     if(hasRestore) {
         NSButton *restore=[self button:VIMLocalized(@"settings.restore-defaults", @"Restore Defaults") action:@selector(restoreDefaults:)];restore.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:restore];
-        [NSLayoutConstraint activateConstraints:@[[restore.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-32],[restore.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-30]]];
+        [NSLayoutConstraint activateConstraints:@[[restore.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-32],[restore.bottomAnchor constraintEqualToAnchor:self.feedback.topAnchor constant:-14]]];
     }
     if([self.section isEqual:@"General"]) {
         [content layoutSubtreeIfNeeded];
@@ -1350,48 +1367,28 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)microphone:(id)sender {
     [VIMMachineSettings requestMicrophoneAccessFromWindow:self.window];
 }
+- (void)commitSharedFolderEdit:(VIMCollectionEdit)edit {
+    NSError *error=nil;
+    if([self.machine saveCollectionEdit:edit error:&error]) {
+        if(self.completion)self.completion();
+        [VIMSession sharedFoldersChangedForMachine:self.machine];
+    } else VIMPresentError(error,self.window);
+    [self render];
+}
 - (void)addSharedFolder:(id)sender {
     NSOpenPanel *panel=[NSOpenPanel openPanel];
     panel.canChooseFiles=NO;panel.canChooseDirectories=YES;panel.allowsMultipleSelection=NO;
     panel.prompt=VIMLocalized(@"settings.share-folder-prompt", @"Share Folder");
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if(response!=NSModalResponseOK||!panel.URL.path.length)return;
-        NSString *path=panel.URL.path;
-        NSString *baseName=panel.URL.lastPathComponent.length?panel.URL.lastPathComponent:@"Shared";
-        NSMutableArray *existing=[([self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[]) mutableCopy];
-        for(NSDictionary *entry in existing)if([entry[@"Path"] isEqualToString:path])return;
-        NSString *name=baseName;NSUInteger suffix=2;
-        while(YES) {
-            BOOL collision=NO;
-            for(NSDictionary *entry in existing)if([entry[@"Name"] isEqualToString:name]){collision=YES;break;}
-            if(!collision)break;
-            name=[NSString stringWithFormat:@"%@ %lu",baseName,(unsigned long)suffix++];
-        }
-        [existing addObject:@{@"Name":name,@"Path":path,@"ReadOnly":@NO}];
-        if([self commitSettings:@{@"SharedFolders":[existing copy]}]) {
-            [VIMSession sharedFoldersChangedForMachine:self.machine];
-            [self render];
-        }
+        [self commitSharedFolderEdit:VIMAddSharedFolder(panel.URL)];
     }];
 }
 - (void)toggleSharedFolderReadOnly:(NSButton *)sender {
-    NSMutableArray *existing=[([self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[]) mutableCopy];
-    if(sender.tag<0||sender.tag>=(NSInteger)existing.count)return;
-    NSMutableDictionary *entry=[existing[(NSUInteger)sender.tag] mutableCopy];
-    entry[@"ReadOnly"]=@(sender.state==NSControlStateValueOn);
-    existing[(NSUInteger)sender.tag]=[entry copy];
-    if([self commitSettings:@{@"SharedFolders":[existing copy]}]) {
-        [VIMSession sharedFoldersChangedForMachine:self.machine];
-    }
+    [self commitSharedFolderEdit:VIMChangeSharedFolder(sender.cell.representedObject,@(sender.state==NSControlStateValueOn))];
 }
 - (void)removeSharedFolder:(NSButton *)sender {
-    NSMutableArray *existing=[([self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[]) mutableCopy];
-    if(sender.tag<0||sender.tag>=(NSInteger)existing.count)return;
-    [existing removeObjectAtIndex:(NSUInteger)sender.tag];
-    if([self commitSettings:@{@"SharedFolders":[existing copy]}]) {
-        [VIMSession sharedFoldersChangedForMachine:self.machine];
-        [self render];
-    }
+    [self commitSharedFolderEdit:VIMChangeSharedFolder(sender.cell.representedObject,nil)];
 }
 @end
 

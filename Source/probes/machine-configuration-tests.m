@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "VIMMachine.h"
+#import "VIMMachineCollections.h"
 #import "VIMGuestFamilies.h"
 #import "VIMCPUBackend.h"
 #import "VIMInstallerAssembly.h"
@@ -8,6 +9,106 @@
 #include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
+
+static NSMutableArray<NSString *> *machineValidationTrace;
+#define VIM_TRACE_RULE(key) [machineValidationTrace addObject:(key)]
+#import "VIMMachineValidation.h"
+#undef VIM_TRACE_RULE
+
+void VIMRecordSettingRule(NSString *key) {
+    [machineValidationTrace addObject:key];
+}
+
+@interface VIMMachine (PublicationProbe)
+- (BOOL)publishPendingForLaunch:(BOOL)launch result:(VIMSettingsResult *)result error:(NSError **)error;
+@end
+
+@interface InterleavedMachine : VIMMachine
+@property(copy) void (^beforePublication)(void);
+@end
+
+@implementation InterleavedMachine
+- (BOOL)publishPendingForLaunch:(BOOL)launch result:(VIMSettingsResult *)result error:(NSError **)error {
+    if (self.beforePublication) self.beforePublication();
+    return [super publishPendingForLaunch:launch result:result error:error];
+}
+@end
+
+@interface WindowsSharingFixture : NSObject
+@property(nonatomic, readonly) NSURL *root;
+@property(nonatomic, readonly) NSURL *addURL;
+@property(nonatomic, readonly) VIMMachine *machine;
+@property(nonatomic, readonly) NSDictionary *snapshot;
+- (instancetype)initWithMachineClass:(Class)machineClass locked:(BOOL)locked;
+- (void)unlock;
+- (void)tearDown;
+@end
+
+@implementation WindowsSharingFixture {
+    int _sessionFD;
+}
+- (instancetype)initWithMachineClass:(Class)machineClass locked:(BOOL)locked {
+    if (!(self = [super init])) return nil;
+    _sessionFD = -1;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *dir = [fm.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSError *error = nil;
+    NSCAssert([fm createDirectoryAtURL:dir withIntermediateDirectories:NO attributes:nil error:&error],
+              @"Create temporary sharing fixture: %@", error);
+    _root = dir.URLByResolvingSymlinksInPath;
+    NSURL *package = [_root URLByAppendingPathComponent:@"Windows 7.vintelmac"];
+    NSURL *online = [_root URLByAppendingPathComponent:@"Online"];
+    NSURL *offline = [_root URLByAppendingPathComponent:@"Offline"];
+    _addURL = [_root URLByAppendingPathComponent:@"Added"];
+    for (NSURL *url in @[online, _addURL, [package URLByAppendingPathComponent:@"State"]]) {
+        NSCAssert([fm createDirectoryAtURL:url withIntermediateDirectories:YES attributes:nil error:&error],
+                  @"Create sharing fixture directory: %@", error);
+    }
+    NSCAssert([@"fixture" writeToURL:[package URLByAppendingPathComponent:@"System.qcow2"]
+                         atomically:YES encoding:NSUTF8StringEncoding error:&error], @"Create disk stub: %@", error);
+    NSDictionary *config = @{
+        @"FormatVersion":@1, @"Identifier":NSUUID.UUID.UUIDString, @"Guest":@"win7",
+        @"CPUCount":@2, @"MemoryMiB":@4096, @"Disk":@"System.qcow2", @"FirmwareSource":@"seabios",
+        @"SSHEnabled":@NO, @"FileSharingEnabled":@NO, @"SSHPort":@2222, @"FileSharingPort":@1445,
+        @"DynamicResolutionEnabled":@NO, @"ClipboardEnabled":@YES, @"NeptuneBackend":@"dxmt",
+        @"SharedFolders":@[
+            @{@"Name":@"Online", @"Path":online.path, @"ReadOnly":@NO},
+            @{@"Name":@"Offline", @"Path":offline.path, @"ReadOnly":@YES}
+        ]
+    };
+    NSCAssert([config writeToURL:[package URLByAppendingPathComponent:@"Machine.plist"] atomically:YES],
+              @"Write Windows 7 configuration");
+    _machine = [machineClass loadURL:package error:&error];
+    NSCAssert(_machine.windowsGuest, @"Load Windows 7 fixture: %@", error);
+    if (locked) {
+        NSURL *lock = [package URLByAppendingPathComponent:@"State/Session.lock"];
+        _sessionFD = open(lock.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        NSCAssert(_sessionFD >= 0 && flock(_sessionFD, LOCK_EX | LOCK_NB) == 0, @"Simulate a live session");
+        NSDictionary *pending = @{@"Settings":@{@"Description":@"Existing edit"}};
+        NSCAssert([pending writeToURL:[package URLByAppendingPathComponent:@"State/PendingConfiguration.plist"]
+                           atomically:YES], @"Seed unrelated pending edit");
+    }
+    return self;
+}
+- (NSDictionary *)snapshot {
+    NSURL *base = [_machine.URL URLByAppendingPathComponent:@"Machine.plist"];
+    NSURL *pending = [_machine.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+    BOOL queued = [NSFileManager.defaultManager fileExistsAtPath:pending.path];
+    return @{@"Launch":_machine.configuration, @"Machine":[NSDictionary dictionaryWithContentsOfURL:base],
+             @"Pending":queued ? [NSDictionary dictionaryWithContentsOfURL:pending] : @{}};
+}
+- (void)unlock {
+    if (_sessionFD < 0) return;
+    close(_sessionFD);
+    _sessionFD = -1;
+}
+- (void)tearDown {
+    [self unlock];
+    NSError *error = nil;
+    NSCAssert([NSFileManager.defaultManager removeItemAtURL:_root error:&error],
+              @"Remove temporary sharing fixture: %@", error);
+}
+@end
 
 static NSURL *Fixture(NSURL *root,NSString *name) {
     NSString *identifier=NSUUID.UUID.UUIDString;
@@ -18,6 +119,425 @@ static NSURL *Fixture(NSURL *root,NSString *name) {
     [@{@"FormatVersion":@1,@"Identifier":identifier,@"Name":name,@"Guest":@"mojave",@"CPUCount":@4,@"MemoryMiB":@4096,
       @"Disk":@"Disks/System.qcow2",@"NVRAM":@"Firmware/NVRAM.fd",@"Firmware":@"Firmware/CODE.fd",@"BootMedia":@"Firmware/EFI.img",@"FirmwareSource":@"application"}
         writeToURL:[URL URLByAppendingPathComponent:@"Machine.plist"] atomically:YES];return URL;
+}
+
+static void CheckSettingValue(NSDictionary *base, NSString *key, id value, BOOL expected) {
+    NSMutableDictionary *candidate = [base mutableCopy];
+    candidate[key] = value;
+    NSError *error = nil;
+    NSDictionary *changes = ValidatedSettings(@{key:value}, base, nil, &error);
+    NSCAssert(SettingsValid(candidate) == expected && (changes != nil) == expected &&
+              (expected ? !error : error.userInfo[@"Setting"] != nil),
+              @"Full and incremental validation disagree with expected %d for %@ = %@ (%@)", expected, key, value, error);
+}
+
+static void TestMachineValidation(void) {
+    NSDictionary *windows = @{@"Guest":@"win7", @"CPUCount":@2, @"MemoryMiB":@4096};
+    NSDictionary *mac = @{@"Guest":@"mojave", @"CPUCount":@2, @"MemoryMiB":@4096};
+    NSDictionary *samples = @{
+        @"CPUCount":@64, @"MemoryMiB":@1048576, @"CPUBackend":@"hybrid", @"X87Mode":@"accurate",
+        @"MouseRegionAccommodation":@"automatic", @"InputReleaseShortcut":@"command-option",
+        @"NetworkMode":@"bridged", @"BridgeInterface":@"en0",
+        @"NetworkConnected":@1, @"MACAddress":@"52:54:00:12:34:56",
+        @"SSHEnabled":@NO, @"SSHPort":@1024, @"FileSharingEnabled":@0, @"FileSharingPort":@65535,
+        @"Description":@"", @"OpticalMedia":@"", @"AdditionalMedia":@[@"", @"/a", @"/b"],
+        @"SharedFolders":@[@{@"Name":@"Offline", @"Path":@"/offline", @"ReadOnly":@1}],
+        @"DisplayMode":@"space", @"DisplayScalingFilter":@"nearest", @"DynamicResolutionEnabled":@0,
+        @"DisplayRefreshRate":@"60", @"NeptuneBackend":@"d3dmetal",
+        @"AudioOutputDevice":@"", @"AudioInputDevice":@"",
+        @"AudioEnabled":@1.0, @"RetinaEnabled":@YES, @"ClipboardEnabled":@1,
+        @"PassthroughOpenGLEnabled":@NO, @"PassPowerStatus":@YES,
+    };
+    NSCAssert([EditableSettingKeys() isEqualToSet:[NSSet setWithArray:samples.allKeys]],
+              @"Every editable setting requires a tested value rule");
+    for (NSString *key in samples) {
+        NSDictionary *base = [key isEqual:@"PassthroughOpenGLEnabled"] ? mac : windows;
+        CheckSettingValue(base, key, samples[key], YES);
+        CheckSettingValue(base, key, NSNull.null, NO);
+    }
+    NSDictionary *package = @{@"FirmwareSource":@"seabios", @"NetworkAdapter":@"rtl8139", @"WindowsGPU":@"vga"};
+    for (NSString *key in package) {
+        NSMutableDictionary *candidate = [windows mutableCopy];
+        candidate[key] = package[key];
+        NSCAssert(SettingsValid(candidate) && !ValidatedSettings(@{key:package[key]}, windows, nil, NULL),
+                  @"Only packages may specify %@", key);
+        candidate[key] = @2;
+        NSCAssert(!SettingsValid(candidate), @"Invalid package-only value for %@", key);
+    }
+    NSCAssert((!SettingsValid(@{@"CPUCount":@1}) && !SettingsValid(@{@"MemoryMiB":@1024})),
+              @"Both CPU count and memory are required");
+    NSError *error = nil;
+    NSDictionary *rejected = ValidatedSettings(@{@"CPUCount":@4, @"PriorityExecutables":@[]}, windows, nil, &error);
+    NSCAssert(!rejected && [error.userInfo[@"Setting"] isEqual:@"PriorityExecutables"],
+              @"An unsupported setting rejects the whole request");
+
+    CheckSettingValue(windows, @"CPUCount", @1, YES);
+    CheckSettingValue(windows, @"MemoryMiB", @1024, YES);
+    CheckSettingValue(windows, @"MACAddress", @"", YES);
+    CheckSettingValue(windows, @"PassPowerStatus", @0.0, YES);
+    CheckSettingValue(mac, @"PassPowerStatus", @NO, YES);
+    NSDictionary *invalid = @{
+        @"CPUCount":@[@0, @65, @1.5, @"2"], @"MemoryMiB":@[@1023, @1048577, @4096.5],
+        @"SSHPort":@[@1023, @65536, @2222.5], @"FileSharingPort":@[@0, @"1445"],
+        @"ClipboardEnabled":@[@2, @"1", @0.5], @"PassPowerStatus":@[@-1, @"true"],
+        @"DynamicResolutionEnabled":@[@2, @"yes"], @"NeptuneBackend":@[@"opengl", @1],
+        @"DisplayRefreshRate":@[@60, @"100"],
+        @"MACAddress":@[@"01:00:00:00:00:00", @"00:00:00:00:00:00"],
+        @"OpticalMedia":@[@"relative.iso"], @"AdditionalMedia":@[@[@"", @"", @"", @""], @[@"relative"]],
+        @"SharedFolders":@[@[@{@"Name":@"..", @"Path":@"/a"}], @[@{@"Name":@"A", @"Path":@"a"}],
+                           @[@{@"Name":@"A/B", @"Path":@"/b"}], @[@{@"Name":@"A", @"Path":@"/a", @"ReadOnly":@2}]],
+    };
+    for (NSString *key in invalid)
+        for (id value in invalid[key]) CheckSettingValue(windows, key, value, NO);
+    NSDictionary *lengths = @{@"Description":@4096, @"BridgeInterface":@64, @"AudioInputDevice":@1024, @"AudioOutputDevice":@1024};
+    for (NSString *key in lengths) {
+        NSString *limit = [@"" stringByPaddingToLength:[lengths[key] unsignedIntegerValue] withString:@"x" startingAtIndex:0];
+        CheckSettingValue(windows, key, limit, YES);
+        CheckSettingValue(windows, key, [limit stringByAppendingString:@"x"], NO);
+    }
+    NSMutableDictionary *legacy = [mac mutableCopy];
+    legacy[@"PassPowerStatus"] = @YES;
+    NSCAssert(SettingsValid(legacy) && !ValidatedSettings(@{@"PassPowerStatus":@YES}, mac, nil, NULL),
+              @"Legacy package reads retain battery values. Enabling requires a Windows guest");
+    legacy = [windows mutableCopy];
+    legacy[@"PassthroughOpenGLEnabled"] = @NO;
+    NSCAssert(SettingsValid(legacy) && !ValidatedSettings(@{@"PassthroughOpenGLEnabled":@NO}, windows, nil, NULL),
+              @"Legacy package reads retain renderer values. Writes require Mojave");
+
+    machineValidationTrace = [NSMutableArray array];
+    NSDictionary *scoped = ValidatedSettings(@{@"NeptuneBackend":@"d3dmetal"}, windows, @{@"SSHEnabled":@[]}, NULL);
+    NSArray *trace = [machineValidationTrace copy];
+    machineValidationTrace = nil;
+    NSCAssert([scoped isEqual:@{@"NeptuneBackend":@"d3dmetal"}] && [trace isEqual:@[@"NeptuneBackend"]],
+              @"Scoped edit must run only its submitted validator, got %@", trace);
+
+    CheckSettingValue(windows, @"SSHEnabled", @YES, NO);
+    CheckSettingValue(windows, @"FileSharingEnabled", @YES, NO);
+    NSDictionary *forwarding = @{@"SSHEnabled":@YES, @"SSHPort":@2222, @"FileSharingEnabled":@YES, @"FileSharingPort":@1445};
+    NSMutableDictionary *base = [windows mutableCopy];
+    [base addEntriesFromDictionary:forwarding];
+    NSDictionary *swap = @{@"SSHPort":@1445, @"FileSharingPort":@2222};
+    NSMutableArray *requests = [NSMutableArray arrayWithObjects:swap, forwarding, nil];
+    for (NSString *key in forwarding) [requests addObject:@{key:forwarding[key]}];
+    for (NSDictionary *request in requests) {
+        machineValidationTrace = [NSMutableArray array];
+        NSDictionary *changes = ValidatedSettings(request, base, nil, NULL);
+        NSArray *tr = machineValidationTrace;
+        machineValidationTrace = nil;
+        NSCAssert([changes isEqual:request] && tr.count == request.count + 1 && [tr.lastObject isEqual:@"Forwarding"],
+                  @"Each forwarding trigger runs the combined dependency once, got %@", tr);
+    }
+    CheckSettingValue(base, @"SSHPort", @1445, NO);
+    CheckSettingValue(base, @"FileSharingPort", @2222, NO);
+    for (NSString *flag in @[@"SSHEnabled", @"FileSharingEnabled"]) {
+        NSDictionary *pending = @{flag:@NO, @"SSHPort":@1445};
+        NSCAssert(!ValidatedSettings(@{flag:@YES}, base, pending, NULL), @"Enabling detects queued conflicts");
+        NSCAssert(ValidatedSettings(@{flag:@NO}, base, pending, NULL), @"Disabled service may share an assigned port");
+    }
+    NSDictionary *bad = @{@"SSHEnabled":@[]};
+    NSCAssert(!ValidatedSettings(@{@"FileSharingPort":@8888}, base, bad, NULL) &&
+              ValidatedSettings(@{@"SSHEnabled":@NO}, base, bad, NULL), @"Bad pending context can be corrected safely");
+    printf("PASS: %lu editable rules, %lu package rules, scoped trace, and forwarding triggers\n",
+           (unsigned long)samples.count, (unsigned long)package.count);
+}
+
+static void TestMachineLifecycle(NSURL *root) {
+    // Publication scope, trace, superseded edit between locks.
+    {
+        WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:InterleavedMachine.class locked:NO];
+        @try {
+            InterleavedMachine *machine = (InterleavedMachine *)fixture.machine;
+            VIMSettingsResult *result = [machine saveSettingsWithResult:@{}];
+            NSCAssert(result.state == VIMSettingsUnchanged && !result.error && ![fixture.snapshot[@"Pending"] count],
+                      @"An empty edit succeeds without writing a queue");
+
+            machineValidationTrace = [NSMutableArray array];
+            result = [machine saveSettingsWithResult:@{@"DynamicResolutionEnabled":@YES}];
+            NSArray *rules = [machineValidationTrace copy];
+            machineValidationTrace = nil;
+            NSCAssert((result.state == VIMSettingsPublished && !result.error &&
+                       [rules isEqual:@[@"DynamicResolutionEnabled", @"DynamicResolutionEnabled"]] &&
+                       [result.previousValues isEqual:@{@"DynamicResolutionEnabled":@NO}]),
+                      @"Staging and stopped publication check only the submitted field, got %@", rules);
+
+            VIMMachine *other = [VIMMachine loadURL:machine.URL error:nil];
+            machine.beforePublication = ^{
+                NSCAssert([other saveSettings:@{@"CPUCount":@8} error:nil],
+                          @"A second writer can acquire both locks between staging and publication");
+            };
+            result = [machine saveSettingsWithResult:@{@"CPUCount":@6}];
+            NSCAssert(result.state == VIMSettingsSuperseded && [result.error.userInfo[@"Setting"] isEqual:@"CPUCount"] &&
+                      [machine.configuration[@"CPUCount"] isEqual:@8] && ![fixture.snapshot[@"Pending"] count],
+                      @"A superseded edit cannot be reported as the published value");
+        } @finally { machineValidationTrace = nil; [fixture tearDown]; }
+    }
+    // Launch lock and verifyLaunchConfiguration:.
+    {
+        WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class locked:NO];
+        @try {
+            VIMMachine *machine = fixture.machine;
+            NSError *error = nil;
+            NSCAssert([machine prepareConfigurationForLaunch:&error], @"Prepare a valid launch");
+            VIMMachine *prepared = [VIMMachine loadURL:machine.URL error:nil];
+            int fd = open([machine.URL URLByAppendingPathComponent:@"State/Session.lock"].fileSystemRepresentation, O_RDWR);
+            NSCAssert(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), @"Hold the real session lock");
+            @try {
+                NSCAssert([prepared verifyLaunchConfiguration:&error] && ![machine prepareConfigurationForLaunch:&error],
+                          @"An unchanged snapshot can start only under its own session lock");
+                NSCAssert([machine saveSettings:@{@"CPUCount":@4} error:nil] && ![prepared verifyLaunchConfiguration:&error],
+                          @"A late queue must not silently start an older snapshot");
+                NSURL *pending = [machine.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+                NSDictionary *invalid = @{@"Settings":@{@"CPUCount":@0}};
+                NSCAssert([invalid writeToURL:pending atomically:YES] && ![prepared verifyLaunchConfiguration:&error] &&
+                          [error.userInfo[@"Setting"] isEqual:@"CPUCount"], @"Name the late invalid setting");
+            } @finally { close(fd); }
+            NSCAssert(![machine prepareConfigurationForLaunch:&error] && [error.userInfo[@"Setting"] isEqual:@"CPUCount"] &&
+                      [machine saveSettings:@{@"CPUCount":@4} error:nil] &&
+                      [machine prepareConfigurationForLaunch:&error], @"Restart succeeds after correction");
+            fd = open([machine.URL URLByAppendingPathComponent:@"State/Session.lock"].fileSystemRepresentation, O_RDWR);
+            NSCAssert(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB), @"Hold the new session lock");
+            @try {
+                NSCAssert(![prepared verifyLaunchConfiguration:&error] && [machine verifyLaunchConfiguration:nil],
+                          @"Detect a newer base even after a second writer retired the late queue");
+            } @finally { close(fd); }
+        } @finally { [fixture tearDown]; }
+    }
+    // Two writers, lock contention, rename and retry.
+    {
+        WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class locked:YES];
+        @try {
+            VIMMachine *first = fixture.machine, *second = [VIMMachine loadURL:first.URL error:nil];
+            NSDictionary *launch = first.configuration;
+            NSURL *pending = [first.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+            NSMutableDictionary *seed = [fixture.snapshot[@"Pending"] mutableCopy];
+            seed[@"Metadata"] = @{@"Revision":@7};
+            NSCAssert(second && [seed writeToURL:pending atomically:YES] && [first rename:@"Queued" error:nil],
+                      @"Seed two writers, a queued description, metadata and a rename");
+            VIMSettingsResult *result = [second saveSettingsWithResult:@{@"DynamicResolutionEnabled":@YES, @"NeptuneBackend":@"d3dmetal"}];
+            NSCAssert((result.state == VIMSettingsQueued && !result.error &&
+                       [result.previousValues isEqual:@{@"DynamicResolutionEnabled":@NO, @"NeptuneBackend":@"dxmt"}]),
+                      @"Live edit records previous values");
+            result = [first saveSettingsWithResult:@{@"Description":@"Revised", @"SSHEnabled":@YES, @"SSHPort":@1445}];
+            NSCAssert(result.state == VIMSettingsQueued && !result.error &&
+                      [result.previousValues[@"Description"] isEqual:@"Existing edit"],
+                      @"Previous values include another writer's pending work");
+            NSDictionary *staged = fixture.snapshot;
+            NSCAssert([staged[@"Pending"][@"Metadata"] isEqual:seed[@"Metadata"]] &&
+                      [staged[@"Pending"][@"RequestedBundleName"] isEqual:@"Queued"] &&
+                      [staged[@"Machine"] isEqual:launch] && [first.configuration isEqual:launch],
+                      @"Staging preserves metadata and launch snapshots");
+            NSData *bytes = [NSData dataWithContentsOfURL:pending];
+            result = [second saveSettingsWithResult:@{@"FileSharingEnabled":@YES, @"CPUCount":@8}];
+            NSCAssert(result.state == VIMSettingsRejected && [result.error.userInfo[@"Setting"] isEqual:@"Forwarding"] &&
+                      [[NSData dataWithContentsOfURL:pending] isEqual:bytes],
+                      @"Queued SSH port blocks a conflicting enable and the entire accompanying CPU edit");
+
+            [fixture unlock];
+            NSURL *lock = [first.URL URLByAppendingPathComponent:@"State/Configuration.lock"];
+            int fd = open(lock.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+            NSCAssert(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0, @"Hold configuration lock");
+            @try {
+                result = [first saveSettingsWithResult:@{@"CPUCount":@8}];
+                NSCAssert(result.state == VIMSettingsRejected && result.error && ![second applyPendingChanges:nil] &&
+                          [[NSData dataWithContentsOfURL:pending] isEqual:bytes] && [fixture.snapshot isEqual:staged],
+                          @"Busy configuration lock prevents staging and publication");
+            } @finally { close(fd); }
+            NSMutableDictionary *expected = [launch mutableCopy];
+            [expected addEntriesFromDictionary:@{@"Description":@"Revised", @"DynamicResolutionEnabled":@YES,
+                @"NeptuneBackend":@"d3dmetal", @"SSHEnabled":@YES, @"SSHPort":@1445}];
+            NSCAssert([first applyPendingChanges:nil] && [first.name isEqual:@"Queued"] &&
+                      [first.configuration isEqual:expected] && ![fixture.snapshot[@"Pending"] count],
+                      @"Retry publishes the complete batch after shutdown");
+            VIMMachine *stale = [VIMMachine loadURL:first.URL error:nil];
+            NSCAssert([stale.configuration isEqual:expected] && [first saveSettings:@{@"CPUCount":@6} error:nil],
+                      @"A second stopped writer starts from the published package");
+            result = [stale saveSettingsWithResult:@{@"ClipboardEnabled":@NO}];
+            [expected addEntriesFromDictionary:@{@"CPUCount":@6, @"ClipboardEnabled":@NO}];
+            NSCAssert(result.state == VIMSettingsPublished && !result.error &&
+                      [[VIMMachine loadURL:first.URL error:nil].configuration isEqual:expected],
+                      @"An older model preserves a newer writer's published edit");
+        } @finally { [fixture tearDown]; }
+    }
+    // Independent pending groups, blocked publication, corrective edit, and macOS battery restriction.
+    {
+        WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class locked:NO];
+        @try {
+            VIMMachine *machine = fixture.machine;
+            NSURL *pending = [machine.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+            NSDictionary *base = machine.configuration;
+            NSMutableDictionary *expected = [base mutableCopy];
+            expected[@"Description"] = @"Independent";
+            for (NSDictionary *bad in @[
+                @{@"DragAndDropEnabled":@YES}, @{@"CPUCount":@0}, @{@"PassthroughOpenGLEnabled":@NO},
+                @{@"SSHEnabled":@YES, @"FileSharingEnabled":@YES, @"SSHPort":@1445},
+                @{@"SharedFolders":@[@{}]}
+            ]) {
+                NSMutableDictionary *values = [bad mutableCopy];
+                values[@"Description"] = expected[@"Description"];
+                NSDictionary *queue = @{@"Settings":values, @"RequestedBundleName":@"Waiting"};
+                NSCAssert([queue writeToURL:pending atomically:YES], @"Write legacy queue");
+                NSData *bytes = [NSData dataWithContentsOfURL:pending];
+                NSError *readError = nil, *publishError = nil;
+                NSCAssert([[machine editableConfigurationWithError:&readError] isEqual:expected] &&
+                          readError.userInfo[@"Setting"] && [machine.configuration isEqual:base],
+                          @"Editor isolates the invalid group %@ and reports it", bad.allKeys);
+                NSCAssert(![machine applyPendingChanges:&publishError] &&
+                          [publishError.userInfo[@"Setting"] isEqual:readError.userInfo[@"Setting"]] &&
+                          [[NSData dataWithContentsOfURL:pending] isEqual:bytes] && [fixture.snapshot[@"Machine"] isEqual:base],
+                          @"No partial publication or relocation when %@ is invalid", bad.allKeys);
+            }
+            NSDictionary *legacy = @{@"Settings":@{@"DynamicResolutionEnabled":@YES, @"ClipboardEnabled":@"bad"},
+                                     @"RequestedBundleName":@"Repaired", @"Metadata":@"keep"};
+            NSCAssert([legacy writeToURL:pending atomically:YES], @"Write mixed pending preferences");
+            VIMSettingsResult *result = [machine saveSettingsWithResult:@{@"Description":@"Independent"}];
+            [expected addEntriesFromDictionary:@{@"DynamicResolutionEnabled":@YES}];
+            NSDictionary *blocked = fixture.snapshot;
+            NSCAssert(result.state == VIMSettingsQueued && result.error.userInfo[@"Setting"] &&
+                      [machine.editableConfiguration isEqual:expected] && [blocked[@"Machine"] isEqual:base] &&
+                      [blocked[@"Pending"][@"Metadata"] isEqual:@"keep"] &&
+                      [blocked[@"Pending"][@"Settings"][@"ClipboardEnabled"] isEqual:@"bad"],
+                      @"Valid work is durable while a bad queued value blocks publication");
+            result = [machine saveSettingsWithResult:@{@"ClipboardEnabled":@NO}];
+            [expected addEntriesFromDictionary:@{@"ClipboardEnabled":@NO}];
+            NSCAssert(result.state == VIMSettingsPublished && !result.error && [machine.name isEqual:@"Repaired"] &&
+                      ![fixture.snapshot[@"Pending"] count] && [[VIMMachine loadURL:machine.URL error:nil].configuration isEqual:expected],
+                      @"Correcting the invalid key publishes the entire queue");
+        } @finally { [fixture tearDown]; }
+
+        NSURL *mac = Fixture(root, @"Battery Replay");
+        VIMMachine *machine = [VIMMachine loadURL:mac error:nil];
+        NSDictionary *queue = @{@"Settings":@{@"PassPowerStatus":@YES, @"ClipboardEnabled":@NO}};
+        NSURL *pending = [mac URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+        NSError *error = nil;
+        NSCAssert([queue writeToURL:pending atomically:YES] && ![machine applyPendingChanges:&error] &&
+                  [error.userInfo[@"Setting"] isEqual:@"PassPowerStatus"] && !machine.editableConfiguration[@"PassPowerStatus"] &&
+                  [machine.editableConfiguration[@"ClipboardEnabled"] isEqual:@NO],
+                  @"Replay enforces the macOS battery restriction independently of clipboard");
+    }
+    // Malformed & unreadable PendingConfiguration.plist preservation, and replaced Machine.plist detection.
+    {
+        WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class locked:NO];
+        @try {
+            VIMMachine *machine = fixture.machine;
+            NSURL *base = [machine.URL URLByAppendingPathComponent:@"Machine.plist"];
+            NSURL *pending = [machine.URL URLByAppendingPathComponent:@"State/PendingConfiguration.plist"];
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSError *pendingError = nil;
+            for (id malformed in @[[@"<plist>" dataUsingEncoding:NSUTF8StringEncoding], @[], @{@"Settings":@[]},
+                                   @{@"RequestedBundleName":@"../escape"}]) {
+                NSCAssert([malformed writeToURL:pending atomically:YES], @"Seed malformed pending file");
+                NSData *bytes = [NSData dataWithContentsOfURL:pending];
+                NSError *error = nil;
+                NSCAssert([[machine editableConfigurationWithError:&error] isEqual:machine.configuration] && error &&
+                          ![machine saveSettings:@{@"CPUCount":@8} error:nil] && ![machine rename:@"Lost" error:nil] &&
+                          ![machine applyPendingChanges:nil] && [[NSData dataWithContentsOfURL:pending] isEqual:bytes],
+                          @"Malformed pending files must survive reads, edits, renames and publication intact");
+                if (!pendingError) pendingError = error;
+            }
+            NSCAssert([fm removeItemAtURL:pending error:nil] &&
+                      [fm createDirectoryAtURL:pending withIntermediateDirectories:NO attributes:nil error:nil],
+                      @"Put an unreadable entry at the queue path");
+            VIMSettingsResult *result = [machine saveSettingsWithResult:@{@"CPUCount":@8}];
+            BOOL directory = NO;
+            NSCAssert(result.state == VIMSettingsRejected && result.error && ![machine applyPendingChanges:nil] &&
+                      [fm fileExistsAtPath:pending.path isDirectory:&directory] && directory,
+                      @"An unreadable entry must never be treated as a missing queue");
+            NSCAssert([fm removeItemAtURL:pending error:nil], @"Restore the fixture");
+            NSDictionary *queue = @{@"Settings":@{@"Description":@"Preserve"}};
+            NSCAssert([queue writeToURL:pending atomically:YES], @"Seed pending work before replacing the base");
+            NSData *bytes = [NSData dataWithContentsOfURL:pending];
+            for (NSDictionary *mutation in @[@{@"FirmwareSource":@"unknown"}, @{@"Identifier":NSUUID.UUID.UUIDString}]) {
+                NSMutableDictionary *replacement = [machine.configuration mutableCopy];
+                [replacement addEntriesFromDictionary:mutation];
+                NSCAssert([replacement writeToURL:base atomically:YES], @"Replace the disk baseline");
+                result = [machine saveSettingsWithResult:@{@"CPUCount":@8}];
+                NSCAssert(result.state == VIMSettingsRejected && result.error &&
+                          ![result.error.localizedDescription isEqual:pendingError.localizedDescription] &&
+                          ![machine rename:@"Lost" error:nil] && ![machine applyPendingChanges:nil] &&
+                          [[NSData dataWithContentsOfURL:pending] isEqual:bytes] && [fixture.snapshot[@"Machine"] isEqual:replacement],
+                          @"Reject a corrupt or different machine without touching either plist");
+            }
+            NSMutableDictionary *external = [machine.configuration mutableCopy];
+            external[@"SSHPort"] = @1445;
+            queue = @{@"Settings":@{@"SSHEnabled":@YES, @"FileSharingEnabled":@YES}};
+            NSCAssert([queue writeToURL:pending atomically:YES] && [external writeToURL:base atomically:YES],
+                      @"A newer valid baseline introduces a conflict only when combined with pending work");
+            NSError *error = nil;
+            NSCAssert(![machine applyPendingChanges:&error] && [error.userInfo[@"Setting"] isEqual:@"Forwarding"] &&
+                      [fixture.snapshot[@"Machine"] isEqual:external] && [fixture.snapshot[@"Pending"] isEqual:queue],
+                      @"Publication rechecks queued dependencies against the latest trusted base");
+            result = [machine saveSettingsWithResult:@{@"FileSharingPort":@2222}];
+            [external addEntriesFromDictionary:queue[@"Settings"]];
+            external[@"FileSharingPort"] = @2222;
+            NSCAssert(result.state == VIMSettingsPublished && !result.error && [machine.configuration isEqual:external],
+                      @"A corrective port edit combines both queued flags with the latest assignment");
+        } @finally { [fixture tearDown]; }
+    }
+    puts("PASS: safe ReadPending, independent pending groups, launch lock, and two-writer staging lifecycle");
+}
+
+static void TestMachineCollections(NSURL *root) {
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class locked:YES];
+    @try {
+        NSError *error = nil;
+        VIMMachine *a = fixture.machine;
+        VIMMachine *b = [VIMMachine loadURL:a.URL error:&error];
+        NSCAssert(b, @"Second writer loads: %@", error);
+        NSDictionary *launch = a.configuration;
+        NSDictionary *online = launch[@"SharedFolders"][0];
+        NSDictionary *offline = @{@"Name":@"aDDeD", @"Path":@"/missing/folder/../backup",
+                                  @"ReadOnly":@YES, @"Metadata":@{@"keep":@42}};
+        NSDictionary *seed = @{@"SharedFolders":@[online, offline]};
+        VIMCollectionEdit add = VIMAddSharedFolder(fixture.addURL);
+        NSCAssert([b saveSettings:seed error:&error] && [a saveCollectionEdit:add error:&error],
+                  @"Add uses the latest list: %@", error);
+        NSArray *entries = b.editableConfiguration[@"SharedFolders"];
+        NSCAssert(entries.count == 3 && [entries[1] isEqual:offline] && [entries[2][@"Name"] isEqual:@"Added-2"] &&
+                  [entries[2][@"Path"] isEqual:fixture.addURL.path],
+                  @"Resolve ASCII name collisions against unavailable shares without changing their paths");
+        // Duplicate path add is a clean no-op.
+        NSCAssert([a saveCollectionEdit:VIMAddSharedFolder(fixture.addURL) error:&error] &&
+                  [b.editableConfiguration[@"SharedFolders"] isEqual:entries],
+                  @"Adding an already-shared path is a no-op");
+
+        VIMCollectionEdit change = VIMChangeSharedFolder(offline, @NO);
+        NSCAssert([b saveCollectionEdit:VIMChangeSharedFolder(online, nil) error:&error] &&
+                  [a saveCollectionEdit:change error:&error], @"Removing a different row must not invalidate a selection: %@", error);
+        NSMutableDictionary *edited = [offline mutableCopy];
+        edited[@"ReadOnly"] = @NO;
+        NSArray *after = @[edited, entries[2]];
+        NSCAssert([b.editableConfiguration[@"SharedFolders"] isEqual:after], @"Keep unrelated edits, order, paths and metadata");
+        NSDictionary *before = fixture.snapshot;
+        NSURL *missing = [root URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSCAssert(![b saveCollectionEdit:VIMChangeSharedFolder(offline, nil) error:&error] &&
+                  [error.userInfo[@"Setting"] isEqual:@"SharedFolders"] &&
+                  ![a saveCollectionEdit:VIMChangeSharedFolder(online, @YES) error:&error] &&
+                  ![b saveCollectionEdit:VIMChangeSharedFolder(edited, @2) error:&error] &&
+                  ![a saveCollectionEdit:VIMAddSharedFolder(missing) error:&error] && [before isEqual:fixture.snapshot],
+                  @"Changed or missing selections and invalid edits leave older queued work intact");
+
+        VIMCollectionEdit insert = VIMImageSlotEdit(3, @"", @"/images/third.iso");
+        NSCAssert([b saveCollectionEdit:VIMImageSlotEdit(1, @"", @"/images/first.iso") error:&error] &&
+                  [a saveCollectionEdit:insert error:&error], @"Independent slots merge across writers: %@", error);
+        NSArray *images = @[@"/images/first.iso", @"", @"/images/third.iso"];
+        NSCAssert([b.editableConfiguration[@"AdditionalMedia"] isEqual:images], @"Retain the earlier slot");
+        before = fixture.snapshot;
+        NSCAssert(![b saveCollectionEdit:insert error:&error] && [before isEqual:fixture.snapshot],
+                  @"Reject changes when the displayed slot has been replaced");
+        NSDictionary *removed = @{@1:@"/images/previous.iso", @3:@"/images/third.iso"};
+        NSCAssert([b saveCollectionEdit:VIMForgetImages(removed) error:&error] &&
+                  [a.editableConfiguration[@"AdditionalMedia"] isEqual:@[@"/images/first.iso"]],
+                  @"Background cleanup skips newer selections and trims cleared slots");
+
+        NSDictionary *queued = a.editableConfiguration;
+        NSCAssert([launch isEqual:a.configuration] && [launch isEqual:b.configuration], @"Launch snapshots stay frozen");
+        [fixture unlock];
+        NSCAssert([b applyPendingChanges:&error] && [[[VIMMachine loadURL:a.URL error:&error] configuration] isEqual:queued],
+                  @"Publish and reopen all independent collection changes: %@", error);
+    } @finally {
+        [fixture tearDown];
+    }
+    puts("PASS: two-writer shared-folder and image-slot edits preserve independent changes and reject stale selections");
 }
 static void CheckModernSetupProfiles(NSURL *root) {
     for(NSString *guest in @[@"mojave",@"catalina",@"bigsur"]){
@@ -296,6 +816,9 @@ int main(int argc,const char **argv) {@autoreleasepool {
         else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMKeepInstallers"];
         return 0;
     }
+    TestMachineValidation();
+    TestMachineLifecycle(root);
+    TestMachineCollections(root);
     CheckUpdateRepairs(root);
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);
@@ -326,12 +849,16 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSCAssert([machine applyPendingChanges:&error],@"Stopped changes publish: %@",error);
     NSCAssert([machine.name isEqual:@"Work Mac"]&&[machine.URL.lastPathComponent isEqual:@"Work Mac.vintelmac"],@"Name is the package filename");
     NSCAssert(!machine.configuration[@"Name"]&&[machine.configuration[@"CPUCount"] isEqual:@8]&&!machine.pendingName,@"No duplicated name; changes persisted");
+    NSCAssert(!machine.configuration[@"SSHPort"]&&!machine.configuration[@"FileSharingPort"]&&
+              !machine.configuration[@"SSHEnabled"]&&!machine.configuration[@"FileSharingEnabled"],
+              @"Ordinary publication leaves legacy network defaults absent");
+    NSCAssert([machine prepareConfigurationForLaunch:&error],@"Explicit prelaunch migration: %@",error);
     NSCAssert([machine.configuration[@"SSHEnabled"] boolValue]&&[machine.configuration[@"FileSharingEnabled"] boolValue]&&
         machine.configuration[@"SSHPort"]&&machine.configuration[@"FileSharingPort"],@"Stopped legacy packages gain persistent local forwarding before launch");
     NSDictionary *networkSnapshot=machine.configuration;
-    NSCAssert([machine applyPendingChanges:&error]&&[machine.configuration isEqual:networkSnapshot],@"Assigned ports remain stable on later starts");
+    NSCAssert([machine prepareConfigurationForLaunch:&error]&&[machine.configuration isEqual:networkSnapshot],@"Assigned ports remain stable on later starts");
     NSCAssert(([machine saveSettings:@{@"SSHEnabled":@NO,@"FileSharingEnabled":@NO} error:&error]),@"Users may opt out");
-    NSCAssert([machine applyPendingChanges:&error]&&![machine.configuration[@"SSHEnabled"] boolValue]&&![machine.configuration[@"FileSharingEnabled"] boolValue],@"Later boots preserve explicit opt-outs");
+    NSCAssert([machine prepareConfigurationForLaunch:&error]&&![machine.configuration[@"SSHEnabled"] boolValue]&&![machine.configuration[@"FileSharingEnabled"] boolValue],@"Later boots preserve explicit opt-outs");
     NSCAssert([machine.configuration[@"Description"] isEqual:@"Personal Mac"]&&[VIMMachine loadURL:machine.URL error:nil],@"Fresh reader accepts nameless configuration");
     NSCAssert([[NSString stringWithContentsOfURL:[machine.URL URLByAppendingPathComponent:@"Disks/System.qcow2"] encoding:NSUTF8StringEncoding error:nil] isEqual:@"fixture"],@"Disk contents untouched");
     VIMMachine *legacy=[VIMMachine loadURL:Fixture(root,@"Mojave") error:nil];NSCAssert([legacy applyPendingChanges:&error]&&[legacy.URL.lastPathComponent isEqual:@"Mojave.vintelmac"]&&!legacy.configuration[@"Name"],@"Legacy migration");

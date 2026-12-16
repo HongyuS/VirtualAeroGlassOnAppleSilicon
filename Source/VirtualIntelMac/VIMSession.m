@@ -6,6 +6,7 @@
 #import "VIMDeviceToolbarControl.h"
 #import "AppDelegate.h"
 #import "VIMMachine.h"
+#import "VIMMachineCollections.h"
 #import "VIMMetalView.h"
 #import "VIMDisplayConnection.h"
 #import "VIMQMPConnection.h"
@@ -96,6 +97,11 @@ static BOOL VIMLaunchedInBackground(void) {
     return [NSProcessInfo.processInfo.arguments containsObject:@"--background"];
 }
 typedef NS_ENUM(NSUInteger,VIMBootOperation) {VIMBootStart,VIMBootPrepare,VIMBootInstall,VIMBootRepair};
+static BOOL VIMLaunchIdentityChanged(NSError **error) {
+    if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:@{
+        NSLocalizedDescriptionKey:VIMLocalized(@"vimmachine.package-replaced", @"A different virtual machine is now at this location. Reopen the correct machine and try again.")}];
+    return NO;
+}
 static NSString *SessionKey(VIMMachine *machine) {return machine.configuration[@"Identifier"]?:machine.URL.URLByResolvingSymlinksInPath.path;}
 static NSString *VIMOptionPath(NSString *path) { return [path stringByReplacingOccurrencesOfString:@"," withString:@",,"]; }
 static NSError *VIMSessionError(NSString *message) {
@@ -1090,8 +1096,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
-    if(![machine applyPendingChanges:error])return NO;
-    machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
     if(!sessions)sessions=[NSMutableDictionary dictionary];
     NSString *key=SessionKey(machine);
     VIMSession *existing=sessions[key];
@@ -1100,11 +1104,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         else { [existing showWindow:nil];[existing.window makeKeyAndOrderFront:nil]; }
         [existing.displayView updateWindowVisibility];[existing updateVMActivity];return YES;
     }
+    if(![machine prepareConfigurationForLaunch:error])return NO;
+    machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
+    if(![machine.configuration[@"Identifier"] isEqual:key])return VIMLaunchIdentityChanged(error);
     NSError *cleanupError=nil;
     [machine retryInstallerCleanup:&cleanupError];
     // Cleanup may have retired routing even when deletion failed. Reload before
     // constructing arguments so a stale library model cannot remount the ISO.
     machine=[VIMMachine loadURL:machine.URL error:error];if(!machine)return NO;
+    if(![machine.configuration[@"Identifier"] isEqual:key])return VIMLaunchIdentityChanged(error);
     // Each boot owns fresh asynchronous transports; only the native window is
     // transferred, so callbacks from an old boot cannot mutate the new one.
     VIMSession *session=[[self alloc] initWithWindow:existing.window];session.machine=machine;
@@ -1363,6 +1371,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(error)*error=VIMSessionError(VIMLocalized(@"session.this-mac-is-already-in-use-or-its-session-lock", @"This Mac is already in use, or its session lock could not be opened. Close its other session before starting it here."));
         return NO;
     }
+    if(![self.machine verifyLaunchConfiguration:error]) {
+        close(self.machineLock);self.machineLock=-1;
+        return NO;
+    }
     char directory[]="/tmp/vim-session.XXXXXX";
     if(!mkdtemp(directory)) {
         close(self.machineLock);self.machineLock=-1;
@@ -1508,10 +1520,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     if(path.length)removed[@(slot)]=path;
                     [session.additionalMedia removeObjectForKey:@(slot)];
                 }
-            NSDictionary *settings=VIMImageClearedSelections(session.machine.editableConfiguration,removed);
-            NSError *failure=nil;
-            if(settings.count&&![session.machine saveSettings:settings error:&failure])VIMPresentError(failure,session.window);
-            if(settings.count)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+            if(removed.count) {
+                NSError *failure=nil;
+                if(![session.machine saveCollectionEdit:VIMForgetImages(removed) error:&failure])VIMPresentError(failure,session.window);
+                else [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+            }
         }
         NSData *json=[NSJSONSerialization dataWithJSONObject:event options:0 error:NULL];
         NSString *line=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
@@ -2450,10 +2463,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     dispatch_async(dispatch_get_main_queue(),^{ [weakSelf.displayView updateWindowVisibility];[weakSelf updateVMActivity]; });
     if(unavailableImages.count) {
-        NSDictionary *settings=VIMImageClearedSelections(self.machine.editableConfiguration,unavailableImages);
         NSError *failure=nil;
-        BOOL forgotten=!settings.count||[self.machine saveSettings:settings error:&failure];
-        if(settings.count)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+        BOOL forgotten=[self.machine saveCollectionEdit:VIMForgetImages(unavailableImages) error:&failure];
+        if(forgotten)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
         NSAlert *alert=[NSAlert new];
         alert.messageText=forgotten?(unavailableImages.count==1?VIMLocalized(@"session.an-unavailable-image-was-disconnected", @"An unavailable image was disconnected"):VIMLocalized(@"session.unavailable-images-were-disconnected", @"Unavailable images were disconnected")):VIMLocalized(@"session.an-image-couldn-t-be-found", @"An image couldn’t be found");
         NSMutableArray *names=[NSMutableArray new];
@@ -5513,7 +5525,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSString *format=path.length?VIMOpticalImageFormat(path,&validation):nil;
     if(path.length&&!format){completion(validation);return;}
     VIMSession *session=sessions[SessionKey(machine)];
-    void (^save)(NSError *)=^(NSError *failure){NSError *error=failure;if(!error)[machine saveSettings:VIMImageSlotSettings(machine.editableConfiguration,slot,path) error:&error];if(!error)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];completion(error);};
+    NSString *expected=[self imageRecordForMachine:machine slot:slot][@"Path"]?:@"";
+    void (^save)(NSError *)=^(NSError *failure){
+        NSError *error=failure;
+        if(!error)[machine saveCollectionEdit:VIMImageSlotEdit(slot,expected,path) error:&error];
+        if(!error)[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+        completion(error);
+    };
     void (^apply)(NSError *)=^(NSError *error){
         if(error){completion(error);return;}
         NSString *current=[self imageRecordForMachine:machine slot:slot][@"Path"];
