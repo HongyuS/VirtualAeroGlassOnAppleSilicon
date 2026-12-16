@@ -143,11 +143,31 @@ function Ensure-PatchedRepo {
       if (-not (Test-Path $patchPath)) {
         throw "Patch not found: $patchPath"
       }
-      & git -C $dest apply --reverse --check $patchPath *> $null
-      if ($LASTEXITCODE -ne 0) {
-        Invoke-Checked 'git' @('apply', $patchPath) $dest
-      } else {
-        Write-Host ("Patch already applied in {0}: {1}" -f $dest, $Spec.patch)
+      # Normalize CRLF -> LF into a temporary patch file if the repo was checked
+      # out without .gitattributes LF enforcement, and apply with
+      # core.autocrlf=input so both LF-enforced subtrees (mesa/neptune-protocol)
+      # and mixed CRLF upstream blobs (viogpu-wddm) match cleanly.
+      $applyPatchPath = $patchPath
+      $tempPatchPath = ''
+      $patchBytes = [IO.File]::ReadAllBytes($patchPath)
+      if ([Array]::IndexOf($patchBytes, [byte]0x0D) -ge 0) {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $tempPatchPath = Join-Path ([IO.Path]::GetTempPath()) ("vag-patch-{0}-{1}.patch" -f $Name, [Guid]::NewGuid().ToString('N'))
+        $normalized = $utf8NoBom.GetString($patchBytes).Replace("`r`n", "`n")
+        [IO.File]::WriteAllBytes($tempPatchPath, $utf8NoBom.GetBytes($normalized))
+        $applyPatchPath = $tempPatchPath
+      }
+      try {
+        & git -C $dest -c core.autocrlf=input apply --reverse --check $applyPatchPath *> $null
+        if ($LASTEXITCODE -ne 0) {
+          Invoke-Checked 'git' @('-c', 'core.autocrlf=input', 'apply', $applyPatchPath) $dest
+        } else {
+          Write-Host ("Patch already applied in {0}: {1}" -f $dest, $Spec.patch)
+        }
+      } finally {
+        if ($tempPatchPath -and (Test-Path $tempPatchPath)) {
+          Remove-Item -Force $tempPatchPath
+        }
       }
     }
   }

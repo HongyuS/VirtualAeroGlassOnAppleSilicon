@@ -68,6 +68,7 @@
 @property NSTimeInterval activatedAt;
 @property (strong) NSTimer *quitTimer;
 @property (strong) NSButton *updatesCheckbox;
+@property (strong) NSButton *autoDownloadUpdatesCheckbox;
 @property (strong) NSButton *prereleaseUpdatesCheckbox;
 @property (strong) NSTextField *updateResult;
 @property BOOL quitConfirmationPending;
@@ -128,7 +129,7 @@
         [usb prepareWithCompletion:^(NSError *error){[usb stop];record(@"USB",error);}];
         [network startMode:@"host" bridge:@"" completion:^(NSError *error){[network stop];record(@"Network",error);}];
     }
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"VIMAutomaticUpdateChecks": @YES, @"VIMDockClickShowsLibrary": @YES}];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"VIMAutomaticUpdateChecks": @YES, @"VIMAutomaticUpdateDownloads": @YES, @"VIMDockClickShowsLibrary": @YES}];
     NSError *layoutError=nil;
     if(![VIMLibraryLocation prepareLayout:&layoutError]&&layoutError.code!=EBUSY)
         dispatch_async(dispatch_get_main_queue(),^{VIMPresentError(layoutError,self.window);});
@@ -559,9 +560,13 @@
         NSButton *updates=[NSButton checkboxWithTitle:VIMLocalized(@"app.automatically-check-for-updates", @"Automatically check for updates") target:self action:@selector(toggleAutomaticUpdates:)];
         self.updatesCheckbox=updates;
         updates.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMAutomaticUpdateChecks"];
+        NSButton *autoDownload=[NSButton checkboxWithTitle:VIMLocalized(@"app.automatically-download-updates", @"Automatically download updates in background") target:self action:@selector(toggleAutomaticUpdateDownloads:)];
+        self.autoDownloadUpdatesCheckbox=autoDownload;
+        autoDownload.state=[VIMUpdateChecker automaticDownloadEnabled]?NSControlStateValueOn:NSControlStateValueOff;
+        autoDownload.enabled=(updates.state==NSControlStateValueOn);
         NSButton *prereleases=[NSButton checkboxWithTitle:VIMLocalized(@"app.include-prerelease-updates", @"Include pre-release (Beta) versions") target:self action:@selector(togglePrereleaseUpdates:)];
         self.prereleaseUpdatesCheckbox=prereleases;
-        prereleases.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMIncludePrereleaseUpdates"]?NSControlStateValueOn:NSControlStateValueOff;
+        prereleases.state=[VIMUpdateChecker effectiveIncludePrerelease]?NSControlStateValueOn:NSControlStateValueOff;
         NSString *curVer=[VIMUpdateChecker currentInstalledVersion];
         NSString *curBuild=[VIMUpdateChecker currentBuildNumber];
         NSString *verStr=curBuild.length?[NSString stringWithFormat:VIMLocalized(@"app.current-version-with-build", @"Current version: %@ (build %@)"),curVer.length?curVer:@"-",curBuild]:[NSString stringWithFormat:VIMLocalized(@"app.current-version", @"Current version: %@"),curVer.length?curVer:@"-"];
@@ -577,7 +582,7 @@
         NSStackView *checkRow=[NSStackView stackViewWithViews:@[check,self.updateResult]];checkRow.spacing=10;checkRow.alignment=NSLayoutAttributeCenterY;
         NSButton *diagnostics=[NSButton buttonWithTitle:VIMLocalized(@"app.export-diagnostics", @"Export Diagnostics…") target:self action:@selector(exportDiagnostics:)];
         NSStackView *library=[NSStackView stackViewWithViews:[libraryControls arrayByAddingObjectsFromArray:@[libraryActions,explanation]]];library.orientation=NSUserInterfaceLayoutOrientationVertical;library.alignment=NSLayoutAttributeLeading;library.spacing=8;
-        NSStackView *updateGroup=[NSStackView stackViewWithViews:@[updates,prereleases,versionLabel,checkRow]];updateGroup.orientation=NSUserInterfaceLayoutOrientationVertical;updateGroup.alignment=NSLayoutAttributeLeading;updateGroup.spacing=8;
+        NSStackView *updateGroup=[NSStackView stackViewWithViews:@[updates,autoDownload,prereleases,versionLabel,checkRow]];updateGroup.orientation=NSUserInterfaceLayoutOrientationVertical;updateGroup.alignment=NSLayoutAttributeLeading;updateGroup.spacing=8;
         NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"app.virtual-machines-folder-label", @"Virtual Machines folder:")],library],@[[NSTextField labelWithString:VIMLocalized(@"app.updates", @"Updates:")],updateGroup],@[[NSTextField labelWithString:VIMLocalized(@"app.support", @"Support:")],diagnostics]]];
         grid.columnSpacing=14;grid.rowSpacing=24;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:0].width=150;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         for(NSInteger row=0;row<3;row++)[grid rowAtIndex:row].yPlacement=NSGridCellPlacementTop;
@@ -663,15 +668,23 @@
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMAutomaticUpdateChecks"];
     sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
     self.updatesCheckbox.state=enabled;
+    self.autoDownloadUpdatesCheckbox.enabled=enabled;
     for(NSMenuItem *item in NSApp.mainMenu.itemArray.firstObject.submenu.itemArray)
         if(item.action==@selector(toggleAutomaticUpdates:))item.state=enabled;
     if (enabled) [self.updateChecker checkManually:NO];
+}
+- (void)toggleAutomaticUpdateDownloads:(NSButton *)sender {
+    BOOL enabled = sender.state == NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMAutomaticUpdateDownloads"];
 }
 - (void)togglePrereleaseUpdates:(NSButton *)sender {
     BOOL enabled = sender.state == NSControlStateValueOn;
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMIncludePrereleaseUpdates"];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMUpdateLatestETag"];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMUpdateLatestCachedURL"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMUpdateLatestCachedJSON"];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMAnnouncedRelease"];
+    [self.updateChecker refreshStatusForChannelChange];
 }
 - (void)visitProject:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"]];

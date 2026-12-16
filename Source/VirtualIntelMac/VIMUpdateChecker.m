@@ -3,9 +3,14 @@
 #import "VIMAlerts.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
+#include <fcntl.h>
 #include <mach-o/loader.h>
+#include <spawn.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+extern char **environ;
 
 static NSString * const VIMDefaultUpdateRepository = @"HongyuS/VirtualAeroGlassOnAppleSilicon";
 static NSString * const VIMGitHubAPIVersion = @"2022-11-28";
@@ -14,6 +19,7 @@ static NSString * const VIMUpdateDefaultsCachedBodyKey = @"VIMUpdateLatestCached
 static NSString * const VIMUpdateDefaultsCachedURLKey = @"VIMUpdateLatestCachedURL";
 static NSString * const VIMUpdateDefaultsSkippedKey = @"VIMSkippedReleaseVersion";
 static NSString * const VIMUpdateDefaultsPrereleaseKey = @"VIMIncludePrereleaseUpdates";
+static NSString * const VIMUpdateDefaultsAutoDownloadKey = @"VIMAutomaticUpdateDownloads";
 
 static NSError *VIMUpdateError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"VirtualAeroGlass.Updater" code:code userInfo:@{NSLocalizedDescriptionKey: message ?: VIMLocalized(@"updatechecker.update-failed", @"Update failed.")}];
@@ -33,15 +39,16 @@ static NSURL *VIMUpdateReleasePageURL(void) {
     return [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases", VIMUpdateRepository()]];
 }
 
-static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
-    NSString *suffix = includePrerelease ? @"releases?per_page=10" : @"releases/latest";
-    return [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/%@", VIMUpdateRepository(), suffix]];
+static NSURL *VIMUpdateAPIURL(void) {
+    return [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=20", VIMUpdateRepository()]];
 }
 
 @interface VIMUpdateChecker () <NSURLSessionDownloadDelegate, NSWindowDelegate>
 @property(nonatomic, readwrite, getter=isChecking) BOOL checking;
 @property(nonatomic, readwrite, getter=isDownloading) BOOL downloading;
 @property(nonatomic) BOOL manualRequested;
+@property(nonatomic) BOOL backgroundDownload;
+@property(nonatomic) BOOL channelRefreshRequested;
 
 @property(nullable, strong) NSWindow *updateWindow;
 @property(nullable, strong) NSTextField *windowHeadline;
@@ -67,6 +74,10 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
 @property(nullable, copy) NSString *activeExpectedSig;
 @property(nonatomic) long long activeExpectedManifestSize;
 
+@property(nullable, copy) NSString *readyUpdateVersion;
+@property(nullable, strong) NSURL *readyUpdateAppURL;
+@property(nullable, strong) NSURL *readyUpdateCacheDir;
+
 @property(nullable, strong) NSURLSession *downloadSession;
 @property(nullable, strong) NSURLSessionDownloadTask *downloadTask;
 @property(nullable, strong) NSTimer *vmShutdownTimer;
@@ -86,6 +97,44 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
 + (NSString *)currentBuildNumber {
     id val = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
     return [val isKindOfClass:NSString.class] ? val : @"";
+}
+
++ (BOOL)isPrereleaseVersion:(nullable NSString *)version {
+    NSString *parsed = [self releaseVersion:version allowPrerelease:YES];
+    return parsed.length > 0 && [parsed rangeOfString:@"-"].location != NSNotFound;
+}
+
++ (BOOL)effectiveIncludePrerelease {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id explicit = [defaults objectForKey:VIMUpdateDefaultsPrereleaseKey];
+    if (explicit != nil) {
+        return [defaults boolForKey:VIMUpdateDefaultsPrereleaseKey];
+    }
+    return [self isPrereleaseVersion:[self currentInstalledVersion]];
+}
+
++ (BOOL)automaticDownloadEnabled {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id explicit = [defaults objectForKey:VIMUpdateDefaultsAutoDownloadKey];
+    if (explicit != nil) {
+        return [defaults boolForKey:VIMUpdateDefaultsAutoDownloadKey];
+    }
+    return YES;
+}
+
++ (BOOL)hostMeetsMinimumMacOS:(nullable NSString *)minMacOS {
+    if (![minMacOS isKindOfClass:NSString.class]) return YES;
+    NSString *trimmed = [minMacOS stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) return YES;
+    NSArray<NSString *> *parts = [trimmed componentsSeparatedByString:@"."];
+    NSInteger reqMajor = parts.count > 0 ? parts[0].integerValue : 0;
+    NSInteger reqMinor = parts.count > 1 ? parts[1].integerValue : 0;
+    NSInteger reqPatch = parts.count > 2 ? parts[2].integerValue : 0;
+    if (reqMajor <= 0) return YES;
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    if (os.majorVersion != reqMajor) return os.majorVersion > reqMajor;
+    if (os.minorVersion != reqMinor) return os.minorVersion > reqMinor;
+    return os.patchVersion >= reqPatch;
 }
 
 + (nullable NSString *)stableVersion:(id)value {
@@ -351,25 +400,94 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
                                       stagedAppPath:(NSString *)stagedAppPath
                                           parentPID:(pid_t)parentPID
                                            relaunch:(BOOL)relaunch {
+    return [self atomicReplaceShellScriptForTargetPath:targetPath
+                                         stagedAppPath:stagedAppPath
+                                        cleanupDirPath:nil
+                                        selfScriptPath:nil
+                                             parentPID:parentPID
+                                         maxWaitTenths:300
+                                              relaunch:relaunch
+                                              ownerUID:(uid_t)-1
+                                              ownerGID:(gid_t)-1
+                                      useLaunchctlUser:NO];
+}
+
++ (NSString *)atomicReplaceShellScriptForTargetPath:(NSString *)targetPath
+                                      stagedAppPath:(NSString *)stagedAppPath
+                                     cleanupDirPath:(nullable NSString *)cleanupDirPath
+                                          parentPID:(pid_t)parentPID
+                                           relaunch:(BOOL)relaunch {
+    return [self atomicReplaceShellScriptForTargetPath:targetPath
+                                         stagedAppPath:stagedAppPath
+                                        cleanupDirPath:cleanupDirPath
+                                        selfScriptPath:nil
+                                             parentPID:parentPID
+                                         maxWaitTenths:300
+                                              relaunch:relaunch
+                                              ownerUID:(uid_t)-1
+                                              ownerGID:(gid_t)-1
+                                      useLaunchctlUser:NO];
+}
+
++ (NSString *)atomicReplaceShellScriptForTargetPath:(NSString *)targetPath
+                                      stagedAppPath:(NSString *)stagedAppPath
+                                     cleanupDirPath:(nullable NSString *)cleanupDirPath
+                                     selfScriptPath:(nullable NSString *)selfScriptPath
+                                          parentPID:(pid_t)parentPID
+                                      maxWaitTenths:(NSInteger)maxWaitTenths
+                                           relaunch:(BOOL)relaunch
+                                           ownerUID:(uid_t)ownerUID
+                                           ownerGID:(gid_t)ownerGID
+                                   useLaunchctlUser:(BOOL)useLaunchctlUser {
+    NSInteger waitLimit = maxWaitTenths > 0 ? maxWaitTenths : 300;
     NSString *backupPath = [targetPath stringByAppendingFormat:@".vag-backup.%d", (int)parentPID];
     NSString *qtTarget = VIMShellSingleQuote(targetPath);
     NSString *qtStaged = VIMShellSingleQuote(stagedAppPath);
     NSString *qtBackup = VIMShellSingleQuote(backupPath);
-    NSString *relaunchLine = relaunch
-        ? [NSString stringWithFormat:@"/usr/bin/open -n %@ >/dev/null 2>&1 || true\n", qtTarget]
+    NSString *qtCleanup = cleanupDirPath.length ? VIMShellSingleQuote(cleanupDirPath) : @"''";
+    NSString *qtSelfScript = selfScriptPath.length ? VIMShellSingleQuote(selfScriptPath) : @"''";
+
+    NSString *chownLine = (useLaunchctlUser && ownerUID != (uid_t)-1)
+        ? [NSString stringWithFormat:@"/usr/sbin/chown -R %u:%u \"$TARGET\" >/dev/null 2>&1 || true\n",
+            (unsigned int)ownerUID, (unsigned int)ownerGID]
         : @"";
+
+    NSString *relaunchLine = @"";
+    if (relaunch) {
+        if (useLaunchctlUser && ownerUID != (uid_t)-1) {
+            relaunchLine = [NSString stringWithFormat:
+                @"sleep 0.2\n"
+                 "/bin/launchctl asuser %u /usr/bin/open \"$TARGET\" >/dev/null 2>&1 || "
+                 "/bin/launchctl asuser %u /usr/bin/open -n \"$TARGET\" >/dev/null 2>&1 || true\n",
+                (unsigned int)ownerUID, (unsigned int)ownerUID];
+        } else {
+            relaunchLine =
+                @"sleep 0.2\n"
+                 "/usr/bin/open \"$TARGET\" >/dev/null 2>&1 || "
+                 "/usr/bin/open -n \"$TARGET\" >/dev/null 2>&1 || true\n";
+        }
+    }
+
     return [NSString stringWithFormat:
-        @"set -e\n"
+        @"#!/bin/sh\n"
+         "set -eu\n"
          "PARENT_PID=%d\n"
+         "MAX_WAIT=%ld\n"
          "TARGET=%@\n"
          "STAGED=%@\n"
          "BACKUP=%@\n"
+         "CLEANUP=%@\n"
+         "SELF_SCRIPT=%@\n"
          "i=0\n"
-         "while [ \"$i\" -lt 300 ] && kill -0 \"$PARENT_PID\" 2>/dev/null; do\n"
+         "while [ \"$i\" -lt \"$MAX_WAIT\" ] && kill -0 \"$PARENT_PID\" 2>/dev/null; do\n"
          "  sleep 0.1\n"
          "  i=$((i + 1))\n"
          "done\n"
          "if kill -0 \"$PARENT_PID\" 2>/dev/null; then\n"
+         "  echo \"Timed out waiting for parent PID $PARENT_PID to exit; cleaning up staged update.\" >&2\n"
+         "  rm -rf \"$STAGED\" || true\n"
+         "  if [ -n \"$CLEANUP\" ]; then rm -rf \"$CLEANUP\" || true; fi\n"
+         "  if [ -n \"$SELF_SCRIPT\" ]; then rm -f \"$SELF_SCRIPT\" || true; fi\n"
          "  exit 1\n"
          "fi\n"
          "/usr/bin/xattr -dr com.apple.quarantine \"$STAGED\" >/dev/null 2>&1 || true\n"
@@ -378,14 +496,24 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
          "  mv -f \"$TARGET\" \"$BACKUP\"\n"
          "fi\n"
          "if ! mv -f \"$STAGED\" \"$TARGET\"; then\n"
-         "  if [ -e \"$BACKUP\" ] && [ ! -e \"$TARGET\" ]; then\n"
-         "    mv -f \"$BACKUP\" \"$TARGET\" || true\n"
+         "  if ! /usr/bin/ditto \"$STAGED\" \"$TARGET\"; then\n"
+         "    rm -rf \"$TARGET\" || true\n"
+         "    if [ -e \"$BACKUP\" ] && [ ! -e \"$TARGET\" ]; then\n"
+         "      mv -f \"$BACKUP\" \"$TARGET\" || true\n"
+         "    fi\n"
+         "    if [ -n \"$SELF_SCRIPT\" ]; then rm -f \"$SELF_SCRIPT\" || true; fi\n"
+         "    exit 1\n"
          "  fi\n"
-         "  exit 1\n"
+         "  rm -rf \"$STAGED\" || true\n"
          "fi\n"
-         "rm -rf \"$BACKUP\"\n"
+         "rm -rf \"$BACKUP\" || true\n"
+         "if [ -n \"$CLEANUP\" ]; then rm -rf \"$CLEANUP\" || true; fi\n"
+         "if [ -n \"$SELF_SCRIPT\" ]; then rm -f \"$SELF_SCRIPT\" || true; fi\n"
+         "%@"
+         "/usr/bin/touch \"$TARGET\" >/dev/null 2>&1 || true\n"
+         "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$TARGET\" >/dev/null 2>&1 || true\n"
          "%@",
-        (int)parentPID, qtTarget, qtStaged, qtBackup, relaunchLine];
+        (int)parentPID, (long)waitLimit, qtTarget, qtStaged, qtBackup, qtCleanup, qtSelfScript, chownLine, relaunchLine];
 }
 
 - (void)showTitle:(NSString *)title detail:(NSString *)detail release:(BOOL)release {
@@ -406,56 +534,150 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
            [VIMUpdateChecker instanceMethodForSelector:@selector(showTitle:detail:release:)];
 }
 
-+ (nullable NSDictionary *)selectBestReleaseFromPayload:(id)object allowPrerelease:(BOOL)allowPrerelease {
++ (BOOL)releaseHasZipAsset:(NSDictionary *)release {
+    id assets = release[@"assets"];
+    if (![assets isKindOfClass:NSArray.class]) return YES;
+    for (id item in (NSArray *)assets) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = [item[@"name"] isKindOfClass:NSString.class] ? item[@"name"] : @"";
+        NSString *url = [item[@"browser_download_url"] isKindOfClass:NSString.class] ? item[@"browser_download_url"] : @"";
+        if ([name.lowercaseString hasSuffix:@".zip"] && url.length) return YES;
+    }
+    return NO;
+}
+
++ (nullable NSDictionary *)selectBestReleaseFromPayload:(id)object
+                                        allowPrerelease:(BOOL)allowPrerelease
+                                      sawPrereleaseOnly:(nullable BOOL *)outSawPrereleaseOnly {
+    if (outSawPrereleaseOnly) *outSawPrereleaseOnly = NO;
     if ([object isKindOfClass:NSDictionary.class]) {
         NSDictionary *rel = object;
-        BOOL draft = [rel[@"draft"] boolValue];
+        if ([rel[@"draft"] boolValue]) return nil;
+        if (![self releaseHasZipAsset:rel]) return nil;
+        NSString *ver = [self releaseVersion:rel[@"tag_name"] allowPrerelease:YES];
+        if (!ver.length) return nil;
         BOOL pre = [rel[@"prerelease"] boolValue];
-        if (draft) return nil;
-        if (pre && !allowPrerelease) return nil;
+        if (pre && !allowPrerelease) {
+            if (outSawPrereleaseOnly) *outSawPrereleaseOnly = YES;
+            return nil;
+        }
         return rel;
     }
     if ([object isKindOfClass:NSArray.class]) {
-        NSDictionary *best = nil;
-        NSString *bestVer = nil;
+        NSDictionary *bestAny = nil;
+        NSString *bestAnyVer = nil;
+        NSDictionary *bestStable = nil;
+        NSString *bestStableVer = nil;
+        NSDictionary *bestPromoted = nil;
+        NSString *bestPromotedVer = nil;
+        BOOL sawEligiblePrerelease = NO;
+
         for (id item in (NSArray *)object) {
             if (![item isKindOfClass:NSDictionary.class]) continue;
             NSDictionary *rel = item;
             if ([rel[@"draft"] boolValue]) continue;
-            BOOL pre = [rel[@"prerelease"] boolValue];
-            if (pre && !allowPrerelease) continue;
-            NSString *ver = [self releaseVersion:rel[@"tag_name"] allowPrerelease:allowPrerelease];
+            if (![self releaseHasZipAsset:rel]) continue;
+            NSString *ver = [self releaseVersion:rel[@"tag_name"] allowPrerelease:YES];
             if (!ver.length) continue;
-            if (!bestVer || [self compareVersion:ver toVersion:bestVer] == NSOrderedDescending) {
-                best = rel;
-                bestVer = ver;
+
+            BOOL ghPre = [rel[@"prerelease"] boolValue];
+            BOOL tagPre = [self isPrereleaseVersion:ver];
+            if (allowPrerelease) {
+                if (!bestAnyVer || [self compareVersion:ver toVersion:bestAnyVer] == NSOrderedDescending) {
+                    bestAny = rel;
+                    bestAnyVer = ver;
+                }
+            } else {
+                if (ghPre) {
+                    sawEligiblePrerelease = YES;
+                    continue;
+                }
+                if (!tagPre) {
+                    if (!bestStableVer || [self compareVersion:ver toVersion:bestStableVer] == NSOrderedDescending) {
+                        bestStable = rel;
+                        bestStableVer = ver;
+                    }
+                } else {
+                    if (!bestPromotedVer || [self compareVersion:ver toVersion:bestPromotedVer] == NSOrderedDescending) {
+                        bestPromoted = rel;
+                        bestPromotedVer = ver;
+                    }
+                }
             }
         }
-        return best;
+
+        if (allowPrerelease) return bestAny;
+        if (bestStable) return bestStable;
+        if (bestPromoted) return bestPromoted;
+        if (sawEligiblePrerelease && outSawPrereleaseOnly) *outSawPrereleaseOnly = YES;
+        return nil;
     }
     return nil;
+}
+
++ (nullable NSDictionary *)selectBestReleaseFromPayload:(id)object allowPrerelease:(BOOL)allowPrerelease {
+    return [self selectBestReleaseFromPayload:object allowPrerelease:allowPrerelease sawPrereleaseOnly:NULL];
+}
+
+- (BOOL)hasVerifiedReadyUpdateForVersion:(nullable NSString *)version {
+    if (!version.length || ![self.readyUpdateVersion isEqualToString:version]) return NO;
+    if (!self.readyUpdateAppURL.path.length) return NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:self.readyUpdateAppURL.path];
+}
+
+- (void)clearReadyUpdateStateAndRemoveFiles:(BOOL)removeFiles {
+    if (removeFiles && self.readyUpdateCacheDir) {
+        [NSFileManager.defaultManager removeItemAtURL:self.readyUpdateCacheDir error:nil];
+    }
+    self.readyUpdateVersion = nil;
+    self.readyUpdateAppURL = nil;
+    self.readyUpdateCacheDir = nil;
+}
+
+- (void)refreshStatusForChannelChange {
+    NSAssert(NSThread.isMainThread, @"Update state belongs to the main thread");
+    self.channelRefreshRequested = YES;
+    [self checkManually:NO];
 }
 
 - (void)checkManually:(BOOL)manual {
     NSAssert(NSThread.isMainThread, @"Update state belongs to the main thread");
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    BOOL channelRefresh = self.channelRefreshRequested;
+    self.channelRefreshRequested = NO;
+
+    if (self.downloading) {
+        if (manual) {
+            if (self.backgroundDownload && self.activeRelease && self.activeVersion.length) {
+                self.backgroundDownload = NO;
+                [self presentActiveDownloadInWindow];
+            } else if (self.updateWindow) {
+                [self.updateWindow makeKeyAndOrderFront:nil];
+                [NSApp activateIgnoringOtherApps:YES];
+            }
+        }
+        return;
+    }
+
     if (self.checking) {
         self.manualRequested |= manual;
         return;
     }
-    if (!manual) {
+    if (!manual && !channelRefresh) {
         if (![defaults boolForKey:@"VIMAutomaticUpdateChecks"]) return;
         NSDate *last = [defaults objectForKey:@"VIMLastUpdateAttempt"];
         if ([last isKindOfClass:NSDate.class] && -last.timeIntervalSinceNow < 86400) return;
     }
 
-    BOOL allowPrerelease = [defaults boolForKey:VIMUpdateDefaultsPrereleaseKey];
-    NSURL *apiURL = VIMUpdateAPIURL(allowPrerelease);
+    BOOL allowPrerelease = [VIMUpdateChecker effectiveIncludePrerelease];
+    NSURL *apiURL = VIMUpdateAPIURL();
 
     self.checking = YES;
     self.manualRequested = manual;
     [self publishResult:VIMLocalized(@"updatechecker.checking-for-updates", @"Checking for updates…")];
-    [defaults setObject:NSDate.date forKey:@"VIMLastUpdateAttempt"];
+    if (!channelRefresh) {
+        [defaults setObject:NSDate.date forKey:@"VIMLastUpdateAttempt"];
+    }
 
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:apiURL
         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
@@ -493,8 +715,11 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
         id object = payloadData.length && payloadData.length <= 2 * 1024 * 1024
             ? [NSJSONSerialization JSONObjectWithData:payloadData options:0 error:nil]
             : nil;
-        NSDictionary *release = [VIMUpdateChecker selectBestReleaseFromPayload:object allowPrerelease:allowPrerelease];
-        NSString *version = release ? [VIMUpdateChecker releaseVersion:release[@"tag_name"] allowPrerelease:allowPrerelease] : nil;
+        BOOL sawPrereleaseOnly = NO;
+        NSDictionary *release = [VIMUpdateChecker selectBestReleaseFromPayload:object
+                                                               allowPrerelease:allowPrerelease
+                                                             sawPrereleaseOnly:&sawPrereleaseOnly];
+        NSString *version = release ? [VIMUpdateChecker releaseVersion:release[@"tag_name"] allowPrerelease:YES] : nil;
 
         dispatch_async(dispatch_get_main_queue(), ^{
             BOOL interactive = self.manualRequested;
@@ -502,6 +727,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
             self.manualRequested = NO;
 
             NSString *failure = nil;
+            NSString *failureTitle = VIMLocalized(@"updatechecker.unable-to-check-for-updates", @"Unable to Check for Updates");
             if (error) {
                 failure = error.localizedDescription;
             } else if (status == 404) {
@@ -510,6 +736,9 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
                 failure = VIMLocalized(@"updatechecker.github-temporarily-limited-update-checks-please-try-again-later", @"GitHub temporarily limited update checks. Please try again later.");
             } else if (status != 200) {
                 failure = [NSString stringWithFormat:VIMLocalized(@"updatechecker.github-returned-http-ld-please-try-again-later", @"GitHub returned HTTP %ld. Please try again later."), (long)status];
+            } else if ((!version || !release) && sawPrereleaseOnly && !allowPrerelease) {
+                failureTitle = VIMLocalized(@"updatechecker.no-stable-release-title", @"No Stable Release Available");
+                failure = VIMLocalized(@"updatechecker.no-stable-release-yet", @"No stable release is available yet. Enable pre-release updates in Settings to receive Beta/Alpha builds.");
             } else if (!version || !release) {
                 failure = VIMLocalized(@"updatechecker.the-latest-release-has-an-unsupported-version-format-you-can", @"The latest release has an unsupported version format. You can check the project’s Releases page.");
             }
@@ -521,20 +750,41 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
             if (failure) {
                 [self publishResult:failure];
                 if (interactive) {
-                    [self showTitle:VIMLocalized(@"updatechecker.unable-to-check-for-updates", @"Unable to Check for Updates")
-                             detail:failure
-                            release:YES];
+                    [self showTitle:failureTitle detail:failure release:YES];
                 }
                 return;
             }
 
             if ([VIMUpdateChecker compareVersion:version toVersion:current] == NSOrderedDescending) {
-                [self publishResult:[NSString stringWithFormat:VIMLocalized(@"updatechecker.version-is-available-choose-check-now-to-view-the-release", @"Version %@ is available. Choose Check Now to view the release."), version]];
+                BOOL alreadyReady = [self hasVerifiedReadyUpdateForVersion:version];
+                if (alreadyReady) {
+                    [self publishResult:[NSString stringWithFormat:VIMLocalized(@"updatechecker.ready-to-install-status", @"Version %@ is downloaded and ready to install."), version]];
+                } else {
+                    [self publishResult:[NSString stringWithFormat:VIMLocalized(@"updatechecker.version-is-available-choose-check-now-to-view-the-release", @"Version %@ is available. Choose Check Now to view the release."), version]];
+                }
+
                 if (!interactive) {
                     NSString *skipped = [defaults stringForKey:VIMUpdateDefaultsSkippedKey];
                     if ([skipped isEqualToString:version]) return;
                     if ([[defaults stringForKey:@"VIMAnnouncedRelease"] isEqualToString:version]) return;
+
+                    if (!alreadyReady &&
+                        [VIMUpdateChecker automaticDownloadEnabled] &&
+                        ![self hasCustomShowTitleOverride] &&
+                        !self.downloading &&
+                        [self canReplaceCurrentBundleInPlace:NULL outNeedsAdmin:NULL]) {
+                        self.activeRelease = release;
+                        self.activeVersion = version;
+                        self.activeCurrentVersion = current;
+                        [self parseAssetsFromRelease:release];
+                        if (self.activeZipDownloadURL && (self.activeManifestURL || self.activeSumsURL)) {
+                            self.backgroundDownload = YES;
+                            [self startMetadataFetchForDownload];
+                            return;
+                        }
+                    }
                 }
+
                 [defaults setObject:version forKey:@"VIMAnnouncedRelease"];
 
                 if ([self hasCustomShowTitleOverride]) {
@@ -693,13 +943,8 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
     self.updateWindow = w;
 }
 
-- (void)presentUpdateWindowForRelease:(NSDictionary *)release version:(NSString *)version currentVersion:(NSString *)current {
-    self.activeRelease = release;
-    self.activeVersion = version;
-    self.activeCurrentVersion = current;
-    [self parseAssetsFromRelease:release];
+- (void)populateUpdateWindowContentForRelease:(NSDictionary *)release version:(NSString *)version currentVersion:(NSString *)current {
     [self buildUpdateWindowIfNeeded];
-
     self.windowHeadline.stringValue = [NSString stringWithFormat:
         VIMLocalized(@"updatechecker.new-version-heading", @"A new version of Virtual Aero Glass (%@) is available!"), version];
     NSString *sizeStr = self.activeZipExpectedSize > 0
@@ -713,18 +958,53 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
         ? release[@"body"]
         : VIMLocalized(@"updatechecker.no-release-notes", @"No release notes were provided for this version.");
     self.releaseNotesView.string = notes;
+}
 
-    BOOL canDirectInstall = (self.activeZipDownloadURL != nil) && (self.activeManifestURL != nil || self.activeSumsURL != nil);
-    self.installButton.title = canDirectInstall
-        ? VIMLocalized(@"updatechecker.download-and-install", @"Download and Install")
-        : VIMLocalized(@"updatechecker.view-release", @"View Releases");
+- (void)presentActiveDownloadInWindow {
+    if (!self.activeRelease || !self.activeVersion.length) return;
+    [self populateUpdateWindowContentForRelease:self.activeRelease
+                                        version:self.activeVersion
+                                 currentVersion:self.activeCurrentVersion ?: [VIMUpdateChecker currentInstalledVersion]];
+    self.installButton.enabled = NO;
+    self.skipButton.enabled = NO;
+    self.laterButton.enabled = YES;
+    self.laterButton.title = VIMLocalized(@"common.cancel", @"Cancel");
+    self.progressBar.hidden = NO;
+    self.windowStatusLabel.hidden = NO;
+    if (!self.windowStatusLabel.stringValue.length) {
+        self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.downloading", @"Downloading update…");
+    }
+    [self.updateWindow center];
+    [self.updateWindow makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)presentUpdateWindowForRelease:(NSDictionary *)release version:(NSString *)version currentVersion:(NSString *)current {
+    self.activeRelease = release;
+    self.activeVersion = version;
+    self.activeCurrentVersion = current;
+    [self parseAssetsFromRelease:release];
+    [self populateUpdateWindowContentForRelease:release version:version currentVersion:current];
+
+    BOOL ready = [self hasVerifiedReadyUpdateForVersion:version];
+    BOOL canDirectInstall = ready || ((self.activeZipDownloadURL != nil) && (self.activeManifestURL != nil || self.activeSumsURL != nil));
+    if (ready) {
+        self.installButton.title = VIMLocalized(@"updatechecker.restart-and-install", @"Restart and Install");
+        self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.ready-to-install-window", @"Downloaded and verified. Ready to install.");
+        self.windowStatusLabel.hidden = NO;
+    } else {
+        self.installButton.title = canDirectInstall
+            ? VIMLocalized(@"updatechecker.download-and-install", @"Download and Install")
+            : VIMLocalized(@"updatechecker.view-release", @"View Releases");
+        self.windowStatusLabel.hidden = YES;
+        self.windowStatusLabel.stringValue = @"";
+    }
     self.installButton.enabled = YES;
     self.skipButton.enabled = YES;
     self.laterButton.enabled = YES;
+    self.laterButton.title = VIMLocalized(@"updatechecker.remind-me-later", @"Remind Me Later");
     self.progressBar.hidden = YES;
     self.progressBar.doubleValue = 0;
-    self.windowStatusLabel.hidden = YES;
-    self.windowStatusLabel.stringValue = @"";
 
     [self.updateWindow center];
     [self.updateWindow makeKeyAndOrderFront:nil];
@@ -754,12 +1034,15 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
     [self.downloadTask cancel];
     self.downloadTask = nil;
     self.downloading = NO;
+    self.backgroundDownload = NO;
     [self.vmShutdownTimer invalidate];
     self.vmShutdownTimer = nil;
     self.progressBar.hidden = YES;
     self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.download-cancelled", @"Update cancelled.");
     self.windowStatusLabel.hidden = NO;
-    self.installButton.title = VIMLocalized(@"updatechecker.download-and-install", @"Download and Install");
+    self.installButton.title = [self hasVerifiedReadyUpdateForVersion:self.activeVersion]
+        ? VIMLocalized(@"updatechecker.restart-and-install", @"Restart and Install")
+        : VIMLocalized(@"updatechecker.download-and-install", @"Download and Install");
     self.installButton.enabled = YES;
     self.skipButton.enabled = YES;
     self.laterButton.title = VIMLocalized(@"updatechecker.remind-me-later", @"Remind Me Later");
@@ -767,21 +1050,37 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
 
 - (void)beginDownloadOrCancel:(id)sender {
     if (self.downloading) return;
+
+    if ([self hasVerifiedReadyUpdateForVersion:self.activeVersion]) {
+        self.backgroundDownload = NO;
+        self.installButton.enabled = NO;
+        self.skipButton.enabled = NO;
+        [self prepareAtomicInstallForVerifiedApp:self.readyUpdateAppURL cacheDir:self.readyUpdateCacheDir];
+        return;
+    }
+
     if (!self.activeZipDownloadURL || (!self.activeManifestURL && !self.activeSumsURL)) {
         [self openActiveReleaseInBrowser:nil];
         [self.updateWindow close];
         return;
     }
 
+    self.backgroundDownload = NO;
+    [self startMetadataFetchForDownload];
+}
+
+- (void)startMetadataFetchForDownload {
     self.downloading = YES;
-    self.installButton.enabled = NO;
-    self.skipButton.enabled = NO;
-    self.laterButton.title = VIMLocalized(@"common.cancel", @"Cancel");
-    self.progressBar.indeterminate = YES;
-    [self.progressBar startAnimation:nil];
-    self.progressBar.hidden = NO;
-    self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.preparing-download", @"Fetching release manifest & checksums…");
-    self.windowStatusLabel.hidden = NO;
+    if (!self.backgroundDownload) {
+        self.installButton.enabled = NO;
+        self.skipButton.enabled = NO;
+        self.laterButton.title = VIMLocalized(@"common.cancel", @"Cancel");
+        self.progressBar.indeterminate = YES;
+        [self.progressBar startAnimation:nil];
+        self.progressBar.hidden = NO;
+        self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.preparing-download", @"Fetching release manifest & checksums…");
+        self.windowStatusLabel.hidden = NO;
+    }
 
     NSURL *metaURL = self.activeManifestURL ?: self.activeSumsURL;
     BOOL usingManifest = (self.activeManifestURL != nil);
@@ -798,7 +1097,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
                 if (usingManifest && sumsFallbackURL) {
                     self.activeManifestURL = nil;
                     self.downloading = NO;
-                    [self beginDownloadOrCancel:nil];
+                    [self startMetadataFetchForDownload];
                     return;
                 }
                 [self failDownloadWithMessage:err.localizedDescription ?: VIMLocalized(@"updatechecker.metadata-download-failed", @"Could not download release verification metadata.")];
@@ -813,6 +1112,13 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
                 NSDictionary *manifest = [VIMUpdateChecker parseReleaseManifestData:data expectedTag:self.activeRelease[@"tag_name"]];
                 if (!manifest) {
                     [self failDownloadWithMessage:VIMLocalized(@"updatechecker.invalid-manifest", @"Release manifest failed validation.")];
+                    return;
+                }
+                NSString *minMacOS = [manifest[@"min_macos"] isKindOfClass:NSString.class] ? manifest[@"min_macos"] : nil;
+                if (![VIMUpdateChecker hostMeetsMinimumMacOS:minMacOS]) {
+                    [self failDownloadWithMessage:[NSString stringWithFormat:
+                        VIMLocalized(@"updatechecker.requires-newer-macos", @"Virtual Aero Glass %@ requires macOS %@ or later."),
+                        self.activeVersion ?: @"", minMacOS ?: @""]];
                     return;
                 }
                 NSDictionary *asset = manifest[@"asset"];
@@ -840,10 +1146,12 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
         self.downloadSession = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:NSOperationQueue.mainQueue];
     }
 
-    self.progressBar.indeterminate = NO;
-    [self.progressBar stopAnimation:nil];
-    self.progressBar.doubleValue = 0;
-    self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.downloading", @"Downloading update…");
+    if (!self.backgroundDownload) {
+        self.progressBar.indeterminate = NO;
+        [self.progressBar stopAnimation:nil];
+        self.progressBar.doubleValue = 0;
+        self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.downloading", @"Downloading update…");
+    }
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:self.activeZipDownloadURL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:300];
     [req setValue:@"VirtualAeroGlass-UpdateChecker" forHTTPHeaderField:@"User-Agent"];
@@ -857,14 +1165,20 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
 }
 
 - (void)failDownloadWithMessage:(NSString *)message {
+    BOOL wasBackground = self.backgroundDownload;
     self.downloading = NO;
+    self.backgroundDownload = NO;
     self.downloadTask = nil;
+    if (wasBackground) return;
+
     self.progressBar.indeterminate = NO;
     [self.progressBar stopAnimation:nil];
     self.progressBar.hidden = YES;
     self.windowStatusLabel.stringValue = message ?: @"";
     self.windowStatusLabel.hidden = NO;
-    self.installButton.title = VIMLocalized(@"updatechecker.download-and-install", @"Download and Install");
+    self.installButton.title = [self hasVerifiedReadyUpdateForVersion:self.activeVersion]
+        ? VIMLocalized(@"updatechecker.restart-and-install", @"Restart and Install")
+        : VIMLocalized(@"updatechecker.download-and-install", @"Download and Install");
     self.installButton.enabled = YES;
     self.skipButton.enabled = YES;
     self.laterButton.title = VIMLocalized(@"updatechecker.remind-me-later", @"Remind Me Later");
@@ -884,6 +1198,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
 - (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask didWriteData:(int64_t)bytesWritten totalBytesWritten:(int64_t)totalBytesWritten totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
     int64_t expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : self.activeZipExpectedSize;
     if (expected > 0) {
+        self.progressBar.indeterminate = NO;
         self.progressBar.doubleValue = MIN(1.0, (double)totalBytesWritten / (double)expected);
         NSString *doneStr = [NSByteCountFormatter stringFromByteCount:totalBytesWritten countStyle:NSByteCountFormatterCountStyleFile];
         NSString *totStr = [NSByteCountFormatter stringFromByteCount:expected countStyle:NSByteCountFormatterCountStyleFile];
@@ -922,12 +1237,15 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
         return;
     }
 
-    self.progressBar.indeterminate = YES;
-    [self.progressBar startAnimation:nil];
-    self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.verifying", @"Verifying archive integrity & signature…");
+    if (!self.backgroundDownload) {
+        self.progressBar.indeterminate = YES;
+        [self.progressBar startAnimation:nil];
+        self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.verifying", @"Verifying archive integrity & signature…");
+    }
 
     NSString *versionCopy = self.activeVersion;
     NSString *currentCopy = self.activeCurrentVersion;
+    NSDictionary *releaseCopy = self.activeRelease;
     NSString *currentTeamID = [VIMUpdateChecker codeSigningTeamIDForBundleAtPath:NSBundle.mainBundle.bundlePath];
     NSString *pubKeySPKI = [NSBundle.mainBundle objectForInfoDictionaryKey:@"VIMUpdatePublicKeySPKI"];
 
@@ -1018,6 +1336,24 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.readyUpdateVersion = versionCopy;
+            self.readyUpdateAppURL = foundApp;
+            self.readyUpdateCacheDir = cacheDir;
+
+            if (self.backgroundDownload) {
+                self.downloading = NO;
+                self.backgroundDownload = NO;
+                self.downloadTask = nil;
+                [self publishResult:[NSString stringWithFormat:VIMLocalized(@"updatechecker.ready-to-install-status", @"Version %@ is downloaded and ready to install."), versionCopy]];
+                [NSUserDefaults.standardUserDefaults setObject:versionCopy forKey:@"VIMAnnouncedRelease"];
+                if (releaseCopy) {
+                    [self presentUpdateWindowForRelease:releaseCopy
+                                                version:versionCopy
+                                         currentVersion:currentCopy ?: [VIMUpdateChecker currentInstalledVersion]];
+                }
+                return;
+            }
+
             [self prepareAtomicInstallForVerifiedApp:foundApp cacheDir:cacheDir];
         });
     });
@@ -1027,6 +1363,7 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
 
 - (void)prepareAtomicInstallForVerifiedApp:(NSURL *)verifiedApp cacheDir:(NSURL *)cacheDir {
     self.downloading = NO;
+    self.backgroundDownload = NO;
     self.downloadTask = nil;
     self.progressBar.indeterminate = NO;
     [self.progressBar stopAnimation:nil];
@@ -1047,13 +1384,16 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
         [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
         VIMPresentAlert(alert, self.updateWindow, ^(NSModalResponse response) {
             if (response != NSAlertFirstButtonReturn) {
-                self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.download-cancelled", @"Update cancelled.");
+                self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.ready-to-install-window", @"Downloaded and verified. Ready to install.");
+                self.windowStatusLabel.hidden = NO;
+                self.installButton.title = VIMLocalized(@"updatechecker.restart-and-install", @"Restart and Install");
                 self.installButton.enabled = YES;
                 self.skipButton.enabled = YES;
                 self.laterButton.title = VIMLocalized(@"updatechecker.remind-me-later", @"Remind Me Later");
                 return;
             }
             self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.waiting-for-vms", @"Shutting down running virtual machines…");
+            self.windowStatusLabel.hidden = NO;
             if (self.requestShutdownAll) self.requestShutdownAll();
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60];
             __weak typeof(self) weakSelf = self;
@@ -1080,7 +1420,8 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
     [self executeAtomicReplacementWithVerifiedApp:verifiedApp cacheDir:cacheDir];
 }
 
-- (BOOL)canReplaceCurrentBundleInPlace:(NSString **)outReason {
+- (BOOL)canReplaceCurrentBundleInPlace:(NSString **)outReason outNeedsAdmin:(nullable BOOL *)outNeedsAdmin {
+    if (outNeedsAdmin) *outNeedsAdmin = NO;
     NSString *target = NSBundle.mainBundle.bundlePath;
     if ([target containsString:@"/AppTranslocation/"]) {
         if (outReason) *outReason = VIMLocalized(@"updatechecker.translocated", @"Move Virtual Aero Glass to Applications before installing updates in-place.");
@@ -1095,58 +1436,238 @@ static NSURL *VIMUpdateAPIURL(BOOL includePrerelease) {
     NSString *parent = target.stringByDeletingLastPathComponent;
     if (![fm isWritableFileAtPath:parent] || ![fm isWritableFileAtPath:target]) {
         if (outReason) *outReason = VIMLocalized(@"updatechecker.not-writable", @"Virtual Aero Glass does not have permission to replace the app at its current location.");
+        if (outNeedsAdmin) *outNeedsAdmin = YES;
         return NO;
     }
     return YES;
 }
 
+- (BOOL)canReplaceCurrentBundleInPlace:(NSString **)outReason {
+    return [self canReplaceCurrentBundleInPlace:outReason outNeedsAdmin:NULL];
+}
+
+- (BOOL)stageVerifiedApp:(NSURL *)verifiedApp
+             forTargetPath:(NSString *)targetPath
+                  cacheDir:(NSURL *)cacheDir
+             outStagedPath:(NSString **)outStagedPath
+            outCleanupPath:(NSString **)outCleanupPath
+                     error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *parentDir = targetPath.stringByDeletingLastPathComponent;
+    struct stat stSrc, stDst;
+    BOOL sameVolume = (stat(verifiedApp.path.fileSystemRepresentation, &stSrc) == 0 &&
+                       stat(parentDir.fileSystemRepresentation, &stDst) == 0 &&
+                       stSrc.st_dev == stDst.st_dev);
+    if (sameVolume) {
+        NSURL *stageDir = [cacheDir URLByAppendingPathComponent:@"Stage" isDirectory:YES];
+        [fm removeItemAtURL:stageDir error:nil];
+        if (![fm createDirectoryAtURL:stageDir withIntermediateDirectories:YES attributes:nil error:error]) {
+            return NO;
+        }
+        NSURL *stagedApp = [stageDir URLByAppendingPathComponent:targetPath.lastPathComponent];
+        if (![fm moveItemAtURL:verifiedApp toURL:stagedApp error:error]) {
+            if (![fm copyItemAtURL:verifiedApp toURL:stagedApp error:error]) {
+                return NO;
+            }
+        }
+        if (outStagedPath) *outStagedPath = stagedApp.path;
+        if (outCleanupPath) *outCleanupPath = cacheDir.path;
+        return YES;
+    }
+
+    NSURL *replacementDir = [fm URLForDirectory:NSItemReplacementDirectory
+                                       inDomain:NSUserDomainMask
+                              appropriateForURL:[NSURL fileURLWithPath:targetPath]
+                                         create:YES
+                                          error:error];
+    if (!replacementDir) return NO;
+    NSURL *stagedApp = [replacementDir URLByAppendingPathComponent:targetPath.lastPathComponent];
+    [fm removeItemAtURL:stagedApp error:nil];
+    if (![fm copyItemAtURL:verifiedApp toURL:stagedApp error:error]) {
+        [fm removeItemAtURL:replacementDir error:nil];
+        return NO;
+    }
+    [fm removeItemAtURL:cacheDir error:nil];
+    if (outStagedPath) *outStagedPath = stagedApp.path;
+    if (outCleanupPath) *outCleanupPath = replacementDir.path;
+    return YES;
+}
+
++ (BOOL)spawnDetachedShellScriptAtPath:(NSString *)scriptPath logPath:(NSString *)logPath error:(NSError **)error {
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        if (error) *error = VIMUpdateError(20, VIMLocalized(@"updatechecker.launch-helper-failed", @"Failed to launch update helper."));
+        return NO;
+    }
+#ifdef POSIX_SPAWN_SETSID
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+#endif
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    const char *logCStr = logPath.length ? logPath.fileSystemRepresentation : "/dev/null";
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, logCStr, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+
+    const char *argv[] = {"/bin/sh", scriptPath.fileSystemRepresentation, NULL};
+    pid_t childPID = 0;
+    int rc = posix_spawn(&childPID, "/bin/sh", &actions, &attr, (char * const *)argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0) {
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:rc userInfo:@{
+            NSLocalizedDescriptionKey: [NSString stringWithFormat:@"posix_spawn failed (%d)", rc]
+        }];
+        return NO;
+    }
+    return YES;
+}
+
+- (void)installWithAdministratorPrivilegesForVerifiedApp:(NSURL *)verifiedApp cacheDir:(NSURL *)cacheDir {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *targetPath = NSBundle.mainBundle.bundlePath;
+    NSURL *updatesRoot = cacheDir.URLByDeletingLastPathComponent ?: cacheDir;
+    NSString *scriptPath = [updatesRoot.path stringByAppendingPathComponent:[NSString stringWithFormat:@"apply-update-admin-%d.sh", (int)getpid()]];
+    NSString *logPath = [updatesRoot.path stringByAppendingPathComponent:@"install.log"];
+
+    NSString *script = [VIMUpdateChecker atomicReplaceShellScriptForTargetPath:targetPath
+                                                                 stagedAppPath:verifiedApp.path
+                                                                cleanupDirPath:cacheDir.path
+                                                                selfScriptPath:scriptPath
+                                                                     parentPID:getpid()
+                                                                 maxWaitTenths:300
+                                                                      relaunch:YES
+                                                                      ownerUID:getuid()
+                                                                      ownerGID:getgid()
+                                                              useLaunchctlUser:YES];
+    NSError *writeErr = nil;
+    if (![script writeToFile:scriptPath atomically:YES encoding:NSUTF8StringEncoding error:&writeErr]) {
+        [self failDownloadWithMessage:writeErr.localizedDescription ?: VIMLocalized(@"updatechecker.launch-helper-failed", @"Failed to launch update helper.")];
+        return;
+    }
+    chmod(scriptPath.fileSystemRepresentation, 0700);
+
+    NSString *launchCmd = [NSString stringWithFormat:@"/usr/bin/nohup /bin/sh %@ >%@ 2>&1 </dev/null &",
+        VIMShellSingleQuote(scriptPath), VIMShellSingleQuote(logPath)];
+
+    self.installButton.enabled = NO;
+    self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.awaiting-admin-auth", @"Waiting for administrator authorization…");
+    self.windowStatusLabel.hidden = NO;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *osa = [NSTask new];
+        osa.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+        osa.arguments = @[
+            @"-e", @"on run argv",
+            @"-e", @"do shell script (item 1 of argv) with administrator privileges",
+            @"-e", @"end run",
+            @"--", launchCmd
+        ];
+        NSError *osaErr = nil;
+        BOOL launched = [osa launchAndReturnError:&osaErr];
+        if (launched) [osa waitUntilExit];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!launched || osa.terminationStatus != 0) {
+                [fm removeItemAtPath:scriptPath error:nil];
+                self.windowStatusLabel.stringValue = VIMLocalized(@"updatechecker.admin-auth-cancelled", @"Administrator authorization was cancelled.");
+                self.installButton.title = VIMLocalized(@"updatechecker.restart-and-install", @"Restart and Install");
+                self.installButton.enabled = YES;
+                self.skipButton.enabled = YES;
+                self.laterButton.title = VIMLocalized(@"updatechecker.remind-me-later", @"Remind Me Later");
+                return;
+            }
+            [self clearReadyUpdateStateAndRemoveFiles:NO];
+            [NSApp terminate:nil];
+        });
+    });
+}
+
 - (void)executeAtomicReplacementWithVerifiedApp:(NSURL *)verifiedApp cacheDir:(NSURL *)cacheDir {
     NSString *reason = nil;
-    if (![self canReplaceCurrentBundleInPlace:&reason]) {
+    BOOL needsAdmin = NO;
+    if (![self canReplaceCurrentBundleInPlace:&reason outNeedsAdmin:&needsAdmin]) {
         NSAlert *alert = [NSAlert new];
         alert.messageText = VIMLocalized(@"updatechecker.manual-install-needed", @"Verified Update Ready");
-        alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@",
-            reason ?: @"",
-            VIMLocalized(@"updatechecker.reveal-verified-hint", @"Reveal the verified new Virtual Aero Glass.app in Finder to replace your existing copy manually.")];
-        [alert addButtonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder")];
-        [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
-        VIMPresentAlert(alert, self.updateWindow, ^(NSModalResponse response) {
-            if (response == NSAlertFirstButtonReturn) {
-                [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[verifiedApp]];
-            }
-        });
+        if (needsAdmin) {
+            alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@",
+                reason ?: @"",
+                VIMLocalized(@"updatechecker.admin-install-hint", @"You can authenticate as an administrator to install automatically, or reveal the verified app in Finder to replace it manually.")];
+            [alert addButtonWithTitle:VIMLocalized(@"updatechecker.install-with-admin", @"Install with Administrator Password…")];
+            [alert addButtonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder")];
+            [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+            VIMPresentAlert(alert, self.updateWindow, ^(NSModalResponse response) {
+                if (response == NSAlertFirstButtonReturn) {
+                    [self installWithAdministratorPrivilegesForVerifiedApp:verifiedApp cacheDir:cacheDir];
+                } else if (response == NSAlertSecondButtonReturn) {
+                    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[verifiedApp]];
+                    self.installButton.enabled = YES;
+                    self.skipButton.enabled = YES;
+                } else {
+                    self.installButton.enabled = YES;
+                    self.skipButton.enabled = YES;
+                }
+            });
+        } else {
+            alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@",
+                reason ?: @"",
+                VIMLocalized(@"updatechecker.reveal-verified-hint", @"Reveal the verified new Virtual Aero Glass.app in Finder to replace your existing copy manually.")];
+            [alert addButtonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder")];
+            [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+            VIMPresentAlert(alert, self.updateWindow, ^(NSModalResponse response) {
+                if (response == NSAlertFirstButtonReturn) {
+                    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[verifiedApp]];
+                }
+                self.installButton.enabled = YES;
+                self.skipButton.enabled = YES;
+            });
+        }
         return;
     }
 
     NSString *targetPath = NSBundle.mainBundle.bundlePath;
-    NSString *parentDir = targetPath.stringByDeletingLastPathComponent;
-    NSString *stagedSameVol = [parentDir stringByAppendingPathComponent:[NSString stringWithFormat:@".VirtualAeroGlass-Update-%d.app", (int)getpid()]];
-
-    NSFileManager *fm = NSFileManager.defaultManager;
-    [fm removeItemAtPath:stagedSameVol error:nil];
+    NSString *stagedPath = nil;
+    NSString *cleanupPath = nil;
     NSError *stageErr = nil;
-    if (![fm moveItemAtPath:verifiedApp.path toPath:stagedSameVol error:&stageErr]) {
-        if (![fm copyItemAtPath:verifiedApp.path toPath:stagedSameVol error:&stageErr]) {
-            [self failDownloadWithMessage:stageErr.localizedDescription ?: VIMLocalized(@"updatechecker.stage-failed", @"Failed to stage update on destination volume.")];
-            return;
-        }
+    if (![self stageVerifiedApp:verifiedApp
+                  forTargetPath:targetPath
+                       cacheDir:cacheDir
+                  outStagedPath:&stagedPath
+                 outCleanupPath:&cleanupPath
+                          error:&stageErr]) {
+        [self failDownloadWithMessage:stageErr.localizedDescription ?: VIMLocalized(@"updatechecker.stage-failed", @"Failed to stage update on destination volume.")];
+        return;
     }
-    [fm removeItemAtURL:cacheDir error:nil];
 
+    NSURL *updatesRoot = cacheDir.URLByDeletingLastPathComponent ?: cacheDir;
+    NSString *scriptPath = [updatesRoot.path stringByAppendingPathComponent:[NSString stringWithFormat:@"apply-update-%d.sh", (int)getpid()]];
+    NSString *logPath = [updatesRoot.path stringByAppendingPathComponent:@"install.log"];
     NSString *script = [VIMUpdateChecker atomicReplaceShellScriptForTargetPath:targetPath
-                                                                 stagedAppPath:stagedSameVol
+                                                                 stagedAppPath:stagedPath
+                                                                cleanupDirPath:cleanupPath
+                                                                selfScriptPath:scriptPath
                                                                      parentPID:getpid()
-                                                                      relaunch:YES];
-    NSTask *helper = [NSTask new];
-    helper.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
-    helper.arguments = @[@"-c", script];
+                                                                 maxWaitTenths:300
+                                                                      relaunch:YES
+                                                                      ownerUID:(uid_t)-1
+                                                                      ownerGID:(gid_t)-1
+                                                              useLaunchctlUser:NO];
+    NSError *writeErr = nil;
+    if (![script writeToFile:scriptPath atomically:YES encoding:NSUTF8StringEncoding error:&writeErr]) {
+        [self failDownloadWithMessage:writeErr.localizedDescription ?: VIMLocalized(@"updatechecker.launch-helper-failed", @"Failed to launch update helper.")];
+        return;
+    }
+    chmod(scriptPath.fileSystemRepresentation, 0700);
+
     NSError *launchErr = nil;
-    if (![helper launchAndReturnError:&launchErr]) {
-        [fm removeItemAtPath:stagedSameVol error:nil];
+    if (![VIMUpdateChecker spawnDetachedShellScriptAtPath:scriptPath logPath:logPath error:&launchErr]) {
+        [NSFileManager.defaultManager removeItemAtPath:scriptPath error:nil];
         [self failDownloadWithMessage:launchErr.localizedDescription ?: VIMLocalized(@"updatechecker.launch-helper-failed", @"Failed to launch update helper.")];
         return;
     }
 
+    [self clearReadyUpdateStateAndRemoveFiles:NO];
     [NSApp terminate:nil];
 }
 

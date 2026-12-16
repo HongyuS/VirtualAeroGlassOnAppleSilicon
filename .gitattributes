@@ -1,0 +1,4 @@
+# Keep unified diff patches LF on every platform so `git apply` on Windows
+# (where core.autocrlf=true by default) does not fail against LF-enforced
+# upstream subtrees such as utmapp/mesa's neptune-protocol/.gitattributes.
+*.patch text eol=lf

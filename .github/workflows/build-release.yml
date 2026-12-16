@@ -18,6 +18,14 @@ on:
         description: 'Release tag name (required when publish_release is true on manual dispatch)'
         required: false
         default: ''
+      prerelease:
+        description: 'GitHub Release channel: auto (true if tag contains -), true (Pre-release), or false (Latest)'
+        type: choice
+        options:
+          - auto
+          - 'true'
+          - 'false'
+        default: auto
 
 permissions:
   contents: write
@@ -158,10 +166,21 @@ jobs:
           if [ -z "$MARKETING_VER" ]; then
             MARKETING_VER="2.3.0-dev.${{ github.run_number }}"
           fi
+          PRE_INPUT="${{ github.event.inputs.prerelease }}"
+          if [ "$PRE_INPUT" = "true" ]; then
+            IS_PRE="true"
+          elif [ "$PRE_INPUT" = "false" ]; then
+            IS_PRE="false"
+          elif [[ "${RAW_TAG:-$MARKETING_VER}" == *-* ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
           echo "RELEASE_TAG=$RAW_TAG" >> "$GITHUB_ENV"
           echo "MARKETING_VERSION=$MARKETING_VER" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=${{ github.run_number }}" >> "$GITHUB_ENV"
-          echo "Resolved version: $MARKETING_VERSION (build ${{ github.run_number }}, tag: ${RAW_TAG:-<none>})"
+          echo "RELEASE_PRERELEASE=$IS_PRE" >> "$GITHUB_ENV"
+          echo "Resolved version: $MARKETING_VERSION (build ${{ github.run_number }}, tag: ${RAW_TAG:-<none>}, prerelease: $IS_PRE)"
 
       - name: Configure macOS signing identity (optional)
         env:
@@ -249,6 +268,7 @@ jobs:
             --zip release-out/VirtualAeroGlass.zip
             --tools-iso release-out/VirtualAeroGlassTools.iso
             --tools-version-json release-out/VirtualAeroGlassTools.version.json
+            --prerelease "${RELEASE_PRERELEASE:-auto}"
             --output release-out/release-manifest.json
           )
           if [ -n "${RELEASE_TAG:-}" ]; then
@@ -309,18 +329,31 @@ jobs:
             echo "release_tag input is required when publish_release=true on manual workflow_dispatch." >&2
             exit 1
           fi
-          IS_PRE="false"
-          if [[ "$TAG" == *-* ]]; then
+          PRE_INPUT="${{ github.event.inputs.prerelease }}"
+          if [ "$PRE_INPUT" = "true" ]; then
             IS_PRE="true"
+          elif [ "$PRE_INPUT" = "false" ]; then
+            IS_PRE="false"
+          elif [[ "$TAG" == *-* ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
+          if [ "$IS_PRE" = "false" ]; then
+            MAKE_LATEST="true"
+          else
+            MAKE_LATEST="false"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "make_latest=$MAKE_LATEST" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           prerelease: ${{ steps.tag.outputs.prerelease }}
+          make_latest: ${{ steps.tag.outputs.make_latest }}
           generate_release_notes: true
           files: |
             dist/VirtualAeroGlass.zip

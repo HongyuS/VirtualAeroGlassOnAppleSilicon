@@ -43,6 +43,8 @@ def main() -> int:
     parser.add_argument('--zip', type=Path, required=True, help='Path to VirtualAeroGlass.zip')
     parser.add_argument('--output', type=Path, required=True, help='Destination release-manifest.json')
     parser.add_argument('--tag', default='', help='Release tag name (e.g. v2.4.0)')
+    parser.add_argument('--prerelease', choices=('auto', 'true', 'false'), default='auto',
+                        help='Override prerelease flag in manifest (default: auto from version/tag)')
     parser.add_argument('--repo', default='HongyuS/VirtualAeroGlassOnAppleSilicon')
     parser.add_argument('--tools-iso', type=Path, help='Optional VirtualAeroGlassTools.iso path')
     parser.add_argument('--tools-version-json', type=Path, help='Optional GuestToolsVersion.json path')
@@ -67,7 +69,12 @@ def main() -> int:
     min_macos = str(info.get('LSMinimumSystemVersion') or '14.0').strip()
 
     tag = args.tag.strip() or f'v{version}'
-    prerelease = '-' in version or '-' in tag
+    if args.prerelease == 'true':
+        prerelease = True
+    elif args.prerelease == 'false':
+        prerelease = False
+    else:
+        prerelease = '-' in version or '-' in tag
 
     zip_bytes = zip_path.read_bytes()
     zip_sha256 = hashlib.sha256(zip_bytes).hexdigest()

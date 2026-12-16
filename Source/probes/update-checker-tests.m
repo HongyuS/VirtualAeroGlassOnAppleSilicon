@@ -81,6 +81,11 @@ int main(void) { @autoreleasepool {
     require([VIMUpdateChecker compareVersion:@"2.4.0" toVersion:@"2.4.0-rc.1"] == NSOrderedDescending, @"stable > rc");
     require([VIMUpdateChecker compareVersion:@"2.4.0-rc.1" toVersion:@"2.4.0-beta.10"] == NSOrderedDescending, @"rc > beta");
     require([VIMUpdateChecker compareVersion:@"2.4.0-beta.10" toVersion:@"2.4.0-beta.2"] == NSOrderedDescending, @"numeric beta.10 > beta.2");
+    require([VIMUpdateChecker isPrereleaseVersion:@"2.3-alpha.3"], @"2.3-alpha.3 is prerelease");
+    require(![VIMUpdateChecker isPrereleaseVersion:@"2.3.0"], @"2.3.0 is stable");
+    require([VIMUpdateChecker hostMeetsMinimumMacOS:nil], @"nil min_macos passes");
+    require([VIMUpdateChecker hostMeetsMinimumMacOS:@"14.0"], @"macOS 14.0 passes");
+    require(![VIMUpdateChecker hostMeetsMinimumMacOS:@"99.0"], @"macOS 99.0 rejected");
 
     // 2. SHA256SUMS + manifest parsing + streaming file SHA-256
     NSString *fakeHex = @"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -116,18 +121,78 @@ int main(void) { @autoreleasepool {
     NSString *expectedMsgSHA = runShell([NSString stringWithFormat:@"shasum -a 256 '%@' | awk '{print $1}'", msgPath]);
     require([msgSHA isEqualToString:expectedMsgSHA], @"streaming SHA-256 matches shasum");
 
-    // 5. Atomic replace script execution (success swap + relaunch=NO)
+    // 5. Atomic replace script execution (success swap + cleanup + relaunch=NO)
     NSString *targetApp = [tmpRoot stringByAppendingPathComponent:@"Target.app"];
-    NSString *stagedApp = [tmpRoot stringByAppendingPathComponent:@"Staged.app"];
+    NSString *cacheDir = [tmpRoot stringByAppendingPathComponent:@"UpdateCache"];
+    NSString *stagedApp = [cacheDir stringByAppendingPathComponent:@"Stage/Target.app"];
+    NSString *selfScript = [tmpRoot stringByAppendingPathComponent:@"apply-swap.sh"];
     [NSFileManager.defaultManager createDirectoryAtPath:targetApp withIntermediateDirectories:YES attributes:nil error:nil];
     [NSFileManager.defaultManager createDirectoryAtPath:stagedApp withIntermediateDirectories:YES attributes:nil error:nil];
     [@"old" writeToFile:[targetApp stringByAppendingPathComponent:@"marker.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     [@"new" writeToFile:[stagedApp stringByAppendingPathComponent:@"marker.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSString *swapScript = [VIMUpdateChecker atomicReplaceShellScriptForTargetPath:targetApp stagedAppPath:stagedApp parentPID:999999 relaunch:NO];
-    runShell(swapScript);
+    NSString *swapScript = [VIMUpdateChecker atomicReplaceShellScriptForTargetPath:targetApp
+                                                                     stagedAppPath:stagedApp
+                                                                    cleanupDirPath:cacheDir
+                                                                    selfScriptPath:selfScript
+                                                                         parentPID:999999
+                                                                     maxWaitTenths:10
+                                                                          relaunch:NO
+                                                                          ownerUID:(uid_t)-1
+                                                                          ownerGID:(gid_t)-1
+                                                                  useLaunchctlUser:NO];
+    [swapScript writeToFile:selfScript atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    runShell([NSString stringWithFormat:@"/bin/sh '%@'", selfScript]);
     NSString *marker = [NSString stringWithContentsOfFile:[targetApp stringByAppendingPathComponent:@"marker.txt"] encoding:NSUTF8StringEncoding error:nil];
     require([marker isEqualToString:@"new"], @"atomic replace updated target");
     require(![NSFileManager.defaultManager fileExistsAtPath:stagedApp], @"staged moved cleanly");
+    require(![NSFileManager.defaultManager fileExistsAtPath:cacheDir], @"cache dir cleaned up");
+    require(![NSFileManager.defaultManager fileExistsAtPath:selfScript], @"self script cleaned up");
+
+    // 5b. Atomic replace timeout cleans up staged files without modifying target
+    NSString *timeoutCache = [tmpRoot stringByAppendingPathComponent:@"TimeoutCache"];
+    NSString *timeoutStaged = [timeoutCache stringByAppendingPathComponent:@"Stage/Target.app"];
+    NSString *timeoutScriptPath = [tmpRoot stringByAppendingPathComponent:@"apply-timeout.sh"];
+    [NSFileManager.defaultManager createDirectoryAtPath:timeoutStaged withIntermediateDirectories:YES attributes:nil error:nil];
+    [@"should-not-install" writeToFile:[timeoutStaged stringByAppendingPathComponent:@"marker.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *timeoutScript = [VIMUpdateChecker atomicReplaceShellScriptForTargetPath:targetApp
+                                                                        stagedAppPath:timeoutStaged
+                                                                       cleanupDirPath:timeoutCache
+                                                                       selfScriptPath:timeoutScriptPath
+                                                                            parentPID:getpid()
+                                                                        maxWaitTenths:2
+                                                                             relaunch:NO
+                                                                             ownerUID:(uid_t)-1
+                                                                             ownerGID:(gid_t)-1
+                                                                     useLaunchctlUser:NO];
+    [timeoutScript writeToFile:timeoutScriptPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSTask *toTask = [NSTask new];
+    toTask.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+    toTask.arguments = @[timeoutScriptPath];
+    toTask.standardError = [NSPipe pipe];
+    [toTask launchAndReturnError:nil];
+    [toTask waitUntilExit];
+    require(toTask.terminationStatus != 0, @"timeout script exits non-zero when parent stays alive");
+    marker = [NSString stringWithContentsOfFile:[targetApp stringByAppendingPathComponent:@"marker.txt"] encoding:NSUTF8StringEncoding error:nil];
+    require([marker isEqualToString:@"new"], @"target preserved on timeout");
+    require(![NSFileManager.defaultManager fileExistsAtPath:timeoutCache], @"timeout cleans up staged cache dir");
+    require(![NSFileManager.defaultManager fileExistsAtPath:timeoutScriptPath], @"timeout cleans up self script");
+
+    // 5c. Release selection: mixed alpha/latest + incomplete assets skipping
+    NSArray *mixedReleases = @[
+        @{@"tag_name": @"v2.3-alpha.4", @"draft": @NO, @"prerelease": @YES, @"assets": @[]},
+        @{@"tag_name": @"v2.3-alpha.3", @"draft": @NO, @"prerelease": @YES, @"assets": @[@{@"name": @"VirtualAeroGlass.zip", @"browser_download_url": @"https://example.invalid/a3.zip"}]},
+        @{@"tag_name": @"v2.3-alpha.2", @"draft": @NO, @"prerelease": @NO,  @"assets": @[@{@"name": @"VirtualAeroGlass.zip", @"browser_download_url": @"https://example.invalid/a2.zip"}]},
+        @{@"tag_name": @"v2.3-alpha.1", @"draft": @NO, @"prerelease": @YES, @"assets": @[@{@"name": @"VirtualAeroGlass.zip", @"browser_download_url": @"https://example.invalid/a1.zip"}]}
+    ];
+    NSDictionary *pickPre = [VIMUpdateChecker selectBestReleaseFromPayload:mixedReleases allowPrerelease:YES];
+    require([pickPre[@"tag_name"] isEqualToString:@"v2.3-alpha.3"], @"prerelease skips asset-less alpha.4 and picks alpha.3");
+    NSDictionary *pickStable = [VIMUpdateChecker selectBestReleaseFromPayload:mixedReleases allowPrerelease:NO];
+    require([pickStable[@"tag_name"] isEqualToString:@"v2.3-alpha.2"], @"stable channel accepts maintainer-promoted non-prerelease alpha.2 without error");
+
+    NSArray *withPureStable = [mixedReleases arrayByAddingObject:@{@"tag_name": @"v2.3.0", @"draft": @NO, @"prerelease": @NO, @"assets": @[@{@"name": @"VirtualAeroGlass.zip", @"browser_download_url": @"https://example.invalid/230.zip"}]}];
+    NSDictionary *pickPureStable = [VIMUpdateChecker selectBestReleaseFromPayload:withPureStable allowPrerelease:NO];
+    require([pickPureStable[@"tag_name"] isEqualToString:@"v2.3.0"], @"stable channel prefers pure stable 2.3.0 over promoted alpha.2");
+
     [NSFileManager.defaultManager removeItemAtPath:tmpRoot error:nil];
 
     // 6. Mocked GitHub API + API version + ETag 304 + Pre-release channel + Skip suppression
@@ -143,7 +208,9 @@ int main(void) { @autoreleasepool {
         @[@200, @"{\"tag_name\":\"v2.0\",\"draft\":false,\"prerelease\":false}", @"A New Version Is Available"],
         @[@200, @"{\"tag_name\":\"v1.0\",\"draft\":false,\"prerelease\":false}", @"You’re Up to Date"],
         @[@200, @"{\"tag_name\":\"v0.9\",\"draft\":false,\"prerelease\":false}", @"You’re Up to Date"],
-        @[@200, @"{\"tag_name\":\"v2.0\",\"draft\":false,\"prerelease\":true}", @"Unable to Check for Updates"],
+        @[@200, @"{\"tag_name\":\"v2.0\",\"draft\":false,\"prerelease\":true}", @"No Stable Release Available"],
+        @[@200, @"[{\"tag_name\":\"v2.3-alpha.3\",\"draft\":false,\"prerelease\":true,\"assets\":[{\"name\":\"VirtualAeroGlass.zip\",\"browser_download_url\":\"https://example.invalid/a3.zip\"}]}]", @"No Stable Release Available"],
+        @[@200, @"[{\"tag_name\":\"v2.3-alpha.3\",\"draft\":false,\"prerelease\":true,\"assets\":[{\"name\":\"VirtualAeroGlass.zip\",\"browser_download_url\":\"https://example.invalid/a3.zip\"}]},{\"tag_name\":\"v2.3-alpha.2\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"VirtualAeroGlass.zip\",\"browser_download_url\":\"https://example.invalid/a2.zip\"}]}]", @"A New Version Is Available"],
         @[@200, @"[]", @"Unable to Check for Updates"],
         @[@200, @"{\"tag_name\":null}", @"Unable to Check for Updates"],
         @[@404, @"{}", @"Unable to Check for Updates"],
@@ -180,7 +247,7 @@ int main(void) { @autoreleasepool {
     require([lastIfNoneMatch isEqualToString:@"\"etag-v20\""], @"If-None-Match header sent");
     require([c2.title isEqualToString:@"A New Version Is Available"], @"304 reuses cached release");
 
-    // Prerelease channel query (/releases?per_page=10)
+    // Prerelease channel query (/releases?per_page=20)
     [defaults setBool:YES forKey:@"VIMIncludePrereleaseUpdates"];
     respHeaders = @{};
     status = 200;
@@ -188,7 +255,7 @@ int main(void) { @autoreleasepool {
     TestChecker *cPre = [TestChecker new]; [cPre checkManually:YES];
     dl = [NSDate dateWithTimeIntervalSinceNow:5];
     while (cPre.checking && dl.timeIntervalSinceNow > 0) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
-    require([lastRequestedPath containsString:@"/releases?per_page=10"], @"prerelease queries /releases");
+    require([lastRequestedPath containsString:@"/releases?per_page=20"], @"prerelease queries /releases?per_page=20");
     require([cPre.title isEqualToString:@"A New Version Is Available"], @"prerelease update detected");
     [defaults setBool:NO forKey:@"VIMIncludePrereleaseUpdates"];
 

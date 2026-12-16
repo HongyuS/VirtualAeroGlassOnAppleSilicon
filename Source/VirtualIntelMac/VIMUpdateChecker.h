@@ -12,12 +12,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) BOOL (^hasActiveMaintenance)(void);
 
 - (void)checkManually:(BOOL)manual;
+- (void)refreshStatusForChannelChange;
 
 + (NSString *)currentInstalledVersion;
 + (NSString *)currentBuildNumber;
++ (BOOL)isPrereleaseVersion:(nullable NSString *)version;
++ (BOOL)effectiveIncludePrerelease;
++ (BOOL)automaticDownloadEnabled;
++ (BOOL)hostMeetsMinimumMacOS:(nullable NSString *)minMacOS;
 + (nullable NSString *)stableVersion:(id)value;
 + (nullable NSString *)releaseVersion:(id)value allowPrerelease:(BOOL)allowPrerelease;
 + (NSComparisonResult)compareVersion:(NSString *)left toVersion:(NSString *)right;
++ (nullable NSDictionary *)selectBestReleaseFromPayload:(id)object allowPrerelease:(BOOL)allowPrerelease;
 
 + (nullable NSString *)parseSHA256ForAsset:(NSString *)assetName fromSumsText:(NSString *)text;
 + (nullable NSDictionary<NSString *, id> *)parseReleaseManifestData:(NSData *)data expectedTag:(nullable NSString *)tag;
@@ -34,6 +40,21 @@ NS_ASSUME_NONNULL_BEGIN
                                       stagedAppPath:(NSString *)stagedAppPath
                                           parentPID:(pid_t)parentPID
                                            relaunch:(BOOL)relaunch;
++ (NSString *)atomicReplaceShellScriptForTargetPath:(NSString *)targetPath
+                                      stagedAppPath:(NSString *)stagedAppPath
+                                     cleanupDirPath:(nullable NSString *)cleanupDirPath
+                                          parentPID:(pid_t)parentPID
+                                           relaunch:(BOOL)relaunch;
++ (NSString *)atomicReplaceShellScriptForTargetPath:(NSString *)targetPath
+                                      stagedAppPath:(NSString *)stagedAppPath
+                                     cleanupDirPath:(nullable NSString *)cleanupDirPath
+                                     selfScriptPath:(nullable NSString *)selfScriptPath
+                                          parentPID:(pid_t)parentPID
+                                      maxWaitTenths:(NSInteger)maxWaitTenths
+                                           relaunch:(BOOL)relaunch
+                                           ownerUID:(uid_t)ownerUID
+                                           ownerGID:(gid_t)ownerGID
+                                   useLaunchctlUser:(BOOL)useLaunchctlUser;
 @end
 
 NS_ASSUME_NONNULL_END

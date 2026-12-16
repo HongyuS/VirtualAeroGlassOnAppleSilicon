@@ -55,6 +55,24 @@
         }
       }
     },
+    "app.automatically-download-updates" : {
+      "comment" : "AppDelegate.m: Automatically download updates in background",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatically download updates in background"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在后台自动下载更新"
+          }
+        }
+      }
+    },
     "app.changing-libraries-does-not-move-existing-macs-setups-already-in" : {
       "comment" : "AppDelegate.m: Changing libraries does not move existing Macs. Setups already in progress keep their original location.",
       "extractionState" : "manual",
@@ -28774,6 +28792,176 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "无法启动更新辅助程序。"
+          }
+        }
+      }
+    },
+    "updatechecker.no-stable-release-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Stable Release Available"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂无正式发布版本"
+          }
+        }
+      }
+    },
+    "updatechecker.no-stable-release-yet" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No stable release is available yet. Enable pre-release updates in Settings to receive Beta/Alpha builds."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目前还没有正式版发布。请在“设置”中勾选“包含预发布（Beta）版本”以获取 Alpha/Beta 更新。"
+          }
+        }
+      }
+    },
+    "updatechecker.ready-to-install-status" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version %@ is downloaded and ready to install."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版本 %@ 已下载并校验完成，随时可安装。"
+          }
+        }
+      }
+    },
+    "updatechecker.ready-to-install-window" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloaded and verified. Ready to install."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已下载并校验通过，随时可以重启安装。"
+          }
+        }
+      }
+    },
+    "updatechecker.restart-and-install" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart and Install"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启并安装"
+          }
+        }
+      }
+    },
+    "updatechecker.requires-newer-macos" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass %@ requires macOS %@ or later."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass %@ 需要 macOS %@ 或更高版本。"
+          }
+        }
+      }
+    },
+    "updatechecker.awaiting-admin-auth" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for administrator authorization…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在等待管理员授权…"
+          }
+        }
+      }
+    },
+    "updatechecker.admin-auth-cancelled" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Administrator authorization was cancelled."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已取消管理员授权。"
+          }
+        }
+      }
+    },
+    "updatechecker.admin-install-hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You can authenticate as an administrator to install automatically, or reveal the verified app in Finder to replace it manually."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你可以输入管理员密码自动完成替换安装，或在访达中显示已校验的新版本手动替换。"
+          }
+        }
+      }
+    },
+    "updatechecker.install-with-admin" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install with Administrator Password…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用管理员密码安装…"
           }
         }
       }
