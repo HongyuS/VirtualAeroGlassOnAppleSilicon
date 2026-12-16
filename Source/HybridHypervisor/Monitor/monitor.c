@@ -8383,7 +8383,7 @@ static void do_mov_seg(void) {
         x86_ud();
         return;
     }
-    bool validate = c->compat || c->model_kernel;
+    bool validate = c->compat || (c->model_kernel && c->gdtr_limit != 0);
     bool got = !null && desc_read(sel, &d);
     if (!null && !got && (validate || sr >= SEG_FS)) {
         raise_gp(sel & ~3u, rip_here(c->elr - 4));
