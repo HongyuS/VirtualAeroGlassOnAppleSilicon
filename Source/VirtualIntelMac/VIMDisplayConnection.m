@@ -38,7 +38,7 @@ static NSError *VIMDisplayError(NSString *message) {
 @property(nonatomic) dispatch_source_t listener;
 @property(nonatomic) NSLock *lock;
 @property(nonatomic) int peer;
-@property(nonatomic) BOOL stopped;
+@property(atomic) BOOL stopped;
 @property(nonatomic, weak) VIMMetalView *view;
 @property(nonatomic, copy) void (^failure)(NSError *);
 @property(nonatomic) dispatch_queue_t writer;
@@ -52,7 +52,7 @@ static NSError *VIMDisplayError(NSString *message) {
 @property(nonatomic) dispatch_source_t surfaceListener;
 @property(nonatomic) dispatch_source_t surfaceProcessMonitor;
 @property(nonatomic) NSString *surfaceServiceName;
-@property(nonatomic) pid_t surfaceRendererPID;
+@property(atomic) pid_t surfaceRendererPID;
 @property(nonatomic) uint64_t surfaceGeneration;
 @property(nonatomic) uint64_t surfaceTicket;
 @property(nonatomic) NSUInteger surfaceEndpointEpoch;
@@ -276,11 +276,12 @@ static NSError *VIMDisplayError(NSString *message) {
             frame.stride % 256 || frame.stride > (8192ULL*8192*4)/frame.height)
             return VIMDisplayError(VIMLocalized(@"displayconnection.the-guest-display-sent-an-invalid-frame", @"The guest display sent an invalid frame."));
         sequence = frame.sequence;
+        NSUInteger displayEpoch = self.view.displayEpoch;
         dispatch_semaphore_t completed = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_main_queue(), ^{
             VIMMetalView *view = self.view;
             BOOL current=frame.operation==2?self.powerEpoch==0:frame.reserved==self.powerEpoch;
-            if (self.stopped || !view || !current || self.surfaceActive) { dispatch_semaphore_signal(completed); return; }
+            if (self.stopped || !view || !current || self.surfaceActive || displayEpoch != view.displayEpoch) { dispatch_semaphore_signal(completed); return; }
             [view presentWidth:frame.width height:frame.height stride:frame.stride completion:^(BOOL presented) {
                 dispatch_semaphore_signal(completed);
             }];

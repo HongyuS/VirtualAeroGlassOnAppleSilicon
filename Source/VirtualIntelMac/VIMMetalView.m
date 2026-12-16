@@ -43,7 +43,7 @@
 @property(nonatomic) NSUInteger pendingSurfaceWidth,pendingSurfaceHeight,pendingSurfaceEpoch;
 @property CFTimeInterval pendingSurfaceOfferedAt;
 @property(nonatomic,copy) void (^pendingSurfaceCompletion)(BOOL);
-@property NSUInteger displayEpoch;
+@property(atomic, readwrite) NSUInteger displayEpoch;
 @property NSUInteger displayPowerUpdates;
 @property NSUInteger presentationLayoutUpdates;
 @property NSUInteger completedFrames;
@@ -651,6 +651,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     return resigned;
 }
 - (void)capturePNG:(void (^)(NSData *))completion {
+    NSUInteger epoch=self.displayEpoch;
     id<MTLTexture> texture=self.lastGuestTexture?:self.lastPresentedTexture;
     if(!texture||self.displaySleeping){completion(nil);return;}
     NSUInteger stride=(texture.width*4+255)&~255UL,length=stride*texture.height;
@@ -664,7 +665,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             CGColorSpaceRef color=CGColorSpaceCreateDeviceRGB();CGContextRef context=CGBitmapContextCreate(buffer.contents,texture.width,texture.height,8,stride,color,kCGBitmapByteOrder32Little|(CGBitmapInfo)kCGImageAlphaNoneSkipFirst);CGColorSpaceRelease(color);
             if(context){CGImageRef cg=CGBitmapContextCreateImage(context);NSBitmapImageRep *image=[[NSBitmapImageRep alloc] initWithCGImage:cg];png=[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];CGImageRelease(cg);CGContextRelease(context);}
         }
-        dispatch_async(dispatch_get_main_queue(),^{completion(png);});
+        dispatch_async(dispatch_get_main_queue(),^{
+            completion(epoch==self.displayEpoch ? png : nil);
+        });
     }];[command commit];
 }
 - (void)cancelPendingOccludedCapture {

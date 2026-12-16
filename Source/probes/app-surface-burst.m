@@ -1,7 +1,7 @@
 /* Real production receiver + Metal blits, without a VM. Drain three valid
  * queued Mach frames in one main-thread turn so GPU-completion callbacks
- * cannot run between receives. This is deterministic legal backpressure,
- * not a mocked GPU or a presentation-throughput benchmark. */
+ * cannot run between receives, then exercise HostSleep, GuestSleep,
+ * Invalidate, Reconnect, Stop, and in-flight capturePNG: epoch retirement. */
 #import <Cocoa/Cocoa.h>
 #import "VIMDisplayConnection.h"
 #import "VIMMetalView.h"
@@ -10,7 +10,12 @@
 @interface VIMDisplayConnection (VIMBurstProbe)
 - (void)receiveSurface:(mach_port_t)port;
 @end
-static unsigned failures;
+@interface VIMBurstWindow : NSWindow
+@end
+@implementation VIMBurstWindow
+- (NSWindowOcclusionState)occlusionState { return NSWindowOcclusionStateVisible; }
+@end
+static _Atomic unsigned failures;
 static void check(BOOL okay,const char *name)
 {fprintf(stderr,"%s %s\n",okay?"PASS":"FAIL",name);failures+=!okay;}
 struct Burst {
@@ -45,21 +50,39 @@ static void capture(VIMMetalView *view,BOOL hidden,uint32_t expected)
     });
     check(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)),"owned GPU capture completes");
 }
-static void phase(VIMMetalView *view,unsigned mode)
+typedef NS_ENUM(unsigned, Retirement) {
+    Normal, HostSleep, GuestSleep, Invalidate, Reconnect, Stop
+};
+
+static VIMDisplayConnection *newConnection(VIMMetalView *view) {
+    VIMDisplayConnection *connection=[[VIMDisplayConnection alloc] initWithView:view failure:^(NSError *error){
+        fprintf(stderr,"unexpected receiver failure: %s\n",error.localizedDescription.UTF8String);exit(1);
+    } error:NULL];
+    check(connection!=nil,"create production display connection");
+    return connection;
+}
+
+static void openEndpoint(VIMDisplayConnection *connection,struct Burst *b) {
+    NSString *service=[connection enableSurfaceTransportForRendererPID:getpid() error:NULL];
+    check(service!=nil,"create authenticated surface endpoint");
+    if(!service)exit(1);
+    check(!bootstrap_look_up(bootstrap_port,(char *)service.UTF8String,&b->endpoint),"resolve own surface capability");
+    dispatch_source_t listener=[connection valueForKey:@"surfaceListener"];
+    b->port=(mach_port_t)dispatch_source_get_handle(listener);
+}
+
+static void phase(VIMMetalView *view,Retirement mode)
 {
     struct Burst *b=calloc(1,sizeof(*b));if(!b)exit(2);
     __block VIMDisplayConnection *connection=nil;
     dispatch_sync(dispatch_get_main_queue(),^{
         view.displaySleeping=NO;view.guestDisplaySleeping=NO;[view invalidatePresentation];
-        connection=[[VIMDisplayConnection alloc] initWithView:view failure:^(NSError *error){
-            fprintf(stderr,"unexpected receiver failure: %s\n",error.localizedDescription.UTF8String);exit(1);
-        } error:NULL];
-        check(connection!=nil,"create production display connection");
-        NSString *service=[connection enableSurfaceTransportForRendererPID:getpid() error:NULL];
-        check(service!=nil,"create authenticated surface endpoint");
-        check(!bootstrap_look_up(bootstrap_port,(char *)service.UTF8String,&b->endpoint),"resolve own surface capability");
-        dispatch_source_t listener=[connection valueForKey:@"surfaceListener"];
-        b->port=(mach_port_t)dispatch_source_get_handle(listener);
+        connection=newConnection(view);
+        openEndpoint(connection,b);
+        fprintf(stderr,"mode=%u endpoint=%lu display=%lu generation=1\n",
+            mode,
+            [[connection valueForKey:@"surfaceEndpointEpoch"] unsignedLongValue],
+            (unsigned long)view.displayEpoch);
         const uint32_t colors[]={0xffd93030,0xff22b854,0xff2456d4};
         for(unsigned i=0;i<3;++i) {
             NSDictionary *props=@{(id)kIOSurfaceWidth:@640,(id)kIOSurfaceHeight:@480,
@@ -75,8 +98,24 @@ static void phase(VIMMetalView *view,unsigned mode)
         kern_return_t early=VIMSurfaceReleaseReceive(b->replies[2],1,3,2,&b->earlyStatus,0);
         b->early=early==KERN_SUCCESS;
         check(early==MACH_RCV_TIMED_OUT,"newest frame stays owned while an older GPU blit is in flight");
-        if(mode==1){view.displaySleeping=YES;view.displaySleeping=NO;}
-        if(mode==2)[view invalidatePresentation];
+        BOOL inFlight=[[view valueForKey:@"frameInFlight"] boolValue];
+        check(inFlight,"GPU submission is in flight before retirement");
+        switch(mode) {
+            case Normal: break;
+            case HostSleep: view.displaySleeping=YES;view.displaySleeping=NO;break;
+            case GuestSleep: view.guestDisplaySleeping=YES;view.guestDisplaySleeping=NO;break;
+            case Invalidate: [view invalidatePresentation];break;
+            case Reconnect: [connection disableSurfaceTransport];break;
+            case Stop: [connection stop];break;
+        }
+        fprintf(stderr,"retire endpoint=%lu display=%lu GPU-in-flight=%d\n",
+            [[connection valueForKey:@"surfaceEndpointEpoch"] unsignedLongValue],
+            (unsigned long)view.displayEpoch,inFlight);
+        if(mode==Reconnect || mode==Stop) {
+            mach_port_deallocate(mach_task_self(),b->endpoint);
+            if(mode==Stop)connection=newConnection(view);
+            openEndpoint(connection,b);
+        }
     });
     for(unsigned i=0;i<3;++i) {
         uint32_t status=VIMSurfaceFailed;
@@ -84,11 +123,24 @@ static void phase(VIMMetalView *view,unsigned mode)
         if(i==2&&b->early)status=b->earlyStatus;
         else kr=VIMSurfaceReleaseReceive(b->replies[i],1,i+1,i,&status,5000);
         uint32_t expected=mode||i==1?VIMSurfaceSkipped:VIMSurfaceGPUCompleted;
-        fprintf(stderr,"mode=%u ticket=%u release=%u expected=%u kr=%x\n",mode,i+1,status,expected,kr);
+        fprintf(stderr,"mode=%u ticket=%u slot=%u release=%u expected=%u kr=%x\n",mode,i+1,i,status,expected,kr);
         check(!kr&&status==expected,"source ownership ends at completion, safe coalescing or explicit retirement");
+        check(VIMSurfaceReleaseReceive(b->replies[i],1,i+1,i,&status,0)==MACH_RCV_TIMED_OUT,"no second reply for ticket");
         if(i==1)fill(b->surfaces[i],0xffff00ff); // Released intermediate storage is immediately reusable.
     }
     capture(view,mode!=0,0xff2456d4);
+    if(!mode) {
+        dispatch_semaphore_t captured=dispatch_semaphore_create(0);
+        dispatch_sync(dispatch_get_main_queue(),^{
+            [view capturePNG:^(NSData *png){
+                check(!png,"an in-flight capture cannot return pixels after retirement");
+                dispatch_semaphore_signal(captured);
+            }];
+            [view invalidatePresentation];
+        });
+        check(!dispatch_semaphore_wait(captured,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)),
+              "retired capture finishes");
+    }
     if(mode) {
         dispatch_sync(dispatch_get_main_queue(),^{
             fill(b->surfaces[0],0xff339977);
@@ -97,6 +149,8 @@ static void phase(VIMMetalView *view,unsigned mode)
         });
         uint32_t status=VIMSurfaceFailed;
         check(!VIMSurfaceReleaseReceive(b->replies[0],1,4,0,&status,5000)&&status==VIMSurfaceGPUCompleted,"fresh post-retirement GPU completion");
+        fprintf(stderr,"generation=1 ticket=4 slot=0 release=%u\n",status);
+        check(VIMSurfaceReleaseReceive(b->replies[0],1,4,0,&status,0)==MACH_RCV_TIMED_OUT,"one reply for fresh ticket");
         capture(view,NO,0xff339977);
     }
     dispatch_sync(dispatch_get_main_queue(),^{[connection stop];[view discardFrameStorage];});
@@ -105,12 +159,12 @@ static void phase(VIMMetalView *view,unsigned mode)
 }
 int main(void){@autoreleasepool {
     [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,640,480)
+    VIMBurstWindow *window=[[VIMBurstWindow alloc] initWithContentRect:NSMakeRect(0,0,640,480)
         styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     VIMMetalView *view=[[VIMMetalView alloc] initWithFrame:NSMakeRect(0,0,640,480)];
     window.contentView=view;window.title=@"Owned surface-burst correctness check";[window center];[window orderFront:nil];[view layout];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-        for(unsigned mode=0;mode<3;++mode)phase(view,mode);
+        for(Retirement mode=Normal;mode<=Stop;++mode)phase(view,mode);
         dispatch_sync(dispatch_get_main_queue(),^{[window orderOut:nil];});
         fprintf(stderr,"surface-burst failures=%u\n",failures);exit(failures?1:0);
     });
