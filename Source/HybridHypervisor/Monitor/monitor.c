@@ -9603,6 +9603,45 @@ static bool msr_is_zero_read(u32 m) {
     }
 }
 
+// Returns true when CPUID(leaf, ECX) may depend on ECX (subleaf) under Intel SDM, AMD APM,
+// or QEMU cpu_x86_cpuid() (including out-of-range leaves that clamp to env->cpuid_level).
+// Returns false only for architectural leaves guaranteed independent of ECX so EL1
+// cpuid_cache normalizes their cache key to subleaf=0 across varying guest ECX.
+static bool cpuid_leaf_uses_subleaf(uint32_t leaf) {
+    switch (leaf) {
+        case 0x00u: // Max basic leaf & vendor ID
+        case 0x01u: // Version info & feature flags
+        case 0x02u: // TLB/cache/prefetch descriptors
+        case 0x03u: // Processor serial number
+        case 0x05u: // MONITOR/MWAIT
+        case 0x06u: // Thermal & power management
+        case 0x08u: // Reserved
+        case 0x09u: // Direct cache access
+        case 0x0Cu: // Reserved
+        case 0x0Eu: // Reserved
+        case 0x11u: // Reserved
+        case 0x13u: // Reserved
+        case 0x15u: // TSC & nominal core crystal clock
+        case 0x16u: // Processor frequency info
+        case 0x80000000u: // Max extended leaf & vendor ID
+        case 0x80000001u: // Extended feature flags
+        case 0x80000002u: // Processor brand string 0
+        case 0x80000003u: // Processor brand string 1
+        case 0x80000004u: // Processor brand string 2
+        case 0x80000005u: // L1 cache & TLB info
+        case 0x80000006u: // L2/L3 cache & TLB info
+        case 0x80000007u: // APM / invariant TSC
+        case 0x80000008u: // Physical/virtual address sizes
+            return false;
+        default:
+            // Conservative: all subleaf leaves (0x4, 0x7, 0xA, 0xB, 0xD, 0xF, 0x10, 0x12,
+            // 0x14, 0x17, 0x18, 0x1B, 0x1D, 0x1E, 0x1F, 0x20, 0x23, 0x24, 0x29, 0x8000001D,
+            // 0x80000020, 0x80000022, 0x80000026), hypervisor 0x4xxxxxxx, and out-of-range
+            // leaves (which QEMU clamps to env->cpuid_level) preserve raw ECX.
+            return true;
+    }
+}
+
 static bool rdmsr(u32 m, u64 *v) {
     if (msr_is_hv_range(m))
         return hv_rdmsr(m, v);
@@ -10701,7 +10740,8 @@ static void mon_sync_body(void) {
                 // The host answers from state of its own for this vCPU, which only a call into it can change, and hostcall drops what is kept
                 // here at every call but this one. So a leaf asked again with no call between has the answer the host would give. Leaves
                 // 4xxxxxxx are calls with effects, VIMV among them: never kept, and they drop the rest.
-                u32 leaf = (u32)c->x[0], subleaf = (u32)c->x[1];
+                u32 leaf = (u32)c->x[0], raw_subleaf = (u32)c->x[1];
+                u32 subleaf = cpuid_leaf_uses_subleaf(leaf) ? raw_subleaf : 0u;
                 u64 lma = (c->efer >> 10) & 1ULL;
                 if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0 || lma != me->cpuid_lma) {
                     me->cpuid_stamp++;
@@ -10710,7 +10750,7 @@ static void mon_sync_body(void) {
                     me->cpuid_lma = lma;
                 }
                 u8 osx = (u8)((c->cr4 >> 18) & 1);
-                u32 slot = (leaf ^ (leaf >> 4) ^ (subleaf * 31u)) & 15u;
+                u32 slot = (leaf ^ (leaf >> 4) ^ (leaf >> 28) ^ (subleaf * 31u)) & 15u;
                 CpuidCacheEntry *ce = &me->cpuid_cache[slot];
                 bool keep = leaf >> 28 != 4;
                 if (!keep)
@@ -10724,7 +10764,7 @@ static void mon_sync_body(void) {
                     break;
                 }
                 c->req_a[0] = leaf;
-                c->req_a[1] = subleaf;
+                c->req_a[1] = raw_subleaf;
                 c->req_a[2] = ((u64)(u32)c->x[2] << 32) | (u32)c->x[3];
                 hostcall(HC_CPUID);
                 c->x[0] = c->req_r[0];

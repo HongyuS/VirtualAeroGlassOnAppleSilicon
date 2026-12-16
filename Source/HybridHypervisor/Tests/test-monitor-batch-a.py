@@ -23,6 +23,7 @@ Usage:
 import argparse
 import glob
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -554,6 +555,101 @@ static uint32_t test_l1_narrow_sbb(void) {
     return fails;
 }
 
+static inline void do_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
+    __asm__ __volatile__("cpuid"
+                         : "=a"(out[0]), "=b"(out[1]), "=c"(out[2]), "=d"(out[3])
+                         : "a"(leaf), "c"(subleaf));
+}
+
+static void putx8(uint32_t v) {
+    for (int i = 28; i >= 0; i -= 4)
+        putc_("0123456789abcdef"[(v >> i) & 15u]);
+}
+
+static void print_cpuid_row(uint32_t leaf, uint32_t subleaf, const uint32_t r[4]) {
+    puts_("CPUID "); putx8(leaf); putc_(':'); putx8(subleaf);
+    for (int i = 0; i < 4; i++) { putc_(' '); putx8(r[i]); }
+    putc_('\n');
+}
+
+static bool cpuid_eq4(const uint32_t a[4], const uint32_t b[4]) {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+static uint32_t test_cpuid_subleaf_cache(void) {
+    uint32_t fails = 0;
+    uint32_t ref0[4], ref1[4], ref80[4], ref81[4];
+    do_cpuid(0x0u, 0u, ref0);
+    do_cpuid(0x1u, 0u, ref1);
+    do_cpuid(0x80000000u, 0u, ref80);
+    do_cpuid(0x80000001u, 0u, ref81);
+
+    // 1024 back-to-back non-subleaf CPUIDs with varying ECX and zero intervening hostcalls:
+    // EL1 cpuid_cache must normalize subleaf=0 and serve all 1024 without HC_CPUID exits.
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint32_t r[4];
+        do_cpuid(0x0u, i * 7u + 1u, r);
+        if (!cpuid_eq4(r, ref0)) { fails++; break; }
+        do_cpuid(0x1u, i * 13u + 3u, r);
+        if (!cpuid_eq4(r, ref1)) { fails++; break; }
+        do_cpuid(0x80000000u, i * 17u + 5u, r);
+        if (!cpuid_eq4(r, ref80)) { fails++; break; }
+        do_cpuid(0x80000001u, i * 19u + 7u, r);
+        if (!cpuid_eq4(r, ref81)) { fails++; break; }
+    }
+
+    print_cpuid_row(0x0u, 0u, ref0);
+    print_cpuid_row(0x1u, 0u, ref1);
+    print_cpuid_row(0x80000001u, 0u, ref81);
+
+    // Subleaf leaves 0x4, 0x7, 0xB, 0xD: query twice (cold + cached) and verify exactness & distinct subleaves.
+    static const struct { uint32_t leaf, count; } sub_leaves[] = {
+        {0x4u, 5u},
+        {0x7u, 4u},
+        {0xBu, 3u},
+        {0xDu, 4u},
+    };
+    uint32_t saved[4][5][4];
+    for (uint32_t li = 0; li < 4u; li++) {
+        uint32_t leaf = sub_leaves[li].leaf;
+        uint32_t cnt = sub_leaves[li].count;
+        for (uint32_t s = 0; s < cnt; s++) {
+            uint32_t r0[4], r1[4];
+            do_cpuid(leaf, s, r0);
+            do_cpuid(leaf, s, r1);
+            if (!cpuid_eq4(r0, r1)) {
+                puts_("FAIL CPUID repeat mismatch leaf=0x"); putx(leaf); puts_(" sub="); putu(s); puts_("\n");
+                fails++;
+            }
+            for (int k = 0; k < 4; k++) saved[li][s][k] = r0[k];
+            print_cpuid_row(leaf, s, r0);
+        }
+    }
+
+    if (ref0[0] >= 0xDu) {
+        // Under QEMU (-cpu max), subleaves of 0x4, 0x7, 0xB, 0xD MUST NOT collapse to subleaf 0.
+        if (cpuid_eq4(saved[0][0], saved[0][1]) || cpuid_eq4(saved[0][0], saved[0][2])) {
+            puts_("FAIL CPUID leaf 0x4 subleaves collapsed\n");
+            fails++;
+        }
+        if (cpuid_eq4(saved[1][0], saved[1][3])) {
+            puts_("FAIL CPUID leaf 0x7 subleaves collapsed\n");
+            fails++;
+        }
+        if (cpuid_eq4(saved[2][0], saved[2][1]) || (saved[2][1][2] & 0xFFu) != 1u) {
+            puts_("FAIL CPUID leaf 0xB subleaves collapsed\n");
+            fails++;
+        }
+        if (cpuid_eq4(saved[3][0], saved[3][1]) || cpuid_eq4(saved[3][0], saved[3][2])) {
+            puts_("FAIL CPUID leaf 0xD subleaves collapsed\n");
+            fails++;
+        }
+    }
+
+    if (!fails) puts_("PASS CPUID subleaf-cache-norm\n");
+    return fails;
+}
+
 void kmain(uint64_t ram) {
     ram_size = ram;
     next_frame = 32ULL << 20;
@@ -581,10 +677,13 @@ void kmain(uint64_t ram) {
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(root) : "memory");
 
     uint32_t fails = 0;
+#ifndef CPUID_ONLY
     fails += test_h1_xa_clear(root);
     fails += test_m6_mov_seg_gdtr();
     fails += test_h3_xsave_fx();
     fails += test_l1_narrow_sbb();
+#endif
+    fails += test_cpuid_subleaf_cache();
 
     if (fails == 0)
         puts_("PASS ALL BATCH-A MONITOR/X87/INT CHECKS\n");
@@ -596,40 +695,79 @@ void kmain(uint64_t ram) {
 """
 
 
-def build_image(tmp: str) -> str:
+def build_image(tmp: str, cpuid_only: bool = False) -> str:
+    tag = "cpuid_only" if cpuid_only else "full"
     with open(os.path.join(tmp, "kstubs.s"), "w") as f:
         f.write(KSTUBS_S)
     with open(os.path.join(tmp, "kernel.c"), "w") as f:
         f.write(KERNEL_C)
     run = lambda cmd: subprocess.run(cmd, check=True)
+    extra = ["-DCPUID_ONLY=1"] if cpuid_only else []
     run(["clang", "-target", "x86_64-apple-macos10.9", "-march=core2", "-O2",
          "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables",
          "-fno-asynchronous-unwind-tables", "-mno-red-zone", "-static",
-         "-mno-implicit-float", "-fno-vectorize", "-fno-slp-vectorize",
-         "-c", os.path.join(tmp, "kernel.c"), "-o", os.path.join(tmp, "kernel.o")])
+         "-mno-implicit-float", "-fno-vectorize", "-fno-slp-vectorize", *extra,
+         "-c", os.path.join(tmp, "kernel.c"), "-o", os.path.join(tmp, f"kernel_{tag}.o")])
     run(["clang", "-target", "x86_64-apple-macos10.9",
          "-c", os.path.join(X86_DIR, "kernel", "kentry.s"), "-o", os.path.join(tmp, "kentry.o")])
     run(["clang", "-target", "x86_64-apple-macos10.9",
          "-c", os.path.join(tmp, "kstubs.s"), "-o", os.path.join(tmp, "kstubs.o")])
-    img = os.path.join(tmp, "monitor_batch_a")
+    img = os.path.join(tmp, f"monitor_batch_a_{tag}")
     run(["ld", "-arch", "x86_64", "-preload", "-e", "_kstart", "-no_uuid", "-pagezero_size", "0",
          "-segaddr", "__TEXT", "0xFFFF800000100000", "-segaddr", "__DATA", "0xFFFF800000800000",
-         "-o", img, os.path.join(tmp, "kentry.o"), os.path.join(tmp, "kernel.o"), os.path.join(tmp, "kstubs.o")])
+         "-o", img, os.path.join(tmp, "kentry.o"), os.path.join(tmp, f"kernel_{tag}.o"), os.path.join(tmp, "kstubs.o")])
     return img
 
 
-def run_qemu_hybrid(qemu: str, img: str, tmp: str) -> str:
-    boot_o = os.path.join(tmp, "boot.o")
-    boot_bin = os.path.join(tmp, "boot.bin")
-    rom_bin = os.path.join(tmp, "rom.bin")
-    ram_bin = os.path.join(tmp, "ram.bin")
-    con_path = os.path.join(tmp, "hybrid.raw")
-    subprocess.run(["clang", "-target", "i386-unknown-none-elf", "-c", os.path.join(COMPAT_DIR, "boot.s"), "-o", boot_o], check=True)
-    subprocess.run([sys.executable, os.path.join(COMPAT_DIR, "link32.py"), "0xF0000", boot_bin, boot_o], check=True)
-    subprocess.run([sys.executable, os.path.join(COMPAT_DIR, "mkqemu.py"), img, boot_bin, rom_bin, ram_bin, "0x80000000"], check=True)
+def parse_cpuid_rows(text: str) -> dict[str, str]:
+    rows = {}
+    for line in text.splitlines():
+        m = re.match(r"^CPUID ([0-9a-f]{8}:[0-9a-f]{8}) ([0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{8})$", line.strip())
+        if m:
+            rows[m.group(1)] = m.group(2)
+    return rows
+
+
+def parse_tally_cpuid_counts(tally_text: str) -> tuple[int, int]:
+    hc_cpuid = 0
+    svc_cpuid = 0
+    in_hc = False
+    in_svc = False
+    for line in tally_text.splitlines():
+        s = line.strip()
+        if s.startswith("count") and "host call" in s:
+            in_hc = True
+            in_svc = False
+            continue
+        if s.startswith("monitor calls by SVC_"):
+            in_hc = False
+            in_svc = True
+            continue
+        if s.startswith("time in the monitor") or s.startswith("=="):
+            in_hc = False
+            in_svc = False
+            continue
+        if in_hc:
+            m = re.match(r"^(\d+)\s+[\d.]+\s+[\d.]+\s+(\d+)$", s)
+            if m and int(m.group(2)) == 10:  # HC_CPUID = 10
+                hc_cpuid = int(m.group(1))
+        elif in_svc:
+            m = re.match(r"^(\d+),\s+[\d.]+/s\s+(\d+)$", s)
+            if m and int(m.group(2)) == 26:  # SVC_CPUID = 26
+                svc_cpuid = int(m.group(1))
+    return svc_cpuid, hc_cpuid
+
+
+def run_qemu_case(qemu: str, rom_bin: str, ram_bin: str, con_path: str, hvdbt: bool, tally_path: str | None = None) -> str:
     env = os.environ.copy()
-    env["LC_HVDBT"] = "1"
-    env["VAG_X87_MODE"] = "balanced"
+    if hvdbt:
+        env["LC_HVDBT"] = "1"
+        env["VAG_X87_MODE"] = "balanced"
+        if tally_path:
+            env["LC_HVDBT_TALLY"] = tally_path
+    else:
+        env.pop("LC_HVDBT", None)
+        env.pop("LC_HVDBT_TALLY", None)
     cmd = [
         qemu, "-display", "none", "-no-user-config", "-nodefaults",
         "-M", "pc", "-accel", "tcg,thread=multi", "-cpu", "max,vendor=GenuineIntel",
@@ -642,10 +780,57 @@ def run_qemu_hybrid(qemu: str, img: str, tmp: str) -> str:
     res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     out = open(con_path).read() if os.path.exists(con_path) else ""
     if res.returncode != 1 or "PASS ALL BATCH-A MONITOR/X87/INT CHECKS" not in out:
-        raise RuntimeError(f"QEMU hybrid failed (rc={res.returncode}):\n{out}\n{res.stderr}")
-    if "hvdbt: the engine takes over" not in res.stderr or "staying on TCG" in res.stderr:
+        tag = "QEMU hybrid" if hvdbt else "QEMU TCG"
+        raise RuntimeError(f"{tag} failed (rc={res.returncode}):\n{out}\n{res.stderr}")
+    if hvdbt and ("hvdbt: the engine takes over" not in res.stderr or "staying on TCG" in res.stderr):
         raise RuntimeError(f"QEMU hybrid did not activate HVDBT:\n{res.stderr}")
     return out
+
+
+def run_qemu_hybrid(qemu: str, img: str, tcg_img: str, tmp: str) -> str:
+    boot_o = os.path.join(tmp, "boot.o")
+    boot_bin = os.path.join(tmp, "boot.bin")
+    rom_bin = os.path.join(tmp, "rom.bin")
+    ram_bin = os.path.join(tmp, "ram.bin")
+    rom_tcg = os.path.join(tmp, "rom_tcg.bin")
+    ram_tcg = os.path.join(tmp, "ram_tcg.bin")
+    con_hyb = os.path.join(tmp, "hybrid.raw")
+    con_tcg = os.path.join(tmp, "tcg.raw")
+    tally_path = os.path.join(tmp, "hybrid.tally")
+    subprocess.run(["clang", "-target", "i386-unknown-none-elf", "-c", os.path.join(COMPAT_DIR, "boot.s"), "-o", boot_o], check=True)
+    subprocess.run([sys.executable, os.path.join(COMPAT_DIR, "link32.py"), "0xF0000", boot_bin, boot_o], check=True)
+    subprocess.run([sys.executable, os.path.join(COMPAT_DIR, "mkqemu.py"), img, boot_bin, rom_bin, ram_bin, "0x80000000"], check=True)
+    subprocess.run([sys.executable, os.path.join(COMPAT_DIR, "mkqemu.py"), tcg_img, boot_bin, rom_tcg, ram_tcg, "0x80000000"], check=True)
+
+    out_hyb = run_qemu_case(qemu, rom_bin, ram_bin, con_hyb, hvdbt=True, tally_path=tally_path)
+    out_tcg = run_qemu_case(qemu, rom_tcg, ram_tcg, con_tcg, hvdbt=False)
+
+    rows_hyb = parse_cpuid_rows(out_hyb)
+    rows_tcg = parse_cpuid_rows(out_tcg)
+    if len(rows_hyb) < 19 or set(rows_hyb) != set(rows_tcg):
+        raise RuntimeError(f"QEMU hybrid CPUID row set mismatch vs TCG: {len(rows_hyb)} vs {len(rows_tcg)}")
+    diffs = []
+    for k in sorted(rows_tcg):
+        if rows_hyb[k] == rows_tcg[k]:
+            continue
+        t_words = [int(x, 16) for x in rows_tcg[k].split()]
+        h_words = [int(x, 16) for x in rows_hyb[k].split()]
+        if k == "00000000:00000000" and h_words[0] >= 0x16 and h_words[1:] == t_words[1:]:
+            continue  # hvdbt_apply_cpuid_overrides raises basic max leaf to 0x16 for TSC/freq leaves
+        if k == "00000007:00000000" and h_words[0] == t_words[0] and h_words[3] == t_words[3] and \
+           (h_words[1] & ~t_words[1]) == 0 and (h_words[2] & ~t_words[2]) == 0 and h_words[1] != 0:
+            continue  # HVDBT masks unsupported leaf-7 feature bits at realize time
+        diffs.append((k, rows_tcg[k], rows_hyb[k]))
+    if diffs:
+        raise RuntimeError(f"QEMU hybrid CPUID mismatch vs TCG ({len(diffs)} diffs): {diffs[:10]}")
+
+    if not os.path.exists(tally_path):
+        raise RuntimeError(f"Missing tally file {tally_path}")
+    svc_cpuid, hc_cpuid = parse_tally_cpuid_counts(open(tally_path).read())
+    if svc_cpuid < 1024 or hc_cpuid == 0 or hc_cpuid > 40:
+        raise RuntimeError(f"EL1 CPUID cache normalization check failed: SVC_CPUID={svc_cpuid} HC_CPUID={hc_cpuid} (expected SVC>=1024, 1<=HC<=40)")
+    print(f"PASS CPUID EL1 cache hit proof: SVC_CPUID={svc_cpuid} HC_CPUID={hc_cpuid} ({100.0*(svc_cpuid-hc_cpuid)/svc_cpuid:.1f}% hit rate) + {len(rows_hyb)}/{len(rows_hyb)} subleaf rows match QEMU TCG")
+    return out_hyb
 
 
 def main() -> int:
@@ -669,7 +854,8 @@ def main() -> int:
             print(f"=== engine-run --kernel ({mode}) ===")
             print(res.stdout.strip())
         if qemu:
-            out = run_qemu_hybrid(qemu, img, tmp)
+            tcg_img = build_image(tmp, cpuid_only=True)
+            out = run_qemu_hybrid(qemu, img, tcg_img, tmp)
             print("=== QEMU LC_HVDBT=1 (hybrid balanced) ===")
             print(out.strip())
     return 0
