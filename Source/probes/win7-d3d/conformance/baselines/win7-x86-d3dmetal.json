@@ -1,8 +1,9 @@
 {
   "schema_version": 1,
-  "timestamp": "2026-12-15T04:47:42Z",
+  "timestamp": "2026-12-15T23:58:42Z",
   "backend": "d3dmetal",
   "suites_requested": [
+    "host",
     "wine",
     "pixel"
   ],
@@ -32,16 +33,1576 @@
       "sp": "1",
       "os_arch": "32-bit",
       "gpu_name": "Red Hat VirtIO GPU 3D controller (Win7 WDDM 1.1)",
-      "gpu_driver": "8.17.1.58151",
+      "gpu_driver": "8.17.1.58153",
       "gpu_err": "0",
-      "boot_id": "20261215124627",
+      "boot_id": "20261216075706",
       "elevated": true,
       "host": "APPLESEED-PC",
       "user": "Appleseed"
     }
   },
   "layer0": {
-    "ran": false
+    "ran": true,
+    "backend": "d3dmetal",
+    "normal": {
+      "exit_code": 2,
+      "duration_ms": 347,
+      "passed": 300,
+      "failed": 2,
+      "skipped": 3,
+      "embedder_prefix": "dmn_",
+      "abi_version": 1,
+      "feature_level": "0xb100",
+      "crcs": {
+        "bc1_texture.rt": "0x9c3590c2",
+        "blend_additive.rt": "0x0f8fa9ad",
+        "compat_shapes.rt": "0xcb77b48a",
+        "depth.rt": "0x2b39c2af",
+        "draw_basic.rt": "0x9b5cfd7b",
+        "draw_cbuffer.rt": "0x7b1c2fb4",
+        "draw_instanced.rt": "0xdb1461c8",
+        "draw_textured.rt": "0x9c3590c2",
+        "msaa_resolve.rt": "0x8a68bd03",
+        "rgb32_tex1d_float.rt": "0xc89ec987",
+        "rgb32_tex2d_float.rt": "0x9c3590c2",
+        "srgb_write.rt": "0xaf5b73ca",
+        "triton9_sm4_shader.rt": "0xd8689248"
+      },
+      "failing_tests": [
+        "rgb32_tex2d_update_padded:img.size() == W * H * 4 && px_eq(img, W, 16, 16, 255, 0, 0, 255, 1) && px_eq(img",
+        "so_vs_multislot:ok1"
+      ],
+      "tests": [
+        {
+          "name": "device_create",
+          "status": "PASS",
+          "detail": "D3D11CreateDevice"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "g_api.native_abi_version != nullptr"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "g_api.abi_version == DXN_ABI_VERSION"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "g_api.D3D11CreateDevice != nullptr"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "g_api.CreateDXGIFactory1 != nullptr"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "g_api.event_create != nullptr && g_api.event_dup_fd != nullptr && g_api.event_close != nullptr"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "g_api.CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&fac)"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "fac->EnumAdapters1(0, &ad)"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "ad->GetDesc1(&ad1)"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "ev != nullptr"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "fd >= 0"
+        },
+        {
+          "name": "embedder_abi",
+          "status": "PASS",
+          "detail": "pr == 0"
+        },
+        {
+          "name": "device_info",
+          "status": "PASS",
+          "detail": "c.fl >= D3D_FEATURE_LEVEL_11_0"
+        },
+        {
+          "name": "device_info",
+          "status": "PASS",
+          "detail": "c.device->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi_dev)"
+        },
+        {
+          "name": "device_info",
+          "status": "PASS",
+          "detail": "dxgi_dev->GetAdapter(&adapter)"
+        },
+        {
+          "name": "device_info",
+          "status": "PASS",
+          "detail": "adapter->GetDesc(&ad)"
+        },
+        {
+          "name": "device_info",
+          "status": "PASS",
+          "detail": "c.device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &th, sizeof(th))"
+        },
+        {
+          "name": "device_info",
+          "status": "PASS",
+          "detail": "SUCCEEDED(c.device->QueryInterface(__uuidof(ID3D11Device5), (void **)&dev5))"
+        },
+        {
+          "name": "format_support.RGBA8",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (support & f.required) == f.required"
+        },
+        {
+          "name": "format_support.RGBA8_SRGB",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (support & f.required) == f.required"
+        },
+        {
+          "name": "format_support.BGRA8",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (support & f.required) == f.required"
+        },
+        {
+          "name": "format_support.RGBA32F",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (support & f.required) == f.required"
+        },
+        {
+          "name": "format_support.RGBA16F",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (support & f.required) == f.required"
+        },
+        {
+          "name": "format_support.D32F",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (support & f.required) == f.required"
+        },
+        {
+          "name": "format_support.D24S8",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (support & f.required) == f.required"
+        },
+        {
+          "name": "buffer_roundtrip",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, nullptr, &buf)"
+        },
+        {
+          "name": "buffer_roundtrip",
+          "status": "PASS",
+          "detail": "rb == pattern"
+        },
+        {
+          "name": "buffer_roundtrip",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, &init, &ibuf)"
+        },
+        {
+          "name": "buffer_roundtrip",
+          "status": "PASS",
+          "detail": "rb == pattern"
+        },
+        {
+          "name": "buffer_roundtrip",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, nullptr, &dbuf)"
+        },
+        {
+          "name": "buffer_roundtrip",
+          "status": "PASS",
+          "detail": "c.ctx->Map(dbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &map)"
+        },
+        {
+          "name": "buffer_roundtrip",
+          "status": "PASS",
+          "detail": "rb == pattern"
+        },
+        {
+          "name": "buffer_roundtrip",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, nullptr, &half)"
+        },
+        {
+          "name": "buffer_roundtrip",
+          "status": "PASS",
+          "detail": "rb.size() == N / 2 && memcmp(rb.data(), pattern.data() + N / 4, N / 2) == 0"
+        },
+        {
+          "name": "dynamic_external",
+          "status": "SKIP",
+          "detail": "backend does not export d3d11_buffer_bind_external_fd"
+        },
+        {
+          "name": "texture_roundtrip",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, init, &tex)"
+        },
+        {
+          "name": "texture_roundtrip",
+          "status": "PASS",
+          "detail": "rb0 == mip0"
+        },
+        {
+          "name": "texture_roundtrip",
+          "status": "PASS",
+          "detail": "rb1 == mip1"
+        },
+        {
+          "name": "texture_roundtrip",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &tex2)"
+        },
+        {
+          "name": "texture_roundtrip",
+          "status": "PASS",
+          "detail": "region_ok"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, &init, &sb)"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "c.ctx->Map(sb, 0, D3D11_MAP_READ, 0, &m)"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "memcmp(m.pData, want.data(), N) == 0"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &st)"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "c.ctx->Map(st, 0, D3D11_MAP_READ, 0, &m)"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "c.ctx->Map(st, 1, D3D11_MAP_READ, 0, &m)"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &st)"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "c.ctx->Map(st, 0, D3D11_MAP_READ, 0, &m)"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture3D(&td, nullptr, &st)"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "c.ctx->Map(st, 0, D3D11_MAP_READ, 0, &m)"
+        },
+        {
+          "name": "staging_update",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "draw_basic",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "draw_basic",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 64, 255, 128, 64, 255, 1)"
+        },
+        {
+          "name": "draw_basic",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 100, 64, 0, 0, 0, 255, 0)"
+        },
+        {
+          "name": "compat_shapes",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "compat_shapes",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 32, 32, 128, 64, 100, 255, 1)"
+        },
+        {
+          "name": "draw_deferred",
+          "status": "PASS",
+          "detail": "c.device->CreateDeferredContext(0, &def)"
+        },
+        {
+          "name": "draw_deferred",
+          "status": "PASS",
+          "detail": "!img.empty() && img == ref"
+        },
+        {
+          "name": "draw_last_vertex_slot",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "draw_last_vertex_slot",
+          "status": "PASS",
+          "detail": "img == ref"
+        },
+        {
+          "name": "draw_last_vertex_slot",
+          "status": "PASS",
+          "detail": "g_hi_vb && g_hi_stride == sizeof(Vertex) && g_hi_offset == 0"
+        },
+        {
+          "name": "draw_last_vertex_slot",
+          "status": "PASS",
+          "detail": "after == nullptr && stride == 0 && offset == 0"
+        },
+        {
+          "name": "draw_cbuffer",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, &init, &g_cbuf)"
+        },
+        {
+          "name": "draw_cbuffer",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "draw_cbuffer",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 32, 32, 64, 128, 191, 255, 1)"
+        },
+        {
+          "name": "draw_textured",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, &init, &tex)"
+        },
+        {
+          "name": "draw_textured",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex, nullptr, &g_srv)"
+        },
+        {
+          "name": "draw_textured",
+          "status": "PASS",
+          "detail": "c.device->CreateSamplerState(&sd, &g_sampler)"
+        },
+        {
+          "name": "draw_textured",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "draw_textured",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 16, 255, 0, 0, 255, 0)"
+        },
+        {
+          "name": "draw_textured",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 48, 16, 0, 255, 0, 255, 0)"
+        },
+        {
+          "name": "draw_textured",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 48, 0, 0, 255, 255, 0)"
+        },
+        {
+          "name": "draw_textured",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 48, 48, 255, 255, 0, 255, 0)"
+        },
+        {
+          "name": "draw_instanced",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "draw_instanced",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 8, 32, 255, 255, 255, 255, 0)"
+        },
+        {
+          "name": "draw_instanced",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 40, 32, 128, 128, 128, 128, 1)"
+        },
+        {
+          "name": "draw_instanced",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 80, 32, 0, 0, 0, 255, 0)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &rt)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "c.device->CreateRenderTargetView(rt, nullptr, &rtv)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &ds)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "c.device->CreateDepthStencilView(ds, nullptr, &dsv)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, &init, &vb)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "c.device->CreateVertexShader(dxbc_vs_depth, sizeof(dxbc_vs_depth), nullptr, &vshader)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &pshader)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "c.device->CreateInputLayout(kLayout, 3, dxbc_vs_depth, sizeof(dxbc_vs_depth), &layout)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "c.device->CreateDepthStencilState(&dsd, &dss)"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "depth",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 32, 32, 0, 255, 0, 255, 0)"
+        },
+        {
+          "name": "blend_additive",
+          "status": "PASS",
+          "detail": "c.device->CreateBlendState(&bd, &g_blend)"
+        },
+        {
+          "name": "blend_additive",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "blend_additive",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 32, 32, 128, 128, 128, 255, 1)"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &ms)"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "c.device->CreateRenderTargetView(ms, nullptr, &rtv)"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &resolved)"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bdv, &init, &vb)"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vshader)"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &pshader)"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &layout)"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 8, 32, 255, 128, 64, 255, 1)"
+        },
+        {
+          "name": "msaa_resolve",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 56, 32, 0, 0, 0, 255, 0)"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, &init, &inbuf)"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(inbuf, nullptr, &srv)"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, nullptr, &outbuf)"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "c.device->CreateUnorderedAccessView(outbuf, nullptr, &uav)"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, &zinit, &counter)"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "c.device->CreateUnorderedAccessView(counter, &ud, &counter_uav)"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "c.device->CreateComputeShader(dxbc_cs_main, sizeof(dxbc_cs_main), nullptr, &cs)"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "rb.size() == N * 4"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "values_ok"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "rc.size() == 4"
+        },
+        {
+          "name": "compute",
+          "status": "PASS",
+          "detail": "sum == N * (N - 1) / 2"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "c.device->CreateQuery(&qd, &q)"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "hr == S_OK && done == TRUE"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "c.device->CreateQuery(&qd, &oq)"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &rt)"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "c.device->CreateRenderTargetView(rt, nullptr, &rtv)"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, &init, &vb)"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vshader)"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &pshader)"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &layout)"
+        },
+        {
+          "name": "query_event",
+          "status": "PASS",
+          "detail": "hr == S_OK && samples == (W / 2) * H"
+        },
+        {
+          "name": "fence_event",
+          "status": "PASS",
+          "detail": "c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), (void **)&ctx4)"
+        },
+        {
+          "name": "fence_event",
+          "status": "PASS",
+          "detail": "dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void **)&fence)"
+        },
+        {
+          "name": "fence_event",
+          "status": "PASS",
+          "detail": "event != nullptr"
+        },
+        {
+          "name": "fence_event",
+          "status": "PASS",
+          "detail": "fence->SetEventOnCompletion(1, (HANDLE)event)"
+        },
+        {
+          "name": "fence_event",
+          "status": "PASS",
+          "detail": "ctx4->Signal(fence, 1)"
+        },
+        {
+          "name": "fence_event",
+          "status": "PASS",
+          "detail": "wait == 0"
+        },
+        {
+          "name": "fence_event",
+          "status": "PASS",
+          "detail": "fence->GetCompletedValue() >= 1"
+        },
+        {
+          "name": "srgb_write",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "srgb_write",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 16, 188, 188, 188, 255, 1)"
+        },
+        {
+          "name": "bc1_texture",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr)"
+        },
+        {
+          "name": "bc1_texture",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex, nullptr, &g_srv)"
+        },
+        {
+          "name": "bc1_texture",
+          "status": "PASS",
+          "detail": "c.device->CreateSamplerState(&sd, &g_sampler)"
+        },
+        {
+          "name": "bc1_texture",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "bc1_texture",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 16, 255, 0, 0, 255, 1)"
+        },
+        {
+          "name": "bc1_texture",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 48, 16, 0, 255, 0, 255, 1)"
+        },
+        {
+          "name": "bc1_texture",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 48, 0, 0, 255, 255, 1)"
+        },
+        {
+          "name": "bc1_texture",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 48, 48, 255, 255, 0, 255, 1)"
+        },
+        {
+          "name": "bc1_update",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &tex2)"
+        },
+        {
+          "name": "bc1_update",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex2, nullptr, &g_srv)"
+        },
+        {
+          "name": "bc1_update",
+          "status": "PASS",
+          "detail": "img2 == ref"
+        },
+        {
+          "name": "bc1_staging_copy",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&sd2, nullptr, &stage)"
+        },
+        {
+          "name": "bc1_staging_copy",
+          "status": "PASS",
+          "detail": "c.ctx->Map(stage, 0, D3D11_MAP_WRITE, 0, &map)"
+        },
+        {
+          "name": "bc1_staging_copy",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &tex3)"
+        },
+        {
+          "name": "bc1_staging_copy",
+          "status": "PASS",
+          "detail": "draw_tex(tex3) == ref"
+        },
+        {
+          "name": "bc1_dynamic_init",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&dd, &init, &dtex)"
+        },
+        {
+          "name": "bc1_dynamic_init",
+          "status": "PASS",
+          "detail": "draw_tex(dtex) == ref"
+        },
+        {
+          "name": "bc1_dynamic_map",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&dd, nullptr, &dtex)"
+        },
+        {
+          "name": "bc1_dynamic_map",
+          "status": "PASS",
+          "detail": "c.ctx->Map(dtex, 0, D3D11_MAP_WRITE_DISCARD, 0, &map)"
+        },
+        {
+          "name": "bc1_dynamic_map",
+          "status": "PASS",
+          "detail": "draw_tex(dtex) == ref"
+        },
+        {
+          "name": "bc1_dynamic_deferred",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&dd, nullptr, &dtex)"
+        },
+        {
+          "name": "bc1_dynamic_deferred",
+          "status": "PASS",
+          "detail": "c.device->CreateDeferredContext(0, &def)"
+        },
+        {
+          "name": "bc1_dynamic_deferred",
+          "status": "PASS",
+          "detail": "def->Map(dtex, 0, D3D11_MAP_WRITE_DISCARD, 0, &map)"
+        },
+        {
+          "name": "bc1_dynamic_deferred",
+          "status": "PASS",
+          "detail": "def->FinishCommandList(FALSE, &cl)"
+        },
+        {
+          "name": "bc1_dynamic_deferred",
+          "status": "PASS",
+          "detail": "draw_tex(dtex) == ref"
+        },
+        {
+          "name": "bc1_staging_late_write",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&sd2, nullptr, &stage)"
+        },
+        {
+          "name": "bc1_staging_late_write",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &dst)"
+        },
+        {
+          "name": "bc1_staging_late_write",
+          "status": "PASS",
+          "detail": "c.device->CreateDeferredContext(0, &def)"
+        },
+        {
+          "name": "bc1_staging_late_write",
+          "status": "PASS",
+          "detail": "c.ctx->Map(stage, 0, D3D11_MAP_WRITE, 0, &map)"
+        },
+        {
+          "name": "bc1_staging_late_write",
+          "status": "PASS",
+          "detail": "def->FinishCommandList(FALSE, &cl)"
+        },
+        {
+          "name": "bc1_staging_late_write",
+          "status": "PASS",
+          "detail": "draw_tex(dst) == ref"
+        },
+        {
+          "name": "bc1_uint_alias_upload",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&ud, nullptr, &alias)"
+        },
+        {
+          "name": "bc1_uint_alias_upload",
+          "status": "PASS",
+          "detail": "c.ctx->Map(alias, 0, D3D11_MAP_WRITE, 0, &map)"
+        },
+        {
+          "name": "bc1_uint_alias_upload",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &dst)"
+        },
+        {
+          "name": "bc1_uint_alias_upload",
+          "status": "PASS",
+          "detail": "draw_tex(dst) == ref"
+        },
+        {
+          "name": "bc1_staging_to_staging",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&sd2, nullptr, &src)"
+        },
+        {
+          "name": "bc1_staging_to_staging",
+          "status": "PASS",
+          "detail": "c.ctx->Map(src, 0, D3D11_MAP_WRITE, 0, &map)"
+        },
+        {
+          "name": "bc1_staging_to_staging",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&sd2, nullptr, &dst)"
+        },
+        {
+          "name": "bc1_staging_to_staging",
+          "status": "PASS",
+          "detail": "c.ctx->Map(dst, 0, D3D11_MAP_READ, 0, &map)"
+        },
+        {
+          "name": "bc1_staging_to_staging",
+          "status": "PASS",
+          "detail": "same"
+        },
+        {
+          "name": "bc_format_support2",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr2) && (fs2.OutFormatSupport2 & uav_bits) == 0"
+        },
+        {
+          "name": "rgb32_formats.support_RGB32_FLOAT",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) != 0"
+        },
+        {
+          "name": "rgb32_formats.support_RGB32_UINT",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) != 0"
+        },
+        {
+          "name": "rgb32_formats.support_RGB32_SINT",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) != 0"
+        },
+        {
+          "name": "rgb32_formats.support_RGB32_TYPELESS",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && (sup & D3D11_FORMAT_SUPPORT_TEXTURE2D) != 0"
+        },
+        {
+          "name": "rgb32_formats",
+          "status": "PASS",
+          "detail": "c.device->CreateSamplerState(&sd, &g_sampler)"
+        },
+        {
+          "name": "rgb32_tex2d_float",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, &init, &tex)"
+        },
+        {
+          "name": "rgb32_tex2d_float",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex, nullptr, &g_srv)"
+        },
+        {
+          "name": "rgb32_tex2d_float",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "rgb32_tex2d_float",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 16, 255, 0, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex2d_float",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 48, 16, 0, 255, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex2d_float",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 48, 0, 0, 255, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex2d_float",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 48, 48, 255, 255, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex2d_update_padded",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &tex)"
+        },
+        {
+          "name": "rgb32_tex2d_update_padded",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex, nullptr, &g_srv)"
+        },
+        {
+          "name": "rgb32_tex2d_update_padded",
+          "status": "FAIL",
+          "detail": "img.size() == W * H * 4 && px_eq(img, W, 16, 16, 255, 0, 0, 255, 1) && px_eq(img, W, 48, 48, 255, 255, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex1d_float",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture1D(&td, &init, &tex)"
+        },
+        {
+          "name": "rgb32_tex1d_float",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex, nullptr, &g_srv)"
+        },
+        {
+          "name": "rgb32_tex1d_float",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "rgb32_tex1d_float",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 8, 32, 255, 0, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex1d_float",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 24, 32, 0, 255, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex1d_float",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 40, 32, 0, 0, 255, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex1d_float",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 56, 32, 255, 255, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex2d_typeless",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, &init, &tex)"
+        },
+        {
+          "name": "rgb32_tex2d_typeless",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex, &srvd, &g_srv)"
+        },
+        {
+          "name": "rgb32_tex2d_typeless",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4 && px_eq(img, W, 16, 16, 255, 0, 0, 255, 1) && px_eq(img, W, 48, 16, 0, 255, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex2d_uint",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, &init, &tex)"
+        },
+        {
+          "name": "rgb32_tex2d_uint",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex, nullptr, &g_srv)"
+        },
+        {
+          "name": "rgb32_tex2d_uint",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4 && px_eq(img, W, 16, 16, 255, 0, 0, 255, 1) && px_eq(img, W, 48, 16, 0, 255, 0, 255, 1) && px_eq(img, W, 16, 48, 0, 0, 255, 255, 1) && px_eq(img, W, 48, 48, 255, 255, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_tex2d_sint",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, &init, &tex)"
+        },
+        {
+          "name": "rgb32_tex2d_sint",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex, nullptr, &g_srv)"
+        },
+        {
+          "name": "rgb32_tex2d_sint",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4 && px_eq(img, W, 16, 16, 255, 0, 0, 255, 1) && px_eq(img, W, 48, 16, 0, 255, 0, 255, 1) && px_eq(img, W, 16, 48, 0, 0, 255, 255, 1) && px_eq(img, W, 48, 48, 255, 255, 0, 255, 1)"
+        },
+        {
+          "name": "rgb32_typed_buffer_srv",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd, &init, &buf)"
+        },
+        {
+          "name": "rgb32_typed_buffer_srv",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hr) && bsrv != nullptr"
+        },
+        {
+          "name": "so_setup",
+          "status": "PASS",
+          "detail": "c.device->CreateVertexShader(dxbc_vs_so_multi, sizeof(dxbc_vs_so_multi), nullptr, &vs_so)"
+        },
+        {
+          "name": "so_vs_single",
+          "status": "PASS",
+          "detail": "c.device->CreateGeometryShaderWithStreamOutput( dxbc_vs_so_multi, sizeof(dxbc_vs_so_multi), decl, 2, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &gsSO)"
+        },
+        {
+          "name": "so_vs_single",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&sbd, &init, &soBuf)"
+        },
+        {
+          "name": "so_vs_single",
+          "status": "PASS",
+          "detail": "rb.size() == 3 * 32"
+        },
+        {
+          "name": "so_vs_single",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "so_vs_multislot",
+          "status": "PASS",
+          "detail": "c.device->CreateGeometryShaderWithStreamOutput( dxbc_vs_so_multi, sizeof(dxbc_vs_so_multi), decl, 3, strides, 2, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &gsSO)"
+        },
+        {
+          "name": "so_vs_multislot",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd0, &sd0, &so0)"
+        },
+        {
+          "name": "so_vs_multislot",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&bd1, &sd1, &so1)"
+        },
+        {
+          "name": "so_vs_multislot",
+          "status": "PASS",
+          "detail": "rb0.size() == 3 * 32 && rb1.size() == 3 * 16"
+        },
+        {
+          "name": "so_vs_multislot",
+          "status": "PASS",
+          "detail": "ok0"
+        },
+        {
+          "name": "so_vs_multislot",
+          "status": "FAIL",
+          "detail": "ok1"
+        },
+        {
+          "name": "so_vs_null_hole",
+          "status": "SKIP",
+          "detail": "D3DMetal 4.0b4 SIGSEGVs on SemanticName==NULL SO entry (pass --allow-crash-probes to force)"
+        },
+        {
+          "name": "so_vs_indexed",
+          "status": "PASS",
+          "detail": "c.device->CreateGeometryShaderWithStreamOutput( dxbc_vs_so_multi, sizeof(dxbc_vs_so_multi), decl, 2, &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &gsSO)"
+        },
+        {
+          "name": "so_vs_indexed",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&ibd, &ibInit, &ib)"
+        },
+        {
+          "name": "so_vs_indexed",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&sbd, &init, &soBuf)"
+        },
+        {
+          "name": "so_vs_indexed",
+          "status": "PASS",
+          "detail": "rb.size() == 3 * 32"
+        },
+        {
+          "name": "so_vs_indexed",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "so_gs_setup",
+          "status": "PASS",
+          "detail": "c.device->CreateVertexShader(dxbc_vs_gs_f4, sizeof(dxbc_vs_gs_f4), nullptr, &vs_gs)"
+        },
+        {
+          "name": "so_gs_pointstream",
+          "status": "PASS",
+          "detail": "c.device->CreateGeometryShaderWithStreamOutput( dxbc_gs_pt_so, sizeof(dxbc_gs_pt_so), gsDecl, 2, &gsStride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &gs)"
+        },
+        {
+          "name": "so_gs_pointstream",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&sbd, &init, &soBuf)"
+        },
+        {
+          "name": "so_gs_pointstream",
+          "status": "PASS",
+          "detail": "rb.size() == 2 * 32"
+        },
+        {
+          "name": "so_gs_pointstream",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "so_gs_tristream_norast",
+          "status": "PASS",
+          "detail": "c.device->CreateGeometryShaderWithStreamOutput( dxbc_gs_tri_so, sizeof(dxbc_gs_tri_so), gsDecl, 2, &gsStride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &gs)"
+        },
+        {
+          "name": "so_gs_tristream_norast",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&sbd, &init, &soBuf)"
+        },
+        {
+          "name": "so_gs_tristream_norast",
+          "status": "PASS",
+          "detail": "rb.size() == 3 * 32"
+        },
+        {
+          "name": "so_gs_tristream_norast",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "so_gs_tristream_rast0",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &rt)"
+        },
+        {
+          "name": "so_gs_tristream_rast0",
+          "status": "PASS",
+          "detail": "c.device->CreateRenderTargetView(rt, nullptr, &rtv)"
+        },
+        {
+          "name": "so_gs_tristream_rast0",
+          "status": "PASS",
+          "detail": "c.device->CreateGeometryShaderWithStreamOutput( dxbc_gs_tri_so, sizeof(dxbc_gs_tri_so), gsDecl, 2, &gsStride, 1, 0, nullptr, &gs)"
+        },
+        {
+          "name": "so_gs_tristream_rast0",
+          "status": "PASS",
+          "detail": "c.device->CreatePixelShader(dxbc_ps_so_rast, sizeof(dxbc_ps_so_rast), nullptr, &ps)"
+        },
+        {
+          "name": "so_gs_tristream_rast0",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&sbd, &init, &soBuf)"
+        },
+        {
+          "name": "so_gs_tristream_rast0",
+          "status": "PASS",
+          "detail": "rb.size() == 3 * 32 && img.size() == W * H * 4"
+        },
+        {
+          "name": "so_gs_tristream_rast0",
+          "status": "PASS",
+          "detail": "so_ok"
+        },
+        {
+          "name": "so_gs_tristream_rast0",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 8, 8, 0, 255, 0, 255, 1)"
+        },
+        {
+          "name": "query_timestamp",
+          "status": "PASS",
+          "detail": "SUCCEEDED(hrD) && SUCCEEDED(hr0) && SUCCEEDED(hr1)"
+        },
+        {
+          "name": "query_timestamp",
+          "status": "PASS",
+          "detail": "hrGD == S_OK && dj.Frequency > 0"
+        },
+        {
+          "name": "query_timestamp",
+          "status": "PASS",
+          "detail": "hrG0 == S_OK && hrG1 == S_OK && t1 >= t0"
+        },
+        {
+          "name": "query_so_statistics",
+          "status": "SKIP",
+          "detail": "D3D11_QUERY_SO_STATISTICS returned E_NOTIMPL (documented backend limitation)"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &tex)"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &tex)"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "c.device->CreateRenderTargetView(tex, nullptr, &rtv)"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "prod.size() == W * H * 4 && px_eq(prod, W, 4, 4, 0, 128, 255, 255, 1)"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "tex->QueryInterface(__uuidof(IDXGIResource), (void **)&dxgiRes)"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "dxgiRes->GetSharedHandle(&hShared)"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "dxn_shared_check(hShared, DXN_SHARED_TEXTURE_MAGIC, sizeof(dxn_shared_texture)) != 0"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "pod->fd >= 0 && pod->plane_count == 1 && pod->planes[0].pitch >= W * 4"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "create_device(c2)"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "c2.device->OpenSharedResource(hShared, __uuidof(ID3D11Texture2D), (void **)&imported)"
+        },
+        {
+          "name": "shared_linear_export",
+          "status": "PASS",
+          "detail": "cons.size() == W * H * 4 && px_eq(cons, W, 4, 4, 0, 128, 255, 255, 1)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateVertexShader(dxbc_triton9_ff_vs, sizeof(dxbc_triton9_ff_vs), nullptr, &vs)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreatePixelShader(dxbc_triton9_ff_ps, sizeof(dxbc_triton9_ff_ps), nullptr, &ps)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateInputLayout(layoutDesc, 3, dxbc_triton9_ff_vs, sizeof(dxbc_triton9_ff_vs), &il)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&cb0d, &cb0Init, &cb0)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&cb2d, &cb2Init, &cb2)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&ttd, &tInit, &tex)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateShaderResourceView(tex, nullptr, &srv)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateSamplerState(&sd, &samp)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&vbd, &vbInit, &vb)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&rtd, nullptr, &rt)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "c.device->CreateRenderTargetView(rt, nullptr, &rtv)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "img.size() == W * H * 4"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 16, 128, 0, 0, 255, 1)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 48, 16, 0, 128, 0, 255, 1)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 16, 48, 0, 0, 128, 255, 1)"
+        },
+        {
+          "name": "triton9_sm4_shader",
+          "status": "PASS",
+          "detail": "px_eq(img, W, 48, 48, 128, 128, 128, 255, 1)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&td, nullptr, &rt)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateRenderTargetView(rt, nullptr, &rtv)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateVertexShader(dxbc_vs_pass, sizeof(dxbc_vs_pass), nullptr, &vs)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &ps)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateInputLayout(kLayout, 3, dxbc_vs_pass, sizeof(dxbc_vs_pass), &il)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&vbd, &vinit, &vb)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&ibd, &iinit, &ib)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&abd, &ainit, &ab)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "img_null.size() == W * H * 4 && px_eq(img_null, W, 4, 16, 0, 0, 0, 255, 0)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "img_valid.size() == W * H * 4 && px_eq(img_valid, W, 4, 16, 255, 128, 64, 255, 1)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "img_after_clear.size() == W * H * 4 && px_eq(img_after_clear, W, 4, 16, 0, 0, 0, 255, 0)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateDeferredContext(0, &def)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "def->FinishCommandList(FALSE, &cl)"
+        },
+        {
+          "name": "null_ib_draw_guards",
+          "status": "PASS",
+          "detail": "img_def.size() == W * H * 4 && px_eq(img_def, W, 4, 16, 0, 0, 0, 255, 0)"
+        },
+        {
+          "name": "buffer_rtv_and_null_view_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&rbd, nullptr, &rtBuf)"
+        },
+        {
+          "name": "buffer_rtv_and_null_view_guards",
+          "status": "PASS",
+          "detail": "hr == E_INVALIDARG"
+        },
+        {
+          "name": "buffer_rtv_and_null_view_guards",
+          "status": "PASS",
+          "detail": "hr1 == E_INVALIDARG"
+        },
+        {
+          "name": "buffer_rtv_and_null_view_guards",
+          "status": "PASS",
+          "detail": "c.device->CreateBuffer(&sbd, nullptr, &srBuf)"
+        },
+        {
+          "name": "buffer_rtv_and_null_view_guards",
+          "status": "PASS",
+          "detail": "FAILED(c.device->CreateDepthStencilView(srBuf, &dd, &dsv))"
+        },
+        {
+          "name": "buffer_rtv_and_null_view_guards",
+          "status": "PASS",
+          "detail": "FAILED(c.device->CreateRenderTargetView(nullptr, nullptr, &nullRtv))"
+        },
+        {
+          "name": "buffer_rtv_and_null_view_guards",
+          "status": "PASS",
+          "detail": "FAILED(c.device->CreateDepthStencilView(nullptr, nullptr, &nullDsv))"
+        },
+        {
+          "name": "buffer_rtv_and_null_view_guards",
+          "status": "PASS",
+          "detail": "FAILED(c.device->CreateShaderResourceView(nullptr, nullptr, &nullSrv))"
+        },
+        {
+          "name": "buffer_rtv_and_null_view_guards",
+          "status": "PASS",
+          "detail": "FAILED(c.device->CreateUnorderedAccessView(nullptr, nullptr, &nullUav))"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&t2d, &init2, &src2d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture3D(&t3d, &init3, &dst3d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture3D(&t3d, nullptr, &st3d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.ctx->Map(st3d, 0, D3D11_MAP_READ, 0, &m)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture1D(&t1d, &init1, &src1d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&t2d, &init2, &dst2d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "rb.size() == W * H * 4 && memcmp(rb.data() + 0 * W * 4, zeros2d.data(), W * 4) == 0 && memcmp(rb.data() + 2 * W * 4, rowData.data(), W * 4) == 0 && memcmp(rb.data() + 3 * W * 4, zeros2d.data(), W * 4) == 0"
+        },
+        {
+          "name": "teardown_stress",
+          "status": "PASS",
+          "detail": "ok_iters == g_stress_iters"
+        }
+      ],
+      "metal_validation_errors": [],
+      "json_parsed": true
+    },
+    "mtl_debug": null
   },
   "wine": {
     "ran": true,
@@ -56,7 +1617,7 @@
           "exit_code": 0,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 48761,
+          "duration_ms": 48615,
           "launch_error": null,
           "summary_found": true,
           "executed": 9283,
@@ -100,14 +1661,14 @@
           "exit_code": -1,
           "exit_code_saturated": false,
           "timed_out": true,
-          "duration_ms": 480819,
+          "duration_ms": 480779,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
           "todo": 0,
           "flaky": 0,
-          "failed": 97,
-          "parsed_failure_instances": 97,
+          "failed": 96,
+          "parsed_failure_instances": 96,
           "unique_failure_locations": 10,
           "skipped": 0,
           "silenced": {
@@ -174,7 +1735,7 @@
               "file": "visual.c",
               "line": 1723,
               "kind": "failed",
-              "count": 87,
+              "count": 86,
               "samples": [
                 "fog vs0 ps1 fvm0 ftm3 2: got color 00ff0000, expected 00df2000 +-5%",
                 "fog vs0 ps1 fvm0 ftm3 3: got color 00ff0000, expected 00bf4000 +-5%",
@@ -235,7 +1796,7 @@
           "warp_only_locations": 0,
           "warp_only_assertions": 0,
           "unclassified_locations": 10,
-          "unclassified_assertions": 97
+          "unclassified_assertions": 96
         }
       },
       "x86/d3d9/d3d9ex": {
@@ -248,7 +1809,7 @@
           "exit_code": 2,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 91331,
+          "duration_ms": 90559,
           "launch_error": null,
           "summary_found": true,
           "executed": 2618,
@@ -313,7 +1874,7 @@
           "exit_code": 1,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 268170,
+          "duration_ms": 268269,
           "launch_error": null,
           "summary_found": true,
           "executed": 157316,
@@ -368,7 +1929,7 @@
           "exit_code": 0,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 102972,
+          "duration_ms": 103193,
           "launch_error": null,
           "summary_found": true,
           "executed": 14738,
@@ -412,7 +1973,7 @@
           "exit_code": -1,
           "exit_code_saturated": false,
           "timed_out": true,
-          "duration_ms": 480117,
+          "duration_ms": 480128,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -610,17 +2171,17 @@
               "kind": "failed",
               "count": 1,
               "samples": [
-                "MaxMip 1, LOD 2, point mipfilter has color 0x0000ff00."
+                "MaxMip 1, LOD 2, point mipfilter has color 0x00ff0000."
               ],
               "warp_tag": "UNCLASSIFIED"
             },
-            "visual.c:4912": {
+            "visual.c:4910": {
               "file": "visual.c",
-              "line": 4912,
+              "line": 4910,
               "kind": "failed",
               "count": 1,
               "samples": [
-                "MaxMip 2, LOD 1, none mipfilter has color 0x000000ff."
+                "MaxMip 2, LOD 1, point mipfilter has color 0x0000ff00."
               ],
               "warp_tag": "UNCLASSIFIED"
             },
@@ -847,7 +2408,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 37720,
+          "duration_ms": 37796,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -865,10 +2426,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0714",
+              "pid": "0e50",
               "module": "d3d10core",
               "code": "c0000005",
-              "address": "001199f4",
+              "address": "011999f4",
               "last_test": {
                 "file": "d3d10core.c",
                 "line": 3047
@@ -904,7 +2465,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 109550,
+          "duration_ms": 109325,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -922,10 +2483,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0d44",
+              "pid": "0ae0",
               "module": "d3d10core",
               "code": "c0000005",
-              "address": "008999f4",
+              "address": "011999f4",
               "last_test": {
                 "file": "d3d10core.c",
                 "line": 3047
@@ -979,7 +2540,7 @@
           "exit_code": 3,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 40062,
+          "duration_ms": 40026,
           "launch_error": null,
           "summary_found": true,
           "executed": 580,
@@ -1054,7 +2615,7 @@
           "exit_code": 0,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 4668,
+          "duration_ms": 4662,
           "launch_error": null,
           "summary_found": true,
           "executed": 662,
@@ -1098,7 +2659,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 107213,
+          "duration_ms": 107360,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -1116,10 +2677,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0470",
+              "pid": "0a8c",
               "module": "d3d11",
               "code": "c0000005",
-              "address": "002f7db9",
+              "address": "00f37db9",
               "last_test": {
                 "file": "d3d11.c",
                 "line": 4400
@@ -1129,7 +2690,7 @@
           "fatal_messages": [],
           "child_summaries": [
             {
-              "pid": "0ca0",
+              "pid": "0d10",
               "module": "d3d11",
               "executed": 4,
               "todo": 0,
@@ -1235,7 +2796,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 286228,
+          "duration_ms": 287347,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -1253,10 +2814,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "017c",
+              "pid": "08f4",
               "module": "d3d11",
               "code": "c0000005",
-              "address": "01187db9",
+              "address": "00f37db9",
               "last_test": {
                 "file": "d3d11.c",
                 "line": 4400
@@ -1266,7 +2827,7 @@
           "fatal_messages": [],
           "child_summaries": [
             {
-              "pid": "0f28",
+              "pid": "0d78",
               "module": "d3d11",
               "executed": 4,
               "todo": 0,
@@ -1390,7 +2951,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 37313,
+          "duration_ms": 37406,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -1408,7 +2969,7 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0cb0",
+              "pid": "0b94",
               "module": "dxgi",
               "code": "c0000005",
               "address": "00000000",
@@ -1426,7 +2987,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 101621,
+          "duration_ms": 101828,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -1444,7 +3005,7 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0db8",
+              "pid": "01f4",
               "module": "dxgi",
               "code": "c0000005",
               "address": "00000000",
@@ -1474,7 +3035,7 @@
     "totals": {
       "modules": 11,
       "executed": 185197,
-      "failed": 198,
+      "failed": 197,
       "skipped": 47,
       "todo": 0,
       "flaky": 0,
@@ -1502,7 +3063,7 @@
         "timed_out": false,
         "crashed": false,
         "crash_code": null,
-        "duration_ms": 171880,
+        "duration_ms": 171540,
         "launch_error": null,
         "json_parsed": true,
         "passed": 20,
@@ -1517,7 +3078,7 @@
             "suite": "dx8",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 781.6,
+            "duration_ms": 709.21,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1531,7 +3092,7 @@
             "suite": "dx8",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 782.77,
+            "duration_ms": 719.27,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1545,7 +3106,7 @@
             "suite": "dx8",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 601.14,
+            "duration_ms": 566.61,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1559,7 +3120,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 431.39,
+            "duration_ms": 406.65,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1573,7 +3134,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 438.54,
+            "duration_ms": 421.49,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1587,7 +3148,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 433.74,
+            "duration_ms": 469.81,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1601,7 +3162,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 423.57,
+            "duration_ms": 396.43,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1615,7 +3176,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 415.32,
+            "duration_ms": 411.08,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1629,7 +3190,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 418.53,
+            "duration_ms": 418.4,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1643,7 +3204,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "NONE",
-            "duration_ms": 428.05,
+            "duration_ms": 410.66,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1657,7 +3218,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 509.32,
+            "duration_ms": 538.59,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1671,7 +3232,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 1123.92,
+            "duration_ms": 1075.85,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1685,7 +3246,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 406.23,
+            "duration_ms": 406.06,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1699,7 +3260,7 @@
             "suite": "dx10",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 385.63,
+            "duration_ms": 362.59,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1713,7 +3274,7 @@
             "suite": "dx10",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 373.01,
+            "duration_ms": 370.98,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1727,7 +3288,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 396.14,
+            "duration_ms": 375.44,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1741,7 +3302,7 @@
             "suite": "dx11",
             "status": "FAIL",
             "oracle": "WARP",
-            "duration_ms": 363.19,
+            "duration_ms": 377.34,
             "max_diff": 255,
             "mismatch_pixels": 3840,
             "diff_pct": null,
@@ -1755,7 +3316,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 360.12,
+            "duration_ms": 368.47,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1769,7 +3330,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 351.62,
+            "duration_ms": 359.49,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1783,7 +3344,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 351.8,
+            "duration_ms": 360.52,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -1797,7 +3358,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 358.58,
+            "duration_ms": 371.36,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,

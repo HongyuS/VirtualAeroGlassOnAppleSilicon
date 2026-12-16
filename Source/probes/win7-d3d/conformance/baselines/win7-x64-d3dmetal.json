@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "timestamp": "2026-12-15T02:19:17Z",
+  "timestamp": "2026-12-15T21:38:31Z",
   "backend": "d3dmetal",
   "suites_requested": [
     "host",
@@ -34,9 +34,9 @@
       "sp": "1",
       "os_arch": "64-bit",
       "gpu_name": "Red Hat VirtIO GPU 3D controller (Win7 WDDM 1.1)",
-      "gpu_driver": "8.17.1.58151",
+      "gpu_driver": "8.17.1.58153",
       "gpu_err": "0",
-      "boot_id": "20261215101254",
+      "boot_id": "20261216053557",
       "elevated": true,
       "host": "APPLESEED-PC",
       "user": "Appleseed"
@@ -47,8 +47,8 @@
     "backend": "d3dmetal",
     "normal": {
       "exit_code": 2,
-      "duration_ms": 253,
-      "passed": 292,
+      "duration_ms": 240,
+      "passed": 300,
       "failed": 2,
       "skipped": 3,
       "embedder_prefix": "dmn_",
@@ -1072,7 +1072,7 @@
         {
           "name": "rgb32_tex2d_typeless",
           "status": "PASS",
-          "detail": "img.size() == W * H * 4 && px_rgb_eq(img, W, 16, 16, 255, 0, 0, 1) && px_rgb_eq(img, W, 48, 16, 0, 255, 0, 1)"
+          "detail": "img.size() == W * H * 4 && px_eq(img, W, 16, 16, 255, 0, 0, 255, 1) && px_eq(img, W, 48, 16, 0, 255, 0, 255, 1)"
         },
         {
           "name": "rgb32_tex2d_uint",
@@ -1555,6 +1555,46 @@
           "detail": "FAILED(c.device->CreateUnorderedAccessView(nullptr, nullptr, &nullUav))"
         },
         {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&t2d, &init2, &src2d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture3D(&t3d, &init3, &dst3d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture3D(&t3d, nullptr, &st3d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.ctx->Map(st3d, 0, D3D11_MAP_READ, 0, &m)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "ok"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture1D(&t1d, &init1, &src1d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "c.device->CreateTexture2D(&t2d, &init2, &dst2d)"
+        },
+        {
+          "name": "cross_dim_copy_subresource",
+          "status": "PASS",
+          "detail": "rb.size() == W * H * 4 && memcmp(rb.data() + 0 * W * 4, zeros2d.data(), W * 4) == 0 && memcmp(rb.data() + 2 * W * 4, rowData.data(), W * 4) == 0 && memcmp(rb.data() + 3 * W * 4, zeros2d.data(), W * 4) == 0"
+        },
+        {
           "name": "teardown_stress",
           "status": "PASS",
           "detail": "ok_iters == g_stress_iters"
@@ -1578,7 +1618,7 @@
           "exit_code": 2,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 102882,
+          "duration_ms": 101526,
           "launch_error": null,
           "summary_found": true,
           "executed": 2618,
@@ -1643,7 +1683,7 @@
           "exit_code": 7,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 303430,
+          "duration_ms": 313825,
           "launch_error": null,
           "summary_found": true,
           "executed": 157316,
@@ -1758,7 +1798,7 @@
           "exit_code": 0,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 102057,
+          "duration_ms": 102208,
           "launch_error": null,
           "summary_found": true,
           "executed": 14738,
@@ -1802,7 +1842,7 @@
           "exit_code": -1,
           "exit_code_saturated": false,
           "timed_out": true,
-          "duration_ms": 480771,
+          "duration_ms": 480786,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -2237,7 +2277,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 38198,
+          "duration_ms": 38114,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -2255,10 +2295,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0aac",
+              "pid": "0ae4",
               "module": "d3d10core",
               "code": "c0000005",
-              "address": "000000013f696fa3",
+              "address": "000000013f1e6fa3",
               "last_test": {
                 "file": "d3d10core.c",
                 "line": 3047
@@ -2294,7 +2334,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 109555,
+          "duration_ms": 109322,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -2312,10 +2352,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0934",
+              "pid": "08f8",
               "module": "d3d10core",
               "code": "c0000005",
-              "address": "000000013ff66fa3",
+              "address": "000000013fa36fa3",
               "last_test": {
                 "file": "d3d10core.c",
                 "line": 3047
@@ -2369,7 +2409,7 @@
           "exit_code": 3,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 40794,
+          "duration_ms": 40893,
           "launch_error": null,
           "summary_found": true,
           "executed": 580,
@@ -2444,7 +2484,7 @@
           "exit_code": 0,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 4683,
+          "duration_ms": 4680,
           "launch_error": null,
           "summary_found": true,
           "executed": 624,
@@ -2488,7 +2528,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 107632,
+          "duration_ms": 107273,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -2506,10 +2546,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0094",
+              "pid": "0cf4",
               "module": "d3d11",
               "code": "c0000005",
-              "address": "000000013fd06c0f",
+              "address": "000000013f406c0f",
               "last_test": {
                 "file": "d3d11.c",
                 "line": 4400
@@ -2519,7 +2559,7 @@
           "fatal_messages": [],
           "child_summaries": [
             {
-              "pid": "0b18",
+              "pid": "0d24",
               "module": "d3d11",
               "executed": 4,
               "todo": 0,
@@ -2625,7 +2665,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 285646,
+          "duration_ms": 285893,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -2643,10 +2683,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0584",
+              "pid": "0480",
               "module": "d3d11",
               "code": "c0000005",
-              "address": "000000013f0f6c0f",
+              "address": "000000013f756c0f",
               "last_test": {
                 "file": "d3d11.c",
                 "line": 4400
@@ -2656,7 +2696,7 @@
           "fatal_messages": [],
           "child_summaries": [
             {
-              "pid": "0494",
+              "pid": "0df0",
               "module": "d3d11",
               "executed": 4,
               "todo": 0,
@@ -2780,7 +2820,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 37793,
+          "duration_ms": 37335,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -2798,10 +2838,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0930",
+              "pid": "098c",
               "module": "dxgi",
               "code": "c0000005",
-              "address": "000007fef9d69122",
+              "address": "000007fef9179122",
               "last_test": {
                 "file": "dxgi.c",
                 "line": 5789
@@ -2816,7 +2856,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 101925,
+          "duration_ms": 101631,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -2834,10 +2874,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "097c",
+              "pid": "0c10",
               "module": "dxgi",
               "code": "c0000005",
-              "address": "000007fef9d69122",
+              "address": "000007fef9179122",
               "last_test": {
                 "file": "dxgi.c",
                 "line": 5789
@@ -2870,14 +2910,14 @@
           "exit_code": -1,
           "exit_code_saturated": false,
           "timed_out": true,
-          "duration_ms": 480161,
+          "duration_ms": 480157,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
           "todo": 0,
           "flaky": 0,
-          "failed": 113,
-          "parsed_failure_instances": 113,
+          "failed": 110,
+          "parsed_failure_instances": 110,
           "unique_failure_locations": 8,
           "skipped": 4,
           "silenced": {
@@ -2964,7 +3004,7 @@
               "file": "device.c",
               "line": 9756,
               "kind": "failed",
-              "count": 106,
+              "count": 103,
               "samples": [
                 "info_id 5, unexpected hr 0.",
                 "info_id 6, unexpected hr 0.",
@@ -2984,7 +3024,7 @@
           "warp_only_locations": 0,
           "warp_only_assertions": 0,
           "unclassified_locations": 8,
-          "unclassified_assertions": 113
+          "unclassified_assertions": 110
         }
       },
       "wow64/d3d8/stateblock": {
@@ -2997,7 +3037,7 @@
           "exit_code": 0,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 48090,
+          "duration_ms": 48020,
           "launch_error": null,
           "summary_found": true,
           "executed": 9283,
@@ -3041,14 +3081,14 @@
           "exit_code": -1,
           "exit_code_saturated": false,
           "timed_out": true,
-          "duration_ms": 480123,
+          "duration_ms": 480174,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
           "todo": 0,
           "flaky": 0,
-          "failed": 96,
-          "parsed_failure_instances": 96,
+          "failed": 97,
+          "parsed_failure_instances": 97,
           "unique_failure_locations": 10,
           "skipped": 0,
           "silenced": {
@@ -3115,7 +3155,7 @@
               "file": "visual.c",
               "line": 1723,
               "kind": "failed",
-              "count": 86,
+              "count": 87,
               "samples": [
                 "fog vs0 ps1 fvm0 ftm3 2: got color 00ff0000, expected 00df2000 +-5%",
                 "fog vs0 ps1 fvm0 ftm3 3: got color 00ff0000, expected 00bf4000 +-5%",
@@ -3176,7 +3216,7 @@
           "warp_only_locations": 0,
           "warp_only_assertions": 0,
           "unclassified_locations": 10,
-          "unclassified_assertions": 96
+          "unclassified_assertions": 97
         }
       },
       "wow64/d3d9/d3d9ex": {
@@ -3189,7 +3229,7 @@
           "exit_code": 2,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 96235,
+          "duration_ms": 96620,
           "launch_error": null,
           "summary_found": true,
           "executed": 2618,
@@ -3254,7 +3294,7 @@
           "exit_code": 6,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 286591,
+          "duration_ms": 298157,
           "launch_error": null,
           "summary_found": true,
           "executed": 157316,
@@ -3359,7 +3399,7 @@
           "exit_code": 0,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 102191,
+          "duration_ms": 102033,
           "launch_error": null,
           "summary_found": true,
           "executed": 14738,
@@ -3403,7 +3443,7 @@
           "exit_code": -1,
           "exit_code_saturated": false,
           "timed_out": true,
-          "duration_ms": 480140,
+          "duration_ms": 480110,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -3601,17 +3641,17 @@
               "kind": "failed",
               "count": 1,
               "samples": [
-                "MaxMip 1, LOD 2, point mipfilter has color 0x0000ff00."
+                "MaxMip 1, LOD 2, point mipfilter has color 0x00ff0000."
               ],
               "warp_tag": "UNCLASSIFIED"
             },
-            "visual.c:4912": {
+            "visual.c:4910": {
               "file": "visual.c",
-              "line": 4912,
+              "line": 4910,
               "kind": "failed",
               "count": 1,
               "samples": [
-                "MaxMip 2, LOD 1, none mipfilter has color 0x000000ff."
+                "MaxMip 2, LOD 1, point mipfilter has color 0x0000ff00."
               ],
               "warp_tag": "UNCLASSIFIED"
             },
@@ -3838,7 +3878,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 37827,
+          "duration_ms": 37665,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -3856,10 +3896,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "07cc",
+              "pid": "0c2c",
               "module": "d3d10core",
               "code": "c0000005",
-              "address": "00b599f4",
+              "address": "009c99f4",
               "last_test": {
                 "file": "d3d10core.c",
                 "line": 3047
@@ -3895,7 +3935,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 109055,
+          "duration_ms": 108840,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -3913,10 +3953,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0960",
+              "pid": "0610",
               "module": "d3d10core",
               "code": "c0000005",
-              "address": "001299f4",
+              "address": "00eb99f4",
               "last_test": {
                 "file": "d3d10core.c",
                 "line": 3047
@@ -3970,7 +4010,7 @@
           "exit_code": 3,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 40441,
+          "duration_ms": 40272,
           "launch_error": null,
           "summary_found": true,
           "executed": 580,
@@ -4045,7 +4085,7 @@
           "exit_code": 0,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 4669,
+          "duration_ms": 4651,
           "launch_error": null,
           "summary_found": true,
           "executed": 662,
@@ -4089,7 +4129,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 107039,
+          "duration_ms": 106727,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -4107,10 +4147,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0584",
+              "pid": "0a28",
               "module": "d3d11",
               "code": "c0000005",
-              "address": "01287db9",
+              "address": "00367db9",
               "last_test": {
                 "file": "d3d11.c",
                 "line": 4400
@@ -4120,7 +4160,7 @@
           "fatal_messages": [],
           "child_summaries": [
             {
-              "pid": "0960",
+              "pid": "0b04",
               "module": "d3d11",
               "executed": 4,
               "todo": 0,
@@ -4226,7 +4266,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 285780,
+          "duration_ms": 284857,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -4244,10 +4284,10 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "09d4",
+              "pid": "0974",
               "module": "d3d11",
               "code": "c0000005",
-              "address": "00077db9",
+              "address": "001b7db9",
               "last_test": {
                 "file": "d3d11.c",
                 "line": 4400
@@ -4257,7 +4297,7 @@
           "fatal_messages": [],
           "child_summaries": [
             {
-              "pid": "050c",
+              "pid": "0c04",
               "module": "d3d11",
               "executed": 4,
               "todo": 0,
@@ -4381,7 +4421,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 37279,
+          "duration_ms": 37663,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -4399,7 +4439,7 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "018c",
+              "pid": "08c8",
               "module": "dxgi",
               "code": "c0000005",
               "address": "00000000",
@@ -4417,7 +4457,7 @@
           "exit_code": -1073741819,
           "exit_code_saturated": false,
           "timed_out": false,
-          "duration_ms": 101223,
+          "duration_ms": 101219,
           "launch_error": null,
           "summary_found": false,
           "executed": 0,
@@ -4435,7 +4475,7 @@
           "crashed": true,
           "crashes": [
             {
-              "pid": "0394",
+              "pid": "0ce0",
               "module": "dxgi",
               "code": "c0000005",
               "address": "00000000",
@@ -4465,7 +4505,7 @@
     "totals": {
       "modules": 21,
       "executed": 361073,
-      "failed": 422,
+      "failed": 420,
       "skipped": 98,
       "todo": 0,
       "flaky": 0,
@@ -4493,7 +4533,7 @@
         "timed_out": false,
         "crashed": false,
         "crash_code": null,
-        "duration_ms": 149978,
+        "duration_ms": 149543,
         "launch_error": null,
         "json_parsed": true,
         "passed": 17,
@@ -4508,7 +4548,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 569.67,
+            "duration_ms": 606.65,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4522,7 +4562,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 626.5,
+            "duration_ms": 631.79,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4536,7 +4576,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 641.71,
+            "duration_ms": 642.41,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4550,7 +4590,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 631.53,
+            "duration_ms": 587.02,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4564,7 +4604,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 549.0,
+            "duration_ms": 541.69,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4578,7 +4618,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 540.66,
+            "duration_ms": 557.22,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4592,7 +4632,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "NONE",
-            "duration_ms": 536.53,
+            "duration_ms": 516.22,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4606,7 +4646,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 726.12,
+            "duration_ms": 731.33,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4620,7 +4660,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 1214.69,
+            "duration_ms": 1204.53,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4634,7 +4674,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 541.26,
+            "duration_ms": 496.81,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4648,7 +4688,7 @@
             "suite": "dx10",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 406.91,
+            "duration_ms": 364.09,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4662,7 +4702,7 @@
             "suite": "dx10",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 364.12,
+            "duration_ms": 353.15,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4676,7 +4716,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 370.47,
+            "duration_ms": 360.45,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4690,7 +4730,7 @@
             "suite": "dx11",
             "status": "FAIL",
             "oracle": "WARP",
-            "duration_ms": 359.14,
+            "duration_ms": 372.81,
             "max_diff": 255,
             "mismatch_pixels": 3840,
             "diff_pct": null,
@@ -4704,7 +4744,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 376.27,
+            "duration_ms": 361.3,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4718,7 +4758,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 354.09,
+            "duration_ms": 344.2,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4732,7 +4772,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 364.27,
+            "duration_ms": 367.43,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4746,7 +4786,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 424.62,
+            "duration_ms": 354.8,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4763,7 +4803,7 @@
         "timed_out": false,
         "crashed": false,
         "crash_code": null,
-        "duration_ms": 173168,
+        "duration_ms": 172775,
         "launch_error": null,
         "json_parsed": true,
         "passed": 20,
@@ -4778,7 +4818,7 @@
             "suite": "dx8",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 822.04,
+            "duration_ms": 836.39,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4792,7 +4832,7 @@
             "suite": "dx8",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 846.58,
+            "duration_ms": 870.87,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4806,7 +4846,7 @@
             "suite": "dx8",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 712.29,
+            "duration_ms": 657.94,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4820,7 +4860,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 565.5,
+            "duration_ms": 562.13,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4834,7 +4874,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 606.75,
+            "duration_ms": 582.07,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4848,7 +4888,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 577.38,
+            "duration_ms": 562.35,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4862,7 +4902,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 555.57,
+            "duration_ms": 532.26,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4876,7 +4916,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 522.3,
+            "duration_ms": 556.72,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4890,7 +4930,7 @@
             "suite": "dx9",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 532.06,
+            "duration_ms": 536.49,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4904,7 +4944,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "NONE",
-            "duration_ms": 521.55,
+            "duration_ms": 518.84,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4918,7 +4958,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 666.83,
+            "duration_ms": 693.51,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4932,7 +4972,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 1237.84,
+            "duration_ms": 1213.28,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4946,7 +4986,7 @@
             "suite": "dx9ex",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 542.24,
+            "duration_ms": 516.63,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4960,7 +5000,7 @@
             "suite": "dx10",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 432.21,
+            "duration_ms": 389.84,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4974,7 +5014,7 @@
             "suite": "dx10",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 426.35,
+            "duration_ms": 381.89,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -4988,7 +5028,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 428.2,
+            "duration_ms": 403.15,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -5002,7 +5042,7 @@
             "suite": "dx11",
             "status": "FAIL",
             "oracle": "WARP",
-            "duration_ms": 402.43,
+            "duration_ms": 382.77,
             "max_diff": 255,
             "mismatch_pixels": 3840,
             "diff_pct": null,
@@ -5016,7 +5056,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 383.72,
+            "duration_ms": 366.82,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -5030,7 +5070,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "GOLDEN",
-            "duration_ms": 348.17,
+            "duration_ms": 348.19,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -5044,7 +5084,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 364.51,
+            "duration_ms": 356.28,
             "max_diff": 0,
             "mismatch_pixels": 0,
             "diff_pct": null,
@@ -5058,7 +5098,7 @@
             "suite": "dx11",
             "status": "PASS",
             "oracle": "WARP",
-            "duration_ms": 376.23,
+            "duration_ms": 361.26,
             "max_diff": 1,
             "mismatch_pixels": 0,
             "diff_pct": null,

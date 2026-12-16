@@ -1,3 +1,28 @@
+diff --git a/src/virtio/neptune/neptune-protocol/npt_protocol_transport.h b/src/virtio/neptune/neptune-protocol/npt_protocol_transport.h
+index 4a3200c..86600a2 100644
+--- a/src/virtio/neptune/neptune-protocol/npt_protocol_transport.h
++++ b/src/virtio/neptune/neptune-protocol/npt_protocol_transport.h
+@@ -273,12 +273,14 @@ struct npt_cmd_resource_update {
+    uint32_t box_right;
+    uint32_t box_bottom;
+    uint32_t box_back;
+-   /* Explicit so the body has no implicit padding before context_id:
+-    * the host decodes the body apart from the header. */
+-   uint32_t pad;
+-   /* 0 = the device's immediate context.  Otherwise the host id of the
+-    * deferred ID3D11DeviceContext the update is recorded on, so it takes
+-    * effect when that context's command list executes.  D3D12 sends 0. */
++   /* Optional D3D11_COPY_FLAGS (D3D11_COPY_NO_OVERWRITE=1, D3D11_COPY_DISCARD=2)
++    * forwarded to ID3D11DeviceContext1::UpdateSubresource1 when nonzero.
++    * Occupies the former 4-byte padding slot so wire layout is unchanged and
++    * legacy zero-filled callers keep UpdateSubresource semantics. */
++   uint32_t copy_flags;
++   /* 0 = recover the device's immediate context from the resource.
++    * Otherwise the host id of the immediate or deferred ID3D11DeviceContext
++    * to execute/record the update on.  D3D12 sends 0. */
+    uint64_t context_id;
+    /* followed by `byte_size` bytes of payload */
+ };
 diff --git a/src/virtio/neptune/npt_device.c b/src/virtio/neptune/npt_device.c
 index 5b561dd..3f4e400 100644
 --- a/src/virtio/neptune/npt_device.c
@@ -24,6 +49,158 @@ index 5b561dd..3f4e400 100644
  static void npt_device_destroy(struct npt_device *dev);
  
  struct npt_device *
+diff --git a/src/virtio/neptune/npt_dispatch.c b/src/virtio/neptune/npt_dispatch.c
+index abaf135..2e07700 100644
+--- a/src/virtio/neptune/npt_dispatch.c
++++ b/src/virtio/neptune/npt_dispatch.c
+@@ -416,7 +416,7 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t context_id,
+                              uint32_t subresource, uint32_t row_pitch,
+                              uint32_t depth_pitch, const D3D11_BOX *box,
+                              const void *data, uint32_t byte_size,
+-                             uint32_t copy_size)
++                             uint32_t copy_size, uint32_t copy_flags)
+ {
+    if (!ring || !resource_host_id || !data || !byte_size ||
+        !copy_size || copy_size > byte_size)
+@@ -434,6 +434,7 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t context_id,
+    cmd.header.object_id = resource_host_id;
+    cmd.header.cmd_size = cmd_size;
+    cmd.context_id = context_id;
++   cmd.copy_flags = copy_flags;
+    cmd.subresource = subresource;
+    cmd.row_pitch = row_pitch;
+    cmd.depth_pitch = depth_pitch;
+diff --git a/src/virtio/neptune/npt_dispatch.h b/src/virtio/neptune/npt_dispatch.h
+index 822ded0..f14d34c 100644
+--- a/src/virtio/neptune/npt_dispatch.h
++++ b/src/virtio/neptune/npt_dispatch.h
+@@ -155,7 +155,8 @@ bool npt_dispatch_resource_update(struct npt_ring *ring,
+                                   const D3D11_BOX *box,
+                                   const void *data,
+                                   uint32_t byte_size,
+-                                  uint32_t copy_size);
++                                  uint32_t copy_size,
++                                  uint32_t copy_flags);
+ 
+ /* ==========================================================================
+  * SHARED
+diff --git a/src/virtio/neptune/npt_overrides_d3d11_context.c b/src/virtio/neptune/npt_overrides_d3d11_context.c
+index 1e994e6..821e762 100644
+--- a/src/virtio/neptune/npt_overrides_d3d11_context.c
++++ b/src/virtio/neptune/npt_overrides_d3d11_context.c
+@@ -481,11 +481,11 @@ ctx_Unmap_override(void *self, ID3D11Resource *pResource, UINT Subresource)
+  *   tex2d:     SrcRowPitch * rows_of_memory(height_box)
+  *   tex3d:     SrcDepthPitch * depth_box
+  */
+-static void NPT_STDMETHODCALLTYPE
+-ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
+-                               UINT DstSubresource, const D3D11_BOX *pDstBox,
+-                               const void *pSrcData, UINT SrcRowPitch,
+-                               UINT SrcDepthPitch)
++static void
++ctx_update_subresource_common(void *self, ID3D11Resource *pDstResource,
++                              UINT DstSubresource, const D3D11_BOX *pDstBox,
++                              const void *pSrcData, UINT SrcRowPitch,
++                              UINT SrcDepthPitch, UINT CopyFlags)
+ {
+    if (!pDstResource || !pSrcData)
+       return;
+@@ -595,18 +595,28 @@ ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
+       return;
+    }
+ 
+-   /* A deferred context records the update; the immediate context's is
+-    * applied by the host's immediate context.  Either way it rides the
+-    * context's own ring, ordered with its draws. */
+-   const uint64_t context_id = npt_d3d11_context_is_immediate(self)
+-      ? 0 : npt_com_self_id(self);
++   /* Pass the host context id for BOTH immediate and deferred contexts so
++    * the host invokes UpdateSubresource(1) directly without per-call
++    * GetDevice + GetImmediateContext + Release round-trips. */
++   const uint64_t context_id = npt_com_self_id(self);
+    (void)npt_resource_update(npt_com_self_ring(self), context_id,
+                              resource_id, DstSubresource, pDstBox,
+                              SrcRowPitch, SrcDepthPitch, pSrcData,
+-                             byte_size, copy_size,
++                             byte_size, copy_size, CopyFlags,
+                              split_ok ? &split : NULL);
+ }
+ 
++static void NPT_STDMETHODCALLTYPE
++ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
++                               UINT DstSubresource, const D3D11_BOX *pDstBox,
++                               const void *pSrcData, UINT SrcRowPitch,
++                               UINT SrcDepthPitch)
++{
++   ctx_update_subresource_common(self, pDstResource, DstSubresource,
++                                 pDstBox, pSrcData, SrcRowPitch,
++                                 SrcDepthPitch, 0);
++}
++
+ /*
+  * Query feedback: each query has a 128-B shmem slot.  End clears
+  * the flag and bumps a version; the host's poll writes [result,
+@@ -703,18 +713,18 @@ ctx_GetData_override(void *self, ID3D11Asynchronous *pAsync, void *pData,
+    return NPT_S_FALSE;
+ }
+ 
+-/* CopyFlags hints (DISCARD, NO_OVERWRITE) are advisory in the host
+- * D3D library and lost on the wire either way. */
++/* Forward D3D11_COPY_NO_OVERWRITE / D3D11_COPY_DISCARD over the wire so host
++ * backends (especially D3DMetal on DEFAULT ring buffers) can rename or write
++ * in-place without splitting active Metal render command encoders. */
+ static void NPT_STDMETHODCALLTYPE
+ ctx_UpdateSubresource1_override(void *self, ID3D11Resource *pDstResource,
+                                 UINT DstSubresource, const D3D11_BOX *pDstBox,
+                                 const void *pSrcData, UINT SrcRowPitch,
+                                 UINT SrcDepthPitch, UINT CopyFlags)
+ {
+-   (void)CopyFlags;
+-   ctx_UpdateSubresource_override(self, pDstResource, DstSubresource,
+-                                  pDstBox, pSrcData, SrcRowPitch,
+-                                  SrcDepthPitch);
++   ctx_update_subresource_common(self, pDstResource, DstSubresource,
++                                 pDstBox, pSrcData, SrcRowPitch,
++                                 SrcDepthPitch, CopyFlags);
+ }
+ 
+ void
+diff --git a/src/virtio/neptune/npt_overrides_d3d11_device.c b/src/virtio/neptune/npt_overrides_d3d11_device.c
+index b9ec5bc..5116571 100644
+--- a/src/virtio/neptune/npt_overrides_d3d11_device.c
++++ b/src/virtio/neptune/npt_overrides_d3d11_device.c
+@@ -80,7 +80,7 @@ dev_CreateBuffer_override(void *self,
+                           (uint64_t)(uintptr_t)raw, /*subresource=*/0,
+                           /*box=*/NULL, /*row_pitch=*/0, /*depth_pitch=*/0,
+                           pInitialData->pSysMem, pDesc->ByteWidth,
+-                          pDesc->ByteWidth, &split);
++                          pDesc->ByteWidth, /*copy_flags=*/0, &split);
+    }
+ 
+    if (NPT_SUCCEEDED(hr) && raw) {
+@@ -178,7 +178,8 @@ npt_upload_texture_initial_data(struct npt_device *dev,
+       npt_resource_update(npt_device_method_ring(dev), /*context_id=*/0,
+                           tex_id, sub,
+                           /*box=*/NULL, d->SysMemPitch, d->SysMemSlicePitch,
+-                          d->pSysMem, full, copy, banded ? &split : NULL);
++                          d->pSysMem, full, copy, /*copy_flags=*/0,
++                          banded ? &split : NULL);
+    }
+ }
+ 
+diff --git a/src/virtio/neptune/npt_overrides_d3d12_resource.c b/src/virtio/neptune/npt_overrides_d3d12_resource.c
+index 165905c..35c056d 100644
+--- a/src/virtio/neptune/npt_overrides_d3d12_resource.c
++++ b/src/virtio/neptune/npt_overrides_d3d12_resource.c
+@@ -737,7 +737,7 @@ res12_WriteToSubresource_override(void *self, UINT DstSubresource,
+                             ((struct npt_com_base *)self)->base.id,
+                             DstSubresource, pDstBox ? &extent : NULL,
+                             SrcRowPitch, SrcDepthPitch, pSrcData, full, copy,
+-                            row_bytes ? &split : NULL))
++                            /*copy_flags=*/0, row_bytes ? &split : NULL))
+       return NPT_E_FAIL;
+    return NPT_S_OK;
+ }
 diff --git a/src/virtio/neptune/npt_renderer_virtgpu_win32.c b/src/virtio/neptune/npt_renderer_virtgpu_win32.c
 index 0a17920..b47a248 100644
 --- a/src/virtio/neptune/npt_renderer_virtgpu_win32.c
@@ -74,6 +251,99 @@ index 0a17920..b47a248 100644
     CloseHandle(event);
     if (wr != WAIT_OBJECT_0) {
        npt_log("virtgpu drain: wait returned %lu", wr);
+diff --git a/src/virtio/neptune/npt_resource.c b/src/virtio/neptune/npt_resource.c
+index 222f0cd..cb3a312 100644
+--- a/src/virtio/neptune/npt_resource.c
++++ b/src/virtio/neptune/npt_resource.c
+@@ -995,12 +995,14 @@ static bool
+ update_send(struct npt_ring *ring, uint64_t context_id, uint64_t resource_id,
+             uint32_t subresource,
+             const D3D11_BOX *box, uint32_t row_pitch, uint32_t depth_pitch,
+-            const uint8_t *data, uint64_t full, uint64_t copy)
++            const uint8_t *data, uint64_t full, uint64_t copy,
++            uint32_t copy_flags)
+ {
+    return npt_dispatch_resource_update(ring, context_id, resource_id,
+                                        subresource,
+                                        row_pitch, depth_pitch, box, data,
+-                                       (uint32_t)full, (uint32_t)copy);
++                                       (uint32_t)full, (uint32_t)copy,
++                                       copy_flags);
+ }
+ 
+ bool
+@@ -1009,13 +1011,14 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+                     uint32_t subresource, const D3D11_BOX *box,
+                     uint32_t row_pitch, uint32_t depth_pitch,
+                     const void *data, uint64_t full, uint64_t copy,
++                    uint32_t copy_flags,
+                     const struct npt_update_split *split)
+ {
+    if (!full || !copy || copy > full)
+       return false;
+    if (full <= NPT_RESOURCE_UPDATE_CHUNK_BYTES)
+       return update_send(ring, context_id, resource_id, subresource, box, row_pitch,
+-                         depth_pitch, data, full, copy);
++                         depth_pitch, data, full, copy, copy_flags);
+ 
+    const uint64_t cap = NPT_RESOURCE_UPDATE_CHUNK_BYTES;
+    const uint8_t *src = data;
+@@ -1023,6 +1026,13 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+     * band but the final one reads its whole footprint. */
+    const uint64_t tail = full - copy;
+    bool ok = true;
++   /* On a multi-chunk split, only the first chunk may carry COPY_DISCARD;
++    * subsequent chunks must preserve the bytes written by earlier chunks. */
++   uint32_t chunk_flags = copy_flags;
++   const uint32_t next_chunk_flags =
++      (copy_flags & 0x2u /* D3D11_COPY_DISCARD */)
++         ? ((copy_flags & ~0x2u) | 0x1u /* D3D11_COPY_NO_OVERWRITE */)
++         : copy_flags;
+ 
+    if (split && split->buffer) {
+       const uint32_t left = split->extent.left;
+@@ -1031,7 +1041,8 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+          const uint32_t r = right - l > cap ? l + (uint32_t)cap : right;
+          const D3D11_BOX b = { l, 0, 0, r, 1, 1 };
+          ok = update_send(ring, context_id, resource_id, subresource, &b, 0, 0,
+-                          src + (l - left), r - l, r - l);
++                          src + (l - left), r - l, r - l, chunk_flags);
++         chunk_flags = next_chunk_flags;
+          l = r;
+       }
+       return ok;
+@@ -1060,7 +1071,8 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+          b.back = b.front + n;
+          ok = update_send(ring, context_id, resource_id, subresource, &b, row_pitch,
+                           depth_pitch, src + (uint64_t)depth_pitch * s0, band,
+-                          last ? band - tail : band);
++                          last ? band - tail : band, chunk_flags);
++         chunk_flags = next_chunk_flags;
+       }
+       return ok;
+    }
+@@ -1083,7 +1095,8 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+                           depth_pitch,
+                           src + (uint64_t)depth_pitch * s +
+                              (uint64_t)row_pitch * r0,
+-                          band, last ? band - tail : band);
++                          band, last ? band - tail : band, chunk_flags);
++         chunk_flags = next_chunk_flags;
+       }
+    }
+    return ok;
+diff --git a/src/virtio/neptune/npt_resource.h b/src/virtio/neptune/npt_resource.h
+index 01d1ba6..bb106bd 100644
+--- a/src/virtio/neptune/npt_resource.h
++++ b/src/virtio/neptune/npt_resource.h
+@@ -206,6 +206,7 @@ bool npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+                          uint32_t subresource, const D3D11_BOX *box,
+                          uint32_t row_pitch, uint32_t depth_pitch,
+                          const void *data, uint64_t full, uint64_t copy,
++                         uint32_t copy_flags,
+                          const struct npt_update_split *split);
+ 
+ /* Texel rows covered by one row of memory: 4 for block-compressed
 diff --git a/src/virtio/neptune/npt_workaround.h b/src/virtio/neptune/npt_workaround.h
 index f34830a..7ae2de7 100644
 --- a/src/virtio/neptune/npt_workaround.h
@@ -1093,10 +1363,10 @@ index f012201..c8b628e 100644
  
 diff --git a/src/virtio/neptune/triton/tritonDDI9.c b/src/virtio/neptune/triton/tritonDDI9.c
 new file mode 100644
-index 0000000..3006da2
+index 0000000..8bbdc3d
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.c
-@@ -0,0 +1,3961 @@
+@@ -0,0 +1,4000 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -2532,15 +2802,38 @@ index 0000000..3006da2
 +                ID3D11DeviceContext1_Unmap(dev->pCtx1, res->pResource, 0);
 +                res->bufUploadedOnce = TRUE;
 +            }
-+        } else if (sub->dirtyRangeValid && sub->dirtyHi > sub->dirtyLo && sub->dirtyHi <= copyBytes) {
-+            D3D11_BOX box = { sub->dirtyLo, 0, 0, sub->dirtyHi, 1, 1 };
-+            ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, res->pResource, 0, &box, src + sub->dirtyLo, 0, 0);
 +        } else {
-+            ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, res->pResource, 0, NULL, src, 0, 0);
++            UINT copyFlags = 0;
++            if (res->isDynamic) {
++                BOOL fullRange = (!sub->dirtyRangeValid ||
++                                  (sub->dirtyLo == 0 && sub->dirtyHi == copyBytes));
++                if (sub->dirtyDiscard || (!res->bufUploadedOnce && fullRange))
++                    copyFlags = D3D11_COPY_DISCARD;
++                else if (sub->dirtyAllNoOverwrite)
++                    copyFlags = D3D11_COPY_NO_OVERWRITE;
++            }
++            if (sub->dirtyRangeValid && sub->dirtyHi > sub->dirtyLo && sub->dirtyHi <= copyBytes) {
++                D3D11_BOX box = { sub->dirtyLo, 0, 0, sub->dirtyHi, 1, 1 };
++                if (copyFlags) {
++                    ID3D11DeviceContext1_UpdateSubresource1(dev->pCtx1, res->pResource, 0, &box,
++                                                            src + sub->dirtyLo, 0, 0, copyFlags);
++                } else {
++                    ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, res->pResource, 0, &box,
++                                                           src + sub->dirtyLo, 0, 0);
++                }
++            } else if (copyFlags) {
++                ID3D11DeviceContext1_UpdateSubresource1(dev->pCtx1, res->pResource, 0, NULL,
++                                                        src, 0, 0, copyFlags);
++            } else {
++                ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, res->pResource, 0, NULL, src, 0, 0);
++            }
++            res->bufUploadedOnce = TRUE;
 +        }
 +        sub->dirty = FALSE;
 +        sub->hasDirtyRect = FALSE;
 +        sub->dirtyNoOverwrite = FALSE;
++        sub->dirtyDiscard = FALSE;
++        sub->dirtyAllNoOverwrite = FALSE;
 +        sub->dirtyRangeOff = 0;
 +        sub->dirtyRangeSize = 0;
 +        sub->dirtyRangeValid = FALSE;
@@ -4172,9 +4465,15 @@ index 0000000..3006da2
 +                    sub->dirtyRangeValid = TRUE;
 +                    sub->dirtyLo = lo;
 +                    sub->dirtyHi = hi;
-+                } else if (sub->dirtyRangeValid) {
-+                    if (lo < sub->dirtyLo) sub->dirtyLo = lo;
-+                    if (hi > sub->dirtyHi) sub->dirtyHi = hi;
++                    sub->dirtyDiscard = !!pData->Flags.Discard;
++                    sub->dirtyAllNoOverwrite = (!!pData->Flags.NoOverwrite && !pData->Flags.Discard);
++                } else {
++                    if (sub->dirtyRangeValid) {
++                        if (lo < sub->dirtyLo) sub->dirtyLo = lo;
++                        if (hi > sub->dirtyHi) sub->dirtyHi = hi;
++                    }
++                    if (!pData->Flags.NoOverwrite)
++                        sub->dirtyAllNoOverwrite = FALSE;
 +                }
 +                if (pData->Flags.NoOverwrite && pData->Flags.RangeValid && pData->Range.Size > 0) {
 +                    if (!sub->dirtyNoOverwrite) {
@@ -4256,9 +4555,15 @@ index 0000000..3006da2
 +                sub->dirtyRangeValid = TRUE;
 +                sub->dirtyLo = lo;
 +                sub->dirtyHi = hi;
-+            } else if (sub->dirtyRangeValid) {
-+                if (lo < sub->dirtyLo) sub->dirtyLo = lo;
-+                if (hi > sub->dirtyHi) sub->dirtyHi = hi;
++                sub->dirtyDiscard = !!pData->Flags.Discard;
++                sub->dirtyAllNoOverwrite = (!!pData->Flags.NoOverwrite && !pData->Flags.Discard);
++            } else {
++                if (sub->dirtyRangeValid) {
++                    if (lo < sub->dirtyLo) sub->dirtyLo = lo;
++                    if (hi > sub->dirtyHi) sub->dirtyHi = hi;
++                }
++                if (!pData->Flags.NoOverwrite)
++                    sub->dirtyAllNoOverwrite = FALSE;
 +            }
 +            if (pData->Flags.NoOverwrite && pData->Flags.RangeValid && pData->Range.Size > 0) {
 +                if (!sub->dirtyNoOverwrite) {
@@ -4351,17 +4656,17 @@ index 0000000..3006da2
 +        QueryPerformanceCounter(&now);
 +        if (pData->FlipInterval == 0 && dev->lastPresentQpc.QuadPart != 0 && dev->qpcFreq.QuadPart > 0) {
 +            double dtMs = (double)(now.QuadPart - dev->lastPresentQpc.QuadPart) * 1000.0 / (double)dev->qpcFreq.QuadPart;
-+            if (dtMs < 80.0) {
++            if (dtMs < 250.0) {
 +                if (dev->fastPresentStreak < 1000u)
 +                    dev->fastPresentStreak++;
-+            } else {
++            } else if (dtMs >= 500.0) {
 +                dev->fastPresentStreak = 0;
 +            }
-+        } else {
++        } else if (pData->FlipInterval != 0) {
 +            dev->fastPresentStreak = 0;
 +        }
 +        dev->lastPresentQpc = now;
-+        if (dev->fastPresentStreak >= 6u)
++        if (dev->fastPresentStreak >= 3u)
 +            waitPresent = FALSE;
 +    }
 +    tr9_flush_and_gate(dev, TRUE, waitPresent);
@@ -4875,24 +5180,28 @@ index 0000000..3006da2
 +
 +    /* Create ring VB / IB and constant buffers */
 +    dev->hasExternalBuffers = !!(npt_host_caps_flags() & NPT_HOST_CAP_D3D11_EXTERNAL_BUFFERS);
-+    TR9_LOG("CreateDevice hostCaps=0x%x wa=0x%x extBuf=%d",
++    dev->ringVBSize = dev->hasExternalBuffers ? TR9_RING_VB_SIZE : TR9_RING_VB_SIZE_NOEXT;
++    dev->ringIBSize = dev->hasExternalBuffers ? TR9_RING_IB_SIZE : TR9_RING_IB_SIZE_NOEXT;
++    dev->ringCBSize = dev->hasExternalBuffers ? TR9_RING_CB_SIZE : TR9_RING_CB_SIZE_NOEXT;
++    TR9_LOG("CreateDevice hostCaps=0x%x wa=0x%x extBuf=%d ring=%uK/%uK/%uK",
 +            (unsigned)npt_host_caps_flags(), (unsigned)npt_host_workaround_flags(),
-+            (int)dev->hasExternalBuffers);
++            (int)dev->hasExternalBuffers,
++            dev->ringVBSize >> 10, dev->ringIBSize >> 10, dev->ringCBSize >> 10);
 +    {
 +        D3D11_BUFFER_DESC bd;
 +        memset(&bd, 0, sizeof(bd));
 +        bd.Usage = dev->hasExternalBuffers ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
 +        bd.CPUAccessFlags = dev->hasExternalBuffers ? D3D11_CPU_ACCESS_WRITE : 0;
 +
-+        bd.ByteWidth = TR9_RING_VB_SIZE;
++        bd.ByteWidth = dev->ringVBSize;
 +        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
 +        ID3D11Device1_CreateBuffer(dev->pDev1, &bd, NULL, &dev->pRingVB);
 +
-+        bd.ByteWidth = TR9_RING_IB_SIZE;
++        bd.ByteWidth = dev->ringIBSize;
 +        bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
 +        ID3D11Device1_CreateBuffer(dev->pDev1, &bd, NULL, &dev->pRingIB);
 +
-+        bd.ByteWidth = TR9_RING_CB_SIZE;
++        bd.ByteWidth = dev->ringCBSize;
 +        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 +        ID3D11Device1_CreateBuffer(dev->pDev1, &bd, NULL, &dev->pRingCBVS);
 +        ID3D11Device1_CreateBuffer(dev->pDev1, &bd, NULL, &dev->pRingCBPS);
@@ -5060,10 +5369,10 @@ index 0000000..3006da2
 +}
 diff --git a/src/virtio/neptune/triton/tritonDDI9.h b/src/virtio/neptune/triton/tritonDDI9.h
 new file mode 100644
-index 0000000..d3069a6
+index 0000000..c2adf72
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.h
-@@ -0,0 +1,803 @@
+@@ -0,0 +1,815 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -5152,6 +5461,12 @@ index 0000000..d3069a6
 +#define TR9_RING_VB_SIZE       (4u * 1024u * 1024u)
 +#define TR9_RING_IB_SIZE       (2u * 1024u * 1024u)
 +#define TR9_RING_CB_SIZE       (4u * 1024u * 1024u)
++/* Smaller DEFAULT ring footprints for backends without host-shared external
++ * buffers (e.g. D3DMetal): UpdateSubresource1(COPY_DISCARD) renames the full
++ * buffer on wrap, so 512 KB / 256 KB avoids multi-MB MTLBuffer pool spikes. */
++#define TR9_RING_VB_SIZE_NOEXT (512u * 1024u)
++#define TR9_RING_IB_SIZE_NOEXT (256u * 1024u)
++#define TR9_RING_CB_SIZE_NOEXT (512u * 1024u)
 +#define TR9_STATIC_FAN_MAX_PRIMS 4096u
 +
 +#define TR9_PRESENT_MAX_AHEAD  3
@@ -5242,6 +5557,8 @@ index 0000000..d3069a6
 +    BOOL  hasDirtyRect;
 +    RECT  dirtyRect;
 +    BOOL  dirtyNoOverwrite;
++    BOOL  dirtyDiscard;
++    BOOL  dirtyAllNoOverwrite;
 +    UINT  dirtyRangeOff;
 +    UINT  dirtyRangeSize;
 +    BOOL  dirtyRangeValid;
@@ -5624,6 +5941,7 @@ index 0000000..d3069a6
 +    UINT                    ringIBScratchCap;
 +    UINT                    ringIBPendingOff;
 +    UINT                    ringIBPendingBytes;
++    BOOL                    ringIBPendingDiscard;
 +    ID3D11Buffer           *pStaticFanIB;
 +
 +    /* Ring dynamic CBs for per-draw float constants (slot 0 via *SetConstantBuffers1) */
@@ -5635,6 +5953,9 @@ index 0000000..d3069a6
 +    UINT                    lastVsCbFirstConst;
 +    UINT                    lastVsCbNumConsts;
 +    ID3D11Buffer           *pRingCBPS;
++    UINT                    ringVBSize;
++    UINT                    ringIBSize;
++    UINT                    ringCBSize;
 +    UINT                    ringCBPSOffset;
 +    BOOL                    ringCBPSPrimed;
 +    BYTE                   *ringCBPSExtPtr;
@@ -10251,10 +10572,10 @@ index 0000000..47e62a5
 +#endif /* TRITON_DDI9_SM4_H_INCLUDED */
 diff --git a/src/virtio/neptune/triton/tritonDDI9_state.c b/src/virtio/neptune/triton/tritonDDI9_state.c
 new file mode 100644
-index 0000000..2277ca8
+index 0000000..ac4105d
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9_state.c
-@@ -0,0 +1,3313 @@
+@@ -0,0 +1,3329 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -12191,15 +12512,20 @@ index 0000000..2277ca8
 +
 +static BOOL tr9_ring_alloc_vb(TRITON_DEVICE9 *dev, const void *data, UINT bytes, UINT *outOffset)
 +{
-+    if (!dev->pRingVB || bytes == 0 || bytes > TR9_RING_VB_SIZE) return FALSE;
++    const UINT ringSize = dev->ringVBSize ? dev->ringVBSize : TR9_RING_VB_SIZE;
++    if (!dev->pRingVB || bytes == 0 || bytes > ringSize) return FALSE;
 +    UINT aligned = (bytes + 15u) & ~15u;
 +    dev->nRingVbAlloc++;
 +    if (!dev->hasExternalBuffers) {
-+        if (dev->ringVBOffset + aligned > TR9_RING_VB_SIZE)
++        BOOL discard = (!dev->ringVBPrimed || dev->ringVBOffset + aligned > ringSize);
++        if (discard) {
 +            dev->ringVBOffset = 0;
++            dev->ringVBPrimed = TRUE;
++        }
 +        D3D11_BOX box = { dev->ringVBOffset, 0, 0, dev->ringVBOffset + bytes, 1, 1 };
-+        ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, (ID3D11Resource *)dev->pRingVB,
-+                                               0, &box, data, 0, 0);
++        ID3D11DeviceContext1_UpdateSubresource1(dev->pCtx1, (ID3D11Resource *)dev->pRingVB,
++                                                0, &box, data, 0, 0,
++                                                discard ? D3D11_COPY_DISCARD : D3D11_COPY_NO_OVERWRITE);
 +        *outOffset = dev->ringVBOffset;
 +        dev->ringVBOffset += aligned;
 +        return TRUE;
@@ -12207,9 +12533,9 @@ index 0000000..2277ca8
 +    if (!dev->ringVBPrimed) {
 +        tr9_ring_prime(dev, dev->pRingVB);
 +        dev->ringVBPrimed = TRUE;
-+        dev->ringVBOffset = TR9_RING_VB_SIZE;
++        dev->ringVBOffset = ringSize;
 +    }
-+    if (dev->ringVBOffset + aligned <= TR9_RING_VB_SIZE) {
++    if (dev->ringVBOffset + aligned <= ringSize) {
 +        if (dev->ringVBExtPtr) {
 +            memcpy(dev->ringVBExtPtr + dev->ringVBOffset, data, bytes);
 +        } else {
@@ -12240,7 +12566,8 @@ index 0000000..2277ca8
 +
 +static BOOL tr9_ring_alloc_ib(TRITON_DEVICE9 *dev, UINT bytes, void **ppMapped, UINT *outOffset)
 +{
-+    if (!dev->pRingIB || bytes == 0 || bytes > TR9_RING_IB_SIZE) return FALSE;
++    const UINT ringSize = dev->ringIBSize ? dev->ringIBSize : TR9_RING_IB_SIZE;
++    if (!dev->pRingIB || bytes == 0 || bytes > ringSize) return FALSE;
 +    UINT aligned = (bytes + 15u) & ~15u;
 +    dev->nRingIbAlloc++;
 +    if (!dev->hasExternalBuffers) {
@@ -12253,12 +12580,16 @@ index 0000000..2277ca8
 +            dev->ringIBScratch = nb;
 +            dev->ringIBScratchCap = newCap;
 +        }
-+        if (dev->ringIBOffset + aligned > TR9_RING_IB_SIZE)
++        BOOL discard = (!dev->ringIBPrimed || dev->ringIBOffset + aligned > ringSize);
++        if (discard) {
 +            dev->ringIBOffset = 0;
++            dev->ringIBPrimed = TRUE;
++        }
 +        *ppMapped = dev->ringIBScratch;
 +        *outOffset = dev->ringIBOffset;
 +        dev->ringIBPendingOff = dev->ringIBOffset;
 +        dev->ringIBPendingBytes = bytes;
++        dev->ringIBPendingDiscard = discard;
 +        dev->ringIBMapped = TRUE;
 +        dev->ringIBOffset += aligned;
 +        return TRUE;
@@ -12266,9 +12597,9 @@ index 0000000..2277ca8
 +    if (!dev->ringIBPrimed) {
 +        tr9_ring_prime(dev, dev->pRingIB);
 +        dev->ringIBPrimed = TRUE;
-+        dev->ringIBOffset = TR9_RING_IB_SIZE;
++        dev->ringIBOffset = ringSize;
 +    }
-+    if (dev->ringIBOffset + aligned <= TR9_RING_IB_SIZE) {
++    if (dev->ringIBOffset + aligned <= ringSize) {
 +        if (dev->ringIBExtPtr) {
 +            *ppMapped = dev->ringIBExtPtr + dev->ringIBOffset;
 +            dev->ringIBMapped = FALSE;
@@ -12307,11 +12638,14 @@ index 0000000..2277ca8
 +                dev->ringIBPendingOff, 0, 0,
 +                dev->ringIBPendingOff + dev->ringIBPendingBytes, 1, 1
 +            };
-+            ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, (ID3D11Resource *)dev->pRingIB,
-+                                                   0, &box, dev->ringIBScratch, 0, 0);
++            ID3D11DeviceContext1_UpdateSubresource1(
++                dev->pCtx1, (ID3D11Resource *)dev->pRingIB,
++                0, &box, dev->ringIBScratch, 0, 0,
++                dev->ringIBPendingDiscard ? D3D11_COPY_DISCARD : D3D11_COPY_NO_OVERWRITE);
 +        }
 +        dev->ringIBMapped = FALSE;
 +        dev->ringIBPendingBytes = 0;
++        dev->ringIBPendingDiscard = FALSE;
 +        return;
 +    }
 +    ID3D11DeviceContext1_Unmap(dev->pCtx1, (ID3D11Resource *)dev->pRingIB, 0);
@@ -12341,10 +12675,11 @@ index 0000000..2277ca8
 +                               const void *data, UINT numConsts,
 +                               UINT *pFirstConstOut, UINT *pWrapCount)
 +{
++    const UINT ringSize = dev->ringCBSize ? dev->ringCBSize : TR9_RING_CB_SIZE;
 +    if (!pRing || numConsts == 0) return FALSE;
 +    UINT alignedConsts = (numConsts + 15u) & ~15u;
 +    UINT bytes = alignedConsts * 16u;
-+    if (bytes > TR9_RING_CB_SIZE) return FALSE;
++    if (bytes > ringSize) return FALSE;
 +
 +    if (!dev->hasExternalBuffers) {
 +        FLOAT padBuf[TR9_MAX_VS_CONST_F * 4];
@@ -12355,13 +12690,15 @@ index 0000000..2277ca8
 +                   (size_t)(alignedConsts - numConsts) * 16u);
 +            srcData = padBuf;
 +        }
-+        if (*pOffset + bytes > TR9_RING_CB_SIZE) {
++        BOOL discard = (!*pPrimed || *pOffset + bytes > ringSize);
++        if (discard) {
++            if (*pPrimed && pWrapCount) (*pWrapCount)++;
 +            *pOffset = 0;
-+            if (pWrapCount) (*pWrapCount)++;
 +        }
 +        D3D11_BOX box = { *pOffset, 0, 0, *pOffset + bytes, 1, 1 };
-+        ID3D11DeviceContext1_UpdateSubresource(dev->pCtx1, (ID3D11Resource *)pRing,
-+                                               0, &box, srcData, 0, 0);
++        ID3D11DeviceContext1_UpdateSubresource1(dev->pCtx1, (ID3D11Resource *)pRing,
++                                                0, &box, srcData, 0, 0,
++                                                discard ? D3D11_COPY_DISCARD : D3D11_COPY_NO_OVERWRITE);
 +        *pPrimed = TRUE;
 +        *pFirstConstOut = (*pOffset) >> 4;
 +        *pOffset += bytes;
@@ -12371,10 +12708,10 @@ index 0000000..2277ca8
 +    if (!*pPrimed) {
 +        tr9_ring_prime(dev, pRing);
 +        *pPrimed = TRUE;
-+        *pOffset = TR9_RING_CB_SIZE;
++        *pOffset = ringSize;
 +    }
 +
-+    if (*pOffset + bytes <= TR9_RING_CB_SIZE) {
++    if (*pOffset + bytes <= ringSize) {
 +        if (*ppExtPtr) {
 +            memcpy(*ppExtPtr + *pOffset, data, (size_t)numConsts * 16u);
 +        } else {

@@ -2079,7 +2079,7 @@ void emit_x87_fstp_cvttsd2si(const Insn *in, int dst_gpr) {
     Addr fa = addr_prepare(in, 8);
     x87_vldst(3, false, V_S0, fa);
     emit_pop_st0(S3);
-    E(0x1E694000u | ((u32)V_S0 << 5) | (u32)V_S0);   // frint32z d24, d24
+    E(0x1E684000u | ((u32)V_S0 << 5) | (u32)V_S0);   // frint32z d24, d24
     E(0x1E780000u | ((u32)V_S0 << 5) | (u32)dst_gpr); // fcvtzs w_dst, d24
     u32 *done = tr_cc;
     b_rel(0);
@@ -2088,11 +2088,11 @@ void emit_x87_fstp_cvttsd2si(const Insn *in, int dst_gpr) {
     E(0x4F00E400u | V_MEM);
     emit_ad_from_in(in);
     call_monitor(in);
-    ldst(1, 8, S0, (Addr){.base = AD});
-    ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+    ldst(0, 8, S0, (Addr){.base = AD});
+    ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     emit_slow_sync_sw();
     fmov_d_x(V_S0, S0);
-    E(0x1E694000u | ((u32)V_S0 << 5) | (u32)V_S0);
+    E(0x1E684000u | ((u32)V_S0 << 5) | (u32)V_S0);
     E(0x1E780000u | ((u32)V_S0 << 5) | (u32)dst_gpr);
     patch_b(done);
     tr_ad_page = ~0ULL;
@@ -2392,7 +2392,7 @@ static void xf_sync_w8_w9(X87FoldState *xf) {
         u32 diff = (u32)(xf->cur_top ^ xf->committed_top);
         if (xf->cur_top == 0) {
             bfi(0, 8, XZR, 0, 3);
-        } else if (diff && logimm(diff, 0, &enc)) {
+        } else if (xf->committed_top < 8 && diff && logimm(diff, 0, &enc)) {
             E(0x12000000u | (2u << 29) | enc | (8u << 5) | 8u); // eor w8, w8, #top_diff
         } else {
             movimm(S1, xf->cur_top);
@@ -3501,8 +3501,7 @@ static u16 int_written_gpr_mask(const Insn *in) {
             if (in->sub == ALU_CMP || in->sub == ALU_TEST)
                 return 0;
             /* fallthrough */
-        case OP_MOV: case OP_MOVZX: case OP_MOVSX: case OP_LEA:
-        case OP_CMOV: case OP_SETCC: case OP_BSF: case OP_BSR: case OP_MOVBE: {
+        case OP_MOV: case OP_MOVBE: {
             if (!in->to_reg && !in->rm_reg) return 0;
             int r = in->to_reg ? in->reg : in->rm;
             bool hi = in->to_reg ? in->high_reg : in->high_rm;
@@ -3511,7 +3510,10 @@ static u16 int_written_gpr_mask(const Insn *in) {
                 m |= (u16)(1u << (r - 4));
             return m;
         }
-        case OP_INCDEC: case OP_NEG: case OP_NOT: case OP_SHIFT: {
+        case OP_MOVZX: case OP_MOVSX: case OP_LEA:
+        case OP_CMOV: case OP_BSF: case OP_BSR:
+            return (u16)(1u << (in->reg & 15));
+        case OP_SETCC: case OP_INCDEC: case OP_NEG: case OP_NOT: case OP_SHIFT: {
             if (!in->rm_reg) return 0;
             u16 m = (u16)(1u << (in->rm & 15));
             if (in->high_rm && in->sz == 1 && in->rm >= 4 && in->rm < 8)
@@ -3576,14 +3578,17 @@ static void emit_x87_fold_fast_span(const Insn *list, int idx, int end, const u8
             xf_sync_regs(&xf);
             u32 flag_va = (u32)in->imm, flag_pg = flag_va & ~0xfffu;
             bool flag_pg_cached = false;
-            for (int p = 0; p < pg_n; p++) {
-                if (pgs[p] == flag_pg) { flag_pg_cached = true; break; }
+            if ((flag_va & 0xfffu) + 4u <= 0x1000u) {
+                for (int p = 0; p < pg_n; p++) {
+                    if (pgs[p] == flag_pg) { flag_pg_cached = true; break; }
+                }
             }
             if (!flag_pg_cached) {
                 xf_sync_w8_w9(&xf);
                 if (pcm_cb)
                     pcm_cb(pcm_ctx, in->rip);
-                x87_pg_cache_add(flag_pg, pgs, &pg_n, &pg_next);
+                if ((flag_va & 0xfffu) + 4u <= 0x1000u)
+                    x87_pg_cache_add(flag_pg, pgs, &pg_n, &pg_next);
             }
             movimm(S0, flag_va);
             ldst(1, 4, S0, (Addr){.base = S0});
@@ -3595,7 +3600,7 @@ static void emit_x87_fold_fast_span(const Insn *list, int idx, int end, const u8
             tbz(1, S1, 31, 0);            // tbnz w17, #31, to_cold2 (negative iff < 24)
 
             int d0 = 8 + xf.cur_top;
-            E(0x1E694000u | ((u32)d0 << 5) | V_S0);   // frint32z d24, d0
+            E(0x1E684000u | ((u32)d0 << 5) | V_S0);   // frint32z d24, d0
             E(0x1E780000u | ((u32)V_S0 << 5) | 0u);  // fcvtzs w0 (EAX), d24
             u32 *done = tr_cc;
             b_rel(0);
@@ -3629,8 +3634,8 @@ static void emit_x87_fold_fast_span(const Insn *list, int idx, int end, const u8
         } else {
             const Insn *ii = &list[k];
             bool simple_mov = ii->op == OP_MOV && ii->sz == 4 && !ii->high_reg && !ii->high_rm &&
-                              (ii->rm_reg || ii->no_index) && ii->seg == 0 && !ii->addr16 && !ii->riprel &&
-                              !(ii->no_base && ii->no_index);
+                              ii->seg == 0 && !ii->addr16 && !ii->riprel &&
+                              (ii->rm_reg || (!ii->no_base && ii->no_index && x87_disp_fits_arm_imm(ii->disp, 4)));
             emit_int(ii, live_after[k]);
             if (zext8) *zext8 = 0;
             if (zext16) *zext16 = 0;

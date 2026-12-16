@@ -1817,7 +1817,14 @@ static void do_fx(bool save) {
         c->mm[p] = get32(r) | (u64)get32(r + 4) << 32;
         c->fp_exp[p] = (u16)get16(r + 8);
     }
-    mon_fp_restore(area + 160);
+    if (c->compat) {
+        u8 tmp_xmm[256];
+        mon_fp_save(tmp_xmm);
+        memcpy(tmp_xmm, area + 160, 128);
+        mon_fp_restore(tmp_xmm);
+    } else {
+        mon_fp_restore(area + 160);
+    }
     c->x87_fast &= ~0xFFu;
     mxcsr_apply(mx);
     x87_fast_sync();

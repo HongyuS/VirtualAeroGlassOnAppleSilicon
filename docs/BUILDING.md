@@ -17,14 +17,14 @@ All external GPU and Windows driver components are pinned to exact commits and c
 
 | Component | Upstream Repository | Pinned Commit | Branch / Tag | License | Canonical Patch |
 |---|---|---|---|---|---|
-| **ANGLE** | `utmapp/WebKit` (`Source/ThirdParty/ANGLE`) | `6a7f464047e` | `main` | BSD-3-Clause | — |
-| **libepoxy** | `utmapp/libepoxy` | `15d904dcb1d` | `macos-venus` | MIT | — |
-| **DXMT** | `3Shain/dxmt` | `ca4f7fb1865` | `v0.81` | LGPL-2.1-or-later | [`dxmt-utm-native-abi.patch`](../Source/vendor/patches/dxmt-utm-native-abi.patch) → [`dxmt-win7-stability-rgb32.patch`](../Source/vendor/patches/dxmt-win7-stability-rgb32.patch) |
-| **d3dmetal-native** | `utmapp/d3dmetal-native` | `af1ee171071` | `main` | MIT | [`d3dmetal-native-arm64-d3dm4.patch`](../Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch) |
-| **virglrenderer** | `utmapp/virglrenderer` | `dd0652b13e5` | `macos-next` | MIT | [`virglrenderer-metal-shared-shm.patch`](../Source/vendor/patches/virglrenderer-metal-shared-shm.patch) |
-| **WDDM KMD** | `utmapp/viogpu-wddm` | `d25bb08c4a9` | `neptune` | BSD-3-Clause | [`viogpu-wddm-win7-wddm11.patch`](../Source/vendor/patches/viogpu-wddm-win7-wddm11.patch) |
-| **Triton / Neptune UMD** | `utmapp/mesa` | `68b837cda82` | `neptune` | MIT | [`mesa-triton-win7-ddi.patch`](../Source/vendor/patches/mesa-triton-win7-ddi.patch) |
-| **Wine DX Tests *(optional)*** | `wine-mirror/wine` | `db11d0fe6a1` | `wine-11.0` | LGPL-2.1-or-later | Fetched on demand by `build-wine-dx-tests.py` (never committed or bundled) |
+| **ANGLE** | [utmapp/WebKit](https://github.com/utmapp/WebKit) (`Source/ThirdParty/ANGLE`) | [6a7f464047e](https://github.com/utmapp/WebKit/commit/6a7f464047e2f6f2b65fe315aaad5d1ff3229cb7) | `main` | BSD-3-Clause | — |
+| **libepoxy** | [utmapp/libepoxy](https://github.com/utmapp/libepoxy) | [15d904dcb1d](https://github.com/utmapp/libepoxy/commit/15d904dcb1d5a8d626ffe11e8f3339499d6f7b09) | `macos-venus` | MIT | — |
+| **DXMT** | [HongyuS/dxmt](https://github.com/HongyuS/dxmt) *(fork of [3Shain/dxmt](https://github.com/3Shain/dxmt) + [utmapp/dxmt](https://github.com/utmapp/dxmt))* | [a6921addf2d](https://github.com/HongyuS/dxmt/commit/a6921addf2d0c5b09de12cb2421fbfdc0acb4e0b) | [neptune](https://github.com/HongyuS/dxmt/tree/neptune) | LGPL-2.1-or-later | — *(maintained in LGPL fork)* |
+| **d3dmetal-native** | [utmapp/d3dmetal-native](https://github.com/utmapp/d3dmetal-native) | [af1ee171071](https://github.com/utmapp/d3dmetal-native/commit/af1ee1710711fadff41dead87960d0f1336c1047) | `main` | MIT | [`d3dmetal-native-arm64-d3dm4.patch`](../Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch) |
+| **virglrenderer** | [utmapp/virglrenderer](https://github.com/utmapp/virglrenderer) | [dd0652b13e5](https://github.com/utmapp/virglrenderer/commit/dd0652b13e589c4c124ea79123a3adcd85173f4f) | `macos-next` | MIT | [`virglrenderer-metal-shared-shm.patch`](../Source/vendor/patches/virglrenderer-metal-shared-shm.patch) |
+| **WDDM KMD** | [utmapp/viogpu-wddm](https://github.com/utmapp/viogpu-wddm) | [d25bb08c4a9](https://github.com/utmapp/viogpu-wddm/commit/d25bb08c4a9cfb034f4db9ea9e2982a8be02e86b) | `neptune` | BSD-3-Clause | [`viogpu-wddm-win7-wddm11.patch`](../Source/vendor/patches/viogpu-wddm-win7-wddm11.patch) |
+| **Triton / Neptune UMD** | [utmapp/mesa](https://github.com/utmapp/mesa) | [68b837cda82](https://github.com/utmapp/mesa/commit/68b837cda82b83e4778f60dc40b471b0545ea9c3) | `neptune` | MIT | [`mesa-triton-win7-ddi.patch`](../Source/vendor/patches/mesa-triton-win7-ddi.patch) |
+| **Wine DX Tests *(optional)*** | [wine-mirror/wine](https://github.com/wine-mirror/wine) | [db11d0fe6a1](https://github.com/wine-mirror/wine/commit/db11d0fe6a169c457e23d007e20404643d067aa8) | [wine-11.0](https://github.com/wine-mirror/wine/tree/wine-11.0) | LGPL-2.1-or-later | Fetched on demand by `build-wine-dx-tests.py` (never committed or bundled) |
 
 ---
 
@@ -80,7 +80,7 @@ Run [`Source/scripts/build-host-runtime.py`](../Source/scripts/build-host-runtim
 python3 Source/scripts/build-host-runtime.py
 ```
 
-This fetches and patches `ANGLE`, `libepoxy`, `DXMT v0.81`, `d3dmetal-native` (MIT bridge shim), and `virglrenderer`, builds `Source/HybridHypervisor`, and configures + builds `qemu-system-x86_64` and `qemu-img` in `Source/Build/QEMU-arm64/`.
+This fetches and patches `ANGLE`, `libepoxy`, **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt)), `d3dmetal-native` (MIT bridge shim), and `virglrenderer`, builds `Source/HybridHypervisor`, and configures + builds `qemu-system-x86_64` and `qemu-img` in `Source/Build/QEMU-arm64/`.
 
 You can also rebuild a single component via `--component`:
 ```bash
