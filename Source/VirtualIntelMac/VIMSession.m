@@ -215,7 +215,8 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
         NSString *name=machine.name;
         self.guest=guest;self.machineURL=machine.URL;self.wantsLayer=YES;self.layer.masksToBounds=YES;
         NSImage *image=VIMLibraryThumbnailForMachine(machine);
-        self.wallpaper=[NSImageView imageViewWithImage:image];
+        self.wallpaper=[NSImageView new];
+        self.wallpaper.image=image;
         self.wallpaper.imageScaling=NSImageScaleProportionallyUpOrDown;
         // This presentation is frame-laid-out, not a sizing contract for the
         // window. Neither wallpaper size nor a capped proportional Play button
@@ -236,7 +237,8 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
             product=VIMGuestIconImage(guest);
         else if(!product&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest])
             product=[NSImage imageNamed:[guest stringByAppendingString:@"Roundel"]];
-        self.mark=[NSImageView imageViewWithImage:product?:NSApp.applicationIconImage];
+        self.mark=[NSImageView new];
+        self.mark.image=product?:NSApp.applicationIconImage;
         self.mark.imageScaling=NSImageScaleProportionallyUpOrDown;[self addSubview:self.mark];
         self.nameField=[NSTextField labelWithString:name];self.nameField.font=[NSFont systemFontOfSize:38 weight:NSFontWeightLight];
         self.nameField.textColor=NSColor.labelColor;self.nameField.lineBreakMode=NSLineBreakByTruncatingTail;
