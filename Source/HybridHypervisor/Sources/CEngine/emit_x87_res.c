@@ -547,6 +547,27 @@ static void load_m80_fast(const Insn *in) {
         tr_ad_page = ~0ULL;
 }
 
+// Store 80-bit value (mm_reg, exp_reg) to [AD]. When straddling a 4KB page boundary
+// ((AD & 0xfff) + 9 >= 4096), probe [AD] (lower page) and [AD+9] (upper page) writable
+// before mutating memory so neither lower-page nor upper-page #PF leaves partial writes.
+// Preserves NZCV on both same-page and cross-page paths.
+static void emit_store80_at_ad(int mm_reg, int exp_reg, int tmp_reg) {
+    Addr a = {.base = AD}, hi = {.base = AD, .imm = 8}, last = {.base = AD, .imm = 9};
+    u32 enc;
+    logimm(0xfff, 0, &enc);
+    E(0x12000000u | enc | (u32)AD << 5 | (u32)tmp_reg);
+    add_imm(0, 0, 0, tmp_reg, tmp_reg, 9);
+    u32 *same_page = tr_cc;
+    tbz(0, tmp_reg, 12, 0);
+    ldst(1, 1, tmp_reg, a);
+    ldst(0, 1, tmp_reg, a);
+    ldst(1, 1, tmp_reg, last);
+    ldst(0, 1, tmp_reg, last);
+    *same_page |= ((u32)(tr_cc - same_page) & 0x3fffu) << 5;
+    ldst(0, 2, exp_reg, hi);
+    ldst(0, 8, mm_reg, a);
+}
+
 // Fast EL0 FSTP m80 (DB /7): preserves exact 80-bit mm[]/fp_exp[] when fp_d_valid bit is clear.
 static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
     SlowList sl = {.n = 0};
@@ -606,23 +627,16 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
     patch_b(do_store);
     patch_b(do_store_zero);
     if (tr_x87_resident) {
-        mov_reg(0, S3, S0); // preserve p0 across addr_prepare/ldst/emit_pop_st0
-        mov_reg(1, S0, S4); // S0/S1 never clobbered by addr_prepare or ldst
+        mov_reg(0, S3, S0); // preserve p0 across emit_ad_from_in / emit_store80_at_ad / emit_pop_st0
+        mov_reg(1, S0, S4); // S0/S1 never clobbered by emit_ad_from_in
         mov_reg(0, S1, S5);
-        Addr fa = addr_prepare(in, 8);
-        ldst(0, 8, S0, fa);
-        if (!fa.reg_form) {
-            Addr fhi = fa;
-            fhi.imm += 8;
-            ldst(0, 2, S1, fhi);
-        } else {
-            emit_ad_from_in(in);
-            ldst(0, 2, S1, (Addr){.base = AD, .imm = 8});
-        }
+        emit_ad_from_in(in);
+        emit_store80_at_ad(S0, S1, S2);
         emit_pop_st0(S3);
     } else {
-        ldst(0, 8, S4, a);
-        ldst(0, 2, S5, hi);
+        (void)a;
+        (void)hi;
+        emit_store80_at_ad(S4, S5, S2);
         emit_pop_st0(S0);
     }
     u32 *done = tr_cc;
@@ -634,8 +648,7 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
         emit_ad_from_in(in);
     }
     call_monitor(in);
-    ldst(0, 8, S0, a);
-    ldst(0, 2, S1, hi);
+    emit_store80_at_ad(S0, S1, S2);
     ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     emit_slow_sync_sw();
     patch_b(done);
@@ -2057,8 +2070,7 @@ void emit_x87_res(const Insn *in) {
             ldst(0, 8, S0, a);
             break;
         case STORE80:
-            ldst(0, 8, S0, a);
-            ldst(0, 2, S1, hi);
+            emit_store80_at_ad(S0, S1, S2);
             break;
         default:
             break;
