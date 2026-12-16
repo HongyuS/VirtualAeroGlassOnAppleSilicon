@@ -17,14 +17,10 @@
     "patch": null
   },
   "dxmt": {
-    "url": "https://github.com/3Shain/dxmt.git",
-    "commit": "ca4f7fb1865e8b5bf4e09026ed1763898b2e6709",
-    "branch": "v0.81",
-    "tag": "v0.81",
-    "patches": [
-      "Source/vendor/patches/dxmt-utm-native-abi.patch",
-      "Source/vendor/patches/dxmt-win7-stability-rgb32.patch"
-    ]
+    "url": "https://github.com/HongyuS/dxmt.git",
+    "commit": "a6921addf2d0c5b09de12cb2421fbfdc0acb4e0b",
+    "branch": "neptune",
+    "patch": null
   },
   "d3dmetal_native": {
     "url": "https://github.com/utmapp/d3dmetal-native.git",

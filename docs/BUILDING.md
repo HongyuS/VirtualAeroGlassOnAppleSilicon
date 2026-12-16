@@ -19,7 +19,7 @@ All external GPU and Windows driver components are pinned to exact commits and c
 |---|---|---|---|---|---|
 | **ANGLE** | `utmapp/WebKit` (`Source/ThirdParty/ANGLE`) | `6a7f464047e` | `main` | BSD-3-Clause | — |
 | **libepoxy** | `utmapp/libepoxy` | `15d904dcb1d` | `macos-venus` | MIT | — |
-| **DXMT** | `3Shain/dxmt` | `ca4f7fb1865` | `v0.81` | LGPL-2.1-or-later | [`dxmt-utm-native-abi.patch`](../Source/vendor/patches/dxmt-utm-native-abi.patch) → [`dxmt-win7-stability-rgb32.patch`](../Source/vendor/patches/dxmt-win7-stability-rgb32.patch) |
+| **DXMT** | `HongyuS/dxmt` *(fork of `3Shain/dxmt` + `utmapp/dxmt`)* | `a6921addf2d` | `neptune` | LGPL-2.1-or-later | — *(maintained in LGPL fork)* |
 | **d3dmetal-native** | `utmapp/d3dmetal-native` | `af1ee171071` | `main` | MIT | [`d3dmetal-native-arm64-d3dm4.patch`](../Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch) |
 | **virglrenderer** | `utmapp/virglrenderer` | `dd0652b13e5` | `macos-next` | MIT | [`virglrenderer-metal-shared-shm.patch`](../Source/vendor/patches/virglrenderer-metal-shared-shm.patch) |
 | **WDDM KMD** | `utmapp/viogpu-wddm` | `d25bb08c4a9` | `neptune` | BSD-3-Clause | [`viogpu-wddm-win7-wddm11.patch`](../Source/vendor/patches/viogpu-wddm-win7-wddm11.patch) |
