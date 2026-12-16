@@ -5,7 +5,7 @@
 @interface WheelEvent : NSEvent
 @property CGFloat x,y,pointsX,pointsY;
 @property BOOL precise,inverted;
-@property NSEventPhase gesturePhase;
+@property NSEventPhase gesturePhase,momentum;
 @end
 @implementation WheelEvent
 - (CGFloat)deltaX{return self.x;}
@@ -15,6 +15,7 @@
 - (BOOL)hasPreciseScrollingDeltas{return self.precise;}
 - (BOOL)isDirectionInvertedFromDevice{return self.inverted;}
 - (NSEventPhase)phase{return self.gesturePhase;}
+- (NSEventPhase)momentumPhase{return self.momentum;}
 @end
 static void CheckPair(NSArray *events,NSUInteger offset,NSString *button) {
     for(NSUInteger i=0;i<2;i++) {
@@ -37,8 +38,15 @@ int main(void) {@autoreleasepool {
     NSCAssert(events.count==6&&requests==1,@"Diagonal motion sends both axes in one transport request");
     CheckPair(events,0,@"wheel-right");CheckPair(events,2,@"wheel-right");CheckPair(events,4,@"wheel-up");
     [events removeAllObjects];event.inverted=YES;
-    NSCAssert(event.isDirectionInvertedFromDevice,@"Fixture inversion must be enabled");[view scrollWheel:event];
+    NSCAssert(event.isDirectionInvertedFromDevice,@"Fixture inversion must be enabled");
+    // Windows / pre-Lion guests default to guestHasNaturalScrolling=NO and preserve host direction.
+    [view scrollWheel:event];
+    CheckPair(events,0,@"wheel-right");CheckPair(events,4,@"wheel-up");
+    // Lion+ guests apply guest-side Natural Scrolling, so host Natural Scrolling is un-inverted once.
+    [events removeAllObjects];view.guestHasNaturalScrolling=YES;
+    [view scrollWheel:event];
     CheckPair(events,0,@"wheel-left");CheckPair(events,4,@"wheel-down");
+    view.guestHasNaturalScrolling=NO;
     [events removeAllObjects];event.precise=NO;event.inverted=NO;event.pointsX=1;event.pointsY=-1;
     [view scrollWheel:event];NSCAssert(events.count==4,@"Discrete wheel uses scrolling deltas, not precise-device fields");
     NSCAssert(!event.hasPreciseScrollingDeltas&&event.scrollingDeltaX==1&&event.scrollingDeltaY==-1,@"Fixture discrete values");
