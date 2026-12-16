@@ -62,6 +62,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)startAgain:(id)sender;
 - (IBAction)shutdown:(id)sender;
 - (IBAction)forceStop:(id)sender;
+- (void)syncWindowsRefreshRate;
 - (IBAction)showInstallationGuide:(id)sender;
 - (IBAction)showSessionDetails:(id)sender;
 - (IBAction)finishGraphicsSetup:(id)sender;

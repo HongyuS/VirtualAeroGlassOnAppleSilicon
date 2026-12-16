@@ -85,6 +85,15 @@
 @property NSUInteger cursorGlyphUpdates;
 @property NSUInteger cursorVisibilityUpdates;
 @property NSUInteger cursorReassertCount;
+@property(nonatomic, readwrite) NSUInteger cursorSetCount;
+@property BOOL hasCachedCursorState;
+@property BOOL cachedCursorInsideGuest;
+@property BOOL cachedCursorActive;
+@property BOOL cachedCursorRelative;
+@property BOOL cachedCursorHidden;
+@property(weak) NSCursor *cachedAppliedCursor;
+@property NSInteger cachedCursorPixelX;
+@property NSInteger cachedCursorPixelY;
 @property NSData *cursorPixels;
 @property NSSize cursorSize;
 @property NSPoint cursorHotspot;
@@ -103,6 +112,8 @@
 @property id occlusionObserver;
 @property id miniaturizeObserver;
 @property id deminiaturizeObserver;
+@property id screenParamsObserver;
+@property id windowScreenObserver;
 @property BOOL hasReportedWindowVisibility;
 @property BOOL lastReportedWindowVisibility;
 @property(nonatomic,strong) CADisplayLink *promotionDisplayLink API_AVAILABLE(macos(14.0));
@@ -449,8 +460,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         }];
         self.appBecomeActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf captureInput];[weakSelf refreshNativeCursor];}];
         self.appResignActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];}];
-        self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf setHostCursorHidden:NO];}];
+        self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){weakSelf.hasCachedCursorState=NO;[weakSelf setHostCursorHidden:NO];}];
         self.menuEndTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
+        self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf handleScreenChanged];}];
     }
     return self;
 }
@@ -466,6 +478,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.occlusionObserver){[NSNotificationCenter.defaultCenter removeObserver:self.occlusionObserver];self.occlusionObserver=nil;}
     if(self.miniaturizeObserver){[NSNotificationCenter.defaultCenter removeObserver:self.miniaturizeObserver];self.miniaturizeObserver=nil;}
     if(self.deminiaturizeObserver){[NSNotificationCenter.defaultCenter removeObserver:self.deminiaturizeObserver];self.deminiaturizeObserver=nil;}
+    if(self.windowScreenObserver){[NSNotificationCenter.defaultCenter removeObserver:self.windowScreenObserver];self.windowScreenObserver=nil;}
     if(!self.window)[self setHostCursorHidden:NO];
     [self updatePromotionDisplayLink];
     if(self.window) {
@@ -476,9 +489,33 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         self.occlusionObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
         self.miniaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidMiniaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
         self.deminiaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidDeminiaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
+        self.windowScreenObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeScreenNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf handleScreenChanged];}];
     }
     [self updateWindowVisibility];
     [self refreshNativeCursor];
+}
+- (void)handleScreenChanged {
+    if(self.autoRefreshRate) {
+        _targetRefreshRateHz=[self currentHostRefreshHz];
+    }
+    [self updatePromotionDisplayLink];
+    [self updateWindowVisibility];
+}
+- (uint32_t)currentHostRefreshHz {
+    NSScreen *screen=self.window.screen?:NSScreen.mainScreen;
+    NSInteger raw=60;
+    if(@available(macOS 12.0,*)) {
+        if(screen) {
+            raw=screen.maximumFramesPerSecond;
+            if((raw<24||raw>240)&&screen.minimumRefreshInterval>0.001&&screen.minimumRefreshInterval<0.1) {
+                raw=(NSInteger)llround(1.0/screen.minimumRefreshInterval);
+            }
+        }
+    }
+    if(raw<24||raw>240)raw=60;
+    if(!self.autoRefreshRate&&_targetRefreshRateHz>=24&&_targetRefreshRateHz<=240)raw=MIN(raw,(NSInteger)_targetRefreshRateHz);
+    if(raw<24)raw=24;
+    return (uint32_t)raw;
 }
 - (BOOL)isWindowVisiblyPresented {
     NSWindow *window=self.window;
@@ -519,6 +556,8 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.occlusionObserver)[NSNotificationCenter.defaultCenter removeObserver:self.occlusionObserver];
     if(self.miniaturizeObserver)[NSNotificationCenter.defaultCenter removeObserver:self.miniaturizeObserver];
     if(self.deminiaturizeObserver)[NSNotificationCenter.defaultCenter removeObserver:self.deminiaturizeObserver];
+    if(self.windowScreenObserver)[NSNotificationCenter.defaultCenter removeObserver:self.windowScreenObserver];
+    if(self.screenParamsObserver)[NSNotificationCenter.defaultCenter removeObserver:self.screenParamsObserver];
     if(self.appBecomeActiveObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appBecomeActiveObserver];
     if(self.appResignActiveObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appResignActiveObserver];
     if(self.menuBeginTrackingObserver)[NSNotificationCenter.defaultCenter removeObserver:self.menuBeginTrackingObserver];
@@ -528,6 +567,15 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 // Adapted from AotianNeo/VirtualIntelMacOnAppleSilicon@27a8e1d0:
 // Keep ProMotion panel at target >60Hz while guest frames are actively arriving,
 // pausing automatically after 500ms of idle to save power.
+- (void)setAutoRefreshRate:(BOOL)autoRefreshRate {
+    if(_autoRefreshRate==autoRefreshRate)return;
+    _autoRefreshRate=autoRefreshRate;
+    if(autoRefreshRate) {
+        _targetRefreshRateHz=[self currentHostRefreshHz];
+    }
+    [self updatePromotionDisplayLink];
+    [self updateWindowVisibility];
+}
 - (void)setTargetRefreshRateHz:(NSUInteger)targetRefreshRateHz {
     if(_targetRefreshRateHz==targetRefreshRateHz)return;
     _targetRefreshRateHz=targetRefreshRateHz;
@@ -539,10 +587,16 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             [self.promotionDisplayLink invalidate];
             self.promotionDisplayLink=nil;
         }
-        NSUInteger target=self.targetRefreshRateHz;
-        if(!self.window||target<=60||self.displaySleeping)return;
-        NSInteger maxFPS=self.window.screen.maximumFramesPerSecond;
+        if(!self.window||self.displaySleeping)return;
+        NSScreen *screen=self.window.screen;
+        CGDirectDisplayID screenID=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if(!screen||screenID==0)return;
+        NSInteger maxFPS=screen.maximumFramesPerSecond;
+        if((maxFPS<24||maxFPS>240)&&screen.minimumRefreshInterval>0.001&&screen.minimumRefreshInterval<0.1)
+            maxFPS=(NSInteger)llround(1.0/screen.minimumRefreshInterval);
         if(maxFPS<=60)return;
+        NSUInteger target=self.autoRefreshRate?(NSUInteger)maxFPS:(self.targetRefreshRateHz?:(NSUInteger)maxFPS);
+        if(target<=60)return;
         float clampedMax=(float)MIN((NSUInteger)maxFPS,MAX(target,(NSUInteger)60));
         CADisplayLink *link=[self displayLinkWithTarget:self selector:@selector(promotionDisplayLinkTick:)];
         link.preferredFrameRateRange=CAFrameRateRangeMake(60.0f,clampedMax,clampedMax);
@@ -559,6 +613,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 }
 - (void)viewWillStartLiveResize {
     [super viewWillStartLiveResize];
+    self.hasCachedCursorState=NO;
     [self setHostCursorHidden:NO];
     // Adapted from AotianNeo/VirtualIntelMacOnAppleSilicon@27a8e1d0:
     // Disable displaySyncEnabled during live resize to prevent VSync stalls.
@@ -880,47 +935,94 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(hidden)[NSCursor hide];
     else [NSCursor unhide];
 }
+- (void)setCursorInstance:(NSCursor *)cursor {
+    if(NSCursor.currentCursor!=cursor) {
+        [cursor set];
+        self.cursorSetCount++;
+    }
+}
 - (void)applyCursorAtPoint:(NSPoint)point countReassert:(BOOL)countReassert {
     if(!self.window||self.hiddenOrHasHiddenAncestor||self.inLiveResize) {
+        self.hasCachedCursorState=NO;
         [self setHostCursorHidden:NO];
         return;
     }
     BOOL active=self.window.isKeyWindow&&NSApp.isActive;
-    if(!active||(!self.relativeMouseMode&&![self pointInsideGuestContent:point])) {
-        [self setHostCursorHidden:NO];
-        if(active&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
-            if(NSCursor.currentCursor!=NSCursor.arrowCursor)[NSCursor.arrowCursor set];
-        } else if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor) {
-            [NSCursor.arrowCursor set];
+    BOOL relative=self.relativeMouseMode;
+    BOOL insideGuest=!relative&&[self pointInsideGuestContent:point];
+    NSInteger px=(NSInteger)llround(point.x);
+    NSInteger py=(NSInteger)llround(point.y);
+    if(!active||(!relative&&!insideGuest)) {
+        if(self.hasCachedCursorState&&!self.cachedCursorActive&&!self.cachedCursorInsideGuest&&!self.cachedCursorRelative&&!self.hostCursorHidden&&px==self.cachedCursorPixelX&&py==self.cachedCursorPixelY) {
+            return;
         }
+        [self setHostCursorHidden:NO];
+        NSCursor *applied=nil;
+        if(active&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
+            applied=NSCursor.arrowCursor;
+            [self setCursorInstance:applied];
+        } else if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor) {
+            applied=NSCursor.arrowCursor;
+            [self setCursorInstance:applied];
+        }
+        self.hasCachedCursorState=YES;
+        self.cachedCursorActive=active;
+        self.cachedCursorRelative=relative;
+        self.cachedCursorInsideGuest=NO;
+        self.cachedCursorHidden=NO;
+        self.cachedAppliedCursor=applied;
+        self.cachedCursorPixelX=px;
+        self.cachedCursorPixelY=py;
         return;
     }
     NSCursor *desired=[self effectiveCursorAtPoint:point];
     BOOL shouldHide=(self.hiddenCursor!=nil&&desired==self.hiddenCursor);
+    if(self.hasCachedCursorState&&
+       self.cachedCursorActive==active&&
+       self.cachedCursorRelative==relative&&
+       self.cachedCursorInsideGuest==insideGuest&&
+       self.cachedCursorHidden==shouldHide&&
+       self.cachedAppliedCursor==desired&&
+       self.hostCursorHidden==shouldHide) {
+        return;
+    }
     if(shouldHide) {
         if(!self.hostCursorHidden&&countReassert)self.cursorReassertCount++;
         [self setHostCursorHidden:YES];
-        if(NSCursor.currentCursor!=desired)[desired set];
+        [self setCursorInstance:desired];
     } else {
         [self setHostCursorHidden:NO];
         if(NSCursor.currentCursor!=desired) {
             [desired set];
+            self.cursorSetCount++;
             if(countReassert)self.cursorReassertCount++;
         }
     }
+    self.hasCachedCursorState=YES;
+    self.cachedCursorActive=active;
+    self.cachedCursorRelative=relative;
+    self.cachedCursorInsideGuest=insideGuest;
+    self.cachedCursorHidden=shouldHide;
+    self.cachedAppliedCursor=desired;
+    self.cachedCursorPixelX=px;
+    self.cachedCursorPixelY=py;
 }
 - (void)refreshNativeCursor {
+    self.hasCachedCursorState=NO;
     [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:NO];
 }
 - (void)mouseEntered:(NSEvent *)event {
+    self.hasCachedCursorState=NO;
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
     [self applyCursorAtPoint:p countReassert:NO];
 }
 - (void)mouseExited:(NSEvent *)event {
+    self.hasCachedCursorState=NO;
     [self setHostCursorHidden:NO];
-    [NSCursor.arrowCursor set];
+    [self setCursorInstance:NSCursor.arrowCursor];
 }
 - (void)cursorUpdate:(NSEvent *)event {
+    self.hasCachedCursorState=NO;
     NSPoint p=event.window==self.window?[self convertPoint:event.locationInWindow fromView:nil]:[self currentPointerLocationInView];
     [self applyCursorAtPoint:p countReassert:NO];
 }
@@ -1061,7 +1163,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)mouseMoved:(NSEvent *)event {
     if(self.relativeMouseMode) {
         if(!self.window.isKeyWindow)return;
-        [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
+        if(!self.hasCachedCursorState||!self.cachedCursorRelative||!self.cachedCursorActive||!self.hostCursorHidden) {
+            [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
+        }
         int dx=(int)MAX(-127,MIN(127,llround(event.deltaX))),dy=(int)MAX(-127,MIN(127,llround(event.deltaY)));
         if(dx||dy)[self emit:@[@{@"type":@"rel",@"data":@{@"axis":@"x",@"value":@(dx)}},
                                @{@"type":@"rel",@"data":@{@"axis":@"y",@"value":@(dy)}}]];
@@ -1079,7 +1183,13 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         if(!dragging)[self applyCursorAtPoint:p countReassert:NO];
         if(!(dragging&&self.inputCaptured))return;
     } else {
-        [self applyCursorAtPoint:p countReassert:YES];
+        NSInteger px=(NSInteger)llround(p.x),py=(NSInteger)llround(p.y);
+        BOOL samePixelOrDragMove=self.hasCachedCursorState&&self.cachedCursorInsideGuest&&!self.cachedCursorRelative&&
+            self.cachedCursorActive==(self.window.isKeyWindow&&NSApp.isActive)&&
+            (dragging||(px==self.cachedCursorPixelX&&py==self.cachedCursorPixelY));
+        if(!samePixelOrDragMove) {
+            [self applyCursorAtPoint:p countReassert:YES];
+        }
     }
     int x=(int)(MAX(0,MIN(1,(p.x-frame.origin.x)/frame.size.width))*32767);
     int y=(int)(MAX(0,MIN(1,1-(p.y-frame.origin.y)/frame.size.height))*32767);

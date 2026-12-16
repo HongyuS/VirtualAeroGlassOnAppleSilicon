@@ -103,6 +103,29 @@ typedef void (^VIMTestReply)(NSError *error);
 - (void)close {}
 @end
 
+@interface VIMMockScreen : NSScreen
+@property NSInteger mockFPS;
+@end
+@implementation VIMMockScreen
+- (NSInteger)maximumFramesPerSecond { return self.mockFPS; }
+- (NSTimeInterval)minimumRefreshInterval { return self.mockFPS > 0 ? (1.0 / (double)self.mockFPS) : 0.0; }
+- (NSDictionary<NSDeviceDescriptionKey, id> *)deviceDescription { return @{}; }
+@end
+
+@interface VIMTestMouseEvent : NSEvent
+@property NSEventType mockType;
+@property NSPoint mockLocation;
+@property CGFloat mockDeltaX, mockDeltaY;
+@property(weak) NSWindow *mockWindow;
+@end
+@implementation VIMTestMouseEvent
+- (NSEventType)type { return self.mockType; }
+- (NSPoint)locationInWindow { return self.mockLocation; }
+- (CGFloat)deltaX { return self.mockDeltaX; }
+- (CGFloat)deltaY { return self.mockDeltaY; }
+- (NSWindow *)window { return self.mockWindow; }
+@end
+
 @interface VIMTestKeyWindow : NSWindow
 @property(strong) NSScreen *mockScreen;
 @property BOOL mockKey;
@@ -580,10 +603,135 @@ int main(void) { @autoreleasepool {
               "10k coalescer stress dangling state after flush+drain");
     }
 
+    // --- M1: VIMMetalView cursor state caching & screen-move refresh sync ---
+    {
+        VIMTestKeyWindow *dwin = [[VIMTestKeyWindow alloc] initWithContentRect:NSMakeRect(0, 0, 200, 200)
+                                                                     styleMask:NSWindowStyleMaskTitled
+                                                                       backing:NSBackingStoreBuffered defer:NO];
+        dwin.mockKey = YES;
+        VIMTestActiveMetalView *dview = [[VIMTestActiveMetalView alloc] initWithFrame:NSMakeRect(0, 0, 200, 200)];
+        CALayer *presLayer = [dview valueForKey:@"presentationLayer"];
+        presLayer.frame = CGRectMake(0, 0, 200, 200);
+        dwin.contentView = dview;
+        [dwin makeFirstResponder:dview];
+        NSMutableArray *dragEmits = [NSMutableArray array];
+        dview.inputHandler = ^(NSArray *b) { [dragEmits addObjectsFromArray:b]; };
+        [dview captureInput];
+
+        // Set a distinct guest cursor glyph so NSCursor -set is observable
+        uint8_t glyphBytes[4 * 4 * 4];
+        memset(glyphBytes, 0xff, sizeof(glyphBytes));
+        [dview setGuestCursorPixels:[NSData dataWithBytes:glyphBytes length:sizeof(glyphBytes)]
+                              width:4 height:4 hotspot:NSMakePoint(1, 1)];
+
+        VIMTestMouseEvent *me = [VIMTestMouseEvent new];
+        me.mockWindow = dwin;
+        me.mockType = NSEventTypeMouseMoved;
+        me.mockLocation = NSMakePoint(50, 50);
+        [dview mouseMoved:me];
+        CHECK([[dview valueForKey:@"hasCachedCursorState"] boolValue],
+              "First mouseMoved must populate cursor cache");
+        NSUInteger setsAfterFirstMove = dview.cursorSetCount;
+
+        // High-frequency 200-event drag inside guest must not reset cursor
+        [dragEmits removeAllObjects];
+        for (int i = 0; i < 200; i++) {
+            me.mockType = NSEventTypeLeftMouseDragged;
+            me.mockLocation = NSMakePoint(50 + (i * 0.25), 50 + (i * 0.25));
+            [dview mouseDragged:me];
+        }
+        CHECK(dragEmits.count == 400, "All 200 drag events must emit (400 axis entries), got %lu", (unsigned long)dragEmits.count);
+        CHECK(dview.cursorSetCount == setsAfterFirstMove,
+              "High-frequency mouseDragged inside guest must NOT perform redundant NSCursor resets (before=%lu after=%lu)",
+              (unsigned long)setsAfterFirstMove, (unsigned long)dview.cursorSetCount);
+
+        // Cache invalidation on enter, exit, cursorUpdate, menuBeginTracking, refreshNativeCursor
+        [NSNotificationCenter.defaultCenter postNotificationName:NSMenuDidBeginTrackingNotification object:nil];
+        CHECK(![[dview valueForKey:@"hasCachedCursorState"] boolValue],
+              "NSMenuDidBeginTrackingNotification must invalidate cursor cache");
+        me.mockType = NSEventTypeMouseMoved;
+        me.mockLocation = NSMakePoint(60, 60);
+        [dview mouseMoved:me];
+        CHECK([[dview valueForKey:@"hasCachedCursorState"] boolValue], "mouseMoved re-caches cursor state");
+
+        [dview mouseExited:me];
+        CHECK(![[dview valueForKey:@"hasCachedCursorState"] boolValue], "mouseExited: must invalidate cursor cache");
+        [dview mouseEntered:me];
+        CHECK([[dview valueForKey:@"hasCachedCursorState"] boolValue], "mouseEntered: applies and caches cursor state");
+        [dview cursorUpdate:me];
+        CHECK([[dview valueForKey:@"hasCachedCursorState"] boolValue], "cursorUpdate: refreshes cursor state");
+        [dview refreshNativeCursor];
+        CHECK([[dview valueForKey:@"hasCachedCursorState"] boolValue], "refreshNativeCursor invalidates and re-applies cursor state");
+
+        // Bidirectional screen-move refresh sync: 144 Hz -> 75 Hz -> 120 Hz -> 60 Hz -> 144 Hz
+        VIMMockScreen *mockScreen = [VIMMockScreen new];
+        mockScreen.mockFPS = 144;
+        VIMTestKeyWindow *rwin = [[VIMTestKeyWindow alloc] initWithContentRect:NSMakeRect(0, 0, 800, 600)
+                                                                     styleMask:NSWindowStyleMaskTitled
+                                                                       backing:NSBackingStoreBuffered defer:NO];
+        rwin.mockScreen = mockScreen;
+        rwin.mockKey = YES;
+        VIMMetalView *hzView = [[VIMMetalView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)];
+        rwin.contentView = hzView;
+
+        VIMMockMachine *hzMachine = [VIMMockMachine new];
+        hzMachine.guest = @"win7";
+        hzMachine.windowsGuest = YES;
+        hzMachine.configuration = @{@"Identifier": @"test-hz-win7", @"DisplayRefreshRate": @"auto"};
+        hzMachine.editableConfiguration = hzMachine.configuration;
+
+        VIMSession *hzSession = [[VIMSession alloc] initWithWindow:rwin];
+        rwin.windowController = hzSession;
+        rwin.delegate = (id<NSWindowDelegate>)hzSession;
+        VIMMockTask *hzTask = [VIMMockTask new];
+        hzTask.running = YES;
+        [hzSession setValue:hzMachine forKey:@"machine"];
+        [hzSession setValue:hzTask forKey:@"task"];
+        [hzSession setValue:hzView forKey:@"displayView"];
+        [hzSession installInputHandler];
+
+        [hzSession syncWindowsRefreshRate];
+        CHECK(hzView.autoRefreshRate == YES && hzView.targetRefreshRateHz == 144 && [hzView currentHostRefreshHz] == 144,
+              "Initial 144 Hz sync must set autoRefreshRate=YES and target=144 (got target=%lu eff=%u)",
+              (unsigned long)hzView.targetRefreshRateHz, [hzView currentHostRefreshHz]);
+        VIMInputCoalescer *hzCoalescer = [hzSession valueForKey:@"inputCoalescer"];
+        CHECK(fabs(hzCoalescer.minDispatchInterval - (1.0 / 144.0)) < 0.0005,
+              "144 Hz screen must pace coalescer to ~6.94ms (got %.5f)", hzCoalescer.minDispatchInterval);
+
+        NSInteger seq[] = {75, 120, 60, 144};
+        for (NSUInteger i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+            NSInteger target = seq[i];
+            mockScreen.mockFPS = target;
+            [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidChangeScreenNotification object:rwin];
+            CHECK(hzView.targetRefreshRateHz == (NSUInteger)target && [hzView currentHostRefreshHz] == (uint32_t)target,
+                  "Screen move to %ld Hz must sync targetRefreshRateHz and currentHostRefreshHz without ratcheting (target=%lu eff=%u)",
+                  (long)target, (unsigned long)hzView.targetRefreshRateHz, [hzView currentHostRefreshHz]);
+            double expectedInterval = MAX(0.004, MIN(0.0167, 1.0 / (double)target));
+            CHECK(fabs(hzCoalescer.minDispatchInterval - expectedInterval) < 0.0005,
+                  "Screen move to %ld Hz must update coalescer interval to %.5f (got %.5f)",
+                  (long)target, expectedInterval, hzCoalescer.minDispatchInterval);
+        }
+
+        // Fixed refresh rate cap still respected when autoRefreshRate == NO
+        hzView.autoRefreshRate = NO;
+        hzView.targetRefreshRateHz = 60;
+        mockScreen.mockFPS = 120;
+        CHECK([hzView currentHostRefreshHz] == 60,
+              "Fixed targetRefreshRateHz=60 must cap currentHostRefreshHz on 120 Hz screen");
+
+        hzTask.running = NO;
+        [hzSession setValue:nil forKey:@"task"];
+        rwin.delegate = nil;
+        rwin.contentView = nil;
+        [rwin orderOut:nil];
+        dwin.contentView = nil;
+        [dwin orderOut:nil];
+    }
+
     if (gFailures > 0) {
         fprintf(stderr, "TOTAL FAILURES: %d\n", gFailures);
         return 1;
     }
-    puts("PASS: app-session-input (H5 fast-click ordering, H9 VIMInputCoalescer 10k stress & diagnostic bypass)");
+    puts("PASS: app-session-input (H5 fast-click, H9 coalescer 10k stress & diag bypass, M1 cursor cache & refresh sync)");
     return 0;
 }}

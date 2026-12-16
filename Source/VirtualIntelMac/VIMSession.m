@@ -1719,6 +1719,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
             self.lastRequestedRefreshMHz=initialRefreshMHz;
             self.displayView.asynchronousDrawableAcquisition=YES;
+            self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
             self.displayView.targetRefreshRateHz=(initialRefreshMHz+500)/1000;
             [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,hostmem=2G,blob=true,neptune=true,xres=%lu,yres=%lu,refresh_rate=%u",
                 (unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
@@ -2129,6 +2130,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 __weak VIMSession *weakSession=self;
                 self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
                     [weakSession syncWindowsRefreshRate];
+                    [weakSession scheduleResize];
                 }];
             }
             if(windowsNeptuneGPU) {
@@ -4216,11 +4218,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)updateInputCoalescerInterval {
     if(!self.inputCoalescer)return;
-    uint32_t mhz=60000u;
-    VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&mhz);
-    double hostHz=(double)mhz/1000.0;
-    if(hostHz>=24.0&&hostHz<=240.0) {
-        self.inputCoalescer.minDispatchInterval=MAX(0.004,MIN(0.0167,1.0/hostHz));
+    uint32_t hz=self.displayView?[self.displayView currentHostRefreshHz]:0;
+    if(hz<24||hz>240) {
+        uint32_t mhz=60000u;
+        VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&mhz);
+        hz=(mhz+500)/1000;
+    }
+    if(hz>=24&&hz<=240) {
+        self.inputCoalescer.minDispatchInterval=MAX(0.004,MIN(0.0167,1.0/(double)hz));
     }
 }
 - (VIMInputCoalescer *)ensureInputCoalescer {
@@ -4731,8 +4736,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)syncWindowsRefreshRate {
     [self updateInputCoalescerInterval];
     if(!self.machine.windowsGuest||!self.task.running)return;
+    self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
     uint32_t mhz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
     self.displayView.targetRefreshRateHz=(mhz+500)/1000;
+    [self updateInputCoalescerInterval];
     if(mhz==self.lastRequestedRefreshMHz)return;
     self.lastRequestedRefreshMHz=mhz;
     [self.displayConnection requestRefreshRateMHz:mhz];
@@ -5840,6 +5847,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification { [self scheduleResize]; }
 - (void)windowDidChangeScreen:(NSNotification *)notification {
     [self syncWindowsRefreshRate];
+    [self.displayView updateWindowVisibility];
     [self scheduleResize];
 }
 - (void)windowDidEndLiveResize:(NSNotification *)notification { [self scheduleResize]; }

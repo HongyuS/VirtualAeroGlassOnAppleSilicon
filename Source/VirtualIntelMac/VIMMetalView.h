@@ -7,6 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Invoked on the main thread when window occlusion/miniaturization/visibility changes.
 @property(nonatomic, copy, nullable) void (^windowVisibilityChanged)(BOOL visible);
 - (void)updateWindowVisibility;
+- (uint32_t)currentHostRefreshHz;
 /// Explicit diagnostic only; the session reports the normal QMP input reply.
 @property(nonatomic, copy, nullable) void (^diagnosticInputObserver)(CFTimeInterval queued, NSError * _Nullable error);
 /// Thread-safe snapshot for receivers. Main-thread retirement advances the
@@ -33,6 +34,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL windowVisiblyPresented;
 - (void)captureInput;
 - (void)releaseInputCapture;
+- (void)refreshNativeCursor;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
 /// Explicit diagnostic helper: capture the next incoming guest frame offscreen
 /// into lastGuestTexture even while occluded, minimized, or screen-locked.
@@ -61,6 +63,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL asynchronousDrawableAcquisition;
 /// Target refresh rate in Hz (e.g. 60, 120) for ProMotion CADisplayLink pacing.
 @property(nonatomic) NSUInteger targetRefreshRateHz;
+/// When YES, currentHostRefreshHz tracks the active NSScreen refresh rate
+/// without capping to an earlier targetRefreshRateHz.
+@property(nonatomic) BOOL autoRefreshRate;
+/// Count of actual NSCursor -set calls performed by this view (diagnostic/testing).
+@property(nonatomic, readonly) NSUInteger cursorSetCount;
 /// Lightweight main-thread snapshot for the optional Performance HUD popover.
 - (NSDictionary *)livePerformanceSnapshot;
 /// Explicit developer-only measurement; GPU fingerprints, not full-image CPU
