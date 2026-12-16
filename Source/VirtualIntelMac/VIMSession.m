@@ -431,6 +431,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)ensureUSBClient;
 @property BOOL usbOperationPending;
 @property BOOL pointerDeviceSynced;
+@property NSUInteger inputGeneration;
+@property NSMutableArray<dispatch_block_t> *inputWaitingForPointer;
 @property BOOL closeAfterShutdown;
 @property NSTimeInterval lastThumbnailCaptureUptime;
 @property NSTimer *thumbnailTimer;
@@ -1085,6 +1087,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.displayView.appleISOKeyboard=[keyboardLayout isEqual:@"iso"];
     self.displayView.guestHasNaturalScrolling=!self.machine.windowsGuest&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.machine.guest];
     self.displayView.relativeMouseSupported=[self supportsRelativeMouse];
+    self.inputGeneration++;
+    self.inputWaitingForPointer=nil;
+    self.statusPending=NO;
     self.pointerDeviceSynced=NO;
     if(VIMDragAndDropEnabled()) {
         __weak VIMSession *dropWeakSelf=self;
@@ -2182,63 +2187,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.automaticTabletTrim=VIMInitialTabletTrim(session.machine.guest,classicInstaller);
         session.tabletTrim=VIMConfiguredTabletTrim(session.machine.editableConfiguration,session.automaticTabletTrim);
         session.displayView.releaseWithControlOption=![session.machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
-        if(!failure)session.displayView.relativeMouseModeObserver=^{[weakSelf selectPointerDevice];[weakSelf installWindowControls:weakSelf.task.running];};
-        if(!failure)session.displayView.inputHandler=^(NSArray *events){
-            if([weakSelf.lastRunState isEqual:@"suspended"]) {
-                if(weakSelf.wakePending)return;
-                weakSelf.wakePending=YES;
-                [weakSelf.control execute:@"system_wakeup" arguments:@{} completion:^(id result,NSError *error){
-                    weakSelf.wakePending=NO;
-                    if(!error) {
-                        weakSelf.lastRunState=nil;
-                        [weakSelf.displayView releasePressedKeys];
-                        [weakSelf refreshRunState];
-                    } else weakSelf.status.stringValue=error.localizedDescription;
-                }];
-                return;
-            }
-            NSUInteger trim=weakSelf.tabletTrim;
-            if(trim) {
-                // IOHIDEventDriver splits its removal percentage between both
-                // ends of the tablet range. An installed override may be zero.
-                NSMutableArray *calibrated=nil;
-                const int64_t maximum=32767,inset=maximum*trim/200,span=maximum-2*inset;
-                for(NSUInteger index=0;index<events.count;index++) {
-                    NSDictionary *event=events[index],*data=event[@"data"];
-                    NSNumber *value=data[@"value"];NSString *axis=data[@"axis"];
-                    if(![event[@"type"] isEqual:@"abs"]||
-                       (![@"x" isEqual:axis]&&![@"y" isEqual:axis])||
-                       ![value isKindOfClass:NSNumber.class]||value.longLongValue<0||value.longLongValue>maximum)continue;
-                    if(!calibrated)calibrated=[events mutableCopy];
-                    NSMutableDictionary *mapped=[data mutableCopy];
-                    mapped[@"value"]=@(inset+(value.longLongValue*span+maximum/2)/maximum);
-                    calibrated[index]=@{@"type":@"abs",@"data":mapped};
-                }
-                if(calibrated)events=calibrated;
-            }
-            NSArray *dispatchEvents=events;
-            void (^sendInput)(void)=^{
-                void (^observer)(CFTimeInterval,NSError *)=weakSelf.displayView.diagnosticInputObserver;
-                CFTimeInterval inputQueued=observer?CACurrentMediaTime():0;
-                [weakSelf.control execute:@"input-send-event" arguments:@{@"events":dispatchEvents} completion:^(id result,NSError *error){
-                    if(observer)observer(inputQueued,error);
-                    if(error && weakSelf.task.running)weakSelf.status.stringValue=error.localizedDescription;
-                }];
+        if(!failure) {
+            session.displayView.relativeMouseModeObserver=^{
+                [weakSelf retirePointerSelection];
+                [weakSelf selectPointerDevice];
+                [weakSelf installWindowControls:weakSelf.task.running];
             };
-            // Guest USB PnP can activate usb-mouse after usb-tablet, stealing
-            // button events. Ensure the active pointer matches the current mode
-            // before delivering the first click after boot.
-            if(!weakSelf.pointerDeviceSynced&&[weakSelf supportsRelativeMouse]&&!weakSelf.displayView.relativeMouseMode) {
-                BOOL hasButton=NO;
-                for(NSDictionary *event in dispatchEvents)if([event[@"type"] isEqual:@"btn"]){hasButton=YES;break;}
-                if(hasButton) {
-                    weakSelf.pointerDeviceSynced=YES;
-                    [weakSelf selectPointerDeviceWithCompletion:sendInput];
-                    return;
-                }
-            }
-            sendInput();
-        };
+            [session installInputHandler];
+        }
         if(!failure) {
             if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])
                 [session.control execute:@"set_link" arguments:@{@"name":@"ethernet",@"up":@NO} completion:^(id result,NSError *error){
@@ -3985,12 +3941,103 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         } else selected(observed,failure);
     }];
 }
+- (void)flushInputWaitingForPointer {
+    NSArray<dispatch_block_t> *waiting=self.inputWaitingForPointer;
+    self.inputWaitingForPointer=nil;
+    for(dispatch_block_t sendInput in waiting)sendInput();
+}
+- (void)retirePointerSelection {
+    self.inputGeneration++;
+    self.statusPending=NO;
+    self.pointerDeviceSynced=NO;
+    [self flushInputWaitingForPointer];
+}
+- (void)dispatchInputEvents:(NSArray<NSDictionary *> *)dispatchEvents
+                   observer:(void (^)(CFTimeInterval,NSError *))observer
+                       done:(void (^)(void))done {
+    if(!self.task.running){if(done)done();return;}
+    __weak VIMSession *weakSelf=self;
+    void (^sendInput)(void)=^{
+        VIMSession *session=weakSelf;
+        if(!session||!session.task.running){if(done)done();return;}
+        CFTimeInterval inputQueued=observer?CACurrentMediaTime():0;
+        [session.control execute:@"input-send-event" arguments:@{@"events":dispatchEvents} completion:^(id result,NSError *error){
+            if(observer)observer(inputQueued,error);
+            if(error && session.task.running)session.status.stringValue=error.localizedDescription;
+            if(done)done();
+        }];
+    };
+    // Until selection finishes, keep later events (especially the
+    // matching button-up) behind the first press on the main thread.
+    if(self.inputWaitingForPointer) {
+        [self.inputWaitingForPointer addObject:sendInput];
+        return;
+    }
+    // Guest USB PnP can activate usb-mouse after usb-tablet, stealing
+    // button events. Ensure the active pointer matches the current mode
+    // before delivering the first click after boot.
+    if(!self.pointerDeviceSynced&&[self supportsRelativeMouse]&&!self.displayView.relativeMouseMode) {
+        for(NSDictionary *event in dispatchEvents) {
+            if(![event[@"type"] isEqual:@"btn"]||![event[@"data"][@"down"] boolValue])continue;
+            self.pointerDeviceSynced=YES;
+            self.inputWaitingForPointer=[NSMutableArray arrayWithObject:sendInput];
+            [self selectPointerDeviceWithCompletion:^{[weakSelf flushInputWaitingForPointer];}];
+            return;
+        }
+    }
+    sendInput();
+}
+- (void)installInputHandler {
+    __weak VIMSession *weakSelf=self;
+    self.displayView.inputHandler=^(NSArray *events){
+        VIMSession *session=weakSelf;
+        if(!session||!session.task.running)return;
+        if([session.lastRunState isEqual:@"suspended"]) {
+            if(session.wakePending)return;
+            session.wakePending=YES;
+            [session.control execute:@"system_wakeup" arguments:@{} completion:^(id result,NSError *error){
+                VIMSession *s=weakSelf;if(!s)return;
+                s.wakePending=NO;
+                if(!error) {
+                    s.lastRunState=nil;
+                    [s.displayView releasePressedKeys];
+                    [s refreshRunState];
+                } else s.status.stringValue=error.localizedDescription;
+            }];
+            return;
+        }
+        NSUInteger trim=session.tabletTrim;
+        if(trim) {
+            // IOHIDEventDriver splits its removal percentage between both
+            // ends of the tablet range. An installed override may be zero.
+            NSMutableArray *calibrated=nil;
+            const int64_t maximum=32767,inset=maximum*trim/200,span=maximum-2*inset;
+            for(NSUInteger index=0;index<events.count;index++) {
+                NSDictionary *event=events[index],*data=event[@"data"];
+                NSNumber *value=data[@"value"];NSString *axis=data[@"axis"];
+                if(![event[@"type"] isEqual:@"abs"]||
+                   (![@"x" isEqual:axis]&&![@"y" isEqual:axis])||
+                   ![value isKindOfClass:NSNumber.class]||value.longLongValue<0||value.longLongValue>maximum)continue;
+                if(!calibrated)calibrated=[events mutableCopy];
+                NSMutableDictionary *mapped=[data mutableCopy];
+                mapped[@"value"]=@(inset+(value.longLongValue*span+maximum/2)/maximum);
+                calibrated[index]=@{@"type":@"abs",@"data":mapped};
+            }
+            if(calibrated)events=calibrated;
+        }
+        void (^observer)(CFTimeInterval,NSError *)=session.displayView.diagnosticInputObserver;
+        [session dispatchInputEvents:events observer:observer done:nil];
+    };
+}
 - (void)refreshRunState {
     if(self.statusPending||!self.task.running)return;
     self.statusPending=YES;
+    NSUInteger generation=self.inputGeneration;
     __weak VIMSession *weakSelf=self;
     [self.control execute:@"query-status" arguments:@{} completion:^(id result,NSError *error){
-        VIMSession *session=weakSelf;session.statusPending=NO;
+        VIMSession *session=weakSelf;
+        if(!session||generation!=session.inputGeneration)return;
+        session.statusPending=NO;
         if(!session.task.running)return;
         if(error){session.runStateQueryFailed=YES;session.status.stringValue=error.localizedDescription;return;}
         NSString *state=[result isKindOfClass:NSDictionary.class]?result[@"status"]:nil;
@@ -5430,10 +5477,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)selectPointerDeviceWithCompletion:(void (^)(void))completion {
     if(![self supportsRelativeMouse]||!self.task.running){if(completion)completion();return;}
     BOOL wantAbsolute=!self.displayView.relativeMouseMode;
+    NSUInteger generation=self.inputGeneration;
     __weak VIMSession *weakSelf=self;
     [self.control execute:@"query-mice" arguments:@{} completion:^(id result,NSError *error){
         VIMSession *session=weakSelf;
-        if(!session||error||![result isKindOfClass:NSArray.class]||!session.task.running){if(completion)completion();return;}
+        if(!session.task.running||generation!=session.inputGeneration)return;
+        if(error||![result isKindOfClass:NSArray.class]){if(completion)completion();return;}
         NSDictionary *chosen=nil;
         for(NSDictionary *mouse in result) {
             if([mouse[@"absolute"] boolValue]!=wantAbsolute)continue;
@@ -5444,7 +5493,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!chosen||[chosen[@"current"] boolValue]){if(completion)completion();return;}
         NSString *command=[NSString stringWithFormat:@"mouse_set %d",[chosen[@"index"] intValue]];
         [session.control execute:@"human-monitor-command" arguments:@{@"command-line":command} completion:^(id ignored,NSError *unused){
-            if(completion)completion();
+            if(completion&&weakSelf.task.running&&generation==weakSelf.inputGeneration)completion();
         }];
     }];
 }
@@ -5484,6 +5533,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.thumbnailTimer invalidate];self.thumbnailTimer=nil;
     if(self.performancePopover.shown)[self.performancePopover close];
     [self.resizeTimer invalidate];self.resizeTimer=nil;
+    self.inputGeneration++;
+    self.inputWaitingForPointer=nil;
+    self.statusPending=NO;
     self.pointerDeviceSynced=NO;
     self.displayView.inputHandler=nil;
     self.displayView.relativeMouseModeObserver=nil;
