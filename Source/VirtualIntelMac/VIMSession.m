@@ -298,7 +298,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     copy.deviceKind=self.deviceKind;copy.delegate=self.delegate;return copy;
 }
 @end
-@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate,NSPopoverDelegate>
+@interface VIMSession () <NSWindowDelegate,NSMenuItemValidation,NSMenuDelegate,NSToolbarDelegate,NSToolbarItemValidation,NSPopoverDelegate>
 @property VIMMachine *machine;
 @property NSTask *task;
 @property NSFileHandle *log;
@@ -421,6 +421,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL statusPending;
 @property BOOL runStateQueryFailed;
 @property NSString *lastRunState;
+@property BOOL pauseTransitionPending;
+@property(weak) NSToolbarItem *pauseToolbarItem;
 @property BOOL wakePending;
 @property BOOL shutdownRequested;
 @property BOOL forceResetRequested;
@@ -796,8 +798,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return saved?saved.boolValue:YES;
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
-    if(![self deviceToolbarExpanded])return @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestExpand",@"GuestSettings"];
-    return @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestDevices",@"GuestExpand",@"GuestSettings"];
+    BOOL runningToolbar=[toolbar.identifier isEqual:@"GuestRunning"];
+    if(![self deviceToolbarExpanded])return runningToolbar?
+        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestPause",@"GuestExpand",@"GuestSettings"]:
+        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestExpand",@"GuestSettings"];
+    return runningToolbar?
+        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestPause",@"GuestDevices",@"GuestExpand",@"GuestSettings"]:
+        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestDevices",@"GuestExpand",@"GuestSettings"];
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {return [self toolbarDefaultItemIdentifiers:toolbar];}
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)identifier willBeInsertedIntoToolbar:(BOOL)insert {
@@ -806,10 +813,51 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // AppKit15 and earlier otherwise size standalone items differently from
     // the same symbols in an expanded item group (notably the Configure gear).
     if(item.image) {
-        if([identifier isEqual:@"GuestSettings"]||[identifier isEqual:@"GuestExpand"])
-            item.view=VIMToolbarButton(item.image,item.label,item.target,item.action);
+        if([identifier isEqual:@"GuestSettings"]||[identifier isEqual:@"GuestExpand"]||[identifier isEqual:@"GuestPause"]) {
+            NSButton *button=VIMToolbarButton(item.image,item.label,item.target,item.action);
+            if([identifier isEqual:@"GuestPause"])button.enabled=item.enabled;
+            item.view=button;
+        }
     }
     return item;
+}
+- (void)configurePauseToolbarItem:(NSToolbarItem *)item {
+    if(!item)return;
+    BOOL paused=self.isPaused;
+    NSString *title=paused?VIMLocalized(@"session.resume", @"Resume"):VIMLocalized(@"session.pause", @"Pause");
+    NSString *tip=paused
+        ?(self.machine.windowsGuest?VIMLocalized(@"session.resume-this-vm", @"Resume this virtual machine"):VIMLocalized(@"session.resume-this-mac", @"Resume this Mac"))
+        :(self.machine.windowsGuest?VIMLocalized(@"session.pause-this-vm", @"Pause this virtual machine"):VIMLocalized(@"session.pause-this-mac", @"Pause this Mac"));
+    NSImage *image=[NSImage imageWithSystemSymbolName:paused?@"play.fill":@"pause.fill" accessibilityDescription:title];
+    BOOL enabled=self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    item.label=title;
+    item.paletteLabel=title;
+    item.toolTip=tip;
+    item.image=image;
+    item.enabled=enabled;
+    if([item.view isKindOfClass:NSButton.class]) {
+        NSButton *button=(NSButton *)item.view;
+        button.image=VIMToolbarSymbolImage(image);
+        button.toolTip=tip;
+        button.accessibilityLabel=title;
+        button.enabled=enabled;
+    }
+}
+- (void)updatePauseToolbarItem {
+    if(self.pauseToolbarItem)[self configurePauseToolbarItem:self.pauseToolbarItem];
+    for(NSToolbarItem *item in self.window.toolbar.items) {
+        if([item.itemIdentifier isEqual:@"GuestPause"]) {
+            self.pauseToolbarItem=item;
+            [self configurePauseToolbarItem:item];
+        }
+    }
+}
+- (BOOL)validateToolbarItem:(NSToolbarItem *)item {
+    if([item.itemIdentifier isEqual:@"GuestPause"]||item.action==@selector(togglePause:)) {
+        [self configurePauseToolbarItem:item];
+        return self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    }
+    return YES;
 }
 - (NSToolbarItem *)deviceToolbar:(NSToolbar *)toolbar itemForIdentifier:(NSToolbarItemIdentifier)identifier inserted:(BOOL)insert {
     if([identifier isEqual:@"GuestDevices"]) {
@@ -848,6 +896,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             VIMLocalized(@"session.tablet-mouse.tooltip", @"Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M).");
         item.image=[NSImage imageWithSystemSymbolName:relative?@"computermouse.fill":@"computermouse" accessibilityDescription:item.label];
         item.target=self;item.action=@selector(toggleRelativeMouse:);return item;
+    }
+    if([identifier isEqual:@"GuestPause"]) {
+        NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
+        item.target=self;item.action=@selector(togglePause:);
+        self.pauseToolbarItem=item;
+        [self configurePauseToolbarItem:item];
+        return item;
     }
     if([identifier isEqual:@"GuestExpand"]) {
         BOOL expanded=[self deviceToolbarExpanded];
@@ -1079,6 +1134,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 + (BOOL)isRunningMachine:(VIMMachine *)machine {
     return sessions[SessionKey(machine)].task.running;
+}
++ (BOOL)isPausedMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    return session.task.running&&session.isPaused;
+}
++ (void)togglePauseForMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    [session togglePause:nil];
 }
 + (void)enableGuestRemoteLogin:(VIMMachine *)machine completion:(void (^)(NSError *))completion {
     VIMSession *session=sessions[SessionKey(machine)];
@@ -1314,7 +1377,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.inputGeneration++;
     self.inputWaitingForPointer=nil;
     [self.inputCoalescer reset];self.inputCoalescer=nil;
-    self.statusPending=NO;
+    self.lastRunState=nil;self.pauseTransitionPending=NO;self.statusPending=NO;self.runStateQueryFailed=NO;
     self.pointerDeviceSynced=NO;
     if(VIMDragAndDropEnabled()) {
         __weak VIMSession *dropWeakSelf=self;
@@ -1425,10 +1488,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                !session.shutdownRequested&&!session.closeAfterShutdown&&
                ![NSProcessInfo.processInfo.arguments containsObject:@"--trace-boot-exceptions"])session.relaunchForGuestReboot=YES;
             session.displayView.displaySleeping=YES;session.statePanel.hidden=YES;
-            if([kind isEqual:@"SUSPEND"]){session.lastRunState=@"suspended";session.status.stringValue=VIMLocalized(@"session.sleeping", @"Sleeping");[session updateInstallationActivity];}
-        } else if([kind isEqual:@"WAKEUP"]) {
-            session.lastRunState=@"running";session.displayView.displaySleeping=NO;
-            session.statePanel.hidden=YES;session.status.stringValue=VIMLocalized(@"session.running", @"Running");[session updateInstallationActivity];
+            if([kind isEqual:@"SUSPEND"]){session.lastRunState=@"suspended";session.status.stringValue=VIMLocalized(@"session.sleeping", @"Sleeping");[session updateInstallationActivity];[session updatePauseToolbarItem];[NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];}
+        } else if([kind isEqual:@"WAKEUP"]||[kind isEqual:@"RESUME"]) {
+            [session applyRunState:@"running"];
+        } else if([kind isEqual:@"STOP"]) {
+            [session applyRunState:@"paused"];
         } else if([kind isEqual:@"DEVICE_TRAY_MOVED"]&&[event[@"data"][@"tray-open"] isEqual:@YES]&&!session.mediaChangePending) {
             NSString *identifier=event[@"data"][@"id"]?:event[@"data"][@"device"];
             NSMutableDictionary *removed=[NSMutableDictionary new];
@@ -4184,15 +4248,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)dispatchInputEvents:(NSArray<NSDictionary *> *)dispatchEvents
                    observer:(void (^)(CFTimeInterval,NSError *))observer
                        done:(void (^)(void))done {
-    if(!self.task.running){if(done)done();return;}
+    if(!self.task.running||self.isPaused){if(done)done();return;}
     __weak VIMSession *weakSelf=self;
     void (^sendInput)(void)=^{
         VIMSession *session=weakSelf;
-        if(!session||!session.task.running){if(done)done();return;}
+        if(!session||!session.task.running||session.isPaused){if(done)done();return;}
         CFTimeInterval inputQueued=observer?CACurrentMediaTime():0;
         [session.control execute:@"input-send-event" arguments:@{@"events":dispatchEvents} completion:^(id result,NSError *error){
             if(observer)observer(inputQueued,error);
-            if(error && session.task.running)session.status.stringValue=error.localizedDescription;
+            BOOL suppressPausedErr=(session.isPaused||session.pauseTransitionPending)&&
+                [error.localizedDescription localizedCaseInsensitiveContainsString:@"VM not running"];
+            if(error && session.task.running && !suppressPausedErr)session.status.stringValue=error.localizedDescription;
             if(done)done();
         }];
     };
@@ -4247,7 +4313,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     VIMInputCoalescer *coalescer=[self ensureInputCoalescer];
     self.displayView.inputHandler=^(NSArray *events){
         VIMSession *session=weakSelf;
-        if(!session||!session.task.running||session.inputCoalescer!=coalescer)return;
+        if(!session||!session.task.running||session.inputCoalescer!=coalescer||session.isPaused||session.pauseTransitionPending)return;
         if([session.lastRunState isEqual:@"suspended"]) {
             if(session.wakePending)return;
             session.wakePending=YES;
@@ -4292,8 +4358,36 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [coalescer enqueueEvents:events];
     };
 }
+- (void)applyRunState:(NSString *)state {
+    if(![state isKindOfClass:NSString.class]||!state.length)return;
+    self.runStateQueryFailed=NO;
+    self.lastRunState=state;
+    if(self.isPaused&&!self.pauseTransitionPending) {
+        // QEMU can also stop independently of the toolbar. Retire any
+        // unsubmitted batches while paused, before a subsequent RESUME.
+        [self retirePointerSelection];
+        [self.inputCoalescer flushNow];
+    }
+    [self updateInstallationActivity];
+    self.displayView.displaySleeping=[@[@"suspended",@"shutdown"] containsObject:state];
+    self.statePanel.hidden=YES;
+    self.stateAction.hidden=YES;
+    NSDictionary *labels=@{@"running":VIMLocalized(@"session.running", @"Running"),@"paused":VIMLocalized(@"session.paused", @"Paused"),@"io-error":VIMLocalized(@"session.paused-a-disk-operation-failed", @"Paused: a disk operation failed"),
+        @"guest-panicked":VIMLocalized(@"session.the-guest-reported-a-kernel-panic", @"The guest reported a kernel panic"),@"internal-error":VIMLocalized(@"session.stopped-an-internal-emulator-error", @"Stopped: an internal emulator error"),
+        @"shutdown":VIMLocalized(@"session.guest-shut-down", @"Guest shut down"),@"suspended":VIMLocalized(@"session.sleeping", @"Sleeping"),@"prelaunch":VIMLocalized(@"session.starting", @"Starting…"),@"watchdog":VIMLocalized(@"session.paused-guest-watchdog-expired", @"Paused: guest watchdog expired")};
+    self.status.stringValue=labels[state]?:[NSString stringWithFormat:VIMLocalized(@"session.guest-state", @"Guest state: %@"),state];
+    if(!self.preparing) {
+        self.window.subtitle=[state isEqual:@"paused"]?VIMLocalized(@"session.paused", @"Paused"):@"";
+    }
+    if([@[@"io-error",@"guest-panicked",@"internal-error",@"watchdog"] containsObject:state]) {
+        self.displayView.displaySleeping=YES;self.statePanel.hidden=NO;
+        self.stateLabel.stringValue=[self.status.stringValue stringByAppendingString:VIMLocalized(@"session.open-controls-session-details-for-more-information", @". Open Controls → Session Details for more information.")];
+    }
+    [self updatePauseToolbarItem];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+}
 - (void)refreshRunState {
-    if(self.statusPending||!self.task.running)return;
+    if(self.statusPending||self.pauseTransitionPending||!self.task.running)return;
     self.statusPending=YES;
     NSUInteger generation=self.inputGeneration;
     __weak VIMSession *weakSelf=self;
@@ -4303,26 +4397,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.statusPending=NO;
         if(!session.task.running)return;
         if(error){session.runStateQueryFailed=YES;session.status.stringValue=error.localizedDescription;return;}
-        NSString *state=[result isKindOfClass:NSDictionary.class]?result[@"status"]:nil;
+        NSString *state=[result isKindOfClass:NSString.class]?nil:([result isKindOfClass:NSDictionary.class]?result[@"status"]:nil);
         if(![state isKindOfClass:NSString.class]||([state isEqual:session.lastRunState]&&!session.runStateQueryFailed))return;
         // Restore the visible status after a transient control timeout even if
         // the VM stayed running throughout it. Preserve the last known sleep
         // state while disconnected so input can still request a wakeup.
-        session.runStateQueryFailed=NO;
-        session.lastRunState=state;
-        [session updateInstallationActivity];
-        [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
-        session.displayView.displaySleeping=[@[@"suspended",@"shutdown"] containsObject:state];
-        session.statePanel.hidden=YES;
-        session.stateAction.hidden=YES;
-        NSDictionary *labels=@{@"running":VIMLocalized(@"session.running", @"Running"),@"paused":VIMLocalized(@"session.paused", @"Paused"),@"io-error":VIMLocalized(@"session.paused-a-disk-operation-failed", @"Paused: a disk operation failed"),
-            @"guest-panicked":VIMLocalized(@"session.the-guest-reported-a-kernel-panic", @"The guest reported a kernel panic"),@"internal-error":VIMLocalized(@"session.stopped-an-internal-emulator-error", @"Stopped: an internal emulator error"),
-            @"shutdown":VIMLocalized(@"session.guest-shut-down", @"Guest shut down"),@"suspended":VIMLocalized(@"session.sleeping", @"Sleeping"),@"prelaunch":VIMLocalized(@"session.starting", @"Starting…"),@"watchdog":VIMLocalized(@"session.paused-guest-watchdog-expired", @"Paused: guest watchdog expired")};
-        session.status.stringValue=labels[state]?:[NSString stringWithFormat:VIMLocalized(@"session.guest-state", @"Guest state: %@"),state];
-        if([@[@"io-error",@"guest-panicked",@"internal-error",@"watchdog"] containsObject:state]) {
-            session.displayView.displaySleeping=YES;session.statePanel.hidden=NO;
-            session.stateLabel.stringValue=[session.status.stringValue stringByAppendingString:VIMLocalized(@"session.open-controls-session-details-for-more-information", @". Open Controls → Session Details for more information.")];
-        }
+        [session applyRunState:state];
         NSData *line=[[NSString stringWithFormat:@"\n[Virtual Intel Mac] QEMU state: %@\n",state] dataUsingEncoding:NSUTF8StringEncoding];
         [session.log writeData:line];
     }];
@@ -4396,14 +4476,27 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if(item.action==@selector(startAgain:)){item.state=self.task.running?NSControlStateValueOn:NSControlStateValueOff;return !self.task.running;}
     if(item.action==@selector(resetMachine:))return self.task.running&&!self.forceResetRequested;
-    if(item.action==@selector(sendForceQuitKey:)||item.action==@selector(takeScreenshot:))return self.task.running&&!self.preparing;
-    if([@[@"undo:",@"cut:",@"copy:",@"paste:",@"selectAll:"] containsObject:NSStringFromSelector(item.action)])return self.task.running;
+    if(item.action==@selector(takeScreenshot:))return self.task.running&&!self.preparing;
+    if(item.action==@selector(sendForceQuitKey:)||item.action==@selector(sendMenuShortcut:))return self.task.running&&!self.preparing&&!self.isPaused&&!self.pauseTransitionPending;
+    if([@[@"undo:",@"cut:",@"copy:",@"paste:",@"selectAll:"] containsObject:NSStringFromSelector(item.action)])return self.task.running&&!self.isPaused&&!self.pauseTransitionPending;
     if(item.action==@selector(shutdown:))return self.task.running&&self.shutdownButton.enabled&&!self.preparing&&!self.shutdownRequested;
     if(item.action==@selector(forceStop:))return self.task.running;
+    if(item.action==@selector(togglePause:)) {
+        BOOL paused=self.isPaused;
+        item.title=paused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause");
+        item.image=VIMSystemSymbolImage(paused?@"play.fill":@"pause.fill",item.title);
+        item.state=paused?NSControlStateValueOn:NSControlStateValueOff;
+        return self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    }
+    if(item.action==@selector(pauseMachine:)) {
+        return self.task.running&&!self.isPaused&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    }
+    if(item.action==@selector(resumeMachine:)) {
+        return self.task.running&&self.isPaused&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    }
     if(item.action==@selector(toggleUSBDevice:))return self.task.running&&self.shutdownButton.enabled;
     if(item.action==@selector(copyGuestIPAddress:))return self.task.running&&self.networkLinkConnected&&[self.guestIPAddresses containsObject:item.representedObject];
     if(item.action==@selector(ejectOpticalMedia:))return !self.mediaChangePending&&[self.class imageRecordForMachine:self.machine slot:[item.representedObject unsignedIntegerValue]]!=nil;
-    if(item.action==@selector(sendMenuShortcut:))return self.task.running&&!self.preparing;
     if(item.action==@selector(changeRetinaMode:)) {
         item.state=[self.displayMode isEqual:@[@"space",@"retina",@"scaled"][item.tag]]?NSControlStateValueOn:NSControlStateValueOff;
         return !self.displayModePending&&(item.tag!=1||self.supportsRetinaDisplay);
@@ -4686,6 +4779,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)releaseGuestKeys {[self.displayView releasePressedKeys];}
 - (void)sendShortcut:(NSArray<NSString *> *)keys {
+    if(self.isPaused||self.pauseTransitionPending)return;
     [self releaseGuestKeys];NSMutableArray *codes=[NSMutableArray array];for(NSString *key in keys)[codes addObject:@{@"type":@"qcode",@"data":key}];
     [self.control execute:@"send-key" arguments:@{@"keys":codes,@"hold-time":@50} completion:^(id result,NSError *error){if(error)VIMPresentError(error,self.window);}];
 }
@@ -5733,6 +5827,74 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(result==NSAlertSecondButtonReturn)stop();
     }];
 }
+- (BOOL)isPaused {
+    return [self.lastRunState isEqual:@"paused"];
+}
+- (IBAction)togglePause:(id)sender {
+    if(self.isPaused)[self resumeMachine:sender];
+    else [self pauseMachine:sender];
+}
+- (NSUInteger)beginPauseTransition {
+    self.pauseTransitionPending=YES;
+    // Submit any queued batches in order before stop on the serial QMP
+    // queue. Earlier pointer and status replies cannot reopen the input gate.
+    [self retirePointerSelection];
+    [self updatePauseToolbarItem];
+    return self.inputGeneration;
+}
+- (BOOL)finishPauseTransition:(NSUInteger)generation error:(NSError *)error {
+    if(self.inputGeneration!=generation||!self.pauseTransitionPending)return NO;
+    // Discard keys seen while blocked, still under the input guard.
+    [self.displayView releasePressedKeys];
+    self.pauseTransitionPending=NO;
+    if(!self.task.running)return NO;
+    if(error) {
+        [self updatePauseToolbarItem];
+        VIMPresentError(error,self.window);
+        return NO;
+    }
+    return YES;
+}
+- (IBAction)pauseMachine:(id)sender {
+    (void)sender;
+    if(!self.task.running||!self.control||self.isPaused||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
+    // The view emits one synchronous release batch on the main thread.
+    // Admit it through the normal input handler before closing that gate.
+    [self.displayView releasePressedKeys];
+    [self.inputCoalescer flushNow];
+    NSUInteger generation=[self beginPauseTransition];
+    __weak VIMSession *weakSelf=self;
+    [self.control execute:@"stop" arguments:@{} completion:^(id result,NSError *error){
+        (void)result;
+        VIMSession *session=weakSelf;
+        if(![session finishPauseTransition:generation error:error])return;
+        [session applyRunState:@"paused"];
+        [session.log writeData:[@"\n[Virtual Intel Mac] QEMU state: paused (user stop)\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    }];
+}
+- (IBAction)resumeMachine:(id)sender {
+    (void)sender;
+    if(!self.task.running||!self.control||!self.isPaused||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
+    NSUInteger generation=[self beginPauseTransition];
+    __weak VIMSession *weakSelf=self;
+    [self.control execute:@"cont" arguments:@{} completion:^(id result,NSError *error){
+        (void)result;
+        VIMSession *session=weakSelf;
+        if(![session finishPauseTransition:generation error:error])return;
+        [session applyRunState:@"running"];
+        [session refreshRunState];
+        if(session.window.isKeyWindow) {
+            [session.window makeFirstResponder:session.displayView];
+            [session.displayView captureInput];
+        }
+        [session.displayView refreshNativeCursor];
+        [session.displayView updateWindowVisibility];
+        [session syncWindowsRefreshRate];
+        session.lastRequestedSize=NSZeroSize;
+        [session scheduleResize];
+        [session.log writeData:[@"\n[Virtual Intel Mac] QEMU state: running (user cont)\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    }];
+}
 - (BOOL)supportsRelativeMouse {
     return self.machine.windowsGuest||self.machine.preMetalGuest;
 }
@@ -5802,7 +5964,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.inputGeneration++;
     self.inputWaitingForPointer=nil;
     [self.inputCoalescer reset];self.inputCoalescer=nil;
-    self.statusPending=NO;
+    self.lastRunState=nil;self.pauseTransitionPending=NO;self.statusPending=NO;self.runStateQueryFailed=NO;
+    if(!self.preparing)self.window.subtitle=@"";
     self.pointerDeviceSynced=NO;
     self.displayView.inputHandler=nil;
     self.displayView.relativeMouseModeObserver=nil;

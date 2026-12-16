@@ -650,7 +650,14 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         [menu addItem:NSMenuItem.separatorItem];
         [menu addItemWithTitle:VIMLocalized(@"library.remove-from-library", @"Remove from Library…") action:@selector(removeSelectedMachine:) keyEquivalent:@""].target=self;return;
     }
-    [menu addItemWithTitle:[VIMSession isRunningMachine:self.selected]?VIMLocalized(@"ui.show", @"Show"):VIMLocalized(@"library.start", @"Start") action:@selector(startMachine:) keyEquivalent:@""].target=self;
+    BOOL selectedRunning=[VIMSession isRunningMachine:self.selected];
+    BOOL selectedPaused=selectedRunning&&[VIMSession isPausedMachine:self.selected];
+    [menu addItemWithTitle:selectedRunning?VIMLocalized(@"ui.show", @"Show"):VIMLocalized(@"library.start", @"Start") action:@selector(startMachine:) keyEquivalent:@""].target=self;
+    if(selectedRunning) {
+        NSMenuItem *pauseItem=[menu addItemWithTitle:selectedPaused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause") action:@selector(togglePauseSelectedMachine:) keyEquivalent:@""];
+        pauseItem.target=self;
+        pauseItem.image=[NSImage imageWithSystemSymbolName:selectedPaused?@"play.fill":@"pause.fill" accessibilityDescription:pauseItem.title];
+    }
     [menu addItemWithTitle:VIMLocalized(@"library.open-window", @"Open Window") action:@selector(openMachineWindow:) keyEquivalent:@""].target=self;
     if(VIMSnapshotsEnabled())[menu addItemWithTitle:VIMLocalized(@"menu.snapshots", @"Snapshots…") action:@selector(snapshotsMachine:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:VIMLocalized(@"library.configure", @"Configure…") action:@selector(machineSettings:) keyEquivalent:@""].target=self;
@@ -670,6 +677,12 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     if(!self.selected)return;NSError *error=nil;
     if([self.selected isKindOfClass:VIMUnavailableMac.class]){[self locateUnavailable:(VIMUnavailableMac *)self.selected];return;}
     if(![VIMSession openMachine:self.selected error:&error])VIMPresentError(error,self.view.window);[self.table reloadData];
+}
+- (void)togglePauseSelectedMachine:(id)sender {
+    (void)sender;
+    if(!self.selected||[self.selected isKindOfClass:VIMUnavailableMac.class])return;
+    [VIMSession togglePauseForMachine:self.selected];
+    [self.table reloadData];
 }
 - (void)snapshotsMachine:(id)sender {
     VIMMachine *machine=self.selected;
@@ -740,6 +753,13 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     });
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if(item.action==@selector(togglePauseSelectedMachine:)) {
+        BOOL running=self.selected!=nil&&![self.selected isKindOfClass:VIMUnavailableMac.class]&&[VIMSession isRunningMachine:self.selected];
+        BOOL paused=running&&[VIMSession isPausedMachine:self.selected];
+        item.title=paused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause");
+        item.image=[NSImage imageWithSystemSymbolName:paused?@"play.fill":@"pause.fill" accessibilityDescription:item.title];
+        return running;
+    }
     if(item.action==@selector(removeSelectedMachine:))return self.selected!=nil&&![VIMSession isRunningMachine:self.selected];
     return YES;
 }

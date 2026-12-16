@@ -11321,6 +11321,24 @@
         }
       }
     },
+    "menu.pause" : {
+      "comment" : "VIMMenuController.m: Pause",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pause"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂停"
+          }
+        }
+      }
+    },
     "menu.refresh-rate" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -11404,6 +11422,24 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "恢复推荐窗口大小"
+          }
+        }
+      }
+    },
+    "menu.resume" : {
+      "comment" : "VIMMenuController.m: Resume",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "继续"
           }
         }
       }
@@ -14802,6 +14838,60 @@
         }
       }
     },
+    "session.pause" : {
+      "comment" : "VIMSession.m: Pause",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pause"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂停"
+          }
+        }
+      }
+    },
+    "session.pause-this-mac" : {
+      "comment" : "VIMSession.m: Pause this Mac",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pause this Mac"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂停此Mac"
+          }
+        }
+      }
+    },
+    "session.pause-this-vm" : {
+      "comment" : "VIMSession.m: Pause this virtual machine",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pause this virtual machine"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂停此虚拟机"
+          }
+        }
+      }
+    },
     "session.paused" : {
       "comment" : "VIMSession.m: Paused",
       "extractionState" : "manual",
@@ -15245,6 +15335,60 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在重启以登录…"
+          }
+        }
+      }
+    },
+    "session.resume" : {
+      "comment" : "VIMSession.m: Resume",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "继续"
+          }
+        }
+      }
+    },
+    "session.resume-this-mac" : {
+      "comment" : "VIMSession.m: Resume this Mac",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume this Mac"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "继续此Mac"
+          }
+        }
+      }
+    },
+    "session.resume-this-vm" : {
+      "comment" : "VIMSession.m: Resume this virtual machine",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume this virtual machine"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "继续此虚拟机"
           }
         }
       }

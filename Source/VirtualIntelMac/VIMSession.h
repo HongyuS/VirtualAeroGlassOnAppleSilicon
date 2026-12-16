@@ -26,6 +26,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL dynamicResolutionEnabled;
 @property(nonatomic, readonly) NSString *displayRefreshRate;
 @property(nonatomic, readonly) NSUInteger activeRefreshRateHz;
+@property(nonatomic, readonly, getter=isPaused) BOOL paused;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
@@ -45,6 +46,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)repairMachine:(VIMMachine *)machine error:(NSError **)error;
 + (BOOL)hasRunningMachines;
 + (BOOL)isRunningMachine:(VIMMachine *)machine;
++ (BOOL)isPausedMachine:(VIMMachine *)machine;
++ (void)togglePauseForMachine:(VIMMachine *)machine;
 + (NSDictionary *)networkDetailsForMachine:(VIMMachine *)machine;
 + (void)changeNetworkMode:(NSString *)mode connected:(BOOL)connected machine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^)(NSError *_Nullable))completion;
 + (void)setNetworkConnected:(BOOL)connected machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
@@ -62,6 +65,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)startAgain:(id)sender;
 - (IBAction)shutdown:(id)sender;
 - (IBAction)forceStop:(id)sender;
+- (IBAction)togglePause:(nullable id)sender;
+- (IBAction)pauseMachine:(nullable id)sender;
+- (IBAction)resumeMachine:(nullable id)sender;
 - (void)syncWindowsRefreshRate;
 - (IBAction)showInstallationGuide:(id)sender;
 - (IBAction)showSessionDetails:(id)sender;
