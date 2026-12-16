@@ -51,6 +51,9 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 - (BOOL)prepareConfigurationForLaunch:(NSError **)error;
 /// Called after acquiring Session.lock, before starting the guest.
 - (BOOL)verifyLaunchConfiguration:(NSError **)error;
+@property(nonatomic, readonly, nullable) NSURL *sharedInstallerURL;
+@property(nonatomic, readonly) BOOL missingSharedInstaller;
+- (BOOL)detachMissingSharedInstaller:(NSError **)error;
 /// Media ownership and display selection are independent: a completed native
 /// installation boots PVG for verification while its ISO is still retained.
 @property(nonatomic, readonly) BOOL requiresInstallerDisplay;

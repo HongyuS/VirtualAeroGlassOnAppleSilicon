@@ -10063,6 +10063,60 @@
         }
       }
     },
+    "library.detach-installer" : {
+      "comment" : "VIMLibraryViewController.m: Detach Installer",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detach Installer"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分离安装程序"
+          }
+        }
+      }
+    },
+    "library.detach-missing-installer" : {
+      "comment" : "VIMLibraryViewController.m: Detach missing installer?",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detach missing installer?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分离缺失的安装程序？"
+          }
+        }
+      }
+    },
+    "library.detach-missing-installer-warning" : {
+      "comment" : "VIMLibraryViewController.m: If the operating system is already installed on the virtual disk, you can try starting this virtual machine without the installer. If it still needs the installer, cancel and restore the file.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If the operating system is already installed on the virtual disk, you can try starting this virtual machine without the installer. If it still needs the installer, cancel and restore the file."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "如果操作系统已安装在虚拟磁盘上，你可以尝试在不附加安装程序的情况下启动此虚拟机。如果仍需要该安装程序，请取消并恢复该文件。"
+          }
+        }
+      }
+    },
     "library.large-thumbnails" : {
       "comment" : "VIMLibraryViewController.m: Large thumbnails",
       "extractionState" : "manual",
@@ -15569,6 +15623,24 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "共享文件夹"
+          }
+        }
+      }
+    },
+    "session.shared-installer-not-found-at-path" : {
+      "comment" : "VIMSession.m: The installer for this virtual machine couldn’t be found at:\\n\\n%@",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The installer for this virtual machine couldn’t be found at:\n\n%@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在以下位置找不到此虚拟机的安装程序：\n\n%@"
           }
         }
       }
@@ -24080,6 +24152,24 @@
         }
       }
     },
+    "vimmachine.installer-reference-changed" : {
+      "comment" : "VIMMachine.m: The installer is available or its reference changed. Refresh the library and try again.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The installer is available or its reference changed. Refresh the library and try again."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装程序现在可用，或其引用已更改。请刷新虚拟机库并重试。"
+          }
+        }
+      }
+    },
     "vimmachine.invalid-setting" : {
       "comment" : "VIMMachineValidation.h: Invalid value for %@.",
       "extractionState" : "manual",
@@ -24272,6 +24362,24 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "远程登录需要指定SSH端口。"
+          }
+        }
+      }
+    },
+    "vimmachine.stop-before-detaching-installer" : {
+      "comment" : "VIMMachine.m: Shut down this virtual machine before detaching its installer.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down this virtual machine before detaching its installer."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先关闭此虚拟机，然后再分离其安装程序。"
           }
         }
       }

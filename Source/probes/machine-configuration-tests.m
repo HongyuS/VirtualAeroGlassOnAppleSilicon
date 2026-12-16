@@ -795,6 +795,93 @@ static void CheckHostStagedBigSurGraphics(NSURL *root) {
     }
     puts("PASS: host-built Big Sur EFI admission is separate from live graphics verification");
 }
+static void CheckMissingSharedInstaller(NSURL *root) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    // 1. Relocated library Machines/ + Installers/<UUID>/Media/Installer.iso
+    NSURL *lib = [root URLByAppendingPathComponent:[@"RelocatedLib-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSURL *machines = [lib URLByAppendingPathComponent:@"Machines"];
+    NSString *attemptUUID = NSUUID.UUID.UUIDString;
+    NSURL *relocatedISO = [[lib URLByAppendingPathComponent:@"Installers"]
+        URLByAppendingPathComponent:[NSString pathWithComponents:@[attemptUUID, @"Media", @"Installer.iso"]]];
+    NSCAssert([fm createDirectoryAtURL:machines withIntermediateDirectories:YES attributes:nil error:nil] &&
+              [fm createDirectoryAtURL:relocatedISO.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil],
+              @"Create relocated library fixture");
+    NSCAssert([@"iso-data" writeToURL:relocatedISO atomically:YES encoding:NSUTF8StringEncoding error:nil], @"Write relocated ISO");
+
+    NSString *oldPath = [NSString stringWithFormat:@"/nonexistent/OldLibrary/Installers/%@/Media/Installer.iso", attemptUUID];
+    NSURL *vmURL = Fixture(machines, @"Relocated Installer");
+    NSURL *configURL = [vmURL URLByAppendingPathComponent:@"Machine.plist"];
+    NSMutableDictionary *config = [[NSDictionary dictionaryWithContentsOfURL:configURL] mutableCopy];
+    config[@"InstallState"] = @"installing";
+    config[@"InstallerMedia"] = oldPath;
+    config[@"InstallerMediaKind"] = @"optical";
+    config[@"InstallerMediaShared"] = @YES;
+    NSCAssert([config writeToURL:configURL atomically:YES], @"Write shared installer config");
+    NSURL *ownershipURL = [vmURL URLByAppendingPathComponent:@"Installation/Ownership.plist"];
+    NSCAssert([fm createDirectoryAtURL:ownershipURL.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil], @"Create Installation dir");
+    NSMutableDictionary *owner = [@{@"FormatVersion":@1, @"MachineIdentifier":config[@"Identifier"],
+                                    @"Media":oldPath, @"Size":@8} mutableCopy];
+    NSCAssert([owner writeToURL:ownershipURL atomically:YES], @"Write Ownership.plist");
+
+    NSError *error = nil;
+    VIMMachine *relocated = [VIMMachine loadURL:vmURL error:&error];
+    NSCAssert(relocated && !error, @"VM with relocated shared installer loads: %@", error);
+    NSCAssert(!relocated.missingSharedInstaller &&
+              [relocated.sharedInstallerURL.URLByResolvingSymlinksInPath.path isEqual:relocatedISO.URLByResolvingSymlinksInPath.path],
+              @"Resolve relocated Installers/<UUID>/Media/Installer.iso via Ownership.plist");
+    NSCAssert(![relocated detachMissingSharedInstaller:&error] && error && relocated.configuration[@"InstallerMedia"],
+              @"Refuse detach while shared installer resolves to an existing file");
+
+    // Size mismatch breaks relocation match, so installer is treated as missing.
+    owner[@"Size"] = @99;
+    NSCAssert([owner writeToURL:ownershipURL atomically:YES], @"Mutate Ownership size");
+    NSCAssert(relocated.missingSharedInstaller && [relocated.sharedInstallerURL.path isEqual:oldPath],
+              @"Mismatched Ownership.plist size must not resolve relocated candidate");
+
+    // Running VM (Session.lock held) cannot detach missing shared installer.
+    int lockFD = open([vmURL URLByAppendingPathComponent:@"State/Session.lock"].fileSystemRepresentation, O_CREAT | O_RDWR, 0600);
+    NSCAssert(lockFD >= 0 && flock(lockFD, LOCK_EX | LOCK_NB) == 0, @"Hold Session.lock");
+    error = nil;
+    NSCAssert(![relocated detachMissingSharedInstaller:&error] && error && relocated.configuration[@"InstallerMedia"],
+              @"Refuse detach while VM is running");
+    close(lockFD);
+
+    // Stopped VM with missing shared installer detaches cleanly and keeps cache in sync.
+    error = nil;
+    NSCAssert([relocated detachMissingSharedInstaller:&error] && !error,
+              @"Detach missing shared installer while stopped: %@", error);
+    NSCAssert(!relocated.missingSharedInstaller && !relocated.sharedInstallerURL &&
+              !relocated.configuration[@"InstallerMedia"] &&
+              !relocated.configuration[@"InstallerMediaKind"] &&
+              !relocated.configuration[@"InstallerMediaShared"],
+              @"Detached installer keys removed from in-memory configuration");
+    VIMMachine *reloaded = [VIMMachine loadURL:vmURL error:&error];
+    NSCAssert(reloaded && !reloaded.configuration[@"InstallerMedia"] && !reloaded.missingSharedInstaller,
+              @"Detached installer persisted to Machine.plist: %@", error);
+    NSCAssert([relocated saveSettings:@{@"CPUCount":@6} error:&error] && [relocated.configuration[@"CPUCount"] isEqual:@6],
+              @"Subsequent saveSettings works after detach: %@", error);
+
+    // 2. Windows 7 VM with missing shared installer ISO stays loadable and detachable.
+    NSURL *winURL = Fixture(root, @"Win7 Missing ISO");
+    NSURL *winConfigURL = [winURL URLByAppendingPathComponent:@"Machine.plist"];
+    NSMutableDictionary *winConfig = [[NSDictionary dictionaryWithContentsOfURL:winConfigURL] mutableCopy];
+    winConfig[@"Guest"] = @"win7";
+    winConfig[@"FirmwareSource"] = @"seabios";
+    winConfig[@"InstallState"] = @"installing";
+    winConfig[@"InstallerMedia"] = @"/nonexistent/Windows7SP1.iso";
+    winConfig[@"InstallerMediaKind"] = @"optical";
+    winConfig[@"InstallerMediaShared"] = @YES;
+    NSCAssert([winConfig writeToURL:winConfigURL atomically:YES], @"Write Win7 missing ISO config");
+    error = nil;
+    VIMMachine *win = [VIMMachine loadURL:winURL error:&error];
+    NSCAssert(win && !error && win.windowsGuest && win.missingSharedInstaller &&
+              [win.sharedInstallerURL.path isEqual:@"/nonexistent/Windows7SP1.iso"],
+              @"Windows 7 VM with missing shared installer ISO remains accessible in Library: %@", error);
+    NSCAssert([win detachMissingSharedInstaller:&error] && !win.missingSharedInstaller && !win.configuration[@"InstallerMedia"],
+              @"Windows 7 missing shared installer detaches cleanly: %@", error);
+    puts("PASS: missing shared installer stays loadable, resolves relocated library media, and detaches safely");
+}
+
 static void CheckBatteryPassthrough(NSURL *root) {
     for(NSString *guest in @[@"vista",@"win7"])
         NSCAssert(VIMGuestSupportsBatteryPassthrough(guest),@"%@ should support battery passthrough",guest);
@@ -865,6 +952,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     CheckUpdateRepairs(root);
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);
+    CheckMissingSharedInstaller(root);
     CheckBatteryPassthrough(root);
     NSURL *original=Fixture(root,@"Mojave");NSError *error=nil;VIMMachine *machine=[VIMMachine loadURL:original error:&error];NSCAssert(machine,@"Fixture loads: %@",error);
     NSString *defaultMAC=VIMNetworkMACAddress(machine.configuration);

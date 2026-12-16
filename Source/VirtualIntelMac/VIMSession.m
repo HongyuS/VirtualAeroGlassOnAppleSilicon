@@ -1276,10 +1276,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (BOOL)launch:(NSError **)error {
     BOOL windowsGuest=self.machine.windowsGuest;
     NSString *installer=self.machine.configuration[@"InstallerMedia"];
-    if(!windowsGuest&&installer.length) {
-        NSURL *URL=[self.machine.configuration[@"InstallerMediaShared"] boolValue]?
-            [NSURL fileURLWithPath:installer]:[self.machine.URL URLByAppendingPathComponent:installer];
-        if(![VIMInstallerAssembly validatePreparedMedia:URL guest:self.machine.guest error:error])return NO;
+    NSURL *installerURL=nil;
+    if(installer.length) {
+        NSURL *sharedInstaller=self.machine.sharedInstallerURL;
+        installerURL=sharedInstaller?:[self.machine.URL URLByAppendingPathComponent:installer];
+        struct stat media;
+        if(sharedInstaller&&lstat(installerURL.fileSystemRepresentation,&media)&&errno==ENOENT) {
+            if(error)*error=VIMSessionError([NSString stringWithFormat:
+                VIMLocalized(@"session.shared-installer-not-found-at-path", @"The installer for this virtual machine couldn’t be found at:\n\n%@"),installer]);
+            return NO;
+        }
+        if(!windowsGuest&&![VIMInstallerAssembly validatePreparedMedia:installerURL guest:self.machine.guest error:error])return NO;
     }
     // Development root is an explicit debug preference, never an implicit
     // dependency on a developer's checkout in the shipping app.
@@ -1624,7 +1631,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [self.machine.URL.path stringByAppendingPathComponent:config[@"Firmware"]]:
             firmwareCode);
         if([key isEqual:@"BootMedia"])return VIMOptionPath(efiOverride?:firmwareEFI);
-        if([key isEqual:@"InstallerMedia"]&&[config[@"InstallerMediaShared"] boolValue])return VIMOptionPath(config[key]);
+        if([key isEqual:@"InstallerMedia"])return VIMOptionPath(installerURL.path);
         return VIMOptionPath([self.machine.URL.path stringByAppendingPathComponent:config[key]]);
     };
     NSString *memory=[config[@"MemoryMiB"] stringValue];
