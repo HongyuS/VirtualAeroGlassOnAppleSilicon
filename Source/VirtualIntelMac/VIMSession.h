@@ -40,6 +40,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES accepts the request; Apple silicon first verifies Rosetta asynchronously.
 /// Missing Rosetta cancels that start and presents Apple's installation option.
 + (BOOL)openMachine:(VIMMachine *)machine error:(NSError **)error;
++ (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error;
++ (void)startMachineToBootMenu:(VIMMachine *)machine;
 /// Development/production-path preparation entry point; does not install yet.
 + (BOOL)prepareMachine:(VIMMachine *)machine error:(NSError **)error;
 /// Prepare and install using the native transaction; leaves reboot explicit.
@@ -80,6 +82,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSMenu *)deviceMenuForKind:(NSString *)kind;
 - (IBAction)sendMenuShortcut:(NSMenuItem *)sender;
 - (IBAction)resetMachine:(id)sender;
+- (IBAction)restartToBIOSBootMenu:(nullable id)sender;
 - (IBAction)changeRetinaMode:(NSMenuItem *)sender;
 - (IBAction)changeDisplayScalingFilter:(NSMenuItem *)sender;
 - (IBAction)changeDisplayRefreshRate:(NSMenuItem *)sender;

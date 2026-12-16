@@ -18,6 +18,10 @@
 #import "VIMHostSupport.h"
 #import "VIMD3DMetalManager.h"
 #import "VIMD3DMetalSetupWindow.h"
+#import "VIMFeatureFlags.h"
+#import "VIMLibraryViewController.h"
+#import "VIMSnapshotManager.h"
+#import "VIMSnapshotWindow.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -246,6 +250,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMNetworkChanged" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:VIMD3DMetalConfigurationChangedNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMSnapshotsChanged" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(packageRelocated:) name:@"VIMMachineRelocated" object:nil];
         window.title=[NSString stringWithFormat:VIMLocalized(@"ui.configuration", @"“%@” Configuration"),machine.name];
         NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:@"VIMConfigurationToolbar"];
@@ -258,8 +263,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)dealloc {[NSNotificationCenter.defaultCenter removeObserver:self];}
 - (BOOL)showsNetworkDetails {
-    return [self.section isEqual:@"Sharing"]&&!self.machine.windowsGuest&&
-        (self.hardwareIndex==0||self.hardwareIndex==1);
+    if(![self.section isEqual:@"Sharing"])return NO;
+    return self.machine.windowsGuest?(self.hardwareIndex==0):(self.hardwareIndex==0||self.hardwareIndex==1);
 }
 - (void)machineSettingsChanged:(NSNotification *)note {
     if(![note.userInfo[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])return;
@@ -272,16 +277,24 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             button.state=[changes[key] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
     }
     if([self.window.firstResponder isKindOfClass:NSTextView.class])return;
+    if([keys containsObject:@"DiskGiB"]) {
+        VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];
+        if([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])self.machine=fresh;
+    }
+    if([self.section isEqual:@"General"]&&[keys containsObject:@"DiskGiB"]){[self readStorageSizes];[self render];return;}
     if([self.section isEqual:@"Sharing"]&&self.hardwareIndex==0&&self.machine.windowsGuest&&
-       [keys containsObject:@"SharedFolders"]){[self render];return;}
+       ([keys containsObject:@"SharedFolders"]||[keys containsObject:@"NetworkMode"]||[keys containsObject:@"NetworkConnected"])){[self render];return;}
     if([self showsNetworkDetails]&&([keys containsObject:@"NetworkMode"]||
        [keys containsObject:@"NetworkConnected"])){[self render];return;}
     if(![self.section isEqual:@"Hardware"])return;
     // Only rebuild panes whose layout or available choices depend on the edit.
     NSDictionary *paneKeys=@{
-        @1:@[@"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend"],
-        @3:@[@"NetworkMode",@"NetworkConnected"],
+        @0:@[@"CPUBackend",@"X87Mode"],
+        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend"],
+        @2:@[@"MouseRegionAccommodation",@"InputReleaseShortcut",@"WindowsKeyboardMapping"],
+        @3:@[@"NetworkMode",@"NetworkConnected",@"ModernHTTPSEnabled"],
         @4:@[@"AudioInputDevice",@"AudioOutputDevice"],
+        @5:@[@"DiskGiB"],
         @6:@[@"OpticalMedia",@"AdditionalMedia"]
     };
     for(NSString *key in paneKeys[@(self.hardwareIndex)])
@@ -291,6 +304,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([notification.name isEqual:@"VIMNetworkChanged"]) {
         VIMMachine *sender=notification.object;
         if(![self showsNetworkDetails]||![sender.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])return;
+    } else if([notification.name isEqual:@"VIMSnapshotsChanged"]) {
+        NSURL *package=notification.object;
+        if(![package isKindOfClass:NSURL.class]||![package.URLByResolvingSymlinksInPath.path isEqual:self.machine.URL.URLByResolvingSymlinksInPath.path])return;
     } else {
         VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];
         if([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])self.machine=fresh;
@@ -385,9 +401,12 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
     NSView *storage=[self storageOverview];
     NSButton *reveal=[self button:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(reveal:)];
+    NSButton *move=[self button:VIMLocalized(@"library.move", @"Move…") action:@selector(moveMachine:)];
+    BOOL busy=[VIMSession isRunningMachine:self.machine]||[VIMDiskMaintenance isMaintainingPackage:self.machine.URL]||[VIMSnapshotManager isBusyForPackage:self.machine.URL]||[VIMLibraryViewController isMovingPackageURL:self.machine.URL];
+    move.enabled=!busy;
     NSTextField *locationLabel=VIMText(VIMLocalized(@"settings.location", @"Location:"),NO);locationLabel.alignment=NSTextAlignmentRight;
     [locationLabel.widthAnchor constraintEqualToConstant:80].active=YES;
-    NSStackView *location=[NSStackView stackViewWithViews:@[locationLabel,reveal]];location.spacing=8;
+    NSStackView *location=[NSStackView stackViewWithViews:@[locationLabel,reveal,move]];location.spacing=8;location.alignment=NSLayoutAttributeFirstBaseline;
     NSStackView *column=VIMColumn(@[grid,divider,storage,location]);column.spacing=16;
     [grid.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
     [divider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
@@ -496,46 +515,70 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         return column;
     }
     if(self.hardwareIndex==1) {
-        NSMutableArray *views=[NSMutableArray new];
-        NSArray *modes=@[@"space",@"retina",@"scaled"],*titles=@[VIMLocalized(@"settings.more-space", @"More Space"),VIMLocalized(@"settings.best-for-retina-display", @"Best for Retina display"),VIMLocalized(@"ui.scaled", @"Scaled")];
-        NSArray *descriptions=@[VIMLocalized(@"settings.graphics-at-full-retina-resolution-text-and-interface-are-small", @"Graphics at full Retina resolution. Text and interface are small."),@"",VIMLocalized(@"settings.graphics-scaled-to-full-size", @"Graphics scaled to full size.")];
-        NSButton *firstOption=nil;
-        for(NSUInteger i=0;i<modes.count;i++) {
-            if(i==1&&!VIMGuestSupportsRetinaDisplay(c))continue;
-            NSButton *option=[NSButton radioButtonWithTitle:titles[i] target:self action:@selector(retinaChanged:)];option.tag=i;
-            if(!firstOption)firstOption=option;
-            option.state=[VIMDisplayMode(c) isEqual:modes[i]];
-            if(![descriptions[i] length]){[views addObject:option];continue;}
-            NSString *copy=i==0&&!VIMGuestSupportsRetinaDisplay(c)?VIMLocalized(@"settings.graphics-at-full-display-resolution-text-and-interface-are-small", @"Graphics at full display resolution. Text and interface are small."):descriptions[i];
-            NSTextField *description=VIMText(copy,NO);
-            NSView *pair=[NSView new];
-            for(NSView *view in @[option,description]){view.translatesAutoresizingMaskIntoConstraints=NO;[pair addSubview:view];}
-            [NSLayoutConstraint activateConstraints:@[[option.topAnchor constraintEqualToAnchor:pair.topAnchor],
-                [option.leadingAnchor constraintEqualToAnchor:pair.leadingAnchor],
-                [description.leadingAnchor constraintEqualToAnchor:pair.leadingAnchor constant:20],
-                [description.topAnchor constraintEqualToAnchor:option.bottomAnchor constant:4],
-                [description.widthAnchor constraintEqualToConstant:285],
-                [description.trailingAnchor constraintEqualToAnchor:pair.trailingAnchor],
-                [description.bottomAnchor constraintEqualToAnchor:pair.bottomAnchor]]];[views addObject:pair];
+        NSMutableArray *rows=[NSMutableArray new];
+        if(self.machine.windowsGuest) {
+            BOOL retinaOn=[c[@"RetinaEnabled"] isKindOfClass:NSNumber.class]?[c[@"RetinaEnabled"] boolValue]:([c[@"DisplayMode"] isKindOfClass:NSString.class]?![c[@"DisplayMode"] isEqual:@"scaled"]:NO);
+            NSButton *retinaCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.retina-full-resolution", @"Use full resolution for Retina display") target:self action:@selector(windowsRetinaChanged:)];
+            retinaCheck.identifier=@"RetinaEnabled";
+            retinaCheck.state=retinaOn?NSControlStateValueOn:NSControlStateValueOff;
+            self.fields[@"RetinaEnabled"]=retinaCheck;
+
+            NSButton *autoScaleCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.windows-auto-scaling", @"Automatically adjust user interface size in Windows") target:self action:@selector(autoDisplayScalingChanged:)];
+            autoScaleCheck.identifier=@"AutoDisplayScalingEnabled";
+            autoScaleCheck.state=([c[@"AutoDisplayScalingEnabled"] isKindOfClass:NSNumber.class]&&[c[@"AutoDisplayScalingEnabled"] boolValue])?NSControlStateValueOn:NSControlStateValueOff;
+            self.fields[@"AutoDisplayScalingEnabled"]=autoScaleCheck;
+
+            NSTextField *autoScaleNote=VIMText(VIMLocalized(@"settings.graphics.windows-auto-scaling-note", @"Scales Windows up to 150% DPI on Retina displays. Changes require signing out and back in to take full effect."),NO);
+            autoScaleNote.font=[NSFont systemFontOfSize:11];
+            NSView *autoScalePair=[NSView new];
+            for(NSView *view in @[autoScaleCheck,autoScaleNote]){view.translatesAutoresizingMaskIntoConstraints=NO;[autoScalePair addSubview:view];}
+            [NSLayoutConstraint activateConstraints:@[
+                [autoScaleCheck.topAnchor constraintEqualToAnchor:autoScalePair.topAnchor],
+                [autoScaleCheck.leadingAnchor constraintEqualToAnchor:autoScalePair.leadingAnchor],
+                [autoScaleCheck.trailingAnchor constraintLessThanOrEqualToAnchor:autoScalePair.trailingAnchor],
+                [autoScaleNote.topAnchor constraintEqualToAnchor:autoScaleCheck.bottomAnchor constant:3],
+                [autoScaleNote.leadingAnchor constraintEqualToAnchor:autoScalePair.leadingAnchor constant:20],
+                [autoScaleNote.widthAnchor constraintEqualToConstant:255],
+                [autoScaleNote.trailingAnchor constraintEqualToAnchor:autoScalePair.trailingAnchor],
+                [autoScaleNote.bottomAnchor constraintEqualToAnchor:autoScalePair.bottomAnchor]]];
+
+            NSButton *autoFit=[NSButton checkboxWithTitle:VIMLocalized(@"settings.auto-fit-window-resolution", @"Auto-fit resolution to window size") target:self action:@selector(dynamicResolutionChanged:)];
+            NSNumber *dynVal=c[@"DynamicResolutionEnabled"];
+            autoFit.state=(dynVal?dynVal.boolValue:YES)?NSControlStateValueOn:NSControlStateValueOff;
+
+            NSStackView *displayStack=VIMColumn(@[retinaCheck,autoScalePair,autoFit]);displayStack.spacing=8;
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.resolution", @"Resolution:")],displayStack]];
+        } else {
+            NSMutableArray *views=[NSMutableArray new];
+            NSArray *modes=@[@"space",@"retina",@"scaled"],*titles=@[VIMLocalized(@"settings.more-space", @"More Space"),VIMLocalized(@"settings.best-for-retina-display", @"Best for Retina display"),VIMLocalized(@"ui.scaled", @"Scaled")];
+            NSArray *descriptions=@[VIMLocalized(@"settings.graphics-at-full-retina-resolution-text-and-interface-are-small", @"Graphics at full Retina resolution. Text and interface are small."),@"",VIMLocalized(@"settings.graphics-scaled-to-full-size", @"Graphics scaled to full size.")];
+            for(NSUInteger i=0;i<modes.count;i++) {
+                if(i==1&&!VIMGuestSupportsRetinaDisplay(c))continue;
+                NSButton *option=[NSButton radioButtonWithTitle:titles[i] target:self action:@selector(retinaChanged:)];option.tag=i;
+                option.state=[VIMDisplayMode(c) isEqual:modes[i]];
+                if(![descriptions[i] length]){[views addObject:option];continue;}
+                NSString *copy=i==0&&!VIMGuestSupportsRetinaDisplay(c)?VIMLocalized(@"settings.graphics-at-full-display-resolution-text-and-interface-are-small", @"Graphics at full display resolution. Text and interface are small."):descriptions[i];
+                NSTextField *description=VIMText(copy,NO);
+                NSView *pair=[NSView new];
+                for(NSView *view in @[option,description]){view.translatesAutoresizingMaskIntoConstraints=NO;[pair addSubview:view];}
+                [NSLayoutConstraint activateConstraints:@[[option.topAnchor constraintEqualToAnchor:pair.topAnchor],
+                    [option.leadingAnchor constraintEqualToAnchor:pair.leadingAnchor],
+                    [description.leadingAnchor constraintEqualToAnchor:pair.leadingAnchor constant:20],
+                    [description.topAnchor constraintEqualToAnchor:option.bottomAnchor constant:4],
+                    [description.widthAnchor constraintEqualToConstant:265],
+                    [description.trailingAnchor constraintEqualToAnchor:pair.trailingAnchor],
+                    [description.bottomAnchor constraintEqualToAnchor:pair.bottomAnchor]]];[views addObject:pair];
+            }
+            NSStackView *options=VIMColumn(views);options.spacing=12;
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.resolution", @"Resolution:")],options]];
         }
-        NSStackView *options=VIMColumn(views);options.spacing=18;
-        NSView *form=[NSView new];NSTextField *label=[NSTextField labelWithString:VIMLocalized(@"settings.resolution", @"Resolution:")];
-        for(NSView *view in @[label,options]){view.translatesAutoresizingMaskIntoConstraints=NO;[form addSubview:view];}
-        [NSLayoutConstraint activateConstraints:@[[label.leadingAnchor constraintEqualToAnchor:form.leadingAnchor],
-            [label.firstBaselineAnchor constraintEqualToAnchor:firstOption.firstBaselineAnchor],
-            [options.leadingAnchor constraintEqualToAnchor:label.trailingAnchor constant:12],
-            [options.trailingAnchor constraintEqualToAnchor:form.trailingAnchor],
-            [options.topAnchor constraintEqualToAnchor:form.topAnchor],
-            [options.bottomAnchor constraintEqualToAnchor:form.bottomAnchor]]];
+
         NSPopUpButton *filter=[NSPopUpButton new];
         [filter addItemsWithTitles:@[VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"),VIMLocalized(@"ui.linear", @"Linear")]];
         [filter selectItemAtIndex:[VIMDisplayScalingFilter(c) isEqual:@"nearest"]?0:1];
         filter.target=self;filter.action=@selector(scalingFilterChanged:);
-        NSTextField *samplingLabel=[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")];
-        CGFloat labelWidth=MAX(label.intrinsicContentSize.width,samplingLabel.intrinsicContentSize.width);
-        label.alignment=NSTextAlignmentRight;
-        [label.widthAnchor constraintEqualToConstant:labelWidth].active=YES;
-        NSMutableArray *rows=[@[@[samplingLabel,filter]] mutableCopy];
+        [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter]];
+
         NSPopUpButton *refreshPopup=nil;
         if(self.machine.windowsGuest) {
             uint32_t detectedMHz=60000u;
@@ -553,24 +596,18 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSString *currentRate=[c[@"DisplayRefreshRate"] isKindOfClass:NSString.class]?c[@"DisplayRefreshRate"]:@"auto";
             for(NSMenuItem *item in refreshPopup.itemArray)if([item.representedObject isEqual:currentRate])[refreshPopup selectItem:item];
             refreshPopup.target=self;refreshPopup.action=@selector(refreshRateChanged:);
-            NSTextField *refreshLabel=[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")];
-            labelWidth=MAX(labelWidth,refreshLabel.intrinsicContentSize.width);
-            [rows addObject:@[refreshLabel,refreshPopup]];
-            NSButton *autoFit=[NSButton checkboxWithTitle:VIMLocalized(@"settings.auto-fit-window-resolution", @"Auto-fit resolution to window size") target:self action:@selector(dynamicResolutionChanged:)];
-            NSNumber *dynVal=c[@"DynamicResolutionEnabled"];
-            autoFit.state=(dynVal?dynVal.boolValue:YES)?NSControlStateValueOn:NSControlStateValueOff;
-            [rows addObject:@[NSGridCell.emptyContentView,autoFit]];
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refreshPopup]];
 
             NSPopUpButton *backendPopup=[NSPopUpButton new];
             backendPopup.accessibilityLabel=VIMLocalized(@"settings.directx-backend.label", @"DirectX Backend");
-            [backendPopup addItemWithTitle:VIMLocalized(@"settings.directx-backend.dxmt", @"DXMT (Built-in)")];
+            [backendPopup addItemWithTitle:VIMLocalized(@"settings.directx-backend.dxmt", @"DXMT Neptune (Default)")];
             backendPopup.lastItem.representedObject=@"dxmt";
             [backendPopup addItemWithTitle:VIMLocalized(@"settings.directx-backend.d3dmetal", @"Apple D3DMetal")];
             backendPopup.lastItem.representedObject=@"d3dmetal";
             NSString *currentBackend=[c[@"NeptuneBackend"] isEqual:@"d3dmetal"]?@"d3dmetal":@"dxmt";
             for(NSMenuItem *item in backendPopup.itemArray)if([item.representedObject isEqual:currentBackend])[backendPopup selectItem:item];
             backendPopup.target=self;backendPopup.action=@selector(neptuneBackendChanged:);
-            backendPopup.toolTip=VIMLocalized(@"settings.directx-backend.tooltip", @"Choose the host DirectX backend. DXMT is built in; Apple D3DMetal is optional and user-supplied.");
+            backendPopup.toolTip=VIMLocalized(@"settings.directx-backend.tooltip", @"Choose the host DirectX backend. DXMT Neptune is the default high-performance DirectX 9–11 backend; Apple D3DMetal is an optional Apple-supplied alternative on macOS 27+.");
 
             VIMD3DMetalValidationResult *d3dmStatus=[VIMD3DMetalManager validateConfiguredFramework];
             NSString *hintText=nil;
@@ -578,31 +615,29 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSColor *hintColor=NSColor.secondaryLabelColor;
             if([currentBackend isEqual:@"d3dmetal"]) {
                 if(d3dmStatus.valid) {
-                    hintText=[NSString stringWithFormat:VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready. Faster DX11; user-supplied."),d3dmStatus.displayVersion];
+                    hintText=[NSString stringWithFormat:VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready. Optional Apple-supplied alternative on macOS 27+."),d3dmStatus.displayVersion];
                     hintColor=NSColor.systemGreenColor;
                 } else {
-                    hintText=VIMLocalized(@"settings.directx-backend.hint-missing", @"Not configured. Requires Apple D3DMetal 4.0b4+ (ARM64).");
+                    hintText=VIMLocalized(@"settings.directx-backend.hint-missing", @"Not configured. Optional Apple-supplied alternative (D3DMetal 4.0b4+ on macOS 27+).");
                     hintToolTip=d3dmStatus.failureReason;
                     hintColor=NSColor.systemOrangeColor;
                 }
             } else {
-                hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in and ready. Best for Aero Glass and DX8–DX11.");
+                hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Default high-performance DirectX 9–11 backend for Aero Glass and games.");
             }
             NSTextField *backendHint=VIMText(hintText,NO);
             backendHint.font=[NSFont systemFontOfSize:11];
             backendHint.textColor=hintColor;
             backendHint.toolTip=hintToolTip;
-            [backendHint.widthAnchor constraintEqualToConstant:285].active=YES;
+            [backendHint.widthAnchor constraintEqualToConstant:275].active=YES;
             NSButton *setupButton=[self button:VIMLocalized(@"settings.directx-backend.setup-button", @"Configure…") action:@selector(openD3DMetalSetup:)];
             setupButton.toolTip=VIMLocalized(@"settings.directx-backend.setup-tooltip", @"Open Apple D3DMetal Setup…");
             NSStackView *backendRow=[NSStackView stackViewWithViews:@[backendPopup,setupButton]];
             backendRow.spacing=8;
-            backendRow.alignment=NSLayoutAttributeCenterY;
+            backendRow.alignment=NSLayoutAttributeFirstBaseline;
             NSStackView *backendColumn=VIMColumn(@[backendRow,backendHint]);
             backendColumn.spacing=4;
-            NSTextField *backendLabel=[NSTextField labelWithString:VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:")];
-            labelWidth=MAX(labelWidth,backendLabel.intrinsicContentSize.width);
-            [rows addObject:@[backendLabel,backendColumn]];
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:")],backendColumn]];
         }
         NSPopUpButton *renderer=nil;
         if([self.machine.guest isEqual:@"mojave"]) {
@@ -612,16 +647,19 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             renderer.target=self;renderer.action=@selector(openGLRendererChanged:);renderer.accessibilityLabel=VIMLocalized(@"settings.opengl-renderer", @"OpenGL renderer");
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.opengl", @"OpenGL:")],renderer]];
         }
-        NSGridView *sampling=[NSGridView gridViewWithViews:rows];
+        NSGridView *grid=[NSGridView gridViewWithViews:rows];
         // The grid must own both controls before their cross-view constraint.
         if(renderer)[renderer.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
         if(refreshPopup)[refreshPopup.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
-        if(self.machine.windowsGuest)[sampling rowAtIndex:sampling.numberOfRows-1].rowAlignment=NSGridRowAlignmentFirstBaseline;
-        sampling.columnSpacing=12;sampling.rowSpacing=16;
-        [sampling columnAtIndex:0].width=labelWidth;
-        [sampling columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
-        [sampling columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
-        return VIMColumn(@[form,sampling,VIMText(VIMLocalized(@"vimmachinesettings.changes-apply-after-restart-the-scaling-filter-applies-immediately", @"Changes apply after restart. The scaling filter applies immediately."),NO)]);
+        grid.columnSpacing=12;grid.rowSpacing=self.machine.windowsGuest?12:16;
+        [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
+        [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
+        NSTextField *footer=VIMText(self.machine.windowsGuest?
+            VIMLocalized(@"settings.graphics.windows-footer", @"Resolution, Scaling Filter, Refresh Rate, and Auto-Fit apply immediately. Changing the DirectX Backend applies after restart."):
+            VIMLocalized(@"vimmachinesettings.changes-apply-after-restart-the-scaling-filter-applies-immediately", @"Changes apply after restart. The scaling filter applies immediately."),NO);
+        NSStackView *column=VIMColumn(@[grid,footer]);column.spacing=self.machine.windowsGuest?12:16;
+        [footer.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        return column;
     }
     if(self.hardwareIndex==4) {
         NSPopUpButton *output=[self audioPopup:NO],*input=[self audioPopup:YES];
@@ -646,19 +684,83 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.interface", @"Interface:")],bridge]];
         }
         [rows addObject:@[NSGridCell.emptyContentView,[self button:VIMLocalized(@"settings.advanced", @"Advanced…") action:@selector(networkAdvanced:)]]];
-        NSGridView *grid=[NSGridView gridViewWithViews:rows];grid.columnSpacing=12;grid.rowSpacing=20;
+        NSGridView *grid=[NSGridView gridViewWithViews:rows];grid.columnSpacing=12;grid.rowSpacing=16;
         [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         NSString *explanation=[mode isEqual:@"host"]?VIMLocalized(@"settings.connects-to-this-mac-and-other-host-only-virtual-macs", @"Connects to this Mac and other host-only virtual machines, without access to the internet."):([mode isEqual:@"bridged"]?VIMLocalized(@"settings.connects-directly-to-your-local-network-other-devices-can-reach", @"Connects directly to your local network. Other devices can reach services you enable inside the virtual machine."):VIMLocalized(@"settings.the-virtual-mac-shares-this-mac-s-internet-connection", @"The virtual machine shares this Mac’s internet connection."));
-        return VIMColumn(@[grid,VIMText(explanation,NO)]);
+        NSTextField *explanationLabel=VIMText(explanation,NO);
+        if(!self.machine.windowsGuest) {
+            NSStackView *column=VIMColumn(@[grid,explanationLabel]);
+            [explanationLabel.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+            return column;
+        }
+        NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
+        NSButton *modernHTTPS=[self toggle:@"ModernHTTPSEnabled" title:VIMLocalized(@"settings.network.modern-https", @"Enable modern HTTPS (TLS 1.2 & Root CA)")];
+        NSTextField *httpsNote=VIMText(VIMLocalized(@"settings.network.modern-https-description", @"Configures Windows 7 Schannel TLS 1.2 and imports bundled trusted Root CA certificates via Guest Tools. Windows Vista requires KB4019276 for TLS 1.2."),NO);
+        httpsNote.font=[NSFont systemFontOfSize:11];
+        NSView *httpsContainer=[NSView new];
+        modernHTTPS.translatesAutoresizingMaskIntoConstraints=NO;
+        httpsNote.translatesAutoresizingMaskIntoConstraints=NO;
+        [httpsContainer addSubview:modernHTTPS];
+        [httpsContainer addSubview:httpsNote];
+        NSMutableArray<NSLayoutConstraint *> *httpsConstraints=[@[
+            [modernHTTPS.topAnchor constraintEqualToAnchor:httpsContainer.topAnchor],
+            [modernHTTPS.leadingAnchor constraintEqualToAnchor:httpsContainer.leadingAnchor],
+            [modernHTTPS.trailingAnchor constraintLessThanOrEqualToAnchor:httpsContainer.trailingAnchor],
+            [httpsNote.topAnchor constraintEqualToAnchor:modernHTTPS.bottomAnchor constant:4],
+            [httpsNote.leadingAnchor constraintEqualToAnchor:httpsContainer.leadingAnchor constant:20],
+            [httpsNote.trailingAnchor constraintEqualToAnchor:httpsContainer.trailingAnchor]
+        ] mutableCopy];
+        if([VIMSession isRunningMachine:self.machine]) {
+            NSButton *applyNow=[self button:VIMLocalized(@"settings.network.modern-https-apply-now", @"Apply Now") action:@selector(applyModernHTTPSNow:)];
+            applyNow.toolTip=VIMLocalized(@"settings.network.modern-https-apply-tooltip", @"Apply TLS 1.2 and Root CA configuration to this running Windows virtual machine now.");
+            applyNow.translatesAutoresizingMaskIntoConstraints=NO;
+            [httpsContainer addSubview:applyNow];
+            [httpsConstraints addObjectsFromArray:@[
+                [applyNow.topAnchor constraintEqualToAnchor:httpsNote.bottomAnchor constant:8],
+                [applyNow.leadingAnchor constraintEqualToAnchor:httpsContainer.leadingAnchor constant:20],
+                [applyNow.bottomAnchor constraintEqualToAnchor:httpsContainer.bottomAnchor]
+            ]];
+        } else {
+            [httpsConstraints addObject:[httpsNote.bottomAnchor constraintEqualToAnchor:httpsContainer.bottomAnchor]];
+        }
+        [NSLayoutConstraint activateConstraints:httpsConstraints];
+        NSStackView *column=VIMColumn(@[grid,explanationLabel,divider,httpsContainer]);column.spacing=12;
+        [explanationLabel.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        [divider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        [httpsContainer.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        return column;
     }
     if(self.hardwareIndex==2) {
+        NSPopUpButton *release=[NSPopUpButton new];[release addItemsWithTitles:@[@"Control–Option",@"Command–Option"]];
+        release.identifier=@"InputReleaseShortcut";release.target=self;release.action=@selector(inputPreferenceChanged:);
+        [release selectItemAtIndex:[c[release.identifier] isEqual:@"command-option"]?1:0];
+        if(self.machine.windowsGuest) {
+            NSPopUpButton *mapping=[NSPopUpButton new];
+            [mapping addItemsWithTitles:@[
+                VIMLocalized(@"app.default", @"Default"),
+                VIMLocalized(@"settings.keyboard-mapping.swap", @"Swap Command ↔ Control"),
+                VIMLocalized(@"settings.keyboard-mapping.command-to-control", @"Command → Control")]];
+            mapping.identifier=@"WindowsKeyboardMapping";
+            mapping.accessibilityLabel=VIMLocalized(@"settings.keyboard-mapping.label", @"Command / Control Mapping");
+            mapping.target=self;mapping.action=@selector(inputPreferenceChanged:);
+            NSUInteger mappingIndex=[@[@"default",@"swap",@"command-to-control"] indexOfObject:c[@"WindowsKeyboardMapping"]?:@"default"];
+            [mapping selectItemAtIndex:mappingIndex==NSNotFound?0:mappingIndex];
+            CGFloat popupWidth=MAX(210,ceil(mapping.intrinsicContentSize.width));
+            [mapping.widthAnchor constraintEqualToConstant:popupWidth].active=YES;
+            [release.widthAnchor constraintEqualToConstant:popupWidth].active=YES;
+            NSGridView *grid=[NSGridView gridViewWithViews:@[
+                @[[NSTextField labelWithString:VIMLocalized(@"settings.keyboard-mapping.title", @"Command / Control:")],mapping],
+                @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.release-mouse-keyboard", @"Release Mouse & Keyboard:")],release]]];
+            grid.columnSpacing=12;grid.rowSpacing=18;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
+            NSTextField *note=VIMText(VIMLocalized(@"settings.keyboard-mapping.description", @"Choose how Command and Control keys are sent to Windows. You can still send the Windows key from Devices → Keyboard. Changes apply immediately."),NO);
+            NSStackView *column=VIMColumn(@[grid,note]);
+            [note.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+            return column;
+        }
         NSPopUpButton *region=[NSPopUpButton new];[region addItemsWithTitles:@[VIMLocalized(@"vimmachinesettings.automatic-default", @"Automatic (Default)"),VIMLocalized(@"common.on", @"On"),VIMLocalized(@"common.off", @"Off")]];
         region.identifier=@"MouseRegionAccommodation";region.target=self;region.action=@selector(inputPreferenceChanged:);
         NSUInteger regionIndex=[@[@"automatic",@"on",@"off"] indexOfObject:c[region.identifier]?:@"automatic"];
         [region selectItemAtIndex:regionIndex==NSNotFound?0:regionIndex];
-        NSPopUpButton *release=[NSPopUpButton new];[release addItemsWithTitles:@[@"Control–Option",@"Command–Option"]];
-        release.identifier=@"InputReleaseShortcut";release.target=self;release.action=@selector(inputPreferenceChanged:);
-        [release selectItemAtIndex:[c[release.identifier] isEqual:@"command-option"]?1:0];
         for(NSPopUpButton *popup in @[region,release])[popup.widthAnchor constraintEqualToConstant:170].active=YES;
         NSGridView *grid=[NSGridView gridViewWithViews:@[
             @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.mouse-region-accommodation", @"Mouse Region Accommodation:")],region],
@@ -704,18 +806,44 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     uint64_t capacity=self.machine.diskCapacityBytes;NSNumber *allocated=nil;
     [[self.machine.URL URLByAppendingPathComponent:self.machine.configuration[@"Disk"]] getResourceValue:&allocated forKey:NSURLTotalFileAllocatedSizeKey error:nil];
     NSString *size=allocated?[NSByteCountFormatter stringFromByteCount:allocated.longLongValue countStyle:NSByteCountFormatterCountStyleFile]:VIMLocalized(@"library.unavailable", @"Unavailable");
+    BOOL running=[VIMSession isRunningMachine:self.machine];
+    BOOL busy=[VIMDiskMaintenance hasActiveOperation]||[VIMSnapshotManager isBusyForPackage:self.machine.URL]||[VIMLibraryViewController isMovingPackageURL:self.machine.URL];
+    BOOL hasSnapshots=[VIMSnapshotManager snapshotsForMachineURL:self.machine.URL currentIdentifier:nil].count>0;
+    NSUInteger currentGiB=capacity?(NSUInteger)MAX(1ULL,(capacity+(1ULL<<30)-1)/(1ULL<<30)):0;
+
+    NSButton *reveal=[self button:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(reveal:)];
+    NSButton *move=[self button:VIMLocalized(@"library.move", @"Move…") action:@selector(moveMachine:)];
+    move.enabled=!running&&!busy;
+    NSStackView *locationTools=[NSStackView stackViewWithViews:@[reveal,move]];locationTools.spacing=8;
+
+    NSTextField *capacityLabel=[NSTextField labelWithString:capacity?[NSString stringWithFormat:@"%g GB",capacity/(double)(1ULL<<30)]:VIMLocalized(@"settings.not-recorded", @"Not recorded")];
+    NSButton *resize=[self button:VIMLocalized(@"settings.disk.resize-button", @"Resize Disk…") action:@selector(resizeDisk:)];
+    resize.enabled=!running&&!busy&&!hasSnapshots&&capacity>0&&currentGiB<2048;
+    if(running)resize.toolTip=VIMLocalized(@"vimmachine.stop-before-resizing", @"Shut down this virtual machine before resizing its disk.");
+    else if(hasSnapshots)resize.toolTip=VIMLocalized(@"vimmachine.resize-has-snapshots", @"Delete all snapshots before resizing this virtual disk.");
+    else if(currentGiB>=2048)resize.toolTip=VIMLocalized(@"settings.disk.resize-tooltip-max", @"This virtual disk is already at the maximum supported capacity (2048 GB).");
+    else resize.toolTip=VIMLocalized(@"settings.disk.resize-tooltip", @"Enlarge this virtual machine’s virtual disk capacity.");
+    NSStackView *capacityRow=[NSStackView stackViewWithViews:@[capacityLabel,resize]];capacityRow.spacing=12;capacityRow.alignment=NSLayoutAttributeFirstBaseline;
+
     NSButton *reclaim=[self button:VIMLocalized(@"diskmaintenance.reclaim-space", @"Reclaim Space…") action:@selector(maintainDisk:)],*compress=[self button:VIMLocalized(@"diskmaintenance.compress", @"Compress…") action:@selector(maintainDisk:)];compress.tag=1;
-    BOOL running=[VIMSession isRunningMachine:self.machine];reclaim.enabled=compress.enabled=!running&&![VIMDiskMaintenance hasActiveOperation];
+    reclaim.enabled=compress.enabled=!running&&!busy;
     reclaim.toolTip=VIMLocalized(@"diskmaintenance.rebuild-the-disk-image-to-recover-unused-storage", @"Rebuild the disk image to recover unused storage.");
     compress.toolTip=VIMLocalized(@"diskmaintenance.reclaim-unused-storage-and-compress-existing-data", @"Reclaim unused storage and compress existing data.");
     NSStackView *tools=[NSStackView stackViewWithViews:@[reclaim,compress]];tools.spacing=8;
-    NSGridView *grid=[NSGridView gridViewWithViews:@[
+
+    NSMutableArray *rows=[@[
         @[[NSTextField labelWithString:VIMLocalized(@"settings.source", @"Source:")],source],
-        @[NSGridCell.emptyContentView,[self button:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(reveal:)]],
-        @[[NSTextField labelWithString:VIMLocalized(@"diskmaintenance.capacity", @"Capacity:")],[NSTextField labelWithString:capacity?[NSString stringWithFormat:@"%g GB",capacity/(double)(1ULL<<30)]:VIMLocalized(@"settings.not-recorded", @"Not recorded")]],
+        @[NSGridCell.emptyContentView,locationTools],
+        @[[NSTextField labelWithString:VIMLocalized(@"diskmaintenance.capacity", @"Capacity:")],capacityRow],
         @[[NSTextField labelWithString:VIMLocalized(@"diskmaintenance.space-on-this-mac", @"Space on this Mac:")],[NSTextField labelWithString:size]],
-        @[[NSTextField labelWithString:VIMLocalized(@"diskmaintenance.maintenance", @"Maintenance:")],tools]]];
-    grid.columnSpacing=12;grid.rowSpacing=16;
+        @[[NSTextField labelWithString:VIMLocalized(@"diskmaintenance.maintenance", @"Maintenance:")],tools]
+    ] mutableCopy];
+    if(VIMSnapshotsEnabled()) {
+        NSButton *manageSnapshots=[self button:VIMLocalized(@"settings.disk.manage-snapshots", @"Manage Snapshots…") action:@selector(manageSnapshots:)];
+        [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.disk.snapshots-label", @"Snapshots:")],manageSnapshots]];
+    }
+    NSGridView *grid=[NSGridView gridViewWithViews:rows];
+    grid.columnSpacing=12;grid.rowSpacing=14;
     [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
     return VIMColumn(@[grid]);
 }
@@ -734,13 +862,12 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)runDiskMaintenance:(BOOL)compressed {
     if(self.maintenanceWindow||[VIMDiskMaintenance hasActiveOperation])return;
-    NSURL *image=[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Runtime/bin/qemu-img"];
-    NSString *root=VIMDevelopmentSourceRoot();
-    if(root.length) {
-        NSString *runtime=[NSDictionary dictionaryWithContentsOfFile:[root stringByAppendingPathComponent:@"Build/RuntimeLocation.plist"]][@"Directory"];
-        if(!runtime.length){VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Runtime" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"vimmachinesettings.open-the-complete-virtual-intel-mac-app-to-maintain", @"Open the complete Virtual Aero Glass app to maintain its disks.")}],self.window);return;}
-        image=[[NSURL fileURLWithPath:runtime] URLByAppendingPathComponent:@"qemu-img"];
+    NSString *qemuImgPath=[VIMMachine resolvedQemuImgPath];
+    if(!qemuImgPath.length) {
+        VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Runtime" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"vimmachinesettings.open-the-complete-virtual-intel-mac-app-to-maintain", @"Open the complete Virtual Aero Glass app to maintain its disks.")}],self.window);
+        return;
     }
+    NSURL *image=[NSURL fileURLWithPath:qemuImgPath];
     NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,440,208) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     window.title=self.machine.name;window.releasedWhenClosed=NO;
     window.tabbingMode=NSWindowTabbingModeDisallowed;
@@ -799,9 +926,159 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         finished.informativeText=[NSString stringWithFormat:VIMLocalized(@"diskmaintenance.saved-for-the-virtual-disk-s-capacity-is-unchanged", @"Saved %@ for “%@”. The virtual disk’s capacity is unchanged."),size(saved),self.machine.name];
         NSGridView *summary=[NSGridView gridViewWithViews:@[@[VIMText(VIMLocalized(@"diskmaintenance.before", @"Before"),NO),VIMText(size(result[@"BeforeBytes"]),NO)],
             @[VIMText(VIMLocalized(@"diskmaintenance.after", @"After"),NO),VIMText(size(result[@"AfterBytes"]),YES)]]];summary.columnSpacing=24;summary.rowSpacing=8;
-        [summary columnAtIndex:1].xPlacement=NSGridCellPlacementTrailing;finished.accessoryView=summary;
+        [summary columnAtIndex:1].xPlacement=NSGridCellPlacementTrailing;
+        [summary layoutSubtreeIfNeeded];
+        NSSize summarySize=summary.fittingSize;
+        summary.frame=NSMakeRect(0,0,MAX(220,ceil(summarySize.width)),ceil(summarySize.height));
+        finished.accessoryView=summary;
     } else finished.informativeText=[NSString stringWithFormat:VIMLocalized(@"diskmaintenance.already-uses-the-same-or-less-storage-its-original-disk-was-kept", @"“%@” already uses the same or less storage. Its original disk was kept."),self.machine.name];
     [finished addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(finished,self.window,nil);
+}
+- (void)manageSnapshots:(id)sender {
+    (void)sender;
+    [VIMSnapshotWindow showForMachine:self.machine];
+}
+- (void)moveMachine:(id)sender {
+    (void)sender;
+    [self saveDescription];
+    [self.window makeFirstResponder:nil];
+    if(self.invalidField)return;
+    __weak typeof(self) weakSelf=self;
+    [VIMLibraryViewController moveMachine:self.machine fromWindow:self.window completion:^(BOOL moved, NSError *error){
+        (void)error;
+        if(!moved||!weakSelf)return;
+        VIMMachine *fresh=[VIMMachine loadURL:weakSelf.machine.URL error:nil];
+        if(fresh)weakSelf.machine=fresh;
+        weakSelf.window.title=[NSString stringWithFormat:VIMLocalized(@"ui.configuration", @"“%@” Configuration"),weakSelf.machine.name];
+        [weakSelf readStorageSizes];
+        [weakSelf render];
+        if(weakSelf.completion)weakSelf.completion();
+    }];
+}
+- (void)resizeStepperChanged:(NSStepper *)sender {
+    NSTextField *field=(id)sender.cell.representedObject;
+    if([field isKindOfClass:NSTextField.class])field.integerValue=sender.integerValue;
+}
+- (void)resizeDisk:(id)sender {
+    (void)sender;
+    if(self.maintenanceWindow||[VIMDiskMaintenance hasActiveOperation]||[VIMSnapshotManager isBusyForPackage:self.machine.URL]||[VIMLibraryViewController isMovingPackageURL:self.machine.URL])return;
+    if([VIMSession isRunningMachine:self.machine]) {
+        self.feedback.stringValue=VIMLocalized(@"vimmachine.stop-before-resizing", @"Shut down this virtual machine before resizing its disk.");
+        return;
+    }
+    if([VIMSnapshotManager snapshotsForMachineURL:self.machine.URL currentIdentifier:nil].count>0) {
+        self.feedback.stringValue=VIMLocalized(@"vimmachine.resize-has-snapshots", @"Delete all snapshots before resizing this virtual disk.");
+        return;
+    }
+    uint64_t capacity=self.machine.diskCapacityBytes;
+    if(!capacity)return;
+    NSUInteger currentGiB=(NSUInteger)MAX(1ULL,(capacity+(1ULL<<30)-1)/(1ULL<<30));
+    if(currentGiB>=2048) {
+        self.feedback.stringValue=VIMLocalized(@"settings.disk.resize-tooltip-max", @"This virtual disk is already at the maximum supported capacity (2048 GB).");
+        return;
+    }
+    NSUInteger suggestedGiB=MIN((NSUInteger)2048,currentGiB+16);
+    NSTextField *currentField=[NSTextField labelWithString:[NSString stringWithFormat:@"%lu GB",(unsigned long)currentGiB]];
+    NSTextField *sizeField=[NSTextField textFieldWithString:[NSString stringWithFormat:@"%lu",(unsigned long)suggestedGiB]];
+    [sizeField.widthAnchor constraintEqualToConstant:90].active=YES;
+    NSStepper *stepper=[NSStepper new];
+    stepper.minValue=(double)(currentGiB+1);stepper.maxValue=2048;stepper.increment=8;
+    stepper.doubleValue=(double)suggestedGiB;
+    stepper.target=self;stepper.action=@selector(resizeStepperChanged:);
+    stepper.cell.representedObject=sizeField;
+    NSStackView *sizeRow=[NSStackView stackViewWithViews:@[sizeField,[NSTextField labelWithString:@"GB"],stepper]];
+    sizeRow.spacing=6;sizeRow.alignment=NSLayoutAttributeFirstBaseline;
+    NSGridView *grid=[NSGridView gridViewWithViews:@[
+        @[[NSTextField labelWithString:VIMLocalized(@"settings.disk.resize-current-label", @"Current Capacity:")],currentField],
+        @[[NSTextField labelWithString:VIMLocalized(@"settings.disk.resize-new-label", @"New Capacity:")],sizeRow]
+    ]];
+    grid.columnSpacing=12;grid.rowSpacing=14;grid.rowAlignment=NSGridRowAlignmentFirstBaseline;
+    [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
+    [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
+    VIMAlignFormBaselines(grid);
+    NSTextField *note=VIMText(self.machine.windowsGuest?
+        VIMLocalized(@"settings.disk.resize-note-windows", @"Virtual disks can only be enlarged (up to 2048 GB). After resizing, start Windows and use Disk Management (diskmgmt.msc) to extend the partition into the added space."):
+        VIMLocalized(@"settings.disk.resize-note-generic", @"Virtual disks can only be enlarged (up to 2048 GB). After resizing, expand the partition inside the virtual machine to use the added space."),NO);
+    [note.widthAnchor constraintEqualToConstant:360].active=YES;
+    VIMConfigurationSheet *sheet=[[VIMConfigurationSheet alloc] initWithTitle:VIMLocalized(@"settings.disk.resize-title", @"Resize Virtual Disk") content:VIMColumn(@[grid,note])];
+    __block NSUInteger requestedGiB=0;
+    sheet.save=^BOOL(NSWindow *window){
+        NSString *trimmed=[sizeField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSScanner *scanner=[NSScanner scannerWithString:trimmed];
+        long long value=0;
+        if(![scanner scanLongLong:&value]||!scanner.isAtEnd||value<=0||value>2048) {
+            VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Settings" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"vimmachine.resize-invalid-size", @"Choose a disk size up to 2048 GB.")}],window);
+            return NO;
+        }
+        if((NSUInteger)value<=currentGiB) {
+            VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Settings" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"vimmachine.resize-must-be-larger", @"Virtual disks can only be enlarged. Choose a size larger than the current disk capacity.")}],window);
+            return NO;
+        }
+        requestedGiB=(NSUInteger)value;
+        return YES;
+    };
+    __weak typeof(self) weakSelf=self;
+    [self presentEditor:sheet completion:^{
+        if(requestedGiB>0)[weakSelf runDiskResizeToGiB:requestedGiB];
+    }];
+}
+- (void)runDiskResizeToGiB:(NSUInteger)newGiB {
+    if(self.maintenanceWindow||[VIMDiskMaintenance hasActiveOperation])return;
+    NSString *qemuImgPath=[VIMMachine resolvedQemuImgPath];
+    if(!qemuImgPath.length) {
+        VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Runtime" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"creation.missing-qemu-img-runtime", @"The qemu-img disk tool is missing from the application runtime.")}],self.window);
+        return;
+    }
+    NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,420,164) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    window.title=self.machine.name;window.releasedWhenClosed=NO;
+    window.tabbingMode=NSWindowTabbingModeDisallowed;
+    NSTextField *title=VIMText(VIMLocalized(@"settings.disk.resizing-title", @"Resizing Disk"),YES);title.font=[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    NSTextField *status=VIMText([NSString stringWithFormat:VIMLocalized(@"settings.disk.resizing-status", @"Enlarging virtual disk to %lu GB…"),(unsigned long)newGiB],NO);status.textColor=NSColor.labelColor;
+    NSStackView *identity=VIMColumn(@[title,status]);identity.spacing=4;
+    NSStackView *header=[NSStackView stackViewWithViews:@[VIMDiskSymbol(28),identity]];header.spacing=14;header.alignment=NSLayoutAttributeCenterY;
+    NSProgressIndicator *progress=[NSProgressIndicator new];progress.style=NSProgressIndicatorStyleBar;progress.indeterminate=YES;[progress startAnimation:nil];
+    NSStackView *content=VIMColumn(@[header,progress]);content.spacing=18;content.translatesAutoresizingMaskIntoConstraints=NO;
+    [window.contentView addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.leadingAnchor constraintEqualToAnchor:window.contentView.leadingAnchor constant:24],
+        [content.trailingAnchor constraintEqualToAnchor:window.contentView.trailingAnchor constant:-24],
+        [content.topAnchor constraintEqualToAnchor:window.contentView.topAnchor constant:24],
+        [content.bottomAnchor constraintEqualToAnchor:window.contentView.bottomAnchor constant:-24],
+        [header.widthAnchor constraintEqualToAnchor:content.widthAnchor],
+        [identity.widthAnchor constraintEqualToAnchor:header.widthAnchor constant:-50],
+        [progress.widthAnchor constraintEqualToAnchor:content.widthAnchor]
+    ]];
+    self.maintenanceWindow=window;
+    self.diskActivity=[VIMInstallationActivity beginWithReason:VIMLocalized(@"settings.disk.resizing-activity", @"Resizing a virtual machine disk")];
+    [self.window beginSheet:window completionHandler:nil];
+    VIMMachine *targetMachine=self.machine;
+    __weak typeof(self) weakSelf=self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSError *resizeError=nil;
+        BOOL ok=[targetMachine resizePrimaryDiskToGiB:newGiB qemuImgPath:qemuImgPath error:&resizeError];
+        dispatch_async(dispatch_get_main_queue(),^{
+            [progress stopAnimation:nil];
+            [weakSelf.window endSheet:window];[window orderOut:nil];
+            weakSelf.maintenanceWindow=nil;weakSelf.diskActivity=nil;
+            if(!weakSelf)return;
+            [weakSelf readStorageSizes];
+            [weakSelf render];
+            [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+            if(weakSelf.completion)weakSelf.completion();
+            if(!ok) {
+                VIMPresentError(resizeError,weakSelf.window);
+                return;
+            }
+            NSAlert *done=[NSAlert new];
+            done.messageText=VIMLocalized(@"settings.disk.resize-complete-title", @"Virtual disk resized");
+            done.informativeText=[NSString stringWithFormat:weakSelf.machine.windowsGuest?
+                VIMLocalized(@"settings.disk.resize-complete-windows", @"The virtual disk for “%@” is now %lu GB.\n\nStart Windows, press Win+R, run diskmgmt.msc, right-click the C: volume, and choose Extend Volume to use the added space."):
+                VIMLocalized(@"settings.disk.resize-complete-generic", @"The virtual disk for “%@” is now %lu GB. Expand the partition inside the virtual machine to use the added space."),
+                weakSelf.machine.name,(unsigned long)newGiB];
+            [done addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+            VIMPresentAlert(done,weakSelf.window,nil);
+        });
+    });
 }
 - (NSView *)sharingContentForHost:(BOOL)host {
     BOOL files=self.hardwareIndex==0;
@@ -891,6 +1168,42 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSMutableArray *views=[NSMutableArray new];
     [views addObject:VIMText(VIMLocalized(@"settings.zero-config-shared-folders", @"Shared Folders"),YES)];
     [views addObject:VIMText(VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."),NO)];
+    NSString *networkMode=VIMNetworkMode(c);
+    BOOL networkConnected=!c[@"NetworkConnected"]||[c[@"NetworkConnected"] boolValue];
+    NSBox *warningBox=nil;
+    if(!networkConnected||![networkMode isEqual:@"shared"]) {
+        warningBox=[NSBox new];
+        warningBox.boxType=NSBoxCustom;warningBox.cornerRadius=6;warningBox.borderWidth=0.5;
+        warningBox.borderColor=[NSColor.systemOrangeColor colorWithAlphaComponent:0.45];
+        warningBox.fillColor=[NSColor.systemOrangeColor colorWithAlphaComponent:0.10];
+        warningBox.contentViewMargins=NSMakeSize(10,8);
+        NSImageView *warnIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"exclamationmark.triangle.fill" accessibilityDescription:nil]];
+        warnIcon.contentTintColor=NSColor.systemOrangeColor;
+        warnIcon.translatesAutoresizingMaskIntoConstraints=NO;
+        [warnIcon.widthAnchor constraintEqualToConstant:16].active=YES;
+        [warnIcon.heightAnchor constraintEqualToConstant:16].active=YES;
+        NSString *warnCopy=![networkMode isEqual:@"shared"]?
+            VIMLocalized(@"settings.sharing.requires-shared-network", @"Drive Z: shared folders and WebDAV drag-and-drop require Shared Network (10.0.2.2). Switch to Shared Network in Hardware → Network to use drive Z:; drag-and-drop will fall back to serial transfer."):
+            VIMLocalized(@"settings.sharing.network-disconnected", @"This virtual machine’s network is disconnected. Connect Shared Network (10.0.2.2) in Hardware → Network to mount drive Z: and use WebDAV drag-and-drop.");
+        NSTextField *warnLabel=VIMText(warnCopy,NO);
+        warnLabel.font=[NSFont systemFontOfSize:12];
+        warnLabel.textColor=NSColor.labelColor;
+        NSButton *openNet=[self button:VIMLocalized(@"settings.sharing.open-network-settings", @"Open Network Settings…") action:@selector(openNetworkSettings:)];
+        openNet.controlSize=NSControlSizeSmall;
+        openNet.font=[NSFont systemFontOfSize:11];
+        NSStackView *warnTextCol=VIMColumn(@[warnLabel,openNet]);warnTextCol.spacing=6;
+        NSStackView *warnRow=[NSStackView stackViewWithViews:@[warnIcon,warnTextCol]];
+        warnRow.alignment=NSLayoutAttributeTop;warnRow.spacing=8;warnRow.translatesAutoresizingMaskIntoConstraints=NO;
+        [warningBox.contentView addSubview:warnRow];
+        [NSLayoutConstraint activateConstraints:@[
+            [warnRow.leadingAnchor constraintEqualToAnchor:warningBox.contentView.leadingAnchor],
+            [warnRow.trailingAnchor constraintEqualToAnchor:warningBox.contentView.trailingAnchor],
+            [warnRow.topAnchor constraintEqualToAnchor:warningBox.contentView.topAnchor],
+            [warnRow.bottomAnchor constraintEqualToAnchor:warningBox.contentView.bottomAnchor],
+            [warnLabel.widthAnchor constraintEqualToAnchor:warnTextCol.widthAnchor]
+        ]];
+        [views addObject:warningBox];
+    }
     for(NSUInteger idx=0;idx<sharedFolders.count;idx++) {
         NSDictionary *entry=sharedFolders[idx];
         NSString *name=entry[@"Name"]?:VIMLocalized(@"settings.folder", @"Folder");
@@ -908,7 +1221,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     NSButton *addBtn=[self button:VIMLocalized(@"settings.add-shared-folder", @"Add Shared Folder…") action:@selector(addSharedFolder:)];
     [views addObject:addBtn];
-    return VIMColumn(views);
+    NSStackView *column=VIMColumn(views);
+    if(warningBox)[warningBox.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+    return column;
 }
 - (NSView *)sharing {
     if(self.machine.windowsGuest) {
@@ -951,9 +1266,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     self.hostFiles=[item.identifier isEqual:@"host"];
 }
 - (void)presentEditor:(VIMConfigurationSheet *)sheet {
+    [self presentEditor:sheet completion:nil];
+}
+- (void)presentEditor:(VIMConfigurationSheet *)sheet completion:(void (^)(void))completion {
     if(self.window.attachedSheet)return;
     self.editorSheet=sheet;__weak typeof(self) weakSelf=self;
-    [self.window beginSheet:sheet.window completionHandler:^(NSModalResponse response){weakSelf.editorSheet=nil;}];
+    [self.window beginSheet:sheet.window completionHandler:^(NSModalResponse response){
+        (void)response;
+        weakSelf.editorSheet=nil;
+        if(completion)completion();
+    }];
 }
 - (void)toggleAdvancedSharing:(id)sender {
     [self.window makeFirstResponder:nil];if(self.invalidField)return;
@@ -1035,9 +1357,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSStackView *macRow=[NSStackView stackViewWithViews:@[mac,generate]];macRow.spacing=12;
     macRow.alignment=NSLayoutAttributeFirstBaseline;
     NSString *model=VIMNetworkDeviceModel(self.machine.guest,self.machine.editableConfiguration);
-    BOOL virtio=[model isEqual:@"virtio-net-pci"],realtek=[model isEqual:@"rtl8139"];
-    NSPopUpButton *type=[NSPopUpButton new];[type addItemWithTitle:virtio?@"VirtIO Network":realtek?@"Realtek RTL8139 Fast Ethernet":@"Intel 82545EM Gigabit Ethernet"];
-    type.toolTip=virtio?@"QEMU virtio-net-pci · PCI 1AF4:1041":realtek?@"QEMU rtl8139 · PCI 10EC:8139":@"QEMU e1000-82545em · PCI 8086:100F";
+    BOOL virtio=[model isEqual:@"virtio-net-pci"],realtek=[model isEqual:@"rtl8139"],e1000=[model isEqual:@"e1000"];
+    NSPopUpButton *type=[NSPopUpButton new];[type addItemWithTitle:virtio?@"VirtIO Network":realtek?@"Realtek RTL8139 Fast Ethernet":(e1000?@"Intel 82540EM Gigabit Ethernet":@"Intel 82545EM Gigabit Ethernet")];
+    type.toolTip=virtio?@"QEMU virtio-net-pci · PCI 1AF4:1041":realtek?@"QEMU rtl8139 · PCI 10EC:8139":(e1000?@"QEMU e1000 · PCI 8086:100E":@"QEMU e1000-82545em · PCI 8086:100F");
     NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"settings.mac-address", @"MAC:")],macRow],@[[NSTextField labelWithString:VIMLocalized(@"settings.type", @"Type:")],type]]];grid.rowSpacing=16;grid.columnSpacing=12;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
     // A stack's bounds and a popup's bezel are not text baselines. Align the
     // captions with the actual editable/control text, not their outer frames.
@@ -1121,7 +1443,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Retire its callbacks before replacing the body; each table also owns
     // its immutable row model instead of consulting the new section's list.
     self.sidebar.delegate=nil;self.sidebar.dataSource=nil;self.sidebar=nil;
-    BOOL hasRestore=[self.section isEqual:@"Hardware"]&&[@[@0,@1,@3,@4,@7] containsObject:@(self.hardwareIndex)];
+    BOOL hasRestore=[self.section isEqual:@"Hardware"]&&[@[@0,@1,@2,@3,@4,@7] containsObject:@(self.hardwareIndex)];
     CGFloat height=[self.section isEqual:@"General"]?380:([self.section isEqual:@"Hardware"]?390:490);
     // All panes share one width; long popup titles must not resize the window.
     CGFloat width=660;
@@ -1323,8 +1645,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 #endif
 }
 - (void)inputPreferenceChanged:(NSPopUpButton *)sender {
-    NSArray *values=[sender.identifier isEqual:@"MouseRegionAccommodation"]?@[@"automatic",@"on",@"off"]:@[@"control-option",@"command-option"];
-    if([self commitSettings:@{sender.identifier:values[sender.indexOfSelectedItem]}])
+    NSArray *values;
+    if([sender.identifier isEqual:@"MouseRegionAccommodation"])values=@[@"automatic",@"on",@"off"];
+    else if([sender.identifier isEqual:@"WindowsKeyboardMapping"])values=@[@"default",@"swap",@"command-to-control"];
+    else values=@[@"control-option",@"command-option"];
+    NSInteger index=sender.indexOfSelectedItem;
+    if(index<0||index>=(NSInteger)values.count)return;
+    if([self commitSettings:@{sender.identifier:values[index]}])
         [VIMSession inputPreferencesChangedForMachine:self.machine];
 }
 - (void)memoryStepped:(NSStepper *)sender {self.memoryValue.integerValue=sender.integerValue;self.memorySlider.doubleValue=sender.doubleValue/1024;[self commitSettings:@{@"MemoryMiB":@(sender.integerValue)}];}
@@ -1338,7 +1665,36 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSInteger mib=(NSInteger)MIN(maxMemoryMiB,(NSUInteger)(1024*(NSInteger)llround(sender.doubleValue)));self.memoryValue.integerValue=mib;
     [self commitSettings:@{@"MemoryMiB":@(mib)}];
 }
-- (void)retinaChanged:(NSButton *)sender {[self commitSettings:@{@"DisplayMode":@[@"space",@"retina",@"scaled"][sender.tag],@"RetinaEnabled":@(sender.tag!=2)}];}
+- (void)retinaChanged:(NSButton *)sender {
+    NSArray *modes=@[@"space",@"retina",@"scaled"];
+    if(sender.tag<0||sender.tag>=(NSInteger)modes.count)return;
+    NSString *mode=modes[sender.tag];
+    if([self commitSettings:@{@"DisplayMode":mode,@"RetinaEnabled":@(sender.tag!=2)}]) {
+        if(self.machine.windowsGuest)
+            [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
+    }
+}
+- (void)windowsRetinaChanged:(NSButton *)sender {
+    BOOL enabled=sender.state==NSControlStateValueOn;
+    [self commitSettings:@{@"RetinaEnabled":@(enabled),@"DisplayMode":enabled?@"space":@"scaled"}];
+}
+- (void)autoDisplayScalingChanged:(NSButton *)sender {
+    [self commitSettings:@{@"AutoDisplayScalingEnabled":@(sender.state==NSControlStateValueOn)}];
+}
+- (void)applyModernHTTPSNow:(id)sender {
+    (void)sender;
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMSessionApplyModernHTTPS" object:self.machine];
+}
+- (void)openNetworkSettings:(id)sender {
+    (void)sender;
+    [self saveDescription];
+    [self.window makeFirstResponder:nil];
+    if(self.invalidField)return;
+    self.section=@"Hardware";
+    self.window.toolbar.selectedItemIdentifier=@"Hardware";
+    self.hardwareIndex=3;
+    [self render];
+}
 - (void)openGLRendererChanged:(NSPopUpButton *)sender {
     if([self commitSettings:@{@"PassthroughOpenGLEnabled":@(sender.indexOfSelectedItem==0)}])[self render];
 }
@@ -1369,15 +1725,30 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }];
 }
 - (void)restoreDefaults:(id)sender {
+    (void)sender;
     if(self.hardwareIndex==3) {
-        if(![self commitSettings:@{@"MACAddress":@"",@"BridgeInterface":@""}])return;
-        [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){if(error){VIMPresentError(error,self.window);[self render];}}];return;
+        NSMutableDictionary *netDefaults=[@{@"MACAddress":@"",@"BridgeInterface":@""} mutableCopy];
+        if(self.machine.windowsGuest)netDefaults[@"ModernHTTPSEnabled"]=@NO;
+        if(![self commitSettings:netDefaults])return;
+        [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){
+            if(error)VIMPresentError(error,self.window);
+            [self render];
+        }];
+        return;
     }
     BOOL retina=VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
     NSDictionary *displayDefaults=self.machine.windowsGuest?
-        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"nearest",@"DisplayRefreshRate":@"auto",@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
+        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"AutoDisplayScalingEnabled":@NO,@"DisplayScalingFilter":@"nearest",@"DisplayRefreshRate":@"auto",@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
         @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":retina?@"linear":@"nearest"};
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096,@"X87Mode":@"balanced"}:(self.hardwareIndex==1?displayDefaults:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
+    NSDictionary *inputDefaults=self.machine.windowsGuest?
+        @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option",@"WindowsKeyboardMapping":@"default"}:
+        @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option"};
+    NSDictionary *cpuDefaults=@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096,@"CPUBackend":@"hybrid",@"X87Mode":@"balanced"};
+    NSDictionary *settings=self.hardwareIndex==0?cpuDefaults:
+        (self.hardwareIndex==1?displayDefaults:
+        (self.hardwareIndex==2?inputDefaults:
+        (self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:
+        @{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1) {
             [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
@@ -1385,9 +1756,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
                 [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
             }
+        } else if(self.hardwareIndex==2) {
+            [VIMSession inputPreferencesChangedForMachine:self.machine];
         }
-        if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];
-        if(self.hardwareIndex==0||self.hardwareIndex==7)[self render];
+        [self render];
     }
 }
 - (void)showSharingSection:(id)sender {NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:@"Options"];[self selectSection:item];}

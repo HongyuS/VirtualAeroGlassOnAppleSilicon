@@ -9,6 +9,7 @@
 #include <gdiplus.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <shellapi.h>
 #include <winhttp.h>
 #include <winnetwk.h>
 #include <iphlpapi.h>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -344,9 +346,19 @@ struct ClipboardApplyPayload {
 struct InlineDropState {
     std::string dropId;
     std::wstring destDir;
+    std::wstring topLevelPath;
     std::wstring targetPath;
+    std::string displayName;
+    uint64_t totalBytes = 0;
+    uint64_t bytesWritten = 0;
+    uint64_t lastReportBytes = 0;
+    ULONGLONG lastReportTick = 0;
     HANDLE file = INVALID_HANDLE_VALUE;
     bool active = false;
+};
+
+struct ActiveWebDavDrop {
+    std::atomic<bool> cancelled{false};
 };
 
 std::mutex g_sendMutex;
@@ -365,14 +377,29 @@ std::atomic<uint64_t> g_clipSeq{0};
 std::string g_lastStatusSignature;
 std::mutex g_inlineDropMutex;
 InlineDropState g_inlineDrop;
+std::mutex g_activeDropsMutex;
+std::map<std::string, std::shared_ptr<ActiveWebDavDrop>> g_activeWebDavDrops;
+std::deque<std::string> g_cancelledDropIds;
 
 void EnqueueMessage(const std::string& jsonLine) {
     if (!g_comConnected.load()) return;
     {
         std::lock_guard<std::mutex> lock(g_sendMutex);
-        if (g_sendQueue.size() >= 64) {
-            // Keep control responses; avoid unbounded memory growth if host stops reading.
+        if (g_sendQueue.size() >= 256) {
+            // Avoid unbounded memory growth if host stops reading.
             g_sendQueue.pop_front();
+        }
+        g_sendQueue.push_back(jsonLine + "\n");
+    }
+    if (g_sendEvent) SetEvent(g_sendEvent);
+}
+
+void EnqueueProgressMessage(const std::string& jsonLine) {
+    if (!g_comConnected.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_sendMutex);
+        if (g_sendQueue.size() >= 32) {
+            return;
         }
         g_sendQueue.push_back(jsonLine + "\n");
     }
@@ -421,14 +448,103 @@ std::string CurrentMountedDrive() {
     return "";
 }
 
+static constexpr const char* kAgentVersion = "1.2";
+
+// ---------------- DPI (U14) & TLS 1.2 (U15) helpers ----------------
+
+int ReadGuestDpi() {
+    HKEY hk = nullptr;
+    DWORD dpi = 96;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        DWORD type = 0, val = 0, cb = sizeof(val);
+        if (RegQueryValueExW(hk, L"LogPixels", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD && val >= 72 && val <= 480) {
+            dpi = val;
+        }
+        RegCloseKey(hk);
+    }
+    return (int)dpi;
+}
+
+bool IsTls12Enabled() {
+    HKEY hk = nullptr;
+    bool schannelOk = false;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.2\\Client",
+                      0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        DWORD type = 0, enabled = 0, disabledByDef = 0, cb = sizeof(DWORD);
+        bool hasEnabled = (RegQueryValueExW(hk, L"Enabled", nullptr, &type,
+                                            reinterpret_cast<LPBYTE>(&enabled), &cb) == ERROR_SUCCESS &&
+                           type == REG_DWORD);
+        cb = sizeof(DWORD);
+        bool hasDisabled = (RegQueryValueExW(hk, L"DisabledByDefault", nullptr, &type,
+                                             reinterpret_cast<LPBYTE>(&disabledByDef), &cb) == ERROR_SUCCESS &&
+                            type == REG_DWORD);
+        RegCloseKey(hk);
+        schannelOk = hasEnabled && (enabled == 1) && (!hasDisabled || disabledByDef == 0);
+    }
+    if (!schannelOk) return false;
+
+    bool winHttpOk = false;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp",
+                      0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        DWORD type = 0, proto = 0, cb = sizeof(DWORD);
+        if (RegQueryValueExW(hk, L"DefaultSecureProtocols", nullptr, &type,
+                             reinterpret_cast<LPBYTE>(&proto), &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD && (proto & 0x00000800u) != 0) {
+            winHttpOk = true;
+        }
+        RegCloseKey(hk);
+    }
+    return winHttpOk;
+}
+
+std::wstring GetProgramDataVagDir() {
+    wchar_t path[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, SHGFP_TYPE_CURRENT, path))) {
+        return std::wstring(path) + L"\\VirtualAeroGlass";
+    }
+    wchar_t env[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"ProgramData", env, MAX_PATH) > 0) {
+        return std::wstring(env) + L"\\VirtualAeroGlass";
+    }
+    return L"C:\\ProgramData\\VirtualAeroGlass";
+}
+
+bool RunHiddenProcessAndWait(const std::wstring& commandLine, DWORD timeoutMs, DWORD* outExitCode = nullptr) {
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    std::wstring mutableCmd = commandLine;
+    if (!CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    DWORD waitRc = WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD exitCode = 0;
+    if (waitRc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (outExitCode) *outExitCode = exitCode;
+    return waitRc == WAIT_OBJECT_0;
+}
+
 std::string BuildStatusJson(bool& outChanged) {
     auto ips = CollectGuestIPv4s();
     int w = GetSystemMetrics(SM_CXSCREEN);
     int h = GetSystemMetrics(SM_CYSCREEN);
     std::string drive = CurrentMountedDrive();
+    int dpi = ReadGuestDpi();
+    bool tls12 = IsTls12Enabled();
     std::string sig;
     for (const auto& ip : ips) { sig += ip; sig.push_back(','); }
-    sig += "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + drive;
+    sig += "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + drive +
+           "|" + std::to_string(dpi) + "|" + (tls12 ? "1" : "0");
     outChanged = (sig != g_lastStatusSignature);
     if (outChanged) g_lastStatusSignature = sig;
 
@@ -438,11 +554,11 @@ std::string BuildStatusJson(bool& outChanged) {
         j += JsonEscape(ips[i]);
     }
     j += "],\"screen\":[" + std::to_string(w) + "," + std::to_string(h) + "]";
-    j += ",\"mountedDrive\":" + JsonEscape(drive) + "}";
+    j += ",\"mountedDrive\":" + JsonEscape(drive);
+    j += ",\"dpi\":" + std::to_string(dpi);
+    j += ",\"tls12Enabled\":" + std::string(tls12 ? "true" : "false") + "}";
     return j;
 }
-
-static constexpr const char* kAgentVersion = "1.1";
 
 std::string ReadInstalledDisplayDriverVersion() {
     static const wchar_t* kDisplayClass =
@@ -515,11 +631,15 @@ void SendHelloAndStatus() {
     else if (osv.dwMajorVersion == 6) osName = "Windows 8";
 
     std::string drvVer = ReadInstalledDisplayDriverVersion();
+    int dpi = ReadGuestDpi();
+    bool tls12 = IsTls12Enabled();
     std::string hello = "{\"type\":\"hello\",\"protocol\":1,\"version\":" +
         JsonEscape(kAgentVersion) + ",\"agentVersion\":" + JsonEscape(kAgentVersion) +
         ",\"driverVersion\":" + JsonEscape(drvVer) +
         ",\"os\":" + JsonEscape(osName) + ",\"hostname\":" + JsonEscape(WideToUtf8(host)) +
-        ",\"user\":" + JsonEscape(WideToUtf8(user)) + "}";
+        ",\"user\":" + JsonEscape(WideToUtf8(user)) +
+        ",\"dpi\":" + std::to_string(dpi) +
+        ",\"tls12Enabled\":" + std::string(tls12 ? "true" : "false") + "}";
     EnqueueMessage(hello);
     bool dummy = false;
     EnqueueMessage(BuildStatusJson(dummy));
@@ -906,7 +1026,308 @@ void HandleMountSharesWorker(std::string urlUtf8, bool enabled) {
     if (changed) EnqueueMessage(status);
 }
 
-// ---------------- Desktop Drop Helpers (U10) ----------------
+// ---------------- Clock Sync (U23), DPI Setter (U14), TLS 1.2 (U15) ----------------
+
+static constexpr uint64_t kUnixEpochFileTime100ns = 116444736000000000ULL;
+static constexpr int64_t kMinValidUtcMs = 946684800000LL;   // 2000-01-01T00:00:00Z
+static constexpr int64_t kMaxValidUtcMs = 4102444800000LL;  // 2100-01-01T00:00:00Z
+
+int64_t CurrentGuestUtcMs() {
+    FILETIME ft = {};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER uli = {};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    if (uli.QuadPart < kUnixEpochFileTime100ns) return 0;
+    return (int64_t)((uli.QuadPart - kUnixEpochFileTime100ns) / 10000ULL);
+}
+
+bool TrySetSystemTimeFromUtcMs(int64_t utcMs, DWORD& outErr) {
+    outErr = ERROR_SUCCESS;
+    if (utcMs < kMinValidUtcMs || utcMs > kMaxValidUtcMs) {
+        outErr = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        TOKEN_PRIVILEGES tp = {};
+        if (LookupPrivilegeValueW(nullptr, SE_SYSTEMTIME_NAME, &tp.Privileges[0].Luid)) {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+        }
+        CloseHandle(tok);
+    }
+    ULARGE_INTEGER uli = {};
+    uli.QuadPart = (uint64_t)utcMs * 10000ULL + kUnixEpochFileTime100ns;
+    FILETIME ft = {};
+    ft.dwLowDateTime = uli.LowPart;
+    ft.dwHighDateTime = uli.HighPart;
+    SYSTEMTIME st = {};
+    if (!FileTimeToSystemTime(&ft, &st)) {
+        outErr = GetLastError();
+        return false;
+    }
+    if (!SetSystemTime(&st)) {
+        outErr = GetLastError();
+        return false;
+    }
+    return true;
+}
+
+bool ApplyClockSyncFile() {
+    std::wstring dir = GetProgramDataVagDir();
+    std::wstring path = dir + L"\\clock_sync.txt";
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info = {};
+    if (!GetFileInformationByHandle(hFile, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        info.nFileSizeHigh != 0 || info.nFileSizeLow == 0 || info.nFileSizeLow > 128) {
+        CloseHandle(hFile);
+        return false;
+    }
+    char buf[160] = {};
+    DWORD readBytes = 0;
+    BOOL readOk = ReadFile(hFile, buf, sizeof(buf) - 1, &readBytes, nullptr);
+    CloseHandle(hFile);
+    DeleteFileW(path.c_str());
+    if (!readOk || readBytes == 0) return false;
+    buf[readBytes] = '\0';
+
+    char* endPtr = nullptr;
+    int64_t hostUtcMs = std::strtoll(buf, &endPtr, 10);
+    if (endPtr == buf || hostUtcMs < kMinValidUtcMs || hostUtcMs > kMaxValidUtcMs) return false;
+    if (endPtr && (*endPtr == ' ' || *endPtr == '\t')) {
+        char* endTick = nullptr;
+        uint64_t writeTick = std::strtoull(endPtr, &endTick, 10);
+        if (endTick != endPtr && writeTick > 0) {
+            ULONGLONG nowTick = GetTickCount64();
+            if (nowTick >= writeTick) {
+                ULONGLONG elapsed = nowTick - writeTick;
+                if (elapsed <= 15000ULL) {
+                    hostUtcMs += (int64_t)elapsed;
+                }
+            }
+        }
+    }
+    DWORD err = 0;
+    return TrySetSystemTimeFromUtcMs(hostUtcMs, err);
+}
+
+void HandleSyncClockWorker(int64_t hostUtcMs) {
+    if (hostUtcMs < kMinValidUtcMs || hostUtcMs > kMaxValidUtcMs) {
+        EnqueueMessage("{\"type\":\"clock-synced\",\"ok\":false,\"driftMs\":0,\"applied\":false,\"error\":\"Invalid UTC timestamp\"}");
+        return;
+    }
+    int64_t guestUtcMs = CurrentGuestUtcMs();
+    int64_t driftMs = hostUtcMs - guestUtcMs;
+    int64_t absDrift = driftMs < 0 ? -driftMs : driftMs;
+    if (absDrift <= 2000) {
+        EnqueueMessage("{\"type\":\"clock-synced\",\"ok\":true,\"driftMs\":" + std::to_string(driftMs) +
+                       ",\"applied\":false,\"error\":\"\"}");
+        return;
+    }
+
+    DWORD err = 0;
+    if (TrySetSystemTimeFromUtcMs(hostUtcMs, err)) {
+        EnqueueMessage("{\"type\":\"clock-synced\",\"ok\":true,\"driftMs\":" + std::to_string(driftMs) +
+                       ",\"applied\":true,\"error\":\"\"}");
+        return;
+    }
+
+    if (err == ERROR_PRIVILEGE_NOT_HELD || err == ERROR_ACCESS_DENIED) {
+        std::wstring dir = GetProgramDataVagDir();
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        std::wstring filePath = dir + L"\\clock_sync.txt";
+        ULONGLONG writeTick = GetTickCount64();
+        std::string payload = std::to_string(hostUtcMs) + " " + std::to_string(writeTick) + "\n";
+
+        HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            BOOL wrote = WriteFile(hFile, payload.data(), (DWORD)payload.size(), &written, nullptr) &&
+                         written == payload.size();
+            CloseHandle(hFile);
+            if (wrote) {
+                DWORD taskRc = 1;
+                if (RunHiddenProcessAndWait(L"schtasks.exe /Run /TN \"VAGClockSync\"", 4000, &taskRc) && taskRc == 0) {
+                    bool synced = false;
+                    for (int i = 0; i < 30; ++i) {
+                        Sleep(100);
+                        ULONGLONG elapsed = GetTickCount64() - writeTick;
+                        int64_t expectedUtcMs = hostUtcMs + (int64_t)elapsed;
+                        int64_t newDrift = expectedUtcMs - CurrentGuestUtcMs();
+                        if (newDrift < 0) newDrift = -newDrift;
+                        if (newDrift <= 2000) {
+                            synced = true;
+                            break;
+                        }
+                        if (GetFileAttributesW(filePath.c_str()) == INVALID_FILE_ATTRIBUTES && i >= 3) {
+                            // Task consumed the file; re-check drift once more.
+                            newDrift = (hostUtcMs + (int64_t)(GetTickCount64() - writeTick)) - CurrentGuestUtcMs();
+                            if (newDrift < 0) newDrift = -newDrift;
+                            synced = (newDrift <= 2000);
+                            break;
+                        }
+                    }
+                    if (synced) {
+                        EnqueueMessage("{\"type\":\"clock-synced\",\"ok\":true,\"driftMs\":" + std::to_string(driftMs) +
+                                       ",\"applied\":true,\"error\":\"\"}");
+                        return;
+                    }
+                    EnqueueMessage("{\"type\":\"clock-synced\",\"ok\":false,\"driftMs\":" + std::to_string(driftMs) +
+                                   ",\"applied\":false,\"error\":\"VAGClockSync task did not update system time\"}");
+                    return;
+                }
+                EnqueueMessage("{\"type\":\"clock-synced\",\"ok\":false,\"driftMs\":" + std::to_string(driftMs) +
+                               ",\"applied\":false,\"error\":\"VAGClockSync task unavailable; reinstall Guest Tools\"}");
+                return;
+            }
+        }
+    }
+
+    EnqueueMessage("{\"type\":\"clock-synced\",\"ok\":false,\"driftMs\":" + std::to_string(driftMs) +
+                   ",\"applied\":false,\"error\":" + JsonEscape("SetSystemTime error " + std::to_string(err)) + "}");
+}
+
+void HandleSetDpi(int dpi) {
+    if (dpi != 96 && dpi != 120 && dpi != 144) {
+        EnqueueMessage("{\"type\":\"dpi-updated\",\"ok\":false,\"dpi\":" + std::to_string(ReadGuestDpi()) +
+                       ",\"signOutRequired\":false,\"error\":\"Unsupported DPI value (expected 96, 120, or 144)\"}");
+        return;
+    }
+    HKEY hk = nullptr;
+    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, nullptr, 0,
+                              KEY_SET_VALUE, nullptr, &hk, nullptr);
+    if (rc != ERROR_SUCCESS) {
+        EnqueueMessage("{\"type\":\"dpi-updated\",\"ok\":false,\"dpi\":" + std::to_string(ReadGuestDpi()) +
+                       ",\"signOutRequired\":false,\"error\":" + JsonEscape("RegCreateKeyExW error " + std::to_string(rc)) + "}");
+        return;
+    }
+    DWORD dwDpi = (DWORD)dpi;
+    DWORD dwWin8 = (dpi != 96) ? 1u : 0u;
+    LONG w1 = RegSetValueExW(hk, L"LogPixels", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwDpi), sizeof(dwDpi));
+    RegSetValueExW(hk, L"Win8DpiScaling", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwWin8), sizeof(dwWin8));
+    RegCloseKey(hk);
+    if (w1 != ERROR_SUCCESS) {
+        EnqueueMessage("{\"type\":\"dpi-updated\",\"ok\":false,\"dpi\":" + std::to_string(ReadGuestDpi()) +
+                       ",\"signOutRequired\":false,\"error\":" + JsonEscape("RegSetValueExW LogPixels error " + std::to_string(w1)) + "}");
+        return;
+    }
+    HKEY hkMetrics = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop\\WindowMetrics", 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &hkMetrics, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(hkMetrics, L"AppliedDPI", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwDpi), sizeof(dwDpi));
+        RegCloseKey(hkMetrics);
+    }
+    EnqueueMessage("{\"type\":\"dpi-updated\",\"ok\":true,\"dpi\":" + std::to_string(dpi) +
+                   ",\"signOutRequired\":true,\"error\":\"\"}");
+    bool changed = false;
+    std::string st = BuildStatusJson(changed);
+    if (changed) EnqueueMessage(st);
+}
+
+bool WriteRegistryDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD value) {
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(root, subKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    LONG rc = RegSetValueExW(hk, valueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(hk);
+    return rc == ERROR_SUCCESS;
+}
+
+bool ApplyTlsRegistryLocalMachineDirect() {
+    bool ok = true;
+    ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.1\\Client",
+        L"DisabledByDefault", 0);
+    ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.1\\Client",
+        L"Enabled", 1);
+    ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.2\\Client",
+        L"DisabledByDefault", 0);
+    ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.2\\Client",
+        L"Enabled", 1);
+    ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp",
+        L"DefaultSecureProtocols", 0x00000A80u);
+    ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        L"SecureProtocols", 0x00000A80u);
+    WriteRegistryDword(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp",
+        L"DefaultSecureProtocols", 0x00000A80u);
+    WriteRegistryDword(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        L"SecureProtocols", 0x00000A80u);
+    return ok;
+}
+
+void HandleApplyTlsFixWorker() {
+    bool wasEnabled = IsTls12Enabled();
+    // Always update HKCU Internet Settings for the active interactive user.
+    WriteRegistryDword(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        L"SecureProtocols", 0x00000A80u);
+
+    std::wstring dir = GetProgramDataVagDir();
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    std::wstring donePath = dir + L"\\tls_fix.done";
+    DeleteFileW(donePath.c_str());
+
+    bool ok = false;
+    std::string errMsg;
+    DWORD taskRc = 1;
+    if (RunHiddenProcessAndWait(L"schtasks.exe /Run /TN \"VAGApplyTLSFix\"", 5000, &taskRc) && taskRc == 0) {
+        // Wait up to 25 seconds for InstallTLSFix.bat to finish certutil + registry updates.
+        for (int i = 0; i < 125; ++i) {
+            Sleep(200);
+            if (GetFileAttributesW(donePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                break;
+            }
+        }
+        ok = IsTls12Enabled();
+        if (!ok) errMsg = "VAGApplyTLSFix task completed but TLS 1.2 registry keys were not enabled";
+    } else if (ApplyTlsRegistryLocalMachineDirect()) {
+        // Also run sibling InstallTLSFix.bat if present so bundled Root CAs are imported.
+        wchar_t exePath[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+            std::wstring exeDir(exePath);
+            size_t sl = exeDir.rfind(L'\\');
+            if (sl != std::wstring::npos) {
+                std::wstring batPath = exeDir.substr(0, sl) + L"\\InstallTLSFix.bat";
+                if (GetFileAttributesW(batPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    RunHiddenProcessAndWait(L"cmd.exe /c \"\"" + batPath + L"\" /quiet\"", 25000);
+                }
+            }
+        }
+        ok = IsTls12Enabled();
+    } else {
+        errMsg = "Administrator privileges or VAGApplyTLSFix task required; reinstall Guest Tools or run InstallTLSFix.bat as Administrator";
+    }
+
+    bool nowEnabled = IsTls12Enabled();
+    bool rebootRequired = ok && !wasEnabled;
+    EnqueueMessage("{\"type\":\"tls-fix-result\",\"ok\":" + std::string(ok ? "true" : "false") +
+                   ",\"tls12Enabled\":" + std::string(nowEnabled ? "true" : "false") +
+                   ",\"rebootRequired\":" + std::string(rebootRequired ? "true" : "false") +
+                   ",\"error\":" + JsonEscape(errMsg) + "}");
+    bool changed = false;
+    std::string st = BuildStatusJson(changed);
+    if (changed) EnqueueMessage(st);
+}
+
+// ---------------- Desktop Drop Helpers (U10 / U24) ----------------
 
 std::wstring GetDesktopDir() {
     wchar_t path[MAX_PATH] = {};
@@ -920,31 +1341,104 @@ std::wstring GetDesktopDir() {
     return L"C:\\";
 }
 
+bool IsReservedDosName(const std::wstring& name) {
+    size_t dot = name.find(L'.');
+    std::wstring base = (dot == std::wstring::npos) ? name : name.substr(0, dot);
+    std::wstring up;
+    up.reserve(base.size());
+    for (wchar_t ch : base) up.push_back((wchar_t)towupper(ch));
+    if (up == L"CON" || up == L"PRN" || up == L"AUX" || up == L"NUL") return true;
+    if (up.size() == 4 && (up.compare(0, 3, L"COM") == 0 || up.compare(0, 3, L"LPT") == 0) &&
+        up[3] >= L'1' && up[3] <= L'9') {
+        return true;
+    }
+    return false;
+}
+
+std::wstring SanitizeWindowsComponent(const std::wstring& raw) {
+    std::wstring out;
+    out.reserve(raw.size());
+    for (wchar_t ch : raw) {
+        if (ch < 0x20) continue;
+        switch (ch) {
+            case L'?':  out.push_back(0xFF1F); break;
+            case L':':  out.push_back(0xFF1A); break;
+            case L'*':  out.push_back(0xFF0A); break;
+            case L'"':  out.push_back(0xFF02); break;
+            case L'<':  out.push_back(0xFF1C); break;
+            case L'>':  out.push_back(0xFF1E); break;
+            case L'|':  out.push_back(0xFF5C); break;
+            case L'\\': out.push_back(0xFF3C); break;
+            default:    out.push_back(ch); break;
+        }
+    }
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'.')) {
+        out.pop_back();
+    }
+    if (out.empty() || out == L"." || out == L"..") return L"";
+    if (IsReservedDosName(out)) out.insert(out.begin(), L'_');
+    return out;
+}
+
 bool SplitSafeRelativePath(const std::string& relUtf8, std::vector<std::wstring>& parts) {
     parts.clear();
-    if (relUtf8.empty() || relUtf8[0] == '/' || relUtf8[0] == '\\') return false;
-    if (relUtf8.find(':') != std::string::npos) return false;
+    if (relUtf8.empty() || relUtf8[0] == '/') return false;
     std::string cur;
     auto flushPart = [&]() -> bool {
         if (cur.empty()) return true;
         if (cur == "." || cur == "..") return false;
         std::wstring w = Utf8ToWide(cur);
         if (w.empty()) return false;
-        parts.push_back(std::move(w));
+        std::wstring safe = SanitizeWindowsComponent(w);
+        if (safe.empty()) return false;
+        parts.push_back(std::move(safe));
         cur.clear();
         return true;
     };
     for (char c : relUtf8) {
-        if (c == '/' || c == '\\') {
+        if (c == '/') {
             if (!flushPart()) return false;
         } else {
-            if ((unsigned char)c < 0x20 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*')
-                return false;
             cur.push_back(c);
         }
     }
     if (!flushPart()) return false;
     return !parts.empty();
+}
+
+void DeletePathRecursively(const std::wstring& path) {
+    if (path.empty()) return;
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    if (attrs & FILE_ATTRIBUTE_READONLY) {
+        SetFileAttributesW(path.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hFind = FindFirstFileW((path + L"\\*").c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                DeletePathRecursively(path + L"\\" + fd.cFileName);
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
+        RemoveDirectoryW(path.c_str());
+    } else {
+        DeleteFileW(path.c_str());
+    }
+}
+
+void EmitDropProgress(const std::string& dropId, uint64_t bytesTransferred, uint64_t totalBytes, const std::string& currentName) {
+    EnqueueProgressMessage("{\"type\":\"drop-progress\",\"id\":" + JsonEscape(dropId) +
+                           ",\"bytes\":" + std::to_string(bytesTransferred) +
+                           ",\"total\":" + std::to_string(totalBytes) +
+                           ",\"name\":" + JsonEscape(currentName) + "}");
+}
+
+bool IsDropIdMarkedCancelled(const std::string& dropId) {
+    std::lock_guard<std::mutex> lock(g_activeDropsMutex);
+    return std::find(g_cancelledDropIds.begin(), g_cancelledDropIds.end(), dropId) != g_cancelledDropIds.end();
 }
 
 std::wstring UniqueChildName(const std::wstring& parentDir, const std::wstring& name, bool isDir) {
@@ -972,12 +1466,16 @@ void EnsureDirectories(const std::wstring& dirPath) {
 }
 
 std::wstring ResolveDesktopTarget(const std::wstring& desktop, const std::vector<std::wstring>& parts,
-                                  bool leafIsDir, std::map<std::wstring, std::wstring>& topMap) {
+                                  bool leafIsDir, std::map<std::wstring, std::wstring>& topMap,
+                                  std::vector<std::wstring>* outCreatedTopPaths = nullptr) {
     auto it = topMap.find(parts[0]);
     if (it == topMap.end()) {
         bool topIsDir = (parts.size() > 1) || leafIsDir;
         std::wstring resolved = UniqueChildName(desktop, parts[0], topIsDir);
         it = topMap.emplace(parts[0], resolved).first;
+        if (outCreatedTopPaths) {
+            outCreatedTopPaths->push_back(desktop + L"\\" + resolved);
+        }
     }
     std::wstring full = desktop + L"\\" + it->second;
     for (size_t i = 1; i < parts.size(); ++i) {
@@ -1001,8 +1499,40 @@ std::string UrlPathEncodeUtf8(const std::string& rel) {
     return out;
 }
 
+struct DropManifestItem {
+    std::string rel;
+    bool isDir = false;
+    uint64_t size = 0;
+};
+
+struct DropProgressTracker {
+    std::string dropId;
+    uint64_t totalBytes = 0;
+    uint64_t bytesTransferred = 0;
+    uint64_t lastReportBytes = 0;
+    ULONGLONG lastReportTick = 0;
+    std::string currentName;
+
+    void MaybeEmit(bool force = false) {
+        ULONGLONG now = GetTickCount64();
+        if (force ||
+            (bytesTransferred - lastReportBytes) >= 262144ULL ||
+            (now - lastReportTick) >= 150ULL) {
+            lastReportBytes = bytesTransferred;
+            lastReportTick = now;
+            EmitDropProgress(dropId, bytesTransferred, totalBytes, currentName);
+        }
+    }
+};
+
 bool DownloadHttpFileToDisk(HINTERNET hConnect, const std::wstring& basePath, const std::string& relUtf8,
-                            const std::wstring& destPath, std::string& errOut) {
+                            const std::wstring& destPath, std::atomic<bool>& cancelFlag,
+                            DropProgressTracker& progress, bool& outCancelled, std::string& errOut) {
+    if (cancelFlag.load()) {
+        outCancelled = true;
+        errOut = "Cancelled";
+        return false;
+    }
     std::string encodedRel = UrlPathEncodeUtf8(relUtf8);
     std::wstring fullObjectPath = basePath;
     if (!fullObjectPath.empty() && fullObjectPath.back() != L'/') fullObjectPath.push_back(L'/');
@@ -1017,7 +1547,12 @@ bool DownloadHttpFileToDisk(HINTERNET hConnect, const std::wstring& basePath, co
     BOOL sent = WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(hReq, nullptr);
     if (!sent) {
-        errOut = "WinHttpSendRequest/ReceiveResponse failed (" + std::to_string(GetLastError()) + ")";
+        if (cancelFlag.load()) {
+            outCancelled = true;
+            errOut = "Cancelled";
+        } else {
+            errOut = "WinHttpSendRequest/ReceiveResponse failed (" + std::to_string(GetLastError()) + ")";
+        }
         WinHttpCloseHandle(hReq);
         return false;
     }
@@ -1025,7 +1560,12 @@ bool DownloadHttpFileToDisk(HINTERNET hConnect, const std::wstring& basePath, co
     WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
     if (status < 200 || status >= 300) {
-        errOut = "HTTP " + std::to_string(status);
+        if (cancelFlag.load()) {
+            outCancelled = true;
+            errOut = "Cancelled";
+        } else {
+            errOut = "HTTP " + std::to_string(status);
+        }
         WinHttpCloseHandle(hReq);
         return false;
     }
@@ -1042,27 +1582,43 @@ bool DownloadHttpFileToDisk(HINTERNET hConnect, const std::wstring& basePath, co
     std::vector<uint8_t> buf(65536);
     bool ok = true;
     while (true) {
+        if (cancelFlag.load()) {
+            outCancelled = true;
+            errOut = "Cancelled";
+            ok = false;
+            break;
+        }
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(hReq, &avail)) {
-            errOut = "WinHttpQueryDataAvailable failed";
+            if (cancelFlag.load()) { outCancelled = true; errOut = "Cancelled"; }
+            else errOut = "WinHttpQueryDataAvailable failed";
             ok = false;
             break;
         }
         if (avail == 0) break;
-        DWORD toRead = (DWORD)std::min<size_t>(avail, buf.size());
+        DWORD toRead = (DWORD)std::min<size_t>((size_t)avail, buf.size());
         DWORD readBytes = 0;
         if (!WinHttpReadData(hReq, buf.data(), toRead, &readBytes)) {
-            errOut = "WinHttpReadData failed";
+            if (cancelFlag.load()) { outCancelled = true; errOut = "Cancelled"; }
+            else errOut = "WinHttpReadData failed";
             ok = false;
             break;
         }
         if (readBytes == 0) break;
+        if (cancelFlag.load()) {
+            outCancelled = true;
+            errOut = "Cancelled";
+            ok = false;
+            break;
+        }
         DWORD written = 0;
         if (!WriteFile(hFile, buf.data(), readBytes, &written, nullptr) || written != readBytes) {
             errOut = "WriteFile failed";
             ok = false;
             break;
         }
+        progress.bytesTransferred += written;
+        progress.MaybeEmit(false);
     }
     CloseHandle(hFile);
     WinHttpCloseHandle(hReq);
@@ -1070,7 +1626,25 @@ bool DownloadHttpFileToDisk(HINTERNET hConnect, const std::wstring& basePath, co
     return ok;
 }
 
-void HandleDropFilesWorker(std::string dropId, std::string baseUrlUtf8, std::vector<std::pair<std::string, bool>> items) {
+void HandleDropFilesWorker(std::string dropId, std::string baseUrlUtf8, std::vector<DropManifestItem> items) {
+    auto state = std::make_shared<ActiveWebDavDrop>();
+    {
+        std::lock_guard<std::mutex> lock(g_activeDropsMutex);
+        if (std::find(g_cancelledDropIds.begin(), g_cancelledDropIds.end(), dropId) != g_cancelledDropIds.end()) {
+            state->cancelled.store(true);
+        }
+        g_activeWebDavDrops[dropId] = state;
+    }
+
+    uint64_t totalBytes = 0;
+    for (const auto& entry : items) {
+        if (!entry.isDir) totalBytes += entry.size;
+    }
+    DropProgressTracker progress;
+    progress.dropId = dropId;
+    progress.totalBytes = totalBytes;
+    progress.lastReportTick = GetTickCount64();
+
     std::wstring baseUrlW = Utf8ToWide(baseUrlUtf8);
     URL_COMPONENTSW uc = {};
     uc.dwStructSize = sizeof(uc);
@@ -1080,48 +1654,77 @@ void HandleDropFilesWorker(std::string dropId, std::string baseUrlUtf8, std::vec
     uc.lpszUrlPath = path;
     uc.dwUrlPathLength = 1024;
     bool ok = true;
+    bool cancelled = state->cancelled.load();
     std::string err;
     std::vector<std::string> savedNames;
+    std::wstring desktop = GetDesktopDir();
+    std::vector<std::wstring> createdTopPaths;
 
-    if (!WinHttpCrackUrl(baseUrlW.c_str(), (DWORD)baseUrlW.size(), 0, &uc) || !host[0]) {
+    if (cancelled) {
+        ok = false;
+        err = "Cancelled";
+    } else if (!WinHttpCrackUrl(baseUrlW.c_str(), (DWORD)baseUrlW.size(), 0, &uc) || !host[0]) {
         ok = false;
         err = "Invalid drop baseUrl";
     } else {
-        HINTERNET hSession = WinHttpOpen(L"VAGGuestAgent/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        HINTERNET hSession = WinHttpOpen(L"VAGGuestAgent/1.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         HINTERNET hConnect = hSession ? WinHttpConnect(hSession, host, uc.nPort, 0) : nullptr;
         if (!hSession || !hConnect) {
             ok = false;
             err = "WinHttpConnect failed";
         } else {
-            std::wstring desktop = GetDesktopDir();
             std::map<std::wstring, std::wstring> topMap;
             for (const auto& entry : items) {
-                std::vector<std::wstring> parts;
-                if (!SplitSafeRelativePath(entry.first, parts)) {
+                if (state->cancelled.load()) {
+                    cancelled = true;
                     ok = false;
-                    err = "Unsafe relative path: " + entry.first;
+                    err = "Cancelled";
                     break;
                 }
-                std::wstring destPath = ResolveDesktopTarget(desktop, parts, entry.second, topMap);
-                if (entry.second) {
+                std::vector<std::wstring> parts;
+                if (!SplitSafeRelativePath(entry.rel, parts)) {
+                    ok = false;
+                    err = "Unsafe relative path: " + entry.rel;
+                    break;
+                }
+                std::wstring destPath = ResolveDesktopTarget(desktop, parts, entry.isDir, topMap, &createdTopPaths);
+                progress.currentName = WideToUtf8(parts.back());
+                if (entry.isDir) {
                     EnsureDirectories(destPath);
                 } else {
-                    if (!DownloadHttpFileToDisk(hConnect, path, entry.first, destPath, err)) {
+                    if (!DownloadHttpFileToDisk(hConnect, path, entry.rel, destPath, state->cancelled, progress, cancelled, err)) {
                         ok = false;
                         break;
                     }
                 }
             }
-            for (const auto& kv : topMap) savedNames.push_back(WideToUtf8(kv.second));
+            if (cancelled) {
+                for (const auto& created : createdTopPaths) {
+                    DeletePathRecursively(created);
+                }
+                savedNames.clear();
+            } else if (ok) {
+                progress.MaybeEmit(true);
+                for (const auto& kv : topMap) savedNames.push_back(WideToUtf8(kv.second));
+            }
             SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, desktop.c_str(), nullptr);
         }
         if (hConnect) WinHttpCloseHandle(hConnect);
         if (hSession) WinHttpCloseHandle(hSession);
     }
 
+    {
+        std::lock_guard<std::mutex> lock(g_activeDropsMutex);
+        auto it = g_activeWebDavDrops.find(dropId);
+        if (it != g_activeWebDavDrops.end() && it->second == state) {
+            g_activeWebDavDrops.erase(it);
+        }
+    }
+
     std::string reply = "{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) +
-                        ",\"ok\":" + (ok ? "true" : "false") + ",\"saved\":[";
+                        ",\"ok\":" + (ok ? "true" : "false") +
+                        ",\"cancelled\":" + (cancelled ? "true" : "false") + ",\"saved\":[";
     for (size_t i = 0; i < savedNames.size(); ++i) {
         if (i) reply.push_back(',');
         reply += JsonEscape(savedNames[i]);
@@ -1139,24 +1742,38 @@ void HandleInlineDropMessage(const std::string& type, const JsonValue& msg) {
             g_inlineDrop.file = INVALID_HANDLE_VALUE;
         }
         g_inlineDrop = {};
+        if (IsDropIdMarkedCancelled(dropId)) {
+            EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) +
+                           ",\"ok\":false,\"cancelled\":true,\"saved\":[],\"error\":\"Cancelled\"}");
+            return;
+        }
         std::vector<std::wstring> parts;
         if (!SplitSafeRelativePath(msg.Str("rel"), parts)) {
-            EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":false,\"saved\":[],\"error\":\"Unsafe path\"}");
+            EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":false,\"cancelled\":false,\"saved\":[],\"error\":\"Unsafe path\"}");
             return;
         }
         std::wstring desktop = GetDesktopDir();
         std::map<std::wstring, std::wstring> topMap;
-        std::wstring destPath = ResolveDesktopTarget(desktop, parts, false, topMap);
+        std::vector<std::wstring> createdTop;
+        std::wstring destPath = ResolveDesktopTarget(desktop, parts, false, topMap, &createdTop);
         size_t slash = destPath.rfind(L'\\');
         if (slash != std::wstring::npos) EnsureDirectories(destPath.substr(0, slash));
         HANDLE hFile = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hFile == INVALID_HANDLE_VALUE) {
-            EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":false,\"saved\":[],\"error\":\"CreateFileW failed\"}");
+            if (!createdTop.empty()) DeletePathRecursively(createdTop[0]);
+            EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":false,\"cancelled\":false,\"saved\":[],\"error\":\"CreateFileW failed\"}");
             return;
         }
         g_inlineDrop.dropId = dropId;
         g_inlineDrop.destDir = desktop;
+        g_inlineDrop.topLevelPath = createdTop.empty() ? destPath : createdTop[0];
         g_inlineDrop.targetPath = destPath;
+        g_inlineDrop.displayName = WideToUtf8(parts.back());
+        int64_t sz = msg.Int("size", 0);
+        g_inlineDrop.totalBytes = sz > 0 ? (uint64_t)sz : 0ULL;
+        g_inlineDrop.bytesWritten = 0;
+        g_inlineDrop.lastReportBytes = 0;
+        g_inlineDrop.lastReportTick = GetTickCount64();
         g_inlineDrop.file = hFile;
         g_inlineDrop.active = true;
     } else if (type == "drop-inline-chunk") {
@@ -1166,8 +1783,8 @@ void HandleInlineDropMessage(const std::string& type, const JsonValue& msg) {
             CloseHandle(g_inlineDrop.file);
             g_inlineDrop.file = INVALID_HANDLE_VALUE;
             g_inlineDrop.active = false;
-            DeleteFileW(g_inlineDrop.targetPath.c_str());
-            EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":false,\"saved\":[],\"error\":\"Invalid base64 chunk\"}");
+            DeletePathRecursively(g_inlineDrop.topLevelPath);
+            EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":false,\"cancelled\":false,\"saved\":[],\"error\":\"Invalid base64 chunk\"}");
             return;
         }
         if (!raw.empty()) {
@@ -1176,8 +1793,17 @@ void HandleInlineDropMessage(const std::string& type, const JsonValue& msg) {
                 CloseHandle(g_inlineDrop.file);
                 g_inlineDrop.file = INVALID_HANDLE_VALUE;
                 g_inlineDrop.active = false;
-                DeleteFileW(g_inlineDrop.targetPath.c_str());
-                EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":false,\"saved\":[],\"error\":\"WriteFile failed\"}");
+                DeletePathRecursively(g_inlineDrop.topLevelPath);
+                EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":false,\"cancelled\":false,\"saved\":[],\"error\":\"WriteFile failed\"}");
+                return;
+            }
+            g_inlineDrop.bytesWritten += written;
+            ULONGLONG now = GetTickCount64();
+            if ((g_inlineDrop.bytesWritten - g_inlineDrop.lastReportBytes) >= 262144ULL ||
+                (now - g_inlineDrop.lastReportTick) >= 150ULL) {
+                g_inlineDrop.lastReportBytes = g_inlineDrop.bytesWritten;
+                g_inlineDrop.lastReportTick = now;
+                EmitDropProgress(dropId, g_inlineDrop.bytesWritten, g_inlineDrop.totalBytes, g_inlineDrop.displayName);
             }
         }
     } else if (type == "drop-inline-end") {
@@ -1187,10 +1813,42 @@ void HandleInlineDropMessage(const std::string& type, const JsonValue& msg) {
             g_inlineDrop.file = INVALID_HANDLE_VALUE;
         }
         g_inlineDrop.active = false;
+        EmitDropProgress(dropId, g_inlineDrop.bytesWritten,
+                         g_inlineDrop.totalBytes > 0 ? g_inlineDrop.totalBytes : g_inlineDrop.bytesWritten,
+                         g_inlineDrop.displayName);
         SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, g_inlineDrop.destDir.c_str(), nullptr);
         std::wstring fileName = PathFindFileNameW(g_inlineDrop.targetPath.c_str());
-        EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":true,\"saved\":[" +
+        EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(dropId) + ",\"ok\":true,\"cancelled\":false,\"saved\":[" +
                        JsonEscape(WideToUtf8(fileName)) + "],\"error\":\"\"}");
+    }
+}
+
+void HandleDropCancel(const std::string& dropId) {
+    if (!dropId.empty()) {
+        std::lock_guard<std::mutex> lock(g_activeDropsMutex);
+        if (g_cancelledDropIds.size() >= 32) g_cancelledDropIds.pop_front();
+        g_cancelledDropIds.push_back(dropId);
+        auto it = g_activeWebDavDrops.find(dropId);
+        if (it != g_activeWebDavDrops.end() && it->second) {
+            it->second->cancelled.store(true);
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_inlineDropMutex);
+    if (g_inlineDrop.active && (dropId.empty() || g_inlineDrop.dropId == dropId)) {
+        std::string cancelledId = g_inlineDrop.dropId;
+        std::wstring topPath = g_inlineDrop.topLevelPath;
+        std::wstring destDir = g_inlineDrop.destDir;
+        if (g_inlineDrop.file != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_inlineDrop.file);
+            g_inlineDrop.file = INVALID_HANDLE_VALUE;
+        }
+        g_inlineDrop.active = false;
+        DeletePathRecursively(topPath);
+        if (!destDir.empty()) {
+            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, destDir.c_str(), nullptr);
+        }
+        EnqueueMessage("{\"type\":\"drop-result\",\"id\":" + JsonEscape(cancelledId) +
+                       ",\"ok\":false,\"cancelled\":true,\"saved\":[],\"error\":\"Cancelled\"}");
     }
 }
 
@@ -1233,16 +1891,29 @@ void DispatchIncomingLine(const std::string& line) {
         std::string url = msg.Str("url");
         bool enabled = msg.Bool("enabled", false);
         std::thread(HandleMountSharesWorker, std::move(url), enabled).detach();
+    } else if (type == "sync-clock") {
+        int64_t utcMs = msg.Int("utcMs", 0);
+        std::thread(HandleSyncClockWorker, utcMs).detach();
+    } else if (type == "set-dpi") {
+        int dpi = (int)msg.Int("dpi", 0);
+        HandleSetDpi(dpi);
+    } else if (type == "apply-tls-fix") {
+        std::thread(HandleApplyTlsFixWorker).detach();
+    } else if (type == "drop-cancel") {
+        HandleDropCancel(msg.Str("id"));
     } else if (type == "drop-files") {
         std::string id = msg.Str("id");
         std::string baseUrl = msg.Str("baseUrl");
-        std::vector<std::pair<std::string, bool>> items;
+        std::vector<DropManifestItem> items;
         const JsonValue* arr = msg.Get("files");
         if (arr && arr->type == JsonValue::JArray) {
             for (const auto& item : arr->arrVal) {
-                std::string rel = item.Str("rel");
-                bool isDir = item.Bool("dir", false);
-                if (!rel.empty()) items.emplace_back(std::move(rel), isDir);
+                DropManifestItem di;
+                di.rel = item.Str("rel");
+                di.isDir = item.Bool("dir", false);
+                int64_t sz = item.Int("size", 0);
+                di.size = sz > 0 ? (uint64_t)sz : 0ULL;
+                if (!di.rel.empty()) items.push_back(std::move(di));
             }
         }
         std::thread(HandleDropFilesWorker, std::move(id), std::move(baseUrl), std::move(items)).detach();
@@ -1455,6 +2126,25 @@ LRESULT CALLBACK AgentWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+    // Lightweight elevated helper modes (run before single-instance mutex so VAGClockSync never collides with session agent).
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        if (argc >= 2 && wcscmp(argv[1], L"--apply-clock-file") == 0) {
+            bool ok = ApplyClockSyncFile();
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        if (argc >= 3 && wcscmp(argv[1], L"--set-clock-utc") == 0) {
+            int64_t utcMs = _wcstoi64(argv[2], nullptr, 10);
+            DWORD err = 0;
+            bool ok = TrySetSystemTimeFromUtcMs(utcMs, err);
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        LocalFree(argv);
+    }
+
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\VAGGuestAgentSingleInstance");
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         if (mutex) CloseHandle(mutex);

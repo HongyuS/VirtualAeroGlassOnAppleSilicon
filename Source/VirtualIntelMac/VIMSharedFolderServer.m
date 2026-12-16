@@ -174,12 +174,33 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
     }
 }
 
+@interface VIMDropTokenEntry : NSObject
+@property(nonatomic, copy) NSString *token;
+@property(nonatomic, copy, nullable) NSString *directory;
+@property(nonatomic, copy, nullable) NSDictionary<NSString *, NSString *> *directFiles;
+@property(nonatomic, assign) uint64_t totalBytes;
+@property(nonatomic, assign) uint64_t bytesServed;
+@property(nonatomic, assign) uint64_t lastReportedBytes;
+@property(nonatomic, assign) NSTimeInterval lastReportedTime;
+@property(atomic, assign) BOOL revoked;
+@property(nonatomic, strong) NSMutableSet<NSNumber *> *activeClientFDs;
+@end
+
+@implementation VIMDropTokenEntry
+- (instancetype)init {
+    if ((self = [super init])) {
+        _activeClientFDs = [NSMutableSet new];
+    }
+    return self;
+}
+@end
+
 @interface VIMSharedFolderServer ()
 @property(nonatomic,readwrite) uint16_t port;
 @property int listenFD;
 @property dispatch_source_t acceptSource;
 @property dispatch_queue_t workerQueue;
-@property NSMutableDictionary<NSString *, NSString *> *dropDirectories;
+@property NSMutableDictionary<NSString *, VIMDropTokenEntry *> *dropTokens;
 @end
 
 @implementation VIMSharedFolderServer
@@ -188,7 +209,7 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
         _folders=[folders copy]?:@[];
         _listenFD=-1;
         _workerQueue=dispatch_queue_create("com.virtualaeroglass.sharedfolders",DISPATCH_QUEUE_CONCURRENT);
-        _dropDirectories=[NSMutableDictionary new];
+        _dropTokens=[NSMutableDictionary new];
     }
     return self;
 }
@@ -196,15 +217,164 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
 - (void)registerDropDirectory:(NSString *)directory forToken:(NSString *)token {
     if(!directory.length||!token.length)return;
     NSString *resolved=directory.stringByResolvingSymlinksInPath;
-    @synchronized(self.dropDirectories) {
-        self.dropDirectories[token]=resolved;
+    VIMDropTokenEntry *entry=[VIMDropTokenEntry new];
+    entry.token=token;
+    entry.directory=resolved;
+    @synchronized(self.dropTokens) {
+        self.dropTokens[token]=entry;
     }
 }
-- (void)unregisterDropToken:(NSString *)token {
-    if(!token.length)return;
-    @synchronized(self.dropDirectories) {
-        [self.dropDirectories removeObjectForKey:token];
+- (NSArray<NSDictionary *> *)registerDropToken:(NSString *)token
+                                       forURLs:(NSArray<NSURL *> *)urls
+                                    totalBytes:(nullable uint64_t *)outTotalBytes {
+    if(outTotalBytes)*outTotalBytes=0;
+    if(!token.length||!urls.count)return @[];
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSMutableArray<NSDictionary *> *entries=[NSMutableArray new];
+    NSMutableDictionary<NSString *, NSString *> *directFiles=[NSMutableDictionary new];
+    NSMutableSet<NSString *> *usedTop=[NSMutableSet new];
+    uint64_t totalBytes=0;
+
+    for(NSURL *url in urls) {
+        if(!url.isFileURL)continue;
+        NSString *srcPath=url.path;
+        if(!srcPath.length)continue;
+        struct stat st;
+        if(lstat(srcPath.fileSystemRepresentation,&st)!=0)continue;
+        if(S_ISLNK(st.st_mode))continue;
+        BOOL isDir=S_ISDIR(st.st_mode);
+        BOOL isReg=S_ISREG(st.st_mode);
+        if(!isDir&&!isReg)continue;
+
+        NSString *base=srcPath.lastPathComponent;
+        if(!base.length||[base isEqualToString:@"."]||[base isEqualToString:@".."])continue;
+        NSString *topName=base;
+        NSUInteger suffix=2;
+        while([usedTop containsObject:topName]) {
+            if(!isDir&&base.pathExtension.length) {
+                topName=[NSString stringWithFormat:@"%@ (%lu).%@",base.stringByDeletingPathExtension,(unsigned long)suffix++,base.pathExtension];
+            } else {
+                topName=[NSString stringWithFormat:@"%@ (%lu)",base,(unsigned long)suffix++];
+            }
+        }
+        [usedTop addObject:topName];
+
+        if(isReg) {
+            uint64_t sz=(uint64_t)st.st_size;
+            totalBytes+=sz;
+            directFiles[topName]=srcPath;
+            [entries addObject:@{@"rel":topName,@"dir":@NO,@"size":@(sz)}];
+        } else {
+            [entries addObject:@{@"rel":topName,@"dir":@YES,@"size":@0}];
+            char realBuf[PATH_MAX];
+            NSString *canonicalPath=(realpath(srcPath.fileSystemRepresentation,realBuf)!=NULL)
+                ?[NSString stringWithUTF8String:realBuf]
+                :srcPath.stringByResolvingSymlinksInPath;
+            NSURL *canonicalDir=[NSURL fileURLWithPath:canonicalPath];
+            NSString *prefix=[canonicalPath hasSuffix:@"/"]?canonicalPath:[canonicalPath stringByAppendingString:@"/"];
+            NSDirectoryEnumerator *en=[fm enumeratorAtURL:canonicalDir
+                includingPropertiesForKeys:@[NSURLIsDirectoryKey,NSURLIsRegularFileKey,NSURLIsSymbolicLinkKey,NSURLFileSizeKey]
+                options:NSDirectoryEnumerationSkipsHiddenFiles errorHandler:nil];
+            for(NSURL *child in en) {
+                NSDictionary *vals=[child resourceValuesForKeys:@[NSURLIsDirectoryKey,NSURLIsRegularFileKey,NSURLIsSymbolicLinkKey,NSURLFileSizeKey] error:nil];
+                if([vals[NSURLIsSymbolicLinkKey] boolValue]) {
+                    if([vals[NSURLIsDirectoryKey] boolValue])[en skipDescendants];
+                    continue;
+                }
+                NSString *childPath=child.path;
+                struct stat cst;
+                if(lstat(childPath.fileSystemRepresentation,&cst)!=0||S_ISLNK(cst.st_mode)) {
+                    if(S_ISDIR(cst.st_mode))[en skipDescendants];
+                    continue;
+                }
+                if(![childPath hasPrefix:prefix]) {
+                    // Fallback: compare after standardizing /private prefix if enumerator returned non-canonical path.
+                    NSString *altPrefix=[@"/private" stringByAppendingString:prefix];
+                    if([childPath hasPrefix:altPrefix]) {
+                        prefix=altPrefix;
+                    } else {
+                        continue;
+                    }
+                }
+                NSString *subRel=[childPath substringFromIndex:prefix.length];
+                if(!subRel.length)continue;
+                NSString *fullRel=[topName stringByAppendingPathComponent:subRel];
+                if(S_ISDIR(cst.st_mode)) {
+                    [entries addObject:@{@"rel":fullRel,@"dir":@YES,@"size":@0}];
+                } else if(S_ISREG(cst.st_mode)) {
+                    uint64_t sz=(uint64_t)cst.st_size;
+                    totalBytes+=sz;
+                    directFiles[fullRel]=childPath;
+                    [entries addObject:@{@"rel":fullRel,@"dir":@NO,@"size":@(sz)}];
+                }
+            }
+        }
     }
+
+    if(!entries.count)return @[];
+    VIMDropTokenEntry *entry=[VIMDropTokenEntry new];
+    entry.token=token;
+    entry.directFiles=directFiles;
+    entry.totalBytes=totalBytes;
+    @synchronized(self.dropTokens) {
+        self.dropTokens[token]=entry;
+    }
+    if(outTotalBytes)*outTotalBytes=totalBytes;
+    return entries;
+}
+- (nullable NSString *)registerDropTokenForURLs:(NSArray<NSURL *> *)urls
+                                        entries:(NSArray<NSDictionary *> *_Nullable *_Nullable)outEntries
+                                     totalBytes:(nullable uint64_t *)outTotalBytes {
+    NSString *token=NSUUID.UUID.UUIDString;
+    NSArray<NSDictionary *> *entries=[self registerDropToken:token forURLs:urls totalBytes:outTotalBytes];
+    if(outEntries)*outEntries=entries;
+    return entries.count?token:nil;
+}
+- (void)revokeDropEntry:(VIMDropTokenEntry *)entry {
+    if(!entry)return;
+    entry.revoked=YES;
+    @synchronized(entry) {
+        for(NSNumber *fdNum in entry.activeClientFDs) {
+            shutdown(fdNum.intValue,SHUT_RDWR);
+        }
+    }
+}
+- (void)revokeDropToken:(NSString *)token {
+    if(!token.length)return;
+    VIMDropTokenEntry *entry=nil;
+    @synchronized(self.dropTokens) {
+        entry=self.dropTokens[token];
+        [self.dropTokens removeObjectForKey:token];
+    }
+    [self revokeDropEntry:entry];
+}
+- (void)unregisterDropToken:(NSString *)token {
+    [self revokeDropToken:token];
+}
+- (void)recordBytesServed:(uint64_t)delta forDropEntry:(VIMDropTokenEntry *)entry relativePath:(nullable NSString *)relPath forceReport:(BOOL)force {
+    if(!entry||entry.revoked)return;
+    uint64_t served=0,total=0;
+    BOOL shouldNotify=NO;
+    @synchronized(entry) {
+        if(entry.revoked)return;
+        entry.bytesServed+=delta;
+        served=entry.bytesServed;
+        total=entry.totalBytes;
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(force||(served-entry.lastReportedBytes)>=65536ULL||(now-entry.lastReportedTime)>=0.10||(total>0&&served>=total)) {
+            entry.lastReportedBytes=served;
+            entry.lastReportedTime=now;
+            shouldNotify=YES;
+        }
+    }
+    if(!shouldNotify)return;
+    void (^cb)(NSString *, uint64_t, uint64_t, NSString *_Nullable)=self.onDropBytesServed;
+    if(!cb)return;
+    NSString *tok=entry.token;
+    NSString *rel=[relPath copy];
+    dispatch_async(dispatch_get_main_queue(),^{
+        cb(tok,served,total,rel);
+    });
 }
 - (BOOL)start:(NSError **)error {
     if(self.listenFD>=0)return YES;
@@ -262,8 +432,13 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
     }
     self.listenFD=-1;
     self.port=0;
-    @synchronized(self.dropDirectories) {
-        [self.dropDirectories removeAllObjects];
+    NSArray<VIMDropTokenEntry *> *entries=nil;
+    @synchronized(self.dropTokens) {
+        entries=self.dropTokens.allValues;
+        [self.dropTokens removeAllObjects];
+    }
+    for(VIMDropTokenEntry *entry in entries) {
+        [self revokeDropEntry:entry];
     }
 }
 - (NSDictionary *)shareNamed:(NSString *)name {
@@ -282,7 +457,7 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
     }
     return decoded.length?decoded:@"/";
 }
-- (NSString *)resolveDropPath:(NSString *)decodedPath {
+- (NSString *)resolveDropPath:(NSString *)decodedPath dropEntry:(VIMDropTokenEntry *__autoreleasing *)outEntry relPath:(NSString *__autoreleasing *)outRelPath {
     if(![decodedPath hasPrefix:@"/_vag_drop/"])return nil;
     NSString *rest=[decodedPath substringFromIndex:[@"" stringByAppendingString:@"/_vag_drop/"].length];
     NSRange slash=[rest rangeOfString:@"/"];
@@ -290,16 +465,27 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
     NSString *token=[rest substringToIndex:slash.location];
     NSString *rel=[rest substringFromIndex:slash.location+1];
     if(!rel.length)return nil;
-    NSString *root=nil;
-    @synchronized(self.dropDirectories) {
-        root=self.dropDirectories[token];
+    VIMDropTokenEntry *entry=nil;
+    @synchronized(self.dropTokens) {
+        entry=self.dropTokens[token];
     }
+    if(!entry||entry.revoked)return nil;
+    if(entry.directFiles) {
+        NSString *mapped=entry.directFiles[rel];
+        if(!mapped.length)return nil;
+        if(outEntry)*outEntry=entry;
+        if(outRelPath)*outRelPath=rel;
+        return mapped;
+    }
+    NSString *root=entry.directory;
     if(!root.length)return nil;
     for(NSString *part in [rel componentsSeparatedByString:@"/"]) {
         if([part isEqualToString:@".."]||[part isEqualToString:@"."])return nil;
     }
     NSString *joined=[[root stringByAppendingPathComponent:rel] stringByResolvingSymlinksInPath];
     if(![joined isEqualToString:root]&&![joined hasPrefix:[root stringByAppendingString:@"/"]])return nil;
+    if(outEntry)*outEntry=entry;
+    if(outRelPath)*outRelPath=rel;
     return joined;
 }
 - (NSString *)resolveRelativeComponents:(NSArray<NSString *> *)parts insideRoot:(NSString *)root {
@@ -341,13 +527,19 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
     if(![joined isEqualToString:root]&&![joined hasPrefix:[root stringByAppendingString:@"/"]])return nil;
     return joined;
 }
-- (NSString *)resolveURLPath:(NSString *)rawPath readOnly:(BOOL *)outReadOnly shareName:(NSString **)outShare isDrop:(BOOL *)outIsDrop {
+- (NSString *)resolveURLPath:(NSString *)rawPath readOnly:(BOOL *)outReadOnly shareName:(NSString **)outShare isDrop:(BOOL *)outIsDrop dropEntry:(VIMDropTokenEntry *__autoreleasing *)outDropEntry dropRelPath:(NSString *__autoreleasing *)outDropRelPath {
     if(outIsDrop)*outIsDrop=NO;
+    if(outDropEntry)*outDropEntry=nil;
+    if(outDropRelPath)*outDropRelPath=nil;
     NSString *decoded=[self normalizedRequestPath:rawPath];
-    NSString *dropPath=[self resolveDropPath:decoded];
+    VIMDropTokenEntry *dropEntry=nil;
+    NSString *dropRel=nil;
+    NSString *dropPath=[self resolveDropPath:decoded dropEntry:&dropEntry relPath:&dropRel];
     if(dropPath) {
         if(outReadOnly)*outReadOnly=YES;
         if(outIsDrop)*outIsDrop=YES;
+        if(outDropEntry)*outDropEntry=dropEntry;
+        if(outDropRelPath)*outDropRelPath=dropRel;
         return dropPath;
     }
     if([decoded hasPrefix:@"/"])decoded=[decoded substringFromIndex:1];
@@ -364,6 +556,9 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
     if(outShare)*outShare=shareName;
     if(!rel.length)return root;
     return [self resolveRelativeComponents:[rel pathComponents] insideRoot:root];
+}
+- (NSString *)resolveURLPath:(NSString *)rawPath readOnly:(BOOL *)outReadOnly shareName:(NSString **)outShare isDrop:(BOOL *)outIsDrop {
+    return [self resolveURLPath:rawPath readOnly:outReadOnly shareName:outShare isDrop:outIsDrop dropEntry:nil dropRelPath:nil];
 }
 - (NSString *)propfindEntryForPath:(NSString *)fsPath href:(NSString *)href displayName:(NSString *)displayName {
     struct stat st;
@@ -460,7 +655,9 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
 
             BOOL readOnly=NO,isDrop=NO;
             NSString *shareName=nil;
-            NSString *fsPath=[self resolveURLPath:rawTarget readOnly:&readOnly shareName:&shareName isDrop:&isDrop];
+            VIMDropTokenEntry *dropEntry=nil;
+            NSString *dropRelPath=nil;
+            NSString *fsPath=[self resolveURLPath:rawTarget readOnly:&readOnly shareName:&shareName isDrop:&isDrop dropEntry:&dropEntry dropRelPath:&dropRelPath];
             NSString *normalizedTarget=[self normalizedRequestPath:rawTarget];
             BOOL okWrite=YES;
 
@@ -556,7 +753,8 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
                 }
             } else if([method isEqualToString:@"GET"]||[method isEqualToString:@"HEAD"]) {
                 struct stat st;
-                if(stat(fsPath.fileSystemRepresentation,&st)!=0) {
+                int statRC=(isDrop&&dropEntry.directFiles)?lstat(fsPath.fileSystemRepresentation,&st):stat(fsPath.fileSystemRepresentation,&st);
+                if(statRC!=0||(isDrop&&dropEntry.revoked)||(isDrop&&dropEntry.directFiles&&!S_ISREG(st.st_mode))) {
                     okWrite=VIMSendResponse(fd,404,@"Not Found",@{},nil,keepAlive);
                 } else if(S_ISDIR(st.st_mode)) {
                     okWrite=VIMSendResponse(fd,200,@"OK",@{@"Content-Type":@"httpd/unix-directory"},nil,keepAlive);
@@ -589,17 +787,48 @@ static BOOL VIMReadChunkedBody(int fd, NSMutableData *buf, int outFD) {
                     [hdr appendString:@"\r\n"];
                     NSData *hd=[hdr dataUsingEncoding:NSUTF8StringEncoding];
                     okWrite=VIMWriteAll(fd,hd.bytes,hd.length);
+                    if(okWrite&&[method isEqualToString:@"GET"]&&sendLen==0&&isDrop&&dropEntry) {
+                        [self recordBytesServed:0 forDropEntry:dropEntry relativePath:dropRelPath forceReport:YES];
+                    }
                     if(okWrite&&[method isEqualToString:@"GET"]&&sendLen>0) {
-                        int inFD=open(fsPath.fileSystemRepresentation,O_RDONLY);
+                        int openFlags=O_RDONLY|((isDrop&&dropEntry.directFiles)?O_NOFOLLOW:0);
+                        int inFD=open(fsPath.fileSystemRepresentation,openFlags);
                         if(inFD>=0) {
+                            BOOL trackedFD=NO;
+                            if(isDrop&&dropEntry) {
+                                @synchronized(dropEntry) {
+                                    if(dropEntry.revoked) {
+                                        okWrite=NO;
+                                        keepAlive=NO;
+                                    } else {
+                                        [dropEntry.activeClientFDs addObject:@(fd)];
+                                        trackedFD=YES;
+                                    }
+                                }
+                            }
                             off_t off=(off_t)start;
                             unsigned long long rem=sendLen;
+                            unsigned long long chunkCap=(isDrop&&dropEntry)?65536ULL:262144ULL;
                             while(rem>0&&okWrite) {
-                                size_t want=(size_t)MIN(rem,262144ULL);
+                                if(isDrop&&dropEntry&&dropEntry.revoked) {
+                                    okWrite=NO;
+                                    keepAlive=NO;
+                                    break;
+                                }
+                                size_t want=(size_t)MIN(rem,chunkCap);
                                 ssize_t nr=pread(inFD,ioBuf,want,off);
                                 if(nr<=0){okWrite=NO;break;}
                                 okWrite=VIMWriteAll(fd,ioBuf,(size_t)nr);
+                                if(!okWrite)break;
                                 off+=nr;rem-=(unsigned long long)nr;
+                                if(isDrop&&dropEntry) {
+                                    [self recordBytesServed:(uint64_t)nr forDropEntry:dropEntry relativePath:dropRelPath forceReport:(rem==0)];
+                                }
+                            }
+                            if(trackedFD) {
+                                @synchronized(dropEntry) {
+                                    [dropEntry.activeClientFDs removeObject:@(fd)];
+                                }
                             }
                             close(inFD);
                         } else {

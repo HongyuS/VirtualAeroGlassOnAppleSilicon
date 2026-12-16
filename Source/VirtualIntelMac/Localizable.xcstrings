@@ -26431,13 +26431,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import from Apple DMG…"
+            "value" : "Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import DMG…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请下载Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本DMG，然后点击“从Apple DMG导入…”。"
+            "value" : "请下载Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本DMG，然后点击“导入DMG…”。"
           }
         }
       }
@@ -26463,13 +26463,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No local D3DMetal.framework was found in standard paths. Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import from Apple DMG…"
+            "value" : "No local D3DMetal.framework was found in standard paths. Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import DMG…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未在常见路径找到本地D3DMetal.framework。请下载Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本DMG，然后点击“从Apple DMG导入…”。"
+            "value" : "未在常见路径找到本地D3DMetal.framework。请下载Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本DMG，然后点击“导入DMG…”。"
           }
         }
       }
@@ -26562,13 +26562,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ready. Select Apple D3DMetal in a VM’s Display settings to use it."
+            "value" : "Ready. Select Apple D3DMetal in a VM’s Graphics settings to use it."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已就绪，可在虚拟机“显示器”设置中选择Apple D3DMetal。"
+            "value" : "已就绪。可在虚拟机的“图形”设置中选择Apple D3DMetal。"
           }
         }
       }
@@ -26611,13 +26611,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Optional ARM64 backend for faster DirectX 11. Built-in DXMT remains the default."
+            "value" : "Built-in DXMT Neptune is the default high-performance DirectX 9–11 backend. Apple D3DMetal 4.0b4+ is an optional Apple-supplied alternative backend for compatibility and testing on macOS 27+."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "可选原生ARM64后端，用于加速DirectX 11；默认仍使用内置DXMT。"
+            "value" : "内置DXMT Neptune是默认的高性能DirectX 9–11后端；Apple D3DMetal 4.0b4+是可选的Apple官方替代后端，用于在macOS 27+上进行兼容性测试。"
           }
         }
       }
@@ -27408,13 +27408,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "DXMT (Built-in)"
+            "value" : "DXMT Neptune (Default)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "DXMT（内置）"
+            "value" : "DXMT Neptune（默认）"
           }
         }
       }
@@ -27425,13 +27425,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Built-in and ready. Best for Aero Glass and DX8–DX11."
+            "value" : "Default high-performance DirectX 9–11 backend for Aero Glass and games."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "内置且开箱即用，最适合Aero Glass与DX8–DX11。"
+            "value" : "默认高性能DirectX 9–11后端，适用于Aero Glass与游戏。"
           }
         }
       }
@@ -27442,13 +27442,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Not configured. Requires Apple D3DMetal 4.0b4+ (ARM64)."
+            "value" : "Not configured. Optional Apple-supplied alternative (D3DMetal 4.0b4+ on macOS 27+)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "尚未配置，需要原生ARM64版D3DMetal 4.0b4+。"
+            "value" : "尚未配置。可选Apple官方替代后端（需macOS 27+与D3DMetal 4.0b4+）。"
           }
         }
       }
@@ -27459,13 +27459,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "D3DMetal %@ ready. Faster DX11; user-supplied."
+            "value" : "D3DMetal %@ ready. Optional Apple-supplied alternative on macOS 27+."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "D3DMetal %@ 已就绪，可显著提升DX11性能。"
+            "value" : "D3DMetal %@已就绪。可选Apple官方替代后端，适用于macOS 27+。"
           }
         }
       }
@@ -27544,13 +27544,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose the host DirectX backend. DXMT is built in; Apple D3DMetal is optional and user-supplied."
+            "value" : "Choose the host DirectX backend. DXMT Neptune is the default high-performance DirectX 9–11 backend; Apple D3DMetal is an optional Apple-supplied alternative on macOS 27+."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择宿主机DirectX后端。DXMT已内置；Apple D3DMetal为可选项，需自行提供。"
+            "value" : "选择宿主机DirectX后端。DXMT Neptune为默认高性能DirectX 9–11后端；Apple D3DMetal为macOS 27+上的可选Apple官方替代后端。"
           }
         }
       }
@@ -29370,6 +29370,2256 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "设置状态更新未能完成。"
+          }
+        }
+      }
+    },
+    "creation.change-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Change…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Change…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更改…"
+          }
+        }
+      }
+    },
+    "creation.choose-iso-short" : {
+      "comment" : "VIMNewMachineWindow.m: Choose…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择…"
+          }
+        }
+      }
+    },
+    "creation.clear-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Clear",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除"
+          }
+        }
+      }
+    },
+    "creation.label.installer-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Installer ISO",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installer ISO"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装ISO"
+          }
+        }
+      }
+    },
+    "creation.label.library" : {
+      "comment" : "VIMNewMachineWindow.m: Library",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Library"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟机库"
+          }
+        }
+      }
+    },
+    "creation.library-default-format" : {
+      "comment" : "VIMNewMachineWindow.m: %@ (Default)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (Default)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@（默认）"
+          }
+        }
+      }
+    },
+    "creation.library-disconnected-format" : {
+      "comment" : "VIMNewMachineWindow.m: %@ (Disconnected)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (Disconnected)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@（已断开）"
+          }
+        }
+      }
+    },
+    "creation.no-iso-selected" : {
+      "comment" : "VIMNewMachineWindow.m: None (attach later)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "None (attach later)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无（稍后挂载）"
+          }
+        }
+      }
+    },
+    "creation.windows-insufficient-space" : {
+      "comment" : "VIMNewMachineWindow.m: Your library drive needs at least %@ available to create and install this Windows virtual machine.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your library drive needs at least %@ available to create and install this Windows virtual machine."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟机库所在的驱动器至少需要%@可用空间，才能创建并安装此Windows虚拟机。"
+          }
+        }
+      }
+    },
+    "d3dmetal.setup.open-apple-downloads" : {
+      "comment" : "VIMD3DMetalSetupWindow.m: Open Apple Developer Downloads…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Apple Developer Downloads…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开Apple开发者下载页面…"
+          }
+        }
+      }
+    },
+    "library.cannot-move-busy-detail" : {
+      "comment" : "VIMLibraryViewController.m: Wait for disk maintenance, snapshot, or move operations to finish before moving this virtual machine.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wait for disk maintenance, snapshot, or move operations to finish before moving this virtual machine."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请等待磁盘维护、快照或移动操作完成后再移动此虚拟机。"
+          }
+        }
+      }
+    },
+    "library.cannot-move-busy-title" : {
+      "comment" : "VIMLibraryViewController.m: This virtual machine is busy",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This virtual machine is busy"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此虚拟机正忙"
+          }
+        }
+      }
+    },
+    "library.cannot-move-running-detail" : {
+      "comment" : "VIMLibraryViewController.m: Shut down the virtual machine before moving it to another location.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down the virtual machine before moving it to another location."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先关闭此虚拟机，再将其移动到其他位置。"
+          }
+        }
+      }
+    },
+    "library.cannot-move-running-title" : {
+      "comment" : "VIMLibraryViewController.m: This virtual machine can’t be moved while running",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This virtual machine can’t be moved while running"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法在运行时移动此虚拟机"
+          }
+        }
+      }
+    },
+    "library.choose-move-destination" : {
+      "comment" : "VIMLibraryViewController.m: Choose a folder or library drive to move “%@” to.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a folder or library drive to move “%@” to."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择要将“%@”移动到的文件夹或虚拟机库驱动器。"
+          }
+        }
+      }
+    },
+    "library.move" : {
+      "comment" : "VIMLibraryViewController.m: Move…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Move…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移动…"
+          }
+        }
+      }
+    },
+    "library.move-here" : {
+      "comment" : "VIMLibraryViewController.m: Move Here",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Move Here"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移至此处"
+          }
+        }
+      }
+    },
+    "library.moving-vm-detail" : {
+      "comment" : "VIMLibraryViewController.m: Moving “%@” to %@…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moving “%@” to %@…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在将“%@”移动到%@…"
+          }
+        }
+      }
+    },
+    "library.moving-vm-title" : {
+      "comment" : "VIMLibraryViewController.m: Moving Virtual Machine",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moving Virtual Machine"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在移动虚拟机"
+          }
+        }
+      }
+    },
+    "library.moving-vm-wait" : {
+      "comment" : "VIMLibraryViewController.m: Wait for the move to finish and keep the destination drive connected.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wait for the move to finish and keep the destination drive connected."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请等待移动完成，并保持目标驱动器处于连接状态。"
+          }
+        }
+      }
+    },
+    "menu.restart-to-bios-boot-menu" : {
+      "comment" : "VIMMenuController.m: Restart to BIOS Boot Menu…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart to BIOS Boot Menu…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启到BIOS引导菜单…"
+          }
+        }
+      }
+    },
+    "menu.start-to-bios-boot-menu" : {
+      "comment" : "VIMLibraryViewController.m: Start to BIOS Boot Menu…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start to BIOS Boot Menu…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启动到BIOS引导菜单…"
+          }
+        }
+      }
+    },
+    "session.banner.dismiss" : {
+      "comment" : "VIMSession.m: Dismiss",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dismiss"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
+          }
+        }
+      }
+    },
+    "session.bios-boot-menu.restart-action" : {
+      "comment" : "VIMSession.m: Restart to BIOS Boot Menu",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart to BIOS Boot Menu"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启到BIOS引导菜单"
+          }
+        }
+      }
+    },
+    "session.bios-boot-menu.restart-detail" : {
+      "comment" : "VIMSession.m: This forcibly restarts the virtual machine and opens the SeaBIOS boot device menu (F2). Unsaved work in Windows will be lost.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This forcibly restarts the virtual machine and opens the SeaBIOS boot device menu (F2). Unsaved work in Windows will be lost."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这将强制重启虚拟机并打开SeaBIOS引导设备菜单（F2）。Windows中未保存的工作将会丢失。"
+          }
+        }
+      }
+    },
+    "session.bios-boot-menu.restart-title" : {
+      "comment" : "VIMSession.m: Restart to BIOS Boot Menu?",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart to BIOS Boot Menu?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要重启到BIOS引导菜单吗？"
+          }
+        }
+      }
+    },
+    "session.dpi.sign-out-detail" : {
+      "comment" : "VIMSession.m: Windows text size was set to %lu%% (%ld DPI). Sign out and sign back in to Windows to apply the new scaling.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows text size was set to %lu%% (%ld DPI). Sign out and sign back in to Windows to apply the new scaling."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已将Windows文字大小设为%lu%%（%ld DPI）。请注销并重新登录Windows以应用新的缩放比例。"
+          }
+        }
+      }
+    },
+    "session.dpi.sign-out-title" : {
+      "comment" : "VIMSession.m: Windows Display Scaling Updated",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Display Scaling Updated"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已更新Windows显示缩放"
+          }
+        }
+      }
+    },
+    "session.guest-tools-banner.detail" : {
+      "comment" : "VIMSession.m: Install Virtual Aero Glass Guest Tools in Windows for WDDM Aero graphics, clipboard sync, shared folders, and drag-and-drop.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Virtual Aero Glass Guest Tools in Windows for WDDM Aero graphics, clipboard sync, shared folders, and drag-and-drop."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在Windows中安装Virtual Aero Glass客户机工具，以获得WDDM Aero图形、剪贴板同步、共享文件夹与拖放文件功能。"
+          }
+        }
+      }
+    },
+    "session.guest-tools-banner.title" : {
+      "comment" : "VIMSession.m: Install Guest Tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Guest Tools"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装客户机工具"
+          }
+        }
+      }
+    },
+    "session.installer-iso.detail" : {
+      "comment" : "VIMSession.m: “%@” is still connected to CD/DVD drive 1. Eject it so future restarts boot straight into Windows.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@” is still connected to CD/DVD drive 1. Eject it so future restarts boot straight into Windows."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@”仍连接在光驱1中。推出该光盘后，后续重启将直接进入Windows。"
+          }
+        }
+      }
+    },
+    "session.installer-iso.eject" : {
+      "comment" : "VIMSession.m: Eject Disc",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eject Disc"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推出光盘"
+          }
+        }
+      }
+    },
+    "session.installer-iso.title" : {
+      "comment" : "VIMSession.m: Installer Disc Still Connected",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installer Disc Still Connected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装光盘仍处于连接状态"
+          }
+        }
+      }
+    },
+    "session.perf.close" : {
+      "comment" : "VIMSession.m: Close Performance Monitor",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Close Performance Monitor"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭性能监视器"
+          }
+        }
+      }
+    },
+    "session.restart-to-bios-boot-menu" : {
+      "comment" : "VIMSession.m: Restart to BIOS Boot Menu…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart to BIOS Boot Menu…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启到BIOS引导菜单…"
+          }
+        }
+      }
+    },
+    "session.sharing.add-button" : {
+      "comment" : "VIMSession.m: Share",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享"
+          }
+        }
+      }
+    },
+    "session.sharing.add-folder" : {
+      "comment" : "VIMSession.m: Add Shared Folder…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add Shared Folder…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加共享文件夹…"
+          }
+        }
+      }
+    },
+    "session.sharing.agent-not-connected" : {
+      "comment" : "VIMSession.m: Install Guest Tools to mount Z: automatically",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Guest Tools to mount Z: automatically"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装客户机工具以自动挂载Z:盘"
+          }
+        }
+      }
+    },
+    "session.sharing.choose-folder-message" : {
+      "comment" : "VIMSession.m: Choose a folder on this Mac to share with Windows (mounted on Z:).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a folder on this Mac to share with Windows (mounted on Z:)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择此Mac上的文件夹以共享给Windows（挂载为Z:盘）。"
+          }
+        }
+      }
+    },
+    "session.sharing.folder-readonly" : {
+      "comment" : "VIMSession.m: %@ (Read-Only)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (Read-Only)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@（只读）"
+          }
+        }
+      }
+    },
+    "session.sharing.mount-failed" : {
+      "comment" : "VIMSession.m: Mount failed: %@",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mount failed: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "挂载失败：%@"
+          }
+        }
+      }
+    },
+    "session.sharing.mounted-drive-many" : {
+      "comment" : "VIMSession.m: Mounted as %@ (%lu folders)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mounted as %@ (%lu folders)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已挂载为%@（%lu个文件夹）"
+          }
+        }
+      }
+    },
+    "session.sharing.mounted-drive-one" : {
+      "comment" : "VIMSession.m: Mounted as %@ (1 folder)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mounted as %@ (1 folder)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已挂载为%@（1个文件夹）"
+          }
+        }
+      }
+    },
+    "session.sharing.network-disconnected" : {
+      "comment" : "VIMSession.m: Network is disconnected — Z: unavailable",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Network is disconnected — Z: unavailable"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "网络已断开—Z:盘不可用"
+          }
+        }
+      }
+    },
+    "session.sharing.no-folders" : {
+      "comment" : "VIMSession.m: No Shared Folders Configured",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Shared Folders Configured"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未配置共享文件夹"
+          }
+        }
+      }
+    },
+    "session.sharing.open-settings" : {
+      "comment" : "VIMSession.m: Open Sharing Settings…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Sharing Settings…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开共享设置…"
+          }
+        }
+      }
+    },
+    "session.sharing.ready" : {
+      "comment" : "VIMSession.m: Shared Folders Ready",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared Folders Ready"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享文件夹已就绪"
+          }
+        }
+      }
+    },
+    "session.sharing.requires-shared-network" : {
+      "comment" : "VIMSession.m: Shared folders (Z:) require Shared Network (10.0.2.2)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared folders (Z:) require Shared Network (10.0.2.2)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享文件夹（Z:）需要“共享网络”（10.0.2.2）"
+          }
+        }
+      }
+    },
+    "session.sharing.retry-mount" : {
+      "comment" : "VIMSession.m: Reconnect Shared Folders (Z:)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reconnect Shared Folders (Z:)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新连接共享文件夹（Z:）"
+          }
+        }
+      }
+    },
+    "session.shortcut.context-menu" : {
+      "comment" : "VIMSession.m: Context Menu",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Context Menu"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上下文菜单键"
+          }
+        }
+      }
+    },
+    "session.shortcut.insert" : {
+      "comment" : "VIMSession.m: Insert",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Insert"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Insert键"
+          }
+        }
+      }
+    },
+    "session.shortcut.lock-screen" : {
+      "comment" : "VIMSession.m: Win–L (Lock)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Win–L (Lock)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Win–L（锁定）"
+          }
+        }
+      }
+    },
+    "session.shortcut.print-screen" : {
+      "comment" : "VIMSession.m: Print Screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Print Screen"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Print Screen键"
+          }
+        }
+      }
+    },
+    "session.tls.agent-not-connected.detail" : {
+      "comment" : "VIMSession.m: Connect the Guest Tools CD to run InstallTLSFix.bat as Administrator in Windows, or install Guest Tools first to configure Modern HTTPS automatically.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect the Guest Tools CD to run InstallTLSFix.bat as Administrator in Windows, or install Guest Tools first to configure Modern HTTPS automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请连接客户机工具光盘并在Windows中以管理员身份运行InstallTLSFix.bat，或先安装客户机工具以自动配置现代HTTPS。"
+          }
+        }
+      }
+    },
+    "session.tls.agent-not-connected.title" : {
+      "comment" : "VIMSession.m: Windows Guest Agent Not Connected",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Guest Agent Not Connected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows客户机代理未连接"
+          }
+        }
+      }
+    },
+    "session.tls.applied.detail" : {
+      "comment" : "VIMSession.m: TLS 1.2 and trusted root certificates are now enabled in Windows.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TLS 1.2 and trusted root certificates are now enabled in Windows."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在Windows中启用TLS 1.2并更新受信任的根证书。"
+          }
+        }
+      }
+    },
+    "session.tls.applied.reboot-detail" : {
+      "comment" : "VIMSession.m: TLS 1.2 and trusted root certificates were updated in Windows. Restart Windows for all apps to use the new settings.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TLS 1.2 and trusted root certificates were updated in Windows. Restart Windows for all apps to use the new settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在Windows中更新TLS 1.2与受信任的根证书。请重启Windows以使所有应用生效。"
+          }
+        }
+      }
+    },
+    "session.tls.applied.title" : {
+      "comment" : "VIMSession.m: Modern HTTPS Enabled",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modern HTTPS Enabled"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已启用现代HTTPS"
+          }
+        }
+      }
+    },
+    "session.tls.failed.detail" : {
+      "comment" : "VIMSession.m: %@",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@\n\nYou can mount the Guest Tools CD and run InstallTLSFix.bat as Administrator inside Windows."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@\n\n你可以挂载客户机工具光盘，并在Windows中以管理员身份运行InstallTLSFix.bat。"
+          }
+        }
+      }
+    },
+    "session.tls.failed.title" : {
+      "comment" : "VIMSession.m: Modern HTTPS Could Not Be Applied Automatically",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modern HTTPS Could Not Be Applied Automatically"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法自动应用现代HTTPS设置"
+          }
+        }
+      }
+    },
+    "session.tls.failed.unknown" : {
+      "comment" : "VIMSession.m: The guest agent could not apply the TLS 1.2 configuration.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The guest agent could not apply the TLS 1.2 configuration."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "客户机代理无法应用TLS 1.2配置。"
+          }
+        }
+      }
+    },
+    "session.tls.manual-instructions" : {
+      "comment" : "VIMSession.m: Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run InstallTLSFix.bat as Administrator to enable TLS 1.2 and update trusted root certificates.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run InstallTLSFix.bat as Administrator to enable TLS 1.2 and update trusted root certificates."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在Windows资源管理器中打开Virtual Aero Glass Tools光驱，并以管理员身份运行InstallTLSFix.bat以启用TLS 1.2并更新受信任的根证书。"
+          }
+        }
+      }
+    },
+    "session.tls.mount-tools-cd" : {
+      "comment" : "VIMSession.m: Mount Guest Tools CD",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mount Guest Tools CD"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "挂载客户机工具光盘"
+          }
+        }
+      }
+    },
+    "session.tls.start-vm-detail" : {
+      "comment" : "VIMSession.m: Start this Windows virtual machine before applying Modern HTTPS (TLS 1.2 and Root CA) settings.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start this Windows virtual machine before applying Modern HTTPS (TLS 1.2 and Root CA) settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先启动此Windows虚拟机，再应用现代HTTPS（TLS 1.2与根证书）设置。"
+          }
+        }
+      }
+    },
+    "session.tls.start-vm-title" : {
+      "comment" : "VIMSession.m: Start Virtual Machine First",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start Virtual Machine First"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先启动虚拟机"
+          }
+        }
+      }
+    },
+    "session.transfer.cancel-tooltip" : {
+      "comment" : "VIMSession.m: Cancel file transfer",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel file transfer"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消文件传输"
+          }
+        }
+      }
+    },
+    "session.transfer.cancelled" : {
+      "comment" : "VIMSession.m: Transfer Cancelled",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transfer Cancelled"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "传输已取消"
+          }
+        }
+      }
+    },
+    "session.transfer.complete" : {
+      "comment" : "VIMSession.m: Transfer Complete",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transfer Complete"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "传输完成"
+          }
+        }
+      }
+    },
+    "session.transfer.completed-items" : {
+      "comment" : "VIMSession.m: %lu items transferred",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu items transferred"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已传输%lu个项目"
+          }
+        }
+      }
+    },
+    "session.transfer.items-count" : {
+      "comment" : "VIMSession.m: Transferring %lu items…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transferring %lu items…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在传输%lu个项目…"
+          }
+        }
+      }
+    },
+    "session.transfer.preparing" : {
+      "comment" : "VIMSession.m: Preparing…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备…"
+          }
+        }
+      }
+    },
+    "session.transfer.progress-label" : {
+      "comment" : "VIMSession.m: File transfer progress",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File transfer progress"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件传输进度"
+          }
+        }
+      }
+    },
+    "session.transfer.rate-per-sec" : {
+      "comment" : "VIMSession.m: %@/s",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@/s"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@/秒"
+          }
+        }
+      }
+    },
+    "settings.disk.manage-snapshots" : {
+      "comment" : "VIMMachineSettings.m: Manage Snapshots…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Manage Snapshots…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "管理快照…"
+          }
+        }
+      }
+    },
+    "settings.disk.resize-button" : {
+      "comment" : "VIMMachineSettings.m: Resize Disk…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resize Disk…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "调整磁盘大小…"
+          }
+        }
+      }
+    },
+    "settings.disk.resize-complete-generic" : {
+      "comment" : "VIMMachineSettings.m: The virtual disk for “%@” is now %lu GB. Expand the partition inside the virtual machine to use the added space.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The virtual disk for “%@” is now %lu GB. Expand the partition inside the virtual machine to use the added space."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@”的虚拟磁盘现已扩容至%lu GB。请在虚拟机内扩展分区以使用新增空间。"
+          }
+        }
+      }
+    },
+    "settings.disk.resize-complete-title" : {
+      "comment" : "VIMMachineSettings.m: Virtual disk resized",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual disk resized"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已调整虚拟磁盘大小"
+          }
+        }
+      }
+    },
+    "settings.disk.resize-complete-windows" : {
+      "comment" : "VIMMachineSettings.m: The virtual disk for “%@” is now %lu GB.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The virtual disk for “%@” is now %lu GB.\n\nStart Windows, press Win+R, run diskmgmt.msc, right-click the C: volume, and choose Extend Volume to use the added space."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@”的虚拟磁盘现已扩容至%lu GB。\n\n请启动Windows，按Win+R运行diskmgmt.msc，右键点击C:卷并选择“扩展卷”以使用新增空间。"
+          }
+        }
+      }
+    },
+    "settings.disk.resize-current-label" : {
+      "comment" : "VIMMachineSettings.m: Current Capacity:",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Current Capacity:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前容量："
+          }
+        }
+      }
+    },
+    "settings.disk.resize-new-label" : {
+      "comment" : "VIMMachineSettings.m: New Capacity:",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "New Capacity:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新容量："
+          }
+        }
+      }
+    },
+    "settings.disk.resize-note-generic" : {
+      "comment" : "VIMMachineSettings.m: Virtual disks can only be enlarged (up to 2048 GB). After resizing, expand the partition inside the virtual machine to use the added space.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual disks can only be enlarged (up to 2048 GB). After resizing, expand the partition inside the virtual machine to use the added space."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟磁盘仅支持扩容（最高2048 GB）。调整大小后，请在虚拟机内扩展分区以使用新增空间。"
+          }
+        }
+      }
+    },
+    "settings.disk.resize-note-windows" : {
+      "comment" : "VIMMachineSettings.m: Virtual disks can only be enlarged (up to 2048 GB). After resizing, start Windows and use Disk Management (diskmgmt.msc) to extend the partition into the added space.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual disks can only be enlarged (up to 2048 GB). After resizing, start Windows and use Disk Management (diskmgmt.msc) to extend the partition into the added space."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟磁盘仅支持扩容（最高2048 GB）。调整大小后，请启动Windows并打开“磁盘管理”（diskmgmt.msc）将分区扩展到新增空间。"
+          }
+        }
+      }
+    },
+    "settings.disk.resize-title" : {
+      "comment" : "VIMMachineSettings.m: Resize Virtual Disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resize Virtual Disk"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "调整虚拟磁盘大小"
+          }
+        }
+      }
+    },
+    "settings.disk.resize-tooltip" : {
+      "comment" : "VIMMachineSettings.m: Enlarge this virtual machine’s virtual disk capacity.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enlarge this virtual machine’s virtual disk capacity."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "扩大此虚拟机的虚拟磁盘容量。"
+          }
+        }
+      }
+    },
+    "settings.disk.resize-tooltip-max" : {
+      "comment" : "VIMMachineSettings.m: This virtual disk is already at the maximum supported capacity (2048 GB).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This virtual disk is already at the maximum supported capacity (2048 GB)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此虚拟磁盘已达到支持的最大容量（2048 GB）。"
+          }
+        }
+      }
+    },
+    "settings.disk.resizing-activity" : {
+      "comment" : "VIMMachineSettings.m: Resizing a virtual machine disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resizing a virtual machine disk"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在调整虚拟机磁盘大小"
+          }
+        }
+      }
+    },
+    "settings.disk.resizing-status" : {
+      "comment" : "VIMMachineSettings.m: Enlarging virtual disk to %lu GB…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enlarging virtual disk to %lu GB…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在将虚拟磁盘扩容至%lu GB…"
+          }
+        }
+      }
+    },
+    "settings.disk.resizing-title" : {
+      "comment" : "VIMMachineSettings.m: Resizing Disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resizing Disk"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在调整磁盘大小"
+          }
+        }
+      }
+    },
+    "settings.disk.snapshots-label" : {
+      "comment" : "VIMMachineSettings.m: Snapshots:",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Snapshots:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快照："
+          }
+        }
+      }
+    },
+    "settings.graphics.retina-full-resolution" : {
+      "comment" : "VIMMachineSettings.m: Use full resolution for Retina display",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use full resolution for Retina display"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "为Retina显示屏使用完整分辨率"
+          }
+        }
+      }
+    },
+    "settings.graphics.windows-auto-scaling" : {
+      "comment" : "VIMMachineSettings.m: Automatically adjust user interface size in Windows",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatically adjust user interface size in Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在Windows中自动调整界面大小"
+          }
+        }
+      }
+    },
+    "settings.graphics.windows-auto-scaling-note" : {
+      "comment" : "VIMMachineSettings.m: Scales Windows up to 150% DPI on Retina displays. Changes require signing out and back in to take full effect.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scales Windows up to 150% DPI on Retina displays. Changes require signing out and back in to take full effect."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在Retina显示屏上最高缩放至150% DPI。更改后需注销并重新登录Windows才能完全生效。"
+          }
+        }
+      }
+    },
+    "settings.graphics.windows-footer" : {
+      "comment" : "VIMMachineSettings.m: Resolution, Scaling Filter, Refresh Rate, and Auto-Fit apply immediately. Changing the DirectX Backend applies after restart.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resolution, Scaling Filter, Refresh Rate, and Auto-Fit apply immediately. Changing the DirectX Backend applies after restart."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分辨率、缩放滤镜、刷新率与自适应窗口分辨率立即生效。更改DirectX后端需重启后生效。"
+          }
+        }
+      }
+    },
+    "settings.keyboard-mapping.command-to-control" : {
+      "comment" : "VIMMachineSettings.m: Command → Control",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Command → Control"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Command → Control"
+          }
+        }
+      }
+    },
+    "settings.keyboard-mapping.description" : {
+      "comment" : "VIMMachineSettings.m: Choose how Command and Control keys are sent to Windows. You can still send the Windows key from Devices → Keyboard. Changes apply immediately.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose how Command and Control keys are sent to Windows. You can still send the Windows key from Devices → Keyboard. Changes apply immediately."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择如何将Command和Control键发送给Windows。你仍可通过“设备”→“键盘”发送Windows键。更改立即生效。"
+          }
+        }
+      }
+    },
+    "settings.keyboard-mapping.label" : {
+      "comment" : "VIMMachineSettings.m: Command / Control Mapping",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Command / Control Mapping"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Command / Control键位映射"
+          }
+        }
+      }
+    },
+    "settings.keyboard-mapping.swap" : {
+      "comment" : "VIMMachineSettings.m: Swap Command ↔ Control",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Swap Command ↔ Control"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "互换Command ↔ Control"
+          }
+        }
+      }
+    },
+    "settings.keyboard-mapping.title" : {
+      "comment" : "VIMMachineSettings.m: Command / Control:",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Command / Control:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Command / Control："
+          }
+        }
+      }
+    },
+    "settings.network.modern-https" : {
+      "comment" : "VIMMachineSettings.m: Enable modern HTTPS (TLS 1.2 & Root CA)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable modern HTTPS (TLS 1.2 & Root CA)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用现代HTTPS（TLS 1.2与根证书）"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https-apply-now" : {
+      "comment" : "VIMMachineSettings.m: Apply Now",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apply Now"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "立即应用"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https-apply-tooltip" : {
+      "comment" : "VIMMachineSettings.m: Apply TLS 1.2 and Root CA configuration to this running Windows virtual machine now.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apply TLS 1.2 and Root CA configuration to this running Windows virtual machine now."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "立即将TLS 1.2与根证书配置应用到当前运行的Windows虚拟机。"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https-description" : {
+      "comment" : "VIMMachineSettings.m: Configures Windows 7 Schannel TLS 1.2 and imports bundled trusted Root CA certificates via Guest Tools. Windows Vista requires KB4019276 for TLS 1.2.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configures Windows 7 Schannel TLS 1.2 and imports bundled trusted Root CA certificates via Guest Tools. Windows Vista requires KB4019276 for TLS 1.2."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通过客户机工具配置Windows 7 Schannel TLS 1.2并导入内置受信任根证书。Windows Vista需先安装KB4019276才能支持TLS 1.2。"
+          }
+        }
+      }
+    },
+    "settings.sharing.network-disconnected" : {
+      "comment" : "VIMMachineSettings.m: This virtual machine’s network is disconnected. Connect Shared Network (10.0.2.2) in Hardware → Network to mount drive Z: and use WebDAV drag-and-drop.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This virtual machine’s network is disconnected. Connect Shared Network (10.0.2.2) in Hardware → Network to mount drive Z: and use WebDAV drag-and-drop."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此虚拟机的网络已断开。请在“硬件”→“网络”中连接共享网络（10.0.2.2）以挂载Z:盘并使用WebDAV拖放传输。"
+          }
+        }
+      }
+    },
+    "settings.sharing.open-network-settings" : {
+      "comment" : "VIMMachineSettings.m: Open Network Settings…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Network Settings…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开网络设置…"
+          }
+        }
+      }
+    },
+    "settings.sharing.requires-shared-network" : {
+      "comment" : "VIMMachineSettings.m: Drive Z: shared folders and WebDAV drag-and-drop require Shared Network (10.0.2.2). Switch to Shared Network in Hardware → Network to use drive Z:; drag-and-drop will fall back to serial transfer.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drive Z: shared folders and WebDAV drag-and-drop require Shared Network (10.0.2.2). Switch to Shared Network in Hardware → Network to use drive Z:; drag-and-drop will fall back to serial transfer."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Z:共享文件夹与WebDAV拖放传输需要“共享网络”（10.0.2.2）。请在“硬件”→“网络”中切换为共享网络以使用Z:盘；拖放传输将回退至串口通道。"
+          }
+        }
+      }
+    },
+    "vimmachine.move-destination-exists" : {
+      "comment" : "VIMMachine.m: An item named “%@” already exists in the destination folder.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An item named “%@” already exists in the destination folder."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目标文件夹中已存在名为“%@”的项目。"
+          }
+        }
+      }
+    },
+    "vimmachine.move-inside-self" : {
+      "comment" : "VIMMachine.m: A virtual machine can’t be moved inside itself.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A virtual machine can’t be moved inside itself."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法将虚拟机移动到其自身目录内。"
+          }
+        }
+      }
+    },
+    "vimmachine.move-insufficient-space" : {
+      "comment" : "VIMMachine.m: The destination drive needs at least %@ of available space to move this virtual machine.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The destination drive needs at least %@ of available space to move this virtual machine."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "目标驱动器至少需要%@可用空间才能移动此虚拟机。"
+          }
+        }
+      }
+    },
+    "vimmachine.move-invalid-destination" : {
+      "comment" : "VIMMachine.m: The selected destination is not a valid folder.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The selected destination is not a valid folder."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所选目标不是有效的文件夹。"
+          }
+        }
+      }
+    },
+    "vimmachine.move-verification-failed" : {
+      "comment" : "VIMMachine.m: The copied virtual machine could not be verified. The original package was left unchanged.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The copied virtual machine could not be verified. The original package was left unchanged."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法校验复制后的虚拟机。原始软件包保持不变。"
+          }
+        }
+      }
+    },
+    "vimmachine.resize-disk-missing" : {
+      "comment" : "VIMMachine.m: This virtual machine’s disk image is missing or not a valid QCOW2 disk.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This virtual machine’s disk image is missing or not a valid QCOW2 disk."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此虚拟机的磁盘映像缺失或不是有效的QCOW2磁盘。"
+          }
+        }
+      }
+    },
+    "vimmachine.resize-failed" : {
+      "comment" : "VIMMachine.m: The virtual disk could not be resized.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The virtual disk could not be resized."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法调整虚拟磁盘大小。"
+          }
+        }
+      }
+    },
+    "vimmachine.resize-has-snapshots" : {
+      "comment" : "VIMMachine.m: Delete all snapshots before resizing this virtual disk.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete all snapshots before resizing this virtual disk."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "调整此虚拟磁盘大小前，请先删除所有快照。"
+          }
+        }
+      }
+    },
+    "vimmachine.resize-invalid-size" : {
+      "comment" : "VIMMachine.m: Choose a disk size up to 2048 GB.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a disk size up to 2048 GB."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请选择不超过2048 GB的磁盘大小。"
+          }
+        }
+      }
+    },
+    "vimmachine.resize-must-be-larger" : {
+      "comment" : "VIMMachine.m: Virtual disks can only be enlarged. Choose a size larger than the current disk capacity.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual disks can only be enlarged. Choose a size larger than the current disk capacity."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟磁盘只能扩容，不能缩小。请选择大于当前磁盘容量的大小。"
+          }
+        }
+      }
+    },
+    "vimmachine.stop-before-moving" : {
+      "comment" : "VIMMachine.m: Shut down this virtual machine before moving it.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down this virtual machine before moving it."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移动此虚拟机前，请先将其关机。"
+          }
+        }
+      }
+    },
+    "vimmachine.stop-before-resizing" : {
+      "comment" : "VIMMachine.m: Shut down this virtual machine before resizing its disk.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down this virtual machine before resizing its disk."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "调整磁盘大小前，请先关闭此虚拟机。"
+          }
+        }
+      }
+    },
+    "winagent.clock-sync-timeout" : {
+      "comment" : "VIMWindowsGuestAgent.m: Guest clock sync timed out",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guest clock sync timed out"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "客户机时钟同步超时"
+          }
+        }
+      }
+    },
+    "winagent.disconnected" : {
+      "comment" : "VIMWindowsGuestAgent.m: Windows Guest Agent disconnected",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Guest Agent disconnected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows客户机代理已断开连接"
+          }
+        }
+      }
+    },
+    "winagent.dpi-invalid" : {
+      "comment" : "VIMWindowsGuestAgent.m: Unsupported DPI value (expected 96, 120, or 144)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsupported DPI value (expected 96, 120, or 144)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不支持的DPI值（需为96、120或144）"
+          }
+        }
+      }
+    },
+    "winagent.dpi-update-timeout" : {
+      "comment" : "VIMWindowsGuestAgent.m: Guest DPI update timed out",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guest DPI update timed out"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "客户机DPI更新超时"
+          }
+        }
+      }
+    },
+    "winagent.drop-cancelled" : {
+      "comment" : "VIMWindowsGuestAgent.m: File transfer cancelled",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File transfer cancelled"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件传输已取消"
+          }
+        }
+      }
+    },
+    "winagent.drop-send-failed" : {
+      "comment" : "VIMWindowsGuestAgent.m: Failed to queue file data for transfer",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to queue file data for transfer"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法将文件数据加入传输队列"
+          }
+        }
+      }
+    },
+    "winagent.drop-timeout" : {
+      "comment" : "VIMWindowsGuestAgent.m: File transfer timed out",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File transfer timed out"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件传输超时"
+          }
+        }
+      }
+    },
+    "winagent.tls-fix-timeout" : {
+      "comment" : "VIMWindowsGuestAgent.m: Modern HTTPS configuration timed out",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modern HTTPS configuration timed out"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "现代HTTPS配置超时"
           }
         }
       }

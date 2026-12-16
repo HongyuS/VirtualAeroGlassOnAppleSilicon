@@ -11,11 +11,30 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy, nullable) NSString *guestHostname;
 @property(nonatomic, readonly, copy, nullable) NSString *agentVersion;
 @property(nonatomic, readonly, copy, nullable) NSString *driverVersion;
+/// Reported Windows DPI (96 = 100%, 120 = 125%, 144 = 150%; 0 if unreported by guest).
+@property(nonatomic, readonly) NSInteger guestDPI;
+/// Whether Schannel TLS 1.2 + WinHTTP DefaultSecureProtocols are enabled in the guest.
+@property(nonatomic, readonly) BOOL guestTLS12Enabled;
+
 @property(nonatomic, copy, nullable) BOOL (^exchangeAllowed)(void);
+/// Optional dedicated gate for receiving guest->host clipboard updates (e.g., 300 ms focus-loss grace window).
+/// When nil, falls back to exchangeAllowed + clipboardReceiveGraceInterval.
+@property(nonatomic, copy, nullable) BOOL (^receiveAllowed)(void);
+/// Automatic grace window (seconds) after focus loss during which arriving guest clipboard updates are still accepted. Default 0.30 s.
+@property(nonatomic, assign) NSTimeInterval clipboardReceiveGraceInterval;
 @property(nonatomic, copy, nullable) void (^statusDidChange)(void);
+/// Called on the main thread as the guest reports byte progress for an active WebDAV or inline file drop.
+@property(nonatomic, copy, nullable) void (^onDropProgress)(NSString *dropID, uint64_t bytesTransferred, uint64_t totalBytes, NSString *_Nullable currentName);
+/// Called on the main thread when the guest finishes a sync-clock request.
+@property(nonatomic, copy, nullable) void (^onClockSynced)(BOOL ok, int64_t driftMs, NSString *_Nullable errorMessage);
+/// Called on the main thread when the guest updates LogPixels DPI.
+@property(nonatomic, copy, nullable) void (^onDPIUpdated)(NSInteger dpi, BOOL signOutRequired);
 
 - (BOOL)startWithSocketPath:(NSString *)path error:(NSError **)error;
 - (void)stop;
+
+/// Records focus loss so the built-in clipboard receive grace window starts from the exact resign-key/resign-active timestamp.
+- (void)noteFocusLost;
 
 - (void)requestShutdownWithCompletion:(void (^)(NSError *_Nullable error))completion;
 - (void)syncSharedFoldersURL:(nullable NSString *)url enabled:(BOOL)enabled completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable errorMessage))completion;
@@ -27,6 +46,22 @@ NS_ASSUME_NONNULL_BEGIN
                  relativePath:(NSString *)relativePath
                        dropID:(NSString *)dropID
                    completion:(void (^)(BOOL ok, NSArray<NSString *> *_Nullable saved, NSString *_Nullable errorMessage))completion;
+/// Requests cancellation and rollback of an active WebDAV or inline drop on the guest.
+- (BOOL)sendCancelDropWithID:(NSString *)dropID;
+
+/// Sends a UTC timestamp to the guest agent so Windows can resynchronize its clock if drift exceeds 2 s.
+- (BOOL)sendSyncClockWithUnixSeconds:(double)unixSeconds;
+- (void)syncClockWithUnixSeconds:(double)unixSeconds
+                      completion:(void (^_Nullable)(BOOL ok, int64_t driftMs, NSString *_Nullable errorMessage))completion;
+
+/// Writes Windows HKCU\Control Panel\Desktop\LogPixels (96, 120, or 144). Sign-out is required for Windows 7 to apply.
+- (BOOL)sendSetDPI:(NSInteger)dpi;
+- (void)setGuestDPI:(NSInteger)dpi
+         completion:(void (^_Nullable)(BOOL ok, NSInteger appliedDPI, BOOL signOutRequired, NSString *_Nullable errorMessage))completion;
+
+/// Applies Schannel TLS 1.1/1.2 + WinHTTP DefaultSecureProtocols + bundled Root CAs in the guest.
+- (BOOL)sendApplyTLSFix;
+- (void)applyTLSFixWithCompletion:(void (^_Nullable)(BOOL ok, BOOL tls12Enabled, BOOL rebootRequired, NSString *_Nullable errorMessage))completion;
 
 /// Diagnostic/testing helper: pushes explicit text or PNG to guest clipboard.
 - (BOOL)sendClipboardText:(nullable NSString *)text orPNGData:(nullable NSData *)pngData;

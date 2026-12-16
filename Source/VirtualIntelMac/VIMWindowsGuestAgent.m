@@ -6,8 +6,31 @@
 #include <unistd.h>
 
 static const NSUInteger VAGMaxWireBytes = 12 * 1024 * 1024;
+static const NSUInteger VAGInlineChunkBytes = 32 * 1024;
+static const NSUInteger VAGInlineLowWatermark = 512 * 1024;
+static const NSUInteger VAGInlineHighWatermark = 2 * 1024 * 1024;
+static const NSTimeInterval VAGDropInactivityTimeout = 60.0;
+static const NSTimeInterval VAGDropCancelTimeout = 4.0;
 static const NSUInteger VAGMaxClipTextBytes = 1024 * 1024;
 static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
+
+@interface VIMPendingDrop : NSObject
+@property(nonatomic, copy) NSString *dropID;
+@property(nonatomic, assign) BOOL isInline;
+@property(nonatomic, strong, nullable) NSData *inlineData;
+@property(nonatomic, copy, nullable) NSString *relativePath;
+@property(nonatomic, assign) NSUInteger inlineOffset;
+@property(nonatomic, assign) BOOL beginSent;
+@property(nonatomic, assign) BOOL endSent;
+@property(nonatomic, assign) uint64_t totalBytes;
+@property(nonatomic, assign) NSTimeInterval lastActivityUptime;
+@property(nonatomic, assign) BOOL cancelled;
+@property(nonatomic, assign) NSTimeInterval cancelledUptime;
+@property(nonatomic, copy, nullable) void (^completion)(BOOL ok, NSArray<NSString *> *_Nullable saved, NSString *_Nullable errorMessage);
+@end
+
+@implementation VIMPendingDrop
+@end
 
 @interface VIMWindowsGuestAgent () <NSStreamDelegate>
 @property(nonatomic, readwrite, getter=isConnected) BOOL connected;
@@ -18,24 +41,40 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 @property(nonatomic, readwrite, copy, nullable) NSString *guestHostname;
 @property(nonatomic, readwrite, copy, nullable) NSString *agentVersion;
 @property(nonatomic, readwrite, copy, nullable) NSString *driverVersion;
+@property(nonatomic, readwrite) NSInteger guestDPI;
+@property(nonatomic, readwrite) BOOL guestTLS12Enabled;
 
 @property(copy) NSString *socketPath;
 @property NSInputStream *input;
 @property NSOutputStream *output;
 @property NSMutableData *incoming;
 @property NSMutableData *outgoing;
+@property BOOL flushing;
+@property BOOL pumpingInlineDrops;
 @property NSTimer *timer;
 @property NSInteger pasteboardChangeCount;
+@property NSTimeInterval lastExchangeAllowedUptime;
+@property NSTimeInterval lastFocusLostUptime;
+@property BOOL lastExchangeAllowedState;
 @property NSTimeInterval lastPingSent;
 @property NSTimeInterval lastPongReceived;
 @property int64_t pingSeq;
 @property BOOL awaitingPong;
 @property NSUInteger clipSentCount;
 @property NSUInteger clipRecvCount;
+@property BOOL lastClockSyncOK;
+@property int64_t lastClockDriftMs;
 
 @property(copy, nullable) void (^pendingShutdownCompletion)(NSError *_Nullable);
 @property(copy, nullable) void (^pendingMountCompletion)(BOOL, NSString *_Nullable);
-@property NSMutableDictionary<NSString *, void (^)(BOOL, NSArray<NSString *> *_Nullable, NSString *_Nullable)> *pendingDrops;
+@property(copy, nullable) void (^pendingClockSyncCompletion)(BOOL, int64_t, NSString *_Nullable);
+@property uint64_t clockSyncSeq;
+@property(copy, nullable) void (^pendingDPICompletion)(BOOL, NSInteger, BOOL, NSString *_Nullable);
+@property uint64_t dpiSeq;
+@property(copy, nullable) void (^pendingTLSFixCompletion)(BOOL, BOOL, BOOL, NSString *_Nullable);
+@property uint64_t tlsFixSeq;
+@property NSMutableDictionary<NSString *, VIMPendingDrop *> *pendingDrops;
+@property NSMutableArray<VIMPendingDrop *> *inlineDropQueue;
 @end
 
 @implementation VIMWindowsGuestAgent
@@ -43,7 +82,9 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 - (instancetype)init {
     if ((self = [super init])) {
         _guestIPAddresses = @[];
+        _clipboardReceiveGraceInterval = 0.30;
         _pendingDrops = [NSMutableDictionary new];
+        _inlineDropQueue = [NSMutableArray new];
     }
     return self;
 }
@@ -58,9 +99,23 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         @"GuestHostname": self.guestHostname ?: @"",
         @"AgentVersion": self.agentVersion ?: @"",
         @"DriverVersion": self.driverVersion ?: @"",
+        @"GuestDPI": @(self.guestDPI),
+        @"GuestTLS12Enabled": @(self.guestTLS12Enabled),
         @"ClipboardSent": @(self.clipSentCount),
         @"ClipboardReceived": @(self.clipRecvCount),
+        @"ActiveDrops": @(self.pendingDrops.count),
+        @"QueuedInlineDrops": @(self.inlineDropQueue.count),
+        @"OutgoingBytes": @(self.outgoing.length),
+        @"LastClockSyncOK": @(self.lastClockSyncOK),
+        @"LastClockDriftMs": @(self.lastClockDriftMs),
     };
+}
+
+- (void)noteFocusLost {
+    if (self.lastExchangeAllowedState || [self allowed]) {
+        self.lastFocusLostUptime = NSProcessInfo.processInfo.systemUptime;
+        self.lastExchangeAllowedUptime = self.lastFocusLostUptime;
+    }
 }
 
 - (BOOL)startWithSocketPath:(NSString *)path error:(NSError **)error {
@@ -126,29 +181,53 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     self.output = nil;
     self.incoming = nil;
     self.outgoing = nil;
+    self.flushing = NO;
+    self.pumpingInlineDrops = NO;
     self.connected = NO;
     self.awaitingPong = NO;
+}
+
+- (void)failAllPendingOperationsWithReason:(NSString *)reason {
+    if (self.pendingShutdownCompletion) {
+        void (^cb)(NSError *) = self.pendingShutdownCompletion;
+        self.pendingShutdownCompletion = nil;
+        cb([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:1 userInfo:@{NSLocalizedDescriptionKey: reason}]);
+    }
+    if (self.pendingMountCompletion) {
+        void (^cb)(BOOL, NSString *) = self.pendingMountCompletion;
+        self.pendingMountCompletion = nil;
+        cb(NO, reason);
+    }
+    if (self.pendingClockSyncCompletion) {
+        void (^cb)(BOOL, int64_t, NSString *) = self.pendingClockSyncCompletion;
+        self.pendingClockSyncCompletion = nil;
+        cb(NO, 0, reason);
+    }
+    if (self.pendingDPICompletion) {
+        void (^cb)(BOOL, NSInteger, BOOL, NSString *) = self.pendingDPICompletion;
+        self.pendingDPICompletion = nil;
+        cb(NO, self.guestDPI, NO, reason);
+    }
+    if (self.pendingTLSFixCompletion) {
+        void (^cb)(BOOL, BOOL, BOOL, NSString *) = self.pendingTLSFixCompletion;
+        self.pendingTLSFixCompletion = nil;
+        cb(NO, self.guestTLS12Enabled, NO, reason);
+    }
+    NSArray<VIMPendingDrop *> *drops = self.pendingDrops.allValues;
+    [self.pendingDrops removeAllObjects];
+    [self.inlineDropQueue removeAllObjects];
+    for (VIMPendingDrop *drop in drops) {
+        if (drop.completion) {
+            drop.completion(NO, nil, reason);
+        }
+    }
 }
 
 - (void)stop {
     [self.timer invalidate];
     self.timer = nil;
     [self closeStreams];
-    if (self.pendingShutdownCompletion) {
-        void (^cb)(NSError *) = self.pendingShutdownCompletion;
-        self.pendingShutdownCompletion = nil;
-        cb([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:1 userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"winagent.stopped", @"Agent stopped")}]);
-    }
-    if (self.pendingMountCompletion) {
-        void (^cb)(BOOL, NSString *) = self.pendingMountCompletion;
-        self.pendingMountCompletion = nil;
-        cb(NO, VIMLocalized(@"winagent.stopped", @"Agent stopped"));
-    }
-    NSArray *drops = self.pendingDrops.allValues;
-    [self.pendingDrops removeAllObjects];
-    for (void (^cb)(BOOL, NSArray<NSString *> *, NSString *) in drops) {
-        cb(NO, nil, VIMLocalized(@"winagent.stopped", @"Agent stopped"));
-    }
+    [self failAllPendingOperationsWithReason:VIMLocalized(@"winagent.stopped", @"Agent stopped")];
 }
 
 - (void)dealloc {
@@ -157,35 +236,135 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     [self.output close];
 }
 
-- (void)flush {
-    while (self.output.hasSpaceAvailable && self.outgoing.length) {
-        NSInteger n = [self.output write:self.outgoing.bytes maxLength:self.outgoing.length];
-        if (n < 0) {
-            [self handleTransportError];
-            return;
-        }
-        if (n == 0) return;
-        [self.outgoing replaceBytesInRange:NSMakeRange(0, (NSUInteger)n) withBytes:NULL length:0];
-    }
-}
-
-- (void)handleTransportError {
-    [self closeStreams];
-    if (self.statusDidChange) self.statusDidChange();
-}
-
-- (BOOL)sendMessage:(NSDictionary *)message {
+- (BOOL)enqueueMessage:(NSDictionary *)message {
     if (!self.output) return NO;
     NSData *json = [NSJSONSerialization dataWithJSONObject:message options:0 error:NULL];
     if (!json || json.length + self.outgoing.length + 1 > VAGMaxWireBytes) return NO;
     [self.outgoing appendData:json];
     [self.outgoing appendBytes:"\n" length:1];
+    return YES;
+}
+
+- (void)abortInlineDrop:(VIMPendingDrop *)drop errorMessage:(NSString *)errMsg {
+    [self.inlineDropQueue removeObject:drop];
+    if (drop.dropID.length) {
+        [self.pendingDrops removeObjectForKey:drop.dropID];
+    }
+    void (^cb)(BOOL, NSArray<NSString *> *, NSString *) = drop.completion;
+    drop.completion = nil;
+    if (cb) cb(NO, nil, errMsg);
+}
+
+- (void)pumpInlineDrops {
+    if (self.pumpingInlineDrops || !self.output || !self.connected) return;
+    self.pumpingInlineDrops = YES;
+    while (self.inlineDropQueue.count && self.outgoing.length < VAGInlineHighWatermark) {
+        VIMPendingDrop *drop = self.inlineDropQueue.firstObject;
+        if (drop.cancelled) {
+            [self.inlineDropQueue removeObjectAtIndex:0];
+            continue;
+        }
+        if (!drop.beginSent) {
+            NSDictionary *beginMsg = @{
+                @"type": @"drop-inline-begin",
+                @"id": drop.dropID ?: @"",
+                @"rel": drop.relativePath ?: @"",
+                @"size": @(drop.inlineData.length),
+            };
+            if (![self enqueueMessage:beginMsg]) {
+                self.pumpingInlineDrops = NO;
+                [self abortInlineDrop:drop errorMessage:VIMLocalized(@"winagent.drop-send-failed", @"Failed to queue file data for transfer")];
+                return;
+            }
+            drop.beginSent = YES;
+            drop.lastActivityUptime = NSProcessInfo.processInfo.systemUptime;
+        }
+        while (drop.inlineOffset < drop.inlineData.length && self.outgoing.length < VAGInlineHighWatermark) {
+            NSUInteger len = MIN(VAGInlineChunkBytes, drop.inlineData.length - drop.inlineOffset);
+            @autoreleasepool {
+                NSData *slice = [drop.inlineData subdataWithRange:NSMakeRange(drop.inlineOffset, len)];
+                NSString *b64 = [slice base64EncodedStringWithOptions:0];
+                if (![self enqueueMessage:@{@"type": @"drop-inline-chunk", @"id": drop.dropID ?: @"", @"data": b64 ?: @""}]) {
+                    self.pumpingInlineDrops = NO;
+                    [self abortInlineDrop:drop errorMessage:VIMLocalized(@"winagent.drop-send-failed", @"Failed to queue file data for transfer")];
+                    return;
+                }
+            }
+            drop.inlineOffset += len;
+            drop.lastActivityUptime = NSProcessInfo.processInfo.systemUptime;
+        }
+        if (drop.inlineOffset >= drop.inlineData.length && !drop.endSent) {
+            if (self.outgoing.length >= VAGInlineHighWatermark) break;
+            if (![self enqueueMessage:@{@"type": @"drop-inline-end", @"id": drop.dropID ?: @""}]) {
+                self.pumpingInlineDrops = NO;
+                [self abortInlineDrop:drop errorMessage:VIMLocalized(@"winagent.drop-send-failed", @"Failed to queue file data for transfer")];
+                return;
+            }
+            drop.endSent = YES;
+            drop.inlineData = nil;
+            drop.lastActivityUptime = NSProcessInfo.processInfo.systemUptime;
+            [self.inlineDropQueue removeObjectAtIndex:0];
+        } else {
+            break;
+        }
+    }
+    self.pumpingInlineDrops = NO;
+}
+
+- (void)flush {
+    if (self.flushing) return;
+    self.flushing = YES;
+    while (self.output) {
+        if (self.inlineDropQueue.count && self.outgoing.length < VAGInlineLowWatermark) {
+            [self pumpInlineDrops];
+        }
+        if (!self.output || !self.output.hasSpaceAvailable || !self.outgoing.length) break;
+        NSInteger n = [self.output write:self.outgoing.bytes maxLength:self.outgoing.length];
+        if (n < 0) {
+            self.flushing = NO;
+            [self handleTransportError];
+            return;
+        }
+        if (n == 0) break;
+        [self.outgoing replaceBytesInRange:NSMakeRange(0, (NSUInteger)n) withBytes:NULL length:0];
+        if (self.inlineDropQueue.count) {
+            self.inlineDropQueue.firstObject.lastActivityUptime = NSProcessInfo.processInfo.systemUptime;
+        }
+    }
+    self.flushing = NO;
+}
+
+- (void)handleTransportError {
+    [self closeStreams];
+    [self failAllPendingOperationsWithReason:VIMLocalized(@"winagent.disconnected", @"Windows Guest Agent disconnected")];
+    if (self.statusDidChange) self.statusDidChange();
+}
+
+- (BOOL)sendMessage:(NSDictionary *)message {
+    if (![self enqueueMessage:message]) return NO;
     [self flush];
     return YES;
 }
 
 - (BOOL)allowed {
-    return self.exchangeAllowed && self.exchangeAllowed();
+    BOOL ok = self.exchangeAllowed && self.exchangeAllowed();
+    if (ok) {
+        self.lastExchangeAllowedUptime = NSProcessInfo.processInfo.systemUptime;
+    } else if (self.lastExchangeAllowedState) {
+        self.lastFocusLostUptime = NSProcessInfo.processInfo.systemUptime;
+    }
+    self.lastExchangeAllowedState = ok;
+    return ok;
+}
+
+- (BOOL)canReceiveClipboard {
+    if (self.receiveAllowed) return self.receiveAllowed();
+    if ([self allowed]) return YES;
+    NSTimeInterval grace = self.clipboardReceiveGraceInterval;
+    if (grace <= 0.0) return NO;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval ref = MAX(self.lastFocusLostUptime, self.lastExchangeAllowedUptime);
+    return ref > 0.0 && (now - ref) <= grace;
 }
 
 - (void)requestShutdownWithCompletion:(void (^)(NSError *_Nullable))completion {
@@ -223,8 +402,23 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         if (completion) completion(NO, nil, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
         return;
     }
-    if (completion) self.pendingDrops[dropID] = [completion copy];
-    [self sendMessage:@{@"type": @"drop-files", @"id": dropID, @"baseUrl": baseURL, @"files": files}];
+    uint64_t totalBytes = 0;
+    for (NSDictionary *entry in files) {
+        if ([entry[@"size"] isKindOfClass:NSNumber.class]) {
+            totalBytes += [entry[@"size"] unsignedLongLongValue];
+        }
+    }
+    VIMPendingDrop *drop = [VIMPendingDrop new];
+    drop.dropID = dropID;
+    drop.isInline = NO;
+    drop.totalBytes = totalBytes;
+    drop.lastActivityUptime = NSProcessInfo.processInfo.systemUptime;
+    drop.completion = completion;
+    self.pendingDrops[dropID] = drop;
+    if (![self sendMessage:@{@"type": @"drop-files", @"id": dropID, @"baseUrl": baseURL, @"files": files}]) {
+        [self.pendingDrops removeObjectForKey:dropID];
+        if (completion) completion(NO, nil, VIMLocalized(@"winagent.drop-send-failed", @"Failed to queue file data for transfer"));
+    }
 }
 
 - (void)sendDroppedFileInline:(NSData *)data
@@ -235,16 +429,134 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         if (completion) completion(NO, nil, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
         return;
     }
-    if (completion) self.pendingDrops[dropID] = [completion copy];
-    [self sendMessage:@{@"type": @"drop-inline-begin", @"id": dropID, @"rel": relativePath, @"size": @(data.length)}];
-    static const NSUInteger kChunk = 32768;
-    for (NSUInteger offset = 0; offset < data.length; offset += kChunk) {
-        NSUInteger len = MIN(kChunk, data.length - offset);
-        NSData *slice = [data subdataWithRange:NSMakeRange(offset, len)];
-        NSString *b64 = [slice base64EncodedStringWithOptions:0];
-        [self sendMessage:@{@"type": @"drop-inline-chunk", @"id": dropID, @"data": b64 ?: @""}];
+    VIMPendingDrop *drop = [VIMPendingDrop new];
+    drop.dropID = dropID;
+    drop.isInline = YES;
+    drop.inlineData = data ?: NSData.data;
+    drop.relativePath = relativePath ?: @"";
+    drop.totalBytes = (uint64_t)drop.inlineData.length;
+    drop.lastActivityUptime = NSProcessInfo.processInfo.systemUptime;
+    drop.completion = completion;
+    self.pendingDrops[dropID] = drop;
+    [self.inlineDropQueue addObject:drop];
+    [self flush];
+}
+
+- (BOOL)sendCancelDropWithID:(NSString *)dropID {
+    if (!dropID.length) return NO;
+    VIMPendingDrop *drop = self.pendingDrops[dropID];
+    if (drop) {
+        drop.cancelled = YES;
+        drop.cancelledUptime = NSProcessInfo.processInfo.systemUptime;
+        drop.inlineData = nil;
+        [self.inlineDropQueue removeObject:drop];
     }
-    [self sendMessage:@{@"type": @"drop-inline-end", @"id": dropID}];
+    if (!self.connected) {
+        if (drop) {
+            [self.pendingDrops removeObjectForKey:dropID];
+            if (drop.completion) drop.completion(NO, nil, VIMLocalized(@"winagent.drop-cancelled", @"File transfer cancelled"));
+        }
+        return NO;
+    }
+    return [self sendMessage:@{@"type": @"drop-cancel", @"id": dropID}];
+}
+
+- (BOOL)sendSyncClockWithUnixSeconds:(double)unixSeconds {
+    if (!self.connected || !isfinite(unixSeconds) || unixSeconds <= 0.0) return NO;
+    int64_t utcMs = (int64_t)llround(unixSeconds * 1000.0);
+    return [self sendMessage:@{@"type": @"sync-clock", @"utcMs": @(utcMs)}];
+}
+
+- (void)syncClockWithUnixSeconds:(double)unixSeconds
+                      completion:(void (^_Nullable)(BOOL, int64_t, NSString *_Nullable))completion {
+    if (!self.connected) {
+        if (completion) completion(NO, 0, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    uint64_t seq = ++self.clockSyncSeq;
+    self.pendingClockSyncCompletion = completion;
+    if (![self sendSyncClockWithUnixSeconds:unixSeconds]) {
+        self.pendingClockSyncCompletion = nil;
+        if (completion) completion(NO, 0, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (completion) {
+        __weak VIMWindowsGuestAgent *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            VIMWindowsGuestAgent *s = weakSelf;
+            if (s && s.clockSyncSeq == seq && s.pendingClockSyncCompletion) {
+                void (^cb)(BOOL, int64_t, NSString *) = s.pendingClockSyncCompletion;
+                s.pendingClockSyncCompletion = nil;
+                cb(NO, 0, VIMLocalized(@"winagent.clock-sync-timeout", @"Guest clock sync timed out"));
+            }
+        });
+    }
+}
+
+- (BOOL)sendSetDPI:(NSInteger)dpi {
+    if (!self.connected) return NO;
+    if (dpi != 96 && dpi != 120 && dpi != 144) return NO;
+    return [self sendMessage:@{@"type": @"set-dpi", @"dpi": @(dpi)}];
+}
+
+- (void)setGuestDPI:(NSInteger)dpi
+         completion:(void (^_Nullable)(BOOL, NSInteger, BOOL, NSString *_Nullable))completion {
+    if (!self.connected) {
+        if (completion) completion(NO, self.guestDPI, NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (dpi != 96 && dpi != 120 && dpi != 144) {
+        if (completion) completion(NO, self.guestDPI, NO, VIMLocalized(@"winagent.dpi-invalid", @"Unsupported DPI value (expected 96, 120, or 144)"));
+        return;
+    }
+    uint64_t seq = ++self.dpiSeq;
+    self.pendingDPICompletion = completion;
+    if (![self sendSetDPI:dpi]) {
+        self.pendingDPICompletion = nil;
+        if (completion) completion(NO, self.guestDPI, NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (completion) {
+        __weak VIMWindowsGuestAgent *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            VIMWindowsGuestAgent *s = weakSelf;
+            if (s && s.dpiSeq == seq && s.pendingDPICompletion) {
+                void (^cb)(BOOL, NSInteger, BOOL, NSString *) = s.pendingDPICompletion;
+                s.pendingDPICompletion = nil;
+                cb(NO, s.guestDPI, NO, VIMLocalized(@"winagent.dpi-update-timeout", @"Guest DPI update timed out"));
+            }
+        });
+    }
+}
+
+- (BOOL)sendApplyTLSFix {
+    if (!self.connected) return NO;
+    return [self sendMessage:@{@"type": @"apply-tls-fix"}];
+}
+
+- (void)applyTLSFixWithCompletion:(void (^_Nullable)(BOOL, BOOL, BOOL, NSString *_Nullable))completion {
+    if (!self.connected) {
+        if (completion) completion(NO, self.guestTLS12Enabled, NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    uint64_t seq = ++self.tlsFixSeq;
+    self.pendingTLSFixCompletion = completion;
+    if (![self sendApplyTLSFix]) {
+        self.pendingTLSFixCompletion = nil;
+        if (completion) completion(NO, self.guestTLS12Enabled, NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (completion) {
+        __weak VIMWindowsGuestAgent *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            VIMWindowsGuestAgent *s = weakSelf;
+            if (s && s.tlsFixSeq == seq && s.pendingTLSFixCompletion) {
+                void (^cb)(BOOL, BOOL, BOOL, NSString *) = s.pendingTLSFixCompletion;
+                s.pendingTLSFixCompletion = nil;
+                cb(NO, s.guestTLS12Enabled, NO, VIMLocalized(@"winagent.tls-fix-timeout", @"Modern HTTPS configuration timed out"));
+            }
+        });
+    }
 }
 
 - (BOOL)sendClipboardText:(nullable NSString *)text orPNGData:(nullable NSData *)pngData {
@@ -261,6 +573,76 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     return NO;
 }
 
+- (nullable NSData *)pngDataFromPasteboard:(NSPasteboard *)pasteboard {
+    NSData *png = [pasteboard dataForType:NSPasteboardTypePNG];
+    if (png.length > 8) return png;
+    NSData *tiff = [pasteboard dataForType:NSPasteboardTypeTIFF];
+    if (tiff.length) {
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+        png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (png.length > 8) return png;
+    }
+    return nil;
+}
+
+- (BOOL)shouldPreferImageOnPasteboard:(NSPasteboard *)pasteboard withText:(nullable NSString *)text {
+    NSArray<NSPasteboardType> *types = pasteboard.types ?: @[];
+    BOOL hasImage = [types containsObject:NSPasteboardTypePNG] || [types containsObject:NSPasteboardTypeTIFF];
+    if (!hasImage) return NO;
+    if (!text.length) return YES;
+
+    BOOL hasFileURL = [types containsObject:NSPasteboardTypeFileURL];
+    BOOL hasURL = [types containsObject:NSPasteboardTypeURL];
+    BOOL hasRichText = [types containsObject:NSPasteboardTypeRTF] || [types containsObject:NSPasteboardTypeRTFD];
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    BOOL isSingleLine = ([trimmed rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound);
+    BOOL looksLikeURL = ([trimmed hasPrefix:@"http://"] || [trimmed hasPrefix:@"https://"] || [trimmed hasPrefix:@"file://"]);
+    BOOL looksLikeImageFilename = NO;
+    if (isSingleLine && trimmed.length > 0 && trimmed.length <= 260) {
+        NSString *ext = trimmed.pathExtension.lowercaseString;
+        if (ext.length >= 2 && ext.length <= 5) {
+            static NSSet<NSString *> *imageExts;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                imageExts = [NSSet setWithArray:@[@"png", @"jpg", @"jpeg", @"gif", @"bmp", @"tif", @"tiff", @"webp", @"heic", @"heif", @"svg", @"ico", @"icns"]];
+            });
+            looksLikeImageFilename = [imageExts containsObject:ext];
+        }
+    }
+    return hasFileURL || hasURL || looksLikeURL || looksLikeImageFilename || (!hasRichText && isSingleLine);
+}
+
+- (void)checkPendingDropTimeoutsAtUptime:(NSTimeInterval)now {
+    if (!self.pendingDrops.count) return;
+    NSMutableArray<VIMPendingDrop *> *expired = nil;
+    for (VIMPendingDrop *drop in self.pendingDrops.allValues) {
+        BOOL timedOut = NO;
+        if (drop.cancelled) {
+            timedOut = (now - drop.cancelledUptime) >= VAGDropCancelTimeout;
+        } else {
+            timedOut = (now - drop.lastActivityUptime) >= VAGDropInactivityTimeout;
+        }
+        if (timedOut) {
+            if (!expired) expired = [NSMutableArray new];
+            [expired addObject:drop];
+        }
+    }
+    for (VIMPendingDrop *drop in expired) {
+        BOOL wasCancelled = drop.cancelled;
+        [self.inlineDropQueue removeObject:drop];
+        [self.pendingDrops removeObjectForKey:drop.dropID];
+        if (!wasCancelled && self.connected) {
+            [self sendMessage:@{@"type": @"drop-cancel", @"id": drop.dropID ?: @""}];
+        }
+        if (drop.completion) {
+            NSString *msg = wasCancelled
+                ? VIMLocalized(@"winagent.drop-cancelled", @"File transfer cancelled")
+                : VIMLocalized(@"winagent.drop-timeout", @"File transfer timed out");
+            drop.completion(NO, nil, msg);
+        }
+    }
+}
+
 - (void)tick {
     if (!self.input) {
         if (self.socketPath.length) {
@@ -270,9 +652,14 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     }
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (self.connected) {
+        if (self.outgoing.length || self.inlineDropQueue.count) {
+            [self flush];
+        }
+        [self checkPendingDropTimeoutsAtUptime:now];
         if (self.awaitingPong && (now - self.lastPingSent) >= 15.0) {
             self.connected = NO;
             self.awaitingPong = NO;
+            [self failAllPendingOperationsWithReason:VIMLocalized(@"winagent.disconnected", @"Windows Guest Agent disconnected")];
             if (self.statusDidChange) self.statusDidChange();
         } else if (!self.awaitingPong && (now - self.lastPongReceived) >= 10.0) {
             self.awaitingPong = YES;
@@ -288,18 +675,18 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     self.pasteboardChangeCount = change;
 
     NSString *text = [pasteboard stringForType:NSPasteboardTypeString];
+    if ([self shouldPreferImageOnPasteboard:pasteboard withText:text]) {
+        NSData *png = [self pngDataFromPasteboard:pasteboard];
+        if (png.length > 8 && png.length <= VAGMaxClipImageBytes) {
+            [self sendClipboardText:nil orPNGData:png];
+            return;
+        }
+    }
     if (text.length) {
         [self sendClipboardText:text orPNGData:nil];
         return;
     }
-    NSData *png = [pasteboard dataForType:NSPasteboardTypePNG];
-    if (!png.length) {
-        NSData *tiff = [pasteboard dataForType:NSPasteboardTypeTIFF];
-        if (tiff.length) {
-            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
-            png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        }
-    }
+    NSData *png = [self pngDataFromPasteboard:pasteboard];
     if (png.length) {
         [self sendClipboardText:nil orPNGData:png];
     }
@@ -322,6 +709,13 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         self.agentVersion = agentVer.length ? agentVer : nil;
         NSString *drvVer = [msg[@"driverVersion"] isKindOfClass:NSString.class] ? msg[@"driverVersion"] : nil;
         self.driverVersion = drvVer.length ? drvVer : nil;
+        if ([msg[@"dpi"] isKindOfClass:NSNumber.class]) {
+            NSInteger dpi = [msg[@"dpi"] integerValue];
+            if (dpi > 0) self.guestDPI = dpi;
+        }
+        if ([msg[@"tls12Enabled"] isKindOfClass:NSNumber.class]) {
+            self.guestTLS12Enabled = [msg[@"tls12Enabled"] boolValue];
+        }
         if (self.statusDidChange) self.statusDidChange();
         return;
     }
@@ -345,6 +739,13 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         }
         self.guestIPAddresses = ips;
         self.mountedDrive = [msg[@"mountedDrive"] isKindOfClass:NSString.class] && [msg[@"mountedDrive"] length] ? msg[@"mountedDrive"] : nil;
+        if ([msg[@"dpi"] isKindOfClass:NSNumber.class]) {
+            NSInteger dpi = [msg[@"dpi"] integerValue];
+            if (dpi > 0) self.guestDPI = dpi;
+        }
+        if ([msg[@"tls12Enabled"] isKindOfClass:NSNumber.class]) {
+            self.guestTLS12Enabled = [msg[@"tls12Enabled"] boolValue];
+        }
         if (self.statusDidChange) self.statusDidChange();
         return;
     }
@@ -372,15 +773,86 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         return;
     }
 
+    if ([type isEqualToString:@"clock-synced"]) {
+        BOOL ok = [msg[@"ok"] boolValue];
+        int64_t driftMs = [msg[@"driftMs"] isKindOfClass:NSNumber.class] ? [msg[@"driftMs"] longLongValue] : 0;
+        NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
+        self.lastClockSyncOK = ok;
+        self.lastClockDriftMs = driftMs;
+        if (self.pendingClockSyncCompletion) {
+            void (^cb)(BOOL, int64_t, NSString *) = self.pendingClockSyncCompletion;
+            self.pendingClockSyncCompletion = nil;
+            cb(ok, driftMs, err);
+        }
+        if (self.onClockSynced) {
+            self.onClockSynced(ok, driftMs, err);
+        }
+        return;
+    }
+
+    if ([type isEqualToString:@"dpi-updated"]) {
+        BOOL ok = [msg[@"ok"] isKindOfClass:NSNumber.class] ? [msg[@"ok"] boolValue] : YES;
+        NSInteger dpi = [msg[@"dpi"] isKindOfClass:NSNumber.class] ? [msg[@"dpi"] integerValue] : self.guestDPI;
+        BOOL signOutRequired = [msg[@"signOutRequired"] isKindOfClass:NSNumber.class] ? [msg[@"signOutRequired"] boolValue] : ok;
+        NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
+        if (ok && dpi > 0) {
+            self.guestDPI = dpi;
+        }
+        if (self.pendingDPICompletion) {
+            void (^cb)(BOOL, NSInteger, BOOL, NSString *) = self.pendingDPICompletion;
+            self.pendingDPICompletion = nil;
+            cb(ok, dpi, signOutRequired, err);
+        }
+        if (ok && self.onDPIUpdated) {
+            self.onDPIUpdated(dpi, signOutRequired);
+        }
+        if (self.statusDidChange) self.statusDidChange();
+        return;
+    }
+
+    if ([type isEqualToString:@"tls-fix-result"]) {
+        BOOL ok = [msg[@"ok"] boolValue];
+        BOOL enabled = [msg[@"tls12Enabled"] isKindOfClass:NSNumber.class] ? [msg[@"tls12Enabled"] boolValue] : ok;
+        BOOL rebootRequired = [msg[@"rebootRequired"] isKindOfClass:NSNumber.class] ? [msg[@"rebootRequired"] boolValue] : ok;
+        NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
+        self.guestTLS12Enabled = enabled;
+        if (self.pendingTLSFixCompletion) {
+            void (^cb)(BOOL, BOOL, BOOL, NSString *) = self.pendingTLSFixCompletion;
+            self.pendingTLSFixCompletion = nil;
+            cb(ok, enabled, rebootRequired, err);
+        }
+        if (self.statusDidChange) self.statusDidChange();
+        return;
+    }
+
+    if ([type isEqualToString:@"drop-progress"]) {
+        NSString *dropID = [msg[@"id"] isKindOfClass:NSString.class] ? msg[@"id"] : @"";
+        uint64_t bytes = [msg[@"bytes"] isKindOfClass:NSNumber.class] ? [msg[@"bytes"] unsignedLongLongValue] : 0;
+        uint64_t total = [msg[@"total"] isKindOfClass:NSNumber.class] ? [msg[@"total"] unsignedLongLongValue] : 0;
+        NSString *name = [msg[@"name"] isKindOfClass:NSString.class] && [msg[@"name"] length] ? msg[@"name"] : nil;
+        VIMPendingDrop *drop = self.pendingDrops[dropID];
+        if (drop) {
+            drop.lastActivityUptime = NSProcessInfo.processInfo.systemUptime;
+            if (total == 0) total = drop.totalBytes;
+        }
+        if (self.onDropProgress && dropID.length) {
+            self.onDropProgress(dropID, bytes, total, name);
+        }
+        return;
+    }
+
     if ([type isEqualToString:@"drop-result"]) {
         NSString *dropID = [msg[@"id"] isKindOfClass:NSString.class] ? msg[@"id"] : @"";
-        void (^cb)(BOOL, NSArray<NSString *> *, NSString *) = self.pendingDrops[dropID];
-        [self.pendingDrops removeObjectForKey:dropID];
-        if (cb) {
-            BOOL ok = [msg[@"ok"] boolValue];
-            NSArray *saved = [msg[@"saved"] isKindOfClass:NSArray.class] ? msg[@"saved"] : @[];
-            NSString *err = [msg[@"error"] isKindOfClass:NSString.class] ? msg[@"error"] : nil;
-            cb(ok, saved, err);
+        VIMPendingDrop *drop = self.pendingDrops[dropID];
+        if (drop) {
+            [self.inlineDropQueue removeObject:drop];
+            [self.pendingDrops removeObjectForKey:dropID];
+            if (drop.completion) {
+                BOOL ok = [msg[@"ok"] boolValue];
+                NSArray *saved = [msg[@"saved"] isKindOfClass:NSArray.class] ? msg[@"saved"] : @[];
+                NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
+                drop.completion(ok, saved, err);
+            }
         }
         return;
     }
@@ -389,7 +861,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         NSString *text = [msg[@"text"] isKindOfClass:NSString.class] ? msg[@"text"] : nil;
         if (!text || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > VAGMaxClipTextBytes) return;
         self.clipRecvCount++;
-        if (![self allowed]) return;
+        if (![self canReceiveClipboard]) return;
         NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
         [pasteboard clearContents];
         [pasteboard setString:text forType:NSPasteboardTypeString];
@@ -404,7 +876,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         static const uint8_t kPngSig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
         if (raw.length <= 8 || raw.length > VAGMaxClipImageBytes || memcmp(raw.bytes, kPngSig, 8) != 0) return;
         self.clipRecvCount++;
-        if (![self allowed]) return;
+        if (![self canReceiveClipboard]) return;
         NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
         [pasteboard clearContents];
         [pasteboard setData:raw forType:NSPasteboardTypePNG];

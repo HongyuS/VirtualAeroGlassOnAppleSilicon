@@ -8,6 +8,10 @@
 #import "VIMSymbolImages.h"
 #import "VIMToolbarAppearance.h"
 
+@interface VIMSession (VIMBootMenuActions)
+- (IBAction)restartToBIOSBootMenu:(id)sender;
+@end
+
 @interface VIMMenuController ()
 @property VIMLibraryViewController *library;
 @property NSMenu *fileMenu;
@@ -44,7 +48,7 @@
         NSInteger index=[main indexOfItem:view]+1;[main insertItem:self.actionsItem atIndex:index];[main insertItem:self.devicesItem atIndex:index+1];
         NSMenu *windows=NSApp.windowsMenu?:VIMMenuItem(main, @"vim.window").submenu;
         if(windows){[windows addItem:NSMenuItem.separatorItem];[windows addItemWithTitle:VIMLocalized(@"menu.library", @"Library") action:@selector(showLibrary:) keyEquivalent:@""].target=NSApp.delegate;}
-        for(NSString *name in @[NSWindowDidBecomeKeyNotification,NSWindowDidResignKeyNotification,NSWindowWillCloseNotification,@"VIMLibraryChanged"])
+        for(NSString *name in @[NSWindowDidBecomeKeyNotification,NSWindowDidResignKeyNotification,NSWindowWillCloseNotification,@"VIMLibraryChanged",VIMMachineSettingsChanged])
             [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(contextChanged:) name:name object:nil];
         [self refresh];
     }return self;
@@ -83,6 +87,8 @@
         VIMMachine *selected=self.library.selectedMachine;
         if(selected&&self.activeWindow==self.library.view.window) {
             [self.fileMenu addItem:NSMenuItem.separatorItem];
+            NSMenuItem *move=[self add:VIMLocalized(@"library.move", @"Move…") action:@selector(moveSelectedMachine:) key:@"" to:self.fileMenu target:self.library];
+            move.enabled=![VIMSession isRunningMachine:selected]&&![VIMLibraryViewController isMovingPackageURL:selected.URL];
             NSMenuItem *remove=[self add:[NSString stringWithFormat:VIMLocalized(@"library.remove.named", @"Remove “%@”"),selected.name] action:@selector(removeSelectedMachine:) key:@"" to:self.fileMenu target:self.library];remove.enabled=![VIMSession isRunningMachine:selected];
         }
         [self.fileMenu addItem:NSMenuItem.separatorItem];
@@ -183,6 +189,14 @@
         if(@available(macOS 27.0,*))item.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
     }
+    if(!session||session.windowsGuest) {
+        NSMenuItem *bootMenu=[self add:VIMLocalized(@"menu.restart-to-bios-boot-menu", @"Restart to BIOS Boot Menu…") action:@selector(restartToBIOSBootMenu:) key:@"" to:actions target:nil];
+        bootMenu.image=VIMSystemSymbolImage(@"list.bullet.rectangle",bootMenu.title);
+        bootMenu.enabled=session!=nil;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+        if(@available(macOS 27.0,*))bootMenu.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
+#endif
+    }
     if(session&&!session.windowsGuest) {
         [actions addItem:NSMenuItem.separatorItem];
         NSMenuItem *apps=[self add:VIMLocalized(@"menu.download-apps", @"Download Apps…") action:@selector(downloadApps:) key:@"" to:actions target:session];
@@ -220,16 +234,26 @@
             continue;
         }
         if(![name isEqual:@"Sharing"]){item.submenu=[session deviceMenuForKind:name];continue;}
-        item.submenu=[NSMenu new];[self add:VIMLocalized(@"menu.file-sharing", @"File Sharing…") action:@selector(showSharingSettings:) key:@"" to:item.submenu target:session];
-        if(!session.windowsGuest)[self add:VIMLocalized(@"menu.remote-login", @"Remote Login…") action:@selector(showSSHSettings:) key:@"" to:item.submenu target:session];
+        NSMenu *sharingMenu=session.windowsGuest?[session deviceMenuForKind:@"Sharing"]:nil;
+        if(sharingMenu&&sharingMenu.numberOfItems>0) {
+            item.submenu=sharingMenu;
+        } else {
+            item.submenu=[NSMenu new];
+            [self add:VIMLocalized(@"menu.file-sharing", @"File Sharing…") action:@selector(showSharingSettings:) key:@"" to:item.submenu target:session];
+            if(!session.windowsGuest)[self add:VIMLocalized(@"menu.remote-login", @"Remote Login…") action:@selector(showSSHSettings:) key:@"" to:item.submenu target:session];
+        }
     }
 }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     // Context changes rebuild the menus before tracking. Replacing every menu
     // while AppKit sizes a tracked submenu leaves stale blank section space.
     VIMSession *session=self.session;
-    for(NSMenuItem *item in menu.itemArray)if(session&&item.target==session)
-        item.enabled=[session validateMenuItem:item];
+    for(NSMenuItem *item in menu.itemArray) {
+        if(session&&(item.target==session||(item.target==nil&&item.action&&[session respondsToSelector:item.action])))
+            item.enabled=[session validateMenuItem:item];
+        else if(item.target==self.library&&[self.library respondsToSelector:@selector(validateMenuItem:)])
+            item.enabled=[(id<NSMenuItemValidation>)self.library validateMenuItem:item];
+    }
 }
 - (void)menuWillOpen:(NSMenu *)menu {[self.session releaseGuestKeys];}
 - (void)setDensity:(NSMenuItem *)sender {[self.library setDensityFromMenu:sender];[self contextChanged:nil];}

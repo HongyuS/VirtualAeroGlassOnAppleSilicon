@@ -7,12 +7,14 @@
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
 - (BOOL)canCaptureInput;
 - (void)captureInput;
+- (NSEventModifierFlags)currentHostModifierFlags;
 - (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative;
 @end
 // Exercise production routing without pausing the host's system shortcuts.
 // Never post a key to the host or another process.
 @interface VIMInputFixtureView : VIMMetalView
 @property BOOL simulatedAppActive;
+@property NSEventModifierFlags simulatedHostModifierFlags;
 @property NSUInteger relativeDecoupleCount;
 @property NSUInteger relativeAssociateCount;
 @property BOOL simulatedDecoupled;
@@ -22,12 +24,16 @@
     if((self=[super initWithFrame:frame]))_simulatedAppActive=YES;
     return self;
 }
+- (NSEventModifierFlags)currentHostModifierFlags {
+    return self.simulatedHostModifierFlags;
+}
 - (BOOL)canCaptureInput {
     return self.inputHandler&&self.simulatedAppActive&&self.window.isKeyWindow&&!self.window.attachedSheet;
 }
 - (void)captureInput {
     if(self.window&&(![self canCaptureInput]||self.window.firstResponder!=self))return;
     [self setValue:@YES forKey:@"inputCaptured"];
+    [self syncCapsLockIfNeededWithFlags:[self currentHostModifierFlags]];
 }
 - (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative {
     if(relative) {
@@ -106,7 +112,7 @@ int main(void) { @autoreleasepool {
     NSCAssert(view.inputCaptured,@"Pressing the release keys alone does not release yet");
     [view routeCapturedKey:Flags(58,NSEventModifierFlagControl)];
     NSCAssert(!view.inputCaptured&&window.firstResponder!=view&&![[view valueForKey:@"pressedKeys"] count],@"Control-Option releases keyboard focus and all guest keys");
-    NSCAssert(lastBatch.count==5,@"The two held keys and three mouse buttons release in one transport request");
+    NSCAssert(lastBatch.count==7,@"The two held keys and five mouse buttons release in one transport request");
     // Once released, a tap of the same keys captures again; a shortcut does not.
     NSCAssert(![view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)]&&!view.inputCaptured,@"Pressing the release keys alone does not capture yet");
     NSCAssert(![view recaptureOnReleaseTap:Key(53,YES,@"\e")],@"A key during the press is a shortcut, not a tap");
@@ -288,7 +294,153 @@ int main(void) { @autoreleasepool {
     [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
     [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidBecomeActiveNotification object:NSApp];
     NSCAssert(!view.inputCaptured,@"Focus return after explicit Ctrl+Opt release must not silently recapture");
+
+    // U22: Cmd+Shift+M must toggle relative mouse even with Caps Lock, NumericPad, or Function bits set,
+    // and must ignore extra Command/Option/Control modifiers.
+    [window makeFirstResponder:view];[view captureInput];[events removeAllObjects];
+    view.relativeMouseSupported=YES;
+    view.relativeMouseMode=NO;
+    NSEvent *cmdShiftMCaps=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:(NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagCapsLock)
+        timestamp:0 windowNumber:window.windowNumber context:nil characters:@"M" charactersIgnoringModifiers:@"m" isARepeat:NO keyCode:46];
+    [view routeCapturedKey:cmdShiftMCaps];
+    NSCAssert(view.relativeMouseMode&&!events.count,@"Cmd+Shift+M with Caps Lock enabled must toggle relative mouse ON");
+    NSEvent *cmdShiftMExtraBits=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:(NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagNumericPad|NSEventModifierFlagFunction)
+        timestamp:0 windowNumber:window.windowNumber context:nil characters:@"M" charactersIgnoringModifiers:@"m" isARepeat:NO keyCode:46];
+    [view routeCapturedKey:cmdShiftMExtraBits];
+    NSCAssert(!view.relativeMouseMode&&!events.count,@"Cmd+Shift+M with NumericPad/Function bits must toggle relative mouse OFF");
+    NSEvent *cmdShiftOptM=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:(NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagOption)
+        timestamp:0 windowNumber:window.windowNumber context:nil characters:@"M" charactersIgnoringModifiers:@"m" isARepeat:NO keyCode:46];
+    [view routeCapturedKey:cmdShiftOptM];
+    NSCAssert(!view.relativeMouseMode&&events.count>0,@"Cmd+Shift+Option+M must NOT toggle relative mouse");
+    [view releasePressedKeys];[events removeAllObjects];
+
+    // U22: Caps Lock host-vs-guest sync (keyCode 57, focus return, key events, and discardFrameStorage reset).
+    view.guestCapsLockState=NO;
+    view.simulatedHostModifierFlags=0;
+    [events removeAllObjects];
+    [view flagsChanged:Flags(57,NSEventModifierFlagCapsLock)];
+    NSCAssert(view.guestCapsLockState&&events.count==2&&
+              [events[0][@"data"][@"key"][@"data"] isEqual:@"caps_lock"]&&[events[0][@"data"][@"down"] boolValue]&&
+              [events[1][@"data"][@"key"][@"data"] isEqual:@"caps_lock"]&&![events[1][@"data"][@"down"] boolValue],
+              @"Caps Lock press turning ON emits one caps_lock tap and updates guestCapsLockState=YES");
+    [events removeAllObjects];
+    [view flagsChanged:Flags(57,NSEventModifierFlagCapsLock)];
+    NSCAssert(view.guestCapsLockState&&!events.count,
+              @"Duplicate Caps Lock event with unchanged host flag must not desync guest");
+    [view flagsChanged:Flags(57,0)];
+    NSCAssert(!view.guestCapsLockState&&events.count==2,@"Caps Lock press turning OFF emits one caps_lock tap and clears guestCapsLockState");
+    [events removeAllObjects];
+    // Focus-return Caps Lock sync: toggle Caps Lock while away, then return key focus.
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidResignKeyNotification object:window];
+    NSCAssert(!view.inputCaptured,@"Resign releases capture");
+    [events removeAllObjects];
+    [view syncCapsLockIfNeededWithFlags:NSEventModifierFlagCapsLock];
+    NSCAssert(!events.count&&!view.guestCapsLockState,@"Uncaptured syncCapsLockIfNeededWithFlags must not emit guest keys");
+    view.simulatedHostModifierFlags=NSEventModifierFlagCapsLock;
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidBecomeKeyNotification object:window];
+    NSCAssert(view.inputCaptured&&view.guestCapsLockState&&events.count==2&&
+              [events[0][@"data"][@"key"][@"data"] isEqual:@"caps_lock"],
+              @"Returning focus with host Caps Lock ON reconciles guest Caps Lock automatically");
+    // Key event sync when guestCapsLockState drifts (e.g. guest turned Caps Lock OFF).
+    [events removeAllObjects];
+    view.guestCapsLockState=NO;
+    NSEvent *aWithCaps=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCapsLock timestamp:0 windowNumber:window.windowNumber context:nil
+        characters:@"A" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0];
+    [view keyDown:aWithCaps];
+    NSCAssert(view.guestCapsLockState&&events.count==3&&
+              [events[0][@"data"][@"key"][@"data"] isEqual:@"caps_lock"]&&
+              [events[1][@"data"][@"key"][@"data"] isEqual:@"caps_lock"]&&
+              [events[2][@"data"][@"key"][@"data"] isEqual:@"a"]&&[events[2][@"data"][@"down"] boolValue],
+              @"keyDown with Caps Lock flag reconciles guest Caps Lock before sending key");
+    [view releasePressedKeys];[events removeAllObjects];
+    view.simulatedHostModifierFlags=0;
+    [view discardFrameStorage];
+    NSCAssert(!view.guestCapsLockState,@"discardFrameStorage resets guestCapsLockState for next boot");
+    view.displaySleeping=NO;
+
+    // U13: VIMWindowsKeyboardMappingSwapCommandControl
+    view.windowsKeyboardMapping=VIMWindowsKeyboardMappingSwapCommandControl;
+    [window makeFirstResponder:view];[view captureInput];[events removeAllObjects];
+    [view flagsChanged:Flags(55,NSEventModifierFlagCommand|NX_DEVICELCMDKEYMASK)];
+    [view flagsChanged:Flags(54,NSEventModifierFlagCommand|NX_DEVICELCMDKEYMASK|NX_DEVICERCMDKEYMASK)];
+    [view flagsChanged:Flags(55,NSEventModifierFlagCommand|NX_DEVICERCMDKEYMASK)];
+    NSCAssert([[view valueForKey:@"pressedKeys"] isEqual:[NSSet setWithObject:@"ctrl_r"]],
+              @"Swap mode maps L/R Command to ctrl/ctrl_r independently");
+    [view flagsChanged:Flags(54,0)];
+    NSCAssert(![[view valueForKey:@"pressedKeys"] count],@"Swap mode releases ctrl_r cleanly");
+    [events removeAllObjects];
+    [view flagsChanged:Flags(59,NSEventModifierFlagControl|NX_DEVICELCTLKEYMASK)];
+    [view flagsChanged:Flags(62,NSEventModifierFlagControl|NX_DEVICELCTLKEYMASK|NX_DEVICERCTLKEYMASK)];
+    NSCAssert([[view valueForKey:@"pressedKeys"] isEqual:([NSSet setWithArray:@[@"meta_l",@"meta_r"]])],
+              @"Swap mode maps L/R Control to meta_l/meta_r");
+    [view flagsChanged:Flags(59,0)];
+    NSCAssert(![[view valueForKey:@"pressedKeys"] count],@"Swap mode releases both meta keys when Control clears");
+    // Swap mode: Cmd+C sends ctrl+c, and Command release cleans up consumed keyUp.
+    [events removeAllObjects];
+    NSEvent *cmdC=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:(NSEventModifierFlagCommand|NX_DEVICELCMDKEYMASK) timestamp:0 windowNumber:window.windowNumber
+        context:nil characters:@"c" charactersIgnoringModifiers:@"c" isARepeat:NO keyCode:8];
+    [view flagsChanged:Flags(55,NSEventModifierFlagCommand|NX_DEVICELCMDKEYMASK)];
+    [view keyDown:cmdC];
+    [view flagsChanged:Flags(55,0)];
+    NSCAssert(events.count==4&&
+              [events[0][@"data"][@"key"][@"data"] isEqual:@"ctrl"]&&[events[0][@"data"][@"down"] boolValue]&&
+              [events[1][@"data"][@"key"][@"data"] isEqual:@"c"]&&[events[1][@"data"][@"down"] boolValue]&&
+              [events[2][@"data"][@"key"][@"data"] isEqual:@"ctrl"]&&![events[2][@"data"][@"down"] boolValue]&&
+              [events[3][@"data"][@"key"][@"data"] isEqual:@"c"]&&![events[3][@"data"][@"down"] boolValue],
+              @"Swap mode sends Ctrl+C for Cmd+C and releases consumed key-up on Command release");
+    // Swap mode: Cmd+Shift+M and Ctrl+Opt release still operate on raw host modifiers before translation.
+    [events removeAllObjects];
+    [view routeCapturedKey:cmdShiftMCaps];
+    NSCAssert(view.relativeMouseMode&&!events.count,@"Swap mode still handles Cmd+Shift+M before guest translation");
+    [view routeCapturedKey:cmdShiftMExtraBits];
+    NSCAssert(!view.relativeMouseMode,@"Swap mode toggles relative mouse OFF");
+    [view routeCapturedKey:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)];
+    [view routeCapturedKey:Flags(58,NSEventModifierFlagControl)];
+    NSCAssert(!view.inputCaptured&&window.firstResponder!=view,@"Swap mode preserves Ctrl+Opt release shortcut");
+    [events removeAllObjects];
+    NSCAssert(![view performKeyEquivalent:key]&&!events.count,@"Uncaptured Cmd+Q still belongs to host in Swap mode");
+
+    // U13: VIMWindowsKeyboardMappingCommandToControl
+    view.windowsKeyboardMapping=VIMWindowsKeyboardMappingCommandToControl;
+    [window makeFirstResponder:view];[view captureInput];[events removeAllObjects];
+    // Physical Cmd+C maps to Ctrl+C (never meta_l).
+    [view flagsChanged:Flags(55,NSEventModifierFlagCommand|NX_DEVICELCMDKEYMASK)];
+    [view keyDown:cmdC];
+    [view keyUp:[NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint
+        modifierFlags:(NSEventModifierFlagCommand|NX_DEVICELCMDKEYMASK) timestamp:0 windowNumber:window.windowNumber
+        context:nil characters:@"c" charactersIgnoringModifiers:@"c" isARepeat:NO keyCode:8]];
+    // Hold physical Left Ctrl while Left Cmd is still held, then release Left Cmd: guest ctrl MUST stay down!
+    [view flagsChanged:Flags(59,NSEventModifierFlagCommand|NSEventModifierFlagControl|NX_DEVICELCMDKEYMASK|NX_DEVICELCTLKEYMASK)];
+    [view flagsChanged:Flags(55,NSEventModifierFlagControl|NX_DEVICELCTLKEYMASK)];
+    NSCAssert([[view valueForKey:@"pressedKeys"] isEqual:[NSSet setWithObject:@"ctrl"]],
+              @"CommandToControl keeps guest ctrl held when Left Cmd releases while Left Ctrl is still down");
+    [view flagsChanged:Flags(59,0)];
+    NSCAssert(![[view valueForKey:@"pressedKeys"] count],
+              @"CommandToControl releases guest ctrl once both physical Cmd and Ctrl are up");
+    // Same overlap under synthetic aggregate-only events (no NX_DEVICE* bits).
+    [events removeAllObjects];
+    [view flagsChanged:Flags(55,NSEventModifierFlagCommand)];
+    [view flagsChanged:Flags(59,NSEventModifierFlagCommand|NSEventModifierFlagControl)];
+    [view flagsChanged:Flags(55,NSEventModifierFlagControl)];
+    NSCAssert([[view valueForKey:@"pressedKeys"] isEqual:[NSSet setWithObject:@"ctrl"]]&&events.count==1,
+              @"CommandToControl synthetic aggregate overlap emits ctrl down once and holds until final release");
+    [view flagsChanged:Flags(59,0)];
+    NSCAssert(![[view valueForKey:@"pressedKeys"] count]&&events.count==2&&![events[1][@"data"][@"down"] boolValue],
+              @"CommandToControl synthetic aggregate release emits ctrl up cleanly");
+    // Right Cmd & Right Ctrl map to ctrl_r.
+    [events removeAllObjects];
+    [view flagsChanged:Flags(54,NSEventModifierFlagCommand|NX_DEVICERCMDKEYMASK)];
+    NSCAssert([[view valueForKey:@"pressedKeys"] isEqual:[NSSet setWithObject:@"ctrl_r"]],@"CommandToControl maps Right Cmd to ctrl_r");
+    // Changing mapping while key is held releases held guest keys cleanly.
+    view.windowsKeyboardMapping=VIMWindowsKeyboardMappingDefault;
+    NSCAssert(![[view valueForKey:@"pressedKeys"] count],@"Changing windowsKeyboardMapping releases held keys cleanly");
+
     printf("Host physical keyboard: %s\n",VIMHostKeyboardLayout().UTF8String);
-    puts("PASS: modifiers, shortcut/focus release, relative mouse lifecycle, ISO/JIS language and punctuation keys, keypad and F13-F20; no host input injection");
+    puts("PASS: modifiers, Cmd<->Ctrl mapping, Caps Lock sync, Cmd+Shift+M mask, shortcut/focus release, relative mouse lifecycle, ISO/JIS language and punctuation keys, keypad and F13-F20; no host input injection");
     return 0;
 }}

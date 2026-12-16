@@ -6,6 +6,7 @@
 #import "VIMInstallerAssembly.h"
 #import "VIMNetworkDefaults.h"
 #import "VIMAutomaticSetup.h"
+#import "VIMWindowsArchProbe.h"
 #include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -137,16 +138,19 @@ static void TestMachineValidation(void) {
     NSDictionary *samples = @{
         @"CPUCount":@64, @"MemoryMiB":@1048576, @"CPUBackend":@"hybrid", @"X87Mode":@"accurate",
         @"MouseRegionAccommodation":@"automatic", @"InputReleaseShortcut":@"command-option",
+        @"WindowsKeyboardMapping":@"swap",
         @"NetworkMode":@"bridged", @"BridgeInterface":@"en0",
-        @"NetworkConnected":@1, @"MACAddress":@"52:54:00:12:34:56",
+        @"NetworkConnected":@1, @"ModernHTTPSEnabled":@YES, @"MACAddress":@"52:54:00:12:34:56",
         @"SSHEnabled":@NO, @"SSHPort":@1024, @"FileSharingEnabled":@0, @"FileSharingPort":@65535,
         @"Description":@"", @"OpticalMedia":@"", @"AdditionalMedia":@[@"", @"/a", @"/b"],
         @"SharedFolders":@[@{@"Name":@"Offline", @"Path":@"/offline", @"ReadOnly":@1}],
         @"DisplayMode":@"space", @"DisplayScalingFilter":@"nearest", @"DynamicResolutionEnabled":@0,
+        @"AutoDisplayScalingEnabled":@YES, @"AutoFitWidth":@1920, @"AutoFitHeight":@1080,
         @"DisplayRefreshRate":@"60", @"NeptuneBackend":@"d3dmetal",
         @"AudioOutputDevice":@"", @"AudioInputDevice":@"",
         @"AudioEnabled":@1.0, @"RetinaEnabled":@YES, @"ClipboardEnabled":@1,
         @"PassthroughOpenGLEnabled":@NO, @"PassPowerStatus":@YES,
+        @"DismissedGuestToolsVersion":@"1.2|100.90.104",
     };
     NSCAssert([EditableSettingKeys() isEqualToSet:[NSSet setWithArray:samples.allKeys]],
               @"Every editable setting requires a tested value rule");
@@ -178,6 +182,12 @@ static void TestMachineValidation(void) {
     CheckSettingValue(mac, @"PassPowerStatus", @NO, YES);
     NSDictionary *invalid = @{
         @"CPUCount":@[@0, @65, @1.5, @"2"], @"MemoryMiB":@[@1023, @1048577, @4096.5],
+        @"WindowsKeyboardMapping":@[@"ctrl", @1, @""],
+        @"ModernHTTPSEnabled":@[@2, @"true"],
+        @"AutoDisplayScalingEnabled":@[@2, @"yes"],
+        @"AutoFitWidth":@[@-1, @8193, @1920.5, @"1920"],
+        @"AutoFitHeight":@[@-1, @8193, @1080.5, @"1080"],
+        @"DismissedGuestToolsVersion":@[@123],
         @"SSHPort":@[@1023, @65536, @2222.5], @"FileSharingPort":@[@0, @"1445"],
         @"ClipboardEnabled":@[@2, @"1", @0.5], @"PassPowerStatus":@[@-1, @"true"],
         @"DynamicResolutionEnabled":@[@2, @"yes"], @"NeptuneBackend":@[@"opengl", @1],
@@ -189,7 +199,7 @@ static void TestMachineValidation(void) {
     };
     for (NSString *key in invalid)
         for (id value in invalid[key]) CheckSettingValue(windows, key, value, NO);
-    NSDictionary *lengths = @{@"Description":@4096, @"BridgeInterface":@64, @"AudioInputDevice":@1024, @"AudioOutputDevice":@1024};
+    NSDictionary *lengths = @{@"Description":@4096, @"BridgeInterface":@64, @"AudioInputDevice":@1024, @"AudioOutputDevice":@1024, @"DismissedGuestToolsVersion":@256};
     for (NSString *key in lengths) {
         NSString *limit = [@"" stringByPaddingToLength:[lengths[key] unsignedIntegerValue] withString:@"x" startingAtIndex:0];
         CheckSettingValue(windows, key, limit, YES);
@@ -931,6 +941,150 @@ static void CheckBatteryPassthrough(NSURL *root) {
     NSCAssert(![mojave.configuration[@"PassPowerStatus"] boolValue],@"Mojave configuration stays without PassPowerStatus");
     puts("PASS: PassPowerStatus persistence, live staging, and macOS rejection");
 }
+
+static void CheckNewWindowsSettingsMoveResizeAndArchProbe(NSURL *root) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class locked:NO];
+    @try {
+        VIMMachine *machine = fixture.machine;
+        NSError *error = nil;
+        NSCAssert([machine.windowsKeyboardMapping isEqual:@"default"], @"Default WindowsKeyboardMapping");
+        NSCAssert(!machine.retinaEnabled && !machine.autoDisplayScalingEnabled, @"Default Retina/AutoDisplayScaling");
+        NSCAssert(machine.autoFitWidth == 0 && machine.autoFitHeight == 0, @"Default AutoFit dimensions");
+        NSCAssert(!machine.modernHTTPSEnabled && machine.dismissedGuestToolsVersion == nil, @"Default ModernHTTPS & DismissedGuestToolsVersion");
+
+        NSDictionary *updates = @{
+            @"WindowsKeyboardMapping":@"command-to-control",
+            @"RetinaEnabled":@YES,
+            @"AutoDisplayScalingEnabled":@YES,
+            @"AutoFitWidth":@1600,
+            @"AutoFitHeight":@900,
+            @"ModernHTTPSEnabled":@YES,
+            @"DismissedGuestToolsVersion":@"1.2|100.90",
+        };
+        NSCAssert([machine saveSettings:updates error:&error], @"Save new Windows config keys: %@", error);
+        NSCAssert([machine.windowsKeyboardMapping isEqual:@"command-to-control"] &&
+                  machine.retinaEnabled && machine.autoDisplayScalingEnabled &&
+                  machine.autoFitWidth == 1600 && machine.autoFitHeight == 900 &&
+                  machine.modernHTTPSEnabled && [machine.dismissedGuestToolsVersion isEqual:@"1.2|100.90"],
+                  @"Read back typed VIMMachine accessors after save");
+        VIMMachine *reloaded = [VIMMachine loadURL:machine.URL error:&error];
+        NSCAssert(reloaded && [reloaded.windowsKeyboardMapping isEqual:@"command-to-control"] &&
+                  reloaded.autoFitWidth == 1600 && reloaded.autoFitHeight == 900 &&
+                  reloaded.modernHTTPSEnabled && [reloaded.dismissedGuestToolsVersion isEqual:@"1.2|100.90"],
+                  @"Reload persisted Windows config keys: %@", error);
+
+        // Test movePackageToDirectory:error:
+        NSURL *destDir = [root URLByAppendingPathComponent:@"MovedVMs" isDirectory:YES];
+        NSCAssert([fm createDirectoryAtURL:destDir withIntermediateDirectories:YES attributes:nil error:&error], @"Create move dest: %@", error);
+        // Reject moving inside self
+        NSCAssert(![machine movePackageToDirectory:machine.URL error:&error] && error, @"Reject moving package inside itself");
+        // Reject moving while running (Session.lock held)
+        int lockFD = open([machine.URL URLByAppendingPathComponent:@"State/Session.lock"].fileSystemRepresentation, O_CREAT | O_RDWR, 0600);
+        NSCAssert(lockFD >= 0 && flock(lockFD, LOCK_EX | LOCK_NB) == 0, @"Hold Session.lock for move test");
+        error = nil;
+        NSCAssert(![machine movePackageToDirectory:destDir error:&error] && error, @"Reject moving while Session.lock held");
+        close(lockFD);
+        // Reject collision
+        NSURL *colliding = [destDir URLByAppendingPathComponent:machine.URL.lastPathComponent];
+        NSCAssert([fm createDirectoryAtURL:colliding withIntermediateDirectories:YES attributes:nil error:&error], @"Create colliding item");
+        error = nil;
+        NSCAssert(![machine movePackageToDirectory:destDir error:&error] && error, @"Reject destination name collision");
+        NSCAssert([fm removeItemAtURL:colliding error:&error], @"Remove colliding item");
+        // Same-parent no-op
+        NSURL *originalURL = machine.URL;
+        error = nil;
+        NSURL *sameURL = [machine movePackageToDirectory:originalURL.URLByDeletingLastPathComponent error:&error];
+        NSCAssert([sameURL isEqual:originalURL] && !error, @"Same-parent move is a no-op");
+        // Successful move
+        error = nil;
+        NSURL *movedURL = [machine movePackageToDirectory:destDir error:&error];
+        NSCAssert(movedURL && !error && [movedURL.URLByDeletingLastPathComponent.path isEqual:destDir.URLByResolvingSymlinksInPath.path],
+                  @"Move stopped VM package cleanly: %@", error);
+        NSCAssert([machine.URL isEqual:movedURL] && ![fm fileExistsAtPath:originalURL.path] && [fm fileExistsAtPath:movedURL.path],
+                  @"Package exists only at new destination and machine.URL updated");
+    } @finally {
+        [fixture tearDown];
+    }
+
+    // Test resizePrimaryDiskToGiB:qemuImgPath:error: with real qemu-img when available in workspace
+    NSString *qemuImg = [VIMMachine resolvedQemuImgPath];
+    if (!qemuImg.length) {
+        NSString *localTool = [fm.currentDirectoryPath stringByAppendingPathComponent:@"Source/Build/QEMU-arm64/qemu-img"];
+        if ([fm isExecutableFileAtPath:localTool]) qemuImg = localTool;
+    }
+    if (qemuImg.length && [fm isExecutableFileAtPath:qemuImg]) {
+        NSURL *lib = [root URLByAppendingPathComponent:@"ResizeLib" isDirectory:YES];
+        NSError *error = nil;
+        VIMMachine *vm = [VIMMachine createWindowsGuest:@"win7" name:@"Resize Test" diskGiB:20 cores:2 memoryMiB:2048
+                                           installerISO:nil library:lib qemuImage:[NSURL fileURLWithPath:qemuImg] error:&error];
+        NSCAssert(vm && !error && vm.diskCapacityBytes == (20ULL << 30), @"Create Windows VM for resize test: %@", error);
+        // Reject shrink / same size / over-max
+        NSCAssert(![vm resizePrimaryDiskToGiB:20 qemuImgPath:qemuImg error:&error] && error, @"Reject unchanged size");
+        error = nil;
+        NSCAssert(![vm resizePrimaryDiskToGiB:10 qemuImgPath:qemuImg error:&error] && error, @"Reject shrink");
+        error = nil;
+        NSCAssert(![vm resizePrimaryDiskToGiB:4096 qemuImgPath:qemuImg error:&error] && error, @"Reject >2048 GiB");
+        // Reject when running
+        int lockFD = open([vm.URL URLByAppendingPathComponent:@"State/Session.lock"].fileSystemRepresentation, O_CREAT | O_RDWR, 0600);
+        NSCAssert(lockFD >= 0 && flock(lockFD, LOCK_EX | LOCK_NB) == 0, @"Hold Session.lock for resize test");
+        error = nil;
+        NSCAssert(![vm resizePrimaryDiskToGiB:32 qemuImgPath:qemuImg error:&error] && error, @"Reject resize while running");
+        close(lockFD);
+        // Reject when QCOW2 snapshot exists
+        NSURL *diskURL = [vm.URL URLByAppendingPathComponent:@"Disks/System.qcow2"];
+        NSTask *snapTask = [NSTask new];
+        snapTask.executableURL = [NSURL fileURLWithPath:qemuImg];
+        snapTask.arguments = @[@"snapshot", @"-c", @"test-snap", diskURL.path];
+        NSCAssert([snapTask launchAndReturnError:&error], @"Launch qemu-img snapshot -c");
+        [snapTask waitUntilExit];
+        NSCAssert(snapTask.terminationStatus == 0, @"Create QCOW2 snapshot");
+        error = nil;
+        NSCAssert(![vm resizePrimaryDiskToGiB:32 qemuImgPath:qemuImg error:&error] && error, @"Reject resize with QCOW2 snapshot");
+        // Delete snapshot and resize cleanly
+        NSTask *delSnap = [NSTask new];
+        delSnap.executableURL = [NSURL fileURLWithPath:qemuImg];
+        delSnap.arguments = @[@"snapshot", @"-d", @"test-snap", diskURL.path];
+        NSCAssert([delSnap launchAndReturnError:&error], @"Launch qemu-img snapshot -d");
+        [delSnap waitUntilExit];
+        NSCAssert(delSnap.terminationStatus == 0, @"Delete QCOW2 snapshot");
+        __block BOOL notifiedDiskGiB = NO;
+        id observer = [NSNotificationCenter.defaultCenter addObserverForName:VIMMachineSettingsChanged object:vm queue:nil usingBlock:^(NSNotification *note) {
+            if ([note.userInfo[@"Keys"] containsObject:@"DiskGiB"]) notifiedDiskGiB = YES;
+        }];
+        @try {
+            error = nil;
+            NSCAssert([vm resizePrimaryDiskToGiB:32 qemuImgPath:qemuImg error:&error] && !error, @"Resize disk 20->32 GiB: %@", error);
+            NSCAssert(vm.diskCapacityBytes == (32ULL << 30) && [vm.configuration[@"DiskGiB"] isEqual:@32], @"Updated DiskGiB and diskCapacityBytes");
+            NSCAssert(notifiedDiskGiB, @"Posted VIMMachineSettingsChanged for DiskGiB");
+            VIMMachine *reloaded = [VIMMachine loadURL:vm.URL error:&error];
+            NSCAssert(reloaded && reloaded.diskCapacityBytes == (32ULL << 30) && [reloaded.configuration[@"DiskGiB"] isEqual:@32],
+                      @"Reload resized VM disk capacity: %@", error);
+        } @finally {
+            [NSNotificationCenter.defaultCenter removeObserver:observer];
+        }
+        puts("PASS: movePackageToDirectory and resizePrimaryDiskToGiB (including snapshot & shrink rejection)");
+    } else {
+        puts("PASS: movePackageToDirectory (qemu-img resize skipped: no local qemu-img binary)");
+    }
+
+    // Test VIMWindowsArchProbe.h register & KUSER_SHARED_DATA parsing
+    NSString *win7x64Regs = @"RAX=0000000000000000\nCR0=80050031 CR2=0000000000000000\nEFER=0000000000000d01\nCPL=0 SMM=0";
+    NSString *win7x86Regs = @"EAX=00000000\nCR0=80050031 CR2=00000000\nEFER=0000000000000800\nCPL=0 SMM=0";
+    NSString *realModeRegs = @"EAX=00000000\nCR0=00000010\nEFER=0000000000000000\nCPL=0 SMM=0";
+    NSString *smmRegs = @"CR0=80050031\nEFER=0000000000000d01\nCPL=0 SMM=1";
+    NSCAssert([VIMWindowsKernelMode(win7x64Regs) isEqual:@"x64"], @"Detect x64 kernel mode");
+    NSCAssert([VIMWindowsKernelMode(win7x86Regs) isEqual:@"x86"], @"Detect x86 kernel mode");
+    NSCAssert(VIMWindowsKernelMode(realModeRegs) == nil, @"Reject SeaBIOS real mode");
+    NSCAssert(VIMWindowsKernelMode(smmRegs) == nil, @"Reject SMM");
+    NSCAssert([VIMWindowsSharedArchitecture(@"x64", @"fffff78000000264: 0x00000001 0x00000001 0x00000006 0x00000001\n") isEqual:@"x64"], @"Confirm Win7 x64 KUSER_SHARED_DATA");
+    NSCAssert([VIMWindowsSharedArchitecture(@"x86", @"ffdf0264: 0x00000001 0x00000001 0x00000006 0x00000001\n") isEqual:@"x86"], @"Confirm Win7 x86 KUSER_SHARED_DATA");
+    NSCAssert([VIMWindowsSharedArchitecture(@"x64", @"000000007ffe0264: 0x00000001 0x00000001 0x00000006 0x00000000\n") isEqual:@"x64"], @"Confirm Vista x64 via user alias");
+    NSCAssert(VIMWindowsSharedArchitecture(@"x64", @"00000000ffdf0264: 0x00000001 0x00000001 0x00000006 0x00000001\n") == nil, @"Reject x86 kernel address for x64 mode");
+    NSCAssert(VIMWindowsSharedArchitecture(@"x64", @"fffff78000000264: 0x00000000 0x00000001 0x00000006 0x00000001\n") == nil, @"Reject invalid NtProductType 0");
+    NSCAssert(VIMWindowsSharedArchitecture(@"x64", @"fffff78000000264: 0x00000001 0x00000000 0x00000006 0x00000001\n") == nil, @"Reject ProductTypeIsValid=0");
+    puts("PASS: Windows config accessors and VIMWindowsArchProbe register/KUSER_SHARED_DATA parsing");
+}
 int main(int argc,const char **argv) {@autoreleasepool {
     id previousKeep=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMKeepInstallers"];
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"VIMKeepInstallers"];
@@ -954,6 +1108,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     CheckNativeBigSurDisplay(root);
     CheckMissingSharedInstaller(root);
     CheckBatteryPassthrough(root);
+    CheckNewWindowsSettingsMoveResizeAndArchProbe(root);
     NSURL *original=Fixture(root,@"Mojave");NSError *error=nil;VIMMachine *machine=[VIMMachine loadURL:original error:&error];NSCAssert(machine,@"Fixture loads: %@",error);
     NSString *defaultMAC=VIMNetworkMACAddress(machine.configuration);
     NSCAssert(VIMNetworkMACAddressIsValid(defaultMAC),@"UUID default MAC is valid");

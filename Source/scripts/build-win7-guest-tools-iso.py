@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build VirtualAeroGlassTools.iso from pre-signed Win7 WDDM drivers and Guest Agent."""
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -72,7 +73,69 @@ def detect_default_agent_version(source: Path) -> str:
         m = re.search(r'kAgentVersion\s*=\s*"([^"]+)"', agent_cpp.read_text(encoding='utf-8', errors='replace'))
         if m:
             return m.group(1).strip()
-    return '1.1'
+    return '1.2'
+
+
+PEM_CERT_RE = re.compile(
+    r'-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----'
+)
+
+
+def stage_root_certs(cert_source: Path, dest_dir: Path) -> int:
+    """Stage Root CA certificates (.sst, .cer, .crt, or multi-cert .pem bundle) into dest_dir."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    seen_hashes: set[str] = set()
+
+    def write_der_cert(der: bytes) -> None:
+        nonlocal count
+        if len(der) < 128 or der[0] != 0x30:
+            return
+        digest = hashlib.sha256(der).hexdigest()
+        if digest in seen_hashes:
+            return
+        seen_hashes.add(digest)
+        count += 1
+        out_name = f'root_{count:03d}_{digest[:10]}.cer'
+        (dest_dir / out_name).write_bytes(der)
+
+    if cert_source.is_dir():
+        for entry in sorted(cert_source.iterdir()):
+            if not entry.is_file():
+                continue
+            low = entry.suffix.lower()
+            if low == '.sst':
+                shutil.copy2(entry, dest_dir / 'roots.sst')
+                count += 1
+            elif low in ('.cer', '.crt'):
+                shutil.copy2(entry, dest_dir / entry.name)
+                count += 1
+            elif low == '.pem':
+                text = entry.read_text(encoding='ascii', errors='ignore')
+                for match in PEM_CERT_RE.finditer(text):
+                    try:
+                        der = base64.b64decode(match.group(1))
+                    except Exception:
+                        continue
+                    write_der_cert(der)
+    elif cert_source.is_file():
+        low = cert_source.suffix.lower()
+        if low == '.sst':
+            shutil.copy2(cert_source, dest_dir / 'roots.sst')
+            count += 1
+        elif low in ('.cer', '.crt'):
+            shutil.copy2(cert_source, dest_dir / cert_source.name)
+            count += 1
+        else:
+            text = cert_source.read_text(encoding='ascii', errors='ignore')
+            for match in PEM_CERT_RE.finditer(text):
+                try:
+                    der = base64.b64decode(match.group(1))
+                except Exception:
+                    continue
+                write_der_cert(der)
+
+    return count
 
 
 def write_crlf_file(src: Path | None, dst: Path, text: str | None = None) -> None:
@@ -95,6 +158,10 @@ def main() -> int:
                         help='Agent semantic version recorded in VERSION.txt')
     parser.add_argument('--version-json-out', type=Path,
                         help='Optional path to write GuestToolsVersion.json metadata alongside the ISO')
+    parser.add_argument('--root-certs', type=Path,
+                        help='Optional Root CA source (.pem bundle, .sst store, or directory of .cer/.crt/.sst files); defaults to /etc/ssl/cert.pem if present')
+    parser.add_argument('--no-root-certs', action='store_true',
+                        help='Skip bundling Root CA certificates into certs/')
     parser.add_argument('--output', type=Path, default=win7_dir / 'VirtualAeroGlassTools.iso',
                         help='Output ISO path')
     args = parser.parse_args()
@@ -128,13 +195,26 @@ def main() -> int:
 
     tools_src = source / 'tools/WinGuestTools'
     install_bat = tools_src / 'InstallTools.bat'
+    tls_fix_bat = tools_src / 'InstallTLSFix.bat'
     readme_txt = tools_src / 'README.txt'
     if not install_bat.is_file() or not readme_txt.is_file():
         raise FileNotFoundError(f'Missing installer scripts in {tools_src}')
 
+    root_cert_source: Path | None = None
+    if not args.no_root_certs:
+        if args.root_certs:
+            root_cert_source = args.root_certs.resolve()
+            if not root_cert_source.exists():
+                raise FileNotFoundError(f'Root CA source not found: {root_cert_source}')
+        elif (tools_src / 'certs').is_dir() and any((tools_src / 'certs').iterdir()):
+            root_cert_source = tools_src / 'certs'
+        elif Path('/etc/ssl/cert.pem').is_file():
+            root_cert_source = Path('/etc/ssl/cert.pem')
+
     output_iso = args.output.resolve()
     output_iso.parent.mkdir(parents=True, exist_ok=True)
 
+    root_cert_count = 0
     with tempfile.TemporaryDirectory(prefix='vag-tools-iso-') as tmp:
         stage = Path(tmp) / 'VAG_TOOLS'
         (stage / 'drivers/viogpu3d').mkdir(parents=True)
@@ -154,9 +234,14 @@ def main() -> int:
         if agent_exe_x86 is not None:
             shutil.copy2(agent_exe_x86, stage / 'agent/vag-agent-x86.exe')
         write_crlf_file(install_bat, stage / 'InstallTools.bat')
+        if tls_fix_bat.is_file():
+            write_crlf_file(tls_fix_bat, stage / 'InstallTLSFix.bat')
         write_crlf_file(readme_txt, stage / 'README.txt')
 
         extract_cert_from_cat(driver_dir / 'viogpu3d.cat', stage / 'cert/WDKTestCert.cer')
+
+        if root_cert_source is not None:
+            root_cert_count = stage_root_certs(root_cert_source, stage / 'certs')
 
         driver_ver = parse_driver_version(driver_dir / 'viogpu3d.inf')
         driver_dotted = driver_ver.split(',', 1)[1].strip() if ',' in driver_ver else driver_ver
@@ -167,6 +252,10 @@ def main() -> int:
             'Agent=vag-agent.exe',
             f'AgentVersion={args.agent_version}',
         ]
+        if tls_fix_bat.is_file():
+            version_lines.append('TLSFix=InstallTLSFix.bat')
+        if root_cert_count > 0:
+            version_lines.append(f'RootCertCount={root_cert_count}')
         if driver_dir_x86 is not None:
             driver_ver_x86 = parse_driver_version(driver_dir_x86 / 'viogpu3d.inf')
             version_lines.extend([
@@ -200,12 +289,13 @@ def main() -> int:
             'driver_ver': driver_ver,
             'driver_version': driver_dotted,
             'agent_version': args.agent_version,
+            'root_cert_count': root_cert_count,
         }
         vjson = args.version_json_out.resolve()
         vjson.parent.mkdir(parents=True, exist_ok=True)
         vjson.write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
 
-    print(f'Built Guest Tools ISO ({driver_dir.name}): {output_iso} ({output_iso.stat().st_size} bytes)')
+    print(f'Built Guest Tools ISO ({driver_dir.name}, certs={root_cert_count}): {output_iso} ({output_iso.stat().st_size} bytes)')
     return 0
 
 

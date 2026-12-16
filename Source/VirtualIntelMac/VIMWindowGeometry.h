@@ -76,73 +76,124 @@ static inline NSSize VIMDefaultWindowsContentSize(NSSize visible, CGFloat chrome
 }
 
 // Windows dynamic resize target: 8px width alignment, 2px height alignment,
-// bounded to [800x600, 3840x2160] while preserving aspect ratio when capped.
-static inline NSSize VIMRequestedWindowsGuestPixelSize(NSSize view, CGFloat factor) {
-    if(view.width<=0||view.height<=0)return NSMakeSize(1280,720);
+// bounded to [800x600, maxWidth x maxHeight] while preserving aspect ratio when capped.
+static inline NSSize VIMRequestedWindowsGuestPixelSizeWithin(NSSize view, CGFloat factor,
+    CGFloat maxWidth, CGFloat maxHeight) {
+    if(!isfinite(view.width)||!isfinite(view.height)||view.width<=0||view.height<=0)return NSMakeSize(1280,720);
+    if(!isfinite(factor)||factor<=0)factor=1.0;
+    if(!isfinite(maxWidth)||maxWidth<800.0)maxWidth=3840.0;
+    if(!isfinite(maxHeight)||maxHeight<600.0)maxHeight=2160.0;
     CGFloat w=view.width*factor,h=view.height*factor;
-    if(w>3840.0||h>2160.0) {
-        CGFloat scale=MIN(3840.0/w,2160.0/h);
+    if(w>maxWidth||h>maxHeight) {
+        CGFloat scale=MIN(maxWidth/w,maxHeight/h);
         w*=scale;h*=scale;
     }
     CGFloat alignedW=floor(w/8.0)*8.0;
     CGFloat alignedH=floor(h/2.0)*2.0;
-    alignedW=MAX(800.0,MIN(3840.0,alignedW));
-    alignedH=MAX(600.0,MIN(2160.0,alignedH));
+    alignedW=MAX(800.0,MIN(maxWidth,alignedW));
+    alignedH=MAX(600.0,MIN(maxHeight,alignedH));
     return NSMakeSize(alignedW,alignedH);
+}
+static inline NSSize VIMRequestedWindowsGuestPixelSize(NSSize view, CGFloat factor) {
+    return VIMRequestedWindowsGuestPixelSizeWithin(view,factor,3840.0,2160.0);
+}
+
+// Quantize host backing scale factor to Windows 7/Vista supported DPI scaling
+// presets (100%, 125%, 150%; LogPixels 96 / 120 / 144).
+static inline uint32_t VIMWindowsScalePercentForBackingScale(CGFloat factor) {
+    if(!isfinite(factor)||factor<=1.125)return 100u;
+    if(factor<=1.375)return 125u;
+    return 150u;
+}
+static inline uint32_t VIMWindowsLogPixelsForScalePercent(uint32_t percent) {
+    if(percent>=138u)return 144u;
+    if(percent>=113u)return 120u;
+    return 96u;
+}
+
+// Normalize a window's logical Auto-Fit target size in AppKit points.
+// Returns NSZeroSize for non-finite or non-positive sizes.
+static inline NSSize VIMNormalizedAutoFitLogicalSize(NSSize size) {
+    if(!isfinite(size.width)||!isfinite(size.height)||size.width<=0||size.height<=0)return NSZeroSize;
+    CGFloat width=MAX(640.0,MIN(8192.0,(CGFloat)llround(size.width)));
+    CGFloat height=MAX(400.0,MIN(8192.0,(CGFloat)llround(size.height)));
+    return NSMakeSize(width,height);
+}
+static inline NSSize VIMAutoFitLogicalSizeFromDictionary(NSDictionary *dict) {
+    if(![dict isKindOfClass:NSDictionary.class])return NSZeroSize;
+    id w=dict[@"Width"],h=dict[@"Height"];
+    if(![w isKindOfClass:NSNumber.class]||![h isKindOfClass:NSNumber.class])return NSZeroSize;
+    return VIMNormalizedAutoFitLogicalSize(NSMakeSize([w doubleValue],[h doubleValue]));
+}
+static inline NSDictionary<NSString *, NSNumber *> *VIMAutoFitLogicalSizeDictionary(NSSize size) {
+    NSSize normalized=VIMNormalizedAutoFitLogicalSize(size);
+    if(normalized.width<=0||normalized.height<=0)return nil;
+    return @{@"Width":@((NSInteger)normalized.width),@"Height":@((NSInteger)normalized.height)};
+}
+// Preserve the latest user-chosen Auto-Fit logical size across refresh-rate
+// or Retina/display-mode transitions so transient layout jitter does not snap
+// back the guest resolution.
+static inline NSSize VIMEffectiveAutoFitLogicalSize(NSSize currentViewSize, NSSize persistedTargetSize,
+    BOOL preservingPersistedTarget) {
+    NSSize current=VIMNormalizedAutoFitLogicalSize(currentViewSize);
+    NSSize persisted=VIMNormalizedAutoFitLogicalSize(persistedTargetSize);
+    if(preservingPersistedTarget&&persisted.width>0&&persisted.height>0)return persisted;
+    if(current.width>0&&current.height>0)return current;
+    return persisted;
+}
+static inline NSSize VIMAutoFitWindowsGuestPixelSize(NSSize currentViewSize, NSSize persistedTargetSize,
+    BOOL preservingPersistedTarget, CGFloat factor) {
+    NSSize logical=VIMEffectiveAutoFitLogicalSize(currentViewSize,persistedTargetSize,preservingPersistedTarget);
+    return VIMRequestedWindowsGuestPixelSize(logical,factor);
 }
 
 // Host display refresh period probing adapted from
-// AotianNeo/VirtualIntelMacOnAppleSilicon@5657dbb6.
+// AotianNeo/VirtualIntelMacOnAppleSilicon@48713f1dd0.
 static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outMHz) {
     uint64_t periodNs=0;
     uint32_t mhz=0;
     NSScreen *target=screen?:NSScreen.mainScreen;
     if(target) {
+        NSInteger maxFPS=0;
+        if(@available(macOS 12.0,*)) {
+            maxFPS=target.maximumFramesPerSecond;
+            NSTimeInterval minInterval=target.minimumRefreshInterval;
+            if(minInterval>0.001&&minInterval<0.1) {
+                uint32_t intervalMHz=(uint32_t)llround(1000.0/minInterval);
+                if(maxFPS<24||maxFPS>240||llabs((long)(intervalMHz/1000u)-maxFPS)<=1) {
+                    periodNs=(uint64_t)llround(minInterval*1e9);
+                    mhz=intervalMHz;
+                }
+            }
+            if(mhz==0&&maxFPS>=24&&maxFPS<=240) {
+                mhz=(uint32_t)maxFPS*1000u;
+                periodNs=1000000000000ULL/mhz;
+            }
+        }
         NSNumber *screenNumber=target.deviceDescription[@"NSScreenNumber"];
         if([screenNumber isKindOfClass:NSNumber.class]) {
             CGDirectDisplayID displayID=(CGDirectDisplayID)screenNumber.unsignedIntValue;
             CVDisplayLinkRef link=NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            if(CVDisplayLinkCreateWithCGDisplay(displayID,&link)==kCVReturnSuccess&&link) {
+            if(displayID!=0&&CVDisplayLinkCreateWithCGDisplay(displayID,&link)==kCVReturnSuccess&&link) {
                 CVTime nominal=CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
                 CVDisplayLinkRelease(link);
                 if(!(nominal.flags&kCVTimeIsIndefinite)&&nominal.timeScale>0&&nominal.timeValue>0) {
                     double sec=(double)nominal.timeValue/(double)nominal.timeScale;
                     if(sec>0.001&&sec<0.1) {
-                        periodNs=(uint64_t)llround(sec*1e9);
-                        mhz=(uint32_t)llround(1000.0/sec);
+                        uint32_t cvMHz=(uint32_t)llround(1000.0/sec);
+                        if(mhz==0||(maxFPS>=24&&maxFPS<=240&&llabs((long)(cvMHz/1000u)-maxFPS)<=1)) {
+                            periodNs=(uint64_t)llround(sec*1e9);
+                            mhz=cvMHz;
+                        }
                     }
                 }
             }
 #pragma clang diagnostic pop
         }
-        if(periodNs==0) {
-            if(@available(macOS 12.0,*)) {
-                NSTimeInterval minInterval=target.minimumRefreshInterval;
-                if(minInterval>0.001&&minInterval<0.1) {
-                    periodNs=(uint64_t)llround(minInterval*1e9);
-                    mhz=(uint32_t)llround(1000.0/minInterval);
-                } else if(target.maximumFramesPerSecond>0) {
-                    mhz=(uint32_t)target.maximumFramesPerSecond*1000u;
-                    periodNs=1000000000000ULL/mhz;
-                }
-            }
-        }
     }
-    if(mhz<60000u) {
-        // Avoid ProMotion static idle misreporting (24Hz) as Windows base rate.
-        if(target) {
-            if(@available(macOS 12.0,*)) {
-                NSInteger maxFPS=target.maximumFramesPerSecond;
-                if(maxFPS>=60&&maxFPS<=240) {
-                    mhz=(uint32_t)maxFPS*1000u;
-                    periodNs=1000000000000ULL/mhz;
-                }
-            }
-        }
-        if(mhz<60000u){mhz=60000u;periodNs=16666667ULL;}
-    }
+    if(mhz<24000u){mhz=60000u;periodNs=16666667ULL;}
     if(mhz>240000u){mhz=240000u;periodNs=1000000000000ULL/mhz;}
     if(outMHz)*outMHz=mhz;
     return periodNs;

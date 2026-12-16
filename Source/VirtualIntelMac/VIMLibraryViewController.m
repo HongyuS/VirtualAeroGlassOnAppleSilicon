@@ -4,6 +4,8 @@
 #import "VIMMachine.h"
 #import "VIMSession.h"
 #import "VIMMachineSettings.h"
+#import "VIMDiskMaintenance.h"
+#import "VIMSnapshotManager.h"
 #import "VIMSnapshotWindow.h"
 #import "VIMFeatureFlags.h"
 #import "VIMNewMachineWindow.h"
@@ -149,7 +151,10 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     }
     [self refreshHover:nil];
 }
-- (void)dealloc {[NSNotificationCenter.defaultCenter removeObserver:self];}
+- (void)dealloc {
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
 - (void)setHovered:(BOOL)hovered {_hovered=hovered;self.primary.showsPlayControl=hovered;self.configure.hidden=self.compact&&!hovered;}
 - (void)mouseEntered:(NSEvent *)event {self.hovered=YES;}
 - (void)mouseExited:(NSEvent *)event {self.hovered=NO;}
@@ -176,7 +181,39 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 @property NSSize automaticContentSize;
 @end
 
+static NSMutableSet<NSString *> *VIMActiveMovePackages(void) {
+    static NSMutableSet<NSString *> *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set=[NSMutableSet set]; });
+    return set;
+}
+
+static NSURL *VIMResolveMoveDestinationDirectory(NSURL *chosen) {
+    NSURL *resolved=chosen.URLByResolvingSymlinksInPath;
+    if([resolved.lastPathComponent isEqual:@"Machines"])return resolved;
+    for(NSURL *root in VIMLibraryLocation.allURLs) {
+        if([resolved.path isEqual:[VIMLibraryLocation rootURLForLibrary:root].URLByResolvingSymlinksInPath.path])
+            return [VIMLibraryLocation machinesURLForLibrary:resolved];
+    }
+    NSFileManager *fm=NSFileManager.defaultManager;
+    BOOL machinesIsDir=NO;
+    NSURL *machinesChild=[resolved URLByAppendingPathComponent:@"Machines" isDirectory:YES];
+    if([fm fileExistsAtPath:[resolved URLByAppendingPathComponent:@".VirtualIntelMacLibrary.plist"].path]||
+       ([fm fileExistsAtPath:machinesChild.path isDirectory:&machinesIsDir]&&machinesIsDir)) {
+        return machinesChild;
+    }
+    return resolved;
+}
+
 @implementation VIMLibraryViewController
++ (BOOL)hasActiveMoveOperation {
+    @synchronized(VIMActiveMovePackages()) { return VIMActiveMovePackages().count>0; }
+}
++ (BOOL)isMovingPackageURL:(NSURL *)URL {
+    if(!URL.isFileURL)return NO;
+    NSString *path=URL.URLByResolvingSymlinksInPath.path;
+    @synchronized(VIMActiveMovePackages()) { return [VIMActiveMovePackages() containsObject:path]; }
+}
 - (void)loadView {
     self.view=[[NSView alloc] initWithFrame:NSMakeRect(0,0,540,378)];
     self.wantsLibraryWindow=YES;
@@ -232,6 +269,8 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     self.machines=@[];self.visibleMachines=@[];
     for(NSString *name in @[@"VIMLibraryChanged",@"VIMMachineRelocated",NSApplicationDidBecomeActiveNotification])
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refresh:) name:name object:nil];
+    for(NSNotificationName name in @[NSWorkspaceDidMountNotification,NSWorkspaceDidUnmountNotification,NSWorkspaceDidRenameVolumeNotification])
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(refresh:) name:name object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(thumbnailUpdated:) name:@"VIMMachineThumbnailUpdated" object:nil];
     [self reloadLibrary];
@@ -241,7 +280,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     // normal stop notification. No directory scan is needed for a row edit.
     NSSet *keys=note.userInfo[@"Keys"];
     if(![note.userInfo[@"Published"] boolValue]||
-       (![keys containsObject:@"CPUCount"]&&![keys containsObject:@"MemoryMiB"]))return;
+       (![keys containsObject:@"CPUCount"]&&![keys containsObject:@"MemoryMiB"]&&![keys containsObject:@"DiskGiB"]))return;
     VIMMachine *writer=note.object;
     for(VIMMachine *machine in self.machines) {
         if([machine isKindOfClass:VIMUnavailableMac.class]||
@@ -307,7 +346,10 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     }
     return item;
 }
-- (void)dealloc {[NSNotificationCenter.defaultCenter removeObserver:self];}
+- (void)dealloc {
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
 - (void)changeDensity:(NSSegmentedControl *)sender {
     self.compact=sender.selectedSegment==1;
     [NSUserDefaults.standardUserDefaults setBool:self.compact forKey:@"VIMCompactLibrary"];
@@ -362,9 +404,20 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 - (void)refresh:(id)sender {[self reloadLibrary];}
 - (void)thumbnailUpdated:(NSNotification *)notification {[self.table reloadData];}
 - (void)showLibrary {self.wantsLibraryWindow=YES;self.libraryRequestedExplicitly=YES;[self reloadLibrary];}
-- (NSString *)catalogKeyForLibrary:(NSURL *)library {return [@"VIMLibraryKnown-" stringByAppendingString:library.path];}
+- (NSString *)catalogKeyForLibrary:(NSURL *)library {return [@"VIMLibraryKnown-" stringByAppendingString:[VIMLibraryLocation rootURLForLibrary:library].path];}
 - (NSString *)catalogKey {return [self catalogKeyForLibrary:VIMLibraryLocation.currentURL];}
 - (NSString *)orderKey {return [@"VIMLibraryOrder-" stringByAppendingString:VIMLibraryLocation.currentURL.path];}
+- (void)forgetKnownPath:(NSString *)path {
+    if(!path.length)return;
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSMutableSet<NSString *> *keys=[NSMutableSet set];
+    for(NSURL *root in VIMLibraryLocation.allURLs)[keys addObject:[self catalogKeyForLibrary:root]];
+    for(NSURL *root in VIMLibraryLocation.configuredURLs)[keys addObject:[self catalogKeyForLibrary:root]];
+    for(NSString *key in keys) {
+        NSMutableDictionary *known=[[defaults dictionaryForKey:key] mutableCopy];
+        if(known[path]){[known removeObjectForKey:path];[defaults setObject:known forKey:key];}
+    }
+}
 - (void)registerPackageURL:(NSURL *)URL {
     if(!URL.isFileURL||![URL.pathExtension.lowercaseString isEqual:@"vintelmac"])return;
     NSMutableArray *paths=[[NSUserDefaults.standardUserDefaults arrayForKey:@"VIMRegisteredPackages"] mutableCopy]?:[NSMutableArray array];
@@ -680,6 +733,10 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     BOOL selectedRunning=[VIMSession isRunningMachine:self.selected];
     BOOL selectedPaused=selectedRunning&&[VIMSession isPausedMachine:self.selected];
     [menu addItemWithTitle:selectedRunning?VIMLocalized(@"ui.show", @"Show"):VIMLocalized(@"library.start", @"Start") action:@selector(startMachine:) keyEquivalent:@""].target=self;
+    if(!selectedRunning&&self.selected.windowsGuest) {
+        NSMenuItem *bootMenu=[menu addItemWithTitle:VIMLocalized(@"menu.start-to-bios-boot-menu", @"Start to BIOS Boot Menu…") action:@selector(startSelectedMachineToBootMenu:) keyEquivalent:@""];
+        bootMenu.target=self;
+    }
     if(selectedRunning) {
         NSMenuItem *pauseItem=[menu addItemWithTitle:selectedPaused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause") action:@selector(togglePauseSelectedMachine:) keyEquivalent:@""];
         pauseItem.target=self;
@@ -690,6 +747,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     [menu addItemWithTitle:VIMLocalized(@"library.configure", @"Configure…") action:@selector(machineSettings:) keyEquivalent:@""].target=self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:VIMLocalized(@"library.rename", @"Rename…") action:@selector(renameMachine:) keyEquivalent:@""].target=self;
+    [menu addItemWithTitle:VIMLocalized(@"library.move", @"Move…") action:@selector(moveSelectedMachine:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(revealMachine:) keyEquivalent:@""].target=self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:VIMLocalized(@"library.delete", @"Delete…") action:@selector(removeSelectedMachine:) keyEquivalent:@""].target=self;
@@ -723,6 +781,24 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     }
     if(![VIMSession openMachine:machine error:&error])VIMPresentError(error,self.view.window);[self.table reloadData];
 }
+- (void)startSelectedMachineToBootMenu:(id)sender {
+    (void)sender;
+    VIMMachine *machine=self.selected;
+    if(!machine||[machine isKindOfClass:VIMUnavailableMac.class]||!machine.windowsGuest)return;
+    if([VIMSession isRunningMachine:machine])return;
+    SEL bootSelector=NSSelectorFromString(@"openMachine:bootToFirmware:error:");
+    if([VIMSession respondsToSelector:bootSelector]) {
+        BOOL (*openBootMenu)(id, SEL, VIMMachine *, BOOL, NSError **)=(BOOL (*)(id, SEL, VIMMachine *, BOOL, NSError **))[VIMSession methodForSelector:bootSelector];
+        NSError *error=nil;
+        if(!openBootMenu(VIMSession.class,bootSelector,machine,YES,&error)&&error)VIMPresentError(error,self.view.window);
+        [self.table reloadData];
+        return;
+    }
+    [NSNotificationCenter.defaultCenter postNotificationName:VIMMachineStartToBootMenuNotification
+                                                      object:machine
+                                                    userInfo:self.view.window?@{@"Window":self.view.window}:nil];
+    [self.table reloadData];
+}
 - (void)togglePauseSelectedMachine:(id)sender {
     (void)sender;
     if(!self.selected||[self.selected isKindOfClass:VIMUnavailableMac.class])return;
@@ -747,13 +823,127 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         [panel beginSheetModalForWindow:self.view.window completionHandler:^(NSModalResponse choice){
             if(choice!=NSModalResponseOK)return;NSError *failure=nil;
             if(![VIMMachine loadURL:panel.URL error:&failure]){VIMPresentError(failure,self.view.window);return;}
-            NSMutableDictionary *known=[[NSUserDefaults.standardUserDefaults dictionaryForKey:self.catalogKey] mutableCopy]?:[NSMutableDictionary dictionary];
-            [known removeObjectForKey:machine.URL.path];[NSUserDefaults.standardUserDefaults setObject:known forKey:self.catalogKey];
+            [self forgetKnownPath:machine.URL.path];
             NSMutableArray *registered=[[NSUserDefaults.standardUserDefaults arrayForKey:@"VIMRegisteredPackages"] mutableCopy]?:[NSMutableArray array];
             [registered removeObject:machine.URL.path];[NSUserDefaults.standardUserDefaults setObject:registered forKey:@"VIMRegisteredPackages"];
             [self registerPackageURL:panel.URL];
         }];
     }];
+}
++ (void)moveMachine:(VIMMachine *)machine fromWindow:(NSWindow *)window completion:(void (^)(BOOL moved, NSError *error))completion {
+    if(!machine||[machine isKindOfClass:VIMUnavailableMac.class]){if(completion)completion(NO,nil);return;}
+    if([VIMSession isRunningMachine:machine]) {
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"library.cannot-move-running-title", @"This virtual machine can’t be moved while running");
+        alert.informativeText=VIMLocalized(@"library.cannot-move-running-detail", @"Shut down the virtual machine before moving it to another location.");
+        [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+        VIMSetAppAlertIcon(alert);
+        VIMPresentAlert(alert,window,nil);
+        if(completion)completion(NO,nil);
+        return;
+    }
+    if([VIMDiskMaintenance isMaintainingPackage:machine.URL]||[VIMSnapshotManager isBusyForPackage:machine.URL]||[self isMovingPackageURL:machine.URL]) {
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"library.cannot-move-busy-title", @"This virtual machine is busy");
+        alert.informativeText=VIMLocalized(@"library.cannot-move-busy-detail", @"Wait for disk maintenance, snapshot, or move operations to finish before moving this virtual machine.");
+        [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+        VIMSetAppAlertIcon(alert);
+        VIMPresentAlert(alert,window,nil);
+        if(completion)completion(NO,nil);
+        return;
+    }
+    NSOpenPanel *panel=[NSOpenPanel openPanel];
+    panel.canChooseDirectories=YES;panel.canChooseFiles=NO;panel.canCreateDirectories=YES;
+    panel.allowsMultipleSelection=NO;
+    panel.directoryURL=VIMLibraryLocation.currentURL;
+    panel.prompt=VIMLocalized(@"library.move-here", @"Move Here");
+    panel.message=[NSString stringWithFormat:VIMLocalized(@"library.choose-move-destination", @"Choose a folder or library drive to move “%@” to."),machine.name];
+    void (^handleChoice)(NSModalResponse)=^(NSModalResponse response){
+        if(response!=NSModalResponseOK||!panel.URL){if(completion)completion(NO,nil);return;}
+        NSURL *chosen=panel.URL;
+        NSURL *targetDir=VIMResolveMoveDestinationDirectory(chosen);
+        NSError *dirError=nil;
+        if(![NSFileManager.defaultManager createDirectoryAtURL:targetDir withIntermediateDirectories:YES attributes:nil error:&dirError]) {
+            VIMPresentError(dirError,window);
+            if(completion)completion(NO,dirError);
+            return;
+        }
+        NSURL *currentParent=machine.URL.URLByDeletingLastPathComponent.URLByResolvingSymlinksInPath;
+        if([targetDir.URLByResolvingSymlinksInPath.path isEqual:currentParent.path]) {
+            if(completion)completion(NO,nil);
+            return;
+        }
+        NSString *activeKey=machine.URL.URLByResolvingSymlinksInPath.path;
+        @synchronized(VIMActiveMovePackages()) {
+            if([VIMActiveMovePackages() containsObject:activeKey]){if(completion)completion(NO,nil);return;}
+            [VIMActiveMovePackages() addObject:activeKey];
+        }
+        NSWindow *progressWindow=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,400,126) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        progressWindow.title=VIMLocalized(@"library.moving-vm-title", @"Moving Virtual Machine");
+        progressWindow.releasedWhenClosed=NO;
+        NSTextField *heading=[NSTextField wrappingLabelWithString:[NSString stringWithFormat:VIMLocalized(@"library.moving-vm-detail", @"Moving “%@” to %@…"),machine.name,chosen.lastPathComponent]];
+        heading.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        NSProgressIndicator *indicator=[NSProgressIndicator new];
+        indicator.style=NSProgressIndicatorStyleBar;indicator.indeterminate=YES;[indicator startAnimation:nil];
+        NSTextField *sub=[NSTextField wrappingLabelWithString:VIMLocalized(@"library.moving-vm-wait", @"Wait for the move to finish and keep the destination drive connected.")];
+        sub.font=[NSFont systemFontOfSize:11];sub.textColor=NSColor.secondaryLabelColor;
+        NSStackView *stack=[NSStackView stackViewWithViews:@[heading,indicator,sub]];
+        stack.orientation=NSUserInterfaceLayoutOrientationVertical;stack.alignment=NSLayoutAttributeLeading;stack.spacing=10;
+        stack.translatesAutoresizingMaskIntoConstraints=NO;
+        [progressWindow.contentView addSubview:stack];
+        [NSLayoutConstraint activateConstraints:@[
+            [stack.leadingAnchor constraintEqualToAnchor:progressWindow.contentView.leadingAnchor constant:20],
+            [stack.trailingAnchor constraintEqualToAnchor:progressWindow.contentView.trailingAnchor constant:-20],
+            [stack.topAnchor constraintEqualToAnchor:progressWindow.contentView.topAnchor constant:20],
+            [stack.bottomAnchor constraintLessThanOrEqualToAnchor:progressWindow.contentView.bottomAnchor constant:-16],
+            [indicator.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+            [heading.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+            [sub.widthAnchor constraintEqualToAnchor:stack.widthAnchor]
+        ]];
+        BOOL useSheet=window!=nil&&window.visible;
+        if(useSheet)[window beginSheet:progressWindow completionHandler:nil];
+        else {[progressWindow center];[progressWindow makeKeyAndOrderFront:nil];}
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            NSError *moveError=nil;
+            NSURL *movedURL=[machine movePackageToDirectory:targetDir error:&moveError];
+            dispatch_async(dispatch_get_main_queue(),^{
+                [indicator stopAnimation:nil];
+                if(useSheet)[window endSheet:progressWindow];
+                else [progressWindow orderOut:nil];
+                @synchronized(VIMActiveMovePackages()){[VIMActiveMovePackages() removeObject:activeKey];}
+                if(!movedURL) {
+                    VIMPresentError(moveError,window);
+                    if(completion)completion(NO,moveError);
+                    return;
+                }
+                [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+                if(completion)completion(YES,nil);
+            });
+        });
+    };
+    if(window)[panel beginSheetModalForWindow:window completionHandler:handleChoice];
+    else [panel beginWithCompletionHandler:handleChoice];
+}
+- (void)moveMachineAtURL:(NSURL *)URL fromWindow:(NSWindow *)window {
+    if(!URL.isFileURL)return;
+    VIMMachine *target=nil;
+    if(self.selected&&![self.selected isKindOfClass:VIMUnavailableMac.class]&&
+       [self.selected.URL.URLByResolvingSymlinksInPath.path isEqual:URL.URLByResolvingSymlinksInPath.path]) {
+        target=self.selected;
+    } else {
+        NSError *error=nil;
+        target=[VIMMachine loadURL:URL error:&error];
+        if(!target){VIMPresentError(error,window?:self.view.window);return;}
+    }
+    [VIMLibraryViewController moveMachine:target fromWindow:window?:self.view.window completion:^(BOOL moved,NSError *error){
+        (void)error;
+        if(moved)[self reloadLibrary];
+    }];
+}
+- (void)moveSelectedMachine:(id)sender {
+    (void)sender;
+    if(!self.selected||[self.selected isKindOfClass:VIMUnavailableMac.class])return;
+    [self moveMachineAtURL:self.selected.URL fromWindow:self.view.window];
 }
 - (void)renameMachine:(id)sender {
     VIMMachine *machine=self.selected;if(!machine)return;
@@ -777,7 +967,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         if(response!=NSAlertSecondButtonReturn)return;
         void (^forget)(void)=^{
             NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
-            NSMutableDictionary *known=[[defaults dictionaryForKey:self.catalogKey] mutableCopy];[known removeObjectForKey:machine.URL.path];[defaults setObject:known?:@{} forKey:self.catalogKey];
+            [self forgetKnownPath:machine.URL.path];
             for(NSString *key in @[@"VIMRegisteredPackages",self.orderKey]){NSMutableArray *paths=[[defaults arrayForKey:key] mutableCopy];[paths removeObject:machine.URL.path];if(paths)[defaults setObject:paths forKey:key];}
             [self reloadLibrary];
         };
@@ -805,7 +995,23 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         item.image=[NSImage imageWithSystemSymbolName:paused?@"play.fill":@"pause.fill" accessibilityDescription:item.title];
         return running;
     }
-    if(item.action==@selector(removeSelectedMachine:))return self.selected!=nil&&![VIMSession isRunningMachine:self.selected];
+    if(item.action==@selector(startSelectedMachineToBootMenu:)) {
+        return self.selected!=nil&&![self.selected isKindOfClass:VIMUnavailableMac.class]&&self.selected.windowsGuest&&![VIMSession isRunningMachine:self.selected];
+    }
+    if(item.action==@selector(moveSelectedMachine:)) {
+        return self.selected!=nil&&![self.selected isKindOfClass:VIMUnavailableMac.class]&&
+            ![VIMSession isRunningMachine:self.selected]&&
+            ![VIMDiskMaintenance isMaintainingPackage:self.selected.URL]&&
+            ![VIMSnapshotManager isBusyForPackage:self.selected.URL]&&
+            ![VIMLibraryViewController isMovingPackageURL:self.selected.URL];
+    }
+    if(item.action==@selector(removeSelectedMachine:)) {
+        return self.selected!=nil&&![VIMSession isRunningMachine:self.selected]&&
+            ([self.selected isKindOfClass:VIMUnavailableMac.class]||
+             (![VIMDiskMaintenance isMaintainingPackage:self.selected.URL]&&
+              ![VIMSnapshotManager isBusyForPackage:self.selected.URL]&&
+              ![VIMLibraryViewController isMovingPackageURL:self.selected.URL]));
+    }
     return YES;
 }
 @end

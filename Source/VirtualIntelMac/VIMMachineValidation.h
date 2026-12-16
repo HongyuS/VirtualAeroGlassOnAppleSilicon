@@ -53,9 +53,11 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"X87Mode": SettingChoice(@[@"accurate", @"balanced", @"fast"]),
             @"MouseRegionAccommodation": SettingChoice(@[@"automatic", @"on", @"off"]),
             @"InputReleaseShortcut": SettingChoice(@[@"command-option", @"control-option"]),
+            @"WindowsKeyboardMapping": SettingChoice(@[@"default", @"swap", @"command-to-control"]),
             @"NetworkMode": SettingChoice(@[@"shared", @"host", @"bridged"]),
             @"BridgeInterface": SettingText(64),
             @"NetworkConnected": flag,
+            @"ModernHTTPSEnabled": flag,
             @"MACAddress": ^BOOL(id value, NSString *guest) {
                 return [value isKindOfClass:NSString.class] && (![value length] || VIMNetworkMACAddressIsValid(value));
             },
@@ -76,11 +78,15 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"DisplayMode": SettingChoice(@[@"retina", @"scaled", @"space"]),
             @"DisplayScalingFilter": SettingChoice(@[@"linear", @"nearest"]),
             @"DynamicResolutionEnabled": flag,
+            @"AutoDisplayScalingEnabled": flag,
+            @"AutoFitWidth": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 8192); },
+            @"AutoFitHeight": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 8192); },
             @"DisplayRefreshRate": SettingChoice(@[@"auto", @"60", @"75", @"90", @"120", @"144"]),
             @"NeptuneBackend": SettingChoice(@[@"dxmt", @"d3dmetal"]),
             @"AudioOutputDevice": SettingText(1024), @"AudioInputDevice": SettingText(1024),
             @"AudioEnabled": flag, @"RetinaEnabled": flag, @"ClipboardEnabled": flag,
             @"PassthroughOpenGLEnabled": flag, @"PassPowerStatus": flag,
+            @"DismissedGuestToolsVersion": SettingText(256),
         };
     });
     return rules;

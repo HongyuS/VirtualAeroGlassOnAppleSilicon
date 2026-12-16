@@ -113,6 +113,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 @property(nonatomic, strong) NSButton *autoDetectButton;
 @property(nonatomic, strong) NSButton *selfTestButton;
 @property(nonatomic, strong) NSButton *removeButton;
+@property(nonatomic, strong) NSButton *openDownloadsButton;
 @property(nonatomic, strong) NSButton *closeButton;
 @property(nonatomic, strong) NSProgressIndicator *spinner;
 @property(nonatomic, strong) NSTextField *footerStatusLabel;
@@ -190,7 +191,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 
     NSTextField *titleLabel = [NSTextField labelWithString:VIMLocalized(@"d3dmetal.setup.header-title", @"Apple D3DMetal")];
     titleLabel.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
-    NSTextField *subtitleLabel = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.header-subtitle", @"Optional ARM64 backend for faster DirectX 11. Built-in DXMT remains the default.")];
+    NSTextField *subtitleLabel = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.header-subtitle", @"Built-in DXMT Neptune is the default high-performance DirectX 9–11 backend. Apple D3DMetal 4.0b4+ is an optional Apple-supplied alternative backend for compatibility and testing on macOS 27+.")];
     subtitleLabel.font = [NSFont systemFontOfSize:12];
     subtitleLabel.textColor = NSColor.secondaryLabelColor;
 
@@ -295,6 +296,9 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     self.autoDetectButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.auto-detect", @"Auto-Detect") target:self action:@selector(autoDetect:)];
     self.selfTestButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.run-selftest", @"Run Self-Test") target:self action:@selector(runSelfTest:)];
     self.removeButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.remove", @"Remove") target:self action:@selector(removeConfiguration:)];
+    self.openDownloadsButton = [NSButton buttonWithTitle:VIMLocalized(@"d3dmetal.setup.open-apple-downloads", @"Open Apple Developer Downloads…") target:self action:@selector(openAppleDeveloperDownloads:)];
+    self.openDownloadsButton.image = [NSImage imageWithSystemSymbolName:@"arrow.up.right.square" accessibilityDescription:nil];
+    self.openDownloadsButton.imagePosition = NSImageLeading;
 
     NSStackView *primaryActions = [NSStackView stackViewWithViews:@[self.importDMGButton, self.chooseFrameworkButton, self.autoDetectButton]];
     primaryActions.spacing = 8;
@@ -303,7 +307,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 
     NSView *actionSpacer = [NSView new];
     [actionSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSStackView *secondaryActions = [NSStackView stackViewWithViews:@[self.selfTestButton, self.removeButton, actionSpacer]];
+    NSStackView *secondaryActions = [NSStackView stackViewWithViews:@[self.selfTestButton, self.removeButton, actionSpacer, self.openDownloadsButton]];
     secondaryActions.spacing = 8;
     secondaryActions.alignment = NSLayoutAttributeCenterY;
     secondaryActions.translatesAutoresizingMaskIntoConstraints = NO;
@@ -532,7 +536,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 
     if (!self.busy) {
         self.footerStatusLabel.stringValue = v.valid
-            ? VIMLocalized(@"d3dmetal.setup.footer.ready", @"Ready. Select Apple D3DMetal in a VM’s Display settings to use it.")
+            ? VIMLocalized(@"d3dmetal.setup.footer.ready", @"Ready. Select Apple D3DMetal in a VM’s Graphics settings to use it.")
             : VIMLocalized(@"d3dmetal.setup.footer.invalid", @"Unavailable. Windows VMs will use built-in DXMT.");
     }
     [self updateButtons];
@@ -683,12 +687,16 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         if (incompatibleSummary.length) {
             alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@",
                                      incompatibleSummary,
-                                     VIMLocalized(@"d3dmetal.setup.detect.import-hint", @"Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import from Apple DMG…")];
+                                     VIMLocalized(@"d3dmetal.setup.detect.import-hint", @"Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import DMG…")];
         } else {
-            alert.informativeText = VIMLocalized(@"d3dmetal.setup.detect.none-detail", @"No local D3DMetal.framework was found in standard paths. Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import from Apple DMG…");
+            alert.informativeText = VIMLocalized(@"d3dmetal.setup.detect.none-detail", @"No local D3DMetal.framework was found in standard paths. Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import DMG…");
         }
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
-        VIMPresentAlert(alert, self.window, nil);
+        [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.setup.open-apple-downloads", @"Open Apple Developer Downloads…")];
+        __weak typeof(self) weakSelf = self;
+        VIMPresentAlert(alert, self.window, ^(NSModalResponse resp) {
+            if (resp == NSAlertSecondButtonReturn) [weakSelf openAppleDeveloperDownloads:nil];
+        });
         return;
     }
 
@@ -777,6 +785,12 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         weakSelf.lastSelfTest = nil;
         [weakSelf refreshStatus];
     });
+}
+
+- (void)openAppleDeveloperDownloads:(id)sender {
+    (void)sender;
+    NSURL *url = [NSURL URLWithString:@"https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit"];
+    if (url) [NSWorkspace.sharedWorkspace openURL:url];
 }
 
 - (void)closeWindow:(id)sender {

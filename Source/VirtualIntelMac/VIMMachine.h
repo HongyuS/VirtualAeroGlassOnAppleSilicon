@@ -6,6 +6,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// (NSSet) and Changes (NSDictionary) to refresh only the affected controls.
 FOUNDATION_EXPORT NSNotificationName const VIMMachineSettingsChanged;
 
+/// Delivered on the main thread when the user asks to start a stopped Windows
+/// VM directly into the SeaBIOS boot menu (object: VIMMachine, userInfo may
+/// contain @"Window": NSWindow).
+FOUNDATION_EXPORT NSNotificationName const VIMMachineStartToBootMenuNotification;
+
 typedef NS_ENUM(NSUInteger, VIMSettingsState) {
     VIMSettingsRejected,
     VIMSettingsQueued,
@@ -32,6 +37,20 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 @property(nonatomic, readonly) BOOL windowsGuest;
 /// DirectX host backend for Windows guests: @"dxmt" (built-in default) or @"d3dmetal" (optional).
 @property(nonatomic, readonly) NSString *neptuneBackend;
+/// Windows keyboard mapping policy: @"default", @"swap", or @"command-to-control".
+@property(nonatomic, readonly) NSString *windowsKeyboardMapping;
+/// Whether full Retina pixel density is enabled for this VM.
+@property(nonatomic, readonly) BOOL retinaEnabled;
+/// Whether Windows DPI scaling is automatically adjusted for Retina displays.
+@property(nonatomic, readonly) BOOL autoDisplayScalingEnabled;
+/// Persisted Auto-Fit target logical width in points (0 when unset).
+@property(nonatomic, readonly) NSInteger autoFitWidth;
+/// Persisted Auto-Fit target logical height in points (0 when unset).
+@property(nonatomic, readonly) NSInteger autoFitHeight;
+/// Whether modern HTTPS (TLS 1.2 + updated root certificates) is enabled.
+@property(nonatomic, readonly) BOOL modernHTTPSEnabled;
+/// Per-VM dismissed Guest Tools update signature, or nil if none dismissed.
+@property(nonatomic, readonly, nullable) NSString *dismissedGuestToolsVersion;
 /// PassthroughOpenGL family; independent of developer instrumentation flags.
 @property(nonatomic, readonly) BOOL preMetalGuest;
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;
@@ -85,6 +104,8 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 /// Called under the session lock before launch. Preserve updater software video
 /// across its reboots until freshly published support for the new OS is ready.
 - (BOOL)prepareUpdaterDisplayForBoot:(NSError **)error;
++ (nullable NSString *)resolvedQemuImgPath;
++ (nullable NSURL *)resolvedQemuImgURL;
 + (nullable instancetype)loadURL:(NSURL *)URL error:(NSError **)error;
 + (nullable instancetype)importDisk:(NSURL *)disk guest:(NSString *)guest name:(NSString *)name
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram
@@ -107,6 +128,14 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 + (nullable instancetype)publishHostInstallJob:(NSURL *)job library:(NSURL *)library guest:(NSString *)guest
     name:(NSString *)name cores:(NSUInteger)cores memoryMiB:(NSUInteger)memory error:(NSError **)error;
 - (BOOL)rename:(NSString *)name error:(NSError **)error;
+/// Moves a stopped VM package into destinationDirectory (atomic rename on the
+/// same volume; copy, verify, publish, and remove across volumes). Updates URL
+/// and library catalogs on success and returns the new package URL.
+- (nullable NSURL *)movePackageToDirectory:(NSURL *)destinationDirectory error:(NSError **)error;
+/// Enlarges a stopped VM's primary QCOW2 disk to newSizeGiB (shrinking is
+/// refused, and disks with snapshots are refused). Updates DiskGiB in
+/// Machine.plist and posts VIMMachineSettingsChanged on success.
+- (BOOL)resizePrimaryDiskToGiB:(NSUInteger)newSizeGiB qemuImgPath:(nullable NSString *)qemuImgPath error:(NSError **)error;
 - (VIMSettingsResult *)saveSettingsWithResult:(NSDictionary *)settings;
 - (BOOL)saveSettings:(NSDictionary *)settings error:(NSError **)error;
 /// Pre-first-boot, non-secret policy only; credentials stay private on the host.

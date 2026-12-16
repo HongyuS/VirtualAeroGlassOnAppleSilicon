@@ -139,7 +139,7 @@
     self.updateChecker.runningMachineNames = ^NSArray<NSString *> * { return VIMSession.runningMachineNames; };
     self.updateChecker.requestShutdownAll = ^{ [VIMSession requestShutdownAll]; };
     self.updateChecker.hasActiveMaintenance = ^BOOL {
-        return [VIMDiskMaintenance hasActiveOperation] || [VIMSnapshotManager hasActiveOperation] || VIMNewMachineWindow.isCreating;
+        return [VIMDiskMaintenance hasActiveOperation] || [VIMSnapshotManager hasActiveOperation] || [VIMLibraryViewController hasActiveMoveOperation] || VIMNewMachineWindow.isCreating;
     };
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateResultChanged:) name:@"VIMUpdateResultChanged" object:nil];
     if (!self.window) self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 920, 560)
@@ -313,7 +313,7 @@
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    if([VIMDiskMaintenance hasActiveOperation]||[VIMSnapshotManager hasActiveOperation])return NSTerminateCancel;
+    if([VIMDiskMaintenance hasActiveOperation]||[VIMSnapshotManager hasActiveOperation]||[VIMLibraryViewController hasActiveMoveOperation])return NSTerminateCancel;
     if(self.quitConfirmationPending)return NSTerminateCancel;
     if(VIMNewMachineWindow.isCreating) {
         self.quitApproved=NO;
@@ -652,7 +652,10 @@
 - (void)updateResultChanged:(NSNotification *)notification {
     self.updateResult.stringValue=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@"";
 }
-- (void)revealLibrary:(id)sender {[NSWorkspace.sharedWorkspace openURL:VIMLibraryLocation.rootURL];}
+- (void)revealLibrary:(id)sender {
+    NSURL *target=self.settingsWindow.visible?[self selectedSettingsLibraryURL]:VIMLibraryLocation.rootURL;
+    [NSWorkspace.sharedWorkspace openURL:target];
+}
 - (void)toggleAutomaticUpdates:(NSMenuItem *)sender {
     BOOL enabled = ![NSUserDefaults.standardUserDefaults boolForKey:@"VIMAutomaticUpdateChecks"];
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMAutomaticUpdateChecks"];

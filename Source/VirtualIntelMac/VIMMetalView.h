@@ -1,6 +1,11 @@
 #import <Cocoa/Cocoa.h>
 #import <IOSurface/IOSurface.h>
 NS_ASSUME_NONNULL_BEGIN
+typedef NS_ENUM(NSInteger, VIMWindowsKeyboardMapping) {
+    VIMWindowsKeyboardMappingDefault = 0,
+    VIMWindowsKeyboardMappingSwapCommandControl = 1,
+    VIMWindowsKeyboardMappingCommandToControl = 2,
+};
 /// Shared PVG frame consumer. Caller retains frame ownership until completion.
 @interface VIMMetalView : NSView
 @property(nonatomic, copy, nullable) void (^inputHandler)(NSArray<NSDictionary *> *events);
@@ -26,6 +31,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL releaseWithControlOption;
 /// The boot's virtual ISO identity uses Apple's USB-to-ADB position swap.
 @property(nonatomic) BOOL appleISOKeyboard;
+/// Windows modifier remapping strategy (Default, Swap Command <-> Control, or Command -> Control).
+@property(nonatomic) VIMWindowsKeyboardMapping windowsKeyboardMapping;
+/// Last known guest Caps Lock latch state used to keep host and guest Caps Lock aligned.
+@property(nonatomic) BOOL guestCapsLockState;
+/// Reconcile guest Caps Lock latch state with host NSEventModifierFlags when input is captured.
+- (void)syncCapsLockIfNeededWithFlags:(NSEventModifierFlags)flags;
 /// Lion (10.7) and newer default to Natural Scrolling inside the guest OS;
 /// Tiger/Leopard/Snow Leopard and Windows do not apply Natural Scrolling in the guest.
 @property(nonatomic) BOOL guestHasNaturalScrolling;
