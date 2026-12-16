@@ -433,6 +433,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL pointerDeviceSynced;
 @property NSUInteger inputGeneration;
 @property NSMutableArray<dispatch_block_t> *inputWaitingForPointer;
+@property VIMInputCoalescer *inputCoalescer;
 @property BOOL closeAfterShutdown;
 @property NSTimeInterval lastThumbnailCaptureUptime;
 @property NSTimer *thumbnailTimer;
@@ -451,6 +452,229 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSMutableDictionary<NSNumber *,NSDictionary *> *additionalMedia;
 @property NSMutableSet<NSNumber *> *imageDevices;
 @end
+
+@interface VIMInputCoalescer ()
+@property(nonatomic, readwrite) NSUInteger inFlightCount;
+@property(nonatomic) NSTimeInterval lastDispatchTime;
+@property(nonatomic) BOOL hasPendingAbsX;
+@property(nonatomic) BOOL hasPendingAbsY;
+@property(nonatomic) int64_t pendingAbsX;
+@property(nonatomic) int64_t pendingAbsY;
+@property(nonatomic) BOOL hasPendingRel;
+@property(nonatomic) int64_t pendingRelX;
+@property(nonatomic) int64_t pendingRelY;
+@property(nonatomic, strong, nullable) NSTimer *flushTimer;
+@end
+
+@implementation VIMInputCoalescer
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _minDispatchInterval = 0.008;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_flushTimer invalidate];
+    _flushTimer = nil;
+}
+
+- (NSTimeInterval)currentTime {
+    return self.clockProvider ? self.clockProvider() : CACurrentMediaTime();
+}
+
+- (BOOL)hasPendingPointerMove {
+    NSAssert(NSThread.isMainThread, @"VIMInputCoalescer -hasPendingPointerMove must run on main thread");
+    return self.hasPendingAbsX || self.hasPendingAbsY || self.hasPendingRel;
+}
+
++ (BOOL)isPureAxisEvents:(NSArray<NSDictionary *> *)events type:(NSString *)expectedType {
+    if (!events.count) return NO;
+    for (NSDictionary *ev in events) {
+        if (![ev isKindOfClass:NSDictionary.class]) return NO;
+        if (![ev[@"type"] isEqual:expectedType]) return NO;
+        NSDictionary *data = ev[@"data"];
+        if (![data isKindOfClass:NSDictionary.class]) return NO;
+        NSString *axis = data[@"axis"];
+        if (![axis isEqual:@"x"] && ![axis isEqual:@"y"]) return NO;
+        if (![data[@"value"] isKindOfClass:NSNumber.class]) return NO;
+    }
+    return YES;
+}
+
+- (NSMutableArray<NSDictionary *> *)takePendingMoveEvents {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    if (self.hasPendingAbsX) {
+        [out addObject:@{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @(self.pendingAbsX)}}];
+        self.hasPendingAbsX = NO;
+    }
+    if (self.hasPendingAbsY) {
+        [out addObject:@{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @(self.pendingAbsY)}}];
+        self.hasPendingAbsY = NO;
+    }
+    if (self.hasPendingRel) {
+        if (self.pendingRelX != 0) {
+            [out addObject:@{@"type": @"rel", @"data": @{@"axis": @"x", @"value": @(self.pendingRelX)}}];
+        }
+        if (self.pendingRelY != 0) {
+            [out addObject:@{@"type": @"rel", @"data": @{@"axis": @"y", @"value": @(self.pendingRelY)}}];
+        }
+        self.hasPendingRel = NO;
+        self.pendingRelX = 0;
+        self.pendingRelY = 0;
+    }
+    return out;
+}
+
+- (void)dispatchBatch:(NSArray<NSDictionary *> *)batch {
+    if (!batch.count) return;
+    [self.flushTimer invalidate];
+    self.flushTimer = nil;
+    self.lastDispatchTime = [self currentTime];
+    void (^handler)(NSArray<NSDictionary *> *, void (^)(void)) = self.dispatchHandler;
+    if (!handler) return;
+    self.inFlightCount++;
+    __weak VIMInputCoalescer *weakSelf = self;
+    __block BOOL finished = NO;
+    void (^done)(void) = ^{
+        void (^finishOnMain)(void) = ^{
+            if (finished) return;
+            finished = YES;
+            VIMInputCoalescer *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (strongSelf.inFlightCount > 0) strongSelf.inFlightCount--;
+            if (strongSelf.inFlightCount == 0 && strongSelf.hasPendingPointerMove) {
+                NSTimeInterval now = [strongSelf currentTime];
+                if (strongSelf.minDispatchInterval <= 0 ||
+                    (now - strongSelf.lastDispatchTime) >= strongSelf.minDispatchInterval) {
+                    [strongSelf flushPendingMoveNow];
+                } else {
+                    [strongSelf scheduleFlushTimerAt:now];
+                }
+            }
+        };
+        if (NSThread.isMainThread) {
+            finishOnMain();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), finishOnMain);
+        }
+    };
+    handler(batch, done);
+}
+
+- (void)scheduleFlushTimerAt:(NSTimeInterval)now {
+    if (self.flushTimer || !self.hasPendingPointerMove) return;
+    NSTimeInterval remaining = self.minDispatchInterval - (now - self.lastDispatchTime);
+    if (remaining < 0.001) remaining = 0.001;
+    __weak VIMInputCoalescer *weakSelf = self;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:remaining repeats:NO block:^(NSTimer *t) {
+        (void)t;
+        VIMInputCoalescer *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.flushTimer = nil;
+        if (strongSelf.inFlightCount == 0 && strongSelf.hasPendingPointerMove) {
+            [strongSelf flushPendingMoveNow];
+        }
+    }];
+    self.flushTimer = timer;
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)flushPendingMoveNow {
+    [self.flushTimer invalidate];
+    self.flushTimer = nil;
+    NSArray<NSDictionary *> *pending = [self takePendingMoveEvents];
+    if (pending.count) {
+        [self dispatchBatch:pending];
+    }
+}
+
+- (void)flushNow {
+    NSAssert(NSThread.isMainThread, @"VIMInputCoalescer -flushNow must run on main thread");
+    [self flushPendingMoveNow];
+}
+
+- (void)enqueueEvents:(NSArray<NSDictionary *> *)events {
+    NSAssert(NSThread.isMainThread, @"VIMInputCoalescer -enqueueEvents: must run on main thread");
+    if (!events.count) return;
+    if ([self.class isPureAxisEvents:events type:@"abs"]) {
+        if (self.hasPendingRel) {
+            [self flushPendingMoveNow];
+        }
+        for (NSDictionary *ev in events) {
+            NSDictionary *data = ev[@"data"];
+            int64_t val = [data[@"value"] longLongValue];
+            if ([data[@"axis"] isEqual:@"x"]) {
+                self.pendingAbsX = val;
+                self.hasPendingAbsX = YES;
+            } else {
+                self.pendingAbsY = val;
+                self.hasPendingAbsY = YES;
+            }
+        }
+        NSTimeInterval now = [self currentTime];
+        if (self.inFlightCount == 0 &&
+            (self.minDispatchInterval <= 0 ||
+             self.lastDispatchTime <= 0 ||
+             (now - self.lastDispatchTime) >= self.minDispatchInterval)) {
+            [self flushPendingMoveNow];
+        } else if (self.inFlightCount == 0) {
+            [self scheduleFlushTimerAt:now];
+        }
+        return;
+    }
+    if ([self.class isPureAxisEvents:events type:@"rel"]) {
+        if (self.hasPendingAbsX || self.hasPendingAbsY) {
+            [self flushPendingMoveNow];
+        }
+        for (NSDictionary *ev in events) {
+            NSDictionary *data = ev[@"data"];
+            int64_t val = [data[@"value"] longLongValue];
+            if ([data[@"axis"] isEqual:@"x"]) {
+                self.pendingRelX += val;
+            } else {
+                self.pendingRelY += val;
+            }
+            self.hasPendingRel = YES;
+        }
+        NSTimeInterval now = [self currentTime];
+        if (self.inFlightCount == 0 &&
+            (self.minDispatchInterval <= 0 ||
+             self.lastDispatchTime <= 0 ||
+             (now - self.lastDispatchTime) >= self.minDispatchInterval)) {
+            [self flushPendingMoveNow];
+        } else if (self.inFlightCount == 0) {
+            [self scheduleFlushTimerAt:now];
+        }
+        return;
+    }
+    // Discrete event (btn / key / wheel / mixed): flush any pending pointer
+    // move strictly BEFORE the discrete event with zero coordinate skew.
+    [self.flushTimer invalidate];
+    self.flushTimer = nil;
+    NSMutableArray<NSDictionary *> *batch = [self takePendingMoveEvents];
+    [batch addObjectsFromArray:events];
+    [self dispatchBatch:batch];
+}
+
+- (void)reset {
+    NSAssert(NSThread.isMainThread, @"VIMInputCoalescer -reset must run on main thread");
+    [self.flushTimer invalidate];
+    self.flushTimer = nil;
+    self.hasPendingAbsX = NO;
+    self.hasPendingAbsY = NO;
+    self.pendingAbsX = 0;
+    self.pendingAbsY = 0;
+    self.hasPendingRel = NO;
+    self.pendingRelX = 0;
+    self.pendingRelY = 0;
+    self.inFlightCount = 0;
+    self.lastDispatchTime = 0;
+}
+
+@end
+
 @implementation VIMSession
 + (void)initialize {
     if(self!=VIMSession.class)return;
@@ -1089,6 +1313,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.displayView.relativeMouseSupported=[self supportsRelativeMouse];
     self.inputGeneration++;
     self.inputWaitingForPointer=nil;
+    [self.inputCoalescer reset];self.inputCoalescer=nil;
     self.statusPending=NO;
     self.pointerDeviceSynced=NO;
     if(VIMDragAndDropEnabled()) {
@@ -2189,6 +2414,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.displayView.releaseWithControlOption=![session.machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
         if(!failure) {
             session.displayView.relativeMouseModeObserver=^{
+                [weakSelf.inputCoalescer flushNow];
                 [weakSelf retirePointerSelection];
                 [weakSelf selectPointerDevice];
                 [weakSelf installWindowControls:weakSelf.task.running];
@@ -2746,7 +2972,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             ![@[@"abs",@"btn",@"key"] containsObject:event[@"type"]]||![event[@"data"] isKindOfClass:NSDictionary.class]) {
             finish(@{@"Error":@"Invalid guest input event."});return;
         }
-        self.displayView.inputHandler(events);finish(@{@"Queued":@YES});return;
+        self.displayView.inputHandler(events);[self.inputCoalescer flushNow];finish(@{@"Queued":@YES});return;
     }
     if([command[@"Action"] isEqual:@"input-sequence"]) {
         NSArray *steps=command[@"Steps"];
@@ -2793,7 +3019,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             for(NSString *code in heldKeys)[cleanup addObject:@{@"type":@"key",@"data":@{@"down":@NO,@"key":@{@"type":@"qcode",@"data":code}}}];
             for(NSString *btn in heldButtons)[cleanup addObject:@{@"type":@"btn",@"data":@{@"button":btn,@"down":@NO}}];
             [heldKeys removeAllObjects];[heldButtons removeAllObjects];
-            if(cleanup.count)view.inputHandler(cleanup);
+            if(cleanup.count){view.inputHandler(cleanup);[weakSelf.inputCoalescer flushNow];}
         };
         void (^execOne)(NSUInteger)=^(NSUInteger index){
             if(completed)return;
@@ -2822,6 +3048,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 }
             }
             handler(events);
+            [session.inputCoalescer flushNow];
             if(index+1>=validated.count) {
                 completed=YES;
                 runStep=nil;
@@ -3987,11 +4214,35 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     sendInput();
 }
+- (void)updateInputCoalescerInterval {
+    if(!self.inputCoalescer)return;
+    uint32_t mhz=60000u;
+    VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&mhz);
+    double hostHz=(double)mhz/1000.0;
+    if(hostHz>=24.0&&hostHz<=240.0) {
+        self.inputCoalescer.minDispatchInterval=MAX(0.004,MIN(0.0167,1.0/hostHz));
+    }
+}
+- (VIMInputCoalescer *)ensureInputCoalescer {
+    if(!self.inputCoalescer) {
+        VIMInputCoalescer *coalescer=[VIMInputCoalescer new];
+        self.inputCoalescer=coalescer;
+        [self updateInputCoalescerInterval];
+        __weak VIMSession *weakSelf=self;
+        coalescer.dispatchHandler=^(NSArray<NSDictionary *> *dispatchEvents,void (^done)(void)){
+            VIMSession *session=weakSelf;
+            if(!session){done();return;}
+            [session dispatchInputEvents:dispatchEvents observer:nil done:done];
+        };
+    }
+    return self.inputCoalescer;
+}
 - (void)installInputHandler {
     __weak VIMSession *weakSelf=self;
+    VIMInputCoalescer *coalescer=[self ensureInputCoalescer];
     self.displayView.inputHandler=^(NSArray *events){
         VIMSession *session=weakSelf;
-        if(!session||!session.task.running)return;
+        if(!session||!session.task.running||session.inputCoalescer!=coalescer)return;
         if([session.lastRunState isEqual:@"suspended"]) {
             if(session.wakePending)return;
             session.wakePending=YES;
@@ -4026,7 +4277,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(calibrated)events=calibrated;
         }
         void (^observer)(CFTimeInterval,NSError *)=session.displayView.diagnosticInputObserver;
-        [session dispatchInputEvents:events observer:observer done:nil];
+        if(observer) {
+            // Preserve 1:1 immediate dispatch for diagnostic input observers
+            // without coalescing, delay, or coordinate skew.
+            [coalescer flushNow];
+            [session dispatchInputEvents:events observer:observer done:nil];
+            return;
+        }
+        [coalescer enqueueEvents:events];
     };
 }
 - (void)refreshRunState {
@@ -4471,6 +4729,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return (mhz+500)/1000;
 }
 - (void)syncWindowsRefreshRate {
+    [self updateInputCoalescerInterval];
     if(!self.machine.windowsGuest||!self.task.running)return;
     uint32_t mhz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
     self.displayView.targetRefreshRateHz=(mhz+500)/1000;
@@ -5535,6 +5794,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.resizeTimer invalidate];self.resizeTimer=nil;
     self.inputGeneration++;
     self.inputWaitingForPointer=nil;
+    [self.inputCoalescer reset];self.inputCoalescer=nil;
     self.statusPending=NO;
     self.pointerDeviceSynced=NO;
     self.displayView.inputHandler=nil;

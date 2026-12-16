@@ -271,6 +271,78 @@ int main(void) { @autoreleasepool {
               "Previous pointer query cannot target a restarted guest after cleanUp");
         CheckFreshKey(view, nextControl);
 
+        // 6) H9+H5 integration: pending coalesced abs + fast click while query-mice is pending
+        {
+            VIMInputCoalescer *sessionCoalescer = [session valueForKey:@"inputCoalescer"];
+            [sessionCoalescer reset];
+            __block NSTimeInterval t = 100.0;
+            sessionCoalescer.clockProvider = ^{ return t; };
+            sessionCoalescer.minDispatchInterval = 0.008;
+            [session setValue:@NO forKey:@"pointerDeviceSynced"];
+            [nextControl.commands removeAllObjects];
+            nextControl.mockMice = ctl.mockMice;
+            // First abs dispatches immediately
+            view.inputHandler(@[
+                @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @100}},
+                @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @200}},
+            ]);
+            // Second abs within interval buffers in coalescer
+            t += 0.001;
+            view.inputHandler(@[
+                @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @777}},
+                @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @888}},
+            ]);
+            CHECK(sessionCoalescer.hasPendingPointerMove, "Rapid second abs must buffer in session coalescer");
+            nextControl.holdCommand = @"query-mice";
+            view.inputHandler(@[LeftButton(YES)]);
+            view.inputHandler(@[LeftButton(NO)]);
+            [nextControl replyWithError:nil];
+            // Expect: [0] initial abs, [1] query-mice, [2] mouse_set, [3] [abs(777,888), btn down], [4] [btn up]
+            CHECK(nextControl.commands.count == 5 &&
+                  [nextControl.commands[1][@"command"] isEqual:@"query-mice"] &&
+                  [nextControl.commands[2][@"command"] isEqual:@"human-monitor-command"] &&
+                  [nextControl.commands[3][@"arguments"][@"events"] count] == 3 &&
+                  [nextControl.commands[3][@"arguments"][@"events"][0][@"data"][@"value"] isEqual:@777] &&
+                  [nextControl.commands[3][@"arguments"][@"events"][2] isEqual:LeftButton(YES)] &&
+                  [nextControl.commands[4][@"arguments"][@"events"] isEqual:@[LeftButton(NO)]] &&
+                  sessionCoalescer.inFlightCount == 0 && !sessionCoalescer.hasPendingPointerMove,
+                  "Pending coalesced abs must flush strictly before fast click behind pointer sync");
+
+            // 7) diagnosticInputObserver bypass: every rapid abs event must dispatch 1:1 immediately
+            [nextControl.commands removeAllObjects];
+            // Seed a pending normal AppKit abs move first
+            t += 0.020;
+            view.inputHandler(@[
+                @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @10}},
+                @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @20}},
+            ]);
+            t += 0.001;
+            view.inputHandler(@[
+                @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @30}},
+                @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @40}},
+            ]);
+            CHECK(sessionCoalescer.hasPendingPointerMove && nextControl.commands.count == 1,
+                  "Normal AppKit abs move buffers prior to diagnostic burst");
+            __block NSUInteger observerReplies = 0;
+            void (^diagObserver)(CFTimeInterval, NSError *) = ^(CFTimeInterval queued, NSError *err) {
+                (void)queued; (void)err;
+                observerReplies++;
+            };
+            for (int i = 0; i < 50; i++) {
+                t += 0.0005;
+                view.diagnosticInputObserver = diagObserver;
+                view.inputHandler(@[
+                    @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @(1000 + i)}},
+                    @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @(2000 + i)}},
+                ]);
+                view.diagnosticInputObserver = nil;
+            }
+            // Commands: 1 initial normal + 1 flushed pending normal + 50 diagnostic = 52
+            CHECK(observerReplies == 50 && nextControl.commands.count == 52 && !sessionCoalescer.hasPendingPointerMove,
+                  "diagnosticInputObserver must bypass coalescing 1:1 (replies=%lu cmds=%lu)",
+                  (unsigned long)observerReplies, (unsigned long)nextControl.commands.count);
+        }
+
         task.running = NO;
         [session setValue:nil forKey:@"task"];
         [session setValue:nil forKey:@"control"];
@@ -278,10 +350,240 @@ int main(void) { @autoreleasepool {
         [win orderOut:nil];
     }
 
+    // --- H9: VIMInputCoalescer unit tests + 10,000-event stress burst ---
+    {
+        __block NSTimeInterval mockNow = 100.0;
+        NSMutableArray<NSArray<NSDictionary *> *> *batches = [NSMutableArray array];
+        NSMutableArray<void (^)(void)> *pendingDone = [NSMutableArray array];
+
+        VIMInputCoalescer *coalescer = [VIMInputCoalescer new];
+        coalescer.minDispatchInterval = 0.008;
+        coalescer.clockProvider = ^NSTimeInterval { return mockNow; };
+        coalescer.dispatchHandler = ^(NSArray<NSDictionary *> *evBatch, void (^done)(void)) {
+            [batches addObject:evBatch];
+            [pendingDone addObject:[done copy]];
+        };
+
+        // 1) Pure abs moves coalesce cleanly while in-flight / within interval
+        [coalescer enqueueEvents:@[
+            @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @100}},
+            @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @200}},
+        ]];
+        CHECK(batches.count == 1 && coalescer.inFlightCount == 1,
+              "First abs move must dispatch immediately (batches=%lu inFlight=%lu)",
+              (unsigned long)batches.count, (unsigned long)coalescer.inFlightCount);
+
+        for (int i = 1; i <= 100; i++) {
+            mockNow += 0.0005;
+            [coalescer enqueueEvents:@[
+                @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @(100 + i)}},
+                @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @(200 + i * 2)}},
+            ]];
+        }
+        CHECK(batches.count == 1 && coalescer.hasPendingPointerMove,
+              "100 high-frequency abs moves while in-flight must coalesce into 1 pending move");
+
+        mockNow += 0.020;
+        void (^done1)(void) = pendingDone.firstObject;
+        [pendingDone removeObjectAtIndex:0];
+        done1();
+        CHECK(batches.count == 2 &&
+              [batches[1][0][@"data"][@"value"] isEqual:@200] &&
+              [batches[1][1][@"data"][@"value"] isEqual:@400],
+              "Coalesced abs move must flush latest coordinates (200, 400)");
+        pendingDone.firstObject();
+        [pendingDone removeAllObjects];
+        CHECK(coalescer.inFlightCount == 0 && !coalescer.hasPendingPointerMove, "Coalescer idle after drain");
+
+        // 2) Pure rel moves accumulate dx/dy without loss
+        [batches removeAllObjects];
+        mockNow += 0.020;
+        [coalescer enqueueEvents:@[
+            @{@"type": @"rel", @"data": @{@"axis": @"x", @"value": @5}},
+            @{@"type": @"rel", @"data": @{@"axis": @"y", @"value": @-3}},
+        ]];
+        CHECK(batches.count == 1 && coalescer.inFlightCount == 1, "First rel move dispatches immediately");
+        for (int i = 0; i < 50; i++) {
+            mockNow += 0.0005;
+            [coalescer enqueueEvents:@[
+                @{@"type": @"rel", @"data": @{@"axis": @"x", @"value": @2}},
+                @{@"type": @"rel", @"data": @{@"axis": @"y", @"value": @1}},
+            ]];
+        }
+        CHECK(batches.count == 1 && coalescer.hasPendingPointerMove, "50 rapid rel moves accumulate while in-flight");
+        mockNow += 0.020;
+        void (^relDone1)(void) = pendingDone.firstObject;
+        [pendingDone removeObjectAtIndex:0];
+        relDone1();
+        CHECK(batches.count == 2 &&
+              [batches[1][0][@"data"][@"value"] isEqual:@100] &&
+              [batches[1][1][@"data"][@"value"] isEqual:@50],
+              "Accumulated rel dx/dy must be lossless (100, 50)");
+        pendingDone.firstObject();
+        [pendingDone removeAllObjects];
+
+        // 3) Discrete event barrier (btn / key / wheel)
+        [batches removeAllObjects];
+        mockNow += 0.020;
+        [coalescer enqueueEvents:@[
+            @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @10}},
+            @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @10}},
+        ]];
+        [coalescer enqueueEvents:@[
+            @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @500}},
+            @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @600}},
+        ]];
+        [coalescer enqueueEvents:@[
+            @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @777}},
+            @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @888}},
+        ]];
+        [coalescer enqueueEvents:@[LeftButton(YES)]];
+        CHECK(batches.count == 2 && !coalescer.hasPendingPointerMove && batches[1].count == 3 &&
+              [batches[1][0][@"data"][@"value"] isEqual:@777] &&
+              [batches[1][1][@"data"][@"value"] isEqual:@888] &&
+              [batches[1][2][@"type"] isEqual:@"btn"],
+              "Flushed abs(777,888) must strictly precede btn(left)");
+
+        [coalescer enqueueEvents:@[
+            @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @111}},
+            @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @222}},
+        ]];
+        [coalescer enqueueEvents:@[KeyEvent(@"a", YES)]];
+        CHECK(batches.count == 3 &&
+              [batches[2][0][@"data"][@"value"] isEqual:@111] &&
+              [batches[2][1][@"data"][@"value"] isEqual:@222] &&
+              [batches[2][2][@"type"] isEqual:@"key"],
+              "Flushed abs(111,222) must strictly precede key event");
+
+        [coalescer enqueueEvents:@[
+            @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @333}},
+            @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @444}},
+        ]];
+        [coalescer enqueueEvents:@[@{@"type": @"btn", @"data": @{@"button": @"wheel-down", @"down": @YES}}]];
+        CHECK(batches.count == 4 &&
+              [batches[3][0][@"data"][@"value"] isEqual:@333] &&
+              [batches[3][1][@"data"][@"value"] isEqual:@444] &&
+              [batches[3][2][@"data"][@"button"] isEqual:@"wheel-down"],
+              "Flushed abs(333,444) must strictly precede wheel event");
+
+        // 4) Main-thread affinity enforcement across all 4 entrypoints
+        __block NSInteger bgCaught = 0;
+        dispatch_semaphore_t bgSem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @try { (void)coalescer.hasPendingPointerMove; } @catch (NSException *ex) {
+                if ([ex.name isEqualToString:NSInternalInconsistencyException]) bgCaught++;
+            }
+            @try { [coalescer enqueueEvents:@[]]; } @catch (NSException *ex) {
+                if ([ex.name isEqualToString:NSInternalInconsistencyException]) bgCaught++;
+            }
+            @try { [coalescer flushNow]; } @catch (NSException *ex) {
+                if ([ex.name isEqualToString:NSInternalInconsistencyException]) bgCaught++;
+            }
+            @try { [coalescer reset]; } @catch (NSException *ex) {
+                if ([ex.name isEqualToString:NSInternalInconsistencyException]) bgCaught++;
+            }
+            dispatch_semaphore_signal(bgSem);
+        });
+        dispatch_semaphore_wait(bgSem, DISPATCH_TIME_FOREVER);
+        CHECK(bgCaught == 4, "VIMInputCoalescer must assert main thread across all 4 entrypoints (caught=%ld)", (long)bgCaught);
+
+        // 5) 10,000-event interleaved stress burst (abs + rel + btn + key + wheel + flushNow)
+        __block NSTimeInterval stressNow = 200.0;
+        NSMutableArray<NSDictionary *> *emitted = [NSMutableArray array];
+        NSMutableArray<void (^)(void)> *stressDone = [NSMutableArray array];
+        VIMInputCoalescer *sc = [VIMInputCoalescer new];
+        sc.minDispatchInterval = 0.008;
+        sc.clockProvider = ^NSTimeInterval { return stressNow; };
+        sc.dispatchHandler = ^(NSArray<NSDictionary *> *evBatch, void (^done)(void)) {
+            [emitted addObjectsFromArray:evBatch];
+            [stressDone addObject:[done copy]];
+        };
+
+        int64_t expectedRelX = 0, expectedRelY = 0;
+        int64_t lastAbsX = -1, lastAbsY = -1;
+        BOOL haveAbs = NO;
+        NSUInteger discreteSent = 0;
+        for (int i = 0; i < 10000; i++) {
+            stressNow += (i % 20 == 0) ? 0.010 : 0.0004;
+            int kind = i % 11;
+            if (kind < 4) {
+                lastAbsX = (i * 37) % 32768;
+                lastAbsY = (i * 53) % 32768;
+                haveAbs = YES;
+                [sc enqueueEvents:@[
+                    @{@"type": @"abs", @"data": @{@"axis": @"x", @"value": @(lastAbsX)}},
+                    @{@"type": @"abs", @"data": @{@"axis": @"y", @"value": @(lastAbsY)}},
+                ]];
+            } else if (kind < 8) {
+                int64_t dx = (i % 2 == 0) ? ((i % 7) + 1) : -((i % 5) + 1);
+                int64_t dy = (i % 3 == 0) ? -2 : 3;
+                expectedRelX += dx;
+                expectedRelY += dy;
+                [sc enqueueEvents:@[
+                    @{@"type": @"rel", @"data": @{@"axis": @"x", @"value": @(dx)}},
+                    @{@"type": @"rel", @"data": @{@"axis": @"y", @"value": @(dy)}},
+                ]];
+            } else if (kind == 8) {
+                BOOL down = ((i / 11) % 2 == 0);
+                [sc enqueueEvents:@[LeftButton(down)]];
+                discreteSent++;
+                if (haveAbs && emitted.count > 0) {
+                    int64_t seenX = -1, seenY = -1;
+                    for (NSInteger j = (NSInteger)emitted.count - 2; j >= 0; j--) {
+                        NSDictionary *cev = emitted[(NSUInteger)j];
+                        if ([cev[@"type"] isEqual:@"abs"]) {
+                            if (seenX < 0 && [cev[@"data"][@"axis"] isEqual:@"x"]) seenX = [cev[@"data"][@"value"] longLongValue];
+                            if (seenY < 0 && [cev[@"data"][@"axis"] isEqual:@"y"]) seenY = [cev[@"data"][@"value"] longLongValue];
+                            if (seenX >= 0 && seenY >= 0) break;
+                        }
+                    }
+                    CHECK(seenX == lastAbsX && seenY == lastAbsY,
+                          "Stress pre-btn abs mismatch at %d: (%lld,%lld) != (%lld,%lld)",
+                          i, seenX, seenY, lastAbsX, lastAbsY);
+                }
+            } else if (kind == 9) {
+                [sc enqueueEvents:@[KeyEvent(@"a", YES)]];
+                discreteSent++;
+            } else {
+                [sc enqueueEvents:@[@{@"type": @"btn", @"data": @{@"button": @"wheel-down", @"down": @YES}}]];
+                discreteSent++;
+            }
+            if (i % 5 == 0 && stressDone.count > 0) {
+                void (^d)(void) = stressDone.firstObject;
+                [stressDone removeObjectAtIndex:0];
+                d();
+            }
+        }
+        [sc flushNow];
+        stressNow += 0.050;
+        while (stressDone.count > 0) {
+            void (^d)(void) = stressDone.firstObject;
+            [stressDone removeObjectAtIndex:0];
+            d();
+        }
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        int64_t gotRelX = 0, gotRelY = 0;
+        NSUInteger gotDiscrete = 0;
+        for (NSDictionary *cev in emitted) {
+            if ([cev[@"type"] isEqual:@"rel"]) {
+                if ([cev[@"data"][@"axis"] isEqual:@"x"]) gotRelX += [cev[@"data"][@"value"] longLongValue];
+                else gotRelY += [cev[@"data"][@"value"] longLongValue];
+            } else if (![cev[@"type"] isEqual:@"abs"]) {
+                gotDiscrete++;
+            }
+        }
+        CHECK(gotRelX == expectedRelX && gotRelY == expectedRelY,
+              "10k coalescer stress dropped rel delta: got (%lld,%lld) expected (%lld,%lld)",
+              gotRelX, gotRelY, expectedRelX, expectedRelY);
+        CHECK(gotDiscrete == discreteSent && sc.inFlightCount == 0 && !sc.hasPendingPointerMove &&
+              [sc valueForKey:@"flushTimer"] == nil,
+              "10k coalescer stress dangling state after flush+drain");
+    }
+
     if (gFailures > 0) {
         fprintf(stderr, "TOTAL FAILURES: %d\n", gFailures);
         return 1;
     }
-    puts("PASS: app-session-input (H5 fast-click ordering & inputGeneration stale callback retirement)");
+    puts("PASS: app-session-input (H5 fast-click ordering, H9 VIMInputCoalescer 10k stress & diagnostic bypass)");
     return 0;
 }}

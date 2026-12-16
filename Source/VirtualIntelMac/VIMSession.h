@@ -1,6 +1,22 @@
 #import <Cocoa/Cocoa.h>
 @class VIMMachine;
 NS_ASSUME_NONNULL_BEGIN
+/// Lossless, low-latency pointer-move coalescer and discrete-event serializer
+/// for QEMU `input-send-event`. Coalesces consecutive pure `abs` moves to the
+/// latest coordinates, accumulates consecutive pure `rel` moves without loss,
+/// and flushes any pending pointer state strictly before any discrete event
+/// (`btn`, `key`, `wheel`, or mixed batch).
+@interface VIMInputCoalescer : NSObject
+@property(nonatomic) NSTimeInterval minDispatchInterval;
+@property(nonatomic, readonly) NSUInteger inFlightCount;
+@property(nonatomic, readonly) BOOL hasPendingPointerMove;
+@property(nonatomic, copy, nullable) void (^dispatchHandler)(NSArray<NSDictionary *> *events, void (^done)(void));
+@property(nonatomic, copy, nullable) NSTimeInterval (^clockProvider)(void);
+- (void)enqueueEvents:(NSArray<NSDictionary *> *)events;
+- (void)flushNow;
+- (void)reset;
+@end
+
 @interface VIMSession : NSWindowController <NSMenuItemValidation>
 @property(nonatomic, readonly) BOOL retinaEnabled;
 @property(nonatomic, readonly) NSString *displayMode;
