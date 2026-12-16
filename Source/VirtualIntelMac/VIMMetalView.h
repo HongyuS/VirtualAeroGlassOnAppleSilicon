@@ -28,6 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Invoked when the user drops host files onto the VM display.
 @property(nonatomic, copy, nullable) void (^fileDropHandler)(NSArray<NSURL *> *urls, CGPoint normalizedPoint);
 @property(nonatomic, readonly) BOOL windowVisiblyPresented;
+- (void)captureInput;
 - (void)releaseInputCapture;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
 /// Explicit diagnostic helper: capture the next incoming guest frame offscreen
