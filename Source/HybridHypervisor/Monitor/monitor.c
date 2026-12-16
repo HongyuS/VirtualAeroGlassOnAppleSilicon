@@ -4709,6 +4709,23 @@ static u32 apic_ppr(void) {
     return (tpr >> 4) >= (isr >> 4) ? tpr : (isr & 0xf0);
 }
 
+static inline bool apic_host_any_relaxed(void) {
+    _Static_assert((offsetof(EngineCtx, apic_host_irr) & 7u) == 0 &&
+                   (offsetof(EngineCtx, apic_host_level) & 7u) == 0,
+                   "apic_host_irr/apic_host_level must be 8-byte aligned");
+    typedef u64 __attribute__((__may_alias__)) u64_ma;
+    const u64_ma *irr64 = (const u64_ma *)c->apic_host_irr;
+    const u64_ma *lvl64 = (const u64_ma *)c->apic_host_level;
+    return (__atomic_load_n(&irr64[0], __ATOMIC_RELAXED) |
+            __atomic_load_n(&irr64[1], __ATOMIC_RELAXED) |
+            __atomic_load_n(&irr64[2], __ATOMIC_RELAXED) |
+            __atomic_load_n(&irr64[3], __ATOMIC_RELAXED) |
+            __atomic_load_n(&lvl64[0], __ATOMIC_RELAXED) |
+            __atomic_load_n(&lvl64[1], __ATOMIC_RELAXED) |
+            __atomic_load_n(&lvl64[2], __ATOMIC_RELAXED) |
+            __atomic_load_n(&lvl64[3], __ATOMIC_RELAXED)) != 0ULL;
+}
+
 static void apic_merge_host(void) {
     for (int i = 0; i < 8; i++) {
         u32 edge = __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_RELAXED);
@@ -10351,7 +10368,9 @@ static void do_lsl_lar(bool is_lsl) {
     c->spsr |= NZCV_Z;
 }
 
-#define HLT_POLL_TICKS 2400 // 100 us of the 24 MHz counter
+#define HLT_POLL_STEP_TICKS 120u  // 5 us initial step on rapid (<100 us) wakeups
+#define HLT_POLL_MAX_TICKS  960u  // 40 us max adaptive poll window (covers SMP IPIs & GPU completions with 2.5x lower worst-case burn)
+#define HLT_FAST_WAKE_TICKS 2400u // < 100 us sleep grows poll; >= 100 us resets to 0 for zero idle burn
 static bool retry_unknown_code_fetch(void) {
     // See engine_code_fetch_can_retry: a stale fetch of translated code that
     // another vCPU has just written. Re-synchronize this executing alias and
@@ -10498,17 +10517,23 @@ static void mon_sync_body(void) {
                         hv_stimer_check();
                         if (!apic_ready_vector() && !c->irq_pending) {
                             u32 poll = me->hlt_poll_ticks;
-                            if (poll > HLT_POLL_TICKS)
-                                poll = HLT_POLL_TICKS;
+                            if (poll > HLT_POLL_MAX_TICKS)
+                                poll = HLT_POLL_MAX_TICKS;
                             if (poll > 0) {
                                 u64 until = RSR(cntvct_el0) + poll;
+                                u64 apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
                                 u64 st_dl = hv_stimer_earliest_deadline();
-                                if (st_dl != 0 && st_dl < until)
-                                    until = st_dl;
+                                u64 timer_dl = min_nonzero_u64(apic_dl, st_dl);
+                                if (timer_dl != 0 && timer_dl < until)
+                                    until = timer_dl;
                                 bool polled = false;
-                                while (!__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
-                                       !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
-                                       RSR(cntvct_el0) < until) {
+                                for (;;) {
+                                    while (!apic_host_any_relaxed() &&
+                                           !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+                                           !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
+                                           RSR(cntvct_el0) < until)
+                                        __asm__ volatile("yield");
+                                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
                                     apic_merge_host();
                                     apic_timer_check();
                                     hv_stimer_check();
@@ -10517,11 +10542,19 @@ static void mon_sync_body(void) {
                                         polled = true;
                                         break;
                                     }
-                                    __asm__ volatile("yield");
+                                    if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) ||
+                                        __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) ||
+                                        RSR(cntvct_el0) >= until)
+                                        break;
+                                    apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
+                                    st_dl = hv_stimer_earliest_deadline();
+                                    timer_dl = min_nonzero_u64(apic_dl, st_dl);
+                                    if (timer_dl != 0 && timer_dl < until)
+                                        until = timer_dl;
                                 }
                                 if (polled || __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
-                                    u32 grown = poll ? poll * 2 : 240;
-                                    me->hlt_poll_ticks = grown > HLT_POLL_TICKS ? HLT_POLL_TICKS : grown;
+                                    u32 grown = poll ? poll * 2u : HLT_POLL_STEP_TICKS;
+                                    me->hlt_poll_ticks = grown > HLT_POLL_MAX_TICKS ? HLT_POLL_MAX_TICKS : grown;
                                 } else if (!__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
                                     me->hlt_poll_ticks = poll >> 1;
                                 }
@@ -10557,33 +10590,44 @@ static void mon_sync_body(void) {
                             u64 slept = RSR(cntvct_el0) - sleep_start;
                             me->hlt_sleep_ticks += slept;
                             view_drain_stale_pins();
+                            apic_merge_host();
+                            apic_timer_check();
                             hv_stimer_check();
-                            // If OS timedwait woke <= 50 us early before an imminent STIMER deadline and no
+                            // If OS timedwait woke <= 50 us early before an imminent APIC/STIMER deadline and no
                             // other IRQ arrived, finish the final microseconds in EL1 without a second HC_HLT.
                             if (!apic_ready_vector() && !c->irq_pending &&
                                 !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
                                 !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
-                                u64 rem_dl = hv_stimer_earliest_deadline();
+                                u64 rem_apic_dl = (c->apic_lvt_timer & 0x10000) ? 0 : c->apic_deadline_cnt;
+                                u64 rem_st_dl = hv_stimer_earliest_deadline();
+                                u64 rem_dl = min_nonzero_u64(rem_apic_dl, rem_st_dl);
                                 u64 now_c = RSR(cntvct_el0);
                                 if (rem_dl != 0 && rem_dl > now_c && (rem_dl - now_c) <= 1200ULL) {
-                                    while (RSR(cntvct_el0) < rem_dl &&
-                                           !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
-                                           !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
+                                    for (;;) {
+                                        while (RSR(cntvct_el0) < rem_dl &&
+                                               !apic_host_any_relaxed() &&
+                                               !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+                                               !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED))
+                                            __asm__ volatile("yield");
+                                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
                                         apic_merge_host();
-                                        if (apic_ready_vector())
+                                        apic_timer_check();
+                                        hv_stimer_check();
+                                        if (apic_ready_vector() ||
+                                            __atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) ||
+                                            __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) ||
+                                            RSR(cntvct_el0) >= rem_dl)
                                             break;
-                                        __asm__ volatile("yield");
                                     }
-                                    hv_stimer_check();
                                 }
                             }
                             vtimer_arm_earliest();
                             if (!__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)) {
-                                if (slept < HLT_POLL_TICKS) {
-                                    u32 grown = me->hlt_poll_ticks ? me->hlt_poll_ticks * 2 : 240;
-                                    me->hlt_poll_ticks = grown > HLT_POLL_TICKS ? HLT_POLL_TICKS : grown;
+                                if (slept < HLT_FAST_WAKE_TICKS) {
+                                    u32 grown = me->hlt_poll_ticks ? me->hlt_poll_ticks * 2u : HLT_POLL_STEP_TICKS;
+                                    me->hlt_poll_ticks = grown > HLT_POLL_MAX_TICKS ? HLT_POLL_MAX_TICKS : grown;
                                 } else {
-                                    me->hlt_poll_ticks >>= 1;
+                                    me->hlt_poll_ticks = 0;
                                 }
                             }
                         }
@@ -10598,9 +10642,12 @@ static void mon_sync_body(void) {
                     }
                     // Legacy hybrid fallback when in-VM APIC is disabled.
                     if (!c->irq_pending) {
-                        u64 until = RSR(cntvct_el0) + HLT_POLL_TICKS;
-                        while (!__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) && !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) && RSR(cntvct_el0) < until)
+                        u64 until = RSR(cntvct_el0) + HLT_POLL_MAX_TICKS;
+                        while (!__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+                               !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
+                               RSR(cntvct_el0) < until)
                             __asm__ volatile("yield");
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
                         if (__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE)) {
                             sync_host_irq(true); // HLT retires before accepting the wake interrupt
                             if (c->irq_pending)
