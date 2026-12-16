@@ -1747,7 +1747,6 @@ static void x87_op(void) {
 // fxsave and fxrstor, in 64-bit (REX.W, x22 set) or 32-bit format. Leaves bytes 416 up alone, as the CPU does: software
 // may keep its own there.
 static void do_fx(bool save) {
-    x87_flush_d();
     u8 *area = me->fx_area;
     u64 va = c->x[R_S0], here = rip_here(c->elr - 4);
     bool wide = c->x[R_S2];
@@ -1756,6 +1755,7 @@ static void do_fx(bool save) {
         deliver(7, 0, false, here, false);
         return;
     }
+    x87_flush_d();
     if (c->hybrid && (!(c->cr4 & 0x200) || (c->efer & (1ULL << 14))))
         stop(STOP_FALLBACK, here, FB_FX, 0, 0); // what these leave out then is QEMU's to decide
     if (save) {
@@ -1835,23 +1835,19 @@ static inline u64 get64(const u8 *p) { return (u64)get32(p) | (u64)get32(p + 4) 
 
 // xsave / xsaveopt / xrstor for x87 (bit 0), SSE (bit 1), and AVX YMM_Hi128 (bit 2).
 static void do_xsave(bool save) {
-    mon_x87_leave_resident();
     u8 *area = me->fx_area;
     u64 va = c->x[R_S0];
     bool wide = c->x[R_S2];
-    if (c->cr0 & 0xC) {
-        if (c->x87_fast & 0xFFu)
-            x87_flush_d();
+    if (!(c->cr4 & (1ULL << 18))) { // CR4.OSXSAVE required (#UD has priority over #NM)
+        deliver(6, 0, false, rip_here(c->elr - 4), false);
+        return;
+    }
+    if (c->cr0 & 8ULL) { // XSAVE/XRSTOR trap #NM on CR0.TS only (CR0.EM does not fault)
         c->stat_nm++;
         deliver(7, 0, false, rip_here(c->elr - 4), false);
         return;
     }
-    if (!(c->cr4 & (1ULL << 18))) { // CR4.OSXSAVE required
-        if (c->x87_fast & 0xFFu)
-            x87_flush_d();
-        deliver(6, 0, false, rip_here(c->elr - 4), false);
-        return;
-    }
+    mon_x87_leave_resident();
     if (c->hybrid && (!(c->cr4 & 0x200) || (c->efer & (1ULL << 14)))) {
         if (c->x87_fast & 0xFFu)
             x87_flush_d();
