@@ -2,9 +2,9 @@
 
 This guide covers building the complete **Virtual Aero Glass** stack from source:
 
-1. **Windows 7 Guest Drivers & Guest Agent** (`viogpu3d.sys`, `neptune_umd.dll`, `neptune_umd_x86.dll`, `vag-agent.exe`) on Windows.
+1. **Windows 7 Guest Drivers & Guest Agent** (x64 & x86 `viogpu3d.sys`, `neptune_umd.dll`, `neptune_umd_x86.dll`, `vag-agent.exe`, `vag-agent-x86.exe`) on Windows.
 2. **macOS Host Runtime** (`ANGLE`, `libepoxy`, `DXMT`, `virglrenderer`, `HybridHypervisor`, `QEMU`) on Apple silicon.
-3. **Self-Contained `Virtual Aero Glass.app` + `VirtualAeroGlassTools.iso`** release bundle.
+3. **Self-Contained `Virtual Aero Glass.app` + `VirtualAeroGlass.dmg` / `.zip` + `VirtualAeroGlassTools.iso`** release bundle.
 
 > [!NOTE]
 > Running `Source/Build.command` or `xcodebuild` alone only builds the Cocoa app wrapper (`Virtual Aero Glass.app`). Windows 7 Aero Glass requires both the host GPU runtime (`virglrenderer` + `DXMT` + `ANGLE` + `QEMU`) and the signed Windows 7 guest drivers packaged into `VirtualAeroGlassTools.iso`.
@@ -48,10 +48,10 @@ From an x64 or ARM64 PowerShell prompt at the repository root:
 
 What this script does automatically:
 1. Clones `viogpu-wddm` and `mesa` at their pinned commits and applies the Windows 7 patches.
-2. Compiles `viogpu3d.sys` (KMD), `viogpuap.exe`, and `vgpusrv.exe` via MSBuild (`Win10 Release | x64`).
+2. Compiles **both x64 and x86 (Win32)** `viogpu3d.sys` (KMD), `viogpuap.exe`, and `vgpusrv.exe` via MSBuild (`Win10 Release | x64` and `Win32`; for 32-bit KMD linkage on WDK 26100+, the script automatically resolves or extracts WDK `10.0.22621.0` `km\x86` libraries side-by-side, or accepts `-Wdk22621KmX86`).
 3. Compiles x64 `neptune_umd.dll` and x86 `neptune_umd_x86.dll` via Meson + Ninja with static CRT (`-Db_vscrt=mt`) and WDK headers, and verifies via `dumpbin /imports` and `dumpbin /exports` that there are no UCRT/VCRUNTIME dependencies (required for stock Windows 7 SP1).
-4. Compiles `vag-agent.exe` (and `d3dprobe.exe` when `-BuildProbe` is passed) with static `/MT`.
-5. Stages `Source/Build/Win7-Drivers/pkg58200/`, updates `DriverVer` in [`viogpu3d.inf`](../Source/vendor/win7-drivers/viogpu3d.inf), generates `viogpu3d.cat` (`Inf2Cat /os:7_X64`), and signs the catalog (`/fd sha1`).
+4. Compiles both x64 `vag-agent.exe` and x86 `vag-agent-x86.exe` (plus `d3dprobe.exe` when `-BuildProbe` is passed) with static `/MT` and verifies static CRT imports.
+5. Stages both `Source/Build/Win7-Drivers/pkg58200/` (x64, `viogpu3d.inf`, `Inf2Cat /os:7_X64`) and `Source/Build/Win7-Drivers/pkg58200-x86/` (x86, `viogpu3d_x86.inf`, `Inf2Cat /os:7_X86`), updates `DriverVer`, and signs both catalogs (`/fd sha1`) with the same certificate.
 
 Optional signing parameters:
 - `-PfxPath C:\path\to\cert.pfx -PfxPassword "..."`: sign with a persistent test-signing `.pfx`.
@@ -59,15 +59,16 @@ Optional signing parameters:
 - If omitted, the script uses an existing `WDKTestCert` in `Cert:\CurrentUser\My` or creates a local `CN=Virtual Aero Glass Test Signing` self-signed code-signing certificate.
 
 Output artifacts:
-- Driver package: `Source/Build/Win7-Drivers/pkg58200/`
-- Guest agent: `Source/Build/Win7-Drivers/agent/vag-agent.exe`
+- x64 driver package: `Source/Build/Win7-Drivers/pkg58200/`
+- x86 driver package: `Source/Build/Win7-Drivers/pkg58200-x86/`
+- Guest agents: `Source/Build/Win7-Drivers/agent/vag-agent.exe` and `vag-agent-x86.exe`
 
 ---
 
 ## 3. Step 2 — Build the macOS Host Runtime & App (Apple Silicon)
 
 ### Prerequisites (macOS on Apple Silicon)
-- **macOS 27** with **Xcode 27** (command line tools & macOS SDK)
+- **macOS 26 Tahoe** or **macOS 27 Golden Gate** with **Xcode 26** or **Xcode 27** (command line tools & macOS SDK; macOS 27 is the primary verified development host and is required for optional Apple D3DMetal 4.0 beta 4+, while built-in DXMT Neptune supports macOS 26+)
 - **Homebrew** packages:
   ```bash
   brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb python@3.13
@@ -90,12 +91,14 @@ python3 Source/scripts/build-host-runtime.py --component qemu --skip-fetch
 ```
 
 ### 3.2 Build `VirtualAeroGlassTools.iso`
-Copy the Windows build outputs (`pkg58200/` and `agent/vag-agent.exe`) into `Source/Build/Win7-Drivers/` (if built on a separate Windows machine), then run [`Source/scripts/build-win7-guest-tools-iso.py`](../Source/scripts/build-win7-guest-tools-iso.py):
+Copy the Windows build outputs (`pkg58200/`, `pkg58200-x86/`, `agent/vag-agent.exe`, and `agent/vag-agent-x86.exe`) into `Source/Build/Win7-Drivers/` (if built on a separate Windows machine), then run [`Source/scripts/build-win7-guest-tools-iso.py`](../Source/scripts/build-win7-guest-tools-iso.py):
 
 ```bash
 python3 Source/scripts/build-win7-guest-tools-iso.py \
   --drivers Source/Build/Win7-Drivers/pkg58200 \
+  --drivers-x86 Source/Build/Win7-Drivers/pkg58200-x86 \
   --agent Source/Build/Win7-Drivers/agent/vag-agent.exe \
+  --agent-x86 Source/Build/Win7-Drivers/agent/vag-agent-x86.exe \
   --output Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso
 ```
 
@@ -106,6 +109,8 @@ The script automatically extracts the public X.509 certificate from `viogpu3d.ca
 python3 Source/scripts/build-app --fresh-release \
   --guest-tools-iso Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso
 ```
+
+This produces `Virtual Aero Glass.app`, `VirtualAeroGlass.zip`, `VirtualAeroGlass.dmg` (via [`build-dmg.py`](../Source/scripts/build-dmg.py) when present), `release-manifest.json`, and `SHA256SUMS`.
 
 Or build an unsigned/ad-hoc `.app` directly into `Source/Build/Products/Virtual Aero Glass.app`:
 ```bash

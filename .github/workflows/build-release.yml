@@ -10,6 +10,14 @@ on:
         description: 'Optional Windows driver minor version (defaults to 58200 + run_number)'
         required: false
         default: ''
+      macos_runner:
+        description: 'macOS runner image for building the app and host runtime'
+        type: choice
+        options:
+          - macos-26
+          - xcode-27
+          - macos-15
+        default: macos-26
       publish_release:
         description: 'Create or update a GitHub Release with the built artifacts'
         type: boolean
@@ -32,7 +40,7 @@ permissions:
 
 jobs:
   win7-drivers:
-    name: Build Windows 7 Drivers & Agent
+    name: Build Windows 7 Drivers & Agent (x64 & x86)
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -49,7 +57,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install meson ninja mako pyyaml
 
-      - name: Ensure Windows Driver Kit (WDK) is installed
+      - name: Cache WDK 22621 km\x86 libraries (for 32-bit KMD linkage)
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/wdk-22621-km-x86
+          key: windows-2022-wdk-22621-km-x86-v1
+
+      - name: Ensure Windows Driver Kit (WDK) and 22621 km\x86 libs are installed
         shell: pwsh
         run: |
           $kitsRoot = 'C:\Program Files (x86)\Windows Kits\10'
@@ -71,7 +85,65 @@ jobs:
           }
           Write-Host "WDK ready: Inf2Cat=$($hasInf2Cat.FullName), Header=$($hasUmdDdi.FullName)"
 
-      - name: Build and sign Windows 7 driver package & vag-agent.exe
+          $sysKmX86 = Join-Path $kitsRoot 'Lib\10.0.22621.0\km\x86'
+          $cacheKmX86 = Join-Path $env:RUNNER_TEMP 'wdk-22621-km-x86'
+          $kmX86Ready = ''
+          foreach ($cand in @($sysKmX86, $cacheKmX86)) {
+            if ((Test-Path (Join-Path $cand 'displib.lib')) -and
+                (Test-Path (Join-Path $cand 'BufferOverflowK.lib')) -and
+                (Test-Path (Join-Path $cand 'ntoskrnl.lib'))) {
+              $kmX86Ready = $cand
+              break
+            }
+          }
+          if (-not $kmX86Ready) {
+            Write-Host 'Extracting WDK 10.0.22621.0 km\x86 libraries side-by-side for 32-bit viogpu3d.sys...'
+            $tmpRoot = Join-Path $env:RUNNER_TEMP 'wdk-22621-tmp'
+            $layoutDir = Join-Path $tmpRoot 'layout'
+            $extractDir = Join-Path $tmpRoot 'extract'
+            $setupExe = Join-Path $tmpRoot 'wdksetup-22621.exe'
+            New-Item -ItemType Directory -Force -Path $layoutDir, $extractDir, $cacheKmX86 | Out-Null
+            try {
+              Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/?linkid=2330411' -OutFile $setupExe
+              $lp = Start-Process -FilePath $setupExe -ArgumentList "/layout `"$layoutDir`" /quiet /norestart" -Wait -PassThru
+              if ($lp.ExitCode -ne 0 -and $lp.ExitCode -ne 3010) {
+                throw "WDK 22621 /layout failed with exit code $($lp.ExitCode)"
+              }
+              $msis = Get-ChildItem (Join-Path $layoutDir 'Installers') -Filter '*.msi' -ErrorAction SilentlyContinue
+              if (-not $msis) { $msis = Get-ChildItem $layoutDir -Filter '*.msi' -Recurse -ErrorAction SilentlyContinue }
+              $seen = @{}
+              $ordered = New-Object System.Collections.Generic.List[object]
+              foreach ($pat in @('(?i)(headers|libraries).*x86', '(?i)driver.*kit.*x86', '(?i)(headers|libraries)', '.*')) {
+                foreach ($m in ($msis | Where-Object { $_.Name -match $pat })) {
+                  if ($m -and -not $seen.ContainsKey($m.FullName)) {
+                    $seen[$m.FullName] = $true
+                    $ordered.Add($m)
+                  }
+                }
+              }
+              foreach ($msi in $ordered) {
+                Write-Host "Extracting $($msi.Name)..."
+                $mp = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$extractDir`"" -Wait -PassThru
+                if ($mp.ExitCode -ne 0 -and $mp.ExitCode -ne 3010) { continue }
+                $disp = Get-ChildItem $extractDir -Filter 'displib.lib' -Recurse -ErrorAction SilentlyContinue |
+                  Where-Object { $_.DirectoryName -match '(?i)[\\/]km[\\/]x86$' } | Select-Object -First 1
+                if ($disp -and (Test-Path (Join-Path $disp.DirectoryName 'BufferOverflowK.lib')) -and (Test-Path (Join-Path $disp.DirectoryName 'ntoskrnl.lib'))) {
+                  Copy-Item -Force -Recurse -Path (Join-Path $disp.DirectoryName '*') -Destination $cacheKmX86
+                  $kmX86Ready = $cacheKmX86
+                  break
+                }
+              }
+            } finally {
+              if (Test-Path $tmpRoot) { Remove-Item -Recurse -Force $tmpRoot -ErrorAction SilentlyContinue }
+            }
+          }
+          if (-not $kmX86Ready) {
+            throw 'Failed to provision WDK 10.0.22621.0 km\x86 libraries (displib.lib / BufferOverflowK.lib / ntoskrnl.lib).'
+          }
+          Write-Host "WDK 22621 km\x86 ready: $kmX86Ready"
+          "WDK22621_KM_X86=$kmX86Ready" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build and sign Windows 7 driver packages (x64 & x86) & vag-agent
         shell: pwsh
         env:
           INPUT_DRIVER_MINOR: ${{ github.event.inputs.driver_minor }}
@@ -84,17 +156,30 @@ jobs:
             $pfxPath = Join-Path $env:RUNNER_TEMP 'win7-test.pfx'
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN7_TEST_CERT_PFX_B64.Trim()))
           }
+          $outDir = Join-Path $env:GITHUB_WORKSPACE 'out-win7'
           $params = @{
-            Minor     = $minor
-            WorkDir   = (Join-Path $env:RUNNER_TEMP 'win7-work')
-            OutDir    = (Join-Path $env:GITHUB_WORKSPACE 'out-win7')
-            BuildProbe = $true
+            Minor          = $minor
+            WorkDir        = (Join-Path $env:RUNNER_TEMP 'win7-work')
+            OutDir         = $outDir
+            Wdk22621KmX86  = $env:WDK22621_KM_X86
+            BuildProbe     = $true
           }
           if ($pfxPath) {
             $params['PfxPath'] = $pfxPath
             $params['PfxPassword'] = $env:WIN7_TEST_CERT_PASSWORD
           }
           & "$env:GITHUB_WORKSPACE\Source\scripts\build-win7-drivers.ps1" @params
+
+          foreach ($req in @(
+            (Join-Path $outDir "pkg$minor\viogpu3d.cat"),
+            (Join-Path $outDir "pkg$minor-x86\viogpu3d.cat"),
+            (Join-Path $outDir 'agent\vag-agent.exe'),
+            (Join-Path $outDir 'agent\vag-agent-x86.exe')
+          )) {
+            if (-not (Test-Path -LiteralPath $req)) {
+              throw "Missing expected Windows 7 build artifact: $req"
+            }
+          }
 
       - name: Clean up temporary Windows signing certificate
         if: always()
@@ -112,11 +197,27 @@ jobs:
 
   macos-app-and-iso:
     name: Build macOS App & Guest Tools ISO
-    runs-on: xcode-27
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     needs: win7-drivers
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Select compatible Xcode toolchain (Xcode 26+)
+        run: |
+          ACTIVE_MAJOR="$(xcodebuild -version | awk '/^Xcode / {split($2, v, "."); print v[1]}')"
+          echo "Active Xcode: $(xcodebuild -version | tr '\n' ' ') (SDK $(xcrun --show-sdk-version))"
+          if [ "${ACTIVE_MAJOR:-0}" -lt 26 ]; then
+            XCODE26="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' | sort -V | tail -n 1)"
+            if [ -n "$XCODE26" ]; then
+              echo "Switching developer directory to $XCODE26 (MACOSX_DEPLOYMENT_TARGET=26.0 requires Xcode 26+)"
+              sudo xcode-select -s "$XCODE26/Contents/Developer"
+              echo "Selected Xcode: $(xcodebuild -version | tr '\n' ' ') (SDK $(xcrun --show-sdk-version))"
+            else
+              echo "Error: Xcode 26 or newer is required, found Xcode ${ACTIVE_MAJOR:-unknown}" >&2
+              exit 1
+            fi
+          fi
 
       - name: Install Homebrew dependencies
         run: |
@@ -129,7 +230,7 @@ jobs:
             Source/Build/GPU-arm64
             Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
             Source/Build/Vendor-src/zydis
-          key: xcode-27-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
+          key: ${{ inputs.macos_runner || 'macos-26' }}-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
 
       - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)
         run: |
@@ -141,17 +242,32 @@ jobs:
           name: win7-driver-pkg
           path: out-win7
 
-      - name: Build VirtualAeroGlassTools.iso
+      - name: Build VirtualAeroGlassTools.iso (dual-arch x64 & x86)
         run: |
           mkdir -p release-out
-          PKG_DIR="$(find out-win7 -maxdepth 1 -type d -name 'pkg*' | sort | tail -n 1)"
-          if [ -z "$PKG_DIR" ]; then
-            echo "Missing pkgNNNNN directory under out-win7" >&2
+          PKG_DIR="$(find out-win7 -maxdepth 1 -type d -name 'pkg*' ! -name '*-x86' ! -name '*_x86' | sort | tail -n 1)"
+          PKG_DIR_X86="$(find out-win7 -maxdepth 1 -type d \( -name 'pkg*-x86' -o -name 'pkg*_x86' \) | sort | tail -n 1)"
+          if [ -z "$PKG_DIR" ] || [ ! -d "$PKG_DIR" ]; then
+            echo "Missing x64 pkgNNNNN directory under out-win7" >&2
+            exit 1
+          fi
+          if [ -z "$PKG_DIR_X86" ] || [ ! -d "$PKG_DIR_X86" ]; then
+            echo "Missing x86 pkgNNNNN-x86 directory under out-win7" >&2
+            exit 1
+          fi
+          if [ ! -f out-win7/agent/vag-agent.exe ]; then
+            echo "Missing x64 Guest Agent: out-win7/agent/vag-agent.exe" >&2
+            exit 1
+          fi
+          if [ ! -f out-win7/agent/vag-agent-x86.exe ]; then
+            echo "Missing x86 Guest Agent: out-win7/agent/vag-agent-x86.exe" >&2
             exit 1
           fi
           python3 Source/scripts/build-win7-guest-tools-iso.py \
             --drivers "$PKG_DIR" \
+            --drivers-x86 "$PKG_DIR_X86" \
             --agent out-win7/agent/vag-agent.exe \
+            --agent-x86 out-win7/agent/vag-agent-x86.exe \
             --version-json-out release-out/VirtualAeroGlassTools.version.json \
             --output release-out/VirtualAeroGlassTools.iso
 
@@ -214,6 +330,7 @@ jobs:
         run: |
           BUILD_ARGS=(
             --fresh-release
+            --skip-dmg
             --output release-out
             --guest-tools-iso release-out/VirtualAeroGlassTools.iso
             --tools-version-json release-out/VirtualAeroGlassTools.version.json
@@ -259,6 +376,33 @@ jobs:
             echo "Skipping Apple Notarization (requires Developer ID signing + Notary API key secrets)."
           fi
 
+      - name: Build, sign, and notarize VirtualAeroGlass.dmg
+        env:
+          APPLE_NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          python3 Source/scripts/build-dmg.py \
+            --app "release-out/Virtual Aero Glass.app" \
+            --output release-out/VirtualAeroGlass.dmg \
+            --volume-name "Virtual Aero Glass" \
+            --signing-identity "$SIGNING_IDENTITY"
+          if [ "$SIGNING_IDENTITY" != "-" ] && [ -n "$APPLE_NOTARY_KEY_P8_B64" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER_ID" ]; then
+            P8_PATH="$RUNNER_TEMP/AuthKey.p8"
+            echo "$APPLE_NOTARY_KEY_P8_B64" | base64 --decode > "$P8_PATH"
+            xcrun notarytool submit release-out/VirtualAeroGlass.dmg \
+              --key "$P8_PATH" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" \
+              --wait
+            rm -f "$P8_PATH"
+            xcrun stapler staple release-out/VirtualAeroGlass.dmg
+            xcrun stapler validate release-out/VirtualAeroGlass.dmg
+            spctl --assess --type open --context context:primary-signature --verbose release-out/VirtualAeroGlass.dmg
+          else
+            echo "Skipping DMG notarization (requires Developer ID signing + Notary API key secrets)."
+          fi
+
       - name: Write release manifest and combined SHA256SUMS
         env:
           UPDATE_SIGNING_KEY_PEM_B64: ${{ secrets.UPDATE_SIGNING_KEY_PEM_B64 }}
@@ -283,7 +427,7 @@ jobs:
           rm -f "$KEY_PATH"
           (
             cd release-out
-            shasum -a 256 VirtualAeroGlass.zip VirtualAeroGlassTools.iso release-manifest.json > SHA256SUMS
+            shasum -a 256 VirtualAeroGlass.dmg VirtualAeroGlass.zip VirtualAeroGlassTools.iso release-manifest.json > SHA256SUMS
             cat SHA256SUMS
           )
 
@@ -300,6 +444,7 @@ jobs:
         with:
           name: vag-release-bundle
           path: |
+            release-out/VirtualAeroGlass.dmg
             release-out/VirtualAeroGlass.zip
             release-out/VirtualAeroGlassTools.iso
             release-out/release-manifest.json
@@ -356,6 +501,7 @@ jobs:
           make_latest: ${{ steps.tag.outputs.make_latest }}
           generate_release_notes: true
           files: |
+            dist/VirtualAeroGlass.dmg
             dist/VirtualAeroGlass.zip
             dist/VirtualAeroGlassTools.iso
             dist/release-manifest.json

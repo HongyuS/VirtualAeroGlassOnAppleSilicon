@@ -20,12 +20,12 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 
 ## Quick Start (Windows 7 x64 / x86 Aero Glass)
 
-1. **Download** `VirtualAeroGlass.zip` from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases) (or see [docs/BUILDING.md](docs/BUILDING.md) to build from source).
+1. **Download** `VirtualAeroGlass.dmg` (drag-and-drop installer) or `VirtualAeroGlass.zip` from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases) (or see [docs/BUILDING.md](docs/BUILDING.md) to build from source).
 2. **Create a Windows 7 SP1 x64 or x86 VM** in Virtual Aero Glass and install Windows 7.
 3. **Install Guest Tools & WDDM 1.1 Drivers**:
    - Choose **Actions → Install Guest Tools…** from the menu bar to mount the built-in dual-architecture Guest Tools ISO.
-   - Open the mounted CD drive in Windows 7 and run **`InstallTools.bat` as Administrator** (it auto-detects x64 vs. x86, enables `testsigning`, installs the `viogpu3d` WDDM 1.1 driver and `vag-agent.exe`, and configures shared folders).
-4. **Reboot Windows 7** and run `winsat formal` (or click *Rate this computer* in System Properties) if Aero Glass is not yet active; Aero Glass compositing activates natively with zero registry hacks.
+   - Open the mounted CD drive in Windows 7 and double-click **`InstallTools.bat`** (it automatically elevates via UAC on Windows 7 and Vista, detects x64 vs. x86, enables `testsigning`, installs the `viogpu3d` WDDM 1.1 driver and `vag-agent.exe`, configures shared folders, and offers to schedule a one-time `winsat formal` pass on next logon).
+4. **Reboot Windows 7** and let the scheduled `winsat formal` complete (or run `winsat formal` / click *Rate this computer* in System Properties) if Aero Glass is not yet active; Aero Glass compositing activates natively with zero registry hacks.
 
 ## Documentation
 
@@ -44,7 +44,7 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 
 ### Which versions of macOS do I need as the host?
 
-Virtual Aero Glass requires macOS 27 Golden Gate on Apple silicon.
+Virtual Aero Glass supports **macOS 26 Tahoe** and **macOS 27 Golden Gate** on Apple silicon (`MACOSX_DEPLOYMENT_TARGET = 26.0`). **macOS 27 Golden Gate** is the primary verified development host and is required for the optional Apple **D3DMetal 4.0 beta 4+** backend; **macOS 26 Tahoe** is supported with the built-in **DXMT Neptune** backend via CI builds.
 
 ### What kind of performance does Virtual Aero Glass offer?
 

@@ -58,14 +58,16 @@ int main(int argc, const char *argv[]) {
             @"Snapshot progress was not localized");
         Check([VIMLocalizedInstallerProgress(@"New worker phase 123",@"future") isEqual:@"New worker phase 123"],
             @"Unknown worker copy must remain usable");
-        NSString *credits=[NSString stringWithFormat:VIMLocalized(@"appdelegate.gpu-acceleration-and-app-ui-by-nfzerox-hybrid-hypervisor", @"GPU Acceleration and App UI by nfzerox\nHybrid Hypervisor by samhenrigold\n%@"),VIMLocalized(@"app.project-on-github", @"Project on GitHub")];
-        Check([credits rangeOfString:VIMLocalized(@"app.project-on-github", @"Project on GitHub")].location!=NSNotFound,
-            @"The current About text lost its localized project link");
-        NSString *developers=[NSString stringWithFormat:VIMLocalized(@"appdelegate.developers", @"Developers: %@, %@, %@, %@, %@, and %@"),
-            @"Damon Lu",@"Ely Wright",@"Nihaal Sharma",@"UrkiMimi",@"Zach Bennoui",@"いえなが"];
-        Check([developers isEqual:chinese?@"开发者：Damon Lu、Ely Wright、Nihaal Sharma、UrkiMimi、Zach Bennoui和いえなが":
-            @"Developers: Damon Lu, Ely Wright, Nihaal Sharma, UrkiMimi, Zach Bennoui, and いえなが"],@"Developer names/order or localized punctuation changed");
-        NSString *automaticCopy=VIMLocalized(@"creation.your-virtual-mac-will-install-and-set-itself-up-automatically", @"Your virtual Mac will install and set itself up automatically.");
+        NSString *contributors=[NSString stringWithFormat:VIMLocalized(@"appdelegate.contributors", @"Contributors: %@, %@, %@, %@, %@, %@, and %@"),
+            @"AotianNeo",@"Damon Lu",@"Ely Wright",@"Nihaal Sharma",@"UrkiMimi",@"Zach Bennoui",@"いえなが"];
+        Check([contributors isEqual:chinese?@"贡献者：AotianNeo、Damon Lu、Ely Wright、Nihaal Sharma、UrkiMimi、Zach Bennoui和いえなが":
+            @"Contributors: AotianNeo, Damon Lu, Ely Wright, Nihaal Sharma, UrkiMimi, Zach Bennoui, and いえなが"],@"Contributor names/order or localized punctuation changed");
+        NSString *credits=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits", @"Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, and viogpu-wddm\n%@"),contributors,VIMLocalized(@"app.project-on-github", @"Project on GitHub")];
+        Check([credits rangeOfString:VIMLocalized(@"app.project-on-github", @"Project on GitHub")].location!=NSNotFound&&
+              [credits containsString:@"HongyuS"]&&[credits containsString:@"nfzerox"]&&[credits containsString:@"Sam Henri Gold"]&&
+              [credits containsString:@"DXMT"]&&[credits containsString:@"virglrenderer"]&&[credits containsString:@"viogpu-wddm"],
+            @"The current About text lost its credits or localized project link");
+        NSString *automaticCopy=VIMLocalized(@"creation.your-virtual-mac-will-install-and-set-itself-up-automatically", @"Your virtual machine will install and set itself up automatically.");
         for(NSNumber *download in @[@NO,@YES])for(NSNumber *host in @[@NO,@YES])for(NSNumber *automatic in @[@NO,@YES]) {
             NSString *copy=VIMCreationProgressIntroduction(download.boolValue,host.boolValue,automatic.boolValue,
                 @"DOWNLOAD",@"HOST",@"MANUAL",automaticCopy);

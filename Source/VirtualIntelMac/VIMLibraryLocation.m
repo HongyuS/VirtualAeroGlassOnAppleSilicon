@@ -81,7 +81,7 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
     for(NSString *package in packages) {
             int fd=open([[package stringByAppendingPathComponent:@"State"] stringByAppendingPathComponent:@"Session.lock"].fileSystemRepresentation,O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
             if(fd<0||fstat(fd,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||flock(fd,LOCK_EX|LOCK_NB)) {
-                if(fd>=0)close(fd);return finish(LocationError(error,EBUSY,VIMLocalized(@"librarylocation.the-library-will-be-organized-after-all-its-virtual-macs", @"The library will be organized after all its virtual Macs have shut down.")));
+                if(fd>=0)close(fd);return finish(LocationError(error,EBUSY,VIMLocalized(@"librarylocation.the-library-will-be-organized-after-all-its-virtual-macs", @"The library will be organized after all its virtual machines have shut down.")));
             }
             [locks addObject:@(fd)];
             fd=open([package stringByAppendingPathComponent:@"State/Configuration.lock"].fileSystemRepresentation,O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
@@ -336,7 +336,7 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
         NSURL *chosen=[self rootURLForLibrary:panel.URL];
         if([chosen isEqual:self.rootURL]){completion(NO);return;}
         NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"vimlibrarylocation.use-this-virtual-macs-folder", @"Use this Virtual Aero Glass folder?");
-        alert.informativeText=VIMLocalized(@"vimlibrarylocation.existing-virtual-macs-and-installers-will-stay-in-their", @"Existing virtual Macs and installers will stay in their current folder. You can move them to the new folder in Finder.");
+        alert.informativeText=VIMLocalized(@"vimlibrarylocation.existing-virtual-macs-and-installers-will-stay-in-their", @"Existing virtual machines and installers will stay in their current folder. You can move them to the new folder in Finder.");
         alert.icon=NSApp.applicationIconImage;
         [alert addButtonWithTitle:VIMLocalized(@"vimlibrarylocation.use-folder", @"Use Folder")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
         VIMPresentAlert(alert,window,^(NSModalResponse choice){

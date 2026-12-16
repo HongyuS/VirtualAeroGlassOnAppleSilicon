@@ -29,8 +29,9 @@ def main() -> int:
     source = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ui-only', action='store_true', help='Compile only the AppKit app without bundling Runtime')
-    parser.add_argument('--fresh-release', action='store_true', help='Build Release app and package release ZIP + SHA256SUMS')
+    parser.add_argument('--fresh-release', action='store_true', help='Build Release app and package release ZIP, DMG, manifest, and SHA256SUMS')
     parser.add_argument('--package-release', action='store_true', help='Alias for --fresh-release')
+    parser.add_argument('--skip-dmg', action='store_true', help='Skip building VirtualAeroGlass.dmg during --package-release/--fresh-release')
     parser.add_argument('--configuration', choices=('Debug', 'Release'), default='Debug')
     parser.add_argument('--output', type=Path, help='Destination .app path (or folder with --package-release)')
     parser.add_argument('--qemu-build', type=Path, default=source / 'Build/QEMU-arm64')
@@ -75,6 +76,13 @@ def main() -> int:
     log_path = source / 'Build/build-app.log'
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
+    xcode_ver_out = subprocess.check_output(['xcodebuild', '-version'], text=True).strip().splitlines()
+    xcode_ver_line = xcode_ver_out[0] if xcode_ver_out else 'Xcode (unknown)'
+    xcode_major_match = re.search(r'Xcode\s+(\d+)', xcode_ver_line)
+    if xcode_major_match and int(xcode_major_match.group(1)) < 26:
+        sys.exit(f'Building Virtual Aero Glass requires Xcode 26 or newer (found {xcode_ver_line}).')
+    sdk_ver = subprocess.check_output(['xcrun', '--show-sdk-version'], text=True).strip()
+
     xcode_cmd = [
         'xcodebuild',
         '-project', str(source / 'VirtualAeroGlass.xcodeproj'),
@@ -88,7 +96,7 @@ def main() -> int:
         *([f'CURRENT_PROJECT_VERSION={build_number}'] if build_number else []),
         'build',
     ]
-    print(f'Building Virtual Aero Glass ({args.configuration})…', flush=True)
+    print(f'Building Virtual Aero Glass ({args.configuration}, {xcode_ver_line}, macOS SDK {sdk_ver})…', flush=True)
     with log_path.open('w') as log_file:
         proc = subprocess.run(xcode_cmd, stdout=log_file, stderr=subprocess.STDOUT)
     if proc.returncode != 0:
@@ -167,6 +175,21 @@ def main() -> int:
         sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
         sums_lines = [f'{sha}  {zip_path.name}']
 
+        dmg_path = None
+        dmg_script = source / 'scripts/build-dmg.py'
+        if not args.skip_dmg and dmg_script.is_file():
+            dmg_path = release_dir / 'VirtualAeroGlass.dmg'
+            dmg_cmd = [
+                sys.executable, str(dmg_script),
+                '--app', str(out_app),
+                '--output', str(dmg_path),
+                '--volume-name', 'Virtual Aero Glass',
+                '--signing-identity', args.signing_identity or '-',
+            ]
+            subprocess.run(dmg_cmd, check=True)
+            dmg_sha = hashlib.sha256(dmg_path.read_bytes()).hexdigest()
+            sums_lines.append(f'{dmg_sha}  {dmg_path.name}')
+
         manifest_path = release_dir / 'release-manifest.json'
         manifest_cmd = [
             sys.executable, str(source / 'scripts/write-release-manifest.py'),
@@ -188,6 +211,8 @@ def main() -> int:
 
         (release_dir / 'SHA256SUMS').write_text('\n'.join(sums_lines) + '\n', encoding='utf-8')
         print(f'Release package ready: {zip_path}\nSHA256: {sha}')
+        if dmg_path is not None:
+            print(f'Release DMG ready: {dmg_path}\nSHA256: {dmg_sha}')
     else:
         print(f'Packaged app ready: {out_app}')
     return 0

@@ -721,9 +721,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)maintainDisk:(NSButton *)sender {
     if(self.maintenanceWindow||[VIMDiskMaintenance hasActiveOperation])return;
-    if([VIMSession isRunningMachine:self.machine]){self.feedback.stringValue=VIMLocalized(@"diskmaintenance.shut-down-this-mac-before-maintaining-its-disk", @"Shut down this Mac before maintaining its disk.");return;}
+    if([VIMSession isRunningMachine:self.machine]){self.feedback.stringValue=VIMLocalized(@"diskmaintenance.shut-down-this-mac-before-maintaining-its-disk", @"Shut down this virtual machine before maintaining its disk.");return;}
     BOOL compressed=sender.tag==1;
-    NSAlert *alert=[NSAlert new];alert.messageText=compressed?VIMLocalized(@"diskmaintenance.compress-this-mac-s-disk", @"Compress this Mac’s disk?"):VIMLocalized(@"diskmaintenance.reclaim-space-from-this-mac-s-disk", @"Reclaim space from this Mac’s disk?");
+    NSAlert *alert=[NSAlert new];alert.messageText=compressed?VIMLocalized(@"diskmaintenance.compress-this-mac-s-disk", @"Compress this virtual machine’s disk?"):VIMLocalized(@"diskmaintenance.reclaim-space-from-this-mac-s-disk", @"Reclaim space from this virtual machine’s disk?");
     alert.informativeText=[NSString stringWithFormat:compressed?
         VIMLocalized(@"diskmaintenance.reclaim-unused-image-storage-and-compress-existing-data-for-new-writes-stay", @"Reclaim unused image storage and compress existing data for “%@”. New writes stay uncompressed.\n\nThis needs temporary free space. Wait for the operation to finish and keep the drive connected."):
         VIMLocalized(@"diskmaintenance.recover-unused-image-storage-for-deleted-files-may-still-occupy-space-inside", @"Recover unused image storage for “%@”. Deleted files may still occupy space inside the image.\n\nThis needs temporary free space. Wait for the operation to finish and keep the drive connected."),self.machine.name];
@@ -784,7 +784,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [self diskMaintenanceFinished:value error:issue compressed:compressed];
         } error:&error];
     if(!started){self.maintenanceWindow=nil;VIMPresentError(error,self.window);return;}
-    self.diskActivity=[VIMInstallationActivity beginWithReason:compressed?VIMLocalized(@"diskmaintenance.compressing-a-virtual-mac-disk", @"Compressing a virtual Mac disk"):VIMLocalized(@"diskmaintenance.reclaiming-virtual-mac-disk-space", @"Reclaiming virtual Mac disk space")];
+    self.diskActivity=[VIMInstallationActivity beginWithReason:compressed?VIMLocalized(@"diskmaintenance.compressing-a-virtual-mac-disk", @"Compressing a virtual machine disk"):VIMLocalized(@"diskmaintenance.reclaiming-virtual-mac-disk-space", @"Reclaiming virtual machine disk space")];
     [self.window beginSheet:window completionHandler:nil];
 }
 - (void)diskMaintenanceFinished:(NSDictionary *)result error:(NSError *)failure compressed:(BOOL)compressed {
@@ -881,7 +881,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(shared)[actions addArrangedSubview:[self button:VIMLocalized(@"settings.advanced", @"Advanced…") action:@selector(toggleAdvancedSharing:)]];
     [views addObjectsFromArray:@[VIMText(files?VIMLocalized(@"settings.2-on-this-mac-connect-using-the-virtual-mac-s", @"2. On this Mac, connect using the virtual machine’s account and password:"):VIMLocalized(@"settings.2-run-this-command-in-terminal-on-this-mac", @"2. Run this command in Terminal on this Mac:"),NO),
         VIMText(!files&&!self.guestUsername.length?VIMLocalized(@"settings.enter-your-guest-account-s-short-name-above", @"Enter your guest account’s short name above."):(address.length?address:VIMLocalized(@"settings.start-the-virtual-mac-and-wait-for-its-network-address", @"Start the virtual machine and wait for its network address.")),NO),actions]];
-    if(shared&&enabled.state!=NSControlStateValueOn)[views addObject:VIMText(VIMLocalized(@"settings.local-connections-are-turned-off-enable-them-in-advanced-then", @"Local connections are turned off. Enable them in Advanced, then restart this Mac."),NO)];
+    if(shared&&enabled.state!=NSControlStateValueOn)[views addObject:VIMText(VIMLocalized(@"settings.local-connections-are-turned-off-enable-them-in-advanced-then", @"Local connections are turned off. Enable them in Advanced, then restart this virtual machine."),NO)];
     if(!shared)[views addObject:VIMText(VIMLocalized(@"settings.connect-directly-using-the-address-above-service-access-is-controlled", @"Connect directly using the address above. Service access is controlled by Sharing and Firewall settings inside the virtual machine; local port forwarding is not used."),NO)];
     return VIMColumn(views);
 }
@@ -1046,7 +1046,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         caption.yPlacement=NSGridCellPlacementNone;
         caption.customPlacementConstraints=@[[caption.contentView.firstBaselineAnchor constraintEqualToAnchor:(row==0?mac:type).firstBaselineAnchor]];
     }
-    VIMConfigurationSheet *sheet=[[VIMConfigurationSheet alloc] initWithTitle:VIMLocalized(@"ui.network-advanced", @"Network — Advanced") content:VIMColumn(@[grid,VIMText(VIMLocalized(@"settings.changes-take-effect-the-next-time-this-mac-starts", @"Changes take effect the next time this Mac starts."),NO)])];
+    VIMConfigurationSheet *sheet=[[VIMConfigurationSheet alloc] initWithTitle:VIMLocalized(@"ui.network-advanced", @"Network — Advanced") content:VIMColumn(@[grid,VIMText(VIMLocalized(@"settings.changes-take-effect-the-next-time-this-mac-starts", @"Changes take effect the next time this virtual machine starts."),NO)])];
     __weak typeof(self) weakSelf=self;
     sheet.save=^BOOL(NSWindow *window){
         NSError *error=nil;
@@ -1082,7 +1082,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSNumber *port=VIMSuggestedForwardPort(portKey,current,self.machine.URL);
     if(!port) {
         VIMPresentError([NSError errorWithDomain:@"VirtualIntelMac.Settings" code:1 userInfo:@{
-            @"Setting":portKey,NSLocalizedDescriptionKey:VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual Macs or network services, then try again.")
+            @"Setting":portKey,NSLocalizedDescriptionKey:VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual machines or network services, then try again.")
         }],self.window);
         return NO;
     }
@@ -1261,7 +1261,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([key isEqual:@"Name"]) {
         if([field.stringValue isEqual:self.machine.pendingName?:self.machine.name]){self.feedback.stringValue=@"";return;}
         if(![self.machine rename:field.stringValue error:&error]){self.feedback.stringValue=error.localizedDescription;self.invalidField=YES;}
-        else {self.feedback.stringValue=@"";self.window.title=[NSString stringWithFormat:@"“%@” Configuration",self.machine.pendingName?:self.machine.name];if(self.completion)self.completion();}
+        else {self.feedback.stringValue=@"";self.window.title=[NSString stringWithFormat:VIMLocalized(@"ui.configuration", @"“%@” Configuration"),self.machine.pendingName?:self.machine.name];if(self.completion)self.completion();}
         return;
     }
     NSScanner *scanner=[NSScanner scannerWithString:field.stringValue];long long value=0;
@@ -1488,7 +1488,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
         return [[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToURL:URL options:NSDataWritingAtomic error:error];
     }
-    if(error)*error=[NSError errorWithDomain:@"VirtualIntelMac.Configuration" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"settings.open-this-mac-s-configuration-before-capturing-its-preview", @"Open this Mac’s configuration before capturing its preview.")}];
+    if(error)*error=[NSError errorWithDomain:@"VirtualIntelMac.Configuration" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"settings.open-this-mac-s-configuration-before-capturing-its-preview", @"Open this virtual machine’s configuration before capturing its preview.")}];
     return NO;
 }
 + (void)requestMicrophoneAccessFromWindow:(NSWindow *)window {

@@ -286,7 +286,7 @@ int main(int argc, const char *argv[]) {
             NSError *invalidRequest = nil;
             BOOL started = [VIMDiskMaintenance startForPackage:alpha.URL identifier:@"invalid" qemuImage:[NSURL fileURLWithPath:@"/unused/qemu-img"] compressed:NO
                 progress:^(NSString *phase, double fraction) {} completion:^(NSDictionary *result, NSError *error) {} error:&invalidRequest];
-            Check(!started && [invalidRequest.localizedDescription isEqual:chinese ? @"此虚拟Intel Mac的磁盘维护请求无效。" : @"This Mac’s disk maintenance request is invalid."], @"Disk maintenance validation errors were not localized");
+            Check(!started && [invalidRequest.localizedDescription isEqual:chinese ? @"此虚拟机的磁盘维护请求无效。" : @"This virtual machine’s disk maintenance request is invalid."], @"Disk maintenance validation errors were not localized");
             (void)menus;
             printf("Production picker (%s), menus and sorting localization passed: %s\n",experimental?"experimental":"shipping",argv[argc - 1]);
         } @finally {

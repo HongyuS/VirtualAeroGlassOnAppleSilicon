@@ -104,7 +104,7 @@ static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
     int fd=open(lock.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);struct stat info;
     if(fd<0||fstat(fd,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||flock(fd,LOCK_EX|LOCK_NB)) {
-        if(fd>=0)close(fd);Fail(error,VIMLocalized(@"ui.this-mac-s-settings-are-being-saved-please-try-again", @"This Mac’s settings are being saved. Please try again."));return -1;
+        if(fd>=0)close(fd);Fail(error,VIMLocalized(@"ui.this-mac-s-settings-are-being-saved-please-try-again", @"This virtual machine’s settings are being saved. Please try again."));return -1;
     }return fd;
 }
 static void RelocatedPackage(NSURL *old,NSURL *new,NSString *identifier) {
@@ -794,20 +794,20 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
 - (BOOL)saveAutomaticSetup:(NSDictionary *)profile error:(NSError **)error {
     if(![VIMAutomaticSetup supportsGuest:self.guest]||![self.configuration[@"InstallState"] isEqual:@"installing"]||
        ![profile isKindOfClass:NSDictionary.class]||![profile[@"FormatVersion"] isEqual:@1]||![profile[@"Enabled"] isEqual:@YES])
-        return Fail(error,VIMLocalized(@"ui.automatic-setup-is-only-available-for-a-new-virtual-mac-installation", @"Automatic setup is only available for a new virtual Mac installation."));
+        return Fail(error,VIMLocalized(@"ui.automatic-setup-is-only-available-for-a-new-virtual-mac-installation", @"Automatic setup is only available for a new virtual machine installation."));
     NSMutableSet *allowed=[NSMutableSet setWithArray:@[@"FormatVersion",@"Enabled",@"Username",@"FileSharing",@"RemoteLogin",@"CredentialIdentifier"]];
     // Old saved transactions retain their one-time-login behavior. New UI
     // and CLI transactions explicitly request persistent automatic login.
     if(profile[@"AutomaticLogin"]) [allowed addObject:@"AutomaticLogin"];
     // Development test installs only.
     if(profile[@"ScreenSaverDisabled"]){
-        if(![profile[@"ScreenSaverDisabled"] isEqual:@YES])return Fail(error,@"Automatic setup contains an unsupported option.");
+        if(![profile[@"ScreenSaverDisabled"] isEqual:@YES])return Fail(error,VIMLocalized(@"ui.automatic-setup-contains-an-unsupported-option", @"Automatic setup contains an unsupported option."));
         [allowed addObject:@"ScreenSaverDisabled"];
     }
-    if(![allowed isEqual:[NSSet setWithArray:profile.allKeys]])return Fail(error,@"Automatic setup contains an unsupported option.");
+    if(![allowed isEqual:[NSSet setWithArray:profile.allKeys]])return Fail(error,VIMLocalized(@"ui.automatic-setup-contains-an-unsupported-option", @"Automatic setup contains an unsupported option."));
     if(![VIMAutomaticSetup validateUsername:profile[@"Username"] error:error]||
        ![profile[@"CredentialIdentifier"] isKindOfClass:NSString.class]||![[NSUUID alloc] initWithUUIDString:profile[@"CredentialIdentifier"]])
-        return Fail(error,VIMLocalized(@"ui.check-the-virtual-mac-s-account-and-setup-credential", @"Check the virtual Mac’s account and setup credential."));
+        return Fail(error,VIMLocalized(@"ui.check-the-virtual-mac-s-account-and-setup-credential", @"Check the virtual machine’s account and setup credential."));
     for(NSString *key in (profile[@"AutomaticLogin"]?@[@"FileSharing",@"RemoteLogin",@"AutomaticLogin"]:@[@"FileSharing",@"RemoteLogin"]))
         if(![profile[key] isKindOfClass:NSNumber.class]||([profile[key] doubleValue]!=0&&[profile[key] doubleValue]!=1))return Fail(error,VIMLocalized(@"ui.check-the-automatic-sharing-options", @"Check the automatic sharing options."));
     NSDictionary *target=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"State/InstallationTarget.plist"]];
@@ -816,7 +816,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     NSURL *lock=[self.URL URLByAppendingPathComponent:@"State/Session.lock"];
     int fd=open(lock.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
     struct stat lockInfo;
-    if(fd<0||fstat(fd,&lockInfo)||!S_ISREG(lockInfo.st_mode)||lockInfo.st_nlink!=1||flock(fd,LOCK_EX|LOCK_NB)){if(fd>=0)close(fd);return Fail(error,VIMLocalized(@"ui.stop-this-virtual-mac-before-changing-its-initial-setup", @"Stop this virtual Mac before changing its initial setup."));}
+    if(fd<0||fstat(fd,&lockInfo)||!S_ISREG(lockInfo.st_mode)||lockInfo.st_nlink!=1||flock(fd,LOCK_EX|LOCK_NB)){if(fd>=0)close(fd);return Fail(error,VIMLocalized(@"ui.stop-this-virtual-mac-before-changing-its-initial-setup", @"Stop this virtual machine before changing its initial setup."));}
     @try {
         NSURL *journal=[self.URL URLByAppendingPathComponent:@"State/AutomaticSetup.plist"];
         if([NSFileManager.defaultManager fileExistsAtPath:journal.path]) {
@@ -947,7 +947,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         int issue = errno;
         close(fd);
         if (issue == EWOULDBLOCK && !launch) return YES;
-        if (issue == EWOULDBLOCK) return Fail(error, VIMLocalized(@"session.this-mac-is-already-in-use-or-its-session-lock", @"This Mac is already in use, or its session lock could not be opened. Close its other session before starting it here."));
+        if (issue == EWOULDBLOCK) return Fail(error, VIMLocalized(@"session.this-mac-is-already-in-use-or-its-session-lock", @"This virtual machine is already in use, or its session lock could not be opened. Close its other session before starting it here."));
         return Fail(error, VIMLocalized(@"ui.this-mac-s-configuration-lock-is-unavailable", @"This Mac’s configuration lock is unavailable."));
     }
     int edit = ConfigurationLock(old, error);
@@ -984,7 +984,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         for (NSString *key in ForwardingKeys()) if (!config[key]) [missing addObject:key];
         if (missing.count) {
             NSDictionary *defaults = VIMNetworkConfigurationWithDefaults(config, old.URLByDeletingLastPathComponent, old);
-            if (!defaults) return Fail(error, VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual Macs or network services, then try again."));
+            if (!defaults) return Fail(error, VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual machines or network services, then try again."));
             NSMutableDictionary *generated = [NSMutableDictionary dictionary];
             for (NSString *key in missing) generated[key] = defaults[key];
             if (!ValidatedSettings(generated, config, nil, error)) return NO;
@@ -1093,7 +1093,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         if(!claim)return YES;
         NSURL *directory=[self.URL URLByAppendingPathComponent:@"State/UpdateRepairs" isDirectory:YES];
         if(mkdir(directory.fileSystemRepresentation,0700)&&errno!=EEXIST)
-            return Fail(error,VIMLocalized(@"ui.the-macos-update-s-graphics-setup-record-could-not-be-saved-make", @"The macOS update’s graphics setup record could not be saved. Make sure the library drive is connected and writable, then restart the virtual Mac."));
+            return Fail(error,VIMLocalized(@"ui.the-macos-update-s-graphics-setup-record-could-not-be-saved-make", @"The macOS update’s graphics setup record could not be saved. Make sure the library drive is connected and writable, then restart the virtual machine."));
         struct stat info;
         if(lstat(directory.fileSystemRepresentation,&info)||!S_ISDIR(info.st_mode))
             return Fail(error,VIMLocalized(@"ui.the-macos-update-repair-records-folder-is-not-a-regular-folder-no", @"The macOS update repair records folder is not a regular folder. No automatic repair was started."));
@@ -1257,7 +1257,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
            ![receipt[@"MachineIdentifier"] isEqual:fresh.configuration[@"Identifier"]])return Fail(error,VIMLocalized(@"ui.installer-cleanup-is-not-yet-authorized-for-this-mac", @"Installer cleanup is not yet authorized for this Mac."));
         NSDictionary *owner=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"Installation/Ownership.plist"]];
         if(!owner){[fresh retireVerifiedHostInstallDownload];return YES;}
-        if(![owner[@"MachineIdentifier"] isEqual:fresh.configuration[@"Identifier"]])return Fail(error,@"Installer ownership changed. Its files were retained.");
+        if(![owner[@"MachineIdentifier"] isEqual:fresh.configuration[@"Identifier"]])return Fail(error,VIMLocalized(@"ui.installer-ownership-changed-its-files-were-retained", @"Installer ownership changed. Its files were retained."));
         BOOL removed=RemovePreparedMedia(owner[@"Media"],self.URL);
         NSDictionary *profile=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"State/AutomaticSetup.plist"]];
         if(profile[@"CredentialIdentifier"]&&![VIMAutomaticSetup removePasswordForIdentifier:profile[@"CredentialIdentifier"] error:error])return NO;
@@ -1401,7 +1401,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         @"Disk":@"Disks/System.qcow2", @"Firmware":paths[0], @"NVRAM":paths[1], @"BootMedia":paths[2],
         @"BootMediaKind":efiDisk?@"efi-disk":@"legacy-opencore-iso", @"CPUCount":@4, @"MemoryMiB":@4096,
         @"FirmwareSource":@"application", @"InstallState":@"imported-prepared", @"ImportedFrom":disk.path},library,destination);
-    if(!c){Fail(error,VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual Macs or network services, then try again."));return nil;}
+    if(!c){Fail(error,VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual machines or network services, then try again."));return nil;}
     if (!Save(c, [stage URLByAppendingPathComponent:@"Machine.plist"], error) ||
         !Save(@{@"Phase":@"complete", @"Source":disk.path}, [stage URLByAppendingPathComponent:@"State/Import.plist"], error) ||
         !PublishPreparedPackage(stage,destination,error)) return nil;
@@ -1469,7 +1469,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     NSMutableDictionary *configuration=[VIMNetworkConfigurationWithDefaults(base,library,destination) mutableCopy];
     if(!configuration) {
         [fm removeItemAtURL:stage error:nil];
-        Fail(error,VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual Macs or network services, then try again."));
+        Fail(error,VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual machines or network services, then try again."));
         return nil;
     }
     if(!Save(configuration,[stage URLByAppendingPathComponent:@"Machine.plist"],error)) {
@@ -1535,7 +1535,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         @"Firmware":paths[0],@"NVRAM":paths[1],@"BootMedia":paths[2],@"BootMediaKind":efiDisk?@"efi-disk":@"legacy-opencore-iso",
         @"FirmwareSource":@"application",@"InstallerMediaShared":@YES,
         @"InstallerMedia":paths[3],@"InstallerMediaKind":EFIDisk(installer)?@"disk":@"optical",@"InstallState":@"installing"},library,destination) mutableCopy];
-    if(!configuration){Fail(error,VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual Macs or network services, then try again."));return nil;}
+    if(!configuration){Fail(error,VIMLocalized(@"ui.no-local-connection-ports-are-available-close-unused-virtual-macs-or-network", @"No local connection ports are available. Close unused virtual machines or network services, then try again."));return nil;}
     if(tigerResearch) {
         configuration[@"FirmwareSource"]=@"package";
     }

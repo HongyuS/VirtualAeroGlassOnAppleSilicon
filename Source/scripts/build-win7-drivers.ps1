@@ -6,6 +6,7 @@ param(
   [string]$PfxPath = '',
   [string]$PfxPassword = $env:VAG_PFX_PASSWORD,
   [string]$CertThumbprint = '',
+  [string]$Wdk22621KmX86 = $env:WDK22621_KM_X86,
   [switch]$SkipFetch,
   [switch]$BuildProbe
 )
@@ -107,6 +108,7 @@ function Find-Wdk {
   }
 
   return @{
+    Version = $incVerDir.Name
     BinDir = $binVerDir.FullName
     Inf2Cat = Join-Path $binVerDir.FullName 'x86\Inf2Cat.exe'
     SignTool = Join-Path $binVerDir.FullName 'x64\signtool.exe'
@@ -114,6 +116,108 @@ function Find-Wdk {
     IncludeShared = Join-Path $incVerDir.FullName 'shared'
     IncludeKm = Join-Path $incVerDir.FullName 'km'
     LibUmRoot = Join-Path $libRoot ($incVerDir.Name + '\um')
+  }
+}
+
+function Test-WdkKmX86Dir {
+  param([string]$Path)
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+  foreach ($lib in @('displib.lib', 'BufferOverflowK.lib', 'ntoskrnl.lib')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Path $lib))) { return $false }
+  }
+  return $true
+}
+
+function Resolve-Wdk22621KmX86 {
+  param(
+    [string]$ExplicitPath,
+    [string]$WorkDir,
+    [switch]$SkipFetch
+  )
+  $cachedKmX86 = Join-Path $WorkDir 'wdk-22621\km\x86'
+  $candidates = @()
+  if ($ExplicitPath) { $candidates += $ExplicitPath }
+  $candidates += @(
+    (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Lib\10.0.22621.0\km\x86'),
+    'C:\Dev\wdk-22621\kit\Windows Kits\10\Lib\10.0.22621.0\km\x86',
+    $cachedKmX86
+  )
+  foreach ($cand in $candidates) {
+    if (Test-WdkKmX86Dir $cand) {
+      return (Resolve-Path -LiteralPath $cand).Path
+    }
+  }
+
+  if ($SkipFetch) {
+    throw "WDK 10.0.22621.0 km\x86 libraries (displib.lib, BufferOverflowK.lib, ntoskrnl.lib) not found and -SkipFetch was set. Pass -Wdk22621KmX86 or set WDK22621_KM_X86."
+  }
+
+  Write-Host 'WDK 10.0.22621.0 km\x86 libraries not found locally; downloading official WDK 22621 layout for 32-bit KMD linkage...'
+  $tmpRoot = Join-Path $WorkDir 'wdk-22621-tmp'
+  $layoutDir = Join-Path $tmpRoot 'layout'
+  $extractDir = Join-Path $tmpRoot 'extract'
+  $setupExe = Join-Path $tmpRoot 'wdksetup-22621.exe'
+  if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -Recurse -Force -LiteralPath $tmpRoot }
+  New-Item -ItemType Directory -Force -Path $layoutDir, $extractDir, $cachedKmX86 | Out-Null
+
+  try {
+    Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/?linkid=2330411' -OutFile $setupExe
+    $layoutProc = Start-Process -FilePath $setupExe -ArgumentList "/layout `"$layoutDir`" /quiet /norestart" -Wait -PassThru
+    if ($layoutProc.ExitCode -ne 0 -and $layoutProc.ExitCode -ne 3010) {
+      throw "WDK 22621 /layout failed with exit code $($layoutProc.ExitCode)"
+    }
+
+    $installersDir = Join-Path $layoutDir 'Installers'
+    $allMsis = Get-ChildItem -Path $installersDir -Filter '*.msi' -ErrorAction SilentlyContinue
+    if (-not $allMsis) {
+      $allMsis = Get-ChildItem -Path $layoutDir -Filter '*.msi' -Recurse -ErrorAction SilentlyContinue
+    }
+    if (-not $allMsis) {
+      throw "No MSI files found in WDK 22621 layout under $layoutDir"
+    }
+
+    # Prioritize x86 header/library MSIs so extraction completes quickly without unpacking unrelated kits.
+    $seenMsis = @{}
+    $orderedMsis = New-Object System.Collections.Generic.List[object]
+    foreach ($pattern in @('(?i)(headers|libraries).*x86', '(?i)driver.*kit.*x86', '(?i)(headers|libraries)', '.*')) {
+      foreach ($msi in ($allMsis | Where-Object { $_.Name -match $pattern })) {
+        if ($msi -and -not $seenMsis.ContainsKey($msi.FullName)) {
+          $seenMsis[$msi.FullName] = $true
+          $orderedMsis.Add($msi)
+        }
+      }
+    }
+
+    $foundKmX86 = ''
+    foreach ($msi in $orderedMsis) {
+      Write-Host ("Extracting WDK 22621 MSI: {0}" -f $msi.Name)
+      $msiProc = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$extractDir`"" -Wait -PassThru
+      if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) {
+        Write-Host ("  Skipping {0} (msiexec exit {1})" -f $msi.Name, $msiProc.ExitCode)
+        continue
+      }
+      $displib = Get-ChildItem -Path $extractDir -Filter 'displib.lib' -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.DirectoryName -match '(?i)[\\/]km[\\/]x86$' } |
+        Select-Object -First 1
+      if ($displib -and (Test-WdkKmX86Dir $displib.DirectoryName)) {
+        $foundKmX86 = $displib.DirectoryName
+        break
+      }
+    }
+
+    if (-not $foundKmX86) {
+      throw "Failed to extract WDK 10.0.22621.0 km\x86 libraries (displib.lib / BufferOverflowK.lib / ntoskrnl.lib) from $layoutDir"
+    }
+
+    Copy-Item -Force -Recurse -Path (Join-Path $foundKmX86 '*') -Destination $cachedKmX86
+    if (-not (Test-WdkKmX86Dir $cachedKmX86)) {
+      throw "Copied WDK 22621 km\x86 directory failed verification: $cachedKmX86"
+    }
+    return (Resolve-Path -LiteralPath $cachedKmX86).Path
+  } finally {
+    if (Test-Path -LiteralPath $tmpRoot) {
+      Remove-Item -Recurse -Force -LiteralPath $tmpRoot -ErrorAction SilentlyContinue
+    }
   }
 }
 
@@ -198,10 +302,31 @@ function Invoke-VcCmd {
   Invoke-Checked 'cmd.exe' @('/c', $WrapperPath)
 }
 
+function Verify-StaticCrt {
+  param(
+    [string]$VcVarsAll,
+    [string]$VcArch,
+    [hashtable]$Wdk,
+    [string]$BinaryPath,
+    [string]$WrapperPath
+  )
+  $impFile = "$WrapperPath.imp"
+  $script = @"
+dumpbin /imports "$BinaryPath" > "$impFile"
+if errorlevel 1 exit /b 1
+"@
+  Invoke-VcCmd -VcVarsAll $VcVarsAll -VcArch $VcArch -Wdk $Wdk -Body $script -WrapperPath $WrapperPath
+  $impText = Get-Content -LiteralPath $impFile -Raw
+  if ($impText -match '(?i)(VCRUNTIME|UCRTBASE|api-ms-win-crt|MSVCP)') {
+    throw "Non-static CRT dependency detected in $BinaryPath`n$impText"
+  }
+}
+
 function Verify-UmdBinary {
   param(
     [string]$VcVarsAll,
     [string]$VcArch,
+    [hashtable]$Wdk,
     [string]$DllPath,
     [string]$WrapperPath
   )
@@ -226,6 +351,69 @@ if errorlevel 1 exit /b 1
   }
 }
 
+function Resolve-SigningContext {
+  param(
+    [string]$PfxPath,
+    [string]$PfxPassword,
+    [string]$CertThumbprint
+  )
+  if ($PfxPath) {
+    if (-not (Test-Path -LiteralPath $PfxPath)) { throw "PFX file not found: $PfxPath" }
+    return @{
+      Mode = 'pfx'
+      PfxPath = $PfxPath
+      PfxPassword = $PfxPassword
+    }
+  }
+  if ($CertThumbprint) {
+    return @{
+      Mode = 'sha1'
+      Thumbprint = $CertThumbprint
+    }
+  }
+  $wdkCert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
+    Where-Object { $_.Subject -match 'WDKTestCert' } | Select-Object -First 1
+  if ($wdkCert) {
+    return @{
+      Mode = 'sha1'
+      Thumbprint = $wdkCert.Thumbprint
+    }
+  }
+  $selfCert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue |
+    Where-Object { $_.Subject -eq 'CN=Virtual Aero Glass Test Signing' } | Select-Object -First 1
+  if (-not $selfCert) {
+    $selfCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Virtual Aero Glass Test Signing' -CertStoreLocation Cert:\CurrentUser\My
+  }
+  return @{
+    Mode = 'sha1'
+    Thumbprint = $selfCert.Thumbprint
+  }
+}
+
+function Sign-CatalogFile {
+  param(
+    [hashtable]$Wdk,
+    [hashtable]$SignContext,
+    [string]$CatPath
+  )
+  if (-not (Test-Path -LiteralPath $CatPath)) {
+    throw "Catalog file not found: $CatPath"
+  }
+  if ($SignContext.Mode -eq 'pfx') {
+    $signArgs = @('sign', '/f', $SignContext.PfxPath)
+    if ($SignContext.PfxPassword) { $signArgs += @('/p', $SignContext.PfxPassword) }
+    $signArgs += @('/fd', 'sha1', $CatPath)
+    Invoke-Checked $Wdk.SignTool $signArgs
+  } else {
+    Invoke-Checked $Wdk.SignTool @('sign', '/sha1', $SignContext.Thumbprint, '/fd', 'sha1', $CatPath)
+  }
+  $sig = Get-AuthenticodeSignature -LiteralPath $CatPath
+  if (-not $sig -or -not $sig.SignerCertificate) {
+    throw "Catalog signature verification failed for $CatPath"
+  }
+  return $sig
+}
+
 $HostArch = $env:PROCESSOR_ARCHITECTURE
 $regArch = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction SilentlyContinue).PROCESSOR_ARCHITECTURE
 if ($regArch) { $HostArch = $regArch }
@@ -237,17 +425,20 @@ $VcX86 = if ($IsArm64Host) { 'arm64_x86' } else { 'x86' }
 $VS = Find-VisualStudio
 $Wdk = Find-Wdk
 Write-Host ("VS: {0}" -f $VS.InstallPath)
-Write-Host ("WDK: {0} (Include: {1})" -f $Wdk.BinDir, $Wdk.IncludeUm)
+Write-Host ("WDK: {0} (Version: {1}, Include: {2})" -f $Wdk.BinDir, $Wdk.Version, $Wdk.IncludeUm)
 
 $SrcRoot = Join-Path $WorkDir 'src'
 $BuildRoot = Join-Path $WorkDir 'build'
 New-Item -ItemType Directory -Force -Path $SrcRoot, $BuildRoot, $OutDir | Out-Null
 
+$ResolvedWdkKmX86 = Resolve-Wdk22621KmX86 -ExplicitPath $Wdk22621KmX86 -WorkDir $WorkDir -SkipFetch:$SkipFetch
+Write-Host ("WDK 22621 km\x86: {0}" -f $ResolvedWdkKmX86)
+
 $ViogpuDir = Ensure-PatchedRepo -Name 'viogpu-wddm' -Spec $Manifest.viogpu_wddm -SrcRoot $SrcRoot
 $MesaDir = Ensure-PatchedRepo -Name 'mesa' -Spec $Manifest.mesa -SrcRoot $SrcRoot
 
-# 1. Build KMD + services (viogpu3d.sys, viogpuap.exe, vgpusrv.exe)
-$msbuildArgs = @(
+# 1a. Build x64 KMD + services (viogpu3d.sys, viogpuap.exe, vgpusrv.exe)
+$msbuildX64Args = @(
   (Join-Path $ViogpuDir 'viogpu.sln'),
   '/t:viogpu3d',
   '/p:Configuration=Win10 Release',
@@ -259,13 +450,40 @@ $msbuildArgs = @(
   '/v:m',
   '/nologo'
 )
-Invoke-Checked $VS.MSBuild $msbuildArgs
+Invoke-Checked $VS.MSBuild $msbuildX64Args
 
-$KmdSys = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_amd64\amd64\viogpu3d.sys'
-$ViogpuAp = Join-Path $ViogpuDir 'viogpuap\objfre_win10_amd64\amd64\viogpuap.exe'
-$VgpusRv = Join-Path $ViogpuDir 'viogpusc\objfre_win10_amd64\amd64\vgpusrv.exe'
-foreach ($f in @($KmdSys, $ViogpuAp, $VgpusRv)) {
-  if (-not (Test-Path $f)) { throw "Missing KMD build artifact: $f" }
+$KmdSys64 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_amd64\amd64\viogpu3d.sys'
+$ViogpuAp64 = Join-Path $ViogpuDir 'viogpuap\objfre_win10_amd64\amd64\viogpuap.exe'
+$VgpusRv64 = Join-Path $ViogpuDir 'viogpusc\objfre_win10_amd64\amd64\vgpusrv.exe'
+foreach ($f in @($KmdSys64, $ViogpuAp64, $VgpusRv64)) {
+  if (-not (Test-Path -LiteralPath $f)) { throw "Missing x64 KMD build artifact: $f" }
+}
+
+# 1b. Build x86 (Win32) KMD + services using WDK 22621 km\x86 libs side-by-side
+# Use a .cmd wrapper matching Source/probes/win7-d3d/tools/build-kmd.cmd so the
+# trailing backslash in DDK_LIB_PATH is preserved safely even if the path has spaces.
+$WdkKmX86Clean = $ResolvedWdkKmX86.TrimEnd('\')
+$KmdX86Wrapper = Join-Path $BuildRoot 'build-kmd-x86.cmd'
+$KmdX86Lines = @(
+  '@echo off',
+  'setlocal',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:_BUILD_MINOR_VERSION_={2} /p:TargetPlatformVersion_CO={3} /v:m /nologo' -f $VS.MSBuild, (Join-Path $ViogpuDir 'VirtIO\VirtioLib.vcxproj'), $Minor, $Wdk.Version),
+  'if errorlevel 1 exit /b 1',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:_BUILD_MINOR_VERSION_={2} /v:m /nologo' -f $VS.MSBuild, (Join-Path $ViogpuDir 'viogpuap\viogpuap.vcxproj'), $Minor),
+  'if errorlevel 1 exit /b 1',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:_BUILD_MINOR_VERSION_={2} /v:m /nologo' -f $VS.MSBuild, (Join-Path $ViogpuDir 'viogpusc\viogpusc.vcxproj'), $Minor),
+  'if errorlevel 1 exit /b 1',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:_BUILD_MINOR_VERSION_={2} /p:SkipPackageVerification=true /p:ApiValidator_Enable=false /p:TargetPlatformVersion_CO={3} /p:DDK_LIB_PATH="{4}\\" /p:KM_LIB_PATH="{4}" /p:KernelBufferOverflowLib="{4}\BufferOverflowK.lib" /v:m /nologo' -f $VS.MSBuild, (Join-Path $ViogpuDir 'viogpu3d\viogpu3d.vcxproj'), $Minor, $Wdk.Version, $WdkKmX86Clean),
+  'exit /b %ERRORLEVEL%'
+)
+Set-Content -LiteralPath $KmdX86Wrapper -Value $KmdX86Lines -Encoding ascii
+Invoke-Checked 'cmd.exe' @('/c', $KmdX86Wrapper)
+
+$KmdSys86 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_x86\i386\viogpu3d.sys'
+$ViogpuAp86 = Join-Path $ViogpuDir 'viogpuap\objfre_win10_x86\i386\viogpuap.exe'
+$VgpusRv86 = Join-Path $ViogpuDir 'viogpusc\objfre_win10_x86\i386\vgpusrv.exe'
+foreach ($f in @($KmdSys86, $ViogpuAp86, $VgpusRv86)) {
+  if (-not (Test-Path -LiteralPath $f)) { throw "Missing x86 KMD build artifact: $f" }
 }
 
 # 2. Build Neptune/Triton UMD x64 & x86 (static /MT)
@@ -301,7 +519,7 @@ ninja -C "$MesaX64Build" src/virtio/neptune/triton/neptune_umd.dll
 "@
 $Umd64Dll = Join-Path $MesaX64Build 'src\virtio\neptune\triton\neptune_umd.dll'
 if (-not (Test-Path $Umd64Dll)) { throw "Missing x64 UMD: $Umd64Dll" }
-Verify-UmdBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -DllPath $Umd64Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-x64.cmd')
+Verify-UmdBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -DllPath $Umd64Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-x64.cmd')
 
 $MesaX86Build = Join-Path $BuildRoot 'mesa-win7-x86'
 if (Test-Path $MesaX86Build) { Remove-Item -Recurse -Force $MesaX86Build }
@@ -312,17 +530,27 @@ ninja -C "$MesaX86Build" src/virtio/neptune/triton/neptune_umd.dll
 "@
 $Umd86Dll = Join-Path $MesaX86Build 'src\virtio\neptune\triton\neptune_umd.dll'
 if (-not (Test-Path $Umd86Dll)) { throw "Missing x86 UMD: $Umd86Dll" }
-Verify-UmdBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -DllPath $Umd86Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-x86.cmd')
+Verify-UmdBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -DllPath $Umd86Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-x86.cmd')
 
-# 3. Build Guest Agent (vag-agent.exe)
+# 3. Build Guest Agent x64 (vag-agent.exe) & x86 (vag-agent-x86.exe)
 $AgentDir = Join-Path $OutDir 'agent'
 New-Item -ItemType Directory -Force -Path $AgentDir | Out-Null
 $AgentSrc = Join-Path $SourceDir 'tools\WinGuestAgent\vag_agent.cpp'
-$AgentExe = Join-Path $AgentDir 'vag-agent.exe'
-Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-agent.cmd') -Body @"
-cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 "$AgentSrc" /Fo"$BuildRoot\vag_agent.obj" /Fe:"$AgentExe" /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF user32.lib gdi32.lib gdiplus.lib shell32.lib advapi32.lib iphlpapi.lib ws2_32.lib winhttp.lib mpr.lib ole32.lib shlwapi.lib
+$AgentLibs = 'user32.lib gdi32.lib gdiplus.lib shell32.lib advapi32.lib iphlpapi.lib ws2_32.lib winhttp.lib mpr.lib ole32.lib shlwapi.lib'
+
+$AgentExe64 = Join-Path $AgentDir 'vag-agent.exe'
+Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-agent-x64.cmd') -Body @"
+cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 "$AgentSrc" /Fo"$BuildRoot\vag_agent_x64.obj" /Fe:"$AgentExe64" /link /SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.01 /OPT:REF /OPT:ICF $AgentLibs
 "@
-if (-not (Test-Path $AgentExe)) { throw "Missing vag-agent.exe: $AgentExe" }
+if (-not (Test-Path $AgentExe64)) { throw "Missing x64 vag-agent.exe: $AgentExe64" }
+Verify-StaticCrt -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $AgentExe64 -WrapperPath (Join-Path $BuildRoot 'verify-agent-x64.cmd')
+
+$AgentExe86 = Join-Path $AgentDir 'vag-agent-x86.exe'
+Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX86 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-agent-x86.cmd') -Body @"
+cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 "$AgentSrc" /Fo"$BuildRoot\vag_agent_x86.obj" /Fe:"$AgentExe86" /link /SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.01 /OPT:REF /OPT:ICF $AgentLibs
+"@
+if (-not (Test-Path $AgentExe86)) { throw "Missing x86 vag-agent-x86.exe: $AgentExe86" }
+Verify-StaticCrt -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $AgentExe86 -WrapperPath (Join-Path $BuildRoot 'verify-agent-x86.cmd')
 
 # 4. Optional d3dprobe.exe
 if ($BuildProbe) {
@@ -335,59 +563,56 @@ cl /nologo /utf-8 /MT /O2 /W3 /EHsc /D_WIN32_WINNT=0x0601 "$ProbeSrc" /Fo"$Build
 "@
 }
 
-# 5. Stage driver package pkg<Minor> + Inf2Cat + SignTool
-$PkgDir = Join-Path $OutDir ("pkg$Minor")
-New-Item -ItemType Directory -Force -Path $PkgDir | Out-Null
+# 5. Stage driver packages pkg<Minor> (x64) and pkg<Minor>-x86 (x86) + Inf2Cat + SignTool
+$SignContext = Resolve-SigningContext -PfxPath $PfxPath -PfxPassword $PfxPassword -CertThumbprint $CertThumbprint
 
-$InfSrc = Join-Path $SourceDir 'vendor\win7-drivers\viogpu3d.inf'
-$InfDst = Join-Path $PkgDir 'viogpu3d.inf'
-Copy-Item -Force $InfSrc $InfDst
-(Get-Content -LiteralPath $InfDst) |
+# 5a. x64 package (pkg<Minor>)
+$PkgDir64 = Join-Path $OutDir ("pkg$Minor")
+if (Test-Path -LiteralPath $PkgDir64) { Remove-Item -Recurse -Force -LiteralPath $PkgDir64 }
+New-Item -ItemType Directory -Force -Path $PkgDir64 | Out-Null
+
+$InfSrc64 = Join-Path $SourceDir 'vendor\win7-drivers\viogpu3d.inf'
+$InfDst64 = Join-Path $PkgDir64 'viogpu3d.inf'
+Copy-Item -Force $InfSrc64 $InfDst64
+(Get-Content -LiteralPath $InfDst64) |
   ForEach-Object { if ($_ -match '^DriverVer=') { "DriverVer=$Date,$UmdVer" } else { $_ } } |
-  Set-Content -LiteralPath $InfDst -Encoding ascii
+  Set-Content -LiteralPath $InfDst64 -Encoding ascii
 
-Copy-Item -Force $KmdSys (Join-Path $PkgDir 'viogpu3d.sys')
-Copy-Item -Force $Umd64Dll (Join-Path $PkgDir 'neptune_umd.dll')
-Copy-Item -Force $Umd86Dll (Join-Path $PkgDir 'neptune_umd_x86.dll')
-Copy-Item -Force $VgpusRv (Join-Path $PkgDir 'vgpusrv.exe')
-Copy-Item -Force $ViogpuAp (Join-Path $PkgDir 'viogpuap.exe')
+Copy-Item -Force $KmdSys64 (Join-Path $PkgDir64 'viogpu3d.sys')
+Copy-Item -Force $Umd64Dll (Join-Path $PkgDir64 'neptune_umd.dll')
+Copy-Item -Force $Umd86Dll (Join-Path $PkgDir64 'neptune_umd_x86.dll')
+Copy-Item -Force $VgpusRv64 (Join-Path $PkgDir64 'vgpusrv.exe')
+Copy-Item -Force $ViogpuAp64 (Join-Path $PkgDir64 'viogpuap.exe')
 
-Invoke-Checked $Wdk.Inf2Cat @('/os:7_X64', "/driver:$PkgDir")
+Invoke-Checked $Wdk.Inf2Cat @('/os:7_X64', "/driver:$PkgDir64")
+$CatPath64 = Join-Path $PkgDir64 'viogpu3d.cat'
+$sig64 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPath64
 
-$CatPath = Join-Path $PkgDir 'viogpu3d.cat'
-if (-not (Test-Path $CatPath)) { throw "Inf2Cat did not produce $CatPath" }
+# 5b. x86 package (pkg<Minor>-x86, matching pack-driver.ps1 & build-win7-guest-tools-iso.py)
+$PkgDir86 = Join-Path $OutDir ("pkg$Minor-x86")
+if (Test-Path -LiteralPath $PkgDir86) { Remove-Item -Recurse -Force -LiteralPath $PkgDir86 }
+New-Item -ItemType Directory -Force -Path $PkgDir86 | Out-Null
 
-$signed = $false
-if ($PfxPath) {
-  if (-not (Test-Path $PfxPath)) { throw "PFX file not found: $PfxPath" }
-  $signArgs = @('sign', '/f', $PfxPath)
-  if ($PfxPassword) { $signArgs += @('/p', $PfxPassword) }
-  $signArgs += @('/fd', 'sha1', $CatPath)
-  Invoke-Checked $Wdk.SignTool $signArgs
-  $signed = $true
-} elseif ($CertThumbprint) {
-  Invoke-Checked $Wdk.SignTool @('sign', '/sha1', $CertThumbprint, '/fd', 'sha1', $CatPath)
-  $signed = $true
-} else {
-  $wdkCert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
-    Where-Object { $_.Subject -match 'WDKTestCert' } | Select-Object -First 1
-  if ($wdkCert) {
-    Invoke-Checked $Wdk.SignTool @('sign', '/sha1', $wdkCert.Thumbprint, '/fd', 'sha1', $CatPath)
-    $signed = $true
-  } else {
-    $selfCert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue |
-      Where-Object { $_.Subject -eq 'CN=Virtual Aero Glass Test Signing' } | Select-Object -First 1
-    if (-not $selfCert) {
-      $selfCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Virtual Aero Glass Test Signing' -CertStoreLocation Cert:\CurrentUser\My
-    }
-    Invoke-Checked $Wdk.SignTool @('sign', '/sha1', $selfCert.Thumbprint, '/fd', 'sha1', $CatPath)
-    $signed = $true
-  }
+$InfSrc86 = Join-Path $SourceDir 'vendor\win7-drivers\viogpu3d_x86.inf'
+if (-not (Test-Path -LiteralPath $InfSrc86)) { throw "Missing x86 INF template: $InfSrc86" }
+$InfDst86 = Join-Path $PkgDir86 'viogpu3d.inf'
+Copy-Item -Force $InfSrc86 $InfDst86
+(Get-Content -LiteralPath $InfDst86) |
+  ForEach-Object { if ($_ -match '^DriverVer=') { "DriverVer=$Date,$UmdVer" } else { $_ } } |
+  Set-Content -LiteralPath $InfDst86 -Encoding ascii
+
+Copy-Item -Force $KmdSys86 (Join-Path $PkgDir86 'viogpu3d.sys')
+Copy-Item -Force $Umd86Dll (Join-Path $PkgDir86 'neptune_umd.dll')
+Copy-Item -Force $VgpusRv86 (Join-Path $PkgDir86 'vgpusrv.exe')
+Copy-Item -Force $ViogpuAp86 (Join-Path $PkgDir86 'viogpuap.exe')
+
+Invoke-Checked $Wdk.Inf2Cat @('/os:7_X86', "/driver:$PkgDir86")
+$CatPath86 = Join-Path $PkgDir86 'viogpu3d.cat'
+$sig86 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPath86
+
+if ($sig64.SignerCertificate.Thumbprint -ne $sig86.SignerCertificate.Thumbprint) {
+  throw ("x64 and x86 catalogs were signed with different certificates: {0} vs {1}" -f $sig64.SignerCertificate.Thumbprint, $sig86.SignerCertificate.Thumbprint)
 }
 
-$sig = Get-AuthenticodeSignature -LiteralPath $CatPath
-if (-not $signed -or -not $sig.SignerCertificate) {
-  throw "Catalog signature verification failed for $CatPath"
-}
-
-Write-Host ("Driver package ready: {0} (DriverVer={1},{2}, signer={3})" -f $PkgDir, $Date, $UmdVer, $sig.SignerCertificate.Subject)
+Write-Host ("Driver packages ready: x64={0}, x86={1} (DriverVer={2},{3}, signer={4})" -f $PkgDir64, $PkgDir86, $Date, $UmdVer, $sig64.SignerCertificate.Subject)
+Write-Host ("Guest Agents ready: x64={0}, x86={1}" -f $AgentExe64, $AgentExe86)

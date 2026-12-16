@@ -164,7 +164,7 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
         if(configLock<0) {
             close(sessionLock);
             @synchronized(VIMActiveSnapshotPackages()){[VIMActiveSnapshotPackages() removeObject:key];}
-            dispatch_async(dispatch_get_main_queue(),^{completion(nil,VIMSnapshotError(VIMLocalized(@"ui.this-mac-s-settings-are-being-saved-please-try-again", @"This Mac’s settings are being saved. Please try again.")));});
+            dispatch_async(dispatch_get_main_queue(),^{completion(nil,VIMSnapshotError(VIMLocalized(@"ui.this-mac-s-settings-are-being-saved-please-try-again", @"This virtual machine’s settings are being saved. Please try again.")));});
             return;
         }
         void (^finish)(id, NSError *)=^(id result, NSError *error){
@@ -306,7 +306,7 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
     if(!trimmedName.length){if(error)*error=VIMSnapshotError(VIMLocalized(@"snapshots.enter-a-name", @"Enter a name for the snapshot."));return NO;}
     NSURL *package=machine.URL.URLByResolvingSymlinksInPath;
     int lock=VIMAcquireFileLock([package URLByAppendingPathComponent:@"State/Configuration.lock"]);
-    if(lock<0){if(error)*error=VIMSnapshotError(VIMLocalized(@"ui.this-mac-s-settings-are-being-saved-please-try-again", @"This Mac’s settings are being saved. Please try again."));return NO;}
+    if(lock<0){if(error)*error=VIMSnapshotError(VIMLocalized(@"ui.this-mac-s-settings-are-being-saved-please-try-again", @"This virtual machine’s settings are being saved. Please try again."));return NO;}
     NSDictionary *existing=[NSDictionary dictionaryWithContentsOfURL:VIMSnapshotsPlistURL(package)];
     NSArray *entries=[existing[@"Snapshots"] isKindOfClass:NSArray.class]?existing[@"Snapshots"]:@[];
     NSMutableArray *updatedEntries=[NSMutableArray arrayWithCapacity:entries.count];

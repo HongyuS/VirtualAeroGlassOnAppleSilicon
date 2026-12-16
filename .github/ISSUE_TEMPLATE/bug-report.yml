@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report an issue with VirtualIntelMac.
+description: Report an issue with Virtual Aero Glass.
 labels: ["bug"]
 body:
   - type: textarea
@@ -27,14 +27,36 @@ body:
     attributes:
       label: Screenshots
       description: "Add screenshots or screen recordings if applicable."
+  - type: dropdown
+    id: guest_os
+    attributes:
+      label: Guest OS
+      options:
+        - Windows 7 SP1 (x64)
+        - Windows 7 SP1 (x86)
+        - Windows Vista (x64 / x86, experimental)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: dx_backend
+    attributes:
+      label: DirectX Backend
+      options:
+        - DXMT Neptune (built-in default)
+        - Apple D3DMetal 4.0 beta 4+ (optional ARM64)
+        - Standard VGA (Guest Tools not installed)
+    validations:
+      required: true
   - type: textarea
     id: guestinfo
     attributes:
-      label: Guest Info
+      label: Guest & Guest Tools Info
       placeholder: |
-        - OS: Mac OS X 10.6.8
-        - RAM: 4GB
-        - CPU Cores: 2 Cores
+        - Guest Tools / WDDM Driver Version: e.g. 8.17.1.58200 / vag-agent 1.1
+        - RAM: 4 GB
+        - CPU Cores: 4 Cores
+        - Display Resolution / Refresh Rate: e.g. 1920x1080 @ Auto (120 Hz)
     validations:
       required: true
   - type: textarea
@@ -42,15 +64,14 @@ body:
     attributes:
       label: Host Info
       placeholder: |
-        - OS: macOS 27.3 Beta (26C5035r)
-        - Machine: MacBook Pro M5 Pro (15 core CPU)
-        - RAM: 24GB
-        - CPU: M5 Pro (15 core CPU)
-        - GPU: Integrated
+        - Virtual Aero Glass Version: e.g. v2.3-alpha.4
+        - Host macOS Version: e.g. macOS 27 Golden Gate or macOS 26 Tahoe
+        - Mac Model / Chip: e.g. MacBook Pro (Apple M4 / M5 Pro)
+        - RAM: 24 GB
     validations:
       required: true
   - type: textarea
     id: diags
     attributes:
       label: Diagnostics
-      description: "To get diagnostics, go to *VirtualIntelMac -> Settings -> Diagnostics*. Then drag the exported diagnostics here."
+      description: "To collect diagnostics, open *Virtual Aero Glass -> Settings -> Export Diagnostics…* and attach the exported `Virtual Aero Glass Diagnostics.zip` (or include the VM's `State/session.log` and Windows kernel log `State/com1.log`)."

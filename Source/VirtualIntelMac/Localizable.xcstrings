@@ -8,7 +8,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "A Mac is being created"
+            "value" : "A virtual machine is being created"
           }
         },
         "zh-Hans" : {
@@ -80,7 +80,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Changing libraries does not move existing Macs. Setups already in progress keep their original location."
+            "value" : "Changing libraries does not move existing virtual machines. Setups already in progress keep their original location."
           }
         },
         "zh-Hans" : {
@@ -258,7 +258,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Downloads will appear here when you create a Mac."
+            "value" : "Downloads will appear here when you create a virtual machine."
           }
         },
         "zh-Hans" : {
@@ -437,7 +437,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keep the finished installer app and disk image for another virtual Mac. Temporary preparation files are always removed. Otherwise, the installer image is removed after the operating system is installed and graphics support is verified."
+            "value" : "Keep the finished installer app and disk image for another virtual machine. Temporary preparation files are always removed. Otherwise, the installer image is removed after the operating system is installed and graphics support is verified."
           }
         },
         "zh-Hans" : {
@@ -562,13 +562,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Running: %@\n\nSave your work in each virtual Mac before shutting down. Force Stop stops immediately without letting macOS finish."
+            "value" : "Running: %@\n\nSave your work in each virtual machine before shutting down. Force Stop stops immediately without letting the guest operating system finish."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在运行：%@\n\n关闭前，请保存各虚拟机中的工作。“强制停止”会立即停止虚拟机，不会等待macOS完成关机。"
+            "value" : "正在运行：%@\n\n关闭前，请保存各虚拟机中的工作。“强制停止”会立即停止虚拟机，不会等待客户机操作系统完成关机。"
           }
         }
       }
@@ -670,7 +670,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shut down your Macs and quit?"
+            "value" : "Shut down your virtual machines and quit?"
           }
         },
         "zh-Hans" : {
@@ -706,13 +706,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The app will stay open so you can check the virtual Mac’s window. If guest tools are unavailable, choose Shut Down from its Apple menu. Use Force Stop only if it is unresponsive."
+            "value" : "The app will stay open so you can check the virtual machine’s window. If guest tools are unavailable, choose Shut Down inside the virtual machine. Use Force Stop only if it is unresponsive."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "应用将保持打开，以便你查看虚拟机的窗口。如果客户机工具不可用，请从虚拟机的苹果菜单中选择“关机”。仅在虚拟机无响应时使用“强制停止”。"
+            "value" : "应用将保持打开，以便你查看虚拟机的窗口。如果客户机工具不可用，请在虚拟机内选择“关机”。仅在虚拟机无响应时使用“强制停止”。"
           }
         }
       }
@@ -850,7 +850,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wait for the new disk to finish being created before quitting. Your existing Macs are unchanged."
+            "value" : "Wait for the new disk to finish being created before quitting. Your existing virtual machines are unchanged."
           }
         },
         "zh-Hans" : {
@@ -868,7 +868,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac is still shutting down"
+            "value" : "Your virtual machine is still shutting down"
           }
         },
         "zh-Hans" : {
@@ -955,7 +955,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enter the virtual Mac’s setup password again. Its saved credential is not available on this Mac."
+            "value" : "Enter the virtual machine’s setup password again. Its saved credential is not available on this Mac."
           }
         },
         "zh-Hans" : {
@@ -1834,7 +1834,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Check your virtual Mac’s account"
+            "value" : "Check your virtual machine’s account"
           }
         },
         "zh-Hans" : {
@@ -2437,7 +2437,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enter a password for your virtual Mac"
+            "value" : "Enter a password for your virtual machine"
           }
         },
         "zh-Hans" : {
@@ -2545,7 +2545,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Give this virtual Mac a name so you can find it in your library."
+            "value" : "Give this virtual machine a name so you can find it in your library."
           }
         },
         "zh-Hans" : {
@@ -2689,7 +2689,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Installer ready. Creating your virtual Mac."
+            "value" : "Installer ready. Creating your virtual machine."
           }
         },
         "zh-Hans" : {
@@ -3062,7 +3062,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Preparing a virtual Mac installer"
+            "value" : "Preparing a virtual machine installer"
           }
         },
         "zh-Hans" : {
@@ -3152,7 +3152,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sign in to this virtual Mac automatically after it starts. Its password is stored by the guest’s standard automatic-login service."
+            "value" : "Sign in to this virtual machine automatically after it starts. Its password is stored by the guest’s standard automatic-login service."
           }
         },
         "zh-Hans" : {
@@ -3332,7 +3332,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "this virtual Mac"
+            "value" : "this virtual machine"
           }
         },
         "zh-Hans" : {
@@ -3845,7 +3845,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac is being created. Wait for this step to finish before closing the window."
+            "value" : "Your virtual machine is being created. Wait for this step to finish before closing the window."
           }
         },
         "zh-Hans" : {
@@ -3863,7 +3863,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac will install and set itself up automatically."
+            "value" : "Your virtual machine will install and set itself up automatically."
           }
         },
         "zh-Hans" : {
@@ -3916,7 +3916,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Includes app and virtual Mac configuration summaries and recent logs. Review the archive before sharing it."
+            "value" : "Includes app and virtual machine configuration summaries and recent logs. Review the archive before sharing it."
           }
         },
         "zh-Hans" : {
@@ -4096,7 +4096,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Password-protected disk images can’t be connected to a virtual Mac. Choose an unencrypted image instead."
+            "value" : "Password-protected disk images can’t be connected to a virtual machine. Choose an unencrypted image instead."
           }
         },
         "zh-Hans" : {
@@ -4204,7 +4204,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This virtual Mac’s USB ports are in use. Disconnect another image or USB device, then try again."
+            "value" : "This virtual machine’s USB ports are in use. Disconnect another image or USB device, then try again."
           }
         },
         "zh-Hans" : {
@@ -4402,7 +4402,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Compress this Mac’s disk?"
+            "value" : "Compress this virtual machine’s disk?"
           }
         },
         "zh-Hans" : {
@@ -4420,7 +4420,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Compressing a virtual Mac disk"
+            "value" : "Compressing a virtual machine disk"
           }
         },
         "zh-Hans" : {
@@ -4492,7 +4492,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Disk maintenance cannot follow links or operate outside this Mac’s package."
+            "value" : "Disk maintenance cannot follow links or operate outside this virtual machine’s package."
           }
         },
         "zh-Hans" : {
@@ -4654,7 +4654,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reclaim space from this Mac’s disk?"
+            "value" : "Reclaim space from this virtual machine’s disk?"
           }
         },
         "zh-Hans" : {
@@ -4762,7 +4762,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reclaiming virtual Mac disk space"
+            "value" : "Reclaiming virtual machine disk space"
           }
         },
         "zh-Hans" : {
@@ -4816,7 +4816,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shut down this Mac and wait for its other disk or session operations to finish, then try again."
+            "value" : "Shut down this virtual machine and wait for its other disk or session operations to finish, then try again."
           }
         },
         "zh-Hans" : {
@@ -4834,7 +4834,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shut down this Mac before maintaining its disk."
+            "value" : "Shut down this virtual machine before maintaining its disk."
           }
         },
         "zh-Hans" : {
@@ -5086,7 +5086,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This disk was not closed cleanly. Start and shut down the virtual Mac normally before trying again."
+            "value" : "This disk was not closed cleanly. Start and shut down the virtual machine normally before trying again."
           }
         },
         "zh-Hans" : {
@@ -5140,7 +5140,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac’s disk configuration changed. Close its settings and try again."
+            "value" : "This virtual machine’s disk configuration changed. Close its settings and try again."
           }
         },
         "zh-Hans" : {
@@ -5158,7 +5158,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac’s disk configuration changed during maintenance. The original disk has been kept."
+            "value" : "This virtual machine’s disk configuration changed during maintenance. The original disk has been kept."
           }
         },
         "zh-Hans" : {
@@ -5176,7 +5176,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac’s disk maintenance request is invalid."
+            "value" : "This virtual machine’s disk maintenance request is invalid."
           }
         },
         "zh-Hans" : {
@@ -5194,7 +5194,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac’s State folder is unavailable."
+            "value" : "This virtual machine’s State folder is unavailable."
           }
         },
         "zh-Hans" : {
@@ -5248,7 +5248,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wait for this Mac’s disk maintenance to finish before starting it."
+            "value" : "Wait for this virtual machine’s disk maintenance to finish before starting it."
           }
         },
         "zh-Hans" : {
@@ -5860,7 +5860,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sign in to the virtual Mac’s desktop before opening its settings."
+            "value" : "Sign in to the virtual machine’s desktop before opening its settings."
           }
         },
         "zh-Hans" : {
@@ -5878,7 +5878,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Start the virtual Mac, sign in and wait for setup to finish, then try again. You can also open System Preferences inside the virtual Mac."
+            "value" : "Start the virtual machine, sign in and wait for setup to finish, then try again. You can also open System Preferences inside the virtual machine."
           }
         },
         "zh-Hans" : {
@@ -5896,7 +5896,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Terminal couldn’t open the modern SSH client inside this virtual Mac. Make sure its guest support is up to date and sign in to its desktop, then try again."
+            "value" : "Terminal couldn’t open the modern SSH client inside this virtual machine. Make sure its guest support is up to date and sign in to its desktop, then try again."
           }
         },
         "zh-Hans" : {
@@ -5914,7 +5914,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The connection could not open inside the virtual Mac. Sign in to its desktop and try again."
+            "value" : "The connection could not open inside the virtual machine. Sign in to its desktop and try again."
           }
         },
         "zh-Hans" : {
@@ -6184,7 +6184,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual Mac did not acknowledge shutdown. It may already be shutting down; the request was not repeated."
+            "value" : "The virtual machine did not acknowledge shutdown. It may already be shutting down; the request was not repeated."
           }
         },
         "zh-Hans" : {
@@ -6202,7 +6202,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual Mac’s guest tools are not connected."
+            "value" : "The virtual machine’s guest tools are not connected."
           }
         },
         "zh-Hans" : {
@@ -6220,7 +6220,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wait for this virtual Mac’s current operation to finish, then try again."
+            "value" : "Wait for this virtual machine’s current operation to finish, then try again."
           }
         },
         "zh-Hans" : {
@@ -6850,7 +6850,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS kept the support disc in use. Unlock your virtual Mac, then try setup again. No system files were installed."
+            "value" : "macOS kept the support disc in use. Unlock your virtual machine, then try setup again. No system files were installed."
           }
         },
         "zh-Hans" : {
@@ -7312,7 +7312,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keep this window and your virtual Mac open until setup finishes. Interrupting installation could leave macOS unable to start."
+            "value" : "Keep this window and your virtual machine open until setup finishes. Interrupting installation could leave macOS unable to start."
           }
         },
         "zh-Hans" : {
@@ -7346,7 +7346,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Preparing your virtual Mac…"
+            "value" : "Preparing your virtual machine…"
           }
         },
         "zh-Hans" : {
@@ -7550,7 +7550,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac will restart in %ld:%02ld. Save any open work."
+            "value" : "Your virtual machine will restart in %ld:%02ld. Save any open work."
           }
         },
         "zh-Hans" : {
@@ -7586,7 +7586,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Install Rosetta to start your virtual Macs"
+            "value" : "Install Rosetta to start your virtual machines"
           }
         },
         "zh-Hans" : {
@@ -7640,7 +7640,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The Intel graphics helper is missing. Reinstall Virtual Aero Glass before starting a virtual Mac."
+            "value" : "The Intel graphics helper is missing. Reinstall Virtual Aero Glass before starting a virtual machine."
           }
         },
         "zh-Hans" : {
@@ -7658,7 +7658,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass needs Rosetta for Intel graphics support on this Apple silicon Mac. Install Rosetta using Apple’s installer, then try starting your virtual Mac again."
+            "value" : "Virtual Aero Glass needs Rosetta for Intel graphics support on this Apple silicon Mac. Install Rosetta using Apple’s installer, then try starting your virtual machine again."
           }
         },
         "zh-Hans" : {
@@ -7682,7 +7682,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟机需要更新才能在macOS %@上运行。"
+            "value" : "Virtual Aero Glass需要更新才能在macOS %@上运行。"
           }
         }
       }
@@ -9098,7 +9098,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The prepared installer is incomplete or has changed. Prepare it again from the original installer. Your virtual Mac and downloaded installer haven’t been changed."
+            "value" : "The prepared installer is incomplete or has changed. Prepare it again from the original installer. Your virtual machine and downloaded installer haven’t been changed."
           }
         },
         "zh-Hans" : {
@@ -9116,7 +9116,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The prepared installer’s disk header is unreadable. Prepare it again from the original installer. Your virtual Mac and original installer haven’t been changed."
+            "value" : "The prepared installer’s disk header is unreadable. Prepare it again from the original installer. Your virtual machine and original installer haven’t been changed."
           }
         },
         "zh-Hans" : {
@@ -9962,7 +9962,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose existing Mac packages. Their disks stay in their current locations."
+            "value" : "Choose existing virtual machine packages. Their disks stay in their current locations."
           }
         },
         "zh-Hans" : {
@@ -10196,7 +10196,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Locate Mac…"
+            "value" : "Locate Virtual Machine…"
           }
         },
         "zh-Hans" : {
@@ -10214,7 +10214,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lu Mac packages need attention. Check their files in Finder."
+            "value" : "%lu virtual machine packages need attention. Check their files in Finder."
           }
         },
         "zh-Hans" : {
@@ -10232,7 +10232,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mac Unavailable"
+            "value" : "Virtual Machine Unavailable"
           }
         },
         "zh-Hans" : {
@@ -10322,7 +10322,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No matching Macs"
+            "value" : "No matching virtual machines"
           }
         },
         "zh-Hans" : {
@@ -10394,7 +10394,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reconnect its drive to see your Macs. Your library location is saved in Settings."
+            "value" : "Reconnect its drive to see your virtual machines. Your library location is saved in Settings."
           }
         },
         "zh-Hans" : {
@@ -10484,7 +10484,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Rename Mac"
+            "value" : "Rename Virtual Machine"
           }
         },
         "zh-Hans" : {
@@ -10502,13 +10502,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Run Windows 7, Windows Vista, or Intel macOS in its own window."
+            "value" : "Run Windows 7 or Windows Vista in its own window."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在独立窗口中运行Windows 7、Windows Vista或Intel macOS。"
+            "value" : "在独立窗口中运行Windows 7或Windows Vista。"
           }
         }
       }
@@ -10520,7 +10520,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Search Macs"
+            "value" : "Search Virtual Machines"
           }
         },
         "zh-Hans" : {
@@ -10574,7 +10574,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shut down the virtual Mac and close any other Virtual Aero Glass session using it, then try again."
+            "value" : "Shut down the virtual machine and close any other Virtual Aero Glass session using it, then try again."
           }
         },
         "zh-Hans" : {
@@ -10628,7 +10628,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The missing Mac will be removed from this library. No files will be deleted."
+            "value" : "The missing virtual machine will be removed from this library. No files will be deleted."
           }
         },
         "zh-Hans" : {
@@ -10646,7 +10646,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac can’t be deleted right now"
+            "value" : "This virtual machine can’t be deleted right now"
           }
         },
         "zh-Hans" : {
@@ -10664,7 +10664,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This virtual Mac and its disk will be moved to Trash. You can restore the package from Trash later."
+            "value" : "This virtual machine and its disk will be moved to Trash. You can restore the package from Trash later."
           }
         },
         "zh-Hans" : {
@@ -10736,7 +10736,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Unavailable. Locate this Mac’s package."
+            "value" : "Unavailable. Locate this virtual machine’s package."
           }
         },
         "zh-Hans" : {
@@ -10916,7 +10916,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The library will be organized after all its virtual Macs have shut down."
+            "value" : "The library will be organized after all its virtual machines have shut down."
           }
         },
         "zh-Hans" : {
@@ -11756,7 +11756,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Signing in to your virtual Mac…"
+            "value" : "Signing in to your virtual machine…"
           }
         },
         "zh-Hans" : {
@@ -11954,7 +11954,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Approve administrator access to enable host-only and bridged networking. Your virtual Macs do not run as administrator."
+            "value" : "Approve administrator access to enable host-only and bridged networking. Your virtual machines do not run as administrator."
           }
         },
         "zh-Hans" : {
@@ -12602,7 +12602,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual Mac’s setup status is unavailable. The guest support log was retained for diagnosis."
+            "value" : "The virtual machine’s setup status is unavailable. The guest support log was retained for diagnosis."
           }
         },
         "zh-Hans" : {
@@ -12620,7 +12620,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual Mac’s sound devices are not ready. Graphics setup is preserved; the audio diagnostic state was retained."
+            "value" : "The virtual machine’s sound devices are not ready. Graphics setup is preserved; the audio diagnostic state was retained."
           }
         },
         "zh-Hans" : {
@@ -13052,7 +13052,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "A connection is already waiting to open in this virtual Mac."
+            "value" : "A connection is already waiting to open in this virtual machine."
           }
         },
         "zh-Hans" : {
@@ -13285,13 +13285,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Close apps using the image and eject it in the virtual Mac’s Finder, then try again. If it still can’t be ejected, shut down the virtual Mac before disconnecting it. Forcing a mounted image to disconnect can leave macOS waiting for a disk that is no longer available."
+            "value" : "Close apps using the image and eject it inside the virtual machine, then try again. If it still can’t be ejected, shut down the virtual machine before disconnecting it. Forcing a mounted image to disconnect can leave the guest operating system waiting for a disk that is no longer available."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请关闭使用映像的应用，并在虚拟机的访达中推出它，然后重试。如果仍无法推出，请先关闭虚拟机再断开连接。强制断开已挂载的映像可能导致macOS一直等待已不可用的磁盘。"
+            "value" : "请关闭使用映像的应用，并在虚拟机内推出它，然后重试。如果仍无法推出，请先关闭虚拟机再断开连接。强制断开已挂载的映像可能导致客户机操作系统一直等待已不可用的磁盘。"
           }
         }
       }
@@ -13303,7 +13303,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Close apps using this device and try again, or force unmount it to connect it to the virtual Mac. Forcing an unmount can lose unsaved changes on the device."
+            "value" : "Close apps using this device and try again, or force unmount it to connect it to the virtual machine. Forcing an unmount can lose unsaved changes on the device."
           }
         },
         "zh-Hans" : {
@@ -13339,7 +13339,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Close this Mac’s window?"
+            "value" : "Close this virtual machine’s window?"
           }
         },
         "zh-Hans" : {
@@ -13357,7 +13357,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configure this Mac"
+            "value" : "Configure this virtual machine"
           }
         },
         "zh-Hans" : {
@@ -13375,7 +13375,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connect “%@” to this virtual Mac?"
+            "value" : "Connect “%@” to this virtual machine?"
           }
         },
         "zh-Hans" : {
@@ -13393,7 +13393,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connect USB devices to this Mac"
+            "value" : "Connect USB devices to this virtual machine"
           }
         },
         "zh-Hans" : {
@@ -13465,7 +13465,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Control this Mac"
+            "value" : "Control this virtual machine"
           }
         },
         "zh-Hans" : {
@@ -13627,7 +13627,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Eject the image in the virtual Mac, then choose Disconnect before connecting a different image."
+            "value" : "Eject the image in the virtual machine, then choose Disconnect before connecting a different image."
           }
         },
         "zh-Hans" : {
@@ -13645,7 +13645,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enter the password you chose for “%@” in this virtual Mac to resume its saved setup. Your existing account won’t be replaced. This password won’t be saved on this Mac."
+            "value" : "Enter the password you chose for “%@” in this virtual machine to resume its saved setup. Your existing account won’t be replaced. This password won’t be saved on this Mac."
           }
         },
         "zh-Hans" : {
@@ -13663,7 +13663,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enter the virtual Mac’s password"
+            "value" : "Enter the virtual machine’s password"
           }
         },
         "zh-Hans" : {
@@ -13825,7 +13825,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Force stop this Mac?"
+            "value" : "Force stop this virtual machine?"
           }
         },
         "zh-Hans" : {
@@ -13933,7 +13933,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Graphics support has been installed. Save your work before restarting this virtual Mac. You can also shut down and open it again later."
+            "value" : "Graphics support has been installed. Save your work before restarting this virtual machine. You can also shut down and open it again later."
           }
         },
         "zh-Hans" : {
@@ -14023,7 +14023,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Graphics support is installed. Restart your virtual Mac to activate it."
+            "value" : "Graphics support is installed. Restart your virtual machine to activate it."
           }
         },
         "zh-Hans" : {
@@ -14342,13 +14342,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "In the virtual Mac, eject the disc in Finder, then try again. Close any apps using it first. Your image hasn’t been changed."
+            "value" : "In the virtual machine, eject the disc, then try again. Close any apps using it first. Your image hasn’t been changed."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先关闭使用光盘的应用，在虚拟机的访达中推出光盘，然后重试。映像未被更改。"
+            "value" : "请先关闭使用光盘的应用，在虚拟机内推出光盘，然后重试。映像未被更改。"
           }
         }
       }
@@ -14575,7 +14575,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Installing macOS in a virtual Mac"
+            "value" : "Installing macOS in a virtual machine"
           }
         },
         "zh-Hans" : {
@@ -14629,7 +14629,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual Mac instead."
+            "value" : "Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual machine instead."
           }
         },
         "zh-Hans" : {
@@ -14665,7 +14665,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keep it running in the background, or shut down macOS. Save your work inside this Mac before shutting down. You can return to it from the library."
+            "value" : "Keep it running in the background, or shut down macOS. Save your work inside this virtual machine before shutting down. You can return to it from the library."
           }
         },
         "zh-Hans" : {
@@ -14719,7 +14719,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keep your virtual Mac running while the graphics drivers install. This may take up to 30 minutes. If a restart is needed, you’ll be asked first."
+            "value" : "Keep your virtual machine running while the graphics drivers install. This may take up to 30 minutes. If a restart is needed, you’ll be asked first."
           }
         },
         "zh-Hans" : {
@@ -14755,7 +14755,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "macOS could not enable Remote Login automatically. In the virtual Mac, open System Preferences → Sharing and select Remote Login."
+            "value" : "macOS could not enable Remote Login automatically. In the virtual machine, open System Preferences → Sharing and select Remote Login."
           }
         },
         "zh-Hans" : {
@@ -14887,7 +14887,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请打开Apple芯片版本的虚拟机。Intel版本无法通过Rosetta使用硬件虚拟化。"
+            "value" : "请打开Apple芯片版本的Virtual Aero Glass。Intel版本无法通过Rosetta使用硬件虚拟化。"
           }
         }
       }
@@ -14935,13 +14935,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Pause this Mac"
+            "value" : "Pause this virtual machine"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂停此Mac"
+            "value" : "暂停此虚拟机"
           }
         }
       }
@@ -15042,7 +15042,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Please do not interact with macOS Utilities or the installer. The macOS installer is running in the background, and the macOS Utilities window may stay visible meanwhile.\n\nYour virtual Mac will restart several times on its own. Installation may take up to 2 hours."
+            "value" : "Please do not interact with macOS Utilities or the installer. The macOS installer is running in the background, and the macOS Utilities window may stay visible meanwhile.\n\nYour virtual machine will restart several times on its own. Installation may take up to 2 hours."
           }
         },
         "zh-Hans" : {
@@ -15130,7 +15130,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Remote Login is still off. Enable it in the virtual Mac’s System Preferences → Sharing; macOS may require your approval there."
+            "value" : "Remote Login is still off. Enable it in the virtual machine’s System Preferences → Sharing; macOS may require your approval there."
           }
         },
         "zh-Hans" : {
@@ -15184,7 +15184,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Reset this Mac?"
+            "value" : "Reset this virtual machine?"
           }
         },
         "zh-Hans" : {
@@ -15256,7 +15256,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Restart this virtual Mac once to finish enabling Retina display modes."
+            "value" : "Restart this virtual machine once to finish enabling Retina display modes."
           }
         },
         "zh-Hans" : {
@@ -15436,13 +15436,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Resume this Mac"
+            "value" : "Resume this virtual machine"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "继续此Mac"
+            "value" : "继续此虚拟机"
           }
         }
       }
@@ -15724,7 +15724,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shutdown has not been confirmed. Wait for your virtual Mac to finish, or use Force Stop if it is unresponsive."
+            "value" : "Shutdown has not been confirmed. Wait for your virtual machine to finish, or use Force Stop if it is unresponsive."
           }
         },
         "zh-Hans" : {
@@ -15778,7 +15778,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Start the virtual Mac and sign in to its desktop, then try again."
+            "value" : "Start the virtual machine and sign in to its desktop, then try again."
           }
         },
         "zh-Hans" : {
@@ -15796,7 +15796,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Start this Mac"
+            "value" : "Start this virtual machine"
           }
         },
         "zh-Hans" : {
@@ -15814,7 +15814,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Start this Mac and wait for setup to finish, then try again. You can also enable Remote Login in the virtual Mac’s Sharing preferences."
+            "value" : "Start this Mac and wait for setup to finish, then try again. You can also enable Remote Login in the virtual machine’s Sharing preferences."
           }
         },
         "zh-Hans" : {
@@ -15832,7 +15832,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Start this Mac, sign in and wait for setup to finish, then try again. You can also open System Preferences inside the virtual Mac."
+            "value" : "Start this Mac, sign in and wait for setup to finish, then try again. You can also open System Preferences inside the virtual machine."
           }
         },
         "zh-Hans" : {
@@ -16209,7 +16209,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The shutdown request couldn’t be confirmed. This Mac may already be shutting down. If it stays on, choose Shut Down inside the virtual Mac, or use Force Stop."
+            "value" : "The shutdown request couldn’t be confirmed. This Mac may already be shutting down. If it stays on, choose Shut Down inside the virtual machine, or use Force Stop."
           }
         },
         "zh-Hans" : {
@@ -16245,7 +16245,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual Mac couldn’t restart to open the connection."
+            "value" : "The virtual machine couldn’t restart to open the connection."
           }
         },
         "zh-Hans" : {
@@ -16263,7 +16263,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual Mac stopped before the connection could open. Start it and try again."
+            "value" : "The virtual machine stopped before the connection could open. Start it and try again."
           }
         },
         "zh-Hans" : {
@@ -16299,7 +16299,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "There isn’t a guest picture to save yet. Wake this Mac or wait for its desktop, then try again."
+            "value" : "There isn’t a guest picture to save yet. Wake this virtual machine or wait for its desktop, then try again."
           }
         },
         "zh-Hans" : {
@@ -16335,13 +16335,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This device contains Virtual Aero Glass, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first."
+            "value" : "This device contains Virtual Aero Glass, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此设备包含虚拟机、虚拟机或虚拟机库，无法卸载。请先将这些文件移至其他驱动器。"
+            "value" : "此设备包含Virtual Aero Glass、虚拟机或虚拟机库，无法卸载。请先将这些文件移至其他驱动器。"
           }
         }
       }
@@ -16371,7 +16371,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This forcibly restarts the virtual Mac. Unsaved work will be lost, and an installation in progress may be interrupted."
+            "value" : "This forcibly restarts the virtual machine. Unsaved work will be lost, and an installation in progress may be interrupted."
           }
         },
         "zh-Hans" : {
@@ -16389,7 +16389,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac is already in use, or its session lock could not be opened. Close its other session before starting it here."
+            "value" : "This virtual machine is already in use, or its session lock could not be opened. Close its other session before starting it here."
           }
         },
         "zh-Hans" : {
@@ -16425,7 +16425,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac is shut down."
+            "value" : "This virtual machine is shut down."
           }
         },
         "zh-Hans" : {
@@ -16443,7 +16443,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac restarted repeatedly and was stopped. Open Session Details to check its boot log, then try starting it again."
+            "value" : "This virtual machine restarted repeatedly and was stopped. Open Session Details to check its boot log, then try starting it again."
           }
         },
         "zh-Hans" : {
@@ -16479,7 +16479,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac stopped unexpectedly. You can start it again or inspect Session Details."
+            "value" : "This virtual machine stopped unexpectedly. You can start it again or inspect Session Details."
           }
         },
         "zh-Hans" : {
@@ -16659,7 +16659,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Mac password"
+            "value" : "Virtual Machine password"
           }
         },
         "zh-Hans" : {
@@ -16857,7 +16857,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your network selection is saved and will take effect the next time this virtual Mac starts. Its current connection stays active until then."
+            "value" : "Your network selection is saved and will take effect the next time this virtual machine starts. Its current connection stays active until then."
           }
         },
         "zh-Hans" : {
@@ -16875,7 +16875,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your selection is saved. It will take effect the next time this virtual Mac starts."
+            "value" : "Your selection is saved. It will take effect the next time this virtual machine starts."
           }
         },
         "zh-Hans" : {
@@ -16893,7 +16893,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac started without %@. %@"
+            "value" : "Your virtual machine started without %@. %@"
           }
         },
         "zh-Hans" : {
@@ -16911,7 +16911,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac will install the operating system and create your account automatically. You don’t need to erase the disk or choose Reinstall."
+            "value" : "Your virtual machine will install the operating system and create your account automatically. You don’t need to erase the disk or choose Reinstall."
           }
         },
         "zh-Hans" : {
@@ -16929,7 +16929,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac will restart and sign in automatically this first time."
+            "value" : "Your virtual machine will restart and sign in automatically this first time."
           }
         },
         "zh-Hans" : {
@@ -16947,7 +16947,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac will restart and sign in automatically when it’s ready."
+            "value" : "Your virtual machine will restart and sign in automatically when it’s ready."
           }
         },
         "zh-Hans" : {
@@ -16965,7 +16965,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac will restart automatically when it’s ready. If you see the login screen, sign in with the account you chose."
+            "value" : "Your virtual machine will restart automatically when it’s ready. If you see the login screen, sign in with the account you chose."
           }
         },
         "zh-Hans" : {
@@ -16983,7 +16983,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Your virtual Mac will restart to finish installing the graphics drivers. Sign in when it starts again. This may take up to 30 minutes."
+            "value" : "Your virtual machine will restart to finish installing the graphics drivers. Sign in when it starts again. This may take up to 30 minutes."
           }
         },
         "zh-Hans" : {
@@ -17395,7 +17395,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Changes take effect the next time this Mac starts."
+            "value" : "Changes take effect the next time this virtual machine starts."
           }
         },
         "zh-Hans" : {
@@ -18227,7 +18227,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Local connections are turned off. Enable them in Advanced, then restart this Mac."
+            "value" : "Local connections are turned off. Enable them in Advanced, then restart this virtual machine."
           }
         },
         "zh-Hans" : {
@@ -18569,7 +18569,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open this Mac’s configuration before capturing its preview."
+            "value" : "Open this virtual machine’s configuration before capturing its preview."
           }
         },
         "zh-Hans" : {
@@ -19478,7 +19478,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "File Sharing’s local address couldn’t be published. Restart the virtual Mac and try again."
+            "value" : "File Sharing’s local address couldn’t be published. Restart the virtual machine and try again."
           }
         },
         "zh-Hans" : {
@@ -20324,7 +20324,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Automatic setup is only available for a new virtual Mac installation."
+            "value" : "Automatic setup is only available for a new virtual machine installation."
           }
         },
         "zh-Hans" : {
@@ -20414,7 +20414,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Check the virtual Mac’s account and setup credential."
+            "value" : "Check the virtual machine’s account and setup credential."
           }
         },
         "zh-Hans" : {
@@ -21170,7 +21170,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No local connection ports are available. Close unused virtual Macs or network services, then try again."
+            "value" : "No local connection ports are available. Close unused virtual machines or network services, then try again."
           }
         },
         "zh-Hans" : {
@@ -21620,7 +21620,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stop this virtual Mac before changing its initial setup."
+            "value" : "Stop this virtual machine before changing its initial setup."
           }
         },
         "zh-Hans" : {
@@ -21764,7 +21764,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The macOS update’s graphics setup record could not be saved. Make sure the library drive is connected and writable, then restart the virtual Mac."
+            "value" : "The macOS update’s graphics setup record could not be saved. Make sure the library drive is connected and writable, then restart the virtual machine."
           }
         },
         "zh-Hans" : {
@@ -22034,7 +22034,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac’s settings are being saved. Please try again."
+            "value" : "This virtual machine’s settings are being saved. Please try again."
           }
         },
         "zh-Hans" : {
@@ -23196,7 +23196,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The USB helper couldn’t be installed. Approve administrator access to connect USB devices; the virtual Mac itself does not need administrator access."
+            "value" : "The USB helper couldn’t be installed. Approve administrator access to connect USB devices; the virtual machine itself does not need administrator access."
           }
         },
         "zh-Hans" : {
@@ -23286,7 +23286,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This virtual Mac has stopped."
+            "value" : "This virtual machine has stopped."
           }
         },
         "zh-Hans" : {
@@ -23391,7 +23391,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Install Rosetta to create this virtual Mac"
+            "value" : "Install Rosetta to create this virtual machine"
           }
         },
         "zh-Hans" : {
@@ -23408,7 +23408,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Install Rosetta to prepare this virtual Mac"
+            "value" : "Install Rosetta to prepare this virtual machine"
           }
         },
         "zh-Hans" : {
@@ -23425,7 +23425,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Install Rosetta to start this virtual Mac"
+            "value" : "Install Rosetta to start this virtual machine"
           }
         },
         "zh-Hans" : {
@@ -23442,7 +23442,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Preparing this virtual Mac uses an Intel tool from Apple. Install Rosetta, then try again."
+            "value" : "Preparing this virtual machine uses an Intel tool from Apple. Install Rosetta, then try again."
           }
         },
         "zh-Hans" : {
@@ -23510,7 +23510,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This virtual Mac needs Rosetta for graphics acceleration. Install Rosetta, then try again."
+            "value" : "This virtual machine needs Rosetta for graphics acceleration. Install Rosetta, then try again."
           }
         },
         "zh-Hans" : {
@@ -23578,7 +23578,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Finishing your virtual Mac…"
+            "value" : "Finishing your virtual machine…"
           }
         },
         "zh-Hans" : {
@@ -23884,7 +23884,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "There isn’t enough free space to finish preparing this virtual Mac. Check the free space on your library drive and the storage size you chose for this Mac, then try again. Your download was kept."
+            "value" : "There isn’t enough free space to finish preparing this virtual machine. Check the free space on your library drive and the storage size you chose for this Mac, then try again. Your download was kept."
           }
         },
         "zh-Hans" : {
@@ -24054,7 +24054,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Existing virtual Macs and installers will stay in their current folder. You can move them to the new folder in Finder."
+            "value" : "Existing virtual machines and installers will stay in their current folder. You can move them to the new folder in Finder."
           }
         },
         "zh-Hans" : {
@@ -25003,7 +25003,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Could not prepare this virtual Mac. Your original installer was kept."
+            "value" : "Could not prepare this virtual machine. Your original installer was kept."
           }
         },
         "zh-Hans" : {
@@ -25275,7 +25275,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The original system was installed successfully, but additional system updates could not be applied. You can check Software Update inside your virtual Mac later."
+            "value" : "The original system was installed successfully, but additional system updates could not be applied. You can check Software Update inside your virtual machine later."
           }
         },
         "zh-Hans" : {
@@ -25343,7 +25343,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VirtualBuddy runs the Apple silicon version of %@ with hardware acceleration. Intel apps use Rosetta inside the virtual Mac, independently of this Mac’s Rosetta installation."
+            "value" : "VirtualBuddy runs the Apple silicon version of %@ with hardware acceleration. Intel apps use Rosetta inside the virtual machine, independently of this Mac’s Rosetta installation."
           }
         },
         "zh-Hans" : {
@@ -25377,7 +25377,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "We’ll download %@ from %@ and prepare your virtual disk. Your virtual Mac will start when it’s ready."
+            "value" : "We’ll download %@ from %@ and prepare your virtual disk. Your virtual machine will start when it’s ready."
           }
         },
         "zh-Hans" : {
@@ -25394,7 +25394,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "We’ll use your installer to prepare the virtual disk. Your virtual Mac will start when it’s ready."
+            "value" : "We’ll use your installer to prepare the virtual disk. Your virtual machine will start when it’s ready."
           }
         },
         "zh-Hans" : {
@@ -25445,7 +25445,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual Mac’s setup status couldn’t be read. Restart it, then try again."
+            "value" : "The virtual machine’s setup status couldn’t be read. Restart it, then try again."
           }
         },
         "zh-Hans" : {
@@ -27646,7 +27646,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Some library drives are disconnected. Their Macs will become available when reconnected."
+            "value" : "Some library drives are disconnected. Their virtual machines will become available when reconnected."
           }
         },
         "zh-Hans" : {
@@ -28825,7 +28825,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "目前还没有正式版发布。请在“设置”中勾选“包含预发布（Beta）版本”以获取 Alpha/Beta 更新。"
+            "value" : "目前还没有正式版发布。请在“设置”中勾选“包含预发布（Beta）版本”以获取Alpha/Beta更新。"
           }
         }
       }
@@ -28893,7 +28893,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass %@ 需要 macOS %@ 或更高版本。"
+            "value" : "Virtual Aero Glass %@需要macOS %@或更高版本。"
           }
         }
       }
@@ -29064,6 +29064,312 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Windows客户机代理关机超时"
+          }
+        }
+      }
+    },
+    "appdelegate.contributors" : {
+      "comment" : "AppDelegate.m: Contributors list",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contributors: %@, %@, %@, %@, %@, %@, and %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "贡献者：%@、%@、%@、%@、%@、%@和%@"
+          }
+        }
+      }
+    },
+    "appdelegate.about-credits" : {
+      "comment" : "AppDelegate.m: About panel credits",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, and viogpu-wddm\n%@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass由HongyuS开发\n基于nfzerox的Virtual Intel Mac与Sam Henri Gold的Hybrid Hypervisor\n%@\n由DXMT、virglrenderer与viogpu-wddm驱动\n%@"
+          }
+        }
+      }
+    },
+    "session.waiting-for-os" : {
+      "comment" : "VIMSession.m: Waiting for guest OS",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for %@…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在等待%@…"
+          }
+        }
+      }
+    },
+    "session.shortcut.task-manager" : {
+      "comment" : "VIMSession.m: Windows keyboard shortcut",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ctrl–Shift–Esc (Task Manager)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ctrl–Shift–Esc（任务管理器）"
+          }
+        }
+      }
+    },
+    "session.shortcut.windows-key" : {
+      "comment" : "VIMSession.m: Windows keyboard shortcut",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Key"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows键"
+          }
+        }
+      }
+    },
+    "session.shortcut.desktop" : {
+      "comment" : "VIMSession.m: Windows keyboard shortcut",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Win–D (Desktop)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Win–D（桌面）"
+          }
+        }
+      }
+    },
+    "session.shortcut.run" : {
+      "comment" : "VIMSession.m: Windows keyboard shortcut",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Win–R (Run)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Win–R（运行）"
+          }
+        }
+      }
+    },
+    "session.shortcut.explorer" : {
+      "comment" : "VIMSession.m: Windows keyboard shortcut",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Win–E (Explorer)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Win–E（资源管理器）"
+          }
+        }
+      }
+    },
+    "session.usb-device-unplugged" : {
+      "comment" : "VIMSession.m: Unplugged USB device label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (unplugged)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@（已拔出）"
+          }
+        }
+      }
+    },
+    "session.keep-it-running-or-shut-down-os" : {
+      "comment" : "VIMSession.m: Close running Windows VM confirmation",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep it running in the background, or shut down %@. Save your work inside %@ before shutting down. You can return to it from the library."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你可以保持它在后台运行，或关闭%@。关机前，请保存%@中的工作。你可以从虚拟机库重新打开它。"
+          }
+        }
+      }
+    },
+    "session.asking-os-to-shut-down" : {
+      "comment" : "VIMSession.m: Asking guest OS to shut down",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Asking %@ to shut down…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在请求%@关机…"
+          }
+        }
+      }
+    },
+    "installercatalog.not-in-software-update-catalog" : {
+      "comment" : "VIMInstallerCatalog.m: This installer isn’t available from Apple’s software update catalog.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This installer isn’t available from Apple’s software update catalog."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法从Apple的软件更新目录获取此安装器。"
+          }
+        }
+      }
+    },
+    "installercatalog.optional-update-recipe-unavailable" : {
+      "comment" : "VIMInstallerCatalog.m: The optional system-update recipe is unavailable.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The optional system-update recipe is unavailable. The original installer can still be used."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选系统更新方案不可用。仍可使用原始安装器。"
+          }
+        }
+      }
+    },
+    "installercatalog.optional-update-no-longer-listed" : {
+      "comment" : "VIMInstallerCatalog.m: An optional system update is no longer listed by Apple.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An optional system update is no longer listed by Apple. The original installer can still be used."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple已不再提供某个可选系统更新。仍可使用原始安装器。"
+          }
+        }
+      }
+    },
+    "installercatalog.optional-update-catalog-unavailable" : {
+      "comment" : "VIMInstallerCatalog.m: The optional system-update catalog is unavailable.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The optional system-update catalog is unavailable. The original installer can still be used."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选系统更新目录不可用。仍可使用原始安装器。"
+          }
+        }
+      }
+    },
+    "openglsetup.status-update-could-not-be-prepared" : {
+      "comment" : "VIMOpenGLSetup.m: The setup status update couldn’t be prepared.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The setup status update couldn’t be prepared."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法准备设置状态更新。"
+          }
+        }
+      }
+    },
+    "openglsetup.status-update-could-not-finish" : {
+      "comment" : "VIMOpenGLSetup.m: The setup status update couldn’t finish.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The setup status update couldn’t finish."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置状态更新未能完成。"
           }
         }
       }

@@ -44,7 +44,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
         if(authorization)AuthorizationFree(authorization,kAuthorizationFlagDestroyRights);
         NSError *failure=CFBridgingRelease(blessError);
         if(status||!blessed)failure=failure?:[NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:@{NSLocalizedDescriptionKey:
-            status==errAuthorizationCanceled?VIMLocalized(@"usbclient.usb-helper-setup-was-cancelled", @"USB helper setup was cancelled."):VIMLocalized(@"usbclient.the-usb-helper-couldn-t-be-installed-approve-administrator-access", @"The USB helper couldn’t be installed. Approve administrator access to connect USB devices; the virtual Mac itself does not need administrator access.")}];
+            status==errAuthorizationCanceled?VIMLocalized(@"usbclient.usb-helper-setup-was-cancelled", @"USB helper setup was cancelled."):VIMLocalized(@"usbclient.the-usb-helper-couldn-t-be-installed-approve-administrator-access", @"The USB helper couldn’t be installed. Approve administrator access to connect USB devices; the virtual machine itself does not need administrator access.")}];
         dispatch_async(dispatch_get_main_queue(),^{completion(failure);});
     });
 }
@@ -72,7 +72,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
     InstallUSBHelper(YES,completion);
 }
 - (void)prepareWithCompletion:(void (^)(NSError *))completion {
-    if(self.stopped){completion(VIMUSBError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual Mac has stopped.")));return;}
+    if(self.stopped){completion(VIMUSBError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
     if(self.prepared){completion(nil);return;}
     if(self.preparing){completion(VIMUSBError(VIMLocalized(@"usbclient.usb-helper-setup-is-already-in-progress", @"USB helper setup is already in progress.")));return;}
     if(!NSBundle.mainBundle.infoDictionary[@"VIMUSBHelperSourceHash"]){completion(VIMUSBError(VIMLocalized(@"usbclient.this-development-build-does-not-include-usb-capture-open-the", @"This development build does not include USB capture. Open the complete Virtual Aero Glass app.")));return;}
@@ -125,7 +125,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
         @"TraceStorageMetadata":@([NSProcessInfo.processInfo.arguments containsObject:@"--trace-usb-storage"])}
         listener:listener processID:@(pid) reply:^(NSString *sessionID,NSError *failure){dispatch_async(dispatch_get_main_queue(),^{
         rootSession=sessionID;
-        if(failure||self.stopped){finish(failure?:VIMUSBError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual Mac has stopped.")));return;}
+        if(failure||self.stopped){finish(failure?:VIMUSBError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
         self.sessions[identifier]=@{@"RootID":sessionID,@"Character":character,@"Path":path};
         [control execute:@"chardev-add" arguments:@{@"id":character,@"backend":@{@"type":@"socket",@"data":@{
             @"addr":@{@"type":@"unix",@"data":@{@"path":path}},@"server":@NO}}} completion:^(id result,NSError *error){
@@ -133,7 +133,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
                 finish([status[@"LastConnectionError"] isKindOfClass:NSString.class]?VIMUSBError(status[@"LastConnectionError"]):error);
             });}];return;}
             [proxy waitForCapture:sessionID reply:^(NSError *captureError){dispatch_async(dispatch_get_main_queue(),^{
-                if(captureError||self.stopped){finish(captureError?:VIMUSBError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual Mac has stopped.")));return;}
+                if(captureError||self.stopped){finish(captureError?:VIMUSBError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
                 // v1 storage compatibility keeps a device's existing BOT
                 // alternate instead of entering the unreliable UAS path.
                 unsigned int speed=[device[@"ConnectionSpeed"] unsignedIntValue];

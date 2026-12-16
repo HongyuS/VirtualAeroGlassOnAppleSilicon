@@ -1,27 +1,55 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions
 
+set "SELF=%~f0"
 set "QUIET=0"
 set "NORESTART=0"
+set "NOWINSAT=0"
 for %%A in (%*) do (
     if /I "%%~A"=="/quiet" set "QUIET=1"
     if /I "%%~A"=="-quiet" set "QUIET=1"
     if /I "%%~A"=="/norestart" set "NORESTART=1"
     if /I "%%~A"=="-norestart" set "NORESTART=1"
+    if /I "%%~A"=="/nowinsat" set "NOWINSAT=1"
+    if /I "%%~A"=="-nowinsat" set "NOWINSAT=1"
 )
 
 net session >nul 2>&1
-if errorlevel 1 (
-    echo Requesting Administrator privileges...
-    set "ARGS="
-    if "!QUIET!"=="1" set "ARGS=!ARGS! /quiet"
-    if "!NORESTART!"=="1" set "ARGS=!ARGS! /norestart"
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '!ARGS!' -Verb RunAs"
-    exit /b %errorlevel%
+if not errorlevel 1 goto :elevated
+
+echo Requesting Administrator privileges...
+set "ARGS="
+if "%QUIET%"=="1" set "ARGS=/quiet"
+if "%NORESTART%"=="1" (
+    if defined ARGS (set "ARGS=%ARGS% /norestart") else (set "ARGS=/norestart")
+)
+if "%NOWINSAT%"=="1" (
+    if defined ARGS (set "ARGS=%ARGS% /nowinsat") else (set "ARGS=/nowinsat")
 )
 
+set "ELEV_VBS=%TEMP%\vag_elevate_%RANDOM%_%RANDOM%.vbs"
+> "%ELEV_VBS%" echo Set sh = CreateObject("Shell.Application")
+>> "%ELEV_VBS%" echo args = ""
+>> "%ELEV_VBS%" echo If WScript.Arguments.Count = 2 Then args = WScript.Arguments(1)
+>> "%ELEV_VBS%" echo sh.ShellExecute WScript.Arguments(0), args, "", "runas", 1
+if defined ARGS (
+    cscript //nologo "%ELEV_VBS%" "%SELF%" "%ARGS%"
+) else (
+    cscript //nologo "%ELEV_VBS%" "%SELF%"
+)
+set "ELEV_RC=%errorlevel%"
+del /f /q "%ELEV_VBS%" >nul 2>&1
+if not "%ELEV_RC%"=="0" (
+    echo ERROR: Automatic elevation failed ^(exit code %ELEV_RC%^).
+    echo Please right-click InstallTools.bat and select "Run as administrator".
+    if "%QUIET%"=="0" pause
+)
+exit /b %ELEV_RC%
+
+:elevated
 set "ROOT=%~dp0"
 set "AGENT_DIR=%ProgramFiles%\Virtual Aero Glass"
+set "NEEDS_REBOOT=0"
 
 echo ============================================================
 echo   Virtual Aero Glass - Windows Guest Tools Installer
@@ -67,18 +95,25 @@ echo [1/5] Skipping certificate step: cert\WDKTestCert.cer not found.
 :after_cert
 
 echo [2/5] Enabling Windows test-signing mode...
-bcdedit /enum {current} | findstr /I "testsigning" | findstr /I "Yes" >nul
+set "TESTSIGNING_ACTIVE=0"
+reg query "HKLM\SYSTEM\CurrentControlSet\Control" /v SystemStartOptions 2>nul | findstr /I "TESTSIGNING" >nul
+if not errorlevel 1 set "TESTSIGNING_ACTIVE=1"
+bcdedit /set testsigning on >nul
 if errorlevel 1 (
-    bcdedit /set testsigning on >nul
-    if errorlevel 1 (
-        echo ERROR: bcdedit /set testsigning on failed.
-        goto :fail
-    )
+    echo ERROR: bcdedit /set testsigning on failed.
+    goto :fail
+)
+if "%TESTSIGNING_ACTIVE%"=="1" (
+    echo       Test-signing mode is already active for this boot.
+) else (
+    echo       Test-signing mode enabled in BCD ^(reboot required before WDDM 1.1 driver loads^).
+    set "NEEDS_REBOOT=1"
 )
 
 echo [3/5] Installing WDDM 1.1 Aero Glass display driver (%ARCH%)...
 pnputil -i -a "%DRV_INF%"
 set "PNPRC=%errorlevel%"
+if "%PNPRC%"=="3010" set "NEEDS_REBOOT=1"
 if not "%PNPRC%"=="0" if not "%PNPRC%"=="3010" if not "%PNPRC%"=="259" (
     echo ERROR: pnputil failed with exit code %PNPRC%.
     goto :fail
@@ -114,11 +149,36 @@ if errorlevel 1 (
 
 echo.
 echo Installation completed successfully!
-if "%NORESTART%"=="1" goto :done
+if "%NEEDS_REBOOT%"=="1" (
+    echo NOTE: A reboot is required so Windows activates test-signing and loads the WDDM 1.1 driver.
+)
+echo NOTE: The "Test Mode" corner watermark is expected because the open-source viogpu3d driver is test-signed.
+echo NOTE: After reboot, Windows 7 enables Aero Glass once Windows Experience Index runs ("winsat formal").
 if "%QUIET%"=="1" goto :done
+if "%NORESTART%"=="1" goto :done
+
+if "%NOWINSAT%"=="1" goto :after_winsat
+echo.
+set "WINSAT_CHOICE=Y"
+set /p "WINSAT_CHOICE=Schedule one-time winsat formal after next logon to activate Aero Glass? [Y/n]: "
+if /I "%WINSAT_CHOICE%"=="YES" set "WINSAT_CHOICE=Y"
+if /I "%WINSAT_CHOICE%"=="Y" (
+    schtasks /Create /F /TN "VAGWinSATOnce" /TR "cmd.exe /c winsat formal & schtasks /Delete /F /TN VAGWinSATOnce" /SC ONLOGON /RL HIGHEST >nul 2>&1
+    if errorlevel 1 (
+        echo       Could not schedule winsat automatically. After reboot, run "winsat formal" as Administrator.
+    ) else (
+        echo       Scheduled one-time "winsat formal" at next logon.
+    )
+) else (
+    echo       Skipped scheduling winsat. After reboot, run "winsat formal" as Administrator ^(or click "Rate this computer" in System Properties^) if Aero Glass is not yet active.
+)
+
+:after_winsat
 
 echo.
-set /p "REBOOT_CHOICE=Restart Windows now to activate WDDM Aero Glass? [Y/N]: "
+set "REBOOT_CHOICE=N"
+set /p "REBOOT_CHOICE=Restart Windows now to activate WDDM Aero Glass? [y/N]: "
+if /I "%REBOOT_CHOICE%"=="YES" set "REBOOT_CHOICE=Y"
 if /I "%REBOOT_CHOICE%"=="Y" (
     shutdown /r /t 3
 )

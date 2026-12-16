@@ -70,7 +70,6 @@
 #import "VIMKeyboardLayout.h"
 
 static NSMutableDictionary<NSString *,VIMSession *> *sessions;
-static NSMutableDictionary<NSString *,NSUUID *> *pendingRosettaStarts;
 
 @interface VIMSetupNoticeView : NSView
 @property(nonatomic,weak) NSButton *closeButton;
@@ -236,7 +235,7 @@ static NSString *VIMMultiMachineDiagnosticDirectory(NSArray<NSString *> *argumen
         self.playButton=[VIMPlayButton new];self.playButton.target=target;self.playButton.action=action;
         self.playButton.bordered=NO;self.playButton.contentTintColor=NSColor.controlAccentColor;
         self.playButton.imageScaling=NSImageScaleProportionallyDown;
-        self.playButton.toolTip=VIMLocalized(@"session.start-this-mac", @"Start this Mac");self.playButton.accessibilityLabel=[NSString stringWithFormat:VIMLocalized(@"ui.start", @"Start %@"),name];self.playButton.keyEquivalent=@"\r";
+        self.playButton.toolTip=VIMLocalized(@"session.start-this-mac", @"Start this virtual machine");self.playButton.accessibilityLabel=[NSString stringWithFormat:VIMLocalized(@"ui.start", @"Start %@"),name];self.playButton.keyEquivalent=@"\r";
         [self addSubview:self.playButton];
         NSImage *product=VIMGuestProductImage(guest);
         if(!product&&VIMIsAnyWindowsGuestIdentifier(guest))
@@ -700,7 +699,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL halted=[@[@"paused",@"suspended",@"shutdown",@"io-error",@"guest-panicked",@"internal-error",@"watchdog"] containsObject:self.lastRunState?:@""];
     BOOL active=self.task.running&&!halted&&(self.preparing||self.preparationRequested||self.installationRequested||
         (setup&&!self.completionGuestReport)||self.machine.hasPendingHostAssemblyVerification||self.machine.hasPendingGuestUpdate);
-    if(active&&!self.sleepActivity)self.sleepActivity=[VIMInstallationActivity beginWithReason:VIMLocalized(@"session.installing-macos-in-a-virtual-mac", @"Installing macOS in a virtual Mac")];
+    if(active&&!self.sleepActivity)self.sleepActivity=[VIMInstallationActivity beginWithReason:VIMLocalized(@"session.installing-macos-in-a-virtual-mac", @"Installing macOS in a virtual machine")];
     else if(!active)self.sleepActivity=nil;
     [self updateVMActivity];
 }
@@ -834,8 +833,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL paused=self.isPaused;
     NSString *title=paused?VIMLocalized(@"session.resume", @"Resume"):VIMLocalized(@"session.pause", @"Pause");
     NSString *tip=paused
-        ?(self.machine.windowsGuest?VIMLocalized(@"session.resume-this-vm", @"Resume this virtual machine"):VIMLocalized(@"session.resume-this-mac", @"Resume this Mac"))
-        :(self.machine.windowsGuest?VIMLocalized(@"session.pause-this-vm", @"Pause this virtual machine"):VIMLocalized(@"session.pause-this-mac", @"Pause this Mac"));
+        ?(self.machine.windowsGuest?VIMLocalized(@"session.resume-this-vm", @"Resume this virtual machine"):VIMLocalized(@"session.resume-this-mac", @"Resume this virtual machine"))
+        :(self.machine.windowsGuest?VIMLocalized(@"session.pause-this-vm", @"Pause this virtual machine"):VIMLocalized(@"session.pause-this-mac", @"Pause this virtual machine"));
     NSImage *image=[NSImage imageWithSystemSymbolName:paused?@"play.fill":@"pause.fill" accessibilityDescription:title];
     BOOL enabled=self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
     item.label=title;
@@ -931,13 +930,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         item.image=[NSImage imageWithSystemSymbolName:network?@"network":@"speaker.wave.2" accessibilityDescription:nil];item.menu=WithToolbarMenuTitle([self deviceMenuForKind:network?@"Network":@"Sound Output"],item.label);return item;
     }
     if([identifier isEqual:@"GuestUSB"]) {
-        NSMenuToolbarItem *item=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];item.label=VIMLocalizedLabel(@"USB");item.toolTip=self.machine.windowsGuest?VIMLocalized(@"session.connect-usb-devices-to-this-vm", @"Connect USB devices to this virtual machine"):VIMLocalized(@"session.connect-usb-devices-to-this-mac", @"Connect USB devices to this Mac");
+        NSMenuToolbarItem *item=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];item.label=VIMLocalizedLabel(@"USB");item.toolTip=self.machine.windowsGuest?VIMLocalized(@"session.connect-usb-devices-to-this-vm", @"Connect USB devices to this virtual machine"):VIMLocalized(@"session.connect-usb-devices-to-this-mac", @"Connect USB devices to this virtual machine");
         item.showsIndicator=NO;
         item.image=VIMSystemSymbolImage(@"cable.connector",item.label);
         item.menu=WithToolbarMenuTitle([self deviceMenuForKind:@"USB"],item.label);return item;
     }
     if([identifier isEqual:@"GuestControls"]) {
-        NSMenuToolbarItem *controls=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];controls.label=VIMLocalized(@"ui.controls", @"Controls");controls.toolTip=self.machine.windowsGuest?VIMLocalized(@"session.control-this-vm", @"Control this virtual machine"):VIMLocalized(@"session.control-this-mac", @"Control this Mac");
+        NSMenuToolbarItem *controls=[[NSMenuToolbarItem alloc] initWithItemIdentifier:identifier];controls.label=VIMLocalized(@"ui.controls", @"Controls");controls.toolTip=self.machine.windowsGuest?VIMLocalized(@"session.control-this-vm", @"Control this virtual machine"):VIMLocalized(@"session.control-this-mac", @"Control this virtual machine");
         controls.showsIndicator=NO;
         controls.image=[NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:nil];
         NSMenu *menu=[[NSMenu alloc] initWithTitle:VIMLocalized(@"ui.controls", @"Controls")];
@@ -952,7 +951,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         menu.delegate=self;controls.menu=menu;return controls;
     }
-    NSToolbarItem *gear=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];gear.label=VIMLocalized(@"ui.configure.label", @"Configure");gear.toolTip=self.machine.windowsGuest?VIMLocalized(@"session.configure-this-vm", @"Configure this virtual machine"):VIMLocalized(@"session.configure-this-mac", @"Configure this Mac");
+    NSToolbarItem *gear=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];gear.label=VIMLocalized(@"ui.configure.label", @"Configure");gear.toolTip=self.machine.windowsGuest?VIMLocalized(@"session.configure-this-vm", @"Configure this virtual machine"):VIMLocalized(@"session.configure-this-mac", @"Configure this virtual machine");
     gear.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];gear.target=self;gear.action=@selector(configureMachine:);return gear;
 }
 - (void)showStoppedScreen {
@@ -997,7 +996,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 + (BOOL)performBootOperation:(VIMBootOperation)operation machine:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT error:(NSError **)error {
     if([VIMDiskMaintenance isMaintainingPackage:machine.URL]) {
-        if(error)*error=VIMSessionError(VIMLocalized(@"diskmaintenance.wait-for-this-mac-s-disk-maintenance-to-finish-before-starting-it", @"Wait for this Mac’s disk maintenance to finish before starting it."));return NO;
+        if(error)*error=VIMSessionError(VIMLocalized(@"diskmaintenance.wait-for-this-mac-s-disk-maintenance-to-finish-before-starting-it", @"Wait for this virtual machine’s disk maintenance to finish before starting it."));return NO;
     }
     switch(operation) {
         case VIMBootStart:return [self openMachineAfterHostCheck:machine forceDXMT:forceDXMT error:error];
@@ -1059,37 +1058,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
         }
     }
-    // These guests use the native host PassthroughOpenGL executor, not the
-    // Intel PVG helper. Their TCG CPU does not require Rosetta to be installed.
     if(!VIMGuestRequiresPVGHostSupport(machine.guest))
         return [self performBootOperation:operation machine:machine forceDXMT:NO error:error];
     NSString *notice=VIMHostUpdateNoticeForGuest(NSProcessInfo.processInfo.operatingSystemVersion,machine.guest);
     if(notice){VIMPresentHostUpdateRequiredAlert(notice,sessions[SessionKey(machine)].window?:NSApp.mainWindow);return YES;}
-#if defined(__arm64__)
-    NSString *key=SessionKey(machine);
-    // Focusing an already running VM is not a new boot. Every actual start,
-    // including installer VGA and automatic restarts, must pass a fresh probe.
-    VIMSession *existing=sessions[key];
-    if(existing.task.running||existing.networkStarting)
-        return [self performBootOperation:operation machine:machine error:error];
-    if(pendingRosettaStarts[key])return YES;
-    if(!pendingRosettaStarts)pendingRosettaStarts=[NSMutableDictionary new];
-    NSUUID *request=NSUUID.UUID;pendingRosettaStarts[key]=request;
-    VIMCheckRosettaForPVG(^(BOOL missing,NSError *failure){
-        if(![pendingRosettaStarts[key] isEqual:request])return; // quit/stop cancelled it
-        [pendingRosettaStarts removeObjectForKey:key];
-        NSWindow *window=sessions[key].window?:NSApp.mainWindow;
-        if(failure){VIMPresentError(failure,window);return;}
-        if(missing){VIMPresentRosettaRequiredAlert(window,NO);return;}
-        // No disk lock, network helper, QEMU process or install transaction is
-        // touched until actual Intel execution succeeds. Never retry after an
-        // alert: the user starts again after completing Apple's installation.
-        if(![self performBootOperation:operation machine:machine error:&failure])VIMPresentError(failure,window);
-    });
-    return YES; // asynchronous start request accepted, not a running-VM claim
-#else
     return [self performBootOperation:operation machine:machine error:error];
-#endif
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine error:(NSError **)error {
     return [self openMachineAfterHostCheck:machine forceDXMT:NO error:error];
@@ -1156,7 +1129,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 + (void)enableGuestRemoteLogin:(VIMMachine *)machine completion:(void (^)(NSError *))completion {
     VIMSession *session=sessions[SessionKey(machine)];
     if(!session.task.running||session.preparing||session.guestPending||session.diagnosticPending||session.preparationRequested) {
-        completion(VIMSessionError(VIMLocalized(@"session.start-this-mac-and-wait-for-setup-to-finish-then", @"Start this Mac and wait for setup to finish, then try again. You can also enable Remote Login in the virtual Mac’s Sharing preferences.")));return;
+        completion(VIMSessionError(VIMLocalized(@"session.start-this-mac-and-wait-for-setup-to-finish-then", @"Start this Mac and wait for setup to finish, then try again. You can also enable Remote Login in the virtual machine’s Sharing preferences.")));return;
     }
     session.guestPending=YES;
     void (^finish)(NSError *)=^(NSError *error){
@@ -1169,14 +1142,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(error){finish(error);return;}
         [session.guestAgent runExecutable:@"/usr/sbin/systemsetup" arguments:@[@"-setremotelogin",@"on"] timeout:30 completion:^(NSDictionary *result,NSError *failure){
             if(failure||![result[@"exitcode"] isEqual:@0]) {
-                finish(failure?:VIMSessionError(VIMLocalized(@"session.macos-could-not-enable-remote-login-automatically-in-the-virtual", @"macOS could not enable Remote Login automatically. In the virtual Mac, open System Preferences → Sharing and select Remote Login.")));return;
+                finish(failure?:VIMSessionError(VIMLocalized(@"session.macos-could-not-enable-remote-login-automatically-in-the-virtual", @"macOS could not enable Remote Login automatically. In the virtual machine, open System Preferences → Sharing and select Remote Login.")));return;
             }
             // systemsetup can print an authorization failure yet exit zero.
             // Confirm the actual setting rather than trusting its exit code.
             [session.guestAgent runExecutable:@"/usr/sbin/systemsetup" arguments:@[@"-getremotelogin"] timeout:15 completion:^(NSDictionary *check,NSError *checkError){
                 NSString *text=[[NSString alloc] initWithData:check[@"stdout"]?:NSData.data encoding:NSUTF8StringEncoding];
                 BOOL enabled=[check[@"exitcode"] isEqual:@0]&&text.length&&[text rangeOfString:@"Remote Login: On"].location!=NSNotFound;
-                finish(checkError?:(!enabled?VIMSessionError(VIMLocalized(@"session.remote-login-is-still-off-enable-it-in-the-virtual", @"Remote Login is still off. Enable it in the virtual Mac’s System Preferences → Sharing; macOS may require your approval there.")):nil));
+                finish(checkError?:(!enabled?VIMSessionError(VIMLocalized(@"session.remote-login-is-still-off-enable-it-in-the-virtual", @"Remote Login is still off. Enable it in the virtual machine’s System Preferences → Sharing; macOS may require your approval there.")):nil));
             }];
         }];
     }];
@@ -1195,7 +1168,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 + (void)openGuestPreferences:(NSString *)pane machine:(VIMMachine *)machine completion:(void (^)(NSError *))completion {
     VIMSession *session=sessions[SessionKey(machine)];
     if(!session.task.running||session.preparing||session.guestPending||session.diagnosticPending||session.preparationRequested) {
-        completion(VIMSessionError(VIMLocalized(@"session.start-this-mac-sign-in-and-wait-for-setup-to", @"Start this Mac, sign in and wait for setup to finish, then try again. You can also open System Preferences inside the virtual Mac.")));return;
+        completion(VIMSessionError(VIMLocalized(@"session.start-this-mac-sign-in-and-wait-for-setup-to", @"Start this Mac, sign in and wait for setup to finish, then try again. You can also open System Preferences inside the virtual machine.")));return;
     }
     session.guestPending=YES;
     void (^finish)(NSError *)=^(NSError *error){session.guestPending=NO;[session refreshGuestStatus];completion(error);};
@@ -1206,10 +1179,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 + (void)openHostConnection:(NSURL *)URL inMachine:(VIMMachine *)machine completion:(void (^)(NSError *))completion {
     VIMSession *session=sessions[SessionKey(machine)];
-    if(!session.task.running){completion(VIMSessionError(VIMLocalized(@"session.start-the-virtual-mac-and-sign-in-to-its-desktop", @"Start the virtual Mac and sign in to its desktop, then try again.")));return;}
+    if(!session.task.running){completion(VIMSessionError(VIMLocalized(@"session.start-the-virtual-mac-and-sign-in-to-its-desktop", @"Start the virtual machine and sign in to its desktop, then try again.")));return;}
     NSString *host=[self networkDetailsForMachine:machine][@"HostAddress"];
     if(!host.length||![URL.host isEqual:host]){completion(VIMSessionError(VIMLocalized(@"session.this-mac-s-network-address-changed-reopen-file-sharing-or", @"This Mac’s network address changed. Reopen File Sharing or Remote Login and try again.")));return;}
-    if(session.pendingHostConnectionURL){completion(VIMSessionError(VIMLocalized(@"session.a-connection-is-already-waiting-to-open-in-this-virtual", @"A connection is already waiting to open in this virtual Mac.")));return;}
+    if(session.pendingHostConnectionURL){completion(VIMSessionError(VIMLocalized(@"session.a-connection-is-already-waiting-to-open-in-this-virtual", @"A connection is already waiting to open in this virtual machine.")));return;}
     session.pendingHostConnectionURL=URL;session.pendingHostConnectionCompletion=completion;
     [session servicePendingHostConnection];
 }
@@ -1236,12 +1209,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(session.preparing||session.preparationRequested){if(error)*error=VIMSessionError(VIMLocalized(@"session.guest-preparation-is-already-active", @"Guest preparation is already active."));return NO;}
     session.preparationRequested=YES;[session refreshGuestStatus];return YES;
 }
-+ (void)stopAll { [pendingRosettaStarts removeAllObjects];for(VIMSession *session in sessions.allValues){if(session.networkStarting){[session cleanUp];[session showStoppedScreen];}if(session.task.running){session.forceResetRequested=NO;session.relaunchForGraphics=NO;session.relaunchForGuestReboot=NO;session.shutdownRequested=YES;VIMForceTerminateTask(session.task);}} }
++ (void)stopAll { for(VIMSession *session in sessions.allValues){if(session.networkStarting){[session cleanUp];[session showStoppedScreen];}if(session.task.running){session.forceResetRequested=NO;session.relaunchForGraphics=NO;session.relaunchForGuestReboot=NO;session.shutdownRequested=YES;VIMForceTerminateTask(session.task);}} }
 + (NSArray<NSString *> *)runningMachineNames {
     NSMutableArray *names=[NSMutableArray array];for(VIMSession *session in sessions.allValues)if(session.task.running)[names addObject:session.machine.name];return names;
 }
 + (void)requestShutdownAll {
-    [pendingRosettaStarts removeAllObjects];
     for(VIMSession *session in sessions.allValues)if(session.networkStarting){[session cleanUp];[session showStoppedScreen];}
     for(VIMSession *session in sessions.allValues)if(session.task.running&&!session.preparing&&!session.relaunchForGraphics)[session shutdown:self];
 }
@@ -1375,7 +1347,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(self.machineLock<0||fstat(self.machineLock,&lockInfo)||!S_ISREG(lockInfo.st_mode)||
        lockInfo.st_nlink!=1||flock(self.machineLock,LOCK_EX|LOCK_NB)) {
         if(self.machineLock>=0)close(self.machineLock);self.machineLock=-1;
-        if(error)*error=VIMSessionError(VIMLocalized(@"session.this-mac-is-already-in-use-or-its-session-lock", @"This Mac is already in use, or its session lock could not be opened. Close its other session before starting it here."));
+        if(error)*error=VIMSessionError(VIMLocalized(@"session.this-mac-is-already-in-use-or-its-session-lock", @"This virtual machine is already in use, or its session lock could not be opened. Close its other session before starting it here."));
         return NO;
     }
     if(![self.machine verifyLaunchConfiguration:error]) {
@@ -1412,7 +1384,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.displayView.softwareCursor=installerDisplay&&!openGLDirectDisplay;
     self.displayView.nearestNeighborScaling=[self.displayScalingFilter isEqual:@"nearest"];
     self.status=[NSTextField labelWithString:VIMLocalized(@"session.starting", @"Starting…")];self.status.textColor=NSColor.secondaryLabelColor;
-    self.guestStatus=[NSTextField labelWithString:self.machine.windowsGuest?[NSString stringWithFormat:@"Waiting for %@…",VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.waiting-for-macos", @"Waiting for macOS…")];
+    self.guestStatus=[NSTextField labelWithString:self.machine.windowsGuest?[NSString stringWithFormat:VIMLocalized(@"session.waiting-for-os", @"Waiting for %@…"),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.waiting-for-macos", @"Waiting for macOS…")];
     self.guestStatus.textColor=NSColor.secondaryLabelColor;
     self.guestStatus.lineBreakMode=NSLineBreakByTruncatingTail;
     self.shutdownButton=[NSButton buttonWithTitle:VIMLocalized(@"menu.shut-down", @"Shut Down") target:self action:@selector(shutdown:)];self.shutdownButton.enabled=NO;
@@ -2369,7 +2341,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [session.control drainLifecycleEventsAfterExitWithCompletion:^{
         session.status.stringValue=[NSString stringWithFormat:VIMLocalized(@"ui.stopped-exit-d", @"Stopped (exit %d)"),task.terminationStatus];
         session.displayView.displaySleeping=YES;
-        session.stateLabel.stringValue=task.terminationStatus==0?(session.machine.windowsGuest?@"This virtual machine is shut down.":VIMLocalized(@"session.this-mac-is-shut-down", @"This Mac is shut down.")):(session.machine.windowsGuest?@"This virtual machine stopped unexpectedly. You can start it again or inspect Session Details.":VIMLocalized(@"session.this-mac-stopped-unexpectedly-you-can-start-it-again-or", @"This Mac stopped unexpectedly. You can start it again or inspect Session Details."));
+        session.stateLabel.stringValue=task.terminationStatus==0?(session.machine.windowsGuest?@"This virtual machine is shut down.":VIMLocalized(@"session.this-mac-is-shut-down", @"This virtual machine is shut down.")):(session.machine.windowsGuest?@"This virtual machine stopped unexpectedly. You can start it again or inspect Session Details.":VIMLocalized(@"session.this-mac-stopped-unexpectedly-you-can-start-it-again-or", @"This virtual machine stopped unexpectedly. You can start it again or inspect Session Details."));
         session.statePanel.hidden=NO;session.stateAction.hidden=NO;
         BOOL forcedReset=session.forceResetRequested;
         BOOL guestReboot=(session.relaunchForGuestReboot||forcedReset)&&!session.shutdownRequested&&!session.closeAfterShutdown;
@@ -2387,7 +2359,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(relaunch){session.pendingHostConnectionURL=nil;session.pendingHostConnectionCompletion=nil;}
         session.shutdownButton.enabled=NO;[session cleanUp];
         if(!relaunch&&task.terminationReason==NSTaskTerminationReasonExit&&task.terminationStatus==0)[session showStoppedScreen];
-        if(rebootLoop)VIMPresentError(VIMSessionError(VIMLocalized(@"session.this-mac-restarted-repeatedly-and-was-stopped-open-session-details", @"This Mac restarted repeatedly and was stopped. Open Session Details to check its boot log, then try starting it again.")),session.window);
+        if(rebootLoop)VIMPresentError(VIMSessionError(VIMLocalized(@"session.this-mac-restarted-repeatedly-and-was-stopped-open-session-details", @"This virtual machine restarted repeatedly and was stopped. Open Session Details to check its boot log, then try starting it again.")),session.window);
         if(session.closeAfterShutdown&&task.terminationReason==NSTaskTerminationReasonExit&&task.terminationStatus==0)[session.window close];
         // Successful openMachine publishes its own library notification once
         // the replacement owns the session lock. Do not invite background
@@ -2409,7 +2381,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             } else {
                 session.guestStatus.stringValue=failure.localizedDescription?:VIMLocalized(@"session.restart-paused-graphics-installation-needs-recovery", @"Restart paused: graphics installation needs recovery.");
                 [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
-                if(waitingCompletion)waitingCompletion(failure?:VIMSessionError(VIMLocalized(@"session.the-virtual-mac-couldn-t-restart-to-open-the-connection", @"The virtual Mac couldn’t restart to open the connection.")));
+                if(waitingCompletion)waitingCompletion(failure?:VIMSessionError(VIMLocalized(@"session.the-virtual-mac-couldn-t-restart-to-open-the-connection", @"The virtual machine couldn’t restart to open the connection.")));
             }
         }
         }];
@@ -2475,7 +2447,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         alert.messageText=forgotten?(unavailableImages.count==1?VIMLocalized(@"session.an-unavailable-image-was-disconnected", @"An unavailable image was disconnected"):VIMLocalized(@"session.unavailable-images-were-disconnected", @"Unavailable images were disconnected")):VIMLocalized(@"session.an-image-couldn-t-be-found", @"An image couldn’t be found");
         NSMutableArray *names=[NSMutableArray new];
         for(NSNumber *slot in [unavailableImages.allKeys sortedArrayUsingSelector:@selector(compare:)])[names addObject:[unavailableImages[slot] lastPathComponent]];
-        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.your-virtual-mac-started-without", @"Your virtual Mac started without %@. %@"),[names componentsJoinedByString:@", "],
+        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.your-virtual-mac-started-without", @"Your virtual machine started without %@. %@"),[names componentsJoinedByString:@", "],
             forgotten?VIMLocalized(@"session.to-reconnect-an-image-choose-its-current-location-when-its", @"To reconnect an image, choose its current location when its file or drive is available."):VIMLocalized(@"session.its-saved-selection-couldn-t-be-cleared-you-can-still", @"Its saved selection couldn’t be cleared. You can still disconnect it from CD/DVD or choose it again when its drive is available.")];
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];[alert addButtonWithTitle:VIMLocalized(@"settings.connect-image", @"Connect Image…")];
         VIMPresentAlert(alert,self.window,^(NSModalResponse response){
@@ -3531,19 +3503,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(automatic){
         NSString *waiting=self.machine.preMetalGuest?VIMLocalized(@"session.the-language-selection-screen-is-expected-to-stay-visible-during", @"The language selection screen is expected to stay visible during Automatic Setup."):
             VIMLocalized(@"session.the-first-setup-screen-may-stay-visible-during-automatic-setup", @"The first setup screen may stay visible during Automatic Setup.");
-        NSString *restart=automaticLogin?VIMLocalized(@"session.your-virtual-mac-will-restart-and-sign-in-automatically-when", @"Your virtual Mac will restart and sign in automatically when it’s ready."):
-            self.machine.preMetalGuest?VIMLocalized(@"session.your-virtual-mac-will-restart-and-sign-in-automatically-this", @"Your virtual Mac will restart and sign in automatically this first time."):
-            VIMLocalized(@"session.your-virtual-mac-will-restart-automatically-when-it-s-ready", @"Your virtual Mac will restart automatically when it’s ready. If you see the login screen, sign in with the account you chose.");
+        NSString *restart=automaticLogin?VIMLocalized(@"session.your-virtual-mac-will-restart-and-sign-in-automatically-when", @"Your virtual machine will restart and sign in automatically when it’s ready."):
+            self.machine.preMetalGuest?VIMLocalized(@"session.your-virtual-mac-will-restart-and-sign-in-automatically-this", @"Your virtual machine will restart and sign in automatically this first time."):
+            VIMLocalized(@"session.your-virtual-mac-will-restart-automatically-when-it-s-ready", @"Your virtual machine will restart automatically when it’s ready. If you see the login screen, sign in with the account you chose.");
         detail=[NSString stringWithFormat:VIMLocalized(@"session.please-do-not-interact-with-setup-assistant-setup-may-take", @"Please do not interact with Setup Assistant. %@\n\n%@ Setup may take up to 30 minutes."),waiting,restart];
     }else{
-        detail=restarting?VIMLocalized(@"session.your-virtual-mac-will-restart-to-finish-installing-the-graphics", @"Your virtual Mac will restart to finish installing the graphics drivers. Sign in when it starts again. This may take up to 30 minutes."):
-            VIMLocalized(@"session.keep-your-virtual-mac-running-while-the-graphics-drivers-install", @"Keep your virtual Mac running while the graphics drivers install. This may take up to 30 minutes. If a restart is needed, you’ll be asked first.");
+        detail=restarting?VIMLocalized(@"session.your-virtual-mac-will-restart-to-finish-installing-the-graphics", @"Your virtual machine will restart to finish installing the graphics drivers. Sign in when it starts again. This may take up to 30 minutes."):
+            VIMLocalized(@"session.keep-your-virtual-mac-running-while-the-graphics-drivers-install", @"Keep your virtual machine running while the graphics drivers install. This may take up to 30 minutes. If a restart is needed, you’ll be asked first.");
     }
     [self showSetupNoticeWithTitle:title detail:detail];
 }
 - (void)showRecoveryInstallNotice {
     [self showSetupNoticeWithTitle:VIMLocalized(@"session.installing-macos-automatically", @"Installing macOS Automatically…")
-        detail:VIMLocalized(@"session.please-do-not-interact-with-macos-utilities-or-the-installer", @"Please do not interact with macOS Utilities or the installer. The macOS installer is running in the background, and the macOS Utilities window may stay visible meanwhile.\n\nYour virtual Mac will restart several times on its own. Installation may take up to 2 hours.")];
+        detail:VIMLocalized(@"session.please-do-not-interact-with-macos-utilities-or-the-installer", @"Please do not interact with macOS Utilities or the installer. The macOS installer is running in the background, and the macOS Utilities window may stay visible meanwhile.\n\nYour virtual machine will restart several times on its own. Installation may take up to 2 hours.")];
 }
 - (void)showSetupNoticeWithTitle:(NSString *)heading detail:(NSString *)message {
     if(self.previewSetupNotice&&(self.setupNotice||self.closedSetupNoticeHeading))return;
@@ -3626,10 +3598,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if([phase isEqual:@"credential-required"]){
             [session dismissSetupNotice];
             NSAlert *alert=[NSAlert new];VIMSetInstallerAlertIcon(alert,session.machine.guest);
-            alert.messageText=VIMLocalized(@"session.enter-the-virtual-mac-s-password", @"Enter the virtual Mac’s password");
-            alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.enter-the-password-you-chose-for-in-this-virtual-mac", @"Enter the password you chose for “%@” in this virtual Mac to resume its saved setup. Your existing account won’t be replaced. This password won’t be saved on this Mac."),outcome[@"Username"]?:@""];
+            alert.messageText=VIMLocalized(@"session.enter-the-virtual-mac-s-password", @"Enter the virtual machine’s password");
+            alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.enter-the-password-you-chose-for-in-this-virtual-mac", @"Enter the password you chose for “%@” in this virtual machine to resume its saved setup. Your existing account won’t be replaced. This password won’t be saved on this Mac."),outcome[@"Username"]?:@""];
             NSSecureTextField *password=[[NSSecureTextField alloc] initWithFrame:NSMakeRect(0,0,280,24)];
-            password.placeholderString=VIMLocalized(@"session.virtual-mac-password", @"Virtual Mac password");alert.accessoryView=password;
+            password.placeholderString=VIMLocalized(@"session.virtual-mac-password", @"Virtual Machine password");alert.accessoryView=password;
             [alert addButtonWithTitle:VIMLocalized(@"ui.continue", @"Continue")];[alert addButtonWithTitle:VIMLocalized(@"app.not-now", @"Not Now")];
             alert.window.initialFirstResponder=password;
             session.guestStatus.stringValue=VIMLocalized(@"session.a-password-is-needed-to-resume-setup", @"A password is needed to resume setup");
@@ -4433,7 +4405,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(self.guestProgress) {
         self.preparing=YES;
         __weak VIMSession *weakSelf=self;
-        [self.guestProgress updateMode:@"restart" fraction:1 message:VIMLocalized(@"session.graphics-support-is-installed-restart-your-virtual-mac-to-activate", @"Graphics support is installed. Restart your virtual Mac to activate it.") completion:^(NSError *error){
+        [self.guestProgress updateMode:@"restart" fraction:1 message:VIMLocalized(@"session.graphics-support-is-installed-restart-your-virtual-mac-to-activate", @"Graphics support is installed. Restart your virtual machine to activate it.") completion:^(NSError *error){
             VIMSession *session=weakSelf;if(!session.task.running)return;
             if(error){session.preparing=NO;[session offerHostGraphicsRestart];return;}
             [session.guestProgress waitForRestartChoice:^(NSString *choice,NSError *failure){
@@ -4456,7 +4428,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self handoffToGraphics];return;
     }
     NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.restart-to-finish-graphics-setup", @"Restart to finish graphics setup?");
-    alert.informativeText=VIMLocalized(@"session.graphics-support-has-been-installed-save-your-work-before-restarting", @"Graphics support has been installed. Save your work before restarting this virtual Mac. You can also shut down and open it again later.");
+    alert.informativeText=VIMLocalized(@"session.graphics-support-has-been-installed-save-your-work-before-restarting", @"Graphics support has been installed. Save your work before restarting this virtual machine. You can also shut down and open it again later.");
     [alert addButtonWithTitle:VIMLocalized(@"session.restart-now", @"Restart Now")];[alert addButtonWithTitle:VIMLocalized(@"ui.later", @"Later")];
     VIMSetInstallerAlertIcon(alert,self.machine.guest);
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
@@ -4639,13 +4611,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if([kind isEqual:@"Keyboard"]) {
         NSArray *shortcuts=self.machine.windowsGuest?
             @[@[@"Ctrl–Alt–Delete",@[@"ctrl",@"alt",@"delete"]],
-              @[@"Ctrl–Shift–Esc (Task Manager)",@[@"ctrl",@"shift",@"esc"]],
-              @[@"Windows Key",@[@"meta_l"]],
+              @[VIMLocalized(@"session.shortcut.task-manager", @"Ctrl–Shift–Esc (Task Manager)"),@[@"ctrl",@"shift",@"esc"]],
+              @[VIMLocalized(@"session.shortcut.windows-key", @"Windows Key"),@[@"meta_l"]],
               @[@"Alt–Tab",@[@"alt",@"tab"]],
               @[@"Alt–F4",@[@"alt",@"f4"]],
-              @[@"Win–D (Desktop)",@[@"meta_l",@"d"]],
-              @[@"Win–R (Run)",@[@"meta_l",@"r"]],
-              @[@"Win–E (Explorer)",@[@"meta_l",@"e"]]]:
+              @[VIMLocalized(@"session.shortcut.desktop", @"Win–D (Desktop)"),@[@"meta_l",@"d"]],
+              @[VIMLocalized(@"session.shortcut.run", @"Win–R (Run)"),@[@"meta_l",@"r"]],
+              @[VIMLocalized(@"session.shortcut.explorer", @"Win–E (Explorer)"),@[@"meta_l",@"e"]]]:
             @[@[@"Command–Option–Escape",@[@"meta_l",@"alt",@"esc"]],
             @[@"Command–Tab",@[@"meta_l",@"tab"]],@[@"Command–Space",@[@"meta_l",@"spc"]],
             @[@"Control–Command–Q",@[@"ctrl",@"meta_l",@"q"]],@[VIMLocalized(@"session.control-up-arrow", @"Control–Up Arrow"),@[@"ctrl",@"up"]],
@@ -4674,7 +4646,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(![self.machine saveSettings:@{@"AudioEnabled":@YES,(input?@"AudioInputDevice":@"AudioOutputDevice"):choice[@"UID"]} error:&error]){VIMPresentError(error,self.window);return;}
     if(self.task.running) {
         NSAlert *alert=[NSAlert new];alert.messageText=input?VIMLocalized(@"session.restart-to-change-the-microphone", @"Restart to change the microphone"):VIMLocalized(@"session.restart-to-change-sound-output", @"Restart to change sound output");
-        alert.informativeText=VIMLocalized(@"session.your-selection-is-saved-it-will-take-effect-the-next", @"Your selection is saved. It will take effect the next time this virtual Mac starts.");
+        alert.informativeText=VIMLocalized(@"session.your-selection-is-saved-it-will-take-effect-the-next", @"Your selection is saved. It will take effect the next time this virtual machine starts.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(alert,self.window,nil);
     }
 }
@@ -4707,7 +4679,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     // A device unplugged from the Mac while connected can still be released.
     for(NSString *identifier in self.usbAttached) if(![listed containsObject:identifier]) {
-        NSMenuItem *item=[menu addItemWithTitle:[self.usbAttached[identifier] stringByAppendingString:@" (unplugged)"] action:@selector(toggleUSBDevice:) keyEquivalent:@""];
+        NSMenuItem *item=[menu addItemWithTitle:[NSString stringWithFormat:VIMLocalized(@"session.usb-device-unplugged", @"%@ (unplugged)"),self.usbAttached[identifier]] action:@selector(toggleUSBDevice:) keyEquivalent:@""];
         item.target=self;item.representedObject=@{@"Identifier":identifier,@"Name":self.usbAttached[identifier]};item.state=NSControlStateValueOn;
     }
     if(!devices.count&&!self.usbAttached.count) {
@@ -4738,7 +4710,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
     for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
     NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
-    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Aero Glass, a virtual Mac, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
+    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Aero Glass, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
     void (^connect)(void)=^{
         VIMSession *session=weakSelf;if(!session.task.running)return;
         session.usbOperationPending=YES;
@@ -4760,8 +4732,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         });
     };
     if(![storage[@"MountedVolumes"] count]){requestAccess(connect);return;}
-    NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.connect-to-this-virtual-mac", @"Connect “%@” to this virtual Mac?"),device[@"Name"]];
-    alert.informativeText=VIMLocalized(@"session.its-disks-must-first-be-unmounted-from-this-mac-save", @"Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual Mac instead.");
+    NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.connect-to-this-virtual-mac", @"Connect “%@” to this virtual machine?"),device[@"Name"]];
+    alert.informativeText=VIMLocalized(@"session.its-disks-must-first-be-unmounted-from-this-mac-save", @"Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual machine instead.");
     [alert addButtonWithTitle:VIMLocalized(@"session.unmount-and-connect", @"Unmount and Connect")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-unmount", @"Force Unmount…")];
     VIMPresentAlert(alert,self.window,^(NSModalResponse response){
         if(response==NSAlertSecondButtonReturn)return;
@@ -4785,7 +4757,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!error){completion();return;}
         if(force){VIMPresentError(error,session.window);return;}
         NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.couldn-t-be-unmounted", @"“%@” couldn’t be unmounted"),device[@"Name"]];
-        alert.informativeText=VIMLocalized(@"session.close-apps-using-this-device-and-try-again-or-force", @"Close apps using this device and try again, or force unmount it to connect it to the virtual Mac. Forcing an unmount can lose unsaved changes on the device.");
+        alert.informativeText=VIMLocalized(@"session.close-apps-using-this-device-and-try-again-or-force", @"Close apps using this device and try again, or force unmount it to connect it to the virtual machine. Forcing an unmount can lose unsaved changes on the device.");
         [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-unmount-and-connect", @"Force Unmount and Connect")];
         VIMPresentAlert(alert,session.window,^(NSModalResponse answer){
             if(answer==NSAlertSecondButtonReturn&&weakSelf.task.running) {
@@ -4818,7 +4790,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMForceTerminateTask(self.task);
     };
     if(VIMSkipsDevelopmentPowerConfirmation()){reset();return;}
-    NSAlert *alert=[NSAlert new];alert.messageText=self.machine.windowsGuest?@"Reset this virtual machine?":VIMLocalized(@"session.reset-this-mac", @"Reset this Mac?");alert.informativeText=self.machine.windowsGuest?@"This forcibly restarts the virtual machine. Unsaved work will be lost, and an installation in progress may be interrupted.":VIMLocalized(@"session.this-forcibly-restarts-the-virtual-mac-unsaved-work-will-be", @"This forcibly restarts the virtual Mac. Unsaved work will be lost, and an installation in progress may be interrupted.");
+    NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.reset-this-mac", @"Reset this virtual machine?");alert.informativeText=VIMLocalized(@"session.this-forcibly-restarts-the-virtual-mac-unsaved-work-will-be", @"This forcibly restarts the virtual machine. Unsaved work will be lost, and an installation in progress may be interrupted.");
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"ui.reset", @"Reset")];
     VIMPresentAlert(alert,self.window,^(NSModalResponse response){
         if(response==NSAlertSecondButtonReturn)reset();
@@ -4964,7 +4936,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 BOOL verified=[observed isKindOfClass:NSDictionary.class]&&[observed[@"PixelWidth"] isEqual:@(width)]&&
                     [observed[@"PixelHeight"] isEqual:@(height)]&&[observed[@"Scale"] isEqual:([mode isEqual:@"retina"]?@2:@1)];
                 NSString *explanation=self.displayPolicyRestartRequired&&[mode isEqual:@"retina"]?
-                    VIMLocalized(@"session.restart-this-virtual-mac-once-to-finish-enabling-retina-display", @"Restart this virtual Mac once to finish enabling Retina display modes."):
+                    VIMLocalized(@"session.restart-this-virtual-mac-once-to-finish-enabling-retina-display", @"Restart this virtual machine once to finish enabling Retina display modes."):
                     [VIMLocalized(@"session.macos-couldn-t-apply-and-verify-that-display-resolution", @"macOS couldn’t apply and verify that display resolution. ") stringByAppendingString:detail.length?detail:VIMLocalized(@"session.try-again-after-the-desktop-appears", @"Try again after the desktop appears.")];
                 NSError *error=issue?:([reply[@"exitcode"] isEqual:@0]&&verified?nil:VIMSessionError(explanation));
                 finished(verified?observed:nil,error);
@@ -5085,6 +5057,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)checkWindowsGuestToolsVersion {
     if(self.windowsToolsUpdateChecked)return;
     self.windowsToolsUpdateChecked=YES;
+    NSMutableDictionary *toolsStatus=[NSMutableDictionary new];
+    if(self.windowsAgent.agentVersion.length)toolsStatus[@"AgentVersion"]=self.windowsAgent.agentVersion;
+    if(self.windowsAgent.driverVersion.length)toolsStatus[@"DriverVersion"]=self.windowsAgent.driverVersion;
+    if(toolsStatus.count&&self.machine.URL) {
+        toolsStatus[@"UpdatedAt"]=NSDate.date;
+        NSData *plist=[NSPropertyListSerialization dataWithPropertyList:toolsStatus format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+        if(plist)[plist writeToURL:[self.machine.URL URLByAppendingPathComponent:@"State/GuestToolsStatus.plist"] options:NSDataWritingAtomic error:NULL];
+    }
     NSDictionary *state=[self guestToolsUpdateState];
     if(![state[@"Available"] boolValue])return;
     NSString *sig=state[@"Signature"]?:@"";
@@ -5417,7 +5397,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSError *error=nil;
     if(![machine saveSettings:@{@"NetworkMode":mode,@"NetworkConnected":@(connected)} error:&error]){completion(error);return;}
     if(different&&connected) {
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.restart-to-change-networks", @"Restart to change networks");alert.informativeText=VIMLocalized(@"session.your-network-selection-is-saved-and-will-take-effect-the", @"Your network selection is saved and will take effect the next time this virtual Mac starts. Its current connection stays active until then.");
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.restart-to-change-networks", @"Restart to change networks");alert.informativeText=VIMLocalized(@"session.your-network-selection-is-saved-and-will-take-effect-the", @"Your network selection is saved and will take effect the next time this virtual machine starts. Its current connection stays active until then.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(alert,window,nil);completion(nil);
     } else [self setNetworkConnected:connected machine:machine completion:completion];
 }
@@ -5444,7 +5424,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(connected.count>=VIMImageSlotCount){VIMPresentError(VIMSessionError(VIMLocalized(@"session.four-images-are-already-connected-disconnect-an-image-before-adding", @"Four images are already connected. Disconnect an image before adding another.")),window);return;}
     if(slot!=NSNotFound&&[self imageRecordForMachine:machine slot:slot]) {
         NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.disconnect-the-current-image-first", @"Disconnect the current image first");
-        alert.informativeText=VIMLocalized(@"session.eject-the-image-in-the-virtual-mac-then-choose-disconnect", @"Eject the image in the virtual Mac, then choose Disconnect before connecting a different image.");
+        alert.informativeText=VIMLocalized(@"session.eject-the-image-in-the-virtual-mac-then-choose-disconnect", @"Eject the image in the virtual machine, then choose Disconnect before connecting a different image.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(alert,window,nil);return;
     }
     NSOpenPanel *panel=[NSOpenPanel openPanel];// QEMU reads these as raw 2048-byte CD/DVD sectors (ISO, CDR, Toast) or
@@ -5506,7 +5486,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMSession *session=sessions[SessionKey(machine)];
         if(!session.task.running||session.mediaChangePending){VIMPresentError(error,window);return;}
         NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.the-image-couldn-t-be-disconnected", @"The image couldn’t be disconnected");
-        alert.informativeText=VIMLocalized(@"session.close-apps-using-the-image-and-eject-it-in-the", @"Close apps using the image and eject it in the virtual Mac’s Finder, then try again. If it still can’t be ejected, shut down the virtual Mac before disconnecting it. Forcing a mounted image to disconnect can leave macOS waiting for a disk that is no longer available.");
+        alert.informativeText=VIMLocalized(@"session.close-apps-using-the-image-and-eject-it-in-the", @"Close apps using the image and eject it inside the virtual machine, then try again. If it still can’t be ejected, shut down the virtual machine before disconnecting it. Forcing a mounted image to disconnect can leave the guest operating system waiting for a disk that is no longer available.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
         VIMPresentAlert(alert,window,nil);
     }];
@@ -5606,7 +5586,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         self.mediaChangePending=NO;
         if(error&&[error.localizedDescription.localizedLowercaseString containsString:@"locked"])
             error=[NSError errorWithDomain:@"VirtualIntelMac.Media" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"session.this-disc-is-in-use", @"This disc is in use"),
-                NSLocalizedRecoverySuggestionErrorKey:VIMLocalized(@"session.in-the-virtual-mac-eject-the-disc-in-finder-then", @"In the virtual Mac, eject the disc in Finder, then try again. Close any apps using it first. Your image hasn’t been changed."),NSUnderlyingErrorKey:error}];
+                NSLocalizedRecoverySuggestionErrorKey:VIMLocalized(@"session.in-the-virtual-mac-eject-the-disc-in-finder-then", @"In the virtual machine, eject the disc, then try again. Close any apps using it first. Your image hasn’t been changed."),NSUnderlyingErrorKey:error}];
         if(error&&path.length)error=VIMFriendlyDiscImageError(path,error);
         completion(error);
     };
@@ -5642,7 +5622,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSSavePanel *panel=[NSSavePanel savePanel];panel.allowedContentTypes=@[UTTypePNG];panel.nameFieldStringValue=[self.machine.name stringByAppendingString:@".png"];
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if(response!=NSModalResponseOK)return;
-        [self.displayView capturePNG:^(NSData *png){NSError *error=nil;if(!png)error=VIMSessionError(VIMLocalized(@"session.there-isn-t-a-guest-picture-to-save-yet-wake", @"There isn’t a guest picture to save yet. Wake this Mac or wait for its desktop, then try again."));else [png writeToURL:panel.URL options:NSDataWritingAtomic error:&error];if(error)VIMPresentError(error,self.window);}];
+        [self.displayView capturePNG:^(NSData *png){NSError *error=nil;if(!png)error=VIMSessionError(VIMLocalized(@"session.there-isn-t-a-guest-picture-to-save-yet-wake", @"There isn’t a guest picture to save yet. Wake this virtual machine or wait for its desktop, then try again."));else [png writeToURL:panel.URL options:NSDataWritingAtomic error:&error];if(error)VIMPresentError(error,self.window);}];
     }];
 }
 - (IBAction)configureMachine:(id)sender {[VIMMachineSettings showForMachine:self.machine window:self.window completion:nil];}
@@ -5654,7 +5634,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     alert.messageText=[NSString stringWithFormat:VIMLocalized(@"ui.installing.named", @"Installing %@"),os];
     NSDictionary *setup=[NSDictionary dictionaryWithContentsOfURL:[self.machine.URL URLByAppendingPathComponent:@"State/AutomaticSetup.plist"]];
     BOOL automatic=[setup[@"Enabled"] boolValue];
-    NSString *instructions=automatic?VIMLocalized(@"session.your-virtual-mac-will-install-the-operating-system-and-create", @"Your virtual Mac will install the operating system and create your account automatically. You don’t need to erase the disk or choose Reinstall."):
+    NSString *instructions=automatic?VIMLocalized(@"session.your-virtual-mac-will-install-the-operating-system-and-create", @"Your virtual machine will install the operating system and create your account automatically. You don’t need to erase the disk or choose Reinstall."):
         [@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.machine.guest]?VIMLocalized(@"session.follow-the-installer-s-onscreen-instructions-and-select-macintosh-hd", @"Follow the installer’s onscreen instructions and select Macintosh HD as the destination."):
         [NSString stringWithFormat:VIMLocalized(@"session.in-utilities-choose-reinstall-then-select-macintosh-hd-as-the", @"In %@ Utilities, choose Reinstall %@, then select Macintosh HD as the destination. Don’t select the Base System; it contains the installer."),os,os];
     alert.informativeText=[instructions stringByAppendingString:VIMLocalized(@"session.your-mac-may-restart-several-times-graphics-support-is-installed", @"\n\nYour Mac may restart several times. Graphics support is installed automatically after setup. Keep this Mac running while setup finishes. Installation may take up to 2 hours.")];
@@ -5674,9 +5654,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.displayView releaseInputCapture];
     if(self.networkStarting){[self cleanUp];return YES;}
     if(!self.task.running)return YES;
-    NSAlert *alert=[NSAlert new];alert.messageText=self.machine.windowsGuest?@"Close this virtual machine’s window?":VIMLocalized(@"session.close-this-mac-s-window", @"Close this Mac’s window?");
+    NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.close-this-mac-s-window", @"Close this virtual machine’s window?");
     VIMSetAppAlertIcon(alert);
-    alert.informativeText=self.machine.windowsGuest?[NSString stringWithFormat:@"Keep it running in the background, or shut down %@. Save your work inside %@ before shutting down. You can return to it from the library.",VIMOperatingSystemName(self.machine.guest),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this Mac before shutting down. You can return to it from the library.");
+    alert.informativeText=self.machine.windowsGuest?[NSString stringWithFormat:VIMLocalized(@"session.keep-it-running-or-shut-down-os", @"Keep it running in the background, or shut down %@. Save your work inside %@ before shutting down. You can return to it from the library."),VIMOperatingSystemName(self.machine.guest),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.keep-it-running-in-the-background-or-shut-down-macos", @"Keep it running in the background, or shut down macOS. Save your work inside this virtual machine before shutting down. You can return to it from the library.");
     [alert addButtonWithTitle:VIMLocalized(@"session.keep-running", @"Keep Running")];[alert addButtonWithTitle:VIMLocalized(@"menu.shut-down", @"Shut Down")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result){
         if(result==NSAlertFirstButtonReturn){[self captureLibraryThumbnailForced:YES];[self.window orderOut:nil];[self.displayView updateWindowVisibility];[self updateVMActivity];}
@@ -5775,7 +5755,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self captureLibraryThumbnailForced:YES];
     self.relaunchForGraphics=NO;
     self.forceResetRequested=NO;self.shutdownRequested=YES;self.shutdownButton.enabled=NO;[self.displayView releasePressedKeys];
-    self.guestStatus.stringValue=self.machine.windowsGuest?[NSString stringWithFormat:@"Asking %@ to shut down…",VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.asking-macos-to-shut-down", @"Asking macOS to shut down…");
+    self.guestStatus.stringValue=self.machine.windowsGuest?[NSString stringWithFormat:VIMLocalized(@"session.asking-os-to-shut-down", @"Asking %@ to shut down…"),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.asking-macos-to-shut-down", @"Asking macOS to shut down…");
     void (^request)(void)=^{
         if(self.machine.windowsGuest) {
             void (^sendACPI)(void)=^{
@@ -5809,7 +5789,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             // The agent can disappear before QMP reports guest shutdown. A
             // transport error is not proof that tools are missing, and a
             // modal alert here can outlive an otherwise successful shutdown.
-            self.guestStatus.stringValue=VIMLocalized(@"session.the-shutdown-request-couldn-t-be-confirmed-this-mac-may", @"The shutdown request couldn’t be confirmed. This Mac may already be shutting down. If it stays on, choose Shut Down inside the virtual Mac, or use Force Stop.");
+            self.guestStatus.stringValue=VIMLocalized(@"session.the-shutdown-request-couldn-t-be-confirmed-this-mac-may", @"The shutdown request couldn’t be confirmed. This Mac may already be shutting down. If it stays on, choose Shut Down inside the virtual machine, or use Force Stop.");
             self.guestStatus.toolTip=connectionError.localizedDescription;
             [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Shutdown connection: %@\n",connectionError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
             return;
@@ -5818,7 +5798,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(!self.task.running)return;
             // Do not send a second shutdown or an ACPI sleep request after an
             // ambiguous agent disconnect. The task's exit is the completion.
-            self.guestStatus.stringValue=error?VIMLocalized(@"session.shutdown-has-not-been-confirmed-wait-for-your-virtual-mac", @"Shutdown has not been confirmed. Wait for your virtual Mac to finish, or use Force Stop if it is unresponsive."):[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
+            self.guestStatus.stringValue=error?VIMLocalized(@"session.shutdown-has-not-been-confirmed-wait-for-your-virtual-mac", @"Shutdown has not been confirmed. Wait for your virtual machine to finish, or use Force Stop if it is unresponsive."):[NSString stringWithFormat:VIMLocalized(@"session.is-shutting-down", @"%@ is shutting down…"),VIMOperatingSystemName(self.machine.guest)];
         }];
     }];};
     if([self.lastRunState isEqual:@"paused"]||[self.lastRunState isEqual:@"suspended"]) {
@@ -5836,7 +5816,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         self.forceResetRequested=NO;self.relaunchForGraphics=NO;self.relaunchForGuestReboot=NO;self.shutdownRequested=YES;VIMForceTerminateTask(self.task);
     };
     if(VIMSkipsDevelopmentPowerConfirmation()){stop();return;}
-    NSAlert *alert=[NSAlert new];alert.messageText=self.machine.windowsGuest?@"Force stop this virtual machine?":VIMLocalized(@"session.force-stop-this-mac", @"Force stop this Mac?");
+    NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"session.force-stop-this-mac", @"Force stop this virtual machine?");
     VIMSetAppAlertIcon(alert);
     alert.informativeText=VIMLocalized(@"session.unsaved-work-will-be-lost-try-shut-down-first", @"Unsaved work will be lost. Try Shut Down first.");
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-stop-2", @"Force Stop")];
@@ -5953,7 +5933,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self dismissSetupNotice];
     void (^waitingCompletion)(NSError *)=self.pendingHostConnectionCompletion;
     self.pendingHostConnectionURL=nil;self.pendingHostConnectionCompletion=nil;
-    if(waitingCompletion)waitingCompletion(VIMSessionError(VIMLocalized(@"session.the-virtual-mac-stopped-before-the-connection-could-open-start", @"The virtual Mac stopped before the connection could open. Start it and try again.")));
+    if(waitingCompletion)waitingCompletion(VIMSessionError(VIMLocalized(@"session.the-virtual-mac-stopped-before-the-connection-could-open-start", @"The virtual machine stopped before the connection could open. Start it and try again.")));
     [self.controlRetryTimer invalidate];self.controlRetryTimer=nil;
     self.bootPolicyPending=NO;self.bootPolicyCheckedBoot=nil;self.mojaveAppPolicyBoot=nil;
     self.networkStarting=NO;[self.networkClient stop];self.networkClient=nil;self.guestIPAddresses=nil;

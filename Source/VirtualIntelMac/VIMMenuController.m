@@ -78,8 +78,8 @@
     [self buildGuestMenus:session];
     [self.fileMenu removeAllItems];
     if(!guest) {
-        [self add:@"New Virtual Machine…" action:@selector(newMac:) key:@"n" to:self.fileMenu target:NSApp.delegate];
-        [self add:@"Open Virtual Machine…" action:@selector(openExistingMac:) key:@"o" to:self.fileMenu target:self.library];
+        [self add:VIMLocalized(@"menu.new-virtual-intel-mac", @"New Virtual Machine…") action:@selector(newMac:) key:@"n" to:self.fileMenu target:NSApp.delegate];
+        [self add:VIMLocalized(@"menu.open-virtual-intel-mac", @"Open Virtual Machine…") action:@selector(openExistingMac:) key:@"o" to:self.fileMenu target:self.library];
         VIMMachine *selected=self.library.selectedMachine;
         if(selected&&self.activeWindow==self.library.view.window) {
             [self.fileMenu addItem:NSMenuItem.separatorItem];
@@ -179,7 +179,7 @@
         NSMenuItem *item=[self add:titles[i] action:NSSelectorFromString(selectors[i]) key:key to:actions target:session];
         if(i==1)item.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;
         item.image=VIMSystemSymbolImage(symbols[i],titles[i]);item.enabled=session!=nil;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
         if(@available(macOS 27.0,*))item.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
     }
@@ -187,14 +187,14 @@
         [actions addItem:NSMenuItem.separatorItem];
         NSMenuItem *apps=[self add:VIMLocalized(@"menu.download-apps", @"Download Apps…") action:@selector(downloadApps:) key:@"" to:actions target:session];
         apps.image=VIMAppsSymbolImage();apps.enabled=YES;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
         if(@available(macOS 27.0,*))apps.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
     } else if(session&&session.windowsGuest) {
         [actions addItem:NSMenuItem.separatorItem];
         NSMenuItem *tools=[self add:VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…") action:@selector(installGuestTools:) key:@"" to:actions target:session];
         tools.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];tools.enabled=YES;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
         if(@available(macOS 27.0,*))tools.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
     }
@@ -208,7 +208,7 @@
     [actions addItem:NSMenuItem.separatorItem];
     NSMenuItem *d3dmetal=[self add:VIMLocalized(@"menu.d3dmetal-setup", @"D3DMetal Setup…") action:@selector(showD3DMetalSetup:) key:@"" to:actions target:NSApp.delegate];
     d3dmetal.image=[NSImage imageWithSystemSymbolName:@"cube.transparent" accessibilityDescription:nil];d3dmetal.enabled=YES;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
     if(@available(macOS 27.0,*)){configure.preferredImageVisibility=NSMenuItemImageVisibilityVisible;snapshots.preferredImageVisibility=NSMenuItemImageVisibilityVisible;d3dmetal.preferredImageVisibility=NSMenuItemImageVisibilityVisible;}
 #endif
     for(NSString *name in @[@"Network",@"Sound Output",@"Microphone",@"CD/DVD",@"USB",@"Sharing",@"Keyboard"]) {

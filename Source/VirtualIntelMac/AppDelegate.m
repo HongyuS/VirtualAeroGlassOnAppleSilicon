@@ -171,7 +171,6 @@
     check.target = self; [appMenu insertItem:check atIndex:MIN(2, appMenu.numberOfItems)];
     NSMenu *help = [[NSMenu alloc] initWithTitle:VIMLocalized(@"app.help", @"Help")];
     [help addItemWithTitle:VIMLocalized(@"app.project-menu", @"Virtual Aero Glass Project") action:@selector(visitProject:) keyEquivalent:@""].target = self;
-    [help addItemWithTitle:VIMLocalized(@"app.get-help-from-community", @"Get Help from Community") action:@selector(reportIssue:) keyEquivalent:@""].target = self;
     [help addItemWithTitle:VIMLocalized(@"app.report-an-issue", @"Report an Issue…") action:@selector(reportIssue:) keyEquivalent:@""].target = self;
     NSMenuItem *helpItem = nil;
     for (NSMenuItem *item in NSApp.mainMenu.itemArray) if (item.submenu == NSApp.helpMenu) helpItem = item;
@@ -318,15 +317,15 @@
     if(self.quitConfirmationPending)return NSTerminateCancel;
     if(VIMNewMachineWindow.isCreating) {
         self.quitApproved=NO;
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.a-mac-is-being-created", @"A Mac is being created");
-        alert.informativeText=VIMLocalized(@"app.wait-for-the-new-disk-to-finish-being-created-before", @"Wait for the new disk to finish being created before quitting. Your existing Macs are unchanged.");
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.a-mac-is-being-created", @"A virtual machine is being created");
+        alert.informativeText=VIMLocalized(@"app.wait-for-the-new-disk-to-finish-being-created-before", @"Wait for the new disk to finish being created before quitting. Your existing virtual machines are unchanged.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];VIMPresentAlert(alert,nil,nil);return NSTerminateCancel;
     }
     BOOL skipPowerConfirmation=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMSkipPowerConfirmation"]||
         [NSProcessInfo.processInfo.arguments containsObject:@"--development-no-power-confirmation"];
     if(VIMSession.hasRunningMachines&&!self.quitApproved&&!skipPowerConfirmation) {
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.shut-down-your-macs-and-quit", @"Shut down your Macs and quit?");
-        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"app.running-save-your-work-in-each-virtual-mac-before-shutting", @"Running: %@\n\nSave your work in each virtual Mac before shutting down. Force Stop stops immediately without letting macOS finish."),[[VIMSession runningMachineNames] componentsJoinedByString:@", "]];
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.shut-down-your-macs-and-quit", @"Shut down your virtual machines and quit?");
+        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"app.running-save-your-work-in-each-virtual-mac-before-shutting", @"Running: %@\n\nSave your work in each virtual machine before shutting down. Force Stop stops immediately without letting the guest operating system finish."),[[VIMSession runningMachineNames] componentsJoinedByString:@", "]];
         [alert addButtonWithTitle:VIMLocalized(@"app.shut-down-and-quit", @"Shut Down and Quit")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"app.force-stop-and-quit", @"Force Stop and Quit")];
         self.quitConfirmationPending=YES;
         VIMPresentAlert(alert,nil,^(NSModalResponse response){
@@ -351,8 +350,8 @@
         if(!VIMSession.hasRunningMachines){[timer invalidate];weakSelf.quitTimer=nil;[NSApp terminate:nil];return;}
         if(deadline.timeIntervalSinceNow>0)return;
         [timer invalidate];weakSelf.quitTimer=nil;
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.your-virtual-mac-is-still-shutting-down", @"Your virtual Mac is still shutting down");
-        alert.informativeText=VIMLocalized(@"app.the-app-will-stay-open-so-you-can-check-the", @"The app will stay open so you can check the virtual Mac’s window. If guest tools are unavailable, choose Shut Down from its Apple menu. Use Force Stop only if it is unresponsive.");
+        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.your-virtual-mac-is-still-shutting-down", @"Your virtual machine is still shutting down");
+        alert.informativeText=VIMLocalized(@"app.the-app-will-stay-open-so-you-can-check-the", @"The app will stay open so you can check the virtual machine’s window. If guest tools are unavailable, choose Shut Down inside the virtual machine. Use Force Stop only if it is unresponsive.");
         [alert addButtonWithTitle:VIMLocalized(@"app.keep-app-open", @"Keep App Open")];VIMPresentAlert(alert,nil,nil);
     }];
     [NSRunLoop.mainRunLoop addTimer:self.quitTimer forMode:NSRunLoopCommonModes];
@@ -572,9 +571,8 @@
         NSString *verStr=curBuild.length?[NSString stringWithFormat:VIMLocalized(@"app.current-version-with-build", @"Current version: %@ (build %@)"),curVer.length?curVer:@"-",curBuild]:[NSString stringWithFormat:VIMLocalized(@"app.current-version", @"Current version: %@"),curVer.length?curVer:@"-"];
         NSTextField *versionLabel=[NSTextField wrappingLabelWithString:verStr];versionLabel.textColor=NSColor.secondaryLabelColor;
         NSButton *showLibrary=[NSButton buttonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") target:self action:@selector(revealLibrary:)];
-        NSTextField *explanation=[NSTextField wrappingLabelWithString:VIMLocalized(@"app.changing-libraries-does-not-move-existing-macs-setups-already-in", @"Changing libraries does not move existing Macs. Setups already in progress keep their original location.")];explanation.textColor=NSColor.secondaryLabelColor;
-        NSButton *downloads=[NSButton buttonWithTitle:VIMLocalized(@"app.show-downloads-in-finder", @"Show Downloads in Finder") target:self action:@selector(revealDownloads:)];
-        NSStackView *libraryActions=[NSStackView stackViewWithViews:@[showLibrary,downloads]];libraryActions.spacing=12;
+        NSTextField *explanation=[NSTextField wrappingLabelWithString:VIMLocalized(@"app.changing-libraries-does-not-move-existing-macs-setups-already-in", @"Changing libraries does not move existing virtual machines. Setups already in progress keep their original location.")];explanation.textColor=NSColor.secondaryLabelColor;
+        NSStackView *libraryActions=[NSStackView stackViewWithViews:@[showLibrary]];libraryActions.spacing=12;
         NSButton *check=[NSButton buttonWithTitle:VIMLocalized(@"app.check-now", @"Check Now") target:self action:@selector(checkForUpdates:)];
         self.updateResult=[NSTextField wrappingLabelWithString:[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@""];
         self.updateResult.textColor=NSColor.secondaryLabelColor;
@@ -595,16 +593,12 @@
         item.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:VIMLocalized(@"app.general", @"General")];
         [tabs addTabViewItem:item];
         NSViewController *advanced=[NSViewController new];advanced.view=[[VIMSettingsPage alloc] initWithFrame:NSMakeRect(0,0,640,330)];
-        NSButton *keep=[NSButton checkboxWithTitle:VIMLocalized(@"app.keep-downloaded-files-and-installers", @"Keep downloaded files and installers") target:self action:@selector(changeInstallerRetention:)];
-        keep.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMKeepInstallers"]?NSControlStateValueOn:NSControlStateValueOff;
         NSButton *hideMenuBar=[NSButton checkboxWithTitle:VIMLocalized(@"app.hide-menu-bar-in-full-screen", @"Hide macOS menu bar in Full Screen") target:self action:@selector(changeHideMenuBarInFullScreen:)];
         self.hideMenuBarInFullScreenCheckbox=hideMenuBar;
         hideMenuBar.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]?NSControlStateValueOn:NSControlStateValueOff;
         NSButton *dockClick=[NSButton checkboxWithTitle:VIMLocalized(@"app.dock-click-shows-library", @"Click the Dock icon to show Library") target:self action:@selector(changeDockClickShowsLibrary:)];
         dockClick.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMDockClickShowsLibrary"]?NSControlStateValueOn:NSControlStateValueOff;
-        NSButton *guestInstaller=[NSButton checkboxWithTitle:VIMLocalized(@"appdelegate.use-slower-guest-side-installation-for-troubleshooting", @"Use slower guest-side installation for troubleshooting") target:self action:@selector(changeGuestInstaller:)];
-        guestInstaller.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMUseGuestInstaller"]?NSControlStateValueOn:NSControlStateValueOff;
-        NSStackView *options=[NSStackView stackViewWithViews:@[keep,hideMenuBar,dockClick,guestInstaller]];options.orientation=NSUserInterfaceLayoutOrientationVertical;options.alignment=NSLayoutAttributeLeading;options.spacing=16;options.translatesAutoresizingMaskIntoConstraints=NO;[advanced.view addSubview:options];
+        NSStackView *options=[NSStackView stackViewWithViews:@[hideMenuBar,dockClick]];options.orientation=NSUserInterfaceLayoutOrientationVertical;options.alignment=NSLayoutAttributeLeading;options.spacing=16;options.translatesAutoresizingMaskIntoConstraints=NO;[advanced.view addSubview:options];
         [NSLayoutConstraint activateConstraints:@[[options.leadingAnchor constraintEqualToAnchor:advanced.view.leadingAnchor constant:32],[options.trailingAnchor constraintEqualToAnchor:advanced.view.trailingAnchor constant:-32],[options.topAnchor constraintEqualToAnchor:advanced.view.topAnchor constant:28],[options.bottomAnchor constraintEqualToAnchor:advanced.view.bottomAnchor constant:-24],[advanced.view.widthAnchor constraintEqualToConstant:640]]];
         NSTabViewItem *advancedItem=[NSTabViewItem tabViewItemWithViewController:advanced];advancedItem.label=VIMLocalized(@"app.advanced", @"Advanced");advancedItem.image=[NSImage imageWithSystemSymbolName:@"gearshape.2" accessibilityDescription:VIMLocalized(@"app.advanced", @"Advanced")];[tabs addTabViewItem:advancedItem];
         self.settingsWindow.contentViewController=tabs;
@@ -618,9 +612,6 @@
     self.hideMenuBarInFullScreenCheckbox.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]?NSControlStateValueOn:NSControlStateValueOff;
     [self.settingsWindow makeKeyAndOrderFront:nil];
 }
-- (void)changeInstallerRetention:(NSButton *)sender {
-    [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMKeepInstallers"];
-}
 - (void)changeHideMenuBarInFullScreen:(NSButton *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMHideMenuBarInFullScreen"];
     [VIMSession fullScreenMenuBarPreferenceChanged];
@@ -629,40 +620,39 @@
 - (void)changeDockClickShowsLibrary:(NSButton *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMDockClickShowsLibrary"];
 }
-- (void)changeGuestInstaller:(NSButton *)sender {
-    [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMUseGuestInstaller"];
-}
 - (void)exportDiagnostics:(id)sender {[VIMDiagnostics exportFromWindow:self.settingsWindow];}
 - (void)showAbout:(id)sender {
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];paragraph.alignment=NSTextAlignmentCenter;paragraph.paragraphSpacing=5;
-    NSArray *developers=@[@[@"Damon Lu",@"https://github.com/WhatDamon"],
+    NSArray *developers=@[@[@"AotianNeo",@"https://github.com/AotianNeo"],
+        @[@"Damon Lu",@"https://github.com/WhatDamon"],
         @[@"Ely Wright",@"https://github.com/KiwiOnGit"],
         @[@"Nihaal Sharma",@"https://github.com/neon443"],
         @[@"UrkiMimi",@"https://github.com/UrkiMimi"],
         @[@"Zach Bennoui",@"https://github.com/ZachB100"],
         @[@"いえなが",@"https://github.com/ienaga045"]];
-    NSString *developerLine=[NSString stringWithFormat:VIMLocalized(@"appdelegate.developers", @"Developers: %@, %@, %@, %@, %@, and %@"),
-        developers[0][0],developers[1][0],developers[2][0],developers[3][0],developers[4][0],developers[5][0]];
-    NSString *project=[developerLine stringByAppendingFormat:@"\n%@",VIMLocalized(@"app.project-on-github", @"Project on GitHub")];
-    NSMutableAttributedString *credits=[[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:VIMLocalized(@"appdelegate.gpu-acceleration-and-app-ui-by-nfzerox-hybrid-hypervisor", @"GPU Acceleration and App UI by nfzerox\nHybrid Hypervisor by Sam Henri Gold\n%@"),project]
+    NSString *contributorLine=[NSString stringWithFormat:VIMLocalized(@"appdelegate.contributors", @"Contributors: %@, %@, %@, %@, %@, %@, and %@"),
+        developers[0][0],developers[1][0],developers[2][0],developers[3][0],developers[4][0],developers[5][0],developers[6][0]];
+    NSString *projectLink=VIMLocalized(@"app.project-on-github", @"Project on GitHub");
+    NSString *creditText=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits", @"Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, and viogpu-wddm\n%@"),contributorLine,projectLink];
+    NSMutableAttributedString *credits=[[NSMutableAttributedString alloc] initWithString:creditText
         attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:paragraph,NSUnderlineStyleAttributeName:@0}];
-    [credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:@"https://github.com/nfzerox"] range:[credits.string rangeOfString:@"nfzerox"]];
-    [credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:@"https://github.com/samhenrigold"] range:[credits.string rangeOfString:@"Sam Henri Gold"]];
-    for(NSArray *developer in developers)[credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:developer[1]] range:[credits.string rangeOfString:developer[0]]];
-    [credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"] range:[credits.string rangeOfString:VIMLocalized(@"app.project-on-github", @"Project on GitHub")]];
+    NSArray *links=@[@[@"HongyuS",@"https://github.com/HongyuS"],
+        @[@"nfzerox",@"https://github.com/nfzerox"],
+        @[@"Sam Henri Gold",@"https://github.com/samhenrigold"],
+        @[@"DXMT",@"https://github.com/HongyuS/dxmt"],
+        @[@"virglrenderer",@"https://gitlab.freedesktop.org/virgl/virglrenderer"],
+        @[@"viogpu-wddm",@"https://github.com/virtio-win/kvm-guest-drivers-windows"],
+        @[projectLink,@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"]];
+    for(NSArray *entry in [links arrayByAddingObjectsFromArray:developers]) {
+        NSRange range=[credits.string rangeOfString:entry[0]];
+        if(range.location!=NSNotFound)[credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:entry[1]] range:range];
+    }
     [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionApplicationName:@"Virtual Aero Glass",NSAboutPanelOptionCredits:credits}];
 }
 - (void)updateResultChanged:(NSNotification *)notification {
     self.updateResult.stringValue=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@"";
 }
 - (void)revealLibrary:(id)sender {[NSWorkspace.sharedWorkspace openURL:VIMLibraryLocation.rootURL];}
-- (void)revealDownloads:(id)sender {
-    NSURL *URL=VIMLibraryLocation.downloadsURL;
-    if(![NSFileManager.defaultManager fileExistsAtPath:URL.path]) {
-        NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"app.no-downloads-yet", @"No downloads yet");alert.informativeText=VIMLocalized(@"app.downloads-will-appear-here-when-you-create-a-mac", @"Downloads will appear here when you create a Mac.");VIMPresentAlert(alert,self.settingsWindow,nil);return;
-    }
-    [NSWorkspace.sharedWorkspace openURL:URL];
-}
 - (void)toggleAutomaticUpdates:(NSMenuItem *)sender {
     BOOL enabled = ![NSUserDefaults.standardUserDefaults boolForKey:@"VIMAutomaticUpdateChecks"];
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"VIMAutomaticUpdateChecks"];

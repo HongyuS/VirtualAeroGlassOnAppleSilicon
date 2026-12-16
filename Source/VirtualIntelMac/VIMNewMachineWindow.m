@@ -410,8 +410,6 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property NSSecureTextField *guestPassword;
 @property NSTextField *visibleGuestPassword;
 @property NSButton *passwordVisibility;
-@property NSUUID *hostCheckRequest;
-@property NSString *hostApprovedGuest;
 - (void)focusConfigurationEditor;
 - (void)resetConfigurationUnlessResuming;
 - (void)continueToConfiguration:(id)sender;
@@ -497,7 +495,6 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     BOOL configureInstaller=NO;
     if(!controller.creating&&!controller.transfer&&!controller.assembly&&installer) {
         if(!controller.window.visible)[controller showChoices:nil];
-        controller.hostCheckRequest=nil;
         controller.installer=installer;controller.mediaLabel.stringValue=installer.path;
         NSUInteger index=[CreationGuests() indexOfObject:guest];
         if(index!=NSNotFound){[controller.system selectItemAtIndex:index];configureInstaller=YES;}
@@ -622,7 +619,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     }return self;
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
-    if(self.creating){[self presentCreationError:VIMLocalized(@"creation.your-virtual-mac-is-being-created-wait-for-this-step", @"Your virtual Mac is being created. Wait for this step to finish before closing the window.")];return NO;}
+    if(self.creating){[self presentCreationError:VIMLocalized(@"creation.your-virtual-mac-is-being-created-wait-for-this-step", @"Your virtual machine is being created. Wait for this step to finish before closing the window.")];return NO;}
     if(!self.showingProgress||!self.job)return YES;
     [self confirmCancellationClosing:YES];return NO;
 }
@@ -637,7 +634,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     NSString *logPath=failure.userInfo[@"PreparationLog"];
     self.pendingSetupLog=logPath.isAbsolutePath?[NSURL fileURLWithPath:logPath]:nil;
     self.pendingFailureTitle=VIMLocalized(@"creation.your-mac-couldn-t-be-set-up", @"Your Mac couldn’t be set up");
-    self.pendingFailure=failure.localizedDescription?:VIMLocalized(@"vimnewmachinewindow.could-not-prepare-this-virtual-mac-your-original-installer", @"Could not prepare this virtual Mac. Your original installer was kept.");
+    self.pendingFailure=failure.localizedDescription?:VIMLocalized(@"vimnewmachinewindow.could-not-prepare-this-virtual-mac-your-original-installer", @"Could not prepare this virtual machine. Your original installer was kept.");
     [self presentPendingFailure];
 }
 - (NSAlert *)creationAlertWithTitle:(NSString *)title detail:(NSString *)detail {
@@ -782,7 +779,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     self.automaticSharing.controlSize=NSControlSizeSmall;self.automaticRemoteLogin.controlSize=NSControlSizeSmall;
     self.automaticLogin=[NSSwitch new];self.automaticLogin.state=NSControlStateValueOn;
     self.automaticLogin.controlSize=NSControlSizeSmall;self.automaticLogin.accessibilityLabel=VIMLocalized(@"creation.automatic-login", @"Automatic Login");
-    self.automaticLogin.toolTip=VIMLocalized(@"creation.sign-in-to-this-virtual-mac-automatically-after-it-starts", @"Sign in to this virtual Mac automatically after it starts. Its password is stored by the guest’s standard automatic-login service.");
+    self.automaticLogin.toolTip=VIMLocalized(@"creation.sign-in-to-this-virtual-mac-automatically-after-it-starts", @"Sign in to this virtual machine automatically after it starts. Its password is stored by the guest’s standard automatic-login service.");
     NSView *headingSpacer=[NSView new];[headingSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSStackView *headingTitle=(NSStackView *)[self configurationLabel:VIMLocalized(@"creation.automatic-setup", @"Automatic Setup") symbol:@"wand.and.stars"];
     ((NSTextField *)headingTitle.arrangedSubviews.lastObject).font=[NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
@@ -901,8 +898,6 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 - (void)showChoices:(id)sender {
     if(self.transfer||self.assembly||self.creating)return;
     [self.otherSystemsPopover close];
-    self.hostCheckRequest=nil;
-    self.hostApprovedGuest=nil;
     self.archiveInstallerRecovery=NO;
     self.showingProgress=NO;
     [self sizeAssistantForConfiguration:NO];
@@ -1046,7 +1041,6 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 }
 - (void)selectSystem:(NSButton *)sender {
     [self.otherSystemsPopover close];
-    if(self.system.indexOfSelectedItem!=sender.tag)self.hostCheckRequest=nil;
     [self.system selectItemAtIndex:sender.tag];[self systemChanged:nil];
     NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
     if(!VIMIsWindowsGuest(guest))self.installer=nil;
@@ -1063,22 +1057,12 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 }
 - (void)checkSelectedGuestHost:(dispatch_block_t)proceed {
     NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
-    if(!VIMGuestRequiresPVGHostSupport(guest)||[self.hostApprovedGuest isEqual:guest]){
+    if(!VIMGuestRequiresPVGHostSupport(guest)){
         proceed();return;
     }
     NSString *notice=VIMHostUpdateNoticeForGuest(NSProcessInfo.processInfo.operatingSystemVersion,guest);
     if(notice){VIMPresentHostUpdateRequiredAlert(notice,self.window);return;}
-    if(self.hostCheckRequest)return;
-    NSUUID *request=NSUUID.UUID;self.hostCheckRequest=request;
-    VIMCheckRosettaForPVG(^(BOOL missing,NSError *failure){
-        if(![self.hostCheckRequest isEqual:request])return;
-        self.hostCheckRequest=nil;
-        if(!self.window.visible||![guest isEqual:CreationGuests()[self.system.indexOfSelectedItem]])return;
-        if(failure){VIMPresentError(failure,self.window);return;}
-        if(missing){VIMPresentRosettaRequiredAlert(self.window,YES);return;}
-        self.hostApprovedGuest=guest;
-        proceed();
-    });
+    proceed();
 }
 // VirtualBuddy virtualizes macOS 12 and later natively on Apple silicon, far
 // faster than an emulated Intel Mac. Intel hosts can't run it; show the page
@@ -1106,7 +1090,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     };
     // macOS guests contain their own Rosetta installation. Do not promise
     // compatibility with an unreleased host OS or future Apple silicon.
-    NSTextField *intro=Body([NSString stringWithFormat:VIMLocalized(@"vimnewmachinewindow.virtualbuddy-runs-the-apple-silicon-version-of-with-hardware", @"VirtualBuddy runs the Apple silicon version of %@ with hardware acceleration. Intel apps use Rosetta inside the virtual Mac, independently of this Mac’s Rosetta installation."),release]);
+    NSTextField *intro=Body([NSString stringWithFormat:VIMLocalized(@"vimnewmachinewindow.virtualbuddy-runs-the-apple-silicon-version-of-with-hardware", @"VirtualBuddy runs the Apple silicon version of %@ with hardware acceleration. Intel apps use Rosetta inside the virtual machine, independently of this Mac’s Rosetta installation."),release]);
     NSTextField *when=Body(VIMLocalized(@"vimnewmachinewindow.continue-with-virtual-intel-mac-for-intel-specific-apps", @"Continue with Virtual Aero Glass for Intel-only apps, OpenGL-based apps, plug-ins, or kernel extensions that can’t run using Rosetta."));
     NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageNamed:@"RecommendedVirtualBuddy"]?:NSApp.applicationIconImage];
     [icon.widthAnchor constraintEqualToConstant:44].active=YES;[icon.heightAnchor constraintEqualToConstant:44].active=YES;
@@ -1299,7 +1283,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
 - (void)setPhase:(NSString *)phase {
     if(self.job){self.job[@"Phase"]=phase;[self saveJob];}
     BOOL busy=[@[@"downloading",@"preparing",@"creating",@"stopping"] containsObject:phase];
-    if(busy&&!self.sleepActivity)self.sleepActivity=[VIMInstallationActivity beginWithReason:VIMLocalized(@"creation.preparing-a-virtual-mac-installer", @"Preparing a virtual Mac installer")];
+    if(busy&&!self.sleepActivity)self.sleepActivity=[VIMInstallationActivity beginWithReason:VIMLocalized(@"creation.preparing-a-virtual-mac-installer", @"Preparing a virtual machine installer")];
     else if(!busy)self.sleepActivity=nil;
     self.pauseResume.title=busy?VIMLocalized(@"installerwindow.pause", @"Pause"):([phase isEqual:@"failed"]?VIMLocalized(@"library.try-again", @"Try Again"):VIMLocalized(@"ui.resume", @"Resume"));
     self.pauseResume.enabled=![phase isEqual:@"creating"]&&![phase isEqual:@"stopping"];
@@ -1393,7 +1377,6 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         NSURL *library=[NSURL fileURLWithPath:job[@"Library"]];
         NSURL *work=[[VIMLibraryLocation machinesURLForLibrary:library]
             URLByAppendingPathComponent:[@".host-install-" stringByAppendingString:identifier.UUIDString] isDirectory:YES];
-        self.hostCheckRequest=nil;
         self.creating=YES;self.createButton.enabled=NO;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
             NSError *error=nil;
@@ -1413,25 +1396,6 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
 - (void)beginSetupCheckingHost {
     if(self.creating||self.transfer||self.assembly)return;
     if(self.downloadOnly){[self beginSetupAfterHostCheck];return;}
-    NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
-    BOOL selectedInstaller=self.installer||self.job[@"SourceInstaller"]||[self.job[@"UserSelectedInstaller"] boolValue];
-    // Modern guests already check Intel execution through their PVG helper.
-    // Selected media and resumed catalog jobs must not bypass period-tool
-    // prerequisites just because they no longer need a download.
-    BOOL installerOnly=!VIMGuestRequiresPVGHostSupport(guest)&&VIMHostInstallerRequiresRosetta(guest,selectedInstaller);
-    if(installerOnly&&HostInstallForSelection(guest,self.installer,self.job)) {
-        if(self.hostCheckRequest)return;
-        NSUUID *request=NSUUID.UUID;self.hostCheckRequest=request;
-        VIMCheckRosettaForHostInstaller(^(BOOL missing,NSError *failure){
-            if(![self.hostCheckRequest isEqual:request])return;
-            self.hostCheckRequest=nil;
-            if(!self.window.visible||![guest isEqual:CreationGuests()[self.system.indexOfSelectedItem]])return;
-            if(failure){VIMPresentError(failure,self.window);return;}
-            if(missing){VIMPresentHostInstallerRosettaAlert(self.window);return;}
-            [self beginSetupAfterHostCheck];
-        });
-        return;
-    }
     [self checkSelectedGuestHost:^{[self beginSetupAfterHostCheck];}];
 }
 - (void)beginSetupAfterHostCheck {
@@ -1445,7 +1409,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     // Commit the secure editor (and numeric fields) before saving the job.
     if(![self.window makeFirstResponder:nil])return;
     NSString *name=[self.nameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSString *recipient=name.length?name:VIMLocalized(@"creation.this-virtual-mac", @"this virtual Mac");
+    NSString *recipient=name.length?name:VIMLocalized(@"creation.this-virtual-mac", @"this virtual machine");
     NSInteger maxCores=self.cpuSlider.maxValue,maxMemory=self.memorySlider.maxValue;
     if(![self wholeNumber:self.cpuField minimum:1 maximum:maxCores]) {
         [self presentCreationTitle:VIMLocalized(@"creation.enter-a-valid-number-of-cores", @"Enter a valid number of cores") detail:[NSString stringWithFormat:VIMLocalized(@"creation.you-can-assign-between-1-and-ld-cores-to", @"You can assign between 1 and %ld cores to %@."),(long)maxCores,recipient]];return;
@@ -1457,7 +1421,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         [self presentCreationTitle:VIMLocalized(@"creation.enter-a-valid-storage-size", @"Enter a valid storage size") detail:[NSString stringWithFormat:VIMLocalized(@"creation.you-can-assign-between-40-and-2048-gb-of-storage", @"You can assign between 40 and 2048 GB of storage to %@."),recipient]];return;
     }
     if(!name.length) {
-        [self presentCreationTitle:VIMLocalized(@"creation.enter-a-name-for-your-mac", @"Enter a name for your Mac") detail:VIMLocalized(@"creation.give-this-virtual-mac-a-name-so-you-can-find", @"Give this virtual Mac a name so you can find it in your library.")];return;
+        [self presentCreationTitle:VIMLocalized(@"creation.enter-a-name-for-your-mac", @"Enter a name for your Mac") detail:VIMLocalized(@"creation.give-this-virtual-mac-a-name-so-you-can-find", @"Give this virtual machine a name so you can find it in your library.")];return;
     }
     self.nameField.stringValue=name;
     if((uint64_t)self.memoryField.integerValue*1024*1024*1024>=NSProcessInfo.processInfo.physicalMemory) {
@@ -1469,10 +1433,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if(automatic) {
         NSError *issue=nil;
         if(![VIMAutomaticSetup validateUsername:self.guestUsername.stringValue error:&issue]||![VIMAutomaticSetup validatePassword:password error:&issue]) {
-            [self presentCreationTitle:VIMLocalized(@"creation.check-your-virtual-mac-s-account", @"Check your virtual Mac’s account") detail:issue.localizedDescription];return;
+            [self presentCreationTitle:VIMLocalized(@"creation.check-your-virtual-mac-s-account", @"Check your virtual machine’s account") detail:issue.localizedDescription];return;
         }
         if(!password.length) {
-            NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"creation.enter-a-password-for-your-virtual-mac", @"Enter a password for your virtual Mac");
+            NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"creation.enter-a-password-for-your-virtual-mac", @"Enter a password for your virtual machine");
             alert.informativeText=VIMLocalized(@"creation.automatic-setup-needs-a-password-to-create-your-account-to", @"Automatic Setup needs a password to create your account. To set up the account yourself, turn off Automatic Setup in \"Advanced...\".");
             VIMSetInstallerAlertIcon(alert,guest);[alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
             VIMPresentAlert(alert,self.window,^(NSModalResponse result){
@@ -1686,12 +1650,12 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     NSString *instructions=
         [@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.job[@"Guest"]]?VIMLocalized(@"creation.when-the-installer-opens-follow-the-onscreen-instructions-and-install", @"When the installer opens, follow the onscreen instructions and install on Macintosh HD."):
         [NSString stringWithFormat:VIMLocalized(@"creation.when-utilities-appears-choose-reinstall-and-install-on-macintosh-hd", @"When %@ Utilities appears, choose Reinstall %@ and install on Macintosh HD."),os,os];
-    NSString *hostPreparation=existing?VIMLocalized(@"vimnewmachinewindow.we-ll-use-your-installer-to-prepare-the-virtual", @"We’ll use your installer to prepare the virtual disk. Your virtual Mac will start when it’s ready."):
-        [NSString stringWithFormat:VIMLocalized(@"vimnewmachinewindow.we-ll-download-from-and-prepare-your-virtual-disk", @"We’ll download %@ from %@ and prepare your virtual disk. Your virtual Mac will start when it’s ready."),system,
+    NSString *hostPreparation=existing?VIMLocalized(@"vimnewmachinewindow.we-ll-use-your-installer-to-prepare-the-virtual", @"We’ll use your installer to prepare the virtual disk. Your virtual machine will start when it’s ready."):
+        [NSString stringWithFormat:VIMLocalized(@"vimnewmachinewindow.we-ll-download-from-and-prepare-your-virtual-disk", @"We’ll download %@ from %@ and prepare your virtual disk. Your virtual machine will start when it’s ready."),system,
         [@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.job[@"Guest"]]?VIMLocalized(@"creation.the-internet-archive", @"the Internet Archive"):@"Apple"];
     NSString *introCopy=VIMCreationProgressIntroduction(self.downloadOnly,hostInstall,
         [self.job[@"AutomaticSetup"][@"Enabled"] boolValue],preparation,hostPreparation,instructions,
-        VIMLocalized(@"creation.your-virtual-mac-will-install-and-set-itself-up-automatically", @"Your virtual Mac will install and set itself up automatically."));
+        VIMLocalized(@"creation.your-virtual-mac-will-install-and-set-itself-up-automatically", @"Your virtual machine will install and set itself up automatically."));
     NSTextField *intro=AssistantText(introCopy,13,NSFontWeightRegular);
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];paragraph.lineSpacing=4;paragraph.lineBreakMode=NSLineBreakByWordWrapping;
     intro.attributedStringValue=[[NSAttributedString alloc] initWithString:intro.stringValue attributes:@{NSFontAttributeName:intro.font,NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:paragraph}];
@@ -1952,7 +1916,7 @@ static void VIMRemoveAbandonedPreparation(NSURL *root,NSURL *library,NSString *j
             close(preparationLock);
             if([self finishCancellation]||[self completeTermination])return;
             if(!media){[self setPhase:worker.cancelled?@"paused":@"failed"];if(!worker.cancelled)[self presentCreationTitle:VIMLocalized(@"creation.the-installer-couldn-t-be-prepared", @"The installer couldn’t be prepared") detail:[NSString stringWithFormat:@"%@\n\n%@",error.localizedDescription?:VIMLocalized(@"creation.preparation-could-not-finish", @"Preparation could not finish."),error.localizedRecoverySuggestion?:VIMLocalized(@"creation.your-downloads-are-saved-try-again-to-resume-setup", @"Your downloads are saved. Try again to resume setup.")]];else self.status.stringValue=VIMLocalized(@"creation.preparation-paused", @"Preparation paused");return;}
-            [self updateOverallProgress:1];self.progressDetail.stringValue=VIMLocalized(@"creation.installer-ready-creating-your-virtual-mac", @"Installer ready. Creating your virtual Mac.");[self create:nil];
+            [self updateOverallProgress:1];self.progressDetail.stringValue=VIMLocalized(@"creation.installer-ready-creating-your-virtual-mac", @"Installer ready. Creating your virtual machine.");[self create:nil];
         });
     });
 }
@@ -1966,7 +1930,7 @@ static void VIMRemoveAbandonedPreparation(NSURL *root,NSURL *library,NSString *j
         [self finishJob];[self close];
         if(notice) {
             NSAlert *alert=[NSAlert new];alert.messageText=VIMLocalized(@"vimnewmachinewindow.your-mac-is-ready-without-the-optional-updates", @"Your Mac is ready without the optional updates");
-            alert.informativeText=VIMLocalized(@"vimnewmachinewindow.the-original-system-was-installed-successfully-but-additional-system", @"The original system was installed successfully, but additional system updates could not be applied. You can check Software Update inside your virtual Mac later.");
+            alert.informativeText=VIMLocalized(@"vimnewmachinewindow.the-original-system-was-installed-successfully-but-additional-system", @"The original system was installed successfully, but additional system updates could not be applied. You can check Software Update inside your virtual machine later.");
             VIMSetInstallerAlertIcon(alert,machine.guest);[alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
             VIMPresentAlert(alert,NSApp.keyWindow,nil);
         }

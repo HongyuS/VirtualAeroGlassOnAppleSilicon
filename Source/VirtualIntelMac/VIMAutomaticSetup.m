@@ -93,7 +93,7 @@ static BOOL PrivateCredential(struct stat *st) {return S_ISREG(st->st_mode)&&st-
     NSMutableDictionary *query=[identity mutableCopy];query[(__bridge id)kSecReturnData]=@YES;query[(__bridge id)kSecMatchLimit]=(__bridge id)kSecMatchLimitOne;
     query[(__bridge id)kSecUseAuthenticationUI]=(__bridge id)kSecUseAuthenticationUIFail;
     CFTypeRef result=NULL;OSStatus status=SecItemCopyMatching((__bridge CFDictionaryRef)query,&result);
-    if(status!=errSecSuccess){SetupFailure(error,VIMLocalized(@"automaticsetup.enter-the-virtual-mac-s-setup-password-again-its-saved", @"Enter the virtual Mac’s setup password again. Its saved credential is not available on this Mac."));return nil;}
+    if(status!=errSecSuccess){SetupFailure(error,VIMLocalized(@"automaticsetup.enter-the-virtual-mac-s-setup-password-again-its-saved", @"Enter the virtual machine’s setup password again. Its saved credential is not available on this Mac."));return nil;}
     NSData *data=CFBridgingRelease(result);NSString *password=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if(!password||![self savePassword:password identifier:identifier error:error])return nil;
     NSMutableDictionary *cleanup=[identity mutableCopy];cleanup[(__bridge id)kSecUseAuthenticationUI]=(__bridge id)kSecUseAuthenticationUIFail;

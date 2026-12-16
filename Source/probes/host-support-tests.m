@@ -35,20 +35,14 @@ int main(void) {
             NSCAssert(VIMHostUpdateNoticeForGuest((NSOperatingSystemVersion){29,0,0},guest),@"future gate");
         }
         NSCAssert([VIMHostUpdateNoticeForGuest((NSOperatingSystemVersion){28,0,0},@"mojave") isEqual:
-            @"Virtual Intel Mac requires an update for macOS 28."],@"28 gate");
+            @"Virtual Aero Glass requires an update for macOS 28."],@"28 gate");
         NSCAssert([VIMHostUpdateNoticeForGuest((NSOperatingSystemVersion){28,1,2},@"bigsur") isEqual:
-            @"Virtual Intel Mac requires an update for macOS 28.1.2."],@"full version");
-        puts("PASS: host compatibility is scoped to PVG-backed guests");
-        for(NSString *guest in @[@"mavericks",@"yosemite",@"highsierra",@"mojave",@"catalina"])
-            for(NSNumber *selected in @[@NO,@YES])
-                NSCAssert(VIMHostInstallerRequiresRosetta(guest,selected.boolValue),@"Period startup/APFS tools are required for either media source");
-        for(NSString *guest in @[@"elcapitan",@"sierra"]) {
-            NSCAssert(VIMHostInstallerRequiresRosetta(guest,NO),@"Catalog updates rebuild the startup cache");
-            NSCAssert(!VIMHostInstallerRequiresRosetta(guest,YES),@"Original selected media can use its supplied startup cache");
+            @"Virtual Aero Glass requires an update for macOS 28.1.2."],@"full version");
+        for(NSString *guest in @[@"win7",@"win7-x86",@"vista"]) {
+            NSCAssert(!VIMGuestRequiresPVGHostSupport(guest),@"Windows guests do not require macOS PVG support");
+            NSCAssert(!VIMHostUpdateNoticeForGuest((NSOperatingSystemVersion){26,0,0},guest),@"Windows guests run on macOS 26 Tahoe");
+            NSCAssert(!VIMHostUpdateNoticeForGuest((NSOperatingSystemVersion){28,0,0},guest),@"Windows guests have no PVG OS gate");
         }
-        for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"bigsur",@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"])
-            for(NSNumber *selected in @[@NO,@YES])
-                NSCAssert(!VIMHostInstallerRequiresRosetta(guest,selected.boolValue),@"Native install tools do not require translation on this route");
-        puts("PASS: native-install translation prerequisites cover selected media and catalog/resumed routes");
+        puts("PASS: host compatibility is scoped to PVG-backed guests");
     }
 }
