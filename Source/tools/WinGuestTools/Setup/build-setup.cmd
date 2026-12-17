@@ -46,7 +46,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0600 ^
   "%SETUP_DIR%\setup.cpp" "%RES_FILE%" /Fo"%OBJ_FILE%" /Fe:"%OUT_EXE%" ^
   /link /SUBSYSTEM:WINDOWS,6.00 /OSVERSION:6.00 /MANIFEST:NO /OPT:REF /OPT:ICF ^
-  user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ole32.lib oleaut32.lib taskschd.lib uuid.lib crypt32.lib version.lib shlwapi.lib
+  user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ole32.lib oleaut32.lib taskschd.lib uuid.lib crypt32.lib version.lib shlwapi.lib setupapi.lib cfgmgr32.lib
 if errorlevel 1 exit /b 1
 
 echo --- Imports check ---
@@ -57,3 +57,4 @@ if not errorlevel 1 (
   exit /b 1
 )
 echo SETUP_BUILD_OK
+exit /b 0

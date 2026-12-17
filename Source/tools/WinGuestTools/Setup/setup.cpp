@@ -8,16 +8,34 @@
 #define NOMINMAX
 
 #include <windows.h>
+#include <cfgmgr32.h>
 #include <commctrl.h>
 #include <objbase.h>
 #include <oleauto.h>
 #include <sddl.h>
+#include <setupapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <taskschd.h>
 #include <tlhelp32.h>
 #include <wincrypt.h>
+
+#ifndef DN_NEED_RESTART
+#define DN_NEED_RESTART 0x00000400
+#endif
+#ifndef CM_PROB_NEED_RESTART
+#define CM_PROB_NEED_RESTART 0x0000000E
+#endif
+#ifndef CM_PROB_FAILED_INSTALL
+#define CM_PROB_FAILED_INSTALL 0x0000001C
+#endif
+#ifndef CM_PROB_DRIVER_BLOCKED
+#define CM_PROB_DRIVER_BLOCKED 0x00000030
+#endif
+#ifndef CM_PROB_UNSIGNED_DRIVER
+#define CM_PROB_UNSIGNED_DRIVER 0x00000034
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +51,8 @@
 #include <thread>
 #include <vector>
 
+#include "driver_verify_logic.h"
+
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -44,6 +64,8 @@
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "cfgmgr32.lib")
 
 namespace {
 
@@ -129,6 +151,13 @@ bool ContainsInsensitive(const std::wstring& hay, const wchar_t* needle) {
     std::wstring n(needle);
     for (auto& ch : n) ch = (wchar_t)towlower(ch);
     return low.find(n) != std::wstring::npos;
+}
+
+bool StartsWithInsensitive(const std::wstring& s, const wchar_t* prefix) {
+    if (!prefix || !*prefix) return true;
+    size_t len = wcslen(prefix);
+    if (s.size() < len) return false;
+    return _wcsnicmp(s.c_str(), prefix, len) == 0;
 }
 
 // ---------------- Bilingual Localization (EN & zh-Hans) ----------------
@@ -228,23 +257,46 @@ REGSAM Native64RegFlag() {
     return Is64BitOS() ? KEY_WOW64_64KEY : 0;
 }
 
-std::wstring NativeSystemExe(const wchar_t* exeName) {
+std::wstring NativeSystemDir() {
 #if !defined(_WIN64)
     if (Is64BitOS()) {
         wchar_t winDir[MAX_PATH] = {};
         if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
-            std::wstring candidate = std::wstring(winDir) + L"\\Sysnative\\" + exeName;
-            if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                return candidate;
+            std::wstring sysnative = std::wstring(winDir) + L"\\Sysnative";
+            // Sysnative is a WOW64 virtual alias: probe a known file inside it rather than the alias itself.
+            std::wstring probe = sysnative + L"\\cmd.exe";
+            DWORD attr = GetFileAttributesW(probe.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                return sysnative;
             }
         }
     }
 #endif
     wchar_t sysDir[MAX_PATH] = {};
     if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+        return std::wstring(sysDir);
+    }
+    return L"C:\\Windows\\System32";
+}
+
+std::wstring NativeSystemExe(const wchar_t* exeName) {
+    std::wstring candidate = NativeSystemDir() + L"\\" + exeName;
+    if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return candidate;
+    }
+    wchar_t sysDir[MAX_PATH] = {};
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
         return std::wstring(sysDir) + L"\\" + exeName;
     }
     return std::wstring(L"C:\\Windows\\System32\\") + exeName;
+}
+
+std::wstring GetSetupApiDevLogPath() {
+    wchar_t winDir[MAX_PATH] = {};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+        return std::wstring(winDir) + L"\\inf\\setupapi.dev.log";
+    }
+    return L"C:\\Windows\\inf\\setupapi.dev.log";
 }
 
 std::wstring NativeSystem32DisplayPath(const wchar_t* exeName) {
@@ -539,50 +591,168 @@ bool IsKB4019276Present() {
     return HasCbsPackageContainingAny(kNeedles, 1) || (GetWinHttpFileVersionRevision() >= 24088);
 }
 
-std::wstring ReadInstalledDisplayDriverVersion() {
-    static const wchar_t* kDisplayClass =
-        L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    HKEY rootKey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kDisplayClass, 0, KEY_READ | Native64RegFlag(), &rootKey) != ERROR_SUCCESS) {
+using vag_driver_verify::BindingVerdict;
+using vag_driver_verify::CompareQuadVersion;
+using vag_driver_verify::DecodeInfBytesToWide;
+using vag_driver_verify::DeviceEvalResult;
+using vag_driver_verify::EvaluateVirtioGpuDevice;
+using vag_driver_verify::IsVioGpu3dBoundDevice;
+using vag_driver_verify::ParseDriverVersionFromInfText;
+using vag_driver_verify::ParseQuadVersion;
+using vag_driver_verify::QuadVersion;
+using vag_driver_verify::VirtioGpuDeviceInfo;
+
+std::wstring ParseDriverVersionFromInf(const std::wstring& infPath) {
+    std::vector<uint8_t> raw;
+    if (!ReadBinaryFile(infPath, raw, 2 * 1024 * 1024) || raw.empty()) return L"";
+    return ParseDriverVersionFromInfText(DecodeInfBytesToWide(raw));
+}
+
+std::wstring ReadRegStringValue(HKEY k, const wchar_t* name) {
+    DWORD type = 0, bytes = 0;
+    if (RegQueryValueExW(k, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t) || bytes > 8192) {
         return L"";
     }
-    auto readStr = [](HKEY k, const wchar_t* name) -> std::wstring {
-        DWORD type = 0, bytes = 0;
-        if (RegQueryValueExW(k, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
-            (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t) || bytes > 4096) {
-            return L"";
-        }
-        std::wstring buf(bytes / sizeof(wchar_t), L'\0');
-        if (RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<LPBYTE>(&buf[0]), &bytes) != ERROR_SUCCESS) {
-            return L"";
-        }
-        size_t nul = buf.find(L'\0');
-        if (nul != std::wstring::npos) buf.resize(nul);
-        return buf;
-    };
+    std::wstring buf(bytes / sizeof(wchar_t), L'\0');
+    if (RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<LPBYTE>(&buf[0]), &bytes) != ERROR_SUCCESS) {
+        return L"";
+    }
+    size_t nul = buf.find(L'\0');
+    if (nul != std::wstring::npos) buf.resize(nul);
+    return buf;
+}
 
-    std::wstring found;
-    for (int i = 0; i < 32; ++i) {
-        wchar_t sub[16] = {};
-        swprintf(sub, 16, L"%04d", i);
-        HKEY subKey = nullptr;
-        if (RegOpenKeyExW(rootKey, sub, 0, KEY_READ | Native64RegFlag(), &subKey) != ERROR_SUCCESS) continue;
-        std::wstring matchId = readStr(subKey, L"MatchingDeviceId");
-        std::wstring infPath = readStr(subKey, L"InfPath");
-        std::wstring desc = readStr(subKey, L"DriverDesc");
-        std::wstring ver = readStr(subKey, L"DriverVersion");
-        RegCloseKey(subKey);
-        if (!ver.empty() &&
-            (ContainsInsensitive(matchId, L"ven_1af4&dev_1050") ||
-             ContainsInsensitive(infPath, L"viogpu3d") ||
-             ContainsInsensitive(desc, L"virtio") ||
-             ContainsInsensitive(desc, L"virtual aero glass"))) {
-            found = ver;
-            break;
+std::wstring GetDevRegistryStringProperty(HDEVINFO hDevInfo, SP_DEVINFO_DATA* devData, DWORD prop) {
+    DWORD regType = 0, needed = 0;
+    SetupDiGetDeviceRegistryPropertyW(hDevInfo, devData, prop, &regType, nullptr, 0, &needed);
+    if (needed < sizeof(wchar_t) || needed > 16384) return L"";
+    std::vector<BYTE> buf(needed + sizeof(wchar_t), 0);
+    if (!SetupDiGetDeviceRegistryPropertyW(hDevInfo, devData, prop, &regType, buf.data(), needed, &needed)) {
+        return L"";
+    }
+    return std::wstring(reinterpret_cast<const wchar_t*>(buf.data()));
+}
+
+std::vector<std::wstring> GetDevRegistryMultiSzProperty(HDEVINFO hDevInfo, SP_DEVINFO_DATA* devData, DWORD prop) {
+    std::vector<std::wstring> out;
+    DWORD regType = 0, needed = 0;
+    SetupDiGetDeviceRegistryPropertyW(hDevInfo, devData, prop, &regType, nullptr, 0, &needed);
+    if (needed < sizeof(wchar_t) || needed > 65536) return out;
+    std::vector<BYTE> buf(needed + 2 * sizeof(wchar_t), 0);
+    if (!SetupDiGetDeviceRegistryPropertyW(hDevInfo, devData, prop, &regType, buf.data(), needed, &needed)) {
+        return out;
+    }
+    const wchar_t* p = reinterpret_cast<const wchar_t*>(buf.data());
+    while (*p) {
+        out.emplace_back(p);
+        p += wcslen(p) + 1;
+    }
+    return out;
+}
+
+std::vector<VirtioGpuDeviceInfo> InspectVirtioGpuDevices() {
+    std::vector<VirtioGpuDeviceInfo> result;
+    HDEVINFO hDevInfo = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (hDevInfo == INVALID_HANDLE_VALUE) {
+        return result;
+    }
+    SP_DEVINFO_DATA devData = {};
+    devData.cbSize = sizeof(devData);
+    for (DWORD idx = 0; SetupDiEnumDeviceInfo(hDevInfo, idx, &devData); ++idx) {
+        wchar_t instBuf[512] = {};
+        std::wstring instId;
+        if (SetupDiGetDeviceInstanceIdW(hDevInfo, &devData, instBuf, 512, nullptr)) {
+            instId = instBuf;
+        }
+        bool matched = ContainsInsensitive(instId, L"ven_1af4&dev_1050");
+        if (!matched) {
+            auto hwIds = GetDevRegistryMultiSzProperty(hDevInfo, &devData, SPDRP_HARDWAREID);
+            for (const auto& id : hwIds) {
+                if (ContainsInsensitive(id, L"ven_1af4&dev_1050")) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) continue;
+
+        VirtioGpuDeviceInfo info;
+        info.instanceId = instId;
+        info.service = GetDevRegistryStringProperty(hDevInfo, &devData, SPDRP_SERVICE);
+        info.driverKey = GetDevRegistryStringProperty(hDevInfo, &devData, SPDRP_DRIVER);
+
+        if ((info.service.empty() || info.driverKey.empty()) && !info.instanceId.empty()) {
+            HKEY hEnum = nullptr;
+            std::wstring enumPath = L"SYSTEM\\CurrentControlSet\\Enum\\" + info.instanceId;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enumPath.c_str(), 0, KEY_READ | Native64RegFlag(), &hEnum) == ERROR_SUCCESS) {
+                if (info.service.empty()) info.service = ReadRegStringValue(hEnum, L"Service");
+                if (info.driverKey.empty()) info.driverKey = ReadRegStringValue(hEnum, L"Driver");
+                RegCloseKey(hEnum);
+            }
+        }
+
+        if (!info.driverKey.empty()) {
+            HKEY hClass = nullptr;
+            std::wstring classPath = L"SYSTEM\\CurrentControlSet\\Control\\Class\\" + info.driverKey;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, classPath.c_str(), 0, KEY_READ | Native64RegFlag(), &hClass) == ERROR_SUCCESS) {
+                info.infPath = ReadRegStringValue(hClass, L"InfPath");
+                info.infSection = ReadRegStringValue(hClass, L"InfSection");
+                info.driverVersion = ReadRegStringValue(hClass, L"DriverVersion");
+                info.matchingDeviceId = ReadRegStringValue(hClass, L"MatchingDeviceId");
+                RegCloseKey(hClass);
+            }
+        }
+
+        ULONG status = 0, problem = 0;
+        CONFIGRET cr = CM_Get_DevNode_Status(&status, &problem, devData.DevInst, 0);
+        info.devNodeStatus = static_cast<uint32_t>(status);
+        info.problemNumber = static_cast<uint32_t>(problem);
+        info.hasStatus = (cr == CR_SUCCESS);
+        result.push_back(std::move(info));
+    }
+    SetupDiDestroyDeviceInfoList(hDevInfo);
+    return result;
+}
+
+std::wstring FindStagedVioGpu3dVersion(bool is64, const QuadVersion& minVer) {
+    std::wstring repoDir = NativeSystemDir() + L"\\DriverStore\\FileRepository";
+    std::wstring pattern = repoDir + (is64 ? L"\\viogpu3d.inf_amd64_*" : L"\\viogpu3d.inf_x86_*");
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return L"";
+
+    QuadVersion bestQuad;
+    std::wstring bestStr;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        std::wstring pkgDir = repoDir + L"\\" + fd.cFileName;
+        std::wstring infFile = pkgDir + L"\\viogpu3d.inf";
+        std::wstring catFile = pkgDir + L"\\viogpu3d.cat";
+        if (!FileExists(infFile) || !FileExists(catFile)) continue;
+        std::wstring verStr = ParseDriverVersionFromInf(infFile);
+        QuadVersion q = ParseQuadVersion(verStr);
+        if (!q.valid) continue;
+        if (!bestQuad.valid || CompareQuadVersion(q, bestQuad) > 0) {
+            bestQuad = q;
+            bestStr = verStr;
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+
+    if (!bestQuad.valid) return L"";
+    if (minVer.valid && CompareQuadVersion(bestQuad, minVer) < 0) return L"";
+    return bestStr;
+}
+
+std::wstring ReadInstalledDisplayDriverVersion() {
+    auto devices = InspectVirtioGpuDevices();
+    for (const auto& d : devices) {
+        if (IsVioGpu3dBoundDevice(d)) {
+            return d.driverVersion;
         }
     }
-    RegCloseKey(rootKey);
-    return found;
+    return L"";
 }
 
 bool HasExistingWinSatFormalAssessment() {
@@ -617,26 +787,56 @@ bool IsTestSigningActiveThisBoot() {
 // ---------------- CryptoAPI Certificate Helpers ----------------
 
 bool AddDerOrPemCertToStore(HCERTSTORE hStore, const std::vector<uint8_t>& raw) {
-    if (raw.empty()) return false;
+    if (raw.empty()) {
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
     if (CertAddEncodedCertificateToStore(hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
                                          raw.data(), (DWORD)raw.size(),
                                          CERT_STORE_ADD_REPLACE_EXISTING, nullptr)) {
         return true;
     }
+    DWORD derErr = GetLastError();
+    size_t offset = 0;
+    if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        offset = 3;
+    }
+    const char* pemPtr = reinterpret_cast<const char*>(raw.data() + offset);
+    DWORD pemLen = (DWORD)(raw.size() - offset);
     DWORD derSize = 0;
-    if (!CryptStringToBinaryA(reinterpret_cast<const char*>(raw.data()), (DWORD)raw.size(),
-                              CRYPT_STRING_BASE64HEADER, nullptr, &derSize, nullptr, nullptr) ||
+    if (pemLen == 0 ||
+        !CryptStringToBinaryA(pemPtr, pemLen, CRYPT_STRING_BASE64HEADER, nullptr, &derSize, nullptr, nullptr) ||
         derSize == 0) {
+        SetLastError(derErr);
         return false;
     }
     std::vector<uint8_t> der(derSize);
-    if (!CryptStringToBinaryA(reinterpret_cast<const char*>(raw.data()), (DWORD)raw.size(),
-                              CRYPT_STRING_BASE64HEADER, der.data(), &derSize, nullptr, nullptr)) {
+    if (!CryptStringToBinaryA(pemPtr, pemLen, CRYPT_STRING_BASE64HEADER, der.data(), &derSize, nullptr, nullptr)) {
         return false;
     }
     return CertAddEncodedCertificateToStore(hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
                                             der.data(), derSize,
                                             CERT_STORE_ADD_REPLACE_EXISTING, nullptr) != FALSE;
+}
+
+std::vector<std::wstring> CollectCerFilesInDir(const std::wstring& dir) {
+    std::vector<std::wstring> files;
+    if (!DirExists(dir)) return files;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW((dir + L"\\*.cer").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return files;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        files.push_back(dir + L"\\" + fd.cFileName);
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+std::wstring PathFileNameOnly(const std::wstring& path) {
+    size_t sl = path.find_last_of(L"\\/");
+    return (sl == std::wstring::npos) ? path : path.substr(sl + 1);
 }
 
 bool ImportSingleCertToLocalMachineStore(const std::wstring& certPath, const wchar_t* storeName, DWORD& outErr) {
@@ -872,8 +1072,10 @@ struct InstallOutcome {
     bool kb3140245Present = false;
     bool kb4019276Present = false;
     bool winSatScheduled = false;
+    bool driverStagedOnly = false;
     int certsImported = 0;
     int certsFailed = 0;
+    std::wstring verifiedDriverVersion;
     std::wstring errorMessage;
     std::wstring logFilePath;
 };
@@ -998,6 +1200,83 @@ void ReportProgress(int pct, const std::wstring& stepText) {
     }
 }
 
+void LogSetupApiDevLogTail() {
+    std::wstring logPath = GetSetupApiDevLogPath();
+    HANDLE hf = CreateFileW(logPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        LogLine(L"  [setupapi.dev.log] Unable to open " + logPath);
+        return;
+    }
+    LARGE_INTEGER sz = {};
+    if (!GetFileSizeEx(hf, &sz) || sz.QuadPart <= 0) {
+        CloseHandle(hf);
+        return;
+    }
+    const LONGLONG kMaxTail = 65536;
+    if (sz.QuadPart > kMaxTail) {
+        LARGE_INTEGER seekPos = {};
+        seekPos.QuadPart = sz.QuadPart - kMaxTail;
+        SetFilePointerEx(hf, seekPos, nullptr, FILE_BEGIN);
+    }
+    DWORD toRead = (DWORD)((sz.QuadPart > kMaxTail) ? kMaxTail : sz.QuadPart);
+    std::string raw(toRead, '\0');
+    DWORD got = 0;
+    BOOL ok = ReadFile(hf, &raw[0], toRead, &got, nullptr);
+    CloseHandle(hf);
+    if (!ok || got == 0) return;
+    raw.resize(got);
+
+    int wlen = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wlen <= 0) return;
+    std::wstring wide((size_t)wlen, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), &wide[0], wlen);
+
+    std::vector<std::wstring> lines;
+    size_t pos = 0;
+    while (pos < wide.size()) {
+        size_t nl = wide.find(L'\n', pos);
+        std::wstring line = TrimWide(nl == std::wstring::npos ? wide.substr(pos) : wide.substr(pos, nl - pos));
+        if (!line.empty()) lines.push_back(std::move(line));
+        if (nl == std::wstring::npos) break;
+        pos = nl + 1;
+    }
+    if (lines.empty()) return;
+
+    // Focus on the last 3 SetupAPI sections (pnputil -i -a writes SetupImportDriverPackage + Device Install)
+    // within the last ~200 lines to avoid stale historical errors.
+    size_t minIdx = (lines.size() > 200) ? (lines.size() - 200) : 0;
+    size_t startIdx = minIdx;
+    int sectionsFound = 0;
+    for (size_t i = lines.size(); i > minIdx; --i) {
+        if (StartsWithInsensitive(lines[i - 1], L">>>  [")) {
+            startIdx = i - 1;
+            if (++sectionsFound >= 3) break;
+        }
+    }
+
+    LogLine(L"  --- Recent setupapi.dev.log diagnostics (" + logPath + L") ---");
+    int emitted = 0;
+    for (size_t i = startIdx; i < lines.size() && emitted < 45; ++i) {
+        const std::wstring& ln = lines[i];
+        bool interesting =
+            StartsWithInsensitive(ln, L">>>") ||
+            StartsWithInsensitive(ln, L"<<<") ||
+            ContainsInsensitive(ln, L"!!!") ||
+            ContainsInsensitive(ln, L"0x800") ||
+            ContainsInsensitive(ln, L"0xe00") ||
+            ContainsInsensitive(ln, L"signer score") ||
+            ContainsInsensitive(ln, L"failure(") ||
+            ContainsInsensitive(ln, L"verifying") ||
+            ContainsInsensitive(ln, L"catalog") ||
+            ContainsInsensitive(ln, L"viogpu3d");
+        if (interesting) {
+            LogLine(L"  [setupapi.dev.log] " + ln);
+            ++emitted;
+        }
+    }
+}
+
 void LoadIsoMetadata() {
     wchar_t exePath[MAX_PATH] = {};
     if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
@@ -1008,6 +1287,8 @@ void LoadIsoMetadata() {
         g_isoRoot = L".";
     }
 
+    std::wstring drvVerX64;
+    std::wstring drvVerX86;
     std::string raw = ReadSmallUtf8File(g_isoRoot + L"\\VERSION.txt", 16384);
     size_t pos = 0;
     while (pos < raw.size()) {
@@ -1021,7 +1302,11 @@ void LoadIsoMetadata() {
             else if (k == "DriverVer") {
                 size_t comma = v.find(',');
                 std::string dotted = (comma != std::string::npos) ? TrimAscii(v.substr(comma + 1)) : v;
-                g_isoMeta.driverVersion = Utf8ToWide(dotted);
+                drvVerX64 = Utf8ToWide(dotted);
+            } else if (k == "DriverVerX86") {
+                size_t comma = v.find(',');
+                std::string dotted = (comma != std::string::npos) ? TrimAscii(v.substr(comma + 1)) : v;
+                drvVerX86 = Utf8ToWide(dotted);
             } else if (k == "AgentVersion") {
                 g_isoMeta.agentVersion = Utf8ToWide(v);
             } else if (k == "RootCertBundleVersion") {
@@ -1032,6 +1317,18 @@ void LoadIsoMetadata() {
         }
         if (nl == std::string::npos) break;
         pos = nl + 1;
+    }
+
+    std::wstring selectedInf = Is64BitOS()
+        ? (g_isoRoot + L"\\drivers\\viogpu3d\\viogpu3d.inf")
+        : (g_isoRoot + L"\\drivers\\viogpu3d-x86\\viogpu3d.inf");
+    std::wstring infVer = ParseDriverVersionFromInf(selectedInf);
+    if (!infVer.empty()) {
+        g_isoMeta.driverVersion = infVer;
+    } else if (!Is64BitOS() && !drvVerX86.empty()) {
+        g_isoMeta.driverVersion = drvVerX86;
+    } else {
+        g_isoMeta.driverVersion = drvVerX64;
     }
     if (g_isoMeta.agentVersion.empty()) g_isoMeta.agentVersion = L"1.4";
 
@@ -1261,6 +1558,38 @@ bool RegisterPreLogonDpiService(const std::wstring& agentExePath) {
     return ok;
 }
 
+void StopServiceIfRunning(const wchar_t* serviceName) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, serviceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (svc) {
+        SERVICE_STATUS ss = {};
+        if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED) {
+            ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+            for (int i = 0; i < 20; ++i) {
+                Sleep(150);
+                if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_STOPPED) break;
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
+bool CopyFileOverwriteWritable(const std::wstring& src, const std::wstring& dst) {
+    DWORD attr = GetFileAttributesW(dst.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES &&
+        (attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
+        SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
+    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+        return false;
+    }
+    // ISO-9660 source files carry FILE_ATTRIBUTE_READONLY; clear it on the installed copy so future upgrades can overwrite.
+    SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return true;
+}
+
 bool CopyDirectoryFiles(const std::wstring& srcDir, const std::wstring& dstDir) {
     if (!DirExists(srcDir)) return true;
     SHCreateDirectoryExW(nullptr, dstDir.c_str(), nullptr);
@@ -1272,7 +1601,7 @@ bool CopyDirectoryFiles(const std::wstring& srcDir, const std::wstring& dstDir) 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         std::wstring src = srcDir + L"\\" + fd.cFileName;
         std::wstring dst = dstDir + L"\\" + fd.cFileName;
-        if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+        if (!CopyFileOverwriteWritable(src, dst)) {
             allOk = false;
         }
     } while (FindNextFileW(hFind, &fd));
@@ -1333,25 +1662,64 @@ void RunInstallationWorker() {
         return;
     }
 
-    // Step 1: Import WDKTestCert.cer into LocalMachine ROOT & TrustedPublisher
+    // Step 1: Import driver test certificate(s) per ISO cert\ contract:
+    //   Mode 2 (cert\root\ or cert\publisher\ exists):
+    //     cert\root\*.cer      -> LocalMachine\ROOT ONLY (required >= 1)
+    //     cert\ca\*.cer        -> LocalMachine\CA ONLY (optional)
+    //     cert\publisher\*.cer -> LocalMachine\TrustedPublisher ONLY (required >= 1)
+    //   Mode 1 (otherwise, top-level cert\*.cer):
+    //     cert\*.cer           -> LocalMachine\ROOT AND LocalMachine\TrustedPublisher
     ReportProgress(10, L(L"Step 1/9: Installing driver test certificate...",
                          L"步骤 1/9：正在安装驱动测试证书..."));
-    std::wstring testCert = g_isoRoot + L"\\cert\\WDKTestCert.cer";
-    if (FileExists(testCert)) {
-        DWORD err = 0;
-        if (!ImportSingleCertToLocalMachineStore(testCert, L"ROOT", err)) {
-            failWith(L"Failed to import driver certificate into Trusted Root store (error " + std::to_wstring(err) + L").",
-                     L"无法将驱动证书导入受信任的根证书存储 (错误 " + std::to_wstring(err) + L")。");
-            return;
+    {
+        std::wstring certDir = g_isoRoot + L"\\cert";
+        std::wstring certRootDir = certDir + L"\\root";
+        std::wstring certCaDir = certDir + L"\\ca";
+        std::wstring certPubDir = certDir + L"\\publisher";
+
+        auto importCertList = [&](const std::vector<std::wstring>& files, const wchar_t* storeName,
+                                  const wchar_t* labelEn, const wchar_t* labelZh) -> bool {
+            for (const auto& path : files) {
+                DWORD err = 0;
+                if (!ImportSingleCertToLocalMachineStore(path, storeName, err)) {
+                    std::wstring fname = PathFileNameOnly(path);
+                    failWith(L"Failed to import driver certificate " + fname + L" into " + labelEn +
+                                 L" store (error " + std::to_wstring(err) + L").",
+                             L"无法将驱动证书 " + fname + L" 导入" + labelZh +
+                                 L"存储 (错误 " + std::to_wstring(err) + L")。");
+                    return false;
+                }
+                LogLine(L"  Imported " + PathFileNameOnly(path) + L" into LocalMachine\\" + storeName + L".");
+            }
+            return true;
+        };
+
+        if (DirExists(certRootDir) || DirExists(certPubDir) || DirExists(certCaDir)) {
+            auto rootCers = CollectCerFilesInDir(certRootDir);
+            auto caCers = CollectCerFilesInDir(certCaDir);
+            auto pubCers = CollectCerFilesInDir(certPubDir);
+            if (rootCers.empty()) {
+                failWith(L"Driver certificate chain directory cert\\root contains no .cer files.",
+                         L"驱动证书链目录 cert\\root 中未找到 .cer 证书文件。");
+                return;
+            }
+            if (pubCers.empty()) {
+                failWith(L"Driver certificate chain directory cert\\publisher contains no .cer files.",
+                         L"驱动证书链目录 cert\\publisher 中未找到 .cer 证书文件。");
+                return;
+            }
+            if (!importCertList(rootCers, L"ROOT", L"Trusted Root", L"受信任的根证书")) return;
+            if (!importCertList(caCers, L"CA", L"Intermediate CA", L"中级证书颁发机构")) return;
+            if (!importCertList(pubCers, L"TrustedPublisher", L"Trusted Publishers", L"受信任的发布者")) return;
+        } else {
+            auto topCers = CollectCerFilesInDir(certDir);
+            if (!topCers.empty()) {
+                if (!importCertList(topCers, L"ROOT", L"Trusted Root", L"受信任的根证书")) return;
+                if (!importCertList(topCers, L"TrustedPublisher", L"Trusted Publishers", L"受信任的发布者")) return;
+            } else {
+                LogLine(L"  [WARN] No driver certificate files found under cert\\; proceeding without test certificate import.");
+            }
         }
-        if (!ImportSingleCertToLocalMachineStore(testCert, L"TrustedPublisher", err)) {
-            failWith(L"Failed to import driver certificate into Trusted Publishers store (error " + std::to_wstring(err) + L").",
-                     L"无法将驱动证书导入受信任的发布者存储 (错误 " + std::to_wstring(err) + L")。");
-            return;
-        }
-        LogLine(L"  Imported WDKTestCert.cer into LocalMachine\\ROOT and LocalMachine\\TrustedPublisher.");
-    } else {
-        LogLine(L"  Skipped: cert\\WDKTestCert.cer not found.");
     }
 
     // Step 2: Enable testsigning in BCD
@@ -1377,25 +1745,141 @@ void RunInstallationWorker() {
         }
     }
 
-    // Step 3: Install WDDM 1.1 driver via pnputil
+    // Step 3: Install WDDM 1.1 driver via pnputil and verify actual device binding
     ReportProgress(35, L(L"Step 3/9: Installing WDDM 1.1 Aero Glass display driver...",
                          L"步骤 3/9：正在安装 WDDM 1.1 Aero Glass 显卡驱动..."));
     {
+        std::wstring targetVerStr = ParseDriverVersionFromInf(drvInf);
+        if (targetVerStr.empty()) targetVerStr = g_isoMeta.driverVersion;
+        QuadVersion targetQuad = ParseQuadVersion(targetVerStr);
+        LogLine(L"  Target driver INF: " + drvInf +
+                (targetVerStr.empty() ? L"" : (L" (DriverVer " + targetVerStr + L")")));
+
         DWORD rc = 1;
         std::wstring out;
         std::wstring cmd = L"\"" + NativeSystemExe(L"pnputil.exe") + L"\" -i -a \"" + drvInf + L"\"";
         bool ran = RunHiddenCaptureOutput(cmd, 180000, rc, out);
         LogMultilineOutput(L"  [pnputil] ", out);
-        if (!ran || (rc != 0 && rc != 259 && rc != 3010)) {
-            failWith(L"pnputil failed while installing display driver (exit code " + std::to_wstring(rc) + L").",
-                     L"显卡驱动安装失败 (pnputil 退出码 " + std::to_wstring(rc) + L")。");
+        LogLine(L"  pnputil exit code: " + std::to_wstring(rc));
+
+        std::wstring setupApiLog = GetSetupApiDevLogPath();
+        if (!ran || (rc != 0 && rc != 3010 && rc != 259)) {
+            LogSetupApiDevLogTail();
+            failWith(L"pnputil failed while installing display driver (exit code " + std::to_wstring(rc) +
+                         L"). See " + setupApiLog + L" for SetupAPI details.",
+                     L"显卡驱动安装失败 (pnputil 退出码 " + std::to_wstring(rc) +
+                         L")。请查看 " + setupApiLog + L" 获取 SetupAPI 详细日志。");
             return;
         }
         if (rc == 3010) {
             g_outcome.needsReboot = true;
             LogLine(L"  pnputil requested a reboot (exit code 3010).");
+        }
+
+        // Locale-independent verification: never blindly accept exit code 259 (or 0).
+        auto devices = InspectVirtioGpuDevices();
+        if (!devices.empty()) {
+            std::wstring boundSummaryVer;
+            for (const auto& d : devices) {
+                std::wstring svcDisp = d.service.empty() ? L"<none>" : d.service;
+                std::wstring infDisp = d.infPath.empty() ? L"<none>" : d.infPath;
+                std::wstring secDisp = d.infSection.empty() ? L"<none>" : d.infSection;
+                std::wstring verDisp = d.driverVersion.empty() ? L"<none>" : d.driverVersion;
+                LogLine(L"  Present VirtIO GPU: " + d.instanceId +
+                        L" | Service=" + svcDisp +
+                        L" | InfPath=" + infDisp +
+                        L" | InfSection=" + secDisp +
+                        L" | DriverVersion=" + verDisp +
+                        (d.hasStatus
+                             ? (L" | Status=0x" + [&]() {
+                                    wchar_t hb[16];
+                                    swprintf(hb, 16, L"%lx", (unsigned long)d.devNodeStatus);
+                                    return std::wstring(hb);
+                                }() + L" Problem=" + std::to_wstring(d.problemNumber))
+                             : L" | Status=<unavailable>"));
+
+                DeviceEvalResult eval = EvaluateVirtioGpuDevice(d, targetQuad, testSigningActive);
+                if (eval.verdict == BindingVerdict::NotBound) {
+                    LogSetupApiDevLogTail();
+                    failWith(L"Display driver viogpu3d did not bind to " + d.instanceId +
+                                 L" (currently Service=" + svcDisp + L", InfPath=" + infDisp +
+                                 L"; pnputil exit code " + std::to_wstring(rc) +
+                                 L"). This usually indicates a catalog/certificate signature failure. See " +
+                                 setupApiLog + L" for details.",
+                             L"显卡驱动 viogpu3d 未绑定到设备 " + d.instanceId +
+                                 L"（当前 Service=" + svcDisp + L", InfPath=" + infDisp +
+                                 L"，pnputil 退出码 " + std::to_wstring(rc) +
+                                 L"）。这通常表示驱动目录或证书签名校验失败，请查看 " +
+                                 setupApiLog + L" 获取详情。");
+                    return;
+                }
+                if (eval.verdict == BindingVerdict::VersionTooOld) {
+                    LogSetupApiDevLogTail();
+                    failWith(L"Display driver update did not apply to " + d.instanceId +
+                                 L": bound VioGpu3D version " + d.driverVersion +
+                                 L" is older than package version " + targetVerStr +
+                                 L" (pnputil exit code " + std::to_wstring(rc) +
+                                 L"). See " + setupApiLog + L" for details.",
+                             L"显卡驱动未能更新到设备 " + d.instanceId +
+                                 L"：当前绑定的 VioGpu3D 版本 " + d.driverVersion +
+                                 L" 低于安装包版本 " + targetVerStr +
+                                 L"（pnputil 退出码 " + std::to_wstring(rc) +
+                                 L"）。请查看 " + setupApiLog + L" 获取详情。");
+                    return;
+                }
+                if (eval.verdict == BindingVerdict::UnsignedDriverInTestMode) {
+                    LogSetupApiDevLogTail();
+                    failWith(L"VioGpu3D bound to " + d.instanceId +
+                                 L" but Windows rejected its signature (Code 52) even though Test Mode is active. See " +
+                                 setupApiLog + L" for details.",
+                             L"VioGpu3D 已绑定到 " + d.instanceId +
+                                 L"，但即使测试模式已启用，Windows 仍拒绝加载其签名（错误代码 52）。请查看 " +
+                                 setupApiLog + L" 获取详情。");
+                    return;
+                }
+                if (eval.verdict == BindingVerdict::FatalProblemCode) {
+                    LogSetupApiDevLogTail();
+                    failWith(L"VioGpu3D device " + d.instanceId +
+                                 L" reported fatal configuration error (Code " +
+                                 std::to_wstring(eval.problemNumber) + L"). See " + setupApiLog + L" for details.",
+                             L"VioGpu3D 设备 " + d.instanceId +
+                                 L" 报告严重设备错误（错误代码 " +
+                                 std::to_wstring(eval.problemNumber) + L"）。请查看 " + setupApiLog + L" 获取详情。");
+                    return;
+                }
+                if (eval.verdict == BindingVerdict::NeedsReboot) {
+                    g_outcome.needsReboot = true;
+                    if (eval.problemNumber == CM_PROB_UNSIGNED_DRIVER) {
+                        LogLine(L"  Device reported Code 52 before reboot (expected until Test Mode activates after restart).");
+                    } else {
+                        LogLine(L"  Device requires a reboot to activate VioGpu3D.");
+                    }
+                }
+
+                if (boundSummaryVer.empty()) boundSummaryVer = d.driverVersion;
+            }
+            g_outcome.verifiedDriverVersion = boundSummaryVer;
+            g_outcome.driverStagedOnly = false;
+            LogLine(L"  Verified VioGpu3D v" + boundSummaryVer + L" bound to " +
+                    std::to_wstring(devices.size()) + L" present PCI\\VEN_1AF4&DEV_1050 device(s).");
         } else {
-            LogLine(L"  Display driver package installed (exit code " + std::to_wstring(rc) + L").");
+            std::wstring stagedVer = FindStagedVioGpu3dVersion(is64, targetQuad);
+            if (stagedVer.empty()) {
+                LogSetupApiDevLogTail();
+                failWith(L"No PCI\\VEN_1AF4&DEV_1050 device is present and viogpu3d" +
+                             (targetVerStr.empty() ? L"" : (L" v" + targetVerStr)) +
+                             L" was not staged in the Windows Driver Store (pnputil exit code " +
+                             std::to_wstring(rc) + L"). See " + setupApiLog + L" for details.",
+                         L"未检测到 PCI\\VEN_1AF4&DEV_1050 显卡设备，且驱动包 viogpu3d" +
+                             (targetVerStr.empty() ? L"" : (L" v" + targetVerStr)) +
+                             L" 未成功导入 Windows 驱动存储（pnputil 退出码 " +
+                             std::to_wstring(rc) + L"）。请查看 " + setupApiLog + L" 获取详情。");
+                return;
+            }
+            g_outcome.verifiedDriverVersion = stagedVer;
+            g_outcome.driverStagedOnly = true;
+            LogLine(L"  [WARN] No PCI\\VEN_1AF4&DEV_1050 device is currently attached; verified viogpu3d v" +
+                    stagedVer + L" is staged in the Windows Driver Store.");
         }
     }
 
@@ -1412,10 +1896,11 @@ void RunInstallationWorker() {
     ReportProgress(55, L(L"Step 5/9: Installing Virtual Aero Glass Guest Agent...",
                          L"步骤 5/9：正在安装 Virtual Aero Glass 客户机代理..."));
     SHCreateDirectoryExW(nullptr, agentDir.c_str(), nullptr);
+    StopServiceIfRunning(L"VAGPreLogonDPI");
     TerminateRunningProcessesByName(L"vag-agent.exe");
     bool copiedAgent = false;
     for (int attempt = 0; attempt < 6; ++attempt) {
-        if (CopyFileW(agentSrc.c_str(), agentDst.c_str(), FALSE)) {
+        if (CopyFileOverwriteWritable(agentSrc, agentDst)) {
             copiedAgent = true;
             break;
         }
@@ -1440,7 +1925,7 @@ void RunInstallationWorker() {
     std::wstring tlsBatSrc = g_isoRoot + L"\\tools\\InstallTLSFix.bat";
     if (!FileExists(tlsBatSrc)) tlsBatSrc = g_isoRoot + L"\\InstallTLSFix.bat";
     if (FileExists(tlsBatSrc)) {
-        CopyFileW(tlsBatSrc.c_str(), (agentDir + L"\\InstallTLSFix.bat").c_str(), FALSE);
+        CopyFileOverwriteWritable(tlsBatSrc, agentDir + L"\\InstallTLSFix.bat");
     }
 
     // Ensure %ProgramData%\VirtualAeroGlass exists with Users Modify ACL
@@ -1666,9 +2151,17 @@ std::wstring BuildCompletionSummary() {
         return s;
     }
 
-    std::wstring drvVer = !g_isoMeta.driverVersion.empty() ? g_isoMeta.driverVersion : ReadInstalledDisplayDriverVersion();
-    s += std::wstring(L(L"Display Driver (WDDM 1.1): ", L"显卡驱动 (WDDM 1.1)：")) +
-         (drvVer.empty() ? L(L"Installed", L"已安装") : drvVer) + L"\r\n";
+    std::wstring drvVer = !g_outcome.verifiedDriverVersion.empty()
+        ? g_outcome.verifiedDriverVersion
+        : ReadInstalledDisplayDriverVersion();
+    s += std::wstring(L(L"Display Driver (WDDM 1.1): ", L"显卡驱动 (WDDM 1.1)："));
+    if (g_outcome.driverStagedOnly) {
+        s += std::wstring(L(L"Staged in Driver Store (", L"已暂存至驱动存储（")) +
+             (drvVer.empty() ? L(L"ready", L"就绪") : drvVer) +
+             L(L")", L"）") + L"\r\n";
+    } else {
+        s += (drvVer.empty() ? L(L"Installed", L"已安装") : drvVer) + L"\r\n";
+    }
     s += std::wstring(L(L"Guest Agent: v", L"客户机代理：v")) + g_isoMeta.agentVersion + L"\r\n";
 
     if (g_outcome.tlsSkippedOs) {

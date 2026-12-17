@@ -2,6 +2,9 @@
 setlocal EnableExtensions
 
 set "SELF=%~f0"
+set "SYSNATIVE=%SystemRoot%\System32"
+if defined PROCESSOR_ARCHITEW6432 if exist "%SystemRoot%\Sysnative\cmd.exe" set "SYSNATIVE=%SystemRoot%\Sysnative"
+
 set "QUIET=0"
 set "NORESTART=0"
 set "NOWINSAT=0"
@@ -20,12 +23,18 @@ for %%A in (%*) do (
     if /I "%%~A"=="-notlsfix" set "NOTLSFIX=1"
 )
 
-net session >nul 2>&1
+"%SYSNATIVE%\net.exe" session >nul 2>&1
 if not errorlevel 1 goto :elevated
+"%SYSNATIVE%\fltmc.exe" >nul 2>&1
+if not errorlevel 1 goto :elevated
+
+if "%QUIET%"=="1" (
+    echo ERROR: Administrator privileges are required to run InstallTools.bat in /quiet mode.
+    exit /b 1
+)
 
 echo Requesting Administrator privileges...
 set "ARGS="
-if "%QUIET%"=="1" set "ARGS=/quiet"
 if "%NORESTART%"=="1" (
     if defined ARGS (set "ARGS=%ARGS% /norestart") else (set "ARGS=/norestart")
 )
@@ -45,16 +54,16 @@ set "ELEV_VBS=%TEMP%\vag_elevate_%RANDOM%_%RANDOM%.vbs"
 >> "%ELEV_VBS%" echo If WScript.Arguments.Count = 2 Then args = WScript.Arguments(1)
 >> "%ELEV_VBS%" echo sh.ShellExecute WScript.Arguments(0), args, "", "runas", 1
 if defined ARGS (
-    cscript //nologo "%ELEV_VBS%" "%SELF%" "%ARGS%"
+    "%SYSNATIVE%\cscript.exe" //nologo "%ELEV_VBS%" "%SELF%" "%ARGS%"
 ) else (
-    cscript //nologo "%ELEV_VBS%" "%SELF%"
+    "%SYSNATIVE%\cscript.exe" //nologo "%ELEV_VBS%" "%SELF%"
 )
 set "ELEV_RC=%errorlevel%"
 del /f /q "%ELEV_VBS%" >nul 2>&1
 if not "%ELEV_RC%"=="0" (
     echo ERROR: Automatic elevation failed ^(exit code %ELEV_RC%^).
     echo Please right-click InstallTools.bat and select "Run as administrator".
-    if "%QUIET%"=="0" pause
+    pause
 )
 exit /b %ELEV_RC%
 
@@ -72,6 +81,7 @@ set "AGENT_DIR=%NATIVE_PF%\Virtual Aero Glass"
 set "VAG_DATA_DIR=%ProgramData%\VirtualAeroGlass"
 if not exist "%VAG_DATA_DIR%" mkdir "%VAG_DATA_DIR%" >nul 2>&1
 set "INSTALL_LOG=%VAG_DATA_DIR%\install.log"
+set "SETUPAPI_LOG=%SystemRoot%\inf\setupapi.dev.log"
 set "NEEDS_REBOOT=0"
 
 > "%INSTALL_LOG%" echo === Virtual Aero Glass Guest Tools (InstallTools.bat) ===
@@ -107,46 +117,93 @@ if not exist "%AGENT_SRC%" (
 set "WIN_VER=unknown"
 set "WIN_MAJOR="
 set "WIN_MAJOR_DEC="
-for /f "tokens=3" %%M in ('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentMajorVersionNumber 2^>nul ^| findstr /I "CurrentMajorVersionNumber"') do set "WIN_MAJOR=%%M"
+set "REG_OUT=%TEMP%\vag_winver_%RANDOM%_%RANDOM%.log"
+"%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentMajorVersionNumber > "%REG_OUT%" 2>nul
+if not errorlevel 1 (
+    for /f "usebackq tokens=1,2,3" %%A in ("%REG_OUT%") do (
+        if /I "%%A"=="CurrentMajorVersionNumber" set "WIN_MAJOR=%%C"
+    )
+)
 if defined WIN_MAJOR set /a WIN_MAJOR_DEC=%WIN_MAJOR% 2>nul
 if defined WIN_MAJOR_DEC set "WIN_VER=%WIN_MAJOR_DEC%.0"
 if "%WIN_VER%"=="unknown" (
-    for /f "tokens=3" %%V in ('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentVersion 2^>nul ^| findstr /I "CurrentVersion"') do set "WIN_VER=%%V"
+    "%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentVersion > "%REG_OUT%" 2>nul
+    if not errorlevel 1 (
+        for /f "usebackq tokens=1,2,3" %%A in ("%REG_OUT%") do (
+            if /I "%%A"=="CurrentVersion" set "WIN_VER=%%C"
+        )
+    )
 )
+del /f /q "%REG_OUT%" >nul 2>&1
 >> "%INSTALL_LOG%" echo Detected Windows NT version: %WIN_VER%
 
-if not exist "%ROOT%cert\WDKTestCert.cer" goto :skip_cert
-echo [1/5] Installing driver test certificate...
-certutil -addstore -f Root "%ROOT%cert\WDKTestCert.cer" >nul
-if errorlevel 1 (
-    echo ERROR: Failed to add certificate to Trusted Root store.
-    >> "%INSTALL_LOG%" echo ERROR: Failed to add certificate to Trusted Root store.
-    goto :fail
-)
-certutil -addstore -f TrustedPublisher "%ROOT%cert\WDKTestCert.cer" >nul
-if errorlevel 1 (
-    echo ERROR: Failed to add certificate to Trusted Publishers store.
-    >> "%INSTALL_LOG%" echo ERROR: Failed to add certificate to Trusted Publishers store.
-    goto :fail
-)
->> "%INSTALL_LOG%" echo [OK] Installed WDKTestCert.cer
+rem --- Step 1: Driver test certificate(s) per ISO cert\ contract ---
+rem   Mode 2 (cert\root\, cert\publisher\, or cert\ca\ present):
+rem     cert\root\*.cer      -> LocalMachine\Root ONLY (required >= 1)
+rem     cert\ca\*.cer        -> LocalMachine\CA ONLY (optional)
+rem     cert\publisher\*.cer -> LocalMachine\TrustedPublisher ONLY (required >= 1)
+rem   Mode 1 (otherwise, top-level cert\*.cer):
+rem     cert\*.cer           -> LocalMachine\Root AND LocalMachine\TrustedPublisher
+set "CERT_CHAIN_MODE=0"
+if exist "%ROOT%cert\root\" set "CERT_CHAIN_MODE=1"
+if exist "%ROOT%cert\publisher\" set "CERT_CHAIN_MODE=1"
+if exist "%ROOT%cert\ca\" set "CERT_CHAIN_MODE=1"
+
+if "%CERT_CHAIN_MODE%"=="1" goto :install_cert_chain
+if exist "%ROOT%cert\*.cer" goto :install_cert_single
+echo [1/5] [WARN] No driver certificate files found under cert\; proceeding without test certificate import.
+>> "%INSTALL_LOG%" echo [WARN] No driver certificate files found under cert\; proceeding without test certificate import.
 goto :after_cert
 
-:skip_cert
-echo [1/5] Skipping certificate step: cert\WDKTestCert.cer not found.
+:install_cert_chain
+echo [1/5] Installing driver certificate chain...
+call :import_cert_dir "%ROOT%cert\root" "Root" ROOT_CERT_COUNT
+if errorlevel 1 goto :fail
+if "%ROOT_CERT_COUNT%"=="0" (
+    echo ERROR: Driver certificate chain directory cert\root contains no .cer files.
+    >> "%INSTALL_LOG%" echo ERROR: Driver certificate chain directory cert\root contains no .cer files.
+    goto :fail
+)
+call :import_cert_dir "%ROOT%cert\ca" "CA" CA_CERT_COUNT
+if errorlevel 1 goto :fail
+call :import_cert_dir "%ROOT%cert\publisher" "TrustedPublisher" PUB_CERT_COUNT
+if errorlevel 1 goto :fail
+if "%PUB_CERT_COUNT%"=="0" (
+    echo ERROR: Driver certificate chain directory cert\publisher contains no .cer files.
+    >> "%INSTALL_LOG%" echo ERROR: Driver certificate chain directory cert\publisher contains no .cer files.
+    goto :fail
+)
+>> "%INSTALL_LOG%" echo [OK] Installed certificate chain ^(Root=%ROOT_CERT_COUNT%, CA=%CA_CERT_COUNT%, TrustedPublisher=%PUB_CERT_COUNT%^)
+goto :after_cert
+
+:install_cert_single
+echo [1/5] Installing driver test certificate...
+call :import_cert_dir "%ROOT%cert" "Root" TOP_ROOT_CERTS
+if errorlevel 1 goto :fail
+call :import_cert_dir "%ROOT%cert" "TrustedPublisher" TOP_PUB_CERTS
+if errorlevel 1 goto :fail
+>> "%INSTALL_LOG%" echo [OK] Installed %TOP_ROOT_CERTS% driver test certificate^(s^) into Root and TrustedPublisher
+goto :after_cert
 
 :after_cert
 
 echo [2/5] Enabling Windows test-signing mode...
 set "TESTSIGNING_ACTIVE=0"
-reg query "HKLM\SYSTEM\CurrentControlSet\Control" /v SystemStartOptions 2>nul | findstr /I "TESTSIGNING" >nul
+"%SYSNATIVE%\reg.exe" query "HKLM\SYSTEM\CurrentControlSet\Control" /v SystemStartOptions 2>nul | "%SYSNATIVE%\findstr.exe" /I "TESTSIGNING" >nul
 if not errorlevel 1 set "TESTSIGNING_ACTIVE=1"
-bcdedit /set testsigning on >nul
-if errorlevel 1 (
-    echo ERROR: bcdedit /set testsigning on failed.
-    >> "%INSTALL_LOG%" echo ERROR: bcdedit /set testsigning on failed.
+set "BCD_OUT=%TEMP%\vag_bcdedit_%RANDOM%_%RANDOM%.log"
+"%SYSNATIVE%\bcdedit.exe" /set testsigning on > "%BCD_OUT%" 2>&1
+set "BCDRC=%errorlevel%"
+>> "%INSTALL_LOG%" echo --- bcdedit /set testsigning on ^(exit code %BCDRC%^) ---
+type "%BCD_OUT%" >> "%INSTALL_LOG%" 2>nul
+if not "%BCDRC%"=="0" (
+    type "%BCD_OUT%" 2>nul
+    del /f /q "%BCD_OUT%" >nul 2>&1
+    echo ERROR: bcdedit /set testsigning on failed ^(exit code %BCDRC%^).
+    >> "%INSTALL_LOG%" echo ERROR: bcdedit /set testsigning on failed ^(exit code %BCDRC%^).
     goto :fail
 )
+del /f /q "%BCD_OUT%" >nul 2>&1
 if "%TESTSIGNING_ACTIVE%"=="1" (
     echo       Test-signing mode is already active for this boot.
     >> "%INSTALL_LOG%" echo [OK] Test-signing already active
@@ -156,52 +213,78 @@ if "%TESTSIGNING_ACTIVE%"=="1" (
     set "NEEDS_REBOOT=1"
 )
 
-echo [3/5] Installing WDDM 1.1 Aero Glass display driver (%ARCH%)...
-pnputil -i -a "%DRV_INF%"
+echo [3/5] Installing WDDM 1.1 Aero Glass display driver ^(%ARCH%^)...
+set "PNP_OUT=%TEMP%\vag_pnputil_%RANDOM%_%RANDOM%.log"
+"%SYSNATIVE%\pnputil.exe" -i -a "%DRV_INF%" > "%PNP_OUT%" 2>&1
 set "PNPRC=%errorlevel%"
+type "%PNP_OUT%" 2>nul
+>> "%INSTALL_LOG%" echo --- pnputil -i -a "%DRV_INF%" ^(exit code %PNPRC%^) ---
+type "%PNP_OUT%" >> "%INSTALL_LOG%" 2>nul
+del /f /q "%PNP_OUT%" >nul 2>&1
 if "%PNPRC%"=="3010" set "NEEDS_REBOOT=1"
 if not "%PNPRC%"=="0" if not "%PNPRC%"=="3010" if not "%PNPRC%"=="259" (
+    call :log_setupapi_tail
     echo ERROR: pnputil failed with exit code %PNPRC%.
+    echo        See %SETUPAPI_LOG% and %INSTALL_LOG% for SetupAPI details.
     >> "%INSTALL_LOG%" echo ERROR: pnputil failed with exit code %PNPRC%.
     goto :fail
 )
->> "%INSTALL_LOG%" echo [OK] pnputil exit code %PNPRC%
+
+rem Always verify actual PCI\VEN_1AF4&DEV_1050 driver binding (never blindly accept exit code 259 or 0).
+call :verify_viogpu3d_driver "%DRV_INF%" "%ARCH%" "%TESTSIGNING_ACTIVE%" "%PNPRC%"
+set "VERIFY_RC=%errorlevel%"
+if "%VERIFY_RC%"=="2" set "NEEDS_REBOOT=1"
+if not "%VERIFY_RC%"=="0" if not "%VERIFY_RC%"=="2" (
+    call :log_setupapi_tail
+    echo ERROR: Display driver viogpu3d verification failed ^(pnputil exit code %PNPRC%^).
+    echo        See %SETUPAPI_LOG% and %INSTALL_LOG% for SetupAPI details.
+    >> "%INSTALL_LOG%" echo ERROR: Display driver viogpu3d verification failed ^(pnputil exit code %PNPRC%, verify exit code %VERIFY_RC%^).
+    goto :fail
+)
+>> "%INSTALL_LOG%" echo [OK] Verified viogpu3d driver installation ^(pnputil exit code %PNPRC%, verify exit code %VERIFY_RC%^)
 
 echo [4/5] Configuring WebClient for Shared Folders...
-reg add "HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" /v BasicAuthLevel /t REG_DWORD /d 2 /f >nul
-reg add "HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" /v FileSizeLimitInBytes /t REG_DWORD /d 4294967295 /f >nul
-reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v EnableLinkedConnections /t REG_DWORD /d 1 /f >nul
-sc config WebClient start= auto >nul 2>&1
-net stop WebClient >nul 2>&1
-net start WebClient >nul 2>&1
+"%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" /v BasicAuthLevel /t REG_DWORD /d 2 /f >nul
+"%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" /v FileSizeLimitInBytes /t REG_DWORD /d 4294967295 /f >nul
+"%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v EnableLinkedConnections /t REG_DWORD /d 1 /f >nul
+"%SYSNATIVE%\sc.exe" config WebClient start= auto >nul 2>&1
+"%SYSNATIVE%\net.exe" stop WebClient >nul 2>&1
+"%SYSNATIVE%\net.exe" start WebClient >nul 2>&1
 >> "%INSTALL_LOG%" echo [OK] Configured WebClient
 
-echo [5/5] Installing Virtual Aero Glass Guest Agent (%ARCH%)...
+echo [5/5] Installing Virtual Aero Glass Guest Agent ^(%ARCH%^)...
 if not exist "%AGENT_DIR%" mkdir "%AGENT_DIR%"
-taskkill /F /IM vag-agent.exe >nul 2>&1
-ping -n 2 127.0.0.1 >nul
+"%SYSNATIVE%\sc.exe" stop VAGPreLogonDPI >nul 2>&1
+"%SYSNATIVE%\taskkill.exe" /F /IM vag-agent.exe >nul 2>&1
+"%SYSNATIVE%\ping.exe" -n 2 127.0.0.1 >nul
+if exist "%AGENT_DIR%\vag-agent.exe" "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\vag-agent.exe" >nul 2>&1
 copy /Y "%AGENT_SRC%" "%AGENT_DIR%\vag-agent.exe" >nul
 if errorlevel 1 (
     echo ERROR: Failed to copy vag-agent.exe.
     >> "%INSTALL_LOG%" echo ERROR: Failed to copy vag-agent.exe.
     goto :fail
 )
+"%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\vag-agent.exe" >nul 2>&1
 
-icacls "%VAG_DATA_DIR%" /grant *S-1-5-32-545:(OI)(CI)M /T >nul 2>&1
+"%SYSNATIVE%\icacls.exe" "%VAG_DATA_DIR%" /grant *S-1-5-32-545:(OI)(CI)M /T >nul 2>&1
 
 set "TLS_BAT_SRC="
 if exist "%SCRIPT_DIR%InstallTLSFix.bat" set "TLS_BAT_SRC=%SCRIPT_DIR%InstallTLSFix.bat"
 if not defined TLS_BAT_SRC if exist "%ROOT%tools\InstallTLSFix.bat" set "TLS_BAT_SRC=%ROOT%tools\InstallTLSFix.bat"
 if not defined TLS_BAT_SRC if exist "%ROOT%InstallTLSFix.bat" set "TLS_BAT_SRC=%ROOT%InstallTLSFix.bat"
 if defined TLS_BAT_SRC (
+    if exist "%AGENT_DIR%\InstallTLSFix.bat" "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\InstallTLSFix.bat" >nul 2>&1
     copy /Y "%TLS_BAT_SRC%" "%AGENT_DIR%\InstallTLSFix.bat" >nul
+    "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\InstallTLSFix.bat" >nul 2>&1
 )
 if exist "%ROOT%certs" (
     if not exist "%AGENT_DIR%\certs" mkdir "%AGENT_DIR%\certs" >nul 2>&1
+    if exist "%AGENT_DIR%\certs\*" "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\certs\*" >nul 2>&1
     if exist "%ROOT%certs\roots.sst" copy /Y "%ROOT%certs\roots.sst" "%AGENT_DIR%\certs\roots.sst" >nul 2>&1
     if exist "%ROOT%certs\*.cer" copy /Y "%ROOT%certs\*.cer" "%AGENT_DIR%\certs\" >nul 2>&1
     if exist "%ROOT%certs\*.crt" copy /Y "%ROOT%certs\*.crt" "%AGENT_DIR%\certs\" >nul 2>&1
     if exist "%ROOT%certs\BUNDLE_VERSION.txt" copy /Y "%ROOT%certs\BUNDLE_VERSION.txt" "%AGENT_DIR%\certs\BUNDLE_VERSION.txt" >nul 2>&1
+    if exist "%AGENT_DIR%\certs\*" "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\certs\*" >nul 2>&1
 )
 
 call :register_logon_task "VAGGuestAgent" "%AGENT_DIR%\vag-agent.exe" "" 0 "PT0S" 1
@@ -227,12 +310,12 @@ if errorlevel 1 (
     echo       Registered on-demand elevated task VAGApplyTLSFix.
 )
 
-sc query VAGPreLogonDPI >nul 2>&1
+"%SYSNATIVE%\sc.exe" query VAGPreLogonDPI >nul 2>&1
 if errorlevel 1 (
-    sc create VAGPreLogonDPI binPath= "\"%AGENT_DIR%\vag-agent.exe\" --dpi-service" start= auto group= "Event Log" DisplayName= "Virtual Aero Glass Pre-Logon DPI Sync" >nul 2>&1
+    "%SYSNATIVE%\sc.exe" create VAGPreLogonDPI binPath= "\"%AGENT_DIR%\vag-agent.exe\" --dpi-service" start= auto group= "Event Log" DisplayName= "Virtual Aero Glass Pre-Logon DPI Sync" >nul 2>&1
 ) else (
-    sc stop VAGPreLogonDPI >nul 2>&1
-    sc config VAGPreLogonDPI binPath= "\"%AGENT_DIR%\vag-agent.exe\" --dpi-service" start= auto group= "Event Log" DisplayName= "Virtual Aero Glass Pre-Logon DPI Sync" >nul 2>&1
+    "%SYSNATIVE%\sc.exe" stop VAGPreLogonDPI >nul 2>&1
+    "%SYSNATIVE%\sc.exe" config VAGPreLogonDPI binPath= "\"%AGENT_DIR%\vag-agent.exe\" --dpi-service" start= auto group= "Event Log" DisplayName= "Virtual Aero Glass Pre-Logon DPI Sync" >nul 2>&1
 )
 if errorlevel 1 (
     echo       [WARN] Could not register VAGPreLogonDPI boot service; pre-logon DPI sync will fall back to interactive agent.
@@ -248,7 +331,7 @@ if "%TLSFIX%"=="1" if "%IS_LEGACY_TLS_OS%"=="1" (
     echo.
     echo Applying modern HTTPS ^(TLS 1.2 + Root CA^) configuration...
     "%AGENT_DIR%\vag-agent.exe" --apply-tls-fix
-    reg query "HKLM\SOFTWARE\VirtualAeroGlass\Session" /v TLSRebootPending >nul 2>&1
+    "%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\VirtualAeroGlass\Session" /v TLSRebootPending >nul 2>&1
     if not errorlevel 1 set "NEEDS_REBOOT=1"
     >> "%INSTALL_LOG%" echo [OK] Applied Modern HTTPS configuration
 )
@@ -259,7 +342,7 @@ if "%NEEDS_REBOOT%"=="1" (
     echo NOTE: A reboot is required so Windows activates test-signing and loads the WDDM 1.1 driver.
 )
 echo NOTE: The "Test Mode" corner watermark is expected because the open-source viogpu3d driver is test-signed.
-echo NOTE: After reboot, Windows 7 enables Aero Glass once Windows Experience Index runs ("winsat formal").
+echo NOTE: After reboot, Windows 7 enables Aero Glass once Windows Experience Index runs ^("winsat formal"^).
 if "%QUIET%"=="1" goto :launch_agent
 if "%NORESTART%"=="1" goto :launch_agent
 
@@ -272,7 +355,7 @@ set /p "TLS_CHOICE=Enable modern HTTPS (TLS 1.2 + updated Root CAs) for Windows 
 if /I "%TLS_CHOICE%"=="YES" set "TLS_CHOICE=Y"
 if /I "%TLS_CHOICE%"=="Y" (
     "%AGENT_DIR%\vag-agent.exe" --apply-tls-fix
-    reg query "HKLM\SOFTWARE\VirtualAeroGlass\Session" /v TLSRebootPending >nul 2>&1
+    "%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\VirtualAeroGlass\Session" /v TLSRebootPending >nul 2>&1
     if not errorlevel 1 set "NEEDS_REBOOT=1"
     >> "%INSTALL_LOG%" echo [OK] Applied Modern HTTPS configuration
 ) else (
@@ -307,7 +390,7 @@ if /I "%WINSAT_CHOICE%"=="Y" (
 :after_winsat
 
 :launch_agent
-schtasks /Run /TN "VAGGuestAgent" >nul 2>&1
+"%SYSNATIVE%\schtasks.exe" /Run /TN "VAGGuestAgent" >nul 2>&1
 if errorlevel 1 (
     start "" "%AGENT_DIR%\vag-agent.exe"
 )
@@ -327,12 +410,372 @@ if "%NEEDS_REBOOT%"=="1" (
 )
 if /I "%REBOOT_CHOICE%"=="YES" set "REBOOT_CHOICE=Y"
 if /I "%REBOOT_CHOICE%"=="Y" (
-    shutdown /r /t 3
+    "%SYSNATIVE%\shutdown.exe" /r /t 3
 )
 
 :done
 if "%NEEDS_REBOOT%"=="1" exit /b 3010
 exit /b 0
+
+:import_cert_file
+setlocal
+set "CF_PATH=%~1"
+set "CF_NAME=%~nx1"
+set "CF_STORE=%~2"
+set "CF_OUT=%TEMP%\vag_certutil_%RANDOM%_%RANDOM%.log"
+"%SYSNATIVE%\certutil.exe" -addstore -f "%CF_STORE%" "%CF_PATH%" > "%CF_OUT%" 2>&1
+set "CF_RC=%errorlevel%"
+if not "%CF_RC%"=="0" (
+    echo ERROR: Failed to import "%CF_NAME%" into LocalMachine\%CF_STORE% store ^(exit code %CF_RC%^).
+    type "%CF_OUT%" 2>nul
+    >> "%INSTALL_LOG%" echo ERROR: Failed to import "%CF_NAME%" into LocalMachine\%CF_STORE% store ^(exit code %CF_RC%^).
+    type "%CF_OUT%" >> "%INSTALL_LOG%" 2>nul
+    del /f /q "%CF_OUT%" >nul 2>&1
+    endlocal & exit /b %CF_RC%
+)
+>> "%INSTALL_LOG%" echo   Imported %CF_NAME% into LocalMachine\%CF_STORE%
+del /f /q "%CF_OUT%" >nul 2>&1
+endlocal & exit /b 0
+
+:import_cert_dir
+setlocal
+set "CD_DIR=%~1"
+set "CD_STORE=%~2"
+set "CD_OUTVAR=%~3"
+set "CD_COUNT=0"
+set "CD_FAILED=0"
+if exist "%CD_DIR%\*.cer" (
+    for %%C in ("%CD_DIR%\*.cer") do (
+        call :import_cert_file "%%~fC" "%CD_STORE%"
+        if errorlevel 1 set "CD_FAILED=1"
+        set /a CD_COUNT+=1
+    )
+)
+endlocal & set "%CD_OUTVAR%=%CD_COUNT%" & exit /b %CD_FAILED%
+
+:verify_viogpu3d_driver
+setlocal
+set "V_INF=%~1"
+set "V_ARCH=%~2"
+set "V_TESTSIGN=%~3"
+set "V_PNPRC=%~4"
+set "V_VBS=%TEMP%\vag_verify_drv_%RANDOM%_%RANDOM%.vbs"
+set "V_OUT=%TEMP%\vag_verify_drv_%RANDOM%_%RANDOM%.log"
+> "%V_VBS%" echo Option Explicit
+>> "%V_VBS%" echo Dim fso, sh, infPath, arch, testSigning, pnpRc, sysnative
+>> "%V_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
+>> "%V_VBS%" echo Set sh = CreateObject("WScript.Shell")
+>> "%V_VBS%" echo infPath = WScript.Arguments(0)
+>> "%V_VBS%" echo arch = LCase(WScript.Arguments(1))
+>> "%V_VBS%" echo testSigning = (WScript.Arguments(2) = "1")
+>> "%V_VBS%" echo pnpRc = WScript.Arguments(3)
+>> "%V_VBS%" echo sysnative = WScript.Arguments(4)
+>> "%V_VBS%" echo Function RegReadStr(path)
+>> "%V_VBS%" echo   On Error Resume Next
+>> "%V_VBS%" echo   Dim v : v = sh.RegRead(path)
+>> "%V_VBS%" echo   If Err.Number ^<^> 0 Or IsNull(v) Or IsEmpty(v) Then
+>> "%V_VBS%" echo     Err.Clear : RegReadStr = ""
+>> "%V_VBS%" echo   Else
+>> "%V_VBS%" echo     RegReadStr = CStr(v)
+>> "%V_VBS%" echo   End If
+>> "%V_VBS%" echo End Function
+>> "%V_VBS%" echo Function RegReadInt(path, defVal)
+>> "%V_VBS%" echo   On Error Resume Next
+>> "%V_VBS%" echo   Dim v : v = sh.RegRead(path)
+>> "%V_VBS%" echo   If Err.Number ^<^> 0 Or IsNull(v) Or IsEmpty(v) Then
+>> "%V_VBS%" echo     Err.Clear : RegReadInt = defVal
+>> "%V_VBS%" echo   Else
+>> "%V_VBS%" echo     RegReadInt = CLng(v)
+>> "%V_VBS%" echo   End If
+>> "%V_VBS%" echo End Function
+>> "%V_VBS%" echo Function ParseQuad(s)
+>> "%V_VBS%" echo   Dim t, parts, i, seg, j, ch, res(3)
+>> "%V_VBS%" echo   t = Trim(CStr(s))
+>> "%V_VBS%" echo   If Len(t) = 0 Or Right(t, 1) = "." Then ParseQuad = Empty : Exit Function
+>> "%V_VBS%" echo   parts = Split(t, ".")
+>> "%V_VBS%" echo   If UBound(parts) ^< 0 Or UBound(parts) ^> 3 Then ParseQuad = Empty : Exit Function
+>> "%V_VBS%" echo   For i = 0 To 3 : res(i) = 0 : Next
+>> "%V_VBS%" echo   For i = 0 To UBound(parts)
+>> "%V_VBS%" echo     seg = Trim(parts(i))
+>> "%V_VBS%" echo     If Len(seg) = 0 Then ParseQuad = Empty : Exit Function
+>> "%V_VBS%" echo     For j = 1 To Len(seg)
+>> "%V_VBS%" echo       ch = Mid(seg, j, 1)
+>> "%V_VBS%" echo       If ch ^< "0" Or ch ^> "9" Then ParseQuad = Empty : Exit Function
+>> "%V_VBS%" echo     Next
+>> "%V_VBS%" echo     res(i) = CDbl(seg)
+>> "%V_VBS%" echo   Next
+>> "%V_VBS%" echo   ParseQuad = res
+>> "%V_VBS%" echo End Function
+>> "%V_VBS%" echo Function CompareQuad(a, b)
+>> "%V_VBS%" echo   Dim i
+>> "%V_VBS%" echo   If (Not IsArray(a)) Or (Not IsArray(b)) Then CompareQuad = 0 : Exit Function
+>> "%V_VBS%" echo   For i = 0 To 3
+>> "%V_VBS%" echo     If a(i) ^< b(i) Then CompareQuad = -1 : Exit Function
+>> "%V_VBS%" echo     If a(i) ^> b(i) Then CompareQuad = 1 : Exit Function
+>> "%V_VBS%" echo   Next
+>> "%V_VBS%" echo   CompareQuad = 0
+>> "%V_VBS%" echo End Function
+>> "%V_VBS%" echo Function ParseInfDriverVer(path)
+>> "%V_VBS%" echo   ParseInfDriverVer = ""
+>> "%V_VBS%" echo   If Not fso.FileExists(path) Then Exit Function
+>> "%V_VBS%" echo   On Error Resume Next
+>> "%V_VBS%" echo   Dim ts, st, b, isUtf16, isUtf8Bom, fullText, lines, li, line, sc, inVer, eqPos, k, v, cPos, verStr
+>> "%V_VBS%" echo   isUtf16 = False : isUtf8Bom = False : fullText = ""
+>> "%V_VBS%" echo   Set st = CreateObject("ADODB.Stream")
+>> "%V_VBS%" echo   st.Type = 1 : st.Open : st.LoadFromFile path
+>> "%V_VBS%" echo   If Err.Number = 0 Then
+>> "%V_VBS%" echo     If st.Size ^>= 2 Then
+>> "%V_VBS%" echo       b = st.Read(3)
+>> "%V_VBS%" echo       If LenB(b) ^>= 2 Then
+>> "%V_VBS%" echo         If AscB(MidB(b, 1, 1)) = 255 And AscB(MidB(b, 2, 1)) = 254 Then isUtf16 = True
+>> "%V_VBS%" echo       End If
+>> "%V_VBS%" echo       If (Not isUtf16) And LenB(b) ^>= 3 Then
+>> "%V_VBS%" echo         If AscB(MidB(b, 1, 1)) = 239 And AscB(MidB(b, 2, 1)) = 187 And AscB(MidB(b, 3, 1)) = 191 Then isUtf8Bom = True
+>> "%V_VBS%" echo       End If
+>> "%V_VBS%" echo       If isUtf8Bom Then
+>> "%V_VBS%" echo         st.Position = 0 : st.Type = 2 : st.Charset = "utf-8"
+>> "%V_VBS%" echo         fullText = st.ReadText
+>> "%V_VBS%" echo       End If
+>> "%V_VBS%" echo     End If
+>> "%V_VBS%" echo   End If
+>> "%V_VBS%" echo   st.Close
+>> "%V_VBS%" echo   Err.Clear
+>> "%V_VBS%" echo   If fullText = "" Then
+>> "%V_VBS%" echo     If isUtf16 Then Set ts = fso.OpenTextFile(path, 1, False, -1) Else Set ts = fso.OpenTextFile(path, 1, False, 0)
+>> "%V_VBS%" echo     If Err.Number ^<^> 0 Then Err.Clear : Exit Function
+>> "%V_VBS%" echo     fullText = ts.ReadAll
+>> "%V_VBS%" echo     ts.Close
+>> "%V_VBS%" echo   End If
+>> "%V_VBS%" echo   If Left(fullText, 1) = ChrW(^&HFEFF) Then fullText = Mid(fullText, 2)
+>> "%V_VBS%" echo   If Left(fullText, 3) = Chr(239) ^& Chr(187) ^& Chr(191) Then fullText = Mid(fullText, 4)
+>> "%V_VBS%" echo   lines = Split(Replace(fullText, vbCrLf, vbLf), vbLf)
+>> "%V_VBS%" echo   inVer = False
+>> "%V_VBS%" echo   For li = 0 To UBound(lines)
+>> "%V_VBS%" echo     line = lines(li)
+>> "%V_VBS%" echo     sc = InStr(line, ";")
+>> "%V_VBS%" echo     If sc ^> 0 Then line = Left(line, sc - 1)
+>> "%V_VBS%" echo     line = Trim(line)
+>> "%V_VBS%" echo     If Len(line) ^>= 2 And Left(line, 1) = "[" And Right(line, 1) = "]" Then
+>> "%V_VBS%" echo       inVer = (LCase(Trim(Mid(line, 2, Len(line) - 2))) = "version")
+>> "%V_VBS%" echo     ElseIf inVer And Len(line) ^> 0 Then
+>> "%V_VBS%" echo       eqPos = InStr(line, "=")
+>> "%V_VBS%" echo       If eqPos ^> 0 Then
+>> "%V_VBS%" echo         k = LCase(Trim(Left(line, eqPos - 1)))
+>> "%V_VBS%" echo         If k = "driverver" Then
+>> "%V_VBS%" echo           v = Trim(Mid(line, eqPos + 1))
+>> "%V_VBS%" echo           cPos = InStr(v, ",")
+>> "%V_VBS%" echo           If cPos ^> 0 Then verStr = Trim(Mid(v, cPos + 1)) Else verStr = v
+>> "%V_VBS%" echo           If IsArray(ParseQuad(verStr)) Then ParseInfDriverVer = verStr : Exit For
+>> "%V_VBS%" echo         End If
+>> "%V_VBS%" echo       End If
+>> "%V_VBS%" echo     End If
+>> "%V_VBS%" echo   Next
+>> "%V_VBS%" echo End Function
+>> "%V_VBS%" echo Dim targetVer, targetQuad
+>> "%V_VBS%" echo targetVer = ParseInfDriverVer(infPath)
+>> "%V_VBS%" echo targetQuad = ParseQuad(targetVer)
+>> "%V_VBS%" echo WScript.Echo "      Target INF: " ^& infPath ^& " (DriverVer " ^& targetVer ^& ")"
+>> "%V_VBS%" echo Dim devs, devErrs, devWmiSvc, wmiOk, wmi, items, item, devId
+>> "%V_VBS%" echo Set devs = CreateObject("Scripting.Dictionary")
+>> "%V_VBS%" echo Set devErrs = CreateObject("Scripting.Dictionary")
+>> "%V_VBS%" echo Set devWmiSvc = CreateObject("Scripting.Dictionary")
+>> "%V_VBS%" echo devs.CompareMode = 1 : devErrs.CompareMode = 1 : devWmiSvc.CompareMode = 1
+>> "%V_VBS%" echo wmiOk = False
+>> "%V_VBS%" echo On Error Resume Next
+>> "%V_VBS%" echo Set wmi = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
+>> "%V_VBS%" echo If Err.Number = 0 Then
+>> "%V_VBS%" echo   Set items = wmi.ExecQuery("SELECT DeviceID, Service, ConfigManagerErrorCode FROM Win32_PnPEntity WHERE DeviceID LIKE 'PCI" ^& Chr(37) ^& "'")
+>> "%V_VBS%" echo   If Err.Number = 0 Then
+>> "%V_VBS%" echo     For Each item In items
+>> "%V_VBS%" echo       If Not IsNull(item.DeviceID) Then devId = CStr(item.DeviceID) Else devId = ""
+>> "%V_VBS%" echo       If InStr(1, UCase(devId), "VEN_1AF4&DEV_1050", 1) ^> 0 Then
+>> "%V_VBS%" echo         devs(devId) = True
+>> "%V_VBS%" echo         If IsNull(item.ConfigManagerErrorCode) Then devErrs(devId) = -1 Else devErrs(devId) = CLng(item.ConfigManagerErrorCode)
+>> "%V_VBS%" echo         If IsNull(item.Service) Then devWmiSvc(devId) = "" Else devWmiSvc(devId) = CStr(item.Service)
+>> "%V_VBS%" echo       End If
+>> "%V_VBS%" echo     Next
+>> "%V_VBS%" echo     If Err.Number = 0 Then wmiOk = True
+>> "%V_VBS%" echo   End If
+>> "%V_VBS%" echo End If
+>> "%V_VBS%" echo Err.Clear
+>> "%V_VBS%" echo On Error GoTo 0
+>> "%V_VBS%" echo If Not wmiOk Then
+>> "%V_VBS%" echo   Dim svcList, sName, cnt, idx, inst
+>> "%V_VBS%" echo   svcList = Array("VioGpu3D", "vga", "VgaSave", "BasicDisplay")
+>> "%V_VBS%" echo   For Each sName In svcList
+>> "%V_VBS%" echo     cnt = RegReadInt("HKLM\SYSTEM\CurrentControlSet\Services\" ^& sName ^& "\Enum\Count", 0)
+>> "%V_VBS%" echo     For idx = 0 To cnt - 1
+>> "%V_VBS%" echo       inst = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Services\" ^& sName ^& "\Enum\" ^& idx)
+>> "%V_VBS%" echo       If InStr(1, UCase(inst), "VEN_1AF4&DEV_1050", 1) ^> 0 Then
+>> "%V_VBS%" echo         devs(inst) = True
+>> "%V_VBS%" echo         If Not devErrs.Exists(inst) Then devErrs(inst) = -1
+>> "%V_VBS%" echo         If Not devWmiSvc.Exists(inst) Then devWmiSvc(inst) = sName
+>> "%V_VBS%" echo       End If
+>> "%V_VBS%" echo     Next
+>> "%V_VBS%" echo   Next
+>> "%V_VBS%" echo End If
+>> "%V_VBS%" echo Dim failed, needReboot, kDev, svc, drvKey, infP, infSec, drvVer, errCode, boundQuad, isBound, verTooOld
+>> "%V_VBS%" echo failed = False : needReboot = False
+>> "%V_VBS%" echo If devs.Count ^> 0 Then
+>> "%V_VBS%" echo   For Each kDev In devs.Keys
+>> "%V_VBS%" echo     svc = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Enum\" ^& kDev ^& "\Service")
+>> "%V_VBS%" echo     If svc = "" Then svc = devWmiSvc(kDev)
+>> "%V_VBS%" echo     drvKey = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Enum\" ^& kDev ^& "\Driver")
+>> "%V_VBS%" echo     infP = "" : infSec = "" : drvVer = ""
+>> "%V_VBS%" echo     If drvKey ^<^> "" Then
+>> "%V_VBS%" echo       infP = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Control\Class\" ^& drvKey ^& "\InfPath")
+>> "%V_VBS%" echo       infSec = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Control\Class\" ^& drvKey ^& "\InfSection")
+>> "%V_VBS%" echo       drvVer = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Control\Class\" ^& drvKey ^& "\DriverVersion")
+>> "%V_VBS%" echo     End If
+>> "%V_VBS%" echo     errCode = devErrs(kDev)
+>> "%V_VBS%" echo     WScript.Echo "      Present VirtIO GPU: " ^& kDev ^& " | Service=" ^& svc ^& " | InfPath=" ^& infP ^& " | InfSection=" ^& infSec ^& " | DriverVersion=" ^& drvVer ^& " | ErrorCode=" ^& errCode
+>> "%V_VBS%" echo     boundQuad = ParseQuad(drvVer)
+>> "%V_VBS%" echo     isBound = (LCase(svc) = "viogpu3d") And (infP ^<^> "") And (LCase(infP) ^<^> "display.inf") And (LCase(infP) ^<^> "basicdisplay.inf") And (LCase(Left(infSec, 13)) = "viogpu3d_inst") And IsArray(boundQuad)
+>> "%V_VBS%" echo     If Not isBound Then
+>> "%V_VBS%" echo       WScript.Echo "ERROR: Display driver viogpu3d did not bind to " ^& kDev ^& " (currently Service=" ^& svc ^& ", InfPath=" ^& infP ^& "; pnputil exit code " ^& pnpRc ^& ")."
+>> "%V_VBS%" echo       failed = True
+>> "%V_VBS%" echo     Else
+>> "%V_VBS%" echo       verTooOld = False
+>> "%V_VBS%" echo       If IsArray(targetQuad) Then
+>> "%V_VBS%" echo         If CompareQuad(boundQuad, targetQuad) ^< 0 Then verTooOld = True
+>> "%V_VBS%" echo       End If
+>> "%V_VBS%" echo       If verTooOld Then
+>> "%V_VBS%" echo         WScript.Echo "ERROR: Display driver update did not apply to " ^& kDev ^& ": bound VioGpu3D " ^& drvVer ^& " is older than package " ^& targetVer ^& " (pnputil exit code " ^& pnpRc ^& ")."
+>> "%V_VBS%" echo         failed = True
+>> "%V_VBS%" echo       ElseIf errCode = 52 Then
+>> "%V_VBS%" echo         If Not testSigning Then
+>> "%V_VBS%" echo           needReboot = True
+>> "%V_VBS%" echo           WScript.Echo "      Device reported Code 52 before reboot (expected until Test Mode activates after restart)."
+>> "%V_VBS%" echo         Else
+>> "%V_VBS%" echo           WScript.Echo "ERROR: VioGpu3D bound to " ^& kDev ^& " but Windows rejected its signature (Code 52) even though Test Mode is active."
+>> "%V_VBS%" echo           failed = True
+>> "%V_VBS%" echo         End If
+>> "%V_VBS%" echo       ElseIf errCode = 28 Or errCode = 48 Then
+>> "%V_VBS%" echo         WScript.Echo "ERROR: VioGpu3D device " ^& kDev ^& " reported fatal configuration error (Code " ^& errCode ^& ")."
+>> "%V_VBS%" echo         failed = True
+>> "%V_VBS%" echo       ElseIf errCode = 14 Then
+>> "%V_VBS%" echo         needReboot = True
+>> "%V_VBS%" echo         WScript.Echo "      Device requires a reboot to activate VioGpu3D (Code 14)."
+>> "%V_VBS%" echo       End If
+>> "%V_VBS%" echo     End If
+>> "%V_VBS%" echo   Next
+>> "%V_VBS%" echo   If failed Then WScript.Quit 1
+>> "%V_VBS%" echo   WScript.Echo "      Verified VioGpu3D bound to " ^& devs.Count ^& " present PCI\VEN_1AF4&DEV_1050 device(s)."
+>> "%V_VBS%" echo   If needReboot Then WScript.Quit 2 Else WScript.Quit 0
+>> "%V_VBS%" echo Else
+>> "%V_VBS%" echo   Dim repoDir, prefix, folder, subf, candInf, candCat, candVer, candQuad, bestVer, bestQuad, stagedOk
+>> "%V_VBS%" echo   repoDir = sysnative ^& "\DriverStore\FileRepository"
+>> "%V_VBS%" echo   If arch = "x64" Then prefix = "viogpu3d.inf_amd64_" Else prefix = "viogpu3d.inf_x86_"
+>> "%V_VBS%" echo   bestVer = "" : bestQuad = Empty
+>> "%V_VBS%" echo   If fso.FolderExists(repoDir) Then
+>> "%V_VBS%" echo     Set folder = fso.GetFolder(repoDir)
+>> "%V_VBS%" echo     For Each subf In folder.SubFolders
+>> "%V_VBS%" echo       If LCase(Left(subf.Name, Len(prefix))) = prefix Then
+>> "%V_VBS%" echo         candInf = subf.Path ^& "\viogpu3d.inf"
+>> "%V_VBS%" echo         candCat = subf.Path ^& "\viogpu3d.cat"
+>> "%V_VBS%" echo         If fso.FileExists(candInf) And fso.FileExists(candCat) Then
+>> "%V_VBS%" echo           candVer = ParseInfDriverVer(candInf)
+>> "%V_VBS%" echo           candQuad = ParseQuad(candVer)
+>> "%V_VBS%" echo           If IsArray(candQuad) Then
+>> "%V_VBS%" echo             If Not IsArray(bestQuad) Then
+>> "%V_VBS%" echo               bestQuad = candQuad : bestVer = candVer
+>> "%V_VBS%" echo             ElseIf CompareQuad(candQuad, bestQuad) ^> 0 Then
+>> "%V_VBS%" echo               bestQuad = candQuad : bestVer = candVer
+>> "%V_VBS%" echo             End If
+>> "%V_VBS%" echo           End If
+>> "%V_VBS%" echo         End If
+>> "%V_VBS%" echo       End If
+>> "%V_VBS%" echo     Next
+>> "%V_VBS%" echo   End If
+>> "%V_VBS%" echo   stagedOk = False
+>> "%V_VBS%" echo   If IsArray(bestQuad) Then
+>> "%V_VBS%" echo     If Not IsArray(targetQuad) Then
+>> "%V_VBS%" echo       stagedOk = True
+>> "%V_VBS%" echo     ElseIf CompareQuad(bestQuad, targetQuad) ^>= 0 Then
+>> "%V_VBS%" echo       stagedOk = True
+>> "%V_VBS%" echo     End If
+>> "%V_VBS%" echo   End If
+>> "%V_VBS%" echo   If stagedOk Then
+>> "%V_VBS%" echo     WScript.Echo "      [WARN] No PCI\VEN_1AF4&DEV_1050 device is currently attached; verified viogpu3d v" ^& bestVer ^& " is staged in Driver Store."
+>> "%V_VBS%" echo     WScript.Quit 0
+>> "%V_VBS%" echo   Else
+>> "%V_VBS%" echo     WScript.Echo "ERROR: No PCI\VEN_1AF4&DEV_1050 device is present and viogpu3d v" ^& targetVer ^& " was not staged in the Windows Driver Store (pnputil exit code " ^& pnpRc ^& ")."
+>> "%V_VBS%" echo     WScript.Quit 1
+>> "%V_VBS%" echo   End If
+>> "%V_VBS%" echo End If
+"%SYSNATIVE%\cscript.exe" //nologo "%V_VBS%" "%V_INF%" "%V_ARCH%" "%V_TESTSIGN%" "%V_PNPRC%" "%SYSNATIVE%" > "%V_OUT%" 2>&1
+set "V_RC=%errorlevel%"
+type "%V_OUT%" 2>nul
+type "%V_OUT%" >> "%INSTALL_LOG%" 2>nul
+del /f /q "%V_VBS%" "%V_OUT%" >nul 2>&1
+endlocal & exit /b %V_RC%
+
+:log_setupapi_tail
+setlocal
+if not exist "%SETUPAPI_LOG%" endlocal & exit /b 0
+set "T_VBS=%TEMP%\vag_setupapi_tail_%RANDOM%_%RANDOM%.vbs"
+> "%T_VBS%" echo On Error Resume Next
+>> "%T_VBS%" echo Dim fso, logPath, f, maxLines, ring(), count, idx, ts, line, txt, arr, i
+>> "%T_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
+>> "%T_VBS%" echo logPath = WScript.Arguments(0)
+>> "%T_VBS%" echo If Not fso.FileExists(logPath) Then WScript.Quit 0
+>> "%T_VBS%" echo Set f = fso.GetFile(logPath)
+>> "%T_VBS%" echo maxLines = 200 : ReDim ring(maxLines - 1) : count = 0 : txt = ""
+>> "%T_VBS%" echo If f.Size ^> 262144 Then
+>> "%T_VBS%" echo   Dim st1, st2, bytes
+>> "%T_VBS%" echo   Set st1 = CreateObject("ADODB.Stream")
+>> "%T_VBS%" echo   st1.Type = 1 : st1.Open : st1.LoadFromFile logPath
+>> "%T_VBS%" echo   st1.Position = f.Size - 65536
+>> "%T_VBS%" echo   bytes = st1.Read : st1.Close
+>> "%T_VBS%" echo   Set st2 = CreateObject("ADODB.Stream")
+>> "%T_VBS%" echo   st2.Type = 1 : st2.Open : st2.Write bytes
+>> "%T_VBS%" echo   st2.Position = 0 : st2.Type = 2 : st2.Charset = "iso-8859-1"
+>> "%T_VBS%" echo   txt = st2.ReadText : st2.Close
+>> "%T_VBS%" echo End If
+>> "%T_VBS%" echo If Err.Number ^<^> 0 Then Err.Clear : txt = ""
+>> "%T_VBS%" echo If Len(txt) ^> 0 Then
+>> "%T_VBS%" echo   arr = Split(Replace(txt, vbCrLf, vbLf), vbLf)
+>> "%T_VBS%" echo   For i = 0 To UBound(arr)
+>> "%T_VBS%" echo     line = Trim(arr(i))
+>> "%T_VBS%" echo     If Len(line) ^> 0 Then ring(count Mod maxLines) = line : count = count + 1
+>> "%T_VBS%" echo   Next
+>> "%T_VBS%" echo Else
+>> "%T_VBS%" echo   Set ts = fso.OpenTextFile(logPath, 1, False, 0)
+>> "%T_VBS%" echo   If Err.Number ^<^> 0 Then WScript.Quit 0
+>> "%T_VBS%" echo   Do While Not ts.AtEndOfStream
+>> "%T_VBS%" echo     line = Trim(ts.ReadLine)
+>> "%T_VBS%" echo     If Len(line) ^> 0 Then ring(count Mod maxLines) = line : count = count + 1
+>> "%T_VBS%" echo   Loop
+>> "%T_VBS%" echo   ts.Close
+>> "%T_VBS%" echo End If
+>> "%T_VBS%" echo If count = 0 Then WScript.Quit 0
+>> "%T_VBS%" echo Dim total, ordered(), startIdx, sections, emitted, low
+>> "%T_VBS%" echo If count ^< maxLines Then total = count Else total = maxLines
+>> "%T_VBS%" echo ReDim ordered(total - 1)
+>> "%T_VBS%" echo For i = 0 To total - 1
+>> "%T_VBS%" echo   If count ^< maxLines Then idx = i Else idx = (count + i) Mod maxLines
+>> "%T_VBS%" echo   ordered(i) = ring(idx)
+>> "%T_VBS%" echo Next
+>> "%T_VBS%" echo startIdx = 0 : sections = 0
+>> "%T_VBS%" echo For i = total - 1 To 0 Step -1
+>> "%T_VBS%" echo   If Left(ordered(i), 6) = ">>>  [" Then
+>> "%T_VBS%" echo     startIdx = i : sections = sections + 1
+>> "%T_VBS%" echo     If sections ^>= 3 Then Exit For
+>> "%T_VBS%" echo   End If
+>> "%T_VBS%" echo Next
+>> "%T_VBS%" echo WScript.Echo "  --- Recent setupapi.dev.log diagnostics (" ^& logPath ^& ") ---"
+>> "%T_VBS%" echo emitted = 0
+>> "%T_VBS%" echo For i = startIdx To total - 1
+>> "%T_VBS%" echo   If emitted ^>= 45 Then Exit For
+>> "%T_VBS%" echo   line = ordered(i) : low = LCase(line)
+>> "%T_VBS%" echo   If Left(line, 3) = ">>>" Or Left(line, 3) = "<<<" Or InStr(low, "!!!") ^> 0 Or InStr(low, "0x800") ^> 0 Or InStr(low, "0xe00") ^> 0 Or InStr(low, "signer score") ^> 0 Or InStr(low, "failure(") ^> 0 Or InStr(low, "verifying") ^> 0 Or InStr(low, "catalog") ^> 0 Or InStr(low, "viogpu3d") ^> 0 Then
+>> "%T_VBS%" echo     WScript.Echo "  [setupapi.dev.log] " ^& line
+>> "%T_VBS%" echo     emitted = emitted + 1
+>> "%T_VBS%" echo   End If
+>> "%T_VBS%" echo Next
+"%SYSNATIVE%\cscript.exe" //nologo "%T_VBS%" "%SETUPAPI_LOG%" >> "%INSTALL_LOG%" 2>nul
+del /f /q "%T_VBS%" >nul 2>&1
+endlocal & exit /b 0
 
 :register_logon_task
 setlocal
@@ -381,7 +824,7 @@ set "TASK_VBS=%TEMP%\vag_logon_task_%RANDOM%_%RANDOM%.vbs"
 >> "%TASK_VBS%" echo   If Err.Number ^<^> 0 Then WScript.Quit 2
 >> "%TASK_VBS%" echo End If
 >> "%TASK_VBS%" echo WScript.Quit 0
-cscript //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TRUNLEVEL%" "%TLIMIT%" "%TALLUSERS%" >nul 2>&1
+"%SYSNATIVE%\cscript.exe" //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TRUNLEVEL%" "%TLIMIT%" "%TALLUSERS%" >nul 2>&1
 set "TASK_RC=%errorlevel%"
 del /f /q "%TASK_VBS%" >nul 2>&1
 endlocal & exit /b %TASK_RC%
@@ -421,13 +864,13 @@ set "TASK_VBS=%TEMP%\vag_task_%RANDOM%_%RANDOM%.vbs"
 >> "%TASK_VBS%" echo   regTask.SetSecurityDescriptor sddl, 0
 >> "%TASK_VBS%" echo End If
 >> "%TASK_VBS%" echo WScript.Quit 0
-cscript //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TLIMIT%" >nul 2>&1
+"%SYSNATIVE%\cscript.exe" //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TLIMIT%" >nul 2>&1
 set "TASK_RC=%errorlevel%"
 del /f /q "%TASK_VBS%" >nul 2>&1
 endlocal & exit /b %TASK_RC%
 
 :fail
 echo.
-echo Installation failed. See %INSTALL_LOG% for details.
+echo Installation failed. See %INSTALL_LOG% and %SETUPAPI_LOG% for details.
 if "%QUIET%"=="0" pause
 exit /b 1

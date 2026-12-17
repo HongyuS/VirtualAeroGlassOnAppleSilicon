@@ -51,12 +51,12 @@ What this script does automatically:
 2. Compiles **both x64 and x86 (Win32)** `viogpu3d.sys` (KMD), `viogpuap.exe`, and `vgpusrv.exe` via MSBuild (`Win10 Release | x64` and `Win32`; for 32-bit KMD linkage on WDK 26100+, the script automatically resolves or extracts WDK `10.0.22621.0` `km\x86` libraries side-by-side, or accepts `-Wdk22621KmX86`).
 3. Compiles x64 `neptune_umd.dll` and x86 `neptune_umd_x86.dll` via Meson + Ninja with static CRT (`-Db_vscrt=mt`) and WDK headers, and verifies via `dumpbin /imports` and `dumpbin /exports` that there are no UCRT/VCRUNTIME dependencies (required for stock Windows 7 SP1).
 4. Compiles both x64 `vag-agent.exe` and x86 `vag-agent-x86.exe` (plus `d3dprobe.exe` when `-BuildProbe` is passed) with static `/MT` and verifies static CRT imports.
-5. Stages both `Source/Build/Win7-Drivers/pkg58200/` (x64, `viogpu3d.inf`, `Inf2Cat /os:7_X64`) and `Source/Build/Win7-Drivers/pkg58200-x86/` (x86, `viogpu3d_x86.inf`, `Inf2Cat /os:7_X86`), updates `DriverVer`, and signs both catalogs (`/fd sha1`) with the same certificate.
+5. Stages both `Source/Build/Win7-Drivers/pkg58200/` (x64, `viogpu3d.inf`, `Inf2Cat /os:7_X64`) and `Source/Build/Win7-Drivers/pkg58200-x86/` (x86, `viogpu3d_x86.inf`, `Inf2Cat /os:7_X86`), updates `DriverVer`, validates the signing certificate against Windows 7 X.509 constraints (`Win7DriverSigning.ps1`), and signs + verifies both catalogs (`/fd sha1`) with the same certificate.
 
 Optional signing parameters:
-- `-PfxPath C:\path\to\cert.pfx -PfxPassword "..."`: sign with a persistent test-signing `.pfx`.
-- `-CertThumbprint <SHA1>`: sign with a certificate already in `Cert:\CurrentUser\My`.
-- If omitted, the script uses an existing `WDKTestCert` in `Cert:\CurrentUser\My` or creates a local `CN=Virtual Aero Glass Test Signing` self-signed code-signing certificate.
+- `-PfxPath C:\path\to\cert.pfx -PfxPassword "..."`: sign with a persistent test-signing `.pfx` (fails closed if invalid or malformed; see [CI-SIGNING.md](./CI-SIGNING.md)).
+- `-CertThumbprint <SHA1>`: sign with a validated certificate already in `Cert:\CurrentUser\My`.
+- If omitted, the script uses an existing valid `WDKTestCert` in `Cert:\CurrentUser\My` or creates a compliant local `CN=Virtual Aero Glass Test Signing` self-signed end-entity code-signing certificate (`CA:FALSE`, `DigitalSignature`, `Code Signing`, `SHA1`).
 
 Output artifacts:
 - x64 driver package: `Source/Build/Win7-Drivers/pkg58200/`
@@ -103,7 +103,7 @@ python3 Source/scripts/build-win7-guest-tools-iso.py \
   --output Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso
 ```
 
-The script automatically extracts the public X.509 certificate from `viogpu3d.cat` into `cert/WDKTestCert.cer`, bundles `InstallTools.bat`, `InstallTLSFix.bat`, and trusted Root CA certificates (`certs/root_*.cer`, sourced from `--root-certs` or macOS `/etc/ssl/cert.pem`, or omitted with `--no-root-certs`), and writes `GuestToolsVersion.json` metadata when `--version-json-out` is passed.
+The script automatically validates the X.509 certificate chain embedded in both x64 and x86 `viogpu3d.cat` files via [`win7_cert_validation.py`](../Source/scripts/win7_cert_validation.py) (failing closed on malformed `CA:TRUE` leaf certs or x64/x86 signer mismatch), stages the public driver certificate(s) (`cert/WDKTestCert.cer` for self-signed certs, or `cert/root/` + `cert/publisher/` for multi-cert chains), bundles `Setup.exe`, `InstallTools.bat`, `InstallTLSFix.bat`, and trusted Root CA certificates (`certs/root_*.cer`, sourced from `--root-certs` or macOS `/etc/ssl/cert.pem`, or omitted with `--no-root-certs`), and writes `GuestToolsVersion.json` metadata when `--version-json-out` is passed.
 
 ### 3.3 Build & Package `Virtual Aero Glass.app`
 ```bash
