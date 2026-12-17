@@ -228,14 +228,21 @@ def extract_guest_tools_metadata_from_iso(iso_path: Path, out_json: Path) -> Non
                     kv[k.strip()] = v.strip()
             dv = kv.get('DriverVer', '')
             dotted = dv.split(',', 1)[1].strip() if ',' in dv else dv
+            bundle_ver = kv.get('RootCertBundleVersion', '')
+            if not bundle_ver and (mount_point / 'certs/BUNDLE_VERSION.txt').is_file():
+                bundle_ver = (mount_point / 'certs/BUNDLE_VERSION.txt').read_text(encoding='utf-8', errors='replace').strip()
+            meta = {
+                'product': kv.get('Product', 'Virtual Aero Glass Guest Tools'),
+                'driver_package': kv.get('DriverPackage', ''),
+                'driver_ver': dv,
+                'driver_version': dotted,
+                'agent_version': kv.get('AgentVersion', '1.0'),
+                'root_cert_bundle_version': bundle_ver,
+            }
+            if 'RootCertCount' in kv and kv['RootCertCount'].isdigit():
+                meta['root_cert_count'] = int(kv['RootCertCount'])
             out_json.write_text(
-                json.dumps({
-                    'product': kv.get('Product', 'Virtual Aero Glass Guest Tools'),
-                    'driver_package': kv.get('DriverPackage', ''),
-                    'driver_ver': dv,
-                    'driver_version': dotted,
-                    'agent_version': kv.get('AgentVersion', '1.0'),
-                }, indent=2) + '\n',
+                json.dumps(meta, indent=2) + '\n',
                 encoding='utf-8',
             )
     finally:
@@ -255,6 +262,7 @@ def main() -> int:
     parser.add_argument('--tools-version-json', type=Path, help='Existing GuestToolsVersion.json path')
     parser.add_argument('--win7-drivers', type=Path, help='Signed Win7 pkgNNNNN directory for ISO build')
     parser.add_argument('--win7-agent', type=Path, help='vag-agent.exe path for ISO build')
+    parser.add_argument('--win7-setup', type=Path, help='Setup.exe path for ISO build')
     parser.add_argument('--without-guest-tools', action='store_true')
     parser.add_argument('--signing-identity', default='-')
     args = parser.parse_args()
@@ -355,6 +363,13 @@ def main() -> int:
                 cmd += ['--drivers', str(args.win7_drivers)]
             if args.win7_agent:
                 cmd += ['--agent', str(args.win7_agent)]
+            setup_candidate = args.win7_setup
+            if setup_candidate is None and args.win7_agent:
+                sibling_setup = args.win7_agent.resolve().parent / 'Setup.exe'
+                if sibling_setup.is_file():
+                    setup_candidate = sibling_setup
+            if setup_candidate is not None and setup_candidate.is_file():
+                cmd += ['--setup', str(setup_candidate)]
             subprocess.run(cmd, check=True)
 
     # Verify zero external /opt/homebrew or checkout references

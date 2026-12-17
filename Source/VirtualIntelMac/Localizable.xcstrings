@@ -14255,13 +14255,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run InstallTools.bat as Administrator to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting)."
+            "value" : "Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting). You can also run tools\\InstallTools.bat as Administrator."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请在Windows资源管理器中打开Virtual Aero Glass Tools光驱，并以管理员身份运行InstallTools.bat，以安装WDDM显卡驱动、证书及宿客协同功能（剪贴板、共享文件夹、IP上报）。"
+            "value" : "请在Windows资源管理器中打开Virtual Aero Glass Tools光驱并运行Setup.exe，以安装WDDM显卡驱动、证书及宿客协同功能（剪贴板、共享文件夹、IP上报）。也可选择以管理员身份运行tools\\InstallTools.bat。"
           }
         }
       }
@@ -30329,19 +30329,19 @@
       }
     },
     "session.tls.agent-not-connected.detail" : {
-      "comment" : "VIMSession.m: Connect the Guest Tools CD to run InstallTLSFix.bat as Administrator in Windows, or install Guest Tools first to configure Modern HTTPS automatically.",
+      "comment" : "VIMSession.m: Connect the Guest Tools CD and run Setup.exe in Windows (or tools\\InstallTLSFix.bat as Administrator) to configure Modern HTTPS automatically.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connect the Guest Tools CD to run InstallTLSFix.bat as Administrator in Windows, or install Guest Tools first to configure Modern HTTPS automatically."
+            "value" : "Connect the Guest Tools CD and run Setup.exe in Windows (or tools\\InstallTLSFix.bat as Administrator) to configure Modern HTTPS automatically."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请连接客户机工具光盘并在Windows中以管理员身份运行InstallTLSFix.bat，或先安装客户机工具以自动配置现代HTTPS。"
+            "value" : "请连接客户机工具光盘并在Windows中运行Setup.exe（或以管理员身份运行tools\\InstallTLSFix.bat），以自动配置现代HTTPS。"
           }
         }
       }
@@ -30425,13 +30425,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@\n\nYou can mount the Guest Tools CD and run InstallTLSFix.bat as Administrator inside Windows."
+            "value" : "%@\n\nYou can mount the Guest Tools CD and run Setup.exe (or tools\\InstallTLSFix.bat as Administrator) inside Windows."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@\n\n你可以挂载客户机工具光盘，并在Windows中以管理员身份运行InstallTLSFix.bat。"
+            "value" : "%@\n\n你可以挂载客户机工具光盘，并在Windows中运行Setup.exe（或以管理员身份运行tools\\InstallTLSFix.bat）。"
           }
         }
       }
@@ -30473,19 +30473,19 @@
       }
     },
     "session.tls.manual-instructions" : {
-      "comment" : "VIMSession.m: Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run InstallTLSFix.bat as Administrator to enable TLS 1.2 and update trusted root certificates.",
+      "comment" : "VIMSession.m: Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe (or tools\\InstallTLSFix.bat as Administrator) to enable TLS 1.2 and update trusted root certificates.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run InstallTLSFix.bat as Administrator to enable TLS 1.2 and update trusted root certificates."
+            "value" : "Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe (or tools\\InstallTLSFix.bat as Administrator) to enable TLS 1.2 and update trusted root certificates."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在Windows资源管理器中打开Virtual Aero Glass Tools光驱，并以管理员身份运行InstallTLSFix.bat以启用TLS 1.2并更新受信任的根证书。"
+            "value" : "在Windows资源管理器中打开Virtual Aero Glass Tools光驱并运行Setup.exe（或以管理员身份运行tools\\InstallTLSFix.bat），以启用TLS 1.2并更新受信任的根证书。"
           }
         }
       }
@@ -31624,6 +31624,150 @@
         }
       }
     },
+    "winagent.restart-timeout" : {
+      "comment" : "VIMWindowsGuestAgent.m: Windows Guest Agent restart timed out",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Guest Agent restart timed out"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows客户机代理重启超时"
+          }
+        }
+      }
+    },
+    "winagent.restart-failed" : {
+      "comment" : "VIMWindowsGuestAgent.m: Windows could not restart automatically.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows could not restart automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法自动重启Windows。"
+          }
+        }
+      }
+    },
+    "session.perf.hz" : {
+      "comment" : "VIMSession.m: %lu Hz",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu Hz"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu Hz"
+          }
+        }
+      }
+    },
+    "session.perf.fps-value" : {
+      "comment" : "VIMSession.m: %lu FPS",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu FPS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu FPS"
+          }
+        }
+      }
+    },
+    "session.perf.frame-time-hz" : {
+      "comment" : "VIMSession.m: %.1f / %.1f ms · %lu Hz",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%.1f / %.1f ms · %lu Hz"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%.1f / %.1f ms · %lu Hz"
+          }
+        }
+      }
+    },
+    "session.perf.vcpu-count" : {
+      "comment" : "VIMSession.m: %lu vCPU",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu vCPU"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu核vCPU"
+          }
+        }
+      }
+    },
+    "session.perf.vcpu-backend" : {
+      "comment" : "VIMSession.m: %lu vCPU · %@",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu vCPU · %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu核vCPU · %@"
+          }
+        }
+      }
+    },
+    "session.perf.gpu-neptune-detail" : {
+      "comment" : "VIMSession.m: %@ · D3D8–D3D11 / Aero Glass · 2 GB VRAM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · D3D8–D3D11 / Aero Glass · 2 GB VRAM"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · D3D8–D3D11 / Aero Glass · 2 GB显存"
+          }
+        }
+      }
+    },
     "settings.scaling-filter.auto" : {
       "comment" : "VIMMachineSettings.m / VIMMenuController.m: Automatic (%@)",
       "extractionState" : "manual",
@@ -31673,7 +31817,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FSR 1.0（EASU + RCAS）"
+            "value" : "FSR 1.0 (EASU + RCAS)"
           }
         }
       }
@@ -31854,6 +31998,816 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "无法自动注销Windows。"
+          }
+        }
+      }
+    },
+    "menu.update-guest-tools" : {
+      "comment" : "VIMMenuController.m: Update Guest Tools…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update Guest Tools…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新客户机工具…"
+          }
+        }
+      }
+    },
+    "session.guest-tools-banner.update-title" : {
+      "comment" : "VIMSession.m: Guest Tools Update Available",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guest Tools Update Available"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "客户机工具可用更新"
+          }
+        }
+      }
+    },
+    "session.guest-tools-banner.update-detail" : {
+      "comment" : "VIMSession.m: Virtual Aero Glass Guest Tools %@ (driver %@) is ready to install.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass Guest Tools %@ (driver %@) is ready to install."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新版Virtual Aero Glass客户机工具 %@（驱动 %@）已就绪，可供安装。"
+          }
+        }
+      }
+    },
+    "session.guest-tools-banner.update-action" : {
+      "comment" : "VIMSession.m: Update Guest Tools…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update Guest Tools…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新客户机工具…"
+          }
+        }
+      }
+    },
+    "session.banner.restart-now" : {
+      "comment" : "VIMSession.m: Restart Now",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart Now"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "立即重启"
+          }
+        }
+      }
+    },
+    "session.perf.title" : {
+      "comment" : "VIMSession.m: Performance Monitor",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Performance Monitor"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "性能监视器"
+          }
+        }
+      }
+    },
+    "session.perf.status.running" : {
+      "comment" : "VIMSession.m: Active",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Active"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "运行中"
+          }
+        }
+      }
+    },
+    "session.perf.status.idle" : {
+      "comment" : "VIMSession.m: Idle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Idle"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "空闲"
+          }
+        }
+      }
+    },
+    "session.perf.status.paused" : {
+      "comment" : "VIMSession.m: Paused",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Paused"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已暂停"
+          }
+        }
+      }
+    },
+    "session.perf.pin" : {
+      "comment" : "VIMSession.m: Keep Performance Monitor Open",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep Performance Monitor Open"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保持性能监视器打开"
+          }
+        }
+      }
+    },
+    "session.perf.unpin" : {
+      "comment" : "VIMSession.m: Unpin Performance Monitor",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unpin Performance Monitor"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消固定性能监视器"
+          }
+        }
+      }
+    },
+    "session.perf.kpi.fps" : {
+      "comment" : "VIMSession.m: Frame Rate",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Frame Rate"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帧率"
+          }
+        }
+      }
+    },
+    "session.perf.kpi.cpu" : {
+      "comment" : "VIMSession.m: Host CPU",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Host CPU"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "宿主机CPU"
+          }
+        }
+      }
+    },
+    "session.perf.kpi.memory" : {
+      "comment" : "VIMSession.m: Host Memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Host Memory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "宿主机内存"
+          }
+        }
+      }
+    },
+    "session.perf.kpi.vm-ram" : {
+      "comment" : "VIMSession.m: %.0f GB VM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%.0f GB VM"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%.0f GB虚拟机"
+          }
+        }
+      }
+    },
+    "session.perf.row.display" : {
+      "comment" : "VIMSession.m: Display",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Display"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示"
+          }
+        }
+      }
+    },
+    "session.perf.row.graphics" : {
+      "comment" : "VIMSession.m: Graphics",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Graphics"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图形"
+          }
+        }
+      }
+    },
+    "session.perf.row.processor" : {
+      "comment" : "VIMSession.m: Processor",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Processor"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "处理器"
+          }
+        }
+      }
+    },
+    "session.perf.row.guest-tools" : {
+      "comment" : "VIMSession.m: Guest Tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guest Tools"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "客户机工具"
+          }
+        }
+      }
+    },
+    "session.perf.tools.connected" : {
+      "comment" : "VIMSession.m: Connected · Driver %@ · Agent %@",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connected · Driver %@ · Agent %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已连接 · 驱动 %@ · 代理 %@"
+          }
+        }
+      }
+    },
+    "session.perf.tools.offline-installed" : {
+      "comment" : "VIMSession.m: Offline · Last seen %@ / %@",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Offline · Last seen %@ / %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "离线 · 上次记录 %@ / %@"
+          }
+        }
+      }
+    },
+    "session.perf.tools.not-installed" : {
+      "comment" : "VIMSession.m: Not connected",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not connected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未连接"
+          }
+        }
+      }
+    },
+    "session.perf.scaler.metalfx" : {
+      "comment" : "VIMSession.m: MetalFX",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX"
+          }
+        }
+      }
+    },
+    "session.perf.scaler.fsr1" : {
+      "comment" : "VIMSession.m: FSR 1.0",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FSR 1.0"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FSR 1.0"
+          }
+        }
+      }
+    },
+    "session.perf.scaler.linear" : {
+      "comment" : "VIMSession.m: Linear",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linear"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "线性"
+          }
+        }
+      }
+    },
+    "session.perf.scaler.nearest" : {
+      "comment" : "VIMSession.m: Nearest",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nearest"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最近邻"
+          }
+        }
+      }
+    },
+    "settings.input.relative-mouse-raw" : {
+      "comment" : "VIMMachineSettings.m: Disable macOS pointer acceleration in Relative Mouse mode",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable macOS pointer acceleration in Relative Mouse mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在相对鼠标模式下禁用macOS指针加速"
+          }
+        }
+      }
+    },
+    "settings.input.relative-mouse-raw-description" : {
+      "comment" : "VIMMachineSettings.m: Uses raw unaccelerated mouse input for 1:1 Windows feel and games. Trackpads continue using macOS gestures.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uses raw unaccelerated mouse input for 1:1 Windows feel and games. Trackpads continue using macOS gestures."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用未加速的原始鼠标输入，以获得1:1原生Windows手感和游戏体验。触控板仍继续使用macOS手势。"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https-title" : {
+      "comment" : "VIMMachineSettings.m: Modern HTTPS (TLS 1.2 & Root CA)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modern HTTPS (TLS 1.2 & Root CA)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "现代HTTPS（TLS 1.2与根证书）"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https.status.enabled" : {
+      "comment" : "VIMMachineSettings.m: Enabled (TLS 1.2 & Root CAs up to date)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enabled (TLS 1.2 & Root CAs up to date)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已启用（TLS 1.2与根证书均为最新）"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https.status.outdated" : {
+      "comment" : "VIMMachineSettings.m: Enabled — newer Root CAs available",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enabled — newer Root CAs available"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已启用 — 有新版根证书可更新"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https.status.reboot" : {
+      "comment" : "VIMMachineSettings.m: Configured — restart Windows to activate",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configured — restart Windows to activate"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已配置 — 请重启Windows以生效"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https.status.win7-kb" : {
+      "comment" : "VIMMachineSettings.m: Enabled for apps — install KB3140245 for WinHTTP TLS 1.2",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enabled for apps — install KB3140245 for WinHTTP TLS 1.2"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已对应用启用 — 如需WinHTTP支持TLS 1.2，请安装KB3140245"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https.status.vista-kb" : {
+      "comment" : "VIMMachineSettings.m: Root CAs updated — Vista requires KB4019276 for TLS 1.2",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Root CAs updated — Vista requires KB4019276 for TLS 1.2"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已更新根证书 — Vista需要安装KB4019276才能启用TLS 1.2"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https.status.not-configured" : {
+      "comment" : "VIMMachineSettings.m: Not configured (configured automatically by Guest Tools)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not configured (configured automatically by Guest Tools)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未配置（将由客户机工具自动配置）"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https.action.enable" : {
+      "comment" : "VIMMachineSettings.m: Enable Modern HTTPS…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable Modern HTTPS…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用现代HTTPS…"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https.action.update-certs" : {
+      "comment" : "VIMMachineSettings.m: Update Root CAs",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update Root CAs"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新根证书"
+          }
+        }
+      }
+    },
+    "settings.network.modern-https.action.restart" : {
+      "comment" : "VIMMachineSettings.m: Restart Windows",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启Windows"
+          }
+        }
+      }
+    },
+    "settings.guest-tools.title" : {
+      "comment" : "VIMMachineSettings.m: Guest Tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guest Tools"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "客户机工具"
+          }
+        }
+      }
+    },
+    "settings.guest-tools.status.connected" : {
+      "comment" : "VIMMachineSettings.m: Connected · Driver %@ · Agent %@",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connected · Driver %@ · Agent %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已连接 · 驱动 %@ · 代理 %@"
+          }
+        }
+      }
+    },
+    "settings.guest-tools.status.installed" : {
+      "comment" : "VIMMachineSettings.m: Installed · Driver %@ · Agent %@",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installed · Driver %@ · Agent %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已安装 · 驱动 %@ · 代理 %@"
+          }
+        }
+      }
+    },
+    "settings.guest-tools.status.update" : {
+      "comment" : "VIMMachineSettings.m: Update available · Driver %@ · Agent %@",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update available · Driver %@ · Agent %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有可用更新 · 驱动 %@ · 代理 %@"
+          }
+        }
+      }
+    },
+    "settings.guest-tools.status.not-installed" : {
+      "comment" : "VIMMachineSettings.m: Not installed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not installed"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未安装"
+          }
+        }
+      }
+    },
+    "settings.guest-tools.action.install" : {
+      "comment" : "VIMMachineSettings.m: Install Guest Tools…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Guest Tools…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装客户机工具…"
+          }
+        }
+      }
+    },
+    "settings.guest-tools.action.update" : {
+      "comment" : "VIMMachineSettings.m: Update Guest Tools…",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update Guest Tools…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新客户机工具…"
           }
         }
       }

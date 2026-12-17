@@ -50,9 +50,24 @@ int main(void) { @autoreleasepool {
     assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"metalfx"}) isEqual:@"metalfx"]);
     assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"fsr1"}) isEqual:@"fsr1"]);
     assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@YES,@"DisplayScalingFilter":@"fsr1"}) isEqual:@"fsr1"]);
+    // VIMAutomaticDisplayScalingFilter must ignore explicit manual overrides (fsr1, linear, nearest, metalfx).
+    NSArray<NSString *> *overrides=@[@"auto",@"fsr1",@"linear",@"nearest",@"metalfx"];
+    for(NSString *override in overrides) {
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@YES,@"DisplayScalingFilter":override},YES) isEqual:@"metalfx"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@YES,@"DisplayScalingFilter":override},NO) isEqual:@"linear"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@NO,@"DisplayScalingFilter":override},YES) isEqual:@"nearest"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@NO,@"DisplayScalingFilter":override},NO) isEqual:@"nearest"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"vista",@"RetinaEnabled":@YES,@"DisplayScalingFilter":override},YES) isEqual:@"metalfx"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"vista",@"RetinaEnabled":@YES,@"DisplayScalingFilter":override},NO) isEqual:@"linear"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"vista",@"RetinaEnabled":@NO,@"DisplayScalingFilter":override},YES) isEqual:@"nearest"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"mojave",@"DisplayScalingFilter":override},YES) isEqual:@"linear"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"mojave",@"DisplayScalingFilter":override},NO) isEqual:@"linear"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"snowleopard",@"DisplayScalingFilter":override},YES) isEqual:@"nearest"]);
+        assert([VIMAutomaticDisplayScalingFilter(@{@"Guest":@"snowleopard",@"DisplayScalingFilter":override},NO) isEqual:@"nearest"]);
+    }
     assert(VIMDisplayFSRSharpness(@{})==50);
     assert(VIMDisplayFSRSharpness(@{@"DisplayFSRSharpness":@0})==0);
     assert(VIMDisplayFSRSharpness(@{@"DisplayFSRSharpness":@120})==100);
-    puts("PASS: pre-HiDPI guests default to Scaled/Nearest; Win7 defaults to 60Hz/Auto filter; explicit filters (including FSR 1.0) do not auto-change");
+    puts("PASS: pre-HiDPI guests default to Scaled/Nearest; Win7 defaults to 60Hz/Auto filter; VIMAutomaticDisplayScalingFilter ignores explicit overrides");
     return 0;
 }}

@@ -73,7 +73,7 @@ def detect_default_agent_version(source: Path) -> str:
         m = re.search(r'kAgentVersion\s*=\s*"([^"]+)"', agent_cpp.read_text(encoding='utf-8', errors='replace'))
         if m:
             return m.group(1).strip()
-    return '1.3'
+    return '1.4'
 
 
 PEM_CERT_RE = re.compile(
@@ -138,6 +138,25 @@ def stage_root_certs(cert_source: Path, dest_dir: Path) -> int:
     return count
 
 
+def compute_root_cert_bundle_version(certs_dir: Path) -> str:
+    """Compute deterministic 16-char SHA-256 hex digest over all staged Root CA files."""
+    if not certs_dir.is_dir():
+        return ''
+    cert_files = sorted(
+        p for p in certs_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in ('.sst', '.cer', '.crt')
+    )
+    if not cert_files:
+        return ''
+    h = hashlib.sha256()
+    for p in cert_files:
+        h.update(p.name.encode('utf-8'))
+        h.update(b'\0')
+        h.update(p.read_bytes())
+        h.update(b'\0')
+    return h.hexdigest()[:16]
+
+
 def write_crlf_file(src: Path | None, dst: Path, text: str | None = None) -> None:
     content = src.read_text(encoding='utf-8') if src is not None else (text or '')
     normalized = content.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '\r\n')
@@ -154,6 +173,8 @@ def main() -> int:
                         help='Path to x64 vag-agent.exe')
     parser.add_argument('--agent-x86', type=Path, default=win7_dir / 'agent/vag-agent-x86.exe',
                         help='Path to x86 vag-agent-x86.exe')
+    parser.add_argument('--setup', type=Path, default=None,
+                        help='Path to Setup.exe GUI installer (defaults to Source/Build/Win7-Drivers/agent/Setup.exe if present)')
     parser.add_argument('--agent-version', default=detect_default_agent_version(source),
                         help='Agent semantic version recorded in VERSION.txt')
     parser.add_argument('--version-json-out', type=Path,
@@ -193,9 +214,20 @@ def main() -> int:
     if agent_exe_x86 is not None and not agent_exe_x86.is_file():
         agent_exe_x86 = None
 
+    setup_exe: Path | None = None
+    if args.setup is not None:
+        setup_exe = args.setup.resolve()
+        if not setup_exe.is_file():
+            raise FileNotFoundError(f'Missing Windows Guest Tools Setup executable: {setup_exe}')
+    else:
+        default_setup = (win7_dir / 'agent/Setup.exe').resolve()
+        if default_setup.is_file():
+            setup_exe = default_setup
+
     tools_src = source / 'tools/WinGuestTools'
     install_bat = tools_src / 'InstallTools.bat'
     tls_fix_bat = tools_src / 'InstallTLSFix.bat'
+    autorun_inf = tools_src / 'autorun.inf'
     readme_txt = tools_src / 'README.txt'
     if not install_bat.is_file() or not readme_txt.is_file():
         raise FileNotFoundError(f'Missing installer scripts in {tools_src}')
@@ -215,6 +247,7 @@ def main() -> int:
     output_iso.parent.mkdir(parents=True, exist_ok=True)
 
     root_cert_count = 0
+    root_cert_bundle_version = ''
     with tempfile.TemporaryDirectory(prefix='vag-tools-iso-') as tmp:
         stage = Path(tmp) / 'VAG_TOOLS'
         (stage / 'drivers/viogpu3d').mkdir(parents=True)
@@ -222,6 +255,7 @@ def main() -> int:
             (stage / 'drivers/viogpu3d-x86').mkdir(parents=True)
         (stage / 'agent').mkdir(parents=True)
         (stage / 'cert').mkdir(parents=True)
+        (stage / 'tools').mkdir(parents=True)
 
         for name in REQUIRED_DRIVER_FILES:
             shutil.copy2(driver_dir / name, stage / 'drivers/viogpu3d' / name)
@@ -233,15 +267,25 @@ def main() -> int:
         shutil.copy2(agent_exe, stage / 'agent/vag-agent.exe')
         if agent_exe_x86 is not None:
             shutil.copy2(agent_exe_x86, stage / 'agent/vag-agent-x86.exe')
-        write_crlf_file(install_bat, stage / 'InstallTools.bat')
+
+        if setup_exe is not None:
+            shutil.copy2(setup_exe, stage / 'Setup.exe')
+            if autorun_inf.is_file():
+                write_crlf_file(autorun_inf, stage / 'autorun.inf')
+
+        write_crlf_file(install_bat, stage / 'tools/InstallTools.bat')
         if tls_fix_bat.is_file():
-            write_crlf_file(tls_fix_bat, stage / 'InstallTLSFix.bat')
+            write_crlf_file(tls_fix_bat, stage / 'tools/InstallTLSFix.bat')
         write_crlf_file(readme_txt, stage / 'README.txt')
 
         extract_cert_from_cat(driver_dir / 'viogpu3d.cat', stage / 'cert/WDKTestCert.cer')
 
         if root_cert_source is not None:
             root_cert_count = stage_root_certs(root_cert_source, stage / 'certs')
+            if root_cert_count > 0:
+                root_cert_bundle_version = compute_root_cert_bundle_version(stage / 'certs')
+                if root_cert_bundle_version:
+                    write_crlf_file(None, stage / 'certs/BUNDLE_VERSION.txt', root_cert_bundle_version + '\n')
 
         driver_ver = parse_driver_version(driver_dir / 'viogpu3d.inf')
         driver_dotted = driver_ver.split(',', 1)[1].strip() if ',' in driver_ver else driver_ver
@@ -252,10 +296,15 @@ def main() -> int:
             'Agent=vag-agent.exe',
             f'AgentVersion={args.agent_version}',
         ]
+        if setup_exe is not None:
+            version_lines.append('Setup=Setup.exe')
+        version_lines.append('Installer=tools/InstallTools.bat')
         if tls_fix_bat.is_file():
-            version_lines.append('TLSFix=InstallTLSFix.bat')
+            version_lines.append('TLSFix=tools/InstallTLSFix.bat')
         if root_cert_count > 0:
             version_lines.append(f'RootCertCount={root_cert_count}')
+        if root_cert_bundle_version:
+            version_lines.append(f'RootCertBundleVersion={root_cert_bundle_version}')
         if driver_dir_x86 is not None:
             driver_ver_x86 = parse_driver_version(driver_dir_x86 / 'viogpu3d.inf')
             version_lines.extend([
@@ -290,12 +339,17 @@ def main() -> int:
             'driver_version': driver_dotted,
             'agent_version': args.agent_version,
             'root_cert_count': root_cert_count,
+            'root_cert_bundle_version': root_cert_bundle_version,
         }
         vjson = args.version_json_out.resolve()
         vjson.parent.mkdir(parents=True, exist_ok=True)
         vjson.write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
 
-    print(f'Built Guest Tools ISO ({driver_dir.name}, certs={root_cert_count}): {output_iso} ({output_iso.stat().st_size} bytes)')
+    print(
+        f'Built Guest Tools ISO ({driver_dir.name}, setup={"yes" if setup_exe else "no"}, '
+        f'certs={root_cert_count}, bundle={root_cert_bundle_version or "none"}): '
+        f'{output_iso} ({output_iso.stat().st_size} bytes)'
+    )
     return 0
 
 

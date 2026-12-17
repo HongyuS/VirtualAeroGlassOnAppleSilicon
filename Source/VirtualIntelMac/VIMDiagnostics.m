@@ -190,9 +190,9 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
                 NSArray *keys=@[@"Guest",@"CPUCount",@"MemoryMiB",@"DiskGiB",@"CPUBackend",@"X87Mode",
                     @"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayMetalFXSharpness",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DynamicResolutionEnabled",
                     @"WindowsGPU",@"NeptuneBackend",
-                    @"NetworkConnected",@"NetworkMode",@"BridgeInterface",
+                    @"NetworkConnected",@"NetworkMode",@"BridgeInterface",@"ModernHTTPSEnabled",
                     @"AudioEnabled",@"AudioOutputDevice",@"AudioInputDevice",
-                    @"PassPowerStatus",@"ClipboardEnabled",@"SharedFolders"];
+                    @"RelativeMouseRawInput",@"PassPowerStatus",@"ClipboardEnabled",@"GuestToolsFirstRunPromptDismissed",@"SharedFolders"];
                 NSArray *records=@[@"GuestStatus.plist",@"GuestInstallation.plist",@"GuestPreparation.plist",@"GuestToolsStatus.plist"];
                 NSArray *reportKeys=@[@"Phase",@"Guest",@"ProductVersion",@"ProductBuildVersion",@"KernelBuild",@"DesktopRunning",@"SetupComplete",@"RebootRequired",@"ProtocolVersion",@"AgentVersion",@"DriverVersion",@"UpdatedAt",@"Error",@"Message"];
                 NSUInteger index=0;

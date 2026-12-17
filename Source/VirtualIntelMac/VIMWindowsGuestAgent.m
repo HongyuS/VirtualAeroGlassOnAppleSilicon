@@ -43,7 +43,15 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 @property(nonatomic, readwrite, copy, nullable) NSString *driverVersion;
 @property(nonatomic, readwrite) NSInteger guestDPI;
 @property(nonatomic, readwrite) NSInteger guestActiveDPI;
+@property(nonatomic, readwrite, copy, nullable) NSString *guestOSVersion;
+@property(nonatomic, readwrite) NSInteger guestOSBuild;
 @property(nonatomic, readwrite) BOOL guestTLS12Enabled;
+@property(nonatomic, readwrite) BOOL guestTLS12RegistryEnabled;
+@property(nonatomic, readwrite) BOOL guestKB3140245Present;
+@property(nonatomic, readwrite) BOOL guestKB4019276Present;
+@property(nonatomic, readwrite) BOOL guestTLSRebootRequired;
+@property(nonatomic, readwrite, copy, nullable) NSString *guestRootCertBundleVersion;
+@property(nonatomic, readwrite) BOOL guestInstallerRunning;
 
 @property(copy) NSString *socketPath;
 @property NSInputStream *input;
@@ -59,6 +67,8 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 @property BOOL lastExchangeAllowedState;
 @property NSTimeInterval lastPingSent;
 @property NSTimeInterval lastPongReceived;
+@property NSTimeInterval lastReconnectAttemptUptime;
+@property NSTimeInterval lastStatusProbeUptime;
 @property int64_t pingSeq;
 @property BOOL awaitingPong;
 @property NSUInteger clipSentCount;
@@ -67,6 +77,8 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 @property int64_t lastClockDriftMs;
 
 @property(copy, nullable) void (^pendingShutdownCompletion)(NSError *_Nullable);
+@property(copy, nullable) void (^pendingRestartCompletion)(BOOL, NSString *_Nullable);
+@property uint64_t restartSeq;
 @property(copy, nullable) void (^pendingMountCompletion)(BOOL, NSString *_Nullable);
 @property(copy, nullable) void (^pendingClockSyncCompletion)(BOOL, int64_t, NSString *_Nullable);
 @property uint64_t clockSyncSeq;
@@ -104,7 +116,15 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         @"DriverVersion": self.driverVersion ?: @"",
         @"GuestDPI": @(self.guestDPI),
         @"GuestActiveDPI": @(self.guestActiveDPI),
+        @"GuestOSVersion": self.guestOSVersion ?: @"",
+        @"GuestOSBuild": @(self.guestOSBuild),
         @"GuestTLS12Enabled": @(self.guestTLS12Enabled),
+        @"GuestTLS12RegistryEnabled": @(self.guestTLS12RegistryEnabled),
+        @"GuestKB3140245Present": @(self.guestKB3140245Present),
+        @"GuestKB4019276Present": @(self.guestKB4019276Present),
+        @"GuestTLSRebootRequired": @(self.guestTLSRebootRequired),
+        @"GuestRootCertBundleVersion": self.guestRootCertBundleVersion ?: @"",
+        @"GuestInstallerRunning": @(self.guestInstallerRunning),
         @"ClipboardSent": @(self.clipSentCount),
         @"ClipboardReceived": @(self.clipRecvCount),
         @"ActiveDrops": @(self.pendingDrops.count),
@@ -122,10 +142,9 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     }
 }
 
-- (BOOL)startWithSocketPath:(NSString *)path error:(NSError **)error {
-    NSAssert(NSThread.isMainThread, @"Windows guest agent is main-thread owned");
+- (BOOL)connectSocketWithError:(NSError **)error {
     if (self.input) return YES;
-    self.socketPath = path;
+    NSString *path = self.socketPath;
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     if (!path.isAbsolutePath || [path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= sizeof(address.sun_path)) {
         if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
@@ -133,10 +152,15 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     }
     strlcpy(address.sun_path, path.fileSystemRepresentation, sizeof(address.sun_path));
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
-        connect(fd, (struct sockaddr *)&address, sizeof(address))) {
+    if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
         int saved = errno;
         if (fd >= 0) close(fd);
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:saved userInfo:nil];
+        return NO;
+    }
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0 && errno != EINPROGRESS) {
+        int saved = errno;
+        close(fd);
         if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:saved userInfo:nil];
         return NO;
     }
@@ -147,6 +171,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         if (readStream) CFRelease(readStream);
         if (writeStream) CFRelease(writeStream);
         close(fd);
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil];
         return NO;
     }
     CFReadStreamSetProperty(readStream, kCFStreamPropertyShouldCloseNativeSocket, kCFBooleanTrue);
@@ -162,14 +187,33 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         [stream scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         [stream open];
     }
-
-    [self.timer invalidate];
-    __weak VIMWindowsGuestAgent *weakSelf = self;
-    self.timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
-        [weakSelf tick];
-    }];
-    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
+    self.lastStatusProbeUptime = NSProcessInfo.processInfo.systemUptime;
     [self sendMessage:@{@"type": @"query-status"}];
+    return YES;
+}
+
+- (BOOL)startWithSocketPath:(NSString *)path error:(NSError **)error {
+    NSAssert(NSThread.isMainThread, @"Windows guest agent is main-thread owned");
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    if (!path.isAbsolutePath || [path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= sizeof(address.sun_path)) {
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
+        return NO;
+    }
+    self.socketPath = path;
+    if (!self.timer) {
+        __weak VIMWindowsGuestAgent *weakSelf = self;
+        self.timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            [weakSelf tick];
+        }];
+        [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
+    }
+    if (self.input) return YES;
+    self.lastReconnectAttemptUptime = NSProcessInfo.processInfo.systemUptime;
+    // Initial connect() may legitimately see ENOENT/ECONNREFUSED while QEMU is
+    // still creating the COM2 UNIX socket; keep the timer running so tick()
+    // retries automatically every 2s.
+    [self connectSocketWithError:nil];
     return YES;
 }
 
@@ -196,6 +240,11 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         void (^cb)(NSError *) = self.pendingShutdownCompletion;
         self.pendingShutdownCompletion = nil;
         cb([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:1 userInfo:@{NSLocalizedDescriptionKey: reason}]);
+    }
+    if (self.pendingRestartCompletion) {
+        void (^cb)(BOOL, NSString *) = self.pendingRestartCompletion;
+        self.pendingRestartCompletion = nil;
+        cb(NO, reason);
     }
     if (self.pendingMountCompletion) {
         void (^cb)(BOOL, NSString *) = self.pendingMountCompletion;
@@ -392,6 +441,31 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
             cb([NSError errorWithDomain:@"VirtualAeroGlass.WinAgent" code:3 userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"winagent.shutdown-timeout", @"Windows Guest Agent shutdown timed out")}]);
         }
     });
+}
+
+- (void)requestRestartWithCompletion:(void (^_Nullable)(BOOL, NSString *_Nullable))completion {
+    if (!self.connected) {
+        if (completion) completion(NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    uint64_t seq = ++self.restartSeq;
+    self.pendingRestartCompletion = completion;
+    if (![self sendMessage:@{@"type": @"restart"}]) {
+        self.pendingRestartCompletion = nil;
+        if (completion) completion(NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (completion) {
+        __weak VIMWindowsGuestAgent *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            VIMWindowsGuestAgent *s = weakSelf;
+            if (s && s.restartSeq == seq && s.pendingRestartCompletion) {
+                void (^cb)(BOOL, NSString *) = s.pendingRestartCompletion;
+                s.pendingRestartCompletion = nil;
+                cb(NO, VIMLocalized(@"winagent.restart-timeout", @"Windows Guest Agent restart timed out"));
+            }
+        });
+    }
 }
 
 - (void)syncSharedFoldersURL:(nullable NSString *)url enabled:(BOOL)enabled completion:(void (^_Nullable)(BOOL, NSString *_Nullable))completion {
@@ -678,28 +752,41 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 }
 
 - (void)tick {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (!self.input) {
-        if (self.socketPath.length) {
-            [self startWithSocketPath:self.socketPath error:nil];
+        if (self.socketPath.length && (now - self.lastReconnectAttemptUptime) >= 2.0) {
+            self.lastReconnectAttemptUptime = now;
+            [self connectSocketWithError:nil];
         }
         return;
     }
-    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (self.connected) {
-        if (self.outgoing.length || self.inlineDropQueue.count) {
+    if (!self.connected) {
+        if (self.outgoing.length) {
             [self flush];
         }
-        [self checkPendingDropTimeoutsAtUptime:now];
-        if (self.awaitingPong && (now - self.lastPingSent) >= 15.0) {
-            self.connected = NO;
-            self.awaitingPong = NO;
-            [self failAllPendingOperationsWithReason:VIMLocalized(@"winagent.disconnected", @"Windows Guest Agent disconnected")];
-            if (self.statusDidChange) self.statusDidChange();
-        } else if (!self.awaitingPong && (now - self.lastPongReceived) >= 10.0) {
-            self.awaitingPong = YES;
-            self.lastPingSent = now;
-            [self sendMessage:@{@"type": @"ping", @"seq": @(++self.pingSeq)}];
+        if ((now - self.lastStatusProbeUptime) >= 2.0) {
+            self.lastStatusProbeUptime = now;
+            if (self.outgoing.length == 0) {
+                [self sendMessage:@{@"type": @"query-status"}];
+            }
         }
+        return;
+    }
+    if (self.outgoing.length || self.inlineDropQueue.count) {
+        [self flush];
+    }
+    [self checkPendingDropTimeoutsAtUptime:now];
+    if (self.awaitingPong && (now - self.lastPingSent) >= 15.0) {
+        self.connected = NO;
+        self.awaitingPong = NO;
+        self.lastStatusProbeUptime = now;
+        [self failAllPendingOperationsWithReason:VIMLocalized(@"winagent.disconnected", @"Windows Guest Agent disconnected")];
+        if (self.statusDidChange) self.statusDidChange();
+        return;
+    } else if (!self.awaitingPong && (now - self.lastPongReceived) >= 10.0) {
+        self.awaitingPong = YES;
+        self.lastPingSent = now;
+        [self sendMessage:@{@"type": @"ping", @"seq": @(++self.pingSeq)}];
     }
 
     if (!self.connected || ![self allowed]) return;
@@ -726,6 +813,66 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     }
 }
 
+- (void)applyCommonTelemetryFromMessage:(NSDictionary *)msg {
+    if ([msg[@"os"] isKindOfClass:NSString.class] && [msg[@"os"] length]) {
+        self.guestOS = msg[@"os"];
+    }
+    if ([msg[@"user"] isKindOfClass:NSString.class] && [msg[@"user"] length]) {
+        self.guestUser = msg[@"user"];
+    }
+    if ([msg[@"hostname"] isKindOfClass:NSString.class] && [msg[@"hostname"] length]) {
+        self.guestHostname = msg[@"hostname"];
+    }
+    NSString *agentVer = [msg[@"agentVersion"] isKindOfClass:NSString.class] ? msg[@"agentVersion"] :
+        ([msg[@"version"] isKindOfClass:NSString.class] ? msg[@"version"] : nil);
+    if (agentVer.length) {
+        self.agentVersion = agentVer;
+    }
+    if ([msg[@"driverVersion"] isKindOfClass:NSString.class]) {
+        NSString *drvVer = msg[@"driverVersion"];
+        self.driverVersion = drvVer.length ? drvVer : nil;
+    }
+    if ([msg[@"osVersion"] isKindOfClass:NSString.class]) {
+        NSString *osVer = msg[@"osVersion"];
+        self.guestOSVersion = osVer.length ? osVer : nil;
+    }
+    if ([msg[@"osBuild"] isKindOfClass:NSNumber.class]) {
+        self.guestOSBuild = [msg[@"osBuild"] integerValue];
+    }
+    if ([msg[@"dpi"] isKindOfClass:NSNumber.class]) {
+        NSInteger dpi = [msg[@"dpi"] integerValue];
+        if (dpi > 0) self.guestDPI = dpi;
+    }
+    if ([msg[@"activeDpi"] isKindOfClass:NSNumber.class]) {
+        NSInteger activeDpi = [msg[@"activeDpi"] integerValue];
+        if (activeDpi > 0) self.guestActiveDPI = activeDpi;
+    }
+    if ([msg[@"tls12Enabled"] isKindOfClass:NSNumber.class]) {
+        self.guestTLS12Enabled = [msg[@"tls12Enabled"] boolValue];
+    }
+    if ([msg[@"tls12RegistryEnabled"] isKindOfClass:NSNumber.class]) {
+        self.guestTLS12RegistryEnabled = [msg[@"tls12RegistryEnabled"] boolValue];
+    } else if ([msg[@"tls12Enabled"] isKindOfClass:NSNumber.class]) {
+        self.guestTLS12RegistryEnabled = [msg[@"tls12Enabled"] boolValue];
+    }
+    if ([msg[@"kb3140245Present"] isKindOfClass:NSNumber.class]) {
+        self.guestKB3140245Present = [msg[@"kb3140245Present"] boolValue];
+    }
+    if ([msg[@"kb4019276Present"] isKindOfClass:NSNumber.class]) {
+        self.guestKB4019276Present = [msg[@"kb4019276Present"] boolValue];
+    }
+    if ([msg[@"tlsRebootRequired"] isKindOfClass:NSNumber.class]) {
+        self.guestTLSRebootRequired = [msg[@"tlsRebootRequired"] boolValue];
+    }
+    if ([msg[@"rootCertBundleVersion"] isKindOfClass:NSString.class]) {
+        NSString *certVer = msg[@"rootCertBundleVersion"];
+        self.guestRootCertBundleVersion = certVer.length ? certVer : nil;
+    }
+    if ([msg[@"installerRunning"] isKindOfClass:NSNumber.class]) {
+        self.guestInstallerRunning = [msg[@"installerRunning"] boolValue];
+    }
+}
+
 - (void)receiveMessage:(NSDictionary *)msg {
     NSString *type = [msg[@"type"] isKindOfClass:NSString.class] ? msg[@"type"] : nil;
     if (!type.length) return;
@@ -738,22 +885,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         self.guestOS = [msg[@"os"] isKindOfClass:NSString.class] ? msg[@"os"] : nil;
         self.guestUser = [msg[@"user"] isKindOfClass:NSString.class] ? msg[@"user"] : nil;
         self.guestHostname = [msg[@"hostname"] isKindOfClass:NSString.class] ? msg[@"hostname"] : nil;
-        NSString *agentVer = [msg[@"agentVersion"] isKindOfClass:NSString.class] ? msg[@"agentVersion"] :
-            ([msg[@"version"] isKindOfClass:NSString.class] ? msg[@"version"] : nil);
-        self.agentVersion = agentVer.length ? agentVer : nil;
-        NSString *drvVer = [msg[@"driverVersion"] isKindOfClass:NSString.class] ? msg[@"driverVersion"] : nil;
-        self.driverVersion = drvVer.length ? drvVer : nil;
-        if ([msg[@"dpi"] isKindOfClass:NSNumber.class]) {
-            NSInteger dpi = [msg[@"dpi"] integerValue];
-            if (dpi > 0) self.guestDPI = dpi;
-        }
-        if ([msg[@"activeDpi"] isKindOfClass:NSNumber.class]) {
-            NSInteger activeDpi = [msg[@"activeDpi"] integerValue];
-            if (activeDpi > 0) self.guestActiveDPI = activeDpi;
-        }
-        if ([msg[@"tls12Enabled"] isKindOfClass:NSNumber.class]) {
-            self.guestTLS12Enabled = [msg[@"tls12Enabled"] boolValue];
-        }
+        [self applyCommonTelemetryFromMessage:msg];
         if (self.statusDidChange) self.statusDidChange();
         return;
     }
@@ -767,7 +899,9 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     if ([type isEqualToString:@"status"]) {
         if (!self.connected) {
             self.connected = YES;
+            self.awaitingPong = NO;
             self.lastPongReceived = NSProcessInfo.processInfo.systemUptime;
+            self.pasteboardChangeCount = NSPasteboard.generalPasteboard.changeCount;
         }
         NSMutableArray<NSString *> *ips = [NSMutableArray new];
         if ([msg[@"ips"] isKindOfClass:NSArray.class]) {
@@ -777,17 +911,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         }
         self.guestIPAddresses = ips;
         self.mountedDrive = [msg[@"mountedDrive"] isKindOfClass:NSString.class] && [msg[@"mountedDrive"] length] ? msg[@"mountedDrive"] : nil;
-        if ([msg[@"dpi"] isKindOfClass:NSNumber.class]) {
-            NSInteger dpi = [msg[@"dpi"] integerValue];
-            if (dpi > 0) self.guestDPI = dpi;
-        }
-        if ([msg[@"activeDpi"] isKindOfClass:NSNumber.class]) {
-            NSInteger activeDpi = [msg[@"activeDpi"] integerValue];
-            if (activeDpi > 0) self.guestActiveDPI = activeDpi;
-        }
-        if ([msg[@"tls12Enabled"] isKindOfClass:NSNumber.class]) {
-            self.guestTLS12Enabled = [msg[@"tls12Enabled"] boolValue];
-        }
+        [self applyCommonTelemetryFromMessage:msg];
         if (self.statusDidChange) self.statusDidChange();
         return;
     }
@@ -797,6 +921,17 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
             void (^cb)(NSError *) = self.pendingShutdownCompletion;
             self.pendingShutdownCompletion = nil;
             cb(nil);
+        }
+        return;
+    }
+
+    if ([type isEqualToString:@"restart-result"]) {
+        BOOL ok = [msg[@"ok"] boolValue];
+        NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
+        if (self.pendingRestartCompletion) {
+            void (^cb)(BOOL, NSString *) = self.pendingRestartCompletion;
+            self.pendingRestartCompletion = nil;
+            cb(ok, ok ? nil : (err ?: VIMLocalized(@"winagent.restart-failed", @"Windows could not restart automatically.")));
         }
         return;
     }
@@ -869,9 +1004,23 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     if ([type isEqualToString:@"tls-fix-result"]) {
         BOOL ok = [msg[@"ok"] boolValue];
         BOOL enabled = [msg[@"tls12Enabled"] isKindOfClass:NSNumber.class] ? [msg[@"tls12Enabled"] boolValue] : ok;
-        BOOL rebootRequired = [msg[@"rebootRequired"] isKindOfClass:NSNumber.class] ? [msg[@"rebootRequired"] boolValue] : ok;
+        BOOL regEnabled = [msg[@"tls12RegistryEnabled"] isKindOfClass:NSNumber.class] ? [msg[@"tls12RegistryEnabled"] boolValue] : enabled;
+        BOOL rebootRequired = [msg[@"rebootRequired"] isKindOfClass:NSNumber.class] ? [msg[@"rebootRequired"] boolValue] :
+            ([msg[@"tlsRebootRequired"] isKindOfClass:NSNumber.class] ? [msg[@"tlsRebootRequired"] boolValue] : ok);
         NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
         self.guestTLS12Enabled = enabled;
+        self.guestTLS12RegistryEnabled = regEnabled;
+        self.guestTLSRebootRequired = rebootRequired;
+        if ([msg[@"kb3140245Present"] isKindOfClass:NSNumber.class]) {
+            self.guestKB3140245Present = [msg[@"kb3140245Present"] boolValue];
+        }
+        if ([msg[@"kb4019276Present"] isKindOfClass:NSNumber.class]) {
+            self.guestKB4019276Present = [msg[@"kb4019276Present"] boolValue];
+        }
+        if ([msg[@"rootCertBundleVersion"] isKindOfClass:NSString.class]) {
+            NSString *certVer = msg[@"rootCertBundleVersion"];
+            self.guestRootCertBundleVersion = certVer.length ? certVer : nil;
+        }
         if (self.pendingTLSFixCompletion) {
             void (^cb)(BOOL, BOOL, BOOL, NSString *) = self.pendingTLSFixCompletion;
             self.pendingTLSFixCompletion = nil;

@@ -108,14 +108,15 @@
         }
         NSMenuItem *filter=[self.viewMenu addItemWithTitle:VIMLocalized(@"menu.scaling-filter", @"Scaling Filter") action:nil keyEquivalent:@""];filter.submenu=[NSMenu new];
         NSMutableArray *filterValues=[@[@"auto",@"nearest",@"linear"] mutableCopy];
+        NSString *autoFilter=session.automaticDisplayScalingFilter;
         NSString *effectiveFilter=session.effectiveDisplayScalingFilter;
-        if([VIMMetalView supportsMetalFXScaling]||[session.displayScalingFilter isEqual:@"metalfx"]||[effectiveFilter isEqual:@"metalfx"])[filterValues addObject:@"metalfx"];
+        if([VIMMetalView supportsMetalFXScaling]||[session.displayScalingFilter isEqual:@"metalfx"]||[effectiveFilter isEqual:@"metalfx"]||[autoFilter isEqual:@"metalfx"])[filterValues addObject:@"metalfx"];
         [filterValues addObject:@"fsr1"];
-        NSString *effectiveName=[effectiveFilter isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
-            ([effectiveFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):
-            ([effectiveFilter isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear")));
+        NSString *autoName=[autoFilter isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
+            ([autoFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):
+            ([autoFilter isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear")));
         for(NSString *value in filterValues) {
-            NSString *title=[value isEqual:@"auto"]?[NSString stringWithFormat:VIMLocalized(@"settings.scaling-filter.auto", @"Automatic (%@)"),effectiveName]:
+            NSString *title=[value isEqual:@"auto"]?[NSString stringWithFormat:VIMLocalized(@"settings.scaling-filter.auto", @"Automatic (%@)"),autoName]:
                 ([value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
                 ([value isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):
                 ([value isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear"))));
@@ -127,7 +128,7 @@
             NSArray *rates=@[@"auto",@"60",@"75",@"90",@"120",@"144"];
             for(NSString *value in rates) {
                 NSString *title=[value isEqual:@"auto"]?
-                    [NSString stringWithFormat:VIMLocalized(@"menu.refresh-rate.auto", @"Automatic (%lu Hz)"),(unsigned long)session.activeRefreshRateHz]:
+                    [NSString stringWithFormat:VIMLocalized(@"menu.refresh-rate.auto", @"Automatic (%lu Hz)"),(unsigned long)session.detectedHostRefreshRateHz]:
                     [NSString stringWithFormat:@"%@ Hz",value];
                 NSMenuItem *item=[self add:title action:@selector(changeDisplayRefreshRate:) key:@"" to:refresh.submenu target:session];
                 item.representedObject=value;item.state=[session.displayRefreshRate isEqual:value]?NSControlStateValueOn:NSControlStateValueOff;
@@ -218,7 +219,10 @@
 #endif
     } else if(session&&session.windowsGuest) {
         [actions addItem:NSMenuItem.separatorItem];
-        NSMenuItem *tools=[self add:VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…") action:@selector(installGuestTools:) key:@"" to:actions target:session];
+        NSString *toolsTitle=session.guestToolsUpdateAvailable?
+            VIMLocalized(@"menu.update-guest-tools", @"Update Guest Tools…"):
+            VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…");
+        NSMenuItem *tools=[self add:toolsTitle action:@selector(installGuestTools:) key:@"" to:actions target:session];
         tools.image=[NSImage imageWithSystemSymbolName:@"opticaldisc" accessibilityDescription:nil];tools.enabled=YES;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
         if(@available(macOS 27.0,*))tools.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
@@ -261,6 +265,11 @@
     // while AppKit sizes a tracked submenu leaves stale blank section space.
     VIMSession *session=self.session;
     for(NSMenuItem *item in menu.itemArray) {
+        if(session&&item.action==@selector(installGuestTools:)) {
+            item.title=session.guestToolsUpdateAvailable?
+                VIMLocalized(@"menu.update-guest-tools", @"Update Guest Tools…"):
+                VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…");
+        }
         if(session&&(item.target==session||(item.target==nil&&item.action&&[session respondsToSelector:item.action])))
             item.enabled=[session validateMenuItem:item];
         else if(item.target==self.library&&[self.library respondsToSelector:@selector(validateMenuItem:)])

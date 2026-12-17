@@ -536,7 +536,7 @@ Verify-UmdBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -DllPath $Umd
 $AgentDir = Join-Path $OutDir 'agent'
 New-Item -ItemType Directory -Force -Path $AgentDir | Out-Null
 $AgentSrc = Join-Path $SourceDir 'tools\WinGuestAgent\vag_agent.cpp'
-$AgentLibs = 'user32.lib gdi32.lib gdiplus.lib shell32.lib advapi32.lib iphlpapi.lib ws2_32.lib winhttp.lib mpr.lib ole32.lib shlwapi.lib'
+$AgentLibs = 'user32.lib gdi32.lib gdiplus.lib shell32.lib advapi32.lib iphlpapi.lib ws2_32.lib winhttp.lib mpr.lib ole32.lib shlwapi.lib crypt32.lib version.lib'
 
 $AgentExe64 = Join-Path $AgentDir 'vag-agent.exe'
 Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-agent-x64.cmd') -Body @"
@@ -551,6 +551,22 @@ cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WIN
 "@
 if (-not (Test-Path $AgentExe86)) { throw "Missing x86 vag-agent-x86.exe: $AgentExe86" }
 Verify-StaticCrt -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $AgentExe86 -WrapperPath (Join-Path $BuildRoot 'verify-agent-x86.cmd')
+
+# 3b. Build Guest Tools GUI Installer (Setup.exe, universal x86)
+$SetupDir = Join-Path $SourceDir 'tools\WinGuestTools\Setup'
+$SetupSrc = Join-Path $SetupDir 'setup.cpp'
+$SetupRc = Join-Path $SetupDir 'setup.rc'
+$SetupRes = Join-Path $BuildRoot 'vag_setup_x86.res'
+$SetupObj = Join-Path $BuildRoot 'vag_setup_x86.obj'
+$SetupExe = Join-Path $AgentDir 'Setup.exe'
+$SetupLibs = 'user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ole32.lib oleaut32.lib taskschd.lib uuid.lib crypt32.lib version.lib shlwapi.lib'
+Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX86 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-setup-x86.cmd') -Body @"
+rc /nologo /fo "$SetupRes" "$SetupRc"
+if errorlevel 1 exit /b 1
+cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0600 "$SetupSrc" "$SetupRes" /Fo"$SetupObj" /Fe:"$SetupExe" /link /SUBSYSTEM:WINDOWS,6.00 /OSVERSION:6.00 /MANIFEST:NO /OPT:REF /OPT:ICF $SetupLibs
+"@
+if (-not (Test-Path $SetupExe)) { throw "Missing Setup.exe: $SetupExe" }
+Verify-StaticCrt -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $SetupExe -WrapperPath (Join-Path $BuildRoot 'verify-setup-x86.cmd')
 
 # 4. Optional d3dprobe.exe
 if ($BuildProbe) {
@@ -615,4 +631,4 @@ if ($sig64.SignerCertificate.Thumbprint -ne $sig86.SignerCertificate.Thumbprint)
 }
 
 Write-Host ("Driver packages ready: x64={0}, x86={1} (DriverVer={2},{3}, signer={4})" -f $PkgDir64, $PkgDir86, $Date, $UmdVer, $sig64.SignerCertificate.Subject)
-Write-Host ("Guest Agents ready: x64={0}, x86={1}" -f $AgentExe64, $AgentExe86)
+Write-Host ("Guest Agents ready: x64={0}, x86={1}, setup={2}" -f $AgentExe64, $AgentExe86, $SetupExe)

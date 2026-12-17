@@ -30,6 +30,9 @@ typedef NS_ENUM(NSInteger, VIMMetalScalingFilter) {
 @property(nonatomic) BOOL softwareCursor;
 @property(nonatomic) BOOL relativeMouseSupported;
 @property(nonatomic) BOOL relativeMouseMode;
+/// When YES (default), Relative Mouse mode reads raw unaccelerated mouse deltas via GCMouse
+/// (falling back automatically to NSEvent for trackpads).
+@property(nonatomic) BOOL relativeMouseRawInput;
 @property(nonatomic, copy, nullable) void (^relativeMouseModeObserver)(void);
 /// Compositor / GPU presentation scaling filter (Linear, Nearest Neighbor, MetalFX Spatial, or FSR 1.0).
 @property(nonatomic) VIMMetalScalingFilter scalingFilter;
@@ -62,6 +65,8 @@ typedef NS_ENUM(NSInteger, VIMMetalScalingFilter) {
 - (void)captureInput;
 - (void)releaseInputCapture;
 - (void)refreshNativeCursor;
+/// Returns YES if a visible sibling view ordered above this view covers pointInWindow.
+- (BOOL)isPointOccludedBySibling:(NSPoint)pointInWindow;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
 /// Captures the final presented drawable texture (including GPU upscaling such as MetalFX).
 - (void)capturePresentedPNG:(void (^)(NSData *_Nullable png))completion;

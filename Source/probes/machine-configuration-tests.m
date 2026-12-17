@@ -149,8 +149,10 @@ static void TestMachineValidation(void) {
         @"DisplayRefreshRate":@"60", @"NeptuneBackend":@"d3dmetal",
         @"AudioOutputDevice":@"", @"AudioInputDevice":@"",
         @"AudioEnabled":@1.0, @"RetinaEnabled":@YES, @"ClipboardEnabled":@1,
+        @"RelativeMouseRawInput":@YES,
         @"PassthroughOpenGLEnabled":@NO, @"PassPowerStatus":@YES,
         @"DismissedGuestToolsVersion":@"1.2|100.90.104",
+        @"GuestToolsFirstRunPromptDismissed":@YES,
     };
     NSCAssert([EditableSettingKeys() isEqualToSet:[NSSet setWithArray:samples.allKeys]],
               @"Every editable setting requires a tested value rule");
@@ -183,10 +185,15 @@ static void TestMachineValidation(void) {
     CheckSettingValue(windows, @"MACAddress", @"", YES);
     CheckSettingValue(windows, @"PassPowerStatus", @0.0, YES);
     CheckSettingValue(mac, @"PassPowerStatus", @NO, YES);
+    CheckSettingValue(windows, @"RelativeMouseRawInput", @NO, YES);
+    CheckSettingValue(mac, @"RelativeMouseRawInput", @NO, YES);
+    CheckSettingValue(windows, @"GuestToolsFirstRunPromptDismissed", @NO, YES);
     NSDictionary *invalid = @{
         @"CPUCount":@[@0, @65, @1.5, @"2"], @"MemoryMiB":@[@1023, @1048577, @4096.5],
         @"WindowsKeyboardMapping":@[@"ctrl", @1, @""],
         @"ModernHTTPSEnabled":@[@2, @"true"],
+        @"RelativeMouseRawInput":@[@2, @"true", @0.5],
+        @"GuestToolsFirstRunPromptDismissed":@[@-1, @"yes"],
         @"AutoDisplayScalingEnabled":@[@2, @"yes"],
         @"AutoFitWidth":@[@-1, @8193, @1920.5, @"1920"],
         @"AutoFitHeight":@[@-1, @8193, @1080.5, @"1080"],
@@ -904,22 +911,41 @@ static void CheckBatteryPassthrough(NSURL *root) {
     for(NSString *guest in @[@"tiger",@"mojave",@"catalina",@"bigsur",@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"])
         NSCAssert(!VIMGuestSupportsBatteryPassthrough(guest),@"macOS %@ must not support battery passthrough",guest);
 
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *qemuImg=[VIMMachine resolvedQemuImgPath];
+    if(!qemuImg.length) {
+        NSString *localTool=[fm.currentDirectoryPath stringByAppendingPathComponent:@"Source/Build/QEMU-arm64/qemu-img"];
+        if([fm isExecutableFileAtPath:localTool])qemuImg=localTool;
+    }
     for(NSString *guest in @[@"win7",@"vista"]) {
-        NSURL *URL=Fixture(root,[@"Battery-" stringByAppendingString:guest]);
-        NSURL *configURL=[URL URLByAppendingPathComponent:@"Machine.plist"];
-        NSMutableDictionary *config=[[NSDictionary dictionaryWithContentsOfURL:configURL] mutableCopy];
-        config[@"Guest"]=guest;
-        [config writeToURL:configURL atomically:YES];
         NSError *error=nil;
-        VIMMachine *machine=[VIMMachine loadURL:URL error:&error];
-        NSCAssert(machine&&!error,@"%@ fixture loads: %@",guest,error);
-        NSCAssert(![machine.configuration[@"PassPowerStatus"] boolValue],@"%@ defaults PassPowerStatus OFF",guest);
-        NSCAssert([machine saveSettings:@{@"PassPowerStatus":@YES} error:&error],@"%@ saves PassPowerStatus=@YES: %@",guest,error);
-        NSCAssert([machine.configuration[@"PassPowerStatus"] isEqual:@YES],@"%@ persists PassPowerStatus=@YES",guest);
+        VIMMachine *machine=nil;
+        if(qemuImg.length&&[fm isExecutableFileAtPath:qemuImg]) {
+            NSURL *lib=[root URLByAppendingPathComponent:[@"BatteryLib-" stringByAppendingString:guest] isDirectory:YES];
+            machine=[VIMMachine createWindowsGuest:guest name:[@"Battery-" stringByAppendingString:guest] diskGiB:20 cores:2 memoryMiB:2048
+                                      installerISO:nil library:lib qemuImage:[NSURL fileURLWithPath:qemuImg] error:&error];
+            NSCAssert(machine&&!error,@"%@ createWindowsGuest succeeds: %@",guest,error);
+            NSCAssert([machine.configuration[@"PassPowerStatus"] isEqual:@YES],@"%@ defaults PassPowerStatus ON",guest);
+            NSCAssert([machine.configuration[@"ModernHTTPSEnabled"] isEqual:@YES],@"%@ defaults ModernHTTPSEnabled ON",guest);
+            NSCAssert([machine.configuration[@"RelativeMouseRawInput"] isEqual:@YES],@"%@ defaults RelativeMouseRawInput ON",guest);
+        } else {
+            NSURL *URL=Fixture(root,[@"Battery-" stringByAppendingString:guest]);
+            NSURL *configURL=[URL URLByAppendingPathComponent:@"Machine.plist"];
+            NSMutableDictionary *config=[[NSDictionary dictionaryWithContentsOfURL:configURL] mutableCopy];
+            config[@"Guest"]=guest;
+            config[@"PassPowerStatus"]=@YES;
+            [config writeToURL:configURL atomically:YES];
+            machine=[VIMMachine loadURL:URL error:&error];
+            NSCAssert(machine&&!error,@"%@ fixture loads: %@",guest,error);
+            NSCAssert([machine.configuration[@"PassPowerStatus"] isEqual:@YES],@"%@ defaults PassPowerStatus ON",guest);
+        }
+        NSCAssert([machine saveSettings:@{@"PassPowerStatus":@NO} error:&error],@"%@ saves PassPowerStatus=@NO: %@",guest,error);
+        NSCAssert([machine.configuration[@"PassPowerStatus"] isEqual:@NO],@"%@ persists PassPowerStatus=@NO",guest);
         VIMMachine *reloaded=[VIMMachine loadURL:machine.URL error:&error];
-        NSCAssert(reloaded&&[reloaded.configuration[@"PassPowerStatus"] isEqual:@YES],@"%@ reloads PassPowerStatus=@YES: %@",guest,error);
-        NSCAssert([reloaded saveSettings:@{@"PassPowerStatus":@NO} error:&error],@"%@ saves PassPowerStatus=@NO: %@",guest,error);
-        NSCAssert([reloaded.configuration[@"PassPowerStatus"] isEqual:@NO],@"%@ persists PassPowerStatus=@NO",guest);
+        NSCAssert(reloaded&&[reloaded.configuration[@"PassPowerStatus"] isEqual:@NO],@"%@ reloads PassPowerStatus=@NO: %@",guest,error);
+        NSCAssert([reloaded saveSettings:@{@"PassPowerStatus":@YES} error:&error],@"%@ saves PassPowerStatus=@YES: %@",guest,error);
+        NSCAssert([reloaded.configuration[@"PassPowerStatus"] isEqual:@YES],@"%@ persists PassPowerStatus=@YES",guest);
+        NSCAssert([reloaded saveSettings:@{@"PassPowerStatus":@NO} error:&error],@"%@ resets PassPowerStatus=@NO before live staging: %@",guest,error);
 
         int lockFd=open([reloaded.URL URLByAppendingPathComponent:@"State/Session.lock"].fileSystemRepresentation,O_CREAT|O_RDWR,0600);
         NSCAssert(lockFd>=0&&flock(lockFd,LOCK_EX|LOCK_NB)==0,@"Own live lock for %@",guest);
@@ -957,7 +983,9 @@ static void CheckNewWindowsSettingsMoveResizeAndArchProbe(NSURL *root) {
         NSCAssert([machine.windowsKeyboardMapping isEqual:@"default"], @"Default WindowsKeyboardMapping");
         NSCAssert(!machine.retinaEnabled && !machine.autoDisplayScalingEnabled, @"Default Retina/AutoDisplayScaling");
         NSCAssert(machine.autoFitWidth == 0 && machine.autoFitHeight == 0, @"Default AutoFit dimensions");
-        NSCAssert(!machine.modernHTTPSEnabled && machine.dismissedGuestToolsVersion == nil, @"Default ModernHTTPS & DismissedGuestToolsVersion");
+        NSCAssert(machine.modernHTTPSEnabled && machine.relativeMouseRawInputEnabled &&
+                  !machine.guestToolsFirstRunPromptDismissed && machine.dismissedGuestToolsVersion == nil,
+                  @"Default ModernHTTPS, RelativeMouseRawInput, GuestToolsFirstRunPromptDismissed & DismissedGuestToolsVersion");
 
         NSDictionary *updates = @{
             @"WindowsKeyboardMapping":@"command-to-control",
@@ -965,20 +993,30 @@ static void CheckNewWindowsSettingsMoveResizeAndArchProbe(NSURL *root) {
             @"AutoDisplayScalingEnabled":@YES,
             @"AutoFitWidth":@1600,
             @"AutoFitHeight":@900,
-            @"ModernHTTPSEnabled":@YES,
+            @"ModernHTTPSEnabled":@NO,
+            @"RelativeMouseRawInput":@NO,
+            @"GuestToolsFirstRunPromptDismissed":@YES,
             @"DismissedGuestToolsVersion":@"1.2|100.90",
         };
         NSCAssert([machine saveSettings:updates error:&error], @"Save new Windows config keys: %@", error);
         NSCAssert([machine.windowsKeyboardMapping isEqual:@"command-to-control"] &&
                   machine.retinaEnabled && machine.autoDisplayScalingEnabled &&
                   machine.autoFitWidth == 1600 && machine.autoFitHeight == 900 &&
-                  machine.modernHTTPSEnabled && [machine.dismissedGuestToolsVersion isEqual:@"1.2|100.90"],
+                  !machine.modernHTTPSEnabled && !machine.relativeMouseRawInputEnabled &&
+                  machine.guestToolsFirstRunPromptDismissed &&
+                  [machine.dismissedGuestToolsVersion isEqual:@"1.2|100.90"],
                   @"Read back typed VIMMachine accessors after save");
         VIMMachine *reloaded = [VIMMachine loadURL:machine.URL error:&error];
         NSCAssert(reloaded && [reloaded.windowsKeyboardMapping isEqual:@"command-to-control"] &&
                   reloaded.autoFitWidth == 1600 && reloaded.autoFitHeight == 900 &&
-                  reloaded.modernHTTPSEnabled && [reloaded.dismissedGuestToolsVersion isEqual:@"1.2|100.90"],
+                  !reloaded.modernHTTPSEnabled && !reloaded.relativeMouseRawInputEnabled &&
+                  reloaded.guestToolsFirstRunPromptDismissed &&
+                  [reloaded.dismissedGuestToolsVersion isEqual:@"1.2|100.90"],
                   @"Reload persisted Windows config keys: %@", error);
+        NSDictionary *reenable = @{@"ModernHTTPSEnabled":@YES, @"RelativeMouseRawInput":@YES};
+        NSCAssert([machine saveSettings:reenable error:&error] &&
+                  machine.modernHTTPSEnabled && machine.relativeMouseRawInputEnabled,
+                  @"Toggle ModernHTTPSEnabled and RelativeMouseRawInput back ON: %@", error);
 
         // Test movePackageToDirectory:error:
         NSURL *destDir = [root URLByAppendingPathComponent:@"MovedVMs" isDirectory:YES];

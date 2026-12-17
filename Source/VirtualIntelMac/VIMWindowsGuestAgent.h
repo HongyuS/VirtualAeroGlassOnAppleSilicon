@@ -15,8 +15,24 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSInteger guestDPI;
 /// Live Windows desktop session DPI (GetDeviceCaps LOGPIXELSX; 0 if unreported by older agents).
 @property(nonatomic, readonly) NSInteger guestActiveDPI;
+/// Windows NT version string reported via RtlGetVersion (e.g. @"6.1" or @"6.0"), or nil if unreported.
+@property(nonatomic, readonly, copy, nullable) NSString *guestOSVersion;
+/// Windows NT build number reported via RtlGetVersion (e.g. 7601), or 0 if unreported.
+@property(nonatomic, readonly) NSInteger guestOSBuild;
 /// Whether Schannel TLS 1.2 + WinHTTP DefaultSecureProtocols are enabled in the guest.
 @property(nonatomic, readonly) BOOL guestTLS12Enabled;
+/// Whether Schannel TLS 1.2 + WinHTTP registry keys are configured in the guest.
+@property(nonatomic, readonly) BOOL guestTLS12RegistryEnabled;
+/// Whether Windows 7 KB3140245 (or equivalent WinHTTP update) is present.
+@property(nonatomic, readonly) BOOL guestKB3140245Present;
+/// Whether Windows Vista KB4019276 (or equivalent WinHTTP update) is present.
+@property(nonatomic, readonly) BOOL guestKB4019276Present;
+/// Whether Windows requires a reboot before newly applied TLS 1.2 settings take effect.
+@property(nonatomic, readonly) BOOL guestTLSRebootRequired;
+/// Installed Root CA bundle version digest reported by the guest, or nil if absent.
+@property(nonatomic, readonly, copy, nullable) NSString *guestRootCertBundleVersion;
+/// YES while Setup.exe is actively installing/upgrading Guest Tools inside Windows.
+@property(nonatomic, readonly) BOOL guestInstallerRunning;
 
 @property(nonatomic, copy, nullable) BOOL (^exchangeAllowed)(void);
 /// Optional dedicated gate for receiving guest->host clipboard updates (e.g., 300 ms focus-loss grace window).
@@ -39,6 +55,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)noteFocusLost;
 
 - (void)requestShutdownWithCompletion:(void (^)(NSError *_Nullable error))completion;
+/// Requests an orderly Windows restart via the guest agent (10s timeout).
+- (void)requestRestartWithCompletion:(void (^_Nullable)(BOOL ok, NSString *_Nullable errorMessage))completion;
 - (void)syncSharedFoldersURL:(nullable NSString *)url enabled:(BOOL)enabled completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable errorMessage))completion;
 - (void)sendDroppedFiles:(NSArray<NSDictionary *> *)files
                  baseURL:(NSString *)baseURL

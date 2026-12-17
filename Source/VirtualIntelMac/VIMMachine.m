@@ -532,11 +532,20 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
 }
 - (BOOL)modernHTTPSEnabled {
     id value=self.configuration[@"ModernHTTPSEnabled"];
-    return [value isKindOfClass:NSNumber.class]?[value boolValue]:NO;
+    if([value isKindOfClass:NSNumber.class])return [value boolValue];
+    return self.windowsGuest;
+}
+- (BOOL)relativeMouseRawInputEnabled {
+    id value=self.editableConfiguration[@"RelativeMouseRawInput"];
+    return [value isKindOfClass:NSNumber.class]?[value boolValue]:YES;
 }
 - (NSString *)dismissedGuestToolsVersion {
     id value=self.configuration[@"DismissedGuestToolsVersion"];
     return ([value isKindOfClass:NSString.class]&&[value length]>0)?value:nil;
+}
+- (BOOL)guestToolsFirstRunPromptDismissed {
+    id value=self.editableConfiguration[@"GuestToolsFirstRunPromptDismissed"];
+    return [value isKindOfClass:NSNumber.class]?[value boolValue]:NO;
 }
 + (NSString *)resolvedQemuImgPath {
     NSFileManager *fm=NSFileManager.defaultManager;
@@ -1817,7 +1826,9 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         @"DisplayRefreshRate":[guest isEqual:@"win7"]?@"60":@"auto",
         @"NeptuneBackend":@"dxmt",
         @"WindowsKeyboardMapping":@"default",
-        @"ModernHTTPSEnabled":@NO,
+        @"RelativeMouseRawInput":@YES,
+        @"PassPowerStatus":@YES,
+        @"ModernHTTPSEnabled":([guest isEqual:@"win7"]||[guest isEqual:@"vista"])?@YES:@NO,
         @"AudioEnabled":@YES,
         @"NetworkConnected":@YES,
     } mutableCopy];

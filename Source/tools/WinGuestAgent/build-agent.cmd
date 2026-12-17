@@ -56,7 +56,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 ^
   "%SRC%" /Fo"%TEMP%\vag_agent_%VAG_AGENT_ARCH%.obj" /Fe:"%OUTDIR%\%OUTEXE%" ^
   /link /SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.01 /OPT:REF /OPT:ICF ^
-  user32.lib gdi32.lib gdiplus.lib shell32.lib advapi32.lib iphlpapi.lib ws2_32.lib winhttp.lib mpr.lib ole32.lib shlwapi.lib
+  user32.lib gdi32.lib gdiplus.lib shell32.lib advapi32.lib iphlpapi.lib ws2_32.lib winhttp.lib mpr.lib ole32.lib shlwapi.lib crypt32.lib version.lib
 if errorlevel 1 exit /b 1
 
 echo --- Imports check ---

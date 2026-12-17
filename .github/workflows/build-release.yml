@@ -174,7 +174,8 @@ jobs:
             (Join-Path $outDir "pkg$minor\viogpu3d.cat"),
             (Join-Path $outDir "pkg$minor-x86\viogpu3d.cat"),
             (Join-Path $outDir 'agent\vag-agent.exe'),
-            (Join-Path $outDir 'agent\vag-agent-x86.exe')
+            (Join-Path $outDir 'agent\vag-agent-x86.exe'),
+            (Join-Path $outDir 'agent\Setup.exe')
           )) {
             if (-not (Test-Path -LiteralPath $req)) {
               throw "Missing expected Windows 7 build artifact: $req"
@@ -263,11 +264,16 @@ jobs:
             echo "Missing x86 Guest Agent: out-win7/agent/vag-agent-x86.exe" >&2
             exit 1
           fi
+          if [ ! -f out-win7/agent/Setup.exe ]; then
+            echo "Missing Guest Tools Setup: out-win7/agent/Setup.exe" >&2
+            exit 1
+          fi
           python3 Source/scripts/build-win7-guest-tools-iso.py \
             --drivers "$PKG_DIR" \
             --drivers-x86 "$PKG_DIR_X86" \
             --agent out-win7/agent/vag-agent.exe \
             --agent-x86 out-win7/agent/vag-agent-x86.exe \
+            --setup out-win7/agent/Setup.exe \
             --version-json-out release-out/VirtualAeroGlassTools.version.json \
             --output release-out/VirtualAeroGlassTools.iso
 

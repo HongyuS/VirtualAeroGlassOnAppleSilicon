@@ -87,8 +87,10 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"NeptuneBackend": SettingChoice(@[@"dxmt", @"d3dmetal"]),
             @"AudioOutputDevice": SettingText(1024), @"AudioInputDevice": SettingText(1024),
             @"AudioEnabled": flag, @"RetinaEnabled": flag, @"ClipboardEnabled": flag,
+            @"RelativeMouseRawInput": flag,
             @"PassthroughOpenGLEnabled": flag, @"PassPowerStatus": flag,
             @"DismissedGuestToolsVersion": SettingText(256),
+            @"GuestToolsFirstRunPromptDismissed": flag,
         };
     });
     return rules;

@@ -59,6 +59,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <mach/mach_time.h>
 #import "VIMResearchInput.h"
 #import "VIMAutomaticSetup.h"
 #import "VIMModernSetup.h"
@@ -84,32 +85,267 @@ static NSString *VIMFormatByteCount(uint64_t bytes) {
     return [NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
 }
 
-@interface VIMSessionBannerView : NSView
+static BOOL VIMGuestOSRequiresLegacyModernHTTPS(NSString *_Nullable guestOSVersion, NSString *_Nullable guestOSName, NSString *_Nullable machineGuest) {
+    if(guestOSVersion.length>0) {
+        return [guestOSVersion hasPrefix:@"6.0"]||[guestOSVersion hasPrefix:@"6.1"];
+    }
+    if(guestOSName.length>0) {
+        if([guestOSName localizedCaseInsensitiveContainsString:@"Windows 10"]||
+           [guestOSName localizedCaseInsensitiveContainsString:@"Windows 11"]) return NO;
+    }
+    return [@[@"win7",@"vista"] containsObject:machineGuest?:@""];
+}
+
+static NSString *VIMLocalizedScalerDisplayName(NSString *_Nullable scalerKey) {
+    if([scalerKey isEqualToString:@"metalfx"]) return VIMLocalized(@"session.perf.scaler.metalfx", @"MetalFX");
+    if([scalerKey isEqualToString:@"fsr1"]) return VIMLocalized(@"session.perf.scaler.fsr1", @"FSR 1.0");
+    if([scalerKey isEqualToString:@"nearest"]) return VIMLocalized(@"session.perf.scaler.nearest", @"Nearest");
+    return VIMLocalized(@"session.perf.scaler.linear", @"Linear");
+}
+
+static BOOL VIMSampleProcessTreeCPUAndFootprint(pid_t rootPid, uint64_t *outCPUNanos, uint64_t *outFootprintBytes) {
+    if(rootPid<=0)return NO;
+    static mach_timebase_info_data_t tb;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mach_timebase_info(&tb);
+        if(tb.denom==0){tb.numer=1;tb.denom=1;}
+    });
+    pid_t pids[64];
+    int pidCount=0;
+    pids[pidCount++]=rootPid;
+    pid_t children[63];
+    int childBytes=proc_listchildpids(rootPid, children, (int)sizeof(children));
+    if(childBytes>0) {
+        int childCount=childBytes/(int)sizeof(pid_t);
+        if(childCount>63)childCount=63;
+        for(int i=0;i<childCount;i++) {
+            if(children[i]>0&&pidCount<64)pids[pidCount++]=children[i];
+        }
+    }
+    uint64_t totalNanos=0;
+    uint64_t totalFootprint=0;
+    BOOL anyOK=NO;
+    for(int i=0;i<pidCount;i++) {
+        struct proc_taskinfo info;
+        if(proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &info, (int)sizeof(info))==(int)sizeof(info)) {
+            anyOK=YES;
+            uint64_t ticks=info.pti_total_user+info.pti_total_system;
+            uint64_t nanos=(uint64_t)(((unsigned __int128)ticks*(unsigned __int128)tb.numer)/(unsigned __int128)tb.denom);
+            totalNanos+=nanos;
+            struct rusage_info_v4 ru;
+            if(proc_pid_rusage(pids[i], RUSAGE_INFO_V4, (rusage_info_t *)&ru)==0) {
+                totalFootprint+=ru.ri_phys_footprint;
+            } else {
+                totalFootprint+=info.pti_resident_size;
+            }
+        }
+    }
+    if(!anyOK)return NO;
+    if(outCPUNanos)*outCPUNanos=totalNanos;
+    if(outFootprintBytes)*outFootprintBytes=totalFootprint;
+    return YES;
+}
+
+@interface VIMSessionBannerItem : NSObject
 @property(nonatomic,copy) NSString *bannerID;
-@property(nonatomic,copy,nullable) dispatch_block_t primaryHandler;
-@property(nonatomic,copy,nullable) dispatch_block_t secondaryHandler;
-@property(nonatomic,copy,nullable) dispatch_block_t dismissHandler;
+@property(nonatomic) NSInteger priority;
+@property(nonatomic,copy) NSString *icon;
+@property(nonatomic,copy) NSString *title;
+@property(nonatomic,copy) NSString *detail;
+@property(nonatomic,copy,nullable) NSString *primaryTitle;
+@property(nonatomic,copy,nullable) dispatch_block_t primaryBlock;
+@property(nonatomic,copy,nullable) NSString *secondaryTitle;
+@property(nonatomic,copy,nullable) dispatch_block_t secondaryBlock;
+@property(nonatomic,copy,nullable) dispatch_block_t dismissBlock;
 @end
-@implementation VIMSessionBannerView
-- (void)layout {
-    [super layout];
-    CGPathRef shape=CGPathCreateWithRoundedRect(NSRectToCGRect(self.bounds),12,12,NULL);
-    self.layer.shadowPath=shape;
-    CGPathRelease(shape);
+@implementation VIMSessionBannerItem
+@end
+
+@interface VIMSessionBannerAccessoryController : NSTitlebarAccessoryViewController
+@property(nonatomic,strong) VIMSessionBannerItem *item;
+@property(nonatomic,copy,nullable) dispatch_block_t onPrimary;
+@property(nonatomic,copy,nullable) dispatch_block_t onSecondary;
+@property(nonatomic,copy,nullable) dispatch_block_t onDismiss;
+- (instancetype)initWithBannerItem:(VIMSessionBannerItem *)item;
+@end
+@implementation VIMSessionBannerAccessoryController
+- (instancetype)initWithBannerItem:(VIMSessionBannerItem *)item {
+    if((self=[super init])) {
+        _item=item;
+        self.layoutAttribute=NSLayoutAttributeBottom;
+        self.fullScreenMinHeight=0;
+    }
+    return self;
+}
+- (void)loadView {
+    NSView *root=[[NSView alloc] initWithFrame:NSMakeRect(0,0,640,40)];
+    root.autoresizingMask=NSViewWidthSizable;
+
+    NSImage *symbol=[NSImage imageWithSystemSymbolName:self.item.icon?:@"info.circle" accessibilityDescription:nil];
+    NSImageSymbolConfiguration *iconCfg=[NSImageSymbolConfiguration configurationWithPointSize:13.5 weight:NSFontWeightMedium];
+    NSImageView *iconView=[NSImageView imageViewWithImage:[symbol imageWithSymbolConfiguration:iconCfg]?:symbol];
+    iconView.contentTintColor=NSColor.controlAccentColor;
+    iconView.translatesAutoresizingMaskIntoConstraints=NO;
+    [iconView setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [iconView setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSTextField *titleField=[NSTextField labelWithString:self.item.title?:@""];
+    titleField.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    titleField.textColor=NSColor.labelColor;
+    titleField.lineBreakMode=NSLineBreakByTruncatingTail;
+    titleField.usesSingleLineMode=YES;
+    [titleField setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [titleField setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSTextField *detailField=[NSTextField labelWithString:self.item.detail?:@""];
+    detailField.font=[NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+    detailField.textColor=NSColor.secondaryLabelColor;
+    detailField.lineBreakMode=NSLineBreakByTruncatingTail;
+    detailField.usesSingleLineMode=YES;
+    detailField.toolTip=self.item.detail;
+    [detailField setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [detailField setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSView *spacer=[NSView new];
+    [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [spacer setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NSMutableArray<NSView *> *items=[NSMutableArray arrayWithObjects:iconView,titleField,detailField,spacer,nil];
+
+    if(self.item.secondaryTitle.length) {
+        NSButton *sec=[NSButton buttonWithTitle:self.item.secondaryTitle target:self action:@selector(handleSecondary:)];
+        sec.controlSize=NSControlSizeSmall;
+        sec.bezelStyle=NSBezelStyleRounded;
+        [sec setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [sec setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [items addObject:sec];
+    }
+    if(self.item.primaryTitle.length) {
+        NSButton *pri=[NSButton buttonWithTitle:self.item.primaryTitle target:self action:@selector(handlePrimary:)];
+        pri.controlSize=NSControlSizeSmall;
+        pri.bezelStyle=NSBezelStyleRounded;
+        pri.bezelColor=NSColor.controlAccentColor;
+        [pri setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [pri setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [items addObject:pri];
+    }
+
+    NSImage *closeSym=[NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:VIMLocalized(@"session.banner.dismiss", @"Dismiss")];
+    NSImageSymbolConfiguration *closeCfg=[NSImageSymbolConfiguration configurationWithPointSize:11.0 weight:NSFontWeightMedium];
+    NSButton *closeBtn=[NSButton buttonWithImage:[closeSym imageWithSymbolConfiguration:closeCfg]?:closeSym target:self action:@selector(handleDismiss:)];
+    closeBtn.bordered=NO;
+    closeBtn.contentTintColor=NSColor.secondaryLabelColor;
+    closeBtn.toolTip=VIMLocalized(@"session.banner.dismiss", @"Dismiss");
+    [closeBtn setAccessibilityLabel:VIMLocalized(@"session.banner.dismiss", @"Dismiss")];
+    closeBtn.translatesAutoresizingMaskIntoConstraints=NO;
+    [closeBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [closeBtn setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [items addObject:closeBtn];
+
+    NSStackView *row=[NSStackView stackViewWithViews:items];
+    row.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment=NSLayoutAttributeCenterY;
+    row.spacing=8;
+    row.translatesAutoresizingMaskIntoConstraints=NO;
+    [root addSubview:row];
+
+    NSBox *separator=[NSBox new];
+    separator.boxType=NSBoxSeparator;
+    separator.translatesAutoresizingMaskIntoConstraints=NO;
+    [root addSubview:separator];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
+        [row.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-12],
+        [row.centerYAnchor constraintEqualToAnchor:root.centerYAnchor constant:-0.5],
+        [iconView.widthAnchor constraintEqualToConstant:16],
+        [iconView.heightAnchor constraintEqualToConstant:16],
+        [closeBtn.widthAnchor constraintEqualToConstant:20],
+        [closeBtn.heightAnchor constraintEqualToConstant:20],
+        [separator.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+        [separator.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+        [separator.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+        [separator.heightAnchor constraintEqualToConstant:1],
+    ]];
+    self.view=root;
 }
 - (void)handlePrimary:(id)sender {
     (void)sender;
-    dispatch_block_t h=self.primaryHandler;
+    dispatch_block_t h=self.onPrimary;
     if(h)h();
 }
 - (void)handleSecondary:(id)sender {
     (void)sender;
-    dispatch_block_t h=self.secondaryHandler?:self.dismissHandler;
+    dispatch_block_t h=self.onSecondary?:self.onDismiss;
+    if(h)h();
+}
+- (void)handleDismiss:(id)sender {
+    (void)sender;
+    dispatch_block_t h=self.onDismiss;
     if(h)h();
 }
 @end
 
+@interface VIMPerfCardView : NSView
+@end
+@implementation VIMPerfCardView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if((self=[super initWithFrame:frame])) {
+        self.wantsLayer=YES;
+        self.layerContentsRedrawPolicy=NSViewLayerContentsRedrawOnSetNeedsDisplay;
+    }
+    return self;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+    self.layer.cornerRadius=10.0;
+    self.layer.masksToBounds=YES;
+    self.layer.backgroundColor=[NSColor.quaternaryLabelColor colorWithAlphaComponent:0.20].CGColor;
+    self.layer.borderWidth=0.5;
+    self.layer.borderColor=[NSColor.separatorColor colorWithAlphaComponent:0.28].CGColor;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay=YES;
+}
+@end
+
+@interface VIMPerfPillView : NSView
+@property(nonatomic,strong) NSColor *pillTintColor;
+@property(nonatomic) CGFloat pillAlpha;
+@property(nonatomic) CGFloat cornerRadius;
+@end
+@implementation VIMPerfPillView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if((self=[super initWithFrame:frame])) {
+        self.wantsLayer=YES;
+        self.layerContentsRedrawPolicy=NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        _pillTintColor=NSColor.secondaryLabelColor;
+        _pillAlpha=0.14;
+        _cornerRadius=9.0;
+    }
+    return self;
+}
+- (void)setPillTintColor:(NSColor *)pillTintColor {
+    _pillTintColor=pillTintColor?:NSColor.secondaryLabelColor;
+    self.needsDisplay=YES;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+    self.layer.cornerRadius=self.cornerRadius;
+    self.layer.masksToBounds=YES;
+    self.layer.backgroundColor=[self.pillTintColor colorWithAlphaComponent:self.pillAlpha].CGColor;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay=YES;
+}
+@end
+
 @interface VIMTransferHUDView : NSView
+@property(nonatomic,weak) VIMMetalView *displayView;
+@property(nonatomic,strong,nullable) NSTrackingArea *hudTrackingArea;
 @property(nonatomic,strong) NSImageView *iconView;
 @property(nonatomic,strong) NSTextField *titleField;
 @property(nonatomic,strong) NSButton *cancelButton;
@@ -118,6 +354,30 @@ static NSString *VIMFormatByteCount(uint64_t bytes) {
 @property(nonatomic,strong) NSTextField *speedField;
 @end
 @implementation VIMTransferHUDView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)mouseDown:(NSEvent *)event { (void)event; }
+- (void)mouseUp:(NSEvent *)event { (void)event; }
+- (void)rightMouseDown:(NSEvent *)event { (void)event; }
+- (void)rightMouseUp:(NSEvent *)event { (void)event; }
+- (void)otherMouseDown:(NSEvent *)event { (void)event; }
+- (void)otherMouseUp:(NSEvent *)event { (void)event; }
+- (void)scrollWheel:(NSEvent *)event { (void)event; }
+- (void)restoreHostCursor {
+    if(self.displayView)[self.displayView refreshNativeCursor];
+    else { [NSCursor unhide]; [NSCursor.arrowCursor set]; }
+}
+- (void)mouseEntered:(NSEvent *)event { (void)event; [self restoreHostCursor]; }
+- (void)mouseMoved:(NSEvent *)event { (void)event; [self restoreHostCursor]; }
+- (void)mouseExited:(NSEvent *)event { (void)event; if(self.displayView)[self.displayView refreshNativeCursor]; }
+- (void)cursorUpdate:(NSEvent *)event { (void)event; [self restoreHostCursor]; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if(self.hudTrackingArea)[self removeTrackingArea:self.hudTrackingArea];
+    self.hudTrackingArea=[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited|NSTrackingMouseMoved|NSTrackingCursorUpdate|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.hudTrackingArea];
+}
 - (void)layout {
     [super layout];
     CGPathRef shape=CGPathCreateWithRoundedRect(NSRectToCGRect(self.bounds),12,12,NULL);
@@ -454,12 +714,26 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSUInteger audioTraceEpoch;
 @property NSNumber *clipboardUID;
 @property NSPopover *performancePopover;
+@property BOOL performancePopoverPinned;
 @property NSTimer *performanceTimer;
+@property NSButton *perfPinButton;
+@property VIMPerfPillView *perfStatusPill;
+@property VIMPerfPillView *perfStatusDot;
+@property NSTextField *perfStatusLabel;
+@property NSTextField *perfFPSValueLabel;
+@property NSTextField *perfFPSSubLabel;
+@property NSTextField *perfCPUValueLabel;
+@property NSTextField *perfCPUSubLabel;
+@property NSTextField *perfMemValueLabel;
+@property NSTextField *perfMemSubLabel;
 @property NSTextField *perfDisplayLabel;
 @property NSTextField *perfGPULabel;
 @property NSTextField *perfCPULabel;
+@property VIMPerfPillView *perfToolsDot;
+@property NSTextField *perfToolsLabel;
 @property uint64_t perfLastCPUNanos;
 @property CFTimeInterval perfLastSampleTime;
+@property double perfLastCPUPct;
 @property BOOL restoreToolbarAfterFullScreen;
 @property VIMSMBService *smbService;
 @property VIMSharedFolderServer *sharedFolderServer;
@@ -525,6 +799,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSMutableSet<NSNumber *> *imageDevices;
 @property(copy,nullable) NSString *launchedWindowsGPU;
 @property(copy,nullable) NSString *launchedNeptuneBackend;
+@property(copy,nullable) NSString *launchedCPUBackend;
 @property BOOL bootToFirmwareRequested;
 @property BOOL relaunchToBootMenu;
 @property NSTimer *bootMenuKeyTimer;
@@ -540,10 +815,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property VIMTransferHUDView *transferHUD;
 @property NSTimer *transferHUDHideTimer;
 @property NSUInteger transferHUDGeneration;
-@property VIMSessionBannerView *windowsBanner;
+@property(nullable) VIMSessionBannerAccessoryController *windowsBannerController;
+@property(nullable) VIMSessionBannerItem *activeBannerItem;
+@property NSMutableArray<VIMSessionBannerItem *> *bannerQueue;
+@property BOOL suppressBannerResize;
 @property BOOL windowsInstallerEjectPrompted;
 @property NSTimer *windowsGuestToolsPromptTimer;
 @property BOOL windowsGuestToolsBannerDismissed;
+@property BOOL guestToolsISOMountedThisBoot;
+@property BOOL windowsInstallerWasRunning;
+@property(copy,nullable) NSDictionary *lastPersistedGuestToolsSnapshot;
 @property NSSize persistedAutoFitLogicalSize;
 @property BOOL preservingPersistedAutoFitTarget;
 @property BOOL windowsDPISyncInFlight;
@@ -834,6 +1115,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         _machineLock=-1;
         _vmActivityLock=[NSLock new];
         _activeFileDrops=[NSMutableDictionary new];
+        _bannerQueue=[NSMutableArray new];
+        _perfLastCPUPct=-1.0;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshUSBToolbar:) name:@"VIMHostUSBChanged" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applyModernHTTPSNotification:) name:VIMSessionApplyModernHTTPSNotification object:nil];
@@ -899,10 +1182,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
 }
 - (void)installWindowControls:(BOOL)running {
+    VIMSessionBannerAccessoryController *activeBanner=running?self.windowsBannerController:nil;
+    if(!running)[self dismissAllWindowsBanners];
     while(self.window.titlebarAccessoryViewControllers.count)[self.window removeTitlebarAccessoryViewControllerAtIndex:0];
     NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:running?@"GuestRunning":@"GuestStopped"];
     toolbar.delegate=self;toolbar.displayMode=NSToolbarDisplayModeIconOnly;toolbar.allowsUserCustomization=NO;
     self.window.toolbar=toolbar;VIMApplyToolbarAppearance(self.window);
+    if(activeBanner&&self.windowsBannerController==activeBanner) {
+        [self.window addTitlebarAccessoryViewController:activeBanner];
+    }
     if((self.window.styleMask&NSWindowStyleMaskFullScreen)&&[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]) {
         self.restoreToolbarAfterFullScreen=YES;self.window.toolbar.visible=NO;
     }
@@ -1518,6 +1806,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.displayView.windowsKeyboardMapping=windowsGuest?VIMWindowsKeyboardMappingFromConfig(self.machine.editableConfiguration):VIMWindowsKeyboardMappingDefault;
     self.displayView.guestHasNaturalScrolling=!self.machine.windowsGuest&&![@[@"tiger",@"leopard",@"snowleopard"] containsObject:self.machine.guest];
     self.displayView.relativeMouseSupported=[self supportsRelativeMouse];
+    self.displayView.relativeMouseRawInput=self.machine.relativeMouseRawInputEnabled;
     self.inputGeneration++;
     self.inputWaitingForPointer=nil;
     [self.inputCoalescer reset];self.inputCoalescer=nil;
@@ -1858,6 +2147,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         cpuConfiguration[@"X87Mode"]=value;
     }
     BOOL emulation=developmentTCG||VIMCPUUsesEmulation(cpuConfiguration,appleSilicon);
+    self.launchedCPUBackend=appleSilicon?(emulation?@"TCG":@"Hybrid"):@"HVF";
     NSUInteger configuredCPU=MAX((NSUInteger)1,[config[@"CPUCount"] unsignedIntegerValue]);
     NSUInteger configuredMemory=MAX((NSUInteger)1024,[config[@"MemoryMiB"] unsignedIntegerValue]);
     NSUInteger effectiveCPU=(appleSilicon&&!emulation)?MIN(configuredCPU,VIMHybridMaximumVCPUs):configuredCPU;
@@ -1939,7 +2229,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-device",@"isa-serial,chardev=vagagent,index=1",
             @"-monitor",@"none",
             @"-action",@"reboot=shutdown"]];
-        if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue])
+        if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery())
             [baseArguments addObjectsFromArray:@[@"-device",@"acpi-battery,id=acpi-battery0"]];
         if([config[@"AutoDisplayScalingEnabled"] boolValue]) {
             uint32_t desiredDPI=VIMWindowsDesiredDPI(self.machine.guest,self.retinaEnabled,VIMEffectiveBackingScale(self.window));
@@ -2521,7 +2811,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.log writeData:[@"\n[Virtual Intel Mac] Memory ordering: normal runtime barriers\n" dataUsingEncoding:NSUTF8StringEncoding]];
     [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@ runtime: %@\n",
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
-    if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue])
+    if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery())
         [self.log writeData:[@"[Virtual Aero Glass] Battery passthrough: enabled (ACPI PNP0C0A + ACPI0003)\n" dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
@@ -2663,11 +2953,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.automaticTabletTrim=VIMInitialTabletTrim(session.machine.guest,classicInstaller);
         session.tabletTrim=session.machine.windowsGuest?0:VIMConfiguredTabletTrim(session.machine.editableConfiguration,session.automaticTabletTrim);
         session.displayView.releaseWithControlOption=![session.machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
+        session.displayView.relativeMouseRawInput=session.machine.relativeMouseRawInputEnabled;
         if(session.machine.windowsGuest)
             session.displayView.windowsKeyboardMapping=VIMWindowsKeyboardMappingFromConfig(session.machine.editableConfiguration);
         if(!failure) {
             session.displayView.relativeMouseModeObserver=^{
                 [weakSelf.inputCoalescer flushNow];
+                [weakSelf updateInputCoalescerInterval];
                 [weakSelf retirePointerSelection];
                 [weakSelf selectPointerDevice];
                 [weakSelf installWindowControls:weakSelf.task.running];
@@ -4500,8 +4792,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&mhz);
         hz=(mhz+500)/1000;
     }
-    if(hz>=24&&hz<=240) {
-        self.inputCoalescer.minDispatchInterval=MAX(0.004,MIN(0.0167,1.0/(double)hz));
+    NSTimeInterval normalInterval=(hz>=24&&hz<=240)?MAX(0.004,MIN(0.0167,1.0/(double)hz)):0.008;
+    if(self.displayView.relativeMouseMode) {
+        self.inputCoalescer.minDispatchInterval=MIN(normalInterval,0.004);
+    } else {
+        self.inputCoalescer.minDispatchInterval=normalInterval;
     }
 }
 - (VIMInputCoalescer *)ensureInputCoalescer {
@@ -5180,6 +5475,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     uint32_t mhz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
     return (mhz+500)/1000;
 }
+- (NSUInteger)detectedHostRefreshRateHz {
+    uint32_t detectedMHz=60000u;
+    VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&detectedMHz);
+    return (detectedMHz+500)/1000;
+}
 - (void)syncWindowsRefreshRate {
     [self updateInputCoalescerInterval];
     if(!self.machine.windowsGuest||!self.task.running)return;
@@ -5194,6 +5494,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (NSString *)displayScalingFilter {return VIMDisplayScalingFilterPreference(self.machine.editableConfiguration);}
 - (NSString *)effectiveDisplayScalingFilter {return VIMEffectiveDisplayScalingFilter(self.machine.editableConfiguration,[VIMMetalView supportsMetalFXScaling]);}
+- (NSString *)automaticDisplayScalingFilter {return VIMAutomaticDisplayScalingFilter(self.machine.editableConfiguration,[VIMMetalView supportsMetalFXScaling]);}
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     session.displayView.scalingFilter=VIMScalingFilterFromString(session.effectiveDisplayScalingFilter);
@@ -5229,6 +5530,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.tabletTrim=VIMConfiguredTabletTrim(machine.editableConfiguration,session.automaticTabletTrim);
     }
     session.displayView.releaseWithControlOption=![machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
+    session.displayView.relativeMouseRawInput=machine.relativeMouseRawInputEnabled;
 }
 - (void)changeDisplayScalingFilter:(NSMenuItem *)sender {
     NSString *filter=sender.representedObject;
@@ -5390,8 +5692,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if([keys containsObject:@"WindowsKeyboardMapping"]&&self.machine.windowsGuest) {
         self.displayView.windowsKeyboardMapping=VIMWindowsKeyboardMappingFromConfig(editable);
     }
-    if([keys containsObject:@"InputReleaseShortcut"]||[keys containsObject:@"MouseRegionAccommodation"]) {
+    if([keys containsObject:@"InputReleaseShortcut"]||[keys containsObject:@"MouseRegionAccommodation"]||
+       [keys containsObject:@"RelativeMouseRawInput"]) {
         self.displayView.releaseWithControlOption=![editable[@"InputReleaseShortcut"] isEqual:@"command-option"];
+        self.displayView.relativeMouseRawInput=self.machine.relativeMouseRawInputEnabled;
         if(self.machine.windowsGuest)self.tabletTrim=0;
         else self.tabletTrim=VIMConfiguredTabletTrim(editable,self.automaticTabletTrim);
     }
@@ -5437,16 +5741,26 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     if([keys containsObject:@"ModernHTTPSEnabled"]&&self.machine.windowsGuest&&self.task.running) {
         if([editable[@"ModernHTTPSEnabled"] boolValue]&&self.windowsAgent.isConnected&&
-           !self.windowsAgent.guestTLS12Enabled&&!self.windowsTLSFixInFlight) {
-            self.windowsTLSFixAttempted=NO;
-            [self applyWindowsModernHTTPSInteractive:NO];
+           !self.windowsAgent.guestInstallerRunning&&!self.windowsTLSFixInFlight&&
+           VIMGuestOSRequiresLegacyModernHTTPS(self.windowsAgent.guestOSVersion,self.windowsAgent.guestOS,self.machine.guest)) {
+            BOOL tlsEnabled=self.windowsAgent.guestTLS12RegistryEnabled||self.windowsAgent.guestTLS12Enabled;
+            NSDictionary *bundled=[VIMSession bundledGuestToolsVersionInfo];
+            NSString *bundledCertVer=[bundled[@"root_cert_bundle_version"] isKindOfClass:NSString.class]?bundled[@"root_cert_bundle_version"]:@"";
+            NSString *guestCertVer=self.windowsAgent.guestRootCertBundleVersion?:@"";
+            BOOL certsOutdated=(bundledCertVer.length>0&&![bundledCertVer isEqualToString:guestCertVer]);
+            if(!tlsEnabled||certsOutdated) {
+                self.windowsTLSFixAttempted=NO;
+                [self applyWindowsModernHTTPSInteractive:NO window:self.window completion:nil];
+            }
         }
     }
     if([keys containsObject:@"DiskGiB"]&&!self.task.running&&self.machine.URL) {
         VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];
         if(fresh)self.machine=fresh;
     }
-    if(([keys containsObject:@"CPUBackend"]||[keys containsObject:@"NeptuneBackend"])&&self.performancePopover.shown) {
+    if(([keys containsObject:@"CPUBackend"]||[keys containsObject:@"NeptuneBackend"]||
+        [keys containsObject:@"DisplayScalingFilter"]||[keys containsObject:@"DisplayRefreshRate"])&&
+       self.performancePopover.shown) {
         [self refreshPerformanceHUD];
     }
 }
@@ -5455,7 +5769,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL matches=(note.object==self.machine)||
         ([note.object isKindOfClass:VIMMachine.class]&&[SessionKey((VIMMachine *)note.object) isEqual:SessionKey(self.machine)]);
     if(!matches)return;
-    [self applyWindowsModernHTTPSInteractive:YES];
+    [self applyWindowsModernHTTPSInteractive:YES window:self.window completion:nil];
 }
 - (void)hostWorkspaceDidWake:(NSNotification *)note {
     (void)note;
@@ -5508,6 +5822,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSUInteger appliedPct=(appliedDPI>=192)?200:((appliedDPI>=144)?150:((appliedDPI>=120)?125:100));
     __weak VIMSession *weakSelf=self;
     [self showWindowsBannerWithID:@"dpi-signout"
+                         priority:70
                              icon:@"display"
                             title:VIMLocalized(@"session.dpi.sign-out-title", @"Windows Display Scaling Updated")
                            detail:[NSString stringWithFormat:VIMLocalized(@"session.dpi.sign-out-detail", @"Windows text size was set to %lu%% (%ld DPI). Sign out and sign back in to Windows to apply the new scaling."), (unsigned long)appliedPct, (long)appliedDPI]
@@ -5524,7 +5839,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         }];
                     }
                    secondaryTitle:VIMLocalized(@"session.banner.later", @"Later")
-                  secondaryAction:nil];
+                  secondaryAction:nil
+                    dismissAction:nil];
 }
 - (void)syncWindowsGuestDPIIfNeeded {
     if(!self.machine.windowsGuest||!self.task.running||!self.windowsAgent.isConnected)return;
@@ -5536,11 +5852,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(self.windowsAgent.guestDPI==desiredDPI) {
         self.lastRequestedWindowsDPI=desiredDPI;
         if(activeDPI>0&&activeDPI!=desiredDPI) {
-            if(![self.windowsBanner.bannerID isEqualToString:@"dpi-signout"]) {
+            if(![self hasWindowsBannerWithID:@"dpi-signout"]) {
                 [self showWindowsDPISignOutBannerForDPI:desiredDPI];
             }
-        } else if([self.windowsBanner.bannerID isEqualToString:@"dpi-signout"]) {
-            [self dismissWindowsBanner];
+        } else if([self hasWindowsBannerWithID:@"dpi-signout"]) {
+            [self dismissWindowsBannerWithID:@"dpi-signout" invokeDismissBlock:NO];
         }
         return;
     }
@@ -5560,218 +5876,280 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Windows DPI updated to %ld (signOutRequired=%d)\n",(long)appliedDPI,signOutRequired] dataUsingEncoding:NSUTF8StringEncoding]];
         if(signOutRequired) {
             [s showWindowsDPISignOutBannerForDPI:appliedDPI];
-        } else if([s.windowsBanner.bannerID isEqualToString:@"dpi-signout"]) {
-            [s dismissWindowsBanner];
+        } else if([s hasWindowsBannerWithID:@"dpi-signout"]) {
+            [s dismissWindowsBannerWithID:@"dpi-signout" invokeDismissBlock:NO];
+        }
+    }];
+}
+- (void)restartWindowsGuestInteractive:(BOOL)interactive {
+    if(!self.machine.windowsGuest||!self.task.running)return;
+    if(!self.windowsAgent.isConnected) {
+        if(interactive) {
+            VIMPresentError(VIMSessionError(VIMLocalized(@"session.tls.agent-not-connected.title", @"Windows Guest Agent Not Connected")),self.window?:NSApp.mainWindow);
+        }
+        return;
+    }
+    __weak VIMSession *weakSelf=self;
+    [self.windowsAgent requestRestartWithCompletion:^(BOOL ok,NSString *errorMessage){
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        if(ok) {
+            [s dismissWindowsBannerWithID:@"tls-reboot" invokeDismissBlock:NO];
+            [s.log writeData:[@"\n[Virtual Aero Glass] Requested graceful Windows restart via Guest Agent\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        } else {
+            [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Guest restart request failed: %@\n",errorMessage?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            if(interactive&&errorMessage.length)VIMPresentError(VIMSessionError(errorMessage),s.window?:NSApp.mainWindow);
         }
     }];
 }
 - (void)applyWindowsModernHTTPSInteractive:(BOOL)interactive {
-    if(!self.machine.windowsGuest)return;
+    [self applyWindowsModernHTTPSInteractive:interactive window:self.window completion:nil];
+}
+- (void)applyWindowsModernHTTPSInteractive:(BOOL)interactive
+                                    window:(nullable NSWindow *)presentWindow
+                                completion:(void (^_Nullable)(BOOL ok,NSString *_Nullable message))completion {
+    if(!self.machine.windowsGuest){if(completion)completion(NO,nil);return;}
+    NSWindow *hostWindow=presentWindow?:self.window?:NSApp.mainWindow;
     if(!self.task.running) {
+        NSString *msg=VIMLocalized(@"session.tls.start-vm-detail", @"Start this Windows virtual machine before applying Modern HTTPS (TLS 1.2 and Root CA) settings.");
         if(interactive) {
             NSAlert *alert=[NSAlert new];
             alert.messageText=VIMLocalized(@"session.tls.start-vm-title", @"Start Virtual Machine First");
-            alert.informativeText=VIMLocalized(@"session.tls.start-vm-detail", @"Start this Windows virtual machine before applying Modern HTTPS (TLS 1.2 and Root CA) settings.");
+            alert.informativeText=msg;
             [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
-            VIMPresentAlert(alert,self.window?:NSApp.mainWindow,nil);
+            VIMPresentAlert(alert,hostWindow,nil);
         }
+        if(completion)completion(NO,msg);
         return;
     }
     if(!self.windowsAgent.isConnected) {
-        if(!interactive)return;
+        NSString *msg=VIMLocalized(@"session.tls.agent-not-connected.detail", @"Connect the Guest Tools CD and run Setup.exe in Windows (or tools\\InstallTLSFix.bat as Administrator) to configure Modern HTTPS automatically.");
+        if(!interactive){if(completion)completion(NO,msg);return;}
         NSAlert *alert=[NSAlert new];
         alert.messageText=VIMLocalized(@"session.tls.agent-not-connected.title", @"Windows Guest Agent Not Connected");
-        alert.informativeText=VIMLocalized(@"session.tls.agent-not-connected.detail", @"Connect the Guest Tools CD to run InstallTLSFix.bat as Administrator in Windows, or install Guest Tools first to configure Modern HTTPS automatically.");
+        alert.informativeText=msg;
         [alert addButtonWithTitle:VIMLocalized(@"session.tls.mount-tools-cd", @"Mount Guest Tools CD")];
         [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
-        VIMPresentAlert(alert,self.window,^(NSModalResponse response){
-            if(response!=NSAlertFirstButtonReturn)return;
+        VIMPresentAlert(alert,hostWindow,^(NSModalResponse response){
+            if(response!=NSAlertFirstButtonReturn){if(completion)completion(NO,nil);return;}
             [self mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *error){
-                if(error){VIMPresentError(error,self.window);return;}
+                if(error){VIMPresentError(error,hostWindow);if(completion)completion(NO,error.localizedDescription);return;}
                 NSAlert *done=[NSAlert new];
                 done.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
-                done.informativeText=VIMLocalized(@"session.tls.manual-instructions", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run InstallTLSFix.bat as Administrator to enable TLS 1.2 and update trusted root certificates.");
+                done.informativeText=VIMLocalized(@"session.tls.manual-instructions", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe (or tools\\InstallTLSFix.bat as Administrator) to enable TLS 1.2 and update trusted root certificates.");
                 [done addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
-                VIMPresentAlert(done,self.window,nil);
+                VIMPresentAlert(done,hostWindow,nil);
+                if(completion)completion(NO,nil);
             }];
         });
         return;
     }
-    if(self.windowsTLSFixInFlight)return;
+    if(self.windowsTLSFixInFlight){if(completion)completion(NO,nil);return;}
     self.windowsTLSFixInFlight=YES;
     self.windowsTLSFixAttempted=YES;
     __weak VIMSession *weakSelf=self;
     [self.windowsAgent applyTLSFixWithCompletion:^(BOOL ok,BOOL tls12Enabled,BOOL rebootRequired,NSString *err){
         VIMSession *s=weakSelf;
-        if(!s)return;
+        if(!s){if(completion)completion(ok,err);return;}
         s.windowsTLSFixInFlight=NO;
+        [s persistWindowsGuestToolsStatus];
         [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Apply Modern HTTPS: ok=%d tls12=%d reboot=%d err=%@\n",ok,tls12Enabled,rebootRequired,err?:@""] dataUsingEncoding:NSUTF8StringEncoding]];
         if(ok) {
+            NSString *detailMsg=rebootRequired
+                ?VIMLocalized(@"session.tls.applied.reboot-detail", @"TLS 1.2 and trusted root certificates were updated in Windows. Restart Windows for all apps to use the new settings.")
+                :VIMLocalized(@"session.tls.applied.detail", @"TLS 1.2 and trusted root certificates are now enabled in Windows.");
+            if(completion)completion(YES,detailMsg);
             if(interactive) {
                 NSAlert *alert=[NSAlert new];
                 alert.messageText=VIMLocalized(@"session.tls.applied.title", @"Modern HTTPS Enabled");
-                alert.informativeText=rebootRequired
-                    ?VIMLocalized(@"session.tls.applied.reboot-detail", @"TLS 1.2 and trusted root certificates were updated in Windows. Restart Windows for all apps to use the new settings.")
-                    :VIMLocalized(@"session.tls.applied.detail", @"TLS 1.2 and trusted root certificates are now enabled in Windows.");
-                [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
-                VIMPresentAlert(alert,s.window,nil);
-            } else if(rebootRequired&&!s.diagnosticDirectory.length) {
-                [s showWindowsBannerWithID:@"tls-reboot"
-                                      icon:@"lock.shield"
-                                     title:VIMLocalized(@"session.tls.applied.title", @"Modern HTTPS Enabled")
-                                    detail:VIMLocalized(@"session.tls.applied.reboot-detail", @"TLS 1.2 and trusted root certificates were updated in Windows. Restart Windows for all apps to use the new settings.")
-                              primaryTitle:nil
-                             primaryAction:nil
-                            secondaryTitle:VIMLocalized(@"session.banner.dismiss", @"Dismiss")
-                           secondaryAction:nil];
-            }
-        } else if(interactive) {
-            NSAlert *alert=[NSAlert new];
-            alert.alertStyle=NSAlertStyleWarning;
-            alert.messageText=VIMLocalized(@"session.tls.failed.title", @"Modern HTTPS Could Not Be Applied Automatically");
-            alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.tls.failed.detail", @"%@\n\nYou can mount the Guest Tools CD and run InstallTLSFix.bat as Administrator inside Windows."),err?:VIMLocalized(@"session.tls.failed.unknown", @"The guest agent could not apply the TLS 1.2 configuration.")];
-            [alert addButtonWithTitle:VIMLocalized(@"session.tls.mount-tools-cd", @"Mount Guest Tools CD")];
-            [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
-            VIMPresentAlert(alert,s.window,^(NSModalResponse response){
-                if(response==NSAlertFirstButtonReturn) {
-                    [s mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *mountErr){
-                        if(mountErr)VIMPresentError(mountErr,s.window);
-                    }];
+                alert.informativeText=detailMsg;
+                if(rebootRequired) {
+                    [alert addButtonWithTitle:VIMLocalized(@"session.banner.restart-now", @"Restart Now")];
+                    [alert addButtonWithTitle:VIMLocalized(@"session.banner.later", @"Later")];
+                    VIMPresentAlert(alert,hostWindow,^(NSModalResponse response){
+                        if(response==NSAlertFirstButtonReturn) {
+                            [s restartWindowsGuestInteractive:YES];
+                        } else if(!s.diagnosticDirectory.length) {
+                            [s showWindowsTLSRebootBanner];
+                        }
+                    });
+                } else {
+                    [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                    VIMPresentAlert(alert,hostWindow,nil);
                 }
-            });
+            } else if(rebootRequired&&!s.diagnosticDirectory.length) {
+                [s showWindowsTLSRebootBanner];
+            }
+        } else {
+            if(completion)completion(NO,err);
+            if(interactive) {
+                NSAlert *alert=[NSAlert new];
+                alert.alertStyle=NSAlertStyleWarning;
+                alert.messageText=VIMLocalized(@"session.tls.failed.title", @"Modern HTTPS Could Not Be Applied Automatically");
+                alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.tls.failed.detail", @"%@\n\nYou can mount the Guest Tools CD and run Setup.exe (or tools\\InstallTLSFix.bat as Administrator) inside Windows."),err?:VIMLocalized(@"session.tls.failed.unknown", @"The guest agent could not apply the TLS 1.2 configuration.")];
+                [alert addButtonWithTitle:VIMLocalized(@"session.tls.mount-tools-cd", @"Mount Guest Tools CD")];
+                [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+                VIMPresentAlert(alert,hostWindow,^(NSModalResponse response){
+                    if(response==NSAlertFirstButtonReturn) {
+                        [s mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *mountErr){
+                            if(mountErr)VIMPresentError(mountErr,hostWindow);
+                        }];
+                    }
+                });
+            }
         }
     }];
 }
-- (void)dismissWindowsBanner {
-    [self.windowsBanner removeFromSuperview];
-    self.windowsBanner=nil;
+- (void)showWindowsTLSRebootBanner {
+    __weak VIMSession *weakSelf=self;
+    [self showWindowsBannerWithID:@"tls-reboot"
+                         priority:80
+                             icon:@"lock.shield"
+                            title:VIMLocalized(@"session.tls.applied.title", @"Modern HTTPS Enabled")
+                           detail:VIMLocalized(@"session.tls.applied.reboot-detail", @"TLS 1.2 and trusted root certificates were updated in Windows. Restart Windows for all apps to use the new settings.")
+                     primaryTitle:VIMLocalized(@"session.banner.restart-now", @"Restart Now")
+                    primaryAction:^{
+                        VIMSession *s=weakSelf;
+                        if(s)[s restartWindowsGuestInteractive:YES];
+                    }
+                   secondaryTitle:nil
+                  secondaryAction:nil
+                    dismissAction:nil];
+}
+- (BOOL)hasWindowsBannerWithID:(NSString *)bannerID {
+    if(!bannerID.length)return NO;
+    if([self.activeBannerItem.bannerID isEqualToString:bannerID])return YES;
+    for(VIMSessionBannerItem *item in self.bannerQueue) {
+        if([item.bannerID isEqualToString:bannerID])return YES;
+    }
+    return NO;
+}
+- (void)detachActiveBannerAccessory {
+    if(self.windowsBannerController&&self.window) {
+        NSUInteger idx=[self.window.titlebarAccessoryViewControllers indexOfObjectIdenticalTo:self.windowsBannerController];
+        if(idx!=NSNotFound) {
+            self.suppressBannerResize=YES;
+            [self.window removeTitlebarAccessoryViewControllerAtIndex:idx];
+            self.suppressBannerResize=NO;
+        }
+    }
+    self.windowsBannerController=nil;
+    self.activeBannerItem=nil;
+}
+- (void)presentBannerItem:(VIMSessionBannerItem *)item {
+    if(!item||!self.window||!self.task.running||self.diagnosticDirectory.length)return;
+    [self detachActiveBannerAccessory];
+    VIMSessionBannerAccessoryController *controller=[[VIMSessionBannerAccessoryController alloc] initWithBannerItem:item];
+    NSString *bannerID=item.bannerID;
+    __weak VIMSession *weakSelf=self;
+    controller.onPrimary=^{
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        dispatch_block_t action=item.primaryBlock;
+        [s dismissWindowsBannerWithID:bannerID invokeDismissBlock:NO];
+        if(action)action();
+        if(s.window.isKeyWindow&&s.displayView&&!s.window.attachedSheet)[s.window makeFirstResponder:s.displayView];
+    };
+    controller.onSecondary=^{
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        dispatch_block_t action=item.secondaryBlock;
+        [s dismissWindowsBannerWithID:bannerID invokeDismissBlock:NO];
+        if(action)action();
+        if(s.window.isKeyWindow&&s.displayView&&!s.window.attachedSheet)[s.window makeFirstResponder:s.displayView];
+    };
+    controller.onDismiss=^{
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        [s dismissWindowsBannerWithID:bannerID invokeDismissBlock:YES];
+        if(s.window.isKeyWindow&&s.displayView&&!s.window.attachedSheet)[s.window makeFirstResponder:s.displayView];
+    };
+    self.activeBannerItem=item;
+    self.windowsBannerController=controller;
+    self.suppressBannerResize=YES;
+    [self.window addTitlebarAccessoryViewController:controller];
+    self.suppressBannerResize=NO;
+}
+- (void)insertBannerIntoQueue:(VIMSessionBannerItem *)item {
+    if(!self.bannerQueue)self.bannerQueue=[NSMutableArray new];
+    NSUInteger insertIdx=self.bannerQueue.count;
+    for(NSUInteger i=0;i<self.bannerQueue.count;i++) {
+        if(item.priority>self.bannerQueue[i].priority){insertIdx=i;break;}
+    }
+    [self.bannerQueue insertObject:item atIndex:insertIdx];
+}
+- (void)dismissWindowsBannerWithID:(NSString *)bannerID invokeDismissBlock:(BOOL)invokeDismissBlock {
+    if(!bannerID.length)return;
+    if([self.activeBannerItem.bannerID isEqualToString:bannerID]) {
+        dispatch_block_t dismissBlock=invokeDismissBlock?self.activeBannerItem.dismissBlock:nil;
+        [self detachActiveBannerAccessory];
+        if(dismissBlock)dismissBlock();
+        if(self.bannerQueue.count>0&&self.task.running&&!self.diagnosticDirectory.length) {
+            VIMSessionBannerItem *next=self.bannerQueue.firstObject;
+            [self.bannerQueue removeObjectAtIndex:0];
+            [self presentBannerItem:next];
+        }
+        return;
+    }
+    for(NSInteger i=(NSInteger)self.bannerQueue.count-1;i>=0;i--) {
+        if([self.bannerQueue[(NSUInteger)i].bannerID isEqualToString:bannerID]) {
+            [self.bannerQueue removeObjectAtIndex:(NSUInteger)i];
+        }
+    }
+}
+- (void)dismissAllWindowsBanners {
+    [self.bannerQueue removeAllObjects];
+    [self detachActiveBannerAccessory];
 }
 - (void)showWindowsBannerWithID:(NSString *)bannerID
+                       priority:(NSInteger)priority
                            icon:(NSString *)symbolName
                           title:(NSString *)title
                          detail:(NSString *)detail
                    primaryTitle:(nullable NSString *)primaryTitle
                   primaryAction:(nullable dispatch_block_t)primaryAction
                  secondaryTitle:(nullable NSString *)secondaryTitle
-                secondaryAction:(nullable dispatch_block_t)secondaryAction {
-    NSView *content=self.window.contentView;
-    if(!content||!self.displayView||self.displayView.superview!=content)return;
-    [self dismissWindowsBanner];
-    VIMSessionBannerView *banner=[VIMSessionBannerView new];
-    banner.bannerID=bannerID;
-    banner.wantsLayer=YES;
-    banner.layer.shadowColor=NSColor.blackColor.CGColor;
-    banner.layer.shadowOpacity=0.28f;
-    banner.layer.shadowRadius=12;
-    banner.layer.shadowOffset=CGSizeMake(0,-4);
-    banner.translatesAutoresizingMaskIntoConstraints=NO;
-    NSVisualEffectView *material=[NSVisualEffectView new];
-    material.material=NSVisualEffectMaterialHUDWindow;
-    material.blendingMode=NSVisualEffectBlendingModeWithinWindow;
-    material.state=NSVisualEffectStateActive;
-    material.wantsLayer=YES;
-    material.layer.cornerRadius=12;
-    material.layer.masksToBounds=YES;
-    material.layer.borderWidth=1.0;
-    material.layer.borderColor=[NSColor.separatorColor colorWithAlphaComponent:0.25].CGColor;
-    material.translatesAutoresizingMaskIntoConstraints=NO;
-    [banner addSubview:material];
-    NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:symbolName?:@"info.circle" accessibilityDescription:nil]];
-    icon.contentTintColor=NSColor.controlAccentColor;
-    icon.translatesAutoresizingMaskIntoConstraints=NO;
-    NSTextField *titleField=[NSTextField labelWithString:title];
-    titleField.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-    NSTextField *detailField=[NSTextField wrappingLabelWithString:detail];
-    detailField.font=[NSFont systemFontOfSize:11.5];
-    detailField.textColor=NSColor.secondaryLabelColor;
-    NSStackView *header=[NSStackView stackViewWithViews:@[icon,titleField]];
-    header.orientation=NSUserInterfaceLayoutOrientationHorizontal;
-    header.alignment=NSLayoutAttributeCenterY;
-    header.spacing=6;
-    NSMutableArray<NSView *> *rows=[NSMutableArray arrayWithObjects:header,detailField,nil];
-    __weak VIMSession *weakSelf=self;
-    banner.dismissHandler=^{
-        VIMSession *s=weakSelf;
-        [s dismissWindowsBanner];
-        [s.window makeFirstResponder:s.displayView];
-    };
-    NSMutableArray<NSView *> *buttons=[NSMutableArray new];
-    if(secondaryTitle.length) {
-        NSButton *sec=[NSButton buttonWithTitle:secondaryTitle target:banner action:@selector(handleSecondary:)];
-        sec.controlSize=NSControlSizeSmall;
-        sec.bezelStyle=NSBezelStyleRounded;
-        banner.secondaryHandler=^{
-            VIMSession *s=weakSelf;
-            [s dismissWindowsBanner];
-            if(secondaryAction)secondaryAction();
-            [s.window makeFirstResponder:s.displayView];
-        };
-        [buttons addObject:sec];
+                secondaryAction:(nullable dispatch_block_t)secondaryAction
+                  dismissAction:(nullable dispatch_block_t)dismissAction {
+    if(!bannerID.length||!self.window||!self.task.running||self.diagnosticDirectory.length)return;
+    VIMSessionBannerItem *item=[VIMSessionBannerItem new];
+    item.bannerID=bannerID;
+    item.priority=priority;
+    item.icon=symbolName?:@"info.circle";
+    item.title=title?:@"";
+    item.detail=detail?:@"";
+    item.primaryTitle=primaryTitle;
+    item.primaryBlock=primaryAction;
+    item.secondaryTitle=secondaryTitle;
+    item.secondaryBlock=secondaryAction;
+    item.dismissBlock=dismissAction;
+    // Deduplicate queued entries with the same bannerID.
+    for(NSInteger i=(NSInteger)self.bannerQueue.count-1;i>=0;i--) {
+        if([self.bannerQueue[(NSUInteger)i].bannerID isEqualToString:bannerID]) {
+            [self.bannerQueue removeObjectAtIndex:(NSUInteger)i];
+        }
     }
-    if(primaryTitle.length) {
-        NSButton *pri=[NSButton buttonWithTitle:primaryTitle target:banner action:@selector(handlePrimary:)];
-        pri.controlSize=NSControlSizeSmall;
-        pri.bezelStyle=NSBezelStyleRounded;
-        pri.bezelColor=NSColor.controlAccentColor;
-        banner.primaryHandler=^{
-            VIMSession *s=weakSelf;
-            [s dismissWindowsBanner];
-            if(primaryAction)primaryAction();
-            [s.window makeFirstResponder:s.displayView];
-        };
-        [buttons addObject:pri];
+    if(!self.activeBannerItem||[self.activeBannerItem.bannerID isEqualToString:bannerID]) {
+        [self presentBannerItem:item];
+        return;
     }
-    if(buttons.count) {
-        NSView *spacer=[NSView new];
-        [spacer setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        NSMutableArray<NSView *> *rowItems=[NSMutableArray arrayWithObject:spacer];
-        [rowItems addObjectsFromArray:buttons];
-        NSStackView *buttonRow=[NSStackView stackViewWithViews:rowItems];
-        buttonRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
-        buttonRow.alignment=NSLayoutAttributeCenterY;
-        buttonRow.spacing=8;
-        [rows addObject:buttonRow];
+    if(item.priority>self.activeBannerItem.priority) {
+        VIMSessionBannerItem *preempted=self.activeBannerItem;
+        [self insertBannerIntoQueue:preempted];
+        [self presentBannerItem:item];
+        return;
     }
-    NSStackView *stack=[NSStackView stackViewWithViews:rows];
-    stack.orientation=NSUserInterfaceLayoutOrientationVertical;
-    stack.alignment=NSLayoutAttributeLeading;
-    stack.spacing=6;
-    stack.translatesAutoresizingMaskIntoConstraints=NO;
-    [material addSubview:stack];
-    [content addSubview:banner positioned:NSWindowAbove relativeTo:self.displayView];
-    NSLayoutConstraint *preferredWidth=[banner.widthAnchor constraintEqualToConstant:440];
-    preferredWidth.priority=NSLayoutPriorityDefaultHigh;
-    NSMutableArray<NSLayoutConstraint *> *constraints=[NSMutableArray arrayWithArray:@[
-        preferredWidth,
-        [banner.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-        [banner.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
-        [banner.widthAnchor constraintLessThanOrEqualToAnchor:content.widthAnchor constant:-32],
-        [material.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor],
-        [material.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor],
-        [material.topAnchor constraintEqualToAnchor:banner.topAnchor],
-        [material.bottomAnchor constraintEqualToAnchor:banner.bottomAnchor],
-        [stack.leadingAnchor constraintEqualToAnchor:material.leadingAnchor constant:16],
-        [stack.trailingAnchor constraintEqualToAnchor:material.trailingAnchor constant:-16],
-        [stack.topAnchor constraintEqualToAnchor:material.topAnchor constant:12],
-        [stack.bottomAnchor constraintEqualToAnchor:material.bottomAnchor constant:-12],
-        [detailField.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
-        [icon.widthAnchor constraintEqualToConstant:16],
-        [icon.heightAnchor constraintEqualToConstant:16],
-    ]];
-    if(rows.count>2)[constraints addObject:[rows.lastObject.widthAnchor constraintEqualToAnchor:stack.widthAnchor]];
-    [NSLayoutConstraint activateConstraints:constraints];
-    self.windowsBanner=banner;
+    [self insertBannerIntoQueue:item];
 }
 - (void)promptToEjectWindowsInstallerISOIfNeeded {
     if(!self.machine.windowsGuest||!self.task.running||self.windowsInstallerEjectPrompted||self.diagnosticDirectory.length)return;
     NSString *slot0Path=self.insertedMediaPath;
     if(!slot0Path.length||[self.insertedMediaFormat isEqual:@"dmg"])return;
-    NSString *toolsISO=[self guestToolsISOPath];
-    if((toolsISO.length&&[slot0Path isEqualToString:toolsISO])||
-       [slot0Path.lastPathComponent.lowercaseString isEqualToString:@"virtualaeroglasstools.iso"])return;
+    if([VIMSession isGuestToolsISOPath:slot0Path])return;
     self.windowsInstallerEjectPrompted=YES;
     __weak VIMSession *weakSelf=self;
     [self showWindowsBannerWithID:@"installer-iso"
+                         priority:40
                              icon:@"opticaldisc"
                             title:VIMLocalized(@"session.installer-iso.title", @"Installer Disc Still Connected")
                            detail:[NSString stringWithFormat:VIMLocalized(@"session.installer-iso.detail", @"“%@” is still connected to CD/DVD drive 1. Eject it so future restarts boot straight into Windows."),slot0Path.lastPathComponent]
@@ -5780,30 +6158,68 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         VIMSession *s=weakSelf;
                         if(s)[VIMSession ejectImageForMachine:s.machine slot:0 window:s.window];
                     }
-                   secondaryTitle:VIMLocalized(@"session.banner.dismiss", @"Dismiss")
-                  secondaryAction:nil];
+                   secondaryTitle:nil
+                  secondaryAction:nil
+                    dismissAction:nil];
+}
++ (nullable NSDictionary<NSString *, id> *)readPersistedGuestToolsStatusForMachine:(VIMMachine *)machine {
+    if(!machine.URL)return nil;
+    NSURL *url=[machine.URL URLByAppendingPathComponent:@"State/GuestToolsStatus.plist"];
+    NSDictionary *dict=[NSDictionary dictionaryWithContentsOfURL:url];
+    return [dict isKindOfClass:NSDictionary.class]?dict:nil;
+}
+- (nullable NSDictionary<NSString *, id> *)readPersistedGuestToolsStatus {
+    return [VIMSession readPersistedGuestToolsStatusForMachine:self.machine];
+}
+- (BOOL)hasWindowsGuestToolsInstalledRecord {
+    NSDictionary *persisted=[self readPersistedGuestToolsStatus];
+    if(!persisted)return NO;
+    if([persisted[@"InstalledOnce"] boolValue])return YES;
+    NSString *drv=[persisted[@"DriverVersion"] isKindOfClass:NSString.class]?persisted[@"DriverVersion"]:@"";
+    NSString *agt=[persisted[@"AgentVersion"] isKindOfClass:NSString.class]?persisted[@"AgentVersion"]:@"";
+    return drv.length>0||agt.length>0;
+}
+- (BOOL)isWindowsOSInstallerISOMountedInSlot0 {
+    if(self.insertedMediaPath.length&&![self.insertedMediaFormat isEqual:@"dmg"]&&
+       ![VIMSession isGuestToolsISOPath:self.insertedMediaPath]) {
+        return YES;
+    }
+    NSDictionary *slot0=[VIMSession imageRecordForMachine:self.machine slot:0];
+    NSString *slot0Path=[slot0[@"Path"] isKindOfClass:NSString.class]?slot0[@"Path"]:@"";
+    NSString *slot0Fmt=[slot0[@"Format"] isKindOfClass:NSString.class]?slot0[@"Format"]:nil;
+    if(slot0Path.length&&![slot0Fmt isEqual:@"dmg"]&&![slot0Path.pathExtension.lowercaseString isEqualToString:@"dmg"]&&
+       ![VIMSession isGuestToolsISOPath:slot0Path]) {
+        return YES;
+    }
+    return NO;
+}
+- (BOOL)isWindowsWDDMGraphicsActive {
+    if(!self.machine.windowsGuest||[self.launchedWindowsGPU isEqual:@"vga"])return NO;
+    NSDictionary *cursorDiag=[self.displayView cursorDiagnostics];
+    return [cursorDiag[@"GlyphUpdates"] unsignedIntegerValue]>0;
 }
 - (void)scheduleWindowsGuestToolsFirstRunPrompt {
     [self.windowsGuestToolsPromptTimer invalidate];
     self.windowsGuestToolsPromptTimer=nil;
-    if(!self.machine.windowsGuest||!self.task.running||self.diagnosticDirectory.length||self.windowsGuestToolsBannerDismissed)return;
+    if(!self.machine.windowsGuest||!self.task.running||self.diagnosticDirectory.length||
+       self.windowsGuestToolsBannerDismissed||self.machine.guestToolsFirstRunPromptDismissed)return;
+    if([self hasWindowsGuestToolsInstalledRecord])return;
+    if([self isWindowsOSInstallerISOMountedInSlot0])return;
     __weak VIMSession *weakSelf=self;
     self.windowsGuestToolsPromptTimer=[NSTimer scheduledTimerWithTimeInterval:45.0 repeats:NO block:^(NSTimer *timer){
         VIMSession *s=weakSelf;
         if(!s)return;
         s.windowsGuestToolsPromptTimer=nil;
-        if(!s.task.running||s.isPaused||s.windowsAgent.isConnected||s.windowsGuestToolsBannerDismissed||s.diagnosticDirectory.length)return;
-        NSString *toolsISO=[s guestToolsISOPath];
+        if(!s.task.running||s.isPaused||s.windowsAgent.isConnected||s.windowsGuestToolsBannerDismissed||
+           s.machine.guestToolsFirstRunPromptDismissed||s.diagnosticDirectory.length)return;
+        if([s hasWindowsGuestToolsInstalledRecord])return;
+        if([s isWindowsOSInstallerISOMountedInSlot0])return;
+        if([s isWindowsWDDMGraphicsActive])return;
         for(NSDictionary *img in [VIMSession connectedImagesForMachine:s.machine]) {
-            NSString *imgPath=img[@"Path"];
-            if((toolsISO.length&&[imgPath isEqualToString:toolsISO])||
-               [imgPath.lastPathComponent.lowercaseString isEqualToString:@"virtualaeroglasstools.iso"])return;
+            if([VIMSession isGuestToolsISOPath:img[@"Path"]])return;
         }
-        NSDictionary *state=[s guestToolsUpdateState];
-        NSString *sig=[state[@"Signature"] length]?state[@"Signature"]:@"first-run";
-        NSString *dismissed=[s.machine.editableConfiguration[@"DismissedGuestToolsVersion"] isKindOfClass:NSString.class]?s.machine.editableConfiguration[@"DismissedGuestToolsVersion"]:nil;
-        if([dismissed isEqualToString:sig]||[dismissed isEqualToString:@"first-run"])return;
         [s showWindowsBannerWithID:@"guest-tools-firstrun"
+                          priority:30
                               icon:@"opticaldisc"
                              title:VIMLocalized(@"session.guest-tools-banner.title", @"Install Guest Tools")
                             detail:VIMLocalized(@"session.guest-tools-banner.detail", @"Install Virtual Aero Glass Guest Tools in Windows for WDDM Aero graphics, clipboard sync, shared folders, and drag-and-drop.")
@@ -5812,14 +6228,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                          VIMSession *live=weakSelf;
                          if(live)[live installGuestTools:live];
                      }
-                    secondaryTitle:VIMLocalized(@"session.banner.dismiss", @"Dismiss")
-                   secondaryAction:^{
-                       VIMSession *live=weakSelf;
-                       if(!live)return;
-                       live.windowsGuestToolsBannerDismissed=YES;
-                       if([live.machine respondsToSelector:@selector(saveSettings:error:)])
-                           [live.machine saveSettings:@{@"DismissedGuestToolsVersion":sig} error:nil];
-                   }];
+                    secondaryTitle:nil
+                   secondaryAction:nil
+                     dismissAction:^{
+                         VIMSession *live=weakSelf;
+                         if(!live)return;
+                         live.windowsGuestToolsBannerDismissed=YES;
+                         if([live.machine respondsToSelector:@selector(saveSettings:error:)])
+                             [live.machine saveSettings:@{@"GuestToolsFirstRunPromptDismissed":@YES} error:nil];
+                     }];
     }];
 }
 - (void)revealSharedFolderFromMenu:(NSMenuItem *)sender {
@@ -5908,16 +6325,32 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(nowConnected) {
             [s stopBootMenuKeyInjection];
             [s.windowsGuestToolsPromptTimer invalidate];s.windowsGuestToolsPromptTimer=nil;
-            if([s.windowsBanner.bannerID isEqualToString:@"guest-tools-firstrun"])[s dismissWindowsBanner];
+            [s dismissWindowsBannerWithID:@"guest-tools-firstrun" invokeDismissBlock:NO];
+            BOOL installerRunning=s.windowsAgent.guestInstallerRunning;
+            if(s.windowsInstallerWasRunning&&!installerRunning) {
+                s.guestToolsISOMountedThisBoot=NO;
+                s.windowsToolsUpdateChecked=NO;
+            }
+            s.windowsInstallerWasRunning=installerRunning;
+            [s persistWindowsGuestToolsStatus];
             if(!wasConnected) {
                 [s scheduleWindowsGuestClockSync];
                 [s promptToEjectWindowsInstallerISOIfNeeded];
             }
             [s syncWindowsGuestDPIIfNeeded];
-            NSDictionary *editable=s.machine.editableConfiguration;
-            if([editable[@"ModernHTTPSEnabled"] boolValue]&&!s.windowsAgent.guestTLS12Enabled&&
-               !s.windowsTLSFixAttempted&&!s.windowsTLSFixInFlight) {
-                [s applyWindowsModernHTTPSInteractive:NO];
+            if(!installerRunning&&!s.windowsTLSFixAttempted&&!s.windowsTLSFixInFlight&&
+               VIMGuestOSRequiresLegacyModernHTTPS(s.windowsAgent.guestOSVersion,s.windowsAgent.guestOS,s.machine.guest)) {
+                NSDictionary *editable=s.machine.editableConfiguration;
+                id modernPref=editable[@"ModernHTTPSEnabled"];
+                BOOL modernEnabled=modernPref?[modernPref boolValue]:YES;
+                BOOL tlsEnabled=s.windowsAgent.guestTLS12RegistryEnabled||s.windowsAgent.guestTLS12Enabled;
+                NSDictionary *bundled=[VIMSession bundledGuestToolsVersionInfo];
+                NSString *bundledCertVer=[bundled[@"root_cert_bundle_version"] isKindOfClass:NSString.class]?bundled[@"root_cert_bundle_version"]:@"";
+                NSString *guestCertVer=s.windowsAgent.guestRootCertBundleVersion?:@"";
+                BOOL certsOutdated=(bundledCertVer.length>0&&![bundledCertVer isEqualToString:guestCertVer]);
+                if(modernEnabled&&(!tlsEnabled||certsOutdated)) {
+                    [s applyWindowsModernHTTPSInteractive:NO window:s.window completion:nil];
+                }
             }
         }
         if(nowConnected&&!s.windowsSharesSyncInFlight) {
@@ -5932,6 +6365,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!nowConnected) {
             s.windowsToolsUpdateChecked=NO;
             s.windowsToolsCheckedVersion=nil;
+            s.windowsInstallerWasRunning=NO;
         } else {
             NSString *agentVer=s.windowsAgent.agentVersion?:@"";
             NSString *driverVer=s.windowsAgent.driverVersion?:@"";
@@ -5940,7 +6374,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(s.windowsToolsUpdateChecked&&![s.windowsToolsCheckedVersion isEqualToString:reported]) {
                     s.windowsToolsUpdateChecked=NO;
                 }
-                if(!s.windowsToolsUpdateChecked) {
+                if(!s.windowsToolsUpdateChecked&&!s.windowsAgent.guestInstallerRunning) {
                     [s checkWindowsGuestToolsVersion];
                 }
             }
@@ -5955,12 +6389,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Windows Guest Agent socket connect deferred: %@\n",err.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
 }
-- (nullable NSDictionary<NSString *, id> *)bundledGuestToolsVersionInfo {
++ (nullable NSDictionary<NSString *, id> *)bundledGuestToolsVersionInfo {
     NSMutableArray<NSString *> *candidates=[NSMutableArray new];
     NSString *bundled=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GuestToolsVersion.json"];
     if(bundled.length)[candidates addObject:bundled];
     NSString *root=VIMDevelopmentSourceRoot();
-    if(root.length)[candidates addObject:[root stringByAppendingPathComponent:@"Build/Win7-Drivers/VirtualAeroGlassTools.version.json"]];
+    if(root.length) {
+        [candidates addObject:[root stringByAppendingPathComponent:@"Build/Win7-Drivers/VirtualAeroGlassTools.version.json"]];
+        [candidates addObject:[root stringByAppendingPathComponent:@"Source/Build/Win7-Drivers/VirtualAeroGlassTools.version.json"]];
+    }
     for(NSString *path in candidates) {
         NSData *data=[NSData dataWithContentsOfFile:path];
         if(!data.length)continue;
@@ -5968,6 +6405,31 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if([obj isKindOfClass:NSDictionary.class])return obj;
     }
     return nil;
+}
+- (nullable NSDictionary<NSString *, id> *)bundledGuestToolsVersionInfo {
+    return [VIMSession bundledGuestToolsVersionInfo];
+}
+- (void)persistWindowsGuestToolsStatus {
+    if(!self.machine.windowsGuest||!self.machine.URL||!self.windowsAgent.isConnected)return;
+    NSString *agentVer=self.windowsAgent.agentVersion?:@"";
+    NSString *driverVer=self.windowsAgent.driverVersion?:@"";
+    NSString *osVer=self.windowsAgent.guestOSVersion?:@"";
+    NSString *rootCertVer=self.windowsAgent.guestRootCertBundleVersion?:@"";
+    BOOL tls12=(self.windowsAgent.guestTLS12RegistryEnabled||self.windowsAgent.guestTLS12Enabled);
+    NSMutableDictionary *snapshot=[NSMutableDictionary new];
+    snapshot[@"InstalledOnce"]=@YES;
+    if(agentVer.length)snapshot[@"AgentVersion"]=agentVer;
+    if(driverVer.length)snapshot[@"DriverVersion"]=driverVer;
+    if(osVer.length)snapshot[@"GuestOSVersion"]=osVer;
+    snapshot[@"TLS12Enabled"]=@(tls12);
+    snapshot[@"KB3140245Present"]=@(self.windowsAgent.guestKB3140245Present);
+    snapshot[@"KB4019276Present"]=@(self.windowsAgent.guestKB4019276Present);
+    if(rootCertVer.length)snapshot[@"RootCertBundleVersion"]=rootCertVer;
+    if(self.lastPersistedGuestToolsSnapshot&&[self.lastPersistedGuestToolsSnapshot isEqualToDictionary:snapshot])return;
+    self.lastPersistedGuestToolsSnapshot=[snapshot copy];
+    snapshot[@"UpdatedAt"]=NSDate.date;
+    NSData *plist=[NSPropertyListSerialization dataWithPropertyList:snapshot format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+    if(plist)[plist writeToURL:[self.machine.URL URLByAppendingPathComponent:@"State/GuestToolsStatus.plist"] options:NSDataWritingAtomic error:NULL];
 }
 - (NSDictionary<NSString *, id> *)guestToolsUpdateState {
     NSDictionary *bundled=[self bundledGuestToolsVersionInfo];
@@ -5985,13 +6447,141 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSString *sig=[NSString stringWithFormat:@"%@|%@",bundledDriver,bundledAgent];
     return @{@"Bundled":bundled,@"Available":@(agentOutdated||driverOutdated),@"Signature":sig};
 }
+- (BOOL)guestToolsUpdateAvailable {
+    if(!self.machine.windowsGuest)return NO;
+    return [[VIMSession guestToolsStatusForMachine:self.machine][@"UpdateAvailable"] boolValue];
+}
++ (NSDictionary<NSString *, id> *)guestToolsStatusForMachine:(VIMMachine *)machine {
+    VIMSession *session=machine?sessions[SessionKey(machine)]:nil;
+    BOOL running=(session!=nil&&session.task.running);
+    BOOL connected=(running&&session.windowsAgent.isConnected);
+    NSDictionary *bundled=[self bundledGuestToolsVersionInfo];
+    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
+    NSString *bundledRootCert=[bundled[@"root_cert_bundle_version"] isKindOfClass:NSString.class]?bundled[@"root_cert_bundle_version"]:@"";
+    NSDictionary *persisted=machine?[self readPersistedGuestToolsStatusForMachine:machine]:nil;
+    NSString *persistedDriver=[persisted[@"DriverVersion"] isKindOfClass:NSString.class]?persisted[@"DriverVersion"]:@"";
+    NSString *persistedAgent=[persisted[@"AgentVersion"] isKindOfClass:NSString.class]?persisted[@"AgentVersion"]:@"";
+    NSString *persistedOS=[persisted[@"GuestOSVersion"] isKindOfClass:NSString.class]?persisted[@"GuestOSVersion"]:@"";
+    NSString *persistedRootCert=[persisted[@"RootCertBundleVersion"] isKindOfClass:NSString.class]?persisted[@"RootCertBundleVersion"]:@"";
+
+    NSString *driverVer=connected?(session.windowsAgent.driverVersion?:@""):persistedDriver;
+    NSString *agentVer=connected?(session.windowsAgent.agentVersion?:@""):persistedAgent;
+    NSString *guestOSVer=@"";
+    if(connected&&session.windowsAgent.guestOSVersion.length)guestOSVer=session.windowsAgent.guestOSVersion;
+    else if(persistedOS.length)guestOSVer=persistedOS;
+    else if([machine.guest isEqual:@"win7"])guestOSVer=@"6.1";
+    else if([machine.guest isEqual:@"vista"])guestOSVer=@"6.0";
+
+    BOOL installed=connected||[persisted[@"InstalledOnce"] boolValue]||driverVer.length>0||agentVer.length>0;
+    BOOL agentOutdated=bundledAgent.length&&agentVer.length&&
+        ([VIMUpdateChecker compareVersion:bundledAgent toVersion:agentVer]==NSOrderedDescending);
+    BOOL driverMissing=connected&&bundledDriver.length&&!driverVer.length&&
+        ![session.launchedWindowsGPU isEqual:@"vga"];
+    BOOL driverOutdated=driverMissing||(bundledDriver.length&&driverVer.length&&
+        ([VIMUpdateChecker compareVersion:bundledDriver toVersion:driverVer]==NSOrderedDescending));
+    BOOL updateAvailable=installed&&(agentOutdated||driverOutdated);
+
+    BOOL tls12Enabled=connected?(session.windowsAgent.guestTLS12RegistryEnabled||session.windowsAgent.guestTLS12Enabled):
+        [persisted[@"TLS12Enabled"] boolValue];
+    BOOL tlsRebootRequired=connected?session.windowsAgent.guestTLSRebootRequired:NO;
+    BOOL kb3140245Present=connected?session.windowsAgent.guestKB3140245Present:[persisted[@"KB3140245Present"] boolValue];
+    BOOL kb4019276Present=connected?session.windowsAgent.guestKB4019276Present:[persisted[@"KB4019276Present"] boolValue];
+    NSString *rootCertVer=connected?(session.windowsAgent.guestRootCertBundleVersion?:@""):persistedRootCert;
+    BOOL rootCertsOutdated=(bundledRootCert.length>0&&installed&&![bundledRootCert isEqualToString:rootCertVer]);
+    BOOL installerRunning=connected?session.windowsAgent.guestInstallerRunning:NO;
+
+    return @{
+        @"Running":@(running),
+        @"Connected":@(connected),
+        @"Installed":@(installed),
+        @"UpdateAvailable":@(updateAvailable),
+        @"DriverVersion":driverVer?:@"",
+        @"AgentVersion":agentVer?:@"",
+        @"BundledDriverVersion":bundledDriver?:@"",
+        @"BundledAgentVersion":bundledAgent?:@"",
+        @"BundledRootCertVersion":bundledRootCert?:@"",
+        @"GuestOSVersion":guestOSVer?:@"",
+        @"TLS12Enabled":@(tls12Enabled),
+        @"TLSRebootRequired":@(tlsRebootRequired),
+        @"KB3140245Present":@(kb3140245Present),
+        @"KB4019276Present":@(kb4019276Present),
+        @"RootCertBundleVersion":rootCertVer?:@"",
+        @"RootCertsOutdated":@(rootCertsOutdated),
+        @"InstallerRunning":@(installerRunning),
+    };
+}
++ (void)applyModernHTTPSForMachine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable message))completion {
+    NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(!machine||!machine.windowsGuest){if(completion)completion(NO,nil);return;}
+    VIMSession *session=sessions[SessionKey(machine)];
+    NSWindow *presentWindow=window?:session.window?:NSApp.mainWindow;
+    if(!session||!session.task.running) {
+        NSString *msg=VIMLocalized(@"session.tls.start-vm-detail", @"Start this Windows virtual machine before applying Modern HTTPS (TLS 1.2 and Root CA) settings.");
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"session.tls.start-vm-title", @"Start Virtual Machine First");
+        alert.informativeText=msg;
+        [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+        VIMPresentAlert(alert,presentWindow,nil);
+        if(completion)completion(NO,msg);
+        return;
+    }
+    [session applyWindowsModernHTTPSInteractive:YES window:presentWindow completion:completion];
+}
++ (void)restartGuestForMachine:(VIMMachine *)machine {
+    NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(!machine)return;
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(!session||!session.task.running)return;
+    [session restartWindowsGuestInteractive:YES];
+}
++ (void)installGuestToolsForMachine:(VIMMachine *)machine window:(NSWindow *)window {
+    NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(!machine||!machine.windowsGuest)return;
+    VIMSession *session=sessions[SessionKey(machine)];
+    NSWindow *presentWindow=window?:session.window?:NSApp.mainWindow;
+    if(session&&session.task.running) {
+        [session presentInstallGuestToolsInWindow:presentWindow];
+        return;
+    }
+    NSString *isoPath=[self guestToolsISOPath];
+    if(!isoPath.length) {
+        VIMPresentError(VIMSessionError(VIMLocalized(@"session.guest-tools-iso-missing", @"VirtualAeroGlassTools.iso was not found in the application runtime.")),presentWindow);
+        return;
+    }
+    for(NSDictionary *img in [self connectedImagesForMachine:machine]) {
+        if([img[@"Path"] isEqualToString:isoPath]) {
+            NSAlert *alert=[NSAlert new];
+            alert.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
+            alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting). You can also run tools\\InstallTools.bat as Administrator.");
+            [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+            VIMPresentAlert(alert,presentWindow,nil);
+            return;
+        }
+    }
+    NSUInteger targetSlot=NSNotFound;
+    for(NSUInteger slot=0;slot<VIMImageSlotCount;slot++) {
+        if(![self imageRecordForMachine:machine slot:slot]){targetSlot=slot;break;}
+    }
+    if(targetSlot==NSNotFound) {
+        VIMPresentError(VIMSessionError(VIMLocalized(@"session.all-cd-slots-in-use", @"All four CD/DVD image slots are in use. Disconnect an image first.")),presentWindow);
+        return;
+    }
+    [self insertImage:isoPath slot:targetSlot machine:machine completion:^(NSError *error){
+        if(error){VIMPresentError(error,presentWindow);return;}
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
+        alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting). You can also run tools\\InstallTools.bat as Administrator.");
+        [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+        VIMPresentAlert(alert,presentWindow,nil);
+    }];
+}
 - (void)autoEjectBundledGuestToolsISOIfMounted {
     if(!self.machine.windowsGuest||!self.task.running||self.mediaChangePending)return;
-    NSString *toolsISO=[self guestToolsISOPath];
+    if(self.windowsAgent.guestInstallerRunning||self.guestToolsISOMountedThisBoot)return;
     for(NSDictionary *img in [VIMSession connectedImagesForMachine:self.machine]) {
         NSString *imgPath=img[@"Path"];
-        if((toolsISO.length&&[imgPath isEqualToString:toolsISO])||
-           [imgPath.lastPathComponent.lowercaseString isEqualToString:@"virtualaeroglasstools.iso"]) {
+        if([VIMSession isGuestToolsISOPath:imgPath]) {
             NSUInteger slot=[img[@"Slot"] unsignedIntegerValue];
             __weak VIMSession *weakSelf=self;
             [VIMSession insertImage:@"" slot:slot machine:self.machine completion:^(NSError *err){
@@ -6008,24 +6598,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
 }
 - (void)checkWindowsGuestToolsVersion {
-    if(self.windowsToolsUpdateChecked)return;
+    if(self.windowsToolsUpdateChecked||self.windowsAgent.guestInstallerRunning)return;
     self.windowsToolsUpdateChecked=YES;
     NSString *agentVer=self.windowsAgent.agentVersion?:@"";
     NSString *driverVer=self.windowsAgent.driverVersion?:@"";
     self.windowsToolsCheckedVersion=(agentVer.length||driverVer.length)?[NSString stringWithFormat:@"%@|%@",driverVer,agentVer]:nil;
-    NSMutableDictionary *toolsStatus=[NSMutableDictionary new];
-    if(agentVer.length)toolsStatus[@"AgentVersion"]=agentVer;
-    if(driverVer.length)toolsStatus[@"DriverVersion"]=driverVer;
-    if(toolsStatus.count&&self.machine.URL) {
-        toolsStatus[@"UpdatedAt"]=NSDate.date;
-        NSData *plist=[NSPropertyListSerialization dataWithPropertyList:toolsStatus format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
-        if(plist)[plist writeToURL:[self.machine.URL URLByAppendingPathComponent:@"State/GuestToolsStatus.plist"] options:NSDataWritingAtomic error:NULL];
-    }
+    [self persistWindowsGuestToolsStatus];
     NSDictionary *state=[self guestToolsUpdateState];
     if(![state[@"Available"] boolValue]) {
+        [self dismissWindowsBannerWithID:@"guest-tools-update" invokeDismissBlock:NO];
         [self autoEjectBundledGuestToolsISOIfMounted];
         return;
     }
+    if(self.guestToolsISOMountedThisBoot)return;
     NSString *sig=state[@"Signature"]?:@"";
     if(self.diagnosticDirectory.length||!sig.length)return;
     if([self.windowsToolsUpdateAlertedSignature isEqualToString:sig])return;
@@ -6033,24 +6618,29 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if([dismissed isEqualToString:sig])return;
     self.windowsToolsUpdateAlertedSignature=sig;
     NSDictionary *bundled=state[@"Bundled"];
-    NSString *bundledDriver=bundled[@"driver_version"]?:@"";
-    NSString *bundledAgent=bundled[@"agent_version"]?:@"";
-    NSAlert *alert=[NSAlert new];
-    alert.messageText=VIMLocalized(@"session.guest-tools-update-available", @"Guest Tools Update Available");
-    alert.informativeText=[NSString stringWithFormat:
-        VIMLocalized(@"session.guest-tools-update-available-info", @"A newer version of Virtual Aero Glass Guest Tools (driver %@, agent %@) is bundled with this app. Open Actions → Install Guest Tools… to update Windows."),
-        bundledDriver.length?bundledDriver:@"-",bundledAgent.length?bundledAgent:@"-"];
-    [alert addButtonWithTitle:VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…")];
-    [alert addButtonWithTitle:VIMLocalized(@"updatechecker.remind-me-later", @"Remind Me Later")];
-    [alert addButtonWithTitle:VIMLocalized(@"updatechecker.skip-this-version", @"Skip This Version")];
-    VIMPresentAlert(alert,self.window,^(NSModalResponse response){
-        if(response==NSAlertFirstButtonReturn) {
-            [self installGuestTools:nil];
-        } else if(response==NSAlertThirdButtonReturn) {
-            if([self.machine respondsToSelector:@selector(saveSettings:error:)])
-                [self.machine saveSettings:@{@"DismissedGuestToolsVersion":sig} error:nil];
-        }
-    });
+    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
+    __weak VIMSession *weakSelf=self;
+    [self showWindowsBannerWithID:@"guest-tools-update"
+                         priority:50
+                             icon:@"arrow.down.circle"
+                            title:VIMLocalized(@"session.guest-tools-banner.update-title", @"Guest Tools Update Available")
+                           detail:[NSString stringWithFormat:
+                               VIMLocalized(@"session.guest-tools-banner.update-detail", @"Virtual Aero Glass Guest Tools %@ (driver %@) is ready to install."),
+                               bundledAgent.length?bundledAgent:@"-",bundledDriver.length?bundledDriver:@"-"]
+                     primaryTitle:VIMLocalized(@"session.guest-tools-banner.update-action", @"Update Guest Tools…")
+                    primaryAction:^{
+                        VIMSession *live=weakSelf;
+                        if(live)[live installGuestTools:live];
+                    }
+                   secondaryTitle:nil
+                  secondaryAction:nil
+                    dismissAction:^{
+                        VIMSession *live=weakSelf;
+                        if(!live)return;
+                        if([live.machine respondsToSelector:@selector(saveSettings:error:)])
+                            [live.machine saveSettings:@{@"DismissedGuestToolsVersion":sig} error:nil];
+                    }];
 }
 - (void)syncWindowsSharedFoldersWithCompletion:(void (^_Nullable)(BOOL ok,NSString *_Nullable err))completion {
     if(!self.machine.windowsGuest||!self.task.running){if(completion)completion(NO,@"VM not running");return;}
@@ -6189,6 +6779,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [cancel.widthAnchor constraintEqualToConstant:20],
         [cancel.heightAnchor constraintEqualToConstant:20],
     ]];
+    hud.displayView=self.displayView;
     hud.iconView=icon;
     hud.titleField=title;
     hud.cancelButton=cancel;
@@ -6196,6 +6787,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     hud.bytesField=bytesField;
     hud.speedField=speedField;
     self.transferHUD=hud;
+    [self.displayView refreshNativeCursor];
     return hud;
 }
 - (void)hideTransferHUDAfterDelay:(NSTimeInterval)delay {
@@ -6216,6 +6808,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(live&&live.transferHUDGeneration==gen&&live.transferHUD==hud) {
                 [hud removeFromSuperview];
                 live.transferHUD=nil;
+                [live.displayView refreshNativeCursor];
             }
         }];
     }];
@@ -6470,7 +7063,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         });
     });
 }
-- (NSString *)guestToolsISOPath {
++ (nullable NSString *)guestToolsISOPath {
     NSString *envPath=NSProcessInfo.processInfo.environment[@"VIM_GUEST_TOOLS_ISO"];
     if(envPath.length&&[NSFileManager.defaultManager isReadableFileAtPath:envPath])return envPath;
     NSString *bundled=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/VirtualAeroGlassTools.iso"];
@@ -6479,8 +7072,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(root.length) {
         NSString *dev=[root stringByAppendingPathComponent:@"Build/Win7-Drivers/VirtualAeroGlassTools.iso"];
         if([NSFileManager.defaultManager isReadableFileAtPath:dev])return dev;
+        NSString *devAlt=[root stringByAppendingPathComponent:@"Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso"];
+        if([NSFileManager.defaultManager isReadableFileAtPath:devAlt])return devAlt;
     }
     return nil;
+}
++ (BOOL)isGuestToolsISOPath:(nullable NSString *)path {
+    if(!path.length)return NO;
+    NSString *toolsISO=[self guestToolsISOPath];
+    if(toolsISO.length&&[path isEqualToString:toolsISO])return YES;
+    return [path.lastPathComponent.lowercaseString isEqualToString:@"virtualaeroglasstools.iso"];
+}
+- (NSString *)guestToolsISOPath {
+    return [VIMSession guestToolsISOPath];
 }
 - (void)mountGuestToolsWithCompletion:(void (^)(NSString *_Nullable isoPath,NSUInteger slot,NSError *_Nullable error))completion {
     NSString *isoPath=[self guestToolsISOPath];
@@ -6498,6 +7102,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     for(NSDictionary *img in [VIMSession connectedImagesForMachine:self.machine]) {
         if([img[@"Path"] isEqualToString:isoPath]) {
+            self.guestToolsISOMountedThisBoot=YES;
             completion(isoPath,[img[@"Slot"] unsignedIntegerValue],nil);
             return;
         }
@@ -6510,20 +7115,28 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         completion(nil,NSNotFound,VIMSessionError(VIMLocalized(@"session.all-cd-slots-in-use", @"All four CD/DVD image slots are in use. Disconnect an image first.")));
         return;
     }
+    __weak VIMSession *weakSelf=self;
     [VIMSession insertImage:isoPath slot:targetSlot machine:self.machine completion:^(NSError *error){
+        VIMSession *s=weakSelf;
+        if(!error&&s)s.guestToolsISOMountedThisBoot=YES;
         completion(error?nil:isoPath,targetSlot,error);
     }];
 }
-- (IBAction)installGuestTools:(id)sender {
+- (void)presentInstallGuestToolsInWindow:(nullable NSWindow *)presentWindow {
     if(!self.machine.windowsGuest||!self.task.running)return;
+    NSWindow *hostWindow=presentWindow?:self.window?:NSApp.mainWindow;
     [self mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *error){
-        if(error){VIMPresentError(error,self.window);return;}
+        if(error){VIMPresentError(error,hostWindow);return;}
         NSAlert *alert=[NSAlert new];
         alert.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
-        alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run InstallTools.bat as Administrator to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting).");
+        alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting). You can also run tools\\InstallTools.bat as Administrator.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
-        VIMPresentAlert(alert,self.window,nil);
+        VIMPresentAlert(alert,hostWindow,nil);
     }];
+}
+- (IBAction)installGuestTools:(id)sender {
+    (void)sender;
+    [self presentInstallGuestToolsInWindow:self.window];
 }
 - (void)updateClipboardForBoot:(NSString *)boot {
     [self updateBridgeForBoot:boot displayPowerOnly:YES];
@@ -6765,6 +7378,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     void (^save)(NSError *)=^(NSError *failure){
         NSError *error=failure;
         if(!error)[machine saveCollectionEdit:VIMImageSlotEdit(slot,expected,path) error:&error];
+        if(!error&&session.task.running) {
+            if([self isGuestToolsISOPath:path])session.guestToolsISOMountedThisBoot=YES;
+            else if(!path.length&&[self isGuestToolsISOPath:expected])session.guestToolsISOMountedThisBoot=NO;
+        }
         completion(error);
     };
     void (^apply)(NSError *)=^(NSError *error){
@@ -7189,19 +7806,22 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)cleanUp {
     self.previewSetupNotice=NO;
     [self dismissSetupNotice];
-    [self dismissWindowsBanner];
+    [self dismissAllWindowsBanners];
     [self stopBootMenuKeyInjection];
     [self.clockSyncTimer invalidate];self.clockSyncTimer=nil;
     [self.windowsSharesRetryTimer invalidate];self.windowsSharesRetryTimer=nil;
     self.windowsSharesRetryCount=0;self.windowsSharesLastError=nil;
     [self.windowsGuestToolsPromptTimer invalidate];self.windowsGuestToolsPromptTimer=nil;
     self.windowsGuestToolsBannerDismissed=NO;
+    self.guestToolsISOMountedThisBoot=NO;
+    self.windowsInstallerWasRunning=NO;
+    self.lastPersistedGuestToolsSnapshot=nil;
     self.windowsInstallerEjectPrompted=NO;
     self.windowsAgentWasConnected=NO;
     self.hadKeyFocusForClipboard=NO;self.lastFocusLostUptime=0;
     self.windowsDPISyncInFlight=NO;self.lastRequestedWindowsDPI=0;
     self.windowsTLSFixInFlight=NO;self.windowsTLSFixAttempted=NO;
-    self.launchedWindowsGPU=nil;self.launchedNeptuneBackend=nil;
+    self.launchedWindowsGPU=nil;self.launchedNeptuneBackend=nil;self.launchedCPUBackend=nil;
     self.preservingPersistedAutoFitTarget=NO;
     [self.transferHUDHideTimer invalidate];self.transferHUDHideTimer=nil;
     self.transferHUDGeneration++;
@@ -7236,6 +7856,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.statusTimer invalidate];self.statusTimer=nil;
     [self.diagnosticTimer invalidate];self.diagnosticTimer=nil;
     [self.performanceTimer invalidate];self.performanceTimer=nil;
+    self.perfLastCPUNanos=0;self.perfLastSampleTime=0;self.perfLastCPUPct=-1.0;
     [self.thumbnailTimer invalidate];self.thumbnailTimer=nil;
     if(self.performancePopover.shown)[self.performancePopover close];
     [self.resizeTimer invalidate];self.resizeTimer=nil;
@@ -7299,6 +7920,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)windowDidDeminiaturize:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
 - (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
 - (void)windowDidResize:(NSNotification *)notification {
+    if(self.suppressBannerResize)return;
     if(self.machine.windowsGuest&&self.window.inLiveResize)return;
     self.preservingPersistedAutoFitTarget=NO;
     [self scheduleResize];
@@ -7375,71 +7997,358 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     (void)sender;
     if(self.performancePopover.shown)[self.performancePopover close];
 }
+- (void)updatePerformancePinButtonAppearance {
+    if(!self.perfPinButton)return;
+    BOOL pinned=self.performancePopoverPinned;
+    NSString *tip=pinned
+        ?VIMLocalized(@"session.perf.unpin", @"Unpin Performance Monitor")
+        :VIMLocalized(@"session.perf.pin", @"Keep Performance Monitor Open");
+    NSImage *sym=[NSImage imageWithSystemSymbolName:pinned?@"pin.fill":@"pin" accessibilityDescription:tip];
+    NSImageSymbolConfiguration *cfg=[NSImageSymbolConfiguration configurationWithPointSize:12.0 weight:NSFontWeightMedium];
+    self.perfPinButton.image=[sym imageWithSymbolConfiguration:cfg]?:sym;
+    self.perfPinButton.contentTintColor=pinned?NSColor.controlAccentColor:NSColor.secondaryLabelColor;
+    self.perfPinButton.toolTip=tip;
+    [self.perfPinButton setAccessibilityLabel:tip];
+    if(self.performancePopover) {
+        self.performancePopover.behavior=pinned?NSPopoverBehaviorApplicationDefined:NSPopoverBehaviorSemitransient;
+    }
+}
+- (IBAction)togglePerformanceHUDPin:(id)sender {
+    (void)sender;
+    self.performancePopoverPinned=!self.performancePopoverPinned;
+    [self updatePerformancePinButtonAppearance];
+}
+- (nullable NSToolbarItem *)visibleToolbarItemWithIdentifier:(NSToolbarItemIdentifier)identifier {
+    if(!identifier.length||!self.window.toolbar.visible)return nil;
+    NSArray<NSToolbarItem *> *visible=self.window.toolbar.visibleItems;
+    for(NSToolbarItem *item in visible) {
+        if([item.itemIdentifier isEqualToString:identifier])return item;
+        if([item isKindOfClass:NSToolbarItemGroup.class]) {
+            for(NSToolbarItem *sub in ((NSToolbarItemGroup *)item).subitems) {
+                if([sub.itemIdentifier isEqualToString:identifier])return sub;
+            }
+        }
+    }
+    return nil;
+}
+- (nullable VIMDeviceToolbarControl *)visibleDeviceToolbarControl {
+    if(!self.window.toolbar.visible)return nil;
+    for(NSToolbarItem *item in self.window.toolbar.visibleItems) {
+        if([item.view isKindOfClass:VIMDeviceToolbarControl.class]) {
+            return (VIMDeviceToolbarControl *)item.view;
+        }
+    }
+    return nil;
+}
+- (VIMPerfCardView *)makePerformanceKPICardWithTitle:(NSString *)caption
+                                          valueLabel:(NSTextField * _Nonnull * _Nonnull)outValue
+                                            subLabel:(NSTextField * _Nonnull * _Nonnull)outSub {
+    VIMPerfCardView *card=[VIMPerfCardView new];
+    card.translatesAutoresizingMaskIntoConstraints=NO;
+
+    NSTextField *cap=[NSTextField labelWithString:caption?:@""];
+    cap.font=[NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    cap.textColor=NSColor.secondaryLabelColor;
+    cap.lineBreakMode=NSLineBreakByTruncatingTail;
+    cap.usesSingleLineMode=YES;
+
+    NSTextField *val=[NSTextField labelWithString:@"—"];
+    val.font=[NSFont monospacedDigitSystemFontOfSize:15.5 weight:NSFontWeightSemibold];
+    val.textColor=NSColor.labelColor;
+    val.lineBreakMode=NSLineBreakByTruncatingTail;
+    val.usesSingleLineMode=YES;
+
+    NSTextField *sub=[NSTextField labelWithString:@"—"];
+    sub.font=[NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightRegular];
+    sub.textColor=NSColor.secondaryLabelColor;
+    sub.lineBreakMode=NSLineBreakByTruncatingTail;
+    sub.usesSingleLineMode=NO;
+    sub.maximumNumberOfLines=2;
+
+    NSStackView *inner=[NSStackView stackViewWithViews:@[cap,val,sub]];
+    inner.orientation=NSUserInterfaceLayoutOrientationVertical;
+    inner.alignment=NSLayoutAttributeLeading;
+    inner.spacing=2;
+    inner.translatesAutoresizingMaskIntoConstraints=NO;
+    [card addSubview:inner];
+    [NSLayoutConstraint activateConstraints:@[
+        [inner.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:8],
+        [inner.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-8],
+        [inner.topAnchor constraintEqualToAnchor:card.topAnchor constant:7],
+        [inner.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-7],
+        [cap.widthAnchor constraintLessThanOrEqualToAnchor:inner.widthAnchor],
+        [val.widthAnchor constraintLessThanOrEqualToAnchor:inner.widthAnchor],
+        [sub.widthAnchor constraintLessThanOrEqualToAnchor:inner.widthAnchor],
+    ]];
+    *outValue=val;
+    *outSub=sub;
+    return card;
+}
 - (IBAction)togglePerformanceHUD:(id)sender {
+    (void)sender;
     if(!VIMPerformanceHUDEnabled())return;
     if(self.performancePopover.shown) {
         [self.performancePopover close];
         return;
     }
     if(!self.performancePopover) {
+        const CGFloat popoverWidth=352.0;
+        const CGFloat innerWidth=popoverWidth-28.0; // 324 pt
+        const CGFloat keyColWidth=84.0;
+        const CGFloat valColWidth=innerWidth-keyColWidth-10.0; // 230 pt
+
         NSViewController *vc=[NSViewController new];
-        NSView *container=[[NSView alloc] initWithFrame:NSMakeRect(0,0,300,156)];
-        NSTextField *title=[NSTextField labelWithString:VIMLocalized(@"session.performance-monitor", @"Performance Monitor")];
+        NSView *container=[[NSView alloc] initWithFrame:NSMakeRect(0,0,popoverWidth,236)];
+
+        // Header row: Title + live status pill + Pin + Close
+        NSTextField *title=[NSTextField labelWithString:VIMLocalized(@"session.perf.title", @"Performance Monitor")];
         title.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        title.textColor=NSColor.labelColor;
+        [title setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [title setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        VIMPerfPillView *statusPill=[VIMPerfPillView new];
+        statusPill.cornerRadius=8.5;
+        statusPill.pillAlpha=0.14;
+        statusPill.pillTintColor=NSColor.systemGreenColor;
+        statusPill.translatesAutoresizingMaskIntoConstraints=NO;
+        VIMPerfPillView *statusDot=[VIMPerfPillView new];
+        statusDot.cornerRadius=3.0;
+        statusDot.pillAlpha=1.0;
+        statusDot.pillTintColor=NSColor.systemGreenColor;
+        statusDot.translatesAutoresizingMaskIntoConstraints=NO;
+        NSTextField *statusLabel=[NSTextField labelWithString:VIMLocalized(@"session.perf.status.running", @"Active")];
+        statusLabel.font=[NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+        statusLabel.textColor=NSColor.labelColor;
+        statusLabel.usesSingleLineMode=YES;
+        NSStackView *pillStack=[NSStackView stackViewWithViews:@[statusDot,statusLabel]];
+        pillStack.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+        pillStack.alignment=NSLayoutAttributeCenterY;
+        pillStack.spacing=5;
+        pillStack.translatesAutoresizingMaskIntoConstraints=NO;
+        [statusPill addSubview:pillStack];
+        [NSLayoutConstraint activateConstraints:@[
+            [statusDot.widthAnchor constraintEqualToConstant:6],
+            [statusDot.heightAnchor constraintEqualToConstant:6],
+            [pillStack.leadingAnchor constraintEqualToAnchor:statusPill.leadingAnchor constant:7],
+            [pillStack.trailingAnchor constraintEqualToAnchor:statusPill.trailingAnchor constant:-7],
+            [pillStack.topAnchor constraintEqualToAnchor:statusPill.topAnchor constant:2.5],
+            [pillStack.bottomAnchor constraintEqualToAnchor:statusPill.bottomAnchor constant:-2.5],
+        ]];
+        self.perfStatusPill=statusPill;
+        self.perfStatusDot=statusDot;
+        self.perfStatusLabel=statusLabel;
+
         NSView *headerSpacer=[NSView new];
-        [headerSpacer setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-        NSButton *closeBtn=[NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:VIMLocalized(@"session.perf.close", @"Close Performance Monitor")] target:self action:@selector(closePerformanceHUD:)];
+        [headerSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        NSButton *pinBtn=[NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"pin" accessibilityDescription:VIMLocalized(@"session.perf.pin", @"Keep Performance Monitor Open")] target:self action:@selector(togglePerformanceHUDPin:)];
+        pinBtn.bordered=NO;
+        pinBtn.translatesAutoresizingMaskIntoConstraints=NO;
+        self.perfPinButton=pinBtn;
+        [self updatePerformancePinButtonAppearance];
+
+        NSImage *closeSym=[NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:VIMLocalized(@"session.perf.close", @"Close Performance Monitor")];
+        NSImageSymbolConfiguration *closeCfg=[NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightMedium];
+        NSButton *closeBtn=[NSButton buttonWithImage:[closeSym imageWithSymbolConfiguration:closeCfg]?:closeSym target:self action:@selector(closePerformanceHUD:)];
         closeBtn.bordered=NO;
         closeBtn.contentTintColor=NSColor.secondaryLabelColor;
         closeBtn.toolTip=VIMLocalized(@"session.perf.close", @"Close Performance Monitor");
         [closeBtn setAccessibilityLabel:VIMLocalized(@"session.perf.close", @"Close Performance Monitor")];
         closeBtn.translatesAutoresizingMaskIntoConstraints=NO;
-        NSStackView *headerRow=[NSStackView stackViewWithViews:@[title,headerSpacer,closeBtn]];
+
+        NSStackView *headerRow=[NSStackView stackViewWithViews:@[title,statusPill,headerSpacer,pinBtn,closeBtn]];
         headerRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
         headerRow.alignment=NSLayoutAttributeCenterY;
-        headerRow.spacing=6;
-        NSTextField *disp=[NSTextField wrappingLabelWithString:@"—"];
-        disp.font=[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
-        NSTextField *gpu=[NSTextField wrappingLabelWithString:@"—"];
-        gpu.font=[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
-        NSTextField *cpu=[NSTextField wrappingLabelWithString:@"—"];
-        cpu.font=[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
-        self.perfDisplayLabel=disp;self.perfGPULabel=gpu;self.perfCPULabel=cpu;
-        NSStackView *stack=[NSStackView stackViewWithViews:@[headerRow,disp,gpu,cpu]];
+        headerRow.spacing=7;
+
+        // 3-Column KPI Strip (Frame Rate | Host CPU | Host Memory)
+        NSTextField *fpsVal=nil,*fpsSub=nil,*cpuVal=nil,*cpuSub=nil,*memVal=nil,*memSub=nil;
+        VIMPerfCardView *fpsCard=[self makePerformanceKPICardWithTitle:VIMLocalized(@"session.perf.kpi.fps", @"Frame Rate") valueLabel:&fpsVal subLabel:&fpsSub];
+        VIMPerfCardView *cpuCard=[self makePerformanceKPICardWithTitle:VIMLocalized(@"session.perf.kpi.cpu", @"Host CPU") valueLabel:&cpuVal subLabel:&cpuSub];
+        VIMPerfCardView *memCard=[self makePerformanceKPICardWithTitle:VIMLocalized(@"session.perf.kpi.memory", @"Host Memory") valueLabel:&memVal subLabel:&memSub];
+        self.perfFPSValueLabel=fpsVal;self.perfFPSSubLabel=fpsSub;
+        self.perfCPUValueLabel=cpuVal;self.perfCPUSubLabel=cpuSub;
+        self.perfMemValueLabel=memVal;self.perfMemSubLabel=memSub;
+        fpsSub.preferredMaxLayoutWidth=110;
+        cpuSub.preferredMaxLayoutWidth=78;
+        memSub.preferredMaxLayoutWidth=78;
+
+        NSStackView *kpiStrip=[NSStackView stackViewWithViews:@[fpsCard,cpuCard,memCard]];
+        kpiStrip.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+        kpiStrip.alignment=NSLayoutAttributeTop;
+        kpiStrip.spacing=6;
+
+        NSBox *sep=[NSBox new];
+        sep.boxType=NSBoxSeparator;
+
+        // Detail NSGridView
+        NSTextField *(^makeKey)(NSString *)=^NSTextField *(NSString *text){
+            NSTextField *f=[NSTextField labelWithString:text?:@""];
+            f.font=[NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+            f.textColor=NSColor.secondaryLabelColor;
+            f.lineBreakMode=NSLineBreakByTruncatingTail;
+            f.usesSingleLineMode=YES;
+            [f setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [f setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+            return f;
+        };
+        NSTextField *(^makeVal)(CGFloat)=^NSTextField *(CGFloat maxW){
+            NSTextField *f=[NSTextField wrappingLabelWithString:@"—"];
+            f.font=[NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+            f.textColor=NSColor.labelColor;
+            f.lineBreakMode=NSLineBreakByWordWrapping;
+            f.maximumNumberOfLines=0;
+            f.preferredMaxLayoutWidth=maxW;
+            [f setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+            return f;
+        };
+
+        NSTextField *dispVal=makeVal(valColWidth);
+        NSTextField *gpuVal=makeVal(valColWidth);
+        NSTextField *procVal=makeVal(valColWidth);
+        self.perfDisplayLabel=dispVal;
+        self.perfGPULabel=gpuVal;
+        self.perfCPULabel=procVal;
+
+        NSMutableArray<NSArray<NSView *> *> *gridRows=[NSMutableArray arrayWithObjects:
+            @[makeKey(VIMLocalized(@"session.perf.row.display", @"Display")),dispVal],
+            @[makeKey(VIMLocalized(@"session.perf.row.graphics", @"Graphics")),gpuVal],
+            @[makeKey(VIMLocalized(@"session.perf.row.processor", @"Processor")),procVal],
+            nil];
+
+        if(self.machine.windowsGuest) {
+            VIMPerfPillView *toolsDot=[VIMPerfPillView new];
+            toolsDot.cornerRadius=3.5;
+            toolsDot.pillAlpha=1.0;
+            toolsDot.pillTintColor=NSColor.tertiaryLabelColor;
+            toolsDot.translatesAutoresizingMaskIntoConstraints=NO;
+            NSTextField *toolsVal=makeVal(valColWidth-13.0);
+            self.perfToolsDot=toolsDot;
+            self.perfToolsLabel=toolsVal;
+            NSView *toolsContainer=[NSView new];
+            toolsContainer.translatesAutoresizingMaskIntoConstraints=NO;
+            toolsVal.translatesAutoresizingMaskIntoConstraints=NO;
+            [toolsContainer addSubview:toolsDot];
+            [toolsContainer addSubview:toolsVal];
+            [NSLayoutConstraint activateConstraints:@[
+                [toolsDot.leadingAnchor constraintEqualToAnchor:toolsContainer.leadingAnchor],
+                [toolsDot.topAnchor constraintEqualToAnchor:toolsContainer.topAnchor constant:4],
+                [toolsDot.widthAnchor constraintEqualToConstant:7],
+                [toolsDot.heightAnchor constraintEqualToConstant:7],
+                [toolsVal.leadingAnchor constraintEqualToAnchor:toolsDot.trailingAnchor constant:6],
+                [toolsVal.trailingAnchor constraintEqualToAnchor:toolsContainer.trailingAnchor],
+                [toolsVal.topAnchor constraintEqualToAnchor:toolsContainer.topAnchor],
+                [toolsVal.bottomAnchor constraintEqualToAnchor:toolsContainer.bottomAnchor],
+            ]];
+            [gridRows addObject:@[makeKey(VIMLocalized(@"session.perf.row.guest-tools", @"Guest Tools")),toolsContainer]];
+        }
+
+        NSGridView *grid=[NSGridView gridViewWithViews:gridRows];
+        grid.rowSpacing=7;
+        grid.columnSpacing=10;
+        grid.xPlacement=NSGridCellPlacementLeading;
+        grid.yPlacement=NSGridCellPlacementTop;
+        [grid columnAtIndex:0].width=keyColWidth;
+        [grid columnAtIndex:1].width=valColWidth;
+
+        NSStackView *stack=[NSStackView stackViewWithViews:@[headerRow,kpiStrip,sep,grid]];
         stack.orientation=NSUserInterfaceLayoutOrientationVertical;
         stack.alignment=NSLayoutAttributeLeading;
-        stack.spacing=8;
-        stack.edgeInsets=NSEdgeInsetsMake(12,14,12,14);
+        stack.spacing=10;
+        stack.edgeInsets=NSEdgeInsetsMake(12,14,14,14);
         stack.translatesAutoresizingMaskIntoConstraints=NO;
         [container addSubview:stack];
+
         [NSLayoutConstraint activateConstraints:@[
             [stack.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
             [stack.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
             [stack.topAnchor constraintEqualToAnchor:container.topAnchor],
             [stack.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
-            [stack.widthAnchor constraintEqualToConstant:300],
-            [headerRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-28],
-            [closeBtn.widthAnchor constraintEqualToConstant:18],
-            [closeBtn.heightAnchor constraintEqualToConstant:18]]];
+            [stack.widthAnchor constraintEqualToConstant:popoverWidth],
+            [headerRow.widthAnchor constraintEqualToConstant:innerWidth],
+            [kpiStrip.widthAnchor constraintEqualToConstant:innerWidth],
+            [sep.widthAnchor constraintEqualToConstant:innerWidth],
+            [grid.widthAnchor constraintEqualToConstant:innerWidth],
+            [fpsCard.widthAnchor constraintEqualToConstant:126],
+            [cpuCard.widthAnchor constraintEqualToConstant:93],
+            [memCard.widthAnchor constraintEqualToConstant:93],
+            [cpuCard.heightAnchor constraintEqualToAnchor:fpsCard.heightAnchor],
+            [memCard.heightAnchor constraintEqualToAnchor:fpsCard.heightAnchor],
+            [pinBtn.widthAnchor constraintEqualToConstant:20],
+            [pinBtn.heightAnchor constraintEqualToConstant:20],
+            [closeBtn.widthAnchor constraintEqualToConstant:20],
+            [closeBtn.heightAnchor constraintEqualToConstant:20],
+        ]];
         vc.view=container;
         NSPopover *popover=[NSPopover new];
         popover.contentViewController=vc;
-        popover.behavior=NSPopoverBehaviorApplicationDefined;
-        popover.animates=NO;
+        popover.behavior=self.performancePopoverPinned?NSPopoverBehaviorApplicationDefined:NSPopoverBehaviorSemitransient;
+        popover.animates=YES;
         popover.delegate=self;
         self.performancePopover=popover;
+    } else {
+        [self updatePerformancePinButtonAppearance];
     }
-    self.perfLastCPUNanos=0;self.perfLastSampleTime=0;
+    self.perfLastCPUNanos=0;
+    self.perfLastSampleTime=0;
+    self.perfLastCPUPct=-1.0;
     [self refreshPerformanceHUD];
     [self.window orderFront:nil];
-    NSView *anchor=self.displayView;
-    NSRect rect=NSMakeRect(MAX(16,NSMaxX(anchor.bounds)-48),MAX(16,NSMaxY(anchor.bounds)-28),24,12);
-    if([sender isKindOfClass:NSView.class]){anchor=sender;rect=anchor.bounds;}
-    [self.performancePopover showRelativeToRect:rect ofView:anchor preferredEdge:NSRectEdgeMinY];
+
+    BOOL anchored=NO;
+    if(self.window.toolbar.visible) {
+        VIMDeviceToolbarControl *ctrl=[self visibleDeviceToolbarControl];
+        if(ctrl) {
+            NSUInteger idx=[ctrl.items indexOfObjectPassingTest:^BOOL(NSToolbarItem *it,NSUInteger i,BOOL *stop){
+                (void)i;(void)stop;
+                return [it.itemIdentifier isEqualToString:@"GuestStats"];
+            }];
+            if(idx!=NSNotFound) {
+                CGFloat x=0;
+                for(NSUInteger j=0;j<idx;j++) {
+                    CGFloat w=[ctrl widthForSegment:(NSInteger)j];
+                    x+=(w>0?w:32.0);
+                }
+                CGFloat segW=[ctrl widthForSegment:(NSInteger)idx];
+                if(segW<=0)segW=32.0;
+                NSRect segRect=NSMakeRect(x,0,segW,NSHeight(ctrl.bounds));
+                [self.performancePopover showRelativeToRect:segRect ofView:ctrl preferredEdge:NSRectEdgeMinY];
+                anchored=YES;
+            }
+        }
+        if(!anchored) {
+            if(@available(macOS 14.0,*)) {
+                NSToolbarItem *statsItem=[self visibleToolbarItemWithIdentifier:@"GuestStats"];
+                if(statsItem) {
+                    [self.performancePopover showRelativeToToolbarItem:statsItem];
+                    anchored=YES;
+                }
+            }
+        }
+    }
+    if(!anchored) {
+        NSView *anchor=self.displayView?:self.window.contentView;
+        const CGFloat popW=352.0;
+        CGFloat viewW=NSWidth(anchor.bounds);
+        CGFloat margin=popW/2.0+16.0;
+        CGFloat anchorX=(viewW>popW+32.0)?(viewW-margin):(viewW/2.0);
+        NSRect rect=NSMakeRect(anchorX-1.0,MAX(16.0,NSMaxY(anchor.bounds)-12.0),2.0,2.0);
+        [self.performancePopover showRelativeToRect:rect ofView:anchor preferredEdge:NSRectEdgeMinY];
+    }
+
     [self.performanceTimer invalidate];
     __weak VIMSession *weakSelf=self;
-    self.performanceTimer=[NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer){
-        [weakSelf refreshPerformanceHUD];
+    // 0.25s warm-up tick so Host CPU % immediately reflects a real delta instead of 0%.
+    self.performanceTimer=[NSTimer scheduledTimerWithTimeInterval:0.25 repeats:NO block:^(NSTimer *timer){
+        (void)timer;
+        VIMSession *s=weakSelf;
+        if(!s||!s.performancePopover.shown)return;
+        [s refreshPerformanceHUD];
+        s.performanceTimer=[NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *repeatTimer){
+            (void)repeatTimer;
+            [weakSelf refreshPerformanceHUD];
+        }];
     }];
 }
 - (void)popoverDidClose:(NSNotification *)notification {
@@ -7454,44 +8363,145 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSUInteger fps=[snap[@"FPS"] unsignedIntegerValue];
     double p50=[snap[@"P50Ms"] doubleValue],p90=[snap[@"P90Ms"] doubleValue];
     NSUInteger pw=[snap[@"PixelWidth"] unsignedIntegerValue],ph=[snap[@"PixelHeight"] unsignedIntegerValue];
-    double scale=[snap[@"BackingScale"] doubleValue];
-    NSString *cs=snap[@"ColorSpace"]?:@"sRGB";
-    NSString *pacing=fps>0?[NSString stringWithFormat:@" (p50 %.1f ms · p90 %.1f ms)",p50,p90]:VIMLocalized(@"session.perf.idle", @" (idle)");
-    self.perfDisplayLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.display", @"Display: %lu FPS%@\n%lux%lu (%.0f×) · %@"),
-        (unsigned long)fps,pacing,(unsigned long)pw,(unsigned long)ph,scale,cs];
+    double rawScale=[snap[@"GuestScale"] doubleValue];
+    if(rawScale<=0.01)rawScale=[snap[@"BackingScale"] doubleValue];
+    if(rawScale<=0.01)rawScale=1.0;
+    double guestScale=round(rawScale*100.0)/100.0;
+    NSString *scalerKey=[snap[@"ScalingFilter"] isKindOfClass:NSString.class]?snap[@"ScalingFilter"]:self.effectiveDisplayScalingFilter;
+    NSString *scalerName=VIMLocalizedScalerDisplayName(scalerKey);
+    NSUInteger targetHz=[snap[@"TargetRefreshHz"] unsignedIntegerValue];
+    if(targetHz==0)targetHz=self.activeRefreshRateHz?:self.detectedHostRefreshRateHz;
+    NSString *cs=[snap[@"ColorSpace"] isKindOfClass:NSString.class]&&[snap[@"ColorSpace"] length]
+        ?snap[@"ColorSpace"]
+        :(self.window.colorSpace.localizedName?:@"sRGB");
+
+    // Status pill
+    if(self.isPaused) {
+        self.perfStatusPill.pillTintColor=NSColor.systemOrangeColor;
+        self.perfStatusDot.pillTintColor=NSColor.systemOrangeColor;
+        self.perfStatusLabel.stringValue=VIMLocalized(@"session.perf.status.paused", @"Paused");
+    } else if(fps>0) {
+        self.perfStatusPill.pillTintColor=NSColor.systemGreenColor;
+        self.perfStatusDot.pillTintColor=NSColor.systemGreenColor;
+        self.perfStatusLabel.stringValue=VIMLocalized(@"session.perf.status.running", @"Active");
+    } else {
+        self.perfStatusPill.pillTintColor=NSColor.secondaryLabelColor;
+        self.perfStatusDot.pillTintColor=NSColor.secondaryLabelColor;
+        self.perfStatusLabel.stringValue=VIMLocalized(@"session.perf.status.idle", @"Idle");
+    }
+
+    // KPI 1: Frame Rate
+    if(self.isPaused) {
+        self.perfFPSValueLabel.stringValue=VIMLocalized(@"session.perf.status.paused", @"Paused");
+        self.perfFPSSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.hz", @"%lu Hz"),(unsigned long)targetHz];
+    } else if(fps>0) {
+        self.perfFPSValueLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.fps-value", @"%lu FPS"),(unsigned long)fps];
+        self.perfFPSSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.frame-time-hz", @"%.1f / %.1f ms · %lu Hz"),p50,p90,(unsigned long)targetHz];
+    } else {
+        self.perfFPSValueLabel.stringValue=VIMLocalized(@"session.perf.status.idle", @"Idle");
+        self.perfFPSSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.hz", @"%lu Hz"),(unsigned long)targetHz];
+    }
+
+    // Process CPU % (Mach timebase converted + child virgl_render_server) & physical footprint
+    NSUInteger vcpus=MAX((NSUInteger)1,[self.machine.configuration[@"CPUCount"] unsignedIntegerValue]);
+    NSUInteger memMiB=[self.machine.configuration[@"MemoryMiB"] unsignedIntegerValue];
+    NSString *backendLabel=self.launchedCPUBackend;
+    if(!backendLabel.length) {
+#if TARGET_CPU_ARM64
+        backendLabel=VIMCPUUsesEmulation(self.machine.configuration,YES)?@"TCG":@"Hybrid";
+#else
+        backendLabel=@"HVF";
+#endif
+    }
+    uint64_t totalNanos=0,footprintBytes=0;
+    BOOL sampled=(self.task.running&&self.task.processIdentifier>0&&
+                  VIMSampleProcessTreeCPUAndFootprint(self.task.processIdentifier,&totalNanos,&footprintBytes));
+    if(sampled) {
+        CFTimeInterval now=CACurrentMediaTime();
+        if(self.perfLastSampleTime>0&&now>self.perfLastSampleTime&&totalNanos>=self.perfLastCPUNanos) {
+            self.perfLastCPUPct=((double)(totalNanos-self.perfLastCPUNanos)/1e9)/(now-self.perfLastSampleTime)*100.0;
+        }
+        self.perfLastCPUNanos=totalNanos;
+        self.perfLastSampleTime=now;
+    }
+
+    // KPI 2: Host CPU
+    self.perfCPUValueLabel.stringValue=(sampled&&self.perfLastCPUPct>=0.0)
+        ?[NSString stringWithFormat:@"%.0f%%",self.perfLastCPUPct]
+        :@"—";
+    self.perfCPUSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.vcpu-count", @"%lu vCPU"),(unsigned long)vcpus];
+
+    // KPI 3: Host Memory
+    double footprintGB=(double)footprintBytes/(1024.0*1024.0*1024.0);
+    self.perfMemValueLabel.stringValue=sampled?[NSString stringWithFormat:@"%.1f GB",footprintGB]:@"—";
+    self.perfMemSubLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.kpi.vm-ram", @"%.0f GB VM"),memMiB/1024.0];
+
+    // Detail Row 1: Display
+    NSMutableArray<NSString *> *dispParts=[NSMutableArray new];
+    if(pw>0&&ph>0) {
+        [dispParts addObject:[NSString stringWithFormat:@"%lu × %lu (%g×)",(unsigned long)pw,(unsigned long)ph,guestScale]];
+    } else {
+        [dispParts addObject:[NSString stringWithFormat:@"%g×",guestScale]];
+    }
+    if(self.machine.windowsGuest&&self.windowsAgent.isConnected) {
+        NSInteger dpi=self.windowsAgent.guestActiveDPI>0?self.windowsAgent.guestActiveDPI:self.windowsAgent.guestDPI;
+        if(dpi>0) {
+            NSUInteger dpiPct=(NSUInteger)llround((double)dpi*100.0/96.0);
+            [dispParts addObject:[NSString stringWithFormat:@"%lu%% DPI",(unsigned long)dpiPct]];
+        }
+    }
+    [dispParts addObject:scalerName];
+    [dispParts addObject:cs];
+    self.perfDisplayLabel.stringValue=[dispParts componentsJoinedByString:@" · "];
+
+    // Detail Row 2: Graphics
     if(self.machine.windowsGuest) {
         BOOL stdVga=self.launchedWindowsGPU.length?[self.launchedWindowsGPU isEqual:@"vga"]:
             [(NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"]?:self.machine.configuration[@"WindowsGPU"]) isEqual:@"vga"];
         NSString *activeBackend=self.launchedNeptuneBackend.length?self.launchedNeptuneBackend:
             (self.forceDXMTFallback?@"dxmt":(VIMResolveRequestedNeptuneBackend(self.machine,NULL,NULL)?:@"dxmt"));
-        NSString *gpuName=stdVga?VIMLocalized(@"session.perf.standard-vga", @"Standard VGA"):
-            ([activeBackend isEqual:@"d3dmetal"]?@"Neptune VirtIO-GPU (Metal / D3DMetal)":@"Neptune VirtIO-GPU (Metal / DXMT)");
-        NSString *api=stdVga?VIMLocalized(@"session.perf.2d-framebuffer", @"2D Framebuffer"):@"D3D8–D3D11 / Aero Glass";
-        self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu", @"GPU: %@\n%@"),gpuName,api];
+        if(stdVga) {
+            self.perfGPULabel.stringValue=[NSString stringWithFormat:@"%@ · %@",
+                VIMLocalized(@"session.perf.standard-vga", @"Standard VGA"),
+                VIMLocalized(@"session.perf.2d-framebuffer", @"2D Framebuffer")];
+        } else {
+            NSString *gpuName=[activeBackend isEqual:@"d3dmetal"]
+                ?@"Neptune VirtIO-GPU (D3DMetal)"
+                :@"Neptune VirtIO-GPU (DXMT)";
+            self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu-neptune-detail", @"%@ · D3D8–D3D11 / Aero Glass · 2 GB VRAM"),gpuName];
+        }
     } else {
         NSString *gpuName=self.machine.preMetalGuest?@"OpenGL":@"Apple Metal PVG";
-        NSString *opencl=self.machine.preMetalGuest?@"OpenCL 1.2":([self.machine.guest isEqual:@"mojave"]?@"Metal + OpenCL 1.2":@"Metal");
-        self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu", @"GPU: %@\n%@"),gpuName,opencl];
+        NSString *api=self.machine.preMetalGuest?@"OpenCL 1.2":([self.machine.guest isEqual:@"mojave"]?@"Metal + OpenCL 1.2":@"Metal");
+        self.perfGPULabel.stringValue=[NSString stringWithFormat:@"%@ · %@",gpuName,api];
     }
-    NSUInteger vcpus=MAX(1,[self.machine.configuration[@"CPUCount"] unsignedIntegerValue]);
-    NSUInteger memMiB=[self.machine.configuration[@"MemoryMiB"] unsignedIntegerValue];
-    NSString *cpuText=[NSString stringWithFormat:VIMLocalized(@"session.perf.cpu-basic", @"CPU: %lu vCPU · %.1f GB RAM"),(unsigned long)vcpus,memMiB/1024.0];
-    if(self.task.running&&self.task.processIdentifier>0) {
-        struct proc_taskinfo info;
-        if(proc_pidinfo(self.task.processIdentifier,PROC_PIDTASKINFO,0,&info,sizeof(info))==(int)sizeof(info)) {
-            uint64_t totalNanos=info.pti_total_user+info.pti_total_system;
-            CFTimeInterval now=CACurrentMediaTime();
-            double cpuPct=0;
-            if(self.perfLastSampleTime>0&&now>self.perfLastSampleTime&&totalNanos>=self.perfLastCPUNanos) {
-                cpuPct=((double)(totalNanos-self.perfLastCPUNanos)/1e9)/(now-self.perfLastSampleTime)*100.0;
+
+    // Detail Row 3: Processor
+    self.perfCPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.vcpu-backend", @"%lu vCPU · %@"),(unsigned long)vcpus,backendLabel];
+
+    // Detail Row 4: Guest Tools (Windows guests)
+    if(self.machine.windowsGuest&&self.perfToolsLabel&&self.perfToolsDot) {
+        if(self.windowsAgent.isConnected) {
+            NSString *drv=self.windowsAgent.driverVersion.length?self.windowsAgent.driverVersion:@"—";
+            NSString *agt=self.windowsAgent.agentVersion.length?self.windowsAgent.agentVersion:@"—";
+            self.perfToolsDot.pillTintColor=NSColor.systemGreenColor;
+            self.perfToolsLabel.stringValue=[NSString stringWithFormat:
+                VIMLocalized(@"session.perf.tools.connected", @"Connected · Driver %@ · Agent %@"),drv,agt];
+        } else {
+            NSDictionary *persisted=[self readPersistedGuestToolsStatus];
+            NSString *drv=[persisted[@"DriverVersion"] isKindOfClass:NSString.class]?persisted[@"DriverVersion"]:@"";
+            NSString *agt=[persisted[@"AgentVersion"] isKindOfClass:NSString.class]?persisted[@"AgentVersion"]:@"";
+            if(drv.length||agt.length) {
+                self.perfToolsDot.pillTintColor=NSColor.systemOrangeColor;
+                self.perfToolsLabel.stringValue=[NSString stringWithFormat:
+                    VIMLocalized(@"session.perf.tools.offline-installed", @"Offline · Last seen %@ / %@"),
+                    drv.length?drv:@"—",agt.length?agt:@"—"];
+            } else {
+                self.perfToolsDot.pillTintColor=NSColor.tertiaryLabelColor;
+                self.perfToolsLabel.stringValue=VIMLocalized(@"session.perf.tools.not-installed", @"Not connected");
             }
-            self.perfLastCPUNanos=totalNanos;self.perfLastSampleTime=now;
-            double rssMB=(double)info.pti_resident_size/(1024.0*1024.0);
-            cpuText=[NSString stringWithFormat:VIMLocalized(@"session.perf.cpu-live", @"CPU: %lu vCPU · Host %.0f%% · RSS %.0f MB / %.1f GB"),
-                (unsigned long)vcpus,cpuPct,rssMB,memMiB/1024.0];
         }
     }
-    self.perfCPULabel.stringValue=cpuText;
 }
 - (void)scheduleResize {
     if(!self.resizeArmed||self.displayModePending||self.hostAssemblyDisplayBootstrap)return;

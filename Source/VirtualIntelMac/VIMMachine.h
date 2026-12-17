@@ -49,8 +49,12 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 @property(nonatomic, readonly) NSInteger autoFitHeight;
 /// Whether modern HTTPS (TLS 1.2 + updated root certificates) is enabled.
 @property(nonatomic, readonly) BOOL modernHTTPSEnabled;
+/// Whether Relative Mouse mode uses raw unaccelerated mouse input via GCMouse (default YES).
+@property(nonatomic, readonly) BOOL relativeMouseRawInputEnabled;
 /// Per-VM dismissed Guest Tools update signature, or nil if none dismissed.
 @property(nonatomic, readonly, nullable) NSString *dismissedGuestToolsVersion;
+/// Whether the user permanently dismissed the first-run Guest Tools install banner for this VM.
+@property(nonatomic, readonly) BOOL guestToolsFirstRunPromptDismissed;
 /// PassthroughOpenGL family; independent of developer instrumentation flags.
 @property(nonatomic, readonly) BOOL preMetalGuest;
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;

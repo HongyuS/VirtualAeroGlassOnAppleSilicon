@@ -13,6 +13,7 @@
 #include <winhttp.h>
 #include <winnetwk.h>
 #include <iphlpapi.h>
+#include <wincrypt.h>
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +41,8 @@
 #pragma comment(lib, "mpr.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "version.lib")
 
 namespace {
 
@@ -448,7 +451,7 @@ std::string CurrentMountedDrive() {
     return "";
 }
 
-static constexpr const char* kAgentVersion = "1.3";
+static constexpr const char* kAgentVersion = "1.4";
 
 // ---------------- DPI (U14) & TLS 1.2 (U15) helpers ----------------
 
@@ -722,12 +725,281 @@ bool RunPreLogonDpiService() {
     return StartServiceCtrlDispatcherW(table) != FALSE;
 }
 
+bool Is64BitWindows() {
+#if defined(_WIN64)
+    return true;
+#else
+    typedef BOOL(WINAPI* PFN_IsWow64Process)(HANDLE, PBOOL);
+    auto fn = reinterpret_cast<PFN_IsWow64Process>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsWow64Process"));
+    BOOL wow64 = FALSE;
+    return fn && fn(GetCurrentProcess(), &wow64) && wow64 != FALSE;
+#endif
+}
+
+REGSAM Native64RegFlag() {
+    return Is64BitWindows() ? KEY_WOW64_64KEY : 0;
+}
+
+struct WindowsNTVersion {
+    DWORD major = 0;
+    DWORD minor = 0;
+    DWORD build = 0;
+    std::string versionString;
+};
+
+WindowsNTVersion GetWindowsNTVersion() {
+    static WindowsNTVersion cached;
+    static bool initialized = false;
+    if (initialized) return cached;
+
+    OSVERSIONINFOW osv = {};
+    osv.dwOSVersionInfoSize = sizeof(osv);
+    bool got = false;
+    HMODULE hNtDll = GetModuleHandleW(L"ntdll.dll");
+    if (hNtDll) {
+        typedef LONG(WINAPI* PFN_RtlGetVersion)(OSVERSIONINFOW*);
+        auto fn = reinterpret_cast<PFN_RtlGetVersion>(GetProcAddress(hNtDll, "RtlGetVersion"));
+        if (fn && fn(&osv) == 0) {
+            got = true;
+        }
+    }
+    if (!got) {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+        GetVersionExW(&osv);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    }
+    cached.major = osv.dwMajorVersion;
+    cached.minor = osv.dwMinorVersion;
+    cached.build = osv.dwBuildNumber;
+    cached.versionString = std::to_string(cached.major) + "." + std::to_string(cached.minor);
+    initialized = true;
+    return cached;
+}
+
+std::wstring GetNativeSystem32Path(const wchar_t* leaf) {
+#if !defined(_WIN64)
+    if (Is64BitWindows()) {
+        wchar_t winDir[MAX_PATH] = {};
+        if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+            std::wstring candidate = std::wstring(winDir) + L"\\Sysnative\\" + leaf;
+            if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return candidate;
+            }
+        }
+    }
+#endif
+    wchar_t sysDir[MAX_PATH] = {};
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+        return std::wstring(sysDir) + L"\\" + leaf;
+    }
+    return std::wstring(L"C:\\Windows\\System32\\") + leaf;
+}
+
+WORD GetWinHttpFileVersionRevision() {
+    std::wstring path = GetNativeSystem32Path(L"winhttp.dll");
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (sz == 0 || sz > 2 * 1024 * 1024) return 0;
+    std::vector<uint8_t> buf(sz);
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return 0;
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &len) || !ffi || len < sizeof(VS_FIXEDFILEINFO)) {
+        return 0;
+    }
+    return LOWORD(ffi->dwFileVersionLS);
+}
+
+bool HasCbsPackageContainingAny(const wchar_t* const* lowerNeedles, size_t needleCount) {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages",
+                      0, KEY_READ | Native64RegFlag(), &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool found = false;
+    wchar_t name[512];
+    for (DWORD idx = 0; !found; ++idx) {
+        DWORD nameLen = 512;
+        LONG rc = RegEnumKeyExW(hk, idx, name, &nameLen, nullptr, nullptr, nullptr, nullptr);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        std::wstring low(name, nameLen);
+        for (auto& ch : low) ch = (wchar_t)towlower(ch);
+        for (size_t i = 0; i < needleCount; ++i) {
+            if (low.find(lowerNeedles[i]) != std::wstring::npos) {
+                found = true;
+                break;
+            }
+        }
+    }
+    RegCloseKey(hk);
+    return found;
+}
+
+struct KbStatusCache {
+    bool kb3140245 = false;
+    bool kb4019276 = false;
+    ULONGLONG lastCheckTick = 0;
+    bool initialized = false;
+};
+std::mutex g_kbCacheMutex;
+KbStatusCache g_kbCache;
+
+void QueryTlsKbStatus(bool forceRefresh, bool& outKb3140245, bool& outKb4019276) {
+    std::lock_guard<std::mutex> lock(g_kbCacheMutex);
+    ULONGLONG now = GetTickCount64();
+    if (!forceRefresh && g_kbCache.initialized && (now - g_kbCache.lastCheckTick) < 30000ULL) {
+        outKb3140245 = g_kbCache.kb3140245;
+        outKb4019276 = g_kbCache.kb4019276;
+        return;
+    }
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    bool kb7 = false;
+    bool kbVista = false;
+    if (nt.major == 6 && nt.minor == 1) {
+        static const wchar_t* kWin7Needles[] = { L"kb3140245", L"kb3125574" };
+        kb7 = HasCbsPackageContainingAny(kWin7Needles, 2) || (GetWinHttpFileVersionRevision() >= 23375);
+    } else if (nt.major == 6 && nt.minor == 0) {
+        static const wchar_t* kVistaNeedles[] = { L"kb4019276" };
+        kbVista = HasCbsPackageContainingAny(kVistaNeedles, 1) || (GetWinHttpFileVersionRevision() >= 24088);
+    }
+    g_kbCache.kb3140245 = kb7;
+    g_kbCache.kb4019276 = kbVista;
+    g_kbCache.lastCheckTick = now;
+    g_kbCache.initialized = true;
+    outKb3140245 = kb7;
+    outKb4019276 = kbVista;
+}
+
+bool IsKB3140245Present(bool forceRefresh = false) {
+    bool kb7 = false, kbVista = false;
+    QueryTlsKbStatus(forceRefresh, kb7, kbVista);
+    return kb7;
+}
+
+bool IsKB4019276Present(bool forceRefresh = false) {
+    bool kb7 = false, kbVista = false;
+    QueryTlsKbStatus(forceRefresh, kb7, kbVista);
+    return kbVista;
+}
+
+std::string TrimAsciiWhitespace(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) ++start;
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) --end;
+    return s.substr(start, end - start);
+}
+
+std::string ReadSmallUtf8File(const std::wstring& path, size_t maxBytes = 65536) {
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return "";
+    LARGE_INTEGER sz = {};
+    std::string out;
+    if (GetFileSizeEx(hf, &sz) && sz.QuadPart > 0 && (uint64_t)sz.QuadPart <= maxBytes) {
+        out.resize((size_t)sz.QuadPart);
+        DWORD readBytes = 0;
+        if (!ReadFile(hf, &out[0], (DWORD)out.size(), &readBytes, nullptr)) {
+            out.clear();
+        } else {
+            out.resize(readBytes);
+        }
+    }
+    CloseHandle(hf);
+    return out;
+}
+
+std::string ReadRootCertBundleVersion() {
+    std::wstring path = GetProgramDataVagDir() + L"\\root_certs.version";
+    std::string raw = ReadSmallUtf8File(path, 512);
+    // Strip UTF-8 BOM if present
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
+        raw.erase(0, 3);
+    }
+    return TrimAsciiWhitespace(raw);
+}
+
+bool IsGuestToolsInstallerRunning() {
+    HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\VAGGuestToolsInstaller");
+    if (h) {
+        CloseHandle(h);
+        return true;
+    }
+    return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+bool IsTlsRebootPending() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\VirtualAeroGlass\\Session",
+                      0, KEY_READ | Native64RegFlag(), &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0, val = 0, cb = sizeof(val);
+    bool pending = (RegQueryValueExW(hk, L"TLSRebootPending", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+                    type == REG_DWORD && val == 1);
+    RegCloseKey(hk);
+    return pending;
+}
+
+bool SetTlsRebootPendingVolatile() {
+    HKEY hParent = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VirtualAeroGlass", 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_CREATE_SUB_KEY | Native64RegFlag(),
+                        nullptr, &hParent, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    HKEY hSession = nullptr;
+    LONG rc = RegCreateKeyExW(hParent, L"Session", 0, nullptr,
+                              REG_OPTION_VOLATILE, KEY_SET_VALUE | Native64RegFlag(),
+                              nullptr, &hSession, nullptr);
+    RegCloseKey(hParent);
+    if (rc != ERROR_SUCCESS) return false;
+    DWORD one = 1;
+    rc = RegSetValueExW(hSession, L"TLSRebootPending", 0, REG_DWORD,
+                        reinterpret_cast<const BYTE*>(&one), sizeof(one));
+    RegCloseKey(hSession);
+    return rc == ERROR_SUCCESS;
+}
+
 bool IsTls12Enabled() {
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    if (nt.major >= 10 || (nt.major == 6 && nt.minor >= 2)) {
+        // Windows 10/11 enables TLS 1.2 natively unless explicitly disabled in Schannel.
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                          L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.2\\Client",
+                          0, KEY_READ | Native64RegFlag(), &hk) == ERROR_SUCCESS) {
+            DWORD type = 0, enabled = 1, disabledByDef = 0, cb = sizeof(DWORD);
+            bool hasEnabled = (RegQueryValueExW(hk, L"Enabled", nullptr, &type,
+                                                reinterpret_cast<LPBYTE>(&enabled), &cb) == ERROR_SUCCESS &&
+                               type == REG_DWORD);
+            cb = sizeof(DWORD);
+            bool hasDisabled = (RegQueryValueExW(hk, L"DisabledByDefault", nullptr, &type,
+                                                 reinterpret_cast<LPBYTE>(&disabledByDef), &cb) == ERROR_SUCCESS &&
+                                type == REG_DWORD);
+            RegCloseKey(hk);
+            if ((hasEnabled && enabled == 0) || (hasDisabled && disabledByDef == 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     HKEY hk = nullptr;
     bool schannelOk = false;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                       L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.2\\Client",
-                      0, KEY_READ, &hk) == ERROR_SUCCESS) {
+                      0, KEY_READ | Native64RegFlag(), &hk) == ERROR_SUCCESS) {
         DWORD type = 0, enabled = 0, disabledByDef = 0, cb = sizeof(DWORD);
         bool hasEnabled = (RegQueryValueExW(hk, L"Enabled", nullptr, &type,
                                             reinterpret_cast<LPBYTE>(&enabled), &cb) == ERROR_SUCCESS &&
@@ -744,7 +1016,7 @@ bool IsTls12Enabled() {
     bool winHttpOk = false;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                       L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp",
-                      0, KEY_READ, &hk) == ERROR_SUCCESS) {
+                      0, KEY_READ | Native64RegFlag(), &hk) == ERROR_SUCCESS) {
         DWORD type = 0, proto = 0, cb = sizeof(DWORD);
         if (RegQueryValueExW(hk, L"DefaultSecureProtocols", nullptr, &type,
                              reinterpret_cast<LPBYTE>(&proto), &cb) == ERROR_SUCCESS &&
@@ -790,18 +1062,35 @@ bool RunHiddenProcessAndWait(const std::wstring& commandLine, DWORD timeoutMs, D
     return waitRc == WAIT_OBJECT_0;
 }
 
-std::string BuildStatusJson(bool& outChanged) {
+std::string ReadInstalledDisplayDriverVersion();
+
+std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     auto ips = CollectGuestIPv4s();
     int w = GetSystemMetrics(SM_CXSCREEN);
     int h = GetSystemMetrics(SM_CYSCREEN);
     std::string drive = CurrentMountedDrive();
     int dpi = ReadGuestDpi();
     int activeDpi = ReadActiveSessionDpi();
+    std::string drvVer = ReadInstalledDisplayDriverVersion();
+    WindowsNTVersion nt = GetWindowsNTVersion();
     bool tls12 = IsTls12Enabled();
+    bool kb7 = IsKB3140245Present(forceKbRefresh);
+    bool kbVista = IsKB4019276Present(false);
+    std::string certBundleVer = ReadRootCertBundleVersion();
+    bool tlsReboot = IsTlsRebootPending();
+    bool installerRunning = IsGuestToolsInstallerRunning();
+
     std::string sig;
     for (const auto& ip : ips) { sig += ip; sig.push_back(','); }
     sig += "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + drive +
-           "|" + std::to_string(dpi) + "/" + std::to_string(activeDpi) + "|" + (tls12 ? "1" : "0");
+           "|" + std::to_string(dpi) + "/" + std::to_string(activeDpi) +
+           "|" + drvVer +
+           "|" + nt.versionString + "." + std::to_string(nt.build) +
+           "|" + (tls12 ? "1" : "0") +
+           "|" + (kb7 ? "1" : "0") + (kbVista ? "1" : "0") +
+           "|" + certBundleVer +
+           "|" + (tlsReboot ? "1" : "0") +
+           "|" + (installerRunning ? "1" : "0");
     outChanged = (sig != g_lastStatusSignature);
     if (outChanged) g_lastStatusSignature = sig;
 
@@ -814,7 +1103,17 @@ std::string BuildStatusJson(bool& outChanged) {
     j += ",\"mountedDrive\":" + JsonEscape(drive);
     j += ",\"dpi\":" + std::to_string(dpi);
     j += ",\"activeDpi\":" + std::to_string(activeDpi);
-    j += ",\"tls12Enabled\":" + std::string(tls12 ? "true" : "false") + "}";
+    j += ",\"agentVersion\":" + JsonEscape(kAgentVersion);
+    j += ",\"driverVersion\":" + JsonEscape(drvVer);
+    j += ",\"osVersion\":" + JsonEscape(nt.versionString);
+    j += ",\"osBuild\":" + std::to_string(nt.build);
+    j += ",\"tls12Enabled\":" + std::string(tls12 ? "true" : "false");
+    j += ",\"tls12RegistryEnabled\":" + std::string(tls12 ? "true" : "false");
+    j += ",\"kb3140245Present\":" + std::string(kb7 ? "true" : "false");
+    j += ",\"kb4019276Present\":" + std::string(kbVista ? "true" : "false");
+    j += ",\"rootCertBundleVersion\":" + JsonEscape(certBundleVer);
+    j += ",\"tlsRebootRequired\":" + std::string(tlsReboot ? "true" : "false");
+    j += ",\"installerRunning\":" + std::string(installerRunning ? "true" : "false") + "}";
     return j;
 }
 
@@ -876,33 +1175,44 @@ void SendHelloAndStatus() {
     DWORD hLen = 256, uLen = 256;
     GetComputerNameW(host, &hLen);
     GetUserNameW(user, &uLen);
-    OSVERSIONINFOW osv = {};
-    osv.dwOSVersionInfoSize = sizeof(osv);
-#pragma warning(push)
-#pragma warning(disable : 4996)
-    GetVersionExW(&osv);
-#pragma warning(pop)
+
+    WindowsNTVersion nt = GetWindowsNTVersion();
     std::string osName = "Windows";
-    if (osv.dwMajorVersion == 6 && osv.dwMinorVersion == 1) osName = "Windows 7";
-    else if (osv.dwMajorVersion == 6 && osv.dwMinorVersion == 0) osName = "Windows Vista";
-    else if (osv.dwMajorVersion >= 10) osName = "Windows 10/11";
-    else if (osv.dwMajorVersion == 6) osName = "Windows 8";
+    if (nt.major == 6 && nt.minor == 1) osName = "Windows 7";
+    else if (nt.major == 6 && nt.minor == 0) osName = "Windows Vista";
+    else if (nt.major >= 10) osName = "Windows 10/11";
+    else if (nt.major == 6) osName = "Windows 8";
 
     std::string drvVer = ReadInstalledDisplayDriverVersion();
     int dpi = ReadGuestDpi();
     int activeDpi = ReadActiveSessionDpi();
     bool tls12 = IsTls12Enabled();
+    bool kb7 = IsKB3140245Present(true);
+    bool kbVista = IsKB4019276Present(false);
+    std::string certBundleVer = ReadRootCertBundleVersion();
+    bool tlsReboot = IsTlsRebootPending();
+    bool installerRunning = IsGuestToolsInstallerRunning();
+
     std::string hello = "{\"type\":\"hello\",\"protocol\":1,\"version\":" +
         JsonEscape(kAgentVersion) + ",\"agentVersion\":" + JsonEscape(kAgentVersion) +
         ",\"driverVersion\":" + JsonEscape(drvVer) +
-        ",\"os\":" + JsonEscape(osName) + ",\"hostname\":" + JsonEscape(WideToUtf8(host)) +
+        ",\"os\":" + JsonEscape(osName) +
+        ",\"osVersion\":" + JsonEscape(nt.versionString) +
+        ",\"osBuild\":" + std::to_string(nt.build) +
+        ",\"hostname\":" + JsonEscape(WideToUtf8(host)) +
         ",\"user\":" + JsonEscape(WideToUtf8(user)) +
         ",\"dpi\":" + std::to_string(dpi) +
         ",\"activeDpi\":" + std::to_string(activeDpi) +
-        ",\"tls12Enabled\":" + std::string(tls12 ? "true" : "false") + "}";
+        ",\"tls12Enabled\":" + std::string(tls12 ? "true" : "false") +
+        ",\"tls12RegistryEnabled\":" + std::string(tls12 ? "true" : "false") +
+        ",\"kb3140245Present\":" + std::string(kb7 ? "true" : "false") +
+        ",\"kb4019276Present\":" + std::string(kbVista ? "true" : "false") +
+        ",\"rootCertBundleVersion\":" + JsonEscape(certBundleVer) +
+        ",\"tlsRebootRequired\":" + std::string(tlsReboot ? "true" : "false") +
+        ",\"installerRunning\":" + std::string(installerRunning ? "true" : "false") + "}";
     EnqueueMessage(hello);
     bool dummy = false;
-    EnqueueMessage(BuildStatusJson(dummy));
+    EnqueueMessage(BuildStatusJson(dummy, false));
 }
 
 // ---------------- GDI+ / Clipboard helpers ----------------
@@ -1154,6 +1464,35 @@ void ExecuteGuestShutdown() {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
+}
+
+void HandleRestartWorker() {
+    EnablePrivilegeByName(SE_SHUTDOWN_NAME);
+    bool ok = false;
+    std::string errMsg;
+    if (InitiateSystemShutdownExW(
+            nullptr, nullptr, 1, FALSE, TRUE,
+            SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_INSTALLATION | SHTDN_REASON_FLAG_PLANNED)) {
+        ok = true;
+    } else {
+        DWORD shutdownErr = GetLastError();
+        STARTUPINFOW si = {};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = {};
+        wchar_t cmd[] = L"shutdown.exe /r /t 1";
+        if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            ok = true;
+        } else {
+            errMsg = "InitiateSystemShutdownExW error " + std::to_string(shutdownErr) +
+                     "; shutdown.exe error " + std::to_string(GetLastError());
+        }
+    }
+    EnqueueMessage("{\"type\":\"restart-result\",\"ok\":" + std::string(ok ? "true" : "false") +
+                   ",\"error\":" + JsonEscape(errMsg) + "}");
 }
 
 // ---------------- WebClient & Shared Drive Mount (U10) ----------------
@@ -1505,9 +1844,9 @@ void HandleLogoffWorker() {
     ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_RECONFIG);
 }
 
-bool WriteRegistryDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD value) {
+bool WriteRegistryDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD value, REGSAM extraSam = 0) {
     HKEY hk = nullptr;
-    if (RegCreateKeyExW(root, subKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
+    if (RegCreateKeyExW(root, subKey, 0, nullptr, 0, KEY_SET_VALUE | extraSam, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
         return false;
     }
     LONG rc = RegSetValueExW(hk, valueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
@@ -1515,86 +1854,397 @@ bool WriteRegistryDword(HKEY root, const wchar_t* subKey, const wchar_t* valueNa
     return rc == ERROR_SUCCESS;
 }
 
+bool WriteUtf8FileAtomic(const std::wstring& path, const std::string& content) {
+    std::wstring tmpPath = path + L".tmp";
+    HANDLE hf = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = (content.empty() ||
+               (WriteFile(hf, content.data(), (DWORD)content.size(), &written, nullptr) && written == content.size()));
+    CloseHandle(hf);
+    if (!ok) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        // Fallback direct write if replace fails
+        DeleteFileW(tmpPath.c_str());
+        HANDLE hf2 = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf2 == INVALID_HANDLE_VALUE) return false;
+        written = 0;
+        ok = (content.empty() ||
+              (WriteFile(hf2, content.data(), (DWORD)content.size(), &written, nullptr) && written == content.size()));
+        CloseHandle(hf2);
+        return ok != FALSE;
+    }
+    return true;
+}
+
+bool ReadBinaryFile(const std::wstring& path, std::vector<uint8_t>& out, size_t maxBytes = 16 * 1024 * 1024) {
+    out.clear();
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz = {};
+    if (!GetFileSizeEx(hf, &sz) || sz.QuadPart <= 0 || (uint64_t)sz.QuadPart > maxBytes) {
+        CloseHandle(hf);
+        return false;
+    }
+    out.resize((size_t)sz.QuadPart);
+    DWORD readBytes = 0;
+    BOOL ok = ReadFile(hf, out.data(), (DWORD)out.size(), &readBytes, nullptr);
+    CloseHandle(hf);
+    if (!ok || readBytes != out.size()) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool AddDerOrPemCertToStore(HCERTSTORE hStore, const std::vector<uint8_t>& raw) {
+    if (raw.empty()) return false;
+    if (CertAddEncodedCertificateToStore(hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                         raw.data(), (DWORD)raw.size(),
+                                         CERT_STORE_ADD_REPLACE_EXISTING, nullptr)) {
+        return true;
+    }
+    // Fallback: PEM/Base64-encoded certificate
+    DWORD derSize = 0;
+    if (!CryptStringToBinaryA(reinterpret_cast<const char*>(raw.data()), (DWORD)raw.size(),
+                              CRYPT_STRING_BASE64HEADER, nullptr, &derSize, nullptr, nullptr) ||
+        derSize == 0) {
+        return false;
+    }
+    std::vector<uint8_t> der(derSize);
+    if (!CryptStringToBinaryA(reinterpret_cast<const char*>(raw.data()), (DWORD)raw.size(),
+                              CRYPT_STRING_BASE64HEADER, der.data(), &derSize, nullptr, nullptr)) {
+        return false;
+    }
+    return CertAddEncodedCertificateToStore(hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                            der.data(), derSize,
+                                            CERT_STORE_ADD_REPLACE_EXISTING, nullptr) != FALSE;
+}
+
+void ImportRootCertsFromDirectory(const std::wstring& certsDir, int& outImported, int& outFailed, std::string& outError) {
+    outImported = 0;
+    outFailed = 0;
+    DWORD attrs = GetFileAttributesW(certsDir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        return;
+    }
+
+    // Open Local Machine ROOT store directly (zero interactive confirmation dialogs, machine-wide trust).
+    HCERTSTORE hRoot = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                                     CERT_SYSTEM_STORE_LOCAL_MACHINE, L"ROOT");
+    if (!hRoot) {
+        hRoot = CertOpenSystemStoreW(0, L"ROOT");
+    }
+    if (!hRoot) {
+        outError = "Failed to open ROOT certificate store (error " + std::to_string(GetLastError()) + ")";
+        return;
+    }
+
+    // 1) Serialized store roots.sst if present
+    std::wstring sstPath = certsDir + L"\\roots.sst";
+    if (GetFileAttributesW(sstPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::vector<uint8_t> sstBytes;
+        if (ReadBinaryFile(sstPath, sstBytes)) {
+            CRYPT_DATA_BLOB blob = {};
+            blob.cbData = (DWORD)sstBytes.size();
+            blob.pbData = sstBytes.data();
+            HCERTSTORE hSrc = CertOpenStore(CERT_STORE_PROV_SERIALIZED,
+                                            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                            0, CERT_STORE_READONLY_FLAG, &blob);
+            if (hSrc) {
+                PCCERT_CONTEXT ctx = nullptr;
+                while ((ctx = CertEnumCertificatesInStore(hSrc, ctx)) != nullptr) {
+                    if (CertAddCertificateContextToStore(hRoot, ctx, CERT_STORE_ADD_REPLACE_EXISTING, nullptr)) {
+                        outImported++;
+                    } else {
+                        outFailed++;
+                    }
+                }
+                CertCloseStore(hSrc, 0);
+            } else {
+                outFailed++;
+            }
+        } else {
+            outFailed++;
+        }
+    }
+
+    // 2) Individual *.cer / *.crt DER (or PEM) certificates
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW((certsDir + L"\\*").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring name(fd.cFileName);
+            size_t dot = name.rfind(L'.');
+            if (dot == std::wstring::npos) continue;
+            std::wstring ext = name.substr(dot);
+            for (auto& ch : ext) ch = (wchar_t)towlower(ch);
+            if (ext != L".cer" && ext != L".crt") continue;
+
+            std::vector<uint8_t> bytes;
+            if (ReadBinaryFile(certsDir + L"\\" + name, bytes) && AddDerOrPemCertToStore(hRoot, bytes)) {
+                outImported++;
+            } else {
+                outFailed++;
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+
+    CertCloseStore(hRoot, 0);
+}
+
 bool ApplyTlsRegistryLocalMachineDirect() {
+    bool is64 = Is64BitWindows();
+    REGSAM view64 = is64 ? KEY_WOW64_64KEY : 0;
     bool ok = true;
     ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
         L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.1\\Client",
-        L"DisabledByDefault", 0);
+        L"DisabledByDefault", 0, view64);
     ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
         L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.1\\Client",
-        L"Enabled", 1);
+        L"Enabled", 1, view64);
     ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
         L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.2\\Client",
-        L"DisabledByDefault", 0);
+        L"DisabledByDefault", 0, view64);
     ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
         L"SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.2\\Client",
-        L"Enabled", 1);
+        L"Enabled", 1, view64);
     ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
         L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp",
-        L"DefaultSecureProtocols", 0x00000A80u);
+        L"DefaultSecureProtocols", 0x00000A80u, view64);
     ok &= WriteRegistryDword(HKEY_LOCAL_MACHINE,
         L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-        L"SecureProtocols", 0x00000A80u);
-    WriteRegistryDword(HKEY_LOCAL_MACHINE,
-        L"SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp",
-        L"DefaultSecureProtocols", 0x00000A80u);
-    WriteRegistryDword(HKEY_LOCAL_MACHINE,
-        L"SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        L"SecureProtocols", 0x00000A80u, view64);
+    if (is64) {
+        WriteRegistryDword(HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\WinHttp",
+            L"DefaultSecureProtocols", 0x00000A80u, KEY_WOW64_32KEY);
+        WriteRegistryDword(HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+            L"SecureProtocols", 0x00000A80u, KEY_WOW64_32KEY);
+    }
+    WriteRegistryDword(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
         L"SecureProtocols", 0x00000A80u);
     return ok;
 }
 
-void HandleApplyTlsFixWorker() {
-    bool wasEnabled = IsTls12Enabled();
-    // Always update HKCU Internet Settings for the active interactive user.
-    WriteRegistryDword(HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-        L"SecureProtocols", 0x00000A80u);
+std::wstring GetExeDirectory() {
+    wchar_t exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return L"";
+    std::wstring s(exePath);
+    size_t sl = s.rfind(L'\\');
+    return (sl == std::wstring::npos) ? L"" : s.substr(0, sl);
+}
 
-    std::wstring dir = GetProgramDataVagDir();
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    std::wstring donePath = dir + L"\\tls_fix.done";
-    DeleteFileW(donePath.c_str());
+bool ApplyTlsFixElevated() {
+    std::wstring dataDir = GetProgramDataVagDir();
+    SHCreateDirectoryExW(nullptr, dataDir.c_str(), nullptr);
+    std::wstring resultPath = dataDir + L"\\tls_fix.result";
+    std::wstring donePath = dataDir + L"\\tls_fix.done";
 
-    bool ok = false;
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    if (nt.major >= 10) {
+        std::string certVer = ReadRootCertBundleVersion();
+        std::string json = "{\"ok\":true,\"skipped\":true,\"tls12Enabled\":true,\"tls12RegistryEnabled\":true"
+                           ",\"kb3140245Present\":false,\"kb4019276Present\":false"
+                           ",\"certsImported\":0,\"certsFailed\":0"
+                           ",\"rootCertBundleVersion\":" + JsonEscape(certVer) +
+                           ",\"rebootRequired\":false,\"error\":\"\"}\n";
+        WriteUtf8FileAtomic(resultPath, json);
+        WriteUtf8FileAtomic(donePath, "OK\r\n");
+        return true;
+    }
+
+    bool ok = true;
+    bool rebootRequired = IsTlsRebootPending();
     std::string errMsg;
-    DWORD taskRc = 1;
-    if (RunHiddenProcessAndWait(L"schtasks.exe /Run /TN \"VAGApplyTLSFix\"", 5000, &taskRc) && taskRc == 0) {
-        // Wait up to 25 seconds for InstallTLSFix.bat to finish certutil + registry updates.
-        for (int i = 0; i < 125; ++i) {
-            Sleep(200);
-            if (GetFileAttributesW(donePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                break;
+
+    if (nt.major == 6 && (nt.minor == 0 || nt.minor == 1)) {
+        bool wasEnabled = IsTls12Enabled();
+        if (!ApplyTlsRegistryLocalMachineDirect()) {
+            ok = false;
+            errMsg = "Failed to write Schannel/WinHTTP TLS 1.2 registry keys";
+        } else if (!wasEnabled) {
+            SetTlsRebootPendingVolatile();
+            rebootRequired = true;
+        }
+    }
+
+    int certsImported = 0;
+    int certsFailed = 0;
+    std::wstring exeDir = GetExeDirectory();
+    if (!exeDir.empty()) {
+        std::wstring certsDir = exeDir + L"\\certs";
+        std::string certErr;
+        ImportRootCertsFromDirectory(certsDir, certsImported, certsFailed, certErr);
+        if (!certErr.empty()) {
+            if (!errMsg.empty()) errMsg += "; ";
+            errMsg += certErr;
+            ok = false;
+        }
+        std::wstring bundleVerSrc = certsDir + L"\\BUNDLE_VERSION.txt";
+        if (certsImported > 0 && GetFileAttributesW(bundleVerSrc.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::string rawVer = ReadSmallUtf8File(bundleVerSrc, 512);
+            std::string trimmed = TrimAsciiWhitespace(rawVer);
+            if (!trimmed.empty()) {
+                WriteUtf8FileAtomic(dataDir + L"\\root_certs.version", trimmed + "\n");
             }
         }
-        ok = IsTls12Enabled();
-        if (!ok) errMsg = "VAGApplyTLSFix task completed but TLS 1.2 registry keys were not enabled";
-    } else if (ApplyTlsRegistryLocalMachineDirect()) {
-        // Also run sibling InstallTLSFix.bat if present so bundled Root CAs are imported.
-        wchar_t exePath[MAX_PATH] = {};
-        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-            std::wstring exeDir(exePath);
-            size_t sl = exeDir.rfind(L'\\');
-            if (sl != std::wstring::npos) {
-                std::wstring batPath = exeDir.substr(0, sl) + L"\\InstallTLSFix.bat";
-                if (GetFileAttributesW(batPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                    RunHiddenProcessAndWait(L"cmd.exe /c \"\"" + batPath + L"\" /quiet\"", 25000);
-                }
-            }
-        }
-        ok = IsTls12Enabled();
-    } else {
-        errMsg = "Administrator privileges or VAGApplyTLSFix task required; reinstall Guest Tools or run InstallTLSFix.bat as Administrator";
     }
 
     bool nowEnabled = IsTls12Enabled();
-    bool rebootRequired = ok && !wasEnabled;
+    if (nt.major == 6 && (nt.minor == 0 || nt.minor == 1) && !nowEnabled) {
+        ok = false;
+        if (errMsg.empty()) errMsg = "TLS 1.2 registry keys were not enabled";
+    }
+    if (IsTlsRebootPending()) rebootRequired = true;
+
+    bool kb7 = IsKB3140245Present(true);
+    bool kbVista = IsKB4019276Present(false);
+    std::string certBundleVer = ReadRootCertBundleVersion();
+
+    std::string json = "{\"ok\":" + std::string(ok ? "true" : "false") +
+                       ",\"skipped\":false" +
+                       ",\"tls12Enabled\":" + std::string(nowEnabled ? "true" : "false") +
+                       ",\"tls12RegistryEnabled\":" + std::string(nowEnabled ? "true" : "false") +
+                       ",\"kb3140245Present\":" + std::string(kb7 ? "true" : "false") +
+                       ",\"kb4019276Present\":" + std::string(kbVista ? "true" : "false") +
+                       ",\"certsImported\":" + std::to_string(certsImported) +
+                       ",\"certsFailed\":" + std::to_string(certsFailed) +
+                       ",\"rootCertBundleVersion\":" + JsonEscape(certBundleVer) +
+                       ",\"rebootRequired\":" + std::string(rebootRequired ? "true" : "false") +
+                       ",\"error\":" + JsonEscape(errMsg) + "}\n";
+    WriteUtf8FileAtomic(resultPath, json);
+    WriteUtf8FileAtomic(donePath, ok ? "OK\r\n" : "FAIL\r\n");
+    return ok;
+}
+
+void HandleApplyTlsFixWorker() {
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    if (nt.major >= 10) {
+        std::string certVer = ReadRootCertBundleVersion();
+        EnqueueMessage("{\"type\":\"tls-fix-result\",\"ok\":true,\"skipped\":true"
+                       ",\"tls12Enabled\":true,\"tls12RegistryEnabled\":true"
+                       ",\"kb3140245Present\":false,\"kb4019276Present\":false"
+                       ",\"certsImported\":0"
+                       ",\"rootCertBundleVersion\":" + JsonEscape(certVer) +
+                       ",\"rebootRequired\":false,\"error\":\"\"}");
+        return;
+    }
+
+    bool wasEnabled = IsTls12Enabled();
+    if (nt.major == 6 && (nt.minor == 0 || nt.minor == 1)) {
+        // Always update HKCU Internet Settings for the active interactive user.
+        WriteRegistryDword(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+            L"SecureProtocols", 0x00000A80u);
+    }
+
+    std::wstring dir = GetProgramDataVagDir();
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    std::wstring resultPath = dir + L"\\tls_fix.result";
+    std::wstring donePath = dir + L"\\tls_fix.done";
+    DeleteFileW(resultPath.c_str());
+    DeleteFileW(donePath.c_str());
+
+    bool ok = false;
+    bool skipped = false;
+    bool nowEnabled = IsTls12Enabled();
+    bool kb7 = IsKB3140245Present(true);
+    bool kbVista = IsKB4019276Present(false);
+    int64_t certsImported = 0;
+    std::string certBundleVer = ReadRootCertBundleVersion();
+    bool rebootRequired = IsTlsRebootPending();
+    std::string errMsg;
+
+    auto parseResultFile = [&]() -> bool {
+        std::string raw = ReadSmallUtf8File(resultPath, 65536);
+        if (raw.empty()) return false;
+        JsonValue rv;
+        JsonParser jp(raw);
+        if (!jp.Parse(rv) || rv.type != JsonValue::JObject) return false;
+        ok = rv.Bool("ok", false);
+        skipped = rv.Bool("skipped", false);
+        nowEnabled = rv.Bool("tls12Enabled", IsTls12Enabled());
+        kb7 = rv.Bool("kb3140245Present", kb7);
+        kbVista = rv.Bool("kb4019276Present", kbVista);
+        certsImported = rv.Int("certsImported", 0);
+        certBundleVer = rv.Str("rootCertBundleVersion", ReadRootCertBundleVersion());
+        rebootRequired = rv.Bool("rebootRequired", IsTlsRebootPending());
+        errMsg = rv.Str("error", "");
+        return true;
+    };
+
+    DWORD taskRc = 1;
+    if (RunHiddenProcessAndWait(L"schtasks.exe /Run /TN \"VAGApplyTLSFix\"", 5000, &taskRc) && taskRc == 0) {
+        bool sawResult = false;
+        bool sawDone = false;
+        for (int i = 0; i < 125; ++i) {
+            Sleep(200);
+            if (GetFileAttributesW(resultPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                sawResult = true;
+                break;
+            }
+            if (GetFileAttributesW(donePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                sawDone = true;
+                // Wait briefly in case native --apply-tls-fix wrote resultPath right before donePath
+                Sleep(100);
+                if (GetFileAttributesW(resultPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    sawResult = true;
+                }
+                break;
+            }
+        }
+        if (sawResult && parseResultFile()) {
+            // Parsed full native result
+        } else if (sawDone) {
+            // Fallback for legacy VAGApplyTLSFix task pointing to InstallTLSFix.bat
+            nowEnabled = IsTls12Enabled();
+            ok = nowEnabled;
+            QueryTlsKbStatus(true, kb7, kbVista);
+            certBundleVer = ReadRootCertBundleVersion();
+            rebootRequired = IsTlsRebootPending() || (ok && !wasEnabled);
+            if (!ok) errMsg = "VAGApplyTLSFix task completed but TLS 1.2 registry keys were not enabled";
+        } else {
+            nowEnabled = IsTls12Enabled();
+            ok = false;
+            errMsg = "VAGApplyTLSFix task timed out before reporting status";
+        }
+    } else if (ApplyTlsFixElevated()) {
+        if (!parseResultFile()) {
+            ok = IsTls12Enabled();
+            nowEnabled = ok;
+            QueryTlsKbStatus(true, kb7, kbVista);
+            certBundleVer = ReadRootCertBundleVersion();
+            rebootRequired = IsTlsRebootPending() || (ok && !wasEnabled);
+        }
+    } else {
+        nowEnabled = IsTls12Enabled();
+        ok = false;
+        errMsg = "Administrator privileges or VAGApplyTLSFix task required; reinstall Guest Tools or run Setup.exe";
+    }
+
     EnqueueMessage("{\"type\":\"tls-fix-result\",\"ok\":" + std::string(ok ? "true" : "false") +
+                   ",\"skipped\":" + std::string(skipped ? "true" : "false") +
                    ",\"tls12Enabled\":" + std::string(nowEnabled ? "true" : "false") +
+                   ",\"tls12RegistryEnabled\":" + std::string(nowEnabled ? "true" : "false") +
+                   ",\"kb3140245Present\":" + std::string(kb7 ? "true" : "false") +
+                   ",\"kb4019276Present\":" + std::string(kbVista ? "true" : "false") +
+                   ",\"certsImported\":" + std::to_string(certsImported) +
+                   ",\"rootCertBundleVersion\":" + JsonEscape(certBundleVer) +
                    ",\"rebootRequired\":" + std::string(rebootRequired ? "true" : "false") +
                    ",\"error\":" + JsonEscape(errMsg) + "}");
     bool changed = false;
-    std::string st = BuildStatusJson(changed);
+    std::string st = BuildStatusJson(changed, true);
     if (changed) EnqueueMessage(st);
 }
 
@@ -1938,7 +2588,7 @@ void HandleDropFilesWorker(std::string dropId, std::string baseUrlUtf8, std::vec
         ok = false;
         err = "Invalid drop baseUrl";
     } else {
-        HINTERNET hSession = WinHttpOpen(L"VAGGuestAgent/1.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        HINTERNET hSession = WinHttpOpen(L"VAGGuestAgent/1.4", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         HINTERNET hConnect = hSession ? WinHttpConnect(hSession, host, uc.nPort, 0) : nullptr;
         if (!hSession || !hConnect) {
@@ -2131,15 +2781,18 @@ void DispatchIncomingLine(const std::string& line) {
     JsonParser parser(line);
     if (!parser.Parse(msg) || msg.type != JsonValue::JObject) return;
     std::string type = msg.Str("type");
+    if (type.empty()) type = msg.Str("cmd");
     if (type == "ping") {
         EnqueueMessage("{\"type\":\"pong\",\"seq\":" + std::to_string(msg.Int("seq", 0)) + "}");
     } else if (type == "query-status") {
         g_lastStatusSignature.clear();
         bool ch = false;
-        EnqueueMessage(BuildStatusJson(ch));
+        EnqueueMessage(BuildStatusJson(ch, true));
     } else if (type == "shutdown") {
         EnqueueMessage("{\"type\":\"shutdown-ack\",\"ok\":true}");
         std::thread([]() { Sleep(100); ExecuteGuestShutdown(); }).detach();
+    } else if (type == "restart") {
+        std::thread(HandleRestartWorker).detach();
     } else if (type == "clipboard-text") {
         std::string text = msg.Str("text");
         if (text.size() <= kMaxClipTextBytes && g_hwnd) {
@@ -2416,6 +3069,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         if (argc >= 2 && wcscmp(argv[1], L"--apply-clock-file") == 0) {
             bool ok = ApplyClockSyncFile();
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--apply-tls-fix") == 0) {
+            bool ok = ApplyTlsFixElevated();
             LocalFree(argv);
             return ok ? 0 : 1;
         }

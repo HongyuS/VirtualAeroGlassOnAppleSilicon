@@ -17,7 +17,10 @@
 #include <unistd.h>
 #include <math.h>
 #include <dlfcn.h>
+#include <stdatomic.h>
+#include <os/lock.h>
 @import ApplicationServices;
+@import GameController;
 
 // Both presentation and GPU completion resolve on the main queue. Neither
 // callback alone establishes that these particular pixels were displayed.
@@ -138,6 +141,10 @@
 @property BOOL releaseArmed,releaseSpoiled;
 @property CGFloat wheelRemainderX;
 @property CGFloat wheelRemainderY;
+@property double rawRelRemainderX;
+@property double rawRelRemainderY;
+@property CFTimeInterval lastGCMouseDeltaTime;
+@property BOOL countedAsRawMouseActive;
 @property(nonatomic, copy, nullable) void (^pendingOccludedCapture)(NSData *_Nullable png);
 @property(nonatomic, strong, nullable) id<MTLTexture> offscreenCaptureTexture;
 @property NSImage *guestCursorImage;
@@ -153,6 +160,8 @@
 - (BOOL)releaseKeysTapped:(NSEvent *)event;
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
 - (void)applyRelativeMouseWarpAndAssociation:(BOOL)relative;
+- (void)handleRawRelativeMouseDeltaX:(double)deltaX deltaY:(double)deltaY;
+- (void)updateRawMouseActiveRegistration;
 - (void)cancelPendingSurface;
 - (void)drainPendingSurface;
 @end
@@ -209,6 +218,127 @@ typedef struct {
 } VIMGuestModifierGroup;
 enum { VIMRecentCompletionCapacity = 256 };
 
+static NSHashTable<VIMMetalView *> *gVIMRawMouseViews;
+static NSMutableSet<GCMouse *> *gVIMAttachedGCMice;
+static id gVIMGCMouseConnectObserver;
+static id gVIMGCMouseDisconnectObserver;
+static dispatch_queue_t gVIMRawMouseQueue;
+static NSInteger gVIMRawMouseViewCount = 0;
+static _Atomic(int) gVIMRawMouseActiveCount = 0;
+static os_unfair_lock gVIMRawMouseDeltaLock = OS_UNFAIR_LOCK_INIT;
+static double gVIMRawPendingDX = 0.0;
+static double gVIMRawPendingDY = 0.0;
+static BOOL gVIMRawDrainScheduled = NO;
+
+static void VIMRawMouseClearPendingDeltas(void) {
+    os_unfair_lock_lock(&gVIMRawMouseDeltaLock);
+    gVIMRawPendingDX = 0.0;
+    gVIMRawPendingDY = 0.0;
+    os_unfair_lock_unlock(&gVIMRawMouseDeltaLock);
+}
+
+static void VIMRawMouseAttach(GCMouse *mouse) {
+    if (!mouse || !mouse.mouseInput || [gVIMAttachedGCMice containsObject:mouse]) return;
+    [gVIMAttachedGCMice addObject:mouse];
+    if (gVIMRawMouseQueue) mouse.handlerQueue = gVIMRawMouseQueue;
+    mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput *mouseInput, float deltaX, float deltaY) {
+        (void)mouseInput;
+        if (atomic_load_explicit(&gVIMRawMouseActiveCount, memory_order_relaxed) <= 0) return;
+        if (!isfinite(deltaX) || !isfinite(deltaY) || (deltaX == 0.0f && deltaY == 0.0f)) return;
+        os_unfair_lock_lock(&gVIMRawMouseDeltaLock);
+        gVIMRawPendingDX += (double)deltaX;
+        gVIMRawPendingDY += (double)deltaY;
+        BOOL needDispatch = !gVIMRawDrainScheduled;
+        gVIMRawDrainScheduled = YES;
+        os_unfair_lock_unlock(&gVIMRawMouseDeltaLock);
+        if (needDispatch) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                os_unfair_lock_lock(&gVIMRawMouseDeltaLock);
+                double dx = gVIMRawPendingDX;
+                double dy = gVIMRawPendingDY;
+                gVIMRawPendingDX = 0.0;
+                gVIMRawPendingDY = 0.0;
+                gVIMRawDrainScheduled = NO;
+                os_unfair_lock_unlock(&gVIMRawMouseDeltaLock);
+                if (dx == 0.0 && dy == 0.0) return;
+                for (VIMMetalView *view in gVIMRawMouseViews.allObjects) {
+                    if (view.relativeMouseMode && view.relativeMouseRawInput &&
+                        view.window.isKeyWindow && NSApp.isActive) {
+                        [view handleRawRelativeMouseDeltaX:dx deltaY:dy];
+                        break;
+                    }
+                }
+            });
+        }
+    };
+}
+
+static void VIMRawMouseDetach(GCMouse *mouse) {
+    if (!mouse) return;
+    mouse.mouseInput.mouseMovedHandler = nil;
+    [gVIMAttachedGCMice removeObject:mouse];
+}
+
+static void VIMRawMouseRegisterView(VIMMetalView *view) {
+    if (!gVIMRawMouseViews) gVIMRawMouseViews = [NSHashTable weakObjectsHashTable];
+    if (!gVIMAttachedGCMice) gVIMAttachedGCMice = [NSMutableSet set];
+    if (!gVIMRawMouseQueue) {
+        gVIMRawMouseQueue = dispatch_queue_create("com.mac.virtualintelmac.raw-mouse",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    }
+    [gVIMRawMouseViews addObject:view];
+    gVIMRawMouseViewCount++;
+    if (!gVIMGCMouseConnectObserver) {
+        gVIMGCMouseConnectObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:GCMouseDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *note) {
+                if (gVIMRawMouseViewCount > 0 && [note.object isKindOfClass:GCMouse.class]) {
+                    VIMRawMouseAttach((GCMouse *)note.object);
+                }
+            }];
+    }
+    if (!gVIMGCMouseDisconnectObserver) {
+        gVIMGCMouseDisconnectObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:GCMouseDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *note) {
+                if ([note.object isKindOfClass:GCMouse.class]) {
+                    VIMRawMouseDetach((GCMouse *)note.object);
+                }
+            }];
+    }
+    for (GCMouse *mouse in GCMouse.mice) {
+        VIMRawMouseAttach(mouse);
+    }
+}
+
+static void VIMRawMouseUnregisterCountOnMain(void) {
+    if (gVIMRawMouseViewCount > 0) gVIMRawMouseViewCount--;
+    if (gVIMRawMouseViewCount > 0) return;
+    if (gVIMGCMouseConnectObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:gVIMGCMouseConnectObserver];
+        gVIMGCMouseConnectObserver = nil;
+    }
+    if (gVIMGCMouseDisconnectObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:gVIMGCMouseDisconnectObserver];
+        gVIMGCMouseDisconnectObserver = nil;
+    }
+    for (GCMouse *mouse in gVIMAttachedGCMice.allObjects) {
+        mouse.mouseInput.mouseMovedHandler = nil;
+    }
+    [gVIMAttachedGCMice removeAllObjects];
+    VIMRawMouseClearPendingDeltas();
+}
+
+static void VIMRawMouseUnregisterCount(void) {
+    if (NSThread.isMainThread) {
+        VIMRawMouseUnregisterCountOnMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            VIMRawMouseUnregisterCountOnMain();
+        });
+    }
+}
+
 @implementation VIMMetalView {
     VIMPresentationTiming _presentationTiming;
     uint64_t _distinctGaps[256];
@@ -249,13 +379,39 @@ enum { VIMRecentCompletionCapacity = 256 };
     }
     BOOL active=(count>0&&(now-ordered[count-1])<1.5);
     id<MTLTexture> reportedTexture=self.lastGuestTexture?:self.lastPresentedTexture;
+    double backingScale=self.window.backingScaleFactor>0?self.window.backingScaleFactor:1.0;
+    double guestW=reportedTexture.width>0?(double)reportedTexture.width:(double)self.guestPixelSize.width;
+    double logicalW=self.presentationLayer.frame.size.width>0?(double)self.presentationLayer.frame.size.width:(double)self.bounds.size.width;
+    double guestScale=(guestW>0.0&&logicalW>0.0)?(round((guestW/logicalW)*100.0)/100.0):backingScale;
+    NSString *scalingFilterName=@"linear";
+    switch(self.scalingFilter) {
+        case VIMMetalScalingFilterMetalFX:
+            scalingFilterName=[VIMMetalView supportsMetalFXScaling]?@"metalfx":@"linear";
+            break;
+        case VIMMetalScalingFilterFSR1:
+            scalingFilterName=@"fsr1";
+            break;
+        case VIMMetalScalingFilterNearest:
+            scalingFilterName=@"nearest";
+            break;
+        case VIMMetalScalingFilterLinear:
+        default:
+            scalingFilterName=@"linear";
+            break;
+    }
+    NSString *colorSpaceName=self.window.colorSpace.localizedName;
+    if(!colorSpaceName.length)colorSpaceName=NSScreen.mainScreen.colorSpace.localizedName;
+    if(!colorSpaceName.length)colorSpaceName=@"sRGB";
     return @{@"FPS":@(active?framesLastSec:0),
              @"P50Ms":@(active?p50:0),
              @"P90Ms":@(active?p90:0),
              @"PixelWidth":@(reportedTexture.width),
              @"PixelHeight":@(reportedTexture.height),
-             @"BackingScale":@(self.window.backingScaleFactor?:1.0),
-             @"ColorSpace":@"sRGB",
+             @"BackingScale":@(backingScale),
+             @"GuestScale":@(guestScale),
+             @"ScalingFilter":scalingFilterName,
+             @"TargetRefreshHz":@([self currentHostRefreshHz]),
+             @"ColorSpace":colorSpaceName,
              @"EDREnabled":@(self.presentationLayer.wantsExtendedDynamicRangeContent),
              @"CompletedFrames":@(self.completedFrames),
              @"CoalescedFrames":@(self.coalescedBeforeEncoding)};
@@ -441,6 +597,7 @@ enum { VIMRecentCompletionCapacity = 256 };
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.releaseWithControlOption=YES;
+        _relativeMouseRawInput=YES;
         self.diagnosticsDirectory=NSProcessInfo.processInfo.environment[@"VIM_FRAME_DIAGNOSTICS"];
         self.measurePresentation=[NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_TIMING"] isEqualToString:@"1"];
         self.device = MTLCreateSystemDefaultDevice(); self.queue = [self.device newCommandQueue];
@@ -669,6 +826,7 @@ enum { VIMRecentCompletionCapacity = 256 };
         self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){weakSelf.hasCachedCursorState=NO;[weakSelf setHostCursorHidden:NO];}];
         self.menuEndTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
         self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf handleScreenChanged];}];
+        VIMRawMouseRegisterView(self);
     }
     return self;
 }
@@ -745,6 +903,11 @@ enum { VIMRecentCompletionCapacity = 256 };
     if(self.windowVisibilityChanged)self.windowVisibilityChanged(visible);
 }
 - (void)dealloc {
+    if(_countedAsRawMouseActive) {
+        _countedAsRawMouseActive=NO;
+        atomic_fetch_sub_explicit(&gVIMRawMouseActiveCount,1,memory_order_relaxed);
+    }
+    VIMRawMouseUnregisterCount();
     if(_cursorDecoupled){CGAssociateMouseAndMouseCursorPosition(true);_cursorDecoupled=NO;}
     [self setHostCursorHidden:NO];
     [self cancelPendingSurface];
@@ -1017,23 +1180,70 @@ enum { VIMRecentCompletionCapacity = 256 };
         self.cursorDecoupled=NO;
     }
 }
+- (void)updateRawMouseActiveRegistration {
+    BOOL wantActive=self.relativeMouseMode&&self.relativeMouseRawInput;
+    if(wantActive==self.countedAsRawMouseActive)return;
+    self.countedAsRawMouseActive=wantActive;
+    if(wantActive) {
+        atomic_fetch_add_explicit(&gVIMRawMouseActiveCount,1,memory_order_relaxed);
+    } else {
+        atomic_fetch_sub_explicit(&gVIMRawMouseActiveCount,1,memory_order_relaxed);
+    }
+}
+- (void)setRelativeMouseRawInput:(BOOL)relativeMouseRawInput {
+    if(_relativeMouseRawInput==relativeMouseRawInput)return;
+    _relativeMouseRawInput=relativeMouseRawInput;
+    self.rawRelRemainderX=0.0;
+    self.rawRelRemainderY=0.0;
+    self.lastGCMouseDeltaTime=0.0;
+    VIMRawMouseClearPendingDeltas();
+    [self updateRawMouseActiveRegistration];
+}
+- (void)handleRawRelativeMouseDeltaX:(double)deltaX deltaY:(double)deltaY {
+    if(!self.relativeMouseMode||!self.relativeMouseRawInput||
+       !self.window.isKeyWindow||!NSApp.isActive||!self.inputHandler)return;
+    if(!isfinite(deltaX)||!isfinite(deltaY))return;
+    if(!self.hasCachedCursorState||!self.cachedCursorRelative||!self.cachedCursorActive||!self.hostCursorHidden) {
+        [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
+    }
+    double dx=deltaX;
+    double dy=-deltaY;
+    self.lastGCMouseDeltaTime=CACurrentMediaTime();
+    self.rawRelRemainderX+=dx;
+    self.rawRelRemainderY+=dy;
+    int64_t ix=(int64_t)trunc(self.rawRelRemainderX);
+    int64_t iy=(int64_t)trunc(self.rawRelRemainderY);
+    self.rawRelRemainderX-=(double)ix;
+    self.rawRelRemainderY-=(double)iy;
+    if(ix||iy) {
+        [self emit:@[@{@"type":@"rel",@"data":@{@"axis":@"x",@"value":@(ix)}},
+                     @{@"type":@"rel",@"data":@{@"axis":@"y",@"value":@(iy)}}]];
+    }
+}
 - (void)setRelativeMouseMode:(BOOL)value {
     if(value&&(!self.relativeMouseSupported||![self canCaptureInput]))return;
     if(_relativeMouseMode==value)return;
     _relativeMouseMode=value;
+    self.rawRelRemainderX=0.0;
+    self.rawRelRemainderY=0.0;
+    VIMRawMouseClearPendingDeltas();
     if(value) {
         CGRect frame=self.presentationLayer.frame;
         self.relativeCursorPoint=NSMakePoint(NSMidX(frame),NSMidY(frame));
         if(self.window){[self.window makeFirstResponder:self];[self captureInput];}
         if(!self.inputCaptured) {
             _relativeMouseMode=NO;
+            self.lastGCMouseDeltaTime=0.0;
+            [self updateRawMouseActiveRegistration];
             [self refreshNativeCursor];[self updateRelativeCursorView];
             return;
         }
         [self applyRelativeMouseWarpAndAssociation:YES];
     } else {
+        self.lastGCMouseDeltaTime=0.0;
         [self applyRelativeMouseWarpAndAssociation:NO];
     }
+    [self updateRawMouseActiveRegistration];
     [self refreshNativeCursor];[self updateRelativeCursorView];
     if(self.relativeMouseModeObserver)self.relativeMouseModeObserver();
 }
@@ -1119,10 +1329,26 @@ enum { VIMRecentCompletionCapacity = 256 };
     }
     return self.hiddenCursor;
 }
+- (BOOL)isPointOccludedBySibling:(NSPoint)pointInWindow {
+    NSView *superview=self.superview;
+    if(!superview)return NO;
+    NSArray<NSView *> *siblings=superview.subviews;
+    NSUInteger selfIndex=[siblings indexOfObjectIdenticalTo:self];
+    if(selfIndex==NSNotFound||selfIndex+1>=siblings.count)return NO;
+    NSPoint ptInSuperview=[superview convertPoint:pointInWindow fromView:nil];
+    for(NSUInteger i=selfIndex+1;i<siblings.count;i++) {
+        NSView *v=siblings[i];
+        if(v.hidden||v.alphaValue<=0.01)continue;
+        if([v hitTest:ptInSuperview]!=nil)return YES;
+    }
+    return NO;
+}
 - (BOOL)pointInsideGuestContent:(NSPoint)point {
     CGRect frame=self.presentationLayer.frame;
-    return frame.size.width>0&&frame.size.height>0&&
-        NSPointInRect(point,self.bounds)&&CGRectContainsPoint(frame,point);
+    if(!(frame.size.width>0&&frame.size.height>0&&
+         NSPointInRect(point,self.bounds)&&CGRectContainsPoint(frame,point)))return NO;
+    if(self.superview&&[self isPointOccludedBySibling:[self convertPoint:point toView:nil]])return NO;
+    return YES;
 }
 - (NSPoint)currentPointerLocationInView {
     if(!self.window)return NSMakePoint(-1,-1);
@@ -1231,6 +1457,11 @@ enum { VIMRecentCompletionCapacity = 256 };
 }
 - (void)mouseEntered:(NSEvent *)event {
     self.hasCachedCursorState=NO;
+    if(event.window==self.window&&[self isPointOccludedBySibling:event.locationInWindow]) {
+        [self setHostCursorHidden:NO];
+        [self setCursorInstance:NSCursor.arrowCursor];
+        return;
+    }
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
     [self applyCursorAtPoint:p countReassert:NO];
 }
@@ -1241,6 +1472,12 @@ enum { VIMRecentCompletionCapacity = 256 };
 }
 - (void)cursorUpdate:(NSEvent *)event {
     self.hasCachedCursorState=NO;
+    NSPoint winPt=event.window==self.window?event.locationInWindow:(self.window?self.window.mouseLocationOutsideOfEventStream:NSZeroPoint);
+    if(self.window&&[self isPointOccludedBySibling:winPt]) {
+        [self setHostCursorHidden:NO];
+        [self setCursorInstance:NSCursor.arrowCursor];
+        return;
+    }
     NSPoint p=event.window==self.window?[self convertPoint:event.locationInWindow fromView:nil]:[self currentPointerLocationInView];
     [self applyCursorAtPoint:p countReassert:NO];
 }
@@ -1475,6 +1712,14 @@ enum { VIMRecentCompletionCapacity = 256 };
     if((!allowInactive&&!self.window.isKeyWindow)||event.window!=self.window)return nil;
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];CGRect frame=self.presentationLayer.frame;
     if(frame.size.width<=0||frame.size.height<=0)return nil;
+    if([self isPointOccludedBySibling:event.locationInWindow]) {
+        if(!allowInactive) {
+            [self applyCursorAtPoint:p countReassert:NO];
+            [self setHostCursorHidden:NO];
+            [self setCursorInstance:NSCursor.arrowCursor];
+        }
+        return nil;
+    }
     BOOL dragging=event.type==NSEventTypeLeftMouseDragged||event.type==NSEventTypeRightMouseDragged||event.type==NSEventTypeOtherMouseDragged;
     // AppKit can deliver mouseMoved to the first responder after the pointer
     // leaves its tracking area. Do not clamp those outside hovers into guest
@@ -1503,7 +1748,12 @@ enum { VIMRecentCompletionCapacity = 256 };
         if(!self.hasCachedCursorState||!self.cachedCursorRelative||!self.cachedCursorActive||!self.hostCursorHidden) {
             [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
         }
-        int dx=(int)MAX(-127,MIN(127,llround(event.deltaX))),dy=(int)MAX(-127,MIN(127,llround(event.deltaY)));
+        if(self.relativeMouseRawInput&&self.lastGCMouseDeltaTime>0.0&&
+           (CACurrentMediaTime()-self.lastGCMouseDeltaTime)<0.10) {
+            return;
+        }
+        if(!isfinite(event.deltaX)||!isfinite(event.deltaY))return;
+        int64_t dx=(int64_t)llround(event.deltaX),dy=(int64_t)llround(event.deltaY);
         if(dx||dy)[self emit:@[@{@"type":@"rel",@"data":@{@"axis":@"x",@"value":@(dx)}},
                                @{@"type":@"rel",@"data":@{@"axis":@"y",@"value":@(dy)}}]];
         return;
@@ -1519,6 +1769,7 @@ enum { VIMRecentCompletionCapacity = 256 };
         return;
     }
     if(down&&(event.window!=self.window||
+       [self isPointOccludedBySibling:event.locationInWindow]||
        !CGRectContainsPoint(self.presentationLayer.frame,[self convertPoint:event.locationInWindow fromView:nil])))return;
     if(down&&!self.window.isKeyWindow)[self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];

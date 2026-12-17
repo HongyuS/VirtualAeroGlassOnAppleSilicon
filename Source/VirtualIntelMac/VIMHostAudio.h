@@ -77,21 +77,26 @@ static inline NSString *VIMDisplayScalingFilterPreference(NSDictionary *configur
     }
     return @"auto";
 }
-static inline NSString *VIMDisplayScalingFilter(NSDictionary *configuration) {
-    NSString *pref=VIMDisplayScalingFilterPreference(configuration);
-    if(![pref isEqual:@"auto"])return pref;
+static inline NSString *VIMAutomaticDisplayScalingFilter(NSDictionary *configuration, BOOL supportsMetalFX) {
     if([@[@"vista",@"win7"] containsObject:configuration[@"Guest"]?:@""]) {
         id retinaVal=configuration[@"RetinaEnabled"];
         BOOL retina=[retinaVal isKindOfClass:NSNumber.class]?[retinaVal boolValue]:
             ([configuration[@"DisplayMode"] isKindOfClass:NSString.class]&&![configuration[@"DisplayMode"] isEqual:@"scaled"]);
-        return retina?@"metalfx":@"nearest";
+        if(retina)return supportsMetalFX?@"metalfx":@"linear";
+        return @"nearest";
     }
     return VIMGuestSupportsRetinaDisplay(configuration)?@"linear":@"nearest";
 }
+static inline NSString *VIMDisplayScalingFilter(NSDictionary *configuration) {
+    NSString *pref=VIMDisplayScalingFilterPreference(configuration);
+    if(![pref isEqual:@"auto"])return pref;
+    return VIMAutomaticDisplayScalingFilter(configuration, YES);
+}
 static inline NSString *VIMEffectiveDisplayScalingFilter(NSDictionary *configuration, BOOL supportsMetalFX) {
-    NSString *filter=VIMDisplayScalingFilter(configuration);
-    if([filter isEqual:@"metalfx"]&&!supportsMetalFX)return @"linear";
-    return filter;
+    NSString *pref=VIMDisplayScalingFilterPreference(configuration);
+    if([pref isEqual:@"auto"])return VIMAutomaticDisplayScalingFilter(configuration, supportsMetalFX);
+    if([pref isEqual:@"metalfx"]&&!supportsMetalFX)return @"linear";
+    return pref;
 }
 static inline NSInteger VIMDisplayMetalFXSharpness(NSDictionary *configuration) {
     id value=configuration[@"DisplayMetalFXSharpness"];

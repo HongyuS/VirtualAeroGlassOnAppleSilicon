@@ -24,11 +24,27 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
 @property(nonatomic, readonly) NSString *effectiveDisplayScalingFilter;
+@property(nonatomic, readonly) NSString *automaticDisplayScalingFilter;
 @property(nonatomic, readonly) BOOL windowsGuest;
 @property(nonatomic, readonly) BOOL dynamicResolutionEnabled;
 @property(nonatomic, readonly) NSString *displayRefreshRate;
 @property(nonatomic, readonly) NSUInteger activeRefreshRateHz;
+@property(nonatomic, readonly) NSUInteger detectedHostRefreshRateHz;
+@property(nonatomic, readonly) BOOL guestToolsUpdateAvailable;
 @property(nonatomic, readonly, getter=isPaused) BOOL paused;
+/// Live or cached (from State/GuestToolsStatus.plist) Guest Tools & Modern HTTPS status dictionary.
+/// Keys: @"Running" (NSNumber BOOL), @"Connected" (NSNumber BOOL), @"Installed" (NSNumber BOOL),
+/// @"UpdateAvailable" (NSNumber BOOL), @"DriverVersion" (NSString), @"AgentVersion" (NSString),
+/// @"BundledDriverVersion" (NSString), @"BundledAgentVersion" (NSString),
+/// @"BundledRootCertVersion" (NSString), @"GuestOSVersion" (NSString),
+/// @"TLS12Enabled" (NSNumber BOOL), @"TLSRebootRequired" (NSNumber BOOL),
+/// @"KB3140245Present" (NSNumber BOOL), @"KB4019276Present" (NSNumber BOOL),
+/// @"RootCertBundleVersion" (NSString), @"RootCertsOutdated" (NSNumber BOOL),
+/// @"InstallerRunning" (NSNumber BOOL).
++ (NSDictionary<NSString *, id> *)guestToolsStatusForMachine:(VIMMachine *)machine;
++ (void)applyModernHTTPSForMachine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable message))completion;
++ (void)restartGuestForMachine:(VIMMachine *)machine;
++ (void)installGuestToolsForMachine:(VIMMachine *)machine window:(NSWindow *)window;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)previewMetalFXSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;
 + (void)previewFSRSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;

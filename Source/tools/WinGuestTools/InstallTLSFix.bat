@@ -31,15 +31,58 @@ if not "%ELEV_RC%"=="0" (
 exit /b %ELEV_RC%
 
 :elevated
-set "ROOT=%~dp0"
+set "SCRIPT_DIR=%~dp0"
+set "ROOT=%SCRIPT_DIR%"
+if not exist "%ROOT%certs" if exist "%SCRIPT_DIR%..\certs" (
+    for %%I in ("%SCRIPT_DIR%..") do set "ROOT=%%~fI"
+)
+if not "%ROOT:~-1%"=="\" set "ROOT=%ROOT%\"
+
 set "WIN_VER=unknown"
-for /f "tokens=3" %%V in ('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentVersion 2^>nul ^| findstr /I "CurrentVersion"') do set "WIN_VER=%%V"
+set "WIN_MAJOR="
+set "WIN_MAJOR_DEC="
+for /f "tokens=3" %%M in ('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentMajorVersionNumber 2^>nul ^| findstr /I "CurrentMajorVersionNumber"') do set "WIN_MAJOR=%%M"
+if defined WIN_MAJOR set /a WIN_MAJOR_DEC=%WIN_MAJOR% 2>nul
+if defined WIN_MAJOR_DEC set "WIN_VER=%WIN_MAJOR_DEC%.0"
+if "%WIN_VER%"=="unknown" (
+    for /f "tokens=3" %%V in ('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentVersion 2^>nul ^| findstr /I "CurrentVersion"') do set "WIN_VER=%%V"
+)
 
 echo ============================================================
 echo   Virtual Aero Glass - Modern HTTPS ^(TLS 1.2 + Root CA^) Fix
 echo ============================================================
 echo Detected Windows NT version: %WIN_VER%
 echo.
+
+if not "%WIN_VER%"=="6.0" if not "%WIN_VER%"=="6.1" (
+    echo [OK] Modern TLS 1.2 is already built into Windows NT %WIN_VER%.
+    echo      No Schannel or WinHTTP registry changes are needed.
+    if defined ProgramData (
+        if not exist "%ProgramData%\VirtualAeroGlass" mkdir "%ProgramData%\VirtualAeroGlass" >nul 2>&1
+        > "%ProgramData%\VirtualAeroGlass\tls_fix.done" echo OK
+    )
+    if "%QUIET%"=="0" pause
+    exit /b 0
+)
+
+set "NATIVE_PF=%ProgramFiles%"
+if defined ProgramW6432 set "NATIVE_PF=%ProgramW6432%"
+set "AGENT_EXE=%NATIVE_PF%\Virtual Aero Glass\vag-agent.exe"
+if not exist "%AGENT_EXE%" if exist "%SCRIPT_DIR%vag-agent.exe" set "AGENT_EXE=%SCRIPT_DIR%vag-agent.exe"
+
+if exist "%AGENT_EXE%" (
+    echo Using installed Guest Agent for instant in-process TLS 1.2 + Root CA configuration...
+    "%AGENT_EXE%" --apply-tls-fix
+    if not errorlevel 1 (
+        echo.
+        echo Modern HTTPS ^(TLS 1.2 + Root CA^) configuration completed!
+        echo NOTE: Restart Windows so Schannel activates TLS 1.2 system-wide.
+        if "%QUIET%"=="0" pause
+        exit /b 0
+    )
+    echo [WARN] Guest Agent --apply-tls-fix returned an error; falling back to script mode...
+    echo.
+)
 
 echo [1/4] Enabling Schannel TLS 1.1 and TLS 1.2 client protocols...
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1\Client" /v DisabledByDefault /t REG_DWORD /d 0 /f >nul
@@ -74,7 +117,6 @@ if defined WINHTTP_VER echo       winhttp.dll version: %WINHTTP_VER%
 set "KB_PRESENT=0"
 if "%WIN_VER%"=="6.1" goto :check_win7
 if "%WIN_VER%"=="6.0" goto :check_vista
-echo       [OK] Non-6.0/6.1 Windows version detected; registry settings applied.
 goto :after_kb_check
 
 :check_win7
@@ -153,6 +195,9 @@ if "%CERTS_IMPORTED%"=="0" if "%CERTS_FAILED%"=="0" (
 
 if defined ProgramData (
     if not exist "%ProgramData%\VirtualAeroGlass" mkdir "%ProgramData%\VirtualAeroGlass" >nul 2>&1
+    if not "%CERTS_IMPORTED%"=="0" if exist "%ROOT%certs\BUNDLE_VERSION.txt" (
+        copy /Y "%ROOT%certs\BUNDLE_VERSION.txt" "%ProgramData%\VirtualAeroGlass\root_certs.version" >nul 2>&1
+    )
     > "%ProgramData%\VirtualAeroGlass\tls_fix.done" echo OK
 )
 

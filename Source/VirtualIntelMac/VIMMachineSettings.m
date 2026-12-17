@@ -352,6 +352,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         if([button isKindOfClass:NSButton.class]&&button.action==@selector(saveToggle:))
             button.state=[changes[key] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
     }
+    if([keys containsObject:@"DisplayMetalFXSharpness"]&&self.metalFXSharpnessSlider&&[changes[@"DisplayMetalFXSharpness"] isKindOfClass:NSNumber.class]) {
+        NSInteger pct=MAX(0,MIN(100,[changes[@"DisplayMetalFXSharpness"] integerValue]));
+        self.metalFXSharpnessSlider.doubleValue=(double)pct;
+        self.metalFXSharpnessValue.stringValue=[NSString stringWithFormat:VIMLocalized(@"settings.metalfx-sharpness.percent", @"%ld%%"),(long)pct];
+    }
+    if([keys containsObject:@"DisplayFSRSharpness"]&&self.fsrSharpnessSlider&&[changes[@"DisplayFSRSharpness"] isKindOfClass:NSNumber.class]) {
+        NSInteger pct=MAX(0,MIN(100,[changes[@"DisplayFSRSharpness"] integerValue]));
+        self.fsrSharpnessSlider.doubleValue=(double)pct;
+        self.fsrSharpnessValue.stringValue=[NSString stringWithFormat:VIMLocalized(@"settings.metalfx-sharpness.percent", @"%ld%%"),(long)pct];
+    }
     if([self.window.firstResponder isKindOfClass:NSTextView.class])return;
     if([keys containsObject:@"DiskGiB"]) {
         VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];
@@ -366,9 +376,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Only rebuild panes whose layout or available choices depend on the edit.
     NSDictionary *paneKeys=@{
         @0:@[@"CPUBackend",@"X87Mode"],
-        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayMetalFXSharpness",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend"],
+        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend"],
         @2:@[@"MouseRegionAccommodation",@"InputReleaseShortcut",@"WindowsKeyboardMapping"],
-        @3:@[@"NetworkMode",@"NetworkConnected",@"ModernHTTPSEnabled"],
+        @3:@[@"NetworkMode",@"NetworkConnected"],
         @4:@[@"AudioInputDevice",@"AudioOutputDevice"],
         @5:@[@"DiskGiB"],
         @6:@[@"OpticalMedia",@"AdditionalMedia"]
@@ -446,7 +456,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (NSButton *)toggle:(NSString *)key title:(NSString *)title {
     NSButton *button=[NSButton checkboxWithTitle:title target:self action:@selector(saveToggle:)];
     button.identifier=key;id value=(self.renderValues?:self.machine.editableConfiguration)[key];
-    button.state=value?[value boolValue]:([@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled"] containsObject:key]?NSControlStateValueOn:NSControlStateValueOff);
+    BOOL defaultOn=[@[@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"RelativeMouseRawInput"] containsObject:key]||
+        ([key isEqual:@"PassPowerStatus"]&&VIMGuestSupportsBatteryPassthrough(self.machine.guest));
+    button.state=value?[value boolValue]:(defaultOn?NSControlStateValueOn:NSControlStateValueOff);
     self.fields[key]=button;return button;
 }
 - (NSButton *)button:(NSString *)title action:(SEL)action {
@@ -658,12 +670,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSPopUpButton *filter=[NSPopUpButton new];
         NSString *currentFilterPref=VIMDisplayScalingFilterPreference(c);
         BOOL metalFXSupported=[VIMMetalView supportsMetalFXScaling];
+        NSString *autoFilter=VIMAutomaticDisplayScalingFilter(c,metalFXSupported);
         NSString *effectiveFilter=VIMEffectiveDisplayScalingFilter(c,metalFXSupported);
-        BOOL showMetalFX=metalFXSupported||[currentFilterPref isEqual:@"metalfx"]||[effectiveFilter isEqual:@"metalfx"];
-        NSString *effectiveFilterTitle=[effectiveFilter isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
-            ([effectiveFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):
-            ([effectiveFilter isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear")));
-        [filter addItemWithTitle:[NSString stringWithFormat:VIMLocalized(@"settings.scaling-filter.auto", @"Automatic (%@)"),effectiveFilterTitle]];
+        BOOL showMetalFX=metalFXSupported||[currentFilterPref isEqual:@"metalfx"]||[effectiveFilter isEqual:@"metalfx"]||[autoFilter isEqual:@"metalfx"];
+        NSString *autoFilterTitle=[autoFilter isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
+            ([autoFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):
+            ([autoFilter isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear")));
+        [filter addItemWithTitle:[NSString stringWithFormat:VIMLocalized(@"settings.scaling-filter.auto", @"Automatic (%@)"),autoFilterTitle]];
         filter.lastItem.representedObject=@"auto";
         [filter addItemWithTitle:VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor")];
         filter.lastItem.representedObject=@"nearest";
@@ -828,52 +841,136 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         NSString *explanation=[mode isEqual:@"host"]?VIMLocalized(@"settings.connects-to-this-mac-and-other-host-only-virtual-macs", @"Connects to this Mac and other host-only virtual machines, without access to the internet."):([mode isEqual:@"bridged"]?VIMLocalized(@"settings.connects-directly-to-your-local-network-other-devices-can-reach", @"Connects directly to your local network. Other devices can reach services you enable inside the virtual machine."):VIMLocalized(@"settings.the-virtual-mac-shares-this-mac-s-internet-connection", @"The virtual machine shares this Mac’s internet connection."));
         NSTextField *explanationLabel=VIMText(explanation,NO);
-        if(!self.machine.windowsGuest) {
+        BOOL supportsModernHTTPS=[@[@"win7",@"vista"] containsObject:self.machine.guest?:@""];
+        if(!supportsModernHTTPS) {
             NSStackView *column=VIMColumn(@[grid,explanationLabel]);
             [explanationLabel.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
             return column;
         }
-        NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
-        NSButton *modernHTTPS=[self toggle:@"ModernHTTPSEnabled" title:VIMLocalized(@"settings.network.modern-https", @"Enable modern HTTPS (TLS 1.2 & Root CA)")];
-        NSTextField *httpsNote=VIMText(VIMLocalized(@"settings.network.modern-https-description", @"Enables TLS 1.2 and installs trusted Root CAs via Guest Tools (Vista needs KB4019276)."),NO);
-        httpsNote.font=[NSFont systemFontOfSize:11];
-        NSView *httpsContainer=[NSView new];
-        modernHTTPS.translatesAutoresizingMaskIntoConstraints=NO;
-        httpsNote.translatesAutoresizingMaskIntoConstraints=NO;
-        [httpsContainer addSubview:modernHTTPS];
-        [httpsContainer addSubview:httpsNote];
-        NSMutableArray<NSLayoutConstraint *> *httpsConstraints=[@[
-            [modernHTTPS.topAnchor constraintEqualToAnchor:httpsContainer.topAnchor],
-            [modernHTTPS.leadingAnchor constraintEqualToAnchor:httpsContainer.leadingAnchor],
-            [modernHTTPS.trailingAnchor constraintLessThanOrEqualToAnchor:httpsContainer.trailingAnchor],
-            [httpsNote.topAnchor constraintEqualToAnchor:modernHTTPS.bottomAnchor constant:4],
-            [httpsNote.leadingAnchor constraintEqualToAnchor:httpsContainer.leadingAnchor constant:20],
-            [httpsNote.trailingAnchor constraintEqualToAnchor:httpsContainer.trailingAnchor]
-        ] mutableCopy];
-        if([VIMSession isRunningMachine:self.machine]) {
-            NSButton *applyNow=[self button:VIMLocalized(@"settings.network.modern-https-apply-now", @"Apply Now") action:@selector(applyModernHTTPSNow:)];
-            applyNow.toolTip=VIMLocalized(@"settings.network.modern-https-apply-tooltip", @"Apply TLS 1.2 and Root CA configuration to this running Windows virtual machine now.");
-            applyNow.translatesAutoresizingMaskIntoConstraints=NO;
-            [httpsContainer addSubview:applyNow];
-            [httpsConstraints addObjectsFromArray:@[
-                [applyNow.topAnchor constraintEqualToAnchor:httpsNote.bottomAnchor constant:8],
-                [applyNow.leadingAnchor constraintEqualToAnchor:httpsContainer.leadingAnchor constant:20],
-                [applyNow.bottomAnchor constraintEqualToAnchor:httpsContainer.bottomAnchor]
-            ]];
+        NSDictionary<NSString *,id> *gtStatus=[VIMSession guestToolsStatusForMachine:self.machine]?:@{};
+        BOOL vmRunning=[gtStatus[@"Running"] boolValue];
+        BOOL agentConnected=[gtStatus[@"Connected"] boolValue];
+        BOOL toolsInstalled=[gtStatus[@"Installed"] boolValue];
+        BOOL tls12Enabled=[gtStatus[@"TLS12Enabled"] boolValue];
+        BOOL tlsRebootRequired=[gtStatus[@"TLSRebootRequired"] boolValue];
+        BOOL kb3140245Present=[gtStatus[@"KB3140245Present"] boolValue];
+        BOOL kb4019276Present=[gtStatus[@"KB4019276Present"] boolValue];
+        BOOL certsOutdated=[gtStatus[@"RootCertsOutdated"] boolValue];
+        BOOL installerRunning=[gtStatus[@"InstallerRunning"] boolValue];
+        NSString *guestOS=[gtStatus[@"GuestOSVersion"] isKindOfClass:NSString.class]?gtStatus[@"GuestOSVersion"]:@"";
+
+        NSString *statusText=nil;
+        NSString *iconName=@"info.circle";
+        NSColor *iconColor=NSColor.secondaryLabelColor;
+        NSString *actionTitle=nil;
+        SEL actionSelector=@selector(applyModernHTTPSNow:);
+        BOOL actionEnabled=NO;
+
+        if(tlsRebootRequired) {
+            statusText=VIMLocalized(@"settings.network.modern-https.status.reboot", @"Configured — restart Windows to activate");
+            iconName=@"arrow.clockwise.circle.fill";
+            iconColor=NSColor.systemOrangeColor;
+            actionTitle=VIMLocalized(@"settings.network.modern-https.action.restart", @"Restart Windows");
+            actionSelector=@selector(restartGuestForModernHTTPS:);
+            actionEnabled=vmRunning;
+        } else if(tls12Enabled) {
+            if([guestOS hasPrefix:@"6.0"]&&!kb4019276Present) {
+                statusText=VIMLocalized(@"settings.network.modern-https.status.vista-kb", @"Root CAs updated — Vista requires KB4019276 for TLS 1.2");
+                iconName=@"exclamationmark.triangle.fill";
+                iconColor=NSColor.systemOrangeColor;
+                if(vmRunning&&agentConnected) {
+                    actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
+                    actionSelector=@selector(applyModernHTTPSNow:);
+                    actionEnabled=!installerRunning;
+                } else if(!toolsInstalled) {
+                    actionTitle=VIMLocalized(@"settings.guest-tools.action.install", @"Install Guest Tools…");
+                    actionSelector=@selector(installGuestToolsAction:);
+                    actionEnabled=vmRunning&&!installerRunning;
+                } else {
+                    actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
+                    actionSelector=@selector(applyModernHTTPSNow:);
+                    actionEnabled=NO;
+                }
+            } else if([guestOS hasPrefix:@"6.1"]&&!kb3140245Present) {
+                statusText=VIMLocalized(@"settings.network.modern-https.status.win7-kb", @"Enabled for apps — install KB3140245 for WinHTTP TLS 1.2");
+                iconName=@"exclamationmark.triangle.fill";
+                iconColor=NSColor.systemOrangeColor;
+                actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
+                actionSelector=@selector(applyModernHTTPSNow:);
+                actionEnabled=vmRunning&&agentConnected&&!installerRunning;
+            } else if(certsOutdated) {
+                statusText=VIMLocalized(@"settings.network.modern-https.status.outdated", @"Enabled — newer Root CAs available");
+                iconName=@"exclamationmark.circle.fill";
+                iconColor=NSColor.systemOrangeColor;
+                actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
+                actionSelector=@selector(applyModernHTTPSNow:);
+                actionEnabled=vmRunning&&!installerRunning;
+            } else {
+                statusText=VIMLocalized(@"settings.network.modern-https.status.enabled", @"Enabled (TLS 1.2 & Root CAs up to date)");
+                iconName=@"checkmark.circle.fill";
+                iconColor=NSColor.systemGreenColor;
+                actionTitle=VIMLocalized(@"settings.network.modern-https.action.update-certs", @"Update Root CAs");
+                actionSelector=@selector(applyModernHTTPSNow:);
+                actionEnabled=vmRunning&&agentConnected&&!installerRunning;
+            }
         } else {
-            [httpsConstraints addObject:[httpsNote.bottomAnchor constraintEqualToAnchor:httpsContainer.bottomAnchor]];
+            statusText=VIMLocalized(@"settings.network.modern-https.status.not-configured", @"Not configured (configured automatically by Guest Tools)");
+            iconName=@"info.circle";
+            iconColor=NSColor.secondaryLabelColor;
+            actionTitle=VIMLocalized(@"settings.network.modern-https.action.enable", @"Enable Modern HTTPS…");
+            actionSelector=@selector(applyModernHTTPSNow:);
+            actionEnabled=vmRunning&&!installerRunning;
         }
-        [NSLayoutConstraint activateConstraints:httpsConstraints];
-        NSStackView *column=VIMColumn(@[grid,explanationLabel,divider,httpsContainer]);column.spacing=12;
+
+        NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
+        NSTextField *httpsTitle=VIMText(VIMLocalized(@"settings.network.modern-https-title", @"Modern HTTPS (TLS 1.2 & Root CA)"),YES);
+        NSImageView *statusIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:iconName accessibilityDescription:nil]];
+        statusIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
+        statusIcon.contentTintColor=iconColor;
+        statusIcon.translatesAutoresizingMaskIntoConstraints=NO;
+        [statusIcon.widthAnchor constraintEqualToConstant:16].active=YES;
+        [statusIcon.heightAnchor constraintEqualToConstant:16].active=YES;
+        NSTextField *statusLabel=VIMText(statusText,NO);
+        statusLabel.textColor=NSColor.labelColor;
+        statusLabel.font=[NSFont systemFontOfSize:12];
+        [statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSStackView *statusRow=[NSStackView stackViewWithViews:@[statusIcon,statusLabel]];
+        statusRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+        statusRow.alignment=NSLayoutAttributeTop;
+        statusRow.spacing=6;
+        NSButton *actionButton=[self button:actionTitle action:actionSelector];
+        actionButton.enabled=actionEnabled;
+        NSStackView *httpsSection=VIMColumn(@[httpsTitle,statusRow,actionButton]);
+        httpsSection.spacing=8;
+        NSStackView *column=VIMColumn(@[grid,explanationLabel,divider,httpsSection]);column.spacing=12;
         [explanationLabel.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         [divider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-        [httpsContainer.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        [httpsSection.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        [statusRow.widthAnchor constraintEqualToAnchor:httpsSection.widthAnchor].active=YES;
         return column;
     }
     if(self.hardwareIndex==2) {
         NSPopUpButton *release=[NSPopUpButton new];[release addItemsWithTitles:@[@"Control–Option",@"Command–Option"]];
         release.identifier=@"InputReleaseShortcut";release.target=self;release.action=@selector(inputPreferenceChanged:);
         [release selectItemAtIndex:[c[release.identifier] isEqual:@"command-option"]?1:0];
+        NSButton *rawMouse=[self toggle:@"RelativeMouseRawInput" title:VIMLocalized(@"settings.input.relative-mouse-raw", @"Disable macOS pointer acceleration in Relative Mouse mode")];
+        NSTextField *rawMouseNote=VIMText(VIMLocalized(@"settings.input.relative-mouse-raw-description", @"Uses raw unaccelerated mouse input for 1:1 Windows feel and games. Trackpads continue using macOS gestures."),NO);
+        rawMouseNote.font=[NSFont systemFontOfSize:11];
+        NSView *rawMouseBox=[NSView new];
+        rawMouse.translatesAutoresizingMaskIntoConstraints=NO;
+        rawMouseNote.translatesAutoresizingMaskIntoConstraints=NO;
+        [rawMouseBox addSubview:rawMouse];
+        [rawMouseBox addSubview:rawMouseNote];
+        [NSLayoutConstraint activateConstraints:@[
+            [rawMouse.topAnchor constraintEqualToAnchor:rawMouseBox.topAnchor],
+            [rawMouse.leadingAnchor constraintEqualToAnchor:rawMouseBox.leadingAnchor],
+            [rawMouse.trailingAnchor constraintLessThanOrEqualToAnchor:rawMouseBox.trailingAnchor],
+            [rawMouseNote.topAnchor constraintEqualToAnchor:rawMouse.bottomAnchor constant:4],
+            [rawMouseNote.leadingAnchor constraintEqualToAnchor:rawMouseBox.leadingAnchor constant:20],
+            [rawMouseNote.trailingAnchor constraintEqualToAnchor:rawMouseBox.trailingAnchor],
+            [rawMouseNote.bottomAnchor constraintEqualToAnchor:rawMouseBox.bottomAnchor]
+        ]];
+        NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
         if(self.machine.windowsGuest) {
             NSPopUpButton *mapping=[NSPopUpButton new];
             [mapping addItemsWithTitles:@[
@@ -893,7 +990,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.release-mouse-keyboard", @"Release Mouse & Keyboard:")],release]]];
             grid.columnSpacing=12;grid.rowSpacing=18;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
             NSTextField *note=VIMText(VIMLocalized(@"settings.keyboard-mapping.description", @"Applies immediately. The Windows key is also available under Devices → Keyboard."),NO);
-            NSStackView *column=VIMColumn(@[grid,note]);
+            NSStackView *column=VIMColumn(@[grid,divider,rawMouseBox,note]);column.spacing=12;
+            [divider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+            [rawMouseBox.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
             [note.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
             return column;
         }
@@ -906,7 +1005,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.mouse-region-accommodation", @"Mouse Region Accommodation:")],region],
             @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.release-mouse-keyboard", @"Release Mouse & Keyboard:")],release]]];
         grid.columnSpacing=12;grid.rowSpacing=18;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
-        return VIMColumn(@[grid]);
+        NSStackView *column=VIMColumn(@[grid,divider,rawMouseBox]);column.spacing=12;
+        [divider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        [rawMouseBox.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        return column;
     }
     if(self.hardwareIndex==6) {
         NSArray *images=[VIMSession connectedImagesForMachine:self.machine];NSMutableArray *rows=[NSMutableArray new];
@@ -933,12 +1035,78 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.source", @"Source:")],source]];
         } else if(images.count<VIMImageSlotCount)[rows addObject:@[NSGridCell.emptyContentView,[self button:VIMLocalized(@"settings.connect-image", @"Connect Image…") action:@selector(chooseDisc:)]]];
         NSGridView *grid=[NSGridView gridViewWithViews:rows];grid.columnSpacing=12;grid.rowSpacing=14;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
-        return VIMColumn(@[grid,VIMText(VIMLocalized(@"vimmachinesettings.connect-iso-cdr-toast-or-unencrypted-dmg-images", @"Connect ISO, CDR, Toast or unencrypted DMG images."),NO)]);
+        NSTextField *note=VIMText(VIMLocalized(@"vimmachinesettings.connect-iso-cdr-toast-or-unencrypted-dmg-images", @"Connect ISO, CDR, Toast or unencrypted DMG images."),NO);
+        if(!self.machine.windowsGuest) {
+            NSStackView *column=VIMColumn(@[grid,note]);
+            [note.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+            return column;
+        }
+        NSDictionary<NSString *,id> *gtStatus=[VIMSession guestToolsStatusForMachine:self.machine]?:@{};
+        BOOL vmRunning=[gtStatus[@"Running"] boolValue];
+        BOOL agentConnected=[gtStatus[@"Connected"] boolValue];
+        BOOL toolsInstalled=[gtStatus[@"Installed"] boolValue];
+        BOOL updateAvailable=[gtStatus[@"UpdateAvailable"] boolValue];
+        BOOL installerRunning=[gtStatus[@"InstallerRunning"] boolValue];
+        NSString *driverVer=[gtStatus[@"DriverVersion"] isKindOfClass:NSString.class]?gtStatus[@"DriverVersion"]:@"";
+        NSString *agentVer=[gtStatus[@"AgentVersion"] isKindOfClass:NSString.class]?gtStatus[@"AgentVersion"]:@"";
+        NSString *driverDisplay=driverVer.length?driverVer:@"—";
+        NSString *agentDisplay=agentVer.length?agentVer:@"—";
+
+        NSString *toolsStatusText=nil;
+        NSString *toolsIconName=@"info.circle";
+        NSColor *toolsIconColor=NSColor.secondaryLabelColor;
+        if(toolsInstalled&&updateAvailable) {
+            toolsStatusText=[NSString stringWithFormat:VIMLocalized(@"settings.guest-tools.status.update", @"Update available · Driver %@ · Agent %@"),driverDisplay,agentDisplay];
+            toolsIconName=@"arrow.up.circle.fill";
+            toolsIconColor=NSColor.systemOrangeColor;
+        } else if(agentConnected) {
+            toolsStatusText=[NSString stringWithFormat:VIMLocalized(@"settings.guest-tools.status.connected", @"Connected · Driver %@ · Agent %@"),driverDisplay,agentDisplay];
+            toolsIconName=@"checkmark.circle.fill";
+            toolsIconColor=NSColor.systemGreenColor;
+        } else if(toolsInstalled) {
+            toolsStatusText=[NSString stringWithFormat:VIMLocalized(@"settings.guest-tools.status.installed", @"Installed · Driver %@ · Agent %@"),driverDisplay,agentDisplay];
+            toolsIconName=@"checkmark.circle";
+            toolsIconColor=NSColor.secondaryLabelColor;
+        } else {
+            toolsStatusText=VIMLocalized(@"settings.guest-tools.status.not-installed", @"Not installed");
+        }
+
+        NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
+        NSTextField *toolsTitle=VIMText(VIMLocalized(@"settings.guest-tools.title", @"Guest Tools"),YES);
+        NSImageView *toolsIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:toolsIconName accessibilityDescription:nil]];
+        toolsIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
+        toolsIcon.contentTintColor=toolsIconColor;
+        toolsIcon.translatesAutoresizingMaskIntoConstraints=NO;
+        [toolsIcon.widthAnchor constraintEqualToConstant:16].active=YES;
+        [toolsIcon.heightAnchor constraintEqualToConstant:16].active=YES;
+        NSTextField *toolsStatusLabel=VIMText(toolsStatusText,NO);
+        toolsStatusLabel.textColor=NSColor.labelColor;
+        toolsStatusLabel.font=[NSFont systemFontOfSize:12];
+        [toolsStatusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSStackView *toolsStatusRow=[NSStackView stackViewWithViews:@[toolsIcon,toolsStatusLabel]];
+        toolsStatusRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+        toolsStatusRow.alignment=NSLayoutAttributeTop;
+        toolsStatusRow.spacing=6;
+        NSString *toolsButtonTitle=(toolsInstalled&&updateAvailable)?
+            VIMLocalized(@"settings.guest-tools.action.update", @"Update Guest Tools…"):
+            VIMLocalized(@"settings.guest-tools.action.install", @"Install Guest Tools…");
+        NSButton *toolsButton=[self button:toolsButtonTitle action:@selector(installGuestToolsAction:)];
+        toolsButton.enabled=vmRunning&&!installerRunning;
+        NSStackView *toolsSection=VIMColumn(@[toolsTitle,toolsStatusRow,toolsButton]);
+        toolsSection.spacing=8;
+        NSStackView *column=VIMColumn(@[grid,note,divider,toolsSection]);column.spacing=12;
+        [note.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        [divider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        [toolsSection.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        [toolsStatusRow.widthAnchor constraintEqualToAnchor:toolsSection.widthAnchor].active=YES;
+        return column;
     }
     if(self.hardwareIndex==7) {
         NSButton *passPower=[self toggle:@"PassPowerStatus" title:VIMLocalized(@"settings.battery.pass-power-status", @"Pass power status to VM")];
         NSTextField *description=VIMText(VIMLocalized(@"settings.battery.description", @"Mirrors this Mac’s battery and AC status to the VM. Applies after restart."),NO);
-        return VIMColumn(@[passPower,description]);
+        NSStackView *column=VIMColumn(@[passPower,description]);
+        [description.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        return column;
     }
     NSString *file=[self.machine.configuration[@"Disk"] lastPathComponent]?:@"System.qcow2";
     NSPopUpButton *source=[NSPopUpButton new];[source addItemWithTitle:file];source.toolTip=file;
@@ -1583,12 +1751,20 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Retire its callbacks before replacing the body; each table also owns
     // its immutable row model instead of consulting the new section's list.
     self.sidebar.delegate=nil;self.sidebar.dataSource=nil;self.sidebar=nil;
+    if(![self.section isEqual:@"General"]) {
+        NSArray *cats=self.categories;
+        if(self.hardwareIndex<0||self.hardwareIndex>=(NSInteger)cats.count)self.hardwareIndex=0;
+    }
     BOOL hasRestore=[self.section isEqual:@"Hardware"]&&[@[@0,@1,@2,@3,@4,@7] containsObject:@(self.hardwareIndex)];
     CGFloat height=[self.section isEqual:@"General"]?380:([self.section isEqual:@"Hardware"]?460:490);
     // All panes share one width; long popup titles must not resize the window.
     CGFloat width=kVIMSettingsWindowWidth;
     NSRect frame=self.window.frame;CGFloat top=NSMaxY(frame);[self.window setContentSize:NSMakeSize(width,height)];frame=self.window.frame;frame.origin.y=top-NSHeight(frame);[self.window setFrame:frame display:YES];
-    self.fields=[NSMutableDictionary dictionary];self.descriptionEditor=nil;VIMConfigurationDocument *content=[VIMConfigurationDocument new];content.drawsWindowBackground=YES;self.window.contentView=content;
+    self.fields=[NSMutableDictionary dictionary];self.descriptionEditor=nil;
+    self.memorySlider=nil;self.memoryValue=nil;self.memoryStepper=nil;
+    self.metalFXSharpnessSlider=nil;self.metalFXSharpnessValue=nil;
+    self.fsrSharpnessSlider=nil;self.fsrSharpnessValue=nil;
+    VIMConfigurationDocument *content=[VIMConfigurationDocument new];content.drawsWindowBackground=YES;self.window.contentView=content;
     self.feedback=VIMText(error.localizedDescription?:@"",NO);self.feedback.textColor=NSColor.systemRedColor;
     self.feedback.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:self.feedback];
     CGFloat left=24;
@@ -1682,7 +1858,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (NSArray *)categories {
     if(![self.section isEqual:@"Hardware"])
         return self.machine.windowsGuest?@[@"File Sharing",@"Clipboard"]:@[@"File Sharing",@"Remote Login",@"Clipboard"];
-    return VIMGuestSupportsBatteryPassthrough(self.machine.guest)?
+    return (VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&VIMHostHasInternalBattery())?
         @[@"CPU & Memory",@"Graphics",@"Mouse & Keyboard",@"Network",@"Sound",@"Hard Disk",@"CD/DVD",@"Battery"]:
         @[@"CPU & Memory",@"Graphics",@"Mouse & Keyboard",@"Network",@"Sound",@"Hard Disk",@"CD/DVD"];
 }
@@ -1752,11 +1928,14 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
 }
 - (void)saveToggle:(NSButton *)sender {
-    BOOL prior=self.machine.editableConfiguration[sender.identifier]?[self.machine.editableConfiguration[sender.identifier] boolValue]:[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled"] containsObject:sender.identifier];
+    BOOL defaultOn=[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled",@"RelativeMouseRawInput"] containsObject:sender.identifier]||
+        ([sender.identifier isEqual:@"PassPowerStatus"]&&VIMGuestSupportsBatteryPassthrough(self.machine.guest));
+    BOOL prior=self.machine.editableConfiguration[sender.identifier]?[self.machine.editableConfiguration[sender.identifier] boolValue]:defaultOn;
     NSMutableDictionary *settings=[NSMutableDictionary dictionaryWithObject:@(sender.state==NSControlStateValueOn) forKey:sender.identifier];
     if(![self includeMissingForwardPort:settings]){sender.state=prior;return;}
     NSError *error=nil;if(![self.machine saveSettings:settings error:&error]){sender.state=prior;self.feedback.stringValue=error.localizedDescription;return;}
     if([sender.identifier isEqual:@"ClipboardEnabled"])[VIMSession clipboardPreferencesChangedForMachine:self.machine];
+    if([sender.identifier isEqual:@"RelativeMouseRawInput"])[VIMSession inputPreferencesChangedForMachine:self.machine];
     if([sender.identifier isEqual:@"SSHEnabled"]||[sender.identifier isEqual:@"FileSharingEnabled"])[self render];
 }
 - (BOOL)commitSettings:(NSDictionary *)settings {
@@ -1825,7 +2004,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     self.memoryValue.integerValue=(NSInteger)mib;
     self.memoryStepper.integerValue=(NSInteger)mib;
     NSEvent *event=NSApp.currentEvent;
-    if(event.type==NSEventTypeLeftMouseDragged)return;
+    if(event.type==NSEventTypeLeftMouseDown||event.type==NSEventTypeLeftMouseDragged)return;
     [self commitSettings:@{@"MemoryMiB":@(mib)}];
 }
 - (void)retinaChanged:(NSButton *)sender {
@@ -1851,9 +2030,27 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)autoDisplayScalingChanged:(NSButton *)sender {
     [self commitSettings:@{@"AutoDisplayScalingEnabled":@(sender.state==NSControlStateValueOn)}];
 }
-- (void)applyModernHTTPSNow:(id)sender {
+- (void)applyModernHTTPSNow:(NSButton *)sender {
+    sender.enabled=NO;
+    __weak typeof(self) weakSelf=self;
+    [VIMSession applyModernHTTPSForMachine:self.machine window:self.window completion:^(BOOL ok,NSString *message){
+        VIMConfigurationWindow *strongSelf=weakSelf;
+        if(!strongSelf)return;
+        [strongSelf render];
+        if(!ok&&message.length)strongSelf.feedback.stringValue=message;
+    }];
+}
+- (void)restartGuestForModernHTTPS:(NSButton *)sender {
+    sender.enabled=NO;
+    [VIMSession restartGuestForMachine:self.machine];
+    __weak typeof(self) weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        [weakSelf render];
+    });
+}
+- (void)installGuestToolsAction:(id)sender {
     (void)sender;
-    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMSessionApplyModernHTTPS" object:self.machine];
+    [VIMSession installGuestToolsForMachine:self.machine window:self.window];
 }
 - (void)openNetworkSettings:(id)sender {
     (void)sender;
@@ -1881,7 +2078,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     self.metalFXSharpnessValue.stringValue=[NSString stringWithFormat:VIMLocalized(@"settings.metalfx-sharpness.percent", @"%ld%%"),(long)pct];
     [VIMSession previewMetalFXSharpness:pct forMachine:self.machine];
     NSEvent *event=NSApp.currentEvent;
-    if(event.type==NSEventTypeLeftMouseDragged)return;
+    if(event.type==NSEventTypeLeftMouseDown||event.type==NSEventTypeLeftMouseDragged)return;
     if([self commitSettings:@{@"DisplayMetalFXSharpness":@(pct)}])
         [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
 }
@@ -1891,7 +2088,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     self.fsrSharpnessValue.stringValue=[NSString stringWithFormat:VIMLocalized(@"settings.metalfx-sharpness.percent", @"%ld%%"),(long)pct];
     [VIMSession previewFSRSharpness:pct forMachine:self.machine];
     NSEvent *event=NSApp.currentEvent;
-    if(event.type==NSEventTypeLeftMouseDragged)return;
+    if(event.type==NSEventTypeLeftMouseDown||event.type==NSEventTypeLeftMouseDragged)return;
     if([self commitSettings:@{@"DisplayFSRSharpness":@(pct)}])
         [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
 }
@@ -1920,9 +2117,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)restoreDefaults:(id)sender {
     (void)sender;
     if(self.hardwareIndex==3) {
-        NSMutableDictionary *netDefaults=[@{@"MACAddress":@"",@"BridgeInterface":@""} mutableCopy];
-        if(self.machine.windowsGuest)netDefaults[@"ModernHTTPSEnabled"]=@NO;
-        if(![self commitSettings:netDefaults])return;
+        if(![self commitSettings:@{@"MACAddress":@"",@"BridgeInterface":@""}])return;
         [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){
             if(error)VIMPresentError(error,self.window);
             [self render];
@@ -1934,13 +2129,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"AutoDisplayScalingEnabled":@NO,@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":VIMDefaultDisplayRefreshRate(self.machine.editableConfiguration),@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
         @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50};
     NSDictionary *inputDefaults=self.machine.windowsGuest?
-        @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option",@"WindowsKeyboardMapping":@"default"}:
-        @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option"};
+        @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option",@"WindowsKeyboardMapping":@"default",@"RelativeMouseRawInput":@YES}:
+        @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option",@"RelativeMouseRawInput":@YES};
     NSDictionary *cpuDefaults=@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096,@"CPUBackend":@"hybrid",@"X87Mode":@"balanced"};
     NSDictionary *settings=self.hardwareIndex==0?cpuDefaults:
         (self.hardwareIndex==1?displayDefaults:
         (self.hardwareIndex==2?inputDefaults:
-        (self.hardwareIndex==7?@{@"PassPowerStatus":@NO}:
+        (self.hardwareIndex==7?@{@"PassPowerStatus":@YES}:
         @{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1) {

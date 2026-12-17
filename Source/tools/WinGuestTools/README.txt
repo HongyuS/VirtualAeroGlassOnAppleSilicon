@@ -1,12 +1,25 @@
 Virtual Aero Glass - Windows Guest Tools
 ==========================================
 
-Run InstallTools.bat as Administrator to install:
-1. Driver test certificate (WDKTestCert.cer -> Root & TrustedPublisher)
-2. Windows testsigning boot policy (bcdedit /set testsigning on)
-3. WDDM 1.1 Aero Glass display driver (viogpu3d.sys + neptune_umd.dll + neptune_umd_x86.dll)
-4. WebClient shared-folder configuration (auto-mount drive Z:)
-5. Virtual Aero Glass Guest Agent (clipboard sync, drag-and-drop, IP reporting, graceful shutdown)
+Double-click Setup.exe to install or upgrade Virtual Aero Glass Guest Tools
+(automatically detects 64-bit and 32-bit Windows Vista / 7 / 8 / 10 / 11):
 
-Command-line options:
-  InstallTools.bat /quiet /norestart
+1. Driver test certificate (WDKTestCert.cer -> Root & TrustedPublisher)
+2. Windows test-signing boot policy (bcdedit /set testsigning on)
+3. WDDM 1.1 Aero Glass display driver (viogpu3d.sys + neptune_umd.dll)
+4. WebClient shared-folder configuration (auto-mount drive Z:)
+5. Virtual Aero Glass Guest Agent (clipboard sync, drag-and-drop, DPI & clock
+   sync, IP reporting, graceful shutdown & restart)
+6. Modern HTTPS for Windows 7 / Vista (Schannel/WinHTTP TLS 1.2 + Root CAs)
+7. Optional one-time Aero Glass performance assessment (winsat formal)
+
+Unattended / command-line options:
+  Setup.exe /quiet /norestart
+  Setup.exe /quiet /norestart /notlsfix /nowinsat
+
+Fallback batch scripts (command-line / troubleshooting):
+  tools\InstallTools.bat [/quiet] [/norestart] [/notlsfix] [/nowinsat]
+  tools\InstallTLSFix.bat [/quiet]
+
+Installation log:
+  %ProgramData%\VirtualAeroGlass\install.log

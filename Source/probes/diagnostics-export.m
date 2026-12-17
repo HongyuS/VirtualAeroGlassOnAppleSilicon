@@ -14,6 +14,7 @@ int main(int argc,const char **argv) { @autoreleasepool {
     NSString *privatePath=[@"/Users/" stringByAppendingString:@"private-person/item"];
     [@{@"CPUCount":@4,@"Guest":@"win7",@"NeptuneBackend":@"dxmt",@"DisplayRefreshRate":@"120",
         @"DynamicResolutionEnabled":@YES,@"X87Mode":@"turbo",@"PassPowerStatus":@YES,
+        @"ModernHTTPSEnabled":@YES,@"RelativeMouseRawInput":@YES,@"GuestToolsFirstRunPromptDismissed":@NO,
         @"ClipboardEnabled":@YES,@"AudioOutputDevice":@"default",@"AudioInputDevice":@"disabled",
         @"SharedFolders":@[@{@"Name":@"Work",@"Path":privatePath,@"ReadOnly":@NO}],
         @"SSHUsername":@"NeverExportThisAccount",
@@ -56,7 +57,9 @@ int main(int argc,const char **argv) { @autoreleasepool {
     NSDictionary *cfg=cfgBytes?[NSPropertyListSerialization propertyListWithData:cfgBytes options:NSPropertyListImmutable format:NULL error:NULL]:nil;
     if(![cfg[@"NeptuneBackend"] isEqual:@"dxmt"]||![cfg[@"DisplayRefreshRate"] isEqual:@"120"]||
         ![cfg[@"DynamicResolutionEnabled"] isEqual:@YES]||![cfg[@"X87Mode"] isEqual:@"turbo"]||
-        ![cfg[@"PassPowerStatus"] isEqual:@YES]||![cfg[@"ClipboardEnabled"] isEqual:@YES]||
+        ![cfg[@"PassPowerStatus"] isEqual:@YES]||![cfg[@"ModernHTTPSEnabled"] isEqual:@YES]||
+        ![cfg[@"RelativeMouseRawInput"] isEqual:@YES]||![cfg[@"GuestToolsFirstRunPromptDismissed"] isEqual:@NO]||
+        ![cfg[@"ClipboardEnabled"] isEqual:@YES]||
         ![cfg[@"AudioOutputDevice"] isEqual:@"default"]||![cfg[@"AudioInputDevice"] isEqual:@"disabled"]||
         ![cfg[@"SharedFolders"][0][@"Path"] isEqual:@"<redacted>/item"]||
         cfg[@"SSHUsername"]||cfg[@"Disk"])return 1;
