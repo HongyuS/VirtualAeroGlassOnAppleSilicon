@@ -72,7 +72,7 @@ static inline NSString *VIMDisplayMode(NSDictionary *configuration) {
 static inline NSString *VIMDisplayScalingFilterPreference(NSDictionary *configuration) {
     NSString *explicitFilter=configuration[@"DisplayScalingFilter"];
     if([explicitFilter isKindOfClass:NSString.class]&&
-       [@[@"auto",@"nearest",@"linear",@"metalfx"] containsObject:explicitFilter]) {
+       [@[@"auto",@"nearest",@"linear",@"metalfx",@"fsr1"] containsObject:explicitFilter]) {
         return explicitFilter;
     }
     return @"auto";
@@ -100,4 +100,12 @@ static inline NSInteger VIMDisplayMetalFXSharpness(NSDictionary *configuration) 
         return MAX(0,MIN(100,pct));
     }
     return 40;
+}
+static inline NSInteger VIMDisplayFSRSharpness(NSDictionary *configuration) {
+    id value=configuration[@"DisplayFSRSharpness"];
+    if([value isKindOfClass:NSNumber.class]) {
+        NSInteger pct=[value integerValue];
+        return MAX(0,MIN(100,pct));
+    }
+    return 50;
 }

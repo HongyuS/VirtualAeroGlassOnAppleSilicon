@@ -76,8 +76,9 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
                 return YES;
             },
             @"DisplayMode": SettingChoice(@[@"retina", @"scaled", @"space"]),
-            @"DisplayScalingFilter": SettingChoice(@[@"auto", @"linear", @"nearest", @"metalfx"]),
+            @"DisplayScalingFilter": SettingChoice(@[@"auto", @"linear", @"nearest", @"metalfx", @"fsr1"]),
             @"DisplayMetalFXSharpness": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 100); },
+            @"DisplayFSRSharpness": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 100); },
             @"DynamicResolutionEnabled": flag,
             @"AutoDisplayScalingEnabled": flag,
             @"AutoFitWidth": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 8192); },

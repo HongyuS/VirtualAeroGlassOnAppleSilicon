@@ -143,6 +143,8 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 @property NSStepper *memoryStepper;
 @property NSSlider *metalFXSharpnessSlider;
 @property NSTextField *metalFXSharpnessValue;
+@property NSSlider *fsrSharpnessSlider;
+@property NSTextField *fsrSharpnessValue;
 @property NSTextView *descriptionEditor;
 @property uint64_t diskBytes;
 @property uint64_t otherBytes;
@@ -364,7 +366,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Only rebuild panes whose layout or available choices depend on the edit.
     NSDictionary *paneKeys=@{
         @0:@[@"CPUBackend",@"X87Mode"],
-        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayMetalFXSharpness",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend"],
+        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayMetalFXSharpness",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend"],
         @2:@[@"MouseRegionAccommodation",@"InputReleaseShortcut",@"WindowsKeyboardMapping"],
         @3:@[@"NetworkMode",@"NetworkConnected",@"ModernHTTPSEnabled"],
         @4:@[@"AudioInputDevice",@"AudioOutputDevice"],
@@ -659,7 +661,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSString *effectiveFilter=VIMEffectiveDisplayScalingFilter(c,metalFXSupported);
         BOOL showMetalFX=metalFXSupported||[currentFilterPref isEqual:@"metalfx"]||[effectiveFilter isEqual:@"metalfx"];
         NSString *effectiveFilterTitle=[effectiveFilter isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
-            ([effectiveFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):VIMLocalized(@"ui.linear", @"Linear"));
+            ([effectiveFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):
+            ([effectiveFilter isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear")));
         [filter addItemWithTitle:[NSString stringWithFormat:VIMLocalized(@"settings.scaling-filter.auto", @"Automatic (%@)"),effectiveFilterTitle]];
         filter.lastItem.representedObject=@"auto";
         [filter addItemWithTitle:VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor")];
@@ -670,6 +673,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [filter addItemWithTitle:VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX")];
             filter.lastItem.representedObject=@"metalfx";
         }
+        [filter addItemWithTitle:VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)")];
+        filter.lastItem.representedObject=@"fsr1";
         for(NSMenuItem *item in filter.itemArray)if([item.representedObject isEqual:currentFilterPref])[filter selectItem:item];
         filter.target=self;filter.action=@selector(scalingFilterChanged:);
         [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter]];
@@ -690,8 +695,27 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [sharpHelp.widthAnchor constraintEqualToConstant:310].active=YES;
             NSStackView *sharpCol=VIMColumn(@[sliderRow,sharpHelp]);sharpCol.spacing=3;
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.metalfx-sharpness", @"MetalFX Sharpness:")],sharpCol]];
+            self.fsrSharpnessSlider=nil;self.fsrSharpnessValue=nil;
+        } else if([effectiveFilter isEqual:@"fsr1"]||[currentFilterPref isEqual:@"fsr1"]) {
+            NSInteger sharpness=VIMDisplayFSRSharpness(c);
+            self.fsrSharpnessSlider=[NSSlider sliderWithValue:(double)sharpness minValue:0 maxValue:100 target:self action:@selector(fsrSharpnessSlid:)];
+            self.fsrSharpnessSlider.continuous=YES;
+            self.fsrSharpnessSlider.accessibilityLabel=VIMLocalized(@"settings.fsr-sharpness.label", @"FSR Sharpness");
+            [self.fsrSharpnessSlider.widthAnchor constraintEqualToConstant:230].active=YES;
+            self.fsrSharpnessValue=[NSTextField labelWithString:[NSString stringWithFormat:VIMLocalized(@"settings.metalfx-sharpness.percent", @"%ld%%"),(long)sharpness]];
+            self.fsrSharpnessValue.font=[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular];
+            [self.fsrSharpnessValue.widthAnchor constraintEqualToConstant:44].active=YES;
+            NSStackView *sliderRow=[NSStackView stackViewWithViews:@[self.fsrSharpnessSlider,self.fsrSharpnessValue]];
+            sliderRow.spacing=8;sliderRow.alignment=NSLayoutAttributeCenterY;
+            NSTextField *sharpHelp=VIMText(VIMLocalized(@"settings.fsr-sharpness.help", @"0% = EASU only; higher values increase RCAS sharpening."),NO);
+            sharpHelp.font=[NSFont systemFontOfSize:11];
+            [sharpHelp.widthAnchor constraintEqualToConstant:310].active=YES;
+            NSStackView *sharpCol=VIMColumn(@[sliderRow,sharpHelp]);sharpCol.spacing=3;
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.fsr-sharpness", @"FSR Sharpness:")],sharpCol]];
+            self.metalFXSharpnessSlider=nil;self.metalFXSharpnessValue=nil;
         } else {
             self.metalFXSharpnessSlider=nil;self.metalFXSharpnessValue=nil;
+            self.fsrSharpnessSlider=nil;self.fsrSharpnessValue=nil;
         }
 
         NSPopUpButton *refreshPopup=nil;
@@ -1861,6 +1885,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self commitSettings:@{@"DisplayMetalFXSharpness":@(pct)}])
         [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
 }
+- (void)fsrSharpnessSlid:(NSSlider *)sender {
+    NSInteger pct=(NSInteger)llround(sender.doubleValue);
+    pct=MAX(0,MIN(100,pct));
+    self.fsrSharpnessValue.stringValue=[NSString stringWithFormat:VIMLocalized(@"settings.metalfx-sharpness.percent", @"%ld%%"),(long)pct];
+    [VIMSession previewFSRSharpness:pct forMachine:self.machine];
+    NSEvent *event=NSApp.currentEvent;
+    if(event.type==NSEventTypeLeftMouseDragged)return;
+    if([self commitSettings:@{@"DisplayFSRSharpness":@(pct)}])
+        [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
+}
 - (void)refreshRateChanged:(NSPopUpButton *)sender {
     NSString *rate=sender.selectedItem.representedObject;
     if(![rate isKindOfClass:NSString.class])return;
@@ -1897,8 +1931,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     BOOL retina=VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
     NSDictionary *displayDefaults=self.machine.windowsGuest?
-        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"AutoDisplayScalingEnabled":@NO,@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayRefreshRate":VIMDefaultDisplayRefreshRate(self.machine.editableConfiguration),@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
-        @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40};
+        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"AutoDisplayScalingEnabled":@NO,@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":VIMDefaultDisplayRefreshRate(self.machine.editableConfiguration),@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
+        @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50};
     NSDictionary *inputDefaults=self.machine.windowsGuest?
         @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option",@"WindowsKeyboardMapping":@"default"}:
         @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option"};

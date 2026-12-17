@@ -31,6 +31,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, getter=isPaused) BOOL paused;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)previewMetalFXSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;
++ (void)previewFSRSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;

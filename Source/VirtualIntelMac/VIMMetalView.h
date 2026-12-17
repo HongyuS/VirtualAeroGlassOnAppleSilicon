@@ -10,6 +10,7 @@ typedef NS_ENUM(NSInteger, VIMMetalScalingFilter) {
     VIMMetalScalingFilterLinear = 0,
     VIMMetalScalingFilterNearest = 1,
     VIMMetalScalingFilterMetalFX = 2,
+    VIMMetalScalingFilterFSR1 = 3,
 };
 /// Shared PVG frame consumer. Caller retains frame ownership until completion.
 @interface VIMMetalView : NSView
@@ -30,11 +31,14 @@ typedef NS_ENUM(NSInteger, VIMMetalScalingFilter) {
 @property(nonatomic) BOOL relativeMouseSupported;
 @property(nonatomic) BOOL relativeMouseMode;
 @property(nonatomic, copy, nullable) void (^relativeMouseModeObserver)(void);
-/// Compositor / GPU presentation scaling filter (Linear, Nearest Neighbor, or MetalFX Spatial).
+/// Compositor / GPU presentation scaling filter (Linear, Nearest Neighbor, MetalFX Spatial, or FSR 1.0).
 @property(nonatomic) VIMMetalScalingFilter scalingFilter;
 /// MetalFX spatial sharpening strength in [0.0, 1.0] (default 0.40).
 /// 0.0 blends to smooth linear; higher values apply anti-ringed MetalFX detail.
 @property(nonatomic) float metalFXSharpness;
+/// AMD FSR 1.0 RCAS sharpening strength in [0.0, 1.0] (default 0.50).
+/// 0.0 runs EASU upsampling only; higher values increase RCAS contrast-adaptive sharpening.
+@property(nonatomic) float fsrSharpness;
 /// Backward-compatible convenience accessor mirroring scalingFilter == VIMMetalScalingFilterNearest.
 @property(nonatomic) BOOL nearestNeighborScaling;
 /// YES when the system default Metal device supports MetalFX Spatial Upscaling (macOS 13+ Apple Silicon).

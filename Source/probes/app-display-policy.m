@@ -48,6 +48,11 @@ int main(void) { @autoreleasepool {
     assert([VIMEffectiveDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@YES,@"DisplayScalingFilter":@"auto"},NO) isEqual:@"linear"]);
     assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@YES,@"DisplayScalingFilter":@"nearest"}) isEqual:@"nearest"]);
     assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"metalfx"}) isEqual:@"metalfx"]);
-    puts("PASS: pre-HiDPI guests default to Scaled/Nearest; Win7 defaults to 60Hz/Auto filter; explicit filters do not auto-change");
+    assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"fsr1"}) isEqual:@"fsr1"]);
+    assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@YES,@"DisplayScalingFilter":@"fsr1"}) isEqual:@"fsr1"]);
+    assert(VIMDisplayFSRSharpness(@{})==50);
+    assert(VIMDisplayFSRSharpness(@{@"DisplayFSRSharpness":@0})==0);
+    assert(VIMDisplayFSRSharpness(@{@"DisplayFSRSharpness":@120})==100);
+    puts("PASS: pre-HiDPI guests default to Scaled/Nearest; Win7 defaults to 60Hz/Auto filter; explicit filters (including FSR 1.0) do not auto-change");
     return 0;
 }}

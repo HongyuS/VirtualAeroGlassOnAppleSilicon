@@ -82,11 +82,15 @@
 @property id<MTLTexture> lastGuestTexture;
 @property id<MTLRenderPipelineState> nearestPipeline;
 @property id<MTLRenderPipelineState> metalFXBlendPipeline;
+@property id<MTLRenderPipelineState> fsrEasuPipeline;
+@property id<MTLRenderPipelineState> fsrRcasPipeline;
 @property(nonatomic, strong) id spatialScaler;
 @property NSUInteger spatialInputWidth, spatialInputHeight, spatialOutputWidth, spatialOutputHeight;
 @property(nonatomic, strong) id<MTLTexture> spatialInputTexture;
 @property(nonatomic, strong) id<MTLTexture> spatialOutputTexture;
+@property(nonatomic, strong) id<MTLTexture> fsrEasuTexture;
 @property BOOL lastFrameUsedMetalFX;
+@property BOOL lastFrameUsedFSR1;
 @property CGSize guestPixelSize;
 @property(nonatomic, copy) NSString *diagnosticsDirectory;
 @property NSMutableSet *pressedKeys;
@@ -271,10 +275,12 @@ enum { VIMRecentCompletionCapacity = 256 };
         @"FrameStorageBytes":@(self.frameBuffer.length),
         @"MaximumDrawableCount":@(self.presentationLayer.maximumDrawableCount),
         @"ScalingFilter":self.presentationLayer.magnificationFilter?:@"",
-        @"ScalingMode":(self.scalingFilter==VIMMetalScalingFilterMetalFX?@"metalfx":(self.scalingFilter==VIMMetalScalingFilterNearest?@"nearest":@"linear")),
+        @"ScalingMode":(self.scalingFilter==VIMMetalScalingFilterMetalFX?@"metalfx":(self.scalingFilter==VIMMetalScalingFilterFSR1?@"fsr1":(self.scalingFilter==VIMMetalScalingFilterNearest?@"nearest":@"linear"))),
         @"MetalFXSupported":@([VIMMetalView supportsMetalFXScaling]),
         @"MetalFXActive":@(self.lastFrameUsedMetalFX),
         @"MetalFXSharpness":@((NSInteger)llround(self.metalFXSharpness*100.0f)),
+        @"FSR1Active":@(self.lastFrameUsedFSR1),
+        @"FSRSharpness":@((NSInteger)llround(self.fsrSharpness*100.0f)),
         @"AsynchronousDrawableAcquisition":@(self.asynchronousDrawableAcquisition),
         @"CoalescedBeforeEncoding":@(self.coalescedBeforeEncoding)} mutableCopy];
     if(self.measurePresentation) {
@@ -439,6 +445,7 @@ enum { VIMRecentCompletionCapacity = 256 };
         self.measurePresentation=[NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_TIMING"] isEqualToString:@"1"];
         self.device = MTLCreateSystemDefaultDevice(); self.queue = [self.device newCommandQueue];
         _metalFXSharpness = 0.40f;
+        _fsrSharpness = 0.50f;
         if(self.device) {
             static NSString *const kNearestShader =
                 @"#include <metal_stdlib>\n"
@@ -485,6 +492,130 @@ enum { VIMRecentCompletionCapacity = 256 };
                  "    float chromaWeight = s * s * 0.35;\n"
                  "    float3 target = mix(lumaOnly, clampedFx, chromaWeight);\n"
                  "    return float4(mix(base, target, s), 1.0);\n"
+                 "}\n"
+                 "static inline void vim_fsr1_easu_set(thread float2 &dir, thread float &len,\n"
+                 "                                     float w, float b, float d, float e, float f, float h) {\n"
+                 "    float dc = f - d;\n"
+                 "    float lenX = max(abs(f - e), abs(e - d));\n"
+                 "    lenX = (lenX > 1e-5) ? (1.0 / lenX) : 0.0;\n"
+                 "    dir.x += dc * w;\n"
+                 "    lenX = saturate(abs(dc) * lenX);\n"
+                 "    len += (lenX * lenX) * w;\n"
+                 "    float ec = h - b;\n"
+                 "    float lenY = max(abs(h - e), abs(e - b));\n"
+                 "    lenY = (lenY > 1e-5) ? (1.0 / lenY) : 0.0;\n"
+                 "    dir.y += ec * w;\n"
+                 "    lenY = saturate(abs(ec) * lenY);\n"
+                 "    len += (lenY * lenY) * w;\n"
+                 "}\n"
+                 "static inline void vim_fsr1_easu_tap(thread float3 &aC, thread float &aW,\n"
+                 "                                     float2 off, float2 dir, float2 len2,\n"
+                 "                                     float lob, float clp, float3 c) {\n"
+                 "    float2 a = float2(off.x * dir.x + off.y * dir.y,\n"
+                 "                      -off.x * dir.y + off.y * dir.x) * len2;\n"
+                 "    float d2 = min(dot(a, a), clp);\n"
+                 "    float wB = 0.4 * d2 - 1.0;\n"
+                 "    float wA = lob * d2 - 1.0;\n"
+                 "    wB *= wB;\n"
+                 "    wA *= wA;\n"
+                 "    wB = (25.0 / 16.0) * wB - (25.0 / 16.0 - 1.0);\n"
+                 "    float w = wB * wA;\n"
+                 "    aC += c * w;\n"
+                 "    aW += w;\n"
+                 "}\n"
+                 "fragment float4 vim_fsr1_easu_fs(VOut in [[stage_in]],\n"
+                 "                                 texture2d<float> srcTex [[texture(0)]],\n"
+                 "                                 constant float2 &dstSize [[buffer(0)]]) {\n"
+                 "    constexpr sampler sNear(address::clamp_to_edge, filter::nearest);\n"
+                 "    float2 srcSize = float2(srcTex.get_width(), srcTex.get_height());\n"
+                 "    float2 invSrc = 1.0 / srcSize;\n"
+                 "    float2 pp = in.pos.xy * (srcSize / dstSize) - 0.5;\n"
+                 "    float2 fp = floor(pp);\n"
+                 "    pp -= fp;\n"
+                 "    float3 b = srcTex.sample(sNear, (fp + float2( 0.5, -0.5)) * invSrc).rgb;\n"
+                 "    float3 c = srcTex.sample(sNear, (fp + float2( 1.5, -0.5)) * invSrc).rgb;\n"
+                 "    float3 e = srcTex.sample(sNear, (fp + float2(-0.5,  0.5)) * invSrc).rgb;\n"
+                 "    float3 f = srcTex.sample(sNear, (fp + float2( 0.5,  0.5)) * invSrc).rgb;\n"
+                 "    float3 g = srcTex.sample(sNear, (fp + float2( 1.5,  0.5)) * invSrc).rgb;\n"
+                 "    float3 h = srcTex.sample(sNear, (fp + float2( 2.5,  0.5)) * invSrc).rgb;\n"
+                 "    float3 i = srcTex.sample(sNear, (fp + float2(-0.5,  1.5)) * invSrc).rgb;\n"
+                 "    float3 j = srcTex.sample(sNear, (fp + float2( 0.5,  1.5)) * invSrc).rgb;\n"
+                 "    float3 k = srcTex.sample(sNear, (fp + float2( 1.5,  1.5)) * invSrc).rgb;\n"
+                 "    float3 l = srcTex.sample(sNear, (fp + float2( 2.5,  1.5)) * invSrc).rgb;\n"
+                 "    float3 n = srcTex.sample(sNear, (fp + float2( 0.5,  2.5)) * invSrc).rgb;\n"
+                 "    float3 o = srcTex.sample(sNear, (fp + float2( 1.5,  2.5)) * invSrc).rgb;\n"
+                 "    const float3 lumaW = float3(0.299, 0.587, 0.114);\n"
+                 "    float bL = dot(b, lumaW), cL = dot(c, lumaW);\n"
+                 "    float eL = dot(e, lumaW), fL = dot(f, lumaW), gL = dot(g, lumaW), hL = dot(h, lumaW);\n"
+                 "    float iL = dot(i, lumaW), jL = dot(j, lumaW), kL = dot(k, lumaW), lL = dot(l, lumaW);\n"
+                 "    float nL = dot(n, lumaW), oL = dot(o, lumaW);\n"
+                 "    float2 dir = float2(0.0);\n"
+                 "    float len = 0.0;\n"
+                 "    vim_fsr1_easu_set(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n"
+                 "    vim_fsr1_easu_set(dir, len, pp.x * (1.0 - pp.y),         cL, fL, gL, hL, kL);\n"
+                 "    vim_fsr1_easu_set(dir, len, (1.0 - pp.x) * pp.y,         fL, iL, jL, kL, nL);\n"
+                 "    vim_fsr1_easu_set(dir, len, pp.x * pp.y,                 gL, jL, kL, lL, oL);\n"
+                 "    float dirR = dot(dir, dir);\n"
+                 "    bool zro = (dirR < (1.0 / 32768.0));\n"
+                 "    dir = zro ? float2(1.0, 0.0) : (dir * rsqrt(dirR));\n"
+                 "    len = len * 0.5;\n"
+                 "    len *= len;\n"
+                 "    float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));\n"
+                 "    float2 len2 = float2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+                 "    float lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;\n"
+                 "    float clp = 1.0 / lob;\n"
+                 "    float3 aC = float3(0.0);\n"
+                 "    float aW = 0.0;\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);\n"
+                 "    vim_fsr1_easu_tap(aC, aW, float2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);\n"
+                 "    float3 min4 = min(min(f, g), min(j, k));\n"
+                 "    float3 max4 = max(max(f, g), max(j, k));\n"
+                 "    return float4(clamp(aC / max(aW, 1e-5), min4, max4), 1.0);\n"
+                 "}\n"
+                 "fragment float4 vim_fsr1_rcas_fs(VOut in [[stage_in]],\n"
+                 "                                 texture2d<float> inTex [[texture(0)]],\n"
+                 "                                 constant float &sharpness [[buffer(0)]]) {\n"
+                 "    constexpr sampler sNear(address::clamp_to_edge, filter::nearest);\n"
+                 "    float2 texSize = float2(inTex.get_width(), inTex.get_height());\n"
+                 "    float2 invSize = 1.0 / texSize;\n"
+                 "    float2 p = floor(in.pos.xy) + 0.5;\n"
+                 "    float3 b = inTex.sample(sNear, (p + float2( 0.0, -1.0)) * invSize).rgb;\n"
+                 "    float3 d = inTex.sample(sNear, (p + float2(-1.0,  0.0)) * invSize).rgb;\n"
+                 "    float3 e = inTex.sample(sNear,  p                       * invSize).rgb;\n"
+                 "    float3 f = inTex.sample(sNear, (p + float2( 1.0,  0.0)) * invSize).rgb;\n"
+                 "    float3 h = inTex.sample(sNear, (p + float2( 0.0,  1.0)) * invSize).rgb;\n"
+                 "    float s = saturate(sharpness);\n"
+                 "    if (s <= 0.001) return float4(e, 1.0);\n"
+                 "    const float3 lumaW = float3(0.299, 0.587, 0.114);\n"
+                 "    float bL = dot(b, lumaW), dL = dot(d, lumaW), eL = dot(e, lumaW);\n"
+                 "    float fL = dot(f, lumaW), hL = dot(h, lumaW);\n"
+                 "    float nz = 0.25 * (bL + dL + fL + hL) - eL;\n"
+                 "    float rangeL = max(max(max(bL, dL), max(fL, hL)), eL) -\n"
+                 "                   min(min(min(bL, dL), min(fL, hL)), eL);\n"
+                 "    nz = (rangeL > 1e-5) ? saturate(abs(nz) / rangeL) : 0.0;\n"
+                 "    nz = -0.5 * nz + 1.0;\n"
+                 "    float3 mn4 = min(min(b, d), min(f, h));\n"
+                 "    float3 mx4 = max(max(b, d), max(f, h));\n"
+                 "    float3 mn4R = min(mn4, e);\n"
+                 "    float3 mx4R = max(mx4, e);\n"
+                 "    float3 hitMin = mn4R / max(4.0 * mx4, float3(1e-5));\n"
+                 "    float3 hitMax = (1.0 - mx4R) / min(4.0 * mn4 - 4.0, float3(-1e-5));\n"
+                 "    float3 lobeRGB = max(-hitMin, hitMax);\n"
+                 "    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * s;\n"
+                 "    lobe *= nz;\n"
+                 "    float rcpL = 1.0 / (4.0 * lobe + 1.0);\n"
+                 "    float3 outColor = (lobe * (b + d + f + h) + e) * rcpL;\n"
+                 "    return float4(saturate(outColor), 1.0);\n"
                  "}\n";
             NSError *shaderErr=nil;
             id<MTLLibrary> lib=[self.device newLibraryWithSource:kNearestShader options:nil error:&shaderErr];
@@ -499,6 +630,16 @@ enum { VIMRecentCompletionCapacity = 256 };
                 fxdesc.fragmentFunction=[lib newFunctionWithName:@"vim_metalfx_blend_fs"];
                 fxdesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
                 self.metalFXBlendPipeline=[self.device newRenderPipelineStateWithDescriptor:fxdesc error:&shaderErr];
+                MTLRenderPipelineDescriptor *easuDesc=[MTLRenderPipelineDescriptor new];
+                easuDesc.vertexFunction=[lib newFunctionWithName:@"vim_nearest_vs"];
+                easuDesc.fragmentFunction=[lib newFunctionWithName:@"vim_fsr1_easu_fs"];
+                easuDesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+                self.fsrEasuPipeline=[self.device newRenderPipelineStateWithDescriptor:easuDesc error:&shaderErr];
+                MTLRenderPipelineDescriptor *rcasDesc=[MTLRenderPipelineDescriptor new];
+                rcasDesc.vertexFunction=[lib newFunctionWithName:@"vim_nearest_vs"];
+                rcasDesc.fragmentFunction=[lib newFunctionWithName:@"vim_fsr1_rcas_fs"];
+                rcasDesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+                self.fsrRcasPipeline=[self.device newRenderPipelineStateWithDescriptor:rcasDesc error:&shaderErr];
             }
         }
         self.drawableAcquisitionQueue=dispatch_queue_create("com.mac.virtualintelmac.drawable-acquisition",
@@ -841,9 +982,9 @@ enum { VIMRecentCompletionCapacity = 256 };
     self.displaySleeping=YES;
     self.guestCapsLockState=NO;
     self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;
-    self.spatialScaler=nil;self.spatialInputTexture=nil;self.spatialOutputTexture=nil;
+    self.spatialScaler=nil;self.spatialInputTexture=nil;self.spatialOutputTexture=nil;self.fsrEasuTexture=nil;
     self.spatialInputWidth=self.spatialInputHeight=self.spatialOutputWidth=self.spatialOutputHeight=0;
-    self.lastFrameUsedMetalFX=NO;
+    self.lastFrameUsedMetalFX=NO;self.lastFrameUsedFSR1=NO;
     self.presentationLayer.hidden=YES;self.frameBuffer=nil;
     [self cancelPendingSurface];
     [self retirePendingOccludedCapture];
@@ -1588,8 +1729,14 @@ enum { VIMRecentCompletionCapacity = 256 };
     self.presentationLayer.minificationFilter=filter;
     [CATransaction commit];
     if(scalingFilter!=VIMMetalScalingFilterMetalFX) {
-        self.spatialScaler=nil;self.spatialInputTexture=nil;self.spatialOutputTexture=nil;
+        self.spatialScaler=nil;self.spatialOutputTexture=nil;
         self.spatialInputWidth=self.spatialInputHeight=self.spatialOutputWidth=self.spatialOutputHeight=0;
+    }
+    if(scalingFilter!=VIMMetalScalingFilterFSR1) {
+        self.fsrEasuTexture=nil;
+    }
+    if(scalingFilter!=VIMMetalScalingFilterMetalFX && scalingFilter!=VIMMetalScalingFilterFSR1) {
+        self.spatialInputTexture=nil;
     }
     if(changed)[self reapplyScalingIfIdle];
 }
@@ -1598,6 +1745,12 @@ enum { VIMRecentCompletionCapacity = 256 };
     if(fabsf(_metalFXSharpness-clamped)<0.0005f)return;
     _metalFXSharpness=clamped;
     if(self.scalingFilter==VIMMetalScalingFilterMetalFX)[self reapplyScalingIfIdle];
+}
+- (void)setFsrSharpness:(float)fsrSharpness {
+    float clamped=MAX(0.0f,MIN(1.0f,fsrSharpness));
+    if(fabsf(_fsrSharpness-clamped)<0.0005f)return;
+    _fsrSharpness=clamped;
+    if(self.scalingFilter==VIMMetalScalingFilterFSR1)[self reapplyScalingIfIdle];
 }
 - (BOOL)nearestNeighborScaling {
     return self.scalingFilter==VIMMetalScalingFilterNearest;
@@ -1738,6 +1891,10 @@ enum { VIMRecentCompletionCapacity = 256 };
                [self spatialScalerForInputWidth:width height:height outputWidth:backingW height:backingH]!=nil) {
                 drawableW=backingW;drawableH=backingH;
             }
+        } else if(self.scalingFilter==VIMMetalScalingFilterFSR1 && self.fsrEasuPipeline) {
+            if(backingW>=320&&backingH>=200&&backingW<=8192&&backingH<=8192&&(backingW>width||backingH>height)) {
+                drawableW=backingW;drawableH=backingH;
+            }
         }
     }
     CGSize drawableSize=CGSizeMake(drawableW,drawableH);
@@ -1810,6 +1967,7 @@ enum { VIMRecentCompletionCapacity = 256 };
     id<MTLTexture> presentedTexture=drawable.texture;
     id<MTLTexture> guestTexture=nil;
     BOOL usedMetalFX=NO;
+    BOOL usedFSR1=NO;
 #if VIM_HAS_METALFX
     if(self.scalingFilter==VIMMetalScalingFilterMetalFX && (drawableW!=width || drawableH!=height)) {
         if(@available(macOS 13.0,*)) {
@@ -1897,6 +2055,83 @@ enum { VIMRecentCompletionCapacity = 256 };
 #endif
     if(usedMetalFX) {
         // Encoded above via MetalFX Spatial Scaler.
+    } else if(self.scalingFilter==VIMMetalScalingFilterFSR1 && self.fsrEasuPipeline &&
+              ((drawableW!=width || drawableH!=height) || (self.fsrRcasPipeline && self.fsrSharpness>0.001f))) {
+        id<MTLTexture> fsrInput=nil;
+        if(sourceTexture && (sourceTexture.usage & MTLTextureUsageShaderRead)) {
+            fsrInput=sourceTexture;
+            guestTexture=sourceTexture;
+        } else {
+            MTLTextureUsage inputUsage=MTLTextureUsageShaderRead;
+            if(!self.spatialInputTexture || self.spatialInputTexture.width!=width || self.spatialInputTexture.height!=height ||
+               (self.spatialInputTexture.usage & inputUsage)!=inputUsage) {
+                MTLTextureDescriptor *inDesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+                inDesc.storageMode=MTLStorageModePrivate;
+                inDesc.usage=inputUsage;
+                self.spatialInputTexture=[self.device newTextureWithDescriptor:inDesc];
+            }
+            fsrInput=self.spatialInputTexture;
+            guestTexture=fsrInput;
+            if(fsrInput) {
+                id<MTLBlitCommandEncoder> upload=[command blitCommandEncoder];
+                if(!upload) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+                if(sourceTexture) {
+                    [upload copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                        sourceSize:MTLSizeMake(width,height,1) toTexture:fsrInput destinationSlice:0
+                        destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                } else {
+                    [upload copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
+                        sourceBytesPerImage:stride*height sourceSize:MTLSizeMake(width,height,1)
+                        toTexture:fsrInput destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                }
+                [upload endEncoding];
+            }
+        }
+        if(!fsrInput) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        BOOL upscaling=(drawableW!=width || drawableH!=height);
+        float sharpness=MAX(0.0f,MIN(1.0f,self.fsrSharpness));
+        BOOL runRcas=(self.fsrRcasPipeline!=nil && sharpness>0.001f);
+        id<MTLTexture> rcasSource=fsrInput;
+        if(upscaling) {
+            id<MTLTexture> easuTarget=presentedTexture;
+            if(runRcas) {
+                if(!self.fsrEasuTexture || self.fsrEasuTexture.width!=drawableW || self.fsrEasuTexture.height!=drawableH) {
+                    MTLTextureDescriptor *easuDesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:drawableW height:drawableH mipmapped:NO];
+                    easuDesc.storageMode=MTLStorageModePrivate;
+                    easuDesc.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+                    self.fsrEasuTexture=[self.device newTextureWithDescriptor:easuDesc];
+                }
+                easuTarget=self.fsrEasuTexture;
+                if(!easuTarget) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+            }
+            MTLRenderPassDescriptor *easuRpd=[MTLRenderPassDescriptor renderPassDescriptor];
+            easuRpd.colorAttachments[0].texture=easuTarget;
+            easuRpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+            easuRpd.colorAttachments[0].storeAction=MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> easuEnc=[command renderCommandEncoderWithDescriptor:easuRpd];
+            if(!easuEnc) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+            float dstSize[2]={(float)drawableW,(float)drawableH};
+            [easuEnc setRenderPipelineState:self.fsrEasuPipeline];
+            [easuEnc setFragmentTexture:fsrInput atIndex:0];
+            [easuEnc setFragmentBytes:dstSize length:sizeof(dstSize) atIndex:0];
+            [easuEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [easuEnc endEncoding];
+            rcasSource=easuTarget;
+        }
+        if(runRcas) {
+            MTLRenderPassDescriptor *rcasRpd=[MTLRenderPassDescriptor renderPassDescriptor];
+            rcasRpd.colorAttachments[0].texture=presentedTexture;
+            rcasRpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+            rcasRpd.colorAttachments[0].storeAction=MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> rcasEnc=[command renderCommandEncoderWithDescriptor:rcasRpd];
+            if(!rcasEnc) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+            [rcasEnc setRenderPipelineState:self.fsrRcasPipeline];
+            [rcasEnc setFragmentTexture:rcasSource atIndex:0];
+            [rcasEnc setFragmentBytes:&sharpness length:sizeof(sharpness) atIndex:0];
+            [rcasEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [rcasEnc endEncoding];
+        }
+        usedFSR1=YES;
     } else if(self.scalingFilter==VIMMetalScalingFilterNearest && self.nearestPipeline && (drawableW!=width || drawableH!=height)) {
         if(sourceTexture) {
             guestTexture=sourceTexture;
@@ -1926,6 +2161,7 @@ enum { VIMRecentCompletionCapacity = 256 };
         // Same GPU copy required by the command-line renderer; no CPU readback,
         // new pixel allocation, network frame encoding or intermediate texture.
         if(sourceTexture) {
+            guestTexture=sourceTexture;
             [blit copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
                 sourceSize:MTLSizeMake(width,height,1) toTexture:presentedTexture destinationSlice:0
                 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
@@ -2029,7 +2265,7 @@ enum { VIMRecentCompletionCapacity = 256 };
                 fingerprint.gpuReady=YES;[self resolveFingerprint:fingerprint];}
             self.frameInFlight = NO;
             BOOL current=finished.status==MTLCommandBufferStatusCompleted&&epoch==self.displayEpoch&&!self.displaySleeping;
-            if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.lastFrameUsedMetalFX=usedMetalFX;self.presentationLayer.hidden=NO;
+            if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.lastFrameUsedMetalFX=usedMetalFX;self.lastFrameUsedFSR1=usedFSR1;self.presentationLayer.hidden=NO;
                 [self recordCompletedFrameAt:CACurrentMediaTime()];}
             // Explicit developer diagnostic only. Snapshot our own shared frame
             // after successful GPU presentation, before returning its ownership.

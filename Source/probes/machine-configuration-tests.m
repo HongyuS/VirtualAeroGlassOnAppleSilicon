@@ -144,7 +144,7 @@ static void TestMachineValidation(void) {
         @"SSHEnabled":@NO, @"SSHPort":@1024, @"FileSharingEnabled":@0, @"FileSharingPort":@65535,
         @"Description":@"", @"OpticalMedia":@"", @"AdditionalMedia":@[@"", @"/a", @"/b"],
         @"SharedFolders":@[@{@"Name":@"Offline", @"Path":@"/offline", @"ReadOnly":@1}],
-        @"DisplayMode":@"space", @"DisplayScalingFilter":@"nearest", @"DisplayMetalFXSharpness":@40, @"DynamicResolutionEnabled":@0,
+        @"DisplayMode":@"space", @"DisplayScalingFilter":@"nearest", @"DisplayMetalFXSharpness":@40, @"DisplayFSRSharpness":@50, @"DynamicResolutionEnabled":@0,
         @"AutoDisplayScalingEnabled":@YES, @"AutoFitWidth":@1920, @"AutoFitHeight":@1080,
         @"DisplayRefreshRate":@"60", @"NeptuneBackend":@"d3dmetal",
         @"AudioOutputDevice":@"", @"AudioInputDevice":@"",
@@ -179,6 +179,7 @@ static void TestMachineValidation(void) {
     CheckSettingValue(windows, @"MemoryMiB", @1024, YES);
     CheckSettingValue(windows, @"DisplayScalingFilter", @"auto", YES);
     CheckSettingValue(windows, @"DisplayScalingFilter", @"metalfx", YES);
+    CheckSettingValue(windows, @"DisplayScalingFilter", @"fsr1", YES);
     CheckSettingValue(windows, @"MACAddress", @"", YES);
     CheckSettingValue(windows, @"PassPowerStatus", @0.0, YES);
     CheckSettingValue(mac, @"PassPowerStatus", @NO, YES);
@@ -190,6 +191,7 @@ static void TestMachineValidation(void) {
         @"AutoFitWidth":@[@-1, @8193, @1920.5, @"1920"],
         @"AutoFitHeight":@[@-1, @8193, @1080.5, @"1080"],
         @"DisplayMetalFXSharpness":@[@-1, @101, @40.5, @"40"],
+        @"DisplayFSRSharpness":@[@-1, @101, @50.5, @"50"],
         @"DisplayScalingFilter":@[@"bicubic", @1],
         @"DismissedGuestToolsVersion":@[@123],
         @"SSHPort":@[@1023, @65536, @2222.5], @"FileSharingPort":@[@0, @"1445"],

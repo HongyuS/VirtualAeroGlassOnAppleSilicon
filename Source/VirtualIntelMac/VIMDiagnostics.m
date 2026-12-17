@@ -188,7 +188,7 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
                 if(bundledTools)appInfo[@"BundledGuestTools"]=bundledTools;
                 BOOL ok=WriteRecord(appInfo,[folder URLByAppendingPathComponent:@"App.plist"],&error);
                 NSArray *keys=@[@"Guest",@"CPUCount",@"MemoryMiB",@"DiskGiB",@"CPUBackend",@"X87Mode",
-                    @"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayMetalFXSharpness",@"DisplayRefreshRate",@"DynamicResolutionEnabled",
+                    @"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayMetalFXSharpness",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DynamicResolutionEnabled",
                     @"WindowsGPU",@"NeptuneBackend",
                     @"NetworkConnected",@"NetworkMode",@"BridgeInterface",
                     @"AudioEnabled",@"AudioOutputDevice",@"AudioInputDevice",

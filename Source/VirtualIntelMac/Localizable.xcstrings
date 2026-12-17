@@ -31660,6 +31660,78 @@
         }
       }
     },
+    "settings.scaling-filter.fsr1" : {
+      "comment" : "VIMMachineSettings.m / VIMMenuController.m: FSR 1.0 (EASU + RCAS)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FSR 1.0 (EASU + RCAS)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FSR 1.0（EASU + RCAS）"
+          }
+        }
+      }
+    },
+    "settings.fsr-sharpness" : {
+      "comment" : "VIMMachineSettings.m: FSR Sharpness:",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FSR Sharpness:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FSR锐化："
+          }
+        }
+      }
+    },
+    "settings.fsr-sharpness.label" : {
+      "comment" : "VIMMachineSettings.m: FSR Sharpness accessibility label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FSR Sharpness"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FSR锐化"
+          }
+        }
+      }
+    },
+    "settings.fsr-sharpness.help" : {
+      "comment" : "VIMMachineSettings.m: FSR Sharpness description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "0% = EASU only; higher values increase RCAS sharpening."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "0%仅启用EASU放大，调高可增强RCAS锐化。"
+          }
+        }
+      }
+    },
     "settings.metalfx-sharpness" : {
       "comment" : "VIMMachineSettings.m: MetalFX Sharpness:",
       "extractionState" : "manual",

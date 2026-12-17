@@ -160,6 +160,7 @@ static NSString *SessionKey(VIMMachine *machine) {return machine.configuration[@
 static VIMMetalScalingFilter VIMScalingFilterFromString(NSString *value) {
     if([value isEqual:@"nearest"])return VIMMetalScalingFilterNearest;
     if([value isEqual:@"metalfx"])return VIMMetalScalingFilterMetalFX;
+    if([value isEqual:@"fsr1"])return VIMMetalScalingFilterFSR1;
     return VIMMetalScalingFilterLinear;
 }
 static NSString *VIMOptionPath(NSString *path) { return [path stringByReplacingOccurrencesOfString:@"," withString:@",,"]; }
@@ -1534,6 +1535,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.displayView.softwareCursor=installerDisplay&&!openGLDirectDisplay;
     self.displayView.scalingFilter=VIMScalingFilterFromString(self.effectiveDisplayScalingFilter);
     self.displayView.metalFXSharpness=(float)VIMDisplayMetalFXSharpness(self.machine.editableConfiguration)/100.0f;
+    self.displayView.fsrSharpness=(float)VIMDisplayFSRSharpness(self.machine.editableConfiguration)/100.0f;
     self.status=[NSTextField labelWithString:VIMLocalized(@"session.starting", @"Starting…")];self.status.textColor=NSColor.secondaryLabelColor;
     self.guestStatus=[NSTextField labelWithString:self.machine.windowsGuest?[NSString stringWithFormat:VIMLocalized(@"session.waiting-for-os", @"Waiting for %@…"),VIMOperatingSystemName(self.machine.guest)]:VIMLocalized(@"session.waiting-for-macos", @"Waiting for macOS…")];
     self.guestStatus.textColor=NSColor.secondaryLabelColor;
@@ -5196,11 +5198,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     VIMSession *session=sessions[SessionKey(machine)];
     session.displayView.scalingFilter=VIMScalingFilterFromString(session.effectiveDisplayScalingFilter);
     session.displayView.metalFXSharpness=(float)VIMDisplayMetalFXSharpness(machine.editableConfiguration)/100.0f;
+    session.displayView.fsrSharpness=(float)VIMDisplayFSRSharpness(machine.editableConfiguration)/100.0f;
 }
 + (void)previewMetalFXSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
     if(!session)return;
     session.displayView.metalFXSharpness=(float)MAX(0,MIN(100,percent))/100.0f;
+}
++ (void)previewFSRSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine {
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(!session)return;
+    session.displayView.fsrSharpness=(float)MAX(0,MIN(100,percent))/100.0f;
 }
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine {
     VIMSession *session=sessions[SessionKey(machine)];
@@ -5224,7 +5232,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)changeDisplayScalingFilter:(NSMenuItem *)sender {
     NSString *filter=sender.representedObject;
-    if(![@[@"auto",@"linear",@"nearest",@"metalfx"] containsObject:filter])return;
+    if(![@[@"auto",@"linear",@"nearest",@"metalfx",@"fsr1"] containsObject:filter])return;
     NSError *error=nil;
     if(![self.machine saveSettings:@{@"DisplayScalingFilter":filter} error:&error]){VIMPresentError(error,self.window);return;}
     [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
@@ -5388,9 +5396,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         else self.tabletTrim=VIMConfiguredTabletTrim(editable,self.automaticTabletTrim);
     }
     if([keys containsObject:@"DisplayScalingFilter"]||[keys containsObject:@"DisplayMetalFXSharpness"]||
+       [keys containsObject:@"DisplayFSRSharpness"]||
        [keys containsObject:@"DisplayMode"]||[keys containsObject:@"RetinaEnabled"]) {
         self.displayView.scalingFilter=VIMScalingFilterFromString(self.effectiveDisplayScalingFilter);
         self.displayView.metalFXSharpness=(float)VIMDisplayMetalFXSharpness(editable)/100.0f;
+        self.displayView.fsrSharpness=(float)VIMDisplayFSRSharpness(editable)/100.0f;
     }
     if([keys containsObject:@"DisplayRefreshRate"]&&self.machine.windowsGuest) {
         [self syncWindowsRefreshRate];
