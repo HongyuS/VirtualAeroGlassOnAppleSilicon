@@ -50,11 +50,58 @@ cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WIN
 if errorlevel 1 exit /b 1
 
 echo --- Imports check ---
-dumpbin /imports "%OUT_EXE%" | findstr /I "\.dll"
-dumpbin /imports "%OUT_EXE%" | findstr /I "VCRUNTIME UCRTBASE api-ms-win-crt MSVCP" >nul
-if not errorlevel 1 (
-  echo error: non-static CRT dependency detected in %OUT_EXE%
+set "IMP_RAW=%TEMP%\vag_setup_x86.raw.imp"
+set "IMP_BODY=%TEMP%\vag_setup_x86.imp"
+set "CHECK_BIN=%OUT_EXE%"
+dumpbin /nologo /imports "%OUT_EXE%" > "%IMP_RAW%"
+if errorlevel 1 (
+  del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
+  echo error: dumpbin /imports failed for %OUT_EXE%
   exit /b 1
 )
+findstr /V /B /C:"Dump of file " "%IMP_RAW%" > "%IMP_BODY%"
+if errorlevel 1 (
+  del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
+  echo error: failed to extract import table body for %OUT_EXE%
+  exit /b 1
+)
+findstr /I /L ".dll" "%IMP_BODY%"
+call :check_forbidden "api-ms-win- ext-ms-win- VCRUNTIME UCRTBASE MSVCP MSVCR CONCRT VCCORLIB" || goto :imp_fail
+call :check_forbidden "OneCore mincore WindowsApp WakeByAddress WaitOnAddress CreateFile2" || goto :imp_fail
+call :check_forbidden "GetSystemTimePreciseAsFileTime DiscardVirtualMemory VirtualAlloc2 SetThreadDescription" || goto :imp_fail
+call :check_forbidden "AddDllDirectory RemoveDllDirectory SetDefaultDllDirectories" || goto :imp_fail
+del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
+
+set "PE_VALIDATOR=%REPO%\Source\scripts\win7_pe_validation.py"
+set "PY_CMD="
+if exist "%PE_VALIDATOR%" (
+  python -c "import sys; raise SystemExit(0 if sys.version_info[0]==3 else 1)" >nul 2>&1
+  if not errorlevel 1 set "PY_CMD=python"
+)
+if exist "%PE_VALIDATOR%" if not defined PY_CMD (
+  py -3 -c "import sys; raise SystemExit(0 if sys.version_info[0]==3 else 1)" >nul 2>&1
+  if not errorlevel 1 set "PY_CMD=py -3"
+)
+if defined PY_CMD (
+  %PY_CMD% "%PE_VALIDATOR%" --file "%OUT_EXE%" --role setup --arch x86
+  if errorlevel 1 exit /b 1
+)
 echo SETUP_BUILD_OK
+exit /b 0
+
+:imp_fail
+del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
+exit /b 1
+
+:check_forbidden
+findstr /I /L "%~1" "%IMP_BODY%" >nul
+if errorlevel 2 (
+  echo error: findstr failed while checking imports for %CHECK_BIN%
+  exit /b 1
+)
+if not errorlevel 1 (
+  echo error: forbidden non-Win7-SP1 or dynamic CRT dependency detected in %CHECK_BIN%:
+  findstr /I /L "%~1" "%IMP_BODY%"
+  exit /b 1
+)
 exit /b 0

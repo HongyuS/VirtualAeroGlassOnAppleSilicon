@@ -49,8 +49,8 @@ From an x64 or ARM64 PowerShell prompt at the repository root:
 What this script does automatically:
 1. Clones `viogpu-wddm` and `mesa` at their pinned commits and applies the Windows 7 patches.
 2. Compiles **both x64 and x86 (Win32)** `viogpu3d.sys` (KMD), `viogpuap.exe`, and `vgpusrv.exe` via MSBuild (`Win10 Release | x64` and `Win32`; for 32-bit KMD linkage on WDK 26100+, the script automatically resolves or extracts WDK `10.0.22621.0` `km\x86` libraries side-by-side, or accepts `-Wdk22621KmX86`).
-3. Compiles x64 `neptune_umd.dll` and x86 `neptune_umd_x86.dll` via Meson + Ninja with static CRT (`-Db_vscrt=mt`) and WDK headers, and verifies via `dumpbin /imports` and `dumpbin /exports` that there are no UCRT/VCRUNTIME dependencies (required for stock Windows 7 SP1).
-4. Compiles both x64 `vag-agent.exe` and x86 `vag-agent-x86.exe` (plus `d3dprobe.exe` when `-BuildProbe` is passed) with static `/MT` and verifies static CRT imports.
+3. Compiles x64 `neptune_umd.dll` and x86 `neptune_umd_x86.dll` via Meson + Ninja with static CRT (`-Db_vscrt=mt`), Windows 7 target (`-Dmin-windows-version=7`, disabling Mesa's Windows 8+ `synchronization.lib` / `api-ms-win-core-synch-l1-2-0.dll` futex imports), and WDK headers, and validates all built PE binaries (`viogpu3d.sys`, `viogpuap.exe`, `vgpusrv.exe`, `neptune_umd*.dll`, `vag-agent*.exe`, `Setup.exe`, `d3dprobe.exe`) via [`win7_pe_validation.py`](../Source/scripts/win7_pe_validation.py) against stock Windows 7 SP1 import/export/architecture rules.
+4. Compiles both x64 `vag-agent.exe` and x86 `vag-agent-x86.exe`, `Setup.exe` (x86), and optional `d3dprobe.exe` (when `-BuildProbe` is passed) with static `/MT` and validates every binary with the Windows 7 SP1 PE import gate.
 5. Stages both `Source/Build/Win7-Drivers/pkg58200/` (x64, `viogpu3d.inf`, `Inf2Cat /os:7_X64`) and `Source/Build/Win7-Drivers/pkg58200-x86/` (x86, `viogpu3d_x86.inf`, `Inf2Cat /os:7_X86`), updates `DriverVer`, validates the signing certificate against Windows 7 X.509 constraints (`Win7DriverSigning.ps1`), and signs + verifies both catalogs (`/fd sha1`) with the same certificate.
 
 Optional signing parameters:
@@ -103,7 +103,7 @@ python3 Source/scripts/build-win7-guest-tools-iso.py \
   --output Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso
 ```
 
-The script automatically validates the X.509 certificate chain embedded in both x64 and x86 `viogpu3d.cat` files via [`win7_cert_validation.py`](../Source/scripts/win7_cert_validation.py) (failing closed on malformed `CA:TRUE` leaf certs or x64/x86 signer mismatch), stages the public driver certificate(s) (`cert/WDKTestCert.cer` for self-signed certs, or `cert/root/` + `cert/publisher/` for multi-cert chains), bundles `Setup.exe`, `InstallTools.bat`, `InstallTLSFix.bat`, and trusted Root CA certificates (`certs/root_*.cer`, sourced from `--root-certs` or macOS `/etc/ssl/cert.pem`, or omitted with `--no-root-certs`), and writes `GuestToolsVersion.json` metadata when `--version-json-out` is passed.
+The script automatically validates the X.509 certificate chain embedded in both x64 and x86 `viogpu3d.cat` files via [`win7_cert_validation.py`](../Source/scripts/win7_cert_validation.py) (failing closed on malformed `CA:TRUE` leaf certs or x64/x86 signer mismatch), validates every staged Windows PE binary (`.dll`, `.exe`, `.sys`) against Windows 7 SP1 import/export/architecture rules via [`win7_pe_validation.py`](../Source/scripts/win7_pe_validation.py) (failing closed on any `api-ms-win-*` / dynamic CRT / Win8+ imports before generating the ISO), stages the public driver certificate(s) (`cert/WDKTestCert.cer` for self-signed certs, or `cert/root/` + `cert/publisher/` for multi-cert chains), bundles `Setup.exe`, `InstallTools.bat`, `InstallTLSFix.bat`, and trusted Root CA certificates (`certs/root_*.cer`, sourced from `--root-certs` or macOS `/etc/ssl/cert.pem`, or omitted with `--no-root-certs`), and writes `GuestToolsVersion.json` metadata when `--version-json-out` is passed.
 
 ### 3.3 Build & Package `Virtual Aero Glass.app`
 ```bash
@@ -126,7 +126,8 @@ python3 Source/scripts/build-app --configuration Release \
 
 ## 4. Troubleshooting Notes
 
-- **Missing UCRT on Windows 7 SP1**: Stock Windows 7 lacks Windows 10 Universal CRT (`api-ms-win-crt-*.dll`). Every Windows guest binary (`neptune_umd.dll`, `neptune_umd_x86.dll`, `vag-agent.exe`, `vag-agent-x86.exe`, `d3dprobe.exe`) **must** be linked with `/MT` (`-Db_vscrt=mt` in Meson).
+- **Missing UCRT on Windows 7 SP1**: Stock Windows 7 lacks Windows 10 Universal CRT (`api-ms-win-crt-*.dll`). Every Windows guest binary (`neptune_umd.dll`, `neptune_umd_x86.dll`, `vag-agent.exe`, `vag-agent-x86.exe`, `Setup.exe`, `d3dprobe.exe`) **must** be linked with `/MT` (`-Db_vscrt=mt` in Meson).
+- **Missing `WakeByAddressAll` / `api-ms-win-core-synch-l1-2-0.dll` on Windows 7 SP1**: Upstream Mesa defaults `min-windows-version` to `8`, which links `synchronization.lib` (`WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll`, Windows 8+). Any Meson configuration for Windows 7 SP1 **must** pass `-Dmin-windows-version=7` (enforced by `build-win7-drivers.ps1` and guarded fail-closed by `win7_pe_validation.py` in `build-win7-drivers.ps1`, `pack-driver.ps1`, and `build-win7-guest-tools-iso.py`).
 - **`Inf2Cat` date rejection**: `Inf2Cat.exe` fails if `DriverVer` in `viogpu3d.inf` is ahead of the build host's UTC clock. `build-win7-drivers.ps1` and `pack-driver.ps1` default to the current UTC date.
 - **Ad-hoc signed `.app` Gatekeeper prompt**: Builds signed with `--signing-identity -` (without a Developer ID certificate) may trigger macOS quarantine warnings when downloaded. Clear quarantine attributes once with:
   ```bash

@@ -16,6 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from win7_cert_validation import CertValidationError, ValidatedCertChain, validate_catalog_file
+from win7_pe_validation import validate_iso_staging_dir
 
 REQUIRED_DRIVER_FILES = (
     'viogpu3d.sys',
@@ -339,6 +340,13 @@ def main() -> int:
             stage / 'cert',
             x86_cat_path=x86_cat,
         )
+
+        # Fail closed on any Win8+ / dynamic CRT / wrong-arch / missing-export PE staged for Win7 SP1.
+        pe_results = validate_iso_staging_dir(stage)
+        for pe_info in pe_results:
+            rel_pe = Path(pe_info['path']).relative_to(stage).as_posix()
+            for warn in pe_info.get('warnings', ()):
+                print(f'[WARN] {rel_pe}: {warn}', file=sys.stderr)
 
         if root_cert_source is not None:
             root_cert_count = stage_root_certs(root_cert_source, stage / 'certs')

@@ -37,6 +37,7 @@ def _load_module(name: str, path: Path):
 
 GEN_MOD = _load_module('generate_win7_test_cert', SCRIPT_DIR / 'generate-win7-test-cert.py')
 ISO_MOD = _load_module('build_win7_guest_tools_iso', SCRIPT_DIR / 'build-win7-guest-tools-iso.py')
+PE_TEST_MOD = _load_module('test_win7_pe_imports', Path(__file__).resolve().parent / 'test_win7_pe_imports.py')
 
 
 def _openssl(*args: str, env: dict[str, str] | None = None, bin_path: str = 'openssl') -> None:
@@ -544,6 +545,36 @@ class Win7DriverSigningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
 
+            def _stub_pe(fname: str, x86: bool) -> bytes:
+                arch = 'x86' if (x86 or fname == 'neptune_umd_x86.dll') else 'x64'
+                if fname == 'viogpu3d.sys':
+                    return PE_TEST_MOD.build_synthetic_pe(
+                        arch=arch,
+                        subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                        imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag'], 'HAL.dll': ['KeQueryPerformanceCounter']},
+                    )
+                if fname in ('neptune_umd.dll', 'neptune_umd_x86.dll'):
+                    return PE_TEST_MOD.build_synthetic_pe(
+                        arch=arch,
+                        imports={
+                            'KERNEL32.dll': ['SwitchToThread'],
+                            'USER32.dll': ['EnumDisplayDevicesA'],
+                            'GDI32.dll': ['CreateDCA'],
+                        },
+                        exports=PE_TEST_MOD.UMD_EXPORTS,
+                    )
+                if fname == 'vgpusrv.exe':
+                    return PE_TEST_MOD.build_synthetic_pe(
+                        arch=arch,
+                        imports={'KERNEL32.dll': ['ExitProcess'], 'ADVAPI32.dll': ['SetServiceStatus']},
+                    )
+                if fname == 'viogpuap.exe':
+                    return PE_TEST_MOD.build_synthetic_pe(
+                        arch=arch,
+                        imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': ['SetDisplayConfig'], 'GDI32.dll': ['D3DKMTEscape']},
+                    )
+                raise AssertionError(f'Unexpected driver file {fname}')
+
             def make_pkg(pkg_dir: Path, cat_src: Path, x86: bool) -> None:
                 pkg_dir.mkdir(parents=True, exist_ok=True)
                 files = ISO_MOD.REQUIRED_DRIVER_FILES_X86 if x86 else ISO_MOD.REQUIRED_DRIVER_FILES
@@ -553,12 +584,24 @@ class Win7DriverSigningTests(unittest.TestCase):
                     elif fname == 'viogpu3d.inf':
                         (pkg_dir / fname).write_text('[Version]\nDriverVer=12/17/2026,8.17.1.99999\n', encoding='ascii')
                     else:
-                        (pkg_dir / fname).write_bytes(b'MZ' + b'\0' * 128)
+                        (pkg_dir / fname).write_bytes(_stub_pe(fname, x86=x86))
 
             agent64 = td / 'vag-agent.exe'
             agent86 = td / 'vag-agent-x86.exe'
-            agent64.write_bytes(b'MZ' + b'\0' * 128)
-            agent86.write_bytes(b'MZ' + b'\0' * 128)
+            agent64.write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x64',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    imports={'KERNEL32.dll': ['ExitProcess'], 'WINHTTP.dll': ['WinHttpOpen']},
+                )
+            )
+            agent86.write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    imports={'KERNEL32.dll': ['ExitProcess'], 'WINHTTP.dll': ['WinHttpOpen']},
+                )
+            )
 
             # 1. Broken Issue #21 cert -> ISO build MUST fail closed and not emit output ISO
             bk, bc = _make_self_signed(
