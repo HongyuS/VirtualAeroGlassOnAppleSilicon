@@ -36,12 +36,12 @@ CROSSOVER_3X = Path(
     "/Applications/CrossOver Preview.app/Contents/SharedSupport/CrossOver/lib/apple_gptk3/external/D3DMetal.framework"
 )
 UTM_3X = Path("/Applications/UTM.app/Contents/Frameworks/D3DMetal.framework")
-APPLE_4B4_DMG = Path(
-    os.environ.get(
-        "VAG_D3DMETAL_TEST_DMG",
-        str(Path.home() / "Downloads/Evaluation_environment_for_Windows_games_4.0_beta_4.dmg"),
-    )
-)
+_ENV_D3DMETAL_DMG = (
+    os.environ.get("VAG_D3DMETAL_DMG")
+    or os.environ.get("VAG_D3DMETAL_TEST_DMG")
+    or ""
+).strip()
+APPLE_4B4_DMG = Path(_ENV_D3DMETAL_DMG).expanduser() if _ENV_D3DMETAL_DMG else None
 
 LIB_CANDIDATES = [
     SOURCE / "Build/GPU-arm64/lib/libd3dmetal-native.dylib",
@@ -411,8 +411,12 @@ class D3DMetalManagerTests(unittest.TestCase):
         if CROSSOVER_3X.is_dir():
             self.assertIn(str(CROSSOVER_3X), invalid_paths)
 
-    @unittest.skipUnless(APPLE_4B4_DMG.is_file(), "Apple 4.0b4 DMG not present in ~/Downloads")
+    @unittest.skipUnless(
+        APPLE_4B4_DMG is not None and APPLE_4B4_DMG.is_file(),
+        "Set VAG_D3DMETAL_DMG to a local Apple D3DMetal 4.0b4+ DMG to run DMG import test",
+    )
     def test_dmg_readonly_import_and_zero_leftover_mounts(self) -> None:
+        assert APPLE_4B4_DMG is not None
         before_mounts = hdiutil_attached_images()
         with tempfile.TemporaryDirectory(prefix="vag-d3dm-dmg-import-") as td:
             dest_dir = Path(td) / "Runtime"

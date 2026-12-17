@@ -34,8 +34,30 @@ if (-not $KmdPath) {
     $KmdPath = Join-Path $Repo 'Source\Build\GPU-src\viogpu-wddm\viogpu3d\objfre_win10_amd64\amd64\viogpu3d.sys'
   }
 }
-if (-not $Umd64Path) { $Umd64Path = 'C:\Dev\build\mesa-win7-x64\src\virtio\neptune\triton\neptune_umd.dll' }
-if (-not $Umd86Path) { $Umd86Path = 'C:\Dev\build\mesa-win7-x86\src\virtio\neptune\triton\neptune_umd.dll' }
+if (-not $Umd64Path) {
+  if ($env:VAG_UMD64_PATH) {
+    $Umd64Path = $env:VAG_UMD64_PATH
+  } else {
+    $umd64Candidates = @(
+      (Join-Path $Repo 'Source\Build\CI-Win7-Work\build\mesa-win7-x64\src\virtio\neptune\triton\neptune_umd.dll'),
+      (Join-Path $Repo 'Source\Build\GPU-src\mesa\build-win7-x64\src\virtio\neptune\triton\neptune_umd.dll'),
+      (Join-Path $SrcDir 'neptune_umd.dll')
+    )
+    $Umd64Path = $umd64Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+  }
+}
+if (-not $Umd86Path) {
+  if ($env:VAG_UMD86_PATH) {
+    $Umd86Path = $env:VAG_UMD86_PATH
+  } else {
+    $umd86Candidates = @(
+      (Join-Path $Repo 'Source\Build\CI-Win7-Work\build\mesa-win7-x86\src\virtio\neptune\triton\neptune_umd.dll'),
+      (Join-Path $Repo 'Source\Build\GPU-src\mesa\build-win7-x86\src\virtio\neptune\triton\neptune_umd.dll'),
+      (Join-Path $SrcDir 'neptune_umd_x86.dll')
+    )
+    $Umd86Path = $umd86Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+  }
+}
 
 New-Item -ItemType Directory -Force -Path $OutPkgDir | Out-Null
 $infName = if ($Arch -eq 'x86') { 'viogpu3d_x86.inf' } else { 'viogpu3d.inf' }
@@ -47,15 +69,19 @@ Copy-Item -Force $infSrc (Join-Path $OutPkgDir 'viogpu3d.inf')
 Copy-Item -Force $KmdPath (Join-Path $OutPkgDir 'viogpu3d.sys')
 
 if ($Umd64Path -and (Test-Path $Umd64Path)) {
-  $dst64 = Join-Path $SrcDir 'neptune_umd.dll'
-  if ((Resolve-Path $Umd64Path).Path -ne $dst64) {
-    Copy-Item -Force $Umd64Path $dst64
+  New-Item -ItemType Directory -Force -Path $SrcDir | Out-Null
+  $dst64 = [System.IO.Path]::GetFullPath((Join-Path $SrcDir 'neptune_umd.dll'))
+  $src64 = [System.IO.Path]::GetFullPath((Resolve-Path $Umd64Path).Path)
+  if ($src64 -ne $dst64) {
+    Copy-Item -Force $src64 $dst64
   }
 }
 if ($Umd86Path -and (Test-Path $Umd86Path)) {
-  $dst86 = Join-Path $SrcDir 'neptune_umd_x86.dll'
-  if ((Resolve-Path $Umd86Path).Path -ne $dst86) {
-    Copy-Item -Force $Umd86Path $dst86
+  New-Item -ItemType Directory -Force -Path $SrcDir | Out-Null
+  $dst86 = [System.IO.Path]::GetFullPath((Join-Path $SrcDir 'neptune_umd_x86.dll'))
+  $src86 = [System.IO.Path]::GetFullPath((Resolve-Path $Umd86Path).Path)
+  if ($src86 -ne $dst86) {
+    Copy-Item -Force $src86 $dst86
   }
 }
 if ($Arch -eq 'x86') {

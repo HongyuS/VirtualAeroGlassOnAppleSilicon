@@ -7,7 +7,7 @@ Diagnostic tools and test harness for the Windows 7 x64 & x86 WDDM display drive
 ### `d3dprobe.cpp`
 Directly exercises the display driver from a controlled Win7 process: DXGI adapter enumeration, D3D9Ex (`Direct3DCreate9Ex` / `GetDeviceCaps` / `CreateDeviceEx`), D3D10.0, D3D10.1 (`SetExceptionMode`, shared textures), D3D11, WinSAT store, and DWM composition state. Each step runs inside its own SEH frame and logs to stdout, `%TEMP%\d3dprobe.txt`, and the KMD `VIOGPU_LOG` escape (`0x403`).
 
-Build (VMPal Windows 11 on ARM build VM, static `/MT` for bare Win7):
+Build (Windows 11 ARM64/x64 build VM, static `/MT` for bare Win7):
 ```cmd
 cl /nologo /utf-8 /MT /O2 /W3 /EHsc /D_WIN32_WINNT=0x0601 ^
    d3dprobe.cpp /Fe:d3dprobe.exe ^
@@ -40,7 +40,7 @@ For full DirectX 8 / 9 / 9Ex / 10 / 10.1 / 11 / DXGI conformance testing across 
 | `win7-agent.ps1` | PowerShell 2.0-compatible Win7 guest agent (exec, file upload/download, driver package installation, structured exit code & boot ID reporting) |
 | `install-win7-agent.ps1` | Registers `win7-agent.ps1` as a persistent elevated `ONLOGON` Scheduled Task (`VAGWin7Agent`) and optionally trusts `wdk-test.cer` |
 | `win7-ctl.py` | Unified 3-channel host CLI (`status`, `screenshot`, `click`, `key`, `type`, `exec`, `stage-pkg`, `install-pkg`, `wait-agent`, `logs`, `collect`) |
-| `build-kmd.cmd` | Builds `viogpu3d.sys` via MSBuild inside the VMPal build VM |
+| `build-kmd.cmd` | Builds `viogpu3d.sys` via MSBuild inside a Windows 11 ARM64/x64 build VM or Windows CI |
 | `pack-driver.ps1` | Packages `viogpu3d.inf` + KMD + x64/x86 UMD + services, runs `Inf2Cat` (`/os:7_X64` or `/os:7_X86`), and signs with `WDKTestCert` (see `Source/scripts/build-win7-drivers.ps1` for full dual-arch builds) |
 | `capture-dwm-debug.ps1` | Captures `OutputDebugString` via DBWIN while restarting `uxsms` |
 | `kmt-probe.ps1` | Calls `D3DKMTOpenAdapterFromHdc` and `D3DKMTQueryAdapterInfo` per info type |

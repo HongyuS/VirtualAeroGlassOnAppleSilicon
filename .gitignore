@@ -15,3 +15,11 @@ xcuserdata/
 DerivedData/
 Source/Build/
 .agents/
+
+# Local QA benchmark ISOs, OS/disk images, and signing keys (never commit)
+*.iso
+*.dmg
+*.pfx
+*.p12
+*.cer
+Benchmarks/

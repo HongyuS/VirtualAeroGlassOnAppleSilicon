@@ -1,5 +1,5 @@
 @echo off
-rem Build viogpu3d.sys (and helper EXEs) via MSBuild (inside VMPal "Windows 11 on ARM" VM or x64 Windows CI).
+rem Build viogpu3d.sys (and helper EXEs) via MSBuild (Windows 11 ARM64/x64 build VM or Windows CI).
 rem Usage: build-kmd.cmd <minor-version> [x64|x86]   e.g. build-kmd.cmd 58147 x86
 setlocal enabledelayedexpansion
 if "%~1"=="" (echo usage: build-kmd.cmd MINOR [x64^|x86] ^(e.g. 58147^) & exit /b 2)
@@ -35,9 +35,19 @@ set "EXTRA_PROPS="
 if /I "%HOST_ARCH%"=="ARM64" set "EXTRA_PROPS=/p:SkipPackageVerification=true /p:ApiValidator_Enable=false"
 
 if /I "%ARCH%"=="x86" (
-  if not defined WDK22621_KM_X86 set "WDK22621_KM_X86=C:\Dev\wdk-22621\kit\Windows Kits\10\Lib\10.0.22621.0\km\x86"
+  if not defined WDK22621_KM_X86 (
+    if exist "!ProgramFiles(x86)!\Windows Kits\10\Lib\10.0.22621.0\km\x86\displib.lib" (
+      set "WDK22621_KM_X86=!ProgramFiles(x86)!\Windows Kits\10\Lib\10.0.22621.0\km\x86"
+    ) else if exist "!REPO!\Source\Build\CI-Win7-Work\wdk-22621\km\x86\displib.lib" (
+      set "WDK22621_KM_X86=!REPO!\Source\Build\CI-Win7-Work\wdk-22621\km\x86"
+    )
+  )
+  if not defined WDK22621_KM_X86 (
+    echo error: WDK 10.0.22621.0 km\x86 libs ^(displib.lib^) not found in Windows Kits or "!REPO!\Source\Build\CI-Win7-Work\wdk-22621\km\x86". Set WDK22621_KM_X86.
+    exit /b 1
+  )
   if not exist "!WDK22621_KM_X86!\displib.lib" (
-    echo error: WDK 22621 km\x86 libs not found at !WDK22621_KM_X86!
+    echo error: WDK 22621 km\x86 libs not found at "!WDK22621_KM_X86!"
     exit /b 1
   )
   "%MSB%" "%VIOGPU_SRC%\VirtIO\VirtioLib.vcxproj" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:_BUILD_MINOR_VERSION_=%MINOR% /p:TargetPlatformVersion_CO=10.0.26100.0 /v:m /nologo
