@@ -98,17 +98,55 @@ static inline NSSize VIMRequestedWindowsGuestPixelSize(NSSize view, CGFloat fact
     return VIMRequestedWindowsGuestPixelSizeWithin(view,factor,3840.0,2160.0);
 }
 
-// Quantize host backing scale factor to Windows 7/Vista supported DPI scaling
-// presets (100%, 125%, 150%; LogPixels 96 / 120 / 144).
+// Maximum Retina pixel/DPI scale cleanly supported by each Windows guest.
+// Windows Vista / 7 ship full native Aero assets & cursors up to 150% (1.5x);
+// custom 200% breaks legacy Win7 chrome & cursors. Future Windows 10/11
+// guests cleanly support full 2.0x (200% DPI).
+static inline CGFloat VIMWindowsMaxRetinaScaleForGuest(NSString *guest) {
+    if([guest isEqual:@"vista"]||[guest isEqual:@"win7"])return 1.5;
+    return 2.0;
+}
+static inline CGFloat VIMWindowsEffectiveRetinaScale(NSString *guest, BOOL retinaEnabled, CGFloat hostBackingScale) {
+    if(!retinaEnabled)return 1.0;
+    CGFloat backing=(isfinite(hostBackingScale)&&hostBackingScale>1.0)?hostBackingScale:1.0;
+    if(backing<=1.0)return 1.0;
+    return MIN(backing,VIMWindowsMaxRetinaScaleForGuest(guest));
+}
+// Quantize effective Windows scale factor to supported Windows DPI scaling
+// presets (100% / 125% / 150% / 200%; LogPixels 96 / 120 / 144 / 192).
+// Win7/Vista callers pass VIMWindowsEffectiveRetinaScale (capped at 1.5 -> 150% / 144).
 static inline uint32_t VIMWindowsScalePercentForBackingScale(CGFloat factor) {
     if(!isfinite(factor)||factor<=1.125)return 100u;
     if(factor<=1.375)return 125u;
-    return 150u;
+    if(factor<=1.75)return 150u;
+    return 200u;
 }
 static inline uint32_t VIMWindowsLogPixelsForScalePercent(uint32_t percent) {
+    if(percent>=175u)return 192u;
     if(percent>=138u)return 144u;
     if(percent>=113u)return 120u;
     return 96u;
+}
+static inline uint32_t VIMWindowsDesiredDPI(NSString *guest, BOOL retinaEnabled, CGFloat hostBackingScale) {
+    CGFloat effective=VIMWindowsEffectiveRetinaScale(guest,retinaEnabled,hostBackingScale);
+    return VIMWindowsLogPixelsForScalePercent(VIMWindowsScalePercentForBackingScale(effective));
+}
+static inline BOOL VIMWindowsRetinaEnabled(NSDictionary *configuration) {
+    if(![configuration isKindOfClass:NSDictionary.class])return NO;
+    id retinaVal=configuration[@"RetinaEnabled"];
+    if([retinaVal isKindOfClass:NSNumber.class])return [retinaVal boolValue];
+    id mode=configuration[@"DisplayMode"];
+    return [mode isKindOfClass:NSString.class]&&![mode isEqual:@"scaled"];
+}
+static inline NSString *VIMWindowsDisplayMode(NSDictionary *configuration) {
+    return VIMWindowsRetinaEnabled(configuration)?@"space":@"scaled";
+}
+static inline CGFloat VIMEffectiveBackingScale(NSWindow *window) {
+    NSScreen *screen=window.screen;
+    CGFloat scale=screen?window.backingScaleFactor:0;
+    if(scale<=0)scale=screen.backingScaleFactor;
+    if(scale<=0)scale=NSScreen.mainScreen.backingScaleFactor;
+    return scale>0?scale:1.0;
 }
 
 // Normalize a window's logical Auto-Fit target size in AppKit points.
@@ -199,9 +237,20 @@ static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outM
     return periodNs;
 }
 
+static inline NSString *VIMDefaultDisplayRefreshRate(NSDictionary *configuration) {
+    if([configuration isKindOfClass:NSDictionary.class]&&[configuration[@"Guest"] isEqual:@"win7"])return @"60";
+    return @"auto";
+}
+static inline NSString *VIMDisplayRefreshRatePreference(NSDictionary *configuration) {
+    if([configuration isKindOfClass:NSDictionary.class]) {
+        NSString *pref=configuration[@"DisplayRefreshRate"];
+        if([pref isKindOfClass:NSString.class]&&pref.length)return pref;
+    }
+    return VIMDefaultDisplayRefreshRate(configuration);
+}
 static inline uint32_t VIMConfiguredRefreshRateMHz(NSDictionary *configuration, NSScreen *screen) {
-    NSString *pref=configuration[@"DisplayRefreshRate"];
-    if([pref isKindOfClass:NSString.class]&&![pref isEqual:@"auto"]) {
+    NSString *pref=VIMDisplayRefreshRatePreference(configuration);
+    if(![pref isEqual:@"auto"]) {
         NSInteger hz=pref.integerValue;
         if(hz>=24&&hz<=240)return (uint32_t)hz*1000u;
     }

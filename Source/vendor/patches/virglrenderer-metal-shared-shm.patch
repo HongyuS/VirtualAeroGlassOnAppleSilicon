@@ -70,6 +70,260 @@ index 4a3200c..86600a2 100644
     uint64_t context_id;
     /* followed by `byte_size` bytes of payload */
  };
+diff --git a/src/neptune/npt_common.c b/src/neptune/npt_common.c
+index 81a93a8..f219cda 100644
+--- a/src/neptune/npt_common.c
++++ b/src/neptune/npt_common.c
+@@ -17,6 +17,7 @@
+ static const struct debug_named_value npt_debug_options[] = {
+    { "profile",     NPT_DEBUG_PROFILE,     "Enable host-side profiling" },
+    { "fence_trace", NPT_DEBUG_FENCE_TRACE, "Per-frame fence/queue trace" },
++   { "shared",      NPT_DEBUG_SHARED,      "Log every shared texture export/open" },
+    DEBUG_NAMED_VALUE_END
+ };
+ 
+diff --git a/src/neptune/npt_common.h b/src/neptune/npt_common.h
+index f098cb0..8a5fb7c 100644
+--- a/src/neptune/npt_common.h
++++ b/src/neptune/npt_common.h
+@@ -55,6 +55,8 @@ enum npt_debug_flags {
+     * poll completion (with the actual poll_us).  Attributes guest-side
+     * wsi_us stalls to real GPU work vs virtio fence propagation. */
+    NPT_DEBUG_FENCE_TRACE = 1 << 1,
++   /* Per-open / per-export shared-texture trace (noisy on window resize). */
++   NPT_DEBUG_SHARED      = 1 << 2,
+ };
+ 
+ /* uint16_t (not enum) so the protocol generator can emit new tags
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index eec0f73..a2677fe 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -94,6 +94,94 @@ npt_context_free_detached_resource(struct npt_resource *res)
+    npt_resource_free(res);
+ }
+ 
++/* Caller holds resource_mutex. Lazily maps imported SHM resources on first
++ * CPU access (shared-texture opens only need res->u.fd and never touch u.data). */
++static bool
++npt_resource_ensure_mapped_locked(struct npt_resource *res)
++{
++   if (res->fd_type != VIRGL_RESOURCE_FD_SHM || res->u.data)
++      return true;
++   if (res->u.fd < 0 || !res->size)
++      return false;
++   void *data = mmap(NULL, res->size, PROT_READ | PROT_WRITE, MAP_SHARED,
++                     res->u.fd, 0);
++   if (data == MAP_FAILED)
++      return false;
++   res->u.data = data;
++   return true;
++}
++
++struct npt_resource *
++npt_context_get_resource(struct npt_context *ctx, uint32_t res_id)
++{
++   mtx_lock(&ctx->resource_mutex);
++   const struct hash_entry *entry =
++      _mesa_hash_table_search(ctx->resource_table, &res_id);
++   struct npt_resource *res = likely(entry) ? entry->data : NULL;
++   if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM && !res->u.data)
++      npt_resource_ensure_mapped_locked(res);
++   mtx_unlock(&ctx->resource_mutex);
++
++   return res;
++}
++
++static uint64_t
++npt_monotonic_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++int
++npt_context_wait_dup_resource_fd(struct npt_context *ctx,
++                                 uint32_t res_id,
++                                 enum virgl_resource_fd_type expected_type,
++                                 uint32_t timeout_ms,
++                                 bool *out_found,
++                                 int *out_type)
++{
++   const uint64_t slice_ns = 10ull * 1000 * 1000;
++   const uint64_t deadline_ns =
++      npt_monotonic_ns() + (uint64_t)timeout_ms * 1000000ull;
++   const struct npt_ring *self = npt_ring_current();
++   int dup_fd = -1;
++   bool found = false;
++   int found_type = -1;
++
++   mtx_lock(&ctx->resource_mutex);
++   struct hash_entry *entry =
++      _mesa_hash_table_search(ctx->resource_table, &res_id);
++   if (!entry && timeout_ms > 0) {
++      ctx->resource_waiters++;
++      while (!entry && !ctx->cs_fatal_error && (!self || self->started)) {
++         uint64_t now = npt_monotonic_ns();
++         if (now >= deadline_ns)
++            break;
++         uint64_t rem = deadline_ns - now;
++         npt_cnd_wait_rel_ns(&ctx->resource_cond, &ctx->resource_mutex,
++                             rem < slice_ns ? rem : slice_ns);
++         entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
++      }
++      ctx->resource_waiters--;
++   }
++
++   if (entry) {
++      struct npt_resource *res = entry->data;
++      found = true;
++      found_type = (int)res->fd_type;
++      if (res->fd_type == expected_type && res->u.fd >= 0)
++         dup_fd = dup(res->u.fd);
++   }
++   mtx_unlock(&ctx->resource_mutex);
++
++   if (out_found)
++      *out_found = found;
++   if (out_type)
++      *out_type = found_type;
++   return dup_fd;
++}
++
+ struct npt_resource *
+ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
+ {
+@@ -101,7 +189,8 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
+    const struct hash_entry *entry =
+       _mesa_hash_table_search(ctx->resource_table, &res_id);
+    struct npt_resource *res = entry ? entry->data : NULL;
+-   if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM && res->u.data)
++   if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM &&
++       npt_resource_ensure_mapped_locked(res) && res->u.data)
+       res->pin_count++;
+    else
+       res = NULL;
+@@ -1142,6 +1231,9 @@ npt_context_create(uint32_t ctx_id,
+ 
+    if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
+       goto err_resource_mutex;
++   if (cnd_init(&ctx->resource_cond) != thrd_success)
++      goto err_resource_cond;
++   ctx->resource_waiters = 0;
+ 
+    ctx->resource_table = _mesa_hash_table_create(NULL, hash_uint32, equal_uint32);
+    if (!ctx->resource_table)
+@@ -1238,6 +1330,8 @@ err_pending_blob_table:
+ err_pending_blob_mutex:
+    _mesa_hash_table_destroy(ctx->resource_table, NULL);
+ err_resource_table:
++   cnd_destroy(&ctx->resource_cond);
++err_resource_cond:
+    mtx_destroy(&ctx->resource_mutex);
+ err_resource_mutex:
+    cnd_destroy(&ctx->wait_ring.cond);
+@@ -1319,6 +1413,7 @@ npt_context_destroy(struct npt_context *ctx)
+    mtx_destroy(&ctx->heap_import_mutex);
+ 
+    _mesa_hash_table_destroy(ctx->resource_table, npt_context_free_resource);
++   cnd_destroy(&ctx->resource_cond);
+    mtx_destroy(&ctx->resource_mutex);
+ 
+    if (ctx->sync_maps.count)
+@@ -1774,6 +1869,8 @@ npt_context_create_resource(struct npt_context *ctx,
+          return false;
+       }
+       _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
++      if (ctx->resource_waiters > 0)
++         cnd_broadcast(&ctx->resource_cond);
+       mtx_unlock(&ctx->resource_mutex);
+ 
+       /* CACHED, not WC: the host maps these pages write-back, so a WC
+@@ -1867,15 +1964,11 @@ npt_context_import_resource(struct npt_context *ctx,
+    res->size = size;
+ 
+    /* Defer fd ownership until the hash-table insert succeeds: on
+-    * duplicate-id rejection the caller still owns the original fd. */
++    * duplicate-id rejection the caller still owns the original fd.
++    * SHM imports are mapped lazily on first u.data access; shared-texture
++    * opens (SHARED_OPEN_RES) only dup u.fd for the D3D library. */
+    switch (fd_type) {
+    case VIRGL_RESOURCE_FD_SHM:
+-      res->u.data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+-      if (res->u.data == MAP_FAILED) {
+-         free(res);
+-         return false;
+-      }
+-      break;
+    case VIRGL_RESOURCE_FD_DMABUF:
+    case VIRGL_RESOURCE_FD_OPAQUE:
+       break;
+@@ -1888,17 +1981,16 @@ npt_context_import_resource(struct npt_context *ctx,
+    if (_mesa_hash_table_search(ctx->resource_table, &res->res_id)) {
+       mtx_unlock(&ctx->resource_mutex);
+       npt_log("import_resource: duplicate res_id %u", res_id);
+-      if (fd_type == VIRGL_RESOURCE_FD_SHM && res->u.data && res->u.data != MAP_FAILED)
+-         munmap(res->u.data, size);
+       free(res);
+       return false;
+    }
+ 
+-   /* Take fd ownership.  For shm the mapping serves the data windows,
+-    * but the fd is kept as well: on hosts where shared textures ride
+-    * shm, SHARED_OPEN_RES re-exports it to the D3D library. */
++   /* Take fd ownership.  For shm the mapping is created lazily if a data
++    * window ever touches u.data; SHARED_OPEN_RES re-exports u.fd directly. */
+    res->u.fd = fd;
+    _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
++   if (ctx->resource_waiters > 0)
++      cnd_broadcast(&ctx->resource_cond);
+    mtx_unlock(&ctx->resource_mutex);
+ 
+    return true;
+diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
+index 86b0f00..9355859 100644
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -141,6 +141,8 @@ struct npt_context {
+    } wait_ring;
+ 
+    mtx_t resource_mutex;
++   cnd_t resource_cond;
++   uint32_t resource_waiters;
+    struct hash_table *resource_table;
+ 
+    /* Active sync maps, keyed (resource_id, subresource); see
+@@ -323,16 +325,19 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
+ void
+ npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res);
+ 
+-static inline struct npt_resource *
+-npt_context_get_resource(struct npt_context *ctx, uint32_t res_id)
+-{
+-   mtx_lock(&ctx->resource_mutex);
+-   const struct hash_entry *entry =
+-      _mesa_hash_table_search(ctx->resource_table, &res_id);
+-   mtx_unlock(&ctx->resource_mutex);
+-
+-   return likely(entry) ? entry->data : NULL;
+-}
++struct npt_resource *
++npt_context_get_resource(struct npt_context *ctx, uint32_t res_id);
++
++/* Wait up to timeout_ms for res_id to arrive in resource_table (via proxy
++ * attach-forwarding), verify its fd_type, and dup() its fd under
++ * resource_mutex without forcing an eager SHM mmap. Returns >= 0 on success. */
++int
++npt_context_wait_dup_resource_fd(struct npt_context *ctx,
++                                 uint32_t res_id,
++                                 enum virgl_resource_fd_type expected_type,
++                                 uint32_t timeout_ms,
++                                 bool *out_found,
++                                 int *out_type);
+ 
+ /* Takes ownership of the fd. */
+ bool
 diff --git a/src/neptune/npt_dispatch.c b/src/neptune/npt_dispatch.c
 index 0ac935f..d3c1a9b 100644
 --- a/src/neptune/npt_dispatch.c
@@ -407,6 +661,105 @@ index 7284986..2fe7888 100644
                      bool has_box,
                      uint32_t box_left, uint32_t box_top, uint32_t box_front,
                      uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
+diff --git a/src/neptune/npt_shared.c b/src/neptune/npt_shared.c
+index d185cb3..84385de 100644
+--- a/src/neptune/npt_shared.c
++++ b/src/neptune/npt_shared.c
+@@ -60,11 +60,10 @@ npt_shared_dxgi_to_virgl_format(uint32_t dxgi_format)
+ /* OPEN_RES arrives on the consumer's ring thread; the resource fd
+  * arrives on the dispatch thread via the proxy's attach-forwarding
+  * (triggered by the guest KMD's CTX_ATTACH_RESOURCE, a virtio ctrl
+- * command that is not ordered against ring commands).  Bounded poll
+- * bridges the race; the budget stays well under dxgkrnl's ~2 s TDR
+- * so a missing attach fails the open instead of wedging the ring. */
++ * command that is not ordered against ring commands).  npt_context
++ * waits on resource_cond; the budget stays well under dxgkrnl's ~2 s
++ * TDR so a missing attach fails the open instead of wedging the ring. */
+ #define NPT_SHARED_ATTACH_WAIT_MS   1000
+-#define NPT_SHARED_ATTACH_POLL_MS   2
+ 
+ /* CloseHandle analog for an NT-style shared handle (CreateSharedHandle
+  * family); the backend's export is the authority on what owns what. */
+@@ -159,10 +158,12 @@ npt_shared_export_handle(struct npt_context *ctx, uint64_t blob_id,
+       return NPT_E_FAIL;
+    }
+ 
+-   npt_log("shared: exported blob_id=%" PRIu64 " %ux%u fmt=%u mod=0x%016"
+-           PRIx64 " pitch=%" PRIu64 " (ctx %u)", blob_id, desc->meta.width,
+-           desc->meta.height, desc->meta.dxgi_format, desc->drm_modifier,
+-           desc->planes[0].pitch, ctx->ctx_id);
++   if (NPT_DEBUG(SHARED)) {
++      npt_log("shared: exported blob_id=%" PRIu64 " %ux%u fmt=%u mod=0x%016"
++              PRIx64 " pitch=%" PRIu64 " (ctx %u)", blob_id, desc->meta.width,
++              desc->meta.height, desc->meta.dxgi_format, desc->drm_modifier,
++              desc->planes[0].pitch, ctx->ctx_id);
++   }
+    return NPT_S_OK;
+ }
+ 
+@@ -277,20 +278,22 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
+       return NPT_E_INVALIDARG;
+    }
+ 
+-   /* Wait for the attach-forwarded resource.  Same-context opens hit
+-    * immediately (the blob create recorded it). */
+-   struct npt_resource *res = NULL;
+-   for (int waited_ms = 0;; waited_ms += NPT_SHARED_ATTACH_POLL_MS) {
+-      res = npt_context_get_resource(ctx, cmd->res_id);
+-      if (res || waited_ms >= NPT_SHARED_ATTACH_WAIT_MS)
+-         break;
+-      thrd_sleep(&(struct timespec){
+-                    .tv_nsec = NPT_SHARED_ATTACH_POLL_MS * 1000000L }, NULL);
+-   }
+-   if (!res || res->fd_type != NPT_SHARED_FD_TYPE || res->u.fd < 0) {
+-      npt_log("shared: open: res_id %u not attached (found=%d type=%d)",
+-              cmd->res_id, res != NULL, res ? (int)res->fd_type : -1);
+-      return NPT_E_INVALIDARG;
++   /* Wait on resource_cond for the attach-forwarded resource and dup its fd
++    * under resource_mutex so a concurrent destroy cannot invalidate it.
++    * Same-context opens hit immediately (the blob create recorded it). */
++   bool found = false;
++   int found_type = -1;
++   int dup_fd = npt_context_wait_dup_resource_fd(ctx, cmd->res_id,
++                                                 NPT_SHARED_FD_TYPE,
++                                                 NPT_SHARED_ATTACH_WAIT_MS,
++                                                 &found, &found_type);
++   if (dup_fd < 0) {
++      if (!found || found_type != (int)NPT_SHARED_FD_TYPE) {
++         npt_log("shared: open: res_id %u not attached (found=%d type=%d)",
++                 cmd->res_id, found, found_type);
++         return NPT_E_INVALIDARG;
++      }
++      return NPT_E_FAIL;
+    }
+ 
+    /* Rebuild the exporter's descriptor around our own fd reference. */
+@@ -316,12 +319,7 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
+       desc.planes[i].pitch = cmd->export_info.planes[i].pitch;
+    }
+    desc.size = cmd->export_info.allocation_size;
+-
+-   /* The import dup()s the fd internally; hold our own reference so a
+-    * concurrent resource destroy can't invalidate res->u.fd mid-call. */
+-   desc.fd = dup(res->u.fd);
+-   if (desc.fd < 0)
+-      return NPT_E_FAIL;
++   desc.fd = dup_fd;
+ 
+    void *texture = NULL;
+    HRESULT hr;
+@@ -358,7 +356,9 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
+                                is_d3d12 ? NPT_OBJECT_TYPE_ID3D12RESOURCE
+                                         : NPT_OBJECT_TYPE_ID3D11TEXTURE2D);
+ 
+-   npt_log("shared: opened res_id=%u -> id 0x%016" PRIx64 " (ctx %u)",
+-           cmd->res_id, cmd->mint_object_id, ctx->ctx_id);
++   if (NPT_DEBUG(SHARED)) {
++      npt_log("shared: opened res_id=%u -> id 0x%016" PRIx64 " (ctx %u)",
++              cmd->res_id, cmd->mint_object_id, ctx->ctx_id);
++   }
+    return NPT_S_OK;
+ }
 diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
 index 11e2187..a833863 100644
 --- a/src/proxy/proxy_context.c
@@ -450,8 +803,105 @@ index 11e2187..a833863 100644
  
        close_res_fd = true;
     }
+diff --git a/src/virgl_resource.c b/src/virgl_resource.c
+index 2055527..d5e8656 100644
+--- a/src/virgl_resource.c
++++ b/src/virgl_resource.c
+@@ -35,6 +35,9 @@
+ #include "util/u_pointer.h"
+ #include "virgl_util.h"
+ #include "virgl_context.h"
++#ifdef ENABLE_METAL
++#include "vrend/vrend_metal.h"
++#endif
+ 
+ static struct util_hash_table *virgl_resource_table;
+ static struct virgl_resource_pipe_callbacks pipe_callbacks;
+@@ -44,6 +47,12 @@ virgl_resource_destroy_func(void *val)
+ {
+    struct virgl_resource *res = (struct virgl_resource *)val;
+ 
++#ifdef ENABLE_METAL
++   if (res->scanout_metal_tex) {
++      virgl_metal_release_texture(res->scanout_metal_tex);
++      res->scanout_metal_tex = NULL;
++   }
++#endif
+    if (res->pipe_resource)
+       pipe_callbacks.unref(res->pipe_resource, pipe_callbacks.data);
+    if ((res->fd_type != VIRGL_RESOURCE_FD_INVALID) &&
+diff --git a/src/virgl_resource.h b/src/virgl_resource.h
+index 2a68add..61eaf02 100644
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -119,6 +119,17 @@ struct virgl_resource {
+     */
+    uint32_t export_format;
+ 
++#ifdef ENABLE_METAL
++   /* Cached linear MTLTexture wrapping an SHM-backed scanout blob so steady-
++    * state DWM flips do not churn mmap + IOGPUResourceCreate on every frame. */
++   void *scanout_metal_tex;
++   uint32_t scanout_width;
++   uint32_t scanout_height;
++   uint32_t scanout_stride;
++   uint32_t scanout_offset;
++   uint32_t scanout_format;
++#endif
++
+    void *private_data;
+ };
+ 
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index 09c204c..9377c4e 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1574,20 +1574,41 @@ virgl_renderer_create_handle_for_scanout(uint32_t res_id,
+        * guess, so the exporter's own format wins where it is known.  A
+        * scanout never passes through vrend_resource_needs_redblue_swizzle,
+        * so this is the only place the channel order can be corrected. */
++      const uint32_t resolved_format =
++         res->export_format ? res->export_format : virgl_format;
++
++      if (res->scanout_metal_tex &&
++          res->scanout_width == width &&
++          res->scanout_height == height &&
++          res->scanout_stride == stride &&
++          res->scanout_offset == offset &&
++          res->scanout_format == resolved_format) {
++         *handle = virgl_metal_retain_texture(res->scanout_metal_tex);
++         return VIRGL_NATIVE_HANDLE_METAL_TEXTURE;
++      }
++
+       struct vrend_metal_texture_description desc = {
+          .width = width,
+          .height = height,
+          .stride = stride,
+          .offset = offset,
+          .usage = PIPE_USAGE_IMMUTABLE,
+-         .format = res->export_format ? res->export_format : virgl_format,
++         .format = resolved_format,
+       };
+       MTLTexture_id tex;
+ 
+       if (virgl_egl_metal_create_texture_from_shm(egl, res->fd,
+                                                   res->map_size,
+                                                   &desc, &tex)) {
+-         *handle = tex;
++         if (res->scanout_metal_tex)
++            virgl_metal_release_texture(res->scanout_metal_tex);
++         res->scanout_metal_tex = tex;
++         res->scanout_width = width;
++         res->scanout_height = height;
++         res->scanout_stride = stride;
++         res->scanout_offset = offset;
++         res->scanout_format = resolved_format;
++         *handle = virgl_metal_retain_texture(tex);
+          return VIRGL_NATIVE_HANDLE_METAL_TEXTURE;
+       }
+    }
 diff --git a/src/vrend/vrend_metal.h b/src/vrend/vrend_metal.h
-index f56a05e..59999e0 100644
+index f56a05e..e4684da 100644
 --- a/src/vrend/vrend_metal.h
 +++ b/src/vrend/vrend_metal.h
 @@ -9,6 +9,8 @@
@@ -463,8 +913,31 @@ index f56a05e..59999e0 100644
  typedef void *MTLDevice_id;
  typedef void *MTLTexture_id;
  
+@@ -43,4 +45,6 @@ MTLTexture_id virgl_metal_retain_texture(MTLTexture_id tex);
+ 
+ void virgl_metal_release_texture(MTLTexture_id tex);
+ 
++void *virgl_metal_texture_buffer_contents(MTLTexture_id tex);
++
+ #endif
+diff --git a/src/vrend/vrend_metal.m b/src/vrend/vrend_metal.m
+index 02a0f89..a4d8314 100644
+--- a/src/vrend/vrend_metal.m
++++ b/src/vrend/vrend_metal.m
+@@ -198,3 +198,11 @@ void virgl_metal_release_texture(MTLTexture_id tex)
+ 
+    [mtl_texture release];
+ }
++
++void *virgl_metal_texture_buffer_contents(MTLTexture_id tex)
++{
++   id<MTLTexture> mtl_texture = (id<MTLTexture>)tex;
++   id<MTLBuffer> buf = mtl_texture.buffer;
++
++   return buf ? buf.contents : NULL;
++}
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 7ea111b..39318f8 100644
+index 7ea111b..2faca15 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
 @@ -74,6 +74,12 @@
@@ -498,7 +971,7 @@ index 7ea111b..39318f8 100644
     return VIRGL_RESOURCE_FD_INVALID;
  }
  
-@@ -8761,17 +8778,61 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+@@ -8761,17 +8778,65 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
  {
  #if defined(ENABLE_METAL) && defined(HAVE_EPOXY_EGL_H)
     MTLTexture_id tex = NULL;
@@ -544,8 +1017,12 @@ index 7ea111b..39318f8 100644
 +               .format = format,
 +            };
 +            if (virgl_egl_metal_create_texture_from_shm(egl, shm_fd, shm_size, &desc, &tex)) {
-+               shm_ptr = mmap(NULL, shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
-+               if (shm_ptr == MAP_FAILED) {
++               /* Reuse the MTLBuffer's existing mmap instead of creating a
++                * second mapping of the same shm object; the MTLBuffer
++                * deallocator owns munmap when gr->metal_texture is released. */
++               shm_ptr = virgl_metal_texture_buffer_contents(tex);
++               if (!shm_ptr) {
++                  shm_ptr = MAP_FAILED;
 +                  virgl_metal_release_texture(tex);
 +                  tex = NULL;
 +               }
@@ -564,7 +1041,7 @@ index 7ea111b..39318f8 100644
        goto fail;
  
     gr->egl_image = virgl_egl_metal_image_from_texture(egl, tex);
-@@ -8780,12 +8841,22 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+@@ -8780,6 +8845,12 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
  
     gr->metal_texture = tex;
     gr->metal_native = true;
@@ -577,30 +1054,30 @@ index 7ea111b..39318f8 100644
  
     gr->storage_bits |= VREND_STORAGE_NATIVE_TEXTURE;
     gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
-    return;
- 
+@@ -8788,6 +8859,8 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
  fail:
-+   if (shm_ptr != MAP_FAILED)
-+      munmap(shm_ptr, shm_size);
-+   if (shm_fd >= 0)
-+      close(shm_fd);
     if (tex)
        virgl_metal_release_texture(tex);
++   if (shm_fd >= 0)
++      close(shm_fd);
     gr->metal_texture = NULL;
-@@ -9169,6 +9240,12 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+ #endif
+ }
+@@ -9169,6 +9242,13 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
  #ifdef ENABLE_METAL
     if (res->metal_texture)
        virgl_metal_release_texture(res->metal_texture);
 +   if (res->metal_shm_size > 0) {
-+      if (res->metal_shm_ptr)
-+         munmap(res->metal_shm_ptr, res->metal_shm_size);
++      /* metal_shm_ptr aliases metal_texture's MTLBuffer mapping, which is
++       * unmapped by the MTLBuffer deallocator when metal_texture is released. */
++      res->metal_shm_ptr = NULL;
 +      if (res->metal_shm_fd >= 0)
 +         close(res->metal_shm_fd);
 +   }
  #endif
     free(res);
  }
-@@ -10242,6 +10319,47 @@ static void vrend_renderer_blit_int(struct vrend_context *ctx,
+@@ -10242,6 +10322,148 @@ static void vrend_renderer_blit_int(struct vrend_context *ctx,
                                      struct vrend_resource *dst_res,
                                      const struct pipe_blit_info *info);
  
@@ -611,35 +1088,136 @@ index 7ea111b..39318f8 100644
 +                                     int transfer_mode)
 +{
 +   if (!res->metal_shm_ptr || !res->metal_shm_size || info->level != 0 ||
-+       !info->box || info->box->z != 0 || info->box->depth != 1)
++       !info->box || info->box->z != 0 || info->box->depth != 1 ||
++       info->box->x < 0 || info->box->y < 0 ||
++       info->box->width < 0 || info->box->height < 0)
 +      return false;
 +
 +   const uint32_t elsize = util_format_get_blocksize(res->base.format);
 +   if (!elsize || util_format_is_compressed(res->base.format))
 +      return false;
 +
++   const uint32_t row_bytes = (uint32_t)info->box->width * elsize;
++   const uint32_t height = (uint32_t)info->box->height;
++   if (!row_bytes || !height)
++      return true;
++
++   if ((uint64_t)info->box->y + height > res->base.height0)
++      return false;
++
 +   uint32_t src_stride = info->stride;
 +   if (!src_stride)
 +      src_stride = res->base.width0 * elsize;
 +
-+   const uint32_t row_bytes = (uint32_t)info->box->width * elsize;
-+   const uint32_t height = (uint32_t)info->box->height;
-+   uint64_t iov_off = info->offset;
 +   char *dst_base = (char *)res->metal_shm_ptr;
++   const bool to_host = (transfer_mode == VIRGL_TRANSFER_TO_HOST);
 +
++   /* Degenerate overlapping stride: fall back to per-row iovec lookup. */
++   if (src_stride < row_bytes) {
++      uint64_t iov_off = info->offset;
++      for (uint32_t row = 0; row < height; row++) {
++         const uint32_t y = res->y_0_top
++            ? (res->base.height0 - 1 - (uint32_t)info->box->y - row)
++            : ((uint32_t)info->box->y + row);
++         const uint64_t shm_off = (uint64_t)y * res->metal_shm_stride +
++                                  (uint64_t)info->box->x * elsize;
++         if (shm_off + row_bytes > res->metal_shm_size)
++            return false;
++         if (to_host)
++            vrend_read_from_iovec(iov, num_iovs, iov_off, dst_base + shm_off, row_bytes);
++         else
++            vrend_write_to_iovec(iov, num_iovs, iov_off, dst_base + shm_off, row_bytes);
++         iov_off += src_stride;
++      }
++      return true;
++   }
++
++   /* Validate SHM bounds up front so we never leave a partial write on error. */
++   const uint32_t first_y = res->y_0_top
++      ? (res->base.height0 - 1 - (uint32_t)info->box->y - (height - 1))
++      : (uint32_t)info->box->y;
++   const uint32_t last_y = res->y_0_top
++      ? (res->base.height0 - 1 - (uint32_t)info->box->y)
++      : ((uint32_t)info->box->y + height - 1);
++   const uint64_t max_shm_end = (uint64_t)last_y * res->metal_shm_stride +
++                                (uint64_t)info->box->x * elsize + row_bytes;
++   if (max_shm_end > res->metal_shm_size)
++      return false;
++
++   /* Single O(num_iovs) seek to info->offset, then O(height + num_iovs) copy. */
++   int iov_idx = 0;
++   uint64_t skip = info->offset;
++   while (iov_idx < num_iovs && skip >= iov[iov_idx].iov_len) {
++      skip -= iov[iov_idx].iov_len;
++      iov_idx++;
++   }
++   size_t iov_pos = (size_t)skip;
++
++   /* Contiguous bulk fast path: matching full-width strides and top-down
++    * layout copy the whole rect in one linear pass over the iovec array. */
++   if (!res->y_0_top &&
++       info->box->x == 0 &&
++       row_bytes == src_stride &&
++       src_stride == res->metal_shm_stride) {
++      char *shm = dst_base + (uint64_t)first_y * res->metal_shm_stride;
++      size_t rem = (size_t)height * row_bytes;
++      while (rem > 0 && iov_idx < num_iovs) {
++         size_t avail = iov[iov_idx].iov_len - iov_pos;
++         size_t chunk = rem < avail ? rem : avail;
++         char *guest = (char *)iov[iov_idx].iov_base + iov_pos;
++         if (to_host)
++            memcpy(shm, guest, chunk);
++         else
++            memcpy(guest, shm, chunk);
++         shm += chunk;
++         rem -= chunk;
++         iov_pos += chunk;
++         if (iov_pos == iov[iov_idx].iov_len) {
++            iov_idx++;
++            iov_pos = 0;
++         }
++      }
++      return true;
++   }
++
++   const uint64_t row_gap = src_stride - row_bytes;
 +   for (uint32_t row = 0; row < height; row++) {
 +      const uint32_t y = res->y_0_top
 +         ? (res->base.height0 - 1 - (uint32_t)info->box->y - row)
 +         : ((uint32_t)info->box->y + row);
-+      const uint64_t shm_off = (uint64_t)y * res->metal_shm_stride +
-+                               (uint64_t)info->box->x * elsize;
-+      if (shm_off + row_bytes > res->metal_shm_size)
-+         return false;
-+      if (transfer_mode == VIRGL_TRANSFER_TO_HOST)
-+         vrend_read_from_iovec(iov, num_iovs, iov_off, dst_base + shm_off, row_bytes);
-+      else
-+         vrend_write_to_iovec(iov, num_iovs, iov_off, dst_base + shm_off, row_bytes);
-+      iov_off += src_stride;
++      char *shm = dst_base + (uint64_t)y * res->metal_shm_stride +
++                  (uint64_t)info->box->x * elsize;
++      size_t rem = row_bytes;
++      while (rem > 0 && iov_idx < num_iovs) {
++         size_t avail = iov[iov_idx].iov_len - iov_pos;
++         size_t chunk = rem < avail ? rem : avail;
++         char *guest = (char *)iov[iov_idx].iov_base + iov_pos;
++         if (to_host)
++            memcpy(shm, guest, chunk);
++         else
++            memcpy(guest, shm, chunk);
++         shm += chunk;
++         rem -= chunk;
++         iov_pos += chunk;
++         if (iov_pos == iov[iov_idx].iov_len) {
++            iov_idx++;
++            iov_pos = 0;
++         }
++      }
++      if (row + 1 < height && row_gap > 0) {
++         uint64_t gap = row_gap;
++         while (gap > 0 && iov_idx < num_iovs) {
++            size_t avail = iov[iov_idx].iov_len - iov_pos;
++            if (gap < avail) {
++               iov_pos += (size_t)gap;
++               gap = 0;
++            } else {
++               gap -= avail;
++               iov_idx++;
++               iov_pos = 0;
++            }
++         }
++      }
 +   }
 +   return true;
 +}
@@ -648,23 +1226,48 @@ index 7ea111b..39318f8 100644
  static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
                                              struct vrend_resource *res,
                                              const struct vrend_transfer_info *info,
-@@ -10286,6 +10404,15 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+@@ -10253,9 +10475,6 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+    if (!info->box)
        return EINVAL;
+ 
+-   if (!vrend_hw_switch_context(ctx, true))
+-      return EINVAL;
+-
+    assert(check_transfer_iovec(res, info));
+    if (info->iovec && info->iovec_cnt) {
+       iov = info->iovec;
+@@ -10265,6 +10484,30 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+       num_iovs = res->num_iovs;
     }
  
 +#ifdef ENABLE_METAL
++   /* Pure CPU shared-memory transfer does not touch GL/ANGLE state; handle it
++    * before vrend_hw_switch_context to avoid EGL_MakeCurrent + Metal flush. */
 +   if (res->metal_shm_ptr &&
 +       (transfer_mode == VIRGL_TRANSFER_TO_HOST ||
-+        !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE)) &&
-+       vrend_metal_shm_transfer(res, iov, num_iovs, info, transfer_mode)) {
-+      return 0;
++        !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))) {
++      if (!ctx || (ctx->ctx_id != 0 && ctx->in_error))
++         return EINVAL;
++      if (!resource_contains_box(res, info->box, info->level)) {
++         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_TRANSFER_IOV_BOUNDS, res->gl_id);
++         return EINVAL;
++      }
++      if (!check_iov_bounds(res, info, iov, num_iovs)) {
++         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_TRANSFER_IOV_BOUNDS, res->gl_id);
++         return EINVAL;
++      }
++      if (vrend_metal_shm_transfer(res, iov, num_iovs, info, transfer_mode))
++         return 0;
 +   }
 +#endif
 +
-    switch (transfer_mode) {
-    case VIRGL_TRANSFER_TO_HOST:
-       return vrend_renderer_transfer_write_iov(ctx, res, iov, num_iovs, info);
-@@ -10369,6 +10496,14 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
++   if (!vrend_hw_switch_context(ctx, true))
++      return EINVAL;
++
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
+    if (res->gbm_bo && (transfer_mode == VIRGL_TRANSFER_TO_HOST ||
+                        !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))) {
+@@ -10369,6 +10612,14 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
     }
  #endif
  

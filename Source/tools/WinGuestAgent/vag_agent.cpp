@@ -448,9 +448,26 @@ std::string CurrentMountedDrive() {
     return "";
 }
 
-static constexpr const char* kAgentVersion = "1.2";
+static constexpr const char* kAgentVersion = "1.3";
 
 // ---------------- DPI (U14) & TLS 1.2 (U15) helpers ----------------
+
+void EnableProcessDpiAwareness() {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (!hUser32) hUser32 = LoadLibraryW(L"user32.dll");
+    if (!hUser32) return;
+    typedef BOOL(WINAPI* PFN_SetProcessDPIAware)(void);
+    auto fn = reinterpret_cast<PFN_SetProcessDPIAware>(GetProcAddress(hUser32, "SetProcessDPIAware"));
+    if (fn) fn();
+}
+
+int ReadActiveSessionDpi() {
+    HDC hdc = GetDC(nullptr);
+    if (!hdc) return 96;
+    int dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+    ReleaseDC(nullptr, hdc);
+    return (dpi >= 72 && dpi <= 480) ? dpi : 96;
+}
 
 int ReadGuestDpi() {
     HKEY hk = nullptr;
@@ -464,6 +481,245 @@ int ReadGuestDpi() {
         RegCloseKey(hk);
     }
     return (int)dpi;
+}
+
+int ReadSmbiosDesiredDpi() {
+    static constexpr DWORD kRsmbSignature = 0x52534D42u; // 'RSMB'
+    UINT needed = GetSystemFirmwareTable(kRsmbSignature, 0, nullptr, 0);
+    if (needed < 12 || needed > 4 * 1024 * 1024) return 0;
+    std::vector<BYTE> buf(needed);
+    UINT got = GetSystemFirmwareTable(kRsmbSignature, 0, buf.data(), needed);
+    if (got < 12 || got > needed) return 0;
+
+    DWORD tableLen = 0;
+    memcpy(&tableLen, buf.data() + 4, sizeof(tableLen));
+    size_t tableOff = 8;
+    size_t tableEnd = std::min<size_t>(got, tableOff + (size_t)tableLen);
+    size_t pos = tableOff;
+    while (pos + 4 <= tableEnd) {
+        BYTE type = buf[pos];
+        BYTE len = buf[pos + 1];
+        if (len < 4 || pos + len > tableEnd) break;
+        size_t strPos = pos + len;
+        if (type == 11) {
+            while (strPos < tableEnd) {
+                if (buf[strPos] == 0) {
+                    strPos++;
+                    break;
+                }
+                size_t sStart = strPos;
+                while (strPos < tableEnd && buf[strPos] != 0) strPos++;
+                std::string s(reinterpret_cast<const char*>(buf.data() + sStart), strPos - sStart);
+                if (s.rfind("VAG_DPI=", 0) == 0) {
+                    int val = atoi(s.c_str() + 8);
+                    if (val == 96 || val == 120 || val == 144 || val == 192) return val;
+                }
+                if (strPos < tableEnd && buf[strPos] == 0) strPos++;
+            }
+        } else {
+            while (strPos + 1 < tableEnd) {
+                if (buf[strPos] == 0 && buf[strPos + 1] == 0) {
+                    strPos += 2;
+                    break;
+                }
+                strPos++;
+            }
+            if (strPos >= tableEnd) break;
+        }
+        // Advance past double-NUL terminator for type 11 as well
+        if (type == 11) {
+            if (strPos < tableEnd && buf[strPos] == 0) strPos++;
+        }
+        pos = strPos;
+        if (type == 127) break; // End-of-Table
+    }
+    return 0;
+}
+
+bool EnablePrivilegeByName(const wchar_t* privName) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return false;
+    LUID luid = {};
+    bool ok = false;
+    if (LookupPrivilegeValueW(nullptr, privName, &luid)) {
+        TOKEN_PRIVILEGES tp = {};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        ok = (GetLastError() == ERROR_SUCCESS);
+    }
+    CloseHandle(token);
+    return ok;
+}
+
+bool WriteDpiToUserHive(HKEY hUserRoot, int dpi, bool& outChanged) {
+    outChanged = false;
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(hUserRoot, L"Control Panel\\Desktop", 0, nullptr, 0,
+                        KEY_READ | KEY_SET_VALUE, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD existing = 0, type = 0, cb = sizeof(existing);
+    bool hasExisting = (RegQueryValueExW(hk, L"LogPixels", nullptr, &type,
+                                         reinterpret_cast<LPBYTE>(&existing), &cb) == ERROR_SUCCESS &&
+                        type == REG_DWORD);
+    DWORD dwDpi = (DWORD)dpi;
+    DWORD dwWin8 = (dpi != 96) ? 1u : 0u;
+    bool ok = true;
+    if (!hasExisting || existing != dwDpi) {
+        LONG w1 = RegSetValueExW(hk, L"LogPixels", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwDpi), sizeof(dwDpi));
+        RegSetValueExW(hk, L"Win8DpiScaling", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwWin8), sizeof(dwWin8));
+        ok = (w1 == ERROR_SUCCESS);
+        if (ok) outChanged = true;
+    }
+    RegCloseKey(hk);
+    if (ok && outChanged) {
+        HKEY hkMetrics = nullptr;
+        if (RegCreateKeyExW(hUserRoot, L"Control Panel\\Desktop\\WindowMetrics", 0, nullptr, 0,
+                            KEY_SET_VALUE, nullptr, &hkMetrics, nullptr) == ERROR_SUCCESS) {
+            RegSetValueExW(hkMetrics, L"AppliedDPI", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwDpi), sizeof(dwDpi));
+            RegCloseKey(hkMetrics);
+        }
+    }
+    return ok;
+}
+
+std::wstring GetProgramDataVagDir();
+
+bool ApplyPreLogonDpiFromSmbios() {
+    int desiredDpi = ReadSmbiosDesiredDpi();
+    if (desiredDpi != 96 && desiredDpi != 120 && desiredDpi != 144 && desiredDpi != 192) {
+        return true;
+    }
+    EnablePrivilegeByName(SE_BACKUP_NAME);
+    EnablePrivilegeByName(SE_RESTORE_NAME);
+
+    HKEY hProfiles = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList",
+                      0, KEY_READ, &hProfiles) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    int loadedUpdates = 0, offlineUpdates = 0, skipped = 0, errors = 0;
+    for (DWORD idx = 0; ; ++idx) {
+        wchar_t sidName[256] = {};
+        DWORD sidLen = 256;
+        LONG rc = RegEnumKeyExW(hProfiles, idx, sidName, &sidLen, nullptr, nullptr, nullptr, nullptr);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        if (wcsncmp(sidName, L"S-1-5-21-", 9) != 0) continue;
+
+        HKEY hLiveUser = nullptr;
+        if (RegOpenKeyExW(HKEY_USERS, sidName, 0, KEY_READ | KEY_WRITE, &hLiveUser) == ERROR_SUCCESS) {
+            bool changed = false;
+            if (WriteDpiToUserHive(hLiveUser, desiredDpi, changed)) {
+                if (changed) loadedUpdates++;
+                else skipped++;
+            } else {
+                errors++;
+            }
+            RegCloseKey(hLiveUser);
+            continue;
+        }
+
+        HKEY hProfile = nullptr;
+        if (RegOpenKeyExW(hProfiles, sidName, 0, KEY_READ, &hProfile) != ERROR_SUCCESS) continue;
+        wchar_t rawPath[MAX_PATH] = {};
+        DWORD pType = 0, pBytes = sizeof(rawPath) - sizeof(wchar_t);
+        LONG prc = RegQueryValueExW(hProfile, L"ProfileImagePath", nullptr, &pType,
+                                    reinterpret_cast<LPBYTE>(rawPath), &pBytes);
+        RegCloseKey(hProfile);
+        if (prc != ERROR_SUCCESS || (pType != REG_SZ && pType != REG_EXPAND_SZ)) continue;
+
+        wchar_t expanded[MAX_PATH] = {};
+        if (ExpandEnvironmentStringsW(rawPath, expanded, MAX_PATH) == 0) continue;
+        std::wstring ntuser = std::wstring(expanded) + L"\\NTUSER.DAT";
+        if (GetFileAttributesW(ntuser.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+
+        static const wchar_t* kTmpMount = L"VAG_PRELOGON_DPI";
+        RegUnLoadKeyW(HKEY_USERS, kTmpMount);
+        LONG lrc = RegLoadKeyW(HKEY_USERS, kTmpMount, ntuser.c_str());
+        if (lrc != ERROR_SUCCESS) {
+            errors++;
+            continue;
+        }
+        HKEY hTmp = nullptr;
+        if (RegOpenKeyExW(HKEY_USERS, kTmpMount, 0, KEY_READ | KEY_WRITE, &hTmp) == ERROR_SUCCESS) {
+            bool changed = false;
+            if (WriteDpiToUserHive(hTmp, desiredDpi, changed)) {
+                if (changed) {
+                    RegFlushKey(hTmp);
+                    offlineUpdates++;
+                } else {
+                    skipped++;
+                }
+            } else {
+                errors++;
+            }
+            RegCloseKey(hTmp);
+        } else {
+            errors++;
+        }
+        RegUnLoadKeyW(HKEY_USERS, kTmpMount);
+    }
+    RegCloseKey(hProfiles);
+
+    // Best-effort diagnostic breadcrumb in %ProgramData%\VirtualAeroGlass\prelogon_dpi.log
+    std::wstring dataDir = GetProgramDataVagDir();
+    CreateDirectoryW(dataDir.c_str(), nullptr);
+    std::wstring logPath = dataDir + L"\\prelogon_dpi.log";
+    HANDLE hf = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf != INVALID_HANDLE_VALUE) {
+        std::string line = "desiredDpi=" + std::to_string(desiredDpi) +
+                           " offlineUpdates=" + std::to_string(offlineUpdates) +
+                           " loadedUpdates=" + std::to_string(loadedUpdates) +
+                           " skipped=" + std::to_string(skipped) +
+                           " errors=" + std::to_string(errors) + "\r\n";
+        DWORD written = 0;
+        WriteFile(hf, line.data(), (DWORD)line.size(), &written, nullptr);
+        CloseHandle(hf);
+    }
+    return errors == 0;
+}
+
+static SERVICE_STATUS_HANDLE g_dpiServiceStatusHandle = nullptr;
+
+VOID WINAPI DpiServiceCtrlHandler(DWORD ctrlCode) {
+    if (ctrlCode == SERVICE_CONTROL_STOP && g_dpiServiceStatusHandle) {
+        SERVICE_STATUS st = {};
+        st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+        st.dwCurrentState = SERVICE_STOPPED;
+        SetServiceStatus(g_dpiServiceStatusHandle, &st);
+    }
+}
+
+VOID WINAPI DpiServiceMain(DWORD, LPWSTR*) {
+    g_dpiServiceStatusHandle = RegisterServiceCtrlHandlerW(L"VAGPreLogonDPI", DpiServiceCtrlHandler);
+    if (!g_dpiServiceStatusHandle) return;
+    SERVICE_STATUS st = {};
+    st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    st.dwCurrentState = SERVICE_RUNNING;
+    st.dwControlsAccepted = SERVICE_ACCEPT_STOP;
+    SetServiceStatus(g_dpiServiceStatusHandle, &st);
+
+    ApplyPreLogonDpiFromSmbios();
+
+    st.dwCurrentState = SERVICE_STOPPED;
+    st.dwControlsAccepted = 0;
+    st.dwWin32ExitCode = NO_ERROR;
+    SetServiceStatus(g_dpiServiceStatusHandle, &st);
+}
+
+bool RunPreLogonDpiService() {
+    wchar_t svcName[] = L"VAGPreLogonDPI";
+    SERVICE_TABLE_ENTRYW table[] = {
+        {svcName, DpiServiceMain},
+        {nullptr, nullptr}
+    };
+    return StartServiceCtrlDispatcherW(table) != FALSE;
 }
 
 bool IsTls12Enabled() {
@@ -540,11 +796,12 @@ std::string BuildStatusJson(bool& outChanged) {
     int h = GetSystemMetrics(SM_CYSCREEN);
     std::string drive = CurrentMountedDrive();
     int dpi = ReadGuestDpi();
+    int activeDpi = ReadActiveSessionDpi();
     bool tls12 = IsTls12Enabled();
     std::string sig;
     for (const auto& ip : ips) { sig += ip; sig.push_back(','); }
     sig += "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + drive +
-           "|" + std::to_string(dpi) + "|" + (tls12 ? "1" : "0");
+           "|" + std::to_string(dpi) + "/" + std::to_string(activeDpi) + "|" + (tls12 ? "1" : "0");
     outChanged = (sig != g_lastStatusSignature);
     if (outChanged) g_lastStatusSignature = sig;
 
@@ -556,6 +813,7 @@ std::string BuildStatusJson(bool& outChanged) {
     j += "],\"screen\":[" + std::to_string(w) + "," + std::to_string(h) + "]";
     j += ",\"mountedDrive\":" + JsonEscape(drive);
     j += ",\"dpi\":" + std::to_string(dpi);
+    j += ",\"activeDpi\":" + std::to_string(activeDpi);
     j += ",\"tls12Enabled\":" + std::string(tls12 ? "true" : "false") + "}";
     return j;
 }
@@ -632,6 +890,7 @@ void SendHelloAndStatus() {
 
     std::string drvVer = ReadInstalledDisplayDriverVersion();
     int dpi = ReadGuestDpi();
+    int activeDpi = ReadActiveSessionDpi();
     bool tls12 = IsTls12Enabled();
     std::string hello = "{\"type\":\"hello\",\"protocol\":1,\"version\":" +
         JsonEscape(kAgentVersion) + ",\"agentVersion\":" + JsonEscape(kAgentVersion) +
@@ -639,6 +898,7 @@ void SendHelloAndStatus() {
         ",\"os\":" + JsonEscape(osName) + ",\"hostname\":" + JsonEscape(WideToUtf8(host)) +
         ",\"user\":" + JsonEscape(WideToUtf8(user)) +
         ",\"dpi\":" + std::to_string(dpi) +
+        ",\"activeDpi\":" + std::to_string(activeDpi) +
         ",\"tls12Enabled\":" + std::string(tls12 ? "true" : "false") + "}";
     EnqueueMessage(hello);
     bool dummy = false;
@@ -1198,9 +1458,10 @@ void HandleSyncClockWorker(int64_t hostUtcMs) {
 }
 
 void HandleSetDpi(int dpi) {
-    if (dpi != 96 && dpi != 120 && dpi != 144) {
+    if (dpi != 96 && dpi != 120 && dpi != 144 && dpi != 192) {
         EnqueueMessage("{\"type\":\"dpi-updated\",\"ok\":false,\"dpi\":" + std::to_string(ReadGuestDpi()) +
-                       ",\"signOutRequired\":false,\"error\":\"Unsupported DPI value (expected 96, 120, or 144)\"}");
+                       ",\"activeDpi\":" + std::to_string(ReadActiveSessionDpi()) +
+                       ",\"signOutRequired\":false,\"error\":\"Unsupported DPI value (expected 96, 120, 144, or 192)\"}");
         return;
     }
     HKEY hk = nullptr;
@@ -1208,6 +1469,7 @@ void HandleSetDpi(int dpi) {
                               KEY_SET_VALUE, nullptr, &hk, nullptr);
     if (rc != ERROR_SUCCESS) {
         EnqueueMessage("{\"type\":\"dpi-updated\",\"ok\":false,\"dpi\":" + std::to_string(ReadGuestDpi()) +
+                       ",\"activeDpi\":" + std::to_string(ReadActiveSessionDpi()) +
                        ",\"signOutRequired\":false,\"error\":" + JsonEscape("RegCreateKeyExW error " + std::to_string(rc)) + "}");
         return;
     }
@@ -1218,6 +1480,7 @@ void HandleSetDpi(int dpi) {
     RegCloseKey(hk);
     if (w1 != ERROR_SUCCESS) {
         EnqueueMessage("{\"type\":\"dpi-updated\",\"ok\":false,\"dpi\":" + std::to_string(ReadGuestDpi()) +
+                       ",\"activeDpi\":" + std::to_string(ReadActiveSessionDpi()) +
                        ",\"signOutRequired\":false,\"error\":" + JsonEscape("RegSetValueExW LogPixels error " + std::to_string(w1)) + "}");
         return;
     }
@@ -1227,11 +1490,19 @@ void HandleSetDpi(int dpi) {
         RegSetValueExW(hkMetrics, L"AppliedDPI", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwDpi), sizeof(dwDpi));
         RegCloseKey(hkMetrics);
     }
+    int activeDpi = ReadActiveSessionDpi();
+    bool needsSignOut = (activeDpi != dpi);
     EnqueueMessage("{\"type\":\"dpi-updated\",\"ok\":true,\"dpi\":" + std::to_string(dpi) +
-                   ",\"signOutRequired\":true,\"error\":\"\"}");
+                   ",\"activeDpi\":" + std::to_string(activeDpi) +
+                   ",\"signOutRequired\":" + std::string(needsSignOut ? "true" : "false") + ",\"error\":\"\"}");
     bool changed = false;
     std::string st = BuildStatusJson(changed);
     if (changed) EnqueueMessage(st);
+}
+
+void HandleLogoffWorker() {
+    Sleep(120);
+    ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_RECONFIG);
 }
 
 bool WriteRegistryDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD value) {
@@ -1897,6 +2168,9 @@ void DispatchIncomingLine(const std::string& line) {
     } else if (type == "set-dpi") {
         int dpi = (int)msg.Int("dpi", 0);
         HandleSetDpi(dpi);
+    } else if (type == "logoff") {
+        EnqueueMessage("{\"type\":\"logoff-ack\",\"ok\":true}");
+        std::thread(HandleLogoffWorker).detach();
     } else if (type == "apply-tls-fix") {
         std::thread(HandleApplyTlsFixWorker).detach();
     } else if (type == "drop-cancel") {
@@ -2130,6 +2404,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
+        if (argc >= 2 && wcscmp(argv[1], L"--dpi-service") == 0) {
+            bool ok = RunPreLogonDpiService();
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--prelogon-dpi") == 0) {
+            bool ok = ApplyPreLogonDpiFromSmbios();
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
         if (argc >= 2 && wcscmp(argv[1], L"--apply-clock-file") == 0) {
             bool ok = ApplyClockSyncFile();
             LocalFree(argv);
@@ -2144,6 +2428,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         LocalFree(argv);
     }
+
+    EnableProcessDpiAwareness();
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\VAGGuestAgentSingleInstance");
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {

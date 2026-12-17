@@ -42,6 +42,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 @property(nonatomic, readwrite, copy, nullable) NSString *agentVersion;
 @property(nonatomic, readwrite, copy, nullable) NSString *driverVersion;
 @property(nonatomic, readwrite) NSInteger guestDPI;
+@property(nonatomic, readwrite) NSInteger guestActiveDPI;
 @property(nonatomic, readwrite) BOOL guestTLS12Enabled;
 
 @property(copy) NSString *socketPath;
@@ -71,6 +72,8 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 @property uint64_t clockSyncSeq;
 @property(copy, nullable) void (^pendingDPICompletion)(BOOL, NSInteger, BOOL, NSString *_Nullable);
 @property uint64_t dpiSeq;
+@property(copy, nullable) void (^pendingLogoffCompletion)(BOOL, NSString *_Nullable);
+@property uint64_t logoffSeq;
 @property(copy, nullable) void (^pendingTLSFixCompletion)(BOOL, BOOL, BOOL, NSString *_Nullable);
 @property uint64_t tlsFixSeq;
 @property NSMutableDictionary<NSString *, VIMPendingDrop *> *pendingDrops;
@@ -100,6 +103,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         @"AgentVersion": self.agentVersion ?: @"",
         @"DriverVersion": self.driverVersion ?: @"",
         @"GuestDPI": @(self.guestDPI),
+        @"GuestActiveDPI": @(self.guestActiveDPI),
         @"GuestTLS12Enabled": @(self.guestTLS12Enabled),
         @"ClipboardSent": @(self.clipSentCount),
         @"ClipboardReceived": @(self.clipRecvCount),
@@ -207,6 +211,11 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         void (^cb)(BOOL, NSInteger, BOOL, NSString *) = self.pendingDPICompletion;
         self.pendingDPICompletion = nil;
         cb(NO, self.guestDPI, NO, reason);
+    }
+    if (self.pendingLogoffCompletion) {
+        void (^cb)(BOOL, NSString *) = self.pendingLogoffCompletion;
+        self.pendingLogoffCompletion = nil;
+        cb(NO, reason);
     }
     if (self.pendingTLSFixCompletion) {
         void (^cb)(BOOL, BOOL, BOOL, NSString *) = self.pendingTLSFixCompletion;
@@ -495,7 +504,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 
 - (BOOL)sendSetDPI:(NSInteger)dpi {
     if (!self.connected) return NO;
-    if (dpi != 96 && dpi != 120 && dpi != 144) return NO;
+    if (dpi != 96 && dpi != 120 && dpi != 144 && dpi != 192) return NO;
     return [self sendMessage:@{@"type": @"set-dpi", @"dpi": @(dpi)}];
 }
 
@@ -505,7 +514,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         if (completion) completion(NO, self.guestDPI, NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
         return;
     }
-    if (dpi != 96 && dpi != 120 && dpi != 144) {
+    if (dpi != 96 && dpi != 120 && dpi != 144 && dpi != 192) {
         if (completion) completion(NO, self.guestDPI, NO, VIMLocalized(@"winagent.dpi-invalid", @"Unsupported DPI value (expected 96, 120, or 144)"));
         return;
     }
@@ -524,6 +533,31 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
                 void (^cb)(BOOL, NSInteger, BOOL, NSString *) = s.pendingDPICompletion;
                 s.pendingDPICompletion = nil;
                 cb(NO, s.guestDPI, NO, VIMLocalized(@"winagent.dpi-update-timeout", @"Guest DPI update timed out"));
+            }
+        });
+    }
+}
+
+- (void)logOffGuestWithCompletion:(void (^_Nullable)(BOOL, NSString *_Nullable))completion {
+    if (!self.connected) {
+        if (completion) completion(NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    uint64_t seq = ++self.logoffSeq;
+    self.pendingLogoffCompletion = completion;
+    if (![self sendMessage:@{@"type": @"logoff"}]) {
+        self.pendingLogoffCompletion = nil;
+        if (completion) completion(NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (completion) {
+        __weak VIMWindowsGuestAgent *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            VIMWindowsGuestAgent *s = weakSelf;
+            if (s && s.logoffSeq == seq && s.pendingLogoffCompletion) {
+                void (^cb)(BOOL, NSString *) = s.pendingLogoffCompletion;
+                s.pendingLogoffCompletion = nil;
+                cb(YES, nil);
             }
         });
     }
@@ -713,6 +747,10 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
             NSInteger dpi = [msg[@"dpi"] integerValue];
             if (dpi > 0) self.guestDPI = dpi;
         }
+        if ([msg[@"activeDpi"] isKindOfClass:NSNumber.class]) {
+            NSInteger activeDpi = [msg[@"activeDpi"] integerValue];
+            if (activeDpi > 0) self.guestActiveDPI = activeDpi;
+        }
         if ([msg[@"tls12Enabled"] isKindOfClass:NSNumber.class]) {
             self.guestTLS12Enabled = [msg[@"tls12Enabled"] boolValue];
         }
@@ -742,6 +780,10 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         if ([msg[@"dpi"] isKindOfClass:NSNumber.class]) {
             NSInteger dpi = [msg[@"dpi"] integerValue];
             if (dpi > 0) self.guestDPI = dpi;
+        }
+        if ([msg[@"activeDpi"] isKindOfClass:NSNumber.class]) {
+            NSInteger activeDpi = [msg[@"activeDpi"] integerValue];
+            if (activeDpi > 0) self.guestActiveDPI = activeDpi;
         }
         if ([msg[@"tls12Enabled"] isKindOfClass:NSNumber.class]) {
             self.guestTLS12Enabled = [msg[@"tls12Enabled"] boolValue];
@@ -790,9 +832,23 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         return;
     }
 
+    if ([type isEqualToString:@"logoff-ack"]) {
+        BOOL ok = [msg[@"ok"] isKindOfClass:NSNumber.class] ? [msg[@"ok"] boolValue] : YES;
+        if (self.pendingLogoffCompletion) {
+            void (^cb)(BOOL, NSString *) = self.pendingLogoffCompletion;
+            self.pendingLogoffCompletion = nil;
+            cb(ok, ok ? nil : VIMLocalized(@"winagent.logoff-failed", @"Windows could not sign out automatically."));
+        }
+        return;
+    }
+
     if ([type isEqualToString:@"dpi-updated"]) {
         BOOL ok = [msg[@"ok"] isKindOfClass:NSNumber.class] ? [msg[@"ok"] boolValue] : YES;
         NSInteger dpi = [msg[@"dpi"] isKindOfClass:NSNumber.class] ? [msg[@"dpi"] integerValue] : self.guestDPI;
+        if ([msg[@"activeDpi"] isKindOfClass:NSNumber.class]) {
+            NSInteger activeDpi = [msg[@"activeDpi"] integerValue];
+            if (activeDpi > 0) self.guestActiveDPI = activeDpi;
+        }
         BOOL signOutRequired = [msg[@"signOutRequired"] isKindOfClass:NSNumber.class] ? [msg[@"signOutRequired"] boolValue] : ok;
         NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
         if (ok && dpi > 0) {

@@ -23,12 +23,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSString *displayMode;
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
+@property(nonatomic, readonly) NSString *effectiveDisplayScalingFilter;
 @property(nonatomic, readonly) BOOL windowsGuest;
 @property(nonatomic, readonly) BOOL dynamicResolutionEnabled;
 @property(nonatomic, readonly) NSString *displayRefreshRate;
 @property(nonatomic, readonly) NSUInteger activeRefreshRateHz;
 @property(nonatomic, readonly, getter=isPaused) BOOL paused;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)previewMetalFXSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;

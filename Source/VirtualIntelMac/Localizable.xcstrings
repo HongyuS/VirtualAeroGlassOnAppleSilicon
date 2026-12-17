@@ -17747,13 +17747,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Strict 80-bit x87 precision and exact fault boundaries."
+            "value" : "Strict 80-bit x87 precision."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "严格80位x87精度与精确异常边界。"
+            "value" : "严格80位x87精度。"
           }
         }
       }
@@ -17764,13 +17764,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "53-bit hybrid x87 with lossless optimizations and exact fault boundaries."
+            "value" : "Hybrid 53-bit x87 balancing speed and accuracy."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "53位混合x87浮点配合无损优化与精确异常边界。"
+            "value" : "混合53位x87，兼顾速度与精度。"
           }
         }
       }
@@ -17781,13 +17781,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Global 64-bit double x87 and coalesced loops for maximum speed."
+            "value" : "64-bit x87 with loop coalescing for top speed."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "全局64位双精度x87与循环合并，以获得最高性能。"
+            "value" : "64位x87与循环合并，优先最高性能。"
           }
         }
       }
@@ -25576,18 +25576,18 @@
       }
     },
     "settings.battery.description" : {
-      "comment" : "VIMMachineSettings.m: Exposes a virtual ACPI battery and AC adapter mirroring your Mac’s power status. Changes take effect the next time this virtual machine starts.",
+      "comment" : "VIMMachineSettings.m: Mirrors this Mac’s battery and AC status to the VM. Applies after restart.",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Exposes a virtual ACPI battery and AC adapter mirroring your Mac’s power status. Changes take effect the next time this virtual machine starts."
+            "value" : "Mirrors this Mac’s battery and AC status to the VM. Applies after restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "向虚拟机提供反映此Mac电源状态的虚拟ACPI电池和电源适配器。更改将在下次启动此虚拟机时生效。"
+            "value" : "将Mac电池与电源状态同步给虚拟机，重启后生效。"
           }
         }
       }
@@ -27425,13 +27425,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Default high-performance DirectX 9–11 backend for Aero Glass and games."
+            "value" : "Default DirectX 9–11 backend."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认高性能DirectX 9–11后端，适用于Aero Glass与游戏。"
+            "value" : "默认DirectX 9–11后端。"
           }
         }
       }
@@ -27442,13 +27442,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Not configured. Optional Apple-supplied alternative (D3DMetal 4.0b4+ on macOS 27+)."
+            "value" : "Not configured (requires D3DMetal 4.0b4+ on macOS 27+)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "尚未配置。可选Apple官方替代后端（需macOS 27+与D3DMetal 4.0b4+）。"
+            "value" : "未配置（需macOS 27+及D3DMetal 4.0b4+）。"
           }
         }
       }
@@ -27459,13 +27459,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "D3DMetal %@ ready. Optional Apple-supplied alternative on macOS 27+."
+            "value" : "D3DMetal %@ ready (macOS 27+)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "D3DMetal %@已就绪。可选Apple官方替代后端，适用于macOS 27+。"
+            "value" : "D3DMetal %@已就绪（macOS 27+）。"
           }
         }
       }
@@ -30977,19 +30977,19 @@
       }
     },
     "settings.graphics.retina-full-resolution" : {
-      "comment" : "VIMMachineSettings.m: Use full resolution for Retina display",
+      "comment" : "VIMMachineSettings.m: Use Retina display resolution",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Use full resolution for Retina display"
+            "value" : "Use Retina display resolution"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "为Retina显示屏使用完整分辨率"
+            "value" : "启用Retina高清分辨率"
           }
         }
       }
@@ -31013,37 +31013,37 @@
       }
     },
     "settings.graphics.windows-auto-scaling-note" : {
-      "comment" : "VIMMachineSettings.m: Scales Windows up to 150% DPI on Retina displays. Changes require signing out and back in to take full effect.",
+      "comment" : "VIMMachineSettings.m: Matches Retina with Windows DPI (150% DPI on Win7/Vista); applies on next sign-in or boot.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Scales Windows up to 150% DPI on Retina displays. Changes require signing out and back in to take full effect."
+            "value" : "Matches Retina with Windows DPI (150% DPI on Win7/Vista); applies on next sign-in or boot."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在Retina显示屏上最高缩放至150% DPI。更改后需注销并重新登录Windows才能完全生效。"
+            "value" : "按Retina自动匹配Windows DPI（Win7/Vista为150% DPI），注销或下次开机生效。"
           }
         }
       }
     },
     "settings.graphics.windows-footer" : {
-      "comment" : "VIMMachineSettings.m: Resolution, Scaling Filter, Refresh Rate, and Auto-Fit apply immediately. Changing the DirectX Backend applies after restart.",
+      "comment" : "VIMMachineSettings.m: Display options apply immediately; DirectX Backend applies after restart.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Resolution, Scaling Filter, Refresh Rate, and Auto-Fit apply immediately. Changing the DirectX Backend applies after restart."
+            "value" : "Display options apply immediately; DirectX Backend applies after restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "分辨率、缩放滤镜、刷新率与自适应窗口分辨率立即生效。更改DirectX后端需重启后生效。"
+            "value" : "显示选项即时生效，更改DirectX后端需重启生效。"
           }
         }
       }
@@ -31067,19 +31067,19 @@
       }
     },
     "settings.keyboard-mapping.description" : {
-      "comment" : "VIMMachineSettings.m: Choose how Command and Control keys are sent to Windows. You can still send the Windows key from Devices → Keyboard. Changes apply immediately.",
+      "comment" : "VIMMachineSettings.m: Applies immediately. The Windows key is also available under Devices → Keyboard.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose how Command and Control keys are sent to Windows. You can still send the Windows key from Devices → Keyboard. Changes apply immediately."
+            "value" : "Applies immediately. The Windows key is also available under Devices → Keyboard."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择如何将Command和Control键发送给Windows。你仍可通过“设备”→“键盘”发送Windows键。更改立即生效。"
+            "value" : "更改即时生效，也可通过“设备”→“键盘”发送Windows键。"
           }
         }
       }
@@ -31193,19 +31193,19 @@
       }
     },
     "settings.network.modern-https-description" : {
-      "comment" : "VIMMachineSettings.m: Configures Windows 7 Schannel TLS 1.2 and imports bundled trusted Root CA certificates via Guest Tools. Windows Vista requires KB4019276 for TLS 1.2.",
+      "comment" : "VIMMachineSettings.m: Enables TLS 1.2 and installs trusted Root CAs via Guest Tools (Vista needs KB4019276).",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Configures Windows 7 Schannel TLS 1.2 and imports bundled trusted Root CA certificates via Guest Tools. Windows Vista requires KB4019276 for TLS 1.2."
+            "value" : "Enables TLS 1.2 and installs trusted Root CAs via Guest Tools (Vista needs KB4019276)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "通过客户机工具配置Windows 7 Schannel TLS 1.2并导入内置受信任根证书。Windows Vista需先安装KB4019276才能支持TLS 1.2。"
+            "value" : "通过客户机工具启用TLS 1.2并导入受信任根证书（Vista需KB4019276）。"
           }
         }
       }
@@ -31620,6 +31620,168 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "现代HTTPS配置超时"
+          }
+        }
+      }
+    },
+    "settings.scaling-filter.auto" : {
+      "comment" : "VIMMachineSettings.m / VIMMenuController.m: Automatic (%@)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatic (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动（%@）"
+          }
+        }
+      }
+    },
+    "settings.scaling-filter.metalfx" : {
+      "comment" : "VIMMachineSettings.m: MetalFX",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX"
+          }
+        }
+      }
+    },
+    "settings.metalfx-sharpness" : {
+      "comment" : "VIMMachineSettings.m: MetalFX Sharpness:",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX Sharpness:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX锐化："
+          }
+        }
+      }
+    },
+    "settings.metalfx-sharpness.label" : {
+      "comment" : "VIMMachineSettings.m: MetalFX Sharpness accessibility label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX Sharpness"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MetalFX锐化"
+          }
+        }
+      }
+    },
+    "settings.metalfx-sharpness.percent" : {
+      "comment" : "VIMMachineSettings.m: MetalFX Sharpness percentage value",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%ld%%"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%ld%%"
+          }
+        }
+      }
+    },
+    "settings.metalfx-sharpness.help" : {
+      "comment" : "VIMMachineSettings.m: MetalFX Sharpness description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "0% = smooth linear; 40% recommended for crisp ClearType text."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "0%为平滑线性，推荐40%以兼顾ClearType文字清晰度。"
+          }
+        }
+      }
+    },
+    "session.dpi.sign-out-now" : {
+      "comment" : "VIMSession.m: Sign Out Now",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign Out Now"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "立即注销"
+          }
+        }
+      }
+    },
+    "session.banner.later" : {
+      "comment" : "VIMSession.m: Later",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Later"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "稍后"
+          }
+        }
+      }
+    },
+    "winagent.logoff-failed" : {
+      "comment" : "VIMWindowsGuestAgent.m: Windows could not sign out automatically.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows could not sign out automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法自动注销Windows。"
           }
         }
       }

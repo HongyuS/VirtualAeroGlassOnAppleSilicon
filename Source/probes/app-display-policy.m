@@ -31,8 +31,23 @@ int main(void) { @autoreleasepool {
         NSDictionary *base=@{@"Guest":guest};
         assert(VIMGuestSupportsRetinaDisplay(base));
         assert([VIMDisplayMode(base) isEqual:@"retina"]);
+        assert([VIMDisplayScalingFilterPreference(base) isEqual:@"auto"]);
         assert([VIMDisplayScalingFilter(base) isEqual:@"linear"]);
     }
-    puts("PASS: pre-HiDPI guests default to Scaled/Nearest; newer guest defaults are unchanged");
+    // Windows 7 defaults: 60Hz refresh rate, Retina off, Auto scaling filter resolves by Retina state.
+    NSDictionary *win7Base=@{@"Guest":@"win7"};
+    assert([VIMDefaultDisplayRefreshRate(win7Base) isEqual:@"60"]);
+    assert([VIMDisplayRefreshRatePreference(win7Base) isEqual:@"60"]);
+    assert(VIMConfiguredRefreshRateMHz(win7Base,nil)==60000u);
+    assert([VIMDisplayRefreshRatePreference(@{@"Guest":@"win7",@"DisplayRefreshRate":@"120"}) isEqual:@"120"]);
+    assert(VIMConfiguredRefreshRateMHz(@{@"Guest":@"win7",@"DisplayRefreshRate":@"120"},nil)==120000u);
+    assert([VIMDisplayRefreshRatePreference(@{@"Guest":@"vista"}) isEqual:@"auto"]);
+    assert([VIMDisplayScalingFilterPreference(win7Base) isEqual:@"auto"]);
+    assert([VIMDisplayScalingFilter(win7Base) isEqual:@"nearest"]);
+    assert([VIMEffectiveDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@YES,@"DisplayScalingFilter":@"auto"},YES) isEqual:@"metalfx"]);
+    assert([VIMEffectiveDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@YES,@"DisplayScalingFilter":@"auto"},NO) isEqual:@"linear"]);
+    assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@YES,@"DisplayScalingFilter":@"nearest"}) isEqual:@"nearest"]);
+    assert([VIMDisplayScalingFilter(@{@"Guest":@"win7",@"RetinaEnabled":@NO,@"DisplayScalingFilter":@"metalfx"}) isEqual:@"metalfx"]);
+    puts("PASS: pre-HiDPI guests default to Scaled/Nearest; Win7 defaults to 60Hz/Auto filter; explicit filters do not auto-change");
     return 0;
 }}

@@ -73,7 +73,7 @@ def detect_default_agent_version(source: Path) -> str:
         m = re.search(r'kAgentVersion\s*=\s*"([^"]+)"', agent_cpp.read_text(encoding='utf-8', errors='replace'))
         if m:
             return m.group(1).strip()
-    return '1.2'
+    return '1.3'
 
 
 PEM_CERT_RE = re.compile(

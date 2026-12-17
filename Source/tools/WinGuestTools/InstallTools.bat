@@ -185,6 +185,19 @@ if exist "%AGENT_DIR%\InstallTLSFix.bat" (
     )
 )
 
+sc query VAGPreLogonDPI >nul 2>&1
+if errorlevel 1 (
+    sc create VAGPreLogonDPI binPath= "\"%AGENT_DIR%\vag-agent.exe\" --dpi-service" start= auto group= "Event Log" DisplayName= "Virtual Aero Glass Pre-Logon DPI Sync" >nul 2>&1
+) else (
+    sc stop VAGPreLogonDPI >nul 2>&1
+    sc config VAGPreLogonDPI binPath= "\"%AGENT_DIR%\vag-agent.exe\" --dpi-service" start= auto group= "Event Log" DisplayName= "Virtual Aero Glass Pre-Logon DPI Sync" >nul 2>&1
+)
+if errorlevel 1 (
+    echo       [WARN] Could not register VAGPreLogonDPI boot service; pre-logon DPI sync will fall back to interactive agent.
+) else (
+    echo       Registered early-boot service VAGPreLogonDPI.
+)
+
 schtasks /Run /TN "VAGGuestAgent" >nul 2>&1
 if errorlevel 1 (
     start "" "%AGENT_DIR%\vag-agent.exe"

@@ -7,6 +7,7 @@
 #import "VIMCPUBackend.h"
 #import "VIMGuestProductImage.h"
 #import "VIMSession.h"
+#import "VIMMetalView.h"
 #import "VIMImageSlots.h"
 #import "VIMNetworkDefaults.h"
 #import "VIMSMBService.h"
@@ -139,6 +140,9 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 @property NSString *guestUsername;
 @property NSSlider *memorySlider;
 @property NSTextField *memoryValue;
+@property NSStepper *memoryStepper;
+@property NSSlider *metalFXSharpnessSlider;
+@property NSTextField *metalFXSharpnessValue;
 @property NSTextView *descriptionEditor;
 @property uint64_t diskBytes;
 @property uint64_t otherBytes;
@@ -148,6 +152,76 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 @property NSWindow *maintenanceWindow;
 @property VIMInstallationActivity *diskActivity;
 @end
+
+static const CGFloat kVIMSettingsWindowWidth = 720;
+
+static double VIMMemorySliderPositionForMiB(NSUInteger mib, NSUInteger maxMiB) {
+    double clamped=MAX(1024.0,MIN((double)MAX((NSUInteger)1024,maxMiB),(double)mib));
+    return log2(clamped/1024.0);
+}
+static NSUInteger VIMMemoryMiBForLogSlider(double pos, NSUInteger maxMiB, double *snappedPos) {
+    NSUInteger hi=MAX((NSUInteger)1024,maxMiB);
+    double maxX=log2((double)hi/1024.0);
+    double x=MAX(0.0,MIN(maxX,pos));
+    double nearestN=round(x);
+    double snapRadius=maxX>0.0?MIN(0.14,maxX*0.032):0.0;
+    if(nearestN>=0.0&&nearestN<20.0) {
+        NSUInteger pow2MiB=(1ULL<<(NSUInteger)nearestN)*1024ULL;
+        if(pow2MiB>=1024&&pow2MiB<=hi&&fabs(x-nearestN)<=snapRadius) {
+            if(snappedPos)*snappedPos=nearestN;
+            return pow2MiB;
+        }
+    }
+    if(maxX>0.0&&(maxX-x)<=maxX*0.02) {
+        if(snappedPos)*snappedPos=maxX;
+        return hi;
+    }
+    double rawMiB=exp2(x)*1024.0;
+    double step=rawMiB<2048.0?128.0:(rawMiB<4096.0?256.0:(rawMiB<8192.0?512.0:1024.0));
+    NSUInteger mib=(NSUInteger)llround(rawMiB/step)*(NSUInteger)step;
+    mib=MAX((NSUInteger)1024,MIN(hi,mib));
+    if(snappedPos)*snappedPos=x;
+    return mib;
+}
+static NSView *VIMMemoryLogTickAxis(NSUInteger maxMiB, CGFloat width) {
+    NSView *axis=[NSView new];
+    axis.translatesAutoresizingMaskIntoConstraints=NO;
+    [axis.widthAnchor constraintEqualToConstant:width].active=YES;
+    [axis.heightAnchor constraintEqualToConstant:15].active=YES;
+    double maxGiB=MAX(1.0,(double)maxMiB/1024.0);
+    double maxX=log2(maxGiB);
+    NSTextField *(^makeTick)(NSString *)=^NSTextField *(NSString *text){
+        NSTextField *label=[NSTextField labelWithString:text];
+        label.font=[NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+        label.textColor=NSColor.secondaryLabelColor;
+        label.translatesAutoresizingMaskIntoConstraints=NO;
+        [axis addSubview:label];
+        [label.topAnchor constraintEqualToAnchor:axis.topAnchor].active=YES;
+        return label;
+    };
+    NSTextField *low=makeTick(@"1 GB");
+    [low.leadingAnchor constraintEqualToAnchor:axis.leadingAnchor].active=YES;
+    if(maxX>0.01) {
+        NSTextField *high=makeTick([NSString stringWithFormat:@"%.0f GB",floor(maxGiB)]);
+        [high.trailingAnchor constraintEqualToAnchor:axis.trailingAnchor].active=YES;
+        CGFloat lowRight=ceil(low.intrinsicContentSize.width);
+        CGFloat highLeft=width-ceil(high.intrinsicContentSize.width);
+        CGFloat trackInset=8.0,trackSpan=MAX(1.0,width-trackInset*2.0);
+        for(NSUInteger g=2;(double)g<maxGiB-0.01;g*=2) {
+            double frac=log2((double)g)/maxX;
+            NSString *text=[NSString stringWithFormat:@"%lu",(unsigned long)g];
+            NSTextField *tick=makeTick(text);
+            CGFloat halfW=ceil(tick.intrinsicContentSize.width/2.0);
+            CGFloat centerX=trackInset+frac*trackSpan;
+            if(centerX-halfW<lowRight+8.0||centerX+halfW>highLeft-8.0) {
+                [tick removeFromSuperview];
+                continue;
+            }
+            [tick.centerXAnchor constraintEqualToAnchor:axis.leadingAnchor constant:centerX].active=YES;
+        }
+    }
+    return axis;
+}
 
 static NSTextField *VIMText(NSString *text,BOOL heading) {
     NSTextField *label=[NSTextField wrappingLabelWithString:text?:@""];label.selectable=NO;
@@ -290,7 +364,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Only rebuild panes whose layout or available choices depend on the edit.
     NSDictionary *paneKeys=@{
         @0:@[@"CPUBackend",@"X87Mode"],
-        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend"],
+        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayMetalFXSharpness",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend"],
         @2:@[@"MouseRegionAccommodation",@"InputReleaseShortcut",@"WindowsKeyboardMapping"],
         @3:@[@"NetworkMode",@"NetworkConnected",@"ModernHTTPSEnabled"],
         @4:@[@"AudioInputDevice",@"AudioOutputDevice"],
@@ -452,14 +526,19 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [cpu selectItemAtIndex:MIN((NSInteger)maxCores-1,MAX(0,[c[@"CPUCount"] integerValue]-1))];[cpu.widthAnchor constraintEqualToConstant:170].active=YES;self.fields[@"CPUCount"]=cpu;
         NSTextField *memory=[self field:@"MemoryMiB" value:[c[@"MemoryMiB"] stringValue]];self.memoryValue=memory;
         NSStepper *stepper=[NSStepper new];stepper.minValue=1024;stepper.maxValue=maxMemoryMiB;stepper.increment=1024;stepper.doubleValue=MIN(memory.doubleValue,(double)maxMemoryMiB);stepper.target=self;stepper.action=@selector(memoryStepped:);
+        self.memoryStepper=stepper;
         NSStackView *memoryRow=[NSStackView stackViewWithViews:@[memory,[NSTextField labelWithString:@"MB"],stepper]];memoryRow.spacing=4;
-        double maxGiB=MAX(1,maxMemoryMiB/1024);
-        self.memorySlider=[NSSlider sliderWithValue:MIN(memory.doubleValue/1024,maxGiB) minValue:1 maxValue:maxGiB target:self action:@selector(memorySlid:)];
-        self.memorySlider.continuous=NO;self.memorySlider.numberOfTickMarks=(NSInteger)maxGiB;self.memorySlider.allowsTickMarkValuesOnly=YES;self.memorySlider.accessibilityLabel=VIMLocalized(@"settings.memory-allocation-in-gigabytes", @"Memory allocation in gigabytes");
-        [self.memorySlider.widthAnchor constraintEqualToConstant:280].active=YES;
-        NSTextField *low=VIMText(@"1 GB",NO),*mid=VIMText([NSString stringWithFormat:@"%.0f GB",round((maxGiB+1)/2)],NO),*high=VIMText([NSString stringWithFormat:@"%.0f GB",maxGiB],NO);mid.alignment=NSTextAlignmentCenter;high.alignment=NSTextAlignmentRight;
-        NSStackView *ticks=[NSStackView stackViewWithViews:@[low,mid,high]];ticks.distribution=NSStackViewDistributionFillEqually;[ticks.widthAnchor constraintEqualToConstant:280].active=YES;
-        NSStackView *memoryColumn=VIMColumn(@[memoryRow,self.memorySlider,ticks]);memoryColumn.spacing=10;
+        double maxGiB=MAX(1.0,(double)maxMemoryMiB/1024.0);
+        double maxX=log2(maxGiB);
+        double currentPos=VIMMemorySliderPositionForMiB((NSUInteger)MAX(1024.0,memory.doubleValue),maxMemoryMiB);
+        self.memorySlider=[NSSlider sliderWithValue:currentPos minValue:0 maxValue:MAX(0.001,maxX) target:self action:@selector(memorySlid:)];
+        self.memorySlider.continuous=YES;
+        self.memorySlider.allowsTickMarkValuesOnly=NO;
+        self.memorySlider.numberOfTickMarks=(maxX>0.0&&fabs(maxX-round(maxX))<1e-4)?(NSInteger)llround(maxX)+1:0;
+        self.memorySlider.accessibilityLabel=VIMLocalized(@"settings.memory-allocation-in-gigabytes", @"Memory allocation in gigabytes");
+        [self.memorySlider.widthAnchor constraintEqualToConstant:330].active=YES;
+        NSView *ticks=VIMMemoryLogTickAxis(maxMemoryMiB,330);
+        NSStackView *memoryColumn=VIMColumn(@[memoryRow,self.memorySlider,ticks]);memoryColumn.spacing=6;
         NSPopUpButton *backend=[NSPopUpButton new];
         backend.autoenablesItems=NO;backend.identifier=@"CPUBackend";backend.accessibilityLabel=VIMLocalized(@"settings.cpu.backend.label", @"CPU backend");
         backend.target=self;backend.action=@selector(cpuBackendChanged:);
@@ -489,16 +568,17 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [x87Mode selectItemAtIndex:modeIndex==NSNotFound?1:modeIndex];
             x87Mode.toolTip=VIMLocalized(@"settings.cpu.x87-mode.tooltip", @"Selects x87 floating-point precision and optimization level for Hybrid Hypervisor. Changes apply after restart.");
             [x87Mode.widthAnchor constraintEqualToConstant:MAX(170,x87Mode.intrinsicContentSize.width)].active=YES;
-            NSString *helpCopy=[mode isEqual:@"accurate"]?VIMLocalized(@"settings.cpu.x87-mode.help.accurate", @"Strict 80-bit x87 precision and exact fault boundaries."):
-                ([mode isEqual:@"fast"]?VIMLocalized(@"settings.cpu.x87-mode.help.fast", @"Global 64-bit double x87 and coalesced loops for maximum speed."):
-                VIMLocalized(@"settings.cpu.x87-mode.help.balanced", @"53-bit hybrid x87 with lossless optimizations and exact fault boundaries."));
+            NSString *helpCopy=[mode isEqual:@"accurate"]?VIMLocalized(@"settings.cpu.x87-mode.help.accurate", @"Strict 80-bit x87 precision."):
+                ([mode isEqual:@"fast"]?VIMLocalized(@"settings.cpu.x87-mode.help.fast", @"64-bit x87 with loop coalescing for top speed."):
+                VIMLocalized(@"settings.cpu.x87-mode.help.balanced", @"Hybrid 53-bit x87 balancing speed and accuracy."));
             NSTextField *x87Help=VIMText(helpCopy,NO);
-            [x87Help.widthAnchor constraintEqualToConstant:280].active=YES;
-            NSStackView *x87Column=VIMColumn(@[x87Mode,x87Help]);x87Column.spacing=4;
+            x87Help.font=[NSFont systemFontOfSize:11];
+            [x87Help.widthAnchor constraintEqualToConstant:310].active=YES;
+            NSStackView *x87Column=VIMColumn(@[x87Mode,x87Help]);x87Column.spacing=3;
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.cpu.x87-mode.title", @"x87 Mode:")],x87Column]];
         }
         NSGridView *grid=[NSGridView gridViewWithViews:rows];
-        grid.columnSpacing=12;grid.rowSpacing=22;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;[grid rowAtIndex:1].yPlacement=NSGridCellPlacementTop;
+        grid.columnSpacing=12;grid.rowSpacing=16;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;[grid rowAtIndex:1].yPlacement=NSGridCellPlacementTop;
         NSMutableArray *views=[NSMutableArray arrayWithObject:grid];
         NSTextField *credit=nil;
         if(appleSilicon&&!VIMCPUUsesEmulation(c,appleSilicon)) {
@@ -510,7 +590,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             credit.attributedStringValue=text;[views addObject:credit];
         }
         [views addObject:VIMText(VIMLocalized(@"settings.changes-take-effect-the-next-time-this-virtual-mac-starts", @"Changes take effect the next time this virtual machine starts."),NO)];
-        NSStackView *column=VIMColumn(views);
+        NSStackView *column=VIMColumn(views);column.spacing=12;
         if(credit)[credit.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         return column;
     }
@@ -518,7 +598,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSMutableArray *rows=[NSMutableArray new];
         if(self.machine.windowsGuest) {
             BOOL retinaOn=[c[@"RetinaEnabled"] isKindOfClass:NSNumber.class]?[c[@"RetinaEnabled"] boolValue]:([c[@"DisplayMode"] isKindOfClass:NSString.class]?![c[@"DisplayMode"] isEqual:@"scaled"]:NO);
-            NSButton *retinaCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.retina-full-resolution", @"Use full resolution for Retina display") target:self action:@selector(windowsRetinaChanged:)];
+            NSButton *retinaCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.retina-full-resolution", @"Use Retina display resolution") target:self action:@selector(windowsRetinaChanged:)];
             retinaCheck.identifier=@"RetinaEnabled";
             retinaCheck.state=retinaOn?NSControlStateValueOn:NSControlStateValueOff;
             self.fields[@"RetinaEnabled"]=retinaCheck;
@@ -528,7 +608,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             autoScaleCheck.state=([c[@"AutoDisplayScalingEnabled"] isKindOfClass:NSNumber.class]&&[c[@"AutoDisplayScalingEnabled"] boolValue])?NSControlStateValueOn:NSControlStateValueOff;
             self.fields[@"AutoDisplayScalingEnabled"]=autoScaleCheck;
 
-            NSTextField *autoScaleNote=VIMText(VIMLocalized(@"settings.graphics.windows-auto-scaling-note", @"Scales Windows up to 150% DPI on Retina displays. Changes require signing out and back in to take full effect."),NO);
+            NSTextField *autoScaleNote=VIMText(VIMLocalized(@"settings.graphics.windows-auto-scaling-note", @"Matches Retina with Windows DPI (150% DPI on Win7/Vista); applies on next sign-in or boot."),NO);
             autoScaleNote.font=[NSFont systemFontOfSize:11];
             NSView *autoScalePair=[NSView new];
             for(NSView *view in @[autoScaleCheck,autoScaleNote]){view.translatesAutoresizingMaskIntoConstraints=NO;[autoScalePair addSubview:view];}
@@ -536,9 +616,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 [autoScaleCheck.topAnchor constraintEqualToAnchor:autoScalePair.topAnchor],
                 [autoScaleCheck.leadingAnchor constraintEqualToAnchor:autoScalePair.leadingAnchor],
                 [autoScaleCheck.trailingAnchor constraintLessThanOrEqualToAnchor:autoScalePair.trailingAnchor],
-                [autoScaleNote.topAnchor constraintEqualToAnchor:autoScaleCheck.bottomAnchor constant:3],
+                [autoScaleNote.topAnchor constraintEqualToAnchor:autoScaleCheck.bottomAnchor constant:2],
                 [autoScaleNote.leadingAnchor constraintEqualToAnchor:autoScalePair.leadingAnchor constant:20],
-                [autoScaleNote.widthAnchor constraintEqualToConstant:255],
+                [autoScaleNote.widthAnchor constraintEqualToConstant:300],
                 [autoScaleNote.trailingAnchor constraintEqualToAnchor:autoScalePair.trailingAnchor],
                 [autoScaleNote.bottomAnchor constraintEqualToAnchor:autoScalePair.bottomAnchor]]];
 
@@ -546,7 +626,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSNumber *dynVal=c[@"DynamicResolutionEnabled"];
             autoFit.state=(dynVal?dynVal.boolValue:YES)?NSControlStateValueOn:NSControlStateValueOff;
 
-            NSStackView *displayStack=VIMColumn(@[retinaCheck,autoScalePair,autoFit]);displayStack.spacing=8;
+            NSStackView *displayStack=VIMColumn(@[retinaCheck,autoScalePair,autoFit]);displayStack.spacing=6;
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.resolution", @"Resolution:")],displayStack]];
         } else {
             NSMutableArray *views=[NSMutableArray new];
@@ -574,10 +654,45 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         }
 
         NSPopUpButton *filter=[NSPopUpButton new];
-        [filter addItemsWithTitles:@[VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"),VIMLocalized(@"ui.linear", @"Linear")]];
-        [filter selectItemAtIndex:[VIMDisplayScalingFilter(c) isEqual:@"nearest"]?0:1];
+        NSString *currentFilterPref=VIMDisplayScalingFilterPreference(c);
+        BOOL metalFXSupported=[VIMMetalView supportsMetalFXScaling];
+        NSString *effectiveFilter=VIMEffectiveDisplayScalingFilter(c,metalFXSupported);
+        BOOL showMetalFX=metalFXSupported||[currentFilterPref isEqual:@"metalfx"]||[effectiveFilter isEqual:@"metalfx"];
+        NSString *effectiveFilterTitle=[effectiveFilter isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
+            ([effectiveFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):VIMLocalized(@"ui.linear", @"Linear"));
+        [filter addItemWithTitle:[NSString stringWithFormat:VIMLocalized(@"settings.scaling-filter.auto", @"Automatic (%@)"),effectiveFilterTitle]];
+        filter.lastItem.representedObject=@"auto";
+        [filter addItemWithTitle:VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor")];
+        filter.lastItem.representedObject=@"nearest";
+        [filter addItemWithTitle:VIMLocalized(@"ui.linear", @"Linear")];
+        filter.lastItem.representedObject=@"linear";
+        if(showMetalFX) {
+            [filter addItemWithTitle:VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX")];
+            filter.lastItem.representedObject=@"metalfx";
+        }
+        for(NSMenuItem *item in filter.itemArray)if([item.representedObject isEqual:currentFilterPref])[filter selectItem:item];
         filter.target=self;filter.action=@selector(scalingFilterChanged:);
         [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter]];
+
+        if([effectiveFilter isEqual:@"metalfx"]||[currentFilterPref isEqual:@"metalfx"]) {
+            NSInteger sharpness=VIMDisplayMetalFXSharpness(c);
+            self.metalFXSharpnessSlider=[NSSlider sliderWithValue:(double)sharpness minValue:0 maxValue:100 target:self action:@selector(metalFXSharpnessSlid:)];
+            self.metalFXSharpnessSlider.continuous=YES;
+            self.metalFXSharpnessSlider.accessibilityLabel=VIMLocalized(@"settings.metalfx-sharpness.label", @"MetalFX Sharpness");
+            [self.metalFXSharpnessSlider.widthAnchor constraintEqualToConstant:230].active=YES;
+            self.metalFXSharpnessValue=[NSTextField labelWithString:[NSString stringWithFormat:VIMLocalized(@"settings.metalfx-sharpness.percent", @"%ld%%"),(long)sharpness]];
+            self.metalFXSharpnessValue.font=[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular];
+            [self.metalFXSharpnessValue.widthAnchor constraintEqualToConstant:44].active=YES;
+            NSStackView *sliderRow=[NSStackView stackViewWithViews:@[self.metalFXSharpnessSlider,self.metalFXSharpnessValue]];
+            sliderRow.spacing=8;sliderRow.alignment=NSLayoutAttributeCenterY;
+            NSTextField *sharpHelp=VIMText(VIMLocalized(@"settings.metalfx-sharpness.help", @"0% = smooth linear; 40% recommended for crisp ClearType text."),NO);
+            sharpHelp.font=[NSFont systemFontOfSize:11];
+            [sharpHelp.widthAnchor constraintEqualToConstant:310].active=YES;
+            NSStackView *sharpCol=VIMColumn(@[sliderRow,sharpHelp]);sharpCol.spacing=3;
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.metalfx-sharpness", @"MetalFX Sharpness:")],sharpCol]];
+        } else {
+            self.metalFXSharpnessSlider=nil;self.metalFXSharpnessValue=nil;
+        }
 
         NSPopUpButton *refreshPopup=nil;
         if(self.machine.windowsGuest) {
@@ -593,7 +708,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 [refreshPopup addItemWithTitle:title];
                 refreshPopup.lastItem.representedObject=rk;
             }
-            NSString *currentRate=[c[@"DisplayRefreshRate"] isKindOfClass:NSString.class]?c[@"DisplayRefreshRate"]:@"auto";
+            NSString *currentRate=VIMDisplayRefreshRatePreference(c);
             for(NSMenuItem *item in refreshPopup.itemArray)if([item.representedObject isEqual:currentRate])[refreshPopup selectItem:item];
             refreshPopup.target=self;refreshPopup.action=@selector(refreshRateChanged:);
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refreshPopup]];
@@ -615,28 +730,28 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSColor *hintColor=NSColor.secondaryLabelColor;
             if([currentBackend isEqual:@"d3dmetal"]) {
                 if(d3dmStatus.valid) {
-                    hintText=[NSString stringWithFormat:VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready. Optional Apple-supplied alternative on macOS 27+."),d3dmStatus.displayVersion];
+                    hintText=[NSString stringWithFormat:VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready (macOS 27+)."),d3dmStatus.displayVersion];
                     hintColor=NSColor.systemGreenColor;
                 } else {
-                    hintText=VIMLocalized(@"settings.directx-backend.hint-missing", @"Not configured. Optional Apple-supplied alternative (D3DMetal 4.0b4+ on macOS 27+).");
+                    hintText=VIMLocalized(@"settings.directx-backend.hint-missing", @"Not configured (requires D3DMetal 4.0b4+ on macOS 27+).");
                     hintToolTip=d3dmStatus.failureReason;
                     hintColor=NSColor.systemOrangeColor;
                 }
             } else {
-                hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Default high-performance DirectX 9–11 backend for Aero Glass and games.");
+                hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Default DirectX 9–11 backend.");
             }
             NSTextField *backendHint=VIMText(hintText,NO);
             backendHint.font=[NSFont systemFontOfSize:11];
             backendHint.textColor=hintColor;
             backendHint.toolTip=hintToolTip;
-            [backendHint.widthAnchor constraintEqualToConstant:275].active=YES;
+            [backendHint.widthAnchor constraintEqualToConstant:310].active=YES;
             NSButton *setupButton=[self button:VIMLocalized(@"settings.directx-backend.setup-button", @"Configure…") action:@selector(openD3DMetalSetup:)];
             setupButton.toolTip=VIMLocalized(@"settings.directx-backend.setup-tooltip", @"Open Apple D3DMetal Setup…");
             NSStackView *backendRow=[NSStackView stackViewWithViews:@[backendPopup,setupButton]];
             backendRow.spacing=8;
             backendRow.alignment=NSLayoutAttributeFirstBaseline;
             NSStackView *backendColumn=VIMColumn(@[backendRow,backendHint]);
-            backendColumn.spacing=4;
+            backendColumn.spacing=3;
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:")],backendColumn]];
         }
         NSPopUpButton *renderer=nil;
@@ -655,9 +770,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         NSTextField *footer=VIMText(self.machine.windowsGuest?
-            VIMLocalized(@"settings.graphics.windows-footer", @"Resolution, Scaling Filter, Refresh Rate, and Auto-Fit apply immediately. Changing the DirectX Backend applies after restart."):
+            VIMLocalized(@"settings.graphics.windows-footer", @"Display options apply immediately; DirectX Backend applies after restart."):
             VIMLocalized(@"vimmachinesettings.changes-apply-after-restart-the-scaling-filter-applies-immediately", @"Changes apply after restart. The scaling filter applies immediately."),NO);
-        NSStackView *column=VIMColumn(@[grid,footer]);column.spacing=self.machine.windowsGuest?12:16;
+        footer.font=[NSFont systemFontOfSize:11];
+        NSStackView *column=VIMColumn(@[grid,footer]);column.spacing=self.machine.windowsGuest?10:14;
         [footer.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         return column;
     }
@@ -695,7 +811,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         }
         NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
         NSButton *modernHTTPS=[self toggle:@"ModernHTTPSEnabled" title:VIMLocalized(@"settings.network.modern-https", @"Enable modern HTTPS (TLS 1.2 & Root CA)")];
-        NSTextField *httpsNote=VIMText(VIMLocalized(@"settings.network.modern-https-description", @"Configures Windows 7 Schannel TLS 1.2 and imports bundled trusted Root CA certificates via Guest Tools. Windows Vista requires KB4019276 for TLS 1.2."),NO);
+        NSTextField *httpsNote=VIMText(VIMLocalized(@"settings.network.modern-https-description", @"Enables TLS 1.2 and installs trusted Root CAs via Guest Tools (Vista needs KB4019276)."),NO);
         httpsNote.font=[NSFont systemFontOfSize:11];
         NSView *httpsContainer=[NSView new];
         modernHTTPS.translatesAutoresizingMaskIntoConstraints=NO;
@@ -752,7 +868,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 @[[NSTextField labelWithString:VIMLocalized(@"settings.keyboard-mapping.title", @"Command / Control:")],mapping],
                 @[[NSTextField labelWithString:VIMLocalized(@"vimmachinesettings.release-mouse-keyboard", @"Release Mouse & Keyboard:")],release]]];
             grid.columnSpacing=12;grid.rowSpacing=18;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
-            NSTextField *note=VIMText(VIMLocalized(@"settings.keyboard-mapping.description", @"Choose how Command and Control keys are sent to Windows. You can still send the Windows key from Devices → Keyboard. Changes apply immediately."),NO);
+            NSTextField *note=VIMText(VIMLocalized(@"settings.keyboard-mapping.description", @"Applies immediately. The Windows key is also available under Devices → Keyboard."),NO);
             NSStackView *column=VIMColumn(@[grid,note]);
             [note.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
             return column;
@@ -797,7 +913,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     if(self.hardwareIndex==7) {
         NSButton *passPower=[self toggle:@"PassPowerStatus" title:VIMLocalized(@"settings.battery.pass-power-status", @"Pass power status to VM")];
-        NSTextField *description=VIMText(VIMLocalized(@"settings.battery.description", @"Exposes a virtual ACPI battery and AC adapter mirroring your Mac’s power status. Changes take effect the next time this virtual machine starts."),NO);
+        NSTextField *description=VIMText(VIMLocalized(@"settings.battery.description", @"Mirrors this Mac’s battery and AC status to the VM. Applies after restart."),NO);
         return VIMColumn(@[passPower,description]);
     }
     NSString *file=[self.machine.configuration[@"Disk"] lastPathComponent]?:@"System.qcow2";
@@ -1444,9 +1560,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // its immutable row model instead of consulting the new section's list.
     self.sidebar.delegate=nil;self.sidebar.dataSource=nil;self.sidebar=nil;
     BOOL hasRestore=[self.section isEqual:@"Hardware"]&&[@[@0,@1,@2,@3,@4,@7] containsObject:@(self.hardwareIndex)];
-    CGFloat height=[self.section isEqual:@"General"]?380:([self.section isEqual:@"Hardware"]?390:490);
+    CGFloat height=[self.section isEqual:@"General"]?380:([self.section isEqual:@"Hardware"]?460:490);
     // All panes share one width; long popup titles must not resize the window.
-    CGFloat width=660;
+    CGFloat width=kVIMSettingsWindowWidth;
     NSRect frame=self.window.frame;CGFloat top=NSMaxY(frame);[self.window setContentSize:NSMakeSize(width,height)];frame=self.window.frame;frame.origin.y=top-NSHeight(frame);[self.window setFrame:frame display:YES];
     self.fields=[NSMutableDictionary dictionary];self.descriptionEditor=nil;VIMConfigurationDocument *content=[VIMConfigurationDocument new];content.drawsWindowBackground=YES;self.window.contentView=content;
     self.feedback=VIMText(error.localizedDescription?:@"",NO);self.feedback.textColor=NSColor.systemRedColor;
@@ -1602,7 +1718,14 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([key isEqual:@"MemoryGiB"]){key=@"MemoryMiB";value*=1024;}
     if([self.machine.editableConfiguration[key] longLongValue]==value){self.feedback.stringValue=@"";return;}
     if(![self.machine saveSettings:@{key:@(value)} error:&error]){self.feedback.stringValue=error.localizedDescription;self.invalidField=YES;}
-    else {self.feedback.stringValue=@"";if(port)dispatch_async(dispatch_get_main_queue(),^{[self render];});}
+    else {
+        self.feedback.stringValue=@"";
+        if([key isEqual:@"MemoryMiB"]) {
+            self.memorySlider.doubleValue=VIMMemorySliderPositionForMiB((NSUInteger)value,maxMemoryMiB);
+            self.memoryStepper.integerValue=(NSInteger)value;
+        }
+        if(port)dispatch_async(dispatch_get_main_queue(),^{[self render];});
+    }
 }
 - (void)saveToggle:(NSButton *)sender {
     BOOL prior=self.machine.editableConfiguration[sender.identifier]?[self.machine.editableConfiguration[sender.identifier] boolValue]:[@[@"AudioEnabled",@"SSHEnabled",@"FileSharingEnabled",@"ClipboardEnabled"] containsObject:sender.identifier];
@@ -1654,7 +1777,17 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self commitSettings:@{sender.identifier:values[index]}])
         [VIMSession inputPreferencesChangedForMachine:self.machine];
 }
-- (void)memoryStepped:(NSStepper *)sender {self.memoryValue.integerValue=sender.integerValue;self.memorySlider.doubleValue=sender.doubleValue/1024;[self commitSettings:@{@"MemoryMiB":@(sender.integerValue)}];}
+- (void)memoryStepped:(NSStepper *)sender {
+#if defined(__arm64__)
+    BOOL appleSilicon=YES;
+#else
+    BOOL appleSilicon=NO;
+#endif
+    NSUInteger maxMemoryMiB=VIMMaximumMemoryMiB(self.machine.editableConfiguration,appleSilicon);
+    self.memoryValue.integerValue=sender.integerValue;
+    self.memorySlider.doubleValue=VIMMemorySliderPositionForMiB((NSUInteger)MAX(1024,sender.integerValue),maxMemoryMiB);
+    [self commitSettings:@{@"MemoryMiB":@(sender.integerValue)}];
+}
 - (void)memorySlid:(NSSlider *)sender {
 #if defined(__arm64__)
     BOOL appleSilicon=YES;
@@ -1662,7 +1795,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL appleSilicon=NO;
 #endif
     NSUInteger maxMemoryMiB=VIMMaximumMemoryMiB(self.machine.editableConfiguration,appleSilicon);
-    NSInteger mib=(NSInteger)MIN(maxMemoryMiB,(NSUInteger)(1024*(NSInteger)llround(sender.doubleValue)));self.memoryValue.integerValue=mib;
+    double snappedPos=sender.doubleValue;
+    NSUInteger mib=VIMMemoryMiBForLogSlider(sender.doubleValue,maxMemoryMiB,&snappedPos);
+    if(fabs(snappedPos-sender.doubleValue)>1e-6)sender.doubleValue=snappedPos;
+    self.memoryValue.integerValue=(NSInteger)mib;
+    self.memoryStepper.integerValue=(NSInteger)mib;
+    NSEvent *event=NSApp.currentEvent;
+    if(event.type==NSEventTypeLeftMouseDragged)return;
     [self commitSettings:@{@"MemoryMiB":@(mib)}];
 }
 - (void)retinaChanged:(NSButton *)sender {
@@ -1676,7 +1815,14 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)windowsRetinaChanged:(NSButton *)sender {
     BOOL enabled=sender.state==NSControlStateValueOn;
-    [self commitSettings:@{@"RetinaEnabled":@(enabled),@"DisplayMode":enabled?@"space":@"scaled"}];
+    NSMutableDictionary *update=[@{@"RetinaEnabled":@(enabled),@"DisplayMode":enabled?@"space":@"scaled"} mutableCopy];
+    if(enabled) {
+        update[@"AutoDisplayScalingEnabled"]=@YES;
+    }
+    if([self commitSettings:update]) {
+        [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
+        [self render];
+    }
 }
 - (void)autoDisplayScalingChanged:(NSButton *)sender {
     [self commitSettings:@{@"AutoDisplayScalingEnabled":@(sender.state==NSControlStateValueOn)}];
@@ -1699,7 +1845,20 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self commitSettings:@{@"PassthroughOpenGLEnabled":@(sender.indexOfSelectedItem==0)}])[self render];
 }
 - (void)scalingFilterChanged:(NSPopUpButton *)sender {
-    if([self commitSettings:@{@"DisplayScalingFilter":sender.indexOfSelectedItem==0?@"nearest":@"linear"}])
+    NSString *filter=[sender.selectedItem.representedObject isKindOfClass:NSString.class]?sender.selectedItem.representedObject:@"auto";
+    if([self commitSettings:@{@"DisplayScalingFilter":filter}]) {
+        [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
+        [self render];
+    }
+}
+- (void)metalFXSharpnessSlid:(NSSlider *)sender {
+    NSInteger pct=(NSInteger)llround(sender.doubleValue);
+    pct=MAX(0,MIN(100,pct));
+    self.metalFXSharpnessValue.stringValue=[NSString stringWithFormat:VIMLocalized(@"settings.metalfx-sharpness.percent", @"%ld%%"),(long)pct];
+    [VIMSession previewMetalFXSharpness:pct forMachine:self.machine];
+    NSEvent *event=NSApp.currentEvent;
+    if(event.type==NSEventTypeLeftMouseDragged)return;
+    if([self commitSettings:@{@"DisplayMetalFXSharpness":@(pct)}])
         [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
 }
 - (void)refreshRateChanged:(NSPopUpButton *)sender {
@@ -1738,8 +1897,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     BOOL retina=VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
     NSDictionary *displayDefaults=self.machine.windowsGuest?
-        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"AutoDisplayScalingEnabled":@NO,@"DisplayScalingFilter":@"nearest",@"DisplayRefreshRate":@"auto",@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
-        @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":retina?@"linear":@"nearest"};
+        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"AutoDisplayScalingEnabled":@NO,@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayRefreshRate":VIMDefaultDisplayRefreshRate(self.machine.editableConfiguration),@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
+        @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40};
     NSDictionary *inputDefaults=self.machine.windowsGuest?
         @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option",@"WindowsKeyboardMapping":@"default"}:
         @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option"};
@@ -1846,7 +2005,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         if(scroll.verticalScrollElasticity!=NSScrollElasticityNone||scroll.horizontalScrollElasticity!=NSScrollElasticityNone||
            scroll.hasVerticalScroller||scroll.hasHorizontalScroller||
            controller.sidebar.categories.count!=controller.categories.count||
-           fabs(NSWidth(controller.window.contentView.bounds)-660)>.5||
+           fabs(NSWidth(controller.window.contentView.bounds)-kVIMSettingsWindowWidth)>.5||
            !VIMConfigurationFormLayoutIsValid(controller.window.contentView)){step=nil;completion(NO);return;}
         cycle++;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_MSEC),dispatch_get_main_queue(),step);
     };

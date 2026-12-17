@@ -6,6 +6,11 @@ typedef NS_ENUM(NSInteger, VIMWindowsKeyboardMapping) {
     VIMWindowsKeyboardMappingSwapCommandControl = 1,
     VIMWindowsKeyboardMappingCommandToControl = 2,
 };
+typedef NS_ENUM(NSInteger, VIMMetalScalingFilter) {
+    VIMMetalScalingFilterLinear = 0,
+    VIMMetalScalingFilterNearest = 1,
+    VIMMetalScalingFilterMetalFX = 2,
+};
 /// Shared PVG frame consumer. Caller retains frame ownership until completion.
 @interface VIMMetalView : NSView
 @property(nonatomic, copy, nullable) void (^inputHandler)(NSArray<NSDictionary *> *events);
@@ -25,8 +30,15 @@ typedef NS_ENUM(NSInteger, VIMWindowsKeyboardMapping) {
 @property(nonatomic) BOOL relativeMouseSupported;
 @property(nonatomic) BOOL relativeMouseMode;
 @property(nonatomic, copy, nullable) void (^relativeMouseModeObserver)(void);
-/// Compositor sampling only; no guest mode, pixel copy or extra render pass.
+/// Compositor / GPU presentation scaling filter (Linear, Nearest Neighbor, or MetalFX Spatial).
+@property(nonatomic) VIMMetalScalingFilter scalingFilter;
+/// MetalFX spatial sharpening strength in [0.0, 1.0] (default 0.40).
+/// 0.0 blends to smooth linear; higher values apply anti-ringed MetalFX detail.
+@property(nonatomic) float metalFXSharpness;
+/// Backward-compatible convenience accessor mirroring scalingFilter == VIMMetalScalingFilterNearest.
 @property(nonatomic) BOOL nearestNeighborScaling;
+/// YES when the system default Metal device supports MetalFX Spatial Upscaling (macOS 13+ Apple Silicon).
++ (BOOL)supportsMetalFXScaling;
 @property(nonatomic,readonly) BOOL inputCaptured;
 @property(nonatomic) BOOL releaseWithControlOption;
 /// The boot's virtual ISO identity uses Apple's USB-to-ADB position swap.
@@ -47,6 +59,8 @@ typedef NS_ENUM(NSInteger, VIMWindowsKeyboardMapping) {
 - (void)releaseInputCapture;
 - (void)refreshNativeCursor;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
+/// Captures the final presented drawable texture (including GPU upscaling such as MetalFX).
+- (void)capturePresentedPNG:(void (^)(NSData *_Nullable png))completion;
 /// Explicit diagnostic helper: capture the next incoming guest frame offscreen
 /// into lastGuestTexture even while occluded, minimized, or screen-locked.
 - (void)captureNextOccludedFramePNG:(void (^)(NSData *_Nullable png))completion;

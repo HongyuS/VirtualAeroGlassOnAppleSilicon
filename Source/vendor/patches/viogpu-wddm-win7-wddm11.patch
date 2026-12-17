@@ -110,10 +110,23 @@ index e55ae7d..f8c4dab 100644
  
  void *pci_map_address_range(void *context, int bar, size_t offset, size_t maxlen)
 diff --git a/common/viogpu_queue.cpp b/common/viogpu_queue.cpp
-index ccc9bed..3811a8e 100644
+index ccc9bed..b709b66 100644
 --- a/common/viogpu_queue.cpp
 +++ b/common/viogpu_queue.cpp
-@@ -751,7 +751,16 @@ void CtrlQueue::CreateCtx(UINT ctx_id, UINT context_init, UCHAR device_name[64])
+@@ -683,8 +683,10 @@ bool CtrlQueue::CreateResourceBlob(UINT res_id, UINT ctx_id, VIOGPU_RESOURCE_BLO
+ 
+     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB;
+     cmd->hdr.ctx_id = ctx_id;
+-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
+-    cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[ring_idx]*/);
++    // RESOURCE_CREATE_BLOB completes synchronously in QEMU and replies with
++    // VIRTIO_GPU_RESP_OK_NODATA (which fires vbuf->complete_cb in DpcRoutine).
++    // Omitting VIRTIO_GPU_FLAG_FENCE avoids creating an unrelated ANGLE GL
++    // sync fence + Metal flush + 1 ms fenceq poll on every blob allocation.
+     cmd->resource_id = res_id;
+     cmd->blob_mem = options->blob_mem;
+     cmd->blob_flags = options->blob_flags;
+@@ -751,7 +753,16 @@ void CtrlQueue::CreateCtx(UINT ctx_id, UINT context_init, UCHAR device_name[64])
  
      cmd->hdr.type = VIRTIO_GPU_CMD_CTX_CREATE;
      cmd->hdr.ctx_id = ctx_id;
@@ -131,6 +144,105 @@ index ccc9bed..3811a8e 100644
      cmd->context_init = context_init;
      memcpy(cmd->debug_name, device_name, cmd->nlen);
  
+@@ -918,8 +929,9 @@ void CtrlQueue::CtxResource(bool attach, UINT ctx_id, UINT res_id)
+ 
+     cmd->hdr.type = attach ? VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE : VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE;
+     cmd->hdr.ctx_id = ctx_id;
+-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
+-    cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[ring_idx]*/);
++    // CTX_ATTACH/DETACH_RESOURCE is synchronous in QEMU (proxy attach-
++    // forwarding runs inline) and has no completion waiter; omitting FLAG_FENCE
++    // avoids a spurious ANGLE GL fence + Metal flush on every window resize.
+     cmd->resource_id = res_id;
+ 
+     QueueBuffer(vbuf);
+@@ -1006,16 +1018,18 @@ BOOLEAN CtrlQueue::TransferHostCmd(bool to_host,
+     cmd->stride = options->stride;
+     cmd->layer_stride = options->layer_stride;
+ 
+-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
+-    if (has_ring) {
+-        cmd->hdr.flags |= VIRTIO_GPU_FLAG_RING_IDX;
+-        cmd->hdr.ring_idx = (UCHAR) ring_idx;
+-    } else {
+-        // assert(ring_idx == 0);
+-        ring_idx = 0;
++    // TRANSFER_TO_HOST_3D on ring 0 executes synchronously in QEMU (SHM copy or
++    // synchronous GL upload out of the guest iovec) before returning
++    // VIRTIO_GPU_RESP_OK_NODATA, which fires complete_cb directly in DpcRoutine
++    // without allocating an ANGLE GL fence or waiting on the 1 ms fenceq timer.
++    if (!to_host || has_ring) {
++        cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
++        if (has_ring) {
++            cmd->hdr.flags |= VIRTIO_GPU_FLAG_RING_IDX;
++            cmd->hdr.ring_idx = (UCHAR) ring_idx;
++        }
++        cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[ring_idx]*/);
+     }
+-
+-    cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[ring_idx]*/);
+     cmd->hdr.ctx_id = ctx_id;
+ 
+     vbuf->complete_cb = complete_cb;
+@@ -1044,8 +1058,8 @@ BOOLEAN CtrlQueue::ResourceMapBlob(UINT res_id, UINT ctx_id, ULONGLONG offset, v
+     RtlZeroMemory(cmd, sizeof(*cmd));
+ 
+     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB;
+-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
+-    cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[0]*/);
++    // MAP_BLOB replies synchronously with VIRTIO_GPU_RESP_OK_MAP_INFO; omit
++    // VIRTIO_GPU_FLAG_FENCE to avoid creating a ring-0 GL fence.
+     cmd->hdr.ctx_id = ctx_id;
+     cmd->resource_id = res_id;
+     cmd->offset = offset;
+@@ -1081,8 +1095,8 @@ BOOLEAN CtrlQueue::ResourceMapBlobSync(UINT res_id, UINT ctx_id, ULONGLONG offse
+     RtlZeroMemory(cmd, sizeof(*cmd));
+ 
+     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB;
+-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
+-    cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr /*[0]*/);
++    // MAP_BLOB replies synchronously with VIRTIO_GPU_RESP_OK_MAP_INFO; omit
++    // VIRTIO_GPU_FLAG_FENCE to avoid creating a ring-0 GL fence.
+     cmd->hdr.ctx_id = ctx_id;
+     cmd->resource_id = res_id;
+     cmd->offset = offset;
+@@ -1150,8 +1164,9 @@ BOOLEAN CtrlQueue::ResourceUnmapBlob(UINT res_id, UINT ctx_id, void (*complete_c
+     RtlZeroMemory(cmd, sizeof(*cmd));
+ 
+     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
+-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
+-    cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[0]*/);
++    // UNMAP_BLOB either completes synchronously (MAP_FIXED) or suspends the
++    // virtio response until mr_free finishes; omitting VIRTIO_GPU_FLAG_FENCE
++    // avoids a spurious ring-0 GL fence + 1ms fenceq poll on every unmap.
+     cmd->hdr.ctx_id = ctx_id;
+     cmd->resource_id = res_id;
+ 
+@@ -1187,8 +1202,9 @@ BOOLEAN CtrlQueue::ResourceUnmapBlobSync(UINT res_id, UINT ctx_id)
+     RtlZeroMemory(cmd, sizeof(*cmd));
+ 
+     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
+-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
+-    cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr /*[0]*/);
++    // UNMAP_BLOB either completes synchronously (MAP_FIXED) or suspends the
++    // virtio response until mr_free finishes; omitting VIRTIO_GPU_FLAG_FENCE
++    // avoids a spurious ring-0 GL fence + 1ms fenceq poll on every unmap.
+     cmd->hdr.ctx_id = ctx_id;
+     cmd->resource_id = res_id;
+ 
+@@ -1244,8 +1260,10 @@ void CtrlQueue::DestroyResource(UINT res_id, void (*complete_cb)(void *, void *,
+     RtlZeroMemory(cmd, sizeof(*cmd));
+ 
+     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNREF;
+-    cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
+-    cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[0]*/);
++    // RESOURCE_UNREF removes the resource synchronously (or suspends until
++    // async unmap finishes) and replies with VIRTIO_GPU_RESP_OK_NODATA before
++    // firing complete_cb (NotifyResourceDestroyed). Omitting FLAG_FENCE avoids
++    // a spurious ANGLE GL fence + Metal flush on every destroyed surface.
+     cmd->resource_id = res_id;
+ 
+     vbuf->complete_cb = complete_cb;
 diff --git a/shared/viogpum.h b/shared/viogpum.h
 index b859e3b..bc81f5d 100644
 --- a/shared/viogpum.h
@@ -1562,7 +1674,7 @@ index f78bb35..201a42f 100644
      NTSTATUS SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo,
                             DEVICE_POWER_STATE DevicePowerState,
 diff --git a/viogpu3d/viogpu_allocation.cpp b/viogpu3d/viogpu_allocation.cpp
-index 07a395e..2eb9b16 100644
+index 07a395e..8823dee 100644
 --- a/viogpu3d/viogpu_allocation.cpp
 +++ b/viogpu3d/viogpu_allocation.cpp
 @@ -77,18 +77,49 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_3D_OP
@@ -1604,8 +1716,7 @@ index 07a395e..2eb9b16 100644
 +                       gdiType == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE) &&
 +                      gdiBpp == 4);
 +    }
- 
--    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s res_id=%d 3D\n", __FUNCTION__, m_Id));
++
 +    if (needHost3d)
 +    {
 +        m_Id = m_adapter->resourceIdr.GetId();
@@ -1615,12 +1726,62 @@ index 07a395e..2eb9b16 100644
 +    {
 +        m_Id = 0;
 +    }
-+
+ 
+-    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s res_id=%d 3D\n", __FUNCTION__, m_Id));
 +    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s res_id=%d 3D gdiType=%u\n", __FUNCTION__, m_Id, (UINT)gdiType));
  }
  
  VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_IMPORT_OPTIONS *options, ULONGLONG size)
-@@ -545,6 +576,28 @@ BOOLEAN VioGpuAllocation::AttachBacking(MDL *pMDL, size_t pageCount, size_t page
+@@ -522,6 +553,12 @@ BOOLEAN VioGpuAllocation::AttachBacking(MDL *pMDL, size_t pageCount, size_t page
+     m_pageCount = pageCount;
+     m_pageOffset = pageOffset;
+ 
++    if (pageCount == 0)
++    {
++        m_BackingAttached = TRUE;
++        return TRUE;
++    }
++
+     GPU_MEM_ENTRY *ents = new (NonPagedPoolNx) GPU_MEM_ENTRY[pageCount];
+     if (ents == NULL)
+     {
+@@ -530,21 +567,59 @@ BOOLEAN VioGpuAllocation::AttachBacking(MDL *pMDL, size_t pageCount, size_t page
+         return FALSE;
+     }
+ 
+-    for (UINT i = 0; i < pageCount; i++)
++    // Coalesce adjacent contiguous physical pages into larger extents so QEMU
++    // maps far fewer iovec segments (avoiding per-page address_space_map churn
++    // and shrinking TRANSFER_TO_HOST_3D iovec walks).
++    const PPFN_NUMBER pfns = MmGetMdlPfnArray(pMDL);
++    UINT nents = 0;
++    for (size_t i = 0; i < pageCount; i++)
+     {
+         // PFN_NUMBER is 32-bit on i386, so widen before shifting -- otherwise
+         // any page above the 4GiB line wraps and we hand the host a bogus PA.
+-        ents[i].addr = (ULONGLONG)MmGetMdlPfnArray(pMDL)[pageOffset + i] << PAGE_SHIFT;
+-        ents[i].length = PAGE_SIZE;
+-        ents[i].padding = 0;
++        const ULONGLONG addr = (ULONGLONG)pfns[pageOffset + i] << PAGE_SHIFT;
++        if (nents > 0 &&
++            ents[nents - 1].addr + ents[nents - 1].length == addr &&
++            ents[nents - 1].length <= MAXULONG - PAGE_SIZE)
++        {
++            ents[nents - 1].length += PAGE_SIZE;
++        }
++        else
++        {
++            ents[nents].addr = addr;
++            ents[nents].length = PAGE_SIZE;
++            ents[nents].padding = 0;
++            nents++;
++        }
+     }
+ 
+-    m_adapter->ctrlQueue.AttachBacking(m_Id, ents, (UINT)pageCount);
++    m_adapter->ctrlQueue.AttachBacking(m_Id, ents, nents);
+     m_BackingAttached = TRUE;
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
      return TRUE;
  }
  
@@ -1649,7 +1810,37 @@ index 07a395e..2eb9b16 100644
  void VioGpuAllocation::DetachBacking()
  {
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s res_id=%d IsBlob=%d\n", __FUNCTION__, m_Id, m_IsBlob));
-@@ -886,6 +939,55 @@ void VioGpuAllocation::FlushToScreen(UINT scan_id)
+@@ -685,13 +760,25 @@ void VioGpuAllocation::HandlePageTableUpdate(const DXGK_BUILDPAGINGBUFFER_UPDATE
+                      ("%s res_id=%d cannot allocate %zu backing entries\n", __FUNCTION__, m_Id, total));
+             return;
+         }
++        UINT nents = 0;
+         for (size_t i = 0; i < total; i++)
+         {
+-            ents[i].addr = m_GpummuPages[i];
+-            ents[i].length = PAGE_SIZE;
+-            ents[i].padding = 0;
++            const ULONGLONG addr = m_GpummuPages[i];
++            if (nents > 0 &&
++                ents[nents - 1].addr + ents[nents - 1].length == addr &&
++                ents[nents - 1].length <= MAXULONG - PAGE_SIZE)
++            {
++                ents[nents - 1].length += PAGE_SIZE;
++            }
++            else
++            {
++                ents[nents].addr = addr;
++                ents[nents].length = PAGE_SIZE;
++                ents[nents].padding = 0;
++                nents++;
++            }
+         }
+-        m_adapter->ctrlQueue.AttachBacking(m_Id, ents, (UINT)total);
++        m_adapter->ctrlQueue.AttachBacking(m_Id, ents, nents);
+         m_BackingAttached = TRUE;
+         DbgPrint(TRACE_LEVEL_VERBOSE, ("%s attach res_id=%d pages=%zu\n", __FUNCTION__, m_Id, total));
+     }
+@@ -886,6 +973,55 @@ void VioGpuAllocation::FlushToScreen(UINT scan_id)
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s res_id=%d\n", __FUNCTION__, m_Id));
  }
  
@@ -1705,7 +1896,7 @@ index 07a395e..2eb9b16 100644
  NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pStandardAllocation)
  {
      PAGED_CODE();
-@@ -893,6 +995,27 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
+@@ -893,6 +1029,27 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
  
      if (!pStandardAllocation->pResourcePrivateDriverData || !pStandardAllocation->pAllocationPrivateDriverData)
      {
@@ -1733,7 +1924,7 @@ index 07a395e..2eb9b16 100644
          pStandardAllocation->ResourcePrivateDriverDataSize = sizeof(VIOGPU_CREATE_RESOURCE_EXCHANGE);
          // EX carries the trailing lookup cookie written below.  The size is
          // UMD-facing ABI and must match the paired user-mode driver.
-@@ -996,6 +1119,49 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
+@@ -996,6 +1153,49 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
                  return STATUS_SUCCESS;
              }
  
@@ -1783,7 +1974,7 @@ index 07a395e..2eb9b16 100644
          default:
              {
                  DbgPrint(TRACE_LEVEL_FATAL, ("<--- Unknown standard allocation type \n"));
-@@ -1021,7 +1187,6 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1021,7 +1221,6 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
  
      DXGK_ALLOCATIONINFO *allocationInfo = pCreateAllocation->pAllocationInfo;
  
@@ -1791,7 +1982,7 @@ index 07a395e..2eb9b16 100644
      if (max(allocationInfo->PrivateDriverDataSize, pCreateAllocation->PrivateDriverDataSize) <
          sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE))
      {
-@@ -1030,11 +1195,17 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1030,11 +1229,17 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                       allocationInfo->PrivateDriverDataSize,
                                       pCreateAllocation->PrivateDriverDataSize,
                                       sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE)));
@@ -1811,7 +2002,7 @@ index 07a395e..2eb9b16 100644
      if (pCreateAllocation->PrivateDriverDataSize > allocationInfo->PrivateDriverDataSize)
      {
          resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)pCreateAllocation->pPrivateDriverData;
-@@ -1133,7 +1304,9 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1133,7 +1338,9 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
      allocationInfo->Flags.Value = 0;
      allocationInfo->MaximumRenamingListLength = 0;
      allocationInfo->pAllocationUsageHint = NULL;
@@ -1821,7 +2012,7 @@ index 07a395e..2eb9b16 100644
  
      allocationInfo->PreferredSegment.Value = 0;
      // Every [out] field must be written: the type-specific blocks below only
-@@ -1149,36 +1322,95 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1149,36 +1356,106 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                             allocationInfo->Size,
                                             resourceExchange->Options3D.width,
                                             resourceExchange->Options3D.height));
@@ -1844,12 +2035,19 @@ index 07a395e..2eb9b16 100644
 +                else if (gdiType == D3DKMDT_GDISURFACE_TEXTURE || isSharedNonPri)
 +                {
 +                    // Shared non-primary 3D/GDI texture: Win7 dxgmms1.sys rejects
-+                    // CpuVisible=TRUE on non-aperture Segment 2 for CreateShared.
-+                    // Aperture Segment 1 backs it with locked system pages (m_pMDL)
-+                    // attached to the host 3D resource via MapApertureSegment.
++                    // CpuVisible=TRUE on non-aperture Segment 2 for CreateShared,
++                    // but allows CpuVisible=TRUE + Cached=TRUE on CacheCoherent
++                    // Aperture Segment 1 (matching GDISURFACE_TEXTURE_CPUVISIBLE
++                    // below and the WDDM 2.x coherent branch). Keeping Cached=TRUE
++                    // is critical for resize performance: Cached=FALSE forces
++                    // dxgmms1.sys to allocate MmWriteCombined pages (2,000+ pages
++                    // per large window resize), causing WB<->WC page-attribute
++                    // transitions and all-vCPU TLB/cache shootdown IPIs (~29 ms
++                    // per resize frame) plus slow WC reads in RenderKm GDI blits.
 +                    allocationInfo->PreferredSegment.SegmentId0 = 1;
 +                    allocationInfo->PreferredSegment.Direction0 = 0;
-+                    allocationInfo->Flags.CpuVisible = FALSE;
++                    allocationInfo->Flags.CpuVisible = TRUE;
++                    allocationInfo->Flags.Cached = TRUE;
 +                    allocationInfo->SupportedReadSegmentSet = 0b1;
 +                    allocationInfo->SupportedWriteSegmentSet = 0b1;
 +                }
@@ -1885,6 +2083,10 @@ index 07a395e..2eb9b16 100644
 +                    allocationInfo->PreferredSegment.SegmentId0 = 1;
 +                    allocationInfo->PreferredSegment.Direction0 = 0;
 +                    allocationInfo->Flags.CpuVisible = TRUE;
++                    if (resourceExchange->Options3D.flags & VIRGL_RESOURCE_FLAG_MAP_COHERENT)
++                    {
++                        allocationInfo->Flags.Cached = TRUE;
++                    }
 +                    allocationInfo->SupportedReadSegmentSet = 0b1;
 +                    allocationInfo->SupportedWriteSegmentSet = 0b1;
 +                }
@@ -1931,7 +2133,7 @@ index 07a395e..2eb9b16 100644
              if (allocation->IsGuestBlob())
              {
                  //allocationInfo->EvictionSegmentSet = 0b01; // don't use apperture for eviction
-@@ -1239,6 +1471,51 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1239,6 +1516,52 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                             resourceExchange->OptionsShared.width,
                                             resourceExchange->OptionsShared.height,
                                             resourceExchange->OptionsShared.primary));
@@ -1953,13 +2155,14 @@ index 07a395e..2eb9b16 100644
 +                // Win7 dxgmms1.sys (VIDMM_GLOBAL::CreateOneAllocation) rejects
 +                // non-primary shared allocations (bit 29) if Flags.CpuVisible=TRUE
 +                // and any read/write segment is non-aperture (STATUS_INVALID_PARAMETER /
-+                // 0x80070057). Host-dmabuf non-primary shared surfaces and windowed
-+                // backbuffers are never CPU-locked via D3DKMTLock, so place them in
-+                // aperture Segment 1 with CpuVisible=FALSE (matches upstream WDDM 2.x
-+                // segment placement and avoids wasting shmem BAR space).
++                // 0x80070057). Placing them solely in CacheCoherent Aperture Segment 1
++                // (0b1) permits CpuVisible=TRUE + Cached=TRUE (matching the WDDM 2.x
++                // branch below), avoiding MmWriteCombined page transitions and all-vCPU
++                // TLB shootdowns whenever shared window/D3D surfaces resize.
 +                allocationInfo->PreferredSegment.SegmentId0 = 1;
 +                allocationInfo->PreferredSegment.Direction0 = 0;
-+                allocationInfo->Flags.CpuVisible = FALSE;
++                allocationInfo->Flags.CpuVisible = TRUE;
++                allocationInfo->Flags.Cached = TRUE;
 +                allocationInfo->SupportedReadSegmentSet = 0b1;
 +                allocationInfo->SupportedWriteSegmentSet = 0b1;
 +            }
@@ -1983,7 +2186,7 @@ index 07a395e..2eb9b16 100644
              allocationInfo->EvictionSegmentSet = 1;
              allocationInfo->PreferredSegment.SegmentId0 = 1;
              allocationInfo->PreferredSegment.Direction0 = 0;
-@@ -1254,6 +1531,7 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1254,6 +1577,7 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
              }
              allocationInfo->SupportedReadSegmentSet = 0b1;
              allocationInfo->SupportedWriteSegmentSet = 0b1;
@@ -1991,7 +2194,7 @@ index 07a395e..2eb9b16 100644
              if (resourceExchange->OptionsShared.primary)
              {
                  // Promote to the active scanout source as soon as the runtime
-@@ -1509,8 +1787,8 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
+@@ -1509,8 +1833,8 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
                      KmdShmemMapping *node = NULL;
                      if (userVa != NULL)
                      {
@@ -2002,7 +2205,7 @@ index 07a395e..2eb9b16 100644
                      }
                      if (node != NULL)
                      {
-@@ -1589,6 +1867,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
+@@ -1589,6 +1913,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
      else
      {
          resInfo->IsBlob = FALSE;
@@ -2051,7 +2254,7 @@ index 1b3f266..7a7412f 100644
      VioGpuAllocationLockGuard LockGuard() {
          return VioGpuAllocationLockGuard{this};
 diff --git a/viogpu3d/viogpu_command.cpp b/viogpu3d/viogpu_command.cpp
-index 3a8798f..1b57bae 100644
+index 3a8798f..4c6193d 100644
 --- a/viogpu3d/viogpu_command.cpp
 +++ b/viogpu3d/viogpu_command.cpp
 @@ -99,7 +99,13 @@ void VioGpuCommand::PrepareSubmit(const DXGKARG_SUBMITCOMMAND *pSubmitCommand)
@@ -2109,7 +2312,7 @@ index 3a8798f..1b57bae 100644
      {
          DbgPrint(TRACE_LEVEL_WARNING,
                   ("<---> %s SKIP fence_id=%d (duplicate/regressing or preempt-acked)\n",
-@@ -1035,6 +1059,755 @@ void VioGpuCommander::PreemptRelease(UINT dropThrough)
+@@ -1035,6 +1059,972 @@ void VioGpuCommander::PreemptRelease(UINT dropThrough)
  
  PAGED_CODE_SEG_BEGIN
  
@@ -2240,22 +2443,63 @@ index 3a8798f..1b57bae 100644
 +    {
 +        return;
 +    }
++
++    const ULONGLONG newArea =
++        (ULONGLONG)(r.right - r.left) * (ULONGLONG)(r.bottom - r.top);
++    UINT bestMergeIdx = maxEntries;
++    ULONGLONG bestWaste = MAXULONGLONG;
++
 +    for (UINT i = 0; i < *pCount; i++)
 +    {
-+        if (list[i].Alloc == alloc)
++        if (list[i].Alloc != alloc)
 +        {
-+            if (r.left < list[i].Bounds.left) list[i].Bounds.left = r.left;
-+            if (r.top < list[i].Bounds.top) list[i].Bounds.top = r.top;
-+            if (r.right > list[i].Bounds.right) list[i].Bounds.right = r.right;
-+            if (r.bottom > list[i].Bounds.bottom) list[i].Bounds.bottom = r.bottom;
++            continue;
++        }
++        const RECT &b = list[i].Bounds;
++        if (r.left >= b.left && r.top >= b.top && r.right <= b.right && r.bottom <= b.bottom)
++        {
 +            return;
 +        }
++        const LONG uL = min(b.left, r.left);
++        const LONG uT = min(b.top, r.top);
++        const LONG uR = max(b.right, r.right);
++        const LONG uB = max(b.bottom, r.bottom);
++        const ULONGLONG existArea =
++            (ULONGLONG)(b.right - b.left) * (ULONGLONG)(b.bottom - b.top);
++        const ULONGLONG unionArea =
++            (ULONGLONG)(uR - uL) * (ULONGLONG)(uB - uT);
++        const ULONGLONG sumArea = existArea + newArea;
++        if (unionArea <= sumArea + (sumArea >> 2))
++        {
++            list[i].Bounds.left = uL;
++            list[i].Bounds.top = uT;
++            list[i].Bounds.right = uR;
++            list[i].Bounds.bottom = uB;
++            return;
++        }
++        const ULONGLONG waste = (unionArea > sumArea) ? (unionArea - sumArea) : 0;
++        if (waste < bestWaste)
++        {
++            bestWaste = waste;
++            bestMergeIdx = i;
++        }
 +    }
++
 +    if (*pCount < maxEntries)
 +    {
 +        list[*pCount].Alloc = alloc;
 +        list[*pCount].Bounds = r;
 +        (*pCount)++;
++        return;
++    }
++
++    if (bestMergeIdx < *pCount)
++    {
++        RECT &b = list[bestMergeIdx].Bounds;
++        if (r.left < b.left) b.left = r.left;
++        if (r.top < b.top) b.top = r.top;
++        if (r.right > b.right) b.right = r.right;
++        if (r.bottom > b.bottom) b.bottom = r.bottom;
 +    }
 +}
 +
@@ -2264,6 +2508,60 @@ index 3a8798f..1b57bae 100644
 +    if (v < 0) return 0;
 +    if (v > 255) return 255;
 +    return (UCHAR)v;
++}
++
++// Bit-exact equivalent of (x + 127u) / 255u for all x in [0, 65025] without
++// integer division.
++static __inline UINT Div255Round(UINT x)
++{
++    UINT t = x + 128u;
++    return (t + (t >> 8)) >> 8;
++}
++
++static __inline ULONG BlendPixelAlphaSca255(ULONG sp, ULONG dp)
++{
++    const UINT sa = sp >> 24;
++    if (sa == 0)
++    {
++        return dp;
++    }
++    if (sa == 255u)
++    {
++        return sp;
++    }
++    const UINT inv = 255u - sa;
++    const UINT sb = sp & 0xFFu, sg = (sp >> 8) & 0xFFu, sr = (sp >> 16) & 0xFFu;
++    const UINT db = dp & 0xFFu, dg = (dp >> 8) & 0xFFu, dr = (dp >> 16) & 0xFFu, da = dp >> 24;
++    const UINT ob = ClampU8((INT)(sb + Div255Round(db * inv)));
++    const UINT og = ClampU8((INT)(sg + Div255Round(dg * inv)));
++    const UINT orr = ClampU8((INT)(sr + Div255Round(dr * inv)));
++    const UINT oa = ClampU8((INT)(sa + Div255Round(da * inv)));
++    return ob | (og << 8) | (orr << 16) | (oa << 24);
++}
++
++static __inline ULONG BlendPixelGeneral(ULONG sp, ULONG dp, UINT sca, BOOLEAN hasAlpha)
++{
++    const UINT sb = sp & 0xFFu, sg = (sp >> 8) & 0xFFu, sr = (sp >> 16) & 0xFFu, sa = sp >> 24;
++    const UINT db = dp & 0xFFu, dg = (dp >> 8) & 0xFFu, dr = (dp >> 16) & 0xFFu, da = dp >> 24;
++    UINT ob, og, orr, oa;
++    if (hasAlpha)
++    {
++        const UINT a = Div255Round(sa * sca);
++        const UINT inv = 255u - a;
++        ob = ClampU8((INT)(Div255Round(sb * sca) + Div255Round(db * inv)));
++        og = ClampU8((INT)(Div255Round(sg * sca) + Div255Round(dg * inv)));
++        orr = ClampU8((INT)(Div255Round(sr * sca) + Div255Round(dr * inv)));
++        oa = ClampU8((INT)(a + Div255Round(da * inv)));
++    }
++    else
++    {
++        const UINT inv = 255u - sca;
++        ob = Div255Round(sb * sca + db * inv);
++        og = Div255Round(sg * sca + dg * inv);
++        orr = Div255Round(sr * sca + dr * inv);
++        oa = da;
++    }
++    return ob | (og << 8) | (orr << 16) | (oa << 24);
 +}
 +
 +} // namespace
@@ -2336,7 +2634,9 @@ index 3a8798f..1b57bae 100644
 +                                switch (cf.Rop)
 +                                {
 +                                    case DXGK_GDIROPCF_PATCOPY:
-+                                        for (LONG x = r.left; x < r.right; x++) row[x] = cf.Color;
++                                        __stosd(row + r.left,
++                                                cf.Color,
++                                                (SIZE_T)(r.right - r.left));
 +                                        break;
 +                                    case DXGK_GDIROPCF_PATINVERT:
 +                                        for (LONG x = r.left; x < r.right; x++) row[x] ^= cf.Color;
@@ -2354,7 +2654,9 @@ index 3a8798f..1b57bae 100644
 +                                        for (LONG x = r.left; x < r.right; x++) row[x] |= cf.Color;
 +                                        break;
 +                                    default:
-+                                        for (LONG x = r.left; x < r.right; x++) row[x] = cf.Color;
++                                        __stosd(row + r.left,
++                                                cf.Color,
++                                                (SIZE_T)(r.right - r.left));
 +                                        break;
 +                                }
 +                            }
@@ -2487,6 +2789,11 @@ index 3a8798f..1b57bae 100644
 +                    {
 +                        const UINT sca = ab.SourceConstantAlpha;
 +                        const BOOLEAN hasAlpha = ab.SourceHasAlpha;
++                        const BOOLEAN sameScaleX = (srcW == dstW);
++                        const BOOLEAN sameScaleY = (srcH == dstH);
++                        const BOOLEAN fastAlpha255 = (hasAlpha && sca == 255u);
++                        const BOOLEAN opaqueCopy = (!hasAlpha && sca == 255u);
++                        const ULONGLONG stepX32 = sameScaleX ? 0 : (((ULONGLONG)(ULONG)srcW << 32) / (ULONGLONG)(ULONG)dstW);
 +                        LONG srcXLimit = src.HasOverridePitch ? max(ab.SrcRect.left, ab.SrcRect.right) : (LONG)src.Width;
 +                        if (srcXLimit <= 0) srcXLimit = 1;
 +                        for (UINT ri = 0; ri < nRects; ri++)
@@ -2498,7 +2805,9 @@ index 3a8798f..1b57bae 100644
 +                            }
 +                            for (LONG y = r.top; y < r.bottom; y++)
 +                            {
-+                                LONG sy = ab.SrcRect.top + (LONG)(((LONGLONG)(y - ab.DstRect.top) * srcH) / dstH);
++                                LONG sy = sameScaleY
++                                              ? (ab.SrcRect.top + (y - ab.DstRect.top))
++                                              : (ab.SrcRect.top + (LONG)(((LONGLONG)(y - ab.DstRect.top) * srcH) / dstH));
 +                                if (sy < 0) sy = 0;
 +                                if (!src.HasOverridePitch && sy >= (LONG)src.Height) sy = (LONG)src.Height - 1;
 +                                if (!RowInBounds(dst, y, r.right) || !RowInBounds(src, sy, srcXLimit))
@@ -2507,34 +2816,77 @@ index 3a8798f..1b57bae 100644
 +                                }
 +                                ULONG *dRow = (ULONG *)(dst.Base + (ULONGLONG)y * dst.Pitch);
 +                                const ULONG *sRow = (const ULONG *)(src.Base + (ULONGLONG)sy * src.Pitch);
-+                                for (LONG x = r.left; x < r.right; x++)
++                                if (sameScaleX)
 +                                {
-+                                    LONG sx = ab.SrcRect.left + (LONG)(((LONGLONG)(x - ab.DstRect.left) * srcW) / dstW);
++                                    const LONG sxOff = ab.SrcRect.left - ab.DstRect.left;
++                                    const LONG sx0 = r.left + sxOff;
++                                    const LONG sxEnd = r.right + sxOff;
++                                    if (sx0 >= 0 && sxEnd <= srcXLimit)
++                                    {
++                                        if (opaqueCopy)
++                                        {
++                                            for (LONG x = r.left; x < r.right; x++)
++                                            {
++                                                dRow[x] = (sRow[x + sxOff] & 0x00FFFFFFu) | (dRow[x] & 0xFF000000u);
++                                            }
++                                        }
++                                        else if (fastAlpha255)
++                                        {
++                                            for (LONG x = r.left; x < r.right; x++)
++                                            {
++                                                dRow[x] = BlendPixelAlphaSca255(sRow[x + sxOff], dRow[x]);
++                                            }
++                                        }
++                                        else
++                                        {
++                                            for (LONG x = r.left; x < r.right; x++)
++                                            {
++                                                dRow[x] = BlendPixelGeneral(sRow[x + sxOff], dRow[x], sca, hasAlpha);
++                                            }
++                                        }
++                                        continue;
++                                    }
++                                }
++                                if (srcW == 1)
++                                {
++                                    LONG sx = ab.SrcRect.left;
 +                                    if (sx < 0) sx = 0;
 +                                    if (sx >= srcXLimit) sx = srcXLimit - 1;
-+                                    ULONG sp = sRow[sx];
-+                                    ULONG dp = dRow[x];
-+                                    UINT sb = sp & 0xFF, sg = (sp >> 8) & 0xFF, sr = (sp >> 16) & 0xFF, sa = (sp >> 24) & 0xFF;
-+                                    UINT db = dp & 0xFF, dg = (dp >> 8) & 0xFF, dr = (dp >> 16) & 0xFF, da = (dp >> 24) & 0xFF;
-+                                    UINT ob, og, orr, oa;
-+                                    if (hasAlpha)
++                                    const ULONG sp = sRow[sx];
++                                    if (fastAlpha255)
 +                                    {
-+                                        UINT a = (sa * sca + 127u) / 255u;
-+                                        UINT inv = 255u - a;
-+                                        ob  = ClampU8((INT)((sb * sca + 127u) / 255u + (db * inv + 127u) / 255u));
-+                                        og  = ClampU8((INT)((sg * sca + 127u) / 255u + (dg * inv + 127u) / 255u));
-+                                        orr = ClampU8((INT)((sr * sca + 127u) / 255u + (dr * inv + 127u) / 255u));
-+                                        oa  = ClampU8((INT)(a + (da * inv + 127u) / 255u));
++                                        const UINT sa = sp >> 24;
++                                        if (sa == 255u)
++                                        {
++                                            __stosd(dRow + r.left, sp, (SIZE_T)(r.right - r.left));
++                                        }
++                                        else if (sa != 0)
++                                        {
++                                            for (LONG x = r.left; x < r.right; x++)
++                                            {
++                                                dRow[x] = BlendPixelAlphaSca255(sp, dRow[x]);
++                                            }
++                                        }
 +                                    }
 +                                    else
 +                                    {
-+                                        UINT inv = 255u - sca;
-+                                        ob  = (sb * sca + db * inv + 127u) / 255u;
-+                                        og  = (sg * sca + dg * inv + 127u) / 255u;
-+                                        orr = (sr * sca + dr * inv + 127u) / 255u;
-+                                        oa  = da;
++                                        for (LONG x = r.left; x < r.right; x++)
++                                        {
++                                            dRow[x] = BlendPixelGeneral(sp, dRow[x], sca, hasAlpha);
++                                        }
 +                                    }
-+                                    dRow[x] = ob | (og << 8) | (orr << 16) | (oa << 24);
++                                    continue;
++                                }
++                                ULONGLONG accX = (ULONGLONG)(ULONG)(r.left - ab.DstRect.left) * stepX32;
++                                for (LONG x = r.left; x < r.right; x++)
++                                {
++                                    LONG sx = ab.SrcRect.left + (LONG)(accX >> 32);
++                                    accX += stepX32;
++                                    if (sx < 0) sx = 0;
++                                    if (sx >= srcXLimit) sx = srcXLimit - 1;
++                                    const ULONG sp = sRow[sx];
++                                    dRow[x] = fastAlpha255 ? BlendPixelAlphaSca255(sp, dRow[x])
++                                                           : BlendPixelGeneral(sp, dRow[x], sca, hasAlpha);
 +                                }
 +                            }
 +                            MarkGdiDirty(dirty, &nDirty, RTL_NUMBER_OF(dirty), dst.Alloc, r);
@@ -2564,6 +2916,9 @@ index 3a8798f..1b57bae 100644
 +                    const LONG dstH = sb.DstRect.bottom - sb.DstRect.top;
 +                    if (srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 && src.Bpp == 4 && dst.Bpp == 4)
 +                    {
++                        const BOOLEAN sameScaleX = (srcW == dstW && !sb.MirrorX);
++                        const BOOLEAN sameScaleY = (srcH == dstH && !sb.MirrorY);
++                        const ULONGLONG stepX32 = ((ULONGLONG)(ULONG)srcW << 32) / (ULONGLONG)(ULONG)dstW;
 +                        LONG srcXLimit = src.HasOverridePitch ? max(sb.SrcRect.left, sb.SrcRect.right) : (LONG)src.Width;
 +                        if (srcXLimit <= 0) srcXLimit = 1;
 +                        for (UINT ri = 0; ri < nRects; ri++)
@@ -2575,8 +2930,16 @@ index 3a8798f..1b57bae 100644
 +                            }
 +                            for (LONG y = r.top; y < r.bottom; y++)
 +                            {
-+                                LONG dyOff = sb.MirrorY ? (sb.DstRect.bottom - 1 - y) : (y - sb.DstRect.top);
-+                                LONG sy = sb.SrcRect.top + (LONG)(((LONGLONG)dyOff * srcH) / dstH);
++                                LONG sy;
++                                if (sameScaleY)
++                                {
++                                    sy = sb.SrcRect.top + (y - sb.DstRect.top);
++                                }
++                                else
++                                {
++                                    LONG dyOff = sb.MirrorY ? (sb.DstRect.bottom - 1 - y) : (y - sb.DstRect.top);
++                                    sy = sb.SrcRect.top + (LONG)(((LONGLONG)dyOff * srcH) / dstH);
++                                }
 +                                if (sy < 0) sy = 0;
 +                                if (!src.HasOverridePitch && sy >= (LONG)src.Height) sy = (LONG)src.Height - 1;
 +                                if (!RowInBounds(dst, y, r.right) || !RowInBounds(src, sy, srcXLimit))
@@ -2585,13 +2948,47 @@ index 3a8798f..1b57bae 100644
 +                                }
 +                                ULONG *dRow = (ULONG *)(dst.Base + (ULONGLONG)y * dst.Pitch);
 +                                const ULONG *sRow = (const ULONG *)(src.Base + (ULONGLONG)sy * src.Pitch);
-+                                for (LONG x = r.left; x < r.right; x++)
++                                if (srcW == 1)
 +                                {
-+                                    LONG dxOff = sb.MirrorX ? (sb.DstRect.right - 1 - x) : (x - sb.DstRect.left);
-+                                    LONG sx = sb.SrcRect.left + (LONG)(((LONGLONG)dxOff * srcW) / dstW);
++                                    LONG sx = sb.SrcRect.left;
 +                                    if (sx < 0) sx = 0;
 +                                    if (sx >= srcXLimit) sx = srcXLimit - 1;
-+                                    dRow[x] = sRow[sx];
++                                    __stosd(dRow + r.left, sRow[sx], (SIZE_T)(r.right - r.left));
++                                    continue;
++                                }
++                                if (sameScaleX)
++                                {
++                                    const LONG sx0 = sb.SrcRect.left + (r.left - sb.DstRect.left);
++                                    const LONG sxEnd = sx0 + (r.right - r.left);
++                                    if (sx0 >= 0 && sxEnd <= srcXLimit)
++                                    {
++                                        RtlCopyMemory(dRow + r.left, sRow + sx0, (SIZE_T)(r.right - r.left) * 4);
++                                        continue;
++                                    }
++                                }
++                                if (!sb.MirrorX)
++                                {
++                                    ULONGLONG accX = (ULONGLONG)(ULONG)(r.left - sb.DstRect.left) * stepX32;
++                                    for (LONG x = r.left; x < r.right; x++)
++                                    {
++                                        LONG sx = sb.SrcRect.left + (LONG)(accX >> 32);
++                                        accX += stepX32;
++                                        if (sx < 0) sx = 0;
++                                        if (sx >= srcXLimit) sx = srcXLimit - 1;
++                                        dRow[x] = sRow[sx];
++                                    }
++                                }
++                                else
++                                {
++                                    ULONGLONG accX = (ULONGLONG)(ULONG)(sb.DstRect.right - 1 - r.left) * stepX32;
++                                    for (LONG x = r.left; x < r.right; x++)
++                                    {
++                                        LONG sx = sb.SrcRect.left + (LONG)(accX >> 32);
++                                        accX -= stepX32;
++                                        if (sx < 0) sx = 0;
++                                        if (sx >= srcXLimit) sx = srcXLimit - 1;
++                                        dRow[x] = sRow[sx];
++                                    }
 +                                }
 +                            }
 +                            MarkGdiDirty(dirty, &nDirty, RTL_NUMBER_OF(dirty), dst.Alloc, r);
@@ -2623,6 +3020,9 @@ index 3a8798f..1b57bae 100644
 +                    const ULONG keyVal = tb.Color & keyMask;
 +                    if (srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 && src.Bpp == 4 && dst.Bpp == 4)
 +                    {
++                        const BOOLEAN sameScaleX = (srcW == dstW);
++                        const BOOLEAN sameScaleY = (srcH == dstH);
++                        const ULONGLONG stepX32 = sameScaleX ? 0 : (((ULONGLONG)(ULONG)srcW << 32) / (ULONGLONG)(ULONG)dstW);
 +                        LONG srcXLimit = src.HasOverridePitch ? max(tb.SrcRect.left, tb.SrcRect.right) : (LONG)src.Width;
 +                        if (srcXLimit <= 0) srcXLimit = 1;
 +                        for (UINT ri = 0; ri < nRects; ri++)
@@ -2634,7 +3034,9 @@ index 3a8798f..1b57bae 100644
 +                            }
 +                            for (LONG y = r.top; y < r.bottom; y++)
 +                            {
-+                                LONG sy = tb.SrcRect.top + (LONG)(((LONGLONG)(y - tb.DstRect.top) * srcH) / dstH);
++                                LONG sy = sameScaleY
++                                              ? (tb.SrcRect.top + (y - tb.DstRect.top))
++                                              : (tb.SrcRect.top + (LONG)(((LONGLONG)(y - tb.DstRect.top) * srcH) / dstH));
 +                                if (sy < 0) sy = 0;
 +                                if (!src.HasOverridePitch && sy >= (LONG)src.Height) sy = (LONG)src.Height - 1;
 +                                if (!RowInBounds(dst, y, r.right) || !RowInBounds(src, sy, srcXLimit))
@@ -2643,9 +3045,27 @@ index 3a8798f..1b57bae 100644
 +                                }
 +                                ULONG *dRow = (ULONG *)(dst.Base + (ULONGLONG)y * dst.Pitch);
 +                                const ULONG *sRow = (const ULONG *)(src.Base + (ULONGLONG)sy * src.Pitch);
++                                if (sameScaleX)
++                                {
++                                    const LONG sxOff = tb.SrcRect.left - tb.DstRect.left;
++                                    if (r.left + sxOff >= 0 && r.right + sxOff <= srcXLimit)
++                                    {
++                                        for (LONG x = r.left; x < r.right; x++)
++                                        {
++                                            ULONG px = sRow[x + sxOff];
++                                            if ((px & keyMask) != keyVal)
++                                            {
++                                                dRow[x] = px;
++                                            }
++                                        }
++                                        continue;
++                                    }
++                                }
++                                ULONGLONG accX = (ULONGLONG)(ULONG)(r.left - tb.DstRect.left) * stepX32;
 +                                for (LONG x = r.left; x < r.right; x++)
 +                                {
-+                                    LONG sx = tb.SrcRect.left + (LONG)(((LONGLONG)(x - tb.DstRect.left) * srcW) / dstW);
++                                    LONG sx = tb.SrcRect.left + (LONG)(accX >> 32);
++                                    accX += stepX32;
 +                                    if (sx < 0) sx = 0;
 +                                    if (sx >= srcXLimit) sx = srcXLimit - 1;
 +                                    ULONG px = sRow[sx];
@@ -2750,15 +3170,15 @@ index 3a8798f..1b57bae 100644
 +                                    UCHAR oR, oG, oB;
 +                                    if (hasGamma)
 +                                    {
-+                                        oR = (aR == 0) ? (UCHAR)dR : ((aR == 255) ? (UCHAR)fg2R : inv[ClampU8(fwd[dR] + ((fgR - (INT)fwd[dR]) * aR + 127) / 255)]);
-+                                        oG = (aG == 0) ? (UCHAR)dG : ((aG == 255) ? (UCHAR)fg2G : inv[ClampU8(fwd[dG] + ((fgG - (INT)fwd[dG]) * aG + 127) / 255)]);
-+                                        oB = (aB == 0) ? (UCHAR)dB : ((aB == 255) ? (UCHAR)fg2B : inv[ClampU8(fwd[dB] + ((fgB - (INT)fwd[dB]) * aB + 127) / 255)]);
++                                        oR = (aR == 0) ? (UCHAR)dR : ((aR == 255) ? (UCHAR)fg2R : inv[Div255Round((UINT)fwd[dR] * (255u - (UINT)aR) + (UINT)fgR * (UINT)aR)]);
++                                        oG = (aG == 0) ? (UCHAR)dG : ((aG == 255) ? (UCHAR)fg2G : inv[Div255Round((UINT)fwd[dG] * (255u - (UINT)aG) + (UINT)fgG * (UINT)aG)]);
++                                        oB = (aB == 0) ? (UCHAR)dB : ((aB == 255) ? (UCHAR)fg2B : inv[Div255Round((UINT)fwd[dB] * (255u - (UINT)aB) + (UINT)fgB * (UINT)aB)]);
 +                                    }
 +                                    else
 +                                    {
-+                                        oR = (UCHAR)(dR + ((fg2R - dR) * aR + 127) / 255);
-+                                        oG = (UCHAR)(dG + ((fg2G - dG) * aG + 127) / 255);
-+                                        oB = (UCHAR)(dB + ((fg2B - dB) * aB + 127) / 255);
++                                        oR = (UCHAR)Div255Round((UINT)dR * (255u - (UINT)aR) + (UINT)fg2R * (UINT)aR);
++                                        oG = (UCHAR)Div255Round((UINT)dG * (255u - (UINT)aG) + (UINT)fg2G * (UINT)aG);
++                                        oB = (UCHAR)Div255Round((UINT)dB * (255u - (UINT)aB) + (UINT)fg2B * (UINT)aB);
 +                                    }
 +                                    dRow[x] = (ULONG)oB | ((ULONG)oG << 8) | ((ULONG)oR << 16) | dA;
 +                                }
@@ -2865,7 +3285,7 @@ index 3a8798f..1b57bae 100644
  NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
  {
      PAGED_CODE();
-@@ -1051,6 +1824,16 @@ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
+@@ -1051,6 +2041,16 @@ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
          if (allocation)
          {
              allocation->m_SegmentAddress = allocList->PhysicalAddress;
@@ -2882,7 +3302,7 @@ index 3a8798f..1b57bae 100644
          }
          if (allocation && allocation->IsBlob())
          {
-@@ -1115,12 +1898,22 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
+@@ -1115,12 +2115,22 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
      // finds nothing and builds a fresh fence-only command.  Resurrecting a
      // command twice would double-insert it into the submit queue (0x139).
      VioGpuCommand *cmd = NULL;
@@ -2908,7 +3328,7 @@ index 3a8798f..1b57bae 100644
          InterlockedCompareExchangePointer(&m_pAdapter->m_PagingStampPriv,
                                            NULL,
                                            pSubmitCommand->pDmaBufferPrivateData);
-@@ -1138,7 +1931,11 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
+@@ -1138,7 +2148,11 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
                    __FUNCTION__,
                    pSubmitCommand->SubmissionFenceId));
          m_pAdapter->CompleteFenceWithoutWork(pSubmitCommand->SubmissionFenceId,
@@ -2936,7 +3356,7 @@ index 5064ea2..370f21f 100644
      char *m_pCommand;
      char *m_pEnd;
 diff --git a/viogpu3d/viogpu_device.cpp b/viogpu3d/viogpu_device.cpp
-index 28fe698..73c2a06 100644
+index 28fe698..ef10ebb 100644
 --- a/viogpu3d/viogpu_device.cpp
 +++ b/viogpu3d/viogpu_device.cpp
 @@ -115,6 +115,11 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
@@ -2951,7 +3371,18 @@ index 28fe698..73c2a06 100644
      // Calculate rect covering all SubRectx
      RECT coverRect = pPresent->pDstSubRects[0];
      for (UINT i = 1; i < pPresent->SubRectCnt; i++)
-@@ -270,29 +275,58 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
+@@ -257,7 +262,9 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
+         UINT sizeOfOneRect = 4 * (VIRGL_CMD_RESOURCE_COPY_REGION_SIZE + 1);
+ 
+         // TODO: Support MultiPassOffset
+-        UINT rectCnt = min(pPresent->SubRectCnt, (pPresent->DmaSize - 0x100) / sizeOfOneRect);
++        UINT rectCnt = (pPresent->DmaSize > 0x140)
++                           ? min(pPresent->SubRectCnt, (pPresent->DmaSize - 0x140) / sizeOfOneRect)
++                           : 0;
+ 
+         VIOGPU_COMMAND_HDR *cmd_hdr = (VIOGPU_COMMAND_HDR *)dmaBuf;
+         cmd_hdr->type = VIOGPU_CMD_SUBMIT;
+@@ -270,29 +277,58 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
              cmd_hdr->flags |= VIOGPU_EXECBUF_VIRGL;
          }
  
@@ -3018,7 +3449,7 @@ index 28fe698..73c2a06 100644
      }
  
      if (dst->IsCoherent())
-@@ -360,7 +394,11 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
+@@ -360,7 +396,11 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
          VioGpuAllocation *srcAlloc = NULL;
          ULONGLONG flipToken = 0;
          BOOLEAN packetGate = FALSE;
@@ -3030,7 +3461,7 @@ index 28fe698..73c2a06 100644
          if (dxgk_src->hDeviceSpecificAllocation)
          {
              VioGpuDeviceAllocation *srcDev =
-@@ -461,13 +499,18 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
+@@ -461,13 +501,18 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
  
      cmd->SetDmaBuf((char *)pPresent->pDmaBuffer);
  
@@ -3050,7 +3481,7 @@ index 28fe698..73c2a06 100644
  
      if (dxgk_src->hDeviceSpecificAllocation != NULL)
      {
-@@ -504,8 +547,13 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
+@@ -504,8 +549,13 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
      // DXGK_PRESENT_SOURCE_INDEX (1) / DXGK_PRESENT_DESTINATION_INDEX (2);
      // there is no separate length field, so the count is
      // DXGK_PRESENT_MAX_INDEX + 1.
@@ -3064,7 +3495,60 @@ index 28fe698..73c2a06 100644
      if (!NT_SUCCESS(attachStatus))
      {
          m_pAdapter->commander.Unstamp(cmd);
-@@ -675,6 +723,284 @@ NTSTATUS VioGpuDevice::Render(DXGKARG_RENDER *pRender)
+@@ -516,6 +566,12 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
+ 
+     if (pPresent->Flags.Blt)
+     {
++        // Consume any present-fence token armed on this thread by the UMD
++        // (e.g. D3D9Ex windowed Blt Present running async on Neptune/DXMT).
++        // GDI blts never arm a thread token so bltToken stays 0 for them.
++        BOOLEAN packetGate = FALSE;
++        ULONGLONG bltToken = m_pAdapter->TakeThreadToken(PsGetCurrentThreadId(), &packetGate);
++
+         // The blt-present src is the back buffer DWM just rendered into.
+         // When it is a flip primary, latch it as the active VidPnSource so
+         // the vsync FlushToScreen scans out the resource directly -- no
+@@ -525,15 +581,9 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
+             VioGpuAllocation *srcAlloc = src->GetAllocation();
+             // See the Flip branch: never let a present-path latch
+             // overwrite the MMIO-flip address the vsync must report.
+-            //
+-            // No token dependency: blt presents (GDI / redirection model)
+-            // carry their pixels in the DMA buffer's transfer commands, not
+-            // in a GPU render the present fence tracks, and the UMD does not
+-            // arm a present fence for them.  Peeking here would chain the
+-            // desktop's GDI updates behind an unrelated 3D client's frame.
+             PHYSICAL_ADDRESS zeroBltAddr = {};
+             if (srcAlloc && srcAlloc->IsPrimary())
+-                m_pAdapter->vidpn.SetScanoutSource(srcAlloc, zeroBltAddr, 0);
++                m_pAdapter->vidpn.SetScanoutSource(srcAlloc, zeroBltAddr, bltToken);
+         }
+         // Re-flush the scanout when the blt writes into the resource being
+         // scanned out (GDI shared-primary model; see RearmFlipIfScanout).
+@@ -548,6 +598,22 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
+         if (pPresent->pDmaBuffer && dst && src)
+         {
+             char *bodyStart = (char *)pPresent->pDmaBuffer;
++            // Park VIRGL_CCMD_RESOURCE_COPY_REGION until the host Neptune GPU
++            // finishes rendering `src` (prevents ANGLE from reading stale or
++            // mid-frame WPF/D3D9Ex backbuffers into DWM redirection surfaces).
++            if (bltToken != 0 && !m_pAdapter->PresentTokenRetired(bltToken) &&
++                pPresent->DmaSize >= 0x200)
++            {
++                UCHAR *buf = (UCHAR *)pPresent->pDmaBuffer;
++                VIOGPU_COMMAND_HDR *hdr = (VIOGPU_COMMAND_HDR *)buf;
++                hdr->type = VIOGPU_CMD_PRESENT_WAIT;
++                hdr->size = sizeof(ULONGLONG);
++                hdr->flags = 0;
++                hdr->ring_idx = 0;
++                RtlCopyMemory(buf + sizeof(VIOGPU_COMMAND_HDR), &bltToken, sizeof(ULONGLONG));
++                pPresent->pDmaBuffer = buf + sizeof(VIOGPU_COMMAND_HDR) + sizeof(ULONGLONG);
++                cmd->SetKmdAuthored();
++            }
+             GenerateBltPresent(pPresent, src, dst);
+             // Carry the just-built body to SubmitCommandVirtual by
+             // value (the submit DDI only sees a GPU VA in the virtual model).
+@@ -675,6 +741,284 @@ NTSTATUS VioGpuDevice::Render(DXGKARG_RENDER *pRender)
      return STATUS_SUCCESS;
  };
  
@@ -3389,7 +3873,7 @@ index 6660888..ac169d5 100644
      VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAllocation *allocation);
      VioGpuDeviceAllocation(const VioGpuDeviceAllocation &other) = delete;
 diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
-index a234d8e..91b0ca8 100644
+index a234d8e..5071855 100644
 --- a/viogpu3d/viogpu_vidpn.cpp
 +++ b/viogpu3d/viogpu_vidpn.cpp
 @@ -45,6 +45,10 @@ VioGpuVidPN::VioGpuVidPN(VioGpuAdapter *adapter)
@@ -3688,7 +4172,7 @@ index a234d8e..91b0ca8 100644
              vidpn->ArmVsyncTimer(TRUE);
          }
  
-@@ -2863,9 +3015,87 @@ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -2863,9 +3015,89 @@ void VioGpuVidPN::FlipThread(void *ctx)
          }
      }
  
@@ -3734,10 +4218,12 @@ index a234d8e..91b0ca8 100644
 +    // triggers 16k IPIs/s on 8 vCPUs, burning >200% host CPU and regressing
 +    // WinSAT mfmedia (HD video decode) below the 5.9 cap.
 +    // ArmVsyncTimer accumulates exact 100ns deadlines, so a 4 ms tick (250 Hz)
-+    // for >64 Hz and 5 ms (200 Hz) for <=64 Hz preserves exact average VSync
-+    // cadence with 8x fewer clock interrupts and lets multimedia apps select
-+    // their own 1 ms resolution without being forced to 0.5 ms.
-+    ULONG desired = (period100ns < 156250LL) ? 40000UL : 50000UL;
++    // avoids the 15/15/20 ms short-slot quantization of a 5 ms tick at 60 Hz
++    // (which clipped 1.67 ms off two-thirds of VSync slots and caused DWM
++    // phase misses during live window resize) while keeping 8x fewer clock
++    // interrupts than 0.5 ms and letting multimedia apps select 1 ms on demand.
++    UNREFERENCED_PARAMETER(period100ns);
++    const ULONG desired = 40000UL;
 +    if (m_timerResActive && m_requestedTimerRes100ns == desired)
 +    {
 +        return;
@@ -3776,7 +4262,7 @@ index a234d8e..91b0ca8 100644
  // Arm the one-shot vsync timer for the next slot of the absolute schedule
  // (see m_nextVsyncDue).  restart: the schedule starts one period from now
  // (thread start, refresh-rate change).  Otherwise it advances one period
-@@ -2881,19 +3111,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
+@@ -2881,19 +3113,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
      {
          m_nextVsyncDue = now + period;
      }

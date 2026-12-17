@@ -2,6 +2,12 @@
 #import "VIMDisplayFingerprint.h"
 #import "VIMLocalization.h"
 #import <Metal/Metal.h>
+#if __has_include(<MetalFX/MetalFX.h>)
+#import <MetalFX/MetalFX.h>
+#define VIM_HAS_METALFX 1
+#else
+#define VIM_HAS_METALFX 0
+#endif
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #import <QuartzCore/CADisplayLink.h>
@@ -75,6 +81,12 @@
 @property id<MTLTexture> lastPresentedTexture;
 @property id<MTLTexture> lastGuestTexture;
 @property id<MTLRenderPipelineState> nearestPipeline;
+@property id<MTLRenderPipelineState> metalFXBlendPipeline;
+@property(nonatomic, strong) id spatialScaler;
+@property NSUInteger spatialInputWidth, spatialInputHeight, spatialOutputWidth, spatialOutputHeight;
+@property(nonatomic, strong) id<MTLTexture> spatialInputTexture;
+@property(nonatomic, strong) id<MTLTexture> spatialOutputTexture;
+@property BOOL lastFrameUsedMetalFX;
 @property CGSize guestPixelSize;
 @property(nonatomic, copy) NSString *diagnosticsDirectory;
 @property NSMutableSet *pressedKeys;
@@ -259,6 +271,10 @@ enum { VIMRecentCompletionCapacity = 256 };
         @"FrameStorageBytes":@(self.frameBuffer.length),
         @"MaximumDrawableCount":@(self.presentationLayer.maximumDrawableCount),
         @"ScalingFilter":self.presentationLayer.magnificationFilter?:@"",
+        @"ScalingMode":(self.scalingFilter==VIMMetalScalingFilterMetalFX?@"metalfx":(self.scalingFilter==VIMMetalScalingFilterNearest?@"nearest":@"linear")),
+        @"MetalFXSupported":@([VIMMetalView supportsMetalFXScaling]),
+        @"MetalFXActive":@(self.lastFrameUsedMetalFX),
+        @"MetalFXSharpness":@((NSInteger)llround(self.metalFXSharpness*100.0f)),
         @"AsynchronousDrawableAcquisition":@(self.asynchronousDrawableAcquisition),
         @"CoalescedBeforeEncoding":@(self.coalescedBeforeEncoding)} mutableCopy];
     if(self.measurePresentation) {
@@ -422,6 +438,7 @@ enum { VIMRecentCompletionCapacity = 256 };
         self.diagnosticsDirectory=NSProcessInfo.processInfo.environment[@"VIM_FRAME_DIAGNOSTICS"];
         self.measurePresentation=[NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_TIMING"] isEqualToString:@"1"];
         self.device = MTLCreateSystemDefaultDevice(); self.queue = [self.device newCommandQueue];
+        _metalFXSharpness = 0.40f;
         if(self.device) {
             static NSString *const kNearestShader =
                 @"#include <metal_stdlib>\n"
@@ -437,6 +454,37 @@ enum { VIMRecentCompletionCapacity = 256 };
                  "    constexpr sampler s(address::clamp_to_edge, filter::nearest);\n"
                  "    float4 c = tex.sample(s, in.uv);\n"
                  "    return float4(c.rgb, 1.0);\n"
+                 "}\n"
+                 "fragment float4 vim_metalfx_blend_fs(VOut in [[stage_in]],\n"
+                 "                                     texture2d<float> srcTex [[texture(0)]],\n"
+                 "                                     texture2d<float> fxTex [[texture(1)]],\n"
+                 "                                     constant float &sharpness [[buffer(0)]]) {\n"
+                 "    constexpr sampler sLin(address::clamp_to_edge, filter::linear);\n"
+                 "    constexpr sampler sNear(address::clamp_to_edge, filter::nearest);\n"
+                 "    float3 base = srcTex.sample(sLin, in.uv).rgb;\n"
+                 "    float3 fx = fxTex.sample(sNear, in.uv).rgb;\n"
+                 "    float2 srcSize = float2(srcTex.get_width(), srcTex.get_height());\n"
+                 "    float2 p = in.uv * srcSize - 0.5;\n"
+                 "    float2 p0 = floor(p);\n"
+                 "    float2 inv = 1.0 / srcSize;\n"
+                 "    float3 c00 = srcTex.sample(sNear, (p0 + float2(0.5, 0.5)) * inv).rgb;\n"
+                 "    float3 c10 = srcTex.sample(sNear, (p0 + float2(1.5, 0.5)) * inv).rgb;\n"
+                 "    float3 c01 = srcTex.sample(sNear, (p0 + float2(0.5, 1.5)) * inv).rgb;\n"
+                 "    float3 c11 = srcTex.sample(sNear, (p0 + float2(1.5, 1.5)) * inv).rgb;\n"
+                 "    float3 lo = min(min(c00, c10), min(c01, c11));\n"
+                 "    float3 hi = max(max(c00, c10), max(c01, c11));\n"
+                 "    const float3 lumaW = float3(0.299, 0.587, 0.114);\n"
+                 "    float baseY = dot(base, lumaW);\n"
+                 "    float fxY = dot(fx, lumaW);\n"
+                 "    float loY = min(min(dot(c00, lumaW), dot(c10, lumaW)), min(dot(c01, lumaW), dot(c11, lumaW)));\n"
+                 "    float hiY = max(max(dot(c00, lumaW), dot(c10, lumaW)), max(dot(c01, lumaW), dot(c11, lumaW)));\n"
+                 "    float clampedFxY = clamp(fxY, loY, hiY);\n"
+                 "    float3 clampedFx = clamp(fx, lo, hi);\n"
+                 "    float3 lumaOnly = clamp(base + (clampedFxY - baseY), lo, hi);\n"
+                 "    float s = saturate(sharpness);\n"
+                 "    float chromaWeight = s * s * 0.35;\n"
+                 "    float3 target = mix(lumaOnly, clampedFx, chromaWeight);\n"
+                 "    return float4(mix(base, target, s), 1.0);\n"
                  "}\n";
             NSError *shaderErr=nil;
             id<MTLLibrary> lib=[self.device newLibraryWithSource:kNearestShader options:nil error:&shaderErr];
@@ -446,6 +494,11 @@ enum { VIMRecentCompletionCapacity = 256 };
                 pdesc.fragmentFunction=[lib newFunctionWithName:@"vim_nearest_fs"];
                 pdesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
                 self.nearestPipeline=[self.device newRenderPipelineStateWithDescriptor:pdesc error:&shaderErr];
+                MTLRenderPipelineDescriptor *fxdesc=[MTLRenderPipelineDescriptor new];
+                fxdesc.vertexFunction=[lib newFunctionWithName:@"vim_nearest_vs"];
+                fxdesc.fragmentFunction=[lib newFunctionWithName:@"vim_metalfx_blend_fs"];
+                fxdesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+                self.metalFXBlendPipeline=[self.device newRenderPipelineStateWithDescriptor:fxdesc error:&shaderErr];
             }
         }
         self.drawableAcquisitionQueue=dispatch_queue_create("com.mac.virtualintelmac.drawable-acquisition",
@@ -454,7 +507,9 @@ enum { VIMRecentCompletionCapacity = 256 };
             [self setFingerprintMeasurementEnabled:YES];
         self.pressedKeys = [NSMutableSet set];
         self.guestCursorVisible = YES;
-        self.wantsLayer = YES; self.layer.backgroundColor = NSColor.blackColor.CGColor;
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+        self.layer.backgroundColor = NSColor.blackColor.CGColor;
         self.presentationLayer = [CAMetalLayer layer];
         self.presentationLayer.device = self.device;
         self.presentationLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -632,6 +687,7 @@ enum { VIMRecentCompletionCapacity = 256 };
 - (void)viewDidEndLiveResize {
     [super viewDidEndLiveResize];
     self.presentationLayer.displaySyncEnabled=YES;
+    [self updateGuestCursorScale];
     [self refreshNativeCursor];
 }
 @synthesize inputHandler=_inputHandler;
@@ -717,9 +773,8 @@ enum { VIMRecentCompletionCapacity = 256 };
     }
     return resigned;
 }
-- (void)capturePNG:(void (^)(NSData *))completion {
+- (void)captureTexture:(id<MTLTexture>)texture completion:(void (^)(NSData *))completion {
     NSUInteger epoch=self.displayEpoch;
-    id<MTLTexture> texture=self.lastGuestTexture?:self.lastPresentedTexture;
     if(!texture||self.displaySleeping){completion(nil);return;}
     NSUInteger stride=(texture.width*4+255)&~255UL,length=stride*texture.height;
     id<MTLBuffer> buffer=[self.device newBufferWithLength:length options:MTLResourceStorageModeShared];
@@ -736,6 +791,12 @@ enum { VIMRecentCompletionCapacity = 256 };
             completion(epoch==self.displayEpoch ? png : nil);
         });
     }];[command commit];
+}
+- (void)capturePNG:(void (^)(NSData *))completion {
+    [self captureTexture:(self.lastGuestTexture?:self.lastPresentedTexture) completion:completion];
+}
+- (void)capturePresentedPNG:(void (^)(NSData *))completion {
+    [self captureTexture:(self.lastPresentedTexture?:self.lastGuestTexture) completion:completion];
 }
 - (void)cancelPendingOccludedCapture {
     self.pendingOccludedCapture=nil;
@@ -780,6 +841,9 @@ enum { VIMRecentCompletionCapacity = 256 };
     self.displaySleeping=YES;
     self.guestCapsLockState=NO;
     self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;
+    self.spatialScaler=nil;self.spatialInputTexture=nil;self.spatialOutputTexture=nil;
+    self.spatialInputWidth=self.spatialInputHeight=self.spatialOutputWidth=self.spatialOutputHeight=0;
+    self.lastFrameUsedMetalFX=NO;
     self.presentationLayer.hidden=YES;self.frameBuffer=nil;
     [self cancelPendingSurface];
     [self retirePendingOccludedCapture];
@@ -1056,13 +1120,16 @@ enum { VIMRecentCompletionCapacity = 256 };
         @"CurrentCursorMatchesEffective":@(effectiveHidden?self.hostCursorHidden:(NSCursor.currentCursor==effective)),
         @"CursorReassertCount":@(self.cursorReassertCount)};
 }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (BOOL)isOpaque { return YES; }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
-    if(self.mouseTracking)[self removeTrackingArea:self.mouseTracking];
-    self.mouseTracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect
-        options:NSTrackingMouseEnteredAndExited|NSTrackingMouseMoved|NSTrackingCursorUpdate|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
-        owner:self userInfo:nil];
-    [self addTrackingArea:self.mouseTracking];
+    if(!self.mouseTracking) {
+        self.mouseTracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited|NSTrackingMouseMoved|NSTrackingCursorUpdate|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
+            owner:self userInfo:nil];
+        [self addTrackingArea:self.mouseTracking];
+    }
 }
 - (void)emit:(NSArray *)events { if(self.inputHandler)self.inputHandler(events); }
 // Most physical keys have a QCode. JIS keypad comma only has a QNUM in
@@ -1457,17 +1524,86 @@ enum { VIMRecentCompletionCapacity = 256 };
         [CATransaction begin]; [CATransaction setDisableActions:YES];
         self.presentationLayer.frame = content;self.presentationLayoutUpdates++;
         [CATransaction commit];
-        [self refreshNativeCursor];
+        if(!self.inLiveResize)[self refreshNativeCursor];
     }
-    [self updateGuestCursorScale];
+    if(!self.inLiveResize)[self updateGuestCursorScale];
 }
-- (void)setNearestNeighborScaling:(BOOL)nearestNeighborScaling {
-    _nearestNeighborScaling=nearestNeighborScaling;
++ (BOOL)supportsMetalFXScaling {
+#if VIM_HAS_METALFX
+    if(@available(macOS 13.0,*)) {
+        static BOOL cached=NO;
+        static dispatch_once_t once;
+        dispatch_once(&once,^{
+            id<MTLDevice> dev=MTLCreateSystemDefaultDevice();
+            cached=dev!=nil && [MTLFXSpatialScalerDescriptor supportsDevice:dev];
+        });
+        return cached;
+    }
+#endif
+    return NO;
+}
+- (id)spatialScalerForInputWidth:(NSUInteger)inW height:(NSUInteger)inH outputWidth:(NSUInteger)outW height:(NSUInteger)outH {
+#if VIM_HAS_METALFX
+    if(@available(macOS 13.0,*)) {
+        if(!self.device||![MTLFXSpatialScalerDescriptor supportsDevice:self.device])return nil;
+        if(inW<320||inH<200||outW<inW||outH<inH||(outW==inW&&outH==inH)||outW>8192||outH>8192)return nil;
+        if(self.spatialScaler && self.spatialInputWidth==inW && self.spatialInputHeight==inH &&
+           self.spatialOutputWidth==outW && self.spatialOutputHeight==outH) {
+            return self.spatialScaler;
+        }
+        MTLFXSpatialScalerDescriptor *desc=[MTLFXSpatialScalerDescriptor new];
+        desc.colorTextureFormat=MTLPixelFormatBGRA8Unorm;
+        desc.outputTextureFormat=MTLPixelFormatBGRA8Unorm;
+        desc.inputWidth=inW;
+        desc.inputHeight=inH;
+        desc.outputWidth=outW;
+        desc.outputHeight=outH;
+        desc.colorProcessingMode=MTLFXSpatialScalerColorProcessingModePerceptual;
+        id<MTLFXSpatialScaler> scaler=[desc newSpatialScalerWithDevice:self.device];
+        if(!scaler)return nil;
+        self.spatialScaler=scaler;
+        self.spatialInputWidth=inW;self.spatialInputHeight=inH;
+        self.spatialOutputWidth=outW;self.spatialOutputHeight=outH;
+        self.spatialInputTexture=nil;
+        self.spatialOutputTexture=nil;
+        return scaler;
+    }
+#else
+    (void)inW;(void)inH;(void)outW;(void)outH;
+#endif
+    return nil;
+}
+- (void)reapplyScalingIfIdle {
+    if(self.frameInFlight||self.displaySleeping||self.guestDisplaySleeping||![self isWindowVisiblyPresented])return;
+    id<MTLTexture> tex=self.lastGuestTexture;
+    if(!tex||tex==self.lastPresentedTexture||!tex.width||!tex.height)return;
+    [self presentWidth:tex.width height:tex.height stride:0 sourceTexture:tex offered:0 completion:^(BOOL ok){(void)ok;}];
+}
+- (void)setScalingFilter:(VIMMetalScalingFilter)scalingFilter {
+    BOOL changed=(_scalingFilter!=scalingFilter);
+    _scalingFilter=scalingFilter;
     [CATransaction begin];[CATransaction setDisableActions:YES];
-    NSString *filter=nearestNeighborScaling?kCAFilterNearest:kCAFilterLinear;
+    NSString *filter=(scalingFilter==VIMMetalScalingFilterNearest)?kCAFilterNearest:kCAFilterLinear;
     self.presentationLayer.magnificationFilter=filter;
     self.presentationLayer.minificationFilter=filter;
     [CATransaction commit];
+    if(scalingFilter!=VIMMetalScalingFilterMetalFX) {
+        self.spatialScaler=nil;self.spatialInputTexture=nil;self.spatialOutputTexture=nil;
+        self.spatialInputWidth=self.spatialInputHeight=self.spatialOutputWidth=self.spatialOutputHeight=0;
+    }
+    if(changed)[self reapplyScalingIfIdle];
+}
+- (void)setMetalFXSharpness:(float)metalFXSharpness {
+    float clamped=MAX(0.0f,MIN(1.0f,metalFXSharpness));
+    if(fabsf(_metalFXSharpness-clamped)<0.0005f)return;
+    _metalFXSharpness=clamped;
+    if(self.scalingFilter==VIMMetalScalingFilterMetalFX)[self reapplyScalingIfIdle];
+}
+- (BOOL)nearestNeighborScaling {
+    return self.scalingFilter==VIMMetalScalingFilterNearest;
+}
+- (void)setNearestNeighborScaling:(BOOL)nearestNeighborScaling {
+    self.scalingFilter=nearestNeighborScaling?VIMMetalScalingFilterNearest:VIMMetalScalingFilterLinear;
 }
 - (void)presentWidth:(NSUInteger)width height:(NSUInteger)height stride:(NSUInteger)stride
     completion:(void (^)(BOOL))completion {
@@ -1580,17 +1716,28 @@ enum { VIMRecentCompletionCapacity = 256 };
     self.guestPixelSize=CGSizeMake(width,height);
     [self layout];
     NSUInteger drawableW=width,drawableH=height;
-    // In fullscreen Direct-to-Display scanout, Apple Silicon's DCP hardware
-    // scaler ignores CALayer.magnificationFilter=kCAFilterNearest while frames
-    // are actively arriving, causing linear blur during motion that snaps back
-    // to nearest once idle. Render nearest-neighbor at native backing pixels so
-    // the drawable is 1:1 with the physical panel and stays crisp at 120Hz.
-    if(self.nearestNeighborScaling&&self.nearestPipeline) {
+    BOOL liveResizing=self.inLiveResize||self.window.inLiveResize;
+    // Never churn CAMetalLayer.drawableSize during live border dragging:
+    // reallocating the 3-buffer IOSurface swapchain every mouse-move stalls
+    // AppKit and WindowServer. CoreAnimation scales the fixed swapchain in
+    // hardware at 120Hz until live resize finishes.
+    if(!liveResizing) {
         CGFloat backingScale=self.window.backingScaleFactor>0?self.window.backingScaleFactor:1.0;
         NSUInteger backingW=(NSUInteger)llround(self.presentationLayer.frame.size.width*backingScale);
         NSUInteger backingH=(NSUInteger)llround(self.presentationLayer.frame.size.height*backingScale);
-        if(backingW>=320&&backingH>=200&&backingW<=8192&&backingH<=8192&&(backingW>width||backingH>height)) {
-            drawableW=backingW;drawableH=backingH;
+        if(self.scalingFilter==VIMMetalScalingFilterNearest && self.nearestPipeline) {
+            // In fullscreen Direct-to-Display scanout, Apple Silicon's DCP
+            // hardware scaler ignores CALayer.magnificationFilter=kCAFilterNearest
+            // while frames arrive. Render nearest-neighbor at native backing
+            // pixels when stationary so pixels stay 1:1 with the panel.
+            if(backingW>=320&&backingH>=200&&backingW<=8192&&backingH<=8192&&(backingW>width||backingH>height)) {
+                drawableW=backingW;drawableH=backingH;
+            }
+        } else if(self.scalingFilter==VIMMetalScalingFilterMetalFX) {
+            if(backingW>=width&&backingH>=height&&(backingW>width||backingH>height)&&
+               [self spatialScalerForInputWidth:width height:height outputWidth:backingW height:backingH]!=nil) {
+                drawableW=backingW;drawableH=backingH;
+            }
         }
     }
     CGSize drawableSize=CGSizeMake(drawableW,drawableH);
@@ -1662,7 +1809,95 @@ enum { VIMRecentCompletionCapacity = 256 };
     // resource, not a new drawable or an additional copy.
     id<MTLTexture> presentedTexture=drawable.texture;
     id<MTLTexture> guestTexture=nil;
-    if(self.nearestNeighborScaling && self.nearestPipeline && (drawableW!=width || drawableH!=height)) {
+    BOOL usedMetalFX=NO;
+#if VIM_HAS_METALFX
+    if(self.scalingFilter==VIMMetalScalingFilterMetalFX && (drawableW!=width || drawableH!=height)) {
+        if(@available(macOS 13.0,*)) {
+            id<MTLFXSpatialScaler> scaler=[self spatialScalerForInputWidth:width height:height outputWidth:drawableW height:drawableH];
+            if(scaler) {
+                id<MTLTexture> fxInput=nil;
+                MTLTextureUsage requiredInputUsage=scaler.colorTextureUsage|(self.metalFXBlendPipeline?MTLTextureUsageShaderRead:0);
+                if(sourceTexture && (sourceTexture.usage & requiredInputUsage)==requiredInputUsage) {
+                    fxInput=sourceTexture;
+                    guestTexture=sourceTexture;
+                } else {
+                    MTLTextureUsage inputUsage=requiredInputUsage|MTLTextureUsageShaderRead;
+                    if(!self.spatialInputTexture || self.spatialInputTexture.width!=width || self.spatialInputTexture.height!=height ||
+                       (self.spatialInputTexture.usage & inputUsage)!=inputUsage) {
+                        MTLTextureDescriptor *inDesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+                        inDesc.storageMode=MTLStorageModePrivate;
+                        inDesc.usage=inputUsage;
+                        self.spatialInputTexture=[self.device newTextureWithDescriptor:inDesc];
+                    }
+                    fxInput=self.spatialInputTexture;
+                    guestTexture=fxInput;
+                    if(fxInput) {
+                        id<MTLBlitCommandEncoder> upload=[command blitCommandEncoder];
+                        if(!upload) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+                        if(sourceTexture) {
+                            [upload copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                                sourceSize:MTLSizeMake(width,height,1) toTexture:fxInput destinationSlice:0
+                                destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                        } else {
+                            [upload copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
+                                sourceBytesPerImage:stride*height sourceSize:MTLSizeMake(width,height,1)
+                                toTexture:fxInput destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                        }
+                        [upload endEncoding];
+                    }
+                }
+                if(!fxInput) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+                BOOL useBlendPass=(self.metalFXBlendPipeline!=nil);
+                BOOL directOutput=(!useBlendPass && presentedTexture.storageMode==MTLStorageModePrivate &&
+                                   (presentedTexture.usage & scaler.outputTextureUsage)==scaler.outputTextureUsage);
+                id<MTLTexture> fxOutput=presentedTexture;
+                if(!directOutput) {
+                    MTLTextureUsage outputUsage=scaler.outputTextureUsage|MTLTextureUsageShaderRead;
+                    if(!self.spatialOutputTexture || self.spatialOutputTexture.width!=drawableW || self.spatialOutputTexture.height!=drawableH ||
+                       (self.spatialOutputTexture.usage & outputUsage)!=outputUsage) {
+                        MTLTextureDescriptor *outDesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:drawableW height:drawableH mipmapped:NO];
+                        outDesc.storageMode=MTLStorageModePrivate;
+                        outDesc.usage=outputUsage;
+                        self.spatialOutputTexture=[self.device newTextureWithDescriptor:outDesc];
+                    }
+                    fxOutput=self.spatialOutputTexture;
+                    if(!fxOutput) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+                }
+                scaler.colorTexture=fxInput;
+                scaler.inputContentWidth=width;
+                scaler.inputContentHeight=height;
+                scaler.outputTexture=fxOutput;
+                [scaler encodeToCommandBuffer:command];
+                if(useBlendPass) {
+                    MTLRenderPassDescriptor *rpd=[MTLRenderPassDescriptor renderPassDescriptor];
+                    rpd.colorAttachments[0].texture=presentedTexture;
+                    rpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+                    rpd.colorAttachments[0].storeAction=MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:rpd];
+                    if(!enc) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+                    float sharpness=MAX(0.0f,MIN(1.0f,self.metalFXSharpness));
+                    [enc setRenderPipelineState:self.metalFXBlendPipeline];
+                    [enc setFragmentTexture:fxInput atIndex:0];
+                    [enc setFragmentTexture:fxOutput atIndex:1];
+                    [enc setFragmentBytes:&sharpness length:sizeof(sharpness) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [enc endEncoding];
+                } else if(!directOutput) {
+                    id<MTLBlitCommandEncoder> copyOut=[command blitCommandEncoder];
+                    if(!copyOut) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+                    [copyOut copyFromTexture:fxOutput sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                        sourceSize:MTLSizeMake(drawableW,drawableH,1) toTexture:presentedTexture destinationSlice:0
+                        destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                    [copyOut endEncoding];
+                }
+                usedMetalFX=YES;
+            }
+        }
+    }
+#endif
+    if(usedMetalFX) {
+        // Encoded above via MetalFX Spatial Scaler.
+    } else if(self.scalingFilter==VIMMetalScalingFilterNearest && self.nearestPipeline && (drawableW!=width || drawableH!=height)) {
         if(sourceTexture) {
             guestTexture=sourceTexture;
         } else {
@@ -1683,6 +1918,9 @@ enum { VIMRecentCompletionCapacity = 256 };
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
     } else {
+        if(drawableW!=width || drawableH!=height) {
+            self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return;
+        }
         id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
         if (!blit) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
         // Same GPU copy required by the command-line renderer; no CPU readback,
@@ -1791,7 +2029,7 @@ enum { VIMRecentCompletionCapacity = 256 };
                 fingerprint.gpuReady=YES;[self resolveFingerprint:fingerprint];}
             self.frameInFlight = NO;
             BOOL current=finished.status==MTLCommandBufferStatusCompleted&&epoch==self.displayEpoch&&!self.displaySleeping;
-            if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.presentationLayer.hidden=NO;
+            if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.lastFrameUsedMetalFX=usedMetalFX;self.presentationLayer.hidden=NO;
                 [self recordCompletedFrameAt:CACurrentMediaTime()];}
             // Explicit developer diagnostic only. Snapshot our own shared frame
             // after successful GPU presentation, before returning its ownership.

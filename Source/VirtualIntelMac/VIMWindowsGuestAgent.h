@@ -11,8 +11,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy, nullable) NSString *guestHostname;
 @property(nonatomic, readonly, copy, nullable) NSString *agentVersion;
 @property(nonatomic, readonly, copy, nullable) NSString *driverVersion;
-/// Reported Windows DPI (96 = 100%, 120 = 125%, 144 = 150%; 0 if unreported by guest).
+/// Reported Windows registry DPI (LogPixels: 96 = 100%, 120 = 125%, 144 = 150%, 192 = 200%; 0 if unreported).
 @property(nonatomic, readonly) NSInteger guestDPI;
+/// Live Windows desktop session DPI (GetDeviceCaps LOGPIXELSX; 0 if unreported by older agents).
+@property(nonatomic, readonly) NSInteger guestActiveDPI;
 /// Whether Schannel TLS 1.2 + WinHTTP DefaultSecureProtocols are enabled in the guest.
 @property(nonatomic, readonly) BOOL guestTLS12Enabled;
 
@@ -54,10 +56,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)syncClockWithUnixSeconds:(double)unixSeconds
                       completion:(void (^_Nullable)(BOOL ok, int64_t driftMs, NSString *_Nullable errorMessage))completion;
 
-/// Writes Windows HKCU\Control Panel\Desktop\LogPixels (96, 120, or 144). Sign-out is required for Windows 7 to apply.
+/// Writes Windows HKCU\Control Panel\Desktop\LogPixels (96, 120, 144, or 192). Sign-out is required for Windows 7 to apply.
 - (BOOL)sendSetDPI:(NSInteger)dpi;
 - (void)setGuestDPI:(NSInteger)dpi
          completion:(void (^_Nullable)(BOOL ok, NSInteger appliedDPI, BOOL signOutRequired, NSString *_Nullable errorMessage))completion;
+/// Requests interactive Windows user sign-out (ExitWindowsEx EWX_LOGOFF) so updated DPI scaling takes effect immediately.
+- (void)logOffGuestWithCompletion:(void (^_Nullable)(BOOL ok, NSString *_Nullable errorMessage))completion;
 
 /// Applies Schannel TLS 1.1/1.2 + WinHTTP DefaultSecureProtocols + bundled Root CAs in the guest.
 - (BOOL)sendApplyTLSFix;

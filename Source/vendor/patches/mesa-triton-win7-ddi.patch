@@ -202,18 +202,32 @@ index 165905c..35c056d 100644
     return NPT_S_OK;
  }
 diff --git a/src/virtio/neptune/npt_renderer_virtgpu_win32.c b/src/virtio/neptune/npt_renderer_virtgpu_win32.c
-index 0a17920..b47a248 100644
+index 0a17920..e7ee3aa 100644
 --- a/src/virtio/neptune/npt_renderer_virtgpu_win32.c
 +++ b/src/virtio/neptune/npt_renderer_virtgpu_win32.c
-@@ -246,13 +246,45 @@ virtgpu_drain(struct npt_virtgpu *gpu)
+@@ -101,6 +101,9 @@ struct npt_virtgpu {
+    /* KMD runs in WDDM2 (GpuMmu) mode -- from VIOGPU_ADAPTERINFO.  Wire
+     * selection for blob map/unmap depends on it, see virtgpu_map_blob_op. */
+    bool wddm2;
++   /* Cached once when Win7 (WDDM 1.1) rejects Flags.EnqueueCpuEvent so
++    * virtgpu_drain skips the guaranteed-failing first syscall. */
++   bool no_enqueue_cpu_event;
+ 
+    /* KMD implements the shmem window escapes -- probed once via
+     * VIOGPU_SHMEM_INFO (0 unprobed, 1 yes, -1 no).  Racing first probes
+@@ -246,13 +249,48 @@ virtgpu_drain(struct npt_virtgpu *gpu)
     if (!event)
        return false;
  
+-   NTSTATUS status = virtgpu_signal_event(gpu, event);
 +   D3DKMT_HANDLE cpu_sync = 0;
-    NTSTATUS status = virtgpu_signal_event(gpu, event);
++   NTSTATUS status = gpu->no_enqueue_cpu_event
++                        ? STATUS_INVALID_PARAMETER
++                        : virtgpu_signal_event(gpu, event);
 +   if (status == STATUS_INVALID_PARAMETER &&
 +       gpu->cb.createSynchronizationObject2 &&
 +       gpu->cb.destroySynchronizationObject) {
++      gpu->no_enqueue_cpu_event = true;
 +      /* Windows 7 (WDDM 1.1) rejects Flags.EnqueueCpuEvent (WDDM 1.2+);
 +       * fall back to a D3DDDI_CPU_NOTIFICATION sync object wrapping `event`. */
 +      D3DKMT_CREATESYNCHRONIZATIONOBJECT2 create = {
@@ -251,6 +265,57 @@ index 0a17920..b47a248 100644
     CloseHandle(event);
     if (wr != WAIT_OBJECT_0) {
        npt_log("virtgpu drain: wait returned %lu", wr);
+@@ -636,9 +674,10 @@ npt_vgw32_import_res(struct npt_renderer *r, uint32_t res_id, uint64_t size,
+       .PrivateDriverDataSize = sizeof(alloc_priv),
+    };
+ 
+-   if (!virtgpu_drain(gpu))
+-      return false;
+-
++   /* No scheduler drain: KMD OpenAllocation runs inside D3DKMTCreateAllocation
++    * and queues CTX_ATTACH_RESOURCE directly on the virtio ctrl queue, which
++    * the DMA scheduler neither orders nor waits for.  On the host,
++    * npt_shared_open_res waits on resource_cond until the attach lands. */
+    D3DKMT_CREATEALLOCATION alloc = {
+       .hDevice = gpu->device,
+       .pPrivateDriverData = &res_priv,
+@@ -658,13 +697,6 @@ npt_vgw32_import_res(struct npt_renderer *r, uint32_t res_id, uint64_t size,
+    *out_alloc = alloc_info.hAllocation;
+    *out_res_kmt = alloc.hResource;
+ 
+-   /* Flush so the KMD's CTX_ATTACH_RESOURCE reaches the host before
+-    * the caller's ring command names the resource. */
+-   if (!virtgpu_drain(gpu))
+-      npt_log("virtgpu: import_res res_id=%u post-drain failed", res_id);
+-
+-   npt_log("virtgpu: import_res res_id=%u alloc=0x%x", res_id,
+-           alloc_info.hAllocation);
+    return true;
+ }
+ 
+@@ -675,8 +707,20 @@ npt_vgw32_release_import_res(struct npt_renderer *r, uint32_t alloc,
+    struct npt_virtgpu *gpu = (struct npt_virtgpu *)r;
+    if (!alloc && !res_kmt)
+       return;
+-   virtgpu_resource_destroy_blob(gpu, (D3DKMT_HANDLE)alloc,
+-                                 (D3DKMT_HANDLE)res_kmt);
++   /* Import allocations are never referenced in DMA submissions (only used to
++    * attach/detach res_id on the transport ctx), and OpenSharedResource already
++    * dup'd its own fd before returning, so destroy directly without draining
++    * the DMA scheduler. */
++   D3DKMT_DESTROYALLOCATION destroy = {
++      .hDevice = gpu->device,
++      .hResource = (D3DKMT_HANDLE)res_kmt,
++      .AllocationCount = res_kmt == 0 ? 1 : 0,
++      .phAllocationList = res_kmt == 0 ? (D3DKMT_HANDLE *)&alloc : NULL,
++   };
++   NTSTATUS status = gpu->cb.destroyAllocation(&destroy);
++   if (!NT_SUCCESS(status))
++      npt_log("virtgpu: release_import_res destroyAllocation failed 0x%lx",
++              status);
+ }
+ 
+ static bool
 diff --git a/src/virtio/neptune/npt_resource.c b/src/virtio/neptune/npt_resource.c
 index 222f0cd..cb3a312 100644
 --- a/src/virtio/neptune/npt_resource.c
@@ -1363,10 +1428,10 @@ index f012201..c8b628e 100644
  
 diff --git a/src/virtio/neptune/triton/tritonDDI9.c b/src/virtio/neptune/triton/tritonDDI9.c
 new file mode 100644
-index 0000000..8bbdc3d
+index 0000000..bdd9ec5
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.c
-@@ -0,0 +1,4000 @@
+@@ -0,0 +1,4061 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -2470,7 +2535,7 @@ index 0000000..8bbdc3d
 +    }
 +}
 +
-+void tr9_flush_and_gate(TRITON_DEVICE9 *dev, BOOL arm, BOOL wait)
++static void tr9_flush_and_gate_ex(TRITON_DEVICE9 *dev, BOOL arm, BOOL wait, BOOL armToken)
 +{
 +    if (!dev || !dev->pCtx1) return;
 +    if (!dev->locksInit) {
@@ -2495,39 +2560,100 @@ index 0000000..8bbdc3d
 +    ID3D11DeviceContext4_Signal(dev->pCtx4, dev->pPresentFence, v);
 +    ID3D11DeviceContext1_Flush(dev->pCtx1);
 +
-+    UINT64 target = 0;
-+    if (wait) {
-+        target = v;
-+    } else if (v > TR9_PRESENT_MAX_AHEAD) {
-+        target = v - TR9_PRESENT_MAX_AHEAD;
-+    }
-+
-+    if (target == 0 || ID3D11Fence_GetCompletedValue(dev->pPresentFence) >= target) {
++    UINT64 done = ID3D11Fence_GetCompletedValue(dev->pPresentFence);
++    if (done >= v) {
 +        LeaveCriticalSection(&dev->presentLock);
 +        return;
 +    }
 +
-+    HANDLE hEvt = tr9_pop_event(dev);
 +    ID3D11Fence *pFence = dev->pPresentFence;
++    UINT64 paceTarget = 0;
++    if (!wait && v > TR9_PRESENT_MAX_AHEAD && done < v - TR9_PRESENT_MAX_AHEAD)
++        paceTarget = v - TR9_PRESENT_MAX_AHEAD;
++
++    /* Fast path for offscreen/null-dst async presents (e.g. WinSAT -disp off):
++     * KMD does not read src for scanout or Blt, so skip per-frame EVENT_ARM
++     * unless the GPU actually falls TR9_PRESENT_MAX_AHEAD frames behind. */
++    if (!wait && !armToken && !paceTarget) {
++        LeaveCriticalSection(&dev->presentLock);
++        return;
++    }
++
++    /* When pacing an async pipeline (v - TR9_PRESENT_MAX_AHEAD), wait on a
++     * pooled event FIRST (instant interrupt wake, never Sleep(1)) before
++     * arming `v`, so `v` remains the thread's latest KMD present token. */
++    if (!wait && paceTarget) {
++        HANDLE hPace = tr9_pop_event(dev);
++        BOOL paceArmed = FALSE;
++        if (hPace) {
++            while (WaitForSingleObject(hPace, 0) == WAIT_OBJECT_0) {}
++            ID3D11Fence_AddRef(pFence);
++            if (SUCCEEDED(ID3D11Fence_SetEventOnCompletion(pFence, paceTarget, hPace))) {
++                paceArmed = TRUE;
++            } else {
++                tr9_push_event(dev, hPace, TRUE);
++                hPace = NULL;
++                ID3D11Fence_Release(pFence);
++            }
++        }
++        LeaveCriticalSection(&dev->presentLock);
++        if (paceArmed) {
++            DWORD pwr = WaitForSingleObject(hPace, TR9_PRESENT_DEADLINE_MS);
++            EnterCriticalSection(&dev->presentLock);
++            tr9_push_event(dev, hPace, pwr != WAIT_OBJECT_0);
++            LeaveCriticalSection(&dev->presentLock);
++            ID3D11Fence_Release(pFence);
++        }
++        if (!armToken)
++            return;
++        EnterCriticalSection(&dev->presentLock);
++        if (!dev->pPresentFence || ID3D11Fence_GetCompletedValue(dev->pPresentFence) >= v) {
++            LeaveCriticalSection(&dev->presentLock);
++            return;
++        }
++        pFence = dev->pPresentFence;
++    }
++
++    /* Arm THIS frame's fence value `v`: SetEventOnCompletion stamps the KMD's
++     * per-thread present token so KMD Blt/Flip Present gates RESOURCE_COPY_REGION
++     * and scanout on real host-GPU completion of frame `v`. */
++    HANDLE hEvt = tr9_pop_event(dev);
++    BOOL armed = FALSE;
 +    if (hEvt) {
 +        while (WaitForSingleObject(hEvt, 0) == WAIT_OBJECT_0) {}
 +        ID3D11Fence_AddRef(pFence);
-+        HRESULT hr = ID3D11Fence_SetEventOnCompletion(pFence, target, hEvt);
-+        LeaveCriticalSection(&dev->presentLock);
-+        if (SUCCEEDED(hr)) {
-+            DWORD wr = WaitForSingleObject(hEvt, TR9_PRESENT_DEADLINE_MS);
-+            EnterCriticalSection(&dev->presentLock);
-+            tr9_push_event(dev, hEvt, wr != WAIT_OBJECT_0);
-+            LeaveCriticalSection(&dev->presentLock);
++        if (SUCCEEDED(ID3D11Fence_SetEventOnCompletion(pFence, v, hEvt))) {
++            armed = TRUE;
 +        } else {
-+            EnterCriticalSection(&dev->presentLock);
-+            tr9_push_event(dev, hEvt, FALSE);
-+            LeaveCriticalSection(&dev->presentLock);
++            tr9_push_event(dev, hEvt, TRUE);
++            hEvt = NULL;
++            ID3D11Fence_Release(pFence);
++            pFence = NULL;
 +        }
-+        ID3D11Fence_Release(pFence);
-+    } else {
-+        LeaveCriticalSection(&dev->presentLock);
 +    }
++    LeaveCriticalSection(&dev->presentLock);
++
++    if (!armed)
++        return;
++
++    if (!wait) {
++        EnterCriticalSection(&dev->presentLock);
++        tr9_push_event(dev, hEvt, ID3D11Fence_GetCompletedValue(pFence) < v);
++        LeaveCriticalSection(&dev->presentLock);
++        ID3D11Fence_Release(pFence);
++        return;
++    }
++
++    DWORD wr = WaitForSingleObject(hEvt, TR9_PRESENT_DEADLINE_MS);
++    EnterCriticalSection(&dev->presentLock);
++    tr9_push_event(dev, hEvt, wr != WAIT_OBJECT_0);
++    LeaveCriticalSection(&dev->presentLock);
++    ID3D11Fence_Release(pFence);
++}
++
++void tr9_flush_and_gate(TRITON_DEVICE9 *dev, BOOL arm, BOOL wait)
++{
++    tr9_flush_and_gate_ex(dev, arm, wait, TRUE);
 +}
 +
 +static BOOL tr9_ensure_helpers(TRITON_DEVICE9 *dev)
@@ -4656,20 +4782,20 @@ index 0000000..8bbdc3d
 +        QueryPerformanceCounter(&now);
 +        if (pData->FlipInterval == 0 && dev->lastPresentQpc.QuadPart != 0 && dev->qpcFreq.QuadPart > 0) {
 +            double dtMs = (double)(now.QuadPart - dev->lastPresentQpc.QuadPart) * 1000.0 / (double)dev->qpcFreq.QuadPart;
-+            if (dtMs < 250.0) {
++            if (dtMs < 100.0) {
 +                if (dev->fastPresentStreak < 1000u)
 +                    dev->fastPresentStreak++;
-+            } else if (dtMs >= 500.0) {
++            } else if (dtMs >= 250.0) {
 +                dev->fastPresentStreak = 0;
 +            }
 +        } else if (pData->FlipInterval != 0) {
 +            dev->fastPresentStreak = 0;
 +        }
 +        dev->lastPresentQpc = now;
-+        if (dev->fastPresentStreak >= 3u)
++        if (dev->fastPresentStreak >= 6u)
 +            waitPresent = FALSE;
 +    }
-+    tr9_flush_and_gate(dev, TRUE, waitPresent);
++    tr9_flush_and_gate_ex(dev, TRUE, waitPresent, isPrimary || (dstAlloc != 0));
 +
 +    if (dev->rtCallbacks.pfnPresentCb && dev->hContext && srcAlloc) {
 +        D3DDDICB_PRESENT cb;

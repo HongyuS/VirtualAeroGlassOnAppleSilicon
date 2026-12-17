@@ -204,8 +204,43 @@ int main(void) {@autoreleasepool {
                   @"Auto-Fit Windows pixel size uses persisted logical target at 2x Retina");
         NSCAssert(VIMWindowsScalePercentForBackingScale(1.0)==100u&&VIMWindowsLogPixelsForScalePercent(100u)==96u&&
                   VIMWindowsScalePercentForBackingScale(1.25)==125u&&VIMWindowsLogPixelsForScalePercent(125u)==120u&&
-                  VIMWindowsScalePercentForBackingScale(2.0)==150u&&VIMWindowsLogPixelsForScalePercent(150u)==144u,
-                  @"Windows 7/Vista DPI helpers map backing scales to 96/120/144 LogPixels (capped at 150%%)");
+                  VIMWindowsScalePercentForBackingScale(1.5)==150u&&VIMWindowsLogPixelsForScalePercent(150u)==144u&&
+                  VIMWindowsScalePercentForBackingScale(2.0)==200u&&VIMWindowsLogPixelsForScalePercent(200u)==192u,
+                  @"Windows DPI helpers map backing scales to 96/120/144/192 LogPixels");
+        NSCAssert(fabs(VIMWindowsMaxRetinaScaleForGuest(@"win7")-1.5)<1e-6&&
+                  fabs(VIMWindowsMaxRetinaScaleForGuest(@"vista")-1.5)<1e-6&&
+                  fabs(VIMWindowsMaxRetinaScaleForGuest(@"win10")-2.0)<1e-6,
+                  @"Win7/Vista cap Retina at 1.5x while future Win10/11 allow 2.0x");
+        NSCAssert(fabs(VIMWindowsEffectiveRetinaScale(@"win7",YES,2.0)-1.5)<1e-6&&
+                  VIMWindowsDesiredDPI(@"win7",YES,2.0)==144u&&
+                  fabs(VIMWindowsEffectiveRetinaScale(@"win7",NO,2.0)-1.0)<1e-6&&
+                  VIMWindowsDesiredDPI(@"win7",NO,2.0)==96u&&
+                  fabs(VIMWindowsEffectiveRetinaScale(@"win7",YES,1.0)-1.0)<1e-6&&
+                  VIMWindowsDesiredDPI(@"win7",YES,1.0)==96u&&
+                  fabs(VIMWindowsEffectiveRetinaScale(@"win10",YES,2.0)-2.0)<1e-6&&
+                  VIMWindowsDesiredDPI(@"win10",YES,2.0)==192u,
+                  @"Per-OS Windows Retina scale and desired DPI stay matched 1:1");
+        NSCAssert(NSEqualSizes(VIMAutoFitWindowsGuestPixelSize(NSMakeSize(1440,810),NSMakeSize(1440,810),NO,VIMWindowsEffectiveRetinaScale(@"win7",YES,2.0)),NSMakeSize(2160,1214)),
+                  @"Win7 1.5x Retina computes 2160x1214 from 1440x810 logical window");
+        NSCAssert(!VIMWindowsRetinaEnabled(@{@"Guest":@"win7"})&&[VIMWindowsDisplayMode(@{@"Guest":@"win7"}) isEqual:@"scaled"],
+                  @"Windows defaults to scaled when RetinaEnabled/DisplayMode absent");
+        NSCAssert(VIMWindowsRetinaEnabled(@{@"Guest":@"win7",@"RetinaEnabled":@YES})&&
+                  [VIMWindowsDisplayMode(@{@"Guest":@"win7",@"RetinaEnabled":@YES}) isEqual:@"space"],
+                  @"RetinaEnabled=YES resolves to space even without explicit DisplayMode");
+        NSCAssert(!VIMWindowsRetinaEnabled(@{@"Guest":@"win7",@"RetinaEnabled":@NO,@"DisplayMode":@"space"})&&
+                  [VIMWindowsDisplayMode(@{@"Guest":@"win7",@"RetinaEnabled":@NO,@"DisplayMode":@"space"}) isEqual:@"scaled"],
+                  @"Explicit RetinaEnabled=NO overrides legacy DisplayMode=space");
+        NSCAssert(VIMWindowsRetinaEnabled(@{@"Guest":@"win7",@"DisplayMode":@"space"})&&
+                  [VIMWindowsDisplayMode(@{@"Guest":@"win7",@"DisplayMode":@"space"}) isEqual:@"space"],
+                  @"DisplayMode=space without RetinaEnabled key enables Windows Retina");
+        NSCAssert(VIMEffectiveBackingScale(nil)>=1.0,
+                  @"VIMEffectiveBackingScale falls back cleanly when window is nil or offscreen");
+        view.scalingFilter=VIMMetalScalingFilterMetalFX;
+        NSCAssert(view.scalingFilter==VIMMetalScalingFilterMetalFX&&!view.nearestNeighborScaling,
+                  @"VIMMetalView MetalFX scaling filter mode updates cleanly");
+        view.nearestNeighborScaling=YES;
+        NSCAssert(view.scalingFilter==VIMMetalScalingFilterNearest&&view.nearestNeighborScaling,
+                  @"VIMMetalView nearestNeighborScaling mirrors scalingFilter");
     }
     puts("PASS actual pointer filtering: inactive atomic click-through, side buttons, 144/240Hz FPS buffer, ProMotion refresh priority, Auto-Fit persistence, viewport/letterbox, key/foreign window, capture, outside drag and button release");
     return 0;

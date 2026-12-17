@@ -4,6 +4,7 @@
 #import "VIMLibraryViewController.h"
 #import "VIMMachine.h"
 #import "VIMSession.h"
+#import "VIMMetalView.h"
 #import "AppDelegate.h"
 #import "VIMSymbolImages.h"
 #import "VIMToolbarAppearance.h"
@@ -106,8 +107,16 @@
             NSMenuItem *item=[self add:@[VIMLocalized(@"settings.more-space", @"More Space"),VIMLocalized(@"settings.best-for-retina-display", @"Best for Retina display"),VIMLocalized(@"ui.scaled", @"Scaled")][i] action:@selector(changeRetinaMode:) key:@"" to:retina.submenu target:session];item.tag=i;item.state=[session.displayMode isEqual:@[@"space",@"retina",@"scaled"][i]]?NSControlStateValueOn:NSControlStateValueOff;
         }
         NSMenuItem *filter=[self.viewMenu addItemWithTitle:VIMLocalized(@"menu.scaling-filter", @"Scaling Filter") action:nil keyEquivalent:@""];filter.submenu=[NSMenu new];
-        for(NSString *value in @[@"nearest",@"linear"]) {
-            NSMenuItem *item=[self add:[value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):VIMLocalized(@"ui.linear", @"Linear") action:@selector(changeDisplayScalingFilter:) key:@"" to:filter.submenu target:session];
+        NSMutableArray *filterValues=[@[@"auto",@"nearest",@"linear"] mutableCopy];
+        NSString *effectiveFilter=session.effectiveDisplayScalingFilter;
+        if([VIMMetalView supportsMetalFXScaling]||[session.displayScalingFilter isEqual:@"metalfx"]||[effectiveFilter isEqual:@"metalfx"])[filterValues addObject:@"metalfx"];
+        NSString *effectiveName=[effectiveFilter isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
+            ([effectiveFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):VIMLocalized(@"ui.linear", @"Linear"));
+        for(NSString *value in filterValues) {
+            NSString *title=[value isEqual:@"auto"]?[NSString stringWithFormat:VIMLocalized(@"settings.scaling-filter.auto", @"Automatic (%@)"),effectiveName]:
+                ([value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
+                ([value isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):VIMLocalized(@"ui.linear", @"Linear")));
+            NSMenuItem *item=[self add:title action:@selector(changeDisplayScalingFilter:) key:@"" to:filter.submenu target:session];
             item.representedObject=value;item.state=[session.displayScalingFilter isEqual:value]?NSControlStateValueOn:NSControlStateValueOff;
         }
         if(session.windowsGuest) {
