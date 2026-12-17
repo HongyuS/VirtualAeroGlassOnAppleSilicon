@@ -12,11 +12,18 @@
 - Pushing a `v*` tag builds and publishes automatically (using the default `macos-26` runner with `MACOSX_DEPLOYMENT_TARGET=26.0`); manual `workflow_dispatch` exposes `driver_minor`, `macos_runner` (`macos-26` default, `xcode-27`, or `macos-15`), `publish_release`, `release_tag`, and `prerelease` (`auto`, `true`, or `false`).
 - With `prerelease: auto` (default), any tag/version containing `-` (e.g. `v2.4.0-beta.1`) is published as a **Pre-release** (`prerelease=true`, `make_latest=false`), while stable tags without `-` (or explicit `prerelease: false`) publish with `make_latest=true` so pre-releases never displace GitHub's Latest release.
 
+### Dedicated PR Test Builds ([`.github/workflows/pr-build.yml`](../.github/workflows/pr-build.yml))
+Pull requests targeting `main` run the separate **`PR Test Build`** workflow instead of `Build and Release`:
+- **Read-only & auto-cancelling**: Uses `permissions: contents: read` only and cancels superseded runs on new pushes to the same PR (`concurrency` per PR number).
+- **Temporary test artifacts only (`retention-days: 7`)**: Uploads `pr-<num>-win7-drivers` and `pr-<num>-test-build` containing an ad-hoc signed `VirtualAeroGlass-pr<num>-<sha7>.zip` (run `xattr -cr` once after download), `VirtualAeroGlassTools.iso`, `VirtualAeroGlassTools.version.json`, and `SHA256SUMS`.
+- **Strict release isolation**: Never publishes a GitHub Release, never generates `VirtualAeroGlass.dmg` or `release-manifest.json`, never stamps `VIMReleaseVersion`, and never accesses Apple Developer ID, Notarization, or ECDSA auto-update signing keys (`UPDATE_SIGNING_KEY_PEM_B64` / `UPDATE_PUBLIC_KEY_SPKI`).
+- **Windows 7 driver signing**: Same-repo PRs sign `viogpu3d.cat` with `WIN7_TEST_CERT_PFX_B64` when configured; fork PRs automatically fall back to an ephemeral self-signed `CN=Virtual Aero Glass Test Signing` certificate.
+
 ---
 
 ## 1. Zero-Secret Defaults vs. Signed / Notarized Releases
 
-Every secret and variable in the workflow is **optional**. Fork maintainers and PR runs work out of the box without configuring any secrets:
+Every secret and variable in both workflows is **optional**. Fork maintainers and PR runs work out of the box without configuring any secrets:
 
 | Capability | Secrets / Variables Configured | Without Secrets (Automatic Fallback) |
 |---|---|---|
