@@ -446,6 +446,280 @@ class TestVagBenchRunner(unittest.TestCase):
         finally:
             responder.stop()
 
+    def test_wine11_pid_prefixed_summary_and_nowrap_ps1_reader(self) -> None:
+        # Wine 11.0 4-hex PID-prefixed summary lines (both pass and fail, with & without flaky)
+        out_pid_pass = (
+            "0908:stateblock: 14738 tests executed (0 marked as todo, 0 as flaky, 0 failures), 0 skipped.\n"
+        )
+        pp = runner.parse_wine_test_output(out_pid_pass, subtest="stateblock", exit_code=0, timed_out=False)
+        self.assertEqual(pp["status"], "pass")
+        self.assertTrue(pp["ok"])
+        self.assertTrue(pp["summary_found"])
+        self.assertEqual((pp["executed"], pp["todo"], pp["flaky"], pp["failures"], pp["skipped"]), (14738, 0, 0, 0, 0))
+
+        out_pid_fail = (
+            "00a4:visual.c:1336: Test failed: Untransformed vertex with linear vertex fog has color 00ff0000\n"
+            "00a4:visual: 142234 tests executed (0 marked as todo, 2 as flaky, 658 failures), 16 skipped.\n"
+        )
+        pf = runner.parse_wine_test_output(out_pid_fail, subtest="visual", exit_code=255, timed_out=False)
+        self.assertEqual(pf["status"], "fail")
+        self.assertFalse(pf["ok"])
+        self.assertEqual((pf["executed"], pf["todo"], pf["flaky"], pf["failures"], pf["skipped"]), (142234, 0, 2, 658, 16))
+        self.assertEqual(len(pf["sample_failures"]), 1)
+
+        # 8-hex PID prefix without flaky field, and hex-looking subtest name without PID prefix
+        out_8hex = "00001a2b:d3d10_1: 580 tests executed (0 marked as todo, 0 failures), 5 skipped.\n"
+        p8 = runner.parse_wine_test_output(out_8hex, subtest="d3d10_1", exit_code=0, timed_out=False)
+        self.assertEqual(p8["status"], "pass")
+        self.assertEqual((p8["executed"], p8["skipped"]), (580, 5))
+
+        out_hex_name = "cafe: 10 tests executed (0 marked as todo, 0 failures), 0 skipped.\n"
+        phn = runner.parse_wine_test_output(out_hex_name, subtest="cafe", exit_code=0, timed_out=False)
+        self.assertEqual(phn["status"], "pass")
+        self.assertEqual(phn["executed"], 10)
+
+        # Nowrap PowerShell reader MUST use [Console]::Out.WriteLine and NEVER Write-Output (avoids 80-col wrap)
+        ps1_text = runner._build_wine_reader_ps1().decode("ascii")
+        self.assertNotIn("Write-Output", ps1_text)
+        self.assertNotIn("Select-Object -Last", ps1_text)
+        self.assertGreaterEqual(ps1_text.count("[Console]::Out.WriteLine("), 4)
+        self.assertIn("^neptune:", ps1_text)
+
+    def test_status_precedence_timed_out_before_rpc_not_ok_and_disconnect(self) -> None:
+        # Unit-level precedence: timed_out=True wins over rpc_error="Guest command timed out"
+        pt = runner.parse_wine_test_output(
+            "",
+            subtest="visual",
+            exit_code=-1,
+            timed_out=True,
+            rpc_error="Guest command timed out",
+        )
+        self.assertEqual(pt["status"], "hang")
+        self.assertTrue(pt["timed_out"])
+
+        # Non-timeout RPC error classifies honestly as agent_disconnect (e.g., BSOD / COM2 drop)
+        pd = runner.parse_wine_test_output(
+            "",
+            subtest="dxgi",
+            exit_code=-1,
+            timed_out=False,
+            rpc_error="Windows Guest Agent disconnected",
+        )
+        self.assertEqual(pd["status"], "agent_disconnect")
+        self.assertEqual(pd["rpc_error"], "Windows Guest Agent disconnected")
+        self.assertFalse(pd["ok"])
+
+        # End-to-end mock Wine DX suite exercising:
+        #   1) Real vag-agent timeout (OK=False, TimedOut=True, Error="Guest command timed out") -> hang + trace
+        #   2) Non-timeout disconnect (OK=False, TimedOut=False, Error="Agent disconnected") -> agent_disconnect, NO trace
+        #   3) Passing Wine 11.0 4-hex PID-prefixed subtest -> pass
+        #   4) Host-side VagCtlError timeout -> hang without crashing the suite
+        diag_dir = self.tmp / "diag_prec"
+        diag_dir.mkdir()
+        (diag_dir / "Session.json").write_text(
+            json.dumps({"Session": "sess-prec-1", "MachineIdentifier": "vm-prec", "Name": "Win10", "Guest": "win10"}),
+            encoding="utf-8",
+        )
+        bundle = self.tmp / "Win10Prec.vintelmac"
+        (bundle / "State").mkdir(parents=True)
+        (bundle / "State" / "session.log").write_text("Metal API Validation Enabled\n", encoding="utf-8")
+
+        trace_cmds = []
+        kill_cmds = []
+
+        def handle(req: dict) -> dict:
+            act = req.get("Action")
+            if act == "windows-agent-state":
+                return {
+                    "Connected": True,
+                    "GuestOS": "Windows 10",
+                    "GuestOSVersion": "10.0",
+                    "GuestOSBuild": 19045,
+                    "GuestHostname": "VAG-WIN10",
+                    "GuestUser": "User",
+                    "DriverVersion": "100.6.101.58202",
+                    "GuestDPI": 96,
+                    "GuestActiveDPI": 96,
+                }
+            if act == "windows-exec":
+                cmd = str(req.get("Command") or "")
+                if "PROCESSOR_ARCHITECTURE" in cmd:
+                    return {"OK": True, "ExitCode": 0, "Stdout": "x64\n", "Stderr": "", "Error": ""}
+                if "wmic logicaldisk" in cmd:
+                    return {
+                        "OK": True,
+                        "ExitCode": 0,
+                        "Stdout": "Node,DeviceID,DriveType,VolumeName\nWIN10,C:,3,Windows\nWIN10,F:,5,VAG_BENCH_PORTABLE\n",
+                        "Stderr": "",
+                        "Error": "",
+                    }
+                if "certutil -f -decode" in cmd:
+                    return {"OK": False, "ExitCode": 1, "Stdout": "", "Stderr": "", "Error": "skip staging"}
+                if "if exist" in cmd and "F:\\gpu\\wine_dx\\d3d9_test_x86.exe" in cmd:
+                    return {"OK": True, "ExitCode": 0, "Stdout": "FOUND\n", "Stderr": "", "Error": ""}
+                if "--list" in cmd and "d3d9_test_x64.exe" in cmd:
+                    return {"OK": True, "ExitCode": 0, "Stdout": "Valid test names:\n    visual\n", "Stderr": "", "Error": ""}
+                if "--list" in cmd and "d3d10_1_test_x64.exe" in cmd:
+                    return {"OK": True, "ExitCode": 0, "Stdout": "Valid test names:\n    d3d10_1\n", "Stderr": "", "Error": ""}
+                if "--list" in cmd and "dxgi_test_x64.exe" in cmd:
+                    return {"OK": True, "ExitCode": 0, "Stdout": "Valid test names:\n    dxgi\n", "Stderr": "", "Error": ""}
+                if "taskkill" in cmd:
+                    kill_cmds.append(cmd)
+                    return {"OK": True, "ExitCode": 0, "Stdout": "", "Stderr": "", "Error": ""}
+                if "del /f /q" in cmd:
+                    return {"OK": True, "ExitCode": 0, "Stdout": "", "Stderr": "", "Error": ""}
+                if "WINETEST_REPORT_SUCCESS=1" in cmd:
+                    trace_cmds.append(cmd)
+                    return {
+                        "OK": False,
+                        "TimedOut": True,
+                        "ExitCode": -1,
+                        "Stdout": "0908:visual.c:2970: Test succeeded\n0908:visual.c:2977: Test succeeded\n",
+                        "Stderr": "",
+                        "Error": "Guest command timed out",
+                    }
+                if "d3d9_test_x64.exe" in cmd:
+                    # Authentic vag-agent timeout payload: OK=False AND TimedOut=True!
+                    return {
+                        "OK": False,
+                        "TimedOut": True,
+                        "ExitCode": -1,
+                        "Stdout": "",
+                        "Stderr": "",
+                        "Error": "Guest command timed out",
+                    }
+                if "d3d10_1_test_x64.exe" in cmd:
+                    return {
+                        "OK": True,
+                        "TimedOut": False,
+                        "ExitCode": 0,
+                        "Stdout": "0908:d3d10_1: 580 tests executed (0 marked as todo, 0 as flaky, 0 failures), 5 skipped.\n",
+                        "Stderr": "",
+                        "Error": "",
+                    }
+                if "dxgi_test_x64.exe" in cmd:
+                    return {
+                        "OK": False,
+                        "TimedOut": False,
+                        "ExitCode": -1,
+                        "Stdout": "",
+                        "Stderr": "",
+                        "Error": "Windows Guest Agent disconnected",
+                    }
+            return {"Error": f"unexpected {req}"}
+
+        responder = ctl_test_mod.MockAppResponder(diag_dir, "sess-prec-1", handle)
+        responder.start()
+        try:
+            out_json = self.tmp / "prec_rep.json"
+            out_md = self.tmp / "prec_rep.md"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = runner.main([
+                    "run",
+                    "--diag-dir", str(diag_dir),
+                    "--vm-bundle", str(bundle),
+                    "--no-winsat",
+                    "--no-d3dprobe",
+                    "--no-dxtest",
+                    "--wine-dx",
+                    "--wine-dx-filter", "d3d9_x64,d3d10_1_x64,dxgi_x64",
+                    "--wine-dx-timeout", "5",
+                    "--wine-dx-hang-trace-timeout", "3",
+                    "--out-json", str(out_json),
+                    "--out-md", str(out_md),
+                ])
+            self.assertEqual(rc, 1)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            wdx = rep["gates"]["wine_dx"]
+            self.assertEqual(wdx["wine_dx_dir"], "F:\\gpu\\wine_dx")
+            by_exe = {b["exe"]: b for b in wdx["binaries"]}
+
+            # 1) d3d9_test_x64.exe visual MUST be hang (NOT agent_disconnect) and trace MUST run!
+            d9_st = by_exe["d3d9_test_x64.exe"]["subtests"][0]
+            self.assertEqual(d9_st["status"], "hang")
+            self.assertEqual(d9_st["hang_last_src_line"], "0908:visual.c:2977: Test succeeded")
+            self.assertEqual(by_exe["d3d9_test_x64.exe"]["hangs"], 1)
+            self.assertEqual(len(trace_cmds), 1)
+            self.assertIn("d3d9_test_x64.exe", trace_cmds[0])
+            self.assertGreaterEqual(len(kill_cmds), 2)
+
+            # 2) d3d10_1_test_x64.exe 4-hex PID-prefixed summary MUST parse cleanly as pass!
+            d10_bin = by_exe["d3d10_1_test_x64.exe"]
+            self.assertEqual(d10_bin["status"], "pass")
+            self.assertEqual(d10_bin["executed"], 580)
+            self.assertEqual(d10_bin["skipped"], 5)
+
+            # 3) dxgi_test_x64.exe disconnect MUST be agent_disconnect, NOT hang, and NOT trigger trace!
+            dxgi_st = by_exe["dxgi_test_x64.exe"]["subtests"][0]
+            self.assertEqual(dxgi_st["status"], "agent_disconnect")
+            self.assertIn("disconnected", dxgi_st["rpc_error"])
+            self.assertEqual(by_exe["dxgi_test_x64.exe"]["hangs"], 0)
+            self.assertEqual(by_exe["dxgi_test_x64.exe"]["errors"], 1)
+
+            md_text = out_md.read_text(encoding="utf-8")
+            self.assertIn("0908:visual.c:2977: Test succeeded", md_text)
+            self.assertIn("agent_disconnect", md_text)
+        finally:
+            responder.stop()
+
+        # Verify _safe_guest_exec converts host-side VagCtlError timeout cleanly without raising
+        class _RaisingVagCtl:
+            def send_diag_request(self, *_a, **_kw):
+                raise RuntimeError("Timed out after 15.0s waiting for Result.json")
+
+        safe_res = runner._safe_guest_exec(_RaisingVagCtl(), diag_dir, "echo hi", timeout_s=5.0)
+        self.assertFalse(safe_res["OK"])
+        self.assertTrue(safe_res["TimedOut"])
+        self.assertTrue(runner._is_timeout_response(safe_res))
+
+    def test_dynamic_cdrom_and_volume_label_drive_discovery(self) -> None:
+        # WMIC CSV output: C: fixed OS, D: fixed Recovery, E: empty CD-ROM, F: VAG_BENCH_PORTABLE CD-ROM
+        wmic_csv = (
+            "\ufeffNode,DeviceID,DriveType,VolumeName\r\n"
+            "VAG-WIN10-X64,C:,3,Windows\r\n"
+            "VAG-WIN10-X64,D:,3,Recovery\r\n"
+            "VAG-WIN10-X64,E:,5,\r\n"
+            "VAG-WIN10-X64,F:,5,VAG_BENCH_PORTABLE\r\n"
+            "VAG-WIN10-X64,G:,3,Data\r\n"
+        )
+        inv = runner.parse_guest_drive_inventory(wmic_csv)
+        ranked = runner.rank_guest_tool_drives(inv)
+        self.assertEqual(ranked[0], "F")  # Matching-label CD-ROM MUST rank #1!
+        self.assertEqual(ranked[1], "E")  # Other CD-ROM ranks #2 before fixed drives
+        self.assertEqual(ranked[-1], "C")  # System C: ranks last
+
+        # PowerShell [IO.DriveInfo] pipe output (Win11 24H2 without wmic): H: is VAG_TOOLS CD-ROM
+        ps_out = "C|Fixed|OS\nD|Fixed|Apps\nH|CDRom|VAG_TOOLS\n"
+        inv_ps = runner.parse_guest_drive_inventory(ps_out)
+        ranked_ps = runner.rank_guest_tool_drives(inv_ps)
+        self.assertEqual(ranked_ps, ["H", "D", "C"])
+
+        # End-to-end _find_guest_tool_dir probes G:\gpu FIRST when G: is VAG_BENCH CD-ROM (zero D: probe!)
+        probed_cmds = []
+
+        class _FakeVagCtl:
+            def send_diag_request(self, _diag_dir, req, timeout=30.0):
+                cmd = str(req.get("Command") or "")
+                probed_cmds.append(cmd)
+                if "wmic logicaldisk" in cmd:
+                    return {
+                        "OK": True,
+                        "ExitCode": 0,
+                        "Stdout": "C|Fixed|Windows\nD|Fixed|DataDisk\nG|CDRom|VAG_BENCH\n",
+                        "Stderr": "",
+                        "Error": "",
+                    }
+                if 'if exist "G:\\gpu\\vag_dxtest\\vag_dxtest_x86.exe"' in cmd:
+                    return {"OK": True, "ExitCode": 0, "Stdout": "FOUND\n", "Stderr": "", "Error": ""}
+                return {"OK": True, "ExitCode": 1, "Stdout": "", "Stderr": "", "Error": ""}
+
+        found = runner._find_guest_tool_dir(_FakeVagCtl(), self.tmp, None, r"vag_dxtest\vag_dxtest_x86.exe")
+        self.assertEqual(found, "G:\\gpu")
+        # Exactly 2 RPCs total: 1 drive discovery + 1 direct hit on G:\gpu (never probed D:!)
+        self.assertEqual(len(probed_cmds), 2)
+        self.assertNotIn("D:\\gpu", probed_cmds[1])
+
     def test_oss_privacy_gate(self) -> None:
         forbidden = re.compile(r"/Users/[A-Za-z0-9._-]+/|C:\\\\?Dev\\|~/(?:Downloads|Data)/|\.vmpal\b")
         text = RUNNER_PATH.read_text(encoding="utf-8")

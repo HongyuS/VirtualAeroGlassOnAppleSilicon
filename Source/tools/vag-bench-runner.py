@@ -81,7 +81,7 @@ WINE_DX_BINARIES: Tuple[Tuple[str, str, str], ...] = (
 
 WINE_SUBTEST_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 WINE_SUMMARY_RE = re.compile(
-    r"^([A-Za-z0-9_.-]+):\s+(\d+)\s+tests executed\s+\("
+    r"^(?:[0-9a-fA-F]+:)?([A-Za-z0-9_.-]+):\s+(\d+)\s+tests executed\s+\("
     r"(\d+)\s+marked as todo(?:,\s*(\d+)\s+as flaky)?,\s*(\d+)\s+failures?\),\s*(\d+)\s+skipped\."
 )
 WINE_FAIL_LINE_RE = re.compile(
@@ -90,6 +90,15 @@ WINE_FAIL_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 WINE_SRC_LINE_RE = re.compile(r"[A-Za-z0-9_./\\-]+\.c:\d+:")
+
+PREFERRED_TOOL_VOLUME_LABELS: Tuple[str, ...] = (
+    "VAG_BENCH",
+    "VAGBENCH",
+    "VAG_TOOLS",
+    "VAGTOOLS",
+    "VIRTUALAERO",
+)
+DEFAULT_FALLBACK_DRIVES: Tuple[str, ...] = ("D", "E", "F", "G", "H", "I", "J", "C")
 
 
 class BenchRunnerError(RuntimeError):
@@ -314,6 +323,7 @@ def parse_wine_test_output(
     subtest: str,
     exit_code: Optional[int],
     timed_out: bool = False,
+    rpc_error: str = "",
     max_sample_failures: int = 25,
 ) -> Dict[str, Any]:
     """Parse Wine conformance test stdout/stderr into structured counters, failures, and status."""
@@ -349,8 +359,12 @@ def parse_wine_test_output(
 
     ec = int(exit_code) if isinstance(exit_code, int) else -1
     is_ntstatus_crash = (ec < 0) or (ec >= 0x80000000) or (ec in (3, 128 + 11, 255) and not summary_found)
+    # Classification precedence: timed_out MUST be checked before rpc_error/rpc_not_ok because
+    # vag-agent reports guest command timeouts with OK=False, TimedOut=True, Error="Guest command timed out".
     if timed_out:
         status = "hang"
+    elif rpc_error:
+        status = "agent_disconnect"
     elif is_ntstatus_crash or (ec != 0 and not summary_found):
         status = "crash"
     elif not summary_found:
@@ -367,6 +381,7 @@ def parse_wine_test_output(
         "exit_code": ec,
         "exit_code_hex": f"0x{(ec & 0xFFFFFFFF):08X}" if ec != 0 else "0x00000000",
         "timed_out": bool(timed_out),
+        "rpc_error": rpc_error,
         "summary_found": summary_found,
         "executed": executed,
         "todo": todo,
@@ -568,20 +583,161 @@ def _guest_exec(
     return vag_ctl.send_diag_request(diag_dir, req, timeout=timeout_s + 15.0)
 
 
+def _is_timeout_response(res: Dict[str, Any]) -> bool:
+    """Return True when a guest-exec RPC result represents a guest or host-side timeout."""
+    if res.get("TimedOut"):
+        return True
+    if not res.get("OK", True):
+        err = str(res.get("Error") or "").lower()
+        if "timed out" in err or "timeout" in err:
+            return True
+    return False
+
+
+def _safe_guest_exec(
+    vag_ctl: Any,
+    diag_dir: Path,
+    command: str,
+    *,
+    elevated: bool = False,
+    timeout_s: float = 60.0,
+) -> Dict[str, Any]:
+    """Execute a guest command, normalizing host-side RPC exceptions instead of aborting."""
+    try:
+        return _guest_exec(vag_ctl, diag_dir, command, elevated=elevated, timeout_s=timeout_s)
+    except Exception as exc:
+        err_str = str(exc)
+        err_low = err_str.lower()
+        return {
+            "OK": False,
+            "TimedOut": ("timed out" in err_low) or ("timeout" in err_low),
+            "ExitCode": -1,
+            "Stdout": "",
+            "Stderr": "",
+            "Error": err_str,
+        }
+
+
+def parse_guest_drive_inventory(text: str) -> List[Dict[str, str]]:
+    """Parse guest drive listings from WMIC CSV or PowerShell [IO.DriveInfo] pipe output."""
+    drives: List[Dict[str, str]] = []
+    seen = set()
+    wmic_type_map = {
+        "2": "removable",
+        "3": "fixed",
+        "4": "network",
+        "5": "cdrom",
+        "6": "ram",
+    }
+    col_idx: Optional[Dict[str, int]] = None
+
+    for raw in (text or "").splitlines():
+        line = raw.lstrip("\ufeff").strip()
+        if not line:
+            continue
+        # PowerShell [IO.DriveInfo] format: "F|CDRom|VAG_BENCH_PORTABLE"
+        if "|" in line and "," not in line:
+            parts = line.split("|", 2)
+            if len(parts) >= 2 and len(parts[0].strip()) >= 1 and parts[0].strip()[0].isalpha():
+                letter = parts[0].strip()[0].upper()
+                dtype = parts[1].strip().lower()
+                label = parts[2].strip() if len(parts) >= 3 else ""
+                if letter not in seen:
+                    seen.add(letter)
+                    drives.append({"letter": letter, "type": dtype, "label": label})
+            continue
+
+        # WMIC CSV format: "Node,DeviceID,DriveType,VolumeName"
+        if "," in line:
+            cols = [c.strip() for c in line.split(",")]
+            low_cols = [c.lower() for c in cols]
+            if "deviceid" in low_cols and "drivetype" in low_cols:
+                col_idx = {name: i for i, name in enumerate(low_cols)}
+                continue
+            if col_idx is not None:
+                di = col_idx.get("deviceid", -1)
+                ti = col_idx.get("drivetype", -1)
+                vi = col_idx.get("volumename", -1)
+                if 0 <= di < len(cols) and 0 <= ti < len(cols):
+                    dev = cols[di]
+                    if len(dev) >= 1 and dev[0].isalpha():
+                        letter = dev[0].upper()
+                        dtype = wmic_type_map.get(cols[ti], cols[ti].lower())
+                        if 0 <= vi < len(cols):
+                            label = ",".join(cols[vi:]).strip() if vi == max(col_idx.values()) else cols[vi]
+                        else:
+                            label = ""
+                        if letter not in seen:
+                            seen.add(letter)
+                            drives.append({"letter": letter, "type": dtype, "label": label})
+    return drives
+
+
+def rank_guest_tool_drives(
+    drives: Sequence[Dict[str, str]],
+    preferred_labels: Sequence[str] = PREFERRED_TOOL_VOLUME_LABELS,
+) -> List[str]:
+    """Rank discovered guest drive letters, prioritizing matching-label CD-ROMs over fixed drives."""
+    pref_upper = [p.upper() for p in preferred_labels if p]
+
+    def _matches_label(lbl: str) -> bool:
+        up = (lbl or "").upper()
+        return bool(up) and any(p in up for p in pref_upper)
+
+    scored: List[Tuple[int, str]] = []
+    seen = set()
+    for d in drives:
+        letter = str(d.get("letter") or "").strip()[:1].upper()
+        if not letter or not letter.isalpha() or letter in seen:
+            continue
+        seen.add(letter)
+        dtype = str(d.get("type") or "").lower()
+        is_cd = ("cdrom" in dtype) or (dtype == "5")
+        label_match = _matches_label(str(d.get("label") or ""))
+        if is_cd and label_match:
+            tier = 0
+        elif is_cd:
+            tier = 1
+        elif label_match:
+            tier = 2
+        elif letter != "C":
+            tier = 3
+        else:
+            tier = 4
+        scored.append((tier, letter))
+
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [letter for _, letter in scored]
+
+
+def _discover_guest_drives(vag_ctl: Any, diag_dir: Path) -> List[str]:
+    """Dynamically enumerate guest CD-ROM and volume-labeled drives across XP..Win11."""
+    cmd = (
+        "wmic logicaldisk get DeviceID,DriveType,VolumeName /format:csv 2>nul || "
+        'powershell -NoProfile -Command "'
+        "[IO.DriveInfo]::GetDrives() | ForEach-Object { "
+        "$l=''; try { $l=$_.VolumeLabel } catch {}; "
+        "[Console]::Out.WriteLine(($_.Name.Substring(0,1)+'|'+$_.DriveType+'|'+$l)) "
+        '}" 2>nul'
+    )
+    res = _safe_guest_exec(vag_ctl, diag_dir, cmd, elevated=False, timeout_s=15.0)
+    if res.get("OK"):
+        inv = parse_guest_drive_inventory(str(res.get("Stdout") or ""))
+        ranked = rank_guest_tool_drives(inv)
+        if ranked:
+            return ranked
+    return list(DEFAULT_FALLBACK_DRIVES)
+
+
 def _find_guest_tool_dir(
     vag_ctl: Any,
     diag_dir: Path,
     explicit_dir: Optional[str],
     rel_probe_file: str,
 ) -> Optional[str]:
-    candidates: List[str] = []
     if explicit_dir:
-        candidates.append(explicit_dir.rstrip("\\"))
-    for drv in ("D", "E", "F", "C"):
-        candidates.append(f"{drv}:\\gpu")
-        candidates.append(f"{drv}:\\vag-bench\\gpu")
-    for cand in candidates:
-        res = _guest_exec(
+        cand = explicit_dir.rstrip("\\")
+        res = _safe_guest_exec(
             vag_ctl,
             diag_dir,
             f'if exist "{cand}\\{rel_probe_file}" (echo FOUND) else (exit /b 1)',
@@ -590,6 +746,19 @@ def _find_guest_tool_dir(
         )
         if res.get("OK") and res.get("ExitCode") == 0 and "FOUND" in str(res.get("Stdout") or ""):
             return cand
+
+    ranked_drives = _discover_guest_drives(vag_ctl, diag_dir)
+    for drv in ranked_drives:
+        for cand in (f"{drv}:\\gpu", f"{drv}:\\vag-bench\\gpu"):
+            res = _safe_guest_exec(
+                vag_ctl,
+                diag_dir,
+                f'if exist "{cand}\\{rel_probe_file}" (echo FOUND) else (exit /b 1)',
+                elevated=False,
+                timeout_s=15.0,
+            )
+            if res.get("OK") and res.get("ExitCode") == 0 and "FOUND" in str(res.get("Stdout") or ""):
+                return cand
     return None
 
 
@@ -849,20 +1018,23 @@ def _count_metal_log_stats(log_paths: Sequence[Path]) -> Tuple[int, int]:
 
 
 def _build_wine_reader_ps1() -> bytes:
-    """PowerShell 2.0+ (Win7..Win11) streaming reader avoiding COM2 RPC buffer overflow."""
+    """PowerShell 2.0+ (Win7..Win11) nowrap streaming reader avoiding 80-col wrapping & COM2 overflow."""
     script = (
         "param([string]$Path, [string]$Mode = 'summary')\r\n"
         "if (-not (Test-Path -LiteralPath $Path)) { exit 2 }\r\n"
         "if ($Mode -eq 'tail') {\r\n"
         "  $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)\r\n"
         "  try {\r\n"
-        "    $n = [int][Math]::Min($fs.Length, 24576)\r\n"
+        "    $n = [int][Math]::Min($fs.Length, 65536)\r\n"
         "    $fs.Position = $fs.Length - $n\r\n"
         "    $buf = New-Object byte[] $n\r\n"
         "    $rd = $fs.Read($buf, 0, $n)\r\n"
         "    $txt = [Text.Encoding]::UTF8.GetString($buf, 0, $rd)\r\n"
-        "    $lines = $txt -split \"`r?`n\" | Where-Object { $_.Trim().Length -gt 0 }\r\n"
-        "    $lines | Select-Object -Last 30\r\n"
+        "    $all = @($txt -split \"`r?`n\" | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 })\r\n"
+        "    $clean = @($all | Where-Object { $_ -notmatch '^neptune:' })\r\n"
+        "    $lines = if ($clean.Count -gt 0) { $clean } else { $all }\r\n"
+        "    $start = [Math]::Max(0, $lines.Count - 40)\r\n"
+        "    for ($i = $start; $i -lt $lines.Count; $i++) { [Console]::Out.WriteLine($lines[$i]) }\r\n"
         "  } finally { $fs.Close() }\r\n"
         "  exit 0\r\n"
         "}\r\n"
@@ -879,13 +1051,15 @@ def _build_wine_reader_ps1() -> bytes:
         "    if ($t.Length -eq 0) { continue }\r\n"
         "    if ($sumRe.IsMatch($t)) { $sums.Add($t); continue }\r\n"
         "    if ($fails.Count -lt 40 -and $failRe.IsMatch($t)) { $fails.Add($t) }\r\n"
-        "    $tail.Enqueue($t)\r\n"
-        "    if ($tail.Count -gt 20) { [void]$tail.Dequeue() }\r\n"
+        "    if ($t -notmatch '^neptune:') {\r\n"
+        "      $tail.Enqueue($t)\r\n"
+        "      if ($tail.Count -gt 20) { [void]$tail.Dequeue() }\r\n"
+        "    }\r\n"
         "  }\r\n"
         "} finally { $sr.Close(); $fs.Close() }\r\n"
-        "foreach ($s in $fails) { Write-Output $s }\r\n"
-        "foreach ($s in $sums) { Write-Output $s }\r\n"
-        "foreach ($s in $tail) { Write-Output $s }\r\n"
+        "foreach ($s in $fails) { [Console]::Out.WriteLine($s) }\r\n"
+        "foreach ($s in $sums) { [Console]::Out.WriteLine($s) }\r\n"
+        "foreach ($s in $tail) { [Console]::Out.WriteLine($s) }\r\n"
     )
     return script.encode("ascii")
 
@@ -943,7 +1117,7 @@ def run_wine_dx_suite(
         _, mtl_err_before = _count_metal_log_stats(log_paths)
 
         # Enumerate subtests via --list in Session 1
-        list_ex = _guest_exec(
+        list_ex = _safe_guest_exec(
             vag_ctl,
             diag_dir,
             f'"{exe_path}" --list',
@@ -987,7 +1161,7 @@ def run_wine_dx_suite(
                 run_cmd = f'del /f /q "{out_file}" >nul 2>&1 & "{exe_path}" {sub} > "{out_file}" 2>&1'
             else:
                 run_cmd = f'"{exe_path}" {sub}'
-            run_ex = _guest_exec(
+            run_ex = _safe_guest_exec(
                 vag_ctl,
                 diag_dir,
                 run_cmd,
@@ -995,9 +1169,16 @@ def run_wine_dx_suite(
                 timeout_s=float(subtest_timeout_s),
             )
             elapsed_s = round(time.monotonic() - t0, 2)
-            timed_out = bool(run_ex.get("TimedOut"))
+            # Classification precedence: timed_out MUST be evaluated before rpc_not_ok because
+            # guest timeouts return OK=False with TimedOut=True and Error="Guest command timed out".
+            timed_out = _is_timeout_response(run_ex)
+            rpc_not_ok = (not timed_out) and (not bool(run_ex.get("OK", True)))
+            rpc_err = str(run_ex.get("Error") or "")
+            if rpc_not_ok and not rpc_err:
+                rpc_err = "RPC OK=False (agent disconnect)"
+
             if timed_out:
-                _guest_exec(
+                _safe_guest_exec(
                     vag_ctl,
                     diag_dir,
                     f'taskkill /F /T /IM "{exe_name}" >nul 2>&1',
@@ -1006,8 +1187,8 @@ def run_wine_dx_suite(
                 )
 
             raw_output = str(run_ex.get("Stdout") or "")
-            if reader_staged:
-                rd_ex = _guest_exec(
+            if reader_staged and not rpc_not_ok:
+                rd_ex = _safe_guest_exec(
                     vag_ctl,
                     diag_dir,
                     f'powershell -NoProfile -ExecutionPolicy Bypass -File "{reader_ps1}" "{out_file}" summary',
@@ -1023,6 +1204,7 @@ def run_wine_dx_suite(
                 subtest=sub,
                 exit_code=run_ex.get("ExitCode") if isinstance(run_ex.get("ExitCode"), int) else -1,
                 timed_out=timed_out,
+                rpc_error=rpc_err if rpc_not_ok else "",
             )
             parsed["elapsed_s"] = elapsed_s
 
@@ -1038,15 +1220,15 @@ def run_wine_dx_suite(
                     )
                 else:
                     tr_cmd = f'set "WINETEST_REPORT_SUCCESS=1"& "{exe_path}" {sub}'
-                tr_ex = _guest_exec(
+                tr_ex = _safe_guest_exec(
                     vag_ctl,
                     diag_dir,
                     tr_cmd,
                     elevated=False,
                     timeout_s=float(hang_trace_timeout_s),
                 )
-                if tr_ex.get("TimedOut"):
-                    _guest_exec(
+                if _is_timeout_response(tr_ex):
+                    _safe_guest_exec(
                         vag_ctl,
                         diag_dir,
                         f'taskkill /F /T /IM "{exe_name}" >nul 2>&1',
@@ -1055,7 +1237,7 @@ def run_wine_dx_suite(
                     )
                 tr_text = str(tr_ex.get("Stdout") or "")
                 if reader_staged:
-                    tr_rd = _guest_exec(
+                    tr_rd = _safe_guest_exec(
                         vag_ctl,
                         diag_dir,
                         f'powershell -NoProfile -ExecutionPolicy Bypass -File "{reader_ps1}" "{trace_file}" tail',
@@ -1085,7 +1267,7 @@ def run_wine_dx_suite(
                 bin_crashes += 1
             elif parsed["status"] == "hang":
                 bin_hangs += 1
-            elif parsed["status"] == "error":
+            elif parsed["status"] in ("error", "agent_disconnect"):
                 bin_errs += 1
 
         _, mtl_err_after = _count_metal_log_stats(log_paths)
@@ -1132,7 +1314,7 @@ def run_wine_dx_suite(
         totals["errors"] += bin_errs
 
     # Cleanup temp files on guest
-    _guest_exec(
+    _safe_guest_exec(
         vag_ctl,
         diag_dir,
         f'del /f /q "{reader_ps1}" "{out_file}" "{trace_file}" >nul 2>&1',
@@ -1333,7 +1515,7 @@ def run_benchmark_suite(args: argparse.Namespace) -> Dict[str, Any]:
         if not wine_dir:
             if gpu_dir:
                 cand = f"{gpu_dir.rstrip(chr(92))}\\wine_dx"
-                chk = _guest_exec(
+                chk = _safe_guest_exec(
                     vag_ctl,
                     diag_dir,
                     f'if exist "{cand}\\d3d9_test_x86.exe" (echo FOUND) else (exit /b 1)',
@@ -1484,6 +1666,20 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
                 f"{b.get('failures', 0)} | {b.get('skipped', 0)} | {b.get('crashes', 0)} | "
                 f"{b.get('hangs', 0)} | {b.get('metal_error_delta', 0)} |"
             )
+        anomalies: List[str] = []
+        for b in wdx["binaries"]:
+            for st in b.get("subtests") or []:
+                status = str(st.get("status") or "")
+                if status in ("hang", "crash", "agent_disconnect", "error"):
+                    detail = st.get("hang_last_src_line") or st.get("rpc_error") or st.get("last_src_line") or ""
+                    anomalies.append(
+                        f"- `{b.get('exe', '')} {st.get('subtest', '')}` (`{status}`, "
+                        f"exit=`{st.get('exit_code_hex', '')}`, {st.get('elapsed_s', 0)}s)"
+                        + (f": `{detail}`" if detail else "")
+                    )
+        if anomalies:
+            lines.extend(["", "### Wine DX Anomalies (Hangs / Crashes / Disconnects)", ""])
+            lines.extend(anomalies)
 
     lines.append("")
     return "\n".join(lines)
