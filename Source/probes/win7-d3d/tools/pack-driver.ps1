@@ -31,6 +31,125 @@ if (-not (Test-Path -LiteralPath $SigningHelperPath)) {
 }
 . $SigningHelperPath
 
+$PeValidatorScript = Join-Path $PSScriptRoot '..\..\..\scripts\win7_pe_validation.py'
+if (-not (Test-Path -LiteralPath $PeValidatorScript)) {
+  $PeValidatorScript = Join-Path $Repo 'Source\scripts\win7_pe_validation.py'
+}
+
+function Invoke-NativeCapture {
+  param(
+    [Parameter(Mandatory=$true)][string]$Exe,
+    [string[]]$CmdArgs = @()
+  )
+  # Windows PowerShell 5.1 converts native stderr lines into terminating errors when
+  # $ErrorActionPreference = 'Stop' and 2>&1 is used; temporarily relax around capture.
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = (& $Exe @CmdArgs 2>&1 | Out-String)
+    $rc = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  return @{
+    ExitCode = $rc
+    Output = $out
+  }
+}
+
+function Find-PackPython3 {
+  foreach ($cand in @(
+    @{ Exe = 'python'; Prefix = @() },
+    @{ Exe = 'python3'; Prefix = @() },
+    @{ Exe = 'py'; Prefix = @('-3') }
+  )) {
+    $cmd = Get-Command $cand.Exe -ErrorAction SilentlyContinue
+    if (-not $cmd) { continue }
+    try {
+      $probeArgs = @()
+      if ($cand.Prefix) { $probeArgs += $cand.Prefix }
+      $probeArgs += @('-c', 'import sys; print(sys.version_info[0])')
+      $res = Invoke-NativeCapture -Exe $cmd.Source -CmdArgs $probeArgs
+      if ($res.ExitCode -eq 0 -and ($res.Output.Trim() -eq '3')) {
+        return @{
+          Exe = $cmd.Source
+          Prefix = $cand.Prefix
+        }
+      }
+    } catch {
+      continue
+    }
+  }
+  return $null
+}
+
+function Find-PackDumpbin {
+  $cmd = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+  if (Test-Path -LiteralPath $vswhere) {
+    $res = Invoke-NativeCapture -Exe $vswhere -CmdArgs @('-latest', '-products', '*', '-find', 'VC\Tools\MSVC\**\Host*\*\dumpbin.exe')
+    if ($res.ExitCode -eq 0) {
+      $found = ($res.Output -split "`r?`n" | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
+      if ($found -and (Test-Path -LiteralPath $found.Trim())) { return $found.Trim() }
+    }
+  }
+  return ''
+}
+
+function Verify-PackWin7PeBinary {
+  param(
+    [Parameter(Mandatory=$true)][string]$BinaryPath,
+    [Parameter(Mandatory=$true)][string]$Role,
+    [Parameter(Mandatory=$true)][ValidateSet('x64','x86')][string]$BinArch,
+    [hashtable]$Python3,
+    [string]$ValidatorScript,
+    [string]$DumpbinExe
+  )
+  if (-not (Test-Path -LiteralPath $BinaryPath)) {
+    throw "Missing PE binary for Win7 validation: $BinaryPath"
+  }
+  if ($Python3 -and $ValidatorScript -and (Test-Path -LiteralPath $ValidatorScript)) {
+    $pyArgs = @()
+    if ($Python3.Prefix) { $pyArgs += $Python3.Prefix }
+    $pyArgs += @($ValidatorScript, '--file', $BinaryPath, '--role', $Role, '--arch', $BinArch)
+    $res = Invoke-NativeCapture -Exe $Python3.Exe -CmdArgs $pyArgs
+    if ($res.ExitCode -ne 0) {
+      throw ("Win7 PE validation failed for {0} (role={1}, arch={2}):`n{3}" -f $BinaryPath, $Role, $BinArch, $res.Output.Trim())
+    }
+    if ($res.Output.Trim()) {
+      Write-Output $res.Output.Trim()
+    }
+    return
+  }
+
+  if (-not $DumpbinExe) {
+    throw "Neither Python 3 (for win7_pe_validation.py) nor dumpbin.exe was found; cannot validate Win7 SP1 PE imports for $BinaryPath"
+  }
+  $impRes = Invoke-NativeCapture -Exe $DumpbinExe -CmdArgs @('/nologo', '/imports', $BinaryPath)
+  if ($impRes.ExitCode -ne 0) {
+    throw ("dumpbin /imports failed for {0}:`n{1}" -f $BinaryPath, $impRes.Output.Trim())
+  }
+  $impText = $impRes.Output
+  $impScanText = ($impText -replace '(?m)^[ \t]*Dump of file\b[^\r\n]*[\r\n]*', '')
+  $forbiddenPattern = '(?i)(api-ms-win-|ext-ms-win-|VCRUNTIME|UCRTBASE|MSVCP|MSVCR|CONCRT|VCCORLIB|OneCore|mincore|WindowsApp|WakeByAddress|WaitOnAddress|GetSystemTimePreciseAsFileTime|GetCurrentThreadStackLimits|DiscardVirtualMemory|OfferVirtualMemory|ReclaimVirtualMemory|VirtualAlloc2|VirtualAllocFromApp|CreateFile2|SetThreadDescription|GetThreadDescription|AddDllDirectory|RemoveDllDirectory|SetDefaultDllDirectories|LoadPackagedLibrary|PrefetchVirtualMemory|SetProcessMitigationPolicy|GetProcessMitigationPolicy|GetDpiForWindow|GetDpiForSystem|SetProcessDpiAwareness|ExAllocatePool2|ExAllocatePoolZero|ExAllocatePoolUninitialized|MmMapIoSpaceEx|KeQueryUnbiasedInterruptTimePrecise)'
+  if ($impScanText -match $forbiddenPattern) {
+    throw "Forbidden non-Win7-SP1 or dynamic CRT import detected in $BinaryPath (role=$Role, arch=$BinArch): matched '$($Matches[0])'`n$impText"
+  }
+  if ($Role -eq 'neptune_umd' -or $Role -eq 'neptune_umd_x86') {
+    $expRes = Invoke-NativeCapture -Exe $DumpbinExe -CmdArgs @('/nologo', '/exports', $BinaryPath)
+    if ($expRes.ExitCode -ne 0) {
+      throw ("dumpbin /exports failed for {0}:`n{1}" -f $BinaryPath, $expRes.Output.Trim())
+    }
+    $expText = $expRes.Output
+    foreach ($sym in @('OpenAdapter', 'OpenAdapter10', 'OpenAdapter10_2', 'OpenAdapter12')) {
+      if ($expText -notmatch "\b$sym\b") {
+        throw "Missing export '$sym' in $BinaryPath`n$expText"
+      }
+    }
+  }
+}
+
 # Validate explicit -Pfx BEFORE creating output directories, copying binaries, or running Inf2Cat.
 $explicitPfxInfo = $null
 if ($Pfx) {
@@ -120,6 +239,37 @@ foreach ($f in $hashFiles) {
   $fi = Get-Item $p
   Write-Output ("  {0,-20} {1,9} bytes  sha256={2}  mtime={3}" -f $f, $fi.Length, $h, $fi.LastWriteTime.ToString('s'))
 }
+
+# Validate every staged driver PE against Windows 7 SP1 import/export/arch constraints before Inf2Cat.
+$packPython3 = Find-PackPython3
+$packDumpbin = if ($packPython3 -and (Test-Path -LiteralPath $PeValidatorScript)) { '' } else { Find-PackDumpbin }
+$peChecks = if ($Arch -eq 'x86') {
+  @(
+    @{ File = 'viogpu3d.sys';    Role = 'viogpu3d_sys';    BinArch = 'x86' },
+    @{ File = 'neptune_umd.dll'; Role = 'neptune_umd_x86'; BinArch = 'x86' },
+    @{ File = 'vgpusrv.exe';     Role = 'vgpusrv';         BinArch = 'x86' },
+    @{ File = 'viogpuap.exe';    Role = 'viogpuap';        BinArch = 'x86' }
+  )
+} else {
+  @(
+    @{ File = 'viogpu3d.sys';        Role = 'viogpu3d_sys';    BinArch = 'x64' },
+    @{ File = 'neptune_umd.dll';     Role = 'neptune_umd';     BinArch = 'x64' },
+    @{ File = 'neptune_umd_x86.dll'; Role = 'neptune_umd_x86'; BinArch = 'x86' },
+    @{ File = 'vgpusrv.exe';         Role = 'vgpusrv';         BinArch = 'x64' },
+    @{ File = 'viogpuap.exe';        Role = 'viogpuap';        BinArch = 'x64' }
+  )
+}
+foreach ($chk in $peChecks) {
+  Verify-PackWin7PeBinary `
+    -BinaryPath (Join-Path $OutPkgDir $chk.File) `
+    -Role $chk.Role `
+    -BinArch $chk.BinArch `
+    -Python3 $packPython3 `
+    -ValidatorScript $PeValidatorScript `
+    -DumpbinExe $packDumpbin
+}
+Write-Output ("Win7 PE import validation passed ({0} binaries)" -f $peChecks.Count)
+
 $inf = Join-Path $OutPkgDir 'viogpu3d.inf'
 (Get-Content -LiteralPath $inf) | ForEach-Object { if ($_ -match '^DriverVer=') { 'DriverVer=' + $Date + ',' + $ver } else { $_ } } | Set-Content -LiteralPath $inf -Encoding ascii
 

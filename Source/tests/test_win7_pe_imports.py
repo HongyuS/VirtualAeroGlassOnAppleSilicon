@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""Self-contained unit tests for Windows 7 SP1 PE import/export/header validation."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'scripts'
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from win7_pe_validation import (
+    DIR_DELAY_IMPORT,
+    DIR_EXPORT,
+    DIR_IMPORT,
+    IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_FILE_MACHINE_I386,
+    IMAGE_SUBSYSTEM_NATIVE,
+    IMAGE_SUBSYSTEM_WINDOWS_CUI,
+    IMAGE_SUBSYSTEM_WINDOWS_GUI,
+    PE32PLUS_MAGIC,
+    PE32_MAGIC,
+    Win7PEValidationError,
+    main as cli_main,
+    parse_pe_bytes,
+    validate_iso_staging_dir,
+    validate_pe_file,
+)
+
+
+def _align(value: int, alignment: int) -> int:
+    return (value + alignment - 1) & ~(alignment - 1)
+
+
+def build_synthetic_pe(
+    *,
+    arch: str = 'x64',
+    subsystem: int = IMAGE_SUBSYSTEM_WINDOWS_CUI,
+    subsystem_version: tuple[int, int] = (6, 1),
+    os_version: tuple[int, int] = (6, 1),
+    imports: dict[str, list[str | int]] | None = None,
+    delay_imports: dict[str, list[str | int]] | None = None,
+    delay_import_v1_va: bool = False,
+    exports: list[str] | None = None,
+    machine_override: int | None = None,
+    magic_override: int | None = None,
+) -> bytes:
+    """Build a minimal spec-compliant PE32 or PE32+ image for testing."""
+    is64 = arch == 'x64'
+    machine = machine_override if machine_override is not None else (
+        IMAGE_FILE_MACHINE_AMD64 if is64 else IMAGE_FILE_MACHINE_I386
+    )
+    magic = magic_override if magic_override is not None else (
+        PE32PLUS_MAGIC if is64 else PE32_MAGIC
+    )
+    image_base = 0x180000000 if is64 else 0x10000000
+    if delay_import_v1_va and is64:
+        # v1 VA delay-import descriptors store 32-bit addresses.
+        image_base = 0x00400000
+
+    rdata_rva = 0x1000
+    rdata_raw_ptr = 0x400
+    rdata = bytearray()
+    data_dirs = [(0, 0)] * 16
+
+    def alloc_bytes(blob: bytes, align: int = 4) -> int:
+        pad = _align(len(rdata), align) - len(rdata)
+        rdata.extend(b'\x00' * pad)
+        rva = rdata_rva + len(rdata)
+        rdata.extend(blob)
+        return rva
+
+    def alloc_cstr(text: str) -> int:
+        return alloc_bytes(text.encode('ascii') + b'\x00', align=1)
+
+    ptr_step = 8 if is64 else 4
+    ptr_fmt = '<Q' if is64 else '<I'
+    ord_flag = (1 << 63) if is64 else (1 << 31)
+
+    # 1. Build Export Directory (DIR_EXPORT)
+    if exports:
+        name_rvas = [alloc_cstr(name) for name in exports]
+        names_table_rva = alloc_bytes(struct.pack(f'<{len(name_rvas)}I', *name_rvas), align=4)
+        exp_dir = struct.pack(
+            '<IIHHIIIIIII',
+            0,                   # Characteristics
+            0,                   # TimeDateStamp
+            0,                   # MajorVersion
+            0,                   # MinorVersion
+            alloc_cstr('test'),  # Name
+            1,                   # Base
+            len(exports),        # NumberOfFunctions
+            len(exports),        # NumberOfNames
+            0,                   # AddressOfFunctions
+            names_table_rva,     # AddressOfNames
+            0,                   # AddressOfNameOrdinals
+        )
+        exp_rva = alloc_bytes(exp_dir, align=4)
+        data_dirs[DIR_EXPORT] = (exp_rva, len(exp_dir))
+
+    # 2. Build Regular Import Directory (DIR_IMPORT)
+    if imports:
+        descriptors: list[tuple[int, int]] = []
+        for dll, syms in imports.items():
+            dll_rva = alloc_cstr(dll)
+            thunk_vals: list[int] = []
+            for sym in syms:
+                if isinstance(sym, int):
+                    thunk_vals.append(ord_flag | (sym & 0xFFFF))
+                else:
+                    ibn_rva = alloc_bytes(struct.pack('<H', 0) + sym.encode('ascii') + b'\x00', align=2)
+                    thunk_vals.append(ibn_rva)
+            thunk_vals.append(0)
+            int_bytes = b''.join(struct.pack(ptr_fmt, v) for v in thunk_vals)
+            int_rva = alloc_bytes(int_bytes, align=ptr_step)
+            descriptors.append((int_rva, dll_rva))
+
+        desc_blob = bytearray()
+        for int_rva, dll_rva in descriptors:
+            desc_blob.extend(struct.pack('<IIIII', int_rva, 0, 0, dll_rva, int_rva))
+        desc_blob.extend(b'\x00' * 20)  # Null terminator descriptor
+        imp_rva = alloc_bytes(bytes(desc_blob), align=4)
+        data_dirs[DIR_IMPORT] = (imp_rva, len(desc_blob))
+
+    # 3. Build Delay-Load Import Directory (DIR_DELAY_IMPORT)
+    if delay_imports:
+        attrs = 0 if delay_import_v1_va else 1
+        d_descriptors: list[tuple[int, int]] = []
+        for dll, syms in delay_imports.items():
+            dll_rva = alloc_cstr(dll)
+            thunk_vals = []
+            for sym in syms:
+                if isinstance(sym, int):
+                    thunk_vals.append(ord_flag | (sym & 0xFFFF))
+                else:
+                    ibn_rva = alloc_bytes(struct.pack('<H', 0) + sym.encode('ascii') + b'\x00', align=2)
+                    thunk_vals.append((image_base + ibn_rva) if delay_import_v1_va else ibn_rva)
+            thunk_vals.append(0)
+            int_bytes = b''.join(struct.pack(ptr_fmt, v) for v in thunk_vals)
+            int_rva = alloc_bytes(int_bytes, align=ptr_step)
+            dll_ptr = (image_base + dll_rva) if delay_import_v1_va else dll_rva
+            int_ptr = (image_base + int_rva) if delay_import_v1_va else int_rva
+            d_descriptors.append((dll_ptr, int_ptr))
+
+        ddesc_blob = bytearray()
+        for dll_ptr, int_ptr in d_descriptors:
+            ddesc_blob.extend(struct.pack('<IIIIIIII', attrs, dll_ptr, 0, int_ptr, int_ptr, 0, 0, 0))
+        ddesc_blob.extend(b'\x00' * 32)  # Null terminator descriptor
+        dimp_rva = alloc_bytes(bytes(ddesc_blob), align=4)
+        data_dirs[DIR_DELAY_IMPORT] = (dimp_rva, len(ddesc_blob))
+
+    if not rdata:
+        rdata.extend(b'\x00' * 16)
+    rdata_vsize = len(rdata)
+    rdata_raw_size = _align(rdata_vsize, 0x200)
+    rdata.extend(b'\x00' * (rdata_raw_size - len(rdata)))
+
+    # Assemble DOS + PE headers
+    e_lfanew = 0x80
+    opt_size = 240 if is64 else 224
+    opt = bytearray(opt_size)
+    struct.pack_into('<H', opt, 0, magic)
+    struct.pack_into('<BB', opt, 2, 14, 44)  # Linker 14.44
+    if is64:
+        struct.pack_into('<Q', opt, 24, image_base)
+        dd_rel = 112
+    else:
+        struct.pack_into('<I', opt, 28, image_base)
+        dd_rel = 96
+    struct.pack_into('<II', opt, 32, 0x1000, 0x200)  # SectionAlignment, FileAlignment
+    struct.pack_into(
+        '<HHHHHH',
+        opt,
+        40,
+        os_version[0],
+        os_version[1],
+        0,
+        0,
+        subsystem_version[0],
+        subsystem_version[1],
+    )
+    size_of_image = _align(rdata_rva + rdata_vsize, 0x1000)
+    struct.pack_into('<II', opt, 56, size_of_image, rdata_raw_ptr)
+    struct.pack_into('<HH', opt, 68, subsystem, 0)
+    struct.pack_into('<I', opt, dd_rel - 4, 16)
+    for idx, (rva, size) in enumerate(data_dirs):
+        struct.pack_into('<II', opt, dd_rel + idx * 8, rva, size)
+
+    header = bytearray(rdata_raw_ptr)
+    header[0:2] = b'MZ'
+    struct.pack_into('<I', header, 0x3C, e_lfanew)
+    header[e_lfanew:e_lfanew + 4] = b'PE\x00\x00'
+    struct.pack_into('<HHIIIHH', header, e_lfanew + 4, machine, 1, 0, 0, 0, opt_size, 0x2102)
+    opt_off = e_lfanew + 24
+    header[opt_off:opt_off + opt_size] = opt
+    sec_off = opt_off + opt_size
+    struct.pack_into(
+        '<8sIIIIIIHHI',
+        header,
+        sec_off,
+        b'.rdata\x00\x00',
+        rdata_vsize,
+        rdata_rva,
+        rdata_raw_size,
+        rdata_raw_ptr,
+        0,
+        0,
+        0,
+        0,
+        0x40000040,
+    )
+    return bytes(header) + bytes(rdata)
+
+
+UMD_EXPORTS = ['OpenAdapter', 'OpenAdapter10', 'OpenAdapter10_2', 'OpenAdapter12']
+
+
+class TestWin7PEValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix='vag-pe-test-')
+        self.td = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_pe(self, rel_path: str, data: bytes) -> Path:
+        out = self.td / rel_path
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(data)
+        return out
+
+    def test_valid_pe32_plus_neptune_umd(self) -> None:
+        p = self._write_pe(
+            'neptune_umd.dll',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={
+                    'KERNEL32.dll': ['AcquireSRWLockExclusive', 'SwitchToThread', 'GetTickCount64'],
+                    'USER32.dll': ['EnumDisplayDevicesA'],
+                    'GDI32.dll': ['CreateDCA', 'DeleteDC'],
+                },
+                exports=UMD_EXPORTS,
+            ),
+        )
+        res = validate_pe_file(p, role='neptune_umd')
+        self.assertEqual(res['arch'], 'x64')
+        self.assertEqual(res['role'], 'neptune_umd')
+        self.assertEqual(res['subsystem'], IMAGE_SUBSYSTEM_WINDOWS_CUI)
+        self.assertEqual(res['subsystem_version'], '6.0')
+        self.assertEqual(res['os_version'], '6.0')
+        self.assertEqual(res['warnings'], [])
+        self.assertEqual(set(res['exports']), set(UMD_EXPORTS))
+        self.assertEqual(res['delay_imports'], {})
+
+    def test_valid_pe32_neptune_umd_x86(self) -> None:
+        p = self._write_pe(
+            'neptune_umd_x86.dll',
+            build_synthetic_pe(
+                arch='x86',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={
+                    'KERNEL32.dll': ['InitializeCriticalSectionEx', 'GetCurrentThreadId'],
+                    'GDI32.dll': ['CreateDCA'],
+                },
+                exports=UMD_EXPORTS,
+            ),
+        )
+        res = validate_pe_file(p, role='neptune_umd_x86')
+        self.assertEqual(res['arch'], 'x86')
+        self.assertEqual(res['warnings'], [])
+
+    def test_valid_kernel_driver_x64_and_x86_and_wrong_subsystem(self) -> None:
+        for arch in ('x64', 'x86'):
+            p = self._write_pe(
+                f'viogpu3d_{arch}.sys',
+                build_synthetic_pe(
+                    arch=arch,
+                    subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                    subsystem_version=(6, 1),
+                    os_version=(6, 1),
+                    imports={
+                        'ntoskrnl.exe': ['ExAllocatePoolWithTag', 'MmMapIoSpace', 'RtlGetVersion'],
+                        'HAL.dll': ['KeQueryPerformanceCounter'],
+                    },
+                ),
+            )
+            res = validate_pe_file(p, role='viogpu3d_sys', arch=arch)
+            self.assertEqual(res['subsystem'], IMAGE_SUBSYSTEM_NATIVE)
+            self.assertEqual(res['arch'], arch)
+
+        bad_sub = self._write_pe(
+            'viogpu3d_badsub.sys',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag']},
+            ),
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'subsystem 3 not allowed'):
+            validate_pe_file(bad_sub, role='viogpu3d_sys', arch='x64')
+
+    def test_valid_setup_with_pr23_setupapi_cfgmgr32_and_ordinals(self) -> None:
+        p = self._write_pe(
+            'Setup.exe',
+            build_synthetic_pe(
+                arch='x86',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={
+                    'KERNEL32.dll': ['CreateProcessW', 'SetFileAttributesW', 'TryAcquireSRWLockExclusive'],
+                    'SETUPAPI.dll': ['SetupDiGetClassDevsW', 'CM_Get_DevNode_Status'],
+                    'CFGMGR32.dll': ['CM_Get_DevNode_Status'],
+                    'OLEAUT32.dll': [2, 6, 8],
+                    'CRYPT32.dll': ['CertOpenStore'],
+                },
+            ),
+        )
+        res = validate_pe_file(p, role='setup')
+        self.assertEqual(res['imports']['OLEAUT32.dll'], ['Ordinal#2', 'Ordinal#6', 'Ordinal#8'])
+
+    def test_valid_vag_agent_ordinal_imports(self) -> None:
+        p = self._write_pe(
+            'vag-agent.exe',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(6, 1),
+                os_version=(6, 1),
+                imports={
+                    'KERNEL32.dll': ['CreateThread', 'GetSystemFirmwareTable'],
+                    'WS2_32.dll': ['InetNtopW', 115, 116],
+                    'WINHTTP.dll': ['WinHttpOpen'],
+                    'CRYPT32.dll': ['CertOpenSystemStoreW'],
+                },
+            ),
+        )
+        res = validate_pe_file(p, role='vag_agent', arch='x64')
+        self.assertIn('Ordinal#115', res['imports']['WS2_32.dll'])
+        self.assertIn('Ordinal#116', res['imports']['WS2_32.dll'])
+
+    def test_rejects_issue24_synch_api_set_and_wakebyaddress(self) -> None:
+        for arch, role in (('x64', 'neptune_umd'), ('x86', 'neptune_umd_x86')):
+            p = self._write_pe(
+                f'bad_{role}.dll',
+                build_synthetic_pe(
+                    arch=arch,
+                    subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    subsystem_version=(6, 0),
+                    os_version=(6, 0),
+                    imports={
+                        'api-ms-win-core-synch-l1-2-0.dll': [
+                            'WakeByAddressAll',
+                            'WakeByAddressSingle',
+                            'WaitOnAddress',
+                        ],
+                        'KERNEL32.dll': ['GetCurrentThreadId'],
+                    },
+                    exports=UMD_EXPORTS,
+                ),
+            )
+            with self.assertRaises(Win7PEValidationError) as ctx:
+                validate_pe_file(p, role=role)
+            msg = str(ctx.exception)
+            self.assertIn('api-ms-win-core-synch-l1-2-0.dll', msg)
+            self.assertIn('WakeByAddressAll', msg)
+            self.assertIn('WakeByAddressSingle', msg)
+            self.assertIn('WaitOnAddress', msg)
+
+    def test_rejects_win8plus_symbols_from_allowed_kernel32(self) -> None:
+        p = self._write_pe(
+            'bad_k32_sym.exe',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                imports={
+                    'KERNEL32.dll': ['GetCurrentProcessId', 'GetSystemTimePreciseAsFileTime', 'AddDllDirectory'],
+                },
+            ),
+        )
+        with self.assertRaises(Win7PEValidationError) as ctx:
+            validate_pe_file(p, role='d3dprobe')
+        msg = str(ctx.exception)
+        self.assertIn('GetSystemTimePreciseAsFileTime', msg)
+        self.assertIn('AddDllDirectory', msg)
+
+    def test_rejects_delay_load_v2_rva_imports(self) -> None:
+        for arch, role in (('x64', 'neptune_umd'), ('x86', 'neptune_umd_x86')):
+            p = self._write_pe(
+                f'delay_v2_{arch}.dll',
+                build_synthetic_pe(
+                    arch=arch,
+                    subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    imports={'KERNEL32.dll': ['CloseHandle']},
+                    delay_imports={
+                        'api-ms-win-core-synch-l1-2-0.dll': ['WaitOnAddress'],
+                        'KERNEL32.dll': ['DiscardVirtualMemory'],
+                    },
+                    delay_import_v1_va=False,
+                    exports=UMD_EXPORTS,
+                ),
+            )
+            with self.assertRaises(Win7PEValidationError) as ctx:
+                validate_pe_file(p, role=role)
+            msg = str(ctx.exception)
+            self.assertIn('delay-load import', msg)
+            self.assertIn('api-ms-win-core-synch-l1-2-0.dll', msg)
+            self.assertIn('WaitOnAddress', msg)
+            self.assertIn('DiscardVirtualMemory', msg)
+
+    def test_delay_load_v1_va_imports_reject_bad_and_accept_valid(self) -> None:
+        # Bad v1 VA-based delay-load (grAttrs == 0) in PE32
+        bad = self._write_pe(
+            'delay_v1_bad.dll',
+            build_synthetic_pe(
+                arch='x86',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                imports={'KERNEL32.dll': ['CloseHandle']},
+                delay_imports={
+                    'api-ms-win-core-synch-l1-2-0.dll': ['WakeByAddressAll'],
+                    'VCRUNTIME140.dll': [1],
+                },
+                delay_import_v1_va=True,
+                exports=UMD_EXPORTS,
+            ),
+        )
+        with self.assertRaises(Win7PEValidationError) as ctx:
+            validate_pe_file(bad, role='neptune_umd_x86')
+        msg = str(ctx.exception)
+        self.assertIn('api-ms-win-core-synch-l1-2-0.dll', msg)
+        self.assertIn('WakeByAddressAll', msg)
+        self.assertIn('VCRUNTIME140.dll', msg)
+
+        # Valid v1 VA-based delay-load from an allowed Win7 DLL
+        good = self._write_pe(
+            'delay_v1_good.exe',
+            build_synthetic_pe(
+                arch='x86',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                imports={'KERNEL32.dll': ['CloseHandle']},
+                delay_imports={'USER32.dll': ['MessageBoxW']},
+                delay_import_v1_va=True,
+            ),
+        )
+        res = validate_pe_file(good, role='setup')
+        self.assertEqual(res['delay_imports'], {'USER32.dll': ['MessageBoxW']})
+
+    def test_rejects_dynamic_crt_and_umbrella_dlls(self) -> None:
+        bad_dlls = [
+            'VCRUNTIME140.dll',
+            'vcruntime140_1.dll',
+            'ucrtbase.dll',
+            'MSVCP140.dll',
+            'api-ms-win-crt-runtime-l1-1-0.dll',
+            'ext-ms-win-ntuser-window-l1-1-0.dll',
+            'OneCoreUAP.dll',
+            'mincore.dll',
+            'CONCRT140.dll',
+        ]
+        for idx, dll in enumerate(bad_dlls):
+            p = self._write_pe(
+                f'bad_crt_{idx}.exe',
+                build_synthetic_pe(
+                    arch='x64',
+                    subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    imports={'KERNEL32.dll': ['ExitProcess'], dll: ['SomeFunc']},
+                ),
+            )
+            with self.assertRaisesRegex(Win7PEValidationError, 'forbidden import DLL'):
+                validate_pe_file(p, role='viogpuap', arch='x64')
+
+    def test_rejects_subsystem_version_above_6_1(self) -> None:
+        for bad_ver in ((6, 2), (10, 0)):
+            p = self._write_pe(
+                f'subsys_{bad_ver[0]}_{bad_ver[1]}.exe',
+                build_synthetic_pe(
+                    arch='x64',
+                    subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    subsystem_version=bad_ver,
+                    imports={'KERNEL32.dll': ['ExitProcess']},
+                ),
+            )
+            with self.assertRaisesRegex(Win7PEValidationError, 'SubsystemVersion'):
+                validate_pe_file(p, role='viogpuap', arch='x64')
+
+    def test_os_version_above_6_1_warns_and_strict_mode_fails(self) -> None:
+        p = self._write_pe(
+            'vgpusrv.exe',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                subsystem_version=(6, 1),
+                os_version=(10, 0),
+                imports={
+                    'KERNEL32.dll': ['ExitProcess'],
+                    'ADVAPI32.dll': ['StartServiceCtrlDispatcherW'],
+                },
+            ),
+        )
+        res = validate_pe_file(p, role='vgpusrv', arch='x64')
+        self.assertEqual(res['os_version'], '10.0')
+        self.assertEqual(len(res['warnings']), 1)
+        self.assertIn('OSVersion 10.0', res['warnings'][0])
+
+        with self.assertRaisesRegex(Win7PEValidationError, 'OSVersion 10.0'):
+            validate_pe_file(p, role='vgpusrv', arch='x64', strict_os_version=True)
+
+    def test_rejects_wrong_architecture(self) -> None:
+        x86_umd = self._write_pe(
+            'wrong_arch_umd.dll',
+            build_synthetic_pe(
+                arch='x86',
+                imports={'KERNEL32.dll': ['CloseHandle']},
+                exports=UMD_EXPORTS,
+            ),
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'architecture mismatch: got x86, expected x64'):
+            validate_pe_file(x86_umd, role='neptune_umd')
+
+        x64_setup = self._write_pe(
+            'wrong_arch_setup.exe',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                imports={'KERNEL32.dll': ['ExitProcess']},
+            ),
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'architecture mismatch: got x64, expected x86'):
+            validate_pe_file(x64_setup, role='setup')
+
+    def test_rejects_missing_umd_exports(self) -> None:
+        p = self._write_pe(
+            'missing_exp.dll',
+            build_synthetic_pe(
+                arch='x64',
+                imports={'KERNEL32.dll': ['CloseHandle']},
+                exports=['OpenAdapter', 'OpenAdapter10', 'OpenAdapter10_2'],
+            ),
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'missing required export\\(s\\): OpenAdapter12'):
+            validate_pe_file(p, role='neptune_umd')
+
+    def test_rejects_disallowed_dll_for_role(self) -> None:
+        p = self._write_pe(
+            'disallowed_dll.dll',
+            build_synthetic_pe(
+                arch='x64',
+                imports={
+                    'KERNEL32.dll': ['CloseHandle'],
+                    'ADVAPI32.dll': ['RegOpenKeyExW'],
+                },
+                exports=UMD_EXPORTS,
+            ),
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, "disallowed import DLL 'ADVAPI32.dll'"):
+            validate_pe_file(p, role='neptune_umd')
+
+    def test_rejects_win8plus_kernel_api(self) -> None:
+        p = self._write_pe(
+            'bad_sys.sys',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                imports={
+                    'ntoskrnl.exe': ['ExAllocatePool2', 'MmMapIoSpaceEx'],
+                    'HAL.dll': ['KeQueryPerformanceCounter'],
+                },
+            ),
+        )
+        with self.assertRaises(Win7PEValidationError) as ctx:
+            validate_pe_file(p, role='viogpu3d_sys', arch='x64')
+        msg = str(ctx.exception)
+        self.assertIn('ExAllocatePool2', msg)
+        self.assertIn('MmMapIoSpaceEx', msg)
+
+    def test_rejects_truncated_and_corrupt_pe(self) -> None:
+        # Empty / non-MZ / bad e_lfanew / bad PE sig
+        for label, blob in (
+            ('empty', b''),
+            ('short', b'MZ' + b'\x00' * 10),
+            ('not_mz', b'ELF' + b'\x00' * 128),
+            ('bad_lfanew', b'MZ' + b'\x00' * 0x3A + struct.pack('<I', 0xFFFF) + b'\x00' * 64),
+            ('bad_pe_sig', b'MZ' + b'\x00' * 0x3A + struct.pack('<I', 0x40) + b'NE\x00\x00' + b'\x00' * 128),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(Win7PEValidationError):
+                    parse_pe_bytes(blob)
+
+        # Unsupported machine (ARM64 0xAA64)
+        arm64 = build_synthetic_pe(arch='x64', machine_override=0xAA64)
+        with self.assertRaisesRegex(Win7PEValidationError, 'Unsupported PE machine'):
+            parse_pe_bytes(arm64)
+
+        # Mismatched PE32 magic with AMD64 machine
+        bad_magic = build_synthetic_pe(arch='x64', magic_override=PE32_MAGIC)
+        with self.assertRaisesRegex(Win7PEValidationError, 'magic mismatches machine'):
+            parse_pe_bytes(bad_magic)
+
+        # Truncated mid-import-table
+        valid_pe = build_synthetic_pe(arch='x64', imports={'KERNEL32.dll': ['CloseHandle']})
+        with self.assertRaises(Win7PEValidationError):
+            parse_pe_bytes(valid_pe[:0x410])
+
+        # Unmappable import directory RVA
+        corrupt_rva = bytearray(valid_pe)
+        # DIR_IMPORT RVA is at e_lfanew (0x80) + 4 + 20 + 112 + 8 = 0x110
+        struct.pack_into('<I', corrupt_rva, 0x110, 0x99999000)
+        with self.assertRaisesRegex(Win7PEValidationError, 'Unmappable import directory RVA'):
+            parse_pe_bytes(bytes(corrupt_rva))
+
+        # Invalid delay-load v1 VA < ImageBase
+        v1_pe = bytearray(
+            build_synthetic_pe(
+                arch='x86',
+                delay_imports={'KERNEL32.dll': ['CloseHandle']},
+                delay_import_v1_va=True,
+            )
+        )
+        # Corrupt delay-load descriptor DLL name VA to 0x100 (< ImageBase 0x10000000)
+        dd_dir_off = 0x80 + 4 + 20 + 96 + DIR_DELAY_IMPORT * 8
+        dimp_rva = struct.unpack_from('<I', v1_pe, dd_dir_off)[0]
+        dimp_file_off = 0x400 + (dimp_rva - 0x1000)
+        struct.pack_into('<I', v1_pe, dimp_file_off + 4, 0x100)
+        with self.assertRaisesRegex(Win7PEValidationError, 'Invalid VA'):
+            parse_pe_bytes(bytes(v1_pe))
+
+    def _populate_valid_iso_stage(self, stage: Path) -> None:
+        files: dict[str, bytes] = {
+            'Setup.exe': build_synthetic_pe(
+                arch='x86',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={'KERNEL32.dll': ['ExitProcess'], 'SETUPAPI.dll': ['SetupDiGetClassDevsW']},
+            ),
+            'agent/vag-agent.exe': build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                imports={'KERNEL32.dll': ['ExitProcess'], 'WINHTTP.dll': ['WinHttpOpen']},
+            ),
+            'agent/vag-agent-x86.exe': build_synthetic_pe(
+                arch='x86',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                imports={'KERNEL32.dll': ['ExitProcess'], 'WS2_32.dll': [115]},
+            ),
+            'drivers/viogpu3d/neptune_umd.dll': build_synthetic_pe(
+                arch='x64',
+                imports={'KERNEL32.dll': ['SwitchToThread'], 'USER32.dll': ['EnumDisplayDevicesA'], 'GDI32.dll': ['CreateDCA']},
+                exports=UMD_EXPORTS,
+            ),
+            'drivers/viogpu3d/neptune_umd_x86.dll': build_synthetic_pe(
+                arch='x86',
+                imports={'KERNEL32.dll': ['SwitchToThread'], 'GDI32.dll': ['CreateDCA']},
+                exports=UMD_EXPORTS,
+            ),
+            'drivers/viogpu3d/viogpu3d.sys': build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag'], 'HAL.dll': ['KeQueryPerformanceCounter']},
+            ),
+            'drivers/viogpu3d/vgpusrv.exe': build_synthetic_pe(
+                arch='x64',
+                imports={'KERNEL32.dll': ['ExitProcess'], 'ADVAPI32.dll': ['SetServiceStatus']},
+            ),
+            'drivers/viogpu3d/viogpuap.exe': build_synthetic_pe(
+                arch='x64',
+                imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': ['SetDisplayConfig'], 'GDI32.dll': ['D3DKMTEscape']},
+            ),
+            'drivers/viogpu3d-x86/neptune_umd.dll': build_synthetic_pe(
+                arch='x86',
+                imports={'KERNEL32.dll': ['SwitchToThread']},
+                exports=UMD_EXPORTS,
+            ),
+            'drivers/viogpu3d-x86/viogpu3d.sys': build_synthetic_pe(
+                arch='x86',
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag'], 'HAL.dll': ['KeQueryPerformanceCounter']},
+            ),
+            'drivers/viogpu3d-x86/vgpusrv.exe': build_synthetic_pe(
+                arch='x86',
+                imports={'KERNEL32.dll': ['ExitProcess'], 'WTSAPI32.dll': ['WTSQueryUserToken']},
+            ),
+            'drivers/viogpu3d-x86/viogpuap.exe': build_synthetic_pe(
+                arch='x86',
+                imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': ['QueryDisplayConfig']},
+            ),
+        }
+        for rel, blob in files.items():
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+        # Non-PE files should be safely ignored
+        (stage / 'README.txt').write_text('hello\n', encoding='utf-8')
+        (stage / 'drivers/viogpu3d/viogpu3d.inf').write_text('[Version]\n', encoding='utf-8')
+
+    def test_validate_iso_staging_dir_pass_and_failure_modes(self) -> None:
+        stage = self.td / 'VAG_TOOLS'
+        self._populate_valid_iso_stage(stage)
+
+        results = validate_iso_staging_dir(stage)
+        self.assertEqual(len(results), 12)
+
+        # Inject bad UMD in both x64 and x86 and verify both are aggregated
+        bad_x64 = build_synthetic_pe(
+            arch='x64',
+            imports={'api-ms-win-core-synch-l1-2-0.dll': ['WakeByAddressAll'], 'KERNEL32.dll': ['CloseHandle']},
+            exports=UMD_EXPORTS,
+        )
+        bad_x86 = build_synthetic_pe(
+            arch='x86',
+            imports={'api-ms-win-core-synch-l1-2-0.dll': ['WaitOnAddress'], 'KERNEL32.dll': ['CloseHandle']},
+            exports=UMD_EXPORTS,
+        )
+        (stage / 'drivers/viogpu3d/neptune_umd.dll').write_bytes(bad_x64)
+        (stage / 'drivers/viogpu3d/neptune_umd_x86.dll').write_bytes(bad_x86)
+        with self.assertRaises(Win7PEValidationError) as ctx:
+            validate_iso_staging_dir(stage)
+        msg = str(ctx.exception)
+        self.assertIn('failed for 2 of 12 staged PE file(s)', msg)
+        self.assertIn('neptune_umd.dll', msg)
+        self.assertIn('neptune_umd_x86.dll', msg)
+
+        # Restore valid UMDs, then add an unrecognized PE file -> must fail closed
+        self._populate_valid_iso_stage(stage)
+        extra = stage / 'tools/unexpected_helper.dll'
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_bytes(build_synthetic_pe(arch='x64', imports={'KERNEL32.dll': ['CloseHandle']}))
+        with self.assertRaisesRegex(Win7PEValidationError, 'unrecognized PE binary staged for ISO'):
+            validate_iso_staging_dir(stage)
+
+    def test_validate_iso_staging_dir_missing_or_empty(self) -> None:
+        with self.assertRaisesRegex(Win7PEValidationError, 'not found'):
+            validate_iso_staging_dir(self.td / 'does_not_exist')
+
+        empty = self.td / 'empty_stage'
+        empty.mkdir()
+        (empty / 'README.txt').write_text('no PEs here\n', encoding='utf-8')
+        with self.assertRaisesRegex(Win7PEValidationError, 'No PE binaries'):
+            validate_iso_staging_dir(empty)
+
+    def test_cli_exit_codes_and_json(self) -> None:
+        valid = self._write_pe(
+            'probe.exe',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': ['DestroyWindow']},
+            ),
+        )
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = cli_main(['--file', str(valid), '--role', 'd3dprobe', '--json'])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed['role'], 'd3dprobe')
+        self.assertEqual(parsed['arch'], 'x64')
+
+        # Validation failure -> exit code 1
+        bad = self._write_pe(
+            'bad_umd.dll',
+            build_synthetic_pe(
+                arch='x64',
+                imports={'api-ms-win-core-synch-l1-2-0.dll': ['WakeByAddressAll']},
+                exports=UMD_EXPORTS,
+            ),
+        )
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = cli_main(['--file', str(bad), '--role', 'neptune_umd'])
+        self.assertEqual(rc, 1)
+        self.assertIn('WakeByAddressAll', err_buf.getvalue())
+
+        # Stage-dir JSON output -> exit code 0
+        stage = self.td / 'stage_cli'
+        self._populate_valid_iso_stage(stage)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = cli_main(['--stage-dir', str(stage), '--json'])
+        self.assertEqual(rc, 0)
+        stage_json = json.loads(out_buf.getvalue())
+        self.assertEqual(len(stage_json), 12)
+
+        # CLI usage errors -> SystemExit(2)
+        for bad_argv in (
+            ['--file', str(valid)],
+            ['--stage-dir', str(stage), '--role', 'setup'],
+            ['--stage-dir', str(stage), '--arch', 'x64'],
+        ):
+            with self.subTest(argv=bad_argv):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as cm:
+                        cli_main(bad_argv)
+                self.assertEqual(cm.exception.code, 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

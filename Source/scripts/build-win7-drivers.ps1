@@ -20,6 +20,10 @@ if (-not (Test-Path -LiteralPath $SigningHelperPath)) {
   throw "Signing helper not found: $SigningHelperPath"
 }
 . $SigningHelperPath
+$PeValidatorScript = Join-Path $PSScriptRoot 'win7_pe_validation.py'
+if (-not (Test-Path -LiteralPath $PeValidatorScript)) {
+  throw "Win7 PE validator not found: $PeValidatorScript"
+}
 if (-not $WorkDir) { $WorkDir = Join-Path $SourceDir 'Build\CI-Win7-Work' }
 if (-not $OutDir) { $OutDir = Join-Path $SourceDir 'Build\Win7-Drivers' }
 
@@ -307,51 +311,107 @@ function Invoke-VcCmd {
   Invoke-Checked 'cmd.exe' @('/c', $WrapperPath)
 }
 
-function Verify-StaticCrt {
-  param(
-    [string]$VcVarsAll,
-    [string]$VcArch,
-    [hashtable]$Wdk,
-    [string]$BinaryPath,
-    [string]$WrapperPath
-  )
-  $impFile = "$WrapperPath.imp"
-  $script = @"
-dumpbin /imports "$BinaryPath" > "$impFile"
-if errorlevel 1 exit /b 1
-"@
-  Invoke-VcCmd -VcVarsAll $VcVarsAll -VcArch $VcArch -Wdk $Wdk -Body $script -WrapperPath $WrapperPath
-  $impText = Get-Content -LiteralPath $impFile -Raw
-  if ($impText -match '(?i)(VCRUNTIME|UCRTBASE|api-ms-win-crt|MSVCP)') {
-    throw "Non-static CRT dependency detected in $BinaryPath`n$impText"
+function Find-Python3 {
+  $candidates = New-Object System.Collections.Generic.List[hashtable]
+  foreach ($entry in @(
+    @{ Exe = 'python'; Prefix = @() },
+    @{ Exe = 'python3'; Prefix = @() },
+    @{ Exe = 'py'; Prefix = @('-3') }
+  )) {
+    $candidates.Add($entry)
   }
+  $mesonCmd = Get-Command meson -ErrorAction SilentlyContinue
+  if ($mesonCmd -and $mesonCmd.Source) {
+    $scriptsDir = Split-Path -Parent $mesonCmd.Source
+    $venvRoot = Split-Path -Parent $scriptsDir
+    foreach ($candPy in @((Join-Path $scriptsDir 'python.exe'), (Join-Path $venvRoot 'python.exe'))) {
+      if (Test-Path -LiteralPath $candPy) {
+        $candidates.Add(@{ Exe = $candPy; Prefix = @() })
+      }
+    }
+  }
+  foreach ($cand in $candidates) {
+    $cmd = Get-Command $cand.Exe -ErrorAction SilentlyContinue
+    if (-not $cmd) { continue }
+    try {
+      $probeArgs = @()
+      if ($cand.Prefix) { $probeArgs += $cand.Prefix }
+      $probeArgs += @('-c', 'import sys; print(sys.version_info[0])')
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        $ver = & $cmd.Source @probeArgs 2>$null
+        $rc = $LASTEXITCODE
+      } finally {
+        $ErrorActionPreference = $prevEap
+      }
+      if ($rc -eq 0 -and (($ver -join '').Trim() -eq '3')) {
+        return @{
+          Exe = $cmd.Source
+          Prefix = $cand.Prefix
+        }
+      }
+    } catch {
+      continue
+    }
+  }
+  return $null
 }
 
-function Verify-UmdBinary {
+function Verify-Win7PeBinary {
   param(
+    [Parameter(Mandatory=$true)][string]$BinaryPath,
+    [Parameter(Mandatory=$true)][string]$Role,
+    [Parameter(Mandatory=$true)][ValidateSet('x64','x86')][string]$Arch,
+    [hashtable]$Python3,
+    [string]$PeValidatorScript,
     [string]$VcVarsAll,
     [string]$VcArch,
     [hashtable]$Wdk,
-    [string]$DllPath,
     [string]$WrapperPath
   )
+  if (-not (Test-Path -LiteralPath $BinaryPath)) {
+    throw "Missing PE binary for Win7 validation: $BinaryPath"
+  }
+  if ($Python3 -and $PeValidatorScript -and (Test-Path -LiteralPath $PeValidatorScript)) {
+    $pyArgs = @()
+    if ($Python3.Prefix) { $pyArgs += $Python3.Prefix }
+    $pyArgs += @($PeValidatorScript, '--file', $BinaryPath, '--role', $Role, '--arch', $Arch)
+    Invoke-Checked $Python3.Exe $pyArgs
+    return
+  }
+
+  # Fail-closed fallback if Python 3 is unexpectedly absent from PATH.
+  Write-Warning ("Python 3 not found for {0}; falling back to hardened dumpbin check for {1}" -f $PeValidatorScript, $BinaryPath)
   $impFile = "$WrapperPath.imp"
   $expFile = "$WrapperPath.exp"
-  $script = @"
-dumpbin /imports "$DllPath" > "$impFile"
+  $isUmd = ($Role -eq 'neptune_umd' -or $Role -eq 'neptune_umd_x86')
+  if ($isUmd) {
+    $script = @"
+dumpbin /nologo /imports "$BinaryPath" > "$impFile"
 if errorlevel 1 exit /b 1
-dumpbin /exports "$DllPath" > "$expFile"
+dumpbin /nologo /exports "$BinaryPath" > "$expFile"
 if errorlevel 1 exit /b 1
 "@
+  } else {
+    $script = @"
+dumpbin /nologo /imports "$BinaryPath" > "$impFile"
+if errorlevel 1 exit /b 1
+"@
+  }
   Invoke-VcCmd -VcVarsAll $VcVarsAll -VcArch $VcArch -Wdk $Wdk -Body $script -WrapperPath $WrapperPath
   $impText = Get-Content -LiteralPath $impFile -Raw
-  if ($impText -match '(?i)(VCRUNTIME|UCRTBASE|api-ms-win-crt|MSVCP)') {
-    throw "Non-static CRT dependency detected in $DllPath`n$impText"
+  $impScanText = ($impText -replace '(?m)^[ \t]*Dump of file\b[^\r\n]*[\r\n]*', '')
+  $forbiddenPattern = '(?i)(api-ms-win-|ext-ms-win-|VCRUNTIME|UCRTBASE|MSVCP|MSVCR|CONCRT|VCCORLIB|OneCore|mincore|WindowsApp|WakeByAddress|WaitOnAddress|GetSystemTimePreciseAsFileTime|GetCurrentThreadStackLimits|DiscardVirtualMemory|OfferVirtualMemory|ReclaimVirtualMemory|VirtualAlloc2|VirtualAllocFromApp|CreateFile2|SetThreadDescription|GetThreadDescription|AddDllDirectory|RemoveDllDirectory|SetDefaultDllDirectories|LoadPackagedLibrary|PrefetchVirtualMemory|SetProcessMitigationPolicy|GetProcessMitigationPolicy|GetDpiForWindow|GetDpiForSystem|SetProcessDpiAwareness|ExAllocatePool2|ExAllocatePoolZero|ExAllocatePoolUninitialized|MmMapIoSpaceEx|KeQueryUnbiasedInterruptTimePrecise)'
+  if ($impScanText -match $forbiddenPattern) {
+    throw "Forbidden non-Win7-SP1 or dynamic CRT import detected in $BinaryPath (role=$Role, arch=$Arch): matched '$($Matches[0])'`n$impText"
   }
-  $expText = Get-Content -LiteralPath $expFile -Raw
-  foreach ($sym in @('OpenAdapter', 'OpenAdapter10', 'OpenAdapter10_2')) {
-    if ($expText -notmatch "\b$sym\b") {
-      throw "Missing export '$sym' in $DllPath`n$expText"
+  if ($isUmd) {
+    $expText = Get-Content -LiteralPath $expFile -Raw
+    foreach ($sym in @('OpenAdapter', 'OpenAdapter10', 'OpenAdapter10_2', 'OpenAdapter12')) {
+      if ($expText -notmatch "\b$sym\b") {
+        throw "Missing export '$sym' in $BinaryPath`n$expText"
+      }
     }
   }
 }
@@ -492,8 +552,10 @@ $VcX86 = if ($IsArm64Host) { 'arm64_x86' } else { 'x86' }
 
 $VS = Find-VisualStudio
 $Wdk = Find-Wdk
+$Python3 = Find-Python3
 Write-Host ("VS: {0}" -f $VS.InstallPath)
 Write-Host ("WDK: {0} (Version: {1}, Include: {2})" -f $Wdk.BinDir, $Wdk.Version, $Wdk.IncludeUm)
+Write-Host ("Python3: {0}" -f $(if ($Python3) { $Python3.Exe } else { '<not found; dumpbin fallback>' }))
 
 $SrcRoot = Join-Path $WorkDir 'src'
 $BuildRoot = Join-Path $WorkDir 'build'
@@ -526,6 +588,9 @@ $VgpusRv64 = Join-Path $ViogpuDir 'viogpusc\objfre_win10_amd64\amd64\vgpusrv.exe
 foreach ($f in @($KmdSys64, $ViogpuAp64, $VgpusRv64)) {
   if (-not (Test-Path -LiteralPath $f)) { throw "Missing x64 KMD build artifact: $f" }
 }
+Verify-Win7PeBinary -BinaryPath $KmdSys64 -Role 'viogpu3d_sys' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-x64.cmd')
+Verify-Win7PeBinary -BinaryPath $ViogpuAp64 -Role 'viogpuap' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-viogpuap-x64.cmd')
+Verify-Win7PeBinary -BinaryPath $VgpusRv64 -Role 'vgpusrv' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vgpusrv-x64.cmd')
 
 # 1b. Build x86 (Win32) KMD + services using WDK 22621 km\x86 libs side-by-side
 # Use a .cmd wrapper matching Source/probes/win7-d3d/tools/build-kmd.cmd so the
@@ -553,12 +618,19 @@ $VgpusRv86 = Join-Path $ViogpuDir 'viogpusc\objfre_win10_x86\i386\vgpusrv.exe'
 foreach ($f in @($KmdSys86, $ViogpuAp86, $VgpusRv86)) {
   if (-not (Test-Path -LiteralPath $f)) { throw "Missing x86 KMD build artifact: $f" }
 }
+Verify-Win7PeBinary -BinaryPath $KmdSys86 -Role 'viogpu3d_sys' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-x86.cmd')
+Verify-Win7PeBinary -BinaryPath $ViogpuAp86 -Role 'viogpuap' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-viogpuap-x86.cmd')
+Verify-Win7PeBinary -BinaryPath $VgpusRv86 -Role 'vgpusrv' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vgpusrv-x86.cmd')
 
-# 2. Build Neptune/Triton UMD x64 & x86 (static /MT)
+# 2. Build Neptune/Triton UMD x64 & x86 (static /MT, Windows 7 SP1 target)
+# Mesa defaults min-windows-version to 8, which links synchronization.lib and emits
+# static imports from api-ms-win-core-synch-l1-2-0.dll (WaitOnAddress / WakeByAddress*),
+# breaking clean Windows 7 SP1 guests (Issue #24). Pinning 7 defines WINDOWS_NO_FUTEX.
 $UmdVer = "8.17.1.$Minor"
 $CommonMesonArgs = @(
   '--buildtype=release',
   '-Db_vscrt=mt',
+  '-Dmin-windows-version=7',
   '-Dc_args=/experimental:c11atomics',
   '-Dplatforms=windows',
   '-Dneptune=true',
@@ -587,7 +659,7 @@ ninja -C "$MesaX64Build" src/virtio/neptune/triton/neptune_umd.dll
 "@
 $Umd64Dll = Join-Path $MesaX64Build 'src\virtio\neptune\triton\neptune_umd.dll'
 if (-not (Test-Path $Umd64Dll)) { throw "Missing x64 UMD: $Umd64Dll" }
-Verify-UmdBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -DllPath $Umd64Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-x64.cmd')
+Verify-Win7PeBinary -BinaryPath $Umd64Dll -Role 'neptune_umd' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-x64.cmd')
 
 $MesaX86Build = Join-Path $BuildRoot 'mesa-win7-x86'
 if (Test-Path $MesaX86Build) { Remove-Item -Recurse -Force $MesaX86Build }
@@ -598,7 +670,7 @@ ninja -C "$MesaX86Build" src/virtio/neptune/triton/neptune_umd.dll
 "@
 $Umd86Dll = Join-Path $MesaX86Build 'src\virtio\neptune\triton\neptune_umd.dll'
 if (-not (Test-Path $Umd86Dll)) { throw "Missing x86 UMD: $Umd86Dll" }
-Verify-UmdBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -DllPath $Umd86Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-x86.cmd')
+Verify-Win7PeBinary -BinaryPath $Umd86Dll -Role 'neptune_umd_x86' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-x86.cmd')
 
 # 3. Build Guest Agent x64 (vag-agent.exe) & x86 (vag-agent-x86.exe)
 $AgentDir = Join-Path $OutDir 'agent'
@@ -611,14 +683,14 @@ Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Joi
 cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 "$AgentSrc" /Fo"$BuildRoot\vag_agent_x64.obj" /Fe:"$AgentExe64" /link /SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.01 /OPT:REF /OPT:ICF $AgentLibs
 "@
 if (-not (Test-Path $AgentExe64)) { throw "Missing x64 vag-agent.exe: $AgentExe64" }
-Verify-StaticCrt -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $AgentExe64 -WrapperPath (Join-Path $BuildRoot 'verify-agent-x64.cmd')
+Verify-Win7PeBinary -BinaryPath $AgentExe64 -Role 'vag_agent' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-agent-x64.cmd')
 
 $AgentExe86 = Join-Path $AgentDir 'vag-agent-x86.exe'
 Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX86 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-agent-x86.cmd') -Body @"
 cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 "$AgentSrc" /Fo"$BuildRoot\vag_agent_x86.obj" /Fe:"$AgentExe86" /link /SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.01 /OPT:REF /OPT:ICF $AgentLibs
 "@
 if (-not (Test-Path $AgentExe86)) { throw "Missing x86 vag-agent-x86.exe: $AgentExe86" }
-Verify-StaticCrt -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $AgentExe86 -WrapperPath (Join-Path $BuildRoot 'verify-agent-x86.cmd')
+Verify-Win7PeBinary -BinaryPath $AgentExe86 -Role 'vag_agent' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-agent-x86.cmd')
 
 # 3b. Build Guest Tools GUI Installer (Setup.exe, universal x86)
 $SetupDir = Join-Path $SourceDir 'tools\WinGuestTools\Setup'
@@ -634,7 +706,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0600 "$SetupSrc" "$SetupRes" /Fo"$SetupObj" /Fe:"$SetupExe" /link /SUBSYSTEM:WINDOWS,6.00 /OSVERSION:6.00 /MANIFEST:NO /OPT:REF /OPT:ICF $SetupLibs
 "@
 if (-not (Test-Path $SetupExe)) { throw "Missing Setup.exe: $SetupExe" }
-Verify-StaticCrt -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $SetupExe -WrapperPath (Join-Path $BuildRoot 'verify-setup-x86.cmd')
+Verify-Win7PeBinary -BinaryPath $SetupExe -Role 'setup' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-setup-x86.cmd')
 
 # 4. Optional d3dprobe.exe
 if ($BuildProbe) {
@@ -643,8 +715,10 @@ if ($BuildProbe) {
   $ProbeSrc = Join-Path $SourceDir 'probes\win7-d3d\d3dprobe.cpp'
   $ProbeExe = Join-Path $ProbeDir 'd3dprobe.exe'
   Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-probe.cmd') -Body @"
-cl /nologo /utf-8 /MT /O2 /W3 /EHsc /D_WIN32_WINNT=0x0601 "$ProbeSrc" /Fo"$BuildRoot\d3dprobe.obj" /Fe:"$ProbeExe" /link /SUBSYSTEM:CONSOLE user32.lib advapi32.lib dxguid.lib
+cl /nologo /utf-8 /MT /O2 /W3 /EHsc /D_WIN32_WINNT=0x0601 "$ProbeSrc" /Fo"$BuildRoot\d3dprobe.obj" /Fe:"$ProbeExe" /link /SUBSYSTEM:CONSOLE,6.01 /OSVERSION:6.01 user32.lib advapi32.lib dxguid.lib
 "@
+  if (-not (Test-Path $ProbeExe)) { throw "Missing d3dprobe.exe: $ProbeExe" }
+  Verify-Win7PeBinary -BinaryPath $ProbeExe -Role 'd3dprobe' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-probe-x64.cmd')
 }
 
 # 5. Stage driver packages pkg<Minor> (x64) and pkg<Minor>-x86 (x86) + Inf2Cat + SignTool
