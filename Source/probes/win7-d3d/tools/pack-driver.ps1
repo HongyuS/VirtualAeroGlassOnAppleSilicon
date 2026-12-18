@@ -22,6 +22,20 @@ if (-not $Repo) {
     $Repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
   }
 }
+$SigningHelperPath = Join-Path $PSScriptRoot '..\..\..\scripts\Win7DriverSigning.ps1'
+if (-not (Test-Path -LiteralPath $SigningHelperPath)) {
+  $SigningHelperPath = Join-Path $Repo 'Source\scripts\Win7DriverSigning.ps1'
+}
+if (-not (Test-Path -LiteralPath $SigningHelperPath)) {
+  throw "Signing helper not found: $SigningHelperPath"
+}
+. $SigningHelperPath
+
+# Validate explicit -Pfx BEFORE creating output directories, copying binaries, or running Inf2Cat.
+$explicitPfxInfo = $null
+if ($Pfx) {
+  $explicitPfxInfo = Assert-Win7DriverPfxFile -PfxPath $Pfx -PfxPassword $PfxPassword
+}
 if (-not $SrcDir) { $SrcDir = Join-Path $Repo 'Source\Build\Win7-Drivers\viogpu3d' }
 if (-not $OutPkgDir) {
   $pkgSuffix = if ($Arch -eq 'x86') { '-x86' } else { '' }
@@ -128,41 +142,99 @@ if ($LASTEXITCODE -ne 0) { throw 'Inf2Cat failed' }
 $cat = Join-Path $OutPkgDir 'viogpu3d.cat'
 $signtool = Join-Path $kits 'x64\signtool.exe'
 $signed = $false
+$chainCertBase64 = @()
 
-if ($Pfx -and (Test-Path $Pfx)) {
-  $signArgs = @('sign', '/f', $Pfx)
-  if ($PfxPassword) { $signArgs += @('/p', $PfxPassword) }
-  $signArgs += @('/fd', 'sha1', $cat)
-  & $signtool @signArgs 2>&1 | Out-Null
-  if ($LASTEXITCODE -eq 0) { $signed = $true; Write-Output ('signed with PFX ' + $Pfx) }
-}
-
-if (-not $signed) {
-  $wdk = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -match 'WDKTestCert' } | Select-Object -First 1
-  if ($wdk) {
-    & $signtool sign /sha1 $wdk.Thumbprint /fd sha1 $cat 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { $signed = $true; Write-Output ('signed with WDK test cert ' + $wdk.Thumbprint) }
+function Invoke-PackSignTool {
+  param([string[]]$SignArgs)
+  $out = & $signtool @SignArgs 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    throw ("signtool failed with exit code {0}:`n{1}" -f $LASTEXITCODE, $out.Trim())
   }
 }
 
-$repoCert = Join-Path $Repo 'Source\Build\GPU-src\viogpu-wddm\build\VirtIOTestCert.pfx'
-if (-not $signed -and (Test-Path $repoCert)) {
-  & certutil -user -f -importPFX -p '' $repoCert 2>&1 | Out-Null
-  $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -match 'Virt' } | Select-Object -First 1
-  if ($cert) {
-    & $signtool sign /sha1 $cert.Thumbprint /fd sha1 $cat 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { $signed = $true; Write-Output ('signed with ' + $cert.Subject) }
+try {
+  if ($Pfx) {
+    # Explicit PFX path was pre-validated before Inf2Cat and must always fail closed.
+    $signArgs = @('sign', '/f', $Pfx)
+    if ($PfxPassword) { $signArgs += @('/p', $PfxPassword) }
+    $signArgs += @('/fd', 'sha1', $cat)
+    Invoke-PackSignTool -SignArgs $signArgs
+    $chainCertBase64 = $explicitPfxInfo.ChainCertBase64
+    $signed = $true
+    Write-Output ('signed with PFX ' + $Pfx + ' (' + $explicitPfxInfo.Thumbprint + ')')
   }
-}
 
-if (-not $signed) {
-  $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
-          Where-Object { $_.Subject -eq 'CN=VAG Test Signing' } | Select-Object -First 1
-  if (-not $cert) {
-    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=VAG Test Signing' -CertStoreLocation Cert:\CurrentUser\My
+  if (-not $signed) {
+    $storePool = Get-Win7StoreChainPool
+    $wdkCandidates = @(Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
+      Where-Object { $_.Subject -match 'WDKTestCert' })
+    foreach ($wdk in $wdkCandidates) {
+      $check = Test-Win7DriverSigningCertificate -Certificate $wdk -AdditionalCertificates $storePool -RequirePrivateKey
+      if ($check.Valid) {
+        foreach ($w in $check.Warnings) { Write-Warning $w }
+        Invoke-PackSignTool -SignArgs @('sign', '/sha1', $wdk.Thumbprint, '/fd', 'sha1', $cat)
+        $chainCertBase64 = $check.ChainCertBase64
+        $signed = $true
+        Write-Output ('signed with WDK test cert ' + $wdk.Thumbprint)
+        break
+      }
+      Write-Warning ("Skipping invalid/expired WDK test cert {0} ({1}): {2}" -f $wdk.Subject, $wdk.Thumbprint, ($check.Errors -join '; '))
+    }
   }
-  & $signtool sign /sha1 $cert.Thumbprint /fd sha1 $cat 2>&1 | Select-Object -Last 2
-  if ($LASTEXITCODE -eq 0) { $signed = $true }
+
+  $repoCert = Join-Path $Repo 'Source\Build\GPU-src\viogpu-wddm\build\VirtIOTestCert.pfx'
+  if (-not $signed -and (Test-Path -LiteralPath $repoCert)) {
+    try {
+      $repoInfo = Assert-Win7DriverPfxFile -PfxPath $repoCert -PfxPassword ''
+      Invoke-PackSignTool -SignArgs @('sign', '/f', $repoCert, '/fd', 'sha1', $cat)
+      $chainCertBase64 = $repoInfo.ChainCertBase64
+      $signed = $true
+      Write-Output ('signed with ' + $repoInfo.Subject + ' (' + $repoInfo.Thumbprint + ')')
+    } catch {
+      Write-Warning ("Skipping invalid repo test cert {0}: {1}" -f $repoCert, $_.Exception.Message)
+    }
+  }
+
+  if (-not $signed) {
+    $storePool = Get-Win7StoreChainPool
+    $cert = $null
+    $selfCandidates = @(Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
+      Where-Object { $_.Subject -eq 'CN=Virtual Aero Glass Test Signing' -or $_.Subject -eq 'CN=VAG Test Signing' })
+    foreach ($cand in $selfCandidates) {
+      $check = Test-Win7DriverSigningCertificate -Certificate $cand -AdditionalCertificates $storePool -RequirePrivateKey
+      if ($check.Valid) {
+        foreach ($w in $check.Warnings) { Write-Warning $w }
+        $cert = $cand
+        $chainCertBase64 = $check.ChainCertBase64
+        break
+      }
+      Write-Warning ("Skipping invalid/expired self-signed cert {0} ({1}): {2}" -f $cand.Subject, $cand.Thumbprint, ($check.Errors -join '; '))
+    }
+    if (-not $cert) {
+      $cert = New-Win7TestSigningCertificate -Subject 'CN=Virtual Aero Glass Test Signing'
+      $chainCertBase64 = @()
+    }
+    Invoke-PackSignTool -SignArgs @('sign', '/sha1', $cert.Thumbprint, '/fd', 'sha1', $cat)
+    $signed = $true
+    Write-Output ('signed with ' + $cert.Subject + ' (' + $cert.Thumbprint + ')')
+  }
+
+  if (-not $signed) { throw 'Failed to sign viogpu3d.cat' }
+
+  if ($chainCertBase64 -and $chainCertBase64.Count -gt 0) {
+    # signtool omits untrusted self-signed Root CAs (SIGNER_CERT_POLICY_CHAIN_NO_ROOT);
+    # append missing chain CA certs directly into the CMS SignedData certificate bag.
+    $addedCount = Add-Win7CatalogChainCertificates -CatPath $cat -ChainCertBase64 $chainCertBase64
+    if ($addedCount -gt 0) {
+      Write-Output ('embedded ' + $addedCount + ' CA certificate(s) into ' + $cat)
+    }
+  }
+
+  $verified = Assert-Win7CatalogSignature -CatPath $cat
+  Write-Output ("packed " + $OutPkgDir + " signed=" + $signed + " cert_mode=" + $verified.Mode + " sha1=" + $verified.Thumbprint)
+} catch {
+  if (Test-Path -LiteralPath $cat) {
+    Remove-Item -LiteralPath $cat -Force -ErrorAction SilentlyContinue
+  }
+  throw
 }
-if (-not $signed) { throw 'Failed to sign viogpu3d.cat' }
-Write-Output ("packed " + $OutPkgDir + " signed=" + $signed)

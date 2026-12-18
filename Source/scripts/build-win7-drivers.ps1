@@ -15,6 +15,11 @@ $ErrorActionPreference = 'Stop'
 
 $SourceDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $RepoRoot = (Resolve-Path (Join-Path $SourceDir '..')).Path
+$SigningHelperPath = Join-Path $PSScriptRoot 'Win7DriverSigning.ps1'
+if (-not (Test-Path -LiteralPath $SigningHelperPath)) {
+  throw "Signing helper not found: $SigningHelperPath"
+}
+. $SigningHelperPath
 if (-not $WorkDir) { $WorkDir = Join-Path $SourceDir 'Build\CI-Win7-Work' }
 if (-not $OutDir) { $OutDir = Join-Path $SourceDir 'Build\Win7-Drivers' }
 
@@ -358,35 +363,77 @@ function Resolve-SigningContext {
     [string]$CertThumbprint
   )
   if ($PfxPath) {
-    if (-not (Test-Path -LiteralPath $PfxPath)) { throw "PFX file not found: $PfxPath" }
+    $pfxInfo = Assert-Win7DriverPfxFile -PfxPath $PfxPath -PfxPassword $PfxPassword
+    Write-Host ("Validated signing PFX: {0} (mode={1}, sha1={2})" -f $pfxInfo.Subject, $pfxInfo.Mode, $pfxInfo.Thumbprint)
     return @{
       Mode = 'pfx'
       PfxPath = $PfxPath
       PfxPassword = $PfxPassword
+      Thumbprint = $pfxInfo.Thumbprint
+      Subject = $pfxInfo.Subject
+      ChainCertBase64 = $pfxInfo.ChainCertBase64
     }
   }
   if ($CertThumbprint) {
+    $normThumb = ($CertThumbprint -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+    $cert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
+      Where-Object { $_.Thumbprint -eq $normThumb } | Select-Object -First 1
+    if (-not $cert) {
+      throw "Certificate with thumbprint $normThumb not found in Cert:\CurrentUser\My"
+    }
+    $storePool = Get-Win7StoreChainPool
+    $info = Assert-Win7DriverSigningCertificate -Certificate $cert -AdditionalCertificates $storePool -RequirePrivateKey -Context "Cert:\CurrentUser\My\$normThumb"
+    Write-Host ("Validated signing cert: {0} (mode={1}, sha1={2})" -f $cert.Subject, $info.Mode, $cert.Thumbprint)
     return @{
       Mode = 'sha1'
-      Thumbprint = $CertThumbprint
+      Thumbprint = $cert.Thumbprint
+      Subject = $cert.Subject
+      ChainCertBase64 = $info.ChainCertBase64
     }
   }
-  $wdkCert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
-    Where-Object { $_.Subject -match 'WDKTestCert' } | Select-Object -First 1
-  if ($wdkCert) {
-    return @{
-      Mode = 'sha1'
-      Thumbprint = $wdkCert.Thumbprint
+
+  $storePool = Get-Win7StoreChainPool
+  $wdkCandidates = @(Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
+    Where-Object { $_.Subject -match 'WDKTestCert' })
+  foreach ($cand in $wdkCandidates) {
+    $check = Test-Win7DriverSigningCertificate -Certificate $cand -AdditionalCertificates $storePool -RequirePrivateKey
+    if ($check.Valid) {
+      foreach ($w in $check.Warnings) { Write-Warning $w }
+      Write-Host ("Using validated WDK test cert: {0} (sha1={1})" -f $cand.Subject, $cand.Thumbprint)
+      return @{
+        Mode = 'sha1'
+        Thumbprint = $cand.Thumbprint
+        Subject = $cand.Subject
+        ChainCertBase64 = $check.ChainCertBase64
+      }
     }
+    Write-Warning ("Skipping invalid/expired WDK test cert {0} ({1}): {2}" -f $cand.Subject, $cand.Thumbprint, ($check.Errors -join '; '))
   }
-  $selfCert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue |
-    Where-Object { $_.Subject -eq 'CN=Virtual Aero Glass Test Signing' } | Select-Object -First 1
-  if (-not $selfCert) {
-    $selfCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Virtual Aero Glass Test Signing' -CertStoreLocation Cert:\CurrentUser\My
+
+  $selfCandidates = @(Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
+    Where-Object { $_.Subject -eq 'CN=Virtual Aero Glass Test Signing' })
+  foreach ($cand in $selfCandidates) {
+    $check = Test-Win7DriverSigningCertificate -Certificate $cand -AdditionalCertificates $storePool -RequirePrivateKey
+    if ($check.Valid) {
+      foreach ($w in $check.Warnings) { Write-Warning $w }
+      Write-Host ("Reusing validated self-signed test cert: {0} (sha1={1})" -f $cand.Subject, $cand.Thumbprint)
+      return @{
+        Mode = 'sha1'
+        Thumbprint = $cand.Thumbprint
+        Subject = $cand.Subject
+        ChainCertBase64 = $check.ChainCertBase64
+      }
+    }
+    Write-Warning ("Skipping invalid/expired self-signed cert {0} ({1}): {2}" -f $cand.Subject, $cand.Thumbprint, ($check.Errors -join '; '))
   }
+
+  $selfCert = New-Win7TestSigningCertificate -Subject 'CN=Virtual Aero Glass Test Signing'
+  Write-Host ("Created and validated Win7 test signing cert: {0} (sha1={1})" -f $selfCert.Subject, $selfCert.Thumbprint)
   return @{
     Mode = 'sha1'
     Thumbprint = $selfCert.Thumbprint
+    Subject = $selfCert.Subject
+    ChainCertBase64 = @()
   }
 }
 
@@ -399,25 +446,46 @@ function Sign-CatalogFile {
   if (-not (Test-Path -LiteralPath $CatPath)) {
     throw "Catalog file not found: $CatPath"
   }
-  if ($SignContext.Mode -eq 'pfx') {
-    $signArgs = @('sign', '/f', $SignContext.PfxPath)
-    if ($SignContext.PfxPassword) { $signArgs += @('/p', $SignContext.PfxPassword) }
-    $signArgs += @('/fd', 'sha1', $CatPath)
-    Invoke-Checked $Wdk.SignTool $signArgs
-  } else {
-    Invoke-Checked $Wdk.SignTool @('sign', '/sha1', $SignContext.Thumbprint, '/fd', 'sha1', $CatPath)
+  try {
+    if ($SignContext.Mode -eq 'pfx') {
+      $signArgs = @('sign', '/f', $SignContext.PfxPath)
+      if ($SignContext.PfxPassword) { $signArgs += @('/p', $SignContext.PfxPassword) }
+      $signArgs += @('/fd', 'sha1', $CatPath)
+      Invoke-Checked $Wdk.SignTool $signArgs
+    } else {
+      Invoke-Checked $Wdk.SignTool @('sign', '/sha1', $SignContext.Thumbprint, '/fd', 'sha1', $CatPath)
+    }
+
+    if ($SignContext.ContainsKey('ChainCertBase64') -and $SignContext.ChainCertBase64 -and $SignContext.ChainCertBase64.Count -gt 0) {
+      # signtool omits untrusted self-signed Root CAs (SIGNER_CERT_POLICY_CHAIN_NO_ROOT);
+      # append missing chain CA certs directly into the CMS SignedData certificate bag.
+      $addedCount = Add-Win7CatalogChainCertificates -CatPath $CatPath -ChainCertBase64 $SignContext.ChainCertBase64
+      if ($addedCount -gt 0) {
+        Write-Host ("Embedded {0} CA certificate(s) into {1}" -f $addedCount, $CatPath)
+      }
+    }
+
+    $verified = Assert-Win7CatalogSignature -CatPath $CatPath
+    Write-Host ("Verified catalog signature: {0} (mode={1}, sha1={2})" -f $CatPath, $verified.Mode, $verified.Thumbprint)
+    return $verified.Signature
+  } catch {
+    if (Test-Path -LiteralPath $CatPath) {
+      Remove-Item -LiteralPath $CatPath -Force -ErrorAction SilentlyContinue
+    }
+    throw
   }
-  $sig = Get-AuthenticodeSignature -LiteralPath $CatPath
-  if (-not $sig -or -not $sig.SignerCertificate) {
-    throw "Catalog signature verification failed for $CatPath"
-  }
-  return $sig
 }
 
 $HostArch = $env:PROCESSOR_ARCHITECTURE
 $regArch = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction SilentlyContinue).PROCESSOR_ARCHITECTURE
 if ($regArch) { $HostArch = $regArch }
 $IsArm64Host = ($HostArch -eq 'ARM64')
+
+# Fail fast on invalid explicit signing PFX/thumbprint before spending minutes compiling.
+$PrevalidatedSignContext = $null
+if ($PfxPath -or $CertThumbprint) {
+  $PrevalidatedSignContext = Resolve-SigningContext -PfxPath $PfxPath -PfxPassword $PfxPassword -CertThumbprint $CertThumbprint
+}
 
 $VcX64 = if ($IsArm64Host) { 'arm64_amd64' } else { 'x64' }
 $VcX86 = if ($IsArm64Host) { 'arm64_x86' } else { 'x86' }
@@ -559,7 +627,7 @@ $SetupRc = Join-Path $SetupDir 'setup.rc'
 $SetupRes = Join-Path $BuildRoot 'vag_setup_x86.res'
 $SetupObj = Join-Path $BuildRoot 'vag_setup_x86.obj'
 $SetupExe = Join-Path $AgentDir 'Setup.exe'
-$SetupLibs = 'user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ole32.lib oleaut32.lib taskschd.lib uuid.lib crypt32.lib version.lib shlwapi.lib'
+$SetupLibs = 'user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ole32.lib oleaut32.lib taskschd.lib uuid.lib crypt32.lib version.lib shlwapi.lib setupapi.lib cfgmgr32.lib'
 Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX86 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-setup-x86.cmd') -Body @"
 rc /nologo /fo "$SetupRes" "$SetupRc"
 if errorlevel 1 exit /b 1
@@ -580,7 +648,11 @@ cl /nologo /utf-8 /MT /O2 /W3 /EHsc /D_WIN32_WINNT=0x0601 "$ProbeSrc" /Fo"$Build
 }
 
 # 5. Stage driver packages pkg<Minor> (x64) and pkg<Minor>-x86 (x86) + Inf2Cat + SignTool
-$SignContext = Resolve-SigningContext -PfxPath $PfxPath -PfxPassword $PfxPassword -CertThumbprint $CertThumbprint
+$SignContext = if ($PrevalidatedSignContext) {
+  $PrevalidatedSignContext
+} else {
+  Resolve-SigningContext -PfxPath $PfxPath -PfxPassword $PfxPassword -CertThumbprint $CertThumbprint
+}
 
 # 5a. x64 package (pkg<Minor>)
 $PkgDir64 = Join-Path $OutDir ("pkg$Minor")

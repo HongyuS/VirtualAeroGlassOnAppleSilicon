@@ -11,6 +11,12 @@ import subprocess
 import sys
 import tempfile
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from win7_cert_validation import CertValidationError, ValidatedCertChain, validate_catalog_file
+
 REQUIRED_DRIVER_FILES = (
     'viogpu3d.sys',
     'neptune_umd.dll',
@@ -46,19 +52,68 @@ def find_latest_driver_pkg(win7_drivers_dir: Path, suffix: str = '', required_fi
     return candidates[-1][1]
 
 
-def extract_cert_from_cat(cat_path: Path, cert_out: Path) -> None:
-    pkcs7 = subprocess.run(
-        ['openssl', 'pkcs7', '-inform', 'DER', '-in', str(cat_path), '-print_certs'],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ['openssl', 'x509', '-outform', 'DER', '-out', str(cert_out)],
-        input=pkcs7.stdout,
-        check=True,
-    )
-    if not cert_out.is_file() or cert_out.stat().st_size < 128:
-        raise RuntimeError(f'Failed to extract valid X.509 certificate from {cat_path}')
+def _write_der_cert_checked(der: bytes, cert_out: Path) -> None:
+    if len(der) < 128 or der[0] != 0x30:
+        raise RuntimeError(f'Refusing to write malformed DER certificate to {cert_out}')
+    cert_out.parent.mkdir(parents=True, exist_ok=True)
+    cert_out.write_bytes(der)
+
+
+def stage_driver_certs_from_cat(
+    cat_path: Path,
+    cert_dir: Path,
+    x86_cat_path: Path | None = None,
+) -> ValidatedCertChain:
+    """Validate x64 (and optional x86) catalog signatures and stage cert/ per contract.
+
+    Mode 1 (single self-signed end-entity cert):
+      cert/WDKTestCert.cer                -> Root & TrustedPublisher
+    Mode 2 (multi-cert chain: Root CA [+ Intermediate CA] + Leaf signer):
+      cert/root/VAGTestRoot.cer           -> LocalMachine\\Root ONLY
+      cert/ca/VAGTestCA_NN.cer (optional) -> LocalMachine\\CA ONLY
+      cert/publisher/VAGTestSigner.cer    -> LocalMachine\\TrustedPublisher ONLY
+    """
+    validated = validate_catalog_file(cat_path)
+
+    if x86_cat_path is not None:
+        validated_x86 = validate_catalog_file(x86_cat_path)
+        if validated_x86.leaf.sha256_thumbprint != validated.leaf.sha256_thumbprint:
+            raise CertValidationError(
+                f'x64 and x86 catalogs are signed with different certificates: '
+                f'x64={validated.leaf.sha1_thumbprint} ({validated.leaf.subject_summary}) vs '
+                f'x86={validated_x86.leaf.sha1_thumbprint} ({validated_x86.leaf.subject_summary})'
+            )
+        if (
+            validated_x86.mode != validated.mode
+            or [c.sha256_thumbprint for c in validated_x86.roots]
+            != [c.sha256_thumbprint for c in validated.roots]
+            or [c.sha256_thumbprint for c in validated_x86.intermediates]
+            != [c.sha256_thumbprint for c in validated.intermediates]
+        ):
+            raise CertValidationError(
+                f'x64 and x86 catalogs have inconsistent certificate chains '
+                f'(x64 mode={validated.mode}, x86 mode={validated_x86.mode})'
+            )
+
+    for warn in validated.warnings:
+        print(f'[WARN] {warn}', file=sys.stderr)
+
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    if validated.mode == 'self-signed':
+        _write_der_cert_checked(validated.leaf.raw_der, cert_dir / 'WDKTestCert.cer')
+    elif validated.mode == 'chain':
+        if not validated.roots:
+            raise CertValidationError('Validated chain mode missing self-signed Root CA')
+        for idx, root in enumerate(validated.roots, start=1):
+            name = 'VAGTestRoot.cer' if len(validated.roots) == 1 else f'VAGTestRoot_{idx:02d}.cer'
+            _write_der_cert_checked(root.raw_der, cert_dir / 'root' / name)
+        for idx, inter in enumerate(validated.intermediates, start=1):
+            _write_der_cert_checked(inter.raw_der, cert_dir / 'ca' / f'VAGTestCA_{idx:02d}.cer')
+        _write_der_cert_checked(validated.leaf.raw_der, cert_dir / 'publisher' / 'VAGTestSigner.cer')
+    else:
+        raise CertValidationError(f'Unknown validated certificate mode: {validated.mode!r}')
+
+    return validated
 
 
 def parse_driver_version(inf_path: Path) -> str:
@@ -278,7 +333,12 @@ def main() -> int:
             write_crlf_file(tls_fix_bat, stage / 'tools/InstallTLSFix.bat')
         write_crlf_file(readme_txt, stage / 'README.txt')
 
-        extract_cert_from_cat(driver_dir / 'viogpu3d.cat', stage / 'cert/WDKTestCert.cer')
+        x86_cat = (driver_dir_x86 / 'viogpu3d.cat') if driver_dir_x86 is not None else None
+        cert_info = stage_driver_certs_from_cat(
+            driver_dir / 'viogpu3d.cat',
+            stage / 'cert',
+            x86_cat_path=x86_cat,
+        )
 
         if root_cert_source is not None:
             root_cert_count = stage_root_certs(root_cert_source, stage / 'certs')
@@ -293,6 +353,8 @@ def main() -> int:
             'Product=Virtual Aero Glass Guest Tools',
             f'DriverPackage={driver_dir.name}',
             f'DriverVer={driver_ver}',
+            f'DriverCertMode={cert_info.mode}',
+            f'DriverCertThumbprint={cert_info.leaf.sha1_thumbprint}',
             'Agent=vag-agent.exe',
             f'AgentVersion={args.agent_version}',
         ]
@@ -337,6 +399,8 @@ def main() -> int:
             'driver_package': driver_dir.name,
             'driver_ver': driver_ver,
             'driver_version': driver_dotted,
+            'driver_cert_mode': cert_info.mode,
+            'driver_cert_thumbprint': cert_info.leaf.sha1_thumbprint,
             'agent_version': args.agent_version,
             'root_cert_count': root_cert_count,
             'root_cert_bundle_version': root_cert_bundle_version,
@@ -347,6 +411,7 @@ def main() -> int:
 
     print(
         f'Built Guest Tools ISO ({driver_dir.name}, setup={"yes" if setup_exe else "no"}, '
+        f'driver_cert={cert_info.mode}:{cert_info.leaf.sha1_thumbprint[:12]}, '
         f'certs={root_cert_count}, bundle={root_cert_bundle_version or "none"}): '
         f'{output_iso} ({output_iso.stat().st_size} bytes)'
     )

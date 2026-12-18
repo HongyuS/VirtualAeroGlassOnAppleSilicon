@@ -1,0 +1,421 @@
+"""Unit and static checks for Windows Guest Tools installers (InstallTools.bat & Setup.exe)."""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[1]
+TOOLS_DIR = SOURCE / 'tools' / 'WinGuestTools'
+INSTALL_BAT = TOOLS_DIR / 'InstallTools.bat'
+SETUP_DIR = TOOLS_DIR / 'Setup'
+SETUP_CPP = SETUP_DIR / 'setup.cpp'
+SETUP_CMD = SETUP_DIR / 'build-setup.cmd'
+VERIFY_HDR = SETUP_DIR / 'driver_verify_logic.h'
+INF_X64 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d.inf'
+INF_X86 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d_x86.inf'
+
+
+def unescape_cmd_echo(payload: str) -> str:
+    """Simulate cmd.exe echo escaping outside double quotes and verify no unescaped metacharacters."""
+    out = []
+    in_quotes = False
+    i = 0
+    n = len(payload)
+    while i < n:
+        ch = payload[i]
+        if ch == '"':
+            in_quotes = not in_quotes
+            out.append(ch)
+            i += 1
+        elif not in_quotes and ch == '^':
+            if i + 1 >= n:
+                raise AssertionError(f'Trailing caret in echo payload: {payload!r}')
+            out.append(payload[i + 1])
+            i += 2
+        elif not in_quotes and ch in '<>&|':
+            raise AssertionError(f'Unescaped cmd metacharacter {ch!r} outside quotes in: {payload!r}')
+        else:
+            out.append(ch)
+            i += 1
+    if in_quotes:
+        raise AssertionError(f'Unbalanced double quotes in echo payload: {payload!r}')
+    return ''.join(out)
+
+
+def extract_embedded_vbs_scripts(bat_text: str) -> dict[str, list[str]]:
+    """Extract all VBScripts written via > / >> "%VAR%" echo ... in InstallTools.bat."""
+    scripts: dict[str, list[str]] = {}
+    pat = re.compile(r'^\s*(>>?)\s*"%([A-Z0-9_]+_VBS)%"\s+echo\s?(.*)$')
+    for lineno, raw_line in enumerate(bat_text.splitlines(), 1):
+        m = pat.match(raw_line)
+        if not m:
+            continue
+        redir, var_name, payload = m.groups()
+        # Ensure no unescaped percent expansion leaks into VBS lines
+        if '%' in payload:
+            raise AssertionError(f'InstallTools.bat:{lineno}: raw % in VBS echo line: {raw_line!r}')
+        try:
+            vbs_line = unescape_cmd_echo(payload)
+        except AssertionError as exc:
+            raise AssertionError(f'InstallTools.bat:{lineno}: {exc}') from exc
+        if redir == '>' or var_name not in scripts:
+            scripts[var_name] = [vbs_line]
+        else:
+            scripts[var_name].append(vbs_line)
+    return scripts
+
+
+def assert_balanced_vbs_blocks(vbs_lines: list[str], name: str) -> None:
+    """Check VBScript structural block balance and common non-short-circuit / Dim pitfalls."""
+    stack: list[tuple[str, int]] = []
+    for idx, raw in enumerate(vbs_lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("'"):
+            continue
+        low = line.lower()
+
+        # Check non-short-circuiting And/Or hazard with CompareQuad or st.Size
+        if 'comparequad(' in low and (' and ' in low or ' or ' in low):
+            raise AssertionError(f'{name}:{idx}: non-short-circuiting And/Or with CompareQuad: {raw}')
+        if 'st.size' in low and (' and ' in low or ' or ' in low):
+            raise AssertionError(f'{name}:{idx}: non-short-circuiting And/Or with st.Size: {raw}')
+
+        # Check Dim inside a loop
+        if re.match(r'^dim\b', low) and any(kind in ('for', 'do') for kind, _ in stack):
+            raise AssertionError(f'{name}:{idx}: Dim declared inside loop: {raw}')
+
+        if re.match(r'^function\s+', low):
+            stack.append(('function', idx))
+        elif re.match(r'^end\s+function\b', low):
+            if not stack or stack[-1][0] != 'function':
+                raise AssertionError(f'{name}:{idx}: unmatched End Function')
+            stack.pop()
+        elif re.match(r'^for\s+', low):
+            if not re.search(r':\s*next\b', low):
+                stack.append(('for', idx))
+        elif re.match(r'^next\b', low):
+            if not stack or stack[-1][0] != 'for':
+                raise AssertionError(f'{name}:{idx}: unmatched Next')
+            stack.pop()
+        elif re.match(r'^do\s+while\b', low):
+            stack.append(('do', idx))
+        elif re.match(r'^loop\b', low):
+            if not stack or stack[-1][0] != 'do':
+                raise AssertionError(f'{name}:{idx}: unmatched Loop')
+            stack.pop()
+        elif re.match(r'^if\b', low):
+            # Multi-line If ends with "Then" at EOL; single-line If has statement after "Then"
+            if re.search(r'\bthen$', low):
+                stack.append(('if', idx))
+        elif re.match(r'^end\s+if\b', low):
+            if not stack or stack[-1][0] != 'if':
+                raise AssertionError(f'{name}:{idx}: unmatched End If')
+            stack.pop()
+
+    if stack:
+        raise AssertionError(f'{name}: unclosed VBScript blocks: {stack}')
+
+
+class InstallToolsBatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.bat_text = INSTALL_BAT.read_text(encoding='utf-8')
+
+    def test_embedded_vbs_escaping_and_balance(self) -> None:
+        scripts = extract_embedded_vbs_scripts(self.bat_text)
+        self.assertIn('V_VBS', scripts)
+        self.assertIn('T_VBS', scripts)
+        self.assertIn('ELEV_VBS', scripts)
+        self.assertIn('TASK_VBS', scripts)
+        for name, lines in scripts.items():
+            assert_balanced_vbs_blocks(lines, name)
+
+        verify_src = '\n'.join(scripts['V_VBS'])
+        self.assertIn('VEN_1AF4&DEV_1050', verify_src)
+        self.assertIn('Win32_PnPEntity', verify_src)
+        self.assertIn('viogpu3d_inst', verify_src)
+        self.assertIn('display.inf', verify_src)
+        self.assertIn('basicdisplay.inf', verify_src)
+        self.assertIn('viogpu3d.inf_amd64_', verify_src)
+        self.assertIn('viogpu3d.inf_x86_', verify_src)
+        self.assertIn('Chr(239) & Chr(187) & Chr(191)', verify_src)
+        self.assertIn('ChrW(&HFEFF)', verify_src)
+        # Fallback must enumerate live Services\*\Enum, never raw Enum\PCI\VEN_1AF4&DEV_1050*
+        self.assertIn('Services\\" & sName & "\\Enum\\Count', verify_src)
+        self.assertNotIn('Enum\\PCI\\VEN_1AF4', verify_src)
+
+    def test_sysnative_wow64_hygiene(self) -> None:
+        self.assertIn(
+            'if defined PROCESSOR_ARCHITEW6432 if exist "%SystemRoot%\\Sysnative\\cmd.exe" set "SYSNATIVE=%SystemRoot%\\Sysnative"',
+            self.bat_text,
+        )
+        # Must never probe Sysnative virtual alias directly as a directory
+        self.assertNotIn('Sysnative\\"', self.bat_text)
+
+        # Avoid cmd /c quote-stripping & pipe-splitting bugs inside for /f ('...') / (`...`)
+        for lineno, line in enumerate(self.bat_text.splitlines(), 1):
+            if re.search(r'\bfor\s+/f\b', line, re.IGNORECASE):
+                self.assertIsNone(
+                    re.search(r"\(\s*'[^']*'\s*\)", line),
+                    f'InstallTools.bat:{lineno}: avoid for /f command-execution subshell (use temp file + usebackq): {line!r}',
+                )
+                self.assertIsNone(
+                    re.search(r"\(\s*`[^`]*`\s*\)", line),
+                    f'InstallTools.bat:{lineno}: avoid for /f backtick command-execution subshell (use temp file + usebackq): {line!r}',
+                )
+
+        bare_tool_pat = re.compile(
+            r'^\s*(pnputil|bcdedit|certutil|reg|sc|schtasks|icacls|cscript|shutdown|net|fltmc|taskkill|attrib)(\.exe)?\b',
+            re.IGNORECASE,
+        )
+        for lineno, line in enumerate(self.bat_text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped or stripped.lower().startswith('rem ') or stripped.startswith('echo '):
+                continue
+            self.assertIsNone(
+                bare_tool_pat.match(line),
+                f'InstallTools.bat:{lineno} invokes system binary without %SYSNATIVE%: {line!r}',
+            )
+
+    def test_cert_contract_and_no_blind_259_success(self) -> None:
+        # Mode 2 chain dirs and Mode 1 fallback
+        self.assertIn('cert\\root\\', self.bat_text)
+        self.assertIn('cert\\publisher\\', self.bat_text)
+        self.assertIn('cert\\ca\\', self.bat_text)
+        self.assertIn('call :import_cert_dir "%ROOT%cert\\root" "Root"', self.bat_text)
+        self.assertIn('call :import_cert_dir "%ROOT%cert\\ca" "CA"', self.bat_text)
+        self.assertIn('call :import_cert_dir "%ROOT%cert\\publisher" "TrustedPublisher"', self.bat_text)
+        self.assertIn('call :import_cert_dir "%ROOT%cert" "Root"', self.bat_text)
+        self.assertIn('call :import_cert_dir "%ROOT%cert" "TrustedPublisher"', self.bat_text)
+
+        # pnputil 259 must always go through :verify_viogpu3d_driver
+        pnp_idx = self.bat_text.index('pnputil.exe" -i -a')
+        verify_idx = self.bat_text.index('call :verify_viogpu3d_driver')
+        ok_idx = self.bat_text.index('[OK] Verified viogpu3d driver installation')
+        self.assertLess(pnp_idx, verify_idx)
+        self.assertLess(verify_idx, ok_idx)
+        self.assertIn('call :log_setupapi_tail', self.bat_text)
+
+        # /quiet without elevation fails immediately with exit /b 1
+        self.assertIn('Administrator privileges are required to run InstallTools.bat in /quiet mode.', self.bat_text)
+
+        # ISO read-only attribute clearing and VAGPreLogonDPI stop before replacing vag-agent.exe
+        self.assertIn('"%SYSNATIVE%\\sc.exe" stop VAGPreLogonDPI', self.bat_text)
+        self.assertIn('"%SYSNATIVE%\\attrib.exe" -R "%AGENT_DIR%\\vag-agent.exe"', self.bat_text)
+        self.assertIn('"%SYSNATIVE%\\attrib.exe" -R "%AGENT_DIR%\\InstallTLSFix.bat"', self.bat_text)
+        self.assertIn('"%SYSNATIVE%\\attrib.exe" -R "%AGENT_DIR%\\certs\\*"', self.bat_text)
+
+
+class SetupCppLogicAndBuildTests(unittest.TestCase):
+    def test_setup_cpp_and_build_cmd_contracts(self) -> None:
+        cmd_text = SETUP_CMD.read_text(encoding='utf-8')
+        self.assertIn('setupapi.lib', cmd_text)
+        self.assertIn('cfgmgr32.lib', cmd_text)
+        self.assertTrue(cmd_text.rstrip().endswith('exit /b 0'))
+
+        cpp_text = SETUP_CPP.read_text(encoding='utf-8')
+        self.assertIn('#include "driver_verify_logic.h"', cpp_text)
+        self.assertIn('#pragma comment(lib, "setupapi.lib")', cpp_text)
+        self.assertIn('#pragma comment(lib, "cfgmgr32.lib")', cpp_text)
+        self.assertIn('L"\\\\Sysnative"', cpp_text)
+        self.assertIn('L"\\\\cmd.exe"', cpp_text)
+        self.assertIn('viogpu3d.inf_amd64_*', cpp_text)
+        self.assertIn('viogpu3d.inf_x86_*', cpp_text)
+        self.assertIn('LogSetupApiDevLogTail()', cpp_text)
+        self.assertIn('DriverVerX86', cpp_text)
+        self.assertIn('L"CA"', cpp_text)
+        self.assertIn('L"TrustedPublisher"', cpp_text)
+        self.assertIn('StopServiceIfRunning(L"VAGPreLogonDPI")', cpp_text)
+        self.assertIn('CopyFileOverwriteWritable', cpp_text)
+        self.assertIn('SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL)', cpp_text)
+
+    def test_driver_verify_logic_cpp_unit_suite(self) -> None:
+        compiler = shutil.which('clang++') or shutil.which('c++')
+        if not compiler:
+            self.skipTest('No host C++ compiler available')
+
+        harness = r'''
+#include <cassert>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+#include "driver_verify_logic.h"
+
+using namespace vag_driver_verify;
+
+static std::vector<uint8_t> readFile(const char* path) {
+    std::ifstream f(path, std::ios::binary);
+    assert(f.good());
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+int main(int argc, char** argv) {
+    assert(argc == 3);
+
+    // 1. QuadVersion parsing & numeric (not lexicographic!) comparison
+    QuadVersion v9 = ParseQuadVersion(L"8.17.1.9");
+    QuadVersion v10 = ParseQuadVersion(L"8.17.1.10");
+    QuadVersion v58153 = ParseQuadVersion(L"8.17.1.58153");
+    QuadVersion v58000 = ParseQuadVersion(L"8.17.1.58000");
+    assert(v9.valid && v10.valid && v58153.valid && v58000.valid);
+    assert(CompareQuadVersion(v9, v10) < 0);
+    assert(CompareQuadVersion(v58000, v58153) < 0);
+    assert(CompareQuadVersion(v58153, v58153) == 0);
+    assert(!ParseQuadVersion(L"").valid);
+    assert(!ParseQuadVersion(L"8.17.1.").valid);
+    assert(!ParseQuadVersion(L"8.17.1.2.3").valid);
+    assert(!ParseQuadVersion(L"8.17.foo.1").valid);
+
+    // 2. Real repo INF files (x64 & x86)
+    std::wstring verX64 = ParseDriverVersionFromInfText(DecodeInfBytesToWide(readFile(argv[1])));
+    std::wstring verX86 = ParseDriverVersionFromInfText(DecodeInfBytesToWide(readFile(argv[2])));
+    assert(ParseQuadVersion(verX64).valid);
+    assert(ParseQuadVersion(verX86).valid);
+
+    // 3. Synthetic INF with whitespace, inline comments, non-Version section decoy, and UTF-16 LE BOM
+    std::string asciiInf =
+        "[OtherSection]\r\n"
+        "DriverVer = 01/01/2000, 1.0.0.1\r\n"
+        "[Version] ; comment\r\n"
+        "  DriverVer = 12/17/2026 , 8.17.1.58153 ; trailing comment\r\n";
+    std::vector<uint8_t> utf16Inf = {0xFF, 0xFE};
+    for (unsigned char c : asciiInf) {
+        utf16Inf.push_back(c);
+        utf16Inf.push_back(0x00);
+    }
+    assert(ParseDriverVersionFromInfText(DecodeInfBytesToWide(utf16Inf)) == L"8.17.1.58153");
+
+    // UTF-8 BOM right before [Version]
+    std::vector<uint8_t> utf8BomInf = {0xEF, 0xBB, 0xBF};
+    std::string bomBody = "[Version]\r\nDriverVer=12/17/2026,8.17.1.58159\r\n";
+    utf8BomInf.insert(utf8BomInf.end(), bomBody.begin(), bomBody.end());
+    assert(ParseDriverVersionFromInfText(DecodeInfBytesToWide(utf8BomInf)) == L"8.17.1.58159");
+
+    // 4. Issue #21 failure case: PCI\VEN_1AF4&DEV_1050 fell back to inbox display.inf [vga]
+    VirtioGpuDeviceInfo vgaFallback;
+    vgaFallback.instanceId = L"PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\\3&13c0b0c5&0&20";
+    vgaFallback.service = L"vga";
+    vgaFallback.infPath = L"display.inf";
+    vgaFallback.infSection = L"vga";
+    vgaFallback.driverVersion = L"6.1.7600.16385";
+    assert(!IsVioGpu3dBoundDevice(vgaFallback));
+    assert(EvaluateVirtioGpuDevice(vgaFallback, v58153, true).verdict == BindingVerdict::NotBound);
+
+    // Also reject BasicDisplay fallback (Win8/10/11)
+    VirtioGpuDeviceInfo basicDisp = vgaFallback;
+    basicDisp.service = L"BasicDisplay";
+    basicDisp.infPath = L"basicdisplay.inf";
+    basicDisp.infSection = L"MSBDD_Fallback";
+    assert(EvaluateVirtioGpuDevice(basicDisp, v58153, true).verdict == BindingVerdict::NotBound);
+
+    // 5. Failed upgrade case (pnputil=259 while older VioGpu3D stays bound)
+    VirtioGpuDeviceInfo oldVio;
+    oldVio.instanceId = vgaFallback.instanceId;
+    oldVio.service = L"VioGpu3D";
+    oldVio.infPath = L"oem2.inf";
+    oldVio.infSection = L"VioGpu3D_Inst";
+    oldVio.driverVersion = L"8.17.1.58000";
+    oldVio.hasStatus = true;
+    assert(IsVioGpu3dBoundDevice(oldVio));
+    assert(EvaluateVirtioGpuDevice(oldVio, v58153, true).verdict == BindingVerdict::VersionTooOld);
+
+    // 6. Legitimate idempotent reinstall / newer already bound (pnputil=259)
+    VirtioGpuDeviceInfo goodVio = oldVio;
+    goodVio.driverVersion = L"8.17.1.58153";
+    assert(EvaluateVirtioGpuDevice(goodVio, v58153, true).verdict == BindingVerdict::Ok);
+    goodVio.driverVersion = L"8.17.1.58200";
+    goodVio.infSection = L"VioGpu3D_Inst.NTamd64";
+    assert(EvaluateVirtioGpuDevice(goodVio, v58153, true).verdict == BindingVerdict::Ok);
+
+    // 7. Reboot detection: DN_NEED_RESTART (status bit with problem==0) and CM_PROB_NEED_RESTART (14)
+    VirtioGpuDeviceInfo needRestartBit = goodVio;
+    needRestartBit.devNodeStatus = kDnNeedRestart;
+    needRestartBit.problemNumber = 0;
+    assert(EvaluateVirtioGpuDevice(needRestartBit, v58153, true).verdict == BindingVerdict::NeedsReboot);
+
+    VirtioGpuDeviceInfo prob14 = goodVio;
+    prob14.devNodeStatus = 0;
+    prob14.problemNumber = kCmProbNeedRestart;
+    assert(EvaluateVirtioGpuDevice(prob14, v58153, true).verdict == BindingVerdict::NeedsReboot);
+
+    // 8. Code 52 (CM_PROB_UNSIGNED_DRIVER): expected pre-reboot when TestMode OFF, FATAL when TestMode ON
+    //    MUST take precedence even when DN_NEED_RESTART is simultaneously set!
+    VirtioGpuDeviceInfo prob52 = goodVio;
+    prob52.devNodeStatus = 0;
+    prob52.problemNumber = kCmProbUnsignedDriver;
+    assert(EvaluateVirtioGpuDevice(prob52, v58153, false).verdict == BindingVerdict::NeedsReboot);
+    assert(EvaluateVirtioGpuDevice(prob52, v58153, true).verdict == BindingVerdict::UnsignedDriverInTestMode);
+
+    VirtioGpuDeviceInfo prob52WithRestart = prob52;
+    prob52WithRestart.devNodeStatus = kDnNeedRestart;
+    assert(EvaluateVirtioGpuDevice(prob52WithRestart, v58153, true).verdict == BindingVerdict::UnsignedDriverInTestMode);
+    assert(EvaluateVirtioGpuDevice(prob52WithRestart, v58153, false).verdict == BindingVerdict::NeedsReboot);
+
+    // 9. Fatal problem codes 28 & 48 MUST also beat DN_NEED_RESTART
+    VirtioGpuDeviceInfo prob28 = goodVio;
+    prob28.devNodeStatus = kDnNeedRestart;
+    prob28.problemNumber = kCmProbFailedInstall;
+    assert(EvaluateVirtioGpuDevice(prob28, v58153, true).verdict == BindingVerdict::FatalProblemCode);
+
+    VirtioGpuDeviceInfo prob48 = goodVio;
+    prob48.devNodeStatus = kDnNeedRestart;
+    prob48.problemNumber = kCmProbDriverBlocked;
+    assert(EvaluateVirtioGpuDevice(prob48, v58153, false).verdict == BindingVerdict::FatalProblemCode);
+    assert(EvaluateVirtioGpuDevice(prob48, v58153, true).verdict == BindingVerdict::FatalProblemCode);
+
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='vag-installer-test-') as tmp:
+            src = Path(tmp) / 'test_verify.cpp'
+            exe = Path(tmp) / 'test_verify'
+            src.write_text(harness, encoding='utf-8')
+            subprocess.run(
+                [compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                 '-I', str(SETUP_DIR), str(src), '-o', str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe), str(INF_X64), str(INF_X86)], check=True, timeout=15)
+
+    def test_setup_cpp_mingw_cross_compile_and_win7_imports(self) -> None:
+        mingw = shutil.which('i686-w64-mingw32-g++')
+        objdump = shutil.which('i686-w64-mingw32-objdump')
+        if not mingw or not objdump:
+            self.skipTest('i686-w64-mingw32 toolchain not installed')
+
+        with tempfile.TemporaryDirectory(prefix='vag-setup-mingw-') as tmp:
+            out_exe = Path(tmp) / 'Setup.exe'
+            proc = subprocess.run(
+                [
+                    mingw, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Wno-unknown-pragmas',
+                    '-DUNICODE', '-D_UNICODE', '-D_WIN32_WINNT=0x0600',
+                    '-mwindows', '-municode', '-static',
+                    str(SETUP_CPP), '-o', str(out_exe),
+                    '-luser32', '-lgdi32', '-lcomctl32', '-lshell32', '-ladvapi32',
+                    '-lole32', '-loleaut32', '-ltaskschd', '-luuid', '-lcrypt32',
+                    '-lversion', '-lshlwapi', '-lsetupapi', '-lcfgmgr32',
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            # Ensure zero unused-function or new warnings in driver_verify_logic.h
+            self.assertNotIn('driver_verify_logic.h', proc.stderr)
+            self.assertNotIn('-Wunused-function', proc.stderr)
+
+            imports = subprocess.check_output([objdump, '-p', str(out_exe)], text=True)
+            for sym in (
+                'SetupDiGetClassDevsW',
+                'SetupDiEnumDeviceInfo',
+                'SetupDiGetDeviceInstanceIdW',
+                'SetupDiGetDeviceRegistryPropertyW',
+                'SetupDiDestroyDeviceInfoList',
+                'CM_Get_DevNode_Status',
+            ):
+                self.assertIn(sym, imports)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -40,48 +40,76 @@ Because Microsoft WHQL signing requires an organization EV certificate + Partner
 1. `bcdedit /set testsigning on` is enabled, **and**
 2. The signing certificate's public key is installed into `LocalMachine\Root` and `LocalMachine\TrustedPublisher`.
 
-[`build-win7-guest-tools-iso.py`](../Source/scripts/build-win7-guest-tools-iso.py) automatically extracts the public certificate from `viogpu3d.cat` into `cert\WDKTestCert.cer` inside `VirtualAeroGlassTools.iso`, and [`InstallTools.bat`](../Source/tools/WinGuestTools/InstallTools.bat) trusts it automatically during setup.
+[`build-win7-guest-tools-iso.py`](../Source/scripts/build-win7-guest-tools-iso.py) automatically validates the signing certificate chain embedded in both x64 and x86 `viogpu3d.cat` catalogs and stages public `.cer` files into `VirtualAeroGlassTools.iso`:
+- **Single self-signed end-entity cert (default)**: staged as `cert\WDKTestCert.cer` (imported by `Setup.exe` / `InstallTools.bat` into both `LocalMachine\Root` and `LocalMachine\TrustedPublisher`).
+- **2-tier / multi-cert chain (optional custom PFX with Root CA + Leaf)**: staged as `cert\root\*.cer` (`LocalMachine\Root` only), optional `cert\ca\*.cer` (`LocalMachine\CA` only), and `cert\publisher\*.cer` (`LocalMachine\TrustedPublisher` only).
 
-However, if CI generates a **brand-new ephemeral certificate on every build**, users upgrading an existing VM must re-run `InstallTools.bat` (or manually trust the new cert) to avoid Windows PnP publisher prompts or Code 52. Storing **one dedicated persistent self-signed `.pfx`** in GitHub Secrets keeps every CI release signed by the same trusted publisher.
+However, if CI generates a **brand-new ephemeral certificate on every build**, users upgrading an existing VM must re-run `Setup.exe` / `InstallTools.bat` (or manually trust the new cert) to avoid Windows PnP publisher prompts or Code 52. Storing **one dedicated persistent `.pfx`** in GitHub Secrets keeps every CI release signed by the same trusted publisher.
 
 > [!IMPORTANT]
 > Never reuse a production or personal identity certificate for Windows test-signing. Generate a dedicated self-signed certificate solely for `Virtual Aero Glass` test-signing, and never commit `.pfx` files to the repository.
-> Windows 7 SP1 kernel catalog verification requires **SHA-1** catalog signatures (`/fd sha1`), which [`build-win7-drivers.ps1`](../Source/scripts/build-win7-drivers.ps1) and [`pack-driver.ps1`](../Source/probes/win7-d3d/tools/pack-driver.ps1) use automatically.
+>
+> **Required X.509 profile for Windows 7 SP1 (`SetupAPI` / Authenticode / KMCS):**
+> - **Basic Constraints**: `critical, CA:FALSE` on the leaf code-signing certificate. **Never** omit `basicConstraints` when using `openssl req -x509` — OpenSSL's default `v3_ca` profile silently injects `CA:TRUE`, which combined with `keyUsage=digitalSignature` (without `keyCertSign`) causes Windows 7 SetupAPI to reject `viogpu3d.cat` with `0x80096019` (`TRUST_E_BASIC_CONSTRAINTS`).
+> - **Key Usage**: `critical, digitalSignature` (must **not** include `keyCertSign` on an end-entity signer).
+> - **Extended Key Usage**: `codeSigning` (`1.3.6.1.5.5.7.3.3`).
+> - **Digest / Signature Algorithm**: `sha1WithRSAEncryption` on the self-signed test certificate and `/fd sha1` on `viogpu3d.cat` so stock Windows 7 SP1 works even without KB4474419/KB3033929 (as well as Windows 7 + KB4474419 and Windows 10/11 Test Mode).
+>
+> Both [`build-win7-drivers.ps1`](../Source/scripts/build-win7-drivers.ps1), [`pack-driver.ps1`](../Source/probes/win7-d3d/tools/pack-driver.ps1), and [`build-win7-guest-tools-iso.py`](../Source/scripts/build-win7-guest-tools-iso.py) **fail closed** if a certificate violates these constraints. If your existing `WIN7_TEST_CERT_PFX_B64` secret was created with an older command lacking `basicConstraints=critical,CA:FALSE`, regenerate and rotate the secret before releasing.
 
 ### Step 2.1 — Generate a Persistent Test-Signing `.pfx`
 
-**Option A: On Windows (PowerShell)**
+**Option A (Recommended): Automated generator & validator (macOS / Linux)**
+```bash
+python3 Source/scripts/generate-win7-test-cert.py \
+  --pfx-out ./vag-win7-test.pfx \
+  --cer-out ./vag-win7-test.cer \
+  --base64-out ./vag-win7-test.pfx.b64
+
+# Copy single-line base64 to clipboard (macOS) for GitHub Secret WIN7_TEST_CERT_PFX_B64
+pbcopy < ./vag-win7-test.pfx.b64
+```
+*(Pass `--mode chain` if you specifically prefer a 2-tier Root CA + Leaf PKI bundle; the generator validates every generated cert with [`win7_cert_validation.py`](../Source/scripts/win7_cert_validation.py) automatically.)*
+
+**Option B: On Windows (PowerShell)**
 ```powershell
-$cert = New-SelfSignedCertificate `
-  -Type CodeSigningCert `
+. .\Source\scripts\Win7DriverSigning.ps1
+
+$cert = New-Win7TestSigningCertificate `
   -Subject "CN=Virtual Aero Glass Test Signing" `
   -FriendlyName "Virtual Aero Glass Win7 Test Signing" `
-  -KeyAlgorithm RSA `
-  -KeyLength 2048 `
-  -HashAlgorithm SHA256 `
-  -NotAfter (Get-Date).AddYears(10) `
   -CertStoreLocation Cert:\CurrentUser\My
 
 $password = Read-Host -Prompt "Enter a strong PFX export password" -AsSecureString
 Export-PfxCertificate -Cert $cert -FilePath .\vag-win7-test.pfx -Password $password
 
+# Verify the exported PFX passes all Win7 X.509 constraints
+$plainPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+  [Runtime.InteropServices.Marshal]::SecureStringToBSTR($password))
+Assert-Win7DriverPfxFile -PfxPath .\vag-win7-test.pfx -PfxPassword $plainPass
+
 # Encode to single-line base64 for GitHub Secrets
 [Convert]::ToBase64String([IO.File]::ReadAllBytes(".\vag-win7-test.pfx")) | Set-Clipboard
 ```
 
-**Option B: On macOS / Linux (`openssl`)**
+**Option C: Manual `openssl` CLI (macOS / Linux)**
 ```bash
-openssl req -x509 -newkey rsa:2048 -nodes \
+openssl req -x509 -newkey rsa:2048 -nodes -sha1 \
   -keyout vag-win7-test.key -out vag-win7-test.crt \
   -days 3650 -subj "/CN=Virtual Aero Glass Test Signing" \
+  -addext "basicConstraints=critical,CA:FALSE" \
   -addext "keyUsage=critical,digitalSignature" \
   -addext "extendedKeyUsage=codeSigning"
+
+# Verify Basic Constraints is CA:FALSE (never CA:TRUE) before exporting
+python3 Source/scripts/win7_cert_validation.py vag-win7-test.crt
 
 openssl pkcs12 -export \
   -out vag-win7-test.pfx \
   -inkey vag-win7-test.key \
   -in vag-win7-test.crt \
-  -name "Virtual Aero Glass Win7 Test Signing"
+  -name "Virtual Aero Glass Win7 Test Signing" \
+  -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1
 
 # Copy base64 to clipboard (macOS)
 base64 -i vag-win7-test.pfx | tr -d '\n' | pbcopy
