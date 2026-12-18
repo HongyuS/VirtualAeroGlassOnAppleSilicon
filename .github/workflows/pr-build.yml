@@ -263,6 +263,9 @@ jobs:
           "$TMP_HH/stk-cache-store-invalidation"
           cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/reuse-dead-block-link.c "${SRCS[@]}" -o "$TMP_HH/reuse-dead-block-link"
           "$TMP_HH/reuse-dead-block-link"
+          cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/test-hash-tear-and-pt-class.c "${SRCS[@]}" -o "$TMP_HH/test-hash-tear-and-pt-class"
+          "$TMP_HH/test-hash-tear-and-pt-class"
+          python3 Source/HybridHypervisor/Tests/test-pt-class-and-walk.py
 
       - name: Download Windows driver package artifact
         uses: actions/download-artifact@v8

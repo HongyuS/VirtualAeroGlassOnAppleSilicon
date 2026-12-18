@@ -156,8 +156,6 @@ typedef struct {
     u32 pin_clock;
     u32 pending_drops[8]; // evicted views whose HC_VIEW_DROP runs after mon_unlock()
     u32 pending_drop_count;
-    u32 pending_forgets[8]; // views whose HC_VIEW_FORGET runs after mon_unlock()
-    u32 pending_forget_count;
     u32 xfl;
     u32 lock_site;
     u64 lock_from;
@@ -165,9 +163,9 @@ typedef struct {
     u32 code_retry_count;
     u32 rs_gen_seen[MAX_VIEWS];
     u64 lstar_rip, lstar_arm, lstar_cr3;
-    u32 lstar_view, last_shared_view, last_shared_gen, last_kern_view, last_kern_gen;
+    u32 lstar_view, lstar_rgen, last_shared_view, last_shared_gen, last_kern_view, last_kern_gen;
     u64 sysenter_rip, sysenter_arm, sysenter_cr3;
-    u32 sysenter_view;
+    u32 sysenter_view, sysenter_rgen;
     u64 gdt_base_va, gdt_page_gpa, gdt_cr3;
     u32 gdt_pt_seq, last_x_view, last_x_pt_seq, last_x_evict_seq;
     u64 idt_base_va, idt_page_gpa, idt_cr3;
@@ -275,7 +273,6 @@ static u64 l1_recycle_gen;
 static u32 split_cas_lock __attribute__((aligned(64)));
 static inline void hostcall(u64 code);
 static void inv_batch_flush(void);
-static void flush_pending_view_forgets(void);
 static void flush_pending_view_drops(void);
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
 #define smp (c0->vcpu_count > 1)
@@ -558,8 +555,6 @@ static inline void mon_unlock(void) {
         __atomic_store_n(&mon_lock_word, next_seq, __ATOMIC_RELEASE);
         if (c->inv_count)
             inv_batch_flush();
-        if (me->pending_forget_count)
-            flush_pending_view_forgets();
         if (me->pending_drop_count)
             flush_pending_view_drops();
     }
@@ -596,8 +591,6 @@ static inline void mon_unlock_all(void) {
         __atomic_store_n(&mon_lock_word, next_seq, __ATOMIC_RELEASE);
         if (c->inv_count)
             inv_batch_flush();
-        if (me->pending_forget_count)
-            flush_pending_view_forgets();
         if (me->pending_drop_count)
             flush_pending_view_drops();
     }
@@ -1593,7 +1586,9 @@ static BlockEntry *find_block(u64 pc) {
     u32 word = (u32)((pc - cc) >> 2);
     BlockEntry *t = (BlockEntry *)PRIV(OFF_BLOCKS);
     bool private_part = word >= CC_PART2_WORD; // two tables, each sorted
-    u64 first = private_part ? (OFF_BLOCKS2 - OFF_BLOCKS) / sizeof(BlockEntry) : 0, lo = first, hi = first + (private_part ? c0->block_count_private : c0->block_count);
+    u64 first = private_part ? (OFF_BLOCKS2 - OFF_BLOCKS) / sizeof(BlockEntry) : 0,
+        lo = first,
+        hi = first + __atomic_load_n(private_part ? &c0->block_count_private : &c0->block_count, __ATOMIC_ACQUIRE);
     while (lo < hi) {
         u64 mid = (lo + hi) / 2;
         if (t[mid].arm_off <= word)
@@ -2087,11 +2082,21 @@ static u64 shared_hash_lookup(u32 key, u64 rip) {
     __asm__ volatile(".arch_extension crc\n crc32cx %w0, wzr, %x1" : "=r"(h) : "r"(hk));
     h &= (u32)(SHARED_HASH_ENTRIES - 1);
     for (u32 n = 0; n < SHARED_HASH_ENTRIES; n++, h = (h + 1) & (u32)(SHARED_HASH_ENTRIES - 1)) {
+        u64 seq1 = __atomic_load_n(&t[h].seq, __ATOMIC_ACQUIRE);
         u64 erip = __atomic_load_n(&t[h].rip, __ATOMIC_ACQUIRE);
         if (!erip)
             return 0;
-        if (erip == rip && t[h].key == key)
-            return t[h].arm;
+        if (erip == rip && __atomic_load_n(&t[h].key, __ATOMIC_RELAXED) == key) {
+            if (seq1 & 1ULL)
+                return 0;
+            u64 arm = __atomic_load_n(&t[h].arm, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&t[h].seq, __ATOMIC_RELAXED) == seq1 &&
+                __atomic_load_n(&t[h].rip, __ATOMIC_RELAXED) == rip &&
+                __atomic_load_n(&t[h].key, __ATOMIC_RELAXED) == key)
+                return arm;
+            return 0;
+        }
     }
     return 0;
 }
@@ -2138,17 +2143,6 @@ static inline u32 view_asid(u32 v);
 
 static inline u32 active_kpins(void) { return c0->vcpu_count <= 8 ? KPIN_N : 2; }
 static inline u32 active_upins(void) { return c0->vcpu_count <= 8 ? UPIN_N : 2; }
-
-static void flush_pending_view_forgets(void) {
-    u32 n = me->pending_forget_count;
-    if (!n)
-        return;
-    me->pending_forget_count = 0;
-    for (u32 i = 0; i < n; i++) {
-        c->req_a[0] = me->pending_forgets[i];
-        hostcall(HC_VIEW_FORGET);
-    }
-}
 
 static void flush_pending_view_drops(void) {
     u32 n = me->pending_drop_count;
@@ -2854,8 +2848,16 @@ static u64 *shadow_install_slot(u64 va, u64 *slot, const Walk *w, bool want_writ
     pte |= writable ? AP_RW : AP_RO;
     if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != gpa))
         rmap_remove(old & PTE_ADDR, slot);
+    if ((old & 1) && (old & PTE_ADDR) != gpa) {
+        // ARMv8 Break-Before-Make: changing a valid 4 KiB descriptor's output address
+        // must break to invalid and broadcast TLBI before installing the new GPA.
+        *slot = old & PTE_X_MARK;
+        tlbi_va(view_asid(desc[pool_index(slot)].view), va);
+    }
     bool was_rw = (old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) == gpa;
     *slot = pte;
+    if (was_rw && !writable)
+        tlbi_va(view_asid(desc[pool_index(slot)].view), va);
     if (writable && !was_rw && gpa < c->ram_size && !(pi & PI_DIRECT)) // nothing write-protects these, and there can be far more than rmap holds
         rmap_add(gpa, slot);
     return slot;
@@ -3102,16 +3104,21 @@ static void raise_pf(u64 va, u32 err, u64 rip) {
 // The view's indirect-branch table answers for control transfers made here too: a hit was validated at translation time, and any later
 // change to that mapping invalidates the entry (PTE_X_MARK). No host exit, no walk.
 static u64 view_lookup(u64 rip) {
-    u64 *t = (u64 *)c->x[R_HASH];
+    const u64 *t = (const u64 *)c->x[R_HASH];
     u32 h = (u32)(rip ^ (rip >> 16)) & (HASH_ENTRIES - 1);
-    for (;;) {
-        u64 key = t[h * 2];
+    for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
+        u64 key = __atomic_load_n(&t[h * 2], __ATOMIC_ACQUIRE);
         if (!key)
             return 0;
-        if (key == rip)
-            return t[h * 2 + 1];
-        h = (h + 1) & (HASH_ENTRIES - 1);
+        if (key == rip) {
+            u64 arm = __atomic_load_n(&t[h * 2 + 1], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&t[h * 2], __ATOMIC_RELAXED) == rip)
+                return arm;
+            return 0;
+        }
     }
+    return 0;
 }
 
 static inline void code_changed(u32 *word) {
@@ -3119,16 +3126,20 @@ static inline void code_changed(u32 *word) {
 }
 
 // tr_link, for a target this view already knows, with no way out of the VM. Half of all host calls in a fork loop did only this.
-static void link_here(u64 site, u32 kind, u64 arm) {
+static void link_here(u64 site, u32 kind, u64 arm, u64 target) {
     BlockEntry *from = find_block(site), *to = find_block(arm);
+    u32 *s = (u32 *)site, was = *s;
+    bool valid_site = (kind == SVC_CALL)
+                          ? ((was & 0xFC000000u) == 0x94000000u)
+                          : ((was & 0xFFE0001Fu) == 0xD4000001u);
+    if (site == arm || !valid_site || !to || to->rip != target ||
+        (PRIV_VA + OFF_CC + (u64)to->arm_off * 4ULL) != arm)
+        return; // as in tr_link: dead/revived or mismatched target/site
     // PFN-shared user blocks are only guaranteed to share the same mapping within a single 4 KiB page;
     // cross-page transfers use a per-view lookup tail so each process resolves its own neighbor page.
-    bool same_domain = from && to && from->key == to->key &&
+    bool same_domain = from && from->key == to->key &&
         (!IS_KEY_PFN_USER(from->key) || (from->rip & ~0xfffULL) == (to->rip & ~0xfffULL));
-    u32 *s = (u32 *)site, was = *s;
-    if (site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // as in tr_link: a dead block's entry may have come back
-        return;
-    if (from && to && !same_domain && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
+    if (from && !same_domain && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
         c->req_a[0] = site;
         c->req_a[1] = to->rip;
         hostcall(HC_CALL_TAIL);
@@ -3449,18 +3460,20 @@ static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
 again:;
     View *v = view_current();
     if (!single) {
-        u64 hit = view_lookup(rip);
-        if (hit && *(u32 *)hit != 0) {
-            bool far_site = false;
-            if (site && kind) {
-                i64 d = ((i64)hit - (i64)site) >> 2;
-                if (d < -(1 << 25) || d >= (1 << 25))
-                    far_site = true;
-            }
-            if (!far_site) {
-                if (site && kind)
-                    link_here(site, kind, hit);
-                return hit;
+        if (!c->tr_flushed) {
+            u64 hit = view_lookup(rip);
+            if (hit && *(u32 *)hit != 0 && *(u32 *)hit != (0xD4000001u | SVC_DEAD << 5)) {
+                bool far_site = false;
+                if (site && kind) {
+                    i64 d = ((i64)hit - (i64)site) >> 2;
+                    if (d < -(1 << 25) || d >= (1 << 25))
+                        far_site = true;
+                }
+                if (!far_site) {
+                    if (site && kind)
+                        link_here(site, kind, hit, rip);
+                    return hit;
+                }
             }
         }
         // Lock-free fast path targeting an already-validated shared kernel PML4 or shared 1 GB user directory
@@ -3491,7 +3504,7 @@ again:;
                         return arm;
                     i64 d = ((i64)arm - (i64)site) >> 2;
                     if (d >= -(1 << 25) && d < (1 << 25)) {
-                        link_here(site, kind, arm);
+                        link_here(site, kind, arm, rip);
                         return arm;
                     }
                 }
@@ -3620,7 +3633,7 @@ again:;
                             v->sees_shared = 1;
                             mon_unlock();
                             if (site)
-                                link_here(site, kind, arm);
+                                link_here(site, kind, arm, rip);
                             return arm;
                         }
                     }
@@ -3875,6 +3888,105 @@ static void inv_batch_queue(u32 view, u64 va, u32 why, bool unmoved, bool keeper
     c->inv_count = n + 1;
 }
 
+// Downgrades all writable (AP_RW) shadow data mappings under a higher-level entry to AP_RO
+// without disturbing PTE_X_MARK or invalidating translated code blocks. Used when a live
+// higher-level guest PT entry clears X_RW (1->0) or a 2 MiB/1 GiB PS=1 entry clears X_D (1->0)
+// while preserving (X_P | X_US | X_PS | X_NX | X_ADDR).
+static bool downgrade_table_rw(u32 idx) {
+    ShadowDesc *d = &desc[idx];
+    u64 *t = pool_page(idx);
+    bool changed = false;
+    if (d->level == 0) {
+        // Scan all 512 entries (not gated on d->rw_count) because PI_DIRECT and
+        // high-direct AP_RW leaf entries are intentionally omitted from rmap/rw_count.
+        for (int i = 0; i < 512; i += 4) {
+            if ((t[i] | t[i + 1] | t[i + 2] | t[i + 3]) == 0)
+                continue;
+            for (int k = 0; k < 4; k++) {
+                u64 sv = t[i + k];
+                if ((sv & 1) && (sv & AP_RO) == AP_RW) {
+                    if (sv & PTE_CONT) {
+                        break_cont_group(&t[i + k], d, true);
+                        changed = true;
+                    } else {
+                        if ((sv & PTE_ADDR) < c->ram_size)
+                            rmap_remove(sv & PTE_ADDR, &t[i + k]);
+                        t[i + k] = sv | AP_RO;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return changed;
+    }
+    for (int i = 0; i < 512; i++) {
+        u64 sv = t[i];
+        if (!sv)
+            continue;
+        if (d->level == 1 && is_block_desc(sv)) {
+            if ((sv & AP_RO) == AP_RW) {
+                if ((sv & PTE_ADDR) < c->ram_size)
+                    rmap2m_remove(sv & PTE_ADDR, &t[i]);
+                t[i] = sv | AP_RO;
+                changed = true;
+            }
+        } else if (is_table_desc(sv)) {
+            if (downgrade_table_rw(pool_index((void *)IPA_TO_VA(sv & PTE_ADDR))))
+                changed = true;
+        }
+    }
+    return changed;
+}
+
+static void downgrade_entry_rw(u64 *e, const ShadowDesc *d) {
+    LOCK_REQUIRED();
+    u64 v = *e;
+    if (d->level == 1 && is_block_desc(v)) {
+        if ((v & AP_RO) == AP_RW) {
+            if ((v & PTE_ADDR) < c->ram_size)
+                rmap2m_remove(v & PTE_ADDR, e);
+            *e = v | AP_RO;
+            tlbi_va(view_asid(d->view), pte_va(e, d));
+        }
+        return;
+    }
+    if (is_table_desc(v)) {
+        if (downgrade_table_rw(pool_index((void *)IPA_TO_VA(v & PTE_ADDR)))) {
+            __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb"
+                             : : "r"((u64)view_asid(d->view) << 48) : "memory");
+        }
+    }
+}
+
+// Classifies a higher-level (level 1=PD, 2=PDPT, 3=PML4) guest PT slot mutation for both
+// non-destructive preservation and tally diagnostics:
+//   0: live-to-live preserved (same64 / sw bits / X_A 0->1 / non-leaf X_D / X_RW 0->1)
+//   1: live-to-live RW-clear or 2M/1G PS=1 D-clear (needs AP_RW->AP_RO downgrade only)
+//   2: live-to-live PFN/ADDR changed
+//   3: live-to-live PS changed (2M/1G split or collapse)
+//   4: live-to-live US, NX, or X_A 1->0 (working-set aging) changed
+//   5: present -> non-present (or non-present -> non-present on non-empty shadow)
+//   6: unknown old value (sub-64b / unaligned / split / pt_retain_release)
+static inline u32 classify_high_pt_write(u32 level, bool has_vals, u64 old_val, u64 next_val) {
+    if (!has_vals)
+        return 6u;
+    if (!(next_val & X_P))
+        return 5u;
+    if (!(old_val & X_P))
+        return 2u;
+    u64 diff = old_val ^ next_val;
+    if (diff & X_ADDR)
+        return 2u;
+    if (diff & X_PS)
+        return 3u;
+    if ((diff & (X_US | X_NX)) || ((old_val & X_A) && !(next_val & X_A)))
+        return 4u;
+    bool rw_cleared = ((old_val & X_RW) != 0) && ((next_val & X_RW) == 0);
+    bool is_leaf_ps = (level == 1u || level == 2u) && ((next_val & X_PS) != 0);
+    bool dirty_cleared = is_leaf_ps && ((old_val & X_D) != 0) && ((next_val & X_D) == 0);
+    return (rw_cleared || dirty_cleared) ? 1u : 0u;
+}
+
 static void zap_entry(u64 *e, const ShadowDesc *d) {
     u64 v = *e;
     if (!v)
@@ -3945,7 +4057,27 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
             }
         }
     } else if (is_table_desc(v)) {
-        bool kernel_slot = d->level == 3 && (((u64)e & 0xfff) >> 3) >= 256;
+        bool kernel_slot = false;
+        if (d->level == 3) {
+            u32 pml4_i = (u32)(((u64)e & 0xfff) >> 3);
+            if (pml4_i >= 256) {
+                View *vv = &views[d->view];
+                if (vv->kern_pml4_count) {
+                    for (u32 s = 0; s < vv->kern_pml4_count; s++) {
+                        if (vv->kern_pml4_idx[s] == pml4_i) {
+                            kernel_slot = true;
+                            break;
+                        }
+                    }
+                    if (!kernel_slot && vv->kern_pml4_count >= 4)
+                        kernel_slot = true;
+                } else if ((vv->cpl & 3) == 0) {
+                    kernel_slot = true;
+                }
+                if (!kernel_slot && vv->sees_shared && !evicting)
+                    c->stat_view_forget_skip++;
+            }
+        }
         bool compat_parent = false;
         // Follow the actual shared-table edge, not every low-address parent
         // mutation. XNU's based copy windows change unrelated kernel mappings
@@ -3991,19 +4123,11 @@ static void zap_entry(u64 *e, const ShadowDesc *d) {
             views[d->view].sees_shared = 0;
             view_shared_slots_clear(d->view);
             __atomic_fetch_add(&shadow_evict_seq, 1, __ATOMIC_RELEASE);
-            if (smp && me->lock_depth && me->pending_forget_count < 8) {
-                bool dup = false;
-                for (u32 k = 0; k < me->pending_forget_count; k++)
-                    if (me->pending_forgets[k] == d->view) {
-                        dup = true;
-                        break;
-                    }
-                if (!dup)
-                    me->pending_forgets[me->pending_forget_count++] = d->view;
-            } else {
-                c->req_a[0] = d->view;
-                hostcall(HC_VIEW_FORGET);
-            }
+            // Execute HC_VIEW_FORGET synchronously under mon_lock (same mon_lock -> translatorLock
+            // order as HC_SMC) so peer vCPUs cannot read stale hash_va entries or race with new inserts
+            // after mon_unlock().
+            c->req_a[0] = d->view;
+            hostcall(HC_VIEW_FORGET);
             // Reset return stack only for the affected view instead of all 512 views across all vCPUs.
             u32 ngen = __atomic_add_fetch(&views[d->view].rs_gen, 1, __ATOMIC_RELEASE);
             if (d->view == c->view) {
@@ -4188,7 +4312,8 @@ static void pt_retain_release(void) {
     mon_unlock();
 }
 
-static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
+static void pt_slot_changed_ex(u64 gpa_slot, bool same64, bool exec_same64,
+                               bool has_vals, u64 old_val, u64 next_val) {
     if (!same64)
         __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
     bool retain = (me->pt_old_valid || me->retain_n) && pt_retain_begin(gpa_slot);
@@ -4230,6 +4355,18 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
                 __asm__ volatile("tlbi vae1is, %0" : : "r"(op) : "memory");
             }
             continue;
+        }
+        // Live-to-live non-exec-changing writes on higher-level (L1=PD, L2=PDPT) entries preserve
+        // shadow tables and PTE_X_MARK (downgrading AP_RW->AP_RO only when X_RW or PS=1 X_D clears)
+        // before pt_flood_decision so active kernel tables are never flood-unshadowed or mass-killed.
+        if (!v_nonpae32 && c->hybrid && (d->level == 1 || d->level == 2) && t[i] && has_vals) {
+            u32 hcls = classify_high_pt_write(d->level, true, old_val, next_val);
+            if (hcls <= 1u) {
+                c->stat_pt_high_class[d->level - 1u][hcls]++;
+                if (hcls == 1u)
+                    downgrade_entry_rw(&t[i], d);
+                continue;
+            }
         }
         // A user table of an address space no vCPU is in: it is being torn down or its frame reused, and every store would trap. It refills if that address space ever runs.
         bool is_user_va = v_leg32 ? (d->va_base < 0x80000000ULL) : ((d->va_base >> 47) == 0);
@@ -4311,6 +4448,13 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
             if (r[i]) {
                 ShadowDesc rd = *d;
                 rd.level = 3;
+                u32 hcls = classify_high_pt_write(3u, has_vals, old_val, next_val);
+                c->stat_pt_high_class[2][hcls]++;
+                if (c->hybrid && hcls <= 1u) {
+                    if (hcls == 1u)
+                        downgrade_entry_rw(&r[i], &rd);
+                    continue;
+                }
                 zap_why = KILL_PT_TABLE;
                 zap_entry(&r[i], &rd); // zap_table already broadcasts tlbi aside1is for d->view
                 zap_why = KILL_PT_LEAF;
@@ -4386,6 +4530,10 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
                 continue;
             }
             bool table = d->level > 0;
+            if (table && d->level <= 2u) {
+                u32 hcls = classify_high_pt_write(d->level, has_vals, old_val, next_val);
+                c->stat_pt_high_class[d->level - 1u][hcls]++;
+            }
             zap_why = table ? KILL_PT_TABLE : KILL_PT_LEAF;
             zap_entry(&t[i], d);
             if (table) {
@@ -4404,8 +4552,12 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
         inv_batch_flush();
 }
 
+static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
+    pt_slot_changed_ex(gpa_slot, same64, exec_same64, false, 0, 0);
+}
+
 // All legacy callers retain their original invalidation and retirement behavior.
-static void pt_slot_changed(u64 gpa_slot) { pt_slot_changed_impl(gpa_slot, false, false); }
+static void pt_slot_changed(u64 gpa_slot) { pt_slot_changed_ex(gpa_slot, false, false, false, 0, 0); }
 
 // ---- ARM load and store decode, for the forms the translator emits ----
 typedef struct {
@@ -5247,10 +5399,13 @@ static inline void mmu_observe_store(u32 kind, u64 before, u64 after) {
 }
 
 static inline bool walk_still_valid(const Walk *w) {
+    // Allow only a concurrent 0->1 X_A set by another walker; reject X_A cleared 1->0
+    // (e.g. working-set aging) and any other bit change.
     if (w->walk_mode == 2) {
         for (int l = 1; l >= w->leaf_level; l--) {
             u32 cur = __atomic_load_n((const u32 *)w->chain[l], __ATOMIC_ACQUIRE);
-            if ((cur & ~(u32)X_A) != ((u32)w->read[l] & ~(u32)X_A))
+            u32 orig = (u32)w->read[l];
+            if (((cur ^ orig) & ~(u32)X_A) != 0 || ((orig & (u32)X_A) && !(cur & (u32)X_A)))
                 return false;
         }
         return true;
@@ -5259,15 +5414,20 @@ static inline bool walk_still_valid(const Walk *w) {
         if (__atomic_load_n(w->chain[2], __ATOMIC_ACQUIRE) != w->read[2])
             return false;
         for (int l = 1; l >= w->leaf_level; l--) {
-            if ((__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE) & ~X_A) != (w->read[l] & ~X_A))
+            u64 cur = __atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE);
+            u64 orig = w->read[l];
+            if (((cur ^ orig) & ~X_A) != 0 || ((orig & X_A) && !(cur & X_A)))
                 return false;
         }
         return true;
     }
     for (int l = 3; l >= w->leaf_level; l--) {
-        if (!(w->retained & (1u << l)) &&
-            (__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE) & ~X_A) != (w->read[l] & ~X_A))
-            return false;
+        if (!(w->retained & (1u << l))) {
+            u64 cur = __atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE);
+            u64 orig = w->read[l];
+            if (((cur ^ orig) & ~X_A) != 0 || ((orig & X_A) && !(cur & X_A)))
+                return false;
+        }
     }
     return true;
 }
@@ -5276,7 +5436,10 @@ static inline bool pte_arch_same(u64 old_val, u64 next_val, u32 lvl) {
     if (!(old_val & X_P) && !(next_val & X_P))
         return true;
     u64 mask = lvl == 0u ? (X_P | X_RW | X_US | X_NX | X_ADDR) : (X_P | X_RW | X_US | X_PS | X_NX | X_ADDR);
-    return ((old_val ^ next_val) & mask) == 0;
+    if (((old_val ^ next_val) & mask) != 0)
+        return false;
+    // Reject X_A 1->0 (working-set aging) so future accesses fault back to EL1 and re-set X_A.
+    return !((old_val & X_A) && !(next_val & X_A));
 }
 
 static inline void shadow_init_l0_concurrent(u32 idx, u32 vi, u64 gt, u64 va_base, u64 *l1_slot) {
@@ -5530,9 +5693,16 @@ static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in
             }
         }
         u64 pte = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | (writable ? AP_RW : AP_RO);
-        if ((old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) != gpa)
+        if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != gpa))
             rmap_remove(old & PTE_ADDR, slot);
+        if ((old & 1) && (old & PTE_ADDR) != gpa) {
+            // ARMv8 Break-Before-Make on 4 KiB output-address change.
+            *slot = old & PTE_X_MARK;
+            tlbi_va(asid, far);
+        }
         *slot = pte;
+        if (was_rw && !writable)
+            tlbi_va(asid, far);
         if (need_rmap && !was_rw) {
             rmap_insert_node_desc(gpa, slot, rnode, d0);
             rnode = 0;
@@ -5609,19 +5779,25 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
         return false;
     u32 word = *(u32 *)c->elr;
     ArmAccess a;
-    u32 kind = 0; // 1=plain64, 2=cas64, 3=swp64, 4=lse64, 5=plain32
+    u32 kind = 0; // 1=plain64, 2=cas64, 3=swp64, 4=lse64, 5=plain32, 6=cas32, 7=swp32, 8=lse32
     if (arm_decode(word, &a) && !a.load && !arm_splits(arm_address(word, &a), &a)) {
         if (a.bytes == 8 && !(wp->gpa & 7ULL))
             kind = 1u;
-        else if (is_pae32() && a.bytes == 4 && !(wp->gpa & 3ULL))
+        else if (!is_nonpae32() && a.bytes == 4 && !(wp->gpa & 3ULL))
             kind = 5u;
-    } else if (!(wp->gpa & 7ULL)) {
-        if ((word & 0xFFE0FC00u) == 0xC8E0FC00u)
-            kind = 2u;
-        else if ((word & 0xFFE0FC00u) == 0xF8E08000u)
-            kind = 3u;
-        else if ((word & 0xFF20CC00u) == 0xF8200000u && !(far & 7ULL))
-            kind = 4u;
+    } else if (!(wp->gpa & 7ULL) && (word & 0xFFE0FC00u) == 0xC8E0FC00u) {
+        kind = 2u;
+    } else if (!(wp->gpa & 7ULL) && (word & 0xFFE0FC00u) == 0xF8E08000u) {
+        kind = 3u;
+    } else if (!(wp->gpa & 7ULL) && (word & 0xFF20CC00u) == 0xF8200000u && !(far & 7ULL)) {
+        kind = 4u;
+    } else if (!is_nonpae32() && !(wp->gpa & 3ULL)) {
+        if ((word & 0xFFE0FC00u) == 0x88E0FC00u)
+            kind = 6u;
+        else if ((word & 0xFFE0FC00u) == 0xB8E08000u)
+            kind = 7u;
+        else if ((word & 0xFF20CC00u) == 0xB8200000u && !(far & 3ULL))
+            kind = 8u;
     }
     if (!kind)
         return false;
@@ -5635,7 +5811,7 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
             mon_read_unlock();
             return true; // retry guest access
         }
-        if (!is_ram(wp->gpa) || (kind == 5u ? (wp->gpa & 3ULL) : (wp->gpa & 7ULL))) {
+        if (!is_ram(wp->gpa) || (kind >= 5u ? (wp->gpa & 3ULL) : (wp->gpa & 7ULL))) {
             mon_read_unlock();
             return false;
         }
@@ -5649,31 +5825,158 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     u32 slot_i = (u32)((wp->gpa & 0xfffULL) >> 3);
     u64 *slot8 = (u64 *)RAM(wp->gpa & ~7ULL);
 
-    // Lock-free fast path for CPL0 OS software-bit-only updates to live present PTEs
-    // (e.g., Windows 7 x64 MMPTE_HARDWARE.SoftwareWsIndex bits [52:62] and AVL bits [9:11]).
-    // Leaves every architectural bit (P/RW/US/PWT/PCD/A/D/PS/G/ADDR/NX) bit-for-bit identical:
-    // needs zero mirror_locks, zero pt_locks, zero TLBIs, and must not unshadow the live PT.
-    if (c->hybrid && !is_nonpae32() && c->cpl == 0 && kind == 1u) {
-        u64 val = a.rt == 31 ? 0 : c->x[a.rt];
-        if ((val & X_P) && !(val & 0x000FFF0000000000ULL) &&
-            (val & X_ADDR) >= 0x1000ULL && (val & X_ADDR) < c->ram_size) {
-            u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED);
-            const u64 sw_mask = (0x7FFULL << 52) | (0x7ULL << 9);
-            if ((cur & X_P) && ((cur ^ val) & ~sw_mask) == 0 &&
-                __atomic_compare_exchange_n(slot8, &cur, val, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                if (c->pte_same64) {
-                    c->stat_pte_same64_exchanges++;
-                    if (cur == val)
-                        c->stat_pte_same64_equal++;
-                    else
-                        c->stat_pte_same64_changed++;
+    // Lock-free fast path for CPL0 OS software-bit-only updates to live present PTEs/PDEs/PDPTEs/PML4Es
+    // across plain 64/32-bit stores and 64/32-bit atomic CAS/SWP/LSE (Windows MMPTE_HARDWARE SoftwareWsIndex
+    // bits [52:62] and AVL bits [9:11]). Leaves every architectural bit (P/RW/US/PWT/PCD/A/D/PS/G/ADDR/NX)
+    // bit-for-bit identical: needs zero mirror_locks, zero pt_locks, zero TLBIs, and never unshadows live PTs.
+    if (c->hybrid && !is_nonpae32() && c->cpl == 0) {
+        const u64 sw_mask = (0x7FFULL << 52) | (0x7ULL << 9);
+        u32 rs = (word >> 16) & 31u, rt = word & 31u;
+        if (kind == 1u) {
+            u64 val = a.rt == 31 ? 0 : c->x[a.rt];
+            if ((val & X_P) && !(val & 0x000FFF0000000000ULL) &&
+                (val & X_ADDR) >= 0x1000ULL && (val & X_ADDR) < c->ram_size) {
+                u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED);
+                if ((cur & X_P) && ((cur ^ val) & ~sw_mask) == 0 &&
+                    __atomic_compare_exchange_n(slot8, &cur, val, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    if (c->pte_same64) {
+                        c->stat_pte_same64_exchanges++;
+                        if (cur == val)
+                            c->stat_pte_same64_equal++;
+                        else
+                            c->stat_pte_same64_changed++;
+                    }
+                    mon_read_unlock();
+                    c->stat_pt_writes++;
+                    c->stat_pt_sw_lockfree++;
+                    arm_finish(&a, 0);
+                    return true;
                 }
+            }
+        } else if (kind == 2u) {
+            u64 expected = rs == 31u ? 0 : c->x[rs];
+            u64 desired = rt == 31u ? 0 : c->x[rt];
+            if (expected == desired ||
+                ((expected & X_P) && (desired & X_P) && ((expected ^ desired) & ~sw_mask) == 0 &&
+                 !(desired & 0x000FFF0000000000ULL) && (desired & X_ADDR) >= 0x1000ULL && (desired & X_ADDR) < c->ram_size)) {
+                u64 exp_copy = expected;
+                __atomic_compare_exchange_n(slot8, &exp_copy, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                if (rs != 31u)
+                    c->x[rs] = exp_copy;
+                c->elr += 4;
                 mon_read_unlock();
                 c->stat_pt_writes++;
-                arm_finish(&a, 0);
+                c->stat_pt_sw_lockfree++;
                 return true;
             }
+        } else if (kind == 3u) {
+            u64 desired = rs == 31u ? 0 : c->x[rs];
+            if ((desired & X_P) && !(desired & 0x000FFF0000000000ULL) &&
+                (desired & X_ADDR) >= 0x1000ULL && (desired & X_ADDR) < c->ram_size) {
+                u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED);
+                if ((cur & X_P) && ((cur ^ desired) & ~sw_mask) == 0 &&
+                    __atomic_compare_exchange_n(slot8, &cur, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    if (rt != 31u)
+                        c->x[rt] = cur;
+                    c->elr += 4;
+                    mon_read_unlock();
+                    c->stat_pt_writes++;
+                    c->stat_pt_sw_lockfree++;
+                    return true;
+                }
+            }
+        } else if (kind == 4u) {
+            u32 op = (word >> 12) & 3u;
+            u64 v = rs == 31u ? 0 : c->x[rs];
+            u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED);
+            u64 want = op == 0u ? cur + v : op == 1u ? cur & ~v : op == 2u ? cur ^ v : cur | v;
+            if (want == cur ||
+                ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
+                 !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size)) {
+                if (__atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    if (rt != 31u)
+                        c->x[rt] = cur;
+                    c->elr += 4;
+                    mon_read_unlock();
+                    c->stat_pt_writes++;
+                    c->stat_pt_sw_lockfree++;
+                    return true;
+                }
+            }
+        } else {
+            u32 shift = (wp->gpa & 4ULL) ? 32u : 0u;
+            u64 mask32 = 0xFFFFFFFFULL << shift;
+            u64 cur = __atomic_load_n(slot8, __ATOMIC_RELAXED);
+            u32 cur32 = (u32)(cur >> shift);
+            if (kind == 5u) {
+                u32 v32 = (u32)(a.rt == 31 ? 0 : c->x[a.rt]);
+                u64 want = (cur & ~mask32) | ((u64)v32 << shift);
+                if ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
+                    !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size &&
+                    __atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    mon_read_unlock();
+                    c->stat_pt_writes++;
+                    c->stat_pt_sw_lockfree++;
+                    arm_finish(&a, 0);
+                    return true;
+                }
+            } else if (kind == 6u) {
+                u32 exp32 = (u32)(rs == 31u ? 0 : c->x[rs]);
+                u32 des32 = (u32)(rt == 31u ? 0 : c->x[rt]);
+                if (cur32 == exp32) {
+                    u64 want = (cur & ~mask32) | ((u64)des32 << shift);
+                    if (exp32 == des32 ||
+                        ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
+                         !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size)) {
+                        if (__atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                            if (rs != 31u)
+                                c->x[rs] = cur32;
+                            c->elr += 4;
+                            mon_read_unlock();
+                            c->stat_pt_writes++;
+                            c->stat_pt_sw_lockfree++;
+                            return true;
+                        }
+                    }
+                }
+            } else if (kind == 7u) {
+                u32 des32 = (u32)(rs == 31u ? 0 : c->x[rs]);
+                u64 want = (cur & ~mask32) | ((u64)des32 << shift);
+                if ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
+                    !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size &&
+                    __atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    if (rt != 31u)
+                        c->x[rt] = cur32;
+                    c->elr += 4;
+                    mon_read_unlock();
+                    c->stat_pt_writes++;
+                    c->stat_pt_sw_lockfree++;
+                    return true;
+                }
+            } else if (kind == 8u) {
+                u32 op = (word >> 12) & 3u;
+                u32 v32 = (u32)(rs == 31u ? 0 : c->x[rs]);
+                u32 want32 = op == 0u ? cur32 + v32 : op == 1u ? cur32 & ~v32 : op == 2u ? cur32 ^ v32 : cur32 | v32;
+                u64 want = (cur & ~mask32) | ((u64)want32 << shift);
+                if (want == cur ||
+                    ((cur & X_P) && (want & X_P) && ((cur ^ want) & ~sw_mask) == 0 &&
+                     !(want & 0x000FFF0000000000ULL) && (want & X_ADDR) >= 0x1000ULL && (want & X_ADDR) < c->ram_size)) {
+                    if (__atomic_compare_exchange_n(slot8, &cur, want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                        if (rt != 31u)
+                            c->x[rt] = cur32;
+                        c->elr += 4;
+                        mon_read_unlock();
+                        c->stat_pt_writes++;
+                        c->stat_pt_sw_lockfree++;
+                        return true;
+                    }
+                }
+            }
         }
+    }
+    if (kind >= 6u || (kind == 5u && !is_pae32())) {
+        mon_read_unlock();
+        return false;
     }
 
     // Determine Level-1 mirror_locks in strictly ascending order.
@@ -5774,7 +6077,11 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                     mon_read_unlock();
                     return false;
                 }
-                if (views[d->view].sees_shared && (views[d->view].cpl & 4) && d->va_base < (1ULL << 32)) {
+                u32 vcpl = views[d->view].cpl;
+                bool may_need_forget = views[d->view].sees_shared &&
+                    (((vcpl & 4) && d->va_base < (1ULL << 32)) ||
+                     (!(vcpl & 4) && (vcpl & 3) == 3 && d->va_base >= SHARED_USER_BASE && d->va_base < SHARED_USER_END));
+                if (may_need_forget) {
                     pt_locks_release_all();
                     mirror_locks_release_all();
                     mon_read_unlock();
@@ -5812,7 +6119,12 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                 mon_read_unlock();
                 return false;
             }
-            if (views[d->view].sees_shared && (views[d->view].cpl & 4) && pte_va(&t[slot_i], d) < (1ULL << 32)) {
+            u64 sva = pte_va(&t[slot_i], d);
+            u32 vcpl = views[d->view].cpl;
+            bool may_need_forget = views[d->view].sees_shared &&
+                (((vcpl & 4) && sva < (1ULL << 32)) ||
+                 (!(vcpl & 4) && (vcpl & 3) == 3 && sva >= SHARED_USER_BASE && sva < SHARED_USER_END));
+            if (may_need_forget) {
                 pt_locks_release_all();
                 mirror_locks_release_all();
                 mon_read_unlock();
@@ -5915,7 +6227,8 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
     u32 n_clear_pi_pt = 0;
 
     bool same64 = c->pte_same64 && (old_val == next_val);
-    bool arch_diff = !pte_arch_same(old_val, next_val, lvl);
+    bool dirty_cleared = (lvl == 0u || (next_val & X_PS)) && ((old_val & X_D) != 0) && ((next_val & X_D) == 0);
+    bool arch_diff = !pte_arch_same(old_val, next_val, lvl) || dirty_cleared;
     if (run_zap && !same64 && arch_diff)
         __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
 
@@ -5923,6 +6236,8 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                        !(next_val & 0x000FFF0000000000ULL) &&
                        ((next_val & X_ADDR) >= 0x1000ULL) && ((next_val & X_ADDR) < c->ram_size);
     bool live_sw_only = c->hybrid && c->cpl == 0 && (old_val & X_P) && (next_val & X_P) && !arch_diff;
+    if (run_zap && lvl == 1u && live_sw_only)
+        c->stat_pt_high_class[0][0]++;
     if (run_zap && !demand_fill && !live_sw_only && (arch_diff || lvl == 0u)) {
         if (lvl == 0u) {
             bool unlinked_any = false;
@@ -6340,7 +6655,7 @@ static void handle_data_abort(bool lower) {
                 }
                 if (observe_plain)
                     mmu_observe_store(1, old, val);
-                if (!is_nonpae32() && c->hybrid && c->cpl == 0 && !(old & X_P) && (val & X_P) &&
+                if (!me->retain_n && !is_nonpae32() && c->hybrid && c->cpl == 0 && !(old & X_P) && (val & X_P) &&
                     !(val & 0x000FFF0000000000ULL) && (val & X_ADDR) >= 0x1000ULL && (val & X_ADDR) < c->ram_size) {
                     arm_finish(&a, 0);
                     mon_unlock();
@@ -6352,7 +6667,7 @@ static void handle_data_abort(bool lower) {
                 u64 exec_mask = c->hybrid ? (X_P | X_US | X_NX | X_ADDR) : (X_P | X_US | X_NX | X_A | X_ADDR);
                 bool exec_same64 = !is_nonpae32() && !same64 && ((old ^ val) & exec_mask) == 0 && (val & X_P) && !(val & X_NX) &&
                                    !((old & X_A) && !(val & X_A));
-                pt_slot_changed_impl(w.gpa & ~7ULL, same64, exec_same64);
+                pt_slot_changed_ex(w.gpa & ~7ULL, same64, exec_same64, !is_nonpae32(), old, val);
                 arm_finish(&a, 0);
                 mon_unlock();
                 return;
@@ -6360,29 +6675,32 @@ static void handle_data_abort(bool lower) {
             if (n == 8)
                 *(u64 *)RAM(w.gpa) = val;
             else if (n == 4 && !(w.gpa & 3)) { // one piece: another vCPU can read the table while this runs
-                if (is_pae32() && is_ram(w.gpa)) {
-                    u32 val32 = (u32)val;
-                    u32 old32 = __atomic_exchange_n((u32 *)RAM(w.gpa), val32, __ATOMIC_ACQ_REL);
+                if (!is_nonpae32() && is_ram(w.gpa)) {
+                    u64 *slot8 = (u64 *)RAM(w.gpa & ~7ULL);
+                    u32 shift = (w.gpa & 4ULL) ? 32u : 0u;
+                    u64 mask32 = 0xFFFFFFFFULL << shift;
+                    u64 val_shifted = ((u64)(u32)val) << shift;
+                    u64 old64 = __atomic_load_n(slot8, __ATOMIC_RELAXED), next64;
+                    for (;;) {
+                        next64 = (old64 & ~mask32) | val_shifted;
+                        if (__atomic_compare_exchange_n(slot8, &old64, next64, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                            break;
+                    }
                     if (observe_plain)
-                        mmu_observe_store(0, old32, val32);
-                    if (c->hybrid && c->cpl == 0 && !(w.gpa & 7) && !(old32 & X_P) && (val32 & X_P)) {
-                        u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
-                        if ((full & X_P) && !(full & 0x000FFF0000000000ULL) &&
-                            (full & X_ADDR) >= 0x1000ULL && (full & X_ADDR) < c->ram_size) {
-                            arm_finish(&a, 0);
-                            mon_unlock();
-                            return;
-                        }
+                        mmu_observe_store(0, (u32)(old64 >> shift), (u32)val);
+                    if (!me->retain_n && c->hybrid && c->cpl == 0 && !(old64 & X_P) && (next64 & X_P) &&
+                        !(next64 & 0x000FFF0000000000ULL) && (next64 & X_ADDR) >= 0x1000ULL && (next64 & X_ADDR) < c->ram_size) {
+                        arm_finish(&a, 0);
+                        mon_unlock();
+                        return;
                     }
-                    bool same32 = c->pte_same64 && (old32 == val32);
-                    bool exec_same32 = false;
-                    if (c->hybrid && !same32 && !(w.gpa & 7) &&
-                        ((old32 ^ val32) & (X_P | X_US | 0xFFFFF000u)) == 0 && (val32 & X_P) &&
-                        !((old32 & X_A) && !(val32 & X_A))) {
-                        u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
-                        exec_same32 = (full & X_P) && !(full & X_NX);
-                    }
-                    pt_slot_changed_impl(w.gpa & ~7ULL, same32, exec_same32);
+                    me->pt_old = old64;
+                    me->pt_old_valid = !is_legacy32();
+                    bool same64 = c->pte_same64 && (old64 == next64);
+                    u64 exec_mask = c->hybrid ? (X_P | X_US | X_NX | X_ADDR) : (X_P | X_US | X_NX | X_A | X_ADDR);
+                    bool exec_same64 = !same64 && ((old64 ^ next64) & exec_mask) == 0 && (next64 & X_P) && !(next64 & X_NX) &&
+                                       !((old64 & X_A) && !(next64 & X_A));
+                    pt_slot_changed_ex(w.gpa & ~7ULL, same64, exec_same64, true, old64, next64);
                     arm_finish(&a, 0);
                     mon_unlock();
                     return;
@@ -6392,7 +6710,7 @@ static void handle_data_abort(bool lower) {
                 memcpy(RAM(w.gpa), &val, n);
             if (observe_plain)
                 mmu_observe_store(0, observed_old, val);
-            pt_slot_changed_impl(w.gpa & ~7ULL, false, false);
+            pt_slot_changed_ex(w.gpa & ~7ULL, false, false, false, 0, 0);
             if (((w.gpa & 7) + n) > 8)
                 pt_slot_changed((w.gpa & ~7ULL) + 8);
             arm_finish(&a, 0);
@@ -6410,13 +6728,40 @@ static void handle_data_abort(bool lower) {
         if (!(w.gpa & (wide_atomic ? 7 : 3)) && (is_cas || is_swap)) {
             u32 rs = (word >> 16) & 31, rt = word & 31;
             u64 rs_v = rs == 31 ? 0 : c->x[rs], rt_v = rt == 31 ? 0 : c->x[rt];
-            u64 old, next;
+            u64 old, next, old64 = 0, next64 = 0;
+            bool has64 = !is_nonpae32();
             if (wide_atomic) {
                 u64 expected = rs_v;
                 bool changed = is_cas && __atomic_compare_exchange_n((u64 *)RAM(w.gpa), &expected, rt_v,
                     false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
                 old = is_cas ? expected : __atomic_exchange_n((u64 *)RAM(w.gpa), rs_v, __ATOMIC_SEQ_CST);
                 next = is_cas ? (changed ? rt_v : old) : rs_v;
+                old64 = old;
+                next64 = next;
+            } else if (!is_nonpae32()) {
+                u64 *slot8 = (u64 *)RAM(w.gpa & ~7ULL);
+                u32 shift = (w.gpa & 4ULL) ? 32u : 0u;
+                u64 mask32 = 0xFFFFFFFFULL << shift;
+                u32 exp32 = (u32)rs_v, des32 = (u32)(is_cas ? rt_v : rs_v);
+                u64 cur64 = __atomic_load_n(slot8, __ATOMIC_SEQ_CST);
+                for (;;) {
+                    u32 cur32 = (u32)(cur64 >> shift);
+                    if (is_cas && cur32 != exp32) {
+                        old = cur32;
+                        next = cur32;
+                        old64 = cur64;
+                        next64 = cur64;
+                        break;
+                    }
+                    u64 want64 = (cur64 & ~mask32) | ((u64)des32 << shift);
+                    if (__atomic_compare_exchange_n(slot8, &cur64, want64, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                        old = cur32;
+                        next = des32;
+                        old64 = cur64;
+                        next64 = want64;
+                        break;
+                    }
+                }
             } else {
                 u32 expected = (u32)rs_v;
                 bool changed = is_cas && __atomic_compare_exchange_n((u32 *)RAM(w.gpa), &expected, (u32)rt_v,
@@ -6425,23 +6770,14 @@ static void handle_data_abort(bool lower) {
                 next = is_cas ? (changed ? (u32)rt_v : old) : (u32)rs_v;
             }
             if (next != old) {
-                bool demand_fill = !is_nonpae32() && c->hybrid && c->cpl == 0 && wide_atomic && !(old & X_P) &&
-                    (next & X_P) && !(next & 0x000FFF0000000000ULL) && (next & X_ADDR) >= 0x1000ULL && (next & X_ADDR) < c->ram_size;
+                bool demand_fill = !me->retain_n && has64 && c->hybrid && c->cpl == 0 && !(old64 & X_P) &&
+                    (next64 & X_P) && !(next64 & 0x000FFF0000000000ULL) && (next64 & X_ADDR) >= 0x1000ULL && (next64 & X_ADDR) < c->ram_size;
                 if (!demand_fill) {
-                    bool exec_same = false;
-                    if (!is_nonpae32()) {
-                        if (wide_atomic) {
-                            exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX) &&
-                                        !((old & X_A) && !(next & X_A));
-                        } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P) &&
-                                   !((old & X_A) && !(next & X_A))) {
-                            u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
-                            exec_same = (full & X_P) && !(full & X_NX);
-                        }
-                    }
-                    me->pt_old = old;
-                    me->pt_old_valid = wide_atomic && !is_legacy32();
-                    pt_slot_changed_impl(w.gpa & ~7ULL, false, exec_same);
+                    bool exec_same = has64 && ((old64 ^ next64) & (X_P | X_US | X_NX | X_ADDR)) == 0 &&
+                                     (next64 & X_P) && !(next64 & X_NX) && !((old64 & X_A) && !(next64 & X_A));
+                    me->pt_old = old64;
+                    me->pt_old_valid = has64 && !is_legacy32();
+                    pt_slot_changed_ex(w.gpa & ~7ULL, false, exec_same, has64, old64, next64);
                 }
             }
             if (is_cas) {
@@ -6458,42 +6794,54 @@ static void handle_data_abort(bool lower) {
         if ((word & 0xBF20CC00u) == 0xB8200000u && !(far & ((word >> 30) & 1 ? 7 : 3))) {
             bool wide = (word >> 30) & 1;
             u32 rs = (word >> 16) & 31, rt = word & 31, op = (word >> 12) & 3;
-            u64 *slot8 = (u64 *)RAM(w.gpa);
+            u64 *slot8 = (u64 *)RAM(w.gpa & ~7ULL);
             u32 *slot4 = (u32 *)RAM(w.gpa);
             u64 v = rs == 31 ? 0 : c->x[rs];
             if (!wide) v = (u32)v;
-            u64 old;
-            if (wide)
+            u64 old, next, old64 = 0, next64 = 0;
+            bool has64 = !is_nonpae32();
+            if (wide) {
                 old = op == 0 ? __atomic_fetch_add(slot8, v, __ATOMIC_SEQ_CST) :
                     op == 1 ? __atomic_fetch_and(slot8, ~v, __ATOMIC_SEQ_CST) :
                     op == 2 ? __atomic_fetch_xor(slot8, v, __ATOMIC_SEQ_CST) :
                               __atomic_fetch_or(slot8, v, __ATOMIC_SEQ_CST);
-            else
+                next = op == 0 ? old + v : op == 1 ? old & ~v : op == 2 ? old ^ v : old | v;
+                old64 = old;
+                next64 = next;
+            } else if (!is_nonpae32()) {
+                u32 shift = (w.gpa & 4ULL) ? 32u : 0u;
+                u64 mask32 = 0xFFFFFFFFULL << shift;
+                u32 v32 = (u32)v;
+                u64 cur64 = __atomic_load_n(slot8, __ATOMIC_RELAXED);
+                for (;;) {
+                    u32 cur32 = (u32)(cur64 >> shift);
+                    u32 nxt32 = op == 0 ? cur32 + v32 : op == 1 ? cur32 & ~v32 : op == 2 ? cur32 ^ v32 : cur32 | v32;
+                    u64 want64 = (cur64 & ~mask32) | ((u64)nxt32 << shift);
+                    if (__atomic_compare_exchange_n(slot8, &cur64, want64, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                        old = cur32;
+                        next = nxt32;
+                        old64 = cur64;
+                        next64 = want64;
+                        break;
+                    }
+                }
+            } else {
                 old = op == 0 ? __atomic_fetch_add(slot4, (u32)v, __ATOMIC_SEQ_CST) :
                     op == 1 ? __atomic_fetch_and(slot4, ~(u32)v, __ATOMIC_SEQ_CST) :
                     op == 2 ? __atomic_fetch_xor(slot4, (u32)v, __ATOMIC_SEQ_CST) :
                               __atomic_fetch_or(slot4, (u32)v, __ATOMIC_SEQ_CST);
-            u64 next = op == 0 ? old + v : op == 1 ? old & ~v : op == 2 ? old ^ v : old | v;
-            if (!wide) next = (u32)next;
+                next = (u32)(op == 0 ? old + v : op == 1 ? old & ~v : op == 2 ? old ^ v : old | v);
+            }
             mmu_observe_store(wide ? 3 : 2, old, next);
             if (next != old) {
-                bool demand_fill = !is_nonpae32() && c->hybrid && c->cpl == 0 && wide && !(old & X_P) &&
-                    (next & X_P) && !(next & 0x000FFF0000000000ULL) && (next & X_ADDR) >= 0x1000ULL && (next & X_ADDR) < c->ram_size;
+                bool demand_fill = !me->retain_n && has64 && c->hybrid && c->cpl == 0 && !(old64 & X_P) &&
+                    (next64 & X_P) && !(next64 & 0x000FFF0000000000ULL) && (next64 & X_ADDR) >= 0x1000ULL && (next64 & X_ADDR) < c->ram_size;
                 if (!demand_fill) {
-                    bool exec_same = false;
-                    if (!is_nonpae32()) {
-                        if (wide) {
-                            exec_same = ((old ^ next) & (X_P | X_US | X_NX | X_ADDR)) == 0 && (next & X_P) && !(next & X_NX) &&
-                                        !((old & X_A) && !(next & X_A));
-                        } else if (c->hybrid && !(w.gpa & 7) && ((old ^ next) & (X_P | X_US | 0xFFFFF000ULL)) == 0 && (next & X_P) &&
-                                   !((old & X_A) && !(next & X_A))) {
-                            u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
-                            exec_same = (full & X_P) && !(full & X_NX);
-                        }
-                    }
-                    me->pt_old = old;
-                    me->pt_old_valid = wide && !is_legacy32();
-                    pt_slot_changed_impl(w.gpa & ~7ULL, false, exec_same);
+                    bool exec_same = has64 && ((old64 ^ next64) & (X_P | X_US | X_NX | X_ADDR)) == 0 &&
+                                     (next64 & X_P) && !(next64 & X_NX) && !((old64 & X_A) && !(next64 & X_A));
+                    me->pt_old = old64;
+                    me->pt_old_valid = has64 && !is_legacy32();
+                    pt_slot_changed_ex(w.gpa & ~7ULL, false, exec_same, has64, old64, next64);
                 }
             }
             if (rt != 31)
@@ -6525,7 +6873,14 @@ static void handle_data_abort(bool lower) {
             break_cont_group(slot, &desc[pool_index(slot)], true);
             old = *slot;
         }
-        *slot = (w.gpa & ~0xfffULL) | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | AP_RW;
+        u64 gpa = w.gpa & ~0xfffULL;
+        if ((old & 1) && (old & PTE_ADDR) != gpa) {
+            if ((old & AP_RO) == AP_RW)
+                rmap_remove(old & PTE_ADDR, slot);
+            *slot = old & PTE_X_MARK;
+            tlbi_va(view_asid(c->view), far);
+        }
+        *slot = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | AP_RW;
         tlbi_va(view_asid(c->view), far);
         pt_step_slot = w.gpa | 1;
         pt_step_pte = slot;
@@ -7238,20 +7593,27 @@ static u64 next_boundary_pc(u64 pc) {
     if (in_rep_stub(pc))
         return 0;
     BlockEntry *b = find_block(pc);
-    if (!b)
+    if (!b || !b->map_count)
         return 0;
     PcMap *m = (PcMap *)PRIV(OFF_PCMAP) + b->map_off;
     u32 word = (u32)((pc - (PRIV_VA + OFF_CC)) >> 2) - b->arm_off;
-    u32 best = 0;
-    for (u32 i = 0; i < b->map_count; i++) {
-        if (m[i].arm_word <= word)
-            best = i;
-        else
-            break;
+    u32 next_idx;
+    if (word < m[0].arm_word) {
+        // Block entry SMP nop (word == 0, m[0].arm_word == 1): stop at the first x86 instruction, not the second.
+        next_idx = 0;
+    } else {
+        u32 best = 0;
+        for (u32 i = 0; i < b->map_count; i++) {
+            if (m[i].arm_word <= word)
+                best = i;
+            else
+                break;
+        }
+        if (m[best].arm_word == word || best + 1 >= b->map_count)
+            return 0;
+        next_idx = best + 1;
     }
-    if (m[best].arm_word == word || best + 1 >= b->map_count)
-        return 0;
-    u64 target = (PRIV_VA + OFF_CC) + ((u64)b->arm_off + m[best + 1].arm_word) * 4;
+    u64 target = (PRIV_VA + OFF_CC) + ((u64)b->arm_off + m[next_idx].arm_word) * 4;
     if (target <= pc || target - pc > 256)
         return 0;
     for (u64 a = pc; a < target; a += 4) {
@@ -7482,8 +7844,10 @@ static void do_syscall(void) {
     set_mode_ring_fast(0, false);
     u64 lstar = c->lstar;
     u64 arm = 0;
-    if (!c->tr_flushed && me->lstar_arm && me->lstar_view == c->view && me->lstar_rip == lstar &&
-        me->lstar_cr3 == views[c->view].cr3 && *(u32 *)me->lstar_arm != 0 && *(u32 *)me->lstar_arm != (0xD4000001u | SVC_DEAD << 5)) {
+    u32 rgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
+    if (!c->tr_flushed && me->lstar_arm && me->lstar_view == c->view && me->lstar_rgen == rgen &&
+        me->lstar_rip == lstar && me->lstar_cr3 == views[c->view].cr3 &&
+        *(u32 *)me->lstar_arm != 0 && *(u32 *)me->lstar_arm != (0xD4000001u | SVC_DEAD << 5)) {
         arm = me->lstar_arm;
     } else {
         bool prev_ev = event_delivered;
@@ -7491,6 +7855,7 @@ static void do_syscall(void) {
         arm = translate_here(lstar, 0, 0, false);
         if (!event_delivered && !c->tr_flushed && arm) {
             me->lstar_view = c->view;
+            me->lstar_rgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
             me->lstar_cr3 = views[c->view].cr3;
             me->lstar_rip = lstar;
             me->lstar_arm = arm;
@@ -7516,8 +7881,10 @@ static void do_sysenter(void) {
     set_mode_ring_fast(0, leg32);
     u64 eip = leg32 ? (u32)c->sysenter_eip : c->sysenter_eip;
     u64 arm = 0;
-    if (!c->tr_flushed && me->sysenter_arm && me->sysenter_view == c->view && me->sysenter_rip == eip &&
-        me->sysenter_cr3 == views[c->view].cr3 && *(u32 *)me->sysenter_arm != 0 && *(u32 *)me->sysenter_arm != (0xD4000001u | SVC_DEAD << 5)) {
+    u32 rgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
+    if (!c->tr_flushed && me->sysenter_arm && me->sysenter_view == c->view && me->sysenter_rgen == rgen &&
+        me->sysenter_rip == eip && me->sysenter_cr3 == views[c->view].cr3 &&
+        *(u32 *)me->sysenter_arm != 0 && *(u32 *)me->sysenter_arm != (0xD4000001u | SVC_DEAD << 5)) {
         arm = me->sysenter_arm;
     } else {
         bool prev_ev = event_delivered;
@@ -7525,6 +7892,7 @@ static void do_sysenter(void) {
         arm = translate_here(eip, 0, 0, false);
         if (!event_delivered && !c->tr_flushed && arm) {
             me->sysenter_view = c->view;
+            me->sysenter_rgen = __atomic_load_n(&views[c->view].rs_gen, __ATOMIC_ACQUIRE);
             me->sysenter_cr3 = views[c->view].cr3;
             me->sysenter_rip = eip;
             me->sysenter_arm = arm;

@@ -918,7 +918,7 @@ public final class Engine {
             } else if kind == SVC_LOOKUP_MISS {
                 tr_hash_insert(view, rip, result.arm)
             } else if site != 0 {
-                if !cacheWasReset { tr_link(site, kind, result.arm, result.key) } // or the site is in the old cache
+                if !cacheWasReset { tr_link(site, kind, result.arm, result.key, rip) } // or the site is in the old cache
                 tr_hash_insert(view, rip, result.arm) // so the next site with this target links in the monitor
             }
         case Int(HC_SMC):

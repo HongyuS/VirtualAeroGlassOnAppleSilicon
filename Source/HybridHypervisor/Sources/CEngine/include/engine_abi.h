@@ -150,7 +150,7 @@ typedef struct {
     uint64_t rip; // 0 empty, 1 tombstone, else guest rip (atomic release/acquire)
     uint64_t arm; // target ARM VA in Part 0 code cache
     uint64_t key; // shared domain key
-    uint64_t pad;
+    uint64_t seq; // 64-bit seqlock: even = quiescent, odd = writer mutating slot
 } SharedHashEntry;
 
 // RAM alias, EL1 only: x86 GPA + RAM_ALIAS_VA reaches guest RAM for the monitor's walker.
@@ -613,6 +613,18 @@ typedef struct {
     // Architectural vulnerability immunity & speculation control MSRs (EL1 fast path, 0 TCG fallback). Append-only.
     uint64_t msr_arch_capabilities;
     uint64_t msr_spec_ctrl;
+    // Higher-level (L1/L2/L3) PT write classification & fast-path telemetry. Append-only.
+    // stat_pt_high_class[level - 1][cls]: level 1=PD, 2=PDPT, 3=PML4;
+    //   0: live-to-live preserved (sw/A/D-nonleaf/RW-upgrade, skipped KILL_PT_TABLE)
+    //   1: live-to-live RW-clear or 2M/1G PS=1 D-clear (AP_RW->AP_RO downgrade, skipped KILL_PT_TABLE)
+    //   2: live-to-live PFN/ADDR changed (real remap -> KILL_PT_TABLE)
+    //   3: live-to-live PS changed (2M/1G split/collapse -> KILL_PT_TABLE)
+    //   4: live-to-live US or NX changed (-> KILL_PT_TABLE)
+    //   5: present -> non-present (unmap/teardown -> KILL_PT_TABLE)
+    //   6: unknown old value (sub-64b/split/retain -> KILL_PT_TABLE)
+    uint64_t stat_pt_high_class[3][7];
+    uint64_t stat_pt_sw_lockfree;
+    uint64_t stat_view_forget_skip;
 } EngineCtx;
 
 #define MON_FP_RES_X87_BIT    1

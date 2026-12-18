@@ -850,9 +850,11 @@ static void stub_lit(u64 target) {
 
 #define MAX_L1_MISS 64
 typedef struct {
+    u32 *cbz_rip;
     u32 *cbz0;
     u32 *cbz_base;
     u32 *cbnz_tag;
+    u32 *cbnz_recheck;
     u32 *br_site;
     bool is_call;
     bool is_hash_inline;
@@ -861,7 +863,7 @@ static L1MissSite l1_miss[MAX_L1_MISS];
 static int l1_miss_count;
 
 // Inline 64K view-hash fast probe matching _stub_lookup (keeps per-site br/blr for Apple indirect BTB
-// and enforces the M3/M4 address-dependent code_gen/code_synced ISB check).
+// and enforces tear-free key->arm->key address-dependent ordering + M3/M4 code_gen ISB check).
 static L1MissSite *emit_inline_hash_probe(bool is_call) {
     _Static_assert(HASH_ENTRIES == (1ULL << 16), "inline hash probe assumes 64K hash table");
     tr_ad_cache_forget();
@@ -869,18 +871,29 @@ static L1MissSite *emit_inline_hash_probe(bool is_call) {
     m->is_call = is_call;
     m->is_hash_inline = true;
     m->br_site = NULL;
+    m->cbnz_recheck = NULL;
+    m->cbz_rip = tr_cc;
+    cbz(0, 1, S0, 0);                                                   // cbz x16, L_miss (rip==0 must never match empty slot with stale arm)
     bool need_sync = ctx_ptr->vcpu_count > 1;
     if (need_sync)
         ldst(1, 8, S4, (Addr){.base = CTX, .imm = CTX_CODE_SYNCED_OFFSET});
     logic_sh(1, 2, 0, S1, S0, S0, 1, 16);                               // eor x17, x16, x16, lsr #16
     add_ext(1, 0, 0, S3, R_HASH, S1, 1, 4);                             // add x23, x19, w17, uxth #4
-    E(0xA9400000u | (u32)S2 << 10 | (u32)S3 << 5 | (u32)AD);            // ldp x20, x22, [x23]
-    logic_reg(1, 2, 0, S3, AD, S0);                                     // eor x23, x20, x16
-    m->cbnz_tag = tr_cc;
-    cbz(1, 1, S3, 0);                                                   // cbnz x23, L_miss
-    m->cbz0 = tr_cc;
-    cbz(0, 1, S2, 0);                                                   // cbz x22, L_miss
     if (need_sync) {
+        ldst(1, 8, AD, (Addr){.base = S3, .imm = 0});                   // ldr x20, [x23]
+        logic_reg(1, 2, 0, AD, AD, S0);                                 // eor x20, x20, x16
+        m->cbnz_tag = tr_cc;
+        cbz(1, 1, AD, 0);                                               // cbnz x20, L_miss
+        add_reg(1, 0, 0, S3, S3, AD, 0);                                // add x23, x23, x20 (addr dep key -> arm)
+        ldst(1, 8, S2, (Addr){.base = S3, .imm = 8});                   // ldr x22, [x23, #8]
+        m->cbz0 = tr_cc;
+        cbz(0, 1, S2, 0);                                               // cbz x22, L_miss
+        logic_reg(1, 2, 0, AD, S2, S2);                                 // eor x20, x22, x22 (addr dep arm -> key2)
+        add_reg(1, 0, 0, AD, S3, AD, 0);                                // add x20, x23, x20
+        ldst(1, 8, AD, (Addr){.base = AD, .imm = 0});                   // ldr x20, [x20]
+        logic_reg(1, 2, 0, AD, AD, S0);                                 // eor x20, x20, x16
+        m->cbnz_recheck = tr_cc;
+        cbz(1, 1, AD, 0);                                               // cbnz x20, L_miss
         logic_reg(1, 2, 0, S3, S2, S2);                                 // address dependency on x22
         add_reg(1, 0, 0, S3, CTX, S3, 0);
         ldst(1, 8, S1, (Addr){.base = S3, .imm = CTX_CODE_GEN_OFFSET});
@@ -888,6 +901,12 @@ static L1MissSite *emit_inline_hash_probe(bool is_call) {
         m->cbz_base = tr_cc;
         cbz(1, 1, S3, 0);                                               // cbnz x23, L_miss
     } else {
+        E(0xA9400000u | (u32)S2 << 10 | (u32)S3 << 5 | (u32)AD);        // ldp x20, x22, [x23]
+        logic_reg(1, 2, 0, S3, AD, S0);                                 // eor x23, x20, x16
+        m->cbnz_tag = tr_cc;
+        cbz(1, 1, S3, 0);                                               // cbnz x23, L_miss
+        m->cbz0 = tr_cc;
+        cbz(0, 1, S2, 0);                                               // cbz x22, L_miss
         m->cbz_base = NULL;
     }
     return m;
@@ -901,6 +920,8 @@ static void emit_indirect_tail(void) {
         m->is_call = false;
         m->is_hash_inline = false;
         m->br_site = NULL;
+        m->cbz_rip = NULL;
+        m->cbnz_recheck = NULL;
         m->cbz0 = tr_cc;
         cbz(0, 1, S0, 0);
         Addr al1 = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, l1_cache_va)};
@@ -1224,6 +1245,8 @@ static void emit_control(const Insn *in, int idx, int live_after) {
                 L1MissSite *m = &l1_miss[l1_miss_count++];
                 m->is_call = true;
                 m->is_hash_inline = false;
+                m->cbz_rip = NULL;
+                m->cbnz_recheck = NULL;
                 m->cbz0 = tr_cc;
                 cbz(0, 1, S0, 0);
                 Addr al1 = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, l1_cache_va)};
@@ -7218,9 +7241,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             b_rel((int)(l1_miss[i].br_site - tr_cc));
         else
             br(S2);
+        if (l1_miss[i].cbz_rip)
+            fix(l1_miss[i].cbz_rip, 0, stub);
         fix(l1_miss[i].cbz0, 0, stub);
         if (l1_miss[i].cbz_base)
             fix(l1_miss[i].cbz_base, 0, stub);
+        if (l1_miss[i].cbnz_recheck)
+            fix(l1_miss[i].cbnz_recheck, 0, stub);
         fix(l1_miss[i].cbnz_tag, 0, stub);
     }
     for (int k = 0; k < stack_run_count; k++) {
@@ -7298,8 +7325,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         hb->registered = true;
     }
     __sync_synchronize();
-    ctx_ptr->block_count = hblock_count[0];
-    ctx_ptr->block_count_private = hblock_count[1];
+    __atomic_store_n(&ctx_ptr->block_count, hblock_count[0], __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx_ptr->block_count_private, hblock_count[1], __ATOMIC_RELEASE);
     cc_cursor[cur_part] = tr_cc;
     sys_icache_invalidate(start, (u8 *)tr_cc - (u8 *)start);
     code_published();
@@ -8009,7 +8036,13 @@ static void shared_hash_insert(u32 key, u64 rip, u64 arm) {
     for (u32 n = 0; n < SHARED_HASH_ENTRIES; n++, h = (h + 1) & (u32)(SHARED_HASH_ENTRIES - 1)) {
         u64 erip = t[h].rip;
         if (erip == rip && t[h].key == key) {
-            __atomic_store_n(&t[h].arm, arm, __ATOMIC_RELEASE);
+            if (t[h].arm != arm) {
+                u64 s = t[h].seq;
+                __atomic_store_n(&t[h].seq, s + 1ULL, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                __atomic_store_n(&t[h].arm, arm, __ATOMIC_RELAXED);
+                __atomic_store_n(&t[h].seq, s + 2ULL, __ATOMIC_RELEASE);
+            }
             return;
         }
         if (erip == 1 && tomb == ~0u)
@@ -8024,9 +8057,13 @@ static void shared_hash_insert(u32 key, u64 rip, u64 arm) {
                     return;
                 shared_hash_used++;
             }
-            t[h].arm = arm;
-            t[h].key = key;
+            u64 s = t[h].seq;
+            __atomic_store_n(&t[h].seq, s + 1ULL, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            __atomic_store_n(&t[h].arm, arm, __ATOMIC_RELAXED);
+            __atomic_store_n(&t[h].key, key, __ATOMIC_RELAXED);
             __atomic_store_n(&t[h].rip, rip, __ATOMIC_RELEASE);
+            __atomic_store_n(&t[h].seq, s + 2ULL, __ATOMIC_RELEASE);
             return;
         }
     }
@@ -8138,20 +8175,22 @@ void tr_lookup_tail(uint64_t site, uint64_t target) {
     }
 }
 
-void tr_link(uint64_t site, int kind, uint64_t arm, int key) {
+void tr_link(uint64_t site, int kind, uint64_t arm, int key, uint64_t target) {
     u32 *s = cc_host(site);
     // A link is forever, so it may only join blocks of one domain: a chain from shared code into one view's code would be wrong in the next.
     // PFN-shared user blocks only share guaranteed mappings within a single 4 KiB page; cross-page transfers use tr_lookup_tail.
     HostBlock *from = block_at((u32)(s - cc_base));
     HostBlock *to = block_at((u32)(cc_host(arm) - cc_base));
-    bool same_domain = from && (int)from->view == key &&
-        (!IS_KEY_PFN_USER(key) || (to && (from->rip & ~0xfffULL) == (to->rip & ~0xfffULL)));
     u32 was = *s;
-    if (site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // a dead block's entry may have come back: that site runs on as it is
-        return;
+    bool valid_site = (kind == SVC_CALL)
+                          ? ((was & 0xFC000000u) == 0x94000000u)
+                          : ((was & 0xFFE0001Fu) == 0xD4000001u);
+    if (site == arm || !valid_site || !to || cc_base + to->entry_word != cc_host(arm) || to->rip != target)
+        return; // revived/mismatched entry or invalid call/jump site: run on as it is
+    bool same_domain = from && (int)from->view == key &&
+        (!IS_KEY_PFN_USER(key) || (from->rip & ~0xfffULL) == (to->rip & ~0xfffULL));
     if (from && !same_domain && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
-        if (to)
-            tr_lookup_tail(site, to->rip);
+        tr_lookup_tail(site, to->rip);
         return;
     }
     if (!same_domain)
@@ -8163,9 +8202,6 @@ void tr_link(uint64_t site, int kind, uint64_t arm, int key) {
         int arm_part = (u32)(cc_host(arm) - cc_base) >= CC_PART2_WORD;
         if (part != arm_part)
             return;
-        HostBlock *to = block_at((u32)(cc_host(arm) - cc_base));
-        if (to && cc_base + to->entry_word != cc_host(arm))
-            to = NULL;
         u32 *isl = get_or_alloc_island(cc_bank(s), to, arm);
         if (!isl)
             return;
@@ -8211,11 +8247,13 @@ static inline u32 view_hash_slot(u64 rip) {
 static u32 hash_slots_used[MAX_VIEWS];
 static bool hash_has_part1[MAX_VIEWS];
 
-// Keys only: another vCPU may be reading a slot, and a key it has seen stays good with the address beside it, if only for a block that may be dead by now, which is safe to enter.
+// Keys only: another vCPU may be reading a slot. Release-zeroing every key followed by a seq_cst fence
+// ensures concurrent readers' post-load key re-check observes 0 before any subsequent arm overwrite.
 static void hash_empty(int view) {
     u64 *t = hash_table(view);
     for (u32 i = 0; i < HASH_ENTRIES; i++)
-        t[i * 2] = 0;
+        __atomic_store_n(&t[i * 2], 0ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     hash_has_part1[view] = false;
 }
 
@@ -8277,8 +8315,9 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
         if (key == rip) {
             if (t[h * 2 + 1] != arm) {
                 __atomic_store_n(&t[h * 2], 1ULL, __ATOMIC_RELEASE);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 l1_cache_invalidate_rip(rip);
-                t[h * 2 + 1] = arm;
+                __atomic_store_n(&t[h * 2 + 1], arm, __ATOMIC_RELAXED);
                 __atomic_store_n(&t[h * 2], rip, __ATOMIC_RELEASE);
             }
             return;
@@ -8286,11 +8325,13 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
         if (key == 1 && tombstone == ~0u)
             tombstone = h; // not yet: rip may be further on, and two entries for it would outlive a kill
         if (key == 0) {
-            if (tombstone != ~0u)
+            if (tombstone != ~0u) {
                 h = tombstone;
-            else
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            } else {
                 hash_slots_used[view]++;
-            t[h * 2 + 1] = arm;
+            }
+            __atomic_store_n(&t[h * 2 + 1], arm, __ATOMIC_RELAXED);
             __atomic_store_n(&t[h * 2], rip, __ATOMIC_RELEASE);
             return;
         }
@@ -8336,7 +8377,7 @@ static void hash_remove(int view, u64 rip) {
         if (key == 0)
             return;
         if (key == rip) {
-            t[h * 2] = 1; // tombstone: nonzero and never a valid target of a lookup that matters
+            __atomic_store_n(&t[h * 2], 1ULL, __ATOMIC_RELEASE); // tombstone: nonzero and never a valid target of a lookup that matters
             l1_cache_invalidate_rip(rip);
             return;
         }
@@ -8354,7 +8395,7 @@ static void hash_remove_profiled(int view, u64 rip) {
         if (key == 0)
             break;
         if (key == rip) {
-            t[h * 2] = 1;
+            __atomic_store_n(&t[h * 2], 1ULL, __ATOMIC_RELEASE);
             l1_cache_invalidate_rip(rip);
             removed = 1;
             break;
@@ -8377,7 +8418,7 @@ static void hash_remove_entry(int view, u64 rip, u64 arm, bool sample) {
             break;
         if (key == rip) {
             if (t[h * 2 + 1] == arm) {
-                t[h * 2] = 1;
+                __atomic_store_n(&t[h * 2], 1ULL, __ATOMIC_RELEASE);
                 l1_cache_invalidate_rip(rip);
                 removed = 1;
             }
@@ -8404,7 +8445,11 @@ static void invalidate_shared_hashes(u32 idx, bool sample) {
             if (!erip)
                 break;
             if (erip == hb->rip && st[sh].key == hb->view) {
-                __atomic_store_n(&st[sh].rip, 1, __ATOMIC_RELEASE);
+                u64 s = st[sh].seq;
+                __atomic_store_n(&st[sh].seq, s + 1ULL, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                __atomic_store_n(&st[sh].rip, 1ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&st[sh].seq, s + 2ULL, __ATOMIC_RELEASE);
                 break;
             }
         }

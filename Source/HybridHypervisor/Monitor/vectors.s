@@ -306,10 +306,18 @@ _stub_lookup:
     eor x17, x16, x16, lsr #16
     and w17, w17, #HASH_MASK
 1:  add x23, x19, x17, lsl #4
-    ldp x20, x22, [x23]
-    eor x23, x20, x16
-    cbnz x23, 3f
+    ldr x20, [x23]
+    cbz x20, 2f
+    eor x20, x20, x16
+    cbnz x20, 3f
+    add x23, x23, x20 // addr dep: order arm load after key load
+    ldr x22, [x23, #8]
     cbz x22, 2f // a matching key whose value isn't there (or x16==0 hitting an empty slot): let the monitor resolve it, never branch to 0
+    // Re-read key via address dependency on arm (pairs with writer's release tombstone/0 + seq_cst fence).
+    eor x20, x22, x22
+    ldr x20, [x23, x20]
+    eor x20, x20, x16
+    cbnz x20, 2f
     // A hit may be code another vCPU or the host published after this vCPU last
     // synchronized. Only its own ISB makes its fetch of that code current: Apple M3
     // (H15) cores otherwise run instructions fetched before the write. The host
@@ -325,8 +333,7 @@ _stub_lookup:
 4:  str x17, [x18, #CTX_CODE_SYNCED]
     isb
     ret
-3:  cbz x20, 2f
-    add w17, w17, #1
+3:  add w17, w17, #1
     and w17, w17, #HASH_MASK
     b 1b
 2:  b _stub_lookup_shared
@@ -552,10 +559,28 @@ Lshared_probe:
     ldr w22, [x22, #16]
     eor w22, w22, w20
     cbnz w22, 7f
-    add x22, x23, x22
-    add x22, x22, x17, lsl #5
-    ldr x22, [x22, #8]
+    // Candidate match: take a 64-bit seqlock snapshot (seq1 -> rip -> key -> arm -> seq2)
+    // via address dependencies so concurrent tombstone/reuse never returns a torn or ABA arm.
+    add x23, x23, x17, lsl #5
+    ldr x17, [x23, #24]
+    tbnz x17, #0, 9f
+    eor x22, x17, x17
+    add x23, x23, x22
+    ldr x22, [x23]
+    eor x22, x22, x16
+    cbnz x22, 9f
+    add x23, x23, x22
+    ldr w22, [x23, #16]
+    eor w22, w22, w20
+    cbnz w22, 9f
+    add x23, x23, x22
+    ldr x22, [x23, #8]
     cbz x22, 9f
+    eor x20, x22, x22
+    add x23, x23, x20
+    ldr x20, [x23, #24]
+    eor x20, x20, x17
+    cbnz x20, 9f
     // Synchronize instruction fetch on H15/M3 cores via address dependency on x22.
     eor x23, x22, x22
     add x23, x18, x23
@@ -583,10 +608,12 @@ _stub_lookup_l1:
     eor x17, x16, x16, lsr #16
     and w17, w17, #HASH_MASK
 1:  add x23, x19, x17, lsl #4
-    ldp x20, x22, [x23]
+    ldr x20, [x23]
     cbz x20, 2f
     eor x20, x20, x16
     cbnz x20, 3f
+    add x23, x23, x20 // addr dep: order arm load after key load
+    ldr x22, [x23, #8]
     cbz x22, 2f
     eor x20, x22, x22
     ldr x20, [x23, x20]

@@ -130,39 +130,54 @@ int main(void) {
     }
     assert(*entry1 == orig_first);
 
-    // 4. Simulate Engine.swift calling tr_link(site=entry, kind=SVC_DIRECT, arm=entry, key=r2.key).
-    tr_link(r1.arm, SVC_DIRECT, r2.arm, r2.key);
+    // 4. Simulate Engine.swift calling tr_link(site=entry, kind=SVC_DIRECT, arm=entry, key=r2.key, rip1).
+    tr_link(r1.arm, SVC_DIRECT, r2.arm, r2.key, rip1);
     if (*entry1 != orig_first || tr_stats().call_tails != call_tails_before) {
         fprintf(stderr, "FAIL: tr_link corrupted revived entry: word=0x%08x (orig 0x%08x), call_tails=%llu\n",
                 *entry1, orig_first, (unsigned long long)tr_stats().call_tails);
         return 1;
     }
 
-    // 5. Defense-in-depth: even if tr_link() is called with a mismatched key on site==arm
-    //    or with kind==SVC_DIRECT on an already-revived BL entry word, it MUST NOT smash *entry1.
-    tr_link(r1.arm, SVC_DIRECT, r1.arm, 0);
+    // 5. Defense-in-depth: even if tr_link() is called with a mismatched key on site==arm,
+    //    or with kind==SVC_DIRECT on an already-revived BL entry word, or with a mismatched target RIP,
+    //    or with kind==SVC_CALL on a non-BL opcode, it MUST NOT smash *entry1.
+    tr_link(r1.arm, SVC_DIRECT, r1.arm, 0, rip1);
     if (*entry1 != orig_first || tr_stats().call_tails != call_tails_before) {
         fprintf(stderr, "FAIL: tr_link self-link guard failed (word=0x%08x)\n", *entry1);
         return 1;
     }
-    tr_link(r1.arm, SVC_DIRECT, r_v2.arm, r_v2.key);
+    tr_link(r1.arm, SVC_DIRECT, r_v2.arm, r_v2.key, rip2);
     if (*entry1 != orig_first || tr_stats().call_tails != call_tails_before) {
         fprintf(stderr, "FAIL: tr_link revived non-SVC entry guard failed (word=0x%08x)\n", *entry1);
         return 1;
     }
 
-    // 6. Positive control: a STILL-DEAD block (*entry == WORD_DEAD) hit from another domain
-    //    with arm != site SHOULD still receive a cross-domain jump tail (`b tail`, 0x14......).
+    // 6. Target RIP mismatch & invalid SVC_CALL site opcode rejection.
     killed = tr_invalidate_frame(TEST_CODE_GPA, KILL_DEVICE_MOVED);
     assert(killed >= 1 && *entry1 == WORD_DEAD);
     uint64_t jump_tails_before = tr_stats().jump_tails;
-    tr_link(r1.arm, SVC_DIRECT, r_v2.arm, r_v2.key);
+    // Mismatched target RIP on a dead site must be rejected.
+    tr_link(r1.arm, SVC_DIRECT, r_v2.arm, r_v2.key, rip2 + 1);
+    if (*entry1 != WORD_DEAD || tr_stats().jump_tails != jump_tails_before) {
+        fprintf(stderr, "FAIL: tr_link target RIP mismatch guard failed (word=0x%08x)\n", *entry1);
+        return 1;
+    }
+    // SVC_CALL on a non-BL (SVC_DEAD) site must be rejected.
+    tr_link(r1.arm, SVC_CALL, r_v2.arm, r_v2.key, rip2);
+    if (*entry1 != WORD_DEAD || tr_stats().call_tails != call_tails_before) {
+        fprintf(stderr, "FAIL: tr_link SVC_CALL non-BL opcode guard failed (word=0x%08x)\n", *entry1);
+        return 1;
+    }
+
+    // 7. Positive control: a STILL-DEAD block (*entry == WORD_DEAD) hit from another domain
+    //    with arm != site and exact target RIP SHOULD still receive a cross-domain jump tail (`b tail`, 0x14......).
+    tr_link(r1.arm, SVC_DIRECT, r_v2.arm, r_v2.key, rip2);
     if ((*entry1 & 0xFC000000u) != 0x14000000u || tr_stats().jump_tails != jump_tails_before + 1) {
         fprintf(stderr, "FAIL: legitimate cross-domain dead-entry jump tail broken (word=0x%08x)\n", *entry1);
         return 1;
     }
 
-    printf("ALL 6/6 reuse_dead_block + tr_link regression tests PASS\n");
+    printf("ALL 7/7 reuse_dead_block + tr_link regression tests PASS\n");
     munmap(g_ram, TEST_RAM_BYTES);
     munmap(g_priv, PRIV_SIZE);
     return 0;
