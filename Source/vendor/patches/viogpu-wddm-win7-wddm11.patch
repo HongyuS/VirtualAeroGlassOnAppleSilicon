@@ -343,7 +343,7 @@ index b859e3b..bc81f5d 100644
  // Per-submission DMA private data.  The KMD's build-phase DDIs and the D3D12
  // DDI's SubmitCommandCb (virtual contexts) both carry the command `body` by
 diff --git a/viogpu3d/driver.cpp b/viogpu3d/driver.cpp
-index 6057bae..874ede4 100644
+index 6057bae..6f4bb63 100644
 --- a/viogpu3d/driver.cpp
 +++ b/viogpu3d/driver.cpp
 @@ -37,6 +37,7 @@
@@ -594,7 +594,16 @@ index 6057bae..874ede4 100644
  
      if (!NT_SUCCESS(Status))
      {
-@@ -459,13 +606,23 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
+@@ -451,7 +598,7 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
+ 
+     // WDDMv2 packs the physical adapter index into the high word.
+     NodeOrdinal = DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinal);
+-    if (NodeOrdinal >= 1)
++    if (NodeOrdinal >= VIOGPU_NODE_COUNT)
+     {
+         return STATUS_INVALID_PARAMETER;
+     }
+@@ -459,13 +606,25 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
      // Zero the WHOLE out-struct: dxgkrnl appends FriendlyName to the node
      // name (RtlAppendUnicodeStringToString) and an uninitialized array
      // here is a kernel AV (bugcheck 0x7E during adapter init).
@@ -602,24 +611,28 @@ index 6057bae..874ede4 100644
 +    // WDDM 1.3 (Win8.1) supplies a 72-byte DXGKARG_GETNODEMETADATA ending at
 +    // Flags (GpuMmuSupported / IoMmuSupported were appended in WDDM 2.0);
 +    // zeroing or writing past Flags on Win8.1 corrupts dxgkrnl's caller buffer.
++    // Per WDDM spec, FriendlyName is left as an empty NULL-terminated string
++    // for standard EngineType values (3D, Copy).
 +#ifdef VIOGPU_WIN8
 +    RtlZeroMemory(pGetNodeMetadata, FIELD_OFFSET(DXGKARG_GETNODEMETADATA, Flags) + sizeof(pGetNodeMetadata->Flags));
-+    pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
-+    pGetNodeMetadata->Flags.Value = 0;
+     pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+     pGetNodeMetadata->Flags.Value = 0;
+-    // A GpuMmu adapter whose only node claims no GpuMmu leaves VidMm
+-    // with an inconsistent node description.
 +#else
 +    RtlZeroMemory(pGetNodeMetadata,
 +                  FIELD_OFFSET(DXGKARG_GETNODEMETADATA, IoMmuSupported) + sizeof(pGetNodeMetadata->IoMmuSupported));
-     pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
-     pGetNodeMetadata->Flags.Value = 0;
-     // A GpuMmu adapter whose only node claims no GpuMmu leaves VidMm
-     // with an inconsistent node description.
++    pGetNodeMetadata->EngineType = (NodeOrdinal == 0) ? DXGK_ENGINE_TYPE_3D : DXGK_ENGINE_TYPE_COPY;
++    pGetNodeMetadata->Flags.Value = 0;
++    // Every GpuMmu execution node must claim GpuMmuSupported = TRUE so VidMm
++    // keeps a consistent node description across nodes.
      pGetNodeMetadata->GpuMmuSupported = TRUE;
      pGetNodeMetadata->IoMmuSupported = FALSE;
 +#endif
  
      return STATUS_SUCCESS;
  };
-@@ -550,7 +707,17 @@ VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOC
+@@ -550,7 +709,17 @@ VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOC
                   ("<---> %s VioGpu (%p) is being called when not active!\n", __FUNCTION__, pAdapter));
          return STATUS_UNSUCCESSFUL;
      }
@@ -638,7 +651,7 @@ index 6057bae..874ede4 100644
  }
  
  NTSTATUS
-@@ -564,7 +731,9 @@ VioGpu3DDescribeAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_DESCRIBEA
+@@ -564,7 +733,9 @@ VioGpu3DDescribeAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_DESCRIBEA
      VioGpuAllocation *pAllocation = VioGpuAllocation::FromHandle(pDescribeAllocation->hAllocation);
      VIOGPU_ASSERT_CHK(pAllocation != NULL);
  
@@ -649,7 +662,7 @@ index 6057bae..874ede4 100644
  }
  
  NTSTATUS
-@@ -578,7 +747,13 @@ VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCAT
+@@ -578,7 +749,13 @@ VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCAT
      VioGpuDevice *pDxContext = VioGpuDevice::FromHandle(hDevice);
      VIOGPU_ASSERT_CHK(pDxContext != NULL);
  
@@ -664,7 +677,7 @@ index 6057bae..874ede4 100644
  }
  
  NTSTATUS
-@@ -608,6 +783,7 @@ VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_DESTROY
+@@ -608,6 +785,7 @@ VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_DESTROY
      PAGED_CODE();
      UNREFERENCED_PARAMETER(hAdapter);
      VIOGPU_ASSERT_CHK(pDestroyAllocation != NULL);
@@ -672,7 +685,7 @@ index 6057bae..874ede4 100644
  
      for (ULONG i = 0; i < pDestroyAllocation->NumAllocations; i++)
      {
-@@ -642,7 +818,12 @@ VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
+@@ -642,7 +820,12 @@ VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
      UNREFERENCED_PARAMETER(hAdapter);
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
@@ -686,7 +699,7 @@ index 6057bae..874ede4 100644
  }
  
  NTSTATUS
-@@ -655,6 +836,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -655,6 +838,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s operation=%d\n", __FUNCTION__, pBuildPagingBuffer->Operation));
@@ -694,7 +707,7 @@ index 6057bae..874ede4 100644
  
      // Paging DMA buffers are recycled with their private-data area.  A cookie
      // left by a buffer that was built but never submitted still names a live
-@@ -782,17 +964,85 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -782,17 +966,85 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
              }
          case DXGK_OPERATION_TRANSFER:
              {
@@ -790,7 +803,7 @@ index 6057bae..874ede4 100644
                  return STATUS_SUCCESS;
              }
          case DXGK_OPERATION_READ_PHYSICAL:
-@@ -999,20 +1249,14 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -999,20 +1251,14 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
      };
  }
  
@@ -814,7 +827,7 @@ index 6057bae..874ede4 100644
      return STATUS_SUCCESS;
  }
  
-@@ -1021,13 +1265,8 @@ APIENTRY
+@@ -1021,13 +1267,8 @@ APIENTRY
  VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_RELEASESWIZZLINGRANGE *pReleaseSwizzlingRange)
  {
      PAGED_CODE();
@@ -830,7 +843,7 @@ index 6057bae..874ede4 100644
      return STATUS_SUCCESS;
  }
  #endif
-@@ -1052,6 +1291,7 @@ VioGpu3DPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH *pPatch)
+@@ -1052,6 +1293,7 @@ VioGpu3DPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH *pPatch)
          // retired by the SubmitCommand that follows this call.
          return STATUS_SUCCESS;
      }
@@ -838,7 +851,7 @@ index 6057bae..874ede4 100644
      return pAdapter->commander.Patch(pPatch);
  };
  
-@@ -1076,11 +1316,21 @@ VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMA
+@@ -1076,11 +1318,21 @@ VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMA
          // See VioGpu3DPatch: an error here is a guaranteed 0x119 bugcheck, so
          // the packet is dropped and its fence retired instead.
          pAdapter->CompleteFenceWithoutWork(pSubmitCommand->SubmissionFenceId,
@@ -861,7 +874,7 @@ index 6057bae..874ede4 100644
  };
  #pragma code_seg(pop)
  
-@@ -1108,7 +1358,8 @@ VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *p
+@@ -1108,7 +1360,8 @@ VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *p
          return STATUS_NO_MEMORY;
      }
      pCreateDevice->hDevice = pDevice->ToHandle();
@@ -871,7 +884,7 @@ index 6057bae..874ede4 100644
  
      return STATUS_SUCCESS;
  }
-@@ -1120,6 +1371,7 @@ VioGpu3DDestroyDevice(_In_ VOID *pDeviceContext)
+@@ -1120,6 +1373,7 @@ VioGpu3DDestroyDevice(_In_ VOID *pDeviceContext)
      PAGED_CODE();
      DbgPrint(TRACE_LEVEL_FATAL, ("---> %s 0x%p\n", __FUNCTION__, pDeviceContext));
  
@@ -879,7 +892,7 @@ index 6057bae..874ede4 100644
      VioGpuDevice *pDxContext = VioGpuDevice::FromHandle(pDeviceContext);
  
      if (pDxContext)
-@@ -1162,19 +1414,19 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
+@@ -1162,19 +1416,19 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
      pCreateContext->ContextInfo.AllocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
      pCreateContext->ContextInfo.PatchLocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
  
@@ -908,7 +921,7 @@ index 6057bae..874ede4 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1186,6 +1438,7 @@ VioGpu3DDdiDestroyContext(_In_ CONST HANDLE hContext)
+@@ -1186,6 +1440,7 @@ VioGpu3DDdiDestroyContext(_In_ CONST HANDLE hContext)
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
  
@@ -916,7 +929,7 @@ index 6057bae..874ede4 100644
      UNREFERENCED_PARAMETER(hContext);
  
      return STATUS_SUCCESS;
-@@ -1210,7 +1463,7 @@ VioGpu3DCreateProcess(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEPROCESS
+@@ -1210,7 +1465,7 @@ VioGpu3DCreateProcess(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEPROCESS
      // page table behind it -- nothing dereferences GPU VAs in the
      // rendering-bypass model.
      VIOGPU_WDDM2_PROCESS *pProcess = (VIOGPU_WDDM2_PROCESS *)
@@ -925,7 +938,7 @@ index 6057bae..874ede4 100644
      if (pProcess == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s failed to allocate process struct\n", __FUNCTION__));
-@@ -1321,7 +1574,19 @@ VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT *pPresent)
+@@ -1321,7 +1576,19 @@ VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT *pPresent)
      VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hContext);
      VIOGPU_ASSERT_CHK(pDevice != NULL);
  
@@ -946,7 +959,7 @@ index 6057bae..874ede4 100644
  }
  
  NTSTATUS
-@@ -1334,9 +1599,25 @@ VioGpu3DRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRender)
+@@ -1334,9 +1601,25 @@ VioGpu3DRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRender)
      VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hContext);
      VIOGPU_ASSERT_CHK(pDevice != NULL);
  
@@ -972,7 +985,7 @@ index 6057bae..874ede4 100644
  NTSTATUS
  APIENTRY
  VioGpu3DStopDeviceAndReleasePostDisplayOwnership(_In_ VOID *pDeviceContext,
-@@ -1386,7 +1667,9 @@ VioGpu3DRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
+@@ -1386,7 +1669,9 @@ VioGpu3DRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -983,7 +996,7 @@ index 6057bae..874ede4 100644
  }
  
  NTSTATUS
-@@ -1462,7 +1745,9 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
+@@ -1462,7 +1747,9 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -994,7 +1007,7 @@ index 6057bae..874ede4 100644
  }
  
  NTSTATUS
-@@ -1480,7 +1765,8 @@ VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *
+@@ -1480,7 +1767,8 @@ VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -1004,7 +1017,7 @@ index 6057bae..874ede4 100644
  }
  
  NTSTATUS
-@@ -1532,6 +1818,7 @@ VioGpu3DDdiControlInterrupt(_In_ CONST HANDLE hAdapter,
+@@ -1532,6 +1820,7 @@ VioGpu3DDdiControlInterrupt(_In_ CONST HANDLE hAdapter,
      UNREFERENCED_PARAMETER(InterruptType);
      UNREFERENCED_PARAMETER(EnableInterrupt);
  
@@ -1012,13 +1025,17 @@ index 6057bae..874ede4 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1540,14 +1827,58 @@ APIENTRY
+@@ -1540,13 +1829,49 @@ APIENTRY
  VioGpu3DDdiGetScanLine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_GETSCANLINE *pGetScanLine)
  {
      PAGED_CODE();
 -    UNREFERENCED_PARAMETER(hAdapter);
  
-+#if defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8)
+-    // virtio-gpu has no per-line scanout model. Report always-in-vblank
+-    // with ScanLine 0; DWM and present-statistics callers treat that as
+-    // "vblank just occurred, proceed."
+-    pGetScanLine->InVerticalBlank = TRUE;
+-    pGetScanLine->ScanLine = 0;
 +    VioGpuAdapter *pAdapter = reinterpret_cast<VioGpuAdapter *>(hAdapter);
 +    D3DDDI_RATIONAL rate = {60, 1};
 +    CURRENT_MODE mode = {};
@@ -1051,6 +1068,7 @@ index 6057bae..874ede4 100644
 +        pGetScanLine->InVerticalBlank = FALSE;
 +        pGetScanLine->ScanLine = line;
 +    }
++#if defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8)
 +    static LONG s_scanLogs = 0;
 +    if (InterlockedIncrement(&s_scanLogs) <= 5)
 +        VioGpuComLog("[viogpu3d] GetScanLine vb=%u line=%u vactive=%u rate=%u/%u\n",
@@ -1059,20 +1077,11 @@ index 6057bae..874ede4 100644
 +                     vactive,
 +                     rate.Numerator,
 +                     rate.Denominator);
-+    return STATUS_SUCCESS;
-+#else
-+    UNREFERENCED_PARAMETER(hAdapter);
-     // virtio-gpu has no per-line scanout model. Report always-in-vblank
-     // with ScanLine 0; DWM and present-statistics callers treat that as
-     // "vblank just occurred, proceed."
-     pGetScanLine->InVerticalBlank = TRUE;
-     pGetScanLine->ScanLine = 0;
-     return STATUS_SUCCESS;
 +#endif
+     return STATUS_SUCCESS;
  }
  
- // END: Paged Code
-@@ -1593,9 +1924,28 @@ NTSTATUS VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
+@@ -1593,9 +1918,28 @@ NTSTATUS VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
  
      pAdapter->vidpn.SetVidPnSourceAddress(pSetVidPnSourceAddress);
@@ -1101,7 +1110,7 @@ index 6057bae..874ede4 100644
  
  VOID VioGpu3DResetDevice(_In_ VOID *pDeviceContext)
  {
-@@ -1668,6 +2018,7 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
+@@ -1668,6 +2012,7 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
                __FUNCTION__, pPreemptCommand->PreemptionFenceId,
                pPreemptCommand->NodeOrdinal, pPreemptCommand->EngineOrdinal));
  
@@ -1109,7 +1118,7 @@ index 6057bae..874ede4 100644
      pAdapter->ReportDmaPreempted(pPreemptCommand->PreemptionFenceId,
                                   pPreemptCommand->NodeOrdinal,
                                   pPreemptCommand->EngineOrdinal);
-@@ -1715,7 +2066,12 @@ VioGpu3DDdiCalibrateGpuClock(_In_ CONST HANDLE hAdapter,
+@@ -1715,7 +2060,12 @@ VioGpu3DDdiCalibrateGpuClock(_In_ CONST HANDLE hAdapter,
      LARGE_INTEGER frequency;
      LARGE_INTEGER counter = KeQueryPerformanceCounter(&frequency);
  
@@ -1123,16 +1132,33 @@ index 6057bae..874ede4 100644
      pClockCalibration->GpuFrequency = (ULONGLONG)frequency.QuadPart;
      pClockCalibration->GpuClockCounter = (ULONGLONG)counter.QuadPart;
      pClockCalibration->CpuClockCounter = (ULONGLONG)counter.QuadPart;
-@@ -1747,7 +2103,7 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
+@@ -1746,8 +2096,8 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
+ 
      VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
-     pCurrentFence->CurrentFence = InterlockedOr(&pAdapter->m_LastCompletedFenceId, 0);
+-    pCurrentFence->CurrentFence = InterlockedOr(&pAdapter->m_LastCompletedFenceId, 0);
 -
-+    WIN7_TRACE("QueryCurFence -> %u", pCurrentFence->CurrentFence);
++    pCurrentFence->CurrentFence = (UINT)InterlockedOr(&pAdapter->NodeState(pCurrentFence->NodeOrdinal).LastCompletedFenceId, 0);
++    WIN7_TRACE("QueryCurFence node=%u -> %u", pCurrentFence->NodeOrdinal, pCurrentFence->CurrentFence);
      return STATUS_SUCCESS;
  };
  
-@@ -1780,6 +2136,28 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
+@@ -1764,10 +2114,10 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
+     }
+ 
+     // LastAbortedFenceId is [out] and must be written or the scheduler reads
+-    // an uninitialised id.  There is one node here, so an engine reset is the
+-    // adapter-wide fence sync-up: everything submitted is declared
+-    // aborted/complete and the node is ready for new packets.
+-    UINT syncedTo = pAdapter->ResetFenceStateFromTimeout();
++    // an uninitialised id.  Sync this node's fence bookkeeping up to its last
++    // submission so everything submitted on it is declared aborted/complete
++    // and the node is ready for new packets without disturbing other nodes.
++    UINT syncedTo = pAdapter->ResetNodeFenceState(pResetEngine->NodeOrdinal);
+     pResetEngine->LastAbortedFenceId = syncedTo;
+ 
+     DbgPrint(TRACE_LEVEL_ERROR,
+@@ -1780,6 +2130,28 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
      return STATUS_SUCCESS;
  };
  
@@ -1161,7 +1187,23 @@ index 6057bae..874ede4 100644
  NTSTATUS
  APIENTRY
  VioGpu3DDdiQueryEngineStatus(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYENGINESTATUS *pQueryEngineStatus)
-@@ -1829,6 +2207,7 @@ NTSTATUS
+@@ -1816,9 +2188,12 @@ VioGpu3DDdiCollectDbgInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COLLECT
+         VioGpuAdapter *adapter = VioGpuAdapter::FromHandle(hAdapter);
+         if (adapter)
+         {
+-            DbgPrint(TRACE_LEVEL_ERROR,
+-                     ("<---> %s fence submitted=%d completed=%d\n", __FUNCTION__,
+-                      adapter->m_LastSubmittedFenceId, adapter->m_LastCompletedFenceId));
++            for (UINT n = 0; n < VIOGPU_NODE_COUNT; n++)
++            {
++                DbgPrint(TRACE_LEVEL_ERROR,
++                         ("<---> %s node=%u fence submitted=%d completed=%d\n", __FUNCTION__, n,
++                          adapter->m_Nodes[n].LastSubmittedFenceId, adapter->m_Nodes[n].LastCompletedFenceId));
++            }
+         }
+     }
+ 
+@@ -1829,13 +2204,17 @@ NTSTATUS
  APIENTRY
  VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
  {
@@ -1169,6 +1211,19 @@ index 6057bae..874ede4 100644
      VioGpuAdapter *adapter = VioGpuAdapter::FromHandle(hAdapter);
  
      if (adapter)
+     {
+-        DbgPrint(TRACE_LEVEL_ERROR,
+-                 ("<---> %s fence submitted=%d completed=%d\n", __FUNCTION__,
+-                  adapter->m_LastSubmittedFenceId, adapter->m_LastCompletedFenceId));
++        for (UINT n = 0; n < VIOGPU_NODE_COUNT; n++)
++        {
++            DbgPrint(TRACE_LEVEL_ERROR,
++                     ("<---> %s node=%u fence submitted=%d completed=%d\n", __FUNCTION__, n,
++                      adapter->m_Nodes[n].LastSubmittedFenceId, adapter->m_Nodes[n].LastCompletedFenceId));
++        }
+ 
+         // Sync the fence bookkeeping up to the last submission.  Without this
+         // the watermark stays stuck below it after the timeout -- dxgkrnl's
 diff --git a/viogpu3d/driver.h b/viogpu3d/driver.h
 index d56e93b..ae82556 100644
 --- a/viogpu3d/driver.h
@@ -1380,7 +1435,7 @@ index 0f0ba41..f304477 100644
    </ItemGroup>
    <!-- INF lines for the optional user-mode files. A substitution without a
 diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp
-index 76bd030..745f7eb 100644
+index 76bd030..f6be613 100644
 --- a/viogpu3d/viogpu_adapter.cpp
 +++ b/viogpu3d/viogpu_adapter.cpp
 @@ -41,7 +41,7 @@
@@ -1392,7 +1447,457 @@ index 76bd030..745f7eb 100644
  C_ASSERT(sizeof(VIOGPU_RES_INFO_REQ) == 104);
  C_ASSERT(sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE) == 204);
  C_ASSERT(sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX) == 212);
-@@ -588,7 +588,12 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -88,10 +88,11 @@ struct FENCE_REPORT_CONTEXT
+     UINT Engine;
+     BOOLEAN Raised;
+     // Set when this call acked a pending preempt: the caller releases the
+-    // commander, which discards queued packets with ids <= DropThrough.
++    // commander for this node, which discards queued packets with ids <= DropThrough.
+     BOOLEAN PreemptAcked;
++    UINT PreemptFenceId;
+     UINT DropThrough;
+-    // Preempt request: the highest fence id the commander has started.
++    // Preempt request: the highest fence id the commander has started on this node.
+     UINT PreemptTarget;
+     // Engine reset: deferred monitored-fence writes dropped from the
+     // defer list (dxgkrnl re-owns their packets); the caller completes
+@@ -102,22 +103,23 @@ struct FENCE_REPORT_CONTEXT
+     LIST_ENTRY Ready;
+ };
+ 
+-static void MFenceDeferWriteReadyLocked(VioGpuAdapter *a, LIST_ENTRY *done);
+-static void PreemptAckLocked(VioGpuAdapter *a, FENCE_REPORT_CONTEXT *ctx);
++static void MFenceDeferWriteReadyLocked(VioGpuAdapter::NODE_FENCE_STATE *ns, LIST_ENTRY *done);
++static void PreemptAckLocked(VioGpuAdapter::NODE_FENCE_STATE *ns, FENCE_REPORT_CONTEXT *ctx);
+ 
+ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
+ {
+     FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
+     VioGpuAdapter *a = ctx->pAdapter;
++    VioGpuAdapter::NODE_FENCE_STATE *ns = &a->NodeState(ctx->Node);
+     DXGKRNL_INTERFACE *dxgk = ctx->pDxgk;
+ 
+-    const LONG last = a->m_LastCompletedFenceId;
++    const LONG last = ns->LastCompletedFenceId;
+     if ((LONG)(ctx->FenceId - (UINT)last) <= 0)
+     {
+         ctx->Raised = FALSE; // duplicate/regressing
+         return TRUE;
+     }
+-    const LONG skipThrough = a->m_PreemptSkipThroughFenceId;
++    const LONG skipThrough = ns->PreemptSkipThroughFenceId;
+     if ((LONG)(ctx->FenceId - (UINT)skipThrough) <= 0)
+     {
+         ctx->Raised = FALSE; // dxgkrnl re-owned this packet at preempt ack
+@@ -125,9 +127,9 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
+     }
+     // Completion-contiguity window: record this id and raise only the highest
+     // contiguously-completed one.  Node fence ids are dense (dxgkrnl
+-    // increments per submission), so byte i of m_Win marks
+-    // (m_WinBase + 1 + i) complete.
+-    UINT off = ctx->FenceId - a->m_WinBase;
++    // increments per submission on this node), so byte i of ns->Win marks
++    // (ns->WinBase + 1 + i) complete.
++    UINT off = ctx->FenceId - ns->WinBase;
+     if ((LONG)off <= 0)
+     {
+         ctx->Raised = FALSE; // at/behind the window base: duplicate
+@@ -138,15 +140,15 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
+         // Window overflow (>256 in-flight submissions): degrade to the
+         // pre-window watermark jump rather than wedge.  Loud -- a jump can
+         // falsely complete a parked gate.
+-        RtlZeroMemory(a->m_Win, sizeof(a->m_Win));
+-        a->m_WinBase = ctx->FenceId;
+-        a->m_LastCompletedFenceId = (LONG)ctx->FenceId;
++        RtlZeroMemory(ns->Win, sizeof(ns->Win));
++        ns->WinBase = ctx->FenceId;
++        ns->LastCompletedFenceId = (LONG)ctx->FenceId;
+     }
+     else
+     {
+-        a->m_Win[off - 1] = 1;
++        ns->Win[off - 1] = 1;
+         UINT adv = 0;
+-        while (adv < VioGpuAdapter::VIOGPU_FENCE_WINDOW && a->m_Win[adv])
++        while (adv < VioGpuAdapter::VIOGPU_FENCE_WINDOW && ns->Win[adv])
+         {
+             adv++;
+         }
+@@ -155,96 +157,96 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
+             ctx->Raised = FALSE; // recorded; an earlier id is still pending
+             return TRUE;
+         }
+-        RtlMoveMemory(a->m_Win, a->m_Win + adv, VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv);
+-        RtlZeroMemory(a->m_Win + (VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv), adv);
+-        a->m_WinBase += adv;
+-        if ((LONG)(a->m_WinBase - (UINT)a->m_LastCompletedFenceId) <= 0)
++        RtlMoveMemory(ns->Win, ns->Win + adv, VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv);
++        RtlZeroMemory(ns->Win + (VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv), adv);
++        ns->WinBase += adv;
++        if ((LONG)(ns->WinBase - (UINT)ns->LastCompletedFenceId) <= 0)
+         {
+             ctx->Raised = FALSE;
+             return TRUE;
+         }
+-        a->m_LastCompletedFenceId = (LONG)a->m_WinBase;
++        ns->LastCompletedFenceId = (LONG)ns->WinBase;
+     }
+ 
+     // Publish every fence value the new watermark covers BEFORE telling
+     // dxgkrnl the packet completed: the DPC the interrupt queues can wake
+     // a waiter that reads the fence memory immediately.
+-    MFenceDeferWriteReadyLocked(a, &ctx->Ready);
++    MFenceDeferWriteReadyLocked(ns, &ctx->Ready);
+ 
+     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
+     interrupt.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+-    interrupt.DmaCompleted.SubmissionFenceId = (UINT)a->m_LastCompletedFenceId;
++    interrupt.DmaCompleted.SubmissionFenceId = (UINT)ns->LastCompletedFenceId;
+     interrupt.DmaCompleted.NodeOrdinal = ctx->Node;
+     interrupt.DmaCompleted.EngineOrdinal = ctx->Engine;
+     dxgk->DxgkCbNotifyInterrupt(dxgk->DeviceHandle, &interrupt);
+     dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
+     ctx->Raised = TRUE;
+ 
+-    // The last packet the commander started has now completed: everything
+-    // still queued is preemptible.
+-    if (a->m_PreemptPending &&
+-        (LONG)((UINT)a->m_LastCompletedFenceId - a->m_PreemptTargetFenceId) >= 0)
++    // The last packet the commander started on this node has now completed:
++    // everything still queued on this node is preemptible.
++    if (ns->PreemptPending &&
++        (LONG)((UINT)ns->LastCompletedFenceId - ns->PreemptTargetFenceId) >= 0)
+     {
+-        PreemptAckLocked(a, ctx);
++        PreemptAckLocked(ns, ctx);
+     }
+     return TRUE;
+ }
+ 
+-// Ack the pending preempt.  Interrupt lock held; the watermark has reached
+-// the target, so every id at or below it has executed and completed and
+-// every id above it is queued unstarted -- those are what dxgkrnl re-owns
+-// and resubmits under newer ids.  Report the true watermark, then jump the
+-// contiguity window past everything submitted so the re-owned ids (which
+-// never complete under their original numbers) cannot pin it, and squash
+-// any stray original-id completion.
+-static void PreemptAckLocked(VioGpuAdapter *a, FENCE_REPORT_CONTEXT *ctx)
++// Ack the pending preempt on this node.  Interrupt lock held; the watermark
++// has reached the target, so every id at or below it has executed and
++// completed and every id above it is queued unstarted -- those are what
++// dxgkrnl re-owns and resubmits under newer ids.  Report the true watermark,
++// then jump the contiguity window past everything submitted on this node so
++// the re-owned ids (which never complete under their original numbers) cannot
++// pin it, and squash any stray original-id completion.
++static void PreemptAckLocked(VioGpuAdapter::NODE_FENCE_STATE *ns, FENCE_REPORT_CONTEXT *ctx)
+ {
+     DXGKRNL_INTERFACE *dxgk = ctx->pDxgk;
+-    const UINT lastCompleted = (UINT)a->m_LastCompletedFenceId;
+-    const UINT lastSubmitted = (UINT)a->m_LastSubmittedFenceId;
++    const UINT lastCompleted = (UINT)ns->LastCompletedFenceId;
++    const UINT lastSubmitted = (UINT)ns->LastSubmittedFenceId;
+ 
+-    a->m_PreemptPending = FALSE;
+-    a->m_PreemptSkipThroughFenceId = (LONG)lastSubmitted;
+-    RtlZeroMemory(a->m_Win, sizeof(a->m_Win));
+-    if ((LONG)(lastSubmitted - a->m_WinBase) > 0)
++    ns->PreemptPending = FALSE;
++    ns->PreemptSkipThroughFenceId = (LONG)lastSubmitted;
++    RtlZeroMemory(ns->Win, sizeof(ns->Win));
++    if ((LONG)(lastSubmitted - ns->WinBase) > 0)
+     {
+-        a->m_WinBase = lastSubmitted;
++        ns->WinBase = lastSubmitted;
+     }
+-    if ((LONG)(a->m_WinBase - (UINT)a->m_LastCompletedFenceId) > 0)
++    if ((LONG)(ns->WinBase - (UINT)ns->LastCompletedFenceId) > 0)
+     {
+-        a->m_LastCompletedFenceId = (LONG)a->m_WinBase;
++        ns->LastCompletedFenceId = (LONG)ns->WinBase;
+     }
+     // Nothing above the target ever ran, so no deferred write is newer than
+     // the watermark; this only publishes leftovers of the completed set.
+-    MFenceDeferWriteReadyLocked(a, &ctx->Ready);
++    MFenceDeferWriteReadyLocked(ns, &ctx->Ready);
+ 
+     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
+     interrupt.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
+-    interrupt.DmaPreempted.PreemptionFenceId = a->m_PreemptFenceId;
++    interrupt.DmaPreempted.PreemptionFenceId = ns->PreemptFenceId;
+     interrupt.DmaPreempted.LastCompletedFenceId = lastCompleted;
+-    interrupt.DmaPreempted.NodeOrdinal = a->m_PreemptNode;
+-    interrupt.DmaPreempted.EngineOrdinal = a->m_PreemptEngine;
++    interrupt.DmaPreempted.NodeOrdinal = ctx->Node;
++    interrupt.DmaPreempted.EngineOrdinal = ns->PreemptEngine;
+     dxgk->DxgkCbNotifyInterrupt(dxgk->DeviceHandle, &interrupt);
+     dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
+     ctx->PreemptAcked = TRUE;
++    ctx->PreemptFenceId = ns->PreemptFenceId;
+     ctx->DropThrough = lastSubmitted;
+ }
+ 
+ static BOOLEAN ReportPreemptedSyncRoutine(PVOID ctx_void)
+ {
+     FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
+-    VioGpuAdapter *a = ctx->pAdapter;
++    VioGpuAdapter::NODE_FENCE_STATE *ns = &ctx->pAdapter->NodeState(ctx->Node);
+ 
+-    a->m_PreemptPending = TRUE;
+-    a->m_PreemptFenceId = ctx->FenceId;
+-    a->m_PreemptNode = ctx->Node;
+-    a->m_PreemptEngine = ctx->Engine;
+-    a->m_PreemptTargetFenceId = ctx->PreemptTarget;
++    ns->PreemptPending = TRUE;
++    ns->PreemptFenceId = ctx->FenceId;
++    ns->PreemptEngine = ctx->Engine;
++    ns->PreemptTargetFenceId = ctx->PreemptTarget;
+ 
+-    if ((LONG)((UINT)a->m_LastCompletedFenceId - a->m_PreemptTargetFenceId) >= 0)
++    if ((LONG)((UINT)ns->LastCompletedFenceId - ns->PreemptTargetFenceId) >= 0)
+     {
+-        // Nothing executing: ack now.
+-        PreemptAckLocked(a, ctx);
++        // Nothing executing on this node: ack now.
++        PreemptAckLocked(ns, ctx);
+     }
+     ctx->Raised = ctx->PreemptAcked;
+     return TRUE;
+@@ -253,45 +255,46 @@ static BOOLEAN ReportPreemptedSyncRoutine(PVOID ctx_void)
+ static BOOLEAN ResetFenceStateSyncRoutine(PVOID ctx_void)
+ {
+     FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
+-    VioGpuAdapter *a = ctx->pAdapter;
++    VioGpuAdapter::NODE_FENCE_STATE *ns = &ctx->pAdapter->NodeState(ctx->Node);
+ 
+     // Same shape as the preempt ack, minus the interrupt: after a reset
+-    // dxgkrnl owns every packet it submitted, so declare them all complete,
+-    // squash their in-flight original-id completions (the host can still
+-    // answer for work we can no longer match), and re-base the contiguity
+-    // window on the new watermark.
+-    a->m_PreemptSkipThroughFenceId = a->m_LastSubmittedFenceId;
+-    RtlZeroMemory(a->m_Win, sizeof(a->m_Win));
+-    a->m_WinBase = (UINT)a->m_LastSubmittedFenceId;
+-    a->m_LastCompletedFenceId = a->m_LastSubmittedFenceId;
+-    // A preempt still pending is moot: dxgkrnl reset the engine instead of
+-    // waiting for the ack.  Nothing is dropped -- everything queued reads as
+-    // aborted-and-complete to dxgkrnl and executes as before.
+-    if (a->m_PreemptPending)
+-    {
+-        a->m_PreemptPending = FALSE;
++    // dxgkrnl owns every packet it submitted on this node, so declare them
++    // all complete, squash their in-flight original-id completions (the host
++    // can still answer for work we can no longer match), and re-base the
++    // contiguity window on the new watermark.
++    ns->PreemptSkipThroughFenceId = ns->LastSubmittedFenceId;
++    RtlZeroMemory(ns->Win, sizeof(ns->Win));
++    ns->WinBase = (UINT)ns->LastSubmittedFenceId;
++    ns->LastCompletedFenceId = ns->LastSubmittedFenceId;
++    // A preempt still pending on this node is moot: dxgkrnl reset the engine
++    // instead of waiting for the ack.  Nothing is dropped -- everything queued
++    // reads as aborted-and-complete to dxgkrnl and executes as before.
++    if (ns->PreemptPending)
++    {
++        ns->PreemptPending = FALSE;
+         ctx->PreemptAcked = TRUE;
+         ctx->DropThrough = 0;
+     }
+ 
+     // Deferred monitored-fence writes belong to packets dxgkrnl re-owns:
+-    // drop them without writing, exactly as the preempt path does.  The
+-    // caller completes their packets so the commander can drain.
+-    while (!IsListEmpty(&a->m_MFenceDeferList))
++    // drop them without writing, exactly as the preempt path does.
++    while (!IsListEmpty(&ns->MFenceDeferList))
+     {
+-        InsertTailList(&ctx->Dropped, RemoveHeadList(&a->m_MFenceDeferList));
++        InsertTailList(&ctx->Dropped, RemoveHeadList(&ns->MFenceDeferList));
+     }
+ 
+-    ctx->FenceId = (UINT)a->m_LastCompletedFenceId;
++    ctx->FenceId = (UINT)ns->LastCompletedFenceId;
+     ctx->Raised = TRUE;
+     return TRUE;
+ }
+ 
+-UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
++UINT VioGpuAdapter::ResetNodeFenceState(UINT node)
+ {
++    const UINT clampedNode = ClampNodeOrdinal(node);
+     FENCE_REPORT_CONTEXT ctx = {};
+     ctx.pAdapter = this;
+     ctx.pDxgk = &m_DxgkInterface;
++    ctx.Node = clampedNode;
+     InitializeListHead(&ctx.Dropped);
+     InitializeListHead(&ctx.Ready);
+     BOOLEAN bRet;
+@@ -299,9 +302,9 @@ UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
+                                                ResetFenceStateSyncRoutine, &ctx, 0, &bRet);
+     if (ctx.PreemptAcked)
+     {
+-        // Resume the held commander; DropThrough 0 discards nothing (id 0
+-        // is never a submission).
+-        commander.PreemptRelease(0);
++        // Resume the held node; DropThrough 0 discards nothing (id 0 is
++        // never a submission).
++        commander.PreemptRelease(clampedNode, 0);
+     }
+     while (!IsListEmpty(&ctx.Dropped))
+     {
+@@ -312,13 +315,28 @@ UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
+     return ctx.FenceId;
+ }
+ 
++UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
++{
++    UINT syncedNode0 = 0;
++    for (UINT n = 0; n < VIOGPU_NODE_COUNT; n++)
++    {
++        UINT synced = ResetNodeFenceState(n);
++        if (n == 0)
++        {
++            syncedNode0 = synced;
++        }
++    }
++    return syncedNode0;
++}
++
+ BOOLEAN VioGpuAdapter::ReportDmaCompleted(UINT fenceId, UINT node, UINT engine)
+ {
++    const UINT clampedNode = ClampNodeOrdinal(node);
+     FENCE_REPORT_CONTEXT ctx = {};
+     ctx.pAdapter = this;
+     ctx.pDxgk = &m_DxgkInterface;
+     ctx.FenceId = fenceId;
+-    ctx.Node = node;
++    ctx.Node = clampedNode;
+     ctx.Engine = engine;
+     InitializeListHead(&ctx.Dropped);
+     InitializeListHead(&ctx.Ready);
+@@ -336,25 +354,26 @@ BOOLEAN VioGpuAdapter::ReportDmaCompleted(UINT fenceId, UINT node, UINT engine)
+     if (ctx.PreemptAcked)
+     {
+         DbgPrint(TRACE_LEVEL_ERROR,
+-                 ("<---> %s preempt fence %u ACKED at completed=%u (re-owned through %u)\n",
+-                  __FUNCTION__, m_PreemptFenceId, fenceId, ctx.DropThrough));
+-        commander.PreemptRelease(ctx.DropThrough);
++                 ("<---> %s node=%u preempt fence %u ACKED at completed=%u (re-owned through %u)\n",
++                  __FUNCTION__, clampedNode, ctx.PreemptFenceId, fenceId, ctx.DropThrough));
++        commander.PreemptRelease(clampedNode, ctx.DropThrough);
+     }
+     return ctx.Raised;
+ }
+ 
+ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engine)
+ {
+-    // Hold the commander first, so no further packet starts executing
+-    // after the target is read.
++    const UINT clampedNode = ClampNodeOrdinal(node);
++    // Hold this node on the commander first, so no further packet starts
++    // executing after the target is read.
+     UINT target = 0;
+-    commander.PreemptHold(&target);
++    commander.PreemptHold(clampedNode, &target);
+ 
+     FENCE_REPORT_CONTEXT ctx = {};
+     ctx.pAdapter = this;
+     ctx.pDxgk = &m_DxgkInterface;
+     ctx.FenceId = preemptFenceId;
+-    ctx.Node = node;
++    ctx.Node = clampedNode;
+     ctx.Engine = engine;
+     ctx.PreemptTarget = target;
+     InitializeListHead(&ctx.Dropped);
+@@ -371,22 +390,23 @@ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engi
+     if (ctx.PreemptAcked)
+     {
+         DbgPrint(TRACE_LEVEL_ERROR,
+-                 ("<---> %s preempt fence %u ACKED immediately (idle; re-owned through %u)\n",
+-                  __FUNCTION__, preemptFenceId, ctx.DropThrough));
+-        commander.PreemptRelease(ctx.DropThrough);
++                 ("<---> %s node=%u preempt fence %u ACKED immediately (idle; re-owned through %u)\n",
++                  __FUNCTION__, clampedNode, preemptFenceId, ctx.DropThrough));
++        commander.PreemptRelease(clampedNode, ctx.DropThrough);
+     }
+     else
+     {
+         DbgPrint(TRACE_LEVEL_ERROR,
+-                 ("<---> %s preempt fence %u PENDING until fence %u completes\n",
+-                  __FUNCTION__, preemptFenceId, target));
++                 ("<---> %s node=%u preempt fence %u PENDING until fence %u completes\n",
++                  __FUNCTION__, clampedNode, preemptFenceId, target));
+     }
+ }
+ 
+ void VioGpuAdapter::CompleteFenceWithoutWork(UINT fenceId, UINT node, UINT engine)
+ {
+-    InterlockedExchange(&m_LastSubmittedFenceId, (LONG)fenceId);
+-    ReportDmaCompleted(fenceId, node, engine);
++    const UINT clampedNode = ClampNodeOrdinal(node);
++    InterlockedExchange(&NodeState(clampedNode).LastSubmittedFenceId, (LONG)fenceId);
++    ReportDmaCompleted(fenceId, clampedNode, engine);
+ }
+ 
+ NTSTATUS VioGpuAdapter::NotifyInterrupt(DXGKARGCB_NOTIFY_INTERRUPT_DATA *interruptData, BOOL triggerDpc)
+@@ -439,16 +459,13 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
+     KeInitializeSpinLock(&m_MFenceMapLock);
+     m_Id = g_InstanceId++;
+     m_PendingWorks = 0;
+-    // Pool memory is NOT zeroed, and the vsync fence echo reports these
+-    // as completed ids from the first tick.
+-    m_LastCompletedFenceId = 0;
+-    m_PreemptSkipThroughFenceId = 0;
+-    m_LastSubmittedFenceId = 0;
+-    m_PreemptPending = FALSE;
+-    m_PreemptFenceId = 0;
+-    m_PreemptNode = 0;
+-    m_PreemptEngine = 0;
+-    m_PreemptTargetFenceId = 0;
++    // Pool memory is NOT zeroed, and the vsync/query paths read per-node
++    // fence state from the first tick.
++    RtlZeroMemory(m_Nodes, sizeof(m_Nodes));
++    for (UINT i = 0; i < VIOGPU_MAX_NODES; i++)
++    {
++        InitializeListHead(&m_Nodes[i].MFenceDeferList);
++    }
+     KeInitializeEvent(&m_ConfigUpdateEvent, SynchronizationEvent, FALSE);
+     m_bStopWorkThread = FALSE;
+     m_pWorkThread = NULL;
+@@ -475,7 +492,6 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
+     KeInitializeSpinLock(&m_GateLock);
+     InitializeListHead(&m_GateList);
+     InitializeListHead(&m_PresentWaitList);
+-    InitializeListHead(&m_MFenceDeferList);
+     // Parked-gate deadline scan.  Started here and cancelled in the
+     // destructor; an empty-list pass is a spinlock acquire + list-head check
+     // every period, which is noise.
+@@ -527,15 +543,18 @@ VioGpuAdapter::~VioGpuAdapter(void)
+         w->Cb(w->Ctx, NULL, NULL);
+         delete w;
+     }
+-    while (!IsListEmpty(&m_MFenceDeferList))
++    for (UINT i = 0; i < VIOGPU_MAX_NODES; i++)
+     {
+-        MFENCE_DEFER *d = CONTAINING_RECORD(RemoveHeadList(&m_MFenceDeferList), MFENCE_DEFER, Entry);
+-        // Teardown: no further completions are coming, so write now
+-        // (waiters get their values) before the mappings go away.
+-        *d->Kva = d->Value;
+-        KeMemoryBarrier();
+-        MFenceMapUnpin(d->Phys);
+-        delete d;
++        while (!IsListEmpty(&m_Nodes[i].MFenceDeferList))
++        {
++            MFENCE_DEFER *d = CONTAINING_RECORD(RemoveHeadList(&m_Nodes[i].MFenceDeferList), MFENCE_DEFER, Entry);
++            // Teardown: no further completions are coming, so write now
++            // (waiters get their values) before the mappings go away.
++            *d->Kva = d->Value;
++            KeMemoryBarrier();
++            MFenceMapUnpin(d->Phys);
++            delete d;
++        }
+     }
+     MFenceMapRelease();
+     m_Id = 0;
+@@ -588,7 +607,12 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
      VIOGPU_ASSERT(pDxgkInterface != NULL);
      VIOGPU_ASSERT(pNumberOfViews != NULL);
      VIOGPU_ASSERT(pNumberOfChildren != NULL);
@@ -1406,7 +1911,7 @@ index 76bd030..745f7eb 100644
  
      Status = m_DxgkInterface.DxgkCbGetDeviceInformation(m_DxgkInterface.DeviceHandle, &m_DeviceInfo);
      if (!NT_SUCCESS(Status))
-@@ -620,8 +625,11 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -620,8 +644,11 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
      if (!NT_SUCCESS(Status))
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("HWInit failed with status 0x%X\n", Status));
@@ -1418,7 +1923,7 @@ index 76bd030..745f7eb 100644
  
      if (!AckFeature(VIRTIO_GPU_F_VIRGL))
      {
-@@ -672,6 +680,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -672,6 +699,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
  
      m_AdapterLuid = pDxgkStartInfo->AdapterLuid;
  
@@ -1426,7 +1931,7 @@ index 76bd030..745f7eb 100644
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
      return STATUS_SUCCESS;
  }
-@@ -679,6 +688,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+@@ -679,6 +707,7 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
  NTSTATUS VioGpuAdapter::StopDevice(VOID)
  {
      PAGED_CODE();
@@ -1434,7 +1939,7 @@ index 76bd030..745f7eb 100644
      commander.Stop();
  
      m_Flags.DriverStarted = FALSE;
-@@ -829,6 +839,9 @@ VioGpuAdapter::QueryChildRelations(_Out_writes_bytes_(ChildRelationsSize) DXGK_C
+@@ -829,6 +858,9 @@ VioGpuAdapter::QueryChildRelations(_Out_writes_bytes_(ChildRelationsSize) DXGK_C
      VIOGPU_ASSERT(pChildRelations != NULL);
  
      ULONG ChildRelationsCount = (ChildRelationsSize / sizeof(DXGK_CHILD_DESCRIPTOR)) - 1;
@@ -1444,7 +1949,7 @@ index 76bd030..745f7eb 100644
      VIOGPU_ASSERT(ChildRelationsCount <= MAX_CHILDREN);
  
      for (UINT ChildIndex = 0; ChildIndex < ChildRelationsCount; ++ChildIndex)
-@@ -857,6 +870,9 @@ NTSTATUS VioGpuAdapter::QueryChildStatus(_Inout_ DXGK_CHILD_STATUS *pChildStatus
+@@ -857,6 +889,9 @@ NTSTATUS VioGpuAdapter::QueryChildStatus(_Inout_ DXGK_CHILD_STATUS *pChildStatus
      PAGED_CODE();
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
@@ -1454,7 +1959,7 @@ index 76bd030..745f7eb 100644
  
      UNREFERENCED_PARAMETER(NonDestructiveOnly);
      VIOGPU_ASSERT(pChildStatus != NULL);
-@@ -866,7 +882,9 @@ NTSTATUS VioGpuAdapter::QueryChildStatus(_Inout_ DXGK_CHILD_STATUS *pChildStatus
+@@ -866,7 +901,9 @@ NTSTATUS VioGpuAdapter::QueryChildStatus(_Inout_ DXGK_CHILD_STATUS *pChildStatus
      {
          case StatusConnection:
              {
@@ -1465,7 +1970,7 @@ index 76bd030..745f7eb 100644
                  return STATUS_SUCCESS;
              }
  
-@@ -918,11 +936,21 @@ template <typename SEGMENTOUT> static void FillPagingBufferInfo(SEGMENTOUT *pSeg
+@@ -918,11 +955,21 @@ template <typename SEGMENTOUT> static void FillPagingBufferInfo(SEGMENTOUT *pSeg
      // forces the build-time early write and pollers see fence values before
      // the GPU work completes.
      pSegmentInfo->PagingBufferPrivateDataSize = sizeof(VIOGPU_DMA_PRIVATE);
@@ -1491,7 +1996,7 @@ index 76bd030..745f7eb 100644
      pSegmentInfo->PagingBufferSize = 10 * PAGE_SIZE;
  }
  
-@@ -940,12 +968,17 @@ template <typename DESC> static void FillApertureSegment(DESC *pDesc)
+@@ -940,12 +987,17 @@ template <typename DESC> static void FillApertureSegment(DESC *pDesc)
  template <typename DESC> void VioGpuAdapter::FillShmemSegment(DESC *pDesc)
  {
      pDesc->BaseAddress.QuadPart = VioGpuAdapter::SHMEM_GPU_BASE_VA;
@@ -1511,7 +2016,7 @@ index 76bd030..745f7eb 100644
      pDesc->Flags.CpuVisible = TRUE;
      pDesc->Flags.DirectFlip = TRUE;
  }
-@@ -980,10 +1013,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -980,10 +1032,13 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                                           virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_RESOURCE_BLOB) &&
                                           virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_CONTEXT_INIT);
                  info->Flags.HasShmem = m_VioDev.shmem.available;
@@ -1528,7 +2033,7 @@ index 76bd030..745f7eb 100644
                  info->Flags.Reserved = 0;
                  info->SupportedCapsetIDs = m_supportedCapsetIDs;
                  info->AdapterLuid = m_AdapterLuid;
-@@ -996,9 +1032,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -996,9 +1051,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  // sizes the buffer for the version this driver REGISTERED, not
                  // the version its headers were compiled against, so a sizeof()
                  // check rejects a perfectly legal call, fails
@@ -1539,7 +2044,7 @@ index 76bd030..745f7eb 100644
                  if (!pQueryAdapterInfo->OutputDataSize)
                  {
                      DbgPrint(TRACE_LEVEL_ERROR,
-@@ -1007,17 +1041,120 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1007,17 +1060,120 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                      return STATUS_BUFFER_TOO_SMALL;
                  }
  
@@ -1671,7 +2176,7 @@ index 76bd030..745f7eb 100644
                  pDriverCaps->HighestAcceptableAddress.QuadPart = (ULONG64)-1;
                  // GPU virtual addressing is pure bookkeeping in the
                  // rendering-bypass model (real work rides virtio escapes;
-@@ -1029,25 +1166,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1029,25 +1185,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  pDriverCaps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_NONE;
                  pDriverCaps->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_NONE;
  
@@ -1697,8 +2202,12 @@ index 76bd030..745f7eb 100644
                  pDriverCaps->MaxQueuedFlipOnVSync = 1;
  
                  pDriverCaps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
-@@ -1059,10 +1178,8 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
-                 pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+@@ -1056,13 +1194,11 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+                 pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
+                 pDriverCaps->SchedulingCaps.PreemptionAware = 1;
+ 
+-                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
++                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = VIOGPU_NODE_COUNT;
  
                  pDriverCaps->SupportSmoothRotation = FALSE;
 -                // The cap means "implements DxgkDdiStopDeviceAndReleasePost-
@@ -1709,7 +2218,7 @@ index 76bd030..745f7eb 100644
  
                  // Disable pointer on viogpu3d for now
                  // if (IsPointerEnabled()) {
-@@ -1091,6 +1208,57 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1091,6 +1227,57 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  // flip latch service the MMIO-flip flow.
  
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s Driver caps return\n", __FUNCTION__));
@@ -1767,7 +2276,7 @@ index 76bd030..745f7eb 100644
                  return STATUS_SUCCESS;
              }
          case DXGKQAITYPE_QUERYSEGMENT3:
-@@ -1108,15 +1276,17 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1108,15 +1295,17 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  DXGK_QUERYSEGMENTOUT3 *pSegmentInfo = (DXGK_QUERYSEGMENTOUT3 *)pQueryAdapterInfo->pOutputData;
                  const UINT nbSegments = m_VioDev.shmem.available ? 2 : 1;
                  pSegmentInfo->NbSegment = nbSegments;
@@ -1786,7 +2295,7 @@ index 76bd030..745f7eb 100644
                  }
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s Requested segments\n", __FUNCTION__));
                  return STATUS_SUCCESS;
-@@ -1130,9 +1300,11 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1130,9 +1319,11 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
              {
                  if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT4))
                  {
@@ -1799,7 +2308,7 @@ index 76bd030..745f7eb 100644
                                pQueryAdapterInfo->OutputDataSize,
                                sizeof(DXGK_QUERYSEGMENTOUT4)));
                      return STATUS_BUFFER_TOO_SMALL;
-@@ -1154,26 +1326,45 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1154,33 +1345,60 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  FillPagingBufferInfo(pSegmentInfo);
  
                  // pSegmentDescriptor is a BYTE* stride array: dxgkrnl OWNS
@@ -1855,7 +2364,43 @@ index 76bd030..745f7eb 100644
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s Requested segments (v4)\n", __FUNCTION__));
                  return STATUS_SUCCESS;
              }
-@@ -1221,6 +1412,9 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+         case DXGKQAITYPE_HISTORYBUFFERPRECISION:
+             {
+-                if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGKARG_HISTORYBUFFERPRECISION))
++                // dxgkrnl allocates an uninitialized array of NumExecutionNodes
++                // DXGKARG_HISTORYBUFFERPRECISION elements (OutputDataSize ==
++                // NumExecutionNodes * sizeof(DXGKARG_HISTORYBUFFERPRECISION))
++                // and rejects any node outside {0, 32..64} with
++                // STATUS_DEVICE_CONFIGURATION_ERROR (0xC0000182).
++                const SIZE_T requiredSize = sizeof(DXGKARG_HISTORYBUFFERPRECISION) * VIOGPU_NODE_COUNT;
++                if (pQueryAdapterInfo->pOutputData == NULL || pQueryAdapterInfo->OutputDataSize < requiredSize)
+                 {
++                    VioGpuComLog("[viogpu3d] HISTORYBUFFERPRECISION outSize=%u < %u\n",
++                                 pQueryAdapterInfo->OutputDataSize, (unsigned)requiredSize);
+                     return STATUS_BUFFER_TOO_SMALL;
+                 }
+ 
+@@ -1189,10 +1407,16 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+                 // 64-bit.
+                 DXGKARG_HISTORYBUFFERPRECISION *pPrecision =
+                     (DXGKARG_HISTORYBUFFERPRECISION *)pQueryAdapterInfo->pOutputData;
+-                RtlZeroMemory(pPrecision, sizeof(*pPrecision));
+-                pPrecision->PrecisionBits = 64;
++                RtlZeroMemory(pPrecision, pQueryAdapterInfo->OutputDataSize);
++                const UINT count =
++                    (UINT)(pQueryAdapterInfo->OutputDataSize / sizeof(DXGKARG_HISTORYBUFFERPRECISION));
++                for (UINT i = 0; i < count; ++i)
++                {
++                    pPrecision[i].PrecisionBits = 64;
++                }
+ 
+-                DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s history buffer precision return\n", __FUNCTION__));
++                DbgPrint(TRACE_LEVEL_VERBOSE,
++                         ("<--- %s history buffer precision return (count=%u)\n", __FUNCTION__, count));
+                 return STATUS_SUCCESS;
+             }
+         case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
+@@ -1221,6 +1445,9 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  if (pQueryAdapterInfo->InputDataSize < sizeof(DXGK_QUERYPHYSICALADAPTERCAPSIN) ||
                      pQueryAdapterInfo->OutputDataSize < RTL_SIZEOF_THROUGH_FIELD(DXGK_PHYSICALADAPTERCAPS, Flags))
                  {
@@ -1865,7 +2410,28 @@ index 76bd030..745f7eb 100644
                      return STATUS_BUFFER_TOO_SMALL;
                  }
  
-@@ -1270,40 +1464,56 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1230,15 +1457,17 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+                     (DXGK_PHYSICALADAPTERCAPS *)pQueryAdapterInfo->pOutputData;
+                 RtlZeroMemory(pCaps, pQueryAdapterInfo->OutputDataSize);
+ 
+-                // Single physical adapter, single execution node; node 0 is
+-                // also the paging node (matches GpuEngineTopology above).
++                // Single physical adapter, VIOGPU_NODE_COUNT execution nodes
++                // (2 on WDDM 2.x to bypass Win10 dxgmms2!VidSchiSelectContext's
++                // buggy NumberOfNodes == 1 shortcut; node 0 is 3D + paging,
++                // node 1 is Copy).
+                 // DxgkPhysicalAdapterHandle is dxgkrnl's OWN handle for this
+                 // adapter -- MSDN: "Handle, which is passed to the kernel
+                 // mode driver as DXGKRNL_INTERFACE::DeviceHandle in
+                 // DxgkDdiStartDevice".  Anything else (a driver pointer, or
+                 // NULL) crashes dxgkrnl where it dereferences the handle
+                 // during node-name setup and VidMm adapter initialization.
+-                pCaps->NumExecutionNodes = 1;
++                pCaps->NumExecutionNodes = VIOGPU_NODE_COUNT;
+                 pCaps->PagingNodeIndex = 0;
+                 pCaps->DxgkPhysicalAdapterHandle = m_DxgkInterface.DeviceHandle;
+                 pCaps->Flags.GpuMmuSupported = 1;
+@@ -1270,40 +1499,56 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
              }
          case DXGKQAITYPE_GPUMMUCAPS:
              {
@@ -1940,7 +2506,7 @@ index 76bd030..745f7eb 100644
                      return STATUS_BUFFER_TOO_SMALL;
                  }
  
-@@ -1319,13 +1529,18 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1319,13 +1564,18 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  // 8-byte PTEs in system memory (segment id 0 is reserved for
                  // system memory, which also caps a table at 4KB).  Level 0
                  // is the leaf; level 3 is the root.
@@ -1966,7 +2532,7 @@ index 76bd030..745f7eb 100644
  
                  DbgPrint(TRACE_LEVEL_VERBOSE,
                           ("<--- %s page table level %u desc return\n", __FUNCTION__, pLevelIn->LevelIndex));
-@@ -1335,6 +1550,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+@@ -1335,6 +1585,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
          default:
              {
                  DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s unknown type %d\n", __FUNCTION__, pQueryAdapterInfo->Type));
@@ -1974,7 +2540,7 @@ index 76bd030..745f7eb 100644
                  return STATUS_NOT_SUPPORTED;
              }
      }
-@@ -1401,6 +1617,23 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
+@@ -1401,6 +1652,23 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                  vidpn.EscapeCustomResoulution(&pVioGpuEscape->Resolution);
                  break;
              }
@@ -1998,7 +2564,7 @@ index 76bd030..745f7eb 100644
          case VIOGPU_GET_CAPS:
              {
                  size = sizeof(VIOGPU_CAPSET_REQ);
-@@ -1771,6 +2004,17 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
+@@ -1771,6 +2039,17 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
              {
                  return MarkThreadTokenPacketGate(PsGetCurrentThreadId()) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
              }
@@ -2016,7 +2582,37 @@ index 76bd030..745f7eb 100644
          default:
              DbgPrint(TRACE_LEVEL_ERROR, ("%s: invalid Escape type 0x%x\n", __FUNCTION__, pVioGpuEscape->Type));
              status = STATUS_INVALID_PARAMETER;
-@@ -2423,7 +2667,11 @@ void VioGpuAdapter::MFenceWrite(ULONGLONG phys, UINT64 value)
+@@ -2231,23 +2510,23 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
+ // incomplete id, so every earlier node submission (gates included) has
+ // truly completed by then -- which is exactly when dxgkrnl learns this
+ // packet completed, the moment the contract requires the value.
+-static BOOLEAN MFenceDeferReadyLocked(VioGpuAdapter *a, UINT fenceId)
++static BOOLEAN MFenceDeferReadyLocked(VioGpuAdapter::NODE_FENCE_STATE *ns, UINT fenceId)
+ {
+-    return (LONG)((UINT)a->m_LastCompletedFenceId - fenceId) >= 0;
++    return (LONG)((UINT)ns->LastCompletedFenceId - fenceId) >= 0;
+ }
+ 
+-// Publish every MFENCE_DEFER value the current watermark covers.  Runs
++// Publish every MFENCE_DEFER value the current node watermark covers.  Runs
+ // inside the interrupt lock at DIRQL, so it is nothing but bare stores
+ // through KVAs pinned at build time -- no lock, no mapping call, no
+ // allocation.  Written entries move to `done` for the caller to unpin
+ // and free outside the lock.
+-static void MFenceDeferWriteReadyLocked(VioGpuAdapter *a, LIST_ENTRY *done)
++static void MFenceDeferWriteReadyLocked(VioGpuAdapter::NODE_FENCE_STATE *ns, LIST_ENTRY *done)
+ {
+-    for (LIST_ENTRY *e = a->m_MFenceDeferList.Flink; e != &a->m_MFenceDeferList;)
++    for (LIST_ENTRY *e = ns->MFenceDeferList.Flink; e != &ns->MFenceDeferList;)
+     {
+         VioGpuAdapter::MFENCE_DEFER *d = CONTAINING_RECORD(e, VioGpuAdapter::MFENCE_DEFER, Entry);
+         e = e->Flink;
+-        if (MFenceDeferReadyLocked(a, d->FenceId))
++        if (MFenceDeferReadyLocked(ns, d->FenceId))
+         {
+             *d->Kva = d->Value;
+             KeMemoryBarrier();
+@@ -2423,7 +2702,11 @@ void VioGpuAdapter::MFenceWrite(ULONGLONG phys, UINT64 value)
      // too long to hold a spin lock across.
      PHYSICAL_ADDRESS pa;
      pa.QuadPart = (LONGLONG)physPage;
@@ -2028,7 +2624,7 @@ index 76bd030..745f7eb 100644
      if (mapped == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR,
-@@ -2489,7 +2737,11 @@ volatile UINT64 *VioGpuAdapter::MFenceMapPin(ULONGLONG phys)
+@@ -2489,7 +2772,11 @@ volatile UINT64 *VioGpuAdapter::MFenceMapPin(ULONGLONG phys)
      // Map outside the lock (PASSIVE): MmMapIoSpaceEx reserves system PTEs.
      PHYSICAL_ADDRESS pa;
      pa.QuadPart = (LONGLONG)physPage;
@@ -2040,7 +2636,41 @@ index 76bd030..745f7eb 100644
      if (mapped == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s: map failed phys=0x%llx\n", __FUNCTION__, phys));
-@@ -3272,14 +3524,16 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
+@@ -2554,8 +2841,8 @@ struct MFENCE_INSERT_CONTEXT
+ static BOOLEAN MFenceDeferInsertRoutine(PVOID ctx_void)
+ {
+     MFENCE_INSERT_CONTEXT *ctx = (MFENCE_INSERT_CONTEXT *)ctx_void;
+-    VioGpuAdapter *a = ctx->pAdapter;
+-    if (MFenceDeferReadyLocked(a, ctx->pDefer->FenceId))
++    VioGpuAdapter::NODE_FENCE_STATE *ns = &ctx->pAdapter->NodeState(ctx->pDefer->Node);
++    if (MFenceDeferReadyLocked(ns, ctx->pDefer->FenceId))
+     {
+         // Already covered (preempt skip-through ran the watermark past
+         // this id): no later completion is guaranteed to pop the entry,
+@@ -2563,12 +2850,12 @@ static BOOLEAN MFenceDeferInsertRoutine(PVOID ctx_void)
+         ctx->Inserted = FALSE;
+         return TRUE;
+     }
+-    InsertTailList(&a->m_MFenceDeferList, &ctx->pDefer->Entry);
++    InsertTailList(&ns->MFenceDeferList, &ctx->pDefer->Entry);
+     ctx->Inserted = TRUE;
+     return TRUE;
+ }
+ 
+-void VioGpuAdapter::MFenceDeferOrWrite(UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value)
++void VioGpuAdapter::MFenceDeferOrWrite(UINT node, UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value)
+ {
+     MFENCE_DEFER *d = new (NonPagedPoolNx) MFENCE_DEFER;
+     if (d == NULL)
+@@ -2579,6 +2866,7 @@ void VioGpuAdapter::MFenceDeferOrWrite(UINT fenceId, volatile UINT64 *kva, ULONG
+         MFenceMapUnpin(phys);
+         return;
+     }
++    d->Node = ClampNodeOrdinal(node);
+     d->FenceId = fenceId;
+     d->Kva = kva;
+     d->Phys = phys;
+@@ -3272,14 +3560,16 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
          {
              PGPU_VBUFFER vbuf = NULL;
  
@@ -2061,7 +2691,7 @@ index 76bd030..745f7eb 100644
  
              ULONG capset_id = resp->capset_id;
              if (capset_id > 63 || capset_id <= 0)
-@@ -3504,7 +3758,7 @@ BOOLEAN FindUpdateRect(_In_ ULONG NumMoves,
+@@ -3504,7 +3794,7 @@ BOOLEAN FindUpdateRect(_In_ ULONG NumMoves,
      return updated;
  }
  
@@ -2070,7 +2700,7 @@ index 76bd030..745f7eb 100644
  {
      PAGED_CODE();
      NTSTATUS Status(STATUS_SUCCESS);
-@@ -3514,7 +3768,7 @@ NTSTATUS VioGpuAdapter::UpdateChildStatus(BOOLEAN connect)
+@@ -3514,7 +3804,7 @@ NTSTATUS VioGpuAdapter::UpdateChildStatus(BOOLEAN connect)
      // Dedupe against the cached state: DXGK only needs to see actual
      // transitions, and the cache also gates the hotplug-disconnect
      // direction.
@@ -2079,7 +2709,7 @@ index 76bd030..745f7eb 100644
      {
          return STATUS_SUCCESS;
      }
-@@ -3631,11 +3885,33 @@ void VioGpuAdapter::ConfigChanged(void)
+@@ -3631,11 +3921,33 @@ void VioGpuAdapter::ConfigChanged(void)
      virtio_get_config(&m_VioDev, FIELD_OFFSET(GPU_CONFIG, events_read), &events_read, sizeof(events_read));
      if (events_read & VIRTIO_GPU_EVENT_DISPLAY)
      {
@@ -2113,7 +2743,7 @@ index 76bd030..745f7eb 100644
          // Probe per-scanout enable state and emit child-status
          // transitions in both directions. With MAX_CHILDREN==1 this
          // only walks scanout 0, but the pattern survives a future
-@@ -3647,7 +3923,7 @@ void VioGpuAdapter::ConfigChanged(void)
+@@ -3647,7 +3959,7 @@ void VioGpuAdapter::ConfigChanged(void)
              {
                  ULONG xres = 0, yres = 0;
                  BOOLEAN connected = ctrlQueue.GetDisplayInfo(vbuf, i, &xres, &yres);
@@ -2122,7 +2752,7 @@ index 76bd030..745f7eb 100644
              }
              ctrlQueue.ReleaseBuffer(vbuf);
          }
-@@ -3655,7 +3931,15 @@ void VioGpuAdapter::ConfigChanged(void)
+@@ -3655,7 +3967,15 @@ void VioGpuAdapter::ConfigChanged(void)
          {
              // Fall back to the previous always-connect behaviour if
              // the host did not give us info.
@@ -2139,7 +2769,7 @@ index 76bd030..745f7eb 100644
          }
      }
  }
-@@ -3753,7 +4037,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
+@@ -3753,7 +4073,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
  
  VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
  {
@@ -2148,7 +2778,7 @@ index 76bd030..745f7eb 100644
      if (node == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM for handle=%x\n", __FUNCTION__, handle));
-@@ -3812,7 +4096,7 @@ VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
+@@ -3812,7 +4132,7 @@ VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
  
  VOID VioGpuAdapter::CookieMapInsert(ULONGLONG cookie, VioGpuAllocation *allocation)
  {
@@ -2157,7 +2787,7 @@ index 76bd030..745f7eb 100644
      if (node == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM for cookie=%llx\n", __FUNCTION__, cookie));
-@@ -3849,7 +4133,12 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
+@@ -3849,7 +4169,12 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
  
  ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
  {
@@ -2171,7 +2801,7 @@ index 76bd030..745f7eb 100644
      if (pages == 0)
      {
          pages = 1;
-@@ -3863,9 +4152,9 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3863,9 +4188,9 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
              KeReleaseSpinLock(&m_PendingCreateLock, irql);
              return (ULONGLONG)-1;
          }
@@ -2183,7 +2813,7 @@ index 76bd030..745f7eb 100644
          if (m_ShmemBitmapBuffer == NULL)
          {
              KeReleaseSpinLock(&m_PendingCreateLock, irql);
-@@ -3878,15 +4167,6 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3878,15 +4203,6 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
          // the window keeps the two allocators apart.
          m_ShmemSearchBase = pageCount / 2;
      }
@@ -2199,7 +2829,7 @@ index 76bd030..745f7eb 100644
      ULONG index = RtlFindClearBitsAndSet(&m_ShmemBitmap, pages, m_ShmemSearchBase);
      if (index == 0xFFFFFFFF)
      {
-@@ -3902,17 +4182,19 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+@@ -3902,17 +4218,19 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
          DbgPrint(TRACE_LEVEL_ERROR, ("%s no space for %zu bytes\n", __FUNCTION__, size));
          return (ULONGLONG)-1;
      }
@@ -2223,7 +2853,7 @@ index 76bd030..745f7eb 100644
      KeAcquireSpinLock(&m_PendingCreateLock, &irql);
      if (m_ShmemBitmapBuffer != NULL && index + pages <= m_ShmemPageCount)
 diff --git a/viogpu3d/viogpu_adapter.h b/viogpu3d/viogpu_adapter.h
-index f78bb35..201a42f 100644
+index f78bb35..8f652cb 100644
 --- a/viogpu3d/viogpu_adapter.h
 +++ b/viogpu3d/viogpu_adapter.h
 @@ -217,6 +217,10 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
@@ -2237,7 +2867,175 @@ index f78bb35..201a42f 100644
      DEVICE_OBJECT *GetPhysicalDevice(void)
      {
          return m_pPhysicalDevice;
-@@ -864,7 +868,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+@@ -305,33 +309,64 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+         return m_PciResources.GetPciBar(0)->GetPA();
+     }
+ 
+-    volatile LONG m_LastCompletedFenceId;
+-    volatile LONG m_LastSubmittedFenceId;
+-
+-    // Fences dxgkrnl re-owned at a preempt ack or an engine reset: it
+-    // resubmits (or aborts) those packets under NEWER ids, so a stray
+-    // completion carrying an original id must NOT raise DMA_COMPLETED --
+-    // reporting an id past the acknowledged watermark is an invalid fence
+-    // report and bugchecks 0x119 arg1=1.
+-    volatile LONG m_PreemptSkipThroughFenceId;
+-
+-    // Pending preempt request (interrupt-lock domain).  The engine cannot
+-    // preempt a packet the commander has already started -- its body has
+-    // been handed to the host and will execute -- so a preempt is acked only
+-    // once the completion watermark reaches PreemptTargetFenceId, the last
+-    // id dequeued for execution when the request arrived.  Packets behind
+-    // it never start (the commander is held) and are the ones dxgkrnl
+-    // resubmits.  Acking earlier declares executed packets preempted, and
+-    // dxgkrnl then submits their bodies a second time (a CREATE_RING twice
+-    // for one blob kills the host context; a MAP/UNMAP twice, a present
+-    // twice, ...).
+-    BOOLEAN m_PreemptPending;
+-    UINT m_PreemptFenceId;
+-    UINT m_PreemptNode;
+-    UINT m_PreemptEngine;
+-    UINT m_PreemptTargetFenceId;
+-
+-    // {advance m_LastCompletedFenceId + raise DMA_COMPLETED} and {read
++    // Completion-contiguity window.  DMA_COMPLETED is a watermark that
++    // acknowledges everything <= N, but gates make a node's completion
++    // sequence SPARSE: a parked gate packet withholds its report while later
++    // submissions keep completing.  Raising any later id would implicitly
++    // complete the gate early, releasing parked monitored-fence writes ahead
++    // of the work they cover.  So completions are recorded per-id and the
++    // watermark raised only to the highest CONTIGUOUSLY-completed one.  Byte i
++    // of Win means (WinBase + 1 + i) is completed but unraised.  Lives in the
++    // interrupt-lock domain (SynchronizeExecution routines only).
++    static const UINT VIOGPU_FENCE_WINDOW = 256;
++
++    // Per-node fence, preemption, contiguity-window, and deferred monitored-
++    // fence state.  Each execution node owns an independent WDDM
++    // SubmissionFenceId sequence; keeping all of these per-node ensures
++    // Node 0 (3D/paging) and Node 1 (Copy) never alias watermarks, windows,
++    // preemption targets, or deferred monitored-fence publications.
++    struct NODE_FENCE_STATE
++    {
++        volatile LONG LastCompletedFenceId;
++        volatile LONG LastSubmittedFenceId;
++
++        // Fences dxgkrnl re-owned at a preempt ack or an engine reset: it
++        // resubmits (or aborts) those packets under NEWER ids, so a stray
++        // completion carrying an original id must NOT raise DMA_COMPLETED --
++        // reporting an id past the acknowledged watermark is an invalid fence
++        // report and bugchecks 0x119 arg1=1.
++        volatile LONG PreemptSkipThroughFenceId;
++
++        // Pending preempt request (interrupt-lock domain).  The engine cannot
++        // preempt a packet the commander has already started -- its body has
++        // been handed to the host and will execute -- so a preempt is acked
++        // only once the completion watermark reaches PreemptTargetFenceId, the
++        // last id dequeued for execution on this node when the request
++        // arrived.  Packets behind it never start (the commander holds this
++        // node) and are the ones dxgkrnl resubmits.
++        BOOLEAN PreemptPending;
++        UINT PreemptFenceId;
++        UINT PreemptEngine;
++        UINT PreemptTargetFenceId;
++
++        UINT WinBase; // == (UINT)LastCompletedFenceId, or skip-through after preempt
++        UCHAR Win[VIOGPU_FENCE_WINDOW];
++
++        LIST_ENTRY MFenceDeferList; // interrupt-lock domain (sync routines only)
++    };
++    NODE_FENCE_STATE m_Nodes[VIOGPU_MAX_NODES];
++
++    static __forceinline UINT ClampNodeOrdinal(UINT node)
++    {
++        return (node < VIOGPU_NODE_COUNT) ? node : 0;
++    }
++
++    __forceinline NODE_FENCE_STATE &NodeState(UINT node)
++    {
++        return m_Nodes[ClampNodeOrdinal(node)];
++    }
++
++    // {advance LastCompletedFenceId + raise DMA_COMPLETED} and {read
+     // watermark + set skip-window + raise DMA_PREEMPTED} must be mutually
+     // atomic: a preempt ack must never report an id whose completion interrupt
+     // is still unraised (0x119 arg1=1 duplicate), and completions in the acked
+@@ -340,26 +375,28 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     // interrupt lock instead -- both operations run inside a
+     // SynchronizeExecution routine.
+     BOOLEAN ReportDmaCompleted(UINT fenceId, UINT node, UINT engine);
+-    // Record the request; acks immediately when nothing is executing, else
+-    // the ack rides the completion that reaches the target.
++    // Record the request; acks immediately when nothing is executing on
++    // `node`, else the ack rides the completion that reaches the target.
+     void ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engine);
+ 
+     // Retire a packet's fence without executing it.  The submission DDIs
+     // cannot report failure -- an error return from them is a defined 0x119
+     // bugcheck -- and cannot silently swallow the packet either, because
+     // dxgkrnl would then wait forever on an id nothing completes and
+-    // ResetFenceStateFromTimeout only syncs up to m_LastSubmittedFenceId.
++    // ResetFenceStateFromTimeout only syncs up to LastSubmittedFenceId.
+     // The contiguity window holds the id back until its predecessors land, so
+     // this cannot regress the watermark.
+     void CompleteFenceWithoutWork(UINT fenceId, UINT node, UINT engine);
+ 
+-    // TDR recovery.  DxgkDdiResetFromTimeout must leave the adapter in a
+-    // state where the scheduler can resume: everything it submitted has to
+-    // read as completed (it re-owns those packets and resubmits under fresh
+-    // ids), or DxgkDdiQueryCurrentFence keeps reporting a watermark below
+-    // m_LastSubmittedFenceId forever and the node never restarts.  Runs the
+-    // sync-up under the interrupt lock for the same atomicity reason as the
+-    // preempt ack above.  Returns the fence id everything was synced to.
++    // Per-engine TDR recovery (DxgkDdiResetEngine): sync one node's fence
++    // bookkeeping up to its last submitted fence and drop its deferred
++    // monitored-fence writes.  Returns the fence id synced to.
++    UINT ResetNodeFenceState(UINT node);
++
++    // Adapter-wide TDR recovery (DxgkDdiResetFromTimeout): sync every node's
++    // fence bookkeeping up to its last submission so dxgkrnl's post-reset
++    // accounting balances and every node can restart.  Returns node 0's
++    // synced fence id.
+     UINT ResetFenceStateFromTimeout(void);
+ 
+     // ---- present-fence tokens (render -> flip ordering) ------------------
+@@ -707,14 +744,14 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     struct MFENCE_DEFER
+     {
+         LIST_ENTRY Entry;
++        UINT Node;
+         UINT FenceId;
+         volatile UINT64 *Kva; // pinned mapping of the fence value cell
+         ULONGLONG Phys;       // pin bookkeeping (MFenceMapUnpin)
+         UINT64 Value;
+     };
+-    void MFenceDeferOrWrite(UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value);
++    void MFenceDeferOrWrite(UINT node, UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value);
+     void MFenceWrite(ULONGLONG phys, UINT64 value);
+-    LIST_ENTRY m_MFenceDeferList; // interrupt-lock domain (sync routines only)
+ 
+     // Private-data area of the paging buffer currently carrying a deferred
+     // monitored-fence command, NULL when none is outstanding.  VidMm batches
+@@ -750,19 +787,6 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     volatile UINT64 *MFenceMapPin(ULONGLONG phys);
+     void MFenceMapUnpin(ULONGLONG phys); // <= DISPATCH
+ 
+-    // Completion-contiguity window.  DMA_COMPLETED is a watermark that
+-    // acknowledges everything <= N, but gates make the node's completion
+-    // sequence SPARSE: a parked gate packet withholds its report while later
+-    // submissions keep completing.  Raising any later id would implicitly
+-    // complete the gate early, releasing parked monitored-fence writes ahead
+-    // of the work they cover.  So completions are recorded per-id and the
+-    // watermark raised only to the highest CONTIGUOUSLY-completed one.  Byte i
+-    // of m_Win means (m_WinBase + 1 + i) is completed but unraised.  Lives in
+-    // the interrupt-lock domain (SynchronizeExecution routines only).
+-    static const UINT VIOGPU_FENCE_WINDOW = 256;
+-    UINT m_WinBase = 0; // == (UINT)m_LastCompletedFenceId, or skip-through after preempt
+-    UCHAR m_Win[VIOGPU_FENCE_WINDOW] = {};
+-
+     LIST_ENTRY m_GateList;
+     KSPIN_LOCK m_GateLock;
+     volatile LONG64 m_GateTokenNext = 0;
+@@ -864,7 +888,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
      VOID NotifyResolutionEvent(VOID);
      VOID CloseResolutionEvent(VOID);
  
@@ -2825,7 +3623,7 @@ index 1b3f266..3677a22 100644
      VioGpuAllocationLockGuard LockGuard() {
          return VioGpuAllocationLockGuard{this};
 diff --git a/viogpu3d/viogpu_command.cpp b/viogpu3d/viogpu_command.cpp
-index 3a8798f..49c1d45 100644
+index 3a8798f..29a5a16 100644
 --- a/viogpu3d/viogpu_command.cpp
 +++ b/viogpu3d/viogpu_command.cpp
 @@ -99,7 +99,13 @@ void VioGpuCommand::PrepareSubmit(const DXGKARG_SUBMITCOMMAND *pSubmitCommand)
@@ -2854,6 +3652,15 @@ index 3a8798f..49c1d45 100644
  
      if (m_NullRendering)
      {
+@@ -265,7 +276,7 @@ void VioGpuCommand::Run()
+         UINT64 value = m_MFenceValue;
+         m_MFenceKva = NULL;
+         m_MFencePhys = 0;
+-        m_pAdapter->MFenceDeferOrWrite(m_FenceId, kva, phys, value);
++        m_pAdapter->MFenceDeferOrWrite(m_NodeOrdinal, m_FenceId, kva, phys, value);
+     }
+ 
+     while (m_pCommand < m_pEnd)
 @@ -302,6 +313,12 @@ void VioGpuCommand::Run()
  
          switch (cmdHdr->type)
@@ -2883,7 +3690,91 @@ index 3a8798f..49c1d45 100644
      {
          DbgPrint(TRACE_LEVEL_WARNING,
                   ("<---> %s SKIP fence_id=%d (duplicate/regressing or preempt-acked)\n",
-@@ -1035,6 +1059,972 @@ void VioGpuCommander::PreemptRelease(UINT dropThrough)
+@@ -818,10 +842,10 @@ VioGpuCommander::VioGpuCommander(VioGpuAdapter *pAdapter)
+     InitializeListHead(&m_StampList);
+     m_StampCounter = 0;
+     m_StampSecret = 0;
+-    m_PreemptHold = FALSE;
+-    m_LastDequeuedFenceId = 0;
+-    m_DropActive = FALSE;
+-    m_DropThroughFenceId = 0;
++    RtlZeroMemory(m_PreemptHold, sizeof(m_PreemptHold));
++    RtlZeroMemory(m_LastDequeuedFenceId, sizeof(m_LastDequeuedFenceId));
++    RtlZeroMemory(m_DropActive, sizeof(m_DropActive));
++    RtlZeroMemory(m_DropThroughFenceId, sizeof(m_DropThroughFenceId));
+ }
+ 
+ NTSTATUS VioGpuCommander::Start()
+@@ -948,18 +972,25 @@ void VioGpuCommander::ThreadWorkRoutine(void)
+             BOOLEAN drop = FALSE;
+             KIRQL oldIrql;
+             LockQueue(&oldIrql);
+-            if (!m_PreemptHold && !IsListEmpty(&m_SubmittedQueue))
++            for (LIST_ENTRY *e = m_SubmittedQueue.Flink; e != &m_SubmittedQueue; e = e->Flink)
+             {
+-                command = CONTAINING_RECORD(RemoveHeadList(&m_SubmittedQueue), VioGpuCommand, list_entry);
+-                if (m_DropActive && (LONG)(command->FenceId() - m_DropThroughFenceId) <= 0)
+-                {
+-                    drop = TRUE;
+-                }
+-                else
++                VioGpuCommand *cand = CONTAINING_RECORD(e, VioGpuCommand, list_entry);
++                const UINT node = VioGpuAdapter::ClampNodeOrdinal(cand->NodeOrdinal());
++                if (!m_PreemptHold[node])
+                 {
+-                    // Every id dxgkrnl re-owned is behind this one now.
+-                    m_DropActive = FALSE;
+-                    m_LastDequeuedFenceId = command->FenceId();
++                    RemoveEntryList(e);
++                    command = cand;
++                    if (m_DropActive[node] && (LONG)(command->FenceId() - m_DropThroughFenceId[node]) <= 0)
++                    {
++                        drop = TRUE;
++                    }
++                    else
++                    {
++                        // Every id dxgkrnl re-owned on this node is behind this one now.
++                        m_DropActive[node] = FALSE;
++                        m_LastDequeuedFenceId[node] = command->FenceId();
++                    }
++                    break;
+                 }
+             }
+             UnlockQueue(oldIrql);
+@@ -1010,23 +1041,25 @@ PAGED_CODE_SEG_END
+ /* Both entered at DISPATCH_LEVEL, so neither may be pageable:
+  * PreemptHold from DxgkDdiPreemptCommand (documented DISPATCH_LEVEL),
+  * PreemptRelease from ReportDmaCompleted inside the response DPC. */
+-void VioGpuCommander::PreemptHold(UINT *lastDequeued)
++void VioGpuCommander::PreemptHold(UINT node, UINT *lastDequeued)
+ {
++    const UINT n = VioGpuAdapter::ClampNodeOrdinal(node);
+     KIRQL oldIrql;
+     LockQueue(&oldIrql);
+-    m_PreemptHold = TRUE;
+-    *lastDequeued = m_LastDequeuedFenceId;
++    m_PreemptHold[n] = TRUE;
++    *lastDequeued = m_LastDequeuedFenceId[n];
+     UnlockQueue(oldIrql);
+ }
+ 
+-void VioGpuCommander::PreemptRelease(UINT dropThrough)
++void VioGpuCommander::PreemptRelease(UINT node, UINT dropThrough)
+ {
++    const UINT n = VioGpuAdapter::ClampNodeOrdinal(node);
+     KIRQL oldIrql;
+     LockQueue(&oldIrql);
+-    m_PreemptHold = FALSE;
++    m_PreemptHold[n] = FALSE;
+     // 0 is never a submission id: it means "resume, drop nothing".
+-    m_DropActive = dropThrough != 0;
+-    m_DropThroughFenceId = dropThrough;
++    m_DropActive[n] = dropThrough != 0;
++    m_DropThroughFenceId[n] = dropThrough;
+     UnlockQueue(oldIrql);
+     KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
+ }
+@@ -1035,6 +1068,972 @@ void VioGpuCommander::PreemptRelease(UINT dropThrough)
  
  PAGED_CODE_SEG_BEGIN
  
@@ -3856,7 +4747,7 @@ index 3a8798f..49c1d45 100644
  NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
  {
      PAGED_CODE();
-@@ -1051,6 +2041,16 @@ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
+@@ -1051,6 +2050,16 @@ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
          if (allocation)
          {
              allocation->m_SegmentAddress = allocList->PhysicalAddress;
@@ -3873,7 +4764,7 @@ index 3a8798f..49c1d45 100644
          }
          if (allocation && allocation->IsBlob())
          {
-@@ -1115,12 +2115,22 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
+@@ -1115,12 +2124,22 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
      // finds nothing and builds a fresh fence-only command.  Resurrecting a
      // command twice would double-insert it into the submit queue (0x139).
      VioGpuCommand *cmd = NULL;
@@ -3899,7 +4790,7 @@ index 3a8798f..49c1d45 100644
          InterlockedCompareExchangePointer(&m_pAdapter->m_PagingStampPriv,
                                            NULL,
                                            pSubmitCommand->pDmaBufferPrivateData);
-@@ -1138,7 +2148,11 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
+@@ -1138,13 +2157,18 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
                    __FUNCTION__,
                    pSubmitCommand->SubmissionFenceId));
          m_pAdapter->CompleteFenceWithoutWork(pSubmitCommand->SubmissionFenceId,
@@ -3911,11 +4802,78 @@ index 3a8798f..49c1d45 100644
                                               pSubmitCommand->EngineOrdinal);
          return STATUS_SUCCESS;
      }
+ 
+     cmd->PrepareSubmit(pSubmitCommand);
+-    InterlockedExchange(&m_pAdapter->m_LastSubmittedFenceId, pSubmitCommand->SubmissionFenceId);
++    InterlockedExchange(&m_pAdapter->NodeState(cmd->NodeOrdinal()).LastSubmittedFenceId,
++                        (LONG)pSubmitCommand->SubmissionFenceId);
+     QueueSubmitted(cmd);
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+@@ -1193,7 +2217,8 @@ NTSTATUS VioGpuCommander::SubmitCommandVirtual(const DXGKARG_SUBMITCOMMANDVIRTUA
+     }
+ 
+     cmd->PrepareSubmitVirtual(pSubmitCommand);
+-    InterlockedExchange(&m_pAdapter->m_LastSubmittedFenceId, pSubmitCommand->SubmissionFenceId);
++    InterlockedExchange(&m_pAdapter->NodeState(cmd->NodeOrdinal()).LastSubmittedFenceId,
++                        (LONG)pSubmitCommand->SubmissionFenceId);
+     QueueSubmitted(cmd);
+ 
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 diff --git a/viogpu3d/viogpu_command.h b/viogpu3d/viogpu_command.h
-index 5064ea2..7e0b0f3 100644
+index 5064ea2..ecfa98b 100644
 --- a/viogpu3d/viogpu_command.h
 +++ b/viogpu3d/viogpu_command.h
-@@ -177,6 +177,10 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
+@@ -5,6 +5,21 @@
+ 
+ #define VIOGPU_MAX_RUNNING 1
+ 
++#if defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8)
++// WDDM 1.x (dxgmms1.sys): single 3D execution node.
++#define VIOGPU_NODE_COUNT 1
++#else
++// WDDM 2.x (dxgmms2.sys): expose 2 execution nodes (Node 0 = 3D + paging,
++// Node 1 = Copy).  Win10 22H2 dxgmms2!VidSchiSelectContext checks
++// NumberOfNodes == 1 (physical nodes) instead of TotalNodes == 1 (which
++// includes the per-adapter 0x7FFF virtual node) and hardcodes Nodes[0]
++// ignoring EligibleNodes -- livelocking infinitely under SchedulerLock
++// whenever Node 0 is full while virtual node 0x7FFF has ready work.
++// Reporting 2 execution nodes bypasses that buggy single-node shortcut.
++#define VIOGPU_NODE_COUNT 2
++#endif
++#define VIOGPU_MAX_NODES 2
++
+ class VioGpuAdapter;
+ class VioGpuDevice;
+ class VioGpuContext;
+@@ -89,7 +104,7 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
+     static void QueueRunningCb(void *cmd, void *, void *);
+ 
+     // Fire the DXGK DMA_COMPLETED interrupt for this command's fence and
+-    // advance m_LastCompletedFenceId. Once-guarded (m_notified) so it runs
++    // advance the node's LastCompletedFenceId. Once-guarded (m_notified) so it runs
+     // exactly once whether reached from the response DPC (the reliable path:
+     // fired inside DpcRoutine, committed by the same pass's DxgkCbNotifyDpc)
+     // or the worker-thread Run() epilogue (fallback for commands that finish
+@@ -144,11 +159,16 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
+     UINT m_FenceId;
+ 
+   public:
+-    UINT FenceId() const
++    __forceinline UINT FenceId() const
+     {
+         return m_FenceId;
+     }
+ 
++    __forceinline UINT NodeOrdinal() const
++    {
++        return m_NodeOrdinal;
++    }
++
+   private:
+     // The node/engine dxgkrnl submitted this DMA buffer on. The
+     // DMA_COMPLETED interrupt must report these back unchanged so the
+@@ -177,6 +197,10 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
      // exactly once -- when the last outstanding async submission completes.
      LONG DropPending();
  
@@ -3926,6 +4884,46 @@ index 5064ea2..7e0b0f3 100644
      char *m_pDmaBuffer;
      char *m_pCommand;
      char *m_pEnd;
+@@ -227,14 +251,16 @@ class VioGpuCommander
+     VioGpuCommand *DequeueSubmitted();
+     void QueueSubmitted(VioGpuCommand *cmd);
+ 
+-    // Preempt request: stop starting queued packets and report the highest
+-    // fence id ever dequeued for execution (the preempt target).  Taken
+-    // under the queue lock so a dequeue cannot slip between the two.
+-    void PreemptHold(UINT *lastDequeued);
+-    // Preempt ack: resume, discarding every queued packet with an id at or
+-    // below dropThrough (dxgkrnl re-owns and resubmits those); 0 resumes
+-    // without discarding.  Callable at DISPATCH (the completion DPC).
+-    void PreemptRelease(UINT dropThrough);
++    // Preempt request: stop starting queued packets for `node` and report the
++    // highest fence id ever dequeued for execution on `node` (the preempt
++    // target).  Taken under the queue lock so a dequeue cannot slip between
++    // the two.
++    void PreemptHold(UINT node, UINT *lastDequeued);
++    // Preempt ack: resume `node`, discarding every queued packet on `node`
++    // with an id at or below dropThrough (dxgkrnl re-owns and resubmits
++    // those); 0 resumes without discarding.  Callable at DISPATCH (the
++    // completion DPC).
++    void PreemptRelease(UINT node, UINT dropThrough);
+ 
+     // Build -> submit hand-off.  A build-phase DDI registers its command and
+     // writes the returned cookie into the packet's private data; the submit
+@@ -274,9 +300,9 @@ class VioGpuCommander
+     volatile LONG64 m_StampCounter;
+     ULONGLONG m_StampSecret;
+ 
+-    // Under m_Lock.
+-    BOOLEAN m_PreemptHold;
+-    UINT m_LastDequeuedFenceId;
+-    BOOLEAN m_DropActive;
+-    UINT m_DropThroughFenceId;
++    // Under m_Lock, indexed by node ordinal (0 .. VIOGPU_NODE_COUNT - 1).
++    BOOLEAN m_PreemptHold[VIOGPU_MAX_NODES];
++    UINT m_LastDequeuedFenceId[VIOGPU_MAX_NODES];
++    BOOLEAN m_DropActive[VIOGPU_MAX_NODES];
++    UINT m_DropThroughFenceId[VIOGPU_MAX_NODES];
+ };
 diff --git a/viogpu3d/viogpu_device.cpp b/viogpu3d/viogpu_device.cpp
 index 28fe698..a97cc13 100644
 --- a/viogpu3d/viogpu_device.cpp
@@ -4444,7 +5442,7 @@ index 6660888..a5cde67 100644
      VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAllocation *allocation);
      VioGpuDeviceAllocation(const VioGpuDeviceAllocation &other) = delete;
 diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
-index a234d8e..9df4ce6 100644
+index a234d8e..1610d87 100644
 --- a/viogpu3d/viogpu_vidpn.cpp
 +++ b/viogpu3d/viogpu_vidpn.cpp
 @@ -45,6 +45,10 @@ VioGpuVidPN::VioGpuVidPN(VioGpuAdapter *adapter)
@@ -4529,7 +5527,7 @@ index a234d8e..9df4ce6 100644
      NTSTATUS Status = m_pDxgkInterface->DxgkCbAcquirePostDisplayOwnership(m_pDxgkInterface->DeviceHandle,
                                                                            &m_SystemDisplayInfo);
      if (!NT_SUCCESS(Status))
-@@ -234,6 +267,7 @@ NTSTATUS VioGpuVidPN::AcquirePostDisplayOwnership()
+@@ -234,13 +267,13 @@ NTSTATUS VioGpuVidPN::AcquirePostDisplayOwnership()
      }
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
      return Status;
@@ -4537,7 +5535,25 @@ index a234d8e..9df4ce6 100644
  }
  
  void VioGpuVidPN::ReleasePostDisplayOwnership(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
-@@ -301,6 +335,9 @@ void VioGpuVidPN::Powerdown()
+                                               DXGK_DISPLAY_INFORMATION *pDisplayInfo)
+ {
+     D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId = FindSourceForTarget(TargetId, TRUE);
+-    m_sourceAddress.QuadPart = 0;
+ 
+     LARGE_INTEGER timeout = {0};
+     timeout.QuadPart = Int32x32To64(1000, -10000);
+@@ -277,6 +310,10 @@ void VioGpuVidPN::ReleasePostDisplayOwnership(D3DDDI_VIDEO_PRESENT_TARGET_ID Tar
+         m_sourceRes->Release();
+         m_sourceRes = NULL;
+     }
++    m_sourceAddress.QuadPart = 0;
++    m_hasSourceAddress = FALSE;
++    m_displayedAddress.QuadPart = 0;
++    m_hasDisplayedAddress = FALSE;
+     m_shouldFlip = 0;
+ 
+     BlackOutScreen(&m_CurrentModes[SourceId]);
+@@ -301,6 +338,9 @@ void VioGpuVidPN::Powerdown()
      m_CurrentModes[0].Flags.FrameBufferIsActive = FALSE;
      m_CurrentModes[0].FrameBuffer.Ptr = NULL;
      m_shouldFlipStop = true;
@@ -4547,7 +5563,7 @@ index a234d8e..9df4ce6 100644
  }
  
  NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitVidPn)
-@@ -311,6 +348,12 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
+@@ -311,6 +351,12 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
      VIOGPU_ASSERT(pCommitVidPn != NULL);
      VIOGPU_ASSERT(pCommitVidPn->AffectedVidPnSourceId < MAX_VIEWS);
  
@@ -4560,7 +5576,7 @@ index a234d8e..9df4ce6 100644
      NTSTATUS Status;
      SIZE_T NumPaths = 0;
      D3DKMDT_HVIDPNTOPOLOGY hVidPnTopology = 0;
-@@ -480,6 +523,10 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
+@@ -480,6 +526,10 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
  
  CommitVidPnExit:
  
@@ -4571,7 +5587,7 @@ index a234d8e..9df4ce6 100644
      NTSTATUS TempStatus = STATUS_SUCCESS;
  
      if ((pVidPnSourceModeSetInterface != NULL) && (hVidPnSourceModeSet != 0) && (pPinnedVidPnSourceModeInfo != NULL))
-@@ -500,6 +547,22 @@ CommitVidPnExit:
+@@ -500,6 +550,22 @@ CommitVidPnExit:
          NT_ASSERT(NT_SUCCESS(TempStatus));
      }
  
@@ -4594,7 +5610,7 @@ index a234d8e..9df4ce6 100644
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
  
      return Status;
-@@ -816,11 +879,22 @@ NTSTATUS VioGpuVidPN::SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode)
+@@ -816,11 +882,22 @@ NTSTATUS VioGpuVidPN::SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode)
      {
          if (Mode == m_ModeNumbers[idx])
          {
@@ -4617,7 +5633,7 @@ index a234d8e..9df4ce6 100644
              CreateFrameBufferObj(&m_ModeInfo[idx], pCurrentMode);
              DbgPrint(TRACE_LEVEL_ERROR,
                       ("%s device: setting current mode %d (%d x %d)\n",
-@@ -875,6 +949,9 @@ void VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURREN
+@@ -875,6 +952,9 @@ void VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURREN
      resid = 1;
  
      m_pFrameBuf = obj;
@@ -4627,7 +5643,7 @@ index a234d8e..9df4ce6 100644
      pCurrentMode->FrameBuffer.Ptr = obj->GetVirtualAddress();
      pCurrentMode->Flags.FrameBufferIsActive = TRUE;
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
-@@ -897,6 +974,9 @@ void VioGpuVidPN::DestroyFrameBufferObj(BOOLEAN bReset)
+@@ -897,6 +977,9 @@ void VioGpuVidPN::DestroyFrameBufferObj(BOOLEAN bReset)
          }
          delete m_pFrameBuf;
          m_pFrameBuf = NULL;
@@ -4637,7 +5653,7 @@ index a234d8e..9df4ce6 100644
          // m_pAdapter->resourceIdr.PutId(resid);
  
          // Clear the mode's view of the framebuffer with it: a caller that
-@@ -1440,6 +1520,14 @@ NTSTATUS VioGpuVidPN::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMO
+@@ -1440,6 +1523,14 @@ NTSTATUS VioGpuVidPN::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMO
          }
      }
  
@@ -4652,7 +5668,7 @@ index a234d8e..9df4ce6 100644
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
      return Status;
  }
-@@ -1782,7 +1870,7 @@ NTSTATUS VioGpuVidPN::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVIDPNCOFUNC
+@@ -1782,7 +1873,7 @@ NTSTATUS VioGpuVidPN::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVIDPNCOFUNC
                  RtlZeroMemory(&(LocalVidPnPresentPath.ContentTransformation.RotationSupport),
                                sizeof(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT));
                  LocalVidPnPresentPath.ContentTransformation.RotationSupport.Identity = 1;
@@ -4661,7 +5677,7 @@ index a234d8e..9df4ce6 100644
                  LocalVidPnPresentPath.ContentTransformation.RotationSupport.Offset0 = 1;
  #endif
                  SupportFieldsModified = TRUE;
-@@ -2007,6 +2095,26 @@ int VioGpuVidPN::ProcessEdid(void)
+@@ -2007,6 +2098,26 @@ int VioGpuVidPN::ProcessEdid(void)
      return AddEdidModes();
  }
  
@@ -4688,7 +5704,7 @@ index a234d8e..9df4ce6 100644
  // The host encodes the window's mode as the first detailed timing
  // descriptor, or -- when the pixel clock exceeds that descriptor's 655.35
  // MHz field, which any large window on a 120 Hz HiDPI display does -- as a
-@@ -2520,11 +2628,52 @@ void VioGpuVidPN::AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID Targe
+@@ -2520,11 +2631,52 @@ void VioGpuVidPN::AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID Targe
      }
  
      PVIDEO_MODE_INFORMATION pModeInfo = &m_ModeInfo[m_CustomModeIndex];
@@ -4742,7 +5758,403 @@ index a234d8e..9df4ce6 100644
          pMonitorSourceMode->Origin = D3DKMDT_MCO_DRIVER;
          pMonitorSourceMode->Preference = D3DKMDT_MP_NOTPREFERRED;
          pMonitorSourceMode->ColorBasis = D3DKMDT_CB_SRGB;
-@@ -2829,6 +2978,9 @@ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -2553,16 +2705,195 @@ PAGED_CODE_SEG_END
+ //
+ // Non-Paged Code
+ //
+-// The flip path from here down runs with m_sourceLock held, and a routine
+-// that acquires a spin lock must not fault until it has released it.
+-// AcquireSourceLock is __forceinline, so the locked span is part of these
+-// functions and the whole flip-thread call graph has to stay resident: the
++// The flip path from here down synchronizes with DxgkDdiSetVidPnSourceAddress
++// (which runs at DIRQL inside VidSchiExecuteMmIoFlipAtISR via
++// KeSynchronizeExecution) using DxgkCbSynchronizeExecution(..., 0).  Every
++// routine that runs at raised IRQL must stay resident in non-paged code: the
+ // PAGE section can be trimmed at any time, and executing a trimmed page at
+-// DISPATCH_LEVEL bugchecks 0xD1 (see OnPresentTokenRetired for the same rule
+-// on the DPC side).
++// DISPATCH_LEVEL or DIRQL bugchecks 0xD1.
+ #pragma code_seg(push)
+ #pragma code_seg()
+ 
++void VioGpuVidPN::RunSourceLocked(PKSYNCHRONIZE_ROUTINE fn, PVOID ctx)
++{
++    if (KeGetCurrentIrql() > DISPATCH_LEVEL)
++    {
++        fn(ctx);
++        return;
++    }
++    if (m_pDxgkInterface && m_pDxgkInterface->DxgkCbSynchronizeExecution)
++    {
++        BOOLEAN bRet = FALSE;
++        NTSTATUS status = m_pDxgkInterface->DxgkCbSynchronizeExecution(
++            m_pDxgkInterface->DeviceHandle, fn, ctx, 0, &bRet);
++        if (NT_SUCCESS(status))
++        {
++            return;
++        }
++    }
++    KIRQL oldIrql;
++    KeAcquireSpinLock(&m_sourceLock, &oldIrql);
++    fn(ctx);
++    KeReleaseSpinLock(&m_sourceLock, oldIrql);
++}
++
++struct TRY_PROMOTE_SNAP_CTX
++{
++    VioGpuVidPN *vidpn;
++    BOOLEAN direct;
++    VioGpuAllocation *res;
++    PHYSICAL_ADDRESS address;
++    BOOLEAN hasAddr;
++    ULONG snapCount;
++    ULONGLONG snapTokens[VIOGPU_FLIP_QUEUE_DEPTH];
++    ULONGLONG oldestArmedAt;
++};
++
++BOOLEAN NTAPI VioGpuVidPN::TryPromoteSnapSync(PVOID ctxVoid)
++{
++    TRY_PROMOTE_SNAP_CTX *c = reinterpret_cast<TRY_PROMOTE_SNAP_CTX *>(ctxVoid);
++    VioGpuVidPN *v = c->vidpn;
++    c->address = v->m_sourceAddress;
++    c->hasAddr = v->m_hasSourceAddress;
++    if (v->m_flipQCount == 0)
++    {
++        c->direct = TRUE;
++        c->res = v->m_sourceRes;
++        if (c->res)
++        {
++            c->res->AddRef();
++        }
++        return TRUE;
++    }
++    c->direct = FALSE;
++    c->snapCount = v->m_flipQCount;
++    c->oldestArmedAt = v->m_flipQueue[v->m_flipQHead].ArmedAt;
++    for (ULONG i = 0; i < c->snapCount; i++)
++    {
++        c->snapTokens[i] = v->m_flipQueue[(v->m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH].Token;
++    }
++    return TRUE;
++}
++
++struct TRY_PROMOTE_COMMIT_CTX
++{
++    VioGpuVidPN *vidpn;
++    ULONGLONG retiredToken;
++    BOOLEAN timedOut;
++    BOOLEAN picked;
++    BOOLEAN rearm;
++    VioGpuAllocation *res;
++    PHYSICAL_ADDRESS address;
++    BOOLEAN hasAddr;
++    ULONGLONG required;
++    ULONG droppedCount;
++    VioGpuAllocation *dropped[VIOGPU_FLIP_QUEUE_DEPTH];
++};
++
++BOOLEAN NTAPI VioGpuVidPN::TryPromoteCommitSync(PVOID ctxVoid)
++{
++    TRY_PROMOTE_COMMIT_CTX *c = reinterpret_cast<TRY_PROMOTE_COMMIT_CTX *>(ctxVoid);
++    VioGpuVidPN *v = c->vidpn;
++    c->address = v->m_sourceAddress;
++    c->hasAddr = v->m_hasSourceAddress;
++    c->droppedCount = 0;
++    c->picked = FALSE;
++    c->rearm = FALSE;
++    if (v->m_flipQCount == 0)
++    {
++        c->res = v->m_sourceRes;
++        if (c->res)
++        {
++            c->res->AddRef();
++        }
++        c->picked = TRUE;
++        return TRUE;
++    }
++
++    LONG pick = -1;
++    if (c->timedOut)
++    {
++        pick = (LONG)v->m_flipQCount - 1;
++    }
++    else
++    {
++        for (LONG i = (LONG)v->m_flipQCount - 1; i >= 0; i--)
++        {
++            if (v->m_flipQueue[(v->m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH].Token == c->retiredToken)
++            {
++                pick = i;
++                break;
++            }
++        }
++    }
++    if (pick < 0)
++    {
++        // All snapshotted tokens were already superseded by newer flips; re-arm
++        // so the next promote pass evaluates the updated queue cleanly.
++        c->rearm = TRUE;
++        return TRUE;
++    }
++
++    for (LONG i = 0; i <= pick; i++)
++    {
++        PENDING_FLIP *p = &v->m_flipQueue[(v->m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH];
++        if (i == pick)
++        {
++            c->res = p->Res;
++            c->required = p->Token;
++        }
++        else if (p->Res && c->droppedCount < VIOGPU_FLIP_QUEUE_DEPTH)
++        {
++            c->dropped[c->droppedCount++] = p->Res;
++        }
++        p->Res = NULL;
++    }
++    v->m_flipQHead = (v->m_flipQHead + (ULONG)pick + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
++    v->m_flipQCount -= (ULONG)pick + 1;
++    if (v->m_flipQCount != 0)
++    {
++        InterlockedOr(&v->m_shouldFlip, 1);
++    }
++    c->picked = TRUE;
++    return TRUE;
++}
++
++struct PUBLISH_DISPLAYED_CTX
++{
++    VioGpuVidPN *vidpn;
++    PHYSICAL_ADDRESS address;
++    BOOLEAN hasAddr;
++};
++
++BOOLEAN NTAPI VioGpuVidPN::PublishDisplayedSync(PVOID ctxVoid)
++{
++    PUBLISH_DISPLAYED_CTX *c = reinterpret_cast<PUBLISH_DISPLAYED_CTX *>(ctxVoid);
++    if (c->hasAddr)
++    {
++        c->vidpn->m_displayedAddress = c->address;
++        c->vidpn->m_hasDisplayedAddress = TRUE;
++    }
++    return TRUE;
++}
++
++struct READ_VSYNC_ADDR_CTX
++{
++    VioGpuVidPN *vidpn;
++    PHYSICAL_ADDRESS physAddr;
++};
++
++BOOLEAN NTAPI VioGpuVidPN::ReadVsyncAddrSync(PVOID ctxVoid)
++{
++    READ_VSYNC_ADDR_CTX *c = reinterpret_cast<READ_VSYNC_ADDR_CTX *>(ctxVoid);
++    VioGpuVidPN *v = c->vidpn;
++    c->physAddr = v->m_hasDisplayedAddress
++                      ? v->m_displayedAddress
++                      : ((v->m_sourceRes && v->m_sourceRes->m_SegmentAddress.QuadPart != 0)
++                             ? v->m_sourceRes->m_SegmentAddress
++                             : v->m_displayedAddress);
++    return TRUE;
++}
++
+ // Scan out an armed flip once the render it depends on has retired on the host
+ // GPU.  Returns TRUE if a scanout was emitted (or explicitly cleared).
+ //
+@@ -2589,91 +2920,80 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+     }
+ 
+     VioGpuAllocation *res = NULL;
+-    PHYSICAL_ADDRESS address;
++    PHYSICAL_ADDRESS address = {};
++    BOOLEAN hasAddr = FALSE;
+     ULONGLONG required = 0;
+     BOOLEAN timedOut = FALSE;
+ 
+     const ULONGLONG done = m_pAdapter->PresentTokenDone();
+     const ULONGLONG now = KeQueryInterruptTime();
+ 
+-    KIRQL oldIrql = AcquireSourceLock();
+-    address = m_sourceAddress;
+-    if (m_flipQCount != 0)
+-    {
+-        // Scan out the NEWEST queued flip whose render has retired; every
+-        // older entry is superseded and dropped (sync-interval-0 frame
+-        // dropping).  If nothing has retired, the oldest entry's own age
+-        // bounds the wait: past the deadline a completion was lost, so the
+-        // newest frame is shown anyway rather than freezing the display
+-        // (and a genuinely wedged GPU still surfaces as a TDR elsewhere).
+-        LONG pick = -1;
+-        for (LONG i = (LONG)m_flipQCount - 1; i >= 0; i--)
+-        {
+-            const ULONGLONG tok = m_flipQueue[(m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH].Token;
+-            // Per-token, not a max-of-retired watermark: tokens come from one
+-            // adapter-wide counter but retire on per-device, per-event-ring
+-            // streams, so an unrelated device's later token can retire first
+-            // and would mark this frame's render done while the GPU is still
+-            // writing the buffer.
+-            if (m_pAdapter->PresentTokenRetired(tok))
++    // Step A (DIRQL-synced): snapshot either the direct latch (when queue is
++    // empty) or the up-to-8 queued token ids without acquiring any DISPATCH
++    // spinlock inside DxgkCbSynchronizeExecution.
++    TRY_PROMOTE_SNAP_CTX snap = {};
++    snap.vidpn = this;
++    RunSourceLocked(TryPromoteSnapSync, &snap);
++
++    if (snap.direct)
++    {
++        res = snap.res;
++        address = snap.address;
++        hasAddr = snap.hasAddr;
++    }
++    else
++    {
++        // Step B (PASSIVE_LEVEL): evaluate PresentTokenRetired (which acquires
++        // m_PresentTokenLock at DISPATCH_LEVEL) safely outside DIRQL.
++        ULONGLONG retiredToken = 0;
++        for (LONG i = (LONG)snap.snapCount - 1; i >= 0; i--)
++        {
++            if (m_pAdapter->PresentTokenRetired(snap.snapTokens[i]))
+             {
+-                pick = i;
++                retiredToken = snap.snapTokens[i];
+                 break;
+             }
+         }
+-        if (pick < 0)
++        if (retiredToken == 0)
+         {
+-            if (now - m_flipQueue[m_flipQHead].ArmedAt < VIOGPU_FLIP_TOKEN_DEADLINE_100NS)
++            if (now - snap.oldestArmedAt < VIOGPU_FLIP_TOKEN_DEADLINE_100NS)
+             {
+                 // Not ready: put the arm back.  A producer may have re-armed
+                 // already; OR keeps it set either way, and whichever promote
+                 // eventually consumes it re-evaluates the queue, so nothing
+                 // is lost.
+-                ReleaseSourceLock(oldIrql);
+                 InterlockedOr(&m_shouldFlip, 1);
+                 InterlockedIncrement(&m_flipParked);
+                 return FALSE;
+             }
+             timedOut = TRUE;
+-            pick = (LONG)m_flipQCount - 1;
+-        }
+-        // Steal the picked entry's reference; drop everything older.
+-        for (LONG i = 0; i <= pick; i++)
+-        {
+-            PENDING_FLIP *p = &m_flipQueue[(m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH];
+-            if (i == pick)
+-            {
+-                res = p->Res;
+-                required = p->Token;
+-            }
+-            else
+-            {
+-                if (p->Res)
+-                {
+-                    p->Res->ReleaseDeferred();
+-                }
+-            }
+-            p->Res = NULL;
+         }
+-        m_flipQHead = (m_flipQHead + (ULONG)pick + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
+-        m_flipQCount -= (ULONG)pick + 1;
+-        if (m_flipQCount != 0)
++
++        // Step C (DIRQL-synced): pop the retired/timed-out flip and collect
++        // superseded refs for PASSIVE_LEVEL release outside the sync routine.
++        TRY_PROMOTE_COMMIT_CTX commit = {};
++        commit.vidpn = this;
++        commit.retiredToken = retiredToken;
++        commit.timedOut = timedOut;
++        RunSourceLocked(TryPromoteCommitSync, &commit);
++
++        for (ULONG i = 0; i < commit.droppedCount; i++)
+         {
+-            // Newer flips remain pending; keep the promote loop running.
+-            InterlockedOr(&m_shouldFlip, 1);
++            commit.dropped[i]->Release();
+         }
+-    }
+-    else
+-    {
+-        // No fenced flips pending: legacy direct latch (boot / GDI / blt
+-        // primaries and SetVidPnSourceAddress-only transitions).
+-        res = m_sourceRes;
+-        if (res)
++        if (!commit.picked)
+         {
+-            res->AddRef();
++            if (commit.rearm)
++            {
++                InterlockedOr(&m_shouldFlip, 1);
++            }
++            return FALSE;
+         }
++        res = commit.res;
++        address = commit.address;
++        hasAddr = commit.hasAddr;
++        required = commit.required;
+     }
+-    ReleaseSourceLock(oldIrql);
+ 
+     if (timedOut)
+     {
+@@ -2695,7 +3015,7 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+ 
+     // Both kinds of primary scan out by res_id (SetScanoutBlob for blobs,
+     // SetScanout for 3D resources); the address only feeds the vsync report
+-    // and is still 0 for a primary latched by a present before the first
++    // and is still unset for a primary latched by a present before the first
+     // SetVidPnSourceAddress, so it must not gate the scanout.
+     if (res != NULL)
+     {
+@@ -2713,9 +3033,11 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+ 
+     // Published only after the scanout was emitted: from here the vsync may
+     // tell dxgkrnl this flip retired.
+-    oldIrql = AcquireSourceLock();
+-    m_displayedAddress = address;
+-    ReleaseSourceLock(oldIrql);
++    PUBLISH_DISPLAYED_CTX pub = {};
++    pub.vidpn = this;
++    pub.address = address;
++    pub.hasAddr = hasAddr;
++    RunSourceLocked(PublishDisplayedSync, &pub);
+ 
+     if (required != 0)
+     {
+@@ -2745,26 +3067,10 @@ void VioGpuVidPN::Flip()
+     // fall back to the last SetVidPnSourceAddress value (MMIO flips,
+     // boot primary) when the latch has no patched address yet.
+     {
+-        KIRQL vsyncIrql = AcquireSourceLock();
+-        // Report the address of the frame that has actually been scanned
+-        // out.  For MMIO flips (FlipOnVSyncMmIo) this is the PrimaryAddress
+-        // of the flip and MUST be echoed verbatim for dxgkrnl to confirm it;
+-        // the allocation's patched SegmentAddress is only a boot-primary
+-        // fallback.
+-        //
+-        // m_displayedAddress rather than the latched m_sourceAddress: a flip
+-        // whose render has not retired has been latched but NOT scanned out,
+-        // and reporting it would tell dxgkrnl the flip completed -- freeing
+-        // the displaced primary for reuse while it is still the one on
+-        // screen, and letting the app overwrite the buffer we are about to
+-        // display.  Once TryPromoteFlip emits the scanout the two agree.
+-        interrupt.CrtcVsync.PhysicalAddress =
+-            (m_displayedAddress.QuadPart != 0)
+-                ? m_displayedAddress
+-                : ((m_sourceRes && m_sourceRes->m_SegmentAddress.QuadPart != 0)
+-                       ? m_sourceRes->m_SegmentAddress
+-                       : m_displayedAddress);
+-        ReleaseSourceLock(vsyncIrql);
++        READ_VSYNC_ADDR_CTX vsyncCtx = {};
++        vsyncCtx.vidpn = this;
++        RunSourceLocked(ReadVsyncAddrSync, &vsyncCtx);
++        interrupt.CrtcVsync.PhysicalAddress = vsyncCtx.physAddr;
+     }
+ 
+     m_pAdapter->NotifyInterrupt(&interrupt, true);
+@@ -2829,6 +3135,9 @@ void VioGpuVidPN::FlipThread(void *ctx)
          if (period100ns != vidpn->m_vsyncTimerPeriod100ns)
          {
              vidpn->m_vsyncTimerPeriod100ns = period100ns;
@@ -4752,7 +6164,7 @@ index a234d8e..9df4ce6 100644
              vidpn->ArmVsyncTimer(TRUE);
          }
  
-@@ -2863,9 +3015,89 @@ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -2863,9 +3172,89 @@ void VioGpuVidPN::FlipThread(void *ctx)
          }
      }
  
@@ -4842,7 +6254,7 @@ index a234d8e..9df4ce6 100644
  // Arm the one-shot vsync timer for the next slot of the absolute schedule
  // (see m_nextVsyncDue).  restart: the schedule starts one period from now
  // (thread start, refresh-rate change).  Otherwise it advances one period
-@@ -2881,19 +3113,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
+@@ -2881,19 +3270,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
      {
          m_nextVsyncDue = now + period;
      }
@@ -4879,8 +6291,277 @@ index a234d8e..9df4ce6 100644
  
  void VioGpuVidPN::OnPresentTokenRetired()
  {
+@@ -2906,18 +3312,16 @@ void VioGpuVidPN::OnPresentTokenRetired()
+     KeSetEvent(&m_flipReadyEvent, IO_NO_INCREMENT, FALSE);
+ }
+ 
+-// NON-PAGED: runs under m_sourceLock at DISPATCH_LEVEL (SetScanoutSource can
+-// hold the lock with callers at raised IRQL) -- executing paged code there is
+-// the 0xD1 class OnPresentTokenRetired documents above.  ReleaseDeferred is
+-// the DIRQL-safe release.
+-void VioGpuVidPN::FlipQueueClearLocked()
++// NON-PAGED: runs inside RunSourceLocked (DIRQL). Collects drained refs into
++// caller-supplied `dropped[]` so refcount drops happen outside DIRQL.
++void VioGpuVidPN::FlipQueueDrainLocked(VioGpuAllocation **dropped, ULONG *droppedCount)
+ {
+     while (m_flipQCount != 0)
+     {
+         PENDING_FLIP *p = &m_flipQueue[m_flipQHead];
+-        if (p->Res)
++        if (p->Res && *droppedCount < VIOGPU_FLIP_QUEUE_DEPTH)
+         {
+-            p->Res->ReleaseDeferred();
++            dropped[(*droppedCount)++] = p->Res;
+         }
+         p->Res = NULL;
+         m_flipQHead = (m_flipQHead + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
+@@ -2925,13 +3329,50 @@ void VioGpuVidPN::FlipQueueClearLocked()
+     }
+ }
+ 
+-// Lock-taking wrapper for PAGE-code callers: the acquire/clear/release
+-// triple has to execute out of non-paged code.
++struct FLIP_QUEUE_CLEAR_CTX
++{
++    VioGpuVidPN *vidpn;
++    ULONG droppedCount;
++    VioGpuAllocation *dropped[VIOGPU_FLIP_QUEUE_DEPTH];
++};
++
++BOOLEAN NTAPI VioGpuVidPN::FlipQueueClearSync(PVOID ctxVoid)
++{
++    FLIP_QUEUE_CLEAR_CTX *c = reinterpret_cast<FLIP_QUEUE_CLEAR_CTX *>(ctxVoid);
++    c->droppedCount = 0;
++    c->vidpn->FlipQueueDrainLocked(c->dropped, &c->droppedCount);
++    return TRUE;
++}
++
++// Non-paged entry point for PAGE-code callers (notably the VidPN destructor).
+ void VioGpuVidPN::FlipQueueClear()
+ {
+-    KIRQL oldIrql = AcquireSourceLock();
+-    FlipQueueClearLocked();
+-    ReleaseSourceLock(oldIrql);
++    FLIP_QUEUE_CLEAR_CTX ctx = {};
++    ctx.vidpn = this;
++    RunSourceLocked(FlipQueueClearSync, &ctx);
++    for (ULONG i = 0; i < ctx.droppedCount; i++)
++    {
++        ctx.dropped[i]->ReleaseDeferred();
++    }
++}
++
++struct SET_VIDPN_SOURCE_ADDR_CTX
++{
++    VioGpuVidPN *vidpn;
++    PHYSICAL_ADDRESS addr;
++    VioGpuAllocation *newRes;
++    VioGpuAllocation *oldRes;
++};
++
++BOOLEAN NTAPI VioGpuVidPN::SetVidPnSourceAddrSync(PVOID ctxVoid)
++{
++    SET_VIDPN_SOURCE_ADDR_CTX *c = reinterpret_cast<SET_VIDPN_SOURCE_ADDR_CTX *>(ctxVoid);
++    VioGpuVidPN *v = c->vidpn;
++    c->oldRes = v->m_sourceRes;
++    v->m_sourceAddress = c->addr;
++    v->m_hasSourceAddress = TRUE;
++    v->m_sourceRes = c->newRes;
++    return TRUE;
+ }
+ 
+ NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
+@@ -2942,20 +3383,20 @@ NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS
+         newRes->AddRef();
+     }
+ 
+-    KIRQL oldIrql = AcquireSourceLock();
+-    VioGpuAllocation *oldRes = m_sourceRes;
+-    m_sourceAddress = pSetVidPnSourceAddress->PrimaryAddress;
+-    m_sourceRes = newRes;
+-    ReleaseSourceLock(oldIrql);
++    SET_VIDPN_SOURCE_ADDR_CTX ctx = {};
++    ctx.vidpn = this;
++    ctx.addr = pSetVidPnSourceAddress->PrimaryAddress;
++    ctx.newRes = newRes;
++    RunSourceLocked(SetVidPnSourceAddrSync, &ctx);
+ 
+-    if (oldRes)
++    if (ctx.oldRes)
+     {
+         // DxgkDdiSetVidPnSourceAddress is called at PASSIVE_LEVEL for
+         // mode-switch and at DIRQL for MMIO-based flips
+         // (FlipCaps.FlipOnVSyncMmIo = TRUE). The destructor reaches
+         // PAGED_CODE() through ~VioGpuDeviceAllocation, so the trailing
+         // Release must drop to PASSIVE_LEVEL before running it.
+-        oldRes->ReleaseDeferred();
++        ctx.oldRes->ReleaseDeferred();
+     }
+ 
+     InterlockedOr(&m_shouldFlip, 1);
+@@ -2970,6 +3411,20 @@ NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS
+     return STATUS_SUCCESS;
+ };
+ 
++struct REARM_IF_SCANOUT_CTX
++{
++    VioGpuVidPN *vidpn;
++    VioGpuAllocation *res;
++    BOOLEAN isScanout;
++};
++
++BOOLEAN NTAPI VioGpuVidPN::RearmIfScanoutSync(PVOID ctxVoid)
++{
++    REARM_IF_SCANOUT_CTX *c = reinterpret_cast<REARM_IF_SCANOUT_CTX *>(ctxVoid);
++    c->isScanout = (c->vidpn->m_sourceRes == c->res);
++    return TRUE;
++}
++
+ void VioGpuVidPN::RearmFlipIfScanout(VioGpuAllocation *res)
+ {
+     // GDI/basic present model: blts land in the shared primary that the
+@@ -2978,15 +3433,70 @@ void VioGpuVidPN::RearmFlipIfScanout(VioGpuAllocation *res)
+     // are never re-flushed -- the display freezes on the modeset frame.
+     // Re-arm the vsync flip when a blt destination IS the current scanout
+     // source so FlushToScreen re-emits SET_SCANOUT + RESOURCE_FLUSH.
+-    KIRQL oldIrql = AcquireSourceLock();
+-    BOOLEAN isScanout = (m_sourceRes == res);
+-    ReleaseSourceLock(oldIrql);
++    REARM_IF_SCANOUT_CTX ctx = {};
++    ctx.vidpn = this;
++    ctx.res = res;
++    RunSourceLocked(RearmIfScanoutSync, &ctx);
+ 
+-    if (isScanout)
++    if (ctx.isScanout)
+     {
+         InterlockedOr(&m_shouldFlip, 1);
+     }
+ }
++
++struct SET_SCANOUT_SOURCE_CTX
++{
++    VioGpuVidPN *vidpn;
++    VioGpuAllocation *res;
++    PHYSICAL_ADDRESS addr;
++    ULONGLONG requiredToken;
++    VioGpuAllocation *oldRes;
++    ULONG droppedCount;
++    VioGpuAllocation *dropped[VIOGPU_FLIP_QUEUE_DEPTH];
++};
++
++BOOLEAN NTAPI VioGpuVidPN::SetScanoutSourceSync(PVOID ctxVoid)
++{
++    SET_SCANOUT_SOURCE_CTX *c = reinterpret_cast<SET_SCANOUT_SOURCE_CTX *>(ctxVoid);
++    VioGpuVidPN *v = c->vidpn;
++    c->oldRes = v->m_sourceRes;
++    c->droppedCount = 0;
++    v->m_sourceRes = c->res;
++    if (c->addr.QuadPart != 0)
++    {
++        v->m_sourceAddress = c->addr;
++        v->m_hasSourceAddress = TRUE;
++    }
++    if (c->requiredToken != 0)
++    {
++        if (v->m_flipQCount == VIOGPU_FLIP_QUEUE_DEPTH)
++        {
++            PENDING_FLIP *pOld = &v->m_flipQueue[v->m_flipQHead];
++            if (pOld->Res)
++            {
++                c->dropped[c->droppedCount++] = pOld->Res;
++            }
++            pOld->Res = NULL;
++            v->m_flipQHead = (v->m_flipQHead + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
++            v->m_flipQCount--;
++        }
++        PENDING_FLIP *pNew = &v->m_flipQueue[(v->m_flipQHead + v->m_flipQCount) % VIOGPU_FLIP_QUEUE_DEPTH];
++        pNew->Res = c->res;
++        if (c->res)
++        {
++            c->res->AddRef();
++        }
++        pNew->Token = c->requiredToken;
++        pNew->ArmedAt = KeQueryInterruptTime();
++        v->m_flipQCount++;
++    }
++    else
++    {
++        v->FlipQueueDrainLocked(c->dropped, &c->droppedCount);
++    }
++    return TRUE;
++}
++
+ void VioGpuVidPN::SetScanoutSource(VioGpuAllocation *res, PHYSICAL_ADDRESS addr, ULONGLONG requiredToken)
+ {
+     // Only the full-screen desktop primary may become the scanout source.
+@@ -3028,53 +3538,20 @@ void VioGpuVidPN::SetScanoutSource(VioGpuAllocation *res, PHYSICAL_ADDRESS addr,
+         res->AddRef();
+     }
+ 
+-    KIRQL oldIrql = AcquireSourceLock();
+-    VioGpuAllocation *oldRes = m_sourceRes;
+-    m_sourceRes = res;
+-    if (addr.QuadPart != 0)
+-    {
+-        m_sourceAddress = addr;
+-    }
+-    // A flip WITH a render dependency queues; see the PENDING_FLIP block in
+-    // viogpu_vidpn.h for why this must be a queue and not a coalescing
+-    // latch.  A latch WITHOUT a dependency (boot/GDI primaries pass 0)
+-    // supersedes everything queued: its content is current by definition,
+-    // and chaining it behind a stale token would stall the display on the
+-    // wrong image.
+-    if (requiredToken != 0)
+-    {
+-        if (m_flipQCount == VIOGPU_FLIP_QUEUE_DEPTH)
+-        {
+-            // Full: the oldest frame is dropped, exactly as a sync-interval-0
+-            // flip queue drops superseded frames.
+-            PENDING_FLIP *pOld = &m_flipQueue[m_flipQHead];
+-            if (pOld->Res)
+-            {
+-                pOld->Res->ReleaseDeferred();
+-            }
+-            pOld->Res = NULL;
+-            m_flipQHead = (m_flipQHead + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
+-            m_flipQCount--;
+-        }
+-        PENDING_FLIP *pNew = &m_flipQueue[(m_flipQHead + m_flipQCount) % VIOGPU_FLIP_QUEUE_DEPTH];
+-        pNew->Res = res;
+-        if (res)
+-        {
+-            res->AddRef();
+-        }
+-        pNew->Token = requiredToken;
+-        pNew->ArmedAt = KeQueryInterruptTime();
+-        m_flipQCount++;
+-    }
+-    else
++    SET_SCANOUT_SOURCE_CTX ctx = {};
++    ctx.vidpn = this;
++    ctx.res = res;
++    ctx.addr = addr;
++    ctx.requiredToken = requiredToken;
++    RunSourceLocked(SetScanoutSourceSync, &ctx);
++
++    if (ctx.oldRes)
+     {
+-        FlipQueueClearLocked();
++        ctx.oldRes->ReleaseDeferred();
+     }
+-    ReleaseSourceLock(oldIrql);
+-
+-    if (oldRes)
++    for (ULONG i = 0; i < ctx.droppedCount; i++)
+     {
+-        oldRes->ReleaseDeferred();
++        ctx.dropped[i]->ReleaseDeferred();
+     }
+ 
+     InterlockedOr(&m_shouldFlip, 1);
 diff --git a/viogpu3d/viogpu_vidpn.h b/viogpu3d/viogpu_vidpn.h
-index ec1103a..842d967 100644
+index ec1103a..d828951 100644
 --- a/viogpu3d/viogpu_vidpn.h
 +++ b/viogpu3d/viogpu_vidpn.h
 @@ -52,6 +52,15 @@ class VioGpuVidPN
@@ -4907,7 +6588,68 @@ index ec1103a..842d967 100644
      int AddEdidModes(void);
      BOOLEAN UpdateModes(USHORT xres, USHORT yres, int &cnt);
      void SetCustomDisplay(_In_ USHORT xres, _In_ USHORT yres);
-@@ -222,6 +232,10 @@ class VioGpuVidPN
+@@ -167,36 +177,30 @@ class VioGpuVidPN
+     D3DDDI_VIDEO_PRESENT_SOURCE_ID FindSourceForTarget(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId, BOOLEAN DefaultToZero);
+     VOID BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo, PVIDEO_MODE_INFORMATION pModeInfo);
+ 
+-    // m_sourceLock is taken from PASSIVE/DISPATCH (mode set, FlipThread) and
+-    // also from DIRQL: with FlipCaps.FlipOnVSyncMmIo set, dxgkrnl runs
+-    // DdiSetVidPnSourceAddress inside dxgmms1!VidSchiExecuteMmIoFlipAtISR via
+-    // KeSynchronizeExecution. KeAcquireSpinLock raises to DISPATCH_LEVEL and
+-    // must not be called above it -- at DIRQL it hangs the CPU in
+-    // nt!KeAcquireSpinLockRaiseToDpc. Go through these helpers so the caller's
+-    // IRQL is honoured wherever the lock is taken.
+-    __forceinline KIRQL AcquireSourceLock()
+-    {
+-        KIRQL irql = KeGetCurrentIrql();
+-        if (irql >= DISPATCH_LEVEL)
+-        {
+-            KeAcquireSpinLockAtDpcLevel(&m_sourceLock);
+-            return irql;
+-        }
+-        KeAcquireSpinLock(&m_sourceLock, &irql);
+-        return irql;
+-    }
+-
+-    __forceinline void ReleaseSourceLock(KIRQL irql)
+-    {
+-        if (irql >= DISPATCH_LEVEL)
+-        {
+-            KeReleaseSpinLockFromDpcLevel(&m_sourceLock);
+-        }
+-        else
+-        {
+-            KeReleaseSpinLock(&m_sourceLock, irql);
+-        }
+-    }
++    // Synchronize access to the flip latch (m_sourceRes, m_sourceAddress,
++    // m_hasSourceAddress, m_displayedAddress, m_hasDisplayedAddress,
++    // m_flipQueue) with DxgkDdiSetVidPnSourceAddress.  With
++    // FlipCaps.FlipOnVSyncMmIo set, dxgkrnl runs DdiSetVidPnSourceAddress
++    // inside VidSchiExecuteMmIoFlipAtISR at DIRQL under InterruptMessageNumber
++    // 0's interrupt spinlock.  Acquiring a DISPATCH_LEVEL KSPIN_LOCK for that
++    // state deadlocks the same CPU if a DIRQL flip preempts a PASSIVE/DISPATCH
++    // holder (and violates KeAcquireSpinLockAtDpcLevel's IRQL contract).
++    //
++    // RunSourceLocked invokes `fn(ctx)` via DxgkCbSynchronizeExecution(..., 0)
++    // whenever at IRQL <= DISPATCH_LEVEL, and runs `fn(ctx)` directly when
++    // already at DIRQL (where dxgkrnl holds message 0's interrupt spinlock).
++    // Sync callbacks MUST be non-paged and MUST NOT acquire DISPATCH-level
++    // spinlocks or call PAGED_CODE() routines.
++    void RunSourceLocked(PKSYNCHRONIZE_ROUTINE fn, PVOID ctx);
++
++    static BOOLEAN NTAPI TryPromoteSnapSync(PVOID ctxVoid);
++    static BOOLEAN NTAPI TryPromoteCommitSync(PVOID ctxVoid);
++    static BOOLEAN NTAPI PublishDisplayedSync(PVOID ctxVoid);
++    static BOOLEAN NTAPI ReadVsyncAddrSync(PVOID ctxVoid);
++    static BOOLEAN NTAPI FlipQueueClearSync(PVOID ctxVoid);
++    static BOOLEAN NTAPI SetVidPnSourceAddrSync(PVOID ctxVoid);
++    static BOOLEAN NTAPI RearmIfScanoutSync(PVOID ctxVoid);
++    static BOOLEAN NTAPI SetScanoutSourceSync(PVOID ctxVoid);
+ 
+     VioGpuAdapter *m_pAdapter;
+     DXGKRNL_INTERFACE *m_pDxgkInterface;
+@@ -222,9 +226,16 @@ class VioGpuVidPN
      D3DDDI_VIDEO_PRESENT_SOURCE_ID m_SystemDisplaySourceId;
  
      VioGpuObj *m_pFrameBuf;
@@ -4917,8 +6659,45 @@ index ec1103a..842d967 100644
 +    BOOLEAN m_LastModeReused = FALSE;
  
      PHYSICAL_ADDRESS m_sourceAddress = {0};
++    BOOLEAN m_hasSourceAddress = FALSE;
      VioGpuAllocation *m_sourceRes = NULL;
-@@ -301,8 +315,19 @@ class VioGpuVidPN
++    // Fallback spinlock used by RunSourceLocked ONLY at IRQL <= DISPATCH_LEVEL
++    // before/after the interrupt connection exists (never touched at DIRQL).
+     KSPIN_LOCK m_sourceLock;
+     volatile LONG m_shouldFlip = 0;
+ 
+@@ -260,13 +271,12 @@ class VioGpuVidPN
+     ULONG m_flipQHead = 0;  // index of the oldest entry
+     ULONG m_flipQCount = 0;
+ 
+-    // Drop every queued entry (deferred release -- callers may hold the lock
+-    // at DIRQL).  Used when a no-dependency latch (boot/GDI primary)
+-    // supersedes the queued flips and at teardown.
+-    void FlipQueueClearLocked();
++    // Drain every queued entry into caller-owned `dropped[]` (up to
++    // VIOGPU_FLIP_QUEUE_DEPTH) so refcount drops happen outside DIRQL sync.
++    void FlipQueueDrainLocked(VioGpuAllocation **dropped, ULONG *droppedCount);
+ 
+-    // Non-paged acquire/clear/release wrapper for PAGE-code callers (the
+-    // destructor): code holding m_sourceLock must not fault.
++    // Non-paged entry point for PAGE-code callers (the destructor): sync
++    // routines must not fault.
+     void FlipQueueClear();
+ 
+     // What is ACTUALLY on screen, as opposed to what has been latched.
+@@ -274,8 +284,10 @@ class VioGpuVidPN
+     // when a vsync reports that flip's address, so reporting a latched but
+     // not-yet-scanned-out address would hand a buffer back while it is still
+     // the one being displayed.  Only Flip() promotes latched -> displayed,
+-    // and only after the scanout has been emitted.
++    // and only after the scanout has been emitted.  An explicit boolean
++    // tracks validity because segment offset 0 is a legal WDDM PrimaryAddress.
+     PHYSICAL_ADDRESS m_displayedAddress = {0};
++    BOOLEAN m_hasDisplayedAddress = FALSE;
+ 
+     // Signalled from the present-fence completion DPC so a flip whose token
+     // just retired scans out immediately instead of waiting for the next
+@@ -301,8 +313,19 @@ class VioGpuVidPN
      // a KTIMER period is whole milliseconds expiring on the default ~15.6
      // ms clock, which turns 120 Hz into 125 Hz with a tick's worth of
      // jitter on top.
@@ -5362,7 +7141,7 @@ index 8c7e70b..7c84c72 100755
    </ItemDefinitionGroup>
    <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Win11 Release|Win32'">
 diff --git a/viogpusc/viogpusc.vcxproj b/viogpusc/viogpusc.vcxproj
-index f8f250b..4f9b454 100755
+index f8f250b..61931f8 100755
 --- a/viogpusc/viogpusc.vcxproj
 +++ b/viogpusc/viogpusc.vcxproj
 @@ -289,7 +289,7 @@

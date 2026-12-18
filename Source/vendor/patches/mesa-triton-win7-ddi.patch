@@ -570,7 +570,7 @@ index 8956126..5b7c049 100644
  void tritonResourceSyncPresentCompanion(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
  
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
-index f012201..c8b628e 100644
+index f012201..444c3b7 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
 +++ b/src/virtio/neptune/triton/tritonDDI.c
 @@ -69,12 +69,17 @@ void   APIENTRY tritonSetRenderTargets(D3D10DDI_HDEVICE,
@@ -1380,7 +1380,7 @@ index f012201..c8b628e 100644
  
      pAdapter->hRTAdapter  = pOpenData->hRTAdapter;
  
-@@ -1298,6 +1781,53 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
+@@ -1298,6 +1781,59 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
      p->pfnCloseAdapter           = tritonCloseAdapter;
      p->pfnGetSupportedVersions   = tritonGetSupportedVersions;
      p->pfnGetCaps                = tritonGetCaps;
@@ -1413,8 +1413,14 @@ index f012201..c8b628e 100644
 +     * which gave it an adapter it could open but could not query: dwm then fell
 +     * back to the D3D9 probe and abandoned composition without ever reporting an
 +     * error.  Hand the whole buffer to OpenAdapter10_2 in that case. */
-+    if (pOpenData->Interface >= D3D10_1_DDI_INTERFACE_VERSION) {
-+        TR_LOG_HOT("OpenAdapter10: D3D10.1 interface -> five-slot table");
++    /* Note: D3D10_0_7_DDI_INTERFACE_VERSION (0x000A0009, Win7 D3D10.0) is
++     * numerically greater than D3D10_1_DDI_INTERFACE_VERSION (0x000A0002),
++     * yet still supplies the 3-slot D3D10DDI_ADAPTERFUNCS table.  Only route
++     * D3D10.1+ interfaces to the 5-slot OpenAdapter10_2 table. */
++    if (pOpenData->Interface != D3D10_0_DDI_INTERFACE_VERSION &&
++        pOpenData->Interface != D3D10_0_7_DDI_INTERFACE_VERSION &&
++        pOpenData->Interface >= D3D10_1_DDI_INTERFACE_VERSION) {
++        TR_LOG_HOT("OpenAdapter10: D3D10.1+ interface -> five-slot table");
 +        return OpenAdapter10_2(pOpenData);
 +    }
 +
@@ -1436,10 +1442,10 @@ index f012201..c8b628e 100644
  
 diff --git a/src/virtio/neptune/triton/tritonDDI9.c b/src/virtio/neptune/triton/tritonDDI9.c
 new file mode 100644
-index 0000000..98b07d8
+index 0000000..5767ba1
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.c
-@@ -0,0 +1,4096 @@
+@@ -0,0 +1,4169 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -3483,6 +3489,58 @@ index 0000000..98b07d8
 +    }
 +}
 +
++static void tr9_copy_dxt_rect_cpu(const BYTE *srcPtr, UINT srcPitch, UINT srcW, UINT srcH, RECT sr,
++                                  BYTE *dstPtr, UINT dstPitch, UINT dstW, UINT dstH, RECT dr,
++                                  UINT blockBytes)
++{
++    if (!srcPtr || !dstPtr || blockBytes == 0 || srcPitch == 0 || dstPitch == 0) return;
++    if (sr.right <= sr.left) { sr.left = 0; sr.right = (LONG)srcW; }
++    if (sr.bottom <= sr.top) { sr.top = 0; sr.bottom = (LONG)srcH; }
++    if (dr.right <= dr.left) { dr.left = 0; dr.right = (LONG)dstW; }
++    if (dr.bottom <= dr.top) { dr.top = 0; dr.bottom = (LONG)dstH; }
++    if (sr.left < 0) sr.left = 0; if (sr.top < 0) sr.top = 0;
++    if (sr.right > (LONG)srcW) sr.right = (LONG)srcW;
++    if (sr.bottom > (LONG)srcH) sr.bottom = (LONG)srcH;
++    if (dr.left < 0) dr.left = 0; if (dr.top < 0) dr.top = 0;
++    if (dr.right > (LONG)dstW) dr.right = (LONG)dstW;
++    if (dr.bottom > (LONG)dstH) dr.bottom = (LONG)dstH;
++    LONG sw = sr.right - sr.left, sh = sr.bottom - sr.top;
++    LONG dw = dr.right - dr.left, dh = dr.bottom - dr.top;
++    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
++
++    UINT srcBx = (UINT)sr.left >> 2;
++    UINT srcBy = (UINT)sr.top >> 2;
++    UINT dstBx = (UINT)dr.left >> 2;
++    UINT dstBy = (UINT)dr.top >> 2;
++    UINT srcBw = ((UINT)srcW + 3u) >> 2;
++    UINT srcBh = ((UINT)srcH + 3u) >> 2;
++    UINT dstBw = ((UINT)dstW + 3u) >> 2;
++    UINT dstBh = ((UINT)dstH + 3u) >> 2;
++    if (srcBx >= srcBw || srcBy >= srcBh || dstBx >= dstBw || dstBy >= dstBh) return;
++
++    UINT cw = (UINT)(sw < dw ? sw : dw);
++    UINT ch = (UINT)(sh < dh ? sh : dh);
++    UINT bw = (cw + 3u) >> 2;
++    UINT bh = (ch + 3u) >> 2;
++    if (bw > srcBw - srcBx) bw = srcBw - srcBx;
++    if (bw > dstBw - dstBx) bw = dstBw - dstBx;
++    if (bh > srcBh - srcBy) bh = srcBh - srcBy;
++    if (bh > dstBh - dstBy) bh = dstBh - dstBy;
++    if (bw == 0 || bh == 0) return;
++
++    SIZE_T srcByteOff = (SIZE_T)srcBx * blockBytes;
++    SIZE_T dstByteOff = (SIZE_T)dstBx * blockBytes;
++    if (srcByteOff >= srcPitch || dstByteOff >= dstPitch) return;
++    SIZE_T rowBytes = (SIZE_T)bw * blockBytes;
++    if (rowBytes > srcPitch - srcByteOff) rowBytes = srcPitch - srcByteOff;
++    if (rowBytes > dstPitch - dstByteOff) rowBytes = dstPitch - dstByteOff;
++    for (UINT y = 0; y < bh; ++y) {
++        memcpy(dstPtr + (SIZE_T)(dstBy + y) * dstPitch + dstByteOff,
++               srcPtr + (SIZE_T)(srcBy + y) * srcPitch + srcByteOff,
++               rowBytes);
++    }
++}
++
 +static HRESULT tr9_submit_km_nop(TRITON_DEVICE9 *dev, D3DKMT_HANDLE dstAlloc, D3DKMT_HANDLE srcAlloc)
 +{
 +    if (!dev || !dev->hContext || !dev->rtCallbacks.pfnRenderCb ||
@@ -3660,9 +3718,16 @@ index 0000000..98b07d8
 +                    if (!dst->pSysMem)
 +                        dst->pSysMem = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, dst->size);
 +                    if (dst->pSysMem) {
-+                        tr9_copy_rect_cpu(sBase, ss->d3d9Pitch, ss->width, ss->height, pData->SrcRect,
-+                                          dst->pSysMem + ds->d3d9Offset, ds->d3d9Pitch, ds->width, ds->height,
-+                                          pData->DstRect, dst->fmtInfo.d3d9Bpp);
++                        if (dst->fmtInfo.isDxt || src->fmtInfo.isDxt) {
++                            UINT blkBytes = dst->fmtInfo.isDxt ? dst->fmtInfo.dxtBlockBytes : src->fmtInfo.dxtBlockBytes;
++                            tr9_copy_dxt_rect_cpu(sBase, ss->d3d9Pitch, ss->width, ss->height, pData->SrcRect,
++                                                  dst->pSysMem + ds->d3d9Offset, ds->d3d9Pitch, ds->width, ds->height,
++                                                  pData->DstRect, blkBytes);
++                        } else {
++                            tr9_copy_rect_cpu(sBase, ss->d3d9Pitch, ss->width, ss->height, pData->SrcRect,
++                                              dst->pSysMem + ds->d3d9Offset, ds->d3d9Pitch, ds->width, ds->height,
++                                              pData->DstRect, dst->fmtInfo.d3d9Bpp);
++                        }
 +                        dst->pSubres[dSub].dirty = TRUE;
 +                        dst->pSubres[dSub].hasDirtyRect = FALSE;
 +                        tr9_upload_subresource(dev, dst, dSub);
@@ -3685,9 +3750,16 @@ index 0000000..98b07d8
 +            if (SUCCEEDED(ID3D11DeviceContext1_Map(dev->pCtx1, src->pStaging, sSub, D3D11_MAP_READ, 0, &ms))) {
 +                TR9_SUBRES_INFO *ss = &src->pSubres[sSub];
 +                TR9_SUBRES_INFO *ds = &dst->pSubres[dSub];
-+                tr9_copy_rect_cpu((const BYTE *)ms.pData, ms.RowPitch, ss->width, ss->height, pData->SrcRect,
-+                                  dp + ds->d3d9Offset, ds->d3d9Pitch, ds->width, ds->height, pData->DstRect,
-+                                  dst->fmtInfo.d3d9Bpp);
++                if (dst->fmtInfo.isDxt || src->fmtInfo.isDxt) {
++                    UINT blkBytes = dst->fmtInfo.isDxt ? dst->fmtInfo.dxtBlockBytes : src->fmtInfo.dxtBlockBytes;
++                    tr9_copy_dxt_rect_cpu((const BYTE *)ms.pData, ms.RowPitch, ss->width, ss->height, pData->SrcRect,
++                                          dp + ds->d3d9Offset, ds->d3d9Pitch, ds->width, ds->height, pData->DstRect,
++                                          blkBytes);
++                } else {
++                    tr9_copy_rect_cpu((const BYTE *)ms.pData, ms.RowPitch, ss->width, ss->height, pData->SrcRect,
++                                      dp + ds->d3d9Offset, ds->d3d9Pitch, ds->width, ds->height, pData->DstRect,
++                                      dst->fmtInfo.d3d9Bpp);
++                }
 +                ID3D11DeviceContext1_Unmap(dev->pCtx1, src->pStaging, sSub);
 +            }
 +        }
@@ -3703,9 +3775,16 @@ index 0000000..98b07d8
 +        const BYTE *sBase = ss->pExternalSysMem ? ss->pExternalSysMem : (sp ? sp + ss->d3d9Offset : NULL);
 +        BYTE *dBase = ds->pExternalSysMem ? ds->pExternalSysMem : (dp ? dp + ds->d3d9Offset : NULL);
 +        if (sBase && dBase) {
-+            tr9_copy_rect_cpu(sBase, ss->d3d9Pitch, ss->width, ss->height, pData->SrcRect,
-+                              dBase, ds->d3d9Pitch, ds->width, ds->height, pData->DstRect,
-+                              dst->fmtInfo.d3d9Bpp);
++            if (dst->fmtInfo.isDxt || src->fmtInfo.isDxt) {
++                UINT blkBytes = dst->fmtInfo.isDxt ? dst->fmtInfo.dxtBlockBytes : src->fmtInfo.dxtBlockBytes;
++                tr9_copy_dxt_rect_cpu(sBase, ss->d3d9Pitch, ss->width, ss->height, pData->SrcRect,
++                                      dBase, ds->d3d9Pitch, ds->width, ds->height, pData->DstRect,
++                                      blkBytes);
++            } else {
++                tr9_copy_rect_cpu(sBase, ss->d3d9Pitch, ss->width, ss->height, pData->SrcRect,
++                                  dBase, ds->d3d9Pitch, ds->width, ds->height, pData->DstRect,
++                                  dst->fmtInfo.d3d9Bpp);
++            }
 +        }
 +    }
 +    return S_OK;
@@ -4954,7 +5033,7 @@ index 0000000..98b07d8
 +        }
 +        if (hr == S_OK) {
 +            if (qt == D3DDDIQUERYTYPE_EVENT) *(BOOL *)pData->pData = *(BOOL *)qbuf;
-+            else if (qt == D3DDDIQUERYTYPE_OCCLUSION) *(DWORD *)pData->pData = (DWORD)(*(UINT64 *)qbuf);
++            else if (qt == D3DDDIQUERYTYPE_OCCLUSION) *(UINT64 *)pData->pData = *(UINT64 *)qbuf;
 +            else if (qt == D3DDDIQUERYTYPE_TIMESTAMP) *(UINT64 *)pData->pData = *(UINT64 *)qbuf;
 +            else if (qt == D3DDDIQUERYTYPE_TIMESTAMPDISJOINT)
 +                *(BOOL *)pData->pData = ((D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *)qbuf)->Disjoint;
@@ -4966,7 +5045,7 @@ index 0000000..98b07d8
 +
 +    switch (qt) {
 +    case D3DDDIQUERYTYPE_EVENT: *(BOOL *)pData->pData = TRUE; break;
-+    case D3DDDIQUERYTYPE_OCCLUSION: *(DWORD *)pData->pData = 1; break;
++    case D3DDDIQUERYTYPE_OCCLUSION: *(UINT64 *)pData->pData = 1; break;
 +    case D3DDDIQUERYTYPE_TIMESTAMP: {
 +        LARGE_INTEGER pc; QueryPerformanceCounter(&pc);
 +        *(UINT64 *)pData->pData = (UINT64)pc.QuadPart;
@@ -5538,7 +5617,7 @@ index 0000000..98b07d8
 +}
 diff --git a/src/virtio/neptune/triton/tritonDDI9.h b/src/virtio/neptune/triton/tritonDDI9.h
 new file mode 100644
-index 0000000..3c206c0
+index 0000000..f37dc97
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9.h
 @@ -0,0 +1,818 @@
@@ -6343,7 +6422,7 @@ index 0000000..3c206c0
 +void   tr9_bind_rendertargets(TRITON_DEVICE9 *dev);
 +
 +/* Shader translation (tritonDDI9_shader.c) */
-+BOOL   tr9_shader_parse(TRITON_SHADER9 *sh, const UINT *pCode);
++BOOL   tr9_shader_parse(TRITON_SHADER9 *sh, const UINT *pCode, UINT codeBytes);
 +void   tr9_shader_free(TRITON_SHADER9 *sh);
 +TR9_VS_VARIANT *tr9_shader_get_vs(TRITON_DEVICE9 *dev, TRITON_SHADER9 *sh, const TR9_VS_KEY *key);
 +TR9_PS_VARIANT *tr9_shader_get_ps(TRITON_DEVICE9 *dev, TRITON_SHADER9 *sh, const TR9_PS_KEY *key);
@@ -7565,10 +7644,10 @@ index 0000000..90c39d6
 +}
 diff --git a/src/virtio/neptune/triton/tritonDDI9_shader.c b/src/virtio/neptune/triton/tritonDDI9_shader.c
 new file mode 100644
-index 0000000..55f2893
+index 0000000..8db7f68
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9_shader.c
-@@ -0,0 +1,2745 @@
+@@ -0,0 +1,2757 @@
 +/*
 + * Copyright 2026 Turing Software LLC
 + * SPDX-License-Identifier: MIT
@@ -7813,6 +7892,7 @@ index 0000000..55f2893
 +    case D3DSIO_TEXCOORD:
 +        return (verMajor == 1 && verMinor >= 4) ? 3u : 2u;
 +    case D3DSIO_TEXKILL:
++    case D3DSIO_TEXDEPTH:
 +        return 2u;
 +    case D3DSIO_MOV:
 +    case D3DSIO_MOVA:
@@ -7839,15 +7919,15 @@ index 0000000..55f2893
 +    case D3DSIO_TEXDP3TEX:
 +    case D3DSIO_TEXM3x2DEPTH:
 +    case D3DSIO_TEXM3x3:
-+    case D3DSIO_TEXDEPTH:
++    case D3DSIO_TEXM3x3VSPEC:
 +        return 3u;
++    case D3DSIO_TEXM3x3SPEC:
++        return 4u;
 +    case D3DSIO_MAD:
 +    case D3DSIO_LRP:
 +    case D3DSIO_CMP:
 +    case D3DSIO_CND:
 +    case D3DSIO_DP2ADD:
-+    case D3DSIO_TEXM3x3SPEC:
-+    case D3DSIO_TEXM3x3VSPEC:
 +        return 5u;
 +    case D3DSIO_SINCOS:
 +        return 5u;
@@ -7856,9 +7936,13 @@ index 0000000..55f2893
 +    }
 +}
 +
-+BOOL tr9_shader_parse(TRITON_SHADER9 *sh, const UINT *pCode)
++BOOL tr9_shader_parse(TRITON_SHADER9 *sh, const UINT *pCode, UINT codeBytes)
 +{
 +    if (!sh || !pCode) return FALSE;
++    UINT maxDwords = (codeBytes > 0) ? (codeBytes / (UINT)sizeof(UINT)) : 65536u;
++    if (maxDwords > 65536u) maxDwords = 65536u;
++    if (maxDwords == 0) return FALSE;
++
 +    UINT ver = pCode[0];
 +    sh->isPS     = ((ver >> 16) == 0xFFFFu);
 +    sh->verMajor = (ver >> 8) & 0xFFu;
@@ -7872,7 +7956,7 @@ index 0000000..55f2893
 +    }
 +
 +    UINT idx = 1;
-+    while (idx < 65536u) {
++    while (idx < maxDwords) {
 +        UINT opTok = pCode[idx];
 +        UINT opcode = opTok & D3DSI_OPCODE_MASK;
 +        if (opcode == D3DSIO_END) {
@@ -7881,6 +7965,7 @@ index 0000000..55f2893
 +        }
 +        UINT len = d9_inst_len(opTok, sh->verMajor, sh->verMinor, opcode);
 +        if (len == 0) len = 1;
++        if (len > maxDwords - idx) break;
 +        if (opTok & D3DSHADER_INSTRUCTION_PREDICATED)
 +            sh->usesPred = TRUE;
 +        if (opcode == D3DSIO_DCL && len >= 3) {
@@ -7977,11 +8062,15 @@ index 0000000..55f2893
 +        idx += len;
 +    }
 +
-+    sh->cTokens = idx;
-+    sh->pTokens = (UINT *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)idx * sizeof(UINT));
++    BOOL hasEnd = (idx > 1 && idx <= maxDwords && (pCode[idx - 1] & D3DSI_OPCODE_MASK) == D3DSIO_END);
++    UINT copyCount = idx;
++    UINT allocCount = hasEnd ? copyCount : (copyCount + 1u);
++    sh->cTokens = allocCount;
++    sh->pTokens = (UINT *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)allocCount * sizeof(UINT));
 +    if (!sh->pTokens) return FALSE;
-+    memcpy(sh->pTokens, pCode, (SIZE_T)idx * sizeof(UINT));
-+    sh->hash = tr9_fnv1a(pCode, (SIZE_T)idx * sizeof(UINT));
++    memcpy(sh->pTokens, pCode, (SIZE_T)copyCount * sizeof(UINT));
++    if (!hasEnd) sh->pTokens[copyCount] = 0x0000FFFFu; /* D3DSIO_END sentinel */
++    sh->hash = tr9_fnv1a(sh->pTokens, (SIZE_T)allocCount * sizeof(UINT));
 +    return TRUE;
 +}
 +
@@ -8421,6 +8510,7 @@ index 0000000..55f2893
 +        if (op == D3DSIO_END) break;
 +        UINT len = d9_inst_len(opTok, verMajor, c->sh->verMinor, op);
 +        if (len == 0) len = 1;
++        if (len > c->sh->cTokens - idx) break;
 +
 +        if (op == D3DSIO_DEF && len >= 6 && c->nDefsF < TR9_MAX_DEFS) {
 +            TR9_D9_DST d;
@@ -8903,6 +8993,7 @@ index 0000000..55f2893
 +        if (op == D3DSIO_END) break;
 +        UINT len = d9_inst_len(opTok, verMajor, c->sh->verMinor, op);
 +        if (len == 0) len = 1;
++        if (len > c->sh->cTokens - idx) break;
 +        if (op == D3DSIO_COMMENT || op == D3DSIO_DCL || op == D3DSIO_DEF ||
 +            op == D3DSIO_DEFI || op == D3DSIO_DEFB || op == D3DSIO_PHASE ||
 +            op == D3DSIO_NOP) {
@@ -10308,7 +10399,7 @@ index 0000000..55f2893
 +{
 +    TRITON_SHADER9 sh;
 +    memset(&sh, 0, sizeof(sh));
-+    if (!tr9_shader_parse(&sh, pD3D9Tokens))
++    if (!tr9_shader_parse(&sh, pD3D9Tokens, 0))
 +        return NULL;
 +    void *dxbc = tr9_compile_d3d9_to_dxbc(&sh, vsKey, psKey, pcbOut, NULL);
 +    tr9_shader_free(&sh);
@@ -10744,7 +10835,7 @@ index 0000000..47e62a5
 +#endif /* TRITON_DDI9_SM4_H_INCLUDED */
 diff --git a/src/virtio/neptune/triton/tritonDDI9_state.c b/src/virtio/neptune/triton/tritonDDI9_state.c
 new file mode 100644
-index 0000000..ac4105d
+index 0000000..506b09d
 --- /dev/null
 +++ b/src/virtio/neptune/triton/tritonDDI9_state.c
 @@ -0,0 +1,3329 @@
@@ -11782,7 +11873,7 @@ index 0000000..ac4105d
 +    if (!pData || !pCode) return E_INVALIDARG;
 +    TRITON_SHADER9 *sh = (TRITON_SHADER9 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*sh));
 +    if (!sh) return E_OUTOFMEMORY;
-+    if (!tr9_shader_parse(sh, pCode)) {
++    if (!tr9_shader_parse(sh, pCode, pData->Size)) {
 +        HeapFree(GetProcessHeap(), 0, sh);
 +        return E_OUTOFMEMORY;
 +    }
@@ -11832,7 +11923,7 @@ index 0000000..ac4105d
 +    if (!pData || !pCode) return E_INVALIDARG;
 +    TRITON_SHADER9 *sh = (TRITON_SHADER9 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*sh));
 +    if (!sh) return E_OUTOFMEMORY;
-+    if (!tr9_shader_parse(sh, pCode)) {
++    if (!tr9_shader_parse(sh, pCode, pData->CodeSize)) {
 +        HeapFree(GetProcessHeap(), 0, sh);
 +        return E_OUTOFMEMORY;
 +    }

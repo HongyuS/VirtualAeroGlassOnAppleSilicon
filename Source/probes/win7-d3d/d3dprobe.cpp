@@ -925,8 +925,11 @@ static void step_d10_0(void)
     }
 
     ID3D10Device *dev = NULL;
+    /* D3D10.0 (d3d10.dll) strips D3D10_CREATE_DEVICE_BGRA_SUPPORT and rejects
+     * B8G8R8A8_UNORM render targets on Win7 and Win8.1+. Use spec-legal
+     * flags=0 and R8G8B8A8_UNORM here; BGRA8 RT is exercised by D3D10.1/D3D11. */
     HRESULT hr = pCreate(NULL, D3D10_DRIVER_TYPE_HARDWARE, NULL,
-                         D3D10_CREATE_DEVICE_BGRA_SUPPORT,
+                         0,
                          D3D10_SDK_VERSION, &dev);
     report_hr("D3D10CreateDevice(NULL, FL10_0)", hr);
     if (FAILED(hr) || !dev) {
@@ -940,13 +943,13 @@ static void step_d10_0(void)
     td.Height = 240;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     td.SampleDesc.Count = 1;
     td.Usage = D3D10_USAGE_DEFAULT;
     td.BindFlags = D3D10_BIND_RENDER_TARGET;
     ID3D10Texture2D *tex = NULL;
     HRESULT hrTex = dev->CreateTexture2D(&td, NULL, &tex);
-    report_hr("CreateTexture2D(BGRA8 RT)", hrTex);
+    report_hr("CreateTexture2D(RGBA8 RT)", hrTex);
     if (tex) tex->Release();
     dev->Release();
     sum_set(&g_sum.d10_0, SUCCEEDED(hrTex), hrTex, SUCCEEDED(hrTex) ? "ok" : "fail",
