@@ -2422,16 +2422,17 @@ static View *view_find(u64 cr3_key, u32 cpl) {
 
 // The view that keeps code marks for a shared kernel domain: whichever view first translated from it. It is not evicted, so a write to a
 // kernel PTE always meets a mark, however many views have come and gone. Shortcut: a fixed table, more slots than kernels use.
+#define MAX_DOMAIN_KEEPERS 64u
 static struct {
     u64 target;
     u32 view;
-} domain_keepers[16];
+} domain_keepers[MAX_DOMAIN_KEEPERS];
 static u32 domain_keeper_count;
 static View *domain_keeper(u64 pml4e_target, View *requester) {
     for (u32 i = 0; i < domain_keeper_count; i++)
         if (domain_keepers[i].target == pml4e_target)
             return &views[domain_keepers[i].view];
-    if (domain_keeper_count == 16)
+    if (domain_keeper_count == MAX_DOMAIN_KEEPERS)
         stop(STOP_UNSUPPORTED, 0, 16, pml4e_target, 0);
     domain_keepers[domain_keeper_count].target = pml4e_target;
     domain_keepers[domain_keeper_count].view = (u32)(requester - views);
@@ -3124,6 +3125,9 @@ static void link_here(u64 site, u32 kind, u64 arm) {
     // cross-page transfers use a per-view lookup tail so each process resolves its own neighbor page.
     bool same_domain = from && to && from->key == to->key &&
         (!IS_KEY_PFN_USER(from->key) || (from->rip & ~0xfffULL) == (to->rip & ~0xfffULL));
+    u32 *s = (u32 *)site, was = *s;
+    if (site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // as in tr_link: a dead block's entry may have come back
+        return;
     if (from && to && !same_domain && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
         c->req_a[0] = site;
         c->req_a[1] = to->rip;
@@ -3132,9 +3136,6 @@ static void link_here(u64 site, u32 kind, u64 arm) {
     }
     if (!same_domain)
         return; // a link is forever, so it may only join blocks of one domain
-    u32 *s = (u32 *)site, was = *s;
-    if (site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // as in tr_link: a dead block's entry may have come back
-        return;
     i64 d = ((i64)arm - (i64)site) >> 2;
     if (d < -(1 << 25) || d >= (1 << 25)) // the parts of the cache are out of reach of each other
         return;

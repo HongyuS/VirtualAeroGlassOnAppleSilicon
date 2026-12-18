@@ -1986,7 +1986,13 @@ static void hvdbt_get_state(CPUState *cs)
 
     if (env->tr.selector != s.tr) {
         env->tr.selector = s.tr;
-        env->tr.flags = DESC_P_MASK | (11 << DESC_TYPE_SHIFT);
+        /* QEMU TCG stores env->tr.flags without DESC_TSS_BUSY_MASK (type 9,
+         * matching helper_ltr and switch_tss_ra); type 11 causes
+         * get_ss_esp_from_tss() to cpu_abort("invalid tss type") on 32-bit
+         * CPL3->CPL0 interrupts and breaks helper_check_io(). */
+        env->tr.flags = (s.tr & 0xfffc) ? (DESC_P_MASK | (9 << DESC_TYPE_SHIFT)) : 0;
+    } else if ((s.tr & 0xfffc) && (((env->tr.flags >> DESC_TYPE_SHIFT) & 0xf) == 11)) {
+        env->tr.flags = DESC_P_MASK | (9 << DESC_TYPE_SHIFT);
     }
     env->tr.base = lma ? s.tss_base : (uint32_t)s.tss_base;
     env->tr.limit = s.tss_limit;

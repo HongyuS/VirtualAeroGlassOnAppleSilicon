@@ -1908,6 +1908,7 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     last_tr_block = hb;
     res->arm = tr_cc_va(entry);
     res->frames[0] = hb->frame[0];
+    res->key = (int)key;
     stats.reused++;
     return true;
 }
@@ -3070,6 +3071,40 @@ static void stk_cache_record(u8 base, i32 disp, u8 sz, int gpr, bool emit_mirror
         mov_reg(sz == 8, stk_cache[idx].mirror_reg, gpr);
 }
 
+static inline bool stk_sse_vex_may_store(const Insn *in) {
+    if (in->op == OP_SSE) {
+        if (in->opc == 0xF7) // MASKMOVDQU/MASKMOVQ writes implicitly through [RDI/EDI] with memop==false
+            return true;
+        return in->memop &&
+               (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
+                in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
+                in->opc == 0xD6 || in->opc == 0xE7);
+    }
+    if (in->op == OP_VEX) {
+        if (in->vex_map == 1) {
+            if (in->opc == 0xF7) // VMASKMOVDQU implicit [RDI/EDI] store
+                return true;
+            return in->memop &&
+                   (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
+                    in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
+                    in->opc == 0xD6 || in->opc == 0xE7);
+        }
+        if (in->vex_map == 2) {
+            return in->memop &&
+                   (in->opc == 0x2E || in->opc == 0x2F ||
+                    in->opc == 0x8E || in->opc == 0x8F ||
+                    in->opc == 0x90 || in->opc == 0x91 ||
+                    in->opc == 0x92 || in->opc == 0x93);
+        }
+        if (in->vex_map == 3) {
+            return in->memop &&
+                   (in->opc == 0x19 || in->opc == 0x1D || in->opc == 0x39);
+        }
+        return true;
+    }
+    return false;
+}
+
 // Forward intra-span demand check: returns true only when a later instruction in [idx+1..span_end)
 // will actually read (base, disp, sz) from mirror_reg (after orig_gpr is modified, or when orig_gpr < 0).
 static bool stk_slot_needs_mirror(const Insn *list, int idx, int span_end, const bool *is_target,
@@ -3153,26 +3188,12 @@ static bool stk_slot_needs_mirror(const Insn *list, int idx, int span_end, const
             case OP_STD:
             case OP_JCC:
             case OP_JMP:
-            case OP_STMXCSR:
             case OP_LDMXCSR:
                 break;
             case OP_SSE:
             case OP_VEX:
-                if (!tr_alignment_keeps(n))
+                if (!tr_alignment_keeps(n) || stk_sse_vex_may_store(n))
                     return false;
-                if (n->memop) {
-                    bool is_store = (n->op == OP_SSE && (n->opc == 0x11 || n->opc == 0x13 || n->opc == 0x17 ||
-                                                          n->opc == 0x29 || n->opc == 0x2B || n->opc == 0x7F ||
-                                                          n->opc == 0xD6 || n->opc == 0xE7)) ||
-                                    (n->op == OP_VEX && (n->opc == 0x11 || n->opc == 0x13 || n->opc == 0x17 ||
-                                                          n->opc == 0x29 || n->opc == 0x2B || n->opc == 0x7F ||
-                                                          n->opc == 0xD6 || n->opc == 0xE7 ||
-                                                          (n->vex_map == 2 && (n->opc == 0x8E || n->opc == 0x8F ||
-                                                                                n->opc == 0x90 || n->opc == 0x91 ||
-                                                                                n->opc == 0x92 || n->opc == 0x93))));
-                    if (is_store)
-                        return false;
-                }
                 break;
             case OP_MOV:
                 if (n->memop && !n->to_reg && !n->rm_reg)
@@ -3293,28 +3314,12 @@ static void stk_cache_update_ex(const Insn *in, bool keep_hoisted) {
         case OP_STD:
         case OP_JCC:
         case OP_JMP:
-        case OP_STMXCSR:
         case OP_LDMXCSR:
             return;
         case OP_SSE:
         case OP_VEX:
-            if (!tr_alignment_keeps(in)) {
+            if (!tr_alignment_keeps(in) || stk_sse_vex_may_store(in)) {
                 if (keep_hoisted) stk_cache_forget_non_hoisted(); else stk_cache_forget();
-                return;
-            }
-            if (in->memop) {
-                bool is_store = (in->op == OP_SSE && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
-                                                      in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
-                                                      in->opc == 0xD6 || in->opc == 0xE7)) ||
-                                (in->op == OP_VEX && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
-                                                      in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
-                                                      in->opc == 0xD6 || in->opc == 0xE7 ||
-                                                      (in->vex_map == 2 && (in->opc == 0x8E || in->opc == 0x8F ||
-                                                                            in->opc == 0x90 || in->opc == 0x91 ||
-                                                                            in->opc == 0x92 || in->opc == 0x93))));
-                if (is_store) {
-                    if (keep_hoisted) stk_cache_forget_non_hoisted(); else stk_cache_forget();
-                }
             }
             return;
         case OP_MOV:
@@ -3418,7 +3423,7 @@ static void stk_cache_update_ex(const Insn *in, bool keep_hoisted) {
                 stk_cache_kill_gpr(in->rm);
                 return;
             }
-            if (stk_is_frame_mem(in))
+            if (in->has_imm && stk_is_frame_mem(in))
                 stk_cache_kill_store_ex(in->base, (i32)in->disp, in->sz, keep_hoisted);
             else if (keep_hoisted)
                 stk_cache_forget_non_hoisted();
@@ -3471,21 +3476,8 @@ static bool stk_cache_safe_in_loop(const Insn *in, u8 base, bool *is_store, i64 
             return true;
         case OP_SSE:
         case OP_VEX:
-            if (!tr_alignment_keeps(in))
+            if (!tr_alignment_keeps(in) || stk_sse_vex_may_store(in))
                 return false;
-            if (in->memop) {
-                bool st = (in->op == OP_SSE && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
-                                                in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
-                                                in->opc == 0xD6 || in->opc == 0xE7)) ||
-                          (in->op == OP_VEX && (in->opc == 0x11 || in->opc == 0x13 || in->opc == 0x17 ||
-                                                in->opc == 0x29 || in->opc == 0x2B || in->opc == 0x7F ||
-                                                in->opc == 0xD6 || in->opc == 0xE7 ||
-                                                (in->vex_map == 2 && (in->opc == 0x8E || in->opc == 0x8F ||
-                                                                      in->opc == 0x90 || in->opc == 0x91 ||
-                                                                      in->opc == 0x92 || in->opc == 0x93))));
-                if (st)
-                    return false;
-            }
             return true;
         case OP_MOV:
             if (in->memop && !in->to_reg && !in->rm_reg) {
@@ -3536,6 +3528,8 @@ static bool stk_cache_safe_in_loop(const Insn *in, u8 base, bool *is_store, i64 
             return true;
         case OP_BT:
             if (in->sub != 0 && !in->rm_reg) {
+                if (!in->has_imm)
+                    return false;
                 if (stk_is_frame_mem(in) && in->base == base) {
                     *is_store = true;
                     *slo = in->disp;
@@ -8153,12 +8147,14 @@ void tr_link(uint64_t site, int kind, uint64_t arm, int key) {
     bool same_domain = from && (int)from->view == key &&
         (!IS_KEY_PFN_USER(key) || (to && (from->rip & ~0xfffULL) == (to->rip & ~0xfffULL)));
     u32 was = *s;
+    if (site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // a dead block's entry may have come back: that site runs on as it is
+        return;
     if (from && !same_domain && (kind == SVC_CALL || kind == SVC_DIRECT || kind == SVC_JCC)) {
         if (to)
             tr_lookup_tail(site, to->rip);
         return;
     }
-    if (!same_domain || site == arm || (kind != SVC_CALL && (was & 0xFFE0001Fu) != 0xD4000001u)) // a dead block's entry may have come back: that site runs on as it is
+    if (!same_domain)
         return;
     i64 d = ((i64)arm - (i64)site) >> 2;
     if (d < -(1 << 25) || d >= (1 << 25)) {
