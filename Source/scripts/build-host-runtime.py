@@ -143,10 +143,12 @@ def gpu_outputs_ready(gpu_build: Path, angle_include: Path) -> bool:
         gpu_build / 'lib/libdxmt-native.dylib',
         gpu_build / 'lib/libd3dmetal-native.dylib',
         gpu_build / 'lib/libvirglrenderer.1.dylib',
+        gpu_build / 'lib/pkgconfig/epoxy.pc',
+        gpu_build / 'lib/pkgconfig/virglrenderer.pc',
         gpu_build / 'libexec/virgl_render_server',
-        angle_include,
+        angle_include / 'EGL/egl.h',
     ]
-    return all(p.exists() for p in required)
+    return all(p.is_file() for p in required)
 
 
 def build_angle(webkit_dir: Path, gpu_build: Path) -> Path:
@@ -357,6 +359,9 @@ def main() -> int:
     hybrid_pkg = hybrid_build / 'Package'
     if want_hybrid:
         hybrid_env = os.environ.copy()
+        py_bin_dir = Path(sys.executable).resolve().parent
+        if (py_bin_dir / 'python3').is_file():
+            hybrid_env['PATH'] = f'{py_bin_dir}:{hybrid_env.get("PATH", "")}'
         if args.skip_fetch:
             hybrid_env['VIM_ZYDIS_SKIP_FETCH'] = '1'
         run([str(source_root / 'scripts/build-hybrid-engine'), str(hybrid_build), '--library-only'], env=hybrid_env)

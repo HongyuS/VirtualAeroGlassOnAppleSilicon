@@ -36,8 +36,10 @@ def main() -> int:
     parser.add_argument('--output', type=Path, help='Destination .app path (or folder with --package-release)')
     parser.add_argument('--qemu-build', type=Path, default=source / 'Build/QEMU-arm64')
     parser.add_argument('--gpu-build', type=Path, default=source / 'Build/GPU-arm64')
+    parser.add_argument('--build-manifest', type=Path, help='build-manifest.json from build-win7-drivers.ps1 for multi-OS ISO build')
     parser.add_argument('--win7-drivers', type=Path, help='Pre-signed Win7 driver pkgNNNNN directory')
     parser.add_argument('--win7-agent', type=Path, help='Pre-built vag-agent.exe path')
+    parser.add_argument('--win7-setup', type=Path, help='Pre-built Setup.exe path')
     parser.add_argument('--guest-tools-iso', type=Path, help='Pre-built VirtualAeroGlassTools.iso path')
     parser.add_argument('--tools-version-json', type=Path, help='Pre-built GuestToolsVersion.json metadata path')
     parser.add_argument('--without-guest-tools', action='store_true')
@@ -101,6 +103,13 @@ def main() -> int:
         proc = subprocess.run(xcode_cmd, stdout=log_file, stderr=subprocess.STDOUT)
     if proc.returncode != 0:
         print(f'Xcode build failed. See {log_path}', file=sys.stderr)
+        try:
+            tail = log_path.read_text(encoding='utf-8', errors='replace').splitlines()[-80:]
+            if tail:
+                print('--- xcodebuild log tail ---', file=sys.stderr)
+                print('\n'.join(tail), file=sys.stderr)
+        except OSError:
+            pass
         return proc.returncode
 
     built_app = derived / 'Build/Products' / args.configuration / 'Virtual Aero Glass.app'
@@ -152,13 +161,21 @@ def main() -> int:
         '--gpu-build', str(args.gpu_build),
         '--signing-identity', args.signing_identity or '-',
     ]
+    if args.build_manifest:
+        pkg_cmd += ['--build-manifest', str(args.build_manifest)]
     if args.win7_drivers:
         pkg_cmd += ['--win7-drivers', str(args.win7_drivers)]
     if args.win7_agent:
         pkg_cmd += ['--win7-agent', str(args.win7_agent)]
+    if args.win7_setup:
+        pkg_cmd += ['--win7-setup', str(args.win7_setup)]
     if args.guest_tools_iso:
+        if not args.guest_tools_iso.resolve().is_file():
+            raise FileNotFoundError(f'Missing Guest Tools ISO: {args.guest_tools_iso}')
         pkg_cmd += ['--guest-tools-iso', str(args.guest_tools_iso)]
     if args.tools_version_json:
+        if not args.tools_version_json.resolve().is_file():
+            raise FileNotFoundError(f'Missing Guest Tools version JSON: {args.tools_version_json}')
         pkg_cmd += ['--tools-version-json', str(args.tools_version_json)]
     if args.without_guest_tools:
         pkg_cmd.append('--without-guest-tools')
@@ -199,9 +216,14 @@ def main() -> int:
         ]
         if args.release_tag.strip():
             manifest_cmd += ['--tag', args.release_tag.strip()]
-        if args.guest_tools_iso and args.guest_tools_iso.is_file():
-            manifest_cmd += ['--tools-iso', str(args.guest_tools_iso)]
-        if args.tools_version_json and args.tools_version_json.is_file():
+        tools_iso_for_manifest = args.guest_tools_iso
+        if tools_iso_for_manifest is None and not args.without_guest_tools:
+            bundled_iso = out_app / 'Contents/Resources/Runtime/VirtualAeroGlassTools.iso'
+            if bundled_iso.is_file():
+                tools_iso_for_manifest = bundled_iso
+        if tools_iso_for_manifest is not None:
+            manifest_cmd += ['--tools-iso', str(tools_iso_for_manifest)]
+        if args.tools_version_json is not None:
             manifest_cmd += ['--tools-version-json', str(args.tools_version_json)]
         if args.update_signing_key:
             manifest_cmd += ['--ecdsa-key', str(args.update_signing_key)]

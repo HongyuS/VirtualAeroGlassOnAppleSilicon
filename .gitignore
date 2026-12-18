@@ -23,3 +23,6 @@ Source/Build/
 *.p12
 *.cer
 Benchmarks/
+
+# Local DXMT runtime debug log
+_dxmt.log
