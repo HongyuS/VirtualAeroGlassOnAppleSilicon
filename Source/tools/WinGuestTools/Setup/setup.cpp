@@ -13,6 +13,7 @@
 #include <objbase.h>
 #include <oleauto.h>
 #include <sddl.h>
+#include <aclapi.h>
 #include <setupapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -339,66 +340,106 @@ struct WindowsNTVersion {
     DWORD major = 0;
     DWORD minor = 0;
     DWORD build = 0;
+    BYTE  productType = VER_NT_WORKSTATION;
     std::wstring versionString;
     std::wstring displayNameEn;
     std::wstring displayNameZh;
 };
 
 WindowsNTVersion GetWindowsNTVersion() {
-    static WindowsNTVersion cached;
-    static bool init = false;
-    if (init) return cached;
-
-    OSVERSIONINFOW osv = {};
-    osv.dwOSVersionInfoSize = sizeof(osv);
-    bool got = false;
-    HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
-    if (hNt) {
-        typedef LONG(WINAPI* PFN_RtlGetVersion)(OSVERSIONINFOW*);
-        auto fn = reinterpret_cast<PFN_RtlGetVersion>(GetProcAddress(hNt, "RtlGetVersion"));
-        if (fn && fn(&osv) == 0) got = true;
-    }
-    if (!got) {
+    static const WindowsNTVersion cached = []() {
+        WindowsNTVersion v;
+        OSVERSIONINFOEXW osvx = {};
+        osvx.dwOSVersionInfoSize = sizeof(osvx);
+        bool got = false;
+        HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
+        if (hNt) {
+            typedef LONG(WINAPI* PFN_RtlGetVersionEx)(OSVERSIONINFOEXW*);
+            auto fn = reinterpret_cast<PFN_RtlGetVersionEx>(GetProcAddress(hNt, "RtlGetVersion"));
+            if (fn) {
+                if (fn(&osvx) == 0) {
+                    got = true;
+                } else {
+                    osvx.dwOSVersionInfoSize = sizeof(OSVERSIONINFOW);
+                    if (fn(&osvx) == 0) {
+                        got = true;
+                        osvx.wProductType = VER_NT_WORKSTATION;
+                    }
+                }
+            }
+        }
+        if (!got) {
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-        GetVersionExW(&osv);
+            osvx.dwOSVersionInfoSize = sizeof(osvx);
+            if (!GetVersionExW(reinterpret_cast<OSVERSIONINFOW*>(&osvx))) {
+                osvx.dwOSVersionInfoSize = sizeof(OSVERSIONINFOW);
+                GetVersionExW(reinterpret_cast<OSVERSIONINFOW*>(&osvx));
+                osvx.wProductType = VER_NT_WORKSTATION;
+            }
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
-    }
+        }
 
-    cached.major = osv.dwMajorVersion;
-    cached.minor = osv.dwMinorVersion;
-    cached.build = osv.dwBuildNumber;
-    cached.versionString = std::to_wstring(cached.major) + L"." + std::to_wstring(cached.minor);
-    if (cached.major == 6 && cached.minor == 1) {
-        cached.displayNameEn = L"Windows 7";
-        cached.displayNameZh = L"Windows 7";
-    } else if (cached.major == 6 && cached.minor == 0) {
-        cached.displayNameEn = L"Windows Vista";
-        cached.displayNameZh = L"Windows Vista";
-    } else if (cached.major == 6 && cached.minor == 2) {
-        cached.displayNameEn = L"Windows 8";
-        cached.displayNameZh = L"Windows 8";
-    } else if (cached.major == 6 && cached.minor == 3) {
-        cached.displayNameEn = L"Windows 8.1";
-        cached.displayNameZh = L"Windows 8.1";
-    } else if (cached.major >= 10) {
-        cached.displayNameEn = (cached.build >= 22000) ? L"Windows 11" : L"Windows 10";
-        cached.displayNameZh = cached.displayNameEn;
-    } else {
-        cached.displayNameEn = L"Windows NT " + cached.versionString;
-        cached.displayNameZh = cached.displayNameEn;
-    }
-    init = true;
+        v.major = osvx.dwMajorVersion;
+        v.minor = osvx.dwMinorVersion;
+        v.build = osvx.dwBuildNumber;
+        v.productType = osvx.wProductType ? osvx.wProductType : VER_NT_WORKSTATION;
+        v.versionString = std::to_wstring(v.major) + L"." + std::to_wstring(v.minor);
+        const bool isServer = (v.productType != VER_NT_WORKSTATION);
+        if (v.major == 5 && v.minor == 0) {
+            v.displayNameEn = isServer ? L"Windows 2000 Server" : L"Windows 2000";
+        } else if (v.major == 5 && v.minor == 1) {
+            v.displayNameEn = (v.build < 2600) ? L"Windows Whistler Preview" : L"Windows XP";
+        } else if (v.major == 5 && v.minor == 2) {
+            v.displayNameEn = isServer ? L"Windows Server 2003" : L"Windows XP x64";
+        } else if (v.major == 6 && v.minor == 0) {
+            if (v.build < 5000) v.displayNameEn = L"Windows Longhorn (Pre-Reset)";
+            else if (v.build < 6000) v.displayNameEn = L"Windows Longhorn / Vista Preview";
+            else v.displayNameEn = isServer ? L"Windows Server 2008" : L"Windows Vista";
+        } else if (v.major == 6 && v.minor == 1) {
+            if (v.build < 7600) v.displayNameEn = L"Windows 7 Preview";
+            else v.displayNameEn = isServer ? L"Windows Server 2008 R2" : L"Windows 7";
+        } else if (v.major == 6 && v.minor == 2) {
+            if (v.build < 9200) v.displayNameEn = L"Windows 8 Preview";
+            else v.displayNameEn = isServer ? L"Windows Server 2012" : L"Windows 8";
+        } else if (v.major == 6 && v.minor == 3) {
+            if (v.build < 9600) v.displayNameEn = L"Windows 8.1 Preview";
+            else v.displayNameEn = isServer ? L"Windows Server 2012 R2" : L"Windows 8.1";
+        } else if (v.major == 6 && v.minor == 4) {
+            v.displayNameEn = L"Windows 10 Technical Preview (NT 6.4)";
+        } else if (v.major == 10 && v.minor == 0) {
+            if (v.build < 10240) {
+                v.displayNameEn = L"Windows 10 Technical Preview";
+            } else if (isServer) {
+                if (v.build >= 26000) v.displayNameEn = L"Windows Server 2025";
+                else if (v.build >= 20348) v.displayNameEn = L"Windows Server 2022";
+                else if (v.build >= 17763) v.displayNameEn = L"Windows Server 2019";
+                else v.displayNameEn = L"Windows Server 2016";
+            } else {
+                v.displayNameEn = (v.build >= 21996) ? L"Windows 11" : L"Windows 10";
+            }
+        } else {
+            v.displayNameEn = L"Windows NT " + v.versionString + L" (Build " + std::to_wstring(v.build) + L")";
+        }
+        v.displayNameZh = v.displayNameEn;
+        return v;
+    }();
     return cached;
+}
+
+bool IsPreVistaKernel() {
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    return nt.major < 6 || (nt.major == 6 && nt.minor == 0 && nt.build < 5219);
 }
 
 bool IsWin7OrVista() {
     WindowsNTVersion nt = GetWindowsNTVersion();
-    return nt.major == 6 && (nt.minor == 0 || nt.minor == 1);
+    // Vista RTM+ / Server 2008 (6.0 >= 6000) and Win7 / Server 2008 R2 (6.1) require legacy TLS 1.2 opt-in.
+    return (nt.major == 6 && nt.minor == 0 && nt.build >= 6000) || (nt.major == 6 && nt.minor == 1);
 }
 
 bool FileExists(const std::wstring& path) {
@@ -409,6 +450,37 @@ bool FileExists(const std::wstring& path) {
 bool DirExists(const std::wstring& path) {
     DWORD a = GetFileAttributesW(path.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring ResolveDriverInfPath(const std::wstring& isoRoot, const WindowsNTVersion& nt, bool is64) {
+    // Continuous NT (major, minor, build) driver routing:
+    //   Win7 / Server 2008 R2 (6.1)       -> drivers\viogpu3d{-x86}\viogpu3d.inf (zero regression)
+    //   XPDM (5.x or Longhorn pre-reset 6.0 < 5000) -> drivers\xp-{x86,x64}\viogpu_xp.inf (only if present)
+    //   WDDM 1.0 (Longhorn post-reset / Vista 6.0 >= 5000) -> drivers\vista-{x86,x64}\viogpu3d.inf (only if present)
+    //   WDDM 1.2/1.3 (Win8.0 6.2 / Win8.1 6.3) -> drivers\wddm-win8-{x86,x64}\viogpu3d.inf (only if present)
+    //   WDDM 2.0/2.2 (Win10/Win11 >= 10.0) -> drivers\wddm-modern-{x86,x64}\viogpu3d.inf (only if present)
+    if (nt.major == 6 && nt.minor == 1) {
+        return is64
+            ? (isoRoot + L"\\drivers\\viogpu3d\\viogpu3d.inf")
+            : (isoRoot + L"\\drivers\\viogpu3d-x86\\viogpu3d.inf");
+    }
+    if (nt.major < 6 || (nt.major == 6 && nt.minor == 0 && nt.build < 5000)) {
+        std::wstring xpInf = isoRoot + (is64 ? L"\\drivers\\xp-x64\\viogpu_xp.inf" : L"\\drivers\\xp-x86\\viogpu_xp.inf");
+        return FileExists(xpInf) ? xpInf : L"";
+    }
+    if (nt.major == 6 && nt.minor == 0) {
+        std::wstring vistaInf = isoRoot + (is64 ? L"\\drivers\\vista-x64\\viogpu3d.inf" : L"\\drivers\\vista-x86\\viogpu3d.inf");
+        return FileExists(vistaInf) ? vistaInf : L"";
+    }
+    if (nt.major >= 10) {
+        std::wstring modernInf = isoRoot + (is64 ? L"\\drivers\\wddm-modern-x64\\viogpu3d.inf" : L"\\drivers\\wddm-modern-x86\\viogpu3d.inf");
+        return FileExists(modernInf) ? modernInf : L"";
+    }
+    if (nt.major == 6 && nt.minor >= 2) {
+        std::wstring win8Inf = isoRoot + (is64 ? L"\\drivers\\wddm-win8-x64\\viogpu3d.inf" : L"\\drivers\\wddm-win8-x86\\viogpu3d.inf");
+        return FileExists(win8Inf) ? win8Inf : L"";
+    }
+    return L"";
 }
 
 bool ReadBinaryFile(const std::wstring& path, std::vector<uint8_t>& out, size_t maxBytes = 16 * 1024 * 1024) {
@@ -1062,6 +1134,8 @@ struct InstallOptions {
     bool noRestart = false;
     bool enableTlsFix = true;
     bool scheduleWinSat = true;
+    bool noDriver = false;
+    bool enableDevHarness = false;
 };
 
 struct InstallOutcome {
@@ -1072,6 +1146,7 @@ struct InstallOutcome {
     bool kb3140245Present = false;
     bool kb4019276Present = false;
     bool winSatScheduled = false;
+    bool driverSkipped = false;
     bool driverStagedOnly = false;
     int certsImported = 0;
     int certsFailed = 0;
@@ -1319,16 +1394,15 @@ void LoadIsoMetadata() {
         pos = nl + 1;
     }
 
-    std::wstring selectedInf = Is64BitOS()
-        ? (g_isoRoot + L"\\drivers\\viogpu3d\\viogpu3d.inf")
-        : (g_isoRoot + L"\\drivers\\viogpu3d-x86\\viogpu3d.inf");
-    std::wstring infVer = ParseDriverVersionFromInf(selectedInf);
+    WindowsNTVersion ntMeta = GetWindowsNTVersion();
+    std::wstring selectedInf = ResolveDriverInfPath(g_isoRoot, ntMeta, Is64BitOS());
+    std::wstring infVer = selectedInf.empty() ? L"" : ParseDriverVersionFromInf(selectedInf);
     if (!infVer.empty()) {
         g_isoMeta.driverVersion = infVer;
-    } else if (!Is64BitOS() && !drvVerX86.empty()) {
-        g_isoMeta.driverVersion = drvVerX86;
+    } else if (!selectedInf.empty()) {
+        g_isoMeta.driverVersion = (!Is64BitOS() && !drvVerX86.empty()) ? drvVerX86 : drvVerX64;
     } else {
-        g_isoMeta.driverVersion = drvVerX64;
+        g_isoMeta.driverVersion.clear();
     }
     if (g_isoMeta.agentVersion.empty()) g_isoMeta.agentVersion = L"1.4";
 
@@ -1576,6 +1650,156 @@ void StopServiceIfRunning(const wchar_t* serviceName) {
     CloseServiceHandle(scm);
 }
 
+bool RegisterGuestAgentService(const std::wstring& agentExePath, bool startNow) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    std::wstring binPath = L"\"" + agentExePath + L"\" --service";
+    const wchar_t* displayName = L"Virtual Aero Glass Guest Agent Service";
+    SC_HANDLE svc = CreateServiceW(
+        scm, L"VAGGuestAgentService", displayName,
+        SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+        SERVICE_ERROR_NORMAL, binPath.c_str(), nullptr,
+        nullptr, nullptr, nullptr, nullptr);
+    bool ok = (svc != nullptr);
+    if (!svc && GetLastError() == ERROR_SERVICE_EXISTS) {
+        svc = OpenServiceW(scm, L"VAGGuestAgentService",
+                          SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS);
+        if (svc) {
+            SERVICE_STATUS ss = {};
+            if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED) {
+                ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+                for (int i = 0; i < 20; ++i) {
+                    Sleep(150);
+                    if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_STOPPED) break;
+                }
+            }
+            ok = ChangeServiceConfigW(
+                svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                binPath.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, displayName) != FALSE;
+        }
+    }
+    if (ok && svc && startNow) {
+        StartServiceW(svc, 0, nullptr);
+    }
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+bool RegisterAgentRunKey(const std::wstring& agentExePath) {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        0, nullptr, 0, KEY_SET_VALUE | Native64RegFlag(), nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    std::wstring value = L"\"" + agentExePath + L"\"";
+    LONG rc = RegSetValueExW(hKey, L"VAGGuestAgent", 0, REG_SZ,
+                             reinterpret_cast<const BYTE*>(value.c_str()),
+                             (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(hKey);
+    return rc == ERROR_SUCCESS;
+}
+
+bool ApplyWellKnownProgramDataAcl(const std::wstring& dirPath) {
+    // Well-Known SIDs: SY=Full, BA=Full, BU=Modify (OS-language independent, works on XP SP3 -> Win11)
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)",
+            SDDL_REVISION_1, &sd, nullptr) || !sd) {
+        return false;
+    }
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    PACL dacl = nullptr;
+    bool ok = false;
+    if (GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) && daclPresent && dacl) {
+        DWORD rc = SetNamedSecurityInfoW(
+            const_cast<LPWSTR>(dirPath.c_str()), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, dacl, nullptr);
+        ok = (rc == ERROR_SUCCESS);
+    }
+    LocalFree(sd);
+    return ok;
+}
+
+bool InstallLegacyPnPDisplayDriver(const std::wstring& infPath, bool& needsReboot, std::wstring& detailLog) {
+    // Dynamic load so Setup.exe maintains minimal XP-compatible imports (5.1.2600).
+    typedef BOOL(WINAPI* PFN_SetupCopyOEMInfW)(
+        LPCWSTR, LPCWSTR, DWORD, DWORD, LPWSTR, DWORD, PDWORD, LPWSTR*);
+    typedef BOOL(WINAPI* PFN_UpdateDriverForPlugAndPlayDevicesW)(
+        HWND, LPCWSTR, LPCWSTR, DWORD, PBOOL);
+
+    HMODULE hSetupApi = LoadLibraryW(L"setupapi.dll");
+    if (hSetupApi) {
+        auto pCopyOemInf = reinterpret_cast<PFN_SetupCopyOEMInfW>(
+            GetProcAddress(hSetupApi, "SetupCopyOEMInfW"));
+        if (pCopyOemInf) {
+            WCHAR oemInf[MAX_PATH] = {};
+            if (pCopyOemInf(infPath.c_str(), nullptr, 1 /*SPOST_PATH*/, 0,
+                            oemInf, MAX_PATH, nullptr, nullptr)) {
+                detailLog += L"SetupCopyOEMInfW -> ";
+                detailLog += oemInf;
+                detailLog += L"; ";
+            }
+        }
+        FreeLibrary(hSetupApi);
+    }
+
+    HMODULE hNewDev = LoadLibraryW(L"newdev.dll");
+    if (!hNewDev) {
+        detailLog += L"newdev.dll unavailable";
+        return false;
+    }
+    auto pUpdateDrv = reinterpret_cast<PFN_UpdateDriverForPlugAndPlayDevicesW>(
+        GetProcAddress(hNewDev, "UpdateDriverForPlugAndPlayDevicesW"));
+    if (!pUpdateDrv) {
+        FreeLibrary(hNewDev);
+        detailLog += L"UpdateDriverForPlugAndPlayDevicesW missing";
+        return false;
+    }
+
+    // Standard QEMU Bochs VBE (-vga std) and VirtIO GPU hardware IDs.
+    static const LPCWSTR kLegacyHwIds[] = {
+        L"PCI\\VEN_1234&DEV_1111",
+        L"PCI\\VEN_1AF4&DEV_1050",
+    };
+    const DWORD kInstallFlagForce = 0x00000001;
+    const DWORD kErrNoSuchDevInst = 0xE000020B;
+    bool anyNoDevInst = false;
+    DWORD lastErr = ERROR_SUCCESS;
+    for (LPCWSTR hwId : kLegacyHwIds) {
+        BOOL rebootReq = FALSE;
+        if (pUpdateDrv(nullptr, hwId, infPath.c_str(), kInstallFlagForce, &rebootReq)) {
+            FreeLibrary(hNewDev);
+            needsReboot = true;
+            detailLog += L"UpdateDriverForPlugAndPlayDevicesW bound ";
+            detailLog += hwId;
+            if (rebootReq) detailLog += L" (reboot requested)";
+            return true;
+        }
+        lastErr = GetLastError();
+        if (lastErr == kErrNoSuchDevInst) {
+            anyNoDevInst = true;
+            continue;
+        }
+        WCHAR hexBuf[32] = {};
+        swprintf(hexBuf, 32, L"0x%08lX", static_cast<unsigned long>(lastErr));
+        detailLog += L"UpdateDriverForPlugAndPlayDevicesW(";
+        detailLog += hwId;
+        detailLog += L") failed err=";
+        detailLog += hexBuf;
+        detailLog += L"; ";
+    }
+    FreeLibrary(hNewDev);
+    if (anyNoDevInst && lastErr == kErrNoSuchDevInst) {
+        detailLog += L"no matching PCI display device present (INF staged)";
+        return true;
+    }
+    return false;
+}
+
 bool CopyFileOverwriteWritable(const std::wstring& src, const std::wstring& dst) {
     DWORD attr = GetFileAttributesW(dst.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES &&
@@ -1633,9 +1857,11 @@ void RunInstallationWorker() {
     LogLine(L"Mode: " + std::wstring(g_isUpgrade ? L"Upgrade" : L"Install") +
             (g_opts.quiet ? L" (quiet)" : L" (interactive)"));
 
-    std::wstring drvInf = is64
-        ? (g_isoRoot + L"\\drivers\\viogpu3d\\viogpu3d.inf")
-        : (g_isoRoot + L"\\drivers\\viogpu3d-x86\\viogpu3d.inf");
+    bool isPreVista = IsPreVistaKernel();
+    bool hasBcdEdit = FileExists(NativeSystemExe(L"bcdedit.exe"));
+    bool hasPnpUtil = FileExists(NativeSystemExe(L"pnputil.exe"));
+    bool hasIcacls = FileExists(NativeSystemExe(L"icacls.exe"));
+    std::wstring drvInf = ResolveDriverInfPath(g_isoRoot, nt, is64);
     std::wstring agentSrc = is64
         ? (g_isoRoot + L"\\agent\\vag-agent.exe")
         : (g_isoRoot + L"\\agent\\vag-agent-x86.exe");
@@ -1651,7 +1877,9 @@ void RunInstallationWorker() {
         if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_INSTALL_DONE, 0, 0);
     };
 
-    if (!FileExists(drvInf)) {
+    bool skipDriver = g_opts.noDriver || drvInf.empty();
+    g_outcome.driverSkipped = skipDriver;
+    if (!skipDriver && !FileExists(drvInf)) {
         failWith(L"Driver INF not found for " + arch + L": " + drvInf,
                  L"未找到适用于 " + arch + L" 的驱动 INF 文件: " + drvInf);
         return;
@@ -1671,7 +1899,10 @@ void RunInstallationWorker() {
     //     cert\*.cer           -> LocalMachine\ROOT AND LocalMachine\TrustedPublisher
     ReportProgress(10, L(L"Step 1/9: Installing driver test certificate...",
                          L"步骤 1/9：正在安装驱动测试证书..."));
-    {
+    if (skipDriver) {
+        LogLine(L"  Skipped driver certificate step (" +
+                std::wstring(g_opts.noDriver ? L"/nodriver" : (L"no OS-specific driver INF present for " + nt.displayNameEn)) + L").");
+    } else {
         std::wstring certDir = g_isoRoot + L"\\cert";
         std::wstring certRootDir = certDir + L"\\root";
         std::wstring certCaDir = certDir + L"\\ca";
@@ -1722,11 +1953,14 @@ void RunInstallationWorker() {
         }
     }
 
-    // Step 2: Enable testsigning in BCD
+    // Step 2: Enable testsigning in BCD (capability-probed: requires bcdedit.exe)
     ReportProgress(20, L(L"Step 2/9: Enabling Windows test-signing mode...",
                          L"步骤 2/9：正在启用 Windows 测试签名模式..."));
     bool testSigningActive = IsTestSigningActiveThisBoot();
-    {
+    if (skipDriver || !hasBcdEdit) {
+        LogLine(L"  Skipped BCD test-signing (" +
+                std::wstring(!hasBcdEdit ? L"bcdedit.exe not present on this OS" : L"driver step skipped") + L").");
+    } else {
         DWORD rc = 1;
         std::wstring out;
         std::wstring cmd = L"\"" + NativeSystemExe(L"bcdedit.exe") + L"\" /set testsigning on";
@@ -1745,10 +1979,35 @@ void RunInstallationWorker() {
         }
     }
 
-    // Step 3: Install WDDM 1.1 driver via pnputil and verify actual device binding
-    ReportProgress(35, L(L"Step 3/9: Installing WDDM 1.1 Aero Glass display driver...",
-                         L"步骤 3/9：正在安装 WDDM 1.1 Aero Glass 显卡驱动..."));
-    {
+    // Step 3: Install display driver (capability-probed: legacy PnP on XP vs pnputil + binding verification on Vista+)
+    ReportProgress(35, L(L"Step 3/9: Installing display driver...",
+                         L"步骤 3/9：正在安装显卡驱动..."));
+    if (skipDriver) {
+        LogLine(L"  Skipped display driver installation (" +
+                std::wstring(g_opts.noDriver ? L"/nodriver" : (L"no OS-specific driver INF present for " + nt.displayNameEn)) + L").");
+    } else if (!hasPnpUtil) {
+        bool legacyReboot = false;
+        std::wstring legacyDetail;
+        if (InstallLegacyPnPDisplayDriver(drvInf, legacyReboot, legacyDetail)) {
+            LogLine(L"  [legacy-pnp] " + legacyDetail);
+            if (legacyReboot) g_outcome.needsReboot = true;
+        } else {
+            LogLine(L"  [legacy-pnp] fallback to InstallHinfSection (" + legacyDetail + L")");
+            DWORD rc = 1;
+            std::wstring out;
+            std::wstring cmd = L"\"" + NativeSystemExe(L"rundll32.exe") +
+                               L"\" setupapi.dll,InstallHinfSection DefaultInstall 132 \"" + drvInf + L"\"";
+            bool ran = RunHiddenCaptureOutput(cmd, 180000, rc, out);
+            LogMultilineOutput(L"  [setupapi] ", out);
+            if (!ran || (rc != 0 && rc != 3010)) {
+                failWith(L"Legacy display driver install failed (exit code " + std::to_wstring(rc) + L").",
+                         L"传统显卡驱动安装失败 (退出码 " + std::to_wstring(rc) + L")。");
+                return;
+            }
+            g_outcome.needsReboot = true;
+            LogLine(L"  Legacy display driver INF installed (reboot recommended).");
+        }
+    } else {
         std::wstring targetVerStr = ParseDriverVersionFromInf(drvInf);
         if (targetVerStr.empty()) targetVerStr = g_isoMeta.driverVersion;
         QuadVersion targetQuad = ParseQuadVersion(targetVerStr);
@@ -1897,6 +2156,7 @@ void RunInstallationWorker() {
                          L"步骤 5/9：正在安装 Virtual Aero Glass 客户机代理..."));
     SHCreateDirectoryExW(nullptr, agentDir.c_str(), nullptr);
     StopServiceIfRunning(L"VAGPreLogonDPI");
+    StopServiceIfRunning(L"VAGGuestAgentService");
     TerminateRunningProcessesByName(L"vag-agent.exe");
     bool copiedAgent = false;
     for (int attempt = 0; attempt < 6; ++attempt) {
@@ -1928,9 +2188,9 @@ void RunInstallationWorker() {
         CopyFileOverwriteWritable(tlsBatSrc, agentDir + L"\\InstallTLSFix.bat");
     }
 
-    // Ensure %ProgramData%\VirtualAeroGlass exists with Users Modify ACL
+    // Ensure %ProgramData%\VirtualAeroGlass exists with Well-Known SID Users Modify ACL (Win2k/XP -> Win11+)
     SHCreateDirectoryExW(nullptr, dataDir.c_str(), nullptr);
-    {
+    if (!ApplyWellKnownProgramDataAcl(dataDir) && hasIcacls) {
         DWORD rc = 0;
         std::wstring out;
         std::wstring cmd = L"\"" + NativeSystemExe(L"icacls.exe") + L"\" \"" + dataDir +
@@ -1938,9 +2198,9 @@ void RunInstallationWorker() {
         RunHiddenCaptureOutput(cmd, 15000, rc, out);
     }
 
-    // Step 6: Register scheduled tasks via native COM Task Scheduler 2.0
+    // Step 6: Register scheduled tasks via runtime COM probe (falls back to HKLM Run on XP / Longhorn pre-reset)
     ReportProgress(70, L(L"Step 6/9: Registering Guest Agent & elevated helper tasks...",
-                         L"步骤 6/9：正在注册计划任务..."));
+                         L"步骤 6/9：正在注册计划任务与启动项..."));
     ComPtr<ITaskService> taskSvc;
     ComPtr<ITaskFolder> rootFolder;
     bool taskSchedulerReady = false;
@@ -1952,52 +2212,65 @@ void RunInstallationWorker() {
         }
     }
     if (!taskSchedulerReady) {
-        failWith(L"Failed to connect to Windows Task Scheduler 2.0 service.",
-                 L"无法连接到 Windows 计划任务服务 (Task Scheduler 2.0)。");
-        return;
-    }
-
-    if (!RegisterLogonTask(taskSvc.Get(), rootFolder.Get(), L"VAGGuestAgent",
-                           agentDst, L"", TASK_RUNLEVEL_LUA, L"PT0S", true)) {
-        failWith(L"Failed to register VAGGuestAgent logon task.",
-                 L"注册 VAGGuestAgent 登录任务失败。");
-        return;
-    }
-    LogLine(L"  Registered logon task VAGGuestAgent (battery-safe, LUA).");
-
-    if (RegisterSystemOnDemandTask(taskSvc.Get(), rootFolder.Get(), L"VAGClockSync",
-                                   agentDst, L"--apply-clock-file", L"PT1M")) {
-        LogLine(L"  Registered on-demand SYSTEM task VAGClockSync.");
+        if (!RegisterAgentRunKey(agentDst)) {
+            failWith(L"Failed to register HKLM Run startup entry for VAGGuestAgent.",
+                     L"无法注册 VAGGuestAgent 开机启动项 (HKLM Run)。");
+            return;
+        }
+        LogLine(L"  Registered HKLM\\...\\Run startup entry for VAGGuestAgent (Task Scheduler 2.0 unavailable).");
     } else {
-        LogLine(L"  [WARN] Could not register VAGClockSync task.");
-    }
+        if (!RegisterLogonTask(taskSvc.Get(), rootFolder.Get(), L"VAGGuestAgent",
+                               agentDst, L"", TASK_RUNLEVEL_LUA, L"PT0S", true)) {
+            failWith(L"Failed to register VAGGuestAgent logon task.",
+                     L"注册 VAGGuestAgent 登录任务失败。");
+            return;
+        }
+        LogLine(L"  Registered logon task VAGGuestAgent (battery-safe, LUA).");
 
-    if (RegisterSystemOnDemandTask(taskSvc.Get(), rootFolder.Get(), L"VAGApplyTLSFix",
-                                   agentDst, L"--apply-tls-fix", L"PT5M")) {
-        LogLine(L"  Registered on-demand SYSTEM task VAGApplyTLSFix.");
-    } else {
-        LogLine(L"  [WARN] Could not register VAGApplyTLSFix task.");
-    }
-
-    if (g_opts.scheduleWinSat) {
-        std::wstring cmdExe = NativeSystem32DisplayPath(L"cmd.exe");
-        std::wstring winSatArgs = L"/c schtasks /Delete /F /TN VAGWinSATOnce & winsat formal";
-        if (RegisterLogonTask(taskSvc.Get(), rootFolder.Get(), L"VAGWinSATOnce",
-                              cmdExe, winSatArgs, TASK_RUNLEVEL_HIGHEST, L"PT30M", false)) {
-            g_outcome.winSatScheduled = true;
-            LogLine(L"  Registered one-time logon task VAGWinSATOnce (battery-safe).");
+        if (RegisterSystemOnDemandTask(taskSvc.Get(), rootFolder.Get(), L"VAGClockSync",
+                                       agentDst, L"--apply-clock-file", L"PT1M")) {
+            LogLine(L"  Registered on-demand SYSTEM task VAGClockSync.");
         } else {
-            LogLine(L"  [WARN] Could not register VAGWinSATOnce task.");
+            LogLine(L"  [WARN] Could not register VAGClockSync task.");
+        }
+
+        if (RegisterSystemOnDemandTask(taskSvc.Get(), rootFolder.Get(), L"VAGApplyTLSFix",
+                                       agentDst, L"--apply-tls-fix", L"PT5M")) {
+            LogLine(L"  Registered on-demand SYSTEM task VAGApplyTLSFix.");
+        } else {
+            LogLine(L"  [WARN] Could not register VAGApplyTLSFix task.");
+        }
+
+        if (g_opts.scheduleWinSat) {
+            std::wstring cmdExe = NativeSystem32DisplayPath(L"cmd.exe");
+            std::wstring winSatArgs = L"/c schtasks /Delete /F /TN VAGWinSATOnce & winsat formal";
+            if (RegisterLogonTask(taskSvc.Get(), rootFolder.Get(), L"VAGWinSATOnce",
+                                  cmdExe, winSatArgs, TASK_RUNLEVEL_HIGHEST, L"PT30M", false)) {
+                g_outcome.winSatScheduled = true;
+                LogLine(L"  Registered one-time logon task VAGWinSATOnce (battery-safe).");
+            } else {
+                LogLine(L"  [WARN] Could not register VAGWinSATOnce task.");
+            }
         }
     }
 
-    // Step 7: Register VAGPreLogonDPI early-boot service
-    ReportProgress(78, L(L"Step 7/9: Registering Pre-Logon DPI boot service...",
-                         L"步骤 7/9：正在注册登录前 DPI 同步服务..."));
+    // Step 7: Register VAGPreLogonDPI early-boot service & optional Dev Harness LocalSystem SCM service
+    ReportProgress(78, L(L"Step 7/9: Registering Guest Agent system services...",
+                         L"步骤 7/9：正在注册客户机系统服务..."));
     if (RegisterPreLogonDpiService(agentDst)) {
         LogLine(L"  Registered early-boot service VAGPreLogonDPI.");
     } else {
         LogLine(L"  [WARN] Could not register VAGPreLogonDPI service (non-fatal).");
+    }
+    if (g_opts.enableDevHarness) {
+        RegWriteDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VirtualAeroGlass\\DevHarness",
+                      L"EnableDevRpc", 1, Native64RegFlag());
+        WriteUtf8FileAtomic(dataDir + L"\\dev_harness.enabled", "enabled=1\n");
+        if (RegisterGuestAgentService(agentDst, false)) {
+            LogLine(L"  Enabled Dev Harness RPC gate & registered VAGGuestAgentService (starts in Step 9).");
+        } else {
+            LogLine(L"  [WARN] Failed to register VAGGuestAgentService.");
+        }
     }
 
     // Step 8: Modern HTTPS (TLS 1.2 + Root CA bundle)
@@ -2076,6 +2349,9 @@ void RunInstallationWorker() {
                         ? L"  [OK] Windows Vista TLS 1.2 update KB4019276 detected."
                         : L"  [NOTE] Windows Vista update KB4019276 was not detected (required for native Schannel TLS 1.2).");
         }
+    } else if (isPreVista || (nt.major == 6 && nt.minor == 0 && nt.build < 6000)) {
+        g_outcome.tlsSkippedOs = true;
+        LogLine(L"  Skipped Modern HTTPS registry writes: Schannel TLS 1.2 is not supported on " + nt.displayNameEn + L".");
     } else if (!IsWin7OrVista()) {
         g_outcome.tlsSkippedOs = true;
         LogLine(L"  Skipped Modern HTTPS registry writes: native TLS 1.2 is built into " + nt.displayNameEn + L".");
@@ -2083,11 +2359,18 @@ void RunInstallationWorker() {
         LogLine(L"  Skipped Modern HTTPS configuration (deselected).");
     }
 
-    // Step 9 (LAST): Start Guest Agent
+    // Step 9 (LAST): Start Guest Agent (and VAGGuestAgentService if Dev Harness enabled)
     ReportProgress(100, L(L"Step 9/9: Starting Virtual Aero Glass Guest Agent...",
                           L"步骤 9/9：正在启动 Virtual Aero Glass 客户机代理..."));
+    if (g_opts.enableDevHarness) {
+        if (RegisterGuestAgentService(agentDst, true)) {
+            LogLine(L"  Started VAGGuestAgentService.");
+        } else {
+            LogLine(L"  [WARN] Could not start VAGGuestAgentService (service remains registered).");
+        }
+    }
     bool agentStarted = false;
-    {
+    if (rootFolder) {
         ComPtr<IRegisteredTask> regTask;
         if (SUCCEEDED(rootFolder->GetTask(Bstr(L"VAGGuestAgent").Get(), regTask.Put())) && regTask) {
             ComPtr<IRunningTask> running;
@@ -2097,7 +2380,7 @@ void RunInstallationWorker() {
             }
         }
     }
-    if (!agentStarted) {
+    if (!agentStarted && taskSchedulerReady) {
         DWORD rc = 1;
         std::wstring out;
         std::wstring cmd = L"\"" + NativeSystemExe(L"schtasks.exe") + L"\" /Run /TN \"VAGGuestAgent\"";
@@ -2151,22 +2434,46 @@ std::wstring BuildCompletionSummary() {
         return s;
     }
 
-    std::wstring drvVer = !g_outcome.verifiedDriverVersion.empty()
-        ? g_outcome.verifiedDriverVersion
-        : ReadInstalledDisplayDriverVersion();
-    s += std::wstring(L(L"Display Driver (WDDM 1.1): ", L"显卡驱动 (WDDM 1.1)："));
-    if (g_outcome.driverStagedOnly) {
-        s += std::wstring(L(L"Staged in Driver Store (", L"已暂存至驱动存储（")) +
-             (drvVer.empty() ? L(L"ready", L"就绪") : drvVer) +
-             L(L")", L"）") + L"\r\n";
+    const wchar_t* drvLabelEn = L"Display Driver (WDDM 1.1): ";
+    const wchar_t* drvLabelZh = L"显卡驱动 (WDDM 1.1)：";
+    if (nt.major < 6 || (nt.major == 6 && nt.minor == 0 && nt.build < 5000)) {
+        drvLabelEn = L"Display Driver (XDDM 2D): ";
+        drvLabelZh = L"显卡驱动 (XDDM 2D)：";
+    } else if (nt.major == 6 && nt.minor == 0) {
+        drvLabelEn = L"Display Driver (WDDM 1.0): ";
+        drvLabelZh = L"显卡驱动 (WDDM 1.0)：";
+    } else if (nt.major >= 10) {
+        drvLabelEn = L"Display Driver (WDDM 2.x): ";
+        drvLabelZh = L"显卡驱动 (WDDM 2.x)：";
+    } else if (nt.major == 6 && nt.minor >= 2) {
+        drvLabelEn = L"Display Driver (WDDM 1.2/1.3): ";
+        drvLabelZh = L"显卡驱动 (WDDM 1.2/1.3)：";
+    }
+    s += std::wstring(L(drvLabelEn, drvLabelZh));
+    if (g_outcome.driverSkipped) {
+        s += std::wstring(L(L"Skipped", L"已跳过")) + L"\r\n";
     } else {
-        s += (drvVer.empty() ? L(L"Installed", L"已安装") : drvVer) + L"\r\n";
+        std::wstring drvVer = !g_outcome.verifiedDriverVersion.empty()
+            ? g_outcome.verifiedDriverVersion
+            : ReadInstalledDisplayDriverVersion();
+        if (g_outcome.driverStagedOnly) {
+            s += std::wstring(L(L"Staged in Driver Store (", L"已暂存至驱动存储（")) +
+                 (drvVer.empty() ? L(L"ready", L"就绪") : drvVer) +
+                 L(L")", L"）") + L"\r\n";
+        } else {
+            s += (drvVer.empty() ? L(L"Installed", L"已安装") : drvVer) + L"\r\n";
+        }
     }
     s += std::wstring(L(L"Guest Agent: v", L"客户机代理：v")) + g_isoMeta.agentVersion + L"\r\n";
 
     if (g_outcome.tlsSkippedOs) {
-        s += L(L"Modern HTTPS (TLS 1.2): Built into ", L"现代 HTTPS (TLS 1.2)：已内置于 ") +
-             (g_isZh ? nt.displayNameZh : nt.displayNameEn) + L"\r\n";
+        if (IsPreVistaKernel() || (nt.major == 6 && nt.minor == 0 && nt.build < 6000)) {
+            s += L(L"Modern HTTPS (TLS 1.2): Not supported on ", L"现代 HTTPS (TLS 1.2)：当前系统不支持 ") +
+                 (g_isZh ? nt.displayNameZh : nt.displayNameEn) + L"\r\n";
+        } else {
+            s += L(L"Modern HTTPS (TLS 1.2): Built into ", L"现代 HTTPS (TLS 1.2)：已内置于 ") +
+                 (g_isZh ? nt.displayNameZh : nt.displayNameEn) + L"\r\n";
+        }
     } else if (g_outcome.tlsApplied) {
         s += L(L"Modern HTTPS (TLS 1.2): Enabled", L"现代 HTTPS (TLS 1.2)：已启用");
         if (g_outcome.certsImported > 0) {
@@ -2347,11 +2654,44 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
         S(20), S(88), S(480), S(32), hwnd, reinterpret_cast<HMENU>(IDC_LBL_INTRO), hInst, nullptr);
     setFont(g_lblIntro, g_fontNormal);
 
+    WindowsNTVersion ntComp = GetWindowsNTVersion();
+    const wchar_t* compEn =
+        L"• WDDM 1.1 Aero Glass Display Driver (Direct3D 9Ex / 10.1 / 11)\r\n"
+        L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
+    const wchar_t* compZh =
+        L"• WDDM 1.1 Aero Glass 显卡驱动 (Direct3D 9Ex / 10.1 / 11)\r\n"
+        L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
+    if (ntComp.major < 6 || (ntComp.major == 6 && ntComp.minor == 0 && ntComp.build < 5000)) {
+        compEn =
+            L"• XDDM 2D Display Driver (Bochs VBE High-Resolution Support)\r\n"
+            L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
+        compZh =
+            L"• XDDM 2D 显卡驱动（Bochs VBE 高分辨率支持）\r\n"
+            L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
+    } else if (ntComp.major == 6 && ntComp.minor == 0) {
+        compEn =
+            L"• WDDM 1.0 Display Driver (if bundled on ISO)\r\n"
+            L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
+        compZh =
+            L"• WDDM 1.0 显卡驱动（若镜像包含）\r\n"
+            L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
+    } else if (ntComp.major >= 10) {
+        compEn =
+            L"• WDDM 2.x 3D Display Driver (Direct3D 9Ex / 10.1 / 11)\r\n"
+            L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
+        compZh =
+            L"• WDDM 2.x 3D 显卡驱动 (Direct3D 9Ex / 10.1 / 11)\r\n"
+            L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
+    } else if (ntComp.major == 6 && ntComp.minor >= 2) {
+        compEn =
+            L"• WDDM 1.2/1.3 3D Display Driver (Direct3D 9Ex / 10.1 / 11)\r\n"
+            L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
+        compZh =
+            L"• WDDM 1.2/1.3 3D 显卡驱动 (Direct3D 9Ex / 10.1 / 11)\r\n"
+            L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
+    }
     g_lblComponents = CreateWindowExW(0, L"STATIC",
-        L(L"• WDDM 1.1 Aero Glass Display Driver (Direct3D 9Ex / 10.1 / 11)\r\n"
-          L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)",
-          L"• WDDM 1.1 Aero Glass 显卡驱动 (Direct3D 9Ex / 10.1 / 11)\r\n"
-          L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）"),
+        L(compEn, compZh),
         WS_CHILD | SS_LEFT | SS_NOPREFIX,
         S(28), S(124), S(468), S(42), hwnd, reinterpret_cast<HMENU>(IDC_LBL_COMPONENTS), hInst, nullptr);
     setFont(g_lblComponents, g_fontNormal);
@@ -2364,6 +2704,7 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
     setFont(g_chkTls, g_fontNormal);
 
     bool tlsSupported = IsWin7OrVista();
+    bool preVistaTls = IsPreVistaKernel() || (ntComp.major == 6 && ntComp.minor == 0 && ntComp.build < 6000);
     if (tlsSupported) {
         SendMessageW(g_chkTls, BM_SETCHECK, g_opts.enableTlsFix ? BST_CHECKED : BST_UNCHECKED, 0);
     } else {
@@ -2375,8 +2716,11 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
         tlsSupported
             ? L(L"Enables TLS 1.2 in Schannel/WinHTTP and installs modern Root CA certificates.",
                 L"在 Schannel/WinHTTP 中启用 TLS 1.2 并导入最新根证书机构列表。")
-            : L(L"Already built into this version of Windows — no registry changes needed.",
-                L"此版本 Windows 已内置现代 TLS 1.2，无需修改注册表。"),
+            : (preVistaTls
+                   ? L(L"Schannel TLS 1.2 is not supported on this version of Windows.",
+                       L"此版本 Windows 不支持原生 Schannel TLS 1.2。")
+                   : L(L"Already built into this version of Windows — no registry changes needed.",
+                       L"此版本 Windows 已内置现代 TLS 1.2，无需修改注册表。")),
         WS_CHILD | SS_LEFT | SS_NOPREFIX,
         S(38), S(206), S(462), S(32), hwnd, reinterpret_cast<HMENU>(IDC_LBL_TLS_NOTE), hInst, nullptr);
     setFont(g_lblTlsNote, g_fontSmall);
@@ -2631,6 +2975,10 @@ void ParseCommandLine() {
             explicitNoTls = true;
         } else if (arg == L"/nowinsat" || arg == L"-nowinsat") {
             explicitNoWinSat = true;
+        } else if (arg == L"/nodriver" || arg == L"-nodriver") {
+            g_opts.noDriver = true;
+        } else if (arg == L"/enable-dev-harness" || arg == L"-enable-dev-harness") {
+            g_opts.enableDevHarness = true;
         }
     }
     LocalFree(argv);

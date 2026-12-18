@@ -12,6 +12,7 @@ INSTALL_BAT = TOOLS_DIR / 'InstallTools.bat'
 SETUP_DIR = TOOLS_DIR / 'Setup'
 SETUP_CPP = SETUP_DIR / 'setup.cpp'
 SETUP_CMD = SETUP_DIR / 'build-setup.cmd'
+AGENT_CMD = SOURCE / 'tools' / 'WinGuestAgent' / 'build-agent.cmd'
 VERIFY_HDR = SETUP_DIR / 'driver_verify_logic.h'
 INF_X64 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d.inf'
 INF_X86 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d_x86.inf'
@@ -200,11 +201,40 @@ class InstallToolsBatchTests(unittest.TestCase):
         # /quiet without elevation fails immediately with exit /b 1
         self.assertIn('Administrator privileges are required to run InstallTools.bat in /quiet mode.', self.bat_text)
 
-        # ISO read-only attribute clearing and VAGPreLogonDPI stop before replacing vag-agent.exe
+        # ISO read-only attribute clearing and service stops before replacing vag-agent.exe
         self.assertIn('"%SYSNATIVE%\\sc.exe" stop VAGPreLogonDPI', self.bat_text)
+        self.assertIn('"%SYSNATIVE%\\sc.exe" stop VAGGuestAgentService', self.bat_text)
         self.assertIn('"%SYSNATIVE%\\attrib.exe" -R "%AGENT_DIR%\\vag-agent.exe"', self.bat_text)
         self.assertIn('"%SYSNATIVE%\\attrib.exe" -R "%AGENT_DIR%\\InstallTLSFix.bat"', self.bat_text)
         self.assertIn('"%SYSNATIVE%\\attrib.exe" -R "%AGENT_DIR%\\certs\\*"', self.bat_text)
+
+    def test_multi_os_driver_routing_and_dev_harness_contracts(self) -> None:
+        # 4-era continuous NT driver routing preserving Win7 zero-regression track
+        for expected in (
+            r'drivers\viogpu3d\viogpu3d.inf',
+            r'drivers\viogpu3d-x86\viogpu3d.inf',
+            r'drivers\wddm-win8-%ARCH%\viogpu3d.inf',
+            r'drivers\wddm-modern-%ARCH%\viogpu3d.inf',
+            r'drivers\xp-%ARCH%\viogpu_xp.inf',
+            r'drivers\vista-%ARCH%\viogpu3d.inf',
+            '/nodriver',
+            '/enable-dev-harness',
+            'HAS_BCDEDIT',
+            'HAS_PNPUTIL',
+            'HAS_ICACLS',
+            'HAS_CERTUTIL',
+            'InstallHinfSection DefaultInstall 132',
+            r'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+            'VAGGuestAgentService',
+            r'"%SYSNATIVE%\sc.exe" start VAGGuestAgentService',
+        ):
+            self.assertIn(expected, self.bat_text)
+
+        # Ensure batch/cmd scripts remain pure ASCII for legacy cmd.exe codepage safety
+        for script_path in (INSTALL_BAT, SETUP_CMD, AGENT_CMD):
+            raw = script_path.read_bytes()
+            non_ascii = [b for b in raw if b >= 0x80]
+            self.assertEqual(non_ascii, [], f'{script_path.name} contains non-ASCII bytes')
 
 
 class SetupCppLogicAndBuildTests(unittest.TestCase):
@@ -227,8 +257,37 @@ class SetupCppLogicAndBuildTests(unittest.TestCase):
         self.assertIn('L"CA"', cpp_text)
         self.assertIn('L"TrustedPublisher"', cpp_text)
         self.assertIn('StopServiceIfRunning(L"VAGPreLogonDPI")', cpp_text)
+        self.assertIn('StopServiceIfRunning(L"VAGGuestAgentService")', cpp_text)
         self.assertIn('CopyFileOverwriteWritable', cpp_text)
         self.assertIn('SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL)', cpp_text)
+
+    def test_multi_os_setup_and_xp_build_script_contracts(self) -> None:
+        cpp_text = SETUP_CPP.read_text(encoding='utf-8')
+        for expected in (
+            'ResolveDriverInfPath',
+            'wddm-win8-x64',
+            'wddm-modern-x64',
+            'xp-x86',
+            'vista-x64',
+            'ApplyWellKnownProgramDataAcl',
+            'RegisterGuestAgentService',
+            'RegisterAgentRunKey',
+            'InstallLegacyPnPDisplayDriver',
+            'L"/nodriver"',
+            'L"/enable-dev-harness"',
+        ):
+            self.assertIn(expected, cpp_text)
+
+        for script_path, role in ((SETUP_CMD, '--role setup'), (AGENT_CMD, '--role vag_agent')):
+            text = script_path.read_text(encoding='utf-8')
+            self.assertIn('YY_Thunks_for_WinXP.obj', text)
+            self.assertIn('5.01', text)
+            self.assertIn('win7_pe_validation.py', text)
+            self.assertIn(role, text)
+            self.assertIn(':check_forbidden', text)
+            self.assertIn('VCRUNTIME', text)
+            self.assertIn('api-ms-win-', text)
+            self.assertTrue(text.rstrip().endswith('exit /b 0'))
 
     def test_driver_verify_logic_cpp_unit_suite(self) -> None:
         compiler = shutil.which('clang++') or shutil.which('c++')
@@ -413,8 +472,16 @@ int main(int argc, char** argv) {
                 'SetupDiGetDeviceRegistryPropertyW',
                 'SetupDiDestroyDeviceInfoList',
                 'CM_Get_DevNode_Status',
+                'SetNamedSecurityInfoW',
             ):
                 self.assertIn(sym, imports)
+            for forbidden in (
+                'GetTickCount64',
+                'InitOnceExecuteOnce',
+                'AcquireSRWLockExclusive',
+                'SetProcessDPIAware',
+            ):
+                self.assertNotIn(forbidden, imports)
 
 
 if __name__ == '__main__':

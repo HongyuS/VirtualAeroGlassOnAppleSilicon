@@ -13,6 +13,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 
 #include <windows.h>
 #include <stdint.h>
@@ -22,8 +25,17 @@
 #include <math.h>
 #include <stdarg.h>
 
-/* Placement new (used with -nostdinc++ so zero UCRT-built libstdc++ is pulled in). */
+/* Placement new (used with -nostdinc++ on MinGW; guard against MSVC <new>). */
+#if !defined(__PLACEMENT_NEW_INLINE)
+#define __PLACEMENT_NEW_INLINE
 inline void *operator new(size_t, void *p) noexcept { return p; }
+#endif
+
+#if defined(_MSC_VER)
+#define VAG_NOINLINE __declspec(noinline)
+#else
+#define VAG_NOINLINE __attribute__((noinline))
+#endif
 
 namespace vag {
 
@@ -50,7 +62,7 @@ struct Str {
     }
     Str &operator=(const char *s) { assign(s ? s : "", s ? strlen(s) : 0); return *this; }
 
-    __attribute__((noinline)) void reserve(size_t n) {
+    VAG_NOINLINE void reserve(size_t n) {
         if (n >= 0x10000000u || n + 1 <= cap) return;
         size_t nc = cap ? cap * 2 : 32;
         while (nc < n + 1) nc *= 2;

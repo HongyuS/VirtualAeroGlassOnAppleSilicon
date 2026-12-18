@@ -2,3 +2,9 @@
 # (where core.autocrlf=true by default) does not fail against LF-enforced
 # upstream subtrees such as utmapp/mesa's neptune-protocol/.gitattributes.
 *.patch text eol=lf
+
+# Windows guest runtime batch scripts (XP..Win11 cmd.exe requires strict CRLF
+# for reliable label/goto parsing even when checked out on macOS/Linux).
+Source/tools/ExpressInstall/*.cmd text eol=crlf
+Source/tools/BenchISO/*.cmd text eol=crlf
+Source/tools/WinGuestTools/InstallTools.bat text eol=crlf

@@ -48,6 +48,12 @@ DIR_DELAY_IMPORT = 13
 
 MAX_WIN7_SUBSYSTEM_VERSION = (6, 1)
 MAX_WIN7_OS_VERSION = (6, 1)
+MAX_WIN8_SUBSYSTEM_VERSION = (6, 2)
+MAX_WIN8_OS_VERSION = (6, 2)
+MAX_MODERN_SUBSYSTEM_VERSION = (10, 0)
+MAX_MODERN_OS_VERSION = (10, 0)
+MAX_XP_SUBSYSTEM_VERSION = (5, 1)
+MAX_XP_OS_VERSION = (5, 1)
 MAX_CSTR_BYTES = 4096
 MAX_IMPORT_DESCRIPTORS = 4096
 MAX_THUNKS_PER_DLL = 65536
@@ -129,12 +135,42 @@ FORBIDDEN_WIN8PLUS_SYMBOLS: frozenset[str] = frozenset(s.lower() for s in (
     'ExAllocatePoolZero',
     'ExAllocatePoolUninitialized',
     'ExFreePool2',
+    'ExAllocateTimer',
+    'ExSetTimer',
+    'ExCancelTimer',
+    'ExDeleteTimer',
     'MmMapIoSpaceEx',
     'MmAllocateContiguousNodeMemory',
     'KeQueryUnbiasedInterruptTimePrecise',
     'KeQuerySystemTimePrecise',
     'KeQueryInterruptTimePrecise',
     'KeSetCoalescableTimer',
+))
+
+# Win8.1+/Win10+ kernel-mode exports absent from Win8.0 (NT 6.2.9200).
+FORBIDDEN_WIN8_0_KMD_SYMBOLS: frozenset[str] = frozenset(s.lower() for s in (
+    'ExAllocatePool2',
+    'ExAllocatePool3',
+    'ExAllocatePoolZero',
+    'ExAllocatePoolUninitialized',
+    'ExFreePool2',
+    'ExAllocateTimer',
+    'ExSetTimer',
+    'ExCancelTimer',
+    'ExDeleteTimer',
+    'MmMapIoSpaceEx',
+    'KeQueryUnbiasedInterruptTimePrecise',
+    'KeQuerySystemTimePrecise',
+    'KeQueryInterruptTimePrecise',
+))
+
+# Win10 2004+ (build 19041+) kernel-mode exports absent from Win10 1507 (build 10240).
+FORBIDDEN_MODERN_KMD_SYMBOLS: frozenset[str] = frozenset(s.lower() for s in (
+    'ExAllocatePool2',
+    'ExAllocatePool3',
+    'ExAllocatePoolZero',
+    'ExAllocatePoolUninitialized',
+    'ExFreePool2',
 ))
 
 UMD_REQUIRED_EXPORTS: frozenset[str] = frozenset((
@@ -152,6 +188,14 @@ class RoleSpec:
     default_arch: str | None = None
     allowed_subsystems: frozenset[int] = frozenset((IMAGE_SUBSYSTEM_WINDOWS_GUI, IMAGE_SUBSYSTEM_WINDOWS_CUI))
     required_exports: frozenset[str] = frozenset()
+    max_subsys_version: tuple[int, int] = MAX_WIN7_SUBSYSTEM_VERSION
+    max_os_version: tuple[int, int] = MAX_WIN7_OS_VERSION
+    forbidden_symbols: frozenset[str] = FORBIDDEN_WIN8PLUS_SYMBOLS
+    target_label: str = 'Windows 7 SP1'
+    strict_os_version_always: bool = False
+    require_nonzero_checksum: bool = False
+    forbid_decorated_imports: bool = False
+    require_nonempty_imports: bool = False
 
 
 ROLE_SPECS: dict[str, RoleSpec] = {
@@ -172,6 +216,42 @@ ROLE_SPECS: dict[str, RoleSpec] = {
         default_arch=None,
         allowed_dlls=frozenset(('ntoskrnl.exe', 'hal.dll')),
         allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_NATIVE,)),
+    ),
+    'viogpu3d_win8_sys': RoleSpec(
+        name='viogpu3d_win8_sys',
+        default_arch=None,
+        allowed_dlls=frozenset(('ntoskrnl.exe', 'hal.dll')),
+        allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_NATIVE,)),
+        max_subsys_version=MAX_WIN8_SUBSYSTEM_VERSION,
+        max_os_version=MAX_WIN8_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_WIN8_0_KMD_SYMBOLS,
+        target_label='Windows 8.0/8.1 (WDDM 1.2/1.3)',
+        strict_os_version_always=True,
+    ),
+    'viogpu3d_modern_sys': RoleSpec(
+        name='viogpu3d_modern_sys',
+        default_arch=None,
+        allowed_dlls=frozenset(('ntoskrnl.exe', 'hal.dll')),
+        allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_NATIVE,)),
+        max_subsys_version=MAX_MODERN_SUBSYSTEM_VERSION,
+        max_os_version=MAX_MODERN_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_MODERN_KMD_SYMBOLS,
+        target_label='Windows 10+ (WDDM 2.x)',
+        strict_os_version_always=True,
+    ),
+    'vagvbe_xp_sys': RoleSpec(
+        name='vagvbe_xp_sys',
+        default_arch='x86',
+        allowed_dlls=frozenset(('videoprt.sys',)),
+        allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_NATIVE,)),
+        max_subsys_version=MAX_XP_SUBSYSTEM_VERSION,
+        max_os_version=MAX_XP_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_WIN8PLUS_SYMBOLS,
+        target_label='Windows XP SP3 (XDDM)',
+        strict_os_version_always=True,
+        require_nonzero_checksum=True,
+        forbid_decorated_imports=True,
+        require_nonempty_imports=True,
     ),
     'viogpuap': RoleSpec(
         name='viogpuap',
@@ -225,7 +305,12 @@ ROLE_SPECS: dict[str, RoleSpec] = {
     'd3dprobe': RoleSpec(
         name='d3dprobe',
         default_arch='x64',
-        allowed_dlls=frozenset(('kernel32.dll', 'user32.dll', 'advapi32.dll')),
+        allowed_dlls=frozenset(('kernel32.dll', 'user32.dll', 'gdi32.dll', 'advapi32.dll', 'ole32.dll')),
+    ),
+    'vag_dxtest': RoleSpec(
+        name='vag_dxtest',
+        default_arch=None,
+        allowed_dlls=frozenset(('kernel32.dll', 'user32.dll', 'gdi32.dll', 'advapi32.dll', 'ole32.dll')),
     ),
 }
 
@@ -243,8 +328,31 @@ ISO_STAGING_PE_MAP: dict[str, tuple[str, str]] = {
     'drivers/viogpu3d-x86/viogpu3d.sys': ('viogpu3d_sys', 'x86'),
     'drivers/viogpu3d-x86/vgpusrv.exe': ('vgpusrv', 'x86'),
     'drivers/viogpu3d-x86/viogpuap.exe': ('viogpuap', 'x86'),
-    # Optional diagnostic probe if ever staged alongside Guest Tools
+    # Win8.0/8.1 WDDM 1.2/1.3 track
+    'drivers/wddm-win8-x64/neptune_umd.dll': ('neptune_umd', 'x64'),
+    'drivers/wddm-win8-x64/neptune_umd_x86.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/wddm-win8-x64/viogpu3d.sys': ('viogpu3d_win8_sys', 'x64'),
+    'drivers/wddm-win8-x64/vgpusrv.exe': ('vgpusrv', 'x64'),
+    'drivers/wddm-win8-x64/viogpuap.exe': ('viogpuap', 'x64'),
+    'drivers/wddm-win8-x86/neptune_umd.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/wddm-win8-x86/viogpu3d.sys': ('viogpu3d_win8_sys', 'x86'),
+    'drivers/wddm-win8-x86/vgpusrv.exe': ('vgpusrv', 'x86'),
+    'drivers/wddm-win8-x86/viogpuap.exe': ('viogpuap', 'x86'),
+    # Modern Win10+ WDDM 2.0/2.2 track
+    'drivers/wddm-modern-x64/neptune_umd.dll': ('neptune_umd', 'x64'),
+    'drivers/wddm-modern-x64/neptune_umd_x86.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/wddm-modern-x64/viogpu3d.sys': ('viogpu3d_modern_sys', 'x64'),
+    'drivers/wddm-modern-x64/vgpusrv.exe': ('vgpusrv', 'x64'),
+    'drivers/wddm-modern-x64/viogpuap.exe': ('viogpuap', 'x64'),
+    'drivers/wddm-modern-x86/neptune_umd.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/wddm-modern-x86/viogpu3d.sys': ('viogpu3d_modern_sys', 'x86'),
+    'drivers/wddm-modern-x86/vgpusrv.exe': ('vgpusrv', 'x86'),
+    'drivers/wddm-modern-x86/viogpuap.exe': ('viogpuap', 'x86'),
+    # Windows XP SP3 x86 2D XDDM miniport track
+    'drivers/xp-x86/vagvbe.sys': ('vagvbe_xp_sys', 'x86'),
+    # Optional diagnostic probes if ever staged alongside Guest Tools
     'probe/d3dprobe.exe': ('d3dprobe', 'x64'),
+    'probe/d3dprobe_x86.exe': ('d3dprobe', 'x86'),
 }
 
 PE_SUFFIXES: frozenset[str] = frozenset(('.dll', '.exe', '.sys'))
@@ -276,6 +384,7 @@ class ParsedPE:
     imports: dict[str, list[str]]
     delay_imports: dict[str, list[str]]
     exports: list[str]
+    checksum: int = 0
 
 
 def _rva_to_offset(rva: int, sections: list[_Section], data_len: int) -> int | None:
@@ -513,6 +622,7 @@ def parse_pe_bytes(data: bytes) -> ParsedPE:
     major_os, minor_os, _maj_img, _min_img, major_subsys, minor_subsys = struct.unpack_from(
         '<HHHHHH', data, opt_off + 40
     )
+    checksum = struct.unpack_from('<I', data, opt_off + 64)[0]
     subsystem, _dll_chars = struct.unpack_from('<HH', data, opt_off + 68)
     num_rva_and_sizes = struct.unpack_from('<I', data, opt_off + dd_rel_off - 4)[0]
 
@@ -571,6 +681,7 @@ def parse_pe_bytes(data: bytes) -> ParsedPE:
         imports=imports,
         delay_imports=delay_imports,
         exports=exports,
+        checksum=checksum,
     )
 
 
@@ -622,22 +733,30 @@ def validate_pe_file(
         expected_sub = ', '.join(str(s) for s in sorted(spec.allowed_subsystems))
         violations.append(f'subsystem {pe.subsystem} not allowed for role {role!r} (expected: {expected_sub})')
 
-    if (pe.major_subsys, pe.minor_subsys) > MAX_WIN7_SUBSYSTEM_VERSION:
+    if (pe.major_subsys, pe.minor_subsys) > spec.max_subsys_version:
         violations.append(
-            f'SubsystemVersion {pe.major_subsys}.{pe.minor_subsys} exceeds Windows 7 SP1 maximum '
-            f'{MAX_WIN7_SUBSYSTEM_VERSION[0]}.{MAX_WIN7_SUBSYSTEM_VERSION[1]}'
+            f'SubsystemVersion {pe.major_subsys}.{pe.minor_subsys} exceeds {spec.target_label} maximum '
+            f'{spec.max_subsys_version[0]}.{spec.max_subsys_version[1]}'
         )
 
-    if (pe.major_os, pe.minor_os) > MAX_WIN7_OS_VERSION:
+    if (pe.major_os, pe.minor_os) > spec.max_os_version:
         msg = (
-            f'OSVersion {pe.major_os}.{pe.minor_os} exceeds Windows 7 SP1 '
-            f'{MAX_WIN7_OS_VERSION[0]}.{MAX_WIN7_OS_VERSION[1]} '
+            f'OSVersion {pe.major_os}.{pe.minor_os} exceeds {spec.target_label} '
+            f'{spec.max_os_version[0]}.{spec.max_os_version[1]} '
             f'(SubsystemVersion is {pe.major_subsys}.{pe.minor_subsys})'
         )
-        if strict_os_version:
+        if strict_os_version or spec.strict_os_version_always:
             violations.append(msg)
         else:
             warnings.append(msg)
+
+    if spec.require_nonzero_checksum and pe.checksum == 0:
+        violations.append(
+            f'PE checksum is 0 for role {role!r} (link /RELEASE is required for kernel driver loading)'
+        )
+
+    if spec.require_nonempty_imports and not pe.imports:
+        violations.append(f'empty import table for role {role!r}')
 
     for table_kind, table in (('import', pe.imports), ('delay-load import', pe.delay_imports)):
         for dll_name, symbols in table.items():
@@ -654,13 +773,21 @@ def validate_pe_file(
 
             bad_syms = sorted(
                 sym for sym in symbols
-                if not sym.startswith('Ordinal#') and sym.lower() in FORBIDDEN_WIN8PLUS_SYMBOLS
+                if not sym.startswith('Ordinal#') and sym.lower() in spec.forbidden_symbols
             )
             if bad_syms:
                 violations.append(
-                    f'forbidden Win8+/non-Win7-SP1 {table_kind} symbol(s) from {dll_name!r}: '
+                    f'forbidden non-{spec.target_label} {table_kind} symbol(s) from {dll_name!r}: '
                     f'{", ".join(bad_syms)}'
                 )
+
+            if spec.forbid_decorated_imports:
+                decorated = sorted(sym for sym in symbols if '@' in sym)
+                if decorated:
+                    violations.append(
+                        f'decorated @stdcall {table_kind} symbol(s) from {dll_name!r} for role {role!r}: '
+                        f'{", ".join(decorated)}'
+                    )
 
     if spec.required_exports:
         export_set = set(pe.exports)

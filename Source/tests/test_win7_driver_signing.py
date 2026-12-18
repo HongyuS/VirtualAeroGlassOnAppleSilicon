@@ -785,6 +785,235 @@ class Win7DriverSigningTests(unittest.TestCase):
             self.assertIn('-auth_level', calls[1])
             self.assertIn('0', calls[1])
 
+    def test_iso_builder_build_manifest_7track_and_fail_closed(self) -> None:
+        if not shutil.which('hdiutil'):
+            self.skipTest('hdiutil required for ISO end-to-end test')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            out_win7 = td / 'out-win7'
+
+            rk, rc = _make_self_signed(
+                td, 'm_root', cn='Manifest Test Root CA',
+                extensions='basicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\n',
+                hash_alg='sha1',
+            )
+            lk, lc = _sign_child(
+                td, 'm_leaf', cn='Manifest Test Signer', ca_key=rk, ca_crt=rc,
+                extensions='basicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\nextendedKeyUsage = codeSigning\n',
+                hash_alg='sha1',
+            )
+            cat_sha1 = _make_fake_cat(td, 'm_sha1', signer_key=lk, signer_crt=lc, extra_certs=[rc], md='sha1')
+            cat_sha256 = _make_fake_cat(td, 'm_sha256', signer_key=lk, signer_crt=lc, extra_certs=[rc], md='sha256')
+            leaf_sha1_thumb = validate_catalog_file(cat_sha1).leaf.sha1_thumbprint
+
+            def make_wddm_pkg(pkg_dir: Path, cat_src: Path, x86: bool, kmd_ver: tuple[int, int], kmd_imports: list[str]) -> None:
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+                files = ISO_MOD.REQUIRED_DRIVER_FILES_X86 if x86 else ISO_MOD.REQUIRED_DRIVER_FILES
+                for fname in files:
+                    arch = 'x86' if (x86 or fname == 'neptune_umd_x86.dll') else 'x64'
+                    if fname == 'viogpu3d.cat':
+                        shutil.copy2(cat_src, pkg_dir / fname)
+                    elif fname == 'viogpu3d.inf':
+                        (pkg_dir / fname).write_text('[Version]\nDriverVer=12/18/2026,8.17.1.58201\n', encoding='ascii')
+                    elif fname == 'viogpu3d.sys':
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch,
+                                subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                                subsystem_version=kmd_ver,
+                                os_version=kmd_ver,
+                                imports={'ntoskrnl.exe': kmd_imports, 'HAL.dll': ['KeQueryPerformanceCounter']},
+                            )
+                        )
+                    elif fname in ('neptune_umd.dll', 'neptune_umd_x86.dll'):
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch,
+                                imports={'KERNEL32.dll': ['SwitchToThread'], 'USER32.dll': ['EnumDisplayDevicesA'], 'GDI32.dll': ['CreateDCA']},
+                                exports=PE_TEST_MOD.UMD_EXPORTS,
+                            )
+                        )
+                    elif fname == 'vgpusrv.exe':
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch,
+                                imports={'KERNEL32.dll': ['ExitProcess'], 'ADVAPI32.dll': ['SetServiceStatus']},
+                            )
+                        )
+                    elif fname == 'viogpuap.exe':
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch,
+                                imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': ['SetDisplayConfig'], 'GDI32.dll': ['D3DKMTEscape']},
+                            )
+                        )
+
+            make_wddm_pkg(out_win7 / 'pkg58201', cat_sha1, False, (6, 1), ['ExAllocatePoolWithTag'])
+            make_wddm_pkg(out_win7 / 'pkg58201-x86', cat_sha1, True, (6, 1), ['ExAllocatePoolWithTag'])
+            make_wddm_pkg(out_win7 / 'pkg58201-win8', cat_sha256, False, (6, 2), ['ExAllocatePoolWithTag'])
+            make_wddm_pkg(out_win7 / 'pkg58201-win8-x86', cat_sha256, True, (6, 2), ['ExAllocatePoolWithTag'])
+            make_wddm_pkg(out_win7 / 'pkg58201-modern', cat_sha256, False, (10, 0), ['ExAllocatePoolWithTag', 'MmMapIoSpaceEx'])
+            make_wddm_pkg(out_win7 / 'pkg58201-modern-x86', cat_sha256, True, (10, 0), ['ExAllocatePoolWithTag', 'MmMapIoSpaceEx'])
+
+            xp_dir = out_win7 / 'xp-x86'
+            xp_dir.mkdir(parents=True, exist_ok=True)
+            (xp_dir / 'viogpu_xp.inf').write_text('[Version]\nDriverVer=12/18/2026,1.0.0.58201\n', encoding='ascii')
+            (xp_dir / 'vagvbe.sys').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    checksum=0x12345678,
+                    imports={'VIDEOPRT.SYS': ['VideoPortInitialize']},
+                )
+            )
+            shutil.copy2(cat_sha1, xp_dir / 'viogpu_xp.cat')
+
+            agent_dir = out_win7 / 'agent'
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            (agent_dir / 'vag-agent.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x64',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 2),
+                    os_version=(5, 2),
+                    imports={'KERNEL32.dll': ['ExitProcess'], 'WINHTTP.dll': ['WinHttpOpen']},
+                    delay_imports={'gdiplus.dll': ['GdiplusStartup']},
+                )
+            )
+            (agent_dir / 'vag-agent-x86.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['ExitProcess'], 'WINHTTP.dll': ['WinHttpOpen']},
+                    delay_imports={'gdiplus.dll': ['GdiplusStartup']},
+                )
+            )
+            (agent_dir / 'Setup.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['ExitProcess'], 'SETUPAPI.dll': ['SetupDiGetClassDevsW'], 'CFGMGR32.dll': ['CM_Get_DevNode_Status']},
+                )
+            )
+
+            manifest = {
+                'schema_version': 1,
+                'minor': 58201,
+                'date': '12/18/2026',
+                'umd_version': '8.17.1.58201',
+                'driver_cert_mode': 'chain',
+                'driver_cert_thumbprint': leaf_sha1_thumb,
+                'xp_cat_status': 'signed-sha1',
+                'drivers': {
+                    'win7_x64': 'pkg58201',
+                    'win7_x86': 'pkg58201-x86',
+                    'win8_x64': 'pkg58201-win8',
+                    'win8_x86': 'pkg58201-win8-x86',
+                    'modern_x64': 'pkg58201-modern',
+                    'modern_x86': 'pkg58201-modern-x86',
+                    'xp_x86': 'xp-x86',
+                },
+                'agent': {
+                    'x64': 'agent/vag-agent.exe',
+                    'x86': 'agent/vag-agent-x86.exe',
+                    'setup': 'agent/Setup.exe',
+                },
+            }
+            manifest_path = out_win7 / 'build-manifest.json'
+            manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+
+            iso_out = td / 'manifest7.iso'
+            vjson_out = td / 'manifest7.version.json'
+            res = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_DIR / 'build-win7-guest-tools-iso.py'),
+                    '--build-manifest', str(manifest_path),
+                    '--no-root-certs',
+                    '--version-json-out', str(vjson_out),
+                    '--output', str(iso_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(iso_out.is_file())
+            entries = set(subprocess.check_output(['tar', '-tf', str(iso_out)], text=True).splitlines())
+            for expected in (
+                'Setup.exe',
+                'agent/vag-agent.exe',
+                'agent/vag-agent-x86.exe',
+                'cert/root/VAGTestRoot.cer',
+                'cert/publisher/VAGTestSigner.cer',
+                'drivers/viogpu3d/viogpu3d.sys',
+                'drivers/viogpu3d-x86/viogpu3d.sys',
+                'drivers/wddm-win8-x64/viogpu3d.sys',
+                'drivers/wddm-win8-x86/viogpu3d.sys',
+                'drivers/wddm-modern-x64/viogpu3d.sys',
+                'drivers/wddm-modern-x86/viogpu3d.sys',
+                'drivers/xp-x86/vagvbe.sys',
+                'drivers/xp-x86/viogpu_xp.cat',
+            ):
+                self.assertIn(expected, entries)
+            ver_txt = subprocess.check_output(['tar', '-xOf', str(iso_out), 'VERSION.txt'], text=True)
+            for marker in (
+                'DriverPackage=pkg58201',
+                'DriverPackageX86=pkg58201-x86',
+                'DriverPackageWin8=pkg58201-win8',
+                'DriverPackageWin8X86=pkg58201-win8-x86',
+                'DriverPackageModern=pkg58201-modern',
+                'DriverPackageModernX86=pkg58201-modern-x86',
+                'DriverPackageXpX86=xp-x86',
+                'DriverCertMode=chain',
+            ):
+                self.assertIn(marker, ver_txt)
+
+            # Fail closed when win8_x64 catalog is signed with a different certificate
+            ok2, oc2 = _make_self_signed(
+                td, 'other_signer', cn='Other Signer',
+                extensions='basicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\nextendedKeyUsage = codeSigning\n',
+                hash_alg='sha1',
+            )
+            other_cat = _make_fake_cat(td, 'other_win8', signer_key=ok2, signer_crt=oc2, md='sha256')
+            shutil.copy2(other_cat, out_win7 / 'pkg58201-win8' / 'viogpu3d.cat')
+            bad_iso = td / 'mismatch.iso'
+            res_mm = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_DIR / 'build-win7-guest-tools-iso.py'),
+                    '--build-manifest', str(manifest_path),
+                    '--no-root-certs',
+                    '--output', str(bad_iso),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_mm.returncode, 0)
+            self.assertIn('different certificates', res_mm.stderr)
+            self.assertFalse(bad_iso.exists())
+
+            # Restore catalog, then test fail-closed on missing track & path traversal in manifest
+            shutil.copy2(cat_sha256, out_win7 / 'pkg58201-win8' / 'viogpu3d.cat')
+            bad_manifest = dict(manifest)
+            bad_manifest['drivers'] = dict(manifest['drivers'])
+            bad_manifest['drivers']['xp_x86'] = '../escape'
+            bad_mpath = out_win7 / 'bad-manifest.json'
+            bad_mpath.write_text(json.dumps(bad_manifest), encoding='utf-8')
+            res_esc = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_DIR / 'build-win7-guest-tools-iso.py'),
+                    '--build-manifest', str(bad_mpath),
+                    '--no-root-certs',
+                    '--output', str(td / 'esc.iso'),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_esc.returncode, 0)
+            self.assertIn('escape', res_esc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
