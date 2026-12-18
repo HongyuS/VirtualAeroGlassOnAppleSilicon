@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreVideo/CoreVideo.h>
+#import "VIMGuestFamilies.h"
 #include <math.h>
 
 // Request the actual view geometry, not an artificially narrowed framebuffer.
@@ -99,22 +100,25 @@ static inline NSSize VIMRequestedWindowsGuestPixelSize(NSSize view, CGFloat fact
 }
 
 // Maximum Retina pixel/DPI scale cleanly supported by each Windows guest.
-// Windows Vista / 7 ship full native Aero assets & cursors up to 150% (1.5x);
-// custom 200% breaks legacy Win7 chrome & cursors. Future Windows 10/11
-// guests cleanly support full 2.0x (200% DPI).
+// Derived continuously from VIMWindowsProfiles.h:
+// - Pre-WDDM (< 6000: Win2k / XP / Longhorn pre-reset): 1.0x (96 DPI)
+// - WDDM 1.0–1.2 (6000..9599: Vista / Win7 / Win8.0): 1.5x (144 DPI / 150%)
+// - WDDM 1.3+ HiDPI (>= 9600: Win8.1 / Win10 / Win11+): 2.0x (192 DPI / 200%)
 static inline CGFloat VIMWindowsMaxRetinaScaleForGuest(NSString *guest) {
-    if([guest isEqual:@"vista"]||[guest isEqual:@"win7"])return 1.5;
-    return 2.0;
+    return (CGFloat)VIMWindowsMaxRetinaScaleForConfiguration(guest, nil);
 }
-static inline CGFloat VIMWindowsEffectiveRetinaScale(NSString *guest, BOOL retinaEnabled, CGFloat hostBackingScale) {
+static inline CGFloat VIMWindowsEffectiveRetinaScaleForConfiguration(NSString *guest, NSDictionary *configuration, BOOL retinaEnabled, CGFloat hostBackingScale) {
     if(!retinaEnabled)return 1.0;
     CGFloat backing=(isfinite(hostBackingScale)&&hostBackingScale>1.0)?hostBackingScale:1.0;
     if(backing<=1.0)return 1.0;
-    return MIN(backing,VIMWindowsMaxRetinaScaleForGuest(guest));
+    return MIN(backing,(CGFloat)VIMWindowsMaxRetinaScaleForConfiguration(guest,configuration));
+}
+static inline CGFloat VIMWindowsEffectiveRetinaScale(NSString *guest, BOOL retinaEnabled, CGFloat hostBackingScale) {
+    return VIMWindowsEffectiveRetinaScaleForConfiguration(guest,nil,retinaEnabled,hostBackingScale);
 }
 // Quantize effective Windows scale factor to supported Windows DPI scaling
 // presets (100% / 125% / 150% / 200%; LogPixels 96 / 120 / 144 / 192).
-// Win7/Vista callers pass VIMWindowsEffectiveRetinaScale (capped at 1.5 -> 150% / 144).
+// Vista/Win7/Win8.0 cap at 1.5 -> 150% (144); Win8.1/10/11 reach 2.0 -> 200% (192).
 static inline uint32_t VIMWindowsScalePercentForBackingScale(CGFloat factor) {
     if(!isfinite(factor)||factor<=1.125)return 100u;
     if(factor<=1.375)return 125u;
@@ -127,16 +131,26 @@ static inline uint32_t VIMWindowsLogPixelsForScalePercent(uint32_t percent) {
     if(percent>=113u)return 120u;
     return 96u;
 }
-static inline uint32_t VIMWindowsDesiredDPI(NSString *guest, BOOL retinaEnabled, CGFloat hostBackingScale) {
-    CGFloat effective=VIMWindowsEffectiveRetinaScale(guest,retinaEnabled,hostBackingScale);
+static inline uint32_t VIMWindowsDesiredDPIForConfiguration(NSString *guest, NSDictionary *configuration, BOOL retinaEnabled, CGFloat hostBackingScale) {
+    CGFloat effective=VIMWindowsEffectiveRetinaScaleForConfiguration(guest,configuration,retinaEnabled,hostBackingScale);
     return VIMWindowsLogPixelsForScalePercent(VIMWindowsScalePercentForBackingScale(effective));
+}
+static inline uint32_t VIMWindowsDesiredDPI(NSString *guest, BOOL retinaEnabled, CGFloat hostBackingScale) {
+    return VIMWindowsDesiredDPIForConfiguration(guest,nil,retinaEnabled,hostBackingScale);
 }
 static inline BOOL VIMWindowsRetinaEnabled(NSDictionary *configuration) {
     if(![configuration isKindOfClass:NSDictionary.class])return NO;
     id retinaVal=configuration[@"RetinaEnabled"];
     if([retinaVal isKindOfClass:NSNumber.class])return [retinaVal boolValue];
     id mode=configuration[@"DisplayMode"];
-    return [mode isKindOfClass:NSString.class]&&![mode isEqual:@"scaled"];
+    if([mode isKindOfClass:NSString.class])return ![mode isEqual:@"scaled"];
+    return VIMWindowsDefaultRetinaEnabled(configuration[@"Guest"],configuration);
+}
+static inline BOOL VIMWindowsAutoDisplayScalingEnabled(NSDictionary *configuration) {
+    if(![configuration isKindOfClass:NSDictionary.class])return NO;
+    id val=configuration[@"AutoDisplayScalingEnabled"];
+    if([val isKindOfClass:NSNumber.class])return [val boolValue];
+    return VIMWindowsDefaultAutoDisplayScalingEnabled(configuration[@"Guest"],configuration);
 }
 static inline NSString *VIMWindowsDisplayMode(NSDictionary *configuration) {
     return VIMWindowsRetinaEnabled(configuration)?@"space":@"scaled";
@@ -238,7 +252,9 @@ static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outM
 }
 
 static inline NSString *VIMDefaultDisplayRefreshRate(NSDictionary *configuration) {
-    if([configuration isKindOfClass:NSDictionary.class]&&[configuration[@"Guest"] isEqual:@"win7"])return @"60";
+    if([configuration isKindOfClass:NSDictionary.class]&&VIMIsWindowsGuest(configuration[@"Guest"])) {
+        return VIMWindowsDefaultDisplayRefreshRate(configuration[@"Guest"],configuration);
+    }
     return @"auto";
 }
 static inline NSString *VIMDisplayRefreshRatePreference(NSDictionary *configuration) {

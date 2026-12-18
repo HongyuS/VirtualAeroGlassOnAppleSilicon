@@ -611,18 +611,27 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(self.hardwareIndex==1) {
         NSMutableArray *rows=[NSMutableArray new];
         if(self.machine.windowsGuest) {
-            BOOL retinaOn=[c[@"RetinaEnabled"] isKindOfClass:NSNumber.class]?[c[@"RetinaEnabled"] boolValue]:([c[@"DisplayMode"] isKindOfClass:NSString.class]?![c[@"DisplayMode"] isEqual:@"scaled"]:NO);
+            VIMWindowsCapabilities winCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
+            BOOL retinaOn=VIMWindowsRetinaEnabled(c);
             NSButton *retinaCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.retina-full-resolution", @"Use Retina display resolution") target:self action:@selector(windowsRetinaChanged:)];
             retinaCheck.identifier=@"RetinaEnabled";
-            retinaCheck.state=retinaOn?NSControlStateValueOn:NSControlStateValueOff;
+            retinaCheck.state=(winCaps.hasWDDM&&retinaOn)?NSControlStateValueOn:NSControlStateValueOff;
+            retinaCheck.enabled=winCaps.hasWDDM;
             self.fields[@"RetinaEnabled"]=retinaCheck;
 
+            BOOL autoScaleOn=VIMWindowsAutoDisplayScalingEnabled(c);
             NSButton *autoScaleCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.windows-auto-scaling", @"Automatically adjust user interface size in Windows") target:self action:@selector(autoDisplayScalingChanged:)];
             autoScaleCheck.identifier=@"AutoDisplayScalingEnabled";
-            autoScaleCheck.state=([c[@"AutoDisplayScalingEnabled"] isKindOfClass:NSNumber.class]&&[c[@"AutoDisplayScalingEnabled"] boolValue])?NSControlStateValueOn:NSControlStateValueOff;
+            autoScaleCheck.state=(winCaps.hasWDDM&&autoScaleOn)?NSControlStateValueOn:NSControlStateValueOff;
+            autoScaleCheck.enabled=winCaps.hasWDDM;
             self.fields[@"AutoDisplayScalingEnabled"]=autoScaleCheck;
 
-            NSTextField *autoScaleNote=VIMText(VIMLocalized(@"settings.graphics.windows-auto-scaling-note", @"Matches Retina with Windows DPI (150% DPI on Win7/Vista); applies on next sign-in or boot."),NO);
+            NSString *scaleNoteText=!winCaps.hasWDDM?
+                VIMLocalized(@"settings.graphics.windows-auto-scaling-note-legacy", @"Retina DPI scaling requires Windows Vista or later; Windows XP uses crisp 1x scaling."):
+                (winCaps.supports200PercentHiDPI?
+                    VIMLocalized(@"settings.graphics.windows-auto-scaling-note-200", @"Matches Retina with Windows DPI (up to 200% DPI); applies on next sign-in or boot."):
+                    VIMLocalized(@"settings.graphics.windows-auto-scaling-note", @"Matches Retina with Windows DPI (150% DPI on Vista/Win7/Win8); applies on next sign-in or boot."));
+            NSTextField *autoScaleNote=VIMText(scaleNoteText,NO);
             autoScaleNote.font=[NSFont systemFontOfSize:11];
             NSView *autoScalePair=[NSView new];
             for(NSView *view in @[autoScaleCheck,autoScaleNote]){view.translatesAutoresizingMaskIntoConstraints=NO;[autoScalePair addSubview:view];}
@@ -690,6 +699,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         filter.lastItem.representedObject=@"fsr1";
         for(NSMenuItem *item in filter.itemArray)if([item.representedObject isEqual:currentFilterPref])[filter selectItem:item];
         filter.target=self;filter.action=@selector(scalingFilterChanged:);
+        if(self.machine.windowsGuest) {
+            filter.toolTip=VIMLocalized(@"settings.scaling-filter.windows-auto-tooltip", @"Automatic selects Nearest Neighbor when Retina is off, MetalFX on Retina Vista/Win7/Win8 (150% DPI), and Linear on Retina Win8.1/Win10/Win11 (200% DPI).");
+        }
         [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter]];
 
         if([effectiveFilter isEqual:@"metalfx"]||[currentFilterPref isEqual:@"metalfx"]) {
@@ -841,7 +853,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;[grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         NSString *explanation=[mode isEqual:@"host"]?VIMLocalized(@"settings.connects-to-this-mac-and-other-host-only-virtual-macs", @"Connects to this Mac and other host-only virtual machines, without access to the internet."):([mode isEqual:@"bridged"]?VIMLocalized(@"settings.connects-directly-to-your-local-network-other-devices-can-reach", @"Connects directly to your local network. Other devices can reach services you enable inside the virtual machine."):VIMLocalized(@"settings.the-virtual-mac-shares-this-mac-s-internet-connection", @"The virtual machine shares this Mac’s internet connection."));
         NSTextField *explanationLabel=VIMText(explanation,NO);
-        BOOL supportsModernHTTPS=[@[@"win7",@"vista"] containsObject:self.machine.guest?:@""];
+        BOOL supportsModernHTTPS=self.machine.windowsGuest&&VIMWindowsCapabilitiesForConfiguration(self.machine.guest,self.machine.configuration).requiresLegacyModernHTTPS;
         if(!supportsModernHTTPS) {
             NSStackView *column=VIMColumn(@[grid,explanationLabel]);
             [explanationLabel.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
@@ -2124,14 +2136,21 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         }];
         return;
     }
-    BOOL retina=VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
+    NSDictionary *editable=self.machine.editableConfiguration;
+    BOOL retina=VIMGuestSupportsRetinaDisplay(editable);
+    BOOL winRetina=self.machine.windowsGuest?VIMWindowsDefaultRetinaEnabled(self.machine.guest,editable):NO;
+    BOOL winAutoScale=self.machine.windowsGuest?VIMWindowsDefaultAutoDisplayScalingEnabled(self.machine.guest,editable):NO;
     NSDictionary *displayDefaults=self.machine.windowsGuest?
-        @{@"DisplayMode":@"scaled",@"RetinaEnabled":@NO,@"AutoDisplayScalingEnabled":@NO,@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":VIMDefaultDisplayRefreshRate(self.machine.editableConfiguration),@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
+        @{@"DisplayMode":winRetina?@"space":@"scaled",@"RetinaEnabled":@(winRetina),@"AutoDisplayScalingEnabled":@(winAutoScale),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":VIMDefaultDisplayRefreshRate(editable),@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
         @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50};
     NSDictionary *inputDefaults=self.machine.windowsGuest?
         @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option",@"WindowsKeyboardMapping":@"default",@"RelativeMouseRawInput":@YES}:
         @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option",@"RelativeMouseRawInput":@YES};
-    NSDictionary *cpuDefaults=@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096,@"CPUBackend":@"hybrid",@"X87Mode":@"balanced"};
+    NSUInteger hostCores=NSProcessInfo.processInfo.processorCount;
+    NSUInteger hostHalfMiB=MAX((NSUInteger)2048,(NSUInteger)((NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL))/2ULL));
+    NSUInteger defaultWinCPU=self.machine.windowsGuest?MIN(VIMWindowsDefaultCPUCount(self.machine.guest,editable),hostCores):MIN((NSUInteger)4,hostCores);
+    NSUInteger defaultWinMem=self.machine.windowsGuest?VIMWindowsEffectiveMemoryMiB(self.machine.guest,editable,0,hostHalfMiB):4096;
+    NSDictionary *cpuDefaults=@{@"CPUCount":@(defaultWinCPU),@"MemoryMiB":@(defaultWinMem),@"CPUBackend":@"hybrid",@"X87Mode":@"balanced"};
     NSDictionary *settings=self.hardwareIndex==0?cpuDefaults:
         (self.hardwareIndex==1?displayDefaults:
         (self.hardwareIndex==2?inputDefaults:

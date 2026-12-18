@@ -33,6 +33,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy, nullable) NSString *guestRootCertBundleVersion;
 /// YES while Setup.exe is actively installing/upgrading Guest Tools inside Windows.
 @property(nonatomic, readonly) BOOL guestInstallerRunning;
+/// Whether the connected guest agent reports Dev Harness RPCs enabled
+/// (`devRpcEnabled` in `hello` / `status` JSON).
+@property(nonatomic, readonly) BOOL guestDevRpcEnabled;
+
+/// Host-side security gate for Dev Harness RPCs (`executeDevCommand:`,
+/// `stageHTTPURL:`, `queryEventLog:`, `installDriverINF:`). Defaults to NO and
+/// MUST only be enabled by sessions launched with explicit `--guest-diagnostics`
+/// or `--guest-diagnostics-root` flags.
+@property(nonatomic, assign) BOOL devRpcAllowed;
+/// Extra host-side wait margin (seconds) added on top of the guest RPC timeout so
+/// the guest's JobObject timeout fires first and returns partial output. Default 15.0 s.
+@property(nonatomic, assign) NSTimeInterval devRPCTimeoutGraceInterval;
 
 @property(nonatomic, copy, nullable) BOOL (^exchangeAllowed)(void);
 /// Optional dedicated gate for receiving guest->host clipboard updates (e.g., 300 ms focus-loss grace window).
@@ -84,6 +96,42 @@ NS_ASSUME_NONNULL_BEGIN
 /// Applies Schannel TLS 1.1/1.2 + WinHTTP DefaultSecureProtocols + bundled Root CAs in the guest.
 - (BOOL)sendApplyTLSFix;
 - (void)applyTLSFixWithCompletion:(void (^_Nullable)(BOOL ok, BOOL tls12Enabled, BOOL rebootRequired, NSString *_Nullable errorMessage))completion;
+
+/// Controls Windows "Enhance pointer precision" (`SPI_SETMOUSE`) over COM2.
+- (BOOL)sendSetMouseAccel:(BOOL)enabled;
+/// Requests a guest display mode switch (`ChangeDisplaySettingsExW`) over COM2 (e.g. XP `vagvbe.sys`).
+- (BOOL)sendSetDisplayModeWidth:(NSInteger)width height:(NSInteger)height bpp:(NSInteger)bpp;
+
+/// Dev Harness RPC (`dev-exec`): executes a command inside the Windows guest over COM2.
+/// Refused unless `devRpcAllowed` is YES and the guest agent is connected.
+- (void)executeDevCommand:(NSString *)command
+                      cwd:(nullable NSString *)cwd
+                    shell:(BOOL)shell
+                 elevated:(BOOL)elevated
+                timeoutMs:(NSInteger)timeoutMs
+               completion:(void (^)(NSDictionary<NSString *, id> *result))completion;
+
+/// Dev Harness RPC (`stage_http`): downloads an HTTP/HTTPS URL inside the Windows guest
+/// to `destination` with optional SHA-256 verification.
+- (void)stageHTTPURL:(NSString *)url
+         destination:(NSString *)destination
+              sha256:(nullable NSString *)sha256
+           timeoutMs:(NSInteger)timeoutMs
+          completion:(void (^)(NSDictionary<NSString *, id> *result))completion;
+
+/// Dev Harness RPC (`query_events`): reads recent Windows Event Log entries.
+- (void)queryEventLog:(NSString *)logName
+             maxCount:(NSInteger)maxCount
+            timeoutMs:(NSInteger)timeoutMs
+           completion:(void (^)(NSDictionary<NSString *, id> *result))completion;
+
+/// Dev Harness RPC (`install_driver`): installs a driver INF (and optional certificate)
+/// inside the Windows guest.
+- (void)installDriverINF:(NSString *)infPath
+                certPath:(nullable NSString *)certPath
+                elevated:(BOOL)elevated
+               timeoutMs:(NSInteger)timeoutMs
+              completion:(void (^)(NSDictionary<NSString *, id> *result))completion;
 
 /// Diagnostic/testing helper: pushes explicit text or PNG to guest clipboard.
 - (BOOL)sendClipboardText:(nullable NSString *)text orPNGData:(nullable NSData *)pngData;

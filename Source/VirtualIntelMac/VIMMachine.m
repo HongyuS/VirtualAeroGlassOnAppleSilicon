@@ -1,6 +1,7 @@
 #import "VIMLocalization.h"
 #import "VIMGuestFamilies.h"
 #import "VIMMachine.h"
+#import "VIMWindowsProfiles.h"
 #import "VIMMachineCollections.h"
 #import "VIMCPUBackend.h"
 #import "VIMToolPropertyList.h"
@@ -512,11 +513,14 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     if([value isKindOfClass:NSNumber.class])return [value boolValue];
     id mode=self.configuration[@"DisplayMode"];
     if([mode isKindOfClass:NSString.class])return ![mode isEqual:@"scaled"];
-    return !self.windowsGuest;
+    if(self.windowsGuest)return VIMWindowsDefaultRetinaEnabled(self.guest,self.configuration);
+    return YES;
 }
 - (BOOL)autoDisplayScalingEnabled {
     id value=self.configuration[@"AutoDisplayScalingEnabled"];
-    return [value isKindOfClass:NSNumber.class]?[value boolValue]:NO;
+    if([value isKindOfClass:NSNumber.class])return [value boolValue];
+    if(self.windowsGuest)return VIMWindowsDefaultAutoDisplayScalingEnabled(self.guest,self.configuration);
+    return NO;
 }
 - (NSInteger)autoFitWidth {
     id value=self.configuration[@"AutoFitWidth"];
@@ -533,7 +537,7 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
 - (BOOL)modernHTTPSEnabled {
     id value=self.configuration[@"ModernHTTPSEnabled"];
     if([value isKindOfClass:NSNumber.class])return [value boolValue];
-    return self.windowsGuest;
+    return self.windowsGuest&&VIMWindowsCapabilitiesForConfiguration(self.guest,self.configuration).requiresLegacyModernHTTPS;
 }
 - (BOOL)relativeMouseRawInputEnabled {
     id value=self.editableConfiguration[@"RelativeMouseRawInput"];
@@ -1713,6 +1717,41 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
             [self.URL URLByAppendingPathComponent:@"State/Install.plist"],error);
     } @finally {flock(fd,LOCK_UN);close(fd);}
 }
+- (BOOL)completeWindowsExpressInstall:(NSError **)error {
+    if (!self.windowsGuest || !self.URL.isFileURL) return YES;
+    int fd = ConfigurationLock(self.URL, error);
+    if (fd < 0) return NO;
+    @try {
+        NSDictionary *latest = [self latestBase:error];
+        if (!latest) return NO;
+        BOOL isExpress = [latest[@"InstallState"] isEqual:@"express-installing"];
+        id oldISO = latest[@"ExpressSetupISO"];
+        id oldFloppy = latest[@"ExpressFloppy"];
+        if (!isExpress && !oldISO && !oldFloppy) return YES;
+        NSMutableDictionary *updated = [latest mutableCopy];
+        if (isExpress) updated[@"InstallState"] = @"installed";
+        [updated removeObjectForKey:@"ExpressSetupISO"];
+        [updated removeObjectForKey:@"ExpressFloppy"];
+        if (!Save(updated, [self.URL URLByAppendingPathComponent:@"Machine.plist"], error)) return NO;
+        _configuration = [updated copy];
+        NSURL *stateDir = [[self.URL URLByAppendingPathComponent:@"State"] URLByResolvingSymlinksInPath];
+        NSString *statePrefix = [stateDir.path stringByAppendingString:@"/"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        for (id rel in @[oldISO ?: @"", oldFloppy ?: @""]) {
+            if (![rel isKindOfClass:NSString.class]) continue;
+            NSString *path = (NSString *)rel;
+            if (!path.length || [path isAbsolutePath] || [[path pathComponents] containsObject:@".."]) continue;
+            NSURL *target = [[self.URL URLByAppendingPathComponent:path] URLByResolvingSymlinksInPath];
+            if ([target.path hasPrefix:statePrefix]) {
+                [fm removeItemAtURL:target error:nil];
+            }
+        }
+        return YES;
+    } @finally {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
 + (instancetype)importDisk:(NSURL *)disk guest:(NSString *)guest name:(NSString *)name
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram
     bootMedia:(NSURL *)bootMedia qemuImage:(NSURL *)qemuImage error:(NSError **)error {
@@ -1772,8 +1811,15 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
 + (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(NSURL *)installerISO
     library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error {
-    if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
-        Fail(error,VIMLocalized(@"creation.windows-invalid-parameters", @"Choose Windows 7 or Windows Vista, a valid name, and a disk size from 20 to 2048 GB."));return nil;
+    return [self createWindowsGuest:guest name:name diskGiB:diskGiB cores:cores memoryMiB:memoryMiB
+                       installerISO:installerISO options:nil library:library qemuImage:qemuImage error:error];
+}
++ (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(NSURL *)installerISO
+    options:(NSDictionary<NSString *, id> *)options
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error {
+    if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<8||diskGiB>2048||!library.isFileURL) {
+        Fail(error,VIMLocalized(@"creation.windows-invalid-parameters", @"Choose a supported Windows version, a valid name, and a disk size from 8 to 2048 GB."));return nil;
     }
     NSFileManager *fm=NSFileManager.defaultManager;
     library=[VIMLibraryLocation machinesURLForLibrary:library];
@@ -1806,33 +1852,72 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
 #else
     BOOL appleSilicon=NO;
 #endif
-    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:4,VIMMaximumProcessorCount(nil,appleSilicon)));
-    NSUInteger clampedMemory=MAX((NSUInteger)1024,MIN(memoryMiB?:4096,VIMMaximumMemoryMiB(nil,appleSilicon)));
+    NSMutableDictionary *seed=[NSMutableDictionary new];
+    for(NSString *k in @[@"GuestArch",@"GuestVersion",@"GuestBuild",@"MachineChipset",@"StorageBus",
+                         @"NetworkAdapter",@"AudioDevice",@"WindowsGPU",@"FirmwareSource"]) {
+        if(options[k])seed[k]=options[k];
+    }
+    VIMWindowsCapabilities defaultCaps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
+    NSUInteger defaultCores=VIMWindowsDefaultCPUCount(guest,seed);
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:defaultCores,VIMMaximumProcessorCount(nil,appleSilicon)));
+    NSUInteger clampedMemory=VIMWindowsEffectiveMemoryMiB(guest,seed,memoryMiB,VIMMaximumMemoryMiB(nil,appleSilicon));
+    BOOL defaultRetina=VIMWindowsDefaultRetinaEnabled(guest,seed);
+    BOOL defaultAutoScale=VIMWindowsDefaultAutoDisplayScalingEnabled(guest,seed);
     NSMutableDictionary *base=[@{
         @"FormatVersion":@1,
         @"Identifier":identifier,
         @"Guest":guest,
+        @"GuestArch":VIMWindowsCanonicalArch(guest,seed),
+        @"GuestVersion":VIMWindowsVersionString(defaultCaps.version),
+        @"GuestBuild":[NSString stringWithFormat:@"%lu",(unsigned long)defaultCaps.version.build],
+        @"MachineChipset":VIMWindowsChipset(guest,seed),
+        @"StorageBus":VIMWindowsStorageBus(guest,seed),
+        @"NetworkAdapter":VIMWindowsNetworkAdapter(guest,seed),
+        @"AudioDevice":VIMWindowsAudioDevice(guest,seed),
+        @"WindowsGPU":VIMWindowsGPUModel(guest,seed),
         @"CPUCount":@(clampedCores),
         @"MemoryMiB":@(clampedMemory),
         @"Disk":@"Disks/System.qcow2",
         @"DiskGiB":@(diskGiB),
-        @"FirmwareSource":@"seabios",
+        @"FirmwareSource":VIMWindowsFirmwareSource(guest,seed),
         @"InstallState":@"installed",
-        @"DisplayMode":@"scaled",
-        @"RetinaEnabled":@NO,
-        @"AutoDisplayScalingEnabled":@NO,
+        @"DisplayMode":defaultRetina?@"space":@"scaled",
+        @"RetinaEnabled":@(defaultRetina),
+        @"AutoDisplayScalingEnabled":@(defaultAutoScale),
         @"DisplayScalingFilter":@"auto",
         @"DynamicResolutionEnabled":@YES,
-        @"DisplayRefreshRate":[guest isEqual:@"win7"]?@"60":@"auto",
+        @"DisplayRefreshRate":VIMWindowsDefaultDisplayRefreshRate(guest,seed),
         @"NeptuneBackend":@"dxmt",
         @"WindowsKeyboardMapping":@"default",
         @"RelativeMouseRawInput":@YES,
         @"PassPowerStatus":@YES,
-        @"ModernHTTPSEnabled":([guest isEqual:@"win7"]||[guest isEqual:@"vista"])?@YES:@NO,
+        @"ModernHTTPSEnabled":@(defaultCaps.requiresLegacyModernHTTPS),
         @"AudioEnabled":@YES,
         @"NetworkConnected":@YES,
     } mutableCopy];
     if(installerISO.path.length)base[@"OpticalMedia"]=installerISO.URLByResolvingSymlinksInPath.path;
+    BOOL hasExpressMedia=NO;
+    id expressISOSrc=options[@"ExpressSetupISOFile"];
+    NSString *expressISOPath=[expressISOSrc isKindOfClass:NSURL.class]?[(NSURL *)expressISOSrc path]:([expressISOSrc isKindOfClass:NSString.class]?(NSString *)expressISOSrc:nil);
+    if(expressISOPath.length) {
+        NSURL *dst=[stage URLByAppendingPathComponent:@"State/express-setup.iso"];
+        if(![fm copyItemAtPath:expressISOPath toPath:dst.path error:error]) {
+            [fm removeItemAtURL:stage error:nil];return nil;
+        }
+        base[@"ExpressSetupISO"]=@"State/express-setup.iso";
+        hasExpressMedia=YES;
+    }
+    id expressFloppySrc=options[@"ExpressFloppyFile"];
+    NSString *expressFloppyPath=[expressFloppySrc isKindOfClass:NSURL.class]?[(NSURL *)expressFloppySrc path]:([expressFloppySrc isKindOfClass:NSString.class]?(NSString *)expressFloppySrc:nil);
+    if(expressFloppyPath.length) {
+        NSURL *dst=[stage URLByAppendingPathComponent:@"State/express-floppy.img"];
+        if(![fm copyItemAtPath:expressFloppyPath toPath:dst.path error:error]) {
+            [fm removeItemAtURL:stage error:nil];return nil;
+        }
+        base[@"ExpressFloppy"]=@"State/express-floppy.img";
+        hasExpressMedia=YES;
+    }
+    if(hasExpressMedia)base[@"InstallState"]=@"express-installing";
     NSMutableDictionary *configuration=[VIMNetworkConfigurationWithDefaults(base,library,destination) mutableCopy];
     if(!configuration) {
         [fm removeItemAtURL:stage error:nil];
