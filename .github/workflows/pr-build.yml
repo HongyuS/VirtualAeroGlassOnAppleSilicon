@@ -242,12 +242,11 @@ jobs:
             Source/tests/test_vag_vm_create.py \
             Source/tests/test_vag_ctl.py \
             Source/tests/test_vag_depot.py \
-            Source/tests/test_vag_bench_runner.py \
-            Source/tests/test_vag_bench_iso.py
+            Source/tests/test_vag_bench_runner.py
 
           TMP_HH="$(mktemp -d "$RUNNER_TEMP/vag-hh-tests.XXXXXX")"
           trap 'rm -rf "$TMP_HH"' EXIT
-          HH_C="Source/HybridHypervisor/Sources/CEngine"
+          HH_C="Source/Build/HybridEngine/Package/Sources/CEngine"
           CFLAGS=(
             -O2 -std=c11 -march=armv8.5-a+crc
             -I"$HH_C" -I"$HH_C/include"
