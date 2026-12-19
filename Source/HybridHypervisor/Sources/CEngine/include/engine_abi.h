@@ -625,6 +625,16 @@ typedef struct {
     uint64_t stat_pt_high_class[3][7];
     uint64_t stat_pt_sw_lockfree;
     uint64_t stat_view_forget_skip;
+    // Hyper-V SynIC SINT AutoEOI vector bitmaps (append-only, preserving all fixed offsets).
+    uint32_t apic_auto_eoi[8];
+    uint32_t apic_host_auto_eoi[8] __attribute__((aligned(8)));
+    // Lockless EL1 direct-mode Hyper-V STIMER0..3 handoff staging (synced in hvdbt_get_state under BQL).
+    uint64_t hv_stimer_handoff_cfg[4];
+    uint64_t hv_stimer_handoff_cnt[4];
+    uint32_t hv_stimer_handoff_mask, hv_stimer_handoff_pad;
+    // Non-zero when HC_BOUNDARY exited from SVC_HLT: holds the post-HLT RIP so QEMU can
+    // retire HLT cleanly if a queued vCPU-thread timer work item posts an interrupt.
+    uint64_t hlt_boundary_next_rip;
 } EngineCtx;
 
 #define MON_FP_RES_X87_BIT    1

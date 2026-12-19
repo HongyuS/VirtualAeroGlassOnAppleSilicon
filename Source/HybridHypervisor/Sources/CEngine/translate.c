@@ -368,21 +368,30 @@ static int walk_cpl;
 #define X_NX (1ULL << 63)
 #define X_ADDR 0x000FFFFFFFFFF000ULL
 
-// Per-translation 8-entry page cache for fetch_walk (reset at every do_translate entry).
+// Per-translation 8-entry page cache for fetch_walk (keyed by CR3/CPL/paging_flags).
 #define FETCH_CACHE_SLOTS 8u
 static u64 fetch_cache_va[FETCH_CACHE_SLOTS];
 static u64 fetch_cache_gpa[FETCH_CACHE_SLOTS];
 static u8 fetch_cache_valid;
 static u8 fetch_cache_next;
 static u32 fetch_cache_paging_flags;
+static u64 fetch_cache_cr3;
+static int fetch_cache_cpl;
+
+static inline void fetch_cache_reset(void) {
+    fetch_cache_valid = 0;
+    fetch_cache_next = 0;
+}
 
 // Instruction-fetch walk. Returns false for anything that would be a fetch fault. Permission intersection as the monitor does it.
 static bool fetch_walk(u64 va, u64 *gpa) {
     if (walk_paging_flags & TR_WALK_LEGACY32)
         va = (u32)va;
     u64 va_page = va & ~0xfffULL;
-    if (fetch_cache_paging_flags != walk_paging_flags)
-        fetch_cache_valid = 0;
+    if (fetch_cache_paging_flags != walk_paging_flags ||
+        fetch_cache_cr3 != walk_cr3 ||
+        fetch_cache_cpl != walk_cpl)
+        fetch_cache_reset();
     for (u32 i = 0; i < FETCH_CACHE_SLOTS; i++) {
         if ((fetch_cache_valid & (1u << i)) && fetch_cache_va[i] == va_page) {
             *gpa = fetch_cache_gpa[i] | (va & 0xfffULL);
@@ -485,6 +494,8 @@ static bool fetch_walk(u64 va, u64 *gpa) {
     fetch_cache_va[slot] = va_page;
     fetch_cache_gpa[slot] = *gpa & ~0xfffULL;
     fetch_cache_paging_flags = walk_paging_flags;
+    fetch_cache_cr3 = walk_cr3;
+    fetch_cache_cpl = walk_cpl;
     fetch_cache_valid |= (u8)(1u << slot);
     return true;
 }
@@ -1881,6 +1892,8 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     if (hb->compat != tr_compat || hb->avx != tr_has_avx) return reuse_rejected(TR_REUSE_COMPAT);
     if (!fetch_walk(rip, &gpa)) return reuse_rejected(TR_REUSE_FETCH);
     u64 new_frame = gpa & ~0xfffULL;
+    if (IS_KEY_PFN_USER(key) && (new_frame != (((u64)(key & 0x00FFFFFFu)) << 12) || new_frame != hb->frame[0]))
+        return reuse_rejected(TR_REUSE_FRAME);
     if (new_frame != hb->frame[0] && (hb->frame[1] != ~0ULL || new_frame >= cfg.ram_size))
         return reuse_rejected(TR_REUSE_FRAME);
     if (ctx_ptr->vcpu_count > 1 && hb->first_word != WORD_NOP) // only a nop can come back under a peer running it
@@ -3471,10 +3484,6 @@ static void stk_cache_update_ex(const Insn *in, bool keep_hoisted) {
     }
 }
 
-static inline void stk_cache_update(const Insn *in) {
-    stk_cache_update_ex(in, false);
-}
-
 static bool stk_cache_safe_in_loop(const Insn *in, u8 base, bool *is_store, i64 *slo, i64 *shi,
                                    bool *is_nf_store, u8 *nf_width) {
     *is_store = false;
@@ -3993,8 +4002,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     static Insn list[MAX_INSNS];
     walk_cr3 = cr3;
     walk_cpl = cpl;
-    fetch_cache_valid = 0;
-    fetch_cache_next = 0;
+    fetch_cache_reset();
     tr_cpl = cpl;
     tr_single_step = single;
     if (tr_needs_flush()) {
@@ -4021,8 +4029,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     fetch_hi = 0;
     // Before the bytes, as the mapping can move at any time: a frame walked after them could be one the block was never read from, and looking again later would agree with it.
     u64 gpa0 = 0, gpa1 = ~0ULL;
-    fetch_walk(rip, &gpa0);
+    bool ok0 = fetch_walk(rip, &gpa0);
     res.frames[0] = gpa0 & ~0xfffULL;
+    if (IS_KEY_PFN_USER(key) && (!ok0 || (res.frames[0] >> 12) != (u64)(key & 0x00FFFFFFu))) {
+        key = view;
+        cur_part = 1;
+        cc_skip_stubs(1);
+        tr_cc = cc_cursor[1];
+    }
     compile_inputs_begin(rip, cpl, tr_compat, (u32)key, res.frames[0], single);
     int jmps_followed = 0;
     do {
@@ -4936,14 +4950,6 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
             stk_hoist_cnt = peel_stk_cnt;
             stk_borrow_limit = peel_stk_guarded ? (LEG32_BORROW_SLOTS - 1) : LEG32_BORROW_SLOTS;
-            if (peel_stk_guarded && peel_stk_cnt > 0) {
-                if (peel_stk_min_off == 0)
-                    mov_reg(0, LEG32_BORROW_BASE + 5, peel_stk_guard_base);
-                else if (peel_stk_min_off > 0)
-                    add_imm(0, 0, 0, LEG32_BORROW_BASE + 5, peel_stk_guard_base, (u32)peel_stk_min_off);
-                else
-                    add_imm(0, 1, 0, LEG32_BORROW_BASE + 5, peel_stk_guard_base, (u32)(-peel_stk_min_off));
-            }
         }
 
         for (int i = ph_lo; i <= ph_hi; i++) {
@@ -5008,6 +5014,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
             stats.insns++;
             tr_zext32_cur = zext32_before[i];
+            if (ph_kind == 1 && i == loop_L && peel_stk_guarded && peel_stk_cnt > 0) {
+                if (peel_stk_min_off == 0)
+                    mov_reg(0, LEG32_BORROW_BASE + 5, peel_stk_guard_base);
+                else if (peel_stk_min_off > 0)
+                    add_imm(0, 0, 0, LEG32_BORROW_BASE + 5, peel_stk_guard_base, (u32)peel_stk_min_off);
+                else
+                    add_imm(0, 1, 0, LEG32_BORROW_BASE + 5, peel_stk_guard_base, (u32)(-peel_stk_min_off));
+            }
             if (ph_kind == 1 && peel_stk_cnt > 0) {
                 for (int h = 0; h < peel_stk_cnt; h++) {
                     if (peel_stk[h].first_idx == i) {
@@ -5206,8 +5220,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_track_update(next);
                 tr_alignment_update(in);
                 tr_alignment_update(next);
-                stk_cache_update(in);
-                stk_cache_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                 tr_sse_mark_neon_used();
                 i++;
                 goto check_non_adj;
@@ -5231,8 +5245,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_track_update(nx);
                     tr_alignment_update(in);
                     tr_alignment_update(nx);
-                    stk_cache_update(in);
-                    stk_cache_update(nx);
+                    stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    stk_cache_update_ex(nx, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                     tr_sse_mark_neon_used();
                     i++;
                     goto check_non_adj;
@@ -5296,9 +5310,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_alignment_update(in);
                     tr_alignment_update(in1);
                     tr_alignment_update(in2);
-                    stk_cache_update(in);
-                    stk_cache_update(in1);
-                    stk_cache_update(in2);
+                    stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    stk_cache_update_ex(in1, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
+                    stk_cache_update_ex(in2, keep_stk_hoist && peel_stk_nf_mask[i + 2]);
                     i += 2;
                     goto check_non_adj;
                 }
@@ -5340,8 +5354,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_track_update(next);
                 tr_alignment_update(in);
                 tr_alignment_update(next);
-                stk_cache_update(in);
-                stk_cache_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                 i++;
                 goto check_non_adj;
             }
@@ -5405,8 +5419,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_track_update(next);
                 tr_alignment_update(in);
                 tr_alignment_update(next);
-                stk_cache_update(in);
-                stk_cache_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                 i++;
                 goto check_non_adj;
             }
@@ -5472,8 +5486,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_track_update(next);
                     tr_alignment_update(in);
                     tr_alignment_update(next);
-                    stk_cache_update(in);
-                    stk_cache_update(next);
+                    stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                     i++;
                     goto check_non_adj;
                 }
@@ -5541,8 +5555,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             tr_track_update(next);
                             tr_alignment_update(in);
                             tr_alignment_update(next);
-                            stk_cache_update(in);
-                            stk_cache_update(next);
+                            stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                            stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                             i++;
                             goto check_non_adj;
                         }
@@ -5559,7 +5573,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             int jcc_kill2 = -1;
             if (!peel_hdr_edge && live_after[i + 1] != 0 && tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
                 (!deopt_active || i == deopt_kill) && arch_live_after[i + 1] == 0 &&
-                !(alu_in == &stk_alu_tmp && tr_compat && alu_in->rm >= LEG32_BORROW_BASE + stk_hoist_cnt) &&
+                !(alu_in == &stk_alu_tmp && tr_compat &&
+                  alu_in->rm >= LEG32_BORROW_BASE + (keep_stk_hoist ? 0 : stk_hoist_cnt)) &&
                 next->op == OP_JCC && next->cc != 10 && next->cc != 11) {
                 u32 cslots = (deopt_active ? 1u : 0u) + (mmx_deopt_active ? 1u : 0u) + 2u;
                 u8 tlive = tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1];
@@ -5837,8 +5852,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_track_update(next);
                 tr_alignment_update(in);
                 tr_alignment_update(next);
-                stk_cache_update(in);
-                stk_cache_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                 i++;
                 goto check_non_adj;
             }
@@ -5858,8 +5873,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_track_update(next);
                 tr_alignment_update(in);
                 tr_alignment_update(next);
-                stk_cache_update(in);
-                stk_cache_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                 i++;
                 goto check_non_adj;
             }
@@ -5887,8 +5902,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_track_update(next);
                 tr_alignment_update(in);
                 tr_alignment_update(next);
-                stk_cache_update(in);
-                stk_cache_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                 i++;
                 goto check_non_adj;
             }
@@ -5905,8 +5920,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_track_update(next);
                 tr_alignment_update(in);
                 tr_alignment_update(next);
-                stk_cache_update(in);
-                stk_cache_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                 i++;
                 goto check_non_adj;
             }
@@ -5937,8 +5952,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_track_update(next);
                 tr_alignment_update(in);
                 tr_alignment_update(next);
-                stk_cache_update(in);
-                stk_cache_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                 i++;
                 goto check_non_adj;
             }
@@ -5959,13 +5974,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 tr_track_update(next);
                 tr_alignment_update(in);
                 tr_alignment_update(next);
-                stk_cache_update(in);
-                stk_cache_update(next);
+                stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                 i++;
                 goto check_non_adj;
             }
         }
         if (!single && !run_done && (!deopt_active || i == deopt_kill) && in->op == OP_SHD &&
+            !(keep_stk_hoist && peel_stk_nf_mask[i]) &&
             !in->lock && (in->sz == 4 || in->sz == 8) && in->has_imm && i + 1 < span_end) {
             int sh_bits = in->sz * 8, sh_n = (int)in->imm & (sh_bits - 1);
             const Insn *next = &list[i + 1];
@@ -6042,8 +6058,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_track_update(next);
                     tr_alignment_update(in);
                     tr_alignment_update(next);
-                    stk_cache_update(in);
-                    stk_cache_update(next);
+                    stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                     i++;
                     goto check_non_adj;
                 }
@@ -6153,9 +6169,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_alignment_update(in);
                     tr_alignment_update(next);
                     tr_alignment_update(next2);
-                    stk_cache_update(in);
-                    stk_cache_update(next);
-                    stk_cache_update(next2);
+                    stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
+                    stk_cache_update_ex(next2, keep_stk_hoist && peel_stk_nf_mask[i + 2]);
                     i += 2;
                     goto check_non_adj;
                 } else if ((tgt_idx[i + 1] >= 0 ? live_before[tgt_idx[i + 1]] : ext_tgt_live[i + 1]) == 0) {
@@ -6173,9 +6189,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     tr_alignment_update(in);
                     tr_alignment_update(next);
                     tr_alignment_update(next2);
-                    stk_cache_update(in);
-                    stk_cache_update(next);
-                    stk_cache_update(next2);
+                    stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
+                    stk_cache_update_ex(next, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
+                    stk_cache_update_ex(next2, keep_stk_hoist && peel_stk_nf_mask[i + 2]);
                     i += 2;
                     goto check_non_adj;
                 }
@@ -6258,7 +6274,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, &list[i + k]);
                         tr_track_update(&list[i + k]);
                         tr_alignment_update(&list[i + k]);
-                        stk_cache_update(&list[i + k]);
+                        stk_cache_update_ex(&list[i + k], keep_stk_hoist && peel_stk_nf_mask[i + k]);
                     }
                     i += 2;
                     goto check_non_adj;
@@ -6782,7 +6798,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
                             tr_track_update(in);
                             tr_alignment_update(in);
-                            stk_cache_update(in);
+                            stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
                             insn_arm[i + 1] = NULL;
                             stats.op_insns[OP_JCC]++;
                             stats.insns++;
@@ -6797,7 +6813,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, jcc);
                             tr_track_update(jcc);
                             tr_alignment_update(jcc);
-                            stk_cache_update(jcc);
+                            stk_cache_update_ex(jcc, keep_stk_hoist && peel_stk_nf_mask[i]);
                             goto check_non_adj;
                         }
                     }
@@ -6809,6 +6825,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     !in->lock && (in->sz == 4 || in->sz == 8) && !in->high_reg && !in->high_rm &&
                     i + 1 < span_end && list[i + 1].op == OP_INCDEC && list[i + 1].rm_reg &&
                     !list[i + 1].memop && !list[i + 1].lock &&
+                    !(keep_stk_hoist && peel_stk_nf_mask[i] &&
+                      ((!in->no_base && in->base == list[i + 1].rm) ||
+                       (!in->no_index && in->index == list[i + 1].rm))) &&
                     (list[i + 1].sz == 4 || list[i + 1].sz == 8) &&
                     deopt_cnt + need_slots <= 255u &&
                     flag_deopt_used[cur_part] + need_slots <= first_deopt_part + max_deopt_part &&
@@ -6830,7 +6849,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, in);
                             tr_track_update(in);
                             tr_alignment_update(in);
-                            stk_cache_update(in);
+                            stk_cache_update_ex(in, keep_stk_hoist && peel_stk_nf_mask[i]);
                             insn_arm[i + 1] = NULL;
                             stats.op_insns[OP_INCDEC]++;
                             stats.insns++;
@@ -6844,7 +6863,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                             deopt_active = true;
                             tr_track_update(next_inc);
                             tr_alignment_update(next_inc);
-                            stk_cache_update(next_inc);
+                            stk_cache_update_ex(next_inc, keep_stk_hoist && peel_stk_nf_mask[i + 1]);
                             tr_muldiv_hi_live = true;
                             i++;
                             goto check_non_adj;
@@ -7524,6 +7543,7 @@ static void emit_monitor_op(const Insn *in) {
             movimm(S1, in->next);
             a.imm = __builtin_offsetof(EngineCtx, irq_shadow_rip);
             ldst(0, 8, S1, a);
+            E(0xD5033BBFu); // dmb ish: order IF=1 before checking pending/host IRQ flags
             a.imm = __builtin_offsetof(EngineCtx, irq_pending);
             ldst(1, 4, S0, a);
             a.imm = __builtin_offsetof(EngineCtx, irq_line);
@@ -8070,6 +8090,7 @@ static void shared_hash_insert(u32 key, u64 rip, u64 arm) {
 }
 
 TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single) {
+    fetch_cache_reset();
     tr_compat = compat; // the asking vCPU's: ctx_ptr is the first vCPU's, whatever it is running
     tr_has_avx = has_avx;
     tr_x87_resident = compat && (tr_x87_mode >= X87_MODE_BALANCED) && !tr_no_x87_res;
@@ -8523,6 +8544,7 @@ static void kill_block(u32 idx) {
 }
 
 int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
+    fetch_cache_reset();
     int n = 0;
     stats.kill_calls[why]++;
     if (gpa >= cfg.ram_size)
@@ -8552,6 +8574,7 @@ int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
 }
 
 void tr_view_forget(int view) {
+    fetch_cache_reset();
     hash_empty(view);
     hash_slots_used[view] = 0;
     l1_cache_clear_all_vcpus();
@@ -8559,6 +8582,7 @@ void tr_view_forget(int view) {
 }
 
 int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper) {
+    fetch_cache_reset();
     int n = 0;
     u64 page = va & ~0xfffULL;
     u32 slot = page_slot(page);
@@ -8610,6 +8634,7 @@ int tr_invalidate_view_va_batch(const uint64_t *vas, const uint64_t *metas, uint
 }
 
 void tr_view_drop(int view) {
+    fetch_cache_reset();
     stats.kill_calls[KILL_VIEW_DROP]++;
     for (u32 it = view_head[view]; it; it = hblocks[it - 1].next_in_view) {
         hblocks[it - 1].on_view = false;
@@ -8717,6 +8742,7 @@ static void clear_code(int part, u32 *from, u32 *to) {
 }
 
 void tr_flush_parked(bool everything) {
+    fetch_cache_reset();
     everything = everything || part_full(0);
     ctx_ptr->tr_flushed = 1;
     memset(frame_head[1], 0, (cfg.ram_size >> 12) * sizeof(u32));

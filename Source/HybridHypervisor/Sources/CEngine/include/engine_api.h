@@ -143,6 +143,7 @@ void engine_request_boundary(EngineHandle *engine); // kick: engine_run returns 
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 bool engine_try_post_vector(EngineHandle *engine, uint8_t vector, bool level, bool *delivered_out);
+bool engine_try_post_vector_ex(EngineHandle *engine, uint8_t vector, bool level, bool auto_eoi, bool *delivered_out);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
 // monitor exit after a kick; a guest polling the written memory could see the old state for that long.
 // Returns whether the engine tracks any page written: code it translated, or a page table it shadows.
@@ -227,6 +228,11 @@ typedef struct {
     uint32_t lvt[5];
     uint32_t isr[8], tmr[8], irr[8];
     uint64_t remaining_ns;
+    uint32_t auto_eoi[8];
+    uint64_t hv_stimer_cfg[4];
+    uint64_t hv_stimer_cnt[4];
+    uint32_t hv_stimer_mask;
+    uint64_t hlt_boundary_next_rip;
 } EngineApicState;
 
 void engine_apic_sync_from_host(EngineHandle *engine, const EngineApicState *state);
@@ -234,9 +240,11 @@ void engine_apic_sync_to_host(EngineHandle *engine, EngineApicState *state);
 
 // Atomic helpers the Swift side needs, implemented in C.
 bool engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
+bool engine_ctx_post_vector_ex(void *ctx, uint8_t vector, bool level, bool auto_eoi);
 void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *state, uint64_t guest_cnt);
 void engine_ctx_apic_sync_to_host(void *ctx, EngineApicState *state, uint64_t guest_cnt);
 void engine_ctx_set_stop(void *ctx);
+bool engine_ctx_stop_requested(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
 uint32_t engine_ctx_get_tpr(void *ctx);
 void engine_ctx_set_irr_prio(void *ctx, uint32_t prio);

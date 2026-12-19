@@ -1714,6 +1714,7 @@ static void irq_deliver_now(u64 rip, u32 apic_vector);
 static void x87_flush_d(void);
 static void x87_fast_sync(void);
 static void rflags_sync_deferred(void);
+static void hv_stimer_stage_handoff(void);
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
     if (reason == STOP_MONITOR_FAULT)
         c->req_a[5] = capture_code_word(d);
@@ -1727,6 +1728,9 @@ _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d) {
         mon_restart();
     }
     x87_flush_d();
+    c->hlt_boundary_next_rip = 0;
+    if (resumable)
+        hv_stimer_stage_handoff();
     c->req_a[0] = reason;
     c->req_a[1] = rip;
     c->req_a[2] = a;
@@ -2550,7 +2554,7 @@ static void view_activate(View *v, bool need_isb) {
     c->rs_top = view_rs_top(vi);
     c->x[R_HASH] = v->hash_va;
     c->view = vi;
-    if (v->cpl == 3) {
+    if ((v->cpl & 3u) == 3u) {
         u64 lg = __atomic_load_n(&l1_recycle_gen, __ATOMIC_ACQUIRE);
         if (lg != me->l1_gen) {
             l1_cache_clear_mine();
@@ -4864,11 +4868,13 @@ static u32 apic_ppr(void) {
 
 static inline bool apic_host_any_relaxed(void) {
     _Static_assert((offsetof(EngineCtx, apic_host_irr) & 7u) == 0 &&
-                   (offsetof(EngineCtx, apic_host_level) & 7u) == 0,
-                   "apic_host_irr/apic_host_level must be 8-byte aligned");
+                   (offsetof(EngineCtx, apic_host_level) & 7u) == 0 &&
+                   (offsetof(EngineCtx, apic_host_auto_eoi) & 7u) == 0,
+                   "apic_host_irr/apic_host_level/apic_host_auto_eoi must be 8-byte aligned");
     typedef u64 __attribute__((__may_alias__)) u64_ma;
     const u64_ma *irr64 = (const u64_ma *)c->apic_host_irr;
     const u64_ma *lvl64 = (const u64_ma *)c->apic_host_level;
+    const u64_ma *aeoi64 = (const u64_ma *)c->apic_host_auto_eoi;
     return (__atomic_load_n(&irr64[0], __ATOMIC_RELAXED) |
             __atomic_load_n(&irr64[1], __ATOMIC_RELAXED) |
             __atomic_load_n(&irr64[2], __ATOMIC_RELAXED) |
@@ -4876,33 +4882,52 @@ static inline bool apic_host_any_relaxed(void) {
             __atomic_load_n(&lvl64[0], __ATOMIC_RELAXED) |
             __atomic_load_n(&lvl64[1], __ATOMIC_RELAXED) |
             __atomic_load_n(&lvl64[2], __ATOMIC_RELAXED) |
-            __atomic_load_n(&lvl64[3], __ATOMIC_RELAXED)) != 0ULL;
+            __atomic_load_n(&lvl64[3], __ATOMIC_RELAXED) |
+            __atomic_load_n(&aeoi64[0], __ATOMIC_RELAXED) |
+            __atomic_load_n(&aeoi64[1], __ATOMIC_RELAXED) |
+            __atomic_load_n(&aeoi64[2], __ATOMIC_RELAXED) |
+            __atomic_load_n(&aeoi64[3], __ATOMIC_RELAXED)) != 0ULL;
 }
 
 static void apic_merge_host(void) {
     for (int i = 0; i < 8; i++) {
         u32 edge = __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_RELAXED);
         u32 lvl = __atomic_load_n(&c->apic_host_level[i], __ATOMIC_RELAXED);
-        if (edge | lvl) {
+        u32 aeoi = __atomic_load_n(&c->apic_host_auto_eoi[i], __ATOMIC_RELAXED);
+        if (edge | lvl | aeoi) {
             if (edge)
                 edge = __atomic_exchange_n(&c->apic_host_irr[i], 0, __ATOMIC_ACQ_REL);
             if (lvl)
                 lvl = __atomic_exchange_n(&c->apic_host_level[i], 0, __ATOMIC_ACQ_REL);
-            c->apic_irr[i] |= (edge | lvl);
-            c->apic_tmr[i] = (c->apic_tmr[i] & ~edge) | lvl;
+            if (aeoi)
+                aeoi = __atomic_exchange_n(&c->apic_host_auto_eoi[i], 0, __ATOMIC_ACQ_REL);
+            c->apic_irr[i] |= (edge | lvl | aeoi);
+            c->apic_tmr[i] = (c->apic_tmr[i] & ~(edge | aeoi)) | lvl;
+            c->apic_auto_eoi[i] = (c->apic_auto_eoi[i] & ~(edge | lvl)) | aeoi;
             __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
         }
     }
 }
 
 static void apic_update_pending_flag(void) {
-    u32 any = 0;
+    u32 local_any = 0;
     for (int i = 0; i < 8; i++)
-        any |= c->apic_irr[i] |
-               __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE) |
-               __atomic_load_n(&c->apic_host_level[i], __ATOMIC_ACQUIRE);
-    if (!any)
-        __atomic_store_n(&c->apic_irr_pending, 0, __ATOMIC_RELEASE);
+        local_any |= c->apic_irr[i];
+    if (local_any) {
+        __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    // Dekker store-then-scan paired with engine_ctx_post_vector_ex()'s SEQ_CST
+    // fetch_or-then-store so apic_irr_pending can never stay 0 while a host vector
+    // sits queued in apic_host_*.
+    __atomic_store_n(&c->apic_irr_pending, 0, __ATOMIC_SEQ_CST);
+    u32 host_any = 0;
+    for (int i = 0; i < 8; i++)
+        host_any |= __atomic_load_n(&c->apic_host_irr[i], __ATOMIC_SEQ_CST) |
+                    __atomic_load_n(&c->apic_host_level[i], __ATOMIC_SEQ_CST) |
+                    __atomic_load_n(&c->apic_host_auto_eoi[i], __ATOMIC_SEQ_CST);
+    if (host_any)
+        __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
 }
 
 // The vector that may be delivered now, or 0.
@@ -4916,8 +4941,11 @@ static u32 apic_ready_vector(void) {
 }
 
 static inline void apic_set_irr(u32 vector) {
-    c->apic_irr[vector / 32] |= 1u << (vector & 31);
-    c->apic_tmr[vector / 32] &= ~(1u << (vector & 31));
+    u32 word = vector / 32;
+    u32 bit = 1u << (vector & 31);
+    c->apic_irr[word] |= bit;
+    c->apic_tmr[word] &= ~bit;
+    c->apic_auto_eoi[word] &= ~bit;
     __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
 }
 
@@ -5173,7 +5201,8 @@ static bool vapic_write_reg(u32 reg, u64 val, bool is_msr) {
                             if (dfr == 0xfu)
                                 hit = (ldr & dest) != 0;
                             else if (dfr == 0x0u)
-                                hit = ((ldr >> 4) == (dest >> 4)) && ((ldr & 0xfu & dest) != 0);
+                                hit = (((dest >> 4) == 0xfu) || ((ldr >> 4) == (dest >> 4))) &&
+                                      ((ldr & 0xfu & dest) != 0);
                         }
                         if (hit) {
                             matched = true;
@@ -7489,8 +7518,13 @@ static void irq_deliver_now(u64 rip, u32 apic_vector) {
     u32 vector;
     if (apic_vector) {
         vector = apic_vector;
-        c->apic_irr[vector / 32] &= ~(1u << (vector & 31));
-        c->apic_isr[vector / 32] |= 1u << (vector & 31);
+        u32 word = vector / 32;
+        u32 bit = 1u << (vector & 31);
+        c->apic_irr[word] &= ~bit;
+        if (c->apic_auto_eoi[word] & bit)
+            c->apic_auto_eoi[word] &= ~bit;
+        else
+            c->apic_isr[word] |= bit;
         apic_update_pending_flag();
     } else {
         vector = c->irq_pending - 1;
@@ -7728,7 +7762,7 @@ again:
             apic_timer_check();
         if (c->hv_stimer_deadline_cnt)
             hv_stimer_check();
-        if (__atomic_load_n(&c->apic_irr_pending, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&c->apic_irr_pending, __ATOMIC_ACQUIRE) || apic_host_any_relaxed()) {
             apic_merge_host();
             apic_vector = apic_ready_vector();
         }
@@ -7768,6 +7802,9 @@ again:
             c->stop_requested = 0;
             x87_flush_d();
             rflags_sync_deferred();
+            c->hlt_boundary_next_rip = 0;
+            if (c->hybrid)
+                hv_stimer_stage_handoff();
             c->req_a[0] = rip;
             c->req_r[0] = rip;
             hostcall(HC_BOUNDARY);
@@ -9030,10 +9067,7 @@ static void do_mov_cr_write(void) {
         case 8:
             if (c->hybrid && !c->apic_enabled)
                 stop(STOP_FALLBACK, here, FB_CR8, 0, 0);
-            if (c->hybrid)
-                hybrid_write_tpr((u32)(v & 15) << 4);
-            else
-                c->apic_tpr = (u32)(v & 15) << 4;
+            c->apic_tpr = (u32)(v & 15) << 4;
             break;
     }
 }
@@ -9219,6 +9253,7 @@ static void hv_stimer_sync_reset(void) {
             me->stimer[i].fast_owned = false;
             me->stimer[i].checked_host_cfg = false;
         }
+        c->hv_stimer_handoff_mask = 0;
         vtimer_arm_earliest();
     }
 }
@@ -9366,14 +9401,39 @@ static void hv_stimer_flush_one_to_host(int idx) {
     hostcall(HC_WRMSR);
 }
 
-static void hv_stimer_flush_to_host(void) {
-    if (!c->hybrid || !hv_active())
+static void hv_stimer_stage_handoff(void) {
+    if (!c->hybrid || !hv_active()) {
+        c->hv_stimer_handoff_mask = 0;
         return;
-    hv_stimer_sync_reset();
-    for (int i = 0; i < 4; i++) {
-        if (me->stimer[i].fast_owned)
-            hv_stimer_flush_one_to_host(i);
     }
+    hv_stimer_sync_reset();
+    bool any = false;
+    for (int i = 0; i < 4; i++) {
+        if (me->stimer[i].fast_owned) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) {
+        c->hv_stimer_handoff_mask = 0;
+        return;
+    }
+    hv_stimer_check();
+    u32 mask = 0;
+    for (int i = 0; i < 4; i++) {
+        HvFastStimer *st = &me->stimer[i];
+        if (!st->fast_owned)
+            continue;
+        c->hv_stimer_handoff_cfg[i] = st->config;
+        c->hv_stimer_handoff_cnt[i] = st->count;
+        mask |= 1u << i;
+        st->fast_owned = false;
+        st->checked_host_cfg = false;
+        st->exp_ns = 0;
+        st->deadline_cnt = 0;
+    }
+    c->hv_stimer_handoff_mask = mask;
+    vtimer_arm_earliest();
 }
 
 static void hv_prepare_guest_page_write(u64 gpa) {
@@ -10914,10 +10974,8 @@ static void mon_sync_body(void) {
                 }
                 u64 next = next_rip_lit();
                 if (c->hybrid) {
-                    if (!(c->rflags_sys & RF_IF)) {
-                        hv_stimer_flush_to_host();
+                    if (!(c->rflags_sys & RF_IF))
                         stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
-                    }
                     view_drain_stale_pins();
                     if (c->apic_enabled) {
                         apic_merge_host();
@@ -10980,6 +11038,8 @@ static void mon_sync_body(void) {
                                 c->stop_requested = 0;
                                 x87_flush_d();
                                 rflags_sync_deferred();
+                                hv_stimer_stage_handoff();
+                                c->hlt_boundary_next_rip = next;
                                 c->req_a[0] = hlt_rip;
                                 c->req_r[0] = hlt_rip;
                                 hostcall(HC_BOUNDARY);
@@ -11084,7 +11144,6 @@ static void mon_sync_body(void) {
                         c->elr = translate_here(next, 0, 0, false);
                         break;
                     }
-                    hv_stimer_flush_to_host();
                     stop(STOP_FALLBACK, hlt_rip, FB_HLT, 0, 0);
                 }
                 for (;;) {

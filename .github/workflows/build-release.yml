@@ -291,6 +291,10 @@ jobs:
           "$TMP_HH/reuse-dead-block-link"
           cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/test-hash-tear-and-pt-class.c "${SRCS[@]}" -o "$TMP_HH/test-hash-tear-and-pt-class"
           "$TMP_HH/test-hash-tear-and-pt-class"
+          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/pfn-fetch-cache-cow.c "${SRCS[@]}" -o "$TMP_HH/pfn-fetch-cache-cow"
+          "$TMP_HH/pfn-fetch-cache-cow"
+          cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/synic-stimer-hlt-race.c "${SRCS[@]}" -o "$TMP_HH/synic-stimer-hlt-race"
+          "$TMP_HH/synic-stimer-hlt-race"
           python3 Source/HybridHypervisor/Tests/test-pt-class-and-walk.py
 
       - name: Download Windows driver package artifact
