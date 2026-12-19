@@ -14,7 +14,8 @@ __pycache__/
 xcuserdata/
 DerivedData/
 Source/Build/
-.agents/
+.agents
+.agents.bak.*
 
 # Local QA benchmark ISOs, OS/disk images, and signing keys (never commit)
 *.iso

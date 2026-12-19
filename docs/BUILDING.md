@@ -139,9 +139,7 @@ python3 -m unittest -v \
   Source/tests/test_win7_pe_imports.py \
   Source/tests/test_windows_profiles.py \
   Source/tests/test_vag_vm_create.py \
-  Source/tests/test_vag_ctl.py \
-  Source/tests/test_vag_depot.py \
-  Source/tests/test_vag_bench_runner.py
+  Source/tests/test_vag_ctl.py
 ```
 
 ---
