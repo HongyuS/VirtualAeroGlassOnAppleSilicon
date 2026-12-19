@@ -778,6 +778,17 @@ int qemu_console_set_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay)
     return 0;
 }
 
+int qemu_console_reannounce_ui_info(QemuConsole *con, const QemuUIInfo *info)
+{
+    if (!qemu_console_ui_info_supported(con) || !info) {
+        return -1;
+    }
+
+    con->ui_info = *info;
+    timer_mod(con->ui_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+    return 0;
+}
+
 void qemu_console_update(QemuConsole *con, int x, int y, int w, int h)
 {
     DisplayState *s = con->ds;

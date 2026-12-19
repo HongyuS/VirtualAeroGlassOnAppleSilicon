@@ -281,7 +281,11 @@ static NSError *VIMDisplayError(NSString *message) {
         dispatch_async(dispatch_get_main_queue(), ^{
             VIMMetalView *view = self.view;
             BOOL current=frame.operation==2?self.powerEpoch==0:frame.reserved==self.powerEpoch;
-            if (self.stopped || !view || !current || self.surfaceActive || displayEpoch != view.displayEpoch) { dispatch_semaphore_signal(completed); return; }
+            if (self.stopped || !view || !current || displayEpoch != view.displayEpoch) { dispatch_semaphore_signal(completed); return; }
+            if (self.surfaceActive) {
+                if (!self.surfaceAllowsSoftwareFallback) { dispatch_semaphore_signal(completed); return; }
+                self.surfaceActive = NO;
+            }
             [view presentWidth:frame.width height:frame.height stride:frame.stride completion:^(BOOL presented) {
                 dispatch_semaphore_signal(completed);
             }];

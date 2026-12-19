@@ -498,6 +498,24 @@ static BOOL VIMApplyAudioDeviceEnvironment(NSMutableDictionary *environment,NSDi
     }
     return YES;
 }
+static BOOL VIMPrepareDisplaySurfaceEndpoint(VIMDisplayConnection *connection,pid_t pid,
+    NSString *endpointPath,NSError **error) {
+    if(!endpointPath.length)return NO;
+    NSError *failure=nil;NSString *service=[connection enableSurfaceTransportForRendererPID:pid error:&failure];
+    if(!service){if(error)*error=failure?:VIMSessionError(VIMLocalized(@"session.the-graphics-display-connection-could-not-be-prepared", @"The graphics display connection could not be prepared."));return NO;}
+    NSDictionary *description=@{@"Version":@1,@"Service":service,@"RendererPID":@(pid)};
+    NSDictionary *attributes=[NSFileManager.defaultManager attributesOfItemAtPath:endpointPath.stringByDeletingLastPathComponent error:NULL];
+    BOOL privateDirectory=[attributes[NSFileType] isEqual:NSFileTypeDirectory] &&
+        [attributes[NSFileOwnerAccountID] unsignedIntValue]==getuid() &&
+        !([attributes[NSFilePosixPermissions] unsignedIntValue]&0077);
+    if(!privateDirectory || ![description writeToFile:endpointPath atomically:YES] ||
+       ![NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions:@0600} ofItemAtPath:endpointPath error:NULL]) {
+        [connection disableSurfaceTransport];
+        if(error)*error=VIMSessionError(VIMLocalized(@"session.the-graphics-display-connection-could-not-be-prepared", @"The graphics display connection could not be prepared."));
+        return NO;
+    }
+    return YES;
+}
 static BOOL VIMPrepareOpenGLSurfaceEndpoint(VIMDisplayConnection *connection,pid_t pid,
     NSString *runtimeDirectory,NSError **error) {
     NSError *failure=nil;NSString *service=[connection enableSurfaceTransportForRendererPID:pid error:&failure];
@@ -2773,6 +2791,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(!neptuneBackend){[self cleanUp];return NO;}
                 self.launchedNeptuneBackend=neptuneBackend;
                 environment[@"VIM_DISPLAY_GL"]=@"1";
+                environment[@"VIM_DISPLAY_SURFACE_ENDPOINT"]=[self.runtimeDirectory stringByAppendingPathComponent:@"display-surface-endpoint.plist"];
                 environment[@"ANGLE_DEFAULT_PLATFORM"]=@"metal";
                 environment[@"DYLD_FALLBACK_LIBRARY_PATH"]=neptuneLibPath;
                 environment[@"RENDER_SERVER_EXEC_PATH"]=neptuneRenderServer;
@@ -2969,6 +2988,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     });};
     if(![self.task launchAndReturnError:error]) { [self cleanUp];return NO; }
     [self updateVMActivity];
+    if(windowsGuest && [self.launchedWindowsGPU isEqual:@"neptune"]) {
+        NSString *surfaceEndpoint=self.task.environment[@"VIM_DISPLAY_SURFACE_ENDPOINT"];
+        self.displayConnection.surfaceAllowsSoftwareFallback=YES;
+        NSError *surfaceError=nil;
+        if(!VIMPrepareDisplaySurfaceEndpoint(self.displayConnection,self.task.processIdentifier,surfaceEndpoint,&surfaceError)) {
+            [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Direct IOSurface display transport unavailable (%@); using shared-memory fallback.\n",
+                surfaceError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+    }
     if(openGLInprocess) {
         rendererPID=[NSString stringWithFormat:@"%d",self.task.processIdentifier];
         if(!VIMPrepareOpenGLSurfaceEndpoint(self.displayConnection,self.task.processIdentifier,self.runtimeDirectory,error)) {
@@ -3016,6 +3044,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(VIMLaunchedInBackground())[self.window orderBack:nil];
     else { [self showWindow:nil];[self.window makeKeyAndOrderFront:nil]; }
     [self.displayView updateWindowVisibility];
+    if(windowsGuest)[self syncWindowsRefreshRate];
     [self updateVMActivity];
     if(windowsGuest) {
         [self.thumbnailTimer invalidate];
@@ -5027,7 +5056,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&mhz);
         hz=(mhz+500)/1000;
     }
-    NSTimeInterval normalInterval=(hz>=24&&hz<=240)?MAX(0.004,MIN(0.0167,1.0/(double)hz)):0.008;
+    NSTimeInterval normalInterval=(hz>=24&&hz<=240)?MAX(0.004,MIN(0.0167,0.5/(double)hz)):0.004;
     if(self.displayView.relativeMouseMode) {
         self.inputCoalescer.minDispatchInterval=MIN(normalInterval,0.004);
     } else {
@@ -6582,6 +6611,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [s scheduleWindowsGuestClockSync];
                 [s promptToEjectWindowsInstallerISOIfNeeded];
                 [s.windowsAgent sendSetMouseAccel:!s.machine.relativeMouseRawInputEnabled];
+                [s syncWindowsRefreshRate];
+                if([s.launchedWindowsGPU isEqual:@"neptune"] && s.dynamicResolutionEnabled) {
+                    // The guest driver initially commits its 1024x768
+                    // fallback. Reassert the real window target once the
+                    // agent is up so QEMU can deliver a fresh display event
+                    // even though the dimensions match lastRequestedSize.
+                    s.lastRequestedSize=NSZeroSize;
+                    [s scheduleResize];
+                }
             }
             if(installerRunning&&s.expressInstallCleanupTimer) {
                 [s.expressInstallCleanupTimer invalidate];
