@@ -896,6 +896,8 @@ static void VIMRawMouseUnregisterCount(void) {
                 self.promotionDisplayLink.paused=YES;
         }
         [self cancelPendingSurface];
+        self.hasCachedCursorState=NO;
+        [self setHostCursorHidden:NO];
     }
     if(self.hasReportedWindowVisibility && self.lastReportedWindowVisibility==visible)return;
     self.hasReportedWindowVisibility=YES;
@@ -1343,6 +1345,12 @@ static void VIMRawMouseUnregisterCount(void) {
     }
     return NO;
 }
+- (BOOL)isPointOccludedByOtherWindow:(NSPoint)pointInWindow {
+    if(!self.window||!self.window.visible)return YES;
+    NSPoint screenPoint=[self.window convertPointToScreen:pointInWindow];
+    NSInteger topWindowNumber=[NSWindow windowNumberAtPoint:screenPoint belowWindowWithWindowNumber:0];
+    return topWindowNumber!=0&&topWindowNumber!=self.window.windowNumber;
+}
 - (BOOL)pointInsideGuestContent:(NSPoint)point {
     CGRect frame=self.presentationLayer.frame;
     if(!(frame.size.width>0&&frame.size.height>0&&
@@ -1391,9 +1399,11 @@ static void VIMRawMouseUnregisterCount(void) {
         [self setHostCursorHidden:NO];
         return;
     }
-    BOOL active=self.window.isKeyWindow&&NSApp.isActive;
+    BOOL windowVisible=[self isWindowVisiblyPresented];
+    BOOL active=self.window.isKeyWindow&&NSApp.isActive&&windowVisible;
     BOOL relative=self.relativeMouseMode;
-    BOOL insideGuest=!relative&&[self pointInsideGuestContent:point];
+    BOOL occludedByWindow=active&&!relative&&[self isPointOccludedByOtherWindow:[self convertPoint:point toView:nil]];
+    BOOL insideGuest=!relative&&!occludedByWindow&&[self pointInsideGuestContent:point];
     NSInteger px=(NSInteger)llround(point.x);
     NSInteger py=(NSInteger)llround(point.y);
     if(!active||(!relative&&!insideGuest)) {
@@ -1402,7 +1412,7 @@ static void VIMRawMouseUnregisterCount(void) {
         }
         [self setHostCursorHidden:NO];
         NSCursor *applied=nil;
-        if(active&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
+        if(active&&!occludedByWindow&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
             applied=NSCursor.arrowCursor;
             [self setCursorInstance:applied];
         } else if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor) {
@@ -1457,10 +1467,14 @@ static void VIMRawMouseUnregisterCount(void) {
 }
 - (void)mouseEntered:(NSEvent *)event {
     self.hasCachedCursorState=NO;
-    if(event.window==self.window&&[self isPointOccludedBySibling:event.locationInWindow]) {
-        [self setHostCursorHidden:NO];
-        [self setCursorInstance:NSCursor.arrowCursor];
-        return;
+    if(event.window==self.window) {
+        BOOL occludedBySibling=[self isPointOccludedBySibling:event.locationInWindow];
+        if(occludedBySibling||[self isPointOccludedByOtherWindow:event.locationInWindow]) {
+            [self setHostCursorHidden:NO];
+            if(occludedBySibling||(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor))
+                [self setCursorInstance:NSCursor.arrowCursor];
+            return;
+        }
     }
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
     [self applyCursorAtPoint:p countReassert:NO];
@@ -1473,10 +1487,14 @@ static void VIMRawMouseUnregisterCount(void) {
 - (void)cursorUpdate:(NSEvent *)event {
     self.hasCachedCursorState=NO;
     NSPoint winPt=event.window==self.window?event.locationInWindow:(self.window?self.window.mouseLocationOutsideOfEventStream:NSZeroPoint);
-    if(self.window&&[self isPointOccludedBySibling:winPt]) {
-        [self setHostCursorHidden:NO];
-        [self setCursorInstance:NSCursor.arrowCursor];
-        return;
+    if(self.window) {
+        BOOL occludedBySibling=[self isPointOccludedBySibling:winPt];
+        if(occludedBySibling||[self isPointOccludedByOtherWindow:winPt]) {
+            [self setHostCursorHidden:NO];
+            if(occludedBySibling||(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor))
+                [self setCursorInstance:NSCursor.arrowCursor];
+            return;
+        }
     }
     NSPoint p=event.window==self.window?[self convertPoint:event.locationInWindow fromView:nil]:[self currentPointerLocationInView];
     [self applyCursorAtPoint:p countReassert:NO];
@@ -1712,11 +1730,14 @@ static void VIMRawMouseUnregisterCount(void) {
     if((!allowInactive&&!self.window.isKeyWindow)||event.window!=self.window)return nil;
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];CGRect frame=self.presentationLayer.frame;
     if(frame.size.width<=0||frame.size.height<=0)return nil;
-    if([self isPointOccludedBySibling:event.locationInWindow]) {
+    BOOL occludedBySibling=[self isPointOccludedBySibling:event.locationInWindow];
+    BOOL occludedByWindow=!allowInactive&&[self isPointOccludedByOtherWindow:event.locationInWindow];
+    if(occludedBySibling||occludedByWindow) {
         if(!allowInactive) {
             [self applyCursorAtPoint:p countReassert:NO];
             [self setHostCursorHidden:NO];
-            [self setCursorInstance:NSCursor.arrowCursor];
+            if(occludedBySibling||(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor))
+                [self setCursorInstance:NSCursor.arrowCursor];
         }
         return nil;
     }

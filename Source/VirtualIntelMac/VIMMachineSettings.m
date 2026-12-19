@@ -1677,9 +1677,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSStackView *macRow=[NSStackView stackViewWithViews:@[mac,generate]];macRow.spacing=12;
     macRow.alignment=NSLayoutAttributeFirstBaseline;
     NSString *model=VIMNetworkDeviceModel(self.machine.guest,self.machine.editableConfiguration);
-    BOOL virtio=[model isEqual:@"virtio-net-pci"],realtek=[model isEqual:@"rtl8139"],e1000=[model isEqual:@"e1000"];
-    NSPopUpButton *type=[NSPopUpButton new];[type addItemWithTitle:virtio?@"VirtIO Network":realtek?@"Realtek RTL8139 Fast Ethernet":(e1000?@"Intel 82540EM Gigabit Ethernet":@"Intel 82545EM Gigabit Ethernet")];
-    type.toolTip=virtio?@"QEMU virtio-net-pci · PCI 1AF4:1041":realtek?@"QEMU rtl8139 · PCI 10EC:8139":(e1000?@"QEMU e1000 · PCI 8086:100E":@"QEMU e1000-82545em · PCI 8086:100F");
+    BOOL virtio=[model isEqual:@"virtio-net-pci"],realtek=[model isEqual:@"rtl8139"],e1000=[model isEqual:@"e1000"],e1000e=[model isEqual:@"e1000e"];
+    NSPopUpButton *type=[NSPopUpButton new];[type addItemWithTitle:virtio?@"VirtIO Network":realtek?@"Realtek RTL8139 Fast Ethernet":e1000e?@"Intel 82574L Gigabit Ethernet":(e1000?@"Intel 82540EM Gigabit Ethernet":@"Intel 82545EM Gigabit Ethernet")];
+    type.toolTip=virtio?@"QEMU virtio-net-pci · PCI 1AF4:1041":realtek?@"QEMU rtl8139 · PCI 10EC:8139":e1000e?@"QEMU e1000e · PCI 8086:10D3":(e1000?@"QEMU e1000 · PCI 8086:100E":@"QEMU e1000-82545em · PCI 8086:100F");
     NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"settings.mac-address", @"MAC:")],macRow],@[[NSTextField labelWithString:VIMLocalized(@"settings.type", @"Type:")],type]]];grid.rowSpacing=16;grid.columnSpacing=12;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
     // A stack's bounds and a popup's bezel are not text baselines. Align the
     // captions with the actual editable/control text, not their outer frames.

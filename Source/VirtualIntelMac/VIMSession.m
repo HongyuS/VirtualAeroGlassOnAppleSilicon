@@ -2088,8 +2088,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // default route that can black-hole connections on IPv4-only host networks.
     NSMutableString *network=[NSMutableString stringWithString:@"user,id=net0,ipv6=off"];
     NSString *mac=VIMNetworkMACAddress(config);
-    if([config[@"SSHEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:22",[config[@"SSHPort"] integerValue]];
-    if([config[@"FileSharingEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:445",[config[@"FileSharingPort"] integerValue]];
+    // Windows guests use host-side WebDAV shared folders (VIMSharedFolderServer)
+    // and have no macOS Remote Login / guest-SMB forwarding UI; skip unused
+    // hostfwd listeners so qemu-system-x86_64 does not open TCP LISTEN sockets
+    // that trigger macOS Application Firewall prompts.
+    if(!windowsGuest&&[config[@"SSHEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:22",[config[@"SSHPort"] integerValue]];
+    if(!windowsGuest&&[config[@"FileSharingEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:445",[config[@"FileSharingPort"] integerValue]];
     if(![VIMNetworkMode(config) isEqual:@"shared"])network=[NSMutableString stringWithString:@"socket,id=net0,fd=0"];
     NSString *cpu=VIMEmulatedCPUModel(self.machine.guest,appleSilicon);
     // Use one virtual timestamp rate on ARM. At the default 1 GHz, early
@@ -8228,7 +8232,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self updateVMActivity];
 }
 - (void)windowDidDeminiaturize:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
-- (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self.displayView refreshNativeCursor];[self updateVMActivity]; }
 - (void)windowDidResize:(NSNotification *)notification {
     if(self.suppressBannerResize)return;
     if(self.machine.windowsGuest&&self.window.inLiveResize)return;
@@ -8353,7 +8357,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (VIMPerfCardView *)makePerformanceKPICardWithTitle:(NSString *)caption
                                           valueLabel:(NSTextField * _Nonnull * _Nonnull)outValue
                                             subLabel:(NSTextField * _Nonnull * _Nonnull)outSub {
-    VIMPerfCardView *card=[VIMPerfCardView new];
+    VIMPerfCardView *card=[[VIMPerfCardView alloc] initWithFrame:NSMakeRect(0,0,126,60)];
     card.translatesAutoresizingMaskIntoConstraints=NO;
 
     NSTextField *cap=[NSTextField labelWithString:caption?:@""];
@@ -8604,8 +8608,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.perfLastSampleTime=0;
     self.perfLastCPUPct=-1.0;
     [self refreshPerformanceHUD];
-    if(VIMLaunchedInBackground())[self.window orderBack:nil];
-    else [self.window orderFront:nil];
+    // Never push a user-triggered (sender != nil) or already-visible window
+    // behind other apps. Only order back when an unattended --background
+    // diagnostic probe (sender == nil) opens the HUD on a still-hidden window.
+    if(sender==nil&&VIMLaunchedInBackground()) {
+        if(!self.window.visible)[self.window orderBack:nil];
+    } else {
+        [self.window orderFront:nil];
+    }
+    [self.performancePopover.contentViewController.view layoutSubtreeIfNeeded];
 
     BOOL anchored=NO;
     if(self.window.toolbar.visible) {
@@ -8662,10 +8673,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }];
     }];
 }
+- (void)popoverDidShow:(NSNotification *)notification {
+    if(notification.object==self.performancePopover) {
+        [self.displayView refreshNativeCursor];
+    }
+}
 - (void)popoverDidClose:(NSNotification *)notification {
     if(notification.object==self.performancePopover) {
         [self.performanceTimer invalidate];
         self.performanceTimer=nil;
+        [self.displayView refreshNativeCursor];
     }
 }
 - (void)refreshPerformanceHUD {

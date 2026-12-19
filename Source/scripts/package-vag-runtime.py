@@ -439,12 +439,12 @@ def main() -> int:
     for dylib in sorted(rt_lib.glob('*.dylib')):
         if not dylib.is_symlink():
             subprocess.run(sign_flags + [str(dylib)], check=True)
-    subprocess.run(sign_flags + [str(rt_libexec / 'virgl_render_server')], check=True)
-    subprocess.run(sign_flags + [str(rt_bin / 'qemu-img')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.virgl-render-server', str(rt_libexec / 'virgl_render_server')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.qemu-img', str(rt_bin / 'qemu-img')], check=True)
     qemu_entitlements = source / 'support/QEMU.entitlements'
     if not qemu_entitlements.is_file():
         qemu_entitlements = qemu_src / 'accel/hvf/entitlements.plist'
-    subprocess.run(sign_flags + ['--entitlements', str(qemu_entitlements), str(rt_bin / 'qemu-system-x86_64')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.qemu', '--entitlements', str(qemu_entitlements), str(rt_bin / 'qemu-system-x86_64')], check=True)
 
     helpers_dir = out_app / 'Contents/Helpers'
     if helpers_dir.is_dir():

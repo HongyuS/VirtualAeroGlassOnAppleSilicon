@@ -689,13 +689,29 @@ class WindowsProfilesTests(unittest.TestCase):
 
     def test_background_mode_guards_foreground_activation(self):
         session_m = (VIM_DIR / "VIMSession.m").read_text()
+        metal_view_m = (VIM_DIR / "VIMMetalView.m").read_text()
         app_delegate_m = (VIM_DIR / "AppDelegate.m").read_text()
+        packager_py = (SOURCE_DIR / "scripts" / "package-vag-runtime.py").read_text()
+        info_plist = (SOURCE_DIR / "support" / "App-Info.plist").read_text()
         # Every activateIgnoringOtherApps / orderFront / makeKeyAndOrderFront in VIMSession.m
-        # must be guarded by VIMLaunchedInBackground().
+        # must respect --background without ever pushing a user-triggered HUD window to back.
         self.assertIn("if([command[@\"Focus\"] boolValue]&&!VIMLaunchedInBackground())", session_m)
-        self.assertIn("if(VIMLaunchedInBackground())[self.window orderBack:nil];\n    else [self.window orderFront:nil];", session_m)
+        self.assertIn("if(sender==nil&&VIMLaunchedInBackground()) {\n        if(!self.window.visible)[self.window orderBack:nil];\n    } else {\n        [self.window orderFront:nil];\n    }", session_m)
+        self.assertNotIn("if(VIMLaunchedInBackground())[self.window orderBack:nil];\n    else [self.window orderFront:nil];", session_m)
         self.assertIn("Fullscreen transition is disabled in --background mode.", session_m)
         self.assertIn("if(![arguments containsObject:@\"--background\"])", app_delegate_m)
+        # VIMMetalView must never hide the host cursor when the window is occluded or covered by another window (e.g., popover/other app).
+        self.assertIn("isPointOccludedByOtherWindow:", metal_view_m)
+        self.assertIn("windowNumberAtPoint:screenPoint belowWindowWithWindowNumber:0", metal_view_m)
+        self.assertIn("BOOL windowVisible=[self isWindowVisiblyPresented];", metal_view_m)
+        # Windows guests must not attach unused SSH (:22) or guest-SMB (:445) TCP listen hostfwds.
+        self.assertIn("if(!windowsGuest&&[config[@\"SSHEnabled\"] boolValue])", session_m)
+        self.assertIn("if(!windowsGuest&&[config[@\"FileSharingEnabled\"] boolValue])", session_m)
+        # Runtime helpers must carry stable codesign identifiers and app plist declares Local Network usage.
+        self.assertIn("'--identifier', 'com.hongyus.virtualaeroglass.qemu'", packager_py)
+        self.assertIn("'--identifier', 'com.hongyus.virtualaeroglass.qemu-img'", packager_py)
+        self.assertIn("'--identifier', 'com.hongyus.virtualaeroglass.virgl-render-server'", packager_py)
+        self.assertIn("NSLocalNetworkUsageDescription", info_plist)
         # selectPointerDeviceWithCompletion must always invoke completion on stale/stopped paths.
         self.assertIn(
             "if(!session||!session.task.running||generation!=session.inputGeneration){if(completion)completion();return;}",
