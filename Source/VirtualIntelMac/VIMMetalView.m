@@ -1452,6 +1452,8 @@ static void VIMRawMouseUnregisterCount(void) {
        self.cachedCursorHidden==shouldHide&&
        self.cachedAppliedCursor==desired&&
        self.hostCursorHidden==shouldHide) {
+        self.cachedCursorPixelX=px;
+        self.cachedCursorPixelY=py;
         return;
     }
     if(shouldHide) {

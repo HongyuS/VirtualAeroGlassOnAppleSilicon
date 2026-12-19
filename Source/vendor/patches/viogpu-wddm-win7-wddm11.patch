@@ -5446,10 +5446,83 @@ index 6660888..a5cde67 100644
      VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAllocation *allocation);
      VioGpuDeviceAllocation(const VioGpuDeviceAllocation &other) = delete;
 diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
-index a234d8e..a7a478b 100644
+index a234d8e..03f5bec 100644
 --- a/viogpu3d/viogpu_vidpn.cpp
 +++ b/viogpu3d/viogpu_vidpn.cpp
-@@ -45,6 +45,10 @@ VioGpuVidPN::VioGpuVidPN(VioGpuAdapter *adapter)
+@@ -27,6 +27,72 @@ static LONGLONG VsyncPeriodFromRefresh(D3DDDI_RATIONAL refresh)
+     return period;
+ }
+ 
++static ULONGLONG Ns100ToQpc(ULONGLONG t100ns, ULONGLONG qpcFreq)
++{
++    if (qpcFreq == 0 || t100ns == 0)
++    {
++        return 0;
++    }
++    return (t100ns / 10000000ULL) * qpcFreq +
++           ((t100ns % 10000000ULL) * qpcFreq + 5000000ULL) / 10000000ULL;
++}
++
++static ULONGLONG QpcTo100ns(ULONGLONG deltaQpc, ULONGLONG qpcFreq)
++{
++    if (qpcFreq == 0 || deltaQpc == 0)
++    {
++        return 0;
++    }
++    return (deltaQpc / qpcFreq) * 10000000ULL +
++           ((deltaQpc % qpcFreq) * 10000000ULL + qpcFreq / 2) / qpcFreq;
++}
++
++static ULONGLONG VsyncPeriodQpc(D3DDDI_RATIONAL refresh, ULONGLONG qpcFreq)
++{
++    if (qpcFreq == 0)
++    {
++        return 0;
++    }
++    if (refresh.Numerator != 0 && refresh.Denominator != 0)
++    {
++        LONGLONG num100 = 10000000LL * (LONGLONG)refresh.Denominator;
++        LONGLONG den = (LONGLONG)refresh.Numerator;
++        LONGLONG p100 = (num100 + den / 2) / den;
++        if (p100 >= 10000LL && p100 <= 1000000LL)
++        {
++            ULONGLONG q = qpcFreq / (ULONGLONG)refresh.Numerator;
++            ULONGLONG r = qpcFreq % (ULONGLONG)refresh.Numerator;
++            ULONGLONG ticks = q * (ULONGLONG)refresh.Denominator +
++                              (r * (ULONGLONG)refresh.Denominator + (ULONGLONG)refresh.Numerator / 2) /
++                                  (ULONGLONG)refresh.Numerator;
++            return (ticks > 0) ? ticks : 1ULL;
++        }
++    }
++    ULONGLONG fallback = (qpcFreq + 30ULL) / 60ULL;
++    return (fallback > 0) ? fallback : 1ULL;
++}
++
++static ULONGLONG VsyncMinGapQpc(LONGLONG period100ns, ULONGLONG qpcFreq)
++{
++    if (period100ns <= 0 || qpcFreq == 0)
++    {
++        return 0;
++    }
++#if defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8)
++    const LONGLONG tick100ns = (period100ns <= 111111LL) ? 10000LL : 25000LL;
++#else
++    const LONGLONG tick100ns = 10000LL;
++#endif
++    const LONGLONG margin100ns = (period100ns <= 111111LL) ? 3500LL : 5000LL;
++    LONGLONG quantizedMin100ns = (period100ns / tick100ns) * tick100ns;
++    LONGLONG minGap100ns = quantizedMin100ns - margin100ns;
++    if (minGap100ns < period100ns / 2)
++    {
++        minGap100ns = period100ns / 2;
++    }
++    return Ns100ToQpc((ULONGLONG)minGap100ns, qpcFreq);
++}
++
+ PAGED_CODE_SEG_BEGIN
+ 
+ VioGpuVidPN::VioGpuVidPN(VioGpuAdapter *adapter)
+@@ -45,6 +111,10 @@ VioGpuVidPN::VioGpuVidPN(VioGpuAdapter *adapter)
      m_CurrentModeIndex = 0;
      m_CustomModeIndex = 0;
      m_pFrameBuf = NULL;
@@ -5460,7 +5533,7 @@ index a234d8e..a7a478b 100644
      RtlZeroMemory(m_EDIDs, sizeof(m_EDIDs));
      RtlZeroMemory(m_EdidSize, sizeof(m_EdidSize));
      m_EdidRefresh.Numerator = 0;
-@@ -102,19 +106,30 @@ VioGpuVidPN::~VioGpuVidPN()
+@@ -102,19 +172,30 @@ VioGpuVidPN::~VioGpuVidPN()
      {
          m_shouldFlipStop = true;
          KeSetEvent(&m_flipReadyEvent, IO_NO_INCREMENT, FALSE);
@@ -5492,7 +5565,7 @@ index a234d8e..a7a478b 100644
  
      // Non-paged: instructions executed while m_sourceLock is held must not
      // fault, and this destructor is PAGE code.
-@@ -194,6 +209,14 @@ NTSTATUS VioGpuVidPN::Start(ULONG *pNumberOfViews, ULONG *pNumberOfChildren)
+@@ -194,6 +275,14 @@ NTSTATUS VioGpuVidPN::Start(ULONG *pNumberOfViews, ULONG *pNumberOfChildren)
      DbgPrint(TRACE_LEVEL_INFORMATION,
               ("<--- %s ColorFormat = %d\n", __FUNCTION__, m_CurrentModes[0].DispInfo.ColorFormat));
  
@@ -5507,7 +5580,7 @@ index a234d8e..a7a478b 100644
      if (m_vsyncTimer == NULL)
      {
          m_vsyncTimer = ExAllocateTimer(VsyncTimerCallback, this, EX_TIMER_HIGH_RESOLUTION);
-@@ -203,6 +226,7 @@ NTSTATUS VioGpuVidPN::Start(ULONG *pNumberOfViews, ULONG *pNumberOfChildren)
+@@ -203,6 +292,7 @@ NTSTATUS VioGpuVidPN::Start(ULONG *pNumberOfViews, ULONG *pNumberOfChildren)
              return STATUS_INSUFFICIENT_RESOURCES;
          }
      }
@@ -5515,7 +5588,7 @@ index a234d8e..a7a478b 100644
  
      HANDLE threadHandle = 0;
      m_shouldFlipStop = false;
-@@ -221,6 +245,15 @@ NTSTATUS VioGpuVidPN::AcquirePostDisplayOwnership()
+@@ -221,6 +311,15 @@ NTSTATUS VioGpuVidPN::AcquirePostDisplayOwnership()
  {
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
  
@@ -5531,7 +5604,7 @@ index a234d8e..a7a478b 100644
      NTSTATUS Status = m_pDxgkInterface->DxgkCbAcquirePostDisplayOwnership(m_pDxgkInterface->DeviceHandle,
                                                                            &m_SystemDisplayInfo);
      if (!NT_SUCCESS(Status))
-@@ -234,13 +267,13 @@ NTSTATUS VioGpuVidPN::AcquirePostDisplayOwnership()
+@@ -234,13 +333,13 @@ NTSTATUS VioGpuVidPN::AcquirePostDisplayOwnership()
      }
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
      return Status;
@@ -5546,7 +5619,7 @@ index a234d8e..a7a478b 100644
  
      LARGE_INTEGER timeout = {0};
      timeout.QuadPart = Int32x32To64(1000, -10000);
-@@ -277,6 +310,10 @@ void VioGpuVidPN::ReleasePostDisplayOwnership(D3DDDI_VIDEO_PRESENT_TARGET_ID Tar
+@@ -277,6 +376,10 @@ void VioGpuVidPN::ReleasePostDisplayOwnership(D3DDDI_VIDEO_PRESENT_TARGET_ID Tar
          m_sourceRes->Release();
          m_sourceRes = NULL;
      }
@@ -5557,7 +5630,7 @@ index a234d8e..a7a478b 100644
      m_shouldFlip = 0;
  
      BlackOutScreen(&m_CurrentModes[SourceId]);
-@@ -301,6 +338,9 @@ void VioGpuVidPN::Powerdown()
+@@ -301,6 +404,9 @@ void VioGpuVidPN::Powerdown()
      m_CurrentModes[0].Flags.FrameBufferIsActive = FALSE;
      m_CurrentModes[0].FrameBuffer.Ptr = NULL;
      m_shouldFlipStop = true;
@@ -5567,7 +5640,7 @@ index a234d8e..a7a478b 100644
  }
  
  NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitVidPn)
-@@ -311,6 +351,12 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
+@@ -311,6 +417,12 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
      VIOGPU_ASSERT(pCommitVidPn != NULL);
      VIOGPU_ASSERT(pCommitVidPn->AffectedVidPnSourceId < MAX_VIEWS);
  
@@ -5580,7 +5653,7 @@ index a234d8e..a7a478b 100644
      NTSTATUS Status;
      SIZE_T NumPaths = 0;
      D3DKMDT_HVIDPNTOPOLOGY hVidPnTopology = 0;
-@@ -480,6 +526,10 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
+@@ -480,6 +592,10 @@ NTSTATUS VioGpuVidPN::CommitVidPn(_In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitV
  
  CommitVidPnExit:
  
@@ -5591,7 +5664,7 @@ index a234d8e..a7a478b 100644
      NTSTATUS TempStatus = STATUS_SUCCESS;
  
      if ((pVidPnSourceModeSetInterface != NULL) && (hVidPnSourceModeSet != 0) && (pPinnedVidPnSourceModeInfo != NULL))
-@@ -500,6 +550,22 @@ CommitVidPnExit:
+@@ -500,6 +616,22 @@ CommitVidPnExit:
          NT_ASSERT(NT_SUCCESS(TempStatus));
      }
  
@@ -5614,7 +5687,7 @@ index a234d8e..a7a478b 100644
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
  
      return Status;
-@@ -816,11 +882,22 @@ NTSTATUS VioGpuVidPN::SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode)
+@@ -816,11 +948,22 @@ NTSTATUS VioGpuVidPN::SetCurrentMode(ULONG Mode, CURRENT_MODE *pCurrentMode)
      {
          if (Mode == m_ModeNumbers[idx])
          {
@@ -5637,7 +5710,7 @@ index a234d8e..a7a478b 100644
              CreateFrameBufferObj(&m_ModeInfo[idx], pCurrentMode);
              DbgPrint(TRACE_LEVEL_ERROR,
                       ("%s device: setting current mode %d (%d x %d)\n",
-@@ -875,6 +952,9 @@ void VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURREN
+@@ -875,6 +1018,9 @@ void VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURREN
      resid = 1;
  
      m_pFrameBuf = obj;
@@ -5647,7 +5720,7 @@ index a234d8e..a7a478b 100644
      pCurrentMode->FrameBuffer.Ptr = obj->GetVirtualAddress();
      pCurrentMode->Flags.FrameBufferIsActive = TRUE;
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
-@@ -897,6 +977,9 @@ void VioGpuVidPN::DestroyFrameBufferObj(BOOLEAN bReset)
+@@ -897,6 +1043,9 @@ void VioGpuVidPN::DestroyFrameBufferObj(BOOLEAN bReset)
          }
          delete m_pFrameBuf;
          m_pFrameBuf = NULL;
@@ -5657,7 +5730,7 @@ index a234d8e..a7a478b 100644
          // m_pAdapter->resourceIdr.PutId(resid);
  
          // Clear the mode's view of the framebuffer with it: a caller that
-@@ -1440,6 +1523,14 @@ NTSTATUS VioGpuVidPN::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMO
+@@ -1440,6 +1589,14 @@ NTSTATUS VioGpuVidPN::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMO
          }
      }
  
@@ -5672,7 +5745,7 @@ index a234d8e..a7a478b 100644
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
      return Status;
  }
-@@ -1782,7 +1873,7 @@ NTSTATUS VioGpuVidPN::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVIDPNCOFUNC
+@@ -1782,7 +1939,7 @@ NTSTATUS VioGpuVidPN::EnumVidPnCofuncModality(_In_ CONST DXGKARG_ENUMVIDPNCOFUNC
                  RtlZeroMemory(&(LocalVidPnPresentPath.ContentTransformation.RotationSupport),
                                sizeof(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT));
                  LocalVidPnPresentPath.ContentTransformation.RotationSupport.Identity = 1;
@@ -5681,7 +5754,7 @@ index a234d8e..a7a478b 100644
                  LocalVidPnPresentPath.ContentTransformation.RotationSupport.Offset0 = 1;
  #endif
                  SupportFieldsModified = TRUE;
-@@ -2007,6 +2098,26 @@ int VioGpuVidPN::ProcessEdid(void)
+@@ -2007,6 +2164,26 @@ int VioGpuVidPN::ProcessEdid(void)
      return AddEdidModes();
  }
  
@@ -5708,7 +5781,7 @@ index a234d8e..a7a478b 100644
  // The host encodes the window's mode as the first detailed timing
  // descriptor, or -- when the pixel clock exceeds that descriptor's 655.35
  // MHz field, which any large window on a 120 Hz HiDPI display does -- as a
-@@ -2520,11 +2631,52 @@ void VioGpuVidPN::AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID Targe
+@@ -2520,11 +2697,52 @@ void VioGpuVidPN::AddCustomMonitorMode(_In_ D3DDDI_VIDEO_PRESENT_TARGET_ID Targe
      }
  
      PVIDEO_MODE_INFORMATION pModeInfo = &m_ModeInfo[m_CustomModeIndex];
@@ -5762,7 +5835,7 @@ index a234d8e..a7a478b 100644
          pMonitorSourceMode->Origin = D3DKMDT_MCO_DRIVER;
          pMonitorSourceMode->Preference = D3DKMDT_MP_NOTPREFERRED;
          pMonitorSourceMode->ColorBasis = D3DKMDT_CB_SRGB;
-@@ -2553,16 +2705,195 @@ PAGED_CODE_SEG_END
+@@ -2553,16 +2771,195 @@ PAGED_CODE_SEG_END
  //
  // Non-Paged Code
  //
@@ -5964,7 +6037,7 @@ index a234d8e..a7a478b 100644
  // Scan out an armed flip once the render it depends on has retired on the host
  // GPU.  Returns TRUE if a scanout was emitted (or explicitly cleared).
  //
-@@ -2589,91 +2920,80 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+@@ -2589,91 +2986,80 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
      }
  
      VioGpuAllocation *res = NULL;
@@ -6041,7 +6114,7 @@ index a234d8e..a7a478b 100644
              }
              timedOut = TRUE;
 -            pick = (LONG)m_flipQCount - 1;
--        }
+         }
 -        // Steal the picked entry's reference; drop everything older.
 -        for (LONG i = 0; i <= pick; i++)
 -        {
@@ -6059,7 +6132,7 @@ index a234d8e..a7a478b 100644
 -                }
 -            }
 -            p->Res = NULL;
-         }
+-        }
 -        m_flipQHead = (m_flipQHead + (ULONG)pick + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
 -        m_flipQCount -= (ULONG)pick + 1;
 -        if (m_flipQCount != 0)
@@ -6103,7 +6176,7 @@ index a234d8e..a7a478b 100644
  
      if (timedOut)
      {
-@@ -2695,7 +3015,7 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+@@ -2695,7 +3081,7 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
  
      // Both kinds of primary scan out by res_id (SetScanoutBlob for blobs,
      // SetScanout for 3D resources); the address only feeds the vsync report
@@ -6112,7 +6185,7 @@ index a234d8e..a7a478b 100644
      // SetVidPnSourceAddress, so it must not gate the scanout.
      if (res != NULL)
      {
-@@ -2713,9 +3033,11 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+@@ -2713,9 +3099,11 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
  
      // Published only after the scanout was emitted: from here the vsync may
      // tell dxgkrnl this flip retired.
@@ -6127,7 +6200,7 @@ index a234d8e..a7a478b 100644
  
      if (required != 0)
      {
-@@ -2745,28 +3067,15 @@ void VioGpuVidPN::Flip()
+@@ -2745,28 +3133,15 @@ void VioGpuVidPN::Flip()
      // fall back to the last SetVidPnSourceAddress value (MMIO flips,
      // boot primary) when the latch has no patched address yet.
      {
@@ -6163,17 +6236,76 @@ index a234d8e..a7a478b 100644
      m_pAdapter->NotifyInterrupt(&interrupt, true);
  }
  
-@@ -2829,6 +3138,9 @@ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -2803,6 +3178,7 @@ void VioGpuVidPN::FlipThread(void *ctx)
+     // restarted after ReleasePostDisplayOwnership, and the previous run
+     // cancelled it on exit).
+     vidpn->m_vsyncTimerPeriod100ns = 0;
++    vidpn->m_nextVsyncQpc = 0;
+ 
+     for (;;)
+     {
+@@ -2829,6 +3205,20 @@ void VioGpuVidPN::FlipThread(void *ctx)
          if (period100ns != vidpn->m_vsyncTimerPeriod100ns)
          {
              vidpn->m_vsyncTimerPeriod100ns = period100ns;
 +#if defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8)
 +            vidpn->UpdateWin7TimerResolution(period100ns);
++            if (vidpn->m_vsyncTimerInit)
++            {
++                KeCancelTimer(&vidpn->m_vsyncTimer);
++            }
++#else
++            if (vidpn->m_vsyncTimer)
++            {
++                ExCancelTimer(vidpn->m_vsyncTimer, NULL);
++            }
 +#endif
++            KeClearEvent(&vidpn->m_vsyncEvent);
++            InterlockedExchange64(&vidpn->m_lastVsyncQpc, 0);
              vidpn->ArmVsyncTimer(TRUE);
          }
  
-@@ -2863,9 +3175,89 @@ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -2852,10 +3242,36 @@ void VioGpuVidPN::FlipThread(void *ctx)
+         }
+         if (wait == STATUS_WAIT_0)
+         {
+-            // First thing on the tick, so the work below does not move the
+-            // next slot.
+-            vidpn->ArmVsyncTimer(FALSE);
++            // Enforce a QPC minimum-interval floor before emitting CRTC_VSYNC.
++            // KeSetTimer due times are relative to coarse InterruptTime, which
++            // can lag QPC by up to one clock tick; deferring any sub-period
++            // wake guarantees Win7 dwmcore.dll never observes a short VBlank
++            // pair that ratchets qpcRefreshPeriod downward into a rateCompose
++            // drop-frame trap.
++            LARGE_INTEGER freq = {};
++            LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
++            LONGLONG lastVsync = vidpn->GetLastVsyncQpc();
++            if (freq.QuadPart > 0 && lastVsync > 0 && now.QuadPart >= lastVsync)
++            {
++                const ULONGLONG qpcFreq = (ULONGLONG)freq.QuadPart;
++                const ULONGLONG periodQpc = VsyncPeriodQpc(vidpn->GetActiveRefreshRate(), qpcFreq);
++                const ULONGLONG minGapQpc = VsyncMinGapQpc(vidpn->m_vsyncTimerPeriod100ns, qpcFreq);
++                const ULONGLONG elapsedQpc = (ULONGLONG)(now.QuadPart - lastVsync);
++                if (elapsedQpc < minGapQpc)
++                {
++                    InterlockedIncrement(&vidpn->m_vsyncShortDeferrals);
++                    ULONGLONG remQpc = (periodQpc > elapsedQpc) ? (periodQpc - elapsedQpc) : 0ULL;
++                    LONGLONG rem100ns = (LONGLONG)QpcTo100ns(remQpc, qpcFreq);
++                    vidpn->m_nextVsyncQpc = lastVsync + (LONGLONG)periodQpc;
++                    vidpn->SetVsyncTimerRelative100ns(rem100ns);
++                    continue;
++                }
++            }
++            // Emit the scanout + CRTC_VSYNC first, then arm the next slot from
++            // post-Flip() QPC so FlushToScreen() latency cannot shorten the
++            // gap to the next CRTC_VSYNC.
+             vidpn->Flip();
++            vidpn->ArmVsyncTimer(FALSE);
+         }
+         else
+         {
+@@ -2863,37 +3279,175 @@ void VioGpuVidPN::FlipThread(void *ctx)
          }
      }
  
@@ -6183,8 +6315,8 @@ index a234d8e..a7a478b 100644
 +#else
      ExCancelTimer(vidpn->m_vsyncTimer, NULL);
 +#endif
- }
- 
++}
++
 +#if defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8)
 +typedef ULONG(NTAPI *PFN_EX_SET_TIMER_RESOLUTION)(_In_ ULONG DesiredTime, _In_ BOOLEAN SetResolution);
 +
@@ -6242,8 +6374,10 @@ index a234d8e..a7a478b 100644
 +                 desired,
 +                 actual,
 +                 period100ns);
-+}
-+
+ }
+ 
+-// Arm the one-shot vsync timer for the next slot of the absolute schedule
+-// (see m_nextVsyncDue).  restart: the schedule starts one period from now
 +void VioGpuVidPN::ReleaseWin7TimerResolution(void)
 +{
 +    if (!m_timerResActive || KeGetCurrentIrql() != PASSIVE_LEVEL)
@@ -6260,21 +6394,80 @@ index a234d8e..a7a478b 100644
 +}
 +#endif
 +
- // Arm the one-shot vsync timer for the next slot of the absolute schedule
- // (see m_nextVsyncDue).  restart: the schedule starts one period from now
- // (thread start, refresh-rate change).  Otherwise it advances one period
-@@ -2881,19 +3273,36 @@ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
-     {
-         m_nextVsyncDue = now + period;
-     }
++void VioGpuVidPN::SetVsyncTimerRelative100ns(LONGLONG due100ns)
++{
++    if (due100ns < 10000LL)
++    {
++        due100ns = 10000LL;
++    }
 +#if defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8)
 +    LARGE_INTEGER due;
-+    due.QuadPart = -(LONGLONG)(m_nextVsyncDue - now);
++    due.QuadPart = -due100ns;
 +    KeSetTimer(&m_vsyncTimer, due, &m_vsyncDpc);
 +#else
-     // A high-resolution timer's due time must be relative.
-     ExSetTimer(m_vsyncTimer, -(LONGLONG)(m_nextVsyncDue - now), 0, NULL);
++    // A high-resolution timer's due time must be relative.
++    ExSetTimer(m_vsyncTimer, -due100ns, 0, NULL);
 +#endif
++}
++
++// Arm the one-shot vsync timer for the next slot of the QPC schedule
++// (see m_nextVsyncQpc).  restart: the schedule starts one period from now
+ // (thread start, refresh-rate change).  Otherwise it advances one period
+-// from the previous slot; a thread that fell more than a period behind
+-// resynchronises instead of firing a burst of catch-up ticks.  Flip thread
+-// only (PASSIVE).
++// from the previous slot; if slow FlushToScreen() or late scheduler wake
++// pushed remaining below (period - tick), resynchronise from now instead of
++// arming a short catch-up tick.  Flip thread only (PASSIVE).
+ void VioGpuVidPN::ArmVsyncTimer(BOOLEAN restart)
+ {
+-    const ULONGLONG period = (ULONGLONG)m_vsyncTimerPeriod100ns;
+-    const ULONGLONG now = KeQueryInterruptTime();
+-    m_nextVsyncDue = restart ? now + period : m_nextVsyncDue + period;
+-    if ((LONGLONG)(m_nextVsyncDue - now) <= 0)
++    LARGE_INTEGER freq = {};
++    LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
++    if (freq.QuadPart <= 0)
+     {
+-        m_nextVsyncDue = now + period;
++        SetVsyncTimerRelative100ns(m_vsyncTimerPeriod100ns);
++        return;
+     }
+-    // A high-resolution timer's due time must be relative.
+-    ExSetTimer(m_vsyncTimer, -(LONGLONG)(m_nextVsyncDue - now), 0, NULL);
++
++    const ULONGLONG qpcFreq = (ULONGLONG)freq.QuadPart;
++    const ULONGLONG periodQpc = VsyncPeriodQpc(GetActiveRefreshRate(), qpcFreq);
++    const LONGLONG period100ns = m_vsyncTimerPeriod100ns;
++#if defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8)
++    const LONGLONG tick100ns = (period100ns > 0 && period100ns <= 111111LL) ? 10000LL : 25000LL;
++#else
++    const LONGLONG tick100ns = 10000LL;
++#endif
++    LONGLONG minArm100ns = period100ns - tick100ns;
++    if (minArm100ns < period100ns / 2)
++    {
++        minArm100ns = period100ns / 2;
++    }
++    const ULONGLONG minArmQpc = Ns100ToQpc((ULONGLONG)minArm100ns, qpcFreq);
++
++    if (restart || m_nextVsyncQpc == 0)
++    {
++        m_nextVsyncQpc = now.QuadPart + (LONGLONG)periodQpc;
++    }
++    else
++    {
++        m_nextVsyncQpc += (LONGLONG)periodQpc;
++        LONGLONG remaining = m_nextVsyncQpc - now.QuadPart;
++        if (remaining < (LONGLONG)minArmQpc)
++        {
++            m_nextVsyncQpc = now.QuadPart + (LONGLONG)periodQpc;
++        }
++    }
++
++    LONGLONG deltaQpc = m_nextVsyncQpc - now.QuadPart;
++    LONGLONG due100ns = (deltaQpc > 0) ? (LONGLONG)QpcTo100ns((ULONGLONG)deltaQpc, qpcFreq) : period100ns;
++    SetVsyncTimerRelative100ns(due100ns);
  }
  
  // Runs at DISPATCH_LEVEL on every expiry of the vsync timer.  It
@@ -6300,7 +6493,7 @@ index a234d8e..a7a478b 100644
  
  void VioGpuVidPN::OnPresentTokenRetired()
  {
-@@ -2906,18 +3315,16 @@ void VioGpuVidPN::OnPresentTokenRetired()
+@@ -2906,18 +3460,16 @@ void VioGpuVidPN::OnPresentTokenRetired()
      KeSetEvent(&m_flipReadyEvent, IO_NO_INCREMENT, FALSE);
  }
  
@@ -6324,7 +6517,7 @@ index a234d8e..a7a478b 100644
          }
          p->Res = NULL;
          m_flipQHead = (m_flipQHead + 1) % VIOGPU_FLIP_QUEUE_DEPTH;
-@@ -2925,13 +3332,50 @@ void VioGpuVidPN::FlipQueueClearLocked()
+@@ -2925,13 +3477,50 @@ void VioGpuVidPN::FlipQueueClearLocked()
      }
  }
  
@@ -6380,7 +6573,7 @@ index a234d8e..a7a478b 100644
  }
  
  NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress)
-@@ -2942,20 +3386,20 @@ NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS
+@@ -2942,20 +3531,20 @@ NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS
          newRes->AddRef();
      }
  
@@ -6408,7 +6601,7 @@ index a234d8e..a7a478b 100644
      }
  
      InterlockedOr(&m_shouldFlip, 1);
-@@ -2970,6 +3414,20 @@ NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS
+@@ -2970,6 +3559,20 @@ NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS
      return STATUS_SUCCESS;
  };
  
@@ -6429,7 +6622,7 @@ index a234d8e..a7a478b 100644
  void VioGpuVidPN::RearmFlipIfScanout(VioGpuAllocation *res)
  {
      // GDI/basic present model: blts land in the shared primary that the
-@@ -2978,15 +3436,70 @@ void VioGpuVidPN::RearmFlipIfScanout(VioGpuAllocation *res)
+@@ -2978,15 +3581,70 @@ void VioGpuVidPN::RearmFlipIfScanout(VioGpuAllocation *res)
      // are never re-flushed -- the display freezes on the modeset frame.
      // Re-arm the vsync flip when a blt destination IS the current scanout
      // source so FlushToScreen re-emits SET_SCANOUT + RESOURCE_FLUSH.
@@ -6504,7 +6697,7 @@ index a234d8e..a7a478b 100644
  void VioGpuVidPN::SetScanoutSource(VioGpuAllocation *res, PHYSICAL_ADDRESS addr, ULONGLONG requiredToken)
  {
      // Only the full-screen desktop primary may become the scanout source.
-@@ -3028,53 +3541,20 @@ void VioGpuVidPN::SetScanoutSource(VioGpuAllocation *res, PHYSICAL_ADDRESS addr,
+@@ -3028,53 +3686,20 @@ void VioGpuVidPN::SetScanoutSource(VioGpuAllocation *res, PHYSICAL_ADDRESS addr,
          res->AddRef();
      }
  
@@ -6570,7 +6763,7 @@ index a234d8e..a7a478b 100644
  
      InterlockedOr(&m_shouldFlip, 1);
 diff --git a/viogpu3d/viogpu_vidpn.h b/viogpu3d/viogpu_vidpn.h
-index ec1103a..89ccf1d 100644
+index ec1103a..4f63b4a 100644
 --- a/viogpu3d/viogpu_vidpn.h
 +++ b/viogpu3d/viogpu_vidpn.h
 @@ -52,6 +52,15 @@ class VioGpuVidPN
@@ -6717,7 +6910,7 @@ index ec1103a..89ccf1d 100644
  
      // Signalled from the present-fence completion DPC so a flip whose token
      // just retired scans out immediately instead of waiting for the next
-@@ -301,13 +317,28 @@ class VioGpuVidPN
+@@ -301,23 +317,38 @@ class VioGpuVidPN
      // a KTIMER period is whole milliseconds expiring on the default ~15.6
      // ms clock, which turns 120 Hz into 125 Hz with a tick's worth of
      // jitter on top.
@@ -6739,13 +6932,33 @@ index ec1103a..89ccf1d 100644
      // the schedule only when a mode change alters the refresh rate.
      LONGLONG m_vsyncTimerPeriod100ns = 0;
  
+-    // Interrupt time (KeQueryInterruptTime) of the next vsync tick.  The
+-    // tick is a ONE-SHOT timer re-armed for the next slot of this absolute
+-    // schedule, not a periodic EX_TIMER: in a Windows 11 ARM64 guest under
+-    // QEMU/HVF the periodic high-resolution timer was measured expiring
+-    // every 13.8-15.4 ms for a 13.33 ms (75 Hz) period and 17.1-17.4 ms for
+-    // 16.67 ms (60 Hz) -- 4-15 % slow, and every missing vsync is a frame
+-    // DWM can never show.  Re-arming relative to the slot rather than to
+-    // the expiry keeps the average rate exact; a late expiry only shortens
+-    // the next interval.
+-    ULONGLONG m_nextVsyncDue = 0;
 +    // QPC timestamp of the most recent CRTC_VSYNC emitted by Flip(), used to
 +    // keep DxgkDdiGetScanLine phase-aligned with actual vsync interrupts.
 +    volatile LONGLONG m_lastVsyncQpc = 0;
 +
-     // Interrupt time (KeQueryInterruptTime) of the next vsync tick.  The
-     // tick is a ONE-SHOT timer re-armed for the next slot of this absolute
-     // schedule, not a periodic EX_TIMER: in a Windows 11 ARM64 guest under
++    // QPC timestamp of the next vsync slot.  The tick is a ONE-SHOT timer
++    // re-armed AFTER Flip() for the next slot of this QPC schedule (the same
++    // clock dxgkrnl and dwmcore use for VBlank timing).  Re-arming after
++    // Flip() and re-anchoring whenever remaining < period - tick keeps the
++    // average rate exact under normal load while preventing a slow
++    // FlushToScreen() or late scheduler wake from emitting a sub-period
++    // catch-up CRTC_VSYNC that ratchets Win7 dwmcore's qpcRefreshPeriod down.
++    LONGLONG m_nextVsyncQpc = 0;
++    volatile LONG m_vsyncShortDeferrals = 0;
++    void SetVsyncTimerRelative100ns(LONGLONG due100ns);
+     void ArmVsyncTimer(BOOLEAN restart);
+ 
+     // Diagnostics for the bounded fallback: a flip promoted without its token
 diff --git a/viogpuap/GpuAdapter.cpp b/viogpuap/GpuAdapter.cpp
 index bc542f1..4aaac44 100644
 --- a/viogpuap/GpuAdapter.cpp

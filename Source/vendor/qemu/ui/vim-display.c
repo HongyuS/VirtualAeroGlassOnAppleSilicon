@@ -619,6 +619,10 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
             vim_send(s, &message, NULL, 0);
             s->busy = true;
             s->dirty = false;
+            if (s->timing) {
+                s->frames++;
+                s->frame_sent = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            }
             return;
         }
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
