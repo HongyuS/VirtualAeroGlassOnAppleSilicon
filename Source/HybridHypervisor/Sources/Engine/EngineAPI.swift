@@ -260,7 +260,14 @@ public func engine_apic_sync_to_host(_ h: OpaquePointer, _ state: UnsafeMutableP
 
 @_cdecl("engine_try_post_vector")
 public func engine_try_post_vector(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool, _ deliveredOut: UnsafeMutablePointer<Bool>?) -> Bool {
-    let res = handle(h).engine.tryPostVector(vector, level: level)
+    let res = handle(h).engine.tryPostVector(vector, level: level, autoEOI: false)
+    deliveredOut?.pointee = res.delivered
+    return res.handled
+}
+
+@_cdecl("engine_try_post_vector_ex")
+public func engine_try_post_vector_ex(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool, _ autoEOI: Bool, _ deliveredOut: UnsafeMutablePointer<Bool>?) -> Bool {
+    let res = handle(h).engine.tryPostVector(vector, level: level, autoEOI: autoEOI)
     deliveredOut?.pointee = res.delivered
     return res.handled
 }

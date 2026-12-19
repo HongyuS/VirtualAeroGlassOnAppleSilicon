@@ -1,25 +1,26 @@
 #pragma once
 #import <Foundation/Foundation.h>
+#import "VIMWindowsProfiles.h"
 
-/// Windows Vista and Windows 7 guests (SeaBIOS + Hybrid Hypervisor).
+/// Windows guests (Win2k through Win11+ & generic fallback, SeaBIOS/OVMF + Hybrid Hypervisor).
 NS_INLINE BOOL VIMIsWindowsGuest(NSString *guest) {
-    return [@[@"vista",@"win7"] containsObject:guest?:@""];
+    return [VIMWindowsGuestIdentifiers() containsObject:guest?:@""];
 }
 
 /// Whether the guest family supports ACPI host battery & AC adapter passthrough
-/// (PNP0C0A + ACPI0003). Windows Vista and Windows 7 ship inbox CmBatt.sys /
-/// Acpi.sys drivers that natively mirror host MacBook power telemetry.
+/// (PNP0C0A + ACPI0003). Windows guests ship inbox CmBatt.sys / Acpi.sys drivers
+/// that natively mirror host MacBook power telemetry.
 NS_INLINE BOOL VIMGuestSupportsBatteryPassthrough(NSString *guest) {
     return VIMIsWindowsGuest(guest);
 }
 
-/// Every guest the app can create, oldest first. One source of truth for the
-/// creation grid, the installer catalog and per-family policy below.
+/// Every guest the app can create or open, oldest first. One source of truth for
+/// the installer catalog, package validation, and per-family policy below.
 NS_INLINE NSArray<NSString *> *VIMSupportedGuests(void) {
-    return @[@"vista",@"win7",
-             @"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",
-             @"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina",@"bigsur",
-             @"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"];
+    return [VIMWindowsGuestIdentifiers() arrayByAddingObjectsFromArray:@[
+        @"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",
+        @"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina",@"bigsur",
+        @"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"]];
 }
 
 /// Mojave and later: Recovery/startosinstall installation, native account
@@ -39,10 +40,17 @@ NS_INLINE BOOL VIMIsPostBigSurGuest(NSString *guest) {
     return [@[@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
 }
 
-// Creation wizard targets Windows Vista and Windows 7 (oldest first).
+// Creation wizard targets all primary Windows eras (oldest first).
 NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
     (void)experimental;
-    return @[@"vista",@"win7"];
+    return @[@"winxp",@"vista",@"win7",@"win8",@"win81",@"win10",@"win11"];
+}
+
+/// Whether a guest shown in the New Machine wizard is currently enabled for VM creation.
+/// Windows 11 stays visible (disabled with an info popover) until TPM 2.0 and
+/// Secure Boot certificates are supported for unmodified Windows 11 ISOs.
+NS_INLINE BOOL VIMCreationGuestIsEnabled(NSString *guest) {
+    return ![guest isEqual:@"win11"];
 }
 
 // Budget populated System/Data bytes, their sparse QCOW2 export and working
@@ -64,7 +72,9 @@ NS_INLINE BOOL VIMUsesVirtIONetwork(NSString *guest) {
 /// 8254X driver's incompatible PHY-status interpretation. Existing Macs keep
 /// their current adapter unless the profile explicitly selects this device.
 NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configuration) {
-    if(VIMIsWindowsGuest(guest))return @"e1000";
+    if(VIMIsWindowsGuest(guest)) {
+        return VIMWindowsNetworkAdapter(guest,configuration);
+    }
     if([guest isEqual:@"leopard"]&&[configuration[@"NetworkAdapter"] isEqual:@"rtl8139"])return @"rtl8139";
     return VIMUsesVirtIONetwork(guest)?@"virtio-net-pci":@"e1000-82545em";
 }
@@ -75,13 +85,9 @@ NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configur
 /// or a forced dyld subtype. Older guests retain their qualified CPU model.
 /// QEMU's noTSX alias defaults to stepping 1, which XNU rejects as pre-C0.
 NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
-    if([guest isEqual:@"win7"]) {
-        if(!appleSilicon)return @"host";
-        if([NSProcessInfo.processInfo.environment[@"VIM_WIN_NO_AVX"] isEqual:@"1"])
-            return @"max,-avx,-xsave";
-        return @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid";
+    if(VIMIsWindowsGuest(guest)) {
+        return VIMWindowsCPUModel(guest,nil,appleSilicon);
     }
-    if(VIMIsWindowsGuest(guest))return appleSilicon?@"max,-avx,-xsave":@"host";
     BOOL cryptex=[@[@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
     NSString *model=cryptex?
         @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid":
@@ -119,7 +125,8 @@ NS_INLINE BOOL VIMRequiresAPFSTarget(NSString *guest) {
 
 /// Release name without the "macOS" prefix, e.g. "Monterey".
 NS_INLINE NSString *VIMReleaseNameForGuest(NSString *guest) {
-    return @{@"win7":@"7",@"vista":@"Vista",
+    return @{@"win2k":@"2000",@"winxp":@"XP",@"longhorn":@"Longhorn",@"vista":@"Vista",
+             @"win7":@"7",@"win8":@"8",@"win81":@"8.1",@"win10":@"10",@"win11":@"11",@"windows":@"Windows",
              @"tiger":@"Tiger",@"leopard":@"Leopard",@"snowleopard":@"Snow Leopard",@"lion":@"Lion",
              @"mountainlion":@"Mountain Lion",@"mavericks":@"Mavericks",@"yosemite":@"Yosemite",
              @"elcapitan":@"El Capitan",@"sierra":@"Sierra",@"highsierra":@"High Sierra",@"mojave":@"Mojave",
@@ -129,7 +136,9 @@ NS_INLINE NSString *VIMReleaseNameForGuest(NSString *guest) {
 
 /// Full marketing title, e.g. "macOS Monterey 12".
 NS_INLINE NSString *VIMSystemTitleForGuest(NSString *guest) {
-    return @{@"win7":@"Windows 7",@"vista":@"Windows Vista",
+    return @{@"win2k":@"Windows 2000",@"winxp":@"Windows XP",@"longhorn":@"Windows Longhorn",
+             @"vista":@"Windows Vista",@"win7":@"Windows 7",@"win8":@"Windows 8",
+             @"win81":@"Windows 8.1",@"win10":@"Windows 10",@"win11":@"Windows 11",@"windows":@"Windows",
              @"tiger":@"Mac OS X Tiger 10.4",@"leopard":@"Mac OS X Leopard 10.5",@"snowleopard":@"Mac OS X Snow Leopard 10.6",
              @"lion":@"Mac OS X Lion 10.7",@"mountainlion":@"OS X Mountain Lion 10.8",@"mavericks":@"OS X Mavericks 10.9",
              @"yosemite":@"OS X Yosemite 10.10",@"elcapitan":@"OS X El Capitan 10.11",@"sierra":@"macOS Sierra 10.12",

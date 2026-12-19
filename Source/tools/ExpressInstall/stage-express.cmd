@@ -1,0 +1,142 @@
+@echo off
+setlocal EnableExtensions
+
+rem Virtual Aero Glass Express Staging Script (Longhorn Post-Reset .. Windows 11+)
+rem Invoked during Windows Setup specialize pass (NT AUTHORITY\SYSTEM, immune to UAC
+rem split-token filtering that skips HKLM\...\RunOnce for custom local admins on Win10/11).
+rem Stages express/, tools/, and harness/ onto %SystemDrive%\vag\ and registers a
+rem battery-safe, self-deleting SYSTEM logon task (VAGExpressPostInstall) plus a
+rem SetupComplete.cmd registration hook. Pure ASCII, CRLF.
+
+set "MEDIA=%~1"
+if "%MEDIA%"=="" set "MEDIA=%~d0"
+if "%MEDIA:~-1%"=="\" set "MEDIA=%MEDIA:~0,-1%"
+
+set "VAG_ROOT=%SystemDrive%\vag"
+set "EXPRESS_DIR=%VAG_ROOT%\express"
+set "LOG_DIR=%VAG_ROOT%\logs"
+set "STAGE_LOG=%LOG_DIR%\express-stage.log"
+
+if not exist "%EXPRESS_DIR%" mkdir "%EXPRESS_DIR%" >nul 2>&1
+if not exist "%LOG_DIR%" mkdir "%LOG_DIR%" >nul 2>&1
+
+call :log "=== Virtual Aero Glass Express Staging started (MEDIA=%MEDIA%) ==="
+
+rem 1. Stage express scripts and express.cfg locally.
+if exist "%MEDIA%\express\*" (
+    copy /y "%MEDIA%\express\*" "%EXPRESS_DIR%\" >>"%STAGE_LOG%" 2>&1
+    attrib -r "%EXPRESS_DIR%\*" >nul 2>&1
+    call :log "Staged %MEDIA%\express\* to %EXPRESS_DIR%"
+)
+
+rem 2. Stage Guest Tools locally so post-install has zero optical media dependency.
+if exist "%MEDIA%\tools" (
+    if not exist "%VAG_ROOT%\tools" mkdir "%VAG_ROOT%\tools" >nul 2>&1
+    xcopy /E /I /Y "%MEDIA%\tools\*" "%VAG_ROOT%\tools\" >>"%STAGE_LOG%" 2>&1
+    attrib -r "%VAG_ROOT%\tools\*" /S >nul 2>&1
+    call :log "Staged %MEDIA%\tools\* to %VAG_ROOT%\tools"
+)
+
+rem 3. Stage optional Harness directory locally.
+if exist "%MEDIA%\harness" (
+    if not exist "%VAG_ROOT%\harness" mkdir "%VAG_ROOT%\harness" >nul 2>&1
+    xcopy /E /I /Y "%MEDIA%\harness\*" "%VAG_ROOT%\harness\" >>"%STAGE_LOG%" 2>&1
+    attrib -r "%VAG_ROOT%\harness\*" /S >nul 2>&1
+    call :log "Staged %MEDIA%\harness\* to %VAG_ROOT%\harness"
+)
+
+rem 4. Generate battery-safe, locale-independent Task Scheduler 1.2 XML (S-1-5-18 SYSTEM, ONLOGON).
+set "TASK_XML=%EXPRESS_DIR%\vag-postinstall-task.xml"
+> "%TASK_XML%" (
+    echo ^<?xml version="1.0"?^>
+    echo ^<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"^>
+    echo   ^<RegistrationInfo^>
+    echo     ^<Author^>Virtual Aero Glass^</Author^>
+    echo     ^<Description^>Virtual Aero Glass Express Post-Install^</Description^>
+    echo   ^</RegistrationInfo^>
+    echo   ^<Triggers^>
+    echo     ^<LogonTrigger^>
+    echo       ^<Enabled^>true^</Enabled^>
+    echo     ^</LogonTrigger^>
+    echo   ^</Triggers^>
+    echo   ^<Principals^>
+    echo     ^<Principal id="Author"^>
+    echo       ^<UserId^>S-1-5-18^</UserId^>
+    echo       ^<RunLevel^>HighestAvailable^</RunLevel^>
+    echo     ^</Principal^>
+    echo   ^</Principals^>
+    echo   ^<Settings^>
+    echo     ^<MultipleInstancesPolicy^>IgnoreNew^</MultipleInstancesPolicy^>
+    echo     ^<DisallowStartIfOnBatteries^>false^</DisallowStartIfOnBatteries^>
+    echo     ^<StopIfGoingOnBatteries^>false^</StopIfGoingOnBatteries^>
+    echo     ^<AllowHardTerminate^>true^</AllowHardTerminate^>
+    echo     ^<StartWhenAvailable^>true^</StartWhenAvailable^>
+    echo     ^<RunOnlyIfNetworkAvailable^>false^</RunOnlyIfNetworkAvailable^>
+    echo     ^<AllowStartOnDemand^>true^</AllowStartOnDemand^>
+    echo     ^<Enabled^>true^</Enabled^>
+    echo     ^<Hidden^>false^</Hidden^>
+    echo     ^<ExecutionTimeLimit^>PT30M^</ExecutionTimeLimit^>
+    echo   ^</Settings^>
+    echo   ^<Actions Context="Author"^>
+    echo     ^<Exec^>
+    echo       ^<Command^>%SystemRoot%\System32\cmd.exe^</Command^>
+    echo       ^<Arguments^>/c ""%EXPRESS_DIR%\post-install.cmd" "%VAG_ROOT%""^</Arguments^>
+    echo     ^</Exec^>
+    echo   ^</Actions^>
+    echo ^</Task^>
+)
+call :log "Generated %TASK_XML%"
+
+rem 5. Register VAGExpressPostInstall immediately if Task Scheduler is already reachable.
+schtasks /Create /TN "VAGExpressPostInstall" /XML "%TASK_XML%" /F >>"%STAGE_LOG%" 2>&1
+if not errorlevel 1 (
+    call :log "Registered VAGExpressPostInstall task during specialize."
+) else (
+    call :log "Task Scheduler unavailable during specialize; SetupComplete.cmd hook will register VAGExpressPostInstall."
+)
+
+rem 6. Write SetupComplete.cmd hook (runs as SYSTEM when Task Scheduler is guaranteed available).
+set "HOOK_CMD=%EXPRESS_DIR%\setup-complete-hook.cmd"
+> "%HOOK_CMD%" (
+    echo @echo off
+    echo echo [SetupComplete] Hook started ^>^>"%STAGE_LOG%"
+    echo if exist "%VAG_ROOT%\express-complete.txt" exit /b 0
+    echo schtasks /Query /TN "VAGExpressPostInstall" ^>nul 2^>^&1
+    echo if not errorlevel 1 exit /b 0
+    echo schtasks /Create /TN "VAGExpressPostInstall" /XML "%TASK_XML%" /F ^>^>"%STAGE_LOG%" 2^>^&1
+    echo if not errorlevel 1 exit /b 0
+    echo net start Schedule ^>^>"%STAGE_LOG%" 2^>^&1
+    echo schtasks /Create /TN "VAGExpressPostInstall" /XML "%TASK_XML%" /F ^>^>"%STAGE_LOG%" 2^>^&1
+    echo if not errorlevel 1 exit /b 0
+    echo echo [SetupComplete] Falling back to direct post-install execution ^>^>"%STAGE_LOG%"
+    echo set "VAG_IN_SETUPCOMPLETE=1"
+    echo call "%EXPRESS_DIR%\post-install.cmd" "%VAG_ROOT%"
+)
+
+set "SETUP_SCRIPTS=%SystemRoot%\Setup\Scripts"
+set "SETUP_COMPLETE=%SETUP_SCRIPTS%\SetupComplete.cmd"
+if not exist "%SETUP_SCRIPTS%" mkdir "%SETUP_SCRIPTS%" >nul 2>&1
+if exist "%SETUP_COMPLETE%" (
+    findstr /I /C:"setup-complete-hook.cmd" "%SETUP_COMPLETE%" >nul 2>&1
+    if errorlevel 1 (
+        >> "%SETUP_COMPLETE%" echo.
+        >> "%SETUP_COMPLETE%" echo call "%HOOK_CMD%"
+        call :log "Appended hook to existing %SETUP_COMPLETE%"
+    )
+) else (
+    > "%SETUP_COMPLETE%" (
+        echo @echo off
+        echo call "%HOOK_CMD%"
+    )
+    call :log "Created %SETUP_COMPLETE%"
+)
+
+call :log "=== Express Staging finished ==="
+exit /b 0
+
+:log
+setlocal EnableDelayedExpansion
+set "LOG_MSG=%~1"
+echo [%DATE% %TIME%] !LOG_MSG!>>"%STAGE_LOG%"
+endlocal
+exit /b 0

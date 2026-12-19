@@ -2,6 +2,7 @@
 """Package self-contained Virtual Aero Glass Runtime (QEMU, Neptune/DXMT/D3DMetal-native/ANGLE, Guest Tools ISO) into an .app."""
 import argparse
 from collections import deque
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -67,7 +68,7 @@ def resolve_dep_path(dep: str, requester: Path, search_dirs: list[Path]) -> Path
     return None
 
 
-def copy_pc_bios(qemu_build: Path, qemu_src: Path, dst_bios: Path) -> None:
+def copy_pc_bios(qemu_build: Path, qemu_src: Path, prebuilt_fw: Path, dst_bios: Path) -> None:
     dst_bios.mkdir(parents=True, exist_ok=True)
     src_bios = qemu_src / 'pc-bios'
     for pattern in ('*.bin', '*.rom', '*.fd'):
@@ -83,6 +84,35 @@ def copy_pc_bios(qemu_build: Path, qemu_src: Path, dst_bios: Path) -> None:
             s = built_bios / sub
             if s.is_dir():
                 shutil.copytree(s, dst_bios / sub, dirs_exist_ok=True)
+    # Bundle prebuilt unbranded x64 OVMF firmware (BSD-2-Clause-Patent EDK II)
+    # so standalone .app bundles boot UEFI/GPT Windows x64 VMs out of the box.
+    # Fail closed if firmware is missing, wrong total flash size, or fails receipt digest.
+    receipt_hashes: dict[str, str] = {}
+    receipt_path = prebuilt_fw / 'BuildReceipt.plist'
+    if receipt_path.is_file():
+        with receipt_path.open('rb') as rf:
+            receipt = plistlib.load(rf)
+        if isinstance(receipt.get('Hashes'), dict):
+            receipt_hashes = {str(k): str(v) for k, v in receipt['Hashes'].items()}
+    total_fw_bytes = 0
+    for fw_name in ('OVMF_CODE.fd', 'OVMF_VARS.fd'):
+        fw_src = prebuilt_fw / fw_name
+        if not fw_src.is_file():
+            raise FileNotFoundError(f'Missing required prebuilt OVMF firmware: {fw_src}')
+        fw_bytes = fw_src.read_bytes()
+        expected_sha = receipt_hashes.get(fw_name)
+        if expected_sha:
+            actual_sha = hashlib.sha256(fw_bytes).hexdigest()
+            if actual_sha != expected_sha:
+                raise RuntimeError(
+                    f'OVMF firmware SHA-256 mismatch for {fw_src}: expected {expected_sha}, got {actual_sha}'
+                )
+        total_fw_bytes += len(fw_bytes)
+        shutil.copy2(fw_src, dst_bios / fw_name)
+    if total_fw_bytes != 4 * 1024 * 1024:
+        raise RuntimeError(
+            f'OVMF_CODE.fd + OVMF_VARS.fd size must equal 4 MiB (4194304 bytes), got {total_fw_bytes}'
+        )
 
 
 def relocate_macho(path: Path, runtime_lib: Path, is_dylib: bool, search_dirs: list[Path],
@@ -205,7 +235,7 @@ def verify_portability(app: Path) -> None:
 
 def extract_guest_tools_metadata_from_iso(iso_path: Path, out_json: Path) -> None:
     sibling = iso_path.with_suffix('.version.json')
-    if sibling.is_file():
+    if sibling.is_file() and sibling.stat().st_mtime >= iso_path.stat().st_mtime:
         shutil.copy2(sibling, out_json)
         return
     res = subprocess.run(
@@ -213,41 +243,51 @@ def extract_guest_tools_metadata_from_iso(iso_path: Path, out_json: Path) -> Non
         capture_output=True,
         check=True,
     )
-    mount_point = None
+    mount_point: Path | None = None
+    dev_entry: str | None = None
     try:
         plist = plistlib.loads(res.stdout)
         for ent in plist.get('system-entities', []):
+            if not dev_entry and ent.get('dev-entry'):
+                dev_entry = str(ent['dev-entry'])
             if ent.get('mount-point'):
                 mount_point = Path(ent['mount-point'])
                 break
-        if mount_point and (mount_point / 'VERSION.txt').is_file():
-            kv: dict[str, str] = {}
-            for line in (mount_point / 'VERSION.txt').read_text(encoding='utf-8', errors='replace').splitlines():
-                if '=' in line:
-                    k, v = line.split('=', 1)
-                    kv[k.strip()] = v.strip()
-            dv = kv.get('DriverVer', '')
-            dotted = dv.split(',', 1)[1].strip() if ',' in dv else dv
-            bundle_ver = kv.get('RootCertBundleVersion', '')
-            if not bundle_ver and (mount_point / 'certs/BUNDLE_VERSION.txt').is_file():
-                bundle_ver = (mount_point / 'certs/BUNDLE_VERSION.txt').read_text(encoding='utf-8', errors='replace').strip()
-            meta = {
-                'product': kv.get('Product', 'Virtual Aero Glass Guest Tools'),
-                'driver_package': kv.get('DriverPackage', ''),
-                'driver_ver': dv,
-                'driver_version': dotted,
-                'agent_version': kv.get('AgentVersion', '1.0'),
-                'root_cert_bundle_version': bundle_ver,
-            }
-            if 'RootCertCount' in kv and kv['RootCertCount'].isdigit():
-                meta['root_cert_count'] = int(kv['RootCertCount'])
-            out_json.write_text(
-                json.dumps(meta, indent=2) + '\n',
-                encoding='utf-8',
+        if not mount_point or not (mount_point / 'VERSION.txt').is_file():
+            raise RuntimeError(
+                f'Guest Tools ISO lacks VERSION.txt metadata at root: {iso_path}'
             )
+        kv: dict[str, str] = {}
+        for line in (mount_point / 'VERSION.txt').read_text(encoding='utf-8', errors='replace').splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                kv[k.strip()] = v.strip()
+        dv = kv.get('DriverVer', '')
+        dotted = dv.split(',', 1)[1].strip() if ',' in dv else dv
+        bundle_ver = kv.get('RootCertBundleVersion', '')
+        if not bundle_ver and (mount_point / 'certs/BUNDLE_VERSION.txt').is_file():
+            bundle_ver = (mount_point / 'certs/BUNDLE_VERSION.txt').read_text(encoding='utf-8', errors='replace').strip()
+        meta: dict[str, object] = {
+            'product': kv.get('Product', 'Virtual Aero Glass Guest Tools'),
+            'driver_package': kv.get('DriverPackage', ''),
+            'driver_ver': dv,
+            'driver_version': dotted,
+            'agent_version': kv.get('AgentVersion', '1.0'),
+            'root_cert_count': int(kv['RootCertCount']) if kv.get('RootCertCount', '').isdigit() else 0,
+            'root_cert_bundle_version': bundle_ver,
+        }
+        if kv.get('DriverCertMode'):
+            meta['driver_cert_mode'] = kv['DriverCertMode']
+        if kv.get('DriverCertThumbprint'):
+            meta['driver_cert_thumbprint'] = kv['DriverCertThumbprint']
+        out_json.write_text(
+            json.dumps(meta, indent=2) + '\n',
+            encoding='utf-8',
+        )
     finally:
-        if mount_point:
-            subprocess.run(['hdiutil', 'detach', '-quiet', str(mount_point)], check=False)
+        detach_target = dev_entry or (str(mount_point) if mount_point else '')
+        if detach_target:
+            subprocess.run(['hdiutil', 'detach', '-quiet', detach_target], check=False)
 
 
 def main() -> int:
@@ -260,6 +300,7 @@ def main() -> int:
     parser.add_argument('--gpu-build', type=Path, default=source / 'Build/GPU-arm64')
     parser.add_argument('--guest-tools-iso', type=Path, help='Existing VirtualAeroGlassTools.iso path')
     parser.add_argument('--tools-version-json', type=Path, help='Existing GuestToolsVersion.json path')
+    parser.add_argument('--build-manifest', type=Path, help='build-manifest.json from build-win7-drivers.ps1 for multi-OS ISO build')
     parser.add_argument('--win7-drivers', type=Path, help='Signed Win7 pkgNNNNN directory for ISO build')
     parser.add_argument('--win7-agent', type=Path, help='vag-agent.exe path for ISO build')
     parser.add_argument('--win7-setup', type=Path, help='Setup.exe path for ISO build')
@@ -293,8 +334,8 @@ def main() -> int:
             raise FileNotFoundError(f'Missing QEMU binary: {src}')
         shutil.copy2(src, rt_bin / name)
 
-    # Copy QEMU BIOS/ROMs
-    copy_pc_bios(qemu_build, qemu_src, rt_bios)
+    # Copy QEMU BIOS/ROMs + prebuilt OVMF x64 firmware
+    copy_pc_bios(qemu_build, qemu_src, source / 'prebuilt/firmware', rt_bios)
 
     # Copy Neptune/virgl/DXMT/D3DMetal-native/ANGLE host graphics runtime
     # (MIT-licensed shims only; never bundle Apple's proprietary D3DMetal.framework).
@@ -348,9 +389,14 @@ def main() -> int:
         vjson_dst = runtime / 'GuestToolsVersion.json'
         if args.guest_tools_iso:
             src_iso = args.guest_tools_iso.resolve()
+            if not src_iso.is_file():
+                raise FileNotFoundError(f'Missing Guest Tools ISO: {src_iso}')
             shutil.copy2(src_iso, iso_dst)
-            if args.tools_version_json and args.tools_version_json.is_file():
-                shutil.copy2(args.tools_version_json.resolve(), vjson_dst)
+            if args.tools_version_json is not None:
+                src_vjson = args.tools_version_json.resolve()
+                if not src_vjson.is_file():
+                    raise FileNotFoundError(f'Missing Guest Tools version JSON: {src_vjson}')
+                shutil.copy2(src_vjson, vjson_dst)
             else:
                 extract_guest_tools_metadata_from_iso(src_iso, vjson_dst)
         else:
@@ -359,6 +405,11 @@ def main() -> int:
                 '--output', str(iso_dst),
                 '--version-json-out', str(vjson_dst),
             ]
+            if args.build_manifest:
+                manifest_path = args.build_manifest.resolve()
+                if not manifest_path.is_file():
+                    raise FileNotFoundError(f'Missing Windows driver build manifest: {manifest_path}')
+                cmd += ['--build-manifest', str(manifest_path)]
             if args.win7_drivers:
                 cmd += ['--drivers', str(args.win7_drivers)]
             if args.win7_agent:
@@ -371,6 +422,8 @@ def main() -> int:
             if setup_candidate is not None and setup_candidate.is_file():
                 cmd += ['--setup', str(setup_candidate)]
             subprocess.run(cmd, check=True)
+        if not vjson_dst.is_file():
+            raise RuntimeError(f'Packaged Guest Tools metadata missing: {vjson_dst}')
 
     # Verify zero external /opt/homebrew or checkout references
     verify_portability(out_app)
@@ -386,12 +439,12 @@ def main() -> int:
     for dylib in sorted(rt_lib.glob('*.dylib')):
         if not dylib.is_symlink():
             subprocess.run(sign_flags + [str(dylib)], check=True)
-    subprocess.run(sign_flags + [str(rt_libexec / 'virgl_render_server')], check=True)
-    subprocess.run(sign_flags + [str(rt_bin / 'qemu-img')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.virgl-render-server', str(rt_libexec / 'virgl_render_server')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.qemu-img', str(rt_bin / 'qemu-img')], check=True)
     qemu_entitlements = source / 'support/QEMU.entitlements'
     if not qemu_entitlements.is_file():
         qemu_entitlements = qemu_src / 'accel/hvf/entitlements.plist'
-    subprocess.run(sign_flags + ['--entitlements', str(qemu_entitlements), str(rt_bin / 'qemu-system-x86_64')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.qemu', '--entitlements', str(qemu_entitlements), str(rt_bin / 'qemu-system-x86_64')], check=True)
 
     helpers_dir = out_app / 'Contents/Helpers'
     if helpers_dir.is_dir():

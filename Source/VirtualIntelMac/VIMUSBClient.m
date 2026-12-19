@@ -143,8 +143,10 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
                 // Windows Vista/7 ship inbox EHCI+UHCI drivers (no inbox xHCI);
                 // useUSB2Only routes all speeds to usb.0, whose ICH9 UHCI
                 // companions handle Low/Full-Speed devices alongside EHCI.
+                // Windows 8+/10/11 expose only qemu-xhci (no usb.0 bus);
+                // useXHCIOnly routes all speeds (incl. USB 2.0) to xhci.0.
                 BOOL highSpeed=self.useUSB2Only||speed==kIOUSBHostConnectionSpeedHigh||(compatibility&&self.useUSB2Storage);
-                NSString *bus=highSpeed?@"usb.0":@"xhci.0";
+                NSString *bus=self.useXHCIOnly?@"xhci.0":(highSpeed?@"usb.0":@"xhci.0");
                 [control execute:@"device_add" arguments:@{@"driver":@"usb-redir",@"id":identifier,@"bus":bus,@"chardev":character,@"bulk-only":compatibility?@YES:@NO}
                     completion:^(id value,NSError *addError){finish(addError);}];
             });}];

@@ -8,6 +8,7 @@ if defined VAG_REPO (
 )
 
 set "SRC=%REPO%\Source\tools\WinGuestAgent\vag_agent.cpp"
+set "MANIFEST=%REPO%\Source\tools\WinGuestAgent\vag_agent.manifest"
 if not "%~1"=="" (
   if /I "%~1"=="x86" (
     set "VAG_AGENT_ARCH=x86"
@@ -34,11 +35,24 @@ if /I "%VAG_AGENT_ARCH%"=="x86" (
   set "VCARCH=x86"
   if /I "%HOST_ARCH%"=="ARM64" set "VCARCH=arm64_x86"
   set "OUTEXE=vag-agent-x86.exe"
+  set "SUBSYS=5.01"
+  set "YY_SUB=x86"
 ) else (
   set "VAG_PE_ARCH=x64"
   set "VCARCH=x64"
   if /I "%HOST_ARCH%"=="ARM64" set "VCARCH=arm64_amd64"
   set "OUTEXE=vag-agent.exe"
+  set "SUBSYS=5.02"
+  set "YY_SUB=x64"
+)
+
+set "YY_OBJ="
+for %%D in ("%YY_THUNKS_DIR%" "%REPO%\Source\Build\CI-Win7-Work\yy-thunks-v1.2.3") do (
+  if not defined YY_OBJ if exist "%%~D\objs\%YY_SUB%\YY_Thunks_for_WinXP.obj" set "YY_OBJ=%%~D\objs\%YY_SUB%\YY_Thunks_for_WinXP.obj"
+)
+if not defined YY_OBJ (
+  echo error: YY_Thunks_for_WinXP.obj not found. Set YY_THUNKS_DIR or run Source\scripts\build-win7-drivers.ps1 -ToolsOnly.
+  exit /b 1
 )
 
 set "VSINSTALL="
@@ -57,11 +71,13 @@ if errorlevel 1 exit /b 1
 
 cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 ^
   "%SRC%" /Fo"%TEMP%\vag_agent_%VAG_AGENT_ARCH%.obj" /Fe:"%OUTDIR%\%OUTEXE%" ^
-  /link /SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.01 /OPT:REF /OPT:ICF ^
+  /link "%YY_OBJ%" /SUBSYSTEM:WINDOWS,%SUBSYS% /OSVERSION:%SUBSYS% /OPT:REF /OPT:ICF ^
+  /MANIFEST:EMBED /MANIFESTINPUT:"%MANIFEST%" /DELAYLOAD:gdiplus.dll delayimp.lib ^
   user32.lib gdi32.lib gdiplus.lib shell32.lib advapi32.lib iphlpapi.lib ws2_32.lib winhttp.lib mpr.lib ole32.lib shlwapi.lib crypt32.lib version.lib
 if errorlevel 1 exit /b 1
 
-echo --- Imports check ---
+echo --- Headers ^& Imports check ---
+dumpbin /headers "%OUTDIR%\%OUTEXE%" | findstr /I "operating system version subsystem version"
 set "IMP_RAW=%TEMP%\vag_agent_%VAG_PE_ARCH%.raw.imp"
 set "IMP_BODY=%TEMP%\vag_agent_%VAG_PE_ARCH%.imp"
 set "CHECK_BIN=%OUTDIR%\%OUTEXE%"
@@ -82,6 +98,7 @@ call :check_forbidden "api-ms-win- ext-ms-win- VCRUNTIME UCRTBASE MSVCP MSVCR CO
 call :check_forbidden "OneCore mincore WindowsApp WakeByAddress WaitOnAddress CreateFile2" || goto :imp_fail
 call :check_forbidden "GetSystemTimePreciseAsFileTime DiscardVirtualMemory VirtualAlloc2 SetThreadDescription" || goto :imp_fail
 call :check_forbidden "AddDllDirectory RemoveDllDirectory SetDefaultDllDirectories" || goto :imp_fail
+call :check_forbidden "TryAcquireSRWLockExclusive InitializeCriticalSectionEx GetTickCount64 InetNtopW AddClipboardFormatListener" || goto :imp_fail
 del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
 
 set "PE_VALIDATOR=%REPO%\Source\scripts\win7_pe_validation.py"

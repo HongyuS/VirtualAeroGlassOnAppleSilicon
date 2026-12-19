@@ -7,16 +7,26 @@
 
 void engine_spin_hint(void) { __asm__ volatile("yield"); }
 
-bool engine_ctx_post_vector(void *ctx, uint8_t vector, bool level) {
+bool engine_ctx_post_vector_ex(void *ctx, uint8_t vector, bool level, bool auto_eoi) {
     EngineCtx *c = ctx;
     uint32_t idx = vector / 32;
     uint32_t bit = 1u << (vector & 31);
-    uint32_t prev_host = level
-        ? __atomic_fetch_or(&c->apic_host_level[idx], bit, __ATOMIC_ACQ_REL)
-        : __atomic_fetch_or(&c->apic_host_irr[idx], bit, __ATOMIC_ACQ_REL);
+    uint32_t prev_host;
+    // SEQ_CST pairs with apic_update_pending_flag()'s Dekker store-then-scan so
+    // apic_irr_pending can never be cleared to 0 while a newly posted host vector sits unseen.
+    if (auto_eoi)
+        prev_host = __atomic_fetch_or(&c->apic_host_auto_eoi[idx], bit, __ATOMIC_SEQ_CST);
+    else if (level)
+        prev_host = __atomic_fetch_or(&c->apic_host_level[idx], bit, __ATOMIC_SEQ_CST);
+    else
+        prev_host = __atomic_fetch_or(&c->apic_host_irr[idx], bit, __ATOMIC_SEQ_CST);
     uint32_t prev_irr = __atomic_load_n(&c->apic_irr[idx], __ATOMIC_ACQUIRE);
-    __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->apic_irr_pending, 1, __ATOMIC_SEQ_CST);
     return ((prev_host | prev_irr) & bit) == 0;
+}
+
+bool engine_ctx_post_vector(void *ctx, uint8_t vector, bool level) {
+    return engine_ctx_post_vector_ex(ctx, vector, level, false);
 }
 
 void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *s, uint64_t guest_cnt) {
@@ -45,10 +55,14 @@ void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *s, uint64_
         c->apic_isr[i] = s->isr[i];
         c->apic_tmr[i] = s->tmr[i];
         c->apic_irr[i] = s->irr[i];
+        c->apic_auto_eoi[i] = s->auto_eoi[i];
         any_irr |= s->irr[i];
         __atomic_store_n(&c->apic_host_irr[i], 0, __ATOMIC_RELEASE);
         __atomic_store_n(&c->apic_host_level[i], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->apic_host_auto_eoi[i], 0, __ATOMIC_RELEASE);
     }
+    c->hv_stimer_handoff_mask = 0;
+    c->hlt_boundary_next_rip = 0;
     __atomic_store_n(&c->apic_irr_pending, any_irr ? 1 : 0, __ATOMIC_RELEASE);
     if (s->enabled && s->remaining_ns && s->tmict) {
         uint64_t delta_cnt = (s->remaining_ns * 3) / 125;
@@ -80,14 +94,27 @@ void engine_ctx_apic_sync_to_host(void *ctx, EngineApicState *s, uint64_t guest_
     for (int i = 0; i < 8; i++) {
         uint32_t host_edge = __atomic_exchange_n(&c->apic_host_irr[i], 0, __ATOMIC_ACQ_REL);
         uint32_t host_lvl = __atomic_exchange_n(&c->apic_host_level[i], 0, __ATOMIC_ACQ_REL);
-        if (host_edge | host_lvl) {
-            c->apic_irr[i] |= (host_edge | host_lvl);
-            c->apic_tmr[i] = (c->apic_tmr[i] & ~host_edge) | host_lvl;
+        uint32_t host_aeoi = __atomic_exchange_n(&c->apic_host_auto_eoi[i], 0, __ATOMIC_ACQ_REL);
+        if (host_edge | host_lvl | host_aeoi) {
+            c->apic_irr[i] |= (host_edge | host_lvl | host_aeoi);
+            c->apic_tmr[i] = (c->apic_tmr[i] & ~(host_edge | host_aeoi)) | host_lvl;
+            c->apic_auto_eoi[i] = (c->apic_auto_eoi[i] & ~(host_edge | host_lvl)) | host_aeoi;
         }
         s->isr[i] = c->apic_isr[i];
         s->tmr[i] = c->apic_tmr[i];
         s->irr[i] = c->apic_irr[i];
+        s->auto_eoi[i] = c->apic_auto_eoi[i];
     }
+    s->hv_stimer_mask = c->hv_stimer_handoff_mask;
+    if (s->hv_stimer_mask) {
+        for (int i = 0; i < 4; i++) {
+            s->hv_stimer_cfg[i] = c->hv_stimer_handoff_cfg[i];
+            s->hv_stimer_cnt[i] = c->hv_stimer_handoff_cnt[i];
+        }
+        c->hv_stimer_handoff_mask = 0;
+    }
+    s->hlt_boundary_next_rip = c->hlt_boundary_next_rip;
+    c->hlt_boundary_next_rip = 0;
     __atomic_store_n(&c->apic_irr_pending, 0, __ATOMIC_RELEASE);
     uint64_t dl = __atomic_load_n(&c->apic_deadline_cnt, __ATOMIC_ACQUIRE);
     if (dl)
@@ -97,6 +124,8 @@ void engine_ctx_apic_sync_to_host(void *ctx, EngineApicState *s, uint64_t guest_
 }
 
 void engine_ctx_set_stop(void *ctx) { __atomic_store_n(&((EngineCtx *)ctx)->stop_requested, 1, __ATOMIC_RELEASE); }
+
+bool engine_ctx_stop_requested(void *ctx) { return __atomic_load_n(&((EngineCtx *)ctx)->stop_requested, __ATOMIC_ACQUIRE) != 0; }
 
 void engine_ctx_set_irq_line(void *ctx, bool level) { __atomic_store_n(&((EngineCtx *)ctx)->irq_line, level, __ATOMIC_RELEASE); }
 
@@ -175,7 +204,8 @@ bool engine_ctx_irq_due(void *ctx, uint64_t guest_cnt) {
         return true;
     for (int i = 0; i < 8; i++)
         if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE) |
-            __atomic_load_n(&c->apic_host_level[i], __ATOMIC_ACQUIRE))
+            __atomic_load_n(&c->apic_host_level[i], __ATOMIC_ACQUIRE) |
+            __atomic_load_n(&c->apic_host_auto_eoi[i], __ATOMIC_ACQUIRE))
             return true;
     uint64_t stimer_dl = __atomic_load_n(&c->hv_stimer_deadline_cnt, __ATOMIC_ACQUIRE);
     if (stimer_dl && guest_cnt >= stimer_dl)
@@ -190,7 +220,8 @@ bool engine_ctx_has_host_kick(void *ctx) {
     EngineCtx *c = ctx;
     for (int i = 0; i < 8; i++)
         if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE) |
-            __atomic_load_n(&c->apic_host_level[i], __ATOMIC_ACQUIRE))
+            __atomic_load_n(&c->apic_host_level[i], __ATOMIC_ACQUIRE) |
+            __atomic_load_n(&c->apic_host_auto_eoi[i], __ATOMIC_ACQUIRE))
             return true;
     return false;
 }
@@ -205,7 +236,8 @@ bool engine_ctx_take_host_kick(void *ctx) {
         return true;
     for (int i = 0; i < 8; i++)
         if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE) |
-            __atomic_load_n(&c->apic_host_level[i], __ATOMIC_ACQUIRE))
+            __atomic_load_n(&c->apic_host_level[i], __ATOMIC_ACQUIRE) |
+            __atomic_load_n(&c->apic_host_auto_eoi[i], __ATOMIC_ACQUIRE))
             return true;
     return false;
 }

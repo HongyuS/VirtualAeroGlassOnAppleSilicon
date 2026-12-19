@@ -50,6 +50,7 @@ def build_synthetic_pe(
     exports: list[str] | None = None,
     machine_override: int | None = None,
     magic_override: int | None = None,
+    checksum: int = 0,
 ) -> bytes:
     """Build a minimal spec-compliant PE32 or PE32+ image for testing."""
     is64 = arch == 'x64'
@@ -187,6 +188,7 @@ def build_synthetic_pe(
     )
     size_of_image = _align(rdata_rva + rdata_vsize, 0x1000)
     struct.pack_into('<II', opt, 56, size_of_image, rdata_raw_ptr)
+    struct.pack_into('<I', opt, 64, checksum)
     struct.pack_into('<HH', opt, 68, subsystem, 0)
     struct.pack_into('<I', opt, dd_rel - 4, 16)
     for idx, (rva, size) in enumerate(data_dirs):
@@ -803,6 +805,151 @@ class TestWin7PEValidation(unittest.TestCase):
                     with self.assertRaises(SystemExit) as cm:
                         cli_main(bad_argv)
                 self.assertEqual(cm.exception.code, 2)
+
+    def test_win8_modern_and_xp_kmd_roles_and_7track_iso_staging(self) -> None:
+        # 1. Win8 KMD: OS/SubSys <= 6.2 passes; > 6.2 or ExAllocateTimer/MmMapIoSpaceEx/ExAllocatePool2 fails
+        win8_ok = self._write_pe(
+            'win8_ok.sys',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                subsystem_version=(6, 2),
+                os_version=(6, 2),
+                imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag', 'MmMapIoSpace'], 'HAL.dll': ['KeQueryPerformanceCounter']},
+            ),
+        )
+        self.assertEqual(validate_pe_file(win8_ok, role='viogpu3d_win8_sys', arch='x64')['os_version'], '6.2')
+
+        for label, kw in (
+            ('os_10_0', {'subsystem_version': (6, 2), 'os_version': (10, 0), 'imports': {'ntoskrnl.exe': ['ExAllocatePoolWithTag']}}),
+            ('subsys_6_3', {'subsystem_version': (6, 3), 'os_version': (6, 2), 'imports': {'ntoskrnl.exe': ['ExAllocatePoolWithTag']}}),
+            ('ex_alloc_timer', {'subsystem_version': (6, 2), 'os_version': (6, 2), 'imports': {'ntoskrnl.exe': ['ExAllocateTimer']}}),
+            ('mm_map_ex', {'subsystem_version': (6, 2), 'os_version': (6, 2), 'imports': {'ntoskrnl.exe': ['MmMapIoSpaceEx']}}),
+            ('ex_alloc_pool2', {'subsystem_version': (6, 2), 'os_version': (6, 2), 'imports': {'ntoskrnl.exe': ['ExAllocatePool2']}}),
+        ):
+            with self.subTest(win8_bad=label):
+                p = self._write_pe(f'win8_bad_{label}.sys', build_synthetic_pe(arch='x64', subsystem=IMAGE_SUBSYSTEM_NATIVE, **kw))
+                with self.assertRaises(Win7PEValidationError):
+                    validate_pe_file(p, role='viogpu3d_win8_sys', arch='x64')
+
+        # 2. Modern Win10+ KMD: 10.0 + MmMapIoSpaceEx + ExAllocateTimer passes; ExAllocatePool2 fails
+        mod_ok = self._write_pe(
+            'mod_ok.sys',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                subsystem_version=(10, 0),
+                os_version=(10, 0),
+                imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag', 'MmMapIoSpaceEx', 'ExAllocateTimer'], 'HAL.dll': ['KeQueryPerformanceCounter']},
+            ),
+        )
+        self.assertEqual(validate_pe_file(mod_ok, role='viogpu3d_modern_sys', arch='x64')['os_version'], '10.0')
+
+        mod_bad = self._write_pe(
+            'mod_bad.sys',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                subsystem_version=(10, 0),
+                os_version=(10, 0),
+                imports={'ntoskrnl.exe': ['ExAllocatePool2']},
+            ),
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'ExAllocatePool2'):
+            validate_pe_file(mod_bad, role='viogpu3d_modern_sys', arch='x64')
+
+        # 3. XP SP3 XDDM miniport: x86 Native 5.1, nonzero checksum, undecorated VIDEOPRT.SYS only
+        xp_ok = self._write_pe(
+            'xp_ok.sys',
+            build_synthetic_pe(
+                arch='x86',
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                subsystem_version=(5, 1),
+                os_version=(5, 1),
+                checksum=0x00012345,
+                imports={'VIDEOPRT.SYS': ['VideoPortInitialize', 'VideoPortMapMemory']},
+            ),
+        )
+        self.assertEqual(validate_pe_file(xp_ok, role='vagvbe_xp_sys', arch='x86')['os_version'], '5.1')
+
+        for label, kw in (
+            ('zero_checksum', {'subsystem_version': (5, 1), 'os_version': (5, 1), 'checksum': 0, 'imports': {'VIDEOPRT.SYS': ['VideoPortInitialize']}}),
+            ('decorated', {'subsystem_version': (5, 1), 'os_version': (5, 1), 'checksum': 1, 'imports': {'VIDEOPRT.SYS': ['VideoPortInitialize@16']}}),
+            ('ntoskrnl', {'subsystem_version': (5, 1), 'os_version': (5, 1), 'checksum': 1, 'imports': {'VIDEOPRT.SYS': ['VideoPortInitialize'], 'ntoskrnl.exe': ['DbgPrint']}}),
+            ('os_5_2', {'subsystem_version': (5, 1), 'os_version': (5, 2), 'checksum': 1, 'imports': {'VIDEOPRT.SYS': ['VideoPortInitialize']}}),
+        ):
+            with self.subTest(xp_bad=label):
+                p = self._write_pe(f'xp_bad_{label}.sys', build_synthetic_pe(arch='x86', subsystem=IMAGE_SUBSYSTEM_NATIVE, **kw))
+                with self.assertRaises(Win7PEValidationError):
+                    validate_pe_file(p, role='vagvbe_xp_sys', arch='x86')
+
+        # 4. Probe (with GDI32+ole32) and vag_dxtest (x64 & x86) pass cleanly
+        for arch in ('x64', 'x86'):
+            pr = self._write_pe(
+                f'd3dprobe_{arch}.exe',
+                build_synthetic_pe(
+                    arch=arch,
+                    subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['ExitProcess'], 'GDI32.dll': ['ChoosePixelFormat'], 'ole32.dll': ['CoTaskMemAlloc']},
+                ),
+            )
+            self.assertEqual(validate_pe_file(pr, role='d3dprobe', arch=arch)['arch'], arch)
+            dt = self._write_pe(
+                f'vag_dxtest_{arch}.exe',
+                build_synthetic_pe(
+                    arch=arch,
+                    subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': ['CreateWindowExA'], 'ole32.dll': ['CoTaskMemAlloc']},
+                ),
+            )
+            self.assertEqual(validate_pe_file(dt, role='vag_dxtest', arch=arch)['arch'], arch)
+
+        # 5. Full 7-track ISO staging directory validation (31 PEs) passes, and fails closed on Win8/Modern/XP violations
+        stage = self.td / 'VAG_TOOLS_7TRACK'
+        self._populate_valid_iso_stage(stage)
+        extra_files: dict[str, bytes] = {
+            'drivers/wddm-win8-x64/viogpu3d.sys': win8_ok.read_bytes(),
+            'drivers/wddm-win8-x64/neptune_umd.dll': (stage / 'drivers/viogpu3d/neptune_umd.dll').read_bytes(),
+            'drivers/wddm-win8-x64/neptune_umd_x86.dll': (stage / 'drivers/viogpu3d/neptune_umd_x86.dll').read_bytes(),
+            'drivers/wddm-win8-x64/vgpusrv.exe': (stage / 'drivers/viogpu3d/vgpusrv.exe').read_bytes(),
+            'drivers/wddm-win8-x64/viogpuap.exe': (stage / 'drivers/viogpu3d/viogpuap.exe').read_bytes(),
+            'drivers/wddm-win8-x86/viogpu3d.sys': build_synthetic_pe(
+                arch='x86', subsystem=IMAGE_SUBSYSTEM_NATIVE, subsystem_version=(6, 2), os_version=(6, 2),
+                imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag'], 'HAL.dll': ['KeQueryPerformanceCounter']},
+            ),
+            'drivers/wddm-win8-x86/neptune_umd.dll': (stage / 'drivers/viogpu3d-x86/neptune_umd.dll').read_bytes(),
+            'drivers/wddm-win8-x86/vgpusrv.exe': (stage / 'drivers/viogpu3d-x86/vgpusrv.exe').read_bytes(),
+            'drivers/wddm-win8-x86/viogpuap.exe': (stage / 'drivers/viogpu3d-x86/viogpuap.exe').read_bytes(),
+            'drivers/wddm-modern-x64/viogpu3d.sys': mod_ok.read_bytes(),
+            'drivers/wddm-modern-x64/neptune_umd.dll': (stage / 'drivers/viogpu3d/neptune_umd.dll').read_bytes(),
+            'drivers/wddm-modern-x64/neptune_umd_x86.dll': (stage / 'drivers/viogpu3d/neptune_umd_x86.dll').read_bytes(),
+            'drivers/wddm-modern-x64/vgpusrv.exe': (stage / 'drivers/viogpu3d/vgpusrv.exe').read_bytes(),
+            'drivers/wddm-modern-x64/viogpuap.exe': (stage / 'drivers/viogpu3d/viogpuap.exe').read_bytes(),
+            'drivers/wddm-modern-x86/viogpu3d.sys': build_synthetic_pe(
+                arch='x86', subsystem=IMAGE_SUBSYSTEM_NATIVE, subsystem_version=(10, 0), os_version=(10, 0),
+                imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag', 'MmMapIoSpaceEx'], 'HAL.dll': ['KeQueryPerformanceCounter']},
+            ),
+            'drivers/wddm-modern-x86/neptune_umd.dll': (stage / 'drivers/viogpu3d-x86/neptune_umd.dll').read_bytes(),
+            'drivers/wddm-modern-x86/vgpusrv.exe': (stage / 'drivers/viogpu3d-x86/vgpusrv.exe').read_bytes(),
+            'drivers/wddm-modern-x86/viogpuap.exe': (stage / 'drivers/viogpu3d-x86/viogpuap.exe').read_bytes(),
+            'drivers/xp-x86/vagvbe.sys': xp_ok.read_bytes(),
+        }
+        for rel, blob in extra_files.items():
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+
+        results = validate_iso_staging_dir(stage)
+        self.assertEqual(len(results), 31)
+
+        # Corrupt Win8 KMD with Win10-only MmMapIoSpaceEx -> must fail closed
+        (stage / 'drivers/wddm-win8-x64/viogpu3d.sys').write_bytes(mod_ok.read_bytes())
+        with self.assertRaisesRegex(Win7PEValidationError, 'wddm-win8-x64/viogpu3d.sys'):
+            validate_iso_staging_dir(stage)
 
 
 if __name__ == '__main__':

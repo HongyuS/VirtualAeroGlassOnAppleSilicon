@@ -118,9 +118,16 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 + (nullable instancetype)createGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram
     bootMedia:(NSURL *)bootMedia installer:(NSURL *)installer qemuImage:(NSURL *)qemuImage error:(NSError **)error;
-/// Creates a SeaBIOS Windows VM package with a sparse QCOW2 disk and optional ISO.
+/// Creates a Windows VM package with a sparse QCOW2 disk, optional ISO, and era-tuned defaults.
 + (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(nullable NSURL *)installerISO
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error;
+/// Creates a Windows VM package with optional profile overrides (GuestArch, GuestVersion,
+/// GuestBuild, FirmwareSource, StorageBus, etc.) and optional staged Express Install media
+/// (`ExpressSetupISOFile` / `ExpressFloppyFile`).
++ (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(nullable NSURL *)installerISO
+    options:(nullable NSDictionary<NSString *, id> *)options
     library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error;
 /// Recover/publish only, under the worker ownership lock. Nil without an error
 /// means no completed disk yet; no installer, credential or scratch budget needed.

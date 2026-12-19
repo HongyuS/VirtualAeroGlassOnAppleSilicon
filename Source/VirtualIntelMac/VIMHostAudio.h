@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+#import "VIMGuestFamilies.h"
+#import "VIMWindowGeometry.h"
 @import CoreAudio;
 #include <stddef.h>
 #include <math.h>
@@ -60,7 +62,9 @@ static inline NSString *VIMAudioSelection(NSDictionary *configuration,BOOL input
     return configuration[input?@"AudioInputDevice":@"AudioOutputDevice"]?:@"default";
 }
 static inline BOOL VIMGuestSupportsRetinaDisplay(NSDictionary *configuration) {
-    return ![@[@"vista",@"win7",@"tiger",@"leopard",@"snowleopard"] containsObject:configuration[@"Guest"]?:@""];
+    NSString *guest=configuration[@"Guest"]?:@"";
+    if(VIMIsWindowsGuest(guest))return NO;
+    return ![@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest];
 }
 static inline NSString *VIMDisplayMode(NSDictionary *configuration) {
     NSString *mode=configuration[@"DisplayMode"];
@@ -78,12 +82,10 @@ static inline NSString *VIMDisplayScalingFilterPreference(NSDictionary *configur
     return @"auto";
 }
 static inline NSString *VIMAutomaticDisplayScalingFilter(NSDictionary *configuration, BOOL supportsMetalFX) {
-    if([@[@"vista",@"win7"] containsObject:configuration[@"Guest"]?:@""]) {
-        id retinaVal=configuration[@"RetinaEnabled"];
-        BOOL retina=[retinaVal isKindOfClass:NSNumber.class]?[retinaVal boolValue]:
-            ([configuration[@"DisplayMode"] isKindOfClass:NSString.class]&&![configuration[@"DisplayMode"] isEqual:@"scaled"]);
-        if(retina)return supportsMetalFX?@"metalfx":@"linear";
-        return @"nearest";
+    NSString *guest=[configuration isKindOfClass:NSDictionary.class]?(configuration[@"Guest"]?:@""):@"";
+    if(VIMIsWindowsGuest(guest)) {
+        BOOL retina=VIMWindowsRetinaEnabled(configuration);
+        return VIMWindowsAutomaticScalingFilter(guest,configuration,retina,supportsMetalFX);
     }
     return VIMGuestSupportsRetinaDisplay(configuration)?@"linear":@"nearest";
 }

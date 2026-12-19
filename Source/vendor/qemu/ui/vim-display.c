@@ -23,10 +23,19 @@
 #include <arm_neon.h>
 #endif
 
+typedef void (*vim_metal_surface_release_cb)(void *opaque, uint64_t ack_ns);
+
 extern bool vim_metal_texture_copy_bgra(void *mtl_texture,
                                         uint32_t x, uint32_t y,
                                         uint32_t w, uint32_t h,
                                         void *dst, uint32_t dst_stride);
+extern bool vim_metal_surface_submit(void *mtl_texture,
+                                     uint32_t x, uint32_t y,
+                                     uint32_t w, uint32_t h,
+                                     vim_metal_surface_release_cb release_cb,
+                                     void *release_opaque,
+                                     bool *out_busy);
+extern void vim_metal_surface_bump_generation(void);
 
 #define VIM_FRAME_SIZE (8192u * 8192u * 4u)
 #define VIM_IDLE_HOLD_NS         (500ULL * SCALE_MS)
@@ -75,6 +84,8 @@ typedef struct VIMDisplay {
     uint64_t refreshes, frames, updates, update_bytes, busy_refreshes;
     uint64_t refresh_gaps, refresh_gap_ns, refresh_gap_max, refresh_work_ns, copy_ns;
     uint64_t acks, ack_ns, ack_max;
+    uint32_t surface_in_flight;
+    uint64_t surface_acks, surface_ack_ns, surface_ack_max;
 } VIMDisplay;
 static VIMDisplay *g_vim_display;
 static void vim_read(void *opaque);
@@ -101,7 +112,8 @@ static uint64_t vim_target_refresh_ns(const VIMDisplay *s, uint64_t now_ns)
     if (!s->idle_throttle) {
         return active;
     }
-    if (s->dirty || s->busy || s->cursor_dirty || s->visibility_dirty ||
+    if (s->dirty || s->busy || qatomic_read(&s->surface_in_flight) > 0 ||
+        s->cursor_dirty || s->visibility_dirty ||
         now_ns < s->last_activity_ns ||
         (now_ns - s->last_activity_ns) < VIM_IDLE_HOLD_NS) {
         return active;
@@ -131,6 +143,24 @@ static void vim_note_activity(VIMDisplay *s)
         uint64_t active = s->active_interval_ns ? s->active_interval_ns :
                           (uint64_t)GUI_REFRESH_INTERVAL_DEFAULT * SCALE_MS;
         vim_apply_refresh_interval(s, active);
+    }
+}
+
+static void vim_metal_surface_released(void *opaque, uint64_t ack_ns)
+{
+    VIMDisplay *s = opaque;
+    qatomic_dec(&s->surface_in_flight);
+    if (s->timing && ack_ns > 0) {
+        qatomic_inc(&s->surface_acks);
+        qatomic_add(&s->surface_ack_ns, ack_ns);
+        uint64_t prev = qatomic_read(&s->surface_ack_max);
+        while (ack_ns > prev &&
+               qatomic_cmpxchg(&s->surface_ack_max, prev, ack_ns) != prev) {
+            prev = qatomic_read(&s->surface_ack_max);
+        }
+    }
+    if (s->event_bh) {
+        qemu_bh_schedule(s->event_bh);
     }
 }
 
@@ -278,6 +308,9 @@ static void vim_read(void *opaque)
             if (m->sequence || m->stride > 2 || m->width > 8192 || m->height > 8192) {
                 vim_fail("invalid mode request");
             }
+            bool same_mode = s->req_width == m->width &&
+                             s->req_height == m->height &&
+                             s->req_scale == m->stride;
             s->req_width = m->width;
             s->req_height = m->height;
             s->req_scale = m->stride;
@@ -285,7 +318,19 @@ static void vim_read(void *opaque)
                 QemuUIInfo info = {.width = m->width, .height = m->height,
                                    .logical_scale = m->stride,
                                    .refresh_rate = s->req_refresh_mhz};
-                qemu_console_set_ui_info(s->dcl.con, &info, false);
+                if (same_mode) {
+                    /* The app reasserts the same target after the guest agent
+                     * is ready. Deliver fresh info through the coalesced timer:
+                     * the first announcement can predate the guest driver or
+                     * its config interrupt. */
+                    if (s->timing) {
+                        fprintf(stderr, "vim-display: reannounce ui info %ux%u@%umHz\n",
+                                m->width, m->height, s->req_refresh_mhz);
+                    }
+                    qemu_console_reannounce_ui_info(s->dcl.con, &info);
+                } else {
+                    qemu_console_set_ui_info(s->dcl.con, &info, false);
+                }
             }
         } else if (m->operation == APPLE_GFX_APP_SET_REFRESH) {
             if (m->sequence || m->height || m->stride ||
@@ -300,9 +345,20 @@ static void vim_read(void *opaque)
                 if (qemu_console_ui_info_supported(s->dcl.con)) {
                     uint32_t w = s->req_width;
                     uint32_t h = s->req_height;
+                    if ((!w || !h) && s->metal_handle && s->metal_w && s->metal_h) {
+                        w = s->metal_w;
+                        h = s->metal_h;
+                    }
+                    if (!w || !h) {
+                        const QemuUIInfo *cur = qemu_console_get_ui_info(s->dcl.con);
+                        if (cur && cur->width && cur->height) {
+                            w = cur->width;
+                            h = cur->height;
+                        }
+                    }
                     if (!w || !h) {
                         DisplaySurface *surface = qemu_console_surface(s->dcl.con);
-                        if (surface) {
+                        if (surface && !surface_is_placeholder(surface)) {
                             w = surface_width(surface);
                             h = surface_height(surface);
                         }
@@ -311,7 +367,7 @@ static void vim_read(void *opaque)
                         QemuUIInfo info = {.width = w, .height = h,
                                            .logical_scale = s->req_scale,
                                            .refresh_rate = s->req_refresh_mhz};
-                        qemu_console_set_ui_info(s->dcl.con, &info, false);
+                        qemu_console_reannounce_ui_info(s->dcl.con, &info);
                     }
                 }
             }
@@ -460,8 +516,27 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
             s->dirty = false;
             return;
         }
-        unsigned stride = (w * 4 + 255) & ~255u;
         uint64_t started = s->timing ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+        bool surf_busy = false;
+        qatomic_inc(&s->surface_in_flight);
+        if (vim_metal_surface_submit(s->metal_handle, s->metal_x, s->metal_y,
+                                     w, h, vim_metal_surface_released, s,
+                                     &surf_busy)) {
+            s->dirty = false;
+            if (s->timing) {
+                s->copy_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - started;
+                s->frames++;
+            }
+            return;
+        }
+        qatomic_dec(&s->surface_in_flight);
+        if (surf_busy) {
+            if (s->timing) {
+                s->busy_refreshes++;
+            }
+            return;
+        }
+        unsigned stride = (w * 4 + 255) & ~255u;
         if (!vim_metal_texture_copy_bgra(s->metal_handle, s->metal_x, s->metal_y,
                                          w, h, s->frame, stride)) {
             return;
@@ -544,6 +619,10 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
             vim_send(s, &message, NULL, 0);
             s->busy = true;
             s->dirty = false;
+            if (s->timing) {
+                s->frames++;
+                s->frame_sent = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            }
             return;
         }
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
@@ -625,6 +704,12 @@ static void vim_refresh(DisplayChangeListener *dcl)
     uint64_t end = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     s->refresh_work_ns += end - now;
     if (end - s->timing_start >= 2 * NANOSECONDS_PER_SECOND) {
+        uint64_t surf_acks = qatomic_xchg(&s->surface_acks, 0);
+        uint64_t surf_ack_ns = qatomic_xchg(&s->surface_ack_ns, 0);
+        uint64_t surf_ack_max = qatomic_xchg(&s->surface_ack_max, 0);
+        uint64_t total_acks = s->acks + surf_acks;
+        uint64_t total_ack_ns = s->ack_ns + surf_ack_ns;
+        uint64_t total_ack_max = MAX(s->ack_max, surf_ack_max);
         /* Aggregate at most once per two seconds. Includes actual callback
          * gaps, not an assumed refresh rate. ACK time also includes host
          * scheduling and QEMU servicing delays; it is not GPU time alone. */
@@ -632,14 +717,15 @@ static void vim_refresh(DisplayChangeListener *dcl)
                 " frames=%" PRIu64 " updates=%" PRIu64 " update-MiB=%.3f"
                 " busy=%" PRIu64 " gap-ms=%.3f max-gap-ms=%.3f"
                 " work-ms=%.3f copy-ms=%.3f acks=%" PRIu64
-                " ack-ms=%.3f max-ack-ms=%.3f\n",
+                " ack-ms=%.3f max-ack-ms=%.3f surf-acks=%" PRIu64 "\n",
                 (end - s->timing_start) / 1e9, s->refreshes, s->frames,
                 s->updates, s->update_bytes / 1048576.0, s->busy_refreshes,
                 s->refresh_gap_ns / (1e6 * MAX(s->refresh_gaps, 1)),
                 s->refresh_gap_max / 1e6,
                 s->refresh_work_ns / (1e6 * MAX(s->refreshes, 1)),
-                s->copy_ns / (1e6 * MAX(s->frames, 1)), s->acks,
-                s->ack_ns / (1e6 * MAX(s->acks, 1)), s->ack_max / 1e6);
+                s->copy_ns / (1e6 * MAX(s->frames, 1)), total_acks,
+                total_ack_ns / (1e6 * MAX(total_acks, 1)), total_ack_max / 1e6,
+                surf_acks);
         s->timing_start = end;
         s->refreshes = s->frames = s->updates = s->update_bytes = s->busy_refreshes = 0;
         s->refresh_gaps = s->refresh_gap_ns = s->refresh_gap_max = s->refresh_work_ns = s->copy_ns = 0;
@@ -697,6 +783,7 @@ static void vim_gl_scanout_disable(DisplayChangeListener *dcl)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
     vim_release_metal(s);
+    vim_metal_surface_bump_generation();
 #ifdef CONFIG_OPENGL
     s->gl_tex_id = 0;
 #endif

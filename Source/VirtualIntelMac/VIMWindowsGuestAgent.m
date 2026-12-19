@@ -13,6 +13,40 @@ static const NSTimeInterval VAGDropInactivityTimeout = 60.0;
 static const NSTimeInterval VAGDropCancelTimeout = 4.0;
 static const NSUInteger VAGMaxClipTextBytes = 1024 * 1024;
 static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
+static const NSUInteger VAGMaxDevExecCommandBytes = 32 * 1024;
+static const NSUInteger VAGMaxDevRPCPathLength = 4096;
+static const NSInteger VAGMinDevRPCTimeoutMs = 1000;
+static const NSInteger VAGMaxDevRPCTimeoutMs = 600000;
+static const NSInteger VAGDefaultDevExecTimeoutMs = 60000;
+static const NSInteger VAGDefaultStageHTTPTimeoutMs = 120000;
+static const NSInteger VAGDefaultQueryEventsTimeoutMs = 30000;
+static const NSInteger VAGDefaultInstallDriverTimeoutMs = 180000;
+static const NSTimeInterval VAGDevRPCHostTimeoutGraceSeconds = 15.0;
+
+static NSInteger VIMClampDevRPCTimeoutMs(NSInteger requestedMs, NSInteger defaultMs) {
+    if (requestedMs <= 0) return defaultMs;
+    if (requestedMs < VAGMinDevRPCTimeoutMs) return VAGMinDevRPCTimeoutMs;
+    if (requestedMs > VAGMaxDevRPCTimeoutMs) return VAGMaxDevRPCTimeoutMs;
+    return requestedMs;
+}
+
+typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
+    VIMDevRPCKindExec = 0,
+    VIMDevRPCKindStageHTTP,
+    VIMDevRPCKindQueryEvents,
+    VIMDevRPCKindInstallDriver,
+};
+
+@interface VIMPendingDevRPC : NSObject
+@property(nonatomic, copy) NSString *rpcID;
+@property(nonatomic, assign) VIMDevRPCKind kind;
+@property(nonatomic, copy) NSString *expectedReplyType;
+@property(nonatomic, assign) NSTimeInterval deadlineUptime;
+@property(nonatomic, copy, nullable) void (^completion)(NSDictionary<NSString *, id> *result);
+@end
+
+@implementation VIMPendingDevRPC
+@end
 
 @interface VIMPendingDrop : NSObject
 @property(nonatomic, copy) NSString *dropID;
@@ -52,6 +86,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 @property(nonatomic, readwrite) BOOL guestTLSRebootRequired;
 @property(nonatomic, readwrite, copy, nullable) NSString *guestRootCertBundleVersion;
 @property(nonatomic, readwrite) BOOL guestInstallerRunning;
+@property(nonatomic, readwrite) BOOL guestDevRpcEnabled;
 
 @property(copy) NSString *socketPath;
 @property NSInputStream *input;
@@ -90,6 +125,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
 @property uint64_t tlsFixSeq;
 @property NSMutableDictionary<NSString *, VIMPendingDrop *> *pendingDrops;
 @property NSMutableArray<VIMPendingDrop *> *inlineDropQueue;
+@property NSMutableDictionary<NSString *, VIMPendingDevRPC *> *pendingDevRPCs;
 @end
 
 @implementation VIMWindowsGuestAgent
@@ -98,8 +134,10 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     if ((self = [super init])) {
         _guestIPAddresses = @[];
         _clipboardReceiveGraceInterval = 0.30;
+        _devRPCTimeoutGraceInterval = VAGDevRPCHostTimeoutGraceSeconds;
         _pendingDrops = [NSMutableDictionary new];
         _inlineDropQueue = [NSMutableArray new];
+        _pendingDevRPCs = [NSMutableDictionary new];
     }
     return self;
 }
@@ -125,6 +163,9 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         @"GuestTLSRebootRequired": @(self.guestTLSRebootRequired),
         @"GuestRootCertBundleVersion": self.guestRootCertBundleVersion ?: @"",
         @"GuestInstallerRunning": @(self.guestInstallerRunning),
+        @"DevRpcEnabled": @(self.guestDevRpcEnabled),
+        @"DevRpcAllowed": @(self.devRpcAllowed),
+        @"ActiveDevRPCs": @(self.pendingDevRPCs.count),
         @"ClipboardSent": @(self.clipSentCount),
         @"ClipboardReceived": @(self.clipRecvCount),
         @"ActiveDrops": @(self.pendingDrops.count),
@@ -233,6 +274,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     self.pumpingInlineDrops = NO;
     self.connected = NO;
     self.awaitingPong = NO;
+    self.guestDevRpcEnabled = NO;
 }
 
 - (void)failAllPendingOperationsWithReason:(NSString *)reason {
@@ -277,6 +319,15 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     for (VIMPendingDrop *drop in drops) {
         if (drop.completion) {
             drop.completion(NO, nil, reason);
+        }
+    }
+    NSArray<VIMPendingDevRPC *> *rpcs = self.pendingDevRPCs.allValues;
+    [self.pendingDevRPCs removeAllObjects];
+    for (VIMPendingDevRPC *rpc in rpcs) {
+        void (^cb)(NSDictionary<NSString *, id> *) = rpc.completion;
+        rpc.completion = nil;
+        if (cb) {
+            cb([VIMWindowsGuestAgent devRPCFailureResultForKind:rpc.kind error:reason timedOut:NO]);
         }
     }
 }
@@ -642,6 +693,23 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     return [self sendMessage:@{@"type": @"apply-tls-fix"}];
 }
 
+- (BOOL)sendSetMouseAccel:(BOOL)enabled {
+    if (!self.connected) return NO;
+    return [self sendMessage:@{@"type": @"set-mouse-accel", @"enabled": @(enabled)}];
+}
+
+- (BOOL)sendSetDisplayModeWidth:(NSInteger)width height:(NSInteger)height bpp:(NSInteger)bpp {
+    if (!self.connected || width < 640 || width > 8192 || height < 480 || height > 8192) return NO;
+    NSInteger resolvedBpp = (bpp == 16 || bpp == 24 || bpp == 32) ? bpp : 32;
+    return [self sendMessage:@{
+        @"type": @"set-display-mode",
+        @"id": NSUUID.UUID.UUIDString,
+        @"width": @(width),
+        @"height": @(height),
+        @"bpp": @(resolvedBpp),
+    }];
+}
+
 - (void)applyTLSFixWithCompletion:(void (^_Nullable)(BOOL, BOOL, BOOL, NSString *_Nullable))completion {
     if (!self.connected) {
         if (completion) completion(NO, self.guestTLS12Enabled, NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
@@ -665,6 +733,323 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
             }
         });
     }
+}
+
++ (NSDictionary<NSString *, id> *)devRPCFailureResultForKind:(VIMDevRPCKind)kind
+                                                      error:(NSString *)error
+                                                   timedOut:(BOOL)timedOut {
+    NSString *err = error.length ? error : @"Dev Harness RPC failed";
+    switch (kind) {
+        case VIMDevRPCKindExec:
+            return @{
+                @"OK": @NO,
+                @"ExitCode": @(-1),
+                @"TimedOut": @(timedOut),
+                @"Stdout": @"",
+                @"Stderr": @"",
+                @"StdoutEncoding": @"",
+                @"StderrEncoding": @"",
+                @"Error": err,
+            };
+        case VIMDevRPCKindStageHTTP:
+            return @{
+                @"OK": @NO,
+                @"Bytes": @0,
+                @"Sha256": @"",
+                @"Dest": @"",
+                @"Error": err,
+            };
+        case VIMDevRPCKindQueryEvents:
+            return @{
+                @"OK": @NO,
+                @"Log": @"",
+                @"Count": @0,
+                @"Events": @[],
+                @"Error": err,
+            };
+        case VIMDevRPCKindInstallDriver:
+            return @{
+                @"OK": @NO,
+                @"ExitCode": @(-1),
+                @"TimedOut": @(timedOut),
+                @"NeedsReboot": @NO,
+                @"Output": @"",
+                @"Error": err,
+            };
+    }
+}
+
++ (NSDictionary<NSString *, id> *)devRPCResultForKind:(VIMDevRPCKind)kind
+                                              message:(NSDictionary *)msg {
+    switch (kind) {
+        case VIMDevRPCKindExec: {
+            BOOL ok = [msg[@"ok"] isKindOfClass:NSNumber.class] ? [msg[@"ok"] boolValue] : NO;
+            BOOL timedOut = [msg[@"timedOut"] isKindOfClass:NSNumber.class] ? [msg[@"timedOut"] boolValue] : NO;
+            NSInteger exitCode = [msg[@"exitCode"] isKindOfClass:NSNumber.class] ? [msg[@"exitCode"] integerValue] : -1;
+            NSString *stdoutStr = [msg[@"stdout"] isKindOfClass:NSString.class] ? msg[@"stdout"] : @"";
+            NSString *stderrStr = [msg[@"stderr"] isKindOfClass:NSString.class] ? msg[@"stderr"] : @"";
+            NSString *stdoutEnc = [msg[@"stdoutEncoding"] isKindOfClass:NSString.class] ? msg[@"stdoutEncoding"] : @"";
+            NSString *stderrEnc = [msg[@"stderrEncoding"] isKindOfClass:NSString.class] ? msg[@"stderrEncoding"] : @"";
+            NSString *err = [msg[@"error"] isKindOfClass:NSString.class] ? msg[@"error"] : @"";
+            if (timedOut) {
+                ok = NO;
+                if (!err.length) err = @"Guest command timed out";
+            } else if (!ok && !err.length) {
+                err = @"Guest command failed";
+            }
+            return @{
+                @"OK": @(ok),
+                @"ExitCode": @(exitCode),
+                @"TimedOut": @(timedOut),
+                @"Stdout": stdoutStr,
+                @"Stderr": stderrStr,
+                @"StdoutEncoding": stdoutEnc,
+                @"StderrEncoding": stderrEnc,
+                @"Error": err,
+            };
+        }
+        case VIMDevRPCKindStageHTTP: {
+            BOOL ok = [msg[@"ok"] isKindOfClass:NSNumber.class] ? [msg[@"ok"] boolValue] : NO;
+            uint64_t bytes = [msg[@"bytes"] isKindOfClass:NSNumber.class] ? [msg[@"bytes"] unsignedLongLongValue] : 0;
+            NSString *sha = [msg[@"sha256"] isKindOfClass:NSString.class] ? msg[@"sha256"] : @"";
+            NSString *dest = [msg[@"dest"] isKindOfClass:NSString.class] ? msg[@"dest"] : @"";
+            NSString *err = [msg[@"error"] isKindOfClass:NSString.class] ? msg[@"error"] : @"";
+            if (!ok && !err.length) err = @"Guest HTTP staging failed";
+            return @{
+                @"OK": @(ok),
+                @"Bytes": @(bytes),
+                @"Sha256": sha,
+                @"Dest": dest,
+                @"Error": err,
+            };
+        }
+        case VIMDevRPCKindQueryEvents: {
+            BOOL ok = [msg[@"ok"] isKindOfClass:NSNumber.class] ? [msg[@"ok"] boolValue] : NO;
+            NSString *logName = [msg[@"log"] isKindOfClass:NSString.class] ? msg[@"log"] : @"";
+            NSMutableArray *events = [NSMutableArray new];
+            if ([msg[@"events"] isKindOfClass:NSArray.class]) {
+                for (id item in msg[@"events"]) {
+                    if ([item isKindOfClass:NSDictionary.class]) [events addObject:item];
+                }
+            }
+            NSInteger count = [msg[@"count"] isKindOfClass:NSNumber.class]
+                ? [msg[@"count"] integerValue] : (NSInteger)events.count;
+            NSString *err = [msg[@"error"] isKindOfClass:NSString.class] ? msg[@"error"] : @"";
+            if (!ok && !err.length) err = @"Guest event log query failed";
+            return @{
+                @"OK": @(ok),
+                @"Log": logName,
+                @"Count": @(count),
+                @"Events": events,
+                @"Error": err,
+            };
+        }
+        case VIMDevRPCKindInstallDriver: {
+            BOOL ok = [msg[@"ok"] isKindOfClass:NSNumber.class] ? [msg[@"ok"] boolValue] : NO;
+            NSInteger exitCode = [msg[@"exitCode"] isKindOfClass:NSNumber.class] ? [msg[@"exitCode"] integerValue] : -1;
+            BOOL timedOut = [msg[@"timedOut"] isKindOfClass:NSNumber.class] ? [msg[@"timedOut"] boolValue] : NO;
+            BOOL needsReboot = [msg[@"needsReboot"] isKindOfClass:NSNumber.class] ? [msg[@"needsReboot"] boolValue] : NO;
+            NSString *output = [msg[@"output"] isKindOfClass:NSString.class] ? msg[@"output"] : @"";
+            NSString *err = [msg[@"error"] isKindOfClass:NSString.class] ? msg[@"error"] : @"";
+            if (timedOut) {
+                ok = NO;
+                if (!err.length) err = @"Guest driver installation timed out";
+            } else if (!ok && !err.length) {
+                err = exitCode >= 0
+                    ? [NSString stringWithFormat:@"Driver installation failed (exit code %ld)", (long)exitCode]
+                    : @"Driver installation failed";
+            }
+            return @{
+                @"OK": @(ok),
+                @"ExitCode": @(exitCode),
+                @"TimedOut": @(timedOut),
+                @"NeedsReboot": @(needsReboot),
+                @"Output": output,
+                @"Error": err,
+            };
+        }
+    }
+}
+
+- (void)sendDevRPCWithKind:(VIMDevRPCKind)kind
+                   payload:(NSMutableDictionary<NSString *, id> *)payload
+         expectedReplyType:(NSString *)expectedReplyType
+                 timeoutMs:(NSInteger)clampedTimeoutMs
+                completion:(void (^)(NSDictionary<NSString *, id> *result))completion {
+    NSAssert(NSThread.isMainThread, @"Windows guest agent is main-thread owned");
+    if (!self.devRpcAllowed) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:kind
+                                                              error:@"Dev Harness RPC requires --guest-diagnostics mode"
+                                                           timedOut:NO]);
+        return;
+    }
+    if (!self.connected) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:kind
+                                                              error:VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected")
+                                                           timedOut:NO]);
+        return;
+    }
+    NSString *rpcID = NSUUID.UUID.UUIDString;
+    payload[@"id"] = rpcID;
+    VIMPendingDevRPC *rpc = [VIMPendingDevRPC new];
+    rpc.rpcID = rpcID;
+    rpc.kind = kind;
+    rpc.expectedReplyType = expectedReplyType;
+    NSTimeInterval grace = MAX(0.0, self.devRPCTimeoutGraceInterval);
+    rpc.deadlineUptime = NSProcessInfo.processInfo.systemUptime + ((NSTimeInterval)clampedTimeoutMs / 1000.0) + grace;
+    rpc.completion = completion;
+    self.pendingDevRPCs[rpcID] = rpc;
+    if (![self sendMessage:payload]) {
+        VIMPendingDevRPC *stillPending = self.pendingDevRPCs[rpcID];
+        if (stillPending) {
+            [self.pendingDevRPCs removeObjectForKey:rpcID];
+            stillPending.completion = nil;
+            completion([VIMWindowsGuestAgent devRPCFailureResultForKind:kind
+                                                                  error:@"Failed to send Dev Harness RPC to Windows Guest Agent"
+                                                               timedOut:NO]);
+        }
+    }
+}
+
+- (void)executeDevCommand:(NSString *)command
+                      cwd:(nullable NSString *)cwd
+                    shell:(BOOL)shell
+                 elevated:(BOOL)elevated
+                timeoutMs:(NSInteger)timeoutMs
+               completion:(void (^)(NSDictionary<NSString *, id> *result))completion {
+    if (!self.devRpcAllowed) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindExec
+                                                              error:@"Dev Harness RPC requires --guest-diagnostics mode"
+                                                           timedOut:NO]);
+        return;
+    }
+    if (!command.length || [command lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > VAGMaxDevExecCommandBytes) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindExec
+                                                              error:@"Invalid or oversized command"
+                                                           timedOut:NO]);
+        return;
+    }
+    if (cwd.length > VAGMaxDevRPCPathLength) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindExec
+                                                              error:@"Working directory path is too long"
+                                                           timedOut:NO]);
+        return;
+    }
+    NSInteger clampedTimeout = VIMClampDevRPCTimeoutMs(timeoutMs, VAGDefaultDevExecTimeoutMs);
+    NSMutableDictionary<NSString *, id> *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"type": @"dev-exec",
+        @"command": command,
+        @"shell": @(shell),
+        @"elevated": @(elevated),
+        @"timeoutMs": @(clampedTimeout),
+    }];
+    if (cwd.length) payload[@"cwd"] = cwd;
+    [self sendDevRPCWithKind:VIMDevRPCKindExec
+                     payload:payload
+           expectedReplyType:@"exec-result"
+                   timeoutMs:clampedTimeout
+                  completion:completion];
+}
+
+- (void)stageHTTPURL:(NSString *)url
+         destination:(NSString *)destination
+              sha256:(nullable NSString *)sha256
+           timeoutMs:(NSInteger)timeoutMs
+          completion:(void (^)(NSDictionary<NSString *, id> *result))completion {
+    if (!self.devRpcAllowed) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindStageHTTP
+                                                              error:@"Dev Harness RPC requires --guest-diagnostics mode"
+                                                           timedOut:NO]);
+        return;
+    }
+    NSString *lowerURL = url.lowercaseString;
+    BOOL validScheme = [lowerURL hasPrefix:@"http://"] || [lowerURL hasPrefix:@"https://"];
+    if (!validScheme || url.length > VAGMaxDevRPCPathLength || !destination.length || destination.length > VAGMaxDevRPCPathLength) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindStageHTTP
+                                                              error:@"Invalid http/https URL or destination path"
+                                                           timedOut:NO]);
+        return;
+    }
+    if (sha256.length > 128) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindStageHTTP
+                                                              error:@"Invalid SHA-256 digest"
+                                                           timedOut:NO]);
+        return;
+    }
+    NSInteger clampedTimeout = VIMClampDevRPCTimeoutMs(timeoutMs, VAGDefaultStageHTTPTimeoutMs);
+    NSMutableDictionary<NSString *, id> *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"type": @"stage_http",
+        @"url": url,
+        @"dest": destination,
+    }];
+    if (sha256.length) payload[@"sha256"] = sha256;
+    [self sendDevRPCWithKind:VIMDevRPCKindStageHTTP
+                     payload:payload
+           expectedReplyType:@"stage-result"
+                   timeoutMs:clampedTimeout
+                  completion:completion];
+}
+
+- (void)queryEventLog:(NSString *)logName
+             maxCount:(NSInteger)maxCount
+            timeoutMs:(NSInteger)timeoutMs
+           completion:(void (^)(NSDictionary<NSString *, id> *result))completion {
+    if (!self.devRpcAllowed) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindQueryEvents
+                                                              error:@"Dev Harness RPC requires --guest-diagnostics mode"
+                                                           timedOut:NO]);
+        return;
+    }
+    NSString *resolvedLog = logName.length ? logName : @"System";
+    if (resolvedLog.length > 256) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindQueryEvents
+                                                              error:@"Event log name is too long"
+                                                           timedOut:NO]);
+        return;
+    }
+    NSInteger clampedMax = maxCount <= 0 ? 20 : MIN(maxCount, 100);
+    NSInteger clampedTimeout = VIMClampDevRPCTimeoutMs(timeoutMs, VAGDefaultQueryEventsTimeoutMs);
+    NSMutableDictionary<NSString *, id> *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"type": @"query_events",
+        @"log": resolvedLog,
+        @"maxCount": @(clampedMax),
+    }];
+    [self sendDevRPCWithKind:VIMDevRPCKindQueryEvents
+                     payload:payload
+           expectedReplyType:@"events-result"
+                   timeoutMs:clampedTimeout
+                  completion:completion];
+}
+
+- (void)installDriverINF:(NSString *)infPath
+                certPath:(nullable NSString *)certPath
+                elevated:(BOOL)elevated
+               timeoutMs:(NSInteger)timeoutMs
+              completion:(void (^)(NSDictionary<NSString *, id> *result))completion {
+    if (!self.devRpcAllowed) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindInstallDriver
+                                                              error:@"Dev Harness RPC requires --guest-diagnostics mode"
+                                                           timedOut:NO]);
+        return;
+    }
+    if (!infPath.length || infPath.length > VAGMaxDevRPCPathLength || certPath.length > VAGMaxDevRPCPathLength) {
+        completion([VIMWindowsGuestAgent devRPCFailureResultForKind:VIMDevRPCKindInstallDriver
+                                                              error:@"Invalid driver INF or certificate path"
+                                                           timedOut:NO]);
+        return;
+    }
+    NSInteger clampedTimeout = VIMClampDevRPCTimeoutMs(timeoutMs, VAGDefaultInstallDriverTimeoutMs);
+    NSMutableDictionary<NSString *, id> *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"type": @"install_driver",
+        @"inf": infPath,
+        @"elevated": @(elevated),
+    }];
+    if (certPath.length) payload[@"cert"] = certPath;
+    [self sendDevRPCWithKind:VIMDevRPCKindInstallDriver
+                     payload:payload
+           expectedReplyType:@"install-driver-result"
+                   timeoutMs:clampedTimeout
+                  completion:completion];
 }
 
 - (BOOL)sendClipboardText:(nullable NSString *)text orPNGData:(nullable NSData *)pngData {
@@ -751,6 +1136,27 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     }
 }
 
+- (void)checkPendingDevRPCTimeoutsAtUptime:(NSTimeInterval)now {
+    if (!self.pendingDevRPCs.count) return;
+    NSMutableArray<VIMPendingDevRPC *> *expired = nil;
+    for (VIMPendingDevRPC *rpc in self.pendingDevRPCs.allValues) {
+        if (now >= rpc.deadlineUptime) {
+            if (!expired) expired = [NSMutableArray new];
+            [expired addObject:rpc];
+        }
+    }
+    for (VIMPendingDevRPC *rpc in expired) {
+        [self.pendingDevRPCs removeObjectForKey:rpc.rpcID];
+        void (^cb)(NSDictionary<NSString *, id> *) = rpc.completion;
+        rpc.completion = nil;
+        if (cb) {
+            cb([VIMWindowsGuestAgent devRPCFailureResultForKind:rpc.kind
+                                                          error:@"Dev Harness RPC timed out waiting for guest reply"
+                                                       timedOut:YES]);
+        }
+    }
+}
+
 - (void)tick {
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (!self.input) {
@@ -776,6 +1182,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         [self flush];
     }
     [self checkPendingDropTimeoutsAtUptime:now];
+    [self checkPendingDevRPCTimeoutsAtUptime:now];
     if (self.awaitingPong && (now - self.lastPingSent) >= 15.0) {
         self.connected = NO;
         self.awaitingPong = NO;
@@ -871,6 +1278,9 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
     if ([msg[@"installerRunning"] isKindOfClass:NSNumber.class]) {
         self.guestInstallerRunning = [msg[@"installerRunning"] boolValue];
     }
+    if ([msg[@"devRpcEnabled"] isKindOfClass:NSNumber.class]) {
+        self.guestDevRpcEnabled = [msg[@"devRpcEnabled"] boolValue];
+    }
 }
 
 - (void)receiveMessage:(NSDictionary *)msg {
@@ -885,6 +1295,7 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
         self.guestOS = [msg[@"os"] isKindOfClass:NSString.class] ? msg[@"os"] : nil;
         self.guestUser = [msg[@"user"] isKindOfClass:NSString.class] ? msg[@"user"] : nil;
         self.guestHostname = [msg[@"hostname"] isKindOfClass:NSString.class] ? msg[@"hostname"] : nil;
+        self.guestDevRpcEnabled = NO;
         [self applyCommonTelemetryFromMessage:msg];
         if (self.statusDidChange) self.statusDidChange();
         return;
@@ -1059,6 +1470,32 @@ static const NSUInteger VAGMaxClipImageBytes = 4 * 1024 * 1024;
                 drop.completion(ok, saved, err);
             }
         }
+        return;
+    }
+
+    if ([type isEqualToString:@"exec-result"] ||
+        [type isEqualToString:@"stage-result"] ||
+        [type isEqualToString:@"events-result"] ||
+        [type isEqualToString:@"install-driver-result"] ||
+        [type isEqualToString:@"rpc-result"]) {
+        NSString *rpcID = [msg[@"id"] isKindOfClass:NSString.class] ? msg[@"id"] : @"";
+        if (!rpcID.length) return;
+        VIMPendingDevRPC *rpc = self.pendingDevRPCs[rpcID];
+        if (!rpc) return;
+        if (![type isEqualToString:@"rpc-result"] && ![type isEqualToString:rpc.expectedReplyType]) {
+            return;
+        }
+        [self.pendingDevRPCs removeObjectForKey:rpcID];
+        void (^cb)(NSDictionary<NSString *, id> *) = rpc.completion;
+        rpc.completion = nil;
+        if (!cb) return;
+        if ([type isEqualToString:@"rpc-result"]) {
+            NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length]
+                ? msg[@"error"] : @"Dev Harness RPC rejected by guest";
+            cb([VIMWindowsGuestAgent devRPCFailureResultForKind:rpc.kind error:err timedOut:NO]);
+            return;
+        }
+        cb([VIMWindowsGuestAgent devRPCResultForKind:rpc.kind message:msg]);
         return;
     }
 

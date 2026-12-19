@@ -1,4 +1,6 @@
+#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
+#endif
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
@@ -14,6 +16,8 @@
 #include <winnetwk.h>
 #include <iphlpapi.h>
 #include <wincrypt.h>
+#include <sddl.h>
+#include <aclapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -370,6 +374,12 @@ HANDLE g_sendEvent = nullptr;
 HANDLE g_stopEvent = nullptr;
 std::atomic<bool> g_stopping{false};
 std::atomic<bool> g_comConnected{false};
+std::atomic<bool> g_gdiplusReady{false};
+std::atomic<bool> g_serviceMode{false};
+std::atomic<bool> g_devRpcCliFlag{false};
+bool g_usingClipboardViewer = false;
+bool g_clipViewerReady = false;
+HWND g_nextClipboardViewer = nullptr;
 HWND g_hwnd = nullptr;
 
 UINT g_pngFormat = 0;
@@ -451,20 +461,60 @@ std::string CurrentMountedDrive() {
     return "";
 }
 
-static constexpr const char* kAgentVersion = "1.4";
+static constexpr const char* kAgentVersion = "2.0";
 
-// ---------------- DPI (U14) & TLS 1.2 (U15) helpers ----------------
+// ---------------- DPI (U14), Mouse Accel & TLS 1.2 (U15) helpers ----------------
+
+int ClampDpiForCurrentOs(int dpi);
+bool HasVistaKernelCurrentOs();
 
 void EnableProcessDpiAwareness() {
     HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
     if (!hUser32) hUser32 = LoadLibraryW(L"user32.dll");
-    if (!hUser32) return;
-    typedef BOOL(WINAPI* PFN_SetProcessDPIAware)(void);
-    auto fn = reinterpret_cast<PFN_SetProcessDPIAware>(GetProcAddress(hUser32, "SetProcessDPIAware"));
-    if (fn) fn();
+    if (hUser32) {
+        typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(HANDLE);
+        auto fnCtx = reinterpret_cast<PFN_SetProcessDpiAwarenessContext>(
+            GetProcAddress(hUser32, "SetProcessDpiAwarenessContext"));
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4 (Win10 1703+)
+        if (fnCtx && fnCtx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) {
+            return;
+        }
+    }
+    HMODULE hShcore = LoadLibraryW(L"shcore.dll");
+    if (hShcore) {
+        typedef HRESULT(WINAPI* PFN_SetProcessDpiAwareness)(int);
+        auto fnSh = reinterpret_cast<PFN_SetProcessDpiAwareness>(
+            GetProcAddress(hShcore, "SetProcessDpiAwareness"));
+        // PROCESS_PER_MONITOR_DPI_AWARE = 2 (Win8.1+)
+        bool ok = (fnSh && SUCCEEDED(fnSh(2)));
+        FreeLibrary(hShcore);
+        if (ok) return;
+    }
+    if (hUser32) {
+        typedef BOOL(WINAPI* PFN_SetProcessDPIAware)(void);
+        auto fn = reinterpret_cast<PFN_SetProcessDPIAware>(GetProcAddress(hUser32, "SetProcessDPIAware"));
+        if (fn) fn();
+    }
 }
 
 int ReadActiveSessionDpi() {
+    // Prefer Win8.1+ per-monitor effective DPI (tracks live Settings changes on Win8.1/10/11).
+    HMODULE hShcore = LoadLibraryW(L"shcore.dll");
+    if (hShcore) {
+        typedef HRESULT(WINAPI* PFN_GetDpiForMonitor)(HMONITOR, int, UINT*, UINT*);
+        auto fnMon = reinterpret_cast<PFN_GetDpiForMonitor>(GetProcAddress(hShcore, "GetDpiForMonitor"));
+        if (fnMon) {
+            POINT origin = {0, 0};
+            HMONITOR hMon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+            UINT dpiX = 0, dpiY = 0;
+            if (hMon && SUCCEEDED(fnMon(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY)) &&
+                dpiX >= 72 && dpiX <= 480) {
+                FreeLibrary(hShcore);
+                return (int)dpiX;
+            }
+        }
+        FreeLibrary(hShcore);
+    }
     HDC hdc = GetDC(nullptr);
     if (!hdc) return 96;
     int dpi = GetDeviceCaps(hdc, LOGPIXELSX);
@@ -486,13 +536,22 @@ int ReadGuestDpi() {
     return (int)dpi;
 }
 
-int ReadSmbiosDesiredDpi() {
+bool ReadSmbiosOemStringValue(const char* prefix, std::string& outVal) {
+    outVal.clear();
+    if (!prefix || !*prefix) return false;
+    size_t prefixLen = strlen(prefix);
+    typedef UINT(WINAPI* PFN_GetSystemFirmwareTable)(DWORD, DWORD, PVOID, DWORD);
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    auto pGetFirmwareTable = hKernel32
+        ? reinterpret_cast<PFN_GetSystemFirmwareTable>(GetProcAddress(hKernel32, "GetSystemFirmwareTable"))
+        : nullptr;
+    if (!pGetFirmwareTable) return false; // Not exported on Windows XP x86 (5.1.2600) / Win2000
     static constexpr DWORD kRsmbSignature = 0x52534D42u; // 'RSMB'
-    UINT needed = GetSystemFirmwareTable(kRsmbSignature, 0, nullptr, 0);
-    if (needed < 12 || needed > 4 * 1024 * 1024) return 0;
+    UINT needed = pGetFirmwareTable(kRsmbSignature, 0, nullptr, 0);
+    if (needed < 12 || needed > 4 * 1024 * 1024) return false;
     std::vector<BYTE> buf(needed);
-    UINT got = GetSystemFirmwareTable(kRsmbSignature, 0, buf.data(), needed);
-    if (got < 12 || got > needed) return 0;
+    UINT got = pGetFirmwareTable(kRsmbSignature, 0, buf.data(), needed);
+    if (got < 12 || got > needed) return false;
 
     DWORD tableLen = 0;
     memcpy(&tableLen, buf.data() + 4, sizeof(tableLen));
@@ -513,9 +572,9 @@ int ReadSmbiosDesiredDpi() {
                 size_t sStart = strPos;
                 while (strPos < tableEnd && buf[strPos] != 0) strPos++;
                 std::string s(reinterpret_cast<const char*>(buf.data() + sStart), strPos - sStart);
-                if (s.rfind("VAG_DPI=", 0) == 0) {
-                    int val = atoi(s.c_str() + 8);
-                    if (val == 96 || val == 120 || val == 144 || val == 192) return val;
+                if (s.size() > prefixLen && s.compare(0, prefixLen, prefix) == 0) {
+                    outVal = s.substr(prefixLen);
+                    return true;
                 }
                 if (strPos < tableEnd && buf[strPos] == 0) strPos++;
             }
@@ -536,7 +595,30 @@ int ReadSmbiosDesiredDpi() {
         pos = strPos;
         if (type == 127) break; // End-of-Table
     }
+    return false;
+}
+
+int ReadSmbiosDesiredDpi() {
+    std::string valStr;
+    if (!ReadSmbiosOemStringValue("VAG_DPI=", valStr)) return 0;
+    int val = atoi(valStr.c_str());
+    if (val == 96 || val == 120 || val == 144 || val == 192) return val;
     return 0;
+}
+
+// Returns -1 when absent, 0 to disable Windows "Enhance pointer precision", 1 to enable.
+int ReadSmbiosDesiredMouseAccel() {
+    std::string valStr;
+    if (!ReadSmbiosOemStringValue("VAG_MOUSE_ACCEL=", valStr)) return -1;
+    if (valStr == "0") return 0;
+    if (valStr == "1") return 1;
+    return -1;
+}
+
+bool ApplyGuestMouseAccel(bool enableAccel) {
+    // Windows SPI_SETMOUSE {threshold1, threshold2, accel}: {0,0,0} = OFF, {6,10,1} = standard ON.
+    int params[3] = { enableAccel ? 6 : 0, enableAccel ? 10 : 0, enableAccel ? 1 : 0 };
+    return SystemParametersInfoW(SPI_SETMOUSE, 0, params, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
 }
 
 bool EnablePrivilegeByName(const wchar_t* privName) {
@@ -567,10 +649,14 @@ bool WriteDpiToUserHive(HKEY hUserRoot, int dpi, bool& outChanged) {
     bool hasExisting = (RegQueryValueExW(hk, L"LogPixels", nullptr, &type,
                                          reinterpret_cast<LPBYTE>(&existing), &cb) == ERROR_SUCCESS &&
                         type == REG_DWORD);
+    DWORD existingWin8 = 0, w8Type = 0, w8Cb = sizeof(existingWin8);
+    bool hasWin8 = (RegQueryValueExW(hk, L"Win8DpiScaling", nullptr, &w8Type,
+                                     reinterpret_cast<LPBYTE>(&existingWin8), &w8Cb) == ERROR_SUCCESS &&
+                    w8Type == REG_DWORD);
     DWORD dwDpi = (DWORD)dpi;
     DWORD dwWin8 = (dpi != 96) ? 1u : 0u;
     bool ok = true;
-    if (!hasExisting || existing != dwDpi) {
+    if (!hasExisting || existing != dwDpi || !hasWin8 || existingWin8 != dwWin8) {
         LONG w1 = RegSetValueExW(hk, L"LogPixels", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwDpi), sizeof(dwDpi));
         RegSetValueExW(hk, L"Win8DpiScaling", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dwWin8), sizeof(dwWin8));
         ok = (w1 == ERROR_SUCCESS);
@@ -591,10 +677,14 @@ bool WriteDpiToUserHive(HKEY hUserRoot, int dpi, bool& outChanged) {
 std::wstring GetProgramDataVagDir();
 
 bool ApplyPreLogonDpiFromSmbios() {
+    if (!HasVistaKernelCurrentOs()) {
+        return true;
+    }
     int desiredDpi = ReadSmbiosDesiredDpi();
     if (desiredDpi != 96 && desiredDpi != 120 && desiredDpi != 144 && desiredDpi != 192) {
         return true;
     }
+    desiredDpi = ClampDpiForCurrentOs(desiredDpi);
     EnablePrivilegeByName(SE_BACKUP_NAME);
     EnablePrivilegeByName(SE_RESTORE_NAME);
 
@@ -725,6 +815,190 @@ bool RunPreLogonDpiService() {
     return StartServiceCtrlDispatcherW(table) != FALSE;
 }
 
+bool ApplyWellKnownProgramDataAcl(const std::wstring& dirPath) {
+    // Well-Known SIDs (OS-language independent, works on XP SP3 -> Win10 22H2):
+    // SY = LocalSystem (Full), BA = Builtin Administrators (Full), BU = Builtin Users (Modify: 0x1301bf)
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)",
+            SDDL_REVISION_1, &sd, nullptr) || !sd) {
+        return false;
+    }
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    PACL dacl = nullptr;
+    bool ok = false;
+    if (GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) && daclPresent && dacl) {
+        DWORD rc = SetNamedSecurityInfoW(
+            const_cast<LPWSTR>(dirPath.c_str()), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, dacl, nullptr);
+        ok = (rc == ERROR_SUCCESS);
+    }
+    LocalFree(sd);
+    return ok;
+}
+
+static SERVICE_STATUS_HANDLE g_agentServiceStatusHandle = nullptr;
+static const wchar_t* const kGlobalInteractiveMutexName = L"Global\\VAGGuestAgentInteractiveMutex";
+static const wchar_t* const kGlobalYieldEventName = L"Global\\VAGGuestAgentYieldToInteractive";
+static HANDLE g_interactiveMutex = nullptr;
+static HANDLE g_yieldToInteractiveEvent = nullptr;
+static bool g_ownsInteractiveMutex = false;
+static std::atomic<uint64_t> g_stageTmpSeq{0};
+
+PSECURITY_DESCRIPTOR CreateCrossSessionSyncSd(const wchar_t* daclSddl) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    std::wstring withMic = std::wstring(daclSddl) + L"S:(ML;;NW;;;ME)";
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(withMic.c_str(), SDDL_REVISION_1, &sd, nullptr) && sd) {
+        return sd;
+    }
+    sd = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(daclSddl, SDDL_REVISION_1, &sd, nullptr) && sd) {
+        return sd;
+    }
+    return nullptr;
+}
+
+HANDLE CreateOrOpenGlobalInteractiveMutex(bool createIfMissing) {
+    HANDLE h = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, kGlobalInteractiveMutexName);
+    if (h || !createIfMissing) return h;
+    PSECURITY_DESCRIPTOR sd = CreateCrossSessionSyncSd(L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;AU)");
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    h = CreateMutexW(sd ? &sa : nullptr, FALSE, kGlobalInteractiveMutexName);
+    if (sd) LocalFree(sd);
+    return h;
+}
+
+HANDLE CreateOrOpenGlobalYieldEvent(bool createIfMissing) {
+    HANDLE h = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, kGlobalYieldEventName);
+    if (h || !createIfMissing) return h;
+    PSECURITY_DESCRIPTOR sd = CreateCrossSessionSyncSd(L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;AU)");
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    h = CreateEventW(sd ? &sa : nullptr, TRUE, FALSE, kGlobalYieldEventName);
+    if (sd) LocalFree(sd);
+    return h;
+}
+
+// Called exclusively on the interactive agent's Com2TransportLoop thread (Win32 mutex thread affinity).
+void AcquireInteractiveCom2Priority() {
+    if (!g_interactiveMutex) {
+        g_interactiveMutex = CreateOrOpenGlobalInteractiveMutex(true);
+    }
+    if (g_interactiveMutex && !g_ownsInteractiveMutex) {
+        DWORD w = WaitForSingleObject(g_interactiveMutex, 100);
+        if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
+            g_ownsInteractiveMutex = true;
+        }
+    }
+    if (!g_yieldToInteractiveEvent) {
+        g_yieldToInteractiveEvent = CreateOrOpenGlobalYieldEvent(true);
+    }
+    if (g_ownsInteractiveMutex && g_yieldToInteractiveEvent) {
+        SetEvent(g_yieldToInteractiveEvent);
+    }
+}
+
+// Called exclusively on the interactive agent's Com2TransportLoop thread AFTER closing COM2.
+void ReleaseInteractiveCom2Priority() {
+    if (g_yieldToInteractiveEvent) {
+        if (g_ownsInteractiveMutex) ResetEvent(g_yieldToInteractiveEvent);
+        CloseHandle(g_yieldToInteractiveEvent);
+        g_yieldToInteractiveEvent = nullptr;
+    }
+    if (g_interactiveMutex) {
+        if (g_ownsInteractiveMutex) {
+            ReleaseMutex(g_interactiveMutex);
+            g_ownsInteractiveMutex = false;
+        }
+        CloseHandle(g_interactiveMutex);
+        g_interactiveMutex = nullptr;
+    }
+}
+
+void Com2TransportLoop();
+bool IsDevRpcEnabled();
+void DevExecServicePipeLoop();
+
+VOID WINAPI AgentServiceCtrlHandler(DWORD ctrlCode) {
+    if ((ctrlCode == SERVICE_CONTROL_STOP || ctrlCode == SERVICE_CONTROL_SHUTDOWN) && g_agentServiceStatusHandle) {
+        SERVICE_STATUS st = {};
+        st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+        st.dwCurrentState = SERVICE_STOP_PENDING;
+        st.dwWaitHint = 5000;
+        SetServiceStatus(g_agentServiceStatusHandle, &st);
+        g_stopping.store(true);
+        if (g_stopEvent) SetEvent(g_stopEvent);
+    }
+}
+
+VOID WINAPI AgentServiceMain(DWORD, LPWSTR*) {
+    g_agentServiceStatusHandle = RegisterServiceCtrlHandlerW(L"VAGGuestAgentService", AgentServiceCtrlHandler);
+    if (!g_agentServiceStatusHandle) return;
+
+    SERVICE_STATUS st = {};
+    st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    st.dwCurrentState = SERVICE_START_PENDING;
+    st.dwWaitHint = 5000;
+    SetServiceStatus(g_agentServiceStatusHandle, &st);
+
+    g_serviceMode.store(true);
+    std::wstring dataDir = GetProgramDataVagDir();
+    SHCreateDirectoryExW(nullptr, dataDir.c_str(), nullptr);
+    ApplyWellKnownProgramDataAcl(dataDir);
+    ApplyPreLogonDpiFromSmbios();
+
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    WSADATA wsa = {};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    g_sendEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_interactiveMutex = CreateOrOpenGlobalInteractiveMutex(true);
+    g_yieldToInteractiveEvent = CreateOrOpenGlobalYieldEvent(true);
+    g_stopping.store(false);
+
+    st.dwCurrentState = SERVICE_RUNNING;
+    st.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    st.dwWaitHint = 0;
+    SetServiceStatus(g_agentServiceStatusHandle, &st);
+
+    std::thread devPipeThread;
+    if (IsDevRpcEnabled()) {
+        devPipeThread = std::thread(DevExecServicePipeLoop);
+    }
+
+    Com2TransportLoop();
+
+    if (devPipeThread.joinable()) devPipeThread.join();
+
+    if (g_yieldToInteractiveEvent) { CloseHandle(g_yieldToInteractiveEvent); g_yieldToInteractiveEvent = nullptr; }
+    if (g_interactiveMutex) { CloseHandle(g_interactiveMutex); g_interactiveMutex = nullptr; }
+    if (g_sendEvent) { CloseHandle(g_sendEvent); g_sendEvent = nullptr; }
+    if (g_stopEvent) { CloseHandle(g_stopEvent); g_stopEvent = nullptr; }
+    WSACleanup();
+    CoUninitialize();
+
+    st.dwCurrentState = SERVICE_STOPPED;
+    st.dwControlsAccepted = 0;
+    st.dwWin32ExitCode = NO_ERROR;
+    SetServiceStatus(g_agentServiceStatusHandle, &st);
+}
+
+bool RunAgentService() {
+    wchar_t svcName[] = L"VAGGuestAgentService";
+    SERVICE_TABLE_ENTRYW table[] = {
+        {svcName, AgentServiceMain},
+        {nullptr, nullptr}
+    };
+    return StartServiceCtrlDispatcherW(table) != FALSE;
+}
+
 bool Is64BitWindows() {
 #if defined(_WIN64)
     return true;
@@ -745,41 +1019,86 @@ struct WindowsNTVersion {
     DWORD major = 0;
     DWORD minor = 0;
     DWORD build = 0;
+    WORD  servicePackMajor = 0;
+    BYTE  productType = VER_NT_WORKSTATION;
     std::string versionString;
 };
 
-WindowsNTVersion GetWindowsNTVersion() {
-    static WindowsNTVersion cached;
-    static bool initialized = false;
-    if (initialized) return cached;
+bool HasVistaKernel(const WindowsNTVersion& nt) {
+    // Longhorn pre-reset (6.0.3683..4093) uses XPDM / pre-Vista kernel; post-reset >= 5219 introduces Vista+ subsystems.
+    return nt.major > 6 || (nt.major == 6 && (nt.minor > 0 || nt.build >= 5219));
+}
 
-    OSVERSIONINFOW osv = {};
-    osv.dwOSVersionInfoSize = sizeof(osv);
-    bool got = false;
-    HMODULE hNtDll = GetModuleHandleW(L"ntdll.dll");
-    if (hNtDll) {
-        typedef LONG(WINAPI* PFN_RtlGetVersion)(OSVERSIONINFOW*);
-        auto fn = reinterpret_cast<PFN_RtlGetVersion>(GetProcAddress(hNtDll, "RtlGetVersion"));
-        if (fn && fn(&osv) == 0) {
-            got = true;
+bool IsLegacyTlsOs(const WindowsNTVersion& nt) {
+    // Vista RTM+ / Server 2008 (6.0 >= 6000) and Win7 / Server 2008 R2 (6.1) need Schannel/WinHTTP TLS 1.2 opt-in.
+    return (nt.major == 6 && nt.minor == 0 && nt.build >= 6000) || (nt.major == 6 && nt.minor == 1);
+}
+
+WindowsNTVersion GetWindowsNTVersion() {
+    static const WindowsNTVersion cached = []() {
+        WindowsNTVersion v;
+        OSVERSIONINFOEXW osvx = {};
+        osvx.dwOSVersionInfoSize = sizeof(osvx);
+        bool got = false;
+        HMODULE hNtDll = GetModuleHandleW(L"ntdll.dll");
+        if (hNtDll) {
+            typedef LONG(WINAPI* PFN_RtlGetVersionEx)(OSVERSIONINFOEXW*);
+            auto fn = reinterpret_cast<PFN_RtlGetVersionEx>(GetProcAddress(hNtDll, "RtlGetVersion"));
+            if (fn) {
+                if (fn(&osvx) == 0) {
+                    got = true;
+                } else {
+                    osvx.dwOSVersionInfoSize = sizeof(OSVERSIONINFOW);
+                    if (fn(&osvx) == 0) {
+                        got = true;
+                        osvx.wProductType = VER_NT_WORKSTATION;
+                    }
+                }
+            }
         }
-    }
-    if (!got) {
+        if (!got) {
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-        GetVersionExW(&osv);
+            osvx.dwOSVersionInfoSize = sizeof(osvx);
+            if (!GetVersionExW(reinterpret_cast<OSVERSIONINFOW*>(&osvx))) {
+                osvx.dwOSVersionInfoSize = sizeof(OSVERSIONINFOW);
+                GetVersionExW(reinterpret_cast<OSVERSIONINFOW*>(&osvx));
+                osvx.wProductType = VER_NT_WORKSTATION;
+            }
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
-    }
-    cached.major = osv.dwMajorVersion;
-    cached.minor = osv.dwMinorVersion;
-    cached.build = osv.dwBuildNumber;
-    cached.versionString = std::to_string(cached.major) + "." + std::to_string(cached.minor);
-    initialized = true;
+        }
+        v.major = osvx.dwMajorVersion;
+        v.minor = osvx.dwMinorVersion;
+        v.build = osvx.dwBuildNumber;
+        v.servicePackMajor = osvx.wServicePackMajor;
+        v.productType = osvx.wProductType ? osvx.wProductType : VER_NT_WORKSTATION;
+        v.versionString = std::to_string(v.major) + "." + std::to_string(v.minor);
+        return v;
+    }();
     return cached;
+}
+
+bool HasVistaKernelCurrentOs() {
+    return HasVistaKernel(GetWindowsNTVersion());
+}
+
+// Mirror canonical Windows DPI capability milestones (VIMWindowsProfiles.h):
+//   - Pre-WDDM (< 6000: XP / Win2k): 96 DPI (100%)
+//   - WDDM 1.0..1.2 (6000..9599: Vista / Win7 / Win8.0): cap at 144 DPI (150%)
+//   - WDDM 1.3+ HiDPI (>= 9600: Win8.1 / Win10 / Win11+): full 192 DPI (200%)
+int ClampDpiForCurrentOs(int dpi) {
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    bool isWddm = (nt.major > 6) || (nt.major == 6 && (nt.minor > 0 || nt.build >= 6000));
+    if (!isWddm) return 96;
+    bool supports200 = (nt.major >= 10) || (nt.major == 6 && (nt.minor > 3 || (nt.minor == 3 && nt.build >= 9600)));
+    int maxDpi = supports200 ? 192 : 144;
+    if (dpi > maxDpi) return maxDpi;
+    if (dpi != 96 && dpi != 120 && dpi != 144 && dpi != 192) return 96;
+    return dpi;
 }
 
 std::wstring GetNativeSystem32Path(const wchar_t* leaf) {
@@ -1062,6 +1381,69 @@ bool RunHiddenProcessAndWait(const std::wstring& commandLine, DWORD timeoutMs, D
     return waitRc == WAIT_OBJECT_0;
 }
 
+std::string FormatOsFriendlyName(const WindowsNTVersion& nt) {
+    const bool isServer = (nt.productType != VER_NT_WORKSTATION);
+    if (nt.major == 5) {
+        if (nt.minor == 0) return isServer ? "Windows 2000 Server" : "Windows 2000";
+        if (nt.minor == 1) return (nt.build < 2600) ? "Windows Whistler Preview" : "Windows XP";
+        if (nt.minor == 2) return isServer ? "Windows Server 2003" : "Windows XP x64";
+    }
+    if (nt.major == 6) {
+        if (nt.minor == 0) {
+            if (nt.build < 5000) return "Windows Longhorn (Pre-Reset)";
+            if (nt.build < 6000) return "Windows Longhorn / Vista Preview";
+            return isServer ? "Windows Server 2008" : "Windows Vista";
+        }
+        if (nt.minor == 1) {
+            if (nt.build < 7600) return "Windows 7 Preview";
+            return isServer ? "Windows Server 2008 R2" : "Windows 7";
+        }
+        if (nt.minor == 2) {
+            if (nt.build < 9200) return "Windows 8 Preview";
+            return isServer ? "Windows Server 2012" : "Windows 8";
+        }
+        if (nt.minor == 3) {
+            if (nt.build < 9600) return "Windows 8.1 Preview";
+            return isServer ? "Windows Server 2012 R2" : "Windows 8.1";
+        }
+        if (nt.minor == 4) {
+            return "Windows 10 Technical Preview (NT 6.4)";
+        }
+    }
+    if (nt.major == 10 && nt.minor == 0) {
+        if (nt.build < 10240) return "Windows 10 Technical Preview";
+        if (isServer) {
+            if (nt.build >= 26000) return "Windows Server 2025";
+            if (nt.build >= 20348) return "Windows Server 2022";
+            if (nt.build >= 17763) return "Windows Server 2019";
+            return "Windows Server 2016";
+        }
+        if (nt.build >= 21996) return "Windows 11";
+        return "Windows 10";
+    }
+    return "Windows NT " + nt.versionString + " (Build " + std::to_string(nt.build) + ")";
+}
+
+bool IsDevRpcEnabled() {
+    if (g_devRpcCliFlag.load()) return true;
+    // Production-safe dual gate: requires BOTH HKLM registry opt-in AND ProgramData marker file.
+    HKEY hKey = nullptr;
+    DWORD val = 0, type = 0, cb = sizeof(val);
+    bool regOk = false;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VirtualAeroGlass\\DevHarness", 0,
+                      KEY_READ | Native64RegFlag(), &hKey) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(hKey, L"EnableDevRpc", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD && val == 1) {
+            regOk = true;
+        }
+        RegCloseKey(hKey);
+    }
+    if (!regOk) return false;
+    std::wstring marker = GetProgramDataVagDir() + L"\\dev_harness.enabled";
+    DWORD attr = GetFileAttributesW(marker.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 std::string ReadInstalledDisplayDriverVersion();
 
 std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
@@ -1073,24 +1455,30 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     int activeDpi = ReadActiveSessionDpi();
     std::string drvVer = ReadInstalledDisplayDriverVersion();
     WindowsNTVersion nt = GetWindowsNTVersion();
-    bool tls12 = IsTls12Enabled();
-    bool kb7 = IsKB3140245Present(forceKbRefresh);
-    bool kbVista = IsKB4019276Present(false);
+    bool isVistaPlus = HasVistaKernel(nt);
+    bool tls12 = isVistaPlus ? IsTls12Enabled() : false;
+    bool kb7 = IsLegacyTlsOs(nt) ? IsKB3140245Present(forceKbRefresh) : false;
+    bool kbVista = IsLegacyTlsOs(nt) ? IsKB4019276Present(false) : false;
     std::string certBundleVer = ReadRootCertBundleVersion();
-    bool tlsReboot = IsTlsRebootPending();
+    bool tlsReboot = isVistaPlus ? IsTlsRebootPending() : false;
     bool installerRunning = IsGuestToolsInstallerRunning();
+    bool svcMode = g_serviceMode.load();
+    bool devRpc = IsDevRpcEnabled();
+    const char* osArch = Is64BitWindows() ? "x64" : "x86";
+    const char* osProductType = (nt.productType != VER_NT_WORKSTATION) ? "server" : "workstation";
 
     std::string sig;
     for (const auto& ip : ips) { sig += ip; sig.push_back(','); }
     sig += "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + drive +
            "|" + std::to_string(dpi) + "/" + std::to_string(activeDpi) +
            "|" + drvVer +
-           "|" + nt.versionString + "." + std::to_string(nt.build) +
+           "|" + nt.versionString + "." + std::to_string(nt.build) + "/" + osArch +
            "|" + (tls12 ? "1" : "0") +
            "|" + (kb7 ? "1" : "0") + (kbVista ? "1" : "0") +
            "|" + certBundleVer +
            "|" + (tlsReboot ? "1" : "0") +
-           "|" + (installerRunning ? "1" : "0");
+           "|" + (installerRunning ? "1" : "0") +
+           "|" + (svcMode ? "1" : "0") + (devRpc ? "1" : "0");
     outChanged = (sig != g_lastStatusSignature);
     if (outChanged) g_lastStatusSignature = sig;
 
@@ -1105,8 +1493,16 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     j += ",\"activeDpi\":" + std::to_string(activeDpi);
     j += ",\"agentVersion\":" + JsonEscape(kAgentVersion);
     j += ",\"driverVersion\":" + JsonEscape(drvVer);
+    j += ",\"os\":" + JsonEscape(FormatOsFriendlyName(nt));
     j += ",\"osVersion\":" + JsonEscape(nt.versionString);
+    j += ",\"osMajor\":" + std::to_string(nt.major);
+    j += ",\"osMinor\":" + std::to_string(nt.minor);
     j += ",\"osBuild\":" + std::to_string(nt.build);
+    j += ",\"osServicePack\":" + std::to_string(nt.servicePackMajor);
+    j += ",\"osProductType\":" + JsonEscape(osProductType);
+    j += ",\"osArch\":" + JsonEscape(osArch);
+    j += ",\"serviceMode\":" + std::string(svcMode ? "true" : "false");
+    j += ",\"devRpcEnabled\":" + std::string(devRpc ? "true" : "false");
     j += ",\"tls12Enabled\":" + std::string(tls12 ? "true" : "false");
     j += ",\"tls12RegistryEnabled\":" + std::string(tls12 ? "true" : "false");
     j += ",\"kb3140245Present\":" + std::string(kb7 ? "true" : "false");
@@ -1177,20 +1573,19 @@ void SendHelloAndStatus() {
     GetUserNameW(user, &uLen);
 
     WindowsNTVersion nt = GetWindowsNTVersion();
-    std::string osName = "Windows";
-    if (nt.major == 6 && nt.minor == 1) osName = "Windows 7";
-    else if (nt.major == 6 && nt.minor == 0) osName = "Windows Vista";
-    else if (nt.major >= 10) osName = "Windows 10/11";
-    else if (nt.major == 6) osName = "Windows 8";
+    std::string osName = FormatOsFriendlyName(nt);
+    const char* osArch = Is64BitWindows() ? "x64" : "x86";
+    const char* osProductType = (nt.productType != VER_NT_WORKSTATION) ? "server" : "workstation";
+    bool isVistaPlus = HasVistaKernel(nt);
 
     std::string drvVer = ReadInstalledDisplayDriverVersion();
     int dpi = ReadGuestDpi();
     int activeDpi = ReadActiveSessionDpi();
-    bool tls12 = IsTls12Enabled();
-    bool kb7 = IsKB3140245Present(true);
-    bool kbVista = IsKB4019276Present(false);
+    bool tls12 = isVistaPlus ? IsTls12Enabled() : false;
+    bool kb7 = IsLegacyTlsOs(nt) ? IsKB3140245Present(true) : false;
+    bool kbVista = IsLegacyTlsOs(nt) ? IsKB4019276Present(false) : false;
     std::string certBundleVer = ReadRootCertBundleVersion();
-    bool tlsReboot = IsTlsRebootPending();
+    bool tlsReboot = isVistaPlus ? IsTlsRebootPending() : false;
     bool installerRunning = IsGuestToolsInstallerRunning();
 
     std::string hello = "{\"type\":\"hello\",\"protocol\":1,\"version\":" +
@@ -1198,7 +1593,14 @@ void SendHelloAndStatus() {
         ",\"driverVersion\":" + JsonEscape(drvVer) +
         ",\"os\":" + JsonEscape(osName) +
         ",\"osVersion\":" + JsonEscape(nt.versionString) +
+        ",\"osMajor\":" + std::to_string(nt.major) +
+        ",\"osMinor\":" + std::to_string(nt.minor) +
         ",\"osBuild\":" + std::to_string(nt.build) +
+        ",\"osServicePack\":" + std::to_string(nt.servicePackMajor) +
+        ",\"osProductType\":" + JsonEscape(osProductType) +
+        ",\"osArch\":" + JsonEscape(osArch) +
+        ",\"serviceMode\":" + std::string(g_serviceMode.load() ? "true" : "false") +
+        ",\"devRpcEnabled\":" + std::string(IsDevRpcEnabled() ? "true" : "false") +
         ",\"hostname\":" + JsonEscape(WideToUtf8(host)) +
         ",\"user\":" + JsonEscape(WideToUtf8(user)) +
         ",\"dpi\":" + std::to_string(dpi) +
@@ -1234,6 +1636,7 @@ bool GetPngEncoderClsid(CLSID& clsidOut) {
 }
 
 bool EncodeDibToPng(const uint8_t* dibBytes, size_t dibSize, std::vector<uint8_t>& pngOut) {
+    if (!g_gdiplusReady.load()) return false;
     if (dibSize < sizeof(BITMAPINFOHEADER)) return false;
     const auto* bih = reinterpret_cast<const BITMAPINFOHEADER*>(dibBytes);
     if (bih->biSize < sizeof(BITMAPINFOHEADER) || bih->biSize > dibSize) return false;
@@ -1374,7 +1777,8 @@ void ApplyHostClipboardOnWindowThread(HWND hwnd, ClipboardApplyPayload* payload)
                     }
                 }
             }
-            // Convert PNG to bottom-up 32bpp CF_DIB for universal Win7 app compatibility (Paint, WordPad, etc.)
+            // Convert PNG to bottom-up 32bpp CF_DIB for universal Windows app compatibility (Paint, WordPad, etc.)
+            if (g_gdiplusReady.load()) {
             HGLOBAL hSrc = GlobalAlloc(GMEM_MOVEABLE, payload->pngData.size());
             if (hSrc) {
                 void* pSrc = GlobalLock(hSrc);
@@ -1425,6 +1829,7 @@ void ApplyHostClipboardOnWindowThread(HWND hwnd, ClipboardApplyPayload* payload)
                 } else {
                     GlobalFree(hSrc);
                 }
+            }
             }
         }
         CloseClipboard();
@@ -1803,6 +2208,7 @@ void HandleSetDpi(int dpi) {
                        ",\"signOutRequired\":false,\"error\":\"Unsupported DPI value (expected 96, 120, 144, or 192)\"}");
         return;
     }
+    dpi = ClampDpiForCurrentOs(dpi);
     HKEY hk = nullptr;
     LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, nullptr, 0,
                               KEY_SET_VALUE, nullptr, &hk, nullptr);
@@ -2773,6 +3179,942 @@ void HandleDropCancel(const std::string& dropId) {
     }
 }
 
+// ---------------- Gated Dev Harness RPC (OFF by default in production) ----------------
+
+std::string DecodeConsoleBytesToUtf8(const std::string& raw, std::string& outEncoding) {
+    if (raw.empty()) {
+        outEncoding = "utf8";
+        return "";
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wlen > 0) {
+        outEncoding = "utf8";
+        return raw;
+    }
+    UINT cp = GetOEMCP();
+    wlen = MultiByteToWideChar(cp, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wlen <= 0) {
+        cp = CP_ACP;
+        wlen = MultiByteToWideChar(cp, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    }
+    if (wlen <= 0) {
+        outEncoding = "raw";
+        return raw;
+    }
+    std::wstring w(wlen, L'\0');
+    MultiByteToWideChar(cp, 0, raw.data(), (int)raw.size(), &w[0], wlen);
+    outEncoding = "oem";
+    return WideToUtf8(w);
+}
+
+struct Sha256Ctx {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t data[64];
+    size_t datalen;
+
+    void Init() {
+        datalen = 0;
+        bitlen = 0;
+        state[0] = 0x6a09e667u; state[1] = 0xbb67ae85u; state[2] = 0x3c6ef372u; state[3] = 0xa54ff53au;
+        state[4] = 0x510e527fu; state[5] = 0x9b05688cu; state[6] = 0x1f83d9abu; state[7] = 0x5be0cd19u;
+    }
+
+    static inline uint32_t Rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+    void Transform() {
+        static const uint32_t k[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+        };
+        uint32_t m[64];
+        for (int i = 0, j = 0; i < 16; ++i, j += 4) {
+            m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j + 1] << 16) |
+                   ((uint32_t)data[j + 2] << 8) | ((uint32_t)data[j + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = Rotr(m[i - 15], 7) ^ Rotr(m[i - 15], 18) ^ (m[i - 15] >> 3);
+            uint32_t s1 = Rotr(m[i - 2], 17) ^ Rotr(m[i - 2], 19) ^ (m[i - 2] >> 10);
+            m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t s1 = Rotr(e, 6) ^ Rotr(e, 11) ^ Rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + s1 + ch + k[i] + m[i];
+            uint32_t s0 = Rotr(a, 2) ^ Rotr(a, 13) ^ Rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = s0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+
+    void Update(const uint8_t* bytes, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            data[datalen++] = bytes[i];
+            if (datalen == 64) {
+                Transform();
+                bitlen += 512;
+                datalen = 0;
+            }
+        }
+    }
+
+    std::string FinalHex() {
+        size_t i = datalen;
+        if (datalen < 56) {
+            data[i++] = 0x80;
+            while (i < 56) data[i++] = 0x00;
+        } else {
+            data[i++] = 0x80;
+            while (i < 64) data[i++] = 0x00;
+            Transform();
+            memset(data, 0, 56);
+        }
+        bitlen += (uint64_t)datalen * 8ULL;
+        for (int k = 0; k < 8; ++k) {
+            data[63 - k] = (uint8_t)((bitlen >> (k * 8)) & 0xFFu);
+        }
+        Transform();
+        static const char hex[] = "0123456789abcdef";
+        std::string out(64, '0');
+        for (int w = 0; w < 8; ++w) {
+            for (int b = 0; b < 4; ++b) {
+                uint8_t byteVal = (uint8_t)((state[w] >> (24 - b * 8)) & 0xFFu);
+                out[(w * 4 + b) * 2] = hex[byteVal >> 4];
+                out[(w * 4 + b) * 2 + 1] = hex[byteVal & 0x0Fu];
+            }
+        }
+        return out;
+    }
+};
+
+void ReadPipeToStringBounded(HANDLE hPipe, std::string* out, size_t maxBytes) {
+    char buf[4096];
+    DWORD readBytes = 0;
+    while (ReadFile(hPipe, buf, sizeof(buf), &readBytes, nullptr) && readBytes > 0) {
+        if (out->size() < maxBytes) {
+            size_t take = std::min<size_t>((size_t)readBytes, maxBytes - out->size());
+            out->append(buf, take);
+        }
+    }
+}
+
+struct CapturedProcessResult {
+    bool started = false;
+    DWORD startError = 0;
+    bool timedOut = false;
+    DWORD exitCode = 1;
+    std::string rawOut;
+    std::string rawErr;
+};
+
+CapturedProcessResult RunCapturedProcessWithJob(
+    const std::wstring& commandLine,
+    const std::wstring& cwd,
+    DWORD timeoutMs,
+    bool mergeStderrToStdout,
+    size_t maxPipeBytes) {
+    CapturedProcessResult res;
+    if (commandLine.empty()) {
+        res.startError = ERROR_INVALID_PARAMETER;
+        return res;
+    }
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE outRd = nullptr, outWr = nullptr, errRd = nullptr, errWr = nullptr;
+    if (!CreatePipe(&outRd, &outWr, &sa, 0)) {
+        res.startError = GetLastError();
+        return res;
+    }
+    SetHandleInformation(outRd, HANDLE_FLAG_INHERIT, 0);
+    if (!mergeStderrToStdout) {
+        if (!CreatePipe(&errRd, &errWr, &sa, 0)) {
+            res.startError = GetLastError();
+            CloseHandle(outRd);
+            CloseHandle(outWr);
+            return res;
+        }
+        SetHandleInformation(errRd, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
+
+    // Bind stdin to a closed anonymous pipe (FILE_TYPE_PIPE -> immediate EOF)
+    // so .NET / PowerShell children see Console.IsInputRedirected == true and
+    // never hang (L"NUL" reports FILE_TYPE_CHAR, which still blocks bare
+    // `powershell -Command ...` without `-InputFormat None` / piped stdin).
+    HANDLE hStdinIn = INVALID_HANDLE_VALUE;
+    HANDLE hStdinWr = nullptr;
+    if (CreatePipe(&hStdinIn, &hStdinWr, &sa, 0)) {
+        SetHandleInformation(hStdinWr, HANDLE_FLAG_INHERIT, 0);
+        CloseHandle(hStdinWr);
+        hStdinWr = nullptr;
+    } else {
+        hStdinIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = outWr;
+    si.hStdError = mergeStderrToStdout ? outWr : errWr;
+    si.hStdInput = (hStdinIn != INVALID_HANDLE_VALUE) ? hStdinIn : INVALID_HANDLE_VALUE;
+
+    PROCESS_INFORMATION pi = {};
+    std::wstring mutableCmd = commandLine;
+    DWORD createFlags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (hJob ? CREATE_BREAKAWAY_FROM_JOB : 0);
+    BOOL started = CreateProcessW(
+        nullptr, &mutableCmd[0], nullptr, nullptr, TRUE, createFlags,
+        nullptr, cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
+    if (!started && (createFlags & CREATE_BREAKAWAY_FROM_JOB)) {
+        // Pre-Win8 parent jobs without BREAKAWAY_OK reject CREATE_BREAKAWAY_FROM_JOB; retry without it.
+        mutableCmd = commandLine;
+        started = CreateProcessW(
+            nullptr, &mutableCmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            nullptr, cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
+    }
+    if (hStdinIn != INVALID_HANDLE_VALUE) CloseHandle(hStdinIn);
+    CloseHandle(outWr);
+    if (errWr) CloseHandle(errWr);
+
+    if (!started) {
+        res.startError = GetLastError();
+        if (hJob) CloseHandle(hJob);
+        CloseHandle(outRd);
+        if (errRd) CloseHandle(errRd);
+        return res;
+    }
+
+    res.started = true;
+    bool inJob = false;
+    if (hJob) {
+        inJob = (AssignProcessToJobObject(hJob, pi.hProcess) != FALSE);
+    }
+    ResumeThread(pi.hThread);
+
+    std::thread tOut(ReadPipeToStringBounded, outRd, &res.rawOut, maxPipeBytes);
+    std::thread tErr;
+    if (errRd) {
+        tErr = std::thread(ReadPipeToStringBounded, errRd, &res.rawErr, maxPipeBytes);
+    }
+
+    DWORD waitRc = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (waitRc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &res.exitCode);
+    } else {
+        res.timedOut = true;
+        res.exitCode = 124;
+        if (inJob && hJob) {
+            TerminateJobObject(hJob, 124);
+        }
+        TerminateProcess(pi.hProcess, 124);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
+
+    // Closing hJob (KILL_ON_JOB_CLOSE) terminates any surviving detached grandchildren still
+    // holding inherited pipe handles so reader threads never deadlock in ReadFile.
+    if (hJob) CloseHandle(hJob);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (tOut.joinable()) tOut.join();
+    if (tErr.joinable()) tErr.join();
+    CloseHandle(outRd);
+    if (errRd) CloseHandle(errRd);
+    return res;
+}
+
+static const wchar_t* const kDevExecPipeName = L"\\\\.\\pipe\\VAGDevExecSvc";
+static constexpr DWORD kPipeRejectRemoteClientsFlag = 0x00000008u; // PIPE_REJECT_REMOTE_CLIENTS (Vista+)
+
+bool IsCurrentProcessElevated() {
+    if (g_serviceMode.load()) return true;
+    HANDLE hTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
+    bool elevated = false;
+    if (HasVistaKernel(GetWindowsNTVersion())) {
+        TOKEN_ELEVATION te = {};
+        DWORD retLen = 0;
+        if (GetTokenInformation(hTok, TokenElevation, &te, sizeof(te), &retLen)) {
+            elevated = (te.TokenIsElevated != 0);
+        }
+    } else {
+        // Pre-Vista (XP / Win2k): no UAC split tokens; check local Administrators membership.
+        SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+        PSID adminSid = nullptr;
+        if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                     DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminSid)) {
+            BOOL isMember = FALSE;
+            if (CheckTokenMembership(nullptr, adminSid, &isMember) && isMember) {
+                elevated = true;
+            }
+            FreeSid(adminSid);
+        }
+    }
+    CloseHandle(hTok);
+    return elevated;
+}
+
+std::string ExecuteDevExecJson(const std::string& id, const std::string& command, const std::string& cwd,
+                               bool shell, int64_t rawTimeoutMs) {
+    if (command.empty()) {
+        return "{\"type\":\"exec-result\",\"id\":" + JsonEscape(id) +
+               ",\"ok\":false,\"error\":\"Empty command\"}";
+    }
+    DWORD timeoutMs = 60000;
+    if (rawTimeoutMs > 0) {
+        timeoutMs = (rawTimeoutMs > 600000) ? 600000u : (DWORD)rawTimeoutMs;
+    }
+    static constexpr size_t kMaxPipeBytes = 256 * 1024;
+
+    std::wstring cmdW = Utf8ToWide(command);
+    if (shell) {
+        cmdW = L"\"" + GetNativeSystem32Path(L"cmd.exe") + L"\" /c " + cmdW;
+    }
+    std::wstring cwdW = cwd.empty() ? std::wstring() : Utf8ToWide(cwd);
+
+    CapturedProcessResult res = RunCapturedProcessWithJob(cmdW, cwdW, timeoutMs, false, kMaxPipeBytes);
+    if (!res.started) {
+        return "{\"type\":\"exec-result\",\"id\":" + JsonEscape(id) +
+               ",\"ok\":false,\"error\":\"CreateProcessW failed (" + std::to_string(res.startError) + ")\"}";
+    }
+
+    std::string encOut, encErr;
+    std::string utf8Out = DecodeConsoleBytesToUtf8(res.rawOut, encOut);
+    std::string utf8Err = DecodeConsoleBytesToUtf8(res.rawErr, encErr);
+
+    return "{\"type\":\"exec-result\",\"id\":" + JsonEscape(id) +
+           ",\"ok\":" + std::string(res.timedOut ? "false" : "true") +
+           ",\"exitCode\":" + std::to_string(res.exitCode) +
+           ",\"timedOut\":" + std::string(res.timedOut ? "true" : "false") +
+           ",\"stdoutEncoding\":" + JsonEscape(encOut) +
+           ",\"stderrEncoding\":" + JsonEscape(encErr) +
+           ",\"stdout\":" + JsonEscape(utf8Out) +
+           ",\"stderr\":" + JsonEscape(utf8Err) + "}";
+}
+
+bool ForwardDevRpcToElevatedService(const std::string& reqJsonLine, std::string& outRespLine, std::string& outErr) {
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 15; ++attempt) {
+        hPipe = CreateFileW(
+            kDevExecPipeName,
+            FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            nullptr);
+        if (hPipe != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(kDevExecPipeName, 200);
+            continue;
+        }
+        outErr = "Elevated DevExec service unavailable (VAGGuestAgentService pipe err=" + std::to_string(err) + ")";
+        return false;
+    }
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        outErr = "Elevated DevExec service busy/unavailable";
+        return false;
+    }
+
+    std::string wire = reqJsonLine;
+    if (wire.empty() || wire.back() != '\n') wire.push_back('\n');
+    size_t off = 0;
+    while (off < wire.size()) {
+        DWORD written = 0;
+        if (!WriteFile(hPipe, wire.data() + off, (DWORD)(wire.size() - off), &written, nullptr) || written == 0) {
+            DWORD err = GetLastError();
+            CloseHandle(hPipe);
+            outErr = "Write to elevated DevExec pipe failed (" + std::to_string(err) + ")";
+            return false;
+        }
+        off += written;
+    }
+    FlushFileBuffers(hPipe);
+
+    std::string resp;
+    char buf[4096];
+    static constexpr size_t kMaxPipeRespBytes = 1024 * 1024;
+    while (resp.size() < kMaxPipeRespBytes) {
+        DWORD got = 0;
+        if (!ReadFile(hPipe, buf, sizeof(buf), &got, nullptr) || got == 0) break;
+        resp.append(buf, got);
+        size_t nl = resp.find('\n');
+        if (nl != std::string::npos) {
+            resp.resize(nl);
+            break;
+        }
+    }
+    CloseHandle(hPipe);
+    if (!resp.empty() && resp.back() == '\r') resp.pop_back();
+    if (resp.empty()) {
+        outErr = "Empty response from elevated DevExec service";
+        return false;
+    }
+    outRespLine = std::move(resp);
+    return true;
+}
+
+void HandleDevExecWorker(std::string id, std::string command, std::string cwd, bool shell,
+                         bool elevated, int64_t rawTimeoutMs) {
+    if (elevated && !IsCurrentProcessElevated()) {
+        std::string req = "{\"type\":\"dev-exec\",\"id\":" + JsonEscape(id) +
+                          ",\"command\":" + JsonEscape(command) +
+                          ",\"cwd\":" + JsonEscape(cwd) +
+                          ",\"shell\":" + std::string(shell ? "true" : "false") +
+                          ",\"timeoutMs\":" + std::to_string(rawTimeoutMs) + "}";
+        std::string resp, err;
+        if (ForwardDevRpcToElevatedService(req, resp, err)) {
+            EnqueueMessage(resp);
+        } else {
+            EnqueueMessage("{\"type\":\"exec-result\",\"id\":" + JsonEscape(id) +
+                           ",\"ok\":false,\"error\":" + JsonEscape(err) + "}");
+        }
+        return;
+    }
+    EnqueueMessage(ExecuteDevExecJson(id, command, cwd, shell, rawTimeoutMs));
+}
+
+void HandleStageHttpWorker(std::string id, std::string urlUtf8, std::string destUtf8, std::string expectedSha256) {
+    std::wstring urlW = Utf8ToWide(urlUtf8);
+    std::wstring destW = Utf8ToWide(destUtf8);
+    URL_COMPONENTS uc = {};
+    wchar_t host[256] = {};
+    wchar_t path[2048] = {};
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 2048;
+    if (!WinHttpCrackUrl(urlW.c_str(), (DWORD)urlW.size(), 0, &uc) || !host[0] || destW.empty() ||
+        (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS)) {
+        EnqueueMessage("{\"type\":\"stage-result\",\"id\":" + JsonEscape(id) +
+                       ",\"ok\":false,\"error\":\"Invalid http/https url or dest\"}");
+        return;
+    }
+
+    HINTERNET hSession = WinHttpOpen(L"VAGGuestAgent/2.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (hSession) {
+        WinHttpSetTimeouts(hSession, 15000, 15000, 30000, 60000);
+    }
+    HINTERNET hConnect = hSession ? WinHttpConnect(hSession, host, uc.nPort, 0) : nullptr;
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hReq = hConnect ? WinHttpOpenRequest(hConnect, L"GET", path[0] ? path : L"/",
+                                                   nullptr, WINHTTP_NO_REFERER,
+                                                   WINHTTP_DEFAULT_ACCEPT_TYPES, flags) : nullptr;
+    bool ok = false;
+    std::string err;
+    uint64_t totalBytes = 0;
+    std::string actualSha;
+
+    if (!hReq) {
+        err = "WinHttp init failed (" + std::to_string(GetLastError()) + ")";
+    } else if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+               !WinHttpReceiveResponse(hReq, nullptr)) {
+        err = "WinHttp request failed (" + std::to_string(GetLastError()) + ")";
+    } else {
+        DWORD status = 0, statusSize = sizeof(status);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+        if (status < 200 || status >= 300) {
+            err = "HTTP " + std::to_string(status);
+        } else {
+            size_t slash = destW.rfind(L'\\');
+            if (slash != std::wstring::npos) EnsureDirectories(destW.substr(0, slash));
+            uint64_t tmpSeq = g_stageTmpSeq.fetch_add(1) + 1;
+            std::wstring tmpPath = destW + L".vagtmp." + std::to_wstring(GetCurrentProcessId()) +
+                                   L"." + std::to_wstring(tmpSeq);
+            HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile == INVALID_HANDLE_VALUE) {
+                err = "CreateFileW failed (" + std::to_string(GetLastError()) + ")";
+            } else {
+                Sha256Ctx sha;
+                sha.Init();
+                std::vector<uint8_t> buf(65536);
+                ok = true;
+                while (true) {
+                    DWORD avail = 0;
+                    if (!WinHttpQueryDataAvailable(hReq, &avail)) { err = "WinHttpQueryDataAvailable failed"; ok = false; break; }
+                    if (avail == 0) break;
+                    DWORD toRead = (DWORD)std::min<size_t>((size_t)avail, buf.size());
+                    DWORD readBytes = 0;
+                    if (!WinHttpReadData(hReq, buf.data(), toRead, &readBytes)) { err = "WinHttpReadData failed"; ok = false; break; }
+                    if (readBytes == 0) break;
+                    DWORD written = 0;
+                    if (!WriteFile(hFile, buf.data(), readBytes, &written, nullptr) || written != readBytes) {
+                        err = "WriteFile failed"; ok = false; break;
+                    }
+                    sha.Update(buf.data(), readBytes);
+                    totalBytes += written;
+                }
+                CloseHandle(hFile);
+                if (ok) {
+                    actualSha = sha.FinalHex();
+                    if (!expectedSha256.empty()) {
+                        std::string wantLow = expectedSha256;
+                        for (char& c : wantLow) c = (char)tolower((unsigned char)c);
+                        if (wantLow != actualSha) {
+                            ok = false;
+                            err = "SHA-256 mismatch (expected " + wantLow + ", got " + actualSha + ")";
+                        }
+                    }
+                }
+                if (ok) {
+                    if (!MoveFileExW(tmpPath.c_str(), destW.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        ok = false;
+                        err = "MoveFileExW failed (" + std::to_string(GetLastError()) + ")";
+                        DeleteFileW(tmpPath.c_str());
+                    }
+                } else {
+                    DeleteFileW(tmpPath.c_str());
+                }
+            }
+        }
+    }
+
+    if (hReq) WinHttpCloseHandle(hReq);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    if (hSession) WinHttpCloseHandle(hSession);
+
+    EnqueueMessage("{\"type\":\"stage-result\",\"id\":" + JsonEscape(id) +
+                   ",\"ok\":" + std::string(ok ? "true" : "false") +
+                   ",\"bytes\":" + std::to_string(totalBytes) +
+                   ",\"sha256\":" + JsonEscape(actualSha) +
+                   ",\"dest\":" + JsonEscape(destUtf8) +
+                   ",\"error\":" + JsonEscape(err) + "}");
+}
+
+void HandleQueryEventsWorker(std::string id, std::string logName, int maxCount) {
+    if (logName.empty()) logName = "System";
+    if (maxCount <= 0) maxCount = 20;
+    if (maxCount > 100) maxCount = 100;
+
+    HANDLE hLog = OpenEventLogW(nullptr, Utf8ToWide(logName).c_str());
+    if (!hLog) {
+        EnqueueMessage("{\"type\":\"events-result\",\"id\":" + JsonEscape(id) +
+                       ",\"ok\":false,\"error\":\"OpenEventLogW failed (" + std::to_string(GetLastError()) + ")\"}");
+        return;
+    }
+
+    std::vector<uint8_t> buf(64 * 1024);
+    std::string eventsJson = "[";
+    int collected = 0;
+    DWORD readBytes = 0, minBytes = 0;
+    while (collected < maxCount &&
+           ReadEventLogW(hLog, EVENTLOG_BACKWARDS_READ | EVENTLOG_SEQUENTIAL_READ, 0,
+                         buf.data(), (DWORD)buf.size(), &readBytes, &minBytes)) {
+        DWORD offset = 0;
+        while (offset + sizeof(EVENTLOGRECORD) <= readBytes && collected < maxCount) {
+            const auto* rec = reinterpret_cast<const EVENTLOGRECORD*>(buf.data() + offset);
+            if (rec->Length < sizeof(EVENTLOGRECORD) || offset + rec->Length > readBytes) break;
+            const wchar_t* srcW = reinterpret_cast<const wchar_t*>(buf.data() + offset + sizeof(EVENTLOGRECORD));
+            size_t maxChars = (rec->Length - sizeof(EVENTLOGRECORD)) / sizeof(wchar_t);
+            size_t srcLen = wcsnlen(srcW, maxChars);
+            std::string srcUtf8 = WideToUtf8(std::wstring(srcW, srcLen));
+            if (collected > 0) eventsJson.push_back(',');
+            eventsJson += "{\"record\":" + std::to_string(rec->RecordNumber) +
+                          ",\"eventId\":" + std::to_string(rec->EventID & 0xFFFFu) +
+                          ",\"type\":" + std::to_string(rec->EventType) +
+                          ",\"time\":" + std::to_string(rec->TimeGenerated) +
+                          ",\"source\":" + JsonEscape(srcUtf8) + "}";
+            ++collected;
+            offset += rec->Length;
+        }
+    }
+    eventsJson.push_back(']');
+    CloseEventLog(hLog);
+
+    EnqueueMessage("{\"type\":\"events-result\",\"id\":" + JsonEscape(id) +
+                   ",\"ok\":true,\"log\":" + JsonEscape(logName) +
+                   ",\"count\":" + std::to_string(collected) +
+                   ",\"events\":" + eventsJson + "}");
+}
+
+bool IsSafeQuotedWinPathUtf8(const std::string& s) {
+    if (s.empty() || s.size() > 32767) return false;
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == '"' || c == 0x7f) return false;
+    }
+    if (s.back() == '\\') return false;
+    return true;
+}
+
+std::string ExecuteInstallDriverJson(const std::string& id, const std::string& infUtf8, const std::string& certUtf8) {
+    if (!IsSafeQuotedWinPathUtf8(infUtf8)) {
+        return "{\"type\":\"install-driver-result\",\"id\":" + JsonEscape(id) +
+               ",\"ok\":false,\"error\":\"Invalid or missing inf path\"}";
+    }
+    if (!certUtf8.empty() && !IsSafeQuotedWinPathUtf8(certUtf8)) {
+        return "{\"type\":\"install-driver-result\",\"id\":" + JsonEscape(id) +
+               ",\"ok\":false,\"error\":\"Invalid cert path\"}";
+    }
+    if (!certUtf8.empty()) {
+        std::vector<uint8_t> raw;
+        if (ReadBinaryFile(Utf8ToWide(certUtf8), raw) && !raw.empty()) {
+            for (const wchar_t* storeName : {L"ROOT", L"TrustedPublisher"}) {
+                HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                                              CERT_SYSTEM_STORE_LOCAL_MACHINE, storeName);
+                if (st) {
+                    AddDerOrPemCertToStore(st, raw);
+                    CertCloseStore(st, 0);
+                }
+            }
+        }
+    }
+
+    std::wstring pnpUtil = GetNativeSystem32Path(L"pnputil.exe");
+    DWORD pnpAttr = GetFileAttributesW(pnpUtil.c_str());
+    bool hasPnpUtil = (pnpAttr != INVALID_FILE_ATTRIBUTES && !(pnpAttr & FILE_ATTRIBUTE_DIRECTORY));
+    std::wstring cmdW;
+    if (hasPnpUtil) {
+        cmdW = L"\"" + pnpUtil + L"\" -i -a \"" + Utf8ToWide(infUtf8) + L"\"";
+    } else {
+        cmdW = L"\"" + GetNativeSystem32Path(L"rundll32.exe") + L"\" setupapi.dll,InstallHinfSection DefaultInstall 132 \"" +
+               Utf8ToWide(infUtf8) + L"\"";
+    }
+
+    CapturedProcessResult res = RunCapturedProcessWithJob(cmdW, std::wstring(), 180000, true, 128 * 1024);
+    if (!res.started) {
+        return "{\"type\":\"install-driver-result\",\"id\":" + JsonEscape(id) +
+               ",\"ok\":false,\"error\":\"CreateProcessW failed (" + std::to_string(res.startError) + ")\"}";
+    }
+
+    std::string enc;
+    std::string utf8Out = DecodeConsoleBytesToUtf8(res.rawOut, enc);
+    bool ok = !res.timedOut && (res.exitCode == 0 || res.exitCode == 259 || res.exitCode == 3010);
+    bool needsReboot = !res.timedOut && (res.exitCode == 3010);
+    return "{\"type\":\"install-driver-result\",\"id\":" + JsonEscape(id) +
+           ",\"ok\":" + std::string(ok ? "true" : "false") +
+           ",\"exitCode\":" + std::to_string(res.exitCode) +
+           ",\"timedOut\":" + std::string(res.timedOut ? "true" : "false") +
+           ",\"needsReboot\":" + std::string(needsReboot ? "true" : "false") +
+           ",\"output\":" + JsonEscape(utf8Out) + "}";
+}
+
+void HandleInstallDriverWorker(std::string id, std::string infUtf8, std::string certUtf8, bool elevated) {
+    if (elevated && !IsCurrentProcessElevated()) {
+        std::string req = "{\"type\":\"install_driver\",\"id\":" + JsonEscape(id) +
+                          ",\"inf\":" + JsonEscape(infUtf8) +
+                          ",\"cert\":" + JsonEscape(certUtf8) + "}";
+        std::string resp, err;
+        if (ForwardDevRpcToElevatedService(req, resp, err)) {
+            EnqueueMessage(resp);
+        } else {
+            EnqueueMessage("{\"type\":\"install-driver-result\",\"id\":" + JsonEscape(id) +
+                           ",\"ok\":false,\"error\":" + JsonEscape(err) + "}");
+        }
+        return;
+    }
+    EnqueueMessage(ExecuteInstallDriverJson(id, infUtf8, certUtf8));
+}
+
+bool PipeReadChunkOverlapped(HANDLE hPipe, HANDLE hEv, void* buf, DWORD bufSize, DWORD timeoutMs, DWORD& outGot) {
+    outGot = 0;
+    ResetEvent(hEv);
+    OVERLAPPED ov = {};
+    ov.hEvent = hEv;
+    DWORD got = 0;
+    if (ReadFile(hPipe, buf, bufSize, &got, &ov)) {
+        outGot = got;
+        return got > 0;
+    }
+    if (GetLastError() != ERROR_IO_PENDING) return false;
+    HANDLE waits[2] = {hEv, g_stopEvent};
+    DWORD waitCount = g_stopEvent ? 2 : 1;
+    DWORD w = WaitForMultipleObjects(waitCount, waits, FALSE, timeoutMs);
+    if (w != WAIT_OBJECT_0) {
+        CancelIo(hPipe);
+        DWORD ignored = 0;
+        GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
+        return false;
+    }
+    if (!GetOverlappedResult(hPipe, &ov, &got, FALSE) || got == 0) return false;
+    outGot = got;
+    return true;
+}
+
+bool PipeWriteAllOverlapped(HANDLE hPipe, HANDLE hEv, const std::string& data, DWORD timeoutMs) {
+    size_t off = 0;
+    while (off < data.size()) {
+        ResetEvent(hEv);
+        OVERLAPPED ov = {};
+        ov.hEvent = hEv;
+        DWORD written = 0;
+        if (!WriteFile(hPipe, data.data() + off, (DWORD)(data.size() - off), &written, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING) return false;
+            HANDLE waits[2] = {hEv, g_stopEvent};
+            DWORD waitCount = g_stopEvent ? 2 : 1;
+            DWORD w = WaitForMultipleObjects(waitCount, waits, FALSE, timeoutMs);
+            if (w != WAIT_OBJECT_0) {
+                CancelIo(hPipe);
+                DWORD ignored = 0;
+                GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
+                return false;
+            }
+            if (!GetOverlappedResult(hPipe, &ov, &written, FALSE) || written == 0) return false;
+        }
+        off += written;
+    }
+    return true;
+}
+
+static std::atomic<int> g_devPipeActiveClients{0};
+
+bool VerifyDevPipeClientIdentity(HANDLE hPipe) {
+    HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+    if (!hK32) return false;
+    using GetNamedPipeClientProcessIdFn = BOOL (WINAPI*)(HANDLE, PULONG);
+    using QueryFullProcessImageNameWFn = BOOL (WINAPI*)(HANDLE, DWORD, LPWSTR, PDWORD);
+    auto pGetClientPid = reinterpret_cast<GetNamedPipeClientProcessIdFn>(
+        GetProcAddress(hK32, "GetNamedPipeClientProcessId"));
+    auto pQueryImageName = reinterpret_cast<QueryFullProcessImageNameWFn>(
+        GetProcAddress(hK32, "QueryFullProcessImageNameW"));
+    if (!pGetClientPid || !pQueryImageName) return false;
+
+    ULONG clientPid = 0;
+    if (!pGetClientPid(hPipe, &clientPid) || clientPid == 0) return false;
+
+    // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION (Vista+)
+    HANDLE hClient = OpenProcess(0x1000u, FALSE, clientPid);
+    if (!hClient) return false;
+
+    std::wstring clientPath(4096, L'\0');
+    DWORD clientLen = (DWORD)clientPath.size();
+    BOOL gotClient = pQueryImageName(hClient, 0, &clientPath[0], &clientLen);
+    CloseHandle(hClient);
+    if (!gotClient || clientLen == 0 || clientLen >= clientPath.size()) return false;
+    clientPath.resize(clientLen);
+
+    std::wstring selfPath(4096, L'\0');
+    DWORD selfLen = (DWORD)selfPath.size();
+    if (!pQueryImageName(GetCurrentProcess(), 0, &selfPath[0], &selfLen) ||
+        selfLen == 0 || selfLen >= selfPath.size()) {
+        return false;
+    }
+    selfPath.resize(selfLen);
+
+    return _wcsicmp(clientPath.c_str(), selfPath.c_str()) == 0;
+}
+
+HANDLE CreateHardenedDevExecPipeInstance(DWORD pipeMode, bool firstInstance) {
+    // Local-only dev-gated fail-closed DACL + Medium Mandatory Label:
+    // - SYSTEM & Administrators: GA (full control)
+    // - Interactive Users (IU): 0x0012018b (FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES),
+    //   explicitly omitting FILE_CREATE_PIPE_INSTANCE (0x0004) so non-admins cannot create rogue instances.
+    // - Medium integrity No-Write-Up (S:(ML;;NW;;;ME)) blocks Low-IL / AppContainer callers.
+    static const wchar_t* const kDevPipeSddl =
+        L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012018b;;;IU)S:(ML;;NW;;;ME)";
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            kDevPipeSddl, SDDL_REVISION_1, &sd, nullptr) || !sd) {
+        return INVALID_HANDLE_VALUE; // Fail closed: never fall back to a default/null DACL.
+    }
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if (firstInstance) {
+        openMode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    HANDLE hPipe = CreateNamedPipeW(
+        kDevExecPipeName,
+        openMode,
+        pipeMode,
+        8,
+        65536, 65536, 0,
+        &sa);
+    LocalFree(sd);
+    return hPipe;
+}
+
+void HandleDevPipeClient(HANDLE hPipe) {
+    // Authenticate caller image path BEFORE reading or writing a single byte.
+    if (!IsDevRpcEnabled() || !VerifyDevPipeClientIdentity(hPipe)) {
+        DisconnectNamedPipe(hPipe);
+        CloseHandle(hPipe);
+        return;
+    }
+    HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hEv) {
+        DisconnectNamedPipe(hPipe);
+        CloseHandle(hPipe);
+        return;
+    }
+    std::string req;
+    char buf[4096];
+    static constexpr size_t kMaxPipeReqBytes = 64 * 1024;
+    while (req.size() < kMaxPipeReqBytes) {
+        DWORD got = 0;
+        if (!PipeReadChunkOverlapped(hPipe, hEv, buf, sizeof(buf), 15000, got)) break;
+        req.append(buf, got);
+        size_t nl = req.find('\n');
+        if (nl != std::string::npos) {
+            req.resize(nl);
+            break;
+        }
+    }
+    if (!req.empty() && req.back() == '\r') req.pop_back();
+
+    std::string resp;
+    JsonValue msg;
+    JsonParser parser(req);
+    if (!IsDevRpcEnabled()) {
+        resp = "{\"type\":\"rpc-result\",\"ok\":false,\"error\":\"dev-rpc-disabled\"}";
+    } else if (!parser.Parse(msg) || msg.type != JsonValue::JObject) {
+        resp = "{\"type\":\"rpc-result\",\"ok\":false,\"error\":\"invalid-json\"}";
+    } else {
+        std::string type = msg.Str("type");
+        std::string id = msg.Str("id");
+        if (type == "exec" || type == "dev-exec") {
+            std::string cmd = msg.Str("command");
+            if (cmd.empty()) cmd = msg.Str("cmdLine");
+            resp = ExecuteDevExecJson(id, cmd, msg.Str("cwd"), msg.Bool("shell", true), msg.Int("timeoutMs", 60000));
+        } else if (type == "install_driver") {
+            resp = ExecuteInstallDriverJson(id, msg.Str("inf"), msg.Str("cert"));
+        } else {
+            resp = "{\"type\":\"rpc-result\",\"id\":" + JsonEscape(id) +
+                   ",\"ok\":false,\"error\":\"unsupported-elevated-rpc\"}";
+        }
+    }
+
+    resp.push_back('\n');
+    PipeWriteAllOverlapped(hPipe, hEv, resp, 30000);
+    FlushFileBuffers(hPipe);
+    CloseHandle(hEv);
+    DisconnectNamedPipe(hPipe);
+    CloseHandle(hPipe);
+}
+
+void DevExecServicePipeLoop() {
+    if (!HasVistaKernel(GetWindowsNTVersion())) {
+        // Pre-Vista (XP / Win2003): no UAC split token (interactive Admin runs elevated directly)
+        // and GetNamedPipeClientProcessId / QueryFullProcessImageNameW are Vista+ APIs.
+        return;
+    }
+    HANDLE hConnectEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hConnectEvent) return;
+    DWORD pipeMode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | kPipeRejectRemoteClientsFlag;
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    while (!g_stopping.load()) {
+        if (!IsDevRpcEnabled()) {
+            if (hPipe != INVALID_HANDLE_VALUE) {
+                CloseHandle(hPipe);
+                hPipe = INVALID_HANDLE_VALUE;
+            }
+            WaitForSingleObject(g_stopEvent, 2000);
+            continue;
+        }
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            bool firstInst = (g_devPipeActiveClients.load() == 0);
+            hPipe = CreateHardenedDevExecPipeInstance(pipeMode, firstInst);
+            if (hPipe == INVALID_HANDLE_VALUE) {
+                WaitForSingleObject(g_stopEvent, 1000);
+                continue;
+            }
+        }
+
+        ResetEvent(hConnectEvent);
+        OVERLAPPED ov = {};
+        ov.hEvent = hConnectEvent;
+        BOOL connected = ConnectNamedPipe(hPipe, &ov);
+        if (!connected) {
+            DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {hConnectEvent, g_stopEvent};
+                DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w == WAIT_OBJECT_0) {
+                    DWORD ignored = 0;
+                    connected = GetOverlappedResult(hPipe, &ov, &ignored, FALSE);
+                } else {
+                    CancelIo(hPipe);
+                    CloseHandle(hPipe);
+                    hPipe = INVALID_HANDLE_VALUE;
+                    break;
+                }
+            }
+        }
+        if (connected) {
+            HANDLE hNextPipe = IsDevRpcEnabled()
+                ? CreateHardenedDevExecPipeInstance(pipeMode, false)
+                : INVALID_HANDLE_VALUE;
+            HANDLE hClientPipe = hPipe;
+            hPipe = hNextPipe;
+            g_devPipeActiveClients.fetch_add(1);
+            std::thread([hClientPipe]() {
+                HandleDevPipeClient(hClientPipe);
+                g_devPipeActiveClients.fetch_sub(1);
+            }).detach();
+        } else {
+            CloseHandle(hPipe);
+            hPipe = INVALID_HANDLE_VALUE;
+        }
+    }
+    if (hPipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(hPipe);
+    }
+    CloseHandle(hConnectEvent);
+}
+
+void HandleSetDisplayMode(const std::string& id, int width, int height, int bpp) {
+    if (width < 640 || width > 4096 || height < 480 || height > 2560) {
+        EnqueueMessage("{\"type\":\"display-mode-result\",\"id\":" + JsonEscape(id) +
+                       ",\"ok\":false,\"error\":\"Resolution out of range\"}");
+        return;
+    }
+    if (bpp != 16 && bpp != 24 && bpp != 32) bpp = 32;
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(dm);
+    bool matched = false;
+    DEVMODEW cand = {};
+    cand.dmSize = sizeof(cand);
+    for (DWORD i = 0; EnumDisplaySettingsW(nullptr, i, &cand); ++i) {
+        if ((int)cand.dmPelsWidth == width && (int)cand.dmPelsHeight == height &&
+            (int)cand.dmBitsPerPel == bpp) {
+            dm = cand;
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) {
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+        dm.dmPelsWidth = (DWORD)width;
+        dm.dmPelsHeight = (DWORD)height;
+        dm.dmBitsPerPel = (DWORD)bpp;
+    }
+    LONG rc = ChangeDisplaySettingsExW(nullptr, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    bool ok = (rc == DISP_CHANGE_SUCCESSFUL);
+    EnqueueMessage("{\"type\":\"display-mode-result\",\"id\":" + JsonEscape(id) +
+                   ",\"ok\":" + std::string(ok ? "true" : "false") +
+                   ",\"width\":" + std::to_string(width) +
+                   ",\"height\":" + std::to_string(height) +
+                   ",\"bpp\":" + std::to_string(bpp) +
+                   ",\"dispChange\":" + std::to_string(rc) + "}");
+}
+
 // ---------------- Host JSON message dispatch ----------------
 
 void DispatchIncomingLine(const std::string& line) {
@@ -2821,6 +4163,17 @@ void DispatchIncomingLine(const std::string& line) {
     } else if (type == "set-dpi") {
         int dpi = (int)msg.Int("dpi", 0);
         HandleSetDpi(dpi);
+    } else if (type == "set-mouse-accel") {
+        bool enabled = msg.Bool("enabled", true);
+        bool ok = !g_serviceMode.load() && ApplyGuestMouseAccel(enabled);
+        EnqueueMessage("{\"type\":\"mouse-accel-updated\",\"ok\":" + std::string(ok ? "true" : "false") +
+                       ",\"enabled\":" + std::string(enabled ? "true" : "false") + "}");
+    } else if (type == "set-display-mode") {
+        std::string id = msg.Str("id");
+        int w = (int)msg.Int("width", 0);
+        int h = (int)msg.Int("height", 0);
+        int bpp = (int)msg.Int("bpp", 32);
+        std::thread(HandleSetDisplayMode, std::move(id), w, h, bpp).detach();
     } else if (type == "logoff") {
         EnqueueMessage("{\"type\":\"logoff-ack\",\"ok\":true}");
         std::thread(HandleLogoffWorker).detach();
@@ -2846,6 +4199,38 @@ void DispatchIncomingLine(const std::string& line) {
         std::thread(HandleDropFilesWorker, std::move(id), std::move(baseUrl), std::move(items)).detach();
     } else if (type == "drop-inline-begin" || type == "drop-inline-chunk" || type == "drop-inline-end") {
         HandleInlineDropMessage(type, msg);
+    } else if (type == "exec" || type == "dev-exec" || type == "stage_http" ||
+               type == "query_events" || type == "install_driver") {
+        std::string id = msg.Str("id");
+        if (!IsDevRpcEnabled()) {
+            EnqueueMessage("{\"type\":\"rpc-result\",\"id\":" + JsonEscape(id) +
+                           ",\"cmd\":" + JsonEscape(type) +
+                           ",\"ok\":false,\"error\":\"dev-rpc-disabled\"}");
+            return;
+        }
+        if (type == "exec" || type == "dev-exec") {
+            std::string cmd = msg.Str("command");
+            if (cmd.empty()) cmd = msg.Str("cmdLine");
+            std::string cwd = msg.Str("cwd");
+            bool shell = msg.Bool("shell", true);
+            bool elevated = msg.Bool("elevated", false);
+            int64_t timeoutMs = msg.Int("timeoutMs", 60000);
+            std::thread(HandleDevExecWorker, std::move(id), std::move(cmd), std::move(cwd), shell, elevated, timeoutMs).detach();
+        } else if (type == "stage_http") {
+            std::string url = msg.Str("url");
+            std::string dest = msg.Str("dest");
+            std::string sha256 = msg.Str("sha256");
+            std::thread(HandleStageHttpWorker, std::move(id), std::move(url), std::move(dest), std::move(sha256)).detach();
+        } else if (type == "query_events") {
+            std::string logName = msg.Str("log");
+            int maxCount = (int)msg.Int("maxCount", 20);
+            std::thread(HandleQueryEventsWorker, std::move(id), std::move(logName), maxCount).detach();
+        } else if (type == "install_driver") {
+            std::string inf = msg.Str("inf");
+            std::string cert = msg.Str("cert");
+            bool elevated = msg.Bool("elevated", true);
+            std::thread(HandleInstallDriverWorker, std::move(id), std::move(inf), std::move(cert), elevated).detach();
+        }
     }
 }
 
@@ -2889,6 +4274,10 @@ HANDLE OpenCom2Port() {
 bool WriteAllOverlapped(HANDLE hCom, HANDLE hWriteEvent, const std::string& data) {
     size_t offset = 0;
     while (offset < data.size() && !g_stopping.load()) {
+        if (g_serviceMode.load() && g_yieldToInteractiveEvent &&
+            WaitForSingleObject(g_yieldToInteractiveEvent, 0) == WAIT_OBJECT_0) {
+            return false;
+        }
         OVERLAPPED ov = {};
         ov.hEvent = hWriteEvent;
         ResetEvent(hWriteEvent);
@@ -2897,9 +4286,15 @@ bool WriteAllOverlapped(HANDLE hCom, HANDLE hWriteEvent, const std::string& data
         if (!WriteFile(hCom, data.data() + offset, toWrite, &written, &ov)) {
             DWORD err = GetLastError();
             if (err != ERROR_IO_PENDING) return false;
-            HANDLE waits[2] = {hWriteEvent, g_stopEvent};
-            DWORD w = WaitForMultipleObjects(2, waits, FALSE, 10000);
-            if (w != WAIT_OBJECT_0) return false;
+            HANDLE waits[3] = {hWriteEvent, g_stopEvent, g_yieldToInteractiveEvent};
+            DWORD waitCount = (g_serviceMode.load() && g_yieldToInteractiveEvent) ? 3 : 2;
+            DWORD w = WaitForMultipleObjects(waitCount, waits, FALSE, 10000);
+            if (w != WAIT_OBJECT_0) {
+                CancelIo(hCom);
+                DWORD ignored = 0;
+                GetOverlappedResult(hCom, &ov, &ignored, TRUE);
+                return false;
+            }
             if (!GetOverlappedResult(hCom, &ov, &written, FALSE)) return false;
         }
         offset += written;
@@ -2912,20 +4307,45 @@ void Com2TransportLoop() {
     HANDLE hWriteEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::vector<uint8_t> rxChunk(16384);
 
+    if (!g_serviceMode.load()) {
+        AcquireInteractiveCom2Priority();
+    }
+
     while (!g_stopping.load()) {
+        if (g_serviceMode.load() && g_interactiveMutex) {
+            // Park with 0% CPU while an interactive session agent holds COM2 priority.
+            HANDLE ownerWaits[2] = {g_stopEvent, g_interactiveMutex};
+            DWORD ow = WaitForMultipleObjects(2, ownerWaits, FALSE, INFINITE);
+            if (ow == WAIT_OBJECT_0 || g_stopping.load()) break;
+            if (ow == WAIT_OBJECT_0 + 1 || ow == WAIT_ABANDONED_0 + 1) {
+                if (g_yieldToInteractiveEvent) ResetEvent(g_yieldToInteractiveEvent);
+                ReleaseMutex(g_interactiveMutex);
+            }
+        } else if (!g_serviceMode.load() && !g_ownsInteractiveMutex) {
+            AcquireInteractiveCom2Priority();
+        }
+
         HANDLE hCom = OpenCom2Port();
         if (hCom == INVALID_HANDLE_VALUE) {
             g_comConnected.store(false);
-            WaitForSingleObject(g_stopEvent, 2000);
+            WaitForSingleObject(g_stopEvent, g_serviceMode.load() ? 2000 : 250);
             continue;
         }
 
-        g_comConnected.store(true);
-        {
-            std::lock_guard<std::mutex> lock(g_sendMutex);
-            g_sendQueue.clear();
+        bool yieldedToInteractive = false;
+        if (g_serviceMode.load() && g_yieldToInteractiveEvent &&
+            WaitForSingleObject(g_yieldToInteractiveEvent, 0) == WAIT_OBJECT_0) {
+            yieldedToInteractive = true;
         }
-        SendHelloAndStatus();
+
+        if (!yieldedToInteractive) {
+            g_comConnected.store(true);
+            {
+                std::lock_guard<std::mutex> lock(g_sendMutex);
+                g_sendQueue.clear();
+            }
+            SendHelloAndStatus();
+        }
 
         std::string rxBuffer;
         OVERLAPPED readOv = {};
@@ -2933,7 +4353,12 @@ void Com2TransportLoop() {
         bool readPending = false;
         DWORD lastStatusCheck = GetTickCount();
 
-        while (!g_stopping.load()) {
+        while (!g_stopping.load() && !yieldedToInteractive) {
+            if (g_serviceMode.load() && g_yieldToInteractiveEvent &&
+                WaitForSingleObject(g_yieldToInteractiveEvent, 0) == WAIT_OBJECT_0) {
+                yieldedToInteractive = true;
+                break;
+            }
             // Drain outgoing queue
             while (!g_stopping.load()) {
                 std::string outgoing;
@@ -2944,11 +4369,15 @@ void Com2TransportLoop() {
                     g_sendQueue.pop_front();
                 }
                 if (!WriteAllOverlapped(hCom, hWriteEvent, outgoing)) {
+                    if (g_serviceMode.load() && g_yieldToInteractiveEvent &&
+                        WaitForSingleObject(g_yieldToInteractiveEvent, 0) == WAIT_OBJECT_0) {
+                        yieldedToInteractive = true;
+                    }
                     g_comConnected.store(false);
                     break;
                 }
             }
-            if (!g_comConnected.load()) break;
+            if (!g_comConnected.load() || yieldedToInteractive) break;
 
             // Issue overlapped read if none active
             if (!readPending) {
@@ -2971,9 +4400,14 @@ void Com2TransportLoop() {
             }
 
             if (readPending) {
-                HANDLE waits[3] = {hReadEvent, g_sendEvent, g_stopEvent};
-                DWORD w = WaitForMultipleObjects(3, waits, FALSE, 1000);
+                HANDLE waits[4] = {hReadEvent, g_sendEvent, g_stopEvent, g_yieldToInteractiveEvent};
+                DWORD waitCount = (g_serviceMode.load() && g_yieldToInteractiveEvent) ? 4 : 3;
+                DWORD w = WaitForMultipleObjects(waitCount, waits, FALSE, 1000);
                 if (w == WAIT_OBJECT_0 + 2) break;
+                if (w == WAIT_OBJECT_0 + 3) {
+                    yieldedToInteractive = true;
+                    break;
+                }
                 if (w == WAIT_OBJECT_0) {
                     DWORD bytesRead = 0;
                     if (!GetOverlappedResult(hCom, &readOv, &bytesRead, FALSE)) break;
@@ -3000,18 +4434,30 @@ void Com2TransportLoop() {
             DWORD now = GetTickCount();
             if (now - lastStatusCheck >= 5000) {
                 lastStatusCheck = now;
+                if (!g_serviceMode.load() && !g_ownsInteractiveMutex) {
+                    AcquireInteractiveCom2Priority();
+                }
                 bool changed = false;
                 std::string st = BuildStatusJson(changed);
                 if (changed) EnqueueMessage(st);
             }
         }
 
-        if (readPending) CancelIo(hCom);
+        if (readPending) {
+            CancelIo(hCom);
+            DWORD ignored = 0;
+            GetOverlappedResult(hCom, &readOv, &ignored, TRUE);
+        }
         g_comConnected.store(false);
         CloseHandle(hCom);
-        if (!g_stopping.load()) WaitForSingleObject(g_stopEvent, 1000);
+        if (!g_stopping.load() && !yieldedToInteractive) {
+            WaitForSingleObject(g_stopEvent, 1000);
+        }
     }
 
+    if (!g_serviceMode.load()) {
+        ReleaseInteractiveCom2Priority();
+    }
     CloseHandle(hReadEvent);
     CloseHandle(hWriteEvent);
 }
@@ -3026,6 +4472,21 @@ LRESULT CALLBACK AgentWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_CLIPBOARDUPDATE:
             if (!g_applyingClipboard.load()) {
                 SetTimer(hwnd, kClipDebounceTimerId, kClipDebounceDelayMs, nullptr);
+            }
+            return 0;
+        case WM_DRAWCLIPBOARD:
+            if (g_clipViewerReady && !g_applyingClipboard.load()) {
+                SetTimer(hwnd, kClipDebounceTimerId, kClipDebounceDelayMs, nullptr);
+            }
+            if (g_nextClipboardViewer && IsWindow(g_nextClipboardViewer)) {
+                SendMessageW(g_nextClipboardViewer, msg, wParam, lParam);
+            }
+            return 0;
+        case WM_CHANGECBCHAIN:
+            if (reinterpret_cast<HWND>(wParam) == g_nextClipboardViewer) {
+                g_nextClipboardViewer = reinterpret_cast<HWND>(lParam);
+            } else if (g_nextClipboardViewer && IsWindow(g_nextClipboardViewer)) {
+                SendMessageW(g_nextClipboardViewer, msg, wParam, lParam);
             }
             return 0;
         case WM_TIMER:
@@ -3050,13 +4511,61 @@ LRESULT CALLBACK AgentWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
 }
 
+void RegisterClipboardListenerCompat(HWND hwnd) {
+    if (!hwnd) return;
+    typedef BOOL(WINAPI* PFN_AddClipboardFormatListener)(HWND);
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    auto fnAdd = hUser ? reinterpret_cast<PFN_AddClipboardFormatListener>(
+                             GetProcAddress(hUser, "AddClipboardFormatListener"))
+                       : nullptr;
+    if (fnAdd && fnAdd(hwnd)) {
+        g_usingClipboardViewer = false;
+        return;
+    }
+    // Windows XP SP3 fallback: SetClipboardViewer chain
+    g_clipViewerReady = false;
+    g_nextClipboardViewer = SetClipboardViewer(hwnd);
+    g_clipViewerReady = true;
+    g_usingClipboardViewer = true;
+}
+
+void UnregisterClipboardListenerCompat(HWND hwnd) {
+    if (!hwnd) return;
+    if (g_usingClipboardViewer) {
+        ChangeClipboardChain(hwnd, g_nextClipboardViewer);
+        g_nextClipboardViewer = nullptr;
+        g_usingClipboardViewer = false;
+        g_clipViewerReady = false;
+        return;
+    }
+    typedef BOOL(WINAPI* PFN_RemoveClipboardFormatListener)(HWND);
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    auto fnRemove = hUser ? reinterpret_cast<PFN_RemoveClipboardFormatListener>(
+                                GetProcAddress(hUser, "RemoveClipboardFormatListener"))
+                          : nullptr;
+    if (fnRemove) fnRemove(hwnd);
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     // Lightweight elevated helper modes (run before single-instance mutex so VAGClockSync never collides with session agent).
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool runAsService = false;
     if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            if (wcscmp(argv[i], L"--dev-rpc") == 0 || wcscmp(argv[i], L"--enable-dev-rpc") == 0) {
+                g_devRpcCliFlag.store(true);
+            } else if (wcscmp(argv[i], L"--service") == 0) {
+                runAsService = true;
+            }
+        }
+        if (runAsService) {
+            bool ok = RunAgentService();
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
         if (argc >= 2 && wcscmp(argv[1], L"--dpi-service") == 0) {
             bool ok = RunPreLogonDpiService();
             LocalFree(argv);
@@ -3095,12 +4604,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
+    int desiredMouseAccel = ReadSmbiosDesiredMouseAccel();
+    if (desiredMouseAccel == 0 || desiredMouseAccel == 1) {
+        ApplyGuestMouseAccel(desiredMouseAccel != 0);
+    }
+
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WSADATA wsa = {};
     WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    // Delay-loaded gdiplus.dll guard: safe on XP SP3 even if WinSxS GdiPlus assembly is absent.
     ULONG_PTR gdiToken = 0;
-    Gdiplus::GdiplusStartupInput gdiInput;
-    Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr);
+    HMODULE hGdip = LoadLibraryW(L"gdiplus.dll");
+    if (hGdip) {
+        Gdiplus::GdiplusStartupInput gdiInput;
+        if (Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr) == Gdiplus::Ok) {
+            g_gdiplusReady.store(true);
+        }
+    }
 
     g_pngFormat = RegisterClipboardFormatW(L"PNG");
     g_sendEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -3115,7 +4636,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"VAGGuestAgent", 0, 0, 0, 0, 0,
                              HWND_MESSAGE, nullptr, hInstance, nullptr);
     if (g_hwnd) {
-        AddClipboardFormatListener(g_hwnd);
+        RegisterClipboardListenerCompat(g_hwnd);
     }
 
     std::thread comThread(Com2TransportLoop);
@@ -3128,13 +4649,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     g_stopping.store(true);
     if (g_stopEvent) SetEvent(g_stopEvent);
-    if (g_hwnd) RemoveClipboardFormatListener(g_hwnd);
+    if (g_hwnd) UnregisterClipboardListenerCompat(g_hwnd);
     if (comThread.joinable()) comThread.join();
 
     if (g_hwnd) DestroyWindow(g_hwnd);
     CloseHandle(g_sendEvent);
     CloseHandle(g_stopEvent);
-    Gdiplus::GdiplusShutdown(gdiToken);
+    if (g_gdiplusReady.load()) {
+        Gdiplus::GdiplusShutdown(gdiToken);
+        g_gdiplusReady.store(false);
+    }
+    if (hGdip) FreeLibrary(hGdip);
     WSACleanup();
     CoUninitialize();
     CloseHandle(mutex);
