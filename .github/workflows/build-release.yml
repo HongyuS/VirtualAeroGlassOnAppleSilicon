@@ -14,10 +14,10 @@ on:
         description: 'macOS runner image for building the app and host runtime'
         type: choice
         options:
-          - macos-26
           - xcode-27
+          - macos-26
           - macos-15
-        default: macos-26
+        default: xcode-27
       publish_release:
         description: 'Create or update a GitHub Release with the built artifacts'
         type: boolean
@@ -218,7 +218,7 @@ jobs:
 
   macos-app-and-iso:
     name: Build macOS App & Guest Tools ISO
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    runs-on: ${{ inputs.macos_runner || 'xcode-27' }}
     needs: win7-drivers
     steps:
       - name: Checkout repository
@@ -251,7 +251,7 @@ jobs:
             Source/Build/GPU-arm64
             Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
             Source/Build/Vendor-src/zydis
-          key: ${{ inputs.macos_runner || 'macos-26' }}-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/scripts/build-host-runtime.py', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
+          key: ${{ inputs.macos_runner || 'xcode-27' }}-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/scripts/build-host-runtime.py', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
 
       - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)
         run: |

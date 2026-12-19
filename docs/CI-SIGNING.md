@@ -9,7 +9,7 @@
 - **`SHA256SUMS`**: Combined SHA-256 checksums for `VirtualAeroGlass.dmg`, `VirtualAeroGlass.zip`, `VirtualAeroGlassTools.iso`, and `release-manifest.json`.
 
 ### Release Trigger & Channel Inputs (`macos_runner`, `prerelease` / `make_latest`)
-- Pushing a `v*` tag builds and publishes automatically (using the default `macos-26` runner with `MACOSX_DEPLOYMENT_TARGET=26.0`); manual `workflow_dispatch` exposes `driver_minor`, `macos_runner` (`macos-26` default, `xcode-27`, or `macos-15`), `publish_release`, `release_tag`, and `prerelease` (`auto`, `true`, or `false`).
+- Pushing a `v*` tag builds and publishes automatically (using the default `xcode-27` runner with `MACOSX_DEPLOYMENT_TARGET=26.0`); manual `workflow_dispatch` exposes `driver_minor`, `macos_runner` (`xcode-27` default, `macos-26`, or `macos-15`), `publish_release`, `release_tag`, and `prerelease` (`auto`, `true`, or `false`).
 - With `prerelease: auto` (default), any tag/version containing `-` (e.g. `v2.4.0-beta.1`) is published as a **Pre-release** (`prerelease=true`, `make_latest=false`), while stable tags without `-` (or explicit `prerelease: false`) publish with `make_latest=true` so pre-releases never displace GitHub's Latest release.
 
 ### Dedicated PR Test Builds ([`.github/workflows/pr-build.yml`](../.github/workflows/pr-build.yml))
@@ -17,7 +17,7 @@ Pull requests targeting `main` run the separate **`PR Test Build`** workflow ins
 - **Read-only & auto-cancelling**: Uses `permissions: contents: read` only and cancels superseded runs on new pushes to the same PR (`concurrency` per PR number).
 - **Temporary test artifacts only (`retention-days: 7`)**: Uploads `pr-<num>-win7-drivers` and `pr-<num>-test-build` containing an ad-hoc signed `VirtualAeroGlass-pr<num>-<sha7>.zip` (run `xattr -cr` once after download), `VirtualAeroGlassTools.iso`, `VirtualAeroGlassTools.version.json`, and `SHA256SUMS`.
 - **Strict release isolation**: Never publishes a GitHub Release, never generates `VirtualAeroGlass.dmg` or `release-manifest.json`, never stamps `VIMReleaseVersion`, and never accesses Apple Developer ID, Notarization, or ECDSA auto-update signing keys (`UPDATE_SIGNING_KEY_PEM_B64` / `UPDATE_PUBLIC_KEY_SPKI`).
-- **Automated test & PE/cert gates**: Runs the full Windows driver/agent build (all 7 tracks + `build-manifest.json` + `win7_pe_validation.py` + `win7_cert_validation.py`) on `windows-2022` and executes all host Python unit suites plus HybridHypervisor C regression tests (`stk-cache-store-invalidation.c`, `reuse-dead-block-link.c`) on `macos-26` before packaging.
+- **Automated test & PE/cert gates**: Runs the full Windows driver/agent build (all 7 tracks + `build-manifest.json` + `win7_pe_validation.py` + `win7_cert_validation.py`) on `windows-2022` and executes all host Python unit suites plus HybridHypervisor C regression tests (`stk-cache-store-invalidation.c`, `reuse-dead-block-link.c`, `pfn-fetch-cache-cow.c`, `synic-stimer-hlt-race.c`) on `xcode-27` before packaging.
 - **Windows driver signing**: Same-repo PRs sign all driver catalogs and PE binaries with `WIN7_TEST_CERT_PFX_B64` when configured; fork PRs automatically fall back to an ephemeral self-signed `CN=Virtual Aero Glass Test Signing` certificate.
 
 ---

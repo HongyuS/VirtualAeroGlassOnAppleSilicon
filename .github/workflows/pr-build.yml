@@ -192,7 +192,7 @@ jobs:
 
   macos-pr-test-build:
     name: Build macOS PR Test App & Guest Tools ISO
-    runs-on: macos-26
+    runs-on: xcode-27
     needs: win7-drivers
     steps:
       - name: Checkout repository
@@ -225,7 +225,7 @@ jobs:
             Source/Build/GPU-arm64
             Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
             Source/Build/Vendor-src/zydis
-          key: macos-26-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/scripts/build-host-runtime.py', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
+          key: xcode-27-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/scripts/build-host-runtime.py', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
 
       - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)
         run: |
