@@ -1366,6 +1366,7 @@ NS_INLINE NSDictionary<NSString *, id> *VIMWindowsInspectMountedDirectory(NSStri
         }
         NSUInteger defIdx = VIMWindowsPreferredEditionArrayIndex(supported);
         NSDictionary *chosen = supported[defIdx];
+        BOOL hasUEFIBoot = (VIMWindowsResolveMountedRelativePath(mountPoint, @[@"efi", @"boot", @"bootx64.efi"]) != nil);
         NSString *summary = [NSString stringWithFormat:@"%@ · NT %@ · %@ · %@",
             chosen[@"Name"], chosen[@"GuestVersion"], chosen[@"Arch"], chosen[@"Language"]];
         return @{
@@ -1376,6 +1377,7 @@ NS_INLINE NSDictionary<NSString *, id> *VIMWindowsInspectMountedDirectory(NSStri
             @"GuestVersion": chosen[@"GuestVersion"],
             @"GuestBuild": chosen[@"Build"],
             @"Language": chosen[@"Language"],
+            @"HasUEFIBoot": @(hasUEFIBoot),
             @"Editions": supported,
             @"DefaultEditionIndex": @(defIdx),
             @"Summary": summary,
@@ -1450,6 +1452,7 @@ NS_INLINE NSDictionary<NSString *, id> *VIMWindowsInspectMountedDirectory(NSStri
             @"GuestVersion": verStr,
             @"GuestBuild": @(build),
             @"Language": lang,
+            @"HasUEFIBoot": @NO,
             @"Editions": @[@{
                 @"Index": @1,
                 @"Name": name,
@@ -1785,15 +1788,23 @@ NS_INLINE BOOL VIMWindowsCreateExpressISOFromXML(NSString *xml, NSURL *outputISO
 }
 
 /// Renders a Windows XP/2000 `WINNT.SIF` answer file.
+/// Uses `UnattendMode=DefaultHide` because GUI Express Install does not bundle a
+/// product key (allowing Retail/VLK XP ISOs to prompt only for the key instead of
+/// failing under `FullUnattended`), and keeps `FullName` pure printable ASCII.
 NS_INLINE NSString *VIMWindowsRenderXPWinntSIF(NSString *username, NSString * _Nullable password, NSString * _Nullable language) {
-    NSString *(^clean)(NSString *) = ^NSString *(NSString *s) {
-        NSString *r = [[s ?: @"" stringByReplacingOccurrencesOfString:@"\"" withString:@""]
-                       stringByReplacingOccurrencesOfString:@"\r" withString:@""];
-        return [r stringByReplacingOccurrencesOfString:@"\n" withString:@""];
+    NSString *(^cleanASCII)(NSString *, NSString *) = ^NSString *(NSString *s, NSString *fallback) {
+        NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
+        for (NSUInteger i = 0; i < s.length; i++) {
+            unichar ch = [s characterAtIndex:i];
+            if (ch >= 0x20 && ch <= 0x7E && ch != '"') {
+                [out appendFormat:@"%C", ch];
+            }
+        }
+        NSString *trimmed = [out stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        return trimmed.length ? trimmed : fallback;
     };
-    NSString *user = clean(username);
-    if (!user.length) user = @"User";
-    NSString *pass = clean(password);
+    NSString *user = cleanASCII(username ?: @"", @"User");
+    NSString *pass = cleanASCII(password ?: @"", @"");
     NSString *nt5TZ = @"085";
     (void)VIMWindowsTimeZoneForIANA(NSTimeZone.localTimeZone.name, &nt5TZ);
     NSString *lowLang = [(language ?: @"en-US") lowercaseString];
@@ -1805,27 +1816,36 @@ NS_INLINE NSString *VIMWindowsRenderXPWinntSIF(NSString *username, NSString * _N
         @"[Data]\r\n"
          "AutoPartition=1\r\n"
          "MsDosInitiated=\"0\"\r\n"
-         "UnattendedInstall=\"Yes\"\r\n\r\n"
+         "UnattendedInstall=\"Yes\"\r\n"
+         "AutomaticUpdates=no\r\n\r\n"
          "[Unattended]\r\n"
-         "UnattendMode=FullUnattended\r\n"
+         "UnattendMode=DefaultHide\r\n"
+         "UnattendSwitch=\"yes\"\r\n"
          "OemSkipEula=Yes\r\n"
          "OemPreinstall=No\r\n"
          "TargetPath=\\WINDOWS\r\n"
          "FileSystem=ConvertNTFS\r\n"
          "Repartition=Yes\r\n"
-         "WaitForReboot=\"No\"\r\n\r\n"
+         "WaitForReboot=\"No\"\r\n"
+         "DriverSigningPolicy=Ignore\r\n"
+         "NonDriverSigningPolicy=Ignore\r\n\r\n"
          "[GuiUnattended]\r\n"
          "AdminPassword=%@\r\n"
          "EncryptedAdminPassword=NO\r\n"
          "OEMSkipRegional=1\r\n"
          "TimeZone=%@\r\n"
-         "OemSkipWelcome=1\r\n"
+         "OEMSkipWelcome=1\r\n"
          "AutoLogon=Yes\r\n"
          "AutoLogonCount=99\r\n\r\n"
          "[UserData]\r\n"
          "FullName=\"%@\"\r\n"
          "OrgName=\"Virtual Aero Glass\"\r\n"
          "ComputerName=*\r\n\r\n"
+         "[Display]\r\n"
+         "BitsPerPel=32\r\n"
+         "Xresolution=1280\r\n"
+         "YResolution=800\r\n"
+         "Vrefresh=60\r\n\r\n"
          "[RegionalSettings]\r\n"
          "LanguageGroup=%@\r\n"
          "SystemLocale=%@\r\n"

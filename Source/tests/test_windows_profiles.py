@@ -445,6 +445,10 @@ int main(int argc, const char *argv[]) {
         }
         NSArray<NSString *> *expectedChoices = @[@"winxp", @"vista", @"win7", @"win8", @"win81", @"win10", @"win11"];
         EXPECT([VIMCreationGuestChoices(NO) isEqual:expectedChoices], "VIMCreationGuestChoices exposes full XP..Win11 family");
+        for (NSString *g in @[@"winxp", @"vista", @"win7", @"win8", @"win81", @"win10"]) {
+            EXPECT(VIMCreationGuestIsEnabled(g), "XP..Win10 enabled in New Machine wizard");
+        }
+        EXPECT(!VIMCreationGuestIsEnabled(@"win11"), "Win11 disabled in New Machine wizard until TPM 2.0 / Secure Boot support");
 
         // Era 1: Pre-WDDM (< 6000: Win2k / XP x86 / XP x64 / Longhorn 4074)
         EXPECT(VIMWindowsDefaultDiskGiB(@"winxp", @{@"GuestArch": @"x86"}) == 32, "XP x86 32G");
@@ -1403,6 +1407,12 @@ int main(int argc, const char *argv[]) {
         EXPECT([w10Info[@"GuestBuild"] unsignedIntegerValue] == 19045, "w10 build 19045");
         EXPECT([w10Info[@"Language"] isEqual:@"zh-CN"], "w10 zh-CN");
         EXPECT([w10Info[@"DefaultEditionIndex"] unsignedIntegerValue] == 1, "Pro (idx 1) preferred over Home (idx 0)");
+        EXPECT(![w10Info[@"HasUEFIBoot"] boolValue], "w10 without efi/boot/bootx64.efi reports HasUEFIBoot=NO");
+        NSString *w10EfiDir = [w10Dir stringByAppendingPathComponent:@"EFI/BOOT"];
+        EXPECT([fm createDirectoryAtPath:w10EfiDir withIntermediateDirectories:YES attributes:nil error:nil], "mkdir EFI/BOOT");
+        EXPECT([@"MZ" writeToFile:[w10EfiDir stringByAppendingPathComponent:@"BOOTX64.EFI"] atomically:YES encoding:NSUTF8StringEncoding error:nil], "write bootx64.efi");
+        NSDictionary *w10EfiInfo = VIMWindowsInspectMountedDirectory(w10Dir);
+        EXPECT([w10EfiInfo[@"HasUEFIBoot"] boolValue], "w10 with EFI/BOOT/BOOTX64.EFI reports HasUEFIBoot=YES");
 
         // 2. ARM64-only WIM MUST be rejected cleanly.
         NSString *armDir = [root stringByAppendingPathComponent:@"arm64_iso"];
@@ -1554,7 +1564,10 @@ int main(int argc, const char *argv[]) {
 
         // 6. XP WINNT.SIF + 1.44 MiB FAT12 floppy image.
         NSString *sif = VIMWindowsRenderXPWinntSIF(@"Tester", @"", @"zh-CN");
-        EXPECT([sif containsString:@"UnattendMode=FullUnattended"] && [sif containsString:@"SystemLocale=00000804"], "WINNT.SIF zh-CN valid");
+        EXPECT([sif containsString:@"UnattendMode=DefaultHide"] && [sif containsString:@"SystemLocale=00000804"], "WINNT.SIF zh-CN uses DefaultHide without product key");
+        EXPECT([sif containsString:@"DriverSigningPolicy=Ignore"] && [sif containsString:@"Xresolution=1280"], "WINNT.SIF sets signing policy and 1280x800 display");
+        NSString *sifNonASCII = VIMWindowsRenderXPWinntSIF(@"测试用户", @"", @"zh-CN");
+        EXPECT([sifNonASCII containsString:@"FullName=\"User\""], "WINNT.SIF sanitizes non-ASCII FullName to ASCII fallback");
         NSData *flp = VIMWindowsBuildFAT12FloppyWithWinntSIF(sif);
         EXPECT(flp.length == 2880 * 512, "FAT12 floppy is exact 1,474,560 bytes");
         const uint8_t *fb = (const uint8_t *)flp.bytes;
@@ -1591,6 +1604,12 @@ int main(int argc, const char *argv[]) {
         self.assertIn("if(!self.creating)self.createButton.enabled=!(windows&&self.inspectingISO);", new_win_src)
         self.assertIn("if(self.inspectingISO)return;", new_win_src)
         self.assertIn("creation.express-floppy-failed", new_win_src)
+        self.assertIn("VIMCreationGuestIsEnabled", new_win_src)
+        self.assertIn("creation.win11-unavailable.title", new_win_src)
+        self.assertIn("showGuestInfo:", new_win_src)
+        self.assertIn("VIMCardInfoButton", new_win_src)
+        self.assertIn("creation.windows-storage-note", new_win_src)
+        self.assertIn("HasUEFIBoot", new_win_src)
 
     @unittest.skipUnless(QEMU_BIN.exists(), "Prebuilt QEMU binary not present")
     def test_ovmf_x64_firmware_bundle_and_qemu_qmp_post(self):
