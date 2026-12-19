@@ -22,6 +22,15 @@ for /f "tokens=3" %%a in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Sess
 set "VCARCH=x86"
 if /I "%HOST_ARCH%"=="ARM64" set "VCARCH=arm64_x86"
 
+set "YY_OBJ="
+for %%D in ("%YY_THUNKS_DIR%" "%REPO%\Source\Build\CI-Win7-Work\yy-thunks-v1.2.3") do (
+  if not defined YY_OBJ if exist "%%~D\objs\x86\YY_Thunks_for_WinXP.obj" set "YY_OBJ=%%~D\objs\x86\YY_Thunks_for_WinXP.obj"
+)
+if not defined YY_OBJ (
+  echo error: YY_Thunks_for_WinXP.obj not found. Set YY_THUNKS_DIR or run Source\scripts\build-win7-drivers.ps1 -ToolsOnly.
+  exit /b 1
+)
+
 set "VSINSTALL="
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if exist "%VSWHERE%" (
@@ -45,11 +54,12 @@ if errorlevel 1 exit /b 1
 
 cl /nologo /utf-8 /std:c++17 /MT /O2 /W3 /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0600 ^
   "%SETUP_DIR%\setup.cpp" "%RES_FILE%" /Fo"%OBJ_FILE%" /Fe:"%OUT_EXE%" ^
-  /link /SUBSYSTEM:WINDOWS,6.00 /OSVERSION:6.00 /MANIFEST:NO /OPT:REF /OPT:ICF ^
+  /link "%YY_OBJ%" /SUBSYSTEM:WINDOWS,5.01 /OSVERSION:5.01 /MANIFEST:NO /OPT:REF /OPT:ICF ^
   user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ole32.lib oleaut32.lib taskschd.lib uuid.lib crypt32.lib version.lib shlwapi.lib setupapi.lib cfgmgr32.lib
 if errorlevel 1 exit /b 1
 
-echo --- Imports check ---
+echo --- Headers ^& Imports check ---
+dumpbin /headers "%OUT_EXE%" | findstr /I "operating system version subsystem version"
 set "IMP_RAW=%TEMP%\vag_setup_x86.raw.imp"
 set "IMP_BODY=%TEMP%\vag_setup_x86.imp"
 set "CHECK_BIN=%OUT_EXE%"
@@ -70,6 +80,7 @@ call :check_forbidden "api-ms-win- ext-ms-win- VCRUNTIME UCRTBASE MSVCP MSVCR CO
 call :check_forbidden "OneCore mincore WindowsApp WakeByAddress WaitOnAddress CreateFile2" || goto :imp_fail
 call :check_forbidden "GetSystemTimePreciseAsFileTime DiscardVirtualMemory VirtualAlloc2 SetThreadDescription" || goto :imp_fail
 call :check_forbidden "AddDllDirectory RemoveDllDirectory SetDefaultDllDirectories" || goto :imp_fail
+call :check_forbidden "TryAcquireSRWLockExclusive InitializeCriticalSectionEx GetTickCount64" || goto :imp_fail
 del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
 
 set "PE_VALIDATOR=%REPO%\Source\scripts\win7_pe_validation.py"

@@ -122,6 +122,7 @@ typedef struct {
     bool tcg_ran; /* normal TBs have been generated: engine writes may have made them stale, and nothing tells TCG */
     bool tcg_only; /* part 0 cannot continue: this vCPU stays on TCG until a VM reset */
     bool tlb_stale; /* engine ran since last TCG soft-TLB flush; flush lazily before TCG runs */
+    bool boundary_return; /* just exited engine_run on ENGINE_RUN_BOUNDARY: try engine before tb_lookup */
     bool fallback_quantum;
     bool fallback_isolated;
     bool fallback_hard_tripped;
@@ -1579,7 +1580,10 @@ static bool hvdbt_apic_try_inject(CPUState *cs, int vector, int trigger_mode)
         return false;
     }
     bool delivered = false;
-    if (!engine_try_post_vector(engine, (uint8_t)vector, trigger_mode != 0, &delivered)) {
+    if (!engine_try_post_vector_ex(engine, (uint8_t)vector,
+                                   trigger_mode == APIC_TRIGGER_LEVEL,
+                                   trigger_mode == APIC_TRIGGER_AUTO_EOI,
+                                   &delivered)) {
         return false;
     }
     kvm_report_irq_delivered(delivered ? 1 : 0);
@@ -1788,6 +1792,8 @@ static void hvdbt_put_state(CPUState *cs)
         s.dr[i] = lma ? env->dr[i] : (uint32_t)env->dr[i];
     }
     engine_set_state(HV(cs)->engine, &s);
+    X86_CPU(cs)->hv_hlt_rip = 0;
+    X86_CPU(cs)->hv_hlt_next_rip = 0;
 
     /* Sync QEMU's local APIC into the engine's in-VM APIC so x2APIC/xAPIC
      * timer, EOI, TPR, Fixed IPI, and HLT run without BQL contention. */
@@ -1821,7 +1827,9 @@ static void hvdbt_put_state(CPUState *cs)
                 as.isr[i] = apic->isr[i];
                 as.tmr[i] = apic->tmr[i];
                 as.irr[i] = apic->irr[i];
+                as.auto_eoi[i] = apic->auto_eoi[i];
                 apic->irr[i] = 0;
+                apic->auto_eoi[i] = 0;
             }
             if (timer_pending(apic->timer)) {
                 int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -1895,6 +1903,7 @@ static void hvdbt_get_state(CPUState *cs)
         EngineApicState as;
         HV(cs)->in_engine_apic = false;
         engine_apic_sync_to_host(HV(cs)->engine, &as);
+        X86_CPU(cs)->hv_hlt_next_rip = as.hlt_boundary_next_rip;
         if (apic) {
             bool x2 = (apic->apicbase & MSR_IA32_APICBASE_EXTD) != 0;
             if (!x2) {
@@ -1918,6 +1927,7 @@ static void hvdbt_get_state(CPUState *cs)
                 apic->isr[i] = as.isr[i];
                 apic->tmr[i] = as.tmr[i];
                 apic->irr[i] |= as.irr[i];
+                apic->auto_eoi[i] = (apic->auto_eoi[i] & ~as.irr[i]) | as.auto_eoi[i];
             }
             if (as.remaining_ns > 0 && apic->initial_count) {
                 int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -1936,9 +1946,21 @@ static void hvdbt_get_state(CPUState *cs)
                 apic->timer_expiry = -1;
                 timer_del(apic->timer);
             }
+            if (as.hv_stimer_mask) {
+                X86CPU *x86_cpu = X86_CPU(cs);
+                for (int i = 0; i < HV_STIMER_COUNT; i++) {
+                    if (as.hv_stimer_mask & (1u << i)) {
+                        x86_hv_stimer_restore_bql(x86_cpu, i,
+                                                  as.hv_stimer_cfg[i],
+                                                  as.hv_stimer_cnt[i]);
+                    }
+                }
+            }
             apic_poll_irq(apic);
         }
     } else if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
+        X86_CPU(cs)->hv_hlt_rip = 0;
+        X86_CPU(cs)->hv_hlt_next_rip = 0;
         APICCommonState *apic = X86_CPU(cs)->apic_state;
         apic->icr[0] = s.hybrid_icr_lo;
         apic->icr[1] = s.hybrid_icr_hi;
@@ -1956,6 +1978,7 @@ static void hvdbt_get_state(CPUState *cs)
         }
     }
     env->eip = lma ? s.rip : (uint32_t)s.rip;
+    X86_CPU(cs)->hv_hlt_rip = X86_CPU(cs)->hv_hlt_next_rip ? env->eip : 0;
     env->eflags = lma ? s.rflags : (uint32_t)s.rflags; /* cpu_exec_enter splits it again */
     env->cr[0] = lma ? s.cr0 : (uint32_t)s.cr0;
     env->cr[2] = lma ? s.cr2 : (uint32_t)s.cr2;
@@ -1986,7 +2009,13 @@ static void hvdbt_get_state(CPUState *cs)
 
     if (env->tr.selector != s.tr) {
         env->tr.selector = s.tr;
-        env->tr.flags = DESC_P_MASK | (11 << DESC_TYPE_SHIFT);
+        /* QEMU TCG stores env->tr.flags without DESC_TSS_BUSY_MASK (type 9,
+         * matching helper_ltr and switch_tss_ra); type 11 causes
+         * get_ss_esp_from_tss() to cpu_abort("invalid tss type") on 32-bit
+         * CPL3->CPL0 interrupts and breaks helper_check_io(). */
+        env->tr.flags = (s.tr & 0xfffc) ? (DESC_P_MASK | (9 << DESC_TYPE_SHIFT)) : 0;
+    } else if ((s.tr & 0xfffc) && (((env->tr.flags >> DESC_TYPE_SHIFT) & 0xf) == 11)) {
+        env->tr.flags = DESC_P_MASK | (9 << DESC_TYPE_SHIFT);
     }
     env->tr.base = lma ? s.tss_base : (uint32_t)s.tss_base;
     env->tr.limit = s.tss_limit;
@@ -2076,6 +2105,16 @@ static inline void hvdbt_flush_stale_tlb(CPUState *cs)
         cpu->tlb_stale = false;
         tlb_flush(cs);
     }
+}
+
+static void hvdbt_prepare_tcg(CPUState *cs)
+{
+    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+        return;
+    }
+    hvdbt_flush_stale_tlb(cs);
+    X86_CPU(cs)->hv_hlt_rip = 0;
+    X86_CPU(cs)->hv_hlt_next_rip = 0;
 }
 
 /* ---- The other direction: TCG and DMA writing what the engine translated or shadows ---- */
@@ -2281,6 +2320,7 @@ static void hvdbt_reset(void *opaque)
         hv_cpus[i].protect_all = true;
         hv_cpus[i].tcg_only = false; /* a VM reset puts such a vCPU back on the engine */
         hv_cpus[i].tlb_stale = false;
+        hv_cpus[i].boundary_return = false;
         hv_cpus[i].refused[0] = 0;
         hv_cpus[i].fallback_quantum = false;
         hv_cpus[i].fallback_isolated = false;
@@ -2711,6 +2751,7 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
     }
     HvCpu *cpu = HV(cs);
     if (cpu->tcg_only) {
+        hvdbt_prepare_tcg(cs);
         /* This vCPU is out of the engine for good. The engine's stores bypass TCG's notdirty path,
          * so keep its blocks small, guarded and unchained: every entry rechecks the decoded bytes. */
         if (exact) {
@@ -2720,7 +2761,20 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
         return (cflags & ~CF_COUNT_MASK) | CF_HANDOFF_GUARD |
             CF_NO_GOTO_TB | CF_NO_GOTO_PTR | (count ? count : 256);
     }
+    bool boundary_refused = false;
+    if (cpu->boundary_return && !exact) {
+        if (hvdbt_want_engine(cs, pc, flags)) {
+            /* Keep boundary_return armed until hvdbt_run actually enters the
+             * engine; pending work can make it return without running. */
+            *handoff = true;
+            return cflags;
+        }
+        cpu->boundary_return = false;
+        hvdbt_prepare_tcg(cs);
+        boundary_refused = true;
+    }
     if (!cpu->fallback_quantum && !cpu->transition_guard) {
+        hvdbt_prepare_tcg(cs);
         return cflags;
     }
     bool legacy = hvdbt_legacy_tcg_quantum();
@@ -2757,7 +2811,7 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
             tripped_now = true;
         }
     }
-    if ((cpu->transition_guard || !cpu->fallback_left) && !exact) {
+    if (!boundary_refused && (cpu->transition_guard || !cpu->fallback_left) && !exact) {
         if (hvdbt_want_engine(cs, pc, flags)) {
             /* Keep the request armed until hvdbt_run actually enters the
              * engine; pending work can make it return without running. */
@@ -2772,6 +2826,7 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
                 cpu->fallback_isolated = false;
                 cpu->fallback_left = 0;
                 cpu->fallback_hard_tripped = false;
+                hvdbt_prepare_tcg(cs);
                 return cflags;
             } else {
                 bool was_tripped = tripped_now || cpu->fallback_hard_tripped;
@@ -2795,6 +2850,7 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
         count = (cpu->fallback_quantum && cpu->fallback_left > 0)
             ? MIN(cpu->fallback_left, 256u) : 256u;
     }
+    hvdbt_prepare_tcg(cs);
     return (cflags & ~CF_COUNT_MASK) | CF_HANDOFF_GUARD |
         CF_NO_GOTO_TB | CF_NO_GOTO_PTR | count;
 }
@@ -3005,6 +3061,7 @@ static void hvdbt_run(CPUState *cs)
         qatomic_set(&cpu->in_engine, false);
         return;
     }
+    cpu->boundary_return = false;
     cpu->fallback_quantum = false;
     cpu->fallback_isolated = false;
     cpu->fallback_hard_tripped = false;
@@ -3032,6 +3089,7 @@ static void hvdbt_run(CPUState *cs)
         break;
     case ENGINE_RUN_BOUNDARY: /* whatever asked for the stop is in TCG's loop now */
         hvdbt_get_state(cs);
+        cpu->boundary_return = true;
         break;
     case ENGINE_RUN_ERROR:
         hvdbt_get_state(cs);
@@ -3041,6 +3099,7 @@ static void hvdbt_run(CPUState *cs)
         break;
     default:
         hvdbt_get_state(cs);
+        hvdbt_flush_stale_tlb(cs);
         error_report("hvdbt: engine_run returned %d", result);
         hvdbt_finish(cs);
         break;
@@ -3303,6 +3362,7 @@ static const TcgHandoffOps hvdbt_ops = {
     .apic_set_irq = hvdbt_apic_try_inject,
     .sync_tlb_flush = hvdbt_sync_tlb_flush,
     .trip_fallback = hvdbt_trip_fallback,
+    .prepare_tcg = hvdbt_prepare_tcg,
 };
 
 static void __attribute__((constructor)) hvdbt_init(void)

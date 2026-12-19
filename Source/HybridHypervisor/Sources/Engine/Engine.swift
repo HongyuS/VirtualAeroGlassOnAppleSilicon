@@ -918,7 +918,7 @@ public final class Engine {
             } else if kind == SVC_LOOKUP_MISS {
                 tr_hash_insert(view, rip, result.arm)
             } else if site != 0 {
-                if !cacheWasReset { tr_link(site, kind, result.arm, result.key) } // or the site is in the old cache
+                if !cacheWasReset { tr_link(site, kind, result.arm, result.key, rip) } // or the site is in the old cache
                 tr_hash_insert(view, rip, result.arm) // so the next site with this target links in the monitor
             }
         case Int(HC_SMC):
@@ -1013,7 +1013,7 @@ public final class Engine {
                 let asleep = severalVCPUs
                 if asleep { gate.leave() }
                 hltCond.lock()
-                while !hltWoken && c.pointee.stop_requested == 0 {
+                while !hltWoken && !engine_ctx_stop_requested(c) {
                     let now = mach_absolute_time() &- vtimerOffset
                     if engine_ctx_irq_due(c, now) { break }
                     var waitNanos: UInt64 = 0
@@ -1499,13 +1499,13 @@ public final class Engine {
     }
 
     /// Any thread (hybrid): deliver a vector directly into the in-VM APIC if this vCPU currently owns it.
-    public func tryPostVector(_ vector: UInt8, level: Bool) -> (handled: Bool, delivered: Bool) {
+    public func tryPostVector(_ vector: UInt8, level: Bool, autoEOI: Bool = false) -> (handled: Bool, delivered: Bool) {
         apicLock.lock()
         guard apicActive else {
             apicLock.unlock()
             return (false, false)
         }
-        let delivered = engine_ctx_post_vector(ctx, vector, level)
+        let delivered = engine_ctx_post_vector_ex(ctx, vector, level, autoEOI)
         apicLock.unlock()
         apicWake()
         return (true, delivered)

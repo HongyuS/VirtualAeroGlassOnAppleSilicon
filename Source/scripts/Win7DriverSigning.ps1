@@ -532,7 +532,10 @@ public static class VagWin7CatalogCmsHelper {
 }
 
 function Assert-Win7CatalogSignature {
-  param([Parameter(Mandatory=$true)][string]$CatPath)
+  param(
+    [Parameter(Mandatory=$true)][string]$CatPath,
+    [ValidateSet('sha1', 'sha256')][string]$ExpectedDigestAlg = 'sha1'
+  )
   if (-not (Test-Path -LiteralPath $CatPath)) {
     throw "Catalog file not found: $CatPath"
   }
@@ -567,8 +570,9 @@ function Assert-Win7CatalogSignature {
       }
       $allCerts = @($cms.Certificates)
       $digestOid = $cms.SignerInfos[0].DigestAlgorithm.Value
-      if ($digestOid -and $digestOid -ne '1.3.14.3.2.26') {
-        Write-Warning "Catalog '$CatPath' SignerInfo digest OID is $digestOid (expected SHA-1 1.3.14.3.2.26 for stock Windows 7 SP1)."
+      $expectedOid = if ($ExpectedDigestAlg -eq 'sha256') { '2.16.840.1.101.3.4.2.1' } else { '1.3.14.3.2.26' }
+      if ($digestOid -and $digestOid -ne $expectedOid) {
+        Write-Warning "Catalog '$CatPath' SignerInfo digest OID is $digestOid (expected $ExpectedDigestAlg $expectedOid)."
       }
     } else {
       $embeddedCol = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection

@@ -7,7 +7,7 @@
 #include "vag_dxtest.h"
 
 #ifndef _WIN64
-#include <d3d8.h>
+#include "d3d8_min.h"
 
 namespace vag {
 namespace {

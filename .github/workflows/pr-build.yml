@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   win7-drivers:
-    name: Build Windows 7 Drivers & Agent (x64 & x86)
+    name: Build Multi-OS Windows Drivers & Agent (Win7/Win8/Win10/XP)
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -36,6 +36,12 @@ jobs:
         with:
           path: ${{ runner.temp }}/wdk-22621-km-x86
           key: windows-2022-wdk-22621-km-x86-v1
+
+      - name: Cache YY-Thunks v1.2.3 (for Windows XP SP3 thunking)
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/yy-thunks-v1.2.3
+          key: windows-2022-yy-thunks-v1.2.3
 
       - name: Ensure Windows Driver Kit (WDK) and 22621 km\x86 libs are installed
         shell: pwsh
@@ -117,7 +123,7 @@ jobs:
           Write-Host "WDK 22621 km\x86 ready: $kmX86Ready"
           "WDK22621_KM_X86=$kmX86Ready" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Build and sign Windows 7 driver packages (x64 & x86) & vag-agent
+      - name: Build and sign multi-OS Windows driver packages & Guest Agent
         shell: pwsh
         env:
           WIN7_TEST_CERT_PFX_B64: ${{ secrets.WIN7_TEST_CERT_PFX_B64 }}
@@ -135,6 +141,7 @@ jobs:
             WorkDir        = (Join-Path $env:RUNNER_TEMP 'win7-work')
             OutDir         = $outDir
             Wdk22621KmX86  = $env:WDK22621_KM_X86
+            YyThunksDir    = (Join-Path $env:RUNNER_TEMP 'yy-thunks-v1.2.3')
             BuildProbe     = $true
           }
           if ($pfxPath) {
@@ -144,15 +151,28 @@ jobs:
           & "$env:GITHUB_WORKSPACE\Source\scripts\build-win7-drivers.ps1" @params
 
           foreach ($req in @(
+            (Join-Path $outDir 'build-manifest.json'),
             (Join-Path $outDir "pkg$minor\viogpu3d.cat"),
             (Join-Path $outDir "pkg$minor-x86\viogpu3d.cat"),
+            (Join-Path $outDir "pkg$minor-win8\viogpu3d.cat"),
+            (Join-Path $outDir "pkg$minor-win8-x86\viogpu3d.cat"),
+            (Join-Path $outDir "pkg$minor-modern\viogpu3d.cat"),
+            (Join-Path $outDir "pkg$minor-modern-x86\viogpu3d.cat"),
+            (Join-Path $outDir 'xp-x86\viogpu_xp.inf'),
+            (Join-Path $outDir 'xp-x86\vagvbe.sys'),
             (Join-Path $outDir 'agent\vag-agent.exe'),
             (Join-Path $outDir 'agent\vag-agent-x86.exe'),
-            (Join-Path $outDir 'agent\Setup.exe')
+            (Join-Path $outDir 'agent\Setup.exe'),
+            (Join-Path $outDir 'probe\d3dprobe.exe'),
+            (Join-Path $outDir 'probe\d3dprobe_x86.exe')
           )) {
             if (-not (Test-Path -LiteralPath $req)) {
-              throw "Missing expected Windows 7 build artifact: $req"
+              throw "Missing expected Windows driver/tools build artifact: $req"
             }
+          }
+          $manifest = Get-Content -LiteralPath (Join-Path $outDir 'build-manifest.json') -Raw | ConvertFrom-Json
+          if ($manifest.schema_version -ne 1) {
+            throw "Unexpected build-manifest.json schema_version: $($manifest.schema_version)"
           }
 
       - name: Clean up temporary Windows signing certificate
@@ -172,7 +192,7 @@ jobs:
 
   macos-pr-test-build:
     name: Build macOS PR Test App & Guest Tools ISO
-    runs-on: macos-26
+    runs-on: xcode-27
     needs: win7-drivers
     steps:
       - name: Checkout repository
@@ -205,49 +225,64 @@ jobs:
             Source/Build/GPU-arm64
             Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
             Source/Build/Vendor-src/zydis
-          key: macos-26-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
+          key: xcode-27-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/scripts/build-host-runtime.py', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
 
       - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)
         run: |
           python3 Source/scripts/build-host-runtime.py --skip-gpu-if-present
 
-      - name: Download Windows 7 driver package artifact
+      - name: Run host unit & HybridHypervisor regression tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v \
+            Source/tests/test_win_guest_tools_installer.py \
+            Source/tests/test_win7_driver_signing.py \
+            Source/tests/test_win7_pe_imports.py \
+            Source/tests/test_windows_profiles.py \
+            Source/tests/test_vag_vm_create.py \
+            Source/tests/test_vag_ctl.py
+
+          TMP_HH="$(mktemp -d "$RUNNER_TEMP/vag-hh-tests.XXXXXX")"
+          trap 'rm -rf "$TMP_HH"' EXIT
+          HH_C="Source/Build/HybridEngine/Package/Sources/CEngine"
+          CFLAGS=(
+            -O2 -std=c11 -march=armv8.5-a+crc
+            -I"$HH_C" -I"$HH_C/include"
+            -I"$HH_C/generated/zydis/include"
+            -I"$HH_C/generated/zydis/zycore/include"
+            -I"$HH_C/generated/zydis/src"
+            -DZYDIS_STATIC_BUILD -DZYCORE_STATIC_BUILD -DZYDIS_MINIMAL_MODE
+            -DZYDIS_DISABLE_ENCODER -DZYDIS_DISABLE_FORMATTER
+            -DZYDIS_DISABLE_AVX512 -DZYDIS_DISABLE_KNC -DZYDIS_DISABLE_SEGMENT
+          )
+          SRCS=("$HH_C"/*.c "$HH_C/generated/zydis/src"/*.c)
+          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/stk-cache-store-invalidation.c "${SRCS[@]}" -o "$TMP_HH/stk-cache-store-invalidation"
+          "$TMP_HH/stk-cache-store-invalidation"
+          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/reuse-dead-block-link.c "${SRCS[@]}" -o "$TMP_HH/reuse-dead-block-link"
+          "$TMP_HH/reuse-dead-block-link"
+          cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/test-hash-tear-and-pt-class.c "${SRCS[@]}" -o "$TMP_HH/test-hash-tear-and-pt-class"
+          "$TMP_HH/test-hash-tear-and-pt-class"
+          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/pfn-fetch-cache-cow.c "${SRCS[@]}" -o "$TMP_HH/pfn-fetch-cache-cow"
+          "$TMP_HH/pfn-fetch-cache-cow"
+          cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/synic-stimer-hlt-race.c "${SRCS[@]}" -o "$TMP_HH/synic-stimer-hlt-race"
+          "$TMP_HH/synic-stimer-hlt-race"
+          python3 Source/HybridHypervisor/Tests/test-pt-class-and-walk.py
+
+      - name: Download Windows driver package artifact
         uses: actions/download-artifact@v8
         with:
           name: pr-${{ github.event.pull_request.number }}-win7-drivers
           path: out-win7
 
-      - name: Build VirtualAeroGlassTools.iso (dual-arch x64 & x86)
+      - name: Build VirtualAeroGlassTools.iso (multi-OS manifest)
         run: |
           mkdir -p pr-out
-          PKG_DIR="$(find out-win7 -maxdepth 1 -type d -name 'pkg*' ! -name '*-x86' ! -name '*_x86' | sort | tail -n 1)"
-          PKG_DIR_X86="$(find out-win7 -maxdepth 1 -type d \( -name 'pkg*-x86' -o -name 'pkg*_x86' \) | sort | tail -n 1)"
-          if [ -z "$PKG_DIR" ] || [ ! -d "$PKG_DIR" ]; then
-            echo "Missing x64 pkgNNNNN directory under out-win7" >&2
-            exit 1
-          fi
-          if [ -z "$PKG_DIR_X86" ] || [ ! -d "$PKG_DIR_X86" ]; then
-            echo "Missing x86 pkgNNNNN-x86 directory under out-win7" >&2
-            exit 1
-          fi
-          if [ ! -f out-win7/agent/vag-agent.exe ]; then
-            echo "Missing x64 Guest Agent: out-win7/agent/vag-agent.exe" >&2
-            exit 1
-          fi
-          if [ ! -f out-win7/agent/vag-agent-x86.exe ]; then
-            echo "Missing x86 Guest Agent: out-win7/agent/vag-agent-x86.exe" >&2
-            exit 1
-          fi
-          if [ ! -f out-win7/agent/Setup.exe ]; then
-            echo "Missing Guest Tools Setup: out-win7/agent/Setup.exe" >&2
+          if [ ! -f out-win7/build-manifest.json ]; then
+            echo "Missing out-win7/build-manifest.json from win7-drivers job" >&2
             exit 1
           fi
           python3 Source/scripts/build-win7-guest-tools-iso.py \
-            --drivers "$PKG_DIR" \
-            --drivers-x86 "$PKG_DIR_X86" \
-            --agent out-win7/agent/vag-agent.exe \
-            --agent-x86 out-win7/agent/vag-agent-x86.exe \
-            --setup out-win7/agent/Setup.exe \
+            --build-manifest out-win7/build-manifest.json \
             --version-json-out pr-out/VirtualAeroGlassTools.version.json \
             --output pr-out/VirtualAeroGlassTools.iso
 

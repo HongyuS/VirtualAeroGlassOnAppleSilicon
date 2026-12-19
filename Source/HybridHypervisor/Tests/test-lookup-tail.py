@@ -11,7 +11,7 @@ import subprocess
 
 
 def function(source, name):
-    found = re.search(r'(?m)^(?:static )?[^;{\n]+\b'+name+r'\([^;{]*\)\s*\{', source)
+    found = re.search(r'(?m)^(?:static )?[A-Za-z_][^;{\n]*\b'+name+r'\([^;{]*\)\s*\{', source)
     if not found:
         raise ValueError('missing production function: '+name)
     depth, at = 1, found.end()
@@ -33,14 +33,22 @@ PREFIX = r'''
 #define BLOCK_BASE(part) ((part) ? BLOCKS_MAX : 0)
 typedef struct { u64 rip; u32 view, entry_word; } HostBlock;
 static HostBlock hblocks[BLOCKS_MAX * 2];
+static u32 hblock_entry_words[BLOCKS_MAX * 2];
+static HostBlock *last_tr_block;
 static u32 hblock_count[2];
-static u32 storage[4096], *cc_base = storage, *cc_cursor[2];
+static u32 storage[4096], *cc_base = storage, *cc_cursor[2], *island_cursor[3];
 u32 *tr_cc;
 int cur_part;
 static TrStats stats;
 u64 tr_stub_lookup = PRIV_VA + OFF_CC + 4000 * 4;
 u64 tr_cc_va(const u32 *p) { return PRIV_VA + OFF_CC + (u64)(p - cc_base) * 4; }
 static u32 *cc_host(u64 p) { return cc_base + (p - PRIV_VA - OFF_CC) / 4; }
+static void cc_skip_stubs(int part) { (void)part; }
+static int cc_bank(const u32 *p) { (void)p; return 0; }
+static u64 bank_stubs_off(int bank) { (void)bank; return OFF_STUBS; }
+static void code_published(void) {}
+u64 tr_stub_delta(void) { return 0; }
+static u32 *get_or_alloc_island(int bank, HostBlock *to, u64 arm) { (void)bank; (void)to; (void)arm; return NULL; }
 static void *invalidated[8];
 static size_t lengths[8];
 static unsigned invalidations;
@@ -59,6 +67,9 @@ static void reset(void) {
     hblock_count[0] = hblock_count[1] = 1;
     hblocks[0] = (HostBlock){.rip=0x7fff10000000ULL, .view=0x40000001, .entry_word=32};
     hblocks[8] = (HostBlock){.rip=0x7fff50000000ULL, .view=7, .entry_word=2080};
+    hblock_entry_words[0] = 32;
+    hblock_entry_words[8] = 2080;
+    last_tr_block = NULL;
     invalidations = 0;
 }
 static u32 svc_word(int kind) { return 0xD4000001u | (u32)kind << 5; }
@@ -93,9 +104,9 @@ static void tail(int kind, int part) {
 }
 int main(void) {
     for (int part = 0; part < 2; part++) {
-        tail(SVC_CALL, part); tail(SVC_DIRECT, part); tail(SVC_JCC, part);
+        tail(SVC_CALL, part); tail(SVC_DIRECT, part); tail(SVC_JCC, part); tail(SVC_DEAD, part);
     }
-    const u32 rejected[] = {0xD503201Fu, 0x14000001u, 0, svc_word(SVC_DEAD), svc_word(SVC_SINGLE_DONE)};
+    const u32 rejected[] = {0xD503201Fu, 0x14000001u, 0, svc_word(SVC_LOOKUP_MISS), svc_word(SVC_SINGLE_DONE)};
     for (unsigned i = 0; i < sizeof(rejected)/sizeof(rejected[0]); i++) {
         reset(); storage[36] = rejected[i];
         tr_lookup_tail(tr_cc_va(storage + 36), 0x7fff50000000ULL);
@@ -103,12 +114,19 @@ int main(void) {
     }
     for (int kind = SVC_DIRECT; kind <= SVC_CALL; kind++) {
         reset(); storage[36] = kind == SVC_CALL ? 0x94000001u : svc_word(kind);
-        tr_link(tr_cc_va(storage + 36), kind, tr_cc_va(storage + 2080), 7);
+        tr_link(tr_cc_va(storage + 36), kind, tr_cc_va(storage + 2080), 7, 0x7fff50000000ULL);
         assert(invalidations == 2 && (stats.call_tails + stats.jump_tails) == 1);
     }
     reset(); storage[36] = svc_word(SVC_DIRECT);
-    tr_link(tr_cc_va(storage + 36), SVC_DIRECT, tr_cc_va(storage + 2080), hblocks[0].view);
+    tr_link(tr_cc_va(storage + 36), SVC_DIRECT, tr_cc_va(storage + 2080), hblocks[0].view, 0x7fff50000000ULL);
     assert(invalidations == 1 && !stats.call_tails && !stats.jump_tails);
+    // Reject target RIP mismatch and SVC_CALL on non-BL opcode.
+    reset(); storage[36] = svc_word(SVC_DIRECT);
+    tr_link(tr_cc_va(storage + 36), SVC_DIRECT, tr_cc_va(storage + 2080), 7, 0x7fff50000001ULL);
+    assert(storage[36] == svc_word(SVC_DIRECT) && invalidations == 0);
+    reset(); storage[36] = 0xD503201Fu;
+    tr_link(tr_cc_va(storage + 36), SVC_CALL, tr_cc_va(storage + 2080), 7, 0x7fff50000000ULL);
+    assert(storage[36] == 0xD503201Fu && invalidations == 0);
     puts("PASS actual cross-key call/direct/conditional tail encodings, LR/flags preservation, both cache parts, exact-site guards and same-key links");
     return 0;
 }
@@ -121,7 +139,8 @@ def main():
     args = parser.parse_args()
     source = Path(__file__).resolve().parents[1]/'Sources/CEngine'
     translation = (source/'translate.c').read_text()
-    body = '\n\n'.join((PREFIX, function((source/'emit_int.c').read_text(), 'movimm'),
+    emit_int = (source/'emit_int.c').read_text()
+    body = '\n\n'.join((PREFIX, function(emit_int, 'logimm'), function(emit_int, 'movimm'),
                          *(function(translation, name) for name in ('block_at', 'tr_lookup_tail', 'tr_link')),
                          CHECKS))
     code = args.output/'lookup-tail-check.c'

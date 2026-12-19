@@ -38,6 +38,10 @@ typedef struct TcgHandoffOps {
      * sysexit/int/iret/CR3 switch) during a fallback quantum: immediately zero
      * remaining TCG quota and return to the engine on the next boundary. */
     void (*trip_fallback)(CPUState *cpu);
+    /* Flush any deferred TCG soft-TLB / jump-cache invalidation before TCG
+     * walks guest memory (interrupt/exception delivery, HLT wake, atomic step,
+     * or TB lookup/execution) after returning from the engine. */
+    void (*prepare_tcg)(CPUState *cpu);
 } TcgHandoffOps;
 
 extern const TcgHandoffOps *tcg_handoff;
@@ -46,6 +50,13 @@ static inline void tcg_handoff_trip_fallback(CPUState *cpu)
 {
     if (unlikely(tcg_handoff && tcg_handoff->trip_fallback)) {
         tcg_handoff->trip_fallback(cpu);
+    }
+}
+
+static inline void tcg_handoff_prepare_tcg(CPUState *cpu)
+{
+    if (unlikely(tcg_handoff && tcg_handoff->prepare_tcg)) {
+        tcg_handoff->prepare_tcg(cpu);
     }
 }
 

@@ -113,17 +113,15 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
         new_bitmask = g->enabled_output_bitmask & ~(1 << idx);
     }
 
-    if (g->req_state[idx].x == info->xoff &&
-        g->req_state[idx].y == info->yoff &&
-        g->req_state[idx].refresh_rate == info->refresh_rate &&
-        g->req_state[idx].width == info->width &&
-        g->req_state[idx].height == info->height &&
-        g->req_state[idx].width_mm == info->width_mm &&
-        g->req_state[idx].height_mm == info->height_mm &&
-        g->enabled_output_bitmask == new_bitmask) {
-        return;
-    }
-
+    /*
+     * A request that matches the command-line xres/yres is still a real
+     * frontend announcement. The values seeded at realize time configure the
+     * device, but they did not raise a config interrupt. Windows' WDDM driver
+     * boots at its own 1024x768 fallback until it receives this event, and
+     * the explicit reannouncement path is allowed to deliver it again after
+     * the guest is ready. Assignments below are idempotent, so always notify
+     * when the console layer actually invokes this callback.
+     */
     g->req_state[idx].x = info->xoff;
     g->req_state[idx].y = info->yoff;
     g->req_state[idx].refresh_rate = info->refresh_rate;

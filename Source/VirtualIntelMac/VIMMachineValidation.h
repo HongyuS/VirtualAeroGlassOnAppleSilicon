@@ -17,6 +17,13 @@ static BOOL ValidMediaPath(id path) {
     return [path isKindOfClass:NSString.class] && (![path length] || [path isAbsolutePath]);
 }
 
+static BOOL ValidPackageOrAbsoluteMediaPath(id path) {
+    if (![path isKindOfClass:NSString.class]) return NO;
+    NSString *value = (NSString *)path;
+    if (!value.length) return YES;
+    return value.length <= 4096 && ![[value pathComponents] containsObject:@".."];
+}
+
 static BOOL ValidSharedFolder(id item) {
     if (![item isKindOfClass:NSDictionary.class]) return NO;
     NSString *name = item[@"Name"], *path = item[@"Path"];
@@ -108,9 +115,35 @@ static NSDictionary<NSString *, VIMSettingRule> *PackageSettingRules(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSMutableDictionary *all = [EditableSettingRules() mutableCopy];
-        all[@"FirmwareSource"] = SettingChoice(@[@"application", @"package", @"seabios"]);
-        all[@"NetworkAdapter"] = SettingChoice(@[@"e1000", @"e1000-82545em", @"virtio-net-pci", @"rtl8139"]);
-        all[@"WindowsGPU"] = SettingChoice(@[@"neptune", @"virtio-vga-gl", @"vga"]);
+        all[@"FirmwareSource"] = SettingChoice(@[@"application", @"package", @"seabios", @"ovmf-x64"]);
+        all[@"NetworkAdapter"] = SettingChoice(@[@"rtl8139", @"e1000", @"e1000e", @"e1000-82545em", @"virtio-net-pci"]);
+        all[@"WindowsGPU"] = SettingChoice(@[@"neptune", @"virtio-vga-gl", @"vga", @"vmware-svga"]);
+        all[@"GuestArch"] = SettingChoice(@[@"x86", @"x64"]);
+        all[@"GuestVersion"] = ^BOOL(id value, NSString *guest) {
+            if (![value isKindOfClass:NSString.class]) return NO;
+            NSString *str = (NSString *)value;
+            if (!str.length) return YES;
+            return str.length <= 64 && VIMWindowsParseNTVersionString(str, guest, nil, NULL, NULL);
+        };
+        all[@"GuestBuild"] = ^BOOL(id value, NSString *guest) {
+            if ([value isKindOfClass:NSString.class]) {
+                NSString *str = (NSString *)value;
+                if (!str.length) return YES;
+                return str.length <= 64 && VIMWindowsParseNTVersionString(str, guest, nil, NULL, NULL);
+            }
+            return VIMWindowsExtractIntegerNumber(value, 1, 999999, NULL);
+        };
+        all[@"MachineChipset"] = SettingChoice(@[@"pc", @"q35"]);
+        all[@"StorageBus"] = SettingChoice(@[@"ide", @"ahci", @"nvme", @"virtio-scsi"]);
+        all[@"AudioDevice"] = SettingChoice(@[@"ac97", @"es1370", @"usb-audio", @"intel-hda", @"ich9-intel-hda"]);
+        all[@"ExpressSetupISO"] = ^BOOL(id value, NSString *guest) {
+            (void)guest;
+            return ValidPackageOrAbsoluteMediaPath(value);
+        };
+        all[@"ExpressFloppy"] = ^BOOL(id value, NSString *guest) {
+            (void)guest;
+            return ValidPackageOrAbsoluteMediaPath(value);
+        };
         rules = [all copy];
     });
     return rules;

@@ -10,6 +10,8 @@ set "NORESTART=0"
 set "NOWINSAT=0"
 set "TLSFIX=0"
 set "NOTLSFIX=0"
+set "NODRIVER=0"
+set "ENABLE_DEV_HARNESS=0"
 for %%A in (%*) do (
     if /I "%%~A"=="/quiet" set "QUIET=1"
     if /I "%%~A"=="-quiet" set "QUIET=1"
@@ -21,6 +23,10 @@ for %%A in (%*) do (
     if /I "%%~A"=="-tlsfix" set "TLSFIX=1"
     if /I "%%~A"=="/notlsfix" set "NOTLSFIX=1"
     if /I "%%~A"=="-notlsfix" set "NOTLSFIX=1"
+    if /I "%%~A"=="/nodriver" set "NODRIVER=1"
+    if /I "%%~A"=="-nodriver" set "NODRIVER=1"
+    if /I "%%~A"=="/enable-dev-harness" set "ENABLE_DEV_HARNESS=1"
+    if /I "%%~A"=="-enable-dev-harness" set "ENABLE_DEV_HARNESS=1"
 )
 
 "%SYSNATIVE%\net.exe" session >nul 2>&1
@@ -46,6 +52,12 @@ if "%TLSFIX%"=="1" (
 )
 if "%NOTLSFIX%"=="1" (
     if defined ARGS (set "ARGS=%ARGS% /notlsfix") else (set "ARGS=/notlsfix")
+)
+if "%NODRIVER%"=="1" (
+    if defined ARGS (set "ARGS=%ARGS% /nodriver") else (set "ARGS=/nodriver")
+)
+if "%ENABLE_DEV_HARNESS%"=="1" (
+    if defined ARGS (set "ARGS=%ARGS% /enable-dev-harness") else (set "ARGS=/enable-dev-harness")
 )
 
 set "ELEV_VBS=%TEMP%\vag_elevate_%RANDOM%_%RANDOM%.vbs"
@@ -73,12 +85,22 @@ set "ROOT=%SCRIPT_DIR%"
 if not exist "%ROOT%drivers\viogpu3d\viogpu3d.inf" if exist "%SCRIPT_DIR%..\drivers\viogpu3d\viogpu3d.inf" (
     for %%I in ("%SCRIPT_DIR%..") do set "ROOT=%%~fI"
 )
+if not exist "%ROOT%agent\vag-agent.exe" if not exist "%ROOT%agent\vag-agent-x86.exe" (
+    if exist "%SCRIPT_DIR%..\agent\vag-agent.exe" (
+        for %%I in ("%SCRIPT_DIR%..") do set "ROOT=%%~fI"
+    ) else if exist "%SCRIPT_DIR%..\agent\vag-agent-x86.exe" (
+        for %%I in ("%SCRIPT_DIR%..") do set "ROOT=%%~fI"
+    )
+)
 if not "%ROOT:~-1%"=="\" set "ROOT=%ROOT%\"
 
 set "NATIVE_PF=%ProgramFiles%"
 if defined ProgramW6432 set "NATIVE_PF=%ProgramW6432%"
 set "AGENT_DIR=%NATIVE_PF%\Virtual Aero Glass"
-set "VAG_DATA_DIR=%ProgramData%\VirtualAeroGlass"
+set "VAG_DATA_BASE=%ProgramData%"
+if not defined VAG_DATA_BASE if defined ALLUSERSPROFILE set "VAG_DATA_BASE=%ALLUSERSPROFILE%\Application Data"
+if not defined VAG_DATA_BASE set "VAG_DATA_BASE=C:\ProgramData"
+set "VAG_DATA_DIR=%VAG_DATA_BASE%\VirtualAeroGlass"
 if not exist "%VAG_DATA_DIR%" mkdir "%VAG_DATA_DIR%" >nul 2>&1
 set "INSTALL_LOG=%VAG_DATA_DIR%\install.log"
 set "SETUPAPI_LOG=%SystemRoot%\inf\setupapi.dev.log"
@@ -92,18 +114,106 @@ echo   Virtual Aero Glass - Windows Guest Tools Installer
 echo ============================================================
 echo.
 
+set "WIN_VER=unknown"
+set "WIN_MAJOR="
+set "WIN_MINOR="
+set "WIN_BUILD="
+set "WIN_MAJOR_DEC="
+set "WIN_MINOR_DEC="
+set "WIN_BUILD_DEC=0"
+set "REG_OUT=%TEMP%\vag_winver_%RANDOM%_%RANDOM%.log"
+"%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentMajorVersionNumber > "%REG_OUT%" 2>nul
+if not errorlevel 1 (
+    for /f "usebackq tokens=1,2,3" %%A in ("%REG_OUT%") do (
+        if /I "%%A"=="CurrentMajorVersionNumber" set "WIN_MAJOR=%%C"
+    )
+)
+"%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentMinorVersionNumber > "%REG_OUT%" 2>nul
+if not errorlevel 1 (
+    for /f "usebackq tokens=1,2,3" %%A in ("%REG_OUT%") do (
+        if /I "%%A"=="CurrentMinorVersionNumber" set "WIN_MINOR=%%C"
+    )
+)
+"%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentBuildNumber > "%REG_OUT%" 2>nul
+if not errorlevel 1 (
+    for /f "usebackq tokens=1,2,3" %%A in ("%REG_OUT%") do (
+        if /I "%%A"=="CurrentBuildNumber" set "WIN_BUILD=%%C"
+    )
+)
+if defined WIN_MAJOR set /a WIN_MAJOR_DEC=%WIN_MAJOR% 2>nul
+if defined WIN_MINOR set /a WIN_MINOR_DEC=%WIN_MINOR% 2>nul
+if defined WIN_BUILD set /a WIN_BUILD_DEC=%WIN_BUILD% 2>nul
+if defined WIN_MAJOR_DEC goto :have_nt_major
+"%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentVersion > "%REG_OUT%" 2>nul
+if not errorlevel 1 (
+    for /f "usebackq tokens=1,2,3" %%A in ("%REG_OUT%") do (
+        if /I "%%A"=="CurrentVersion" set "WIN_VER=%%C"
+    )
+)
+for /f "tokens=1,2 delims=." %%A in ("%WIN_VER%") do (
+    set /a WIN_MAJOR_DEC=%%A 2>nul
+    set /a WIN_MINOR_DEC=%%B 2>nul
+)
+goto :have_nt_version
+:have_nt_major
+if not defined WIN_MINOR_DEC set "WIN_MINOR_DEC=0"
+set "WIN_VER=%WIN_MAJOR_DEC%.%WIN_MINOR_DEC%"
+:have_nt_version
+del /f /q "%REG_OUT%" >nul 2>&1
+if not defined WIN_MAJOR_DEC set "WIN_MAJOR_DEC=0"
+if not defined WIN_MINOR_DEC set "WIN_MINOR_DEC=0"
+if not defined WIN_BUILD_DEC set "WIN_BUILD_DEC=0"
+set "IS_PRE_VISTA=0"
+if %WIN_MAJOR_DEC% GTR 0 if %WIN_MAJOR_DEC% LSS 6 set "IS_PRE_VISTA=1"
+if %WIN_MAJOR_DEC% EQU 6 if %WIN_MINOR_DEC% EQU 0 if %WIN_BUILD_DEC% LSS 5000 set "IS_PRE_VISTA=1"
+set "HAS_BCDEDIT=0"
+if exist "%SYSNATIVE%\bcdedit.exe" set "HAS_BCDEDIT=1"
+set "HAS_PNPUTIL=0"
+if exist "%SYSNATIVE%\pnputil.exe" set "HAS_PNPUTIL=1"
+set "HAS_ICACLS=0"
+if exist "%SYSNATIVE%\icacls.exe" set "HAS_ICACLS=1"
+set "HAS_CERTUTIL=0"
+if exist "%SYSNATIVE%\certutil.exe" set "HAS_CERTUTIL=1"
+>> "%INSTALL_LOG%" echo Detected Windows NT version: %WIN_VER% build %WIN_BUILD_DEC% ^(IS_PRE_VISTA=%IS_PRE_VISTA% bcd=%HAS_BCDEDIT% pnp=%HAS_PNPUTIL% cert=%HAS_CERTUTIL%^)
+
 set "ARCH=x64"
 if /I "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 set "ARCH=x86"
+set "REG64_FLAG="
+if "%IS_PRE_VISTA%"=="0" if /I "%ARCH%"=="x64" set "REG64_FLAG=/reg:64"
+
+rem Continuous NT (major, minor, build) driver routing:
+rem   Win7 / Server 2008 R2 (6.1)            -> drivers\viogpu3d{-x86}\viogpu3d.inf (zero Win7 regression)
+rem   XPDM (5.x or Longhorn pre-reset <5000) -> drivers\xp-%ARCH%\viogpu_xp.inf (only if present)
+rem   WDDM 1.0 (Longhorn post/Vista >=5000)  -> drivers\vista-%ARCH%\viogpu3d.inf (only if present)
+rem   WDDM 1.2/1.3 (Win8.0 6.2 / Win8.1 6.3) -> drivers\wddm-win8-%ARCH%\viogpu3d.inf (only if present)
+rem   WDDM 2.0/2.2 (Win10/Win11 >=10.0)      -> drivers\wddm-modern-%ARCH%\viogpu3d.inf (only if present)
+set "DRV_INF="
+if "%WIN_VER%"=="6.1" (
+    if /I "%ARCH%"=="x86" (
+        set "DRV_INF=%ROOT%drivers\viogpu3d-x86\viogpu3d.inf"
+    ) else (
+        set "DRV_INF=%ROOT%drivers\viogpu3d\viogpu3d.inf"
+    )
+) else if "%IS_PRE_VISTA%"=="1" (
+    if exist "%ROOT%drivers\xp-%ARCH%\viogpu_xp.inf" set "DRV_INF=%ROOT%drivers\xp-%ARCH%\viogpu_xp.inf"
+) else if "%WIN_VER%"=="6.0" (
+    if exist "%ROOT%drivers\vista-%ARCH%\viogpu3d.inf" set "DRV_INF=%ROOT%drivers\vista-%ARCH%\viogpu3d.inf"
+) else if %WIN_MAJOR_DEC% GEQ 10 (
+    if exist "%ROOT%drivers\wddm-modern-%ARCH%\viogpu3d.inf" set "DRV_INF=%ROOT%drivers\wddm-modern-%ARCH%\viogpu3d.inf"
+) else if %WIN_MAJOR_DEC% EQU 6 (
+    if exist "%ROOT%drivers\wddm-win8-%ARCH%\viogpu3d.inf" set "DRV_INF=%ROOT%drivers\wddm-win8-%ARCH%\viogpu3d.inf"
+)
 if /I "%ARCH%"=="x86" (
-    set "DRV_INF=%ROOT%drivers\viogpu3d-x86\viogpu3d.inf"
     set "AGENT_SRC=%ROOT%agent\vag-agent-x86.exe"
 ) else (
-    set "DRV_INF=%ROOT%drivers\viogpu3d\viogpu3d.inf"
     set "AGENT_SRC=%ROOT%agent\vag-agent.exe"
 )
-echo Target architecture: %ARCH%
+echo Target architecture: %ARCH% ^(Windows NT %WIN_VER%.%WIN_BUILD_DEC%^)
 >> "%INSTALL_LOG%" echo Target architecture: %ARCH%
-if not exist "%DRV_INF%" (
+set "SKIP_DRIVER=%NODRIVER%"
+if not defined DRV_INF set "SKIP_DRIVER=1"
+
+if "%SKIP_DRIVER%"=="0" if not exist "%DRV_INF%" (
     echo ERROR: Driver INF not found for %ARCH%: %DRV_INF%
     >> "%INSTALL_LOG%" echo ERROR: Driver INF not found for %ARCH%: %DRV_INF%
     goto :fail
@@ -114,28 +224,7 @@ if not exist "%AGENT_SRC%" (
     goto :fail
 )
 
-set "WIN_VER=unknown"
-set "WIN_MAJOR="
-set "WIN_MAJOR_DEC="
-set "REG_OUT=%TEMP%\vag_winver_%RANDOM%_%RANDOM%.log"
-"%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentMajorVersionNumber > "%REG_OUT%" 2>nul
-if not errorlevel 1 (
-    for /f "usebackq tokens=1,2,3" %%A in ("%REG_OUT%") do (
-        if /I "%%A"=="CurrentMajorVersionNumber" set "WIN_MAJOR=%%C"
-    )
-)
-if defined WIN_MAJOR set /a WIN_MAJOR_DEC=%WIN_MAJOR% 2>nul
-if defined WIN_MAJOR_DEC set "WIN_VER=%WIN_MAJOR_DEC%.0"
-if "%WIN_VER%"=="unknown" (
-    "%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v CurrentVersion > "%REG_OUT%" 2>nul
-    if not errorlevel 1 (
-        for /f "usebackq tokens=1,2,3" %%A in ("%REG_OUT%") do (
-            if /I "%%A"=="CurrentVersion" set "WIN_VER=%%C"
-        )
-    )
-)
-del /f /q "%REG_OUT%" >nul 2>&1
->> "%INSTALL_LOG%" echo Detected Windows NT version: %WIN_VER%
+if "%SKIP_DRIVER%"=="1" goto :skip_driver_steps
 
 rem --- Step 1: Driver test certificate(s) per ISO cert\ contract ---
 rem   Mode 2 (cert\root\, cert\publisher\, or cert\ca\ present):
@@ -144,6 +233,11 @@ rem     cert\ca\*.cer        -> LocalMachine\CA ONLY (optional)
 rem     cert\publisher\*.cer -> LocalMachine\TrustedPublisher ONLY (required >= 1)
 rem   Mode 1 (otherwise, top-level cert\*.cer):
 rem     cert\*.cer           -> LocalMachine\Root AND LocalMachine\TrustedPublisher
+if "%HAS_CERTUTIL%"=="0" (
+    echo [1/5] Skipping certutil step: certutil.exe absent on NT %WIN_VER%.%WIN_BUILD_DEC% ^(use Setup.exe for CryptoAPI cert install^).
+    >> "%INSTALL_LOG%" echo [WARN] certutil.exe absent; skipped CLI cert install
+    goto :after_cert
+)
 set "CERT_CHAIN_MODE=0"
 if exist "%ROOT%cert\root\" set "CERT_CHAIN_MODE=1"
 if exist "%ROOT%cert\publisher\" set "CERT_CHAIN_MODE=1"
@@ -187,8 +281,26 @@ goto :after_cert
 
 :after_cert
 
+if "%HAS_PNPUTIL%"=="0" (
+    echo [2/5] Skipping BCD test-signing ^(bcdedit/pnputil absent on NT %WIN_VER%.%WIN_BUILD_DEC%^).
+    echo [3/5] Installing legacy display driver ^(%ARCH%^)...
+    "%SYSNATIVE%\rundll32.exe" setupapi.dll,InstallHinfSection DefaultInstall 132 "%DRV_INF%"
+    if errorlevel 1 (
+        echo ERROR: Legacy display driver install failed.
+        >> "%INSTALL_LOG%" echo ERROR: Legacy display driver install failed.
+        goto :fail
+    )
+    set "NEEDS_REBOOT=1"
+    >> "%INSTALL_LOG%" echo [OK] Installed legacy display driver INF
+    goto :after_driver_steps
+)
+
 echo [2/5] Enabling Windows test-signing mode...
 set "TESTSIGNING_ACTIVE=0"
+if "%HAS_BCDEDIT%"=="0" (
+    echo       bcdedit.exe not present; skipping BCD test-signing.
+    goto :step3_pnp
+)
 "%SYSNATIVE%\reg.exe" query "HKLM\SYSTEM\CurrentControlSet\Control" /v SystemStartOptions 2>nul | "%SYSNATIVE%\findstr.exe" /I "TESTSIGNING" >nul
 if not errorlevel 1 set "TESTSIGNING_ACTIVE=1"
 set "BCD_OUT=%TEMP%\vag_bcdedit_%RANDOM%_%RANDOM%.log"
@@ -208,12 +320,13 @@ if "%TESTSIGNING_ACTIVE%"=="1" (
     echo       Test-signing mode is already active for this boot.
     >> "%INSTALL_LOG%" echo [OK] Test-signing already active
 ) else (
-    echo       Test-signing mode enabled in BCD ^(reboot required before WDDM 1.1 driver loads^).
+    echo       Test-signing mode enabled in BCD ^(reboot required before WDDM driver loads^).
     >> "%INSTALL_LOG%" echo [OK] Test-signing enabled ^(reboot required^)
     set "NEEDS_REBOOT=1"
 )
 
-echo [3/5] Installing WDDM 1.1 Aero Glass display driver ^(%ARCH%^)...
+:step3_pnp
+echo [3/5] Installing WDDM display driver ^(%ARCH%^)...
 set "PNP_OUT=%TEMP%\vag_pnputil_%RANDOM%_%RANDOM%.log"
 "%SYSNATIVE%\pnputil.exe" -i -a "%DRV_INF%" > "%PNP_OUT%" 2>&1
 set "PNPRC=%errorlevel%"
@@ -242,6 +355,13 @@ if not "%VERIFY_RC%"=="0" if not "%VERIFY_RC%"=="2" (
     goto :fail
 )
 >> "%INSTALL_LOG%" echo [OK] Verified viogpu3d driver installation ^(pnputil exit code %PNPRC%, verify exit code %VERIFY_RC%^)
+goto :after_driver_steps
+
+:skip_driver_steps
+echo [1-3/5] Skipping display driver steps ^(/nodriver or no OS-specific driver INF for NT %WIN_VER%^).
+>> "%INSTALL_LOG%" echo [OK] Skipped driver steps ^(NT %WIN_VER%^)
+
+:after_driver_steps
 
 echo [4/5] Configuring WebClient for Shared Folders...
 "%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters" /v BasicAuthLevel /t REG_DWORD /d 2 /f >nul
@@ -255,6 +375,7 @@ echo [4/5] Configuring WebClient for Shared Folders...
 echo [5/5] Installing Virtual Aero Glass Guest Agent ^(%ARCH%^)...
 if not exist "%AGENT_DIR%" mkdir "%AGENT_DIR%"
 "%SYSNATIVE%\sc.exe" stop VAGPreLogonDPI >nul 2>&1
+"%SYSNATIVE%\sc.exe" stop VAGGuestAgentService >nul 2>&1
 "%SYSNATIVE%\taskkill.exe" /F /IM vag-agent.exe >nul 2>&1
 "%SYSNATIVE%\ping.exe" -n 2 127.0.0.1 >nul
 if exist "%AGENT_DIR%\vag-agent.exe" "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\vag-agent.exe" >nul 2>&1
@@ -266,7 +387,9 @@ if errorlevel 1 (
 )
 "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\vag-agent.exe" >nul 2>&1
 
-"%SYSNATIVE%\icacls.exe" "%VAG_DATA_DIR%" /grant *S-1-5-32-545:(OI)(CI)M /T >nul 2>&1
+if "%HAS_ICACLS%"=="1" (
+    "%SYSNATIVE%\icacls.exe" "%VAG_DATA_DIR%" /grant "*S-1-5-32-545:(OI)(CI)M" /T >nul 2>&1
+)
 
 set "TLS_BAT_SRC="
 if exist "%SCRIPT_DIR%InstallTLSFix.bat" set "TLS_BAT_SRC=%SCRIPT_DIR%InstallTLSFix.bat"
@@ -288,11 +411,20 @@ if exist "%ROOT%certs" (
 )
 
 call :register_logon_task "VAGGuestAgent" "%AGENT_DIR%\vag-agent.exe" "" 0 "PT0S" 1
+if not errorlevel 1 goto :tasks_ts2_ok
+
+"%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v VAGGuestAgent /t REG_SZ /d "\"%AGENT_DIR%\vag-agent.exe\"" /f %REG64_FLAG% >nul 2>&1
+if errorlevel 1 "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v VAGGuestAgent /t REG_SZ /d "\"%AGENT_DIR%\vag-agent.exe\"" /f >nul
 if errorlevel 1 (
-    echo ERROR: Failed to register VAGGuestAgent scheduled task.
-    >> "%INSTALL_LOG%" echo ERROR: Failed to register VAGGuestAgent scheduled task.
+    echo ERROR: Failed to register VAGGuestAgent via Task Scheduler 2.0 or HKLM Run.
+    >> "%INSTALL_LOG%" echo ERROR: Failed to register VAGGuestAgent startup entry.
     goto :fail
 )
+echo       Registered HKLM Run startup entry for VAGGuestAgent ^(Task Scheduler 2.0 unavailable^).
+>> "%INSTALL_LOG%" echo [OK] Registered HKLM Run VAGGuestAgent ^(legacy fallback^)
+goto :after_tasks
+
+:tasks_ts2_ok
 echo       Registered battery-safe logon task VAGGuestAgent.
 >> "%INSTALL_LOG%" echo [OK] Registered VAGGuestAgent
 
@@ -310,6 +442,8 @@ if errorlevel 1 (
     echo       Registered on-demand elevated task VAGApplyTLSFix.
 )
 
+:after_tasks
+
 "%SYSNATIVE%\sc.exe" query VAGPreLogonDPI >nul 2>&1
 if errorlevel 1 (
     "%SYSNATIVE%\sc.exe" create VAGPreLogonDPI binPath= "\"%AGENT_DIR%\vag-agent.exe\" --dpi-service" start= auto group= "Event Log" DisplayName= "Virtual Aero Glass Pre-Logon DPI Sync" >nul 2>&1
@@ -323,8 +457,32 @@ if errorlevel 1 (
     echo       Registered early-boot service VAGPreLogonDPI.
 )
 
+if "%ENABLE_DEV_HARNESS%"=="1" (
+    "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\VirtualAeroGlass\DevHarness" /v EnableDevRpc /t REG_DWORD /d 1 /f %REG64_FLAG% >nul 2>&1
+    if errorlevel 1 "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\VirtualAeroGlass\DevHarness" /v EnableDevRpc /t REG_DWORD /d 1 /f >nul 2>&1
+    if errorlevel 1 (
+        echo       [WARN] Failed to write DevHarness registry gate; relying on marker file.
+        >> "%INSTALL_LOG%" echo [WARN] Failed to write DevHarness EnableDevRpc registry value
+    )
+    > "%VAG_DATA_DIR%\dev_harness.enabled" echo enabled=1
+    "%SYSNATIVE%\sc.exe" query VAGGuestAgentService >nul 2>&1
+    if errorlevel 1 (
+        "%SYSNATIVE%\sc.exe" create VAGGuestAgentService binPath= "\"%AGENT_DIR%\vag-agent.exe\" --service" start= auto DisplayName= "Virtual Aero Glass Guest Agent Service" >nul 2>&1
+    ) else (
+        "%SYSNATIVE%\sc.exe" stop VAGGuestAgentService >nul 2>&1
+        "%SYSNATIVE%\sc.exe" config VAGGuestAgentService binPath= "\"%AGENT_DIR%\vag-agent.exe\" --service" start= auto DisplayName= "Virtual Aero Glass Guest Agent Service" >nul 2>&1
+    )
+    if errorlevel 1 (
+        echo       [WARN] Could not register VAGGuestAgentService; Dev Harness RPC will run only via interactive session.
+        >> "%INSTALL_LOG%" echo [WARN] Failed to register VAGGuestAgentService
+    ) else (
+        echo       Enabled Dev Harness RPC gate and registered VAGGuestAgentService.
+        >> "%INSTALL_LOG%" echo [OK] Enabled Dev Harness and registered VAGGuestAgentService
+    )
+)
+
 set "IS_LEGACY_TLS_OS=0"
-if "%WIN_VER%"=="6.0" set "IS_LEGACY_TLS_OS=1"
+if "%WIN_VER%"=="6.0" if %WIN_BUILD_DEC% GEQ 6000 set "IS_LEGACY_TLS_OS=1"
 if "%WIN_VER%"=="6.1" set "IS_LEGACY_TLS_OS=1"
 
 if "%TLSFIX%"=="1" if "%IS_LEGACY_TLS_OS%"=="1" (
@@ -339,10 +497,14 @@ if "%TLSFIX%"=="1" if "%IS_LEGACY_TLS_OS%"=="1" (
 echo.
 echo Installation completed successfully!
 if "%NEEDS_REBOOT%"=="1" (
-    echo NOTE: A reboot is required so Windows activates test-signing and loads the WDDM 1.1 driver.
+    echo NOTE: A reboot is required so Windows activates all driver and system changes.
 )
-echo NOTE: The "Test Mode" corner watermark is expected because the open-source viogpu3d driver is test-signed.
-echo NOTE: After reboot, Windows 7 enables Aero Glass once Windows Experience Index runs ^("winsat formal"^).
+if "%SKIP_DRIVER%"=="0" if "%HAS_BCDEDIT%"=="1" (
+    echo NOTE: The "Test Mode" corner watermark is expected because the open-source viogpu3d driver is test-signed.
+)
+if "%IS_LEGACY_TLS_OS%"=="1" (
+    echo NOTE: After reboot, Windows 7 / Vista enables Aero Glass once Windows Experience Index runs ^("winsat formal"^).
+)
 if "%QUIET%"=="1" goto :launch_agent
 if "%NORESTART%"=="1" goto :launch_agent
 
@@ -390,6 +552,9 @@ if /I "%WINSAT_CHOICE%"=="Y" (
 :after_winsat
 
 :launch_agent
+if "%ENABLE_DEV_HARNESS%"=="1" (
+    "%SYSNATIVE%\sc.exe" start VAGGuestAgentService >nul 2>&1
+)
 "%SYSNATIVE%\schtasks.exe" /Run /TN "VAGGuestAgent" >nul 2>&1
 if errorlevel 1 (
     start "" "%AGENT_DIR%\vag-agent.exe"

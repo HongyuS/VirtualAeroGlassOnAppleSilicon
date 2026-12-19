@@ -3563,13 +3563,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Full WDDM 1.1 Aero Glass & D3D9–D3D11\nBest compatibility and performance"
+            "value" : "WDDM 1.1 Aero Glass\nBest classic D3D9–11"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "完整WDDM 1.1 Aero Glass与D3D9–D3D11\n最佳兼容性与性能"
+            "value" : "WDDM 1.1 Aero Glass\n经典D3D9–11首选"
           }
         }
       }
@@ -3597,13 +3597,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose Windows 7 or Windows Vista, a valid name, and a disk size from 20 to 2048 GB."
+            "value" : "Choose a supported Windows version, a valid name, and a disk size from 8 to 2048 GB."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请选择Windows 7或Windows Vista、有效名称，以及20至2048 GB之间的磁盘大小。"
+            "value" : "请选择受支持的Windows版本、有效名称，以及8至2048 GB之间的磁盘大小。"
           }
         }
       }
@@ -3648,13 +3648,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enter a valid name and a disk size from 20 to 2048 GB."
+            "value" : "Enter a valid name and a disk size from 8 to 2048 GB."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请输入有效名称，并设置20至2048 GB之间的磁盘大小。"
+            "value" : "请输入有效名称，并设置8至2048 GB之间的磁盘大小。"
           }
         }
       }
@@ -3665,13 +3665,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Experimental support\nClassic Windows Aero experience"
+            "value" : "WDDM 1.0/1.1 Aero\nClassic Vista SP2"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "实验性支持\n经典Windows Aero体验"
+            "value" : "WDDM 1.0/1.1 Aero\n经典Vista SP2"
           }
         }
       }
@@ -29501,19 +29501,18 @@
       }
     },
     "creation.no-iso-selected" : {
-      "comment" : "VIMNewMachineWindow.m: None (attach later)",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "None (attach later)"
+            "value" : "None (drop ISO or attach later)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无（稍后挂载）"
+            "value" : "无（拖入ISO或稍后挂载）"
           }
         }
       }
@@ -31013,19 +31012,19 @@
       }
     },
     "settings.graphics.windows-auto-scaling-note" : {
-      "comment" : "VIMMachineSettings.m: Matches Retina with Windows DPI (150% DPI on Win7/Vista); applies on next sign-in or boot.",
+      "comment" : "VIMMachineSettings.m: Matches Retina with Windows DPI (150% DPI on Vista/Win7/Win8); applies on next sign-in or boot.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Matches Retina with Windows DPI (150% DPI on Win7/Vista); applies on next sign-in or boot."
+            "value" : "Matches Retina with Windows DPI (150% DPI on Vista/Win7/Win8); applies on next sign-in or boot."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按Retina自动匹配Windows DPI（Win7/Vista为150% DPI），注销或下次开机生效。"
+            "value" : "按Retina自动匹配Windows DPI（Vista/Win7/Win8为150% DPI），注销或下次开机生效。"
           }
         }
       }
@@ -32808,6 +32807,983 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "更新客户机工具…"
+          }
+        }
+      }
+    },
+    "settings.graphics.windows-auto-scaling-note-legacy" : {
+      "comment" : "VIMMachineSettings.m: Pre-WDDM Retina DPI note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retina DPI scaling requires Windows Vista or later; Windows XP uses crisp 1x scaling."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retina DPI缩放需要Windows Vista或更高版本；Windows XP使用清晰1倍缩放。"
+          }
+        }
+      }
+    },
+    "settings.graphics.windows-auto-scaling-note-200" : {
+      "comment" : "VIMMachineSettings.m: WDDM 1.3+ HiDPI 200% note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Matches Retina with Windows DPI (up to 200% DPI); applies on next sign-in or boot."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按Retina自动匹配Windows DPI（最高200% DPI），注销或下次开机生效。"
+          }
+        }
+      }
+    },
+    "settings.scaling-filter.windows-auto-tooltip" : {
+      "comment" : "VIMMachineSettings.m: Automatic display scaling filter tooltip for Windows guests",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatic selects Nearest Neighbor when Retina is off, MetalFX on Retina Vista/Win7/Win8 (150% DPI), and Linear on Retina Win8.1/Win10/Win11 (200% DPI)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动模式在关闭Retina时选择邻近像素，在Vista/Win7/Win8开启Retina（150% DPI）时选择MetalFX，在Win8.1/Win10/Win11开启Retina（200% DPI）时选择线性过滤。"
+          }
+        }
+      }
+    },
+    "creation.windows-express-install" : {
+      "comment" : "VIMNewMachineWindow.m: Express Install checkbox",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Express Install (Unattended)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快速安装（无人值守）"
+          }
+        }
+      }
+    },
+    "creation.windows-uefi-ovmf" : {
+      "comment" : "VIMNewMachineWindow.m: UEFI OVMF x64 firmware checkbox",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI (OVMF x64)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI（OVMF x64）"
+          }
+        }
+      }
+    },
+    "creation.label.edition" : {
+      "comment" : "VIMNewMachineWindow.m: Windows ISO edition picker label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edition"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版本"
+          }
+        }
+      }
+    },
+    "creation.label.options" : {
+      "comment" : "VIMNewMachineWindow.m: Windows setup options row label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装选项"
+          }
+        }
+      }
+    },
+    "creation.choose-windows-version-intro-drag" : {
+      "comment" : "VIMNewMachineWindow.m: Windows version selection header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Select a Windows version below, or drop an installation ISO anywhere onto this window."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从下方选择 Windows 版本，或将安装 ISO 拖放到此窗口自动识别。"
+          }
+        }
+      }
+    },
+    "creation.windows-xp.subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "32-bit XDDM 2D\nClassic XP SP3"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "32位XDDM 2D\n经典XP SP3"
+          }
+        }
+      }
+    },
+    "creation.windows-8.subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.2 D3D11\nx86 & x64"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.2 D3D11\nx86与x64"
+          }
+        }
+      }
+    },
+    "creation.windows-81.subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.3 · 200% Retina\nBIOS & OVMF UEFI"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.3 · 200% Retina\nBIOS与OVMF UEFI"
+          }
+        }
+      }
+    },
+    "creation.windows-10.subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 2.0/2.2 · 200% Retina\nD3D9–11 · 1507–22H2"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 2.0/2.2 · 200% Retina\nD3D9–11 · 1507–22H2"
+          }
+        }
+      }
+    },
+    "creation.windows-11.subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 2.2 · 200% Retina\nModern x64"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 2.2 · 200% Retina\n现代x64"
+          }
+        }
+      }
+    },
+    "creation.iso-inspecting" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inspecting %@…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在识别 %@…"
+          }
+        }
+      }
+    },
+    "creation.iso-detected" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detected: %@ (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已识别：%@（%@）"
+          }
+        }
+      }
+    },
+    "creation.windows-iso-hint-drag" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Don’t have an ISO ready? You can create the virtual machine first and attach an ISO later."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "也可以先创建虚拟机，稍后再挂载安装 ISO。"
+          }
+        }
+      },
+      "comment" : "VIMNewMachineWindow.m: Windows ISO bottom hint when no ISO is selected"
+    },
+    "creation.unsupported-windows-iso" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsupported Windows ISO"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不支持的Windows ISO"
+          }
+        }
+      }
+    },
+    "creation.iso-inspecting-short" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inspecting Windows ISO…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在识别Windows ISO…"
+          }
+        }
+      }
+    },
+    "creation.express-floppy-failed" : {
+      "comment" : "VIMNewMachineWindow.m: XP Express Install floppy creation error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not build the Windows XP Express Install floppy image."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法生成 Windows XP 快速安装软盘映像。"
+          }
+        }
+      }
+    },
+    "creation.badge.unavailable" : {
+      "comment" : "VIMNewMachineWindow.m: Disabled OS card badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unavailable"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂不可用"
+          }
+        }
+      }
+    },
+    "creation.badge.experimental" : {
+      "comment" : "VIMNewMachineWindow.m: Experimental OS popover badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimental"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实验性"
+          }
+        }
+      }
+    },
+    "creation.win11-unavailable.title" : {
+      "comment" : "VIMNewMachineWindow.m: Alert title when dropping a Windows 11 ISO",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 11 Is Not Yet Supported"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂不支持 Windows 11"
+          }
+        }
+      }
+    },
+    "creation.win11-unavailable.detail" : {
+      "comment" : "VIMNewMachineWindow.m: Alert detail when dropping a Windows 11 ISO",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detected %@.\n\nNative, unmodified Windows 11 installers require TPM 2.0 and Secure Boot certificates, which are not yet supported in Virtual Aero Glass."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已识别镜像：%@。\n\n原生未修改的 Windows 11 安装镜像需要 TPM 2.0 与安全启动证书，当前版本的 Virtual Aero Glass 尚未支持。"
+          }
+        }
+      }
+    },
+    "creation.unsupported-wizard-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Alert detail when dropping an ISO outside wizard choices",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detected %@. This Windows version is not supported in the setup wizard yet."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已识别镜像：%@。创建向导暂不支持安装此 Windows 版本。"
+          }
+        }
+      }
+    },
+    "creation.windows-storage-note" : {
+      "comment" : "VIMNewMachineWindow.m: Windows storage capacity footnote",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The virtual disk expands dynamically as files are written and can be enlarged later in Settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟磁盘按实际占用动态增长，后续也可以在虚拟机设置中扩容。"
+          }
+        }
+      }
+    },
+    "creation.windows-express-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Express Install checkbox tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automates Windows installation, partitioning, and initial account setup. Install Guest Tools from the prompt or menu after reaching the desktop."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动完成 Windows 分区、安装与初始账户设置；进入桌面后再按提示安装客户机工具。"
+          }
+        }
+      }
+    },
+    "creation.windows-uefi-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: UEFI OVMF x64 checkbox tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Default is legacy BIOS (MBR), compatible with both 32-bit and 64-bit ISOs. Enable UEFI (OVMF x64 / GPT) only for 64-bit Windows 8, 8.1, or 10 ISOs."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认使用传统 BIOS（MBR），同时兼容 32 位和 64 位镜像。仅在安装 64 位 Windows 8 / 8.1 / 10 时启用 UEFI（OVMF x64 / GPT）。"
+          }
+        }
+      }
+    },
+    "creation.info.tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: OS card info button tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "View details"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查看详情"
+          }
+        }
+      }
+    },
+    "creation.info.a11y" : {
+      "comment" : "VIMNewMachineWindow.m: OS card info button accessibility label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details for %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@详情"
+          }
+        }
+      }
+    },
+    "creation.info.label.graphics" : {
+      "comment" : "VIMNewMachineWindow.m: OS info popover Graphics label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Graphics"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图形"
+          }
+        }
+      }
+    },
+    "creation.info.label.display" : {
+      "comment" : "VIMNewMachineWindow.m: OS info popover Display label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Display"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示"
+          }
+        }
+      }
+    },
+    "creation.info.label.firmware" : {
+      "comment" : "VIMNewMachineWindow.m: OS info popover Firmware label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Firmware"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "固件"
+          }
+        }
+      }
+    },
+    "creation.info.firmware.bios-only" : {
+      "comment" : "VIMNewMachineWindow.m: BIOS-only firmware value",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BIOS (SeaBIOS · MBR)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BIOS（SeaBIOS · MBR）"
+          }
+        }
+      }
+    },
+    "creation.info.firmware.bios-opt-uefi" : {
+      "comment" : "VIMNewMachineWindow.m: BIOS default with optional UEFI value",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BIOS default · Optional UEFI (OVMF x64)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认 BIOS · 64 位可选 UEFI（OVMF）"
+          }
+        }
+      }
+    },
+    "creation.info.winxp.summary" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classic 32-bit Windows XP (SP3 recommended). Suitable for legacy apps and basic desktop use; 3D acceleration is not yet supported."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "经典 32 位 Windows XP（推荐 SP3）。适合运行老旧应用与基础桌面体验，暂不支持 3D 加速。"
+          }
+        }
+      }
+    },
+    "creation.info.winxp.graphics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "2D XDDM (no 3D acceleration yet)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "2D XDDM（暂不支持 3D 加速）"
+          }
+        }
+      }
+    },
+    "creation.info.winxp.display" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard 1x (96 DPI) · 60 Hz"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准 1 倍缩放（96 DPI）· 60 Hz"
+          }
+        }
+      }
+    },
+    "creation.info.vista.summary" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Classic Windows Vista (SP2 recommended). Early experimental support; Aero Glass and 3D acceleration are still under development."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "经典 Windows Vista（推荐 SP2）。当前为早期实验支持，Aero 毛玻璃与 3D 加速仍在完善中。"
+          }
+        }
+      }
+    },
+    "creation.info.vista.graphics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.0/1.1 (experimental)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.0/1.1（实验性）"
+          }
+        }
+      }
+    },
+    "creation.info.vista.display" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1x default (optional 150% Retina · 60 Hz)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认 1 倍缩放（可选 150% Retina · 60 Hz）"
+          }
+        }
+      }
+    },
+    "creation.info.win7.summary" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Best choice for classic Windows apps, Aero Glass desktop, and DirectX 9–11 compatibility (SP1 x64 or x86)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "经典应用、Aero 毛玻璃桌面与 DirectX 9–11 兼容性的最佳选择（支持 SP1 x64 / x86）。"
+          }
+        }
+      }
+    },
+    "creation.info.win7.graphics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.1 · D3D9–11 (Metal 3)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.1 · 完整 D3D9–11（Metal 3 加速）"
+          }
+        }
+      }
+    },
+    "creation.info.win7.display" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1x default (optional 150% Retina + MetalFX · 60 Hz)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认 1 倍缩放（可选 150% Retina + MetalFX · 60 Hz）"
+          }
+        }
+      }
+    },
+    "creation.info.win8.summary" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supports x64 and x86 with hardware-accelerated D3D9–11 and USB 3.0. Choose Windows 8.1 for native 200% Retina scaling."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "支持 x64 与 x86，具备硬件加速 D3D9–11 与 USB 3.0。如需原生 200% Retina 缩放建议选择 Windows 8.1。"
+          }
+        }
+      }
+    },
+    "creation.info.win8.graphics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.2 · D3D9–11 (Metal 3)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.2 · 完整 D3D9–11（Metal 3 加速）"
+          }
+        }
+      }
+    },
+    "creation.info.win8.display" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1x default (optional 150% Retina · Adaptive Hz)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认 1 倍缩放（可选 150% Retina · 自适应刷新率）"
+          }
+        }
+      }
+    },
+    "creation.info.win81.summary" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lightweight modern-era Windows (x64 and x86) with full D3D9–11 acceleration and crisp native 200% Retina scaling out of the box."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "轻量现代版 Windows（支持 x64 / x86），提供完整 D3D9–11 加速，开箱即享清晰原生 200% Retina 高分屏。"
+          }
+        }
+      }
+    },
+    "creation.info.win81.graphics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.3 · D3D9–11 (Metal 3)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 1.3 · 完整 D3D9–11（Metal 3 加速）"
+          }
+        }
+      }
+    },
+    "creation.info.win81.display" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "200% Retina on by default · Adaptive Hz"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认开启 200% Retina · 自适应刷新率"
+          }
+        }
+      }
+    },
+    "creation.info.win10.summary" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Best choice for modern apps and games (1507–22H2, x64 and x86), with native 200% Retina, adaptive refresh rate, and D3D9–11 acceleration."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "现代软件与游戏的首选（支持 1507–22H2 x64 / x86），默认开启 200% Retina、自适应刷新率与完整 D3D9–11 加速。"
+          }
+        }
+      }
+    },
+    "creation.info.win10.graphics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 2.0/2.2 · D3D9–11 (Metal 3)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WDDM 2.0/2.2 · 完整 D3D9–11（Metal 3 加速）"
+          }
+        }
+      }
+    },
+    "creation.info.win10.display" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "200% Retina on by default · Adaptive Hz"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认开启 200% Retina · 自适应刷新率"
+          }
+        }
+      }
+    },
+    "creation.info.win11.summary" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not yet supported. Unmodified Windows 11 installation ISOs require TPM 2.0 and Secure Boot certificates, which are not available yet."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂不支持。原生未修改的 Windows 11 安装镜像需要 TPM 2.0 与安全启动证书，当前版本尚未支持。"
+          }
+        }
+      }
+    },
+    "creation.info.win11.graphics" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Planned (WDDM 2.2+ · D3D9–11)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "计划支持（WDDM 2.2+ · D3D9–11）"
+          }
+        }
+      }
+    },
+    "creation.info.win11.display" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Planned (200% Retina)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "计划支持（200% Retina）"
+          }
+        }
+      }
+    },
+    "creation.info.win11.firmware" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires UEFI + TPM 2.0 + Secure Boot"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要 UEFI + TPM 2.0 + 安全启动证书"
           }
         }
       }

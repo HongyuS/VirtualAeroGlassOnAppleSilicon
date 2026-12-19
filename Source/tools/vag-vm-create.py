@@ -1,0 +1,2504 @@
+#!/usr/bin/env python3
+"""Virtual Aero Glass universal Windows VM creator & Golden Base lifecycle CLI.
+
+Uses a continuous NT (major, minor, build) + architecture capability model
+isomorphic to Source/VirtualIntelMac/VIMWindowsProfiles.h — supporting
+Windows 2000, Whistler/XP (RTM..SP3, x86 & x64), Server 2003, Longhorn
+(pre-reset & post-reset), Vista, Win7, Win8 (DP/CP/RP/RTM), Win8.1, 2014
+Technical Preview (6.4), Win10 (TP/1507..22H2), Windows Server, Windows 11
+(21996..28000+), and future x86/x64 NT builds.
+
+Subcommands:
+  - inspect        Read-only zero-dependency universal ISO fingerprinting
+  - create         Create a .vintelmac VM + optional zero-ISO-modification Express media
+  - batch          Discover and inspect/create VMs from a directory of Windows ISOs
+  - clone          Instant thin overlay VM from a Golden Base (.base.qcow2 or .vintelmac)
+  - reset-overlay  Reset an overlay VM back to its backing base in ~10 ms
+  - seal-base      Compact and write-protect (chmod 444, zlib) a VM disk into Bases/
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import datetime
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+import xml.sax.saxutils as xml_escape
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import vag_iso_inspect as iso_inspect  # noqa: E402
+from vag_iso_inspect import (  # noqa: E402
+    ISOInspectError,
+    ISOInspectionResult,
+    NTVersion,
+    WIMImageInfo,
+    classify_windows_version,
+    parse_nt_version,
+)
+
+
+DEFAULT_LIBRARY = Path.home() / "Library" / "Application Support" / "Virtual Aero Glass"
+EXPRESS_TEMPLATES_DIR = SCRIPT_DIR / "ExpressInstall"
+
+# Shared contract constants (aligned with Source/VirtualIntelMac/VIMWindowsProfiles.h)
+VALID_GUESTS = (
+    "win2k",
+    "winxp",
+    "longhorn",
+    "vista",
+    "win7",
+    "win8",
+    "win81",
+    "win10",
+    "win11",
+    "windows",
+)
+VALID_ARCHES = ("x86", "x64")
+VALID_CHIPSETS = ("pc", "q35")
+VALID_STORAGE_BUSES = ("ide", "ahci", "nvme", "virtio-scsi")
+VALID_NETWORK_ADAPTERS = ("rtl8139", "e1000", "e1000e", "e1000-82545em", "virtio-net-pci")
+VALID_AUDIO_DEVICES = ("ac97", "es1370", "usb-audio", "intel-hda", "ich9-intel-hda")
+VALID_WINDOWS_GPUS = ("neptune", "virtio-vga-gl", "vga", "vmware-svga")
+VALID_FIRMWARE_SOURCES = ("seabios", "ovmf-x64")
+
+X86_MAX_MEMORY_MIB_EXCLUSIVE = 3584
+MIN_MEMORY_MIB = 1024
+MAX_X64_MEMORY_MIB = 1048576
+
+# Continuous NT kernel / in-box driver capability milestones (isomorphic to VIMWindowsProfiles.h)
+BUILD_INBOX_AHCI = 5219       # Longhorn post-reset / Vista+ (msahci.sys)
+BUILD_INBOX_E1000 = 5219      # Longhorn post-reset / Vista+ (e1g60 / e1000)
+BUILD_WDDM = 6000             # Vista RTM+ (WDDM 1.0/1.1/1.2/1.3/2.x/3.x)
+BUILD_INBOX_HDA = 6500        # Win7 pre-beta+ clean HDA audio
+BUILD_OOBE_WIRELESS = 7600    # Win7 RTM+ <OOBE><HideWirelessSetupInOOBE>
+BUILD_INBOX_E1000E = 8102     # Win8 Developer Preview+ (e1i63x64 / e1000e)
+BUILD_INBOX_XHCI = 8102       # Win8 Developer Preview+ (usbxhci.sys)
+BUILD_SUPPORTS_Q35 = 8102     # Win8 Developer Preview+ x64
+BUILD_SUPPORTS_OVMF64 = 8102  # Win8 Developer Preview+ x64
+BUILD_INBOX_NVME = 9431       # Win8.1 Preview+ (stornvme.sys)
+BUILD_WIN81_HIDPI = 9600      # Win8.1 RTM+ native 200% (192 DPI) HiDPI & Retina default ON
+BUILD_OOBE_ONLINE_HIDE = 8102 # Win8+ <OOBE><HideOnlineAccountScreens>
+BUILD_OOBE_NO_NETLOC = 10240  # Win10 1507+ deprecated <NetworkLocation>
+BUILD_MODERN_HEAVY = 17763    # Win10 1809+ / Win11 higher RAM/disk defaults
+BUILD_WIN11_MIN = 21996       # Windows 11 (21996 leaked preview .. 28000+ & future)
+
+# Microsoft public Generic Install Keys & KMS Client Setup Keys (GVLK).
+# Used ONLY to select the edition and bypass the WinPE key prompt during
+# unattended deployment — never performs activation.
+GENERIC_INSTALL_KEYS: Dict[str, Dict[str, Dict[str, str]]] = {
+    "win8": {
+        "retail": {
+            "professional": "XKY4K-2NRWR-8F6P2-448RF-CRYQH",
+            "core": "FB4WR-32NVD-4RW79-XQFWH-CYQG3",
+            "professionalwmc": "RR3BN-3YY9P-9D7FC-7J4YF-QGJXW",
+        },
+        "volume": {
+            "professional": "NG4HW-VH26C-733KW-K6F98-J8CK4",
+            "enterprise": "32JNW-9KQ84-P47T8-D8GGY-CWCK7",
+            "core": "BN3D2-R7TKB-3YPBD-8DRP2-27GG4",
+        },
+    },
+    "win81": {
+        "retail": {
+            "professional": "XHQ8N-C3MCJ-RQXB6-WCHYG-C9WKB",
+            "core": "334NH-RXG76-64THK-C7CKG-D3VPT",
+            "professionalwmc": "GBFNG-2X3TC-8R27F-RMKYB-JK7QT",
+        },
+        "volume": {
+            "professional": "GCRJD-8NW9H-F2CDX-CCM8D-9D6T9",
+            "enterprise": "MHF9N-XY6XB-WVXMC-BTDCT-MKKG7",
+            "core": "M9Q9P-WNJJT-6PXPY-DWX8H-6XWKK",
+        },
+    },
+    "win10": {
+        "retail": {
+            "professional": "VK7JG-NPHTM-C97JM-9MPGT-3V66T",
+            "core": "YTMG3-N6DKC-DKB77-7M9GH-8HVX7",
+            "corecountryspecific": "N2434-X9D7W-8PF6X-8DV9T-8TYMD",
+            "coresinglelanguage": "BT79Q-G7N6G-PGBYW-4YWX6-6F4BT",
+            "education": "YNMGQ-8RYV3-4PGQ3-C8XTP-7CFBY",
+            "professionaleducation": "8PTT6-RNW4C-6V7J2-C2D3X-MHBPB",
+            "professionalworkstation": "DXG7C-N36C4-C4HTG-X4T3X-2YV77",
+            "enterprise": "XGVPP-NMH47-7TTHJ-W3FW7-8HV2C",
+        },
+        "volume": {
+            "professional": "W269N-WFGWX-YVC9B-4J6C9-T83GX",
+            "enterprise": "NPPR9-FWDCX-D2C8J-H872K-2YT43",
+            "education": "NW6C2-QMPVW-D7KKK-3GKT6-VCFB2",
+            "professionaleducation": "6TP4R-GNPTD-KYYHQ-7B7DP-J447Y",
+            "professionalworkstation": "NRG8B-VKK3Q-CXVCJ-9G2XF-6Q84J",
+            "core": "TX9XD-98N7V-6WMQ6-BX7FG-H8Q99",
+        },
+    },
+    # Windows 11 shares Microsoft's public Generic Install Keys & GVLKs with Win10
+    "win11": {
+        "retail": {
+            "professional": "VK7JG-NPHTM-C97JM-9MPGT-3V66T",
+            "core": "YTMG3-N6DKC-DKB77-7M9GH-8HVX7",
+            "corecountryspecific": "N2434-X9D7W-8PF6X-8DV9T-8TYMD",
+            "coresinglelanguage": "BT79Q-G7N6G-PGBYW-4YWX6-6F4BT",
+            "education": "YNMGQ-8RYV3-4PGQ3-C8XTP-7CFBY",
+            "professionaleducation": "8PTT6-RNW4C-6V7J2-C2D3X-MHBPB",
+            "professionalworkstation": "DXG7C-N36C4-C4HTG-X4T3X-2YV77",
+            "enterprise": "XGVPP-NMH47-7TTHJ-W3FW7-8HV2C",
+        },
+        "volume": {
+            "professional": "W269N-WFGWX-YVC9B-4J6C9-T83GX",
+            "enterprise": "NPPR9-FWDCX-D2C8J-H872K-2YT43",
+            "education": "NW6C2-QMPVW-D7KKK-3GKT6-VCFB2",
+            "professionaleducation": "6TP4R-GNPTD-KYYHQ-7B7DP-J447Y",
+            "professionalworkstation": "NRG8B-VKK3Q-CXVCJ-9G2XF-6Q84J",
+            "core": "TX9XD-98N7V-6WMQ6-BX7FG-H8Q99",
+        },
+    },
+}
+
+# BCP-47 -> default Windows InputLocale (LCID:KLID)
+BCP47_INPUT_LOCALE: Dict[str, str] = {
+    "en-us": "0409:00000409",
+    "en-gb": "0809:00000809",
+    "zh-cn": "0804:00000804",
+    "zh-tw": "0404:00000404",
+    "zh-hk": "0c04:00000409",
+    "ja-jp": "0411:00000411",
+    "de-de": "0407:00000407",
+    "fr-fr": "040c:0000040c",
+    "ko-kr": "0412:00000412",
+    "es-es": "0c0a:0000040a",
+    "it-it": "0410:00000410",
+    "ru-ru": "0419:00000419",
+    "pt-br": "0416:00000416",
+}
+
+# CLDR IANA timezone -> (Windows Registry English TimeZone ID, NT5 TimeZone numeric index)
+IANA_TO_WINDOWS_TZ: Dict[str, Tuple[str, str]] = {
+    "UTC": ("UTC", "085"),
+    "Etc/UTC": ("UTC", "085"),
+    "Etc/GMT": ("GMT Standard Time", "085"),
+    "Asia/Shanghai": ("China Standard Time", "210"),
+    "Asia/Chongqing": ("China Standard Time", "210"),
+    "Asia/Harbin": ("China Standard Time", "210"),
+    "Asia/Hong_Kong": ("China Standard Time", "210"),
+    "Asia/Macau": ("China Standard Time", "210"),
+    "Asia/Taipei": ("Taipei Standard Time", "220"),
+    "Asia/Singapore": ("Singapore Standard Time", "215"),
+    "Asia/Tokyo": ("Tokyo Standard Time", "235"),
+    "Asia/Seoul": ("Korea Standard Time", "230"),
+    "Asia/Kolkata": ("India Standard Time", "190"),
+    "Asia/Calcutta": ("India Standard Time", "190"),
+    "Asia/Dubai": ("Arabian Standard Time", "165"),
+    "Asia/Bangkok": ("SE Asia Standard Time", "205"),
+    "Asia/Jakarta": ("SE Asia Standard Time", "205"),
+    "Australia/Sydney": ("AUS Eastern Standard Time", "255"),
+    "Australia/Melbourne": ("AUS Eastern Standard Time", "255"),
+    "Pacific/Auckland": ("New Zealand Standard Time", "290"),
+    "Europe/London": ("GMT Standard Time", "085"),
+    "Europe/Dublin": ("GMT Standard Time", "085"),
+    "Europe/Paris": ("Romance Standard Time", "105"),
+    "Europe/Madrid": ("Romance Standard Time", "105"),
+    "Europe/Berlin": ("W. Europe Standard Time", "110"),
+    "Europe/Amsterdam": ("W. Europe Standard Time", "110"),
+    "Europe/Zurich": ("W. Europe Standard Time", "110"),
+    "Europe/Rome": ("W. Europe Standard Time", "110"),
+    "Europe/Stockholm": ("W. Europe Standard Time", "110"),
+    "Europe/Warsaw": ("Central European Standard Time", "100"),
+    "Europe/Moscow": ("Russian Standard Time", "145"),
+    "America/Los_Angeles": ("Pacific Standard Time", "004"),
+    "America/Vancouver": ("Pacific Standard Time", "004"),
+    "America/Denver": ("Mountain Standard Time", "010"),
+    "America/Phoenix": ("US Mountain Standard Time", "015"),
+    "America/Chicago": ("Central Standard Time", "020"),
+    "America/New_York": ("Eastern Standard Time", "035"),
+    "America/Toronto": ("Eastern Standard Time", "035"),
+    "America/Sao_Paulo": ("E. South America Standard Time", "065"),
+    "Pacific/Honolulu": ("Hawaiian Standard Time", "002"),
+    "America/Anchorage": ("Alaskan Standard Time", "003"),
+}
+
+WINDOWS_TZ_TO_XP_INDEX: Dict[str, str] = {
+    win_tz: xp_idx for win_tz, xp_idx in IANA_TO_WINDOWS_TZ.values()
+}
+
+
+@dataclass(frozen=True)
+class WindowsCapabilities:
+    nt_version: NTVersion
+    is_64bit: bool
+    has_inbox_ahci: bool
+    has_inbox_e1000: bool
+    has_inbox_e1000e: bool
+    has_inbox_xhci: bool
+    has_inbox_nvme: bool
+    has_wddm: bool
+    supports_200_hidpi: bool
+    allows_q35: bool
+    supports_q35: bool
+    supports_ovmf64: bool
+
+
+@dataclass(frozen=True)
+class WindowsHardwareProfile:
+    guest: str
+    arch: str
+    nt_version: NTVersion
+    build: str
+    guest_version: str
+    chipset: str
+    storage_bus: str
+    network_adapter: str
+    audio_device: str
+    windows_gpu: str
+    firmware_source: str
+    cpu_count: int
+    memory_mib: int
+    disk_gib: int
+    modern_https: bool
+    display_refresh_rate: str
+    retina_enabled: bool
+    auto_display_scaling: bool
+    display_mode: str
+    capabilities: WindowsCapabilities
+
+
+def version_at_least_build(nt_version: NTVersion, min_build: int) -> bool:
+    """True if nt_version reaches min_build (future NT major >= 11 satisfies all NT 5/6/10 cutoffs)."""
+    return nt_version.major >= 11 or nt_version.build >= min_build
+
+
+def resolve_auto_scaling_filter(
+    nt_version: NTVersion,
+    retina_enabled: bool,
+    *,
+    supports_metalfx: bool = True,
+) -> str:
+    """Resolve DisplayScalingFilter='auto' identically to VIMHostAudio.h / VIMWindowsProfiles.h."""
+    if not retina_enabled:
+        return "nearest"
+    if not version_at_least_build(nt_version, BUILD_WDDM):
+        return "nearest"
+    if version_at_least_build(nt_version, BUILD_WIN81_HIDPI):
+        return "linear"
+    return "metalfx" if supports_metalfx else "linear"
+
+
+def derive_capabilities(nt_version: NTVersion, arch: str) -> WindowsCapabilities:
+    """Derive Windows in-box kernel & driver capabilities continuously from (major, minor, build) + arch."""
+    is_64bit = arch.lower() == "x64"
+    return WindowsCapabilities(
+        nt_version=nt_version,
+        is_64bit=is_64bit,
+        has_inbox_ahci=version_at_least_build(nt_version, BUILD_INBOX_AHCI),
+        has_inbox_e1000=version_at_least_build(nt_version, BUILD_INBOX_E1000),
+        has_inbox_e1000e=version_at_least_build(nt_version, BUILD_INBOX_E1000E),
+        has_inbox_xhci=version_at_least_build(nt_version, BUILD_INBOX_XHCI),
+        has_inbox_nvme=version_at_least_build(nt_version, BUILD_INBOX_NVME),
+        has_wddm=version_at_least_build(nt_version, BUILD_WDDM),
+        supports_200_hidpi=version_at_least_build(nt_version, BUILD_WIN81_HIDPI),
+        allows_q35=version_at_least_build(nt_version, BUILD_INBOX_AHCI),
+        supports_q35=(version_at_least_build(nt_version, BUILD_SUPPORTS_Q35) and is_64bit),
+        supports_ovmf64=(version_at_least_build(nt_version, BUILD_SUPPORTS_OVMF64) and is_64bit),
+    )
+
+
+def default_hardware_profile(
+    guest: str,
+    arch: str,
+    build_or_version: str = "",
+    *,
+    is_server: bool = False,
+) -> WindowsHardwareProfile:
+    """Compute hardware & UX profile continuously from NTVersion + arch (isomorphic to VIMWindowsProfiles.h)."""
+    g = guest.strip().lower()
+    a = arch.strip().lower()
+    if g not in VALID_GUESTS:
+        raise ValueError(f"Unsupported Windows guest family: {guest!r}")
+    if a not in VALID_ARCHES:
+        raise ValueError(f"Unsupported Windows architecture: {arch!r}")
+
+    nt_ver = parse_nt_version(build_or_version, guest_hint=g, arch_hint=a)
+    caps = derive_capabilities(nt_ver, a)
+    b = nt_ver.build
+
+    chipset = "q35" if caps.supports_q35 else "pc"
+    storage_bus = "ahci" if caps.has_inbox_ahci else "ide"
+    if caps.has_inbox_e1000e:
+        network_adapter = "e1000e"
+    elif caps.has_inbox_e1000:
+        network_adapter = "e1000"
+    else:
+        network_adapter = "rtl8139"
+
+    if not version_at_least_build(nt_ver, BUILD_INBOX_AHCI):
+        audio_device = "ac97"
+    elif not version_at_least_build(nt_ver, BUILD_INBOX_HDA):
+        audio_device = "usb-audio"
+    else:
+        audio_device = "ich9-intel-hda" if chipset == "q35" else "intel-hda"
+
+    # Canonical Tier 2 UX defaults (isomorphic to VIMWindowsProfiles.h):
+    # - WindowsGPU: neptune for all WDDM guests (>= 6000; boots WinPE on BIOS VBE & OVMF GOP),
+    #   vga (Bochs VBE / vagvbe.sys) for pre-WDDM (< 6000).
+    # - Retina & 200% Auto Display Scaling: ON for 200%-capable Win8.1+ (>= 9600), OFF for < 9600.
+    # - DisplayRefreshRate: 60 Hz for < 8102 (XP/Vista/Win7 pacing), auto (host ProMotion) for >= 8102.
+    # - ModernHTTPSEnabled: Vista/Win7 only (6000..7601).
+    windows_gpu = "neptune" if caps.has_wddm else "vga"
+
+    if not caps.is_64bit and not version_at_least_build(nt_ver, BUILD_INBOX_AHCI):
+        cpu_count, memory_mib, disk_gib = 2, 2048, 32
+    elif not caps.is_64bit:
+        cpu_count, memory_mib, disk_gib = 4, 3072, 64
+    elif version_at_least_build(nt_ver, BUILD_MODERN_HEAVY):
+        cpu_count, memory_mib, disk_gib = 6, 8192, 80
+    else:
+        cpu_count, memory_mib, disk_gib = 4, 4096, 64
+
+    modern_https = nt_ver.major == 6 and 6000 <= b <= 7601
+    refresh_rate = "auto" if version_at_least_build(nt_ver, BUILD_INBOX_XHCI) else "60"
+    retina_enabled = caps.supports_200_hidpi
+    auto_display_scaling = retina_enabled
+    display_mode = "space" if retina_enabled else "scaled"
+
+    return WindowsHardwareProfile(
+        guest=g,
+        arch=a,
+        nt_version=nt_ver,
+        build=str(b),
+        guest_version=nt_ver.short_dotted(),
+        chipset=chipset,
+        storage_bus=storage_bus,
+        network_adapter=network_adapter,
+        audio_device=audio_device,
+        windows_gpu=windows_gpu,
+        firmware_source="seabios",
+        cpu_count=cpu_count,
+        memory_mib=memory_mib,
+        disk_gib=disk_gib,
+        modern_https=modern_https,
+        display_refresh_rate=refresh_rate,
+        retina_enabled=retina_enabled,
+        auto_display_scaling=auto_display_scaling,
+        display_mode=display_mode,
+        capabilities=caps,
+    )
+
+
+def detect_host_iana_timezone() -> str:
+    """Detect the macOS host IANA timezone name (e.g. Asia/Shanghai)."""
+    try:
+        real = os.path.realpath("/etc/localtime")
+        marker = "/zoneinfo/"
+        if marker in real:
+            tz = real.split(marker, 1)[1].strip()
+            if tz:
+                return tz
+    except OSError:
+        pass
+    return "UTC"
+
+
+def resolve_timezone(tz_arg: Optional[str]) -> Tuple[str, str]:
+    """Resolve an IANA or Windows timezone string to (Windows Registry TZ, NT5 numeric index)."""
+    raw = (tz_arg or "").strip() or detect_host_iana_timezone()
+    if raw in IANA_TO_WINDOWS_TZ:
+        return IANA_TO_WINDOWS_TZ[raw]
+    if raw in WINDOWS_TZ_TO_XP_INDEX:
+        return raw, WINDOWS_TZ_TO_XP_INDEX[raw]
+    if "Standard Time" in raw or raw == "UTC":
+        return raw, "085"
+    return "UTC", "085"
+
+
+def validate_vm_name(name: str) -> str:
+    cleaned = name.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 200
+        or cleaned in (".", "..")
+        or any(ch in cleaned for ch in ("/", ":", "\x00"))
+    ):
+        raise ValueError(f"Invalid VM name: {name!r}")
+    return cleaned
+
+
+def sanitize_computer_name(name: str, fallback: str = "VAG-WINDOWS") -> str:
+    """Produce a valid Windows NetBIOS computer name (1..15 ASCII alnum/hyphen chars)."""
+    alnum = re.sub(r"[^A-Za-z0-9-]+", "-", name).strip("-")
+    if not alnum:
+        alnum = fallback
+    alnum = alnum[:15].rstrip("-")
+    if not alnum or alnum.isdigit():
+        alnum = f"VAG-{alnum}"[:15].rstrip("-")
+    return alnum.upper()
+
+
+def sanitize_ascii_field(value: str, fallback: str) -> str:
+    cleaned = "".join(ch for ch in value if 32 <= ord(ch) < 127 and ch not in ('"', "\r", "\n"))
+    return cleaned.strip() or fallback
+
+
+def validate_memory_mib(arch: str, memory_mib: int) -> None:
+    if memory_mib < MIN_MEMORY_MIB:
+        raise ValueError(f"MemoryMiB ({memory_mib}) must be >= {MIN_MEMORY_MIB} MiB")
+    if arch == "x86":
+        if memory_mib >= X86_MAX_MEMORY_MIB_EXCLUSIVE:
+            raise ValueError(
+                f"32-bit x86 Windows requires MemoryMiB < {X86_MAX_MEMORY_MIB_EXCLUSIVE} MiB "
+                f"(got {memory_mib} MiB; recommended 3072 MiB or 2048 MiB for XP/Win2k to avoid QEMU pc_piix 32-bit hole truncation)."
+            )
+    elif memory_mib > MAX_X64_MEMORY_MIB:
+        raise ValueError(f"MemoryMiB ({memory_mib}) exceeds maximum {MAX_X64_MEMORY_MIB} MiB")
+
+
+def resolve_product_key(
+    guest: str,
+    sku_id: str,
+    channel: str,
+    vl: Optional[int],
+    user_key: Optional[str],
+    *,
+    build: int = 0,
+    is_preview: bool = False,
+    is_server: bool = False,
+) -> str:
+    """Determine ProductKey for Autounattend.xml (user override -> Generic Key/GVLK -> empty)."""
+    if user_key is not None and user_key.strip():
+        return user_key.strip().upper()
+    # Pre-Win8, Server editions, and early previews accept empty key (or have no generic desktop key).
+    if is_server or (build > 0 and build < 9200):
+        return ""
+    key_family = guest
+    if build >= BUILD_WIN11_MIN:
+        key_family = "win11"
+    elif build >= 10240:
+        key_family = "win10"
+    elif build >= 9600:
+        key_family = "win81"
+    elif build >= 9200:
+        key_family = "win8"
+    if is_preview and key_family not in ("win10", "win11"):
+        return ""
+
+    table = GENERIC_INSTALL_KEYS.get(key_family)
+    if not table:
+        return ""
+    is_vl = (vl == 1) or (channel.strip().lower() == "volume")
+    primary = "volume" if is_vl else "retail"
+    secondary = "retail" if is_vl else "volume"
+    sku = sku_id.strip().lower()
+    for bucket in (primary, secondary):
+        keys = table.get(bucket, {})
+        if sku in keys:
+            return keys[sku]
+        for k_sku, k_val in keys.items():
+            if sku.startswith(k_sku):
+                return k_val
+    return table.get(primary, {}).get("professional", "")
+
+
+def resolve_input_locale(default_lang: str, override: Optional[str], add_us_keyboard: bool) -> str:
+    if override and override.strip():
+        base = override.strip()
+    else:
+        base = BCP47_INPUT_LOCALE.get(default_lang.strip().lower(), "0409:00000409")
+    if add_us_keyboard and "0409:00000409" not in base.lower():
+        return f"{base};0409:00000409"
+    return base
+
+
+def _xe(text: str) -> str:
+    return xml_escape.escape(text, {'"': "&quot;", "'": "&apos;"})
+
+
+def build_autounattend_xml(
+    *,
+    guest: str,
+    arch: str,
+    image_index: int,
+    winpe_lang: str,
+    install_lang: str,
+    input_locale: str,
+    system_locale: str,
+    user_locale: str,
+    windows_timezone: str,
+    username: str,
+    password: str,
+    computer_name: str,
+    product_key: str,
+    firmware: str,
+    build: Optional[int] = None,
+    nt_version: Optional[NTVersion] = None,
+    has_winpe_drivers: bool = False,
+) -> bytes:
+    """Generate a UTF-8 (strictly NO BOM) multilingual Autounattend.xml driven by continuous NT version."""
+    if nt_version is not None:
+        nt_ver = nt_version
+    else:
+        nt_ver = parse_nt_version(str(build) if build else "", guest_hint=guest, arch_hint=arch)
+    if not version_at_least_build(nt_ver, 5048):
+        raise ValueError(
+            f"Autounattend.xml requires WIM-era Windows Setup (build >= 5048); got guest={guest!r}, version={nt_ver.short_dotted()}"
+        )
+    if firmware not in VALID_FIRMWARE_SOURCES:
+        raise ValueError(f"Unsupported firmware: {firmware!r}")
+    if firmware == "ovmf-x64" and arch != "x64":
+        raise ValueError("UEFI/GPT (ovmf-x64) requires x64 architecture")
+
+    xml_arch = "amd64" if arch == "x64" else "x86"
+    use_gpt = firmware == "ovmf-x64"
+    target_partition_id = 3 if use_gpt else 1
+
+    if use_gpt:
+        disk_partitions_xml = """          <CreatePartitions>
+            <CreatePartition wcm:action="add">
+              <Order>1</Order>
+              <Type>EFI</Type>
+              <Size>260</Size>
+            </CreatePartition>
+            <CreatePartition wcm:action="add">
+              <Order>2</Order>
+              <Type>MSR</Type>
+              <Size>16</Size>
+            </CreatePartition>
+            <CreatePartition wcm:action="add">
+              <Order>3</Order>
+              <Type>Primary</Type>
+              <Extend>true</Extend>
+            </CreatePartition>
+          </CreatePartitions>
+          <ModifyPartitions>
+            <ModifyPartition wcm:action="add">
+              <Order>1</Order>
+              <PartitionID>1</PartitionID>
+              <Format>FAT32</Format>
+              <Label>System</Label>
+            </ModifyPartition>
+            <ModifyPartition wcm:action="add">
+              <Order>2</Order>
+              <PartitionID>3</PartitionID>
+              <Format>NTFS</Format>
+              <Label>Windows</Label>
+              <Letter>C</Letter>
+            </ModifyPartition>
+          </ModifyPartitions>"""
+    else:
+        disk_partitions_xml = """          <CreatePartitions>
+            <CreatePartition wcm:action="add">
+              <Order>1</Order>
+              <Type>Primary</Type>
+              <Extend>true</Extend>
+            </CreatePartition>
+          </CreatePartitions>
+          <ModifyPartitions>
+            <ModifyPartition wcm:action="add">
+              <Order>1</Order>
+              <PartitionID>1</PartitionID>
+              <Active>true</Active>
+              <Format>NTFS</Format>
+              <Label>Windows</Label>
+              <Letter>C</Letter>
+            </ModifyPartition>
+          </ModifyPartitions>"""
+
+    driver_component_xml = ""
+    if has_winpe_drivers:
+        driver_component_xml = f"""
+    <component name="Microsoft-Windows-PnpCustomizationsWinPE" processorArchitecture="{xml_arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <DriverPaths>
+        <PathAndCredentials wcm:keyValue="1" wcm:action="add">
+          <Path>$WinPEDriver$</Path>
+        </PathAndCredentials>
+      </DriverPaths>
+    </component>"""
+
+    # Windows 11 (21996+ and future): inject Microsoft LabConfig keys in WinPE so setup
+    # does not block on missing emulated TPM 2.0 / Secure Boot in SeaBIOS or non-TPM OVMF.
+    winpe_run_sync_xml = ""
+    if version_at_least_build(nt_ver, BUILD_WIN11_MIN):
+        bypass_keys = (
+            ("1", "BypassTPMCheck"),
+            ("2", "BypassSecureBootCheck"),
+            ("3", "BypassRAMCheck"),
+            ("4", "BypassCPUCheck"),
+            ("5", "BypassStorageCheck"),
+        )
+        cmds = "\n".join(
+            f"""        <RunSynchronousCommand wcm:action="add">
+          <Order>{order}</Order>
+          <Description>Win11 LabConfig {val}</Description>
+          <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v {val} /t REG_DWORD /d 1 /f</Path>
+        </RunSynchronousCommand>"""
+            for order, val in bypass_keys
+        )
+        winpe_run_sync_xml = f"""
+      <RunSynchronous>
+{cmds}
+      </RunSynchronous>"""
+
+    # Strictly scope <OOBE> elements by continuous NT build milestones:
+    # - < 7600 (Longhorn/Vista) MUST NOT include HideWirelessSetupInOOBE
+    # - < 8102 (Longhorn/Vista/Win7) MUST NOT include HideOEMRegistrationScreen /
+    #   HideOnlineAccountScreens / HideLocalAccountScreen (oobeldr.exe 0x80220001)
+    # - >= 10240 (Win10/Win11+) omits deprecated NetworkLocation
+    oobe_lines = [
+        "        <HideEULAPage>true</HideEULAPage>",
+    ]
+    if version_at_least_build(nt_ver, BUILD_OOBE_ONLINE_HIDE):
+        oobe_lines.append("        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>")
+    if version_at_least_build(nt_ver, BUILD_OOBE_WIRELESS):
+        oobe_lines.append("        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>")
+    if not version_at_least_build(nt_ver, BUILD_OOBE_NO_NETLOC):
+        oobe_lines.append("        <NetworkLocation>Work</NetworkLocation>")
+    oobe_lines.append("        <ProtectYourPC>3</ProtectYourPC>")
+    if version_at_least_build(nt_ver, BUILD_OOBE_ONLINE_HIDE):
+        oobe_lines.append("        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>")
+        oobe_lines.append("        <HideLocalAccountScreen>true</HideLocalAccountScreen>")
+    oobe_xml = "\n".join(oobe_lines)
+
+    specialize_cmds = []
+    if version_at_least_build(nt_ver, BUILD_OOBE_NO_NETLOC):
+        # Ensures offline local account creation in Win11 OOBE; harmless on Win10.
+        specialize_cmds.append(
+            (
+                "Ensure offline local account OOBE policy",
+                r"reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f",
+            )
+        )
+    # Stage Express payload + tools locally as NT AUTHORITY\SYSTEM during specialize and
+    # register a battery-safe S-1-5-18 ONLOGON scheduled task (+ SetupComplete.cmd hook).
+    # This avoids Windows 10/11 UAC split-token filtering silently skipping HKLM\...\RunOnce
+    # (FirstLogonCommands) for non-built-in local administrators.
+    stage_cmd = (
+        'cmd /c "for %d in (D E F G H I J) do @if exist %d:\\VAG_EXPRESS.TAG '
+        'call %d:\\express\\stage-express.cmd %d:"'
+    )
+    specialize_cmds.append(("Stage Virtual Aero Glass Express Post-Install", stage_cmd))
+    specialize_cmd_xml = "\n".join(
+        f"""        <RunSynchronousCommand wcm:action="add">
+          <Order>{idx}</Order>
+          <Description>{_xe(desc)}</Description>
+          <Path>{_xe(path_cmd)}</Path>
+        </RunSynchronousCommand>"""
+        for idx, (desc, path_cmd) in enumerate(specialize_cmds, start=1)
+    )
+    specialize_extra_xml = f"""
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="{xml_arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+{specialize_cmd_xml}
+      </RunSynchronous>
+    </component>"""
+
+    first_logon_cmd = (
+        'cmd /c "if exist %SystemDrive%\\vag\\express\\post-install.cmd '
+        '(call %SystemDrive%\\vag\\express\\post-install.cmd %SystemDrive%\\vag) '
+        'else (for %d in (D E F G H I J) do @if exist %d:\\VAG_EXPRESS.TAG '
+        '(mkdir %SystemDrive%\\vag 2>nul & mkdir %SystemDrive%\\vag\\express 2>nul '
+        '& copy /y %d:\\express\\* %SystemDrive%\\vag\\express\\ >nul '
+        '& attrib -r %SystemDrive%\\vag\\express\\* >nul 2>&1 '
+        '& call %SystemDrive%\\vag\\express\\post-install.cmd %d:))"'
+    )
+
+    xml_str = f"""<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend"
+          xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <settings pass="windowsPE">
+    <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="{xml_arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <SetupUILanguage>
+        <UILanguage>{_xe(winpe_lang)}</UILanguage>
+      </SetupUILanguage>
+      <InputLocale>{_xe(input_locale)}</InputLocale>
+      <SystemLocale>{_xe(system_locale)}</SystemLocale>
+      <UILanguage>{_xe(install_lang)}</UILanguage>
+      <UserLocale>{_xe(user_locale)}</UserLocale>
+    </component>{driver_component_xml}
+    <component name="Microsoft-Windows-Setup" processorArchitecture="{xml_arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <DiskConfiguration>
+        <Disk wcm:action="add">
+          <DiskID>0</DiskID>
+          <WillWipeDisk>true</WillWipeDisk>
+{disk_partitions_xml}
+        </Disk>
+        <WillShowUI>OnError</WillShowUI>
+      </DiskConfiguration>
+      <ImageInstall>
+        <OSImage>
+          <InstallFrom>
+            <MetaData wcm:action="add">
+              <Key>/IMAGE/INDEX</Key>
+              <Value>{image_index}</Value>
+            </MetaData>
+          </InstallFrom>
+          <InstallTo>
+            <DiskID>0</DiskID>
+            <PartitionID>{target_partition_id}</PartitionID>
+          </InstallTo>
+          <WillShowUI>OnError</WillShowUI>
+        </OSImage>
+      </ImageInstall>
+      <UserData>
+        <AcceptEula>true</AcceptEula>
+        <FullName>{_xe(username)}</FullName>
+        <Organization>Virtual Aero Glass</Organization>
+        <ProductKey>
+          <Key>{_xe(product_key)}</Key>
+          <WillShowUI>OnError</WillShowUI>
+        </ProductKey>
+      </UserData>{winpe_run_sync_xml}
+    </component>
+  </settings>
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="{xml_arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <ComputerName>{_xe(computer_name)}</ComputerName>
+      <TimeZone>{_xe(windows_timezone)}</TimeZone>
+    </component>{specialize_extra_xml}
+  </settings>
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-International-Core" processorArchitecture="{xml_arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <InputLocale>{_xe(input_locale)}</InputLocale>
+      <SystemLocale>{_xe(system_locale)}</SystemLocale>
+      <UILanguage>{_xe(install_lang)}</UILanguage>
+      <UserLocale>{_xe(user_locale)}</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="{xml_arch}" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <OOBE>
+{oobe_xml}
+      </OOBE>
+      <UserAccounts>
+        <LocalAccounts>
+          <LocalAccount wcm:action="add">
+            <Name>{_xe(username)}</Name>
+            <DisplayName>{_xe(username)}</DisplayName>
+            <Group>Administrators</Group>
+            <Password>
+              <Value>{_xe(password)}</Value>
+              <PlainText>true</PlainText>
+            </Password>
+          </LocalAccount>
+        </LocalAccounts>
+      </UserAccounts>
+      <AutoLogon>
+        <Enabled>true</Enabled>
+        <LogonCount>9999999</LogonCount>
+        <Username>{_xe(username)}</Username>
+        <Password>
+          <Value>{_xe(password)}</Value>
+          <PlainText>true</PlainText>
+        </Password>
+      </AutoLogon>
+      <FirstLogonCommands>
+        <SynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Description>Virtual Aero Glass Express Post-Install</Description>
+          <CommandLine>{_xe(first_logon_cmd)}</CommandLine>
+          <RequiresUserInput>false</RequiresUserInput>
+        </SynchronousCommand>
+      </FirstLogonCommands>
+    </component>
+  </settings>
+</unattend>
+"""
+    raw = xml_str.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
+    assert not raw.startswith(b"\xef\xbb\xbf"), "Autounattend.xml must NOT contain UTF-8 BOM"
+    return raw
+
+
+def build_xp_winnt_sif(
+    *,
+    language_group: str,
+    locale_hex: str,
+    input_locale: str,
+    xp_timezone_index: str,
+    full_name: str,
+    computer_name: str,
+    product_key: Optional[str] = None,
+    build: int = 2600,
+) -> bytes:
+    """Generate pure-ASCII CRLF (no BOM) WINNT.SIF for NT 5.x (Win2k, XP x86/x64, Server 2003)."""
+    clean_key = (product_key or "").strip().upper()
+    unattend_mode = "FullUnattended" if clean_key else "DefaultHide"
+    ascii_name = sanitize_ascii_field(full_name, "User")
+    ascii_comp = sanitize_computer_name(computer_name, "VAG-WINXP")
+    is_win2k_class = build < 2600
+
+    data_lines = [
+        "[Data]",
+        "    AutoPartition=1",
+        '    MsDosInitiated="0"',
+        '    UnattendedInstall="Yes"',
+    ]
+    if not is_win2k_class:
+        data_lines.append("    AutomaticUpdates=no")
+
+    unattended_lines = [
+        "[Unattended]",
+        f"    UnattendMode={unattend_mode}",
+        "    OemSkipEula=Yes",
+        "    OemPreinstall=No",
+        r"    TargetPath=\WINNT" if is_win2k_class else r"    TargetPath=\WINDOWS",
+        "    Repartition=Yes",
+        "    FileSystem=ConvertNTFS",
+        '    WaitForReboot="No"',
+        "    DriverSigningPolicy=Ignore",
+    ]
+    if not is_win2k_class:
+        unattended_lines.append('    UnattendSwitch="yes"')
+        unattended_lines.append("    NonDriverSigningPolicy=Ignore")
+
+    gui_lines = [
+        "[GuiUnattended]",
+        "    AdminPassword=*",
+        "    EncryptedAdminPassword=NO",
+        "    AutoLogon=Yes",
+        "    AutoLogonCount=999",
+        "    OEMSkipRegional=1",
+        f"    TimeZone={xp_timezone_index}",
+    ]
+    if not is_win2k_class:
+        gui_lines.insert(6, "    OEMSkipWelcome=1")
+
+    user_data_lines = []
+    if clean_key:
+        user_data_lines.append(f'    ProductKey="{clean_key}"')
+    user_data_lines.extend(
+        [
+            f'    FullName="{ascii_name}"',
+            '    OrgName="VirtualAeroGlass"',
+            f"    ComputerName={ascii_comp}",
+        ]
+    )
+
+    lines = [
+        ";SetupMgrTag",
+        *data_lines,
+        "",
+        *unattended_lines,
+        "",
+        *gui_lines,
+        "",
+        "[UserData]",
+        *user_data_lines,
+        "",
+        "[Display]",
+        "    BitsPerPel=32",
+        "    Xresolution=1280",
+        "    YResolution=800",
+        "    Vrefresh=60",
+        "",
+        "[RegionalSettings]",
+        f"    LanguageGroup={language_group}",
+        f"    SystemLocale={locale_hex}",
+        f"    UserLocale={locale_hex}",
+        f"    InputLocale={input_locale}",
+        "",
+        "[Identification]",
+        "    JoinWorkgroup=WORKGROUP",
+        "",
+        "[Networking]",
+        "    InstallDefaultComponents=Yes",
+        "",
+        "[GuiRunOnce]",
+        (
+            '    Command0="cmd /c for %d in (D E F G H I) do @if exist %d:\\VAG_EXPRESS.TAG '
+            '%d:\\express\\xp-post-install.cmd %d:"'
+        ),
+        "",
+    ]
+    text = "\r\n".join(lines)
+    raw = text.encode("ascii")
+    assert not raw.startswith(b"\xef\xbb\xbf"), "WINNT.SIF must NOT contain BOM"
+    return raw
+
+
+# --- Pure Python In-Memory 1.44 MB FAT12 Floppy Builder (Zero mtools / Zero mount) ---
+
+FAT12_SECTOR_SIZE = 512
+FAT12_TOTAL_SECTORS = 2880
+FAT12_IMAGE_SIZE = FAT12_SECTOR_SIZE * FAT12_TOTAL_SECTORS  # 1,474,560 bytes
+FAT12_SECTORS_PER_FAT = 9
+FAT12_NUM_FATS = 2
+FAT12_ROOT_ENTRIES = 224
+FAT12_ROOT_START_SECTOR = 1 + FAT12_NUM_FATS * FAT12_SECTORS_PER_FAT  # 19
+FAT12_ROOT_SECTORS = (FAT12_ROOT_ENTRIES * 32) // FAT12_SECTOR_SIZE  # 14
+FAT12_DATA_START_SECTOR = FAT12_ROOT_START_SECTOR + FAT12_ROOT_SECTORS  # 33
+FAT12_MAX_DATA_CLUSTERS = FAT12_TOTAL_SECTORS - FAT12_DATA_START_SECTOR  # 2847
+
+
+def _encode_83_name(filename: str) -> bytes:
+    """Convert an 8.3 ASCII filename to 11-byte FAT directory entry name."""
+    upper = filename.upper()
+    if "/" in upper or "\\" in upper:
+        raise ValueError(f"FAT12 root filename must not contain path separators: {filename!r}")
+    if "." in upper:
+        stem, ext = upper.rsplit(".", 1)
+    else:
+        stem, ext = upper, ""
+    valid_re = re.compile(r"^[A-Z0-9!#$%&'()\-@^_`{}~]+$")
+    if not stem or len(stem) > 8 or len(ext) > 3:
+        raise ValueError(f"Filename does not fit FAT12 8.3 format: {filename!r}")
+    if not valid_re.match(stem) or (ext and not valid_re.match(ext)):
+        raise ValueError(f"Invalid FAT12 8.3 characters in filename: {filename!r}")
+    return stem.ljust(8).encode("ascii") + ext.ljust(3).encode("ascii")
+
+
+def _fat12_set(fat: bytearray, cluster: int, value: int) -> None:
+    offset = (cluster * 3) // 2
+    value &= 0x0FFF
+    if cluster % 2 == 0:
+        fat[offset] = value & 0xFF
+        fat[offset + 1] = (fat[offset + 1] & 0xF0) | ((value >> 8) & 0x0F)
+    else:
+        fat[offset] = (fat[offset] & 0x0F) | ((value << 4) & 0xF0)
+        fat[offset + 1] = (value >> 4) & 0xFF
+
+
+def _fat12_get(fat: bytes, cluster: int) -> int:
+    offset = (cluster * 3) // 2
+    if cluster % 2 == 0:
+        return fat[offset] | ((fat[offset + 1] & 0x0F) << 8)
+    return ((fat[offset] & 0xF0) >> 4) | (fat[offset + 1] << 4)
+
+
+def _dos_datetime(dt: Optional[datetime.datetime] = None) -> Tuple[int, int]:
+    now = dt or datetime.datetime(2026, 1, 1, 12, 0, 0)
+    year = max(1980, min(2107, now.year))
+    dos_date = ((year - 1980) << 9) | (now.month << 5) | now.day
+    dos_time = (now.hour << 11) | (now.minute << 5) | (now.second // 2)
+    return dos_time, dos_date
+
+
+def build_fat12_floppy_bytes(
+    files: Dict[str, bytes],
+    volume_label: str = "VAG_XP_AUTO",
+    volume_serial: int = 0x56414731,
+) -> bytes:
+    """Create a spec-compliant 1.44 MB (1,474,560-byte) FAT12 floppy image in memory."""
+    if len(files) > FAT12_ROOT_ENTRIES - 1:
+        raise ValueError(f"Too many root files for 1.44 MB FAT12 floppy: {len(files)}")
+
+    img = bytearray(FAT12_IMAGE_SIZE)
+
+    vol_lbl = re.sub(r"[^A-Z0-9_ -]", "", volume_label.upper())[:11].ljust(11).encode("ascii")
+    img[0:3] = b"\xeb\x3c\x90"
+    img[3:11] = b"MSDOS5.0"
+    struct.pack_into(
+        "<HBHBHHBHHHII",
+        img,
+        11,
+        FAT12_SECTOR_SIZE,
+        1,
+        1,
+        FAT12_NUM_FATS,
+        FAT12_ROOT_ENTRIES,
+        FAT12_TOTAL_SECTORS,
+        0xF0,
+        FAT12_SECTORS_PER_FAT,
+        18,
+        2,
+        0,
+        0,
+    )
+    struct.pack_into(
+        "<BBBI11s8s",
+        img,
+        36,
+        0x00,
+        0x00,
+        0x29,
+        volume_serial & 0xFFFFFFFF,
+        vol_lbl,
+        b"FAT12   ",
+    )
+    img[510:512] = b"\x55\xaa"
+
+    fat = bytearray(FAT12_SECTORS_PER_FAT * FAT12_SECTOR_SIZE)
+    fat[0] = 0xF0
+    fat[1] = 0xFF
+    fat[2] = 0xFF
+
+    dos_time, dos_date = _dos_datetime()
+    root_offset = FAT12_ROOT_START_SECTOR * FAT12_SECTOR_SIZE
+
+    struct.pack_into(
+        "<11sBBBHHHHHHHL",
+        img,
+        root_offset,
+        vol_lbl,
+        0x08,
+        0,
+        0,
+        dos_time,
+        dos_date,
+        dos_date,
+        0,
+        dos_time,
+        dos_date,
+        0,
+        0,
+    )
+
+    next_cluster = 2
+    dir_slot = 1
+
+    for fname, content in files.items():
+        name83 = _encode_83_name(fname)
+        size = len(content)
+        clusters_needed = (size + FAT12_SECTOR_SIZE - 1) // FAT12_SECTOR_SIZE if size > 0 else 0
+        if next_cluster - 2 + clusters_needed > FAT12_MAX_DATA_CLUSTERS:
+            raise ValueError(f"1.44 MB FAT12 floppy capacity exceeded while adding {fname!r}")
+
+        first_cluster = next_cluster if clusters_needed > 0 else 0
+        for i in range(clusters_needed):
+            cluster = next_cluster + i
+            chunk = content[i * FAT12_SECTOR_SIZE : (i + 1) * FAT12_SECTOR_SIZE]
+            sector = FAT12_DATA_START_SECTOR + (cluster - 2)
+            data_pos = sector * FAT12_SECTOR_SIZE
+            img[data_pos : data_pos + len(chunk)] = chunk
+            next_val = (cluster + 1) if (i + 1 < clusters_needed) else 0xFFF
+            _fat12_set(fat, cluster, next_val)
+        next_cluster += clusters_needed
+
+        entry_pos = root_offset + dir_slot * 32
+        struct.pack_into(
+            "<11sBBBHHHHHHHL",
+            img,
+            entry_pos,
+            name83,
+            0x20,
+            0,
+            0,
+            dos_time,
+            dos_date,
+            dos_date,
+            0,
+            dos_time,
+            dos_date,
+            first_cluster,
+            size,
+        )
+        dir_slot += 1
+
+    fat1_pos = FAT12_SECTOR_SIZE
+    fat2_pos = (1 + FAT12_SECTORS_PER_FAT) * FAT12_SECTOR_SIZE
+    img[fat1_pos : fat1_pos + len(fat)] = fat
+    img[fat2_pos : fat2_pos + len(fat)] = fat
+
+    return bytes(img)
+
+
+def read_fat12_floppy_files(image_bytes: bytes) -> Dict[str, bytes]:
+    """Parse a 1.44 MB FAT12 floppy image back into {FILENAME.EXT: bytes} (for verification)."""
+    if len(image_bytes) != FAT12_IMAGE_SIZE:
+        raise ValueError(f"Expected {FAT12_IMAGE_SIZE} bytes, got {len(image_bytes)}")
+    if image_bytes[510:512] != b"\x55\xaa":
+        raise ValueError("Missing 0x55AA boot signature")
+    bps, spc, rsvd, nfats, root_cnt, tot16, media, spf = struct.unpack_from("<HBHBHHBH", image_bytes, 11)
+    if (bps, spc, rsvd, nfats, root_cnt, tot16, media, spf) != (512, 1, 1, 2, 224, 2880, 0xF0, 9):
+        raise ValueError("Unexpected FAT12 BPB parameters")
+
+    fat1 = image_bytes[bps : bps + spf * bps]
+    fat2 = image_bytes[bps + spf * bps : bps + 2 * spf * bps]
+    if fat1 != fat2:
+        raise ValueError("FAT1 and FAT2 mismatch")
+
+    root_pos = (rsvd + nfats * spf) * bps
+    data_start = rsvd + nfats * spf + (root_cnt * 32) // bps
+    result: Dict[str, bytes] = {}
+
+    for i in range(root_cnt):
+        entry = image_bytes[root_pos + i * 32 : root_pos + (i + 1) * 32]
+        if entry[0] == 0x00:
+            break
+        if entry[0] == 0xE5:
+            continue
+        attr = entry[11]
+        if attr & 0x08:
+            continue
+        stem = entry[0:8].decode("ascii").rstrip(" ")
+        ext = entry[8:11].decode("ascii").rstrip(" ")
+        fname = f"{stem}.{ext}" if ext else stem
+        first_cluster, size = struct.unpack_from("<HL", entry, 26)
+        data = bytearray()
+        cluster = first_cluster
+        seen = set()
+        while 2 <= cluster < 0xFF8:
+            if cluster in seen:
+                raise ValueError(f"FAT12 cluster loop detected on {fname}")
+            seen.add(cluster)
+            sec = data_start + (cluster - 2)
+            data.extend(image_bytes[sec * bps : (sec + 1) * bps])
+            cluster = _fat12_get(fat1, cluster)
+        result[fname] = bytes(data[:size])
+
+    return result
+
+
+# --- Runtime Tool Discovery & Port Allocation (matching VIMNetworkDefaults.m) ---
+
+def find_app_binary(override: Optional[Path] = None) -> Path:
+    candidates: List[Path] = []
+    if override:
+        p = override.expanduser().resolve()
+        if p.is_dir() and (p / "Contents" / "MacOS" / "Virtual Aero Glass").is_file():
+            return p / "Contents" / "MacOS" / "Virtual Aero Glass"
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"Virtual Aero Glass app/binary not found at {p}")
+    candidates.extend([
+        REPO_ROOT / "Source" / "Build" / "Products" / "Virtual Aero Glass.app" / "Contents" / "MacOS" / "Virtual Aero Glass",
+        REPO_ROOT / "Source" / "Build" / "App" / "Build" / "Products" / "Debug" / "Virtual Aero Glass.app" / "Contents" / "MacOS" / "Virtual Aero Glass",
+        Path("/Applications/Virtual Aero Glass.app/Contents/MacOS/Virtual Aero Glass"),
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError("Could not locate Virtual Aero Glass.app; pass --app.")
+
+
+def build_launch_command(
+    app_binary: Path,
+    vm_bundle: Path,
+    *,
+    foreground: bool = False,
+    diag_dir: Optional[Path] = None,
+) -> List[str]:
+    """Build Virtual Aero Glass launch argv; defaults to --background so automation never steals focus."""
+    cmd = [str(app_binary), "--open-vm", str(vm_bundle.resolve()), "--development-no-power-confirmation"]
+    if not foreground:
+        cmd.append("--background")
+    if diag_dir is not None:
+        cmd.extend(["--guest-diagnostics", str(diag_dir.expanduser().resolve())])
+    return cmd
+
+
+def find_qemu_img(override: Optional[Path] = None) -> Path:
+    if override:
+        p = override.expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"qemu-img not found at {p}")
+        return p
+    candidates = [
+        REPO_ROOT / "Source" / "Build" / "QEMU-arm64" / "qemu-img",
+        REPO_ROOT / "Source" / "Build" / "App" / "Virtual Aero Glass.app" / "Contents" / "Resources" / "Runtime" / "bin" / "qemu-img",
+        Path("/Applications/Virtual Aero Glass.app/Contents/Resources/Runtime/bin/qemu-img"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    which = shutil.which("qemu-img")
+    if which:
+        return Path(which)
+    raise FileNotFoundError(
+        "Could not locate qemu-img (checked Source/Build/QEMU-arm64/qemu-img and PATH). Pass --qemu-img."
+    )
+
+
+def find_default_guest_tools() -> Optional[Path]:
+    candidates = [
+        REPO_ROOT / "Source" / "Build" / "Win7-Drivers" / "VirtualAeroGlassTools.iso",
+        REPO_ROOT / "Source" / "Build" / "App" / "Virtual Aero Glass.app" / "Contents" / "Resources" / "VirtualAeroGlassTools.iso",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _port_available(port: int) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def allocate_forward_ports(machines_dir: Path, exclude_bundle: Optional[Path] = None) -> Tuple[int, int]:
+    """Allocate non-conflicting (SSHPort, FileSharingPort) matching VIMNetworkDefaults.m."""
+    reserved = set()
+    excl = exclude_bundle.resolve() if exclude_bundle else None
+    if machines_dir.is_dir():
+        for entry in machines_dir.iterdir():
+            if entry.suffix != ".vintelmac" or not entry.is_dir():
+                continue
+            if excl and entry.resolve() == excl:
+                continue
+            plist_path = entry / "Machine.plist"
+            if not plist_path.is_file():
+                continue
+            try:
+                cfg = plistlib.loads(plist_path.read_bytes())
+                for key in ("SSHPort", "FileSharingPort"):
+                    val = cfg.get(key)
+                    if isinstance(val, int):
+                        reserved.add(val)
+            except (OSError, plistlib.InvalidFileException, ValueError):
+                continue
+
+    def pick(start: int) -> int:
+        for port in range(start, start + 256):
+            if port in reserved or not _port_available(port):
+                continue
+            reserved.add(port)
+            return port
+        raise RuntimeError(f"No available localhost port in range {start}..{start + 255}")
+
+    return pick(2222), pick(1445)
+
+
+def _write_crlf_ascii(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    normalized = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    dest.write_bytes(normalized.encode("ascii"))
+
+
+def _copy_tree_writable(src: Path, dst: Path) -> None:
+    """Copy a directory tree (even from a read-only ISO mount) with owner-writable modes."""
+    shutil.copytree(src, dst, copy_function=shutil.copy)
+    for root, dirs, files in os.walk(dst):
+        os.chmod(root, 0o755)
+        for dname in dirs:
+            os.chmod(os.path.join(root, dname), 0o755)
+        for fname in files:
+            os.chmod(os.path.join(root, fname), 0o644)
+
+
+def build_express_setup_iso(
+    *,
+    output_iso: Path,
+    guest: str,
+    arch: str,
+    build: str,
+    installer_kind: str = "wim",
+    autounattend_bytes: Optional[bytes],
+    guest_tools_mode: str,
+    guest_tools_source: Optional[Path],
+    with_harness: bool,
+    harness_dir: Optional[Path],
+    driver_dir: Optional[Path],
+    compact_os: str,
+    cleanup_dism: bool,
+    auto_reboot: bool,
+    username: str = "",
+    password: str = "",
+) -> Dict[str, Any]:
+    """Build State/VAGExpressSetup.iso atomically via macOS hdiutil makehybrid -iso -joliet."""
+    with tempfile.TemporaryDirectory(prefix="vag-express-stage-") as td:
+        stage = Path(td) / "stage"
+        stage.mkdir(parents=True, exist_ok=True)
+        express_dir = stage / "express"
+        express_dir.mkdir(parents=True, exist_ok=True)
+
+        tag_lines = [
+            "Product=VirtualAeroGlassExpress",
+            f"Guest={guest}",
+            f"Arch={arch}",
+            f"Build={build}",
+            f"CreatedUTC={datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        ]
+        _write_crlf_ascii(stage / "VAG_EXPRESS.TAG", "\n".join(tag_lines) + "\n")
+
+        if autounattend_bytes is not None:
+            (stage / "Autounattend.xml").write_bytes(autounattend_bytes)
+
+        use_nt5_script = installer_kind == "xp" or (build.isdigit() and int(build) < BUILD_INBOX_AHCI)
+        tpl_names = ("xp-post-install.cmd",) if use_nt5_script else ("stage-express.cmd", "post-install.cmd")
+        for tpl_name in tpl_names:
+            tpl_path = EXPRESS_TEMPLATES_DIR / tpl_name
+            if not tpl_path.is_file():
+                raise FileNotFoundError(f"Missing ExpressInstall template: {tpl_path}")
+            _write_crlf_ascii(express_dir / tpl_name, tpl_path.read_text(encoding="ascii"))
+
+        tools_flag = "skip" if guest_tools_mode == "skip" else ("nodriver" if guest_tools_mode == "nodriver" else "auto")
+        cfg_lines = [
+            "# Virtual Aero Glass Express Post-Install Configuration",
+            f"VAG_GUEST={guest}",
+            f"VAG_ARCH={arch}",
+            f"VAG_BUILD={build}",
+            f"VAG_GUEST_TOOLS={tools_flag}",
+            f"VAG_WITH_HARNESS={'1' if with_harness else '0'}",
+            "VAG_DEV_PROFILE=1",
+            f"VAG_COMPACT_OS={compact_os}",
+            f"VAG_CLEANUP_DISM={'1' if cleanup_dism else '0'}",
+            f"VAG_AUTO_REBOOT={'1' if auto_reboot else '0'}",
+        ]
+        if username:
+            cfg_lines.append(f"VAG_USERNAME={sanitize_ascii_field(username, 'User')}")
+        if use_nt5_script and password:
+            cfg_lines.append(f"VAG_PASSWORD={sanitize_ascii_field(password, '')}")
+        _write_crlf_ascii(express_dir / "express.cfg", "\n".join(cfg_lines) + "\n")
+
+        bundled_tools = False
+        if guest_tools_mode != "skip" and guest_tools_source is not None:
+            tools_dest = stage / "tools"
+            if guest_tools_source.is_dir():
+                _copy_tree_writable(guest_tools_source, tools_dest)
+                bundled_tools = True
+            elif guest_tools_source.is_file() and guest_tools_source.suffix.lower() == ".iso":
+                with iso_inspect.mount_iso_readonly(guest_tools_source) as mnt:
+                    _copy_tree_writable(mnt.mount_point, tools_dest)
+                bundled_tools = True
+
+        bundled_drivers = False
+        if driver_dir is not None:
+            if not driver_dir.is_dir():
+                raise FileNotFoundError(f"Driver directory not found: {driver_dir}")
+            _copy_tree_writable(driver_dir, stage / "$WinPEDriver$")
+            bundled_drivers = True
+
+        bundled_harness = False
+        if harness_dir is not None:
+            if not harness_dir.is_dir():
+                raise FileNotFoundError(f"Harness directory not found: {harness_dir}")
+            _copy_tree_writable(harness_dir, stage / "harness")
+            bundled_harness = True
+
+        output_iso.parent.mkdir(parents=True, exist_ok=True)
+        tmp_iso = output_iso.parent / f".{output_iso.name}.{os.getpid()}.tmp.iso"
+        try:
+            subprocess.run(
+                [
+                    "hdiutil",
+                    "makehybrid",
+                    "-iso",
+                    "-joliet",
+                    "-default-volume-name",
+                    "VAG_EXPRESS",
+                    "-o",
+                    str(tmp_iso),
+                    str(stage),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            os.replace(tmp_iso, output_iso)
+        except subprocess.CalledProcessError as exc:
+            if tmp_iso.exists():
+                tmp_iso.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"hdiutil makehybrid failed ({exc.returncode}): {exc.stderr or exc.stdout}"
+            ) from exc
+
+    return {
+        "path": str(output_iso),
+        "size_bytes": output_iso.stat().st_size,
+        "bundled_tools": bundled_tools,
+        "bundled_drivers": bundled_drivers,
+        "bundled_harness": bundled_harness,
+    }
+
+
+def _default_vm_name_from_inspection(res: ISOInspectionResult) -> str:
+    family_labels = {
+        "win2k": "Windows 2000",
+        "winxp": "Windows XP",
+        "longhorn": "Windows Longhorn",
+        "vista": "Windows Vista",
+        "win7": "Windows 7",
+        "win8": "Windows 8",
+        "win81": "Windows 8.1",
+        "win10": "Windows 10",
+        "win11": "Windows 11",
+        "windows": "Windows",
+    }
+    base = family_labels.get(res.guest, res.guest)
+    parts = [base]
+    if res.release_label and res.release_label != "RTM":
+        clean_lbl = res.release_label.replace("/", "-").replace(":", "-")
+        if not clean_lbl.lower().startswith(base.lower()):
+            parts.append(clean_lbl)
+        else:
+            parts = [clean_lbl]
+    if res.arch not in " ".join(parts).lower():
+        parts.append(res.arch)
+    return " ".join(parts)
+
+
+def _resolve_target_image(res: ISOInspectionResult, edition_arg: str) -> Optional[WIMImageInfo]:
+    if res.installer_kind != "wim":
+        return None
+    if edition_arg.lower() == "auto":
+        return res.get_image(res.recommended_index)
+    if edition_arg.isdigit():
+        idx = int(edition_arg)
+        img = res.get_image(idx)
+        if img is None:
+            valid = [str(i.index) for i in res.images]
+            raise ValueError(f"Edition index {idx} not found in ISO (available: {', '.join(valid)})")
+        return img
+    want = re.sub(r"[\s_-]+", "", edition_arg.strip().lower())
+    for img in res.images:
+        if img.sku_id == want:
+            return img
+    for img in res.images:
+        if want in img.display_name.lower() or want in img.name.lower():
+            return img
+    avail = [f"{i.index}:{i.sku_id}({i.display_name})" for i in res.images]
+    raise ValueError(f"Edition {edition_arg!r} not found in ISO (available: {', '.join(avail)})")
+
+
+def _qemu_img_info(qemu_img: Path, disk_path: Path) -> Dict[str, Any]:
+    out = subprocess.check_output(
+        [str(qemu_img), "info", "--output=json", str(disk_path)],
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return json.loads(out)
+
+
+def _create_machine_plist(
+    *,
+    identifier: str,
+    profile: WindowsHardwareProfile,
+    disk_gib: int,
+    ssh_port: int,
+    smb_port: int,
+    optical_media: Optional[str],
+    express_setup_iso: Optional[str],
+    express_floppy: Optional[str],
+    install_state: str,
+) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {
+        "FormatVersion": 1,
+        "Identifier": identifier,
+        "Guest": profile.guest,
+        "GuestArch": profile.arch,
+        "GuestBuild": profile.build,
+        "GuestVersion": profile.guest_version,
+        "MachineChipset": profile.chipset,
+        "StorageBus": profile.storage_bus,
+        "NetworkAdapter": profile.network_adapter,
+        "AudioDevice": profile.audio_device,
+        "WindowsGPU": profile.windows_gpu,
+        "FirmwareSource": profile.firmware_source,
+        "CPUCount": profile.cpu_count,
+        "MemoryMiB": profile.memory_mib,
+        "Disk": "Disks/System.qcow2",
+        "DiskGiB": disk_gib,
+        "InstallState": install_state,
+        "DisplayMode": profile.display_mode,
+        "RetinaEnabled": profile.retina_enabled,
+        "AutoDisplayScalingEnabled": profile.auto_display_scaling,
+        "DisplayScalingFilter": "auto",
+        "DynamicResolutionEnabled": True,
+        "DisplayRefreshRate": profile.display_refresh_rate,
+        "NeptuneBackend": "dxmt",
+        "WindowsKeyboardMapping": "default",
+        "RelativeMouseRawInput": True,
+        "ClipboardEnabled": True,
+        "PassPowerStatus": True,
+        "ModernHTTPSEnabled": profile.modern_https,
+        "AudioEnabled": True,
+        "NetworkConnected": True,
+        "SSHEnabled": True,
+        "SSHPort": ssh_port,
+        "FileSharingEnabled": True,
+        "FileSharingPort": smb_port,
+        "AdditionalMedia": [],
+        "OpticalMedia": optical_media or "",
+    }
+    if express_setup_iso:
+        cfg["ExpressSetupISO"] = express_setup_iso
+    if express_floppy:
+        cfg["ExpressFloppy"] = express_floppy
+    return cfg
+
+
+def _publish_bundle_atomic(stage: Path, destination: Path, overwrite: bool) -> None:
+    """Publish a fully built VM bundle safely; on --overwrite never destroy existing VM until stage is ready."""
+    if not destination.exists():
+        os.replace(stage, destination)
+        return
+    if not overwrite:
+        raise FileExistsError(f"VM bundle already exists: {destination} (pass --overwrite to replace)")
+    backup = destination.parent / f".{destination.name}.{os.getpid()}.old"
+    if backup.exists():
+        shutil.rmtree(backup)
+    os.replace(destination, backup)
+    try:
+        os.replace(stage, destination)
+    except Exception:
+        # Roll back original VM bundle so user data is never lost on failure.
+        if not destination.exists() and backup.exists():
+            os.replace(backup, destination)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def create_vm_from_args(
+    args: argparse.Namespace,
+    pre_inspected: Optional[ISOInspectionResult] = None,
+) -> Dict[str, Any]:
+    inspection: Optional[ISOInspectionResult] = None
+    target_image: Optional[WIMImageInfo] = None
+    advisories: List[str] = []
+    support_tier = "supported"
+
+    if args.iso is not None:
+        inspection = (
+            pre_inspected
+            if pre_inspected is not None
+            else iso_inspect.inspect_iso(args.iso, preferred_arch=getattr(args, "arch", None))
+        )
+        if not inspection.supported:
+            raise RuntimeError(
+                f"Blocked unsupported ISO ({inspection.unsupported_reason}): {inspection.unsupported_message}"
+            )
+        target_image = _resolve_target_image(inspection, args.edition)
+        guest = target_image.guest if target_image else inspection.guest
+        arch = target_image.arch if target_image else inspection.arch
+        version_spec = (
+            f"{target_image.major}.{target_image.minor}.{target_image.build}"
+            if target_image
+            else f"{inspection.nt_major}.{inspection.nt_minor}.{inspection.build}"
+        )
+        is_server = target_image.is_server if target_image else inspection.is_server
+        support_tier = inspection.support_tier
+        advisories.extend(inspection.advisories)
+        vm_name = validate_vm_name(args.name or _default_vm_name_from_inspection(inspection))
+    else:
+        if not args.guest:
+            raise ValueError(f"Provide either --iso <path> or --guest <{'|'.join(VALID_GUESTS)}>")
+        guest = args.guest.lower()
+        arch = (args.arch or ("x86" if guest in ("win2k", "winxp", "longhorn") else "x64")).lower()
+        version_spec = (args.build or "").strip()
+        is_server = False
+        nt_check = parse_nt_version(version_spec, guest_hint=guest, arch_hint=arch)
+        cls_check = classify_windows_version(nt_check.major, nt_check.minor, nt_check.build, arch=arch)
+        support_tier = cls_check.support_tier
+        advisories.extend(cls_check.advisories)
+        vm_name = validate_vm_name(args.name or f"{guest}-{arch}")
+
+    if guest not in VALID_GUESTS:
+        raise ValueError(f"Unsupported guest {guest!r} (valid: {', '.join(VALID_GUESTS)})")
+    if arch not in VALID_ARCHES:
+        raise ValueError(f"Unsupported arch {arch!r} (valid: {', '.join(VALID_ARCHES)})")
+
+    base_prof = default_hardware_profile(guest, arch, version_spec, is_server=is_server)
+    caps = base_prof.capabilities
+    chipset = args.chipset or base_prof.chipset
+    storage_bus = args.storage or base_prof.storage_bus
+    network_adapter = args.network or base_prof.network_adapter
+    audio_device = args.audio or base_prof.audio_device
+    windows_gpu = args.gpu or base_prof.windows_gpu
+    firmware = args.firmware or base_prof.firmware_source
+    cpu_count = args.cpu if args.cpu is not None else base_prof.cpu_count
+    memory_mib = args.memory if args.memory is not None else base_prof.memory_mib
+    disk_gib = args.disk_gb if args.disk_gb is not None else base_prof.disk_gib
+
+    # Continuous capability-driven hardware validations
+    validate_memory_mib(arch, memory_mib)
+    if not (1 <= cpu_count <= 64):
+        raise ValueError(f"CPUCount ({cpu_count}) must be 1..64")
+    if not (8 <= disk_gib <= 2048):
+        raise ValueError(f"DiskGiB ({disk_gib}) must be 8..2048")
+    if firmware == "ovmf-x64":
+        if not caps.supports_ovmf64:
+            raise ValueError(
+                f"Firmware ovmf-x64 requires 64-bit Windows build >= {BUILD_SUPPORTS_OVMF64} "
+                f"(got {guest} {arch} build {base_prof.build})"
+            )
+        if inspection is not None and not inspection.has_efi_boot_x64:
+            raise ValueError(
+                f"ISO {inspection.iso_path} lacks efi/boot/bootx64.efi; use --firmware seabios."
+            )
+    if chipset == "q35" and not caps.allows_q35:
+        raise ValueError(
+            f"Windows build {base_prof.build} ({guest}) acpi.sys does not support Q35 (requires >= {BUILD_INBOX_AHCI}); use --chipset pc"
+        )
+    if storage_bus == "nvme" and not caps.has_inbox_nvme and args.driver_dir is None:
+        raise ValueError(
+            f"StorageBus=nvme requires Windows build >= {BUILD_INBOX_NVME} for in-box stornvme.sys "
+            f"(or pass --driver-dir); got {guest} build {base_prof.build}"
+        )
+    if storage_bus == "ahci" and not caps.has_inbox_ahci and args.driver_dir is None:
+        raise ValueError(
+            f"Windows build {base_prof.build} ({guest}) lacks in-box AHCI driver (requires >= {BUILD_INBOX_AHCI}); "
+            "use --storage ide (or pass --driver-dir)"
+        )
+
+    retina_override = getattr(args, "retina", None)
+    retina_enabled = base_prof.retina_enabled if retina_override is None else bool(retina_override)
+    auto_display_scaling = retina_enabled if retina_override is not None else base_prof.auto_display_scaling
+    display_mode = "space" if retina_enabled else "scaled"
+
+    profile = WindowsHardwareProfile(
+        guest=guest,
+        arch=arch,
+        nt_version=base_prof.nt_version,
+        build=base_prof.build,
+        guest_version=base_prof.guest_version,
+        chipset=chipset,
+        storage_bus=storage_bus,
+        network_adapter=network_adapter,
+        audio_device=audio_device,
+        windows_gpu=windows_gpu,
+        firmware_source=firmware,
+        cpu_count=cpu_count,
+        memory_mib=memory_mib,
+        disk_gib=disk_gib,
+        modern_https=base_prof.modern_https,
+        display_refresh_rate=base_prof.display_refresh_rate,
+        retina_enabled=retina_enabled,
+        auto_display_scaling=auto_display_scaling,
+        display_mode=display_mode,
+        capabilities=caps,
+    )
+
+    library = args.library.expanduser().resolve()
+    machines_dir = library / "Machines"
+    machines_dir.mkdir(parents=True, exist_ok=True)
+    destination = machines_dir / f"{vm_name}.vintelmac"
+    if destination.exists() and not args.overwrite:
+        raise FileExistsError(f"VM bundle already exists: {destination} (pass --overwrite to replace)")
+
+    qemu_img = find_qemu_img(args.qemu_img)
+    identifier = str(uuid.uuid4()).upper()
+    ssh_port, smb_port = allocate_forward_ports(machines_dir, exclude_bundle=destination)
+
+    stage = machines_dir / f".{identifier}.creating"
+    stage.mkdir(parents=True, exist_ok=False)
+    try:
+        for sub in ("Disks", "State", "Logs"):
+            (stage / sub).mkdir(parents=True, exist_ok=True)
+
+        disk_path = stage / "Disks" / "System.qcow2"
+        qimg_cmd = [str(qemu_img), "create", "-f", "qcow2"]
+        if args.extended_l2:
+            qimg_cmd.extend(["-o", "extended_l2=on"])
+        qimg_cmd.extend([str(disk_path), f"{disk_gib}G"])
+        res_disk = subprocess.run(qimg_cmd, capture_output=True, text=True)
+        (stage / "Logs" / "CreateDisk.log").write_text(
+            f"$ {' '.join(qimg_cmd)}\n{res_disk.stdout}\n{res_disk.stderr}\n", encoding="utf-8"
+        )
+        if res_disk.returncode != 0:
+            raise RuntimeError(f"qemu-img create failed ({res_disk.returncode}): {res_disk.stderr}")
+
+        express_enabled = args.express and inspection is not None
+        express_iso_rel: Optional[str] = None
+        express_floppy_rel: Optional[str] = None
+        express_meta: Dict[str, Any] = {}
+
+        if express_enabled:
+            assert inspection is not None
+            win_tz, xp_tz = resolve_timezone(args.timezone)
+            comp_name = sanitize_computer_name(args.computer_name or f"VAG-{guest}-{arch}")
+            username = sanitize_ascii_field(args.username, "User")
+            password = args.password
+
+            gt_mode = args.guest_tools
+            gt_src: Optional[Path] = None
+            if gt_mode == "skip":
+                gt_src = None
+            elif gt_mode in ("auto", "nodriver"):
+                gt_src = find_default_guest_tools()
+            else:
+                gt_src = Path(gt_mode).expanduser().resolve()
+                if not gt_src.exists():
+                    raise FileNotFoundError(f"Guest Tools path not found: {gt_src}")
+                gt_mode = "auto"
+
+            autounattend_bytes: Optional[bytes] = None
+            if inspection.installer_kind == "xp" or not version_at_least_build(profile.nt_version, BUILD_INBOX_AHCI):
+                # NT 5.x (Win2k/Whistler/XP x86 & x64/Server 2003) & Longhorn pre-reset: 1.44 MB FAT12 WINNT.SIF
+                xp_meta = inspection.xp
+                lang_grp = xp_meta.language_group if xp_meta else "1"
+                loc_hex = xp_meta.locale_hex if xp_meta else "00000409"
+                xp_input = (args.input_locale or (xp_meta.input_locale if xp_meta else "0409:00000409")).replace(";", ",")
+                if args.add_us_keyboard and "0409:00000409" not in xp_input.lower():
+                    xp_input = f"{xp_input},0409:00000409"
+                winnt_sif = build_xp_winnt_sif(
+                    language_group=lang_grp,
+                    locale_hex=loc_hex,
+                    input_locale=xp_input,
+                    xp_timezone_index=xp_tz,
+                    full_name=username,
+                    computer_name=comp_name,
+                    product_key=args.product_key,
+                    build=profile.nt_version.build,
+                )
+                floppy_bytes = build_fat12_floppy_bytes({"WINNT.SIF": winnt_sif})
+                floppy_path = stage / "State" / "VAGExpressXP.img"
+                floppy_path.write_bytes(floppy_bytes)
+                express_floppy_rel = "State/VAGExpressXP.img"
+                express_meta["xp_floppy"] = {
+                    "path": str(destination / express_floppy_rel),
+                    "size_bytes": len(floppy_bytes),
+                    "unattend_mode": "FullUnattended" if (args.product_key or "").strip() else "DefaultHide",
+                    "channel": xp_meta.channel if xp_meta else "Unknown",
+                }
+            else:
+                img_idx = target_image.index if target_image else (inspection.recommended_index or 1)
+                sku_id = target_image.sku_id if target_image else inspection.recommended_sku
+                install_lang = (
+                    (target_image.default_language if target_image else "")
+                    or inspection.default_language
+                    or "en-US"
+                )
+                winpe_lang = inspection.winpe_default_language or install_lang
+                sys_locale = args.system_locale or install_lang
+                usr_locale = args.user_locale or install_lang
+                in_locale = resolve_input_locale(install_lang, args.input_locale, args.add_us_keyboard)
+                channel = inspection.ei_cfg.channel if inspection.ei_cfg else ""
+                vl = inspection.ei_cfg.vl if inspection.ei_cfg else None
+                pkey = resolve_product_key(
+                    guest,
+                    sku_id,
+                    channel,
+                    vl,
+                    args.product_key,
+                    build=profile.nt_version.build,
+                    is_preview=inspection.is_preview,
+                    is_server=is_server,
+                )
+                autounattend_bytes = build_autounattend_xml(
+                    guest=guest,
+                    arch=arch,
+                    image_index=img_idx,
+                    winpe_lang=winpe_lang,
+                    install_lang=install_lang,
+                    input_locale=in_locale,
+                    system_locale=sys_locale,
+                    user_locale=usr_locale,
+                    windows_timezone=win_tz,
+                    username=username,
+                    password=password,
+                    computer_name=comp_name,
+                    product_key=pkey,
+                    firmware=firmware,
+                    build=profile.nt_version.build,
+                    nt_version=profile.nt_version,
+                    has_winpe_drivers=args.driver_dir is not None,
+                )
+                express_meta["autounattend"] = {
+                    "image_index": img_idx,
+                    "sku_id": sku_id,
+                    "winpe_lang": winpe_lang,
+                    "install_lang": install_lang,
+                    "input_locale": in_locale,
+                    "timezone": win_tz,
+                    "firmware": firmware,
+                    "has_product_key": bool(pkey),
+                    "win11_labconfig_bypass": version_at_least_build(profile.nt_version, BUILD_WIN11_MIN),
+                }
+
+            iso_out = stage / "State" / "VAGExpressSetup.iso"
+            iso_info = build_express_setup_iso(
+                output_iso=iso_out,
+                guest=guest,
+                arch=arch,
+                build=profile.build,
+                installer_kind=inspection.installer_kind,
+                autounattend_bytes=autounattend_bytes,
+                guest_tools_mode=gt_mode,
+                guest_tools_source=gt_src,
+                with_harness=args.with_harness,
+                harness_dir=args.harness_dir,
+                driver_dir=args.driver_dir,
+                compact_os=args.compact_os,
+                cleanup_dism=args.cleanup_dism,
+                auto_reboot=not args.no_auto_reboot,
+                username=username,
+                password=password,
+            )
+            express_iso_rel = "State/VAGExpressSetup.iso"
+            express_meta["express_iso"] = {
+                **iso_info,
+                "path": str(destination / express_iso_rel),
+            }
+
+        install_state = "express-installing" if express_enabled else "installed"
+        plist_dict = _create_machine_plist(
+            identifier=identifier,
+            profile=profile,
+            disk_gib=disk_gib,
+            ssh_port=ssh_port,
+            smb_port=smb_port,
+            optical_media=str(args.iso.expanduser().resolve()) if args.iso else None,
+            express_setup_iso=express_iso_rel,
+            express_floppy=express_floppy_rel,
+            install_state=install_state,
+        )
+        (stage / "Machine.plist").write_bytes(plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=True))
+        _publish_bundle_atomic(stage, destination, overwrite=args.overwrite)
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+    return {
+        "vm_bundle": str(destination),
+        "identifier": identifier,
+        "support_tier": support_tier,
+        "advisories": advisories,
+        "machine_plist": plist_dict,
+        "express": express_meta,
+    }
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    try:
+        res = iso_inspect.inspect_iso(args.iso, preferred_arch=args.arch)
+    except ISOInspectError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(iso_inspect.format_inspection_summary(res))
+    return 0 if res.supported else 1
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    result = create_vm_from_args(args)
+    if getattr(args, "launch", False):
+        app_binary = find_app_binary(getattr(args, "app", None))
+        diag_dir_arg = getattr(args, "diag_dir", None)
+        if diag_dir_arg is not None:
+            diag_path: Optional[Path] = diag_dir_arg.expanduser().resolve()
+            diag_path.mkdir(parents=True, exist_ok=True)
+        else:
+            diag_path = None
+        foreground = bool(getattr(args, "foreground", False))
+        launch_cmd = build_launch_command(
+            app_binary,
+            Path(result["vm_bundle"]),
+            foreground=foreground,
+            diag_dir=diag_path,
+        )
+        proc = subprocess.Popen(
+            launch_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        result["launch"] = {
+            "pid": proc.pid,
+            "background": not foreground,
+            "argv": launch_cmd,
+        }
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        p = result["machine_plist"]
+        print(f"Created VM: {result['vm_bundle']} (tier={result['support_tier']})")
+        print(
+            f"  Profile: {p['Guest']} {p['GuestArch']} (NT {p['GuestVersion']}, build {p['GuestBuild']}) | "
+            f"{p['MachineChipset']} | {p['StorageBus']} | {p['NetworkAdapter']} | "
+            f"{p['AudioDevice']} | {p['WindowsGPU']} | {p['FirmwareSource']}"
+        )
+        print(
+            f"  Compute: {p['CPUCount']} vCPU, {p['MemoryMiB']} MiB RAM, {p['DiskGiB']} GiB Disk | "
+            f"SSH={p['SSHPort']} SMB={p['FileSharingPort']}"
+        )
+        print(f"  State:   InstallState={p['InstallState']}")
+        if p.get("ExpressSetupISO"):
+            print(f"  Media:   ExpressSetupISO={p['ExpressSetupISO']}")
+        if p.get("ExpressFloppy"):
+            print(f"  Floppy:  ExpressFloppy={p['ExpressFloppy']}")
+        if result.get("launch"):
+            mode = "background" if result["launch"]["background"] else "foreground"
+            print(f"  Launch:  pid={result['launch']['pid']} ({mode})")
+        for adv in result.get("advisories", []):
+            print(f"  Note:    {adv}")
+    return 0
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    iso_dir = args.iso_dir.expanduser().resolve()
+    if not iso_dir.is_dir():
+        raise FileNotFoundError(f"ISO directory not found: {iso_dir}")
+    want_arches = {a.strip().lower() for a in args.arch.split(",") if a.strip()}
+    want_guests = {g.strip().lower() for g in args.guests.split(",") if g.strip()} if args.guests else set()
+
+    isos = sorted(iso_dir.rglob("*.iso"))
+    created: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    used_names = set()
+
+    for iso in isos:
+        try:
+            info = iso_inspect.inspect_iso(iso)
+        except ISOInspectError as exc:
+            skipped.append({"iso": str(iso), "reason": f"INSPECT_ERROR: {exc}"})
+            continue
+        if not info.supported:
+            skipped.append({"iso": str(iso), "reason": info.unsupported_reason, "message": info.unsupported_message})
+            continue
+        if want_arches and info.arch not in want_arches:
+            skipped.append({"iso": str(iso), "reason": f"ARCH_FILTERED ({info.arch})"})
+            continue
+        if want_guests and info.guest not in want_guests:
+            skipped.append({"iso": str(iso), "reason": f"GUEST_FILTERED ({info.guest})"})
+            continue
+
+        vm_name = _default_vm_name_from_inspection(info)
+        if vm_name in used_names:
+            vm_name = f"{vm_name} ({info.default_language})"
+        idx_suffix = 2
+        base_vm_name = vm_name
+        while vm_name in used_names:
+            vm_name = f"{base_vm_name} {idx_suffix}"
+            idx_suffix += 1
+        used_names.add(vm_name)
+
+        if args.dry_run:
+            created.append(
+                {
+                    "iso": str(iso),
+                    "planned_name": vm_name,
+                    "guest": info.guest,
+                    "arch": info.arch,
+                    "build": info.build,
+                    "support_tier": info.support_tier,
+                    "recommended_index": info.recommended_index,
+                    "language": info.default_language,
+                }
+            )
+            continue
+
+        create_ns = argparse.Namespace(
+            iso=iso,
+            name=vm_name,
+            guest=None,
+            arch=None,
+            build=None,
+            library=args.library,
+            edition="auto",
+            express=args.express,
+            username=args.username,
+            password=args.password,
+            computer_name=None,
+            product_key=None,
+            timezone=args.timezone,
+            input_locale=None,
+            user_locale=None,
+            system_locale=None,
+            add_us_keyboard=args.add_us_keyboard,
+            cpu=None,
+            memory=None,
+            disk_gb=None,
+            chipset=None,
+            storage=None,
+            network=None,
+            audio=None,
+            gpu=None,
+            firmware=None,
+            driver_dir=None,
+            guest_tools=args.guest_tools,
+            with_harness=args.with_harness,
+            harness_dir=args.harness_dir,
+            compact_os=args.compact_os,
+            cleanup_dism=False,
+            no_auto_reboot=False,
+            extended_l2=args.extended_l2,
+            qemu_img=args.qemu_img,
+            overwrite=args.overwrite,
+            json=False,
+        )
+        created.append(create_vm_from_args(create_ns, pre_inspected=info))
+
+    summary = {"total_isos": len(isos), "created": created, "skipped": skipped, "dry_run": args.dry_run}
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        verb = "Planned" if args.dry_run else "Created"
+        print(f"Batch scan ({iso_dir}): {len(isos)} ISOs found, {len(created)} {verb.lower()}, {len(skipped)} skipped.")
+        for item in created:
+            if args.dry_run:
+                print(
+                    f"  [+] {item['planned_name']} ({item['guest']} {item['arch']} build={item['build']} "
+                    f"tier={item['support_tier']} idx={item['recommended_index']} lang={item['language']})"
+                )
+            else:
+                p = item["machine_plist"]
+                print(f"  [+] {item['vm_bundle']} ({p['Guest']} {p['GuestArch']} build={p['GuestBuild']})")
+        for item in skipped:
+            print(f"  [-] SKIP {Path(item['iso']).name}: {item['reason']}")
+    return 0
+
+
+def cmd_seal_base(args: argparse.Namespace) -> int:
+    vm_bundle = args.vm_bundle.expanduser().resolve()
+    plist_path = vm_bundle / "Machine.plist"
+    if not plist_path.is_file():
+        raise FileNotFoundError(f"Machine.plist not found in {vm_bundle}")
+    cfg = plistlib.loads(plist_path.read_bytes())
+    src_disk_rel = cfg.get("Disk", "Disks/System.qcow2")
+    src_disk = (vm_bundle / src_disk_rel).resolve()
+    if not src_disk.is_file():
+        raise FileNotFoundError(f"Source disk not found: {src_disk}")
+
+    qemu_img = find_qemu_img(args.qemu_img)
+    disk_info = _qemu_img_info(qemu_img, src_disk)
+
+    if args.bases_dir:
+        bases_dir = args.bases_dir.expanduser().resolve()
+    else:
+        if vm_bundle.parent.name == "Machines":
+            bases_dir = vm_bundle.parent.parent / "Bases"
+        else:
+            bases_dir = args.library.expanduser().resolve() / "Bases"
+    bases_dir.mkdir(parents=True, exist_ok=True)
+
+    guest = str(cfg.get("Guest", "windows"))
+    arch = str(cfg.get("GuestArch", "x64"))
+    base_stem = args.base_name or f"{guest}-{arch}-clean"
+    if base_stem.endswith(".base.qcow2"):
+        base_stem = base_stem[: -len(".base.qcow2")]
+    elif base_stem.endswith(".qcow2"):
+        base_stem = base_stem[: -len(".qcow2")]
+
+    final_base = bases_dir / f"{base_stem}.base.qcow2"
+    meta_plist = bases_dir / f"{base_stem}.base.plist"
+    if final_base.exists():
+        if not args.overwrite:
+            raise FileExistsError(f"Golden Base already exists: {final_base} (pass --overwrite to replace)")
+        os.chmod(final_base, 0o644)
+
+    tmp_base = bases_dir / f".{base_stem}.{os.getpid()}.tmp.qcow2"
+    try:
+        convert_cmd = [
+            str(qemu_img),
+            "convert",
+            "-f",
+            disk_info.get("format", "qcow2"),
+            "-O",
+            "qcow2",
+            "-S",
+            "4k",
+            "-c",
+            "-o",
+            "compression_type=zlib",
+            str(src_disk),
+            str(tmp_base),
+        ]
+        res = subprocess.run(convert_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"qemu-img convert failed ({res.returncode}): {res.stderr}")
+        os.chmod(tmp_base, 0o444)
+        os.replace(tmp_base, final_base)
+    except Exception:
+        if tmp_base.exists():
+            os.chmod(tmp_base, 0o644)
+            tmp_base.unlink(missing_ok=True)
+        raise
+
+    sidecar = dict(cfg)
+    for transient in (
+        "Identifier",
+        "SSHPort",
+        "FileSharingPort",
+        "OpticalMedia",
+        "AdditionalMedia",
+        "ExpressSetupISO",
+        "ExpressFloppy",
+        "MACAddress",
+    ):
+        sidecar.pop(transient, None)
+    sidecar["InstallState"] = "installed"
+    sidecar["SealedBaseFilename"] = final_base.name
+    sidecar["SealedUTC"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _atomic_write_bytes(meta_plist, plistlib.dumps(sidecar, fmt=plistlib.FMT_XML, sort_keys=True))
+
+    converted_overlay = False
+    if args.convert_vm_to_overlay:
+        rel_backing = os.path.relpath(final_base, src_disk.parent)
+        tmp_overlay = src_disk.parent / f".System.{os.getpid()}.overlay.qcow2"
+        try:
+            ov_cmd = [
+                str(qemu_img),
+                "create",
+                "-f",
+                "qcow2",
+                "-o",
+                "extended_l2=on",
+                "-F",
+                "qcow2",
+                "-b",
+                rel_backing,
+                str(tmp_overlay),
+            ]
+            subprocess.run(ov_cmd, check=True, capture_output=True, text=True)
+            os.replace(tmp_overlay, src_disk)
+            converted_overlay = True
+        except Exception:
+            tmp_overlay.unlink(missing_ok=True)
+            raise
+
+    out_info = _qemu_img_info(qemu_img, final_base)
+    result = {
+        "base_path": str(final_base),
+        "meta_plist": str(meta_plist),
+        "virtual_size": out_info.get("virtual-size"),
+        "actual_size": out_info.get("actual-size"),
+        "mode": oct(final_base.stat().st_mode & 0o777),
+        "converted_vm_to_overlay": converted_overlay,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"Sealed Golden Base: {final_base} (mode={result['mode']})")
+        print(f"  Sidecar: {meta_plist}")
+        print(f"  Size:    actual={result['actual_size']} B / virtual={result['virtual_size']} B")
+        if converted_overlay:
+            print(f"  Overlay: converted {src_disk} -> relative backing {os.path.relpath(final_base, src_disk.parent)}")
+    return 0
+
+
+def cmd_clone(args: argparse.Namespace) -> int:
+    base_arg = args.base.expanduser().resolve()
+    template_cfg: Optional[Dict[str, Any]] = None
+
+    if base_arg.is_dir() and base_arg.suffix == ".vintelmac":
+        tpl_plist = base_arg / "Machine.plist"
+        if not tpl_plist.is_file():
+            raise FileNotFoundError(f"Machine.plist not found in {base_arg}")
+        template_cfg = plistlib.loads(tpl_plist.read_bytes())
+        base_disk = (base_arg / template_cfg.get("Disk", "Disks/System.qcow2")).resolve()
+    elif base_arg.is_file():
+        base_disk = base_arg
+        sidecar_candidates = [
+            base_disk.with_suffix(".plist"),
+            Path(str(base_disk).removesuffix(".qcow2") + ".plist"),
+        ]
+        if args.template_vm:
+            tpl_plist = args.template_vm.expanduser().resolve() / "Machine.plist"
+            if not tpl_plist.is_file():
+                raise FileNotFoundError(f"Template Machine.plist not found: {tpl_plist}")
+            template_cfg = plistlib.loads(tpl_plist.read_bytes())
+        else:
+            for cand in sidecar_candidates:
+                if cand.is_file():
+                    template_cfg = plistlib.loads(cand.read_bytes())
+                    break
+    else:
+        raise FileNotFoundError(f"Base image or VM bundle not found: {base_arg}")
+
+    if not base_disk.is_file():
+        raise FileNotFoundError(f"Backing disk file not found: {base_disk}")
+
+    qemu_img = find_qemu_img(args.qemu_img)
+    base_info = _qemu_img_info(qemu_img, base_disk)
+    base_format = base_info.get("format", "qcow2")
+    virtual_gib = max(8, int((base_info.get("virtual-size", 64 * 1024**3) + (1024**3 - 1)) // (1024**3)))
+
+    vm_name = validate_vm_name(args.name)
+    library = args.library.expanduser().resolve()
+    machines_dir = library / "Machines"
+    machines_dir.mkdir(parents=True, exist_ok=True)
+    destination = machines_dir / f"{vm_name}.vintelmac"
+    if destination.exists() and not args.overwrite:
+        raise FileExistsError(f"VM bundle already exists: {destination} (pass --overwrite to replace)")
+
+    identifier = str(uuid.uuid4()).upper()
+    ssh_port, smb_port = allocate_forward_ports(machines_dir, exclude_bundle=destination)
+
+    if template_cfg is not None:
+        cfg = dict(template_cfg)
+        for drop in ("Name", "MACAddress", "ExpressSetupISO", "ExpressFloppy", "SealedBaseFilename", "SealedUTC"):
+            cfg.pop(drop, None)
+        cfg.update(
+            FormatVersion=1,
+            Identifier=identifier,
+            Disk="Disks/System.qcow2",
+            DiskGiB=int(cfg.get("DiskGiB", virtual_gib)),
+            InstallState="installed",
+            OpticalMedia="",
+            AdditionalMedia=[],
+            SSHEnabled=True,
+            SSHPort=ssh_port,
+            FileSharingEnabled=True,
+            FileSharingPort=smb_port,
+        )
+        if args.guest:
+            cfg["Guest"] = args.guest
+        if args.arch:
+            cfg["GuestArch"] = args.arch
+    else:
+        if not args.guest:
+            raise ValueError(
+                f"No sidecar .plist found for {base_disk}; provide --guest (and optional --arch) or --template-vm"
+            )
+        arch = (args.arch or ("x86" if args.guest in ("win2k", "winxp", "longhorn") else "x64")).lower()
+        prof = default_hardware_profile(args.guest, arch)
+        cfg = _create_machine_plist(
+            identifier=identifier,
+            profile=prof,
+            disk_gib=virtual_gib,
+            ssh_port=ssh_port,
+            smb_port=smb_port,
+            optical_media=None,
+            express_setup_iso=None,
+            express_floppy=None,
+            install_state="installed",
+        )
+
+    stage = machines_dir / f".{identifier}.cloning"
+    stage.mkdir(parents=True, exist_ok=False)
+    try:
+        for sub in ("Disks", "State", "Logs"):
+            (stage / sub).mkdir(parents=True, exist_ok=True)
+        final_disk_dir = destination / "Disks"
+        rel_backing = os.path.relpath(base_disk, final_disk_dir)
+        stage_disk = stage / "Disks" / "System.qcow2"
+        create_cmd = [str(qemu_img), "create", "-f", "qcow2"]
+        if args.extended_l2:
+            create_cmd.extend(["-o", "extended_l2=on"])
+        create_cmd.extend(["-F", base_format, "-b", rel_backing, str(stage_disk)])
+        res = subprocess.run(create_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"qemu-img create overlay failed ({res.returncode}): {res.stderr}")
+
+        (stage / "Machine.plist").write_bytes(plistlib.dumps(cfg, fmt=plistlib.FMT_XML, sort_keys=True))
+        _publish_bundle_atomic(stage, destination, overwrite=args.overwrite)
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+    result = {
+        "vm_bundle": str(destination),
+        "identifier": identifier,
+        "backing_file_relative": rel_backing,
+        "backing_file_resolved": str(base_disk),
+        "extended_l2": bool(args.extended_l2),
+        "machine_plist": cfg,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"Cloned Overlay VM: {destination}")
+        print(f"  Backing: {rel_backing} (-> {base_disk})")
+        print(f"  Options: extended_l2={'on' if args.extended_l2 else 'off'} | SSH={ssh_port} SMB={smb_port}")
+    return 0
+
+
+def cmd_reset_overlay(args: argparse.Namespace) -> int:
+    vm_bundle = args.vm_bundle.expanduser().resolve()
+    plist_path = vm_bundle / "Machine.plist"
+    if not plist_path.is_file():
+        raise FileNotFoundError(f"Machine.plist not found in {vm_bundle}")
+    cfg = plistlib.loads(plist_path.read_bytes())
+    disk_path = (vm_bundle / cfg.get("Disk", "Disks/System.qcow2")).resolve()
+    if not disk_path.is_file():
+        raise FileNotFoundError(f"Overlay disk not found: {disk_path}")
+
+    qemu_img = find_qemu_img(args.qemu_img)
+    info = _qemu_img_info(qemu_img, disk_path)
+    backing_rel = info.get("backing-filename")
+    if not backing_rel:
+        raise RuntimeError(f"Refusing to reset standalone disk without a backing file: {disk_path}")
+    backing_fmt = info.get("backing-filename-format") or "qcow2"
+    resolved_backing = (disk_path.parent / backing_rel).resolve()
+    if not resolved_backing.is_file():
+        raise FileNotFoundError(
+            f"Backing file does not exist ({backing_rel} -> {resolved_backing}); aborting reset."
+        )
+
+    ext_l2 = bool(info.get("format-specific", {}).get("data", {}).get("extended-l2", False))
+    if args.extended_l2 is not None:
+        ext_l2 = args.extended_l2
+
+    tmp_disk = disk_path.parent / f".System.{os.getpid()}.reset.qcow2"
+    try:
+        cmd = [str(qemu_img), "create", "-f", "qcow2"]
+        if ext_l2:
+            cmd.extend(["-o", "extended_l2=on"])
+        cmd.extend(["-F", backing_fmt, "-b", backing_rel, str(tmp_disk)])
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"qemu-img create failed during reset ({res.returncode}): {res.stderr}")
+        os.replace(tmp_disk, disk_path)
+    except Exception:
+        tmp_disk.unlink(missing_ok=True)
+        raise
+
+    result = {
+        "vm_bundle": str(vm_bundle),
+        "disk": str(disk_path),
+        "backing_file_relative": backing_rel,
+        "backing_file_resolved": str(resolved_backing),
+        "extended_l2": ext_l2,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"Reset Overlay VM: {vm_bundle}")
+        print(f"  Backing: {backing_rel} (-> {resolved_backing}), extended_l2={'on' if ext_l2 else 'off'}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vag-vm-create",
+        description="Virtual Aero Glass universal Windows VM creator & Golden Base lifecycle CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ins = sub.add_parser("inspect", help="Read-only fingerprint inspection of any Windows ISO")
+    p_ins.add_argument("iso", type=Path, help="Path to a Windows .iso image")
+    p_ins.add_argument("--arch", choices=VALID_ARCHES, default=None, help="Preferred arch for dual-arch AIO ISOs")
+    p_ins.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_ins.set_defaults(func=cmd_inspect)
+
+    p_cr = sub.add_parser("create", help="Create a Windows .vintelmac VM bundle (with optional Express media)")
+    p_cr.add_argument("--iso", type=Path, default=None, help="Windows installer ISO (inspected read-only)")
+    p_cr.add_argument("--name", type=str, default=None, help="VM bundle display name")
+    p_cr.add_argument("--guest", choices=VALID_GUESTS, default=None, help="Guest family (when omitting --iso)")
+    p_cr.add_argument("--arch", choices=VALID_ARCHES, default=None, help="Guest architecture (also selects arch on AIO ISOs)")
+    p_cr.add_argument("--build", type=str, default=None, help="NT version ('6.4.9841', '10.0.26100'), build, or alias")
+    p_cr.add_argument("--library", type=Path, default=DEFAULT_LIBRARY, help="Virtual Aero Glass library root")
+    p_cr.add_argument("--edition", type=str, default="auto", help="WIM edition selector: auto, index, or SKU")
+    p_cr.add_argument("--express", dest="express", action="store_true", default=True, help="Generate Express Setup media (default)")
+    p_cr.add_argument("--no-express", dest="express", action="store_false", help="Skip Express Setup media generation")
+    p_cr.add_argument("--username", type=str, default="User", help="Default local administrator username")
+    p_cr.add_argument("--password", type=str, default="", help="Default local administrator password (default empty)")
+    p_cr.add_argument("--computer-name", type=str, default=None, help="Guest computer name (<=15 ASCII chars)")
+    p_cr.add_argument("--product-key", type=str, default=None, help="Optional user product key override")
+    p_cr.add_argument("--timezone", type=str, default=None, help="IANA or Windows timezone (default: macOS host)")
+    p_cr.add_argument("--input-locale", type=str, default=None, help="Override InputLocale (e.g. 0409:00000409)")
+    p_cr.add_argument("--user-locale", type=str, default=None, help="Override UserLocale (BCP-47)")
+    p_cr.add_argument("--system-locale", type=str, default=None, help="Override SystemLocale (BCP-47)")
+    p_cr.add_argument("--add-us-keyboard", action="store_true", help="Append US English keyboard (0409:00000409)")
+    p_cr.add_argument("--cpu", type=int, default=None, help="vCPU count override")
+    p_cr.add_argument("--memory", type=int, default=None, help="MemoryMiB override (x86 strictly < 3584)")
+    p_cr.add_argument("--disk-gb", type=int, default=None, help="System disk size in GiB (8..2048)")
+    p_cr.add_argument("--chipset", choices=VALID_CHIPSETS, default=None, help="MachineChipset override")
+    p_cr.add_argument("--storage", choices=VALID_STORAGE_BUSES, default=None, help="StorageBus override")
+    p_cr.add_argument("--network", choices=VALID_NETWORK_ADAPTERS, default=None, help="NetworkAdapter override")
+    p_cr.add_argument("--audio", choices=VALID_AUDIO_DEVICES, default=None, help="AudioDevice override")
+    p_cr.add_argument("--gpu", choices=VALID_WINDOWS_GPUS, default=None, help="WindowsGPU override")
+    p_cr.add_argument("--firmware", choices=VALID_FIRMWARE_SOURCES, default=None, help="FirmwareSource override")
+    p_cr.add_argument("--retina", dest="retina", action="store_true", default=None, help="Force RetinaEnabled=True (overrides era default)")
+    p_cr.add_argument("--no-retina", dest="retina", action="store_false", help="Force RetinaEnabled=False (overrides era default)")
+    p_cr.add_argument("--driver-dir", type=Path, default=None, help="Optional $WinPEDriver$ directory to inject")
+    p_cr.add_argument(
+        "--guest-tools",
+        type=str,
+        default="auto",
+        help="Guest Tools mode: auto, nodriver, skip, or path to VirtualAeroGlassTools.iso/dir",
+    )
+    p_cr.add_argument("--with-harness", action="store_true", help="Enable dev harness flag in post-install")
+    p_cr.add_argument("--harness-dir", type=Path, default=None, help="Optional harness directory to bundle")
+    p_cr.add_argument("--compact-os", choices=("off", "always"), default="off", help="CompactOS policy on Win10+")
+    p_cr.add_argument("--cleanup-dism", action="store_true", help="Run DISM StartComponentCleanup post-install")
+    p_cr.add_argument("--no-auto-reboot", action="store_true", help="Do not schedule final reboot in post-install")
+    p_cr.add_argument("--extended-l2", action="store_true", help="Enable qcow2 extended_l2=on subclusters")
+    p_cr.add_argument("--qemu-img", type=Path, default=None, help="Path to qemu-img binary")
+    p_cr.add_argument("--overwrite", action="store_true", help="Replace an existing VM bundle with the same name")
+    p_cr.add_argument(
+        "--launch",
+        action="store_true",
+        help="Launch the newly created VM in Virtual Aero Glass (defaults to --background)",
+    )
+    p_cr.add_argument(
+        "--foreground",
+        action="store_true",
+        help="With --launch, bring the VM window to foreground instead of --background",
+    )
+    p_cr.add_argument("--app", type=Path, default=None, help="Optional path to Virtual Aero Glass.app for --launch")
+    p_cr.add_argument("--diag-dir", type=Path, default=None, help="Optional --guest-diagnostics dir for --launch")
+    p_cr.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_cr.set_defaults(func=cmd_create)
+
+    p_ba = sub.add_parser("batch", help="Scan a directory of Windows ISOs and inspect or batch-create VMs")
+    p_ba.add_argument("--iso-dir", type=Path, required=True, help="Directory containing Windows ISOs")
+    p_ba.add_argument("--library", type=Path, default=DEFAULT_LIBRARY, help="Virtual Aero Glass library root")
+    p_ba.add_argument("--arch", type=str, default="x86,x64", help="Comma-separated target architectures")
+    p_ba.add_argument("--guests", type=str, default=None, help="Optional comma-separated guest family filter")
+    p_ba.add_argument("--express", dest="express", action="store_true", default=True)
+    p_ba.add_argument("--no-express", dest="express", action="store_false")
+    p_ba.add_argument("--username", type=str, default="User")
+    p_ba.add_argument("--password", type=str, default="")
+    p_ba.add_argument("--timezone", type=str, default=None)
+    p_ba.add_argument("--add-us-keyboard", action="store_true")
+    p_ba.add_argument("--guest-tools", type=str, default="auto")
+    p_ba.add_argument("--with-harness", action="store_true")
+    p_ba.add_argument("--harness-dir", type=Path, default=None)
+    p_ba.add_argument("--compact-os", choices=("off", "always"), default="off")
+    p_ba.add_argument("--extended-l2", action="store_true")
+    p_ba.add_argument("--qemu-img", type=Path, default=None)
+    p_ba.add_argument("--overwrite", action="store_true")
+    p_ba.add_argument("--dry-run", action="store_true", help="Inspect and plan without creating VMs")
+    p_ba.add_argument("--json", action="store_true")
+    p_ba.set_defaults(func=cmd_batch)
+
+    p_sb = sub.add_parser("seal-base", help="Compact and write-protect (zlib, chmod 444) a VM into Bases/")
+    p_sb.add_argument("vm_bundle", type=Path, help="Path to stopped .vintelmac bundle")
+    p_sb.add_argument("--base-name", type=str, default=None, help="Output base name (e.g. win7-x64-clean)")
+    p_sb.add_argument("--bases-dir", type=Path, default=None, help="Target Bases/ directory")
+    p_sb.add_argument("--library", type=Path, default=DEFAULT_LIBRARY, help="Fallback library root")
+    p_sb.add_argument(
+        "--convert-vm-to-overlay",
+        action="store_true",
+        help="Replace source VM disk with a relative-path extended_l2 overlay backed by the new base",
+    )
+    p_sb.add_argument("--qemu-img", type=Path, default=None)
+    p_sb.add_argument("--overwrite", action="store_true")
+    p_sb.add_argument("--json", action="store_true")
+    p_sb.set_defaults(func=cmd_seal_base)
+
+    p_cl = sub.add_parser("clone", help="Create a thin overlay VM from a Golden Base or VM bundle")
+    p_cl.add_argument("--base", type=Path, required=True, help="Path to .base.qcow2 or source .vintelmac")
+    p_cl.add_argument("--name", type=str, required=True, help="New overlay VM name")
+    p_cl.add_argument("--library", type=Path, default=DEFAULT_LIBRARY, help="Target library root")
+    p_cl.add_argument("--template-vm", type=Path, default=None, help="Optional .vintelmac for hardware settings")
+    p_cl.add_argument("--guest", choices=VALID_GUESTS, default=None, help="Guest family (if base has no sidecar)")
+    p_cl.add_argument("--arch", choices=VALID_ARCHES, default=None, help="Guest arch (if base has no sidecar)")
+    p_cl.add_argument("--extended-l2", dest="extended_l2", action="store_true", default=True, help="Enable extended_l2=on (default)")
+    p_cl.add_argument("--no-extended-l2", dest="extended_l2", action="store_false")
+    p_cl.add_argument("--qemu-img", type=Path, default=None)
+    p_cl.add_argument("--overwrite", action="store_true")
+    p_cl.add_argument("--json", action="store_true")
+    p_cl.set_defaults(func=cmd_clone)
+
+    p_ro = sub.add_parser("reset-overlay", help="Reset a backing-chain overlay VM back to its Golden Base")
+    p_ro.add_argument("vm_bundle", type=Path, help="Path to overlay .vintelmac bundle")
+    p_ro.add_argument("--extended-l2", dest="extended_l2", action="store_true", default=None)
+    p_ro.add_argument("--no-extended-l2", dest="extended_l2", action="store_false")
+    p_ro.add_argument("--qemu-img", type=Path, default=None)
+    p_ro.add_argument("--json", action="store_true")
+    p_ro.set_defaults(func=cmd_reset_overlay)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

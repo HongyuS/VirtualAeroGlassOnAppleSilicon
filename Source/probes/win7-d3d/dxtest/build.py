@@ -139,6 +139,7 @@ def build_arch(arch: str, out_dir: Path) -> dict:
         if proc.stderr.strip():
             print(proc.stderr.strip())
 
+    subsys = "console:5.01" if arch == "x86" else "console:5.02"
     link_cmd = [
         cc,
         "-mcrtdll=msvcrt-os",
@@ -147,7 +148,7 @@ def build_arch(arch: str, out_dir: Path) -> dict:
         str(out_exe),
         "-static-libgcc",
         "-Wl,-s",
-        "-Wl,--subsystem,console:6.0",
+        f"-Wl,--subsystem,{subsys}",
         "-lgdi32",
         "-luser32",
         "-lkernel32",
