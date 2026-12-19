@@ -951,6 +951,143 @@ class TestWin7PEValidation(unittest.TestCase):
         with self.assertRaisesRegex(Win7PEValidationError, 'wddm-win8-x64/viogpu3d.sys'):
             validate_iso_staging_dir(stage)
 
+    def test_viofs_sys_and_virtiofs_svc_roles_and_iso_staging(self) -> None:
+        # 1. Valid viofs.sys (KMDF 1.9, OS/SubSys <= 6.1, nonzero checksum) for x64 and x86
+        viofs_ok: dict[str, bytes] = {}
+        for arch in ('x64', 'x86'):
+            blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                subsystem_version=(6, 1),
+                os_version=(6, 1),
+                checksum=0x00024680,
+                imports={
+                    'ntoskrnl.exe': ['ExAllocatePoolWithTag', 'MmMapIoSpace', 'IoGetDevicePropertyData'],
+                    'HAL.dll': ['KeQueryPerformanceCounter'],
+                    'WDFLDR.SYS': ['WdfVersionBind', 'WdfVersionUnbind'],
+                },
+            )
+            viofs_ok[arch] = blob
+            p = self._write_pe(f'viofs_{arch}.sys', blob)
+            res = validate_pe_file(p, role='viofs_sys', arch=arch)
+            self.assertEqual(res['arch'], arch)
+            self.assertEqual(res['os_version'], '6.1')
+            self.assertEqual(res['warnings'], [])
+
+        # Fail-closed viofs.sys violations
+        for label, kw in (
+            ('zero_checksum', {'subsystem_version': (6, 1), 'os_version': (6, 1), 'checksum': 0, 'imports': {'ntoskrnl.exe': ['ExAllocatePoolWithTag']}}),
+            ('os_6_2', {'subsystem_version': (6, 1), 'os_version': (6, 2), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['ExAllocatePoolWithTag']}}),
+            ('os_10_0', {'subsystem_version': (6, 1), 'os_version': (10, 0), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['ExAllocatePoolWithTag']}}),
+            ('subsys_6_2', {'subsystem_version': (6, 2), 'os_version': (6, 1), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['ExAllocatePoolWithTag']}}),
+            ('ex_alloc_pool2', {'subsystem_version': (6, 1), 'os_version': (6, 1), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['ExAllocatePool2']}}),
+            ('mm_map_ex', {'subsystem_version': (6, 1), 'os_version': (6, 1), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['MmMapIoSpaceEx']}}),
+            ('disallowed_dll', {'subsystem_version': (6, 1), 'os_version': (6, 1), 'checksum': 1, 'imports': {'dxgkrnl.sys': ['DxgkInitialize']}}),
+            ('empty_imports', {'subsystem_version': (6, 1), 'os_version': (6, 1), 'checksum': 1, 'imports': None}),
+        ):
+            with self.subTest(viofs_bad=label):
+                p = self._write_pe(f'viofs_bad_{label}.sys', build_synthetic_pe(arch='x64', subsystem=IMAGE_SUBSYSTEM_NATIVE, **kw))
+                with self.assertRaises(Win7PEValidationError):
+                    validate_pe_file(p, role='viofs_sys', arch='x64')
+
+        # 2. Valid virtiofs.exe (x64 & x86) with delay-loaded arch-matched winfsp DLL
+        svc_ok: dict[str, bytes] = {}
+        for arch, role, fsp_dll, wrong_fsp in (
+            ('x64', 'virtiofs_svc_x64', 'winfsp-x64.dll', 'winfsp-x86.dll'),
+            ('x86', 'virtiofs_svc_x86', 'winfsp-x86.dll', 'winfsp-x64.dll'),
+        ):
+            blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                subsystem_version=(6, 1),
+                os_version=(6, 1),
+                imports={
+                    'KERNEL32.dll': ['CreateFileW', 'DeviceIoControl', 'AcquireSRWLockShared'],
+                    'ADVAPI32.dll': ['StartServiceCtrlDispatcherW', 'ConvertStringSecurityDescriptorToSecurityDescriptorW'],
+                    'USER32.dll': ['RegisterDeviceNotificationW', 'UnregisterDeviceNotification'],
+                    'SETUPAPI.dll': ['SetupDiGetClassDevsW'],
+                },
+                delay_imports={fsp_dll: ['FspServiceRunEx', 'FspFileSystemCreate']},
+            )
+            svc_ok[arch] = blob
+            p = self._write_pe(f'virtiofs_{arch}.exe', blob)
+            res = validate_pe_file(p, role=role)
+            self.assertEqual(res['arch'], arch)
+            self.assertEqual(res['delay_imports'], {fsp_dll: ['FspServiceRunEx', 'FspFileSystemCreate']})
+
+            # Wrong-arch winfsp DLL -> rejected
+            bad_fsp = self._write_pe(
+                f'virtiofs_badfsp_{arch}.exe',
+                build_synthetic_pe(
+                    arch=arch,
+                    subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    imports={'KERNEL32.dll': ['ExitProcess']},
+                    delay_imports={wrong_fsp: ['FspServiceRunEx']},
+                ),
+            )
+            with self.assertRaisesRegex(Win7PEValidationError, 'disallowed delay-load import DLL'):
+                validate_pe_file(bad_fsp, role=role)
+
+            # Win8+ CM_Register_Notification / cfgmgr32.dll -> rejected
+            bad_cm = self._write_pe(
+                f'virtiofs_badcm_{arch}.exe',
+                build_synthetic_pe(
+                    arch=arch,
+                    subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    imports={'KERNEL32.dll': ['ExitProcess'], 'CFGMGR32.dll': ['CM_Register_Notification']},
+                ),
+            )
+            with self.assertRaises(Win7PEValidationError) as ctx:
+                validate_pe_file(bad_cm, role=role)
+            self.assertIn('CM_Register_Notification', str(ctx.exception))
+
+            # OSVersion 10.0 -> rejected strictly even without strict_os_version=True
+            bad_os = self._write_pe(
+                f'virtiofs_bados_{arch}.exe',
+                build_synthetic_pe(
+                    arch=arch,
+                    subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    subsystem_version=(6, 1),
+                    os_version=(10, 0),
+                    imports={'KERNEL32.dll': ['ExitProcess']},
+                ),
+            )
+            with self.assertRaisesRegex(Win7PEValidationError, 'OSVersion 10.0'):
+                validate_pe_file(bad_os, role=role)
+
+        # 3. ISO staging dir with VirtIO-FS (12 base + 6 VirtIO-FS = 18 PEs) passes and fails closed
+        stage = self.td / 'VAG_TOOLS_VIOFS'
+        self._populate_valid_iso_stage(stage)
+        viofs_stage_files = {
+            'drivers/viofs-win7-x64/viofs.sys': viofs_ok['x64'],
+            'drivers/viofs-win7-x86/viofs.sys': viofs_ok['x86'],
+            'drivers/viofs-modern-x64/viofs.sys': viofs_ok['x64'],
+            'drivers/viofs-modern-x86/viofs.sys': viofs_ok['x86'],
+            'tools/virtiofs-x64/virtiofs.exe': svc_ok['x64'],
+            'tools/virtiofs-x86/virtiofs.exe': svc_ok['x86'],
+        }
+        for rel, blob in viofs_stage_files.items():
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+
+        results = validate_iso_staging_dir(stage)
+        self.assertEqual(len(results), 18)
+
+        # Corrupt modern viofs.sys with OSVersion 10.0 -> must fail closed (single KMDF 1.9 binary rule)
+        (stage / 'drivers/viofs-modern-x64/viofs.sys').write_bytes(
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                subsystem_version=(10, 0),
+                os_version=(10, 0),
+                checksum=1,
+                imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag']},
+            )
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'viofs-modern-x64/viofs.sys'):
+            validate_iso_staging_dir(stage)
+
 
 if __name__ == '__main__':
     unittest.main()

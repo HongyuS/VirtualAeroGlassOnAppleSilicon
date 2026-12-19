@@ -1014,6 +1014,286 @@ class Win7DriverSigningTests(unittest.TestCase):
             self.assertNotEqual(res_esc.returncode, 0)
             self.assertIn('escape', res_esc.stderr)
 
+    def test_iso_builder_virtiofs_manifest_sha256_and_msu_ban(self) -> None:
+        import hashlib
+        import unittest.mock as mock
+
+        source_dir = Path(__file__).resolve().parents[1]
+        real_spec = ISO_MOD.load_expected_winfsp_spec(source_dir)
+        self.assertEqual(real_spec['filename'], 'winfsp-2.2.26323.msi')
+        self.assertEqual(len(real_spec['sha256']), 64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            # 1. Fail-closed .msu / .cab ban (WinFsp FLOSS / Microsoft EULA boundary)
+            stage_check = td / 'stage_msu_check'
+            (stage_check / 'redist').mkdir(parents=True)
+            (stage_check / 'redist/winfsp-2.2.26323.msi').write_bytes(b'ok-msi')
+            ISO_MOD.verify_no_proprietary_updates(stage_check)
+            for ext in ('.msu', '.MSU', '.cab', '.CAB'):
+                bad_f = stage_check / f'redist/Windows6.1-KB4474419{ext}'
+                bad_f.write_bytes(b'forbidden')
+                with self.assertRaisesRegex(ValueError, 'proprietary update archive'):
+                    ISO_MOD.verify_no_proprietary_updates(stage_check)
+                bad_f.unlink()
+
+            if not shutil.which('hdiutil'):
+                self.skipTest('hdiutil required for VirtIO-FS ISO end-to-end test')
+
+            out_win7 = td / 'out-win7'
+            rk, rc = _make_self_signed(
+                td, 'vfs_root', cn='VioFS Manifest Test Root CA',
+                extensions='basicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\n',
+                hash_alg='sha1',
+            )
+            lk, lc = _sign_child(
+                td, 'vfs_leaf', cn='VioFS Manifest Test Signer', ca_key=rk, ca_crt=rc,
+                extensions='basicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\nextendedKeyUsage = codeSigning\n',
+                hash_alg='sha1',
+            )
+            cat_sha1 = _make_fake_cat(td, 'vfs_sha1', signer_key=lk, signer_crt=lc, extra_certs=[rc], md='sha1')
+            cat_sha256 = _make_fake_cat(td, 'vfs_sha256', signer_key=lk, signer_crt=lc, extra_certs=[rc], md='sha256')
+            leaf_thumb = validate_catalog_file(cat_sha1).leaf.sha1_thumbprint
+
+            def make_wddm_pkg(pkg_dir: Path, cat_src: Path, x86: bool, kmd_ver: tuple[int, int], kmd_imports: list[str]) -> None:
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+                files = ISO_MOD.REQUIRED_DRIVER_FILES_X86 if x86 else ISO_MOD.REQUIRED_DRIVER_FILES
+                for fname in files:
+                    arch = 'x86' if (x86 or fname == 'neptune_umd_x86.dll') else 'x64'
+                    if fname == 'viogpu3d.cat':
+                        shutil.copy2(cat_src, pkg_dir / fname)
+                    elif fname == 'viogpu3d.inf':
+                        (pkg_dir / fname).write_text('[Version]\nDriverVer=12/20/2026,8.17.1.58300\n', encoding='ascii')
+                    elif fname == 'viogpu3d.sys':
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch, subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                                subsystem_version=kmd_ver, os_version=kmd_ver,
+                                imports={'ntoskrnl.exe': kmd_imports, 'HAL.dll': ['KeQueryPerformanceCounter']},
+                            )
+                        )
+                    elif fname in ('neptune_umd.dll', 'neptune_umd_x86.dll'):
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch,
+                                imports={'KERNEL32.dll': ['SwitchToThread'], 'GDI32.dll': ['CreateDCA']},
+                                exports=PE_TEST_MOD.UMD_EXPORTS,
+                            )
+                        )
+                    elif fname == 'vgpusrv.exe':
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(arch=arch, imports={'KERNEL32.dll': ['ExitProcess'], 'ADVAPI32.dll': ['SetServiceStatus']})
+                        )
+                    elif fname == 'viogpuap.exe':
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(arch=arch, imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': ['SetDisplayConfig']})
+                        )
+
+            make_wddm_pkg(out_win7 / 'pkg58300', cat_sha1, False, (6, 1), ['ExAllocatePoolWithTag'])
+            make_wddm_pkg(out_win7 / 'pkg58300-x86', cat_sha1, True, (6, 1), ['ExAllocatePoolWithTag'])
+            make_wddm_pkg(out_win7 / 'pkg58300-win8', cat_sha256, False, (6, 2), ['ExAllocatePoolWithTag'])
+            make_wddm_pkg(out_win7 / 'pkg58300-win8-x86', cat_sha256, True, (6, 2), ['ExAllocatePoolWithTag'])
+            make_wddm_pkg(out_win7 / 'pkg58300-modern', cat_sha256, False, (10, 0), ['ExAllocatePoolWithTag', 'MmMapIoSpaceEx'])
+            make_wddm_pkg(out_win7 / 'pkg58300-modern-x86', cat_sha256, True, (10, 0), ['ExAllocatePoolWithTag', 'MmMapIoSpaceEx'])
+
+            xp_dir = out_win7 / 'xp-x86'
+            xp_dir.mkdir(parents=True)
+            (xp_dir / 'viogpu_xp.inf').write_text('[Version]\nDriverVer=12/20/2026,1.0.0.58300\n', encoding='ascii')
+            (xp_dir / 'vagvbe.sys').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                    subsystem_version=(5, 1), os_version=(5, 1), checksum=0x1234,
+                    imports={'VIDEOPRT.SYS': ['VideoPortInitialize']},
+                )
+            )
+            shutil.copy2(cat_sha1, xp_dir / 'viogpu_xp.cat')
+
+            for rel_dir, arch, cat_src in (
+                ('viofs-win7-x64', 'x64', cat_sha1),
+                ('viofs-win7-x86', 'x86', cat_sha1),
+                ('viofs-modern-x64', 'x64', cat_sha256),
+                ('viofs-modern-x86', 'x86', cat_sha256),
+            ):
+                d = out_win7 / rel_dir
+                d.mkdir(parents=True)
+                (d / 'viofs.inf').write_text('[Version]\nDriverVer=12/20/2026,1.0.0.58300\n', encoding='ascii')
+                (d / 'viofs.sys').write_bytes(
+                    PE_TEST_MOD.build_synthetic_pe(
+                        arch=arch, subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                        subsystem_version=(6, 1), os_version=(6, 1), checksum=0x5678,
+                        imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag'], 'HAL.dll': ['KeQueryPerformanceCounter'], 'WDFLDR.SYS': ['WdfVersionBind']},
+                    )
+                )
+                shutil.copy2(cat_src, d / 'viofs.cat')
+
+            vfs_dir = out_win7 / 'virtiofs'
+            vfs_dir.mkdir(parents=True)
+            (vfs_dir / 'virtiofs.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x64', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    subsystem_version=(6, 1), os_version=(6, 1),
+                    imports={'KERNEL32.dll': ['CreateFileW'], 'ADVAPI32.dll': ['StartServiceCtrlDispatcherW'], 'USER32.dll': ['RegisterDeviceNotificationW']},
+                    delay_imports={'winfsp-x64.dll': ['FspServiceRunEx']},
+                )
+            )
+            (vfs_dir / 'virtiofs-x86.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                    subsystem_version=(6, 1), os_version=(6, 1),
+                    imports={'KERNEL32.dll': ['CreateFileW'], 'ADVAPI32.dll': ['StartServiceCtrlDispatcherW'], 'USER32.dll': ['RegisterDeviceNotificationW']},
+                    delay_imports={'winfsp-x86.dll': ['FspServiceRunEx']},
+                )
+            )
+
+            redist_dir = out_win7 / 'redist'
+            redist_dir.mkdir(parents=True)
+            fake_msi_bytes = b'synthetic-unmodified-winfsp-msi-payload'
+            fake_msi_sha = hashlib.sha256(fake_msi_bytes).hexdigest()
+            (redist_dir / 'winfsp-2.2.26323.msi').write_bytes(fake_msi_bytes)
+
+            agent_dir = out_win7 / 'agent'
+            agent_dir.mkdir(parents=True)
+            (agent_dir / 'vag-agent.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(arch='x64', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI, imports={'KERNEL32.dll': ['ExitProcess']})
+            )
+            (agent_dir / 'vag-agent-x86.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI, imports={'KERNEL32.dll': ['ExitProcess']})
+            )
+            (agent_dir / 'Setup.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI, imports={'KERNEL32.dll': ['ExitProcess']})
+            )
+
+            manifest = {
+                'schema_version': 1,
+                'minor': 58300,
+                'date': '12/20/2026',
+                'umd_version': '8.17.1.58300',
+                'driver_cert_mode': 'chain',
+                'driver_cert_thumbprint': leaf_thumb,
+                'drivers': {
+                    'win7_x64': 'pkg58300', 'win7_x86': 'pkg58300-x86',
+                    'win8_x64': 'pkg58300-win8', 'win8_x86': 'pkg58300-win8-x86',
+                    'modern_x64': 'pkg58300-modern', 'modern_x86': 'pkg58300-modern-x86',
+                    'xp_x86': 'xp-x86',
+                },
+                'viofs': {
+                    'win7_x64': 'viofs-win7-x64',
+                    'win7_x86': 'viofs-win7-x86',
+                    'modern_x64': 'viofs-modern-x64',
+                    'modern_x86': 'viofs-modern-x86',
+                },
+                'virtiofs': {
+                    'x64': 'virtiofs/virtiofs.exe',
+                    'x86': 'virtiofs/virtiofs-x86.exe',
+                },
+                'winfsp': {
+                    'msi': 'redist/winfsp-2.2.26323.msi',
+                    'version': '2.2.26323',
+                    'sha256': fake_msi_sha,
+                },
+                'agent': {
+                    'x64': 'agent/vag-agent.exe',
+                    'x86': 'agent/vag-agent-x86.exe',
+                    'setup': 'agent/Setup.exe',
+                },
+            }
+            manifest_path = out_win7 / 'build-manifest.json'
+            manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+
+            # 2. Partial VirtIO-FS manifest (missing winfsp) -> fail closed
+            partial = dict(manifest)
+            partial.pop('winfsp')
+            partial_path = out_win7 / 'partial-manifest.json'
+            partial_path.write_text(json.dumps(partial), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'partial VirtIO-FS'):
+                ISO_MOD.load_build_manifest(partial_path)
+
+            # 3. Subprocess CLI with fake MSI vs real upstream-sources.json SHA-256 -> MUST fail closed
+            tampered_iso = td / 'tampered.iso'
+            res_tamper = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_DIR / 'build-win7-guest-tools-iso.py'),
+                    '--build-manifest', str(manifest_path),
+                    '--no-root-certs',
+                    '--output', str(tampered_iso),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_tamper.returncode, 0)
+            self.assertIn('SHA-256 mismatch', res_tamper.stderr)
+            self.assertFalse(tampered_iso.exists())
+
+            # 4. In-process build with pinned spec matching synthetic MSI -> MUST SUCCEED
+            good_iso = td / 'viofs_full.iso'
+            patched_spec = {'filename': 'winfsp-2.2.26323.msi', 'sha256': fake_msi_sha, 'version': '2.2.26323'}
+            with mock.patch.object(ISO_MOD, 'load_expected_winfsp_spec', return_value=patched_spec):
+                rc_ok = ISO_MOD.main([
+                    '--build-manifest', str(manifest_path),
+                    '--no-root-certs',
+                    '--output', str(good_iso),
+                ])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(good_iso.is_file())
+            entries = set(subprocess.check_output(['tar', '-tf', str(good_iso)], text=True).splitlines())
+            for expected in (
+                'drivers/viofs-win7-x64/viofs.sys',
+                'drivers/viofs-win7-x64/viofs.inf',
+                'drivers/viofs-win7-x64/viofs.cat',
+                'drivers/viofs-win7-x86/viofs.sys',
+                'drivers/viofs-modern-x64/viofs.sys',
+                'drivers/viofs-modern-x86/viofs.sys',
+                'tools/virtiofs-x64/virtiofs.exe',
+                'tools/virtiofs-x86/virtiofs.exe',
+                'redist/winfsp-2.2.26323.msi',
+            ):
+                self.assertIn(expected, entries)
+            ver_txt = subprocess.check_output(['tar', '-xOf', str(good_iso), 'VERSION.txt'], text=True)
+            for marker in (
+                'DriverVerVioFsWin7X64=12/20/2026,1.0.0.58300',
+                'DriverVerVioFsModernX86=12/20/2026,1.0.0.58300',
+                'VirtioFsSvcX64=tools/virtiofs-x64/virtiofs.exe',
+                'VirtioFsSvcX86=tools/virtiofs-x86/virtiofs.exe',
+                'WinFspMsi=redist/winfsp-2.2.26323.msi',
+                f'WinFspSha256={fake_msi_sha}',
+            ):
+                self.assertIn(marker, ver_txt)
+
+            # 5. Tamper MSI payload after manifest hash -> verify_winfsp_msi_sha256 fails closed
+            (redist_dir / 'winfsp-2.2.26323.msi').write_bytes(b'corrupted-msi')
+            with mock.patch.object(ISO_MOD, 'load_expected_winfsp_spec', return_value=patched_spec):
+                with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                    ISO_MOD.main([
+                        '--build-manifest', str(manifest_path),
+                        '--no-root-certs',
+                        '--output', str(td / 'bad_msi.iso'),
+                    ])
+            (redist_dir / 'winfsp-2.2.26323.msi').write_bytes(fake_msi_bytes)
+
+            # 5b. Manifest winfsp.sha256 disagrees with actual / pinned SHA-256 -> fail closed
+            with self.assertRaisesRegex(ValueError, 'mismatch vs build-manifest.json'):
+                ISO_MOD.verify_winfsp_msi_sha256(
+                    redist_dir / 'winfsp-2.2.26323.msi',
+                    fake_msi_sha,
+                    manifest_sha256='0' * 64,
+                )
+
+            # 6. Sign viofs-modern-x64/viofs.cat with a different signer -> MUST fail closed
+            ok2, oc2 = _make_self_signed(
+                td, 'vfs_other', cn='Other VioFS Signer',
+                extensions='basicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\nextendedKeyUsage = codeSigning\n',
+                hash_alg='sha1',
+            )
+            other_cat = _make_fake_cat(td, 'vfs_other_cat', signer_key=ok2, signer_crt=oc2, md='sha256')
+            shutil.copy2(other_cat, out_win7 / 'viofs-modern-x64' / 'viofs.cat')
+            with mock.patch.object(ISO_MOD, 'load_expected_winfsp_spec', return_value=patched_spec):
+                with self.assertRaisesRegex(CertValidationError, 'different certificates'):
+                    ISO_MOD.main([
+                        '--build-manifest', str(manifest_path),
+                        '--no-root-certs',
+                        '--output', str(td / 'bad_viofs_cat.iso'),
+                    ])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

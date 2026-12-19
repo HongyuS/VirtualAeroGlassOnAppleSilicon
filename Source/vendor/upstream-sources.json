@@ -71,5 +71,22 @@
       "dlls/dxgi/tests"
     ],
     "patch": null
+  },
+  "kvm_guest_drivers": {
+    "url": "https://github.com/virtio-win/kvm-guest-drivers-windows.git",
+    "commit": "df5e16eb708f1424824d147de2f79a59490abaeb",
+    "branch": "master",
+    "sparse_paths": [
+      "VirtIO",
+      "viofs",
+      "build"
+    ],
+    "patch": "Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch"
+  },
+  "winfsp_msi": {
+    "url": "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi",
+    "version": "2.2.26323",
+    "filename": "winfsp-2.2.26323.msi",
+    "sha256": "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19"
   }
 }
