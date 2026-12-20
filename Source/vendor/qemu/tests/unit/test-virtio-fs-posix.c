@@ -17,8 +17,10 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* Linux wire constants mirrored for explicit assertions */
@@ -2044,6 +2046,290 @@ static void test_exact_tier1_tier2_fd_accounting(void)
     rm_rf(tmp);
 }
 
+/* =========================================================================
+ * Test 17: Per-Stage Latency Histogram (avg / p99 / max / reset / TSan)
+ * ========================================================================= */
+static void *stage_stress_worker(void *arg)
+{
+    VirtIOFSStageStat *st = arg;
+    for (int i = 0; i < 1000; i++) {
+        virtio_fs_stage_record(st, (i % 100 == 99) ? 50000LL : 3000LL);
+    }
+    return NULL;
+}
+
+static void test_stage_latency_histogram(void)
+{
+    VirtIOFSStageStat st = {};
+    VirtIOFSStageSummary sum = {};
+
+    /* Empty summary -> all zeroes */
+    virtio_fs_stage_snapshot(&st, &sum, false);
+    g_assert_cmpuint(sum.count, ==, 0);
+    g_assert_cmpfloat(sum.avg_us, ==, 0.0);
+    g_assert_cmpfloat(sum.p99_us, ==, 0.0);
+    g_assert_cmpfloat(sum.max_us, ==, 0.0);
+
+    /* Negative values clamp cleanly to 0 */
+    virtio_fs_stage_record(&st, -500);
+    virtio_fs_stage_snapshot(&st, &sum, true);
+    g_assert_cmpuint(sum.count, ==, 1);
+    g_assert_cmpfloat(sum.avg_us, ==, 0.0);
+    g_assert_cmpfloat(sum.p99_us, ==, 0.0);
+    g_assert_cmpfloat(sum.max_us, ==, 0.0);
+
+    /* 99 samples at 5us + 1 outlier at 40ms (overflow bucket >=32ms) */
+    for (int i = 0; i < 99; i++) {
+        virtio_fs_stage_record(&st, 5000LL);
+    }
+    virtio_fs_stage_record(&st, 40000000LL);
+
+    virtio_fs_stage_snapshot(&st, &sum, false);
+    g_assert_cmpuint(sum.count, ==, 100);
+    g_assert_cmpfloat_with_epsilon(sum.avg_us, 404.95, 0.05);
+    /* 99th sample lands in <8us bucket (upper bound 8us) */
+    g_assert_cmpfloat_with_epsilon(sum.p99_us, 8.0, 0.01);
+    g_assert_cmpfloat_with_epsilon(sum.max_us, 40000.0, 0.01);
+
+    /* Reset clears all counters + buckets */
+    virtio_fs_stage_snapshot(&st, &sum, true);
+    g_assert_cmpuint(sum.count, ==, 100);
+    virtio_fs_stage_snapshot(&st, &sum, false);
+    g_assert_cmpuint(sum.count, ==, 0);
+    g_assert_cmpfloat(sum.p99_us, ==, 0.0);
+
+    /* p99 clamped to max_ns when max is below bucket upper bound */
+    virtio_fs_stage_record(&st, 500LL); /* <1us bucket, max=0.5us */
+    virtio_fs_stage_snapshot(&st, &sum, true);
+    g_assert_cmpfloat_with_epsilon(sum.max_us, 0.5, 0.01);
+    g_assert_cmpfloat_with_epsilon(sum.p99_us, 0.5, 0.01);
+
+    /* Multi-threaded TSan check (8 threads x 1000 records) */
+    pthread_t th[8];
+    for (int t = 0; t < 8; t++) {
+        g_assert_cmpint(pthread_create(&th[t], NULL, stage_stress_worker, &st), ==, 0);
+    }
+    for (int t = 0; t < 8; t++) {
+        pthread_join(th[t], NULL);
+    }
+    virtio_fs_stage_snapshot(&st, &sum, true);
+    g_assert_cmpuint(sum.count, ==, 8000);
+    g_assert_cmpfloat_with_epsilon(sum.max_us, 50.0, 0.01);
+    g_assert_cmpfloat(sum.p99_us, <=, 50.0);
+    g_assert_cmpfloat(sum.p99_us, >=, 4.0);
+}
+
+/* =========================================================================
+ * Test 18: Inline Fast-Path Classifier Safety & Gating
+ * ========================================================================= */
+static bool check_inline_op(VirtIOFSPosix *fs, uint32_t opcode,
+                            uint64_t nodeid, const void *arg, size_t arg_len,
+                            bool vq_idle)
+{
+    struct fuse_in_header hdr = {
+        .len = (uint32_t)(sizeof(hdr) + arg_len),
+        .opcode = opcode,
+        .unique = 1,
+        .nodeid = nodeid,
+    };
+    struct iovec sg[2] = {
+        { .iov_base = &hdr, .iov_len = sizeof(hdr) },
+        { .iov_base = (void *)arg, .iov_len = arg_len },
+    };
+    return virtio_fs_posix_is_fast_inline(fs, sg, arg_len ? 2 : 1, vq_idle);
+}
+
+static void test_inline_fastpath_classifier(void)
+{
+    g_autofree char *tmp = make_tmpdir();
+    VirtIOFSPosix *fs = virtio_fs_posix_new(NULL);
+    VirtIOFSShareSpec sp = { .name = "local", .path = tmp, .read_only = false };
+    g_assert_cmpint(virtio_fs_posix_update_shares(fs, &sp, 1, NULL, NULL), ==, 0);
+
+    /* Pure-memory ops: always inline regardless of vq_idle */
+    g_assert_true(check_inline_op(fs, FUSE_OPENDIR, 2, NULL, 0, false));
+    g_assert_true(check_inline_op(fs, FUSE_RELEASEDIR, 2, NULL, 0, false));
+    g_assert_true(check_inline_op(fs, FUSE_FLUSH, 2, NULL, 0, false));
+    g_assert_true(check_inline_op(fs, FUSE_INTERRUPT, 0, NULL, 0, false));
+    g_assert_true(check_inline_op(fs, FUSE_FORGET, 2, NULL, 0, false));
+    g_assert_true(check_inline_op(fs, FUSE_GETATTR, FUSE_ROOT_ID, NULL, 0, false));
+
+    /* BATCH_FORGET capped at <= 64 entries for inline */
+    struct fuse_batch_forget_in bf_small = { .count = 64 };
+    struct fuse_batch_forget_in bf_big = { .count = 65 };
+    g_assert_true(check_inline_op(fs, FUSE_BATCH_FORGET, 0, &bf_small, sizeof(bf_small), false));
+    g_assert_false(check_inline_op(fs, FUSE_BATCH_FORGET, 0, &bf_big, sizeof(bf_big), true));
+
+    /* Non-root GETATTR and LOOKUP: inline ONLY when vq_idle == true (avoid 32T BQL serialization) */
+    g_assert_true(check_inline_op(fs, FUSE_GETATTR, 2, NULL, 0, true));
+    g_assert_false(check_inline_op(fs, FUSE_GETATTR, 2, NULL, 0, false));
+    g_assert_true(check_inline_op(fs, FUSE_LOOKUP, 2, "a", 2, true));
+    g_assert_false(check_inline_op(fs, FUSE_LOOKUP, 2, "a", 2, false));
+
+    /* Blocking/disk ops: NEVER inline even when vq_idle == true */
+    g_assert_false(check_inline_op(fs, FUSE_READ, 2, NULL, 0, true));
+    g_assert_false(check_inline_op(fs, FUSE_WRITE, 2, NULL, 0, true));
+    g_assert_false(check_inline_op(fs, FUSE_OPEN, 2, NULL, 0, true));
+    g_assert_false(check_inline_op(fs, FUSE_CREATE, 2, NULL, 0, true));
+    g_assert_false(check_inline_op(fs, FUSE_FSYNC, 2, NULL, 0, true));
+    g_assert_false(check_inline_op(fs, FUSE_READDIRPLUS, 2, NULL, 0, true));
+    g_assert_false(check_inline_op(fs, FUSE_INIT, 0, NULL, 0, true));
+    g_assert_false(check_inline_op(fs, FUSE_DESTROY, 0, NULL, 0, true));
+
+    virtio_fs_posix_free(fs);
+    rm_rf(tmp);
+}
+
+/* =========================================================================
+ * Test 19: Single-Syscall FUSE_OPEN Replacement Safety & Coalesced SG R/W
+ * ========================================================================= */
+static void test_open_replacement_and_coalesced_sg(void)
+{
+    g_autofree char *tmp = make_tmpdir();
+    VirtIOFSPosix *fs = virtio_fs_posix_new(NULL);
+    VirtIOFSShareSpec sp = { .name = "A", .path = tmp, .read_only = false };
+    g_assert_cmpint(virtio_fs_posix_update_shares(fs, &sp, 1, NULL, NULL), ==, 0);
+    fuse_init_session(fs, NULL);
+
+    struct fuse_entry_out rA = {}, ent = {};
+    struct fuse_open_out op = {};
+    g_assert_cmpint(fuse_lookup(fs, FUSE_ROOT_ID, "A", &rA), ==, 0);
+
+    /* 1. Host replaces regular file with FIFO -> FUSE_OPEN returns -ENXIO without blocking */
+    g_autofree char *pf = g_strdup_printf("%s/rep_fifo", tmp);
+    g_assert_true(g_file_set_contents(pf, "orig", 4, NULL));
+    g_assert_cmpint(fuse_lookup(fs, rA.nodeid, "rep_fifo", &ent), ==, 0);
+    g_assert_cmpint(unlink(pf), ==, 0);
+    g_assert_cmpint(mkfifo(pf, 0644), ==, 0);
+    g_assert_cmpint(fuse_open(fs, ent.nodeid, L_O_RDONLY, &op), ==, -L_ENXIO);
+    g_assert_cmpint(fuse_open(fs, ent.nodeid, L_O_WRONLY, &op), ==, -L_ENXIO);
+    g_assert_cmpint(fuse_open(fs, ent.nodeid, L_O_RDWR, &op), ==, -L_ENXIO);
+    fuse_forget(fs, ent.nodeid, 1);
+
+    /* 2. Host replaces regular file with symlink -> -ELOOP */
+    g_autofree char *psym = g_strdup_printf("%s/rep_sym", tmp);
+    g_assert_true(g_file_set_contents(psym, "orig", 4, NULL));
+    g_assert_cmpint(fuse_lookup(fs, rA.nodeid, "rep_sym", &ent), ==, 0);
+    g_assert_cmpint(unlink(psym), ==, 0);
+    g_assert_cmpint(symlink("/etc/hosts", psym), ==, 0);
+    g_assert_cmpint(fuse_open(fs, ent.nodeid, L_O_RDONLY, &op), ==, -L_ELOOP);
+    fuse_forget(fs, ent.nodeid, 1);
+
+    /* 3. Host replaces regular file with directory -> -EISDIR (both RDONLY & WRONLY) */
+    g_autofree char *pdir = g_strdup_printf("%s/rep_dir", tmp);
+    g_assert_true(g_file_set_contents(pdir, "orig", 4, NULL));
+    g_assert_cmpint(fuse_lookup(fs, rA.nodeid, "rep_dir", &ent), ==, 0);
+    g_assert_cmpint(unlink(pdir), ==, 0);
+    g_assert_cmpint(mkdir(pdir, 0755), ==, 0);
+    g_assert_cmpint(fuse_open(fs, ent.nodeid, L_O_RDONLY, &op), ==, -L_EISDIR);
+    g_assert_cmpint(fuse_open(fs, ent.nodeid, L_O_WRONLY, &op), ==, -L_EISDIR);
+    fuse_forget(fs, ent.nodeid, 1);
+
+    /* 4. Host replaces regular file with Unix domain socket -> -ENXIO */
+    g_autofree char *psock = g_strdup_printf("%s/rep_sock", tmp);
+    g_assert_true(g_file_set_contents(psock, "orig", 4, NULL));
+    g_assert_cmpint(fuse_lookup(fs, rA.nodeid, "rep_sock", &ent), ==, 0);
+    g_assert_cmpint(unlink(psock), ==, 0);
+    {
+        int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        g_assert_cmpint(sfd, >=, 0);
+        struct sockaddr_un sun = {};
+        sun.sun_family = AF_UNIX;
+        g_assert_cmpuint(strlen(psock), <, sizeof(sun.sun_path));
+        strncpy(sun.sun_path, psock, sizeof(sun.sun_path) - 1);
+        g_assert_cmpint(bind(sfd, (struct sockaddr *)&sun, sizeof(sun)), ==, 0);
+        g_assert_cmpint(fuse_open(fs, ent.nodeid, L_O_RDONLY, &op), ==, -L_ENXIO);
+        close(sfd);
+    }
+    fuse_forget(fs, ent.nodeid, 1);
+
+    /* 5. Coalesced multi-SG (contiguous + non-contiguous + zero-len) WRITE & READ */
+    g_assert_cmpint(fuse_create(fs, rA.nodeid, "sg_coalesce.bin",
+                                L_O_RDWR | L_O_CREAT | L_O_EXCL, 0644,
+                                &ent, &op), ==, 0);
+
+    const size_t total = 16 * 4096;
+    g_autofree uint8_t *wbuf = g_malloc(total);
+    g_autofree uint8_t *rbuf = g_malloc0(total);
+    for (size_t i = 0; i < total; i++) {
+        wbuf[i] = (uint8_t)((i * 31 + 7) & 0xFF);
+    }
+
+    /* Send 16 contiguous 4 KiB pages + 1 zero-length segment (tests vfs_coalesce_iov -> 1 pwrite!) */
+    struct fuse_write_in win = {
+        .fh = op.fh,
+        .offset = 0,
+        .size = (uint32_t)total,
+    };
+    struct fuse_in_header whdr = {
+        .len = (uint32_t)(sizeof(whdr) + sizeof(win) + total),
+        .opcode = FUSE_WRITE,
+        .unique = g_unique++,
+        .nodeid = ent.nodeid,
+    };
+    struct iovec w_out[19];
+    w_out[0].iov_base = &whdr;
+    w_out[0].iov_len = sizeof(whdr);
+    w_out[1].iov_base = &win;
+    w_out[1].iov_len = sizeof(win);
+    for (int i = 0; i < 8; i++) {
+        w_out[2 + i].iov_base = wbuf + i * 4096;
+        w_out[2 + i].iov_len = 4096;
+    }
+    w_out[10].iov_base = wbuf;
+    w_out[10].iov_len = 0; /* zero-length segment */
+    for (int i = 8; i < 16; i++) {
+        w_out[3 + i].iov_base = wbuf + i * 4096;
+        w_out[3 + i].iov_len = 4096;
+    }
+    struct fuse_out_header w_ohdr = {};
+    struct fuse_write_out wout = {};
+    struct iovec w_in[2] = {
+        { .iov_base = &w_ohdr, .iov_len = sizeof(w_ohdr) },
+        { .iov_base = &wout, .iov_len = sizeof(wout) },
+    };
+    size_t wret = virtio_fs_posix_handle_req(fs, w_out, 19, w_in, 2);
+    g_assert_cmpuint(wret, ==, sizeof(w_ohdr) + sizeof(wout));
+    g_assert_cmpint(w_ohdr.error, ==, 0);
+    g_assert_cmpuint(wout.size, ==, total);
+
+    /* Read back into scattered (reversed-order) 16 x 4 KiB pages (tests multi-iov preadv!) */
+    struct fuse_read_in rin = {
+        .fh = op.fh,
+        .offset = 0,
+        .size = (uint32_t)total,
+    };
+    struct fuse_in_header rhdr = {
+        .len = (uint32_t)(sizeof(rhdr) + sizeof(rin)),
+        .opcode = FUSE_READ,
+        .unique = g_unique++,
+        .nodeid = ent.nodeid,
+    };
+    struct iovec r_out[2] = {
+        { .iov_base = &rhdr, .iov_len = sizeof(rhdr) },
+        { .iov_base = &rin, .iov_len = sizeof(rin) },
+    };
+    struct fuse_out_header r_ohdr = {};
+    struct iovec r_in[17];
+    r_in[0].iov_base = &r_ohdr;
+    r_in[0].iov_len = sizeof(r_ohdr);
+    for (int i = 0; i < 16; i++) {
+        r_in[1 + i].iov_base = rbuf + (15 - i) * 4096;
+        r_in[1 + i].iov_len = 4096;
+    }
+    size_t rret = virtio_fs_posix_handle_req(fs, r_out, 2, r_in, 17);
+    g_assert_cmpuint(rret, ==, sizeof(r_ohdr) + total);
+    g_assert_cmpint(r_ohdr.error, ==, 0);
+    for (int i = 0; i < 16; i++) {
+        g_assert_cmpint(memcmp(rbuf + (15 - i) * 4096, wbuf + i * 4096, 4096), ==, 0);
+    }
+
+    g_assert_cmpint(fuse_release(fs, ent.nodeid, op.fh), ==, 0);
+    fuse_forget(fs, ent.nodeid, 1);
+    virtio_fs_posix_free(fs);
+    rm_rf(tmp);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2078,6 +2364,12 @@ int main(int argc, char **argv)
                     test_punch_hole_session_race_and_p2);
     g_test_add_func("/virtio-fs/concurrent-dir-lookup-tier1-fd-count-exact",
                     test_exact_tier1_tier2_fd_accounting);
+    g_test_add_func("/virtio-fs/stage-latency-histogram-p99-reset-tsan",
+                    test_stage_latency_histogram);
+    g_test_add_func("/virtio-fs/inline-fastpath-classifier-gating",
+                    test_inline_fastpath_classifier);
+    g_test_add_func("/virtio-fs/single-syscall-open-replacement-and-coalesced-sg",
+                    test_open_replacement_and_coalesced_sg);
 
     return g_test_run();
 }

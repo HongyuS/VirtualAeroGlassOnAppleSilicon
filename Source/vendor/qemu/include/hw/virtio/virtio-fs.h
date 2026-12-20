@@ -32,6 +32,21 @@
 
 #define VIRTIO_FS_OPCODE_STATS_MAX           64
 #define VIRTIO_FS_LATENCY_BUCKETS            6
+#define VIRTIO_FS_STAGE_BUCKETS              24
+
+typedef struct VirtIOFSStageStat {
+    uint64_t count;
+    uint64_t total_ns;
+    uint64_t max_ns;
+    uint64_t buckets[VIRTIO_FS_STAGE_BUCKETS];
+} VirtIOFSStageStat;
+
+typedef struct VirtIOFSStageSummary {
+    uint64_t count;
+    double avg_us;
+    double p99_us;
+    double max_us;
+} VirtIOFSStageSummary;
 
 typedef struct VirtIOFSPosix VirtIOFSPosix;
 
@@ -147,6 +162,25 @@ void virtio_fs_posix_get_stats(VirtIOFSPosix *fs,
                                VirtIOFSStatsSnapshot *out,
                                bool reset);
 
+/* Monotonic nanosecond clock shared across device & POSIX backend */
+int64_t virtio_fs_now_ns(void);
+
+/* Lock-free per-stage latency recording & p99/avg/max summary */
+void virtio_fs_stage_record(VirtIOFSStageStat *st, int64_t elapsed_ns);
+void virtio_fs_stage_snapshot(VirtIOFSStageStat *st,
+                              VirtIOFSStageSummary *out,
+                              bool reset);
+
+/*
+ * Fast-path classifier for virtio_fs_handle_vq(): returns true iff the
+ * request in out_sg can safely execute inline under BQL without blocking
+ * on disk/network I/O or serializing concurrent bursts.
+ */
+bool virtio_fs_posix_is_fast_inline(VirtIOFSPosix *fs,
+                                    const struct iovec *out_sg,
+                                    unsigned int out_num,
+                                    bool vq_idle);
+
 /* Wire translation & PUA helpers (also exported for unit testing) */
 int32_t virtio_fs_darwin_errno_to_linux(int host_errno);
 int virtio_fs_linux_oflags_to_darwin(uint32_t linux_flags,
@@ -214,6 +248,14 @@ struct VirtIOFS {
     QEMUBH *complete_bh;
 
     QEMUTimer *revoked_reap_timer;
+
+    /* Lock-free per-stage pipeline latency telemetry */
+    uint64_t inline_fastpath_reqs;
+    VirtIOFSStageStat stage_dispatch_queue;
+    VirtIOFSStageStat stage_posix_exec;
+    VirtIOFSStageStat stage_bh_complete;
+    VirtIOFSStageStat stage_bh_wait;
+    VirtIOFSStageStat stage_bh_push;
 
     QLIST_ENTRY(VirtIOFS) next;
 };

@@ -38,8 +38,12 @@ struct VirtIOFSReq {
     VirtQueue *vq;
     uint16_t vq_idx;
     bool is_hiprio;
+    bool executed;
     uint64_t reset_epoch;
     size_t in_len;
+    int64_t vq_pop_ns;
+    int64_t worker_start_ns;
+    int64_t worker_done_ns;
     QSIMPLEQ_ENTRY(VirtIOFSReq) next;
 };
 
@@ -76,10 +80,12 @@ static void virtio_fs_complete_bh(void *opaque)
     VirtIOFS *fs = opaque;
     VirtIODevice *vdev = VIRTIO_DEVICE(fs);
     QSIMPLEQ_HEAD(, VirtIOFSReq) batch = QSIMPLEQ_HEAD_INITIALIZER(batch);
+    QSIMPLEQ_HEAD(, VirtIOFSReq) done_batch = QSIMPLEQ_HEAD_INITIALIZER(done_batch);
     VirtIOFSReq *req;
     uint64_t notify_mask = 0;
     uint64_t cur_epoch;
     bool is_resetting;
+    int64_t t_bh_start, t_bh_done;
     uint16_t i;
 
     qemu_mutex_lock(&fs->complete_lock);
@@ -87,6 +93,7 @@ static void virtio_fs_complete_bh(void *opaque)
     fs->bh_scheduled = false;
     qemu_mutex_unlock(&fs->complete_lock);
 
+    t_bh_start = virtio_fs_now_ns();
     is_resetting = qatomic_read(&fs->resetting);
     cur_epoch = qatomic_read(&fs->reset_epoch);
 
@@ -103,7 +110,7 @@ static void virtio_fs_complete_bh(void *opaque)
         } else {
             virtio_notify(vdev, req->vq);
         }
-        g_free(req);
+        QSIMPLEQ_INSERT_TAIL(&done_batch, req, next);
     }
 
     if (notify_mask) {
@@ -116,6 +123,35 @@ static void virtio_fs_complete_bh(void *opaque)
             }
         }
     }
+
+    t_bh_done = virtio_fs_now_ns();
+    while ((req = QSIMPLEQ_FIRST(&done_batch)) != NULL) {
+        QSIMPLEQ_REMOVE_HEAD(&done_batch, next);
+        if (req->executed) {
+            virtio_fs_stage_record(&fs->stage_bh_wait,
+                                   t_bh_start - req->worker_done_ns);
+            virtio_fs_stage_record(&fs->stage_bh_push,
+                                   t_bh_done - t_bh_start);
+            virtio_fs_stage_record(&fs->stage_bh_complete,
+                                   t_bh_done - req->worker_done_ns);
+        }
+        g_free(req);
+    }
+}
+
+static inline void virtio_fs_worker_finish(VirtIOFS *fs)
+{
+    uint32_t prev = qatomic_fetch_dec(&fs->workers_active);
+    g_assert(prev > 0);
+    smp_mb__after_rmw();
+    if (prev == 1 && unlikely(qatomic_load_acquire(&fs->resetting))) {
+        qemu_mutex_lock(&fs->worker_lock);
+        if (qatomic_read(&fs->workers_active) == 0 &&
+            qatomic_read(&fs->resetting)) {
+            qemu_cond_broadcast(&fs->worker_idle_cond);
+        }
+        qemu_mutex_unlock(&fs->worker_lock);
+    }
 }
 
 static void virtio_fs_worker_fn(gpointer data, gpointer user_data)
@@ -123,16 +159,29 @@ static void virtio_fs_worker_fn(gpointer data, gpointer user_data)
     VirtIOFSReq *req = data;
     VirtIOFS *fs = user_data;
     bool schedule_bh = false;
+    int64_t t_start = virtio_fs_now_ns();
 
     if (!qatomic_read(&fs->resetting) &&
         req->reset_epoch == qatomic_read(&fs->reset_epoch)) {
+        int64_t t_done;
+
+        req->worker_start_ns = t_start;
         req->in_len = virtio_fs_posix_handle_req(fs->posix,
                                                  req->elem.out_sg,
                                                  req->elem.out_num,
                                                  req->elem.in_sg,
                                                  req->elem.in_num);
+        t_done = virtio_fs_now_ns();
+        req->worker_done_ns = t_done;
+        req->executed = true;
+
+        virtio_fs_stage_record(&fs->stage_dispatch_queue,
+                               t_start - req->vq_pop_ns);
+        virtio_fs_stage_record(&fs->stage_posix_exec,
+                               t_done - t_start);
     } else {
         req->in_len = 0;
+        req->executed = false;
     }
 
     qemu_mutex_lock(&fs->complete_lock);
@@ -147,13 +196,7 @@ static void virtio_fs_worker_fn(gpointer data, gpointer user_data)
         qemu_bh_schedule(fs->complete_bh);
     }
 
-    qemu_mutex_lock(&fs->worker_lock);
-    g_assert(fs->workers_active > 0);
-    fs->workers_active--;
-    if (fs->workers_active == 0 && qatomic_read(&fs->resetting)) {
-        qemu_cond_broadcast(&fs->worker_idle_cond);
-    }
-    qemu_mutex_unlock(&fs->worker_lock);
+    virtio_fs_worker_finish(fs);
 }
 
 /*
@@ -168,9 +211,9 @@ static void virtio_fs_drain_queues(VirtIOFS *fs, bool keep_resetting)
     VirtIOFSReq *req;
 
     qemu_mutex_lock(&fs->worker_lock);
-    qatomic_set(&fs->resetting, true);
+    qatomic_set_mb(&fs->resetting, true);
     qatomic_set(&fs->reset_epoch, fs->reset_epoch + 1);
-    while (fs->workers_active > 0) {
+    while (qatomic_read(&fs->workers_active) > 0) {
         qemu_cond_wait(&fs->worker_idle_cond, &fs->worker_lock);
     }
     qemu_mutex_unlock(&fs->worker_lock);
@@ -192,7 +235,7 @@ static void virtio_fs_drain_queues(VirtIOFS *fs, bool keep_resetting)
 
     if (!keep_resetting) {
         qemu_mutex_lock(&fs->worker_lock);
-        qatomic_set(&fs->resetting, false);
+        qatomic_set_mb(&fs->resetting, false);
         qemu_mutex_unlock(&fs->worker_lock);
     }
 }
@@ -204,6 +247,8 @@ static void virtio_fs_handle_vq(VirtIODevice *vdev, VirtQueue *vq)
     GThreadPool *pool = is_hiprio ? fs->hiprio_pool : fs->req_pool;
     uint16_t vq_idx = virtio_get_queue_index(vq);
     uint64_t epoch = qatomic_read(&fs->reset_epoch);
+    QSIMPLEQ_HEAD(, VirtIOFSReq) inline_done = QSIMPLEQ_HEAD_INITIALIZER(inline_done);
+    bool need_inline_notify = false;
     VirtIOFSReq *req;
 
     if (qatomic_read(&fs->resetting) || !vdev->started) {
@@ -212,17 +257,50 @@ static void virtio_fs_handle_vq(VirtIODevice *vdev, VirtQueue *vq)
 
     while ((req = virtqueue_pop(vq, sizeof(VirtIOFSReq))) != NULL) {
         GError *gerr = NULL;
+        bool vq_idle;
 
         req->fs = fs;
         req->vq = vq;
         req->vq_idx = vq_idx;
         req->is_hiprio = is_hiprio;
+        req->executed = false;
         req->reset_epoch = epoch;
         req->in_len = 0;
+        req->vq_pop_ns = virtio_fs_now_ns();
 
-        qemu_mutex_lock(&fs->worker_lock);
-        fs->workers_active++;
-        qemu_mutex_unlock(&fs->worker_lock);
+        /*
+         * Safe inline fast-path: bypasses GThreadPool + complete_bh thread
+         * hops for pure-memory FUSE ops (and QD1 local-share GETATTR/LOOKUP).
+         */
+        vq_idle = (qatomic_read(&fs->workers_active) == 0 &&
+                   virtio_queue_empty(vq));
+        if (virtio_fs_posix_is_fast_inline(fs->posix,
+                                           req->elem.out_sg, req->elem.out_num,
+                                           vq_idle)) {
+            int64_t t_done;
+
+            req->worker_start_ns = req->vq_pop_ns;
+            req->in_len = virtio_fs_posix_handle_req(fs->posix,
+                                                     req->elem.out_sg,
+                                                     req->elem.out_num,
+                                                     req->elem.in_sg,
+                                                     req->elem.in_num);
+            t_done = virtio_fs_now_ns();
+            req->worker_done_ns = t_done;
+            req->executed = true;
+
+            virtio_fs_stage_record(&fs->stage_dispatch_queue, 0);
+            virtio_fs_stage_record(&fs->stage_posix_exec,
+                                   t_done - req->worker_start_ns);
+            qatomic_inc(&fs->inline_fastpath_reqs);
+
+            virtqueue_push(vq, &req->elem, req->in_len);
+            QSIMPLEQ_INSERT_TAIL(&inline_done, req, next);
+            need_inline_notify = true;
+            continue;
+        }
+
+        qatomic_inc(&fs->workers_active);
 
         if (!g_thread_pool_push(pool, req, &gerr)) {
             struct fuse_in_header in_hdr = {};
@@ -233,12 +311,7 @@ static void virtio_fs_handle_vq(VirtIODevice *vdev, VirtQueue *vq)
                          gerr ? gerr->message : "unknown");
             g_clear_error(&gerr);
 
-            qemu_mutex_lock(&fs->worker_lock);
-            fs->workers_active--;
-            if (fs->workers_active == 0 && qatomic_read(&fs->resetting)) {
-                qemu_cond_broadcast(&fs->worker_idle_cond);
-            }
-            qemu_mutex_unlock(&fs->worker_lock);
+            virtio_fs_worker_finish(fs);
 
             /* Complete guest descriptor with -ENOMEM instead of hanging it */
             if (iov_to_buf(req->elem.out_sg, req->elem.out_num, 0,
@@ -257,6 +330,22 @@ static void virtio_fs_handle_vq(VirtIODevice *vdev, VirtQueue *vq)
             virtio_notify(vdev, vq);
             g_free(req);
             break;
+        }
+    }
+
+    if (need_inline_notify) {
+        int64_t t_done;
+
+        virtio_notify(vdev, vq);
+        t_done = virtio_fs_now_ns();
+        while ((req = QSIMPLEQ_FIRST(&inline_done)) != NULL) {
+            int64_t push_ns = t_done - req->worker_done_ns;
+
+            QSIMPLEQ_REMOVE_HEAD(&inline_done, next);
+            virtio_fs_stage_record(&fs->stage_bh_wait, 0);
+            virtio_fs_stage_record(&fs->stage_bh_push, push_ns);
+            virtio_fs_stage_record(&fs->stage_bh_complete, push_ns);
+            g_free(req);
         }
     }
 }
@@ -705,6 +794,12 @@ VirtioFSStats *qmp_query_virtiofs_stats(const char *id,
 {
     VirtIOFS *fs = virtio_fs_find_device(id, errp);
     VirtIOFSStatsSnapshot snap = {};
+    VirtIOFSStageSummary st_dispatch = {};
+    VirtIOFSStageSummary st_posix = {};
+    VirtIOFSStageSummary st_bh_complete = {};
+    VirtIOFSStageSummary st_bh_wait = {};
+    VirtIOFSStageSummary st_bh_push = {};
+    bool do_reset = has_reset && reset;
     VirtioFSStats *out;
     uint64List **btail;
     VirtioFSOpcodeStatsList **otail;
@@ -714,7 +809,12 @@ VirtioFSStats *qmp_query_virtiofs_stats(const char *id,
         return NULL;
     }
 
-    virtio_fs_posix_get_stats(fs->posix, &snap, has_reset && reset);
+    virtio_fs_posix_get_stats(fs->posix, &snap, do_reset);
+    virtio_fs_stage_snapshot(&fs->stage_dispatch_queue, &st_dispatch, do_reset);
+    virtio_fs_stage_snapshot(&fs->stage_posix_exec, &st_posix, do_reset);
+    virtio_fs_stage_snapshot(&fs->stage_bh_complete, &st_bh_complete, do_reset);
+    virtio_fs_stage_snapshot(&fs->stage_bh_wait, &st_bh_wait, do_reset);
+    virtio_fs_stage_snapshot(&fs->stage_bh_push, &st_bh_push, do_reset);
 
     out = g_new0(VirtioFSStats, 1);
     out->generation = snap.generation;
@@ -734,6 +834,26 @@ VirtioFSStats *qmp_query_virtiofs_stats(const char *id,
     out->tier2_fd_hits = snap.tier2_fd_hits;
     out->tier2_fd_misses = snap.tier2_fd_misses;
     out->tier2_fd_evictions = snap.tier2_fd_evictions;
+
+    out->stage_sample_count = st_bh_complete.count;
+    out->inline_fastpath_reqs = do_reset ?
+        qatomic_xchg(&fs->inline_fastpath_reqs, 0) :
+        qatomic_read(&fs->inline_fastpath_reqs);
+    out->dispatch_queue_avg_us = st_dispatch.avg_us;
+    out->dispatch_queue_p99_us = st_dispatch.p99_us;
+    out->dispatch_queue_max_us = st_dispatch.max_us;
+    out->posix_exec_avg_us = st_posix.avg_us;
+    out->posix_exec_p99_us = st_posix.p99_us;
+    out->posix_exec_max_us = st_posix.max_us;
+    out->bh_complete_avg_us = st_bh_complete.avg_us;
+    out->bh_complete_p99_us = st_bh_complete.p99_us;
+    out->bh_complete_max_us = st_bh_complete.max_us;
+    out->bh_wait_avg_us = st_bh_wait.avg_us;
+    out->bh_wait_p99_us = st_bh_wait.p99_us;
+    out->bh_wait_max_us = st_bh_wait.max_us;
+    out->bh_push_avg_us = st_bh_push.avg_us;
+    out->bh_push_p99_us = st_bh_push.p99_us;
+    out->bh_push_max_us = st_bh_push.max_us;
 
     btail = &out->latency_buckets;
     for (i = 0; i < VIRTIO_FS_LATENCY_BUCKETS; i++) {

@@ -1134,6 +1134,40 @@
 #
 # @opcodes: non-zero per-opcode telemetry records
 #
+# @stage-sample-count: completed requests timed across pipeline stages
+#
+# @inline-fastpath-reqs: requests completed inline on VQ notify thread
+#
+# @dispatch-queue-avg-us: mean dispatch queue+wakeup latency (us)
+#
+# @dispatch-queue-p99-us: p99 dispatch queue+wakeup latency (us)
+#
+# @dispatch-queue-max-us: max dispatch queue+wakeup latency (us)
+#
+# @posix-exec-avg-us: mean POSIX backend execution latency (us)
+#
+# @posix-exec-p99-us: p99 POSIX backend execution latency (us)
+#
+# @posix-exec-max-us: max POSIX backend execution latency (us)
+#
+# @bh-complete-avg-us: mean worker-done to virtio_notify latency (us)
+#
+# @bh-complete-p99-us: p99 worker-done to virtio_notify latency (us)
+#
+# @bh-complete-max-us: max worker-done to virtio_notify latency (us)
+#
+# @bh-wait-avg-us: mean BH wakeup + BQL wait latency (us)
+#
+# @bh-wait-p99-us: p99 BH wakeup + BQL wait latency (us)
+#
+# @bh-wait-max-us: max BH wakeup + BQL wait latency (us)
+#
+# @bh-push-avg-us: mean virtqueue_push + virtio_notify latency (us)
+#
+# @bh-push-p99-us: p99 virtqueue_push + virtio_notify latency (us)
+#
+# @bh-push-max-us: max virtqueue_push + virtio_notify latency (us)
+#
 # Since: 11.1
 ##
 { 'struct': 'VirtioFSStats',
@@ -1155,7 +1189,24 @@
             'tier2-fd-misses': 'uint64',
             'tier2-fd-evictions': 'uint64',
             'latency-buckets': ['uint64'],
-            'opcodes': ['VirtioFSOpcodeStats'] },
+            'opcodes': ['VirtioFSOpcodeStats'],
+            'stage-sample-count': 'uint64',
+            'inline-fastpath-reqs': 'uint64',
+            'dispatch-queue-avg-us': 'number',
+            'dispatch-queue-p99-us': 'number',
+            'dispatch-queue-max-us': 'number',
+            'posix-exec-avg-us': 'number',
+            'posix-exec-p99-us': 'number',
+            'posix-exec-max-us': 'number',
+            'bh-complete-avg-us': 'number',
+            'bh-complete-p99-us': 'number',
+            'bh-complete-max-us': 'number',
+            'bh-wait-avg-us': 'number',
+            'bh-wait-p99-us': 'number',
+            'bh-wait-max-us': 'number',
+            'bh-push-avg-us': 'number',
+            'bh-push-p99-us': 'number',
+            'bh-push-max-us': 'number' },
   'if': 'CONFIG_POSIX' }
 
 ##

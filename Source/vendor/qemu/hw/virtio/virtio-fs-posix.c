@@ -30,6 +30,7 @@
 
 #ifdef __APPLE__
 #include <sys/attr.h>
+#include <sys/mount.h>
 #include <sys/vnode.h>
 #include <stdio.h> /* renameatx_np */
 #endif
@@ -142,6 +143,7 @@
 #define VFS_LINUX_SEEK_HOLE 4U
 
 /* Sharding & hash constants */
+#define VFS_SESSION_STRIPES  16
 #define VFS_INODE_SHARDS     64
 #define VFS_INODE_BUCKETS    256
 #define VFS_HANDLE_SHARDS    16
@@ -161,11 +163,16 @@
 #define VFS_ANCHOR_SYMLINK_FLAGS (O_PATH | O_NOFOLLOW | O_CLOEXEC)
 #endif
 
-static inline int64_t vfs_now_ns(void)
+int64_t virtio_fs_now_ns(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static inline int64_t vfs_now_ns(void)
+{
+    return virtio_fs_now_ns();
 }
 
 int32_t virtio_fs_darwin_errno_to_linux(int host_errno)
@@ -591,6 +598,7 @@ struct VirtIOFSShareSlot {
     ino_t root_ino;
     bool read_only;
     bool case_sensitive;
+    bool is_local;
     uint64_t root_nodeid;
     VirtIOFSInode *root_inode;
 
@@ -725,12 +733,22 @@ typedef struct VirtIOFSOpStatsRaw {
     uint64_t max_ns;
 } VirtIOFSOpStatsRaw;
 
+/*
+ * Cache-line-isolated session rwlock stripe (256B = 2 Apple Silicon L1 lines;
+ * avoids over-alignment UB with g_new0 while eliminating false sharing).
+ */
+typedef union VirtIOFSSessionStripe {
+    pthread_rwlock_t lock;
+    uint8_t pad[256];
+} VirtIOFSSessionStripe;
+
 struct VirtIOFSPosix {
     uint32_t max_write;
     int64_t revoked_grace_ns;
 
-    /* FUSE session state (session_rwlock is strictly outermost lock) */
-    pthread_rwlock_t session_rwlock;
+    /* FUSE session state (session_rwlocks[] is strictly outermost lock) */
+    VirtIOFSSessionStripe session_rwlocks[VFS_SESSION_STRIPES];
+    uint32_t session_wrlock_active;
     QemuMutex init_lock;
     bool fuse_initialized;
     uint32_t negotiated_minor;
@@ -742,6 +760,7 @@ struct VirtIOFSPosix {
     size_t active_share_count;
     uint64_t shares_generation;
     uint32_t next_slot_id;
+    bool all_shares_local;
     QLIST_HEAD(, VirtIOFSShareSlot) revoked_shares;
 
     /* Monotonic IDs */
@@ -787,6 +806,74 @@ struct VirtIOFSPosix {
 /* =========================================================================
  * Hash & Refcount Helpers
  * ========================================================================= */
+
+static inline uint32_t vfs_thread_stripe(void)
+{
+    static __thread uint32_t tls_stripe = UINT32_MAX;
+    static uint32_t next_stripe;
+
+    if (unlikely(tls_stripe == UINT32_MAX)) {
+        tls_stripe = qatomic_fetch_inc(&next_stripe) & (VFS_SESSION_STRIPES - 1);
+    }
+    return tls_stripe;
+}
+
+static inline void vfs_session_rdlock(VirtIOFSPosix *fs, uint32_t *out_stripe)
+{
+    uint32_t s = vfs_thread_stripe();
+    pthread_rwlock_rdlock(&fs->session_rwlocks[s].lock);
+    *out_stripe = s;
+}
+
+static inline void vfs_session_rdunlock(VirtIOFSPosix *fs, uint32_t stripe)
+{
+    pthread_rwlock_unlock(&fs->session_rwlocks[stripe].lock);
+}
+
+static void vfs_session_wrlock(VirtIOFSPosix *fs)
+{
+    size_t i;
+    qatomic_inc(&fs->session_wrlock_active);
+    for (i = 0; i < VFS_SESSION_STRIPES; i++) {
+        pthread_rwlock_wrlock(&fs->session_rwlocks[i].lock);
+    }
+}
+
+static void vfs_session_wrunlock(VirtIOFSPosix *fs)
+{
+    size_t i;
+    for (i = VFS_SESSION_STRIPES; i > 0; i--) {
+        pthread_rwlock_unlock(&fs->session_rwlocks[i - 1].lock);
+    }
+    qatomic_dec(&fs->session_wrlock_active);
+}
+
+/* Must be called with fs->fd_lru_lock held; atomic writes keep lock-free readers TSan-clean. */
+static inline void vfs_tier1_count_inc(VirtIOFSPosix *fs)
+{
+    qatomic_set(&fs->tier1_fd_count, qatomic_read(&fs->tier1_fd_count) + 1);
+}
+
+static inline void vfs_tier1_count_dec(VirtIOFSPosix *fs)
+{
+    uint64_t cur = qatomic_read(&fs->tier1_fd_count);
+    if (cur > 0) {
+        qatomic_set(&fs->tier1_fd_count, cur - 1);
+    }
+}
+
+static inline void vfs_tier2_count_inc(VirtIOFSPosix *fs)
+{
+    qatomic_set(&fs->tier2_fd_count, qatomic_read(&fs->tier2_fd_count) + 1);
+}
+
+static inline void vfs_tier2_count_dec(VirtIOFSPosix *fs)
+{
+    uint64_t cur = qatomic_read(&fs->tier2_fd_count);
+    if (cur > 0) {
+        qatomic_set(&fs->tier2_fd_count, cur - 1);
+    }
+}
 
 static inline uint64_t vfs_hash_u64(uint64_t x)
 {
@@ -883,9 +970,7 @@ static void vfs_inode_unref(VirtIOFSPosix *fs, VirtIOFSInode *inode)
         if (inode->in_t1_lru) {
             QTAILQ_REMOVE(&fs->tier1_lru, inode, t1_lru_entry);
             inode->in_t1_lru = false;
-            if (fs->tier1_fd_count > 0) {
-                fs->tier1_fd_count--;
-            }
+            vfs_tier1_count_dec(fs);
         }
         if (inode->anchor_fd >= 0) {
             close_fd = inode->anchor_fd;
@@ -938,9 +1023,7 @@ static void vfs_handle_unref(VirtIOFSPosix *fs, VirtIOFSHandle *h)
         }
         if (h->fd_counted) {
             h->fd_counted = false;
-            if (fs->tier2_fd_count > 0) {
-                fs->tier2_fd_count--;
-            }
+            vfs_tier2_count_dec(fs);
         }
         qemu_mutex_unlock(&fs->fd_lru_lock);
         pthread_rwlock_unlock(&h->fd_rwlock);
@@ -1197,6 +1280,11 @@ static void vfs_tier1_evict_to(VirtIOFSPosix *fs, uint64_t target_limit)
     int fds_to_close[32];
     int nclose = 0;
 
+    /* Lock-free fast check: avoid global fd_lru_lock when well below limit */
+    if (likely(qatomic_read(&fs->tier1_fd_count) <= target_limit)) {
+        return;
+    }
+
     for (;;) {
         VirtIOFSInode *cand = NULL;
         VirtIOFSInode *next = NULL;
@@ -1205,13 +1293,13 @@ static void vfs_tier1_evict_to(VirtIOFSPosix *fs, uint64_t target_limit)
 
         nclose = 0;
         qemu_mutex_lock(&fs->fd_lru_lock);
-        if (fs->tier1_fd_count <= target_limit) {
+        if (qatomic_read(&fs->tier1_fd_count) <= target_limit) {
             qemu_mutex_unlock(&fs->fd_lru_lock);
             break;
         }
 
         QTAILQ_FOREACH_REVERSE_SAFE(cand, &fs->tier1_lru, t1_lru_entry, next) {
-            if (fs->tier1_fd_count <= target_limit || nclose >= 32) {
+            if (qatomic_read(&fs->tier1_fd_count) <= target_limit || nclose >= 32) {
                 break;
             }
             if (++scans > 256) {
@@ -1229,9 +1317,7 @@ static void vfs_tier1_evict_to(VirtIOFSPosix *fs, uint64_t target_limit)
                 cand->anchor_fd = -1;
                 QTAILQ_REMOVE(&fs->tier1_lru, cand, t1_lru_entry);
                 cand->in_t1_lru = false;
-                if (fs->tier1_fd_count > 0) {
-                    fs->tier1_fd_count--;
-                }
+                vfs_tier1_count_dec(fs);
                 qatomic_inc(&fs->tier1_fd_evictions);
                 evicted_any = true;
             }
@@ -1258,7 +1344,7 @@ static void vfs_tier1_register(VirtIOFSPosix *fs, VirtIOFSInode *inode,
     if (!inode->in_t1_lru) {
         QTAILQ_INSERT_HEAD(&fs->tier1_lru, inode, t1_lru_entry);
         inode->in_t1_lru = true;
-        fs->tier1_fd_count++;
+        vfs_tier1_count_inc(fs);
     } else {
         QTAILQ_REMOVE(&fs->tier1_lru, inode, t1_lru_entry);
         QTAILQ_INSERT_HEAD(&fs->tier1_lru, inode, t1_lru_entry);
@@ -1272,6 +1358,10 @@ static void vfs_tier1_register(VirtIOFSPosix *fs, VirtIOFSInode *inode,
 static void vfs_tier1_touch_lazy(VirtIOFSPosix *fs, VirtIOFSInode *inode)
 {
     if (inode->is_share_root) {
+        return;
+    }
+    /* Skip global fd_lru_lock entirely while well below eviction pressure */
+    if (likely(qatomic_read(&fs->tier1_fd_count) <= fs->tier1_fd_limit / 2)) {
         return;
     }
     /* Avoid global fd_lru_lock contention when already near LRU head */
@@ -1294,6 +1384,11 @@ static void vfs_tier2_evict_to(VirtIOFSPosix *fs, uint64_t target_limit)
     int fds_to_close[32];
     int nclose = 0;
 
+    /* Lock-free fast check: avoid global fd_lru_lock when well below limit */
+    if (likely(qatomic_read(&fs->tier2_fd_count) <= target_limit)) {
+        return;
+    }
+
     for (;;) {
         VirtIOFSHandle *cand = NULL;
         VirtIOFSHandle *next = NULL;
@@ -1302,14 +1397,14 @@ static void vfs_tier2_evict_to(VirtIOFSPosix *fs, uint64_t target_limit)
 
         nclose = 0;
         qemu_mutex_lock(&fs->fd_lru_lock);
-        if (fs->tier2_fd_count <= target_limit) {
+        if (qatomic_read(&fs->tier2_fd_count) <= target_limit) {
             qemu_mutex_unlock(&fs->fd_lru_lock);
             break;
         }
 
         /* Scan from LRU tail (coldest handles first) */
         QTAILQ_FOREACH_REVERSE_SAFE(cand, &fs->tier2_lru, t2_lru_entry, next) {
-            if (fs->tier2_fd_count <= target_limit || nclose >= 32) {
+            if (qatomic_read(&fs->tier2_fd_count) <= target_limit || nclose >= 32) {
                 break;
             }
             if (++scans > 256) {
@@ -1339,9 +1434,7 @@ static void vfs_tier2_evict_to(VirtIOFSPosix *fs, uint64_t target_limit)
                     cand->in_t2_lru = false;
                     if (cand->fd_counted) {
                         cand->fd_counted = false;
-                        if (fs->tier2_fd_count > 0) {
-                            fs->tier2_fd_count--;
-                        }
+                        vfs_tier2_count_dec(fs);
                     }
                     qatomic_inc(&fs->tier2_fd_evictions);
                     evicted_any = true;
@@ -1385,7 +1478,7 @@ static void vfs_tier2_register(VirtIOFSPosix *fs, VirtIOFSHandle *h,
     }
     if (!h->fd_counted) {
         h->fd_counted = true;
-        fs->tier2_fd_count++;
+        vfs_tier2_count_inc(fs);
     }
     qemu_mutex_unlock(&fs->fd_lru_lock);
     if (evict_now) {
@@ -1395,6 +1488,10 @@ static void vfs_tier2_register(VirtIOFSPosix *fs, VirtIOFSHandle *h,
 
 static void vfs_tier2_touch_lazy(VirtIOFSPosix *fs, VirtIOFSHandle *h)
 {
+    /* Skip global fd_lru_lock entirely while well below eviction pressure */
+    if (likely(qatomic_read(&fs->tier2_fd_count) <= fs->tier2_fd_limit / 2)) {
+        return;
+    }
     if (qemu_mutex_trylock(&fs->fd_lru_lock) == 0) {
         if (h->in_t2_lru && QTAILQ_FIRST(&fs->tier2_lru) != h) {
             QTAILQ_REMOVE(&fs->tier2_lru, h, t2_lru_entry);
@@ -1432,9 +1529,7 @@ static void vfs_inode_unpin_anchor(VirtIOFSPosix *fs, VirtIOFSInode *inode)
             if (inode->in_t1_lru) {
                 QTAILQ_REMOVE(&fs->tier1_lru, inode, t1_lru_entry);
                 inode->in_t1_lru = false;
-                if (fs->tier1_fd_count > 0) {
-                    fs->tier1_fd_count--;
-                }
+                vfs_tier1_count_dec(fs);
             }
             qemu_mutex_unlock(&fs->fd_lru_lock);
         }
@@ -1868,9 +1963,7 @@ static void vfs_handle_close_fd(VirtIOFSPosix *fs, VirtIOFSHandle *h,
         }
         if (h->fd_counted) {
             h->fd_counted = false;
-            if (fs->tier2_fd_count > 0) {
-                fs->tier2_fd_count--;
-            }
+            vfs_tier2_count_dec(fs);
         }
         qemu_mutex_unlock(&fs->fd_lru_lock);
     }
@@ -2145,9 +2238,7 @@ static void vfs_evict_slot_anchors_and_dirs(VirtIOFSPosix *fs,
                         cur->anchor_fd = -1;
                         QTAILQ_REMOVE(&fs->tier1_lru, cur, t1_lru_entry);
                         cur->in_t1_lru = false;
-                        if (fs->tier1_fd_count > 0) {
-                            fs->tier1_fd_count--;
-                        }
+                        vfs_tier1_count_dec(fs);
                     } else {
                         cur->close_on_unpin = true;
                     }
@@ -2278,6 +2369,7 @@ typedef struct PreparedShare {
     struct stat st;
     bool read_only;
     bool case_sensitive;
+    bool is_local;
 } PreparedShare;
 
 static void vfs_prepared_share_free(PreparedShare *ps)
@@ -2366,6 +2458,15 @@ int virtio_fs_posix_update_shares(VirtIOFSPosix *fs,
 #else
         prep[i].case_sensitive = true;
 #endif
+#ifdef __APPLE__
+        {
+            struct statfs sfs;
+            prep[i].is_local = (fstatfs(prep[i].fd, &sfs) == 0 &&
+                                (sfs.f_flags & MNT_LOCAL) != 0);
+        }
+#else
+        prep[i].is_local = true;
+#endif
         prep[i].name = g_strdup(specs[i].name);
         prep[i].canon_path = g_strdup(resolved);
         prep[i].read_only = specs[i].read_only;
@@ -2422,6 +2523,7 @@ int virtio_fs_posix_update_shares(VirtIOFSPosix *fs,
             slot->root_ino = prep[i].st.st_ino;
             slot->read_only = prep[i].read_only;
             slot->case_sensitive = prep[i].case_sensitive;
+            slot->is_local = prep[i].is_local;
             qemu_mutex_init(&slot->slot_handles_lock);
             QLIST_INIT(&slot->open_handles);
             QLIST_INIT(&slot->open_dir_handles);
@@ -2487,6 +2589,16 @@ int virtio_fs_posix_update_shares(VirtIOFSPosix *fs,
     fs->active_shares = new_slots;
     fs->active_share_count = count;
     fs->shares_generation++;
+    {
+        bool all_local = true;
+        for (i = 0; i < count; i++) {
+            if (!new_slots[i]->is_local) {
+                all_local = false;
+                break;
+            }
+        }
+        qatomic_set(&fs->all_shares_local, all_local);
+    }
 
     if (out_res) {
         out_res->generation = fs->shares_generation;
@@ -3129,6 +3241,30 @@ static size_t vfs_reply_err(const struct iovec *in_sg, unsigned int in_num,
     return vfs_write_reply_header(in_sg, in_num, unique, linux_err, 0);
 }
 
+static unsigned int vfs_coalesce_iov(struct iovec *iov, unsigned int cnt)
+{
+    unsigned int out = 0;
+    unsigned int i;
+
+    for (i = 0; i < cnt; i++) {
+        if (iov[i].iov_len == 0) {
+            continue;
+        }
+        if (out > 0 &&
+            (uint8_t *)iov[out - 1].iov_base + iov[out - 1].iov_len ==
+            (uint8_t *)iov[i].iov_base &&
+            iov[out - 1].iov_len <= SSIZE_MAX - iov[i].iov_len) {
+            iov[out - 1].iov_len += iov[i].iov_len;
+        } else {
+            if (out != i) {
+                iov[out] = iov[i];
+            }
+            out++;
+        }
+    }
+    return out;
+}
+
 /*
  * Zero-copy preadv() directly into in_sg starting at byte offset skip_bytes,
  * reading up to req_len bytes at 64-bit file offset.
@@ -3147,11 +3283,17 @@ static ssize_t vfs_preadv_sg(int fd, const struct iovec *sg,
                                     sg, sg_num, sg_off, rem);
         ssize_t n;
 
+        cnt = vfs_coalesce_iov(chunk, cnt);
         if (cnt == 0) {
             break;
         }
         do {
-            n = preadv(fd, chunk, (int)cnt, (off_t)(file_off + total_read));
+            if (cnt == 1) {
+                n = pread(fd, chunk[0].iov_base, chunk[0].iov_len,
+                          (off_t)(file_off + total_read));
+            } else {
+                n = preadv(fd, chunk, (int)cnt, (off_t)(file_off + total_read));
+            }
         } while (n < 0 && errno == EINTR);
 
         if (n < 0) {
@@ -3188,11 +3330,18 @@ static ssize_t vfs_pwritev_sg(int fd, const struct iovec *sg,
                                     sg, sg_num, sg_off, rem);
         ssize_t n;
 
+        cnt = vfs_coalesce_iov(chunk, cnt);
         if (cnt == 0) {
             break;
         }
         do {
-            n = pwritev(fd, chunk, (int)cnt, (off_t)(file_off + total_written));
+            if (cnt == 1) {
+                n = pwrite(fd, chunk[0].iov_base, chunk[0].iov_len,
+                           (off_t)(file_off + total_written));
+            } else {
+                n = pwritev(fd, chunk, (int)cnt,
+                            (off_t)(file_off + total_written));
+            }
         } while (n < 0 && errno == EINTR);
 
         if (n < 0) {
@@ -4831,44 +4980,28 @@ static size_t vfs_op_open(VirtIOFSPosix *fs, const struct fuse_in_header *hdr,
         return vfs_reply_err(in_sg, in_num, hdr->unique, -rc);
     }
 
-    /* Check type & (dev, ino) before openat so FIFO/device or replaced file never opens */
-    if (fstatat(pfd, name_copy, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        rc = -virtio_fs_darwin_errno_to_linux(errno);
-        vfs_inode_unpin_anchor(fs, parent);
-        vfs_inode_unref(fs, parent);
-        vfs_inode_unref(fs, inode);
-        return vfs_reply_err(in_sg, in_num, hdr->unique, -rc);
-    }
-    if (!S_ISREG(st.st_mode)) {
-        int err = S_ISDIR(st.st_mode) ? VFS_LINUX_EISDIR :
-                  (S_ISLNK(st.st_mode) ? VFS_LINUX_ELOOP : VFS_LINUX_ENXIO);
-        vfs_inode_unpin_anchor(fs, parent);
-        vfs_inode_unref(fs, parent);
-        vfs_inode_unref(fs, inode);
-        return vfs_reply_err(in_sg, in_num, hdr->unique, err);
-    }
-    if (st.st_dev != inode->dev || st.st_ino != inode->ino) {
-        vfs_inode_unpin_anchor(fs, parent);
-        vfs_inode_unref(fs, parent);
-        vfs_inode_unref(fs, inode);
-        return vfs_reply_err(in_sg, in_num, hdr->unique, VFS_LINUX_ESTALE);
-    }
-
     /* Make room in Tier-2 FD cache before opening */
     vfs_tier2_reserve_slot(fs);
 
     /*
-     * Strip O_TRUNC and add O_NONBLOCK on openat: never truncate or block on
-     * a host-replaced inode/FIFO before post-open fstat verifies (dev, ino).
+     * Single-syscall open: skip redundant pre-openat fstatat because
+     * open_flags always carries O_NOFOLLOW | O_NOCTTY | O_CLOEXEC | O_NONBLOCK
+     * with O_TRUNC stripped. Post-open fstat(fd) authoritatively enforces
+     * S_ISREG and (st_dev, st_ino) ABA identity before any ftruncate(fd, 0).
      */
     open_flags = (darwin_flags & ~O_TRUNC) | O_NONBLOCK;
     fd = openat(pfd, name_copy, open_flags);
     vfs_inode_unpin_anchor(fs, parent);
     vfs_inode_unref(fs, parent);
     if (fd < 0) {
-        rc = -virtio_fs_darwin_errno_to_linux(errno);
+        int err = errno;
+        int32_t lerr = (err == EOPNOTSUPP
+#if defined(ENOTSUP) && (ENOTSUP != EOPNOTSUPP)
+                        || err == ENOTSUP
+#endif
+                        ) ? VFS_LINUX_ENXIO : virtio_fs_darwin_errno_to_linux(err);
         vfs_inode_unref(fs, inode);
-        return vfs_reply_err(in_sg, in_num, hdr->unique, -rc);
+        return vfs_reply_err(in_sg, in_num, hdr->unique, lerr);
     }
 
     if (fstat(fd, &st) != 0) {
@@ -4878,9 +5011,10 @@ static size_t vfs_op_open(VirtIOFSPosix *fs, const struct fuse_in_header *hdr,
         return vfs_reply_err(in_sg, in_num, hdr->unique, err);
     }
     if (!S_ISREG(st.st_mode)) {
+        int32_t lerr = S_ISDIR(st.st_mode) ? VFS_LINUX_EISDIR : VFS_LINUX_ENXIO;
         close(fd);
         vfs_inode_unref(fs, inode);
-        return vfs_reply_err(in_sg, in_num, hdr->unique, VFS_LINUX_ENXIO);
+        return vfs_reply_err(in_sg, in_num, hdr->unique, lerr);
     }
     if (st.st_dev != inode->dev || st.st_ino != inode->ino) {
         close(fd);
@@ -5953,6 +6087,160 @@ static size_t vfs_op_syncfs(VirtIOFSPosix *fs,
 }
 
 /* =========================================================================
+ * Per-Stage Pipeline Latency Histogram (Lock-Free 24-Bucket p99)
+ * ========================================================================= */
+
+static const uint64_t vfs_stage_bucket_upper_ns[VIRTIO_FS_STAGE_BUCKETS - 1] = {
+    1000ULL,      /*  0: <1us */
+    2000ULL,      /*  1: <2us */
+    4000ULL,      /*  2: <4us */
+    8000ULL,      /*  3: <8us */
+    12000ULL,     /*  4: <12us */
+    16000ULL,     /*  5: <16us */
+    24000ULL,     /*  6: <24us */
+    32000ULL,     /*  7: <32us */
+    48000ULL,     /*  8: <48us */
+    64000ULL,     /*  9: <64us */
+    96000ULL,     /* 10: <96us */
+    128000ULL,    /* 11: <128us */
+    192000ULL,    /* 12: <192us */
+    256000ULL,    /* 13: <256us */
+    384000ULL,    /* 14: <384us */
+    512000ULL,    /* 15: <512us */
+    768000ULL,    /* 16: <768us */
+    1000000ULL,   /* 17: <1ms */
+    2000000ULL,   /* 18: <2ms */
+    4000000ULL,   /* 19: <4ms */
+    8000000ULL,   /* 20: <8ms */
+    16000000ULL,  /* 21: <16ms */
+    32000000ULL,  /* 22: <32ms */
+};
+
+void virtio_fs_stage_record(VirtIOFSStageStat *st, int64_t elapsed_ns)
+{
+    uint64_t ns = (elapsed_ns > 0) ? (uint64_t)elapsed_ns : 0ULL;
+    uint32_t b;
+    uint64_t cur_max;
+
+    for (b = 0; b < VIRTIO_FS_STAGE_BUCKETS - 1; b++) {
+        if (ns < vfs_stage_bucket_upper_ns[b]) {
+            break;
+        }
+    }
+
+    qatomic_inc(&st->count);
+    qatomic_add(&st->total_ns, ns);
+    qatomic_inc(&st->buckets[b]);
+
+    cur_max = qatomic_read(&st->max_ns);
+    while (ns > cur_max) {
+        if (qatomic_cmpxchg(&st->max_ns, cur_max, ns) == cur_max) {
+            break;
+        }
+        cur_max = qatomic_read(&st->max_ns);
+    }
+}
+
+void virtio_fs_stage_snapshot(VirtIOFSStageStat *st,
+                              VirtIOFSStageSummary *out,
+                              bool reset)
+{
+    uint64_t count, total_ns, max_ns;
+    uint64_t buckets[VIRTIO_FS_STAGE_BUCKETS];
+    uint64_t b_total = 0;
+    size_t i;
+
+    memset(out, 0, sizeof(*out));
+    if (reset) {
+        count = qatomic_xchg(&st->count, 0);
+        total_ns = qatomic_xchg(&st->total_ns, 0);
+        max_ns = qatomic_xchg(&st->max_ns, 0);
+        for (i = 0; i < VIRTIO_FS_STAGE_BUCKETS; i++) {
+            buckets[i] = qatomic_xchg(&st->buckets[i], 0);
+            b_total += buckets[i];
+        }
+    } else {
+        count = qatomic_read(&st->count);
+        total_ns = qatomic_read(&st->total_ns);
+        max_ns = qatomic_read(&st->max_ns);
+        for (i = 0; i < VIRTIO_FS_STAGE_BUCKETS; i++) {
+            buckets[i] = qatomic_read(&st->buckets[i]);
+            b_total += buckets[i];
+        }
+    }
+
+    out->count = count;
+    if (count == 0 || b_total == 0) {
+        return;
+    }
+
+    out->avg_us = ((double)total_ns / (double)count) / 1000.0;
+    out->max_us = (double)max_ns / 1000.0;
+
+    uint64_t target = (b_total * 99ULL + 99ULL) / 100ULL;
+    uint64_t cum = 0;
+    uint64_t p99_ns = max_ns;
+    for (i = 0; i < VIRTIO_FS_STAGE_BUCKETS; i++) {
+        cum += buckets[i];
+        if (cum >= target) {
+            if (i < VIRTIO_FS_STAGE_BUCKETS - 1) {
+                p99_ns = MIN(vfs_stage_bucket_upper_ns[i], max_ns);
+            } else {
+                p99_ns = max_ns;
+            }
+            break;
+        }
+    }
+    out->p99_us = (double)p99_ns / 1000.0;
+}
+
+bool virtio_fs_posix_is_fast_inline(VirtIOFSPosix *fs,
+                                    const struct iovec *out_sg,
+                                    unsigned int out_num,
+                                    bool vq_idle)
+{
+    struct fuse_in_header hdr = {};
+
+    if (!fs || unlikely(qatomic_read(&fs->session_wrlock_active) > 0)) {
+        return false;
+    }
+    if (iov_to_buf(out_sg, out_num, 0, &hdr, sizeof(hdr)) < sizeof(hdr)) {
+        return false;
+    }
+
+    switch (hdr.opcode) {
+    /* Pure-memory zero-disk-block ops: always faster inline than thread hops */
+    case FUSE_OPENDIR:
+    case FUSE_RELEASEDIR:
+    case FUSE_FLUSH:
+    case FUSE_INTERRUPT:
+    case FUSE_FORGET:
+        return true;
+
+    case FUSE_BATCH_FORGET: {
+        struct fuse_batch_forget_in in = {};
+        if (iov_to_buf(out_sg, out_num, sizeof(hdr), &in, sizeof(in)) <
+            sizeof(in)) {
+            return false;
+        }
+        return in.count <= 64;
+    }
+
+    case FUSE_GETATTR:
+        if (hdr.nodeid == FUSE_ROOT_ID) {
+            return true;
+        }
+        return vq_idle && qatomic_read(&fs->all_shares_local);
+
+    case FUSE_LOOKUP:
+        return vq_idle && qatomic_read(&fs->all_shares_local);
+
+    default:
+        return false;
+    }
+}
+
+/* =========================================================================
  * Request Dispatcher + Zero-Lock Atomic Telemetry
  * ========================================================================= */
 
@@ -6034,10 +6322,11 @@ size_t virtio_fs_posix_handle_req(VirtIOFSPosix *fs,
 
     bool session_write = (hdr.opcode == FUSE_INIT ||
                           hdr.opcode == FUSE_DESTROY);
+    uint32_t session_stripe = 0;
     if (session_write) {
-        pthread_rwlock_wrlock(&fs->session_rwlock);
+        vfs_session_wrlock(fs);
     } else {
-        pthread_rwlock_rdlock(&fs->session_rwlock);
+        vfs_session_rdlock(fs, &session_stripe);
     }
 
     switch (hdr.opcode) {
@@ -6156,7 +6445,11 @@ size_t virtio_fs_posix_handle_req(VirtIOFSPosix *fs,
         break;
     }
 
-    pthread_rwlock_unlock(&fs->session_rwlock);
+    if (session_write) {
+        vfs_session_wrunlock(fs);
+    } else {
+        vfs_session_rdunlock(fs, session_stripe);
+    }
 
     if (written >= sizeof(struct fuse_out_header)) {
         struct fuse_out_header out_hdr = {};
@@ -6301,9 +6594,9 @@ static void vfs_reset_session_locked(VirtIOFSPosix *fs)
 
 void virtio_fs_posix_reset_session(VirtIOFSPosix *fs)
 {
-    pthread_rwlock_wrlock(&fs->session_rwlock);
+    vfs_session_wrlock(fs);
     vfs_reset_session_locked(fs);
-    pthread_rwlock_unlock(&fs->session_rwlock);
+    vfs_session_wrunlock(fs);
 }
 
 void virtio_fs_posix_get_stats(VirtIOFSPosix *fs,
@@ -6332,9 +6625,9 @@ void virtio_fs_posix_get_stats(VirtIOFSPosix *fs,
     out->active_dir_handles = qatomic_read(&fs->active_dir_handles);
 
     qemu_mutex_lock(&fs->fd_lru_lock);
-    out->tier1_fd_count = fs->tier1_fd_count;
+    out->tier1_fd_count = qatomic_read(&fs->tier1_fd_count);
     out->tier1_fd_limit = fs->tier1_fd_limit;
-    out->tier2_fd_count = fs->tier2_fd_count;
+    out->tier2_fd_count = qatomic_read(&fs->tier2_fd_count);
     out->tier2_fd_limit = fs->tier2_fd_limit;
     qemu_mutex_unlock(&fs->fd_lru_lock);
 
@@ -6414,7 +6707,11 @@ VirtIOFSPosix *virtio_fs_posix_new(const VirtIOFSPosixConfig *cfg)
     fs->tier1_fd_limit = MIN(2048ULL, MAX(4ULL, avail_fds / 3));
     fs->tier2_fd_limit = MAX(8ULL, avail_fds - fs->tier1_fd_limit);
 
-    pthread_rwlock_init(&fs->session_rwlock, NULL);
+    QEMU_BUILD_BUG_ON(sizeof(pthread_rwlock_t) > sizeof(VirtIOFSSessionStripe));
+    for (i = 0; i < VFS_SESSION_STRIPES; i++) {
+        pthread_rwlock_init(&fs->session_rwlocks[i].lock, NULL);
+    }
+    fs->all_shares_local = true;
     qemu_mutex_init(&fs->init_lock);
     pthread_rwlock_init(&fs->shares_rwlock, NULL);
     QLIST_INIT(&fs->revoked_shares);
@@ -6463,6 +6760,8 @@ void virtio_fs_posix_free(VirtIOFSPosix *fs)
     g_free(fs->active_shares);
     pthread_rwlock_destroy(&fs->shares_rwlock);
     qemu_mutex_destroy(&fs->init_lock);
-    pthread_rwlock_destroy(&fs->session_rwlock);
+    for (i = 0; i < VFS_SESSION_STRIPES; i++) {
+        pthread_rwlock_destroy(&fs->session_rwlocks[i].lock);
+    }
     g_free(fs);
 }
