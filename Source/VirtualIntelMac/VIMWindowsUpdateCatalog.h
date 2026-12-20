@@ -49,6 +49,7 @@ extern NSString *const VIMWindowsUpdateSummaryReasonKey;
 @interface VIMWindowsUpdateProgress : NSObject
 @property(nonatomic, readonly) int64_t completedBytes;
 @property(nonatomic, readonly) int64_t totalBytes;
+@property(nonatomic, readonly) double bytesPerSecond;
 @property(nonatomic, readonly) NSUInteger currentIndex;
 @property(nonatomic, readonly) NSUInteger totalCount;
 @property(nonatomic, readonly, copy) NSString *currentKB;

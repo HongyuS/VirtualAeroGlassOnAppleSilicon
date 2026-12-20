@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.parse
@@ -585,9 +586,13 @@ class TestWindowsUpdatesCatalogAndCache(unittest.TestCase):
             "file2": b"MSCF" + b"partial-resume-file2-payload-" * 128,
             "rotated": b"MSCF" + b"rotated-404-fallback-payload-" * 128,
             "evil": b"MSCF" + b"evil-redirect-payload-" * 128,
+            "range_resume": b"MSCF" + (bytes(range(256)) * 800)[: 204800 - 4],
+            "range_ignore": b"MSCF" + (b"range-ignore-200-fallback-" * 256),
+            "range_corrupt": b"MSCF" + (b"range-corrupt-self-heal---" * 256),
         }
         state = {
             "hits": {},
+            "ranges": {},
             "evil_hits": 0,
             "fail_file2": True,
             "lock": threading.Lock(),
@@ -642,6 +647,63 @@ class TestWindowsUpdatesCatalogAndCache(unittest.TestCase):
 
             def do_GET(self):
                 n = self._bump(self.path)
+                rng_hdr = self.headers.get("Range")
+                with state["lock"]:
+                    state["ranges"].setdefault(self.path, []).append(rng_hdr)
+                if self.path == "/range_resume.msu":
+                    body = payloads["range_resume"]
+                    total = len(body)
+                    start = 0
+                    if rng_hdr and rng_hdr.lower().startswith("bytes=") and rng_hdr.endswith("-"):
+                        start = int(rng_hdr[6:-1])
+                    if start > 0:
+                        self.send_response(206)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {start}-{total - 1}/{total}")
+                        self.send_header("Content-Length", str(total - start))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                    else:
+                        self.send_response(200)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Length", str(total))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                    # Drop after 70,000 bytes on hits 1 & 2, finish cleanly on hit 3.
+                    # Brief pause after flush ensures NSURLSession drains bytes before FIN.
+                    if n <= 2:
+                        self.wfile.write(body[start : min(total, start + 70000)])
+                        self.wfile.flush()
+                        time.sleep(0.08)
+                        return
+                    self.wfile.write(body[start:])
+                    self.wfile.flush()
+                    return
+                if self.path == "/range_ignore_200.msu":
+                    body = payloads["range_ignore"]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/range_corrupt_heal.msu":
+                    body = payloads["range_corrupt"]
+                    total = len(body)
+                    if rng_hdr and rng_hdr.lower().startswith("bytes=") and rng_hdr.endswith("-"):
+                        start = int(rng_hdr[6:-1])
+                        self.send_response(206)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {start}-{total - 1}/{total}")
+                        self.send_header("Content-Length", str(total - start))
+                        self.end_headers()
+                        self.wfile.write(body[start:])
+                        return
+                    self.send_response(200)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(total))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if self.path == "/flaky503.msu":
                     if n <= 2:
                         self.send_response(503)
@@ -926,6 +988,110 @@ class TestWindowsUpdatesCatalogAndCache(unittest.TestCase):
                     self.assertEqual(state["hits"].get("/evil_redirect.msu"), 1, "Off-Microsoft redirect must fail fast without retrying")
                     self.assertEqual(state["evil_hits"], 0, "Disallowed redirect host must never be contacted")
                     self.assertEqual(list(cache_d.rglob("*.part")), [])
+
+                    # (e) HTTP Range 206 mid-stream drop + resume (2 drops across 200 KiB payload).
+                    cat_e = root / "cat-e.json"
+                    cat_e.write_text(
+                        json.dumps(
+                            {
+                                "schemaVersion": 1,
+                                "downloadDialogURL": f"http://127.0.0.1:{ms_port}/DownloadDialog.aspx",
+                                "entries": [
+                                    _mk_entry(1, "KB4474419", "range_resume.msu", "02_KB4474419_x64.msu", payloads["range_resume"], "/range_resume.msu"),
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    cache_e = root / "cache-e"
+                    resume_msgs = []
+                    staged_e, _ = vm_create.ensure_updates_staged(
+                        guest="win7",
+                        arch="x64",
+                        build=7601,
+                        mode="require",
+                        cache_dir=cache_e,
+                        catalog_path=cat_e,
+                        retry_delays=(0.01, 0.01),
+                        progress_cb=resume_msgs.append,
+                    )
+                    self.assertEqual(len(staged_e), 1)
+                    self.assertEqual(Path(staged_e[0]["localPath"]).read_bytes(), payloads["range_resume"])
+                    self.assertEqual(
+                        state["ranges"].get("/range_resume.msu"),
+                        [None, "bytes=70000-", "bytes=140000-"],
+                    )
+                    self.assertTrue(any("resuming update 1 of 1" in m for m in resume_msgs))
+                    self.assertEqual(list(cache_e.rglob("*.partial")), [])
+
+                    # (f) Server ignores Range and replies 200 OK -> truncates .partial and completes cleanly.
+                    cat_f = root / "cat-f.json"
+                    cat_f.write_text(
+                        json.dumps(
+                            {
+                                "schemaVersion": 1,
+                                "downloadDialogURL": f"http://127.0.0.1:{ms_port}/DownloadDialog.aspx",
+                                "entries": [
+                                    _mk_entry(1, "KB4490628", "range_ignore.msu", "01_KB4490628_x64.msu", payloads["range_ignore"], "/range_ignore_200.msu"),
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    cache_f = root / "cache-f"
+                    half_ignore = len(payloads["range_ignore"]) // 2
+                    pre_partial_f = cache_f / "KB4490628" / "x64" / "range_ignore.msu.partial"
+                    pre_partial_f.parent.mkdir(parents=True, exist_ok=True)
+                    pre_partial_f.write_bytes(payloads["range_ignore"][:half_ignore])
+                    staged_f, _ = vm_create.ensure_updates_staged(
+                        guest="win7",
+                        arch="x64",
+                        build=7601,
+                        mode="require",
+                        cache_dir=cache_f,
+                        catalog_path=cat_f,
+                        retry_delays=(0.01, 0.01),
+                        progress_cb=lambda _m: None,
+                    )
+                    self.assertEqual(Path(staged_f[0]["localPath"]).read_bytes(), payloads["range_ignore"])
+                    self.assertEqual(state["ranges"].get("/range_ignore_200.msu"), [f"bytes={half_ignore}-"])
+                    self.assertEqual(list(cache_f.rglob("*.partial")), [])
+
+                    # (g) Corrupt pre-existing .partial -> 206 finishes, SHA-256 fails, unlinks .partial,
+                    #     and next attempt downloads cleanly from byte 0 without Range.
+                    cat_g = root / "cat-g.json"
+                    cat_g.write_text(
+                        json.dumps(
+                            {
+                                "schemaVersion": 1,
+                                "downloadDialogURL": f"http://127.0.0.1:{ms_port}/DownloadDialog.aspx",
+                                "entries": [
+                                    _mk_entry(1, "KB3140245", "range_corrupt.msu", "03_KB3140245_x64.msu", payloads["range_corrupt"], "/range_corrupt_heal.msu"),
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    cache_g = root / "cache-g"
+                    half_corrupt = len(payloads["range_corrupt"]) // 2
+                    corrupt_prefix = bytearray(payloads["range_corrupt"][:half_corrupt])
+                    corrupt_prefix[10] ^= 0xFF
+                    pre_partial_g = cache_g / "KB3140245" / "x64" / "range_corrupt.msu.partial"
+                    pre_partial_g.parent.mkdir(parents=True, exist_ok=True)
+                    pre_partial_g.write_bytes(bytes(corrupt_prefix))
+                    staged_g, _ = vm_create.ensure_updates_staged(
+                        guest="win7",
+                        arch="x64",
+                        build=7601,
+                        mode="require",
+                        cache_dir=cache_g,
+                        catalog_path=cat_g,
+                        retry_delays=(0.01, 0.01),
+                        progress_cb=lambda _m: None,
+                    )
+                    self.assertEqual(Path(staged_g[0]["localPath"]).read_bytes(), payloads["range_corrupt"])
+                    self.assertEqual(state["ranges"].get("/range_corrupt_heal.msu"), [f"bytes={half_corrupt}-", None])
+                    self.assertEqual(list(cache_g.rglob("*.partial")), [])
         finally:
             ms_srv.shutdown()
             evil_srv.shutdown()
@@ -1100,6 +1266,22 @@ int main(int argc, const char *argv[]) {
                    "blocked redirect returns security error code 10");
             return 0;
         }
+        if ([mode isEqualToString:@"expect_range_resume_ok"]) {
+            EXPECT(ok && staged.count == 1 && !dlErr, "HTTP Range 206 mid-stream resume succeeds");
+            BOOL sawResume = NO;
+            for (NSString *m in msgs) {
+                if ([m containsString:@"Connection interrupted — resuming update"]) {
+                    sawResume = YES;
+                    break;
+                }
+            }
+            EXPECT(sawResume, "emitted calm resuming status message");
+            return 0;
+        }
+        if ([mode isEqualToString:@"expect_single_ok"]) {
+            EXPECT(ok && staged.count == 1 && !dlErr, "single entry download/heal succeeds");
+            return 0;
+        }
         fprintf(stderr, "unknown mode: %s\n", mode.UTF8String);
         return 3;
     }
@@ -1219,6 +1401,61 @@ int main(int argc, const char *argv[]) {
                 )
                 self.assertEqual(state["hits"].get("/slow_503.msu"), 1)
                 self.assertEqual(list(cache_e.rglob("*.part")), [])
+
+                # (f) ObjC HTTP Range 206 mid-stream drop + resume across 2 drops
+                cache_f = root / "objc-cache-f"
+                _run_probe(
+                    "expect_range_resume_ok",
+                    [_mk_entry(1, "KB4474419", "range_resume.msu", "02_KB4474419_x64.msu", payloads["range_resume"], "/range_resume.msu")],
+                    cache_f,
+                )
+                self.assertEqual(
+                    (cache_f / "KB4474419" / "x64" / "range_resume.msu").read_bytes(),
+                    payloads["range_resume"],
+                )
+                self.assertEqual(
+                    state["ranges"].get("/range_resume.msu"),
+                    [None, "bytes=70000-", "bytes=140000-"],
+                )
+                self.assertEqual(list(cache_f.rglob("*.partial")), [])
+
+                # (g) ObjC server-ignores-Range 200 OK fallback
+                cache_g = root / "objc-cache-g"
+                half_ignore = len(payloads["range_ignore"]) // 2
+                pre_g = cache_g / "KB4490628" / "x64" / "range_ignore.msu.partial"
+                pre_g.parent.mkdir(parents=True, exist_ok=True)
+                pre_g.write_bytes(payloads["range_ignore"][:half_ignore])
+                _run_probe(
+                    "expect_single_ok",
+                    [_mk_entry(1, "KB4490628", "range_ignore.msu", "01_KB4490628_x64.msu", payloads["range_ignore"], "/range_ignore_200.msu")],
+                    cache_g,
+                )
+                self.assertEqual(
+                    (cache_g / "KB4490628" / "x64" / "range_ignore.msu").read_bytes(),
+                    payloads["range_ignore"],
+                )
+                self.assertEqual(state["ranges"].get("/range_ignore_200.msu"), [f"bytes={half_ignore}-"])
+                self.assertEqual(list(cache_g.rglob("*.partial")), [])
+
+                # (h) ObjC corrupt .partial self-heal (206 fails SHA-256 -> unlink -> clean 200 full retry)
+                cache_h = root / "objc-cache-h"
+                half_corrupt = len(payloads["range_corrupt"]) // 2
+                corrupt_prefix = bytearray(payloads["range_corrupt"][:half_corrupt])
+                corrupt_prefix[10] ^= 0xFF
+                pre_h = cache_h / "KB3140245" / "x64" / "range_corrupt.msu.partial"
+                pre_h.parent.mkdir(parents=True, exist_ok=True)
+                pre_h.write_bytes(bytes(corrupt_prefix))
+                _run_probe(
+                    "expect_single_ok",
+                    [_mk_entry(1, "KB3140245", "range_corrupt.msu", "03_KB3140245_x64.msu", payloads["range_corrupt"], "/range_corrupt_heal.msu")],
+                    cache_h,
+                )
+                self.assertEqual(
+                    (cache_h / "KB3140245" / "x64" / "range_corrupt.msu").read_bytes(),
+                    payloads["range_corrupt"],
+                )
+                self.assertEqual(state["ranges"].get("/range_corrupt_heal.msu"), [f"bytes={half_corrupt}-", None])
+                self.assertEqual(list(cache_h.rglob("*.partial")), [])
         finally:
             ms_srv.shutdown()
             evil_srv.shutdown()

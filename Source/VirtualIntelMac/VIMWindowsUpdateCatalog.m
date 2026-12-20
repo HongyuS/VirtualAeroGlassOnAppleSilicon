@@ -12,6 +12,10 @@ NSString *const VIMWindowsUpdateFailedKBKey = @"VIMWindowsUpdateFailedKB";
 NSString *const VIMWindowsUpdateSummaryReasonKey = @"VIMWindowsUpdateSummaryReason";
 
 static const NSUInteger VIMWindowsUpdateMaxAttempts = 3;
+static const NSUInteger VIMWindowsUpdateMaxTotalAttempts = 8;
+static const int64_t VIMWindowsUpdateProgressThresholdBytes = 64 * 1024;
+static const NSTimeInterval VIMWindowsUpdateRequestTimeoutSeconds = 45.0;
+static const NSTimeInterval VIMWindowsUpdateResourceTimeoutSeconds = 3600.0;
 
 #ifdef VAG_TESTING_UPDATE_CATALOG
 static NSInteger sTestAllowedLoopbackPort = 0;
@@ -60,8 +64,37 @@ static BOOL VIMIsSecurityOrLocalDiskError(NSError * _Nullable error) {
 
 static BOOL VIMIsNonRetryableHTTPStatus(NSInteger status) {
     if (status < 400 || status >= 500) return NO;
-    // 404/410 trigger DownloadDialog fallback; 408/429 are transient and retryable.
-    return (status != 404 && status != 408 && status != 410 && status != 429);
+    // 404/410 trigger DownloadDialog fallback; 408/416/429 are transient/recoverable and retryable.
+    return (status != 404 && status != 408 && status != 410 && status != 416 && status != 429);
+}
+
+static NSString * _Nullable VIMFormatUpdateSpeed(double bytesPerSecond) {
+    if (bytesPerSecond < 1024.0) return nil;
+    if (bytesPerSecond >= 1000000.0) {
+        return [NSString stringWithFormat:@"%.1f MB/s", bytesPerSecond / 1000000.0];
+    }
+    return [NSString stringWithFormat:@"%.0f KB/s", bytesPerSecond / 1000.0];
+}
+
+static BOOL VIMParseContentRangeHeader(NSString * _Nullable header,
+                                       int64_t *outStart,
+                                       int64_t *outEnd,
+                                       int64_t *outTotal) {
+    if (![header isKindOfClass:NSString.class] || !header.length) return NO;
+    NSString *trimmed = [header stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"^bytes\\s+([0-9]+)-([0-9]+)/([0-9]+)$"
+                                                                        options:NSRegularExpressionCaseInsensitive
+                                                                          error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:trimmed options:0 range:NSMakeRange(0, trimmed.length)];
+    if (!m || m.numberOfRanges != 4) return NO;
+    long long s = [[trimmed substringWithRange:[m rangeAtIndex:1]] longLongValue];
+    long long e = [[trimmed substringWithRange:[m rangeAtIndex:2]] longLongValue];
+    long long t = [[trimmed substringWithRange:[m rangeAtIndex:3]] longLongValue];
+    if (s < 0 || e < s || t <= e) return NO;
+    if (outStart) *outStart = s;
+    if (outEnd) *outEnd = e;
+    if (outTotal) *outTotal = t;
+    return YES;
 }
 
 static NSString *VIMFormatUpdateSizeShort(int64_t bytes) {
@@ -223,6 +256,7 @@ static BOOL VIMIsSafePathToken(NSString *value, NSUInteger maxLen) {
 @interface VIMWindowsUpdateProgress ()
 @property(nonatomic, readwrite) int64_t completedBytes;
 @property(nonatomic, readwrite) int64_t totalBytes;
+@property(nonatomic, readwrite) double bytesPerSecond;
 @property(nonatomic, readwrite) NSUInteger currentIndex;
 @property(nonatomic, readwrite) NSUInteger totalCount;
 @property(nonatomic, readwrite, copy) NSString *currentKB;
@@ -237,17 +271,25 @@ static BOOL VIMIsSafePathToken(NSString *value, NSUInteger maxLen) {
 @end
 
 /// Streaming NSURLSession delegate that enforces Microsoft HTTPS redirect whitelist,
-/// writes directly to a `.part` file descriptor, and computes SHA-256 on the fly.
+/// supports byte-level HTTP Range (206) resume on a `.partial` file, tracks live
+/// transfer speed, and verifies exact size + SHA-256 before completion.
 @interface VIMUpdateStreamDownloader : NSObject <NSURLSessionDataDelegate>
 @property(nonatomic, strong) NSURL *partURL;
 @property(nonatomic, assign) int64_t expectedBytes;
 @property(nonatomic, copy) NSString *expectedSHA256;
+@property(nonatomic, assign) int64_t resumeOffset;
+@property(nonatomic, assign) BOOL resumed;
+@property(nonatomic, assign) BOOL shouldDiscardPartial;
 @property(nonatomic, assign) int fd;
 @property(nonatomic, assign) CC_SHA256_CTX shaCtx;
 @property(nonatomic, assign) int64_t receivedBytes;
+@property(nonatomic, assign) int64_t bytesWrittenThisAttempt;
+@property(nonatomic, assign) NSTimeInterval speedWindowStart;
+@property(nonatomic, assign) int64_t speedWindowBytes;
+@property(nonatomic, assign) double currentBytesPerSecond;
 @property(nonatomic, assign) NSInteger httpStatusCode;
 @property(nonatomic, strong, nullable) NSError *failureError;
-@property(nonatomic, copy, nullable) void (^onProgress)(int64_t receivedBytes);
+@property(nonatomic, copy, nullable) void (^onProgress)(int64_t receivedBytes, double bytesPerSecond);
 @property(nonatomic, strong) dispatch_semaphore_t doneSem;
 @end
 
@@ -255,12 +297,15 @@ static BOOL VIMIsSafePathToken(NSString *value, NSUInteger maxLen) {
 
 - (instancetype)initWithPartURL:(NSURL *)partURL
                   expectedBytes:(int64_t)expectedBytes
-                 expectedSHA256:(NSString *)expectedSHA256 {
+                 expectedSHA256:(NSString *)expectedSHA256
+                   resumeOffset:(int64_t)resumeOffset {
     self = [super init];
     if (self) {
         _partURL = partURL;
         _expectedBytes = expectedBytes;
         _expectedSHA256 = [expectedSHA256 lowercaseString];
+        _resumeOffset = MAX((int64_t)0, resumeOffset);
+        _receivedBytes = _resumeOffset;
         _fd = -1;
         CC_SHA256_Init(&_shaCtx);
         _doneSem = dispatch_semaphore_create(0);
@@ -284,6 +329,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     (void)response;
     if (!request.URL || ![VIMWindowsUpdateCatalog isAllowedDownloadURL:request.URL]) {
         self.failureError = VIMUpdatesError(10, @"Blocked redirect to disallowed host while downloading Windows update.");
+        self.shouldDiscardPartial = (self.resumeOffset == 0);
         [task cancel];
         completionHandler(nil);
         return;
@@ -296,30 +342,87 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 didReceiveResponse:(NSURLResponse *)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     (void)session;
+    BOOL useRangeResume = NO;
     if ([response isKindOfClass:NSHTTPURLResponse.class]) {
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
         self.httpStatusCode = http.statusCode;
-        if (http.statusCode != 200) {
+        if (http.statusCode == 206 && self.resumeOffset > 0) {
+            int64_t crStart = 0, crEnd = 0, crTotal = 0;
+            NSString *crHeader = [http valueForHTTPHeaderField:@"Content-Range"];
+            if (!VIMParseContentRangeHeader(crHeader, &crStart, &crEnd, &crTotal) ||
+                crStart != self.resumeOffset ||
+                (self.expectedBytes > 0 && (crTotal != self.expectedBytes || crEnd != self.expectedBytes - 1))) {
+                self.shouldDiscardPartial = YES;
+                self.failureError = VIMUpdatesError(11, @"Server returned an unexpected byte range while resuming update download.");
+                completionHandler(NSURLSessionResponseCancel);
+                return;
+            }
+            if (http.expectedContentLength > 0 && self.expectedBytes > 0 &&
+                http.expectedContentLength != (self.expectedBytes - self.resumeOffset)) {
+                self.shouldDiscardPartial = YES;
+                self.failureError = VIMUpdatesError(11,
+                    [NSString stringWithFormat:@"Unexpected partial update size (%lld bytes, expected %lld).",
+                     http.expectedContentLength, self.expectedBytes - self.resumeOffset]);
+                completionHandler(NSURLSessionResponseCancel);
+                return;
+            }
+            useRangeResume = YES;
+        } else if (http.statusCode == 200) {
+            if (http.expectedContentLength > 0 && self.expectedBytes > 0 &&
+                http.expectedContentLength != self.expectedBytes) {
+                self.shouldDiscardPartial = YES;
+                self.failureError = VIMUpdatesError(11,
+                    [NSString stringWithFormat:@"Unexpected update size (%lld bytes, expected %lld).",
+                     http.expectedContentLength, self.expectedBytes]);
+                completionHandler(NSURLSessionResponseCancel);
+                return;
+            }
+            useRangeResume = NO;
+        } else {
+            if (http.statusCode == 416) {
+                self.shouldDiscardPartial = YES;
+            }
             self.failureError = VIMUpdatesError(http.statusCode,
                 [NSString stringWithFormat:@"Microsoft Update Catalog returned HTTP %ld.", (long)http.statusCode]);
             completionHandler(NSURLSessionResponseCancel);
             return;
         }
-        if (http.expectedContentLength > 0 && self.expectedBytes > 0 &&
-            http.expectedContentLength != self.expectedBytes) {
-            self.failureError = VIMUpdatesError(11,
-                [NSString stringWithFormat:@"Unexpected update size (%lld bytes, expected %lld).",
-                 http.expectedContentLength, self.expectedBytes]);
+    }
+
+    if (useRangeResume) {
+        self.fd = open(self.partURL.fileSystemRepresentation, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
+        struct stat st;
+        if (self.fd < 0 || fstat(self.fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            (int64_t)st.st_size < self.resumeOffset ||
+            ftruncate(self.fd, (off_t)self.resumeOffset) != 0 ||
+            lseek(self.fd, (off_t)self.resumeOffset, SEEK_SET) != (off_t)self.resumeOffset) {
+            if (self.fd >= 0) {
+                close(self.fd);
+                self.fd = -1;
+            }
+            self.shouldDiscardPartial = YES;
+            self.failureError = VIMUpdatesError(12, @"Could not reopen partial update file for resume.");
+            completionHandler(NSURLSessionResponseCancel);
+            return;
+        }
+        self.resumed = YES;
+        self.receivedBytes = self.resumeOffset;
+    } else {
+        // Fresh transfer (or server ignored Range and returned 200 OK): truncate and restart cleanly from 0.
+        self.resumed = NO;
+        self.receivedBytes = 0;
+        CC_SHA256_Init(&_shaCtx);
+        self.fd = open(self.partURL.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (self.fd < 0) {
+            self.failureError = VIMUpdatesError(12, [NSString stringWithFormat:@"Could not create cache staging file: %s", strerror(errno)]);
             completionHandler(NSURLSessionResponseCancel);
             return;
         }
     }
-    self.fd = open(self.partURL.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (self.fd < 0) {
-        self.failureError = VIMUpdatesError(12, [NSString stringWithFormat:@"Could not create cache staging file: %s", strerror(errno)]);
-        completionHandler(NSURLSessionResponseCancel);
-        return;
-    }
+
+    self.speedWindowStart = NSProcessInfo.processInfo.systemUptime;
+    self.speedWindowBytes = 0;
+    self.currentBytesPerSecond = 0.0;
     (void)dataTask;
     completionHandler(NSURLSessionResponseAllow);
 }
@@ -328,6 +431,7 @@ didReceiveResponse:(NSURLResponse *)response
     (void)session;
     if (self.failureError || self.fd < 0 || !data.length) return;
     if (self.expectedBytes > 0 && self.receivedBytes + (int64_t)data.length > self.expectedBytes) {
+        self.shouldDiscardPartial = YES;
         self.failureError = VIMUpdatesError(13, @"Downloaded update exceeded expected locked byte size.");
         [dataTask cancel];
         return;
@@ -345,10 +449,27 @@ didReceiveResponse:(NSURLResponse *)response
         bytes += w;
         remaining -= (size_t)w;
     }
-    CC_SHA256_Update(&_shaCtx, data.bytes, (CC_LONG)data.length);
+    if (!self.resumed) {
+        CC_SHA256_Update(&_shaCtx, data.bytes, (CC_LONG)data.length);
+    }
     self.receivedBytes += (int64_t)data.length;
+    self.bytesWrittenThisAttempt += (int64_t)data.length;
+
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    self.speedWindowBytes += (int64_t)data.length;
+    NSTimeInterval dt = now - self.speedWindowStart;
+    if (dt >= 0.35) {
+        double instBps = (double)self.speedWindowBytes / dt;
+        self.currentBytesPerSecond = (self.currentBytesPerSecond > 0.0)
+            ? (0.65 * instBps + 0.35 * self.currentBytesPerSecond)
+            : instBps;
+        if (dt >= 1.5) {
+            self.speedWindowStart = now;
+            self.speedWindowBytes = 0;
+        }
+    }
     if (self.onProgress) {
-        self.onProgress(self.receivedBytes);
+        self.onProgress(self.receivedBytes, self.currentBytesPerSecond);
     }
 }
 
@@ -369,13 +490,27 @@ didReceiveResponse:(NSURLResponse *)response
                 [NSString stringWithFormat:@"Truncated update download (%lld of %lld bytes).",
                  self.receivedBytes, self.expectedBytes]);
         } else {
-            uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-            CC_SHA256_Final(digest, &_shaCtx);
-            NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
-            for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-                [hex appendFormat:@"%02x", digest[i]];
+            NSString *hex = nil;
+            if (self.resumed) {
+                NSError *hashErr = nil;
+                hex = [VIMWindowsUpdateCatalog sha256HexOfFileAtPath:self.partURL.path
+                                                       expectedBytes:self.expectedBytes
+                                                               error:&hashErr];
+                if (!hex) {
+                    self.shouldDiscardPartial = YES;
+                    self.failureError = hashErr ?: VIMUpdatesError(16, @"SHA-256 verification failed on resumed file.");
+                }
+            } else {
+                uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256_Final(digest, &_shaCtx);
+                NSMutableString *buf = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+                for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+                    [buf appendFormat:@"%02x", digest[i]];
+                }
+                hex = buf;
             }
-            if (![hex isEqualToString:self.expectedSHA256]) {
+            if (!self.failureError && ![hex isEqualToString:self.expectedSHA256]) {
+                self.shouldDiscardPartial = YES;
                 self.failureError = VIMUpdatesError(16,
                     [NSString stringWithFormat:@"SHA-256 verification failed (got %@, expected %@).", hex, self.expectedSHA256]);
             }
@@ -930,13 +1065,33 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     return nil;
 }
 
++ (NSURL *)partialFileURLForEntry:(VIMWindowsUpdateEntry *)entry cacheDirectory:(NSURL *)cacheDir {
+    NSURL *dst = [self cachedFileURLForEntry:entry cacheDirectory:cacheDir];
+    return [dst.URLByDeletingLastPathComponent URLByAppendingPathComponent:[entry.filename stringByAppendingString:@".partial"]];
+}
+
++ (int)acquireEntryDownloadLockForEntry:(VIMWindowsUpdateEntry *)entry cacheDirectory:(NSURL *)cacheDir {
+    [NSFileManager.defaultManager createDirectoryAtURL:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *lockName = [NSString stringWithFormat:@".dl-%@-%@.lock", entry.kb, entry.arch];
+    NSURL *lockURL = [cacheDir URLByAppendingPathComponent:lockName];
+    int fd = open(lockURL.fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+    }
+    return fd;
+}
+
 + (BOOL)downloadSingleEntry:(VIMWindowsUpdateEntry *)entry
                     fromURL:(NSURL *)sourceURL
              cacheDirectory:(NSURL *)cacheDir
                      handle:(VIMWindowsUpdateDownloadHandle *)handle
-                 onProgress:(void (^_Nullable)(int64_t receivedBytes))onProgress
-             outHTTPStatus:(NSInteger *)outStatus
+                 onProgress:(void (^_Nullable)(int64_t receivedBytes, double bytesPerSecond))onProgress
+              outHTTPStatus:(NSInteger *)outStatus
+                outNewBytes:(int64_t *)outNewBytes
+           outPartialOffset:(int64_t *)outPartialOffset
                       error:(NSError **)error {
+    if (outNewBytes) *outNewBytes = 0;
+    if (outPartialOffset) *outPartialOffset = 0;
     if (![self isAllowedDownloadURL:sourceURL]) {
         if (error) *error = VIMUpdatesError(32, @"Refused to download Windows update from non-Microsoft URL.");
         return NO;
@@ -946,61 +1101,121 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     if (![NSFileManager.defaultManager createDirectoryAtURL:parent withIntermediateDirectories:YES attributes:nil error:error]) {
         return NO;
     }
-    NSString *partName = [NSString stringWithFormat:@"%@.%d.%@.part", entry.filename, (int)getpid(), NSUUID.UUID.UUIDString];
-    NSURL *partURL = [parent URLByAppendingPathComponent:partName];
+    NSURL *partURL = [self partialFileURLForEntry:entry cacheDirectory:cacheDir];
 
-    VIMUpdateStreamDownloader *delegate = [[VIMUpdateStreamDownloader alloc] initWithPartURL:partURL
-                                                                               expectedBytes:entry.bytes
-                                                                              expectedSHA256:entry.sha256];
-    delegate.onProgress = onProgress;
-
-    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    cfg.timeoutIntervalForRequest = 30.0;
-    cfg.timeoutIntervalForResource = 600.0;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:sourceURL
-                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:30.0];
-    [req setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
-    [handle setCurrentTask:task];
-    [task resume];
-    dispatch_semaphore_wait(delegate.doneSem, DISPATCH_TIME_FOREVER);
-    [handle setCurrentTask:nil];
-    [session finishTasksAndInvalidate];
-
-    if (outStatus) *outStatus = delegate.httpStatusCode;
-    if (handle.isCancelled) {
-        unlink(partURL.fileSystemRepresentation);
-        if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
-        return NO;
-    }
-    if (delegate.failureError) {
-        unlink(partURL.fileSystemRepresentation);
-        if (error) *error = delegate.failureError;
-        return NO;
-    }
-    // Acquire .cache.lock ONLY during atomic commit so slow network transfers
-    // never block concurrent cache reads, imports, or clearCache operations.
-    int lockFD = [self acquireCacheLockAtDirectory:cacheDir];
-    BOOL committed = NO;
-    int savedErr = 0;
+    // Hold a per-entry advisory lock around .partial inspection/resume/commit so
+    // two concurrent downloaders never corrupt the same .partial file while keeping
+    // global .cache.lock free during slow network I/O.
+    int entryLockFD = [self acquireEntryDownloadLockForEntry:entry cacheDirectory:cacheDir];
     @try {
-        [NSFileManager.defaultManager createDirectoryAtURL:parent withIntermediateDirectories:YES attributes:nil error:nil];
-        if (rename(partURL.fileSystemRepresentation, dst.fileSystemRepresentation) == 0) {
-            committed = YES;
-        } else {
-            savedErr = errno;
+        if ([self verifyCachedEntry:entry cacheDirectory:cacheDir verifiedPath:nil]) {
+            if (outStatus) *outStatus = 200;
+            if (onProgress) onProgress(entry.bytes, 0.0);
+            return YES;
         }
+
+        int64_t resumeOffset = 0;
+        struct stat pst;
+        if (lstat(partURL.fileSystemRepresentation, &pst) == 0) {
+            if (!S_ISREG(pst.st_mode) || pst.st_size <= 0 ||
+                (entry.bytes > 0 && (int64_t)pst.st_size > entry.bytes)) {
+                unlink(partURL.fileSystemRepresentation);
+            } else if (entry.bytes > 0 && (int64_t)pst.st_size == entry.bytes) {
+                NSString *existingSHA = [self sha256HexOfFileAtPath:partURL.path expectedBytes:entry.bytes error:nil];
+                if (existingSHA && [existingSHA isEqualToString:entry.sha256]) {
+                    int lockFD = [self acquireCacheLockAtDirectory:cacheDir];
+                    BOOL committed = NO;
+                    @try {
+                        [NSFileManager.defaultManager createDirectoryAtURL:parent withIntermediateDirectories:YES attributes:nil error:nil];
+                        committed = (rename(partURL.fileSystemRepresentation, dst.fileSystemRepresentation) == 0);
+                    } @finally {
+                        [self releaseCacheLock:lockFD];
+                    }
+                    if (committed) {
+                        if (outStatus) *outStatus = 200;
+                        if (onProgress) onProgress(entry.bytes, 0.0);
+                        return YES;
+                    }
+                }
+                unlink(partURL.fileSystemRepresentation);
+            } else {
+                resumeOffset = (int64_t)pst.st_size;
+            }
+        }
+
+        if (onProgress) {
+            onProgress(resumeOffset, 0.0);
+        }
+
+        VIMUpdateStreamDownloader *delegate = [[VIMUpdateStreamDownloader alloc] initWithPartURL:partURL
+                                                                                   expectedBytes:entry.bytes
+                                                                                  expectedSHA256:entry.sha256
+                                                                                    resumeOffset:resumeOffset];
+        delegate.onProgress = onProgress;
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = VIMWindowsUpdateRequestTimeoutSeconds;
+        cfg.timeoutIntervalForResource = VIMWindowsUpdateResourceTimeoutSeconds;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:sourceURL
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:VIMWindowsUpdateRequestTimeoutSeconds];
+        [req setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
+        if (resumeOffset > 0) {
+            [req setValue:[NSString stringWithFormat:@"bytes=%lld-", resumeOffset] forHTTPHeaderField:@"Range"];
+        }
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+        [handle setCurrentTask:task];
+        [task resume];
+        dispatch_semaphore_wait(delegate.doneSem, DISPATCH_TIME_FOREVER);
+        [handle setCurrentTask:nil];
+        [session finishTasksAndInvalidate];
+
+        if (outStatus) *outStatus = delegate.httpStatusCode;
+        if (outNewBytes) *outNewBytes = delegate.bytesWrittenThisAttempt;
+
+        if (handle.isCancelled) {
+            if (delegate.shouldDiscardPartial || delegate.receivedBytes <= 0) {
+                unlink(partURL.fileSystemRepresentation);
+            } else if (outPartialOffset) {
+                *outPartialOffset = delegate.receivedBytes;
+            }
+            if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+            return NO;
+        }
+        if (delegate.failureError) {
+            if (delegate.shouldDiscardPartial || delegate.receivedBytes <= 0) {
+                unlink(partURL.fileSystemRepresentation);
+            } else if (outPartialOffset) {
+                *outPartialOffset = delegate.receivedBytes;
+            }
+            if (error) *error = delegate.failureError;
+            return NO;
+        }
+        // Acquire .cache.lock ONLY during atomic commit so slow network transfers
+        // never block concurrent cache reads, imports, or clearCache operations.
+        int lockFD = [self acquireCacheLockAtDirectory:cacheDir];
+        BOOL committed = NO;
+        int savedErr = 0;
+        @try {
+            [NSFileManager.defaultManager createDirectoryAtURL:parent withIntermediateDirectories:YES attributes:nil error:nil];
+            if (rename(partURL.fileSystemRepresentation, dst.fileSystemRepresentation) == 0) {
+                committed = YES;
+            } else {
+                savedErr = errno;
+            }
+        } @finally {
+            [self releaseCacheLock:lockFD];
+        }
+        if (!committed) {
+            unlink(partURL.fileSystemRepresentation);
+            if (error) *error = VIMUpdatesError(33, [NSString stringWithFormat:@"Could not commit downloaded update: %s", strerror(savedErr)]);
+            return NO;
+        }
+        return YES;
     } @finally {
-        [self releaseCacheLock:lockFD];
+        [self releaseCacheLock:entryLockFD];
     }
-    if (!committed) {
-        unlink(partURL.fileSystemRepresentation);
-        if (error) *error = VIMUpdatesError(33, [NSString stringWithFormat:@"Could not commit downloaded update: %s", strerror(savedErr)]);
-        return NO;
-    }
-    return YES;
 }
 
 + (nullable NSArray<NSDictionary<NSString *, id> *> *)stagedUpdatesForEntries:(NSArray<VIMWindowsUpdateEntry *> *)entries
@@ -1110,32 +1325,45 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSArray<NSNumber *> *delays = VIMUpdateRetryDelays();
     NSInteger lastStatus = 0;
     NSError *lastErr = nil;
+    NSUInteger consecutiveFailures = 0;
+    NSUInteger totalAttempts = 0;
 
-    for (NSUInteger attempt = 1; attempt <= VIMWindowsUpdateMaxAttempts; attempt++) {
+    while (totalAttempts < VIMWindowsUpdateMaxTotalAttempts) {
+        totalAttempts++;
         if (handle.isCancelled) {
             lastErr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
             break;
         }
-        void (^onBytes)(int64_t) = ^(int64_t recvd) {
+        NSUInteger curAttempt = totalAttempts;
+        void (^onBytes)(int64_t, double) = ^(int64_t recvd, double bps) {
             int64_t agg = baseOffset + recvd;
             VIMWindowsUpdateProgress *st = [VIMWindowsUpdateProgress new];
             st.completedBytes = agg;
             st.totalBytes = totalBytes;
+            st.bytesPerSecond = bps;
             st.currentIndex = entryIndex;
             st.totalCount = totalCount;
             st.currentKB = entry.kb;
-            st.attempt = attempt;
+            st.attempt = curAttempt;
             st.maxAttempts = VIMWindowsUpdateMaxAttempts;
-            st.retrying = (attempt > 1);
+            st.retrying = (curAttempt > 1);
             st.usingFallbackCatalog = isFallbackPass;
-            st.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@)…",
-                                (unsigned long)entryIndex, (unsigned long)totalCount,
-                                VIMFormatUpdateProgressPair(agg, totalBytes)];
+            NSString *speedStr = VIMFormatUpdateSpeed(bps);
+            if (speedStr.length) {
+                st.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@ · %@)…",
+                                    (unsigned long)entryIndex, (unsigned long)totalCount,
+                                    VIMFormatUpdateProgressPair(agg, totalBytes), speedStr];
+            } else {
+                st.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@)…",
+                                    (unsigned long)entryIndex, (unsigned long)totalCount,
+                                    VIMFormatUpdateProgressPair(agg, totalBytes)];
+            }
             emitStatus(st);
         };
-        onBytes(0);
 
         NSInteger status = 0;
+        int64_t newBytes = 0;
+        int64_t partialOffset = 0;
         NSError *attemptErr = nil;
         BOOL ok = [self downloadSingleEntry:entry
                                     fromURL:sourceURL
@@ -1143,6 +1371,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                      handle:handle
                                  onProgress:onBytes
                               outHTTPStatus:&status
+                                outNewBytes:&newBytes
+                           outPartialOffset:&partialOffset
                                       error:&attemptErr];
         lastStatus = status;
         if (ok) {
@@ -1157,27 +1387,43 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // 404/410 on primary CDN URL: break immediately to query DownloadDialog.aspx.
         if (!isFallbackPass && (status == 404 || status == 410)) break;
 
-        if (attempt < VIMWindowsUpdateMaxAttempts) {
+        if (newBytes >= VIMWindowsUpdateProgressThresholdBytes && partialOffset > 0) {
+            // Made real forward byte progress before mid-stream drop: allow bounded resume.
+            consecutiveFailures = 0;
+        } else {
+            consecutiveFailures++;
+        }
+
+        if (consecutiveFailures < VIMWindowsUpdateMaxAttempts && totalAttempts < VIMWindowsUpdateMaxTotalAttempts) {
             VIMWindowsUpdateProgress *retrySt = [VIMWindowsUpdateProgress new];
-            retrySt.completedBytes = baseOffset;
+            retrySt.completedBytes = baseOffset + partialOffset;
             retrySt.totalBytes = totalBytes;
+            retrySt.bytesPerSecond = 0.0;
             retrySt.currentIndex = entryIndex;
             retrySt.totalCount = totalCount;
             retrySt.currentKB = entry.kb;
-            retrySt.attempt = attempt + 1;
+            retrySt.attempt = curAttempt + 1;
             retrySt.maxAttempts = VIMWindowsUpdateMaxAttempts;
             retrySt.retrying = YES;
             retrySt.usingFallbackCatalog = isFallbackPass;
-            retrySt.statusMessage = [NSString stringWithFormat:@"Connection interrupted — retrying update %lu of %lu…",
-                                     (unsigned long)entryIndex, (unsigned long)totalCount];
+            if (partialOffset > 0) {
+                retrySt.statusMessage = [NSString stringWithFormat:@"Connection interrupted — resuming update %lu of %lu…",
+                                         (unsigned long)entryIndex, (unsigned long)totalCount];
+            } else {
+                retrySt.statusMessage = [NSString stringWithFormat:@"Connection interrupted — retrying update %lu of %lu…",
+                                         (unsigned long)entryIndex, (unsigned long)totalCount];
+            }
             emitStatus(retrySt);
 
-            NSUInteger delayIdx = MIN(attempt - 1, delays.count > 0 ? delays.count - 1 : 0);
-            NSTimeInterval delay = delays.count > 0 ? delays[delayIdx].doubleValue : (attempt == 1 ? 1.0 : 3.0);
+            NSUInteger backoffStep = consecutiveFailures > 0 ? (consecutiveFailures - 1) : 0;
+            NSUInteger delayIdx = MIN(backoffStep, delays.count > 0 ? delays.count - 1 : 0);
+            NSTimeInterval delay = delays.count > 0 ? delays[delayIdx].doubleValue : (backoffStep == 0 ? 1.0 : 3.0);
             if (![handle waitForRetryDelaySeconds:delay]) {
                 lastErr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
                 break;
             }
+        } else {
+            break;
         }
     }
 
@@ -1497,6 +1743,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                                      options:NSDirectoryEnumerationSkipsHiddenFiles
                                                 errorHandler:nil];
     for (NSURL *u in en) {
+        NSString *name = u.lastPathComponent;
+        if ([name hasSuffix:@".partial"] || [name hasSuffix:@".part"] || [name hasSuffix:@".lock"]) continue;
         NSNumber *isReg = nil;
         NSNumber *sz = nil;
         if ([u getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil] && isReg.boolValue) {
@@ -1524,7 +1772,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             ok = ![fm fileExistsAtPath:base.path];
         } else {
             for (NSURL *child in children) {
-                if ([child.lastPathComponent isEqualToString:@".cache.lock"]) continue;
+                NSString *name = child.lastPathComponent;
+                if ([name isEqualToString:@".cache.lock"] || [name hasSuffix:@".lock"]) continue;
                 if (![fm removeItemAtURL:child error:error]) {
                     ok = NO;
                     break;

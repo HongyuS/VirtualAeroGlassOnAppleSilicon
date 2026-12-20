@@ -1639,8 +1639,41 @@ class _StrictMicrosoftRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _is_non_retryable_http_status(status: int) -> bool:
-    # 404/410 trigger DownloadDialog fallback; 408/429 are transient and retryable.
-    return 400 <= status < 500 and status not in (404, 408, 410, 429)
+    # 404/410 trigger DownloadDialog fallback; 408/416/429 are transient/recoverable and retryable.
+    return 400 <= status < 500 and status not in (404, 408, 410, 416, 429)
+
+
+def _format_update_speed(bytes_per_sec: float) -> str:
+    if bytes_per_sec < 1024.0:
+        return ""
+    if bytes_per_sec >= 1_000_000.0:
+        return f"{bytes_per_sec / 1_000_000.0:.1f} MB/s"
+    return f"{bytes_per_sec / 1000.0:.0f} KB/s"
+
+
+def _parse_content_range(header: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    if not header:
+        return None
+    m = re.match(r"^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$", header, re.IGNORECASE)
+    if not m:
+        return None
+    start, end, total = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if start < 0 or end < start or total <= end:
+        return None
+    return start, end, total
+
+
+def _partial_update_path(entry: Dict[str, Any], cache_dir: Path) -> Path:
+    dst = cached_update_path(entry, cache_dir)
+    return dst.parent / f"{entry['filename']}.partial"
+
+
+def _acquire_entry_download_lock(entry: Dict[str, Any], cache_dir: Path) -> int:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / f".dl-{entry['kb']}-{entry['arch']}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
 
 
 def _lookup_catalog_dialog_url(
@@ -1684,71 +1717,222 @@ def _lookup_catalog_dialog_url(
     return None
 
 
-def _download_single_url_to_cache(url: str, entry: Dict[str, Any], cache_dir: Path, timeout: float) -> Tuple[Optional[Path], int]:
+def _download_single_url_to_cache(
+    url: str,
+    entry: Dict[str, Any],
+    cache_dir: Path,
+    timeout: float,
+    *,
+    on_progress: Optional[Callable[[int, float], None]] = None,
+) -> Tuple[Optional[Path], int, int, int]:
+    """Download or resume one update entry into `<filename>.partial` and atomically commit.
+
+    Returns (cached_path_or_none, http_status, new_bytes_written, preserved_partial_offset).
+    """
     if not is_allowed_update_url(url):
         raise UpdateSecurityError(f"Refusing download from disallowed URL: {url!r}")
     dst = cached_update_path(entry, cache_dir)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    part = dst.parent / f"{entry['filename']}.{os.getpid()}.{uuid.uuid4().hex}.part"
+    part = _partial_update_path(entry, cache_dir)
     expected_bytes = int(entry["bytes"])
     expected_sha = str(entry["sha256"]).lower()
     opener = urllib.request.build_opener(_StrictMicrosoftRedirectHandler())
-    req = urllib.request.Request(url, headers={"User-Agent": "VirtualAeroGlass/1.0"})
+
+    entry_lock_fd = _acquire_entry_download_lock(entry, cache_dir)
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            final_url = resp.geturl()
-            if not is_allowed_update_url(final_url):
-                raise UpdateSecurityError(f"Final redirected URL failed Microsoft HTTPS whitelist: {final_url!r}")
-            cl_hdr = resp.headers.get("Content-Length")
-            if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) != expected_bytes:
-                raise UpdateIntegrityError(
-                    f"Unexpected Content-Length for {entry['kb']}: {cl_hdr} != {expected_bytes}"
+        already = verify_cached_update(entry, cache_dir)
+        if already is not None:
+            if on_progress is not None:
+                on_progress(expected_bytes, 0.0)
+            return already, 200, 0, 0
+
+        resume_offset = 0
+        try:
+            st = os.lstat(part)
+            if not os.path.isfile(part) or os.path.islink(part) or st.st_size <= 0 or st.st_size > expected_bytes:
+                part.unlink(missing_ok=True)
+            elif st.st_size == expected_bytes:
+                try:
+                    existing_sha = sha256_file(part, expected_bytes=expected_bytes)
+                except (OSError, UpdateIntegrityError):
+                    existing_sha = ""
+                if existing_sha == expected_sha:
+                    os.chmod(part, 0o644)
+                    lock_fd = _acquire_cache_lock(cache_dir)
+                    try:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(part, dst)
+                    finally:
+                        _release_cache_lock(lock_fd)
+                    if on_progress is not None:
+                        on_progress(expected_bytes, 0.0)
+                    return dst, 200, 0, 0
+                part.unlink(missing_ok=True)
+            else:
+                resume_offset = int(st.st_size)
+        except FileNotFoundError:
+            pass
+
+        headers = {"User-Agent": "VirtualAeroGlass/1.0", "Accept-Encoding": "identity"}
+        if resume_offset > 0:
+            headers["Range"] = f"bytes={resume_offset}-"
+        req = urllib.request.Request(url, headers=headers)
+
+        received = resume_offset
+        new_bytes = 0
+        resumed = False
+        should_discard_partial = False
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+                if not is_allowed_update_url(final_url):
+                    should_discard_partial = (resume_offset == 0)
+                    raise UpdateSecurityError(f"Final redirected URL failed Microsoft HTTPS whitelist: {final_url!r}")
+                status_code = int(getattr(resp, "status", 200) or 200)
+                cl_hdr = resp.headers.get("Content-Length")
+
+                if status_code == 206 and resume_offset > 0:
+                    cr = _parse_content_range(resp.headers.get("Content-Range"))
+                    if (
+                        cr is None
+                        or cr[0] != resume_offset
+                        or cr[1] != expected_bytes - 1
+                        or cr[2] != expected_bytes
+                    ):
+                        should_discard_partial = True
+                        raise UpdateIntegrityError(
+                            f"Unexpected Content-Range for {entry['kb']}: {resp.headers.get('Content-Range')!r}"
+                        )
+                    if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) != (expected_bytes - resume_offset):
+                        should_discard_partial = True
+                        raise UpdateIntegrityError(
+                            f"Unexpected partial Content-Length for {entry['kb']}: {cl_hdr} != {expected_bytes - resume_offset}"
+                        )
+                    resumed = True
+                    received = resume_offset
+                elif status_code == 200:
+                    if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) != expected_bytes:
+                        should_discard_partial = True
+                        raise UpdateIntegrityError(
+                            f"Unexpected Content-Length for {entry['kb']}: {cl_hdr} != {expected_bytes}"
+                        )
+                    resumed = False
+                    received = 0
+                else:
+                    if status_code == 416:
+                        should_discard_partial = True
+                    return None, status_code, 0, (0 if should_discard_partial else resume_offset)
+
+                h = hashlib.sha256()
+                win_start = time.monotonic()
+                win_bytes = 0
+                cur_bps = 0.0
+                last_emit = 0.0
+                if on_progress is not None:
+                    on_progress(received, 0.0)
+
+                open_flags = (
+                    (os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    if resumed
+                    else (os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
                 )
-            h = hashlib.sha256()
-            received = 0
-            with open(part, "wb") as fout:
-                while True:
-                    chunk = resp.read(262144)
-                    if not chunk:
-                        break
-                    received += len(chunk)
-                    if received > expected_bytes:
-                        raise UpdateIntegrityError(f"Download for {entry['kb']} exceeded expected locked size ({expected_bytes} B)")
-                    fout.write(chunk)
-                    h.update(chunk)
-                fout.flush()
-                os.fsync(fout.fileno())
-            if received != expected_bytes:
-                raise UpdateIntegrityError(
-                    f"Truncated download for {entry['kb']}: got {received} of {expected_bytes} bytes"
-                )
-            actual_sha = h.hexdigest().lower()
-            if actual_sha != expected_sha:
-                raise UpdateIntegrityError(
-                    f"SHA-256 verification failed for {entry['kb']}: got {actual_sha}, expected {expected_sha}"
-                )
-            os.chmod(part, 0o644)
-            lock_fd = _acquire_cache_lock(cache_dir)
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(part, dst)
-            finally:
-                _release_cache_lock(lock_fd)
-            return dst, 200
-    except urllib.error.HTTPError as exc:
-        code = int(exc.code)
-        exc.close()
-        part.unlink(missing_ok=True)
-        return None, code
-    except UpdateIntegrityError:
-        part.unlink(missing_ok=True)
-        raise
-    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
-        part.unlink(missing_ok=True)
-        raise UpdateNetworkError(f"Network error downloading {entry['kb']}: {exc}") from exc
-    except Exception:
-        part.unlink(missing_ok=True)
-        raise
+                fd = os.open(str(part), open_flags, 0o644)
+                try:
+                    if resumed:
+                        os.ftruncate(fd, resume_offset)
+                        os.lseek(fd, resume_offset, os.SEEK_SET)
+                    with os.fdopen(fd, "r+b" if resumed else "wb", closefd=True) as fout:
+                        fd = -1
+                        if resumed:
+                            fout.seek(resume_offset)
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            received += len(chunk)
+                            new_bytes += len(chunk)
+                            if received > expected_bytes:
+                                should_discard_partial = True
+                                raise UpdateIntegrityError(
+                                    f"Download for {entry['kb']} exceeded expected locked size ({expected_bytes} B)"
+                                )
+                            fout.write(chunk)
+                            if not resumed:
+                                h.update(chunk)
+                            now = time.monotonic()
+                            win_bytes += len(chunk)
+                            dt = now - win_start
+                            if dt >= 0.35:
+                                inst = win_bytes / dt
+                                cur_bps = (0.65 * inst + 0.35 * cur_bps) if cur_bps > 0.0 else inst
+                                if dt >= 1.5:
+                                    win_start = now
+                                    win_bytes = 0
+                            if on_progress is not None and (now - last_emit >= 1.5 or received >= expected_bytes):
+                                last_emit = now
+                                on_progress(received, cur_bps)
+                        fout.flush()
+                        os.fsync(fout.fileno())
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+
+                if received != expected_bytes:
+                    raise UpdateIntegrityError(
+                        f"Truncated download for {entry['kb']}: got {received} of {expected_bytes} bytes"
+                    )
+                if resumed:
+                    actual_sha = sha256_file(part, expected_bytes=expected_bytes)
+                else:
+                    actual_sha = h.hexdigest().lower()
+                if actual_sha != expected_sha:
+                    should_discard_partial = True
+                    raise UpdateIntegrityError(
+                        f"SHA-256 verification failed for {entry['kb']}: got {actual_sha}, expected {expected_sha}"
+                    )
+                os.chmod(part, 0o644)
+                lock_fd = _acquire_cache_lock(cache_dir)
+                try:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(part, dst)
+                finally:
+                    _release_cache_lock(lock_fd)
+                return dst, status_code, new_bytes, 0
+        except urllib.error.HTTPError as exc:
+            code = int(exc.code)
+            exc.close()
+            if code == 416 or should_discard_partial or received <= 0:
+                part.unlink(missing_ok=True)
+                return None, code, new_bytes, 0
+            return None, code, new_bytes, received
+        except UpdateSecurityError:
+            if should_discard_partial or received <= 0:
+                part.unlink(missing_ok=True)
+            raise
+        except UpdateIntegrityError as exc:
+            if should_discard_partial or received <= 0:
+                part.unlink(missing_ok=True)
+                exc.partial_offset = 0  # type: ignore[attr-defined]
+            else:
+                exc.partial_offset = received  # type: ignore[attr-defined]
+            exc.new_bytes = new_bytes  # type: ignore[attr-defined]
+            raise
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+            if should_discard_partial or received <= 0:
+                part.unlink(missing_ok=True)
+                preserved = 0
+            else:
+                preserved = received
+            net_exc = UpdateNetworkError(f"Network error downloading {entry['kb']}: {exc}")
+            net_exc.partial_offset = preserved  # type: ignore[attr-defined]
+            net_exc.new_bytes = new_bytes  # type: ignore[attr-defined]
+            raise net_exc from exc
+        except Exception:
+            if should_discard_partial or received <= 0:
+                part.unlink(missing_ok=True)
+            raise
+    finally:
+        _release_cache_lock(entry_lock_fd)
 
 
 def _download_entry_with_retries(
@@ -1757,6 +1941,8 @@ def _download_entry_with_retries(
     entry: Dict[str, Any],
     entry_index: int,
     total_count: int,
+    base_offset: int,
+    total_bytes: int,
     is_fallback_pass: bool,
     cache_dir: Path,
     timeout: float,
@@ -1764,24 +1950,40 @@ def _download_entry_with_retries(
     retry_delays: Sequence[float],
     emit_progress: Callable[[str], None],
 ) -> Tuple[Optional[Path], int, Optional[Exception], int]:
-    """Download one entry with bounded backoff retries.
+    """Download one entry with HTTP Range resume and bounded backoff retries.
 
     Returns (cached_path_or_none, last_http_status, last_error, retries_used).
     Raises UpdateSecurityError immediately without retry.
     """
-    attempts = max(1, int(max_attempts))
+    max_consecutive = max(1, int(max_attempts))
+    max_total = max(max_consecutive, 8)
+    progress_threshold = 64 * 1024
     last_status = 0
     last_exc: Optional[Exception] = None
     retries_used = 0
+    consecutive_failures = 0
+    total_attempts = 0
 
-    for attempt in range(1, attempts + 1):
-        if attempt == 1:
-            size_mb = int(entry["bytes"]) / 1_000_000.0
-            emit_progress(
-                f"Downloading Windows 7 updates ({entry_index}/{total_count} · {size_mb:.1f} MB)…"
-            )
+    def _on_bytes(recvd: int, bps: float) -> None:
+        agg = min(base_offset + recvd, total_bytes)
+        speed = _format_update_speed(bps)
+        if total_bytes >= 1_000_000:
+            pair = f"{agg / 1_000_000.0:.1f} / {total_bytes / 1_000_000.0:.1f} MB"
+        else:
+            pair = f"{agg / 1000.0:.1f} / {total_bytes / 1000.0:.1f} KB"
+        if speed:
+            emit_progress(f"Downloading Windows 7 updates ({entry_index}/{total_count} · {pair} · {speed})…")
+        else:
+            emit_progress(f"Downloading Windows 7 updates ({entry_index}/{total_count} · {pair})…")
+
+    while total_attempts < max_total:
+        total_attempts += 1
+        new_bytes = 0
+        partial_offset = 0
         try:
-            path_out, status = _download_single_url_to_cache(url, entry, cache_dir, timeout)
+            path_out, status, new_bytes, partial_offset = _download_single_url_to_cache(
+                url, entry, cache_dir, timeout, on_progress=_on_bytes
+            )
             last_status = status
             if path_out is not None:
                 return path_out, status, None, retries_used
@@ -1797,15 +1999,28 @@ def _download_entry_with_retries(
         except (UpdateNetworkError, UpdateIntegrityError) as exc:
             last_exc = exc
             last_status = 0
+            new_bytes = int(getattr(exc, "new_bytes", 0) or 0)
+            partial_offset = int(getattr(exc, "partial_offset", 0) or 0)
 
-        if attempt < attempts:
+        if new_bytes >= progress_threshold and partial_offset > 0:
+            consecutive_failures = 0
+        else:
+            consecutive_failures += 1
+
+        if consecutive_failures < max_consecutive and total_attempts < max_total:
             retries_used += 1
-            emit_progress(f"Connection interrupted — retrying update {entry_index} of {total_count}…")
+            if partial_offset > 0:
+                emit_progress(f"Connection interrupted — resuming update {entry_index} of {total_count}…")
+            else:
+                emit_progress(f"Connection interrupted — retrying update {entry_index} of {total_count}…")
             if retry_delays:
-                delay_idx = min(attempt - 1, len(retry_delays) - 1)
+                step = max(0, consecutive_failures - 1)
+                delay_idx = min(step, len(retry_delays) - 1)
                 delay = max(0.0, float(retry_delays[delay_idx]))
                 if delay > 0:
                     time.sleep(delay)
+        else:
+            break
 
     return None, last_status, last_exc, retries_used
 
@@ -1819,7 +2034,7 @@ def ensure_updates_staged(
     cache_dir: Optional[Path] = None,
     seed_dir: Optional[Path] = None,
     catalog_path: Optional[Path] = None,
-    timeout: float = 120.0,
+    timeout: float = 60.0,
     max_attempts: int = DEFAULT_UPDATE_MAX_ATTEMPTS,
     retry_delays: Sequence[float] = DEFAULT_UPDATE_RETRY_DELAYS,
     progress_cb: Optional[Callable[[str], None]] = None,
@@ -1863,10 +2078,12 @@ def ensure_updates_staged(
     total_retries = 0
     fallback_used = False
     total_entries = len(entries)
+    total_bytes = sum(int(e["bytes"]) for e in entries)
+    completed_bytes = 0
 
-    # Download missing entries to unique .part files WITHOUT holding .cache.lock across network I/O;
-    # _download_single_url_to_cache acquires .cache.lock narrowly during atomic os.replace() commit,
-    # preserving every completed file in UpdatesCache/ if a later file fails.
+    # Download missing entries with per-entry advisory locks and HTTP Range 206 resume on `.partial`;
+    # _download_single_url_to_cache acquires global `.cache.lock` narrowly during atomic os.replace() commit,
+    # preserving every completed file (and valid `.partial` prefix) across retries.
     for idx, entry in enumerate(entries, start=1):
         verified = verify_cached_update(entry, resolved_cache)
         if verified is None:
@@ -1879,6 +2096,8 @@ def ensure_updates_staged(
                 entry=entry,
                 entry_index=idx,
                 total_count=total_entries,
+                base_offset=completed_bytes,
+                total_bytes=total_bytes,
                 is_fallback_pass=False,
                 cache_dir=resolved_cache,
                 timeout=timeout,
@@ -1908,6 +2127,8 @@ def ensure_updates_staged(
                         entry=entry,
                         entry_index=idx,
                         total_count=total_entries,
+                        base_offset=completed_bytes,
+                        total_bytes=total_bytes,
                         is_fallback_pass=True,
                         cache_dir=resolved_cache,
                         timeout=timeout,
@@ -1934,6 +2155,7 @@ def ensure_updates_staged(
                 )
             verified = path_out
             downloaded_kbs.append(str(entry["kb"]))
+        completed_bytes += int(entry["bytes"])
         staged.append(
             {
                 "order": int(entry["order"]),
