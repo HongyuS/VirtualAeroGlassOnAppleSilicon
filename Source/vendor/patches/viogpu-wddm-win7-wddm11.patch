@@ -3159,7 +3159,7 @@ index f78bb35..8f652cb 100644
      NTSTATUS SetPowerState(DXGK_DEVICE_INFO *pDeviceInfo,
                             DEVICE_POWER_STATE DevicePowerState,
 diff --git a/viogpu3d/viogpu_allocation.cpp b/viogpu3d/viogpu_allocation.cpp
-index 07a395e..026cce8 100644
+index 07a395e..fa26a9a 100644
 --- a/viogpu3d/viogpu_allocation.cpp
 +++ b/viogpu3d/viogpu_allocation.cpp
 @@ -77,18 +77,49 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_3D_OP
@@ -3411,7 +3411,19 @@ index 07a395e..026cce8 100644
          pStandardAllocation->ResourcePrivateDriverDataSize = sizeof(VIOGPU_CREATE_RESOURCE_EXCHANGE);
          // EX carries the trailing lookup cookie written below.  The size is
          // UMD-facing ABI and must match the paired user-mode driver.
-@@ -996,6 +1155,49 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
+@@ -942,6 +1101,11 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
+                 allocationExchange->Options3D.width = surfaceData->Width;
+                 allocationExchange->Options3D.height = surfaceData->Height;
+                 allocationExchange->Options3D.format = ColorFormat(surfaceData->Format);
++                // Mark the shared GDI primary with VIRGL_BIND_SHARED so virglrenderer
++                // backs it with exportable SHM (vrend_resource_metal_init) when DWM is
++                // off, allowing D3D8/D3D9/D3D10 OpenResource(SHAREDPRIMARYSURFACE) to
++                // attach it cleanly across Neptune contexts without fd_type=-1 failure.
++                allocationExchange->Options3D.bind |= VIRGL_BIND_SHARED;
+                 allocationExchange->Size = (ULONGLONG)surfaceData->Width * (ULONGLONG)surfaceData->Height * 4;
+ 
+                 DbgPrint(TRACE_LEVEL_ERROR,
+@@ -996,6 +1160,49 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
                  return STATUS_SUCCESS;
              }
  
@@ -3461,7 +3473,7 @@ index 07a395e..026cce8 100644
          default:
              {
                  DbgPrint(TRACE_LEVEL_FATAL, ("<--- Unknown standard allocation type \n"));
-@@ -1021,7 +1223,6 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1021,7 +1228,6 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
  
      DXGK_ALLOCATIONINFO *allocationInfo = pCreateAllocation->pAllocationInfo;
  
@@ -3469,7 +3481,7 @@ index 07a395e..026cce8 100644
      if (max(allocationInfo->PrivateDriverDataSize, pCreateAllocation->PrivateDriverDataSize) <
          sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE))
      {
-@@ -1030,11 +1231,17 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1030,11 +1236,17 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                       allocationInfo->PrivateDriverDataSize,
                                       pCreateAllocation->PrivateDriverDataSize,
                                       sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE)));
@@ -3489,7 +3501,7 @@ index 07a395e..026cce8 100644
      if (pCreateAllocation->PrivateDriverDataSize > allocationInfo->PrivateDriverDataSize)
      {
          resourceExchange = (VIOGPU_CREATE_ALLOCATION_EXCHANGE *)pCreateAllocation->pPrivateDriverData;
-@@ -1133,7 +1340,9 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1133,7 +1345,9 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
      allocationInfo->Flags.Value = 0;
      allocationInfo->MaximumRenamingListLength = 0;
      allocationInfo->pAllocationUsageHint = NULL;
@@ -3499,7 +3511,7 @@ index 07a395e..026cce8 100644
  
      allocationInfo->PreferredSegment.Value = 0;
      // Every [out] field must be written: the type-specific blocks below only
-@@ -1149,36 +1358,104 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1149,36 +1363,104 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                             allocationInfo->Size,
                                             resourceExchange->Options3D.width,
                                             resourceExchange->Options3D.height));
@@ -3618,7 +3630,7 @@ index 07a395e..026cce8 100644
              if (allocation->IsGuestBlob())
              {
                  //allocationInfo->EvictionSegmentSet = 0b01; // don't use apperture for eviction
-@@ -1239,6 +1516,52 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1239,6 +1521,52 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
                                             resourceExchange->OptionsShared.width,
                                             resourceExchange->OptionsShared.height,
                                             resourceExchange->OptionsShared.primary));
@@ -3671,7 +3683,7 @@ index 07a395e..026cce8 100644
              allocationInfo->EvictionSegmentSet = 1;
              allocationInfo->PreferredSegment.SegmentId0 = 1;
              allocationInfo->PreferredSegment.Direction0 = 0;
-@@ -1254,6 +1577,7 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
+@@ -1254,6 +1582,7 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
              }
              allocationInfo->SupportedReadSegmentSet = 0b1;
              allocationInfo->SupportedWriteSegmentSet = 0b1;
@@ -3679,7 +3691,7 @@ index 07a395e..026cce8 100644
              if (resourceExchange->OptionsShared.primary)
              {
                  // Promote to the active scanout source as soon as the runtime
-@@ -1509,8 +1833,8 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
+@@ -1509,8 +1838,8 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
                      KmdShmemMapping *node = NULL;
                      if (userVa != NULL)
                      {
@@ -3690,7 +3702,7 @@ index 07a395e..026cce8 100644
                      }
                      if (node != NULL)
                      {
-@@ -1589,6 +1913,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
+@@ -1589,6 +1918,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
      else
      {
          resInfo->IsBlob = FALSE;

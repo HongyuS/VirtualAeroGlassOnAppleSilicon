@@ -607,6 +607,12 @@ int main(int argc, char** argv) {
         rec_window = kmd_txt[rec_idx:rec_idx + 1200]
         self.assertIn('+    return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY;', rec_window)
         self.assertIn('-    return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;', rec_window)
+        # Vista/Win7 DWM-OFF legacy D3D8/D3D9 regression guard: SHAREDPRIMARYSURFACE must set
+        # VIRGL_BIND_SHARED so virglrenderer allocates exportable SHM (vrend_resource_metal_init)
+        # and OpenResource(SHAREDPRIMARYSURFACE) succeeds across Neptune contexts when DWM is off.
+        sp_idx = kmd_txt.index('allocationExchange->Options3D.format = ColorFormat(surfaceData->Format);')
+        sp_window = kmd_txt[sp_idx:sp_idx + 600]
+        self.assertIn('+                allocationExchange->Options3D.bind |= VIRGL_BIND_SHARED;', sp_window)
 
         # Vista P0-C UMD regression guard: Vista Dwm.exe (D3D9Ex) creates flipping primary swapchains
         # with SurfCount >= 2 (res->arraySize >= 2). tr9_CreateResource must give res->pResource the
