@@ -2,6 +2,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+extern NSString *const VIMWindowsUpdateCatalogErrorDomain;
+extern NSString *const VIMWindowsUpdateCompletedCountKey;
+extern NSString *const VIMWindowsUpdateTotalCountKey;
+extern NSString *const VIMWindowsUpdateFailedKBKey;
+extern NSString *const VIMWindowsUpdateSummaryReasonKey;
+
 /// Immutable catalog entry for an official Microsoft Windows update (.msu).
 @interface VIMWindowsUpdateEntry : NSObject
 @property(nonatomic, readonly) BOOL enabled;
@@ -37,6 +43,20 @@ NS_ASSUME_NONNULL_BEGIN
 @interface VIMWindowsUpdateDownloadHandle : NSObject
 @property(nonatomic, readonly, getter=isCancelled) BOOL cancelled;
 - (void)cancel;
+@end
+
+/// Structured progress update emitted on the main queue during update downloads and retries.
+@interface VIMWindowsUpdateProgress : NSObject
+@property(nonatomic, readonly) int64_t completedBytes;
+@property(nonatomic, readonly) int64_t totalBytes;
+@property(nonatomic, readonly) NSUInteger currentIndex;
+@property(nonatomic, readonly) NSUInteger totalCount;
+@property(nonatomic, readonly, copy) NSString *currentKB;
+@property(nonatomic, readonly) NSUInteger attempt;
+@property(nonatomic, readonly) NSUInteger maxAttempts;
+@property(nonatomic, readonly) BOOL retrying;
+@property(nonatomic, readonly) BOOL usingFallbackCatalog;
+@property(nonatomic, readonly, copy) NSString *statusMessage;
 @end
 
 /// Manages the Microsoft Update Catalog manifest, persistent local cache
@@ -97,8 +117,16 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Ensures all `entries` are present and SHA-256-verified in `cacheDir`, checking local
 /// cache and `VAG_WIN7_UPDATES_DIR` first, then downloading missing entries over HTTPS
-/// with `DownloadDialog.aspx` fallback on 404/410 and atomic `.part` + `rename()`.
+/// with bounded automatic retries, `DownloadDialog.aspx` fallback on 404/410 or exhausted
+/// primary retries, and atomic `.part` + `rename()` preserving partial progress.
 /// Progress and completion callbacks always run on the main queue.
++ (VIMWindowsUpdateDownloadHandle *)ensureEntriesCached:(NSArray<VIMWindowsUpdateEntry *> *)entries
+                                         cacheDirectory:(nullable NSURL *)cacheDir
+                                         statusProgress:(void (^_Nullable)(VIMWindowsUpdateProgress *status))statusProgress
+                                             completion:(void (^)(BOOL ok,
+                                                                  NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates,
+                                                                  NSError * _Nullable error))completion;
+
 + (VIMWindowsUpdateDownloadHandle *)ensureEntriesCached:(NSArray<VIMWindowsUpdateEntry *> *)entries
                                          cacheDirectory:(nullable NSURL *)cacheDir
                                                progress:(void (^_Nullable)(int64_t completedBytes,
@@ -107,6 +135,9 @@ NS_ASSUME_NONNULL_BEGIN
                                              completion:(void (^)(BOOL ok,
                                                                   NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates,
                                                                   NSError * _Nullable error))completion;
+
+/// Formats a concise, plain-language explanation for a Windows update download error.
++ (NSString *)userFriendlyReasonForError:(nullable NSError *)error;
 
 /// Converts verified cache entries into the `stagedUpdates` array consumed by
 /// `VIMWindowsCreateExpressISO` and `createTransientUpdatesISOForStagedUpdates:...`.
@@ -133,6 +164,13 @@ NS_ASSUME_NONNULL_BEGIN
                                  fileCount:(NSUInteger * _Nullable)outFileCount;
 + (BOOL)clearCacheAtDirectory:(nullable NSURL *)cacheDir
                         error:(NSError * _Nullable * _Nullable)error;
+
+#ifdef VAG_TESTING_UPDATE_CATALOG
+/// Test-only hook compiled strictly into unit-test probe binaries (never in production builds).
++ (void)setTestingAllowedLoopbackPort:(NSInteger)port
+                            dialogURL:(nullable NSURL *)dialogURL
+                          retryDelays:(nullable NSArray<NSNumber *> *)delays;
+#endif
 
 @end
 

@@ -5,12 +5,82 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static NSString *const VIMWindowsUpdateCatalogErrorDomain = @"VirtualAeroGlass.WindowsUpdates";
+NSString *const VIMWindowsUpdateCatalogErrorDomain = @"VirtualAeroGlass.WindowsUpdates";
+NSString *const VIMWindowsUpdateCompletedCountKey = @"VIMWindowsUpdateCompletedCount";
+NSString *const VIMWindowsUpdateTotalCountKey = @"VIMWindowsUpdateTotalCount";
+NSString *const VIMWindowsUpdateFailedKBKey = @"VIMWindowsUpdateFailedKB";
+NSString *const VIMWindowsUpdateSummaryReasonKey = @"VIMWindowsUpdateSummaryReason";
+
+static const NSUInteger VIMWindowsUpdateMaxAttempts = 3;
+
+#ifdef VAG_TESTING_UPDATE_CATALOG
+static NSInteger sTestAllowedLoopbackPort = 0;
+static NSURL *sTestDialogURL = nil;
+static NSArray<NSNumber *> *sTestRetryDelays = nil;
+#endif
+
+static NSArray<NSNumber *> *VIMUpdateRetryDelays(void) {
+#ifdef VAG_TESTING_UPDATE_CATALOG
+    if (sTestRetryDelays.count > 0) return sTestRetryDelays;
+#endif
+    return @[@1.0, @3.0];
+}
+
+static NSURL *VIMUpdateDialogEndpointURL(void) {
+#ifdef VAG_TESTING_UPDATE_CATALOG
+    if (sTestDialogURL) return sTestDialogURL;
+#endif
+    return [NSURL URLWithString:@"https://www.catalog.update.microsoft.com/DownloadDialog.aspx"];
+}
 
 static NSError *VIMUpdatesError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:VIMWindowsUpdateCatalogErrorDomain
                                code:code
                            userInfo:@{NSLocalizedDescriptionKey: message ?: @"Windows update error."}];
+}
+
+static BOOL VIMIsUserCancelledError(NSError * _Nullable error) {
+    if (!error) return NO;
+    if ([error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSUserCancelledError) return YES;
+    if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) return YES;
+    return NO;
+}
+
+static BOOL VIMIsSecurityOrLocalDiskError(NSError * _Nullable error) {
+    if (!error || ![error.domain isEqualToString:VIMWindowsUpdateCatalogErrorDomain]) return NO;
+    switch (error.code) {
+        case 1: case 2: case 3: case 4: case 5: case 6: case 7: // manifest errors
+        case 10: case 32: // blocked redirect / disallowed non-Microsoft URL
+        case 12: case 14: case 24: case 25: case 27: case 33: // local disk/filesystem errors
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static BOOL VIMIsNonRetryableHTTPStatus(NSInteger status) {
+    if (status < 400 || status >= 500) return NO;
+    // 404/410 trigger DownloadDialog fallback; 408/429 are transient and retryable.
+    return (status != 404 && status != 408 && status != 410 && status != 429);
+}
+
+static NSString *VIMFormatUpdateSizeShort(int64_t bytes) {
+    double mb = (double)MAX((int64_t)0, bytes) / 1000000.0;
+    if (mb >= 1.0) {
+        return [NSString stringWithFormat:@"%.1f MB", mb];
+    }
+    return [NSByteCountFormatter stringFromByteCount:MAX((int64_t)0, bytes)
+                                          countStyle:NSByteCountFormatterCountStyleFile];
+}
+
+static NSString *VIMFormatUpdateProgressPair(int64_t completed, int64_t total) {
+    double totMB = (double)MAX((int64_t)0, total) / 1000000.0;
+    if (totMB >= 1.0) {
+        double gotMB = (double)MIN(MAX((int64_t)0, completed), MAX((int64_t)0, total)) / 1000000.0;
+        return [NSString stringWithFormat:@"%.1f / %.1f MB", gotMB, totMB];
+    }
+    return [NSString stringWithFormat:@"%@ / %@",
+            VIMFormatUpdateSizeShort(completed), VIMFormatUpdateSizeShort(total)];
 }
 
 static BOOL VIMIsValidSHA256Hex(NSString *value) {
@@ -95,6 +165,8 @@ static BOOL VIMIsSafePathToken(NSString *value, NSUInteger maxLen) {
 @property(nonatomic, readwrite, getter=isCancelled) BOOL cancelled;
 @property(nonatomic, strong, nullable) NSURLSessionTask *activeTask;
 @property(nonatomic, strong) NSLock *stateLock;
+@property(nonatomic, strong) dispatch_semaphore_t cancelSem;
+@property(nonatomic, assign) BOOL cancelSignaled;
 @end
 
 @implementation VIMWindowsUpdateDownloadHandle
@@ -103,28 +175,65 @@ static BOOL VIMIsSafePathToken(NSString *value, NSUInteger maxLen) {
     self = [super init];
     if (self) {
         _stateLock = [NSLock new];
+        _cancelSem = dispatch_semaphore_create(0);
     }
     return self;
 }
 
+- (BOOL)isCancelled {
+    [self.stateLock lock];
+    BOOL c = _cancelled;
+    [self.stateLock unlock];
+    return c;
+}
+
 - (void)cancel {
     [self.stateLock lock];
-    self.cancelled = YES;
+    _cancelled = YES;
     NSURLSessionTask *task = self.activeTask;
+    BOOL shouldSignal = !self.cancelSignaled;
+    self.cancelSignaled = YES;
     [self.stateLock unlock];
+    if (shouldSignal) {
+        dispatch_semaphore_signal(self.cancelSem);
+    }
     [task cancel];
 }
 
 - (void)setCurrentTask:(nullable NSURLSessionTask *)task {
     [self.stateLock lock];
     self.activeTask = task;
-    BOOL wasCancelled = self.cancelled;
+    BOOL wasCancelled = _cancelled;
     [self.stateLock unlock];
     if (wasCancelled) {
         [task cancel];
     }
 }
 
+- (BOOL)waitForRetryDelaySeconds:(NSTimeInterval)seconds {
+    if (self.isCancelled) return NO;
+    if (seconds <= 0.0) return !self.isCancelled;
+    int64_t deltaNs = (int64_t)(seconds * (double)NSEC_PER_SEC);
+    dispatch_semaphore_wait(self.cancelSem, dispatch_time(DISPATCH_TIME_NOW, deltaNs));
+    return !self.isCancelled;
+}
+
+@end
+
+@interface VIMWindowsUpdateProgress ()
+@property(nonatomic, readwrite) int64_t completedBytes;
+@property(nonatomic, readwrite) int64_t totalBytes;
+@property(nonatomic, readwrite) NSUInteger currentIndex;
+@property(nonatomic, readwrite) NSUInteger totalCount;
+@property(nonatomic, readwrite, copy) NSString *currentKB;
+@property(nonatomic, readwrite) NSUInteger attempt;
+@property(nonatomic, readwrite) NSUInteger maxAttempts;
+@property(nonatomic, readwrite) BOOL retrying;
+@property(nonatomic, readwrite) BOOL usingFallbackCatalog;
+@property(nonatomic, readwrite, copy) NSString *statusMessage;
+@end
+
+@implementation VIMWindowsUpdateProgress
 @end
 
 /// Streaming NSURLSession delegate that enforces Microsoft HTTPS redirect whitelist,
@@ -329,10 +438,20 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 }
 
 + (BOOL)isAllowedDownloadURL:(NSURL *)url {
-    if (!url || ![[url.scheme lowercaseString] isEqualToString:@"https"]) return NO;
+    if (!url) return NO;
     if (url.user.length || url.password.length) return NO;
+    NSString *scheme = [url.scheme lowercaseString];
     NSString *host = [[url.host lowercaseString] copy];
     if (!host.length) return NO;
+#ifdef VAG_TESTING_UPDATE_CATALOG
+    if (sTestAllowedLoopbackPort > 0 &&
+        ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) &&
+        [host isEqualToString:@"127.0.0.1"] &&
+        url.port && url.port.integerValue == sTestAllowedLoopbackPort) {
+        return YES;
+    }
+#endif
+    if (![scheme isEqualToString:@"https"]) return NO;
     // Strip optional trailing FQDN dot.
     if ([host hasSuffix:@"."]) {
         host = [host substringToIndex:host.length - 1];
@@ -703,7 +822,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     if (!html.length) return nil;
     NSString *normalized = [html stringByReplacingOccurrencesOfString:@"\\/" withString:@"/"];
     NSError *reErr = nil;
-    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"https://[A-Za-z0-9._-]+/[^\"'\\s<>\\\\]+\\.msu"
+    NSString *pattern = @"https://[A-Za-z0-9._-]+/[^\"'\\s<>\\\\]+\\.msu";
+#ifdef VAG_TESTING_UPDATE_CATALOG
+    if (sTestAllowedLoopbackPort > 0) {
+        pattern = @"https?://[A-Za-z0-9._:-]+/[^\"'\\s<>\\\\]+\\.msu";
+    }
+#endif
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:pattern
                                                                         options:NSRegularExpressionCaseInsensitive
                                                                           error:&reErr];
     if (!re) return nil;
@@ -728,7 +853,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                                    handle:(VIMWindowsUpdateDownloadHandle *)handle
                                                     error:(NSError **)error {
     if (!updateID.length) return nil;
-    NSURL *dialogURL = [NSURL URLWithString:@"https://www.catalog.update.microsoft.com/DownloadDialog.aspx"];
+    NSURL *dialogURL = VIMUpdateDialogEndpointURL();
     if (!dialogURL || ![self isAllowedDownloadURL:dialogURL]) return nil;
     NSString *jsonPayload = [NSString stringWithFormat:@"[{\"size\":0,\"languages\":\"\",\"uidInfo\":\"%@\",\"updateID\":\"%@\"}]",
                              updateID, updateID];
@@ -737,45 +862,72 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSString *encoded = [jsonPayload stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
     NSString *body = [@"updateIDs=" stringByAppendingString:encoded];
 
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:dialogURL
-                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:30.0];
-    req.HTTPMethod = @"POST";
-    [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
-    req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
+    NSArray<NSNumber *> *delays = VIMUpdateRetryDelays();
+    NSError *lastErr = nil;
+    for (NSUInteger attempt = 1; attempt <= 2; attempt++) {
+        if (handle.isCancelled) {
+            if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+            return nil;
+        }
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:dialogURL
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:30.0];
+        req.HTTPMethod = @"POST";
+        [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+        req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
 
-    __block NSData *respData = nil;
-    __block NSError *respErr = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    VIMStrictMicrosoftRedirectDelegate *redirectGuard = [VIMStrictMicrosoftRedirectDelegate new];
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:redirectGuard delegateQueue:nil];
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *err) {
-        (void)response;
-        respData = data;
-        respErr = err;
-        dispatch_semaphore_signal(sem);
-    }];
-    [handle setCurrentTask:task];
-    [task resume];
-    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-    [handle setCurrentTask:nil];
-    [session invalidateAndCancel];
+        __block NSData *respData = nil;
+        __block NSError *respErr = nil;
+        __block NSInteger httpStatus = 0;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        VIMStrictMicrosoftRedirectDelegate *redirectGuard = [VIMStrictMicrosoftRedirectDelegate new];
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:redirectGuard delegateQueue:nil];
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *err) {
+            if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+                httpStatus = ((NSHTTPURLResponse *)response).statusCode;
+            }
+            respData = data;
+            respErr = err;
+            dispatch_semaphore_signal(sem);
+        }];
+        [handle setCurrentTask:task];
+        [task resume];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        [handle setCurrentTask:nil];
+        [session invalidateAndCancel];
 
-    if (redirectGuard.blockedError) {
-        if (error) *error = redirectGuard.blockedError;
-        return nil;
+        if (redirectGuard.blockedError) {
+            if (error) *error = redirectGuard.blockedError;
+            return nil;
+        }
+        if (handle.isCancelled) {
+            if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+            return nil;
+        }
+        if (!respErr && (httpStatus == 0 || httpStatus == 200) && respData.length > 0) {
+            NSString *html = [[NSString alloc] initWithData:respData encoding:NSUTF8StringEncoding] ?: @"";
+            NSURL *resolved = [self extractDownloadURLFromCatalogDialogHTML:html preferredFilename:preferredFilename];
+            if (resolved) return resolved;
+            lastErr = VIMUpdatesError(31, @"Microsoft Update Catalog did not return an allowed HTTPS download link.");
+            break;
+        }
+        if (httpStatus > 0 && httpStatus != 200) {
+            lastErr = VIMUpdatesError(httpStatus, [NSString stringWithFormat:@"Microsoft Update Catalog returned HTTP %ld.", (long)httpStatus]);
+            if (VIMIsNonRetryableHTTPStatus(httpStatus)) break;
+        } else {
+            lastErr = respErr ?: VIMUpdatesError(30, @"Could not query Microsoft Update Catalog DownloadDialog.");
+        }
+        if (attempt < 2) {
+            NSTimeInterval delay = delays.count > 0 ? delays[0].doubleValue : 1.0;
+            if (![handle waitForRetryDelaySeconds:delay]) {
+                if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+                return nil;
+            }
+        }
     }
-    if (respErr || !respData.length) {
-        if (error) *error = respErr ?: VIMUpdatesError(30, @"Could not query Microsoft Update Catalog DownloadDialog.");
-        return nil;
-    }
-    NSString *html = [[NSString alloc] initWithData:respData encoding:NSUTF8StringEncoding] ?: @"";
-    NSURL *resolved = [self extractDownloadURLFromCatalogDialogHTML:html preferredFilename:preferredFilename];
-    if (!resolved && error) {
-        *error = VIMUpdatesError(31, @"Microsoft Update Catalog did not return an allowed HTTPS download link.");
-    }
-    return resolved;
+    if (error) *error = lastErr;
+    return nil;
 }
 
 + (BOOL)downloadSingleEntry:(VIMWindowsUpdateEntry *)entry
@@ -877,13 +1029,177 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     return staged;
 }
 
++ (NSString *)userFriendlyReasonForError:(nullable NSError *)error {
+    if (!error) return @"Your Mac couldn’t finish downloading the updates from Microsoft.";
+    NSString *preset = error.userInfo[VIMWindowsUpdateSummaryReasonKey];
+    if ([preset isKindOfClass:NSString.class] && preset.length > 0) {
+        return preset;
+    }
+    if ([error.domain isEqualToString:VIMWindowsUpdateCatalogErrorDomain]) {
+        switch (error.code) {
+            case 10:
+            case 32:
+                return @"The download was stopped because a redirect pointed outside Microsoft’s update servers.";
+            case 11:
+            case 13:
+            case 15:
+                return @"The download was interrupted before all files finished transferring.";
+            case 16:
+            case 26:
+            case 34:
+            case 42:
+                return @"A downloaded file didn’t pass Microsoft’s verification check.";
+            case 12:
+            case 14:
+            case 24:
+            case 25:
+            case 27:
+            case 33:
+                return @"Your Mac couldn’t save the update file to the local cache. Check available disk space and permissions.";
+            case 30:
+            case 31:
+                return @"Microsoft’s update catalog didn’t provide a valid download link right now.";
+            case 404:
+            case 410:
+                return @"Microsoft’s update file wasn’t found at the expected address.";
+            case 429:
+                return @"Microsoft’s update server is temporarily busy. Please try again in a moment.";
+            default:
+                if (error.code >= 500 && error.code < 600) {
+                    return [NSString stringWithFormat:@"Microsoft’s update server returned a temporary error (HTTP %ld).", (long)error.code];
+                }
+                if (error.code >= 400 && error.code < 500) {
+                    return [NSString stringWithFormat:@"Microsoft’s update server refused the request (HTTP %ld).", (long)error.code];
+                }
+                break;
+        }
+    }
+    if ([error.domain isEqualToString:NSURLErrorDomain]) {
+        switch (error.code) {
+            case NSURLErrorNotConnectedToInternet:
+            case NSURLErrorNetworkConnectionLost:
+            case NSURLErrorCannotFindHost:
+            case NSURLErrorCannotConnectToHost:
+            case NSURLErrorDNSLookupFailed:
+                return @"Your Mac couldn’t reach Microsoft’s update server. Check your internet connection.";
+            case NSURLErrorTimedOut:
+                return @"The connection to Microsoft’s update server timed out.";
+            case NSURLErrorSecureConnectionFailed:
+            case NSURLErrorServerCertificateHasBadDate:
+            case NSURLErrorServerCertificateUntrusted:
+                return @"A secure connection to Microsoft’s update server couldn’t be established.";
+            default:
+                return @"The connection to Microsoft’s update server was interrupted.";
+        }
+    }
+    return @"Your Mac couldn’t finish downloading the updates from Microsoft.";
+}
+
++ (BOOL)downloadEntryWithRetries:(VIMWindowsUpdateEntry *)entry
+                         fromURL:(NSURL *)sourceURL
+                      entryIndex:(NSUInteger)entryIndex
+                      totalCount:(NSUInteger)totalCount
+                      baseOffset:(int64_t)baseOffset
+                      totalBytes:(int64_t)totalBytes
+                  isFallbackPass:(BOOL)isFallbackPass
+                  cacheDirectory:(NSURL *)cacheDir
+                          handle:(VIMWindowsUpdateDownloadHandle *)handle
+                      emitStatus:(void (^)(VIMWindowsUpdateProgress *status))emitStatus
+                   outHTTPStatus:(NSInteger *)outStatus
+                           error:(NSError **)error {
+    NSArray<NSNumber *> *delays = VIMUpdateRetryDelays();
+    NSInteger lastStatus = 0;
+    NSError *lastErr = nil;
+
+    for (NSUInteger attempt = 1; attempt <= VIMWindowsUpdateMaxAttempts; attempt++) {
+        if (handle.isCancelled) {
+            lastErr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+            break;
+        }
+        void (^onBytes)(int64_t) = ^(int64_t recvd) {
+            int64_t agg = baseOffset + recvd;
+            VIMWindowsUpdateProgress *st = [VIMWindowsUpdateProgress new];
+            st.completedBytes = agg;
+            st.totalBytes = totalBytes;
+            st.currentIndex = entryIndex;
+            st.totalCount = totalCount;
+            st.currentKB = entry.kb;
+            st.attempt = attempt;
+            st.maxAttempts = VIMWindowsUpdateMaxAttempts;
+            st.retrying = (attempt > 1);
+            st.usingFallbackCatalog = isFallbackPass;
+            st.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@)…",
+                                (unsigned long)entryIndex, (unsigned long)totalCount,
+                                VIMFormatUpdateProgressPair(agg, totalBytes)];
+            emitStatus(st);
+        };
+        onBytes(0);
+
+        NSInteger status = 0;
+        NSError *attemptErr = nil;
+        BOOL ok = [self downloadSingleEntry:entry
+                                    fromURL:sourceURL
+                             cacheDirectory:cacheDir
+                                     handle:handle
+                                 onProgress:onBytes
+                              outHTTPStatus:&status
+                                      error:&attemptErr];
+        lastStatus = status;
+        if (ok) {
+            if (outStatus) *outStatus = status;
+            return YES;
+        }
+        lastErr = attemptErr ?: VIMUpdatesError(35, [NSString stringWithFormat:@"Failed to download %@.", entry.kb]);
+
+        if (handle.isCancelled || VIMIsUserCancelledError(lastErr)) break;
+        if (VIMIsSecurityOrLocalDiskError(lastErr)) break;
+        if (VIMIsNonRetryableHTTPStatus(status)) break;
+        // 404/410 on primary CDN URL: break immediately to query DownloadDialog.aspx.
+        if (!isFallbackPass && (status == 404 || status == 410)) break;
+
+        if (attempt < VIMWindowsUpdateMaxAttempts) {
+            VIMWindowsUpdateProgress *retrySt = [VIMWindowsUpdateProgress new];
+            retrySt.completedBytes = baseOffset;
+            retrySt.totalBytes = totalBytes;
+            retrySt.currentIndex = entryIndex;
+            retrySt.totalCount = totalCount;
+            retrySt.currentKB = entry.kb;
+            retrySt.attempt = attempt + 1;
+            retrySt.maxAttempts = VIMWindowsUpdateMaxAttempts;
+            retrySt.retrying = YES;
+            retrySt.usingFallbackCatalog = isFallbackPass;
+            retrySt.statusMessage = [NSString stringWithFormat:@"Connection interrupted — retrying update %lu of %lu…",
+                                     (unsigned long)entryIndex, (unsigned long)totalCount];
+            emitStatus(retrySt);
+
+            NSUInteger delayIdx = MIN(attempt - 1, delays.count > 0 ? delays.count - 1 : 0);
+            NSTimeInterval delay = delays.count > 0 ? delays[delayIdx].doubleValue : (attempt == 1 ? 1.0 : 3.0);
+            if (![handle waitForRetryDelaySeconds:delay]) {
+                lastErr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+                break;
+            }
+        }
+    }
+
+    if (outStatus) *outStatus = lastStatus;
+    if (error) *error = lastErr;
+    return NO;
+}
+
 + (VIMWindowsUpdateDownloadHandle *)ensureEntriesCached:(NSArray<VIMWindowsUpdateEntry *> *)entries
                                          cacheDirectory:(nullable NSURL *)cacheDir
-                                               progress:(void (^_Nullable)(int64_t, int64_t, NSString *))progress
+                                         statusProgress:(void (^_Nullable)(VIMWindowsUpdateProgress *))statusProgress
                                              completion:(void (^)(BOOL, NSArray<NSDictionary<NSString *, id> *> * _Nullable, NSError * _Nullable))completion {
     VIMWindowsUpdateDownloadHandle *handle = [VIMWindowsUpdateDownloadHandle new];
     NSURL *base = cacheDir ?: [self cacheDirectoryURL];
     NSArray<VIMWindowsUpdateEntry *> *list = [entries copy] ?: @[];
+
+    void (^emitStatus)(VIMWindowsUpdateProgress *) = ^(VIMWindowsUpdateProgress *st) {
+        if (!statusProgress) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            statusProgress(st);
+        });
+    };
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (!list.count) {
@@ -900,62 +1216,137 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         for (VIMWindowsUpdateEntry *e in list) totalBytes += e.bytes;
 
         int64_t completedBeforeCurrent = 0;
+        NSUInteger completedCount = 0;
         NSError *failure = nil;
+        NSString *failedKB = nil;
 
-        for (VIMWindowsUpdateEntry *e in list) {
+        for (NSUInteger idx = 0; idx < list.count; idx++) {
+            VIMWindowsUpdateEntry *e = list[idx];
+            NSUInteger oneBased = idx + 1;
             if (handle.isCancelled) {
                 failure = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
                 break;
             }
             if ([self verifyCachedEntry:e cacheDirectory:base verifiedPath:nil]) {
                 completedBeforeCurrent += e.bytes;
-                int64_t snap = completedBeforeCurrent;
-                if (progress) {
-                    dispatch_async(dispatch_get_main_queue(), ^{ progress(snap, totalBytes, e.kb); });
-                }
+                completedCount++;
+                VIMWindowsUpdateProgress *st = [VIMWindowsUpdateProgress new];
+                st.completedBytes = completedBeforeCurrent;
+                st.totalBytes = totalBytes;
+                st.currentIndex = oneBased;
+                st.totalCount = list.count;
+                st.currentKB = e.kb;
+                st.attempt = 1;
+                st.maxAttempts = VIMWindowsUpdateMaxAttempts;
+                st.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@)…",
+                                    (unsigned long)oneBased, (unsigned long)list.count,
+                                    VIMFormatUpdateProgressPair(completedBeforeCurrent, totalBytes)];
+                emitStatus(st);
                 continue;
             }
 
             // Download to a pid+UUID-unique .part file WITHOUT holding .cache.lock
             // across slow network I/O; downloadSingleEntry acquires .cache.lock
-            // narrowly during atomic rename() commit.
-            BOOL ok = NO;
+            // narrowly during atomic rename() commit so every completed file stays
+            // safely preserved if a later file fails.
             NSURL *primaryURL = [NSURL URLWithString:e.url];
-            NSInteger status = 0;
-            int64_t baseOffset = completedBeforeCurrent;
-            void (^report)(int64_t) = ^(int64_t recvd) {
-                if (progress) {
-                    int64_t agg = baseOffset + recvd;
-                    dispatch_async(dispatch_get_main_queue(), ^{ progress(agg, totalBytes, e.kb); });
-                }
-            };
-            ok = [self downloadSingleEntry:e fromURL:primaryURL cacheDirectory:base handle:handle onProgress:report outHTTPStatus:&status error:&failure];
-            if (!ok && !handle.isCancelled && (status == 404 || status == 410) && e.updateID.length) {
+            NSInteger primaryStatus = 0;
+            NSError *entryErr = nil;
+            BOOL ok = [self downloadEntryWithRetries:e
+                                             fromURL:primaryURL
+                                          entryIndex:oneBased
+                                          totalCount:list.count
+                                          baseOffset:completedBeforeCurrent
+                                          totalBytes:totalBytes
+                                      isFallbackPass:NO
+                                      cacheDirectory:base
+                                              handle:handle
+                                          emitStatus:emitStatus
+                                       outHTTPStatus:&primaryStatus
+                                               error:&entryErr];
+
+            // On HTTP 404/410 OR exhausted primary retries (non-security, non-disk,
+            // non-cancel), query Microsoft DownloadDialog.aspx for a fresh CDN URL.
+            if (!ok &&
+                !handle.isCancelled &&
+                !VIMIsUserCancelledError(entryErr) &&
+                !VIMIsSecurityOrLocalDiskError(entryErr) &&
+                !VIMIsNonRetryableHTTPStatus(primaryStatus) &&
+                e.updateID.length > 0) {
+                VIMWindowsUpdateProgress *fbSt = [VIMWindowsUpdateProgress new];
+                fbSt.completedBytes = completedBeforeCurrent;
+                fbSt.totalBytes = totalBytes;
+                fbSt.currentIndex = oneBased;
+                fbSt.totalCount = list.count;
+                fbSt.currentKB = e.kb;
+                fbSt.attempt = 1;
+                fbSt.maxAttempts = VIMWindowsUpdateMaxAttempts;
+                fbSt.retrying = YES;
+                fbSt.usingFallbackCatalog = YES;
+                fbSt.statusMessage = [NSString stringWithFormat:@"Looking up alternate Microsoft link (update %lu of %lu)…",
+                                      (unsigned long)oneBased, (unsigned long)list.count];
+                emitStatus(fbSt);
+
                 NSError *dialogErr = nil;
-                NSURL *fallbackURL = [self resolveFallbackDownloadURLForUpdateID:e.updateID preferredFilename:e.filename handle:handle error:&dialogErr];
-                if (fallbackURL) {
-                    failure = nil;
+                NSURL *fallbackURL = [self resolveFallbackDownloadURLForUpdateID:e.updateID
+                                                               preferredFilename:e.filename
+                                                                          handle:handle
+                                                                           error:&dialogErr];
+                if (fallbackURL && ![fallbackURL.absoluteString isEqualToString:primaryURL.absoluteString]) {
+                    NSError *fbErr = nil;
                     NSInteger fbStatus = 0;
-                    ok = [self downloadSingleEntry:e fromURL:fallbackURL cacheDirectory:base handle:handle onProgress:report outHTTPStatus:&fbStatus error:&failure];
-                } else if (dialogErr) {
-                    failure = dialogErr;
+                    ok = [self downloadEntryWithRetries:e
+                                                fromURL:fallbackURL
+                                             entryIndex:oneBased
+                                             totalCount:list.count
+                                             baseOffset:completedBeforeCurrent
+                                             totalBytes:totalBytes
+                                         isFallbackPass:YES
+                                         cacheDirectory:base
+                                                 handle:handle
+                                             emitStatus:emitStatus
+                                          outHTTPStatus:&fbStatus
+                                                  error:&fbErr];
+                    if (!ok && fbErr) {
+                        entryErr = fbErr;
+                    }
+                } else if (dialogErr && (VIMIsSecurityOrLocalDiskError(dialogErr) || VIMIsUserCancelledError(dialogErr))) {
+                    entryErr = dialogErr;
                 }
             }
 
             if (!ok) {
-                if (!failure) failure = VIMUpdatesError(35, [NSString stringWithFormat:@"Failed to download %@.", e.kb]);
+                failedKB = e.kb;
+                failure = entryErr ?: VIMUpdatesError(35, [NSString stringWithFormat:@"Failed to download %@.", e.kb]);
                 break;
             }
             completedBeforeCurrent += e.bytes;
-            int64_t snap = completedBeforeCurrent;
-            if (progress) {
-                dispatch_async(dispatch_get_main_queue(), ^{ progress(snap, totalBytes, e.kb); });
-            }
+            completedCount++;
+            VIMWindowsUpdateProgress *doneSt = [VIMWindowsUpdateProgress new];
+            doneSt.completedBytes = completedBeforeCurrent;
+            doneSt.totalBytes = totalBytes;
+            doneSt.currentIndex = oneBased;
+            doneSt.totalCount = list.count;
+            doneSt.currentKB = e.kb;
+            doneSt.attempt = 1;
+            doneSt.maxAttempts = VIMWindowsUpdateMaxAttempts;
+            doneSt.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@)…",
+                                    (unsigned long)oneBased, (unsigned long)list.count,
+                                    VIMFormatUpdateProgressPair(completedBeforeCurrent, totalBytes)];
+            emitStatus(doneSt);
         }
 
         NSArray<NSDictionary<NSString *, id> *> *staged = nil;
         if (!failure) {
             staged = [self stagedUpdatesForEntries:list cacheDirectory:base error:&failure];
+        }
+        if (failure && !VIMIsUserCancelledError(failure)) {
+            NSMutableDictionary *info = [failure.userInfo mutableCopy] ?: [NSMutableDictionary dictionary];
+            info[VIMWindowsUpdateCompletedCountKey] = @(completedCount);
+            info[VIMWindowsUpdateTotalCountKey] = @(list.count);
+            if (failedKB.length) info[VIMWindowsUpdateFailedKBKey] = failedKB;
+            info[VIMWindowsUpdateSummaryReasonKey] = [self userFriendlyReasonForError:failure];
+            failure = [NSError errorWithDomain:failure.domain code:failure.code userInfo:info];
         }
         BOOL ok = (failure == nil && staged != nil);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -964,6 +1355,18 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     });
 
     return handle;
+}
+
++ (VIMWindowsUpdateDownloadHandle *)ensureEntriesCached:(NSArray<VIMWindowsUpdateEntry *> *)entries
+                                         cacheDirectory:(nullable NSURL *)cacheDir
+                                               progress:(void (^_Nullable)(int64_t, int64_t, NSString *))progress
+                                             completion:(void (^)(BOOL, NSArray<NSDictionary<NSString *, id> *> * _Nullable, NSError * _Nullable))completion {
+    return [self ensureEntriesCached:entries
+                      cacheDirectory:cacheDir
+                      statusProgress:progress ? ^(VIMWindowsUpdateProgress *st) {
+                          progress(st.completedBytes, st.totalBytes, st.currentKB);
+                      } : nil
+                          completion:completion];
 }
 
 + (BOOL)createTransientUpdatesISOForStagedUpdates:(NSArray<NSDictionary<NSString *, id> *> *)stagedUpdates
@@ -1133,5 +1536,15 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     }
     return ok;
 }
+
+#ifdef VAG_TESTING_UPDATE_CATALOG
++ (void)setTestingAllowedLoopbackPort:(NSInteger)port
+                            dialogURL:(nullable NSURL *)dialogURL
+                          retryDelays:(nullable NSArray<NSNumber *> *)delays {
+    sTestAllowedLoopbackPort = port;
+    sTestDialogURL = dialogURL;
+    sTestRetryDelays = [delays copy];
+}
+#endif
 
 @end

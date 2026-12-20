@@ -5494,9 +5494,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
         } else if(self.task.running&&[transport isEqual:@"none"]) {
             NSString *reason=[self effectiveVirtioFSReason];
-            statusTitle=reason.length
-                ?[NSString stringWithFormat:VIMLocalized(@"session.sharing.virtiofs-unavailable-reason", @"VirtIO-FS unavailable (%@)"),reason]
-                :VIMLocalized(@"session.sharing.virtiofs-unavailable", @"VirtIO-FS unavailable");
+            if([reason isEqual:@"missing-kb4474419"]) {
+                statusTitle=VIMLocalized(@"session.sharing.virtiofs-needs-updates", @"Fast shared folders need Windows 7 updates");
+            } else if([reason isEqual:@"guest-tools-outdated"]||[reason isEqual:@"winfsp-not-installed"]||
+                      [reason isEqual:@"service-not-installed"]||[reason isEqual:@"viofs-driver-missing"]) {
+                statusTitle=VIMLocalized(@"session.sharing.virtiofs-needs-tools", @"Install or update Guest Tools for fast shared folders");
+            } else {
+                statusTitle=VIMLocalized(@"session.sharing.virtiofs-unavailable", @"Fast shared folders unavailable");
+            }
             statusSymbol=@"exclamationmark.triangle";
         } else if(!self.virtioFsDeviceAttached&&!isSharedNet) {
             statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network (10.0.2.2)");
@@ -7164,6 +7169,68 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         cleanupFile();
     }
 }
+- (void)presentPathBWindows7UpdatesDownloadFailure:(nullable NSError *)err
+                                           entries:(NSArray<VIMWindowsUpdateEntry *> *)entries {
+    if(!self.window||!self.task.running)return;
+    NSString *reason=[VIMWindowsUpdateCatalog userFriendlyReasonForError:err];
+    NSUInteger savedCount=[err.userInfo[VIMWindowsUpdateCompletedCountKey] unsignedIntegerValue];
+    NSUInteger totalCount=[err.userInfo[VIMWindowsUpdateTotalCountKey] unsignedIntegerValue]?:entries.count;
+    NSString *resumeNote=savedCount>0
+        ?[NSString stringWithFormat:VIMLocalized(@"session.win7-updates.failed-saved-partial", @"%lu of %lu updates were saved, so retrying will resume where it left off."), (unsigned long)savedCount, (unsigned long)totalCount]
+        :VIMLocalized(@"session.win7-updates.failed-saved-generic", @"Completed files are saved automatically, so retrying picks up where it left off.");
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=VIMLocalized(@"session.win7-updates.failed-title", @"Couldn’t Download Windows 7 Updates");
+    alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.win7-updates.failed-detail", @"%@ %@\n\nShared folders remain available in compatibility mode, and you can install updates anytime later."),reason,resumeNote];
+    [alert addButtonWithTitle:VIMLocalized(@"session.win7-updates.retry", @"Retry")];
+    [alert addButtonWithTitle:VIMLocalized(@"session.win7-updates.import-local", @"Import Local Files…")];
+    [alert addButtonWithTitle:VIMLocalized(@"session.win7-updates.keep-compat", @"Keep Compatibility Mode")];
+    __weak VIMSession *weakSelf=self;
+    VIMPresentAlert(alert,self.window,^(NSModalResponse resp){
+        VIMSession *s=weakSelf;
+        if(!s||!s.task.running)return;
+        if(resp==NSAlertFirstButtonReturn) {
+            [s startPathBWindows7UpdatesRepair];
+        } else if(resp==NSAlertSecondButtonReturn) {
+            NSOpenPanel *panel=[NSOpenPanel openPanel];
+            panel.canChooseDirectories=YES;
+            panel.canChooseFiles=NO;
+            panel.allowsMultipleSelection=NO;
+            panel.prompt=VIMLocalized(@"creation.windows-updates-import-prompt", @"Import");
+            panel.message=VIMLocalized(@"creation.windows-updates-import-message", @"Choose a folder containing downloaded Windows 7 SP1 update (.msu) files. Verified files will be saved to your local cache for offline reuse.");
+            [panel beginSheetModalForWindow:s.window completionHandler:^(NSModalResponse pResp){
+                VIMSession *ps=weakSelf;
+                if(!ps||!ps.task.running)return;
+                if(pResp!=NSModalResponseOK||!panel.URL) {
+                    [ps evaluateVirtioFSStateAndBanners];
+                    return;
+                }
+                NSURL *pickedURL=panel.URL;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                    NSError *impErr=nil;
+                    NSUInteger imported=[VIMWindowsUpdateCatalog importUpdatesFromDirectory:pickedURL entries:entries cacheDirectory:nil error:&impErr];
+                    dispatch_async(dispatch_get_main_queue(),^{
+                        VIMSession *live=weakSelf;
+                        if(!live||!live.task.running)return;
+                        if(imported>0) {
+                            [live startPathBWindows7UpdatesRepair];
+                        } else {
+                            NSAlert *noMatch=[NSAlert new];
+                            noMatch.messageText=VIMLocalized(@"creation.windows-updates-import-none-title", @"No Matching Updates Found");
+                            noMatch.informativeText=impErr?[VIMWindowsUpdateCatalog userFriendlyReasonForError:impErr]:VIMLocalized(@"creation.windows-updates-import-none-detail", @"No verified Windows 7 SP1 update (.msu) files were found in the selected folder.");
+                            [noMatch addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                            VIMPresentAlert(noMatch,live.window,^(NSModalResponse ignored){
+                                (void)ignored;
+                                [live evaluateVirtioFSStateAndBanners];
+                            });
+                        }
+                    });
+                });
+            }];
+        } else {
+            s.windowsKB4474419BannerDismissed=YES;
+        }
+    });
+}
 - (void)startPathBWindows7UpdatesRepair {
     if(!self.machine.windowsGuest||!self.task.running||self.windowsUpdatesInstallInFlight)return;
     NSString *arch=VIMWindowsCanonicalArch(self.machine.guest,self.machine.configuration);
@@ -7177,17 +7244,52 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self dismissWindowsBannerWithID:@"virtiofs-kb4474419-repair" invokeDismissBlock:NO];
     [self.log writeData:[@"\n[Virtual Aero Glass] Starting Windows 7 SP1 required updates download (KB4490628/KB4474419/KB3140245)…\n" dataUsingEncoding:NSUTF8StringEncoding]];
     __weak VIMSession *weakSelf=self;
-    self.windowsUpdatesDownloadHandle=[VIMWindowsUpdateCatalog ensureEntriesCached:entries cacheDirectory:nil progress:nil completion:^(BOOL ok,NSArray<NSDictionary<NSString *,id> *> *staged,NSError *err){
+    __block NSTimeInterval lastBannerUpdate=0;
+    __block BOOL lastRetrying=NO;
+    void (^showProgressBanner)(NSString *, BOOL) = ^(NSString *detailText, BOOL allowCancel) {
+        VIMSession *ps=weakSelf;
+        if(!ps||!ps.task.running)return;
+        [ps showWindowsBannerWithID:@"virtiofs-kb4474419-progress"
+                           priority:56
+                               icon:@"arrow.down.circle"
+                              title:VIMLocalized(@"session.win7-updates.progress-title", @"Installing Windows 7 Updates")
+                             detail:detailText
+                       primaryTitle:allowCancel?VIMLocalized(@"common.cancel", @"Cancel"):nil
+                      primaryAction:allowCancel?^{
+                          VIMSession *live=weakSelf;
+                          if(live)[live.windowsUpdatesDownloadHandle cancel];
+                      }:nil
+                     secondaryTitle:nil
+                    secondaryAction:nil
+                      dismissAction:nil];
+    };
+    showProgressBanner(VIMLocalized(@"session.win7-updates.preparing", @"Preparing Windows 7 updates…"), YES);
+
+    self.windowsUpdatesDownloadHandle=[VIMWindowsUpdateCatalog ensureEntriesCached:entries cacheDirectory:nil statusProgress:^(VIMWindowsUpdateProgress *st){
+        VIMSession *s=weakSelf;
+        if(!s||!s.task.running)return;
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(st.retrying!=lastRetrying||(now-lastBannerUpdate)>=0.20||st.completedBytes>=st.totalBytes) {
+            lastBannerUpdate=now;
+            lastRetrying=st.retrying;
+            showProgressBanner(st.statusMessage, YES);
+        }
+    } completion:^(BOOL ok,NSArray<NSDictionary<NSString *,id> *> *staged,NSError *err){
         VIMSession *s=weakSelf;
         if(!s)return;
         s.windowsUpdatesDownloadHandle=nil;
         if(!ok||!staged.count||!s.task.running) {
+            [s dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
             s.windowsUpdatesInstallInFlight=NO;
-            if(err&&!(err.domain==NSCocoaErrorDomain&&err.code==NSUserCancelledError)) {
-                VIMPresentError(err,s.window);
+            if(!s.task.running)return;
+            if(err&&[err.domain isEqualToString:NSCocoaErrorDomain]&&err.code==NSUserCancelledError) {
+                [s evaluateVirtioFSStateAndBanners];
+                return;
             }
+            [s presentPathBWindows7UpdatesDownloadFailure:err entries:entries];
             return;
         }
+        showProgressBanner(VIMLocalized(@"session.win7-updates.installing-in-windows", @"Installing updates inside Windows…"), NO);
         NSString *isoPath=[s.runtimeDirectory stringByAppendingPathComponent:@"VAGWindowsUpdates.iso"];
         NSArray<NSDictionary<NSString *,id> *> *stagedCopy=[staged copy];
         NSString *archCopy=[arch copy];
@@ -7200,8 +7302,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(!isoS){[NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];return;}
                 if(!built||!isoS.task.running) {
                     [NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+                    [isoS dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
                     isoS.windowsUpdatesInstallInFlight=NO;
-                    if(!built)VIMPresentError(isoErr?:VIMSessionError(@"Could not assemble VAGWindowsUpdates.iso."),isoS.window);
+                    if(!built)VIMPresentError(isoErr?:VIMSessionError(@"Couldn’t prepare the Windows 7 updates disc image."),isoS.window);
+                    [isoS evaluateVirtioFSStateAndBanners];
                     return;
                 }
                 NSUInteger freeSlot=NSNotFound;
@@ -7210,8 +7314,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 }
                 if(freeSlot==NSNotFound) {
                     [NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+                    [isoS dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
                     isoS.windowsUpdatesInstallInFlight=NO;
                     VIMPresentError(VIMSessionError(VIMLocalized(@"session.all-cd-slots-in-use", @"All four CD/DVD image slots are in use. Disconnect an image first.")),isoS.window);
+                    [isoS evaluateVirtioFSStateAndBanners];
                     return;
                 }
                 // Ephemeral hot-mount: bypasses Machine.plist persistence completely.
@@ -7220,8 +7326,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     if(!live)return;
                     if(mountErr) {
                         [NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+                        [live dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
                         live.windowsUpdatesInstallInFlight=NO;
                         VIMPresentError(mountErr,live.window);
+                        [live evaluateVirtioFSStateAndBanners];
                         return;
                     }
                     live.ephemeralUpdatesSlot=freeSlot;
@@ -7230,16 +7338,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         VIMSession *doneS=weakSelf;
                         if(!doneS)return;
                         [doneS ejectEphemeralUpdatesISOWithCompletion:^{
+                            [doneS dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
                             doneS.windowsUpdatesInstallInFlight=NO;
                             if(!instOK) {
-                                VIMPresentError(VIMSessionError(instErr?:@"Windows update installation did not complete."),doneS.window);
+                                VIMPresentError(VIMSessionError(instErr?:@"Windows update installation didn’t finish. You can try again later."),doneS.window);
+                                [doneS evaluateVirtioFSStateAndBanners];
                                 return;
                             }
                             [doneS setPendingGuestToolsVirtioFsInstallFlag:YES];
                             if(rebootReq&&doneS.task.running&&doneS.windowsAgent.isConnected) {
                                 NSAlert *alert=[NSAlert new];
-                                alert.messageText=VIMLocalized(@"session.win7-updates.reboot-title", @"Restart Windows to Finish Enabling VirtIO-FS");
-                                alert.informativeText=VIMLocalized(@"session.win7-updates.reboot-detail", @"KB4490628, KB4474419 (SHA-2), and KB3140245 were installed. After restarting, Virtual Aero Glass will automatically finish enabling high-speed VirtIO-FS shared folders.");
+                                alert.messageText=VIMLocalized(@"session.win7-updates.reboot-title", @"Updates installed — restart Windows to enable fast shared folders");
+                                alert.informativeText=VIMLocalized(@"session.win7-updates.reboot-detail", @"Virtual Aero Glass will finish setting up fast shared folders automatically after Windows restarts.");
                                 [alert addButtonWithTitle:VIMLocalized(@"session.restart-now", @"Restart Now")];
                                 [alert addButtonWithTitle:VIMLocalized(@"common.later", @"Later")];
                                 VIMPresentAlert(alert,doneS.window,^(NSModalResponse resp){
@@ -7341,14 +7451,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self showWindowsBannerWithID:@"virtiofs-kb4474419-repair"
                              priority:55
                                  icon:@"arrow.down.circle"
-                                title:VIMLocalized(@"session.win7-updates.banner-title", @"Windows 7 Updates Required for High-Speed Shared Folders")
-                               detail:VIMLocalized(@"session.win7-updates.banner-detail", @"Install Microsoft KB4490628, KB4474419 (SHA-2), and KB3140245 to unlock VirtIO-FS shared folders (Z:) and Modern HTTPS. WebDAV fallback remains available.")
-                         primaryTitle:VIMLocalized(@"session.win7-updates.banner-install", @"Download & Install Updates…")
+                                title:VIMLocalized(@"session.win7-updates.banner-title", @"Install Windows 7 updates to enable fast shared folders")
+                               detail:VIMLocalized(@"session.win7-updates.banner-detail", @"Download and install official Microsoft updates once (saved for reuse). Shared folders keep working in compatibility mode meanwhile.")
+                         primaryTitle:VIMLocalized(@"session.win7-updates.banner-install", @"Install Updates…")
                         primaryAction:^{
                             VIMSession *live=weakSelf;
                             if(live)[live startPathBWindows7UpdatesRepair];
                         }
-                       secondaryTitle:VIMLocalized(@"session.win7-updates.banner-keep-webdav", @"Keep WebDAV")
+                       secondaryTitle:VIMLocalized(@"common.later", @"Later")
                       secondaryAction:^{
                           VIMSession *live=weakSelf;
                           if(live)live.windowsKB4474419BannerDismissed=YES;

@@ -643,10 +643,10 @@
             AppDelegate *s=weakSelf;
             if(!s||!s.windowsUpdatesCacheLabel)return;
             if(fileCount==0) {
-                s.windowsUpdatesCacheLabel.stringValue=VIMLocalized(@"app.windows-updates-cache.empty", @"No cached Microsoft Windows updates (0 bytes). Official updates downloaded for Windows 7 SP1 are stored here for offline reuse and excluded from Time Machine.");
+                s.windowsUpdatesCacheLabel.stringValue=VIMLocalized(@"app.windows-updates-cache.empty", @"No cached updates (0 bytes). Windows 7 updates are saved here for offline reuse and excluded from Time Machine.");
             } else {
                 NSString *sizeStr=[NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
-                s.windowsUpdatesCacheLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"app.windows-updates-cache.summary", @"%lu cached update file(s) (%@) stored for offline Windows VM creation (excluded from Time Machine)."),(unsigned long)fileCount,sizeStr];
+                s.windowsUpdatesCacheLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"app.windows-updates-cache.summary", @"%lu cached update file(s) (%@) — ready for offline setup, excluded from Time Machine."), (unsigned long)fileCount, sizeStr];
             }
             s.clearWindowsUpdatesCacheButton.enabled=(fileCount>0);
         });
@@ -661,7 +661,7 @@
     (void)sender;
     NSAlert *alert=[NSAlert new];
     alert.messageText=VIMLocalized(@"app.windows-updates-cache.clear-title", @"Clear Windows Updates Cache?");
-    alert.informativeText=VIMLocalized(@"app.windows-updates-cache.clear-detail", @"Cached Microsoft .msu installers will be removed from this Mac. They can be downloaded again automatically when creating a new Windows 7 SP1 virtual machine.");
+    alert.informativeText=VIMLocalized(@"app.windows-updates-cache.clear-detail", @"Saved Windows 7 update files will be removed from this Mac. They can be downloaded again automatically whenever needed.");
     [alert addButtonWithTitle:VIMLocalized(@"app.windows-updates-cache.clear-confirm", @"Clear Cache")];
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     __weak AppDelegate *weakSelf=self;

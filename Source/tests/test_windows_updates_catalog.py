@@ -6,6 +6,7 @@ vag-vm-create.py update staging & redirect security policy.
 from __future__ import annotations
 
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
@@ -15,7 +16,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
+import urllib.parse
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -571,6 +575,655 @@ class TestWindowsUpdatesCatalogAndCache(unittest.TestCase):
                         }
                     ],
                 )
+
+    def _start_mock_update_servers(self):
+        """Start two local loopback servers: allowed ('ms') and disallowed ('evil')."""
+        payloads = {
+            "flaky503": b"MSCF" + b"flaky-503-recovery-payload-" * 128,
+            "flaky_trunc": b"MSCF" + b"flaky-trunc-corrupt-payload-" * 128,
+            "file1": b"MSCF" + b"partial-resume-file1-payload-" * 128,
+            "file2": b"MSCF" + b"partial-resume-file2-payload-" * 128,
+            "rotated": b"MSCF" + b"rotated-404-fallback-payload-" * 128,
+            "evil": b"MSCF" + b"evil-redirect-payload-" * 128,
+        }
+        state = {
+            "hits": {},
+            "evil_hits": 0,
+            "fail_file2": True,
+            "lock": threading.Lock(),
+            "evil_port": 0,
+            "ms_port": 0,
+        }
+
+        class EvilHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                with state["lock"]:
+                    state["evil_hits"] += 1
+                body = payloads["evil"]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        evil_srv = ThreadingHTTPServer(("127.0.0.1", 0), EvilHandler)
+        state["evil_port"] = evil_srv.server_address[1]
+
+        class MSHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _bump(self, path: str) -> int:
+                with state["lock"]:
+                    state["hits"][path] = state["hits"].get(path, 0) + 1
+                    return state["hits"][path]
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length) if length > 0 else b""
+                self._bump(self.path)
+                if self.path == "/DownloadDialog.aspx":
+                    ms_port = state["ms_port"]
+                    evil_port = state["evil_port"]
+                    html = (
+                        f"downloadInformation[0].files[0].url = 'http://127.0.0.1:{evil_port}/rotated_ok.msu'; "
+                        f"downloadInformation[0].files[1].url = 'http:\\/\\/127.0.0.1:{ms_port}\\/rotated_ok.msu';"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_GET(self):
+                n = self._bump(self.path)
+                if self.path == "/flaky503.msu":
+                    if n <= 2:
+                        self.send_response(503)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body = payloads["flaky503"]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/flaky_trunc.msu":
+                    body = payloads["flaky_trunc"]
+                    if n == 1:
+                        # Truncated body (closes early after half the bytes).
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body[: len(body) // 2])
+                        self.wfile.flush()
+                        return
+                    if n == 2:
+                        # Corrupted byte -> exact length, SHA-256 mismatch.
+                        bad = bytearray(body)
+                        bad[-1] ^= 0xFF
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(bad)))
+                        self.end_headers()
+                        self.wfile.write(bytes(bad))
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/file1.msu":
+                    body = payloads["file1"]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/file2.msu":
+                    with state["lock"]:
+                        should_fail = state["fail_file2"]
+                    if should_fail:
+                        self.send_response(503)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body = payloads["file2"]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/rotated_404.msu":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/rotated_ok.msu":
+                    body = payloads["rotated"]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/evil_redirect.msu":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{state['evil_port']}/evil.msu")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/slow_503.msu":
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        ms_srv = ThreadingHTTPServer(("127.0.0.1", 0), MSHandler)
+        state["ms_port"] = ms_srv.server_address[1]
+
+        t_evil = threading.Thread(target=evil_srv.serve_forever, daemon=True)
+        t_ms = threading.Thread(target=ms_srv.serve_forever, daemon=True)
+        t_evil.start()
+        t_ms.start()
+        return ms_srv, evil_srv, state, payloads
+
+    def test_python_cli_download_retry_fallback_partial_resume_and_redirect_failfast(self) -> None:
+        ms_srv, evil_srv, state, payloads = self._start_mock_update_servers()
+        ms_port = state["ms_port"]
+
+        def _test_allowed_url(url: str) -> bool:
+            parsed = urllib.parse.urlparse(url)
+            return parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port == ms_port
+
+        def _mk_entry(order: int, kb: str, fname: str, iso_name: str, data: bytes, url_path: str, uid: str = ""):
+            return {
+                "enabled": True,
+                "guest": "win7",
+                "arch": "x64",
+                "minBuild": 7601,
+                "maxBuild": 7601,
+                "order": order,
+                "kb": kb,
+                "title": kb,
+                "updateId": uid,
+                "filename": fname,
+                "isoFilename": iso_name,
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "url": f"http://127.0.0.1:{ms_port}{url_path}",
+            }
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="vag-test-py-retry-", dir="/tmp") as td:
+                root = Path(td)
+                with mock.patch.object(vm_create, "is_allowed_update_url", side_effect=_test_allowed_url):
+                    # (a) 2x HTTP 503 AND 1x truncation + 1x SHA-256 mismatch both auto-recover on attempt 3.
+                    cat_a = root / "cat-a.json"
+                    cat_a.write_text(
+                        json.dumps(
+                            {
+                                "schemaVersion": 1,
+                                "downloadDialogURL": f"http://127.0.0.1:{ms_port}/DownloadDialog.aspx",
+                                "entries": [
+                                    _mk_entry(1, "KB4490628", "flaky503.msu", "01_KB4490628_x64.msu", payloads["flaky503"], "/flaky503.msu"),
+                                    _mk_entry(2, "KB4474419", "flaky_trunc.msu", "02_KB4474419_x64.msu", payloads["flaky_trunc"], "/flaky_trunc.msu"),
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    cache_a = root / "cache-a"
+                    progress_msgs = []
+                    staged_a, meta_a = vm_create.ensure_updates_staged(
+                        guest="win7",
+                        arch="x64",
+                        build=7601,
+                        mode="require",
+                        cache_dir=cache_a,
+                        catalog_path=cat_a,
+                        retry_delays=(0.01, 0.01),
+                        progress_cb=progress_msgs.append,
+                    )
+                    self.assertEqual(len(staged_a), 2)
+                    self.assertEqual(state["hits"].get("/flaky503.msu"), 3)
+                    self.assertEqual(state["hits"].get("/flaky_trunc.msu"), 3)
+                    self.assertEqual(meta_a["retried_attempts"], 4)
+                    self.assertTrue(any("retrying update 1 of 2" in m for m in progress_msgs))
+                    self.assertTrue(any("retrying update 2 of 2" in m for m in progress_msgs))
+                    self.assertEqual(list(cache_a.rglob("*.part")), [])
+
+                    # (b) File 1 succeeds, File 2 fails all retries -> File 1 stays cached, 0 .part left,
+                    #     and retry only fetches File 2 (0 extra hits to File 1!).
+                    cat_b = root / "cat-b.json"
+                    cat_b.write_text(
+                        json.dumps(
+                            {
+                                "schemaVersion": 1,
+                                "downloadDialogURL": f"http://127.0.0.1:{ms_port}/DownloadDialog.aspx",
+                                "entries": [
+                                    _mk_entry(1, "KB4490628", "file1.msu", "01_KB4490628_x64.msu", payloads["file1"], "/file1.msu"),
+                                    _mk_entry(2, "KB4474419", "file2.msu", "02_KB4474419_x64.msu", payloads["file2"], "/file2.msu"),
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    cache_b = root / "cache-b"
+                    with self.assertRaises(vm_create.UpdateNetworkError) as ctx_b:
+                        vm_create.ensure_updates_staged(
+                            guest="win7",
+                            arch="x64",
+                            build=7601,
+                            mode="require",
+                            cache_dir=cache_b,
+                            catalog_path=cat_b,
+                            retry_delays=(0.01, 0.01),
+                            progress_cb=lambda _m: None,
+                        )
+                    self.assertIn("1 of 2 updates saved", str(ctx_b.exception))
+                    self.assertEqual(state["hits"].get("/file1.msu"), 1)
+                    self.assertEqual(state["hits"].get("/file2.msu"), 3)
+                    self.assertEqual(list(cache_b.rglob("*.part")), [])
+                    # Flip server so file 2 succeeds -> retry skips file 1!
+                    with state["lock"]:
+                        state["fail_file2"] = False
+                    staged_b, meta_b = vm_create.ensure_updates_staged(
+                        guest="win7",
+                        arch="x64",
+                        build=7601,
+                        mode="require",
+                        cache_dir=cache_b,
+                        catalog_path=cat_b,
+                        retry_delays=(0.01, 0.01),
+                        progress_cb=lambda _m: None,
+                    )
+                    self.assertEqual(len(staged_b), 2)
+                    self.assertEqual(state["hits"].get("/file1.msu"), 1, "Retry must NOT re-download already-cached File 1")
+                    self.assertEqual(state["hits"].get("/file2.msu"), 4)
+                    self.assertEqual(meta_b["downloaded_kbs"], ["KB4474419"])
+
+                    # (c) HTTP 404 -> DownloadDialog.aspx fallback auto-recovery (ignoring disallowed link in HTML).
+                    cat_c = root / "cat-c.json"
+                    cat_c.write_text(
+                        json.dumps(
+                            {
+                                "schemaVersion": 1,
+                                "downloadDialogURL": f"http://127.0.0.1:{ms_port}/DownloadDialog.aspx",
+                                "entries": [
+                                    _mk_entry(
+                                        1,
+                                        "KB3140245",
+                                        "rotated_ok.msu",
+                                        "03_KB3140245_x64.msu",
+                                        payloads["rotated"],
+                                        "/rotated_404.msu",
+                                        uid="15561620-b712-4a0e-8de8-f0c27b3a007a",
+                                    ),
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    cache_c = root / "cache-c"
+                    staged_c, meta_c = vm_create.ensure_updates_staged(
+                        guest="win7",
+                        arch="x64",
+                        build=7601,
+                        mode="require",
+                        cache_dir=cache_c,
+                        catalog_path=cat_c,
+                        retry_delays=(0.01, 0.01),
+                        progress_cb=lambda _m: None,
+                    )
+                    self.assertEqual(len(staged_c), 1)
+                    self.assertTrue(meta_c["fallback_used"])
+                    self.assertEqual(state["hits"].get("/rotated_404.msu"), 1, "404 must trigger fallback immediately without 3x retries")
+                    self.assertEqual(state["hits"].get("/DownloadDialog.aspx"), 1)
+                    self.assertEqual(state["hits"].get("/rotated_ok.msu"), 1)
+                    self.assertEqual(state["evil_hits"], 0)
+
+                    # (d) Off-Microsoft redirect fails fast with UpdateSecurityError (0 retries, 0 evil hits).
+                    cat_d = root / "cat-d.json"
+                    cat_d.write_text(
+                        json.dumps(
+                            {
+                                "schemaVersion": 1,
+                                "downloadDialogURL": f"http://127.0.0.1:{ms_port}/DownloadDialog.aspx",
+                                "entries": [
+                                    _mk_entry(
+                                        1,
+                                        "KB4490628",
+                                        "evil_redirect.msu",
+                                        "01_KB4490628_x64.msu",
+                                        payloads["evil"],
+                                        "/evil_redirect.msu",
+                                        uid="e45cd0f7-e37e-405e-8204-ade6d492b713",
+                                    ),
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    cache_d = root / "cache-d"
+                    with self.assertRaises(vm_create.UpdateSecurityError):
+                        vm_create.ensure_updates_staged(
+                            guest="win7",
+                            arch="x64",
+                            build=7601,
+                            mode="require",
+                            cache_dir=cache_d,
+                            catalog_path=cat_d,
+                            retry_delays=(0.01, 0.01),
+                            progress_cb=lambda _m: None,
+                        )
+                    self.assertEqual(state["hits"].get("/evil_redirect.msu"), 1, "Off-Microsoft redirect must fail fast without retrying")
+                    self.assertEqual(state["evil_hits"], 0, "Disallowed redirect host must never be contacted")
+                    self.assertEqual(list(cache_d.rglob("*.part")), [])
+        finally:
+            ms_srv.shutdown()
+            evil_srv.shutdown()
+            ms_srv.server_close()
+            evil_srv.server_close()
+
+    def test_objc_catalog_download_retry_fallback_partial_resume_cancel_and_redirect(self) -> None:
+        ms_srv, evil_srv, state, payloads = self._start_mock_update_servers()
+        ms_port = state["ms_port"]
+
+        def _mk_entry(order: int, kb: str, fname: str, iso_name: str, data: bytes, url_path: str, uid: str = ""):
+            return {
+                "enabled": True,
+                "guest": "win7",
+                "arch": "x64",
+                "minBuild": 7601,
+                "maxBuild": 7601,
+                "order": order,
+                "kb": kb,
+                "title": kb,
+                "updateId": uid,
+                "filename": fname,
+                "isoFilename": iso_name,
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "url": f"http://127.0.0.1:{ms_port}{url_path}",
+            }
+
+        objc_retry_probe = r'''
+#import <Foundation/Foundation.h>
+#import "VIMWindowsUpdateCatalog.h"
+
+#define EXPECT(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        return 1; \
+    } \
+} while (0)
+
+static BOOL runDownloadSync(NSArray<VIMWindowsUpdateEntry *> *entries,
+                            NSURL *cacheDir,
+                            NSMutableArray<NSString *> *msgs,
+                            NSArray<NSDictionary<NSString *, id> *> **outStaged,
+                            NSError **outErr) {
+    __block BOOL done = NO;
+    __block BOOL okRes = NO;
+    __block NSArray<NSDictionary<NSString *, id> *> *stagedRes = nil;
+    __block NSError *errRes = nil;
+
+    [VIMWindowsUpdateCatalog ensureEntriesCached:entries
+                                  cacheDirectory:cacheDir
+                                  statusProgress:^(VIMWindowsUpdateProgress *st) {
+                                      if (msgs && st.statusMessage.length) {
+                                          [msgs addObject:st.statusMessage];
+                                      }
+                                  }
+                                      completion:^(BOOL ok, NSArray<NSDictionary<NSString *, id> *> *staged, NSError *err) {
+                                          okRes = ok;
+                                          stagedRes = staged;
+                                          errRes = err;
+                                          done = YES;
+                                      }];
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:15.0];
+    while (!done && [limit timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    if (!done) {
+        fprintf(stderr, "FAIL: timed out waiting for ensureEntriesCached completion\n");
+        return NO;
+    }
+    if (outStaged) *outStaged = stagedRes;
+    if (outErr) *outErr = errRes;
+    return okRes;
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        if (argc < 5) {
+            fprintf(stderr, "usage: retry_probe <ms_port> <mode> <catalog.json> <cache_dir>\n");
+            return 2;
+        }
+        NSInteger msPort = atoi(argv[1]);
+        NSString *mode = [NSString stringWithUTF8String:argv[2]];
+        NSURL *catURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[3]]];
+        NSURL *cacheDir = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[4]] isDirectory:YES];
+        NSURL *dialogURL = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%ld/DownloadDialog.aspx", (long)msPort]];
+
+        if ([mode isEqualToString:@"cancel_backoff"]) {
+            [VIMWindowsUpdateCatalog setTestingAllowedLoopbackPort:msPort dialogURL:dialogURL retryDelays:@[@5.0, @5.0]];
+            NSError *err = nil;
+            NSArray<VIMWindowsUpdateEntry *> *entries = [VIMWindowsUpdateCatalog entriesForGuest:@"win7" arch:@"x64" build:7601 catalogURL:catURL error:&err];
+            EXPECT(entries.count == 1 && !err, "cancel_backoff catalog loads");
+
+            __block BOOL done = NO;
+            __block BOOL okRes = YES;
+            __block NSError *errRes = nil;
+            __block VIMWindowsUpdateDownloadHandle *handle = nil;
+            __block BOOL cancelSent = NO;
+            NSTimeInterval t0 = NSProcessInfo.processInfo.systemUptime;
+
+            handle = [VIMWindowsUpdateCatalog ensureEntriesCached:entries
+                                                   cacheDirectory:cacheDir
+                                                   statusProgress:^(VIMWindowsUpdateProgress *st) {
+                                                       if (st.retrying && !cancelSent) {
+                                                           cancelSent = YES;
+                                                           dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                                                                          dispatch_get_main_queue(), ^{
+                                                                              [handle cancel];
+                                                                          });
+                                                       }
+                                                   }
+                                                       completion:^(BOOL ok, NSArray<NSDictionary<NSString *, id> *> *staged, NSError *dlErr) {
+                                                           (void)staged;
+                                                           okRes = ok;
+                                                           errRes = dlErr;
+                                                           done = YES;
+                                                       }];
+            NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:4.0];
+            while (!done && [limit timeIntervalSinceNow] > 0) {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - t0;
+            EXPECT(done && cancelSent, "cancel_backoff observed retry and completed");
+            EXPECT(!okRes, "cancelled download must report ok=NO");
+            EXPECT(errRes && [errRes.domain isEqualToString:NSCocoaErrorDomain] && errRes.code == NSUserCancelledError,
+                   "cancelled download must return NSUserCancelledError");
+            EXPECT(elapsed < 1.5, "cancel during 5s backoff must wake up immediately (<1.5s)");
+            return 0;
+        }
+
+        [VIMWindowsUpdateCatalog setTestingAllowedLoopbackPort:msPort dialogURL:dialogURL retryDelays:@[@0.02, @0.02]];
+        NSError *err = nil;
+        NSArray<VIMWindowsUpdateEntry *> *entries = [VIMWindowsUpdateCatalog entriesForGuest:@"win7" arch:@"x64" build:7601 catalogURL:catURL error:&err];
+        EXPECT(entries.count > 0 && !err, "catalog entries loaded");
+
+        NSMutableArray<NSString *> *msgs = [NSMutableArray array];
+        NSArray<NSDictionary<NSString *, id> *> *staged = nil;
+        NSError *dlErr = nil;
+        BOOL ok = runDownloadSync(entries, cacheDir, msgs, &staged, &dlErr);
+
+        if ([mode isEqualToString:@"expect_retry_ok"]) {
+            EXPECT(ok && staged.count == 2 && !dlErr, "flaky 503 + trunc/sha256 entries auto-recover");
+            BOOL sawRetry = NO;
+            for (NSString *m in msgs) {
+                if ([m containsString:@"Connection interrupted — retrying update"]) {
+                    sawRetry = YES;
+                    break;
+                }
+            }
+            EXPECT(sawRetry, "emitted calm retry status message");
+            return 0;
+        }
+        if ([mode isEqualToString:@"expect_partial_fail"]) {
+            EXPECT(!ok && dlErr != nil, "file 2 exhaustion fails cleanly");
+            NSNumber *saved = dlErr.userInfo[VIMWindowsUpdateCompletedCountKey];
+            NSString *summary = dlErr.userInfo[VIMWindowsUpdateSummaryReasonKey];
+            EXPECT(saved && saved.unsignedIntegerValue == 1, "completed count reports 1 saved update");
+            EXPECT(summary.length > 0, "user-friendly summary reason populated");
+            return 0;
+        }
+        if ([mode isEqualToString:@"expect_resume_ok"]) {
+            EXPECT(ok && staged.count == 2 && !dlErr, "resume succeeds with both updates staged");
+            return 0;
+        }
+        if ([mode isEqualToString:@"expect_fallback_ok"]) {
+            EXPECT(ok && staged.count == 1 && !dlErr, "404 triggers DownloadDialog fallback and succeeds");
+            return 0;
+        }
+        if ([mode isEqualToString:@"expect_redirect_fail"]) {
+            EXPECT(!ok && dlErr != nil, "off-Microsoft redirect fails");
+            EXPECT([dlErr.domain isEqualToString:VIMWindowsUpdateCatalogErrorDomain] && dlErr.code == 10,
+                   "blocked redirect returns security error code 10");
+            return 0;
+        }
+        fprintf(stderr, "unknown mode: %s\n", mode.UTF8String);
+        return 3;
+    }
+}
+'''
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="vag-test-objc-retry-", dir="/tmp") as td:
+                root = Path(td)
+                src = root / "retry_probe.m"
+                bin_path = root / "retry_probe"
+                src.write_text(objc_retry_probe, encoding="utf-8")
+                subprocess.run(
+                    (
+                        "xcrun", "clang", "-fobjc-arc",
+                        "-DVAG_TESTING_UPDATE_CATALOG",
+                        "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                        "-I", str(VIM_DIR),
+                        str(src),
+                        str(VIM_DIR / "VIMWindowsUpdateCatalog.m"),
+                        "-framework", "Cocoa",
+                        "-o", str(bin_path),
+                    ),
+                    check=True,
+                )
+
+                def _run_probe(mode: str, entries_list, cache_dir: Path) -> None:
+                    cat_p = root / f"cat-{mode}.json"
+                    cat_p.write_text(json.dumps({"schemaVersion": 1, "entries": entries_list}), encoding="utf-8")
+                    res = subprocess.run(
+                        [str(bin_path), str(ms_port), mode, str(cat_p), str(cache_dir)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, msg=f"ObjC probe {mode} failed:\n{res.stderr}")
+
+                # (a) 2x 503 + trunc/SHA-256 auto-recovery
+                cache_a = root / "objc-cache-a"
+                _run_probe(
+                    "expect_retry_ok",
+                    [
+                        _mk_entry(1, "KB4490628", "flaky503.msu", "01_KB4490628_x64.msu", payloads["flaky503"], "/flaky503.msu"),
+                        _mk_entry(2, "KB4474419", "flaky_trunc.msu", "02_KB4474419_x64.msu", payloads["flaky_trunc"], "/flaky_trunc.msu"),
+                    ],
+                    cache_a,
+                )
+                self.assertEqual(state["hits"].get("/flaky503.msu"), 3)
+                self.assertEqual(state["hits"].get("/flaky_trunc.msu"), 3)
+                self.assertEqual(list(cache_a.rglob("*.part")), [])
+
+                # (b) Partial progress preserved across failure & resume
+                cache_b = root / "objc-cache-b"
+                entries_b = [
+                    _mk_entry(1, "KB4490628", "file1.msu", "01_KB4490628_x64.msu", payloads["file1"], "/file1.msu"),
+                    _mk_entry(2, "KB4474419", "file2.msu", "02_KB4474419_x64.msu", payloads["file2"], "/file2.msu"),
+                ]
+                _run_probe("expect_partial_fail", entries_b, cache_b)
+                self.assertEqual(state["hits"].get("/file1.msu"), 1)
+                self.assertEqual(state["hits"].get("/file2.msu"), 3)
+                self.assertEqual(list(cache_b.rglob("*.part")), [])
+
+                with state["lock"]:
+                    state["fail_file2"] = False
+                _run_probe("expect_resume_ok", entries_b, cache_b)
+                self.assertEqual(state["hits"].get("/file1.msu"), 1, "ObjC retry must skip cached File 1")
+                self.assertEqual(state["hits"].get("/file2.msu"), 4)
+
+                # (c) 404 -> DownloadDialog.aspx fallback recovery
+                cache_c = root / "objc-cache-c"
+                _run_probe(
+                    "expect_fallback_ok",
+                    [
+                        _mk_entry(
+                            1,
+                            "KB3140245",
+                            "rotated_ok.msu",
+                            "03_KB3140245_x64.msu",
+                            payloads["rotated"],
+                            "/rotated_404.msu",
+                            uid="15561620-b712-4a0e-8de8-f0c27b3a007a",
+                        )
+                    ],
+                    cache_c,
+                )
+                self.assertEqual(state["hits"].get("/rotated_404.msu"), 1)
+                self.assertEqual(state["hits"].get("/DownloadDialog.aspx"), 1)
+                self.assertEqual(state["hits"].get("/rotated_ok.msu"), 1)
+                self.assertEqual(state["evil_hits"], 0)
+
+                # (d) Off-Microsoft redirect fails fast with 0 retries & 0 evil hits
+                cache_d = root / "objc-cache-d"
+                _run_probe(
+                    "expect_redirect_fail",
+                    [
+                        _mk_entry(
+                            1,
+                            "KB4490628",
+                            "evil_redirect.msu",
+                            "01_KB4490628_x64.msu",
+                            payloads["evil"],
+                            "/evil_redirect.msu",
+                            uid="e45cd0f7-e37e-405e-8204-ade6d492b713",
+                        )
+                    ],
+                    cache_d,
+                )
+                self.assertEqual(state["hits"].get("/evil_redirect.msu"), 1)
+                self.assertEqual(state["evil_hits"], 0)
+                self.assertEqual(list(cache_d.rglob("*.part")), [])
+
+                # (e) Instant cancel during 5s retry backoff
+                cache_e = root / "objc-cache-e"
+                _run_probe(
+                    "cancel_backoff",
+                    [_mk_entry(1, "KB4490628", "slow_503.msu", "01_KB4490628_x64.msu", payloads["file1"], "/slow_503.msu")],
+                    cache_e,
+                )
+                self.assertEqual(state["hits"].get("/slow_503.msu"), 1)
+                self.assertEqual(list(cache_e.rglob("*.part")), [])
+        finally:
+            ms_srv.shutdown()
+            evil_srv.shutdown()
+            ms_srv.server_close()
+            evil_srv.server_close()
 
 
 if __name__ == "__main__":

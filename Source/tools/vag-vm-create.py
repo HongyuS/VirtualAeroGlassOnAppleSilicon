@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import datetime
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -36,12 +37,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import xml.sax.saxutils as xml_escape
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
@@ -1325,8 +1327,16 @@ class UpdateIntegrityError(RuntimeError):
     """Raised when catalog validation, HTTPS host policy, size, or SHA-256 verification fails."""
 
 
+class UpdateSecurityError(UpdateIntegrityError):
+    """Raised on non-retryable security policy violations (e.g., off-Microsoft redirects)."""
+
+
 class UpdateNetworkError(RuntimeError):
     """Raised when downloading an official Microsoft update fails due to network/HTTP unavailability."""
+
+
+DEFAULT_UPDATE_MAX_ATTEMPTS = 3
+DEFAULT_UPDATE_RETRY_DELAYS: Tuple[float, ...] = (1.0, 3.0)
 
 
 def _is_valid_sha256_hex(value: Any) -> bool:
@@ -1608,7 +1618,7 @@ def extract_download_url_from_catalog_dialog_html(
     normalized = html.replace("\\/", "/")
     first_allowed: Optional[str] = None
     want_lower = preferred_filename.lower() if preferred_filename else ""
-    for match in re.finditer(r"https://[^\s'\"<>\\]+\.msu", normalized, re.IGNORECASE):
+    for match in re.finditer(r"https?://[^\s'\"<>\\]+\.msu", normalized, re.IGNORECASE):
         cand = match.group(0)
         if is_allowed_update_url(cand):
             if first_allowed is None:
@@ -1624,8 +1634,13 @@ class _StrictMicrosoftRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         if not is_allowed_update_url(resolved):
-            raise UpdateIntegrityError(f"Blocked redirect to disallowed host: {resolved!r}")
+            raise UpdateSecurityError(f"Blocked redirect to disallowed host: {resolved!r}")
         return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _is_non_retryable_http_status(status: int) -> bool:
+    # 404/410 trigger DownloadDialog fallback; 408/429 are transient and retryable.
+    return 400 <= status < 500 and status not in (404, 408, 410, 429)
 
 
 def _lookup_catalog_dialog_url(
@@ -1634,34 +1649,44 @@ def _lookup_catalog_dialog_url(
     *,
     preferred_filename: Optional[str] = None,
     timeout: float = 30.0,
+    retry_delays: Sequence[float] = DEFAULT_UPDATE_RETRY_DELAYS,
 ) -> Optional[str]:
     if not update_id or not is_allowed_update_url(dialog_url):
         return None
     payload = json.dumps([{"size": 0, "languages": "", "uidInfo": update_id, "updateID": update_id}])
     body = urllib.parse.urlencode({"updateIDs": payload}).encode("utf-8")
-    req = urllib.request.Request(
-        dialog_url,
-        data=body,
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": "VirtualAeroGlass/1.0",
-        },
-        method="POST",
-    )
     opener = urllib.request.build_opener(_StrictMicrosoftRedirectHandler())
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            html = resp.read(512 * 1024).decode("utf-8", errors="replace")
-    except UpdateIntegrityError:
-        raise
-    except (urllib.error.URLError, OSError, TimeoutError):
-        return None
-    return extract_download_url_from_catalog_dialog_html(html, preferred_filename=preferred_filename)
+    for attempt in range(1, 3):
+        req = urllib.request.Request(
+            dialog_url,
+            data=body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": "VirtualAeroGlass/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                html = resp.read(512 * 1024).decode("utf-8", errors="replace")
+            return extract_download_url_from_catalog_dialog_html(html, preferred_filename=preferred_filename)
+        except UpdateSecurityError:
+            raise
+        except urllib.error.HTTPError as exc:
+            code = int(exc.code)
+            exc.close()
+            if _is_non_retryable_http_status(code):
+                return None
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError):
+            pass
+        if attempt < 2 and retry_delays:
+            time.sleep(max(0.0, float(retry_delays[0])))
+    return None
 
 
 def _download_single_url_to_cache(url: str, entry: Dict[str, Any], cache_dir: Path, timeout: float) -> Tuple[Optional[Path], int]:
     if not is_allowed_update_url(url):
-        raise UpdateIntegrityError(f"Refusing download from disallowed URL: {url!r}")
+        raise UpdateSecurityError(f"Refusing download from disallowed URL: {url!r}")
     dst = cached_update_path(entry, cache_dir)
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.parent / f"{entry['filename']}.{os.getpid()}.{uuid.uuid4().hex}.part"
@@ -1673,7 +1698,7 @@ def _download_single_url_to_cache(url: str, entry: Dict[str, Any], cache_dir: Pa
         with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl()
             if not is_allowed_update_url(final_url):
-                raise UpdateIntegrityError(f"Final redirected URL failed Microsoft HTTPS whitelist: {final_url!r}")
+                raise UpdateSecurityError(f"Final redirected URL failed Microsoft HTTPS whitelist: {final_url!r}")
             cl_hdr = resp.headers.get("Content-Length")
             if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) != expected_bytes:
                 raise UpdateIntegrityError(
@@ -1711,17 +1736,78 @@ def _download_single_url_to_cache(url: str, entry: Dict[str, Any], cache_dir: Pa
                 _release_cache_lock(lock_fd)
             return dst, 200
     except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        exc.close()
         part.unlink(missing_ok=True)
-        return None, int(exc.code)
+        return None, code
     except UpdateIntegrityError:
         part.unlink(missing_ok=True)
         raise
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
         part.unlink(missing_ok=True)
         raise UpdateNetworkError(f"Network error downloading {entry['kb']}: {exc}") from exc
     except Exception:
         part.unlink(missing_ok=True)
         raise
+
+
+def _download_entry_with_retries(
+    *,
+    url: str,
+    entry: Dict[str, Any],
+    entry_index: int,
+    total_count: int,
+    is_fallback_pass: bool,
+    cache_dir: Path,
+    timeout: float,
+    max_attempts: int,
+    retry_delays: Sequence[float],
+    emit_progress: Callable[[str], None],
+) -> Tuple[Optional[Path], int, Optional[Exception], int]:
+    """Download one entry with bounded backoff retries.
+
+    Returns (cached_path_or_none, last_http_status, last_error, retries_used).
+    Raises UpdateSecurityError immediately without retry.
+    """
+    attempts = max(1, int(max_attempts))
+    last_status = 0
+    last_exc: Optional[Exception] = None
+    retries_used = 0
+
+    for attempt in range(1, attempts + 1):
+        if attempt == 1:
+            size_mb = int(entry["bytes"]) / 1_000_000.0
+            emit_progress(
+                f"Downloading Windows 7 updates ({entry_index}/{total_count} · {size_mb:.1f} MB)…"
+            )
+        try:
+            path_out, status = _download_single_url_to_cache(url, entry, cache_dir, timeout)
+            last_status = status
+            if path_out is not None:
+                return path_out, status, None, retries_used
+            last_exc = UpdateNetworkError(
+                f"Microsoft Update Catalog returned HTTP {status} for {entry['kb']} ({entry['arch']})"
+            )
+            if _is_non_retryable_http_status(status):
+                return None, status, last_exc, retries_used
+            if not is_fallback_pass and status in (404, 410):
+                return None, status, last_exc, retries_used
+        except UpdateSecurityError:
+            raise
+        except (UpdateNetworkError, UpdateIntegrityError) as exc:
+            last_exc = exc
+            last_status = 0
+
+        if attempt < attempts:
+            retries_used += 1
+            emit_progress(f"Connection interrupted — retrying update {entry_index} of {total_count}…")
+            if retry_delays:
+                delay_idx = min(attempt - 1, len(retry_delays) - 1)
+                delay = max(0.0, float(retry_delays[delay_idx]))
+                if delay > 0:
+                    time.sleep(delay)
+
+    return None, last_status, last_exc, retries_used
 
 
 def ensure_updates_staged(
@@ -1734,6 +1820,9 @@ def ensure_updates_staged(
     seed_dir: Optional[Path] = None,
     catalog_path: Optional[Path] = None,
     timeout: float = 120.0,
+    max_attempts: int = DEFAULT_UPDATE_MAX_ATTEMPTS,
+    retry_delays: Sequence[float] = DEFAULT_UPDATE_RETRY_DELAYS,
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Resolve, verify, and (if allowed) download official Microsoft updates for (guest, arch, build)."""
     if mode not in VALID_WINDOWS_UPDATES_MODES:
@@ -1748,6 +1837,12 @@ def ensure_updates_staged(
 
     resolved_cache = resolve_updates_cache_dir(cache_dir)
     dialog_url = str(catalog.get("downloadDialogURL") or CATALOG_DOWNLOAD_DIALOG_URL)
+
+    def _emit(msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(msg)
+        else:
+            print(msg, file=sys.stderr)
 
     # Check explicit read-only seed directory (--updates-seed-dir or VAG_WIN7_UPDATES_DIR).
     # NEVER silently scan ~/Downloads (macOS TCC policy).
@@ -1765,28 +1860,77 @@ def ensure_updates_staged(
     staged: List[Dict[str, Any]] = []
     downloaded_kbs: List[str] = []
     missing_kbs: List[str] = []
+    total_retries = 0
+    fallback_used = False
+    total_entries = len(entries)
 
     # Download missing entries to unique .part files WITHOUT holding .cache.lock across network I/O;
-    # _download_single_url_to_cache acquires .cache.lock narrowly during atomic os.replace() commit.
-    for entry in entries:
+    # _download_single_url_to_cache acquires .cache.lock narrowly during atomic os.replace() commit,
+    # preserving every completed file in UpdatesCache/ if a later file fails.
+    for idx, entry in enumerate(entries, start=1):
         verified = verify_cached_update(entry, resolved_cache)
         if verified is None:
             if mode == "offline":
                 missing_kbs.append(str(entry["kb"]))
                 continue
-            path_out, status = _download_single_url_to_cache(str(entry["url"]), entry, resolved_cache, timeout)
-            if path_out is None and status in (404, 410):
+            primary_url = str(entry["url"])
+            path_out, status, last_exc, retries = _download_entry_with_retries(
+                url=primary_url,
+                entry=entry,
+                entry_index=idx,
+                total_count=total_entries,
+                is_fallback_pass=False,
+                cache_dir=resolved_cache,
+                timeout=timeout,
+                max_attempts=max_attempts,
+                retry_delays=retry_delays,
+                emit_progress=_emit,
+            )
+            total_retries += retries
+
+            if (
+                path_out is None
+                and not _is_non_retryable_http_status(status)
+                and str(entry.get("updateId") or "")
+            ):
+                _emit(f"Looking up alternate Microsoft link (update {idx} of {total_entries})…")
                 fallback_url = _lookup_catalog_dialog_url(
                     str(entry.get("updateId") or ""),
                     dialog_url,
                     preferred_filename=str(entry.get("filename") or ""),
                     timeout=min(30.0, timeout),
+                    retry_delays=retry_delays,
                 )
-                if fallback_url:
-                    path_out, status = _download_single_url_to_cache(fallback_url, entry, resolved_cache, timeout)
+                if fallback_url and fallback_url != primary_url:
+                    fallback_used = True
+                    path_out, status, fb_exc, fb_retries = _download_entry_with_retries(
+                        url=fallback_url,
+                        entry=entry,
+                        entry_index=idx,
+                        total_count=total_entries,
+                        is_fallback_pass=True,
+                        cache_dir=resolved_cache,
+                        timeout=timeout,
+                        max_attempts=max_attempts,
+                        retry_delays=retry_delays,
+                        emit_progress=_emit,
+                    )
+                    total_retries += fb_retries
+                    if fb_exc is not None:
+                        last_exc = fb_exc
+
             if path_out is None:
+                saved_note = (
+                    f" ({len(staged)} of {total_entries} updates saved in {resolved_cache}; re-run to resume)"
+                    if staged
+                    else ""
+                )
+                if isinstance(last_exc, UpdateIntegrityError):
+                    raise UpdateIntegrityError(f"{last_exc}{saved_note}") from last_exc
+                if isinstance(last_exc, UpdateNetworkError):
+                    raise UpdateNetworkError(f"{last_exc}{saved_note}") from last_exc
                 raise UpdateNetworkError(
-                    f"Microsoft Update Catalog returned HTTP {status} for {entry['kb']} ({entry['arch']})"
+                    f"Microsoft Update Catalog returned HTTP {status} for {entry['kb']} ({entry['arch']}){saved_note}"
                 )
             verified = path_out
             downloaded_kbs.append(str(entry["kb"]))
@@ -1812,6 +1956,8 @@ def ensure_updates_staged(
         "cache_dir": str(resolved_cache),
         "imported_from_seed": imported_from_seed,
         "downloaded_kbs": downloaded_kbs,
+        "retried_attempts": total_retries,
+        "fallback_used": fallback_used,
         "bundled_count": len(staged),
         "kbs": [u["kb"] for u in staged],
     }
