@@ -4775,8 +4775,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
 
     int peel_mmx_loop_spill_mm = -1;
     int peel_mmx_loop_tail_idx = -1;
-    if (peel_self_loop && peel_mmx_entered && !cfg.all_flags_live &&
-        (!tr_precise_flags || !tr_no_flag_deopt)) {
+    // Deferred MMX register stores hold live architectural mm0..mm7 state in d28;
+    // they always require FDEOPT_MMX_SPILL records (even under FAST_FLAGS / !tr_precise_flags).
+    if (peel_self_loop && peel_mmx_entered && !cfg.all_flags_live && !tr_no_flag_deopt) {
         detect_peel_mmx_loop_spill(list, loop_L, loop_R, count, tgt_idx, is_target,
                                    &peel_mmx_loop_spill_mm, &peel_mmx_loop_tail_idx);
     }
@@ -4913,7 +4914,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 }
                 u32 epi_lo = (u32)(tr_cc - start);
                 tr_emit_mm_store_d28(peel_mmx_loop_spill_mm);
-                if (tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                if (!tr_no_flag_deopt && !cfg.all_flags_live &&
                     deopt_cnt < 255u && flag_deopt_used[cur_part] < first_deopt_part + max_deopt_part) {
                     u32 epi_hi = (u32)(tr_cc - start);
                     if (epi_hi > epi_lo && epi_hi <= 65535u) {
@@ -6282,11 +6283,14 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 int w_mm = -1, w_mm2 = -1;
                 bool defer_mmx = false;
                 int new_mmx_kill = -1;
+                // Deferred MMX stores leave live architectural mm0..mm7 only in volatile d28,
+                // so FDEOPT_MMX_SPILL is mandatory under both precise_flags and FAST_FLAGS (an async
+                // IRQ, #PF, SMC, or boundary stop at the next x86 instruction otherwise loses the value).
                 bool emit_p1_mmx_guard = (ph_kind == 2 && i == loop_L && peel_mmx_loop_spill_mm >= 0 &&
-                                          tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live && !run_done);
+                                          !tr_no_flag_deopt && !cfg.all_flags_live && !run_done);
                 u32 p1_guard_lo = (u32)(tr_cc - start);
                 u32 mmx_slots = (mmx_deopt_active ? 1u : 0u) + (emit_p1_mmx_guard ? 2u : 1u) + 2u;
-                bool mmx_room = tr_precise_flags && !tr_no_flag_deopt && !cfg.all_flags_live &&
+                bool mmx_room = !tr_no_flag_deopt && !cfg.all_flags_live &&
                                 (!mmx_deopt_active || i == mmx_deopt_kill) &&
                                 deopt_cnt + mmx_slots <= 255u &&
                                 flag_deopt_used[cur_part] + mmx_slots <= first_deopt_part + max_deopt_part &&
@@ -6296,9 +6300,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         tr_insn_is_mmx_op(&list[i + 1], &w_mm2) && w_mm2 == w_mm &&
                         !(list[i + 1].sub == 0 && list[i + 1].opc == 0x6F &&
                           (list[i + 1].reg & 7) == (list[i + 1].rm & 7))) {
-                        if (!tr_precise_flags) {
-                            defer_mmx = true;
-                        } else if (mmx_room && tr_sse_mmx_ready(w_mm)) {
+                        if (mmx_room && tr_sse_mmx_ready(w_mm)) {
                             defer_mmx = true;
                             new_mmx_kill = i + 1;
                         }
@@ -6306,17 +6308,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                                list[i + 1].op == OP_SSE && list[i + 1].sub == 0 && list[i + 1].pfx == 0 &&
                                list[i + 1].opc == 0x7F && !list[i + 1].rm_reg && (list[i + 1].reg & 7) == w_mm &&
                                mmx_overwrites_blind(&list[i + 2], w_mm)) {
-                        if (!tr_precise_flags) {
-                            defer_mmx = true;
-                        } else if (mmx_room && tr_sse_mmx_ready(w_mm)) {
+                        if (mmx_room && tr_sse_mmx_ready(w_mm)) {
                             defer_mmx = true;
                             new_mmx_kill = i + 2;
                         }
                     } else if ((ph_kind == 1 || ph_kind == 2) && peel_mmx_loop_spill_mm == w_mm &&
                                i == peel_mmx_loop_tail_idx) {
-                        if (!tr_precise_flags) {
-                            defer_mmx = true;
-                        } else if (mmx_room && tr_sse_mmx_ready(w_mm)) {
+                        if (mmx_room && tr_sse_mmx_ready(w_mm)) {
                             defer_mmx = true;
                             new_mmx_kill = loop_R;
                         }

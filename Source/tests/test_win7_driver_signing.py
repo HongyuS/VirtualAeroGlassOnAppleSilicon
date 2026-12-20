@@ -1294,6 +1294,223 @@ class Win7DriverSigningTests(unittest.TestCase):
                         '--output', str(td / 'bad_viofs_cat.iso'),
                     ])
 
+    def test_iso_builder_vista_wddm10_tracks_sha1_and_fail_closed(self) -> None:
+        if not shutil.which('hdiutil'):
+            self.skipTest('hdiutil required for ISO end-to-end test')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            out_win7 = td / 'out-vista'
+
+            rk, rc = _make_self_signed(
+                td, 'v_root', cn='Vista Test Root CA',
+                extensions='basicConstraints = critical, CA:TRUE, pathlen:0\nkeyUsage = critical, keyCertSign, cRLSign\n',
+                hash_alg='sha1',
+            )
+            lk, lc = _sign_child(
+                td, 'v_leaf', cn='Vista Test Signer', ca_key=rk, ca_crt=rc,
+                extensions='basicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\nextendedKeyUsage = codeSigning\n',
+                hash_alg='sha1',
+            )
+            cat_sha1 = _make_fake_cat(td, 'v_sha1', signer_key=lk, signer_crt=lc, extra_certs=[rc], md='sha1')
+            cat_sha256 = _make_fake_cat(td, 'v_sha256', signer_key=lk, signer_crt=lc, extra_certs=[rc], md='sha256')
+            leaf_thumb = validate_catalog_file(cat_sha1).leaf.sha1_thumbprint
+
+            def make_wddm_pkg(
+                pkg_dir: Path,
+                cat_src: Path,
+                x86: bool,
+                kmd_ver: tuple[int, int],
+                user_ver: tuple[int, int] = (6, 0),
+                ap_user32_imports: list[str] | None = None,
+            ) -> None:
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+                files = ISO_MOD.REQUIRED_DRIVER_FILES_X86 if x86 else ISO_MOD.REQUIRED_DRIVER_FILES
+                for fname in files:
+                    arch = 'x86' if (x86 or fname == 'neptune_umd_x86.dll') else 'x64'
+                    if fname == 'viogpu3d.cat':
+                        shutil.copy2(cat_src, pkg_dir / fname)
+                    elif fname == 'viogpu3d.inf':
+                        (pkg_dir / fname).write_text('[Version]\nDriverVer=12/20/2026,8.17.1.58214\n', encoding='ascii')
+                    elif fname == 'viogpu3d.sys':
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch,
+                                subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                                subsystem_version=kmd_ver,
+                                os_version=kmd_ver,
+                                checksum=0x0001BEEF,
+                                imports={'ntoskrnl.exe': ['ExAllocatePoolWithTag'], 'HAL.dll': ['KeQueryPerformanceCounter']},
+                            )
+                        )
+                    elif fname in ('neptune_umd.dll', 'neptune_umd_x86.dll'):
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch,
+                                subsystem_version=user_ver,
+                                os_version=user_ver,
+                                imports={'KERNEL32.dll': ['SwitchToThread'], 'USER32.dll': ['EnumDisplayDevicesA'], 'GDI32.dll': ['CreateDCA']},
+                                exports=PE_TEST_MOD.UMD_EXPORTS,
+                            )
+                        )
+                    elif fname == 'vgpusrv.exe':
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch,
+                                subsystem_version=user_ver,
+                                os_version=user_ver,
+                                imports={'KERNEL32.dll': ['ExitProcess'], 'ADVAPI32.dll': ['SetServiceStatus']},
+                            )
+                        )
+                    elif fname == 'viogpuap.exe':
+                        (pkg_dir / fname).write_bytes(
+                            PE_TEST_MOD.build_synthetic_pe(
+                                arch=arch,
+                                subsystem_version=user_ver,
+                                os_version=user_ver,
+                                imports={
+                                    'KERNEL32.dll': ['GetModuleHandleW', 'GetProcAddress', 'ExitProcess'],
+                                    'USER32.dll': ap_user32_imports or ['EnumDisplaySettingsW', 'ChangeDisplaySettingsExW'],
+                                    'GDI32.dll': ['D3DKMTEscape'],
+                                },
+                            )
+                        )
+
+            make_wddm_pkg(out_win7 / 'pkg58214-vista', cat_sha1, False, (6, 0))
+            make_wddm_pkg(out_win7 / 'pkg58214-vista-x86', cat_sha1, True, (6, 0))
+            make_wddm_pkg(out_win7 / 'pkg58214', cat_sha1, False, (6, 1))
+            make_wddm_pkg(out_win7 / 'pkg58214-x86', cat_sha1, True, (6, 1))
+            make_wddm_pkg(out_win7 / 'pkg58214-win8', cat_sha256, False, (6, 2))
+            make_wddm_pkg(out_win7 / 'pkg58214-win8-x86', cat_sha256, True, (6, 2))
+            make_wddm_pkg(out_win7 / 'pkg58214-modern', cat_sha256, False, (10, 0))
+            make_wddm_pkg(out_win7 / 'pkg58214-modern-x86', cat_sha256, True, (10, 0))
+
+            xp_dir = out_win7 / 'xp-x86'
+            xp_dir.mkdir(parents=True)
+            (xp_dir / 'viogpu_xp.inf').write_text('[Version]\nDriverVer=12/20/2026,1.0.0.58214\n', encoding='ascii')
+            (xp_dir / 'vagvbe.sys').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    checksum=0x12345678,
+                    imports={'VIDEOPRT.SYS': ['VideoPortInitialize']},
+                )
+            )
+            shutil.copy2(cat_sha1, xp_dir / 'viogpu_xp.cat')
+
+            agent_dir = out_win7 / 'agent'
+            agent_dir.mkdir(parents=True)
+            (agent_dir / 'vag-agent.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(arch='x64', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI, subsystem_version=(5, 2), os_version=(5, 2), imports={'KERNEL32.dll': ['ExitProcess']})
+            )
+            (agent_dir / 'vag-agent-x86.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI, subsystem_version=(5, 1), os_version=(5, 1), imports={'KERNEL32.dll': ['ExitProcess']})
+            )
+            (agent_dir / 'Setup.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI, subsystem_version=(5, 1), os_version=(5, 1), imports={'KERNEL32.dll': ['ExitProcess']})
+            )
+
+            manifest = {
+                'schema_version': 1,
+                'minor': 58214,
+                'date': '12/20/2026',
+                'umd_version': '8.17.1.58214',
+                'driver_cert_mode': 'chain',
+                'driver_cert_thumbprint': leaf_thumb,
+                'drivers': {
+                    'vista_x64': 'pkg58214-vista',
+                    'vista_x86': 'pkg58214-vista-x86',
+                    'win7_x64': 'pkg58214',
+                    'win7_x86': 'pkg58214-x86',
+                    'win8_x64': 'pkg58214-win8',
+                    'win8_x86': 'pkg58214-win8-x86',
+                    'modern_x64': 'pkg58214-modern',
+                    'modern_x86': 'pkg58214-modern-x86',
+                    'xp_x86': 'xp-x86',
+                },
+                'agent': {
+                    'x64': 'agent/vag-agent.exe',
+                    'x86': 'agent/vag-agent-x86.exe',
+                    'setup': 'agent/Setup.exe',
+                },
+            }
+            manifest_path = out_win7 / 'build-manifest.json'
+            manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+
+            iso_out = td / 'vista_full.iso'
+            res = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_DIR / 'build-win7-guest-tools-iso.py'),
+                    '--build-manifest', str(manifest_path),
+                    '--no-root-certs',
+                    '--output', str(iso_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(iso_out.is_file())
+            entries = set(subprocess.check_output(['tar', '-tf', str(iso_out)], text=True).splitlines())
+            for expected in (
+                'drivers/vista-x64/viogpu3d.sys',
+                'drivers/vista-x64/viogpu3d.inf',
+                'drivers/vista-x64/viogpu3d.cat',
+                'drivers/vista-x64/neptune_umd.dll',
+                'drivers/vista-x64/neptune_umd_x86.dll',
+                'drivers/vista-x64/vgpusrv.exe',
+                'drivers/vista-x64/viogpuap.exe',
+                'drivers/vista-x86/viogpu3d.sys',
+                'drivers/vista-x86/viogpu3d.inf',
+                'drivers/vista-x86/viogpu3d.cat',
+                'drivers/vista-x86/neptune_umd.dll',
+            ):
+                self.assertIn(expected, entries)
+            ver_txt = subprocess.check_output(['tar', '-xOf', str(iso_out), 'VERSION.txt'], text=True)
+            for marker in (
+                'DriverPackageVista=pkg58214-vista',
+                'DriverVerVista=12/20/2026,8.17.1.58214',
+                'DriverPackageVistaX86=pkg58214-vista-x86',
+                'DriverVerVistaX86=12/20/2026,8.17.1.58214',
+            ):
+                self.assertIn(marker, ver_txt)
+
+            # Fail closed: SHA-256 catalog on Vista track MUST be rejected (Vista SP2 requires pure SHA-1)
+            shutil.copy2(cat_sha256, out_win7 / 'pkg58214-vista' / 'viogpu3d.cat')
+            res_sha2 = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_DIR / 'build-win7-guest-tools-iso.py'),
+                    '--build-manifest', str(manifest_path),
+                    '--no-root-certs',
+                    '--output', str(td / 'vista_bad_sha2.iso'),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_sha2.returncode, 0)
+            self.assertIn('sha1', res_sha2.stderr.lower())
+            shutil.copy2(cat_sha1, out_win7 / 'pkg58214-vista' / 'viogpu3d.cat')
+
+            # Fail closed: Win7 SetDisplayConfig import in Vista viogpuap.exe MUST be rejected
+            (out_win7 / 'pkg58214-vista' / 'viogpuap.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x64',
+                    subsystem_version=(6, 0),
+                    os_version=(6, 0),
+                    imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': ['SetDisplayConfig']},
+                )
+            )
+            res_ccd = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_DIR / 'build-win7-guest-tools-iso.py'),
+                    '--build-manifest', str(manifest_path),
+                    '--no-root-certs',
+                    '--output', str(td / 'vista_bad_ccd.iso'),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_ccd.returncode, 0)
+            self.assertIn('SetDisplayConfig', res_ccd.stderr)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -46,6 +46,8 @@ DIR_EXPORT = 0
 DIR_IMPORT = 1
 DIR_DELAY_IMPORT = 13
 
+MAX_VISTA_SUBSYSTEM_VERSION = (6, 0)
+MAX_VISTA_OS_VERSION = (6, 0)
 MAX_WIN7_SUBSYSTEM_VERSION = (6, 1)
 MAX_WIN7_OS_VERSION = (6, 1)
 MAX_WIN8_SUBSYSTEM_VERSION = (6, 2)
@@ -150,6 +152,31 @@ FORBIDDEN_WIN8PLUS_SYMBOLS: frozenset[str] = frozenset(s.lower() for s in (
     'KeSetCoalescableTimer',
 ))
 
+# Win7+ user-mode and kernel-mode symbols absent from clean Windows Vista (NT 6.0.6000/6002).
+FORBIDDEN_VISTA_SYMBOLS: frozenset[str] = FORBIDDEN_WIN8PLUS_SYMBOLS | frozenset(s.lower() for s in (
+    # Win7+ Connecting and Configuring Displays (CCD) APIs absent from Vista user32.dll
+    'SetDisplayConfig',
+    'QueryDisplayConfig',
+    'GetDisplayConfigBufferSizes',
+    'DisplayConfigGetDeviceInfo',
+    'DisplayConfigSetDeviceInfo',
+    # Win7+ synchronization / PSAPI / processor-group user-mode APIs
+    'TryAcquireSRWLockExclusive',
+    'TryAcquireSRWLockShared',
+    'K32EnumProcesses',
+    'K32GetModuleFileNameExW',
+    'SetThreadGroupAffinity',
+    'GetThreadGroupAffinity',
+    'GetActiveProcessorGroupCount',
+    'GetActiveProcessorCount',
+    # Win7+ kernel-mode exports absent from Vista ntoskrnl.exe
+    'KeQueryUnbiasedInterruptTime',
+    'KeQueryActiveProcessorCountEx',
+    'KeQueryActiveGroupCount',
+    'KeSetSystemGroupAffinityThread',
+    'KeRevertToUserGroupAffinityThread',
+))
+
 # Win8.1+/Win10+ kernel-mode exports absent from Win8.0 (NT 6.2.9200).
 FORBIDDEN_WIN8_0_KMD_SYMBOLS: frozenset[str] = frozenset(s.lower() for s in (
     'ExAllocatePool2',
@@ -213,6 +240,61 @@ ROLE_SPECS: dict[str, RoleSpec] = {
         default_arch='x86',
         allowed_dlls=frozenset(('kernel32.dll', 'user32.dll', 'gdi32.dll')),
         required_exports=UMD_REQUIRED_EXPORTS,
+    ),
+    'neptune_umd_vista': RoleSpec(
+        name='neptune_umd_vista',
+        default_arch='x64',
+        allowed_dlls=frozenset(('kernel32.dll', 'user32.dll', 'gdi32.dll')),
+        required_exports=UMD_REQUIRED_EXPORTS,
+        max_subsys_version=MAX_VISTA_SUBSYSTEM_VERSION,
+        max_os_version=MAX_VISTA_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_VISTA_SYMBOLS,
+        target_label='Windows Vista SP2 (WDDM 1.0)',
+        strict_os_version_always=True,
+    ),
+    'neptune_umd_vista_x86': RoleSpec(
+        name='neptune_umd_vista_x86',
+        default_arch='x86',
+        allowed_dlls=frozenset(('kernel32.dll', 'user32.dll', 'gdi32.dll')),
+        required_exports=UMD_REQUIRED_EXPORTS,
+        max_subsys_version=MAX_VISTA_SUBSYSTEM_VERSION,
+        max_os_version=MAX_VISTA_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_VISTA_SYMBOLS,
+        target_label='Windows Vista SP2 (WDDM 1.0)',
+        strict_os_version_always=True,
+    ),
+    'viogpu3d_vista_sys': RoleSpec(
+        name='viogpu3d_vista_sys',
+        default_arch=None,
+        allowed_dlls=frozenset(('ntoskrnl.exe', 'hal.dll')),
+        allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_NATIVE,)),
+        max_subsys_version=MAX_VISTA_SUBSYSTEM_VERSION,
+        max_os_version=MAX_VISTA_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_VISTA_SYMBOLS,
+        target_label='Windows Vista SP2 (WDDM 1.0)',
+        strict_os_version_always=True,
+        require_nonzero_checksum=True,
+        require_nonempty_imports=True,
+    ),
+    'viogpuap_vista': RoleSpec(
+        name='viogpuap_vista',
+        default_arch=None,
+        allowed_dlls=frozenset(('kernel32.dll', 'user32.dll', 'gdi32.dll')),
+        max_subsys_version=MAX_VISTA_SUBSYSTEM_VERSION,
+        max_os_version=MAX_VISTA_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_VISTA_SYMBOLS,
+        target_label='Windows Vista SP2',
+        strict_os_version_always=True,
+    ),
+    'vgpusrv_vista': RoleSpec(
+        name='vgpusrv_vista',
+        default_arch=None,
+        allowed_dlls=frozenset(('kernel32.dll', 'advapi32.dll', 'userenv.dll', 'wtsapi32.dll')),
+        max_subsys_version=MAX_VISTA_SUBSYSTEM_VERSION,
+        max_os_version=MAX_VISTA_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_VISTA_SYMBOLS,
+        target_label='Windows Vista SP2',
+        strict_os_version_always=True,
     ),
     'viogpu3d_sys': RoleSpec(
         name='viogpu3d_sys',
@@ -376,6 +458,16 @@ ISO_STAGING_PE_MAP: dict[str, tuple[str, str]] = {
     'drivers/viogpu3d-x86/viogpu3d.sys': ('viogpu3d_sys', 'x86'),
     'drivers/viogpu3d-x86/vgpusrv.exe': ('vgpusrv', 'x86'),
     'drivers/viogpu3d-x86/viogpuap.exe': ('viogpuap', 'x86'),
+    # Vista / Server 2008 WDDM 1.0 track (strict NT 6.0)
+    'drivers/vista-x64/neptune_umd.dll': ('neptune_umd_vista', 'x64'),
+    'drivers/vista-x64/neptune_umd_x86.dll': ('neptune_umd_vista_x86', 'x86'),
+    'drivers/vista-x64/viogpu3d.sys': ('viogpu3d_vista_sys', 'x64'),
+    'drivers/vista-x64/vgpusrv.exe': ('vgpusrv_vista', 'x64'),
+    'drivers/vista-x64/viogpuap.exe': ('viogpuap_vista', 'x64'),
+    'drivers/vista-x86/neptune_umd.dll': ('neptune_umd_vista_x86', 'x86'),
+    'drivers/vista-x86/viogpu3d.sys': ('viogpu3d_vista_sys', 'x86'),
+    'drivers/vista-x86/vgpusrv.exe': ('vgpusrv_vista', 'x86'),
+    'drivers/vista-x86/viogpuap.exe': ('viogpuap_vista', 'x86'),
     # Win8.0/8.1 WDDM 1.2/1.3 track
     'drivers/wddm-win8-x64/neptune_umd.dll': ('neptune_umd', 'x64'),
     'drivers/wddm-win8-x64/neptune_umd_x86.dll': ('neptune_umd_x86', 'x86'),

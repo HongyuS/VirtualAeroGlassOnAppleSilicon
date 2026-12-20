@@ -85,8 +85,22 @@ int main(int argc, const char *argv[]) {
         NSArray<VIMWindowsUpdateEntry *> *w7rtm = [VIMWindowsUpdateCatalog entriesForGuest:@"win7" arch:@"x64" build:7600 catalogURL:realCatalogURL error:&err];
         EXPECT(w7rtm.count == 0 && !err, "Win7 RTM 7600 returns 0 updates (strict SP1 guard)");
 
-        NSArray<VIMWindowsUpdateEntry *> *vista = [VIMWindowsUpdateCatalog entriesForGuest:@"vista" arch:@"x64" build:6002 catalogURL:realCatalogURL error:&err];
-        EXPECT(vista.count == 0 && !err, "Vista KB4019276 remains disabled");
+        NSArray<VIMWindowsUpdateEntry *> *vistaRTM = [VIMWindowsUpdateCatalog entriesForGuest:@"vista" arch:@"x64" build:6000 catalogURL:realCatalogURL error:&err];
+        EXPECT(vistaRTM.count == 0 && !err, "Vista RTM 6000 returns 0 updates (strict SP2 guard)");
+        NSArray<VIMWindowsUpdateEntry *> *vistaSP1 = [VIMWindowsUpdateCatalog entriesForGuest:@"vista" arch:@"x64" build:6001 catalogURL:realCatalogURL error:&err];
+        EXPECT(vistaSP1.count == 0 && !err, "Vista SP1 6001 returns 0 updates (strict SP2 guard)");
+
+        NSArray<VIMWindowsUpdateEntry *> *vistaX64 = [VIMWindowsUpdateCatalog entriesForGuest:@"vista" arch:@"x64" build:6002 catalogURL:realCatalogURL error:&err];
+        EXPECT(vistaX64.count == 6 && !err, "Vista SP2 x64 returns 6 locked updates");
+        EXPECT([vistaX64[0].kb isEqualToString:@"KB971512"] && vistaX64[0].requiredForPlatformUpdate, "Vista order 1 is KB971512");
+        EXPECT([vistaX64[1].kb isEqualToString:@"KB971513"] && vistaX64[1].requiredForPlatformUpdate, "Vista order 2 is KB971513");
+        EXPECT([vistaX64[2].kb isEqualToString:@"KB971514"] && vistaX64[2].requiredForPlatformUpdate, "Vista order 3 is KB971514");
+        EXPECT([vistaX64[3].kb isEqualToString:@"KB960362"] && vistaX64[3].requiredForPlatformUpdate, "Vista order 4 is KB960362");
+        EXPECT([vistaX64[4].kb isEqualToString:@"KB2117917"] && vistaX64[4].requiredForPlatformUpdate, "Vista order 5 is KB2117917 (after KB971512)");
+        EXPECT([vistaX64[5].kb isEqualToString:@"KB4019276"] && vistaX64[5].requiredForModernHTTPS, "Vista order 6 is KB4019276");
+
+        NSArray<VIMWindowsUpdateEntry *> *vistaX86 = [VIMWindowsUpdateCatalog entriesForGuest:@"vista" arch:@"x86" build:6002 catalogURL:realCatalogURL error:&err];
+        EXPECT(vistaX86.count == 6 && !err, "Vista SP2 x86 returns 6 locked updates");
 
         NSArray<VIMWindowsUpdateEntry *> *win10 = [VIMWindowsUpdateCatalog entriesForGuest:@"win10" arch:@"x64" build:19045 catalogURL:realCatalogURL error:&err];
         EXPECT(win10.count == 0 && !err, "Win10 returns 0 updates");
@@ -197,58 +211,160 @@ class TestWindowsUpdatesCatalogAndCache(unittest.TestCase):
         self.assertEqual(data["allowedDownloadHosts"], ["download.windowsupdate.com", "update.microsoft.com"])
 
         expected = {
-            ("x64", "KB4490628"): (
+            ("win7", "x64", "KB4490628"): (
+                7601,
                 1,
                 "e45cd0f7-e37e-405e-8204-ade6d492b713",
                 "01_KB4490628_x64.msu",
                 9543846,
                 "8075f6d889bcb27be6f52ed47081675e5bb8a5390f2f5bfe4ec27a2bb70cbf5e",
             ),
-            ("x86", "KB4490628"): (
+            ("win7", "x86", "KB4490628"): (
+                7601,
                 1,
                 "71c7172c-f6ea-493d-ab74-65d2548e834b",
                 "01_KB4490628_x86.msu",
                 4217422,
                 "b86849fda570f906012992a033f6342373c00a3b3ec0089780eabb084a9a0182",
             ),
-            ("x64", "KB4474419"): (
+            ("win7", "x64", "KB4474419"): (
+                7601,
                 2,
                 "38222b3b-2bd2-4269-880d-35feddf42984",
                 "02_KB4474419_x64.msu",
                 55853327,
                 "99312df792b376f02e25607d2eb3355725c47d124d8da253193195515fe90213",
             ),
-            ("x86", "KB4474419"): (
+            ("win7", "x86", "KB4474419"): (
+                7601,
                 2,
                 "3589375e-8147-4d21-b3ad-fc27bd126d6c",
                 "02_KB4474419_x86.msu",
                 35919018,
                 "8cf49fc7ac61e0b217859313a96337b149ab41b3307eb0d9529615142ea34c6c",
             ),
-            ("x64", "KB3140245"): (
+            ("win7", "x64", "KB3140245"): (
+                7601,
                 3,
                 "15561620-b712-4a0e-8de8-f0c27b3a007a",
                 "03_KB3140245_x64.msu",
                 815493,
                 "bc35e63a125eb2dce45971bedc7ef8a78706b7e26286aed0cf664999ad833eda",
             ),
-            ("x86", "KB3140245"): (
+            ("win7", "x86", "KB3140245"): (
+                7601,
                 3,
                 "fa9ed8cd-16b9-4d90-af7d-98147a3700c9",
                 "03_KB3140245_x86.msu",
                 497084,
                 "0b08390e2f2b12e4e89af45829c0645081920fb93abe604d6d850a1f0a92be43",
             ),
+            ("vista", "x64", "KB971512"): (
+                6002,
+                1,
+                "eb9cd2f0-8acd-4d58-b4ba-f3fc808b9153",
+                "01_KB971512_x64.msu",
+                9848595,
+                "05127e5cef082bad20cfdb9e87ebe89b6285dbc0ec43e7a6fb36a4b294ce0722",
+            ),
+            ("vista", "x86", "KB971512"): (
+                6002,
+                1,
+                "93d66dd9-6e5f-471f-b35f-0fc869b7264c",
+                "01_KB971512_x86.msu",
+                4814058,
+                "ebfae656dc0936ed003ac0c2ea9b0b0dd1810558ff32c61a0952e92e6bf9c3d1",
+            ),
+            ("vista", "x64", "KB971513"): (
+                6002,
+                2,
+                "0540932e-d75f-4838-8afc-34a58abe94fb",
+                "02_KB971513_x64.msu",
+                1144639,
+                "997a761233d9da2c42379914302b3bf13d911bcdaee1a9845f01769b28353fa6",
+            ),
+            ("vista", "x86", "KB971513"): (
+                6002,
+                2,
+                "26d61861-88ea-4500-ae7f-d20c22e8dad5",
+                "02_KB971513_x86.msu",
+                786959,
+                "c5cadf73852e0341bbd04c66607b5eceb16a4082dcf5982fd2d37f3512aca627",
+            ),
+            ("vista", "x64", "KB971514"): (
+                6002,
+                3,
+                "e7fe0e7f-d601-4723-90d8-2335866fe48f",
+                "03_KB971514_x64.msu",
+                4209272,
+                "1bff91b42c6fa0967fd5c4ad3ebffcd41787bb71c9f1c0499c3916021a4e8829",
+            ),
+            ("vista", "x86", "KB971514"): (
+                6002,
+                3,
+                "9fe48d6f-32f6-4513-9268-db140fb24cf6",
+                "03_KB971514_x86.msu",
+                3133664,
+                "619040996ca26c729a3f12b929751189b759cefcbac774e41f6e1e4c6dae7fd9",
+            ),
+            ("vista", "x64", "KB960362"): (
+                6002,
+                4,
+                "e1f34933-4692-4d58-9194-32a7719969dd",
+                "04_KB960362_x64.msu",
+                3139588,
+                "3896afe514e94b55ff2d4220ab8352ce2e97543bbb60dee2c2c61a9ec97b06a4",
+            ),
+            ("vista", "x86", "KB960362"): (
+                6002,
+                4,
+                "b51a9d97-c160-4ca3-a2b7-cdd60fbb886b",
+                "04_KB960362_x86.msu",
+                2069621,
+                "92905c2afecfb7c254b7bfb46f4cc72d969adfa7a294b1ed37f70de991784830",
+            ),
+            ("vista", "x64", "KB2117917"): (
+                6002,
+                5,
+                "c8530ea4-1d96-4c2e-ac2b-2617ff1f10a6",
+                "05_KB2117917_x64.msu",
+                13354378,
+                "f188b7ccb72fcd45a96bf8487e1d5e683bf7a7379e6491adb61398972ff9548c",
+            ),
+            ("vista", "x86", "KB2117917"): (
+                6002,
+                5,
+                "3ba2d1dd-68ad-4594-9449-c13a6cdb347a",
+                "05_KB2117917_x86.msu",
+                6284817,
+                "eaf649252e2d784f994236fc413356bd433798599b924a7c07645cb050a513fa",
+            ),
+            ("vista", "x64", "KB4019276"): (
+                6002,
+                6,
+                "3553152c-29b2-429b-9aa5-44b615140cf0",
+                "06_KB4019276_x64.msu",
+                11242447,
+                "ad5e2dd7faf20cf939a885b23bff3c4ccc44127e959f1f39753babe36e68dc67",
+            ),
+            ("vista", "x86", "KB4019276"): (
+                6002,
+                6,
+                "0ef32cde-6b2c-45f5-bb74-124c37f59706",
+                "06_KB4019276_x86.msu",
+                8877139,
+                "494aefc106d46802bee70260e63815ad6d55ccbb3a855c4981c36258ae3df370",
+            ),
         }
 
         enabled_entries = [e for e in data["entries"] if e.get("enabled")]
-        self.assertEqual(len(enabled_entries), 6)
+        self.assertEqual(len(enabled_entries), 18)
         for entry in enabled_entries:
-            key = (entry["arch"], entry["kb"])
+            key = (entry["guest"], entry["arch"], entry["kb"])
             self.assertIn(key, expected)
-            order, uid, iso_name, nbytes, sha = expected[key]
-            self.assertEqual(entry["minBuild"], 7601)
-            self.assertEqual(entry["maxBuild"], 7601)
+            exp_build, order, uid, iso_name, nbytes, sha = expected[key]
+            self.assertEqual(entry["minBuild"], exp_build)
+            self.assertEqual(entry["maxBuild"], exp_build)
             self.assertEqual(entry["order"], order)
             self.assertEqual(entry["updateId"], uid)
             self.assertEqual(entry["isoFilename"], iso_name)
@@ -257,19 +373,19 @@ class TestWindowsUpdatesCatalogAndCache(unittest.TestCase):
             self.assertEqual(entry["sha256"], sha)
             self.assertTrue(vm_create.is_allowed_update_url(entry["url"]))
 
-        # Vista entries stay explicitly disabled without fabricated hashes.
         disabled = [e for e in data["entries"] if not e.get("enabled")]
-        self.assertEqual(len(disabled), 2)
-        for entry in disabled:
-            self.assertEqual(entry["guest"], "vista")
-            self.assertEqual(entry["kb"], "KB4019276")
-            self.assertEqual(entry["sha256"], "")
+        self.assertEqual(len(disabled), 0)
 
-        # Strict Win7 RTM (7600) vs SP1 (7601) filter parity.
+        # Strict Win7 RTM (7600) vs SP1 (7601) and Vista RTM/SP1 (6000/6001) vs SP2 (6002) filter parity.
         self.assertEqual(vm_create.matching_updates_for_guest("win7", "x64", 7600, CATALOG_JSON), [])
         self.assertEqual(len(vm_create.matching_updates_for_guest("win7", "x64", 7601, CATALOG_JSON)), 3)
         self.assertEqual(len(vm_create.matching_updates_for_guest("win7", "x86", 7601, CATALOG_JSON)), 3)
-        self.assertEqual(vm_create.matching_updates_for_guest("vista", "x64", 6002, CATALOG_JSON), [])
+        self.assertEqual(vm_create.matching_updates_for_guest("vista", "x64", 6000, CATALOG_JSON), [])
+        self.assertEqual(vm_create.matching_updates_for_guest("vista", "x64", 6001, CATALOG_JSON), [])
+        vista_x64 = vm_create.matching_updates_for_guest("vista", "x64", 6002, CATALOG_JSON)
+        self.assertEqual([e["kb"] for e in vista_x64], ["KB971512", "KB971513", "KB971514", "KB960362", "KB2117917", "KB4019276"])
+        vista_x86 = vm_create.matching_updates_for_guest("vista", "x86", 6002, CATALOG_JSON)
+        self.assertEqual([e["kb"] for e in vista_x86], ["KB971512", "KB971513", "KB971514", "KB960362", "KB2117917", "KB4019276"])
         self.assertEqual(vm_create.matching_updates_for_guest("win10", "x64", 19045, CATALOG_JSON), [])
 
     def test_objc_update_catalog_cache_seed_and_pure_msu_iso(self) -> None:
@@ -385,8 +501,10 @@ class TestWindowsUpdatesCatalogAndCache(unittest.TestCase):
                 self.assertIn("expand.exe", cmd_txt)
                 self.assertIn("-F:Windows*.cab", cmd_txt)
                 self.assertIn("dism.exe", cmd_txt)
+                self.assertIn("pkgmgr.exe", cmd_txt)
                 self.assertIn("Sysnative", cmd_txt)
                 self.assertIn("call :install_one", cmd_txt)
+                self.assertIn("call :install_cab", cmd_txt)
                 self.assertIn('if defined SUB if exist "%SUB%" rd /s /q "%SUB%"', cmd_txt)
                 self.assertNotIn("wusa.exe", cmd_txt.lower())
                 # Compliance red line: ZERO WinFsp or Guest Tools binaries in VAGWindowsUpdates.iso!

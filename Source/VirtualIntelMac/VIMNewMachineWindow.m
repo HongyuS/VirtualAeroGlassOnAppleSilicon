@@ -1321,10 +1321,9 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
             @"firmware": VIMLocalized(@"creation.info.firmware.bios-only", @"BIOS (SeaBIOS · MBR)"),
         },
         @"vista": @{
-            @"badge": VIMLocalized(@"creation.badge.experimental", @"Experimental"),
-            @"summary": VIMLocalized(@"creation.info.vista.summary", @"Classic Windows Vista (SP2 recommended). Early experimental support; Aero Glass and 3D acceleration are still under development."),
-            @"graphics": VIMLocalized(@"creation.info.vista.graphics", @"WDDM 1.0/1.1 (experimental)"),
-            @"display": VIMLocalized(@"creation.info.vista.display", @"1x default (optional 150% Retina · 60 Hz)"),
+            @"summary": VIMLocalized(@"creation.info.vista.summary", @"Classic Windows Vista SP2 (x64 or x86) with Aero Glass desktop, WDDM 1.0 3D acceleration, and DirectX 9–11 via Microsoft Platform Update."),
+            @"graphics": VIMLocalized(@"creation.info.vista.graphics", @"WDDM 1.0 · D3D9–11 (Metal 3)"),
+            @"display": VIMLocalized(@"creation.info.vista.display", @"1x default (optional 150% Retina + MetalFX · 60 Hz)"),
             @"firmware": VIMLocalized(@"creation.info.firmware.bios-only", @"BIOS (SeaBIOS · MBR)"),
         },
         @"win7": @{
@@ -1977,30 +1976,42 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         NSArray<VIMWindowsUpdateEntry *> *catEntries=[VIMWindowsUpdateCatalog entriesForGuest:guest arch:edArch build:edBuild catalogURL:nil error:nil];
         if(catEntries.count>0) {
             showUpdates=YES;
+            BOOL isVista=[guest isEqual:@"vista"];
             int64_t totalBytes=0;
             for(VIMWindowsUpdateEntry *e in catEntries)totalBytes+=e.bytes;
             NSString *sizeStr=[NSByteCountFormatter stringFromByteCount:totalBytes countStyle:NSByteCountFormatterCountStyleFile];
+            NSString *cachedTitleFmt=isVista
+                ?VIMLocalized(@"creation.vista-updates-cached-title", @"Windows Vista SP2 updates (%@)")
+                :VIMLocalized(@"creation.windows-updates-cached-title", @"Required Windows 7 updates (%@)");
+            NSString *downloadTitleFmt=isVista
+                ?VIMLocalized(@"creation.vista-updates-download-title", @"Download Windows Vista updates (%@)")
+                :VIMLocalized(@"creation.windows-updates-download-title", @"Download Windows 7 updates (%@)");
+            self.windowsUpdatesCheckbox.toolTip=isVista
+                ?VIMLocalized(@"creation.vista-updates-tooltip", @"Downloads official Windows Vista SP2 updates (Platform Update + TLS 1.2) from Microsoft into a local cache for offline reuse, enabling DirectX 11, Direct2D, and modern HTTPS.")
+                :VIMLocalized(@"creation.windows-updates-tooltip", @"Downloads official Windows 7 SP1 updates from Microsoft into a local cache for offline reuse, enabling fast shared folders and modern HTTPS.");
             NSString *cacheKey=[NSString stringWithFormat:@"%@|%@|%lu",guest,edArch,(unsigned long)edBuild];
             if([self.windowsUpdatesCacheKey isEqualToString:cacheKey]&&self.cachedWindowsUpdatesStatus) {
                 VIMWindowsUpdateCacheStatus *uStatus=self.cachedWindowsUpdatesStatus;
                 if(uStatus.allCached) {
-                    self.windowsUpdatesCheckbox.title=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-cached-title", @"Required Windows 7 updates (%@)"),sizeStr];
+                    self.windowsUpdatesCheckbox.title=[NSString stringWithFormat:cachedTitleFmt,sizeStr];
                     self.windowsUpdatesStatusLabel.stringValue=VIMLocalized(@"creation.windows-updates-cached-badge", @"Cached locally — ready offline");
                     self.windowsUpdatesStatusLabel.textColor=NSColor.systemGreenColor;
                     self.windowsUpdatesImportButton.hidden=YES;
                 } else {
-                    self.windowsUpdatesCheckbox.title=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-download-title", @"Download Windows 7 updates (%@)"),sizeStr];
+                    self.windowsUpdatesCheckbox.title=[NSString stringWithFormat:downloadTitleFmt,sizeStr];
                     if(uStatus.cachedCount>0) {
                         self.windowsUpdatesStatusLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-partial-badge", @"%lu of %lu cached · Saved for reuse"),(unsigned long)uStatus.cachedCount,(unsigned long)uStatus.totalCount];
                     } else {
-                        self.windowsUpdatesStatusLabel.stringValue=VIMLocalized(@"creation.windows-updates-download-badge", @"Saved for reuse · Enables fast shared folders");
+                        self.windowsUpdatesStatusLabel.stringValue=isVista
+                            ?VIMLocalized(@"creation.vista-updates-download-badge", @"Saved for reuse · Enables DirectX 11 & modern HTTPS")
+                            :VIMLocalized(@"creation.windows-updates-download-badge", @"Saved for reuse · Enables fast shared folders");
                     }
                     self.windowsUpdatesStatusLabel.textColor=NSColor.secondaryLabelColor;
                     self.windowsUpdatesImportButton.hidden=NO;
                 }
             } else {
-                // Verify 66 MB SHA-256 asynchronously off the main thread so UI never freezes.
-                self.windowsUpdatesCheckbox.title=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-download-title", @"Download Windows 7 updates (%@)"),sizeStr];
+                // Verify cached MSU SHA-256 asynchronously off the main thread so UI never freezes.
+                self.windowsUpdatesCheckbox.title=[NSString stringWithFormat:downloadTitleFmt,sizeStr];
                 self.windowsUpdatesStatusLabel.stringValue=VIMLocalized(@"creation.windows-updates-checking-badge", @"Checking local update cache…");
                 self.windowsUpdatesStatusLabel.textColor=NSColor.secondaryLabelColor;
                 self.windowsUpdatesImportButton.hidden=NO;
@@ -2024,17 +2035,21 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     [self automaticSetupChanged:nil];
 }
 - (void)importWindowsUpdatesForEntries:(NSArray<VIMWindowsUpdateEntry *> *)entries
+                                 guest:(NSString *)guest
                             completion:(void (^_Nullable)(NSUInteger importedCount))completion {
     if(!entries.count) {
         if(completion)completion(0);
         return;
     }
+    BOOL isVista=[guest isEqual:@"vista"];
     NSOpenPanel *panel=[NSOpenPanel openPanel];
     panel.canChooseDirectories=YES;
     panel.canChooseFiles=NO;
     panel.allowsMultipleSelection=NO;
     panel.prompt=VIMLocalized(@"creation.windows-updates-import-prompt", @"Import");
-    panel.message=VIMLocalized(@"creation.windows-updates-import-message", @"Choose a folder containing downloaded Windows 7 SP1 update (.msu) files. Verified files will be saved to your local cache for offline reuse.");
+    panel.message=isVista
+        ?VIMLocalized(@"creation.vista-updates-import-message", @"Choose a folder containing downloaded Windows Vista SP2 update (.msu) files. Verified files will be saved to your local cache for offline reuse.")
+        :VIMLocalized(@"creation.windows-updates-import-message", @"Choose a folder containing downloaded Windows 7 SP1 update (.msu) files. Verified files will be saved to your local cache for offline reuse.");
     __weak VIMNewMachineWindow *weakSelf=self;
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
         if(response!=NSModalResponseOK||!panel.URL) {
@@ -2060,7 +2075,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                 if(imported==0) {
                     NSAlert *alert=[NSAlert new];
                     alert.messageText=VIMLocalized(@"creation.windows-updates-import-none-title", @"No Matching Updates Found");
-                    alert.informativeText=impErr?[VIMWindowsUpdateCatalog userFriendlyReasonForError:impErr]:VIMLocalized(@"creation.windows-updates-import-none-detail", @"No verified Windows 7 SP1 update (.msu) files were found in the selected folder.");
+                    NSString *noMatchDefault=isVista
+                        ?VIMLocalized(@"creation.vista-updates-import-none-detail", @"No verified Windows Vista SP2 update (.msu) files were found in the selected folder.")
+                        :VIMLocalized(@"creation.windows-updates-import-none-detail", @"No verified Windows 7 SP1 update (.msu) files were found in the selected folder.");
+                    alert.informativeText=impErr?[VIMWindowsUpdateCatalog userFriendlyReasonForError:impErr]:noMatchDefault;
                     [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
                     VIMPresentAlert(alert,live.window,^(NSModalResponse r){
                         (void)r;
@@ -2082,7 +2100,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     NSString *edArch=ed[@"Arch"]?:@"x64";
     NSUInteger edBuild=[ed[@"Build"] unsignedIntegerValue]?:VIMWindowsResolveNTVersion(guest,[self effectiveWindowsSeedConfigForGuest:guest]).build;
     NSArray<VIMWindowsUpdateEntry *> *entries=[VIMWindowsUpdateCatalog entriesForGuest:guest arch:edArch build:edBuild catalogURL:nil error:nil];
-    [self importWindowsUpdatesForEntries:entries completion:nil];
+    [self importWindowsUpdatesForEntries:entries guest:guest completion:nil];
 }
 - (void)cancelWindowsUpdatesDownload:(id)sender {
     (void)sender;
@@ -2400,6 +2418,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         NSUInteger edBuild=[selectedEd[@"Build"] unsignedIntegerValue]?:VIMWindowsResolveNTVersion(guest,createOptions).build;
         NSArray<VIMWindowsUpdateEntry *> *uEntries=[VIMWindowsUpdateCatalog entriesForGuest:guest arch:edArch build:edBuild catalogURL:nil error:nil];
         if(uEntries.count>0) {
+            BOOL isVista=[guest isEqual:@"vista"];
             self.creating=YES;
             setControlsEnabled(NO);
             self.windowsUpdatesCancelButton.hidden=NO;
@@ -2407,7 +2426,9 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
             self.configurationProgress.minValue=0;
             self.configurationProgress.maxValue=1;
             self.configurationProgress.doubleValue=0;
-            self.configurationStatus.stringValue=VIMLocalized(@"creation.windows-updates-downloading", @"Preparing Windows 7 updates…");
+            self.configurationStatus.stringValue=isVista
+                ?VIMLocalized(@"creation.vista-updates-downloading", @"Preparing Windows Vista updates…")
+                :VIMLocalized(@"creation.windows-updates-downloading", @"Preparing Windows 7 updates…");
             self.configurationProgressStack.hidden=NO;
             __weak typeof(self) weakSelf=self;
             self.windowsUpdatesDownloadHandle=[VIMWindowsUpdateCatalog ensureEntriesCached:uEntries cacheDirectory:nil statusProgress:^(VIMWindowsUpdateProgress *st){
@@ -2442,8 +2463,13 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                     ?[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-failed-saved-partial", @"%lu of %lu updates were saved, so retrying will resume where it left off."), (unsigned long)savedCount, (unsigned long)totalCount]
                     :VIMLocalized(@"creation.windows-updates-failed-saved-generic", @"Completed files are saved automatically, so retrying picks up where it left off.");
                 NSAlert *alert=[NSAlert new];
-                alert.messageText=VIMLocalized(@"creation.windows-updates-failed-title", @"Couldn’t Download Windows 7 Updates");
-                alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-failed-detail", @"%@ %@\n\nIf you continue without updates, shared folders will use compatibility mode and you can update anytime later."),reason,resumeNote];
+                alert.messageText=isVista
+                    ?VIMLocalized(@"creation.vista-updates-failed-title", @"Couldn’t Download Windows Vista Updates")
+                    :VIMLocalized(@"creation.windows-updates-failed-title", @"Couldn’t Download Windows 7 Updates");
+                NSString *detailFmt=isVista
+                    ?VIMLocalized(@"creation.vista-updates-failed-detail", @"%@ %@\n\nIf you continue without updates, DirectX 11 and modern HTTPS won’t be enabled until you install them later.")
+                    :VIMLocalized(@"creation.windows-updates-failed-detail", @"%@ %@\n\nIf you continue without updates, shared folders will use compatibility mode and you can update anytime later.");
+                alert.informativeText=[NSString stringWithFormat:detailFmt,reason,resumeNote];
                 [alert addButtonWithTitle:VIMLocalized(@"creation.windows-updates-retry", @"Retry")];
                 [alert addButtonWithTitle:VIMLocalized(@"creation.windows-updates-import-local", @"Import Local Files…")];
                 [alert addButtonWithTitle:VIMLocalized(@"creation.windows-updates-continue-without", @"Continue Without Updates")];
@@ -2452,7 +2478,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                     if(resp==NSAlertFirstButtonReturn) {
                         [s createWindowsMachineWithGuest:guest installerISO:installerISO];
                     } else if(resp==NSAlertSecondButtonReturn) {
-                        [s importWindowsUpdatesForEntries:uEntries completion:^(NSUInteger importedCount){
+                        [s importWindowsUpdatesForEntries:uEntries guest:guest completion:^(NSUInteger importedCount){
                             if(importedCount>0) {
                                 [s createWindowsMachineWithGuest:guest installerISO:installerISO];
                             }

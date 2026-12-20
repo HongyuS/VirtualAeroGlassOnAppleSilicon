@@ -40,7 +40,7 @@ permissions:
 
 jobs:
   win7-drivers:
-    name: Build Multi-OS Windows Drivers & Agent (Win7/Win8/Win10/XP)
+    name: Build Multi-OS Windows Drivers & Agent (Vista/Win7/Win8/Win10/XP)
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -217,6 +217,8 @@ jobs:
 
           foreach ($req in @(
             (Join-Path $outDir 'build-manifest.json'),
+            (Join-Path $outDir "pkg$minor-vista\viogpu3d.cat"),
+            (Join-Path $outDir "pkg$minor-vista-x86\viogpu3d.cat"),
             (Join-Path $outDir "pkg$minor\viogpu3d.cat"),
             (Join-Path $outDir "pkg$minor-x86\viogpu3d.cat"),
             (Join-Path $outDir "pkg$minor-win8\viogpu3d.cat"),
@@ -261,13 +263,17 @@ jobs:
           path: out-win7
           retention-days: 14
 
-  macos-app-and-iso:
-    name: Build macOS App & Guest Tools ISO
+  macos-host-runtime-tests:
+    name: Build Host Runtime & Run Unit/HH Tests
     runs-on: ${{ inputs.macos_runner || 'xcode-27' }}
-    needs: win7-drivers
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
 
       - name: Select compatible Xcode toolchain (Xcode 26+)
         run: |
@@ -289,6 +295,37 @@ jobs:
         run: |
           brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb
 
+      - name: Compute host GPU & Zydis cache key
+        id: gpu-key
+        env:
+          RUNNER_LABEL: ${{ inputs.macos_runner || 'xcode-27' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import glob, hashlib, json, os, pathlib
+
+          h = hashlib.sha256()
+          manifest = json.loads(pathlib.Path("Source/vendor/upstream-sources.json").read_text(encoding="utf-8"))
+          host_keys = ("webkit_angle", "libepoxy", "dxmt", "d3dmetal_native", "virglrenderer", "zydis")
+          host_slice = {k: manifest[k] for k in host_keys if k in manifest}
+          h.update(json.dumps(host_slice, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+          inputs = [
+              "Source/scripts/build-host-runtime.py",
+              "Source/scripts/prepare-zydis.py",
+              *sorted(glob.glob("Source/vendor/patches/dxmt-*.patch")),
+              *sorted(glob.glob("Source/vendor/patches/d3dmetal-native-*.patch")),
+              *sorted(glob.glob("Source/vendor/patches/virglrenderer-*.patch")),
+          ]
+          for path_str in inputs:
+              p = pathlib.Path(path_str)
+              if p.is_file():
+                  h.update(b"\0" + path_str.encode("utf-8") + b"\0")
+                  h.update(p.read_bytes())
+
+          runner = os.environ.get("RUNNER_LABEL", "xcode-27")
+          print(f"key={runner}-gpu-host-{h.hexdigest()}")
+          PY
+
       - name: Cache host GPU runtime (ANGLE, libepoxy, DXMT, d3dmetal-native, virglrenderer)
         uses: actions/cache@v6
         with:
@@ -296,7 +333,7 @@ jobs:
             Source/Build/GPU-arm64
             Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
             Source/Build/Vendor-src/zydis
-          key: ${{ inputs.macos_runner || 'xcode-27' }}-gpu-${{ hashFiles('Source/vendor/upstream-sources.json', 'Source/scripts/build-host-runtime.py', 'Source/vendor/patches/dxmt-*.patch', 'Source/vendor/patches/d3dmetal-native-*.patch', 'Source/vendor/patches/virglrenderer-*.patch') }}
+          key: ${{ steps.gpu-key.outputs.key }}
 
       - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)
         run: |
@@ -312,7 +349,8 @@ jobs:
             Source/tests/test_windows_profiles.py \
             Source/tests/test_windows_updates_catalog.py \
             Source/tests/test_vag_vm_create.py \
-            Source/tests/test_vag_ctl.py
+            Source/tests/test_vag_ctl.py \
+            Source/tests/test_vim_display_metal.py
           ./Source/scripts/test-machine-configuration
 
           TMP_HH="$(mktemp -d "$RUNNER_TEMP/vag-hh-tests.XXXXXX")"
@@ -329,17 +367,222 @@ jobs:
             -DZYDIS_DISABLE_AVX512 -DZYDIS_DISABLE_KNC -DZYDIS_DISABLE_SEGMENT
           )
           SRCS=("$HH_C"/*.c "$HH_C/generated/zydis/src"/*.c)
-          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/stk-cache-store-invalidation.c "${SRCS[@]}" -o "$TMP_HH/stk-cache-store-invalidation"
+          mkdir -p "$TMP_HH/objs"
+          NPROC="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+          idx=0
+          objs=()
+          batch_pids=()
+          for src in "${SRCS[@]}"; do
+            obj="$TMP_HH/objs/hh_${idx}.o"
+            objs+=("$obj")
+            cc "${CFLAGS[@]}" -c "$src" -o "$obj" &
+            batch_pids+=($!)
+            idx=$((idx + 1))
+            if [ "${#batch_pids[@]}" -ge "$NPROC" ]; then
+              for pid in "${batch_pids[@]}"; do wait "$pid"; done
+              batch_pids=()
+            fi
+          done
+          for pid in "${batch_pids[@]}"; do wait "$pid"; done
+          ar rcs "$TMP_HH/libhh_test.a" "${objs[@]}"
+
+          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/stk-cache-store-invalidation.c "$TMP_HH/libhh_test.a" -o "$TMP_HH/stk-cache-store-invalidation"
           "$TMP_HH/stk-cache-store-invalidation"
-          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/reuse-dead-block-link.c "${SRCS[@]}" -o "$TMP_HH/reuse-dead-block-link"
+          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/reuse-dead-block-link.c "$TMP_HH/libhh_test.a" -o "$TMP_HH/reuse-dead-block-link"
           "$TMP_HH/reuse-dead-block-link"
-          cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/test-hash-tear-and-pt-class.c "${SRCS[@]}" -o "$TMP_HH/test-hash-tear-and-pt-class"
+          cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/test-hash-tear-and-pt-class.c "$TMP_HH/libhh_test.a" -o "$TMP_HH/test-hash-tear-and-pt-class"
           "$TMP_HH/test-hash-tear-and-pt-class"
-          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/pfn-fetch-cache-cow.c "${SRCS[@]}" -o "$TMP_HH/pfn-fetch-cache-cow"
+          cc "${CFLAGS[@]}" Source/HybridHypervisor/Tests/pfn-fetch-cache-cow.c "$TMP_HH/libhh_test.a" -o "$TMP_HH/pfn-fetch-cache-cow"
           "$TMP_HH/pfn-fetch-cache-cow"
-          cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/synic-stimer-hlt-race.c "${SRCS[@]}" -o "$TMP_HH/synic-stimer-hlt-race"
+          cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/synic-stimer-hlt-race.c "$TMP_HH/libhh_test.a" -o "$TMP_HH/synic-stimer-hlt-race"
           "$TMP_HH/synic-stimer-hlt-race"
           python3 Source/HybridHypervisor/Tests/test-pt-class-and-walk.py
+
+      - name: Package hermetic macOS host runtime archive
+        run: |
+          python3 - <<'PY'
+          from __future__ import annotations
+          import collections, os, pathlib, shutil, subprocess, tempfile
+
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          tar_path = runner_temp / "macos-runtime.tar.gz"
+          qemu_src = pathlib.Path("Source/Build/QEMU-arm64")
+          gpu_src = pathlib.Path("Source/Build/GPU-arm64")
+          angle_rel = pathlib.Path("ANGLE.xcarchive/Products/usr/local/lib")
+
+          with tempfile.TemporaryDirectory(prefix="vag-rt-stage-", dir=runner_temp) as tmp_str:
+              stage = pathlib.Path(tmp_str) / "stage"
+              q_dst = stage / "Source/Build/QEMU-arm64"
+              g_dst = stage / "Source/Build/GPU-arm64"
+              q_dst.mkdir(parents=True)
+              (g_dst / "libexec").mkdir(parents=True)
+              (g_dst / "lib").mkdir(parents=True)
+              (g_dst / angle_rel).mkdir(parents=True)
+
+              for name in ("qemu-system-x86_64", "qemu-img"):
+                  shutil.copy2(qemu_src / name, q_dst / name)
+              for sub in ("optionrom", "descriptors"):
+                  s = qemu_src / "pc-bios" / sub
+                  if s.is_dir():
+                      shutil.copytree(s, q_dst / "pc-bios" / sub)
+
+              shutil.copy2(gpu_src / "libexec/virgl_render_server", g_dst / "libexec/virgl_render_server")
+              gpu_libs = [
+                  gpu_src / "lib/libvirglrenderer.1.dylib",
+                  gpu_src / "lib/libdxmt-native.dylib",
+                  gpu_src / "lib/libd3dmetal-native.dylib",
+                  gpu_src / "lib/libepoxy.0.dylib",
+              ]
+              angle_libs = [
+                  gpu_src / angle_rel / "libEGL.dylib",
+                  gpu_src / angle_rel / "libGLESv2.dylib",
+              ]
+              staged: set[str] = set()
+              queue: collections.deque[pathlib.Path] = collections.deque([
+                  q_dst / "qemu-system-x86_64",
+                  q_dst / "qemu-img",
+                  g_dst / "libexec/virgl_render_server",
+              ])
+              for lib in gpu_libs:
+                  shutil.copy2(lib.resolve(), g_dst / "lib" / lib.name)
+                  staged.add(lib.name)
+                  queue.append(lib.resolve())
+              for lib in angle_libs:
+                  shutil.copy2(lib.resolve(), g_dst / angle_rel / lib.name)
+                  staged.add(lib.name)
+                  queue.append(lib.resolve())
+
+              search_dirs = [gpu_src / "lib", gpu_src / angle_rel]
+              seen_paths: set[pathlib.Path] = set()
+
+              def resolve_dep(dep: str, requester: pathlib.Path) -> pathlib.Path | None:
+                  if dep.startswith(("/System/Library/", "/usr/lib/")):
+                      return None
+                  if dep.startswith("@rpath/"):
+                      name = dep[7:]
+                      for d in [requester.parent, *search_dirs]:
+                          c = d / name
+                          if c.exists():
+                              return c.resolve()
+                      return None
+                  if dep.startswith("@loader_path/"):
+                      c = requester.parent / dep[13:]
+                      return c.resolve() if c.exists() else None
+                  p = pathlib.Path(dep)
+                  if p.exists():
+                      return p.resolve()
+                  for d in search_dirs:
+                      c = d / p.name
+                      if c.exists():
+                          return c.resolve()
+                  return None
+
+              def drain_queue() -> None:
+                  while queue:
+                      cur = queue.popleft()
+                      rp = cur.resolve()
+                      if rp in seen_paths:
+                          continue
+                      seen_paths.add(rp)
+                      out = subprocess.check_output(["otool", "-L", str(rp)], text=True)
+                      for idx, line in enumerate(out.splitlines()):
+                          if idx == 0 or not line.strip():
+                              continue
+                          dep = line.strip().split(" (", 1)[0]
+                          if dep.startswith(("/System/Library/", "/usr/lib/")):
+                              continue
+                          dep_name = pathlib.Path(dep).name
+                          if dep_name in staged:
+                              continue
+                          res = resolve_dep(dep, rp)
+                          if not res:
+                              raise RuntimeError(f"Cannot resolve non-system dependency {dep} for {rp}")
+                          shutil.copy2(res, g_dst / "lib" / dep_name)
+                          staged.add(dep_name)
+                          queue.append(res)
+
+              drain_queue()
+
+              # Bundle libSDL3 when Homebrew sdl2-compat dlopen()s @loader_path/libSDL3.dylib
+              needs_sdl3 = any(
+                  n.startswith("libSDL2")
+                  and (g_dst / "lib" / n).is_file()
+                  and b"libSDL3.dylib" in (g_dst / "lib" / n).read_bytes()
+                  for n in list(staged)
+              )
+              if needs_sdl3:
+                  sdl3_found = None
+                  for cand_name in ("libSDL3.0.dylib", "libSDL3.dylib"):
+                      for cand_dir in (
+                          *search_dirs,
+                          pathlib.Path("/opt/homebrew/opt/sdl3/lib"),
+                          pathlib.Path("/opt/homebrew/lib"),
+                          pathlib.Path("/usr/local/opt/sdl3/lib"),
+                          pathlib.Path("/usr/local/lib"),
+                      ):
+                          cand = cand_dir / cand_name
+                          if cand.exists():
+                              sdl3_found = cand.resolve()
+                              break
+                      if sdl3_found:
+                          break
+                  if not sdl3_found:
+                      raise FileNotFoundError("sdl2-compat requires libSDL3.dylib, but libSDL3 was not found")
+                  shutil.copy2(sdl3_found, g_dst / "lib" / sdl3_found.name)
+                  staged.add(sdl3_found.name)
+                  queue.append(sdl3_found)
+                  drain_queue()
+
+              subprocess.run(["tar", "-czf", str(tar_path), "-C", str(stage), "Source"], check=True)
+              print(f"Packaged hermetic macOS host runtime ({len(staged)} dylibs, {tar_path.stat().st_size / (1024 * 1024):.1f} MiB): {tar_path}")
+          PY
+
+      - name: Upload macOS host runtime artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vag-macos-runtime
+          path: ${{ runner.temp }}/macos-runtime.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  macos-app-and-iso:
+    name: Build macOS App & Guest Tools ISO
+    runs-on: ${{ inputs.macos_runner || 'xcode-27' }}
+    needs: [win7-drivers, macos-host-runtime-tests]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Select compatible Xcode toolchain (Xcode 26+)
+        run: |
+          ACTIVE_MAJOR="$(xcodebuild -version | awk '/^Xcode / {split($2, v, "."); print v[1]}')"
+          echo "Active Xcode: $(xcodebuild -version | tr '\n' ' ') (SDK $(xcrun --show-sdk-version))"
+          if [ "${ACTIVE_MAJOR:-0}" -lt 26 ]; then
+            XCODE26="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' | sort -V | tail -n 1)"
+            if [ -n "$XCODE26" ]; then
+              echo "Switching developer directory to $XCODE26 (MACOSX_DEPLOYMENT_TARGET=26.0 requires Xcode 26+)"
+              sudo xcode-select -s "$XCODE26/Contents/Developer"
+              echo "Selected Xcode: $(xcodebuild -version | tr '\n' ' ') (SDK $(xcrun --show-sdk-version))"
+            else
+              echo "Error: Xcode 26 or newer is required, found Xcode ${ACTIVE_MAJOR:-unknown}" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Download macOS host runtime artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: vag-macos-runtime
+          path: ${{ runner.temp }}/macos-runtime
+
+      - name: Extract macOS host runtime archive
+        run: |
+          tar -xzf "$RUNNER_TEMP/macos-runtime/macos-runtime.tar.gz"
 
       - name: Download Windows driver package artifact
         uses: actions/download-artifact@v8

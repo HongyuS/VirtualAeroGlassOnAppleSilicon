@@ -26,6 +26,7 @@ extern NSString *const VIMWindowsUpdateSummaryReasonKey;
 @property(nonatomic, readonly, copy) NSString *url;
 @property(nonatomic, readonly) BOOL requiredForVirtioFS;
 @property(nonatomic, readonly) BOOL requiredForModernHTTPS;
+@property(nonatomic, readonly) BOOL requiredForPlatformUpdate;
 @end
 
 /// Snapshot of local UpdatesCache readiness for a guest/arch/build tuple.

@@ -3676,6 +3676,533 @@
         }
       }
     },
+    "creation.vista-updates-cached-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Vista SP2 updates (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Vista SP2 更新（%@）"
+          }
+        }
+      }
+    },
+    "creation.vista-updates-download-badge" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved for reuse · Enables DirectX 11 & modern HTTPS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缓存后可离线复用 · 启用 DirectX 11 与现代 HTTPS"
+          }
+        }
+      }
+    },
+    "creation.vista-updates-download-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download Windows Vista updates (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载 Windows Vista 更新（%@）"
+          }
+        }
+      }
+    },
+    "creation.vista-updates-downloading" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing Windows Vista updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备 Windows Vista 更新…"
+          }
+        }
+      }
+    },
+    "creation.vista-updates-failed-detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ %@\n\nIf you continue without updates, DirectX 11 and modern HTTPS won’t be enabled until you install them later."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ %@\n\n如果不安装更新并继续，在您稍后安装这些更新之前将不会启用 DirectX 11 与现代 HTTPS。"
+          }
+        }
+      }
+    },
+    "creation.vista-updates-failed-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t Download Windows Vista Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法下载 Windows Vista 更新"
+          }
+        }
+      }
+    },
+    "creation.vista-updates-import-message" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a folder containing downloaded Windows Vista SP2 update (.msu) files. Verified files will be saved to your local cache for offline reuse."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择包含已下载的 Windows Vista SP2 更新（.msu）文件的文件夹。校验通过的文件将保存到本地缓存以供离线复用。"
+          }
+        }
+      }
+    },
+    "creation.vista-updates-import-none-detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No verified Windows Vista SP2 update (.msu) files were found in the selected folder."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所选文件夹中未找到校验通过的 Windows Vista SP2 更新（.msu）文件。"
+          }
+        }
+      }
+    },
+    "creation.vista-updates-tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads official Windows Vista SP2 updates (Platform Update + TLS 1.2) from Microsoft into a local cache for offline reuse, enabling DirectX 11, Direct2D, and modern HTTPS."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从微软官方下载 Windows Vista SP2 更新（平台更新与 TLS 1.2）并缓存到本地以供离线复用，用于启用 DirectX 11、Direct2D 与现代 HTTPS。"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-cached-badge" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cached locally — ready offline"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已本地缓存 — 可离线使用"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-cached-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Required Windows 7 updates (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "必需的 Windows 7 更新（%@）"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-checking-badge" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking local update cache…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在检查本地更新缓存…"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-continue-without" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continue Without Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "跳过更新并继续"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-default" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download Windows 7 updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载 Windows 7 更新"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-download-badge" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved for reuse · Enables fast shared folders"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "缓存后可离线复用 · 启用高速共享文件夹"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-download-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download Windows 7 updates (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载 Windows 7 更新（%@）"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-downloading" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing Windows 7 updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备 Windows 7 更新…"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-failed-detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ %@\n\nIf you continue without updates, shared folders will use compatibility mode and you can update anytime later."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ %@\n\n如果不安装更新并继续，共享文件夹将使用兼容模式，您之后可以随时安装更新。"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-failed-saved-generic" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Completed files are saved automatically, so retrying picks up where it left off."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已完成的文件会自动保存，重试时将从断点继续。"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-failed-saved-partial" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu of %lu updates were saved, so retrying will resume where it left off."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保存 %lu/%lu 个更新，重试时将从断点继续。"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-failed-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t Download Windows 7 Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法下载 Windows 7 更新"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-import" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导入…"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-import-local" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import Local Files…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导入本地文件…"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-import-message" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a folder containing downloaded Windows 7 SP1 update (.msu) files. Verified files will be saved to your local cache for offline reuse."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择包含已下载的 Windows 7 SP1 更新（.msu）文件的文件夹。校验通过的文件将保存到本地缓存以供离线复用。"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-import-none-detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No verified Windows 7 SP1 update (.msu) files were found in the selected folder."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所选文件夹中未找到校验通过的 Windows 7 SP1 更新（.msu）文件。"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-import-none-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Matching Updates Found"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未找到匹配的更新"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-import-prompt" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导入"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-importing-badge" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verifying local update files…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在校验本地更新文件…"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-partial-badge" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu of %lu cached · Saved for reuse"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已缓存 %lu/%lu · 可离线复用"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-retry" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads official Windows 7 SP1 updates from Microsoft into a local cache for offline reuse, enabling fast shared folders and modern HTTPS."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从微软官方下载 Windows 7 SP1 更新并缓存到本地以供离线复用，用于启用高速共享文件夹和现代 HTTPS。"
+          }
+        }
+      }
+    },
     "creation.you-can-assign-between-1-and-ld-cores-to" : {
       "comment" : "VIMNewMachineWindow.m: You can assign between 1 and %ld cores to %@.",
       "extractionState" : "manual",
@@ -33471,13 +33998,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Classic Windows Vista (SP2 recommended). Early experimental support; Aero Glass and 3D acceleration are still under development."
+            "value" : "Classic Windows Vista SP2 (x64 or x86) with Aero Glass desktop, WDDM 1.0 3D acceleration, and DirectX 9–11 via Microsoft Platform Update."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "经典 Windows Vista（推荐 SP2）。当前为早期实验支持，Aero 毛玻璃与 3D 加速仍在完善中。"
+            "value" : "经典 Windows Vista SP2（x64 或 x86），支持 Aero 毛玻璃桌面、WDDM 1.0 3D 加速，并可通过微软平台更新支持 DirectX 9–11。"
           }
         }
       }
@@ -33488,13 +34015,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 1.0/1.1 (experimental)"
+            "value" : "WDDM 1.0 · D3D9–11 (Metal 3)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 1.0/1.1（实验性）"
+            "value" : "WDDM 1.0 · D3D9–11（Metal 3）"
           }
         }
       }
@@ -33505,13 +34032,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "1x default (optional 150% Retina · 60 Hz)"
+            "value" : "1x default (optional 150% Retina + MetalFX · 60 Hz)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认 1 倍缩放（可选 150% Retina · 60 Hz）"
+            "value" : "默认 1 倍缩放（可选 150% Retina + MetalFX · 60 Hz）"
           }
         }
       }

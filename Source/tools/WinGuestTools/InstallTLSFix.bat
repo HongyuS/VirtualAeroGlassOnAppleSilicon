@@ -107,12 +107,15 @@ reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v Se
 
 echo [3/4] Checking Windows TLS 1.2 prerequisite update status...
 set "WINHTTP_VER="
+set "SCHANNEL_VER="
 set "VER_VBS=%TEMP%\vag_ver_%RANDOM%_%RANDOM%.vbs"
 > "%VER_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
 >> "%VER_VBS%" echo If fso.FileExists(WScript.Arguments(0)) Then WScript.Echo fso.GetFileVersion(WScript.Arguments(0))
 for /f "usebackq delims=" %%I in (`cscript //nologo "%VER_VBS%" "%SystemRoot%\System32\winhttp.dll" 2^>nul`) do set "WINHTTP_VER=%%I"
+for /f "usebackq delims=" %%I in (`cscript //nologo "%VER_VBS%" "%SystemRoot%\System32\schannel.dll" 2^>nul`) do set "SCHANNEL_VER=%%I"
 if defined VER_VBS if exist "%VER_VBS%" del /f /q "%VER_VBS%" >nul 2>&1
 if defined WINHTTP_VER echo       winhttp.dll version: %WINHTTP_VER%
+if defined SCHANNEL_VER echo       schannel.dll version: %SCHANNEL_VER%
 
 set "KB_PRESENT=0"
 if "%WIN_VER%"=="6.1" goto :check_win7
@@ -139,8 +142,8 @@ goto :after_kb_check
 :check_vista
 reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages" 2>nul | findstr /I "KB4019276" >nul
 if not errorlevel 1 set "KB_PRESENT=1"
-if "%KB_PRESENT%"=="0" if defined WINHTTP_VER (
-    for /f "tokens=4 delims=." %%R in ("%WINHTTP_VER%") do (
+if "%KB_PRESENT%"=="0" if defined SCHANNEL_VER (
+    for /f "tokens=4 delims=." %%R in ("%SCHANNEL_VER%") do (
         if %%R GEQ 24088 set "KB_PRESENT=1"
     )
 )

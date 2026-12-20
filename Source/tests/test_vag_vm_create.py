@@ -607,11 +607,15 @@ class TestSyntheticMultilingualParsingAndXML(unittest.TestCase):
                     self.assertNotIn("HideOnlineAccountScreens", oobe_tags)
                     self.assertNotIn("HideLocalAccountScreen", oobe_tags)
                     self.assertIn("NetworkLocation", oobe_tags)
+                    self.assertIn("SkipMachineOOBE", oobe_tags)
+                    self.assertIn("SkipUserOOBE", oobe_tags)
                 elif bld < 10240:
                     self.assertIn("HideOEMRegistrationScreen", oobe_tags)
                     self.assertIn("HideOnlineAccountScreens", oobe_tags)
                     self.assertIn("HideLocalAccountScreen", oobe_tags)
                     self.assertIn("NetworkLocation", oobe_tags)
+                    self.assertNotIn("SkipUserOOBE", oobe_tags)
+                    self.assertNotIn("SkipMachineOOBE", oobe_tags)
                 else:
                     self.assertIn("HideOEMRegistrationScreen", oobe_tags)
                     self.assertIn("HideOnlineAccountScreens", oobe_tags)
@@ -644,8 +648,43 @@ class TestSyntheticMultilingualParsingAndXML(unittest.TestCase):
                 assert flc_el is not None and flc_el.text is not None
                 self.assertIn(r"%SystemDrive%\vag\express\post-install.cmd", flc_el.text)
                 self.assertNotIn(r"call %d:\express\post-install.cmd", flc_el.text)
+                rui_el = root.find(".//u:FirstLogonCommands/u:SynchronousCommand/u:RequiresUserInput", UNATTEND_NS)
+                if bld < 7600:
+                    self.assertIsNone(rui_el, "Vista (<7600) MUST omit Win7-only RequiresUserInput")
+                else:
+                    self.assertIsNotNone(rui_el)
+                    assert rui_el is not None
+                    self.assertEqual(rui_el.text, "false")
 
     def test_product_key_channel_and_override(self) -> None:
+        self.assertEqual(
+            cli.resolve_product_key("vista", "ultimate", "Retail", 0, None, build=6002),
+            "VMCB9-FDRV6-6CDQM-RV23K-RP8F7",
+        )
+        self.assertEqual(
+            cli.resolve_product_key("vista", "business", "Retail", 0, None, build=6002),
+            "4D2XH-PRBMM-8Q22B-K8BM3-MRW4W",
+        )
+        self.assertEqual(
+            cli.resolve_product_key("vista", "business", "Volume", 1, None, build=6002),
+            "YFKBB-PQJJV-G996G-VWGXY-2V3X8",
+        )
+        self.assertEqual(
+            cli.resolve_product_key("vista", "enterprise", "Volume", 1, None, build=6002),
+            "VKK3X-68KWM-X2YGT-QR4M6-4BWMV",
+        )
+        self.assertEqual(
+            cli.resolve_product_key("vista", "ServerStandard", "Retail", 0, None, build=6002, is_server=True),
+            "",
+        )
+        self.assertEqual(
+            cli.resolve_product_key("longhorn", "ultimate", "Retail", 0, None, build=5270),
+            "",
+        )
+        self.assertEqual(
+            cli.resolve_product_key("win7", "ultimate", "Retail", 0, None, build=7601),
+            "",
+        )
         self.assertEqual(
             cli.resolve_product_key("win10", "professional", "Volume", 1, None, build=19045),
             "W269N-WFGWX-YVC9B-4J6C9-T83GX",

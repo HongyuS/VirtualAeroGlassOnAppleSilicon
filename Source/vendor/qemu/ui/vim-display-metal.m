@@ -32,6 +32,12 @@ bool vim_metal_texture_copy_bgra(void *mtl_texture,
                                  uint32_t x, uint32_t y,
                                  uint32_t w, uint32_t h,
                                  void *dst, uint32_t dst_stride);
+bool vim_metal_encode_scanout(void *mtl_command_buffer,
+                              void *mtl_src_texture,
+                              uint32_t x, uint32_t y,
+                              uint32_t w, uint32_t h,
+                              void *mtl_dst_bgra_unorm,
+                              void *mtl_dst_bgra_srgb);
 bool vim_metal_surface_submit(void *mtl_texture,
                               uint32_t x, uint32_t y,
                               uint32_t w, uint32_t h,
@@ -61,6 +67,7 @@ struct VIMSurfaceReleaseMessage {
 typedef struct VIMSurfaceSlot {
     IOSurfaceRef surface;
     id<MTLTexture> texture;
+    id<MTLTexture> srgb_texture;
     id<MTLDevice> device;
     uint32_t width;
     uint32_t height;
@@ -86,7 +93,8 @@ static void *g_release_opaque;
 
 static id<MTLDevice> g_cached_device;
 static id<MTLCommandQueue> g_cached_queue;
-static id<MTLRenderPipelineState> g_rgba_swizzle_pipeline;
+static id<MTLRenderPipelineState> g_rgba_to_bgra_pipeline;
+static id<MTLRenderPipelineState> g_rgba_to_bgra_srgb_pipeline;
 static id<MTLTexture> g_cached_staging;
 static uint32_t g_cached_w, g_cached_h;
 static MTLPixelFormat g_cached_fmt;
@@ -327,9 +335,13 @@ static bool vim_ensure_metal_queue(id<MTLDevice> dev)
             [g_cached_queue release];
             g_cached_queue = nil;
         }
-        if (g_rgba_swizzle_pipeline) {
-            [g_rgba_swizzle_pipeline release];
-            g_rgba_swizzle_pipeline = nil;
+        if (g_rgba_to_bgra_pipeline) {
+            [g_rgba_to_bgra_pipeline release];
+            g_rgba_to_bgra_pipeline = nil;
+        }
+        if (g_rgba_to_bgra_srgb_pipeline) {
+            [g_rgba_to_bgra_srgb_pipeline release];
+            g_rgba_to_bgra_srgb_pipeline = nil;
         }
         if (g_cached_staging) {
             [g_cached_staging release];
@@ -343,39 +355,50 @@ static bool vim_ensure_metal_queue(id<MTLDevice> dev)
     return g_cached_queue != nil;
 }
 
-static id<MTLRenderPipelineState> vim_ensure_rgba_swizzle_pipeline(id<MTLDevice> dev)
+static id<MTLRenderPipelineState> vim_ensure_rgba_to_bgra_pipeline(id<MTLDevice> dev,
+                                                                   bool is_srgb)
 {
-    if (g_rgba_swizzle_pipeline && g_cached_device == dev) {
-        return g_rgba_swizzle_pipeline;
+    id<MTLRenderPipelineState> *slot =
+        is_srgb ? &g_rgba_to_bgra_srgb_pipeline : &g_rgba_to_bgra_pipeline;
+    if (*slot && g_cached_device == dev) {
+        return *slot;
     }
-    static NSString *const kSwizzleSrc =
+    /* Metal decodes MTLPixelFormatRGBA8Unorm(_sRGB) on texture::read() into
+     * semantic float4(R, G, B, A) and encodes float4(R, G, B, A) into the
+     * MTLPixelFormatBGRA8Unorm(_sRGB) render target's [B, G, R, A] byte order
+     * automatically. Do NOT swap .r and .b here (that double-swaps R and B!).
+     * This pass performs the RGBA8 -> BGRA8 format conversion, forces opaque
+     * alpha = 1.0, and uses a matching _sRGB render target view when the source
+     * is RGBA8Unorm_sRGB so sRGB bytes round-trip without double-gamma crush. */
+    static NSString *const kConvertSrc =
         @"#include <metal_stdlib>\n"
          "using namespace metal;\n"
          "struct VOut { float4 pos [[position]]; };\n"
-         "vertex VOut vim_swz_vs(uint vid [[vertex_id]]) {\n"
+         "vertex VOut vim_rgba_to_bgra_vs(uint vid [[vertex_id]]) {\n"
          "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
          "    VOut o; o.pos = float4(p, 0.0, 1.0); return o;\n"
          "}\n"
-         "fragment float4 vim_swz_fs(VOut in [[stage_in]],\n"
-         "                           texture2d<float> src [[texture(0)]],\n"
-         "                           constant uint2 &origin [[buffer(0)]]) {\n"
+         "fragment float4 vim_rgba_to_bgra_fs(VOut in [[stage_in]],\n"
+         "                                    texture2d<float> src [[texture(0)]],\n"
+         "                                    constant uint2 &origin [[buffer(0)]]) {\n"
          "    uint2 coord = origin + uint2(in.pos.xy);\n"
          "    float4 c = src.read(coord);\n"
-         "    return float4(c.b, c.g, c.r, 1.0);\n"
+         "    return float4(c.r, c.g, c.b, 1.0);\n"
          "}\n";
     NSError *err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:kSwizzleSrc options:nil error:&err];
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kConvertSrc options:nil error:&err];
     if (!lib) {
         return nil;
     }
-    id<MTLFunction> vs = [lib newFunctionWithName:@"vim_swz_vs"];
-    id<MTLFunction> fs = [lib newFunctionWithName:@"vim_swz_fs"];
+    id<MTLFunction> vs = [lib newFunctionWithName:@"vim_rgba_to_bgra_vs"];
+    id<MTLFunction> fs = [lib newFunctionWithName:@"vim_rgba_to_bgra_fs"];
     id<MTLRenderPipelineState> pipe = nil;
     if (vs && fs) {
         MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
         desc.vertexFunction = vs;
         desc.fragmentFunction = fs;
-        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        desc.colorAttachments[0].pixelFormat =
+            is_srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
         pipe = [dev newRenderPipelineStateWithDescriptor:desc error:&err];
         [desc release];
     }
@@ -383,17 +406,24 @@ static id<MTLRenderPipelineState> vim_ensure_rgba_swizzle_pipeline(id<MTLDevice>
     [fs release];
     [lib release];
     if (pipe) {
-        g_rgba_swizzle_pipeline = pipe;
+        if (*slot) {
+            [*slot release];
+        }
+        *slot = pipe;
     }
-    return g_rgba_swizzle_pipeline;
+    return *slot;
 }
 
 static bool vim_slot_ensure_surface(VIMSurfaceSlot *slot, id<MTLDevice> dev,
                                     uint32_t w, uint32_t h)
 {
-    if (slot->surface && slot->texture && slot->device == dev &&
-        slot->width == w && slot->height == h) {
+    if (slot->surface && slot->texture && slot->srgb_texture &&
+        slot->device == dev && slot->width == w && slot->height == h) {
         return true;
+    }
+    if (slot->srgb_texture) {
+        [slot->srgb_texture release];
+        slot->srgb_texture = nil;
     }
     if (slot->texture) {
         [slot->texture release];
@@ -461,19 +491,103 @@ static bool vim_slot_ensure_surface(VIMSurfaceSlot *slot, id<MTLDevice> dev,
                                     height:h
                                  mipmapped:NO];
     desc.storageMode = MTLStorageModeShared;
-    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+                 MTLTextureUsagePixelFormatView;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:surf plane:0];
     if (!tex) {
+        CFRelease(surf);
+        return false;
+    }
+    id<MTLTexture> srgb_tex = [tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    if (!srgb_tex) {
+        [tex release];
         CFRelease(surf);
         return false;
     }
 
     slot->surface = surf;
     slot->texture = tex;
+    slot->srgb_texture = srgb_tex;
     slot->device = dev;
     slot->width = w;
     slot->height = h;
     return true;
+}
+
+bool vim_metal_encode_scanout(void *mtl_command_buffer,
+                              void *mtl_src_texture,
+                              uint32_t x, uint32_t y,
+                              uint32_t w, uint32_t h,
+                              void *mtl_dst_bgra_unorm,
+                              void *mtl_dst_bgra_srgb)
+{
+    if (!mtl_command_buffer || !mtl_src_texture || w == 0 || h == 0) {
+        return false;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = (id<MTLCommandBuffer>)mtl_command_buffer;
+        id<MTLTexture> src_tex = (id<MTLTexture>)mtl_src_texture;
+        if (x > src_tex.width || y > src_tex.height ||
+            w > src_tex.width - x || h > src_tex.height - y) {
+            return false;
+        }
+        MTLPixelFormat fmt = src_tex.pixelFormat;
+        bool is_bgra = (fmt == MTLPixelFormatBGRA8Unorm || fmt == MTLPixelFormatBGRA8Unorm_sRGB);
+        bool is_rgba = (fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatRGBA8Unorm_sRGB);
+        if (!is_bgra && !is_rgba) {
+            return false;
+        }
+        bool is_srgb = (fmt == MTLPixelFormatBGRA8Unorm_sRGB ||
+                        fmt == MTLPixelFormatRGBA8Unorm_sRGB);
+        id<MTLTexture> dst_tex =
+            (id<MTLTexture>)(is_srgb ? mtl_dst_bgra_srgb : mtl_dst_bgra_unorm);
+        MTLPixelFormat expected_dst_fmt =
+            is_srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
+        if (!dst_tex || dst_tex.pixelFormat != expected_dst_fmt ||
+            dst_tex.width != w || dst_tex.height != h) {
+            return false;
+        }
+        if (is_bgra) {
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            if (!blit) {
+                return false;
+            }
+            [blit copyFromTexture:src_tex
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(x, y, 0)
+                       sourceSize:MTLSizeMake(w, h, 1)
+                        toTexture:dst_tex
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+            return true;
+        }
+        id<MTLDevice> dev = src_tex.device;
+        if (!vim_ensure_metal_queue(dev)) {
+            return false;
+        }
+        id<MTLRenderPipelineState> pipe = vim_ensure_rgba_to_bgra_pipeline(dev, is_srgb);
+        if (!pipe) {
+            return false;
+        }
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = dst_tex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) {
+            return false;
+        }
+        uint32_t origin[2] = { x, y };
+        [enc setRenderPipelineState:pipe];
+        [enc setFragmentTexture:src_tex atIndex:0];
+        [enc setFragmentBytes:origin length:sizeof(origin) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        return true;
+    }
 }
 
 void vim_metal_surface_bump_generation(void)
@@ -501,7 +615,8 @@ bool vim_metal_surface_submit(void *mtl_texture,
     }
     @autoreleasepool {
         id<MTLTexture> src_tex = (id<MTLTexture>)mtl_texture;
-        if (x + w > src_tex.width || y + h > src_tex.height) {
+        if (x > src_tex.width || y > src_tex.height ||
+            w > src_tex.width - x || h > src_tex.height - y) {
             return false;
         }
         MTLPixelFormat fmt = src_tex.pixelFormat;
@@ -510,16 +625,14 @@ bool vim_metal_surface_submit(void *mtl_texture,
         if (!is_bgra && !is_rgba) {
             return false;
         }
+        bool is_srgb = (fmt == MTLPixelFormatBGRA8Unorm_sRGB ||
+                        fmt == MTLPixelFormatRGBA8Unorm_sRGB);
         id<MTLDevice> dev = src_tex.device;
         if (!vim_ensure_metal_queue(dev)) {
             return false;
         }
-        id<MTLRenderPipelineState> swizzle_pipe = nil;
-        if (is_rgba) {
-            swizzle_pipe = vim_ensure_rgba_swizzle_pipeline(dev);
-            if (!swizzle_pipe) {
-                return false;
-            }
+        if (is_rgba && !vim_ensure_rgba_to_bgra_pipeline(dev, is_srgb)) {
+            return false;
         }
 
         pthread_mutex_lock(&g_surf_lock);
@@ -583,45 +696,15 @@ bool vim_metal_surface_submit(void *mtl_texture,
         slot->in_flight = true;
 
         IOSurfaceRef retained_surf = (IOSurfaceRef)CFRetain(slot->surface);
-        void *retained_dst = (void *)[slot->texture retain];
+        id<MTLTexture> target_tex = is_srgb ? slot->srgb_texture : slot->texture;
+        void *retained_dst = (void *)[target_tex retain];
         pthread_mutex_unlock(&g_surf_lock);
 
         id<MTLCommandBuffer> cmd = [g_cached_queue commandBuffer];
-        bool encoded = false;
-        if (cmd) {
-            id<MTLTexture> dst_tex = (id<MTLTexture>)retained_dst;
-            if (is_bgra) {
-                id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-                if (blit) {
-                    [blit copyFromTexture:src_tex
-                              sourceSlice:0
-                              sourceLevel:0
-                             sourceOrigin:MTLOriginMake(x, y, 0)
-                               sourceSize:MTLSizeMake(w, h, 1)
-                                toTexture:dst_tex
-                         destinationSlice:0
-                         destinationLevel:0
-                        destinationOrigin:MTLOriginMake(0, 0, 0)];
-                    [blit endEncoding];
-                    encoded = true;
-                }
-            } else {
-                MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                rpd.colorAttachments[0].texture = dst_tex;
-                rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-                id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-                if (enc) {
-                    uint32_t origin[2] = { x, y };
-                    [enc setRenderPipelineState:swizzle_pipe];
-                    [enc setFragmentTexture:src_tex atIndex:0];
-                    [enc setFragmentBytes:origin length:sizeof(origin) atIndex:0];
-                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                    [enc endEncoding];
-                    encoded = true;
-                }
-            }
-        }
+        bool encoded = cmd && vim_metal_encode_scanout(
+            cmd, src_tex, x, y, w, h,
+            is_srgb ? NULL : retained_dst,
+            is_srgb ? retained_dst : NULL);
 
         if (!encoded) {
             CFRelease(retained_surf);
@@ -683,7 +766,12 @@ static void vim_swizzle_rgba_to_bgra(uint8_t *dst, uint32_t w, uint32_t h, uint3
         2, 1, 0, 3,  6, 5, 4, 7,
         10, 9, 8, 11, 14, 13, 12, 15
     };
+    static const uint8_t kAlpha[16] = {
+        0, 0, 0, 0xFF, 0, 0, 0, 0xFF,
+        0, 0, 0, 0xFF, 0, 0, 0, 0xFF
+    };
     uint8x16_t perm = vld1q_u8(kPerm);
+    uint8x16_t alpha_ff = vld1q_u8(kAlpha);
 #endif
     uint8_t *row = dst;
     for (uint32_t ry = 0; ry < h; ry++) {
@@ -692,13 +780,14 @@ static void vim_swizzle_rgba_to_bgra(uint8_t *dst, uint32_t w, uint32_t h, uint3
 #if defined(__aarch64__)
         for (; rx + 4 <= w; rx += 4, p += 16) {
             uint8x16_t v = vld1q_u8(p);
-            vst1q_u8(p, vqtbl1q_u8(v, perm));
+            vst1q_u8(p, vorrq_u8(vqtbl1q_u8(v, perm), alpha_ff));
         }
 #endif
         for (; rx < w; rx++, p += 4) {
             uint8_t r = p[0];
             p[0] = p[2];
             p[2] = r;
+            p[3] = 0xFF;
         }
         row += dst_stride;
     }
@@ -709,12 +798,20 @@ bool vim_metal_texture_copy_bgra(void *mtl_texture,
                                  uint32_t w, uint32_t h,
                                  void *dst, uint32_t dst_stride)
 {
-    if (!mtl_texture || !dst || w == 0 || h == 0) {
+    if (!mtl_texture || !dst || w == 0 || h == 0 ||
+        w > UINT32_MAX / 4u || dst_stride < w * 4u) {
         return false;
     }
     @autoreleasepool {
         id<MTLTexture> tex = (id<MTLTexture>)mtl_texture;
-        if (x + w > tex.width || y + h > tex.height) {
+        if (x > tex.width || y > tex.height ||
+            w > tex.width - x || h > tex.height - y) {
+            return false;
+        }
+        MTLPixelFormat fmt = tex.pixelFormat;
+        bool is_bgra = (fmt == MTLPixelFormatBGRA8Unorm || fmt == MTLPixelFormatBGRA8Unorm_sRGB);
+        bool is_rgba = (fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatRGBA8Unorm_sRGB);
+        if (!is_bgra && !is_rgba) {
             return false;
         }
         MTLRegion region = MTLRegionMake2D(x, y, w, h);
@@ -726,13 +823,13 @@ bool vim_metal_texture_copy_bgra(void *mtl_texture,
                 return false;
             }
             if (!g_cached_staging || g_cached_w != w || g_cached_h != h ||
-                g_cached_fmt != tex.pixelFormat) {
+                g_cached_fmt != fmt) {
                 if (g_cached_staging) {
                     [g_cached_staging release];
                     g_cached_staging = nil;
                 }
                 MTLTextureDescriptor *desc = [MTLTextureDescriptor
-                    texture2DDescriptorWithPixelFormat:tex.pixelFormat
+                    texture2DDescriptorWithPixelFormat:fmt
                                                  width:w
                                                 height:h
                                              mipmapped:NO];
@@ -744,10 +841,13 @@ bool vim_metal_texture_copy_bgra(void *mtl_texture,
                 }
                 g_cached_w = w;
                 g_cached_h = h;
-                g_cached_fmt = tex.pixelFormat;
+                g_cached_fmt = fmt;
             }
             id<MTLCommandBuffer> cmd = [g_cached_queue commandBuffer];
-            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            id<MTLBlitCommandEncoder> blit = cmd ? [cmd blitCommandEncoder] : nil;
+            if (!blit) {
+                return false;
+            }
             [blit copyFromTexture:tex
                       sourceSlice:0
                       sourceLevel:0
@@ -760,14 +860,17 @@ bool vim_metal_texture_copy_bgra(void *mtl_texture,
             [blit endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) {
+                return false;
+            }
             [g_cached_staging getBytes:dst
                            bytesPerRow:dst_stride
                             fromRegion:MTLRegionMake2D(0, 0, w, h)
                            mipmapLevel:0];
         }
-        /* VIMMetalView expects BGRA8; swap R/B if the scanout texture is RGBA8. */
-        MTLPixelFormat fmt = tex.pixelFormat;
-        if (fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatRGBA8Unorm_sRGB) {
+        /* Raw getBytes: reads memory bytes verbatim without channel conversion.
+         * VIMMetalView expects BGRA8, so byte-swap R/B when the scanout is RGBA8. */
+        if (is_rgba) {
             vim_swizzle_rgba_to_bgra((uint8_t *)dst, w, h, dst_stride);
         }
         return true;

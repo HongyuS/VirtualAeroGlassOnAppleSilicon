@@ -770,6 +770,7 @@ def validate_cert_chain(
     *,
     catalog_digest_alg: str = '',
     expected_digest_alg: str = 'sha1',
+    strict_digest_alg: bool = False,
     now: datetime | None = None,
     verify_chain_crypto: bool = True,
 ) -> ValidatedCertChain:
@@ -781,15 +782,18 @@ def validate_cert_chain(
 
     if catalog_digest_alg and expected_digest_alg and catalog_digest_alg != expected_digest_alg:
         if expected_digest_alg == 'sha1':
-            warnings.append(
+            msg = (
                 f'Catalog signature digest algorithm is {catalog_digest_alg}; '
-                f'stock Windows 7 SP1 requires /fd sha1 catalog signatures.'
+                f'stock Windows Vista / 7 SP1 requires /fd sha1 catalog signatures.'
             )
         else:
-            warnings.append(
+            msg = (
                 f'Catalog signature digest algorithm is {catalog_digest_alg}; '
                 f'expected /fd {expected_digest_alg}.'
             )
+        if strict_digest_alg:
+            raise CertValidationError(msg)
+        warnings.append(msg)
 
     if leaf.is_self_issued:
         return ValidatedCertChain(
@@ -859,6 +863,7 @@ def validate_catalog_file(
     now: datetime | None = None,
     verify_chain_crypto: bool = True,
     expected_digest_alg: str = 'sha1',
+    strict_digest_alg: bool = False,
 ) -> ValidatedCertChain:
     """Parse and validate the PKCS#7 signature and embedded cert(s) of a .cat file."""
     if not cat_path.is_file():
@@ -886,6 +891,7 @@ def validate_catalog_file(
         p7.certificates,
         catalog_digest_alg=primary_signer.digest_alg_name,
         expected_digest_alg=expected_digest_alg,
+        strict_digest_alg=strict_digest_alg,
         now=now,
         verify_chain_crypto=verify_chain_crypto,
     )

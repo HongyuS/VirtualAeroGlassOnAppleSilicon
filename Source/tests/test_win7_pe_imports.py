@@ -1088,6 +1088,155 @@ class TestWin7PEValidation(unittest.TestCase):
         with self.assertRaisesRegex(Win7PEValidationError, 'viofs-modern-x64/viofs.sys'):
             validate_iso_staging_dir(stage)
 
+    def test_vista_wddm10_roles_and_iso_staging(self) -> None:
+        # 1. Valid Vista WDDM 1.0 KMD (OS=6.0, SubSys=6.0, nonzero checksum, NT 6.0 exports only)
+        vista_sys: dict[str, bytes] = {}
+        for arch in ('x64', 'x86'):
+            blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_NATIVE,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                checksum=0x0001A2B3,
+                imports={
+                    'ntoskrnl.exe': ['ExAllocatePoolWithTag', 'MmMapIoSpace', 'KeSetTimer'],
+                    'HAL.dll': ['KeQueryPerformanceCounter'],
+                },
+            )
+            vista_sys[arch] = blob
+            p = self._write_pe(f'vista_kmd_{arch}.sys', blob)
+            res = validate_pe_file(p, role='viogpu3d_vista_sys', arch=arch)
+            self.assertEqual(res['os_version'], '6.0')
+            self.assertEqual(res['subsystem_version'], '6.0')
+            self.assertEqual(res['warnings'], [])
+
+        # Fail-closed Vista KMD violations (Win7+ OS/SubSys, zero checksum, Win7+/Win8+ kernel exports)
+        for label, kw in (
+            ('os_6_1', {'subsystem_version': (6, 0), 'os_version': (6, 1), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['ExAllocatePoolWithTag']}}),
+            ('subsys_6_1', {'subsystem_version': (6, 1), 'os_version': (6, 0), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['ExAllocatePoolWithTag']}}),
+            ('zero_checksum', {'subsystem_version': (6, 0), 'os_version': (6, 0), 'checksum': 0, 'imports': {'ntoskrnl.exe': ['ExAllocatePoolWithTag']}}),
+            ('coalescable_timer', {'subsystem_version': (6, 0), 'os_version': (6, 0), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['KeSetCoalescableTimer']}}),
+            ('unbiased_time', {'subsystem_version': (6, 0), 'os_version': (6, 0), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['KeQueryUnbiasedInterruptTime']}}),
+            ('ex_alloc_pool2', {'subsystem_version': (6, 0), 'os_version': (6, 0), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['ExAllocatePool2']}}),
+            ('mm_map_ex', {'subsystem_version': (6, 0), 'os_version': (6, 0), 'checksum': 1, 'imports': {'ntoskrnl.exe': ['MmMapIoSpaceEx']}}),
+            ('empty_imports', {'subsystem_version': (6, 0), 'os_version': (6, 0), 'checksum': 1, 'imports': None}),
+        ):
+            with self.subTest(vista_kmd_bad=label):
+                p = self._write_pe(f'vista_kmd_bad_{label}.sys', build_synthetic_pe(arch='x64', subsystem=IMAGE_SUBSYSTEM_NATIVE, **kw))
+                with self.assertRaises(Win7PEValidationError):
+                    validate_pe_file(p, role='viogpu3d_vista_sys', arch='x64')
+
+        # 2. Valid Vista user-mode helpers & UMDs (OS/SubSys <= 6.0, zero Win7 CCD imports)
+        vista_ap: dict[str, bytes] = {}
+        vista_srv: dict[str, bytes] = {}
+        vista_umd: dict[str, bytes] = {}
+        for arch in ('x64', 'x86'):
+            ap_blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={
+                    'KERNEL32.dll': ['GetModuleHandleW', 'GetProcAddress', 'ExitProcess'],
+                    'USER32.dll': ['EnumDisplaySettingsW', 'ChangeDisplaySettingsExW'],
+                    'GDI32.dll': ['D3DKMTOpenAdapterFromHdc', 'D3DKMTEscape'],
+                },
+            )
+            srv_blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={
+                    'KERNEL32.dll': ['ExitProcess'],
+                    'ADVAPI32.dll': ['SetServiceStatus'],
+                },
+            )
+            umd_blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={
+                    'KERNEL32.dll': ['SwitchToThread', 'LoadLibraryA'],
+                    'USER32.dll': ['EnumDisplayDevicesA'],
+                    'GDI32.dll': ['CreateDCA'],
+                },
+                exports=UMD_EXPORTS,
+            )
+            vista_ap[arch] = ap_blob
+            vista_srv[arch] = srv_blob
+            vista_umd[arch] = umd_blob
+
+            self.assertEqual(validate_pe_file(self._write_pe(f'vista_ap_{arch}.exe', ap_blob), role='viogpuap_vista', arch=arch)['os_version'], '6.0')
+            self.assertEqual(validate_pe_file(self._write_pe(f'vista_srv_{arch}.exe', srv_blob), role='vgpusrv_vista', arch=arch)['os_version'], '6.0')
+            umd_role = 'neptune_umd_vista' if arch == 'x64' else 'neptune_umd_vista_x86'
+            self.assertEqual(validate_pe_file(self._write_pe(f'vista_umd_{arch}.dll', umd_blob), role=umd_role, arch=arch)['os_version'], '6.0')
+
+        # Reject Win7 CCD APIs and OSVersion 6.1 in viogpuap_vista
+        for ccd_sym in ('SetDisplayConfig', 'QueryDisplayConfig', 'GetDisplayConfigBufferSizes', 'DisplayConfigGetDeviceInfo'):
+            with self.subTest(ccd_sym=ccd_sym):
+                bad_ap = self._write_pe(
+                    f'vista_ap_bad_{ccd_sym}.exe',
+                    build_synthetic_pe(
+                        arch='x64',
+                        subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                        subsystem_version=(6, 0),
+                        os_version=(6, 0),
+                        imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': [ccd_sym]},
+                    ),
+                )
+                with self.assertRaisesRegex(Win7PEValidationError, ccd_sym):
+                    validate_pe_file(bad_ap, role='viogpuap_vista', arch='x64')
+
+        bad_ap_ver = self._write_pe(
+            'vista_ap_os61.exe',
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(6, 1),
+                os_version=(6, 1),
+                imports={'KERNEL32.dll': ['ExitProcess']},
+            ),
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'SubsystemVersion 6.1'):
+            validate_pe_file(bad_ap_ver, role='viogpuap_vista', arch='x64')
+
+        # 3. ISO staging directory with Vista x64 + x86 tracks (12 base + 9 Vista = 21 PEs)
+        stage = self.td / 'VAG_TOOLS_VISTA'
+        self._populate_valid_iso_stage(stage)
+        vista_stage_files = {
+            'drivers/vista-x64/viogpu3d.sys': vista_sys['x64'],
+            'drivers/vista-x64/neptune_umd.dll': vista_umd['x64'],
+            'drivers/vista-x64/neptune_umd_x86.dll': vista_umd['x86'],
+            'drivers/vista-x64/vgpusrv.exe': vista_srv['x64'],
+            'drivers/vista-x64/viogpuap.exe': vista_ap['x64'],
+            'drivers/vista-x86/viogpu3d.sys': vista_sys['x86'],
+            'drivers/vista-x86/neptune_umd.dll': vista_umd['x86'],
+            'drivers/vista-x86/vgpusrv.exe': vista_srv['x86'],
+            'drivers/vista-x86/viogpuap.exe': vista_ap['x86'],
+        }
+        for rel, blob in vista_stage_files.items():
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+
+        results = validate_iso_staging_dir(stage)
+        self.assertEqual(len(results), 21)
+
+        # Corrupt vista-x64/viogpuap.exe with Win7 SetDisplayConfig -> must fail closed
+        (stage / 'drivers/vista-x64/viogpuap.exe').write_bytes(
+            build_synthetic_pe(
+                arch='x64',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={'KERNEL32.dll': ['ExitProcess'], 'USER32.dll': ['SetDisplayConfig']},
+            )
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'vista-x64/viogpuap.exe'):
+            validate_iso_staging_dir(stage)
+
 
 if __name__ == '__main__':
     unittest.main()

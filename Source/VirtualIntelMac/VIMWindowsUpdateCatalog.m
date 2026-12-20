@@ -68,6 +68,13 @@ static BOOL VIMIsNonRetryableHTTPStatus(NSInteger status) {
     return (status != 404 && status != 408 && status != 410 && status != 416 && status != 429);
 }
 
+static NSString *VIMUpdateGuestDisplayName(NSString * _Nullable guest) {
+    NSString *g = guest.lowercaseString ?: @"";
+    if ([g isEqualToString:@"vista"]) return @"Windows Vista";
+    if ([g isEqualToString:@"win7"]) return @"Windows 7";
+    return @"Windows";
+}
+
 static NSString * _Nullable VIMFormatUpdateSpeed(double bytesPerSecond) {
     if (bytesPerSecond < 1024.0) return nil;
     if (bytesPerSecond >= 1000000.0) {
@@ -154,6 +161,7 @@ static BOOL VIMIsSafePathToken(NSString *value, NSUInteger maxLen) {
     _url = [dict[@"url"] isKindOfClass:NSString.class] ? [dict[@"url"] copy] : @"";
     _requiredForVirtioFS = [dict[@"requiredForVirtioFS"] boolValue];
     _requiredForModernHTTPS = [dict[@"requiredForModernHTTPS"] boolValue];
+    _requiredForPlatformUpdate = [dict[@"requiredForPlatformUpdate"] boolValue];
 
     if (_enabled) {
         if (!VIMIsSafePathToken(_kb, 32) ||
@@ -1348,13 +1356,16 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             st.maxAttempts = VIMWindowsUpdateMaxAttempts;
             st.retrying = (curAttempt > 1);
             st.usingFallbackCatalog = isFallbackPass;
+            NSString *guestLabel = VIMUpdateGuestDisplayName(entry.guest);
             NSString *speedStr = VIMFormatUpdateSpeed(bps);
             if (speedStr.length) {
-                st.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@ · %@)…",
+                st.statusMessage = [NSString stringWithFormat:@"Downloading %@ updates (%lu/%lu · %@ · %@)…",
+                                    guestLabel,
                                     (unsigned long)entryIndex, (unsigned long)totalCount,
                                     VIMFormatUpdateProgressPair(agg, totalBytes), speedStr];
             } else {
-                st.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@)…",
+                st.statusMessage = [NSString stringWithFormat:@"Downloading %@ updates (%lu/%lu · %@)…",
+                                    guestLabel,
                                     (unsigned long)entryIndex, (unsigned long)totalCount,
                                     VIMFormatUpdateProgressPair(agg, totalBytes)];
             }
@@ -1484,7 +1495,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 st.currentKB = e.kb;
                 st.attempt = 1;
                 st.maxAttempts = VIMWindowsUpdateMaxAttempts;
-                st.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@)…",
+                st.statusMessage = [NSString stringWithFormat:@"Downloading %@ updates (%lu/%lu · %@)…",
+                                    VIMUpdateGuestDisplayName(e.guest),
                                     (unsigned long)oneBased, (unsigned long)list.count,
                                     VIMFormatUpdateProgressPair(completedBeforeCurrent, totalBytes)];
                 emitStatus(st);
@@ -1576,7 +1588,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             doneSt.currentKB = e.kb;
             doneSt.attempt = 1;
             doneSt.maxAttempts = VIMWindowsUpdateMaxAttempts;
-            doneSt.statusMessage = [NSString stringWithFormat:@"Downloading Windows 7 updates (%lu/%lu · %@)…",
+            doneSt.statusMessage = [NSString stringWithFormat:@"Downloading %@ updates (%lu/%lu · %@)…",
+                                    VIMUpdateGuestDisplayName(e.guest),
                                     (unsigned long)oneBased, (unsigned long)list.count,
                                     VIMFormatUpdateProgressPair(completedBeforeCurrent, totalBytes)];
             emitStatus(doneSt);
@@ -1679,13 +1692,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         if (!manifestData) return NO;
         if (![manifestData writeToFile:[updatesDir stringByAppendingPathComponent:@"manifest.json"] options:NSDataWritingAtomic error:error]) return NO;
 
-        // Manual Administrator fallback script using expand.exe + dism.exe (never wusa.exe).
-        // Uses flat subroutine (:install_one) with guarded rd /s /q and no parenthesized set+%VAR% expansion.
+        // Manual Administrator fallback script using expand.exe + dism.exe (Win7+) or pkgmgr.exe (Vista).
+        // Uses flat subroutines (:install_one / :install_cab) with guarded rd /s /q and no parenthesized set+%VAR% expansion.
         NSString *cmdScript =
             @"@echo off\r\n"
              "setlocal EnableExtensions\r\n"
              "set \"SYSDIR=%SystemRoot%\\System32\"\r\n"
-             "if exist \"%SystemRoot%\\Sysnative\\dism.exe\" set \"SYSDIR=%SystemRoot%\\Sysnative\"\r\n"
+             "if exist \"%SystemRoot%\\Sysnative\\expand.exe\" set \"SYSDIR=%SystemRoot%\\Sysnative\"\r\n"
              "set \"ROOT=%~dp0\"\r\n"
              "set \"BASE_TMP=%TEMP%\"\r\n"
              "if not defined BASE_TMP set \"BASE_TMP=%SystemRoot%\\Temp\"\r\n"
@@ -1706,10 +1719,17 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
              "if defined SUB if exist \"%SUB%\" rd /s /q \"%SUB%\" >nul 2>&1\r\n"
              "mkdir \"%SUB%\" >nul 2>&1\r\n"
              "\"%SYSDIR%\\expand.exe\" -F:Windows*.cab \"%ROOT%updates\\%~1\" \"%SUB%\" >nul\r\n"
-             "for /f \"delims=\" %%C in ('dir /b \"%SUB%\\Windows*.cab\" 2^>nul') do (\r\n"
-             "    \"%SYSDIR%\\dism.exe\" /Online /Add-Package /PackagePath:\"%SUB%\\%%C\" /Quiet /NoRestart\r\n"
-             ")\r\n"
+             "for /f \"delims=\" %%C in ('dir /b \"%SUB%\\Windows*.cab\" 2^>nul') do call :install_cab \"%SUB%\\%%C\"\r\n"
              "if defined SUB if exist \"%SUB%\" rd /s /q \"%SUB%\" >nul 2>&1\r\n"
+             "exit /b 0\r\n"
+             "\r\n"
+             ":install_cab\r\n"
+             "if \"%~1\"==\"\" exit /b 0\r\n"
+             "if exist \"%SYSDIR%\\dism.exe\" (\r\n"
+             "    \"%SYSDIR%\\dism.exe\" /Online /Add-Package /PackagePath:\"%~1\" /Quiet /NoRestart\r\n"
+             "    exit /b 0\r\n"
+             ")\r\n"
+             "start \"\" /wait \"%SYSDIR%\\pkgmgr.exe\" /ip /m:\"%~1\" /quiet /norestart\r\n"
              "exit /b 0\r\n";
         if (![cmdScript writeToFile:[tmpDir stringByAppendingPathComponent:@"InstallUpdates.cmd"]
                          atomically:YES encoding:NSASCIIStringEncoding error:error]) return NO;

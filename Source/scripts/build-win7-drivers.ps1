@@ -892,6 +892,7 @@ if errorlevel 1 exit /b 1
     }
   } elseif ($TargetOS -eq 'Vista') {
     $forbiddenSymbols = @(
+      'SetDisplayConfig', 'QueryDisplayConfig', 'GetDisplayConfigBufferSizes', 'DisplayConfigGetDeviceInfo',
       'TryAcquireSRWLockExclusive', 'TryAcquireSRWLockShared',
       'GetSystemTimePreciseAsFileTime', 'K32EnumProcesses', 'SetThreadGroupAffinity'
     )
@@ -977,7 +978,7 @@ function Verify-KmdExactVersion {
     [hashtable]$Wdk,
     [string]$SysPath,
     [string]$WrapperPath,
-    [ValidateSet('Win7', 'Win8', 'Modern')][string]$Track = 'Win7',
+    [ValidateSet('Vista', 'Win7', 'Win8', 'Modern')][string]$Track = 'Win7',
     [ValidateSet('x86', 'x64')][string]$Arch = 'x64'
   )
   $hdrFile = "$WrapperPath.hdr"
@@ -988,7 +989,12 @@ if errorlevel 1 exit /b 1
   Invoke-VcCmd -VcVarsAll $VcVarsAll -VcArch $VcArch -Wdk $Wdk -Body $script -WrapperPath $WrapperPath
   $hdrText = Get-Content -LiteralPath $hdrFile -Raw
 
-  $expectedVer = if ($Track -eq 'Win7') { '6.01' } elseif ($Track -eq 'Win8') { '6.02' } else { '10.00' }
+  $expectedVer = switch ($Track) {
+    'Vista'  { '6.00' }
+    'Win7'   { '6.01' }
+    'Win8'   { '6.02' }
+    'Modern' { '10.00' }
+  }
   $osVerMatch = [regex]::Match($hdrText, '([0-9]+\.[0-9]+)\s+operating system version')
   $subVerMatch = [regex]::Match($hdrText, '([0-9]+\.[0-9]+)\s+subsystem version')
   $osVer = if ($osVerMatch.Success) { $osVerMatch.Groups[1].Value } else { '<missing>' }
@@ -1083,6 +1089,32 @@ function Resolve-SigningContext {
     CertMode = 'self-signed'
     ChainCertBase64 = @()
   }
+}
+
+function Sign-PeBinarySha1 {
+  param(
+    [hashtable]$Wdk,
+    [hashtable]$SignContext,
+    [string]$PePath
+  )
+  if (-not (Test-Path -LiteralPath $PePath)) {
+    throw "PE binary not found for SHA-1 signing: $PePath"
+  }
+  if ($SignContext.Mode -eq 'pfx') {
+    $baseArgs = @('sign', '/f', $SignContext.PfxPath)
+    if ($SignContext.PfxPassword) { $baseArgs += @('/p', $SignContext.PfxPassword) }
+    Invoke-Checked $Wdk.SignTool ($baseArgs + @('/fd', 'sha1', $PePath))
+  } else {
+    Invoke-Checked $Wdk.SignTool @('sign', '/sha1', $SignContext.Thumbprint, '/fd', 'sha1', $PePath)
+  }
+  $sig = Get-AuthenticodeSignature -LiteralPath $PePath
+  if (-not $sig -or -not $sig.SignerCertificate) {
+    throw "PE SHA-1 signature verification failed for $PePath"
+  }
+  if ($sig.Status -eq 'HashMismatch' -or $sig.Status -eq 'NotSigned') {
+    throw "PE SHA-1 signature verification failed for ${PePath}: Status=$($sig.Status) ($($sig.StatusMessage))"
+  }
+  return $sig
 }
 
 function Sign-PeBinaryDual {
@@ -1337,7 +1369,11 @@ foreach ($f in @($KmdSys64, $ViogpuAp64, $VgpusRv64)) {
 Verify-Win7PeBinary -BinaryPath $KmdSys64 -Role 'viogpu3d_sys' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-x64.cmd')
 Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdSys64 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-win7-ver-x64.cmd') -Track 'Win7' -Arch 'x64'
 Verify-Win7PeBinary -BinaryPath $ViogpuAp64 -Role 'viogpuap' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-viogpuap-x64.cmd')
+Verify-Win7PeBinary -BinaryPath $ViogpuAp64 -Role 'viogpuap_vista' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-viogpuap-vista-x64.cmd')
+Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $ViogpuAp64 -WrapperPath (Join-Path $BuildRoot 'verify-viogpuap-legacy-vista-x64.cmd') -TargetOS 'Vista' -Arch 'x64' -YyThunksRoot $YyThunks.Root
 Verify-Win7PeBinary -BinaryPath $VgpusRv64 -Role 'vgpusrv' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vgpusrv-x64.cmd')
+Verify-Win7PeBinary -BinaryPath $VgpusRv64 -Role 'vgpusrv_vista' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vgpusrv-vista-x64.cmd')
+Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $VgpusRv64 -WrapperPath (Join-Path $BuildRoot 'verify-vgpusrv-legacy-vista-x64.cmd') -TargetOS 'Vista' -Arch 'x64' -YyThunksRoot $YyThunks.Root
 
 # 1b. Build Win7 x86 (Win32) KMD + services using WDK 22621 km\x86 libs side-by-side
 # Use a .cmd wrapper matching Source/probes/win7-d3d/tools/build-kmd.cmd so the
@@ -1368,7 +1404,45 @@ foreach ($f in @($KmdSys86, $ViogpuAp86, $VgpusRv86)) {
 Verify-Win7PeBinary -BinaryPath $KmdSys86 -Role 'viogpu3d_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-x86.cmd')
 Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdSys86 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-win7-ver-x86.cmd') -Track 'Win7' -Arch 'x86'
 Verify-Win7PeBinary -BinaryPath $ViogpuAp86 -Role 'viogpuap' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-viogpuap-x86.cmd')
+Verify-Win7PeBinary -BinaryPath $ViogpuAp86 -Role 'viogpuap_vista' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-viogpuap-vista-x86.cmd')
+Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $ViogpuAp86 -WrapperPath (Join-Path $BuildRoot 'verify-viogpuap-legacy-vista-x86.cmd') -TargetOS 'Vista' -Arch 'x86' -YyThunksRoot $YyThunks.Root
 Verify-Win7PeBinary -BinaryPath $VgpusRv86 -Role 'vgpusrv' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vgpusrv-x86.cmd')
+Verify-Win7PeBinary -BinaryPath $VgpusRv86 -Role 'vgpusrv_vista' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vgpusrv-vista-x86.cmd')
+Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $VgpusRv86 -WrapperPath (Join-Path $BuildRoot 'verify-vgpusrv-legacy-vista-x86.cmd') -TargetOS 'Vista' -Arch 'x86' -YyThunksRoot $YyThunks.Root
+
+# 1b-vistaa. Build Vista / Server 2008 WDDM 1.0 x64 KMD (isolated OutDir; Win7/Win8/Modern untouched)
+$msbuildVistaX64Args = @(
+  (Join-Path $ViogpuDir 'viogpu3d\viogpu3d.vcxproj'),
+  '/p:Configuration=Win10 Release',
+  '/p:Platform=x64',
+  '/p:VioGpuWddmVista=true',
+  "/p:_BUILD_MINOR_VERSION_=$Minor",
+  '/p:SkipPackageVerification=true',
+  '/p:ApiValidator_Enable=false',
+  '/m',
+  '/v:m',
+  '/nologo'
+)
+Invoke-Checked $VS.MSBuild $msbuildVistaX64Args
+$KmdVistaSys64 = Join-Path $ViogpuDir 'viogpu3d\objfre_vista_amd64\amd64\viogpu3d.sys'
+if (-not (Test-Path -LiteralPath $KmdVistaSys64)) { throw "Missing Vista x64 WDDM 1.0 KMD artifact: $KmdVistaSys64" }
+Verify-Win7PeBinary -BinaryPath $KmdVistaSys64 -Role 'viogpu3d_vista_sys' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-vista-x64.cmd')
+Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdVistaSys64 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-vista-ver-x64.cmd') -Track 'Vista' -Arch 'x64'
+
+# 1b-vistab. Build Vista / Server 2008 WDDM 1.0 x86 KMD (isolated OutDir, WDK 22621 km\x86 libs)
+$KmdVistaX86Wrapper = Join-Path $BuildRoot 'build-kmd-vista-x86.cmd'
+$KmdVistaX86Lines = @(
+  '@echo off',
+  'setlocal',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:VioGpuWddmVista=true /p:_BUILD_MINOR_VERSION_={2} /p:SkipPackageVerification=true /p:ApiValidator_Enable=false /p:TargetPlatformVersion_CO={3} /p:DDK_LIB_PATH="{4}\\" /p:KM_LIB_PATH="{4}" /p:KernelBufferOverflowLib="{4}\BufferOverflowK.lib" /v:m /nologo' -f $VS.MSBuild, (Join-Path $ViogpuDir 'viogpu3d\viogpu3d.vcxproj'), $Minor, $Wdk.Version, $WdkKmX86Clean),
+  'exit /b %ERRORLEVEL%'
+)
+Set-Content -LiteralPath $KmdVistaX86Wrapper -Value $KmdVistaX86Lines -Encoding ascii
+Invoke-Checked 'cmd.exe' @('/c', $KmdVistaX86Wrapper)
+$KmdVistaSys86 = Join-Path $ViogpuDir 'viogpu3d\objfre_vista_x86\i386\viogpu3d.sys'
+if (-not (Test-Path -LiteralPath $KmdVistaSys86)) { throw "Missing Vista x86 WDDM 1.0 KMD artifact: $KmdVistaSys86" }
+Verify-Win7PeBinary -BinaryPath $KmdVistaSys86 -Role 'viogpu3d_vista_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-vista-x86.cmd')
+Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdVistaSys86 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-vista-ver-x86.cmd') -Track 'Vista' -Arch 'x86'
 
 # 1c. Build Modern Win10+ WDDM 2.0/2.2 x64 KMD (isolated OutDir; Win7 track untouched)
 $msbuildModernX64Args = @(
@@ -1536,6 +1610,8 @@ ninja -C "$MesaX64Build" src/virtio/neptune/triton/neptune_umd.dll
 $Umd64Dll = Join-Path $MesaX64Build 'src\virtio\neptune\triton\neptune_umd.dll'
 if (-not (Test-Path -LiteralPath $Umd64Dll)) { throw "Missing x64 UMD: $Umd64Dll" }
 Verify-Win7PeBinary -BinaryPath $Umd64Dll -Role 'neptune_umd' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-x64.cmd')
+Verify-Win7PeBinary -BinaryPath $Umd64Dll -Role 'neptune_umd_vista' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-vista-x64.cmd')
+Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $Umd64Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-legacy-vista-x64.cmd') -TargetOS 'Vista' -Arch 'x64' -YyThunksRoot $YyThunks.Root
 
 $MesaX86Build = Join-Path $BuildRoot 'mesa-win7-x86'
 if (Test-Path -LiteralPath $MesaX86Build) { Remove-Item -Recurse -Force -LiteralPath $MesaX86Build }
@@ -1550,6 +1626,8 @@ ninja -C "$MesaX86Build" src/virtio/neptune/triton/neptune_umd.dll
 $Umd86Dll = Join-Path $MesaX86Build 'src\virtio\neptune\triton\neptune_umd.dll'
 if (-not (Test-Path -LiteralPath $Umd86Dll)) { throw "Missing x86 UMD: $Umd86Dll" }
 Verify-Win7PeBinary -BinaryPath $Umd86Dll -Role 'neptune_umd_x86' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-x86.cmd')
+Verify-Win7PeBinary -BinaryPath $Umd86Dll -Role 'neptune_umd_vista_x86' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-vista-x86.cmd')
+Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $Umd86Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-legacy-vista-x86.cmd') -TargetOS 'Vista' -Arch 'x86' -YyThunksRoot $YyThunks.Root
 } # end if (-not $ToolsOnly)
 
 # 3. Build Guest Agent x64 (vag-agent.exe) & x86 (vag-agent-x86.exe) with YY-Thunks (XP SP3 -> Win10 22H2)
@@ -1712,6 +1790,59 @@ $sig86 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPath8
 
 if ($sig64.Thumbprint -ne $sig86.Thumbprint) {
   throw ("x64 and x86 Win7 catalogs were signed with different certificates: {0} vs {1}" -f $sig64.Thumbprint, $sig86.Thumbprint)
+}
+
+# 5b-vistaa. Vista / Server 2008 WDDM 1.0 x64 package (pkg<Minor>-vista)
+# Pure SHA-1 ONLY (NO /as /fd sha256): Vista SP2 kernel CI rejects SHA-256 driver signatures by default.
+$PkgDirVista64 = Join-Path $OutDir ("pkg$Minor-vista")
+if (Test-Path -LiteralPath $PkgDirVista64) { Remove-Item -Recurse -Force -LiteralPath $PkgDirVista64 }
+New-Item -ItemType Directory -Force -Path $PkgDirVista64 | Out-Null
+
+$InfSrcVista64 = Join-Path $SourceDir 'vendor\win7-drivers\viogpu3d_vista.inf'
+if (-not (Test-Path -LiteralPath $InfSrcVista64)) { throw "Missing Vista x64 INF template: $InfSrcVista64" }
+$InfDstVista64 = Join-Path $PkgDirVista64 'viogpu3d.inf'
+Copy-Item -Force $InfSrcVista64 $InfDstVista64
+(Get-Content -LiteralPath $InfDstVista64) |
+  ForEach-Object { if ($_ -match '^DriverVer=') { "DriverVer=$Date,$UmdVer" } else { $_ } } |
+  Set-Content -LiteralPath $InfDstVista64 -Encoding ascii
+
+Copy-Item -Force $KmdVistaSys64 (Join-Path $PkgDirVista64 'viogpu3d.sys')
+Copy-Item -Force $Umd64Dll (Join-Path $PkgDirVista64 'neptune_umd.dll')
+Copy-Item -Force $Umd86Dll (Join-Path $PkgDirVista64 'neptune_umd_x86.dll')
+Copy-Item -Force $VgpusRv64 (Join-Path $PkgDirVista64 'vgpusrv.exe')
+Copy-Item -Force $ViogpuAp64 (Join-Path $PkgDirVista64 'viogpuap.exe')
+[void](Sign-PeBinarySha1 -Wdk $Wdk -SignContext $SignContext -PePath (Join-Path $PkgDirVista64 'viogpu3d.sys'))
+
+Invoke-Checked $Wdk.Inf2Cat @('/os:Vista_X64', "/driver:$PkgDirVista64")
+$CatPathVista64 = Join-Path $PkgDirVista64 'viogpu3d.cat'
+$sigVista64 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPathVista64 -DigestAlg 'sha1'
+
+# 5b-vistab. Vista / Server 2008 WDDM 1.0 x86 package (pkg<Minor>-vista-x86)
+$PkgDirVista86 = Join-Path $OutDir ("pkg$Minor-vista-x86")
+if (Test-Path -LiteralPath $PkgDirVista86) { Remove-Item -Recurse -Force -LiteralPath $PkgDirVista86 }
+New-Item -ItemType Directory -Force -Path $PkgDirVista86 | Out-Null
+
+$InfSrcVista86 = Join-Path $SourceDir 'vendor\win7-drivers\viogpu3d_vista_x86.inf'
+if (-not (Test-Path -LiteralPath $InfSrcVista86)) { throw "Missing Vista x86 INF template: $InfSrcVista86" }
+$InfDstVista86 = Join-Path $PkgDirVista86 'viogpu3d.inf'
+Copy-Item -Force $InfSrcVista86 $InfDstVista86
+(Get-Content -LiteralPath $InfDstVista86) |
+  ForEach-Object { if ($_ -match '^DriverVer=') { "DriverVer=$Date,$UmdVer" } else { $_ } } |
+  Set-Content -LiteralPath $InfDstVista86 -Encoding ascii
+
+Copy-Item -Force $KmdVistaSys86 (Join-Path $PkgDirVista86 'viogpu3d.sys')
+Copy-Item -Force $Umd86Dll (Join-Path $PkgDirVista86 'neptune_umd.dll')
+Copy-Item -Force $VgpusRv86 (Join-Path $PkgDirVista86 'vgpusrv.exe')
+Copy-Item -Force $ViogpuAp86 (Join-Path $PkgDirVista86 'viogpuap.exe')
+[void](Sign-PeBinarySha1 -Wdk $Wdk -SignContext $SignContext -PePath (Join-Path $PkgDirVista86 'viogpu3d.sys'))
+
+Invoke-Checked $Wdk.Inf2Cat @('/os:Vista_X86', "/driver:$PkgDirVista86")
+$CatPathVista86 = Join-Path $PkgDirVista86 'viogpu3d.cat'
+$sigVista86 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPathVista86 -DigestAlg 'sha1'
+
+if ($sig64.Thumbprint -ne $sigVista64.Thumbprint -or
+    $sig64.Thumbprint -ne $sigVista86.Thumbprint) {
+  throw ("Vista and Win7 catalogs were signed with different certificates: win7={0}, vista64={1}, vista86={2}" -f $sig64.Thumbprint, $sigVista64.Thumbprint, $sigVista86.Thumbprint)
 }
 
 # 5c. Modern Win10+ WDDM 2.0/2.2 x64 package (pkg<Minor>-modern)
@@ -1929,6 +2060,8 @@ $BuildManifestObj = [ordered]@{
   driver_cert_thumbprint = $sig64.Thumbprint
   xp_cat_status = $XpCatStatus
   drivers = [ordered]@{
+    vista_x64  = "pkg$Minor-vista"
+    vista_x86  = "pkg$Minor-vista-x86"
     win7_x64   = "pkg$Minor"
     win7_x86   = "pkg$Minor-x86"
     win8_x64   = "pkg$Minor-win8"
@@ -1975,6 +2108,6 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $BuildManifestJson = (($BuildManifestObj | ConvertTo-Json -Depth 6) -replace "`r`n", "`n").TrimEnd("`n") + "`n"
 [System.IO.File]::WriteAllText($BuildManifestPath, $BuildManifestJson, $Utf8NoBom)
 
-Write-Host ("Driver packages ready: win7_x64={0}, win7_x86={1}, win8_x64={2}, win8_x86={3}, modern_x64={4}, modern_x86={5}, xp_x86={6} (cat={7}, DriverVer={8},{9}, cert_mode={10}, signer={11})" -f $PkgDir64, $PkgDir86, $PkgDirWin864, $PkgDirWin886, $PkgDirMod64, $PkgDirMod86, $PkgDirXp86, $XpCatStatus, $Date, $UmdVer, $sig64.Mode, $sig64.Subject)
+Write-Host ("Driver packages ready: vista_x64={0}, vista_x86={1}, win7_x64={2}, win7_x86={3}, win8_x64={4}, win8_x86={5}, modern_x64={6}, modern_x86={7}, xp_x86={8} (cat={9}, DriverVer={10},{11}, cert_mode={12}, signer={13})" -f $PkgDirVista64, $PkgDirVista86, $PkgDir64, $PkgDir86, $PkgDirWin864, $PkgDirWin886, $PkgDirMod64, $PkgDirMod86, $PkgDirXp86, $XpCatStatus, $Date, $UmdVer, $sig64.Mode, $sig64.Subject)
 Write-Host ("Guest Agents ready: x64={0}, x86={1}, setup={2}" -f $AgentExe64, $AgentExe86, $SetupExe)
 Write-Host ("Build manifest ready: {0}" -f $BuildManifestPath)
