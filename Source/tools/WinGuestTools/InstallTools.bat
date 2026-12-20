@@ -1139,7 +1139,7 @@ set "KB_VBS=%TEMP%\vag_kb4474419_%RANDOM%_%RANDOM%.vbs"
 >> "%KB_VBS%" echo ciVer = "" : wtVer = ""
 >> "%KB_VBS%" echo If fso.FileExists(sysnative ^& "\ci.dll") Then ciVer = fso.GetFileVersion(sysnative ^& "\ci.dll")
 >> "%KB_VBS%" echo If fso.FileExists(sysnative ^& "\wintrust.dll") Then wtVer = fso.GetFileVersion(sysnative ^& "\wintrust.dll")
->> "%KB_VBS%" echo If hasCbs And VersionAtLeast(ciVer, 6, 1, 7601, 24499) And VersionAtLeast(wtVer, 6, 1, 7601, 24499) Then
+>> "%KB_VBS%" echo If hasCbs And VersionAtLeast(ciVer, 6, 1, 7601, 24158) And VersionAtLeast(wtVer, 6, 1, 7601, 24382) Then
 >> "%KB_VBS%" echo   WScript.Quit 0
 >> "%KB_VBS%" echo Else
 >> "%KB_VBS%" echo   WScript.Quit 1

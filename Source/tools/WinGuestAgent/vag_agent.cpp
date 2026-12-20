@@ -1246,9 +1246,11 @@ void QueryAllKbStatus(bool forceRefresh, bool& outKb3140245, bool& outKb4019276,
             static const wchar_t* kWin7SsuNeedles[] = { L"kb4490628", L"kb4536952", L"kb4575903" };
             static const wchar_t* kWin7Sha2Needles[] = { L"kb4474419" };
             kbSsu = HasCbsPackageInstalled(kWin7SsuNeedles, 3);
+            // Official Microsoft KB4474419-v3 (x64 & x86) VS_FIXEDFILEINFO floors:
+            // ci.dll = 6.1.7601.24158 (manifest 24384), wintrust.dll = 6.1.7601.24382 (RTM = 17514).
             uint16_t ciVer[4] = {}, wtVer[4] = {};
-            bool ciOk = GetSystemFileQuadVersion(L"ci.dll", ciVer) && IsQuadVersionAtLeast(ciVer, 6, 1, 7601, 24499);
-            bool wtOk = GetSystemFileQuadVersion(L"wintrust.dll", wtVer) && IsQuadVersionAtLeast(wtVer, 6, 1, 7601, 24499);
+            bool ciOk = GetSystemFileQuadVersion(L"ci.dll", ciVer) && IsQuadVersionAtLeast(ciVer, 6, 1, 7601, 24158);
+            bool wtOk = GetSystemFileQuadVersion(L"wintrust.dll", wtVer) && IsQuadVersionAtLeast(wtVer, 6, 1, 7601, 24382);
             kbSha2 = HasCbsPackageInstalled(kWin7Sha2Needles, 1) && ciOk && wtOk;
         }
     } else if (nt.major == 6 && nt.minor == 0) {

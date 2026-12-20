@@ -747,11 +747,13 @@ bool IsKB4474419Present() {
     if (!(nt.major == 6 && nt.minor == 1 && nt.build == 7601)) return false;
     static const wchar_t* kNeedles[] = { L"kb4474419" };
     if (!HasCbsPackageInstalled(kNeedles, 1)) return false;
+    // Official Microsoft KB4474419-v3 (x64 & x86) VS_FIXEDFILEINFO floors:
+    // ci.dll = 6.1.7601.24158 (manifest 24384), wintrust.dll = 6.1.7601.24382 (RTM = 17514).
     uint16_t ciVer[4] = {}, wtVer[4] = {};
     return GetSystemFileQuadVersion(L"ci.dll", ciVer) &&
-           IsQuadVersionAtLeast(ciVer, 6, 1, 7601, 24499) &&
+           IsQuadVersionAtLeast(ciVer, 6, 1, 7601, 24158) &&
            GetSystemFileQuadVersion(L"wintrust.dll", wtVer) &&
-           IsQuadVersionAtLeast(wtVer, 6, 1, 7601, 24499);
+           IsQuadVersionAtLeast(wtVer, 6, 1, 7601, 24382);
 }
 
 using vag_driver_verify::BindingVerdict;

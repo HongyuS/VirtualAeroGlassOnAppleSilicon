@@ -500,11 +500,14 @@ int main(int argc, char** argv) {
         self.assertNotIn('depend= WinFsp.Launcher', text)
         self.assertIn('VAGInstallUpdates', text)
         self.assertIn('--install-updates', text)
-        # Win7 SP1 KB4474419 gate must require CBS CurrentState=112 (0x70) + ci.dll/wintrust.dll >= 6.1.7601.24499.
+        # Win7 SP1 KB4474419-v3 gate must require CBS CurrentState=112 (0x70) +
+        # ci.dll >= 6.1.7601.24158 and wintrust.dll >= 6.1.7601.24382 (official VS_FIXEDFILEINFO).
         self.assertIn('kb4474419', text)
         self.assertIn('CurrentState', text)
         self.assertIn('CLng(stVal) = 112', text)
-        self.assertIn('24499', text)
+        self.assertIn('24158', text)
+        self.assertIn('24382', text)
+        self.assertNotIn('24499', text)
         # WOW64 guard: %SYSNATIVE%\cscript.exe is native-arch, so it MUST receive %SystemRoot%\System32, NOT %SYSNATIVE%!
         self.assertIn(r'"%SYSNATIVE%\cscript.exe" //nologo "%KB_VBS%" "%SystemRoot%\System32"', text)
         self.assertNotIn(r'"%SYSNATIVE%\cscript.exe" //nologo "%KB_VBS%" "%SYSNATIVE%"', text)
@@ -527,7 +530,9 @@ int main(int argc, char** argv) {
         self.assertIn('VAGInstallUpdates', cpp)
         self.assertIn('--install-updates', cpp)
         self.assertIn('state == 0x70u', cpp)
-        self.assertIn('24499', cpp)
+        self.assertIn('24158', cpp)
+        self.assertIn('24382', cpp)
+        self.assertNotIn('24499', cpp)
 
     def test_express_install_two_phase_updates_state_machine(self) -> None:
         stage_raw = STAGE_EXPRESS_CMD.read_bytes()
@@ -574,7 +579,8 @@ int main(int argc, char** argv) {
             'state == 0x70u',
             'ci.dll',
             'wintrust.dll',
-            '24499',
+            '24158',
+            '24382',
             'VAGVirtioFsControl',
             'QUERY_STATE',
             'SYNC_SHARES',
@@ -605,6 +611,7 @@ int main(int argc, char** argv) {
             '0x800F0823',
         ):
             self.assertIn(token, src, f'Missing expected M-FS-3 contract token in vag_agent.cpp: {token}')
+        self.assertNotIn('24499', src, 'Stale 24499 KB4474419 floor rejects real Microsoft KB4474419-v3')
         # Verify HandleVirtioFsSharesUpdatedWorker syncs VirtIO-FS BEFORE conditionally clearing WebDAV Z:.
         fn_start = src.index('void HandleVirtioFsSharesUpdatedWorker(')
         fn_end = src.index('\n}\n', fn_start)
