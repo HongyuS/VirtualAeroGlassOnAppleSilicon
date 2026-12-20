@@ -4214,10 +4214,10 @@ index b89071c..2af22e9 100644
      return ParseIds(ids, uid, gid);
  }
 diff --git a/viofs/svc/virtiofs.cpp b/viofs/svc/virtiofs.cpp
-index 2697709..640a7a1 100644
+index 2697709..c34e26a 100644
 --- a/viofs/svc/virtiofs.cpp
 +++ b/viofs/svc/virtiofs.cpp
-@@ -28,153 +28,476 @@
+@@ -28,153 +28,477 @@
   */
  
  #pragma warning(push)
@@ -4590,6 +4590,7 @@ index 2697709..640a7a1 100644
 +    bool CachedInfoValid{false};
 +    std::atomic<bool> CleanedUp{false};
 +    std::atomic<bool> Deleted{false};
++    std::atomic<bool> OpenedForWrite{false};
 +    std::atomic<uint32_t> RefCount{1};
 +    VIRTFS_FILE_CONTEXT *ActivePrev{NULL};
 +    VIRTFS_FILE_CONTEXT *ActiveNext{NULL};
@@ -4764,7 +4765,7 @@ index 2697709..640a7a1 100644
             const std::wstring &FileSystemName,
             const std::wstring &MountPoint,
             const std::wstring &VolumePrefix,
-@@ -184,9 +507,10 @@ struct VIRTFS
+@@ -184,9 +508,10 @@ struct VIRTFS
             bool AutoOwnerIds,
             uint32_t OwnerUid,
             uint32_t OwnerGid)
@@ -4778,7 +4779,7 @@ index 2697709..640a7a1 100644
      {
          if (!AutoOwnerIds)
          {
-@@ -195,65 +519,146 @@ struct VIRTFS
+@@ -195,65 +520,148 @@ struct VIRTFS
          }
      }
  
@@ -4841,6 +4842,7 @@ index 2697709..640a7a1 100644
 +    VOID NodeInvalidateAttr(uint64_t NodeId);
 +    VOID ReleaseFileHandleNow(VIRTFS_FILE_CONTEXT *Ctx, bool MarkDeleted);
 +    VOID ReclaimCleanedUpHandlesForNode(uint64_t NodeId, VIRTFS_FILE_CONTEXT *ExcludeCtx);
++    VIRTFS_FILE_CONTEXT *AcquireWritableSiblingContext(uint64_t NodeId, VIRTFS_FILE_CONTEXT *ExcludeCtx);
 +
 +    VOID DentryPutPositive(uint64_t ParentId, const char *Name, size_t NameLen, uint64_t NodeId, ULONGLONG ExpiryMs, uint64_t Gen);
 +    VOID DentryPutNegative(uint64_t ParentId, const char *Name, size_t NameLen, ULONGLONG ExpiryMs, uint64_t Gen);
@@ -4883,6 +4885,7 @@ index 2697709..640a7a1 100644
      NTSTATUS SubmitInitRequest();
 +    NTSTATUS SubmitDestroyRequest();
      NTSTATUS SubmitOpenRequest(UINT32 GrantedAccess, VIRTFS_FILE_CONTEXT *FileContext);
++    NTSTATUS SubmitRawOpenHandle(uint64_t NodeId, uint32_t OpenFlags, uint64_t *OutFh);
 +    NTSTATUS SubmitReleaseHandle(uint64_t NodeId, uint64_t FileHandle, BOOLEAN IsDirectory);
 +    NTSTATUS SubmitReleaseRequest(const VIRTFS_FILE_CONTEXT *FileContext);
      NTSTATUS SubmitReadDirRequest(const VIRTFS_FILE_CONTEXT *FileContext,
@@ -4964,7 +4967,7 @@ index 2697709..640a7a1 100644
  static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
                               PVOID FileContext0,
                               UINT32 FileAttributes,
-@@ -262,422 +667,272 @@ static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
+@@ -262,422 +670,272 @@ static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
                               UINT64 LastWriteTime,
                               UINT64 ChangeTime,
                               FSP_FSCTL_FILE_INFO *FileInfo);
@@ -5571,7 +5574,7 @@ index 2697709..640a7a1 100644
              Attributes = FILE_ATTRIBUTE_REPARSE_POINT;
              break;
  
-@@ -688,10 +943,10 @@ static UINT32 PosixUnixModeToAttributes(VIRTFS *VirtFs, uint64_t nodeid, uint32_
+@@ -688,10 +946,10 @@ static UINT32 PosixUnixModeToAttributes(VIRTFS *VirtFs, uint64_t nodeid, uint32_
  
      if (Attributes & FILE_ATTRIBUTE_REPARSE_POINT)
      {
@@ -5584,7 +5587,7 @@ index 2697709..640a7a1 100644
      {
          Attributes |= FILE_ATTRIBUTE_READONLY;
      }
-@@ -701,67 +956,27 @@ static UINT32 PosixUnixModeToAttributes(VIRTFS *VirtFs, uint64_t nodeid, uint32_
+@@ -701,67 +959,27 @@ static UINT32 PosixUnixModeToAttributes(VIRTFS *VirtFs, uint64_t nodeid, uint32_
  
  static uint32_t AccessToUnixFlags(UINT32 GrantedAccess)
  {
@@ -5667,7 +5670,7 @@ index 2697709..640a7a1 100644
      FileInfo->ReparseTag = 0;
  
      if (FileInfo->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-@@ -798,2341 +1013,4341 @@ static VOID SetFileInfo(VIRTFS *VirtFs, struct fuse_entry_out *entry, FSP_FSCTL_
+@@ -798,2341 +1016,4567 @@ static VOID SetFileInfo(VIRTFS *VirtFs, struct fuse_entry_out *entry, FSP_FSCTL_
          FileInfo->CreationTime = FileInfo->LastAccessTime;
      }
  
@@ -6649,6 +6652,7 @@ index 2697709..640a7a1 100644
 +        fhToRelease = Ctx->FileHandle;
 +        Ctx->FileHandle = INVALID_FILE_HANDLE;
 +    }
++    Ctx->OpenedForWrite.store(false, std::memory_order_release);
 +    ReleaseSRWLockExclusive(&Ctx->HandleLock);
  
 -        if (NT_SUCCESS(Status))
@@ -6707,7 +6711,7 @@ index 2697709..640a7a1 100644
 -                                    PVIRTFS_FILE_CONTEXT FileContext,
 -                                    FSP_FSCTL_FILE_INFO *FileInfo,
 -                                    PSECURITY_DESCRIPTOR *SecurityDescriptor)
-+VOID VIRTFS::NodeInvalidateAttr(uint64_t NodeId)
++VIRTFS_FILE_CONTEXT *VIRTFS::AcquireWritableSiblingContext(uint64_t NodeId, VIRTFS_FILE_CONTEXT *ExcludeCtx)
  {
 -    NTSTATUS Status;
 -    FUSE_GETATTR_IN getattr_in;
@@ -6717,8 +6721,52 @@ index 2697709..640a7a1 100644
 +    if (NodeId <= FUSE_ROOT_ID)
      {
 -        return STATUS_INVALID_PARAMETER;
-+        return;
++        return NULL;
      }
+ 
+-    FUSE_HEADER_INIT(&getattr_in.hdr, FUSE_GETATTR, FileContext->NodeId, sizeof(getattr_in.getattr));
++    VIRTFS_FILE_CONTEXT *primary = NULL;
++    VIRTFS_FILE_CONTEXT *standby = NULL;
++    NodeShard &shard = NodeShards[NodeShardIndex(NodeId)];
++    AcquireSRWLockShared(&shard.Lock);
++    auto it = shard.Nodes.find(NodeId);
++    if (it != shard.Nodes.end())
++    {
++        for (VIRTFS_FILE_CONTEXT *ctx : it->second.OpenContexts)
++        {
++            if (ctx != NULL && ctx != ExcludeCtx &&
++                !ctx->IsDirectory &&
++                !ctx->Deleted.load(std::memory_order_acquire) &&
++                ctx->OpenedForWrite.load(std::memory_order_acquire))
++            {
++                if (!ctx->CleanedUp.load(std::memory_order_acquire))
++                {
++                    primary = ctx;
++                    break;
++                }
++                if (standby == NULL)
++                {
++                    standby = ctx;
++                }
++            }
++        }
++    }
++    VIRTFS_FILE_CONTEXT *chosen = (primary != NULL) ? primary : standby;
++    if (chosen != NULL)
++    {
++        chosen->AddRef();
++    }
++    ReleaseSRWLockShared(&shard.Lock);
++    return chosen;
++}
+ 
+-    ZeroMemory(&getattr_in.getattr, sizeof(getattr_in.getattr));
++VOID VIRTFS::NodeInvalidateAttr(uint64_t NodeId)
++{
++    if (NodeId <= FUSE_ROOT_ID)
++    {
++        return;
++    }
 +    NodeShard &shard = NodeShards[NodeShardIndex(NodeId)];
 +    AcquireSRWLockExclusive(&shard.Lock);
 +    auto it = shard.Nodes.find(NodeId);
@@ -6729,7 +6777,7 @@ index 2697709..640a7a1 100644
 +    ReleaseSRWLockExclusive(&shard.Lock);
 +}
  
--    FUSE_HEADER_INIT(&getattr_in.hdr, FUSE_GETATTR, FileContext->NodeId, sizeof(getattr_in.getattr));
+-    if (FileContext->FileHandle != INVALID_FILE_HANDLE)
 +// ---------------------------------------------------------------------------
 +// 64-Shard Bounded LRU DentryCache (Pos 65K / Neg 16K)
 +// ---------------------------------------------------------------------------
@@ -6741,18 +6789,6 @@ index 2697709..640a7a1 100644
 +                               uint64_t Gen)
 +{
 +    if (NodeId <= FUSE_ROOT_ID || NameLen == 0)
-+    {
-+        return;
-+    }
- 
--    ZeroMemory(&getattr_in.getattr, sizeof(getattr_in.getattr));
-+    DentryKey key{ParentId, FoldNameForCache(Name, NameLen)};
-+    size_t idx = HashDentryKey(key.ParentId, key.FoldedName) & (NUM_SHARDS - 1);
-+    DentryShard &shard = DentryShards[idx];
- 
--    if (FileContext->FileHandle != INVALID_FILE_HANDLE)
-+    // Pin target node BEFORE inserting into dentry cache (prevents premature forget).
-+    if (!NodeTryAddCachePin(NodeId, Gen))
      {
 -        getattr_in.getattr.fh = FileContext->FileHandle;
 -        getattr_in.getattr.getattr_flags |= FUSE_GETATTR_FH;
@@ -6760,25 +6796,34 @@ index 2697709..640a7a1 100644
      }
  
 -    Status = VirtFsFuseRequest(VirtFs->Device, &getattr_in, sizeof(getattr_in), &getattr_out, sizeof(getattr_out));
-+    uint64_t dropNode1 = 0;
-+    uint64_t dropNode2 = 0;
++    DentryKey key{ParentId, FoldNameForCache(Name, NameLen)};
++    size_t idx = HashDentryKey(key.ParentId, key.FoldedName) & (NUM_SHARDS - 1);
++    DentryShard &shard = DentryShards[idx];
  
 -    if (NT_SUCCESS(Status))
-+    AcquireSRWLockExclusive(&shard.Lock);
-+    try
++    // Pin target node BEFORE inserting into dentry cache (prevents premature forget).
++    if (!NodeTryAddCachePin(NodeId, Gen))
      {
 -        struct fuse_attr *attr = &getattr_out.attr.attr;
 -
 -        if (FileInfo != NULL)
-+        if (CacheGeneration.load(std::memory_order_acquire) != Gen)
-         {
+-        {
 -            struct fuse_entry_out entry;
--
++        return;
++    }
+ 
 -            ZeroMemory(&entry, sizeof(entry));
 -            entry.nodeid = FileContext->NodeId;
 -            entry.attr = *attr;
--
++    uint64_t dropNode1 = 0;
++    uint64_t dropNode2 = 0;
+ 
 -            SetFileInfo(VirtFs, &entry, FileInfo);
++    AcquireSRWLockExclusive(&shard.Lock);
++    try
++    {
++        if (CacheGeneration.load(std::memory_order_acquire) != Gen)
++        {
 +            dropNode1 = NodeId;
          }
 -
@@ -7053,15 +7098,15 @@ index 2697709..640a7a1 100644
 -    NTSTATUS Status;
 -    FUSE_STATFS_IN statfs_in;
 -    FUSE_STATFS_OUT statfs_out;
--
--    FUSE_HEADER_INIT(&statfs_in.hdr, FUSE_STATFS, FUSE_ROOT_ID, 0);
 +    CacheGeneration.fetch_add(1, std::memory_order_acq_rel);
  
--    Status = VirtFsFuseRequest(VirtFs->Device, &statfs_in, sizeof(statfs_in), &statfs_out, sizeof(statfs_out));
+-    FUSE_HEADER_INIT(&statfs_in.hdr, FUSE_STATFS, FUSE_ROOT_ID, 0);
 +    AcquireSRWLockExclusive(&StatFsLock);
 +    CachedStatFsExpiryMs = 0;
 +    ReleaseSRWLockExclusive(&StatFsLock);
  
+-    Status = VirtFsFuseRequest(VirtFs->Device, &statfs_in, sizeof(statfs_in), &statfs_out, sizeof(statfs_out));
+-
 -    if (NT_SUCCESS(Status))
 +    for (size_t i = 0; i < NUM_SHARDS; i++)
      {
@@ -7109,10 +7154,10 @@ index 2697709..640a7a1 100644
 -    DWORD SecuritySize;
 -    NTSTATUS Status;
 -    FUSE_LOOKUP_OUT lookup_out;
--
--    DBG("\"%S\"", FileName);
 +    PurgeDentryCachesOnly();
  
+-    DBG("\"%S\"", FileName);
+-
 -    Status = VirtFsLookupFileName(VirtFs, FileName, &lookup_out);
 -    if (NT_SUCCESS(Status))
 +    for (size_t i = 0; i < NUM_SHARDS; i++)
@@ -7402,56 +7447,86 @@ index 2697709..640a7a1 100644
 +    FUSE_HEADER_INIT(&destroy_in.hdr, FUSE_DESTROY, FUSE_ROOT_ID, 0);
 +    return VirtFsFuseRequest(Device, &destroy_in, sizeof(destroy_in), &destroy_out, sizeof(destroy_out));
 +}
-+
+ 
+-    FileContext->FileHandle = INVALID_FILE_HANDLE;
+-
+-    if (!!(FileAttributes & FILE_ATTRIBUTE_READONLY) == TRUE)
+-    {
+-        Mode &= ~0222;
+-    }
 +NTSTATUS VIRTFS::SubmitOpenRequest(UINT32 GrantedAccess, VIRTFS_FILE_CONTEXT *FileContext)
 +{
 +    FUSE_OPEN_IN open_in{};
 +    FUSE_OPEN_OUT open_out{};
  
--    FileContext->FileHandle = INVALID_FILE_HANDLE;
+-    if (CreateOptions & FILE_DIRECTORY_FILE)
+-    {
+-        FileContext->IsDirectory = TRUE;
++    uint32_t openFlags =
++        FileContext->IsDirectory ? (LINUX_O_RDONLY | LINUX_O_DIRECTORY) : AccessToUnixFlags(GrantedAccess);
+ 
+-        Status = VirtFsCreateDir(VirtFs, FileContext, filename, parent, Mode, FileInfo);
 +    FUSE_HEADER_INIT(&open_in.hdr,
 +                     FileContext->IsDirectory ? FUSE_OPENDIR : FUSE_OPEN,
 +                     FileContext->NodeId,
 +                     sizeof(open_in.open));
-+    open_in.open.flags =
-+        FileContext->IsDirectory ? (LINUX_O_RDONLY | LINUX_O_DIRECTORY) : AccessToUnixFlags(GrantedAccess);
- 
--    if (!!(FileAttributes & FILE_ATTRIBUTE_READONLY) == TRUE)
-+    NTSTATUS Status = VirtFsFuseRequest(Device, &open_in, sizeof(open_in), &open_out, sizeof(open_out));
-+    if (Status == STATUS_ACCESS_DENIED &&
-+        !FileContext->IsDirectory &&
-+        open_in.open.flags == LINUX_O_RDWR &&
-+        ((GrantedAccess & FILE_READ_DATA) == 0))
-     {
--        Mode &= ~0222;
-+        FUSE_HEADER_INIT(&open_in.hdr, FUSE_OPEN, FileContext->NodeId, sizeof(open_in.open));
-+        open_in.open.flags = LINUX_O_WRONLY;
-+        Status = VirtFsFuseRequest(Device, &open_in, sizeof(open_in), &open_out, sizeof(open_out));
-     }
--
--    if (CreateOptions & FILE_DIRECTORY_FILE)
-+    if (!NT_SUCCESS(Status))
-     {
--        FileContext->IsDirectory = TRUE;
-+        return Status;
-+    }
- 
--        Status = VirtFsCreateDir(VirtFs, FileContext, filename, parent, Mode, FileInfo);
-+    FileContext->FileHandle = open_out.open.fh;
-+    return STATUS_SUCCESS;
-+}
++    open_in.open.flags = openFlags;
  
 -        if (NT_SUCCESS(Status))
 -        {
 -            Status = VirtFs->SubmitOpenRequest(GrantedAccess, FileContext);
 -        }
--    }
++    NTSTATUS Status = VirtFsFuseRequest(Device, &open_in, sizeof(open_in), &open_out, sizeof(open_out));
++    if (Status == STATUS_ACCESS_DENIED &&
++        !FileContext->IsDirectory &&
++        openFlags == LINUX_O_RDWR &&
++        ((GrantedAccess & FILE_READ_DATA) == 0))
++    {
++        FUSE_HEADER_INIT(&open_in.hdr, FUSE_OPEN, FileContext->NodeId, sizeof(open_in.open));
++        openFlags = LINUX_O_WRONLY;
++        open_in.open.flags = openFlags;
++        Status = VirtFsFuseRequest(Device, &open_in, sizeof(open_in), &open_out, sizeof(open_out));
+     }
 -    else
++    if (!NT_SUCCESS(Status))
+     {
+-        Status = VirtFsCreateFile(VirtFs, FileContext, GrantedAccess, filename, parent, Mode, AllocationSize, FileInfo);
++        return Status;
+     }
+ 
++    FileContext->FileHandle = open_out.open.fh;
++    FileContext->OpenedForWrite.store((!FileContext->IsDirectory) && ((openFlags & 0x3U) != LINUX_O_RDONLY),
++                                      std::memory_order_release);
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS VIRTFS::SubmitRawOpenHandle(uint64_t NodeId, uint32_t OpenFlags, uint64_t *OutFh)
++{
++    FUSE_OPEN_IN open_in{};
++    FUSE_OPEN_OUT open_out{};
++
++    FUSE_HEADER_INIT(&open_in.hdr, FUSE_OPEN, NodeId, sizeof(open_in.open));
++    open_in.open.flags = OpenFlags;
++
++    NTSTATUS Status = VirtFsFuseRequest(Device, &open_in, sizeof(open_in), &open_out, sizeof(open_out));
+     if (!NT_SUCCESS(Status))
+     {
+-        SafeHeapFree(FileContext);
+         return Status;
+     }
+ 
+-    *PFileContext = FileContext;
++    *OutFh = open_out.open.fh;
++    return STATUS_SUCCESS;
++}
+ 
+-    VirtFs->RegisterRefresh(FileContext, FileName);
 +NTSTATUS VIRTFS::SubmitReleaseHandle(uint64_t NodeId, uint64_t FileHandle, BOOLEAN IsDirectory)
 +{
 +    FUSE_RELEASE_IN release_in{};
 +    FUSE_RELEASE_OUT release_out{};
-+
+ 
+-    return Status;
 +    FUSE_HEADER_INIT(&release_in.hdr,
 +                     IsDirectory ? FUSE_RELEASEDIR : FUSE_RELEASE,
 +                     NodeId,
@@ -7462,13 +7537,24 @@ index 2697709..640a7a1 100644
 +    release_in.release.release_flags = 0;
 +
 +    return VirtFsFuseRequest(Device, &release_in, sizeof(release_in), &release_out, sizeof(release_out));
-+}
-+
+ }
+ 
+-static NTSTATUS Open(FSP_FILE_SYSTEM *FileSystem,
+-                     PWSTR FileName,
+-                     UINT32 CreateOptions,
+-                     UINT32 GrantedAccess,
+-                     PVOID *PFileContext,
+-                     FSP_FSCTL_FILE_INFO *FileInfo)
 +NTSTATUS VIRTFS::SubmitReleaseRequest(const VIRTFS_FILE_CONTEXT *FileContext)
-+{
+ {
+-    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
+-    VIRTFS_FILE_CONTEXT *FileContext;
+-    NTSTATUS Status;
+-    FUSE_LOOKUP_OUT lookup_out;
 +    return SubmitReleaseHandle(FileContext->NodeId, FileContext->FileHandle, FileContext->IsDirectory);
 +}
-+
+ 
+-    DBG("\"%S\" CreateOptions: 0x%08x GrantedAccess: 0x%08x", FileName, CreateOptions, GrantedAccess);
 +NTSTATUS VIRTFS::SubmitReadDirRequest(const VIRTFS_FILE_CONTEXT *FileContext,
 +                                      uint64_t Offset,
 +                                      bool Plus,
@@ -7477,13 +7563,12 @@ index 2697709..640a7a1 100644
 +{
 +    AcquireSRWLockShared(&FileContext->HandleLock);
 +    if (FileContext->Deleted.load(std::memory_order_acquire) || FileContext->FileHandle == INVALID_FILE_HANDLE)
-     {
--        Status = VirtFsCreateFile(VirtFs, FileContext, GrantedAccess, filename, parent, Mode, AllocationSize, FileInfo);
++    {
 +        ReleaseSRWLockShared(&FileContext->HandleLock);
 +        return STATUS_FILE_DELETED;
-     }
++    }
  
--    if (!NT_SUCCESS(Status))
+-    FileContext = (VIRTFS_FILE_CONTEXT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*FileContext));
 +    FUSE_READ_IN read_in{};
 +    FUSE_HEADER_INIT(&read_in.hdr, Plus ? FUSE_READDIRPLUS : FUSE_READDIR, FileContext->NodeId, sizeof(read_in.read));
 +    read_in.read.fh = FileContext->FileHandle;
@@ -7493,63 +7578,53 @@ index 2697709..640a7a1 100644
 +    ReleaseSRWLockShared(&FileContext->HandleLock);
 +    return Status;
 +}
-+
+ 
+-    if (FileContext == NULL)
 +NTSTATUS VIRTFS::SubmitLookupWire(uint64_t Parent, const char *Name, FUSE_LOOKUP_OUT *LookupOut)
 +{
 +    size_t nameLen = strlen(Name);
 +    if (nameLen >= MAX_NAME_LENGTH)
      {
--        SafeHeapFree(FileContext);
--        return Status;
+-        return STATUS_INSUFFICIENT_RESOURCES;
 +        return STATUS_NAME_TOO_LONG;
      }
  
--    *PFileContext = FileContext;
--
--    VirtFs->RegisterRefresh(FileContext, FileName);
+-    FileContext->FileHandle = INVALID_FILE_HANDLE;
 +    FUSE_LOOKUP_IN lookup_in{};
 +    FUSE_HEADER_INIT(&lookup_in.hdr, FUSE_LOOKUP, Parent, static_cast<uint32_t>(nameLen + 1));
 +    memcpy(lookup_in.name, Name, nameLen + 1);
  
--    return Status;
+-    Status = VirtFsLookupFileName(VirtFs, FileName, &lookup_out);
+-    if (!NT_SUCCESS(Status))
 +    return VirtFsFuseRequest(Device, &lookup_in, lookup_in.hdr.len, LookupOut, sizeof(*LookupOut));
- }
- 
--static NTSTATUS Open(FSP_FILE_SYSTEM *FileSystem,
--                     PWSTR FileName,
--                     UINT32 CreateOptions,
--                     UINT32 GrantedAccess,
--                     PVOID *PFileContext,
--                     FSP_FSCTL_FILE_INFO *FileInfo)
++}
++
 +NTSTATUS VIRTFS::LookupChildCached(uint64_t Parent,
 +                                   const char *Name,
 +                                   FUSE_LOOKUP_OUT *OutEntry,
 +                                   uint64_t *OutPinnedNode,
 +                                   bool *OutFromCache)
- {
--    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
--    VIRTFS_FILE_CONTEXT *FileContext;
--    NTSTATUS Status;
--    FUSE_LOOKUP_OUT lookup_out;
++{
 +    *OutPinnedNode = 0;
 +    if (OutFromCache != NULL) *OutFromCache = false;
 +    size_t nameLen = strlen(Name);
 +    if (nameLen == 0 || nameLen >= MAX_NAME_LENGTH)
-+    {
+     {
+-        SafeHeapFree(FileContext);
+-        return Status;
 +        return STATUS_OBJECT_NAME_INVALID;
-+    }
+     }
  
--    DBG("\"%S\" CreateOptions: 0x%08x GrantedAccess: 0x%08x", FileName, CreateOptions, GrantedAccess);
+-    FileContext->NodeId = lookup_out.entry.nodeid;
 +    uint64_t curGen = CacheGeneration.load(std::memory_order_acquire);
 +    ULONGLONG now = GetTickCount64();
  
--    FileContext = (VIRTFS_FILE_CONTEXT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*FileContext));
+-    if ((lookup_out.entry.attr.mode & S_IFLNK) != S_IFLNK)
 +    // 1. Check 64-shard DentryCache with SHARED lock (true parallel 32-thread reads!)
 +    DentryKey key{Parent, FoldNameForCache(Name, nameLen)};
 +    size_t idx = HashDentryKey(key.ParentId, key.FoldedName) & (NUM_SHARDS - 1);
 +    DentryShard &shard = DentryShards[idx];
- 
--    if (FileContext == NULL)
++
 +    uint64_t hitNodeId = 0;
 +    bool negHit = false;
 +
@@ -7557,40 +7632,73 @@ index 2697709..640a7a1 100644
 +    auto posIt = shard.PosMap.find(key);
 +    if (posIt != shard.PosMap.end() && posIt->second.Generation == curGen && now < posIt->second.ExpiryMs)
      {
--        return STATUS_INSUFFICIENT_RESOURCES;
+-        FileContext->IsDirectory = !!(lookup_out.entry.attr.mode & S_IFDIR);
+-        Status = VirtFs->SubmitOpenRequest(GrantedAccess, FileContext);
+-        if (!NT_SUCCESS(Status))
 +        hitNodeId = posIt->second.NodeId;
 +    }
 +    else
 +    {
 +        auto negIt = shard.NegMap.find(key);
 +        if (negIt != shard.NegMap.end() && negIt->second.Generation == curGen && now < negIt->second.ExpiryMs)
-+        {
+         {
+-            SafeHeapFree(FileContext);
+-            return Status;
 +            negHit = true;
-+        }
+         }
      }
 +    ReleaseSRWLockShared(&shard.Lock);
  
--    FileContext->FileHandle = INVALID_FILE_HANDLE;
+-    SetFileInfo(VirtFs, &lookup_out.entry, FileInfo);
+-    *PFileContext = FileContext;
+-
+-    if (FileContext->FileHandle != INVALID_FILE_HANDLE)
 +    if (negHit)
-+    {
+     {
+-        VirtFs->RegisterRefresh(FileContext, FileName);
 +        return STATUS_OBJECT_NAME_NOT_FOUND;
-+    }
+     }
  
--    Status = VirtFsLookupFileName(VirtFs, FileName, &lookup_out);
--    if (!NT_SUCCESS(Status))
+-    return Status;
+-}
+-
+-static NTSTATUS Overwrite(FSP_FILE_SYSTEM *FileSystem,
+-                          PVOID FileContext0,
+-                          UINT32 FileAttributes,
+-                          BOOLEAN ReplaceFileAttributes,
+-                          UINT64 AllocationSize,
+-                          FSP_FSCTL_FILE_INFO *FileInfo)
+-{
+-    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
+-    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    NTSTATUS Status;
+-
+-    DBG("FileAttributes: 0x%08x ReplaceFileAttributes: %d "
+-        "AllocationSize: %I64u",
+-        FileAttributes,
+-        ReplaceFileAttributes,
+-        AllocationSize);
+-
+-    if ((FileAttributes != 0) && (FileAttributes != INVALID_FILE_ATTRIBUTES))
 +    if (hitNodeId != 0)
      {
--        SafeHeapFree(FileContext);
--        return Status;
+-        if (ReplaceFileAttributes == FALSE)
 +        if (NodeTryPinAndGetAttr(hitNodeId, curGen, now, &OutEntry->entry))
-+        {
+         {
+-            Status = GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
+-            if (!NT_SUCCESS(Status))
+-            {
+-                return Status;
+-            }
+-
+-            FileAttributes |= FileInfo->FileAttributes;
 +            *OutPinnedNode = hitNodeId;
 +            if (OutFromCache != NULL) *OutFromCache = true;
 +            return STATUS_SUCCESS;
-+        }
-     }
+         }
++    }
  
--    FileContext->NodeId = lookup_out.entry.nodeid;
+-        if ((FileAttributes != FileInfo->FileAttributes))
 +    // 2. Cache miss: wire FUSE_LOOKUP
 +    NTSTATUS Status = SubmitLookupWire(Parent, Name, OutEntry);
 +    if (Status == STATUS_OBJECT_NAME_NOT_FOUND && SlowCaseFallback)
@@ -7599,78 +7707,78 @@ index 2697709..640a7a1 100644
 +        parentCtx.IsDirectory = TRUE;
 +        parentCtx.NodeId = Parent;
 +        if (NT_SUCCESS(SubmitOpenRequest(0, &parentCtx)))
-+        {
+         {
+-            Status = SetBasicInfo(FileSystem, FileContext0, FileAttributes, 0LL, 0LL, 0LL, 0LL, FileInfo);
+-
+-            if (!NT_SUCCESS(Status))
 +            std::string matched;
 +            NTSTATUS searchSt = ReadDirAndIgnoreCaseSearch(&parentCtx, Name, matched);
 +            (VOID)SubmitReleaseRequest(&parentCtx);
 +            if (NT_SUCCESS(searchSt))
-+            {
+             {
+-                return Status;
 +                Status = SubmitLookupWire(Parent, matched.c_str(), OutEntry);
-+            }
-+        }
-+    }
- 
--    if ((lookup_out.entry.attr.mode & S_IFLNK) != S_IFLNK)
-+    if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
-     {
--        FileContext->IsDirectory = !!(lookup_out.entry.attr.mode & S_IFDIR);
--        Status = VirtFs->SubmitOpenRequest(GrantedAccess, FileContext);
--        if (!NT_SUCCESS(Status))
-+        if (Parent > FUSE_ROOT_ID)
-         {
--            SafeHeapFree(FileContext);
--            return Status;
-+            DentryPutNegative(Parent, Name, nameLen, now + NEG_DENTRY_TTL_MS, curGen);
+             }
          }
-+        return Status;
      }
  
--    SetFileInfo(VirtFs, &lookup_out.entry, FileInfo);
--    *PFileContext = FileContext;
+-    return SetFileSize(FileSystem, FileContext0, AllocationSize, FALSE, FileInfo);
+-}
++    if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
++    {
++        if (Parent > FUSE_ROOT_ID)
++        {
++            DentryPutNegative(Parent, Name, nameLen, now + NEG_DENTRY_TTL_MS, curGen);
++        }
++        return Status;
++    }
+ 
+-NTSTATUS VIRTFS::SubmitReleaseRequest(const VIRTFS_FILE_CONTEXT *FileContext)
+-{
+-    FUSE_RELEASE_IN release_in;
+-    FUSE_RELEASE_OUT release_out;
 +    if (!NT_SUCCESS(Status))
 +    {
 +        return Status;
 +    }
  
--    if (FileContext->FileHandle != INVALID_FILE_HANDLE)
+-    FUSE_HEADER_INIT(&release_in.hdr,
+-                     FileContext->IsDirectory ? FUSE_RELEASEDIR : FUSE_RELEASE,
+-                     FileContext->NodeId,
+-                     sizeof(release_in.release));
 +    uint64_t nodeId = OutEntry->entry.nodeid;
 +    NodeOnWireLookup(nodeId, &OutEntry->entry, curGen, now);
 +    *OutPinnedNode = nodeId;
-+
+ 
+-    release_in.release.fh = FileContext->FileHandle;
+-    release_in.release.flags = 0;
+-    release_in.release.lock_owner = 0;
+-    release_in.release.release_flags = 0;
 +    // Cache positive dentry ONLY when host allows caching (entry_valid > 0 || entry_valid_nsec > 0).
 +    ULONGLONG entryTtl = ComputeEntryTtlMs(OutEntry->entry.entry_valid, OutEntry->entry.entry_valid_nsec, POS_DENTRY_TTL_MS);
 +    if (entryTtl > 0)
-     {
--        VirtFs->RegisterRefresh(FileContext, FileName);
++    {
 +        DentryPutPositive(Parent, Name, nameLen, nodeId, now + entryTtl, curGen);
-     }
++    }
  
--    return Status;
+-    return VirtFsFuseRequest(Device, &release_in, sizeof(release_in), &release_out, sizeof(release_out));
 +    return STATUS_SUCCESS;
  }
  
--static NTSTATUS Overwrite(FSP_FILE_SYSTEM *FileSystem,
--                          PVOID FileContext0,
--                          UINT32 FileAttributes,
--                          BOOLEAN ReplaceFileAttributes,
--                          UINT64 AllocationSize,
--                          FSP_FSCTL_FILE_INFO *FileInfo)
+-static VOID Close(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0)
 +NTSTATUS VIRTFS::SubmitDeleteRequest(uint64_t Parent, const char *Filename, const VIRTFS_FILE_CONTEXT *FileContext)
  {
 -    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
 -    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
--    NTSTATUS Status;
+-
+-    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
 +    size_t len = strlen(Filename);
 +    if (len >= MAX_NAME_LENGTH)
 +    {
 +        return STATUS_NAME_TOO_LONG;
 +    }
  
--    DBG("FileAttributes: 0x%08x ReplaceFileAttributes: %d "
--        "AllocationSize: %I64u",
--        FileAttributes,
--        ReplaceFileAttributes,
--        AllocationSize);
+-    VirtFs->UnregisterRefresh(FileContext);
 +    FUSE_UNLINK_IN unlink_in{};
 +    FUSE_UNLINK_OUT unlink_out{};
 +    FUSE_HEADER_INIT(&unlink_in.hdr,
@@ -7679,43 +7787,30 @@ index 2697709..640a7a1 100644
 +                     static_cast<uint32_t>(len + 1));
 +    memcpy(unlink_in.name, Filename, len + 1);
  
--    if ((FileAttributes != 0) && (FileAttributes != INVALID_FILE_ATTRIBUTES))
+-    if (FileContext->FileHandle != INVALID_FILE_HANDLE)
 +    NTSTATUS Status = VirtFsFuseRequest(Device, &unlink_in, unlink_in.hdr.len, &unlink_out, sizeof(unlink_out));
 +    if (NT_SUCCESS(Status))
      {
--        if (ReplaceFileAttributes == FALSE)
--        {
--            Status = GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
--            if (!NT_SUCCESS(Status))
--            {
--                return Status;
--            }
+-        (VOID) VirtFs->SubmitReleaseRequest(FileContext);
 +        // Invalidate dentry cache; do NOT forget nodeid yet because open handle still lives until Close().
 +        DentryInvalidate(Parent, Filename, len);
-+    }
+     }
 +    return Status;
 +}
  
--            FileAttributes |= FileInfo->FileAttributes;
--        }
+-    FspFileSystemDeleteDirectoryBuffer(&FileContext->DirBuffer);
 +static NTSTATUS SubmitReadLinkRequest(HANDLE Device, UINT64 NodeId, PWSTR SubstituteName, PUSHORT SubstituteNameLength)
 +{
 +    FUSE_READLINK_IN readlink_in{};
 +    FUSE_READLINK_OUT readlink_out{};
 +    FUSE_HEADER_INIT(&readlink_in.hdr, FUSE_READLINK, NodeId, 0);
  
--        if ((FileAttributes != FileInfo->FileAttributes))
+-    SafeHeapFree(FileContext);
 +    NTSTATUS Status = VirtFsFuseRequest(Device, &readlink_in, sizeof(readlink_in), &readlink_out, sizeof(readlink_out));
 +    if (NT_SUCCESS(Status))
 +    {
 +        if (readlink_out.hdr.len < sizeof(readlink_out.hdr) || readlink_out.hdr.len > sizeof(readlink_out))
-         {
--            Status = SetBasicInfo(FileSystem, FileContext0, FileAttributes, 0LL, 0LL, 0LL, 0LL, FileInfo);
--
--            if (!NT_SUCCESS(Status))
--            {
--                return Status;
--            }
++        {
 +            return STATUS_IO_DEVICE_ERROR;
 +        }
 +        int namelen = static_cast<int>(readlink_out.hdr.len - sizeof(readlink_out.hdr));
@@ -7723,16 +7818,19 @@ index 2697709..640a7a1 100644
 +        if (wlen <= 0)
 +        {
 +            return FspNtStatusFromWin32(GetLastError());
-         }
++        }
 +        SubstituteName[wlen] = L'\0';
 +        *SubstituteNameLength = static_cast<USHORT>(wlen);
-     }
--
--    return SetFileSize(FileSystem, FileContext0, AllocationSize, FALSE, FileInfo);
++    }
 +    return Status;
  }
  
--NTSTATUS VIRTFS::SubmitReleaseRequest(const VIRTFS_FILE_CONTEXT *FileContext)
+-static NTSTATUS Read(FSP_FILE_SYSTEM *FileSystem,
+-                     PVOID FileContext0,
+-                     PVOID Buffer,
+-                     UINT64 Offset,
+-                     ULONG Length,
+-                     PULONG PBytesTransferred)
 +NTSTATUS VIRTFS::SubmitRenameRequest(uint64_t OldParent,
 +                                     uint64_t NewParent,
 +                                     const char *OldName,
@@ -7740,20 +7838,12 @@ index 2697709..640a7a1 100644
 +                                     const char *NewName,
 +                                     int NewNameSize)
  {
--    FUSE_RELEASE_IN release_in;
--    FUSE_RELEASE_OUT release_out;
--
--    FUSE_HEADER_INIT(&release_in.hdr,
--                     FileContext->IsDirectory ? FUSE_RELEASEDIR : FUSE_RELEASE,
--                     FileContext->NodeId,
--                     sizeof(release_in.release));
--
--    release_in.release.fh = FileContext->FileHandle;
--    release_in.release.flags = 0;
--    release_in.release.lock_owner = 0;
--    release_in.release.release_flags = 0;
--
--    return VirtFsFuseRequest(Device, &release_in, sizeof(release_in), &release_out, sizeof(release_out));
+-    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
+-    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    NTSTATUS Status = STATUS_SUCCESS;
+-    // Host page size is unknown, but it can't be less than 4KiB
+-    UINT32 BufSize = min(VirtFs->MaxPages * PAGE_SZ_4K, Length);
+-    PUCHAR Buf = (PUCHAR)Buffer;
 +    std::vector<BYTE> buf(sizeof(FUSE_RENAME_IN) + OldNameSize + NewNameSize);
 +    FUSE_RENAME_IN *rename_in = reinterpret_cast<FUSE_RENAME_IN *>(buf.data());
 +    FUSE_RENAME_OUT rename_out{};
@@ -7767,9 +7857,10 @@ index 2697709..640a7a1 100644
 +    memcpy(rename_in->names + OldNameSize, NewName, NewNameSize);
 +
 +    return VirtFsFuseRequest(Device, rename_in, rename_in->hdr.len, &rename_out, sizeof(rename_out));
- }
++}
  
--static VOID Close(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0)
+-    DBG("Offset: %I64u Length: %u", Offset, Length);
+-    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
 +NTSTATUS VIRTFS::SubmitRename2Request(uint64_t OldParent,
 +                                      uint64_t NewParent,
 +                                      const char *OldName,
@@ -7777,14 +7868,12 @@ index 2697709..640a7a1 100644
 +                                      const char *NewName,
 +                                      int NewNameSize,
 +                                      uint32_t Flags)
- {
--    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
--    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
++{
 +    std::vector<BYTE> buf(sizeof(FUSE_RENAME2_IN) + OldNameSize + NewNameSize);
 +    FUSE_RENAME2_IN *rename2_in = reinterpret_cast<FUSE_RENAME2_IN *>(buf.data());
 +    FUSE_RENAME_OUT rename_out{};
  
--    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
+-    *PBytesTransferred = 0;
 +    FUSE_HEADER_INIT(&rename2_in->hdr,
 +                     FUSE_RENAME2,
 +                     OldParent,
@@ -7797,7 +7886,10 @@ index 2697709..640a7a1 100644
 +    return VirtFsFuseRequest(Device, rename2_in, rename2_in->hdr.len, &rename_out, sizeof(rename_out));
 +}
  
--    VirtFs->UnregisterRefresh(FileContext);
+-    if (Buffer == NULL)
+-    {
+-        return STATUS_INVALID_PARAMETER;
+-    }
 +NTSTATUS VIRTFS::RenameWithFallbackRequest(uint64_t OldParent,
 +                                           const char *OldName,
 +                                           uint64_t NewParent,
@@ -7807,63 +7899,9 @@ index 2697709..640a7a1 100644
 +    int oldLen = static_cast<int>(strlen(OldName)) + 1;
 +    int newLen = static_cast<int>(strlen(NewName)) + 1;
  
--    if (FileContext->FileHandle != INVALID_FILE_HANDLE)
+-    while (Length)
 +    NTSTATUS Status = SubmitRename2Request(OldParent, NewParent, OldName, oldLen, NewName, newLen, Flags);
 +    if (Status == STATUS_INVALID_PARAMETER || Status == STATUS_NOT_IMPLEMENTED)
-     {
--        (VOID) VirtFs->SubmitReleaseRequest(FileContext);
-+        Status = SubmitRenameRequest(OldParent, NewParent, OldName, oldLen, NewName, newLen);
-     }
--
--    FspFileSystemDeleteDirectoryBuffer(&FileContext->DirBuffer);
--
--    SafeHeapFree(FileContext);
-+    return Status;
- }
- 
--static NTSTATUS Read(FSP_FILE_SYSTEM *FileSystem,
--                     PVOID FileContext0,
--                     PVOID Buffer,
--                     UINT64 Offset,
--                     ULONG Length,
--                     PULONG PBytesTransferred)
-+// Walks parent components from BaseNodeId; caller MUST call VirtFs->NodeReleasePin(*OutParentPinned) if *OutParentPinned > FUSE_ROOT_ID.
-+static NTSTATUS PathWalkPinned(VIRTFS *VirtFs,
-+                               CHAR *FullPath,
-+                               CHAR **FileName,
-+                               UINT64 *Parent,
-+                               uint64_t *OutParentPinned,
-+                               uint64_t BaseNodeId = FUSE_ROOT_ID,
-+                               int SymlinkDepth = 0)
- {
--    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
--    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
-+    WCHAR SubstituteName[MAX_PATH];
-+    USHORT SubstituteNameLength = 0;
-     NTSTATUS Status = STATUS_SUCCESS;
--    // Host page size is unknown, but it can't be less than 4KiB
--    UINT32 BufSize = min(VirtFs->MaxPages * PAGE_SZ_4K, Length);
--    PUCHAR Buf = (PUCHAR)Buffer;
--
--    DBG("Offset: %I64u Length: %u", Offset, Length);
--    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
-+    FUSE_LOOKUP_OUT LookupOut{};
-+    CHAR *Separator;
- 
--    *PBytesTransferred = 0;
-+    *Parent = (BaseNodeId != 0) ? BaseNodeId : FUSE_ROOT_ID;
-+    *OutParentPinned = 0;
-+    *FileName = FullPath;
- 
--    if (Buffer == NULL)
-+    if (SymlinkDepth > MAX_SYMLINK_DEPTH)
-     {
--        return STATUS_INVALID_PARAMETER;
-+        return STATUS_REPARSE_POINT_NOT_RESOLVED;
-     }
- 
--    while (Length)
-+    while ((Separator = strchr(*FileName, '/')) != NULL)
      {
 -        UINT32 Size = min(Length, BufSize);
 -        FUSE_READ_IN read_in;
@@ -7876,12 +7914,33 @@ index 2697709..640a7a1 100644
 -        read_in.read.read_flags = 0;
 -        read_in.read.lock_owner = 0;
 -        read_in.read.flags = 0;
--
++        Status = SubmitRenameRequest(OldParent, NewParent, OldName, oldLen, NewName, newLen);
++    }
++    return Status;
++}
+ 
 -        read_out_fast.hdr.len = Size;
 -        read_out_fast.original_pointer = (uint64_t)(ULONG_PTR)Buf;
--
++// Walks parent components from BaseNodeId; caller MUST call VirtFs->NodeReleasePin(*OutParentPinned) if *OutParentPinned > FUSE_ROOT_ID.
++static NTSTATUS PathWalkPinned(VIRTFS *VirtFs,
++                               CHAR *FullPath,
++                               CHAR **FileName,
++                               UINT64 *Parent,
++                               uint64_t *OutParentPinned,
++                               uint64_t BaseNodeId = FUSE_ROOT_ID,
++                               int SymlinkDepth = 0)
++{
++    WCHAR SubstituteName[MAX_PATH];
++    USHORT SubstituteNameLength = 0;
++    NTSTATUS Status = STATUS_SUCCESS;
++    FUSE_LOOKUP_OUT LookupOut{};
++    CHAR *Separator;
+ 
 -        FUSE_HEADER_INIT(&read_in.hdr, FUSE_READ, FileContext->NodeId, sizeof(read_in.read));
--
++    *Parent = (BaseNodeId != 0) ? BaseNodeId : FUSE_ROOT_ID;
++    *OutParentPinned = 0;
++    *FileName = FullPath;
+ 
 -        Status = VirtFsFuseRequest(VirtFs->Device,
 -                                   &read_in,
 -                                   sizeof(read_in),
@@ -7892,10 +7951,16 @@ index 2697709..640a7a1 100644
 -        {
 -            return Status;
 -        }
--
++    if (SymlinkDepth > MAX_SYMLINK_DEPTH)
++    {
++        return STATUS_REPARSE_POINT_NOT_RESOLVED;
++    }
+ 
 -        // Validate device response to prevent buffer overruns
 -        if (read_out_fast.hdr.len < sizeof(struct fuse_out_header) ||
 -            read_out_fast.hdr.len > sizeof(struct fuse_out_header) + Size)
++    while ((Separator = strchr(*FileName, '/')) != NULL)
++    {
 +        *Separator = '\0';
 +        if (**FileName == '\0' || ((*FileName)[0] == '.' && (*FileName)[1] == '\0'))
          {
@@ -8023,18 +8088,31 @@ index 2697709..640a7a1 100644
 -    {
 -        Status = GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
 -        if (!NT_SUCCESS(Status))
+-        {
+-            return Status;
+-        }
+-    }
 +    *OutPinnedNode = 0;
 +    if (OutFromCache != NULL) *OutFromCache = false;
 +    if (OutParentId != NULL) *OutParentId = 0;
 +    if (OutLeafName != NULL) OutLeafName->clear();
-+
+ 
+-    if (WriteToEndOfFile == TRUE)
 +    if (SymlinkDepth > MAX_SYMLINK_DEPTH)
-+    {
+     {
+-        Offset = FileInfo->FileSize;
 +        return STATUS_REPARSE_POINT_NOT_RESOLVED;
-+    }
-+
+     }
+ 
+-    if (ConstrainedIo == TRUE)
 +    if (FileName == NULL || lstrcmpW(FileName, L"\\") == 0 || lstrcmpW(FileName, L"/") == 0 || FileName[0] == L'\0')
-+    {
+     {
+-        if (Offset >= FileInfo->FileSize)
+-        {
+-            return STATUS_SUCCESS;
+-        }
+-
+-        if ((Offset + Length) > FileInfo->FileSize)
 +        // Root directory (FUSE_ROOT_ID = 1): always query live attributes, never forget root.
 +        FUSE_GETATTR_IN getattr_in{};
 +        FUSE_GETATTR_OUT getattr_out{};
@@ -8042,41 +8120,56 @@ index 2697709..640a7a1 100644
 +        NTSTATUS st = VirtFsFuseRequest(VirtFs->Device, &getattr_in, sizeof(getattr_in), &getattr_out, sizeof(getattr_out));
 +        if (NT_SUCCESS(st))
          {
--            return Status;
+-            Length = (ULONG)(FileInfo->FileSize - Offset);
 +            ZeroMemory(LookupOut, sizeof(*LookupOut));
 +            LookupOut->entry.nodeid = FUSE_ROOT_ID;
 +            LookupOut->entry.attr = getattr_out.attr.attr;
          }
 +        return st;
-+    }
-+
+     }
+ 
+-    WriteSize = min(Length, VirtFs->MaxWrite);
+-
+-    write_in = (FUSE_WRITE_IN *)HeapAlloc(GetProcessHeap(), 0, sizeof(*write_in) + WriteSize);
+-    if (write_in == NULL)
 +    uint64_t walkBase = (BaseNodeId != 0) ? BaseNodeId : FUSE_ROOT_ID;
 +    if (FileName[0] == L'\\' || FileName[0] == L'/')
-+    {
+     {
+-        return STATUS_INSUFFICIENT_RESOURCES;
 +        walkBase = FUSE_ROOT_ID;
 +        FileName += 1;
      }
  
--    if (WriteToEndOfFile == TRUE)
+-    while (Length > 0)
 +    NTSTATUS Status = STATUS_SUCCESS;
 +    CWideToMultibyteConverter conv(FileName, Status);
 +    if (!NT_SUCCESS(Status))
      {
--        Offset = FileInfo->FileSize;
+-        FUSE_HEADER_INIT(&write_in->hdr, FUSE_WRITE, FileContext->NodeId, sizeof(struct fuse_write_in) + WriteSize);
+-
+-        write_in->write.fh = FileContext->FileHandle;
+-        write_in->write.offset = Offset + *PBytesTransferred;
+-        write_in->write.size = WriteSize;
+-        write_in->write.write_flags = 0;
+-        write_in->write.lock_owner = 0;
+-        write_in->write.flags = 0;
+-
+-        CopyMemory(write_in->buf, (BYTE *)Buffer + *PBytesTransferred, WriteSize);
+-
+-        Status = VirtFsFuseRequest(VirtFs->Device, write_in, write_in->hdr.len, &write_out, sizeof(write_out));
 +        return Status;
-     }
++    }
  
--    if (ConstrainedIo == TRUE)
+-        if (!NT_SUCCESS(Status))
 +    char *leaf = NULL;
 +    uint64_t parent = walkBase;
 +    uint64_t parentPin = 0;
 +    Status = PathWalkPinned(VirtFs, conv.FullPath(), &leaf, &parent, &parentPin, walkBase, SymlinkDepth);
 +    if (NT_SUCCESS(Status))
-     {
--        if (Offset >= FileInfo->FileSize)
++    {
 +        if (*leaf == '\0' || (leaf[0] == '.' && leaf[1] == '\0'))
          {
--            return STATUS_SUCCESS;
+-            break;
 +            // Trailing slash or "." resolved to parent directory itself
 +            FUSE_GETATTR_IN getattr_in{};
 +            FUSE_GETATTR_OUT getattr_out{};
@@ -8099,60 +8192,119 @@ index 2697709..640a7a1 100644
 +            }
          }
 -
--        if ((Offset + Length) > FileInfo->FileSize)
+-        // Validate device response to prevent buffer overruns
+-        if (write_out.write.size > WriteSize || write_out.write.size == 0)
 +        else
          {
--            Length = (ULONG)(FileInfo->FileSize - Offset);
+-            DBG("Invalid write size from device: %u (requested: %u)", write_out.write.size, WriteSize);
+-            Status = STATUS_IO_DEVICE_ERROR;
+-            break;
 +            if (OutParentId != NULL) *OutParentId = parent;
 +            if (OutLeafName != NULL) OutLeafName->assign(leaf);
 +            Status = VirtFs->LookupChildCached(parent, leaf, LookupOut, OutPinnedNode, OutFromCache);
          }
+-
+-        *PBytesTransferred += write_out.write.size;
+-        Length -= write_out.write.size;
+-        WriteSize = min(Length, VirtFs->MaxWrite);
      }
  
--    WriteSize = min(Length, VirtFs->MaxWrite);
+-    SafeHeapFree(write_in);
 -
--    write_in = (FUSE_WRITE_IN *)HeapAlloc(GetProcessHeap(), 0, sizeof(*write_in) + WriteSize);
--    if (write_in == NULL)
+-    if (!NT_SUCCESS(Status))
 +    if (parentPin > FUSE_ROOT_ID)
      {
--        return STATUS_INSUFFICIENT_RESOURCES;
+-        return Status;
 +        VirtFs->NodeReleasePin(parentPin);
      }
+-
+-    return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
 +    return Status;
-+}
+ }
  
--    while (Length > 0)
+-static NTSTATUS Flush(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0, FSP_FSCTL_FILE_INFO *FileInfo)
 +static VOID FixReparsePointAttributes(VIRTFS *VirtFs,
 +                                      uint64_t ParentId,
 +                                      uint64_t NodeId,
 +                                      UINT32 *PFileAttributes,
 +                                      int SymlinkDepth)
-+{
+ {
+-    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
+-    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    NTSTATUS Status;
+-    FUSE_FLUSH_IN flush_in;
+-    FUSE_FLUSH_OUT flush_out;
+-
+-    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
+-
+-    FUSE_HEADER_INIT(&flush_in.hdr, FUSE_FLUSH, FileContext->NodeId, sizeof(flush_in.flush));
+-
+-    flush_in.flush.fh = FileContext->FileHandle;
+-    flush_in.flush.unused = 0;
+-    flush_in.flush.padding = 0;
+-    flush_in.flush.lock_owner = 0;
+-
+-    Status = VirtFsFuseRequest(VirtFs->Device, &flush_in, sizeof(flush_in), &flush_out, sizeof(flush_out));
+-
+-    if (!NT_SUCCESS(Status))
 +    if (SymlinkDepth >= MAX_SYMLINK_DEPTH)
      {
--        FUSE_HEADER_INIT(&write_in->hdr, FUSE_WRITE, FileContext->NodeId, sizeof(struct fuse_write_in) + WriteSize);
+-        return Status;
 +        return;
-+    }
+     }
  
--        write_in->write.fh = FileContext->FileHandle;
--        write_in->write.offset = Offset + *PBytesTransferred;
--        write_in->write.size = WriteSize;
--        write_in->write.write_flags = 0;
--        write_in->write.lock_owner = 0;
--        write_in->write.flags = 0;
+-    return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
+-}
+-
+-static NTSTATUS GetFileInfo(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0, FSP_FSCTL_FILE_INFO *FileInfo)
+-{
+-    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
+-    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-
+-    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
+-
+-    return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
+-}
+-
+-static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
+-                             PVOID FileContext0,
+-                             UINT32 FileAttributes,
+-                             UINT64 /*CreationTime*/,
+-                             UINT64 LastAccessTime,
+-                             UINT64 LastWriteTime,
+-                             UINT64 ChangeTime,
+-                             FSP_FSCTL_FILE_INFO *FileInfo)
+-{
+-    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
+-    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    NTSTATUS Status;
+-    FUSE_SETATTR_IN setattr_in;
+-    FUSE_SETATTR_OUT setattr_out;
+-
+-    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
+-
+-    FUSE_HEADER_INIT(&setattr_in.hdr, FUSE_SETATTR, FileContext->NodeId, sizeof(setattr_in.setattr));
+-
+-    ZeroMemory(&setattr_in.setattr, sizeof(setattr_in.setattr));
+-
+-    if ((FileContext->IsDirectory == FALSE) && (FileContext->FileHandle != INVALID_FILE_HANDLE))
+-    {
+-        setattr_in.setattr.valid |= FATTR_FH;
+-        setattr_in.setattr.fh = FileContext->FileHandle;
+-    }
 +    WCHAR SubstituteName[MAX_PATH];
 +    USHORT SubstituteNameLength = 0;
 +    uint64_t curParent = (ParentId != 0) ? ParentId : FUSE_ROOT_ID;
 +    uint64_t curNode = NodeId;
 +    uint64_t curPin = 0;
  
--        CopyMemory(write_in->buf, (BYTE *)Buffer + *PBytesTransferred, WriteSize);
--
--        Status = VirtFsFuseRequest(VirtFs->Device, write_in, write_in->hdr.len, &write_out, sizeof(write_out));
--
--        if (!NT_SUCCESS(Status))
+-    if (FileAttributes != INVALID_FILE_ATTRIBUTES)
 +    for (int depth = SymlinkDepth; depth < MAX_SYMLINK_DEPTH; depth++)
-+    {
+     {
+-        setattr_in.setattr.valid |= FATTR_MODE;
+-        setattr_in.setattr.mode = 0664 /* -rw-rw-r-- */;
+-
+-        if (!!(FileAttributes & FILE_ATTRIBUTE_READONLY) == TRUE)
 +        if (!NT_SUCCESS(SubmitReadLinkRequest(VirtFs->Device, curNode, SubstituteName, &SubstituteNameLength)))
 +        {
 +            break;
@@ -8178,16 +8330,15 @@ index 2697709..640a7a1 100644
 +        }
 +        if (!NT_SUCCESS(st))
          {
-             break;
+-            setattr_in.setattr.mode &= ~0222;
++            break;
          }
  
--        // Validate device response to prevent buffer overruns
--        if (write_out.write.size > WriteSize || write_out.write.size == 0)
+-        if (!!(FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == TRUE)
 +        uint32_t kind = lookup_out.entry.attr.mode & POSIX_S_IFMT;
 +        if (kind == POSIX_S_IFDIR)
          {
--            DBG("Invalid write size from device: %u (requested: %u)", write_out.write.size, WriteSize);
--            Status = STATUS_IO_DEVICE_ERROR;
+-            setattr_in.setattr.mode |= 040111;
 +            *PFileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
 +            if (nextPin > FUSE_ROOT_ID) VirtFs->NodeReleasePin(nextPin);
 +            break;
@@ -8195,19 +8346,32 @@ index 2697709..640a7a1 100644
 +        if (kind != POSIX_S_IFLNK)
 +        {
 +            if (nextPin > FUSE_ROOT_ID) VirtFs->NodeReleasePin(nextPin);
-             break;
++            break;
          }
+-    }
  
--        *PBytesTransferred += write_out.write.size;
--        Length -= write_out.write.size;
--        WriteSize = min(Length, VirtFs->MaxWrite);
+-    if (LastAccessTime != 0)
+-    {
+-        setattr_in.setattr.valid |= FATTR_ATIME;
+-        FileTimeToUnixTime(LastAccessTime, &setattr_in.setattr.atime, &setattr_in.setattr.atimensec);
+-    }
+-    if (LastWriteTime != 0)
+-    {
+-        setattr_in.setattr.valid |= FATTR_MTIME;
+-        FileTimeToUnixTime(LastWriteTime, &setattr_in.setattr.mtime, &setattr_in.setattr.mtimensec);
 +        curNode = lookup_out.entry.nodeid;
 +        curParent = (nextParent != 0) ? nextParent : targetBase;
 +        curPin = nextPin;
      }
- 
--    SafeHeapFree(write_in);
+-    if (ChangeTime != 0)
+-    {
+-        setattr_in.setattr.valid |= FATTR_CTIME;
+-        FileTimeToUnixTime(ChangeTime, &setattr_in.setattr.ctime, &setattr_in.setattr.ctimensec);
+-    }
+-    // TODO: set creation/birth time, we need to use setattr(FUSE_SET_ATTR_BTIME)
 -
+-    Status = VirtFsFuseRequest(VirtFs->Device, &setattr_in, sizeof(setattr_in), &setattr_out, sizeof(setattr_out));
+ 
 -    if (!NT_SUCCESS(Status))
 +    if (curPin > FUSE_ROOT_ID)
      {
@@ -8218,7 +8382,7 @@ index 2697709..640a7a1 100644
 -    return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
  }
  
--static NTSTATUS Flush(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0, FSP_FSCTL_FILE_INFO *FileInfo)
+-static VOID Cleanup(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0, PWSTR FileName, ULONG Flags)
 +static NTSTATUS GetFileInfoInternal(VIRTFS *VirtFs,
 +                                    VIRTFS_FILE_CONTEXT *FileContext,
 +                                    FSP_FSCTL_FILE_INFO *FileInfo,
@@ -8226,13 +8390,13 @@ index 2697709..640a7a1 100644
  {
 -    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
 -    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    UINT64 LastAccessTime, LastWriteTime;
+-    FILETIME CurrentTime;
 -    NTSTATUS Status;
--    FUSE_FLUSH_IN flush_in;
--    FUSE_FLUSH_OUT flush_out;
+-    char *filename;
+-    uint64_t parent;
 -
--    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
--
--    FUSE_HEADER_INIT(&flush_in.hdr, FUSE_FLUSH, FileContext->NodeId, sizeof(flush_in.flush));
+-    DBG("\"%S\" Flags: 0x%02x", FileName, Flags);
 +    auto returnCachedDeleted = [&]() -> NTSTATUS {
 +        AcquireSRWLockShared(&FileContext->InfoLock);
 +        if (FileInfo != NULL && FileContext->CachedInfoValid)
@@ -8247,83 +8411,90 @@ index 2697709..640a7a1 100644
 +        return STATUS_SUCCESS;
 +    };
  
--    flush_in.flush.fh = FileContext->FileHandle;
--    flush_in.flush.unused = 0;
--    flush_in.flush.padding = 0;
--    flush_in.flush.lock_owner = 0;
+-    if (FileName == NULL)
 +    if (FileContext->Deleted.load(std::memory_order_acquire))
-+    {
+     {
+-        return;
 +        return returnCachedDeleted();
-+    }
+     }
  
--    Status = VirtFsFuseRequest(VirtFs->Device, &flush_in, sizeof(flush_in), &flush_out, sizeof(flush_out));
+-    CWideToMultibyteConverter conv(FileName + 1, Status);
+-    if (!NT_SUCCESS(Status))
+-    {
+-        return;
+-    }
 +    FUSE_GETATTR_IN getattr_in{};
 +    FUSE_GETATTR_OUT getattr_out{};
  
+-    Status = PathWalkthough(VirtFs, conv.FullPath(), &filename, &parent);
 -    if (!NT_SUCCESS(Status))
 +    AcquireSRWLockShared(&FileContext->HandleLock);
 +    if (FileContext->Deleted.load(std::memory_order_acquire))
      {
--        return Status;
+-        return;
 +        ReleaseSRWLockShared(&FileContext->HandleLock);
 +        return returnCachedDeleted();
      }
  
--    return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
--}
+-    if (Flags & FspCleanupDelete)
 +    FUSE_HEADER_INIT(&getattr_in.hdr, FUSE_GETATTR, FileContext->NodeId, sizeof(getattr_in.getattr));
 +    if (FileContext->FileHandle != INVALID_FILE_HANDLE)
-+    {
+     {
+-        VirtFs->NameAwareRequest(parent, filename, &VIRTFS::SubmitDeleteRequest, FileContext);
 +        getattr_in.getattr.fh = FileContext->FileHandle;
 +        getattr_in.getattr.getattr_flags |= FUSE_GETATTR_FH;
-+    }
- 
--static NTSTATUS GetFileInfo(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0, FSP_FSCTL_FILE_INFO *FileInfo)
--{
--    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
--    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+     }
+-    else
++
 +    NTSTATUS Status = VirtFsFuseRequest(VirtFs->Device, &getattr_in, sizeof(getattr_in), &getattr_out, sizeof(getattr_out));
 +    ReleaseSRWLockShared(&FileContext->HandleLock);
- 
--    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
++
 +    if (NT_SUCCESS(Status))
-+    {
+     {
+-        GetSystemTimeAsFileTime(&CurrentTime);
+-        LastAccessTime = LastWriteTime = 0;
 +        struct fuse_attr *attr = &getattr_out.attr.attr;
 +        ULONGLONG ttl = ComputeEntryTtlMs(getattr_out.attr.attr_valid, getattr_out.attr.attr_valid_nsec, POS_DENTRY_TTL_MS);
 +        VirtFs->NodeUpdateAttr(FileContext->NodeId, attr, ttl);
  
--    return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
+-        if (Flags & FspCleanupSetAllocationSize)
 +        if (OutMode != NULL)
-+        {
+         {
 +            *OutMode = attr->mode;
-+        }
+         }
+-        if (Flags & FspCleanupSetArchiveBit)
+-        {
+-        }
+-        if (Flags & FspCleanupSetLastAccessTime)
 +        if (FileInfo != NULL)
-+        {
+         {
+-            LastAccessTime = ((PLARGE_INTEGER)&CurrentTime)->QuadPart;
 +            SetFileInfoFromAttr(VirtFs, FileContext->NodeId, attr, FileInfo);
 +            AcquireSRWLockExclusive(&FileContext->InfoLock);
 +            FileContext->CachedInfo = *FileInfo;
 +            FileContext->CachedMode = attr->mode;
 +            FileContext->CachedInfoValid = true;
 +            ReleaseSRWLockExclusive(&FileContext->InfoLock);
-+        }
+         }
+-        if ((Flags & FspCleanupSetLastWriteTime) || (Flags & FspCleanupSetChangeTime))
 +        else
-+        {
+         {
+-            LastWriteTime = ((PLARGE_INTEGER)&CurrentTime)->QuadPart;
 +            AcquireSRWLockExclusive(&FileContext->InfoLock);
 +            FileContext->CachedMode = attr->mode;
 +            ReleaseSRWLockExclusive(&FileContext->InfoLock);
-+        }
-+    }
+         }
+-
+-        (VOID) SetBasicInfo(FileSystem, FileContext0, 0, 0, LastAccessTime, LastWriteTime, 0, NULL);
+     }
 +    return Status;
  }
  
--static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
--                             PVOID FileContext0,
--                             UINT32 FileAttributes,
--                             UINT64 /*CreationTime*/,
--                             UINT64 LastAccessTime,
--                             UINT64 LastWriteTime,
--                             UINT64 ChangeTime,
--                             FSP_FSCTL_FILE_INFO *FileInfo)
+-static NTSTATUS SetFileSize(FSP_FILE_SYSTEM *FileSystem,
+-                            PVOID FileContext0,
+-                            UINT64 NewSize,
+-                            BOOLEAN SetAllocationSize,
+-                            FSP_FSCTL_FILE_INFO *FileInfo)
 +// ---------------------------------------------------------------------------
 +// Authoritative root share probe (FUSE_OPENDIR(1) + FUSE_READDIR(1) + FUSE_RELEASEDIR(1))
 +// Uses plain FUSE_READDIR (not READDIRPLUS) -> zero nlookup increment.
@@ -8332,90 +8503,81 @@ index 2697709..640a7a1 100644
  {
 -    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
 -    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
--    NTSTATUS Status;
--    FUSE_SETATTR_IN setattr_in;
--    FUSE_SETATTR_OUT setattr_out;
--
--    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
--
--    FUSE_HEADER_INIT(&setattr_in.hdr, FUSE_SETATTR, FileContext->NodeId, sizeof(setattr_in.setattr));
+-    NTSTATUS Status = STATUS_SUCCESS;
 +    *OutCount = 0;
 +    if (Device == NULL || Device == INVALID_HANDLE_VALUE || !DeviceInitialized)
 +    {
 +        return STATUS_DEVICE_NOT_READY;
 +    }
  
--    ZeroMemory(&setattr_in.setattr, sizeof(setattr_in.setattr));
+-    DBG("NewSize: %I64u SetAllocationSize: %d", NewSize, SetAllocationSize);
+-    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
 +    VIRTFS_FILE_CONTEXT rootCtx;
 +    rootCtx.IsDirectory = TRUE;
 +    rootCtx.NodeId = FUSE_ROOT_ID;
 +    rootCtx.FileHandle = INVALID_FILE_HANDLE;
  
--    if ((FileContext->IsDirectory == FALSE) && (FileContext->FileHandle != INVALID_FILE_HANDLE))
+-    if (SetAllocationSize == TRUE)
 +    NTSTATUS Status = SubmitOpenRequest(0, &rootCtx);
 +    if (!NT_SUCCESS(Status))
      {
--        setattr_in.setattr.valid |= FATTR_FH;
--        setattr_in.setattr.fh = FileContext->FileHandle;
+-        FSP_FSCTL_FILE_INFO CurrentFileInfo;
 +        return Status;
-     }
++    }
  
--    if (FileAttributes != INVALID_FILE_ATTRIBUTES)
--    {
--        setattr_in.setattr.valid |= FATTR_MODE;
--        setattr_in.setattr.mode = 0664 /* -rw-rw-r-- */;
+-        Status = GetFileInfoInternal(VirtFs, FileContext, &CurrentFileInfo, NULL);
 +    std::vector<BYTE> buf(sizeof(struct fuse_out_header) + 16384);
 +    FUSE_READ_OUT *read_out = reinterpret_cast<FUSE_READ_OUT *>(buf.data());
 +    uint64_t offset = 0;
 +    uint32_t count = 0;
- 
--        if (!!(FileAttributes & FILE_ATTRIBUTE_READONLY) == TRUE)
++
 +    for (;;)
 +    {
 +        Status = SubmitReadDirRequest(&rootCtx, offset, false, read_out, static_cast<uint32_t>(buf.size()));
-+        if (!NT_SUCCESS(Status))
+         if (!NT_SUCCESS(Status))
          {
--            setattr_in.setattr.mode &= ~0222;
+-            return Status;
 +            break;
          }
 -
--        if (!!(FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == TRUE)
+-        if (NewSize < CurrentFileInfo.FileSize)
 +        if (read_out->hdr.len < sizeof(struct fuse_out_header) || read_out->hdr.len > buf.size())
-+        {
+         {
+-            FUSE_SETATTR_IN setattr_in;
+-            FUSE_SETATTR_OUT setattr_out;
+-
+-            FUSE_HEADER_INIT(&setattr_in.hdr, FUSE_SETATTR, FileContext->NodeId, sizeof(setattr_in.setattr));
+-
+-            ZeroMemory(&setattr_in.setattr, sizeof(setattr_in.setattr));
+-            setattr_in.setattr.valid = FATTR_SIZE;
+-            setattr_in.setattr.size = NewSize;
 +            Status = STATUS_IO_DEVICE_ERROR;
 +            break;
 +        }
 +        uint32_t remains = read_out->hdr.len - sizeof(struct fuse_out_header);
 +        if (remains == 0)
-         {
--            setattr_in.setattr.mode |= 040111;
++        {
 +            break;
-         }
--    }
++        }
  
--    if (LastAccessTime != 0)
--    {
--        setattr_in.setattr.valid |= FATTR_ATIME;
--        FileTimeToUnixTime(LastAccessTime, &setattr_in.setattr.atime, &setattr_in.setattr.atimensec);
--    }
--    if (LastWriteTime != 0)
--    {
--        setattr_in.setattr.valid |= FATTR_MTIME;
--        FileTimeToUnixTime(LastWriteTime, &setattr_in.setattr.mtime, &setattr_in.setattr.mtimensec);
--    }
--    if (ChangeTime != 0)
--    {
--        setattr_in.setattr.valid |= FATTR_CTIME;
--        FileTimeToUnixTime(ChangeTime, &setattr_in.setattr.ctime, &setattr_in.setattr.ctimensec);
+-            if ((FileContext->IsDirectory == FALSE) && (FileContext->FileHandle != INVALID_FILE_HANDLE))
 +        struct fuse_dirent *de = reinterpret_cast<struct fuse_dirent *>(read_out->buf);
 +        while (remains >= sizeof(struct fuse_dirent))
 +        {
 +            size_t sz = FUSE_DIRENT_SIZE(de);
 +            if (sz > remains || sz == 0)
-+            {
+             {
+-                setattr_in.setattr.valid |= FATTR_FH;
+-                setattr_in.setattr.fh = FileContext->FileHandle;
 +                Status = STATUS_IO_DEVICE_ERROR;
 +                break;
-+            }
+             }
+-
+-            Status = VirtFsFuseRequest(VirtFs->Device,
+-                                       &setattr_in,
+-                                       sizeof(setattr_in),
+-                                       &setattr_out,
+-                                       sizeof(setattr_out));
 +            bool isDot = (de->namelen == 1 && de->name[0] == '.');
 +            bool isDotDot = (de->namelen == 2 && de->name[0] == '.' && de->name[1] == '.');
 +            if (!isDot && !isDotDot && de->namelen > 0)
@@ -8425,187 +8587,10 @@ index 2697709..640a7a1 100644
 +            offset = de->off;
 +            remains -= static_cast<uint32_t>(sz);
 +            de = reinterpret_cast<struct fuse_dirent *>(reinterpret_cast<BYTE *>(de) + sz);
-+        }
-+        if (!NT_SUCCESS(Status))
-+        {
-+            break;
-+        }
-     }
--    // TODO: set creation/birth time, we need to use setattr(FUSE_SET_ATTR_BTIME)
- 
--    Status = VirtFsFuseRequest(VirtFs->Device, &setattr_in, sizeof(setattr_in), &setattr_out, sizeof(setattr_out));
-+    (VOID)SubmitReleaseRequest(&rootCtx);
- 
--    if (!NT_SUCCESS(Status))
-+    if (NT_SUCCESS(Status))
-     {
--        return Status;
-+        *OutCount = count;
-     }
--
--    return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
-+    return Status;
- }
- 
--static VOID Cleanup(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0, PWSTR FileName, ULONG Flags)
-+// ---------------------------------------------------------------------------
-+// WinFsp File System Callbacks
-+// ---------------------------------------------------------------------------
-+static NTSTATUS IsEmptyDirectory(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0)
- {
--    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
--    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
--    UINT64 LastAccessTime, LastWriteTime;
--    FILETIME CurrentTime;
--    NTSTATUS Status;
--    char *filename;
--    uint64_t parent;
--
--    DBG("\"%S\" Flags: 0x%02x", FileName, Flags);
-+    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
-+    VIRTFS_FILE_CONTEXT *FileContext = static_cast<VIRTFS_FILE_CONTEXT *>(FileContext0);
-+    BYTE ReadOutBuf[4096];
-+    FUSE_READ_OUT *read_out = reinterpret_cast<FUSE_READ_OUT *>(ReadOutBuf);
-+    FUSE_READ_IN read_in{};
- 
--    if (FileName == NULL)
-+    AcquireSRWLockShared(&FileContext->HandleLock);
-+    if (FileContext->Deleted.load(std::memory_order_acquire) || FileContext->FileHandle == INVALID_FILE_HANDLE)
-     {
--        return;
-+        ReleaseSRWLockShared(&FileContext->HandleLock);
-+        return STATUS_FILE_DELETED;
-     }
- 
--    CWideToMultibyteConverter conv(FileName + 1, Status);
--    if (!NT_SUCCESS(Status))
--    {
--        return;
--    }
-+    FUSE_HEADER_INIT(&read_in.hdr, FUSE_READDIR, FileContext->NodeId, sizeof(read_in.read));
-+    read_in.read.fh = FileContext->FileHandle;
-+    read_in.read.offset = 0;
-+    read_in.read.size = sizeof(ReadOutBuf) - sizeof(struct fuse_out_header);
- 
--    Status = PathWalkthough(VirtFs, conv.FullPath(), &filename, &parent);
-+    NTSTATUS Status = VirtFsFuseRequest(VirtFs->Device, &read_in, sizeof(read_in), read_out, sizeof(ReadOutBuf));
-+    ReleaseSRWLockShared(&FileContext->HandleLock);
-     if (!NT_SUCCESS(Status))
-     {
--        return;
-+        return Status;
-     }
- 
--    if (Flags & FspCleanupDelete)
-+    if (read_out->hdr.len < sizeof(struct fuse_out_header) || read_out->hdr.len > sizeof(ReadOutBuf))
-     {
--        VirtFs->NameAwareRequest(parent, filename, &VIRTFS::SubmitDeleteRequest, FileContext);
-+        return STATUS_IO_DEVICE_ERROR;
-     }
--    else
--    {
--        GetSystemTimeAsFileTime(&CurrentTime);
--        LastAccessTime = LastWriteTime = 0;
- 
--        if (Flags & FspCleanupSetAllocationSize)
--        {
--        }
--        if (Flags & FspCleanupSetArchiveBit)
--        {
--        }
--        if (Flags & FspCleanupSetLastAccessTime)
-+    UINT32 Remains = read_out->hdr.len - sizeof(struct fuse_out_header);
-+    struct fuse_dirent *de = reinterpret_cast<struct fuse_dirent *>(read_out->buf);
-+    while (Remains >= sizeof(struct fuse_dirent))
-+    {
-+        size_t sz = FUSE_DIRENT_SIZE(de);
-+        if (sz > Remains || sz == 0)
-         {
--            LastAccessTime = ((PLARGE_INTEGER)&CurrentTime)->QuadPart;
-+            return STATUS_IO_DEVICE_ERROR;
          }
--        if ((Flags & FspCleanupSetLastWriteTime) || (Flags & FspCleanupSetChangeTime))
-+        bool isDot = (de->namelen == 1 && de->name[0] == '.');
-+        bool isDotDot = (de->namelen == 2 && de->name[0] == '.' && de->name[1] == '.');
-+        if (!isDot && !isDotDot)
-         {
--            LastWriteTime = ((PLARGE_INTEGER)&CurrentTime)->QuadPart;
-+            return STATUS_DIRECTORY_NOT_EMPTY;
-         }
--
--        (VOID) SetBasicInfo(FileSystem, FileContext0, 0, 0, LastAccessTime, LastWriteTime, 0, NULL);
-+        Remains -= static_cast<UINT32>(sz);
-+        de = reinterpret_cast<struct fuse_dirent *>(reinterpret_cast<BYTE *>(de) + sz);
-     }
-+
-+    return STATUS_SUCCESS;
- }
- 
--static NTSTATUS SetFileSize(FSP_FILE_SYSTEM *FileSystem,
--                            PVOID FileContext0,
--                            UINT64 NewSize,
--                            BOOLEAN SetAllocationSize,
--                            FSP_FSCTL_FILE_INFO *FileInfo)
-+static NTSTATUS GetVolumeInfo(FSP_FILE_SYSTEM *FileSystem, FSP_FSCTL_VOLUME_INFO *VolumeInfo)
- {
--    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
--    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
--    NTSTATUS Status = STATUS_SUCCESS;
--
--    DBG("NewSize: %I64u SetAllocationSize: %d", NewSize, SetAllocationSize);
--    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
-+    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
-+    ULONGLONG now = GetTickCount64();
-+    struct fuse_kstatfs st{};
-+    bool hit = false;
- 
--    if (SetAllocationSize == TRUE)
-+    AcquireSRWLockShared(&VirtFs->StatFsLock);
-+    if (now < VirtFs->CachedStatFsExpiryMs)
-     {
--        FSP_FSCTL_FILE_INFO CurrentFileInfo;
-+        st = VirtFs->CachedStatFs;
-+        hit = true;
-+    }
-+    ReleaseSRWLockShared(&VirtFs->StatFsLock);
- 
--        Status = GetFileInfoInternal(VirtFs, FileContext, &CurrentFileInfo, NULL);
-+    if (!hit)
-+    {
-+        FUSE_STATFS_IN statfs_in{};
-+        FUSE_STATFS_OUT statfs_out{};
-+        FUSE_HEADER_INIT(&statfs_in.hdr, FUSE_STATFS, FUSE_ROOT_ID, 0);
-+        NTSTATUS Status = VirtFsFuseRequest(VirtFs->Device, &statfs_in, sizeof(statfs_in), &statfs_out, sizeof(statfs_out));
-         if (!NT_SUCCESS(Status))
-         {
-             return Status;
-         }
--
--        if (NewSize < CurrentFileInfo.FileSize)
--        {
--            FUSE_SETATTR_IN setattr_in;
--            FUSE_SETATTR_OUT setattr_out;
--
--            FUSE_HEADER_INIT(&setattr_in.hdr, FUSE_SETATTR, FileContext->NodeId, sizeof(setattr_in.setattr));
--
--            ZeroMemory(&setattr_in.setattr, sizeof(setattr_in.setattr));
--            setattr_in.setattr.valid = FATTR_SIZE;
--            setattr_in.setattr.size = NewSize;
--
--            if ((FileContext->IsDirectory == FALSE) && (FileContext->FileHandle != INVALID_FILE_HANDLE))
--            {
--                setattr_in.setattr.valid |= FATTR_FH;
--                setattr_in.setattr.fh = FileContext->FileHandle;
--            }
--
--            Status = VirtFsFuseRequest(VirtFs->Device,
--                                       &setattr_in,
--                                       sizeof(setattr_in),
--                                       &setattr_out,
--                                       sizeof(setattr_out));
--        }
 -        else if (NewSize > CurrentFileInfo.AllocationSize)
--        {
++        if (!NT_SUCCESS(Status))
+         {
 -            FUSE_FALLOCATE_IN falloc_in;
 -            FUSE_FALLOCATE_OUT falloc_out;
 -
@@ -8621,25 +8606,179 @@ index 2697709..640a7a1 100644
 -            falloc_in.falloc.padding = 0;
 -
 -            Status = VirtFsFuseRequest(VirtFs->Device, &falloc_in, falloc_in.hdr.len, &falloc_out, sizeof(falloc_out));
++            break;
+         }
+     }
+-    else
+-    {
+-        FUSE_SETATTR_IN setattr_in;
+-        FUSE_SETATTR_OUT setattr_out;
+-
+-        FUSE_HEADER_INIT(&setattr_in.hdr, FUSE_SETATTR, FileContext->NodeId, sizeof(setattr_in.setattr));
+-
+-        ZeroMemory(&setattr_in.setattr, sizeof(setattr_in.setattr));
+-        setattr_in.setattr.valid = FATTR_SIZE;
+-        setattr_in.setattr.size = NewSize;
+-
+-        if ((FileContext->IsDirectory == FALSE) && (FileContext->FileHandle != INVALID_FILE_HANDLE))
+-        {
+-            setattr_in.setattr.valid |= FATTR_FH;
+-            setattr_in.setattr.fh = FileContext->FileHandle;
 -        }
+ 
+-        Status = VirtFsFuseRequest(VirtFs->Device, &setattr_in, sizeof(setattr_in), &setattr_out, sizeof(setattr_out));
+-    }
++    (VOID)SubmitReleaseRequest(&rootCtx);
+ 
+-    if (!NT_SUCCESS(Status))
++    if (NT_SUCCESS(Status))
+     {
+-        return Status;
++        *OutCount = count;
+     }
+-
+-    return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
++    return Status;
+ }
+ 
+-static NTSTATUS CanDelete(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0, PWSTR FileName)
++// ---------------------------------------------------------------------------
++// WinFsp File System Callbacks
++// ---------------------------------------------------------------------------
++static NTSTATUS IsEmptyDirectory(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0)
+ {
+-    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    NTSTATUS Status = STATUS_SUCCESS;
++    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
++    VIRTFS_FILE_CONTEXT *FileContext = static_cast<VIRTFS_FILE_CONTEXT *>(FileContext0);
++    BYTE ReadOutBuf[4096];
++    FUSE_READ_OUT *read_out = reinterpret_cast<FUSE_READ_OUT *>(ReadOutBuf);
++    FUSE_READ_IN read_in{};
+ 
+-    DBG("\"%S\"", FileName);
+-
+-    if (FileContext->IsDirectory == TRUE)
++    AcquireSRWLockShared(&FileContext->HandleLock);
++    if (FileContext->Deleted.load(std::memory_order_acquire) || FileContext->FileHandle == INVALID_FILE_HANDLE)
+     {
+-        Status = IsEmptyDirectory(FileSystem, FileContext0);
++        ReleaseSRWLockShared(&FileContext->HandleLock);
++        return STATUS_FILE_DELETED;
+     }
+ 
+-    return Status;
+-}
+-
+-static NTSTATUS Rename(FSP_FILE_SYSTEM *FileSystem,
+-                       PVOID FileContext0,
+-                       PWSTR FileName,
+-                       PWSTR NewFileName,
+-                       BOOLEAN ReplaceIfExists)
+-{
+-    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
+-    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    NTSTATUS Status;
+-    char *oldname, *newname;
+-    uint64_t oldparent, newparent;
+-    uint32_t flags;
+-
+-    DBG("\"%S\" -> \"%S\" ReplaceIfExist: %d", FileName, NewFileName, ReplaceIfExists);
+-    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
++    FUSE_HEADER_INIT(&read_in.hdr, FUSE_READDIR, FileContext->NodeId, sizeof(read_in.read));
++    read_in.read.fh = FileContext->FileHandle;
++    read_in.read.offset = 0;
++    read_in.read.size = sizeof(ReadOutBuf) - sizeof(struct fuse_out_header);
+ 
+-    CWideToMultibyteConverter oldconv(FileName + 1, Status);
++    NTSTATUS Status = VirtFsFuseRequest(VirtFs->Device, &read_in, sizeof(read_in), read_out, sizeof(ReadOutBuf));
++    ReleaseSRWLockShared(&FileContext->HandleLock);
+     if (!NT_SUCCESS(Status))
+     {
+         return Status;
+     }
+-    CWideToMultibyteConverter newconv(NewFileName + 1, Status);
+-    if (!NT_SUCCESS(Status))
++
++    if (read_out->hdr.len < sizeof(struct fuse_out_header) || read_out->hdr.len > sizeof(ReadOutBuf))
+     {
+-        return Status;
++        return STATUS_IO_DEVICE_ERROR;
+     }
+ 
+-    Status = PathWalkthough(VirtFs, oldconv.FullPath(), &oldname, &oldparent);
+-    if (!NT_SUCCESS(Status))
++    UINT32 Remains = read_out->hdr.len - sizeof(struct fuse_out_header);
++    struct fuse_dirent *de = reinterpret_cast<struct fuse_dirent *>(read_out->buf);
++    while (Remains >= sizeof(struct fuse_dirent))
+     {
+-        return Status;
++        size_t sz = FUSE_DIRENT_SIZE(de);
++        if (sz > Remains || sz == 0)
++        {
++            return STATUS_IO_DEVICE_ERROR;
++        }
++        bool isDot = (de->namelen == 1 && de->name[0] == '.');
++        bool isDotDot = (de->namelen == 2 && de->name[0] == '.' && de->name[1] == '.');
++        if (!isDot && !isDotDot)
++        {
++            return STATUS_DIRECTORY_NOT_EMPTY;
++        }
++        Remains -= static_cast<UINT32>(sz);
++        de = reinterpret_cast<struct fuse_dirent *>(reinterpret_cast<BYTE *>(de) + sz);
+     }
+ 
+-    Status = PathWalkthough(VirtFs, newconv.FullPath(), &newname, &newparent);
+-    if (!NT_SUCCESS(Status))
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS GetVolumeInfo(FSP_FILE_SYSTEM *FileSystem, FSP_FSCTL_VOLUME_INFO *VolumeInfo)
++{
++    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
++    ULONGLONG now = GetTickCount64();
++    struct fuse_kstatfs st{};
++    bool hit = false;
++
++    AcquireSRWLockShared(&VirtFs->StatFsLock);
++    if (now < VirtFs->CachedStatFsExpiryMs)
+     {
+-        return Status;
++        st = VirtFs->CachedStatFs;
++        hit = true;
+     }
++    ReleaseSRWLockShared(&VirtFs->StatFsLock);
+ 
+-    if (VirtFs->CaseInsensitive && oldparent == newparent && FileNameIgnoreCaseCompare(oldname, newname))
++    if (!hit)
+     {
+-        return STATUS_SUCCESS;
++        FUSE_STATFS_IN statfs_in{};
++        FUSE_STATFS_OUT statfs_out{};
++        FUSE_HEADER_INIT(&statfs_in.hdr, FUSE_STATFS, FUSE_ROOT_ID, 0);
++        NTSTATUS Status = VirtFsFuseRequest(VirtFs->Device, &statfs_in, sizeof(statfs_in), &statfs_out, sizeof(statfs_out));
++        if (!NT_SUCCESS(Status))
++        {
++            return Status;
++        }
 +        st = statfs_out.statfs.st;
 +        AcquireSRWLockExclusive(&VirtFs->StatFsLock);
 +        VirtFs->CachedStatFs = st;
 +        VirtFs->CachedStatFsExpiryMs = now + 2000;
 +        ReleaseSRWLockExclusive(&VirtFs->StatFsLock);
      }
--    else
--    {
--        FUSE_SETATTR_IN setattr_in;
--        FUSE_SETATTR_OUT setattr_out;
  
--        FUSE_HEADER_INIT(&setattr_in.hdr, FUSE_SETATTR, FileContext->NodeId, sizeof(setattr_in.setattr));
+-    // It is not allowed to rename to an existing directory even when
+-    // ReplaceIfExists is set.
+-    flags = ((FileContext->IsDirectory == FALSE) && (ReplaceIfExists == TRUE)) ? 0 : (1 << 0) /* RENAME_NOREPLACE */;
 +    VolumeInfo->TotalSize = static_cast<UINT64>(st.bsize) * st.blocks;
 +    VolumeInfo->FreeSize = static_cast<UINT64>(st.bsize) * st.bavail;
  
--        ZeroMemory(&setattr_in.setattr, sizeof(setattr_in.setattr));
--        setattr_in.setattr.valid = FATTR_SIZE;
--        setattr_in.setattr.size = NewSize;
+-    Status = VirtFs->NameAwareRequest(oldparent,
+-                                      oldname,
+-                                      &VIRTFS::RenameWithFallbackRequest,
+-                                      newparent,
+-                                      newname,
+-                                      flags);
 +    // Use cached VolumeName (eliminates redundant IOCTL on every Explorer volume query).
 +    size_t maxChars = sizeof(VolumeInfo->VolumeLabel) / sizeof(WCHAR);
 +    size_t copyChars = min(VirtFs->CachedVolumeName.size(), maxChars - 1);
@@ -8647,75 +8786,87 @@ index 2697709..640a7a1 100644
 +    VolumeInfo->VolumeLabel[copyChars] = L'\0';
 +    VolumeInfo->VolumeLabelLength = static_cast<UINT16>(copyChars * sizeof(WCHAR));
  
--        if ((FileContext->IsDirectory == FALSE) && (FileContext->FileHandle != INVALID_FILE_HANDLE))
--        {
--            setattr_in.setattr.valid |= FATTR_FH;
--            setattr_in.setattr.fh = FileContext->FileHandle;
--        }
-+    return STATUS_SUCCESS;
-+}
- 
--        Status = VirtFsFuseRequest(VirtFs->Device, &setattr_in, sizeof(setattr_in), &setattr_out, sizeof(setattr_out));
+-    // Fix to expected error when renaming a directory to existing directory.
+-    if ((FileContext->IsDirectory == TRUE) && (ReplaceIfExists == TRUE) && (Status == STATUS_OBJECT_NAME_COLLISION))
+-    {
+-        Status = STATUS_ACCESS_DENIED;
 -    }
+-
+-    return Status;
++    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS GetSecurity(FSP_FILE_SYSTEM *FileSystem,
+-                            PVOID FileContext0,
+-                            PSECURITY_DESCRIPTOR SecurityDescriptor,
+-                            SIZE_T *PSecurityDescriptorSize)
 +static NTSTATUS GetSecurityByName(FSP_FILE_SYSTEM *FileSystem,
 +                                  PWSTR FileName,
 +                                  PUINT32 PFileAttributes,
 +                                  PSECURITY_DESCRIPTOR SecurityDescriptor,
 +                                  SIZE_T *PSecurityDescriptorSize)
-+{
+ {
+-    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
+-    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    PSECURITY_DESCRIPTOR Security;
+-    DWORD SecurityLength;
+-    NTSTATUS Status;
+-
+-    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
 +    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
 +    FUSE_LOOKUP_OUT lookup_out{};
 +    uint64_t pinned = 0;
 +    uint64_t parentId = FUSE_ROOT_ID;
  
+-    Status = GetFileInfoInternal(VirtFs, FileContext, NULL, &Security);
 +    NTSTATUS Status = VirtFsLookupFileName(VirtFs, FileName, &lookup_out, &pinned, NULL, &parentId);
      if (!NT_SUCCESS(Status))
      {
+-        *PSecurityDescriptorSize = 0;
          return Status;
      }
  
--    return GetFileInfoInternal(VirtFs, FileContext, FileInfo, NULL);
--}
--
--static NTSTATUS CanDelete(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0, PWSTR FileName)
--{
--    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
--    NTSTATUS Status = STATUS_SUCCESS;
+-    SecurityLength = GetSecurityDescriptorLength(Security);
+-    if (*PSecurityDescriptorSize < SecurityLength)
 +    struct fuse_attr *attr = &lookup_out.entry.attr;
 +    if (VirtFs->AutoOwnerIds && lstrcmpW(FileName, L"\\") == 0)
-+    {
+     {
+-        *PSecurityDescriptorSize = SecurityLength;
+-        SafeHeapFree(Security);
+-        return STATUS_BUFFER_TOO_SMALL;
 +        VirtFs->OwnerUid = (attr->uid != OverflowUid) ? attr->uid : VirtFs->OwnerUid;
 +        VirtFs->OwnerGid = (attr->gid != OverflowGid) ? attr->gid : VirtFs->OwnerGid;
-+    }
+     }
  
--    DBG("\"%S\"", FileName);
+-    *PSecurityDescriptorSize = SecurityLength;
+-    if (SecurityDescriptor != NULL)
 +    if (PFileAttributes != NULL)
-+    {
-+        *PFileAttributes = PosixUnixModeToAttributes(VirtFs, lookup_out.entry.nodeid, attr->mode, parentId);
-+    }
- 
--    if (FileContext->IsDirectory == TRUE)
-+    if (SecurityDescriptor != NULL || PSecurityDescriptorSize != NULL)
      {
--        Status = IsEmptyDirectory(FileSystem, FileContext0);
+-        CopyMemory(SecurityDescriptor, Security, SecurityLength);
++        *PFileAttributes = PosixUnixModeToAttributes(VirtFs, lookup_out.entry.nodeid, attr->mode, parentId);
+     }
+ 
+-    SafeHeapFree(Security);
++    if (SecurityDescriptor != NULL || PSecurityDescriptorSize != NULL)
++    {
 +        Status = VirtFs->CopyCachedSecurityDescriptor(attr->mode,
 +                                                      SecurityDescriptor,
 +                                                      PSecurityDescriptorSize,
 +                                                      STATUS_BUFFER_OVERFLOW);
-     }
++    }
  
+-    return STATUS_SUCCESS;
 +    if (pinned > FUSE_ROOT_ID)
 +    {
 +        VirtFs->NodeReleasePin(pinned);
 +    }
-     return Status;
++    return Status;
  }
  
--static NTSTATUS Rename(FSP_FILE_SYSTEM *FileSystem,
--                       PVOID FileContext0,
--                       PWSTR FileName,
--                       PWSTR NewFileName,
--                       BOOLEAN ReplaceIfExists)
+-static NTSTATUS SetSecurity(FSP_FILE_SYSTEM *FileSystem,
+-                            PVOID FileContext0,
+-                            SECURITY_INFORMATION SecurityInformation,
+-                            PSECURITY_DESCRIPTOR ModificationDescriptor)
 +static NTSTATUS VirtFsCreateFile(VIRTFS *VirtFs,
 +                                 VIRTFS_FILE_CONTEXT *FileContext,
 +                                 UINT32 GrantedAccess,
@@ -8727,25 +8878,20 @@ index 2697709..640a7a1 100644
  {
 -    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
 -    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    PSECURITY_DESCRIPTOR FileSecurity, NewSecurityDescriptor;
+-    UINT32 Uid, Gid, Mode, NewMode;
 -    NTSTATUS Status;
--    char *oldname, *newname;
--    uint64_t oldparent, newparent;
--    uint32_t flags;
 +    size_t nameLen = strlen(FileName);
 +    if (nameLen >= MAX_NAME_LENGTH)
 +    {
 +        return STATUS_NAME_TOO_LONG;
 +    }
  
--    DBG("\"%S\" -> \"%S\" ReplaceIfExist: %d", FileName, NewFileName, ReplaceIfExists);
 -    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
 +    FUSE_CREATE_IN create_in{};
 +    FUSE_CREATE_OUT create_out{};
  
--    CWideToMultibyteConverter oldconv(FileName + 1, Status);
--    if (!NT_SUCCESS(Status))
--    {
--        return Status;
+-    Status = GetFileInfoInternal(VirtFs, FileContext, NULL, &FileSecurity);
 +    FUSE_HEADER_INIT(&create_in.hdr,
 +                     FUSE_CREATE,
 +                     Parent,
@@ -8755,12 +8901,13 @@ index 2697709..640a7a1 100644
 +    memcpy(create_in.name, FileName, nameLen + 1);
 +    create_in.create.mode = Mode;
 +    create_in.create.umask = 0;
-+    create_in.create.flags =
++    uint32_t createFlags =
 +        AccessToUnixFlags(GrantedAccess | ((AllocationSize > 0) ? FILE_WRITE_DATA : 0)) | LINUX_O_CREAT | LINUX_O_EXCL;
++    create_in.create.flags = createFlags;
 +
 +    NTSTATUS Status = VirtFsFuseRequest(VirtFs->Device, &create_in, create_in.hdr.len, &create_out, sizeof(create_out));
 +    if (Status == STATUS_ACCESS_DENIED &&
-+        ((create_in.create.flags & 0x3U) == LINUX_O_RDWR) &&
++        ((createFlags & 0x3U) == LINUX_O_RDWR) &&
 +        ((GrantedAccess & FILE_READ_DATA) == 0))
 +    {
 +        FUSE_HEADER_INIT(&create_in.hdr,
@@ -8769,24 +8916,21 @@ index 2697709..640a7a1 100644
 +                         static_cast<uint32_t>(sizeof(struct fuse_create_in) + nameLen + 1));
 +        create_in.hdr.uid = VirtFs->OwnerUid;
 +        create_in.hdr.gid = VirtFs->OwnerGid;
-+        create_in.create.flags = LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL;
++        createFlags = LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL;
++        create_in.create.flags = createFlags;
 +        Status = VirtFsFuseRequest(VirtFs->Device, &create_in, create_in.hdr.len, &create_out, sizeof(create_out));
-     }
--    CWideToMultibyteConverter newconv(NewFileName + 1, Status);
++    }
      if (!NT_SUCCESS(Status))
      {
+-        SafeHeapFree(FileSecurity);
          return Status;
      }
  
--    Status = PathWalkthough(VirtFs, oldconv.FullPath(), &oldname, &oldparent);
--    if (!NT_SUCCESS(Status))
--    {
--        return Status;
--    }
+-    Status = FspPosixMapSecurityDescriptorToPermissions(FileSecurity, &Uid, &Gid, &Mode);
 +    FileContext->NodeId = create_out.entry.nodeid;
 +    FileContext->FileHandle = create_out.open.fh;
++    FileContext->OpenedForWrite.store((createFlags & 0x3U) != LINUX_O_RDONLY, std::memory_order_release);
  
--    Status = PathWalkthough(VirtFs, newconv.FullPath(), &newname, &newparent);
 -    if (!NT_SUCCESS(Status))
 +    uint64_t gen = VirtFs->CacheGeneration.load(std::memory_order_acquire);
 +    ULONGLONG now = GetTickCount64();
@@ -8795,20 +8939,19 @@ index 2697709..640a7a1 100644
 +    ULONGLONG entryTtl = ComputeEntryTtlMs(create_out.entry.entry_valid, create_out.entry.entry_valid_nsec, POS_DENTRY_TTL_MS);
 +    if (entryTtl > 0)
      {
+-        SafeHeapFree(FileSecurity);
 -        return Status;
 +        VirtFs->DentryPutPositive(Parent, FileName, nameLen, FileContext->NodeId, now + entryTtl, gen);
-     }
--
--    if (VirtFs->CaseInsensitive && oldparent == newparent && FileNameIgnoreCaseCompare(oldname, newname))
++    }
 +    else
-     {
--        return STATUS_SUCCESS;
++    {
 +        VirtFs->DentryInvalidate(Parent, FileName, nameLen);
      }
  
--    // It is not allowed to rename to an existing directory even when
--    // ReplaceIfExists is set.
--    flags = ((FileContext->IsDirectory == FALSE) && (ReplaceIfExists == TRUE)) ? 0 : (1 << 0) /* RENAME_NOREPLACE */;
+-    Status = FspSetSecurityDescriptor(FileSecurity,
+-                                      SecurityInformation,
+-                                      ModificationDescriptor,
+-                                      &NewSecurityDescriptor);
 +    SetFileInfo(VirtFs, &create_out.entry, FileInfo);
 +    AcquireSRWLockExclusive(&FileContext->InfoLock);
 +    FileContext->CachedInfo = *FileInfo;
@@ -8816,47 +8959,32 @@ index 2697709..640a7a1 100644
 +    FileContext->CachedInfoValid = true;
 +    ReleaseSRWLockExclusive(&FileContext->InfoLock);
  
--    Status = VirtFs->NameAwareRequest(oldparent,
--                                      oldname,
--                                      &VIRTFS::RenameWithFallbackRequest,
--                                      newparent,
--                                      newname,
--                                      flags);
--
--    // Fix to expected error when renaming a directory to existing directory.
--    if ((FileContext->IsDirectory == TRUE) && (ReplaceIfExists == TRUE) && (Status == STATUS_OBJECT_NAME_COLLISION))
+-    if (!NT_SUCCESS(Status))
 +    if (AllocationSize > 0)
      {
--        Status = STATUS_ACCESS_DENIED;
+-        SafeHeapFree(FileSecurity);
+-        return Status;
 +        Status = SetFileSize(VirtFs->FileSystem, FileContext, AllocationSize, TRUE, FileInfo);
      }
  
-     return Status;
- }
+-    SafeHeapFree(FileSecurity);
++    return Status;
++}
  
--static NTSTATUS GetSecurity(FSP_FILE_SYSTEM *FileSystem,
--                            PVOID FileContext0,
--                            PSECURITY_DESCRIPTOR SecurityDescriptor,
--                            SIZE_T *PSecurityDescriptorSize)
+-    Status = FspPosixMapSecurityDescriptorToPermissions(NewSecurityDescriptor, &Uid, &Gid, &NewMode);
 +static NTSTATUS VirtFsCreateDir(VIRTFS *VirtFs,
 +                                VIRTFS_FILE_CONTEXT *FileContext,
 +                                const CHAR *FileName,
 +                                UINT64 Parent,
 +                                UINT32 Mode,
 +                                FSP_FSCTL_FILE_INFO *FileInfo)
- {
--    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
--    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
--    PSECURITY_DESCRIPTOR Security;
--    DWORD SecurityLength;
--    NTSTATUS Status;
++{
 +    size_t nameLen = strlen(FileName);
 +    if (nameLen >= MAX_NAME_LENGTH)
 +    {
 +        return STATUS_NAME_TOO_LONG;
 +    }
- 
--    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
++
 +    FUSE_MKDIR_IN mkdir_in{};
 +    FUSE_MKDIR_OUT mkdir_out{};
 +    FUSE_HEADER_INIT(&mkdir_in.hdr,
@@ -8869,164 +8997,22 @@ index 2697709..640a7a1 100644
 +    mkdir_in.mkdir.mode = Mode | 0111;
 +    mkdir_in.mkdir.umask = 0;
  
--    Status = GetFileInfoInternal(VirtFs, FileContext, NULL, &Security);
 +    NTSTATUS Status = VirtFsFuseRequest(VirtFs->Device, &mkdir_in, mkdir_in.hdr.len, &mkdir_out, sizeof(mkdir_out));
      if (!NT_SUCCESS(Status))
      {
--        *PSecurityDescriptorSize = 0;
-         return Status;
-     }
- 
--    SecurityLength = GetSecurityDescriptorLength(Security);
--    if (*PSecurityDescriptorSize < SecurityLength)
-+    FileContext->NodeId = mkdir_out.entry.nodeid;
-+    uint64_t gen = VirtFs->CacheGeneration.load(std::memory_order_acquire);
-+    ULONGLONG now = GetTickCount64();
-+    VirtFs->NodeOnWireLookup(FileContext->NodeId, &mkdir_out.entry, gen, now);
-+
-+    ULONGLONG entryTtl = ComputeEntryTtlMs(mkdir_out.entry.entry_valid, mkdir_out.entry.entry_valid_nsec, POS_DENTRY_TTL_MS);
-+    if (entryTtl > 0)
-     {
--        *PSecurityDescriptorSize = SecurityLength;
--        SafeHeapFree(Security);
--        return STATUS_BUFFER_TOO_SMALL;
-+        VirtFs->DentryPutPositive(Parent, FileName, nameLen, FileContext->NodeId, now + entryTtl, gen);
-     }
--
--    *PSecurityDescriptorSize = SecurityLength;
--    if (SecurityDescriptor != NULL)
-+    else
-     {
--        CopyMemory(SecurityDescriptor, Security, SecurityLength);
-+        VirtFs->DentryInvalidate(Parent, FileName, nameLen);
-     }
- 
--    SafeHeapFree(Security);
--
-+    SetFileInfo(VirtFs, &mkdir_out.entry, FileInfo);
-+    AcquireSRWLockExclusive(&FileContext->InfoLock);
-+    FileContext->CachedInfo = *FileInfo;
-+    FileContext->CachedMode = mkdir_out.entry.attr.mode;
-+    FileContext->CachedInfoValid = true;
-+    ReleaseSRWLockExclusive(&FileContext->InfoLock);
-     return STATUS_SUCCESS;
- }
- 
--static NTSTATUS SetSecurity(FSP_FILE_SYSTEM *FileSystem,
--                            PVOID FileContext0,
--                            SECURITY_INFORMATION SecurityInformation,
--                            PSECURITY_DESCRIPTOR ModificationDescriptor)
-+static NTSTATUS Create(FSP_FILE_SYSTEM *FileSystem,
-+                       PWSTR FileName,
-+                       UINT32 CreateOptions,
-+                       UINT32 GrantedAccess,
-+                       UINT32 FileAttributes,
-+                       PSECURITY_DESCRIPTOR SecurityDescriptor,
-+                       UINT64 AllocationSize,
-+                       PVOID *PFileContext,
-+                       FSP_FSCTL_FILE_INFO *FileInfo)
- {
--    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
--    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
--    PSECURITY_DESCRIPTOR FileSecurity, NewSecurityDescriptor;
--    UINT32 Uid, Gid, Mode, NewMode;
--    NTSTATUS Status;
-+    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
-+    UNREFERENCED_PARAMETER(SecurityDescriptor);
- 
--    DBG("fh: %I64u nodeid: %I64u", FileContext->FileHandle, FileContext->NodeId);
-+    if (FileName == NULL || FileName[0] != L'\\')
-+    {
-+        return STATUS_OBJECT_NAME_INVALID;
-+    }
- 
--    Status = GetFileInfoInternal(VirtFs, FileContext, NULL, &FileSecurity);
-+    NTSTATUS Status = STATUS_SUCCESS;
-+    CWideToMultibyteConverter conv(FileName + 1, Status);
-     if (!NT_SUCCESS(Status))
-     {
--        SafeHeapFree(FileSecurity);
-         return Status;
-     }
- 
--    Status = FspPosixMapSecurityDescriptorToPermissions(FileSecurity, &Uid, &Gid, &Mode);
--
-+    char *filename = NULL;
-+    uint64_t parent = FUSE_ROOT_ID;
-+    uint64_t parentPin = 0;
-+    Status = PathWalkPinned(VirtFs, conv.FullPath(), &filename, &parent, &parentPin);
-     if (!NT_SUCCESS(Status))
-     {
--        SafeHeapFree(FileSecurity);
-         return Status;
-     }
- 
--    Status = FspSetSecurityDescriptor(FileSecurity,
--                                      SecurityInformation,
--                                      ModificationDescriptor,
--                                      &NewSecurityDescriptor);
-+    VIRTFS_FILE_CONTEXT *FileContext = new (std::nothrow) VIRTFS_FILE_CONTEXT();
-+    if (FileContext == NULL)
-+    {
-+        if (parentPin > FUSE_ROOT_ID) VirtFs->NodeReleasePin(parentPin);
-+        return STATUS_INSUFFICIENT_RESOURCES;
-+    }
- 
--    if (!NT_SUCCESS(Status))
-+    UINT32 Mode = 0664;
-+    if (FileAttributes & FILE_ATTRIBUTE_READONLY)
-     {
--        SafeHeapFree(FileSecurity);
--        return Status;
-+        Mode &= ~0222U;
-     }
- 
--    SafeHeapFree(FileSecurity);
-+    if (CreateOptions & FILE_DIRECTORY_FILE)
-+    {
-+        FileContext->IsDirectory = TRUE;
-+        Status = VirtFsCreateDir(VirtFs, FileContext, filename, parent, Mode, FileInfo);
-+        if (NT_SUCCESS(Status))
-+        {
-+            Status = VirtFs->SubmitOpenRequest(GrantedAccess, FileContext);
-+            if (NT_SUCCESS(Status))
-+            {
-+                VirtFs->NodePromotePinToOpen(FileContext->NodeId, FileContext);
-+            }
-+            else
-+            {
-+                VirtFs->NodeReleasePin(FileContext->NodeId);
-+            }
-+        }
-+    }
-+    else
-+    {
-+        Status = VirtFsCreateFile(VirtFs, FileContext, GrantedAccess, filename, parent, Mode, AllocationSize, FileInfo);
-+        if (!NT_SUCCESS(Status) && FileContext->FileHandle != INVALID_FILE_HANDLE)
-+        {
-+            VirtFs->ReleaseFileHandleNow(FileContext, false);
-+            VirtFs->NodeReleaseOpenHandle(FileContext->NodeId, FileContext);
-+        }
-+    }
- 
--    Status = FspPosixMapSecurityDescriptorToPermissions(NewSecurityDescriptor, &Uid, &Gid, &NewMode);
-+    if (parentPin > FUSE_ROOT_ID)
-+    {
-+        VirtFs->NodeReleasePin(parentPin);
-+    }
- 
-     if (!NT_SUCCESS(Status))
-     {
 -        FspDeleteSecurityDescriptor(NewSecurityDescriptor, (NTSTATUS(*)())FspSetSecurityDescriptor);
-+        FileContext->ReleaseRef();
          return Status;
      }
  
 -    FspDeleteSecurityDescriptor(NewSecurityDescriptor, (NTSTATUS(*)())FspSetSecurityDescriptor);
--
++    FileContext->NodeId = mkdir_out.entry.nodeid;
++    uint64_t gen = VirtFs->CacheGeneration.load(std::memory_order_acquire);
++    ULONGLONG now = GetTickCount64();
++    VirtFs->NodeOnWireLookup(FileContext->NodeId, &mkdir_out.entry, gen, now);
+ 
 -    if (Mode != NewMode)
-+    VirtFs->TrackActiveHandle(FileContext);
-+    if (CreateOptions & FILE_WRITE_THROUGH)
++    ULONGLONG entryTtl = ComputeEntryTtlMs(mkdir_out.entry.entry_valid, mkdir_out.entry.entry_valid_nsec, POS_DENTRY_TTL_MS);
++    if (entryTtl > 0)
      {
 -        FUSE_SETATTR_IN setattr_in;
 -        FUSE_SETATTR_OUT setattr_out;
@@ -9038,22 +9024,38 @@ index 2697709..640a7a1 100644
 -        setattr_in.setattr.mode = NewMode;
 -
 -        Status = VirtFsFuseRequest(VirtFs->Device, &setattr_in, sizeof(setattr_in), &setattr_out, sizeof(setattr_out));
-+        FSP_FILE_SYSTEM_OPERATION_CONTEXT *opCtx = FspFileSystemGetOperationContext();
-+        if (opCtx != NULL && opCtx->Response != NULL)
-+        {
-+            opCtx->Response->Rsp.Create.Opened.DisableCache = 1;
-+        }
++        VirtFs->DentryPutPositive(Parent, FileName, nameLen, FileContext->NodeId, now + entryTtl, gen);
++    }
++    else
++    {
++        VirtFs->DentryInvalidate(Parent, FileName, nameLen);
      }
--
+ 
 -    return Status;
--}
--
++    SetFileInfo(VirtFs, &mkdir_out.entry, FileInfo);
++    AcquireSRWLockExclusive(&FileContext->InfoLock);
++    FileContext->CachedInfo = *FileInfo;
++    FileContext->CachedMode = mkdir_out.entry.attr.mode;
++    FileContext->CachedInfoValid = true;
++    ReleaseSRWLockExclusive(&FileContext->InfoLock);
++    return STATUS_SUCCESS;
+ }
+ 
 -NTSTATUS VIRTFS::SubmitReadDirRequest(const VIRTFS_FILE_CONTEXT *FileContext,
 -                                      uint64_t Offset,
 -                                      bool Plus,
 -                                      FUSE_READ_OUT *read_out,
 -                                      uint32_t read_out_size)
--{
++static NTSTATUS Create(FSP_FILE_SYSTEM *FileSystem,
++                       PWSTR FileName,
++                       UINT32 CreateOptions,
++                       UINT32 GrantedAccess,
++                       UINT32 FileAttributes,
++                       PSECURITY_DESCRIPTOR SecurityDescriptor,
++                       UINT64 AllocationSize,
++                       PVOID *PFileContext,
++                       FSP_FSCTL_FILE_INFO *FileInfo)
+ {
 -    FUSE_READ_IN read_in;
 -
 -    FUSE_HEADER_INIT(&read_in.hdr, Plus ? FUSE_READDIRPLUS : FUSE_READDIR, FileContext->NodeId, sizeof(read_in.read));
@@ -9064,33 +9066,43 @@ index 2697709..640a7a1 100644
 -    read_in.read.read_flags = 0;
 -    read_in.read.lock_owner = 0;
 -    read_in.read.flags = 0;
--
++    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
++    UNREFERENCED_PARAMETER(SecurityDescriptor);
+ 
 -    return VirtFsFuseRequest(Device, &read_in, sizeof(read_in), read_out, read_out_size);
-+    *PFileContext = FileContext;
-+    VirtFs->RegisterRefresh(FileContext, FileName);
-+    return STATUS_SUCCESS;
- }
+-}
++    if (FileName == NULL || FileName[0] != L'\\')
++    {
++        return STATUS_OBJECT_NAME_INVALID;
++    }
  
 -NTSTATUS VIRTFS::ReadDirAndIgnoreCaseSearch(const VIRTFS_FILE_CONTEXT *ParentContext,
 -                                            const char *filename,
 -                                            std::string &result)
-+static NTSTATUS Open(FSP_FILE_SYSTEM *FileSystem,
-+                     PWSTR FileName,
-+                     UINT32 CreateOptions,
-+                     UINT32 GrantedAccess,
-+                     PVOID *PFileContext,
-+                     FSP_FSCTL_FILE_INFO *FileInfo)
- {
+-{
 -    NTSTATUS Status;
 -    struct fuse_dirent *dirent;
 -    UINT64 Offset = 0;
 -    UINT32 Remains;
 -    uint32_t buf_size = PAGE_SZ_4K - sizeof(struct fuse_out_header);
 -    WCHAR FileName[MAX_PATH];
-+    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
++    NTSTATUS Status = STATUS_SUCCESS;
++    CWideToMultibyteConverter conv(FileName + 1, Status);
++    if (!NT_SUCCESS(Status))
++    {
++        return Status;
++    }
  
 -    DBG("filename = '%s'", filename);
--
++    char *filename = NULL;
++    uint64_t parent = FUSE_ROOT_ID;
++    uint64_t parentPin = 0;
++    Status = PathWalkPinned(VirtFs, conv.FullPath(), &filename, &parent, &parentPin);
++    if (!NT_SUCCESS(Status))
++    {
++        return Status;
++    }
+ 
 -    FUSE_READ_OUT *read_out = (FUSE_READ_OUT *)HeapAlloc(GetProcessHeap(),
 -                                                         0,
 -                                                         sizeof(struct fuse_out_header) + buf_size);
@@ -9098,14 +9110,107 @@ index 2697709..640a7a1 100644
 +    VIRTFS_FILE_CONTEXT *FileContext = new (std::nothrow) VIRTFS_FILE_CONTEXT();
 +    if (FileContext == NULL)
      {
++        if (parentPin > FUSE_ROOT_ID) VirtFs->NodeReleasePin(parentPin);
          return STATUS_INSUFFICIENT_RESOURCES;
      }
 -    SCOPE_EXIT(read_out, { SafeHeapFree(read_out); });
  
 -    if (MultiByteToWideChar(CP_UTF8, 0, filename, -1, FileName, MAX_PATH) == 0)
--    {
++    UINT32 Mode = 0664;
++    if (FileAttributes & FILE_ATTRIBUTE_READONLY)
+     {
 -        return FspNtStatusFromWin32(GetLastError());
--    }
++        Mode &= ~0222U;
+     }
+ 
+-    for (;;)
++    if (CreateOptions & FILE_DIRECTORY_FILE)
+     {
+-        Status = SubmitReadDirRequest(ParentContext,
+-                                      Offset,
+-                                      FALSE,
+-                                      read_out,
+-                                      buf_size + sizeof(struct fuse_out_header));
+-        if (!NT_SUCCESS(Status))
++        FileContext->IsDirectory = TRUE;
++        Status = VirtFsCreateDir(VirtFs, FileContext, filename, parent, Mode, FileInfo);
++        if (NT_SUCCESS(Status))
+         {
+-            return Status;
++            Status = VirtFs->SubmitOpenRequest(GrantedAccess, FileContext);
++            if (NT_SUCCESS(Status))
++            {
++                VirtFs->NodePromotePinToOpen(FileContext->NodeId, FileContext);
++            }
++            else
++            {
++                VirtFs->NodeReleasePin(FileContext->NodeId);
++            }
+         }
+-
+-        // Validate device response to prevent buffer overruns
+-        if (read_out->hdr.len > buf_size + sizeof(struct fuse_out_header) ||
+-            read_out->hdr.len < sizeof(struct fuse_out_header))
++    }
++    else
++    {
++        Status = VirtFsCreateFile(VirtFs, FileContext, GrantedAccess, filename, parent, Mode, AllocationSize, FileInfo);
++        if (!NT_SUCCESS(Status) && FileContext->FileHandle != INVALID_FILE_HANDLE)
+         {
+-            DBG("Device returned invalid header length: %u (valid range: %u-%u)",
+-                read_out->hdr.len,
+-                (UINT32)sizeof(struct fuse_out_header),
+-                (UINT32)(buf_size + sizeof(struct fuse_out_header)));
+-            return STATUS_IO_DEVICE_ERROR;
++            VirtFs->ReleaseFileHandleNow(FileContext, false);
++            VirtFs->NodeReleaseOpenHandle(FileContext->NodeId, FileContext);
+         }
++    }
++
++    if (parentPin > FUSE_ROOT_ID)
++    {
++        VirtFs->NodeReleasePin(parentPin);
++    }
+ 
+-        Remains = read_out->hdr.len - sizeof(struct fuse_out_header);
++    if (!NT_SUCCESS(Status))
++    {
++        FileContext->ReleaseRef();
++        return Status;
++    }
+ 
+-        if (Remains > buf_size)
++    VirtFs->TrackActiveHandle(FileContext);
++    if (CreateOptions & FILE_WRITE_THROUGH)
++    {
++        FSP_FILE_SYSTEM_OPERATION_CONTEXT *opCtx = FspFileSystemGetOperationContext();
++        if (opCtx != NULL && opCtx->Response != NULL)
+         {
+-            DBG("Device returned more data than requested: %u (requested: %u)", Remains, buf_size);
+-            return STATUS_IO_DEVICE_ERROR;
++            opCtx->Response->Rsp.Create.Opened.DisableCache = 1;
+         }
++    }
++    *PFileContext = FileContext;
++    VirtFs->RegisterRefresh(FileContext, FileName);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS Open(FSP_FILE_SYSTEM *FileSystem,
++                     PWSTR FileName,
++                     UINT32 CreateOptions,
++                     UINT32 GrantedAccess,
++                     PVOID *PFileContext,
++                     FSP_FSCTL_FILE_INFO *FileInfo)
++{
++    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
++
++    VIRTFS_FILE_CONTEXT *FileContext = new (std::nothrow) VIRTFS_FILE_CONTEXT();
++    if (FileContext == NULL)
++    {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
 +    FUSE_LOOKUP_OUT lookup_out{};
 +    uint64_t pinned = 0;
 +    bool fromCache = false;
@@ -9113,53 +9218,56 @@ index 2697709..640a7a1 100644
 +    std::string leafName;
 +    NTSTATUS Status = STATUS_SUCCESS;
  
--    for (;;)
+-        if (Remains == 0)
 +    for (int attempt = 0; attempt < 2; attempt++)
-     {
--        Status = SubmitReadDirRequest(ParentContext,
--                                      Offset,
--                                      FALSE,
--                                      read_out,
--                                      buf_size + sizeof(struct fuse_out_header));
++    {
 +        fromCache = false;
 +        parentId = 0;
 +        leafName.clear();
 +        pinned = 0;
 +        Status = VirtFsLookupFileName(VirtFs, FileName, &lookup_out, &pinned, &fromCache, &parentId, &leafName);
-         if (!NT_SUCCESS(Status))
++        if (!NT_SUCCESS(Status))
          {
+-            break;
 +            delete FileContext;
-             return Status;
++            return Status;
          }
  
--        // Validate device response to prevent buffer overruns
--        if (read_out->hdr.len > buf_size + sizeof(struct fuse_out_header) ||
--            read_out->hdr.len < sizeof(struct fuse_out_header))
+-        dirent = (struct fuse_dirent *)read_out->buf;
 +        FileContext->NodeId = lookup_out.entry.nodeid;
 +        FileContext->FileHandle = INVALID_FILE_HANDLE;
++        FileContext->OpenedForWrite.store(false, std::memory_order_release);
 +        FileContext->IsDirectory = FALSE;
-+
+ 
+-        while (Remains > sizeof(struct fuse_dirent))
 +        if ((lookup_out.entry.attr.mode & POSIX_S_IFMT) != POSIX_S_IFLNK)
          {
--            DBG("Device returned invalid header length: %u (valid range: %u-%u)",
--                read_out->hdr.len,
--                (UINT32)sizeof(struct fuse_out_header),
--                (UINT32)(buf_size + sizeof(struct fuse_out_header)));
--            return STATUS_IO_DEVICE_ERROR;
+-            if (FUSE_DIRENT_SIZE(dirent) > Remains)
 +            BOOLEAN isDir = ((lookup_out.entry.attr.mode & POSIX_S_IFMT) == POSIX_S_IFDIR) ? TRUE : FALSE;
 +            if ((CreateOptions & FILE_DIRECTORY_FILE) && !isDir)
-+            {
+             {
+-                DBG("Invalid dirent size: %u (remaining: %u)", (UINT32)FUSE_DIRENT_SIZE(dirent), Remains);
+-                return STATUS_IO_DEVICE_ERROR;
 +                if (pinned > FUSE_ROOT_ID) VirtFs->NodeReleasePin(pinned);
 +                delete FileContext;
 +                return STATUS_NOT_A_DIRECTORY;
-+            }
+             }
+-
+-            if (FileNameIgnoreCaseCompare(FileName, dirent->name, dirent->namelen))
 +            if ((CreateOptions & FILE_NON_DIRECTORY_FILE) && isDir)
-+            {
+             {
+-                result.assign(dirent->name, dirent->namelen);
+-                DBG("match: name = '%s' (%u) type = %u", result.c_str(), dirent->namelen, dirent->type);
+-
+-                return STATUS_SUCCESS;
 +                if (pinned > FUSE_ROOT_ID) VirtFs->NodeReleasePin(pinned);
 +                delete FileContext;
 +                return STATUS_FILE_IS_A_DIRECTORY;
-+            }
-+
+             }
+ 
+-            Offset = dirent->off;
+-            Remains -= FUSE_DIRENT_SIZE(dirent);
+-            dirent = (struct fuse_dirent *)((PBYTE)dirent + FUSE_DIRENT_SIZE(dirent));
 +            FileContext->IsDirectory = isDir;
 +            Status = VirtFs->SubmitOpenRequest(GrantedAccess, FileContext);
 +            if (!NT_SUCCESS(Status))
@@ -9181,37 +9289,62 @@ index 2697709..640a7a1 100644
 +            }
          }
 +        break;
-+    }
+     }
  
--        Remains = read_out->hdr.len - sizeof(struct fuse_out_header);
+-    return STATUS_OBJECT_NAME_NOT_FOUND;
+-}
 +    if (pinned > FUSE_ROOT_ID)
 +    {
 +        VirtFs->NodePromotePinToOpen(pinned, FileContext);
 +    }
  
--        if (Remains > buf_size)
--        {
--            DBG("Device returned more data than requested: %u (requested: %u)", Remains, buf_size);
--            return STATUS_IO_DEVICE_ERROR;
--        }
+-static NTSTATUS ReadDirectory(FSP_FILE_SYSTEM *FileSystem,
+-                              PVOID FileContext0,
+-                              PWSTR Pattern,
+-                              PWSTR Marker,
+-                              PVOID Buffer,
+-                              ULONG BufferLength,
+-                              PULONG PBytesTransferred)
+-{
+-    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
+-    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
+-    BYTE DirInfoBuf[sizeof(FSP_FSCTL_DIR_INFO) + MAX_PATH * sizeof(WCHAR)];
+-    FSP_FSCTL_DIR_INFO *DirInfo = (FSP_FSCTL_DIR_INFO *)DirInfoBuf;
+-    struct fuse_direntplus *DirEntryPlus;
+-    NTSTATUS Status = STATUS_SUCCESS;
+-    UINT64 Offset = 0;
+-    UINT32 Remains;
+-    BOOLEAN Result;
+-    int FileNameLength;
+-    FUSE_READ_OUT *read_out;
 +    SetFileInfo(VirtFs, &lookup_out.entry, FileInfo, parentId);
 +    FileContext->CachedInfo = *FileInfo;
 +    FileContext->CachedMode = lookup_out.entry.attr.mode;
 +    FileContext->CachedInfoValid = true;
  
--        if (Remains == 0)
+-    bool RefreshLockHeld = VirtFs->RefreshEnabled;
+-    if (RefreshLockHeld)
 +    VirtFs->TrackActiveHandle(FileContext);
 +    if (CreateOptions & FILE_WRITE_THROUGH)
-+    {
+     {
+-        AcquireSRWLockExclusive(&VirtFs->RefreshLock);
+-    }
+-    scope_exit RefreshLockGuard([VirtFs, RefreshLockHeld] {
+-        if (RefreshLockHeld)
 +        FSP_FILE_SYSTEM_OPERATION_CONTEXT *opCtx = FspFileSystemGetOperationContext();
 +        if (opCtx != NULL && opCtx->Response != NULL)
          {
--            break;
+-            ReleaseSRWLockExclusive(&VirtFs->RefreshLock);
 +            opCtx->Response->Rsp.Create.Opened.DisableCache = 1;
          }
+-    });
 +    }
 +    *PFileContext = FileContext;
-+
+ 
+-    DBG("Pattern: %S Marker: %S BufferLength: %u",
+-        Pattern ? Pattern : TEXT("(null)"),
+-        Marker ? Marker : TEXT("(null)"),
+-        BufferLength);
 +    if (FileContext->FileHandle != INVALID_FILE_HANDLE)
 +    {
 +        VirtFs->RegisterRefresh(FileContext, FileName);
@@ -9219,7 +9352,7 @@ index 2697709..640a7a1 100644
 +    return STATUS_SUCCESS;
 +}
  
--        dirent = (struct fuse_dirent *)read_out->buf;
+-    Result = FspFileSystemAcquireDirectoryBuffer(&FileContext->DirBuffer, Marker == NULL, &Status);
 +static NTSTATUS Overwrite(FSP_FILE_SYSTEM *FileSystem,
 +                          PVOID FileContext0,
 +                          UINT32 FileAttributes,
@@ -9230,52 +9363,53 @@ index 2697709..640a7a1 100644
 +    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
 +    VIRTFS_FILE_CONTEXT *FileContext = static_cast<VIRTFS_FILE_CONTEXT *>(FileContext0);
  
--        while (Remains > sizeof(struct fuse_dirent))
+-    if (Result == TRUE)
 +    if ((FileAttributes != 0) && (FileAttributes != INVALID_FILE_ATTRIBUTES))
-+    {
+     {
+-        read_out = (FUSE_READ_OUT *)HeapAlloc(GetProcessHeap(),
+-                                              0,
+-                                              sizeof(struct fuse_out_header) + (ULONG64)BufferLength * 2);
 +        bool needSetBasic = true;
 +        if (ReplaceFileAttributes == FALSE)
-         {
--            if (FUSE_DIRENT_SIZE(dirent) > Remains)
++        {
 +            FSP_FSCTL_FILE_INFO curInfo{};
 +            NTSTATUS Status = GetFileInfoInternal(VirtFs, FileContext, &curInfo, NULL);
 +            if (!NT_SUCCESS(Status))
-             {
--                DBG("Invalid dirent size: %u (remaining: %u)", (UINT32)FUSE_DIRENT_SIZE(dirent), Remains);
--                return STATUS_IO_DEVICE_ERROR;
++            {
 +                return Status;
-             }
--
--            if (FileNameIgnoreCaseCompare(FileName, dirent->name, dirent->namelen))
++            }
 +            UINT32 merged = FileAttributes | curInfo.FileAttributes;
 +            if (merged == curInfo.FileAttributes)
-             {
--                result.assign(dirent->name, dirent->namelen);
--                DBG("match: name = '%s' (%u) type = %u", result.c_str(), dirent->namelen, dirent->type);
--
--                return STATUS_SUCCESS;
++            {
 +                needSetBasic = false;
 +            }
 +            else
 +            {
 +                FileAttributes = merged;
-             }
++            }
 +        }
  
--            Offset = dirent->off;
--            Remains -= FUSE_DIRENT_SIZE(dirent);
--            dirent = (struct fuse_dirent *)((PBYTE)dirent + FUSE_DIRENT_SIZE(dirent));
+-        if (read_out != NULL)
 +        if (needSetBasic)
-+        {
+         {
+-            for (;;)
 +            NTSTATUS Status = SetBasicInfo(FileSystem, FileContext0, FileAttributes, 0, 0, 0, 0, FileInfo);
 +            if (!NT_SUCCESS(Status))
-+            {
+             {
+-                Status = VirtFs->SubmitReadDirRequest(FileContext,
+-                                                      Offset,
+-                                                      TRUE,
+-                                                      read_out,
+-                                                      sizeof(struct fuse_out_header) + (ULONG64)BufferLength * 2);
 +                return Status;
 +            }
-         }
-     }
++        }
++    }
  
--    return STATUS_OBJECT_NAME_NOT_FOUND;
+-                if (!NT_SUCCESS(Status))
+-                {
+-                    break;
+-                }
 +    // Overwrite ALWAYS truncates logical EOF to 0 first, then optionally preallocates AllocationSize.
 +    NTSTATUS Status = SetFileSize(FileSystem, FileContext0, 0, FALSE, FileInfo);
 +    if (!NT_SUCCESS(Status))
@@ -9287,28 +9421,34 @@ index 2697709..640a7a1 100644
 +        Status = SetFileSize(FileSystem, FileContext0, AllocationSize, TRUE, FileInfo);
 +    }
 +    return Status;
- }
++}
  
--static NTSTATUS ReadDirectory(FSP_FILE_SYSTEM *FileSystem,
--                              PVOID FileContext0,
--                              PWSTR Pattern,
--                              PWSTR Marker,
--                              PVOID Buffer,
--                              ULONG BufferLength,
--                              PULONG PBytesTransferred)
+-                // Validate device response to prevent buffer overruns
+-                if (read_out->hdr.len > sizeof(struct fuse_out_header) + (ULONG64)BufferLength * 2 ||
+-                    read_out->hdr.len < sizeof(struct fuse_out_header))
+-                {
+-                    DBG("Device returned invalid header length: %u (valid range: %u-%I64u)",
+-                        read_out->hdr.len,
+-                        (UINT32)sizeof(struct fuse_out_header),
+-                        sizeof(struct fuse_out_header) + (ULONG64)BufferLength * 2);
+-                    Status = STATUS_IO_DEVICE_ERROR;
+-                    break;
+-                }
 +static VOID Close(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext0)
- {
--    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
--    VIRTFS_FILE_CONTEXT *FileContext = (VIRTFS_FILE_CONTEXT *)FileContext0;
--    BYTE DirInfoBuf[sizeof(FSP_FSCTL_DIR_INFO) + MAX_PATH * sizeof(WCHAR)];
--    FSP_FSCTL_DIR_INFO *DirInfo = (FSP_FSCTL_DIR_INFO *)DirInfoBuf;
--    struct fuse_direntplus *DirEntryPlus;
++{
 +    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
 +    VIRTFS_FILE_CONTEXT *FileContext = static_cast<VIRTFS_FILE_CONTEXT *>(FileContext0);
-+
+ 
+-                Remains = read_out->hdr.len - sizeof(struct fuse_out_header);
 +    VirtFs->UnregisterRefresh(FileContext);
 +    (VOID)VirtFs->UntrackActiveHandle(FileContext);
-+
+ 
+-                if (Remains > (ULONG64)BufferLength * 2)
+-                {
+-                    DBG("Device returned more data than requested: %u (requested: %I64u)",
+-                        Remains,
+-                        (ULONG64)BufferLength * 2);
+-                    Status = STATUS_IO_DEVICE_ERROR;
 +    VirtFs->ReleaseFileHandleNow(FileContext, false);
 +    VirtFs->NodeReleaseOpenHandle(FileContext->NodeId, FileContext);
 +    FileContext->ReleaseRef();
@@ -9323,25 +9463,15 @@ index 2697709..640a7a1 100644
 +{
 +    VIRTFS *VirtFs = static_cast<VIRTFS *>(FileSystem->UserContext);
 +    VIRTFS_FILE_CONTEXT *FileContext = static_cast<VIRTFS_FILE_CONTEXT *>(FileContext0);
-     NTSTATUS Status = STATUS_SUCCESS;
--    UINT64 Offset = 0;
--    UINT32 Remains;
--    BOOLEAN Result;
--    int FileNameLength;
--    FUSE_READ_OUT *read_out;
++    NTSTATUS Status = STATUS_SUCCESS;
 +    UINT32 MaxChunk = min(VirtFs->MaxPages * PAGE_SZ_4K, (UINT32)FUSE_MAX_IO_CHUNK);
 +    PUCHAR Buf = static_cast<PUCHAR>(Buffer);
- 
--    bool RefreshLockHeld = VirtFs->RefreshEnabled;
--    if (RefreshLockHeld)
++
 +    *PBytesTransferred = 0;
 +    if (Buffer == NULL)
-     {
--        AcquireSRWLockExclusive(&VirtFs->RefreshLock);
++    {
 +        return STATUS_INVALID_PARAMETER;
-     }
--    scope_exit RefreshLockGuard([VirtFs, RefreshLockHeld] {
--        if (RefreshLockHeld)
++    }
 +
 +    while (Length > 0)
 +    {
@@ -9352,31 +9482,19 @@ index 2697709..640a7a1 100644
 +        AcquireSRWLockShared(&FileContext->HandleLock);
 +        uint64_t fh = FileContext->FileHandle;
 +        if (FileContext->Deleted.load(std::memory_order_acquire) || fh == INVALID_FILE_HANDLE)
-         {
--            ReleaseSRWLockExclusive(&VirtFs->RefreshLock);
++        {
 +            ReleaseSRWLockShared(&FileContext->HandleLock);
 +            return STATUS_FILE_DELETED;
-         }
--    });
- 
--    DBG("Pattern: %S Marker: %S BufferLength: %u",
--        Pattern ? Pattern : TEXT("(null)"),
--        Marker ? Marker : TEXT("(null)"),
--        BufferLength);
++        }
++
 +        FUSE_HEADER_INIT(&read_in.hdr, FUSE_READ, FileContext->NodeId, sizeof(read_in.read));
 +        read_in.read.fh = fh;
 +        read_in.read.offset = Offset;
 +        read_in.read.size = Size;
- 
--    Result = FspFileSystemAcquireDirectoryBuffer(&FileContext->DirBuffer, Marker == NULL, &Status);
++
 +        read_out_fast.hdr.len = Size;
 +        read_out_fast.original_pointer = static_cast<uint64_t>(reinterpret_cast<ULONG_PTR>(Buf));
- 
--    if (Result == TRUE)
--    {
--        read_out = (FUSE_READ_OUT *)HeapAlloc(GetProcessHeap(),
--                                              0,
--                                              sizeof(struct fuse_out_header) + (ULONG64)BufferLength * 2);
++
 +        Status = VirtFsFuseRequest(VirtFs->Device,
 +                                   &read_in,
 +                                   sizeof(read_in),
@@ -9388,39 +9506,16 @@ index 2697709..640a7a1 100644
 +        {
 +            return Status;
 +        }
- 
--        if (read_out != NULL)
++
 +        if (read_out_fast.hdr.len < sizeof(struct fuse_out_header) ||
 +            read_out_fast.hdr.len > sizeof(struct fuse_out_header) + Size)
-         {
--            for (;;)
--            {
--                Status = VirtFs->SubmitReadDirRequest(FileContext,
--                                                      Offset,
--                                                      TRUE,
--                                                      read_out,
--                                                      sizeof(struct fuse_out_header) + (ULONG64)BufferLength * 2);
++        {
 +            return STATUS_IO_DEVICE_ERROR;
 +        }
- 
--                if (!NT_SUCCESS(Status))
--                {
--                    break;
--                }
++
 +        UINT32 OutSize = read_out_fast.hdr.len - sizeof(struct fuse_out_header);
 +        *PBytesTransferred += OutSize;
- 
--                // Validate device response to prevent buffer overruns
--                if (read_out->hdr.len > sizeof(struct fuse_out_header) + (ULONG64)BufferLength * 2 ||
--                    read_out->hdr.len < sizeof(struct fuse_out_header))
--                {
--                    DBG("Device returned invalid header length: %u (valid range: %u-%I64u)",
--                        read_out->hdr.len,
--                        (UINT32)sizeof(struct fuse_out_header),
--                        sizeof(struct fuse_out_header) + (ULONG64)BufferLength * 2);
--                    Status = STATUS_IO_DEVICE_ERROR;
--                    break;
--                }
++
 +        if (OutSize == 0)
 +        {
 +            if (*PBytesTransferred == 0)
@@ -9429,21 +9524,12 @@ index 2697709..640a7a1 100644
 +            }
 +            break;
 +        }
- 
--                Remains = read_out->hdr.len - sizeof(struct fuse_out_header);
++
 +        if (OutSize < Size)
 +        {
 +            break;
 +        }
- 
--                if (Remains > (ULONG64)BufferLength * 2)
--                {
--                    DBG("Device returned more data than requested: %u (requested: %I64u)",
--                        Remains,
--                        (ULONG64)BufferLength * 2);
--                    Status = STATUS_IO_DEVICE_ERROR;
--                    break;
--                }
++
 +        Buf += OutSize;
 +        Offset += OutSize;
 +        Length -= OutSize;
@@ -9553,6 +9639,127 @@ index 2697709..640a7a1 100644
 +        return STATUS_SUCCESS;
 +    }
 +
++    struct WriteFallbackGuard
++    {
++        VIRTFS *VirtFs;
++        uint64_t NodeId;
++        VIRTFS_FILE_CONTEXT *BorrowedSibling{NULL};
++        uint64_t TransientFh{INVALID_FILE_HANDLE};
++
++        WriteFallbackGuard(VIRTFS *vfs, uint64_t nodeId) : VirtFs(vfs), NodeId(nodeId)
++        {
++        }
++        WriteFallbackGuard(const WriteFallbackGuard &) = delete;
++        WriteFallbackGuard &operator=(const WriteFallbackGuard &) = delete;
++
++        ~WriteFallbackGuard()
++        {
++            if (TransientFh != INVALID_FILE_HANDLE && VirtFs != NULL)
++            {
++                (VOID)VirtFs->SubmitReleaseHandle(NodeId, TransientFh, FALSE);
++            }
++            if (BorrowedSibling != NULL)
++            {
++                BorrowedSibling->ReleaseRef();
++            }
++        }
++    } fallbackGuard(VirtFs, FileContext->NodeId);
++
++    VIRTFS_FILE_CONTEXT *WriteTarget = FileContext;
++
++    // Fast path untouched when OpenedForWrite == true. When Cc/Mm dispatches a paging write
++    // (ConstrainedIo=TRUE) via ControlArea->FilePointer / SharedCacheMap->FileObject that was
++    // originally opened O_RDONLY, upgrade the handle once in-place to O_RDWR (or fall back to
++    // a writable sibling / transient O_WRONLY handle for unlinked or chmod'd files) so paging
++    // flushes never fail with -EBADF.
++    if (ConstrainedIo && !FileContext->IsDirectory &&
++        !FileContext->OpenedForWrite.load(std::memory_order_acquire))
++    {
++        uint64_t newFh = INVALID_FILE_HANDLE;
++        NTSTATUS upgStatus = VirtFs->SubmitRawOpenHandle(FileContext->NodeId, LINUX_O_RDWR, &newFh);
++        if (NT_SUCCESS(upgStatus))
++        {
++            uint64_t fhToRelease = INVALID_FILE_HANDLE;
++            AcquireSRWLockExclusive(&FileContext->HandleLock);
++            if (FileContext->Deleted.load(std::memory_order_acquire) ||
++                FileContext->FileHandle == INVALID_FILE_HANDLE ||
++                FileContext->OpenedForWrite.load(std::memory_order_acquire))
++            {
++                fhToRelease = newFh;
++            }
++            else
++            {
++                fhToRelease = FileContext->FileHandle;
++                FileContext->FileHandle = newFh;
++                FileContext->OpenedForWrite.store(true, std::memory_order_release);
++            }
++            ReleaseSRWLockExclusive(&FileContext->HandleLock);
++            if (fhToRelease != INVALID_FILE_HANDLE)
++            {
++                (VOID)VirtFs->SubmitReleaseHandle(FileContext->NodeId, fhToRelease, FALSE);
++            }
++        }
++        else if (upgStatus == STATUS_MEDIA_WRITE_PROTECTED)
++        {
++            return upgStatus;
++        }
++        else if (upgStatus == STATUS_FILE_DELETED ||
++                 upgStatus == STATUS_OBJECT_NAME_NOT_FOUND ||
++                 upgStatus == STATUS_ACCESS_DENIED)
++        {
++            VIRTFS_FILE_CONTEXT *sibling = VirtFs->AcquireWritableSiblingContext(FileContext->NodeId, FileContext);
++            if (sibling != NULL)
++            {
++                AcquireSRWLockShared(&sibling->HandleLock);
++                bool usable = !sibling->Deleted.load(std::memory_order_acquire) &&
++                              sibling->OpenedForWrite.load(std::memory_order_acquire) &&
++                              sibling->FileHandle != INVALID_FILE_HANDLE;
++                ReleaseSRWLockShared(&sibling->HandleLock);
++                if (usable)
++                {
++                    fallbackGuard.BorrowedSibling = sibling;
++                    WriteTarget = sibling;
++                }
++                else
++                {
++                    sibling->ReleaseRef();
++                }
++            }
++
++            if (fallbackGuard.BorrowedSibling == NULL && upgStatus == STATUS_ACCESS_DENIED)
++            {
++                NTSTATUS wrStatus =
++                    VirtFs->SubmitRawOpenHandle(FileContext->NodeId, LINUX_O_WRONLY, &fallbackGuard.TransientFh);
++                if (!NT_SUCCESS(wrStatus))
++                {
++                    return wrStatus;
++                }
++            }
++            else if (fallbackGuard.BorrowedSibling == NULL)
++            {
++                if (FileContext->Deleted.load(std::memory_order_acquire))
++                {
++                    *PBytesTransferred = Length;
++                    if (FileInfo != NULL)
++                    {
++                        AcquireSRWLockShared(&FileContext->InfoLock);
++                        if (FileContext->CachedInfoValid)
++                        {
++                            *FileInfo = FileContext->CachedInfo;
++                        }
++                        ReleaseSRWLockShared(&FileContext->InfoLock);
++                    }
++                    return STATUS_SUCCESS;
++                }
++                return upgStatus;
++            }
++        }
++        else
++        {
++            return upgStatus;
++        }
++    }
++
 +    UINT32 MaxChunk = min(VirtFs->MaxWrite, (UINT32)FUSE_MAX_IO_CHUNK);
 +    const BYTE *Src = static_cast<const BYTE *>(Buffer);
 +
@@ -9562,39 +9769,74 @@ index 2697709..640a7a1 100644
 +        struct fuse_in_for_write write_in{};
 +        FUSE_WRITE_OUT write_out{};
 +
-+        AcquireSRWLockShared(&FileContext->HandleLock);
-+        uint64_t fh = FileContext->FileHandle;
-+        if (FileContext->Deleted.load(std::memory_order_acquire))
++        if (fallbackGuard.TransientFh != INVALID_FILE_HANDLE)
 +        {
-+            ReleaseSRWLockShared(&FileContext->HandleLock);
-+            *PBytesTransferred += Length;
-+            Length = 0;
-+            break;
++            if (FileContext->Deleted.load(std::memory_order_acquire))
++            {
++                *PBytesTransferred += Length;
++                Length = 0;
++                break;
++            }
++
++            FUSE_HEADER_INIT(&write_in.hdr,
++                             FUSE_WRITE,
++                             FileContext->NodeId,
++                             static_cast<uint32_t>(sizeof(struct fuse_write_in) + WriteSize));
++            write_in.write_in.fh = fallbackGuard.TransientFh;
++            write_in.write_in.offset = Offset + *PBytesTransferred;
++            write_in.write_in.size = WriteSize;
++            write_in.original_pointer = static_cast<uint64_t>(reinterpret_cast<ULONG_PTR>(Src + *PBytesTransferred));
++            write_in.data_len = WriteSize;
++
++            // Zero-copy write: viofs.sys locks Src directly into DMA MDL chain (0 HeapAlloc, 0 CopyMemory!).
++            Status = VirtFsFuseRequest(VirtFs->Device,
++                                       &write_in,
++                                       sizeof(write_in),
++                                       &write_out,
++                                       sizeof(write_out),
++                                       IOCTL_VIRTFS_FUSE_REQUEST_WRITE);
 +        }
-+        if (fh == INVALID_FILE_HANDLE)
++        else
 +        {
-+            ReleaseSRWLockShared(&FileContext->HandleLock);
-+            return STATUS_INVALID_HANDLE;
++            AcquireSRWLockShared(&WriteTarget->HandleLock);
++            uint64_t fh = WriteTarget->FileHandle;
++            if (FileContext->Deleted.load(std::memory_order_acquire))
++            {
++                ReleaseSRWLockShared(&WriteTarget->HandleLock);
++                *PBytesTransferred += Length;
++                Length = 0;
++                break;
++            }
++            if (WriteTarget != FileContext && WriteTarget->Deleted.load(std::memory_order_acquire))
++            {
++                ReleaseSRWLockShared(&WriteTarget->HandleLock);
++                return STATUS_FILE_DELETED;
++            }
++            if (fh == INVALID_FILE_HANDLE)
++            {
++                ReleaseSRWLockShared(&WriteTarget->HandleLock);
++                return STATUS_INVALID_HANDLE;
++            }
++
++            FUSE_HEADER_INIT(&write_in.hdr,
++                             FUSE_WRITE,
++                             FileContext->NodeId,
++                             static_cast<uint32_t>(sizeof(struct fuse_write_in) + WriteSize));
++            write_in.write_in.fh = fh;
++            write_in.write_in.offset = Offset + *PBytesTransferred;
++            write_in.write_in.size = WriteSize;
++            write_in.original_pointer = static_cast<uint64_t>(reinterpret_cast<ULONG_PTR>(Src + *PBytesTransferred));
++            write_in.data_len = WriteSize;
++
++            // Zero-copy write: viofs.sys locks Src directly into DMA MDL chain (0 HeapAlloc, 0 CopyMemory!).
++            Status = VirtFsFuseRequest(VirtFs->Device,
++                                       &write_in,
++                                       sizeof(write_in),
++                                       &write_out,
++                                       sizeof(write_out),
++                                       IOCTL_VIRTFS_FUSE_REQUEST_WRITE);
++            ReleaseSRWLockShared(&WriteTarget->HandleLock);
 +        }
-+
-+        FUSE_HEADER_INIT(&write_in.hdr,
-+                         FUSE_WRITE,
-+                         FileContext->NodeId,
-+                         static_cast<uint32_t>(sizeof(struct fuse_write_in) + WriteSize));
-+        write_in.write_in.fh = fh;
-+        write_in.write_in.offset = Offset + *PBytesTransferred;
-+        write_in.write_in.size = WriteSize;
-+        write_in.original_pointer = static_cast<uint64_t>(reinterpret_cast<ULONG_PTR>(Src + *PBytesTransferred));
-+        write_in.data_len = WriteSize;
-+
-+        // Zero-copy write: viofs.sys locks Src directly into DMA MDL chain (0 HeapAlloc, 0 CopyMemory!).
-+        Status = VirtFsFuseRequest(VirtFs->Device,
-+                                   &write_in,
-+                                   sizeof(write_in),
-+                                   &write_out,
-+                                   sizeof(write_out),
-+                                   IOCTL_VIRTFS_FUSE_REQUEST_WRITE);
-+        ReleaseSRWLockShared(&FileContext->HandleLock);
 +        if (!NT_SUCCESS(Status))
 +        {
 +            return Status;
@@ -10290,8 +10532,8 @@ index 2697709..640a7a1 100644
 +                if (read_out->hdr.len < sizeof(struct fuse_out_header) || read_out->hdr.len > rpcSize)
 +                {
 +                    Status = STATUS_IO_DEVICE_ERROR;
-+                    break;
-+                }
+                     break;
+                 }
  
 +                UINT32 Remains = read_out->hdr.len - sizeof(struct fuse_out_header);
                  if (Remains == 0)
@@ -11660,7 +11902,7 @@ index 2697709..640a7a1 100644
  }
  
  static NTSTATUS ParseArgs(ULONG argc,
-@@ -3148,115 +5363,91 @@ static NTSTATUS ParseArgs(ULONG argc,
+@@ -3148,115 +5592,91 @@ static NTSTATUS ParseArgs(ULONG argc,
                            std::wstring &Tag,
                            std::wstring &Owner)
  {
@@ -11815,7 +12057,7 @@ index 2697709..640a7a1 100644
      RegistryGetVal(FS_SERVICE_REGKEY, L"Owner", Owner);
  }
  
-@@ -3264,38 +5455,27 @@ static VOID ParseRegistryCommon()
+@@ -3264,38 +5684,27 @@ static VOID ParseRegistryCommon()
  {
      OverflowUid = DEFAULT_OVERFLOWUID;
      OverflowGid = DEFAULT_OVERFLOWGID;
@@ -11867,7 +12109,7 @@ index 2697709..640a7a1 100644
      return STATUS_SUCCESS;
  }
  
-@@ -3303,41 +5483,56 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
+@@ -3303,41 +5712,56 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
  {
      std::wstring DebugLogFile{};
      ULONG DebugFlags{0};
@@ -11939,7 +12181,7 @@ index 2697709..640a7a1 100644
                             finalArgv,
                             DebugFlags,
                             DebugLogFile,
-@@ -3349,34 +5544,24 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
+@@ -3349,34 +5773,24 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
                             VolumePrefix,
                             Tag,
                             Owner);
@@ -11984,7 +12226,7 @@ index 2697709..640a7a1 100644
      if (RefreshEnabled && RefreshIntervalSec == 0)
      {
          RefreshIntervalSec = DEFAULT_REFRESH_INTERVAL_SEC;
-@@ -3389,99 +5574,92 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
+@@ -3389,99 +5803,92 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
      if (!DebugLogFile.empty())
      {
          Status = DebugLogSet(DebugLogFile);
@@ -12136,7 +12378,7 @@ index 2697709..640a7a1 100644
      delete VirtFs;
  
      return STATUS_SUCCESS;
-@@ -3489,17 +5667,47 @@ static NTSTATUS SvcStop(FSP_SERVICE *Service)
+@@ -3489,17 +5896,47 @@ static NTSTATUS SvcStop(FSP_SERVICE *Service)
  
  static NTSTATUS SvcControl(FSP_SERVICE *Service, ULONG Control, ULONG EventType, PVOID EventData)
  {
@@ -12192,7 +12434,7 @@ index 2697709..640a7a1 100644
      }
  
      return STATUS_SUCCESS;
-@@ -3507,24 +5715,18 @@ static NTSTATUS SvcControl(FSP_SERVICE *Service, ULONG Control, ULONG EventType,
+@@ -3507,24 +5944,18 @@ static NTSTATUS SvcControl(FSP_SERVICE *Service, ULONG Control, ULONG EventType,
  
  int wmain(int argc, wchar_t **argv)
  {
@@ -12220,7 +12462,7 @@ index 2697709..640a7a1 100644
      if (!NT_SUCCESS(Result))
      {
          FspServiceLog(EVENTLOG_ERROR_TYPE,
-@@ -3533,10 +5735,11 @@ int wmain(int argc, wchar_t **argv)
+@@ -3533,10 +5964,11 @@ int wmain(int argc, wchar_t **argv)
                        Result);
          return FspWin32FromNtStatus(Result);
      }
@@ -12233,7 +12475,7 @@ index 2697709..640a7a1 100644
      FspServiceDelete(Service);
  
      if (!NT_SUCCESS(Result))
-@@ -3548,5 +5751,5 @@ int wmain(int argc, wchar_t **argv)
+@@ -3548,5 +5980,5 @@ int wmain(int argc, wchar_t **argv)
          return FspWin32FromNtStatus(Result);
      }
  
