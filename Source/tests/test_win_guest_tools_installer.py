@@ -9,10 +9,15 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[1]
 TOOLS_DIR = SOURCE / 'tools' / 'WinGuestTools'
 INSTALL_BAT = TOOLS_DIR / 'InstallTools.bat'
+README_TXT = TOOLS_DIR / 'README.txt'
 SETUP_DIR = TOOLS_DIR / 'Setup'
 SETUP_CPP = SETUP_DIR / 'setup.cpp'
 SETUP_CMD = SETUP_DIR / 'build-setup.cmd'
+AGENT_CPP = SOURCE / 'tools' / 'WinGuestAgent' / 'vag_agent.cpp'
 AGENT_CMD = SOURCE / 'tools' / 'WinGuestAgent' / 'build-agent.cmd'
+EXPRESS_DIR = SOURCE / 'tools' / 'ExpressInstall'
+STAGE_EXPRESS_CMD = EXPRESS_DIR / 'stage-express.cmd'
+POST_INSTALL_CMD = EXPRESS_DIR / 'post-install.cmd'
 VERIFY_HDR = SETUP_DIR / 'driver_verify_logic.h'
 INF_X64 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d.inf'
 INF_X86 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d_x86.inf'
@@ -482,6 +487,147 @@ int main(int argc, char** argv) {
                 'SetProcessDPIAware',
             ):
                 self.assertNotIn(forbidden, imports)
+
+    def test_install_tools_virtiofs_winfsp_and_updates_contracts(self) -> None:
+        text = INSTALL_BAT.read_text(encoding='ascii')
+        self.assertIn(r'drivers\viofs-win7-%ARCH%\viofs.inf', text)
+        self.assertIn(r'drivers\viofs-modern-%ARCH%\viofs.inf', text)
+        self.assertIn(r'tools\virtiofs-%ARCH%\virtiofs.exe', text)
+        self.assertIn(r'"%SYSNATIVE%\msiexec.exe" /i "%VF_MSI%" /qn /norestart', text)
+        # Never install WinFsp Developer/SDK features (Level=1000) into user VMs.
+        self.assertNotIn('INSTALLLEVEL=1000', text)
+        self.assertIn('VirtioFsSvc', text)
+        self.assertNotIn('depend= WinFsp.Launcher', text)
+        self.assertIn('VAGInstallUpdates', text)
+        self.assertIn('--install-updates', text)
+        # Win7 SP1 KB4474419 gate must require CBS CurrentState=112 (0x70) + ci.dll/wintrust.dll >= 6.1.7601.24499.
+        self.assertIn('kb4474419', text)
+        self.assertIn('CurrentState', text)
+        self.assertIn('CLng(stVal) = 112', text)
+        self.assertIn('24499', text)
+        # WOW64 guard: %SYSNATIVE%\cscript.exe is native-arch, so it MUST receive %SystemRoot%\System32, NOT %SYSNATIVE%!
+        self.assertIn(r'"%SYSNATIVE%\cscript.exe" //nologo "%KB_VBS%" "%SystemRoot%\System32"', text)
+        self.assertNotIn(r'"%SYSNATIVE%\cscript.exe" //nologo "%KB_VBS%" "%SYSNATIVE%"', text)
+
+    def test_setup_cpp_and_readme_virtiofs_and_winfsp_floss_contracts(self) -> None:
+        cpp = SETUP_CPP.read_text(encoding='utf-8')
+        readme = README_TXT.read_text(encoding='utf-8')
+        floss_notice = 'WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos'
+        floss_url = 'https://github.com/winfsp/winfsp'
+        self.assertIn(floss_notice, cpp)
+        self.assertIn(floss_url, cpp)
+        self.assertIn(floss_notice, readme)
+        self.assertIn(floss_url, readme)
+        self.assertIn(r'\\drivers\\viofs-win7-x64\\viofs.inf', cpp)
+        self.assertIn(r'\\drivers\\viofs-modern-x64\\viofs.inf', cpp)
+        self.assertIn('msiexec.exe', cpp)
+        self.assertIn('/qn /norestart', cpp)
+        self.assertNotIn('INSTALLLEVEL=1000', cpp)
+        self.assertIn('VirtioFsSvc', cpp)
+        self.assertIn('VAGInstallUpdates', cpp)
+        self.assertIn('--install-updates', cpp)
+        self.assertIn('state == 0x70u', cpp)
+        self.assertIn('24499', cpp)
+
+    def test_express_install_two_phase_updates_state_machine(self) -> None:
+        stage_raw = STAGE_EXPRESS_CMD.read_bytes()
+        post_raw = POST_INSTALL_CMD.read_bytes()
+        for label, raw in (('stage-express.cmd', stage_raw), ('post-install.cmd', post_raw)):
+            self.assertTrue(all(b < 128 for b in raw), f'{label} must remain pure ASCII')
+            lf_only = raw.count(b'\n') - raw.count(b'\r\n')
+            self.assertEqual(lf_only, 0, f'{label} must use CRLF line endings')
+
+        stage_txt = stage_raw.decode('ascii')
+        self.assertIn(r'%MEDIA%\updates', stage_txt)
+        self.assertIn(r'%VAG_ROOT%\updates', stage_txt)
+
+        post_txt = post_raw.decode('ascii')
+        self.assertIn('express-state.cfg', post_txt)
+        self.assertIn('MAX_REBOOTS=3', post_txt)
+        # OS-reaped file lock (never wedges across crash/hard-reboot during Phase 1 DISM).
+        self.assertIn('9>>"%LOCK_FILE%"', post_txt)
+        self.assertNotIn('mkdir "%LOCK_DIR%"', post_txt)
+        self.assertIn(r'"%SYSNATIVE%\expand.exe" -F:Windows*.cab', post_txt)
+        self.assertIn('WSUSSCAN.cab', post_txt)
+        self.assertIn(r'"%SYSNATIVE%\dism.exe" /Online /Add-Package', post_txt)
+        self.assertIn(r'drivers\viofs-win7-%RUNTIME_ARCH%\viofs.inf', post_txt)
+        self.assertIn(r'drivers\wddm-win8-%RUNTIME_ARCH%\viogpu3d.inf', post_txt)
+        self.assertIn(r'drivers\wddm-modern-%RUNTIME_ARCH%\viogpu3d.inf', post_txt)
+
+        # Critical bugfix guard: VAGExpressPostInstall MUST NOT be deleted before express-complete.txt is written!
+        complete_idx = post_txt.index('express-complete.txt')
+        # Find the write to express-complete.txt ("> \"%VAG_ROOT%\\express-complete.txt\"")
+        write_complete_idx = post_txt.index(r'> "%VAG_ROOT%\express-complete.txt"')
+        self.assertGreater(write_complete_idx, complete_idx)
+        del_matches = [m.start() for m in re.finditer(r'schtasks(?:\.exe)?"?\s+/Delete\s+/TN\s+"VAGExpressPostInstall"', post_txt, re.IGNORECASE)]
+        self.assertTrue(del_matches, 'Expected schtasks /Delete /TN "VAGExpressPostInstall" in post-install.cmd')
+        for pos in del_matches:
+            self.assertGreater(
+                pos,
+                write_complete_idx,
+                'VAGExpressPostInstall must only be deleted AFTER writing express-complete.txt',
+            )
+
+    def test_vag_agent_virtiofs_and_offline_updates_contracts(self) -> None:
+        src = AGENT_CPP.read_text(encoding='utf-8')
+        for token in (
+            'state == 0x70u',
+            'ci.dll',
+            'wintrust.dll',
+            '24499',
+            'VAGVirtioFsControl',
+            'QUERY_STATE',
+            'SYNC_SHARES',
+            'virtioFsState',
+            'virtioFsReason',
+            'virtioFsShareCount',
+            'sharedFolderTransport',
+            'kb4474419Present',
+            'kb4490628Present',
+            'kb3140245Present',
+            'guestUpdatesPending',
+            'virtiofs-shares-updated',
+            'virtiofs-shares-updated-result',
+            'SHCNE_DRIVEADD',
+            'SHCNE_DRIVEREMOVED',
+            'SHCNE_UPDATEDIR',
+            'CSIDL_DRIVES',
+            'DRIVE_REMOTE',
+            'install-updates',
+            'install-updates-result',
+            '--install-updates',
+            'VAGInstallUpdates',
+            'VAG_UPDATES.TAG',
+            'WSUSSCAN.cab',
+            'expand.exe',
+            'dism.exe',
+            '0x800F081E',
+            '0x800F0823',
+        ):
+            self.assertIn(token, src, f'Missing expected M-FS-3 contract token in vag_agent.cpp: {token}')
+        # Verify HandleVirtioFsSharesUpdatedWorker syncs VirtIO-FS BEFORE conditionally clearing WebDAV Z:.
+        fn_start = src.index('void HandleVirtioFsSharesUpdatedWorker(')
+        fn_end = src.index('\n}\n', fn_start)
+        fn_body = src[fn_start:fn_end]
+        sync_idx = fn_body.index('QueryVirtioFsStatus(/*syncFirst=*/true')
+        clear_idx = fn_body.index('ClearStaleWebDavZDrive()')
+        self.assertGreater(clear_idx, sync_idx, 'ClearStaleWebDavZDrive must run AFTER QueryVirtioFsStatus succeeds')
+        # Verify RunInstallUpdatesElevated polls FindVagUpdatesCdRoot() for hot-plug CD arrival
+        # and does not overwrite resultPath/donePath on ERROR_ALREADY_EXISTS.
+        upd_start = src.index('bool RunInstallUpdatesElevated()')
+        upd_end = src.index('void HandleInstallUpdatesWorker(', upd_start)
+        upd_body = src[upd_start:upd_end]
+        self.assertRegex(upd_body, r'for\s*\([^)]*poll[^)]*\)\s*\{[^}]*FindVagUpdatesCdRoot\(\)')
+        already_idx = upd_body.index('ERROR_ALREADY_EXISTS')
+        already_block = upd_body[already_idx:already_idx + 220]
+        self.assertNotIn('writeResult(', already_block)
+        # Verify HandleInstallUpdatesWorker waits on donePath and uses GetNativeSystem32Path(L"schtasks.exe").
+        wrk_start = src.index('void HandleInstallUpdatesWorker(')
+        wrk_end = src.index('// ---------------- Host JSON message dispatch', wrk_start)
+        wrk_body = src[wrk_start:wrk_end]
+        self.assertIn('GetNativeSystem32Path(L"schtasks.exe")', wrk_body)
+        self.assertIn('donePath.c_str()', wrk_body)
+        self.assertNotIn('resultPath.c_str()) != INVALID_FILE_ATTRIBUTES', wrk_body)
 
 
 if __name__ == '__main__':

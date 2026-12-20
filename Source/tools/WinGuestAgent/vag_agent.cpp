@@ -387,7 +387,13 @@ DWORD g_lastAppliedSeq = 0;
 std::atomic<bool> g_applyingClipboard{false};
 std::atomic<uint64_t> g_clipSeq{0};
 
+std::mutex g_statusSigMutex;
 std::string g_lastStatusSignature;
+
+void ResetStatusSignature() {
+    std::lock_guard<std::mutex> lock(g_statusSigMutex);
+    g_lastStatusSignature.clear();
+}
 std::mutex g_inlineDropMutex;
 InlineDropState g_inlineDrop;
 std::mutex g_activeDropsMutex;
@@ -452,7 +458,7 @@ std::vector<std::string> CollectGuestIPv4s() {
     return result;
 }
 
-std::string CurrentMountedDrive() {
+std::string CurrentWebDavDrive() {
     wchar_t remote[1024] = {};
     DWORD len = 1024;
     DWORD rc = WNetGetConnectionW(L"Z:", remote, &len);
@@ -461,7 +467,11 @@ std::string CurrentMountedDrive() {
     return "";
 }
 
-static constexpr const char* kAgentVersion = "2.0";
+std::string CurrentMountedDrive() {
+    return CurrentWebDavDrive();
+}
+
+static constexpr const char* kAgentVersion = "2.1";
 
 // ---------------- DPI (U14), Mouse Accel & TLS 1.2 (U15) helpers ----------------
 
@@ -1120,22 +1130,45 @@ std::wstring GetNativeSystem32Path(const wchar_t* leaf) {
     return std::wstring(L"C:\\Windows\\System32\\") + leaf;
 }
 
-WORD GetWinHttpFileVersionRevision() {
-    std::wstring path = GetNativeSystem32Path(L"winhttp.dll");
+bool GetSystemFileQuadVersion(const wchar_t* leaf, uint16_t outVer[4]) {
+    if (!outVer) return false;
+    outVer[0] = outVer[1] = outVer[2] = outVer[3] = 0;
+    std::wstring path = GetNativeSystem32Path(leaf);
     DWORD dummy = 0;
     DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
-    if (sz == 0 || sz > 2 * 1024 * 1024) return 0;
+    if (sz == 0 || sz > 2 * 1024 * 1024) return false;
     std::vector<uint8_t> buf(sz);
-    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return 0;
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return false;
     VS_FIXEDFILEINFO* ffi = nullptr;
     UINT len = 0;
     if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &len) || !ffi || len < sizeof(VS_FIXEDFILEINFO)) {
-        return 0;
+        return false;
     }
-    return LOWORD(ffi->dwFileVersionLS);
+    outVer[0] = HIWORD(ffi->dwFileVersionMS);
+    outVer[1] = LOWORD(ffi->dwFileVersionMS);
+    outVer[2] = HIWORD(ffi->dwFileVersionLS);
+    outVer[3] = LOWORD(ffi->dwFileVersionLS);
+    return true;
 }
 
-bool HasCbsPackageContainingAny(const wchar_t* const* lowerNeedles, size_t needleCount) {
+bool IsQuadVersionAtLeast(const uint16_t v[4], uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+    const uint16_t target[4] = { a, b, c, d };
+    for (int i = 0; i < 4; ++i) {
+        if (v[i] < target[i]) return false;
+        if (v[i] > target[i]) return true;
+    }
+    return true;
+}
+
+WORD GetWinHttpFileVersionRevision() {
+    uint16_t ver[4] = {};
+    if (!GetSystemFileQuadVersion(L"winhttp.dll", ver)) return 0;
+    return ver[3];
+}
+
+// Strict CBS installed check: requires CurrentState == 0x70 (Installed, post-reboot active)
+// to prevent false positives on pre-reboot InstallPending (0x40) / Staged (0x60) packages.
+bool HasCbsPackageInstalled(const wchar_t* const* lowerNeedles, size_t needleCount) {
     HKEY hk = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                       L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages",
@@ -1151,11 +1184,23 @@ bool HasCbsPackageContainingAny(const wchar_t* const* lowerNeedles, size_t needl
         if (rc != ERROR_SUCCESS) continue;
         std::wstring low(name, nameLen);
         for (auto& ch : low) ch = (wchar_t)towlower(ch);
+        bool matched = false;
         for (size_t i = 0; i < needleCount; ++i) {
             if (low.find(lowerNeedles[i]) != std::wstring::npos) {
-                found = true;
+                matched = true;
                 break;
             }
+        }
+        if (!matched) continue;
+        HKEY hPkg = nullptr;
+        if (RegOpenKeyExW(hk, name, 0, KEY_READ | Native64RegFlag(), &hPkg) == ERROR_SUCCESS) {
+            DWORD type = 0, state = 0, cb = sizeof(state);
+            if (RegQueryValueExW(hPkg, L"CurrentState", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(&state), &cb) == ERROR_SUCCESS &&
+                type == REG_DWORD && state == 0x70u) {
+                found = true;
+            }
+            RegCloseKey(hPkg);
         }
     }
     RegCloseKey(hk);
@@ -1165,48 +1210,435 @@ bool HasCbsPackageContainingAny(const wchar_t* const* lowerNeedles, size_t needl
 struct KbStatusCache {
     bool kb3140245 = false;
     bool kb4019276 = false;
+    bool kb4474419 = false;
+    bool kb4490628 = false;
     ULONGLONG lastCheckTick = 0;
     bool initialized = false;
 };
 std::mutex g_kbCacheMutex;
 KbStatusCache g_kbCache;
 
-void QueryTlsKbStatus(bool forceRefresh, bool& outKb3140245, bool& outKb4019276) {
+void QueryAllKbStatus(bool forceRefresh, bool& outKb3140245, bool& outKb4019276,
+                      bool& outKb4474419, bool& outKb4490628) {
     std::lock_guard<std::mutex> lock(g_kbCacheMutex);
     ULONGLONG now = GetTickCount64();
     if (!forceRefresh && g_kbCache.initialized && (now - g_kbCache.lastCheckTick) < 30000ULL) {
         outKb3140245 = g_kbCache.kb3140245;
         outKb4019276 = g_kbCache.kb4019276;
+        outKb4474419 = g_kbCache.kb4474419;
+        outKb4490628 = g_kbCache.kb4490628;
         return;
     }
     WindowsNTVersion nt = GetWindowsNTVersion();
     bool kb7 = false;
     bool kbVista = false;
-    if (nt.major == 6 && nt.minor == 1) {
-        static const wchar_t* kWin7Needles[] = { L"kb3140245", L"kb3125574" };
-        kb7 = HasCbsPackageContainingAny(kWin7Needles, 2) || (GetWinHttpFileVersionRevision() >= 23375);
+    bool kbSha2 = false;
+    bool kbSsu = false;
+    if (nt.major > 6 || (nt.major == 6 && nt.minor >= 2)) {
+        // Win8.0+ / Win10+ natively support SHA-2 kernel code signing, servicing stack, and TLS 1.2.
+        kb7 = true;
+        kbSha2 = true;
+        kbSsu = true;
+    } else if (nt.major == 6 && nt.minor == 1) {
+        static const wchar_t* kWin7TlsNeedles[] = { L"kb3140245", L"kb3125574" };
+        kb7 = HasCbsPackageInstalled(kWin7TlsNeedles, 2) || (GetWinHttpFileVersionRevision() >= 23375);
+        if (nt.build == 7601) {
+            static const wchar_t* kWin7SsuNeedles[] = { L"kb4490628", L"kb4536952", L"kb4575903" };
+            static const wchar_t* kWin7Sha2Needles[] = { L"kb4474419" };
+            kbSsu = HasCbsPackageInstalled(kWin7SsuNeedles, 3);
+            uint16_t ciVer[4] = {}, wtVer[4] = {};
+            bool ciOk = GetSystemFileQuadVersion(L"ci.dll", ciVer) && IsQuadVersionAtLeast(ciVer, 6, 1, 7601, 24499);
+            bool wtOk = GetSystemFileQuadVersion(L"wintrust.dll", wtVer) && IsQuadVersionAtLeast(wtVer, 6, 1, 7601, 24499);
+            kbSha2 = HasCbsPackageInstalled(kWin7Sha2Needles, 1) && ciOk && wtOk;
+        }
     } else if (nt.major == 6 && nt.minor == 0) {
         static const wchar_t* kVistaNeedles[] = { L"kb4019276" };
-        kbVista = HasCbsPackageContainingAny(kVistaNeedles, 1) || (GetWinHttpFileVersionRevision() >= 24088);
+        kbVista = HasCbsPackageInstalled(kVistaNeedles, 1) || (GetWinHttpFileVersionRevision() >= 24088);
     }
     g_kbCache.kb3140245 = kb7;
     g_kbCache.kb4019276 = kbVista;
+    g_kbCache.kb4474419 = kbSha2;
+    g_kbCache.kb4490628 = kbSsu;
     g_kbCache.lastCheckTick = now;
     g_kbCache.initialized = true;
     outKb3140245 = kb7;
     outKb4019276 = kbVista;
+    outKb4474419 = kbSha2;
+    outKb4490628 = kbSsu;
+}
+
+void QueryTlsKbStatus(bool forceRefresh, bool& outKb3140245, bool& outKb4019276) {
+    bool sha2 = false, ssu = false;
+    QueryAllKbStatus(forceRefresh, outKb3140245, outKb4019276, sha2, ssu);
 }
 
 bool IsKB3140245Present(bool forceRefresh = false) {
-    bool kb7 = false, kbVista = false;
-    QueryTlsKbStatus(forceRefresh, kb7, kbVista);
+    bool kb7 = false, kbVista = false, sha2 = false, ssu = false;
+    QueryAllKbStatus(forceRefresh, kb7, kbVista, sha2, ssu);
     return kb7;
 }
 
 bool IsKB4019276Present(bool forceRefresh = false) {
-    bool kb7 = false, kbVista = false;
-    QueryTlsKbStatus(forceRefresh, kb7, kbVista);
+    bool kb7 = false, kbVista = false, sha2 = false, ssu = false;
+    QueryAllKbStatus(forceRefresh, kb7, kbVista, sha2, ssu);
     return kbVista;
+}
+
+bool IsKB4474419Present(bool forceRefresh = false) {
+    bool kb7 = false, kbVista = false, sha2 = false, ssu = false;
+    QueryAllKbStatus(forceRefresh, kb7, kbVista, sha2, ssu);
+    return sha2;
+}
+
+bool IsKB4490628Present(bool forceRefresh = false) {
+    bool kb7 = false, kbVista = false, sha2 = false, ssu = false;
+    QueryAllKbStatus(forceRefresh, kb7, kbVista, sha2, ssu);
+    return ssu;
+}
+
+// ---------------- VirtIO-FS & Offline Updates Status Helpers ----------------
+
+static const wchar_t* const kVirtioFsControlPipeName = L"\\\\.\\pipe\\VAGVirtioFsControl";
+static const wchar_t* const kInstallUpdatesMutexName = L"Global\\VAGInstallUpdatesRunning";
+
+struct VirtioFsStatus {
+    std::string state = "unavailable";
+    std::string reason;
+    int shareCount = 0;
+    std::string mountPoint = "Z:";
+    bool deviceReady = false;
+};
+
+std::mutex g_virtioFsSyncMutex;
+std::string g_lastVirtioFsState;
+int g_lastVirtioFsShareCount = 0;
+std::atomic<bool> g_installUpdatesInFlight{false};
+
+bool FileExistsNormal(const std::wstring& path) {
+    DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool IsWinFspInstalled() {
+    const bool is64 = Is64BitWindows();
+    const wchar_t* dllLeaf = is64 ? L"\\bin\\winfsp-x64.dll" : L"\\bin\\winfsp-x86.dll";
+    REGSAM views[2] = { is64 ? KEY_WOW64_32KEY : (REGSAM)0, Native64RegFlag() };
+    for (int i = 0; i < 2; ++i) {
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WinFsp", 0, KEY_READ | views[i], &hk) == ERROR_SUCCESS) {
+            wchar_t dirBuf[MAX_PATH] = {};
+            DWORD type = 0, cb = sizeof(dirBuf) - sizeof(wchar_t);
+            LONG rc = RegQueryValueExW(hk, L"InstallDir", nullptr, &type, reinterpret_cast<LPBYTE>(dirBuf), &cb);
+            RegCloseKey(hk);
+            if (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && dirBuf[0]) {
+                std::wstring base(dirBuf);
+                while (!base.empty() && base.back() == L'\\') base.pop_back();
+                if (FileExistsNormal(base + dllLeaf)) return true;
+            }
+        }
+    }
+    wchar_t pf[MAX_PATH] = {};
+    if (is64 && GetEnvironmentVariableW(L"ProgramFiles(x86)", pf, MAX_PATH) > 0) {
+        std::wstring base(pf);
+        while (!base.empty() && base.back() == L'\\') base.pop_back();
+        if (FileExistsNormal(base + L"\\WinFsp" + dllLeaf)) return true;
+    }
+    if (GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH) > 0) {
+        std::wstring base(pf);
+        while (!base.empty() && base.back() == L'\\') base.pop_back();
+        if (FileExistsNormal(base + L"\\WinFsp" + dllLeaf)) return true;
+    }
+    return false;
+}
+
+bool IsVioFsDriverRegistered() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\VirtioFsDrv",
+                      0, KEY_READ | Native64RegFlag(), &hk) == ERROR_SUCCESS) {
+        RegCloseKey(hk);
+        return true;
+    }
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\viofs",
+                      0, KEY_READ | Native64RegFlag(), &hk) == ERROR_SUCCESS) {
+        RegCloseKey(hk);
+        return true;
+    }
+    return false;
+}
+
+bool QueryVirtioFsControlPipe(const char* commandLine, VirtioFsStatus& out) {
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        hPipe = CreateFileW(
+            kVirtioFsControlPipeName,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            nullptr);
+        if (hPipe != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(kVirtioFsControlPipeName, 500);
+            continue;
+        }
+        return false;
+    }
+    if (hPipe == INVALID_HANDLE_VALUE) return false;
+
+    HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hEv) {
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    std::string wire = commandLine ? commandLine : "QUERY_STATE\n";
+    if (wire.empty() || wire.back() != '\n') wire.push_back('\n');
+
+    OVERLAPPED ov = {};
+    ov.hEvent = hEv;
+    DWORD written = 0;
+    BOOL wrOk = WriteFile(hPipe, wire.data(), (DWORD)wire.size(), &written, &ov);
+    if (!wrOk) {
+        if (GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(hEv, 3000) == WAIT_OBJECT_0) {
+                wrOk = GetOverlappedResult(hPipe, &ov, &written, FALSE);
+            } else {
+                CancelIo(hPipe);
+                DWORD ignored = 0;
+                GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
+            }
+        }
+    }
+    if (!wrOk || written != wire.size()) {
+        CloseHandle(hEv);
+        CloseHandle(hPipe);
+        return false;
+    }
+
+    std::string resp;
+    char buf[1024];
+    ULONGLONG deadline = GetTickCount64() + 8000ULL;
+    while (resp.size() < 8192) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        DWORD remainMs = (DWORD)(deadline - now);
+        ResetEvent(hEv);
+        ov = {};
+        ov.hEvent = hEv;
+        DWORD got = 0;
+        BOOL rdOk = ReadFile(hPipe, buf, sizeof(buf), &got, &ov);
+        if (!rdOk) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(hEv, remainMs) == WAIT_OBJECT_0) {
+                    rdOk = GetOverlappedResult(hPipe, &ov, &got, FALSE);
+                } else {
+                    CancelIo(hPipe);
+                    DWORD ignored = 0;
+                    GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if (!rdOk || got == 0) break;
+        resp.append(buf, got);
+        size_t nl = resp.find('\n');
+        if (nl != std::string::npos) {
+            resp.resize(nl);
+            break;
+        }
+    }
+    CloseHandle(hEv);
+    CloseHandle(hPipe);
+
+    if (!resp.empty() && resp.back() == '\r') resp.pop_back();
+    if (resp.empty()) return false;
+
+    JsonValue jv;
+    JsonParser jp(resp);
+    if (!jp.Parse(jv) || jv.type != JsonValue::JObject) return false;
+    std::string st = jv.Str("state");
+    if (st.empty()) return false;
+    out.state = st;
+    out.reason = jv.Str("reason");
+    out.shareCount = (int)jv.Int("shareCount", 0);
+    std::string mp = jv.Str("mountPoint");
+    if (!mp.empty()) out.mountPoint = mp;
+    out.deviceReady = jv.Bool("deviceReady", false);
+    return true;
+}
+
+VirtioFsStatus QueryVirtioFsStatus(bool syncFirst, bool forceKbRefresh) {
+    VirtioFsStatus st;
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    const bool supportsVirtioFs =
+        (nt.major > 6) ||
+        (nt.major == 6 && nt.minor >= 2) ||
+        (nt.major == 6 && nt.minor == 1 && nt.build >= 7601);
+    if (!supportsVirtioFs) {
+        st.state = "unavailable";
+        st.reason = "unsupported-os";
+        return st;
+    }
+
+    bool kb7 = false, kbVista = false, kbSha2 = false, kbSsu = false;
+    QueryAllKbStatus(forceKbRefresh, kb7, kbVista, kbSha2, kbSsu);
+    if (nt.major == 6 && nt.minor == 1 && nt.build == 7601 && !kbSha2) {
+        st.state = "unavailable";
+        st.reason = "missing-kb4474419";
+        return st;
+    }
+
+    if (!IsWinFspInstalled()) {
+        st.state = "unavailable";
+        st.reason = "winfsp-not-installed";
+        return st;
+    }
+
+    DWORD svcState = 0;
+    bool svcInstalled = false;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm) {
+        SC_HANDLE svc = OpenServiceW(scm, L"VirtioFsSvc", SERVICE_QUERY_STATUS);
+        if (svc) {
+            svcInstalled = true;
+            SERVICE_STATUS_PROCESS ssp = {};
+            DWORD needed = 0;
+            if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                                     reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+                svcState = ssp.dwCurrentState;
+            }
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+    }
+    if (!svcInstalled) {
+        st.state = "unavailable";
+        st.reason = "service-not-installed";
+        return st;
+    }
+
+    if (!IsVioFsDriverRegistered()) {
+        st.state = "unavailable";
+        st.reason = "viofs-driver-missing";
+        return st;
+    }
+
+    if (svcState == SERVICE_START_PENDING) {
+        st.state = "starting";
+        st.reason = "";
+        return st;
+    }
+    if (svcState != SERVICE_RUNNING) {
+        st.state = "unavailable";
+        st.reason = "service-stopped";
+        return st;
+    }
+
+    if (!QueryVirtioFsControlPipe(syncFirst ? "SYNC_SHARES\n" : "QUERY_STATE\n", st)) {
+        st.state = "unavailable";
+        st.reason = "pipe-unavailable";
+        st.shareCount = 0;
+    }
+    return st;
+}
+
+bool ClearStaleWebDavZDrive() {
+    if (GetDriveTypeW(L"Z:\\") != DRIVE_REMOTE) {
+        return false;
+    }
+    DWORD rc = WNetCancelConnection2W(L"Z:", CONNECT_UPDATE_PROFILE, TRUE);
+    if (rc != NO_ERROR && rc != ERROR_NOT_CONNECTED) {
+        rc = WNetCancelConnection2W(L"Z:", 0, TRUE);
+    }
+    return rc == NO_ERROR;
+}
+
+void NotifyComputerFolderUpdated() {
+    LPITEMIDLIST pidl = nullptr;
+    if (SUCCEEDED(SHGetSpecialFolderLocation(nullptr, CSIDL_DRIVES, &pidl)) && pidl) {
+        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, pidl, nullptr);
+        CoTaskMemFree(pidl);
+    }
+}
+
+void NotifyExplorerVirtioFsDriveChange(const std::string& prevState, int prevCount,
+                                       const std::string& newState, int newCount,
+                                       const std::string& mountPoint) {
+    if (g_serviceMode.load()) return;
+    std::wstring root = L"Z:\\";
+    if (mountPoint.size() >= 2 && mountPoint[1] == ':') {
+        root = std::wstring(1, (wchar_t)towupper((unsigned char)mountPoint[0])) + L":\\";
+    }
+    if (newState == "active" && (prevState != "active" || prevCount == 0)) {
+        SHChangeNotify(SHCNE_DRIVEADD, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, root.c_str(), nullptr);
+        NotifyComputerFolderUpdated();
+    } else if (prevState == "active" && newState != "active") {
+        SHChangeNotify(SHCNE_DRIVEREMOVED, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, root.c_str(), nullptr);
+        NotifyComputerFolderUpdated();
+    } else if (newState == "active" && prevState == "active" && newCount > 0) {
+        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, root.c_str(), nullptr);
+    }
+}
+
+bool IsUpdatesRebootPending() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\VirtualAeroGlass\\Session",
+                      0, KEY_READ | Native64RegFlag(), &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0, val = 0, cb = sizeof(val);
+    bool pending = (RegQueryValueExW(hk, L"UpdatesRebootPending", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+                    type == REG_DWORD && val == 1);
+    RegCloseKey(hk);
+    return pending;
+}
+
+bool SetUpdatesRebootPendingVolatile() {
+    HKEY hParent = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VirtualAeroGlass", 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_CREATE_SUB_KEY | Native64RegFlag(),
+                        nullptr, &hParent, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    HKEY hSession = nullptr;
+    LONG rc = RegCreateKeyExW(hParent, L"Session", 0, nullptr,
+                              REG_OPTION_VOLATILE, KEY_SET_VALUE | Native64RegFlag(),
+                              nullptr, &hSession, nullptr);
+    RegCloseKey(hParent);
+    if (rc != ERROR_SUCCESS) return false;
+    DWORD one = 1;
+    rc = RegSetValueExW(hSession, L"UpdatesRebootPending", 0, REG_DWORD,
+                        reinterpret_cast<const BYTE*>(&one), sizeof(one));
+    RegCloseKey(hSession);
+    return rc == ERROR_SUCCESS;
+}
+
+bool IsGuestUpdatesPending() {
+    if (g_installUpdatesInFlight.load()) return true;
+    HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, kInstallUpdatesMutexName);
+    if (h) {
+        CloseHandle(h);
+        return true;
+    }
+    if (GetLastError() == ERROR_ACCESS_DENIED) return true;
+    if (IsUpdatesRebootPending()) return true;
+    wchar_t sysDrive[16] = {};
+    std::wstring vagDir = L"C:\\vag";
+    if (GetEnvironmentVariableW(L"SystemDrive", sysDrive, 16) > 0 && sysDrive[0]) {
+        vagDir = std::wstring(sysDrive) + L"\\vag";
+    }
+    if (FileExistsNormal(vagDir + L"\\express-state.cfg") &&
+        !FileExistsNormal(vagDir + L"\\express-complete.txt")) {
+        return true;
+    }
+    return false;
 }
 
 std::string TrimAsciiWhitespace(const std::string& s) {
@@ -1450,18 +1882,47 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     auto ips = CollectGuestIPv4s();
     int w = GetSystemMetrics(SM_CXSCREEN);
     int h = GetSystemMetrics(SM_CYSCREEN);
-    std::string drive = CurrentMountedDrive();
     int dpi = ReadGuestDpi();
     int activeDpi = ReadActiveSessionDpi();
     std::string drvVer = ReadInstalledDisplayDriverVersion();
     WindowsNTVersion nt = GetWindowsNTVersion();
     bool isVistaPlus = HasVistaKernel(nt);
     bool tls12 = isVistaPlus ? IsTls12Enabled() : false;
-    bool kb7 = IsLegacyTlsOs(nt) ? IsKB3140245Present(forceKbRefresh) : false;
-    bool kbVista = IsLegacyTlsOs(nt) ? IsKB4019276Present(false) : false;
+    bool kb7 = false, kbVista = false, kb4474419 = false, kb4490628 = false;
+    QueryAllKbStatus(forceKbRefresh, kb7, kbVista, kb4474419, kb4490628);
+    VirtioFsStatus vfs;
+    {
+        // Serialize pipe query, stale WebDAV cleanup, and SHChangeNotify transitions with HandleVirtioFsSharesUpdatedWorker
+        // so an older snapshot can never rewind g_lastVirtioFsState or emit a spurious SHCNE_DRIVEREMOVED.
+        std::lock_guard<std::mutex> lock(g_virtioFsSyncMutex);
+        vfs = QueryVirtioFsStatus(false, false);
+        if (!g_serviceMode.load() && (vfs.state == "active" || vfs.state == "idle")) {
+            ClearStaleWebDavZDrive();
+        }
+        if (!g_lastVirtioFsState.empty() &&
+            (g_lastVirtioFsState != vfs.state || g_lastVirtioFsShareCount != vfs.shareCount)) {
+            NotifyExplorerVirtioFsDriveChange(g_lastVirtioFsState, g_lastVirtioFsShareCount,
+                                              vfs.state, vfs.shareCount, vfs.mountPoint);
+        }
+        g_lastVirtioFsState = vfs.state;
+        g_lastVirtioFsShareCount = vfs.shareCount;
+    }
+    std::string drive;
+    std::string transport = "none";
+    if (vfs.state == "active") {
+        drive = vfs.mountPoint.empty() ? "Z:" : vfs.mountPoint;
+        transport = "virtiofs";
+    } else if (vfs.state == "idle") {
+        drive = "";
+        transport = "virtiofs";
+    } else {
+        drive = CurrentWebDavDrive();
+        if (!drive.empty()) transport = "webdav";
+    }
     std::string certBundleVer = ReadRootCertBundleVersion();
     bool tlsReboot = isVistaPlus ? IsTlsRebootPending() : false;
     bool installerRunning = IsGuestToolsInstallerRunning();
+    bool updatesPending = IsGuestUpdatesPending();
     bool svcMode = g_serviceMode.load();
     bool devRpc = IsDevRpcEnabled();
     const char* osArch = Is64BitWindows() ? "x64" : "x86";
@@ -1474,13 +1935,18 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
            "|" + drvVer +
            "|" + nt.versionString + "." + std::to_string(nt.build) + "/" + osArch +
            "|" + (tls12 ? "1" : "0") +
-           "|" + (kb7 ? "1" : "0") + (kbVista ? "1" : "0") +
+           "|" + (kb7 ? "1" : "0") + (kbVista ? "1" : "0") + (kb4474419 ? "1" : "0") + (kb4490628 ? "1" : "0") +
            "|" + certBundleVer +
            "|" + (tlsReboot ? "1" : "0") +
            "|" + (installerRunning ? "1" : "0") +
+           "|" + (updatesPending ? "1" : "0") +
+           "|" + vfs.state + "/" + vfs.reason + "/" + std::to_string(vfs.shareCount) + "/" + transport +
            "|" + (svcMode ? "1" : "0") + (devRpc ? "1" : "0");
-    outChanged = (sig != g_lastStatusSignature);
-    if (outChanged) g_lastStatusSignature = sig;
+    {
+        std::lock_guard<std::mutex> lock(g_statusSigMutex);
+        outChanged = (sig != g_lastStatusSignature);
+        if (outChanged) g_lastStatusSignature = sig;
+    }
 
     std::string j = "{\"type\":\"status\",\"ips\":[";
     for (size_t i = 0; i < ips.size(); ++i) {
@@ -1507,6 +1973,13 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     j += ",\"tls12RegistryEnabled\":" + std::string(tls12 ? "true" : "false");
     j += ",\"kb3140245Present\":" + std::string(kb7 ? "true" : "false");
     j += ",\"kb4019276Present\":" + std::string(kbVista ? "true" : "false");
+    j += ",\"kb4474419Present\":" + std::string(kb4474419 ? "true" : "false");
+    j += ",\"kb4490628Present\":" + std::string(kb4490628 ? "true" : "false");
+    j += ",\"guestUpdatesPending\":" + std::string(updatesPending ? "true" : "false");
+    j += ",\"virtioFsState\":" + JsonEscape(vfs.state);
+    j += ",\"virtioFsReason\":" + JsonEscape(vfs.reason);
+    j += ",\"virtioFsShareCount\":" + std::to_string(vfs.shareCount);
+    j += ",\"sharedFolderTransport\":" + JsonEscape(transport);
     j += ",\"rootCertBundleVersion\":" + JsonEscape(certBundleVer);
     j += ",\"tlsRebootRequired\":" + std::string(tlsReboot ? "true" : "false");
     j += ",\"installerRunning\":" + std::string(installerRunning ? "true" : "false") + "}";
@@ -1566,7 +2039,7 @@ std::string ReadInstalledDisplayDriverVersion() {
 }
 
 void SendHelloAndStatus() {
-    g_lastStatusSignature.clear();
+    ResetStatusSignature();
     wchar_t host[256] = {}, user[256] = {};
     DWORD hLen = 256, uLen = 256;
     GetComputerNameW(host, &hLen);
@@ -1582,11 +2055,25 @@ void SendHelloAndStatus() {
     int dpi = ReadGuestDpi();
     int activeDpi = ReadActiveSessionDpi();
     bool tls12 = isVistaPlus ? IsTls12Enabled() : false;
-    bool kb7 = IsLegacyTlsOs(nt) ? IsKB3140245Present(true) : false;
-    bool kbVista = IsLegacyTlsOs(nt) ? IsKB4019276Present(false) : false;
+    bool kb7 = false, kbVista = false, kb4474419 = false, kb4490628 = false;
+    QueryAllKbStatus(true, kb7, kbVista, kb4474419, kb4490628);
+    VirtioFsStatus vfs;
+    {
+        std::lock_guard<std::mutex> lock(g_virtioFsSyncMutex);
+        vfs = QueryVirtioFsStatus(false, false);
+        if (!g_serviceMode.load() && (vfs.state == "active" || vfs.state == "idle")) {
+            ClearStaleWebDavZDrive();
+        }
+        g_lastVirtioFsState = vfs.state;
+        g_lastVirtioFsShareCount = vfs.shareCount;
+    }
+    std::string transport = (vfs.state == "active" || vfs.state == "idle")
+                                ? "virtiofs"
+                                : (!CurrentWebDavDrive().empty() ? "webdav" : "none");
     std::string certBundleVer = ReadRootCertBundleVersion();
     bool tlsReboot = isVistaPlus ? IsTlsRebootPending() : false;
     bool installerRunning = IsGuestToolsInstallerRunning();
+    bool updatesPending = IsGuestUpdatesPending();
 
     std::string hello = "{\"type\":\"hello\",\"protocol\":1,\"version\":" +
         JsonEscape(kAgentVersion) + ",\"agentVersion\":" + JsonEscape(kAgentVersion) +
@@ -1609,6 +2096,13 @@ void SendHelloAndStatus() {
         ",\"tls12RegistryEnabled\":" + std::string(tls12 ? "true" : "false") +
         ",\"kb3140245Present\":" + std::string(kb7 ? "true" : "false") +
         ",\"kb4019276Present\":" + std::string(kbVista ? "true" : "false") +
+        ",\"kb4474419Present\":" + std::string(kb4474419 ? "true" : "false") +
+        ",\"kb4490628Present\":" + std::string(kb4490628 ? "true" : "false") +
+        ",\"guestUpdatesPending\":" + std::string(updatesPending ? "true" : "false") +
+        ",\"virtioFsState\":" + JsonEscape(vfs.state) +
+        ",\"virtioFsReason\":" + JsonEscape(vfs.reason) +
+        ",\"virtioFsShareCount\":" + std::to_string(vfs.shareCount) +
+        ",\"sharedFolderTransport\":" + JsonEscape(transport) +
         ",\"rootCertBundleVersion\":" + JsonEscape(certBundleVer) +
         ",\"tlsRebootRequired\":" + std::string(tlsReboot ? "true" : "false") +
         ",\"installerRunning\":" + std::string(installerRunning ? "true" : "false") + "}";
@@ -1964,16 +2458,18 @@ void HandleMountSharesWorker(std::string urlUtf8, bool enabled) {
     bool ok = true;
     std::string errMsg;
     if (!enabled || urlUtf8.empty()) {
-        DWORD rc = WNetCancelConnection2W(L"Z:", CONNECT_UPDATE_PROFILE, TRUE);
-        if (rc != NO_ERROR && rc != ERROR_NOT_CONNECTED) {
-            rc = WNetCancelConnection2W(L"Z:", 0, TRUE);
-        }
-        if (rc != NO_ERROR && rc != ERROR_NOT_CONNECTED) {
-            ok = false;
-            errMsg = "WNetCancelConnection2W error " + std::to_string(rc);
-        } else {
-            for (int i = 0; i < 10 && !CurrentMountedDrive().empty(); ++i) {
-                Sleep(30);
+        if (GetDriveTypeW(L"Z:\\") == DRIVE_REMOTE || !CurrentWebDavDrive().empty()) {
+            DWORD rc = WNetCancelConnection2W(L"Z:", CONNECT_UPDATE_PROFILE, TRUE);
+            if (rc != NO_ERROR && rc != ERROR_NOT_CONNECTED) {
+                rc = WNetCancelConnection2W(L"Z:", 0, TRUE);
+            }
+            if (rc != NO_ERROR && rc != ERROR_NOT_CONNECTED) {
+                ok = false;
+                errMsg = "WNetCancelConnection2W error " + std::to_string(rc);
+            } else {
+                for (int i = 0; i < 10 && !CurrentWebDavDrive().empty(); ++i) {
+                    Sleep(30);
+                }
             }
         }
     } else {
@@ -2028,6 +2524,48 @@ void HandleMountSharesWorker(std::string urlUtf8, bool enabled) {
     bool changed = false;
     std::string status = BuildStatusJson(changed);
     if (changed) EnqueueMessage(status);
+}
+
+void HandleVirtioFsSharesUpdatedWorker(uint64_t generation, int64_t expectedCount) {
+    (void)expectedCount;
+    VirtioFsStatus st;
+    std::string prevState;
+    int prevCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_virtioFsSyncMutex);
+        prevState = g_lastVirtioFsState;
+        prevCount = g_lastVirtioFsShareCount;
+        // Query/sync VirtioFsSvc FIRST (LocalSystem \GLOBAL??\Z: never collides with per-session WebDAV Z:)
+        // so we NEVER tear down a working WebDAV fallback when VirtIO-FS is unavailable.
+        st = QueryVirtioFsStatus(/*syncFirst=*/true, /*forceKbRefresh=*/false);
+        if (!g_serviceMode.load() && (st.state == "active" || st.state == "idle")) {
+            ClearStaleWebDavZDrive();
+        }
+        NotifyExplorerVirtioFsDriveChange(prevState, prevCount, st.state, st.shareCount, st.mountPoint);
+        g_lastVirtioFsState = st.state;
+        g_lastVirtioFsShareCount = st.shareCount;
+    }
+
+    bool ok = (st.state == "active" || st.state == "idle");
+    std::string drive = (st.state == "active") ? (st.mountPoint.empty() ? "Z:" : st.mountPoint) : "";
+    std::string transport = ok ? "virtiofs" : (!CurrentWebDavDrive().empty() ? "webdav" : "none");
+    std::string errMsg = ok ? "" : (st.reason.empty() ? "virtiofs-unavailable" : st.reason);
+
+    EnqueueMessage("{\"type\":\"virtiofs-shares-updated-result\",\"ok\":" + std::string(ok ? "true" : "false") +
+                   ",\"generation\":" + std::to_string(generation) +
+                   ",\"state\":" + JsonEscape(st.state) +
+                   ",\"reason\":" + JsonEscape(st.reason) +
+                   ",\"shareCount\":" + std::to_string(st.shareCount) +
+                   ",\"virtioFsState\":" + JsonEscape(st.state) +
+                   ",\"virtioFsReason\":" + JsonEscape(st.reason) +
+                   ",\"virtioFsShareCount\":" + std::to_string(st.shareCount) +
+                   ",\"sharedFolderTransport\":" + JsonEscape(transport) +
+                   ",\"drive\":" + JsonEscape(drive) +
+                   ",\"error\":" + JsonEscape(errMsg) + "}");
+
+    ResetStatusSignature();
+    bool changed = false;
+    EnqueueMessage(BuildStatusJson(changed, false));
 }
 
 // ---------------- Clock Sync (U23), DPI Setter (U14), TLS 1.2 (U15) ----------------
@@ -4115,6 +4653,439 @@ void HandleSetDisplayMode(const std::string& id, int width, int height, int bpp)
                    ",\"dispChange\":" + std::to_string(rc) + "}");
 }
 
+// ---------------- Offline Windows Updates Installer (Path B Repair) ----------------
+
+struct StagedMsuEntry {
+    int64_t order = 0;
+    std::string kb;
+    std::string isoFilename;
+    std::string sha256;
+    uint64_t bytes = 0;
+};
+
+bool IsSafeUpdateIsoFilename(const std::string& name) {
+    if (name.empty() || name.size() > 60) return false;
+    if (name.find("..") != std::string::npos) return false;
+    for (unsigned char c : name) {
+        if (c == '\\' || c == '/' || c == ':' || c < 0x20 || c >= 0x7F) return false;
+        if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.')) return false;
+    }
+    if (name.size() < 5) return false;
+    std::string ext = name.substr(name.size() - 4);
+    for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+    return ext == ".msu";
+}
+
+bool IsValidHexSha256(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (unsigned char c : s) {
+        if (!std::isxdigit(c)) return false;
+    }
+    return true;
+}
+
+bool ComputeFileSha256AndSize(const std::wstring& path, uint64_t& outSize, std::string& outSha256) {
+    outSize = 0;
+    outSha256.clear();
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz = {};
+    if (!GetFileSizeEx(hf, &sz) || sz.QuadPart <= 0) {
+        CloseHandle(hf);
+        return false;
+    }
+    outSize = (uint64_t)sz.QuadPart;
+    Sha256Ctx ctx;
+    ctx.Init();
+    std::vector<uint8_t> buf(65536);
+    uint64_t total = 0;
+    bool ok = true;
+    while (total < outSize) {
+        DWORD got = 0;
+        if (!ReadFile(hf, buf.data(), (DWORD)buf.size(), &got, nullptr)) {
+            ok = false;
+            break;
+        }
+        if (got == 0) break;
+        ctx.Update(buf.data(), got);
+        total += got;
+    }
+    CloseHandle(hf);
+    if (!ok || total != outSize) return false;
+    outSha256 = ctx.FinalHex();
+    return true;
+}
+
+bool IsKbAlreadyActive(const std::string& kb) {
+    std::string up = kb;
+    for (char& ch : up) ch = (char)std::toupper((unsigned char)ch);
+    bool kb7 = false, kbVista = false, kbSha2 = false, kbSsu = false;
+    QueryAllKbStatus(true, kb7, kbVista, kbSha2, kbSsu);
+    if (up == "KB4490628") return kbSsu;
+    if (up == "KB4474419") return kbSha2;
+    if (up == "KB3140245") return kb7;
+    if (up == "KB4019276") return kbVista;
+    std::wstring low = Utf8ToWide(kb);
+    for (wchar_t& ch : low) ch = (wchar_t)towlower(ch);
+    const wchar_t* needles[1] = { low.c_str() };
+    return HasCbsPackageInstalled(needles, 1);
+}
+
+std::wstring FindVagUpdatesCdRoot() {
+    wchar_t drives[512] = {};
+    DWORD len = GetLogicalDriveStringsW(511, drives);
+    if (len == 0 || len >= 512) return L"";
+    for (const wchar_t* p = drives; *p; p += wcslen(p) + 1) {
+        if (GetDriveTypeW(p) != DRIVE_CDROM) continue;
+        std::wstring root(p);
+        if (FileExistsNormal(root + L"VAG_UPDATES.TAG") &&
+            FileExistsNormal(root + L"updates\\manifest.json")) {
+            return root;
+        }
+    }
+    return L"";
+}
+
+bool RunInstallUpdatesElevated() {
+    std::wstring dataDir = GetProgramDataVagDir();
+    SHCreateDirectoryExW(nullptr, dataDir.c_str(), nullptr);
+    std::wstring resultPath = dataDir + L"\\install_updates.result";
+    std::wstring donePath = dataDir + L"\\install_updates.done";
+
+    auto writeResult = [&](bool ok, bool rebootReq, const std::vector<std::string>& installed, const std::string& err) {
+        bool kb7 = false, kbVista = false, kbSha2 = false, kbSsu = false;
+        QueryAllKbStatus(true, kb7, kbVista, kbSha2, kbSsu);
+        std::string json = "{\"ok\":" + std::string(ok ? "true" : "false") +
+                           ",\"rebootRequired\":" + std::string(rebootReq ? "true" : "false") +
+                           ",\"installed\":[";
+        for (size_t i = 0; i < installed.size(); ++i) {
+            if (i) json.push_back(',');
+            json += JsonEscape(installed[i]);
+        }
+        json += "],\"kb3140245Present\":" + std::string(kb7 ? "true" : "false") +
+                ",\"kb4474419Present\":" + std::string(kbSha2 ? "true" : "false") +
+                ",\"kb4490628Present\":" + std::string(kbSsu ? "true" : "false") +
+                ",\"error\":" + JsonEscape(err) + "}\n";
+        WriteUtf8FileAtomic(resultPath, json);
+        WriteUtf8FileAtomic(donePath, ok ? "OK\r\n" : "FAIL\r\n");
+    };
+
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, kInstallUpdatesMutexName);
+    if (!hMutex) {
+        writeResult(false, false, {}, "Failed to create VAGInstallUpdates mutex");
+        return false;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // Never overwrite the active run's install_updates.result / .done files.
+        CloseHandle(hMutex);
+        return false;
+    }
+
+    std::vector<std::string> installed;
+    bool ok = false;
+    bool rebootRequired = false;
+    std::string errMsg;
+    std::wstring workDir;
+
+    do {
+        // Bounded poll for hot-plugged USB/SATA CD-ROM arrival (usbstor/cdrom/MountMgr takes ~1-8s on Win7 SP1).
+        std::wstring cdRoot;
+        for (int poll = 0; poll < 80; ++poll) {
+            cdRoot = FindVagUpdatesCdRoot();
+            if (!cdRoot.empty() || g_stopping.load()) break;
+            Sleep(250);
+        }
+        if (cdRoot.empty()) {
+            errMsg = "VAG_UPDATES media with updates\\manifest.json not found in optical drives";
+            break;
+        }
+        std::string manifestRaw = ReadSmallUtf8File(cdRoot + L"updates\\manifest.json", 1024 * 1024);
+        if (manifestRaw.empty()) {
+            errMsg = "Failed to read updates\\manifest.json";
+            break;
+        }
+        JsonValue manifest;
+        JsonParser jp(manifestRaw);
+        if (!jp.Parse(manifest) || manifest.type != JsonValue::JObject) {
+            errMsg = "Invalid JSON in updates\\manifest.json";
+            break;
+        }
+
+        WindowsNTVersion nt = GetWindowsNTVersion();
+        const std::string localArch = Is64BitWindows() ? "x64" : "x86";
+        std::string manifestArch = manifest.Str("arch");
+        if (!manifestArch.empty() && manifestArch != localArch) {
+            errMsg = "Updates ISO architecture mismatch (ISO=" + manifestArch + ", guest=" + localArch + ")";
+            break;
+        }
+        int64_t manifestBuild = manifest.Int("build", 0);
+        if (manifestBuild > 0 && (DWORD)manifestBuild != nt.build) {
+            errMsg = "Updates ISO build mismatch (ISO=" + std::to_string(manifestBuild) +
+                     ", guest=" + std::to_string(nt.build) + ")";
+            break;
+        }
+
+        const JsonValue* arr = manifest.Get("updates");
+        if (!arr || arr->type != JsonValue::JArray || arr->arrVal.empty()) {
+            errMsg = "updates\\manifest.json contains no update entries";
+            break;
+        }
+
+        std::vector<StagedMsuEntry> entries;
+        bool parseOk = true;
+        for (const auto& item : arr->arrVal) {
+            if (item.type != JsonValue::JObject) { parseOk = false; break; }
+            StagedMsuEntry e;
+            e.order = item.Int("order", 0);
+            e.kb = item.Str("kb");
+            e.isoFilename = item.Str("isoFilename");
+            e.sha256 = item.Str("sha256");
+            for (char& ch : e.sha256) ch = (char)std::tolower((unsigned char)ch);
+            int64_t b = item.Int("bytes", 0);
+            e.bytes = (b > 0) ? (uint64_t)b : 0ULL;
+            if (e.kb.empty() || !IsSafeUpdateIsoFilename(e.isoFilename) ||
+                !IsValidHexSha256(e.sha256) || e.bytes == 0 || e.bytes > 512ULL * 1024ULL * 1024ULL) {
+                errMsg = "Invalid update manifest entry for " + (e.kb.empty() ? "<unknown>" : e.kb);
+                parseOk = false;
+                break;
+            }
+            entries.push_back(std::move(e));
+        }
+        if (!parseOk) break;
+
+        std::sort(entries.begin(), entries.end(), [](const StagedMsuEntry& a, const StagedMsuEntry& b) {
+            if (a.order != b.order) return a.order < b.order;
+            return a.isoFilename < b.isoFilename;
+        });
+
+        // Fail-closed: verify EVERY .msu exact byte length and SHA-256 before invoking expand/dism.
+        bool verifiedAll = true;
+        for (const auto& e : entries) {
+            std::wstring msuPath = cdRoot + L"updates\\" + Utf8ToWide(e.isoFilename);
+            uint64_t actualBytes = 0;
+            std::string actualSha;
+            if (!ComputeFileSha256AndSize(msuPath, actualBytes, actualSha)) {
+                errMsg = "Failed to read update package " + e.isoFilename;
+                verifiedAll = false;
+                break;
+            }
+            if (actualBytes != e.bytes || actualSha != e.sha256) {
+                errMsg = "SHA-256 or size verification failed for " + e.isoFilename;
+                verifiedAll = false;
+                break;
+            }
+        }
+        if (!verifiedAll) break;
+
+        wchar_t tmpBase[MAX_PATH] = {};
+        if (GetTempPathW(MAX_PATH, tmpBase) == 0) {
+            wcscpy_s(tmpBase, L"C:\\Windows\\Temp\\");
+        }
+        workDir = std::wstring(tmpBase) + L"vag_updates_" + std::to_wstring(GetCurrentProcessId()) +
+                  L"_" + std::to_wstring((uint64_t)GetTickCount64());
+        SHCreateDirectoryExW(nullptr, workDir.c_str(), nullptr);
+
+        std::wstring expandExe = GetNativeSystem32Path(L"expand.exe");
+        std::wstring dismExe = GetNativeSystem32Path(L"dism.exe");
+
+        ok = true;
+        for (size_t idx = 0; idx < entries.size(); ++idx) {
+            const auto& e = entries[idx];
+            if (IsKbAlreadyActive(e.kb)) {
+                installed.push_back(e.kb);
+                continue;
+            }
+            std::wstring srcMsu = cdRoot + L"updates\\" + Utf8ToWide(e.isoFilename);
+            std::wstring localMsu = workDir + L"\\" + Utf8ToWide(e.isoFilename);
+            if (!CopyFileW(srcMsu.c_str(), localMsu.c_str(), FALSE)) {
+                ok = false;
+                errMsg = "CopyFileW failed for " + e.isoFilename + " (" + std::to_string(GetLastError()) + ")";
+                break;
+            }
+
+            std::wstring cabDir = workDir + L"\\cab_" + std::to_wstring(idx);
+            CreateDirectoryW(cabDir.c_str(), nullptr);
+
+            std::wstring expandCmd = L"\"" + expandExe + L"\" -F:Windows*.cab \"" + localMsu + L"\" \"" + cabDir + L"\"";
+            CapturedProcessResult expRes = RunCapturedProcessWithJob(expandCmd, workDir, 180000, true, 65536);
+            if (!expRes.started || expRes.timedOut || expRes.exitCode != 0) {
+                ok = false;
+                errMsg = "expand.exe failed for " + e.kb + " (rc=" + std::to_string(expRes.exitCode) + ")";
+                break;
+            }
+
+            std::vector<std::wstring> cabs;
+            WIN32_FIND_DATAW fd = {};
+            HANDLE hFind = FindFirstFileW((cabDir + L"\\*.cab").c_str(), &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    // Explicitly skip WSUSSCAN.cab (DISM rejects it with 0x800F081E).
+                    if (_wcsicmp(fd.cFileName, L"WSUSSCAN.cab") == 0) continue;
+                    cabs.push_back(cabDir + L"\\" + fd.cFileName);
+                } while (FindNextFileW(hFind, &fd));
+                FindClose(hFind);
+            }
+            if (cabs.empty()) {
+                ok = false;
+                errMsg = "No installable Windows*.cab extracted from " + e.isoFilename;
+                break;
+            }
+
+            bool needSsuRebootBreak = false;
+            for (const auto& cabPath : cabs) {
+                std::wstring dismCmd = L"\"" + dismExe + L"\" /Online /Add-Package /PackagePath:\"" +
+                                       cabPath + L"\" /Quiet /NoRestart";
+                CapturedProcessResult dismRes = RunCapturedProcessWithJob(dismCmd, workDir, 600000, true, 65536);
+                if (!dismRes.started || dismRes.timedOut) {
+                    ok = false;
+                    errMsg = "dism.exe timed out or failed to start for " + e.kb;
+                    break;
+                }
+                DWORD rc = dismRes.exitCode;
+                if (rc == 0) {
+                    // Installed cleanly without immediate reboot requirement.
+                } else if (rc == 3010u) {
+                    rebootRequired = true;
+                } else if (rc == 0x800F081Eu) {
+                    // CBS_E_NOT_APPLICABLE: only acceptable if KB is already active.
+                    if (!IsKbAlreadyActive(e.kb)) {
+                        ok = false;
+                        errMsg = e.kb + " not applicable to this Windows image (0x800F081E)";
+                        break;
+                    }
+                } else if (rc == 0x800F0823u) {
+                    // CBS_E_PENDING: servicing stack update requires reboot before continuing.
+                    rebootRequired = true;
+                    needSsuRebootBreak = true;
+                    if (installed.empty()) {
+                        ok = false;
+                        errMsg = e.kb + " requires a pending reboot before installation (0x800F0823)";
+                    }
+                    break;
+                } else {
+                    char hexBuf[32];
+                    std::snprintf(hexBuf, sizeof(hexBuf), "0x%08X", (unsigned)rc);
+                    ok = false;
+                    errMsg = "dism.exe failed for " + e.kb + " (exit " + hexBuf + ")";
+                    break;
+                }
+            }
+            DeletePathRecursively(cabDir);
+            DeleteFileW(localMsu.c_str());
+            if (!ok) break;
+            if (needSsuRebootBreak) break;
+            installed.push_back(e.kb);
+        }
+        if (ok && rebootRequired) {
+            SetUpdatesRebootPendingVolatile();
+        }
+    } while (false);
+
+    if (!workDir.empty()) {
+        DeletePathRecursively(workDir);
+    }
+
+    writeResult(ok, rebootRequired, installed, errMsg);
+    ReleaseMutex(hMutex);
+    CloseHandle(hMutex);
+    return ok;
+}
+
+void HandleInstallUpdatesWorker(std::string reqId) {
+    bool expected = false;
+    if (!g_installUpdatesInFlight.compare_exchange_strong(expected, true)) {
+        EnqueueMessage("{\"type\":\"install-updates-result\",\"id\":" + JsonEscape(reqId) +
+                       ",\"ok\":false,\"rebootRequired\":false,\"installed\":[]"
+                       ",\"error\":\"Update installation already in progress\"}");
+        return;
+    }
+
+    std::wstring dir = GetProgramDataVagDir();
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    std::wstring resultPath = dir + L"\\install_updates.result";
+    std::wstring donePath = dir + L"\\install_updates.done";
+    DeleteFileW(resultPath.c_str());
+    DeleteFileW(donePath.c_str());
+
+    bool ok = false;
+    bool rebootReq = false;
+    std::vector<std::string> installed;
+    std::string errMsg;
+
+    auto parseResultFile = [&]() -> bool {
+        std::string raw = ReadSmallUtf8File(resultPath, 65536);
+        if (raw.empty()) return false;
+        JsonValue rv;
+        JsonParser jp(raw);
+        if (!jp.Parse(rv) || rv.type != JsonValue::JObject) return false;
+        ok = rv.Bool("ok", false);
+        rebootReq = rv.Bool("rebootRequired", false);
+        errMsg = rv.Str("error", "");
+        installed.clear();
+        const JsonValue* arr = rv.Get("installed");
+        if (arr && arr->type == JsonValue::JArray) {
+            for (const auto& item : arr->arrVal) {
+                if (item.type == JsonValue::JString) installed.push_back(item.strVal);
+            }
+        }
+        return true;
+    };
+
+    if (IsCurrentProcessElevated()) {
+        ok = RunInstallUpdatesElevated();
+        parseResultFile();
+    } else {
+        DWORD taskRc = 1;
+        std::wstring schtasksCmd = L"\"" + GetNativeSystem32Path(L"schtasks.exe") + L"\" /Run /TN \"VAGInstallUpdates\"";
+        if (RunHiddenProcessAndWait(schtasksCmd, 5000, &taskRc) && taskRc == 0) {
+            bool sawDone = false;
+            for (int i = 0; i < 1180; ++i) { // up to ~590s (within Host 600s timeout)
+                if (g_stopping.load()) break;
+                Sleep(500);
+                // Wait strictly for donePath (written AFTER resultPath) so resultPath is guaranteed complete.
+                if (GetFileAttributesW(donePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    sawDone = true;
+                    break;
+                }
+            }
+            if (!sawDone || !parseResultFile()) {
+                ok = false;
+                errMsg = "VAGInstallUpdates task timed out before reporting status";
+            }
+        } else {
+            ok = false;
+            errMsg = "VAGInstallUpdates scheduled task unavailable; reinstall Guest Tools";
+        }
+    }
+
+    g_installUpdatesInFlight.store(false);
+
+    bool kb7 = false, kbVista = false, kbSha2 = false, kbSsu = false;
+    QueryAllKbStatus(true, kb7, kbVista, kbSha2, kbSsu);
+    bool updatesPending = IsGuestUpdatesPending();
+
+    std::string reply = "{\"type\":\"install-updates-result\",\"id\":" + JsonEscape(reqId) +
+                        ",\"ok\":" + std::string(ok ? "true" : "false") +
+                        ",\"rebootRequired\":" + std::string(rebootReq ? "true" : "false") +
+                        ",\"installed\":[";
+    for (size_t i = 0; i < installed.size(); ++i) {
+        if (i) reply.push_back(',');
+        reply += JsonEscape(installed[i]);
+    }
+    reply += "],\"kb3140245Present\":" + std::string(kb7 ? "true" : "false") +
+             ",\"kb4474419Present\":" + std::string(kbSha2 ? "true" : "false") +
+             ",\"kb4490628Present\":" + std::string(kbSsu ? "true" : "false") +
+             ",\"guestUpdatesPending\":" + std::string(updatesPending ? "true" : "false") +
+             ",\"error\":" + JsonEscape(errMsg) + "}";
+    EnqueueMessage(reply);
+
+    ResetStatusSignature();
+    bool changed = false;
+    EnqueueMessage(BuildStatusJson(changed, true));
+}
+
 // ---------------- Host JSON message dispatch ----------------
 
 void DispatchIncomingLine(const std::string& line) {
@@ -4127,7 +5098,7 @@ void DispatchIncomingLine(const std::string& line) {
     if (type == "ping") {
         EnqueueMessage("{\"type\":\"pong\",\"seq\":" + std::to_string(msg.Int("seq", 0)) + "}");
     } else if (type == "query-status") {
-        g_lastStatusSignature.clear();
+        ResetStatusSignature();
         bool ch = false;
         EnqueueMessage(BuildStatusJson(ch, true));
     } else if (type == "shutdown") {
@@ -4157,6 +5128,14 @@ void DispatchIncomingLine(const std::string& line) {
         std::string url = msg.Str("url");
         bool enabled = msg.Bool("enabled", false);
         std::thread(HandleMountSharesWorker, std::move(url), enabled).detach();
+    } else if (type == "virtiofs-shares-updated") {
+        int64_t genVal = msg.Int("generation", 0);
+        uint64_t generation = genVal > 0 ? (uint64_t)genVal : 0ULL;
+        int64_t count = msg.Int("count", 0);
+        std::thread(HandleVirtioFsSharesUpdatedWorker, generation, count).detach();
+    } else if (type == "install-updates") {
+        std::string id = msg.Str("id");
+        std::thread(HandleInstallUpdatesWorker, std::move(id)).detach();
     } else if (type == "sync-clock") {
         int64_t utcMs = msg.Int("utcMs", 0);
         std::thread(HandleSyncClockWorker, utcMs).detach();
@@ -4583,6 +5562,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         if (argc >= 2 && wcscmp(argv[1], L"--apply-tls-fix") == 0) {
             bool ok = ApplyTlsFixElevated();
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--install-updates") == 0) {
+            bool ok = RunInstallUpdatesElevated();
             LocalFree(argv);
             return ok ? 0 : 1;
         }

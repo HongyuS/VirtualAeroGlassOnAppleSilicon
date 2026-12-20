@@ -14,7 +14,10 @@ set "SELF_DIR=%~dp0"
 set "VAG_ROOT=%SystemDrive%\vag"
 set "LOG_DIR=%VAG_ROOT%\logs"
 set "LOG=%LOG_DIR%\express-post-install.log"
-set "LOCK_DIR=%VAG_ROOT%\express.lock"
+set "LOCK_FILE=%VAG_ROOT%\express.lockfile"
+set "STATE_FILE=%VAG_ROOT%\express-state.cfg"
+set "SYSNATIVE=%SystemRoot%\System32"
+if defined PROCESSOR_ARCHITEW6432 if exist "%SystemRoot%\Sysnative\cmd.exe" set "SYSNATIVE=%SystemRoot%\Sysnative"
 if not exist "%LOG_DIR%" mkdir "%LOG_DIR%" >nul 2>&1
 
 rem Idempotency & elevation guards:
@@ -32,18 +35,32 @@ if errorlevel 1 (
     exit /b 0
 )
 
-rem 3) Atomic directory lock prevents concurrent double-execution.
-mkdir "%LOCK_DIR%" >nul 2>&1
-if errorlevel 1 (
-    call :log "Another Express Post-Install instance holds %LOCK_DIR%; skipping duplicate run."
+rem 3) OS-reaped exclusive file lock prevents concurrent double-execution and auto-releases
+rem    if the VM crashes or hard-reboots during Phase 1 DISM (never leaves a wedged lock).
+if exist "%VAG_ROOT%\express.lock" rmdir /s /q "%VAG_ROOT%\express.lock" >nul 2>&1
+set "LOCK_ACQUIRED=0"
+set "MAIN_RC=0"
+2>nul (
+    9>>"%LOCK_FILE%" (
+        set "LOCK_ACQUIRED=1"
+        call :main_locked
+        set "MAIN_RC=!ERRORLEVEL!"
+    )
+)
+if "!LOCK_ACQUIRED!"=="0" (
+    call :log "Another Express Post-Install instance holds %LOCK_FILE%; skipping duplicate run."
     exit /b 0
 )
+del /f /q "%LOCK_FILE%" >nul 2>&1
+exit /b !MAIN_RC!
 
-rem Remove one-shot logon task immediately so subsequent logons never re-trigger it.
-schtasks /Delete /TN "VAGExpressPostInstall" /F >nul 2>&1
+:main_locked
+
+rem Keep VAGExpressPostInstall registered until express-complete.txt is written at the end
+rem so multi-phase Win7 SP1 update installations resume cleanly after reboot.
 
 rem Grant Administrators (*S-1-5-32-544) and SYSTEM (*S-1-5-18) full control using Well-Known SIDs.
-icacls "%VAG_ROOT%" /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-18:(OI)(CI)F" /T /C >nul 2>&1
+"%SYSNATIVE%\icacls.exe" "%VAG_ROOT%" /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-18:(OI)(CI)F" /T /C >nul 2>&1
 
 call :log "=== Virtual Aero Glass Express Post-Install started ==="
 call :log "Script dir: %SELF_DIR%, Media root: %MEDIA%"
@@ -82,6 +99,32 @@ for /f "tokens=3" %%B in ('reg query "HKLM\SOFTWARE\Microsoft\Windows NT\Current
 if "%NT_BUILD%"=="0" set "NT_BUILD=%VAG_BUILD%"
 set /a "NT_BUILD_NUM=NT_BUILD+0" >nul 2>&1
 call :log "Detected NT CurrentBuildNumber=%NT_BUILD_NUM% (arch=%RUNTIME_ARCH%)"
+
+rem Load multi-phase state if resuming after a Phase 1 updates reboot.
+set "PHASE=0"
+set "REBOOTS=0"
+set "MAX_REBOOTS=3"
+if exist "%STATE_FILE%" (
+    for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%STATE_FILE%") do (
+        if /I "%%A"=="PHASE" set /a "PHASE=%%B+0" >nul 2>&1
+        if /I "%%A"=="REBOOTS" set /a "REBOOTS=%%B+0" >nul 2>&1
+    )
+    call :log "Resumed Express state: PHASE=!PHASE! REBOOTS=!REBOOTS! MAX_REBOOTS=!MAX_REBOOTS!"
+)
+
+rem Stage optional %MEDIA%\updates to %VAG_ROOT%\updates if not already staged locally.
+set "MEDIA_UPDATES=%MEDIA%\updates"
+set "UPDATES_DIR=%VAG_ROOT%\updates"
+if /I not "%MEDIA_UPDATES%"=="%UPDATES_DIR%" (
+    if exist "%MEDIA_UPDATES%\*.msu" (
+        if not exist "%UPDATES_DIR%\*.msu" (
+            call :log "Staging offline updates from %MEDIA_UPDATES% to %UPDATES_DIR%..."
+            if not exist "%UPDATES_DIR%" mkdir "%UPDATES_DIR%" >nul 2>&1
+            xcopy /E /I /Y "%MEDIA_UPDATES%\*" "%UPDATES_DIR%\" >>"%LOG%" 2>&1
+            attrib -R "%UPDATES_DIR%\*" /S >nul 2>&1
+        )
+    )
+)
 
 rem --- 1. Disk footprint & VM power ergonomics ---
 call :log "Disabling hibernation and idle sleep timeouts..."
@@ -126,6 +169,56 @@ if "%VAG_CLEANUP_DISM%"=="1" (
     )
 )
 
+rem --- 3b. Win7 SP1 (7601) 2-Phase Single-Reboot Offline Updates Pipeline ---
+rem Phase 1: expand Windows*.cab (explicitly skipping WSUSSCAN.cab) + DISM /Add-Package for
+rem          01_KB4490628 (SSU), 02_KB4474419 (SHA-2), 03_KB3140245 (WinHTTP TLS 1.2);
+rem          then in the SAME boot pre-import driver test certs, enable TESTSIGNING,
+rem          pre-install dual-signed viogpu3d.inf + viofs.inf, write Schannel TLS 1.2 keys,
+rem          and trigger ONE reboot.
+rem Phase 2: after reboot (KB4474419 + KB3140245 + TESTSIGNING + drivers all active),
+rem          InstallTools.bat installs WinFsp Core + VirtioFsSvc (0 extra reboots).
+if %NT_BUILD_NUM% EQU 7601 if exist "%UPDATES_DIR%\*.msu" (
+    if !PHASE! LSS 2 if !REBOOTS! LSS !MAX_REBOOTS! (
+        call :log "=== Express Phase 1: Installing Win7 SP1 offline updates (%UPDATES_DIR%) ==="
+        set "NEED_INTERIM_REBOOT=0"
+        set "MSU_LIST=%TEMP%\vag_msu_list_%RANDOM%_%RANDOM%.txt"
+        dir /b /on "%UPDATES_DIR%\*.msu" > "!MSU_LIST!" 2>nul
+        for /f "usebackq delims=" %%U in ("!MSU_LIST!") do (
+            if "!NEED_INTERIM_REBOOT!"=="0" (
+                call :install_single_msu "%UPDATES_DIR%\%%U"
+                if "!ERRORLEVEL!"=="2" set "NEED_INTERIM_REBOOT=1"
+            )
+        )
+        del /f /q "!MSU_LIST!" >nul 2>&1
+
+        set "NEXT_PHASE=2"
+        if "!NEED_INTERIM_REBOOT!"=="1" (
+            set "NEXT_PHASE=1"
+            call :log "Phase 1 requires interim SSU reboot before continuing remaining updates."
+        ) else (
+            call :log "Phase 1 updates applied; pre-staging driver cert, TESTSIGNING, viogpu3d/viofs, and TLS 1.2 before single reboot..."
+            call :stage_tools_local
+            call :prestage_win7_drivers_and_tls
+        )
+
+        set /a "NEXT_REBOOTS=REBOOTS+1"
+        (
+            echo PHASE=!NEXT_PHASE!
+            echo REBOOTS=!NEXT_REBOOTS!
+        ) > "%STATE_FILE%"
+        call :log "=== Express Phase 1 finished (NEXT_PHASE=!NEXT_PHASE! REBOOTS=!NEXT_REBOOTS!); scheduling reboot ==="
+        if "%VAG_AUTO_REBOOT%"=="1" if not "%VAG_IN_SETUPCOMPLETE%"=="1" (
+            "%SYSNATIVE%\shutdown.exe" /r /t 5 /c "Virtual Aero Glass Express Install - applying Windows 7 updates" >>"%LOG%" 2>&1
+        )
+        exit /b 0
+    )
+    if !REBOOTS! GEQ !MAX_REBOOTS! (
+        call :log "[WARN] Reached MAX_REBOOTS (!MAX_REBOOTS!); proceeding directly to Phase 2 Guest Tools installation."
+    ) else (
+        call :log "=== Express Phase 2: Resuming after Win7 SP1 updates reboot ==="
+    )
+)
+
 rem --- 4. Stage & run optional Harness BEFORE Guest Tools starts vag-agent ---
 if "%VAG_WITH_HARNESS%"=="1" (
     set "MEDIA_HARNESS=%MEDIA%\harness"
@@ -154,21 +247,8 @@ if /I "%VAG_GUEST_TOOLS%"=="skip" (
     goto :after_tools
 )
 
-set "MEDIA_TOOLS=%MEDIA%\tools"
 set "TOOLS_DIR=%VAG_ROOT%\tools"
-if /I not "%MEDIA_TOOLS%"=="%TOOLS_DIR%" (
-    if exist "%MEDIA_TOOLS%\InstallTools.bat" (
-        call :log "Staging Guest Tools from %MEDIA_TOOLS% to %TOOLS_DIR%..."
-        if not exist "%TOOLS_DIR%" mkdir "%TOOLS_DIR%" >nul 2>&1
-        xcopy /E /I /Y "%MEDIA_TOOLS%\*" "%TOOLS_DIR%" >>"%LOG%" 2>&1
-        attrib -R "%TOOLS_DIR%\*" /S >nul 2>&1
-    ) else if exist "%MEDIA_TOOLS%\tools\InstallTools.bat" (
-        call :log "Staging Guest Tools from %MEDIA_TOOLS% to %TOOLS_DIR%..."
-        if not exist "%TOOLS_DIR%" mkdir "%TOOLS_DIR%" >nul 2>&1
-        xcopy /E /I /Y "%MEDIA_TOOLS%\*" "%TOOLS_DIR%" >>"%LOG%" 2>&1
-        attrib -R "%TOOLS_DIR%\*" /S >nul 2>&1
-    )
-)
+call :stage_tools_local
 
 set "TOOLS_BAT=%TOOLS_DIR%\InstallTools.bat"
 if not exist "%TOOLS_BAT%" (
@@ -198,6 +278,11 @@ if /I "%VAG_GUEST_TOOLS%"=="nodriver" (
     )
 ) else if %NT_BUILD_NUM% LSS 7850 (
     set "IS_WIN7_WDDM=1"
+) else if %NT_BUILD_NUM% LSS 10240 (
+    if not exist "%TOOLS_DIR%\drivers\wddm-win8-%RUNTIME_ARCH%\viogpu3d.inf" (
+        call :log "Win8 WDDM driver package (drivers\wddm-win8-%RUNTIME_ARCH%\viogpu3d.inf) not present for build %NT_BUILD_NUM%; using /nodriver."
+        set "DRIVER_FLAG=/nodriver"
+    )
 ) else (
     if not exist "%TOOLS_DIR%\drivers\wddm-modern-%RUNTIME_ARCH%\viogpu3d.inf" (
         call :log "Modern WDDM driver package (drivers\wddm-modern-%RUNTIME_ARCH%\viogpu3d.inf) not present for build %NT_BUILD_NUM%; using /nodriver."
@@ -217,10 +302,14 @@ set "TOOLS_RC=!ERRORLEVEL!"
 call :log "Guest Tools exited with rc=!TOOLS_RC!"
 if "!TOOLS_RC!"=="3010" set "NEEDS_REBOOT=1"
 if "!TOOLS_RC!"=="0" (
-    if "%IS_WIN7_WDDM%"=="1" if "%DRIVER_FLAG%"=="" set "NEEDS_REBOOT=1"
+    if "%IS_WIN7_WDDM%"=="1" if "%DRIVER_FLAG%"=="" if !PHASE! LSS 2 set "NEEDS_REBOOT=1"
 )
 
 :after_tools
+
+rem Clean up staged .msu payloads and multi-phase state after completion to reclaim ~65 MiB.
+if exist "%UPDATES_DIR%" rmdir /s /q "%UPDATES_DIR%" >nul 2>&1
+if exist "%STATE_FILE%" del /f /q "%STATE_FILE%" >nul 2>&1
 
 rem --- 6. Completion sentinel & registry marker (100%% local disk, no optical media dependency) ---
 reg add "HKLM\SOFTWARE\VirtualAeroGlass\ExpressInstall" /v Completed /t REG_DWORD /d 1 /f >>"%LOG%" 2>&1
@@ -237,16 +326,97 @@ reg add "HKLM\SOFTWARE\VirtualAeroGlass\ExpressInstall" /v ToolsExitCode /t REG_
     echo NeedsReboot=%NEEDS_REBOOT%
 ) > "%VAG_ROOT%\express-complete.txt"
 
-schtasks /Delete /TN "VAGExpressPostInstall" /F >nul 2>&1
-rmdir /s /q "%LOCK_DIR%" >nul 2>&1
+"%SYSNATIVE%\schtasks.exe" /Delete /TN "VAGExpressPostInstall" /F >nul 2>&1
 
 call :log "=== Express Post-Install finished (NEEDS_REBOOT=%NEEDS_REBOOT%) ==="
 
 if "%NEEDS_REBOOT%"=="1" if "%VAG_AUTO_REBOOT%"=="1" if not "%VAG_IN_SETUPCOMPLETE%"=="1" (
     call :log "Scheduling final reboot in 5 seconds..."
-    shutdown /r /t 5 /c "Virtual Aero Glass Express Install complete" >>"%LOG%" 2>&1
+    "%SYSNATIVE%\shutdown.exe" /r /t 5 /c "Virtual Aero Glass Express Install complete" >>"%LOG%" 2>&1
 )
 
+exit /b 0
+
+:install_single_msu
+setlocal EnableDelayedExpansion
+set "MSU_PATH=%~1"
+set "MSU_NAME=%~nx1"
+set "CAB_TMP=%TEMP%\vag_cab_%RANDOM%_%RANDOM%"
+if exist "!CAB_TMP!" rmdir /s /q "!CAB_TMP!" >nul 2>&1
+mkdir "!CAB_TMP!" >nul 2>&1
+call :log "Expanding !MSU_NAME! via expand.exe..."
+"%SYSNATIVE%\expand.exe" -F:Windows*.cab "!MSU_PATH!" "!CAB_TMP!" >>"%LOG%" 2>&1
+set "EXP_RC=!ERRORLEVEL!"
+if not "!EXP_RC!"=="0" (
+    call :log "[WARN] expand.exe failed for !MSU_NAME! (rc=!EXP_RC!)"
+    rmdir /s /q "!CAB_TMP!" >nul 2>&1
+    endlocal & exit /b 1
+)
+set "RES_CODE=0"
+for %%C in ("!CAB_TMP!\*.cab") do (
+    if /I not "%%~nxC"=="WSUSSCAN.cab" (
+        call :log "Installing CAB via DISM: %%~nxC"
+        "%SYSNATIVE%\dism.exe" /Online /Add-Package /PackagePath:"%%~fC" /Quiet /NoRestart >>"%LOG%" 2>&1
+        set "DRC=!ERRORLEVEL!"
+        call :log "DISM exit code for %%~nxC: !DRC!"
+        if "!DRC!"=="-2146498525" set "RES_CODE=2"
+        if "!DRC!"=="2148468771" set "RES_CODE=2"
+    )
+)
+rmdir /s /q "!CAB_TMP!" >nul 2>&1
+endlocal & exit /b %RES_CODE%
+
+:stage_tools_local
+set "MEDIA_TOOLS=%MEDIA%\tools"
+set "TOOLS_DIR=%VAG_ROOT%\tools"
+if /I not "%MEDIA_TOOLS%"=="%TOOLS_DIR%" (
+    if exist "%MEDIA_TOOLS%\InstallTools.bat" (
+        call :log "Staging Guest Tools from %MEDIA_TOOLS% to %TOOLS_DIR%..."
+        if not exist "%TOOLS_DIR%" mkdir "%TOOLS_DIR%" >nul 2>&1
+        xcopy /E /I /Y "%MEDIA_TOOLS%\*" "%TOOLS_DIR%" >>"%LOG%" 2>&1
+        attrib -R "%TOOLS_DIR%\*" /S >nul 2>&1
+    ) else if exist "%MEDIA_TOOLS%\tools\InstallTools.bat" (
+        call :log "Staging Guest Tools from %MEDIA_TOOLS% to %TOOLS_DIR%..."
+        if not exist "%TOOLS_DIR%" mkdir "%TOOLS_DIR%" >nul 2>&1
+        xcopy /E /I /Y "%MEDIA_TOOLS%\*" "%TOOLS_DIR%" >>"%LOG%" 2>&1
+        attrib -R "%TOOLS_DIR%\*" /S >nul 2>&1
+    )
+)
+exit /b 0
+
+:prestage_win7_drivers_and_tls
+if /I "%VAG_GUEST_TOOLS%"=="skip" exit /b 0
+if /I "%VAG_GUEST_TOOLS%"=="nodriver" goto :prestage_tls_only
+set "CERT_BASE=%VAG_ROOT%\tools\cert"
+if exist "%CERT_BASE%\root\*.cer" (
+    for %%C in ("%CERT_BASE%\root\*.cer") do "%SYSNATIVE%\certutil.exe" -addstore -f Root "%%~fC" >>"%LOG%" 2>&1
+    for %%C in ("%CERT_BASE%\ca\*.cer") do "%SYSNATIVE%\certutil.exe" -addstore -f CA "%%~fC" >>"%LOG%" 2>&1
+    for %%C in ("%CERT_BASE%\publisher\*.cer") do "%SYSNATIVE%\certutil.exe" -addstore -f TrustedPublisher "%%~fC" >>"%LOG%" 2>&1
+) else if exist "%CERT_BASE%\*.cer" (
+    for %%C in ("%CERT_BASE%\*.cer") do (
+        "%SYSNATIVE%\certutil.exe" -addstore -f Root "%%~fC" >>"%LOG%" 2>&1
+        "%SYSNATIVE%\certutil.exe" -addstore -f TrustedPublisher "%%~fC" >>"%LOG%" 2>&1
+    )
+)
+"%SYSNATIVE%\bcdedit.exe" /set testsigning on >>"%LOG%" 2>&1
+set "GPU_INF=%VAG_ROOT%\tools\drivers\viogpu3d\viogpu3d.inf"
+if /I "%RUNTIME_ARCH%"=="x86" set "GPU_INF=%VAG_ROOT%\tools\drivers\viogpu3d-x86\viogpu3d.inf"
+if exist "%GPU_INF%" "%SYSNATIVE%\pnputil.exe" -i -a "%GPU_INF%" >>"%LOG%" 2>&1
+set "VIOFS_INF=%VAG_ROOT%\tools\drivers\viofs-win7-%RUNTIME_ARCH%\viofs.inf"
+if exist "%VIOFS_INF%" "%SYSNATIVE%\pnputil.exe" -i -a "%VIOFS_INF%" >>"%LOG%" 2>&1
+:prestage_tls_only
+set "P_REG64="
+if /I "%RUNTIME_ARCH%"=="x64" set "P_REG64=/reg:64"
+"%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1\Client" /v DisabledByDefault /t REG_DWORD /d 0 /f %P_REG64% >>"%LOG%" 2>&1
+"%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1\Client" /v Enabled /t REG_DWORD /d 1 /f %P_REG64% >>"%LOG%" 2>&1
+"%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client" /v DisabledByDefault /t REG_DWORD /d 0 /f %P_REG64% >>"%LOG%" 2>&1
+"%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client" /v Enabled /t REG_DWORD /d 1 /f %P_REG64% >>"%LOG%" 2>&1
+"%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp" /v DefaultSecureProtocols /t REG_DWORD /d 2688 /f %P_REG64% >>"%LOG%" 2>&1
+"%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings" /v SecureProtocols /t REG_DWORD /d 2688 /f %P_REG64% >>"%LOG%" 2>&1
+if /I "%RUNTIME_ARCH%"=="x64" (
+    "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp" /v DefaultSecureProtocols /t REG_DWORD /d 2688 /f /reg:32 >>"%LOG%" 2>&1
+    "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings" /v SecureProtocols /t REG_DWORD /d 2688 /f /reg:32 >>"%LOG%" 2>&1
+)
 exit /b 0
 
 :log

@@ -45,6 +45,14 @@ if exist "%MEDIA%\harness" (
     call :log "Staged %MEDIA%\harness\* to %VAG_ROOT%\harness"
 )
 
+rem 3b. Stage optional offline Windows updates (.msu + manifest.json) locally.
+if exist "%MEDIA%\updates" (
+    if not exist "%VAG_ROOT%\updates" mkdir "%VAG_ROOT%\updates" >nul 2>&1
+    xcopy /E /I /Y "%MEDIA%\updates\*" "%VAG_ROOT%\updates\" >>"%STAGE_LOG%" 2>&1
+    attrib -r "%VAG_ROOT%\updates\*" /S >nul 2>&1
+    call :log "Staged %MEDIA%\updates\* to %VAG_ROOT%\updates"
+)
+
 rem 4. Generate battery-safe, locale-independent Task Scheduler 1.2 XML (S-1-5-18 SYSTEM, ONLOGON).
 set "TASK_XML=%EXPRESS_DIR%\vag-postinstall-task.xml"
 > "%TASK_XML%" (

@@ -87,6 +87,7 @@ constexpr int IDC_LBL_INTRO = 1030;
 constexpr int IDC_LBL_COMPONENTS = 1031;
 constexpr int IDC_LBL_TLS_NOTE = 1032;
 constexpr int IDC_LBL_WINSAT_NOTE = 1033;
+constexpr int IDC_LBL_WINFSP_NOTICE = 1034;
 constexpr int IDC_LBL_STEP = 1040;
 constexpr int IDC_PROGRESS = 1041;
 constexpr int IDC_EDIT_LOG = 1042;
@@ -483,6 +484,37 @@ std::wstring ResolveDriverInfPath(const std::wstring& isoRoot, const WindowsNTVe
     return L"";
 }
 
+std::wstring ResolveVioFsInfPath(const std::wstring& isoRoot, const WindowsNTVersion& nt, bool is64) {
+    bool supported = (nt.major > 6) ||
+                     (nt.major == 6 && nt.minor >= 2) ||
+                     (nt.major == 6 && nt.minor == 1 && nt.build >= 7601);
+    if (!supported) return L"";
+    std::wstring rel;
+    if (nt.major == 6 && nt.minor == 1) {
+        rel = is64 ? L"\\drivers\\viofs-win7-x64\\viofs.inf" : L"\\drivers\\viofs-win7-x86\\viofs.inf";
+    } else {
+        rel = is64 ? L"\\drivers\\viofs-modern-x64\\viofs.inf" : L"\\drivers\\viofs-modern-x86\\viofs.inf";
+    }
+    std::wstring path = isoRoot + rel;
+    return FileExists(path) ? path : L"";
+}
+
+std::wstring FindWinFspMsiPath(const std::wstring& isoRoot) {
+    std::wstring pattern = isoRoot + L"\\redist\\winfsp-*.msi";
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return L"";
+    std::wstring found;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            found = isoRoot + L"\\redist\\" + fd.cFileName;
+            break;
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    return found;
+}
+
 bool ReadBinaryFile(const std::wstring& path, std::vector<uint8_t>& out, size_t maxBytes = 16 * 1024 * 1024) {
     out.clear();
     HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -553,6 +585,18 @@ bool RegWriteDword(HKEY root, const wchar_t* subKey, const wchar_t* name, DWORD 
     return rc == ERROR_SUCCESS;
 }
 
+bool RegWriteString(HKEY root, const wchar_t* subKey, const wchar_t* name, const std::wstring& value, REGSAM extraSam = 0) {
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(root, subKey, 0, nullptr, 0, KEY_SET_VALUE | extraSam, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    LONG rc = RegSetValueExW(hk, name, 0, REG_SZ,
+                             reinterpret_cast<const BYTE*>(value.c_str()),
+                             (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(hk);
+    return rc == ERROR_SUCCESS;
+}
+
 bool SetTlsRebootPendingVolatile() {
     HKEY hParent = nullptr;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VirtualAeroGlass", 0, nullptr,
@@ -607,22 +651,44 @@ bool IsTls12RegistryEnabled() {
     return winHttpOk;
 }
 
-WORD GetWinHttpFileVersionRevision() {
-    std::wstring path = NativeSystemExe(L"winhttp.dll");
+bool GetSystemFileQuadVersion(const wchar_t* leaf, uint16_t outVer[4]) {
+    if (!outVer) return false;
+    outVer[0] = outVer[1] = outVer[2] = outVer[3] = 0;
+    std::wstring path = NativeSystemExe(leaf);
     DWORD dummy = 0;
     DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
-    if (sz == 0 || sz > 2 * 1024 * 1024) return 0;
+    if (sz == 0 || sz > 2 * 1024 * 1024) return false;
     std::vector<uint8_t> buf(sz);
-    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return 0;
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return false;
     VS_FIXEDFILEINFO* ffi = nullptr;
     UINT len = 0;
     if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &len) || !ffi || len < sizeof(VS_FIXEDFILEINFO)) {
-        return 0;
+        return false;
     }
-    return LOWORD(ffi->dwFileVersionLS);
+    outVer[0] = HIWORD(ffi->dwFileVersionMS);
+    outVer[1] = LOWORD(ffi->dwFileVersionMS);
+    outVer[2] = HIWORD(ffi->dwFileVersionLS);
+    outVer[3] = LOWORD(ffi->dwFileVersionLS);
+    return true;
 }
 
-bool HasCbsPackageContainingAny(const wchar_t* const* lowerNeedles, size_t count) {
+bool IsQuadVersionAtLeast(const uint16_t v[4], uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+    const uint16_t target[4] = { a, b, c, d };
+    for (int i = 0; i < 4; ++i) {
+        if (v[i] < target[i]) return false;
+        if (v[i] > target[i]) return true;
+    }
+    return true;
+}
+
+WORD GetWinHttpFileVersionRevision() {
+    uint16_t ver[4] = {};
+    if (!GetSystemFileQuadVersion(L"winhttp.dll", ver)) return 0;
+    return ver[3];
+}
+
+// Strict CBS installed check: requires CurrentState == 0x70 (Installed, post-reboot active).
+bool HasCbsPackageInstalled(const wchar_t* const* lowerNeedles, size_t count) {
     HKEY hk = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                       L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages",
@@ -638,11 +704,23 @@ bool HasCbsPackageContainingAny(const wchar_t* const* lowerNeedles, size_t count
         if (rc != ERROR_SUCCESS) continue;
         std::wstring low(name, nameLen);
         for (auto& ch : low) ch = (wchar_t)towlower(ch);
+        bool matched = false;
         for (size_t i = 0; i < count; ++i) {
             if (low.find(lowerNeedles[i]) != std::wstring::npos) {
-                found = true;
+                matched = true;
                 break;
             }
+        }
+        if (!matched) continue;
+        HKEY hPkg = nullptr;
+        if (RegOpenKeyExW(hk, name, 0, KEY_READ | Native64RegFlag(), &hPkg) == ERROR_SUCCESS) {
+            DWORD type = 0, state = 0, cb = sizeof(state);
+            if (RegQueryValueExW(hPkg, L"CurrentState", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(&state), &cb) == ERROR_SUCCESS &&
+                type == REG_DWORD && state == 0x70u) {
+                found = true;
+            }
+            RegCloseKey(hPkg);
         }
     }
     RegCloseKey(hk);
@@ -653,14 +731,27 @@ bool IsKB3140245Present() {
     WindowsNTVersion nt = GetWindowsNTVersion();
     if (!(nt.major == 6 && nt.minor == 1)) return false;
     static const wchar_t* kNeedles[] = { L"kb3140245", L"kb3125574" };
-    return HasCbsPackageContainingAny(kNeedles, 2) || (GetWinHttpFileVersionRevision() >= 23375);
+    return HasCbsPackageInstalled(kNeedles, 2) || (GetWinHttpFileVersionRevision() >= 23375);
 }
 
 bool IsKB4019276Present() {
     WindowsNTVersion nt = GetWindowsNTVersion();
     if (!(nt.major == 6 && nt.minor == 0)) return false;
     static const wchar_t* kNeedles[] = { L"kb4019276" };
-    return HasCbsPackageContainingAny(kNeedles, 1) || (GetWinHttpFileVersionRevision() >= 24088);
+    return HasCbsPackageInstalled(kNeedles, 1) || (GetWinHttpFileVersionRevision() >= 24088);
+}
+
+bool IsKB4474419Present() {
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    if (nt.major > 6 || (nt.major == 6 && nt.minor >= 2)) return true;
+    if (!(nt.major == 6 && nt.minor == 1 && nt.build == 7601)) return false;
+    static const wchar_t* kNeedles[] = { L"kb4474419" };
+    if (!HasCbsPackageInstalled(kNeedles, 1)) return false;
+    uint16_t ciVer[4] = {}, wtVer[4] = {};
+    return GetSystemFileQuadVersion(L"ci.dll", ciVer) &&
+           IsQuadVersionAtLeast(ciVer, 6, 1, 7601, 24499) &&
+           GetSystemFileQuadVersion(L"wintrust.dll", wtVer) &&
+           IsQuadVersionAtLeast(wtVer, 6, 1, 7601, 24499);
 }
 
 using vag_driver_verify::BindingVerdict;
@@ -1148,6 +1239,8 @@ struct InstallOutcome {
     bool winSatScheduled = false;
     bool driverSkipped = false;
     bool driverStagedOnly = false;
+    bool virtioFsInstalled = false;
+    bool virtioFsMissingKb4474419 = false;
     int certsImported = 0;
     int certsFailed = 0;
     std::wstring verifiedDriverVersion;
@@ -1193,6 +1286,7 @@ HWND g_chkTls = nullptr;
 HWND g_lblTlsNote = nullptr;
 HWND g_chkWinSat = nullptr;
 HWND g_lblWinSatNote = nullptr;
+HWND g_lblWinFspNotice = nullptr;
 HWND g_lblStep = nullptr;
 HWND g_progress = nullptr;
 HWND g_editLog = nullptr;
@@ -1686,6 +1780,53 @@ bool RegisterGuestAgentService(const std::wstring& agentExePath, bool startNow) 
     return ok;
 }
 
+bool RegisterVirtioFsService(const std::wstring& virtiofsExePath, bool startNow) {
+    RegWriteString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VirtIO-FS", L"MountPoint", L"\\\\.\\Z:", Native64RegFlag());
+    RegWriteString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VirtIO-FS", L"FileSystemName", L"NTFS", Native64RegFlag());
+    RegWriteDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VirtIO-FS", L"CaseInsensitive", 1, Native64RegFlag());
+
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    std::wstring binPath = L"\"" + virtiofsExePath + L"\"";
+    const wchar_t* displayName = L"VirtIO-FS Service";
+    SC_HANDLE svc = CreateServiceW(
+        scm, L"VirtioFsSvc", displayName,
+        SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+        SERVICE_ERROR_NORMAL, binPath.c_str(), nullptr,
+        nullptr, nullptr, nullptr, nullptr);
+    bool ok = (svc != nullptr);
+    if (!svc && GetLastError() == ERROR_SERVICE_EXISTS) {
+        svc = OpenServiceW(scm, L"VirtioFsSvc",
+                          SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS);
+        if (svc) {
+            SERVICE_STATUS ss = {};
+            if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED) {
+                ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+                for (int i = 0; i < 20; ++i) {
+                    Sleep(150);
+                    if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_STOPPED) break;
+                }
+            }
+            ok = ChangeServiceConfigW(
+                svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                binPath.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, displayName) != FALSE;
+        }
+    }
+    if (ok && svc) {
+        DWORD scRc = 0;
+        std::wstring scOut;
+        std::wstring failCmd = L"\"" + NativeSystemExe(L"sc.exe") +
+                               L"\" failure VirtioFsSvc reset= 86400 actions= restart/5000/restart/15000/restart/30000";
+        RunHiddenCaptureOutput(failCmd, 8000, scRc, scOut);
+        if (startNow) {
+            StartServiceW(svc, 0, nullptr);
+        }
+    }
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return ok;
+}
+
 bool RegisterAgentRunKey(const std::wstring& agentExePath) {
     HKEY hKey = nullptr;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
@@ -2140,6 +2281,23 @@ void RunInstallationWorker() {
             LogLine(L"  [WARN] No PCI\\VEN_1AF4&DEV_1050 device is currently attached; verified viogpu3d v" +
                     stagedVer + L" is staged in the Windows Driver Store.");
         }
+
+        // Install VirtIO-FS kernel driver (viofs.sys) on Win7 SP1+ when bundled on ISO.
+        std::wstring viofsInf = ResolveVioFsInfPath(g_isoRoot, nt, is64);
+        if (!viofsInf.empty()) {
+            DWORD vrc = 1;
+            std::wstring vout;
+            std::wstring vcmd = L"\"" + NativeSystemExe(L"pnputil.exe") + L"\" -i -a \"" + viofsInf + L"\"";
+            bool vran = RunHiddenCaptureOutput(vcmd, 120000, vrc, vout);
+            LogMultilineOutput(L"  [pnputil-viofs] ", vout);
+            if (vran && (vrc == 0 || vrc == 3010 || vrc == 259)) {
+                if (vrc == 3010) g_outcome.needsReboot = true;
+                LogLine(L"  Installed VirtIO-FS kernel driver (viofs.sys, pnputil exit code " + std::to_wstring(vrc) + L").");
+            } else {
+                LogLine(L"  [WARN] VirtIO-FS driver pnputil returned exit code " + std::to_wstring(vrc) +
+                        L" (WebDAV fallback remains available).");
+            }
+        }
     }
 
     // Step 4: Configure WebClient for Shared Folders
@@ -2241,6 +2399,13 @@ void RunInstallationWorker() {
             LogLine(L"  [WARN] Could not register VAGApplyTLSFix task.");
         }
 
+        if (RegisterSystemOnDemandTask(taskSvc.Get(), rootFolder.Get(), L"VAGInstallUpdates",
+                                       agentDst, L"--install-updates", L"PT30M")) {
+            LogLine(L"  Registered on-demand SYSTEM task VAGInstallUpdates.");
+        } else {
+            LogLine(L"  [WARN] Could not register VAGInstallUpdates task.");
+        }
+
         if (g_opts.scheduleWinSat) {
             std::wstring cmdExe = NativeSystem32DisplayPath(L"cmd.exe");
             std::wstring winSatArgs = L"/c schtasks /Delete /F /TN VAGWinSATOnce & winsat formal";
@@ -2270,6 +2435,51 @@ void RunInstallationWorker() {
             LogLine(L"  Enabled Dev Harness RPC gate & registered VAGGuestAgentService (starts in Step 9).");
         } else {
             LogLine(L"  [WARN] Failed to register VAGGuestAgentService.");
+        }
+    }
+
+    // Install unmodified official WinFsp Core runtime + resident VirtIO-FS service on Win7 SP1+.
+    bool supportsVirtioFsOs = (nt.major > 6) ||
+                              (nt.major == 6 && nt.minor >= 2) ||
+                              (nt.major == 6 && nt.minor == 1 && nt.build >= 7601);
+    std::wstring winfspMsi = supportsVirtioFsOs ? FindWinFspMsiPath(g_isoRoot) : L"";
+    std::wstring virtiofsSrc = g_isoRoot + (is64 ? L"\\tools\\virtiofs-x64\\virtiofs.exe"
+                                                 : L"\\tools\\virtiofs-x86\\virtiofs.exe");
+    if (supportsVirtioFsOs && !winfspMsi.empty() && FileExists(virtiofsSrc)) {
+        if (nt.major == 6 && nt.minor == 1 && !IsKB4474419Present()) {
+            g_outcome.virtioFsMissingKb4474419 = true;
+            LogLine(L"  [NOTE] Skipping WinFsp / VirtIO-FS service on Windows 7 SP1: KB4474419 (SHA-2) is not active yet (WebDAV fallback active).");
+        } else {
+            LogLine(L"  Installing WinFsp Core runtime (unmodified official MSI)...");
+            DWORD msiRc = 1;
+            std::wstring msiOut;
+            std::wstring msiCmd = L"\"" + NativeSystemExe(L"msiexec.exe") + L"\" /i \"" + winfspMsi + L"\" /qn /norestart";
+            bool msiRan = RunHiddenCaptureOutput(msiCmd, 240000, msiRc, msiOut);
+            if (!msiOut.empty()) LogMultilineOutput(L"  [msiexec] ", msiOut);
+            if (msiRan && (msiRc == 0 || msiRc == 3010 || msiRc == 1641 || msiRc == 1638)) {
+                if (msiRc == 3010 || msiRc == 1641) g_outcome.needsReboot = true;
+                LogLine(L"  WinFsp Core runtime ready (msiexec exit code " + std::to_wstring(msiRc) + L").");
+                StopServiceIfRunning(L"VirtioFsSvc");
+                TerminateRunningProcessesByName(L"virtiofs.exe");
+                std::wstring virtiofsDst = agentDir + L"\\virtiofs.exe";
+                bool copiedVfs = false;
+                for (int attempt = 0; attempt < 6; ++attempt) {
+                    if (CopyFileOverwriteWritable(virtiofsSrc, virtiofsDst)) {
+                        copiedVfs = true;
+                        break;
+                    }
+                    Sleep(250);
+                }
+                if (copiedVfs && RegisterVirtioFsService(virtiofsDst, true)) {
+                    g_outcome.virtioFsInstalled = true;
+                    LogLine(L"  Installed and started VirtIO-FS Service (VirtioFsSvc).");
+                } else {
+                    LogLine(L"  [WARN] Could not install/start VirtioFsSvc (WebDAV fallback remains available).");
+                }
+            } else {
+                LogLine(L"  [WARN] WinFsp MSI installation returned exit code " + std::to_wstring(msiRc) +
+                        L" (WebDAV fallback remains available).");
+            }
         }
     }
 
@@ -2466,6 +2676,14 @@ std::wstring BuildCompletionSummary() {
     }
     s += std::wstring(L(L"Guest Agent: v", L"客户机代理：v")) + g_isoMeta.agentVersion + L"\r\n";
 
+    if (g_outcome.virtioFsInstalled) {
+        s += L(L"Shared Folders: VirtIO-FS + WinFsp active (Z:)\r\n",
+               L"共享文件夹：VirtIO-FS + WinFsp 已就绪 (Z:)\r\n");
+    } else if (g_outcome.virtioFsMissingKb4474419) {
+        s += L(L"Shared Folders: WebDAV fallback (install Windows 7 KB4474419 SHA-2 update to enable VirtIO-FS)\r\n",
+               L"共享文件夹：WebDAV 回退模式（安装 Windows 7 KB4474419 SHA-2 更新后可启用 VirtIO-FS）\r\n");
+    }
+
     if (g_outcome.tlsSkippedOs) {
         if (IsPreVistaKernel() || (nt.major == 6 && nt.minor == 0 && nt.build < 6000)) {
             s += L(L"Modern HTTPS (TLS 1.2): Not supported on ", L"现代 HTTPS (TLS 1.2)：当前系统不支持 ") +
@@ -2502,6 +2720,8 @@ std::wstring BuildCompletionSummary() {
         s += L(L"\r\nA restart is required for Windows to activate all changes.\r\n",
                L"\r\n需要重启 Windows 以使全部更改生效。\r\n");
     }
+    s += L"\r\nWinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\r\n";
+    s += L"https://github.com/winfsp/winfsp\r\n";
     s += L(L"\r\nInstall log: ", L"\r\n安装日志：") + g_outcome.logFilePath;
     return s;
 }
@@ -2522,6 +2742,7 @@ void ShowWizardPage(WizardPage page) {
     show(g_lblTlsNote, p1);
     show(g_chkWinSat, p1);
     show(g_lblWinSatNote, p1);
+    show(g_lblWinFspNotice, p1);
 
     show(g_lblStep, p2);
     show(g_progress, p2);
@@ -2740,8 +2961,15 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
             : L(L"Activates Windows 7 / Vista Aero Glass transparency automatically after reboot.",
                 L"重启后自动激活 Windows 7 / Vista Aero Glass 毛玻璃特效。"),
         WS_CHILD | SS_LEFT | SS_NOPREFIX,
-        S(38), S(270), S(462), S(32), hwnd, reinterpret_cast<HMENU>(IDC_LBL_WINSAT_NOTE), hInst, nullptr);
+        S(38), S(270), S(462), S(28), hwnd, reinterpret_cast<HMENU>(IDC_LBL_WINSAT_NOTE), hInst, nullptr);
     setFont(g_lblWinSatNote, g_fontSmall);
+
+    g_lblWinFspNotice = CreateWindowExW(0, L"STATIC",
+        L(L"Includes WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp).",
+          L"包含 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)。"),
+        WS_CHILD | SS_LEFT | SS_NOPREFIX,
+        S(20), S(302), S(480), S(30), hwnd, reinterpret_cast<HMENU>(IDC_LBL_WINFSP_NOTICE), hInst, nullptr);
+    setFont(g_lblWinFspNotice, g_fontSmall);
 
     // Page 2: Installing
     g_lblStep = CreateWindowExW(0, L"STATIC",
@@ -2851,7 +3079,7 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 SetTextColor(hdc, (ctrl == g_lblHeaderSub) ? RGB(90, 90, 90) : RGB(20, 20, 20));
                 return reinterpret_cast<LRESULT>(g_whiteBrush);
             }
-            if (ctrl == g_lblTlsNote || ctrl == g_lblWinSatNote) {
+            if (ctrl == g_lblTlsNote || ctrl == g_lblWinSatNote || ctrl == g_lblWinFspNotice) {
                 SetTextColor(hdc, RGB(96, 96, 96));
             } else {
                 SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
