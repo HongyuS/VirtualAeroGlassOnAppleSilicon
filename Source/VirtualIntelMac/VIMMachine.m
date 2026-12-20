@@ -1854,13 +1854,16 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
 #endif
     NSMutableDictionary *seed=[NSMutableDictionary new];
     for(NSString *k in @[@"GuestArch",@"GuestVersion",@"GuestBuild",@"MachineChipset",@"StorageBus",
-                         @"NetworkAdapter",@"AudioDevice",@"WindowsGPU",@"FirmwareSource"]) {
+                         @"NetworkAdapter",@"AudioDevice",@"WindowsGPU",@"FirmwareSource",
+                         @"WindowsVRAMMiB",@"SharedFolderBackend"]) {
         if(options[k])seed[k]=options[k];
     }
     VIMWindowsCapabilities defaultCaps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
     NSUInteger defaultCores=VIMWindowsDefaultCPUCount(guest,seed);
     NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:defaultCores,VIMMaximumProcessorCount(nil,appleSilicon)));
     NSUInteger clampedMemory=VIMWindowsEffectiveMemoryMiB(guest,seed,memoryMiB,VIMMaximumMemoryMiB(nil,appleSilicon));
+    seed[@"MemoryMiB"]=@(clampedMemory);
+    NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiB(guest,seed);
     BOOL defaultRetina=VIMWindowsDefaultRetinaEnabled(guest,seed);
     BOOL defaultAutoScale=VIMWindowsDefaultAutoDisplayScalingEnabled(guest,seed);
     NSMutableDictionary *base=[@{
@@ -1875,6 +1878,8 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         @"NetworkAdapter":VIMWindowsNetworkAdapter(guest,seed),
         @"AudioDevice":VIMWindowsAudioDevice(guest,seed),
         @"WindowsGPU":VIMWindowsGPUModel(guest,seed),
+        @"WindowsVRAMMiB":@(effectiveVRAM),
+        @"SharedFolderBackend":VIMWindowsSharedFolderBackend(guest,seed),
         @"CPUCount":@(clampedCores),
         @"MemoryMiB":@(clampedMemory),
         @"Disk":@"Disks/System.qcow2",

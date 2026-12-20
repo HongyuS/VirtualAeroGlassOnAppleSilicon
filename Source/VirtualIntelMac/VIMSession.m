@@ -33,6 +33,7 @@
 #import "VIMMachineSettings.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMPlayButton.h"
+#import "VIMWindowsUpdateCatalog.h"
 #import "VIMAlerts.h"
 #import "VIMDiscImage.h"
 #import "VIMHostAudio.h"
@@ -769,6 +770,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property VIMWindowsGuestAgent *windowsAgent;
 @property BOOL windowsSharesSyncPending;
 @property BOOL windowsSharesSyncInFlight;
+@property(strong,nullable) NSMutableArray<void (^)(BOOL, NSString *_Nullable)> *pendingSharesSyncCompletions;
 @property BOOL windowsToolsUpdateChecked;
 @property(copy,nullable) NSString *windowsToolsCheckedVersion;
 @property(copy,nullable) NSString *windowsToolsUpdateAlertedSignature;
@@ -829,6 +831,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property(copy,nullable) NSString *launchedWindowsGPU;
 @property(copy,nullable) NSString *launchedNeptuneBackend;
 @property(copy,nullable) NSString *launchedCPUBackend;
+@property NSUInteger launchedWindowsVRAMMiB;
+@property BOOL virtioFsDeviceAttached;
+@property uint64_t virtioFsSharesGeneration;
+@property NSTimer *virtioFsFallbackTimer;
+@property BOOL virtioFsFallbackActive;
+@property BOOL windowsKB4474419BannerDismissed;
+@property BOOL windowsUpdatesInstallInFlight;
+@property NSUInteger ephemeralUpdatesSlot;
+@property(copy,nullable) NSString *ephemeralUpdatesISOPath;
+@property(strong,nullable) VIMWindowsUpdateDownloadHandle *windowsUpdatesDownloadHandle;
+@property BOOL pendingGuestToolsVirtioFsAutoMountTriggered;
 @property BOOL bootToFirmwareRequested;
 @property BOOL relaunchToBootMenu;
 @property NSTimer *bootMenuKeyTimer;
@@ -2267,7 +2280,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-nodefaults",
             @"-vga",vgaArg,
             @"-display",@"none"]];
-        [baseArguments addObjectsFromArray:VIMWindowsDisplayGlobalArguments(winChipset,requestedWindowsGPU,windowsNeptuneGPU)];
+        NSUInteger winVRAMMiB=VIMWindowsEffectiveVRAMMiB(self.machine.guest,config);
+        self.launchedWindowsVRAMMiB=winVRAMMiB;
+        [baseArguments addObjectsFromArray:VIMWindowsDisplayGlobalArgumentsForVRAM(winChipset,requestedWindowsGPU,windowsNeptuneGPU,winVRAMMiB)];
         NSFileManager *winFM=NSFileManager.defaultManager;
         NSString *winStateDir=[self.machine.URL.path stringByAppendingPathComponent:@"State"];
         NSError *stateDirErr=nil;
@@ -2335,6 +2350,22 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-action",@"reboot=shutdown"]];
         if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery())
             [baseArguments addObjectsFromArray:@[@"-device",@"acpi-battery,id=acpi-battery0"]];
+        self.ephemeralUpdatesSlot=NSNotFound;
+        self.virtioFsDeviceAttached=NO;
+        self.virtioFsSharesGeneration=0;
+        self.virtioFsFallbackActive=NO;
+        if(VIMSharedFoldersEnabled()&&VIMWindowsShouldAttachVirtioFS(self.machine.guest,config)) {
+            NSArray *initFolders=[config[@"SharedFolders"] isKindOfClass:NSArray.class]?config[@"SharedFolders"]:@[];
+            NSError *vfsJsonErr=nil;
+            if([self writeVirtioFSSharesJSONForFolders:initFolders error:&vfsJsonErr]) {
+                NSString *sharesPath=[self.runtimeDirectory stringByAppendingPathComponent:@"virtiofs-shares.json"];
+                [baseArguments addObjectsFromArray:@[
+                    @"-device",[NSString stringWithFormat:@"virtio-fs-pci,id=vag_virtiofs0,tag=vag_shares,num-request-queues=4,queue-size=1024,num-workers=16,shares-file=%@",VIMOptionPath(sharesPath)]]];
+                self.virtioFsDeviceAttached=YES;
+            } else {
+                [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Warning: could not write virtiofs-shares.json (%@); falling back to WebDAV.\n",vfsJsonErr.localizedDescription?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+        }
         if(VIMWindowsAutoDisplayScalingEnabled(config)) {
             uint32_t desiredDPI=VIMWindowsDesiredDPIForConfiguration(self.machine.guest,config,self.retinaEnabled,VIMEffectiveBackingScale(self.window));
             [baseArguments addObjectsFromArray:@[@"-smbios",[NSString stringWithFormat:@"type=11,value=VAG_DPI=%u",desiredDPI]]];
@@ -2346,8 +2377,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             self.displayView.asynchronousDrawableAcquisition=YES;
             self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
             self.displayView.targetRefreshRateHz=(initialRefreshMHz+500)/1000;
-            [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,hostmem=2G,blob=true,neptune=true,xres=%lu,yres=%lu,refresh_rate=%u",
-                (unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
+            [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,hostmem=%@,blob=true,neptune=true,xres=%lu,yres=%lu,refresh_rate=%u",
+                VIMWindowsHostMemArgument(winVRAMMiB),(unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
             self.lastRequestedSize=initialPixels;
             if(self.dynamicResolutionEnabled)
                 [self.displayConnection requestWidth:initialPixels.width height:initialPixels.height density:0];
@@ -3030,7 +3061,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     if(windowsGuest&&(VIMSharedFoldersEnabled()||VIMDragAndDropEnabled())) {
         NSArray *folders=[config[@"SharedFolders"] isKindOfClass:NSArray.class]?config[@"SharedFolders"]:@[];
-        self.sharedFolderServer=[[VIMSharedFolderServer alloc] initWithFolders:folders];
+        // Keep HTTP server alive for /_vag_drop/; only expose WebDAV folders immediately when VirtIO-FS is not attached.
+        self.sharedFolderServer=[[VIMSharedFolderServer alloc] initWithFolders:self.virtioFsDeviceAttached?@[] : folders];
         __weak VIMSession *sfWeak=self;
         self.sharedFolderServer.onDropBytesServed=^(NSString *token,uint64_t bytesServed,uint64_t totalBytes,NSString *currentRelativePath){
             [sfWeak updateFileTransferProgressForDropID:token bytesTransferred:bytesServed totalBytes:totalBytes currentName:currentRelativePath];
@@ -3175,7 +3207,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Framebuffer/emulator reports need no guest agent. Explicit process-only
     // inspection can also coexist with a provisioning child on the existing
     // multiplexed owner; it never stages files or changes that transaction.
-    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic",@"input",@"input-sequence",@"menu-state",@"sync-guest-clock",@"probe-windows-arch",@"windows-agent-state",@"windows-exec",@"guest-exec",@"windows-stage-http",@"windows-query-events",@"windows-install-driver"] containsObject:command[@"Action"]?:@""];
+    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic",@"input",@"input-sequence",@"menu-state",@"sync-guest-clock",@"probe-windows-arch",@"windows-agent-state",@"virtiofs-stats",@"windows-exec",@"guest-exec",@"windows-stage-http",@"windows-query-events",@"windows-install-driver"] containsObject:command[@"Action"]?:@""];
     if(!stale&&!independent&&(self.guestPending||self.preparing||self.bootPolicyPending||self.clipboardPending))return;
     NSString *consumed=[self.diagnosticDirectory stringByAppendingPathComponent:@"Running.json"];
     if(rename(request.fileSystemRepresentation,consumed.fileSystemRepresentation))return;
@@ -3776,23 +3808,42 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         state[@"SharedFolderPort"]=@(self.sharedFolderServer.port);
         NSArray *folders=[self.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?self.machine.editableConfiguration[@"SharedFolders"]:@[];
         state[@"SharedFolderCount"]=@(folders.count);
+        state[@"VirtioFSState"]=[self effectiveVirtioFSState];
+        state[@"VirtioFSReason"]=[self effectiveVirtioFSReason];
+        state[@"VirtioFSShareCount"]=@(self.windowsAgent.virtioFsShareCount>=0?self.windowsAgent.virtioFsShareCount:(NSInteger)folders.count);
+        state[@"SharedFolderTransport"]=[self effectiveSharedFolderTransport];
+        state[@"VirtioFSAttached"]=@(self.virtioFsDeviceAttached);
+        state[@"VirtioFSGeneration"]=@(self.virtioFsSharesGeneration);
+        state[@"WindowsVRAMMiB"]=@(self.launchedWindowsVRAMMiB?:VIMWindowsEffectiveVRAMMiB(self.machine.guest,self.machine.configuration));
         state[@"ClipboardEnabled"]=@(self.clipboardSharingEnabled);
         NSDictionary *toolsState=[self guestToolsUpdateState];
         state[@"BundledGuestTools"]=toolsState[@"Bundled"]?:@{};
         state[@"GuestToolsUpdateAvailable"]=toolsState[@"Available"]?:@NO;
         finish(state);return;
     }
+    if([command[@"Action"] isEqual:@"virtiofs-stats"]) {
+        if(!self.machine.windowsGuest||!self.virtioFsDeviceAttached){
+            finish(@{@"Error":@"VirtIO-FS is not attached to this virtual machine."});return;
+        }
+        if(!self.task.running||!self.control){
+            finish(@{@"Error":@"Virtual machine is not running."});return;
+        }
+        BOOL reset=[command[@"Reset"] boolValue];
+        [self.control execute:@"query-virtiofs-stats" arguments:@{@"id":@"vag_virtiofs0",@"reset":@(reset)} completion:^(id result,NSError *error){
+            finish(error?@{@"Error":error.localizedDescription?:@"QMP query-virtiofs-stats failed"}:(result?:@{}));
+        }];return;
+    }
     if([command[@"Action"] isEqual:@"sync-shared-folders"]) {
         if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
         if([command[@"SharedFolders"] isKindOfClass:NSArray.class]) {
             NSError *saveErr=nil;
             if(![self.machine saveSettings:@{@"SharedFolders":command[@"SharedFolders"]} error:&saveErr]) {
-                finish(@{@"OK":@NO,@"MountedDrive":self.windowsAgent.mountedDrive?:@"",@"Port":@(self.sharedFolderServer.port),@"Error":saveErr.localizedDescription?:@"Failed to save SharedFolders"});
+                finish(@{@"OK":@NO,@"MountedDrive":self.windowsAgent.mountedDrive?:@"",@"Port":@(self.sharedFolderServer.port),@"VirtioFSState":[self effectiveVirtioFSState],@"SharedFolderTransport":[self effectiveSharedFolderTransport],@"Generation":@(self.virtioFsSharesGeneration),@"Error":saveErr.localizedDescription?:@"Failed to save SharedFolders"});
                 return;
             }
         }
         [self syncWindowsSharedFoldersWithCompletion:^(BOOL ok,NSString *err){
-            finish(@{@"OK":@(ok),@"MountedDrive":self.windowsAgent.mountedDrive?:@"",@"Port":@(self.sharedFolderServer.port),@"Error":err?:@""});
+            finish(@{@"OK":@(ok),@"MountedDrive":self.windowsAgent.mountedDrive?:@"",@"Port":@(self.sharedFolderServer.port),@"VirtioFSState":[self effectiveVirtioFSState],@"SharedFolderTransport":[self effectiveSharedFolderTransport],@"Generation":@(self.virtioFsSharesGeneration),@"Error":err?:@""});
         }];return;
     }
     if([command[@"Action"] isEqual:@"drop-files"]) {
@@ -5263,8 +5314,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         return self.task.running&&!self.isPaused&&!self.pauseTransitionPending&&!self.preparing&&[self supportsRelativeMouse];
     }
     if(item.action==@selector(retryWindowsSharedFolders:)) {
-        return self.machine.windowsGuest&&self.task.running&&self.windowsAgent.isConnected&&self.networkLinkConnected&&
-            [VIMNetworkMode(self.machine.configuration) isEqual:@"shared"]&&!self.windowsSharesSyncInFlight;
+        if(!self.machine.windowsGuest||!self.task.running||self.windowsSharesSyncInFlight)return NO;
+        if([[self effectiveSharedFolderTransport] isEqual:@"virtiofs"])return self.windowsAgent.isConnected;
+        return self.windowsAgent.isConnected&&self.networkLinkConnected&&[VIMNetworkMode(self.machine.configuration) isEqual:@"shared"];
     }
     if(item.action==@selector(revealSharedFolderFromMenu:)) {
         return [item.representedObject isKindOfClass:NSString.class]&&[NSFileManager.defaultManager fileExistsAtPath:item.representedObject];
@@ -5422,12 +5474,42 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSString *netMode=VIMNetworkMode(self.task.running?self.machine.configuration:config);
         BOOL isSharedNet=[netMode isEqual:@"shared"];
         NSArray *folders=[config[@"SharedFolders"] isKindOfClass:NSArray.class]?config[@"SharedFolders"]:@[];
+        NSString *vfsState=[self effectiveVirtioFSState];
+        NSString *transport=[self effectiveSharedFolderTransport];
+        BOOL usingVirtioFS=[transport isEqual:@"virtiofs"];
         NSString *statusTitle=nil;
         NSString *statusSymbol=nil;
-        if(!isSharedNet) {
+        if(self.task.running&&usingVirtioFS) {
+            if([vfsState isEqual:@"active"]) {
+                NSString *drive=self.windowsAgent.mountedDrive.length?self.windowsAgent.mountedDrive:@"Z:";
+                statusTitle=folders.count==1
+                    ?[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-virtiofs-one", @"Mounted as %@ (1 folder · VirtIO-FS)"),drive]
+                    :[NSString stringWithFormat:VIMLocalized(@"session.sharing.mounted-virtiofs-many", @"Mounted as %@ (%lu folders · VirtIO-FS)"),drive,(unsigned long)folders.count];
+                statusSymbol=@"externaldrive.connected.to.line.below";
+            } else if([vfsState isEqual:@"idle"]) {
+                statusTitle=VIMLocalized(@"session.sharing.no-folders", @"No Shared Folders Configured");
+            } else {
+                statusTitle=VIMLocalized(@"session.sharing.starting-virtiofs", @"Starting Shared Folders…");
+                statusSymbol=@"clock";
+            }
+        } else if(self.task.running&&[transport isEqual:@"none"]) {
+            NSString *reason=[self effectiveVirtioFSReason];
+            if([reason isEqual:@"missing-kb4474419"]) {
+                statusTitle=VIMLocalized(@"session.sharing.virtiofs-needs-updates", @"Fast shared folders need Windows 7 updates");
+            } else if([reason isEqual:@"guest-tools-outdated"]||[reason isEqual:@"winfsp-not-installed"]||
+                      [reason isEqual:@"service-not-installed"]||[reason isEqual:@"viofs-driver-missing"]) {
+                statusTitle=VIMLocalized(@"session.sharing.virtiofs-needs-tools", @"Install or update Guest Tools for fast shared folders");
+            } else {
+                statusTitle=VIMLocalized(@"session.sharing.virtiofs-unavailable", @"Fast shared folders unavailable");
+            }
+            statusSymbol=@"exclamationmark.triangle";
+        } else if(!self.virtioFsDeviceAttached&&!isSharedNet) {
             statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network (10.0.2.2)");
             statusSymbol=@"exclamationmark.triangle";
-        } else if(self.task.running&&!self.networkLinkConnected) {
+        } else if(self.task.running&&!usingVirtioFS&&!isSharedNet) {
+            statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network (10.0.2.2)");
+            statusSymbol=@"exclamationmark.triangle";
+        } else if(self.task.running&&!usingVirtioFS&&!self.networkLinkConnected) {
             statusTitle=VIMLocalized(@"session.sharing.network-disconnected", @"Network is disconnected — Z: unavailable");
             statusSymbol=@"wifi.slash";
         } else if(self.task.running&&!self.windowsAgent.isConnected) {
@@ -5467,7 +5549,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
         }
         [menu addItem:NSMenuItem.separatorItem];
-        if(self.task.running&&isSharedNet&&folders.count>0) {
+        if(self.task.running&&(usingVirtioFS||isSharedNet)&&folders.count>0) {
             NSMenuItem *retry=[self addDeviceItem:VIMLocalized(@"session.sharing.retry-mount", @"Reconnect Shared Folders (Z:)") action:@selector(retryWindowsSharedFolders:) toMenu:menu];
             retry.image=[NSImage imageWithSystemSymbolName:@"arrow.clockwise" accessibilityDescription:nil];
         }
@@ -6621,10 +6703,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     [s scheduleResize];
                 }
             }
-            if(installerRunning&&s.expressInstallCleanupTimer) {
+            if((installerRunning||s.windowsAgent.guestUpdatesPending)&&s.expressInstallCleanupTimer) {
                 [s.expressInstallCleanupTimer invalidate];
                 s.expressInstallCleanupTimer=nil;
-            } else if(!installerRunning&&!s.expressInstallCleanupDone&&!s.expressInstallCleanupInFlight&&!s.expressInstallCleanupTimer&&
+            } else if(!installerRunning&&!s.windowsAgent.guestUpdatesPending&&!s.expressInstallCleanupDone&&!s.expressInstallCleanupInFlight&&!s.expressInstallCleanupTimer&&
                       [s.machine.configuration[@"InstallState"] isEqual:@"express-installing"]) {
                 s.expressInstallCleanupTimer=[NSTimer scheduledTimerWithTimeInterval:15.0 repeats:NO block:^(NSTimer *timer){
                     (void)timer;
@@ -6632,7 +6714,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     if(!live)return;
                     live.expressInstallCleanupTimer=nil;
                     if(!live.task.running||!live.windowsAgent.isConnected||
-                       live.windowsAgent.guestInstallerRunning||live.expressInstallCleanupDone||live.expressInstallCleanupInFlight||
+                       live.windowsAgent.guestInstallerRunning||live.windowsAgent.guestUpdatesPending||live.expressInstallCleanupDone||live.expressInstallCleanupInFlight||
                        ![live.machine.configuration[@"InstallState"] isEqual:@"express-installing"])return;
                     live.expressInstallCleanupInFlight=YES;
                     void (^writeLog)(NSString *)=^(NSString *msg){
@@ -6688,13 +6770,31 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 }
             }
         }
+        if(nowConnected) {
+            [s evaluateVirtioFSStateAndBanners];
+        }
         if(nowConnected&&!s.windowsSharesSyncInFlight) {
             NSArray *folders=[s.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?s.machine.editableConfiguration[@"SharedFolders"]:@[];
-            BOOL shouldMount=folders.count>0&&s.sharedFolderServer.port>0&&s.networkLinkConnected&&[VIMNetworkMode(s.machine.configuration) isEqual:@"shared"];
-            BOOL isMounted=s.windowsAgent.mountedDrive.length>0;
+            NSString *transport=[s effectiveSharedFolderTransport];
+            NSString *vfsState=[s effectiveVirtioFSState];
             BOOL retryGuarded=(s.windowsSharesRetryTimer!=nil||s.windowsSharesRetryCount>0);
-            if(s.windowsSharesSyncPending||(shouldMount!=isMounted&&!retryGuarded)) {
-                [s syncWindowsSharedFoldersWithCompletion:nil];
+            if([transport isEqual:@"virtiofs"]) {
+                NSUInteger validShareCount=[s qmpVirtioFSSharesPayloadFromConfigFolders:folders].count;
+                NSInteger vfsCount=s.windowsAgent.virtioFsShareCount;
+                BOOL countMismatch=(vfsCount>=0&&(NSUInteger)vfsCount!=validShareCount);
+                BOOL stateMismatch=(validShareCount>0&&[vfsState isEqual:@"idle"])||
+                    (validShareCount==0&&[vfsState isEqual:@"active"]);
+                BOOL needsVirtioSync=s.windowsSharesSyncPending||
+                    ((stateMismatch||countMismatch)&&!retryGuarded);
+                if(needsVirtioSync) {
+                    [s syncWindowsSharedFoldersWithCompletion:nil];
+                }
+            } else if([transport isEqual:@"webdav"]) {
+                BOOL shouldMount=folders.count>0&&s.sharedFolderServer.port>0&&s.networkLinkConnected&&[VIMNetworkMode(s.machine.configuration) isEqual:@"shared"];
+                BOOL isMounted=s.windowsAgent.mountedDrive.length>0;
+                if(s.windowsSharesSyncPending||(shouldMount!=isMounted&&!retryGuarded)) {
+                    [s syncWindowsSharedFoldersWithCompletion:nil];
+                }
             }
         }
         if(!nowConnected) {
@@ -6753,6 +6853,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSString *osVer=self.windowsAgent.guestOSVersion?:@"";
     NSString *rootCertVer=self.windowsAgent.guestRootCertBundleVersion?:@"";
     BOOL tls12=(self.windowsAgent.guestTLS12RegistryEnabled||self.windowsAgent.guestTLS12Enabled);
+    NSDictionary *existingPersisted=[self readPersistedGuestToolsStatus];
     NSMutableDictionary *snapshot=[NSMutableDictionary new];
     snapshot[@"InstalledOnce"]=@YES;
     if(agentVer.length)snapshot[@"AgentVersion"]=agentVer;
@@ -6761,6 +6862,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     snapshot[@"TLS12Enabled"]=@(tls12);
     snapshot[@"KB3140245Present"]=@(self.windowsAgent.guestKB3140245Present);
     snapshot[@"KB4019276Present"]=@(self.windowsAgent.guestKB4019276Present);
+    snapshot[@"KB4474419Present"]=@(self.windowsAgent.guestKB4474419Present);
+    snapshot[@"KB4490628Present"]=@(self.windowsAgent.guestKB4490628Present);
+    if([existingPersisted[@"PendingGuestToolsVirtioFsInstall"] boolValue]) {
+        snapshot[@"PendingGuestToolsVirtioFsInstall"]=@YES;
+    }
     if(rootCertVer.length)snapshot[@"RootCertBundleVersion"]=rootCertVer;
     if(self.lastPersistedGuestToolsSnapshot&&[self.lastPersistedGuestToolsSnapshot isEqualToDictionary:snapshot])return;
     self.lastPersistedGuestToolsSnapshot=[snapshot copy];
@@ -6978,47 +7084,558 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                             [live.machine saveSettings:@{@"DismissedGuestToolsVersion":sig} error:nil];
                     }];
 }
-- (void)syncWindowsSharedFoldersWithCompletion:(void (^_Nullable)(BOOL ok,NSString *_Nullable err))completion {
-    if(!self.machine.windowsGuest||!self.task.running){if(completion)completion(NO,@"VM not running");return;}
-    NSDictionary *config=self.machine.editableConfiguration;
-    NSArray *folders=[config[@"SharedFolders"] isKindOfClass:NSArray.class]?config[@"SharedFolders"]:@[];
-    self.sharedFolderServer.folders=folders;
-    BOOL enabled=folders.count>0&&self.sharedFolderServer.port>0&&self.networkLinkConnected&&[VIMNetworkMode(self.machine.configuration) isEqual:@"shared"];
-    NSString *url=enabled?[NSString stringWithFormat:@"http://10.0.2.2:%u/",self.sharedFolderServer.port]:nil;
-    if(!self.windowsAgent.isConnected) {
-        self.windowsSharesSyncPending=YES;
-        if(completion)completion(NO,@"Guest Agent not connected");
+- (NSArray<NSDictionary<NSString *, id> *> *)qmpVirtioFSSharesPayloadFromConfigFolders:(NSArray *)folders {
+    NSMutableArray<NSDictionary<NSString *, id> *> *out=[NSMutableArray array];
+    NSMutableSet<NSString *> *seenNames=[NSMutableSet set];
+    for(id item in folders) {
+        if(![item isKindOfClass:NSDictionary.class])continue;
+        NSString *name=[item[@"Name"] isKindOfClass:NSString.class]?item[@"Name"]:@"";
+        NSString *folderPath=[item[@"Path"] isKindOfClass:NSString.class]?item[@"Path"]:@"";
+        if(!name.length||!folderPath.isAbsolutePath)continue;
+        NSString *lower=name.lowercaseString;
+        if([seenNames containsObject:lower])continue;
+        BOOL isDir=NO;
+        if(![NSFileManager.defaultManager fileExistsAtPath:folderPath isDirectory:&isDir]||!isDir)continue;
+        [seenNames addObject:lower];
+        [out addObject:@{@"name":name,@"path":folderPath,@"readonly":@([item[@"ReadOnly"] boolValue])}];
+    }
+    return out;
+}
+- (BOOL)writeVirtioFSSharesJSONForFolders:(NSArray *)folders error:(NSError **)error {
+    if(!self.runtimeDirectory.length)return NO;
+    NSArray *shares=[self qmpVirtioFSSharesPayloadFromConfigFolders:folders?:@[]];
+    NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"shares":shares} options:0 error:error];
+    if(!json)return NO;
+    NSString *path=[self.runtimeDirectory stringByAppendingPathComponent:@"virtiofs-shares.json"];
+    return [json writeToFile:path options:NSDataWritingAtomic error:error];
+}
+- (NSString *)effectiveVirtioFSState {
+    if(!self.virtioFsDeviceAttached)return @"disabled";
+    if(!self.task.running)return @"disabled";
+    if(!self.windowsAgent.isConnected)return @"starting";
+    NSString *reported=self.windowsAgent.virtioFsState;
+    if([@[@"active",@"idle",@"starting",@"unavailable",@"disabled"] containsObject:reported?:@""]) {
+        return reported;
+    }
+    // Older Guest Tools / vag-agent predating VirtIO-FS reports no virtioFsState:
+    // treat as unavailable so WebDAV fallback works seamlessly without regression.
+    return @"unavailable";
+}
+- (NSString *)effectiveVirtioFSReason {
+    if(!self.virtioFsDeviceAttached)return @"disabled";
+    if(!self.windowsAgent.isConnected)return @"agent-not-connected";
+    if(self.windowsAgent.virtioFsReason.length)return self.windowsAgent.virtioFsReason;
+    if(!self.windowsAgent.virtioFsState.length)return @"guest-tools-outdated";
+    return @"";
+}
+- (NSString *)effectiveSharedFolderTransport {
+    NSString *state=[self effectiveVirtioFSState];
+    NSString *backend=VIMWindowsSharedFolderBackend(self.machine.guest,self.machine.editableConfiguration);
+    if([state isEqual:@"active"]||[state isEqual:@"idle"]) {
+        return @"virtiofs";
+    }
+    if([state isEqual:@"starting"]) {
+        if(self.virtioFsFallbackActive&&![backend isEqual:@"virtiofs"])return @"webdav";
+        return @"virtiofs";
+    }
+    if([backend isEqual:@"virtiofs"])return @"none";
+    return @"webdav";
+}
+- (void)setPendingGuestToolsVirtioFsInstallFlag:(BOOL)pending {
+    if(!self.machine.URL)return;
+    NSMutableDictionary *persisted=[(self.readPersistedGuestToolsStatus?:@{}) mutableCopy];
+    if(pending)persisted[@"PendingGuestToolsVirtioFsInstall"]=@YES;
+    else [persisted removeObjectForKey:@"PendingGuestToolsVirtioFsInstall"];
+    persisted[@"UpdatedAt"]=NSDate.date;
+    NSData *plist=[NSPropertyListSerialization dataWithPropertyList:persisted format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+    if(plist)[plist writeToURL:[self.machine.URL URLByAppendingPathComponent:@"State/GuestToolsStatus.plist"] options:NSDataWritingAtomic error:NULL];
+    self.lastPersistedGuestToolsSnapshot=nil;
+}
+- (void)ejectEphemeralUpdatesISOWithCompletion:(void (^_Nullable)(void))completion {
+    NSUInteger slot=self.ephemeralUpdatesSlot;
+    NSString *isoPath=self.ephemeralUpdatesISOPath;
+    self.ephemeralUpdatesSlot=NSNotFound;
+    self.ephemeralUpdatesISOPath=nil;
+    void (^cleanupFile)(void)=^{
+        if(isoPath.length)[NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+        if(completion)completion();
+    };
+    if(slot!=NSNotFound&&self.task.running) {
+        [self changeRemovableMedia:@"" format:nil slot:slot completion:^(NSError *ignored){
+            (void)ignored;
+            cleanupFile();
+        }];
+    } else {
+        cleanupFile();
+    }
+}
+- (void)presentPathBWindows7UpdatesDownloadFailure:(nullable NSError *)err
+                                           entries:(NSArray<VIMWindowsUpdateEntry *> *)entries {
+    if(!self.window||!self.task.running)return;
+    NSString *reason=[VIMWindowsUpdateCatalog userFriendlyReasonForError:err];
+    NSUInteger savedCount=[err.userInfo[VIMWindowsUpdateCompletedCountKey] unsignedIntegerValue];
+    NSUInteger totalCount=[err.userInfo[VIMWindowsUpdateTotalCountKey] unsignedIntegerValue]?:entries.count;
+    NSString *resumeNote=savedCount>0
+        ?[NSString stringWithFormat:VIMLocalized(@"session.win7-updates.failed-saved-partial", @"%lu of %lu updates were saved, so retrying will resume where it left off."), (unsigned long)savedCount, (unsigned long)totalCount]
+        :VIMLocalized(@"session.win7-updates.failed-saved-generic", @"Completed files are saved automatically, so retrying picks up where it left off.");
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=VIMLocalized(@"session.win7-updates.failed-title", @"Couldn’t Download Windows 7 Updates");
+    alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.win7-updates.failed-detail", @"%@ %@\n\nShared folders remain available in compatibility mode, and you can install updates anytime later."),reason,resumeNote];
+    [alert addButtonWithTitle:VIMLocalized(@"session.win7-updates.retry", @"Retry")];
+    [alert addButtonWithTitle:VIMLocalized(@"session.win7-updates.import-local", @"Import Local Files…")];
+    [alert addButtonWithTitle:VIMLocalized(@"session.win7-updates.keep-compat", @"Keep Compatibility Mode")];
+    __weak VIMSession *weakSelf=self;
+    VIMPresentAlert(alert,self.window,^(NSModalResponse resp){
+        VIMSession *s=weakSelf;
+        if(!s||!s.task.running)return;
+        if(resp==NSAlertFirstButtonReturn) {
+            [s startPathBWindows7UpdatesRepair];
+        } else if(resp==NSAlertSecondButtonReturn) {
+            NSOpenPanel *panel=[NSOpenPanel openPanel];
+            panel.canChooseDirectories=YES;
+            panel.canChooseFiles=NO;
+            panel.allowsMultipleSelection=NO;
+            panel.prompt=VIMLocalized(@"creation.windows-updates-import-prompt", @"Import");
+            panel.message=VIMLocalized(@"creation.windows-updates-import-message", @"Choose a folder containing downloaded Windows 7 SP1 update (.msu) files. Verified files will be saved to your local cache for offline reuse.");
+            [panel beginSheetModalForWindow:s.window completionHandler:^(NSModalResponse pResp){
+                VIMSession *ps=weakSelf;
+                if(!ps||!ps.task.running)return;
+                if(pResp!=NSModalResponseOK||!panel.URL) {
+                    [ps evaluateVirtioFSStateAndBanners];
+                    return;
+                }
+                NSURL *pickedURL=panel.URL;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                    NSError *impErr=nil;
+                    NSUInteger imported=[VIMWindowsUpdateCatalog importUpdatesFromDirectory:pickedURL entries:entries cacheDirectory:nil error:&impErr];
+                    dispatch_async(dispatch_get_main_queue(),^{
+                        VIMSession *live=weakSelf;
+                        if(!live||!live.task.running)return;
+                        if(imported>0) {
+                            [live startPathBWindows7UpdatesRepair];
+                        } else {
+                            NSAlert *noMatch=[NSAlert new];
+                            noMatch.messageText=VIMLocalized(@"creation.windows-updates-import-none-title", @"No Matching Updates Found");
+                            noMatch.informativeText=impErr?[VIMWindowsUpdateCatalog userFriendlyReasonForError:impErr]:VIMLocalized(@"creation.windows-updates-import-none-detail", @"No verified Windows 7 SP1 update (.msu) files were found in the selected folder.");
+                            [noMatch addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                            VIMPresentAlert(noMatch,live.window,^(NSModalResponse ignored){
+                                (void)ignored;
+                                [live evaluateVirtioFSStateAndBanners];
+                            });
+                        }
+                    });
+                });
+            }];
+        } else {
+            s.windowsKB4474419BannerDismissed=YES;
+        }
+    });
+}
+- (void)startPathBWindows7UpdatesRepair {
+    if(!self.machine.windowsGuest||!self.task.running||self.windowsUpdatesInstallInFlight)return;
+    NSString *arch=VIMWindowsCanonicalArch(self.machine.guest,self.machine.configuration);
+    NSError *catErr=nil;
+    NSArray<VIMWindowsUpdateEntry *> *entries=[VIMWindowsUpdateCatalog entriesForGuest:@"win7" arch:arch build:7601 catalogURL:nil error:&catErr];
+    if(!entries.count) {
+        VIMPresentError(catErr?:VIMSessionError(@"Windows 7 SP1 update catalog entries were not found."),self.window);
         return;
     }
-    self.windowsSharesSyncPending=NO;
-    self.windowsSharesSyncInFlight=YES;
-    [self.windowsSharesRetryTimer invalidate];self.windowsSharesRetryTimer=nil;
+    self.windowsUpdatesInstallInFlight=YES;
+    [self dismissWindowsBannerWithID:@"virtiofs-kb4474419-repair" invokeDismissBlock:NO];
+    [self.log writeData:[@"\n[Virtual Aero Glass] Starting Windows 7 SP1 required updates download (KB4490628/KB4474419/KB3140245)…\n" dataUsingEncoding:NSUTF8StringEncoding]];
     __weak VIMSession *weakSelf=self;
-    [self.windowsAgent syncSharedFoldersURL:url enabled:enabled completion:^(BOOL ok,NSString *err){
+    __block NSTimeInterval lastBannerUpdate=0;
+    __block BOOL lastRetrying=NO;
+    void (^showProgressBanner)(NSString *, BOOL) = ^(NSString *detailText, BOOL allowCancel) {
+        VIMSession *ps=weakSelf;
+        if(!ps||!ps.task.running)return;
+        [ps showWindowsBannerWithID:@"virtiofs-kb4474419-progress"
+                           priority:56
+                               icon:@"arrow.down.circle"
+                              title:VIMLocalized(@"session.win7-updates.progress-title", @"Installing Windows 7 Updates")
+                             detail:detailText
+                       primaryTitle:allowCancel?VIMLocalized(@"common.cancel", @"Cancel"):nil
+                      primaryAction:allowCancel?^{
+                          VIMSession *live=weakSelf;
+                          if(live)[live.windowsUpdatesDownloadHandle cancel];
+                      }:nil
+                     secondaryTitle:nil
+                    secondaryAction:nil
+                      dismissAction:nil];
+    };
+    showProgressBanner(VIMLocalized(@"session.win7-updates.preparing", @"Preparing Windows 7 updates…"), YES);
+
+    self.windowsUpdatesDownloadHandle=[VIMWindowsUpdateCatalog ensureEntriesCached:entries cacheDirectory:nil statusProgress:^(VIMWindowsUpdateProgress *st){
         VIMSession *s=weakSelf;
-        if(s) {
+        if(!s||!s.task.running)return;
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(st.retrying!=lastRetrying||(now-lastBannerUpdate)>=0.20||st.completedBytes>=st.totalBytes) {
+            lastBannerUpdate=now;
+            lastRetrying=st.retrying;
+            showProgressBanner(st.statusMessage, YES);
+        }
+    } completion:^(BOOL ok,NSArray<NSDictionary<NSString *,id> *> *staged,NSError *err){
+        VIMSession *s=weakSelf;
+        if(!s)return;
+        s.windowsUpdatesDownloadHandle=nil;
+        if(!ok||!staged.count||!s.task.running) {
+            [s dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+            s.windowsUpdatesInstallInFlight=NO;
+            if(!s.task.running)return;
+            if(err&&[err.domain isEqualToString:NSCocoaErrorDomain]&&err.code==NSUserCancelledError) {
+                [s evaluateVirtioFSStateAndBanners];
+                return;
+            }
+            [s presentPathBWindows7UpdatesDownloadFailure:err entries:entries];
+            return;
+        }
+        showProgressBanner(VIMLocalized(@"session.win7-updates.installing-in-windows", @"Installing updates inside Windows…"), NO);
+        NSString *isoPath=[s.runtimeDirectory stringByAppendingPathComponent:@"VAGWindowsUpdates.iso"];
+        NSArray<NSDictionary<NSString *,id> *> *stagedCopy=[staged copy];
+        NSString *archCopy=[arch copy];
+        // Assemble VAGWindowsUpdates.iso (copy + SHA-256 + hdiutil makehybrid) off the main thread.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            NSError *isoErr=nil;
+            BOOL built=[VIMWindowsUpdateCatalog createTransientUpdatesISOForStagedUpdates:stagedCopy guest:@"win7" arch:archCopy build:7601 outputURL:[NSURL fileURLWithPath:isoPath] error:&isoErr];
+            dispatch_async(dispatch_get_main_queue(),^{
+                VIMSession *isoS=weakSelf;
+                if(!isoS){[NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];return;}
+                if(!built||!isoS.task.running) {
+                    [NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+                    [isoS dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+                    isoS.windowsUpdatesInstallInFlight=NO;
+                    if(!built)VIMPresentError(isoErr?:VIMSessionError(@"Couldn’t prepare the Windows 7 updates disc image."),isoS.window);
+                    [isoS evaluateVirtioFSStateAndBanners];
+                    return;
+                }
+                NSUInteger freeSlot=NSNotFound;
+                for(NSUInteger slot=0;slot<VIMImageSlotCount;slot++) {
+                    if(![VIMSession imageRecordForMachine:isoS.machine slot:slot]){freeSlot=slot;break;}
+                }
+                if(freeSlot==NSNotFound) {
+                    [NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+                    [isoS dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+                    isoS.windowsUpdatesInstallInFlight=NO;
+                    VIMPresentError(VIMSessionError(VIMLocalized(@"session.all-cd-slots-in-use", @"All four CD/DVD image slots are in use. Disconnect an image first.")),isoS.window);
+                    [isoS evaluateVirtioFSStateAndBanners];
+                    return;
+                }
+                // Ephemeral hot-mount: bypasses Machine.plist persistence completely.
+                [isoS changeRemovableMedia:isoPath format:@"raw" slot:freeSlot completion:^(NSError *mountErr){
+                    VIMSession *live=weakSelf;
+                    if(!live)return;
+                    if(mountErr) {
+                        [NSFileManager.defaultManager removeItemAtPath:isoPath error:nil];
+                        [live dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+                        live.windowsUpdatesInstallInFlight=NO;
+                        VIMPresentError(mountErr,live.window);
+                        [live evaluateVirtioFSStateAndBanners];
+                        return;
+                    }
+                    live.ephemeralUpdatesSlot=freeSlot;
+                    live.ephemeralUpdatesISOPath=isoPath;
+                    [live.windowsAgent requestInstallUpdatesWithCompletion:^(BOOL instOK,BOOL rebootReq,NSString *instErr){
+                        VIMSession *doneS=weakSelf;
+                        if(!doneS)return;
+                        [doneS ejectEphemeralUpdatesISOWithCompletion:^{
+                            [doneS dismissWindowsBannerWithID:@"virtiofs-kb4474419-progress" invokeDismissBlock:NO];
+                            doneS.windowsUpdatesInstallInFlight=NO;
+                            if(!instOK) {
+                                VIMPresentError(VIMSessionError(instErr?:@"Windows update installation didn’t finish. You can try again later."),doneS.window);
+                                [doneS evaluateVirtioFSStateAndBanners];
+                                return;
+                            }
+                            [doneS setPendingGuestToolsVirtioFsInstallFlag:YES];
+                            if(rebootReq&&doneS.task.running&&doneS.windowsAgent.isConnected) {
+                                NSAlert *alert=[NSAlert new];
+                                alert.messageText=VIMLocalized(@"session.win7-updates.reboot-title", @"Updates installed — restart Windows to enable fast shared folders");
+                                alert.informativeText=VIMLocalized(@"session.win7-updates.reboot-detail", @"Virtual Aero Glass will finish setting up fast shared folders automatically after Windows restarts.");
+                                [alert addButtonWithTitle:VIMLocalized(@"session.restart-now", @"Restart Now")];
+                                [alert addButtonWithTitle:VIMLocalized(@"common.later", @"Later")];
+                                VIMPresentAlert(alert,doneS.window,^(NSModalResponse resp){
+                                    if(resp==NSAlertFirstButtonReturn&&doneS.task.running&&doneS.windowsAgent.isConnected) {
+                                        [doneS.windowsAgent requestRestartWithCompletion:nil];
+                                    }
+                                });
+                            } else if(doneS.task.running&&doneS.windowsAgent.isConnected) {
+                                [doneS evaluateVirtioFSStateAndBanners];
+                            }
+                        }];
+                    }];
+                }];
+            });
+        });
+    }];
+}
+- (void)evaluateVirtioFSStateAndBanners {
+    if(!self.machine.windowsGuest||!self.task.running)return;
+    NSDictionary *config=self.machine.editableConfiguration;
+    NSArray *folders=[config[@"SharedFolders"] isKindOfClass:NSArray.class]?config[@"SharedFolders"]:@[];
+    NSString *state=[self effectiveVirtioFSState];
+    NSString *reason=[self effectiveVirtioFSReason];
+    NSString *backend=VIMWindowsSharedFolderBackend(self.machine.guest,config);
+
+    if([state isEqual:@"active"]||[state isEqual:@"idle"]) {
+        // Healthy VirtIO-FS state ("idle" with 0 shares NEVER falls back to WebDAV).
+        BOOL wasFallback=self.virtioFsFallbackActive;
+        [self.virtioFsFallbackTimer invalidate];
+        self.virtioFsFallbackTimer=nil;
+        self.virtioFsFallbackActive=NO;
+        self.sharedFolderServer.folders=@[];
+        if(wasFallback) {
+            // Force a VirtIO-FS re-sync so vag-agent clears the stale WebDAV Z: fallback.
+            self.windowsSharesSyncPending=YES;
+        }
+        [self dismissWindowsBannerWithID:@"virtiofs-kb4474419-repair" invokeDismissBlock:NO];
+        NSDictionary *persisted=[self readPersistedGuestToolsStatus];
+        if([persisted[@"PendingGuestToolsVirtioFsInstall"] boolValue]) {
+            [self setPendingGuestToolsVirtioFsInstallFlag:NO];
+        }
+        return;
+    }
+
+    if([state isEqual:@"starting"]) {
+        if(!self.virtioFsFallbackActive) {
+            self.sharedFolderServer.folders=@[];
+        }
+        NSUInteger validShareCount=[self qmpVirtioFSSharesPayloadFromConfigFolders:folders].count;
+        // Start 12s fallback timer ONLY when valid shares > 0 and backend is "auto".
+        if(validShareCount>0&&[backend isEqual:@"auto"]&&!self.virtioFsFallbackActive&&!self.virtioFsFallbackTimer) {
+            __weak VIMSession *weakSelf=self;
+            self.virtioFsFallbackTimer=[NSTimer scheduledTimerWithTimeInterval:12.0 repeats:NO block:^(NSTimer *timer){
+                (void)timer;
+                VIMSession *s=weakSelf;
+                if(!s)return;
+                s.virtioFsFallbackTimer=nil;
+                if(!s.task.running||!s.windowsAgent.isConnected)return;
+                NSString *cur=[s effectiveVirtioFSState];
+                NSArray *curFolders=[s.machine.editableConfiguration[@"SharedFolders"] isKindOfClass:NSArray.class]?s.machine.editableConfiguration[@"SharedFolders"]:@[];
+                if([cur isEqual:@"starting"]&&[s qmpVirtioFSSharesPayloadFromConfigFolders:curFolders].count>0&&
+                   [VIMWindowsSharedFolderBackend(s.machine.guest,s.machine.editableConfiguration) isEqual:@"auto"]) {
+                    s.virtioFsFallbackActive=YES;
+                    s.sharedFolderServer.folders=curFolders;
+                    [s syncWindowsSharedFoldersWithCompletion:nil];
+                }
+            }];
+        } else if(validShareCount==0&&self.virtioFsFallbackTimer) {
+            [self.virtioFsFallbackTimer invalidate];
+            self.virtioFsFallbackTimer=nil;
+        }
+        return;
+    }
+
+    // "unavailable" or "disabled"
+    [self.virtioFsFallbackTimer invalidate];
+    self.virtioFsFallbackTimer=nil;
+    self.sharedFolderServer.folders=[backend isEqual:@"virtiofs"]?@[] : folders;
+
+    // Path B post-reboot loop: KB4474419 is now present -> auto-install WinFsp/viofs via Guest Tools ISO.
+    NSDictionary *persisted=[self readPersistedGuestToolsStatus];
+    if([persisted[@"PendingGuestToolsVirtioFsInstall"] boolValue]&&
+       self.windowsAgent.guestKB4474419Present&&
+       [state isEqual:@"unavailable"]&&
+       ([reason isEqual:@"winfsp-not-installed"]||[reason isEqual:@"service-not-installed"]||
+        [reason isEqual:@"viofs-driver-missing"]||[reason isEqual:@"guest-tools-outdated"])&&
+       !self.windowsAgent.guestInstallerRunning&&
+       !self.pendingGuestToolsVirtioFsAutoMountTriggered) {
+        self.pendingGuestToolsVirtioFsAutoMountTriggered=YES;
+        [self setPendingGuestToolsVirtioFsInstallFlag:NO];
+        [self presentInstallGuestToolsInWindow:self.window];
+        return;
+    }
+
+    // Path B repair banner when Win7 SP1 lacks KB4474419 (SHA-2).
+    if(self.virtioFsDeviceAttached&&[state isEqual:@"unavailable"]&&[reason isEqual:@"missing-kb4474419"]&&
+       !self.windowsKB4474419BannerDismissed&&!self.windowsUpdatesInstallInFlight&&!self.diagnosticDirectory.length) {
+        __weak VIMSession *weakSelf=self;
+        [self showWindowsBannerWithID:@"virtiofs-kb4474419-repair"
+                             priority:55
+                                 icon:@"arrow.down.circle"
+                                title:VIMLocalized(@"session.win7-updates.banner-title", @"Install Windows 7 updates to enable fast shared folders")
+                               detail:VIMLocalized(@"session.win7-updates.banner-detail", @"Download and install official Microsoft updates once (saved for reuse). Shared folders keep working in compatibility mode meanwhile.")
+                         primaryTitle:VIMLocalized(@"session.win7-updates.banner-install", @"Install Updates…")
+                        primaryAction:^{
+                            VIMSession *live=weakSelf;
+                            if(live)[live startPathBWindows7UpdatesRepair];
+                        }
+                       secondaryTitle:VIMLocalized(@"common.later", @"Later")
+                      secondaryAction:^{
+                          VIMSession *live=weakSelf;
+                          if(live)live.windowsKB4474419BannerDismissed=YES;
+                      }
+                        dismissAction:^{
+                            VIMSession *live=weakSelf;
+                            if(live)live.windowsKB4474419BannerDismissed=YES;
+                        }];
+    }
+}
+- (NSArray<void (^)(BOOL, NSString *_Nullable)> *)takePendingSharesSyncCompletions {
+    NSArray<void (^)(BOOL, NSString *_Nullable)> *cbs=[self.pendingSharesSyncCompletions copy]?:@[];
+    self.pendingSharesSyncCompletions=nil;
+    return cbs;
+}
+- (void)finishPendingSharesSyncCompletionsWithOK:(BOOL)ok error:(nullable NSString *)err {
+    NSArray<void (^)(BOOL, NSString *_Nullable)> *cbs=[self takePendingSharesSyncCompletions];
+    for(void (^cb)(BOOL, NSString *_Nullable) in cbs)cb(ok,err);
+}
+- (void)completeCurrentSharesSyncWithOK:(BOOL)ok
+                                  error:(nullable NSString *)err
+                             completion:(void (^_Nullable)(BOOL, NSString *_Nullable))completion {
+    self.windowsSharesSyncInFlight=NO;
+    if(completion)completion(ok,err);
+    // Snapshot queued waiters BEFORE starting any follow-up sync so waiters that
+    // arrive during the follow-up are never prematurely resolved by this batch.
+    NSArray<void (^)(BOOL, NSString *_Nullable)> *queued=[self takePendingSharesSyncCompletions];
+    if(self.windowsSharesSyncPending&&self.task.running) {
+        self.windowsSharesSyncPending=NO;
+        [self syncWindowsSharedFoldersWithCompletion:^(BOOL ok2,NSString *err2){
+            for(void (^cb)(BOOL, NSString *_Nullable) in queued)cb(ok2,err2);
+        }];
+    } else {
+        if(!self.task.running)self.windowsSharesSyncPending=NO;
+        BOOL qOK=self.task.running?ok:NO;
+        NSString *qErr=self.task.running?err:@"VM not running";
+        for(void (^cb)(BOOL, NSString *_Nullable) in queued)cb(qOK,qErr);
+    }
+}
+- (void)syncWindowsSharedFoldersWithCompletion:(void (^_Nullable)(BOOL ok,NSString *_Nullable err))completion {
+    if(!self.machine.windowsGuest||!self.task.running) {
+        self.windowsSharesSyncInFlight=NO;
+        self.windowsSharesSyncPending=NO;
+        [self finishPendingSharesSyncCompletionsWithOK:NO error:@"VM not running"];
+        if(completion)completion(NO,@"VM not running");
+        return;
+    }
+    if(self.windowsSharesSyncInFlight) {
+        self.windowsSharesSyncPending=YES;
+        if(completion) {
+            if(!self.pendingSharesSyncCompletions)self.pendingSharesSyncCompletions=[NSMutableArray array];
+            [self.pendingSharesSyncCompletions addObject:[completion copy]];
+        }
+        return;
+    }
+    NSDictionary *config=self.machine.editableConfiguration;
+    NSArray *folders=[config[@"SharedFolders"] isKindOfClass:NSArray.class]?config[@"SharedFolders"]:@[];
+    __weak VIMSession *weakSelf=self;
+
+    void (^syncWebDAV)(void)=^{
+        VIMSession *s=weakSelf;
+        if(!s){if(completion)completion(NO,@"VM not running");return;}
+        if(!s.task.running) {
+            [s completeCurrentSharesSyncWithOK:NO error:@"VM not running" completion:completion];
+            return;
+        }
+        NSDictionary *wdCfg=s.machine.editableConfiguration;
+        NSArray *wdFolders=[wdCfg[@"SharedFolders"] isKindOfClass:NSArray.class]?wdCfg[@"SharedFolders"]:@[];
+        NSString *backend=VIMWindowsSharedFolderBackend(s.machine.guest,wdCfg);
+        if([backend isEqual:@"virtiofs"]) {
+            s.sharedFolderServer.folders=@[];
+            s.windowsSharesSyncPending=NO;
+            [s completeCurrentSharesSyncWithOK:NO error:@"VirtIO-FS is unavailable and WebDAV fallback is disabled." completion:completion];
+            return;
+        }
+        s.sharedFolderServer.folders=wdFolders;
+        BOOL enabled=wdFolders.count>0&&s.sharedFolderServer.port>0&&s.networkLinkConnected&&[VIMNetworkMode(s.machine.configuration) isEqual:@"shared"];
+        NSString *url=enabled?[NSString stringWithFormat:@"http://10.0.2.2:%u/",s.sharedFolderServer.port]:nil;
+        if(!s.windowsAgent.isConnected) {
             s.windowsSharesSyncInFlight=NO;
+            s.windowsSharesSyncPending=YES;
+            [s finishPendingSharesSyncCompletionsWithOK:NO error:@"Guest Agent not connected"];
+            if(completion)completion(NO,@"Guest Agent not connected");
+            return;
+        }
+        s.windowsSharesSyncPending=NO;
+        s.windowsSharesSyncInFlight=YES;
+        [s.windowsSharesRetryTimer invalidate];s.windowsSharesRetryTimer=nil;
+        [s.windowsAgent syncSharedFoldersURL:url enabled:enabled completion:^(BOOL ok,NSString *err){
+            VIMSession *live=weakSelf;
+            if(!live){if(completion)completion(ok,err);return;}
             if(ok) {
-                s.windowsSharesRetryCount=0;
-                s.windowsSharesLastError=nil;
-                if(s.windowsSharesSyncPending)[s syncWindowsSharedFoldersWithCompletion:nil];
+                live.windowsSharesRetryCount=0;
+                live.windowsSharesLastError=nil;
             } else {
-                s.windowsSharesLastError=err;
-                [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Shared folders sync failed (attempt %lu): %@\n",(unsigned long)(s.windowsSharesRetryCount+1),err?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
-                if(enabled&&s.windowsSharesRetryCount<4&&s.task.running&&s.windowsAgent.isConnected) {
-                    s.windowsSharesRetryCount++;
-                    NSTimeInterval backoff=3.0*(double)(1UL<<(s.windowsSharesRetryCount-1));
-                    s.windowsSharesRetryTimer=[NSTimer scheduledTimerWithTimeInterval:backoff repeats:NO block:^(NSTimer *timer){
-                        VIMSession *live=weakSelf;
-                        if(!live)return;
-                        live.windowsSharesRetryTimer=nil;
-                        if(live.task.running&&live.windowsAgent.isConnected&&!live.windowsSharesSyncInFlight)
-                            [live syncWindowsSharedFoldersWithCompletion:nil];
+                live.windowsSharesLastError=err;
+                [live.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Shared folders sync failed (attempt %lu): %@\n",(unsigned long)(live.windowsSharesRetryCount+1),err?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+                if(!live.windowsSharesSyncPending&&enabled&&live.windowsSharesRetryCount<4&&live.task.running&&live.windowsAgent.isConnected) {
+                    live.windowsSharesRetryCount++;
+                    NSTimeInterval backoff=3.0*(double)(1UL<<(live.windowsSharesRetryCount-1));
+                    live.windowsSharesRetryTimer=[NSTimer scheduledTimerWithTimeInterval:backoff repeats:NO block:^(NSTimer *timer){
+                        (void)timer;
+                        VIMSession *retryS=weakSelf;
+                        if(!retryS)return;
+                        retryS.windowsSharesRetryTimer=nil;
+                        if(retryS.task.running&&retryS.windowsAgent.isConnected&&!retryS.windowsSharesSyncInFlight)
+                            [retryS syncWindowsSharedFoldersWithCompletion:nil];
                     }];
                 }
             }
+            [live completeCurrentSharesSyncWithOK:ok error:err completion:completion];
+        }];
+    };
+
+    if(!self.virtioFsDeviceAttached) {
+        syncWebDAV();
+        return;
+    }
+
+    // Strict QMP-first -> COM2 ordering for 0 <-> N VirtIO-FS updates.
+    NSError *writeErr=nil;
+    [self writeVirtioFSSharesJSONForFolders:folders error:&writeErr];
+    NSArray *qmpShares=[self qmpVirtioFSSharesPayloadFromConfigFolders:folders];
+    self.windowsSharesSyncPending=NO;
+    self.windowsSharesSyncInFlight=YES;
+    [self.windowsSharesRetryTimer invalidate];self.windowsSharesRetryTimer=nil;
+    [self.control execute:@"virtiofs-update-shares" arguments:@{@"id":@"vag_virtiofs0",@"shares":qmpShares} completion:^(id result,NSError *qmpErr){
+        VIMSession *s=weakSelf;
+        if(!s){if(completion)completion(NO,@"VM not running");return;}
+        if(!s.task.running) {
+            [s completeCurrentSharesSyncWithOK:NO error:@"VM not running" completion:completion];
+            return;
         }
-        if(completion)completion(ok,err);
+        if(qmpErr) {
+            s.windowsSharesLastError=qmpErr.localizedDescription;
+            [s.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] QMP virtiofs-update-shares failed: %@\n",qmpErr.localizedDescription?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [s completeCurrentSharesSyncWithOK:NO error:qmpErr.localizedDescription completion:completion];
+            return;
+        }
+        if([result isKindOfClass:NSDictionary.class]&&[result[@"generation"] isKindOfClass:NSNumber.class]) {
+            s.virtioFsSharesGeneration=[result[@"generation"] unsignedLongLongValue];
+        } else {
+            s.virtioFsSharesGeneration++;
+        }
+        [s evaluateVirtioFSStateAndBanners];
+        NSString *transport=[s effectiveSharedFolderTransport];
+        if([transport isEqual:@"webdav"]) {
+            s.windowsSharesSyncInFlight=NO;
+            syncWebDAV();
+            return;
+        }
+        s.sharedFolderServer.folders=@[];
+        if(!s.windowsAgent.isConnected) {
+            if(s.windowsSharesSyncPending) {
+                [s completeCurrentSharesSyncWithOK:YES error:nil completion:completion];
+            } else {
+                s.windowsSharesSyncInFlight=NO;
+                s.windowsSharesSyncPending=YES;
+                [s finishPendingSharesSyncCompletionsWithOK:YES error:nil];
+                if(completion)completion(YES,nil);
+            }
+            return;
+        }
+        uint64_t gen=s.virtioFsSharesGeneration;
+        [s.windowsAgent notifyVirtioFSSharesUpdatedWithGeneration:gen count:qmpShares.count completion:^(BOOL ok,NSString *state,NSString *reason,NSInteger shareCount,NSString *err){
+            (void)state;(void)reason;(void)shareCount;
+            VIMSession *live=weakSelf;
+            if(!live){if(completion)completion(ok,err);return;}
+            if(ok) {
+                live.windowsSharesRetryCount=0;
+                live.windowsSharesLastError=nil;
+                [live evaluateVirtioFSStateAndBanners];
+            } else {
+                live.windowsSharesLastError=err;
+            }
+            [live completeCurrentSharesSyncWithOK:ok error:err completion:completion];
+        }];
     }];
 }
 - (VIMTransferHUDView *)ensureTransferHUD {
@@ -7581,7 +8198,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(!error){session.networkLinkConnected=connected;if(!connected)session.guestIPAddresses=nil;
             [NSNotificationCenter.defaultCenter postNotificationName:@"VIMNetworkChanged" object:machine];
             if(connected)[session refreshGuestStatus];
-            if(session.machine.windowsGuest) {
+            if(session.machine.windowsGuest&&![[session effectiveSharedFolderTransport] isEqual:@"virtiofs"]) {
                 session.windowsSharesRetryCount=0;
                 [session.windowsSharesRetryTimer invalidate];session.windowsSharesRetryTimer=nil;
                 session.windowsSharesLastError=nil;
@@ -8156,6 +8773,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self stopBootMenuKeyInjection];
     [self.clockSyncTimer invalidate];self.clockSyncTimer=nil;
     [self.windowsSharesRetryTimer invalidate];self.windowsSharesRetryTimer=nil;
+    [self.virtioFsFallbackTimer invalidate];self.virtioFsFallbackTimer=nil;
+    self.virtioFsFallbackActive=NO;self.virtioFsDeviceAttached=NO;self.virtioFsSharesGeneration=0;
+    self.launchedWindowsVRAMMiB=0;
+    self.windowsKB4474419BannerDismissed=NO;self.windowsUpdatesInstallInFlight=NO;
+    self.pendingGuestToolsVirtioFsAutoMountTriggered=NO;
+    [self.windowsUpdatesDownloadHandle cancel];self.windowsUpdatesDownloadHandle=nil;
+    if(self.ephemeralUpdatesISOPath.length)[NSFileManager.defaultManager removeItemAtPath:self.ephemeralUpdatesISOPath error:nil];
+    self.ephemeralUpdatesISOPath=nil;self.ephemeralUpdatesSlot=NSNotFound;
     self.windowsSharesRetryCount=0;self.windowsSharesLastError=nil;
     [self.windowsGuestToolsPromptTimer invalidate];self.windowsGuestToolsPromptTimer=nil;
     self.windowsGuestToolsBannerDismissed=NO;
@@ -8193,7 +8818,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.sharedFolderServer stop];self.sharedFolderServer=nil;
     self.windowsAgent.devRpcAllowed=NO;
     [self.windowsAgent stop];self.windowsAgent=nil;
-    self.windowsSharesSyncPending=NO;self.windowsSharesSyncInFlight=NO;self.windowsToolsUpdateChecked=NO;
+    self.windowsSharesSyncPending=NO;self.windowsSharesSyncInFlight=NO;
+    [self finishPendingSharesSyncCompletionsWithOK:NO error:@"VM stopped"];
+    self.windowsToolsUpdateChecked=NO;
     self.windowsToolsCheckedVersion=nil;self.windowsToolsUpdateAlertedSignature=nil;
     [self.clipboard stop];self.clipboard=nil;self.clipboardPending=NO;self.clipboardConfiguredBoot=nil;
     [self.powerBridge stop];self.powerBridge=nil;self.powerConfiguredBoot=nil;self.powerRetryAfter=nil;
@@ -8834,7 +9461,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             NSString *gpuName=[activeBackend isEqual:@"d3dmetal"]
                 ?@"Neptune VirtIO-GPU (D3DMetal)"
                 :@"Neptune VirtIO-GPU (DXMT)";
-            self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu-neptune-detail", @"%@ · D3D8–D3D11 / Aero Glass · 2 GB VRAM"),gpuName];
+            NSUInteger vramGiB=(self.launchedWindowsVRAMMiB?:VIMWindowsEffectiveVRAMMiB(self.machine.guest,self.machine.configuration))/1024;
+            self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu-neptune-detail-vram", @"%@ · D3D8–D3D11 / Aero Glass · %lu GB VRAM"),gpuName,(unsigned long)vramGiB];
         }
     } else {
         NSString *gpuName=self.machine.preMetalGuest?@"OpenGL":@"Apple Metal PVG";

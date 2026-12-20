@@ -65,13 +65,15 @@ set "IMP_BODY=%TEMP%\vag_setup_x86.imp"
 set "CHECK_BIN=%OUT_EXE%"
 dumpbin /nologo /imports "%OUT_EXE%" > "%IMP_RAW%"
 if errorlevel 1 (
-  del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
+  if defined IMP_RAW if exist "%IMP_RAW%" del /f /q "%IMP_RAW%" >nul 2>&1
+  if defined IMP_BODY if exist "%IMP_BODY%" del /f /q "%IMP_BODY%" >nul 2>&1
   echo error: dumpbin /imports failed for %OUT_EXE%
   exit /b 1
 )
 findstr /V /B /C:"Dump of file " "%IMP_RAW%" > "%IMP_BODY%"
 if errorlevel 1 (
-  del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
+  if defined IMP_RAW if exist "%IMP_RAW%" del /f /q "%IMP_RAW%" >nul 2>&1
+  if defined IMP_BODY if exist "%IMP_BODY%" del /f /q "%IMP_BODY%" >nul 2>&1
   echo error: failed to extract import table body for %OUT_EXE%
   exit /b 1
 )
@@ -81,7 +83,8 @@ call :check_forbidden "OneCore mincore WindowsApp WakeByAddress WaitOnAddress Cr
 call :check_forbidden "GetSystemTimePreciseAsFileTime DiscardVirtualMemory VirtualAlloc2 SetThreadDescription" || goto :imp_fail
 call :check_forbidden "AddDllDirectory RemoveDllDirectory SetDefaultDllDirectories" || goto :imp_fail
 call :check_forbidden "TryAcquireSRWLockExclusive InitializeCriticalSectionEx GetTickCount64" || goto :imp_fail
-del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
+if defined IMP_RAW if exist "%IMP_RAW%" del /f /q "%IMP_RAW%" >nul 2>&1
+if defined IMP_BODY if exist "%IMP_BODY%" del /f /q "%IMP_BODY%" >nul 2>&1
 
 set "PE_VALIDATOR=%REPO%\Source\scripts\win7_pe_validation.py"
 set "PY_CMD="
@@ -101,7 +104,8 @@ echo SETUP_BUILD_OK
 exit /b 0
 
 :imp_fail
-del /f /q "%IMP_RAW%" "%IMP_BODY%" >nul 2>&1
+if defined IMP_RAW if exist "%IMP_RAW%" del /f /q "%IMP_RAW%" >nul 2>&1
+if defined IMP_BODY if exist "%IMP_BODY%" del /f /q "%IMP_BODY%" >nul 2>&1
 exit /b 1
 
 :check_forbidden

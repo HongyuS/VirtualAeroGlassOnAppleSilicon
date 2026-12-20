@@ -71,7 +71,7 @@ if defined ARGS (
     "%SYSNATIVE%\cscript.exe" //nologo "%ELEV_VBS%" "%SELF%"
 )
 set "ELEV_RC=%errorlevel%"
-del /f /q "%ELEV_VBS%" >nul 2>&1
+if defined ELEV_VBS if exist "%ELEV_VBS%" del /f /q "%ELEV_VBS%" >nul 2>&1
 if not "%ELEV_RC%"=="0" (
     echo ERROR: Automatic elevation failed ^(exit code %ELEV_RC%^).
     echo Please right-click InstallTools.bat and select "Run as administrator".
@@ -159,7 +159,7 @@ goto :have_nt_version
 if not defined WIN_MINOR_DEC set "WIN_MINOR_DEC=0"
 set "WIN_VER=%WIN_MAJOR_DEC%.%WIN_MINOR_DEC%"
 :have_nt_version
-del /f /q "%REG_OUT%" >nul 2>&1
+if defined REG_OUT if exist "%REG_OUT%" del /f /q "%REG_OUT%" >nul 2>&1
 if not defined WIN_MAJOR_DEC set "WIN_MAJOR_DEC=0"
 if not defined WIN_MINOR_DEC set "WIN_MINOR_DEC=0"
 if not defined WIN_BUILD_DEC set "WIN_BUILD_DEC=0"
@@ -210,6 +210,14 @@ if /I "%ARCH%"=="x86" (
 )
 echo Target architecture: %ARCH% ^(Windows NT %WIN_VER%.%WIN_BUILD_DEC%^)
 >> "%INSTALL_LOG%" echo Target architecture: %ARCH%
+set "VIOFS_INF="
+if %WIN_BUILD_DEC% GEQ 7601 (
+    if "%WIN_VER%"=="6.1" (
+        if exist "%ROOT%drivers\viofs-win7-%ARCH%\viofs.inf" set "VIOFS_INF=%ROOT%drivers\viofs-win7-%ARCH%\viofs.inf"
+    ) else (
+        if exist "%ROOT%drivers\viofs-modern-%ARCH%\viofs.inf" set "VIOFS_INF=%ROOT%drivers\viofs-modern-%ARCH%\viofs.inf"
+    )
+)
 set "SKIP_DRIVER=%NODRIVER%"
 if not defined DRV_INF set "SKIP_DRIVER=1"
 
@@ -310,12 +318,12 @@ set "BCDRC=%errorlevel%"
 type "%BCD_OUT%" >> "%INSTALL_LOG%" 2>nul
 if not "%BCDRC%"=="0" (
     type "%BCD_OUT%" 2>nul
-    del /f /q "%BCD_OUT%" >nul 2>&1
+    if defined BCD_OUT if exist "%BCD_OUT%" del /f /q "%BCD_OUT%" >nul 2>&1
     echo ERROR: bcdedit /set testsigning on failed ^(exit code %BCDRC%^).
     >> "%INSTALL_LOG%" echo ERROR: bcdedit /set testsigning on failed ^(exit code %BCDRC%^).
     goto :fail
 )
-del /f /q "%BCD_OUT%" >nul 2>&1
+if defined BCD_OUT if exist "%BCD_OUT%" del /f /q "%BCD_OUT%" >nul 2>&1
 if "%TESTSIGNING_ACTIVE%"=="1" (
     echo       Test-signing mode is already active for this boot.
     >> "%INSTALL_LOG%" echo [OK] Test-signing already active
@@ -333,7 +341,7 @@ set "PNPRC=%errorlevel%"
 type "%PNP_OUT%" 2>nul
 >> "%INSTALL_LOG%" echo --- pnputil -i -a "%DRV_INF%" ^(exit code %PNPRC%^) ---
 type "%PNP_OUT%" >> "%INSTALL_LOG%" 2>nul
-del /f /q "%PNP_OUT%" >nul 2>&1
+if defined PNP_OUT if exist "%PNP_OUT%" del /f /q "%PNP_OUT%" >nul 2>&1
 if "%PNPRC%"=="3010" set "NEEDS_REBOOT=1"
 if not "%PNPRC%"=="0" if not "%PNPRC%"=="3010" if not "%PNPRC%"=="259" (
     call :log_setupapi_tail
@@ -355,6 +363,8 @@ if not "%VERIFY_RC%"=="0" if not "%VERIFY_RC%"=="2" (
     goto :fail
 )
 >> "%INSTALL_LOG%" echo [OK] Verified viogpu3d driver installation ^(pnputil exit code %PNPRC%, verify exit code %VERIFY_RC%^)
+
+if defined VIOFS_INF if exist "%VIOFS_INF%" call :install_viofs_driver "%VIOFS_INF%" "%ARCH%"
 goto :after_driver_steps
 
 :skip_driver_steps
@@ -442,6 +452,13 @@ if errorlevel 1 (
     echo       Registered on-demand elevated task VAGApplyTLSFix.
 )
 
+call :register_system_task "VAGInstallUpdates" "%AGENT_DIR%\vag-agent.exe" "--install-updates" "PT30M"
+if errorlevel 1 (
+    echo       [WARN] Could not register on-demand VAGInstallUpdates task; offline Windows update repair may require Administrator privileges.
+) else (
+    echo       Registered on-demand elevated task VAGInstallUpdates.
+)
+
 :after_tasks
 
 "%SYSNATIVE%\sc.exe" query VAGPreLogonDPI >nul 2>&1
@@ -455,6 +472,17 @@ if errorlevel 1 (
     echo       [WARN] Could not register VAGPreLogonDPI boot service; pre-logon DPI sync will fall back to interactive agent.
 ) else (
     echo       Registered early-boot service VAGPreLogonDPI.
+)
+
+set "VIRTIOFS_SRC=%ROOT%tools\virtiofs-%ARCH%\virtiofs.exe"
+set "WINFSP_MSI="
+if exist "%ROOT%redist\winfsp-*.msi" (
+    for %%M in ("%ROOT%redist\winfsp-*.msi") do (
+        if not defined WINFSP_MSI set "WINFSP_MSI=%%~fM"
+    )
+)
+if %WIN_BUILD_DEC% GEQ 7601 if defined WINFSP_MSI if exist "%VIRTIOFS_SRC%" (
+    call :install_virtiofs_stack "%WINFSP_MSI%" "%VIRTIOFS_SRC%" "%AGENT_DIR%" "%WIN_VER%" "%WIN_BUILD_DEC%"
 )
 
 if "%ENABLE_DEV_HARNESS%"=="1" (
@@ -595,11 +623,11 @@ if not "%CF_RC%"=="0" (
     type "%CF_OUT%" 2>nul
     >> "%INSTALL_LOG%" echo ERROR: Failed to import "%CF_NAME%" into LocalMachine\%CF_STORE% store ^(exit code %CF_RC%^).
     type "%CF_OUT%" >> "%INSTALL_LOG%" 2>nul
-    del /f /q "%CF_OUT%" >nul 2>&1
+    if defined CF_OUT if exist "%CF_OUT%" del /f /q "%CF_OUT%" >nul 2>&1
     endlocal & exit /b %CF_RC%
 )
 >> "%INSTALL_LOG%" echo   Imported %CF_NAME% into LocalMachine\%CF_STORE%
-del /f /q "%CF_OUT%" >nul 2>&1
+if defined CF_OUT if exist "%CF_OUT%" del /f /q "%CF_OUT%" >nul 2>&1
 endlocal & exit /b 0
 
 :import_cert_dir
@@ -872,7 +900,8 @@ set "V_OUT=%TEMP%\vag_verify_drv_%RANDOM%_%RANDOM%.log"
 set "V_RC=%errorlevel%"
 type "%V_OUT%" 2>nul
 type "%V_OUT%" >> "%INSTALL_LOG%" 2>nul
-del /f /q "%V_VBS%" "%V_OUT%" >nul 2>&1
+if defined V_VBS if exist "%V_VBS%" del /f /q "%V_VBS%" >nul 2>&1
+if defined V_OUT if exist "%V_OUT%" del /f /q "%V_OUT%" >nul 2>&1
 endlocal & exit /b %V_RC%
 
 :log_setupapi_tail
@@ -939,7 +968,7 @@ set "T_VBS=%TEMP%\vag_setupapi_tail_%RANDOM%_%RANDOM%.vbs"
 >> "%T_VBS%" echo   End If
 >> "%T_VBS%" echo Next
 "%SYSNATIVE%\cscript.exe" //nologo "%T_VBS%" "%SETUPAPI_LOG%" >> "%INSTALL_LOG%" 2>nul
-del /f /q "%T_VBS%" >nul 2>&1
+if defined T_VBS if exist "%T_VBS%" del /f /q "%T_VBS%" >nul 2>&1
 endlocal & exit /b 0
 
 :register_logon_task
@@ -991,7 +1020,7 @@ set "TASK_VBS=%TEMP%\vag_logon_task_%RANDOM%_%RANDOM%.vbs"
 >> "%TASK_VBS%" echo WScript.Quit 0
 "%SYSNATIVE%\cscript.exe" //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TRUNLEVEL%" "%TLIMIT%" "%TALLUSERS%" >nul 2>&1
 set "TASK_RC=%errorlevel%"
-del /f /q "%TASK_VBS%" >nul 2>&1
+if defined TASK_VBS if exist "%TASK_VBS%" del /f /q "%TASK_VBS%" >nul 2>&1
 endlocal & exit /b %TASK_RC%
 
 :register_system_task
@@ -1031,8 +1060,156 @@ set "TASK_VBS=%TEMP%\vag_task_%RANDOM%_%RANDOM%.vbs"
 >> "%TASK_VBS%" echo WScript.Quit 0
 "%SYSNATIVE%\cscript.exe" //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TLIMIT%" >nul 2>&1
 set "TASK_RC=%errorlevel%"
-del /f /q "%TASK_VBS%" >nul 2>&1
+if defined TASK_VBS if exist "%TASK_VBS%" del /f /q "%TASK_VBS%" >nul 2>&1
 endlocal & exit /b %TASK_RC%
+
+:install_viofs_driver
+setlocal
+set "VF_INF=%~1"
+set "VF_ARCH=%~2"
+set "VF_NEED_REBOOT=0"
+echo       Installing VirtIO-FS kernel driver ^(%VF_ARCH%^)...
+set "VIOFS_PNP_OUT=%TEMP%\vag_pnputil_viofs_%RANDOM%_%RANDOM%.log"
+"%SYSNATIVE%\pnputil.exe" -i -a "%VF_INF%" > "%VIOFS_PNP_OUT%" 2>&1
+set "VIOFS_PNPRC=%errorlevel%"
+>> "%INSTALL_LOG%" echo --- pnputil -i -a "%VF_INF%" ^(exit code %VIOFS_PNPRC%^) ---
+if defined VIOFS_PNP_OUT if exist "%VIOFS_PNP_OUT%" type "%VIOFS_PNP_OUT%" >> "%INSTALL_LOG%" 2>nul
+if defined VIOFS_PNP_OUT if exist "%VIOFS_PNP_OUT%" del /f /q "%VIOFS_PNP_OUT%" >nul 2>&1
+if "%VIOFS_PNPRC%"=="3010" set "VF_NEED_REBOOT=1"
+if "%VIOFS_PNPRC%"=="0" (
+    echo       Installed VirtIO-FS driver ^(viofs.sys^).
+) else if "%VIOFS_PNPRC%"=="3010" (
+    echo       Installed VirtIO-FS driver ^(reboot required^).
+) else if "%VIOFS_PNPRC%"=="259" (
+    echo       VirtIO-FS driver already up to date in Driver Store.
+) else (
+    echo       [WARN] VirtIO-FS driver pnputil returned exit code %VIOFS_PNPRC% ^(WebDAV fallback remains available^).
+)
+if "%VF_NEED_REBOOT%"=="1" (
+    endlocal & set "NEEDS_REBOOT=1" & exit /b 0
+)
+endlocal & exit /b 0
+
+:check_kb4474419_active
+setlocal
+set "KB_VBS=%TEMP%\vag_kb4474419_%RANDOM%_%RANDOM%.vbs"
+> "%KB_VBS%" echo Option Explicit
+>> "%KB_VBS%" echo Dim fso, reg, sysnative, keys, k, stVal, hasCbs, ciVer, wtVer
+>> "%KB_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
+>> "%KB_VBS%" echo sysnative = WScript.Arguments(0)
+>> "%KB_VBS%" echo Function ParseQuad(s)
+>> "%KB_VBS%" echo   Dim t, parts, i, res(3)
+>> "%KB_VBS%" echo   t = Trim(CStr(s))
+>> "%KB_VBS%" echo   parts = Split(t, ".")
+>> "%KB_VBS%" echo   If UBound(parts) ^< 3 Then ParseQuad = Empty : Exit Function
+>> "%KB_VBS%" echo   For i = 0 To 3
+>> "%KB_VBS%" echo     If Not IsNumeric(parts(i)) Then ParseQuad = Empty : Exit Function
+>> "%KB_VBS%" echo     res(i) = CDbl(parts(i))
+>> "%KB_VBS%" echo   Next
+>> "%KB_VBS%" echo   ParseQuad = res
+>> "%KB_VBS%" echo End Function
+>> "%KB_VBS%" echo Function VersionAtLeast(verStr, a, b, c, d)
+>> "%KB_VBS%" echo   Dim q, target, i
+>> "%KB_VBS%" echo   q = ParseQuad(verStr)
+>> "%KB_VBS%" echo   If Not IsArray(q) Then VersionAtLeast = False : Exit Function
+>> "%KB_VBS%" echo   target = Array(CDbl(a), CDbl(b), CDbl(c), CDbl(d))
+>> "%KB_VBS%" echo   For i = 0 To 3
+>> "%KB_VBS%" echo     If q(i) ^< target(i) Then VersionAtLeast = False : Exit Function
+>> "%KB_VBS%" echo     If q(i) ^> target(i) Then VersionAtLeast = True : Exit Function
+>> "%KB_VBS%" echo   Next
+>> "%KB_VBS%" echo   VersionAtLeast = True
+>> "%KB_VBS%" echo End Function
+>> "%KB_VBS%" echo hasCbs = False
+>> "%KB_VBS%" echo On Error Resume Next
+>> "%KB_VBS%" echo Set reg = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
+>> "%KB_VBS%" echo If Err.Number = 0 Then
+>> "%KB_VBS%" echo   If reg.EnumKey(^&H80000002, "SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages", keys) = 0 Then
+>> "%KB_VBS%" echo     If IsArray(keys) Then
+>> "%KB_VBS%" echo       For Each k In keys
+>> "%KB_VBS%" echo         If InStr(1, LCase(CStr(k)), "kb4474419", 1) ^> 0 Then
+>> "%KB_VBS%" echo           stVal = 0
+>> "%KB_VBS%" echo           If reg.GetDWORDValue(^&H80000002, "SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages\" ^& k, "CurrentState", stVal) = 0 Then
+>> "%KB_VBS%" echo             If CLng(stVal) = 112 Then hasCbs = True : Exit For
+>> "%KB_VBS%" echo           End If
+>> "%KB_VBS%" echo         End If
+>> "%KB_VBS%" echo       Next
+>> "%KB_VBS%" echo     End If
+>> "%KB_VBS%" echo   End If
+>> "%KB_VBS%" echo End If
+>> "%KB_VBS%" echo ciVer = "" : wtVer = ""
+>> "%KB_VBS%" echo If fso.FileExists(sysnative ^& "\ci.dll") Then ciVer = fso.GetFileVersion(sysnative ^& "\ci.dll")
+>> "%KB_VBS%" echo If fso.FileExists(sysnative ^& "\wintrust.dll") Then wtVer = fso.GetFileVersion(sysnative ^& "\wintrust.dll")
+>> "%KB_VBS%" echo If hasCbs And VersionAtLeast(ciVer, 6, 1, 7601, 24158) And VersionAtLeast(wtVer, 6, 1, 7601, 24382) Then
+>> "%KB_VBS%" echo   WScript.Quit 0
+>> "%KB_VBS%" echo Else
+>> "%KB_VBS%" echo   WScript.Quit 1
+>> "%KB_VBS%" echo End If
+rem Pass %SystemRoot%\System32 (NOT %SYSNATIVE%) because %SYSNATIVE%\cscript.exe is already native-arch and Sysnative does not exist inside a native 64-bit process.
+"%SYSNATIVE%\cscript.exe" //nologo "%KB_VBS%" "%SystemRoot%\System32" >nul 2>&1
+set "KB_RC=%errorlevel%"
+if defined KB_VBS if exist "%KB_VBS%" del /f /q "%KB_VBS%" >nul 2>&1
+endlocal & exit /b %KB_RC%
+
+:install_virtiofs_stack
+setlocal
+set "VF_MSI=%~1"
+set "VF_EXE_SRC=%~2"
+set "VF_AGENT_DIR=%~3"
+set "VF_WIN_VER=%~4"
+set "VF_BUILD=%~5"
+set "VF_NEED_REBOOT=0"
+
+if "%VF_WIN_VER%"=="6.1" (
+    call :check_kb4474419_active
+    if errorlevel 1 (
+        echo       [NOTE] Skipping WinFsp / VirtIO-FS service on Win7 SP1: KB4474419 ^(SHA-2^) is not active yet ^(WebDAV fallback active^).
+        >> "%INSTALL_LOG%" echo [NOTE] Skipped WinFsp / VirtioFsSvc on Win7 SP1: KB4474419 not active
+        endlocal & exit /b 0
+    )
+)
+
+echo       Installing WinFsp Core runtime ^(unmodified official MSI^)...
+"%SYSNATIVE%\msiexec.exe" /i "%VF_MSI%" /qn /norestart >nul 2>&1
+set "MSI_RC=%errorlevel%"
+>> "%INSTALL_LOG%" echo [OK] WinFsp MSI install returned exit code %MSI_RC%
+if "%MSI_RC%"=="3010" set "VF_NEED_REBOOT=1"
+if "%MSI_RC%"=="1641" set "VF_NEED_REBOOT=1"
+if not "%MSI_RC%"=="0" if not "%MSI_RC%"=="3010" if not "%MSI_RC%"=="1641" if not "%MSI_RC%"=="1638" (
+    echo       [WARN] WinFsp MSI installation returned exit code %MSI_RC% ^(WebDAV fallback remains available^).
+    >> "%INSTALL_LOG%" echo [WARN] WinFsp MSI failed ^(rc=%MSI_RC%^)
+    endlocal & exit /b 0
+)
+
+"%SYSNATIVE%\sc.exe" stop VirtioFsSvc >nul 2>&1
+"%SYSNATIVE%\taskkill.exe" /F /IM virtiofs.exe >nul 2>&1
+"%SYSNATIVE%\ping.exe" -n 2 127.0.0.1 >nul
+if exist "%VF_AGENT_DIR%\virtiofs.exe" "%SYSNATIVE%\attrib.exe" -R "%VF_AGENT_DIR%\virtiofs.exe" >nul 2>&1
+copy /Y "%VF_EXE_SRC%" "%VF_AGENT_DIR%\virtiofs.exe" >nul
+if errorlevel 1 (
+    echo       [WARN] Failed to copy virtiofs.exe to %VF_AGENT_DIR%.
+    >> "%INSTALL_LOG%" echo [WARN] Failed to copy virtiofs.exe
+    endlocal & exit /b 0
+)
+"%SYSNATIVE%\attrib.exe" -R "%VF_AGENT_DIR%\virtiofs.exe" >nul 2>&1
+
+"%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\VirtIO-FS" /v MountPoint /t REG_SZ /d "\\.\Z:" /f %REG64_FLAG% >nul 2>&1
+"%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\VirtIO-FS" /v FileSystemName /t REG_SZ /d "NTFS" /f %REG64_FLAG% >nul 2>&1
+"%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\VirtIO-FS" /v CaseInsensitive /t REG_DWORD /d 1 /f %REG64_FLAG% >nul 2>&1
+
+"%SYSNATIVE%\sc.exe" query VirtioFsSvc >nul 2>&1
+if errorlevel 1 (
+    "%SYSNATIVE%\sc.exe" create VirtioFsSvc binPath= "\"%VF_AGENT_DIR%\virtiofs.exe\"" start= auto DisplayName= "VirtIO-FS Service" >nul 2>&1
+) else (
+    "%SYSNATIVE%\sc.exe" config VirtioFsSvc binPath= "\"%VF_AGENT_DIR%\virtiofs.exe\"" start= auto DisplayName= "VirtIO-FS Service" >nul 2>&1
+)
+"%SYSNATIVE%\sc.exe" failure VirtioFsSvc reset= 86400 actions= restart/5000/restart/15000/restart/30000 >nul 2>&1
+"%SYSNATIVE%\sc.exe" start VirtioFsSvc >nul 2>&1
+echo       Installed and started VirtIO-FS Service ^(VirtioFsSvc^).
+>> "%INSTALL_LOG%" echo [OK] Installed and started VirtioFsSvc
+if "%VF_NEED_REBOOT%"=="1" (
+    endlocal & set "NEEDS_REBOOT=1" & exit /b 0
+)
+endlocal & exit /b 0
 
 :fail
 echo.

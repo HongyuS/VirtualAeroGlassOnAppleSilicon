@@ -166,6 +166,8 @@ class TestVagCtl(unittest.TestCase):
                 return {"OK": True, "Executed": len(req.get("Steps", [])), "ExitCode": 0}
             if act == "windows-agent-state":
                 return {"Connected": True, "AgentVersion": "2.0", "GuestOS": "Windows 10", "ExitCode": 0}
+            if act == "virtiofs-stats":
+                return {"OK": True, "Stats": {"open-fds": 3, "inodes": 12, "reset": bool(req.get("Reset"))}, "ExitCode": 0}
             if "Executable" in req:
                 return {"OK": True, "ExitCode": 0, "Stdout": "Microsoft Windows [Version 6.1.7601]\n"}
             return {"Error": f"unexpected {req}"}
@@ -211,6 +213,21 @@ class TestVagCtl(unittest.TestCase):
                 rc = vag_ctl.main(["--diag-root", str(self.root), "agent-state"])
             self.assertEqual(rc, 0)
             self.assertTrue(json.loads(buf.getvalue())["Connected"])
+
+            # virtiofs-stats (without and with --reset)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = vag_ctl.main(["--diag-root", str(self.root), "virtiofs-stats"])
+            self.assertEqual(rc, 0)
+            st_res = json.loads(buf.getvalue())
+            self.assertEqual(st_res["Stats"]["open-fds"], 3)
+            self.assertFalse(st_res["Stats"]["reset"])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = vag_ctl.main(["--diag-root", str(self.root), "virtiofs-stats", "--reset"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["Stats"]["reset"])
 
             buf = io.StringIO()
             with redirect_stdout(buf):

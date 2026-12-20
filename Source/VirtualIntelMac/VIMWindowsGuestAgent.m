@@ -83,6 +83,13 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 @property(nonatomic, readwrite) BOOL guestTLS12RegistryEnabled;
 @property(nonatomic, readwrite) BOOL guestKB3140245Present;
 @property(nonatomic, readwrite) BOOL guestKB4019276Present;
+@property(nonatomic, readwrite) BOOL guestKB4474419Present;
+@property(nonatomic, readwrite) BOOL guestKB4490628Present;
+@property(nonatomic, readwrite) BOOL guestUpdatesPending;
+@property(nonatomic, readwrite, copy, nullable) NSString *virtioFsState;
+@property(nonatomic, readwrite, copy, nullable) NSString *virtioFsReason;
+@property(nonatomic, readwrite) NSInteger virtioFsShareCount;
+@property(nonatomic, readwrite, copy, nullable) NSString *sharedFolderTransport;
 @property(nonatomic, readwrite) BOOL guestTLSRebootRequired;
 @property(nonatomic, readwrite, copy, nullable) NSString *guestRootCertBundleVersion;
 @property(nonatomic, readwrite) BOOL guestInstallerRunning;
@@ -115,6 +122,13 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 @property(copy, nullable) void (^pendingRestartCompletion)(BOOL, NSString *_Nullable);
 @property uint64_t restartSeq;
 @property(copy, nullable) void (^pendingMountCompletion)(BOOL, NSString *_Nullable);
+@property(copy, nullable) void (^pendingVirtioFSSyncCompletion)(BOOL, NSString *_Nullable, NSString *_Nullable, NSInteger, NSString *_Nullable);
+@property uint64_t virtioFSSyncSeq;
+@property uint64_t pendingVirtioFSGeneration;
+@property NSUInteger pendingVirtioFSExpectedCount;
+@property(copy, nullable) void (^pendingInstallUpdatesCompletion)(BOOL, BOOL, NSString *_Nullable);
+@property(copy, nullable) NSString *pendingInstallUpdatesID;
+@property uint64_t installUpdatesSeq;
 @property(copy, nullable) void (^pendingClockSyncCompletion)(BOOL, int64_t, NSString *_Nullable);
 @property uint64_t clockSyncSeq;
 @property(copy, nullable) void (^pendingDPICompletion)(BOOL, NSInteger, BOOL, NSString *_Nullable);
@@ -133,6 +147,7 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 - (instancetype)init {
     if ((self = [super init])) {
         _guestIPAddresses = @[];
+        _virtioFsShareCount = -1;
         _clipboardReceiveGraceInterval = 0.30;
         _devRPCTimeoutGraceInterval = VAGDevRPCHostTimeoutGraceSeconds;
         _pendingDrops = [NSMutableDictionary new];
@@ -160,6 +175,13 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         @"GuestTLS12RegistryEnabled": @(self.guestTLS12RegistryEnabled),
         @"GuestKB3140245Present": @(self.guestKB3140245Present),
         @"GuestKB4019276Present": @(self.guestKB4019276Present),
+        @"GuestKB4474419Present": @(self.guestKB4474419Present),
+        @"GuestKB4490628Present": @(self.guestKB4490628Present),
+        @"GuestUpdatesPending": @(self.guestUpdatesPending),
+        @"VirtioFSState": self.virtioFsState ?: @"",
+        @"VirtioFSReason": self.virtioFsReason ?: @"",
+        @"VirtioFSShareCount": @(self.virtioFsShareCount),
+        @"SharedFolderTransport": self.sharedFolderTransport ?: @"",
         @"GuestTLSRebootRequired": @(self.guestTLSRebootRequired),
         @"GuestRootCertBundleVersion": self.guestRootCertBundleVersion ?: @"",
         @"GuestInstallerRunning": @(self.guestInstallerRunning),
@@ -275,6 +297,11 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     self.connected = NO;
     self.awaitingPong = NO;
     self.guestDevRpcEnabled = NO;
+    self.virtioFsState = nil;
+    self.virtioFsReason = nil;
+    self.virtioFsShareCount = -1;
+    self.sharedFolderTransport = nil;
+    self.guestUpdatesPending = NO;
 }
 
 - (void)failAllPendingOperationsWithReason:(NSString *)reason {
@@ -292,6 +319,17 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         void (^cb)(BOOL, NSString *) = self.pendingMountCompletion;
         self.pendingMountCompletion = nil;
         cb(NO, reason);
+    }
+    if (self.pendingVirtioFSSyncCompletion) {
+        void (^cb)(BOOL, NSString *, NSString *, NSInteger, NSString *) = self.pendingVirtioFSSyncCompletion;
+        self.pendingVirtioFSSyncCompletion = nil;
+        cb(NO, self.virtioFsState, self.virtioFsReason, self.virtioFsShareCount, reason);
+    }
+    if (self.pendingInstallUpdatesCompletion) {
+        void (^cb)(BOOL, BOOL, NSString *) = self.pendingInstallUpdatesCompletion;
+        self.pendingInstallUpdatesCompletion = nil;
+        self.pendingInstallUpdatesID = nil;
+        cb(NO, NO, reason);
     }
     if (self.pendingClockSyncCompletion) {
         void (^cb)(BOOL, int64_t, NSString *) = self.pendingClockSyncCompletion;
@@ -526,6 +564,67 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     }
     if (completion) self.pendingMountCompletion = completion;
     [self sendMessage:@{@"type": @"mount-shares", @"url": url ?: @"", @"enabled": @(enabled)}];
+}
+
+- (void)notifyVirtioFSSharesUpdatedWithGeneration:(uint64_t)generation
+                                            count:(NSUInteger)count
+                                       completion:(void (^_Nullable)(BOOL, NSString *_Nullable, NSString *_Nullable, NSInteger, NSString *_Nullable))completion {
+    if (!self.connected) {
+        if (completion) completion(NO, self.virtioFsState, self.virtioFsReason, self.virtioFsShareCount,
+                                   VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    uint64_t seq = ++self.virtioFSSyncSeq;
+    self.pendingVirtioFSGeneration = generation;
+    self.pendingVirtioFSExpectedCount = count;
+    self.pendingVirtioFSSyncCompletion = completion;
+    if (![self sendMessage:@{@"type": @"virtiofs-shares-updated", @"generation": @(generation), @"count": @(count)}]) {
+        self.pendingVirtioFSSyncCompletion = nil;
+        if (completion) completion(NO, self.virtioFsState, self.virtioFsReason, self.virtioFsShareCount,
+                                   VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (completion) {
+        __weak VIMWindowsGuestAgent *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            VIMWindowsGuestAgent *s = weakSelf;
+            if (s && s.virtioFSSyncSeq == seq && s.pendingVirtioFSSyncCompletion) {
+                void (^cb)(BOOL, NSString *, NSString *, NSInteger, NSString *) = s.pendingVirtioFSSyncCompletion;
+                s.pendingVirtioFSSyncCompletion = nil;
+                cb(NO, s.virtioFsState, s.virtioFsReason, s.virtioFsShareCount,
+                   VIMLocalized(@"winagent.virtiofs-sync-timeout", @"Timed out waiting for VirtIO-FS share sync"));
+            }
+        });
+    }
+}
+
+- (void)requestInstallUpdatesWithCompletion:(void (^_Nullable)(BOOL, BOOL, NSString *_Nullable))completion {
+    if (!self.connected) {
+        if (completion) completion(NO, NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    uint64_t seq = ++self.installUpdatesSeq;
+    NSString *reqID = NSUUID.UUID.UUIDString;
+    self.pendingInstallUpdatesID = reqID;
+    self.pendingInstallUpdatesCompletion = completion;
+    if (![self sendMessage:@{@"type": @"install-updates", @"id": reqID}]) {
+        self.pendingInstallUpdatesCompletion = nil;
+        self.pendingInstallUpdatesID = nil;
+        if (completion) completion(NO, NO, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (completion) {
+        __weak VIMWindowsGuestAgent *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            VIMWindowsGuestAgent *s = weakSelf;
+            if (s && s.installUpdatesSeq == seq && s.pendingInstallUpdatesCompletion) {
+                void (^cb)(BOOL, BOOL, NSString *) = s.pendingInstallUpdatesCompletion;
+                s.pendingInstallUpdatesCompletion = nil;
+                s.pendingInstallUpdatesID = nil;
+                cb(NO, NO, VIMLocalized(@"winagent.install-updates-timeout", @"Timed out waiting for Windows updates to finish installing."));
+            }
+        });
+    }
 }
 
 - (void)sendDroppedFiles:(NSArray<NSDictionary *> *)files
@@ -1268,6 +1367,32 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     if ([msg[@"kb4019276Present"] isKindOfClass:NSNumber.class]) {
         self.guestKB4019276Present = [msg[@"kb4019276Present"] boolValue];
     }
+    if ([msg[@"kb4474419Present"] isKindOfClass:NSNumber.class]) {
+        self.guestKB4474419Present = [msg[@"kb4474419Present"] boolValue];
+    }
+    if ([msg[@"kb4490628Present"] isKindOfClass:NSNumber.class]) {
+        self.guestKB4490628Present = [msg[@"kb4490628Present"] boolValue];
+    }
+    if ([msg[@"guestUpdatesPending"] isKindOfClass:NSNumber.class]) {
+        self.guestUpdatesPending = [msg[@"guestUpdatesPending"] boolValue];
+    } else if ([msg[@"updatesPending"] isKindOfClass:NSNumber.class]) {
+        self.guestUpdatesPending = [msg[@"updatesPending"] boolValue];
+    }
+    if ([msg[@"virtioFsState"] isKindOfClass:NSString.class]) {
+        NSString *st = [(NSString *)msg[@"virtioFsState"] lowercaseString];
+        self.virtioFsState = st.length ? st : nil;
+    }
+    if ([msg[@"virtioFsReason"] isKindOfClass:NSString.class]) {
+        NSString *rsn = msg[@"virtioFsReason"];
+        self.virtioFsReason = rsn.length ? rsn : nil;
+    }
+    if ([msg[@"virtioFsShareCount"] isKindOfClass:NSNumber.class]) {
+        self.virtioFsShareCount = [msg[@"virtioFsShareCount"] integerValue];
+    }
+    if ([msg[@"sharedFolderTransport"] isKindOfClass:NSString.class]) {
+        NSString *tr = [(NSString *)msg[@"sharedFolderTransport"] lowercaseString];
+        self.sharedFolderTransport = tr.length ? tr : nil;
+    }
     if ([msg[@"tlsRebootRequired"] isKindOfClass:NSNumber.class]) {
         self.guestTLSRebootRequired = [msg[@"tlsRebootRequired"] boolValue];
     }
@@ -1323,6 +1448,14 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         self.guestIPAddresses = ips;
         self.mountedDrive = [msg[@"mountedDrive"] isKindOfClass:NSString.class] && [msg[@"mountedDrive"] length] ? msg[@"mountedDrive"] : nil;
         [self applyCommonTelemetryFromMessage:msg];
+        if (self.pendingVirtioFSSyncCompletion &&
+            [msg[@"generation"] isKindOfClass:NSNumber.class] &&
+            [msg[@"generation"] unsignedLongLongValue] == self.pendingVirtioFSGeneration) {
+            void (^cb)(BOOL, NSString *, NSString *, NSInteger, NSString *) = self.pendingVirtioFSSyncCompletion;
+            self.pendingVirtioFSSyncCompletion = nil;
+            BOOL ok = [self.virtioFsState isEqualToString:@"active"] || [self.virtioFsState isEqualToString:@"idle"];
+            cb(ok, self.virtioFsState, self.virtioFsReason, self.virtioFsShareCount, ok ? nil : self.virtioFsReason);
+        }
         if (self.statusDidChange) self.statusDidChange();
         return;
     }
@@ -1356,6 +1489,61 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
             void (^cb)(BOOL, NSString *) = self.pendingMountCompletion;
             self.pendingMountCompletion = nil;
             cb(ok, err);
+        }
+        if (self.statusDidChange) self.statusDidChange();
+        return;
+    }
+
+    if ([type isEqualToString:@"virtiofs-shares-updated-result"] ||
+        [type isEqualToString:@"virtiofs-shares-updated-ack"] ||
+        [type isEqualToString:@"virtiofs-sync-result"]) {
+        BOOL hasGen = [msg[@"generation"] isKindOfClass:NSNumber.class];
+        uint64_t replyGen = hasGen ? [msg[@"generation"] unsignedLongLongValue] : 0;
+        if (hasGen && self.pendingVirtioFSGeneration > 0 && replyGen < self.pendingVirtioFSGeneration) {
+            return;
+        }
+        BOOL ok = [msg[@"ok"] isKindOfClass:NSNumber.class] ? [msg[@"ok"] boolValue] : YES;
+        [self applyCommonTelemetryFromMessage:msg];
+        if ([msg[@"state"] isKindOfClass:NSString.class] && [msg[@"state"] length]) {
+            self.virtioFsState = [(NSString *)msg[@"state"] lowercaseString];
+        }
+        if ([msg[@"reason"] isKindOfClass:NSString.class]) {
+            NSString *r = msg[@"reason"];
+            self.virtioFsReason = r.length ? r : nil;
+        }
+        if ([msg[@"shareCount"] isKindOfClass:NSNumber.class]) {
+            self.virtioFsShareCount = [msg[@"shareCount"] integerValue];
+        }
+        if ([self.virtioFsState isEqualToString:@"active"]) {
+            NSString *drive = [msg[@"drive"] isKindOfClass:NSString.class] && [msg[@"drive"] length] ? msg[@"drive"] : @"Z:";
+            self.mountedDrive = drive;
+        } else if ([self.virtioFsState isEqualToString:@"idle"]) {
+            self.mountedDrive = nil;
+        }
+        NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
+        if (self.pendingVirtioFSSyncCompletion && (!hasGen || replyGen == self.pendingVirtioFSGeneration)) {
+            void (^cb)(BOOL, NSString *, NSString *, NSInteger, NSString *) = self.pendingVirtioFSSyncCompletion;
+            self.pendingVirtioFSSyncCompletion = nil;
+            cb(ok, self.virtioFsState, self.virtioFsReason, self.virtioFsShareCount, err);
+        }
+        if (self.statusDidChange) self.statusDidChange();
+        return;
+    }
+
+    if ([type isEqualToString:@"install-updates-result"]) {
+        NSString *replyID = [msg[@"id"] isKindOfClass:NSString.class] ? msg[@"id"] : nil;
+        if (replyID.length && self.pendingInstallUpdatesID.length && ![replyID isEqualToString:self.pendingInstallUpdatesID]) {
+            return;
+        }
+        BOOL ok = [msg[@"ok"] boolValue];
+        BOOL rebootReq = [msg[@"rebootRequired"] isKindOfClass:NSNumber.class] ? [msg[@"rebootRequired"] boolValue] : ok;
+        NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
+        [self applyCommonTelemetryFromMessage:msg];
+        if (self.pendingInstallUpdatesCompletion) {
+            void (^cb)(BOOL, BOOL, NSString *) = self.pendingInstallUpdatesCompletion;
+            self.pendingInstallUpdatesCompletion = nil;
+            self.pendingInstallUpdatesID = nil;
+            cb(ok, rebootReq, err);
         }
         if (self.statusDidChange) self.statusDidChange();
         return;

@@ -278,6 +278,10 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                 self.assertEqual(pl["DisplayScalingFilter"], "auto")
                 self.assertEqual(pl["DisplayRefreshRate"], exp_hz)
                 self.assertEqual(pl["WindowsGPU"], exp_gpu)
+                self.assertEqual(pl["SharedFolderBackend"], "auto")
+                exp_vram = 4096 if (arch == "x64" and prof.memory_mib >= 8192) else 2048
+                self.assertEqual(pl["WindowsVRAMMiB"], exp_vram)
+                self.assertEqual(prof.capabilities.has_virtiofs, prof.nt_version.build >= 7601)
                 self.assertTrue(pl["ClipboardEnabled"])
                 self.assertTrue(pl["RelativeMouseRawInput"])
                 self.assertTrue(pl["DynamicResolutionEnabled"])
@@ -872,6 +876,15 @@ class TestHardwareGuardsAndAtomicOverwrite(unittest.TestCase):
             r4 = _run_cli("create", "--guest", "win2k", "--arch", "x86", "--disk-gb", "7", "--library", str(tmp_dir))
             self.assertNotEqual(r4.returncode, 0)
             self.assertIn("8..2048", r4.stderr)
+
+            # x86 VRAM > 2048 MiB strictly rejected
+            r5 = _run_cli("create", "--guest", "win7", "--arch", "x86", "--vram-mib", "4096", "--library", str(tmp_dir))
+            self.assertNotEqual(r5.returncode, 0)
+            self.assertIn("2048", r5.stderr)
+
+            # Win7 RTM (7600) lacks has_virtiofs while Win7 SP1 (7601) has it
+            self.assertFalse(cli.default_hardware_profile("win7", "x64", "6.1.7600").capabilities.has_virtiofs)
+            self.assertTrue(cli.default_hardware_profile("win7", "x64", "6.1.7601").capabilities.has_virtiofs)
 
             if QEMU_IMG.is_file():
                 # 8 GiB Win2k VM succeeds!

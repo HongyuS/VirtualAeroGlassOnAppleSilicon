@@ -189,7 +189,8 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
                 BOOL ok=WriteRecord(appInfo,[folder URLByAppendingPathComponent:@"App.plist"],&error);
                 NSArray *keys=@[@"Guest",@"CPUCount",@"MemoryMiB",@"DiskGiB",@"CPUBackend",@"X87Mode",
                     @"DisplayMode",@"RetinaEnabled",@"DisplayScalingFilter",@"DisplayMetalFXSharpness",@"DisplayFSRSharpness",@"DisplayRefreshRate",@"DynamicResolutionEnabled",
-                    @"WindowsGPU",@"NeptuneBackend",
+                    @"WindowsGPU",@"WindowsVRAMMiB",@"NeptuneBackend",
+                    @"SharedFolderBackend",
                     @"NetworkConnected",@"NetworkMode",@"BridgeInterface",@"ModernHTTPSEnabled",
                     @"AudioEnabled",@"AudioOutputDevice",@"AudioInputDevice",
                     @"RelativeMouseRawInput",@"PassPowerStatus",@"ClipboardEnabled",@"GuestToolsFirstRunPromptDismissed",@"SharedFolders"];

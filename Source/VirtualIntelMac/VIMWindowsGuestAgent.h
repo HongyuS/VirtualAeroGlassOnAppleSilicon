@@ -27,6 +27,20 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL guestKB3140245Present;
 /// Whether Windows Vista KB4019276 (or equivalent WinHTTP update) is present.
 @property(nonatomic, readonly) BOOL guestKB4019276Present;
+/// Whether Windows 7 SP1 KB4474419 (SHA-2 kernel code signing) is installed and active (CurrentState=0x70 + ci.dll).
+@property(nonatomic, readonly) BOOL guestKB4474419Present;
+/// Whether Windows 7 SP1 KB4490628 (Servicing Stack Update) is installed and active.
+@property(nonatomic, readonly) BOOL guestKB4490628Present;
+/// YES while an Express or Path-B Windows update install/reboot phase is still pending.
+@property(nonatomic, readonly) BOOL guestUpdatesPending;
+/// 5-state VirtIO-FS lifecycle reported by guest agent: "active", "idle", "starting", "unavailable", "disabled", or nil if unreported.
+@property(nonatomic, readonly, copy, nullable) NSString *virtioFsState;
+/// Diagnostic reason when virtioFsState is "unavailable" (e.g. "missing-kb4474419", "winfsp-not-installed", "drive-letter-conflict").
+@property(nonatomic, readonly, copy, nullable) NSString *virtioFsReason;
+/// Authoritative share count last observed by VirtioFsSvc (-1 if unreported).
+@property(nonatomic, readonly) NSInteger virtioFsShareCount;
+/// Active shared folder transport reported by guest ("virtiofs", "webdav", "none", or nil).
+@property(nonatomic, readonly, copy, nullable) NSString *sharedFolderTransport;
 /// Whether Windows requires a reboot before newly applied TLS 1.2 settings take effect.
 @property(nonatomic, readonly) BOOL guestTLSRebootRequired;
 /// Installed Root CA bundle version digest reported by the guest, or nil if absent.
@@ -70,6 +84,18 @@ NS_ASSUME_NONNULL_BEGIN
 /// Requests an orderly Windows restart via the guest agent (10s timeout).
 - (void)requestRestartWithCompletion:(void (^_Nullable)(BOOL ok, NSString *_Nullable errorMessage))completion;
 - (void)syncSharedFoldersURL:(nullable NSString *)url enabled:(BOOL)enabled completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable errorMessage))completion;
+/// Notifies the guest agent after QMP `virtiofs-update-shares` so VirtioFsSvc synchronizes 0 <-> N mounts.
+- (void)notifyVirtioFSSharesUpdatedWithGeneration:(uint64_t)generation
+                                            count:(NSUInteger)count
+                                       completion:(void (^_Nullable)(BOOL ok,
+                                                                     NSString *_Nullable state,
+                                                                     NSString *_Nullable reason,
+                                                                     NSInteger shareCount,
+                                                                     NSString *_Nullable errorMessage))completion;
+/// Requests elevated offline installation of updates from a mounted pure-MSU `VAG_UPDATES` CD (Path B repair).
+- (void)requestInstallUpdatesWithCompletion:(void (^_Nullable)(BOOL ok,
+                                                               BOOL rebootRequired,
+                                                               NSString *_Nullable errorMessage))completion;
 - (void)sendDroppedFiles:(NSArray<NSDictionary *> *)files
                  baseURL:(NSString *)baseURL
                   dropID:(NSString *)dropID

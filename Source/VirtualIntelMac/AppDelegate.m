@@ -18,6 +18,7 @@
 #import "VIMUSBClient.h"
 #import "VIMNetworkClient.h"
 #import "VIMD3DMetalSetupWindow.h"
+#import "VIMWindowsUpdateCatalog.h"
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <stdint.h>
@@ -65,6 +66,8 @@
 @property (strong) NSButton *removeLibraryButton;
 @property (strong) NSButton *defaultLibraryButton;
 @property (strong) NSButton *hideMenuBarInFullScreenCheckbox;
+@property (strong) NSTextField *windowsUpdatesCacheLabel;
+@property (strong) NSButton *clearWindowsUpdatesCacheButton;
 @property NSTimeInterval activatedAt;
 @property (strong) NSTimer *quitTimer;
 @property (strong) NSButton *updatesCheckbox;
@@ -600,19 +603,86 @@
         hideMenuBar.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]?NSControlStateValueOn:NSControlStateValueOff;
         NSButton *dockClick=[NSButton checkboxWithTitle:VIMLocalized(@"app.dock-click-shows-library", @"Click the Dock icon to show Library") target:self action:@selector(changeDockClickShowsLibrary:)];
         dockClick.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMDockClickShowsLibrary"]?NSControlStateValueOn:NSControlStateValueOff;
-        NSStackView *options=[NSStackView stackViewWithViews:@[hideMenuBar,dockClick]];options.orientation=NSUserInterfaceLayoutOrientationVertical;options.alignment=NSLayoutAttributeLeading;options.spacing=16;options.translatesAutoresizingMaskIntoConstraints=NO;[advanced.view addSubview:options];
+        NSBox *cacheDivider=[NSBox new];cacheDivider.boxType=NSBoxSeparator;
+        NSTextField *cacheHeading=[NSTextField labelWithString:VIMLocalized(@"app.windows-updates-cache.title", @"Windows Updates Cache")];
+        cacheHeading.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+        self.windowsUpdatesCacheLabel=[NSTextField wrappingLabelWithString:@""];
+        self.windowsUpdatesCacheLabel.textColor=NSColor.secondaryLabelColor;
+        self.windowsUpdatesCacheLabel.font=[NSFont systemFontOfSize:12];
+        NSButton *showCacheBtn=[NSButton buttonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") target:self action:@selector(revealWindowsUpdatesCache:)];
+        self.clearWindowsUpdatesCacheButton=[NSButton buttonWithTitle:VIMLocalized(@"app.windows-updates-cache.clear", @"Clear Cache…") target:self action:@selector(clearWindowsUpdatesCache:)];
+        NSStackView *cacheActions=[NSStackView stackViewWithViews:@[showCacheBtn,self.clearWindowsUpdatesCacheButton]];
+        cacheActions.spacing=10;
+        NSStackView *options=[NSStackView stackViewWithViews:@[hideMenuBar,dockClick,cacheDivider,cacheHeading,self.windowsUpdatesCacheLabel,cacheActions]];
+        options.orientation=NSUserInterfaceLayoutOrientationVertical;options.alignment=NSLayoutAttributeLeading;options.spacing=14;options.translatesAutoresizingMaskIntoConstraints=NO;[advanced.view addSubview:options];
+        [cacheDivider.widthAnchor constraintEqualToAnchor:options.widthAnchor].active=YES;
+        [self.windowsUpdatesCacheLabel.widthAnchor constraintEqualToAnchor:options.widthAnchor].active=YES;
         [NSLayoutConstraint activateConstraints:@[[options.leadingAnchor constraintEqualToAnchor:advanced.view.leadingAnchor constant:32],[options.trailingAnchor constraintEqualToAnchor:advanced.view.trailingAnchor constant:-32],[options.topAnchor constraintEqualToAnchor:advanced.view.topAnchor constant:28],[options.bottomAnchor constraintEqualToAnchor:advanced.view.bottomAnchor constant:-24],[advanced.view.widthAnchor constraintEqualToConstant:640]]];
+        [self refreshWindowsUpdatesCacheSummary];
         NSTabViewItem *advancedItem=[NSTabViewItem tabViewItemWithViewController:advanced];advancedItem.label=VIMLocalized(@"app.advanced", @"Advanced");advancedItem.image=[NSImage imageWithSystemSymbolName:@"gearshape.2" accessibilityDescription:VIMLocalized(@"app.advanced", @"Advanced")];[tabs addTabViewItem:advancedItem];
         self.settingsWindow.contentViewController=tabs;
         [general.view layoutSubtreeIfNeeded];
+        [advanced.view layoutSubtreeIfNeeded];
         NSSize fitting=NSMakeSize(640,ceil(general.view.fittingSize.height));
         general.preferredContentSize=fitting;tabs.preferredContentSize=fitting;
-        advanced.preferredContentSize=NSMakeSize(640,ceil(options.fittingSize.height)+52);
+        advanced.preferredContentSize=NSMakeSize(640,ceil(options.fittingSize.height)+56);
         [self.settingsWindow setContentSize:fitting];[self.settingsWindow center];
     }
     [self refreshLibraryLocations];
+    [self refreshWindowsUpdatesCacheSummary];
     self.hideMenuBarInFullScreenCheckbox.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]?NSControlStateValueOn:NSControlStateValueOff;
     [self.settingsWindow makeKeyAndOrderFront:nil];
+}
+- (void)refreshWindowsUpdatesCacheSummary {
+    if(!self.windowsUpdatesCacheLabel)return;
+    __weak AppDelegate *weakSelf=self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+        NSUInteger fileCount=0;
+        uint64_t bytes=[VIMWindowsUpdateCatalog totalCacheSizeBytesAtDirectory:nil fileCount:&fileCount];
+        dispatch_async(dispatch_get_main_queue(),^{
+            AppDelegate *s=weakSelf;
+            if(!s||!s.windowsUpdatesCacheLabel)return;
+            if(fileCount==0) {
+                s.windowsUpdatesCacheLabel.stringValue=VIMLocalized(@"app.windows-updates-cache.empty", @"No cached updates (0 bytes). Windows 7 updates are saved here for offline reuse and excluded from Time Machine.");
+            } else {
+                NSString *sizeStr=[NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
+                s.windowsUpdatesCacheLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"app.windows-updates-cache.summary", @"%lu cached update file(s) (%@) — ready for offline setup, excluded from Time Machine."), (unsigned long)fileCount, sizeStr];
+            }
+            s.clearWindowsUpdatesCacheButton.enabled=(fileCount>0);
+        });
+    });
+}
+- (void)revealWindowsUpdatesCache:(id)sender {
+    (void)sender;
+    NSURL *dir=[VIMWindowsUpdateCatalog cacheDirectoryURL];
+    [NSWorkspace.sharedWorkspace openURL:dir];
+}
+- (void)clearWindowsUpdatesCache:(id)sender {
+    (void)sender;
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=VIMLocalized(@"app.windows-updates-cache.clear-title", @"Clear Windows Updates Cache?");
+    alert.informativeText=VIMLocalized(@"app.windows-updates-cache.clear-detail", @"Saved Windows 7 update files will be removed from this Mac. They can be downloaded again automatically whenever needed.");
+    [alert addButtonWithTitle:VIMLocalized(@"app.windows-updates-cache.clear-confirm", @"Clear Cache")];
+    [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+    __weak AppDelegate *weakSelf=self;
+    VIMPresentAlert(alert,self.settingsWindow,^(NSModalResponse resp){
+        if(resp!=NSAlertFirstButtonReturn)return;
+        AppDelegate *s=weakSelf;
+        if(!s)return;
+        s.clearWindowsUpdatesCacheButton.enabled=NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            NSError *err=nil;
+            BOOL ok=[VIMWindowsUpdateCatalog clearCacheAtDirectory:nil error:&err];
+            dispatch_async(dispatch_get_main_queue(),^{
+                AppDelegate *live=weakSelf;
+                if(!live)return;
+                if(!ok&&err) {
+                    VIMPresentError(err,live.settingsWindow);
+                }
+                [live refreshWindowsUpdatesCacheSummary];
+            });
+        });
+    });
 }
 - (void)changeHideMenuBarInFullScreen:(NSButton *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMHideMenuBarInFullScreen"];
@@ -635,7 +705,8 @@
     NSString *contributorLine=[NSString stringWithFormat:VIMLocalized(@"appdelegate.contributors", @"Contributors: %@, %@, %@, %@, %@, %@, and %@"),
         developers[0][0],developers[1][0],developers[2][0],developers[3][0],developers[4][0],developers[5][0],developers[6][0]];
     NSString *projectLink=VIMLocalized(@"app.project-on-github", @"Project on GitHub");
-    NSString *creditText=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits", @"Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, and viogpu-wddm\n%@"),contributorLine,projectLink];
+    NSString *winfspNotice=@"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
+    NSString *creditText=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits-winfsp", @"Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, viogpu-wddm, and WinFsp\n%@\n%@"),contributorLine,winfspNotice,projectLink];
     NSMutableAttributedString *credits=[[NSMutableAttributedString alloc] initWithString:creditText
         attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:paragraph,NSUnderlineStyleAttributeName:@0}];
     NSArray *links=@[@[@"HongyuS",@"https://github.com/HongyuS"],
@@ -644,6 +715,7 @@
         @[@"DXMT",@"https://github.com/HongyuS/dxmt"],
         @[@"virglrenderer",@"https://gitlab.freedesktop.org/virgl/virglrenderer"],
         @[@"viogpu-wddm",@"https://github.com/virtio-win/kvm-guest-drivers-windows"],
+        @[winfspNotice,@"https://github.com/winfsp/winfsp"],
         @[projectLink,@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"]];
     for(NSArray *entry in [links arrayByAddingObjectsFromArray:developers]) {
         NSRange range=[credits.string rangeOfString:entry[0]];

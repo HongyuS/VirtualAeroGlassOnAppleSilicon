@@ -129,6 +129,9 @@ FORBIDDEN_WIN8PLUS_SYMBOLS: frozenset[str] = frozenset(s.lower() for s in (
     'AdjustWindowRectExForDpi',
     'SystemParametersInfoForDpi',
     'GetSystemMetricsForDpi',
+    # Win8+ PnP device notification APIs (absent from clean Win7 SP1 cfgmgr32.dll)
+    'CM_Register_Notification',
+    'CM_Unregister_Notification',
     # Win8+/Win10+ kernel-mode exports (absent from Win7 SP1 ntoskrnl.exe)
     'ExAllocatePool2',
     'ExAllocatePool3',
@@ -312,6 +315,51 @@ ROLE_SPECS: dict[str, RoleSpec] = {
         default_arch=None,
         allowed_dlls=frozenset(('kernel32.dll', 'user32.dll', 'gdi32.dll', 'advapi32.dll', 'ole32.dll')),
     ),
+    'viofs_sys': RoleSpec(
+        name='viofs_sys',
+        default_arch=None,
+        allowed_dlls=frozenset(('ntoskrnl.exe', 'hal.dll', 'wdfldr.sys', 'wmilib.sys')),
+        allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_NATIVE,)),
+        max_subsys_version=MAX_WIN7_SUBSYSTEM_VERSION,
+        max_os_version=MAX_WIN7_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_WIN8PLUS_SYMBOLS,
+        target_label='Windows 7 SP1 (KMDF 1.9)',
+        strict_os_version_always=True,
+        require_nonzero_checksum=True,
+        require_nonempty_imports=True,
+    ),
+    'virtiofs_svc_x64': RoleSpec(
+        name='virtiofs_svc_x64',
+        default_arch='x64',
+        allowed_dlls=frozenset((
+            'kernel32.dll',
+            'advapi32.dll',
+            'user32.dll',
+            'shell32.dll',
+            'setupapi.dll',
+            'netapi32.dll',
+            'wtsapi32.dll',
+            'winfsp-x64.dll',
+        )),
+        allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_WINDOWS_CUI,)),
+        strict_os_version_always=True,
+    ),
+    'virtiofs_svc_x86': RoleSpec(
+        name='virtiofs_svc_x86',
+        default_arch='x86',
+        allowed_dlls=frozenset((
+            'kernel32.dll',
+            'advapi32.dll',
+            'user32.dll',
+            'shell32.dll',
+            'setupapi.dll',
+            'netapi32.dll',
+            'wtsapi32.dll',
+            'winfsp-x86.dll',
+        )),
+        allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_WINDOWS_CUI,)),
+        strict_os_version_always=True,
+    ),
 }
 
 # Expected relative POSIX paths (lowercased) inside VirtualAeroGlassTools.iso staging dir.
@@ -350,6 +398,13 @@ ISO_STAGING_PE_MAP: dict[str, tuple[str, str]] = {
     'drivers/wddm-modern-x86/viogpuap.exe': ('viogpuap', 'x86'),
     # Windows XP SP3 x86 2D XDDM miniport track
     'drivers/xp-x86/vagvbe.sys': ('vagvbe_xp_sys', 'x86'),
+    # VirtIO-FS kernel driver (KMDF 1.9, Win7 SP1 & Modern Win8-11) & user-mode service
+    'drivers/viofs-win7-x64/viofs.sys': ('viofs_sys', 'x64'),
+    'drivers/viofs-win7-x86/viofs.sys': ('viofs_sys', 'x86'),
+    'drivers/viofs-modern-x64/viofs.sys': ('viofs_sys', 'x64'),
+    'drivers/viofs-modern-x86/viofs.sys': ('viofs_sys', 'x86'),
+    'tools/virtiofs-x64/virtiofs.exe': ('virtiofs_svc_x64', 'x64'),
+    'tools/virtiofs-x86/virtiofs.exe': ('virtiofs_svc_x86', 'x86'),
     # Optional diagnostic probes if ever staged alongside Guest Tools
     'probe/d3dprobe.exe': ('d3dprobe', 'x64'),
     'probe/d3dprobe_x86.exe': ('d3dprobe', 'x86'),

@@ -7,11 +7,14 @@ param(
   [string]$PfxPassword = $env:VAG_PFX_PASSWORD,
   [string]$CertThumbprint = '',
   [string]$Wdk22621KmX86 = $env:WDK22621_KM_X86,
+  [string]$Wdk22621Kmdf19 = $env:WDK22621_KMDF19,
+  [string]$WinFspCacheDir = $env:WINFSP_CACHE_DIR,
   [string]$YyThunksDir = $env:YY_THUNKS_DIR,
   [switch]$SkipFetch,
   [switch]$BuildProbe,
   [switch]$BuildDxTest,
-  [switch]$ToolsOnly
+  [switch]$ToolsOnly,
+  [switch]$VioFsOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -139,6 +142,7 @@ function Find-Wdk {
     IncludeShared = Join-Path $incVerDir.FullName 'shared'
     IncludeKm = Join-Path $incVerDir.FullName 'km'
     LibUmRoot = Join-Path $libRoot ($incVerDir.Name + '\um')
+    LibKmX64 = Join-Path $libRoot ($incVerDir.Name + '\km\x64')
   }
 }
 
@@ -151,36 +155,105 @@ function Test-WdkKmX86Dir {
   return $true
 }
 
-function Resolve-Wdk22621KmX86 {
+function Resolve-WdkKmdf19Layout {
+  param([string]$Root)
+  if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return $null }
+  # Layout A: staged cache (<root>\include\1.9, <root>\lib\x64\1.9, <root>\lib\x86\1.9)
+  $incA = Join-Path $Root 'include'
+  $lib64A = Join-Path $Root 'lib\x64'
+  $lib86A = Join-Path $Root 'lib\x86'
+  if ((Test-Path -LiteralPath (Join-Path $incA '1.9\wdf.h')) -and
+      (Test-Path -LiteralPath (Join-Path $lib64A '1.9\wdfldr.lib')) -and
+      (Test-Path -LiteralPath (Join-Path $lib64A '1.9\wdfdriverentry.lib')) -and
+      (Test-Path -LiteralPath (Join-Path $lib86A '1.9\wdfldr.lib')) -and
+      (Test-Path -LiteralPath (Join-Path $lib86A '1.9\wdfdriverentry.lib'))) {
+    return @{
+      Root = (Resolve-Path -LiteralPath $Root).Path
+      IncParent = (Resolve-Path -LiteralPath $incA).Path
+      LibX64Parent = (Resolve-Path -LiteralPath $lib64A).Path
+      LibX86Parent = (Resolve-Path -LiteralPath $lib86A).Path
+    }
+  }
+  # Layout B: installed Windows Kits 10 (<kitsRoot>\Include\wdf\kmdf\1.9 + <kitsRoot>\Lib\wdf\kmdf\{x64,x86}\1.9)
+  $incB = Join-Path $Root 'Include\wdf\kmdf'
+  $lib64B = Join-Path $Root 'Lib\wdf\kmdf\x64'
+  $lib86B = Join-Path $Root 'Lib\wdf\kmdf\x86'
+  if ((Test-Path -LiteralPath (Join-Path $incB '1.9\wdf.h')) -and
+      (Test-Path -LiteralPath (Join-Path $lib64B '1.9\wdfldr.lib')) -and
+      (Test-Path -LiteralPath (Join-Path $lib64B '1.9\wdfdriverentry.lib')) -and
+      (Test-Path -LiteralPath (Join-Path $lib86B '1.9\wdfldr.lib')) -and
+      (Test-Path -LiteralPath (Join-Path $lib86B '1.9\wdfdriverentry.lib'))) {
+    return @{
+      Root = (Resolve-Path -LiteralPath $Root).Path
+      IncParent = (Resolve-Path -LiteralPath $incB).Path
+      LibX64Parent = (Resolve-Path -LiteralPath $lib64B).Path
+      LibX86Parent = (Resolve-Path -LiteralPath $lib86B).Path
+    }
+  }
+  return $null
+}
+
+function Resolve-Wdk22621Assets {
   param(
-    [string]$ExplicitPath,
+    [string]$ExplicitKmX86,
+    [string]$ExplicitKmdf19,
     [string]$WorkDir,
     [switch]$SkipFetch
   )
-  $cachedKmX86 = Join-Path $WorkDir 'wdk-22621\km\x86'
-  $candidates = @()
-  if ($ExplicitPath) { $candidates += $ExplicitPath }
-  $candidates += @(
-    (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Lib\10.0.22621.0\km\x86'),
-    $cachedKmX86
+  $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+  $cacheRoot = Join-Path $WorkDir 'wdk-22621'
+  # If ExplicitKmX86 looks like <dir>\km\x86, keep KMDF 1.9 in sibling <dir>\wdf\kmdf so CI cache captures both.
+  if ($ExplicitKmX86 -and ($ExplicitKmX86.TrimEnd('\') -match '(?i)^(.+)[\\/]km[\\/]x86$')) {
+    $cacheRoot = $Matches[1]
+  }
+  $cachedKmX86 = Join-Path $cacheRoot 'km\x86'
+  $cachedKmdf19 = Join-Path $cacheRoot 'wdf\kmdf'
+
+  $resolvedKmX86 = ''
+  foreach ($cand in @($ExplicitKmX86, (Join-Path $kitsRoot 'Lib\10.0.22621.0\km\x86'), $cachedKmX86, (Join-Path $WorkDir 'wdk-22621\km\x86'))) {
+    if ($cand -and (Test-WdkKmX86Dir $cand)) {
+      $resolvedKmX86 = (Resolve-Path -LiteralPath $cand).Path
+      break
+    }
+  }
+
+  $resolvedKmdf19 = $null
+  $kmdfCandidates = @()
+  if ($ExplicitKmdf19) { $kmdfCandidates += $ExplicitKmdf19 }
+  $kmdfCandidates += @(
+    $cachedKmdf19,
+    (Join-Path $WorkDir 'wdk-22621\wdf\kmdf'),
+    $kitsRoot
   )
-  foreach ($cand in $candidates) {
-    if (Test-WdkKmX86Dir $cand) {
-      return (Resolve-Path -LiteralPath $cand).Path
+  foreach ($cand in $kmdfCandidates) {
+    $lay = Resolve-WdkKmdf19Layout $cand
+    if ($lay) {
+      $resolvedKmdf19 = $lay
+      break
+    }
+  }
+
+  if ($resolvedKmX86 -and $resolvedKmdf19) {
+    return @{
+      KmX86 = $resolvedKmX86
+      Kmdf19 = $resolvedKmdf19
     }
   }
 
   if ($SkipFetch) {
-    throw "WDK 10.0.22621.0 km\x86 libraries (displib.lib, BufferOverflowK.lib, ntoskrnl.lib) not found and -SkipFetch was set. Pass -Wdk22621KmX86 or set WDK22621_KM_X86."
+    $missing = @()
+    if (-not $resolvedKmX86) { $missing += 'km\x86 (displib.lib/BufferOverflowK.lib/ntoskrnl.lib)' }
+    if (-not $resolvedKmdf19) { $missing += 'wdf\kmdf\1.9 (wdf.h/wdfldr.lib/wdfdriverentry.lib)' }
+    throw ("WDK 10.0.22621.0 assets missing ({0}) and -SkipFetch was set. Pass -Wdk22621KmX86 / -Wdk22621Kmdf19." -f ($missing -join ', '))
   }
 
-  Write-Host 'WDK 10.0.22621.0 km\x86 libraries not found locally; downloading official WDK 22621 layout for 32-bit KMD linkage...'
+  Write-Host 'Provisioning WDK 10.0.22621.0 side-by-side assets (km\x86 + KMDF 1.9 headers/libs)...'
   $tmpRoot = Join-Path $WorkDir 'wdk-22621-tmp'
   $layoutDir = Join-Path $tmpRoot 'layout'
   $extractDir = Join-Path $tmpRoot 'extract'
   $setupExe = Join-Path $tmpRoot 'wdksetup-22621.exe'
   if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -Recurse -Force -LiteralPath $tmpRoot }
-  New-Item -ItemType Directory -Force -Path $layoutDir, $extractDir, $cachedKmX86 | Out-Null
+  New-Item -ItemType Directory -Force -Path $layoutDir, $extractDir, $cachedKmX86, $cachedKmdf19 | Out-Null
 
   try {
     Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/?linkid=2330411' -OutFile $setupExe
@@ -198,10 +271,9 @@ function Resolve-Wdk22621KmX86 {
       throw "No MSI files found in WDK 22621 layout under $layoutDir"
     }
 
-    # Prioritize x86 header/library MSIs so extraction completes quickly without unpacking unrelated kits.
     $seenMsis = @{}
     $orderedMsis = New-Object System.Collections.Generic.List[object]
-    foreach ($pattern in @('(?i)(headers|libraries).*x86', '(?i)driver.*kit.*x86', '(?i)(headers|libraries)', '.*')) {
+    foreach ($pattern in @('(?i)driver.*framework.*headers.*libs', '(?i)driver.*kit.*headers.*libs', '(?i)(headers|libraries).*x86', '(?i)(headers|libraries)', '.*')) {
       foreach ($msi in ($allMsis | Where-Object { $_.Name -match $pattern })) {
         if ($msi -and -not $seenMsis.ContainsKey($msi.FullName)) {
           $seenMsis[$msi.FullName] = $true
@@ -210,36 +282,161 @@ function Resolve-Wdk22621KmX86 {
       }
     }
 
-    $foundKmX86 = ''
     foreach ($msi in $orderedMsis) {
+      if ($resolvedKmX86 -and $resolvedKmdf19) { break }
       Write-Host ("Extracting WDK 22621 MSI: {0}" -f $msi.Name)
       $msiProc = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$extractDir`"" -Wait -PassThru
       if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) {
         Write-Host ("  Skipping {0} (msiexec exit {1})" -f $msi.Name, $msiProc.ExitCode)
         continue
       }
-      $displib = Get-ChildItem -Path $extractDir -Filter 'displib.lib' -Recurse -ErrorAction SilentlyContinue |
-        Where-Object { $_.DirectoryName -match '(?i)[\\/]km[\\/]x86$' } |
-        Select-Object -First 1
-      if ($displib -and (Test-WdkKmX86Dir $displib.DirectoryName)) {
-        $foundKmX86 = $displib.DirectoryName
-        break
+
+      if (-not $resolvedKmX86) {
+        $displib = Get-ChildItem -Path $extractDir -Filter 'displib.lib' -Recurse -ErrorAction SilentlyContinue |
+          Where-Object { $_.DirectoryName -match '(?i)[\\/]km[\\/]x86$' } |
+          Select-Object -First 1
+        if ($displib -and (Test-WdkKmX86Dir $displib.DirectoryName)) {
+          Copy-Item -Force -Recurse -Path (Join-Path $displib.DirectoryName '*') -Destination $cachedKmX86
+          if (Test-WdkKmX86Dir $cachedKmX86) {
+            $resolvedKmX86 = (Resolve-Path -LiteralPath $cachedKmX86).Path
+          }
+        }
+      }
+
+      if (-not $resolvedKmdf19) {
+        $extKitsRoot = Join-Path $extractDir 'Windows Kits\10'
+        $extLay = Resolve-WdkKmdf19Layout $extKitsRoot
+        if ($extLay) {
+          $dstInc = Join-Path $cachedKmdf19 'include\1.9'
+          $dstLib64 = Join-Path $cachedKmdf19 'lib\x64\1.9'
+          $dstLib86 = Join-Path $cachedKmdf19 'lib\x86\1.9'
+          New-Item -ItemType Directory -Force -Path $dstInc, $dstLib64, $dstLib86 | Out-Null
+          Copy-Item -Force -Path (Join-Path $extLay.IncParent '1.9\*') -Destination $dstInc
+          Copy-Item -Force -Path (Join-Path $extLay.LibX64Parent '1.9\*') -Destination $dstLib64
+          Copy-Item -Force -Path (Join-Path $extLay.LibX86Parent '1.9\*') -Destination $dstLib86
+          $resolvedKmdf19 = Resolve-WdkKmdf19Layout $cachedKmdf19
+        }
       }
     }
 
-    if (-not $foundKmX86) {
-      throw "Failed to extract WDK 10.0.22621.0 km\x86 libraries (displib.lib / BufferOverflowK.lib / ntoskrnl.lib) from $layoutDir"
+    if (-not $resolvedKmX86) {
+      throw "Failed to extract WDK 10.0.22621.0 km\x86 libraries from $layoutDir"
+    }
+    if (-not $resolvedKmdf19) {
+      throw "Failed to extract WDK 10.0.22621.0 KMDF 1.9 headers/libs from $layoutDir"
     }
 
-    Copy-Item -Force -Recurse -Path (Join-Path $foundKmX86 '*') -Destination $cachedKmX86
-    if (-not (Test-WdkKmX86Dir $cachedKmX86)) {
-      throw "Copied WDK 22621 km\x86 directory failed verification: $cachedKmX86"
+    return @{
+      KmX86 = $resolvedKmX86
+      Kmdf19 = $resolvedKmdf19
     }
-    return (Resolve-Path -LiteralPath $cachedKmX86).Path
   } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
       Remove-Item -Recurse -Force -LiteralPath $tmpRoot -ErrorAction SilentlyContinue
     }
+  }
+}
+
+function Find-WinFspSdkRoot {
+  param([string]$SearchRoot)
+  if (-not $SearchRoot -or -not (Test-Path -LiteralPath $SearchRoot)) { return '' }
+  $hdr = Get-ChildItem -Path $SearchRoot -Filter 'winfsp.h' -Recurse -ErrorAction SilentlyContinue |
+    Where-Object { $_.DirectoryName -match '(?i)[\\/]inc[\\/]winfsp$' } |
+    Select-Object -First 1
+  if (-not $hdr) { return '' }
+  $incDir = Split-Path -Path $hdr.DirectoryName -Parent
+  $sdkRoot = Split-Path -Path $incDir -Parent
+  if ((Test-Path -LiteralPath (Join-Path $sdkRoot 'lib\winfsp-x64.lib')) -and
+      (Test-Path -LiteralPath (Join-Path $sdkRoot 'lib\winfsp-x86.lib'))) {
+    return (Resolve-Path -LiteralPath $sdkRoot).Path
+  }
+  return ''
+}
+
+function Resolve-WinFspSdk {
+  param(
+    [object]$Spec,
+    [string]$ExplicitCacheDir,
+    [string]$WorkDir,
+    [string]$SourceDir,
+    [switch]$SkipFetch
+  )
+  if (-not $Spec) {
+    throw 'Missing winfsp_msi entry in Source/vendor/upstream-sources.json'
+  }
+  $version = [string]$Spec.version
+  $filename = [string]$Spec.filename
+  $expectedSha = ([string]$Spec.sha256).Trim().ToLowerInvariant()
+  $url = [string]$Spec.url
+
+  $cacheDir = if ($ExplicitCacheDir) { $ExplicitCacheDir } else { Join-Path $WorkDir 'winfsp-v2.2' }
+  $repoCacheDir = Join-Path $SourceDir 'Build\CI-Win7-Work\winfsp-v2.2'
+
+  $msiPath = ''
+  foreach ($cand in @(
+    (Join-Path $cacheDir $filename),
+    (Join-Path $WorkDir ("winfsp-v2.2\$filename")),
+    (Join-Path $repoCacheDir $filename)
+  )) {
+    if (Test-Path -LiteralPath $cand -PathType Leaf) {
+      $actual = (Get-FileHash -LiteralPath $cand -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($actual -ne $expectedSha) {
+        throw "Cached WinFsp MSI SHA-256 mismatch at ${cand}: expected $expectedSha, got $actual"
+      }
+      $msiPath = (Resolve-Path -LiteralPath $cand).Path
+      break
+    }
+  }
+
+  if (-not $msiPath) {
+    if ($SkipFetch) {
+      throw "Official WinFsp MSI ($filename) not found locally and -SkipFetch was set."
+    }
+    New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+    $targetMsi = Join-Path $cacheDir $filename
+    $partMsi = "$targetMsi.part"
+    Write-Host ("Downloading official WinFsp {0} MSI ({1})..." -f $version, $filename)
+    try {
+      Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $partMsi
+      $actual = (Get-FileHash -LiteralPath $partMsi -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($actual -ne $expectedSha) {
+        throw "Downloaded WinFsp MSI SHA-256 mismatch: expected $expectedSha, got $actual"
+      }
+      Move-Item -Force -LiteralPath $partMsi -Destination $targetMsi
+      $msiPath = (Resolve-Path -LiteralPath $targetMsi).Path
+    } finally {
+      if (Test-Path -LiteralPath $partMsi) { Remove-Item -Force -LiteralPath $partMsi -ErrorAction SilentlyContinue }
+    }
+  }
+
+  # Extract SDK headers & import libs via admin install (msiexec /a) into WorkDir cache
+  $sdkExtractDir = Join-Path $WorkDir ("winfsp-sdk-$version")
+  $stampPath = Join-Path $sdkExtractDir '.sha256'
+  $sdkRoot = ''
+  if ((Test-Path -LiteralPath $stampPath) -and ((Get-Content -LiteralPath $stampPath -Raw).Trim().ToLowerInvariant() -eq $expectedSha)) {
+    $sdkRoot = Find-WinFspSdkRoot $sdkExtractDir
+  }
+  if (-not $sdkRoot) {
+    if (Test-Path -LiteralPath $sdkExtractDir) { Remove-Item -Recurse -Force -LiteralPath $sdkExtractDir }
+    New-Item -ItemType Directory -Force -Path $sdkExtractDir | Out-Null
+    Write-Host ("Extracting WinFsp {0} SDK via msiexec /a into {1}..." -f $version, $sdkExtractDir)
+    $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/a `"$msiPath`" /qn TARGETDIR=`"$sdkExtractDir`"" -Wait -PassThru
+    if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+      throw "msiexec /a failed for $msiPath with exit code $($proc.ExitCode)"
+    }
+    $sdkRoot = Find-WinFspSdkRoot $sdkExtractDir
+    if (-not $sdkRoot) {
+      throw "Extracted WinFsp MSI under $sdkExtractDir missing inc\winfsp\winfsp.h or lib\winfsp-{x64,x86}.lib"
+    }
+    Set-Content -LiteralPath $stampPath -Value $expectedSha -Encoding ascii
+  }
+
+  return @{
+    Version = $version
+    Filename = $filename
+    Sha256 = $expectedSha
+    MsiPath = $msiPath
+    SdkRoot = $sdkRoot
   }
 }
 
@@ -353,6 +550,11 @@ function Ensure-PatchedRepo {
       New-Item -ItemType Directory -Force -Path $dest | Out-Null
       Invoke-Checked 'git' @('init') $dest
       Invoke-Checked 'git' @('remote', 'add', 'origin', $Spec.url) $dest
+      $hasSparse = ($Spec.PSObject.Properties.Name -contains 'sparse_paths') -and $Spec.sparse_paths -and ($Spec.sparse_paths.Count -gt 0)
+      if ($hasSparse) {
+        Invoke-Checked 'git' @('sparse-checkout', 'init', '--cone') $dest
+        Invoke-Checked 'git' (@('sparse-checkout', 'set') + @($Spec.sparse_paths)) $dest
+      }
       $prevEapFetch = $ErrorActionPreference
       $fetchRc = 1
       try {
@@ -693,6 +895,12 @@ if errorlevel 1 exit /b 1
       'TryAcquireSRWLockExclusive', 'TryAcquireSRWLockShared',
       'GetSystemTimePreciseAsFileTime', 'K32EnumProcesses', 'SetThreadGroupAffinity'
     )
+  } elseif ($TargetOS -eq 'Win7') {
+    $forbiddenSymbols = @(
+      'CM_Register_Notification', 'CM_Unregister_Notification',
+      'WaitOnAddress', 'WakeByAddressSingle', 'WakeByAddressAll',
+      'GetSystemTimePreciseAsFileTime', 'CreateFile2', 'CopyFile2'
+    )
   }
 
   $badHits = @()
@@ -981,8 +1189,126 @@ $YyThunks = Resolve-YyThunks -ExplicitPath $YyThunksDir -WorkDir $WorkDir -Sourc
 Write-Host ("YY-Thunks {0}: {1}" -f $YyThunks.Version, $YyThunks.Root)
 
 if (-not $ToolsOnly) {
-$ResolvedWdkKmX86 = Resolve-Wdk22621KmX86 -ExplicitPath $Wdk22621KmX86 -WorkDir $WorkDir -SkipFetch:$SkipFetch
+$Wdk22621Assets = Resolve-Wdk22621Assets -ExplicitKmX86 $Wdk22621KmX86 -ExplicitKmdf19 $Wdk22621Kmdf19 -WorkDir $WorkDir -SkipFetch:$SkipFetch
+$ResolvedWdkKmX86 = $Wdk22621Assets.KmX86
+$ResolvedKmdf19 = $Wdk22621Assets.Kmdf19
 Write-Host ("WDK 22621 km\x86: {0}" -f $ResolvedWdkKmX86)
+Write-Host ("WDK 22621 KMDF 1.9: inc={0}\1.9 lib64={1}\1.9 lib86={2}\1.9" -f $ResolvedKmdf19.IncParent, $ResolvedKmdf19.LibX64Parent, $ResolvedKmdf19.LibX86Parent)
+
+$WinFsp = Resolve-WinFspSdk -Spec $Manifest.winfsp_msi -ExplicitCacheDir $WinFspCacheDir -WorkDir $WorkDir -SourceDir $SourceDir -SkipFetch:$SkipFetch
+Write-Host ("WinFsp {0}: msi={1} sdk={2}" -f $WinFsp.Version, $WinFsp.MsiPath, $WinFsp.SdkRoot)
+
+# 1f. Build VirtIO-FS KMDF 1.9 kernel driver (viofs.sys x64/x86) & resident service (virtiofs.exe x64/x86)
+$KvmDriversDir = Ensure-PatchedRepo -Name 'kvm-guest-drivers-windows' -Spec $Manifest.kvm_guest_drivers -SrcRoot $SrcRoot
+$WdkKmX86Clean = $ResolvedWdkKmX86.TrimEnd('\')
+$KmdfIncClean = $ResolvedKmdf19.IncParent.TrimEnd('\')
+$KmdfLib64Clean = $ResolvedKmdf19.LibX64Parent.TrimEnd('\')
+$KmdfLib86Clean = $ResolvedKmdf19.LibX86Parent.TrimEnd('\')
+$BufOverflow64 = Join-Path $Wdk.LibKmX64 'BufferOverflowK.lib'
+if (-not (Test-Path -LiteralPath $BufOverflow64)) {
+  $BufOverflow64 = Join-Path $Wdk.LibKmX64 'BufferOverflowFastFailK.lib'
+}
+
+$VioFsX64Wrapper = Join-Path $BuildRoot 'build-viofs-x64.cmd'
+$VioFsX64Lines = @(
+  '@echo off',
+  'setlocal',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=x64 /p:TargetPlatformVersion_CO={2} /v:m /nologo' -f $VS.MSBuild, (Join-Path $KvmDriversDir 'VirtIO\VirtioLib.vcxproj'), $Wdk.Version),
+  'if errorlevel 1 exit /b 1',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=x64 /p:TargetPlatformVersion_CO={2} /p:UnknownKmdfVersion=false /p:KMDF_VERSION_MAJOR=1 /p:KMDF_VERSION_MINOR=9 /p:KMDF_VERSION_MAJOR_STRING=01 /p:KMDF_VERSION_MINOR_STRING=009 /p:KMDF_VER_PATH=1.9 /p:KMDF_INC_PATH="{3}\\" /p:KMDF_LIB_PATH="{4}\\" /v:m /nologo' -f $VS.MSBuild, (Join-Path $KvmDriversDir 'VirtIO\WDF\VirtioLib-WDF.vcxproj'), $Wdk.Version, $KmdfIncClean, $KmdfLib64Clean),
+  'if errorlevel 1 exit /b 1',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=x64 /p:_BUILD_MINOR_VERSION_={6} /p:TargetPlatformVersion_CO={2} /p:SkipPackageVerification=true /p:ApiValidator_Enable=false /p:UnknownKmdfVersion=false /p:KMDF_VERSION_MAJOR=1 /p:KMDF_VERSION_MINOR=9 /p:KMDF_VERSION_MAJOR_STRING=01 /p:KMDF_VERSION_MINOR_STRING=009 /p:KMDF_VER_PATH=1.9 /p:KMDF_INC_PATH="{3}\\" /p:KMDF_LIB_PATH="{4}\\" /p:KernelBufferOverflowLib="{5}" /v:m /nologo' -f $VS.MSBuild, (Join-Path $KvmDriversDir 'viofs\pci\viofs.vcxproj'), $Wdk.Version, $KmdfIncClean, $KmdfLib64Clean, $BufOverflow64, $Minor),
+  'if errorlevel 1 exit /b 1',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=x64 /p:WinFspDir="{2}" /v:m /nologo' -f $VS.MSBuild, (Join-Path $KvmDriversDir 'viofs\svc\virtiofs.vcxproj'), $WinFsp.SdkRoot),
+  'exit /b %ERRORLEVEL%'
+)
+Set-Content -LiteralPath $VioFsX64Wrapper -Value $VioFsX64Lines -Encoding ascii
+Invoke-Checked 'cmd.exe' @('/c', $VioFsX64Wrapper)
+
+$VioFsSys64 = Join-Path $KvmDriversDir 'viofs\pci\x64\Win10Release\viofs.sys'
+$VirtioFsBuilt64 = Join-Path $KvmDriversDir 'viofs\svc\x64\Win10Release\virtiofs.exe'
+foreach ($f in @($VioFsSys64, $VirtioFsBuilt64)) {
+  if (-not (Test-Path -LiteralPath $f)) { throw "Missing x64 VirtIO-FS build artifact: $f" }
+}
+Verify-Win7PeBinary -BinaryPath $VioFsSys64 -Role 'viofs_sys' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-viofs-sys-x64.cmd')
+Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $VioFsSys64 -WrapperPath (Join-Path $BuildRoot 'verify-viofs-ver-x64.cmd') -Track 'Win7' -Arch 'x64'
+Verify-Win7PeBinary -BinaryPath $VirtioFsBuilt64 -Role 'virtiofs_svc_x64' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-virtiofs-svc-x64.cmd')
+Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $VirtioFsBuilt64 -WrapperPath (Join-Path $BuildRoot 'verify-virtiofs-legacy-x64.cmd') -TargetOS 'Win7' -Arch 'x64' -YyThunksRoot $YyThunks.Root
+
+$VioFsX86Wrapper = Join-Path $BuildRoot 'build-viofs-x86.cmd'
+$VioFsX86Lines = @(
+  '@echo off',
+  'setlocal',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:TargetPlatformVersion_CO={2} /v:m /nologo' -f $VS.MSBuild, (Join-Path $KvmDriversDir 'VirtIO\VirtioLib.vcxproj'), $Wdk.Version),
+  'if errorlevel 1 exit /b 1',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:TargetPlatformVersion_CO={2} /p:UnknownKmdfVersion=false /p:KMDF_VERSION_MAJOR=1 /p:KMDF_VERSION_MINOR=9 /p:KMDF_VERSION_MAJOR_STRING=01 /p:KMDF_VERSION_MINOR_STRING=009 /p:KMDF_VER_PATH=1.9 /p:KMDF_INC_PATH="{3}\\" /p:KMDF_LIB_PATH="{4}\\" /v:m /nologo' -f $VS.MSBuild, (Join-Path $KvmDriversDir 'VirtIO\WDF\VirtioLib-WDF.vcxproj'), $Wdk.Version, $KmdfIncClean, $KmdfLib86Clean),
+  'if errorlevel 1 exit /b 1',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:_BUILD_MINOR_VERSION_={6} /p:TargetPlatformVersion_CO={2} /p:SkipPackageVerification=true /p:ApiValidator_Enable=false /p:UnknownKmdfVersion=false /p:KMDF_VERSION_MAJOR=1 /p:KMDF_VERSION_MINOR=9 /p:KMDF_VERSION_MAJOR_STRING=01 /p:KMDF_VERSION_MINOR_STRING=009 /p:KMDF_VER_PATH=1.9 /p:KMDF_INC_PATH="{3}\\" /p:KMDF_LIB_PATH="{4}\\" /p:DDK_LIB_PATH="{5}\\" /p:KM_LIB_PATH="{5}" /p:KernelBufferOverflowLib="{5}\BufferOverflowK.lib" /v:m /nologo' -f $VS.MSBuild, (Join-Path $KvmDriversDir 'viofs\pci\viofs.vcxproj'), $Wdk.Version, $KmdfIncClean, $KmdfLib86Clean, $WdkKmX86Clean, $Minor),
+  'if errorlevel 1 exit /b 1',
+  ('"{0}" "{1}" /p:Configuration="Win10 Release" /p:Platform=Win32 /p:WinFspDir="{2}" /v:m /nologo' -f $VS.MSBuild, (Join-Path $KvmDriversDir 'viofs\svc\virtiofs.vcxproj'), $WinFsp.SdkRoot),
+  'exit /b %ERRORLEVEL%'
+)
+Set-Content -LiteralPath $VioFsX86Wrapper -Value $VioFsX86Lines -Encoding ascii
+Invoke-Checked 'cmd.exe' @('/c', $VioFsX86Wrapper)
+
+$VioFsSys86 = Join-Path $KvmDriversDir 'viofs\pci\Win32\Win10Release\viofs.sys'
+$VirtioFsBuilt86 = Join-Path $KvmDriversDir 'viofs\svc\Win32\Win10Release\virtiofs.exe'
+foreach ($f in @($VioFsSys86, $VirtioFsBuilt86)) {
+  if (-not (Test-Path -LiteralPath $f)) { throw "Missing x86 VirtIO-FS build artifact: $f" }
+}
+Verify-Win7PeBinary -BinaryPath $VioFsSys86 -Role 'viofs_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-viofs-sys-x86.cmd')
+Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $VioFsSys86 -WrapperPath (Join-Path $BuildRoot 'verify-viofs-ver-x86.cmd') -Track 'Win7' -Arch 'x86'
+Verify-Win7PeBinary -BinaryPath $VirtioFsBuilt86 -Role 'virtiofs_svc_x86' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-virtiofs-svc-x86.cmd')
+Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $VirtioFsBuilt86 -WrapperPath (Join-Path $BuildRoot 'verify-virtiofs-legacy-x86.cmd') -TargetOS 'Win7' -Arch 'x86' -YyThunksRoot $YyThunks.Root
+
+$VirtioFsOutDir = Join-Path $OutDir 'virtiofs'
+$RedistOutDir = Join-Path $OutDir 'redist'
+New-Item -ItemType Directory -Force -Path $VirtioFsOutDir, $RedistOutDir | Out-Null
+$VirtioFsExe64 = Join-Path $VirtioFsOutDir 'virtiofs.exe'
+$VirtioFsExe86 = Join-Path $VirtioFsOutDir 'virtiofs-x86.exe'
+Copy-Item -Force $VirtioFsBuilt64 $VirtioFsExe64
+Copy-Item -Force $VirtioFsBuilt86 $VirtioFsExe86
+
+$StagedWinFspMsi = Join-Path $RedistOutDir $WinFsp.Filename
+Copy-Item -Force $WinFsp.MsiPath $StagedWinFspMsi
+$stagedSha = (Get-FileHash -LiteralPath $StagedWinFspMsi -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($stagedSha -ne $WinFsp.Sha256) {
+  throw "Staged WinFsp MSI SHA-256 mismatch: expected $($WinFsp.Sha256), got $stagedSha"
+}
+
+if ($VioFsOnly) {
+  $SignContextVioFs = if ($PrevalidatedSignContext) {
+    $PrevalidatedSignContext
+  } else {
+    Resolve-SigningContext -PfxPath $PfxPath -PfxPassword $PfxPassword -CertThumbprint $CertThumbprint
+  }
+  $VioFsVi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($VioFsSys64)
+  $VioFsVer = "{0}.{1}.{2}.{3}" -f $VioFsVi.FileMajorPart, $VioFsVi.FileMinorPart, $VioFsVi.FileBuildPart, $VioFsVi.FilePrivatePart
+  if ($VioFsVer -eq '0.0.0.0') { $VioFsVer = "100.90.104.$Minor" }
+  foreach ($trk in @(
+    @{ Name = 'viofs-win7-x64';   Inf = 'viofs.inf';            Sys = $VioFsSys64; Os = '7_X64';                 Alg = 'sha1'   },
+    @{ Name = 'viofs-win7-x86';   Inf = 'viofs_x86.inf';        Sys = $VioFsSys86; Os = '7_X86';                 Alg = 'sha1'   },
+    @{ Name = 'viofs-modern-x64'; Inf = 'viofs_modern.inf';     Sys = $VioFsSys64; Os = '8_X64,6_3_X64,10_X64';  Alg = 'sha256' },
+    @{ Name = 'viofs-modern-x86'; Inf = 'viofs_modern_x86.inf'; Sys = $VioFsSys86; Os = '8_X86,6_3_X86,10_X86';  Alg = 'sha256' }
+  )) {
+    $pkg = Join-Path $OutDir $trk.Name
+    if (Test-Path -LiteralPath $pkg) { Remove-Item -Recurse -Force -LiteralPath $pkg }
+    New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+    $infSrc = Join-Path $SourceDir ("vendor\win7-drivers\$($trk.Inf)")
+    $infDst = Join-Path $pkg 'viofs.inf'
+    Copy-Item -Force $infSrc $infDst
+    (Get-Content -LiteralPath $infDst) |
+      ForEach-Object { if ($_ -match '^DriverVer\s*=') { "DriverVer       = $Date,$VioFsVer" } else { $_ } } |
+      Set-Content -LiteralPath $infDst -Encoding ascii
+    $sysDst = Join-Path $pkg 'viofs.sys'
+    Copy-Item -Force $trk.Sys $sysDst
+    [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContextVioFs -PePath $sysDst)
+    Invoke-Checked $Wdk.Inf2Cat @("/os:$($trk.Os)", "/driver:$pkg")
+    [void](Sign-CatalogFile -Wdk $Wdk -SignContext $SignContextVioFs -CatPath (Join-Path $pkg 'viofs.cat') -DigestAlg $trk.Alg)
+  }
+  Write-Host ("VioFsOnly build complete: viofs tracks + virtiofs64={0}, virtiofs86={1}, winfsp={2}" -f $VirtioFsExe64, $VirtioFsExe86, $StagedWinFspMsi)
+  return
+}
 
 $ViogpuDir = Ensure-PatchedRepo -Name 'viogpu-wddm' -Spec $Manifest.viogpu_wddm -SrcRoot $SrcRoot
 $MesaDir = Ensure-PatchedRepo -Name 'mesa' -Spec $Manifest.mesa -SrcRoot $SrcRoot
@@ -1560,6 +1886,39 @@ if ($xpCatExit -eq 0 -and (Test-Path -LiteralPath (Join-Path $PkgDirXp86 'viogpu
     Set-Content -LiteralPath $XpInfDst -Encoding ascii
 }
 
+# 5f. VirtIO-FS KMDF 1.9 driver packages (Win7 SHA-1 & Modern Win8/8.1/10/11 SHA-256, x64 + x86)
+$VioFsVi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($VioFsSys64)
+$VioFsVer = "{0}.{1}.{2}.{3}" -f $VioFsVi.FileMajorPart, $VioFsVi.FileMinorPart, $VioFsVi.FileBuildPart, $VioFsVi.FilePrivatePart
+if ($VioFsVer -eq '0.0.0.0') { $VioFsVer = "100.90.104.$Minor" }
+
+foreach ($trk in @(
+  @{ Name = 'viofs-win7-x64';   Inf = 'viofs.inf';            Sys = $VioFsSys64; Os = '7_X64';                 Alg = 'sha1'   },
+  @{ Name = 'viofs-win7-x86';   Inf = 'viofs_x86.inf';        Sys = $VioFsSys86; Os = '7_X86';                 Alg = 'sha1'   },
+  @{ Name = 'viofs-modern-x64'; Inf = 'viofs_modern.inf';     Sys = $VioFsSys64; Os = '8_X64,6_3_X64,10_X64';  Alg = 'sha256' },
+  @{ Name = 'viofs-modern-x86'; Inf = 'viofs_modern_x86.inf'; Sys = $VioFsSys86; Os = '8_X86,6_3_X86,10_X86';  Alg = 'sha256' }
+)) {
+  $pkg = Join-Path $OutDir $trk.Name
+  if (Test-Path -LiteralPath $pkg) { Remove-Item -Recurse -Force -LiteralPath $pkg }
+  New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+
+  $infSrc = Join-Path $SourceDir ("vendor\win7-drivers\$($trk.Inf)")
+  if (-not (Test-Path -LiteralPath $infSrc)) { throw "Missing VioFS INF template: $infSrc" }
+  $infDst = Join-Path $pkg 'viofs.inf'
+  Copy-Item -Force $infSrc $infDst
+  (Get-Content -LiteralPath $infDst) |
+    ForEach-Object { if ($_ -match '^DriverVer\s*=') { "DriverVer       = $Date,$VioFsVer" } else { $_ } } |
+    Set-Content -LiteralPath $infDst -Encoding ascii
+
+  $sysDst = Join-Path $pkg 'viofs.sys'
+  Copy-Item -Force $trk.Sys $sysDst
+  [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath $sysDst)
+  Invoke-Checked $Wdk.Inf2Cat @("/os:$($trk.Os)", "/driver:$pkg")
+  $sigVioFs = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath (Join-Path $pkg 'viofs.cat') -DigestAlg $trk.Alg
+  if ($sigVioFs.Thumbprint -ne $sig64.Thumbprint) {
+    throw ("VioFS catalog ({0}) signed with different certificate: win7={1}, viofs={2}" -f $trk.Name, $sig64.Thumbprint, $sigVioFs.Thumbprint)
+  }
+}
+
 # 6. Write deterministic build-manifest.json (UTF-8 without BOM, LF) for CI & local ISO staging parity.
 $BuildManifestObj = [ordered]@{
   schema_version = 1
@@ -1582,6 +1941,21 @@ $BuildManifestObj = [ordered]@{
     x64   = 'agent/vag-agent.exe'
     x86   = 'agent/vag-agent-x86.exe'
     setup = 'agent/Setup.exe'
+  }
+  viofs = [ordered]@{
+    win7_x64   = 'viofs-win7-x64'
+    win7_x86   = 'viofs-win7-x86'
+    modern_x64 = 'viofs-modern-x64'
+    modern_x86 = 'viofs-modern-x86'
+  }
+  virtiofs = [ordered]@{
+    x64 = 'virtiofs/virtiofs.exe'
+    x86 = 'virtiofs/virtiofs-x86.exe'
+  }
+  winfsp = [ordered]@{
+    msi     = ('redist/' + $WinFsp.Filename)
+    version = $WinFsp.Version
+    sha256  = $WinFsp.Sha256
   }
 }
 if ($ProbeExe64 -and $ProbeExe86) {

@@ -45,6 +45,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)applyModernHTTPSForMachine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable message))completion;
 + (void)restartGuestForMachine:(VIMMachine *)machine;
 + (void)installGuestToolsForMachine:(VIMMachine *)machine window:(NSWindow *)window;
++ (nullable NSString *)guestToolsISOPath;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)previewMetalFXSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;
 + (void)previewFSRSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;

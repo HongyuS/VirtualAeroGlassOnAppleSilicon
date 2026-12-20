@@ -31,11 +31,17 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install meson ninja mako pyyaml
 
-      - name: Cache WDK 22621 km\x86 libraries (for 32-bit KMD linkage)
+      - name: Cache WDK 22621 km\x86 + KMDF 1.9 libraries
         uses: actions/cache@v6
         with:
-          path: ${{ runner.temp }}/wdk-22621-km-x86
-          key: windows-2022-wdk-22621-km-x86-v1
+          path: ${{ runner.temp }}/wdk-22621
+          key: windows-2022-wdk-22621-km-x86-kmdf19-v2
+
+      - name: Cache official WinFsp v2.2 MSI
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/winfsp-v2.2
+          key: windows-2022-winfsp-2.2.26323
 
       - name: Cache YY-Thunks v1.2.3 (for Windows XP SP3 thunking)
         uses: actions/cache@v6
@@ -43,7 +49,7 @@ jobs:
           path: ${{ runner.temp }}/yy-thunks-v1.2.3
           key: windows-2022-yy-thunks-v1.2.3
 
-      - name: Ensure Windows Driver Kit (WDK) and 22621 km\x86 libs are installed
+      - name: Ensure Windows Driver Kit (WDK) and 22621 km\x86 + KMDF 1.9 libs are installed
         shell: pwsh
         run: |
           $kitsRoot = 'C:\Program Files (x86)\Windows Kits\10'
@@ -66,7 +72,9 @@ jobs:
           Write-Host "WDK ready: Inf2Cat=$($hasInf2Cat.FullName), Header=$($hasUmdDdi.FullName)"
 
           $sysKmX86 = Join-Path $kitsRoot 'Lib\10.0.22621.0\km\x86'
-          $cacheKmX86 = Join-Path $env:RUNNER_TEMP 'wdk-22621-km-x86'
+          $cacheRoot = Join-Path $env:RUNNER_TEMP 'wdk-22621'
+          $cacheKmX86 = Join-Path $cacheRoot 'km\x86'
+          $cacheKmdf19 = Join-Path $cacheRoot 'wdf\kmdf'
           $kmX86Ready = ''
           foreach ($cand in @($sysKmX86, $cacheKmX86)) {
             if ((Test-Path (Join-Path $cand 'displib.lib')) -and
@@ -76,13 +84,23 @@ jobs:
               break
             }
           }
-          if (-not $kmX86Ready) {
-            Write-Host 'Extracting WDK 10.0.22621.0 km\x86 libraries side-by-side for 32-bit viogpu3d.sys...'
+          $kmdf19Ready = ''
+          if ((Test-Path (Join-Path $cacheKmdf19 'include\1.9\wdf.h')) -and
+              (Test-Path (Join-Path $cacheKmdf19 'lib\x64\1.9\wdfldr.lib')) -and
+              (Test-Path (Join-Path $cacheKmdf19 'lib\x86\1.9\wdfldr.lib'))) {
+            $kmdf19Ready = $cacheKmdf19
+          } elseif ((Test-Path (Join-Path $kitsRoot 'Include\wdf\kmdf\1.9\wdf.h')) -and
+                    (Test-Path (Join-Path $kitsRoot 'Lib\wdf\kmdf\x64\1.9\wdfldr.lib')) -and
+                    (Test-Path (Join-Path $kitsRoot 'Lib\wdf\kmdf\x86\1.9\wdfldr.lib'))) {
+            $kmdf19Ready = $kitsRoot
+          }
+          if (-not $kmX86Ready -or -not $kmdf19Ready) {
+            Write-Host 'Extracting WDK 10.0.22621.0 km\x86 + KMDF 1.9 libraries side-by-side...'
             $tmpRoot = Join-Path $env:RUNNER_TEMP 'wdk-22621-tmp'
             $layoutDir = Join-Path $tmpRoot 'layout'
             $extractDir = Join-Path $tmpRoot 'extract'
             $setupExe = Join-Path $tmpRoot 'wdksetup-22621.exe'
-            New-Item -ItemType Directory -Force -Path $layoutDir, $extractDir, $cacheKmX86 | Out-Null
+            New-Item -ItemType Directory -Force -Path $layoutDir, $extractDir, $cacheKmX86, $cacheKmdf19 | Out-Null
             try {
               Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/?linkid=2330411' -OutFile $setupExe
               $lp = Start-Process -FilePath $setupExe -ArgumentList "/layout `"$layoutDir`" /quiet /norestart" -Wait -PassThru
@@ -93,7 +111,7 @@ jobs:
               if (-not $msis) { $msis = Get-ChildItem $layoutDir -Filter '*.msi' -Recurse -ErrorAction SilentlyContinue }
               $seen = @{}
               $ordered = New-Object System.Collections.Generic.List[object]
-              foreach ($pat in @('(?i)(headers|libraries).*x86', '(?i)driver.*kit.*x86', '(?i)(headers|libraries)', '.*')) {
+              foreach ($pat in @('(?i)driver.*framework.*headers.*libs', '(?i)driver.*kit.*headers.*libs', '(?i)(headers|libraries).*x86', '(?i)(headers|libraries)', '.*')) {
                 foreach ($m in ($msis | Where-Object { $_.Name -match $pat })) {
                   if ($m -and -not $seen.ContainsKey($m.FullName)) {
                     $seen[$m.FullName] = $true
@@ -102,15 +120,29 @@ jobs:
                 }
               }
               foreach ($msi in $ordered) {
+                if ($kmX86Ready -and $kmdf19Ready) { break }
                 Write-Host "Extracting $($msi.Name)..."
                 $mp = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$extractDir`"" -Wait -PassThru
                 if ($mp.ExitCode -ne 0 -and $mp.ExitCode -ne 3010) { continue }
-                $disp = Get-ChildItem $extractDir -Filter 'displib.lib' -Recurse -ErrorAction SilentlyContinue |
-                  Where-Object { $_.DirectoryName -match '(?i)[\\/]km[\\/]x86$' } | Select-Object -First 1
-                if ($disp -and (Test-Path (Join-Path $disp.DirectoryName 'BufferOverflowK.lib')) -and (Test-Path (Join-Path $disp.DirectoryName 'ntoskrnl.lib'))) {
-                  Copy-Item -Force -Recurse -Path (Join-Path $disp.DirectoryName '*') -Destination $cacheKmX86
-                  $kmX86Ready = $cacheKmX86
-                  break
+                if (-not $kmX86Ready) {
+                  $disp = Get-ChildItem $extractDir -Filter 'displib.lib' -Recurse -ErrorAction SilentlyContinue |
+                    Where-Object { $_.DirectoryName -match '(?i)[\\/]km[\\/]x86$' } | Select-Object -First 1
+                  if ($disp -and (Test-Path (Join-Path $disp.DirectoryName 'BufferOverflowK.lib')) -and (Test-Path (Join-Path $disp.DirectoryName 'ntoskrnl.lib'))) {
+                    Copy-Item -Force -Recurse -Path (Join-Path $disp.DirectoryName '*') -Destination $cacheKmX86
+                    $kmX86Ready = $cacheKmX86
+                  }
+                }
+                if (-not $kmdf19Ready) {
+                  $extKits = Join-Path $extractDir 'Windows Kits\10'
+                  if ((Test-Path (Join-Path $extKits 'Include\wdf\kmdf\1.9\wdf.h')) -and
+                      (Test-Path (Join-Path $extKits 'Lib\wdf\kmdf\x64\1.9\wdfldr.lib')) -and
+                      (Test-Path (Join-Path $extKits 'Lib\wdf\kmdf\x86\1.9\wdfldr.lib'))) {
+                    New-Item -ItemType Directory -Force -Path (Join-Path $cacheKmdf19 'include\1.9'), (Join-Path $cacheKmdf19 'lib\x64\1.9'), (Join-Path $cacheKmdf19 'lib\x86\1.9') | Out-Null
+                    Copy-Item -Force -Path (Join-Path $extKits 'Include\wdf\kmdf\1.9\*') -Destination (Join-Path $cacheKmdf19 'include\1.9')
+                    Copy-Item -Force -Path (Join-Path $extKits 'Lib\wdf\kmdf\x64\1.9\*') -Destination (Join-Path $cacheKmdf19 'lib\x64\1.9')
+                    Copy-Item -Force -Path (Join-Path $extKits 'Lib\wdf\kmdf\x86\1.9\*') -Destination (Join-Path $cacheKmdf19 'lib\x86\1.9')
+                    $kmdf19Ready = $cacheKmdf19
+                  }
                 }
               }
             } finally {
@@ -120,8 +152,12 @@ jobs:
           if (-not $kmX86Ready) {
             throw 'Failed to provision WDK 10.0.22621.0 km\x86 libraries (displib.lib / BufferOverflowK.lib / ntoskrnl.lib).'
           }
-          Write-Host "WDK 22621 km\x86 ready: $kmX86Ready"
+          if (-not $kmdf19Ready) {
+            throw 'Failed to provision WDK 10.0.22621.0 KMDF 1.9 headers/libs (wdf.h / wdfldr.lib).'
+          }
+          Write-Host "WDK 22621 ready: km\x86=$kmX86Ready, kmdf19=$kmdf19Ready"
           "WDK22621_KM_X86=$kmX86Ready" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WDK22621_KMDF19=$kmdf19Ready" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build and sign multi-OS Windows driver packages & Guest Agent
         shell: pwsh
@@ -141,6 +177,8 @@ jobs:
             WorkDir        = (Join-Path $env:RUNNER_TEMP 'win7-work')
             OutDir         = $outDir
             Wdk22621KmX86  = $env:WDK22621_KM_X86
+            Wdk22621Kmdf19 = $env:WDK22621_KMDF19
+            WinFspCacheDir = (Join-Path $env:RUNNER_TEMP 'winfsp-v2.2')
             YyThunksDir    = (Join-Path $env:RUNNER_TEMP 'yy-thunks-v1.2.3')
             BuildProbe     = $true
           }
@@ -160,6 +198,13 @@ jobs:
             (Join-Path $outDir "pkg$minor-modern-x86\viogpu3d.cat"),
             (Join-Path $outDir 'xp-x86\viogpu_xp.inf'),
             (Join-Path $outDir 'xp-x86\vagvbe.sys'),
+            (Join-Path $outDir 'viofs-win7-x64\viofs.cat'),
+            (Join-Path $outDir 'viofs-win7-x86\viofs.cat'),
+            (Join-Path $outDir 'viofs-modern-x64\viofs.cat'),
+            (Join-Path $outDir 'viofs-modern-x86\viofs.cat'),
+            (Join-Path $outDir 'virtiofs\virtiofs.exe'),
+            (Join-Path $outDir 'virtiofs\virtiofs-x86.exe'),
+            (Join-Path $outDir 'redist\winfsp-2.2.26323.msi'),
             (Join-Path $outDir 'agent\vag-agent.exe'),
             (Join-Path $outDir 'agent\vag-agent-x86.exe'),
             (Join-Path $outDir 'agent\Setup.exe'),
@@ -239,8 +284,10 @@ jobs:
             Source/tests/test_win7_driver_signing.py \
             Source/tests/test_win7_pe_imports.py \
             Source/tests/test_windows_profiles.py \
+            Source/tests/test_windows_updates_catalog.py \
             Source/tests/test_vag_vm_create.py \
             Source/tests/test_vag_ctl.py
+          ./Source/scripts/test-machine-configuration
 
           TMP_HH="$(mktemp -d "$RUNNER_TEMP/vag-hh-tests.XXXXXX")"
           trap 'rm -rf "$TMP_HH"' EXIT

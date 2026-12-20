@@ -369,14 +369,14 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     if([self.section isEqual:@"General"]&&[keys containsObject:@"DiskGiB"]){[self readStorageSizes];[self render];return;}
     if([self.section isEqual:@"Sharing"]&&self.hardwareIndex==0&&self.machine.windowsGuest&&
-       ([keys containsObject:@"SharedFolders"]||[keys containsObject:@"NetworkMode"]||[keys containsObject:@"NetworkConnected"])){[self render];return;}
+       ([keys containsObject:@"SharedFolders"]||[keys containsObject:@"SharedFolderBackend"]||[keys containsObject:@"NetworkMode"]||[keys containsObject:@"NetworkConnected"])){[self render];return;}
     if([self showsNetworkDetails]&&([keys containsObject:@"NetworkMode"]||
        [keys containsObject:@"NetworkConnected"])){[self render];return;}
     if(![self.section isEqual:@"Hardware"])return;
     // Only rebuild panes whose layout or available choices depend on the edit.
     NSDictionary *paneKeys=@{
         @0:@[@"CPUBackend",@"X87Mode"],
-        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend"],
+        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend",@"WindowsVRAMMiB"],
         @2:@[@"MouseRegionAccommodation",@"InputReleaseShortcut",@"WindowsKeyboardMapping"],
         @3:@[@"NetworkMode",@"NetworkConnected"],
         @4:@[@"AudioInputDevice",@"AudioOutputDevice"],
@@ -802,6 +802,30 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSStackView *backendColumn=VIMColumn(@[backendRow,backendHint]);
             backendColumn.spacing=3;
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:")],backendColumn]];
+
+            VIMWindowsCapabilities winCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
+            NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiB(self.machine.guest,c);
+            NSPopUpButton *vramPopup=[NSPopUpButton new];
+            vramPopup.accessibilityLabel=VIMLocalized(@"settings.vram.label", @"Video Memory");
+            for(NSNumber *mib in @[@2048,@4096,@8192]) {
+                NSUInteger gb=mib.unsignedIntegerValue/1024;
+                [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)gb]];
+                vramPopup.lastItem.representedObject=mib;
+                if(!winCaps.is64Bit&&gb>2)vramPopup.lastItem.enabled=NO;
+            }
+            vramPopup.autoenablesItems=NO;
+            for(NSMenuItem *item in vramPopup.itemArray)if([item.representedObject unsignedIntegerValue]==effectiveVRAM)[vramPopup selectItem:item];
+            vramPopup.enabled=winCaps.is64Bit;
+            vramPopup.target=self;vramPopup.action=@selector(windowsVRAMChanged:);
+            NSTextField *vramHint=VIMText(winCaps.is64Bit
+                ?VIMLocalized(@"settings.vram.hint-x64", @"Sparse on-demand GPU memory (applies after restart; 4–8 GB recommended for large 3D games).")
+                :VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM."),NO);
+            vramHint.font=[NSFont systemFontOfSize:11];
+            vramHint.textColor=NSColor.secondaryLabelColor;
+            [vramHint.widthAnchor constraintEqualToConstant:310].active=YES;
+            NSStackView *vramCol=VIMColumn(@[vramPopup,vramHint]);
+            vramCol.spacing=3;
+            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.vram.title", @"Video Memory:")],vramCol]];
         }
         NSPopUpButton *renderer=nil;
         if([self.machine.guest isEqual:@"mojave"]) {
@@ -1487,11 +1511,38 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSArray<NSDictionary *> *sharedFolders=[c[@"SharedFolders"] isKindOfClass:NSArray.class]?c[@"SharedFolders"]:@[];
     NSMutableArray *views=[NSMutableArray new];
     [views addObject:VIMText(VIMLocalized(@"settings.zero-config-shared-folders", @"Shared Folders"),YES)];
-    [views addObject:VIMText(VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."),NO)];
+    VIMWindowsCapabilities shareCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
+    BOOL willUseVirtioFS=VIMWindowsShouldAttachVirtioFS(self.machine.guest,c);
+    [views addObject:VIMText(willUseVirtioFS
+        ?VIMLocalized(@"settings.windows-shared-folders-description-virtiofs", @"Folders added here are mounted automatically as local drive Z: via high-speed VirtIO-FS (works offline and across all network modes). You can also drag and drop files directly onto the virtual machine window.")
+        :VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."),NO)];
+
+    NSPopUpButton *backendPopup=[NSPopUpButton new];
+    backendPopup.accessibilityLabel=VIMLocalized(@"settings.sharing.backend-label", @"Shared Folder Engine");
+    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-auto", @"Automatic (VirtIO-FS, WebDAV Fallback)")];
+    backendPopup.lastItem.representedObject=@"auto";
+    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-virtiofs", @"VirtIO-FS Only (High-Speed Local Z:)")];
+    backendPopup.lastItem.representedObject=@"virtiofs";
+    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-webdav", @"WebDAV Only (Legacy Network Z:)")];
+    backendPopup.lastItem.representedObject=@"webdav";
+    NSString *curShareBackend=VIMWindowsSharedFolderBackend(self.machine.guest,c);
+    for(NSMenuItem *item in backendPopup.itemArray)if([item.representedObject isEqual:curShareBackend])[backendPopup selectItem:item];
+    backendPopup.enabled=shareCaps.hasVirtioFS;
+    backendPopup.target=self;backendPopup.action=@selector(sharedFolderBackendChanged:);
+    NSStackView *backendRow=[NSStackView stackViewWithViews:@[[NSTextField labelWithString:VIMLocalized(@"settings.sharing.backend-title", @"Shared Folder Engine:")],backendPopup]];
+    backendRow.spacing=8;backendRow.alignment=NSLayoutAttributeFirstBaseline;
+    [views addObject:backendRow];
+    NSTextField *backendNote=VIMText(shareCaps.hasVirtioFS
+        ?VIMLocalized(@"settings.sharing.backend-note", @"Changing the shared folder engine takes effect after restarting this virtual machine. Adding or removing folders applies immediately.")
+        :VIMLocalized(@"settings.sharing.backend-legacy-note", @"VirtIO-FS requires Windows 7 SP1 or later; this guest uses WebDAV."),NO);
+    backendNote.font=[NSFont systemFontOfSize:11];
+    backendNote.textColor=NSColor.secondaryLabelColor;
+    [views addObject:backendNote];
+
     NSString *networkMode=VIMNetworkMode(c);
     BOOL networkConnected=!c[@"NetworkConnected"]||[c[@"NetworkConnected"] boolValue];
     NSBox *warningBox=nil;
-    if(!networkConnected||![networkMode isEqual:@"shared"]) {
+    if(!willUseVirtioFS&&(!networkConnected||![networkMode isEqual:@"shared"])) {
         warningBox=[NSBox new];
         warningBox.boxType=NSBoxCustom;warningBox.cornerRadius=6;warningBox.borderWidth=0.5;
         warningBox.borderColor=[NSColor.systemOrangeColor colorWithAlphaComponent:0.45];
@@ -2119,6 +2170,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(![backend isKindOfClass:NSString.class])return;
     [self commitSettings:@{@"NeptuneBackend":backend}];
 }
+- (void)windowsVRAMChanged:(NSPopUpButton *)sender {
+    NSNumber *vram=sender.selectedItem.representedObject;
+    if(![vram isKindOfClass:NSNumber.class])return;
+    [self commitSettings:@{@"WindowsVRAMMiB":vram}];
+}
+- (void)sharedFolderBackendChanged:(NSPopUpButton *)sender {
+    NSString *backend=sender.selectedItem.representedObject;
+    if(![backend isKindOfClass:NSString.class])return;
+    [self commitSettings:@{@"SharedFolderBackend":backend}];
+}
 - (void)openD3DMetalSetup:(id)sender {
     (void)sender;
     __weak typeof(self) weakSelf=self;
@@ -2140,8 +2201,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL retina=VIMGuestSupportsRetinaDisplay(editable);
     BOOL winRetina=self.machine.windowsGuest?VIMWindowsDefaultRetinaEnabled(self.machine.guest,editable):NO;
     BOOL winAutoScale=self.machine.windowsGuest?VIMWindowsDefaultAutoDisplayScalingEnabled(self.machine.guest,editable):NO;
+    NSUInteger curMemMiB=[editable[@"MemoryMiB"] unsignedIntegerValue]?:VIMWindowsDefaultMemoryMiB(self.machine.guest,editable);
+    NSUInteger defaultVRAM=self.machine.windowsGuest?VIMWindowsDefaultVRAMMiBForMemory(self.machine.guest,editable,curMemMiB):2048;
     NSDictionary *displayDefaults=self.machine.windowsGuest?
-        @{@"DisplayMode":winRetina?@"space":@"scaled",@"RetinaEnabled":@(winRetina),@"AutoDisplayScalingEnabled":@(winAutoScale),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":VIMDefaultDisplayRefreshRate(editable),@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt"}:
+        @{@"DisplayMode":winRetina?@"space":@"scaled",@"RetinaEnabled":@(winRetina),@"AutoDisplayScalingEnabled":@(winAutoScale),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":VIMDefaultDisplayRefreshRate(editable),@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt",@"WindowsVRAMMiB":@(defaultVRAM)}:
         @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50};
     NSDictionary *inputDefaults=self.machine.windowsGuest?
         @{@"MouseRegionAccommodation":@"automatic",@"InputReleaseShortcut":@"control-option",@"WindowsKeyboardMapping":@"default",@"RelativeMouseRawInput":@YES}:

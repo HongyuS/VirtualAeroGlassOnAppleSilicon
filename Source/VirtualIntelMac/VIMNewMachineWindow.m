@@ -12,6 +12,7 @@
 #import "VIMInstallerSource.h"
 #import "VIMInstallerAssembly.h"
 #import "VIMDownload.h"
+#import "VIMWindowsUpdateCatalog.h"
 #import "VIMAlerts.h"
 #import "VIMAutomaticSetup.h"
 #import "VIMRecommendedApps.h"
@@ -529,6 +530,15 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property NSGridRow *windowsOptionsRow;
 @property NSButton *windowsExpressCheckbox;
 @property NSButton *windowsUEFICheckbox;
+@property NSGridRow *windowsUpdatesRow;
+@property NSButton *windowsUpdatesCheckbox;
+@property NSTextField *windowsUpdatesStatusLabel;
+@property NSButton *windowsUpdatesImportButton;
+@property NSButton *windowsUpdatesCancelButton;
+@property(strong, nullable) VIMWindowsUpdateDownloadHandle *windowsUpdatesDownloadHandle;
+@property NSUInteger windowsUpdatesCacheGeneration;
+@property(copy, nullable) NSString *windowsUpdatesCacheKey;
+@property(strong, nullable) VIMWindowsUpdateCacheStatus *cachedWindowsUpdatesStatus;
 @property(copy, nullable) NSDictionary<NSString *, id> *inspectedWindowsISO;
 @property NSUInteger isoInspectGeneration;
 @property BOOL inspectingISO;
@@ -797,6 +807,26 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         self.windowsUEFICheckbox.toolTip=VIMLocalized(@"creation.windows-uefi-tooltip", @"Default is legacy BIOS (MBR), compatible with both 32-bit and 64-bit ISOs. Enable UEFI (OVMF x64 / GPT) only for 64-bit Windows 8, 8.1, or 10 ISOs.");
         NSStackView *windowsOptionsView=[NSStackView stackViewWithViews:@[self.windowsExpressCheckbox,self.windowsUEFICheckbox]];
         windowsOptionsView.spacing=12;windowsOptionsView.alignment=NSLayoutAttributeCenterY;
+
+        self.windowsUpdatesCheckbox=[NSButton checkboxWithTitle:VIMLocalized(@"creation.windows-updates-default", @"Download Windows 7 updates") target:self action:@selector(windowsOptionsChanged:)];
+        self.windowsUpdatesCheckbox.state=NSControlStateValueOn;
+        self.windowsUpdatesCheckbox.toolTip=VIMLocalized(@"creation.windows-updates-tooltip", @"Downloads official Windows 7 SP1 updates from Microsoft into a local cache for offline reuse, enabling fast shared folders and modern HTTPS.");
+        self.windowsUpdatesImportButton=[NSButton buttonWithTitle:VIMLocalized(@"creation.windows-updates-import", @"Import…") target:self action:@selector(importWindowsUpdates:)];
+        self.windowsUpdatesImportButton.controlSize=NSControlSizeSmall;
+        self.windowsUpdatesCancelButton=[NSButton buttonWithTitle:VIMLocalized(@"common.cancel", @"Cancel") target:self action:@selector(cancelWindowsUpdatesDownload:)];
+        self.windowsUpdatesCancelButton.controlSize=NSControlSizeSmall;
+        self.windowsUpdatesCancelButton.hidden=YES;
+        NSStackView *updatesTopRow=[NSStackView stackViewWithViews:@[self.windowsUpdatesCheckbox,self.windowsUpdatesImportButton,self.windowsUpdatesCancelButton]];
+        updatesTopRow.spacing=6;updatesTopRow.alignment=NSLayoutAttributeCenterY;
+        self.windowsUpdatesStatusLabel=[NSTextField labelWithString:@""];
+        self.windowsUpdatesStatusLabel.font=[NSFont systemFontOfSize:11];
+        self.windowsUpdatesStatusLabel.textColor=NSColor.secondaryLabelColor;
+        self.windowsUpdatesStatusLabel.lineBreakMode=NSLineBreakByTruncatingTail;
+        NSStackView *windowsUpdatesRowView=[NSStackView stackViewWithViews:@[updatesTopRow,self.windowsUpdatesStatusLabel]];
+        windowsUpdatesRowView.orientation=NSUserInterfaceLayoutOrientationVertical;
+        windowsUpdatesRowView.alignment=NSLayoutAttributeLeading;
+        windowsUpdatesRowView.spacing=2;
+        [windowsUpdatesRowView.widthAnchor constraintLessThanOrEqualToConstant:285].active=YES;
         self.systemTitle=AssistantText(VIMLocalized(@"creation.configure-your-mac", @"Configure Your Mac"),27,NSFontWeightSemibold);
 #if defined(__arm64__)
         BOOL appleSilicon=YES;
@@ -826,12 +856,14 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
             @[[self configurationLabel:@"Location" symbol:@"folder"],self.locationPopup],
             @[[self configurationLabel:@"Installer" symbol:@"opticaldisc"],windowsISORowView],
             @[[self configurationLabel:@"Edition" symbol:@"square.stack.3d.up"],self.windowsEditionPopup],
-            @[[self configurationLabel:@"Options" symbol:@"wand.and.stars"],windowsOptionsView]]];
-        form.rowSpacing=16;form.columnSpacing=14;form.yPlacement=NSGridCellPlacementCenter;[form columnAtIndex:0].xPlacement=NSGridCellPlacementLeading;
+            @[[self configurationLabel:@"Options" symbol:@"wand.and.stars"],windowsOptionsView],
+            @[[self configurationLabel:@"Updates" symbol:@"arrow.down.circle"],windowsUpdatesRowView]]];
+        form.rowSpacing=14;form.columnSpacing=14;form.yPlacement=NSGridCellPlacementCenter;[form columnAtIndex:0].xPlacement=NSGridCellPlacementLeading;
         self.hardwareForm=form;
         self.usernameRow=[form rowAtIndex:1];self.passwordRow=[form rowAtIndex:2];
         self.locationRow=[form rowAtIndex:6];self.windowsISORow=[form rowAtIndex:7];
         self.windowsEditionRow=[form rowAtIndex:8];self.windowsOptionsRow=[form rowAtIndex:9];
+        self.windowsUpdatesRow=[form rowAtIndex:10];
         NSTextField *intro=AssistantText(VIMLocalized(@"creation.start-with-the-recommended-settings-or-make-room-for-the", @"Start with the recommended settings, or make room for the apps you want to run."),14,NSFontWeightRegular);
         NSTextField *storage=AssistantText(VIMIsWindowsGuest(defaultGuest)?VIMLocalized(@"creation.windows-storage-note", @"The virtual disk expands dynamically as files are written and can be enlarged later in Settings."):VIMLocalized(@"creation.storage-size-can-t-be-changed-later-if-you-need", @"Storage size can’t be changed later. If you need additional storage in the future, set a larger size now."),12,NSFontWeightRegular);storage.textColor=NSColor.secondaryLabelColor;
         self.storageNoteLabel=storage;
@@ -988,7 +1020,8 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         @"Location":VIMLocalized(@"creation.label.library", @"Library"),
         @"Installer":VIMLocalized(@"creation.label.installer-iso", @"Installer ISO"),
         @"Edition":VIMLocalized(@"creation.label.edition", @"Edition"),
-        @"Options":VIMLocalized(@"creation.label.options", @"Setup")};
+        @"Options":VIMLocalized(@"creation.label.options", @"Setup"),
+        @"Updates":VIMLocalized(@"creation.label.updates", @"Updates")};
     NSImage *image=[[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]
         imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:NSFont.systemFontSize weight:NSFontWeightRegular]];
     if([symbol isEqual:@"arrow.down.circle"]){
@@ -1936,8 +1969,124 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     self.windowsUEFICheckbox.hidden=!canUEFI;
     if(!canUEFI)self.windowsUEFICheckbox.state=NSControlStateValueOff;
     [self setHardwareFormRow:9 hidden:!(canExpress||canUEFI)];
+    BOOL showUpdates=NO;
+    if(windows&&canExpress&&self.windowsExpressCheckbox.state==NSControlStateValueOn&&ed!=nil) {
+        NSString *edArch=ed[@"Arch"]?:@"x64";
+        NSUInteger edBuild=[ed[@"Build"] unsignedIntegerValue];
+        if(edBuild==0)edBuild=VIMWindowsResolveNTVersion(guest,seed).build;
+        NSArray<VIMWindowsUpdateEntry *> *catEntries=[VIMWindowsUpdateCatalog entriesForGuest:guest arch:edArch build:edBuild catalogURL:nil error:nil];
+        if(catEntries.count>0) {
+            showUpdates=YES;
+            int64_t totalBytes=0;
+            for(VIMWindowsUpdateEntry *e in catEntries)totalBytes+=e.bytes;
+            NSString *sizeStr=[NSByteCountFormatter stringFromByteCount:totalBytes countStyle:NSByteCountFormatterCountStyleFile];
+            NSString *cacheKey=[NSString stringWithFormat:@"%@|%@|%lu",guest,edArch,(unsigned long)edBuild];
+            if([self.windowsUpdatesCacheKey isEqualToString:cacheKey]&&self.cachedWindowsUpdatesStatus) {
+                VIMWindowsUpdateCacheStatus *uStatus=self.cachedWindowsUpdatesStatus;
+                if(uStatus.allCached) {
+                    self.windowsUpdatesCheckbox.title=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-cached-title", @"Required Windows 7 updates (%@)"),sizeStr];
+                    self.windowsUpdatesStatusLabel.stringValue=VIMLocalized(@"creation.windows-updates-cached-badge", @"Cached locally — ready offline");
+                    self.windowsUpdatesStatusLabel.textColor=NSColor.systemGreenColor;
+                    self.windowsUpdatesImportButton.hidden=YES;
+                } else {
+                    self.windowsUpdatesCheckbox.title=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-download-title", @"Download Windows 7 updates (%@)"),sizeStr];
+                    if(uStatus.cachedCount>0) {
+                        self.windowsUpdatesStatusLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-partial-badge", @"%lu of %lu cached · Saved for reuse"),(unsigned long)uStatus.cachedCount,(unsigned long)uStatus.totalCount];
+                    } else {
+                        self.windowsUpdatesStatusLabel.stringValue=VIMLocalized(@"creation.windows-updates-download-badge", @"Saved for reuse · Enables fast shared folders");
+                    }
+                    self.windowsUpdatesStatusLabel.textColor=NSColor.secondaryLabelColor;
+                    self.windowsUpdatesImportButton.hidden=NO;
+                }
+            } else {
+                // Verify 66 MB SHA-256 asynchronously off the main thread so UI never freezes.
+                self.windowsUpdatesCheckbox.title=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-download-title", @"Download Windows 7 updates (%@)"),sizeStr];
+                self.windowsUpdatesStatusLabel.stringValue=VIMLocalized(@"creation.windows-updates-checking-badge", @"Checking local update cache…");
+                self.windowsUpdatesStatusLabel.textColor=NSColor.secondaryLabelColor;
+                self.windowsUpdatesImportButton.hidden=NO;
+                NSUInteger gen=++self.windowsUpdatesCacheGeneration;
+                __weak VIMNewMachineWindow *weakSelf=self;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                    VIMWindowsUpdateCacheStatus *uStatus=[VIMWindowsUpdateCatalog cacheStatusForGuest:guest arch:edArch build:edBuild cacheDirectory:nil];
+                    dispatch_async(dispatch_get_main_queue(),^{
+                        VIMNewMachineWindow *s=weakSelf;
+                        if(!s||s.windowsUpdatesCacheGeneration!=gen)return;
+                        s.windowsUpdatesCacheKey=cacheKey;
+                        s.cachedWindowsUpdatesStatus=uStatus;
+                        [s refreshWindowsISORow];
+                    });
+                });
+            }
+        }
+    }
+    [self setHardwareFormRow:10 hidden:!showUpdates];
     if(!self.creating)self.createButton.enabled=!(windows&&self.inspectingISO);
     [self automaticSetupChanged:nil];
+}
+- (void)importWindowsUpdatesForEntries:(NSArray<VIMWindowsUpdateEntry *> *)entries
+                            completion:(void (^_Nullable)(NSUInteger importedCount))completion {
+    if(!entries.count) {
+        if(completion)completion(0);
+        return;
+    }
+    NSOpenPanel *panel=[NSOpenPanel openPanel];
+    panel.canChooseDirectories=YES;
+    panel.canChooseFiles=NO;
+    panel.allowsMultipleSelection=NO;
+    panel.prompt=VIMLocalized(@"creation.windows-updates-import-prompt", @"Import");
+    panel.message=VIMLocalized(@"creation.windows-updates-import-message", @"Choose a folder containing downloaded Windows 7 SP1 update (.msu) files. Verified files will be saved to your local cache for offline reuse.");
+    __weak VIMNewMachineWindow *weakSelf=self;
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
+        if(response!=NSModalResponseOK||!panel.URL) {
+            if(completion)completion(0);
+            return;
+        }
+        VIMNewMachineWindow *s=weakSelf;
+        if(!s)return;
+        NSURL *pickedURL=panel.URL;
+        s.windowsUpdatesImportButton.enabled=NO;
+        s.windowsUpdatesStatusLabel.stringValue=VIMLocalized(@"creation.windows-updates-importing-badge", @"Verifying local update files…");
+        s.windowsUpdatesStatusLabel.textColor=NSColor.secondaryLabelColor;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            NSError *impErr=nil;
+            NSUInteger imported=[VIMWindowsUpdateCatalog importUpdatesFromDirectory:pickedURL entries:entries cacheDirectory:nil error:&impErr];
+            dispatch_async(dispatch_get_main_queue(),^{
+                VIMNewMachineWindow *live=weakSelf;
+                if(!live)return;
+                live.windowsUpdatesImportButton.enabled=!live.creating;
+                live.windowsUpdatesCacheKey=nil;
+                live.cachedWindowsUpdatesStatus=nil;
+                [live refreshWindowsISORow];
+                if(imported==0) {
+                    NSAlert *alert=[NSAlert new];
+                    alert.messageText=VIMLocalized(@"creation.windows-updates-import-none-title", @"No Matching Updates Found");
+                    alert.informativeText=impErr?[VIMWindowsUpdateCatalog userFriendlyReasonForError:impErr]:VIMLocalized(@"creation.windows-updates-import-none-detail", @"No verified Windows 7 SP1 update (.msu) files were found in the selected folder.");
+                    [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                    VIMPresentAlert(alert,live.window,^(NSModalResponse r){
+                        (void)r;
+                        if(completion)completion(0);
+                    });
+                } else {
+                    if(completion)completion(imported);
+                }
+            });
+        });
+    }];
+}
+- (void)importWindowsUpdates:(id)sender {
+    (void)sender;
+    if(self.creating)return;
+    NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
+    NSDictionary *ed=[self selectedWindowsEdition];
+    if(!ed)return;
+    NSString *edArch=ed[@"Arch"]?:@"x64";
+    NSUInteger edBuild=[ed[@"Build"] unsignedIntegerValue]?:VIMWindowsResolveNTVersion(guest,[self effectiveWindowsSeedConfigForGuest:guest]).build;
+    NSArray<VIMWindowsUpdateEntry *> *entries=[VIMWindowsUpdateCatalog entriesForGuest:guest arch:edArch build:edBuild catalogURL:nil error:nil];
+    [self importWindowsUpdatesForEntries:entries completion:nil];
+}
+- (void)cancelWindowsUpdatesDownload:(id)sender {
+    (void)sender;
+    [self.windowsUpdatesDownloadHandle cancel];
 }
 - (void)chooseISOForConfiguration:(id)sender {
     (void)sender;
@@ -2153,80 +2302,171 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     NSString *expressUser=[[self.guestUsername.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] copy];
     if(!expressUser.length)expressUser=VIMAutomaticSetup.defaultUsername?:@"User";
     NSString *expressPass=[(self.visibleGuestPassword.hidden?self.guestPassword.stringValue:self.visibleGuestPassword.stringValue) copy];
-    self.creating=YES;
-    self.createButton.enabled=self.chooseButton.enabled=self.backButton.enabled=self.changeISOButton.enabled=self.clearISOButton.enabled=self.locationPopup.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=self.cpuField.enabled=self.memoryField.enabled=self.cpuSlider.enabled=self.memorySlider.enabled=self.windowsEditionPopup.enabled=self.windowsExpressCheckbox.enabled=self.windowsUEFICheckbox.enabled=NO;
-    self.status=self.configurationStatus;
-    self.progress=self.configurationProgress;
-    self.configurationStatus.stringValue=VIMLocalized(@"creation.creating-virtual-disk", @"Creating virtual disk…");
-    self.configurationProgressStack.hidden=NO;
-    [self.configurationProgress startAnimation:nil];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-        NSError *error=nil;
-        NSURL *tempExpressFile=nil;
-        VIMMachine *machine=nil;
-        @try {
-            if(wantExpress&&selectedEd) {
-                NSString *tmpPath=[NSTemporaryDirectory() stringByAppendingPathComponent:[@"vag-exp-" stringByAppendingString:NSUUID.UUID.UUIDString]];
-                if([installerKind isEqual:@"nt5"]) {
-                    NSString *sif=VIMWindowsRenderXPWinntSIF(expressUser,expressPass,selectedEd[@"Language"]);
-                    NSData *flp=VIMWindowsBuildFAT12FloppyWithWinntSIF(sif);
-                    tempExpressFile=[NSURL fileURLWithPath:[tmpPath stringByAppendingPathExtension:@"img"]];
-                    if(!flp) {
-                        tempExpressFile=nil;
-                        error=[NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"creation.express-floppy-failed", @"Could not build the Windows XP Express Install floppy image.")}];
-                    } else if(![flp writeToURL:tempExpressFile options:NSDataWritingAtomic error:&error]) {
-                        tempExpressFile=nil;
+
+    void (^setControlsEnabled)(BOOL)=^(BOOL enabled){
+        self.chooseButton.enabled=self.backButton.enabled=self.changeISOButton.enabled=self.clearISOButton.enabled=
+        self.locationPopup.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=
+        self.cpuField.enabled=self.memoryField.enabled=self.cpuSlider.enabled=self.memorySlider.enabled=
+        self.windowsEditionPopup.enabled=self.windowsExpressCheckbox.enabled=self.windowsUEFICheckbox.enabled=
+        self.windowsUpdatesCheckbox.enabled=self.windowsUpdatesImportButton.enabled=enabled;
+        self.createButton.enabled=enabled&&!self.inspectingISO;
+    };
+
+    void (^proceedWithStagedUpdates)(NSArray<NSDictionary<NSString *, id> *> * _Nullable)=^(NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates){
+        self.creating=YES;
+        setControlsEnabled(NO);
+        self.windowsUpdatesCancelButton.hidden=YES;
+        self.status=self.configurationStatus;
+        self.progress=self.configurationProgress;
+        self.configurationProgress.indeterminate=YES;
+        self.configurationStatus.stringValue=VIMLocalized(@"creation.creating-virtual-disk", @"Creating virtual disk…");
+        self.configurationProgressStack.hidden=NO;
+        [self.configurationProgress startAnimation:nil];
+        NSString *guestToolsISO=[VIMSession guestToolsISOPath];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            NSError *error=nil;
+            NSURL *tempExpressFile=nil;
+            VIMMachine *machine=nil;
+            @try {
+                if(wantExpress&&selectedEd) {
+                    NSString *tmpPath=[NSTemporaryDirectory() stringByAppendingPathComponent:[@"vag-exp-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+                    if([installerKind isEqual:@"nt5"]) {
+                        NSString *sif=VIMWindowsRenderXPWinntSIF(expressUser,expressPass,selectedEd[@"Language"]);
+                        NSData *flp=VIMWindowsBuildFAT12FloppyWithWinntSIF(sif);
+                        tempExpressFile=[NSURL fileURLWithPath:[tmpPath stringByAppendingPathExtension:@"img"]];
+                        if(!flp) {
+                            tempExpressFile=nil;
+                            error=[NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"creation.express-floppy-failed", @"Could not build the Windows XP Express Install floppy image.")}];
+                        } else if(![flp writeToURL:tempExpressFile options:NSDataWritingAtomic error:&error]) {
+                            tempExpressFile=nil;
+                        } else {
+                            createOptions[@"ExpressFloppyFile"]=tempExpressFile;
+                        }
                     } else {
-                        createOptions[@"ExpressFloppyFile"]=tempExpressFile;
-                    }
-                } else {
-                    BOOL uefiGPT=[createOptions[@"FirmwareSource"] isEqual:@"ovmf-x64"];
-                    NSString *xml=VIMWindowsRenderAutounattendXML(
-                        guest,
-                        selectedEd[@"Arch"]?:@"x64",
-                        [selectedEd[@"Build"] unsignedIntegerValue],
-                        [selectedEd[@"Index"] integerValue],
-                        selectedEd[@"EditionID"],
-                        selectedEd[@"Language"],
-                        expressUser,
-                        expressPass,
-                        uefiGPT,
-                        [selectedEd[@"IsServer"] boolValue]);
-                    tempExpressFile=[NSURL fileURLWithPath:[tmpPath stringByAppendingPathExtension:@"iso"]];
-                    if(VIMWindowsCreateExpressISOFromXML(xml,tempExpressFile,&error)) {
-                        createOptions[@"ExpressSetupISOFile"]=tempExpressFile;
-                    } else {
-                        tempExpressFile=nil;
+                        BOOL uefiGPT=[createOptions[@"FirmwareSource"] isEqual:@"ovmf-x64"];
+                        NSString *edArch=selectedEd[@"Arch"]?:@"x64";
+                        NSUInteger edBuild=[selectedEd[@"Build"] unsignedIntegerValue]?:VIMWindowsResolveNTVersion(guest,createOptions).build;
+                        BOOL hasTemplates=(VIMWindowsExpressTemplatesDirectory()!=nil);
+                        NSString *xml=VIMWindowsRenderAutounattendXMLWithOptions(
+                            guest,
+                            edArch,
+                            edBuild,
+                            [selectedEd[@"Index"] integerValue],
+                            selectedEd[@"EditionID"],
+                            selectedEd[@"Language"],
+                            expressUser,
+                            expressPass,
+                            uefiGPT,
+                            [selectedEd[@"IsServer"] boolValue],
+                            hasTemplates);
+                        tempExpressFile=[NSURL fileURLWithPath:[tmpPath stringByAppendingPathExtension:@"iso"]];
+                        if(VIMWindowsCreateExpressISO(xml,guest,edArch,edBuild,expressUser,guestToolsISO,stagedUpdates,nil,tempExpressFile,&error)) {
+                            createOptions[@"ExpressSetupISOFile"]=tempExpressFile;
+                        } else {
+                            tempExpressFile=nil;
+                        }
                     }
                 }
+                if(!error) {
+                    machine=[VIMMachine createWindowsGuest:guest name:name diskGiB:(NSUInteger)size
+                        cores:cores memoryMiB:memoryMiB installerISO:installerISO options:createOptions
+                        library:library qemuImage:image error:&error];
+                }
+            } @finally {
+                if(tempExpressFile)[NSFileManager.defaultManager removeItemAtURL:tempExpressFile error:nil];
             }
-            if(!error) {
-                machine=[VIMMachine createWindowsGuest:guest name:name diskGiB:(NSUInteger)size
-                    cores:cores memoryMiB:memoryMiB installerISO:installerISO options:createOptions
-                    library:library qemuImage:image error:&error];
-            }
-        } @finally {
-            if(tempExpressFile)[NSFileManager.defaultManager removeItemAtURL:tempExpressFile error:nil];
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.creating=NO;
-            self.chooseButton.enabled=self.backButton.enabled=self.changeISOButton.enabled=self.clearISOButton.enabled=self.locationPopup.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=self.cpuField.enabled=self.memoryField.enabled=self.cpuSlider.enabled=self.memorySlider.enabled=self.windowsEditionPopup.enabled=self.windowsExpressCheckbox.enabled=self.windowsUEFICheckbox.enabled=YES;
-            self.createButton.enabled=!self.inspectingISO;
-            [self.configurationProgress stopAnimation:nil];
-            self.configurationProgressStack.hidden=YES;
-            self.configurationStatus.stringValue=@"";
-            if(!machine){[self presentCreationTitle:VIMLocalized(@"creation.your-vm-couldn-t-be-set-up", @"Your virtual machine couldn’t be set up") detail:error.localizedDescription?:VIMLocalized(@"creation.could-not-create-windows-vm", @"Could not create this Windows virtual machine.")];return;}
-            [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
-            if(!installerISO) {
-                [VIMSession showMachineWindow:machine];
-                [self close];
-                return;
-            }
-            NSError *launchError=nil;
-            if([VIMSession openMachine:machine error:&launchError])[self close];
-            else [self presentCreationTitle:VIMLocalized(@"creation.your-vm-couldn-t-be-set-up", @"Your virtual machine couldn’t be set up") detail:[NSString stringWithFormat:VIMLocalized(@"creation.windows-created-but-could-not-start", @"The virtual machine was created but could not start: %@"),launchError.localizedDescription]];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.creating=NO;
+                setControlsEnabled(YES);
+                [self.configurationProgress stopAnimation:nil];
+                self.configurationProgressStack.hidden=YES;
+                self.configurationStatus.stringValue=@"";
+                if(!machine){[self presentCreationTitle:VIMLocalized(@"creation.your-vm-couldn-t-be-set-up", @"Your virtual machine couldn’t be set up") detail:error.localizedDescription?:VIMLocalized(@"creation.could-not-create-windows-vm", @"Could not create this Windows virtual machine.")];return;}
+                [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+                if(!installerISO) {
+                    [VIMSession showMachineWindow:machine];
+                    [self close];
+                    return;
+                }
+                NSError *launchError=nil;
+                if([VIMSession openMachine:machine error:&launchError])[self close];
+                else [self presentCreationTitle:VIMLocalized(@"creation.your-vm-couldn-t-be-set-up", @"Your virtual machine couldn’t be set up") detail:[NSString stringWithFormat:VIMLocalized(@"creation.windows-created-but-could-not-start", @"The virtual machine was created but could not start: %@"),launchError.localizedDescription]];
+            });
         });
-    });
+    };
+
+    if(wantExpress&&selectedEd&&![installerKind isEqual:@"nt5"]&&self.windowsUpdatesCheckbox.state==NSControlStateValueOn) {
+        NSString *edArch=selectedEd[@"Arch"]?:@"x64";
+        NSUInteger edBuild=[selectedEd[@"Build"] unsignedIntegerValue]?:VIMWindowsResolveNTVersion(guest,createOptions).build;
+        NSArray<VIMWindowsUpdateEntry *> *uEntries=[VIMWindowsUpdateCatalog entriesForGuest:guest arch:edArch build:edBuild catalogURL:nil error:nil];
+        if(uEntries.count>0) {
+            self.creating=YES;
+            setControlsEnabled(NO);
+            self.windowsUpdatesCancelButton.hidden=NO;
+            self.configurationProgress.indeterminate=NO;
+            self.configurationProgress.minValue=0;
+            self.configurationProgress.maxValue=1;
+            self.configurationProgress.doubleValue=0;
+            self.configurationStatus.stringValue=VIMLocalized(@"creation.windows-updates-downloading", @"Preparing Windows 7 updates…");
+            self.configurationProgressStack.hidden=NO;
+            __weak typeof(self) weakSelf=self;
+            self.windowsUpdatesDownloadHandle=[VIMWindowsUpdateCatalog ensureEntriesCached:uEntries cacheDirectory:nil statusProgress:^(VIMWindowsUpdateProgress *st){
+                typeof(self) s=weakSelf;
+                if(!s)return;
+                double frac=(st.totalBytes>0)?MIN(1.0,MAX(0.0,(double)st.completedBytes/(double)st.totalBytes)):0.0;
+                s.configurationProgress.doubleValue=frac;
+                s.configurationStatus.stringValue=st.statusMessage;
+            } completion:^(BOOL ok,NSArray<NSDictionary<NSString *,id> *> *staged,NSError *dlErr){
+                typeof(self) s=weakSelf;
+                if(!s)return;
+                s.windowsUpdatesDownloadHandle=nil;
+                s.windowsUpdatesCancelButton.hidden=YES;
+                s.windowsUpdatesCacheKey=nil;
+                s.cachedWindowsUpdatesStatus=nil;
+                [s refreshWindowsISORow];
+                if(ok) {
+                    proceedWithStagedUpdates(staged);
+                    return;
+                }
+                s.creating=NO;
+                setControlsEnabled(YES);
+                s.configurationProgressStack.hidden=YES;
+                s.configurationStatus.stringValue=@"";
+                if(dlErr&&[dlErr.domain isEqualToString:NSCocoaErrorDomain]&&dlErr.code==NSUserCancelledError) {
+                    return;
+                }
+                NSString *reason=[VIMWindowsUpdateCatalog userFriendlyReasonForError:dlErr];
+                NSUInteger savedCount=[dlErr.userInfo[VIMWindowsUpdateCompletedCountKey] unsignedIntegerValue];
+                NSUInteger totalCount=[dlErr.userInfo[VIMWindowsUpdateTotalCountKey] unsignedIntegerValue]?:uEntries.count;
+                NSString *resumeNote=savedCount>0
+                    ?[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-failed-saved-partial", @"%lu of %lu updates were saved, so retrying will resume where it left off."), (unsigned long)savedCount, (unsigned long)totalCount]
+                    :VIMLocalized(@"creation.windows-updates-failed-saved-generic", @"Completed files are saved automatically, so retrying picks up where it left off.");
+                NSAlert *alert=[NSAlert new];
+                alert.messageText=VIMLocalized(@"creation.windows-updates-failed-title", @"Couldn’t Download Windows 7 Updates");
+                alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"creation.windows-updates-failed-detail", @"%@ %@\n\nIf you continue without updates, shared folders will use compatibility mode and you can update anytime later."),reason,resumeNote];
+                [alert addButtonWithTitle:VIMLocalized(@"creation.windows-updates-retry", @"Retry")];
+                [alert addButtonWithTitle:VIMLocalized(@"creation.windows-updates-import-local", @"Import Local Files…")];
+                [alert addButtonWithTitle:VIMLocalized(@"creation.windows-updates-continue-without", @"Continue Without Updates")];
+                [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+                VIMPresentAlert(alert,s.window,^(NSModalResponse resp){
+                    if(resp==NSAlertFirstButtonReturn) {
+                        [s createWindowsMachineWithGuest:guest installerISO:installerISO];
+                    } else if(resp==NSAlertSecondButtonReturn) {
+                        [s importWindowsUpdatesForEntries:uEntries completion:^(NSUInteger importedCount){
+                            if(importedCount>0) {
+                                [s createWindowsMachineWithGuest:guest installerISO:installerISO];
+                            }
+                        }];
+                    } else if(resp==NSAlertThirdButtonReturn) {
+                        proceedWithStagedUpdates(nil);
+                    }
+                });
+            }];
+            return;
+        }
+    }
+
+    proceedWithStagedUpdates(nil);
 }
 - (void)beginSetup:(id)sender {
     if(self.creating||self.transfer||self.assembly)return;
