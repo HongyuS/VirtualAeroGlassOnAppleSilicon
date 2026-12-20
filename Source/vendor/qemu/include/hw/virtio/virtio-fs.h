@@ -26,6 +26,11 @@
 #define VIRTIO_FS_DEFAULT_NUM_WORKERS        16
 #define VIRTIO_FS_MAX_WORKERS                64
 #define VIRTIO_FS_HIPRIO_WORKERS             2
+#define VIRTIO_FS_MAX_SPINNERS               2
+#define VIRTIO_FS_SPIN_BUDGET_NS             25000LL /* 25 us bounded spin */
+#define VIRTIO_FS_INLINE_RW_MAX_BYTES        (64U * 1024U)
+#define VIRTIO_FS_INLINE_RW_STALL_NS         2000000LL   /* 2 ms */
+#define VIRTIO_FS_INLINE_RW_BACKOFF_NS       100000000LL /* 100 ms */
 #define VIRTIO_FS_DEFAULT_MAX_WRITE          (1024U * 1024U)
 #define VIRTIO_FS_MAX_ALLOWED_WRITE          (4U * 1024U * 1024U)
 #define VIRTIO_FS_REVOKED_GRACE_MS           3000LL
@@ -179,7 +184,32 @@ void virtio_fs_stage_snapshot(VirtIOFSStageStat *st,
 bool virtio_fs_posix_is_fast_inline(VirtIOFSPosix *fs,
                                     const struct iovec *out_sg,
                                     unsigned int out_num,
-                                    bool vq_idle);
+                                    bool vq_idle,
+                                    bool allow_inline_rw,
+                                    bool *out_is_rw);
+
+/*
+ * Dedicated fixed-size pthread worker pool with intrusive lock-free-polled
+ * queue, bounded adaptive spin (0% idle CPU), and RCU thread hooks.
+ */
+typedef struct VirtIOFSWorkNode {
+    struct VirtIOFSWorkNode *next;
+} VirtIOFSWorkNode;
+
+typedef void (*VirtIOFSWorkFn)(VirtIOFSWorkNode *node, void *opaque);
+typedef void (*VirtIOFSThreadHook)(void);
+typedef struct VirtIOFSWorkerPool VirtIOFSWorkerPool;
+
+VirtIOFSWorkerPool *virtio_fs_pool_new(const char *name_prefix,
+                                       uint32_t num_threads,
+                                       uint32_t max_spinners,
+                                       int64_t spin_budget_ns,
+                                       VirtIOFSWorkFn work_fn,
+                                       void *opaque,
+                                       VirtIOFSThreadHook on_thread_start,
+                                       VirtIOFSThreadHook on_thread_exit);
+void virtio_fs_pool_push(VirtIOFSWorkerPool *pool, VirtIOFSWorkNode *node);
+void virtio_fs_pool_free(VirtIOFSWorkerPool *pool);
 
 /* Wire translation & PUA helpers (also exported for unit testing) */
 int32_t virtio_fs_darwin_errno_to_linux(int host_errno);
@@ -233,8 +263,8 @@ struct VirtIOFS {
 
     VirtIOFSPosix *posix;
 
-    GThreadPool *req_pool;
-    GThreadPool *hiprio_pool;
+    VirtIOFSWorkerPool *req_pool;
+    VirtIOFSWorkerPool *hiprio_pool;
 
     QemuMutex worker_lock;
     QemuCond worker_idle_cond;
@@ -248,9 +278,11 @@ struct VirtIOFS {
     QEMUBH *complete_bh;
 
     QEMUTimer *revoked_reap_timer;
+    int64_t inline_rw_backoff_until_ns;
 
     /* Lock-free per-stage pipeline latency telemetry */
     uint64_t inline_fastpath_reqs;
+    uint64_t direct_complete_reqs;
     VirtIOFSStageStat stage_dispatch_queue;
     VirtIOFSStageStat stage_posix_exec;
     VirtIOFSStageStat stage_bh_complete;

@@ -25,6 +25,7 @@
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/rcu.h"
 #include "qemu/timer.h"
 
 /*
@@ -44,6 +45,7 @@ struct VirtIOFSReq {
     int64_t vq_pop_ns;
     int64_t worker_start_ns;
     int64_t worker_done_ns;
+    VirtIOFSWorkNode work_node;
     QSIMPLEQ_ENTRY(VirtIOFSReq) next;
 };
 
@@ -75,11 +77,16 @@ static void virtio_fs_schedule_revoked_reap(VirtIOFS *fs, uint32_t pending)
     }
 }
 
-static void virtio_fs_complete_bh(void *opaque)
+/*
+ * Complete a batch of finished requests while holding the BQL (called either
+ * from virtio_fs_complete_bh on the main loop OR directly from an RCU-registered
+ * worker thread after a non-blocking bql_trylock()).
+ */
+static void virtio_fs_complete_batch_bql(VirtIOFS *fs,
+                                         QSIMPLEQ_HEAD(, VirtIOFSReq) *batch,
+                                         bool is_direct)
 {
-    VirtIOFS *fs = opaque;
     VirtIODevice *vdev = VIRTIO_DEVICE(fs);
-    QSIMPLEQ_HEAD(, VirtIOFSReq) batch = QSIMPLEQ_HEAD_INITIALIZER(batch);
     QSIMPLEQ_HEAD(, VirtIOFSReq) done_batch = QSIMPLEQ_HEAD_INITIALIZER(done_batch);
     VirtIOFSReq *req;
     uint64_t notify_mask = 0;
@@ -88,17 +95,14 @@ static void virtio_fs_complete_bh(void *opaque)
     int64_t t_bh_start, t_bh_done;
     uint16_t i;
 
-    qemu_mutex_lock(&fs->complete_lock);
-    QSIMPLEQ_CONCAT(&batch, &fs->completed_list);
-    fs->bh_scheduled = false;
-    qemu_mutex_unlock(&fs->complete_lock);
+    g_assert(bql_locked());
 
     t_bh_start = virtio_fs_now_ns();
     is_resetting = qatomic_read(&fs->resetting);
     cur_epoch = qatomic_read(&fs->reset_epoch);
 
-    while ((req = QSIMPLEQ_FIRST(&batch)) != NULL) {
-        QSIMPLEQ_REMOVE_HEAD(&batch, next);
+    while ((req = QSIMPLEQ_FIRST(batch)) != NULL) {
+        QSIMPLEQ_REMOVE_HEAD(batch, next);
         if (is_resetting || req->reset_epoch != cur_epoch) {
             virtqueue_detach_element(req->vq, &req->elem, 0);
             g_free(req);
@@ -128,6 +132,9 @@ static void virtio_fs_complete_bh(void *opaque)
     while ((req = QSIMPLEQ_FIRST(&done_batch)) != NULL) {
         QSIMPLEQ_REMOVE_HEAD(&done_batch, next);
         if (req->executed) {
+            if (is_direct) {
+                qatomic_inc(&fs->direct_complete_reqs);
+            }
             virtio_fs_stage_record(&fs->stage_bh_wait,
                                    t_bh_start - req->worker_done_ns);
             virtio_fs_stage_record(&fs->stage_bh_push,
@@ -136,6 +143,21 @@ static void virtio_fs_complete_bh(void *opaque)
                                    t_bh_done - req->worker_done_ns);
         }
         g_free(req);
+    }
+}
+
+static void virtio_fs_complete_bh(void *opaque)
+{
+    VirtIOFS *fs = opaque;
+    QSIMPLEQ_HEAD(, VirtIOFSReq) batch = QSIMPLEQ_HEAD_INITIALIZER(batch);
+
+    qemu_mutex_lock(&fs->complete_lock);
+    QSIMPLEQ_CONCAT(&batch, &fs->completed_list);
+    fs->bh_scheduled = false;
+    qemu_mutex_unlock(&fs->complete_lock);
+
+    if (!QSIMPLEQ_EMPTY(&batch)) {
+        virtio_fs_complete_batch_bql(fs, &batch, false);
     }
 }
 
@@ -154,11 +176,27 @@ static inline void virtio_fs_worker_finish(VirtIOFS *fs)
     }
 }
 
-static void virtio_fs_worker_fn(gpointer data, gpointer user_data)
+static void virtio_fs_enqueue_bh_completion(VirtIOFS *fs, VirtIOFSReq *req)
 {
-    VirtIOFSReq *req = data;
-    VirtIOFS *fs = user_data;
     bool schedule_bh = false;
+
+    qemu_mutex_lock(&fs->complete_lock);
+    QSIMPLEQ_INSERT_TAIL(&fs->completed_list, req, next);
+    if (!fs->bh_scheduled && !qatomic_read(&fs->resetting)) {
+        fs->bh_scheduled = true;
+        schedule_bh = true;
+    }
+    qemu_mutex_unlock(&fs->complete_lock);
+
+    if (schedule_bh) {
+        qemu_bh_schedule(fs->complete_bh);
+    }
+}
+
+static void virtio_fs_worker_fn(VirtIOFSWorkNode *node, void *user_data)
+{
+    VirtIOFSReq *req = container_of(node, VirtIOFSReq, work_node);
+    VirtIOFS *fs = user_data;
     int64_t t_start = virtio_fs_now_ns();
 
     if (!qatomic_read(&fs->resetting) &&
@@ -184,26 +222,50 @@ static void virtio_fs_worker_fn(gpointer data, gpointer user_data)
         req->executed = false;
     }
 
-    qemu_mutex_lock(&fs->complete_lock);
-    QSIMPLEQ_INSERT_TAIL(&fs->completed_list, req, next);
-    if (!fs->bh_scheduled && !qatomic_read(&fs->resetting)) {
-        fs->bh_scheduled = true;
-        schedule_bh = true;
-    }
-    qemu_mutex_unlock(&fs->complete_lock);
+    /*
+     * Non-blocking direct completion: try to grab BQL without EVER blocking
+     * (so virtio_fs_drain_queues() waiting on worker_idle_cond under BQL can
+     * NEVER deadlock). When BQL is free, push + virtio_notify directly from
+     * this RCU-registered worker thread with ~0us bh-wait.
+     */
+    if (req->executed && !qatomic_load_acquire(&fs->resetting) &&
+        bql_trylock()) {
+        DeviceState *dev = DEVICE(fs);
+        if (!qatomic_read(&fs->resetting) &&
+            !dev->mem_reentrancy_guard.engaged_in_io) {
+            QSIMPLEQ_HEAD(, VirtIOFSReq) batch = QSIMPLEQ_HEAD_INITIALIZER(batch);
 
-    if (schedule_bh) {
-        qemu_bh_schedule(fs->complete_bh);
+            qemu_mutex_lock(&fs->complete_lock);
+            QSIMPLEQ_CONCAT(&batch, &fs->completed_list);
+            if (fs->bh_scheduled) {
+                fs->bh_scheduled = false;
+                if (fs->complete_bh) {
+                    qemu_bh_cancel(fs->complete_bh);
+                }
+            }
+            qemu_mutex_unlock(&fs->complete_lock);
+
+            QSIMPLEQ_INSERT_TAIL(&batch, req, next);
+            dev->mem_reentrancy_guard.engaged_in_io = true;
+            virtio_fs_complete_batch_bql(fs, &batch, true);
+            dev->mem_reentrancy_guard.engaged_in_io = false;
+            bql_unlock();
+            virtio_fs_worker_finish(fs);
+            return;
+        }
+        bql_unlock();
     }
 
+    virtio_fs_enqueue_bh_completion(fs, req);
     virtio_fs_worker_finish(fs);
 }
 
 /*
  * vCPU-safe drain: NEVER calls AIO_WAIT_WHILE (which asserts
  * in_aio_context_home_thread() when triggered from a vCPU thread writing
- * device_status = 0). Workers never take BQL, so waiting on worker_idle_cond
- * under BQL cannot deadlock.
+ * device_status = 0). Workers ONLY ever use non-blocking bql_trylock(),
+ * never blocking bql_lock(), so waiting on worker_idle_cond under BQL
+ * cannot deadlock.
  */
 static void virtio_fs_drain_queues(VirtIOFS *fs, bool keep_resetting)
 {
@@ -244,7 +306,7 @@ static void virtio_fs_handle_vq(VirtIODevice *vdev, VirtQueue *vq)
 {
     VirtIOFS *fs = VIRTIO_FS(vdev);
     bool is_hiprio = (vq == fs->hiprio_vq);
-    GThreadPool *pool = is_hiprio ? fs->hiprio_pool : fs->req_pool;
+    VirtIOFSWorkerPool *pool = is_hiprio ? fs->hiprio_pool : fs->req_pool;
     uint16_t vq_idx = virtio_get_queue_index(vq);
     uint64_t epoch = qatomic_read(&fs->reset_epoch);
     QSIMPLEQ_HEAD(, VirtIOFSReq) inline_done = QSIMPLEQ_HEAD_INITIALIZER(inline_done);
@@ -256,8 +318,9 @@ static void virtio_fs_handle_vq(VirtIODevice *vdev, VirtQueue *vq)
     }
 
     while ((req = virtqueue_pop(vq, sizeof(VirtIOFSReq))) != NULL) {
-        GError *gerr = NULL;
         bool vq_idle;
+        bool allow_inline_rw;
+        bool is_rw = false;
 
         req->fs = fs;
         req->vq = vq;
@@ -269,15 +332,18 @@ static void virtio_fs_handle_vq(VirtIODevice *vdev, VirtQueue *vq)
         req->vq_pop_ns = virtio_fs_now_ns();
 
         /*
-         * Safe inline fast-path: bypasses GThreadPool + complete_bh thread
-         * hops for pure-memory FUSE ops (and QD1 local-share GETATTR/LOOKUP).
+         * Safe inline fast-path: bypasses worker pool + BH hops for
+         * pure-memory FUSE ops and QD1 local-share GETATTR/LOOKUP/small R/W
+         * (<= 64 KiB, cached FD, non-O_SYNC, with adaptive stall backoff).
          */
         vq_idle = (qatomic_read(&fs->workers_active) == 0 &&
                    virtio_queue_empty(vq));
+        allow_inline_rw = (req->vq_pop_ns >= fs->inline_rw_backoff_until_ns);
         if (virtio_fs_posix_is_fast_inline(fs->posix,
                                            req->elem.out_sg, req->elem.out_num,
-                                           vq_idle)) {
+                                           vq_idle, allow_inline_rw, &is_rw)) {
             int64_t t_done;
+            int64_t exec_ns;
 
             req->worker_start_ns = req->vq_pop_ns;
             req->in_len = virtio_fs_posix_handle_req(fs->posix,
@@ -286,12 +352,17 @@ static void virtio_fs_handle_vq(VirtIODevice *vdev, VirtQueue *vq)
                                                      req->elem.in_sg,
                                                      req->elem.in_num);
             t_done = virtio_fs_now_ns();
+            exec_ns = t_done - req->worker_start_ns;
             req->worker_done_ns = t_done;
             req->executed = true;
 
+            if (is_rw && unlikely(exec_ns > VIRTIO_FS_INLINE_RW_STALL_NS)) {
+                fs->inline_rw_backoff_until_ns =
+                    t_done + VIRTIO_FS_INLINE_RW_BACKOFF_NS;
+            }
+
             virtio_fs_stage_record(&fs->stage_dispatch_queue, 0);
-            virtio_fs_stage_record(&fs->stage_posix_exec,
-                                   t_done - req->worker_start_ns);
+            virtio_fs_stage_record(&fs->stage_posix_exec, exec_ns);
             qatomic_inc(&fs->inline_fastpath_reqs);
 
             virtqueue_push(vq, &req->elem, req->in_len);
@@ -301,36 +372,7 @@ static void virtio_fs_handle_vq(VirtIODevice *vdev, VirtQueue *vq)
         }
 
         qatomic_inc(&fs->workers_active);
-
-        if (!g_thread_pool_push(pool, req, &gerr)) {
-            struct fuse_in_header in_hdr = {};
-            struct fuse_out_header out_hdr = {};
-            size_t reply_len = 0;
-
-            error_report("virtio-fs: failed to push work to pool: %s",
-                         gerr ? gerr->message : "unknown");
-            g_clear_error(&gerr);
-
-            virtio_fs_worker_finish(fs);
-
-            /* Complete guest descriptor with -ENOMEM instead of hanging it */
-            if (iov_to_buf(req->elem.out_sg, req->elem.out_num, 0,
-                           &in_hdr, sizeof(in_hdr)) == sizeof(in_hdr) &&
-                in_hdr.opcode != FUSE_FORGET &&
-                in_hdr.opcode != FUSE_BATCH_FORGET) {
-                out_hdr.len = sizeof(out_hdr);
-                out_hdr.error = -12; /* Linux ENOMEM */
-                out_hdr.unique = in_hdr.unique;
-                if (iov_from_buf(req->elem.in_sg, req->elem.in_num, 0,
-                                 &out_hdr, sizeof(out_hdr)) == sizeof(out_hdr)) {
-                    reply_len = sizeof(out_hdr);
-                }
-            }
-            virtqueue_push(vq, &req->elem, reply_len);
-            virtio_notify(vdev, vq);
-            g_free(req);
-            break;
-        }
+        virtio_fs_pool_push(pool, &req->work_node);
     }
 
     if (need_inline_notify) {
@@ -513,7 +555,6 @@ static void virtio_fs_device_realize(DeviceState *dev, Error **errp)
     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
     VirtIOFS *fs = VIRTIO_FS(dev);
     VirtIOFSPosixConfig pcfg = {};
-    GError *gerr = NULL;
     size_t tag_len;
     uint16_t i;
 
@@ -580,23 +621,17 @@ static void virtio_fs_device_realize(DeviceState *dev, Error **errp)
     fs->reset_epoch = 1;
     fs->bh_scheduled = false;
 
-    fs->req_pool = g_thread_pool_new(virtio_fs_worker_fn, fs,
-                                     fs->conf.num_workers, TRUE, &gerr);
-    if (!fs->req_pool) {
-        error_setg(errp, "virtio-fs: failed to create request thread pool: %s",
-                   gerr ? gerr->message : "unknown");
-        g_clear_error(&gerr);
-        goto err_sync;
-    }
-
-    fs->hiprio_pool = g_thread_pool_new(virtio_fs_worker_fn, fs,
-                                        VIRTIO_FS_HIPRIO_WORKERS, TRUE, &gerr);
-    if (!fs->hiprio_pool) {
-        error_setg(errp, "virtio-fs: failed to create hiprio thread pool: %s",
-                   gerr ? gerr->message : "unknown");
-        g_clear_error(&gerr);
-        goto err_req_pool;
-    }
+    fs->req_pool = virtio_fs_pool_new("vfs-req", fs->conf.num_workers,
+                                      VIRTIO_FS_MAX_SPINNERS,
+                                      VIRTIO_FS_SPIN_BUDGET_NS,
+                                      virtio_fs_worker_fn, fs,
+                                      rcu_register_thread,
+                                      rcu_unregister_thread);
+    fs->hiprio_pool = virtio_fs_pool_new("vfs-hi", VIRTIO_FS_HIPRIO_WORKERS,
+                                         0, 0,
+                                         virtio_fs_worker_fn, fs,
+                                         rcu_register_thread,
+                                         rcu_unregister_thread);
 
     fs->complete_bh = qemu_bh_new_guarded(virtio_fs_complete_bh, fs,
                                           &dev->mem_reentrancy_guard);
@@ -616,13 +651,6 @@ static void virtio_fs_device_realize(DeviceState *dev, Error **errp)
     QLIST_INSERT_HEAD(&virtio_fs_devices, fs, next);
     return;
 
-err_req_pool:
-    g_thread_pool_free(fs->req_pool, TRUE, TRUE);
-    fs->req_pool = NULL;
-err_sync:
-    qemu_mutex_destroy(&fs->complete_lock);
-    qemu_cond_destroy(&fs->worker_idle_cond);
-    qemu_mutex_destroy(&fs->worker_lock);
 err_posix:
     virtio_fs_posix_free(fs->posix);
     fs->posix = NULL;
@@ -647,11 +675,11 @@ static void virtio_fs_device_unrealize(DeviceState *dev)
         fs->complete_bh = NULL;
     }
     if (fs->hiprio_pool) {
-        g_thread_pool_free(fs->hiprio_pool, TRUE, TRUE);
+        virtio_fs_pool_free(fs->hiprio_pool);
         fs->hiprio_pool = NULL;
     }
     if (fs->req_pool) {
-        g_thread_pool_free(fs->req_pool, TRUE, TRUE);
+        virtio_fs_pool_free(fs->req_pool);
         fs->req_pool = NULL;
     }
 
@@ -839,6 +867,9 @@ VirtioFSStats *qmp_query_virtiofs_stats(const char *id,
     out->inline_fastpath_reqs = do_reset ?
         qatomic_xchg(&fs->inline_fastpath_reqs, 0) :
         qatomic_read(&fs->inline_fastpath_reqs);
+    out->direct_complete_reqs = do_reset ?
+        qatomic_xchg(&fs->direct_complete_reqs, 0) :
+        qatomic_read(&fs->direct_complete_reqs);
     out->dispatch_queue_avg_us = st_dispatch.avg_us;
     out->dispatch_queue_p99_us = st_dispatch.p99_us;
     out->dispatch_queue_max_us = st_dispatch.max_us;

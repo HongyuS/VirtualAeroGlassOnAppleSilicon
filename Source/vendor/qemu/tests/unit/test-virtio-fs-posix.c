@@ -2124,7 +2124,7 @@ static void test_stage_latency_histogram(void)
  * ========================================================================= */
 static bool check_inline_op(VirtIOFSPosix *fs, uint32_t opcode,
                             uint64_t nodeid, const void *arg, size_t arg_len,
-                            bool vq_idle)
+                            bool vq_idle, bool allow_rw, bool *out_is_rw)
 {
     struct fuse_in_header hdr = {
         .len = (uint32_t)(sizeof(hdr) + arg_len),
@@ -2136,7 +2136,8 @@ static bool check_inline_op(VirtIOFSPosix *fs, uint32_t opcode,
         { .iov_base = &hdr, .iov_len = sizeof(hdr) },
         { .iov_base = (void *)arg, .iov_len = arg_len },
     };
-    return virtio_fs_posix_is_fast_inline(fs, sg, arg_len ? 2 : 1, vq_idle);
+    return virtio_fs_posix_is_fast_inline(fs, sg, arg_len ? 2 : 1,
+                                          vq_idle, allow_rw, out_is_rw);
 }
 
 static void test_inline_fastpath_classifier(void)
@@ -2145,37 +2146,76 @@ static void test_inline_fastpath_classifier(void)
     VirtIOFSPosix *fs = virtio_fs_posix_new(NULL);
     VirtIOFSShareSpec sp = { .name = "local", .path = tmp, .read_only = false };
     g_assert_cmpint(virtio_fs_posix_update_shares(fs, &sp, 1, NULL, NULL), ==, 0);
+    fuse_init_session(fs, NULL);
+
+    bool is_rw = false;
 
     /* Pure-memory ops: always inline regardless of vq_idle */
-    g_assert_true(check_inline_op(fs, FUSE_OPENDIR, 2, NULL, 0, false));
-    g_assert_true(check_inline_op(fs, FUSE_RELEASEDIR, 2, NULL, 0, false));
-    g_assert_true(check_inline_op(fs, FUSE_FLUSH, 2, NULL, 0, false));
-    g_assert_true(check_inline_op(fs, FUSE_INTERRUPT, 0, NULL, 0, false));
-    g_assert_true(check_inline_op(fs, FUSE_FORGET, 2, NULL, 0, false));
-    g_assert_true(check_inline_op(fs, FUSE_GETATTR, FUSE_ROOT_ID, NULL, 0, false));
+    g_assert_true(check_inline_op(fs, FUSE_OPENDIR, 2, NULL, 0, false, true, &is_rw));
+    g_assert_false(is_rw);
+    g_assert_true(check_inline_op(fs, FUSE_RELEASEDIR, 2, NULL, 0, false, true, NULL));
+    g_assert_true(check_inline_op(fs, FUSE_FLUSH, 2, NULL, 0, false, true, NULL));
+    g_assert_true(check_inline_op(fs, FUSE_INTERRUPT, 0, NULL, 0, false, true, NULL));
+    g_assert_true(check_inline_op(fs, FUSE_FORGET, 2, NULL, 0, false, true, NULL));
+    g_assert_true(check_inline_op(fs, FUSE_GETATTR, FUSE_ROOT_ID, NULL, 0, false, true, NULL));
 
     /* BATCH_FORGET capped at <= 64 entries for inline */
     struct fuse_batch_forget_in bf_small = { .count = 64 };
     struct fuse_batch_forget_in bf_big = { .count = 65 };
-    g_assert_true(check_inline_op(fs, FUSE_BATCH_FORGET, 0, &bf_small, sizeof(bf_small), false));
-    g_assert_false(check_inline_op(fs, FUSE_BATCH_FORGET, 0, &bf_big, sizeof(bf_big), true));
+    g_assert_true(check_inline_op(fs, FUSE_BATCH_FORGET, 0, &bf_small, sizeof(bf_small), false, true, NULL));
+    g_assert_false(check_inline_op(fs, FUSE_BATCH_FORGET, 0, &bf_big, sizeof(bf_big), true, true, NULL));
 
     /* Non-root GETATTR and LOOKUP: inline ONLY when vq_idle == true (avoid 32T BQL serialization) */
-    g_assert_true(check_inline_op(fs, FUSE_GETATTR, 2, NULL, 0, true));
-    g_assert_false(check_inline_op(fs, FUSE_GETATTR, 2, NULL, 0, false));
-    g_assert_true(check_inline_op(fs, FUSE_LOOKUP, 2, "a", 2, true));
-    g_assert_false(check_inline_op(fs, FUSE_LOOKUP, 2, "a", 2, false));
+    g_assert_true(check_inline_op(fs, FUSE_GETATTR, 2, NULL, 0, true, true, NULL));
+    g_assert_false(check_inline_op(fs, FUSE_GETATTR, 2, NULL, 0, false, true, NULL));
+    g_assert_true(check_inline_op(fs, FUSE_LOOKUP, 2, "a", 2, true, true, NULL));
+    g_assert_false(check_inline_op(fs, FUSE_LOOKUP, 2, "a", 2, false, true, NULL));
+
+    /* Small local READ/WRITE (<=64 KiB): inline ONLY when vq_idle && allow_rw && cached FD && !O_SYNC */
+    struct fuse_entry_out rA = {}, ent = {}, sent = {};
+    struct fuse_open_out op = {}, sop = {};
+    g_assert_cmpint(fuse_lookup(fs, FUSE_ROOT_ID, "local", &rA), ==, 0);
+    g_assert_cmpint(fuse_create(fs, rA.nodeid, "rw.bin",
+                                L_O_RDWR | L_O_CREAT | L_O_EXCL, 0644,
+                                &ent, &op), ==, 0);
+    g_assert_cmpint(fuse_create(fs, rA.nodeid, "sync.bin",
+                                L_O_RDWR | L_O_CREAT | L_O_EXCL | L_O_SYNC, 0644,
+                                &sent, &sop), ==, 0);
+
+    struct fuse_read_in r4k = { .fh = op.fh, .offset = 0, .size = 4096 };
+    struct fuse_read_in r64k = { .fh = op.fh, .offset = 0, .size = 65536 };
+    struct fuse_read_in r128k = { .fh = op.fh, .offset = 0, .size = 131072 };
+    g_assert_true(check_inline_op(fs, FUSE_READ, ent.nodeid, &r4k, sizeof(r4k), true, true, &is_rw));
+    g_assert_true(is_rw);
+    g_assert_true(check_inline_op(fs, FUSE_READ, ent.nodeid, &r64k, sizeof(r64k), true, true, &is_rw));
+    g_assert_true(is_rw);
+    g_assert_false(check_inline_op(fs, FUSE_READ, ent.nodeid, &r128k, sizeof(r128k), true, true, &is_rw));
+    g_assert_false(check_inline_op(fs, FUSE_READ, ent.nodeid, &r4k, sizeof(r4k), false, true, &is_rw));
+    g_assert_false(check_inline_op(fs, FUSE_READ, ent.nodeid, &r4k, sizeof(r4k), true, false, &is_rw));
+
+    struct fuse_write_in w4k = { .fh = op.fh, .offset = 0, .size = 4096 };
+    struct fuse_write_in w128k = { .fh = op.fh, .offset = 0, .size = 131072 };
+    struct fuse_write_in wsync = { .fh = sop.fh, .offset = 0, .size = 4096 };
+    g_assert_true(check_inline_op(fs, FUSE_WRITE, ent.nodeid, &w4k, sizeof(w4k), true, true, &is_rw));
+    g_assert_true(is_rw);
+    g_assert_false(check_inline_op(fs, FUSE_WRITE, ent.nodeid, &w128k, sizeof(w128k), true, true, &is_rw));
+    g_assert_false(check_inline_op(fs, FUSE_WRITE, ent.nodeid, &w4k, sizeof(w4k), false, true, &is_rw));
+    g_assert_false(check_inline_op(fs, FUSE_WRITE, ent.nodeid, &w4k, sizeof(w4k), true, false, &is_rw));
+    /* O_SYNC writes MUST NEVER inline under BQL */
+    g_assert_false(check_inline_op(fs, FUSE_WRITE, sent.nodeid, &wsync, sizeof(wsync), true, true, &is_rw));
 
     /* Blocking/disk ops: NEVER inline even when vq_idle == true */
-    g_assert_false(check_inline_op(fs, FUSE_READ, 2, NULL, 0, true));
-    g_assert_false(check_inline_op(fs, FUSE_WRITE, 2, NULL, 0, true));
-    g_assert_false(check_inline_op(fs, FUSE_OPEN, 2, NULL, 0, true));
-    g_assert_false(check_inline_op(fs, FUSE_CREATE, 2, NULL, 0, true));
-    g_assert_false(check_inline_op(fs, FUSE_FSYNC, 2, NULL, 0, true));
-    g_assert_false(check_inline_op(fs, FUSE_READDIRPLUS, 2, NULL, 0, true));
-    g_assert_false(check_inline_op(fs, FUSE_INIT, 0, NULL, 0, true));
-    g_assert_false(check_inline_op(fs, FUSE_DESTROY, 0, NULL, 0, true));
+    g_assert_false(check_inline_op(fs, FUSE_OPEN, 2, NULL, 0, true, true, NULL));
+    g_assert_false(check_inline_op(fs, FUSE_CREATE, 2, NULL, 0, true, true, NULL));
+    g_assert_false(check_inline_op(fs, FUSE_FSYNC, 2, NULL, 0, true, true, NULL));
+    g_assert_false(check_inline_op(fs, FUSE_READDIRPLUS, 2, NULL, 0, true, true, NULL));
+    g_assert_false(check_inline_op(fs, FUSE_INIT, 0, NULL, 0, true, true, NULL));
+    g_assert_false(check_inline_op(fs, FUSE_DESTROY, 0, NULL, 0, true, true, NULL));
 
+    g_assert_cmpint(fuse_release(fs, sent.nodeid, sop.fh), ==, 0);
+    g_assert_cmpint(fuse_release(fs, ent.nodeid, op.fh), ==, 0);
+    fuse_forget(fs, sent.nodeid, 1);
+    fuse_forget(fs, ent.nodeid, 1);
     virtio_fs_posix_free(fs);
     rm_rf(tmp);
 }
@@ -2330,6 +2370,318 @@ static void test_open_replacement_and_coalesced_sg(void)
     rm_rf(tmp);
 }
 
+/* =========================================================================
+ * Test 20: FUSE_GETATTR(_FH & nodeid-only) on Unlinked-While-Open Inodes
+ * ========================================================================= */
+static void test_getattr_unlinked_open_handles(void)
+{
+    g_autofree char *tmp = make_tmpdir();
+    VirtIOFSPosixConfig cfg = { .fd_budget_override = 16 };
+    VirtIOFSPosix *fs = virtio_fs_posix_new(&cfg);
+    VirtIOFSShareSpec sp = { .name = "A", .path = tmp, .read_only = false };
+    g_assert_cmpint(virtio_fs_posix_update_shares(fs, &sp, 1, NULL, NULL), ==, 0);
+    fuse_init_session(fs, NULL);
+
+    struct fuse_entry_out rA = {}, ent = {};
+    struct fuse_open_out op1 = {}, op2 = {};
+    uint32_t wlen = 0;
+    g_assert_cmpint(fuse_lookup(fs, FUSE_ROOT_ID, "A", &rA), ==, 0);
+
+    /* Create file with 13 bytes on handle op1 */
+    g_assert_cmpint(fuse_create(fs, rA.nodeid, "ghost_attr.bin",
+                                L_O_RDWR | L_O_CREAT | L_O_EXCL, 0644,
+                                &ent, &op1), ==, 0);
+    g_assert_cmpint(fuse_write(fs, ent.nodeid, op1.fh, 0, "UNLINKED_1234", 13, &wlen), ==, 0);
+    g_assert_cmpuint(wlen, ==, 13);
+
+    /* Evict op1's FD via Tier-2 pressure BEFORE unlink */
+    struct fuse_entry_out fillers[20] = {};
+    struct fuse_open_out fops[20] = {};
+    for (int i = 0; i < 20; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "ev_%d.bin", i);
+        g_assert_cmpint(fuse_create(fs, rA.nodeid, nm,
+                                    L_O_RDWR | L_O_CREAT | L_O_EXCL, 0644,
+                                    &fillers[i], &fops[i]), ==, 0);
+    }
+    for (int i = 0; i < 20; i++) {
+        g_assert_cmpint(fuse_release(fs, fillers[i].nodeid, fops[i].fh), ==, 0);
+        fuse_forget(fs, fillers[i].nodeid, 1);
+    }
+
+    /* Confirm evicted handle op1 is rejected by inline R/W classifier */
+    struct fuse_read_in r_ev = { .fh = op1.fh, .offset = 0, .size = 4096 };
+    g_assert_false(check_inline_op(fs, FUSE_READ, ent.nodeid, &r_ev, sizeof(r_ev),
+                                   true, true, NULL));
+
+    /* Open sibling handle op2 (hot FD), THEN unlink the file while both handles stay open */
+    g_assert_cmpint(fuse_open(fs, ent.nodeid, L_O_RDONLY, &op2), ==, 0);
+    g_assert_cmpint(do_fuse_req(fs, FUSE_UNLINK, rA.nodeid,
+                                "ghost_attr.bin", 15, NULL, 0, NULL), ==, 0);
+
+    /* 1. FUSE_GETATTR with live FUSE_GETATTR_FH (op2) -> PASS, size=13, nlink=0 */
+    struct fuse_getattr_in gin = { .getattr_flags = FUSE_GETATTR_FH, .fh = op2.fh };
+    struct fuse_attr_out gout = {};
+    g_assert_cmpint(do_fuse_req(fs, FUSE_GETATTR, ent.nodeid,
+                                &gin, sizeof(gin), &gout, sizeof(gout), NULL), ==, 0);
+    g_assert_cmpuint(gout.attr.size, ==, 13);
+    g_assert_cmpuint(gout.attr.nlink, ==, 0);
+
+    /* 2. FUSE_GETATTR with evicted FUSE_GETATTR_FH (op1) -> falls through to sibling op2, PASS! */
+    gin.getattr_flags = FUSE_GETATTR_FH;
+    gin.fh = op1.fh;
+    memset(&gout, 0, sizeof(gout));
+    g_assert_cmpint(do_fuse_req(fs, FUSE_GETATTR, ent.nodeid,
+                                &gin, sizeof(gin), &gout, sizeof(gout), NULL), ==, 0);
+    g_assert_cmpuint(gout.attr.size, ==, 13);
+    g_assert_cmpuint(gout.attr.nlink, ==, 0);
+
+    /* 3. FUSE_GETATTR without FUSE_GETATTR_FH (nodeid-only) -> inode->handles fallback, PASS! */
+    gin.getattr_flags = 0;
+    gin.fh = 0;
+    memset(&gout, 0, sizeof(gout));
+    g_assert_cmpint(do_fuse_req(fs, FUSE_GETATTR, ent.nodeid,
+                                &gin, sizeof(gin), &gout, sizeof(gout), NULL), ==, 0);
+    g_assert_cmpuint(gout.attr.size, ==, 13);
+    g_assert_cmpuint(gout.attr.nlink, ==, 0);
+
+    /* 4. Release live op2 -> now only evicted op1 remains -> -ESTALE cleanly */
+    g_assert_cmpint(fuse_release(fs, ent.nodeid, op2.fh), ==, 0);
+    gin.getattr_flags = 0;
+    gin.fh = 0;
+    g_assert_cmpint(do_fuse_req(fs, FUSE_GETATTR, ent.nodeid,
+                                &gin, sizeof(gin), &gout, sizeof(gout), NULL), ==, -L_ESTALE);
+    g_assert_cmpint(fuse_release(fs, ent.nodeid, op1.fh), ==, 0);
+    fuse_forget(fs, ent.nodeid, 1);
+
+    /* 5. Revoked share MUST STILL return -ESTALE immediately even with live open handle */
+    g_assert_cmpint(fuse_create(fs, rA.nodeid, "revoked_open.bin",
+                                L_O_RDWR | L_O_CREAT | L_O_EXCL, 0644,
+                                &ent, &op1), ==, 0);
+    g_assert_cmpint(virtio_fs_posix_update_shares(fs, NULL, 0, NULL, NULL), ==, 0);
+    gin.getattr_flags = FUSE_GETATTR_FH;
+    gin.fh = op1.fh;
+    g_assert_cmpint(do_fuse_req(fs, FUSE_GETATTR, ent.nodeid,
+                                &gin, sizeof(gin), &gout, sizeof(gout), NULL), ==, -L_ESTALE);
+    gin.getattr_flags = 0;
+    gin.fh = 0;
+    g_assert_cmpint(do_fuse_req(fs, FUSE_GETATTR, ent.nodeid,
+                                &gin, sizeof(gin), &gout, sizeof(gout), NULL), ==, -L_ESTALE);
+    g_assert_cmpint(fuse_release(fs, ent.nodeid, op1.fh), ==, 0);
+    fuse_forget(fs, ent.nodeid, 1);
+
+    virtio_fs_posix_free(fs);
+    rm_rf(tmp);
+}
+
+/* =========================================================================
+ * Test 21: Worker Pool + Non-Blocking bql_trylock Direct Completion vs Drain
+ * ========================================================================= */
+typedef struct PoolTestReq {
+    VirtIOFSWorkNode node;
+    uint64_t epoch;
+    int64_t push_ns;
+    QSIMPLEQ_ENTRY(PoolTestReq) next;
+} PoolTestReq;
+
+typedef struct PoolTestHarness {
+    QemuMutex sim_bql;
+    QemuMutex worker_lock;
+    QemuCond worker_idle_cond;
+    uint32_t workers_active;
+    bool resetting;
+    uint64_t reset_epoch;
+
+    QemuMutex complete_lock;
+    QSIMPLEQ_HEAD(, PoolTestReq) completed_list;
+
+    VirtIOFSWorkerPool *pool;
+    uint64_t direct_done;
+    uint64_t bh_done;
+    uint64_t detached;
+    uint64_t thread_starts;
+    uint64_t thread_exits;
+} PoolTestHarness;
+
+static PoolTestHarness *g_pool_hook_ctx;
+
+static void pool_test_on_start(void)
+{
+    qatomic_inc(&g_pool_hook_ctx->thread_starts);
+}
+
+static void pool_test_on_exit(void)
+{
+    qatomic_inc(&g_pool_hook_ctx->thread_exits);
+}
+
+static void pool_test_worker_finish(PoolTestHarness *h)
+{
+    uint32_t prev = qatomic_fetch_dec(&h->workers_active);
+    g_assert_cmpuint(prev, >, 0);
+    smp_mb__after_rmw();
+    if (prev == 1 && qatomic_load_acquire(&h->resetting)) {
+        qemu_mutex_lock(&h->worker_lock);
+        if (qatomic_read(&h->workers_active) == 0 &&
+            qatomic_read(&h->resetting)) {
+            qemu_cond_broadcast(&h->worker_idle_cond);
+        }
+        qemu_mutex_unlock(&h->worker_lock);
+    }
+}
+
+static void pool_test_drain_bql(PoolTestHarness *h)
+{
+    QSIMPLEQ_HEAD(, PoolTestReq) leftover = QSIMPLEQ_HEAD_INITIALIZER(leftover);
+    PoolTestReq *req;
+
+    /* Caller holds h->sim_bql (exact same lock discipline as virtio_fs_drain_queues) */
+    qemu_mutex_lock(&h->worker_lock);
+    qatomic_set_mb(&h->resetting, true);
+    qatomic_set(&h->reset_epoch, h->reset_epoch + 1);
+    while (qatomic_read(&h->workers_active) > 0) {
+        qemu_cond_wait(&h->worker_idle_cond, &h->worker_lock);
+    }
+    qemu_mutex_unlock(&h->worker_lock);
+
+    qemu_mutex_lock(&h->complete_lock);
+    QSIMPLEQ_CONCAT(&leftover, &h->completed_list);
+    qemu_mutex_unlock(&h->complete_lock);
+
+    while ((req = QSIMPLEQ_FIRST(&leftover)) != NULL) {
+        QSIMPLEQ_REMOVE_HEAD(&leftover, next);
+        qatomic_inc(&h->detached);
+        g_free(req);
+    }
+
+    qemu_mutex_lock(&h->worker_lock);
+    qatomic_set_mb(&h->resetting, false);
+    qemu_mutex_unlock(&h->worker_lock);
+}
+
+static void pool_test_work_fn(VirtIOFSWorkNode *node, void *opaque)
+{
+    PoolTestReq *req = container_of(node, PoolTestReq, node);
+    PoolTestHarness *h = opaque;
+    bool executed = false;
+
+    if (!qatomic_read(&h->resetting) &&
+        req->epoch == qatomic_read(&h->reset_epoch)) {
+        /* Brief simulated POSIX work */
+        executed = true;
+    }
+
+    /* Non-blocking trylock mirrors bql_trylock() direct completion */
+    if (executed && !qatomic_load_acquire(&h->resetting) &&
+        qemu_mutex_trylock(&h->sim_bql) == 0) {
+        if (!qatomic_read(&h->resetting)) {
+            QSIMPLEQ_HEAD(, PoolTestReq) batch = QSIMPLEQ_HEAD_INITIALIZER(batch);
+            PoolTestReq *cur;
+            uint64_t cur_epoch = qatomic_read(&h->reset_epoch);
+
+            qemu_mutex_lock(&h->complete_lock);
+            QSIMPLEQ_CONCAT(&batch, &h->completed_list);
+            qemu_mutex_unlock(&h->complete_lock);
+            QSIMPLEQ_INSERT_TAIL(&batch, req, next);
+
+            while ((cur = QSIMPLEQ_FIRST(&batch)) != NULL) {
+                QSIMPLEQ_REMOVE_HEAD(&batch, next);
+                if (cur->epoch == cur_epoch) {
+                    qatomic_inc(&h->direct_done);
+                } else {
+                    qatomic_inc(&h->detached);
+                }
+                g_free(cur);
+            }
+            qemu_mutex_unlock(&h->sim_bql);
+            pool_test_worker_finish(h);
+            return;
+        }
+        qemu_mutex_unlock(&h->sim_bql);
+    }
+
+    qemu_mutex_lock(&h->complete_lock);
+    QSIMPLEQ_INSERT_TAIL(&h->completed_list, req, next);
+    qemu_mutex_unlock(&h->complete_lock);
+    pool_test_worker_finish(h);
+}
+
+static void test_worker_pool_direct_complete_and_drain_stress(void)
+{
+    PoolTestHarness h = {};
+    qemu_mutex_init(&h.sim_bql);
+    qemu_mutex_init(&h.worker_lock);
+    qemu_cond_init(&h.worker_idle_cond);
+    qemu_mutex_init(&h.complete_lock);
+    QSIMPLEQ_INIT(&h.completed_list);
+    h.reset_epoch = 1;
+    g_pool_hook_ctx = &h;
+
+    h.pool = virtio_fs_pool_new("vfs-t", 16, VIRTIO_FS_MAX_SPINNERS,
+                                VIRTIO_FS_SPIN_BUDGET_NS,
+                                pool_test_work_fn, &h,
+                                pool_test_on_start, pool_test_on_exit);
+
+    const uint64_t TOTAL_REQS = 20000;
+    uint64_t pushed = 0;
+
+    /* Burst waves interleaved with 40 concurrent drain_queues resets under BQL */
+    for (int wave = 0; wave < 40; wave++) {
+        qemu_mutex_lock(&h.sim_bql);
+        uint64_t epoch = qatomic_read(&h.reset_epoch);
+        for (int i = 0; i < 500; i++) {
+            PoolTestReq *req = g_new0(PoolTestReq, 1);
+            req->epoch = epoch;
+            req->push_ns = virtio_fs_now_ns();
+            qatomic_inc(&h.workers_active);
+            virtio_fs_pool_push(h.pool, &req->node);
+            pushed++;
+        }
+        qemu_mutex_unlock(&h.sim_bql);
+
+        /* Let workers race on direct completion via trylock(sim_bql) */
+        if (wave % 2 == 0) {
+            g_usleep(100); /* Let bounded spinners transition to cond_wait too */
+        }
+
+        /* Drain remaining BH completions + exercise drain_queues under BQL */
+        qemu_mutex_lock(&h.sim_bql);
+        {
+            QSIMPLEQ_HEAD(, PoolTestReq) bh = QSIMPLEQ_HEAD_INITIALIZER(bh);
+            PoolTestReq *cur;
+            qemu_mutex_lock(&h.complete_lock);
+            QSIMPLEQ_CONCAT(&bh, &h.completed_list);
+            qemu_mutex_unlock(&h.complete_lock);
+            while ((cur = QSIMPLEQ_FIRST(&bh)) != NULL) {
+                QSIMPLEQ_REMOVE_HEAD(&bh, next);
+                qatomic_inc(&h.bh_done);
+                g_free(cur);
+            }
+        }
+        pool_test_drain_bql(&h);
+        qemu_mutex_unlock(&h.sim_bql);
+    }
+
+    /* Final quiet drain + shutdown verifies 0 lost wakeups, 0 leaks, 16/16 thread hooks */
+    qemu_mutex_lock(&h.sim_bql);
+    pool_test_drain_bql(&h);
+    qemu_mutex_unlock(&h.sim_bql);
+
+    virtio_fs_pool_free(h.pool);
+
+    g_assert_cmpuint(pushed, ==, TOTAL_REQS);
+    g_assert_cmpuint(h.direct_done + h.bh_done + h.detached, ==, TOTAL_REQS);
+    g_assert_cmpuint(h.direct_done, >, 0);
+    g_assert_cmpuint(h.workers_active, ==, 0);
+    g_assert_cmpuint(h.thread_starts, ==, 16);
+    g_assert_cmpuint(h.thread_exits, ==, 16);
+
+    qemu_mutex_destroy(&h.complete_lock);
+    qemu_cond_destroy(&h.worker_idle_cond);
+    qemu_mutex_destroy(&h.worker_lock);
+    qemu_mutex_destroy(&h.sim_bql);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2370,6 +2722,10 @@ int main(int argc, char **argv)
                     test_inline_fastpath_classifier);
     g_test_add_func("/virtio-fs/single-syscall-open-replacement-and-coalesced-sg",
                     test_open_replacement_and_coalesced_sg);
+    g_test_add_func("/virtio-fs/getattr-unlinked-open-handles-and-revoked-estale",
+                    test_getattr_unlinked_open_handles);
+    g_test_add_func("/virtio-fs/worker-pool-direct-complete-and-drain-stress",
+                    test_worker_pool_direct_complete_and_drain_stress);
 
     return g_test_run();
 }

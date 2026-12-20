@@ -633,6 +633,7 @@ struct VirtIOFSInode {
     bool close_on_unpin;
     bool unlinked;
     uint32_t open_handles;
+    QLIST_HEAD(, VirtIOFSHandle) handles;
 
     /* Protected by inode_shard[nodeid & 63].lock */
     VirtIOFSInode *next_id;
@@ -664,6 +665,10 @@ struct VirtIOFSHandle {
     QTAILQ_ENTRY(VirtIOFSHandle) t2_lru_entry;
     bool in_t2_lru;
     bool fd_counted;
+
+    /* Protected by inode->lock */
+    QLIST_ENTRY(VirtIOFSHandle) inode_entry;
+    bool in_inode_list;
 
     /* Protected by slot->slot_handles_lock */
     QLIST_ENTRY(VirtIOFSHandle) slot_entry;
@@ -1893,6 +1898,8 @@ static VirtIOFSHandle *vfs_handle_insert(VirtIOFSPosix *fs,
 
     qemu_mutex_lock(&inode->lock);
     inode->open_handles++;
+    QLIST_INSERT_HEAD(&inode->handles, h, inode_entry);
+    h->in_inode_list = true;
     qemu_mutex_unlock(&inode->lock);
 
     /*
@@ -3766,7 +3773,7 @@ static size_t vfs_op_batch_forget(VirtIOFSPosix *fs,
     return 0; /* FUSE_BATCH_FORGET sends NO reply */
 }
 
-/* Helper: fstat inode via anchor_fd, falling back to (parent_fd, name) for 000 perms */
+/* Helper: fstat inode via anchor_fd, open handle fallback (unlinked), or (parent_fd, name) for 000 perms */
 static int vfs_stat_inode(VirtIOFSPosix *fs, VirtIOFSInode *inode,
                           struct stat *st)
 {
@@ -3781,6 +3788,45 @@ static int vfs_stat_inode(VirtIOFSPosix *fs, VirtIOFSInode *inode,
             return -virtio_fs_darwin_errno_to_linux(err);
         }
         return 0;
+    }
+
+    /*
+     * Unlinked-while-open fallback: if anchor_fd cannot be reopened because
+     * the path was unlinked (and the share itself is NOT revoked), fstat any
+     * live open VirtIOFSHandle still attached to this inode.
+     */
+    if (rc == -VFS_LINUX_ESTALE && !qatomic_read(&inode->slot->revoked)) {
+        VirtIOFSHandle *cands[8];
+        size_t ncands = 0;
+        VirtIOFSHandle *cur;
+
+        qemu_mutex_lock(&inode->lock);
+        QLIST_FOREACH(cur, &inode->handles, inode_entry) {
+            if (ncands < G_N_ELEMENTS(cands)) {
+                cands[ncands++] = vfs_handle_ref(cur);
+            } else {
+                break;
+            }
+        }
+        qemu_mutex_unlock(&inode->lock);
+
+        for (size_t k = 0; k < ncands; k++) {
+            VirtIOFSHandle *h = cands[k];
+            if (!qatomic_read(&h->slot->revoked)) {
+                pthread_rwlock_rdlock(&h->fd_rwlock);
+                if (!h->force_closed && h->fd >= 0) {
+                    if (fstat(h->fd, st) == 0) {
+                        pthread_rwlock_unlock(&h->fd_rwlock);
+                        for (size_t j = k; j < ncands; j++) {
+                            vfs_handle_unref(fs, cands[j]);
+                        }
+                        return 0;
+                    }
+                }
+                pthread_rwlock_unlock(&h->fd_rwlock);
+            }
+            vfs_handle_unref(fs, h);
+        }
     }
 
     if (rc == -VFS_LINUX_EACCES || rc == -VFS_LINUX_EPERM) {
@@ -3837,6 +3883,11 @@ static size_t vfs_op_getattr(VirtIOFSPosix *fs,
     if ((in.getattr_flags & FUSE_GETATTR_FH) && in.fh != 0) {
         VirtIOFSHandle *h = vfs_handle_get(fs, in.fh);
         if (h) {
+            if (qatomic_read(&h->slot->revoked)) {
+                vfs_handle_unref(fs, h);
+                return vfs_reply_err(in_sg, in_num, hdr->unique,
+                                     VFS_LINUX_ESTALE);
+            }
             int fd = -1;
             rc = vfs_handle_acquire_fd(fs, h, false, &fd);
             if (rc == 0) {
@@ -3856,7 +3907,14 @@ static size_t vfs_op_getattr(VirtIOFSPosix *fs,
                                      &out, sizeof(out));
             }
             vfs_handle_unref(fs, h);
-            return vfs_reply_err(in_sg, in_num, hdr->unique, -rc);
+            /*
+             * If this handle's FD was evicted before UNLINK (-ESTALE), fall
+             * through to vfs_stat_inode() which can fstat via a live sibling
+             * handle still open on the same unlinked inode.
+             */
+            if (rc != -VFS_LINUX_ESTALE) {
+                return vfs_reply_err(in_sg, in_num, hdr->unique, -rc);
+            }
         }
     }
 
@@ -5326,6 +5384,10 @@ static size_t vfs_op_release(VirtIOFSPosix *fs,
     qemu_mutex_unlock(&slot->slot_handles_lock);
 
     qemu_mutex_lock(&inode->lock);
+    if (h->in_inode_list) {
+        QLIST_REMOVE(h, inode_entry);
+        h->in_inode_list = false;
+    }
     if (inode->open_handles > 0) {
         inode->open_handles--;
     }
@@ -6194,13 +6256,50 @@ void virtio_fs_stage_snapshot(VirtIOFSStageStat *st,
     out->p99_us = (double)p99_ns / 1000.0;
 }
 
+static bool vfs_handle_ready_for_inline_rw(VirtIOFSPosix *fs, uint64_t fh,
+                                           bool is_write)
+{
+    VirtIOFSHandle *h = vfs_handle_get(fs, fh);
+    bool ok = false;
+
+    if (!h) {
+        return false;
+    }
+    if (qatomic_read(&h->slot->revoked)) {
+        vfs_handle_unref(fs, h);
+        return false;
+    }
+    if (is_write) {
+        int sync_flags = O_SYNC;
+#ifdef O_DSYNC
+        sync_flags |= O_DSYNC;
+#endif
+        if (h->reopen_darwin_flags & sync_flags) {
+            vfs_handle_unref(fs, h);
+            return false;
+        }
+    }
+    /* Non-blocking check: only inline when Tier-2 FD is already hot in memory */
+    if (pthread_rwlock_tryrdlock(&h->fd_rwlock) == 0) {
+        ok = (!h->force_closed && h->fd >= 0);
+        pthread_rwlock_unlock(&h->fd_rwlock);
+    }
+    vfs_handle_unref(fs, h);
+    return ok;
+}
+
 bool virtio_fs_posix_is_fast_inline(VirtIOFSPosix *fs,
                                     const struct iovec *out_sg,
                                     unsigned int out_num,
-                                    bool vq_idle)
+                                    bool vq_idle,
+                                    bool allow_inline_rw,
+                                    bool *out_is_rw)
 {
     struct fuse_in_header hdr = {};
 
+    if (out_is_rw) {
+        *out_is_rw = false;
+    }
     if (!fs || unlikely(qatomic_read(&fs->session_wrlock_active) > 0)) {
         return false;
     }
@@ -6235,9 +6334,256 @@ bool virtio_fs_posix_is_fast_inline(VirtIOFSPosix *fs,
     case FUSE_LOOKUP:
         return vq_idle && qatomic_read(&fs->all_shares_local);
 
+    case FUSE_READ: {
+        struct fuse_read_in in = {};
+        if (!vq_idle || !allow_inline_rw || !qatomic_read(&fs->all_shares_local)) {
+            return false;
+        }
+        if (iov_to_buf(out_sg, out_num, sizeof(hdr), &in, sizeof(in)) <
+            sizeof(in)) {
+            return false;
+        }
+        if (in.size > VIRTIO_FS_INLINE_RW_MAX_BYTES) {
+            return false;
+        }
+        if (!vfs_handle_ready_for_inline_rw(fs, in.fh, false)) {
+            return false;
+        }
+        if (out_is_rw) {
+            *out_is_rw = true;
+        }
+        return true;
+    }
+
+    case FUSE_WRITE: {
+        struct fuse_write_in in = {};
+        if (!vq_idle || !allow_inline_rw || !qatomic_read(&fs->all_shares_local)) {
+            return false;
+        }
+        if (iov_to_buf(out_sg, out_num, sizeof(hdr), &in, sizeof(in)) <
+            sizeof(in)) {
+            return false;
+        }
+        if (in.size > VIRTIO_FS_INLINE_RW_MAX_BYTES) {
+            return false;
+        }
+        if (!vfs_handle_ready_for_inline_rw(fs, in.fh, true)) {
+            return false;
+        }
+        if (out_is_rw) {
+            *out_is_rw = true;
+        }
+        return true;
+    }
+
     default:
         return false;
     }
+}
+
+/* =========================================================================
+ * Dedicated Fixed-Size Worker Pool (Intrusive Queue + Bounded Adaptive Spin)
+ * ========================================================================= */
+
+struct VirtIOFSWorkerPool {
+    QemuThread *threads;
+    uint32_t num_threads;
+    uint32_t max_spinners;
+    int64_t spin_budget_ns;
+    VirtIOFSWorkFn work_fn;
+    void *opaque;
+    VirtIOFSThreadHook on_thread_start;
+    VirtIOFSThreadHook on_thread_exit;
+
+    QemuMutex lock;
+    QemuCond cond;
+    VirtIOFSWorkNode *head;
+    VirtIOFSWorkNode *tail;
+    uint32_t queued;          /* atomic queue depth */
+    uint32_t waiters;         /* threads sleeping in qemu_cond_wait (under lock) */
+    uint32_t active_spinners; /* atomic count of currently spinning workers */
+    bool stopping;            /* atomic + under lock */
+};
+
+static inline void vfs_cpu_pause(void)
+{
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#else
+    barrier();
+#endif
+}
+
+static void *virtio_fs_pool_worker_main(void *arg)
+{
+    VirtIOFSWorkerPool *pool = arg;
+    bool had_work = false;
+
+    if (pool->on_thread_start) {
+        pool->on_thread_start();
+    }
+
+    qemu_mutex_lock(&pool->lock);
+    for (;;) {
+        VirtIOFSWorkNode *node = pool->head;
+        if (node) {
+            pool->head = node->next;
+            if (!pool->head) {
+                pool->tail = NULL;
+            }
+            node->next = NULL;
+            qatomic_dec(&pool->queued);
+            qemu_mutex_unlock(&pool->lock);
+
+            pool->work_fn(node, pool->opaque);
+            had_work = true;
+
+            qemu_mutex_lock(&pool->lock);
+            continue;
+        }
+
+        if (qatomic_read(&pool->stopping)) {
+            break;
+        }
+
+        /*
+         * Bounded adaptive spin: at most max_spinners recently-active workers
+         * poll pool->queued for spin_budget_ns before sleeping on condvar.
+         * Decrements active_spinners strictly BEFORE re-acquiring pool->lock
+         * and re-checking pool->head, guaranteeing zero lost wakeups and 0%
+         * steady-state idle CPU.
+         */
+        if (had_work && pool->max_spinners > 0 && pool->spin_budget_ns > 0) {
+            uint32_t cur = qatomic_read(&pool->active_spinners);
+            bool claimed = false;
+            while (cur < pool->max_spinners) {
+                if (qatomic_cmpxchg(&pool->active_spinners, cur, cur + 1) == cur) {
+                    claimed = true;
+                    break;
+                }
+                cur = qatomic_read(&pool->active_spinners);
+            }
+            if (claimed) {
+                int64_t deadline;
+                qemu_mutex_unlock(&pool->lock);
+
+                deadline = virtio_fs_now_ns() + pool->spin_budget_ns;
+                while (qatomic_read(&pool->queued) == 0 &&
+                       !qatomic_read(&pool->stopping)) {
+                    for (int k = 0; k < 32; k++) {
+                        vfs_cpu_pause();
+                        if (qatomic_read(&pool->queued) != 0) {
+                            break;
+                        }
+                    }
+                    if (qatomic_read(&pool->queued) != 0 ||
+                        virtio_fs_now_ns() >= deadline) {
+                        break;
+                    }
+                }
+
+                qatomic_dec(&pool->active_spinners);
+                had_work = false;
+                qemu_mutex_lock(&pool->lock);
+                continue;
+            }
+        }
+
+        had_work = false;
+        pool->waiters++;
+        qemu_cond_wait(&pool->cond, &pool->lock);
+        pool->waiters--;
+    }
+    qemu_mutex_unlock(&pool->lock);
+
+    if (pool->on_thread_exit) {
+        pool->on_thread_exit();
+    }
+    return NULL;
+}
+
+VirtIOFSWorkerPool *virtio_fs_pool_new(const char *name_prefix,
+                                       uint32_t num_threads,
+                                       uint32_t max_spinners,
+                                       int64_t spin_budget_ns,
+                                       VirtIOFSWorkFn work_fn,
+                                       void *opaque,
+                                       VirtIOFSThreadHook on_thread_start,
+                                       VirtIOFSThreadHook on_thread_exit)
+{
+    VirtIOFSWorkerPool *pool;
+    uint32_t i;
+
+    g_assert(num_threads > 0);
+    g_assert(work_fn != NULL);
+
+    pool = g_new0(VirtIOFSWorkerPool, 1);
+    pool->num_threads = num_threads;
+    pool->max_spinners = MIN(max_spinners, num_threads);
+    pool->spin_budget_ns = spin_budget_ns;
+    pool->work_fn = work_fn;
+    pool->opaque = opaque;
+    pool->on_thread_start = on_thread_start;
+    pool->on_thread_exit = on_thread_exit;
+    qemu_mutex_init(&pool->lock);
+    qemu_cond_init(&pool->cond);
+
+    pool->threads = g_new0(QemuThread, num_threads);
+    for (i = 0; i < num_threads; i++) {
+        char tname[32];
+        snprintf(tname, sizeof(tname), "%s-%u",
+                 name_prefix ? name_prefix : "vfs-w", i);
+        qemu_thread_create(&pool->threads[i], tname,
+                           virtio_fs_pool_worker_main, pool,
+                           QEMU_THREAD_JOINABLE);
+    }
+    return pool;
+}
+
+void virtio_fs_pool_push(VirtIOFSWorkerPool *pool, VirtIOFSWorkNode *node)
+{
+    uint32_t qdepth, spinners;
+
+    node->next = NULL;
+
+    qemu_mutex_lock(&pool->lock);
+    if (pool->tail) {
+        pool->tail->next = node;
+    } else {
+        pool->head = node;
+    }
+    pool->tail = node;
+    qdepth = qatomic_fetch_inc(&pool->queued) + 1;
+    spinners = qatomic_load_acquire(&pool->active_spinners);
+    if (pool->waiters > 0 && qdepth > spinners) {
+        qemu_cond_signal(&pool->cond);
+    }
+    qemu_mutex_unlock(&pool->lock);
+}
+
+void virtio_fs_pool_free(VirtIOFSWorkerPool *pool)
+{
+    uint32_t i;
+
+    if (!pool) {
+        return;
+    }
+
+    qemu_mutex_lock(&pool->lock);
+    qatomic_set(&pool->stopping, true);
+    qemu_cond_broadcast(&pool->cond);
+    qemu_mutex_unlock(&pool->lock);
+
+    for (i = 0; i < pool->num_threads; i++) {
+        qemu_thread_join(&pool->threads[i]);
+    }
+
+    g_free(pool->threads);
+    qemu_cond_destroy(&pool->cond);
+    qemu_mutex_destroy(&pool->lock);
+    g_free(pool);
 }
 
 /* =========================================================================
@@ -6504,6 +6850,10 @@ static void vfs_reset_session_locked(VirtIOFSPosix *fs)
             qemu_mutex_unlock(&h->slot->slot_handles_lock);
 
             qemu_mutex_lock(&h->inode->lock);
+            if (h->in_inode_list) {
+                QLIST_REMOVE(h, inode_entry);
+                h->in_inode_list = false;
+            }
             if (h->inode->open_handles > 0) {
                 h->inode->open_handles--;
             }

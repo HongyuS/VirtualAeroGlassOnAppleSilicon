@@ -1138,6 +1138,8 @@
 #
 # @inline-fastpath-reqs: requests completed inline on VQ notify thread
 #
+# @direct-complete-reqs: async requests completed via bql_trylock
+#
 # @dispatch-queue-avg-us: mean dispatch queue+wakeup latency (us)
 #
 # @dispatch-queue-p99-us: p99 dispatch queue+wakeup latency (us)
@@ -1192,6 +1194,7 @@
             'opcodes': ['VirtioFSOpcodeStats'],
             'stage-sample-count': 'uint64',
             'inline-fastpath-reqs': 'uint64',
+            'direct-complete-reqs': 'uint64',
             'dispatch-queue-avg-us': 'number',
             'dispatch-queue-p99-us': 'number',
             'dispatch-queue-max-us': 'number',
