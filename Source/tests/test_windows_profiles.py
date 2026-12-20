@@ -1709,6 +1709,12 @@ int main(int argc, const char *argv[]) {
         EXPECT([@"MZ" writeToFile:[w10EfiDir stringByAppendingPathComponent:@"BOOTX64.EFI"] atomically:YES encoding:NSUTF8StringEncoding error:nil], "write bootx64.efi");
         NSDictionary *w10EfiInfo = VIMWindowsInspectMountedDirectory(w10Dir);
         EXPECT([w10EfiInfo[@"HasUEFIBoot"] boolValue], "w10 with EFI/BOOT/BOOTX64.EFI reports HasUEFIBoot=YES");
+        EXPECT([@"[EditionID]\r\nCore\r\n[Channel]\r\nVolume\r\n[VL]\r\n1\r\n" writeToFile:[w10Sources stringByAppendingPathComponent:@"ei.cfg"] atomically:YES encoding:NSUTF8StringEncoding error:nil], "write ei.cfg");
+        NSDictionary *w10EiInfo = VIMWindowsInspectMountedDirectory(w10Dir);
+        EXPECT([w10EiInfo[@"Channel"] isEqual:@"Volume"] && [w10EiInfo[@"VL"] boolValue] &&
+               [w10EiInfo[@"EiCfgEditionID"] isEqual:@"Core"] &&
+               [w10EiInfo[@"DefaultEditionIndex"] unsignedIntegerValue] == 0,
+               "VIMWindowsInspectMountedDirectory parses sources/ei.cfg Channel/VL/EditionID");
 
         // 1b. Multi-edition Vista SP2 x64 WIM lacking <EDITIONID> falls back to <FLAGS> and picks ULTIMATE (idx 3) over BUSINESS (idx 0).
         NSString *vistaDir = [root stringByAppendingPathComponent:@"vista_iso"];
@@ -1827,7 +1833,13 @@ int main(int argc, const char *argv[]) {
         EXPECT(![w11Xml containsString:@"SkipMachineOOBE"] && ![w11Xml containsString:@"SkipUserOOBE"], "Win11 omits deprecated SkipMachineOOBE/SkipUserOOBE");
         EXPECT([w11Xml containsString:@"BypassNRO"], "Win11 includes BypassNRO");
         EXPECT([w11Xml containsString:@"BypassTPMCheck"] && [w11Xml containsString:@"BypassStorageCheck"], "Win11 includes all LabConfig bypasses");
-        EXPECT([w11Xml containsString:@"User&amp;1"] && [w11Xml containsString:@"p&lt;w&gt;"], "XML escapes special chars");
+        NSString *expectedEncodedPw = VIMWindowsEncodeAutounattendPassword(@"p<w>", NULL);
+        EXPECT([w11Xml containsString:@"User&amp;1"], "XML escapes special chars in username");
+        EXPECT([w11Xml containsString:@"<PlainText>false</PlainText>"] &&
+               [w11Xml containsString:expectedEncodedPw] &&
+               ![w11Xml containsString:@"p&lt;w&gt;"] &&
+               ![w11Xml containsString:@"p<w>"],
+               "Non-empty password uses UTF-16LE Base64 PlainText=false encoding");
 
         // 4b. Product-key guards: Vista client RTM-SP2 + Win8-11 get non-activatable setup keys;
         // exclude Server SKUs, Longhorn, Win7, and pre-Win8 RTM previews (< 9200), matching vag-vm-create.py.

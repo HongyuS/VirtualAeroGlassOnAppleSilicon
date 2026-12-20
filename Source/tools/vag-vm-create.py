@@ -20,6 +20,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 from dataclasses import dataclass
 import datetime
@@ -591,6 +592,184 @@ def _xe(text: str) -> str:
     return xml_escape.escape(text, {'"': "&quot;", "'": "&apos;"})
 
 
+_RESERVED_WINDOWS_USERNAMES = frozenset(
+    {
+        "administrator",
+        "guest",
+        "defaultaccount",
+        "wdagutilityaccount",
+        "homegroupuser$",
+        "system",
+        "local service",
+        "network service",
+        "anonymous logon",
+        "everyone",
+        "creator owner",
+        "users",
+        "administrators",
+        "none",
+        # Profile directory collisions under C:\Users\ (P1-5)
+        "default",
+        "default user",
+        "public",
+        "all users",
+    }
+)
+
+_DOS_DEVICE_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def validate_windows_username(raw: str) -> str:
+    """Validate Windows local username (1-20 ASCII [A-Za-z0-9._- ] matching VIMWindowsValidateUsername)."""
+    if raw is None:
+        raise ValueError("Username cannot be empty.")
+    for ch in raw:
+        o = ord(ch)
+        if o < 0x20 or o >= 0x7F:
+            raise ValueError(
+                "Use English letters, numbers, spaces, dots, hyphens, or underscores (max 20 characters)."
+            )
+    trimmed = raw.strip(" ")
+    if not trimmed:
+        raise ValueError("Username cannot be empty.")
+    if len(trimmed) > 20:
+        raise ValueError("Username must be 20 characters or fewer.")
+    if trimmed.endswith("."):
+        raise ValueError("Username cannot end with a period.")
+    if not re.fullmatch(r"[A-Za-z0-9._ -]+", trimmed):
+        raise ValueError(
+            "Use English letters, numbers, spaces, dots, hyphens, or underscores (max 20 characters)."
+        )
+    if all(ch in ". " for ch in trimmed):
+        raise ValueError("Username cannot consist only of dots or spaces.")
+    lower = trimmed.lower()
+    if lower in _RESERVED_WINDOWS_USERNAMES:
+        raise ValueError(f"Username {trimmed!r} is reserved by Windows.")
+    stem = lower.split(".", 1)[0]
+    if lower in _DOS_DEVICE_NAMES or stem in _DOS_DEVICE_NAMES:
+        raise ValueError(f"Username {trimmed!r} is a reserved Windows device name.")
+    return trimmed
+
+
+def validate_windows_password(password: Optional[str], *, is_nt5: bool = False) -> str:
+    """Validate optional Windows password (<= 127 UTF-16 code units, no NUL/CR/LF)."""
+    pw = password or ""
+    if not pw:
+        return ""
+    if len(pw.encode("utf-16-le")) // 2 > 127:
+        raise ValueError("Password must be 127 characters or fewer.")
+    if "\x00" in pw or "\r" in pw or "\n" in pw:
+        raise ValueError("Password cannot contain line breaks or NUL characters.")
+    if is_nt5:
+        for ch in pw:
+            o = ord(ch)
+            if o < 0x20 or o > 0x7E or ch == '"':
+                raise ValueError(
+                    "Windows XP passwords must use printable ASCII characters without quotes."
+                )
+    return pw
+
+
+def normalize_product_key(raw: Optional[str]) -> str:
+    """Normalize optional 25-char product key to XXXXX-XXXXX-XXXXX-XXXXX-XXXXX (empty = '')."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    alnum = re.sub(r"[-\s]+", "", s).upper()
+    if not re.fullmatch(r"[A-Z0-9]{25}", alnum):
+        raise ValueError(
+            "Product key must be 25 letters and numbers (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)."
+        )
+    return "-".join(alnum[i : i + 5] for i in range(0, 25, 5))
+
+
+def should_enable_aero_for_edition(
+    guest: str, build: int, edition_id: str = "", is_server: bool = False
+) -> bool:
+    """Mirror VIMWindowsShouldEnableAeroForEdition (Vista/Win7 client SKUs excl. Starter/HomeBasic)."""
+    if is_server:
+        return False
+    sku = (edition_id or "").lower()
+    if "server" in sku:
+        return False
+    vista_or_win7 = (6000 <= build <= 7601) or (build == 0 and guest in ("vista", "win7"))
+    if not vista_or_win7:
+        return False
+    if sku.startswith("starter") or sku.startswith("homebasic"):
+        return False
+    return True
+
+
+def encode_autounattend_password(password: str) -> Tuple[str, bool]:
+    """Return (encoded_value, is_plain_text) matching Microsoft Unattend spec & VIMWindowsProfiles.h."""
+    if not password:
+        return "", True
+    b64 = base64.b64encode((password + "Password").encode("utf-16-le")).decode("ascii")
+    return b64, False
+
+
+def _exclude_from_backup(path: Path) -> None:
+    """Best-effort macOS Time Machine exclusion (equivalent to NSURLIsExcludedFromBackupKey=@YES)."""
+    if sys.platform != "darwin":
+        return
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.setxattr.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        libc.setxattr.restype = ctypes.c_int
+        payload = plistlib.dumps("com.apple.backupd", fmt=plistlib.FMT_BINARY)
+        libc.setxattr(
+            os.fsencode(str(path)),
+            b"com.apple.metadata:com_apple_backup_excludeItem",
+            payload,
+            len(payload),
+            0,
+            0,
+        )
+    except Exception:
+        pass
+
+
+def _write_protected_bytes(target: Path, data: bytes) -> None:
+    """Zero-TOCTOU atomic write with 0600 permissions + macOS Time Machine exclusion."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+    except Exception:
+        os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    else:
+        os.close(fd)
+    os.replace(tmp_path, target)
+    os.chmod(target, 0o600)
+    _exclude_from_backup(target)
+
+
 def build_autounattend_xml(
     *,
     guest: str,
@@ -610,6 +789,7 @@ def build_autounattend_xml(
     build: Optional[int] = None,
     nt_version: Optional[NTVersion] = None,
     has_winpe_drivers: bool = False,
+    auto_logon: bool = True,
 ) -> bytes:
     """Generate a UTF-8 (strictly NO BOM) multilingual Autounattend.xml driven by continuous NT version."""
     if nt_version is not None:
@@ -752,13 +932,21 @@ def build_autounattend_xml(
         )
     # Stage Express payload + tools locally as NT AUTHORITY\SYSTEM during specialize and
     # register a battery-safe S-1-5-18 ONLOGON scheduled task (+ SetupComplete.cmd hook).
-    # This avoids Windows 10/11 UAC split-token filtering silently skipping HKLM\...\RunOnce
-    # (FirstLogonCommands) for non-built-in local administrators.
-    stage_cmd = (
+    # P0-1: Copy stage-express.cmd to local disk FIRST before invoking it so early optical
+    # media retirement can never truncate an in-flight batch file read.
+    # Split into 2 ordered commands so every <Path> stays well below Microsoft's 259-char
+    # (MAX_PATH - 1) Microsoft-Windows-Deployment/RunSynchronousCommand/Path XSD limit.
+    copy_stage_cmd = (
         'cmd /c "for %d in (D E F G H I J) do @if exist %d:\\VAG_EXPRESS.TAG '
-        'call %d:\\express\\stage-express.cmd %d:"'
+        '(md %SystemDrive%\\vag\\express 2>nul '
+        '& copy /y %d:\\express\\stage-express.cmd %SystemDrive%\\vag\\express\\stage-express.cmd >nul)"'
     )
-    specialize_cmds.append(("Stage Virtual Aero Glass Express Post-Install", stage_cmd))
+    run_stage_cmd = (
+        'cmd /c "for %d in (D E F G H I J) do @if exist %d:\\VAG_EXPRESS.TAG '
+        'call %SystemDrive%\\vag\\express\\stage-express.cmd %d:"'
+    )
+    specialize_cmds.append(("Copy Virtual Aero Glass Express Staging Script", copy_stage_cmd))
+    specialize_cmds.append(("Stage Virtual Aero Glass Express Post-Install", run_stage_cmd))
     specialize_cmd_xml = "\n".join(
         f"""        <RunSynchronousCommand wcm:action="add">
           <Order>{idx}</Order>
@@ -774,14 +962,16 @@ def build_autounattend_xml(
       </RunSynchronous>
     </component>"""
 
-    first_logon_cmd = (
+    # Split into 2 ordered SynchronousCommand entries so every <CommandLine> stays well
+    # below Microsoft's 259-char (MAX_PATH - 1) FirstLogonCommands/CommandLine XSD limit.
+    first_logon_fallback_cmd = (
+        'cmd /c "if not exist %SystemDrive%\\vag\\express\\post-install.cmd '
+        'for %d in (D E F G H I J) do @if exist %d:\\VAG_EXPRESS.TAG '
+        'call %d:\\express\\stage-express.cmd %d:"'
+    )
+    first_logon_run_cmd = (
         'cmd /c "if exist %SystemDrive%\\vag\\express\\post-install.cmd '
-        '(call %SystemDrive%\\vag\\express\\post-install.cmd %SystemDrive%\\vag) '
-        'else (for %d in (D E F G H I J) do @if exist %d:\\VAG_EXPRESS.TAG '
-        '(mkdir %SystemDrive%\\vag 2>nul & mkdir %SystemDrive%\\vag\\express 2>nul '
-        '& copy /y %d:\\express\\* %SystemDrive%\\vag\\express\\ >nul '
-        '& attrib -r %SystemDrive%\\vag\\express\\* >nul 2>&1 '
-        '& call %SystemDrive%\\vag\\express\\post-install.cmd %d:))"'
+        'call %SystemDrive%\\vag\\express\\post-install.cmd %SystemDrive%\\vag"'
     )
 
     # <RequiresUserInput> under FirstLogonCommands/SynchronousCommand was added in Windows 7 (7600);
@@ -791,6 +981,12 @@ def build_autounattend_xml(
         if version_at_least_build(nt_ver, BUILD_OOBE_WIRELESS)
         else ""
     )
+
+    encoded_pass, pass_plain = encode_autounattend_password(password)
+    plain_tag = "true" if pass_plain else "false"
+    # P1-4: Temporary LogonCount=8 bridge when password is non-empty and AutoLogon is OFF;
+    # vag-agent --finalize-express disables AutoAdminLogon and clears LSA Secret on completion.
+    logon_count = 9999999 if (not password or auto_logon) else 8
 
     xml_str = f"""<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend"
@@ -865,26 +1061,31 @@ def build_autounattend_xml(
             <DisplayName>{_xe(username)}</DisplayName>
             <Group>Administrators</Group>
             <Password>
-              <Value>{_xe(password)}</Value>
-              <PlainText>true</PlainText>
+              <Value>{_xe(encoded_pass)}</Value>
+              <PlainText>{plain_tag}</PlainText>
             </Password>
           </LocalAccount>
         </LocalAccounts>
       </UserAccounts>
       <AutoLogon>
         <Enabled>true</Enabled>
-        <LogonCount>9999999</LogonCount>
+        <LogonCount>{logon_count}</LogonCount>
         <Username>{_xe(username)}</Username>
         <Password>
-          <Value>{_xe(password)}</Value>
-          <PlainText>true</PlainText>
+          <Value>{_xe(encoded_pass)}</Value>
+          <PlainText>{plain_tag}</PlainText>
         </Password>
       </AutoLogon>
       <FirstLogonCommands>
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
+          <Description>Fallback Stage Virtual Aero Glass Express</Description>
+          <CommandLine>{_xe(first_logon_fallback_cmd)}</CommandLine>{requires_user_input_xml}
+        </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>2</Order>
           <Description>Virtual Aero Glass Express Post-Install</Description>
-          <CommandLine>{_xe(first_logon_cmd)}</CommandLine>{requires_user_input_xml}
+          <CommandLine>{_xe(first_logon_run_cmd)}</CommandLine>{requires_user_input_xml}
         </SynchronousCommand>
       </FirstLogonCommands>
     </component>
@@ -2245,13 +2446,16 @@ def build_express_setup_iso(
     username: str = "",
     password: str = "",
     staged_updates: Optional[Sequence[Dict[str, Any]]] = None,
+    keep_auto_logon: bool = True,
+    enable_aero: bool = False,
 ) -> Dict[str, Any]:
-    """Build State/VAGExpressSetup.iso atomically via macOS hdiutil makehybrid -iso -joliet."""
+    """Build State/VAGExpressSetup.iso atomically with 0700 staging, 0600 mode, and backup exclusion."""
     with tempfile.TemporaryDirectory(prefix="vag-express-stage-") as td:
+        os.chmod(td, 0o700)
         stage = Path(td) / "stage"
-        stage.mkdir(parents=True, exist_ok=True)
+        stage.mkdir(mode=0o700, parents=True, exist_ok=True)
         express_dir = stage / "express"
-        express_dir.mkdir(parents=True, exist_ok=True)
+        express_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
         tag_lines = [
             "Product=VirtualAeroGlassExpress",
@@ -2287,6 +2491,8 @@ def build_express_setup_iso(
             f"VAG_CLEANUP_DISM={'1' if cleanup_dism else '0'}",
             f"VAG_AUTO_REBOOT={'1' if auto_reboot else '0'}",
             f"VAG_HAS_UPDATES={'1' if has_updates else '0'}",
+            f"VAG_KEEP_AUTOLOGON={'1' if keep_auto_logon else '0'}",
+            f"VAG_ENABLE_AERO={'1' if enable_aero else '0'}",
         ]
         if username:
             cfg_lines.append(f"VAG_USERNAME={sanitize_ascii_field(username, 'User')}")
@@ -2357,8 +2563,9 @@ def build_express_setup_iso(
                 json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8"
             )
 
+        # P1-5 zero-TOCTOU: build ISO inside 0700 td, chmod 0600 BEFORE moving to output_iso.
         output_iso.parent.mkdir(parents=True, exist_ok=True)
-        tmp_iso = output_iso.parent / f".{output_iso.name}.{os.getpid()}.tmp.iso"
+        staged_iso = Path(td) / "express-setup.iso"
         try:
             subprocess.run(
                 [
@@ -2369,17 +2576,21 @@ def build_express_setup_iso(
                     "-default-volume-name",
                     "VAG_EXPRESS",
                     "-o",
-                    str(tmp_iso),
+                    str(staged_iso),
                     str(stage),
                 ],
                 check=True,
                 capture_output=True,
                 text=True,
             )
-            os.replace(tmp_iso, output_iso)
+            os.chmod(staged_iso, 0o600)
+            try:
+                os.replace(staged_iso, output_iso)
+                os.chmod(output_iso, 0o600)
+                _exclude_from_backup(output_iso)
+            except OSError:
+                _write_protected_bytes(output_iso, staged_iso.read_bytes())
         except subprocess.CalledProcessError as exc:
-            if tmp_iso.exists():
-                tmp_iso.unlink(missing_ok=True)
             raise RuntimeError(
                 f"hdiutil makehybrid failed ({exc.returncode}): {exc.stderr or exc.stdout}"
             ) from exc
@@ -2712,10 +2923,20 @@ def create_vm_from_args(
 
         if express_enabled:
             assert inspection is not None
+            is_nt5_express = inspection.installer_kind == "xp" or not version_at_least_build(
+                profile.nt_version, BUILD_INBOX_AHCI
+            )
             win_tz, xp_tz = resolve_timezone(args.timezone)
             comp_name = sanitize_computer_name(args.computer_name or f"VAG-{guest}-{arch}")
-            username = sanitize_ascii_field(args.username, "User")
-            password = args.password
+            username = validate_windows_username(args.username)
+            password = validate_windows_password(args.password, is_nt5=is_nt5_express)
+            user_product_key = normalize_product_key(args.product_key)
+            auto_logon_pref = bool(getattr(args, "auto_logon", True))
+            keep_auto_logon = (not password) or auto_logon_pref
+            sku_id_preview = target_image.sku_id if target_image else inspection.recommended_sku
+            enable_aero = (not is_nt5_express) and should_enable_aero_for_edition(
+                guest, profile.nt_version.build, sku_id_preview, is_server
+            )
 
             gt_mode = args.guest_tools
             gt_src: Optional[Path] = None
@@ -2730,7 +2951,7 @@ def create_vm_from_args(
                 gt_mode = "auto"
 
             autounattend_bytes: Optional[bytes] = None
-            if inspection.installer_kind == "xp" or not version_at_least_build(profile.nt_version, BUILD_INBOX_AHCI):
+            if is_nt5_express:
                 # NT 5.x (Win2k/Whistler/XP x86 & x64/Server 2003) & Longhorn pre-reset: 1.44 MB FAT12 WINNT.SIF
                 xp_meta = inspection.xp
                 lang_grp = xp_meta.language_group if xp_meta else "1"
@@ -2745,17 +2966,17 @@ def create_vm_from_args(
                     xp_timezone_index=xp_tz,
                     full_name=username,
                     computer_name=comp_name,
-                    product_key=args.product_key,
+                    product_key=user_product_key or None,
                     build=profile.nt_version.build,
                 )
                 floppy_bytes = build_fat12_floppy_bytes({"WINNT.SIF": winnt_sif})
                 floppy_path = stage / "State" / "VAGExpressXP.img"
-                floppy_path.write_bytes(floppy_bytes)
+                _write_protected_bytes(floppy_path, floppy_bytes)
                 express_floppy_rel = "State/VAGExpressXP.img"
                 express_meta["xp_floppy"] = {
                     "path": str(destination / express_floppy_rel),
                     "size_bytes": len(floppy_bytes),
-                    "unattend_mode": "FullUnattended" if (args.product_key or "").strip() else "DefaultHide",
+                    "unattend_mode": "FullUnattended" if user_product_key else "DefaultHide",
                     "channel": xp_meta.channel if xp_meta else "Unknown",
                 }
             else:
@@ -2777,7 +2998,7 @@ def create_vm_from_args(
                     sku_id,
                     channel,
                     vl,
-                    args.product_key,
+                    user_product_key or None,
                     build=profile.nt_version.build,
                     is_preview=inspection.is_preview,
                     is_server=is_server,
@@ -2800,6 +3021,7 @@ def create_vm_from_args(
                     build=profile.nt_version.build,
                     nt_version=profile.nt_version,
                     has_winpe_drivers=args.driver_dir is not None,
+                    auto_logon=keep_auto_logon,
                 )
                 express_meta["autounattend"] = {
                     "image_index": img_idx,
@@ -2810,10 +3032,14 @@ def create_vm_from_args(
                     "timezone": win_tz,
                     "firmware": firmware,
                     "has_product_key": bool(pkey),
+                    "keep_auto_logon": keep_auto_logon,
+                    "enable_aero": enable_aero,
                     "win11_labconfig_bypass": version_at_least_build(profile.nt_version, BUILD_WIN11_MIN),
                 }
 
             updates_mode = getattr(args, "windows_updates", "auto") or "auto"
+            if is_server and guest == "vista":
+                updates_mode = "skip"
             staged_updates: List[Dict[str, Any]] = []
             try:
                 staged_updates, updates_meta = ensure_updates_staged(
@@ -2865,12 +3091,45 @@ def create_vm_from_args(
                 username=username,
                 password=password,
                 staged_updates=staged_updates,
+                keep_auto_logon=keep_auto_logon,
+                enable_aero=enable_aero,
             )
             express_iso_rel = "State/VAGExpressSetup.iso"
             express_meta["express_iso"] = {
                 **iso_info,
                 "path": str(destination / express_iso_rel),
             }
+            if not is_nt5_express:
+                # Persist State/ExpressInstall.plist (SchemaVersion=1, zero secrets) matching VIMExpressInstallState.m.
+                now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                express_state_dict: Dict[str, Any] = {
+                    "SchemaVersion": 1,
+                    "Phase": "booting_installer",
+                    "LastLogicalPhase": "booting_installer",
+                    "Substatus": "",
+                    "StepIndex": 0,
+                    "TotalSteps": 0,
+                    "HighWaterProgress": 0.05,
+                    "RebootCount": 0,
+                    "InRebootTransition": False,
+                    "ExpectsUpdates": len(staged_updates) > 0,
+                    "StagedUpdateCount": len(staged_updates),
+                    "ExpectsAero": enable_aero,
+                    "KeepAutoLogon": keep_auto_logon,
+                    "HasPassword": bool(password),
+                    "ISOStagedOnGuest": False,
+                    "ManualTakeover": False,
+                    "UserDismissedOverlay": False,
+                    "AccumulatedActiveSeconds": 0.0,
+                    "LastUpdatedUTC": now_utc,
+                    "LastError": "",
+                    "AeroFallback": False,
+                }
+                if args.iso is not None:
+                    express_state_dict["OriginalInstallerISO"] = str(args.iso.expanduser().resolve())
+                (stage / "State" / "ExpressInstall.plist").write_bytes(
+                    plistlib.dumps(express_state_dict, fmt=plistlib.FMT_XML, sort_keys=True)
+                )
 
         install_state = "express-installing" if express_enabled else "installed"
         plist_dict = _create_machine_plist(
@@ -3423,6 +3682,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--no-express", dest="express", action="store_false", help="Skip Express Setup media generation")
     p_cr.add_argument("--username", type=str, default="User", help="Default local administrator username")
     p_cr.add_argument("--password", type=str, default="", help="Default local administrator password (default empty)")
+    p_cr.add_argument(
+        "--no-auto-logon",
+        dest="auto_logon",
+        action="store_false",
+        default=True,
+        help="Disable persistent Auto-Logon after Express Install finishes (uses temporary LogonCount=8 bridge when password is set)",
+    )
     p_cr.add_argument("--computer-name", type=str, default=None, help="Guest computer name (<=15 ASCII chars)")
     p_cr.add_argument("--product-key", type=str, default=None, help="Optional user product key override")
     p_cr.add_argument("--timezone", type=str, default=None, help="IANA or Windows timezone (default: macOS host)")
