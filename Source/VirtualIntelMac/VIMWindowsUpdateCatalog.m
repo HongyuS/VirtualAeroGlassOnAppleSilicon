@@ -1,4 +1,5 @@
 #import "VIMWindowsUpdateCatalog.h"
+#import "VIMLocalization.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -41,6 +42,12 @@ static NSError *VIMUpdatesError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:VIMWindowsUpdateCatalogErrorDomain
                                code:code
                            userInfo:@{NSLocalizedDescriptionKey: message ?: @"Windows update error."}];
+}
+
+static NSError *VIMUpdatesCancelledError(void) {
+    return [NSError errorWithDomain:NSCocoaErrorDomain
+                               code:NSUserCancelledError
+                           userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"winupdates.download-cancelled", @"Download cancelled.")}];
 }
 
 static BOOL VIMIsUserCancelledError(NSError * _Nullable error) {
@@ -1009,7 +1016,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSError *lastErr = nil;
     for (NSUInteger attempt = 1; attempt <= 2; attempt++) {
         if (handle.isCancelled) {
-            if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+            if (error) *error = VIMUpdatesCancelledError();
             return nil;
         }
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:dialogURL
@@ -1045,7 +1052,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             return nil;
         }
         if (handle.isCancelled) {
-            if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+            if (error) *error = VIMUpdatesCancelledError();
             return nil;
         }
         if (!respErr && (httpStatus == 0 || httpStatus == 200) && respData.length > 0) {
@@ -1064,7 +1071,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         if (attempt < 2) {
             NSTimeInterval delay = delays.count > 0 ? delays[0].doubleValue : 1.0;
             if (![handle waitForRetryDelaySeconds:delay]) {
-                if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+                if (error) *error = VIMUpdatesCancelledError();
                 return nil;
             }
         }
@@ -1188,7 +1195,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             } else if (outPartialOffset) {
                 *outPartialOffset = delegate.receivedBytes;
             }
-            if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+            if (error) *error = VIMUpdatesCancelledError();
             return NO;
         }
         if (delegate.failureError) {
@@ -1253,7 +1260,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 }
 
 + (NSString *)userFriendlyReasonForError:(nullable NSError *)error {
-    if (!error) return @"Your Mac couldn’t finish downloading the updates from Microsoft.";
+    if (!error) return VIMLocalized(@"winupdates.error.generic", @"Your Mac couldn’t finish downloading the updates from Microsoft.");
     NSString *preset = error.userInfo[VIMWindowsUpdateSummaryReasonKey];
     if ([preset isKindOfClass:NSString.class] && preset.length > 0) {
         return preset;
@@ -1262,37 +1269,37 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         switch (error.code) {
             case 10:
             case 32:
-                return @"The download was stopped because a redirect pointed outside Microsoft’s update servers.";
+                return VIMLocalized(@"winupdates.error.disallowed-redirect", @"The download was stopped because a redirect pointed outside Microsoft’s update servers.");
             case 11:
             case 13:
             case 15:
-                return @"The download was interrupted before all files finished transferring.";
+                return VIMLocalized(@"winupdates.error.interrupted", @"The download was interrupted before all files finished transferring.");
             case 16:
             case 26:
             case 34:
             case 42:
-                return @"A downloaded file didn’t pass Microsoft’s verification check.";
+                return VIMLocalized(@"winupdates.error.verification-failed", @"A downloaded file didn’t pass Microsoft’s verification check.");
             case 12:
             case 14:
             case 24:
             case 25:
             case 27:
             case 33:
-                return @"Your Mac couldn’t save the update file to the local cache. Check available disk space and permissions.";
+                return VIMLocalized(@"winupdates.error.local-disk", @"Your Mac couldn’t save the update file to the local cache. Check available disk space and permissions.");
             case 30:
             case 31:
-                return @"Microsoft’s update catalog didn’t provide a valid download link right now.";
+                return VIMLocalized(@"winupdates.error.catalog-no-link", @"Microsoft’s update catalog didn’t provide a valid download link right now.");
             case 404:
             case 410:
-                return @"Microsoft’s update file wasn’t found at the expected address.";
+                return VIMLocalized(@"winupdates.error.not-found", @"Microsoft’s update file wasn’t found at the expected address.");
             case 429:
-                return @"Microsoft’s update server is temporarily busy. Please try again in a moment.";
+                return VIMLocalized(@"winupdates.error.rate-limited", @"Microsoft’s update server is temporarily busy. Please try again in a moment.");
             default:
                 if (error.code >= 500 && error.code < 600) {
-                    return [NSString stringWithFormat:@"Microsoft’s update server returned a temporary error (HTTP %ld).", (long)error.code];
+                    return [NSString stringWithFormat:VIMLocalized(@"winupdates.error.server-5xx", @"Microsoft’s update server returned a temporary error (HTTP %ld)."), (long)error.code];
                 }
                 if (error.code >= 400 && error.code < 500) {
-                    return [NSString stringWithFormat:@"Microsoft’s update server refused the request (HTTP %ld).", (long)error.code];
+                    return [NSString stringWithFormat:VIMLocalized(@"winupdates.error.client-4xx", @"Microsoft’s update server refused the request (HTTP %ld)."), (long)error.code];
                 }
                 break;
         }
@@ -1304,18 +1311,18 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             case NSURLErrorCannotFindHost:
             case NSURLErrorCannotConnectToHost:
             case NSURLErrorDNSLookupFailed:
-                return @"Your Mac couldn’t reach Microsoft’s update server. Check your internet connection.";
+                return VIMLocalized(@"winupdates.error.unreachable", @"Your Mac couldn’t reach Microsoft’s update server. Check your internet connection.");
             case NSURLErrorTimedOut:
-                return @"The connection to Microsoft’s update server timed out.";
+                return VIMLocalized(@"winupdates.error.timeout", @"The connection to Microsoft’s update server timed out.");
             case NSURLErrorSecureConnectionFailed:
             case NSURLErrorServerCertificateHasBadDate:
             case NSURLErrorServerCertificateUntrusted:
-                return @"A secure connection to Microsoft’s update server couldn’t be established.";
+                return VIMLocalized(@"winupdates.error.tls", @"A secure connection to Microsoft’s update server couldn’t be established.");
             default:
-                return @"The connection to Microsoft’s update server was interrupted.";
+                return VIMLocalized(@"winupdates.error.connection-interrupted", @"The connection to Microsoft’s update server was interrupted.");
         }
     }
-    return @"Your Mac couldn’t finish downloading the updates from Microsoft.";
+    return VIMLocalized(@"winupdates.error.generic", @"Your Mac couldn’t finish downloading the updates from Microsoft.");
 }
 
 + (BOOL)downloadEntryWithRetries:(VIMWindowsUpdateEntry *)entry
@@ -1339,7 +1346,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     while (totalAttempts < VIMWindowsUpdateMaxTotalAttempts) {
         totalAttempts++;
         if (handle.isCancelled) {
-            lastErr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+            lastErr = VIMUpdatesCancelledError();
             break;
         }
         NSUInteger curAttempt = totalAttempts;
@@ -1359,12 +1366,12 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             NSString *guestLabel = VIMUpdateGuestDisplayName(entry.guest);
             NSString *speedStr = VIMFormatUpdateSpeed(bps);
             if (speedStr.length) {
-                st.statusMessage = [NSString stringWithFormat:@"Downloading %@ updates (%lu/%lu · %@ · %@)…",
+                st.statusMessage = [NSString stringWithFormat:VIMLocalized(@"winupdates.progress.downloading-speed", @"Downloading %@ updates (%lu/%lu · %@ · %@)…"),
                                     guestLabel,
                                     (unsigned long)entryIndex, (unsigned long)totalCount,
                                     VIMFormatUpdateProgressPair(agg, totalBytes), speedStr];
             } else {
-                st.statusMessage = [NSString stringWithFormat:@"Downloading %@ updates (%lu/%lu · %@)…",
+                st.statusMessage = [NSString stringWithFormat:VIMLocalized(@"winupdates.progress.downloading", @"Downloading %@ updates (%lu/%lu · %@)…"),
                                     guestLabel,
                                     (unsigned long)entryIndex, (unsigned long)totalCount,
                                     VIMFormatUpdateProgressPair(agg, totalBytes)];
@@ -1418,10 +1425,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             retrySt.retrying = YES;
             retrySt.usingFallbackCatalog = isFallbackPass;
             if (partialOffset > 0) {
-                retrySt.statusMessage = [NSString stringWithFormat:@"Connection interrupted — resuming update %lu of %lu…",
+                retrySt.statusMessage = [NSString stringWithFormat:VIMLocalized(@"winupdates.progress.resuming", @"Connection interrupted — resuming update %lu of %lu…"),
                                          (unsigned long)entryIndex, (unsigned long)totalCount];
             } else {
-                retrySt.statusMessage = [NSString stringWithFormat:@"Connection interrupted — retrying update %lu of %lu…",
+                retrySt.statusMessage = [NSString stringWithFormat:VIMLocalized(@"winupdates.progress.retrying", @"Connection interrupted — retrying update %lu of %lu…"),
                                          (unsigned long)entryIndex, (unsigned long)totalCount];
             }
             emitStatus(retrySt);
@@ -1430,7 +1437,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             NSUInteger delayIdx = MIN(backoffStep, delays.count > 0 ? delays.count - 1 : 0);
             NSTimeInterval delay = delays.count > 0 ? delays[delayIdx].doubleValue : (backoffStep == 0 ? 1.0 : 3.0);
             if (![handle waitForRetryDelaySeconds:delay]) {
-                lastErr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+                lastErr = VIMUpdatesCancelledError();
                 break;
             }
         } else {
@@ -1481,7 +1488,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             VIMWindowsUpdateEntry *e = list[idx];
             NSUInteger oneBased = idx + 1;
             if (handle.isCancelled) {
-                failure = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:@{NSLocalizedDescriptionKey: @"Download cancelled."}];
+                failure = VIMUpdatesCancelledError();
                 break;
             }
             if ([self verifyCachedEntry:e cacheDirectory:base verifiedPath:nil]) {
@@ -1495,7 +1502,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 st.currentKB = e.kb;
                 st.attempt = 1;
                 st.maxAttempts = VIMWindowsUpdateMaxAttempts;
-                st.statusMessage = [NSString stringWithFormat:@"Downloading %@ updates (%lu/%lu · %@)…",
+                st.statusMessage = [NSString stringWithFormat:VIMLocalized(@"winupdates.progress.downloading", @"Downloading %@ updates (%lu/%lu · %@)…"),
                                     VIMUpdateGuestDisplayName(e.guest),
                                     (unsigned long)oneBased, (unsigned long)list.count,
                                     VIMFormatUpdateProgressPair(completedBeforeCurrent, totalBytes)];
@@ -1541,7 +1548,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 fbSt.maxAttempts = VIMWindowsUpdateMaxAttempts;
                 fbSt.retrying = YES;
                 fbSt.usingFallbackCatalog = YES;
-                fbSt.statusMessage = [NSString stringWithFormat:@"Looking up alternate Microsoft link (update %lu of %lu)…",
+                fbSt.statusMessage = [NSString stringWithFormat:VIMLocalized(@"winupdates.progress.lookup-alternate", @"Looking up alternate Microsoft link (update %lu of %lu)…"),
                                       (unsigned long)oneBased, (unsigned long)list.count];
                 emitStatus(fbSt);
 
@@ -1588,7 +1595,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             doneSt.currentKB = e.kb;
             doneSt.attempt = 1;
             doneSt.maxAttempts = VIMWindowsUpdateMaxAttempts;
-            doneSt.statusMessage = [NSString stringWithFormat:@"Downloading %@ updates (%lu/%lu · %@)…",
+            doneSt.statusMessage = [NSString stringWithFormat:VIMLocalized(@"winupdates.progress.downloading", @"Downloading %@ updates (%lu/%lu · %@)…"),
                                     VIMUpdateGuestDisplayName(e.guest),
                                     (unsigned long)oneBased, (unsigned long)list.count,
                                     VIMFormatUpdateProgressPair(completedBeforeCurrent, totalBytes)];

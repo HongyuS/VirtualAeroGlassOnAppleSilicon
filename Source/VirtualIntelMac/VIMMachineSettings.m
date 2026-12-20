@@ -125,7 +125,220 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 - (void)scrollWheel:(NSEvent *)event {} // All categories fit; this is not scrollable content.
 @end
 
-@interface VIMConfigurationWindow : NSWindowController <NSToolbarDelegate,NSTableViewDelegate,NSTableViewDataSource,NSTextFieldDelegate,NSTextViewDelegate,NSWindowDelegate,NSTabViewDelegate>
+@interface VIMSharedFoldersEmptyView : NSView
+@end
+@implementation VIMSharedFoldersEmptyView
+- (NSView *)hitTest:(NSPoint)point {(void)point;return nil;}
+@end
+
+@interface VIMSharedFoldersTableView : NSTableView
+@property(copy, nullable) void (^deleteKeyHandler)(void);
+@property(copy, nullable) void (^dragHighlightHandler)(BOOL active);
+@end
+@implementation VIMSharedFoldersTableView
+- (void)keyDown:(NSEvent *)event {
+    NSString *chars=event.charactersIgnoringModifiers;
+    if(chars.length==1) {
+        unichar ch=[chars characterAtIndex:0];
+        NSEventModifierFlags mods=event.modifierFlags&NSEventModifierFlagDeviceIndependentFlagsMask;
+        BOOL allowedMods=(mods==0||mods==NSEventModifierFlagCommand||mods==NSEventModifierFlagFunction);
+        if(allowedMods&&(ch==NSDeleteCharacter||ch==NSBackspaceCharacter||ch==NSDeleteFunctionKey)) {
+            if(self.selectedRowIndexes.count>0&&self.deleteKeyHandler) {
+                self.deleteKeyHandler();
+                return;
+            }
+        }
+    }
+    [super keyDown:event];
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSDragOperation op=[super draggingEntered:sender];
+    if(self.dragHighlightHandler)self.dragHighlightHandler(op!=NSDragOperationNone);
+    return op;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    [super draggingExited:sender];
+    if(self.dragHighlightHandler)self.dragHighlightHandler(NO);
+}
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+    [super draggingEnded:sender];
+    if(self.dragHighlightHandler)self.dragHighlightHandler(NO);
+}
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
+    [super concludeDragOperation:sender];
+    if(self.dragHighlightHandler)self.dragHighlightHandler(NO);
+}
+@end
+
+@interface VIMSharedFolderRowCell : NSTableCellView
+@property NSImageView *folderIconView;
+@property NSTextField *nameLabel;
+@property NSTextField *missingBadge;
+@property NSTextField *pathLabel;
+@property NSPopUpButton *accessPopup;
+@property NSDictionary *entry;
+@property BOOL missing;
+@end
+@implementation VIMSharedFolderRowCell
+- (void)setBackgroundStyle:(NSBackgroundStyle)backgroundStyle {
+    [super setBackgroundStyle:backgroundStyle];
+    BOOL emphasized=(backgroundStyle==NSBackgroundStyleEmphasized);
+    self.nameLabel.textColor=emphasized?NSColor.selectedControlTextColor:(self.missing?NSColor.secondaryLabelColor:NSColor.labelColor);
+    self.pathLabel.textColor=emphasized?[NSColor.selectedControlTextColor colorWithAlphaComponent:0.82]:NSColor.secondaryLabelColor;
+    if(self.missingBadge) {
+        self.missingBadge.textColor=emphasized?NSColor.selectedControlTextColor:NSColor.systemOrangeColor;
+    }
+    if(self.missing) {
+        self.folderIconView.contentTintColor=emphasized?NSColor.selectedControlTextColor:NSColor.systemOrangeColor;
+    }
+}
+@end
+
+static NSString *VIMNormalizedSharedFolderPath(NSString *path) {
+    if(!path.length)return @"";
+    NSURL *url=[NSURL fileURLWithPath:path];
+    return url.standardizedURL.path?:path;
+}
+
+static BOOL VIMSharedFolderPathExistsAsDirectory(NSString *path) {
+    if(!path.length)return NO;
+    BOOL isDir=NO;
+    NSFileManager *fm=NSFileManager.defaultManager;
+    return [fm fileExistsAtPath:path isDirectory:&isDir]&&isDir&&[fm isReadableFileAtPath:path];
+}
+
+static NSArray<NSURL *> *VIMExtractSharedFolderURLsFromPasteboard(NSPasteboard *pasteboard) {
+    NSArray<NSURL *> *urls=[pasteboard readObjectsForClasses:@[NSURL.class]
+                                                     options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    NSMutableArray<NSURL *> *directories=[NSMutableArray new];
+    for(NSURL *url in urls) {
+        if(!url.isFileURL||!url.path.length)continue;
+        NSNumber *isPackage=nil;
+        [url getResourceValue:&isPackage forKey:NSURLIsPackageKey error:nil];
+        if(isPackage.boolValue)continue;
+        if(VIMSharedFolderPathExistsAsDirectory(url.path)) {
+            [directories addObject:url.standardizedURL?:url];
+        }
+    }
+    return directories;
+}
+
+static VIMCollectionEdit VIMAddSharedFoldersBatch(NSArray<NSURL *> *directories,
+                                                  NSUInteger *addedCountOut,
+                                                  NSUInteger *duplicateCountOut,
+                                                  NSMutableArray<NSString *> *addedPathsOut,
+                                                  NSMutableArray<NSString *> *duplicatePathsOut) {
+    NSMutableArray<NSURL *> *validDirs=[NSMutableArray new];
+    for(NSURL *dir in directories) {
+        if(!dir.isFileURL||!dir.path.length)continue;
+        if(VIMSharedFolderPathExistsAsDirectory(dir.path)) {
+            [validDirs addObject:dir.standardizedURL?:dir];
+        }
+    }
+    if(!validDirs.count) {
+        return ^NSDictionary *(NSDictionary *current, NSError **error) {
+            (void)current;
+            if(error)*error=[NSError errorWithDomain:@"VirtualIntelMac.Machine" code:1 userInfo:@{
+                @"Setting":@"SharedFolders",
+                NSLocalizedDescriptionKey:VIMLocalized(@"vimmachine.folder-unavailable", @"The selected folder is unavailable. Choose an accessible folder.")}];
+            return nil;
+        };
+    }
+    return ^NSDictionary *(NSDictionary *current, NSError **error) {
+        NSArray *entries=current[@"SharedFolders"]?:@[];
+        if(![entries isKindOfClass:NSArray.class])return VIMCollectionConflict(@"SharedFolders",error);
+        NSMutableSet<NSData *> *usedNames=[NSMutableSet set];
+        NSMutableDictionary<NSString *,NSString *> *existingByNorm=[NSMutableDictionary dictionary];
+        for(NSDictionary *entry in entries) {
+            if(![entry isKindOfClass:NSDictionary.class]||![entry[@"Name"] isKindOfClass:NSString.class])
+                return VIMCollectionConflict(@"SharedFolders",error);
+            [usedNames addObject:VIMShareNameKey(entry[@"Name"])];
+            if([entry[@"Path"] isKindOfClass:NSString.class]) {
+                existingByNorm[VIMNormalizedSharedFolderPath(entry[@"Path"])]=entry[@"Path"];
+            }
+        }
+        NSMutableArray *updated=[entries mutableCopy];
+        NSUInteger added=0,dups=0;
+        for(NSURL *dir in validDirs) {
+            NSString *norm=VIMNormalizedSharedFolderPath(dir.path);
+            if(existingByNorm[norm]) {
+                dups++;
+                [duplicatePathsOut addObject:existingByNorm[norm]];
+                continue;
+            }
+            NSString *baseName=[[dir.lastPathComponent componentsSeparatedByCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"]] componentsJoinedByString:@"-"];
+            if(!baseName.length||[baseName isEqual:@"."]||[baseName isEqual:@".."])baseName=@"SharedFolder";
+            NSString *unique=baseName;
+            for(NSUInteger suffix=2;[usedNames containsObject:VIMShareNameKey(unique)];suffix++)
+                unique=[NSString stringWithFormat:@"%@-%lu",baseName,(unsigned long)suffix];
+            [usedNames addObject:VIMShareNameKey(unique)];
+            existingByNorm[norm]=dir.path;
+            [updated addObject:@{@"Name":unique,@"Path":dir.path,@"ReadOnly":@NO}];
+            [addedPathsOut addObject:dir.path];
+            added++;
+        }
+        if(addedCountOut)*addedCountOut=added;
+        if(duplicateCountOut)*duplicateCountOut=dups;
+        return added?@{@"SharedFolders":updated}:@{};
+    };
+}
+
+static VIMCollectionEdit VIMRemoveSharedFoldersBatch(NSArray<NSDictionary *> *targets) {
+    return ^NSDictionary *(NSDictionary *current, NSError **error) {
+        NSArray *entries=current[@"SharedFolders"]?:@[];
+        if(![entries isKindOfClass:NSArray.class])return VIMCollectionConflict(@"SharedFolders",error);
+        NSMutableIndexSet *toRemove=[NSMutableIndexSet indexSet];
+        for(NSDictionary *expected in targets) {
+            if(![expected isKindOfClass:NSDictionary.class]||![expected[@"Name"] isKindOfClass:NSString.class])
+                return VIMCollectionConflict(@"SharedFolders",error);
+            NSData *key=VIMShareNameKey(expected[@"Name"]);
+            NSUInteger match=NSNotFound;
+            for(NSUInteger i=0;i<entries.count;i++) {
+                NSDictionary *entry=entries[i];
+                if(![entry isKindOfClass:NSDictionary.class]||![entry[@"Name"] isKindOfClass:NSString.class])
+                    return VIMCollectionConflict(@"SharedFolders",error);
+                if(![VIMShareNameKey(entry[@"Name"]) isEqual:key])continue;
+                if(match!=NSNotFound||![entry isEqual:expected])return VIMCollectionConflict(@"SharedFolders",error);
+                match=i;
+            }
+            if(match==NSNotFound)return VIMCollectionConflict(@"SharedFolders",error);
+            [toRemove addIndex:match];
+        }
+        NSMutableArray *updated=[entries mutableCopy];
+        [updated removeObjectsAtIndexes:toRemove];
+        return @{@"SharedFolders":updated};
+    };
+}
+
+static VIMCollectionEdit VIMSetSharedFoldersReadOnlyBatch(NSArray<NSDictionary *> *targets, BOOL readOnly) {
+    return ^NSDictionary *(NSDictionary *current, NSError **error) {
+        NSArray *entries=current[@"SharedFolders"]?:@[];
+        if(![entries isKindOfClass:NSArray.class])return VIMCollectionConflict(@"SharedFolders",error);
+        NSMutableArray *updated=[entries mutableCopy];
+        for(NSDictionary *expected in targets) {
+            if(![expected isKindOfClass:NSDictionary.class]||![expected[@"Name"] isKindOfClass:NSString.class])
+                return VIMCollectionConflict(@"SharedFolders",error);
+            NSData *key=VIMShareNameKey(expected[@"Name"]);
+            NSUInteger match=NSNotFound;
+            for(NSUInteger i=0;i<entries.count;i++) {
+                NSDictionary *entry=entries[i];
+                if(![entry isKindOfClass:NSDictionary.class]||![entry[@"Name"] isKindOfClass:NSString.class])
+                    return VIMCollectionConflict(@"SharedFolders",error);
+                if(![VIMShareNameKey(entry[@"Name"]) isEqual:key])continue;
+                if(match!=NSNotFound||![entry isEqual:expected])return VIMCollectionConflict(@"SharedFolders",error);
+                match=i;
+            }
+            if(match==NSNotFound)return VIMCollectionConflict(@"SharedFolders",error);
+            NSMutableDictionary *patched=[updated[match] mutableCopy];
+            patched[@"ReadOnly"]=@(readOnly);
+            updated[match]=patched;
+        }
+        return @{@"SharedFolders":updated};
+    };
+}
+
+@interface VIMConfigurationWindow : NSWindowController <NSToolbarDelegate,NSTableViewDelegate,NSTableViewDataSource,NSTextFieldDelegate,NSTextViewDelegate,NSWindowDelegate,NSTabViewDelegate,NSMenuDelegate>
 @property VIMMachine *machine;
 @property NSDictionary *renderValues;
 @property(copy) void (^completion)(void);
@@ -151,6 +364,15 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 @property BOOL sizesReady;
 @property NSTimer *descriptionTimer;
 @property VIMConfigurationSidebar *sidebar;
+@property VIMSharedFoldersTableView *sharedFoldersTable;
+@property NSArray<NSDictionary *> *sharedFoldersItems;
+@property NSBox *sharedFoldersListBox;
+@property NSView *sharedFoldersEmptyView;
+@property NSSegmentedControl *sharedFoldersActions;
+@property NSTextField *sharedFoldersFooterLabel;
+@property NSMenu *sharedFoldersContextMenu;
+@property NSTimer *sharedFoldersStatusTimer;
+@property NSString *sharedFoldersTransientStatus;
 @property NSWindow *maintenanceWindow;
 @property VIMInstallationActivity *diskActivity;
 @end
@@ -337,7 +559,29 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         toolbar.selectedItemIdentifier=self.section;[self render];[window center];[self readStorageSizes];
     }return self;
 }
-- (void)dealloc {[NSNotificationCenter.defaultCenter removeObserver:self];}
+- (void)detachSharedFoldersUI {
+    [self.sharedFoldersStatusTimer invalidate];
+    self.sharedFoldersStatusTimer=nil;
+    self.sharedFoldersTransientStatus=nil;
+    self.sharedFoldersTable.delegate=nil;
+    self.sharedFoldersTable.dataSource=nil;
+    self.sharedFoldersTable.menu=nil;
+    self.sharedFoldersTable.deleteKeyHandler=nil;
+    self.sharedFoldersTable.dragHighlightHandler=nil;
+    self.sharedFoldersTable=nil;
+    self.sharedFoldersContextMenu.delegate=nil;
+    self.sharedFoldersContextMenu=nil;
+    self.sharedFoldersListBox=nil;
+    self.sharedFoldersEmptyView=nil;
+    self.sharedFoldersActions=nil;
+    self.sharedFoldersFooterLabel=nil;
+    self.sharedFoldersItems=nil;
+}
+- (void)dealloc {
+    [self detachSharedFoldersUI];
+    [self.descriptionTimer invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
 - (BOOL)showsNetworkDetails {
     if(![self.section isEqual:@"Sharing"])return NO;
     return self.machine.windowsGuest?(self.hardwareIndex==0):(self.hardwareIndex==0||self.hardwareIndex==1);
@@ -368,8 +612,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         if([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])self.machine=fresh;
     }
     if([self.section isEqual:@"General"]&&[keys containsObject:@"DiskGiB"]){[self readStorageSizes];[self render];return;}
-    if([self.section isEqual:@"Sharing"]&&self.hardwareIndex==0&&self.machine.windowsGuest&&
-       ([keys containsObject:@"SharedFolders"]||[keys containsObject:@"SharedFolderBackend"]||[keys containsObject:@"NetworkMode"]||[keys containsObject:@"NetworkConnected"])){[self render];return;}
+    if([self.section isEqual:@"Sharing"]&&self.hardwareIndex==0&&self.machine.windowsGuest) {
+        if([keys containsObject:@"SharedFolderBackend"]||[keys containsObject:@"NetworkMode"]||[keys containsObject:@"NetworkConnected"]) {
+            [self render];return;
+        }
+        if([keys containsObject:@"SharedFolders"]) {
+            if(self.sharedFoldersTable)[self reloadSharedFoldersTableSelectingPaths:nil];
+            else [self render];
+            return;
+        }
+    }
     if([self showsNetworkDetails]&&([keys containsObject:@"NetworkMode"]||
        [keys containsObject:@"NetworkConnected"])){[self render];return;}
     if(![self.section isEqual:@"Hardware"])return;
@@ -1509,14 +1761,51 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (NSView *)windowsFileSharingPane {
     NSDictionary *c=self.renderValues?:self.machine.editableConfiguration;
     NSArray<NSDictionary *> *sharedFolders=[c[@"SharedFolders"] isKindOfClass:NSArray.class]?c[@"SharedFolders"]:@[];
-    NSMutableArray *views=[NSMutableArray new];
-    [views addObject:VIMText(VIMLocalized(@"settings.zero-config-shared-folders", @"Shared Folders"),YES)];
+    self.sharedFoldersItems=[sharedFolders copy];
+
     VIMWindowsCapabilities shareCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
     BOOL willUseVirtioFS=VIMWindowsShouldAttachVirtioFS(self.machine.guest,c);
-    [views addObject:VIMText(willUseVirtioFS
-        ?VIMLocalized(@"settings.windows-shared-folders-description-virtiofs", @"Folders added here are mounted automatically as local drive Z: via high-speed VirtIO-FS (works offline and across all network modes). You can also drag and drop files directly onto the virtual machine window.")
-        :VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."),NO)];
 
+    // Outer framed card matching Hardware's ConfigurationDetailFrame.
+    NSBox *outerBox=[NSBox new];
+    outerBox.identifier=@"ConfigurationDetailFrame";
+    outerBox.boxType=NSBoxCustom;outerBox.borderWidth=0.5;outerBox.borderColor=NSColor.separatorColor;outerBox.cornerRadius=4;
+    if(@available(macOS 26.0,*))outerBox.fillColor=NSColor.controlBackgroundColor;
+    else outerBox.fillColor=NSColor.clearColor;
+    outerBox.contentViewMargins=NSMakeSize(16,14);
+
+    // 1. Heading + active engine badge
+    NSTextField *titleLabel=VIMText(VIMLocalized(@"settings.zero-config-shared-folders", @"Shared Folders"),YES);
+    NSBox *badgeBox=[NSBox new];
+    badgeBox.boxType=NSBoxCustom;badgeBox.cornerRadius=9;badgeBox.borderWidth=0.5;
+    badgeBox.contentViewMargins=NSMakeSize(8,2);
+    NSColor *badgeTint=willUseVirtioFS?NSColor.systemGreenColor:NSColor.secondaryLabelColor;
+    badgeBox.fillColor=[badgeTint colorWithAlphaComponent:willUseVirtioFS?0.12:0.10];
+    badgeBox.borderColor=[badgeTint colorWithAlphaComponent:willUseVirtioFS?0.35:0.25];
+    NSTextField *badgeLabel=[NSTextField labelWithString:willUseVirtioFS
+        ?VIMLocalized(@"settings.sharing.badge-virtiofs", @"VirtIO-FS · Drive Z:")
+        :VIMLocalized(@"settings.sharing.badge-webdav", @"WebDAV · Drive Z:")];
+    badgeLabel.font=[NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    badgeLabel.textColor=willUseVirtioFS?NSColor.systemGreenColor:NSColor.secondaryLabelColor;
+    badgeLabel.translatesAutoresizingMaskIntoConstraints=NO;
+    [badgeBox.contentView addSubview:badgeLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [badgeLabel.leadingAnchor constraintEqualToAnchor:badgeBox.contentView.leadingAnchor],
+        [badgeLabel.trailingAnchor constraintEqualToAnchor:badgeBox.contentView.trailingAnchor],
+        [badgeLabel.topAnchor constraintEqualToAnchor:badgeBox.contentView.topAnchor],
+        [badgeLabel.bottomAnchor constraintEqualToAnchor:badgeBox.contentView.bottomAnchor]
+    ]];
+    NSView *titleSpacer=[NSView new];
+    [titleSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *titleRow=[NSStackView stackViewWithViews:@[titleLabel,titleSpacer,badgeBox]];
+    titleRow.alignment=NSLayoutAttributeCenterY;titleRow.spacing=8;
+
+    NSTextField *descLabel=VIMText(willUseVirtioFS
+        ?VIMLocalized(@"settings.windows-shared-folders-description-virtiofs", @"Folders added here are mounted automatically as local drive Z: via high-speed VirtIO-FS (works offline and across all network modes). You can also drag and drop files directly onto the virtual machine window.")
+        :VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."),NO);
+    descLabel.font=[NSFont systemFontOfSize:12];
+
+    // 2. Shared Folder Engine selector + concise note
     NSPopUpButton *backendPopup=[NSPopUpButton new];
     backendPopup.accessibilityLabel=VIMLocalized(@"settings.sharing.backend-label", @"Shared Folder Engine");
     [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-auto", @"Automatic (VirtIO-FS, WebDAV Fallback)")];
@@ -1529,16 +1818,25 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     for(NSMenuItem *item in backendPopup.itemArray)if([item.representedObject isEqual:curShareBackend])[backendPopup selectItem:item];
     backendPopup.enabled=shareCaps.hasVirtioFS;
     backendPopup.target=self;backendPopup.action=@selector(sharedFolderBackendChanged:);
-    NSStackView *backendRow=[NSStackView stackViewWithViews:@[[NSTextField labelWithString:VIMLocalized(@"settings.sharing.backend-title", @"Shared Folder Engine:")],backendPopup]];
+    backendPopup.toolTip=VIMLocalized(@"settings.sharing.backend-tooltip", @"Automatic uses high-speed local VirtIO-FS when Guest Tools and required updates are installed, falling back to WebDAV otherwise.");
+    [backendPopup setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSTextField *backendTitle=[NSTextField labelWithString:VIMLocalized(@"settings.sharing.backend-title", @"Shared Folder Engine:")];
+    backendTitle.font=[NSFont systemFontOfSize:12.5];
+    [backendTitle setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [backendTitle setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *backendRow=[NSStackView stackViewWithViews:@[backendTitle,backendPopup]];
     backendRow.spacing=8;backendRow.alignment=NSLayoutAttributeFirstBaseline;
-    [views addObject:backendRow];
+
     NSTextField *backendNote=VIMText(shareCaps.hasVirtioFS
         ?VIMLocalized(@"settings.sharing.backend-note", @"Changing the shared folder engine takes effect after restarting this virtual machine. Adding or removing folders applies immediately.")
         :VIMLocalized(@"settings.sharing.backend-legacy-note", @"VirtIO-FS requires Windows 7 SP1 or later; this guest uses WebDAV."),NO);
     backendNote.font=[NSFont systemFontOfSize:11];
     backendNote.textColor=NSColor.secondaryLabelColor;
-    [views addObject:backendNote];
 
+    NSStackView *engineCol=VIMColumn(@[backendRow,backendNote]);
+    engineCol.spacing=4;
+
+    // 3. Optional WebDAV network warning banner
     NSString *networkMode=VIMNetworkMode(c);
     BOOL networkConnected=!c[@"NetworkConnected"]||[c[@"NetworkConnected"] boolValue];
     NSBox *warningBox=nil;
@@ -1557,7 +1855,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             VIMLocalized(@"settings.sharing.requires-shared-network", @"Drive Z: shared folders and WebDAV drag-and-drop require Shared Network (10.0.2.2). Switch to Shared Network in Hardware → Network to use drive Z:; drag-and-drop will fall back to serial transfer."):
             VIMLocalized(@"settings.sharing.network-disconnected", @"This virtual machine’s network is disconnected. Connect Shared Network (10.0.2.2) in Hardware → Network to mount drive Z: and use WebDAV drag-and-drop.");
         NSTextField *warnLabel=VIMText(warnCopy,NO);
-        warnLabel.font=[NSFont systemFontOfSize:12];
+        warnLabel.font=[NSFont systemFontOfSize:11.5];
         warnLabel.textColor=NSColor.labelColor;
         NSButton *openNet=[self button:VIMLocalized(@"settings.sharing.open-network-settings", @"Open Network Settings…") action:@selector(openNetworkSettings:)];
         openNet.controlSize=NSControlSizeSmall;
@@ -1573,28 +1871,179 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [warnRow.bottomAnchor constraintEqualToAnchor:warningBox.contentView.bottomAnchor],
             [warnLabel.widthAnchor constraintEqualToAnchor:warnTextCol.widthAnchor]
         ]];
-        [views addObject:warningBox];
     }
-    for(NSUInteger idx=0;idx<sharedFolders.count;idx++) {
-        NSDictionary *entry=sharedFolders[idx];
-        NSString *name=entry[@"Name"]?:VIMLocalized(@"settings.folder", @"Folder");
-        NSString *path=entry[@"Path"]?:@"";
-        BOOL ro=[entry[@"ReadOnly"] boolValue];
-        NSTextField *nameLabel=VIMText([NSString stringWithFormat:@"%@ (%@)",name,path.stringByAbbreviatingWithTildeInPath],NO);
-        nameLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;nameLabel.maximumNumberOfLines=1;nameLabel.toolTip=path;
-        NSButton *roCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.read-only", @"Read-Only") target:self action:@selector(toggleSharedFolderReadOnly:)];
-        roCheck.state=ro?NSControlStateValueOn:NSControlStateValueOff;roCheck.cell.representedObject=entry;
-        NSButton *removeBtn=[self button:VIMLocalized(@"ui.remove", @"Remove") action:@selector(removeSharedFolder:)];
-        removeBtn.cell.representedObject=entry;
-        NSStackView *row=[NSStackView stackViewWithViews:@[nameLabel,roCheck,removeBtn]];
-        row.spacing=8;row.alignment=NSLayoutAttributeCenterY;
-        [views addObject:row];
+
+    // 4. Native Shared Folders list box + centered empty state + attached macOS +/− footer
+    NSBox *listBox=[NSBox new];
+    listBox.boxType=NSBoxCustom;listBox.cornerRadius=6;listBox.borderWidth=0.5;
+    listBox.borderColor=NSColor.separatorColor;listBox.fillColor=NSColor.textBackgroundColor;
+    listBox.contentViewMargins=NSZeroSize;
+    listBox.wantsLayer=YES;listBox.clipsToBounds=YES;listBox.layer.masksToBounds=YES;
+    self.sharedFoldersListBox=listBox;
+
+    VIMSharedFoldersTableView *table=[VIMSharedFoldersTableView new];
+    table.headerView=nil;table.style=NSTableViewStylePlain;
+    table.rowHeight=48;table.intercellSpacing=NSZeroSize;
+    table.gridStyleMask=NSTableViewSolidHorizontalGridLineMask;
+    table.gridColor=[NSColor.separatorColor colorWithAlphaComponent:0.35];
+    table.selectionHighlightStyle=NSTableViewSelectionHighlightStyleRegular;
+    table.backgroundColor=NSColor.clearColor;
+    table.allowsMultipleSelection=YES;table.allowsEmptySelection=YES;
+    table.columnAutoresizingStyle=NSTableViewLastColumnOnlyAutoresizingStyle;
+    table.accessibilityLabel=VIMLocalized(@"settings.sharing.table-label", @"Shared Folders");
+    NSTableColumn *folderCol=[[NSTableColumn alloc] initWithIdentifier:@"SharedFolder"];
+    folderCol.resizingMask=NSTableColumnAutoresizingMask;
+    [table addTableColumn:folderCol];
+    [table registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    table.dataSource=self;table.delegate=self;
+    table.target=self;table.doubleAction=@selector(revealDoubleClickedSharedFolder:);
+    __weak typeof(self) weakSelf=self;
+    table.deleteKeyHandler=^{
+        [weakSelf removeSelectedSharedFolders:nil];
+    };
+    table.dragHighlightHandler=^(BOOL active){
+        VIMConfigurationWindow *s=weakSelf;
+        if(!s||!s.sharedFoldersListBox)return;
+        s.sharedFoldersListBox.borderColor=active?NSColor.controlAccentColor:NSColor.separatorColor;
+        s.sharedFoldersListBox.borderWidth=active?1.5:0.5;
+    };
+    self.sharedFoldersContextMenu=[NSMenu new];
+    self.sharedFoldersContextMenu.autoenablesItems=NO;
+    self.sharedFoldersContextMenu.delegate=self;
+    table.menu=self.sharedFoldersContextMenu;
+    self.sharedFoldersTable=table;
+
+    NSScrollView *listScroll=[NSScrollView new];
+    listScroll.borderType=NSNoBorder;listScroll.drawsBackground=NO;
+    listScroll.hasVerticalScroller=YES;listScroll.autohidesScrollers=YES;
+    listScroll.documentView=table;
+    listScroll.translatesAutoresizingMaskIntoConstraints=NO;
+
+    // Centered empty state (non-hit-testing so drops hit the table directly)
+    VIMSharedFoldersEmptyView *emptyView=[VIMSharedFoldersEmptyView new];
+    emptyView.translatesAutoresizingMaskIntoConstraints=NO;
+    NSImageView *emptyIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"folder.badge.plus" accessibilityDescription:nil]];
+    emptyIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightLight];
+    emptyIcon.contentTintColor=NSColor.tertiaryLabelColor;
+    NSTextField *emptyTitle=[NSTextField labelWithString:VIMLocalized(@"settings.sharing.empty-title", @"No Shared Folders")];
+    emptyTitle.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    emptyTitle.textColor=NSColor.secondaryLabelColor;
+    emptyTitle.alignment=NSTextAlignmentCenter;
+    NSTextField *emptySubtitle=VIMText(VIMLocalized(@"settings.sharing.empty-subtitle", @"Click + or drag folders here to share with Windows."),NO);
+    emptySubtitle.font=[NSFont systemFontOfSize:11.5];
+    emptySubtitle.textColor=NSColor.tertiaryLabelColor;
+    emptySubtitle.alignment=NSTextAlignmentCenter;
+    NSStackView *emptyStack=[NSStackView stackViewWithViews:@[emptyIcon,emptyTitle,emptySubtitle]];
+    emptyStack.orientation=NSUserInterfaceLayoutOrientationVertical;
+    emptyStack.alignment=NSLayoutAttributeCenterX;emptyStack.spacing=4;
+    emptyStack.translatesAutoresizingMaskIntoConstraints=NO;
+    [emptyView addSubview:emptyStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [emptyStack.centerXAnchor constraintEqualToAnchor:emptyView.centerXAnchor],
+        [emptyStack.centerYAnchor constraintEqualToAnchor:emptyView.centerYAnchor],
+        [emptyStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:emptyView.leadingAnchor constant:20],
+        [emptyStack.trailingAnchor constraintLessThanOrEqualToAnchor:emptyView.trailingAnchor constant:-20]
+    ]];
+    self.sharedFoldersEmptyView=emptyView;
+
+    NSBox *footerSeparator=[NSBox new];
+    footerSeparator.boxType=NSBoxSeparator;
+    footerSeparator.translatesAutoresizingMaskIntoConstraints=NO;
+
+    NSBox *footerBar=[NSBox new];
+    footerBar.boxType=NSBoxCustom;footerBar.borderWidth=0;
+    footerBar.fillColor=NSColor.controlBackgroundColor;
+    footerBar.contentViewMargins=NSZeroSize;
+    footerBar.translatesAutoresizingMaskIntoConstraints=NO;
+
+    NSImage *plusImg=[[NSImage imageWithSystemSymbolName:@"plus" accessibilityDescription:VIMLocalized(@"settings.sharing.add-tooltip", @"Add shared folder…")] imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightMedium]];
+    NSImage *minusImg=[[NSImage imageWithSystemSymbolName:@"minus" accessibilityDescription:VIMLocalized(@"settings.sharing.remove-tooltip", @"Remove selected shared folder")] imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightMedium]];
+    NSSegmentedControl *actions=[NSSegmentedControl segmentedControlWithImages:@[plusImg,minusImg]
+                                                                  trackingMode:NSSegmentSwitchTrackingMomentary
+                                                                        target:self
+                                                                        action:@selector(sharedFoldersSegmentClicked:)];
+    actions.segmentStyle=NSSegmentStyleSmallSquare;
+    actions.controlSize=NSControlSizeSmall;
+    [actions setWidth:26 forSegment:0];
+    [actions setWidth:26 forSegment:1];
+    [actions setToolTip:VIMLocalized(@"settings.sharing.add-tooltip", @"Add shared folder…") forSegment:0];
+    [actions setToolTip:VIMLocalized(@"settings.sharing.remove-tooltip", @"Remove selected shared folder") forSegment:1];
+    actions.translatesAutoresizingMaskIntoConstraints=NO;
+    self.sharedFoldersActions=actions;
+
+    NSTextField *footerLabel=[NSTextField labelWithString:@""];
+    footerLabel.font=[NSFont systemFontOfSize:11];
+    footerLabel.textColor=NSColor.secondaryLabelColor;
+    footerLabel.lineBreakMode=NSLineBreakByTruncatingTail;
+    footerLabel.alignment=NSTextAlignmentRight;
+    footerLabel.translatesAutoresizingMaskIntoConstraints=NO;
+    [footerLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.sharedFoldersFooterLabel=footerLabel;
+
+    [footerBar.contentView addSubview:actions];
+    [footerBar.contentView addSubview:footerLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [footerBar.heightAnchor constraintEqualToConstant:28],
+        [actions.leadingAnchor constraintEqualToAnchor:footerBar.contentView.leadingAnchor constant:6],
+        [actions.centerYAnchor constraintEqualToAnchor:footerBar.contentView.centerYAnchor],
+        [footerLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:actions.trailingAnchor constant:10],
+        [footerLabel.trailingAnchor constraintEqualToAnchor:footerBar.contentView.trailingAnchor constant:-10],
+        [footerLabel.centerYAnchor constraintEqualToAnchor:footerBar.contentView.centerYAnchor]
+    ]];
+
+    [listBox.contentView addSubview:listScroll];
+    [listBox.contentView addSubview:emptyView];
+    [listBox.contentView addSubview:footerSeparator];
+    [listBox.contentView addSubview:footerBar];
+    [NSLayoutConstraint activateConstraints:@[
+        [listScroll.leadingAnchor constraintEqualToAnchor:listBox.contentView.leadingAnchor],
+        [listScroll.trailingAnchor constraintEqualToAnchor:listBox.contentView.trailingAnchor],
+        [listScroll.topAnchor constraintEqualToAnchor:listBox.contentView.topAnchor],
+        [listScroll.bottomAnchor constraintEqualToAnchor:footerSeparator.topAnchor],
+        [emptyView.leadingAnchor constraintEqualToAnchor:listScroll.leadingAnchor],
+        [emptyView.trailingAnchor constraintEqualToAnchor:listScroll.trailingAnchor],
+        [emptyView.topAnchor constraintEqualToAnchor:listScroll.topAnchor],
+        [emptyView.bottomAnchor constraintEqualToAnchor:listScroll.bottomAnchor],
+        [footerSeparator.leadingAnchor constraintEqualToAnchor:listBox.contentView.leadingAnchor],
+        [footerSeparator.trailingAnchor constraintEqualToAnchor:listBox.contentView.trailingAnchor],
+        [footerSeparator.bottomAnchor constraintEqualToAnchor:footerBar.topAnchor],
+        [footerBar.leadingAnchor constraintEqualToAnchor:listBox.contentView.leadingAnchor],
+        [footerBar.trailingAnchor constraintEqualToAnchor:listBox.contentView.trailingAnchor],
+        [footerBar.bottomAnchor constraintEqualToAnchor:listBox.contentView.bottomAnchor]
+    ]];
+
+    // Assemble outer card vertically with listBox expanding to fill remaining space
+    NSView *container=outerBox.contentView;
+    NSMutableArray<NSView *> *topViews=[NSMutableArray arrayWithObjects:titleRow,descLabel,engineCol,nil];
+    if(warningBox)[topViews addObject:warningBox];
+    for(NSView *v in topViews){v.translatesAutoresizingMaskIntoConstraints=NO;[container addSubview:v];}
+    listBox.translatesAutoresizingMaskIntoConstraints=NO;[container addSubview:listBox];
+
+    NSMutableArray<NSLayoutConstraint *> *cs=[NSMutableArray new];
+    NSView *prev=nil;
+    for(NSUInteger i=0;i<topViews.count;i++) {
+        NSView *v=topViews[i];
+        [cs addObject:[v.leadingAnchor constraintEqualToAnchor:container.leadingAnchor]];
+        [cs addObject:[v.trailingAnchor constraintEqualToAnchor:container.trailingAnchor]];
+        if(!prev)[cs addObject:[v.topAnchor constraintEqualToAnchor:container.topAnchor]];
+        else {
+            CGFloat gap=(i==1)?4:10;
+            [cs addObject:[v.topAnchor constraintEqualToAnchor:prev.bottomAnchor constant:gap]];
+        }
+        prev=v;
     }
-    NSButton *addBtn=[self button:VIMLocalized(@"settings.add-shared-folder", @"Add Shared Folder…") action:@selector(addSharedFolder:)];
-    [views addObject:addBtn];
-    NSStackView *column=VIMColumn(views);
-    if(warningBox)[warningBox.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
-    return column;
+    [cs addObjectsFromArray:@[
+        [backendNote.widthAnchor constraintEqualToAnchor:engineCol.widthAnchor],
+        [listBox.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [listBox.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [listBox.topAnchor constraintEqualToAnchor:prev.bottomAnchor constant:12],
+        [listBox.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+        [listBox.heightAnchor constraintGreaterThanOrEqualToConstant:120]
+    ]];
+    [NSLayoutConstraint activateConstraints:cs];
+
+    [self updateSharedFoldersChrome];
+    return outerBox;
 }
 - (NSView *)sharing {
     if(self.machine.windowsGuest) {
@@ -1608,7 +2057,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSTabViewItem *item=[[NSTabViewItem alloc] initWithIdentifier:@"guest"];
             item.label=VIMLocalized(@"settings.windows-guest", @"Windows");item.view=pane;[tabs addTabViewItem:item];return VIMStyledConfigurationTabs(tabs);
         }
-        return VIMSharingScrollPane([self windowsFileSharingPane]);
+        return [self windowsFileSharingPane];
     }
     if(self.hardwareIndex==2) {
         NSView *pane=[NSView new];NSButton *enabled=[self toggle:@"ClipboardEnabled" title:VIMLocalized(@"settings.share-copied-text-with-this-mac", @"Share copied text with this Mac")];
@@ -1814,6 +2263,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Retire its callbacks before replacing the body; each table also owns
     // its immutable row model instead of consulting the new section's list.
     self.sidebar.delegate=nil;self.sidebar.dataSource=nil;self.sidebar=nil;
+    [self detachSharedFoldersUI];
     if(![self.section isEqual:@"General"]) {
         NSArray *cats=self.categories;
         if(self.hardwareIndex<0||self.hardwareIndex>=(NSInteger)cats.count)self.hardwareIndex=0;
@@ -1860,9 +2310,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 [self.feedback.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
                 [self.feedback.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12]]];
             NSView *tabs=[self sharing];tabs.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:tabs];
+            CGFloat topInset=(self.machine.windowsGuest&&self.hardwareIndex==0)?12:16;
             [NSLayoutConstraint activateConstraints:@[[tabs.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:left],
                 [tabs.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-                [tabs.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
+                [tabs.topAnchor constraintEqualToAnchor:content.topAnchor constant:topInset],
                 [tabs.bottomAnchor constraintEqualToAnchor:(error?self.feedback.topAnchor:content.bottomAnchor) constant:-12]]];
             [content layoutSubtreeIfNeeded];
             return;
@@ -1925,9 +2376,112 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         @[@"CPU & Memory",@"Graphics",@"Mouse & Keyboard",@"Network",@"Sound",@"Hard Disk",@"CD/DVD",@"Battery"]:
         @[@"CPU & Memory",@"Graphics",@"Mouse & Keyboard",@"Network",@"Sound",@"Hard Disk",@"CD/DVD"];
 }
-- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {return [(VIMConfigurationSidebar *)tableView categories].count;}
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+    if(tableView==self.sharedFoldersTable)return (NSInteger)self.sharedFoldersItems.count;
+    if(tableView==self.sidebar)return (NSInteger)self.sidebar.categories.count;
+    return 0;
+}
 - (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
-    NSArray *categories=[(VIMConfigurationSidebar *)tableView categories];
+    (void)column;
+    if(tableView==self.sharedFoldersTable) {
+        if(row<0||row>=(NSInteger)self.sharedFoldersItems.count)return nil;
+        NSDictionary *entry=self.sharedFoldersItems[(NSUInteger)row];
+        NSString *name=[entry[@"Name"] isKindOfClass:NSString.class]?entry[@"Name"]:VIMLocalized(@"settings.folder", @"Folder");
+        NSString *path=[entry[@"Path"] isKindOfClass:NSString.class]?entry[@"Path"]:@"";
+        BOOL ro=[entry[@"ReadOnly"] boolValue];
+        BOOL exists=VIMSharedFolderPathExistsAsDirectory(path);
+
+        VIMSharedFolderRowCell *cell=[VIMSharedFolderRowCell new];
+        cell.entry=entry;
+        cell.missing=!exists;
+
+        NSImage *icon=nil;
+        if(exists) {
+            icon=[NSWorkspace.sharedWorkspace iconForFile:path].copy;
+            icon.size=NSMakeSize(28,28);
+        } else {
+            icon=[[NSImage imageWithSystemSymbolName:@"exclamationmark.triangle.fill" accessibilityDescription:nil]
+                imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:18 weight:NSFontWeightMedium]];
+        }
+        NSImageView *iconView=[NSImageView imageViewWithImage:icon];
+        iconView.imageScaling=NSImageScaleProportionallyDown;
+        if(!exists)iconView.contentTintColor=NSColor.systemOrangeColor;
+        iconView.translatesAutoresizingMaskIntoConstraints=NO;
+        cell.folderIconView=iconView;
+
+        NSTextField *nameLabel=[NSTextField labelWithString:name];
+        nameLabel.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        nameLabel.textColor=exists?NSColor.labelColor:NSColor.secondaryLabelColor;
+        nameLabel.lineBreakMode=NSLineBreakByTruncatingTail;
+        nameLabel.usesSingleLineMode=YES;
+        [nameLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        cell.nameLabel=nameLabel;
+
+        NSView *topLine=nameLabel;
+        if(!exists) {
+            NSTextField *missingBadge=[NSTextField labelWithString:VIMLocalized(@"settings.sharing.missing-badge", @"Missing")];
+            missingBadge.font=[NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+            missingBadge.textColor=NSColor.systemOrangeColor;
+            [missingBadge setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [missingBadge setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+            cell.missingBadge=missingBadge;
+            NSStackView *nameRow=[NSStackView stackViewWithViews:@[nameLabel,missingBadge]];
+            nameRow.spacing=6;nameRow.alignment=NSLayoutAttributeFirstBaseline;
+            topLine=nameRow;
+        }
+
+        NSTextField *pathLabel=[NSTextField labelWithString:path.stringByAbbreviatingWithTildeInPath];
+        pathLabel.font=[NSFont systemFontOfSize:11];
+        pathLabel.textColor=NSColor.secondaryLabelColor;
+        pathLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;
+        pathLabel.usesSingleLineMode=YES;
+        [pathLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+        cell.pathLabel=pathLabel;
+
+        NSStackView *textStack=[NSStackView stackViewWithViews:@[topLine,pathLabel]];
+        textStack.orientation=NSUserInterfaceLayoutOrientationVertical;
+        textStack.alignment=NSLayoutAttributeLeading;
+        textStack.spacing=2;
+        textStack.translatesAutoresizingMaskIntoConstraints=NO;
+
+        NSPopUpButton *accessPopup=[NSPopUpButton new];
+        accessPopup.controlSize=NSControlSizeSmall;
+        accessPopup.font=[NSFont systemFontOfSize:11.5];
+        accessPopup.accessibilityLabel=VIMLocalized(@"settings.sharing.access-label", @"Folder access permission");
+        [accessPopup addItemWithTitle:VIMLocalized(@"settings.sharing.access-read-write", @"Read & Write")];
+        accessPopup.lastItem.tag=0;
+        [accessPopup addItemWithTitle:VIMLocalized(@"settings.sharing.access-read-only", @"Read-Only")];
+        accessPopup.lastItem.tag=1;
+        [accessPopup selectItemWithTag:ro?1:0];
+        accessPopup.cell.representedObject=entry;
+        accessPopup.target=self;accessPopup.action=@selector(sharedFolderAccessChanged:);
+        accessPopup.translatesAutoresizingMaskIntoConstraints=NO;
+        [accessPopup setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [accessPopup setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        cell.accessPopup=accessPopup;
+
+        [cell addSubview:iconView];
+        [cell addSubview:textStack];
+        [cell addSubview:accessPopup];
+        [NSLayoutConstraint activateConstraints:@[
+            [iconView.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:10],
+            [iconView.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+            [iconView.widthAnchor constraintEqualToConstant:28],
+            [iconView.heightAnchor constraintEqualToConstant:28],
+            [textStack.leadingAnchor constraintEqualToAnchor:iconView.trailingAnchor constant:10],
+            [textStack.trailingAnchor constraintLessThanOrEqualToAnchor:accessPopup.leadingAnchor constant:-10],
+            [textStack.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+            [pathLabel.widthAnchor constraintLessThanOrEqualToAnchor:textStack.widthAnchor],
+            [accessPopup.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-10],
+            [accessPopup.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+            [accessPopup.widthAnchor constraintGreaterThanOrEqualToConstant:100]
+        ]];
+        cell.textField=nameLabel;
+        cell.toolTip=exists?path:[NSString stringWithFormat:VIMLocalized(@"settings.sharing.missing-tooltip", @"Folder not found on this Mac (%@). It may have been moved, renamed, or disconnected."),path];
+        return cell;
+    }
+    if(tableView!=self.sidebar)return nil;
+    NSArray *categories=self.sidebar.categories;
     if(row<0||row>=(NSInteger)categories.count)return nil;
     NSTableCellView *cell=[NSTableCellView new];NSString *title=categories[row];
     NSString *symbol=@{@"CPU & Memory":@"cpu",@"Graphics":@"display",@"Sound":@"speaker.wave.2",@"Network":@"network",@"Hard Disk":@"internaldrive",@"Mouse & Keyboard":@"keyboard",@"File Sharing":@"folder",@"Remote Login":@"terminal",@"CD/DVD":@"opticaldisc",@"Battery":@"battery.100",@"Clipboard":@"doc.on.clipboard"}[title];
@@ -1944,9 +2498,30 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     cell.textField=label;return cell;
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
-    NSTableView *table=notification.object;if(table!=self.sidebar||table.selectedRow<0||table.selectedRow==self.hardwareIndex)return;
+    NSTableView *table=notification.object;
+    if(table==self.sharedFoldersTable) {
+        [self updateSharedFoldersChrome];
+        return;
+    }
+    if(table!=self.sidebar||table.selectedRow<0||table.selectedRow==self.hardwareIndex)return;
     [self.window makeFirstResponder:nil];if(self.invalidField){[table selectRowIndexes:[NSIndexSet indexSetWithIndex:self.hardwareIndex] byExtendingSelection:NO];return;}
     self.hardwareIndex=table.selectedRow;[self render];
+}
+- (NSDragOperation)tableView:(NSTableView *)tableView validateDrop:(id<NSDraggingInfo>)info proposedRow:(NSInteger)row proposedDropOperation:(NSTableViewDropOperation)dropOperation {
+    (void)row;(void)dropOperation;
+    if(tableView!=self.sharedFoldersTable)return NSDragOperationNone;
+    NSArray<NSURL *> *dirs=VIMExtractSharedFolderURLsFromPasteboard(info.draggingPasteboard);
+    if(!dirs.count)return NSDragOperationNone;
+    [tableView setDropRow:-1 dropOperation:NSTableViewDropOn];
+    return NSDragOperationCopy;
+}
+- (BOOL)tableView:(NSTableView *)tableView acceptDrop:(id<NSDraggingInfo>)info row:(NSInteger)row dropOperation:(NSTableViewDropOperation)dropOperation {
+    (void)row;(void)dropOperation;
+    if(tableView!=self.sharedFoldersTable)return NO;
+    NSArray<NSURL *> *dirs=VIMExtractSharedFolderURLsFromPasteboard(info.draggingPasteboard);
+    if(!dirs.count)return NO;
+    [self addSharedFolderURLs:dirs];
+    return YES;
 }
 - (void)controlTextDidEndEditing:(NSNotification *)notification {
     NSTextField *field=notification.object;NSError *error=nil;NSString *key=field.identifier;
@@ -2274,26 +2849,228 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)microphone:(id)sender {
     [VIMMachineSettings requestMicrophoneAccessFromWindow:self.window];
 }
-- (void)commitSharedFolderEdit:(VIMCollectionEdit)edit {
+- (void)updateSharedFoldersChrome {
+    NSUInteger count=self.sharedFoldersItems.count;
+    self.sharedFoldersEmptyView.hidden=(count>0);
+    [self.sharedFoldersActions setEnabled:(self.sharedFoldersTable.selectedRowIndexes.count>0) forSegment:1];
+    if(self.sharedFoldersTransientStatus.length) {
+        self.sharedFoldersFooterLabel.stringValue=self.sharedFoldersTransientStatus;
+        return;
+    }
+    if(count==0) {
+        self.sharedFoldersFooterLabel.stringValue=VIMLocalized(@"settings.sharing.footer-empty-hint", @"Drag folders here to share");
+    } else if(count==1) {
+        self.sharedFoldersFooterLabel.stringValue=VIMLocalized(@"settings.sharing.footer-count-one", @"1 folder · Double-click to show in Finder");
+    } else {
+        self.sharedFoldersFooterLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"settings.sharing.footer-count-many", @"%lu folders · Double-click to show in Finder"),(unsigned long)count];
+    }
+}
+- (void)showTransientSharedFoldersStatus:(NSString *)status {
+    [self.sharedFoldersStatusTimer invalidate];
+    self.sharedFoldersTransientStatus=status;
+    [self updateSharedFoldersChrome];
+    __weak typeof(self) weakSelf=self;
+    self.sharedFoldersStatusTimer=[NSTimer scheduledTimerWithTimeInterval:3.5 repeats:NO block:^(NSTimer *timer){
+        (void)timer;
+        VIMConfigurationWindow *s=weakSelf;
+        if(!s)return;
+        s.sharedFoldersStatusTimer=nil;
+        s.sharedFoldersTransientStatus=nil;
+        [s updateSharedFoldersChrome];
+    }];
+}
+- (void)reloadSharedFoldersTableSelectingPaths:(nullable NSArray<NSString *> *)preferredPaths {
+    if(!self.sharedFoldersTable)return;
+    NSMutableSet<NSString *> *pathsToSelect=[NSMutableSet set];
+    if(preferredPaths.count) {
+        for(NSString *p in preferredPaths)[pathsToSelect addObject:VIMNormalizedSharedFolderPath(p)];
+    } else {
+        [self.sharedFoldersTable.selectedRowIndexes enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop){
+            (void)stop;
+            if(idx<self.sharedFoldersItems.count) {
+                NSString *p=self.sharedFoldersItems[idx][@"Path"];
+                if([p isKindOfClass:NSString.class])[pathsToSelect addObject:VIMNormalizedSharedFolderPath(p)];
+            }
+        }];
+    }
+    NSDictionary *c=self.machine.editableConfiguration;
+    NSArray<NSDictionary *> *latest=[c[@"SharedFolders"] isKindOfClass:NSArray.class]?c[@"SharedFolders"]:@[];
+    self.sharedFoldersItems=[latest copy];
+    [self.sharedFoldersTable reloadData];
+    NSMutableIndexSet *newSelection=[NSMutableIndexSet indexSet];
+    for(NSUInteger i=0;i<self.sharedFoldersItems.count;i++) {
+        NSString *p=self.sharedFoldersItems[i][@"Path"];
+        if([p isKindOfClass:NSString.class]&&[pathsToSelect containsObject:VIMNormalizedSharedFolderPath(p)]) {
+            [newSelection addIndex:i];
+        }
+    }
+    if(newSelection.count) {
+        [self.sharedFoldersTable selectRowIndexes:newSelection byExtendingSelection:NO];
+        [self.sharedFoldersTable scrollRowToVisible:(NSInteger)newSelection.firstIndex];
+    } else {
+        [self.sharedFoldersTable deselectAll:nil];
+    }
+    [self updateSharedFoldersChrome];
+}
+- (NSIndexSet *)targetSharedFolderIndexesForContextMenu {
+    NSInteger clicked=self.sharedFoldersTable.clickedRow;
+    if(clicked>=0&&clicked<(NSInteger)self.sharedFoldersItems.count) {
+        if([self.sharedFoldersTable.selectedRowIndexes containsIndex:(NSUInteger)clicked]) {
+            return self.sharedFoldersTable.selectedRowIndexes;
+        }
+        return [NSIndexSet indexSetWithIndex:(NSUInteger)clicked];
+    }
+    return self.sharedFoldersTable.selectedRowIndexes;
+}
+- (NSArray<NSDictionary *> *)sharedFolderEntriesForIndexes:(NSIndexSet *)indexes {
+    NSMutableArray<NSDictionary *> *result=[NSMutableArray new];
+    [indexes enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop){
+        (void)stop;
+        if(idx<self.sharedFoldersItems.count)[result addObject:self.sharedFoldersItems[idx]];
+    }];
+    return result;
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if(menu!=self.sharedFoldersContextMenu)return;
+    [menu removeAllItems];
+    NSIndexSet *indexes=[self targetSharedFolderIndexesForContextMenu];
+    NSArray<NSDictionary *> *entries=[self sharedFolderEntriesForIndexes:indexes];
+    if(!entries.count)return;
+
+    NSMenuItem *revealItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"settings.sharing.menu-reveal", @"Reveal in Finder") action:@selector(contextRevealSharedFolder:) keyEquivalent:@""];
+    revealItem.target=self;
+    if(entries.count==1) {
+        NSString *path=[entries.firstObject[@"Path"] isKindOfClass:NSString.class]?entries.firstObject[@"Path"]:@"";
+        revealItem.enabled=VIMSharedFolderPathExistsAsDirectory(path);
+    } else {
+        revealItem.enabled=NO;
+    }
+    revealItem.representedObject=entries;
+    [menu addItem:revealItem];
+
+    NSUInteger roCount=0;
+    for(NSDictionary *e in entries)if([e[@"ReadOnly"] boolValue])roCount++;
+    NSMenuItem *roItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"settings.sharing.access-read-only", @"Read-Only") action:@selector(contextToggleSharedFolderReadOnly:) keyEquivalent:@""];
+    roItem.target=self;
+    roItem.enabled=YES;
+    roItem.state=(roCount==entries.count)?NSControlStateValueOn:(roCount==0?NSControlStateValueOff:NSControlStateValueMixed);
+    roItem.representedObject=entries;
+    [menu addItem:roItem];
+
+    [menu addItem:NSMenuItem.separatorItem];
+
+    NSString *removeTitle=(entries.count==1)
+        ?VIMLocalized(@"ui.remove", @"Remove")
+        :[NSString stringWithFormat:VIMLocalized(@"settings.sharing.menu-remove-many", @"Remove %lu Folders"),(unsigned long)entries.count];
+    NSMenuItem *removeItem=[[NSMenuItem alloc] initWithTitle:removeTitle action:@selector(contextRemoveSharedFolders:) keyEquivalent:@""];
+    removeItem.target=self;
+    removeItem.enabled=YES;
+    removeItem.representedObject=entries;
+    [menu addItem:removeItem];
+}
+- (BOOL)commitSharedFolderEdit:(VIMCollectionEdit)edit {
     NSError *error=nil;
     if([self.machine saveCollectionEdit:edit error:&error]) {
         [VIMSession sharedFoldersChangedForMachine:self.machine];
-    } else {VIMPresentError(error,self.window);[self render];}
+        return YES;
+    }
+    VIMPresentError(error,self.window);
+    if(self.sharedFoldersTable)[self reloadSharedFoldersTableSelectingPaths:nil];
+    else [self render];
+    return NO;
+}
+- (void)addSharedFolderURLs:(NSArray<NSURL *> *)urls {
+    if(!urls.count)return;
+    NSUInteger addedCount=0,dupCount=0;
+    NSMutableArray<NSString *> *addedPaths=[NSMutableArray new];
+    NSMutableArray<NSString *> *dupPaths=[NSMutableArray new];
+    VIMCollectionEdit edit=VIMAddSharedFoldersBatch(urls,&addedCount,&dupCount,addedPaths,dupPaths);
+    if(![self commitSharedFolderEdit:edit])return;
+    if(addedCount>0) {
+        [self reloadSharedFoldersTableSelectingPaths:addedPaths];
+        [self.window makeFirstResponder:self.sharedFoldersTable];
+        if(dupCount>0) {
+            [self showTransientSharedFoldersStatus:[NSString stringWithFormat:VIMLocalized(@"settings.sharing.status-added-with-duplicates", @"Added %lu; %lu already shared."),(unsigned long)addedCount,(unsigned long)dupCount]];
+        }
+    } else if(dupCount>0) {
+        [self reloadSharedFoldersTableSelectingPaths:dupPaths];
+        [self.window makeFirstResponder:self.sharedFoldersTable];
+        [self showTransientSharedFoldersStatus:VIMLocalized(@"settings.sharing.status-already-shared", @"Folder is already in the shared list.")];
+    }
+}
+- (void)sharedFoldersSegmentClicked:(NSSegmentedControl *)sender {
+    if(sender.selectedSegment==0)[self addSharedFolder:sender];
+    else if(sender.selectedSegment==1)[self removeSelectedSharedFolders:sender];
 }
 - (void)addSharedFolder:(id)sender {
+    (void)sender;
     NSOpenPanel *panel=[NSOpenPanel openPanel];
-    panel.canChooseFiles=NO;panel.canChooseDirectories=YES;panel.allowsMultipleSelection=NO;
+    panel.canChooseFiles=NO;panel.canChooseDirectories=YES;panel.allowsMultipleSelection=YES;
+    panel.treatsFilePackagesAsDirectories=NO;
     panel.prompt=VIMLocalized(@"settings.share-folder-prompt", @"Share Folder");
+    __weak typeof(self) weakSelf=self;
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
-        if(response!=NSModalResponseOK||!panel.URL.path.length)return;
-        [self commitSharedFolderEdit:VIMAddSharedFolder(panel.URL)];
+        if(response!=NSModalResponseOK||!panel.URLs.count)return;
+        [weakSelf addSharedFolderURLs:panel.URLs];
     }];
 }
-- (void)toggleSharedFolderReadOnly:(NSButton *)sender {
-    [self commitSharedFolderEdit:VIMChangeSharedFolder(sender.cell.representedObject,@(sender.state==NSControlStateValueOn))];
+- (void)sharedFolderAccessChanged:(NSPopUpButton *)sender {
+    NSDictionary *entry=sender.cell.representedObject;
+    if(![entry isKindOfClass:NSDictionary.class])return;
+    BOOL newReadOnly=(sender.selectedTag==1);
+    if(newReadOnly==[entry[@"ReadOnly"] boolValue])return;
+    [self commitSharedFolderEdit:VIMChangeSharedFolder(entry,@(newReadOnly))];
 }
-- (void)removeSharedFolder:(NSButton *)sender {
-    [self commitSharedFolderEdit:VIMChangeSharedFolder(sender.cell.representedObject,nil)];
+- (void)removeSelectedSharedFolders:(id)sender {
+    (void)sender;
+    NSArray<NSDictionary *> *entries=[self sharedFolderEntriesForIndexes:self.sharedFoldersTable.selectedRowIndexes];
+    if(!entries.count)return;
+    [self commitSharedFolderEdit:VIMRemoveSharedFoldersBatch(entries)];
+}
+- (void)revealSharedFolderEntry:(NSDictionary *)entry {
+    if(![entry isKindOfClass:NSDictionary.class])return;
+    NSString *name=[entry[@"Name"] isKindOfClass:NSString.class]?entry[@"Name"]:VIMLocalized(@"settings.folder", @"Folder");
+    NSString *path=[entry[@"Path"] isKindOfClass:NSString.class]?entry[@"Path"]:@"";
+    if(VIMSharedFolderPathExistsAsDirectory(path)) {
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
+        return;
+    }
+    NSAlert *alert=[NSAlert new];
+    alert.alertStyle=NSAlertStyleWarning;
+    alert.messageText=VIMLocalized(@"settings.sharing.missing-alert-title", @"Folder Not Found");
+    alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"settings.sharing.missing-alert-detail", @"“%@” could not be found at %@. It may have been moved, renamed, or on a disconnected drive."),name,path.stringByAbbreviatingWithTildeInPath];
+    [alert addButtonWithTitle:VIMLocalized(@"settings.sharing.missing-alert-remove", @"Remove from List")];
+    [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+    __weak typeof(self) weakSelf=self;
+    VIMPresentAlert(alert,self.window,^(NSModalResponse response){
+        if(response==NSAlertFirstButtonReturn) {
+            [weakSelf commitSharedFolderEdit:VIMChangeSharedFolder(entry,nil)];
+        }
+    });
+}
+- (void)revealDoubleClickedSharedFolder:(id)sender {
+    (void)sender;
+    NSInteger row=self.sharedFoldersTable.clickedRow;
+    if(row<0||row>=(NSInteger)self.sharedFoldersItems.count)return;
+    [self revealSharedFolderEntry:self.sharedFoldersItems[(NSUInteger)row]];
+}
+- (void)contextRevealSharedFolder:(NSMenuItem *)sender {
+    NSArray<NSDictionary *> *entries=sender.representedObject;
+    if([entries isKindOfClass:NSArray.class]&&entries.count==1) {
+        [self revealSharedFolderEntry:entries.firstObject];
+    }
+}
+- (void)contextToggleSharedFolderReadOnly:(NSMenuItem *)sender {
+    NSArray<NSDictionary *> *entries=sender.representedObject;
+    if(![entries isKindOfClass:NSArray.class]||!entries.count)return;
+    BOOL allReadOnly=YES;
+    for(NSDictionary *e in entries)if(![e[@"ReadOnly"] boolValue]){allReadOnly=NO;break;}
+    [self commitSharedFolderEdit:VIMSetSharedFoldersReadOnlyBatch(entries,!allReadOnly)];
+}
+- (void)contextRemoveSharedFolders:(NSMenuItem *)sender {
+    NSArray<NSDictionary *> *entries=sender.representedObject;
+    if(![entries isKindOfClass:NSArray.class]||!entries.count)return;
+    [self commitSharedFolderEdit:VIMRemoveSharedFoldersBatch(entries)];
 }
 @end
 
