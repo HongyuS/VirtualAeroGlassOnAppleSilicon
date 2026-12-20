@@ -18,6 +18,8 @@
 #include <wincrypt.h>
 #include <sddl.h>
 #include <aclapi.h>
+#include <tlhelp32.h>
+#include <ntsecapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -471,7 +473,7 @@ std::string CurrentMountedDrive() {
     return CurrentWebDavDrive();
 }
 
-static constexpr const char* kAgentVersion = "2.1";
+static constexpr const char* kAgentVersion = "2.2";
 
 // ---------------- DPI (U14), Mouse Accel & TLS 1.2 (U15) helpers ----------------
 
@@ -852,6 +854,7 @@ bool ApplyWellKnownProgramDataAcl(const std::wstring& dirPath) {
 static SERVICE_STATUS_HANDLE g_agentServiceStatusHandle = nullptr;
 static const wchar_t* const kGlobalInteractiveMutexName = L"Global\\VAGGuestAgentInteractiveMutex";
 static const wchar_t* const kGlobalYieldEventName = L"Global\\VAGGuestAgentYieldToInteractive";
+static const wchar_t* const kGlobalExpressProgressEventName = L"Global\\VAGExpressProgressEvent";
 static HANDLE g_interactiveMutex = nullptr;
 static HANDLE g_yieldToInteractiveEvent = nullptr;
 static bool g_ownsInteractiveMutex = false;
@@ -892,6 +895,23 @@ HANDLE CreateOrOpenGlobalYieldEvent(bool createIfMissing) {
     sa.lpSecurityDescriptor = sd;
     sa.bInheritHandle = FALSE;
     h = CreateEventW(sd ? &sa : nullptr, TRUE, FALSE, kGlobalYieldEventName);
+    if (sd) LocalFree(sd);
+    return h;
+}
+
+HANDLE CreateOrOpenGlobalExpressProgressEvent(bool createIfMissing) {
+    HANDLE h = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, kGlobalExpressProgressEventName);
+    if (!h && !createIfMissing) {
+        // Medium-IL interactive listeners only need SYNCHRONIZE to wait on the auto-reset event.
+        h = OpenEventW(SYNCHRONIZE, FALSE, kGlobalExpressProgressEventName);
+    }
+    if (h || !createIfMissing) return h;
+    PSECURITY_DESCRIPTOR sd = CreateCrossSessionSyncSd(L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;AU)");
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    h = CreateEventW(sd ? &sa : nullptr, FALSE, FALSE, kGlobalExpressProgressEventName);
     if (sd) LocalFree(sd);
     return h;
 }
@@ -1629,6 +1649,16 @@ bool SetUpdatesRebootPendingVolatile() {
     return rc == ERROR_SUCCESS;
 }
 
+std::wstring GetVagRootDir() {
+    wchar_t sysDrive[16] = {};
+    if (GetEnvironmentVariableW(L"SystemDrive", sysDrive, 16) > 0 && sysDrive[0]) {
+        std::wstring d = sysDrive;
+        while (!d.empty() && d.back() == L'\\') d.pop_back();
+        return d + L"\\vag";
+    }
+    return L"C:\\vag";
+}
+
 bool IsGuestUpdatesPending() {
     if (g_installUpdatesInFlight.load()) return true;
     HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, kInstallUpdatesMutexName);
@@ -1638,11 +1668,7 @@ bool IsGuestUpdatesPending() {
     }
     if (GetLastError() == ERROR_ACCESS_DENIED) return true;
     if (IsUpdatesRebootPending()) return true;
-    wchar_t sysDrive[16] = {};
-    std::wstring vagDir = L"C:\\vag";
-    if (GetEnvironmentVariableW(L"SystemDrive", sysDrive, 16) > 0 && sysDrive[0]) {
-        vagDir = std::wstring(sysDrive) + L"\\vag";
-    }
+    std::wstring vagDir = GetVagRootDir();
     if (FileExistsNormal(vagDir + L"\\express-state.cfg") &&
         !FileExistsNormal(vagDir + L"\\express-complete.txt")) {
         return true;
@@ -1675,6 +1701,361 @@ std::string ReadSmallUtf8File(const std::wstring& path, size_t maxBytes = 65536)
     }
     CloseHandle(hf);
     return out;
+}
+
+// ---------------- Express telemetry, dynamic Aero/WTS/DWM queries ----------------
+
+DWORD QueryActiveConsoleSessionIdDynamic() {
+    typedef DWORD(WINAPI* PFN_WTSGetActiveConsoleSessionId)(void);
+    static const PFN_WTSGetActiveConsoleSessionId fn = []() {
+        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+        return hK32 ? reinterpret_cast<PFN_WTSGetActiveConsoleSessionId>(
+                          GetProcAddress(hK32, "WTSGetActiveConsoleSessionId"))
+                    : nullptr;
+    }();
+    return fn ? fn() : 0xFFFFFFFFu;
+}
+
+bool QueryProcessSessionIdDynamic(DWORD pid, DWORD& outSessionId) {
+    outSessionId = 0xFFFFFFFFu;
+    typedef BOOL(WINAPI* PFN_ProcessIdToSessionId)(DWORD, DWORD*);
+    static const PFN_ProcessIdToSessionId fn = []() {
+        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+        return hK32 ? reinterpret_cast<PFN_ProcessIdToSessionId>(
+                          GetProcAddress(hK32, "ProcessIdToSessionId"))
+                    : nullptr;
+    }();
+    return fn && fn(pid, &outSessionId) != FALSE;
+}
+
+bool QueryActiveConsoleSessionUserNameDynamic(DWORD sessionId, std::wstring& outUser) {
+    outUser.clear();
+    if (sessionId == 0xFFFFFFFFu) return false;
+    typedef BOOL(WINAPI* PFN_WTSQuerySessionInformationW)(HANDLE, DWORD, DWORD, LPWSTR*, DWORD*);
+    typedef void(WINAPI* PFN_WTSFreeMemory)(PVOID);
+    struct WtsInfoApi {
+        PFN_WTSQuerySessionInformationW queryInfo = nullptr;
+        PFN_WTSFreeMemory freeMem = nullptr;
+    };
+    static const WtsInfoApi kWts = []() {
+        WtsInfoApi api;
+        HMODULE hWts = LoadLibraryW(L"wtsapi32.dll");
+        if (hWts) {
+            api.queryInfo = reinterpret_cast<PFN_WTSQuerySessionInformationW>(
+                GetProcAddress(hWts, "WTSQuerySessionInformationW"));
+            api.freeMem = reinterpret_cast<PFN_WTSFreeMemory>(
+                GetProcAddress(hWts, "WTSFreeMemory"));
+        }
+        return api;
+    }();
+    if (!kWts.queryInfo || !kWts.freeMem) return false;
+    LPWSTR buf = nullptr;
+    DWORD bytes = 0;
+    // WTS_CURRENT_SERVER_HANDLE = nullptr, WTSUserName = 5
+    if (!kWts.queryInfo(nullptr, sessionId, 5u, &buf, &bytes) || !buf) {
+        return false;
+    }
+    outUser = buf;
+    kWts.freeMem(buf);
+    return !outUser.empty();
+}
+
+bool IsDefaultUserOobeAccountName(const std::wstring& name) {
+    if (name.size() < 11) return false;
+    return _wcsnicmp(name.c_str(), L"defaultuser", 11) == 0;
+}
+
+bool ReadExpressCfgValue(const std::string& key, std::string& outVal);
+
+bool IsWindowsOobeOrSetupActive(std::string* outReason = nullptr) {
+    const REGSAM regRead = KEY_READ | Native64RegFlag();
+    DWORD oobeInProgress = 0;
+    HKEY hSetup = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", 0, regRead, &hSetup) == ERROR_SUCCESS && hSetup) {
+        DWORD type = 0, val = 0, cb = sizeof(val);
+        if (RegQueryValueExW(hSetup, L"SystemSetupInProgress", nullptr, &type,
+                             reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD && val != 0) {
+            RegCloseKey(hSetup);
+            if (outReason) *outReason = "SystemSetupInProgress";
+            return true;
+        }
+        type = 0; val = 0; cb = sizeof(val);
+        if (RegQueryValueExW(hSetup, L"OOBEInProgress", nullptr, &type,
+                             reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+            type == REG_DWORD) {
+            oobeInProgress = val;
+        }
+        RegCloseKey(hSetup);
+    }
+
+    HKEY hWinlogon = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+                      0, regRead, &hWinlogon) == ERROR_SUCCESS && hWinlogon) {
+        DWORD type = 0, cb = 0;
+        if (RegQueryValueExW(hWinlogon, L"DefaultUserName", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ) && cb >= sizeof(wchar_t) && cb <= 1024) {
+            std::wstring defUser(cb / sizeof(wchar_t), L'\0');
+            if (RegQueryValueExW(hWinlogon, L"DefaultUserName", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(&defUser[0]), &cb) == ERROR_SUCCESS) {
+                size_t nul = defUser.find(L'\0');
+                if (nul != std::wstring::npos) defUser.resize(nul);
+                if (IsDefaultUserOobeAccountName(defUser)) {
+                    RegCloseKey(hWinlogon);
+                    if (outReason) *outReason = "WinlogonDefaultUser";
+                    return true;
+                }
+            }
+        }
+        RegCloseKey(hWinlogon);
+    }
+
+    DWORD activeSid = QueryActiveConsoleSessionIdDynamic();
+    std::wstring activeUser;
+    bool hasActiveUser = false;
+    if (activeSid != 0xFFFFFFFFu && activeSid != 0) {
+        hasActiveUser = QueryActiveConsoleSessionUserNameDynamic(activeSid, activeUser);
+        if (hasActiveUser && IsDefaultUserOobeAccountName(activeUser)) {
+            if (outReason) *outReason = "ActiveSessionDefaultUser";
+            return true;
+        }
+    }
+
+    if (oobeInProgress != 0) {
+        // Distinguish Win10 OOBE (no real user or defaultuser0) from Vista/Win7/Win10 FirstLogonCommands
+        // where the real target user is already signed into the active console session.
+        if (!hasActiveUser) {
+            if (outReason) *outReason = "OOBEInProgressNoActiveUser";
+            return true;
+        }
+        std::string expectedUserUtf8;
+        if (ReadExpressCfgValue("VAG_USERNAME", expectedUserUtf8) && !expectedUserUtf8.empty()) {
+            std::wstring expectedUserW = Utf8ToWide(expectedUserUtf8);
+            if (!expectedUserW.empty() && _wcsicmp(activeUser.c_str(), expectedUserW.c_str()) != 0) {
+                if (outReason) *outReason = "OOBEInProgressUserMismatch";
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool IsExplorerRunningInActiveConsoleSession(DWORD* outSessionId = nullptr) {
+    DWORD sid = QueryActiveConsoleSessionIdDynamic();
+    if (sid == 0xFFFFFFFFu) return false;
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    if (HasVistaKernel(nt) && sid == 0) return false;
+    std::wstring activeUser;
+    if (QueryActiveConsoleSessionUserNameDynamic(sid, activeUser) &&
+        IsDefaultUserOobeAccountName(activeUser)) {
+        return false;
+    }
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
+                DWORD procSid = 0xFFFFFFFFu;
+                if (QueryProcessSessionIdDynamic(pe.th32ProcessID, procSid) && procSid == sid) {
+                    found = true;
+                    break;
+                }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    if (found && outSessionId) *outSessionId = sid;
+    return found;
+}
+
+bool IsAeroGlassSupportedOnCurrentOs(std::string* outReason = nullptr) {
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    if (nt.major > 6 || (nt.major == 6 && nt.minor >= 2)) {
+        if (outReason) *outReason = "win8_or_newer";
+        return false;
+    }
+    if (nt.major < 6 || (nt.major == 6 && nt.minor == 0 && nt.build < 6000)) {
+        if (outReason) *outReason = "pre_vista";
+        return false;
+    }
+    if (nt.productType != VER_NT_WORKSTATION) {
+        if (outReason) *outReason = "server_sku";
+        return false;
+    }
+
+    typedef BOOL(WINAPI* PFN_GetProductInfo)(DWORD, DWORD, DWORD, DWORD, PDWORD);
+    static const PFN_GetProductInfo fnGetProductInfo = []() {
+        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+        return hK32 ? reinterpret_cast<PFN_GetProductInfo>(
+                          GetProcAddress(hK32, "GetProductInfo"))
+                    : nullptr;
+    }();
+    if (fnGetProductInfo) {
+        DWORD productType = 0;
+        if (fnGetProductInfo(nt.major, nt.minor, nt.servicePackMajor, 0, &productType)) {
+            constexpr DWORD kProductHomeBasic = 0x00000002u;
+            constexpr DWORD kProductHomeBasicN = 0x00000005u;
+            constexpr DWORD kProductStarter = 0x0000000Bu;
+            constexpr DWORD kProductStarterN = 0x0000002Fu;
+            constexpr DWORD kProductStarterE = 0x00000042u;
+            constexpr DWORD kProductHomeBasicE = 0x00000043u;
+            if (productType == kProductStarter || productType == kProductStarterN ||
+                productType == kProductStarterE || productType == kProductHomeBasic ||
+                productType == kProductHomeBasicN || productType == kProductHomeBasicE) {
+                if (outReason) *outReason = "edition_no_aero";
+                return false;
+            }
+        }
+    }
+    if (outReason) *outReason = "supported";
+    return true;
+}
+
+struct DynamicDwmApi {
+    typedef HRESULT(WINAPI* PFN_DwmIsCompositionEnabled)(BOOL*);
+    typedef HRESULT(WINAPI* PFN_DwmEnableComposition)(UINT);
+    PFN_DwmIsCompositionEnabled isEnabled = nullptr;
+    PFN_DwmEnableComposition enableComposition = nullptr;
+};
+
+const DynamicDwmApi& GetDynamicDwmApi() {
+    static const DynamicDwmApi kApi = []() {
+        DynamicDwmApi api;
+        HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+        if (hDwm) {
+            api.isEnabled = reinterpret_cast<DynamicDwmApi::PFN_DwmIsCompositionEnabled>(
+                GetProcAddress(hDwm, "DwmIsCompositionEnabled"));
+            api.enableComposition = reinterpret_cast<DynamicDwmApi::PFN_DwmEnableComposition>(
+                GetProcAddress(hDwm, "DwmEnableComposition"));
+        }
+        return api;
+    }();
+    return kApi;
+}
+
+bool QueryDwmCompositionEnabled() {
+    const DynamicDwmApi& api = GetDynamicDwmApi();
+    if (!api.isEnabled) return false;
+    BOOL enabled = FALSE;
+    return SUCCEEDED(api.isEnabled(&enabled)) && enabled != FALSE;
+}
+
+bool TryEnableDwmComposition() {
+    const DynamicDwmApi& api = GetDynamicDwmApi();
+    if (!api.enableComposition) return false;
+    // DWM_EC_ENABLECOMPOSITION = 1
+    return SUCCEEDED(api.enableComposition(1u));
+}
+
+bool ReadExpressCfgValue(const std::string& key, std::string& outVal) {
+    outVal.clear();
+    std::string raw = ReadSmallUtf8File(GetVagRootDir() + L"\\express\\express.cfg", 32768);
+    if (raw.empty()) return false;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? raw.size() : (nl + 1);
+        line = TrimAsciiWhitespace(line);
+        if (line.empty() || line[0] == '#') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = TrimAsciiWhitespace(line.substr(0, eq));
+        if (_stricmp(k.c_str(), key.c_str()) == 0) {
+            outVal = TrimAsciiWhitespace(line.substr(eq + 1));
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string ReadExpressAeroStatusFile() {
+    return TrimAsciiWhitespace(ReadSmallUtf8File(GetVagRootDir() + L"\\express-aero.status", 256));
+}
+
+struct ExpressProgressSnapshot {
+    bool hasProgressFile = false;
+    std::string rawJson;
+    std::string phase;
+    std::string detail;
+    int64_t step = 0;
+    int64_t total = 0;
+    bool staged = false;
+    std::string error;
+    bool complete = false;
+    bool aeroSupported = false;
+    bool aeroEnabled = false;
+    std::string aeroStatus = "pending";
+    bool desktopReady = false;
+};
+
+ExpressProgressSnapshot ReadExpressProgressSnapshot() {
+    ExpressProgressSnapshot snap;
+    std::wstring vagDir = GetVagRootDir();
+    snap.complete = FileExistsNormal(vagDir + L"\\express-complete.txt");
+
+    std::string raw = TrimAsciiWhitespace(ReadSmallUtf8File(vagDir + L"\\express-progress.json", 16384));
+    if (!raw.empty()) {
+        JsonValue obj;
+        JsonParser parser(raw);
+        if (parser.Parse(obj) && obj.type == JsonValue::JObject) {
+            snap.hasProgressFile = true;
+            snap.rawJson = raw;
+            snap.phase = obj.Str("phase");
+            snap.detail = obj.Str("detail");
+            snap.step = obj.Int("step", 0);
+            snap.total = obj.Int("total", 0);
+            snap.staged = obj.Bool("staged", false);
+            snap.error = obj.Str("error");
+        }
+    }
+    if (snap.complete && snap.phase.empty()) {
+        snap.phase = "ready";
+    }
+
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    snap.aeroSupported = IsAeroGlassSupportedOnCurrentOs();
+
+    DWORD mySid = 0xFFFFFFFFu;
+    bool gotSid = QueryProcessSessionIdDynamic(GetCurrentProcessId(), mySid);
+    bool inInteractiveSession = (!g_serviceMode.load() && (!HasVistaKernel(nt) || (gotSid && mySid != 0)));
+
+    if (inInteractiveSession) {
+        snap.desktopReady = (FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr);
+        snap.aeroEnabled = QueryDwmCompositionEnabled();
+    } else {
+        snap.desktopReady = IsExplorerRunningInActiveConsoleSession();
+        std::string aeroFile = ReadExpressAeroStatusFile();
+        if (aeroFile == "enabled") {
+            snap.aeroEnabled = true;
+        } else if (nt.major > 6 || (nt.major == 6 && nt.minor >= 2)) {
+            snap.aeroEnabled = true;
+        } else {
+            snap.aeroEnabled = false;
+        }
+    }
+    if (IsWindowsOobeOrSetupActive()) {
+        snap.desktopReady = false;
+    }
+
+    std::string aeroFile = ReadExpressAeroStatusFile();
+    if (!snap.aeroSupported) {
+        snap.aeroStatus = "skipped";
+    } else if (snap.aeroEnabled) {
+        snap.aeroStatus = "enabled";
+    } else if (snap.detail == "aero_skipped" || aeroFile == "skipped") {
+        snap.aeroStatus = "skipped";
+    } else if (snap.detail == "aero_unavailable" || aeroFile == "unavailable" ||
+               snap.complete || snap.phase == "ready") {
+        snap.aeroStatus = "unavailable";
+    } else {
+        snap.aeroStatus = "pending";
+    }
+    return snap;
 }
 
 std::string ReadRootCertBundleVersion() {
@@ -1885,6 +2266,20 @@ bool IsDevRpcEnabled() {
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+void AppendExpressStatusJsonFields(std::string& j, const ExpressProgressSnapshot& ex) {
+    j += ",\"expressTelemetry\":true";
+    j += ",\"expressPhase\":" + JsonEscape(ex.phase);
+    j += ",\"expressDetail\":" + JsonEscape(ex.detail);
+    j += ",\"expressStep\":" + std::to_string(ex.step);
+    j += ",\"expressTotalSteps\":" + std::to_string(ex.total);
+    j += ",\"expressComplete\":" + std::string(ex.complete ? "true" : "false");
+    j += ",\"expressError\":" + JsonEscape(ex.error);
+    j += ",\"aeroSupported\":" + std::string(ex.aeroSupported ? "true" : "false");
+    j += ",\"aeroEnabled\":" + std::string(ex.aeroEnabled ? "true" : "false");
+    j += ",\"aeroStatus\":" + JsonEscape(ex.aeroStatus);
+    j += ",\"desktopReady\":" + std::string(ex.desktopReady ? "true" : "false");
+}
+
 std::string ReadInstalledDisplayDriverVersion();
 
 std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
@@ -1932,6 +2327,7 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     bool tlsReboot = isVistaPlus ? IsTlsRebootPending() : false;
     bool installerRunning = IsGuestToolsInstallerRunning();
     bool updatesPending = IsGuestUpdatesPending();
+    ExpressProgressSnapshot ex = ReadExpressProgressSnapshot();
     bool svcMode = g_serviceMode.load();
     bool devRpc = IsDevRpcEnabled();
     const char* osArch = Is64BitWindows() ? "x64" : "x86";
@@ -1950,7 +2346,11 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
            "|" + (installerRunning ? "1" : "0") +
            "|" + (updatesPending ? "1" : "0") +
            "|" + vfs.state + "/" + vfs.reason + "/" + std::to_string(vfs.shareCount) + "/" + transport +
-           "|" + (svcMode ? "1" : "0") + (devRpc ? "1" : "0");
+           "|" + (svcMode ? "1" : "0") + (devRpc ? "1" : "0") +
+           "|" + ex.phase + "/" + ex.detail + "/" + std::to_string(ex.step) + "/" + std::to_string(ex.total) +
+           "/" + (ex.complete ? "1" : "0") + "/" + ex.error +
+           "/" + (ex.aeroSupported ? "1" : "0") + (ex.aeroEnabled ? "1" : "0") + "/" + ex.aeroStatus +
+           "/" + (ex.desktopReady ? "1" : "0");
     {
         std::lock_guard<std::mutex> lock(g_statusSigMutex);
         outChanged = (sig != g_lastStatusSignature);
@@ -1991,7 +2391,9 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     j += ",\"sharedFolderTransport\":" + JsonEscape(transport);
     j += ",\"rootCertBundleVersion\":" + JsonEscape(certBundleVer);
     j += ",\"tlsRebootRequired\":" + std::string(tlsReboot ? "true" : "false");
-    j += ",\"installerRunning\":" + std::string(installerRunning ? "true" : "false") + "}";
+    j += ",\"installerRunning\":" + std::string(installerRunning ? "true" : "false");
+    AppendExpressStatusJsonFields(j, ex);
+    j += "}";
     return j;
 }
 
@@ -2343,6 +2745,7 @@ void SendHelloAndStatus() {
     bool tlsReboot = isVistaPlus ? IsTlsRebootPending() : false;
     bool installerRunning = IsGuestToolsInstallerRunning();
     bool updatesPending = IsGuestUpdatesPending();
+    ExpressProgressSnapshot ex = ReadExpressProgressSnapshot();
 
     std::string hello = "{\"type\":\"hello\",\"protocol\":1,\"version\":" +
         JsonEscape(kAgentVersion) + ",\"agentVersion\":" + JsonEscape(kAgentVersion) +
@@ -2374,7 +2777,9 @@ void SendHelloAndStatus() {
         ",\"sharedFolderTransport\":" + JsonEscape(transport) +
         ",\"rootCertBundleVersion\":" + JsonEscape(certBundleVer) +
         ",\"tlsRebootRequired\":" + std::string(tlsReboot ? "true" : "false") +
-        ",\"installerRunning\":" + std::string(installerRunning ? "true" : "false") + "}";
+        ",\"installerRunning\":" + std::string(installerRunning ? "true" : "false");
+    AppendExpressStatusJsonFields(hello, ex);
+    hello += "}";
     EnqueueMessage(hello);
     bool dummy = false;
     EnqueueMessage(BuildStatusJson(dummy, false));
@@ -3119,7 +3524,8 @@ bool WriteRegistryDword(HKEY root, const wchar_t* subKey, const wchar_t* valueNa
 }
 
 bool WriteUtf8FileAtomic(const std::wstring& path, const std::string& content) {
-    std::wstring tmpPath = path + L".tmp";
+    uint64_t seq = ++g_stageTmpSeq;
+    std::wstring tmpPath = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(seq) + L".tmp";
     HANDLE hf = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) return false;
@@ -5545,6 +5951,809 @@ void DispatchIncomingLine(const std::string& line) {
     }
 }
 
+// ---------------- Express Phase Reporting, Aero Setup & Finalization ----------------
+
+void AppendExpressLogLine(const std::wstring& logFileName, const std::string& line) {
+    std::wstring vagDir = GetVagRootDir();
+    std::wstring logDir = vagDir + L"\\logs";
+    CreateDirectoryW(vagDir.c_str(), nullptr);
+    CreateDirectoryW(logDir.c_str(), nullptr);
+    std::wstring fullPath = logDir + L"\\" + logFileName;
+
+    HANDLE hf = CreateFileW(fullPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    char prefix[64] = {};
+    std::snprintf(prefix, sizeof(prefix), "[%04u-%02u-%02u %02u:%02u:%02u] ",
+                  (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+                  (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+    std::string rec = std::string(prefix) + line + "\r\n";
+    DWORD written = 0;
+    WriteFile(hf, rec.data(), (DWORD)rec.size(), &written, nullptr);
+    CloseHandle(hf);
+}
+
+// Non-purging COM2 open for one-shot express-event writes.
+// Explicitly OMITS PurgeComm so buffered traffic or resident services are never disrupted.
+HANDLE OpenCom2ForOneShotWrite() {
+    HANDLE h = CreateFileW(L"\\\\.\\COM2", GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+
+    DCB dcb = {};
+    dcb.DCBlength = sizeof(dcb);
+    if (GetCommState(h, &dcb)) {
+        dcb.BaudRate = CBR_115200;
+        dcb.ByteSize = 8;
+        dcb.Parity = NOPARITY;
+        dcb.StopBits = ONESTOPBIT;
+        dcb.fBinary = TRUE;
+        dcb.fParity = FALSE;
+        dcb.fOutxCtsFlow = FALSE;
+        dcb.fOutxDsrFlow = FALSE;
+        dcb.fDtrControl = DTR_CONTROL_ENABLE;
+        dcb.fRtsControl = RTS_CONTROL_ENABLE;
+        dcb.fOutX = FALSE;
+        dcb.fInX = FALSE;
+        dcb.fNull = FALSE;
+        SetCommState(h, &dcb);
+    }
+    COMMTIMEOUTS to = {};
+    to.ReadIntervalTimeout = 10;
+    to.ReadTotalTimeoutMultiplier = 0;
+    to.ReadTotalTimeoutConstant = 100;
+    to.WriteTotalTimeoutMultiplier = 0;
+    to.WriteTotalTimeoutConstant = 1000;
+    SetCommTimeouts(h, &to);
+    return h;
+}
+
+bool TryWriteOneShotCom2Line(const std::string& jsonLine) {
+    // Do not contend with a live interactive resident agent; it watches Global\VAGExpressProgressEvent
+    // and polls express-progress.json every 2 seconds.
+    HANDLE hMutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, kGlobalInteractiveMutexName);
+    if (hMutex) {
+        DWORD w = WaitForSingleObject(hMutex, 0);
+        if (w == WAIT_TIMEOUT) {
+            CloseHandle(hMutex);
+            return false;
+        }
+        if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
+            ReleaseMutex(hMutex);
+        }
+        CloseHandle(hMutex);
+    }
+
+    HANDLE hCom = OpenCom2ForOneShotWrite();
+    if (hCom == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    HANDLE hWriteEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hWriteEvent) {
+        CloseHandle(hCom);
+        return false;
+    }
+
+    std::string wire = jsonLine + "\n";
+    size_t offset = 0;
+    bool ok = true;
+    while (offset < wire.size()) {
+        OVERLAPPED ov = {};
+        ov.hEvent = hWriteEvent;
+        ResetEvent(hWriteEvent);
+        DWORD toWrite = (DWORD)std::min<size_t>(wire.size() - offset, 4096);
+        DWORD written = 0;
+        if (!WriteFile(hCom, wire.data() + offset, toWrite, &written, &ov)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                ok = false;
+                break;
+            }
+            DWORD w = WaitForSingleObject(hWriteEvent, 1000);
+            if (w != WAIT_OBJECT_0) {
+                CancelIo(hCom);
+                DWORD ignored = 0;
+                GetOverlappedResult(hCom, &ov, &ignored, TRUE);
+                ok = false;
+                break;
+            }
+            if (!GetOverlappedResult(hCom, &ov, &written, FALSE)) {
+                ok = false;
+                break;
+            }
+        }
+        if (written == 0) {
+            ok = false;
+            break;
+        }
+        offset += written;
+    }
+    if (ok) {
+        FlushFileBuffers(hCom);
+    }
+    CloseHandle(hWriteEvent);
+    CloseHandle(hCom);
+    return ok;
+}
+
+bool RunReportExpressPhase(int argc, LPWSTR* argv) {
+    if (argc < 3 || !argv[2] || !argv[2][0]) return false;
+    std::string phase = WideToUtf8(argv[2]);
+    std::string detail;
+    int64_t step = 0;
+    int64_t total = 0;
+    bool staged = false;
+    std::string error;
+
+    for (int i = 3; i < argc; ++i) {
+        std::wstring arg = argv[i] ? argv[i] : L"";
+        if (arg == L"--detail" && i + 1 < argc) {
+            detail = WideToUtf8(argv[++i]);
+        } else if (arg.rfind(L"--detail=", 0) == 0) {
+            detail = WideToUtf8(arg.substr(9));
+        } else if (arg == L"--step" && i + 1 < argc) {
+            step = _wcstoi64(argv[++i], nullptr, 10);
+        } else if (arg.rfind(L"--step=", 0) == 0) {
+            step = _wcstoi64(arg.substr(7).c_str(), nullptr, 10);
+        } else if (arg == L"--total" && i + 1 < argc) {
+            total = _wcstoi64(argv[++i], nullptr, 10);
+        } else if (arg.rfind(L"--total=", 0) == 0) {
+            total = _wcstoi64(arg.substr(8).c_str(), nullptr, 10);
+        } else if (arg == L"--staged") {
+            staged = true;
+        } else if (arg.rfind(L"--staged=", 0) == 0) {
+            std::wstring v = arg.substr(9);
+            staged = (v == L"1" || _wcsicmp(v.c_str(), L"true") == 0);
+        } else if (arg == L"--error" && i + 1 < argc) {
+            error = WideToUtf8(argv[++i]);
+        } else if (arg.rfind(L"--error=", 0) == 0) {
+            error = WideToUtf8(arg.substr(8));
+        }
+    }
+    if (step < 0) step = 0;
+    if (total < 0) total = 0;
+
+    std::wstring vagDir = GetVagRootDir();
+    CreateDirectoryW(vagDir.c_str(), nullptr);
+    std::wstring progressPath = vagDir + L"\\express-progress.json";
+
+    std::string json = "{\"type\":\"express-event\",\"phase\":" + JsonEscape(phase) +
+                       ",\"detail\":" + JsonEscape(detail) +
+                       ",\"step\":" + std::to_string(step) +
+                       ",\"total\":" + std::to_string(total) +
+                       ",\"staged\":" + std::string(staged ? "true" : "false") +
+                       ",\"error\":" + JsonEscape(error) + "}";
+
+    bool written = WriteUtf8FileAtomic(progressPath, json + "\n");
+
+    HANDLE hEvt = CreateOrOpenGlobalExpressProgressEvent(true);
+    if (hEvt) {
+        SetEvent(hEvt);
+        CloseHandle(hEvt);
+    }
+
+    TryWriteOneShotCom2Line(json);
+    return written;
+}
+
+bool EnsureServiceRunning(const wchar_t* serviceName, bool restartIfRunning, DWORD waitMs) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, serviceName,
+                                 SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG |
+                                 SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return false;
+    }
+
+    // Re-enable service if somehow disabled.
+    DWORD needed = 0;
+    QueryServiceConfigW(svc, nullptr, 0, &needed);
+    if (needed > 0 && needed <= 65536) {
+        std::vector<BYTE> cfgBuf(needed);
+        auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(cfgBuf.data());
+        if (QueryServiceConfigW(svc, cfg, needed, &needed) && cfg->dwStartType == SERVICE_DISABLED) {
+            ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE,
+                                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        }
+    }
+
+    auto queryState = [&](DWORD& outState) -> bool {
+        SERVICE_STATUS_PROCESS ssp = {};
+        DWORD cb = 0;
+        if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &cb)) {
+            return false;
+        }
+        outState = ssp.dwCurrentState;
+        return true;
+    };
+
+    DWORD state = 0;
+    if (restartIfRunning && queryState(state) && state == SERVICE_RUNNING) {
+        SERVICE_STATUS ss = {};
+        ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+        DWORD startTick = GetTickCount();
+        DWORD stopBudget = waitMs / 2;
+        while (GetTickCount() - startTick < stopBudget) {
+            if (queryState(state) && state == SERVICE_STOPPED) break;
+            Sleep(250);
+        }
+    }
+
+    if (!queryState(state) || state != SERVICE_RUNNING) {
+        StartServiceW(svc, 0, nullptr);
+        DWORD startTick = GetTickCount();
+        while (GetTickCount() - startTick < waitMs) {
+            if (queryState(state) && state == SERVICE_RUNNING) break;
+            Sleep(250);
+        }
+    }
+
+    bool running = (queryState(state) && state == SERVICE_RUNNING);
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return running;
+}
+
+bool HasWinSatFormalAssessment() {
+    wchar_t winDir[MAX_PATH] = {};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) == 0) return false;
+    std::wstring pattern = std::wstring(winDir) + L"\\Performance\\WinSAT\\DataStore\\*Formal.Assessment*.xml";
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return false;
+    FindClose(hFind);
+    return true;
+}
+
+bool RunWinSatFormalWithTimeout(DWORD timeoutMs, DWORD* outExitCode) {
+    if (outExitCode) *outExitCode = 0;
+    std::wstring winsatExe = GetNativeSystem32Path(L"winsat.exe");
+    if (!FileExistsNormal(winsatExe)) {
+        AppendExpressLogLine(L"express-aero.log", "winsat.exe not found in System32");
+        return false;
+    }
+
+    std::wstring vagDir = GetVagRootDir();
+    std::wstring logDir = vagDir + L"\\logs";
+    CreateDirectoryW(vagDir.c_str(), nullptr);
+    CreateDirectoryW(logDir.c_str(), nullptr);
+    std::wstring logPath = logDir + L"\\winsat-express.log";
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hLog = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    BOOL inheritHandles = FALSE;
+    if (hLog != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = INVALID_HANDLE_VALUE;
+        si.hStdOutput = hLog;
+        si.hStdError = hLog;
+        inheritHandles = TRUE;
+    }
+
+    std::wstring cmd = L"\"" + winsatExe + L"\" formal";
+    PROCESS_INFORMATION pi = {};
+    // Use CREATE_NO_WINDOW without STARTF_USESHOWWINDOW/SW_HIDE so D3D assessment windows show normally.
+    BOOL ok = CreateProcessW(winsatExe.c_str(), &cmd[0], nullptr, nullptr, inheritHandles,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+    if (!ok) {
+        AppendExpressLogLine(L"express-aero.log",
+                             "CreateProcessW(winsat formal) failed: err=" + std::to_string(GetLastError()));
+        return false;
+    }
+
+    DWORD w = WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD rc = 0;
+    bool completed = false;
+    if (w == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &rc);
+        completed = true;
+    } else {
+        AppendExpressLogLine(L"express-aero.log", "winsat formal timed out after " + std::to_string(timeoutMs) + "ms; terminating");
+        TerminateProcess(pi.hProcess, 1460u);
+        WaitForSingleObject(pi.hProcess, 5000);
+        rc = 1460u;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (outExitCode) *outExitCode = rc;
+    return completed;
+}
+
+bool LaunchInActiveConsoleSession(DWORD consoleSessionId,
+                                  const std::wstring& exePath,
+                                  const std::wstring& arguments,
+                                  bool elevateLinkedToken,
+                                  DWORD waitTimeoutMs,
+                                  DWORD* outExitCode) {
+    if (outExitCode) *outExitCode = 1;
+    EnablePrivilegeByName(SE_TCB_NAME);
+    EnablePrivilegeByName(SE_ASSIGNPRIMARYTOKEN_NAME);
+    EnablePrivilegeByName(SE_INCREASE_QUOTA_NAME);
+    EnablePrivilegeByName(SE_DEBUG_NAME);
+
+    HMODULE hWts = LoadLibraryW(L"wtsapi32.dll");
+    if (!hWts) {
+        AppendExpressLogLine(L"express-aero.log", "LoadLibraryW(wtsapi32.dll) failed");
+        return false;
+    }
+    typedef BOOL(WINAPI* PFN_WTSQueryUserToken)(ULONG, PHANDLE);
+    auto fnQueryUserToken = reinterpret_cast<PFN_WTSQueryUserToken>(
+        GetProcAddress(hWts, "WTSQueryUserToken"));
+    if (!fnQueryUserToken) {
+        FreeLibrary(hWts);
+        AppendExpressLogLine(L"express-aero.log", "WTSQueryUserToken not exported");
+        return false;
+    }
+
+    HANDLE hUserToken = nullptr;
+    if (!fnQueryUserToken(consoleSessionId, &hUserToken) || !hUserToken) {
+        DWORD err = GetLastError();
+        FreeLibrary(hWts);
+        AppendExpressLogLine(L"express-aero.log",
+                             "WTSQueryUserToken(session=" + std::to_string(consoleSessionId) +
+                             ") failed: err=" + std::to_string(err));
+        return false;
+    }
+    FreeLibrary(hWts);
+
+    HANDLE hLinkedToken = nullptr;
+    HANDLE hSourceToken = hUserToken;
+    if (elevateLinkedToken) {
+        TOKEN_ELEVATION_TYPE elevType = TokenElevationTypeDefault;
+        DWORD cb = 0;
+        if (GetTokenInformation(hUserToken, TokenElevationType, &elevType, sizeof(elevType), &cb) &&
+            elevType == TokenElevationTypeLimited) {
+            TOKEN_LINKED_TOKEN linked = {};
+            cb = 0;
+            if (GetTokenInformation(hUserToken, TokenLinkedToken, &linked, sizeof(linked), &cb) &&
+                linked.LinkedToken) {
+                hLinkedToken = linked.LinkedToken;
+                hSourceToken = hLinkedToken;
+            }
+        }
+    }
+
+    HANDLE hPrimary = nullptr;
+    if (!DuplicateTokenEx(hSourceToken, MAXIMUM_ALLOWED, nullptr,
+                          SecurityImpersonation, TokenPrimary, &hPrimary)) {
+        DWORD err = GetLastError();
+        if (hLinkedToken) CloseHandle(hLinkedToken);
+        CloseHandle(hUserToken);
+        AppendExpressLogLine(L"express-aero.log", "DuplicateTokenEx failed: err=" + std::to_string(err));
+        return false;
+    }
+    SetTokenInformation(hPrimary, TokenSessionId, &consoleSessionId, sizeof(consoleSessionId));
+
+    // Dynamically resolve userenv.dll so vag_agent stays inside the 14-DLL whitelist.
+    HMODULE hUserEnv = LoadLibraryW(L"userenv.dll");
+    LPVOID envBlock = nullptr;
+    typedef BOOL(WINAPI* PFN_CreateEnvironmentBlock)(LPVOID*, HANDLE, BOOL);
+    typedef BOOL(WINAPI* PFN_DestroyEnvironmentBlock)(LPVOID);
+    PFN_DestroyEnvironmentBlock fnDestroyEnv = nullptr;
+    if (hUserEnv) {
+        auto fnCreateEnv = reinterpret_cast<PFN_CreateEnvironmentBlock>(
+            GetProcAddress(hUserEnv, "CreateEnvironmentBlock"));
+        fnDestroyEnv = reinterpret_cast<PFN_DestroyEnvironmentBlock>(
+            GetProcAddress(hUserEnv, "DestroyEnvironmentBlock"));
+        if (fnCreateEnv) {
+            if (!fnCreateEnv(&envBlock, hPrimary, FALSE)) {
+                envBlock = nullptr;
+            }
+        }
+    }
+
+    wchar_t winDir[MAX_PATH] = {};
+    const wchar_t* workDir = (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) ? winDir : nullptr;
+
+    std::wstring cmdLine = L"\"" + exePath + L"\"";
+    if (!arguments.empty()) {
+        cmdLine += L" " + arguments;
+    }
+    wchar_t desktopBuf[] = L"winsta0\\default";
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.lpDesktop = desktopBuf;
+    PROCESS_INFORMATION pi = {};
+    DWORD creationFlags = envBlock ? CREATE_UNICODE_ENVIRONMENT : 0;
+
+    BOOL started = CreateProcessAsUserW(hPrimary, exePath.c_str(), &cmdLine[0],
+                                        nullptr, nullptr, FALSE, creationFlags,
+                                        envBlock, workDir, &si, &pi);
+    DWORD startErr = started ? 0 : GetLastError();
+
+    if (envBlock && fnDestroyEnv) fnDestroyEnv(envBlock);
+    if (hUserEnv) FreeLibrary(hUserEnv);
+    CloseHandle(hPrimary);
+    if (hLinkedToken) CloseHandle(hLinkedToken);
+    CloseHandle(hUserToken);
+
+    if (!started) {
+        AppendExpressLogLine(L"express-aero.log",
+                             "CreateProcessAsUserW failed: err=" + std::to_string(startErr));
+        return false;
+    }
+
+    bool ok = true;
+    if (waitTimeoutMs > 0) {
+        DWORD w = WaitForSingleObject(pi.hProcess, waitTimeoutMs);
+        DWORD rc = 1;
+        if (w == WAIT_OBJECT_0) {
+            GetExitCodeProcess(pi.hProcess, &rc);
+            if (outExitCode) *outExitCode = rc;
+            ok = (rc == 0);
+        } else {
+            AppendExpressLogLine(L"express-aero.log", "Session-1 child timed out; terminating");
+            TerminateProcess(pi.hProcess, 1460u);
+            WaitForSingleObject(pi.hProcess, 5000);
+            if (outExitCode) *outExitCode = 1460u;
+            ok = false;
+        }
+    } else {
+        if (outExitCode) *outExitCode = 0;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return ok;
+}
+
+int RunAeroSetupInUserSession() {
+    std::wstring vagDir = GetVagRootDir();
+    CreateDirectoryW(vagDir.c_str(), nullptr);
+    std::wstring aeroStatusPath = vagDir + L"\\express-aero.status";
+
+    std::string reason;
+    if (!IsAeroGlassSupportedOnCurrentOs(&reason)) {
+        AppendExpressLogLine(L"express-aero.log", "RunAeroSetupInUserSession: skipped (" + reason + ")");
+        WriteUtf8FileAtomic(aeroStatusPath, "skipped\n");
+        return 0;
+    }
+
+    DWORD mySid = 0xFFFFFFFFu;
+    QueryProcessSessionIdDynamic(GetCurrentProcessId(), mySid);
+    AppendExpressLogLine(L"express-aero.log",
+                         "RunAeroSetupInUserSession started (session=" + std::to_string(mySid) + ")");
+
+    bool themesOk = EnsureServiceRunning(L"Themes", false, 15000);
+    bool uxsmsOk = EnsureServiceRunning(L"UxSms", false, 15000);
+    AppendExpressLogLine(L"express-aero.log",
+                         "Services: Themes=" + std::string(themesOk ? "running" : "not-running") +
+                         " UxSms=" + std::string(uxsmsOk ? "running" : "not-running"));
+
+    if (HasWinSatFormalAssessment() && QueryDwmCompositionEnabled()) {
+        AppendExpressLogLine(L"express-aero.log",
+                             "Existing WinSAT formal assessment and DwmIsCompositionEnabled=TRUE; skipping winsat");
+        WriteUtf8FileAtomic(aeroStatusPath, "enabled\n");
+        return 0;
+    }
+
+    DWORD winsatRc = 0;
+    bool winsatDone = RunWinSatFormalWithTimeout(300000u, &winsatRc);
+    AppendExpressLogLine(L"express-aero.log",
+                         "winsat formal completed=" + std::string(winsatDone ? "true" : "false") +
+                         " rc=" + std::to_string(winsatRc));
+
+    if (GetSystemMetrics(SM_SHUTTINGDOWN) != 0) {
+        AppendExpressLogLine(L"express-aero.log",
+                             "System shutdown in progress after winsat; deferring Aero setup to next boot");
+        return ERROR_SHUTDOWN_IN_PROGRESS;
+    }
+
+    // Poll dynamic DwmIsCompositionEnabled for up to 10 seconds.
+    for (int i = 0; i < 20; ++i) {
+        if (GetSystemMetrics(SM_SHUTTINGDOWN) != 0) {
+            AppendExpressLogLine(L"express-aero.log",
+                                 "System shutdown in progress during DWM poll; deferring Aero setup");
+            return ERROR_SHUTDOWN_IN_PROGRESS;
+        }
+        if (QueryDwmCompositionEnabled()) {
+            AppendExpressLogLine(L"express-aero.log", "Aero Glass verified (DwmIsCompositionEnabled=TRUE)");
+            WriteUtf8FileAtomic(aeroStatusPath, "enabled\n");
+            return 0;
+        }
+        Sleep(500);
+    }
+
+    // Recovery step 1: request DWM composition enablement via official dwmapi.dll call.
+    AppendExpressLogLine(L"express-aero.log",
+                         "DwmIsCompositionEnabled still FALSE after 10s; attempting DwmEnableComposition(1)");
+    TryEnableDwmComposition();
+    for (int i = 0; i < 6; ++i) {
+        if (GetSystemMetrics(SM_SHUTTINGDOWN) != 0) return ERROR_SHUTDOWN_IN_PROGRESS;
+        if (QueryDwmCompositionEnabled()) {
+            AppendExpressLogLine(L"express-aero.log", "Aero Glass enabled after DwmEnableComposition(1)");
+            WriteUtf8FileAtomic(aeroStatusPath, "enabled\n");
+            return 0;
+        }
+        Sleep(500);
+    }
+
+    // Recovery step 2: restart UxSms service and re-request DwmEnableComposition(1).
+    AppendExpressLogLine(L"express-aero.log", "Restarting UxSms service and re-checking DwmIsCompositionEnabled");
+    EnsureServiceRunning(L"UxSms", true, 15000);
+    if (GetSystemMetrics(SM_SHUTTINGDOWN) != 0) return ERROR_SHUTDOWN_IN_PROGRESS;
+    TryEnableDwmComposition();
+    for (int i = 0; i < 16; ++i) {
+        if (GetSystemMetrics(SM_SHUTTINGDOWN) != 0) return ERROR_SHUTDOWN_IN_PROGRESS;
+        if (QueryDwmCompositionEnabled()) {
+            AppendExpressLogLine(L"express-aero.log", "Aero Glass enabled after UxSms restart");
+            WriteUtf8FileAtomic(aeroStatusPath, "enabled\n");
+            return 0;
+        }
+        Sleep(500);
+    }
+
+    if (GetSystemMetrics(SM_SHUTTINGDOWN) != 0) return ERROR_SHUTDOWN_IN_PROGRESS;
+    AppendExpressLogLine(L"express-aero.log", "Aero Glass verification failed (DwmIsCompositionEnabled remained FALSE)");
+    WriteUtf8FileAtomic(aeroStatusPath, "unavailable\n");
+    return 1;
+}
+
+int RunAeroSetupFromSystem() {
+    std::wstring vagDir = GetVagRootDir();
+    CreateDirectoryW(vagDir.c_str(), nullptr);
+    std::wstring aeroStatusPath = vagDir + L"\\express-aero.status";
+
+    std::string cfgEnableAero;
+    if (ReadExpressCfgValue("VAG_ENABLE_AERO", cfgEnableAero) && cfgEnableAero == "0") {
+        AppendExpressLogLine(L"express-aero.log", "RunAeroSetupFromSystem: VAG_ENABLE_AERO=0; skipping");
+        WriteUtf8FileAtomic(aeroStatusPath, "skipped\n");
+        return 0;
+    }
+
+    std::string reason;
+    if (!IsAeroGlassSupportedOnCurrentOs(&reason)) {
+        AppendExpressLogLine(L"express-aero.log", "RunAeroSetupFromSystem: skipped (" + reason + ")");
+        WriteUtf8FileAtomic(aeroStatusPath, "skipped\n");
+        return 0;
+    }
+
+    AppendExpressLogLine(L"express-aero.log", "RunAeroSetupFromSystem: waiting up to 45s for active console explorer.exe");
+    DWORD consoleSessionId = 0xFFFFFFFFu;
+    bool foundExplorer = false;
+    DWORD waitStart = GetTickCount();
+    while (GetTickCount() - waitStart < 45000u) {
+        if (GetSystemMetrics(SM_SHUTTINGDOWN) != 0) {
+            AppendExpressLogLine(L"express-aero.log", "RunAeroSetupFromSystem: system shutting down; deferring");
+            return ERROR_SHUTDOWN_IN_PROGRESS;
+        }
+        if (IsExplorerRunningInActiveConsoleSession(&consoleSessionId)) {
+            foundExplorer = true;
+            break;
+        }
+        Sleep(500);
+    }
+    if (!foundExplorer) {
+        AppendExpressLogLine(L"express-aero.log", "RunAeroSetupFromSystem: timed out waiting for explorer.exe");
+        WriteUtf8FileAtomic(aeroStatusPath, "unavailable\n");
+        return 1;
+    }
+
+    // Brief settle pause so Explorer finishes desktop/taskbar initialization before WinSAT starts.
+    Sleep(2000);
+    if (GetSystemMetrics(SM_SHUTTINGDOWN) != 0) return ERROR_SHUTDOWN_IN_PROGRESS;
+
+    wchar_t selfPath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, selfPath, MAX_PATH) == 0) {
+        AppendExpressLogLine(L"express-aero.log", "GetModuleFileNameW failed");
+        WriteUtf8FileAtomic(aeroStatusPath, "unavailable\n");
+        return 1;
+    }
+
+    AppendExpressLogLine(L"express-aero.log",
+                         "RunAeroSetupFromSystem: launching elevated --run-aero-setup in session " +
+                         std::to_string(consoleSessionId));
+    DWORD childRc = 1;
+    bool ok = LaunchInActiveConsoleSession(consoleSessionId, selfPath, L"--run-aero-setup",
+                                           /*elevateLinkedToken=*/true, 330000u, &childRc);
+    AppendExpressLogLine(L"express-aero.log",
+                         "RunAeroSetupFromSystem: child ok=" + std::string(ok ? "true" : "false") +
+                         " rc=" + std::to_string(childRc));
+    if (childRc == ERROR_SHUTDOWN_IN_PROGRESS || GetSystemMetrics(SM_SHUTTINGDOWN) != 0) {
+        AppendExpressLogLine(L"express-aero.log",
+                             "RunAeroSetupFromSystem: interrupted by system shutdown; deferring");
+        return ERROR_SHUTDOWN_IN_PROGRESS;
+    }
+    if (!ok && ReadExpressAeroStatusFile().empty()) {
+        WriteUtf8FileAtomic(aeroStatusPath, "unavailable\n");
+    }
+    return ok ? 0 : 1;
+}
+
+int RunCheckOobeReady() {
+    std::string reason;
+    if (IsWindowsOobeOrSetupActive(&reason)) {
+        AppendExpressLogLine(L"express-oobe.log", "OOBE/Setup active: " + reason);
+        return 2;
+    }
+    return 0;
+}
+
+bool RunLaunchInteractiveAgentFromSystem() {
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    if (!HasVistaKernel(nt)) return false;
+    DWORD mySid = 0xFFFFFFFFu;
+    if (!QueryProcessSessionIdDynamic(GetCurrentProcessId(), mySid) || mySid != 0) {
+        return false;
+    }
+    DWORD consoleSid = QueryActiveConsoleSessionIdDynamic();
+    if (consoleSid == 0xFFFFFFFFu || consoleSid == 0) {
+        return false;
+    }
+    wchar_t selfPath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, selfPath, MAX_PATH) == 0) {
+        return false;
+    }
+    DWORD ignoredRc = 0;
+    // Launch resident interactive agent with standard (non-elevated) user token matching VAGGuestAgent RunLevel=0.
+    return LaunchInActiveConsoleSession(consoleSid, selfPath, L"", /*elevateLinkedToken=*/false, 0u, &ignoredRc);
+}
+
+bool StoreOrDeleteLsaDefaultPassword(const std::wstring* passwordOrNull) {
+    LSA_OBJECT_ATTRIBUTES attrs = {};
+    attrs.Length = sizeof(attrs);
+    LSA_HANDLE hPolicy = nullptr;
+    NTSTATUS st = LsaOpenPolicy(nullptr, &attrs, POLICY_CREATE_SECRET, &hPolicy);
+    if (st != 0 || !hPolicy) {
+        AppendExpressLogLine(L"express-finalize.log",
+                             "LsaOpenPolicy failed: status=" + std::to_string((long)st));
+        return false;
+    }
+
+    wchar_t keyBuf[] = L"DefaultPassword";
+    LSA_UNICODE_STRING keyName = {};
+    keyName.Buffer = keyBuf;
+    keyName.Length = (USHORT)(wcslen(keyBuf) * sizeof(wchar_t));
+    keyName.MaximumLength = (USHORT)((wcslen(keyBuf) + 1) * sizeof(wchar_t));
+
+    if (passwordOrNull == nullptr) {
+        // P0-3: pass nullptr (never empty LSA_UNICODE_STRING) to delete the LSA secret cleanly.
+        st = LsaStorePrivateData(hPolicy, &keyName, nullptr);
+    } else {
+        std::wstring copy = *passwordOrNull;
+        LSA_UNICODE_STRING privData = {};
+        privData.Buffer = copy.empty() ? nullptr : &copy[0];
+        privData.Length = (USHORT)(copy.size() * sizeof(wchar_t));
+        privData.MaximumLength = (USHORT)((copy.size() + 1) * sizeof(wchar_t));
+        st = LsaStorePrivateData(hPolicy, &keyName, &privData);
+        if (!copy.empty()) {
+            SecureZeroMemory(&copy[0], copy.size() * sizeof(wchar_t));
+        }
+    }
+
+    LsaClose(hPolicy);
+    constexpr NTSTATUS kStatusObjectNameNotFound = static_cast<NTSTATUS>(0xC0000034L);
+    if (passwordOrNull == nullptr && st == kStatusObjectNameNotFound) {
+        AppendExpressLogLine(L"express-finalize.log",
+                             "LsaStorePrivateData(delete): DefaultPassword secret already absent");
+        return true;
+    }
+    if (st != 0) {
+        AppendExpressLogLine(L"express-finalize.log",
+                             "LsaStorePrivateData(" + std::string(passwordOrNull ? "migrate" : "delete") +
+                             ") failed: status=" + std::to_string((long)st));
+        return false;
+    }
+    return true;
+}
+
+void ScrubUnattendXmlFile(const std::wstring& path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    BOOL ok = DeleteFileW(path.c_str());
+    AppendExpressLogLine(L"express-finalize.log",
+                         "Scrub " + WideToUtf8(path) + ": " + (ok ? "deleted" : ("failed err=" + std::to_string(GetLastError()))));
+}
+
+bool RunFinalizeExpress(int argc, LPWSTR* argv) {
+    bool hasKeepFlag = false;
+    bool keepAutoLogon = true;
+
+    for (int i = 2; i < argc; ++i) {
+        std::wstring arg = argv[i] ? argv[i] : L"";
+        if (arg == L"--keep-autologon" && i + 1 < argc) {
+            std::wstring v = argv[++i];
+            keepAutoLogon = !(v == L"0" || _wcsicmp(v.c_str(), L"false") == 0);
+            hasKeepFlag = true;
+        } else if (arg.rfind(L"--keep-autologon=", 0) == 0) {
+            std::wstring v = arg.substr(17);
+            keepAutoLogon = !(v == L"0" || _wcsicmp(v.c_str(), L"false") == 0);
+            hasKeepFlag = true;
+        }
+    }
+    if (!hasKeepFlag) {
+        std::string cfgVal;
+        if (ReadExpressCfgValue("VAG_KEEP_AUTOLOGON", cfgVal) && !cfgVal.empty()) {
+            keepAutoLogon = !(cfgVal == "0" || _stricmp(cfgVal.c_str(), "false") == 0);
+            hasKeepFlag = true;
+        }
+    }
+    if (!hasKeepFlag) {
+        wchar_t envVal[32] = {};
+        if (GetEnvironmentVariableW(L"VAG_KEEP_AUTOLOGON", envVal, 32) > 0 && envVal[0]) {
+            keepAutoLogon = !(wcscmp(envVal, L"0") == 0 || _wcsicmp(envVal, L"false") == 0);
+        }
+    }
+
+    AppendExpressLogLine(L"express-finalize.log",
+                         "RunFinalizeExpress started (keepAutoLogon=" + std::string(keepAutoLogon ? "1" : "0") + ")");
+
+    const wchar_t* kWinlogonKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+    HKEY hWinlogon = nullptr;
+    LONG openRc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kWinlogonKey, 0,
+                                KEY_READ | KEY_SET_VALUE | Native64RegFlag(), &hWinlogon);
+    if (openRc == ERROR_SUCCESS && hWinlogon) {
+        if (keepAutoLogon) {
+            // P1-4: Migrate Winlogon\DefaultPassword to LSA Secret ONLY if registry value exists and is non-empty.
+            // Never overwrite an existing Win10 LSA Secret when DefaultPassword is already absent/empty!
+            DWORD type = 0, cb = 0;
+            LONG qrc = RegQueryValueExW(hWinlogon, L"DefaultPassword", nullptr, &type, nullptr, &cb);
+            if (qrc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && cb >= sizeof(wchar_t) && cb <= 4096) {
+                std::wstring regPw(cb / sizeof(wchar_t), L'\0');
+                if (RegQueryValueExW(hWinlogon, L"DefaultPassword", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&regPw[0]), &cb) == ERROR_SUCCESS) {
+                    size_t nul = regPw.find(L'\0');
+                    if (nul != std::wstring::npos) regPw.resize(nul);
+                    if (!regPw.empty()) {
+                        if (StoreOrDeleteLsaDefaultPassword(&regPw)) {
+                            RegDeleteValueW(hWinlogon, L"DefaultPassword");
+                            AppendExpressLogLine(L"express-finalize.log",
+                                                 "Migrated non-empty Winlogon\\DefaultPassword to LSA Secret and deleted plaintext value");
+                        }
+                    } else {
+                        AppendExpressLogLine(L"express-finalize.log",
+                                             "Winlogon\\DefaultPassword empty; leaving LSA Secret untouched");
+                    }
+                    if (!regPw.empty()) {
+                        SecureZeroMemory(&regPw[0], regPw.size() * sizeof(wchar_t));
+                    }
+                }
+            } else {
+                AppendExpressLogLine(L"express-finalize.log",
+                                     "Winlogon\\DefaultPassword absent; leaving LSA Secret untouched");
+            }
+        } else {
+            const wchar_t zeroStr[] = L"0";
+            RegSetValueExW(hWinlogon, L"AutoAdminLogon", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(zeroStr), sizeof(zeroStr));
+            RegDeleteValueW(hWinlogon, L"DefaultPassword");
+            RegDeleteValueW(hWinlogon, L"ForceAutoLogon");
+            RegDeleteValueW(hWinlogon, L"AutoLogonCount");
+            bool lsaCleared = StoreOrDeleteLsaDefaultPassword(nullptr);
+            AppendExpressLogLine(L"express-finalize.log",
+                                 "Disabled AutoAdminLogon, cleared Winlogon values, LSA delete=" +
+                                 std::string(lsaCleared ? "ok" : "failed"));
+        }
+        RegCloseKey(hWinlogon);
+    } else {
+        AppendExpressLogLine(L"express-finalize.log",
+                             "Failed to open Winlogon key: rc=" + std::to_string(openRc));
+    }
+
+    // Always scrub cached unattend.xml artifacts across Panther and Sysprep.
+    wchar_t winDir[MAX_PATH] = {};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+        std::wstring winRoot(winDir);
+        ScrubUnattendXmlFile(winRoot + L"\\Panther\\unattend.xml");
+        ScrubUnattendXmlFile(winRoot + L"\\Panther\\Unattend\\unattend.xml");
+        ScrubUnattendXmlFile(winRoot + L"\\Panther\\autounattend.xml");
+    }
+    ScrubUnattendXmlFile(GetNativeSystem32Path(L"Sysprep\\unattend.xml"));
+    return true;
+}
+
 // ---------------- COM2 Serial Transport Thread ----------------
 
 HANDLE OpenCom2Port() {
@@ -5616,7 +6825,11 @@ bool WriteAllOverlapped(HANDLE hCom, HANDLE hWriteEvent, const std::string& data
 void Com2TransportLoop() {
     HANDLE hReadEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE hWriteEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE hExpressEvent = CreateOrOpenGlobalExpressProgressEvent(false);
     std::vector<uint8_t> rxChunk(16384);
+    const std::wstring vagDir = GetVagRootDir();
+    const std::wstring expressProgressPath = vagDir + L"\\express-progress.json";
+    const std::wstring expressCompletePath = vagDir + L"\\express-complete.txt";
 
     if (!g_serviceMode.load()) {
         AcquireInteractiveCom2Priority();
@@ -5649,6 +6862,20 @@ void Com2TransportLoop() {
             yieldedToInteractive = true;
         }
 
+        bool lastExpressComplete = FileExistsNormal(expressCompletePath);
+        FILETIME lastExpressMtime = {};
+        bool hasLastExpressMtime = false;
+        std::string lastExpressRawJson;
+        if (lastExpressComplete) {
+            // Already completed before this connection: seed baseline so normal VM boots do not re-emit old events.
+            WIN32_FILE_ATTRIBUTE_DATA fad = {};
+            if (GetFileAttributesExW(expressProgressPath.c_str(), GetFileExInfoStandard, &fad)) {
+                lastExpressMtime = fad.ftLastWriteTime;
+                hasLastExpressMtime = true;
+            }
+            lastExpressRawJson = TrimAsciiWhitespace(ReadSmallUtf8File(expressProgressPath, 16384));
+        }
+
         if (!yieldedToInteractive) {
             g_comConnected.store(true);
             {
@@ -5656,6 +6883,23 @@ void Com2TransportLoop() {
                 g_sendQueue.clear();
             }
             SendHelloAndStatus();
+            if (!lastExpressComplete) {
+                // Relay current express-progress.json immediately on connect if Express is still in progress.
+                WIN32_FILE_ATTRIBUTE_DATA fad = {};
+                if (GetFileAttributesExW(expressProgressPath.c_str(), GetFileExInfoStandard, &fad)) {
+                    lastExpressMtime = fad.ftLastWriteTime;
+                    hasLastExpressMtime = true;
+                    std::string raw = TrimAsciiWhitespace(ReadSmallUtf8File(expressProgressPath, 16384));
+                    if (!raw.empty()) {
+                        JsonValue obj;
+                        JsonParser parser(raw);
+                        if (parser.Parse(obj) && obj.type == JsonValue::JObject) {
+                            lastExpressRawJson = raw;
+                            EnqueueMessage(raw);
+                        }
+                    }
+                }
+            }
         }
 
         std::string rxBuffer;
@@ -5663,6 +6907,7 @@ void Com2TransportLoop() {
         readOv.hEvent = hReadEvent;
         bool readPending = false;
         DWORD lastStatusCheck = GetTickCount();
+        DWORD lastExpressPoll = lastStatusCheck;
 
         while (!g_stopping.load() && !yieldedToInteractive) {
             if (g_serviceMode.load() && g_yieldToInteractiveEvent &&
@@ -5710,22 +6955,38 @@ void Com2TransportLoop() {
                 }
             }
 
+            bool expressWake = false;
             if (readPending) {
-                HANDLE waits[4] = {hReadEvent, g_sendEvent, g_stopEvent, g_yieldToInteractiveEvent};
-                DWORD waitCount = (g_serviceMode.load() && g_yieldToInteractiveEvent) ? 4 : 3;
+                HANDLE waits[5] = {};
+                DWORD waitCount = 0;
+                DWORD idxRead = waitCount++;    waits[idxRead] = hReadEvent;
+                DWORD idxSend = waitCount++;    waits[idxSend] = g_sendEvent;
+                DWORD idxStop = waitCount++;    waits[idxStop] = g_stopEvent;
+                DWORD idxYield = (DWORD)-1;
+                if (g_serviceMode.load() && g_yieldToInteractiveEvent) {
+                    idxYield = waitCount++;
+                    waits[idxYield] = g_yieldToInteractiveEvent;
+                }
+                DWORD idxExpress = (DWORD)-1;
+                if (hExpressEvent) {
+                    idxExpress = waitCount++;
+                    waits[idxExpress] = hExpressEvent;
+                }
                 DWORD w = WaitForMultipleObjects(waitCount, waits, FALSE, 1000);
-                if (w == WAIT_OBJECT_0 + 2) break;
-                if (w == WAIT_OBJECT_0 + 3) {
+                if (w == WAIT_OBJECT_0 + idxStop) break;
+                if (idxYield != (DWORD)-1 && w == WAIT_OBJECT_0 + idxYield) {
                     yieldedToInteractive = true;
                     break;
                 }
-                if (w == WAIT_OBJECT_0) {
+                if (w == WAIT_OBJECT_0 + idxRead) {
                     DWORD bytesRead = 0;
                     if (!GetOverlappedResult(hCom, &readOv, &bytesRead, FALSE)) break;
                     readPending = false;
                     if (bytesRead > 0) {
                         rxBuffer.append(reinterpret_cast<const char*>(rxChunk.data()), bytesRead);
                     }
+                } else if (idxExpress != (DWORD)-1 && w == WAIT_OBJECT_0 + idxExpress) {
+                    expressWake = true;
                 } else if (w == WAIT_FAILED) {
                     break;
                 }
@@ -5743,6 +7004,42 @@ void Com2TransportLoop() {
             }
 
             DWORD now = GetTickCount();
+            bool pollExpressNow = expressWake || (!lastExpressComplete && (now - lastExpressPoll >= 2000));
+            if (pollExpressNow) {
+                lastExpressPoll = now;
+                if (!hExpressEvent) {
+                    // Retry opening Global\VAGExpressProgressEvent once SYSTEM has created it.
+                    hExpressEvent = CreateOrOpenGlobalExpressProgressEvent(false);
+                }
+                bool nowComplete = FileExistsNormal(expressCompletePath);
+                bool fileChanged = expressWake || (nowComplete != lastExpressComplete);
+                WIN32_FILE_ATTRIBUTE_DATA fad = {};
+                if (GetFileAttributesExW(expressProgressPath.c_str(), GetFileExInfoStandard, &fad)) {
+                    if (!hasLastExpressMtime ||
+                        fad.ftLastWriteTime.dwLowDateTime != lastExpressMtime.dwLowDateTime ||
+                        fad.ftLastWriteTime.dwHighDateTime != lastExpressMtime.dwHighDateTime) {
+                        lastExpressMtime = fad.ftLastWriteTime;
+                        hasLastExpressMtime = true;
+                        fileChanged = true;
+                    }
+                }
+                if (fileChanged) {
+                    std::string raw = TrimAsciiWhitespace(ReadSmallUtf8File(expressProgressPath, 16384));
+                    if (!raw.empty() && raw != lastExpressRawJson) {
+                        JsonValue obj;
+                        JsonParser parser(raw);
+                        if (parser.Parse(obj) && obj.type == JsonValue::JObject) {
+                            lastExpressRawJson = raw;
+                            EnqueueMessage(raw);
+                        }
+                    }
+                    lastExpressComplete = nowComplete;
+                }
+                bool changed = false;
+                std::string st = BuildStatusJson(changed);
+                if (changed) EnqueueMessage(st);
+            }
+
             if (now - lastStatusCheck >= 5000) {
                 lastStatusCheck = now;
                 if (!g_serviceMode.load() && !g_ownsInteractiveMutex) {
@@ -5769,6 +7066,7 @@ void Com2TransportLoop() {
     if (!g_serviceMode.load()) {
         ReleaseInteractiveCom2Priority();
     }
+    if (hExpressEvent) CloseHandle(hExpressEvent);
     CloseHandle(hReadEvent);
     CloseHandle(hWriteEvent);
 }
@@ -5899,6 +7197,36 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         if (argc >= 2 && wcscmp(argv[1], L"--install-updates") == 0) {
             bool ok = RunInstallUpdatesElevated();
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        if (argc >= 3 && wcscmp(argv[1], L"--report-express-phase") == 0) {
+            bool ok = RunReportExpressPhase(argc, argv);
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--run-aero-setup-from-system") == 0) {
+            int rc = RunAeroSetupFromSystem();
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--run-aero-setup") == 0) {
+            int rc = RunAeroSetupInUserSession();
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--check-oobe-ready") == 0) {
+            int rc = RunCheckOobeReady();
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--launch-interactive-agent") == 0) {
+            bool ok = RunLaunchInteractiveAgentFromSystem();
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--finalize-express") == 0) {
+            bool ok = RunFinalizeExpress(argc, argv);
             LocalFree(argv);
             return ok ? 0 : 1;
         }
