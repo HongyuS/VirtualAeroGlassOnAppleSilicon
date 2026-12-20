@@ -629,6 +629,93 @@ int main(int argc, char** argv) {
         self.assertIn('donePath.c_str()', wrk_body)
         self.assertNotIn('resultPath.c_str()) != INVALID_FILE_ATTRIBUTES', wrk_body)
 
+    def test_all_source_tools_batch_scripts_safe_expansion_and_guarded_delete(self) -> None:
+        """Permanent static linter over every .bat/.cmd under Source/tools/.
+
+        Prevents the catastrophic cmd.exe parse-time bug where a variable set inside a
+        parenthesized `( ... )` block is expanded via `%VAR%` inside the same block
+        (evaluating to empty `""`, turning `del /f /q "%VAR%"` into `del /f /q ""`
+        which wipes C:\\Windows\\System32\\* when run elevated from System32!).
+        """
+        tools_root = SOURCE / 'tools'
+        batch_files = sorted(list(tools_root.rglob('*.bat')) + list(tools_root.rglob('*.cmd')))
+        self.assertTrue(batch_files, 'Expected at least one .bat/.cmd under Source/tools/')
+
+        # Also assert InstallTools.bat delegates viofs.inf install to a flat subroutine.
+        install_txt = INSTALL_BAT.read_text(encoding='ascii')
+        self.assertIn('call :install_viofs_driver', install_txt)
+        self.assertIn(':install_viofs_driver', install_txt)
+
+        violations: list[str] = []
+        for path in batch_files:
+            rel = path.relative_to(SOURCE).as_posix()
+            lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+            depth = 0
+            block_sets: list[set[str]] = []
+            for lineno, raw in enumerate(lines, 1):
+                s = raw.strip()
+                if not s or s.lower().startswith('rem ') or s.lower() == 'rem' or s.startswith('::'):
+                    continue
+                is_echo = bool(re.match(r'^(?:>{1,2}\s*"?[^\s"]+"?\s+)?echo\b', s, re.IGNORECASE))
+
+                # Rule 1: Never expand %VAR% (or %ERRORLEVEL%) in a paren block where VAR was set.
+                if depth > 0 and not is_echo:
+                    used_pct = {m.upper() for m in re.findall(r'%([A-Za-z_][A-Za-z0-9_]*)%', s)}
+                    all_block_vars = set().union(*block_sets) if block_sets else set()
+                    overlap = sorted(used_pct & all_block_vars)
+                    if overlap:
+                        violations.append(
+                            f'{rel}:{lineno}: %VAR% expanded in same parenthesized block where set: {overlap} -> {s}'
+                        )
+                    if 'ERRORLEVEL' in used_pct:
+                        violations.append(
+                            f'{rel}:{lineno}: %ERRORLEVEL% expanded inside parenthesized block -> {s}'
+                        )
+
+                # Rule 2: Every del/erase/rd/rmdir referencing a variable MUST be guarded by `if defined VAR if exist`.
+                if not is_echo:
+                    m_del = re.search(r'\b(?:del|erase|rd|rmdir)\b(.*)$', s, re.IGNORECASE)
+                    if m_del:
+                        prefix = s[:m_del.start()]
+                        tail = m_del.group(1)
+                        # Strip trailing redirections (`>nul 2>&1`) so we only inspect delete targets.
+                        tail_targets = re.split(r'[<>|&]', tail, maxsplit=1)[0]
+                        target_vars = re.findall(r'[%!]([A-Za-z_][A-Za-z0-9_]*)[%!]', tail_targets)
+                        for var in target_vars:
+                            has_defined = re.search(rf'\bif\s+defined\s+{re.escape(var)}\b', prefix, re.IGNORECASE)
+                            has_exist = re.search(r'\bif\s+exist\s+"[^"]*"', prefix, re.IGNORECASE)
+                            if not (has_defined and has_exist):
+                                violations.append(
+                                    f'{rel}:{lineno}: unguarded delete on variable {var!r} '
+                                    f'(must require `if defined {var} if exist "..."`) -> {s}'
+                                )
+
+                if depth > 0 and not is_echo:
+                    m_set = re.search(r'\bset(?:\s+/a|\s+/p)?\s+"?([A-Za-z_][A-Za-z0-9_]*)=', s, re.IGNORECASE)
+                    if m_set:
+                        block_sets[-1].add(m_set.group(1).upper())
+
+                if not is_echo:
+                    in_q = False
+                    i = 0
+                    while i < len(s):
+                        c = s[i]
+                        if c == '^' and not in_q:
+                            i += 2
+                            continue
+                        if c == '"':
+                            in_q = not in_q
+                        elif not in_q:
+                            if c == '(':
+                                depth += 1
+                                block_sets.append(set())
+                            elif c == ')' and depth > 0:
+                                depth -= 1
+                                block_sets.pop()
+                        i += 1
+
+        self.assertEqual(violations, [], 'Batch script safety violations found:\n' + '\n'.join(violations))
+
 
 if __name__ == '__main__':
     unittest.main()

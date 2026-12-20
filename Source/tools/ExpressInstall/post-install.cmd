@@ -37,7 +37,7 @@ if errorlevel 1 (
 
 rem 3) OS-reaped exclusive file lock prevents concurrent double-execution and auto-releases
 rem    if the VM crashes or hard-reboots during Phase 1 DISM (never leaves a wedged lock).
-if exist "%VAG_ROOT%\express.lock" rmdir /s /q "%VAG_ROOT%\express.lock" >nul 2>&1
+if defined VAG_ROOT if exist "%VAG_ROOT%\express.lock" rmdir /s /q "%VAG_ROOT%\express.lock" >nul 2>&1
 set "LOCK_ACQUIRED=0"
 set "MAIN_RC=0"
 2>nul (
@@ -51,7 +51,7 @@ if "!LOCK_ACQUIRED!"=="0" (
     call :log "Another Express Post-Install instance holds %LOCK_FILE%; skipping duplicate run."
     exit /b 0
 )
-del /f /q "%LOCK_FILE%" >nul 2>&1
+if defined LOCK_FILE if exist "%LOCK_FILE%" del /f /q "%LOCK_FILE%" >nul 2>&1
 exit /b !MAIN_RC!
 
 :main_locked
@@ -189,7 +189,7 @@ if %NT_BUILD_NUM% EQU 7601 if exist "%UPDATES_DIR%\*.msu" (
                 if "!ERRORLEVEL!"=="2" set "NEED_INTERIM_REBOOT=1"
             )
         )
-        del /f /q "!MSU_LIST!" >nul 2>&1
+        if defined MSU_LIST if exist "!MSU_LIST!" del /f /q "!MSU_LIST!" >nul 2>&1
 
         set "NEXT_PHASE=2"
         if "!NEED_INTERIM_REBOOT!"=="1" (
@@ -308,8 +308,8 @@ if "!TOOLS_RC!"=="0" (
 :after_tools
 
 rem Clean up staged .msu payloads and multi-phase state after completion to reclaim ~65 MiB.
-if exist "%UPDATES_DIR%" rmdir /s /q "%UPDATES_DIR%" >nul 2>&1
-if exist "%STATE_FILE%" del /f /q "%STATE_FILE%" >nul 2>&1
+if defined UPDATES_DIR if exist "%UPDATES_DIR%" rmdir /s /q "%UPDATES_DIR%" >nul 2>&1
+if defined STATE_FILE if exist "%STATE_FILE%" del /f /q "%STATE_FILE%" >nul 2>&1
 
 rem --- 6. Completion sentinel & registry marker (100%% local disk, no optical media dependency) ---
 reg add "HKLM\SOFTWARE\VirtualAeroGlass\ExpressInstall" /v Completed /t REG_DWORD /d 1 /f >>"%LOG%" 2>&1
@@ -342,14 +342,14 @@ setlocal EnableDelayedExpansion
 set "MSU_PATH=%~1"
 set "MSU_NAME=%~nx1"
 set "CAB_TMP=%TEMP%\vag_cab_%RANDOM%_%RANDOM%"
-if exist "!CAB_TMP!" rmdir /s /q "!CAB_TMP!" >nul 2>&1
+if defined CAB_TMP if exist "!CAB_TMP!" rmdir /s /q "!CAB_TMP!" >nul 2>&1
 mkdir "!CAB_TMP!" >nul 2>&1
 call :log "Expanding !MSU_NAME! via expand.exe..."
 "%SYSNATIVE%\expand.exe" -F:Windows*.cab "!MSU_PATH!" "!CAB_TMP!" >>"%LOG%" 2>&1
 set "EXP_RC=!ERRORLEVEL!"
 if not "!EXP_RC!"=="0" (
     call :log "[WARN] expand.exe failed for !MSU_NAME! (rc=!EXP_RC!)"
-    rmdir /s /q "!CAB_TMP!" >nul 2>&1
+    if defined CAB_TMP if exist "!CAB_TMP!" rmdir /s /q "!CAB_TMP!" >nul 2>&1
     endlocal & exit /b 1
 )
 set "RES_CODE=0"
@@ -363,7 +363,7 @@ for %%C in ("!CAB_TMP!\*.cab") do (
         if "!DRC!"=="2148468771" set "RES_CODE=2"
     )
 )
-rmdir /s /q "!CAB_TMP!" >nul 2>&1
+if defined CAB_TMP if exist "!CAB_TMP!" rmdir /s /q "!CAB_TMP!" >nul 2>&1
 endlocal & exit /b %RES_CODE%
 
 :stage_tools_local

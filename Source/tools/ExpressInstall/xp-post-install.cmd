@@ -48,7 +48,7 @@ if exist "%CFG_FILE%" (
         if not "%%A"=="" set "%%A=%%B"
     )
     call :log "Loaded express.cfg (%CFG_FILE%): guest=!VAG_GUEST! arch=!VAG_ARCH! build=!VAG_BUILD! user=!VAG_USERNAME! tools=!VAG_GUEST_TOOLS! harness=!VAG_WITH_HARNESS!"
-    if /I "%CFG_FILE%"=="%SELF_DIR%express.cfg" del /f /q "%SELF_DIR%express.cfg" >nul 2>&1
+    if /I "%CFG_FILE%"=="%SELF_DIR%express.cfg" if defined SELF_DIR if exist "%SELF_DIR%express.cfg" del /f /q "%SELF_DIR%express.cfg" >nul 2>&1
 )
 
 set "RUNTIME_ARCH=x64"
@@ -101,7 +101,7 @@ if defined VAG_USERNAME if /I not "%VAG_USERNAME%"=="Administrator" (
     for /f "usebackq delims=" %%G in (`cscript //nologo "!SID_VBS!" 2^>nul`) do (
         if not defined ADM_GROUP set "ADM_GROUP=%%G"
     )
-    del /f /q "!SID_VBS!" >nul 2>&1
+    if defined SID_VBS if exist "!SID_VBS!" del /f /q "!SID_VBS!" >nul 2>&1
     if not defined ADM_GROUP set "ADM_GROUP=Administrators"
     call :log "Adding %VAG_USERNAME% to local group !ADM_GROUP!..."
     net localgroup "!ADM_GROUP!" "%VAG_USERNAME%" /add >>"%LOG%" 2>&1

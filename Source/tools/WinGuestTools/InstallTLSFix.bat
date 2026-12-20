@@ -22,7 +22,7 @@ set "ELEV_VBS=%TEMP%\vag_tls_elev_%RANDOM%_%RANDOM%.vbs"
 >> "%ELEV_VBS%" echo sh.ShellExecute WScript.Arguments(0), "", "", "runas", 1
 cscript //nologo "%ELEV_VBS%" "%SELF%"
 set "ELEV_RC=%errorlevel%"
-del /f /q "%ELEV_VBS%" >nul 2>&1
+if defined ELEV_VBS if exist "%ELEV_VBS%" del /f /q "%ELEV_VBS%" >nul 2>&1
 if not "%ELEV_RC%"=="0" (
     echo ERROR: Automatic elevation failed ^(exit code %ELEV_RC%^).
     echo Please right-click InstallTLSFix.bat and select "Run as administrator".
@@ -111,7 +111,7 @@ set "VER_VBS=%TEMP%\vag_ver_%RANDOM%_%RANDOM%.vbs"
 > "%VER_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
 >> "%VER_VBS%" echo If fso.FileExists(WScript.Arguments(0)) Then WScript.Echo fso.GetFileVersion(WScript.Arguments(0))
 for /f "usebackq delims=" %%I in (`cscript //nologo "%VER_VBS%" "%SystemRoot%\System32\winhttp.dll" 2^>nul`) do set "WINHTTP_VER=%%I"
-del /f /q "%VER_VBS%" >nul 2>&1
+if defined VER_VBS if exist "%VER_VBS%" del /f /q "%VER_VBS%" >nul 2>&1
 if defined WINHTTP_VER echo       winhttp.dll version: %WINHTTP_VER%
 
 set "KB_PRESENT=0"

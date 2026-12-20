@@ -71,7 +71,7 @@ if defined ARGS (
     "%SYSNATIVE%\cscript.exe" //nologo "%ELEV_VBS%" "%SELF%"
 )
 set "ELEV_RC=%errorlevel%"
-del /f /q "%ELEV_VBS%" >nul 2>&1
+if defined ELEV_VBS if exist "%ELEV_VBS%" del /f /q "%ELEV_VBS%" >nul 2>&1
 if not "%ELEV_RC%"=="0" (
     echo ERROR: Automatic elevation failed ^(exit code %ELEV_RC%^).
     echo Please right-click InstallTools.bat and select "Run as administrator".
@@ -159,7 +159,7 @@ goto :have_nt_version
 if not defined WIN_MINOR_DEC set "WIN_MINOR_DEC=0"
 set "WIN_VER=%WIN_MAJOR_DEC%.%WIN_MINOR_DEC%"
 :have_nt_version
-del /f /q "%REG_OUT%" >nul 2>&1
+if defined REG_OUT if exist "%REG_OUT%" del /f /q "%REG_OUT%" >nul 2>&1
 if not defined WIN_MAJOR_DEC set "WIN_MAJOR_DEC=0"
 if not defined WIN_MINOR_DEC set "WIN_MINOR_DEC=0"
 if not defined WIN_BUILD_DEC set "WIN_BUILD_DEC=0"
@@ -318,12 +318,12 @@ set "BCDRC=%errorlevel%"
 type "%BCD_OUT%" >> "%INSTALL_LOG%" 2>nul
 if not "%BCDRC%"=="0" (
     type "%BCD_OUT%" 2>nul
-    del /f /q "%BCD_OUT%" >nul 2>&1
+    if defined BCD_OUT if exist "%BCD_OUT%" del /f /q "%BCD_OUT%" >nul 2>&1
     echo ERROR: bcdedit /set testsigning on failed ^(exit code %BCDRC%^).
     >> "%INSTALL_LOG%" echo ERROR: bcdedit /set testsigning on failed ^(exit code %BCDRC%^).
     goto :fail
 )
-del /f /q "%BCD_OUT%" >nul 2>&1
+if defined BCD_OUT if exist "%BCD_OUT%" del /f /q "%BCD_OUT%" >nul 2>&1
 if "%TESTSIGNING_ACTIVE%"=="1" (
     echo       Test-signing mode is already active for this boot.
     >> "%INSTALL_LOG%" echo [OK] Test-signing already active
@@ -341,7 +341,7 @@ set "PNPRC=%errorlevel%"
 type "%PNP_OUT%" 2>nul
 >> "%INSTALL_LOG%" echo --- pnputil -i -a "%DRV_INF%" ^(exit code %PNPRC%^) ---
 type "%PNP_OUT%" >> "%INSTALL_LOG%" 2>nul
-del /f /q "%PNP_OUT%" >nul 2>&1
+if defined PNP_OUT if exist "%PNP_OUT%" del /f /q "%PNP_OUT%" >nul 2>&1
 if "%PNPRC%"=="3010" set "NEEDS_REBOOT=1"
 if not "%PNPRC%"=="0" if not "%PNPRC%"=="3010" if not "%PNPRC%"=="259" (
     call :log_setupapi_tail
@@ -364,25 +364,7 @@ if not "%VERIFY_RC%"=="0" if not "%VERIFY_RC%"=="2" (
 )
 >> "%INSTALL_LOG%" echo [OK] Verified viogpu3d driver installation ^(pnputil exit code %PNPRC%, verify exit code %VERIFY_RC%^)
 
-if defined VIOFS_INF if exist "%VIOFS_INF%" (
-    echo       Installing VirtIO-FS kernel driver ^(%ARCH%^)...
-    set "VIOFS_PNP_OUT=%TEMP%\vag_pnputil_viofs_%RANDOM%_%RANDOM%.log"
-    "%SYSNATIVE%\pnputil.exe" -i -a "%VIOFS_INF%" > "%VIOFS_PNP_OUT%" 2>&1
-    set "VIOFS_PNPRC=%errorlevel%"
-    >> "%INSTALL_LOG%" echo --- pnputil -i -a "%VIOFS_INF%" ^(exit code %VIOFS_PNPRC%^) ---
-    type "%VIOFS_PNP_OUT%" >> "%INSTALL_LOG%" 2>nul
-    del /f /q "%VIOFS_PNP_OUT%" >nul 2>&1
-    if "%VIOFS_PNPRC%"=="3010" set "NEEDS_REBOOT=1"
-    if "%VIOFS_PNPRC%"=="0" (
-        echo       Installed VirtIO-FS driver ^(viofs.sys^).
-    ) else if "%VIOFS_PNPRC%"=="3010" (
-        echo       Installed VirtIO-FS driver ^(reboot required^).
-    ) else if "%VIOFS_PNPRC%"=="259" (
-        echo       VirtIO-FS driver already up to date in Driver Store.
-    ) else (
-        echo       [WARN] VirtIO-FS driver pnputil returned exit code %VIOFS_PNPRC% ^(WebDAV fallback remains available^).
-    )
-)
+if defined VIOFS_INF if exist "%VIOFS_INF%" call :install_viofs_driver "%VIOFS_INF%" "%ARCH%"
 goto :after_driver_steps
 
 :skip_driver_steps
@@ -641,11 +623,11 @@ if not "%CF_RC%"=="0" (
     type "%CF_OUT%" 2>nul
     >> "%INSTALL_LOG%" echo ERROR: Failed to import "%CF_NAME%" into LocalMachine\%CF_STORE% store ^(exit code %CF_RC%^).
     type "%CF_OUT%" >> "%INSTALL_LOG%" 2>nul
-    del /f /q "%CF_OUT%" >nul 2>&1
+    if defined CF_OUT if exist "%CF_OUT%" del /f /q "%CF_OUT%" >nul 2>&1
     endlocal & exit /b %CF_RC%
 )
 >> "%INSTALL_LOG%" echo   Imported %CF_NAME% into LocalMachine\%CF_STORE%
-del /f /q "%CF_OUT%" >nul 2>&1
+if defined CF_OUT if exist "%CF_OUT%" del /f /q "%CF_OUT%" >nul 2>&1
 endlocal & exit /b 0
 
 :import_cert_dir
@@ -918,7 +900,8 @@ set "V_OUT=%TEMP%\vag_verify_drv_%RANDOM%_%RANDOM%.log"
 set "V_RC=%errorlevel%"
 type "%V_OUT%" 2>nul
 type "%V_OUT%" >> "%INSTALL_LOG%" 2>nul
-del /f /q "%V_VBS%" "%V_OUT%" >nul 2>&1
+if defined V_VBS if exist "%V_VBS%" del /f /q "%V_VBS%" >nul 2>&1
+if defined V_OUT if exist "%V_OUT%" del /f /q "%V_OUT%" >nul 2>&1
 endlocal & exit /b %V_RC%
 
 :log_setupapi_tail
@@ -985,7 +968,7 @@ set "T_VBS=%TEMP%\vag_setupapi_tail_%RANDOM%_%RANDOM%.vbs"
 >> "%T_VBS%" echo   End If
 >> "%T_VBS%" echo Next
 "%SYSNATIVE%\cscript.exe" //nologo "%T_VBS%" "%SETUPAPI_LOG%" >> "%INSTALL_LOG%" 2>nul
-del /f /q "%T_VBS%" >nul 2>&1
+if defined T_VBS if exist "%T_VBS%" del /f /q "%T_VBS%" >nul 2>&1
 endlocal & exit /b 0
 
 :register_logon_task
@@ -1037,7 +1020,7 @@ set "TASK_VBS=%TEMP%\vag_logon_task_%RANDOM%_%RANDOM%.vbs"
 >> "%TASK_VBS%" echo WScript.Quit 0
 "%SYSNATIVE%\cscript.exe" //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TRUNLEVEL%" "%TLIMIT%" "%TALLUSERS%" >nul 2>&1
 set "TASK_RC=%errorlevel%"
-del /f /q "%TASK_VBS%" >nul 2>&1
+if defined TASK_VBS if exist "%TASK_VBS%" del /f /q "%TASK_VBS%" >nul 2>&1
 endlocal & exit /b %TASK_RC%
 
 :register_system_task
@@ -1077,8 +1060,35 @@ set "TASK_VBS=%TEMP%\vag_task_%RANDOM%_%RANDOM%.vbs"
 >> "%TASK_VBS%" echo WScript.Quit 0
 "%SYSNATIVE%\cscript.exe" //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TLIMIT%" >nul 2>&1
 set "TASK_RC=%errorlevel%"
-del /f /q "%TASK_VBS%" >nul 2>&1
+if defined TASK_VBS if exist "%TASK_VBS%" del /f /q "%TASK_VBS%" >nul 2>&1
 endlocal & exit /b %TASK_RC%
+
+:install_viofs_driver
+setlocal
+set "VF_INF=%~1"
+set "VF_ARCH=%~2"
+set "VF_NEED_REBOOT=0"
+echo       Installing VirtIO-FS kernel driver ^(%VF_ARCH%^)...
+set "VIOFS_PNP_OUT=%TEMP%\vag_pnputil_viofs_%RANDOM%_%RANDOM%.log"
+"%SYSNATIVE%\pnputil.exe" -i -a "%VF_INF%" > "%VIOFS_PNP_OUT%" 2>&1
+set "VIOFS_PNPRC=%errorlevel%"
+>> "%INSTALL_LOG%" echo --- pnputil -i -a "%VF_INF%" ^(exit code %VIOFS_PNPRC%^) ---
+if defined VIOFS_PNP_OUT if exist "%VIOFS_PNP_OUT%" type "%VIOFS_PNP_OUT%" >> "%INSTALL_LOG%" 2>nul
+if defined VIOFS_PNP_OUT if exist "%VIOFS_PNP_OUT%" del /f /q "%VIOFS_PNP_OUT%" >nul 2>&1
+if "%VIOFS_PNPRC%"=="3010" set "VF_NEED_REBOOT=1"
+if "%VIOFS_PNPRC%"=="0" (
+    echo       Installed VirtIO-FS driver ^(viofs.sys^).
+) else if "%VIOFS_PNPRC%"=="3010" (
+    echo       Installed VirtIO-FS driver ^(reboot required^).
+) else if "%VIOFS_PNPRC%"=="259" (
+    echo       VirtIO-FS driver already up to date in Driver Store.
+) else (
+    echo       [WARN] VirtIO-FS driver pnputil returned exit code %VIOFS_PNPRC% ^(WebDAV fallback remains available^).
+)
+if "%VF_NEED_REBOOT%"=="1" (
+    endlocal & set "NEEDS_REBOOT=1" & exit /b 0
+)
+endlocal & exit /b 0
 
 :check_kb4474419_active
 setlocal
@@ -1137,7 +1147,7 @@ set "KB_VBS=%TEMP%\vag_kb4474419_%RANDOM%_%RANDOM%.vbs"
 rem Pass %SystemRoot%\System32 (NOT %SYSNATIVE%) because %SYSNATIVE%\cscript.exe is already native-arch and Sysnative does not exist inside a native 64-bit process.
 "%SYSNATIVE%\cscript.exe" //nologo "%KB_VBS%" "%SystemRoot%\System32" >nul 2>&1
 set "KB_RC=%errorlevel%"
-del /f /q "%KB_VBS%" >nul 2>&1
+if defined KB_VBS if exist "%KB_VBS%" del /f /q "%KB_VBS%" >nul 2>&1
 endlocal & exit /b %KB_RC%
 
 :install_virtiofs_stack
