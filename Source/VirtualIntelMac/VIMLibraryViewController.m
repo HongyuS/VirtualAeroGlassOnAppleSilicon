@@ -675,8 +675,10 @@ static NSURL *VIMResolveMoveDestinationDirectory(NSURL *chosen) {
     specifications.lineBreakMode=NSLineBreakByTruncatingTail;specifications.toolTip=resources;cell.specifications=specifications;
     // OpenGL desktops keep the SVGA display adapter after setup. Adapter
     // selection is not evidence that those installed Macs still need setup.
-    BOOL continuingSetup=!unavailable&&(machine.preMetalGuest?
-        ![machine.configuration[@"InstallState"]?:@"installed" isEqual:@"installed"]:machine.requiresInstallerDisplay);
+    BOOL continuingSetup=!unavailable&&(
+        [machine.configuration[@"InstallState"] isEqual:@"express-installing"]||
+        (machine.preMetalGuest?
+            ![machine.configuration[@"InstallState"]?:@"installed" isEqual:@"installed"]:machine.requiresInstallerDisplay));
     NSString *action=unavailable?VIMLocalized(@"ui.locate", @"Locate"):(running?VIMLocalized(@"ui.show", @"Show"):(continuingSetup?VIMLocalized(@"library.continue-setup", @"Continue Setup"):VIMLocalized(@"library.start", @"Start")));
     VIMPlayButton *start=[VIMPlayButton new];start.target=self;start.action=@selector(rowStart:);start.controlDiameter=self.compact?40:58;start.glyphScale=1.35;start.tag=row;start.contentTintColor=NSColor.labelColor;
     start.accessibilityLabel=[NSString stringWithFormat:@"%@ %@",action,machine.name];start.toolTip=start.accessibilityLabel;cell.primary=start;

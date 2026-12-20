@@ -62,6 +62,26 @@ typedef NS_ENUM(NSInteger, VIMMetalScalingFilter) {
 /// Invoked when the user drops host files onto the VM display.
 @property(nonatomic, copy, nullable) void (^fileDropHandler)(NSArray<NSURL *> *urls, CGPoint normalizedPoint);
 @property(nonatomic, readonly) BOOL windowVisiblyPresented;
+/// Count of GPU-completed frames presented by this view.
+@property(nonatomic, readonly) NSUInteger completedFrames;
+/// Invoked on the main thread when a new frame completes presentation.
+@property(nonatomic, copy, nullable) void (^framePresentedObserver)(NSUInteger completedFrames);
+/// When YES, all guest keyboard/mouse/scroll/drag input is blocked and host shortcuts stay active.
+@property(nonatomic) BOOL inputLocked;
+/// Optional sub-rect (in view bounds coordinates) used to render a live scaled preview while
+/// keeping this view full-bleed so auto-resize geometry stays untouched. NSZeroRect = full bounds.
+@property(nonatomic) NSRect customPresentationRect;
+/// Corner radius applied to the presentation layer when customPresentationRect is non-empty.
+@property(nonatomic) CGFloat customPresentationCornerRadius;
+/// Smoothly transitions customPresentationRect and corner radius (holding native Linear scaling
+/// until completion to avoid scaler swapchain churn).
+- (void)animateCustomPresentationRect:(NSRect)targetRect
+                         cornerRadius:(CGFloat)cornerRadius
+                             duration:(NSTimeInterval)duration
+                           completion:(nullable void (^)(void))completion;
+/// Computes a lightweight 16x10 downsampled luma hash of the latest visible guest frame for
+/// stall detection. Returns valid=NO when occluded, sleeping, or no frame is available.
+- (void)sampleVisualHashWithCompletion:(void (^)(uint64_t hash, BOOL valid))completion;
 - (void)captureInput;
 - (void)releaseInputCapture;
 - (void)refreshNativeCursor;
