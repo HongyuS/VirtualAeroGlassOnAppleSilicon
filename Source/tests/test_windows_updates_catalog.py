@@ -381,6 +381,8 @@ class TestWindowsUpdatesCatalogAndCache(unittest.TestCase):
                 self.assertIn("-F:Windows*.cab", cmd_txt)
                 self.assertIn("dism.exe", cmd_txt)
                 self.assertIn("Sysnative", cmd_txt)
+                self.assertIn("call :install_one", cmd_txt)
+                self.assertIn('if defined SUB if exist "%SUB%" rd /s /q "%SUB%"', cmd_txt)
                 self.assertNotIn("wusa.exe", cmd_txt.lower())
                 # Compliance red line: ZERO WinFsp or Guest Tools binaries in VAGWindowsUpdates.iso!
                 all_names = [p.name.lower() for p in mnt.mount_point.rglob("*")]

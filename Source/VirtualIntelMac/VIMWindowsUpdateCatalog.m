@@ -1031,26 +1031,37 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         if (![manifestData writeToFile:[updatesDir stringByAppendingPathComponent:@"manifest.json"] options:NSDataWritingAtomic error:error]) return NO;
 
         // Manual Administrator fallback script using expand.exe + dism.exe (never wusa.exe).
+        // Uses flat subroutine (:install_one) with guarded rd /s /q and no parenthesized set+%VAR% expansion.
         NSString *cmdScript =
             @"@echo off\r\n"
-             "setlocal EnableExtensions EnableDelayedExpansion\r\n"
+             "setlocal EnableExtensions\r\n"
              "set \"SYSDIR=%SystemRoot%\\System32\"\r\n"
              "if exist \"%SystemRoot%\\Sysnative\\dism.exe\" set \"SYSDIR=%SystemRoot%\\Sysnative\"\r\n"
              "set \"ROOT=%~dp0\"\r\n"
-             "set \"WORK=%TEMP%\\vag-msu-work\"\r\n"
+             "set \"BASE_TMP=%TEMP%\"\r\n"
+             "if not defined BASE_TMP set \"BASE_TMP=%SystemRoot%\\Temp\"\r\n"
+             "if not defined BASE_TMP set \"BASE_TMP=%SystemDrive%\\Temp\"\r\n"
+             "if not defined BASE_TMP exit /b 1\r\n"
+             "set \"WORK=%BASE_TMP%\\vag-msu-work\"\r\n"
              "if not exist \"%WORK%\" mkdir \"%WORK%\" >nul 2>&1\r\n"
-             "for /f \"delims=\" %%F in ('dir /b /on \"%ROOT%updates\\*.msu\"') do (\r\n"
-             "    echo Installing %%F ...\r\n"
-             "    set \"SUB=%WORK%\\%%~nF\"\r\n"
-             "    if exist \"!SUB!\" rd /s /q \"!SUB!\" >nul 2>&1\r\n"
-             "    mkdir \"!SUB!\" >nul 2>&1\r\n"
-             "    \"%SYSDIR%\\expand.exe\" -F:Windows*.cab \"%ROOT%updates\\%%F\" \"!SUB!\" >nul\r\n"
-             "    for /f \"delims=\" %%C in ('dir /b \"!SUB!\\Windows*.cab\" 2^>nul') do (\r\n"
-             "        \"%SYSDIR%\\dism.exe\" /Online /Add-Package /PackagePath:\"!SUB!\\%%C\" /Quiet /NoRestart\r\n"
-             "    )\r\n"
-             ")\r\n"
+             "for /f \"delims=\" %%F in ('dir /b /on \"%ROOT%updates\\*.msu\"') do call :install_one \"%%F\"\r\n"
              "echo Done. Please restart Windows to finish applying updates.\r\n"
-             "endlocal\r\n";
+             "endlocal\r\n"
+             "exit /b 0\r\n"
+             "\r\n"
+             ":install_one\r\n"
+             "if \"%~1\"==\"\" exit /b 0\r\n"
+             "if \"%~n1\"==\"\" exit /b 0\r\n"
+             "echo Installing %~1 ...\r\n"
+             "set \"SUB=%WORK%\\%~n1\"\r\n"
+             "if defined SUB if exist \"%SUB%\" rd /s /q \"%SUB%\" >nul 2>&1\r\n"
+             "mkdir \"%SUB%\" >nul 2>&1\r\n"
+             "\"%SYSDIR%\\expand.exe\" -F:Windows*.cab \"%ROOT%updates\\%~1\" \"%SUB%\" >nul\r\n"
+             "for /f \"delims=\" %%C in ('dir /b \"%SUB%\\Windows*.cab\" 2^>nul') do (\r\n"
+             "    \"%SYSDIR%\\dism.exe\" /Online /Add-Package /PackagePath:\"%SUB%\\%%C\" /Quiet /NoRestart\r\n"
+             ")\r\n"
+             "if defined SUB if exist \"%SUB%\" rd /s /q \"%SUB%\" >nul 2>&1\r\n"
+             "exit /b 0\r\n";
         if (![cmdScript writeToFile:[tmpDir stringByAppendingPathComponent:@"InstallUpdates.cmd"]
                          atomically:YES encoding:NSASCIIStringEncoding error:error]) return NO;
 
