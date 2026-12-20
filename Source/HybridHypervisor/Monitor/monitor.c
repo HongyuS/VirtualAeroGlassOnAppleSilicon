@@ -6462,6 +6462,9 @@ static void handle_data_abort(bool lower) {
         return;
     }
     if (c->compat && far >= (1ULL << 32)) {
+        // Leaving this block for a single-step re-translation drops any block-scoped
+        // deferred flags or MMX spill held in d28 unless materialized first.
+        rflags_sync_deferred();
         u64 rip = rip_here(c->elr);
         c->elr = translate_here(rip, 0, 0, true);
         return;
@@ -6625,6 +6628,9 @@ static void handle_data_abort(bool lower) {
     u64 gpa = w.gpa & ~0xfffULL;
     u8 pi = gpa < c->ram_size ? page_info[gpa >> 12] : 0;
     if (write && (pi & PI_CODE)) {
+        // Materialize any deferred flags or MMX spill (FDEOPT_MMX_SPILL in d28) before
+        // invalidating the frame and leaving this block for a single-step re-translation.
+        rflags_sync_deferred();
         pool_reclaim();
         // A store to a frame holding translated code. Kill those translations, run the store from a one-off block so that later
         // instructions in the same block see the new bytes, and leave the page writable until code runs from it again.
