@@ -203,21 +203,27 @@ public final class Engine {
                 hostMaxIPA = 36
             }
         }
+        let has40BitIPA = hostMaxIPA >= 40
         let needLargeIPA = ramTop > (56 << 30)
         if needLargeIPA {
             guard #available(macOS 13.0, *) else {
                 throw EngineError.stop("RAM past GPA 56 GB requires macOS 13 or later")
             }
-            guard hostMaxIPA >= 40 else {
+            guard has40BitIPA else {
                 throw EngineError.stop("Host IPA width (\(hostMaxIPA)-bit) cannot map RAM past GPA 56 GB")
             }
+        }
+        if has40BitIPA {
+            // Place private monitor/code-cache IPA at 960 GiB (kPrivIPALarge)
+            // whenever the host supports 40-bit IPA (1 TiB), so high guest RAM
+            // plus 4-8+ GiB 64-bit PCI BAR4 (virtio-gpu hostmem) never collide
+            // with the legacy 36-bit 56 GiB private window (0xE00000000).
             useLargeIPA = true
             privIPA = kPrivIPALarge
         } else {
             useLargeIPA = false
             privIPA = kPrivIPA
         }
-        let has40BitIPA = hostMaxIPA >= 40
         ips40 = has40BitIPA
         try hvCheck("hv_vm_create") {
             if #available(macOS 13.0, *) {
@@ -1284,6 +1290,7 @@ public final class Engine {
     }
 
     public func mapDirect(gpa: UInt64, host: UnsafeMutableRawPointer, bytes: UInt64) -> Bool {
+        guard bytes > 0, gpa &+ bytes > gpa else { return false }
         let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
         if gpa + bytes <= ramTop {
             // A frame must be describable to the monitor, and must not be RAM already.
@@ -1293,7 +1300,8 @@ public final class Engine {
             for frame in stride(from: gpa >> 12, to: (gpa + bytes) >> 12, by: 1) { pageInfo[Int(frame)] |= UInt8(PI_DIRECT) }
             return true
         }
-        guard gpa >= ramTop, bytes > 0, gpa &+ bytes > gpa else { return false }
+        guard gpa >= ramTop else { return false }
+        guard gpa + bytes <= privIPA || gpa >= privIPA + kPrivSize else { return false }
         var slot = -1
         withUnsafePointer(to: &firstContext.pointee.high_direct_end) { ptr in
             ptr.withMemoryRebound(to: UInt64.self, capacity: 4) { ends in

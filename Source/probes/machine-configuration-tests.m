@@ -144,9 +144,11 @@ static void TestMachineValidation(void) {
         @"SSHEnabled":@NO, @"SSHPort":@1024, @"FileSharingEnabled":@0, @"FileSharingPort":@65535,
         @"Description":@"", @"OpticalMedia":@"", @"AdditionalMedia":@[@"", @"/a", @"/b"],
         @"SharedFolders":@[@{@"Name":@"Offline", @"Path":@"/offline", @"ReadOnly":@1}],
+        @"SharedFolderBackend":@"auto",
         @"DisplayMode":@"space", @"DisplayScalingFilter":@"nearest", @"DisplayMetalFXSharpness":@40, @"DisplayFSRSharpness":@50, @"DynamicResolutionEnabled":@0,
         @"AutoDisplayScalingEnabled":@YES, @"AutoFitWidth":@1920, @"AutoFitHeight":@1080,
         @"DisplayRefreshRate":@"60", @"NeptuneBackend":@"d3dmetal",
+        @"WindowsVRAMMiB":@4096,
         @"AudioOutputDevice":@"", @"AudioInputDevice":@"",
         @"AudioEnabled":@1.0, @"RetinaEnabled":@YES, @"ClipboardEnabled":@1,
         @"RelativeMouseRawInput":@YES,
@@ -188,9 +190,16 @@ static void TestMachineValidation(void) {
     CheckSettingValue(windows, @"RelativeMouseRawInput", @NO, YES);
     CheckSettingValue(mac, @"RelativeMouseRawInput", @NO, YES);
     CheckSettingValue(windows, @"GuestToolsFirstRunPromptDismissed", @NO, YES);
+    CheckSettingValue(windows, @"SharedFolderBackend", @"virtiofs", YES);
+    CheckSettingValue(windows, @"SharedFolderBackend", @"webdav", YES);
+    CheckSettingValue(windows, @"WindowsVRAMMiB", @2048, YES);
+    CheckSettingValue(windows, @"WindowsVRAMMiB", @4096, YES);
+    CheckSettingValue(windows, @"WindowsVRAMMiB", @8192, YES);
     NSDictionary *invalid = @{
         @"CPUCount":@[@0, @65, @1.5, @"2"], @"MemoryMiB":@[@1023, @1048577, @4096.5],
         @"WindowsKeyboardMapping":@[@"ctrl", @1, @""],
+        @"SharedFolderBackend":@[@"smb", @"9p", @"", @1],
+        @"WindowsVRAMMiB":@[@0, @1024, @3072, @6144, @16384, @4096.5, @"4096", @YES],
         @"ModernHTTPSEnabled":@[@2, @"true"],
         @"RelativeMouseRawInput":@[@2, @"true", @0.5],
         @"GuestToolsFirstRunPromptDismissed":@[@-1, @"yes"],

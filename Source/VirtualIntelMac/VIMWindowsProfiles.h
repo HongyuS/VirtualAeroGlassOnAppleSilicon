@@ -65,6 +65,7 @@ typedef struct VIMWindowsCapabilities {
     BOOL requiresPrefetchW;         // build >= 8102 (Win8+ x64 PREFETCHW / CMPXCHG16B / LAHF)
     BOOL requiresLegacyModernHTTPS; // 6000 <= build <= 7601 (Vista/Win7 lack default TLS 1.2)
     BOOL supports200PercentHiDPI;   // build >= 9600 (Win8.1/10/11 native 200% / 192 DPI)
+    BOOL hasVirtioFS;               // build >= 7601 (Win7 SP1+ KMDF 1.9 viofs.sys + WinFsp v2.2)
 } VIMWindowsCapabilities;
 
 /// Canonical Windows guest family identifiers, oldest first plus generic fallback.
@@ -501,6 +502,7 @@ NS_INLINE VIMWindowsCapabilities VIMWindowsCapabilitiesForVersion(VIMWindowsNTVe
                                       version.build >= VIMWindowsBuildVistaRTM &&
                                       version.build <= VIMWindowsBuildWin7SP1);
     caps.supports200PercentHiDPI = VIMWindowsVersionAtLeastBuild(version, VIMWindowsBuildWin81HiDPI);
+    caps.hasVirtioFS = VIMWindowsVersionAtLeastBuild(version, VIMWindowsBuildWin7SP1);
     return caps;
 }
 
@@ -706,20 +708,109 @@ NS_INLINE NSString *VIMWindowsGPUModel(NSString * _Nullable guest, NSDictionary 
     return caps.hasWDDM ? @"neptune" : @"vga";
 }
 
-/// Additional QEMU `-global` arguments paired with the active Windows chipset and
-/// display device:
-/// - `pc` (i440FX) + active Neptune (`virtio-vga-gl,hostmem=2G`): expands
-///   `i440FX-pcihost.pci-hole64-size=4G` from QEMU's 2 GiB default so BAR4 (2 GiB)
-///   + BAR2 (16 KiB) have clean 64-bit ACPI `_CRS` headroom (Q35 defaults to 32 GiB).
+/// Requested Windows shared folder backend (`@"auto"`, `@"virtiofs"`, or `@"webdav"`).
+NS_INLINE NSString *VIMWindowsSharedFolderBackend(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    (void)guest;
+    id raw = config[@"SharedFolderBackend"];
+    if ([raw isKindOfClass:NSString.class]) {
+        NSString *val = (NSString *)raw;
+        if ([val isEqual:@"auto"] || [val isEqual:@"virtiofs"] || [val isEqual:@"webdav"]) {
+            return val;
+        }
+    }
+    return @"auto";
+}
+
+/// Whether QEMU should attach the always-on in-process `virtio-fs-pci` device.
+/// Tightened to `build >= 7601` (Win7 SP1+) because Win7 RTM (7600) cannot
+/// install KB4474419 (SHA-2) required by WinFsp.
+NS_INLINE BOOL VIMWindowsShouldAttachVirtioFS(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    if ([NSProcessInfo.processInfo.environment[@"VIM_DISABLE_VIRTIOFS"] isEqual:@"1"]) {
+        return NO;
+    }
+    VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.hasVirtioFS) {
+        return NO;
+    }
+    return ![VIMWindowsSharedFolderBackend(guest, config) isEqual:@"webdav"];
+}
+
+/// Default Windows Neptune VRAM (MiB):
+/// - All 32-bit x86 guests are strictly locked to 2048 MiB (`hostmem=2G`) because
+///   32-bit `viogpu3d.sys` cannot address >= 4 GiB BAR4 (`0xFFFFFFFF` unaligned trap).
+/// - 64-bit guests with >= 8 GiB RAM default to 4096 MiB (`hostmem=4G`);
+///   < 8 GiB RAM default to 2048 MiB (`hostmem=2G`).
+NS_INLINE NSUInteger VIMWindowsDefaultVRAMMiBForMemory(NSString * _Nullable guest,
+                                                       NSDictionary * _Nullable config,
+                                                       NSUInteger memoryMiB) {
+    VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.is64Bit) {
+        return 2048;
+    }
+    return (memoryMiB >= 8192) ? 4096 : 2048;
+}
+
+/// Effective Windows Neptune VRAM (MiB): `2048`, `4096`, or `8192`.
+/// Always enforces 2048 MiB ceiling on 32-bit x86 guests regardless of config/env.
+NS_INLINE NSUInteger VIMWindowsEffectiveVRAMMiB(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.is64Bit) {
+        return 2048;
+    }
+    NSString *envPref = NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_VRAM_MIB"];
+    if (envPref.length) {
+        NSUInteger parsed = 0;
+        if (VIMWindowsParseUnsignedDecimal(envPref, 8192, &parsed) &&
+            (parsed == 2048 || parsed == 4096 || parsed == 8192)) {
+            return parsed;
+        }
+    }
+    NSUInteger configured = 0;
+    if (VIMWindowsExtractIntegerNumber(config[@"WindowsVRAMMiB"], 2048, 8192, &configured) &&
+        (configured == 2048 || configured == 4096 || configured == 8192)) {
+        return configured;
+    }
+    NSUInteger memMiB = 0;
+    if (!VIMWindowsExtractIntegerNumber(config[@"MemoryMiB"], 1024, 1048576, &memMiB)) {
+        memMiB = caps.is64Bit
+            ? (VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin10RS5HV) ? 8192 : 4096)
+            : 3072;
+    }
+    return VIMWindowsDefaultVRAMMiBForMemory(guest, config, memMiB);
+}
+
+/// Returns QEMU `hostmem=` token (`@"2G"`, `@"4G"`, or `@"8G"`).
+NS_INLINE NSString *VIMWindowsHostMemArgument(NSUInteger vramMiB) {
+    NSUInteger gib = (vramMiB == 8192) ? 8 : ((vramMiB == 4096) ? 4 : 2);
+    return [NSString stringWithFormat:@"%luG", (unsigned long)gib];
+}
+
+/// Computes the i440FX (`pc`) 64-bit PCI hole size in GiB (`next_pow2(hostmem) * 2`,
+/// minimum `4G`): `2G -> 4G`, `4G -> 8G`, `8G -> 16G`.
+NS_INLINE NSUInteger VIMWindowsPCIPciHole64GiBForVRAMMiB(NSUInteger vramMiB) {
+    NSUInteger gib = (vramMiB + 1023) / 1024;
+    if (gib < 2) gib = 2;
+    NSUInteger p = 1;
+    while (p < gib) p <<= 1;
+    NSUInteger hole = p << 1;
+    return MAX((NSUInteger)4, hole);
+}
+
+/// Additional QEMU `-global` arguments paired with the active Windows chipset,
+/// display device, and Neptune VRAM size:
+/// - `pc` (i440FX) + active Neptune: dynamically sizes `i440FX-pcihost.pci-hole64-size`
+///   to `4G` (2G VRAM), `8G` (4G VRAM), or `16G` (8G VRAM) so BAR4 + BAR2/virtio-fs
+///   have clean 64-bit ACPI `_CRS` headroom (Q35 defaults to 32 GiB).
 /// - Standard VGA (`-vga std`, non-Neptune and non-`vmware-svga`): sets
-///   `VGA.vgamem_mb=32` so Bochs VBE XDDM (`vagvbe.sys`) has 32 MiB VRAM headroom
-///   up to 4K/HiDPI while keeping BAR0 well inside the 32-bit PCI hole.
-NS_INLINE NSArray<NSString *> *VIMWindowsDisplayGlobalArguments(NSString *chipset,
-                                                                NSString *requestedGPU,
-                                                                BOOL neptuneActive) {
+///   `VGA.vgamem_mb=32` so Bochs VBE XDDM (`vagvbe.sys`) has 32 MiB VRAM headroom.
+NS_INLINE NSArray<NSString *> *VIMWindowsDisplayGlobalArgumentsForVRAM(NSString *chipset,
+                                                                       NSString *requestedGPU,
+                                                                       BOOL neptuneActive,
+                                                                       NSUInteger vramMiB) {
     if (neptuneActive) {
         if ([chipset isEqual:@"pc"]) {
-            return @[@"-global", @"i440FX-pcihost.pci-hole64-size=4G"];
+            NSUInteger holeGiB = VIMWindowsPCIPciHole64GiBForVRAMMiB(vramMiB);
+            return @[@"-global", [NSString stringWithFormat:@"i440FX-pcihost.pci-hole64-size=%luG", (unsigned long)holeGiB]];
         }
         return @[];
     }
@@ -727,6 +818,12 @@ NS_INLINE NSArray<NSString *> *VIMWindowsDisplayGlobalArguments(NSString *chipse
         return @[@"-global", @"VGA.vgamem_mb=32"];
     }
     return @[];
+}
+
+NS_INLINE NSArray<NSString *> *VIMWindowsDisplayGlobalArguments(NSString *chipset,
+                                                                NSString *requestedGPU,
+                                                                BOOL neptuneActive) {
+    return VIMWindowsDisplayGlobalArgumentsForVRAM(chipset, requestedGPU, neptuneActive, 2048);
 }
 
 /// Quotes a single Windows command-line argument according to Microsoft
@@ -1079,6 +1176,8 @@ NS_INLINE NSDictionary<NSString *, id> *VIMWindowsResolvedProfile(NSString * _Nu
     NSUInteger defaultMem = VIMWindowsDefaultMemoryMiB(guest, config);
     NSUInteger defaultCPU = VIMWindowsDefaultCPUCount(guest, config);
     NSUInteger defaultDisk = VIMWindowsDefaultDiskGiB(guest, config);
+    NSUInteger defaultVRAM = VIMWindowsDefaultVRAMMiBForMemory(guest, config, defaultMem);
+    NSUInteger effectiveVRAM = VIMWindowsEffectiveVRAMMiB(guest, config);
     BOOL defaultRetina = VIMWindowsDefaultRetinaEnabled(guest, config);
     BOOL defaultAutoScale = VIMWindowsDefaultAutoDisplayScalingEnabled(guest, config);
     NSString *defaultRefresh = VIMWindowsDefaultDisplayRefreshRate(guest, config);
@@ -1109,6 +1208,8 @@ NS_INLINE NSDictionary<NSString *, id> *VIMWindowsResolvedProfile(NSString * _Nu
         @"HasInboxXHCI": @(caps.hasInboxXHCI),
         @"HasInboxNVMe": @(caps.hasInboxNVMe),
         @"HasWDDM": @(caps.hasWDDM),
+        @"HasVirtioFS": @(caps.hasVirtioFS),
+        @"SharedFolderBackend": VIMWindowsSharedFolderBackend(guest, config),
         @"SupportsQ35": @(caps.supportsQ35),
         @"SupportsOVMF64": @(caps.supportsOVMF64),
         @"SupportsAVX": @(caps.supportsAVX),
@@ -1118,6 +1219,8 @@ NS_INLINE NSDictionary<NSString *, id> *VIMWindowsResolvedProfile(NSString * _Nu
         @"DefaultMemoryMiB": @(defaultMem),
         @"DefaultCPUCount": @(defaultCPU),
         @"DefaultDiskGiB": @(defaultDisk),
+        @"DefaultVRAMMiB": @(defaultVRAM),
+        @"EffectiveVRAMMiB": @(effectiveVRAM),
         @"DefaultRetinaEnabled": @(defaultRetina),
         @"DefaultAutoDisplayScalingEnabled": @(defaultAutoScale),
         @"DefaultDisplayRefreshRate": defaultRefresh,
@@ -1637,16 +1740,21 @@ NS_INLINE NSString *VIMWindowsTimeZoneForIANA(NSString * _Nullable iana, NSStrin
 
 /// Renders an unattended `autounattend.xml` for Vista/Win7/Win8/Win8.1/Win10/Win11
 /// supporting both SeaBIOS MBR and OVMF x64 GPT disk layouts.
-NS_INLINE NSString *VIMWindowsRenderAutounattendXML(NSString *guest,
-                                                    NSString *arch,
-                                                    NSUInteger build,
-                                                    NSInteger imageIndex,
-                                                    NSString * _Nullable editionID,
-                                                    NSString * _Nullable language,
-                                                    NSString *username,
-                                                    NSString * _Nullable password,
-                                                    BOOL uefiGPT,
-                                                    BOOL isServer) {
+/// Renders a Windows Vista..11 `autounattend.xml` answer file.
+/// When `includeExpressHook` is YES, adds the `specialize` `stage-express.cmd`
+/// staging command and `oobeSystem` `FirstLogonCommands` fallback (identical to
+/// `vag-vm-create.py`), staging `express/`, `tools/`, and `updates/` into `%SystemDrive%\vag\`.
+NS_INLINE NSString *VIMWindowsRenderAutounattendXMLWithOptions(NSString *guest,
+                                                               NSString *arch,
+                                                               NSUInteger build,
+                                                               NSInteger imageIndex,
+                                                               NSString * _Nullable editionID,
+                                                               NSString * _Nullable language,
+                                                               NSString *username,
+                                                               NSString * _Nullable password,
+                                                               BOOL uefiGPT,
+                                                               BOOL isServer,
+                                                               BOOL includeExpressHook) {
     NSUInteger effectiveBuild = build ?: VIMWindowsResolveNTVersion(guest, nil).build;
     NSString *xmlArch = [arch isEqual:@"x64"] ? @"amd64" : @"x86";
     NSString *lang = language.length ? language : @"en-US";
@@ -1706,12 +1814,33 @@ NS_INLINE NSString *VIMWindowsRenderAutounattendXML(NSString *guest,
            "</RunSynchronous>"
         : @"";
 
-    NSString *specializeExtra = (effectiveBuild >= 10240)
+    NSMutableArray<NSString *> *specializeCmds = [NSMutableArray array];
+    NSInteger specOrder = 1;
+    if (effectiveBuild >= 10240) {
+        [specializeCmds addObject:[NSString stringWithFormat:
+            @"<RunSynchronousCommand wcm:action=\"add\"><Order>%ld</Order><Description>Offline Local Account OOBE</Description><Path>reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>",
+            (long)specOrder++]];
+    }
+    if (includeExpressHook) {
+        NSString *stagePath = @"cmd /c \"for %d in (D E F G H I J) do @if exist %d:\\VAG_EXPRESS.TAG call %d:\\express\\stage-express.cmd %d:\"";
+        [specializeCmds addObject:[NSString stringWithFormat:
+            @"<RunSynchronousCommand wcm:action=\"add\"><Order>%ld</Order><Description>Stage Virtual Aero Glass Express Post-Install</Description><Path>%@</Path></RunSynchronousCommand>",
+            (long)specOrder++, VIMWindowsEscapeXML(stagePath)]];
+    }
+    NSString *specializeExtra = specializeCmds.count
         ? [NSString stringWithFormat:
            @"\r\n    <component name=\"Microsoft-Windows-Deployment\" processorArchitecture=\"%@\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\r\n"
-            "      <RunSynchronous><RunSynchronousCommand wcm:action=\"add\"><Order>1</Order><Description>Offline Local Account OOBE</Description><Path>reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand></RunSynchronous>\r\n"
-            "    </component>", xmlArch]
+            "      <RunSynchronous>%@</RunSynchronous>\r\n"
+            "    </component>", xmlArch, [specializeCmds componentsJoinedByString:@""]]
         : @"";
+
+    NSString *firstLogonBlock = @"";
+    if (includeExpressHook) {
+        NSString *firstLogonCmd = @"cmd /c \"if exist %SystemDrive%\\vag\\express\\post-install.cmd (call %SystemDrive%\\vag\\express\\post-install.cmd %SystemDrive%\\vag) else (for %d in (D E F G H I J) do @if exist %d:\\VAG_EXPRESS.TAG (mkdir %SystemDrive%\\vag 2>nul & mkdir %SystemDrive%\\vag\\express 2>nul & copy /y %d:\\express\\* %SystemDrive%\\vag\\express\\ >nul & attrib -r %SystemDrive%\\vag\\express\\* >nul 2>&1 & call %SystemDrive%\\vag\\express\\post-install.cmd %d:))\"";
+        firstLogonBlock = [NSString stringWithFormat:
+            @"\r\n      <FirstLogonCommands><SynchronousCommand wcm:action=\"add\"><Order>1</Order><Description>Virtual Aero Glass Express Post-Install</Description><CommandLine>%@</CommandLine></SynchronousCommand></FirstLogonCommands>",
+            VIMWindowsEscapeXML(firstLogonCmd)];
+    }
 
     NSString *escUser = VIMWindowsEscapeXML(safeUser);
     NSString *escPass = VIMWindowsEscapeXML(safePass);
@@ -1748,7 +1877,7 @@ NS_INLINE NSString *VIMWindowsRenderAutounattendXML(NSString *guest,
          "    <component name=\"Microsoft-Windows-Shell-Setup\" processorArchitecture=\"%@\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\r\n"
          "      <OOBE>%@</OOBE>\r\n"
          "      <UserAccounts><LocalAccounts><LocalAccount wcm:action=\"add\"><Name>%@</Name><DisplayName>%@</DisplayName><Group>Administrators</Group><Password><Value>%@</Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>\r\n"
-         "      <AutoLogon><Enabled>true</Enabled><LogonCount>9999999</LogonCount><Username>%@</Username><Password><Value>%@</Value><PlainText>true</PlainText></Password></AutoLogon>\r\n"
+         "      <AutoLogon><Enabled>true</Enabled><LogonCount>9999999</LogonCount><Username>%@</Username><Password><Value>%@</Value><PlainText>true</PlainText></Password></AutoLogon>%@\r\n"
          "    </component>\r\n"
          "  </settings>\r\n"
          "</unattend>\r\n",
@@ -1756,18 +1885,203 @@ NS_INLINE NSString *VIMWindowsRenderAutounattendXML(NSString *guest,
         xmlArch, diskBlock, (long)MAX((NSInteger)1, imageIndex), (long)installPartID, escUser, keyBlock, bypassBlock,
         xmlArch, escTZ, specializeExtra,
         xmlArch, escIn, escLang, escLang, escLang,
-        xmlArch, oobeBody, escUser, escUser, escPass, escUser, escPass];
+        xmlArch, oobeBody, escUser, escUser, escPass, escUser, escPass, firstLogonBlock];
 }
 
-/// Packages `autounattend.xml` into an ISO-9660/Joliet image using `/usr/bin/hdiutil makehybrid`.
-NS_INLINE BOOL VIMWindowsCreateExpressISOFromXML(NSString *xml, NSURL *outputISOURL, NSError * _Nullable * _Nullable error) {
+NS_INLINE NSString *VIMWindowsRenderAutounattendXML(NSString *guest,
+                                                    NSString *arch,
+                                                    NSUInteger build,
+                                                    NSInteger imageIndex,
+                                                    NSString * _Nullable editionID,
+                                                    NSString * _Nullable language,
+                                                    NSString *username,
+                                                    NSString * _Nullable password,
+                                                    BOOL uefiGPT,
+                                                    BOOL isServer) {
+    return VIMWindowsRenderAutounattendXMLWithOptions(guest, arch, build, imageIndex, editionID,
+                                                      language, username, password, uefiGPT, isServer, NO);
+}
+
+/// Resolves the directory containing ExpressInstall batch templates (`stage-express.cmd`,
+/// `post-install.cmd`, `xp-post-install.cmd`) from the app bundle or dev checkout.
+NS_INLINE NSString * _Nullable VIMWindowsExpressTemplatesDirectory(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    NSString *resPath = NSBundle.mainBundle.resourcePath;
+    if (resPath.length) {
+        [candidates addObject:[resPath stringByAppendingPathComponent:@"Support/ExpressInstall"]];
+    }
+    NSString *envDir = NSProcessInfo.processInfo.environment[@"VAG_EXPRESS_TEMPLATES_DIR"];
+    if (envDir.length) {
+        [candidates addObject:envDir];
+    }
+    NSString *cwd = fm.currentDirectoryPath;
+    if (cwd.length) {
+        [candidates addObject:[cwd stringByAppendingPathComponent:@"Source/tools/ExpressInstall"]];
+    }
+    for (NSString *dir in candidates) {
+        if ([fm isReadableFileAtPath:[dir stringByAppendingPathComponent:@"stage-express.cmd"]] &&
+            [fm isReadableFileAtPath:[dir stringByAppendingPathComponent:@"post-install.cmd"]]) {
+            return dir;
+        }
+    }
+    return nil;
+}
+
+/// Unified Express Setup ISO generator (GUI + CLI parity):
+/// Packages `Autounattend.xml`, `VAG_EXPRESS.TAG`, `express/{stage-express.cmd,post-install.cmd,express.cfg}`,
+/// optional `tools/` (copied from `guestToolsISOPath`), and optional `updates/` (short Joliet-safe
+/// `01_KB4490628_<arch>.msu`..`03_KB3140245_<arch>.msu` + `updates/manifest.json`) into `outputISOURL`.
+NS_INLINE BOOL VIMWindowsCreateExpressISO(NSString *xml,
+                                          NSString *guest,
+                                          NSString *arch,
+                                          NSUInteger build,
+                                          NSString * _Nullable username,
+                                          NSString * _Nullable guestToolsISOPath,
+                                          NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates,
+                                          NSString * _Nullable templatesDirOverride,
+                                          NSURL *outputISOURL,
+                                          NSError * _Nullable * _Nullable error) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"vag-express-" stringByAppendingString:NSUUID.UUID.UUIDString]];
     if (![fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:error]) return NO;
     BOOL ok = NO;
+    NSString *mountedToolsDir = nil;
     @try {
-        NSString *xmlPath = [tmpDir stringByAppendingPathComponent:@"autounattend.xml"];
+        NSString *xmlPath = [tmpDir stringByAppendingPathComponent:@"Autounattend.xml"];
         if (![xml writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:error]) return NO;
+
+        NSString *templatesDir = templatesDirOverride.length ? templatesDirOverride : VIMWindowsExpressTemplatesDirectory();
+        if (templatesDir.length) {
+            NSString *expressDir = [tmpDir stringByAppendingPathComponent:@"express"];
+            if (![fm createDirectoryAtPath:expressDir withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+            NSString *tagText = [NSString stringWithFormat:
+                @"Product=VirtualAeroGlassExpress\r\nGuest=%@\r\nArch=%@\r\nBuild=%lu\r\n",
+                guest ?: @"win7", arch ?: @"x64", (unsigned long)build];
+            if (![tagText writeToFile:[tmpDir stringByAppendingPathComponent:@"VAG_EXPRESS.TAG"]
+                           atomically:YES encoding:NSASCIIStringEncoding error:error]) return NO;
+            for (NSString *tpl in @[@"stage-express.cmd", @"post-install.cmd"]) {
+                NSString *src = [templatesDir stringByAppendingPathComponent:tpl];
+                if (![fm isReadableFileAtPath:src]) continue;
+                NSString *content = [NSString stringWithContentsOfFile:src encoding:NSUTF8StringEncoding error:error];
+                if (!content) return NO;
+                content = [content stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+                content = [content stringByReplacingOccurrencesOfString:@"\n" withString:@"\r\n"];
+                if (![content writeToFile:[expressDir stringByAppendingPathComponent:tpl]
+                               atomically:YES encoding:NSUTF8StringEncoding error:error]) return NO;
+            }
+            NSMutableString *cleanUser = [NSMutableString stringWithCapacity:username.length];
+            for (NSUInteger i = 0; i < username.length; i++) {
+                unichar ch = [username characterAtIndex:i];
+                if (ch >= 0x20 && ch < 0x7F && ch != '"' && ch != '\r' && ch != '\n' &&
+                    ch != '&' && ch != '|' && ch != '<' && ch != '>' && ch != '^' && ch != '%' && ch != '!') {
+                    [cleanUser appendFormat:@"%C", ch];
+                }
+            }
+            NSString *trimmedUser = [cleanUser stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            NSString *safeUser = trimmedUser.length ? trimmedUser : @"User";
+            BOOL hasUpdates = stagedUpdates.count > 0;
+            NSString *cfg = [NSString stringWithFormat:
+                @"# Virtual Aero Glass Express Post-Install Configuration\r\n"
+                 "VAG_GUEST=%@\r\n"
+                 "VAG_ARCH=%@\r\n"
+                 "VAG_BUILD=%lu\r\n"
+                 "VAG_GUEST_TOOLS=%@\r\n"
+                 "VAG_WITH_HARNESS=0\r\n"
+                 "VAG_DEV_PROFILE=0\r\n"
+                 "VAG_COMPACT_OS=off\r\n"
+                 "VAG_CLEANUP_DISM=0\r\n"
+                 "VAG_AUTO_REBOOT=1\r\n"
+                 "VAG_HAS_UPDATES=%d\r\n"
+                 "VAG_USERNAME=%@\r\n",
+                guest ?: @"win7", arch ?: @"x64", (unsigned long)build,
+                guestToolsISOPath.length ? @"auto" : @"skip",
+                hasUpdates ? 1 : 0, safeUser];
+            if (![cfg writeToFile:[expressDir stringByAppendingPathComponent:@"express.cfg"]
+                       atomically:YES encoding:NSUTF8StringEncoding error:error]) return NO;
+        }
+
+        if (guestToolsISOPath.length && [fm isReadableFileAtPath:guestToolsISOPath]) {
+            NSString *toolsDest = [tmpDir stringByAppendingPathComponent:@"tools"];
+            BOOL isDir = NO;
+            if ([fm fileExistsAtPath:guestToolsISOPath isDirectory:&isDir] && isDir) {
+                if (![fm copyItemAtPath:guestToolsISOPath toPath:toolsDest error:error]) return NO;
+            } else {
+                mountedToolsDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"vag-gt-mnt-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+                if (![fm createDirectoryAtPath:mountedToolsDir withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+                NSTask *attach = [NSTask new];
+                attach.executableURL = [NSURL fileURLWithPath:@"/usr/bin/hdiutil"];
+                attach.arguments = @[@"attach", @"-readonly", @"-nobrowse", @"-noidme", @"-mountpoint", mountedToolsDir, guestToolsISOPath];
+                attach.standardOutput = [NSPipe pipe];
+                attach.standardError = [NSPipe pipe];
+                if (![attach launchAndReturnError:error]) return NO;
+                [attach waitUntilExit];
+                if (attach.terminationStatus != 0) {
+                    if (error && !*error) {
+                        *error = [NSError errorWithDomain:@"VirtualAeroGlass.Express" code:3
+                                                 userInfo:@{NSLocalizedDescriptionKey: @"Could not mount VirtualAeroGlassTools.iso while building Express Setup media."}];
+                    }
+                    return NO;
+                }
+                if (![fm copyItemAtPath:mountedToolsDir toPath:toolsDest error:error]) return NO;
+            }
+            if ([fm fileExistsAtPath:toolsDest]) {
+                [fm setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:toolsDest error:nil];
+                NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:toolsDest];
+                for (NSString *rel in en) {
+                    NSString *full = [toolsDest stringByAppendingPathComponent:rel];
+                    BOOL subDir = NO;
+                    if ([fm fileExistsAtPath:full isDirectory:&subDir]) {
+                        [fm setAttributes:@{NSFilePosixPermissions: subDir ? @0755 : @0644} ofItemAtPath:full error:nil];
+                    }
+                }
+            }
+        }
+
+        if (stagedUpdates.count > 0) {
+            NSString *updatesDir = [tmpDir stringByAppendingPathComponent:@"updates"];
+            if (![fm createDirectoryAtPath:updatesDir withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+            NSMutableArray<NSDictionary<NSString *, id> *> *manifestEntries = [NSMutableArray arrayWithCapacity:stagedUpdates.count];
+            for (NSDictionary<NSString *, id> *u in stagedUpdates) {
+                NSString *srcPath = [u[@"localPath"] isKindOfClass:NSString.class] ? u[@"localPath"] : @"";
+                NSString *isoName = [u[@"isoFilename"] isKindOfClass:NSString.class] ? u[@"isoFilename"] : @"";
+                NSString *kb = [u[@"kb"] isKindOfClass:NSString.class] ? u[@"kb"] : @"";
+                NSString *sha = [u[@"sha256"] isKindOfClass:NSString.class] ? u[@"sha256"] : @"";
+                NSNumber *orderNum = [u[@"order"] isKindOfClass:NSNumber.class] ? u[@"order"] : @(manifestEntries.count + 1);
+                NSNumber *bytesNum = [u[@"bytes"] isKindOfClass:NSNumber.class] ? u[@"bytes"] : @0;
+                BOOL badIsoName = (!isoName.length || isoName.length > 60 ||
+                                   [isoName isEqualToString:@"."] || [isoName isEqualToString:@".."] ||
+                                   [isoName containsString:@"/"] || [isoName containsString:@"\\"] ||
+                                   [isoName containsString:@".."]);
+                if (!srcPath.length || badIsoName) {
+                    if (error) {
+                        *error = [NSError errorWithDomain:@"VirtualAeroGlass.Express" code:2
+                                                 userInfo:@{NSLocalizedDescriptionKey: @"Invalid staged update metadata or filename violates path/Joliet 60-char safety rules."}];
+                    }
+                    return NO;
+                }
+                NSString *dstFile = [updatesDir stringByAppendingPathComponent:isoName];
+                if (![fm copyItemAtPath:srcPath toPath:dstFile error:error]) return NO;
+                [manifestEntries addObject:@{
+                    @"order": orderNum,
+                    @"kb": kb,
+                    @"isoFilename": isoName,
+                    @"sha256": sha.lowercaseString,
+                    @"bytes": bytesNum,
+                }];
+            }
+            NSDictionary *manifest = @{
+                @"schemaVersion": @1,
+                @"guest": guest ?: @"win7",
+                @"arch": arch ?: @"x64",
+                @"build": @(build),
+                @"updates": manifestEntries,
+            };
+            NSData *manifestData = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:error];
+            if (!manifestData) return NO;
+            if (![manifestData writeToFile:[updatesDir stringByAppendingPathComponent:@"manifest.json"] options:NSDataWritingAtomic error:error]) return NO;
+        }
+
         [fm removeItemAtURL:outputISOURL error:nil];
         NSTask *task = [NSTask new];
         task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/hdiutil"];
@@ -1782,9 +2096,23 @@ NS_INLINE BOOL VIMWindowsCreateExpressISOFromXML(NSString *xml, NSURL *outputISO
             *error = [NSError errorWithDomain:@"VirtualAeroGlass.Express" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not package Express Setup ISO image."}];
         }
     } @finally {
+        if (mountedToolsDir.length) {
+            NSTask *detach = [NSTask new];
+            detach.executableURL = [NSURL fileURLWithPath:@"/usr/bin/hdiutil"];
+            detach.arguments = @[@"detach", @"-force", mountedToolsDir];
+            detach.standardOutput = [NSPipe pipe];
+            detach.standardError = [NSPipe pipe];
+            if ([detach launchAndReturnError:nil]) [detach waitUntilExit];
+            [fm removeItemAtPath:mountedToolsDir error:nil];
+        }
         [fm removeItemAtPath:tmpDir error:nil];
     }
     return ok;
+}
+
+/// Packages `autounattend.xml` into an ISO-9660/Joliet image using `/usr/bin/hdiutil makehybrid`.
+NS_INLINE BOOL VIMWindowsCreateExpressISOFromXML(NSString *xml, NSURL *outputISOURL, NSError * _Nullable * _Nullable error) {
+    return VIMWindowsCreateExpressISO(xml, @"windows", @"x64", 0, nil, nil, nil, @"", outputISOURL, error);
 }
 
 /// Renders a Windows XP/2000 `WINNT.SIF` answer file.

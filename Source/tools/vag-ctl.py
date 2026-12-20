@@ -964,6 +964,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("agent-state", help="Query Windows COM2 guest agent diagnostic state")
     sp.set_defaults(func=lambda a: cmd_simple_action(a, {"Action": "windows-agent-state"}))
 
+    sp = sub.add_parser("virtiofs-stats", help="Query in-process QEMU virtio-fs-pci backend stats via Channel A")
+    sp.add_argument("--reset", action="store_true", help="Reset backend counters after reading")
+    sp.set_defaults(func=lambda a: cmd_simple_action(a, {"Action": "virtiofs-stats", "Reset": bool(a.reset)}))
+
     sp = sub.add_parser("capture", help="Capture Metal framebuffer PNG")
     sp.add_argument("output", help="Destination PNG file path")
     sp.set_defaults(func=cmd_capture)

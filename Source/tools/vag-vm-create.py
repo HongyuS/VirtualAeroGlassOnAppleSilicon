@@ -20,8 +20,11 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import ctypes
 from dataclasses import dataclass
 import datetime
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,6 +36,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import xml.sax.saxutils as xml_escape
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -54,7 +60,11 @@ from vag_iso_inspect import (  # noqa: E402
 
 
 DEFAULT_LIBRARY = Path.home() / "Library" / "Application Support" / "Virtual Aero Glass"
+DEFAULT_UPDATES_CACHE = DEFAULT_LIBRARY / "UpdatesCache"
+DEFAULT_UPDATES_CATALOG = SCRIPT_DIR.parent / "support" / "windows-updates-catalog.json"
 EXPRESS_TEMPLATES_DIR = SCRIPT_DIR / "ExpressInstall"
+ALLOWED_UPDATE_HOSTS = ("download.windowsupdate.com", "update.microsoft.com")
+CATALOG_DOWNLOAD_DIALOG_URL = "https://www.catalog.update.microsoft.com/DownloadDialog.aspx"
 
 # Shared contract constants (aligned with Source/VirtualIntelMac/VIMWindowsProfiles.h)
 VALID_GUESTS = (
@@ -76,6 +86,9 @@ VALID_NETWORK_ADAPTERS = ("rtl8139", "e1000", "e1000e", "e1000-82545em", "virtio
 VALID_AUDIO_DEVICES = ("ac97", "es1370", "usb-audio", "intel-hda", "ich9-intel-hda")
 VALID_WINDOWS_GPUS = ("neptune", "virtio-vga-gl", "vga", "vmware-svga")
 VALID_FIRMWARE_SOURCES = ("seabios", "ovmf-x64")
+VALID_SHARED_FOLDER_BACKENDS = ("auto", "virtiofs", "webdav")
+VALID_VRAM_MIBS = (2048, 4096, 8192)
+VALID_WINDOWS_UPDATES_MODES = ("auto", "require", "offline", "skip")
 
 X86_MAX_MEMORY_MIB_EXCLUSIVE = 3584
 MIN_MEMORY_MIB = 1024
@@ -87,6 +100,7 @@ BUILD_INBOX_E1000 = 5219      # Longhorn post-reset / Vista+ (e1g60 / e1000)
 BUILD_WDDM = 6000             # Vista RTM+ (WDDM 1.0/1.1/1.2/1.3/2.x/3.x)
 BUILD_INBOX_HDA = 6500        # Win7 pre-beta+ clean HDA audio
 BUILD_OOBE_WIRELESS = 7600    # Win7 RTM+ <OOBE><HideWirelessSetupInOOBE>
+BUILD_VIRTIOFS = 7601         # Win7 SP1+ (6.1.7601; Win7 RTM 7600 cannot install KB4474419)
 BUILD_INBOX_E1000E = 8102     # Win8 Developer Preview+ (e1i63x64 / e1000e)
 BUILD_INBOX_XHCI = 8102       # Win8 Developer Preview+ (usbxhci.sys)
 BUILD_SUPPORTS_Q35 = 8102     # Win8 Developer Preview+ x64
@@ -250,6 +264,7 @@ class WindowsCapabilities:
     allows_q35: bool
     supports_q35: bool
     supports_ovmf64: bool
+    has_virtiofs: bool = False
 
 
 @dataclass(frozen=True)
@@ -274,6 +289,8 @@ class WindowsHardwareProfile:
     auto_display_scaling: bool
     display_mode: str
     capabilities: WindowsCapabilities
+    vram_mib: int = 2048
+    shared_folder_backend: str = "auto"
 
 
 def version_at_least_build(nt_version: NTVersion, min_build: int) -> bool:
@@ -297,6 +314,23 @@ def resolve_auto_scaling_filter(
     return "metalfx" if supports_metalfx else "linear"
 
 
+def default_vram_mib(arch: str, memory_mib: int) -> int:
+    """Compute default Windows Neptune VRAM (MiB), isomorphic to VIMWindowsDefaultVRAMMiBForMemory."""
+    if arch.strip().lower() != "x64":
+        return 2048
+    return 4096 if memory_mib >= 8192 else 2048
+
+
+def validate_vram_mib(arch: str, vram_mib: int) -> None:
+    if vram_mib not in VALID_VRAM_MIBS:
+        raise ValueError(f"WindowsVRAMMiB ({vram_mib}) must be one of {', '.join(str(v) for v in VALID_VRAM_MIBS)}")
+    if arch.strip().lower() != "x64" and vram_mib > 2048:
+        raise ValueError(
+            f"32-bit x86 Windows requires WindowsVRAMMiB == 2048 MiB (got {vram_mib} MiB; "
+            "4/8 GB BAR4 exceeds 32-bit physical address space)."
+        )
+
+
 def derive_capabilities(nt_version: NTVersion, arch: str) -> WindowsCapabilities:
     """Derive Windows in-box kernel & driver capabilities continuously from (major, minor, build) + arch."""
     is_64bit = arch.lower() == "x64"
@@ -313,6 +347,7 @@ def derive_capabilities(nt_version: NTVersion, arch: str) -> WindowsCapabilities
         allows_q35=version_at_least_build(nt_version, BUILD_INBOX_AHCI),
         supports_q35=(version_at_least_build(nt_version, BUILD_SUPPORTS_Q35) and is_64bit),
         supports_ovmf64=(version_at_least_build(nt_version, BUILD_SUPPORTS_OVMF64) and is_64bit),
+        has_virtiofs=version_at_least_build(nt_version, BUILD_VIRTIOFS),
     )
 
 
@@ -373,6 +408,7 @@ def default_hardware_profile(
     retina_enabled = caps.supports_200_hidpi
     auto_display_scaling = retina_enabled
     display_mode = "space" if retina_enabled else "scaled"
+    vram_mib = default_vram_mib(a, memory_mib)
 
     return WindowsHardwareProfile(
         guest=g,
@@ -395,6 +431,8 @@ def default_hardware_profile(
         auto_display_scaling=auto_display_scaling,
         display_mode=display_mode,
         capabilities=caps,
+        vram_mib=vram_mib,
+        shared_folder_backend="auto",
     )
 
 
@@ -1280,6 +1318,505 @@ def _copy_tree_writable(src: Path, dst: Path) -> None:
             os.chmod(os.path.join(root, fname), 0o644)
 
 
+# --- Microsoft Update Catalog & Persistent Local Cache (Aligned with VIMWindowsUpdateCatalog.m) ---
+
+
+class UpdateIntegrityError(RuntimeError):
+    """Raised when catalog validation, HTTPS host policy, size, or SHA-256 verification fails."""
+
+
+class UpdateNetworkError(RuntimeError):
+    """Raised when downloading an official Microsoft update fails due to network/HTTP unavailability."""
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdefABCDEF" for c in value)
+
+
+def _is_safe_path_token(value: Any, max_len: int) -> bool:
+    if not isinstance(value, str) or not value or len(value) > max_len:
+        return False
+    if value in (".", "..") or "/" in value or "\\" in value or ".." in value:
+        return False
+    return True
+
+
+def is_allowed_update_url(url: str) -> bool:
+    """Return True iff url is HTTPS on *.download.windowsupdate.com or *.update.microsoft.com with no userinfo."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_UPDATE_HOSTS)
+
+
+def _mark_excluded_from_time_machine(path: Path) -> None:
+    """Best-effort macOS NSURLIsExcludedFromBackupKey xattr on UpdatesCache/ without spawning subprocesses."""
+    if sys.platform != "darwin":
+        return
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.setxattr.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        libc.setxattr.restype = ctypes.c_int
+        payload = plistlib.dumps("com.apple.backupd", fmt=plistlib.FMT_BINARY)
+        libc.setxattr(
+            os.fsencode(path),
+            b"com.apple.metadata:com_apple_backup_excludeItem",
+            payload,
+            len(payload),
+            0,
+            0,
+        )
+    except Exception:
+        pass
+
+
+def resolve_updates_cache_dir(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        cache_dir = override.expanduser().resolve()
+    else:
+        env_dir = os.environ.get("VAG_WINDOWS_UPDATES_DIR", "").strip()
+        if env_dir:
+            cache_dir = Path(env_dir).expanduser().resolve()
+        else:
+            cache_dir = DEFAULT_UPDATES_CACHE
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _mark_excluded_from_time_machine(cache_dir)
+    return cache_dir
+
+
+def resolve_updates_catalog_path(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return override.expanduser().resolve()
+    env_path = os.environ.get("VAG_WINDOWS_UPDATES_CATALOG_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser().resolve()
+    return DEFAULT_UPDATES_CATALOG
+
+
+def load_updates_catalog(catalog_path: Optional[Path] = None) -> Dict[str, Any]:
+    path = resolve_updates_catalog_path(catalog_path)
+    if not path.is_file():
+        raise UpdateIntegrityError(f"Windows update catalog not found: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise UpdateIntegrityError(f"Invalid Windows update catalog JSON at {path}: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise UpdateIntegrityError(f"Malformed Windows update catalog structure at {path}")
+    for entry in data["entries"]:
+        if not isinstance(entry, dict):
+            raise UpdateIntegrityError(f"Malformed catalog entry in {path}")
+        if entry.get("enabled"):
+            kb = entry.get("kb")
+            arch = str(entry.get("arch") or "").lower()
+            filename = entry.get("filename")
+            iso_filename = entry.get("isoFilename")
+            min_b = entry.get("minBuild")
+            max_b = entry.get("maxBuild")
+            order = entry.get("order")
+            nbytes = entry.get("bytes")
+            sha256 = entry.get("sha256")
+            url = str(entry.get("url") or "")
+            if (
+                not _is_safe_path_token(kb, 32)
+                or arch not in VALID_ARCHES
+                or not _is_safe_path_token(filename, 200)
+                or not _is_safe_path_token(iso_filename, 60)
+                or not isinstance(min_b, int)
+                or not isinstance(max_b, int)
+                or min_b <= 0
+                or max_b < min_b
+                or not isinstance(order, int)
+                or order <= 0
+                or not isinstance(nbytes, int)
+                or nbytes <= 0
+                or not _is_valid_sha256_hex(sha256)
+            ):
+                raise UpdateIntegrityError(f"Invalid enabled catalog entry for {kb!r} ({arch!r}) in {path}")
+            if not is_allowed_update_url(url):
+                raise UpdateIntegrityError(f"Disallowed catalog URL for {kb!r}: {url!r}")
+    return data
+
+
+def matching_updates_for_guest(
+    guest: str,
+    arch: str,
+    build: int,
+    catalog_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    catalog = load_updates_catalog(catalog_path)
+    norm_guest = guest.strip().lower()
+    norm_arch = arch.strip().lower()
+    matched: List[Dict[str, Any]] = []
+    for entry in catalog["entries"]:
+        if not entry.get("enabled"):
+            continue
+        if str(entry.get("guest", "")).lower() != norm_guest:
+            continue
+        if str(entry.get("arch", "")).lower() != norm_arch:
+            continue
+        if build < int(entry["minBuild"]) or build > int(entry["maxBuild"]):
+            continue
+        matched.append(dict(entry))
+    matched.sort(key=lambda e: (int(e["order"]), str(e["kb"])))
+    return matched
+
+
+def cached_update_path(entry: Dict[str, Any], cache_dir: Path) -> Path:
+    return cache_dir / str(entry["kb"]) / str(entry["arch"]).lower() / str(entry["filename"])
+
+
+def sha256_file(path: Path, expected_bytes: Optional[int] = None) -> str:
+    st = os.lstat(path)
+    if not os.path.isfile(path) or os.path.islink(path):
+        raise UpdateIntegrityError(f"Update file is not a regular file: {path}")
+    if expected_bytes is not None and expected_bytes > 0 and st.st_size != expected_bytes:
+        raise UpdateIntegrityError(f"Size mismatch for {path.name}: {st.st_size} != {expected_bytes}")
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        while True:
+            chunk = fp.read(262144)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_cached_update(entry: Dict[str, Any], cache_dir: Path) -> Optional[Path]:
+    dst = cached_update_path(entry, cache_dir)
+    if not dst.is_file() or dst.is_symlink():
+        return None
+    try:
+        digest = sha256_file(dst, expected_bytes=int(entry["bytes"]))
+    except (OSError, UpdateIntegrityError):
+        return None
+    if digest != str(entry["sha256"]).lower():
+        return None
+    return dst
+
+
+def _acquire_cache_lock(cache_dir: Path) -> int:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _mark_excluded_from_time_machine(cache_dir)
+    lock_path = cache_dir / ".cache.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _release_cache_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _atomic_store_verified_seed(src: Path, entry: Dict[str, Any], cache_dir: Path) -> Path:
+    dst = cached_update_path(entry, cache_dir)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.parent / f"{entry['filename']}.{os.getpid()}.{uuid.uuid4().hex}.part"
+    expected_bytes = int(entry["bytes"])
+    expected_sha = str(entry["sha256"]).lower()
+    h = hashlib.sha256()
+    copied = 0
+    try:
+        with open(src, "rb") as fin, open(part, "wb") as fout:
+            while True:
+                chunk = fin.read(262144)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > expected_bytes:
+                    raise UpdateIntegrityError(f"Seed file exceeded expected size: {src}")
+                fout.write(chunk)
+                h.update(chunk)
+            fout.flush()
+            os.fsync(fout.fileno())
+        if copied != expected_bytes or h.hexdigest().lower() != expected_sha:
+            raise UpdateIntegrityError(f"Seed file verification failed: {src}")
+        os.chmod(part, 0o644)
+        os.replace(part, dst)
+        return dst
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def import_updates_from_seed_dir(
+    seed_dir: Path,
+    entries: Sequence[Dict[str, Any]],
+    cache_dir: Path,
+) -> int:
+    """Import verified .msu files matching locked bytes+SHA-256 from an explicit read-only seed directory."""
+    if not seed_dir.is_dir() or not entries:
+        return 0
+    wanted_by_size: Dict[int, List[Dict[str, Any]]] = {}
+    for e in entries:
+        if verify_cached_update(e, cache_dir) is None:
+            wanted_by_size.setdefault(int(e["bytes"]), []).append(e)
+    if not wanted_by_size:
+        return 0
+
+    imported = 0
+    lock_fd = _acquire_cache_lock(cache_dir)
+    try:
+        for cand in sorted(seed_dir.rglob("*.msu")):
+            if not cand.is_file() or cand.is_symlink():
+                continue
+            try:
+                sz = cand.stat().st_size
+            except OSError:
+                continue
+            matches = wanted_by_size.get(sz)
+            if not matches:
+                continue
+            try:
+                digest = sha256_file(cand, expected_bytes=sz)
+            except (OSError, UpdateIntegrityError):
+                continue
+            for entry in list(matches):
+                if digest == str(entry["sha256"]).lower():
+                    if verify_cached_update(entry, cache_dir) is None:
+                        _atomic_store_verified_seed(cand, entry, cache_dir)
+                        imported += 1
+                    matches.remove(entry)
+                    break
+    finally:
+        _release_cache_lock(lock_fd)
+    return imported
+
+
+def extract_download_url_from_catalog_dialog_html(
+    html: str,
+    preferred_filename: Optional[str] = None,
+) -> Optional[str]:
+    normalized = html.replace("\\/", "/")
+    first_allowed: Optional[str] = None
+    want_lower = preferred_filename.lower() if preferred_filename else ""
+    for match in re.finditer(r"https://[^\s'\"<>\\]+\.msu", normalized, re.IGNORECASE):
+        cand = match.group(0)
+        if is_allowed_update_url(cand):
+            if first_allowed is None:
+                first_allowed = cand
+            if want_lower:
+                parsed_path = urllib.parse.urlparse(cand).path
+                if Path(parsed_path).name.lower() == want_lower:
+                    return cand
+    return first_allowed
+
+
+class _StrictMicrosoftRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not is_allowed_update_url(resolved):
+            raise UpdateIntegrityError(f"Blocked redirect to disallowed host: {resolved!r}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _lookup_catalog_dialog_url(
+    update_id: str,
+    dialog_url: str,
+    *,
+    preferred_filename: Optional[str] = None,
+    timeout: float = 30.0,
+) -> Optional[str]:
+    if not update_id or not is_allowed_update_url(dialog_url):
+        return None
+    payload = json.dumps([{"size": 0, "languages": "", "uidInfo": update_id, "updateID": update_id}])
+    body = urllib.parse.urlencode({"updateIDs": payload}).encode("utf-8")
+    req = urllib.request.Request(
+        dialog_url,
+        data=body,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "VirtualAeroGlass/1.0",
+        },
+        method="POST",
+    )
+    opener = urllib.request.build_opener(_StrictMicrosoftRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            html = resp.read(512 * 1024).decode("utf-8", errors="replace")
+    except UpdateIntegrityError:
+        raise
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None
+    return extract_download_url_from_catalog_dialog_html(html, preferred_filename=preferred_filename)
+
+
+def _download_single_url_to_cache(url: str, entry: Dict[str, Any], cache_dir: Path, timeout: float) -> Tuple[Optional[Path], int]:
+    if not is_allowed_update_url(url):
+        raise UpdateIntegrityError(f"Refusing download from disallowed URL: {url!r}")
+    dst = cached_update_path(entry, cache_dir)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.parent / f"{entry['filename']}.{os.getpid()}.{uuid.uuid4().hex}.part"
+    expected_bytes = int(entry["bytes"])
+    expected_sha = str(entry["sha256"]).lower()
+    opener = urllib.request.build_opener(_StrictMicrosoftRedirectHandler())
+    req = urllib.request.Request(url, headers={"User-Agent": "VirtualAeroGlass/1.0"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+            if not is_allowed_update_url(final_url):
+                raise UpdateIntegrityError(f"Final redirected URL failed Microsoft HTTPS whitelist: {final_url!r}")
+            cl_hdr = resp.headers.get("Content-Length")
+            if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) != expected_bytes:
+                raise UpdateIntegrityError(
+                    f"Unexpected Content-Length for {entry['kb']}: {cl_hdr} != {expected_bytes}"
+                )
+            h = hashlib.sha256()
+            received = 0
+            with open(part, "wb") as fout:
+                while True:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received > expected_bytes:
+                        raise UpdateIntegrityError(f"Download for {entry['kb']} exceeded expected locked size ({expected_bytes} B)")
+                    fout.write(chunk)
+                    h.update(chunk)
+                fout.flush()
+                os.fsync(fout.fileno())
+            if received != expected_bytes:
+                raise UpdateIntegrityError(
+                    f"Truncated download for {entry['kb']}: got {received} of {expected_bytes} bytes"
+                )
+            actual_sha = h.hexdigest().lower()
+            if actual_sha != expected_sha:
+                raise UpdateIntegrityError(
+                    f"SHA-256 verification failed for {entry['kb']}: got {actual_sha}, expected {expected_sha}"
+                )
+            os.chmod(part, 0o644)
+            lock_fd = _acquire_cache_lock(cache_dir)
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(part, dst)
+            finally:
+                _release_cache_lock(lock_fd)
+            return dst, 200
+    except urllib.error.HTTPError as exc:
+        part.unlink(missing_ok=True)
+        return None, int(exc.code)
+    except UpdateIntegrityError:
+        part.unlink(missing_ok=True)
+        raise
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        part.unlink(missing_ok=True)
+        raise UpdateNetworkError(f"Network error downloading {entry['kb']}: {exc}") from exc
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def ensure_updates_staged(
+    *,
+    guest: str,
+    arch: str,
+    build: int,
+    mode: str = "auto",
+    cache_dir: Optional[Path] = None,
+    seed_dir: Optional[Path] = None,
+    catalog_path: Optional[Path] = None,
+    timeout: float = 120.0,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Resolve, verify, and (if allowed) download official Microsoft updates for (guest, arch, build)."""
+    if mode not in VALID_WINDOWS_UPDATES_MODES:
+        raise ValueError(f"Unsupported --windows-updates mode: {mode!r}")
+    if mode == "skip":
+        return [], {"mode": "skip", "status": "skipped", "bundled_count": 0}
+
+    catalog = load_updates_catalog(catalog_path)
+    entries = matching_updates_for_guest(guest, arch, build, catalog_path=catalog_path)
+    if not entries:
+        return [], {"mode": mode, "status": "not-applicable", "bundled_count": 0}
+
+    resolved_cache = resolve_updates_cache_dir(cache_dir)
+    dialog_url = str(catalog.get("downloadDialogURL") or CATALOG_DOWNLOAD_DIALOG_URL)
+
+    # Check explicit read-only seed directory (--updates-seed-dir or VAG_WIN7_UPDATES_DIR).
+    # NEVER silently scan ~/Downloads (macOS TCC policy).
+    explicit_seed: Optional[Path] = None
+    if seed_dir is not None:
+        explicit_seed = seed_dir.expanduser().resolve()
+    else:
+        env_seed = os.environ.get("VAG_WIN7_UPDATES_DIR", "").strip()
+        if env_seed:
+            explicit_seed = Path(env_seed).expanduser().resolve()
+    imported_from_seed = 0
+    if explicit_seed is not None and explicit_seed.is_dir():
+        imported_from_seed = import_updates_from_seed_dir(explicit_seed, entries, resolved_cache)
+
+    staged: List[Dict[str, Any]] = []
+    downloaded_kbs: List[str] = []
+    missing_kbs: List[str] = []
+
+    # Download missing entries to unique .part files WITHOUT holding .cache.lock across network I/O;
+    # _download_single_url_to_cache acquires .cache.lock narrowly during atomic os.replace() commit.
+    for entry in entries:
+        verified = verify_cached_update(entry, resolved_cache)
+        if verified is None:
+            if mode == "offline":
+                missing_kbs.append(str(entry["kb"]))
+                continue
+            path_out, status = _download_single_url_to_cache(str(entry["url"]), entry, resolved_cache, timeout)
+            if path_out is None and status in (404, 410):
+                fallback_url = _lookup_catalog_dialog_url(
+                    str(entry.get("updateId") or ""),
+                    dialog_url,
+                    preferred_filename=str(entry.get("filename") or ""),
+                    timeout=min(30.0, timeout),
+                )
+                if fallback_url:
+                    path_out, status = _download_single_url_to_cache(fallback_url, entry, resolved_cache, timeout)
+            if path_out is None:
+                raise UpdateNetworkError(
+                    f"Microsoft Update Catalog returned HTTP {status} for {entry['kb']} ({entry['arch']})"
+                )
+            verified = path_out
+            downloaded_kbs.append(str(entry["kb"]))
+        staged.append(
+            {
+                "order": int(entry["order"]),
+                "kb": str(entry["kb"]),
+                "isoFilename": str(entry["isoFilename"]),
+                "sha256": str(entry["sha256"]).lower(),
+                "bytes": int(entry["bytes"]),
+                "localPath": str(verified),
+            }
+        )
+
+    if missing_kbs:
+        raise UpdateNetworkError(
+            f"Offline updates cache at {resolved_cache} is missing required updates: {', '.join(missing_kbs)}"
+        )
+
+    return staged, {
+        "mode": mode,
+        "status": "downloaded" if downloaded_kbs else "cached",
+        "cache_dir": str(resolved_cache),
+        "imported_from_seed": imported_from_seed,
+        "downloaded_kbs": downloaded_kbs,
+        "bundled_count": len(staged),
+        "kbs": [u["kb"] for u in staged],
+    }
+
+
 def build_express_setup_iso(
     *,
     output_iso: Path,
@@ -1298,6 +1835,7 @@ def build_express_setup_iso(
     auto_reboot: bool,
     username: str = "",
     password: str = "",
+    staged_updates: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Build State/VAGExpressSetup.iso atomically via macOS hdiutil makehybrid -iso -joliet."""
     with tempfile.TemporaryDirectory(prefix="vag-express-stage-") as td:
@@ -1327,6 +1865,7 @@ def build_express_setup_iso(
             _write_crlf_ascii(express_dir / tpl_name, tpl_path.read_text(encoding="ascii"))
 
         tools_flag = "skip" if guest_tools_mode == "skip" else ("nodriver" if guest_tools_mode == "nodriver" else "auto")
+        has_updates = bool(staged_updates)
         cfg_lines = [
             "# Virtual Aero Glass Express Post-Install Configuration",
             f"VAG_GUEST={guest}",
@@ -1338,6 +1877,7 @@ def build_express_setup_iso(
             f"VAG_COMPACT_OS={compact_os}",
             f"VAG_CLEANUP_DISM={'1' if cleanup_dism else '0'}",
             f"VAG_AUTO_REBOOT={'1' if auto_reboot else '0'}",
+            f"VAG_HAS_UPDATES={'1' if has_updates else '0'}",
         ]
         if username:
             cfg_lines.append(f"VAG_USERNAME={sanitize_ascii_field(username, 'User')}")
@@ -1369,6 +1909,44 @@ def build_express_setup_iso(
                 raise FileNotFoundError(f"Harness directory not found: {harness_dir}")
             _copy_tree_writable(harness_dir, stage / "harness")
             bundled_harness = True
+
+        bundled_updates = 0
+        if staged_updates:
+            updates_dir = stage / "updates"
+            updates_dir.mkdir(parents=True, exist_ok=True)
+            manifest_entries: List[Dict[str, Any]] = []
+            for idx, item in enumerate(staged_updates, start=1):
+                src_path = Path(str(item["localPath"]))
+                iso_name = str(item["isoFilename"])
+                if not _is_safe_path_token(iso_name, 60):
+                    raise UpdateIntegrityError(
+                        f"Update ISO filename {iso_name!r} is unsafe or exceeds Joliet 60-char safe limit"
+                    )
+                if not src_path.is_file():
+                    raise FileNotFoundError(f"Staged update file not found: {src_path}")
+                dst_file = updates_dir / iso_name
+                shutil.copy2(src_path, dst_file)
+                os.chmod(dst_file, 0o644)
+                manifest_entries.append(
+                    {
+                        "order": int(item.get("order", idx)),
+                        "kb": str(item.get("kb", "")),
+                        "isoFilename": iso_name,
+                        "sha256": str(item.get("sha256", "")).lower(),
+                        "bytes": int(item.get("bytes", dst_file.stat().st_size)),
+                    }
+                )
+                bundled_updates += 1
+            manifest_obj = {
+                "schemaVersion": 1,
+                "guest": guest,
+                "arch": arch,
+                "build": int(build) if build.isdigit() else 0,
+                "updates": manifest_entries,
+            }
+            (updates_dir / "manifest.json").write_text(
+                json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8"
+            )
 
         output_iso.parent.mkdir(parents=True, exist_ok=True)
         tmp_iso = output_iso.parent / f".{output_iso.name}.{os.getpid()}.tmp.iso"
@@ -1403,6 +1981,7 @@ def build_express_setup_iso(
         "bundled_tools": bundled_tools,
         "bundled_drivers": bundled_drivers,
         "bundled_harness": bundled_harness,
+        "bundled_updates": bundled_updates,
     }
 
 
@@ -1488,6 +2067,8 @@ def _create_machine_plist(
         "NetworkAdapter": profile.network_adapter,
         "AudioDevice": profile.audio_device,
         "WindowsGPU": profile.windows_gpu,
+        "WindowsVRAMMiB": profile.vram_mib,
+        "SharedFolderBackend": profile.shared_folder_backend,
         "FirmwareSource": profile.firmware_source,
         "CPUCount": profile.cpu_count,
         "MemoryMiB": profile.memory_mib,
@@ -1650,6 +2231,17 @@ def create_vm_from_args(
     auto_display_scaling = retina_enabled if retina_override is not None else base_prof.auto_display_scaling
     display_mode = "space" if retina_enabled else "scaled"
 
+    vram_override = getattr(args, "vram_mib", None)
+    vram_mib = int(vram_override) if vram_override is not None else default_vram_mib(arch, memory_mib)
+    validate_vram_mib(arch, vram_mib)
+
+    shared_folder_backend = getattr(args, "shared_folder_backend", None) or "auto"
+    if shared_folder_backend not in VALID_SHARED_FOLDER_BACKENDS:
+        raise ValueError(
+            f"Unsupported SharedFolderBackend {shared_folder_backend!r} "
+            f"(valid: {', '.join(VALID_SHARED_FOLDER_BACKENDS)})"
+        )
+
     profile = WindowsHardwareProfile(
         guest=guest,
         arch=arch,
@@ -1671,6 +2263,8 @@ def create_vm_from_args(
         auto_display_scaling=auto_display_scaling,
         display_mode=display_mode,
         capabilities=caps,
+        vram_mib=vram_mib,
+        shared_folder_backend=shared_folder_backend,
     )
 
     library = args.library.expanduser().resolve()
@@ -1810,6 +2404,34 @@ def create_vm_from_args(
                     "win11_labconfig_bypass": version_at_least_build(profile.nt_version, BUILD_WIN11_MIN),
                 }
 
+            updates_mode = getattr(args, "windows_updates", "auto") or "auto"
+            staged_updates: List[Dict[str, Any]] = []
+            try:
+                staged_updates, updates_meta = ensure_updates_staged(
+                    guest=guest,
+                    arch=arch,
+                    build=profile.nt_version.build,
+                    mode=updates_mode,
+                    cache_dir=getattr(args, "updates_cache_dir", None),
+                    seed_dir=getattr(args, "updates_seed_dir", None),
+                    catalog_path=getattr(args, "updates_catalog", None),
+                )
+            except UpdateNetworkError as exc:
+                if updates_mode != "auto":
+                    raise
+                advisories.append(
+                    f"Windows updates could not be staged ({exc}); continuing without bundled updates "
+                    "(shared folders will fall back to WebDAV until updates are installed)."
+                )
+                print(f"warning: {exc}", file=sys.stderr)
+                updates_meta = {
+                    "mode": updates_mode,
+                    "status": "offline-fallback",
+                    "error": str(exc),
+                    "bundled_count": 0,
+                }
+            express_meta["windows_updates"] = updates_meta
+
             iso_out = stage / "State" / "VAGExpressSetup.iso"
             iso_info = build_express_setup_iso(
                 output_iso=iso_out,
@@ -1828,6 +2450,7 @@ def create_vm_from_args(
                 auto_reboot=not args.no_auto_reboot,
                 username=username,
                 password=password,
+                staged_updates=staged_updates,
             )
             express_iso_rel = "State/VAGExpressSetup.iso"
             express_meta["express_iso"] = {
@@ -2010,9 +2633,15 @@ def cmd_batch(args: argparse.Namespace) -> int:
             network=None,
             audio=None,
             gpu=None,
+            vram_mib=None,
+            shared_folder_backend=None,
             firmware=None,
             driver_dir=None,
             guest_tools=args.guest_tools,
+            windows_updates=getattr(args, "windows_updates", "auto"),
+            updates_cache_dir=getattr(args, "updates_cache_dir", None),
+            updates_seed_dir=getattr(args, "updates_seed_dir", None),
+            updates_catalog=getattr(args, "updates_catalog", None),
             with_harness=args.with_harness,
             harness_dir=args.harness_dir,
             compact_os=args.compact_os,
@@ -2395,6 +3024,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--network", choices=VALID_NETWORK_ADAPTERS, default=None, help="NetworkAdapter override")
     p_cr.add_argument("--audio", choices=VALID_AUDIO_DEVICES, default=None, help="AudioDevice override")
     p_cr.add_argument("--gpu", choices=VALID_WINDOWS_GPUS, default=None, help="WindowsGPU override")
+    p_cr.add_argument(
+        "--vram-mib",
+        type=int,
+        choices=VALID_VRAM_MIBS,
+        default=None,
+        help="Neptune WindowsVRAMMiB override (2048, 4096, 8192; 32-bit x86 strictly locked to 2048)",
+    )
+    p_cr.add_argument(
+        "--shared-folder-backend",
+        choices=VALID_SHARED_FOLDER_BACKENDS,
+        default=None,
+        help="SharedFolderBackend override (auto, virtiofs, webdav)",
+    )
     p_cr.add_argument("--firmware", choices=VALID_FIRMWARE_SOURCES, default=None, help="FirmwareSource override")
     p_cr.add_argument("--retina", dest="retina", action="store_true", default=None, help="Force RetinaEnabled=True (overrides era default)")
     p_cr.add_argument("--no-retina", dest="retina", action="store_false", help="Force RetinaEnabled=False (overrides era default)")
@@ -2404,6 +3046,30 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default="auto",
         help="Guest Tools mode: auto, nodriver, skip, or path to VirtualAeroGlassTools.iso/dir",
+    )
+    p_cr.add_argument(
+        "--windows-updates",
+        choices=VALID_WINDOWS_UPDATES_MODES,
+        default="auto",
+        help="Official Microsoft updates policy for Express Setup (auto, require, offline, skip)",
+    )
+    p_cr.add_argument(
+        "--updates-cache-dir",
+        type=Path,
+        default=None,
+        help="Override persistent Windows UpdatesCache directory (default: ~/Library/Application Support/Virtual Aero Glass/UpdatesCache)",
+    )
+    p_cr.add_argument(
+        "--updates-seed-dir",
+        type=Path,
+        default=None,
+        help="Optional explicit read-only directory containing verified .msu seed files (or set VAG_WIN7_UPDATES_DIR)",
+    )
+    p_cr.add_argument(
+        "--updates-catalog",
+        type=Path,
+        default=None,
+        help="Override path to windows-updates-catalog.json",
     )
     p_cr.add_argument("--with-harness", action="store_true", help="Enable dev harness flag in post-install")
     p_cr.add_argument("--harness-dir", type=Path, default=None, help="Optional harness directory to bundle")
@@ -2440,6 +3106,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ba.add_argument("--timezone", type=str, default=None)
     p_ba.add_argument("--add-us-keyboard", action="store_true")
     p_ba.add_argument("--guest-tools", type=str, default="auto")
+    p_ba.add_argument("--windows-updates", choices=VALID_WINDOWS_UPDATES_MODES, default="auto")
+    p_ba.add_argument("--updates-cache-dir", type=Path, default=None)
+    p_ba.add_argument("--updates-seed-dir", type=Path, default=None)
+    p_ba.add_argument("--updates-catalog", type=Path, default=None)
     p_ba.add_argument("--with-harness", action="store_true")
     p_ba.add_argument("--harness-dir", type=Path, default=None)
     p_ba.add_argument("--compact-os", choices=("off", "always"), default="off")

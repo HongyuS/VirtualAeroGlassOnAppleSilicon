@@ -82,6 +82,13 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
                 for (id item in value) if (!ValidSharedFolder(item)) return NO;
                 return YES;
             },
+            @"SharedFolderBackend": SettingChoice(@[@"auto", @"virtiofs", @"webdav"]),
+            @"WindowsVRAMMiB": ^BOOL(id value, NSString *guest) {
+                (void)guest;
+                NSUInteger v = 0;
+                return VIMWindowsExtractIntegerNumber(value, 2048, 8192, &v) &&
+                       (v == 2048 || v == 4096 || v == 8192);
+            },
             @"DisplayMode": SettingChoice(@[@"retina", @"scaled", @"space"]),
             @"DisplayScalingFilter": SettingChoice(@[@"auto", @"linear", @"nearest", @"metalfx", @"fsr1"]),
             @"DisplayMetalFXSharpness": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 100); },

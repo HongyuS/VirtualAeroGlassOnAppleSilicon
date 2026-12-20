@@ -6,8 +6,46 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		048FCBC1307E95CF00AECB5D /* windows-updates-catalog.json in Copy Support Catalog */ = {isa = PBXBuildFile; fileRef = 048FCBB1307E95CF00AECB5D /* windows-updates-catalog.json */; };
+		048FCBC2307E95CF00AECB5D /* stage-express.cmd in Copy Express Templates */ = {isa = PBXBuildFile; fileRef = 048FCBB2307E95CF00AECB5D /* stage-express.cmd */; };
+		048FCBC3307E95CF00AECB5D /* post-install.cmd in Copy Express Templates */ = {isa = PBXBuildFile; fileRef = 048FCBB3307E95CF00AECB5D /* post-install.cmd */; };
+		048FCBC4307E95CF00AECB5D /* xp-post-install.cmd in Copy Express Templates */ = {isa = PBXBuildFile; fileRef = 048FCBB4307E95CF00AECB5D /* xp-post-install.cmd */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		048FCBD1307E95CF00AECB5D /* Copy Support Catalog */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Support;
+			dstSubfolderSpec = 7;
+			files = (
+				048FCBC1307E95CF00AECB5D /* windows-updates-catalog.json in Copy Support Catalog */,
+			);
+			name = "Copy Support Catalog";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		048FCBD2307E95CF00AECB5D /* Copy Express Templates */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Support/ExpressInstall;
+			dstSubfolderSpec = 7;
+			files = (
+				048FCBC2307E95CF00AECB5D /* stage-express.cmd in Copy Express Templates */,
+				048FCBC3307E95CF00AECB5D /* post-install.cmd in Copy Express Templates */,
+				048FCBC4307E95CF00AECB5D /* xp-post-install.cmd in Copy Express Templates */,
+			);
+			name = "Copy Express Templates";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
 		048FCBA1307E95CF00AECB5D /* Virtual Aero Glass.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Virtual Aero Glass.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		048FCBB1307E95CF00AECB5D /* windows-updates-catalog.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = "windows-updates-catalog.json"; path = "support/windows-updates-catalog.json"; sourceTree = "<group>"; };
+		048FCBB2307E95CF00AECB5D /* stage-express.cmd */ = {isa = PBXFileReference; lastKnownFileType = text; name = "stage-express.cmd"; path = "tools/ExpressInstall/stage-express.cmd"; sourceTree = "<group>"; };
+		048FCBB3307E95CF00AECB5D /* post-install.cmd */ = {isa = PBXFileReference; lastKnownFileType = text; name = "post-install.cmd"; path = "tools/ExpressInstall/post-install.cmd"; sourceTree = "<group>"; };
+		048FCBB4307E95CF00AECB5D /* xp-post-install.cmd */ = {isa = PBXFileReference; lastKnownFileType = text; name = "xp-post-install.cmd"; path = "tools/ExpressInstall/xp-post-install.cmd"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -37,6 +75,10 @@
 			children = (
 				048FCBA3307E95CF00AECB5D /* VirtualIntelMac */,
 				DAD3DDBA1122000000000002 /* HybridHypervisor */,
+				048FCBB1307E95CF00AECB5D /* windows-updates-catalog.json */,
+				048FCBB2307E95CF00AECB5D /* stage-express.cmd */,
+				048FCBB3307E95CF00AECB5D /* post-install.cmd */,
+				048FCBB4307E95CF00AECB5D /* xp-post-install.cmd */,
 				048FCBA2307E95CF00AECB5D /* Products */,
 			);
 			sourceTree = "<group>";
@@ -59,6 +101,8 @@
 				048FCB9D307E95CF00AECB5D /* Sources */,
 				048FCB9E307E95CF00AECB5D /* Frameworks */,
 				048FCB9F307E95CF00AECB5D /* Resources */,
+				048FCBD1307E95CF00AECB5D /* Copy Support Catalog */,
+				048FCBD2307E95CF00AECB5D /* Copy Express Templates */,
 			);
 			buildRules = (
 			);

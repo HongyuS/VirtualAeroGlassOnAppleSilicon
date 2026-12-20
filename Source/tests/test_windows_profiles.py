@@ -513,6 +513,45 @@ int main(int argc, const char *argv[]) {
             EXPECT([VIMDefaultDisplayRefreshRate(cOmit) isEqual:@"auto"], "VIMDefaultDisplayRefreshRate auto on Win8.1+");
         }
 
+        // 8c. VirtIO-FS capability gate (build >= 7601) + 4/8 GB VRAM & i440FX pci-hole64-size scaling.
+        EXPECT(!VIMWindowsCapabilitiesForConfiguration(@"winxp", @{}).hasVirtioFS, "WinXP lacks VirtIO-FS");
+        EXPECT(!VIMWindowsCapabilitiesForConfiguration(@"vista", @{}).hasVirtioFS, "Vista lacks VirtIO-FS");
+        EXPECT(!VIMWindowsCapabilitiesForConfiguration(@"win7", @{@"GuestBuild": @"7600"}).hasVirtioFS, "Win7 RTM 7600 lacks VirtIO-FS");
+        EXPECT(VIMWindowsCapabilitiesForConfiguration(@"win7", @{@"GuestBuild": @"7601"}).hasVirtioFS, "Win7 SP1 7601 supports VirtIO-FS");
+        EXPECT(VIMWindowsCapabilitiesForConfiguration(@"win8", @{}).hasVirtioFS, "Win8 supports VirtIO-FS");
+        EXPECT(VIMWindowsCapabilitiesForConfiguration(@"win81", @{}).hasVirtioFS, "Win8.1 supports VirtIO-FS");
+        EXPECT(VIMWindowsCapabilitiesForConfiguration(@"win10", @{}).hasVirtioFS, "Win10 supports VirtIO-FS");
+        EXPECT(VIMWindowsCapabilitiesForConfiguration(@"win11", @{}).hasVirtioFS, "Win11 supports VirtIO-FS");
+
+        EXPECT(VIMWindowsShouldAttachVirtioFS(@"win7", @{@"GuestBuild": @"7601"}), "Win7 SP1 auto attaches VirtIO-FS");
+        EXPECT(VIMWindowsShouldAttachVirtioFS(@"win7", @{@"GuestBuild": @"7601", @"SharedFolderBackend": @"virtiofs"}), "Win7 SP1 virtiofs attaches");
+        EXPECT(!VIMWindowsShouldAttachVirtioFS(@"win7", @{@"GuestBuild": @"7601", @"SharedFolderBackend": @"webdav"}), "Win7 SP1 webdav disables VirtIO-FS");
+        EXPECT(!VIMWindowsShouldAttachVirtioFS(@"win7", @{@"GuestBuild": @"7600", @"SharedFolderBackend": @"virtiofs"}), "Win7 RTM 7600 never attaches VirtIO-FS");
+        EXPECT(!VIMWindowsShouldAttachVirtioFS(@"vista", @{@"SharedFolderBackend": @"virtiofs"}), "Vista never attaches VirtIO-FS");
+
+        // VRAM scaling + strict 32-bit x86 2048 MiB ceiling.
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x86", @"MemoryMiB": @3072, @"WindowsVRAMMiB": @8192}) == 2048, "x86 VRAM locked at 2048");
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win10", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @4096}) == 2048, "Win10 x86 VRAM locked at 2048");
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}) == 2048, "x64 4G RAM defaults 2048 VRAM");
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @8192}) == 4096, "x64 8G RAM defaults 4096 VRAM");
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096, @"WindowsVRAMMiB": @8192}) == 8192, "x64 explicit 8192 VRAM honored");
+        EXPECT([VIMWindowsHostMemArgument(2048) isEqual:@"2G"], "hostmem 2G");
+        EXPECT([VIMWindowsHostMemArgument(4096) isEqual:@"4G"], "hostmem 4G");
+        EXPECT([VIMWindowsHostMemArgument(8192) isEqual:@"8G"], "hostmem 8G");
+        NSArray *g2 = @[@"-global", @"i440FX-pcihost.pci-hole64-size=4G"];
+        NSArray *g4 = @[@"-global", @"i440FX-pcihost.pci-hole64-size=8G"];
+        NSArray *g8 = @[@"-global", @"i440FX-pcihost.pci-hole64-size=16G"];
+        EXPECT([VIMWindowsDisplayGlobalArgumentsForVRAM(@"pc", @"neptune", YES, 2048) isEqual:g2], "pc 2G -> hole64=4G");
+        EXPECT([VIMWindowsDisplayGlobalArgumentsForVRAM(@"pc", @"neptune", YES, 4096) isEqual:g4], "pc 4G -> hole64=8G");
+        EXPECT([VIMWindowsDisplayGlobalArgumentsForVRAM(@"pc", @"neptune", YES, 8192) isEqual:g8], "pc 8G -> hole64=16G");
+        EXPECT([VIMWindowsDisplayGlobalArgumentsForVRAM(@"q35", @"neptune", YES, 8192) isEqual:@[]], "q35 needs no hole64 override");
+
+        // Unified GUI Express ISO generator (stage-express.cmd + post-install.cmd hooks).
+        NSString *hookXML = VIMWindowsRenderAutounattendXMLWithOptions(
+            @"win7", @"x64", 7601, 4, @"Ultimate", @"en-US", @"User", @"", NO, NO, YES);
+        EXPECT([hookXML containsString:@"stage-express.cmd"], "Express hook XML stages stage-express.cmd in specialize");
+        EXPECT([hookXML containsString:@"post-install.cmd"], "Express hook XML runs post-install.cmd on first logon");
+
         // 9. Dump QEMU dry-run fixture arguments when requested.
         if (argc >= 2 && strcmp(argv[1], "--dump-qemu") == 0) {
             NSDictionary *win11Cfg = @{@"GuestArch": @"x64", @"GuestVersion": @"10.0.26100"};
@@ -900,7 +939,7 @@ class WindowsProfilesTests(unittest.TestCase):
 
     def test_session_dev_rpc_channel_a_wiring(self):
         session_m = (VIM_DIR / "VIMSession.m").read_text()
-        self.assertIn("VIMWindowsDisplayGlobalArguments(winChipset,requestedWindowsGPU,windowsNeptuneGPU)", session_m)
+        self.assertIn("VIMWindowsDisplayGlobalArgumentsForVRAM(winChipset,requestedWindowsGPU,windowsNeptuneGPU,winVRAMMiB)", session_m)
         self.assertIn("VIMWindowsSystemDiskBootIndex(winFirmware)", session_m)
         self.assertIn("VIMWindowsCDROMBootIndex(winFirmware)", session_m)
         self.assertIn("VIMWindowsSystemDiskDeviceArgumentsWithBootIndex(winChipset,winStorageBus,@\"system\",winSystemBootIndex)", session_m)
@@ -914,9 +953,227 @@ class WindowsProfilesTests(unittest.TestCase):
             "windows-stage-http",
             "windows-query-events",
             "windows-install-driver",
+            "virtiofs-stats",
         ):
             self.assertIn(f'@"{action}"', session_m)
+        for token in (
+            "virtio-fs-pci,id=vag_virtiofs0",
+            "virtiofs-update-shares",
+            "query-virtiofs-stats",
+            "hostmem=%@",
+            "VirtioFSState",
+            "SharedFolderTransport",
+            "WindowsVRAMMiB",
+            "PendingGuestToolsVirtioFsInstall",
+        ):
+            self.assertIn(token, session_m)
         self.assertIn("PrivateInput is not supported for Windows Dev Harness exec.", session_m)
+
+    def test_com2_virtiofs_and_install_updates_protocol(self):
+        probe_src = r'''
+#import <Cocoa/Cocoa.h>
+#import "VIMWindowsGuestAgent.h"
+
+#define EXPECT(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        return 1; \
+    } \
+} while (0)
+
+static BOOL spinUntil(NSTimeInterval timeoutSec, BOOL (^pred)(void)) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
+    while (!pred() && [deadline timeIntervalSinceNow] > 0) {
+        [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode
+                            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+    return pred();
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        if (argc < 2) return 2;
+        NSString *sockPath = [NSString stringWithUTF8String:argv[1]];
+        VIMWindowsGuestAgent *agent = [VIMWindowsGuestAgent new];
+        NSError *err = nil;
+        EXPECT([agent startWithSocketPath:sockPath error:&err], "startWithSocketPath succeeds");
+        EXPECT(spinUntil(5.0, ^BOOL { return agent.isConnected; }), "agent connects and receives hello");
+
+        EXPECT([agent.virtioFsState isEqualToString:@"idle"], "hello virtioFsState=idle parsed");
+        EXPECT(agent.virtioFsShareCount == 0, "hello virtioFsShareCount=0 parsed");
+        EXPECT(agent.guestKB4490628Present, "hello kb4490628Present=true parsed");
+        EXPECT(!agent.guestKB4474419Present, "hello kb4474419Present=false parsed");
+        EXPECT(agent.guestKB3140245Present, "hello kb3140245Present=true parsed");
+        EXPECT(agent.guestUpdatesPending, "hello guestUpdatesPending=true parsed");
+
+        // 1. virtiofs-shares-updated resolved via dedicated result message.
+        __block BOOL sync1Done = NO, sync1OK = NO;
+        __block NSString *sync1State = nil;
+        __block NSInteger sync1Count = -1;
+        [agent notifyVirtioFSSharesUpdatedWithGeneration:1 count:2 completion:^(BOOL ok, NSString *st, NSString *rsn, NSInteger cnt, NSString *e) {
+            (void)rsn; (void)e;
+            sync1OK = ok; sync1State = st; sync1Count = cnt; sync1Done = YES;
+        }];
+        EXPECT(spinUntil(5.0, ^BOOL { return sync1Done; }), "virtiofs sync #1 completes");
+        EXPECT(sync1OK && [sync1State isEqualToString:@"active"] && sync1Count == 2, "sync #1 -> active count=2");
+        EXPECT([agent.mountedDrive isEqualToString:@"Z:"], "active sync sets mountedDrive=Z:");
+
+        // 2. virtiofs-shares-updated resolved via pushed refreshed status JSON (0 shares -> idle).
+        __block BOOL sync2Done = NO, sync2OK = NO;
+        __block NSString *sync2State = nil;
+        __block NSInteger sync2Count = -1;
+        [agent notifyVirtioFSSharesUpdatedWithGeneration:2 count:0 completion:^(BOOL ok, NSString *st, NSString *rsn, NSInteger cnt, NSString *e) {
+            (void)rsn; (void)e;
+            sync2OK = ok; sync2State = st; sync2Count = cnt; sync2Done = YES;
+        }];
+        EXPECT(spinUntil(5.0, ^BOOL { return sync2Done; }), "virtiofs sync #2 via status push completes");
+        EXPECT(sync2OK && [sync2State isEqualToString:@"idle"] && sync2Count == 0, "sync #2 -> idle count=0");
+
+        // 3. Path B install-updates with request id correlation (stale id ignored, matching id resolves).
+        __block BOOL updDone = NO, updOK = NO, updReboot = NO;
+        [agent requestInstallUpdatesWithCompletion:^(BOOL ok, BOOL rebootRequired, NSString *e) {
+            (void)e;
+            updOK = ok; updReboot = rebootRequired; updDone = YES;
+        }];
+        EXPECT(spinUntil(5.0, ^BOOL { return updDone; }), "install-updates completes");
+        EXPECT(updOK && updReboot, "install-updates returns ok=YES rebootRequired=YES");
+        EXPECT(!agent.guestUpdatesPending, "guestUpdatesPending cleared after install-updates-result");
+
+        [agent stop];
+        return 0;
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="vag-test-com2-virtiofs-", dir="/tmp") as td:
+            root = Path(td)
+            src = root / "vfs_com2_probe.m"
+            bin_path = root / "vfs_com2_probe"
+            sock_path = root / "com2.sock"
+            src.write_text(probe_src)
+            subprocess.run(
+                (
+                    "xcrun", "clang", "-fobjc-arc",
+                    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                    "-I", str(VIM_DIR),
+                    str(src),
+                    str(VIM_DIR / "VIMWindowsGuestAgent.m"),
+                    "-framework", "Cocoa",
+                    "-o", str(bin_path),
+                ),
+                check=True,
+            )
+
+            seen_msgs: list[dict] = []
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(1)
+            srv.settimeout(10.0)
+
+            def serve():
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(10.0)
+                    conn.sendall((json.dumps({
+                        "type": "hello",
+                        "os": "Windows 7 SP1",
+                        "osBuild": 7601,
+                        "virtioFsState": "idle",
+                        "virtioFsReason": "",
+                        "virtioFsShareCount": 0,
+                        "kb4490628Present": True,
+                        "kb4474419Present": False,
+                        "kb3140245Present": True,
+                        "guestUpdatesPending": True,
+                    }) + "\n").encode("utf-8"))
+                    buf = bytearray()
+                    while True:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        while b"\n" in buf:
+                            line, _, rest = buf.partition(b"\n")
+                            buf[:] = rest
+                            if not line:
+                                continue
+                            msg = json.loads(line.decode("utf-8"))
+                            seen_msgs.append(msg)
+                            mtype = msg.get("type")
+                            if mtype == "virtiofs-shares-updated":
+                                gen = msg.get("generation")
+                                cnt = msg.get("count")
+                                if gen == 1:
+                                    # Unsolicited status without generation MUST NOT prematurely resolve pending sync!
+                                    conn.sendall((json.dumps({
+                                        "type": "status",
+                                        "virtioFsState": "unavailable",
+                                        "virtioFsReason": "transient-noise",
+                                        "virtioFsShareCount": 0,
+                                    }) + "\n").encode("utf-8"))
+                                    # Stale older-generation ack MUST be ignored!
+                                    conn.sendall((json.dumps({
+                                        "type": "virtiofs-shares-updated-result",
+                                        "generation": 0,
+                                        "ok": False,
+                                        "state": "unavailable",
+                                        "shareCount": 0,
+                                        "error": "stale-gen",
+                                    }) + "\n").encode("utf-8"))
+                                    conn.sendall((json.dumps({
+                                        "type": "virtiofs-shares-updated-result",
+                                        "generation": gen,
+                                        "ok": True,
+                                        "state": "active",
+                                        "shareCount": cnt,
+                                        "drive": "Z:",
+                                    }) + "\n").encode("utf-8"))
+                                else:
+                                    # Unsolicited status without generation MUST be ignored; matching generation resolves.
+                                    conn.sendall((json.dumps({
+                                        "type": "status",
+                                        "virtioFsState": "active",
+                                        "virtioFsShareCount": 2,
+                                    }) + "\n").encode("utf-8"))
+                                    conn.sendall((json.dumps({
+                                        "type": "status",
+                                        "generation": gen,
+                                        "virtioFsState": "idle",
+                                        "virtioFsReason": "",
+                                        "virtioFsShareCount": 0,
+                                        "mountedDrive": "",
+                                    }) + "\n").encode("utf-8"))
+                            elif mtype == "install-updates":
+                                req_id = msg.get("id", "")
+                                # First send a stale mismatched id that MUST be ignored.
+                                conn.sendall((json.dumps({
+                                    "type": "install-updates-result",
+                                    "id": "stale-wrong-id",
+                                    "ok": False,
+                                    "rebootRequired": False,
+                                    "error": "wrong-id",
+                                }) + "\n").encode("utf-8"))
+                                conn.sendall((json.dumps({
+                                    "type": "install-updates-result",
+                                    "id": req_id,
+                                    "ok": True,
+                                    "installed": ["KB4490628", "KB4474419", "KB3140245"],
+                                    "rebootRequired": True,
+                                    "guestUpdatesPending": False,
+                                    "error": "",
+                                }) + "\n").encode("utf-8"))
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            try:
+                res = subprocess.run([str(bin_path), str(sock_path)], capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, msg=f"COM2 VirtIO-FS probe failed:\n{res.stderr}")
+            finally:
+                t.join(timeout=5.0)
+                srv.close()
+
+            upd_msgs = [m for m in seen_msgs if m.get("type") == "install-updates"]
+            self.assertEqual(len(upd_msgs), 1)
+            self.assertTrue(bool(upd_msgs[0].get("id")), "install-updates wire message must include non-empty id")
 
     def test_com2_dev_harness_rpc_bridge_and_security_gate(self):
         probe_src = r'''
