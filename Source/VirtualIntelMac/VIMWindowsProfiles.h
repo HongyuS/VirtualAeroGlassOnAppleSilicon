@@ -70,14 +70,14 @@ typedef struct VIMWindowsCapabilities {
 
 /// Canonical Windows guest family identifiers, oldest first plus generic fallback.
 /// Single source of truth consumed by VIMGuestFamilies.h and package validation.
-NS_INLINE NSArray<NSString *> *VIMWindowsGuestIdentifiers(void) {
+static inline NSArray<NSString *> *VIMWindowsGuestIdentifiers(void) {
     return @[@"win2k", @"winxp", @"longhorn", @"vista", @"win7",
              @"win8", @"win81", @"win10", @"win11", @"windows"];
 }
 
 /// Strictly parses an unsigned ASCII decimal integer without accepting prefixes,
 /// signs, trailing garbage (e.g. `"6.0.4074"`), or overflow.
-NS_INLINE BOOL VIMWindowsParseUnsignedDecimal(NSString *text, NSUInteger maxValue, NSUInteger * _Nullable outValue) {
+static inline BOOL VIMWindowsParseUnsignedDecimal(NSString *text, NSUInteger maxValue, NSUInteger * _Nullable outValue) {
     if (!text.length || text.length > 9) return NO;
     NSUInteger acc = 0;
     for (NSUInteger i = 0; i < text.length; i++) {
@@ -92,7 +92,7 @@ NS_INLINE BOOL VIMWindowsParseUnsignedDecimal(NSString *text, NSUInteger maxValu
 
 /// Returns YES if `value` is a genuine non-boolean NSNumber carrying an integer
 /// in `[minValue, maxValue]`. Rejects `@YES`/`@NO` (`CFBoolean`).
-NS_INLINE BOOL VIMWindowsExtractIntegerNumber(id _Nullable value,
+static inline BOOL VIMWindowsExtractIntegerNumber(id _Nullable value,
                                               NSUInteger minValue,
                                               NSUInteger maxValue,
                                               NSUInteger * _Nullable outValue) {
@@ -111,14 +111,14 @@ NS_INLINE BOOL VIMWindowsExtractIntegerNumber(id _Nullable value,
 /// True if `version` is at or beyond the continuous NT build milestone `minBuild`.
 /// Future major NT releases (`major >= 11`) satisfy all NT 5/6/10 milestones even
 /// in the hypothetical event of a build-number reset.
-NS_INLINE BOOL VIMWindowsVersionAtLeastBuild(VIMWindowsNTVersion version, NSUInteger minBuild) {
+static inline BOOL VIMWindowsVersionAtLeastBuild(VIMWindowsNTVersion version, NSUInteger minBuild) {
     return (version.major >= 11) || (version.build >= minBuild);
 }
 
 /// Infers `(major, minor)` from a standalone numeric Windows NT build number.
 /// Preserves exact historical NT ranges (including 6.0 Longhorn, 6.4 Technical
 /// Preview `9841..9888`, 10.0 TP `9926..10239`, Win11 `21996+`, and future builds).
-NS_INLINE VIMWindowsNTVersion VIMWindowsNTVersionFromBuild(NSUInteger build, NSString * _Nullable guest) {
+static inline VIMWindowsNTVersion VIMWindowsNTVersionFromBuild(NSUInteger build, NSString * _Nullable guest) {
     VIMWindowsNTVersion v = {0, 0, build, 0};
     if (build < 1500) {
         v.major = 4; v.minor = 0;
@@ -152,7 +152,7 @@ NS_INLINE VIMWindowsNTVersion VIMWindowsNTVersionFromBuild(NSUInteger build, NSS
 
 /// Extracts an explicitly configured canonical architecture (`@"x86"` or `@"x64"`),
 /// or `nil` when `GuestArch` is omitted/unrecognized. Never overrides explicit x64.
-NS_INLINE NSString * _Nullable VIMWindowsExplicitArch(NSDictionary * _Nullable config) {
+static inline NSString * _Nullable VIMWindowsExplicitArch(NSDictionary * _Nullable config) {
     id configured = config[@"GuestArch"];
     if (![configured isKindOfClass:NSString.class]) return nil;
     NSString *lower = [[(NSString *)configured stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
@@ -166,7 +166,7 @@ NS_INLINE NSString * _Nullable VIMWindowsExplicitArch(NSDictionary * _Nullable c
 }
 
 /// Default NT version when neither `GuestVersion` nor `GuestBuild` is specified.
-NS_INLINE VIMWindowsNTVersion VIMWindowsDefaultNTVersionForGuest(NSString * _Nullable guest,
+static inline VIMWindowsNTVersion VIMWindowsDefaultNTVersionForGuest(NSString * _Nullable guest,
                                                                  NSString * _Nullable explicitArch) {
     if ([guest isEqual:@"win2k"]) return (VIMWindowsNTVersion){5, 0, 2195, 0};
     if ([guest isEqual:@"winxp"]) {
@@ -185,7 +185,7 @@ NS_INLINE VIMWindowsNTVersion VIMWindowsDefaultNTVersionForGuest(NSString * _Nul
 }
 
 /// Completes a 2-part `(major, minor)` version whose `build == 0` with a sane default build.
-NS_INLINE VIMWindowsNTVersion VIMWindowsCompleteMajorMinorVersion(NSUInteger major,
+static inline VIMWindowsNTVersion VIMWindowsCompleteMajorMinorVersion(NSUInteger major,
                                                                   NSUInteger minor,
                                                                   NSString * _Nullable guest) {
     if (major == 5 && minor == 0) return (VIMWindowsNTVersion){5, 0, 2195, 0};
@@ -217,7 +217,7 @@ NS_INLINE VIMWindowsNTVersion VIMWindowsCompleteMajorMinorVersion(NSUInteger maj
 /// Sets `*outHasBuild = NO` only for 2-part NT versions (`"6.4"`, `"10.0"`) so callers
 /// can combine `GuestVersion` + `GuestBuild`. Rejects garbage strings instead of
 /// misparsing `"6.0.4074"` as `6`.
-NS_INLINE BOOL VIMWindowsParseNTVersionString(NSString * _Nullable raw,
+static inline BOOL VIMWindowsParseNTVersionString(NSString * _Nullable raw,
                                               NSString * _Nullable guest,
                                               NSString * _Nullable explicitArch,
                                               VIMWindowsNTVersion * _Nullable outVersion,
@@ -372,7 +372,7 @@ NS_INLINE BOOL VIMWindowsParseNTVersionString(NSString * _Nullable raw,
 }
 
 /// Parses `raw` (either an `NSNumber` build or `NSString` version/build/alias).
-NS_INLINE BOOL VIMWindowsParseNTVersionValue(id _Nullable raw,
+static inline BOOL VIMWindowsParseNTVersionValue(id _Nullable raw,
                                              NSString * _Nullable guest,
                                              NSString * _Nullable explicitArch,
                                              VIMWindowsNTVersion * _Nullable outVersion,
@@ -392,7 +392,7 @@ NS_INLINE BOOL VIMWindowsParseNTVersionValue(id _Nullable raw,
 /// Resolves the canonical `VIMWindowsNTVersion` from `GuestVersion`, `GuestBuild`,
 /// and `guest` fallback. `GuestVersion` with an explicit build takes precedence;
 /// a 2-part `GuestVersion` (`"6.4"`) merges with `GuestBuild` (`"9841"`).
-NS_INLINE VIMWindowsNTVersion VIMWindowsResolveNTVersion(NSString * _Nullable guest,
+static inline VIMWindowsNTVersion VIMWindowsResolveNTVersion(NSString * _Nullable guest,
                                                          NSDictionary * _Nullable config) {
     NSString *explicitArch = VIMWindowsExplicitArch(config);
     VIMWindowsNTVersion verFromVersion = {0, 0, 0, 0};
@@ -426,7 +426,7 @@ NS_INLINE VIMWindowsNTVersion VIMWindowsResolveNTVersion(NSString * _Nullable gu
 }
 
 /// Formats a `VIMWindowsNTVersion` as `"major.minor.build"` or `"major.minor.build.revision"`.
-NS_INLINE NSString *VIMWindowsVersionString(VIMWindowsNTVersion version) {
+static inline NSString *VIMWindowsVersionString(VIMWindowsNTVersion version) {
     if (version.revision > 0) {
         return [NSString stringWithFormat:@"%lu.%lu.%lu.%lu",
             (unsigned long)version.major, (unsigned long)version.minor,
@@ -440,7 +440,7 @@ NS_INLINE NSString *VIMWindowsVersionString(VIMWindowsNTVersion version) {
 /// Strictly honors explicit `GuestArch` (including `winxp` + `x64` for XP x64 /
 /// Server 2003 `5.2.3790`). When omitted, defaults 32-bit-only families (`win2k`,
 /// `winxp`, `longhorn`, and NT `5.0`/`5.1` builds) to `@"x86"` and Vista+ to `@"x64"`.
-NS_INLINE NSString *VIMWindowsCanonicalArch(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsCanonicalArch(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     NSString *explicitArch = VIMWindowsExplicitArch(config);
     if (explicitArch) return explicitArch;
     if ([guest isEqual:@"win2k"] || [guest isEqual:@"winxp"] || [guest isEqual:@"longhorn"]) {
@@ -457,17 +457,17 @@ NS_INLINE NSString *VIMWindowsCanonicalArch(NSString * _Nullable guest, NSDictio
 
 /// Resolves the numeric Windows NT build number from `GuestVersion`, `GuestBuild`,
 /// or `guest` fallback.
-NS_INLINE NSUInteger VIMWindowsBuildNumber(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSUInteger VIMWindowsBuildNumber(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     return VIMWindowsResolveNTVersion(guest, config).build;
 }
 
 /// Default canonical `GuestBuild` string for newly created packages.
-NS_INLINE NSString *VIMWindowsDefaultBuildString(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsDefaultBuildString(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     return [NSString stringWithFormat:@"%lu", (unsigned long)VIMWindowsBuildNumber(guest, config)];
 }
 
 /// Default fallback OS `"major.minor"` string when the Guest Agent has not reported yet.
-NS_INLINE NSString *VIMWindowsDefaultOSVersionStringForConfiguration(NSString * _Nullable guest,
+static inline NSString *VIMWindowsDefaultOSVersionStringForConfiguration(NSString * _Nullable guest,
                                                                      NSDictionary * _Nullable config) {
     if (!guest.length && !config.count) return @"";
     VIMWindowsNTVersion v = VIMWindowsResolveNTVersion(guest, config);
@@ -475,14 +475,14 @@ NS_INLINE NSString *VIMWindowsDefaultOSVersionStringForConfiguration(NSString * 
 }
 
 /// Backwards-compatible 1-arg wrapper for `VIMWindowsDefaultOSVersionStringForConfiguration`.
-NS_INLINE NSString *VIMWindowsDefaultOSVersionString(NSString * _Nullable guest) {
+static inline NSString *VIMWindowsDefaultOSVersionString(NSString * _Nullable guest) {
     if (!guest.length) return @"";
     return VIMWindowsDefaultOSVersionStringForConfiguration(guest, nil);
 }
 
 /// Derives all Windows kernel / inbox-driver capabilities from continuous NT
 /// `(major, minor, build)` + architecture thresholds.
-NS_INLINE VIMWindowsCapabilities VIMWindowsCapabilitiesForVersion(VIMWindowsNTVersion version, BOOL is64Bit) {
+static inline VIMWindowsCapabilities VIMWindowsCapabilitiesForVersion(VIMWindowsNTVersion version, BOOL is64Bit) {
     VIMWindowsCapabilities caps;
     caps.version = version;
     caps.is64Bit = is64Bit;
@@ -507,7 +507,7 @@ NS_INLINE VIMWindowsCapabilities VIMWindowsCapabilitiesForVersion(VIMWindowsNTVe
 }
 
 /// Resolves continuous Windows capabilities from `(guest, config)`.
-NS_INLINE VIMWindowsCapabilities VIMWindowsCapabilitiesForConfiguration(NSString * _Nullable guest,
+static inline VIMWindowsCapabilities VIMWindowsCapabilitiesForConfiguration(NSString * _Nullable guest,
                                                                         NSDictionary * _Nullable config) {
     VIMWindowsNTVersion version = VIMWindowsResolveNTVersion(guest, config);
     BOOL is64Bit = [VIMWindowsCanonicalArch(guest, config) isEqual:@"x64"];
@@ -516,12 +516,12 @@ NS_INLINE VIMWindowsCapabilities VIMWindowsCapabilitiesForConfiguration(NSString
 
 /// Whether this Windows configuration ships inbox `usbxhci.sys` (`build >= 8102`)
 /// and uses single-xHCI USB3.
-NS_INLINE BOOL VIMWindowsUsesUSB3ForConfiguration(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline BOOL VIMWindowsUsesUSB3ForConfiguration(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     return VIMWindowsCapabilitiesForConfiguration(guest, config).hasInboxXHCI;
 }
 
 /// Backwards-compatible 1-arg wrapper for `VIMWindowsUsesUSB3ForConfiguration`.
-NS_INLINE BOOL VIMWindowsUsesUSB3(NSString * _Nullable guest) {
+static inline BOOL VIMWindowsUsesUSB3(NSString * _Nullable guest) {
     return VIMWindowsUsesUSB3ForConfiguration(guest, nil);
 }
 
@@ -529,7 +529,7 @@ NS_INLINE BOOL VIMWindowsUsesUSB3(NSString * _Nullable guest) {
 /// Pre-5219 NT kernels (Win2k, XP x86/x64, Server 2003, Longhorn pre-reset) are
 /// locked to `pc` because their `acpi.sys` BSODs with 0x000000A5 on Q35.
 /// Builds `>= 8102` x64 default to `q35`; `>= 5219` honor explicit overrides.
-NS_INLINE NSString *VIMWindowsChipset(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsChipset(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     if (!caps.allowsQ35) {
         return @"pc";
@@ -544,12 +544,12 @@ NS_INLINE NSString *VIMWindowsChipset(NSString * _Nullable guest, NSDictionary *
 
 /// Whether HPET should be enabled in `-machine <chipset>,hpet=<on|off>`.
 /// Pre-5219 NT kernels run cleanest on ACPI PM Timer + LAPIC Timer (`hpet=off`).
-NS_INLINE BOOL VIMWindowsHPETEnabled(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline BOOL VIMWindowsHPETEnabled(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     return VIMWindowsCapabilitiesForConfiguration(guest, config).supportsHPET;
 }
 
 /// Full `-machine` argument string for QEMU (e.g. `pc,hpet=off`, `q35,hpet=on`).
-NS_INLINE NSString *VIMWindowsMachineArgument(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsMachineArgument(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     NSString *chipset = VIMWindowsChipset(guest, config);
     BOOL hpet = VIMWindowsHPETEnabled(guest, config);
     return [NSString stringWithFormat:@"%@,hpet=%@", chipset, hpet ? @"on" : @"off"];
@@ -557,7 +557,7 @@ NS_INLINE NSString *VIMWindowsMachineArgument(NSString * _Nullable guest, NSDict
 
 /// Firmware source (`@"seabios"` or `@"ovmf-x64"`).
 /// Defaults to `seabios`; honors explicit `ovmf-x64` whenever `build >= 8102 && x64`.
-NS_INLINE NSString *VIMWindowsFirmwareSource(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsFirmwareSource(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     id configured = config[@"FirmwareSource"];
     if (caps.supportsOVMF64 && [configured isKindOfClass:NSString.class] && [configured isEqual:@"ovmf-x64"]) {
@@ -574,7 +574,7 @@ NS_INLINE NSString *VIMWindowsFirmwareSource(NSString * _Nullable guest, NSDicti
 /// - `build < 7601` (XP x64 / Server 2003 / Longhorn post-reset / Vista / Win7 RTM 7600 without AVX): `Penryn,+sse4.2,+popcnt,+aes,+pclmulqdq`
 /// - `7601 <= build < 8102` (Win7 SP1 / early Win8 M1-M3): `Haswell-noTSX,...`
 /// - `build >= 8102` (Win8 DP+ / 6.4 TP / Win10 / Win11 / future): appends `+3dnowprefetch`
-NS_INLINE NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
+static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
                                        NSDictionary * _Nullable config,
                                        BOOL appleSilicon) {
     if (!appleSilicon) return @"host";
@@ -606,7 +606,7 @@ NS_INLINE NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
 /// - `7600..8099` (Win7 RTM/SP1 / early Win8 M1-M3): proven Win7 6 flags
 /// - `8100..17762` (Win8 DP -> Win10 1803, incl. 6.4.9841 & 10.0.9926): + runtime/synic/stimer
 /// - `>= 17763` (Win10 1809+ / Win11 / future): + stimer_direct/tlbflush_ext
-NS_INLINE NSString *VIMWindowsHyperVFlags(NSString * _Nullable guest,
+static inline NSString *VIMWindowsHyperVFlags(NSString * _Nullable guest,
                                           NSDictionary * _Nullable config,
                                           BOOL appleSilicon,
                                           BOOL emulation) {
@@ -629,7 +629,7 @@ NS_INLINE NSString *VIMWindowsHyperVFlags(NSString * _Nullable guest,
 }
 
 /// Full `-cpu` argument string (base model + build-tiered Hyper-V flags).
-NS_INLINE NSString *VIMWindowsCPUArgument(NSString * _Nullable guest,
+static inline NSString *VIMWindowsCPUArgument(NSString * _Nullable guest,
                                           NSDictionary * _Nullable config,
                                           BOOL appleSilicon,
                                           BOOL emulation) {
@@ -642,7 +642,7 @@ NS_INLINE NSString *VIMWindowsCPUArgument(NSString * _Nullable guest,
 /// Defaults: `ide` for `build < 5219` (no inbox AHCI); `ahci` for `build >= 5219`.
 /// Because Q35 has only ICH9 AHCI (no PIIX3 IDE controller), an explicit `"ide"`
 /// selection paired with `q35` normalizes truthfully to `"ahci"`.
-NS_INLINE NSString *VIMWindowsStorageBus(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsStorageBus(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     NSString *chipset = VIMWindowsChipset(guest, config);
     id configured = config[@"StorageBus"];
@@ -660,7 +660,7 @@ NS_INLINE NSString *VIMWindowsStorageBus(NSString * _Nullable guest, NSDictionar
 /// Network adapter device model (honors valid `Machine.plist` `NetworkAdapter`
 /// override; otherwise derives continuously: `< 5219` -> `rtl8139`,
 /// `5219..8101` -> `e1000`, `>= 8102` -> `e1000e`).
-NS_INLINE NSString *VIMWindowsNetworkAdapter(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsNetworkAdapter(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     id configured = config[@"NetworkAdapter"];
     if ([configured isKindOfClass:NSString.class] &&
         [@[@"rtl8139", @"e1000", @"e1000e", @"e1000-82545em", @"virtio-net-pci"] containsObject:configured]) {
@@ -676,7 +676,7 @@ NS_INLINE NSString *VIMWindowsNetworkAdapter(NSString * _Nullable guest, NSDicti
 /// `@"intel-hda"`, or `@"ich9-intel-hda"`).
 /// Continuous defaults: `< 5219` -> `ac97`; `5219..6499` -> `usb-audio`;
 /// `>= 6500` -> `q35 ? ich9-intel-hda : intel-hda`.
-NS_INLINE NSString *VIMWindowsAudioDevice(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsAudioDevice(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     id configured = config[@"AudioDevice"];
     if ([configured isKindOfClass:NSString.class] &&
         [@[@"ac97", @"es1370", @"usb-audio", @"intel-hda", @"ich9-intel-hda"] containsObject:configured]) {
@@ -695,7 +695,7 @@ NS_INLINE NSString *VIMWindowsAudioDevice(NSString * _Nullable guest, NSDictiona
 /// Requested Windows GPU mode (`@"neptune"`, `@"vga"`, or `@"vmware-svga"`).
 /// Normalizes `"virtio-vga-gl"` to `"neptune"`. Honors `VIM_WINDOWS_GPU` env override.
 /// Defaults to `vga` on pre-WDDM builds (`< 6000`) and `neptune` on WDDM builds (`>= 6000`).
-NS_INLINE NSString *VIMWindowsGPUModel(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsGPUModel(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     NSString *envPref = NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"];
     id raw = envPref.length ? envPref : config[@"WindowsGPU"];
     if ([raw isKindOfClass:NSString.class]) {
@@ -709,7 +709,7 @@ NS_INLINE NSString *VIMWindowsGPUModel(NSString * _Nullable guest, NSDictionary 
 }
 
 /// Requested Windows shared folder backend (`@"auto"`, `@"virtiofs"`, or `@"webdav"`).
-NS_INLINE NSString *VIMWindowsSharedFolderBackend(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsSharedFolderBackend(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     (void)guest;
     id raw = config[@"SharedFolderBackend"];
     if ([raw isKindOfClass:NSString.class]) {
@@ -724,7 +724,7 @@ NS_INLINE NSString *VIMWindowsSharedFolderBackend(NSString * _Nullable guest, NS
 /// Whether QEMU should attach the always-on in-process `virtio-fs-pci` device.
 /// Tightened to `build >= 7601` (Win7 SP1+) because Win7 RTM (7600) cannot
 /// install KB4474419 (SHA-2) required by WinFsp.
-NS_INLINE BOOL VIMWindowsShouldAttachVirtioFS(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline BOOL VIMWindowsShouldAttachVirtioFS(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     if ([NSProcessInfo.processInfo.environment[@"VIM_DISABLE_VIRTIOFS"] isEqual:@"1"]) {
         return NO;
     }
@@ -740,7 +740,7 @@ NS_INLINE BOOL VIMWindowsShouldAttachVirtioFS(NSString * _Nullable guest, NSDict
 ///   32-bit `viogpu3d.sys` cannot address >= 4 GiB BAR4 (`0xFFFFFFFF` unaligned trap).
 /// - 64-bit guests with >= 8 GiB RAM default to 4096 MiB (`hostmem=4G`);
 ///   < 8 GiB RAM default to 2048 MiB (`hostmem=2G`).
-NS_INLINE NSUInteger VIMWindowsDefaultVRAMMiBForMemory(NSString * _Nullable guest,
+static inline NSUInteger VIMWindowsDefaultVRAMMiBForMemory(NSString * _Nullable guest,
                                                        NSDictionary * _Nullable config,
                                                        NSUInteger memoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
@@ -752,7 +752,7 @@ NS_INLINE NSUInteger VIMWindowsDefaultVRAMMiBForMemory(NSString * _Nullable gues
 
 /// Effective Windows Neptune VRAM (MiB): `2048`, `4096`, or `8192`.
 /// Always enforces 2048 MiB ceiling on 32-bit x86 guests regardless of config/env.
-NS_INLINE NSUInteger VIMWindowsEffectiveVRAMMiB(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSUInteger VIMWindowsEffectiveVRAMMiB(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     if (!caps.is64Bit) {
         return 2048;
@@ -780,14 +780,14 @@ NS_INLINE NSUInteger VIMWindowsEffectiveVRAMMiB(NSString * _Nullable guest, NSDi
 }
 
 /// Returns QEMU `hostmem=` token (`@"2G"`, `@"4G"`, or `@"8G"`).
-NS_INLINE NSString *VIMWindowsHostMemArgument(NSUInteger vramMiB) {
+static inline NSString *VIMWindowsHostMemArgument(NSUInteger vramMiB) {
     NSUInteger gib = (vramMiB == 8192) ? 8 : ((vramMiB == 4096) ? 4 : 2);
     return [NSString stringWithFormat:@"%luG", (unsigned long)gib];
 }
 
 /// Computes the i440FX (`pc`) 64-bit PCI hole size in GiB (`next_pow2(hostmem) * 2`,
 /// minimum `4G`): `2G -> 4G`, `4G -> 8G`, `8G -> 16G`.
-NS_INLINE NSUInteger VIMWindowsPCIPciHole64GiBForVRAMMiB(NSUInteger vramMiB) {
+static inline NSUInteger VIMWindowsPCIPciHole64GiBForVRAMMiB(NSUInteger vramMiB) {
     NSUInteger gib = (vramMiB + 1023) / 1024;
     if (gib < 2) gib = 2;
     NSUInteger p = 1;
@@ -803,7 +803,7 @@ NS_INLINE NSUInteger VIMWindowsPCIPciHole64GiBForVRAMMiB(NSUInteger vramMiB) {
 ///   have clean 64-bit ACPI `_CRS` headroom (Q35 defaults to 32 GiB).
 /// - Standard VGA (`-vga std`, non-Neptune and non-`vmware-svga`): sets
 ///   `VGA.vgamem_mb=32` so Bochs VBE XDDM (`vagvbe.sys`) has 32 MiB VRAM headroom.
-NS_INLINE NSArray<NSString *> *VIMWindowsDisplayGlobalArgumentsForVRAM(NSString *chipset,
+static inline NSArray<NSString *> *VIMWindowsDisplayGlobalArgumentsForVRAM(NSString *chipset,
                                                                        NSString *requestedGPU,
                                                                        BOOL neptuneActive,
                                                                        NSUInteger vramMiB) {
@@ -820,7 +820,7 @@ NS_INLINE NSArray<NSString *> *VIMWindowsDisplayGlobalArgumentsForVRAM(NSString 
     return @[];
 }
 
-NS_INLINE NSArray<NSString *> *VIMWindowsDisplayGlobalArguments(NSString *chipset,
+static inline NSArray<NSString *> *VIMWindowsDisplayGlobalArguments(NSString *chipset,
                                                                 NSString *requestedGPU,
                                                                 BOOL neptuneActive) {
     return VIMWindowsDisplayGlobalArgumentsForVRAM(chipset, requestedGPU, neptuneActive, 2048);
@@ -828,7 +828,7 @@ NS_INLINE NSArray<NSString *> *VIMWindowsDisplayGlobalArguments(NSString *chipse
 
 /// Quotes a single Windows command-line argument according to Microsoft
 /// `CommandLineToArgvW` / CRT argv parsing rules.
-NS_INLINE NSString *VIMWindowsQuoteCommandLineArgument(NSString *argument) {
+static inline NSString *VIMWindowsQuoteCommandLineArgument(NSString *argument) {
     if (!argument.length) {
         return @"\"\"";
     }
@@ -864,7 +864,7 @@ NS_INLINE NSString *VIMWindowsQuoteCommandLineArgument(NSString *argument) {
 
 /// Joins an executable path and argument array into a Windows `CreateProcessW`
 /// command line string using `VIMWindowsQuoteCommandLineArgument`.
-NS_INLINE NSString *VIMWindowsJoinCommandLine(NSString *executable, NSArray<NSString *> * _Nullable arguments) {
+static inline NSString *VIMWindowsJoinCommandLine(NSString *executable, NSArray<NSString *> * _Nullable arguments) {
     NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:1 + arguments.count];
     [parts addObject:VIMWindowsQuoteCommandLineArgument(executable ?: @"")];
     for (NSString *arg in arguments) {
@@ -878,7 +878,7 @@ NS_INLINE NSString *VIMWindowsJoinCommandLine(NSString *executable, NSArray<NSSt
 /// - `!is64Bit` (Longhorn post-reset / Vista–Win10 x86): 3072 MiB
 /// - `is64Bit && build >= 17763` (Win10 1809+ / 22H2 / Win11 x64): 8192 MiB
 /// - `is64Bit` (XP x64 / Vista–Win10 1803 x64): 4096 MiB
-NS_INLINE NSUInteger VIMWindowsDefaultMemoryMiB(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSUInteger VIMWindowsDefaultMemoryMiB(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     if (!caps.is64Bit) {
         return caps.allowsQ35 ? VIMWindowsModern32DefaultMemoryMiB : VIMWindowsLegacy32DefaultMemoryMiB;
@@ -893,7 +893,7 @@ NS_INLINE NSUInteger VIMWindowsDefaultMemoryMiB(NSString * _Nullable guest, NSDi
 /// - `build < 5219 && !is64Bit`: 2 cores (installs MP HAL `halmacpi.dll` cleanly)
 /// - `is64Bit && build >= 17763`: 6 cores (Win10 1809+ / 22H2 / Win11)
 /// - otherwise: 4 cores
-NS_INLINE NSUInteger VIMWindowsDefaultCPUCount(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSUInteger VIMWindowsDefaultCPUCount(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     if (!caps.is64Bit && !caps.allowsQ35) return 2;
     if (caps.is64Bit && VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin10RS5HV)) return 6;
@@ -904,7 +904,7 @@ NS_INLINE NSUInteger VIMWindowsDefaultCPUCount(NSString * _Nullable guest, NSDic
 /// - `build < 5219 && !is64Bit`: 32 GiB
 /// - `is64Bit && build >= 17763`: 80 GiB
 /// - otherwise: 64 GiB
-NS_INLINE NSUInteger VIMWindowsDefaultDiskGiB(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSUInteger VIMWindowsDefaultDiskGiB(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     if (!caps.is64Bit && !caps.allowsQ35) return 32;
     if (caps.is64Bit && VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin10RS5HV)) return 80;
@@ -915,7 +915,7 @@ NS_INLINE NSUInteger VIMWindowsDefaultDiskGiB(NSString * _Nullable guest, NSDict
 /// - Pre-WDDM (`build < 6000`: Win2k / XP / Longhorn pre-reset): 1.0x (96 DPI)
 /// - WDDM 1.0–1.2 (`6000..9599`: Vista / Win7 / Win8.0): 1.5x (144 DPI / 150%)
 /// - WDDM 1.3+ HiDPI (`build >= 9600`: Win8.1 / Win10 / Win11+): 2.0x (192 DPI / 200%)
-NS_INLINE double VIMWindowsMaxRetinaScaleForConfiguration(NSString * _Nullable guest,
+static inline double VIMWindowsMaxRetinaScaleForConfiguration(NSString * _Nullable guest,
                                                           NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     if (!caps.hasWDDM) return 1.0;
@@ -926,20 +926,20 @@ NS_INLINE double VIMWindowsMaxRetinaScaleForConfiguration(NSString * _Nullable g
 /// Out-of-the-box default `RetinaEnabled` for new Windows VMs (and absent keys):
 /// - `build >= 9600` (Win8.1 / Win10 / Win11+): YES (200% native Retina)
 /// - `< 9600` (XP / Vista / Win7 / Win8.0): NO (1x scaled + crisp nearest)
-NS_INLINE BOOL VIMWindowsDefaultRetinaEnabled(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline BOOL VIMWindowsDefaultRetinaEnabled(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     return VIMWindowsCapabilitiesForConfiguration(guest, config).supports200PercentHiDPI;
 }
 
 /// Out-of-the-box default `AutoDisplayScalingEnabled` for new Windows VMs:
 /// matches `VIMWindowsDefaultRetinaEnabled` (`YES` on Win8.1+, `NO` on older eras).
-NS_INLINE BOOL VIMWindowsDefaultAutoDisplayScalingEnabled(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline BOOL VIMWindowsDefaultAutoDisplayScalingEnabled(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     return VIMWindowsDefaultRetinaEnabled(guest, config);
 }
 
 /// Out-of-the-box default `DisplayRefreshRate` for Windows guests:
 /// - `< 8102` (XP / Vista / Win7): `"60"` (matches VBE 60 Hz & Win7 DWM pacing)
 /// - `>= 8102` (Win8.0 / Win8.1 / Win10 / Win11+): `"auto"` (tracks host ProMotion)
-NS_INLINE NSString *VIMWindowsDefaultDisplayRefreshRate(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+static inline NSString *VIMWindowsDefaultDisplayRefreshRate(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     return VIMWindowsCapabilitiesForConfiguration(guest, config).hasInboxXHCI ? @"auto" : @"60";
 }
 
@@ -949,7 +949,7 @@ NS_INLINE NSString *VIMWindowsDefaultDisplayRefreshRate(NSString * _Nullable gue
 /// - Retina ON + 150%-class (`6000..9599`: Vista / Win7 / Win8.0): `"metalfx"`
 ///   (fallback `"linear"` if MetalFX unavailable) for fractional 1.5x -> 2.0x.
 /// - Retina ON + 200%-class (`>= 9600`: Win8.1 / Win10 / Win11+): `"linear"`.
-NS_INLINE NSString *VIMWindowsAutomaticScalingFilter(NSString * _Nullable guest,
+static inline NSString *VIMWindowsAutomaticScalingFilter(NSString * _Nullable guest,
                                                      NSDictionary * _Nullable config,
                                                      BOOL retinaEnabled,
                                                      BOOL supportsMetalFX) {
@@ -964,7 +964,7 @@ NS_INLINE NSString *VIMWindowsAutomaticScalingFilter(NSString * _Nullable guest,
 /// ceiling, and the 32-bit `-machine pc` `< 3584 MiB` guard (clamping `>= 3584`
 /// down to `3520 MiB` to avoid `pc_piix.c:163` gigabyte_align dropping lowmem
 /// to 3072 MiB).
-NS_INLINE NSUInteger VIMWindowsEffectiveMemoryMiB(NSString * _Nullable guest,
+static inline NSUInteger VIMWindowsEffectiveMemoryMiB(NSString * _Nullable guest,
                                                   NSDictionary * _Nullable config,
                                                   NSUInteger requestedMiB,
                                                   NSUInteger maxMiB) {
@@ -991,11 +991,11 @@ NS_INLINE NSUInteger VIMWindowsEffectiveMemoryMiB(NSString * _Nullable guest,
 ///   With `system-disk` at `bootindex=1`, OVMF skips an empty disk immediately
 ///   on first boot and falls through to `cdrom-device` (`bootindex=2`), then
 ///   boots GPT `Windows Boot Manager` directly after Phase 1 writes the ESP.
-NS_INLINE NSUInteger VIMWindowsSystemDiskBootIndex(NSString * _Nullable firmwareSource) {
+static inline NSUInteger VIMWindowsSystemDiskBootIndex(NSString * _Nullable firmwareSource) {
     return [firmwareSource isEqual:@"ovmf-x64"] ? 1 : 2;
 }
 
-NS_INLINE NSUInteger VIMWindowsCDROMBootIndex(NSString * _Nullable firmwareSource) {
+static inline NSUInteger VIMWindowsCDROMBootIndex(NSString * _Nullable firmwareSource) {
     return [firmwareSource isEqual:@"ovmf-x64"] ? 2 : 1;
 }
 
@@ -1008,7 +1008,7 @@ NS_INLINE NSUInteger VIMWindowsCDROMBootIndex(NSString * _Nullable firmwareSourc
 /// QEMU emits a full PCI OpenFirmware boot path (`/pci@i0cf8/pci.../namespace@1,0`)
 /// only on the PCI `nvme` device, allowing OVMF `QemuBootOrderLib` and SeaBIOS
 /// to honor `bootindex`.
-NS_INLINE NSArray<NSString *> *VIMWindowsSystemDiskDeviceArgumentsWithBootIndex(NSString *chipset,
+static inline NSArray<NSString *> *VIMWindowsSystemDiskDeviceArgumentsWithBootIndex(NSString *chipset,
                                                                                 NSString *storageBus,
                                                                                 NSString *driveID,
                                                                                 NSUInteger bootIndex) {
@@ -1052,7 +1052,7 @@ NS_INLINE NSArray<NSString *> *VIMWindowsSystemDiskDeviceArgumentsWithBootIndex(
     ];
 }
 
-NS_INLINE NSArray<NSString *> *VIMWindowsSystemDiskDeviceArguments(NSString *chipset,
+static inline NSArray<NSString *> *VIMWindowsSystemDiskDeviceArguments(NSString *chipset,
                                                                    NSString *storageBus,
                                                                    NSString *driveID) {
     return VIMWindowsSystemDiskDeviceArgumentsWithBootIndex(chipset, storageBus, driveID, 2);
@@ -1064,7 +1064,7 @@ NS_INLINE NSArray<NSString *> *VIMWindowsSystemDiskDeviceArguments(NSString *chi
 ///   ports 7-8 free for slot-0 DMG / USB passthrough.
 /// - `build < 8102` (Win2k / XP / Longhorn / Vista / Win7 / early Win8 M1-M3):
 ///   `piix3-usb-uhci` + `ich9-usb-ehci1/uhci1..3` with NO xHCI.
-NS_INLINE NSArray<NSString *> *VIMWindowsUSBTopologyArgumentsForConfiguration(NSString * _Nullable guest,
+static inline NSArray<NSString *> *VIMWindowsUSBTopologyArgumentsForConfiguration(NSString * _Nullable guest,
                                                                               NSDictionary * _Nullable config) {
     if (VIMWindowsUsesUSB3ForConfiguration(guest, config)) {
         return @[
@@ -1087,12 +1087,12 @@ NS_INLINE NSArray<NSString *> *VIMWindowsUSBTopologyArgumentsForConfiguration(NS
 }
 
 /// Backwards-compatible 1-arg wrapper for `VIMWindowsUSBTopologyArgumentsForConfiguration`.
-NS_INLINE NSArray<NSString *> *VIMWindowsUSBTopologyArguments(NSString * _Nullable guest) {
+static inline NSArray<NSString *> *VIMWindowsUSBTopologyArguments(NSString * _Nullable guest) {
     return VIMWindowsUSBTopologyArgumentsForConfiguration(guest, nil);
 }
 
 /// QEMU audio controller `-device` arguments for a Windows guest.
-NS_INLINE NSArray<NSString *> *VIMWindowsAudioDeviceArgumentsForConfiguration(NSString * _Nullable guest,
+static inline NSArray<NSString *> *VIMWindowsAudioDeviceArgumentsForConfiguration(NSString * _Nullable guest,
                                                                               NSDictionary * _Nullable config,
                                                                               NSString *audioDevice,
                                                                               BOOL inputDisabled) {
@@ -1114,7 +1114,7 @@ NS_INLINE NSArray<NSString *> *VIMWindowsAudioDeviceArgumentsForConfiguration(NS
 }
 
 /// Backwards-compatible 3-arg wrapper for `VIMWindowsAudioDeviceArgumentsForConfiguration`.
-NS_INLINE NSArray<NSString *> *VIMWindowsAudioDeviceArguments(NSString * _Nullable guest,
+static inline NSArray<NSString *> *VIMWindowsAudioDeviceArguments(NSString * _Nullable guest,
                                                               NSString *audioDevice,
                                                               BOOL inputDisabled) {
     return VIMWindowsAudioDeviceArgumentsForConfiguration(guest, nil, audioDevice, inputDisabled);
@@ -1123,7 +1123,7 @@ NS_INLINE NSArray<NSString *> *VIMWindowsAudioDeviceArguments(NSString * _Nullab
 /// Chipset-aware `-device` argument for the secondary Express Setup ISO.
 /// - `pc`: PIIX3 secondary IDE channel slave (`ide.1,unit=1`).
 /// - `q35`: ICH9 SATA port 2 (`ide.2,unit=0`; Q35 SATA buses allow only unit=0).
-NS_INLINE NSString *VIMWindowsExpressISODeviceArgument(NSString *chipset, NSString *driveID) {
+static inline NSString *VIMWindowsExpressISODeviceArgument(NSString *chipset, NSString *driveID) {
     if ([chipset isEqual:@"q35"]) {
         return [NSString stringWithFormat:@"ide-cd,id=express-setup-device,bus=ide.2,unit=0,drive=%@", driveID];
     }
@@ -1133,7 +1133,7 @@ NS_INLINE NSString *VIMWindowsExpressISODeviceArgument(NSString *chipset, NSStri
 /// Chipset-aware `-device` arguments for the Express Setup floppy (XP `WINNT.SIF`).
 /// - `pc`: attaches to the machine's built-in primary `isa-fdc` (avoids 0x3F0 collision).
 /// - `q35`: instantiates `isa-fdc,id=fdc0` first since Q35 has no default floppy bus.
-NS_INLINE NSArray<NSString *> *VIMWindowsExpressFloppyDeviceArguments(NSString *chipset, NSString *driveID) {
+static inline NSArray<NSString *> *VIMWindowsExpressFloppyDeviceArguments(NSString *chipset, NSString *driveID) {
     if ([chipset isEqual:@"q35"]) {
         return @[
             @"-device", @"isa-fdc,id=fdc0",
@@ -1147,7 +1147,7 @@ NS_INLINE NSArray<NSString *> *VIMWindowsExpressFloppyDeviceArguments(NSString *
 
 /// Resolves an optional `ExpressSetupISO` or `ExpressFloppy` path from `Machine.plist`.
 /// Accepts either an absolute path or a package-relative path (rejecting `..` traversal).
-NS_INLINE NSString * _Nullable VIMWindowsResolveAuxMediaPath(NSString *packagePath, id _Nullable configured) {
+static inline NSString * _Nullable VIMWindowsResolveAuxMediaPath(NSString *packagePath, id _Nullable configured) {
     if (![configured isKindOfClass:NSString.class]) return nil;
     NSString *value = (NSString *)configured;
     if (!value.length || value.length > 4096) return nil;
@@ -1158,7 +1158,7 @@ NS_INLINE NSString * _Nullable VIMWindowsResolveAuxMediaPath(NSString *packagePa
 }
 
 /// Resolves the complete profile & capability snapshot as a dictionary (for logging and tests).
-NS_INLINE NSDictionary<NSString *, id> *VIMWindowsResolvedProfile(NSString * _Nullable guest,
+static inline NSDictionary<NSString *, id> *VIMWindowsResolvedProfile(NSString * _Nullable guest,
                                                                   NSDictionary * _Nullable config,
                                                                   BOOL appleSilicon,
                                                                   BOOL emulation) {
@@ -1238,7 +1238,7 @@ NS_INLINE NSDictionary<NSString *, id> *VIMWindowsResolvedProfile(NSString * _Nu
 
 /// Maps a continuous NT `(major, minor, build)` tuple to a canonical Windows
 /// guest family identifier (isomorphic to `vag_iso_inspect.classify_windows_version`).
-NS_INLINE NSString *VIMWindowsGuestForNTVersion(VIMWindowsNTVersion v) {
+static inline NSString *VIMWindowsGuestForNTVersion(VIMWindowsNTVersion v) {
     if (v.major == 5 && v.minor == 0) return @"win2k";
     if (v.major == 5) return @"winxp";
     if (v.major == 6 && v.minor == 0) return (v.build < VIMWindowsBuildVistaRTM) ? @"longhorn" : @"vista";
@@ -1252,7 +1252,7 @@ NS_INLINE NSString *VIMWindowsGuestForNTVersion(VIMWindowsNTVersion v) {
 }
 
 /// Reads a little-endian uint64 from an unaligned byte pointer.
-NS_INLINE uint64_t VIMWindowsReadLE64(const uint8_t *p) {
+static inline uint64_t VIMWindowsReadLE64(const uint8_t *p) {
     return ((uint64_t)p[0]) |
            ((uint64_t)p[1] << 8) |
            ((uint64_t)p[2] << 16) |
@@ -1264,7 +1264,7 @@ NS_INLINE uint64_t VIMWindowsReadLE64(const uint8_t *p) {
 }
 
 /// Extracts the uncompressed UTF-16LE `<WIM>` XML manifest from an MSWIM `.wim`/`.esd` file.
-NS_INLINE NSData * _Nullable VIMWindowsReadWIMXMLDataFromFile(NSString *wimPath, NSError * _Nullable * _Nullable error) {
+static inline NSData * _Nullable VIMWindowsReadWIMXMLDataFromFile(NSString *wimPath, NSError * _Nullable * _Nullable error) {
     NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:wimPath];
     if (!fh) {
         if (error) *error = [NSError errorWithDomain:@"VirtualAeroGlass.ISO" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not open WIM/ESD image."}];
@@ -1300,7 +1300,7 @@ NS_INLINE NSData * _Nullable VIMWindowsReadWIMXMLDataFromFile(NSString *wimPath,
 }
 
 /// Parses an MSWIM/ESD `<WIM>` XML blob (UTF-16LE or UTF-8) into an array of edition dictionaries.
-NS_INLINE NSArray<NSDictionary<NSString *, id> *> *VIMWindowsParseWIMXMLData(NSData *xmlData) {
+static inline NSArray<NSDictionary<NSString *, id> *> *VIMWindowsParseWIMXMLData(NSData *xmlData) {
     if (!xmlData.length) return @[];
     NSString *xmlText = nil;
     const uint8_t *bytes = (const uint8_t *)xmlData.bytes;
@@ -1342,6 +1342,9 @@ NS_INLINE NSArray<NSDictionary<NSString *, id> *> *VIMWindowsParseWIMXMLData(NSD
         else if (archCode == 6) arch = @"ia64";
 
         NSString *editionID = [[winEl elementsForName:@"EDITIONID"].firstObject.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+        if (!editionID.length) {
+            editionID = [[img elementsForName:@"FLAGS"].firstObject.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+        }
         NSString *instType = [[winEl elementsForName:@"INSTALLATIONTYPE"].firstObject.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
         BOOL isServer = ([instType.lowercaseString rangeOfString:@"server"].location != NSNotFound);
 
@@ -1383,7 +1386,7 @@ NS_INLINE NSArray<NSDictionary<NSString *, id> *> *VIMWindowsParseWIMXMLData(NSD
 }
 
 /// Case-insensitively resolves a relative path inside a mounted ISO directory.
-NS_INLINE NSString * _Nullable VIMWindowsResolveMountedRelativePath(NSString *root, NSArray<NSString *> *components) {
+static inline NSString * _Nullable VIMWindowsResolveMountedRelativePath(NSString *root, NSArray<NSString *> *components) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *current = root;
     for (NSString *part in components) {
@@ -1408,7 +1411,7 @@ NS_INLINE NSString * _Nullable VIMWindowsResolveMountedRelativePath(NSString *ro
 
 /// Picks the preferred default edition index from a list of WIM/ESD editions
 /// (preferring x64 desktop SKUs: Ultimate > Pro > Enterprise > HomePremium > Core).
-NS_INLINE NSUInteger VIMWindowsPreferredEditionArrayIndex(NSArray<NSDictionary<NSString *, id> *> *editions) {
+static inline NSUInteger VIMWindowsPreferredEditionArrayIndex(NSArray<NSDictionary<NSString *, id> *> *editions) {
     NSArray<NSString *> *skuOrder = @[
         @"ultimate", @"professional", @"enterprise", @"homepremium", @"core",
         @"business", @"education", @"homebasic", @"starter",
@@ -1435,7 +1438,7 @@ NS_INLINE NSUInteger VIMWindowsPreferredEditionArrayIndex(NSArray<NSDictionary<N
 }
 
 /// Inspects an already-mounted Windows ISO directory (WIM/ESD or NT 5.x TXTSETUP.SIF).
-NS_INLINE NSDictionary<NSString *, id> *VIMWindowsInspectMountedDirectory(NSString *mountPoint) {
+static inline NSDictionary<NSString *, id> *VIMWindowsInspectMountedDirectory(NSString *mountPoint) {
     NSMutableArray<NSDictionary<NSString *, id> *> *allEditions = [NSMutableArray new];
     NSArray<NSArray<NSString *> *> *wimCandidates = @[
         @[@"sources", @"install.wim"],
@@ -1583,7 +1586,7 @@ NS_INLINE NSDictionary<NSString *, id> *VIMWindowsInspectMountedDirectory(NSStri
 
 /// Mounts a Windows ISO read-only via `/usr/bin/hdiutil`, fingerprints its exact
 /// NT version/architecture/editions/language, and always detaches cleanly.
-NS_INLINE NSDictionary<NSString *, id> *VIMWindowsInspectISOAtURL(NSURL *isoURL) {
+static inline NSDictionary<NSString *, id> *VIMWindowsInspectISOAtURL(NSURL *isoURL) {
     if (!isoURL.isFileURL || ![NSFileManager.defaultManager isReadableFileAtPath:isoURL.path]) {
         return @{@"Supported": @NO, @"Error": @"Selected ISO file could not be read."};
     }
@@ -1638,7 +1641,7 @@ NS_INLINE NSDictionary<NSString *, id> *VIMWindowsInspectISOAtURL(NSURL *isoURL)
 }
 
 /// Escapes special characters for safe XML element/attribute values.
-NS_INLINE NSString *VIMWindowsEscapeXML(NSString *text) {
+static inline NSString *VIMWindowsEscapeXML(NSString *text) {
     if (!text.length) return @"";
     NSMutableString *out = [NSMutableString stringWithCapacity:text.length + 8];
     for (NSUInteger i = 0; i < text.length; i++) {
@@ -1656,16 +1659,31 @@ NS_INLINE NSString *VIMWindowsEscapeXML(NSString *text) {
 }
 
 /// Microsoft public Generic Install Key (selects edition in WinPE without activating).
-/// Excludes Server SKUs and pre-Win8 RTM builds (< 9200), matching `vag-vm-create.py:resolve_product_key`.
-NS_INLINE NSString * _Nullable VIMWindowsGenericInstallKey(NSString *guest, NSString * _Nullable editionID, NSUInteger build, BOOL isServer) {
-    if (isServer || (build > 0 && build < 9200)) return nil;
+/// Covers Vista client RTM–SP2 (6000..6003, where WinPE strictly requires a key) and
+/// Win8–11 RTM+ (>= 9200). Excludes Server SKUs, Longhorn, Win7, and Win8 pre-RTM previews,
+/// matching `vag-vm-create.py:resolve_product_key`.
+static inline NSString * _Nullable VIMWindowsGenericInstallKey(NSString *guest, NSString * _Nullable editionID, NSUInteger build, BOOL isServer) {
     NSString *sku = [(editionID ?: @"") lowercaseString];
-    if ([sku rangeOfString:@"server"].location != NSNotFound) return nil;
+    if (isServer || [sku rangeOfString:@"server"].location != NSNotFound) return nil;
+    BOOL isVistaRelease = (build >= 6000 && build <= 6003) || (build == 0 && [guest isEqual:@"vista"]);
+    if (!isVistaRelease && build > 0 && build < 9200) return nil;
     NSString *keyFamily = guest;
     if (build >= 22000) keyFamily = @"win11";
     else if (build >= 10240) keyFamily = @"win10";
     else if (build >= 9600) keyFamily = @"win81";
     else if (build >= 9200) keyFamily = @"win8";
+    else if (isVistaRelease) keyFamily = @"vista";
+    if ([keyFamily isEqual:@"vista"]) {
+        NSDictionary *m = @{
+            @"ultimate": @"VMCB9-FDRV6-6CDQM-RV23K-RP8F7",
+            @"business": @"4D2XH-PRBMM-8Q22B-K8BM3-MRW4W",
+            @"homepremium": @"X9HTF-MKJQQ-XK376-TJ7T4-76PKF",
+            @"homebasic": @"RCG7P-TX42D-HM8FM-TCFCW-3V4VD",
+            @"starter": @"X9PYV-YBQRV-9BXWV-TQDMK-QDWK4",
+            @"enterprise": @"VKK3X-68KWM-X2YGT-QR4M6-4BWMV",
+        };
+        return m[sku] ?: m[@"ultimate"];
+    }
     if ([keyFamily isEqual:@"win8"]) {
         NSDictionary *m = @{
             @"professional": @"XKY4K-2NRWR-8F6P2-448RF-CRYQH",
@@ -1701,7 +1719,7 @@ NS_INLINE NSString * _Nullable VIMWindowsGenericInstallKey(NSString *guest, NSSt
 }
 
 /// Maps BCP-47 language tag (e.g. `zh-CN`) to Windows InputLocale `LCID:KLID`.
-NS_INLINE NSString *VIMWindowsInputLocaleForBCP47(NSString * _Nullable bcp47) {
+static inline NSString *VIMWindowsInputLocaleForBCP47(NSString * _Nullable bcp47) {
     NSDictionary<NSString *, NSString *> *map = @{
         @"en-us": @"0409:00000409", @"en-gb": @"0809:00000809",
         @"zh-cn": @"0804:00000804", @"zh-tw": @"0404:00000404", @"zh-hk": @"0c04:00000409",
@@ -1714,7 +1732,7 @@ NS_INLINE NSString *VIMWindowsInputLocaleForBCP47(NSString * _Nullable bcp47) {
 }
 
 /// Maps a macOS IANA timezone name to a Windows TimeZone ID and NT5 numeric index.
-NS_INLINE NSString *VIMWindowsTimeZoneForIANA(NSString * _Nullable iana, NSString * _Nullable * _Nullable outNT5Index) {
+static inline NSString *VIMWindowsTimeZoneForIANA(NSString * _Nullable iana, NSString * _Nullable * _Nullable outNT5Index) {
     NSDictionary<NSString *, NSArray<NSString *> *> *map = @{
         @"Asia/Shanghai": @[@"China Standard Time", @"210"],
         @"Asia/Chongqing": @[@"China Standard Time", @"210"],
@@ -1744,7 +1762,7 @@ NS_INLINE NSString *VIMWindowsTimeZoneForIANA(NSString * _Nullable iana, NSStrin
 /// When `includeExpressHook` is YES, adds the `specialize` `stage-express.cmd`
 /// staging command and `oobeSystem` `FirstLogonCommands` fallback (identical to
 /// `vag-vm-create.py`), staging `express/`, `tools/`, and `updates/` into `%SystemDrive%\vag\`.
-NS_INLINE NSString *VIMWindowsRenderAutounattendXMLWithOptions(NSString *guest,
+static inline NSString *VIMWindowsRenderAutounattendXMLWithOptions(NSString *guest,
                                                                NSString *arch,
                                                                NSUInteger build,
                                                                NSInteger imageIndex,
@@ -1786,7 +1804,9 @@ NS_INLINE NSString *VIMWindowsRenderAutounattendXMLWithOptions(NSString *guest,
     // Strictly scope <OOBE> elements by continuous NT build milestones (isomorphic to vag-vm-create.py):
     // - < 7600 (Longhorn/Vista) MUST NOT emit HideWirelessSetupInOOBE
     // - < 8102 (Longhorn/Vista/Win7) MUST NOT emit HideOEMRegistrationScreen /
-    //   HideOnlineAccountScreens / HideLocalAccountScreen (oobeldr.exe 0x80220001)
+    //   HideOnlineAccountScreens / HideLocalAccountScreen (oobeldr.exe 0x80220001),
+    //   and uses standard Vista/Win7 SkipMachineOOBE + SkipUserOOBE so retail media
+    //   with no product key completes OOBE cleanly without pausing on the key prompt.
     // - >= 10240 (Win10/Win11+) omits deprecated NetworkLocation
     NSMutableString *oobeBody = [NSMutableString stringWithString:@"<HideEULAPage>true</HideEULAPage>"];
     if (effectiveBuild >= VIMWindowsBuildWin8DP) {
@@ -1799,7 +1819,10 @@ NS_INLINE NSString *VIMWindowsRenderAutounattendXMLWithOptions(NSString *guest,
         [oobeBody appendString:@"<NetworkLocation>Work</NetworkLocation>"];
     }
     [oobeBody appendString:@"<ProtectYourPC>3</ProtectYourPC>"];
-    if (effectiveBuild >= VIMWindowsBuildWin8DP) {
+    if (effectiveBuild < VIMWindowsBuildWin8DP) {
+        [oobeBody appendString:@"<SkipMachineOOBE>true</SkipMachineOOBE>"
+                               "<SkipUserOOBE>true</SkipUserOOBE>"];
+    } else {
         [oobeBody appendString:@"<HideOnlineAccountScreens>true</HideOnlineAccountScreens>"
                                "<HideLocalAccountScreen>true</HideLocalAccountScreen>"];
     }
@@ -1888,7 +1911,7 @@ NS_INLINE NSString *VIMWindowsRenderAutounattendXMLWithOptions(NSString *guest,
         xmlArch, oobeBody, escUser, escUser, escPass, escUser, escPass, firstLogonBlock];
 }
 
-NS_INLINE NSString *VIMWindowsRenderAutounattendXML(NSString *guest,
+static inline NSString *VIMWindowsRenderAutounattendXML(NSString *guest,
                                                     NSString *arch,
                                                     NSUInteger build,
                                                     NSInteger imageIndex,
@@ -1904,7 +1927,7 @@ NS_INLINE NSString *VIMWindowsRenderAutounattendXML(NSString *guest,
 
 /// Resolves the directory containing ExpressInstall batch templates (`stage-express.cmd`,
 /// `post-install.cmd`, `xp-post-install.cmd`) from the app bundle or dev checkout.
-NS_INLINE NSString * _Nullable VIMWindowsExpressTemplatesDirectory(void) {
+static inline NSString * _Nullable VIMWindowsExpressTemplatesDirectory(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     NSString *resPath = NSBundle.mainBundle.resourcePath;
@@ -1932,7 +1955,7 @@ NS_INLINE NSString * _Nullable VIMWindowsExpressTemplatesDirectory(void) {
 /// Packages `Autounattend.xml`, `VAG_EXPRESS.TAG`, `express/{stage-express.cmd,post-install.cmd,express.cfg}`,
 /// optional `tools/` (copied from `guestToolsISOPath`), and optional `updates/` (short Joliet-safe
 /// `01_KB4490628_<arch>.msu`..`03_KB3140245_<arch>.msu` + `updates/manifest.json`) into `outputISOURL`.
-NS_INLINE BOOL VIMWindowsCreateExpressISO(NSString *xml,
+static inline BOOL VIMWindowsCreateExpressISO(NSString *xml,
                                           NSString *guest,
                                           NSString *arch,
                                           NSUInteger build,
@@ -2111,7 +2134,7 @@ NS_INLINE BOOL VIMWindowsCreateExpressISO(NSString *xml,
 }
 
 /// Packages `autounattend.xml` into an ISO-9660/Joliet image using `/usr/bin/hdiutil makehybrid`.
-NS_INLINE BOOL VIMWindowsCreateExpressISOFromXML(NSString *xml, NSURL *outputISOURL, NSError * _Nullable * _Nullable error) {
+static inline BOOL VIMWindowsCreateExpressISOFromXML(NSString *xml, NSURL *outputISOURL, NSError * _Nullable * _Nullable error) {
     return VIMWindowsCreateExpressISO(xml, @"windows", @"x64", 0, nil, nil, nil, @"", outputISOURL, error);
 }
 
@@ -2119,7 +2142,7 @@ NS_INLINE BOOL VIMWindowsCreateExpressISOFromXML(NSString *xml, NSURL *outputISO
 /// Uses `UnattendMode=DefaultHide` because GUI Express Install does not bundle a
 /// product key (allowing Retail/VLK XP ISOs to prompt only for the key instead of
 /// failing under `FullUnattended`), and keeps `FullName` pure printable ASCII.
-NS_INLINE NSString *VIMWindowsRenderXPWinntSIF(NSString *username, NSString * _Nullable password, NSString * _Nullable language) {
+static inline NSString *VIMWindowsRenderXPWinntSIF(NSString *username, NSString * _Nullable password, NSString * _Nullable language) {
     NSString *(^cleanASCII)(NSString *, NSString *) = ^NSString *(NSString *s, NSString *fallback) {
         NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
         for (NSUInteger i = 0; i < s.length; i++) {
@@ -2188,7 +2211,7 @@ NS_INLINE NSString *VIMWindowsRenderXPWinntSIF(NSString *username, NSString * _N
 }
 
 /// Builds a 1.44 MiB (2880 x 512) FAT12 floppy image containing `WINNT.SIF` in its root directory.
-NS_INLINE NSData * _Nullable VIMWindowsBuildFAT12FloppyWithWinntSIF(NSString *sifContent) {
+static inline NSData * _Nullable VIMWindowsBuildFAT12FloppyWithWinntSIF(NSString *sifContent) {
     NSData *payload = [sifContent dataUsingEncoding:NSUTF8StringEncoding];
     if (!payload.length || payload.length > 64 * 1024) return nil;
     const NSUInteger totalBytes = 2880 * 512;

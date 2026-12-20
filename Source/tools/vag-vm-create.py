@@ -118,6 +118,21 @@ BUILD_WIN11_MIN = 21996       # Windows 11 (21996 leaked preview .. 28000+ & fut
 # Used ONLY to select the edition and bypass the WinPE key prompt during
 # unattended deployment — never performs activation.
 GENERIC_INSTALL_KEYS: Dict[str, Dict[str, Dict[str, str]]] = {
+    # Windows Vista WinPE strictly pauses on an empty <ProductKey> (unlike Win7 SP1).
+    # Non-activatable Microsoft WAIK/OPK default setup keys (retail) and official KMS GVLKs (volume).
+    "vista": {
+        "retail": {
+            "ultimate": "VMCB9-FDRV6-6CDQM-RV23K-RP8F7",
+            "business": "4D2XH-PRBMM-8Q22B-K8BM3-MRW4W",
+            "homepremium": "X9HTF-MKJQQ-XK376-TJ7T4-76PKF",
+            "homebasic": "RCG7P-TX42D-HM8FM-TCFCW-3V4VD",
+            "starter": "X9PYV-YBQRV-9BXWV-TQDMK-QDWK4",
+        },
+        "volume": {
+            "business": "YFKBB-PQJJV-G996G-VWGXY-2V3X8",
+            "enterprise": "VKK3X-68KWM-X2YGT-QR4M6-4BWMV",
+        },
+    },
     "win8": {
         "retail": {
             "professional": "XKY4K-2NRWR-8F6P2-448RF-CRYQH",
@@ -519,8 +534,13 @@ def resolve_product_key(
     """Determine ProductKey for Autounattend.xml (user override -> Generic Key/GVLK -> empty)."""
     if user_key is not None and user_key.strip():
         return user_key.strip().upper()
-    # Pre-Win8, Server editions, and early previews accept empty key (or have no generic desktop key).
-    if is_server or (build > 0 and build < 9200):
+    # Server SKUs, Longhorn, Win7, and pre-Win8 RTM previews use empty key (Vista 6000..6003 client
+    # strictly requires a non-activatable setup key in WinPE so unattended install does not pause).
+    sku = sku_id.strip().lower()
+    if is_server or "server" in sku:
+        return ""
+    is_vista_release = (6000 <= build <= 6003) or (build == 0 and guest == "vista")
+    if not is_vista_release and (build > 0 and build < 9200):
         return ""
     key_family = guest
     if build >= BUILD_WIN11_MIN:
@@ -531,6 +551,8 @@ def resolve_product_key(
         key_family = "win81"
     elif build >= 9200:
         key_family = "win8"
+    elif is_vista_release:
+        key_family = "vista"
     if is_preview and key_family not in ("win10", "win11"):
         return ""
 
@@ -540,7 +562,6 @@ def resolve_product_key(
     is_vl = (vl == 1) or (channel.strip().lower() == "volume")
     primary = "volume" if is_vl else "retail"
     secondary = "retail" if is_vl else "volume"
-    sku = sku_id.strip().lower()
     for bucket in (primary, secondary):
         keys = table.get(bucket, {})
         if sku in keys:
@@ -548,7 +569,12 @@ def resolve_product_key(
         for k_sku, k_val in keys.items():
             if sku.startswith(k_sku):
                 return k_val
-    return table.get(primary, {}).get("professional", "")
+    return (
+        table.get(primary, {}).get("professional")
+        or table.get(primary, {}).get("ultimate")
+        or table.get(primary, {}).get("business")
+        or ""
+    )
 
 
 def resolve_input_locale(default_lang: str, override: Optional[str], add_us_keyboard: bool) -> str:
@@ -693,7 +719,9 @@ def build_autounattend_xml(
     # Strictly scope <OOBE> elements by continuous NT build milestones:
     # - < 7600 (Longhorn/Vista) MUST NOT include HideWirelessSetupInOOBE
     # - < 8102 (Longhorn/Vista/Win7) MUST NOT include HideOEMRegistrationScreen /
-    #   HideOnlineAccountScreens / HideLocalAccountScreen (oobeldr.exe 0x80220001)
+    #   HideOnlineAccountScreens / HideLocalAccountScreen (oobeldr.exe 0x80220001),
+    #   and uses standard Vista/Win7 SkipMachineOOBE + SkipUserOOBE so retail media
+    #   with no product key completes OOBE cleanly without pausing on the key prompt.
     # - >= 10240 (Win10/Win11+) omits deprecated NetworkLocation
     oobe_lines = [
         "        <HideEULAPage>true</HideEULAPage>",
@@ -705,7 +733,10 @@ def build_autounattend_xml(
     if not version_at_least_build(nt_ver, BUILD_OOBE_NO_NETLOC):
         oobe_lines.append("        <NetworkLocation>Work</NetworkLocation>")
     oobe_lines.append("        <ProtectYourPC>3</ProtectYourPC>")
-    if version_at_least_build(nt_ver, BUILD_OOBE_ONLINE_HIDE):
+    if not version_at_least_build(nt_ver, BUILD_OOBE_ONLINE_HIDE):
+        oobe_lines.append("        <SkipMachineOOBE>true</SkipMachineOOBE>")
+        oobe_lines.append("        <SkipUserOOBE>true</SkipUserOOBE>")
+    else:
         oobe_lines.append("        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>")
         oobe_lines.append("        <HideLocalAccountScreen>true</HideLocalAccountScreen>")
     oobe_xml = "\n".join(oobe_lines)
@@ -751,6 +782,14 @@ def build_autounattend_xml(
         '& copy /y %d:\\express\\* %SystemDrive%\\vag\\express\\ >nul '
         '& attrib -r %SystemDrive%\\vag\\express\\* >nul 2>&1 '
         '& call %SystemDrive%\\vag\\express\\post-install.cmd %d:))"'
+    )
+
+    # <RequiresUserInput> under FirstLogonCommands/SynchronousCommand was added in Windows 7 (7600);
+    # Vista oobeldr.exe rejects it as an undefined setting in Microsoft-Windows-Shell-Setup.
+    requires_user_input_xml = (
+        "\n          <RequiresUserInput>false</RequiresUserInput>"
+        if version_at_least_build(nt_ver, BUILD_OOBE_WIRELESS)
+        else ""
     )
 
     xml_str = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -845,8 +884,7 @@ def build_autounattend_xml(
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
           <Description>Virtual Aero Glass Express Post-Install</Description>
-          <CommandLine>{_xe(first_logon_cmd)}</CommandLine>
-          <RequiresUserInput>false</RequiresUserInput>
+          <CommandLine>{_xe(first_logon_cmd)}</CommandLine>{requires_user_input_xml}
         </SynchronousCommand>
       </FirstLogonCommands>
     </component>
@@ -1964,6 +2002,9 @@ def _download_entry_with_retries(
     consecutive_failures = 0
     total_attempts = 0
 
+    guest_key = str(entry.get("guest") or "").strip().lower()
+    guest_label = {"vista": "Windows Vista", "win7": "Windows 7"}.get(guest_key, "Windows")
+
     def _on_bytes(recvd: int, bps: float) -> None:
         agg = min(base_offset + recvd, total_bytes)
         speed = _format_update_speed(bps)
@@ -1972,9 +2013,9 @@ def _download_entry_with_retries(
         else:
             pair = f"{agg / 1000.0:.1f} / {total_bytes / 1000.0:.1f} KB"
         if speed:
-            emit_progress(f"Downloading Windows 7 updates ({entry_index}/{total_count} · {pair} · {speed})…")
+            emit_progress(f"Downloading {guest_label} updates ({entry_index}/{total_count} · {pair} · {speed})…")
         else:
-            emit_progress(f"Downloading Windows 7 updates ({entry_index}/{total_count} · {pair})…")
+            emit_progress(f"Downloading {guest_label} updates ({entry_index}/{total_count} · {pair})…")
 
     while total_attempts < max_total:
         total_attempts += 1
@@ -2787,9 +2828,14 @@ def create_vm_from_args(
             except UpdateNetworkError as exc:
                 if updates_mode != "auto":
                     raise
+                fallback_note = (
+                    "(DirectX 11 / Direct2D Platform Update and TLS 1.2 will not be pre-installed until applied later)."
+                    if guest == "vista"
+                    else "(shared folders will fall back to WebDAV until updates are installed)."
+                )
                 advisories.append(
                     f"Windows updates could not be staged ({exc}); continuing without bundled updates "
-                    "(shared folders will fall back to WebDAV until updates are installed)."
+                    f"{fallback_note}"
                 )
                 print(f"warning: {exc}", file=sys.stderr)
                 updates_meta = {

@@ -590,6 +590,15 @@ int main(int argc, const char *argv[]) {
                     @"nic": VIMWindowsNetworkAdapter(@"winxp", xp64Cfg),
                     @"audio": VIMWindowsAudioDeviceArgumentsForConfiguration(@"winxp", xp64Cfg, @"ac97", NO),
                 },
+                @"vista": @{
+                    @"machine": VIMWindowsMachineArgument(@"vista", @{}),
+                    @"cpu": VIMWindowsCPUArgument(@"vista", @{}, YES, NO),
+                    @"mem": @(VIMWindowsEffectiveMemoryMiB(@"vista", @{}, 4096, 65536)),
+                    @"usb": VIMWindowsUSBTopologyArgumentsForConfiguration(@"vista", @{}),
+                    @"disk": VIMWindowsSystemDiskDeviceArguments(@"pc", @"ahci", @"system"),
+                    @"nic": VIMWindowsNetworkAdapter(@"vista", @{}),
+                    @"audio": VIMWindowsAudioDeviceArgumentsForConfiguration(@"vista", @{}, @"usb-audio", NO),
+                },
                 @"win7": @{
                     @"machine": VIMWindowsMachineArgument(@"win7", @{}),
                     @"cpu": VIMWindowsCPUArgument(@"win7", @{}, YES, NO),
@@ -672,7 +681,25 @@ def _qmp_cmd(sock: socket.socket, buf: bytearray, execute: str, arguments: dict 
 
 
 class WindowsProfilesTests(unittest.TestCase):
-    def _compile_probe(self, root: Path) -> Path:
+    _probe_tmpdir: tempfile.TemporaryDirectory[str] | None = None
+    _probe_bin: Path | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._probe_tmpdir = tempfile.TemporaryDirectory(prefix="vag-test-hypervisor-compat-prof-", dir="/tmp")
+        cls._probe_bin = cls._compile_probe(Path(cls._probe_tmpdir.name))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._probe_tmpdir is not None:
+            cls._probe_tmpdir.cleanup()
+            cls._probe_tmpdir = None
+            cls._probe_bin = None
+        super().tearDownClass()
+
+    @classmethod
+    def _compile_probe(cls, root: Path) -> Path:
         # 1. Strict standalone header compilation on BOTH arm64 and x86_64.
         strict_src = root / "strict_headers.m"
         strict_src.write_text(
@@ -714,10 +741,9 @@ class WindowsProfilesTests(unittest.TestCase):
         return bin_path
 
     def test_continuous_nt_version_model_and_validation(self):
-        with tempfile.TemporaryDirectory(prefix="vag-test-hypervisor-compat-prof-", dir="/tmp") as td:
-            probe = self._compile_probe(Path(td))
-            res = subprocess.run((str(probe),), capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
+        assert self._probe_bin is not None
+        res = subprocess.run((str(self._probe_bin),), capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
 
     def test_monitor_domain_keepers_expanded_to_64(self):
         monitor_c = (SOURCE_DIR / "HybridHypervisor" / "Monitor" / "monitor.c").read_text()
@@ -771,8 +797,8 @@ class WindowsProfilesTests(unittest.TestCase):
     def test_qemu_qmp_dry_runs_across_eras_and_dynamic_slot0_dmg(self):
         with tempfile.TemporaryDirectory(prefix="vag-test-hypervisor-compat-qemu-", dir="/tmp") as td:
             root = Path(td)
-            probe = self._compile_probe(root)
-            out = subprocess.check_output((str(probe), "--dump-qemu"), text=True)
+            assert self._probe_bin is not None
+            out = subprocess.check_output((str(self._probe_bin), "--dump-qemu"), text=True)
             fixtures = json.loads(out)
 
             disk = root / "system.img"
@@ -908,7 +934,14 @@ class WindowsProfilesTests(unittest.TestCase):
             self.assertIn("dev: rtl8139", qtree_xp64)
             self.assertIn("dev: AC97", qtree_xp64)
 
-            # 4. Win7 SP1 baseline: pc + ahci0 + e1000 + intel-hda, no xHCI
+            # 4a. Vista SP2 baseline: pc + ahci0 + e1000 + usb-audio, no xHCI
+            _, _, qtree_vista = run_qemu("vista", fixtures["vista"])
+            self.assertNotIn("qemu-xhci", qtree_vista)
+            self.assertIn('dev: ich9-ahci, id "ahci0"', qtree_vista)
+            self.assertIn("dev: e1000", qtree_vista)
+            self.assertIn("dev: usb-audio", qtree_vista)
+
+            # 4b. Win7 SP1 baseline: pc + ahci0 + e1000 + intel-hda, no xHCI
             _, _, qtree_w7 = run_qemu("win7", fixtures["win7"])
             self.assertNotIn("qemu-xhci", qtree_w7)
             self.assertIn('dev: ich9-ahci, id "ahci0"', qtree_w7)
@@ -1000,6 +1033,8 @@ int main(int argc, const char *argv[]) {
         EXPECT(spinUntil(5.0, ^BOOL { return agent.isConnected; }), "agent connects and receives hello");
 
         EXPECT([agent.virtioFsState isEqualToString:@"idle"], "hello virtioFsState=idle parsed");
+        EXPECT([agent.agentVersion isEqualToString:@"1.2.3"], "hello agentVersion parsed");
+        EXPECT([agent.driverVersion isEqualToString:@"100.100.104.58210"], "hello driverVersion parsed");
         EXPECT(agent.virtioFsShareCount == 0, "hello virtioFsShareCount=0 parsed");
         EXPECT(agent.guestKB4490628Present, "hello kb4490628Present=true parsed");
         EXPECT(!agent.guestKB4474419Present, "hello kb4474419Present=false parsed");
@@ -1040,6 +1075,7 @@ int main(int argc, const char *argv[]) {
         EXPECT(!agent.guestUpdatesPending, "guestUpdatesPending cleared after install-updates-result");
 
         [agent stop];
+        EXPECT(agent.agentVersion == nil && agent.driverVersion == nil, "stop clears cached agentVersion and driverVersion");
         return 0;
     }
 }
@@ -1077,6 +1113,8 @@ int main(int argc, const char *argv[]) {
                         "type": "hello",
                         "os": "Windows 7 SP1",
                         "osBuild": 7601,
+                        "agentVersion": "1.2.3",
+                        "driverVersion": "100.100.104.58210",
                         "virtioFsState": "idle",
                         "virtioFsReason": "",
                         "virtioFsShareCount": 0,
@@ -1343,6 +1381,7 @@ int main(int argc, const char *argv[]) {
         EXPECT(!agent.isConnected && !agent.guestDevRpcEnabled, "disconnect clears connected and guestDevRpcEnabled");
 
         [agent stop];
+        EXPECT(agent.agentVersion == nil && agent.driverVersion == nil, "stop clears cached agentVersion and driverVersion");
         return 0;
     }
 }
@@ -1671,6 +1710,25 @@ int main(int argc, const char *argv[]) {
         NSDictionary *w10EfiInfo = VIMWindowsInspectMountedDirectory(w10Dir);
         EXPECT([w10EfiInfo[@"HasUEFIBoot"] boolValue], "w10 with EFI/BOOT/BOOTX64.EFI reports HasUEFIBoot=YES");
 
+        // 1b. Multi-edition Vista SP2 x64 WIM lacking <EDITIONID> falls back to <FLAGS> and picks ULTIMATE (idx 3) over BUSINESS (idx 0).
+        NSString *vistaDir = [root stringByAppendingPathComponent:@"vista_iso"];
+        NSString *vistaSources = [vistaDir stringByAppendingPathComponent:@"sources"];
+        EXPECT([fm createDirectoryAtPath:vistaSources withIntermediateDirectories:YES attributes:nil error:nil], "mkdir vista");
+        NSString *vistaWimXml =
+            @"<WIM>"
+             "<IMAGE INDEX=\"1\"><NAME>Windows Vista BUSINESS</NAME><FLAGS>BUSINESS</FLAGS><WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>6</MAJOR><MINOR>0</MINOR><BUILD>6002</BUILD><SPBUILD>18005</SPBUILD><SPLEVEL>2</SPLEVEL></VERSION><LANGUAGES><DEFAULT>zh-CN</DEFAULT></LANGUAGES></WINDOWS></IMAGE>"
+             "<IMAGE INDEX=\"2\"><NAME>Windows Vista HOMEBASIC</NAME><FLAGS>HOMEBASIC</FLAGS><WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>6</MAJOR><MINOR>0</MINOR><BUILD>6002</BUILD><SPBUILD>18005</SPBUILD><SPLEVEL>2</SPLEVEL></VERSION><LANGUAGES><DEFAULT>zh-CN</DEFAULT></LANGUAGES></WINDOWS></IMAGE>"
+             "<IMAGE INDEX=\"3\"><NAME>Windows Vista HOMEPREMIUM</NAME><FLAGS>HOMEPREMIUM</FLAGS><WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>6</MAJOR><MINOR>0</MINOR><BUILD>6002</BUILD><SPBUILD>18005</SPBUILD><SPLEVEL>2</SPLEVEL></VERSION><LANGUAGES><DEFAULT>zh-CN</DEFAULT></LANGUAGES></WINDOWS></IMAGE>"
+             "<IMAGE INDEX=\"4\"><NAME>Windows Vista ULTIMATE</NAME><FLAGS>ULTIMATE</FLAGS><WINDOWS><ARCH>9</ARCH><VERSION><MAJOR>6</MAJOR><MINOR>0</MINOR><BUILD>6002</BUILD><SPBUILD>18005</SPBUILD><SPLEVEL>2</SPLEVEL></VERSION><LANGUAGES><DEFAULT>zh-CN</DEFAULT></LANGUAGES></WINDOWS></IMAGE>"
+             "</WIM>";
+        EXPECT(writeSyntheticWIM([vistaSources stringByAppendingPathComponent:@"install.wim"], vistaWimXml), "write vista wim");
+        NSDictionary *vistaInfo = VIMWindowsInspectMountedDirectory(vistaDir);
+        EXPECT([vistaInfo[@"Supported"] boolValue] && [vistaInfo[@"Guest"] isEqual:@"vista"] && [vistaInfo[@"GuestArch"] isEqual:@"x64"], "vista sp2 supported x64");
+        EXPECT([vistaInfo[@"GuestBuild"] unsignedIntegerValue] == 6002 && [vistaInfo[@"Language"] isEqual:@"zh-CN"], "vista sp2 build 6002 zh-CN");
+        EXPECT([vistaInfo[@"DefaultEditionIndex"] unsignedIntegerValue] == 3, "Vista <FLAGS> fallback prefers ULTIMATE (idx 3) over BUSINESS (idx 0)");
+        NSArray *vistaEds = vistaInfo[@"Editions"];
+        EXPECT(vistaEds.count == 4 && [vistaEds[3][@"EditionID"] isEqual:@"ULTIMATE"], "Vista edition 4 carries FLAGS fallback EditionID=ULTIMATE");
+
         // 2. ARM64-only WIM MUST be rejected cleanly.
         NSString *armDir = [root stringByAppendingPathComponent:@"arm64_iso"];
         NSString *armSources = [armDir stringByAppendingPathComponent:@"SOURCES"];
@@ -1709,11 +1767,13 @@ int main(int argc, const char *argv[]) {
         // 4. Autounattend XML rendering (Vista/Win7/Win8/Win10/Win11 OOBE build-gating, MBR vs GPT, Server/preview key guards) + strict NSXMLDocument validation.
         NSError *xmlErr = nil;
 
-        NSString *vistaXml = VIMWindowsRenderAutounattendXML(@"vista", @"x64", 6002, 1, @"Ultimate", @"en-US", @"Tester", @"", NO, NO);
+        NSString *vistaXml = VIMWindowsRenderAutounattendXMLWithOptions(@"vista", @"x64", 6002, 4, @"ULTIMATE", @"en-US", @"Tester", @"", NO, NO, YES);
         EXPECT([[NSXMLDocument alloc] initWithXMLString:vistaXml options:NSXMLNodeLoadExternalEntitiesNever error:&xmlErr] != nil, "Vista XML parses strictly");
+        EXPECT(![vistaXml containsString:@"RequiresUserInput"], "Vista (<7600) MUST omit Win7-only RequiresUserInput");
         EXPECT([vistaXml containsString:@"<HideEULAPage>true</HideEULAPage>"], "Vista includes HideEULAPage");
         EXPECT([vistaXml containsString:@"<NetworkLocation>Work</NetworkLocation>"], "Vista includes NetworkLocation");
         EXPECT([vistaXml containsString:@"<ProtectYourPC>3</ProtectYourPC>"], "Vista includes ProtectYourPC");
+        EXPECT([vistaXml containsString:@"<SkipMachineOOBE>true</SkipMachineOOBE>"] && [vistaXml containsString:@"<SkipUserOOBE>true</SkipUserOOBE>"], "Vista (<8102) includes SkipMachineOOBE + SkipUserOOBE");
         EXPECT(![vistaXml containsString:@"HideWirelessSetupInOOBE"], "Vista (<7600) MUST omit HideWirelessSetupInOOBE");
         EXPECT(![vistaXml containsString:@"HideOEMRegistrationScreen"], "Vista (<8102) MUST omit HideOEMRegistrationScreen");
         EXPECT(![vistaXml containsString:@"HideOnlineAccountScreens"], "Vista (<8102) MUST omit HideOnlineAccountScreens");
@@ -1729,7 +1789,7 @@ int main(int argc, const char *argv[]) {
         EXPECT(![w7Xml containsString:@"HideOEMRegistrationScreen"], "Win7 (<8102) MUST omit HideOEMRegistrationScreen (oobeldr 0x80220001)");
         EXPECT(![w7Xml containsString:@"HideOnlineAccountScreens"], "Win7 omits Win8+ HideOnlineAccountScreens");
         EXPECT(![w7Xml containsString:@"HideLocalAccountScreen"], "Win7 omits Win8+ HideLocalAccountScreen");
-        EXPECT(![w7Xml containsString:@"SkipMachineOOBE"], "Win7 omits deprecated SkipMachineOOBE");
+        EXPECT([w7Xml containsString:@"<SkipMachineOOBE>true</SkipMachineOOBE>"] && [w7Xml containsString:@"<SkipUserOOBE>true</SkipUserOOBE>"], "Win7 (<8102) includes SkipMachineOOBE + SkipUserOOBE for blank retail product-key OOBE skip");
         EXPECT([w7Xml containsString:@"<PartitionID>1</PartitionID>"], "MBR installs to PartitionID 1");
 
         // build=0 fallback resolves guest default build instead of mis-gating Win7/Win10.
@@ -1746,12 +1806,14 @@ int main(int argc, const char *argv[]) {
         EXPECT([w8Xml containsString:@"<HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>"], "Win8 includes HideWirelessSetupInOOBE");
         EXPECT([w8Xml containsString:@"<NetworkLocation>Work</NetworkLocation>"], "Win8 (<10240) includes NetworkLocation");
         EXPECT([w8Xml containsString:@"HideOnlineAccountScreens"] && [w8Xml containsString:@"HideLocalAccountScreen"], "Win8 hides online/local account screens");
+        EXPECT(![w8Xml containsString:@"SkipMachineOOBE"] && ![w8Xml containsString:@"SkipUserOOBE"], "Win8 (>=8102) omits SkipMachineOOBE/SkipUserOOBE");
         EXPECT(![w8Xml containsString:@"BypassNRO"] && ![w8Xml containsString:@"BypassTPMCheck"], "Win8 omits Win10/11 keys");
 
         NSString *w10UnattendXml = VIMWindowsRenderAutounattendXML(@"win10", @"x64", 10240, 1, @"Professional", @"en-US", @"Tester", @"", YES, NO);
         EXPECT([[NSXMLDocument alloc] initWithXMLString:w10UnattendXml options:NSXMLNodeLoadExternalEntitiesNever error:&xmlErr] != nil, "Win10 1507 XML parses strictly");
         EXPECT([w10UnattendXml containsString:@"HideOEMRegistrationScreen"] && [w10UnattendXml containsString:@"HideWirelessSetupInOOBE"], "Win10 includes Win8+ OOBE flags");
         EXPECT(![w10UnattendXml containsString:@"NetworkLocation"], "Win10 (>=10240) omits deprecated NetworkLocation");
+        EXPECT(![w10UnattendXml containsString:@"SkipMachineOOBE"] && ![w10UnattendXml containsString:@"SkipUserOOBE"], "Win10 omits deprecated SkipMachineOOBE/SkipUserOOBE");
         EXPECT([w10UnattendXml containsString:@"BypassNRO"] && ![w10UnattendXml containsString:@"BypassTPMCheck"], "Win10 includes BypassNRO but omits Win11 LabConfig");
 
         NSString *w11Xml = VIMWindowsRenderAutounattendXML(@"win11", @"x64", 26100, 1, @"Professional", @"zh-CN", @"User&1", @"p<w>", YES, NO);
@@ -1762,11 +1824,22 @@ int main(int argc, const char *argv[]) {
         EXPECT([w11Xml containsString:@"HideWirelessSetupInOOBE"], "Win11 includes HideWirelessSetupInOOBE");
         EXPECT([w11Xml containsString:@"HideOnlineAccountScreens"], "Win11 hides online account screens");
         EXPECT(![w11Xml containsString:@"NetworkLocation"], "Win11 omits deprecated NetworkLocation");
+        EXPECT(![w11Xml containsString:@"SkipMachineOOBE"] && ![w11Xml containsString:@"SkipUserOOBE"], "Win11 omits deprecated SkipMachineOOBE/SkipUserOOBE");
         EXPECT([w11Xml containsString:@"BypassNRO"], "Win11 includes BypassNRO");
         EXPECT([w11Xml containsString:@"BypassTPMCheck"] && [w11Xml containsString:@"BypassStorageCheck"], "Win11 includes all LabConfig bypasses");
         EXPECT([w11Xml containsString:@"User&amp;1"] && [w11Xml containsString:@"p&lt;w&gt;"], "XML escapes special chars");
 
-        // 4b. Product-key guards: exclude Server SKUs and pre-Win8 RTM builds (< 9200), matching vag-vm-create.py.
+        // 4b. Product-key guards: Vista client RTM-SP2 + Win8-11 get non-activatable setup keys;
+        // exclude Server SKUs, Longhorn, Win7, and pre-Win8 RTM previews (< 9200), matching vag-vm-create.py.
+        EXPECT([VIMWindowsGenericInstallKey(@"vista", @"ULTIMATE", 6002, NO) isEqual:@"VMCB9-FDRV6-6CDQM-RV23K-RP8F7"], "Vista SP2 Ultimate gets non-activatable default setup key");
+        EXPECT([VIMWindowsGenericInstallKey(@"vista", @"BUSINESS", 6002, NO) isEqual:@"4D2XH-PRBMM-8Q22B-K8BM3-MRW4W"], "Vista SP2 Business gets non-activatable default setup key");
+        EXPECT([VIMWindowsGenericInstallKey(@"vista", @"ENTERPRISE", 6002, NO) isEqual:@"VKK3X-68KWM-X2YGT-QR4M6-4BWMV"], "Vista SP2 Enterprise gets KMS setup key");
+        EXPECT(VIMWindowsGenericInstallKey(@"vista", @"ServerStandard", 6002, YES) == nil, "Server 2008 gets no Vista client key");
+        EXPECT(VIMWindowsGenericInstallKey(@"vista", @"ServerEnterprise", 6002, NO) == nil, "Server 2008 EditionID gets no Vista client key even if isServer=NO");
+        EXPECT(VIMWindowsGenericInstallKey(@"longhorn", @"Ultimate", 5270, NO) == nil, "Longhorn 5270 gets no Vista key");
+        EXPECT(VIMWindowsGenericInstallKey(@"win7", @"Ultimate", 7601, NO) == nil, "Win7 SP1 gets no generic key (empty key works cleanly)");
+        EXPECT([vistaXml containsString:@"<Key>VMCB9-FDRV6-6CDQM-RV23K-RP8F7</Key>"], "Vista XML includes non-activatable default setup key");
+        EXPECT([w7Xml containsString:@"<ProductKey><Key></Key><WillShowUI>OnError</WillShowUI></ProductKey>"], "Win7 XML keeps empty key");
         EXPECT(VIMWindowsGenericInstallKey(@"win8", @"Professional", 9200, NO) != nil, "Win8 RTM Pro gets generic key");
         EXPECT(VIMWindowsGenericInstallKey(@"win8", @"Professional", 8400, NO) == nil, "Pre-9200 preview gets no generic key");
         EXPECT(VIMWindowsGenericInstallKey(@"win8", @"ServerStandard", 9200, YES) == nil, "Server 2012 gets no client key");

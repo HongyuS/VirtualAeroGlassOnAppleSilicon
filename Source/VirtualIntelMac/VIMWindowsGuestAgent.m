@@ -296,6 +296,8 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     self.pumpingInlineDrops = NO;
     self.connected = NO;
     self.awaitingPong = NO;
+    self.agentVersion = nil;
+    self.driverVersion = nil;
     self.guestDevRpcEnabled = NO;
     self.virtioFsState = nil;
     self.virtioFsReason = nil;
