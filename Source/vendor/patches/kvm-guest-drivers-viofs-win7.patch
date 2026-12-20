@@ -4214,7 +4214,7 @@ index b89071c..2af22e9 100644
      return ParseIds(ids, uid, gid);
  }
 diff --git a/viofs/svc/virtiofs.cpp b/viofs/svc/virtiofs.cpp
-index 2697709..58f2be2 100644
+index 2697709..640a7a1 100644
 --- a/viofs/svc/virtiofs.cpp
 +++ b/viofs/svc/virtiofs.cpp
 @@ -28,153 +28,476 @@
@@ -5667,7 +5667,7 @@ index 2697709..58f2be2 100644
      FileInfo->ReparseTag = 0;
  
      if (FileInfo->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-@@ -798,2341 +1013,4336 @@ static VOID SetFileInfo(VIRTFS *VirtFs, struct fuse_entry_out *entry, FSP_FSCTL_
+@@ -798,2341 +1013,4341 @@ static VOID SetFileInfo(VIRTFS *VirtFs, struct fuse_entry_out *entry, FSP_FSCTL_
          FileInfo->CreationTime = FileInfo->LastAccessTime;
      }
  
@@ -9564,12 +9564,17 @@ index 2697709..58f2be2 100644
 +
 +        AcquireSRWLockShared(&FileContext->HandleLock);
 +        uint64_t fh = FileContext->FileHandle;
-+        if (FileContext->Deleted.load(std::memory_order_acquire) || fh == INVALID_FILE_HANDLE)
++        if (FileContext->Deleted.load(std::memory_order_acquire))
 +        {
 +            ReleaseSRWLockShared(&FileContext->HandleLock);
 +            *PBytesTransferred += Length;
 +            Length = 0;
 +            break;
++        }
++        if (fh == INVALID_FILE_HANDLE)
++        {
++            ReleaseSRWLockShared(&FileContext->HandleLock);
++            return STATUS_INVALID_HANDLE;
 +        }
 +
 +        FUSE_HEADER_INIT(&write_in.hdr,
@@ -11655,7 +11660,7 @@ index 2697709..58f2be2 100644
  }
  
  static NTSTATUS ParseArgs(ULONG argc,
-@@ -3148,115 +5358,91 @@ static NTSTATUS ParseArgs(ULONG argc,
+@@ -3148,115 +5363,91 @@ static NTSTATUS ParseArgs(ULONG argc,
                            std::wstring &Tag,
                            std::wstring &Owner)
  {
@@ -11810,7 +11815,7 @@ index 2697709..58f2be2 100644
      RegistryGetVal(FS_SERVICE_REGKEY, L"Owner", Owner);
  }
  
-@@ -3264,38 +5450,27 @@ static VOID ParseRegistryCommon()
+@@ -3264,38 +5455,27 @@ static VOID ParseRegistryCommon()
  {
      OverflowUid = DEFAULT_OVERFLOWUID;
      OverflowGid = DEFAULT_OVERFLOWGID;
@@ -11862,7 +11867,7 @@ index 2697709..58f2be2 100644
      return STATUS_SUCCESS;
  }
  
-@@ -3303,41 +5478,56 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
+@@ -3303,41 +5483,56 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
  {
      std::wstring DebugLogFile{};
      ULONG DebugFlags{0};
@@ -11934,7 +11939,7 @@ index 2697709..58f2be2 100644
                             finalArgv,
                             DebugFlags,
                             DebugLogFile,
-@@ -3349,34 +5539,24 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
+@@ -3349,34 +5544,24 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
                             VolumePrefix,
                             Tag,
                             Owner);
@@ -11979,7 +11984,7 @@ index 2697709..58f2be2 100644
      if (RefreshEnabled && RefreshIntervalSec == 0)
      {
          RefreshIntervalSec = DEFAULT_REFRESH_INTERVAL_SEC;
-@@ -3389,99 +5569,92 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
+@@ -3389,99 +5574,92 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
      if (!DebugLogFile.empty())
      {
          Status = DebugLogSet(DebugLogFile);
@@ -12131,7 +12136,7 @@ index 2697709..58f2be2 100644
      delete VirtFs;
  
      return STATUS_SUCCESS;
-@@ -3489,17 +5662,47 @@ static NTSTATUS SvcStop(FSP_SERVICE *Service)
+@@ -3489,17 +5667,47 @@ static NTSTATUS SvcStop(FSP_SERVICE *Service)
  
  static NTSTATUS SvcControl(FSP_SERVICE *Service, ULONG Control, ULONG EventType, PVOID EventData)
  {
@@ -12187,7 +12192,7 @@ index 2697709..58f2be2 100644
      }
  
      return STATUS_SUCCESS;
-@@ -3507,24 +5710,18 @@ static NTSTATUS SvcControl(FSP_SERVICE *Service, ULONG Control, ULONG EventType,
+@@ -3507,24 +5715,18 @@ static NTSTATUS SvcControl(FSP_SERVICE *Service, ULONG Control, ULONG EventType,
  
  int wmain(int argc, wchar_t **argv)
  {
@@ -12215,7 +12220,7 @@ index 2697709..58f2be2 100644
      if (!NT_SUCCESS(Result))
      {
          FspServiceLog(EVENTLOG_ERROR_TYPE,
-@@ -3533,10 +5730,11 @@ int wmain(int argc, wchar_t **argv)
+@@ -3533,10 +5735,11 @@ int wmain(int argc, wchar_t **argv)
                        Result);
          return FspWin32FromNtStatus(Result);
      }
@@ -12228,7 +12233,7 @@ index 2697709..58f2be2 100644
      FspServiceDelete(Service);
  
      if (!NT_SUCCESS(Result))
-@@ -3548,5 +5746,5 @@ int wmain(int argc, wchar_t **argv)
+@@ -3548,5 +5751,5 @@ int wmain(int argc, wchar_t **argv)
          return FspWin32FromNtStatus(Result);
      }
  
