@@ -310,8 +310,10 @@ jobs:
             Source/tests/test_win7_driver_signing.py \
             Source/tests/test_win7_pe_imports.py \
             Source/tests/test_windows_profiles.py \
+            Source/tests/test_windows_updates_catalog.py \
             Source/tests/test_vag_vm_create.py \
             Source/tests/test_vag_ctl.py
+          ./Source/scripts/test-machine-configuration
 
           TMP_HH="$(mktemp -d "$RUNNER_TEMP/vag-hh-tests.XXXXXX")"
           trap 'rm -rf "$TMP_HH"' EXIT
