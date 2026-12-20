@@ -636,6 +636,54 @@ int main(int argc, char** argv) {
         self.assertIn('donePath.c_str()', wrk_body)
         self.assertNotIn('resultPath.c_str()) != INVALID_FILE_ATTRIBUTES', wrk_body)
 
+    def test_multilingual_shared_volume_label_contracts(self) -> None:
+        patch_path = SOURCE / 'vendor' / 'patches' / 'kvm-guest-drivers-viofs-win7.patch'
+        patch_raw = patch_path.read_bytes()
+        self.assertTrue(all(b < 128 for b in patch_raw), 'viofs patch must stay 100% pure ASCII')
+        patch_txt = patch_raw.decode('ascii')
+
+        for token in (
+            'ResolveLocalizedVolumeLabel',
+            'RefreshVolumeLabel',
+            'VolumeLabelLock',
+            'VirtioFsSvc\\\\Parameters',
+            'WTSGetActiveConsoleSessionId',
+            'WTSQueryUserToken',
+            'wtsapi32.dll',
+            'ImpersonateLoggedOnUser',
+            'RegOpenCurrentUser',
+            'RevertToSelf',
+            'PreferredUILanguages',
+            'PreferredUILanguagesPending',
+            'GetSystemDefaultUILanguage',
+            r'L"Mac \x5171\x4EAB\x6587\x4EF6\x5939"',
+            r'L"Mac \x5171\x4EAB\x8CC7\x6599\x593E"',
+            r'L"Mac \x5171\x6709\x30D5\x30A9\x30EB\x30C0"',
+            r'L"Mac \xACF5\xC720 \xD3F4\xB354"',
+            'L"Mac-Freigaben"',
+            'L"Partages Mac"',
+            'L"Archivos de Mac"',
+            'L"Pastas do Mac"',
+            'L"Condivisioni Mac"',
+            r'L"\x041E\x0431\x0449\x0438\x0435 \x043F\x0430\x043F\x043A\x0438 Mac"',
+            'L"Mac Shared Folders"',
+        ):
+            self.assertIn(token, patch_txt, f'Missing localized volume label contract in viofs patch: {token}')
+
+        agent_raw = AGENT_CPP.read_bytes()
+        self.assertTrue(all(b < 128 for b in agent_raw), 'vag_agent.cpp must stay 100% pure ASCII')
+        agent_txt = agent_raw.decode('ascii')
+        for token in (
+            'ResolveLocalizedWebDavLabel',
+            'ApplyWebDavLocalizedDriveLabel',
+            'MountPoints2',
+            '_LabelFromReg',
+            'SHCNE_UPDATEITEM',
+            r'L"Mac \x5171\x4EAB\x6587\x4EF6\x5939"',
+            'L"Mac Shared Folders"',
+        ):
+            self.assertIn(token, agent_txt, f'Missing localized label contract in vag_agent.cpp: {token}')
+
     def test_all_source_tools_batch_scripts_safe_expansion_and_guarded_delete(self) -> None:
         """Permanent static linter over every .bat/.cmd under Source/tools/.
 

@@ -1583,7 +1583,9 @@ void NotifyExplorerVirtioFsDriveChange(const std::string& prevState, int prevCou
         SHChangeNotify(SHCNE_DRIVEREMOVED, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, root.c_str(), nullptr);
         NotifyComputerFolderUpdated();
     } else if (newState == "active" && prevState == "active" && newCount > 0) {
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, root.c_str(), nullptr);
         SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, root.c_str(), nullptr);
+        NotifyComputerFolderUpdated();
     }
 }
 
@@ -2445,6 +2447,54 @@ void ConfigureAndStartWebClient() {
     CloseServiceHandle(scm);
 }
 
+std::wstring ResolveLocalizedWebDavLabel() {
+    LANGID langId = GetUserDefaultUILanguage();
+    if (langId == 0) langId = GetSystemDefaultUILanguage();
+    switch (PRIMARYLANGID(langId)) {
+        case LANG_CHINESE: {
+            WORD sub = SUBLANGID(langId);
+            if (sub == SUBLANG_CHINESE_TRADITIONAL ||
+                sub == SUBLANG_CHINESE_HONGKONG ||
+                sub == SUBLANG_CHINESE_MACAU) {
+                return L"Mac \x5171\x4EAB\x8CC7\x6599\x593E";
+            }
+            return L"Mac \x5171\x4EAB\x6587\x4EF6\x5939";
+        }
+        case LANG_JAPANESE:   return L"Mac \x5171\x6709\x30D5\x30A9\x30EB\x30C0";
+        case LANG_KOREAN:     return L"Mac \xACF5\xC720 \xD3F4\xB354";
+        case LANG_GERMAN:     return L"Mac-Freigaben";
+        case LANG_FRENCH:     return L"Partages Mac";
+        case LANG_SPANISH:    return L"Archivos de Mac";
+        case LANG_PORTUGUESE: return L"Pastas do Mac";
+        case LANG_ITALIAN:    return L"Condivisioni Mac";
+        case LANG_RUSSIAN:    return L"\x041E\x0431\x0449\x0438\x0435 \x043F\x0430\x043F\x043A\x0438 Mac";
+        default:              return L"Mac Shared Folders";
+    }
+}
+
+void ApplyWebDavLocalizedDriveLabel(const std::wstring& uncTarget) {
+    if (g_serviceMode.load() || uncTarget.size() < 4 || uncTarget[0] != L'\\' || uncTarget[1] != L'\\') {
+        return;
+    }
+    std::wstring mpKey = uncTarget;
+    for (auto& ch : mpKey) {
+        if (ch == L'\\') ch = L'#';
+    }
+    std::wstring regPath =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\" + mpKey;
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, regPath.c_str(), 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+        std::wstring label = ResolveLocalizedWebDavLabel();
+        RegSetValueExW(hk, L"_LabelFromReg", 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(label.c_str()),
+                       static_cast<DWORD>((label.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(hk);
+    }
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, L"Z:\\", nullptr);
+    NotifyComputerFolderUpdated();
+}
+
 std::wstring HttpUrlToDavUnc(const std::wstring& url) {
     // Convert "http://10.0.2.2:12345" -> "\\10.0.2.2@12345\DavWWWRoot"
     URL_COMPONENTSW uc = {};
@@ -2485,6 +2535,7 @@ void HandleMountSharesWorker(std::string urlUtf8, bool enabled) {
         if (WNetGetConnectionW(L"Z:", existing, &len) == NO_ERROR) {
             if (_wcsicmp(existing, httpTarget.c_str()) == 0 ||
                 (!uncTarget.empty() && _wcsicmp(existing, uncTarget.c_str()) == 0)) {
+                ApplyWebDavLocalizedDriveLabel(uncTarget);
                 EnqueueMessage("{\"type\":\"mount-result\",\"ok\":true,\"drive\":\"Z:\",\"error\":\"\"}");
                 bool ch = false;
                 std::string st = BuildStatusJson(ch);
@@ -2514,6 +2565,8 @@ void HandleMountSharesWorker(std::string urlUtf8, bool enabled) {
         if (rc != NO_ERROR) {
             ok = false;
             errMsg = "WNetAddConnection2W error " + std::to_string(rc);
+        } else {
+            ApplyWebDavLocalizedDriveLabel(uncTarget);
         }
     }
 

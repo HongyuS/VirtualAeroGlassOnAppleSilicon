@@ -4214,10 +4214,10 @@ index b89071c..2af22e9 100644
      return ParseIds(ids, uid, gid);
  }
 diff --git a/viofs/svc/virtiofs.cpp b/viofs/svc/virtiofs.cpp
-index 2697709..c34e26a 100644
+index 2697709..b6125e4 100644
 --- a/viofs/svc/virtiofs.cpp
 +++ b/viofs/svc/virtiofs.cpp
-@@ -28,153 +28,477 @@
+@@ -28,153 +28,478 @@
   */
  
  #pragma warning(push)
@@ -4683,7 +4683,8 @@ index 2697709..c34e26a 100644
 +    std::wstring MountPoint{L"\\\\.\\Z:"};
      std::wstring VolumePrefix{};
      std::wstring Tag{};
-+    std::wstring CachedVolumeName{L"Shared Folders"};
++    SRWLOCK VolumeLabelLock = SRWLOCK_INIT;
++    std::wstring CachedVolumeName{L"Mac Shared Folders"};
  
 -    UINT32 MaxPages{0};
 -    // A write request buffer size must not exceed this value.
@@ -4765,7 +4766,7 @@ index 2697709..c34e26a 100644
             const std::wstring &FileSystemName,
             const std::wstring &MountPoint,
             const std::wstring &VolumePrefix,
-@@ -184,9 +508,10 @@ struct VIRTFS
+@@ -184,9 +509,10 @@ struct VIRTFS
             bool AutoOwnerIds,
             uint32_t OwnerUid,
             uint32_t OwnerGid)
@@ -4779,7 +4780,7 @@ index 2697709..c34e26a 100644
      {
          if (!AutoOwnerIds)
          {
-@@ -195,65 +520,148 @@ struct VIRTFS
+@@ -195,65 +521,149 @@ struct VIRTFS
          }
      }
  
@@ -4797,6 +4798,7 @@ index 2697709..c34e26a 100644
 +    NTSTATUS ProbeRootShareCount(uint32_t *OutCount);
 +    VOID SetState(const char *State, const char *Reason, uint32_t Count);
 +    std::string FormatStateJson();
++    VOID RefreshVolumeLabel();
  
      DWORD FindDeviceInterface();
      VOID CloseDeviceInterface();
@@ -4967,7 +4969,7 @@ index 2697709..c34e26a 100644
  static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
                               PVOID FileContext0,
                               UINT32 FileAttributes,
-@@ -262,422 +670,272 @@ static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
+@@ -262,422 +672,272 @@ static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
                               UINT64 LastWriteTime,
                               UINT64 ChangeTime,
                               FSP_FSCTL_FILE_INFO *FileInfo);
@@ -5574,7 +5576,7 @@ index 2697709..c34e26a 100644
              Attributes = FILE_ATTRIBUTE_REPARSE_POINT;
              break;
  
-@@ -688,10 +946,10 @@ static UINT32 PosixUnixModeToAttributes(VIRTFS *VirtFs, uint64_t nodeid, uint32_
+@@ -688,10 +948,10 @@ static UINT32 PosixUnixModeToAttributes(VIRTFS *VirtFs, uint64_t nodeid, uint32_
  
      if (Attributes & FILE_ATTRIBUTE_REPARSE_POINT)
      {
@@ -5587,7 +5589,7 @@ index 2697709..c34e26a 100644
      {
          Attributes |= FILE_ATTRIBUTE_READONLY;
      }
-@@ -701,67 +959,27 @@ static UINT32 PosixUnixModeToAttributes(VIRTFS *VirtFs, uint64_t nodeid, uint32_
+@@ -701,67 +961,27 @@ static UINT32 PosixUnixModeToAttributes(VIRTFS *VirtFs, uint64_t nodeid, uint32_
  
  static uint32_t AccessToUnixFlags(UINT32 GrantedAccess)
  {
@@ -5670,7 +5672,7 @@ index 2697709..c34e26a 100644
      FileInfo->ReparseTag = 0;
  
      if (FileInfo->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-@@ -798,2341 +1016,4567 @@ static VOID SetFileInfo(VIRTFS *VirtFs, struct fuse_entry_out *entry, FSP_FSCTL_
+@@ -798,2341 +1018,4873 @@ static VOID SetFileInfo(VIRTFS *VirtFs, struct fuse_entry_out *entry, FSP_FSCTL_
          FileInfo->CreationTime = FileInfo->LastAccessTime;
      }
  
@@ -8779,19 +8781,28 @@ index 2697709..c34e26a 100644
 -                                      newparent,
 -                                      newname,
 -                                      flags);
-+    // Use cached VolumeName (eliminates redundant IOCTL on every Explorer volume query).
-+    size_t maxChars = sizeof(VolumeInfo->VolumeLabel) / sizeof(WCHAR);
-+    size_t copyChars = min(VirtFs->CachedVolumeName.size(), maxChars - 1);
-+    memcpy(VolumeInfo->VolumeLabel, VirtFs->CachedVolumeName.c_str(), copyChars * sizeof(WCHAR));
-+    VolumeInfo->VolumeLabel[copyChars] = L'\0';
-+    VolumeInfo->VolumeLabelLength = static_cast<UINT16>(copyChars * sizeof(WCHAR));
- 
+-
 -    // Fix to expected error when renaming a directory to existing directory.
 -    if ((FileContext->IsDirectory == TRUE) && (ReplaceIfExists == TRUE) && (Status == STATUS_OBJECT_NAME_COLLISION))
--    {
++    // Use thread-safe cached localized VolumeLabel (<= 32 WCHARs, no NUL counted in VolumeLabelLength).
++    std::wstring volLabel;
++    AcquireSRWLockShared(&VirtFs->VolumeLabelLock);
++    volLabel = VirtFs->CachedVolumeName;
++    ReleaseSRWLockShared(&VirtFs->VolumeLabelLock);
++    if (volLabel.empty())
+     {
 -        Status = STATUS_ACCESS_DENIED;
--    }
--
++        volLabel = L"Mac Shared Folders";
+     }
++    size_t maxChars = sizeof(VolumeInfo->VolumeLabel) / sizeof(WCHAR);
++    size_t copyChars = min(volLabel.size(), maxChars);
++    ZeroMemory(VolumeInfo->VolumeLabel, sizeof(VolumeInfo->VolumeLabel));
++    if (copyChars > 0)
++    {
++        memcpy(VolumeInfo->VolumeLabel, volLabel.c_str(), copyChars * sizeof(WCHAR));
++    }
++    VolumeInfo->VolumeLabelLength = static_cast<UINT16>(copyChars * sizeof(WCHAR));
+ 
 -    return Status;
 +    return STATUS_SUCCESS;
  }
@@ -9449,6 +9460,7 @@ index 2697709..c34e26a 100644
 -                        Remains,
 -                        (ULONG64)BufferLength * 2);
 -                    Status = STATUS_IO_DEVICE_ERROR;
+-                    break;
 +    VirtFs->ReleaseFileHandleNow(FileContext, false);
 +    VirtFs->NodeReleaseOpenHandle(FileContext->NodeId, FileContext);
 +    FileContext->ReleaseRef();
@@ -9750,7 +9762,7 @@ index 2697709..c34e26a 100644
 +                        ReleaseSRWLockShared(&FileContext->InfoLock);
 +                    }
 +                    return STATUS_SUCCESS;
-+                }
+                 }
 +                return upgStatus;
 +            }
 +        }
@@ -10532,46 +10544,32 @@ index 2697709..c34e26a 100644
 +                if (read_out->hdr.len < sizeof(struct fuse_out_header) || read_out->hdr.len > rpcSize)
 +                {
 +                    Status = STATUS_IO_DEVICE_ERROR;
-                     break;
-                 }
- 
++                    break;
++                }
++
 +                UINT32 Remains = read_out->hdr.len - sizeof(struct fuse_out_header);
-                 if (Remains == 0)
-                 {
--                    // A successful request with no data means no more
--                    // entries.
-                     break;
-                 }
- 
--                DirEntryPlus = (struct fuse_direntplus *)read_out->buf;
++                if (Remains == 0)
++                {
++                    break;
++                }
++
 +                ULONGLONG now = GetTickCount64();
 +                bool fillOk = true;
 +                bool wireCorrupt = false;
 +                struct fuse_direntplus *dep = reinterpret_cast<struct fuse_direntplus *>(read_out->buf);
- 
--                while (Remains > sizeof(struct fuse_direntplus))
++
 +                // CRITICAL: Always drain EVERY entry in read_out (never early-break on fillOk==false
 +                // or FileNameLength==0) so every non-. / .. entry's host nlookup is accounted or forgotten!
 +                while (Remains >= sizeof(struct fuse_direntplus))
-                 {
--                    if (FUSE_DIRENTPLUS_SIZE(DirEntryPlus) > Remains)
++                {
 +                    size_t entrySz = FUSE_DIRENTPLUS_SIZE(dep);
 +                    if (entrySz > Remains || entrySz == 0)
-                     {
--                        DBG("Invalid direntplus size: %u (remaining: %u)",
--                            (UINT32)FUSE_DIRENTPLUS_SIZE(DirEntryPlus),
--                            Remains);
-                         Status = STATUS_IO_DEVICE_ERROR;
++                    {
++                        Status = STATUS_IO_DEVICE_ERROR;
 +                        wireCorrupt = true;
-                         break;
-                     }
- 
--                    DBG("ino=%I64u off=%I64u namelen=%u type=%u name=%s",
--                        DirEntryPlus->dirent.ino,
--                        DirEntryPlus->dirent.off,
--                        DirEntryPlus->dirent.namelen,
--                        DirEntryPlus->dirent.type,
--                        DirEntryPlus->dirent.name);
++                        break;
++                    }
++
 +                    bool isDot = (dep->dirent.namelen == 1 && dep->dirent.name[0] == '.');
 +                    bool isDotDot = (dep->dirent.namelen == 2 && dep->dirent.name[0] == '.' && dep->dirent.name[1] == '.');
 +
@@ -10622,36 +10620,23 @@ index 2697709..c34e26a 100644
 +                    Remains -= static_cast<UINT32>(entrySz);
 +                    dep = reinterpret_cast<struct fuse_direntplus *>(reinterpret_cast<BYTE *>(dep) + entrySz);
 +                }
- 
--                    ZeroMemory(DirInfoBuf, sizeof(DirInfoBuf));
++
 +                if (wireCorrupt || !fillOk || !NT_SUCCESS(Status))
 +                {
 +                    break;
 +                }
 +            }
- 
--                    // Not using FspPosixMapPosixToWindowsPath so we can do
--                    // the conversion in-place.
--                    FileNameLength = MultiByteToWideChar(CP_UTF8,
--                                                         0,
--                                                         DirEntryPlus->dirent.name,
--                                                         DirEntryPlus->dirent.namelen,
--                                                         DirInfo->FileNameBuf,
--                                                         MAX_PATH);
++
 +            SafeHeapFree(read_out);
 +        }
 +        else
 +        {
 +            Status = STATUS_INSUFFICIENT_RESOURCES;
 +        }
- 
--                    DBG("\"%S\" (%d)", DirInfo->FileNameBuf, FileNameLength);
++
 +        FspFileSystemReleaseDirectoryBuffer(&FileContext->DirBuffer);
 +    }
- 
--                    if (FileNameLength > 0)
--                    {
--                        DirInfo->Size = (UINT16)(sizeof(FSP_FSCTL_DIR_INFO) + FileNameLength * sizeof(WCHAR));
++
 +    if (NT_SUCCESS(Status))
 +    {
 +        FspFileSystemReadDirectoryBuffer(&FileContext->DirBuffer, Marker, Buffer, BufferLength, PBytesTransferred);
@@ -10692,8 +10677,7 @@ index 2697709..c34e26a 100644
 +
 +    Status = SubmitReadLinkRequest(VirtFs->Device, lookup_out.entry.nodeid, SubstituteName, &SubstituteNameLength);
 +    if (pinned > FUSE_ROOT_ID) VirtFs->NodeReleasePin(pinned);
- 
--                        SetFileInfo(VirtFs, &DirEntryPlus->entry_out, &DirInfo->FileInfo);
++
 +    if (NT_SUCCESS(Status))
 +    {
 +        ReparseData->ReparseTag = IO_REPARSE_TAG_SYMLINK;
@@ -10917,8 +10901,7 @@ index 2697709..c34e26a 100644
 +    }
 +    return Status;
 +}
- 
--                        Result = FspFileSystemFillDirectoryBuffer(&FileContext->DirBuffer, DirInfo, &Status);
++
 +NTSTATUS VIRTFS::StartRefreshThread()
 +{
 +    if (!RefreshEnabled || RefreshThread != NULL) return STATUS_SUCCESS;
@@ -10934,12 +10917,7 @@ index 2697709..c34e26a 100644
 +    }
 +    return STATUS_SUCCESS;
 +}
- 
--                        if (Result == FALSE)
--                        {
--                            break;
--                        }
--                    }
++
 +VOID VIRTFS::StopRefreshThread()
 +{
 +    if (RefreshThread != NULL)
@@ -10958,11 +10936,7 @@ index 2697709..c34e26a 100644
 +    RefreshEntries.clear();
 +    ReleaseSRWLockExclusive(&RefreshLock);
 +}
- 
--                    if (wcscmp(DirInfo->FileNameBuf, L".") && wcscmp(DirInfo->FileNameBuf, L".."))
--                    {
--                        VirtFs->LookupMapNewOrIncNode(DirEntryPlus->entry_out.nodeid);
--                    }
++
 +VOID VIRTFS::RegisterRefresh(VIRTFS_FILE_CONTEXT *FileContext, PCWSTR FileName)
 +{
 +    if (!RefreshEnabled) return;
@@ -10979,11 +10953,7 @@ index 2697709..c34e26a 100644
 +    {
 +    }
 +}
- 
--                    Offset = DirEntryPlus->dirent.off;
--                    Remains -= FUSE_DIRENTPLUS_SIZE(DirEntryPlus);
--                    DirEntryPlus = (struct fuse_direntplus *)((PBYTE)DirEntryPlus + FUSE_DIRENTPLUS_SIZE(DirEntryPlus));
--                }
++
 +VOID VIRTFS::UnregisterRefresh(VIRTFS_FILE_CONTEXT *FileContext)
 +{
 +    if (!RefreshEnabled) return;
@@ -10991,12 +10961,7 @@ index 2697709..c34e26a 100644
 +    RefreshEntries.erase(FileContext);
 +    ReleaseSRWLockExclusive(&RefreshLock);
 +}
- 
--                if (!NT_SUCCESS(Status))
--                {
--                    break;
--                }
--            }
++
 +VOID VIRTFS::RefreshWatchedHandles()
 +{
 +    AcquireSRWLockExclusive(&RefreshLock);
@@ -11006,16 +10971,12 @@ index 2697709..c34e26a 100644
 +        VIRTFS_REFRESH_ENTRY &Entry = kv.second;
 +        VIRTFS_CHANGE_TOKEN ChangeToken{};
 +        if (!NT_SUCCESS(GetChangeToken(Device, FileContext, &ChangeToken))) continue;
- 
--            SafeHeapFree(read_out);
--        }
--        else
++
 +        bool Changed = Entry.ChangeTokenValid &&
 +                       !(FileContext->IsDirectory ? DirChangeTokenEqual(Entry.ChangeToken, ChangeToken)
 +                                                  : FileChangeTokenEqual(Entry.ChangeToken, ChangeToken));
 +        if (Changed && FileSystem != NULL)
-         {
--            Status = STATUS_INSUFFICIENT_RESOURCES;
++        {
 +            if (FileContext->IsDirectory)
 +            {
 +                FspFileSystemDeleteDirectoryBuffer(&FileContext->DirBuffer);
@@ -11035,27 +10996,369 @@ index 2697709..c34e26a 100644
 +                FspFileSystemNotify(FileSystem, NotifyInfo, NotifyInfo->Size);
 +                FspFileSystemNotifyEnd(FileSystem);
 +            }
-         }
--
--        FspFileSystemReleaseDirectoryBuffer(&FileContext->DirBuffer);
++        }
 +        Entry.ChangeToken = ChangeToken;
 +        Entry.ChangeTokenValid = true;
-     }
++    }
 +    ReleaseSRWLockExclusive(&RefreshLock);
 +}
- 
--    if (NT_SUCCESS(Status))
++
 +static DWORD WINAPI RefreshThreadProc(PVOID Context)
 +{
 +    VIRTFS *VirtFs = static_cast<VIRTFS *>(Context);
 +    while (WAIT_TIMEOUT == WaitForSingleObject(VirtFs->RefreshStopEvent, VirtFs->RefreshIntervalSec * 1000))
++    {
++        VirtFs->RefreshWatchedHandles();
++    }
++    return 0;
++}
++
++// ---------------------------------------------------------------------------
++// Multilingual Natural Volume Label Resolution (Session-0 safe, pure ASCII)
++// ---------------------------------------------------------------------------
++static PCWSTR MapLangIdToVolumeLabel(LANGID LangId)
++{
++    switch (PRIMARYLANGID(LangId))
++    {
++        case LANG_CHINESE:
++        {
++            WORD sub = SUBLANGID(LangId);
++            if (sub == SUBLANG_CHINESE_TRADITIONAL ||
++                sub == SUBLANG_CHINESE_HONGKONG ||
++                sub == SUBLANG_CHINESE_MACAU)
++            {
++                return L"Mac \x5171\x4EAB\x8CC7\x6599\x593E";
++            }
++            return L"Mac \x5171\x4EAB\x6587\x4EF6\x5939";
++        }
++        case LANG_JAPANESE:
++            return L"Mac \x5171\x6709\x30D5\x30A9\x30EB\x30C0";
++        case LANG_KOREAN:
++            return L"Mac \xACF5\xC720 \xD3F4\xB354";
++        case LANG_GERMAN:
++            return L"Mac-Freigaben";
++        case LANG_FRENCH:
++            return L"Partages Mac";
++        case LANG_SPANISH:
++            return L"Archivos de Mac";
++        case LANG_PORTUGUESE:
++            return L"Pastas do Mac";
++        case LANG_ITALIAN:
++            return L"Condivisioni Mac";
++        case LANG_RUSSIAN:
++            return L"\x041E\x0431\x0449\x0438\x0435 \x043F\x0430\x043F\x043A\x0438 Mac";
++        default:
++            return L"Mac Shared Folders";
++    }
++}
++
++static PCWSTR MapBcp47ToVolumeLabel(const std::wstring &RawTag)
++{
++    std::wstring norm;
++    norm.reserve(RawTag.size());
++    for (WCHAR ch : RawTag)
++    {
++        if (ch == L'_')
++        {
++            norm.push_back(L'-');
++        }
++        else if (ch >= L'A' && ch <= L'Z')
++        {
++            norm.push_back(static_cast<WCHAR>(ch | 0x20));
++        }
++        else if (ch != L' ' && ch != L'\t')
++        {
++            norm.push_back(ch);
++        }
++    }
+ 
+-                if (Remains == 0)
+-                {
+-                    // A successful request with no data means no more
+-                    // entries.
+-                    break;
+-                }
++    std::vector<std::wstring> parts;
++    size_t pos = 0;
++    while (pos < norm.size())
++    {
++        size_t dash = norm.find(L'-', pos);
++        if (dash == std::wstring::npos)
++        {
++            parts.push_back(norm.substr(pos));
++            break;
++        }
++        if (dash > pos)
++        {
++            parts.push_back(norm.substr(pos, dash - pos));
++        }
++        pos = dash + 1;
++    }
+ 
+-                DirEntryPlus = (struct fuse_direntplus *)read_out->buf;
++    if (parts.empty())
++    {
++        return L"Mac Shared Folders";
++    }
+ 
+-                while (Remains > sizeof(struct fuse_direntplus))
+-                {
+-                    if (FUSE_DIRENTPLUS_SIZE(DirEntryPlus) > Remains)
+-                    {
+-                        DBG("Invalid direntplus size: %u (remaining: %u)",
+-                            (UINT32)FUSE_DIRENTPLUS_SIZE(DirEntryPlus),
+-                            Remains);
+-                        Status = STATUS_IO_DEVICE_ERROR;
+-                        break;
+-                    }
++    const std::wstring &primary = parts[0];
++    if (primary == L"zh")
++    {
++        for (size_t i = 1; i < parts.size(); i++)
++        {
++            if (parts[i] == L"hant" || parts[i] == L"tw" || parts[i] == L"hk" ||
++                parts[i] == L"mo" || parts[i] == L"cht")
++            {
++                return L"Mac \x5171\x4EAB\x8CC7\x6599\x593E";
++            }
++        }
++        return L"Mac \x5171\x4EAB\x6587\x4EF6\x5939";
++    }
++    if (primary == L"ja") return L"Mac \x5171\x6709\x30D5\x30A9\x30EB\x30C0";
++    if (primary == L"ko") return L"Mac \xACF5\xC720 \xD3F4\xB354";
++    if (primary == L"de") return L"Mac-Freigaben";
++    if (primary == L"fr") return L"Partages Mac";
++    if (primary == L"es") return L"Archivos de Mac";
++    if (primary == L"pt") return L"Pastas do Mac";
++    if (primary == L"it") return L"Condivisioni Mac";
++    if (primary == L"ru") return L"\x041E\x0431\x0449\x0438\x0435 \x043F\x0430\x043F\x043A\x0438 Mac";
++    return L"Mac Shared Folders";
++}
++
++static bool ReadFirstNonEmptyRegUiLanguage(HKEY hDesktop, PCWSTR ValueName, std::wstring *OutLang)
++{
++    DWORD type = 0;
++    DWORD cb = 0;
++    if (RegQueryValueExW(hDesktop, ValueName, NULL, &type, NULL, &cb) != ERROR_SUCCESS ||
++        (type != REG_MULTI_SZ && type != REG_SZ) ||
++        cb < sizeof(WCHAR) || cb > 8192)
++    {
++        return false;
++    }
++    std::vector<WCHAR> buf(cb / sizeof(WCHAR) + 2, L'\0');
++    if (RegQueryValueExW(hDesktop, ValueName, NULL, &type, reinterpret_cast<LPBYTE>(buf.data()), &cb) != ERROR_SUCCESS)
++    {
++        return false;
++    }
++    const WCHAR *p = buf.data();
++    while (*p != L'\0')
++    {
++        size_t len = wcslen(p);
++        bool hasNonSpace = false;
++        for (size_t i = 0; i < len; i++)
++        {
++            if (p[i] != L' ' && p[i] != L'\t')
++            {
++                hasNonSpace = true;
++                break;
++            }
++        }
++        if (hasNonSpace)
++        {
++            OutLang->assign(p, len);
++            return true;
++        }
++        if (type == REG_SZ)
++        {
++            break;
++        }
++        p += len + 1;
++    }
++    return false;
++}
+ 
+-                    DBG("ino=%I64u off=%I64u namelen=%u type=%u name=%s",
+-                        DirEntryPlus->dirent.ino,
+-                        DirEntryPlus->dirent.off,
+-                        DirEntryPlus->dirent.namelen,
+-                        DirEntryPlus->dirent.type,
+-                        DirEntryPlus->dirent.name);
++static bool TryReadActiveConsoleUserUiLanguage(std::wstring *OutLang)
++{
++    DWORD sessionId = WTSGetActiveConsoleSessionId();
++    if (sessionId == 0xFFFFFFFFUL)
++    {
++        return false;
++    }
+ 
+-                    ZeroMemory(DirInfoBuf, sizeof(DirInfoBuf));
++    WCHAR sysDir[MAX_PATH]{};
++    UINT sysLen = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
++    if (sysLen == 0 || sysLen + 16 >= ARRAYSIZE(sysDir))
++    {
++        return false;
++    }
++    std::wstring wtsPath(sysDir, sysLen);
++    wtsPath += L"\\wtsapi32.dll";
+ 
+-                    // Not using FspPosixMapPosixToWindowsPath so we can do
+-                    // the conversion in-place.
+-                    FileNameLength = MultiByteToWideChar(CP_UTF8,
+-                                                         0,
+-                                                         DirEntryPlus->dirent.name,
+-                                                         DirEntryPlus->dirent.namelen,
+-                                                         DirInfo->FileNameBuf,
+-                                                         MAX_PATH);
++    // Dynamically load wtsapi32.dll from System32 to keep static PE imports minimal.
++    HMODULE hWts = LoadLibraryW(wtsPath.c_str());
++    if (hWts == NULL)
++    {
++        return false;
++    }
+ 
+-                    DBG("\"%S\" (%d)", DirInfo->FileNameBuf, FileNameLength);
++    typedef BOOL(WINAPI *PFN_WTSQueryUserToken)(ULONG, PHANDLE);
++    PFN_WTSQueryUserToken pfnQueryUserToken =
++        reinterpret_cast<PFN_WTSQueryUserToken>(GetProcAddress(hWts, "WTSQueryUserToken"));
++    HANDLE hUserToken = NULL;
++    BOOL gotToken = (pfnQueryUserToken != NULL) ? pfnQueryUserToken(sessionId, &hUserToken) : FALSE;
++    FreeLibrary(hWts);
+ 
+-                    if (FileNameLength > 0)
+-                    {
+-                        DirInfo->Size = (UINT16)(sizeof(FSP_FSCTL_DIR_INFO) + FileNameLength * sizeof(WCHAR));
++    if (!gotToken || hUserToken == NULL)
++    {
++        return false;
++    }
+ 
+-                        SetFileInfo(VirtFs, &DirEntryPlus->entry_out, &DirInfo->FileInfo);
++    HKEY hUserRoot = NULL;
++    LONG openRc = ERROR_ACCESS_DENIED;
++    if (ImpersonateLoggedOnUser(hUserToken))
++    {
++        openRc = RegOpenCurrentUser(KEY_READ, &hUserRoot);
++        RevertToSelf();
++    }
++    CloseHandle(hUserToken);
+ 
+-                        Result = FspFileSystemFillDirectoryBuffer(&FileContext->DirBuffer, DirInfo, &Status);
++    if (openRc != ERROR_SUCCESS || hUserRoot == NULL)
++    {
++        return false;
++    }
+ 
+-                        if (Result == FALSE)
+-                        {
+-                            break;
+-                        }
+-                    }
++    bool found = false;
++    HKEY hDesktop = NULL;
++    if (RegOpenKeyExW(hUserRoot, L"Control Panel\\Desktop", 0, KEY_READ, &hDesktop) == ERROR_SUCCESS)
++    {
++        found = ReadFirstNonEmptyRegUiLanguage(hDesktop, L"PreferredUILanguages", OutLang);
++        if (!found)
++        {
++            found = ReadFirstNonEmptyRegUiLanguage(hDesktop, L"PreferredUILanguagesPending", OutLang);
++        }
++        RegCloseKey(hDesktop);
++    }
++    RegCloseKey(hUserRoot);
++    return found;
++}
++
++static VOID ResolveLocalizedVolumeLabel(WCHAR *OutBuf, size_t MaxChars)
++{
++    if (OutBuf == NULL || MaxChars == 0)
++    {
++        return;
++    }
++    OutBuf[0] = L'\0';
++    if (MaxChars == 1)
++    {
++        return;
++    }
++
++    const size_t maxLabelChars = min(static_cast<size_t>(32), MaxChars - 1);
+ 
+-                    if (wcscmp(DirInfo->FileNameBuf, L".") && wcscmp(DirInfo->FileNameBuf, L".."))
++    // 1. Optional explicit registry override under VirtioFsSvc\Parameters\VolumeLabel.
++    HKEY hParam = NULL;
++    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
++                      L"SYSTEM\\CurrentControlSet\\Services\\VirtioFsSvc\\Parameters",
++                      0,
++                      KEY_READ,
++                      &hParam) == ERROR_SUCCESS)
++    {
++        DWORD type = 0;
++        DWORD cb = 0;
++        if (RegQueryValueExW(hParam, L"VolumeLabel", NULL, &type, NULL, &cb) == ERROR_SUCCESS &&
++            type == REG_SZ && cb >= sizeof(WCHAR) && cb <= 512)
++        {
++            std::vector<WCHAR> regBuf(cb / sizeof(WCHAR) + 1, L'\0');
++            if (RegQueryValueExW(hParam, L"VolumeLabel", NULL, &type,
++                                 reinterpret_cast<LPBYTE>(regBuf.data()), &cb) == ERROR_SUCCESS)
++            {
++                size_t len = wcslen(regBuf.data());
++                bool hasNonSpace = false;
++                for (size_t i = 0; i < len; i++)
++                {
++                    if (regBuf[i] != L' ' && regBuf[i] != L'\t')
+                     {
+-                        VirtFs->LookupMapNewOrIncNode(DirEntryPlus->entry_out.nodeid);
++                        hasNonSpace = true;
++                        break;
+                     }
+-
+-                    Offset = DirEntryPlus->dirent.off;
+-                    Remains -= FUSE_DIRENTPLUS_SIZE(DirEntryPlus);
+-                    DirEntryPlus = (struct fuse_direntplus *)((PBYTE)DirEntryPlus + FUSE_DIRENTPLUS_SIZE(DirEntryPlus));
+                 }
+-
+-                if (!NT_SUCCESS(Status))
++                if (hasNonSpace)
+                 {
+-                    break;
++                    size_t copyLen = min(len, maxLabelChars);
++                    memcpy(OutBuf, regBuf.data(), copyLen * sizeof(WCHAR));
++                    OutBuf[copyLen] = L'\0';
++                    RegCloseKey(hParam);
++                    return;
+                 }
+             }
+-
+-            SafeHeapFree(read_out);
+-        }
+-        else
+-        {
+-            Status = STATUS_INSUFFICIENT_RESOURCES;
+         }
+-
+-        FspFileSystemReleaseDirectoryBuffer(&FileContext->DirBuffer);
++        RegCloseKey(hParam);
+     }
+ 
+-    if (NT_SUCCESS(Status))
++    // 2. Active interactive console user's UI language (works from Session-0 LocalSystem).
++    PCWSTR resolved = NULL;
++    std::wstring consoleLang;
++    if (TryReadActiveConsoleUserUiLanguage(&consoleLang))
      {
 -        FspFileSystemReadDirectoryBuffer(&FileContext->DirBuffer, Marker, Buffer, BufferLength, PBytesTransferred);
-+        VirtFs->RefreshWatchedHandles();
++        resolved = MapBcp47ToVolumeLabel(consoleLang);
++    }
++    else
++    {
++        // 3. System default UI language fallback (reliable pre-logon on localized Windows ISOs).
++        resolved = MapLangIdToVolumeLabel(GetSystemDefaultUILanguage());
      }
--
+ 
 -    return Status;
-+    return 0;
++    size_t len = wcslen(resolved);
++    size_t copyLen = min(len, maxLabelChars);
++    memcpy(OutBuf, resolved, copyLen * sizeof(WCHAR));
++    OutBuf[copyLen] = L'\0';
  }
  
 -static NTSTATUS ResolveReparsePoints(FSP_FILE_SYSTEM *FileSystem,
@@ -11065,10 +11368,7 @@ index 2697709..c34e26a 100644
 -                                     PIO_STATUS_BLOCK PIoStatus,
 -                                     PVOID Buffer,
 -                                     PSIZE_T PSize)
-+// ---------------------------------------------------------------------------
-+// Resident LocalSystem Volume Lifecycle (0 <-> N Dynamic Mount/Unmount)
-+// ---------------------------------------------------------------------------
-+VOID VIRTFS::SetState(const char *State, const char *Reason, uint32_t Count)
++VOID VIRTFS::RefreshVolumeLabel()
  {
 -    return FspFileSystemResolveReparsePoints(FileSystem,
 -                                             GetReparsePointByName,
@@ -11079,11 +11379,11 @@ index 2697709..c34e26a 100644
 -                                             PIoStatus,
 -                                             Buffer,
 -                                             PSize);
-+    AcquireSRWLockExclusive(&StateLock);
-+    VirtioFsState = State ? State : "unavailable";
-+    VirtioFsReason = Reason ? Reason : "";
-+    ShareCount = Count;
-+    ReleaseSRWLockExclusive(&StateLock);
++    WCHAR labelBuf[33]{};
++    ResolveLocalizedVolumeLabel(labelBuf, ARRAYSIZE(labelBuf));
++    AcquireSRWLockExclusive(&VolumeLabelLock);
++    CachedVolumeName.assign(labelBuf);
++    ReleaseSRWLockExclusive(&VolumeLabelLock);
  }
  
 -static NTSTATUS SetReparsePoint(FSP_FILE_SYSTEM *FileSystem,
@@ -11091,7 +11391,10 @@ index 2697709..c34e26a 100644
 -                                PWSTR FileName,
 -                                PVOID Buffer,
 -                                SIZE_T Size)
-+std::string VIRTFS::FormatStateJson()
++// ---------------------------------------------------------------------------
++// Resident LocalSystem Volume Lifecycle (0 <-> N Dynamic Mount/Unmount)
++// ---------------------------------------------------------------------------
++VOID VIRTFS::SetState(const char *State, const char *Reason, uint32_t Count)
  {
 -    VIRTFS *VirtFs = (VIRTFS *)FileSystem->UserContext;
 -    PREPARSE_DATA_BUFFER ReparseData = (PREPARSE_DATA_BUFFER)Buffer;
@@ -11103,6 +11406,15 @@ index 2697709..c34e26a 100644
 -    char *filename;
 -    int linkname_len, targetname_len;
 -    uint64_t parent;
++    AcquireSRWLockExclusive(&StateLock);
++    VirtioFsState = State ? State : "unavailable";
++    VirtioFsReason = Reason ? Reason : "";
++    ShareCount = Count;
++    ReleaseSRWLockExclusive(&StateLock);
++}
++
++std::string VIRTFS::FormatStateJson()
++{
 +    std::string st, reason;
 +    uint32_t count = 0;
 +    bool devReady = false;
@@ -11134,14 +11446,16 @@ index 2697709..c34e26a 100644
 +                devReady ? "true" : "false");
 +    return std::string(buf);
 +}
- 
--    UNREFERENCED_PARAMETER(Size);
++
 +NTSTATUS VIRTFS::MountVolumeLocked(uint32_t TargetShareCount)
 +{
 +    if (FileSystem != NULL)
 +    {
 +        return STATUS_SUCCESS;
 +    }
+ 
+-    UNREFERENCED_PARAMETER(Size);
++    RefreshVolumeLabel();
  
 -    DBG("\"%S\"", FileName);
 +    FSP_FSCTL_VOLUME_PARAMS VolumeParams{};
@@ -11378,6 +11692,10 @@ index 2697709..c34e26a 100644
 +        {
 +            return Status;
 +        }
++    }
++    else
++    {
++        RefreshVolumeLabel();
      }
  
 +    SetState("active", "", count);
@@ -11485,16 +11803,11 @@ index 2697709..c34e26a 100644
 +        CloseDeviceInterface();
 +        return Error;
 +    }
-+
-+    // Cache VolumeName once at device arrival
-+    WCHAR volName[MAX_FILE_SYSTEM_NAME + 1]{};
-+    QueryVolumeNameIoctl(Device, volName, sizeof(volName));
-+    if (volName[0] != L'\0')
-+    {
-+        CachedVolumeName.assign(volName);
-+    }
  
 -    Status = VirtFsFuseRequest(Device, &init_in, sizeof(init_in), &init_out, sizeof(init_out));
++    // Resolve localized volume label at device arrival (never expose raw PCI tag "vag_shares").
++    RefreshVolumeLabel();
++
 +    NTSTATUS Status = SubmitInitRequest();
      if (!NT_SUCCESS(Status))
      {
@@ -11902,7 +12215,7 @@ index 2697709..c34e26a 100644
  }
  
  static NTSTATUS ParseArgs(ULONG argc,
-@@ -3148,115 +5592,91 @@ static NTSTATUS ParseArgs(ULONG argc,
+@@ -3148,115 +5900,91 @@ static NTSTATUS ParseArgs(ULONG argc,
                            std::wstring &Tag,
                            std::wstring &Owner)
  {
@@ -12057,7 +12370,7 @@ index 2697709..c34e26a 100644
      RegistryGetVal(FS_SERVICE_REGKEY, L"Owner", Owner);
  }
  
-@@ -3264,38 +5684,27 @@ static VOID ParseRegistryCommon()
+@@ -3264,38 +5992,27 @@ static VOID ParseRegistryCommon()
  {
      OverflowUid = DEFAULT_OVERFLOWUID;
      OverflowGid = DEFAULT_OVERFLOWGID;
@@ -12109,7 +12422,7 @@ index 2697709..c34e26a 100644
      return STATUS_SUCCESS;
  }
  
-@@ -3303,41 +5712,56 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
+@@ -3303,41 +6020,56 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
  {
      std::wstring DebugLogFile{};
      ULONG DebugFlags{0};
@@ -12181,7 +12494,7 @@ index 2697709..c34e26a 100644
                             finalArgv,
                             DebugFlags,
                             DebugLogFile,
-@@ -3349,34 +5773,24 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
+@@ -3349,34 +6081,24 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
                             VolumePrefix,
                             Tag,
                             Owner);
@@ -12226,7 +12539,7 @@ index 2697709..c34e26a 100644
      if (RefreshEnabled && RefreshIntervalSec == 0)
      {
          RefreshIntervalSec = DEFAULT_REFRESH_INTERVAL_SEC;
-@@ -3389,99 +5803,92 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
+@@ -3389,99 +6111,92 @@ static NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
      if (!DebugLogFile.empty())
      {
          Status = DebugLogSet(DebugLogFile);
@@ -12378,7 +12691,7 @@ index 2697709..c34e26a 100644
      delete VirtFs;
  
      return STATUS_SUCCESS;
-@@ -3489,17 +5896,47 @@ static NTSTATUS SvcStop(FSP_SERVICE *Service)
+@@ -3489,17 +6204,47 @@ static NTSTATUS SvcStop(FSP_SERVICE *Service)
  
  static NTSTATUS SvcControl(FSP_SERVICE *Service, ULONG Control, ULONG EventType, PVOID EventData)
  {
@@ -12434,7 +12747,7 @@ index 2697709..c34e26a 100644
      }
  
      return STATUS_SUCCESS;
-@@ -3507,24 +5944,18 @@ static NTSTATUS SvcControl(FSP_SERVICE *Service, ULONG Control, ULONG EventType,
+@@ -3507,24 +6252,18 @@ static NTSTATUS SvcControl(FSP_SERVICE *Service, ULONG Control, ULONG EventType,
  
  int wmain(int argc, wchar_t **argv)
  {
@@ -12462,7 +12775,7 @@ index 2697709..c34e26a 100644
      if (!NT_SUCCESS(Result))
      {
          FspServiceLog(EVENTLOG_ERROR_TYPE,
-@@ -3533,10 +5964,11 @@ int wmain(int argc, wchar_t **argv)
+@@ -3533,10 +6272,11 @@ int wmain(int argc, wchar_t **argv)
                        Result);
          return FspWin32FromNtStatus(Result);
      }
@@ -12475,7 +12788,7 @@ index 2697709..c34e26a 100644
      FspServiceDelete(Service);
  
      if (!NT_SUCCESS(Result))
-@@ -3548,5 +5980,5 @@ int wmain(int argc, wchar_t **argv)
+@@ -3548,5 +6288,5 @@ int wmain(int argc, wchar_t **argv)
          return FspWin32FromNtStatus(Result);
      }
  
