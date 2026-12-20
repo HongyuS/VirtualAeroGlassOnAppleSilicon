@@ -179,7 +179,8 @@ if exist "%SYSNATIVE%\certutil.exe" set "HAS_CERTUTIL=1"
 set "ARCH=x64"
 if /I "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 set "ARCH=x86"
 set "REG64_FLAG="
-if "%IS_PRE_VISTA%"=="0" if /I "%ARCH%"=="x64" set "REG64_FLAG=/reg:64"
+if %WIN_MAJOR_DEC% GTR 6 if /I "%ARCH%"=="x64" set "REG64_FLAG=/reg:64"
+if %WIN_MAJOR_DEC% EQU 6 if %WIN_MINOR_DEC% GEQ 1 if /I "%ARCH%"=="x64" set "REG64_FLAG=/reg:64"
 
 rem Continuous NT (major, minor, build) driver routing:
 rem   Win7 / Server 2008 R2 (6.1)            -> drivers\viogpu3d{-x86}\viogpu3d.inf (zero Win7 regression)
@@ -343,7 +344,14 @@ type "%PNP_OUT%" 2>nul
 type "%PNP_OUT%" >> "%INSTALL_LOG%" 2>nul
 if defined PNP_OUT if exist "%PNP_OUT%" del /f /q "%PNP_OUT%" >nul 2>&1
 if "%PNPRC%"=="3010" set "NEEDS_REBOOT=1"
-if not "%PNPRC%"=="0" if not "%PNPRC%"=="3010" if not "%PNPRC%"=="259" (
+set "PNPUTIL_OK=0"
+if "%PNPRC%"=="0" set "PNPUTIL_OK=1"
+if "%PNPRC%"=="3010" set "PNPUTIL_OK=1"
+if "%PNPRC%"=="259" set "PNPUTIL_OK=1"
+rem Vista pnputil.exe (6.0.6002) maps ERROR_NO_MORE_ITEMS (0x103, already up-to-date) to exit code 1.
+rem Allow rc=1 into strict :verify_viogpu3d_driver on NT 6.0 (still fails closed if unbound/older/Code 52).
+if "%WIN_VER%"=="6.0" if "%PNPRC%"=="1" set "PNPUTIL_OK=1"
+if "%PNPUTIL_OK%"=="0" (
     call :log_setupapi_tail
     echo ERROR: pnputil failed with exit code %PNPRC%.
     echo        See %SETUPAPI_LOG% and %INSTALL_LOG% for SetupAPI details.
@@ -856,14 +864,16 @@ set "V_OUT=%TEMP%\vag_verify_drv_%RANDOM%_%RANDOM%.log"
 >> "%V_VBS%" echo   WScript.Echo "      Verified VioGpu3D bound to " ^& devs.Count ^& " present PCI\VEN_1AF4&DEV_1050 device(s)."
 >> "%V_VBS%" echo   If needReboot Then WScript.Quit 2 Else WScript.Quit 0
 >> "%V_VBS%" echo Else
->> "%V_VBS%" echo   Dim repoDir, prefix, folder, subf, candInf, candCat, candVer, candQuad, bestVer, bestQuad, stagedOk
+>> "%V_VBS%" echo   Dim repoDir, prefix, otherArch, folder, subf, subLow, isMatch, candInf, candCat, candVer, candQuad, bestVer, bestQuad, stagedOk
 >> "%V_VBS%" echo   repoDir = sysnative ^& "\DriverStore\FileRepository"
->> "%V_VBS%" echo   If arch = "x64" Then prefix = "viogpu3d.inf_amd64_" Else prefix = "viogpu3d.inf_x86_"
+>> "%V_VBS%" echo   If arch = "x64" Then prefix = "viogpu3d.inf_amd64_" : otherArch = "_x86_" Else prefix = "viogpu3d.inf_x86_" : otherArch = "_amd64_"
 >> "%V_VBS%" echo   bestVer = "" : bestQuad = Empty
 >> "%V_VBS%" echo   If fso.FolderExists(repoDir) Then
 >> "%V_VBS%" echo     Set folder = fso.GetFolder(repoDir)
 >> "%V_VBS%" echo     For Each subf In folder.SubFolders
->> "%V_VBS%" echo       If LCase(Left(subf.Name, Len(prefix))) = prefix Then
+>> "%V_VBS%" echo       subLow = LCase(subf.Name)
+>> "%V_VBS%" echo       isMatch = (Left(subLow, Len(prefix)) = prefix) Or (Left(subLow, 13) = "viogpu3d.inf_" And InStr(subLow, otherArch) = 0)
+>> "%V_VBS%" echo       If isMatch Then
 >> "%V_VBS%" echo         candInf = subf.Path ^& "\viogpu3d.inf"
 >> "%V_VBS%" echo         candCat = subf.Path ^& "\viogpu3d.cat"
 >> "%V_VBS%" echo         If fso.FileExists(candInf) And fso.FileExists(candCat) Then

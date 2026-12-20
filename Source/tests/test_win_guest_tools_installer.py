@@ -21,6 +21,10 @@ POST_INSTALL_CMD = EXPRESS_DIR / 'post-install.cmd'
 VERIFY_HDR = SETUP_DIR / 'driver_verify_logic.h'
 INF_X64 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d.inf'
 INF_X86 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d_x86.inf'
+INF_VISTA_X64 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d_vista.inf'
+INF_VISTA_X86 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d_vista_x86.inf'
+KMD_PATCH = SOURCE / 'vendor' / 'patches' / 'viogpu-wddm-win7-wddm11.patch'
+UMD_PATCH = SOURCE / 'vendor' / 'patches' / 'mesa-triton-win7-ddi.patch'
 
 
 def unescape_cmd_echo(payload: str) -> str:
@@ -316,7 +320,7 @@ static std::vector<uint8_t> readFile(const char* path) {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 3);
+    assert(argc == 5);
 
     // 1. QuadVersion parsing & numeric (not lexicographic!) comparison
     QuadVersion v9 = ParseQuadVersion(L"8.17.1.9");
@@ -332,11 +336,15 @@ int main(int argc, char** argv) {
     assert(!ParseQuadVersion(L"8.17.1.2.3").valid);
     assert(!ParseQuadVersion(L"8.17.foo.1").valid);
 
-    // 2. Real repo INF files (x64 & x86)
+    // 2. Real repo INF files (Win7 x64/x86 & Vista WDDM 1.0 x64/x86)
     std::wstring verX64 = ParseDriverVersionFromInfText(DecodeInfBytesToWide(readFile(argv[1])));
     std::wstring verX86 = ParseDriverVersionFromInfText(DecodeInfBytesToWide(readFile(argv[2])));
+    std::wstring verVistaX64 = ParseDriverVersionFromInfText(DecodeInfBytesToWide(readFile(argv[3])));
+    std::wstring verVistaX86 = ParseDriverVersionFromInfText(DecodeInfBytesToWide(readFile(argv[4])));
     assert(ParseQuadVersion(verX64).valid);
     assert(ParseQuadVersion(verX86).valid);
+    assert(ParseQuadVersion(verVistaX64).valid);
+    assert(ParseQuadVersion(verVistaX86).valid);
 
     // 3. Synthetic INF with whitespace, inline comments, non-Version section decoy, and UTF-16 LE BOM
     std::string asciiInf =
@@ -441,7 +449,11 @@ int main(int argc, char** argv) {
                  '-I', str(SETUP_DIR), str(src), '-o', str(exe)],
                 check=True,
             )
-            subprocess.run([str(exe), str(INF_X64), str(INF_X86)], check=True, timeout=15)
+            subprocess.run(
+                [str(exe), str(INF_X64), str(INF_X86), str(INF_VISTA_X64), str(INF_VISTA_X86)],
+                check=True,
+                timeout=15,
+            )
 
     def test_setup_cpp_mingw_cross_compile_and_win7_imports(self) -> None:
         mingw = shutil.which('i686-w64-mingw32-g++')
@@ -558,6 +570,76 @@ int main(int argc, char** argv) {
         self.assertIn(r'drivers\viofs-win7-%RUNTIME_ARCH%\viofs.inf', post_txt)
         self.assertIn(r'drivers\wddm-win8-%RUNTIME_ARCH%\viogpu3d.inf', post_txt)
         self.assertIn(r'drivers\wddm-modern-%RUNTIME_ARCH%\viogpu3d.inf', post_txt)
+        # Vista SP2 (6002) offline updates (pkgmgr.exe, no dism.exe) + WDDM 1.0 routing + reg.exe compat.
+        self.assertIn('if %NT_BUILD_NUM% EQU 6002 set "IS_OFFLINE_UPDATES_OS=1"', post_txt)
+        self.assertIn(r'start "" /wait "%SYSNATIVE%\pkgmgr.exe" /ip /m:"%%~fC" /quiet /norestart', post_txt)
+        self.assertIn(r'drivers\vista-%RUNTIME_ARCH%\viogpu3d.inf', post_txt)
+        self.assertIn('IS_VISTA_WDDM=1', post_txt)
+        self.assertIn('if %NT_BUILD_NUM% GEQ 7000 if /I "%RUNTIME_ARCH%"=="x64" set "P_REG64=/reg:64"', post_txt)
+        self.assertNotIn('/reg:32', post_txt, 'Vista reg.exe rejects /reg:32; write Wow6432Node instead')
+
+        install_txt = INSTALL_BAT.read_text(encoding='ascii')
+        self.assertIn('if %WIN_MAJOR_DEC% EQU 6 if %WIN_MINOR_DEC% GEQ 1 if /I "%ARCH%"=="x64" set "REG64_FLAG=/reg:64"', install_txt)
+        self.assertNotIn('/reg:32', install_txt)
+
+        # Vista WDDM 1.0 INF templates contract (pure NT 6.0 WDDM 1.0 FeatureScore=F9).
+        vista64 = INF_VISTA_X64.read_text(encoding='ascii')
+        vista86 = INF_VISTA_X86.read_text(encoding='ascii')
+        for label, txt, sec in (
+            ('viogpu3d_vista.inf', vista64, 'NTamd64.6.0'),
+            ('viogpu3d_vista_x86.inf', vista86, 'NTx86.6.0'),
+        ):
+            self.assertIn(sec, txt, f'{label} missing {sec}')
+            self.assertIn('VioGpu3D_Inst', txt, f'{label} missing VioGpu3D_Inst')
+            self.assertIn('FeatureScore=F9', txt, f'{label} missing WDDM 1.0 FeatureScore=F9')
+            self.assertIn('UserModeDriverName', txt, f'{label} missing UserModeDriverName')
+            self.assertNotIn('NTamd64.6.1', txt, f'{label} must target NT 6.0, not 6.1')
+            self.assertNotIn('NTx86.6.1', txt, f'{label} must target NT 6.0, not 6.1')
+        self.assertIn('UserModeDriverNameWow', vista64)
+
+        # Vista P0-A KMD regression guard: Vista dxgkrnl SaveInitialVidPnTopologyAsLkg
+        # explicitly compares against STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY (0xC01E031A);
+        # returning STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN (0xC01E0323) causes Code 43.
+        kmd_raw = KMD_PATCH.read_bytes()
+        self.assertEqual(kmd_raw.count(b'\r'), 0, 'viogpu-wddm-win7-wddm11.patch must use LF-only line endings')
+        kmd_txt = kmd_raw.decode('utf-8')
+        rec_idx = kmd_txt.index('VioGpuVidPN::RecommendVidPnTopology')
+        rec_window = kmd_txt[rec_idx:rec_idx + 1200]
+        self.assertIn('+    return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY;', rec_window)
+        self.assertIn('-    return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;', rec_window)
+
+        # Vista P0-C UMD regression guard: Vista Dwm.exe (D3D9Ex) creates flipping primary swapchains
+        # with SurfCount >= 2 (res->arraySize >= 2). tr9_CreateResource must give res->pResource the
+        # full array/mip/MSAA shape (never hardcode td.ArraySize = 1) and export a 1-slice linear-export
+        # pPresentCompanion, and tr9_Present must copy pData->SrcSubResourceIndex (not hardcoded 0).
+        umd_raw = UMD_PATCH.read_bytes()
+        self.assertEqual(umd_raw.count(b'\r'), 0, 'mesa-triton-win7-ddi.patch must use LF-only line endings')
+        umd_txt = umd_raw.decode('utf-8')
+        self.assertIn('+static void tr9_sync_present_companion(', umd_txt)
+        pri_idx = umd_txt.index('+    } else if (res->isPrimary) {')
+        pri_window = umd_txt[pri_idx:pri_idx + 3000]
+        self.assertIn('BOOL directPrimary = (res->mipLevels == 1 && res->arraySize == 1 && res->sampleCount <= 1);', pri_window)
+        self.assertIn('td.ArraySize = res->arraySize;', pri_window)
+        self.assertIn('res->pPresentCompanion = (ID3D11Resource *)comp;', pri_window)
+        pres_idx = umd_txt.index('+static HRESULT APIENTRY tr9_Present(')
+        pres_window = umd_txt[pres_idx:pres_idx + 1800]
+        self.assertIn('pData->SrcSubResourceIndex < src->subresCount', pres_window)
+        self.assertIn('tr9_sync_present_companion(dev, src, srcSub);', pres_window)
+
+        # Vista P0-B pnputil & DriverStore regression guards (InstallTools.bat + Setup/setup.cpp).
+        # Vista pnputil.exe (6.0.6002) returns exit code 1 for ERROR_NO_MORE_ITEMS (0x103) when already
+        # installed; both installers must allow rc=1 ONLY on NT 6.0 into strict fail-closed verification
+        # and support Vista's DriverStore viogpu3d.inf_<hash> layout (no _amd64_/_x86_ infix).
+        self.assertIn('if "%WIN_VER%"=="6.0" if "%PNPRC%"=="1" set "PNPUTIL_OK=1"', install_txt)
+        self.assertIn('Left(subLow, 13) = "viogpu3d.inf_" And InStr(subLow, otherArch) = 0', install_txt)
+        setup_src = SETUP_CPP.read_text(encoding='utf-8')
+        self.assertIn('const bool isVistaPnputilAlreadyInstalled = (nt.major == 6 && nt.minor == 0 && rc == 1);', setup_src)
+        self.assertIn('!isVistaPnputilAlreadyInstalled', setup_src)
+        find_start = setup_src.index('std::wstring FindStagedVioGpu3dVersion(')
+        find_end = setup_src.index('\n}\n', find_start)
+        find_body = setup_src[find_start:find_end]
+        self.assertIn('L"\\\\viogpu3d.inf_*"', find_body)
+        self.assertIn('oppositeArch', find_body)
 
         # Critical bugfix guard: VAGExpressPostInstall MUST NOT be deleted before express-complete.txt is written!
         complete_idx = post_txt.index('express-complete.txt')
@@ -607,11 +689,36 @@ int main(int argc, char** argv) {
             'WSUSSCAN.cab',
             'expand.exe',
             'dism.exe',
+            'pkgmgr.exe',
+            '/ip /m:',
+            'kb4019276Present',
+            'schannel.dll',
+            '24088',
             '0x800F081E',
             '0x800F0823',
         ):
             self.assertIn(token, src, f'Missing expected M-FS-3 contract token in vag_agent.cpp: {token}')
         self.assertNotIn('24499', src, 'Stale 24499 KB4474419 floor rejects real Microsoft KB4474419-v3')
+        # Small Fix #1: ReadInstalledDisplayDriverVersion must resolve live bound display adapter
+        # via SetupAPI + CfgMgr32 -> Services\*\Enum -> highest quad fallback (never hardcoded \0000).
+        drv_start = src.index('std::string ReadInstalledDisplayDriverVersion() {')
+        drv_end = src.index('\n}\n', drv_start)
+        drv_body = src[drv_start:drv_end]
+        for token in (
+            'SetupDiGetClassDevsW',
+            'CM_Get_DevNode_Status',
+            'SetupDiGetDeviceRegistryPropertyW',
+            'VioGpu3D',
+            'RegEnumKeyExW',
+        ):
+            self.assertIn(token, drv_body, f'ReadInstalledDisplayDriverVersion missing {token}')
+        self.assertNotIn('0000"', drv_body, 'ReadInstalledDisplayDriverVersion must not hardcode subkey 0000')
+        # Setup.exe must also check schannel.dll >= 6.0.6002.24088 for KB4019276 (winhttp.dll stays 18005).
+        setup_src = SETUP_CPP.read_text(encoding='utf-8')
+        kb401_start = setup_src.index('bool IsKB4019276Present()')
+        kb401_end = setup_src.index('\n}\n', kb401_start)
+        self.assertIn('L"schannel.dll"', setup_src[kb401_start:kb401_end])
+        self.assertIn('24088', setup_src[kb401_start:kb401_end])
         # Verify HandleVirtioFsSharesUpdatedWorker syncs VirtIO-FS BEFORE conditionally clearing WebDAV Z:.
         fn_start = src.index('void HandleVirtioFsSharesUpdatedWorker(')
         fn_end = src.index('\n}\n', fn_start)

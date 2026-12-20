@@ -738,7 +738,12 @@ bool IsKB4019276Present() {
     WindowsNTVersion nt = GetWindowsNTVersion();
     if (!(nt.major == 6 && nt.minor == 0)) return false;
     static const wchar_t* kNeedles[] = { L"kb4019276" };
-    return HasCbsPackageInstalled(kNeedles, 1) || (GetWinHttpFileVersionRevision() >= 24088);
+    // KB4019276 updates schannel.dll (and ncrypt/bcrypt/crypt32/secur32) to >= 6.0.6002.24088
+    // (24216 on client refresh) while leaving winhttp.dll at RTM 6.0.6002.18005.
+    uint16_t schVer[4] = {};
+    bool schOk = GetSystemFileQuadVersion(L"schannel.dll", schVer) &&
+                 IsQuadVersionAtLeast(schVer, 6, 0, 6002, 24088);
+    return HasCbsPackageInstalled(kNeedles, 1) || schOk;
 }
 
 bool IsKB4474419Present() {
@@ -882,28 +887,39 @@ std::vector<VirtioGpuDeviceInfo> InspectVirtioGpuDevices() {
 
 std::wstring FindStagedVioGpu3dVersion(bool is64, const QuadVersion& minVer) {
     std::wstring repoDir = NativeSystemDir() + L"\\DriverStore\\FileRepository";
-    std::wstring pattern = repoDir + (is64 ? L"\\viogpu3d.inf_amd64_*" : L"\\viogpu3d.inf_x86_*");
-    WIN32_FIND_DATAW fd = {};
-    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return L"";
+    // Win7+ uses viogpu3d.inf_amd64_* / viogpu3d.inf_x86_*; Vista uses viogpu3d.inf_<hash>.
+    const wchar_t* patterns[] = {
+        is64 ? L"\\viogpu3d.inf_amd64_*" : L"\\viogpu3d.inf_x86_*",
+        L"\\viogpu3d.inf_*",
+    };
+    const wchar_t* oppositeArch = is64 ? L"_x86_" : L"_amd64_";
 
     QuadVersion bestQuad;
     std::wstring bestStr;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        std::wstring pkgDir = repoDir + L"\\" + fd.cFileName;
-        std::wstring infFile = pkgDir + L"\\viogpu3d.inf";
-        std::wstring catFile = pkgDir + L"\\viogpu3d.cat";
-        if (!FileExists(infFile) || !FileExists(catFile)) continue;
-        std::wstring verStr = ParseDriverVersionFromInf(infFile);
-        QuadVersion q = ParseQuadVersion(verStr);
-        if (!q.valid) continue;
-        if (!bestQuad.valid || CompareQuadVersion(q, bestQuad) > 0) {
-            bestQuad = q;
-            bestStr = verStr;
-        }
-    } while (FindNextFileW(hFind, &fd));
-    FindClose(hFind);
+    for (const wchar_t* suffix : patterns) {
+        std::wstring pattern = repoDir + suffix;
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind == INVALID_HANDLE_VALUE) continue;
+
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            std::wstring dirName(fd.cFileName);
+            if (ContainsInsensitive(dirName, oppositeArch)) continue;
+            std::wstring pkgDir = repoDir + L"\\" + dirName;
+            std::wstring infFile = pkgDir + L"\\viogpu3d.inf";
+            std::wstring catFile = pkgDir + L"\\viogpu3d.cat";
+            if (!FileExists(infFile) || !FileExists(catFile)) continue;
+            std::wstring verStr = ParseDriverVersionFromInf(infFile);
+            QuadVersion q = ParseQuadVersion(verStr);
+            if (!q.valid) continue;
+            if (!bestQuad.valid || CompareQuadVersion(q, bestQuad) > 0) {
+                bestQuad = q;
+                bestStr = verStr;
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
 
     if (!bestQuad.valid) return L"";
     if (minVer.valid && CompareQuadVersion(bestQuad, minVer) < 0) return L"";
@@ -2165,7 +2181,10 @@ void RunInstallationWorker() {
         LogLine(L"  pnputil exit code: " + std::to_wstring(rc));
 
         std::wstring setupApiLog = GetSetupApiDevLogPath();
-        if (!ran || (rc != 0 && rc != 3010 && rc != 259)) {
+        // Vista pnputil.exe (6.0.6002) maps ERROR_NO_MORE_ITEMS (0x103, already up-to-date) to exit code 1.
+        // Allow rc=1 into strict binding/DriverStore verification on NT 6.0 (still fails closed if unbound/older).
+        const bool isVistaPnputilAlreadyInstalled = (nt.major == 6 && nt.minor == 0 && rc == 1);
+        if (!ran || (rc != 0 && rc != 3010 && rc != 259 && !isVistaPnputilAlreadyInstalled)) {
             LogSetupApiDevLogTail();
             failWith(L"pnputil failed while installing display driver (exit code " + std::to_wstring(rc) +
                          L"). See " + setupApiLog + L" for SetupAPI details.",
@@ -2893,10 +2912,10 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
             L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
     } else if (ntComp.major == 6 && ntComp.minor == 0) {
         compEn =
-            L"• WDDM 1.0 Display Driver (if bundled on ISO)\r\n"
+            L"• WDDM 1.0 Aero Glass Display Driver (Direct3D 9Ex / 10 / 10.1 / 11)\r\n"
             L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
         compZh =
-            L"• WDDM 1.0 显卡驱动（若镜像包含）\r\n"
+            L"• WDDM 1.0 Aero Glass 显卡驱动 (Direct3D 9Ex / 10 / 10.1 / 11)\r\n"
             L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
     } else if (ntComp.major >= 10) {
         compEn =

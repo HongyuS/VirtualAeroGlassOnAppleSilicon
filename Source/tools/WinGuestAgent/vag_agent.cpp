@@ -1255,7 +1255,12 @@ void QueryAllKbStatus(bool forceRefresh, bool& outKb3140245, bool& outKb4019276,
         }
     } else if (nt.major == 6 && nt.minor == 0) {
         static const wchar_t* kVistaNeedles[] = { L"kb4019276" };
-        kbVista = HasCbsPackageInstalled(kVistaNeedles, 1) || (GetWinHttpFileVersionRevision() >= 24088);
+        // KB4019276 updates schannel.dll (and ncrypt/bcrypt/crypt32/secur32) to >= 6.0.6002.24088
+        // (24216 on client refresh) while leaving winhttp.dll at RTM 6.0.6002.18005.
+        uint16_t schVer[4] = {};
+        bool schOk = GetSystemFileQuadVersion(L"schannel.dll", schVer) &&
+                     IsQuadVersionAtLeast(schVer, 6, 0, 6002, 24088);
+        kbVista = HasCbsPackageInstalled(kVistaNeedles, 1) || schOk;
     }
     g_kbCache.kb3140245 = kb7;
     g_kbCache.kb4019276 = kbVista;
@@ -1993,10 +1998,11 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
 std::string ReadInstalledDisplayDriverVersion() {
     static const wchar_t* kDisplayClass =
         L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    HKEY rootKey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kDisplayClass, 0, KEY_READ, &rootKey) != ERROR_SUCCESS) {
-        return "";
-    }
+    static const GUID kGuidDevClassDisplay = {
+        0x4d36e968u, 0xe325u, 0x11ceu, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}
+    };
+    const REGSAM regRead = KEY_READ | Native64RegFlag();
+
     auto readRegStr = [](HKEY k, const wchar_t* name) -> std::wstring {
         DWORD type = 0, bytes = 0;
         if (RegQueryValueExW(k, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
@@ -2011,35 +2017,294 @@ std::string ReadInstalledDisplayDriverVersion() {
         if (nul != std::wstring::npos) buf.resize(nul);
         return buf;
     };
-    auto containsInsensitive = [](const std::wstring& hay, const wchar_t* needle) -> bool {
-        if (hay.empty()) return false;
-        std::wstring low = hay;
+    auto toLowerCopy = [](const std::wstring& s) -> std::wstring {
+        std::wstring low = s;
         for (auto& ch : low) ch = (wchar_t)towlower(ch);
-        return low.find(needle) != std::wstring::npos;
+        return low;
+    };
+    auto containsInsensitive = [&](const std::wstring& hay, const wchar_t* needle) -> bool {
+        if (hay.empty()) return false;
+        return toLowerCopy(hay).find(needle) != std::wstring::npos;
+    };
+    auto isInboxFallbackDriver = [&](const std::wstring& svc, const std::wstring& infPath) -> bool {
+        std::wstring lowSvc = toLowerCopy(svc);
+        std::wstring lowInf = toLowerCopy(infPath);
+        if (lowSvc == L"vga" || lowSvc == L"vgasave" || lowSvc == L"basicdisplay") return true;
+        if (lowInf == L"display.inf" || lowInf == L"basicdisplay.inf" || lowInf == L"vga.inf") return true;
+        return false;
+    };
+    auto isVagDisplayDriver = [&](const std::wstring& svc,
+                                  const std::wstring& infPath,
+                                  const std::wstring& infSec,
+                                  const std::wstring& matchId,
+                                  const std::wstring& desc) -> bool {
+        if (isInboxFallbackDriver(svc, infPath)) return false;
+        std::wstring lowSvc = toLowerCopy(svc);
+        std::wstring lowSec = toLowerCopy(infSec);
+        if (lowSvc == L"viogpu3d" || lowSvc == L"vagvbe") return true;
+        if (lowSec.rfind(L"viogpu3d_inst", 0) == 0 || lowSec.rfind(L"vagvbe", 0) == 0) return true;
+        if (containsInsensitive(infPath, L"viogpu3d") || containsInsensitive(infPath, L"viogpu_xp")) return true;
+        if (containsInsensitive(matchId, L"ven_1af4&dev_1050")) return true;
+        if (containsInsensitive(desc, L"virtio") || containsInsensitive(desc, L"virtual aero glass")) return true;
+        return false;
+    };
+    struct QuadVer {
+        uint32_t p[4] = {0, 0, 0, 0};
+        bool valid = false;
+    };
+    auto parseQuad = [](const std::wstring& s) -> QuadVer {
+        QuadVer q;
+        size_t i = 0;
+        int part = 0;
+        while (i < s.size() && (s[i] == L' ' || s[i] == L'\t')) ++i;
+        if (i >= s.size()) return q;
+        while (i < s.size() && part < 4) {
+            if (s[i] < L'0' || s[i] > L'9') return QuadVer{};
+            uint64_t val = 0;
+            while (i < s.size() && s[i] >= L'0' && s[i] <= L'9') {
+                val = val * 10u + (uint64_t)(s[i] - L'0');
+                if (val > 0xFFFFFFFFULL) val = 0xFFFFFFFFULL;
+                ++i;
+            }
+            q.p[part++] = (uint32_t)val;
+            if (i < s.size()) {
+                if (s[i] == L'.') {
+                    ++i;
+                    if (i >= s.size() || part >= 4) return QuadVer{};
+                } else {
+                    while (i < s.size() && (s[i] == L' ' || s[i] == L'\t')) ++i;
+                    if (i < s.size()) return QuadVer{};
+                }
+            }
+        }
+        q.valid = (part > 0);
+        return q;
+    };
+    auto isNewerQuad = [](const QuadVer& cand, const QuadVer& best) -> bool {
+        if (!best.valid) return true;
+        if (!cand.valid) return false;
+        for (int k = 0; k < 4; ++k) {
+            if (cand.p[k] != best.p[k]) return cand.p[k] > best.p[k];
+        }
+        return false;
+    };
+    auto updateBest = [&](std::string& bestStr, QuadVer& bestQ, const std::wstring& verW) {
+        if (verW.empty()) return;
+        QuadVer cq = parseQuad(verW);
+        if (bestStr.empty() || isNewerQuad(cq, bestQ)) {
+            bestStr = WideToUtf8(verW);
+            bestQ = cq;
+        }
+    };
+    auto readClassKeyDriverInfo = [&](const std::wstring& driverKey,
+                                      std::wstring& outVer,
+                                      std::wstring& outInf,
+                                      std::wstring& outSec,
+                                      std::wstring& outMatch,
+                                      std::wstring& outDesc) -> bool {
+        if (driverKey.empty()) return false;
+        std::wstring path = L"SYSTEM\\CurrentControlSet\\Control\\Class\\" + driverKey;
+        HKEY hClass = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, regRead, &hClass) != ERROR_SUCCESS) {
+            return false;
+        }
+        outVer = readRegStr(hClass, L"DriverVersion");
+        outInf = readRegStr(hClass, L"InfPath");
+        outSec = readRegStr(hClass, L"InfSection");
+        outMatch = readRegStr(hClass, L"MatchingDeviceId");
+        outDesc = readRegStr(hClass, L"DriverDesc");
+        RegCloseKey(hClass);
+        return !outVer.empty();
     };
 
-    std::string foundVersion;
-    for (int i = 0; i < 32; ++i) {
-        wchar_t sub[16] = {};
-        swprintf(sub, 16, L"%04d", i);
+    // Tier 1: Query live physically-present Display devices via dynamically resolved
+    // SetupAPI + CfgMgr32 (keeps static DLL import allowlist intact on XP..Win11).
+    {
+        struct VagSpDevInfoData {
+            DWORD cbSize;
+            GUID ClassGuid;
+            DWORD DevInst;
+            ULONG_PTR Reserved;
+        };
+        static_assert(sizeof(VagSpDevInfoData) == (sizeof(void*) == 8 ? 32 : 28),
+                      "SP_DEVINFO_DATA ABI mismatch");
+
+        typedef HANDLE(WINAPI *PFN_SetupDiGetClassDevsW)(const GUID*, PCWSTR, HWND, DWORD);
+        typedef BOOL(WINAPI *PFN_SetupDiEnumDeviceInfo)(HANDLE, DWORD, VagSpDevInfoData*);
+        typedef BOOL(WINAPI *PFN_SetupDiGetDeviceRegistryPropertyW)(
+            HANDLE, const VagSpDevInfoData*, DWORD, PDWORD, PBYTE, DWORD, PDWORD);
+        typedef BOOL(WINAPI *PFN_SetupDiGetDeviceInstanceIdW)(
+            HANDLE, const VagSpDevInfoData*, PWSTR, DWORD, PDWORD);
+        typedef BOOL(WINAPI *PFN_SetupDiDestroyDeviceInfoList)(HANDLE);
+        typedef DWORD(WINAPI *PFN_CM_Get_DevNode_Status)(PULONG, PULONG, DWORD, ULONG);
+
+        struct SetupApiFns {
+            PFN_SetupDiGetClassDevsW getClassDevs = nullptr;
+            PFN_SetupDiEnumDeviceInfo enumDeviceInfo = nullptr;
+            PFN_SetupDiGetDeviceRegistryPropertyW getRegProp = nullptr;
+            PFN_SetupDiGetDeviceInstanceIdW getInstId = nullptr;
+            PFN_SetupDiDestroyDeviceInfoList destroyList = nullptr;
+            PFN_CM_Get_DevNode_Status getDevNodeStatus = nullptr;
+            bool ok = false;
+        };
+        static const SetupApiFns kApi = []() {
+            SetupApiFns fn;
+            HMODULE hSetup = LoadLibraryW(L"setupapi.dll");
+            if (hSetup) {
+                fn.getClassDevs = reinterpret_cast<PFN_SetupDiGetClassDevsW>(
+                    GetProcAddress(hSetup, "SetupDiGetClassDevsW"));
+                fn.enumDeviceInfo = reinterpret_cast<PFN_SetupDiEnumDeviceInfo>(
+                    GetProcAddress(hSetup, "SetupDiEnumDeviceInfo"));
+                fn.getRegProp = reinterpret_cast<PFN_SetupDiGetDeviceRegistryPropertyW>(
+                    GetProcAddress(hSetup, "SetupDiGetDeviceRegistryPropertyW"));
+                fn.getInstId = reinterpret_cast<PFN_SetupDiGetDeviceInstanceIdW>(
+                    GetProcAddress(hSetup, "SetupDiGetDeviceInstanceIdW"));
+                fn.destroyList = reinterpret_cast<PFN_SetupDiDestroyDeviceInfoList>(
+                    GetProcAddress(hSetup, "SetupDiDestroyDeviceInfoList"));
+                fn.ok = (fn.getClassDevs && fn.enumDeviceInfo && fn.getRegProp && fn.destroyList);
+            }
+            HMODULE hCfg = LoadLibraryW(L"cfgmgr32.dll");
+            if (hCfg) {
+                fn.getDevNodeStatus = reinterpret_cast<PFN_CM_Get_DevNode_Status>(
+                    GetProcAddress(hCfg, "CM_Get_DevNode_Status"));
+            }
+            return fn;
+        }();
+
+        if (kApi.ok) {
+            constexpr DWORD kDigcfPresent = 0x00000002u;
+            constexpr DWORD kSpdrpService = 4u;
+            constexpr DWORD kSpdrpDriver = 9u;
+            constexpr ULONG kDnStarted = 0x00000008u;
+
+            HANDLE hDevInfo = kApi.getClassDevs(&kGuidDevClassDisplay, nullptr, nullptr, kDigcfPresent);
+            if (hDevInfo != INVALID_HANDLE_VALUE) {
+                auto getDevPropStr = [&](const VagSpDevInfoData& d, DWORD prop) -> std::wstring {
+                    DWORD type = 0, reqBytes = 0;
+                    kApi.getRegProp(hDevInfo, &d, prop, &type, nullptr, 0, &reqBytes);
+                    if (reqBytes < sizeof(wchar_t) || reqBytes > 4096) return L"";
+                    std::wstring buf(reqBytes / sizeof(wchar_t), L'\0');
+                    if (!kApi.getRegProp(hDevInfo, &d, prop, &type,
+                                         reinterpret_cast<PBYTE>(buf.data()), reqBytes, nullptr)) {
+                        return L"";
+                    }
+                    size_t nul = buf.find(L'\0');
+                    if (nul != std::wstring::npos) buf.resize(nul);
+                    return buf;
+                };
+
+                std::string bestActive, bestPresent;
+                QuadVer bestActiveQ, bestPresentQ;
+                VagSpDevInfoData devData = {};
+                devData.cbSize = sizeof(devData);
+                for (DWORD idx = 0; kApi.enumDeviceInfo(hDevInfo, idx, &devData); ++idx) {
+                    std::wstring svc = getDevPropStr(devData, kSpdrpService);
+                    std::wstring drvKey = getDevPropStr(devData, kSpdrpDriver);
+                    if ((svc.empty() || drvKey.empty()) && kApi.getInstId) {
+                        wchar_t instBuf[512] = {};
+                        if (kApi.getInstId(hDevInfo, &devData, instBuf, 512, nullptr)) {
+                            HKEY hEnum = nullptr;
+                            std::wstring enumPath = std::wstring(L"SYSTEM\\CurrentControlSet\\Enum\\") + instBuf;
+                            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enumPath.c_str(), 0, regRead, &hEnum) == ERROR_SUCCESS) {
+                                if (svc.empty()) svc = readRegStr(hEnum, L"Service");
+                                if (drvKey.empty()) drvKey = readRegStr(hEnum, L"Driver");
+                                RegCloseKey(hEnum);
+                            }
+                        }
+                    }
+
+                    std::wstring ver, infPath, infSec, matchId, desc;
+                    if (!readClassKeyDriverInfo(drvKey, ver, infPath, infSec, matchId, desc)) continue;
+                    if (!isVagDisplayDriver(svc, infPath, infSec, matchId, desc)) continue;
+
+                    bool isStarted = false;
+                    if (kApi.getDevNodeStatus) {
+                        ULONG dnStatus = 0, dnProblem = 0;
+                        if (kApi.getDevNodeStatus(&dnStatus, &dnProblem, devData.DevInst, 0) == 0 &&
+                            (dnStatus & kDnStarted) != 0 && dnProblem == 0) {
+                            isStarted = true;
+                        }
+                    }
+                    if (isStarted) {
+                        updateBest(bestActive, bestActiveQ, ver);
+                    }
+                    updateBest(bestPresent, bestPresentQ, ver);
+                }
+                kApi.destroyList(hDevInfo);
+                if (!bestActive.empty()) return bestActive;
+                if (!bestPresent.empty()) return bestPresent;
+            }
+        }
+    }
+
+    // Tier 2: Active kernel PnP service Enum bindings (volatile per-boot, excludes phantom class entries).
+    {
+        static const wchar_t* const kSvcNames[] = { L"VioGpu3D", L"vagvbe" };
+        std::string bestSvcVer;
+        QuadVer bestSvcQ;
+        for (const wchar_t* svcName : kSvcNames) {
+            std::wstring enumKeyPath = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") + svcName + L"\\Enum";
+            HKEY hSvcEnum = nullptr;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enumKeyPath.c_str(), 0, regRead, &hSvcEnum) != ERROR_SUCCESS) {
+                continue;
+            }
+            DWORD count = 0, type = 0, cb = sizeof(count);
+            if (RegQueryValueExW(hSvcEnum, L"Count", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(&count), &cb) == ERROR_SUCCESS &&
+                type == REG_DWORD) {
+                if (count > 32) count = 32;
+                for (DWORD i = 0; i < count; ++i) {
+                    wchar_t idxName[16] = {};
+                    swprintf(idxName, 16, L"%lu", (unsigned long)i);
+                    std::wstring instId = readRegStr(hSvcEnum, idxName);
+                    if (instId.empty()) continue;
+                    HKEY hInst = nullptr;
+                    std::wstring instPath = L"SYSTEM\\CurrentControlSet\\Enum\\" + instId;
+                    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, instPath.c_str(), 0, regRead, &hInst) != ERROR_SUCCESS) {
+                        continue;
+                    }
+                    std::wstring drvKey = readRegStr(hInst, L"Driver");
+                    RegCloseKey(hInst);
+                    std::wstring ver, infPath, infSec, matchId, desc;
+                    if (readClassKeyDriverInfo(drvKey, ver, infPath, infSec, matchId, desc) &&
+                        isVagDisplayDriver(svcName, infPath, infSec, matchId, desc)) {
+                        updateBest(bestSvcVer, bestSvcQ, ver);
+                    }
+                }
+            }
+            RegCloseKey(hSvcEnum);
+        }
+        if (!bestSvcVer.empty()) return bestSvcVer;
+    }
+
+    // Tier 3: Registry Display class fallback - enumerate all subkeys and pick the newest matching
+    // version instead of stopping at a stale phantom 0000 subkey.
+    HKEY rootKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kDisplayClass, 0, regRead, &rootKey) != ERROR_SUCCESS) {
+        return "";
+    }
+    std::string bestVersion;
+    QuadVer bestQ;
+    for (DWORD idx = 0; ; ++idx) {
+        wchar_t sub[64] = {};
+        DWORD subLen = 64;
+        LONG rc = RegEnumKeyExW(rootKey, idx, sub, &subLen, nullptr, nullptr, nullptr, nullptr);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
         HKEY subKey = nullptr;
-        if (RegOpenKeyExW(rootKey, sub, 0, KEY_READ, &subKey) != ERROR_SUCCESS) continue;
+        if (RegOpenKeyExW(rootKey, sub, 0, regRead, &subKey) != ERROR_SUCCESS) continue;
         std::wstring matchId = readRegStr(subKey, L"MatchingDeviceId");
         std::wstring infPath = readRegStr(subKey, L"InfPath");
+        std::wstring infSec = readRegStr(subKey, L"InfSection");
         std::wstring desc = readRegStr(subKey, L"DriverDesc");
         std::wstring ver = readRegStr(subKey, L"DriverVersion");
         RegCloseKey(subKey);
-        if (!ver.empty() &&
-            (containsInsensitive(matchId, L"ven_1af4&dev_1050") ||
-             containsInsensitive(infPath, L"viogpu3d") ||
-             containsInsensitive(desc, L"virtio") ||
-             containsInsensitive(desc, L"virtual aero glass"))) {
-            foundVersion = WideToUtf8(ver);
-            break;
+        if (!ver.empty() && isVagDisplayDriver(L"", infPath, infSec, matchId, desc)) {
+            updateBest(bestVersion, bestQ, ver);
         }
     }
     RegCloseKey(rootKey);
-    return foundVersion;
+    return bestVersion;
 }
 
 void SendHelloAndStatus() {
@@ -4819,6 +5084,7 @@ bool RunInstallUpdatesElevated() {
             json += JsonEscape(installed[i]);
         }
         json += "],\"kb3140245Present\":" + std::string(kb7 ? "true" : "false") +
+                ",\"kb4019276Present\":" + std::string(kbVista ? "true" : "false") +
                 ",\"kb4474419Present\":" + std::string(kbSha2 ? "true" : "false") +
                 ",\"kb4490628Present\":" + std::string(kbSsu ? "true" : "false") +
                 ",\"error\":" + JsonEscape(err) + "}\n";
@@ -4943,6 +5209,14 @@ bool RunInstallUpdatesElevated() {
 
         std::wstring expandExe = GetNativeSystem32Path(L"expand.exe");
         std::wstring dismExe = GetNativeSystem32Path(L"dism.exe");
+        std::wstring pkgmgrExe = GetNativeSystem32Path(L"pkgmgr.exe");
+        const bool hasDism = FileExistsNormal(dismExe);
+        const bool usePkgMgr = !hasDism && FileExistsNormal(pkgmgrExe);
+        if (!hasDism && !usePkgMgr) {
+            errMsg = "Neither dism.exe nor pkgmgr.exe is available on this Windows image";
+            break;
+        }
+        const std::string toolName = usePkgMgr ? "pkgmgr.exe" : "dism.exe";
 
         ok = true;
         for (size_t idx = 0; idx < entries.size(); ++idx) {
@@ -4990,18 +5264,20 @@ bool RunInstallUpdatesElevated() {
 
             bool needSsuRebootBreak = false;
             for (const auto& cabPath : cabs) {
-                std::wstring dismCmd = L"\"" + dismExe + L"\" /Online /Add-Package /PackagePath:\"" +
-                                       cabPath + L"\" /Quiet /NoRestart";
-                CapturedProcessResult dismRes = RunCapturedProcessWithJob(dismCmd, workDir, 600000, true, 65536);
-                if (!dismRes.started || dismRes.timedOut) {
+                std::wstring installCmd = usePkgMgr
+                    ? (L"\"" + pkgmgrExe + L"\" /ip /m:\"" + cabPath + L"\" /quiet /norestart")
+                    : (L"\"" + dismExe + L"\" /Online /Add-Package /PackagePath:\"" +
+                       cabPath + L"\" /Quiet /NoRestart");
+                CapturedProcessResult installRes = RunCapturedProcessWithJob(installCmd, workDir, 600000, true, 65536);
+                if (!installRes.started || installRes.timedOut) {
                     ok = false;
-                    errMsg = "dism.exe timed out or failed to start for " + e.kb;
+                    errMsg = toolName + " timed out or failed to start for " + e.kb;
                     break;
                 }
-                DWORD rc = dismRes.exitCode;
+                DWORD rc = installRes.exitCode;
                 if (rc == 0) {
                     // Installed cleanly without immediate reboot requirement.
-                } else if (rc == 3010u) {
+                } else if (rc == 3010u || rc == 0x80070BC2u) {
                     rebootRequired = true;
                 } else if (rc == 0x800F081Eu) {
                     // CBS_E_NOT_APPLICABLE: only acceptable if KB is already active.
@@ -5023,7 +5299,7 @@ bool RunInstallUpdatesElevated() {
                     char hexBuf[32];
                     std::snprintf(hexBuf, sizeof(hexBuf), "0x%08X", (unsigned)rc);
                     ok = false;
-                    errMsg = "dism.exe failed for " + e.kb + " (exit " + hexBuf + ")";
+                    errMsg = toolName + " failed for " + e.kb + " (exit " + hexBuf + ")";
                     break;
                 }
             }
@@ -5130,6 +5406,7 @@ void HandleInstallUpdatesWorker(std::string reqId) {
         reply += JsonEscape(installed[i]);
     }
     reply += "],\"kb3140245Present\":" + std::string(kb7 ? "true" : "false") +
+             ",\"kb4019276Present\":" + std::string(kbVista ? "true" : "false") +
              ",\"kb4474419Present\":" + std::string(kbSha2 ? "true" : "false") +
              ",\"kb4490628Present\":" + std::string(kbSsu ? "true" : "false") +
              ",\"guestUpdatesPending\":" + std::string(updatesPending ? "true" : "false") +

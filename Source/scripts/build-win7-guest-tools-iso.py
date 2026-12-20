@@ -67,6 +67,11 @@ MANIFEST_REQUIRED_DRIVER_KEYS = (
     'xp_x86',
 )
 
+MANIFEST_OPTIONAL_DRIVER_KEYS = (
+    'vista_x64',
+    'vista_x86',
+)
+
 MANIFEST_REQUIRED_AGENT_KEYS = ('x64', 'x86', 'setup')
 
 
@@ -123,6 +128,12 @@ def load_build_manifest(manifest_path: Path) -> dict[str, object]:
         if not p.is_dir():
             raise FileNotFoundError(f'Build manifest drivers.{key} directory not found: {p}')
         resolved_drivers[key] = p
+    for key in MANIFEST_OPTIONAL_DRIVER_KEYS:
+        if key in drivers_obj and drivers_obj[key] is not None:
+            p = _resolve_manifest_rel_path(base_dir, drivers_obj[key], f'drivers.{key}')
+            if not p.is_dir():
+                raise FileNotFoundError(f'Build manifest drivers.{key} directory not found: {p}')
+            resolved_drivers[key] = p
 
     agent_obj = raw.get('agent')
     if not isinstance(agent_obj, dict):
@@ -263,7 +274,12 @@ def stage_driver_certs_from_cat(
             print(f'[WARN] [x86] {warn}', file=sys.stderr)
 
     for label, extra_path, expected_digest in (extra_cats or ()):
-        validated_extra = validate_catalog_file(extra_path, expected_digest_alg=expected_digest)
+        strict_digest = label.startswith('vista_')
+        validated_extra = validate_catalog_file(
+            extra_path,
+            expected_digest_alg=expected_digest,
+            strict_digest_alg=strict_digest,
+        )
         _assert_same_cert_chain(validated, validated_extra, label)
         for warn in validated_extra.warnings:
             print(f'[WARN] [{label}] {warn}', file=sys.stderr)
@@ -457,6 +473,10 @@ def main(argv: list[str] | None = None) -> int:
                         help='Path to signed pkgNNNNN x64 Win7 driver directory')
     parser.add_argument('--drivers-x86', type=Path, default=None,
                         help='Path to signed pkgNNNNN-x86 x86 Win7 driver directory')
+    parser.add_argument('--drivers-vista', type=Path, default=None,
+                        help='Path to signed pkgNNNNN-vista x64 Vista WDDM 1.0 driver directory')
+    parser.add_argument('--drivers-vista-x86', type=Path, default=None,
+                        help='Path to signed pkgNNNNN-vista-x86 x86 Vista WDDM 1.0 driver directory')
     parser.add_argument('--drivers-win8', type=Path, default=None,
                         help='Path to signed pkgNNNNN-win8 x64 Win8.0/8.1 WDDM 1.2/1.3 driver directory')
     parser.add_argument('--drivers-win8-x86', type=Path, default=None,
@@ -543,6 +563,8 @@ def main(argv: list[str] | None = None) -> int:
         return None
 
     driver_dir_x86 = resolve_optional_track(args.drivers_x86, 'win7_x86', '-x86', REQUIRED_DRIVER_FILES_X86, 'Win7 x86')
+    driver_dir_vista = resolve_optional_track(args.drivers_vista, 'vista_x64', '-vista', REQUIRED_DRIVER_FILES, 'Vista x64')
+    driver_dir_vista_x86 = resolve_optional_track(args.drivers_vista_x86, 'vista_x86', '-vista-x86', REQUIRED_DRIVER_FILES_X86, 'Vista x86')
     driver_dir_win8 = resolve_optional_track(args.drivers_win8, 'win8_x64', '-win8', REQUIRED_DRIVER_FILES, 'Win8 x64')
     driver_dir_win8_x86 = resolve_optional_track(args.drivers_win8_x86, 'win8_x86', '-win8-x86', REQUIRED_DRIVER_FILES_X86, 'Win8 x86')
     driver_dir_modern = resolve_optional_track(args.drivers_modern, 'modern_x64', '-modern', REQUIRED_DRIVER_FILES, 'Modern x64')
@@ -690,6 +712,10 @@ def main(argv: list[str] | None = None) -> int:
         (stage / 'drivers/viogpu3d').mkdir(parents=True)
         if driver_dir_x86 is not None:
             (stage / 'drivers/viogpu3d-x86').mkdir(parents=True)
+        if driver_dir_vista is not None:
+            (stage / 'drivers/vista-x64').mkdir(parents=True)
+        if driver_dir_vista_x86 is not None:
+            (stage / 'drivers/vista-x86').mkdir(parents=True)
         if driver_dir_win8 is not None:
             (stage / 'drivers/wddm-win8-x64').mkdir(parents=True)
         if driver_dir_win8_x86 is not None:
@@ -710,6 +736,14 @@ def main(argv: list[str] | None = None) -> int:
         if driver_dir_x86 is not None:
             for name in REQUIRED_DRIVER_FILES_X86:
                 shutil.copy2(driver_dir_x86 / name, stage / 'drivers/viogpu3d-x86' / name)
+
+        if driver_dir_vista is not None:
+            for name in REQUIRED_DRIVER_FILES:
+                shutil.copy2(driver_dir_vista / name, stage / 'drivers/vista-x64' / name)
+
+        if driver_dir_vista_x86 is not None:
+            for name in REQUIRED_DRIVER_FILES_X86:
+                shutil.copy2(driver_dir_vista_x86 / name, stage / 'drivers/vista-x86' / name)
 
         if driver_dir_win8 is not None:
             for name in REQUIRED_DRIVER_FILES:
@@ -770,6 +804,10 @@ def main(argv: list[str] | None = None) -> int:
 
         x86_cat = (driver_dir_x86 / 'viogpu3d.cat') if driver_dir_x86 is not None else None
         extra_cats: list[tuple[str, Path, str]] = []
+        if driver_dir_vista is not None:
+            extra_cats.append(('vista_x64', driver_dir_vista / 'viogpu3d.cat', 'sha1'))
+        if driver_dir_vista_x86 is not None:
+            extra_cats.append(('vista_x86', driver_dir_vista_x86 / 'viogpu3d.cat', 'sha1'))
         if driver_dir_win8 is not None:
             extra_cats.append(('win8_x64', driver_dir_win8 / 'viogpu3d.cat', 'sha256'))
         if driver_dir_win8_x86 is not None:
@@ -847,6 +885,18 @@ def main(argv: list[str] | None = None) -> int:
             version_lines.extend([
                 f'DriverPackageX86={driver_dir_x86.name}',
                 f'DriverVerX86={driver_ver_x86}',
+            ])
+        if driver_dir_vista is not None:
+            driver_ver_vista = parse_driver_version(driver_dir_vista / 'viogpu3d.inf')
+            version_lines.extend([
+                f'DriverPackageVista={driver_dir_vista.name}',
+                f'DriverVerVista={driver_ver_vista}',
+            ])
+        if driver_dir_vista_x86 is not None:
+            driver_ver_vista_x86 = parse_driver_version(driver_dir_vista_x86 / 'viogpu3d.inf')
+            version_lines.extend([
+                f'DriverPackageVistaX86={driver_dir_vista_x86.name}',
+                f'DriverVerVistaX86={driver_ver_vista_x86}',
             ])
         if driver_dir_win8 is not None:
             driver_ver_win8 = parse_driver_version(driver_dir_win8 / 'viogpu3d.inf')
@@ -934,6 +984,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f'Built Guest Tools ISO ({driver_dir.name}, '
+        f'vista64={"yes" if driver_dir_vista else "no"}, '
+        f'vista86={"yes" if driver_dir_vista_x86 else "no"}, '
         f'win8_64={"yes" if driver_dir_win8 else "no"}, '
         f'win8_86={"yes" if driver_dir_win8_x86 else "no"}, '
         f'modern64={"yes" if driver_dir_modern else "no"}, '

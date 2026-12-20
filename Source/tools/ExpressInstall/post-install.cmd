@@ -169,17 +169,20 @@ if "%VAG_CLEANUP_DISM%"=="1" (
     )
 )
 
-rem --- 3b. Win7 SP1 (7601) 2-Phase Single-Reboot Offline Updates Pipeline ---
-rem Phase 1: expand Windows*.cab (explicitly skipping WSUSSCAN.cab) + DISM /Add-Package for
-rem          01_KB4490628 (SSU), 02_KB4474419 (SHA-2), 03_KB3140245 (WinHTTP TLS 1.2);
+rem --- 3b. Vista SP2 (6002) & Win7 SP1 (7601) 2-Phase Single-Reboot Offline Updates Pipeline ---
+rem Phase 1: expand Windows*.cab (explicitly skipping WSUSSCAN.cab) + DISM /Add-Package (Win7)
+rem          or start "" /wait pkgmgr.exe /ip /m:<cab> /quiet /norestart (Vista SP2, no dism.exe);
 rem          then in the SAME boot pre-import driver test certs, enable TESTSIGNING,
-rem          pre-install dual-signed viogpu3d.inf + viofs.inf, write Schannel TLS 1.2 keys,
-rem          and trigger ONE reboot.
-rem Phase 2: after reboot (KB4474419 + KB3140245 + TESTSIGNING + drivers all active),
-rem          InstallTools.bat installs WinFsp Core + VirtioFsSvc (0 extra reboots).
-if %NT_BUILD_NUM% EQU 7601 if exist "%UPDATES_DIR%\*.msu" (
+rem          pre-install display driver (viogpu3d + viofs on Win7, vista-<arch> viogpu3d on Vista),
+rem          write Schannel TLS 1.2 keys, and trigger ONE reboot.
+rem Phase 2: after reboot (updates + TESTSIGNING + drivers all active),
+rem          InstallTools.bat finishes Guest Tools (plus WinFsp + VirtioFsSvc on Win7 SP1).
+set "IS_OFFLINE_UPDATES_OS=0"
+if %NT_BUILD_NUM% EQU 7601 set "IS_OFFLINE_UPDATES_OS=1"
+if %NT_BUILD_NUM% EQU 6002 set "IS_OFFLINE_UPDATES_OS=1"
+if "%IS_OFFLINE_UPDATES_OS%"=="1" if exist "%UPDATES_DIR%\*.msu" (
     if !PHASE! LSS 2 if !REBOOTS! LSS !MAX_REBOOTS! (
-        call :log "=== Express Phase 1: Installing Win7 SP1 offline updates (%UPDATES_DIR%) ==="
+        call :log "=== Express Phase 1: Installing offline updates for NT build %NT_BUILD_NUM% (%UPDATES_DIR%) ==="
         set "NEED_INTERIM_REBOOT=0"
         set "MSU_LIST=%TEMP%\vag_msu_list_%RANDOM%_%RANDOM%.txt"
         dir /b /on "%UPDATES_DIR%\*.msu" > "!MSU_LIST!" 2>nul
@@ -196,7 +199,7 @@ if %NT_BUILD_NUM% EQU 7601 if exist "%UPDATES_DIR%\*.msu" (
             set "NEXT_PHASE=1"
             call :log "Phase 1 requires interim SSU reboot before continuing remaining updates."
         ) else (
-            call :log "Phase 1 updates applied; pre-staging driver cert, TESTSIGNING, viogpu3d/viofs, and TLS 1.2 before single reboot..."
+            call :log "Phase 1 updates applied; pre-staging driver cert, TESTSIGNING, display/storage drivers, and TLS 1.2 before single reboot..."
             call :stage_tools_local
             call :prestage_win7_drivers_and_tls
         )
@@ -208,14 +211,14 @@ if %NT_BUILD_NUM% EQU 7601 if exist "%UPDATES_DIR%\*.msu" (
         ) > "%STATE_FILE%"
         call :log "=== Express Phase 1 finished (NEXT_PHASE=!NEXT_PHASE! REBOOTS=!NEXT_REBOOTS!); scheduling reboot ==="
         if "%VAG_AUTO_REBOOT%"=="1" if not "%VAG_IN_SETUPCOMPLETE%"=="1" (
-            "%SYSNATIVE%\shutdown.exe" /r /t 5 /c "Virtual Aero Glass Express Install - applying Windows 7 updates" >>"%LOG%" 2>&1
+            "%SYSNATIVE%\shutdown.exe" /r /t 5 /c "Virtual Aero Glass Express Install - applying Windows updates" >>"%LOG%" 2>&1
         )
         exit /b 0
     )
     if !REBOOTS! GEQ !MAX_REBOOTS! (
         call :log "[WARN] Reached MAX_REBOOTS (!MAX_REBOOTS!); proceeding directly to Phase 2 Guest Tools installation."
     ) else (
-        call :log "=== Express Phase 2: Resuming after Win7 SP1 updates reboot ==="
+        call :log "=== Express Phase 2: Resuming after offline updates reboot (build %NT_BUILD_NUM%) ==="
     )
 )
 
@@ -266,6 +269,7 @@ rem   6000 .. 6999 : Vista / Server 2008 -> require drivers\vista-<arch>\viogpu3
 rem   7000 .. 7849 : Win7 WDDM 1.1       -> default bundled viogpu3d driver
 rem   >= 7850      : Win8 DP..Win11+     -> require drivers\wddm-modern-<arch>\viogpu3d.inf
 set "DRIVER_FLAG="
+set "IS_VISTA_WDDM=0"
 set "IS_WIN7_WDDM=0"
 if /I "%VAG_GUEST_TOOLS%"=="nodriver" (
     set "DRIVER_FLAG=/nodriver"
@@ -275,6 +279,8 @@ if /I "%VAG_GUEST_TOOLS%"=="nodriver" (
     if not exist "%TOOLS_DIR%\drivers\vista-%RUNTIME_ARCH%\viogpu3d.inf" (
         call :log "Vista WDDM 1.0 driver package (drivers\vista-%RUNTIME_ARCH%\viogpu3d.inf) not present; using /nodriver."
         set "DRIVER_FLAG=/nodriver"
+    ) else (
+        set "IS_VISTA_WDDM=1"
     )
 ) else if %NT_BUILD_NUM% LSS 7850 (
     set "IS_WIN7_WDDM=1"
@@ -303,6 +309,7 @@ call :log "Guest Tools exited with rc=!TOOLS_RC!"
 if "!TOOLS_RC!"=="3010" set "NEEDS_REBOOT=1"
 if "!TOOLS_RC!"=="0" (
     if "%IS_WIN7_WDDM%"=="1" if "%DRIVER_FLAG%"=="" if !PHASE! LSS 2 set "NEEDS_REBOOT=1"
+    if "%IS_VISTA_WDDM%"=="1" if "%DRIVER_FLAG%"=="" if !PHASE! LSS 2 set "NEEDS_REBOOT=1"
 )
 
 :after_tools
@@ -355,10 +362,17 @@ if not "!EXP_RC!"=="0" (
 set "RES_CODE=0"
 for %%C in ("!CAB_TMP!\*.cab") do (
     if /I not "%%~nxC"=="WSUSSCAN.cab" (
-        call :log "Installing CAB via DISM: %%~nxC"
-        "%SYSNATIVE%\dism.exe" /Online /Add-Package /PackagePath:"%%~fC" /Quiet /NoRestart >>"%LOG%" 2>&1
-        set "DRC=!ERRORLEVEL!"
-        call :log "DISM exit code for %%~nxC: !DRC!"
+        if exist "%SYSNATIVE%\dism.exe" (
+            call :log "Installing CAB via DISM: %%~nxC"
+            "%SYSNATIVE%\dism.exe" /Online /Add-Package /PackagePath:"%%~fC" /Quiet /NoRestart >>"%LOG%" 2>&1
+            set "DRC=!ERRORLEVEL!"
+            call :log "DISM exit code for %%~nxC: !DRC!"
+        ) else (
+            call :log "Installing CAB via pkgmgr: %%~nxC"
+            start "" /wait "%SYSNATIVE%\pkgmgr.exe" /ip /m:"%%~fC" /quiet /norestart
+            set "DRC=!ERRORLEVEL!"
+            call :log "pkgmgr exit code for %%~nxC: !DRC!"
+        )
         if "!DRC!"=="-2146498525" set "RES_CODE=2"
         if "!DRC!"=="2148468771" set "RES_CODE=2"
     )
@@ -399,14 +413,19 @@ if exist "%CERT_BASE%\root\*.cer" (
     )
 )
 "%SYSNATIVE%\bcdedit.exe" /set testsigning on >>"%LOG%" 2>&1
-set "GPU_INF=%VAG_ROOT%\tools\drivers\viogpu3d\viogpu3d.inf"
-if /I "%RUNTIME_ARCH%"=="x86" set "GPU_INF=%VAG_ROOT%\tools\drivers\viogpu3d-x86\viogpu3d.inf"
-if exist "%GPU_INF%" "%SYSNATIVE%\pnputil.exe" -i -a "%GPU_INF%" >>"%LOG%" 2>&1
-set "VIOFS_INF=%VAG_ROOT%\tools\drivers\viofs-win7-%RUNTIME_ARCH%\viofs.inf"
-if exist "%VIOFS_INF%" "%SYSNATIVE%\pnputil.exe" -i -a "%VIOFS_INF%" >>"%LOG%" 2>&1
+if %NT_BUILD_NUM% EQU 6002 (
+    set "GPU_INF=%VAG_ROOT%\tools\drivers\vista-%RUNTIME_ARCH%\viogpu3d.inf"
+    set "VIOFS_INF="
+) else (
+    set "GPU_INF=%VAG_ROOT%\tools\drivers\viogpu3d\viogpu3d.inf"
+    if /I "%RUNTIME_ARCH%"=="x86" set "GPU_INF=%VAG_ROOT%\tools\drivers\viogpu3d-x86\viogpu3d.inf"
+    set "VIOFS_INF=%VAG_ROOT%\tools\drivers\viofs-win7-%RUNTIME_ARCH%\viofs.inf"
+)
+if defined GPU_INF if exist "%GPU_INF%" "%SYSNATIVE%\pnputil.exe" -i -a "%GPU_INF%" >>"%LOG%" 2>&1
+if defined VIOFS_INF if exist "%VIOFS_INF%" "%SYSNATIVE%\pnputil.exe" -i -a "%VIOFS_INF%" >>"%LOG%" 2>&1
 :prestage_tls_only
 set "P_REG64="
-if /I "%RUNTIME_ARCH%"=="x64" set "P_REG64=/reg:64"
+if %NT_BUILD_NUM% GEQ 7000 if /I "%RUNTIME_ARCH%"=="x64" set "P_REG64=/reg:64"
 "%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1\Client" /v DisabledByDefault /t REG_DWORD /d 0 /f %P_REG64% >>"%LOG%" 2>&1
 "%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1\Client" /v Enabled /t REG_DWORD /d 1 /f %P_REG64% >>"%LOG%" 2>&1
 "%SYSNATIVE%\reg.exe" add "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client" /v DisabledByDefault /t REG_DWORD /d 0 /f %P_REG64% >>"%LOG%" 2>&1
@@ -414,8 +433,8 @@ if /I "%RUNTIME_ARCH%"=="x64" set "P_REG64=/reg:64"
 "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp" /v DefaultSecureProtocols /t REG_DWORD /d 2688 /f %P_REG64% >>"%LOG%" 2>&1
 "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings" /v SecureProtocols /t REG_DWORD /d 2688 /f %P_REG64% >>"%LOG%" 2>&1
 if /I "%RUNTIME_ARCH%"=="x64" (
-    "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp" /v DefaultSecureProtocols /t REG_DWORD /d 2688 /f /reg:32 >>"%LOG%" 2>&1
-    "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings" /v SecureProtocols /t REG_DWORD /d 2688 /f /reg:32 >>"%LOG%" 2>&1
+    "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp" /v DefaultSecureProtocols /t REG_DWORD /d 2688 /f %P_REG64% >>"%LOG%" 2>&1
+    "%SYSNATIVE%\reg.exe" add "HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings" /v SecureProtocols /t REG_DWORD /d 2688 /f %P_REG64% >>"%LOG%" 2>&1
 )
 exit /b 0
 
