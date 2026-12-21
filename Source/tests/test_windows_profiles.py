@@ -1060,6 +1060,60 @@ class WindowsProfilesTests(unittest.TestCase):
             pci_classes = [d.get("class_info", {}).get("class") for bus in pci_nvme for d in bus.get("devices", [])]
             self.assertIn(0x0108, pci_classes, "NVMe PCI controller (class 0x0108) missing")
 
+            # 8. Comma + space in VM bundle path: -serial file:<raw> (NO QemuOpts ,, doubling!)
+            #    while QemuOpts -name / -drive double commas. Regression for E2E-4(b) VIMSession.m:2551.
+            comma_state = root / "Win11, Portable Test.vintelmac" / "State"
+            comma_state.mkdir(parents=True, exist_ok=True)
+            comma_com1 = comma_state / "com1.log"
+            comma_disk = comma_state / "disk.img"
+            comma_disk.write_bytes(b"\x00" * (1024 * 1024))
+            comma_qmp = root / "qmp_comma.sock"
+            comma_spec = fixtures["win11_ahci"]
+            comma_args = [
+                str(QEMU_BIN),
+                "-name", "Win11,, Portable Test",
+                "-L", str(BIOS_DIR),
+                "-machine", comma_spec["machine"],
+                "-accel", "tcg,thread=multi",
+                "-cpu", comma_spec["cpu"],
+                "-smp", "2,sockets=1,cores=2,threads=1",
+                "-m", str(comma_spec["mem"]),
+                "-nodefaults",
+                "-vga", "std",
+                "-display", "none",
+                "-S",
+                "-qmp", f"unix:{comma_qmp},server=on,wait=off",
+                "-serial", f"file:{comma_com1}",
+                "-drive", f"id=system,if=none,format=raw,file={str(comma_disk).replace(',', ',,')}",
+                *comma_spec["disk"],
+            ]
+            cproc = subprocess.Popen(comma_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.time() + 10.0
+                while not comma_qmp.exists():
+                    if cproc.poll() is not None:
+                        self.fail(f"QEMU failed on comma+space path (rc={cproc.returncode}): {cproc.stderr.read().decode('utf-8', 'replace')}")
+                    if time.time() > deadline:
+                        self.fail("Timed out waiting for QMP socket on comma+space path")
+                    time.sleep(0.05)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(5.0)
+                    s.connect(str(comma_qmp))
+                    buf = bytearray()
+                    self.assertIn("QMP", _qmp_recv(s, buf))
+                    self.assertIn("return", _qmp_cmd(s, buf, "qmp_capabilities"))
+                    _qmp_cmd(s, buf, "quit")
+                cproc.wait(timeout=5.0)
+            finally:
+                if cproc.poll() is None:
+                    cproc.kill()
+                    cproc.wait(timeout=5.0)
+                if cproc.stdout is not None:
+                    cproc.stdout.close()
+                if cproc.stderr is not None:
+                    cproc.stderr.close()
+            self.assertTrue(comma_com1.is_file(), "QEMU must open State/com1.log at raw comma+space path")
+
     def test_session_dev_rpc_channel_a_wiring(self):
         session_m = (VIM_DIR / "VIMSession.m").read_text()
         self.assertIn("VIMWindowsDisplayGlobalArgumentsForVRAM(winChipset,requestedWindowsGPU,windowsNeptuneGPU,winVRAMMiB)", session_m)
@@ -1069,6 +1123,9 @@ class WindowsProfilesTests(unittest.TestCase):
         self.assertIn("if(session.windowsAgent)session.windowsAgent.devRpcAllowed=(session.diagnosticDirectory.length>0);", session_m)
         self.assertIn("agent.devRpcAllowed=(self.diagnosticDirectory.length>0);", session_m)
         self.assertIn("self.windowsAgent.devRpcAllowed=NO;", session_m)
+        # QEMU -serial file:<path> takes raw path (qemu_chr_parse_compat), NEVER QemuOpts VIMOptionPath comma-doubling.
+        self.assertNotIn('@"-serial",[NSString stringWithFormat:@"file:%@",VIMOptionPath(', session_m)
+        self.assertIn('@"-serial",[NSString stringWithFormat:@"file:%@",[self.machine.URL.path stringByAppendingPathComponent:@"State/com1.log"]],', session_m)
         for action in (
             "windows-agent-state",
             "windows-exec",

@@ -2548,7 +2548,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 VIMNetworkDeviceModel(self.machine.guest,config),mac],
             @"-netdev",network,
             @"-qmp",[NSString stringWithFormat:@"unix:%@,server=on,wait=off",qmp],
-            @"-serial",[NSString stringWithFormat:@"file:%@",VIMOptionPath([self.machine.URL.path stringByAppendingPathComponent:@"State/com1.log"])],
+            @"-serial",[NSString stringWithFormat:@"file:%@",[self.machine.URL.path stringByAppendingPathComponent:@"State/com1.log"]],
             @"-chardev",[NSString stringWithFormat:@"socket,id=vagagent,path=%@,server=on,wait=off",
                 VIMOptionPath([self.runtimeDirectory stringByAppendingPathComponent:@"win-agent"])],
             @"-device",@"isa-serial,chardev=vagagent,index=1",
