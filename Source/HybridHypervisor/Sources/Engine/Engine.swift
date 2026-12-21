@@ -765,9 +765,9 @@ public final class Engine {
             case HV_EXIT_REASON_VTIMER_ACTIVATED:
                 vtimerExits += 1
                 if options.hybrid && ctx.pointee.apic_enabled != 0 {
-                    // Hybrid in-VM APIC + EL1 direct-mode Hyper-V STIMER:
+                    // Hybrid in-VM APIC + EL1 Hyper-V STIMER (direct & SynIC message modes):
                     // deliver expired APIC timer directly here, and enter mon_irq whenever an
-                    // EL1 direct-mode STIMER is due (mon_irq runs hv_stimer_check() and rearms
+                    // EL1 STIMER is due (mon_irq runs hv_stimer_check() and rearms
                     // CNTV_CVAL_EL0 cleanly with zero HC_IRQ round-trip and zero BQL).
                     let now = mach_absolute_time() &- vtimerOffset
                     let deadline = ctx.pointee.apic_deadline_cnt

@@ -638,10 +638,19 @@ typedef struct {
     uint64_t hlt_boundary_next_rip;
     // Non-zero when the VM advertises AVX/VEX support (options.tzcntLzcnt); monitor separates views when AVX is disabled.
     uint32_t avx_cap, avx_cap_pad;
-    // Lockless host->EL1 direct-mode Hyper-V STIMER0..3 adoption staging (populated by engine_apic_sync_from_host).
+    // Lockless host->EL1 Hyper-V STIMER0..3 adoption staging (populated by engine_apic_sync_from_host).
     uint64_t hv_stimer_adopt_cfg[4];
     uint64_t hv_stimer_adopt_cnt[4];
     uint32_t hv_stimer_adopt_mask, hv_stimer_adopt_pad;
+    // Lockless host->EL1 SynIC SIMP/SINT snapshot and bidirectional STIMER pending-message handoff.
+    uint64_t hv_synic_simp;
+    uint64_t hv_synic_sint[16];
+    uint32_t hv_synic_valid;
+    uint32_t hv_stimer_handoff_pending_mask;
+    uint64_t hv_stimer_handoff_pending_exp[4];
+    uint32_t hv_stimer_adopt_pending_mask;
+    uint32_t hv_stimer_adopt_pending_pad;
+    uint64_t hv_stimer_adopt_pending_exp[4];
 } EngineCtx;
 
 #define MON_FP_RES_X87_BIT    1
@@ -833,7 +842,7 @@ typedef struct {
     uint64_t hypercall_msr;
     uint64_t ref_tsc_msr;
     uint32_t tsc_seq;
-    uint32_t fast_stimer_ctl; // bit 0: EL1 direct-mode STIMER enabled; bits 31:1: VM reset generation
+    uint32_t fast_stimer_ctl; // bit 0: EL1 Hyper-V STIMER fast path enabled; bits 31:1: VM reset generation
     HvCpuShared cpu[MAX_VCPUS];
     // Partition-wide host->EL1 sync mailbox (host writes under gate.hvSyncLock; EL1 advances part_sync_done_gen under mon_lock).
     uint64_t part_sync_seq;           // odd = host updating; even = stable snapshot
