@@ -3454,6 +3454,7 @@ static inline void stack_check(void) {
 
 static void apic_timer_check(void);
 static void hv_stimer_check(void);
+static void hv_drain_host_sync(void);
 static void hv_stimer_sync_reset(void);
 static inline u64 hv_stimer_earliest_deadline(void);
 static void apic_merge_host(void);
@@ -7682,6 +7683,7 @@ static u64 next_boundary_pc(u64 pc) {
 }
 
 static void host_resync(void) {
+    u64 resume_rip = c->req_r[0];
     me->wow64_xmm_saved = false;
     me->deopt_synced = false;
     c->mon_fp_mode = 0;
@@ -7696,7 +7698,7 @@ static void host_resync(void) {
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];
     view_switch(cr3_key(c->cr3), view_mode());
-    if (c->irq_shadow_rip != c->req_r[0])
+    if (c->irq_shadow_rip != resume_rip)
         c->irq_shadow_rip = ~0ULL;
     me->shadow_stepping = false;
     deliver_depth = 0;
@@ -7705,8 +7707,9 @@ static void host_resync(void) {
         code_cache_reset = true;
         reset_all_return_stacks();
     }
+    hv_drain_host_sync();
     hv_stimer_check();
-    c->elr = translate_here(c->req_r[0], 0, 0, false);
+    c->elr = translate_here(resume_rip, 0, 0, false);
 }
 
 static void sync_host_irq(bool can_acknowledge) {
@@ -9106,22 +9109,7 @@ static void do_mov_cr_write(void) {
 #define MSR_SYSENTER_EIP 0x176u
 
 // ---- Hyper-V Enlightenments (Microsoft TLFS, EL1 zero-VM-exit fast paths) ----
-// Shared with Swift (Engine.swift / Tally.swift) at +0x101000 inside OFF_MON_DATA
-// (after the 1 MiB handoff/hole page, well below OFF_MON_CPU at +1.5 MiB) across 16 KiB (64 vCPUs).
-#define HV_SHARED_OFF (OFF_MON_DATA + 0x101000ULL)
-#define HV_SHARED_MAGIC 0x4856454E4C494748ULL // "HVENLIGH"
-#define HV_SHARED_VERSION 1u
-
-#define HV_FEAT_VP_RUNTIME (1u << 0)
-#define HV_FEAT_TIME_REF_COUNT (1u << 1)
-#define HV_FEAT_SYNIC (1u << 2)
-#define HV_FEAT_SYNTIMERS (1u << 3)
-#define HV_FEAT_APIC_ACCESS (1u << 4)
-#define HV_FEAT_HYPERCALL (1u << 5)
-#define HV_FEAT_VP_INDEX (1u << 6)
-#define HV_FEAT_REFERENCE_TSC (1u << 9)
-#define HV_FEAT_ACCESS_FREQ_MSRS (1u << 11)
-#define HV_FEAT_STIMER_DIRECT_EDX (1u << 19)
+// Shared layout (HvSharedBlock / HvCpuShared / HV_SHARED_* / HV_FEAT_*) lives in engine_abi.h.
 
 #define HV_STIMER_CFG_ENABLE (1ULL << 0)
 #define HV_STIMER_CFG_PERIODIC (1ULL << 1)
@@ -9166,61 +9154,16 @@ static void do_mov_cr_write(void) {
 #define HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST_EX 0x0014u
 
 typedef struct {
-    u64 apic_assist_msr;
-    u64 stat_msr_time_ref;
-    u64 stat_msr_ref_tsc_w;
-    u64 stat_msr_eoi;
-    u64 stat_msr_eoi_fast;
-    u64 stat_msr_tpr_r;
-    u64 stat_msr_tpr_w;
-    u64 stat_msr_icr_r;
-    u64 stat_msr_icr_w;
-    u64 stat_msr_apic_assist_w;
-    u64 stat_msr_vp_index;
-    u64 stat_msr_guest_os_id_w;
-    u64 stat_msr_hypercall_w;
-    u64 stat_hc_spinwait;
-    u64 stat_hc_flush_space;
-    u64 stat_hc_flush_list;
-    u64 stat_hc_flush_space_ex;
-    u64 stat_hc_flush_list_ex;
-    u64 stat_hc_flush_gva_reps;
-    u64 stat_hc_unknown;
-    u64 last_unknown_code;
-    u64 pad[3];
-} HvCpuShared __attribute__((aligned(64)));
-
-typedef struct {
-    u64 magic;
-    u32 version;
-    u32 enabled;
-    u32 feat_eax;
-    u32 feat_edx;
-    u32 enlighten_eax;
-    u32 spinlock_attempts;
-    u64 guest_os_id;
-    u64 hypercall_msr;
-    u64 ref_tsc_msr;
-    u32 tsc_seq;
-    u32 fast_stimer_ctl; // bit 0: EL1 direct-mode STIMER enabled; bits 31:1: VM reset generation
-    HvCpuShared cpu[MAX_VCPUS];
-} HvSharedBlock;
-
-typedef struct {
     u32 tsc_sequence;
     u32 reserved1;
     u64 tsc_scale;
     i64 tsc_offset;
 } HvReferenceTscPage;
 
-_Static_assert(sizeof(HvCpuShared) == 192, "HvCpuShared must be 192 bytes (3 cache lines) to match Swift");
-_Static_assert(__builtin_offsetof(HvSharedBlock, cpu) == 64, "HvSharedBlock.cpu offset must be 64 to match Swift");
-_Static_assert(sizeof(HvSharedBlock) <= 16384, "HvSharedBlock must fit within 16 KiB reservation");
-_Static_assert(HV_SHARED_OFF + sizeof(HvSharedBlock) <= OFF_MON_CPU, "HvSharedBlock overlaps OFF_MON_CPU");
-
 #define hv_blk ((HvSharedBlock *)PRIV(HV_SHARED_OFF))
 static inline bool hv_active(void) {
-    return hv_blk->magic == HV_SHARED_MAGIC && hv_blk->enabled != 0;
+    return __atomic_load_n(&hv_blk->magic, __ATOMIC_ACQUIRE) == HV_SHARED_MAGIC &&
+           __atomic_load_n(&hv_blk->enabled, __ATOMIC_RELAXED) != 0;
 }
 
 static bool udiv128(u64 hi, u64 lo, u64 d, u64 *q, u64 *r);
@@ -9260,6 +9203,8 @@ static void hv_stimer_sync_reset(void) {
     u32 gen = __atomic_load_n(&hv_blk->fast_stimer_ctl, __ATOMIC_ACQUIRE) >> 1;
     if (__builtin_expect(gen != me->hv_stimer_reset_gen, 0)) {
         me->hv_stimer_reset_gen = gen;
+        me->hv_hc_va_cached = 0;
+        me->hv_hc_gpa_cached = 0;
         me->hlt_sleep_ticks = 0;
         me->vp_runtime_last = 0;
         for (int i = 0; i < 4; i++) {
@@ -9475,19 +9420,16 @@ static void hv_prepare_guest_page_write(u64 gpa) {
     }
 }
 
-static bool hv_setup_hypercall_page(u64 val) {
-    mon_lock();
+static bool hv_setup_hypercall_page_locked(u64 val) {
+    LOCK_REQUIRED();
     u64 os_id = __atomic_load_n(&hv_blk->guest_os_id, __ATOMIC_ACQUIRE);
     if (!(val & 1ULL) || !os_id) {
         __atomic_store_n(&hv_blk->hypercall_msr, val & ~1ULL, __ATOMIC_RELEASE);
-        mon_unlock();
         return true;
     }
     u64 gpa = val & ~0xFFFULL;
-    if (!is_ram(gpa)) {
-        mon_unlock();
+    if (!is_ram(gpa))
         return false;
-    }
     hv_prepare_guest_page_write(gpa);
     u8 *pg = (u8 *)RAM(gpa);
     memset(pg, 0, 4096);
@@ -9498,12 +9440,18 @@ static bool hv_setup_hypercall_page(u64 val) {
     pg[3] = 0xC3;
     __asm__ volatile("dsb ishst" : : : "memory");
     __atomic_store_n(&hv_blk->hypercall_msr, gpa | 1ULL, __ATOMIC_RELEASE);
-    mon_unlock();
     return true;
 }
 
-static bool hv_setup_ref_tsc_page(u64 val) {
+static bool hv_setup_hypercall_page(u64 val) {
     mon_lock();
+    bool ok = hv_setup_hypercall_page_locked(val);
+    mon_unlock();
+    return ok;
+}
+
+static bool hv_setup_ref_tsc_page_locked(u64 val) {
+    LOCK_REQUIRED();
     if (!(val & 1ULL)) {
         u64 old = __atomic_load_n(&hv_blk->ref_tsc_msr, __ATOMIC_ACQUIRE);
         if (old & 1ULL) {
@@ -9514,20 +9462,15 @@ static bool hv_setup_ref_tsc_page(u64 val) {
             }
         }
         __atomic_store_n(&hv_blk->ref_tsc_msr, val, __ATOMIC_RELEASE);
-        mon_unlock();
         return true;
     }
     u64 gpa = val & ~0xFFFULL;
-    if (!is_ram(gpa)) {
-        mon_unlock();
+    if (!is_ram(gpa))
         return false;
-    }
     u64 tsc_freq = hv_tsc_freq_hz();
     u64 scale = 0, rem = 0;
-    if (!udiv128(10000000ULL, 0, tsc_freq, &scale, &rem)) {
-        mon_unlock();
+    if (!udiv128(10000000ULL, 0, tsc_freq, &scale, &rem))
         return false;
-    }
     if (rem * 2 >= tsc_freq)
         scale++;
     i64 off = 0;
@@ -9553,8 +9496,14 @@ static bool hv_setup_ref_tsc_page(u64 val) {
     __asm__ volatile("dsb ishst" : : : "memory");
     __atomic_store_n(&pg->tsc_sequence, seq, __ATOMIC_RELEASE);
     __atomic_store_n(&hv_blk->ref_tsc_msr, val, __ATOMIC_RELEASE);
-    mon_unlock();
     return true;
+}
+
+static bool hv_setup_ref_tsc_page(u64 val) {
+    mon_lock();
+    bool ok = hv_setup_ref_tsc_page_locked(val);
+    mon_unlock();
+    return ok;
 }
 
 static bool hv_setup_apic_assist_page(u64 val) {
@@ -9568,11 +9517,76 @@ static bool hv_setup_apic_assist_page(u64 val) {
         __asm__ volatile("dsb ishst" : : : "memory");
         mon_unlock();
     }
-    hv_blk->cpu[cpu_index()].apic_assist_msr = val;
+    __atomic_store_n(&hv_blk->cpu[cpu_index()].apic_assist_msr, val, __ATOMIC_RELEASE);
     return true;
 }
 
+static void hv_drain_host_sync_slow(void) {
+    u64 seq = __atomic_load_n(&hv_blk->part_sync_seq, __ATOMIC_ACQUIRE);
+    u64 done = __atomic_load_n(&hv_blk->part_sync_done_gen, __ATOMIC_ACQUIRE);
+    if (seq != done) {
+        mon_lock();
+        for (;;) {
+            u64 s1 = __atomic_load_n(&hv_blk->part_sync_seq, __ATOMIC_ACQUIRE);
+            u64 cur_done = __atomic_load_n(&hv_blk->part_sync_done_gen, __ATOMIC_RELAXED);
+            if (s1 == cur_done)
+                break;
+            if (s1 & 1ULL) {
+                __asm__ volatile("yield");
+                continue;
+            }
+            u64 g_os = hv_blk->part_sync_gen_os_id;
+            u64 g_hc = hv_blk->part_sync_gen_hypercall;
+            u64 g_tsc = hv_blk->part_sync_gen_ref_tsc;
+            u64 v_os = hv_blk->pending_guest_os_id;
+            u64 v_hc = hv_blk->pending_hypercall_msr;
+            u64 v_tsc = hv_blk->pending_ref_tsc_msr;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&hv_blk->part_sync_seq, __ATOMIC_ACQUIRE) != s1)
+                continue;
+            if (g_os > cur_done && g_os <= s1) {
+                __atomic_store_n(&hv_blk->guest_os_id, v_os, __ATOMIC_RELEASE);
+                if (!v_os) {
+                    __atomic_store_n(&hv_blk->hypercall_msr,
+                                     __atomic_load_n(&hv_blk->hypercall_msr, __ATOMIC_RELAXED) & ~1ULL,
+                                     __ATOMIC_RELEASE);
+                }
+            }
+            if (g_hc > cur_done && g_hc <= s1) {
+                me->hv_hc_va_cached = 0;
+                me->hv_hc_gpa_cached = 0;
+                (void)hv_setup_hypercall_page_locked(v_hc);
+            }
+            if (g_tsc > cur_done && g_tsc <= s1) {
+                if (hv_blk->feat_eax & HV_FEAT_REFERENCE_TSC)
+                    (void)hv_setup_ref_tsc_page_locked(v_tsc);
+            }
+            __atomic_store_n(&hv_blk->part_sync_done_gen, s1, __ATOMIC_RELEASE);
+        }
+        mon_unlock();
+    }
+    HvCpuShared *hvc = &hv_blk->cpu[cpu_index()];
+    if (__atomic_load_n(&hvc->pending_apic_assist, __ATOMIC_ACQUIRE) != 0) {
+        u64 v_aa = hvc->pending_apic_assist_val;
+        if (hv_blk->feat_eax & HV_FEAT_APIC_ACCESS)
+            (void)hv_setup_apic_assist_page(v_aa);
+        __atomic_store_n(&hvc->pending_apic_assist, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+static void hv_drain_host_sync(void) {
+    if (!hv_active())
+        return;
+    u64 seq = __atomic_load_n(&hv_blk->part_sync_seq, __ATOMIC_ACQUIRE);
+    u64 done = __atomic_load_n(&hv_blk->part_sync_done_gen, __ATOMIC_ACQUIRE);
+    HvCpuShared *hvc = &hv_blk->cpu[cpu_index()];
+    if (__builtin_expect(seq == done && !__atomic_load_n(&hvc->pending_apic_assist, __ATOMIC_ACQUIRE), 1))
+        return;
+    hv_drain_host_sync_slow();
+}
+
 static bool hv_rdmsr(u32 m, u64 *v) {
+    hv_drain_host_sync();
     u32 feat = hv_blk->feat_eax;
     HvCpuShared *hvc = &hv_blk->cpu[cpu_index()];
     switch (m) {
@@ -9640,7 +9654,7 @@ static bool hv_rdmsr(u32 m, u64 *v) {
         case HV_MSR_APIC_ASSIST_PAGE:
             if (!(feat & HV_FEAT_APIC_ACCESS))
                 return false;
-            *v = hvc->apic_assist_msr;
+            *v = __atomic_load_n(&hvc->apic_assist_msr, __ATOMIC_ACQUIRE);
             return true;
         default:
             if (c->hybrid) {
@@ -9673,16 +9687,19 @@ static bool hv_rdmsr(u32 m, u64 *v) {
 }
 
 static bool hv_wrmsr(u32 m, u64 v) {
+    hv_drain_host_sync();
     u32 feat = hv_blk->feat_eax;
     HvCpuShared *hvc = &hv_blk->cpu[cpu_index()];
     switch (m) {
         case HV_MSR_GUEST_OS_ID:
             hvc->stat_msr_guest_os_id_w++;
+            mon_lock();
             __atomic_store_n(&hv_blk->guest_os_id, v, __ATOMIC_RELEASE);
             if (!v)
                 __atomic_store_n(&hv_blk->hypercall_msr,
                                  __atomic_load_n(&hv_blk->hypercall_msr, __ATOMIC_RELAXED) & ~1ULL,
                                  __ATOMIC_RELEASE);
+            mon_unlock();
             return true;
         case HV_MSR_HYPERCALL:
             hvc->stat_msr_hypercall_w++;
@@ -9845,6 +9862,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
 static bool try_hv_vmcall(u64 rip) {
     if (!hv_active() || c->cpl != 0)
         return false;
+    hv_drain_host_sync();
     u64 hc_msr = __atomic_load_n(&hv_blk->hypercall_msr, __ATOMIC_ACQUIRE);
     if (!(hc_msr & 1ULL))
         return false;
@@ -11668,6 +11686,7 @@ void mon_fiq(void) { stop(STOP_MONITOR_FAULT, 0, 0, 0, c->elr); }
 
 // Set by the host once: runs first, on the initial entry.
 void mon_init(void) {
+    u64 entry = c->req_a[0];
     zap_why = KILL_RECLAIM;
     me->wow64_xmm_saved = false;
     me->deopt_synced = false;
@@ -11718,7 +11737,7 @@ void mon_init(void) {
         c->fcw = 0x37F;
     fp_trap_sync();
     x87_fast_sync();
-    u64 entry = c->req_a[0];
+    hv_drain_host_sync();
     if (c->compat)
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];

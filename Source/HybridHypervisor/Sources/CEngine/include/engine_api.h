@@ -238,11 +238,39 @@ typedef struct {
 void engine_apic_sync_from_host(EngineHandle *engine, const EngineApicState *state);
 void engine_apic_sync_to_host(EngineHandle *engine, EngineApicState *state);
 
+// Hybrid Hyper-V MSR state snapshot for bidirectional handoff between QEMU TCG
+// and the EL1 Hyper-V enlightenments shared block.
+enum {
+    ENGINE_HV_SYNC_GUEST_OS_ID = 1u << 0,
+    ENGINE_HV_SYNC_HYPERCALL   = 1u << 1,
+    ENGINE_HV_SYNC_REF_TSC     = 1u << 2,
+    ENGINE_HV_SYNC_APIC_ASSIST = 1u << 3,
+};
+
+typedef struct {
+    uint64_t guest_os_id;
+    uint64_t hypercall_msr;
+    uint64_t ref_tsc_msr;
+    uint64_t apic_assist_msr;
+} EngineHyperVState;
+
+// While stopped: read live Hyper-V MSRs from the EL1 shared block (zeros if Hyper-V is inactive).
+void engine_get_hv_state(EngineHandle *engine, EngineHyperVState *out);
+// While stopped: push host/TCG-modified Hyper-V MSRs selected by `mask` (ENGINE_HV_SYNC_*)
+// into the EL1 shared block; EL1 materializes any enabled page setup (hypercall stub,
+// Reference TSC page, APIC assist page) on next entry under mon_lock().
+void engine_sync_hv_from_host(EngineHandle *engine, const EngineHyperVState *state, uint32_t mask);
+
 // Atomic helpers the Swift side needs, implemented in C.
 bool engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
 bool engine_ctx_post_vector_ex(void *ctx, uint8_t vector, bool level, bool auto_eoi);
 void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *state, uint64_t guest_cnt);
 void engine_ctx_apic_sync_to_host(void *ctx, EngineApicState *state, uint64_t guest_cnt);
+void engine_hv_init_block(void *priv, bool enabled, uint32_t feat_eax, uint32_t feat_edx,
+                          uint32_t enlighten_eax, uint32_t spinlock_attempts, bool fast_stimer);
+void engine_hv_reset_state(void *priv);
+void engine_hv_get_state(void *priv, uint32_t cpu_index, EngineHyperVState *out);
+void engine_hv_sync_from_host(void *priv, uint32_t cpu_index, const EngineHyperVState *state, uint32_t mask);
 void engine_ctx_set_stop(void *ctx);
 bool engine_ctx_stop_requested(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
