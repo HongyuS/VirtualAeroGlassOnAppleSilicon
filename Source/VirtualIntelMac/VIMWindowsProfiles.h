@@ -49,7 +49,7 @@ static const NSUInteger VIMWindowsBuildWin81PreviewNVMe = 9431;      // Inbox st
 static const NSUInteger VIMWindowsBuildWin81HiDPI = 9600;            // Native 200% (192 DPI) & Per-Monitor DPI
 static const NSUInteger VIMWindowsBuildWin10RTM = 10240;             // Windows 10 RTM (modern Intel non-AVX-512 ISA baseline)
 static const NSUInteger VIMWindowsBuildWin10RS5HV = 17763;           // hv_stimer_direct, hv_tlbflush_ext, 8G/6c tier
-static const NSUInteger VIMWindowsBuildWin11 = 21996;                // Windows 11 (TPM 2.0 + UEFI + Comet Lake CPUID)
+static const NSUInteger VIMWindowsBuildWin11 = 21996;                // Windows 11 (TPM 2.0 + UEFI + Raptor Lake CPUID)
 
 typedef struct VIMWindowsNTVersion {
     NSUInteger major;
@@ -636,7 +636,7 @@ static inline BOOL VIMWindowsTPMEnabled(NSString * _Nullable guest, NSDictionary
 /// - `7601 <= build < 8102` (Win7 SP1 / early Win8 M1-M3): `Haswell-noTSX` plus userland modern non-AVX-512 ISA flags
 /// - `8102 <= build < 10240` (Win8 DP+ / Win8.1 / 6.4-10.0 TP): appends `+3dnowprefetch` plus userland modern non-AVX-512 ISA flags
 /// - `10240 <= build < 21996` (Win10 RTM+): adds UMIP and architectural mitigation flags
-/// - `build >= 21996` (Win11 / future): Comet Lake CPUID identity (`model=165,stepping=3`) plus full modern non-AVX-512 ISA & mitigation flags
+/// - `build >= 21996` (Win11 / future): Raptor Lake CPUID identity (`model=183,stepping=1`) plus full modern non-AVX-512 ISA & mitigation flags
 static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
                                        NSDictionary * _Nullable config,
                                        BOOL appleSilicon) {
@@ -676,7 +676,7 @@ static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
         NSString *const modernFeatures =
             [NSString stringWithFormat:@"%@,%@", modernUserlandFeatures, modernKernelFeatures];
         if (VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin11)) {
-            return [@"Haswell-noTSX,model=165,stepping=3,model-id=Intel Core Processor (Comet Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
+            return [@"Haswell-noTSX,model=183,stepping=1,model-id=Intel Core Processor (Raptor Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
                     stringByAppendingString:modernFeatures];
         }
         return [@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
@@ -2327,7 +2327,7 @@ static inline NSString *VIMWindowsRenderAutounattendXMLWithHardware(NSString *gu
                                "<HideLocalAccountScreen>true</HideLocalAccountScreen>"];
     }
 
-    // Windows 11 (21996+): Tier A Comet Lake CPU passes hwreqchk.dll natively (NEVER emit BypassCPUCheck).
+    // Windows 11 (21996+): Raptor Lake CPU passes hwreqchk.dll natively (NEVER emit BypassCPUCheck).
     // Blank OVMF_VARS.fd + OVMF TPM2_ENABLE=TRUE passes Secure Boot capability & TPM 2.0 natively —
     // emit LabConfig bypasses ONLY when explicitly configured below Win11 requirements.
     NSMutableArray<NSString *> *labConfigCmds = [NSMutableArray array];

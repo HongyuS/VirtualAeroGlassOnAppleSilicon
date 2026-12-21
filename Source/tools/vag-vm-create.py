@@ -932,7 +932,7 @@ def build_autounattend_xml(
       </DriverPaths>
     </component>"""
 
-    # Windows 11 (21996+ and future): Tier A Comet Lake CPU passes hwreqchk.dll natively
+    # Windows 11 (21996+ and future): Raptor Lake CPU passes hwreqchk.dll natively
     # (NEVER emit BypassCPUCheck). Blank OVMF_VARS.fd + OVMF TPM2_ENABLE=TRUE passes Secure Boot
     # capability and TPM 2.0 checks natively — emit LabConfig bypasses ONLY when explicitly
     # configured below Windows 11 hardware minimums (SeaBIOS, --no-tpm, < 4096 MiB RAM, < 64 GiB disk).

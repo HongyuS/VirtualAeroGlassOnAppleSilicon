@@ -373,7 +373,7 @@ int main(int argc, const char *argv[]) {
                "SeaBIOS NVMe defaults to bootindex=2 on single PCI nvme device");
 
         // 3k. Windows 11 (21996, 21H2, 22H2 UBR, 24H2, 26H2, 26H1, bare Guest="win11") & Future 10.0.30000 / 11.0.32000
-        NSString *expectedWin11CPU = [@"Haswell-noTSX,model=165,stepping=3,model-id=Intel Core Processor (Comet Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
+        NSString *expectedWin11CPU = [@"Haswell-noTSX,model=183,stepping=1,model-id=Intel Core Processor (Raptor Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
                                       stringByAppendingString:expectedModernFeatures];
         for (NSDictionary *tc in @[
             @{@"guest": @"win11", @"cfg": @{}, @"expBuild": @26100},
@@ -400,7 +400,7 @@ int main(int argc, const char *argv[]) {
             EXPECT([p[@"RequiresTPM2"] boolValue], "Win11/future RequiresTPM2");
             EXPECT([p[@"SupportsTPM2"] boolValue], "Win11/future SupportsTPM2");
             EXPECT([p[@"TPMEnabled"] boolValue], "Win11/future TPMEnabled default YES");
-            EXPECT([p[@"CPUModel"] isEqual:expectedWin11CPU], "Win11/future Comet Lake CPUID and modern ISA");
+            EXPECT([p[@"CPUModel"] isEqual:expectedWin11CPU], "Win11/future Raptor Lake CPUID and modern ISA");
             EXPECT([p[@"HyperVFlags"] containsString:@"hv_stimer_direct"] &&
                    [p[@"HyperVFlags"] containsString:@"hv_tlbflush_ext"], "Win11/future 12 HV flags");
             EXPECT([VIMWindowsFirmwareSource(tc[@"guest"], @{@"FirmwareSource": @"ovmf-x64", @"GuestVersion": p[@"GuestVersion"], @"GuestArch": @"x64"}) isEqual:@"ovmf-x64"], "Win11/future honors ovmf-x64");
@@ -421,7 +421,7 @@ int main(int argc, const char *argv[]) {
         EXPECT(!VIMWindowsTPMEnabled(@"win7", @{@"GuestArch": @"x64", @"TPMEnabled": @YES}), "Win7 forces TPMEnabled=NO");
         EXPECT(!VIMWindowsTPMEnabled(@"vista", @{@"GuestArch": @"x64", @"TPMEnabled": @YES}), "Vista forces TPMEnabled=NO");
         EXPECT(!VIMWindowsTPMEnabled(@"winxp", @{@"GuestArch": @"x86", @"TPMEnabled": @YES}), "XP forces TPMEnabled=NO");
-        EXPECT(![VIMWindowsCPUModel(@"win10", @{@"GuestArch": @"x64"}, YES) containsString:@"Comet Lake"], "Win10 keeps Haswell-noTSX CPUID");
+        EXPECT(![VIMWindowsCPUModel(@"win10", @{@"GuestArch": @"x64"}, YES) containsString:@"Raptor Lake"], "Win10 keeps Haswell-noTSX CPUID");
 
         // Generic Guest="windows" with XP version infers x86 + XP capabilities cleanly.
         NSDictionary *genericXP = VIMWindowsResolvedProfile(@"windows", @{@"GuestVersion": @"5.1.2600"}, YES, NO);
@@ -1180,17 +1180,17 @@ class WindowsProfilesTests(unittest.TestCase):
         win7_win8_off = ("umip", "arch-capabilities", "spec-ctrl") + expected_off
 
         cases = (
-            ("win10-tcg", fixtures["win10"]["cpu_tcg"], "0", 60, 4, expected_on, expected_off, 1),
-            ("win10-hvdbt", fixtures["win10"]["cpu"], "1", 60, 4, expected_on, expected_off, 1),
-            ("win11-tcg", fixtures["win11_ahci"]["cpu_tcg"], "0", 165, 3, expected_on, expected_off, 1),
-            ("win11-hvdbt", fixtures["win11_ahci"]["cpu"], "1", 165, 3, expected_on, expected_off, 1),
-            ("win7-userland", fixtures["win7"]["cpu_tcg"], "0", 60, 4, userland_on, win7_win8_off, 1),
-            ("win81-userland", fixtures["win81"]["cpu_tcg"], "0", 60, 4, userland_on, win7_win8_off, 1),
+            ("win10-tcg", fixtures["win10"]["cpu_tcg"], "0", 60, 4, None, expected_on, expected_off, 1),
+            ("win10-hvdbt", fixtures["win10"]["cpu"], "1", 60, 4, None, expected_on, expected_off, 1),
+            ("win11-tcg", fixtures["win11_ahci"]["cpu_tcg"], "0", 183, 1, "Intel Core Processor (Raptor Lake)", expected_on, expected_off, 1),
+            ("win11-hvdbt", fixtures["win11_ahci"]["cpu"], "1", 183, 1, "Intel Core Processor (Raptor Lake)", expected_on, expected_off, 1),
+            ("win7-userland", fixtures["win7"]["cpu_tcg"], "0", 60, 4, None, userland_on, win7_win8_off, 1),
+            ("win81-userland", fixtures["win81"]["cpu_tcg"], "0", 60, 4, None, userland_on, win7_win8_off, 1),
         )
 
         with tempfile.TemporaryDirectory(prefix="vag-test-modern-isa-qmp-", dir="/tmp") as td:
             root = Path(td)
-            for label, cpu_arg, hvdbt_val, exp_model, exp_stepping, on_props, off_props, min_lvl7 in cases:
+            for label, cpu_arg, hvdbt_val, exp_model, exp_stepping, exp_model_id, on_props, off_props, min_lvl7 in cases:
                 qmp_sock = root / f"{label}.qmp"
                 env = os.environ.copy()
                 env["LC_HVDBT"] = hvdbt_val
@@ -1234,6 +1234,9 @@ class WindowsProfilesTests(unittest.TestCase):
                         stepping = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": "stepping"}).get("return")
                         self.assertEqual(int(model), exp_model, msg=f"{label}: model mismatch")
                         self.assertEqual(int(stepping), exp_stepping, msg=f"{label}: stepping mismatch")
+                        if exp_model_id is not None:
+                            model_id = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": "model-id"}).get("return")
+                            self.assertEqual(model_id, exp_model_id, msg=f"{label}: model-id mismatch")
                         _qmp_cmd(s, buf, "quit")
                     _, stderr_bytes = proc.communicate(timeout=5.0)
                     stderr_text = stderr_bytes.decode("utf-8", "replace").strip()
