@@ -2985,8 +2985,15 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSMutableArray<NSString *> *addedPaths=[NSMutableArray new];
     NSMutableArray<NSString *> *dupPaths=[NSMutableArray new];
     VIMCollectionEdit edit=VIMAddSharedFoldersBatch(urls,&addedCount,&dupCount,addedPaths,dupPaths);
-    if(![self commitSharedFolderEdit:edit])return;
+    NSError *error=nil;
+    if(![self.machine saveCollectionEdit:edit error:&error]) {
+        VIMPresentError(error,self.window);
+        if(self.sharedFoldersTable)[self reloadSharedFoldersTableSelectingPaths:nil];
+        else [self render];
+        return;
+    }
     if(addedCount>0) {
+        [VIMSession sharedFoldersChangedForMachine:self.machine];
         [self reloadSharedFoldersTableSelectingPaths:addedPaths];
         [self.window makeFirstResponder:self.sharedFoldersTable];
         if(dupCount>0) {

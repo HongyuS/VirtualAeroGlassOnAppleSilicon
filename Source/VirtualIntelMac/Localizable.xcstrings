@@ -3756,7 +3756,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ %@\n\n如果不安装更新并继续，在您稍后安装这些更新之前将不会启用DirectX 11与现代HTTPS。"
+            "value" : "%@ %@\n\n如果不安装更新并继续，在你稍后安装这些更新之前将不会启用DirectX 11与现代HTTPS。"
           }
         }
       }
@@ -3841,7 +3841,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已本地缓存 — 可离线使用"
+            "value" : "已缓存至本地 · 可离线使用"
           }
         }
       }
@@ -3977,7 +3977,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ %@\n\n如果不安装更新并继续，共享文件夹将使用兼容模式，您之后可以随时安装更新。"
+            "value" : "%@ %@\n\n如果不安装更新并继续，共享文件夹将使用兼容模式，你之后可以随时安装更新。"
           }
         }
       }
@@ -4164,7 +4164,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已缓存 %lu/%lu · 可离线复用"
+            "value" : "已缓存%lu/%lu · 可离线复用"
           }
         }
       }
@@ -27195,7 +27195,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要原生ARM64版D3DMetal 4.0 beta 4及以上（4.0 beta 3及更旧版本仅支持x86_64）。由您按Apple许可自行提供，应用不内置也不分发。"
+            "value" : "需要原生ARM64版D3DMetal 4.0 beta 4及以上（4.0 beta 3及更旧版本仅支持x86_64）。由你按Apple许可自行提供，应用不内置也不分发。"
           }
         }
       }
@@ -33579,7 +33579,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在识别 %@…"
+            "value" : "正在识别%@…"
           }
         }
       }
@@ -35084,7 +35084,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在启动安装程序…"
+            "value" : "正在启动Windows安装程序…"
           }
         }
       }
@@ -35210,7 +35210,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在安装系统更新%@（第%ld/%ld个）…"
+            "value" : "正在安装系统更新（第%2$ld/%3$ld项：%1$@）…"
           }
         }
       }
@@ -36434,7 +36434,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在Windows中安装更新…"
+            "value" : "正在Windows中安装系统更新…"
           }
         }
       }
@@ -36452,7 +36452,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更新已安装—重启Windows即可启用高速共享文件夹"
+            "value" : "更新已安装，重启Windows即可启用高速共享文件夹"
           }
         }
       }
@@ -36884,7 +36884,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在下载%@更新（%lu/%lu · %@ · %@）…"
+            "value" : "正在下载%@更新（第%lu/%lu项 · %@ · %@）…"
           }
         }
       }
@@ -36902,7 +36902,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在下载%@更新（%lu/%lu · %@）…"
+            "value" : "正在下载%@更新（第%lu/%lu项 · %@）…"
           }
         }
       }
@@ -36920,7 +36920,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "连接中断—正在续传第%lu/%lu个更新…"
+            "value" : "连接中断，正在续传第%lu/%lu项更新…"
           }
         }
       }
@@ -36938,7 +36938,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "连接中断—正在重试第%lu/%lu个更新…"
+            "value" : "连接中断，正在重试第%lu/%lu项更新…"
           }
         }
       }
@@ -36956,7 +36956,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在查找微软备用下载链接（第%lu/%lu个更新）…"
+            "value" : "正在获取微软备用下载链接（第%lu/%lu项更新）…"
           }
         }
       }
@@ -37353,6 +37353,690 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "快速安装报告了错误。"
+          }
+        }
+      }
+    },
+    "express.status.updating-preparing" : {
+      "comment" : "VIMSession.m: Express Install preparing updates substatus",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing Windows updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备安装系统更新…"
+          }
+        }
+      }
+    },
+    "express.status.updating-count" : {
+      "comment" : "VIMSession.m: Express Install numbered update progress without KB code",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows update %ld of %ld…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装系统更新（第%ld/%ld项）…"
+          }
+        }
+      }
+    },
+    "express.status.updating-kb" : {
+      "comment" : "VIMSession.m: Express Install numbered KB update progress",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows update %2$ld of %3$ld (%1$@)…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装系统更新（第%2$ld/%3$ld项：%1$@）…"
+          }
+        }
+      }
+    },
+    "express.status.restarting-updates" : {
+      "comment" : "VIMSession.m: Express Install restarting after applying updates",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restarting to apply Windows updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在重启以应用系统更新…"
+          }
+        }
+      }
+    },
+    "express.status.restarting-drivers" : {
+      "comment" : "VIMSession.m: Express Install restarting to activate graphics driver",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restarting to activate graphics driver…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在重启以启用显卡驱动…"
+          }
+        }
+      }
+    },
+    "express.status.drivers-preparing" : {
+      "comment" : "VIMSession.m: Express Install preparing drivers and Guest Tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing graphics driver & Guest Tools…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备安装显卡驱动与客户机工具…"
+          }
+        }
+      }
+    },
+    "express.status.aero-preparing" : {
+      "comment" : "VIMSession.m: Express Install preparing Aero Glass setup",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing Aero Glass setup…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备启用Aero Glass…"
+          }
+        }
+      }
+    },
+    "express.status.finalizing" : {
+      "comment" : "VIMSession.m: Express Install finalizing setup",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finishing Windows setup…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在完成系统设置…"
+          }
+        }
+      }
+    },
+    "express.status.booting-windows" : {
+      "comment" : "VIMSession.m: Express Install starting Windows Setup",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Starting Windows Setup…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在启动Windows安装程序…"
+          }
+        }
+      }
+    },
+    "express.status.installing-windows-files" : {
+      "comment" : "VIMSession.m: Express Install installing Windows files",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows files…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装Windows系统文件…"
+          }
+        }
+      }
+    },
+    "express.status.installing-drivers-tools" : {
+      "comment" : "VIMSession.m: Express Install installing drivers and Guest Tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing drivers & Guest Tools…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装显卡驱动与客户机工具…"
+          }
+        }
+      }
+    },
+    "express.status.enabling-aero-glass" : {
+      "comment" : "VIMSession.m: Express Install checking graphics and enabling Aero Glass",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking graphics & enabling Aero Glass…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在评估图形性能并启用Aero Glass…"
+          }
+        }
+      }
+    },
+    "express.milestone.windows" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for Windows install",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装系统"
+          }
+        }
+      }
+    },
+    "express.milestone.updates" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for Windows updates",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系统更新"
+          }
+        }
+      }
+    },
+    "express.milestone.drivers" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for drivers and Guest Tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drivers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动工具"
+          }
+        }
+      }
+    },
+    "express.milestone.aero" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for Aero Glass",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aero"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aero"
+          }
+        }
+      }
+    },
+    "express.milestone.ready" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for Ready",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ready"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完成"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.title" : {
+      "comment" : "VIMNewMachineWindow.m: ISO-first Windows hero title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装Windows"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.subtitle" : {
+      "comment" : "VIMNewMachineWindow.m: ISO-first Windows hero subtitle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop a Windows installation ISO here or choose one to get started."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将Windows安装ISO拖放到此处，或点击下方按钮选择镜像即可开始。"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.drop-prompt" : {
+      "comment" : "VIMNewMachineWindow.m: ISO drop zone idle prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop Windows ISO here"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将Windows ISO拖放到此处"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.drop-active" : {
+      "comment" : "VIMNewMachineWindow.m: ISO drop zone active drag prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Release to inspect ISO"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "松开以识别ISO镜像"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.choose-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Primary button to pick Windows ISO",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose ISO Image…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择ISO镜像…"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.without-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Secondary action to configure VM without ISO yet",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configure Without ISO…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "稍后选择镜像…"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.supported-label" : {
+      "comment" : "VIMNewMachineWindow.m: Supported Windows versions heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supported Windows versions"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "支持的Windows版本"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.supported-list" : {
+      "comment" : "VIMNewMachineWindow.m: Supported Windows versions summary",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Vista SP2 · Windows 7 · Windows 8 / 8.1 · Windows 10"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Vista SP2 · Windows 7 · Windows 8 / 8.1 · Windows 10"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.supported-experimental" : {
+      "comment" : "VIMNewMachineWindow.m: Experimental XP note on main screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Also supports Windows XP SP3 (2D)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "亦支持Windows XP SP3（2D）"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.auto-detect-note" : {
+      "comment" : "VIMNewMachineWindow.m: Auto-detect explanation on main screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version, architecture, and optimal hardware are configured automatically from your ISO."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将根据所选ISO自动识别系统版本、架构并匹配最佳硬件配置。"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.manual-version-prompt" : {
+      "comment" : "VIMNewMachineWindow.m: Version picker prompt when configuring without ISO",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a Windows version:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择Windows版本："
+          }
+        }
+      }
+    },
+    "creation.windows-uefi-tooltip-default-on" : {
+      "comment" : "VIMNewMachineWindow.m: UEFI checkbox tooltip when UEFI defaults ON",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enabled by default for 64-bit Windows 8, 8.1, and 10 ISOs with UEFI boot (GPT). Uncheck to use legacy BIOS (MBR)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "支持UEFI引导的64位Windows 8、8.1和10默认启用UEFI（OVMF x64 / GPT）。取消勾选可改用传统BIOS（MBR）。"
+          }
+        }
+      }
+    },
+    "creation.info.firmware.uefi-default" : {
+      "comment" : "VIMNewMachineWindow.m: Firmware summary when UEFI defaults ON",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI (OVMF x64) default · Optional BIOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认UEFI（OVMF x64）· 可选BIOS"
+          }
+        }
+      }
+    },
+    "creation.section.system" : {
+      "comment" : "VIMNewMachineWindow.m: Config form System section header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系统"
+          }
+        }
+      }
+    },
+    "creation.section.account" : {
+      "comment" : "VIMNewMachineWindow.m: Config form Account section header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Account"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "账户"
+          }
+        }
+      }
+    },
+    "creation.section.hardware" : {
+      "comment" : "VIMNewMachineWindow.m: Config form Hardware section header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hardware"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "硬件"
+          }
+        }
+      }
+    },
+    "creation.windows-config.subtitle-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Config form subtitle when ISO selected",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version and hardware defaults are prefilled from your ISO."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已根据所选ISO预填系统版本与推荐硬件配置。"
+          }
+        }
+      }
+    },
+    "creation.windows-config.subtitle-no-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Config form subtitle when no ISO selected yet",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop an ISO anytime — your entered settings will be kept."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可随时拖入ISO镜像，已填写的配置信息不会被清空。"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-info-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Concise updates info tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads official Microsoft updates once and caches them locally for offline reuse."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从微软官方下载所需系统更新并缓存到本地，后续创建虚拟机可离线复用。"
+          }
+        }
+      }
+    },
+    "creation.windows-express-short" : {
+      "comment" : "VIMNewMachineWindow.m: Compact Express Install checkbox title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Express Install"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快速安装"
+          }
+        }
+      }
+    },
+    "creation.windows-uefi-short" : {
+      "comment" : "VIMNewMachineWindow.m: Compact UEFI checkbox title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI"
           }
         }
       }

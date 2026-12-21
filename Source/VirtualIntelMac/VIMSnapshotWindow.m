@@ -348,6 +348,8 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
     [nameField.widthAnchor constraintEqualToConstant:320].active=YES;
     [notesField.widthAnchor constraintEqualToConstant:320].active=YES;
     alert.accessoryView=form;
+    [alert layout];
+    alert.window.initialFirstResponder=nameField;
 
     VIMPresentAlert(alert,self.window,^(NSModalResponse response){
         if(response!=NSAlertFirstButtonReturn)return;

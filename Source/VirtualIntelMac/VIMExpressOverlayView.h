@@ -6,8 +6,16 @@ NS_ASSUME_NONNULL_BEGIN
 @interface VIMExpressOverlayStep : NSObject
 @property(nonatomic, copy) NSString *identifier;
 @property(nonatomic, copy) NSString *title;
+@property(nonatomic, copy, nullable) NSString *milestoneTitle;
+/// Stage milestone position along the progress bar in [0.0, 1.0], or < 0 if omitted.
+@property(nonatomic) double milestoneProgress;
 @property(nonatomic) VIMExpressStepStatus status;
 + (instancetype)stepWithIdentifier:(NSString *)identifier title:(NSString *)title status:(VIMExpressStepStatus)status;
++ (instancetype)stepWithIdentifier:(NSString *)identifier
+                             title:(NSString *)title
+                    milestoneTitle:(nullable NSString *)milestoneTitle
+                 milestoneProgress:(double)milestoneProgress
+                            status:(VIMExpressStepStatus)status;
 @end
 
 /// Full-bleed transparent overlay positioned above VIMMetalView during Express Install.
