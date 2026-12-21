@@ -2076,23 +2076,6 @@
         }
       }
     },
-    "creation.choose-windows-version-intro" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a version of Windows to install from your installation ISO image."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "选择要安装的Windows版本，然后选取安装ISO映像。"
-          }
-        }
-      }
-    },
     "creation.configure-named" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3557,23 +3540,6 @@
         }
       }
     },
-    "creation.windows-7.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.1 Aero Glass\nBest classic D3D9–11"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.1 Aero Glass\n经典D3D9–11首选"
-          }
-        }
-      }
-    },
     "creation.windows-created-but-could-not-start" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3659,23 +3625,6 @@
         }
       }
     },
-    "creation.windows-vista.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.0/1.1 Aero\nClassic Vista SP2"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.0/1.1 Aero\n经典Vista SP2"
-          }
-        }
-      }
-    },
     "creation.vista-updates-cached-title" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3688,24 +3637,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows Vista SP2 更新（%@）"
-          }
-        }
-      }
-    },
-    "creation.vista-updates-download-badge" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Saved for reuse · Enables DirectX 11 & modern HTTPS"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "缓存后可离线复用 · 启用 DirectX 11 与现代 HTTPS"
+            "value" : "Windows Vista SP2更新（%@）"
           }
         }
       }
@@ -3722,7 +3654,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "下载 Windows Vista 更新（%@）"
+            "value" : "下载Windows Vista更新（%@）"
           }
         }
       }
@@ -3739,7 +3671,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在准备 Windows Vista 更新…"
+            "value" : "正在准备Windows Vista更新…"
           }
         }
       }
@@ -3756,7 +3688,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ %@\n\n如果不安装更新并继续，在您稍后安装这些更新之前将不会启用 DirectX 11 与现代 HTTPS。"
+            "value" : "%@ %@\n\n如果不安装更新并继续，在你稍后安装这些更新之前将不会启用DirectX 11与现代HTTPS。"
           }
         }
       }
@@ -3773,24 +3705,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法下载 Windows Vista 更新"
-          }
-        }
-      }
-    },
-    "creation.vista-updates-import-message" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a folder containing downloaded Windows Vista SP2 update (.msu) files. Verified files will be saved to your local cache for offline reuse."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "选择包含已下载的 Windows Vista SP2 更新（.msu）文件的文件夹。校验通过的文件将保存到本地缓存以供离线复用。"
+            "value" : "无法下载Windows Vista更新"
           }
         }
       }
@@ -3807,41 +3722,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "所选文件夹中未找到校验通过的 Windows Vista SP2 更新（.msu）文件。"
-          }
-        }
-      }
-    },
-    "creation.vista-updates-tooltip" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Downloads official Windows Vista SP2 updates (Platform Update + TLS 1.2) from Microsoft into a local cache for offline reuse, enabling DirectX 11, Direct2D, and modern HTTPS."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "从微软官方下载 Windows Vista SP2 更新（平台更新与 TLS 1.2）并缓存到本地以供离线复用，用于启用 DirectX 11、Direct2D 与现代 HTTPS。"
-          }
-        }
-      }
-    },
-    "creation.windows-updates-cached-badge" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cached locally — ready offline"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已本地缓存 — 可离线使用"
+            "value" : "所选文件夹中未找到校验通过的Windows Vista SP2更新（.msu）文件。"
           }
         }
       }
@@ -3858,7 +3739,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "必需的 Windows 7 更新（%@）"
+            "value" : "必需的Windows 7更新（%@）"
           }
         }
       }
@@ -3909,24 +3790,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "下载 Windows 7 更新"
-          }
-        }
-      }
-    },
-    "creation.windows-updates-download-badge" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Saved for reuse · Enables fast shared folders"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "缓存后可离线复用 · 启用高速共享文件夹"
+            "value" : "下载Windows 7更新"
           }
         }
       }
@@ -3943,7 +3807,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "下载 Windows 7 更新（%@）"
+            "value" : "下载Windows 7更新（%@）"
           }
         }
       }
@@ -3960,7 +3824,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在准备 Windows 7 更新…"
+            "value" : "正在准备Windows 7更新…"
           }
         }
       }
@@ -3977,7 +3841,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ %@\n\n如果不安装更新并继续，共享文件夹将使用兼容模式，您之后可以随时安装更新。"
+            "value" : "%@ %@\n\n如果不安装更新并继续，共享文件夹将使用兼容模式，你之后可以随时安装更新。"
           }
         }
       }
@@ -4011,7 +3875,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已保存 %lu/%lu 个更新，重试时将从断点继续。"
+            "value" : "已保存%lu/%lu个更新，重试时将从断点继续。"
           }
         }
       }
@@ -4028,7 +3892,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法下载 Windows 7 更新"
+            "value" : "无法下载Windows 7更新"
           }
         }
       }
@@ -4067,23 +3931,6 @@
         }
       }
     },
-    "creation.windows-updates-import-message" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a folder containing downloaded Windows 7 SP1 update (.msu) files. Verified files will be saved to your local cache for offline reuse."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "选择包含已下载的 Windows 7 SP1 更新（.msu）文件的文件夹。校验通过的文件将保存到本地缓存以供离线复用。"
-          }
-        }
-      }
-    },
     "creation.windows-updates-import-none-detail" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4096,7 +3943,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "所选文件夹中未找到校验通过的 Windows 7 SP1 更新（.msu）文件。"
+            "value" : "所选文件夹中未找到校验通过的Windows 7 SP1更新（.msu）文件。"
           }
         }
       }
@@ -4152,23 +3999,6 @@
         }
       }
     },
-    "creation.windows-updates-partial-badge" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%lu of %lu cached · Saved for reuse"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已缓存 %lu/%lu · 可离线复用"
-          }
-        }
-      }
-    },
     "creation.windows-updates-retry" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4182,23 +4012,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "重试"
-          }
-        }
-      }
-    },
-    "creation.windows-updates-tooltip" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Downloads official Windows 7 SP1 updates from Microsoft into a local cache for offline reuse, enabling fast shared folders and modern HTTPS."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "从微软官方下载 Windows 7 SP1 更新并缓存到本地以供离线复用，用于启用高速共享文件夹和现代 HTTPS。"
           }
         }
       }
@@ -27195,7 +27008,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要原生ARM64版D3DMetal 4.0 beta 4及以上（4.0 beta 3及更旧版本仅支持x86_64）。由您按Apple许可自行提供，应用不内置也不分发。"
+            "value" : "需要原生ARM64版D3DMetal 4.0 beta 4及以上（4.0 beta 3及更旧版本仅支持x86_64）。由你按Apple许可自行提供，应用不内置也不分发。"
           }
         }
       }
@@ -33392,42 +33205,6 @@
         }
       }
     },
-    "creation.windows-express-install" : {
-      "comment" : "VIMNewMachineWindow.m: Express Install checkbox",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Express Install (Unattended)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "快速安装（无人值守）"
-          }
-        }
-      }
-    },
-    "creation.windows-uefi-ovmf" : {
-      "comment" : "VIMNewMachineWindow.m: UEFI OVMF x64 firmware checkbox",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "UEFI (OVMF x64)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "UEFI（OVMF x64）"
-          }
-        }
-      }
-    },
     "creation.label.edition" : {
       "comment" : "VIMNewMachineWindow.m: Windows ISO edition picker label",
       "extractionState" : "manual",
@@ -33477,92 +33254,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "从下方选择 Windows 版本，或将安装 ISO 拖放到此窗口自动识别。"
-          }
-        }
-      }
-    },
-    "creation.windows-xp.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "32-bit XDDM 2D\nClassic XP SP3"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "32位XDDM 2D\n经典XP SP3"
-          }
-        }
-      }
-    },
-    "creation.windows-8.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.2 D3D11\nx86 & x64"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.2 D3D11\nx86与x64"
-          }
-        }
-      }
-    },
-    "creation.windows-81.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.3 · 200% Retina\nBIOS & OVMF UEFI"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.3 · 200% Retina\nBIOS与OVMF UEFI"
-          }
-        }
-      }
-    },
-    "creation.windows-10.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 2.0/2.2 · 200% Retina\nD3D9–11 · 1507–22H2"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 2.0/2.2 · 200% Retina\nD3D9–11 · 1507–22H2"
-          }
-        }
-      }
-    },
-    "creation.windows-11.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 2.2 · 200% Retina\nModern x64"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 2.2 · 200% Retina\n现代x64"
+            "value" : "从下方选择Windows版本，或将安装ISO拖放到此窗口自动识别。"
           }
         }
       }
@@ -33579,7 +33271,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在识别 %@…"
+            "value" : "正在识别%@…"
           }
         }
       }
@@ -33613,7 +33305,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "也可以先创建虚拟机，稍后再挂载安装 ISO。"
+            "value" : "也可以先创建虚拟机，稍后再挂载安装ISO。"
           }
         }
       },
@@ -33666,7 +33358,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法生成 Windows XP 快速安装软盘映像。"
+            "value" : "无法生成Windows XP快速安装软盘映像。"
           }
         }
       }
@@ -33720,7 +33412,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂不支持 Windows 11"
+            "value" : "暂不支持Windows 11"
           }
         }
       }
@@ -33738,7 +33430,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已识别镜像：%@。\n\n原生未修改的 Windows 11 安装镜像需要 TPM 2.0 与安全启动证书，当前版本的 Virtual Aero Glass 尚未支持。"
+            "value" : "已识别镜像：%@。\n\n原生未修改的Windows 11安装镜像需要TPM 2.0与安全启动证书，当前版本的Virtual Aero Glass尚未支持。"
           }
         }
       }
@@ -33756,7 +33448,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已识别镜像：%@。创建向导暂不支持安装此 Windows 版本。"
+            "value" : "已识别镜像：%@。创建向导暂不支持安装此Windows版本。"
           }
         }
       }
@@ -33775,42 +33467,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "虚拟磁盘按实际占用动态增长，后续也可以在虚拟机设置中扩容。"
-          }
-        }
-      }
-    },
-    "creation.windows-express-tooltip" : {
-      "comment" : "VIMNewMachineWindow.m: Express Install checkbox tooltip",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Automates Windows installation, partitioning, and initial account setup. Install Guest Tools from the prompt or menu after reaching the desktop."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "自动完成 Windows 分区、安装与初始账户设置；进入桌面后再按提示安装客户机工具。"
-          }
-        }
-      }
-    },
-    "creation.windows-uefi-tooltip" : {
-      "comment" : "VIMNewMachineWindow.m: UEFI OVMF x64 checkbox tooltip",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Default is legacy BIOS (MBR), compatible with both 32-bit and 64-bit ISOs. Enable UEFI (OVMF x64 / GPT) only for 64-bit Windows 8, 8.1, or 10 ISOs."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "默认使用传统 BIOS（MBR），同时兼容 32 位和 64 位镜像。仅在安装 64 位 Windows 8 / 8.1 / 10 时启用 UEFI（OVMF x64 / GPT）。"
           }
         }
       }
@@ -33905,42 +33561,6 @@
         }
       }
     },
-    "creation.info.firmware.bios-only" : {
-      "comment" : "VIMNewMachineWindow.m: BIOS-only firmware value",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "BIOS (SeaBIOS · MBR)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "BIOS（SeaBIOS · MBR）"
-          }
-        }
-      }
-    },
-    "creation.info.firmware.bios-opt-uefi" : {
-      "comment" : "VIMNewMachineWindow.m: BIOS default with optional UEFI value",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "BIOS default · Optional UEFI (OVMF x64)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "默认 BIOS · 64 位可选 UEFI（OVMF）"
-          }
-        }
-      }
-    },
     "creation.info.winxp.summary" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -33953,7 +33573,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "经典 32 位 Windows XP（推荐 SP3）。适合运行老旧应用与基础桌面体验，暂不支持 3D 加速。"
+            "value" : "经典32位Windows XP（推荐SP3）。适合运行老旧应用与基础桌面体验，暂不支持3D加速。"
           }
         }
       }
@@ -33970,7 +33590,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2D XDDM（暂不支持 3D 加速）"
+            "value" : "2D XDDM（暂不支持3D加速）"
           }
         }
       }
@@ -33987,7 +33607,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "标准 1 倍缩放（96 DPI）· 60 Hz"
+            "value" : "标准1倍缩放（96 DPI）· 60 Hz"
           }
         }
       }
@@ -34004,7 +33624,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "经典 Windows Vista SP2（x64 或 x86），支持 Aero 毛玻璃桌面、WDDM 1.0 3D 加速，并可通过微软平台更新支持 DirectX 9–11。"
+            "value" : "经典Windows Vista SP2（x64或x86），支持Aero毛玻璃桌面、WDDM 1.0 3D加速，并可通过微软平台更新支持DirectX 9–11。"
           }
         }
       }
@@ -34038,7 +33658,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认 1 倍缩放（可选 150% Retina + MetalFX · 60 Hz）"
+            "value" : "默认1倍缩放（可选150% Retina + MetalFX · 60 Hz）"
           }
         }
       }
@@ -34055,7 +33675,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "经典应用、Aero 毛玻璃桌面与 DirectX 9–11 兼容性的最佳选择（支持 SP1 x64 / x86）。"
+            "value" : "经典应用、Aero毛玻璃桌面与DirectX 9–11兼容性的最佳选择（支持SP1 x64 / x86）。"
           }
         }
       }
@@ -34072,7 +33692,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 1.1 · 完整 D3D9–11（Metal 3 加速）"
+            "value" : "WDDM 1.1 · 完整D3D9–11（Metal 3加速）"
           }
         }
       }
@@ -34089,7 +33709,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认 1 倍缩放（可选 150% Retina + MetalFX · 60 Hz）"
+            "value" : "默认1倍缩放（可选150% Retina + MetalFX · 60 Hz）"
           }
         }
       }
@@ -34106,7 +33726,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "支持 x64 与 x86，具备硬件加速 D3D9–11 与 USB 3.0。如需原生 200% Retina 缩放建议选择 Windows 8.1。"
+            "value" : "支持x64与x86，具备硬件加速D3D9–11与USB 3.0。如需原生200% Retina缩放建议选择Windows 8.1。"
           }
         }
       }
@@ -34123,7 +33743,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 1.2 · 完整 D3D9–11（Metal 3 加速）"
+            "value" : "WDDM 1.2 · 完整D3D9–11（Metal 3加速）"
           }
         }
       }
@@ -34140,7 +33760,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认 1 倍缩放（可选 150% Retina · 自适应刷新率）"
+            "value" : "默认1倍缩放（可选150% Retina · 自适应刷新率）"
           }
         }
       }
@@ -34157,7 +33777,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "轻量现代版 Windows（支持 x64 / x86），提供完整 D3D9–11 加速，开箱即享清晰原生 200% Retina 高分屏。"
+            "value" : "轻量现代版Windows（支持x64 / x86），提供完整D3D9–11加速，开箱即享清晰原生200% Retina高分屏。"
           }
         }
       }
@@ -34174,7 +33794,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 1.3 · 完整 D3D9–11（Metal 3 加速）"
+            "value" : "WDDM 1.3 · 完整D3D9–11（Metal 3加速）"
           }
         }
       }
@@ -34191,7 +33811,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认开启 200% Retina · 自适应刷新率"
+            "value" : "默认开启200% Retina · 自适应刷新率"
           }
         }
       }
@@ -34208,7 +33828,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "现代软件与游戏的首选（支持 1507–22H2 x64 / x86），默认开启 200% Retina、自适应刷新率与完整 D3D9–11 加速。"
+            "value" : "现代软件与游戏的首选（支持1507–22H2 x64 / x86），默认开启200% Retina、自适应刷新率与完整D3D9–11加速。"
           }
         }
       }
@@ -34225,7 +33845,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 2.0/2.2 · 完整 D3D9–11（Metal 3 加速）"
+            "value" : "WDDM 2.0/2.2 · 完整D3D9–11（Metal 3加速）"
           }
         }
       }
@@ -34242,7 +33862,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认开启 200% Retina · 自适应刷新率"
+            "value" : "默认开启200% Retina · 自适应刷新率"
           }
         }
       }
@@ -34259,7 +33879,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂不支持。原生未修改的 Windows 11 安装镜像需要 TPM 2.0 与安全启动证书，当前版本尚未支持。"
+            "value" : "暂不支持。原生未修改的Windows 11安装镜像需要TPM 2.0与安全启动证书，当前版本尚未支持。"
           }
         }
       }
@@ -34310,7 +33930,3679 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要 UEFI + TPM 2.0 + 安全启动证书"
+            "value" : "需要UEFI + TPM 2.0 + 安全启动证书"
+          }
+        }
+      }
+    },
+    "creation.label.product-key" : {
+      "comment" : "VIMNewMachineWindow.m: Product key row label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Key"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "密钥"
+          }
+        }
+      }
+    },
+    "creation.vista-updates-require-sp2" : {
+      "comment" : "VIMNewMachineWindow.m: Vista RTM updates requirement",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires Windows Vista SP2 (6002)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要Windows Vista SP2（6002）"
+          }
+        }
+      }
+    },
+    "creation.win7-updates-require-sp1" : {
+      "comment" : "VIMNewMachineWindow.m: Win7 RTM updates requirement",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires Windows 7 SP1 (7601)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要Windows 7 SP1（7601）"
+          }
+        }
+      }
+    },
+    "creation.windows-autologon" : {
+      "comment" : "VIMNewMachineWindow.m: Auto-logon checkbox",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign in automatically"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开机自动登录"
+          }
+        }
+      }
+    },
+    "creation.windows-autologon-empty-note" : {
+      "comment" : "VIMNewMachineWindow.m: Empty password auto-logon note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Set a password to require sign-in"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置密码后可取消自动登录"
+          }
+        }
+      }
+    },
+    "creation.windows-express-tooltip-aero" : {
+      "comment" : "VIMNewMachineWindow.m: Express tooltip for Vista/Win7",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installs Windows, updates, drivers, and enables Aero Glass automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动安装Windows、系统更新与驱动，并启用Aero Glass。"
+          }
+        }
+      }
+    },
+    "creation.windows-express-tooltip-standard" : {
+      "comment" : "VIMNewMachineWindow.m: Express tooltip for Win8+",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installs Windows and Virtual Aero Glass drivers automatically."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动安装Windows及Virtual Aero Glass驱动。"
+          }
+        }
+      }
+    },
+    "creation.windows-password-invalid" : {
+      "comment" : "VIMNewMachineWindow.m: Invalid Windows password",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max 127 characters, no line breaks."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最多127个字符，不可包含换行符。"
+          }
+        }
+      }
+    },
+    "creation.windows-password-invalid-nt5" : {
+      "comment" : "VIMNewMachineWindow.m: Invalid XP password",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use printable ASCII without quotes (max 127 chars)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅支持不含引号的可打印ASCII字符（最多127位）。"
+          }
+        }
+      }
+    },
+    "creation.windows-password-placeholder" : {
+      "comment" : "VIMNewMachineWindow.m: Optional password placeholder",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选"
+          }
+        }
+      }
+    },
+    "creation.windows-product-key-hint" : {
+      "comment" : "VIMNewMachineWindow.m: Product key hint",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leave blank to activate later. Must match edition."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "留空可稍后激活；若填写请确保与所选版本匹配。"
+          }
+        }
+      }
+    },
+    "creation.windows-product-key-invalid" : {
+      "comment" : "VIMNewMachineWindow.m: Invalid product key",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter 25 letters/numbers (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入25位字母或数字（XXXXX-XXXXX-XXXXX-XXXXX-XXXXX）。"
+          }
+        }
+      }
+    },
+    "creation.windows-product-key-placeholder" : {
+      "comment" : "VIMNewMachineWindow.m: Product key placeholder",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"
+          }
+        }
+      }
+    },
+    "creation.windows-server-password-hint" : {
+      "comment" : "VIMNewMachineWindow.m: Server complexity hint",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server editions require a complex password (8+ chars)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server版本需要复杂密码（8位以上）。"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-require-sp" : {
+      "comment" : "VIMNewMachineWindow.m: Service Pack required for updates",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modern updates require Service Pack"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "现代更新需要Service Pack"
+          }
+        }
+      }
+    },
+    "creation.windows-updates-unavailable-server2008" : {
+      "comment" : "VIMNewMachineWindow.m: Server 2008 updates unavailable",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modern updates unavailable for Server 2008"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server 2008不适用桌面更新"
+          }
+        }
+      }
+    },
+    "creation.windows-username-invalid" : {
+      "comment" : "VIMNewMachineWindow.m: Invalid Windows username",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use 1–20 English letters, numbers, spaces, . _ - (not reserved)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请使用1–20位英文字母、数字、空格或._-（不可为系统保留名）。"
+          }
+        }
+      }
+    },
+    "express.attention.boot-timeout" : {
+      "comment" : "VIMSession.m: Boot timeout stall message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setup is taking longer than expected. Click Take Over Manually to check."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装启动耗时较长，可点击“手动接管”查看屏幕。"
+          }
+        }
+      }
+    },
+    "express.attention.error-generic" : {
+      "comment" : "VIMSession.m: Generic Express error message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows setup reported an error. Click Take Over Manually to check."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows安装遇到错误，请点击“手动接管”查看详情。"
+          }
+        }
+      }
+    },
+    "express.attention.stall" : {
+      "comment" : "VIMSession.m: WinPE/OOBE stall message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setup may be waiting for input. Click Take Over Manually to check."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装程序可能在等待确认，请点击“手动接管”查看屏幕。"
+          }
+        }
+      }
+    },
+    "express.banner.manual.detail" : {
+      "comment" : "VIMSession.m: Manual takeover banner detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Express Install continues in the background."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快速安装仍在后台继续进行。"
+          }
+        }
+      }
+    },
+    "express.banner.manual.end" : {
+      "comment" : "VIMSession.m: End Express Mode button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "End Express Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出快速安装"
+          }
+        }
+      }
+    },
+    "express.banner.manual.return" : {
+      "comment" : "VIMSession.m: Return to Express View button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Return to Setup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返回安装界面"
+          }
+        }
+      }
+    },
+    "express.banner.manual.title" : {
+      "comment" : "VIMSession.m: Manual takeover banner title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Manual Control"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "手动接管中"
+          }
+        }
+      }
+    },
+    "express.end-confirm.detail" : {
+      "comment" : "VIMSession.m: End Express confirmation detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You will continue setting up Windows manually in this window."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出后，你可在此窗口中像普通虚拟机一样手动继续安装Windows。"
+          }
+        }
+      }
+    },
+    "express.end-confirm.title" : {
+      "comment" : "VIMSession.m: End Express confirmation title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "End Express Mode?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出快速安装？"
+          }
+        }
+      }
+    },
+    "express.overlay.footer-locked" : {
+      "comment" : "VIMExpressOverlayView.m: Footer lock indicator",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Input locked during setup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装期间已锁定键鼠输入"
+          }
+        }
+      }
+    },
+    "express.overlay.heading.default" : {
+      "comment" : "VIMExpressOverlayView.m: Default overlay heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setting up Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装Windows"
+          }
+        }
+      }
+    },
+    "express.overlay.heading.named" : {
+      "comment" : "VIMSession.m: Named OS overlay heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setting up %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装%@"
+          }
+        }
+      }
+    },
+    "express.overlay.preview-pill" : {
+      "comment" : "VIMExpressOverlayView.m: Preview pill label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Live Preview"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实时预览"
+          }
+        }
+      }
+    },
+    "express.overlay.progress-meta" : {
+      "comment" : "VIMExpressOverlayView.m: Progress and elapsed time",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%ld%% · Elapsed %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%ld%% · 已用时%@"
+          }
+        }
+      }
+    },
+    "express.overlay.scrim.restarting" : {
+      "comment" : "VIMSession.m: Reboot scrim label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restarting Windows…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在重启Windows…"
+          }
+        }
+      }
+    },
+    "express.overlay.scrim.starting" : {
+      "comment" : "VIMExpressOverlayView.m: Starting scrim label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Starting Windows…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在启动Windows…"
+          }
+        }
+      }
+    },
+    "express.overlay.show-log" : {
+      "comment" : "VIMExpressOverlayView.m: Show log button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show Log"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查看日志"
+          }
+        }
+      }
+    },
+    "express.overlay.take-over" : {
+      "comment" : "VIMExpressOverlayView.m: Take Over Manually button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Take Over Manually"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "手动接管"
+          }
+        }
+      }
+    },
+    "express.status.configuring" : {
+      "comment" : "VIMSession.m: Specialize/OOBE status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configuring Windows…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在配置Windows系统…"
+          }
+        }
+      }
+    },
+    "express.status.error" : {
+      "comment" : "VIMSession.m: Error status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Setup encountered an error."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装过程中发生错误。"
+          }
+        }
+      }
+    },
+    "express.status.updating" : {
+      "comment" : "VIMSession.m: Installing updates status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装系统更新…"
+          }
+        }
+      }
+    },
+    "express.step.enabling-aero" : {
+      "comment" : "VIMSession.m: Timeline step Aero",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enabling Aero Glass"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用Aero Glass"
+          }
+        }
+      }
+    },
+    "express.step.installing-drivers" : {
+      "comment" : "VIMSession.m: Timeline step drivers",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing drivers & tools"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装驱动与客户机工具"
+          }
+        }
+      }
+    },
+    "express.step.installing-updates" : {
+      "comment" : "VIMSession.m: Timeline step updates",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装系统更新"
+          }
+        }
+      }
+    },
+    "express.step.installing-windows" : {
+      "comment" : "VIMSession.m: Timeline step Windows",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装Windows"
+          }
+        }
+      }
+    },
+    "express.step.ready" : {
+      "comment" : "VIMSession.m: Timeline step ready",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ready"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "准备就绪"
+          }
+        }
+      }
+    },
+    "session.express-close-window-detail" : {
+      "comment" : "VIMSession.m: Window close warning during Express",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows setup is still running. Keep it running in the background or shut down to continue later from the library."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows安装仍在进行中。可保持后台运行，或关机后随时从虚拟机列表继续安装。"
+          }
+        }
+      }
+    },
+    "session.installing-windows" : {
+      "comment" : "VIMSession.m: Library running status during Express",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装Windows"
+          }
+        }
+      }
+    },
+    "session.installing-windows-in-a-virtual-machine" : {
+      "comment" : "VIMSession.m: Anti-sleep activity reason",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows in a virtual machine"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在虚拟机中安装Windows"
+          }
+        }
+      }
+    },
+    "creation.label.updates" : {
+      "comment" : "VIMNewMachineWindow.m: Updates row label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新"
+          }
+        }
+      }
+    },
+    "app.windows-updates-cache.title" : {
+      "comment" : "AppDelegate.m: Windows Updates Cache heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Updates Cache"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows更新缓存"
+          }
+        }
+      }
+    },
+    "app.windows-updates-cache.clear" : {
+      "comment" : "AppDelegate.m: Clear Windows Updates Cache button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear Cache…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除缓存…"
+          }
+        }
+      }
+    },
+    "app.windows-updates-cache.empty" : {
+      "comment" : "AppDelegate.m: Empty Windows Updates Cache summary",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No cached Windows updates."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂无已缓存的Windows更新。"
+          }
+        }
+      }
+    },
+    "app.windows-updates-cache.summary" : {
+      "comment" : "AppDelegate.m: Non-empty Windows Updates Cache summary",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu cached update files (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已缓存%lu个更新文件（%@）"
+          }
+        }
+      }
+    },
+    "app.windows-updates-cache.clear-title" : {
+      "comment" : "AppDelegate.m: Clear Windows Updates Cache alert title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear Windows Updates Cache?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除Windows更新缓存？"
+          }
+        }
+      }
+    },
+    "app.windows-updates-cache.clear-detail" : {
+      "comment" : "AppDelegate.m: Clear Windows Updates Cache alert detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved Windows update files will be removed from this Mac. They can be downloaded again automatically whenever needed."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将从此Mac移除已保存的Windows更新文件。需要时可随时自动重新下载。"
+          }
+        }
+      }
+    },
+    "app.windows-updates-cache.clear-confirm" : {
+      "comment" : "AppDelegate.m: Clear Windows Updates Cache confirm button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear Cache"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除缓存"
+          }
+        }
+      }
+    },
+    "appdelegate.about-credits-winfsp" : {
+      "comment" : "AppDelegate.m: About panel credits with WinFsp",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, viogpu-wddm, and WinFsp\n%@\n%@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass由HongyuS开发\n基于nfzerox的Virtual Intel Mac与Sam Henri Gold的融合式硬件加速虚拟化\n%@\n由DXMT、virglrenderer、viogpu-wddm与WinFsp驱动\n%@\n%@"
+          }
+        }
+      }
+    },
+    "settings.vram.label" : {
+      "comment" : "VIMMachineSettings.m: Video memory popup accessibility label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Video Memory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显存"
+          }
+        }
+      }
+    },
+    "settings.vram.title" : {
+      "comment" : "VIMMachineSettings.m: Video memory row title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Video Memory:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显存："
+          }
+        }
+      }
+    },
+    "settings.vram.hint-x64" : {
+      "comment" : "VIMMachineSettings.m: 64-bit Windows VRAM hint",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按需分配，重启后生效；3D游戏建议选择4–8 GB。"
+          }
+        }
+      }
+    },
+    "settings.vram.hint-x64-4gb" : {
+      "comment" : "VIMMachineSettings.m: 64-bit Windows VRAM hint on <= 8 GB Mac",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allocated as needed; takes effect after restart. 4 GB recommended for 3D games."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按需分配，重启后生效；3D游戏建议选择4 GB。"
+          }
+        }
+      }
+    },
+    "settings.vram.hint-x86" : {
+      "comment" : "VIMMachineSettings.m: 32-bit Windows VRAM hint",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "32-bit Windows is limited to 2 GB VRAM."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "32位Windows最高支持2 GB显存。"
+          }
+        }
+      }
+    },
+    "settings.windows-shared-folders-description-virtiofs" : {
+      "comment" : "VIMMachineSettings.m: Windows shared folders VirtIO-FS description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Folders added here appear as drive Z: in Windows. You can also drag files directly onto the virtual machine window."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加到此处的文件夹会在Windows中显示为Z:盘。也可以直接将文件拖放到虚拟机窗口中。"
+          }
+        }
+      }
+    },
+    "settings.sharing.backend-label" : {
+      "comment" : "VIMMachineSettings.m: Shared folder engine accessibility label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sharing Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享模式"
+          }
+        }
+      }
+    },
+    "settings.sharing.backend-title" : {
+      "comment" : "VIMMachineSettings.m: Shared folder engine row label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sharing Mode:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享模式："
+          }
+        }
+      }
+    },
+    "settings.sharing.backend-auto" : {
+      "comment" : "VIMMachineSettings.m: Shared folder engine Automatic option",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatic (Recommended)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动（推荐）"
+          }
+        }
+      }
+    },
+    "settings.sharing.backend-virtiofs" : {
+      "comment" : "VIMMachineSettings.m: Shared folder engine VirtIO-FS Only option",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VirtIO-FS (High Speed)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VirtIO-FS（高速）"
+          }
+        }
+      }
+    },
+    "settings.sharing.backend-webdav" : {
+      "comment" : "VIMMachineSettings.m: Shared folder engine WebDAV Only option",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WebDAV (Compatibility)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WebDAV（兼容模式）"
+          }
+        }
+      }
+    },
+    "settings.sharing.backend-note" : {
+      "comment" : "VIMMachineSettings.m: Shared folder engine note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Changing the sharing mode takes effect after restart. Folder changes apply immediately."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更改共享模式将在重启后生效；增删文件夹立即生效。"
+          }
+        }
+      }
+    },
+    "settings.sharing.backend-legacy-note" : {
+      "comment" : "VIMMachineSettings.m: Shared folder engine legacy guest note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This version of Windows uses WebDAV."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前Windows版本使用WebDAV模式。"
+          }
+        }
+      }
+    },
+    "settings.sharing.backend-tooltip" : {
+      "comment" : "VIMMachineSettings.m: Shared folder engine popup tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatically uses the fastest available sharing mode."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动选择当前系统可用的最快共享方式。"
+          }
+        }
+      }
+    },
+    "settings.sharing.badge-virtiofs" : {
+      "comment" : "VIMMachineSettings.m: Active engine pill badge for VirtIO-FS",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VirtIO-FS · Drive Z:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VirtIO-FS · Z:盘"
+          }
+        }
+      }
+    },
+    "settings.sharing.badge-webdav" : {
+      "comment" : "VIMMachineSettings.m: Active engine pill badge for WebDAV",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WebDAV · Drive Z:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WebDAV · Z:盘"
+          }
+        }
+      }
+    },
+    "settings.sharing.table-label" : {
+      "comment" : "VIMMachineSettings.m: Shared folders table accessibility label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared Folders"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共享文件夹"
+          }
+        }
+      }
+    },
+    "settings.sharing.access-read-write" : {
+      "comment" : "VIMMachineSettings.m: Shared folder read-write permission",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read & Write"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "读与写"
+          }
+        }
+      }
+    },
+    "settings.sharing.access-read-only" : {
+      "comment" : "VIMMachineSettings.m: Shared folder read-only permission",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read-Only"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只读"
+          }
+        }
+      }
+    },
+    "settings.sharing.access-label" : {
+      "comment" : "VIMMachineSettings.m: Shared folder permission popup accessibility label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Folder access permission"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件夹访问权限"
+          }
+        }
+      }
+    },
+    "settings.sharing.missing-badge" : {
+      "comment" : "VIMMachineSettings.m: Missing shared folder badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Missing"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到"
+          }
+        }
+      }
+    },
+    "settings.sharing.missing-tooltip" : {
+      "comment" : "VIMMachineSettings.m: Missing shared folder tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Folder not found on this Mac (%@). It may have been moved, renamed, or disconnected."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此Mac上找不到该文件夹（%@），可能已被移动、重命名或断开连接。"
+          }
+        }
+      }
+    },
+    "settings.sharing.empty-title" : {
+      "comment" : "VIMMachineSettings.m: Shared folders empty state title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Shared Folders"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂无共享文件夹"
+          }
+        }
+      }
+    },
+    "settings.sharing.empty-subtitle" : {
+      "comment" : "VIMMachineSettings.m: Shared folders empty state subtitle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Click + or drag folders here to share with Windows."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "点击“+”或将文件夹拖到此处即可与Windows共享。"
+          }
+        }
+      }
+    },
+    "settings.sharing.add-tooltip" : {
+      "comment" : "VIMMachineSettings.m: Add shared folder button tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add shared folder…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加共享文件夹…"
+          }
+        }
+      }
+    },
+    "settings.sharing.remove-tooltip" : {
+      "comment" : "VIMMachineSettings.m: Remove shared folder button tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove selected shared folder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除所选共享文件夹"
+          }
+        }
+      }
+    },
+    "settings.sharing.footer-empty-hint" : {
+      "comment" : "VIMMachineSettings.m: Shared folders footer empty hint",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drag folders here to share"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拖入文件夹即可共享"
+          }
+        }
+      }
+    },
+    "settings.sharing.footer-count-one" : {
+      "comment" : "VIMMachineSettings.m: Shared folders footer single folder count",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 folder · Double-click to show in Finder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1个文件夹 · 双击在访达中显示"
+          }
+        }
+      }
+    },
+    "settings.sharing.footer-count-many" : {
+      "comment" : "VIMMachineSettings.m: Shared folders footer multiple folder count",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu folders · Double-click to show in Finder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu个文件夹 · 双击在访达中显示"
+          }
+        }
+      }
+    },
+    "settings.sharing.status-already-shared" : {
+      "comment" : "VIMMachineSettings.m: Transient status when dropped folder is duplicate",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Folder is already in the shared list."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该文件夹已在共享列表中。"
+          }
+        }
+      }
+    },
+    "settings.sharing.status-added-with-duplicates" : {
+      "comment" : "VIMMachineSettings.m: Transient status when batch add skipped duplicates",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Added %lu; %lu already shared."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已添加%lu个；跳过%lu个已共享文件夹。"
+          }
+        }
+      }
+    },
+    "settings.sharing.menu-reveal" : {
+      "comment" : "VIMMachineSettings.m: Context menu reveal shared folder in Finder",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reveal in Finder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在访达中显示"
+          }
+        }
+      }
+    },
+    "settings.sharing.menu-remove-many" : {
+      "comment" : "VIMMachineSettings.m: Context menu remove multiple shared folders",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove %lu Folders"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除%lu个文件夹"
+          }
+        }
+      }
+    },
+    "settings.sharing.missing-alert-title" : {
+      "comment" : "VIMMachineSettings.m: Alert title when revealing missing shared folder",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Folder Not Found"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到文件夹"
+          }
+        }
+      }
+    },
+    "settings.sharing.missing-alert-detail" : {
+      "comment" : "VIMMachineSettings.m: Alert detail when revealing missing shared folder",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@” could not be found at %@. It may have been moved, renamed, or on a disconnected drive."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在%2$@找不到“%1$@”。它可能已被移动、重命名，或位于已断开的驱动器上。"
+          }
+        }
+      }
+    },
+    "settings.sharing.missing-alert-remove" : {
+      "comment" : "VIMMachineSettings.m: Alert button to remove missing shared folder",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove from List"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从列表中移除"
+          }
+        }
+      }
+    },
+    "session.sharing.mounted-virtiofs-one" : {
+      "comment" : "VIMSession.m: VirtIO-FS mounted 1 folder status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mounted as %@ (1 folder · VirtIO-FS)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已挂载为%@（1个文件夹 · VirtIO-FS）"
+          }
+        }
+      }
+    },
+    "session.sharing.mounted-virtiofs-many" : {
+      "comment" : "VIMSession.m: VirtIO-FS mounted multiple folders status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mounted as %@ (%lu folders · VirtIO-FS)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已挂载为%@（%lu个文件夹 · VirtIO-FS）"
+          }
+        }
+      }
+    },
+    "session.sharing.starting-virtiofs" : {
+      "comment" : "VIMSession.m: VirtIO-FS starting status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Starting Shared Folders…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在启动共享文件夹…"
+          }
+        }
+      }
+    },
+    "session.sharing.virtiofs-needs-updates" : {
+      "comment" : "VIMSession.m: VirtIO-FS needs Windows 7 updates status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fast shared folders need Windows 7 updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高速共享文件夹需要Windows 7更新"
+          }
+        }
+      }
+    },
+    "session.sharing.virtiofs-needs-tools" : {
+      "comment" : "VIMSession.m: VirtIO-FS needs Guest Tools status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install or update Guest Tools for fast shared folders"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装或更新客户机工具以启用高速共享文件夹"
+          }
+        }
+      }
+    },
+    "session.sharing.virtiofs-unavailable" : {
+      "comment" : "VIMSession.m: VirtIO-FS unavailable status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fast shared folders unavailable"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高速共享文件夹不可用"
+          }
+        }
+      }
+    },
+    "session.win7-updates.failed-saved-partial" : {
+      "comment" : "VIMSession.m: Win7 updates partial save detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu of %lu updates were saved, so retrying will resume where it left off."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保存%lu/%lu个更新，重试时将从断点继续。"
+          }
+        }
+      }
+    },
+    "session.win7-updates.failed-saved-generic" : {
+      "comment" : "VIMSession.m: Win7 updates generic save detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Completed files are saved automatically, so retrying picks up where it left off."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已完成的文件会自动保存，重试时将从断点继续。"
+          }
+        }
+      }
+    },
+    "session.win7-updates.failed-title" : {
+      "comment" : "VIMSession.m: Win7 updates download failed title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t Download Windows 7 Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法下载Windows 7更新"
+          }
+        }
+      }
+    },
+    "session.win7-updates.failed-detail" : {
+      "comment" : "VIMSession.m: Win7 updates download failed detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ %@\n\nShared folders remain available in compatibility mode, and you can install updates anytime later."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ %@\n\n共享文件夹仍可在兼容模式下使用，你可以随时稍后再安装这些更新。"
+          }
+        }
+      }
+    },
+    "session.win7-updates.retry" : {
+      "comment" : "VIMSession.m: Retry button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retry"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试"
+          }
+        }
+      }
+    },
+    "session.win7-updates.import-local" : {
+      "comment" : "VIMSession.m: Import local update files button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import Local Files…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导入本地文件…"
+          }
+        }
+      }
+    },
+    "session.win7-updates.keep-compat" : {
+      "comment" : "VIMSession.m: Keep compatibility mode button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep Compatibility Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保持兼容模式"
+          }
+        }
+      }
+    },
+    "session.win7-updates.progress-title" : {
+      "comment" : "VIMSession.m: Installing Windows 7 updates banner title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows 7 Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装Windows 7更新"
+          }
+        }
+      }
+    },
+    "session.win7-updates.preparing" : {
+      "comment" : "VIMSession.m: Preparing Windows 7 updates banner detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing Windows 7 updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备Windows 7更新…"
+          }
+        }
+      }
+    },
+    "session.win7-updates.installing-in-windows" : {
+      "comment" : "VIMSession.m: Installing updates inside Windows detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing updates inside Windows…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在Windows中安装系统更新…"
+          }
+        }
+      }
+    },
+    "session.win7-updates.reboot-title" : {
+      "comment" : "VIMSession.m: Updates installed reboot banner title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updates installed — restart Windows to enable fast shared folders"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新已安装，重启Windows即可启用高速共享文件夹"
+          }
+        }
+      }
+    },
+    "session.win7-updates.reboot-detail" : {
+      "comment" : "VIMSession.m: Updates installed reboot banner detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass will finish setting up fast shared folders automatically after Windows restarts."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows重启后，Virtual Aero Glass会自动完成高速共享文件夹的配置。"
+          }
+        }
+      }
+    },
+    "common.later" : {
+      "comment" : "Common button: Later",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Later"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "稍后"
+          }
+        }
+      }
+    },
+    "session.win7-updates.banner-title" : {
+      "comment" : "VIMSession.m: Install Win7 updates prompt banner title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Windows 7 updates to enable fast shared folders"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装Windows 7更新以启用高速共享文件夹"
+          }
+        }
+      }
+    },
+    "session.win7-updates.banner-install" : {
+      "comment" : "VIMSession.m: Install Updates button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装更新…"
+          }
+        }
+      }
+    },
+    "session.perf.gpu-neptune-detail-vram" : {
+      "comment" : "VIMSession.m: Performance monitor GPU detail with VRAM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · D3D8–D3D11 / Aero Glass · %lu GB VRAM"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · D3D8–D3D11 / Aero Glass · %lu GB显存"
+          }
+        }
+      }
+    },
+    "winagent.virtiofs-sync-timeout" : {
+      "comment" : "VIMWindowsGuestAgent.m: VirtIO-FS sync timeout",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Timed out waiting for VirtIO-FS share sync"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "等待VirtIO-FS共享同步超时"
+          }
+        }
+      }
+    },
+    "winagent.install-updates-timeout" : {
+      "comment" : "VIMWindowsGuestAgent.m: Install updates timeout",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Timed out waiting for Windows updates to finish installing."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "等待Windows更新安装完成超时。"
+          }
+        }
+      }
+    },
+    "winupdates.download-cancelled" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Download cancelled error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download cancelled."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载已取消。"
+          }
+        }
+      }
+    },
+    "winupdates.error.generic" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Generic download failure",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your Mac couldn’t finish downloading the updates from Microsoft."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的Mac未能完成从微软服务器下载更新。"
+          }
+        }
+      }
+    },
+    "winupdates.error.disallowed-redirect" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Disallowed redirect error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The download was stopped because a redirect pointed outside Microsoft’s update servers."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载已中止，因为重定向指向了微软更新服务器以外的地址。"
+          }
+        }
+      }
+    },
+    "winupdates.error.interrupted" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Transfer interrupted error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The download was interrupted before all files finished transferring."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在所有文件传输完成前下载中断。"
+          }
+        }
+      }
+    },
+    "winupdates.error.verification-failed" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: SHA-256 verification failure",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A downloaded file didn’t pass Microsoft’s verification check."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已下载的文件未通过微软校验检查。"
+          }
+        }
+      }
+    },
+    "winupdates.error.local-disk" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Local cache save error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your Mac couldn’t save the update file to the local cache. Check available disk space and permissions."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的Mac无法将更新文件保存到本地缓存。请检查可用磁盘空间与权限。"
+          }
+        }
+      }
+    },
+    "winupdates.error.catalog-no-link" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Catalog no valid link error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft’s update catalog didn’t provide a valid download link right now."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "微软更新目录当前未返回有效的下载链接。"
+          }
+        }
+      }
+    },
+    "winupdates.error.not-found" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: HTTP 404/410 error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft’s update file wasn’t found at the expected address."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在预期地址未找到微软更新文件。"
+          }
+        }
+      }
+    },
+    "winupdates.error.rate-limited" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: HTTP 429 error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft’s update server is temporarily busy. Please try again in a moment."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "微软更新服务器暂时繁忙，请稍后重试。"
+          }
+        }
+      }
+    },
+    "winupdates.error.server-5xx" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: HTTP 5xx error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft’s update server returned a temporary error (HTTP %ld)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "微软更新服务器返回临时错误（HTTP %ld）。"
+          }
+        }
+      }
+    },
+    "winupdates.error.client-4xx" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: HTTP 4xx error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft’s update server refused the request (HTTP %ld)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "微软更新服务器拒绝了请求（HTTP %ld）。"
+          }
+        }
+      }
+    },
+    "winupdates.error.unreachable" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Network unreachable error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your Mac couldn’t reach Microsoft’s update server. Check your internet connection."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的Mac无法连接到微软更新服务器。请检查网络连接。"
+          }
+        }
+      }
+    },
+    "winupdates.error.timeout" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Connection timeout error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The connection to Microsoft’s update server timed out."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接微软更新服务器超时。"
+          }
+        }
+      }
+    },
+    "winupdates.error.tls" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: TLS error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A secure connection to Microsoft’s update server couldn’t be established."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法与微软更新服务器建立安全连接。"
+          }
+        }
+      }
+    },
+    "winupdates.error.connection-interrupted" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Connection interrupted error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The connection to Microsoft’s update server was interrupted."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "与微软更新服务器的连接已中断。"
+          }
+        }
+      }
+    },
+    "winupdates.progress.downloading-speed" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Download progress with speed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading %@ updates (%lu/%lu · %@ · %@)…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在下载%@更新（第%lu/%lu项 · %@ · %@）…"
+          }
+        }
+      }
+    },
+    "winupdates.progress.downloading" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Download progress without speed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading %@ updates (%lu/%lu · %@)…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在下载%@更新（第%lu/%lu项 · %@）…"
+          }
+        }
+      }
+    },
+    "winupdates.progress.resuming" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Resuming download after interruption",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connection interrupted — resuming update %lu of %lu…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接中断，正在续传第%lu/%lu项更新…"
+          }
+        }
+      }
+    },
+    "winupdates.progress.retrying" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Retrying download after interruption",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connection interrupted — retrying update %lu of %lu…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接中断，正在重试第%lu/%lu项更新…"
+          }
+        }
+      }
+    },
+    "winupdates.progress.lookup-alternate" : {
+      "comment" : "VIMWindowsUpdateCatalog.m: Looking up fallback Microsoft link",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Looking up alternate Microsoft link (update %lu of %lu)…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在获取微软备用下载链接（第%lu/%lu项更新）…"
+          }
+        }
+      }
+    },
+    "creation.iso-detail-format" : {
+      "comment" : "VIMNewMachineWindow.m: Windows ISO version/arch/language summary",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NT %@ · %@ · %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NT %@ · %@ · %@"
+          }
+        }
+      }
+    },
+    "session.win7-updates.catalog-missing" : {
+      "comment" : "VIMSession.m: Missing Win7 SP1 update catalog entries error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 7 SP1 update catalog entries were not found."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未找到Windows 7 SP1更新目录条目。"
+          }
+        }
+      }
+    },
+    "session.running-with-ip" : {
+      "comment" : "VIMSession.m: Running status with guest IP address",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Running (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在运行（%@）"
+          }
+        }
+      }
+    },
+    "windows.iso.wim-open-failed" : {
+      "comment" : "VIMWindowsProfiles.h: WIM/ESD open failure",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not open WIM/ESD image."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法打开WIM/ESD映像。"
+          }
+        }
+      }
+    },
+    "windows.iso.wim-header-truncated" : {
+      "comment" : "VIMWindowsProfiles.h: WIM/ESD header truncated",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WIM/ESD image header is truncated."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WIM/ESD映像头部不完整。"
+          }
+        }
+      }
+    },
+    "windows.iso.wim-invalid-archive" : {
+      "comment" : "VIMWindowsProfiles.h: Invalid MSWIM/ESD archive",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not a valid MSWIM/ESD archive."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不是有效的MSWIM/ESD归档文件。"
+          }
+        }
+      }
+    },
+    "windows.iso.wim-invalid-xml" : {
+      "comment" : "VIMWindowsProfiles.h: Invalid WIM/ESD XML resource",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WIM/ESD XML resource offset or size is invalid."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "WIM/ESD XML资源偏移量或大小无效。"
+          }
+        }
+      }
+    },
+    "windows.express.password-too-long" : {
+      "comment" : "VIMWindowsProfiles.h: Password length validation error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Password must be 127 characters or fewer."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "密码不能超过127个字符。"
+          }
+        }
+      }
+    },
+    "windows.express.password-invalid-chars" : {
+      "comment" : "VIMWindowsProfiles.h: Password invalid characters error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Password cannot contain line breaks or NUL characters."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "密码不能包含换行符或空字符。"
+          }
+        }
+      }
+    },
+    "windows.express.password-xp-ascii" : {
+      "comment" : "VIMWindowsProfiles.h: Windows XP ASCII password error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows XP passwords must use printable ASCII characters without quotes."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows XP密码必须使用不含引号的可打印ASCII字符。"
+          }
+        }
+      }
+    },
+    "windows.express.product-key-invalid" : {
+      "comment" : "VIMWindowsProfiles.h: Product key format validation error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Product key must be 25 letters and numbers (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "产品密钥必须为25位字母和数字（XXXXX-XXXXX-XXXXX-XXXXX-XXXXX）。"
+          }
+        }
+      }
+    },
+    "windows.express.tools-iso-mount-failed" : {
+      "comment" : "VIMWindowsProfiles.h: Mount VirtualAeroGlassTools.iso failure",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not mount VirtualAeroGlassTools.iso while building Express Setup media."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "构建快速安装介质时无法挂载VirtualAeroGlassTools.iso。"
+          }
+        }
+      }
+    },
+    "windows.express.invalid-staged-update" : {
+      "comment" : "VIMWindowsProfiles.h: Invalid staged update metadata error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid staged update metadata or filename violates path/Joliet 60-char safety rules."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂存更新元数据无效，或文件名违反路径/Joliet 60字符安全规则。"
+          }
+        }
+      }
+    },
+    "windows.express.iso-package-failed" : {
+      "comment" : "VIMWindowsProfiles.h: Express Setup ISO packaging failure",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not package Express Setup ISO image."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法打包快速安装ISO映像。"
+          }
+        }
+      }
+    },
+    "windows.express.username-empty" : {
+      "comment" : "VIMWindowsProfiles.h: Empty username validation error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Username cannot be empty."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用户名不能为空。"
+          }
+        }
+      }
+    },
+    "windows.express.username-invalid-chars" : {
+      "comment" : "VIMWindowsProfiles.h: Invalid characters in username error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use English letters, numbers, spaces, dots, hyphens, or underscores (max 20 characters)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请使用英文字母、数字、空格、点号、连字符或下划线（最多20个字符）。"
+          }
+        }
+      }
+    },
+    "windows.express.username-too-long" : {
+      "comment" : "VIMWindowsProfiles.h: Username length validation error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Username must be 20 characters or fewer."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用户名不能超过20个字符。"
+          }
+        }
+      }
+    },
+    "windows.express.username-trailing-period" : {
+      "comment" : "VIMWindowsProfiles.h: Username trailing period error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Username cannot end with a period."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用户名不能以点号结尾。"
+          }
+        }
+      }
+    },
+    "windows.express.username-dots-or-spaces-only" : {
+      "comment" : "VIMWindowsProfiles.h: Username dots/spaces only error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Username cannot consist only of dots or spaces."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用户名不能仅包含点号或空格。"
+          }
+        }
+      }
+    },
+    "windows.express.username-reserved" : {
+      "comment" : "VIMWindowsProfiles.h: Reserved Windows username error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "That name is reserved by Windows. Choose a different username."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此名称为Windows保留名称，请更换其他用户名。"
+          }
+        }
+      }
+    },
+    "windows.express.username-reserved-device" : {
+      "comment" : "VIMWindowsProfiles.h: Reserved Windows DOS device username error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "That name is a reserved Windows device name. Choose a different username."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此名称为Windows保留设备名，请更换其他用户名。"
+          }
+        }
+      }
+    },
+    "express.status.error-reported" : {
+      "comment" : "VIMExpressInstallState.m: Fallback Express Install error message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Express Install reported an error."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快速安装报告了错误。"
+          }
+        }
+      }
+    },
+    "express.status.updating-preparing" : {
+      "comment" : "VIMSession.m: Express Install preparing updates substatus",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing Windows updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备安装系统更新…"
+          }
+        }
+      }
+    },
+    "express.status.updating-count" : {
+      "comment" : "VIMSession.m: Express Install numbered update progress without KB code",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows update %ld of %ld…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装系统更新（第%ld/%ld项）…"
+          }
+        }
+      }
+    },
+    "express.status.updating-kb" : {
+      "comment" : "VIMSession.m: Express Install numbered KB update progress",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows update %2$ld of %3$ld (%1$@)…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装系统更新（第%2$ld/%3$ld项：%1$@）…"
+          }
+        }
+      }
+    },
+    "express.status.restarting-updates" : {
+      "comment" : "VIMSession.m: Express Install restarting after applying updates",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restarting to apply Windows updates…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在重启以应用系统更新…"
+          }
+        }
+      }
+    },
+    "express.status.restarting-drivers" : {
+      "comment" : "VIMSession.m: Express Install restarting to activate graphics driver",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restarting to activate graphics driver…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在重启以启用显卡驱动…"
+          }
+        }
+      }
+    },
+    "express.status.drivers-preparing" : {
+      "comment" : "VIMSession.m: Express Install preparing drivers and Guest Tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing graphics driver & Guest Tools…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备安装显卡驱动与客户机工具…"
+          }
+        }
+      }
+    },
+    "express.status.aero-preparing" : {
+      "comment" : "VIMSession.m: Express Install preparing Aero Glass setup",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preparing Aero Glass setup…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在准备启用Aero Glass…"
+          }
+        }
+      }
+    },
+    "express.status.finalizing" : {
+      "comment" : "VIMSession.m: Express Install finalizing setup",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finishing Windows setup…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在完成系统设置…"
+          }
+        }
+      }
+    },
+    "express.status.booting-windows" : {
+      "comment" : "VIMSession.m: Express Install starting Windows Setup",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Starting Windows Setup…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在启动Windows安装程序…"
+          }
+        }
+      }
+    },
+    "express.status.installing-windows-files" : {
+      "comment" : "VIMSession.m: Express Install installing Windows files",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing Windows files…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装Windows系统文件…"
+          }
+        }
+      }
+    },
+    "express.status.installing-drivers-tools" : {
+      "comment" : "VIMSession.m: Express Install installing drivers and Guest Tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installing drivers & Guest Tools…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在安装显卡驱动与客户机工具…"
+          }
+        }
+      }
+    },
+    "express.status.enabling-aero-glass" : {
+      "comment" : "VIMSession.m: Express Install checking graphics and enabling Aero Glass",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking graphics & enabling Aero Glass…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在评估图形性能并启用Aero Glass…"
+          }
+        }
+      }
+    },
+    "express.milestone.windows" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for Windows install",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装系统"
+          }
+        }
+      }
+    },
+    "express.milestone.updates" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for Windows updates",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系统更新"
+          }
+        }
+      }
+    },
+    "express.milestone.drivers" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for drivers and Guest Tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drivers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动工具"
+          }
+        }
+      }
+    },
+    "express.milestone.aero" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for Aero Glass",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aero"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aero"
+          }
+        }
+      }
+    },
+    "express.milestone.ready" : {
+      "comment" : "VIMExpressOverlayView.m: Progress milestone label for Ready",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ready"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完成"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.title" : {
+      "comment" : "VIMNewMachineWindow.m: ISO-first Windows hero title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install Windows"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安装Windows"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.drop-prompt" : {
+      "comment" : "VIMNewMachineWindow.m: ISO drop zone idle prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop Windows ISO here"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将Windows ISO拖放到此处"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.choose-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Primary button to pick Windows ISO",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose ISO Image…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择ISO镜像…"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.without-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Secondary action to configure VM without ISO yet",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configure Without ISO…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "稍后选择镜像…"
+          }
+        }
+      }
+    },
+    "creation.windows-hero.supported-label" : {
+      "comment" : "VIMNewMachineWindow.m: Supported Windows versions heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supported Windows versions"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "支持的Windows版本"
+          }
+        }
+      }
+    },
+    "creation.section.system" : {
+      "comment" : "VIMNewMachineWindow.m: Config form System section header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "系统"
+          }
+        }
+      }
+    },
+    "creation.windows-express-short" : {
+      "comment" : "VIMNewMachineWindow.m: Compact Express Install checkbox title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Express Install"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快速安装"
+          }
+        }
+      }
+    },
+    "creation.windows-uefi-short" : {
+      "comment" : "VIMNewMachineWindow.m: Compact UEFI checkbox title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI"
+          }
+        }
+      }
+    },
+    "creation.hero.subtitle" : {
+      "comment" : "VIMNewMachineWindow.m: Concise ISO-first hero subtitle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop a Windows ISO here or choose a file."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拖入Windows ISO镜像，或点击选择文件。"
+          }
+        }
+      }
+    },
+    "creation.hero.drop-ready" : {
+      "comment" : "VIMNewMachineWindow.m: Drop zone active prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop to use this ISO"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "松开以使用此镜像"
+          }
+        }
+      }
+    },
+    "creation.hero.change-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Change selected ISO button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Change ISO…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更换镜像…"
+          }
+        }
+      }
+    },
+    "creation.hero.xp-note" : {
+      "comment" : "VIMNewMachineWindow.m: Compact XP 2D badge/note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows XP SP3 (2D)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows XP SP3（2D）"
+          }
+        }
+      }
+    },
+    "creation.card.essentials" : {
+      "comment" : "VIMNewMachineWindow.m: Essential configuration card header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configuration"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "基本配置"
+          }
+        }
+      }
+    },
+    "creation.card.account" : {
+      "comment" : "VIMNewMachineWindow.m: Account & setup card header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Account & Setup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "账户与安装"
+          }
+        }
+      }
+    },
+    "creation.advanced.toggle-closed" : {
+      "comment" : "VIMNewMachineWindow.m: Collapsed Advanced disclosure button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced Options ▸"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高级选项 ▸"
+          }
+        }
+      }
+    },
+    "creation.advanced.toggle-open" : {
+      "comment" : "VIMNewMachineWindow.m: Expanded Advanced disclosure button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced Options ▾"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高级选项 ▾"
+          }
+        }
+      }
+    },
+    "creation.label.firmware" : {
+      "comment" : "VIMNewMachineWindow.m: Firmware row label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Firmware"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "固件"
+          }
+        }
+      }
+    },
+    "creation.label.vram" : {
+      "comment" : "VIMNewMachineWindow.m: Video memory row label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Video Memory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显存"
+          }
+        }
+      }
+    },
+    "creation.uefi.tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Concise user-facing UEFI tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use UEFI firmware (recommended for 64-bit Windows 8 and later)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用UEFI固件（推荐用于64位Windows 8及更新版本）。"
+          }
+        }
+      }
+    },
+    "creation.firmware.uefi-or-bios" : {
+      "comment" : "VIMNewMachineWindow.m: Concise firmware info popover text",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI (recommended) or BIOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI（推荐）或BIOS"
+          }
+        }
+      }
+    },
+    "creation.updates.vista-summary" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Vista updates benefit badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables DirectX 11 & modern HTTPS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用DirectX 11与现代HTTPS"
+          }
+        }
+      }
+    },
+    "creation.updates.win7-summary" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Win7 updates benefit badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables fast shared folders & modern HTTPS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用高速共享文件夹与现代HTTPS"
+          }
+        }
+      }
+    },
+    "creation.updates.ready-offline" : {
+      "comment" : "VIMNewMachineWindow.m: Concise cached updates ready badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ready offline"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已就绪（离线可用）"
+          }
+        }
+      }
+    },
+    "creation.updates.partial-ready" : {
+      "comment" : "VIMNewMachineWindow.m: Concise partial updates ready badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu of %lu ready"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已下载%lu/%lu"
+          }
+        }
+      }
+    },
+    "creation.updates.vista-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Vista updates tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads official Microsoft updates for Windows Vista SP2 to enable DirectX 11 and modern HTTPS."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从微软官方下载Windows Vista SP2系统更新，用于启用DirectX 11与现代HTTPS。"
+          }
+        }
+      }
+    },
+    "creation.updates.win7-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Win7 updates tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads official Microsoft updates for Windows 7 SP1 to enable fast shared folders and modern HTTPS."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从微软官方下载Windows 7 SP1系统更新，用于启用高速共享文件夹与现代HTTPS。"
+          }
+        }
+      }
+    },
+    "session.win7-updates.banner-detail-clean" : {
+      "comment" : "VIMSession.m: Concise Win7 updates prompt detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download and install official Microsoft updates to enable fast shared folders. Compatibility mode remains available meanwhile."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载并安装微软官方更新以启用高速共享文件夹；在此期间仍可在兼容模式下使用。"
+          }
+        }
+      }
+    },
+    "creation.firmware.bios" : {
+      "comment" : "VIMNewMachineWindow.m: Concise BIOS firmware label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BIOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BIOS"
+          }
+        }
+      }
+    },
+    "creation.updates.vista-import" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Vista MSU import prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a folder containing Windows Vista SP2 update (.msu) files."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择包含Windows Vista SP2更新（.msu）文件的文件夹。"
+          }
+        }
+      }
+    },
+    "creation.updates.win7-import" : {
+      "comment" : "VIMNewMachineWindow.m / VIMSession.m: Concise Win7 MSU import prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a folder containing Windows 7 SP1 update (.msu) files."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择包含Windows 7 SP1更新（.msu）文件的文件夹。"
           }
         }
       }

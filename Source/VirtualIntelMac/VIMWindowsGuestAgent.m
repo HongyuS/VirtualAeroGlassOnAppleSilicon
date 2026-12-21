@@ -94,6 +94,17 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 @property(nonatomic, readwrite, copy, nullable) NSString *guestRootCertBundleVersion;
 @property(nonatomic, readwrite) BOOL guestInstallerRunning;
 @property(nonatomic, readwrite) BOOL guestDevRpcEnabled;
+@property(nonatomic, readwrite) BOOL guestExpressTelemetry;
+@property(nonatomic, readwrite, copy, nullable) NSString *guestExpressPhase;
+@property(nonatomic, readwrite, copy, nullable) NSString *guestExpressDetail;
+@property(nonatomic, readwrite) NSInteger guestExpressStep;
+@property(nonatomic, readwrite) NSInteger guestExpressTotalSteps;
+@property(nonatomic, readwrite) BOOL guestExpressComplete;
+@property(nonatomic, readwrite, copy, nullable) NSString *guestExpressError;
+@property(nonatomic, readwrite) BOOL guestAeroSupported;
+@property(nonatomic, readwrite) BOOL guestAeroEnabled;
+@property(nonatomic, readwrite, copy, nullable) NSString *guestAeroStatus;
+@property(nonatomic, readwrite) BOOL guestDesktopReady;
 
 @property(copy) NSString *socketPath;
 @property NSInputStream *input;
@@ -186,6 +197,17 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         @"GuestRootCertBundleVersion": self.guestRootCertBundleVersion ?: @"",
         @"GuestInstallerRunning": @(self.guestInstallerRunning),
         @"DevRpcEnabled": @(self.guestDevRpcEnabled),
+        @"ExpressTelemetry": @(self.guestExpressTelemetry),
+        @"ExpressPhase": self.guestExpressPhase ?: @"",
+        @"ExpressDetail": self.guestExpressDetail ?: @"",
+        @"ExpressStep": @(self.guestExpressStep),
+        @"ExpressTotalSteps": @(self.guestExpressTotalSteps),
+        @"ExpressComplete": @(self.guestExpressComplete),
+        @"ExpressError": self.guestExpressError ?: @"",
+        @"AeroSupported": @(self.guestAeroSupported),
+        @"AeroEnabled": @(self.guestAeroEnabled),
+        @"AeroStatus": self.guestAeroStatus ?: @"",
+        @"DesktopReady": @(self.guestDesktopReady),
         @"DevRpcAllowed": @(self.devRpcAllowed),
         @"ActiveDevRPCs": @(self.pendingDevRPCs.count),
         @"ClipboardSent": @(self.clipSentCount),
@@ -304,6 +326,17 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     self.virtioFsShareCount = -1;
     self.sharedFolderTransport = nil;
     self.guestUpdatesPending = NO;
+    self.guestExpressTelemetry = NO;
+    self.guestExpressPhase = nil;
+    self.guestExpressDetail = nil;
+    self.guestExpressStep = 0;
+    self.guestExpressTotalSteps = 0;
+    self.guestExpressComplete = NO;
+    self.guestExpressError = nil;
+    self.guestAeroSupported = NO;
+    self.guestAeroEnabled = NO;
+    self.guestAeroStatus = nil;
+    self.guestDesktopReady = NO;
 }
 
 - (void)failAllPendingOperationsWithReason:(NSString *)reason {
@@ -1287,6 +1320,9 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     if (self.awaitingPong && (now - self.lastPingSent) >= 15.0) {
         self.connected = NO;
         self.awaitingPong = NO;
+        self.guestExpressComplete = NO;
+        self.guestDesktopReady = NO;
+        self.guestAeroEnabled = NO;
         self.lastStatusProbeUptime = now;
         [self failAllPendingOperationsWithReason:VIMLocalized(@"winagent.disconnected", @"Windows Guest Agent disconnected")];
         if (self.statusDidChange) self.statusDidChange();
@@ -1408,11 +1444,58 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     if ([msg[@"devRpcEnabled"] isKindOfClass:NSNumber.class]) {
         self.guestDevRpcEnabled = [msg[@"devRpcEnabled"] boolValue];
     }
+    if ([msg[@"expressTelemetry"] isKindOfClass:NSNumber.class]) {
+        self.guestExpressTelemetry = [msg[@"expressTelemetry"] boolValue];
+    }
+    if ([msg[@"expressPhase"] isKindOfClass:NSString.class]) {
+        NSString *p = msg[@"expressPhase"];
+        self.guestExpressPhase = p.length ? p : nil;
+    }
+    if ([msg[@"expressDetail"] isKindOfClass:NSString.class]) {
+        NSString *det = msg[@"expressDetail"];
+        self.guestExpressDetail = det.length ? det : nil;
+    }
+    if ([msg[@"expressStep"] isKindOfClass:NSNumber.class]) {
+        self.guestExpressStep = [msg[@"expressStep"] integerValue];
+    }
+    if ([msg[@"expressTotalSteps"] isKindOfClass:NSNumber.class]) {
+        self.guestExpressTotalSteps = [msg[@"expressTotalSteps"] integerValue];
+    }
+    if ([msg[@"expressComplete"] isKindOfClass:NSNumber.class]) {
+        self.guestExpressComplete = [msg[@"expressComplete"] boolValue];
+    }
+    if ([msg[@"expressError"] isKindOfClass:NSString.class]) {
+        NSString *err = msg[@"expressError"];
+        self.guestExpressError = err.length ? err : nil;
+    }
+    if ([msg[@"aeroSupported"] isKindOfClass:NSNumber.class]) {
+        self.guestAeroSupported = [msg[@"aeroSupported"] boolValue];
+    }
+    if ([msg[@"aeroEnabled"] isKindOfClass:NSNumber.class]) {
+        self.guestAeroEnabled = [msg[@"aeroEnabled"] boolValue];
+    }
+    if ([msg[@"aeroStatus"] isKindOfClass:NSString.class]) {
+        NSString *ast = [(NSString *)msg[@"aeroStatus"] lowercaseString];
+        self.guestAeroStatus = ast.length ? ast : nil;
+    }
+    if ([msg[@"desktopReady"] isKindOfClass:NSNumber.class]) {
+        self.guestDesktopReady = [msg[@"desktopReady"] boolValue];
+    }
 }
 
 - (void)receiveMessage:(NSDictionary *)msg {
     NSString *type = [msg[@"type"] isKindOfClass:NSString.class] ? msg[@"type"] : nil;
     if (!type.length) return;
+
+    if ([type isEqualToString:@"express-event"]) {
+        // One-shot or resident Express Install progress event over COM2.
+        // MUST NOT set self.connected = YES (one-shot --report-express-phase runs
+        // in specialize/OOBE/post-install before the resident agent is online).
+        if (self.onExpressEvent) {
+            self.onExpressEvent(msg);
+        }
+        return;
+    }
 
     if ([type isEqualToString:@"hello"]) {
         self.connected = YES;
@@ -1423,6 +1506,7 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         self.guestUser = [msg[@"user"] isKindOfClass:NSString.class] ? msg[@"user"] : nil;
         self.guestHostname = [msg[@"hostname"] isKindOfClass:NSString.class] ? msg[@"hostname"] : nil;
         self.guestDevRpcEnabled = NO;
+        self.guestExpressTelemetry = NO;
         [self applyCommonTelemetryFromMessage:msg];
         if (self.statusDidChange) self.statusDidChange();
         return;

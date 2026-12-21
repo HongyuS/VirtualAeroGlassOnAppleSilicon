@@ -499,6 +499,13 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
 }
 - (NSString *)guest { return self.configuration[@"Guest"]; }
 - (BOOL)windowsGuest { return VIMIsWindowsGuest(self.guest); }
+- (NSURL *)expressInstallStateURL {
+    return [[self.URL URLByAppendingPathComponent:@"State" isDirectory:YES]
+            URLByAppendingPathComponent:@"ExpressInstall.plist"];
+}
+- (BOOL)isWindowsExpressInstalling {
+    return self.windowsGuest && [self.configuration[@"InstallState"] isEqual:@"express-installing"];
+}
 - (NSString *)neptuneBackend {
     id value=self.configuration[@"NeptuneBackend"];
     return [value isKindOfClass:NSString.class]&&[value isEqual:@"d3dmetal"]?@"d3dmetal":@"dxmt";
@@ -1717,7 +1724,113 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
             [self.URL URLByAppendingPathComponent:@"State/Install.plist"],error);
     } @finally {flock(fd,LOCK_UN);close(fd);}
 }
+static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable oldISO, id _Nullable oldFloppy) {
+    NSURL *stateDir = [[machineURL URLByAppendingPathComponent:@"State"] URLByResolvingSymlinksInPath];
+    NSString *statePrefix = [stateDir.path stringByAppendingString:@"/"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray *candidates = @[
+        oldISO ?: @"",
+        oldFloppy ?: @"",
+        @"State/express-setup.iso",
+        @"State/express-floppy.img",
+    ];
+    for (id rel in candidates) {
+        if (![rel isKindOfClass:NSString.class]) continue;
+        NSString *path = (NSString *)rel;
+        if (!path.length || [path isAbsolutePath] || [[path pathComponents] containsObject:@".."]) continue;
+        NSURL *target = [[machineURL URLByAppendingPathComponent:path] URLByResolvingSymlinksInPath];
+        if ([target.path hasPrefix:statePrefix] && [fm fileExistsAtPath:target.path]) {
+            [fm removeItemAtURL:target error:nil];
+        }
+    }
+}
+- (BOOL)retireWindowsExpressMedia:(NSError **)error {
+    if (!self.windowsGuest || !self.URL.isFileURL) return YES;
+    int fd = ConfigurationLock(self.URL, error);
+    if (fd < 0) return NO;
+    @try {
+        NSDictionary *latest = [self latestBase:error];
+        if (!latest) return NO;
+        id oldISO = latest[@"ExpressSetupISO"];
+        id oldFloppy = latest[@"ExpressFloppy"];
+        if (oldISO || oldFloppy) {
+            NSMutableDictionary *updated = [latest mutableCopy];
+            [updated removeObjectForKey:@"ExpressSetupISO"];
+            [updated removeObjectForKey:@"ExpressFloppy"];
+            if (!Save(updated, [self.URL URLByAppendingPathComponent:@"Machine.plist"], error)) return NO;
+            _configuration = [updated copy];
+        }
+        VIMRemoveWindowsExpressStateMedia(self.URL, oldISO, oldFloppy);
+        return YES;
+    } @finally {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+- (BOOL)completeWindowsExpressInstallAndEjectInstallerISOMatchingPath:(nullable NSString *)canonicalInstallerPath
+                                                 didEjectInstallerISO:(nullable BOOL *)outDidEject
+                                                                error:(NSError **)error {
+    if (outDidEject) *outDidEject = NO;
+    if (!self.windowsGuest || !self.URL.isFileURL) return YES;
+    BOOL ejected = NO;
+    NSString *identifier = nil;
+    int fd = ConfigurationLock(self.URL, error);
+    if (fd < 0) return NO;
+    @try {
+        NSDictionary *latest = [self latestBase:error];
+        if (!latest) return NO;
+        BOOL isExpress = [latest[@"InstallState"] isEqual:@"express-installing"];
+        id oldISO = latest[@"ExpressSetupISO"];
+        id oldFloppy = latest[@"ExpressFloppy"];
+        id curOptical = latest[@"OpticalMedia"];
+        BOOL shouldEjectOptical = NO;
+        if (isExpress && canonicalInstallerPath.length > 0 &&
+            [curOptical isKindOfClass:NSString.class] && [(NSString *)curOptical length] > 0) {
+            NSString *curCanon = [[NSURL fileURLWithPath:(NSString *)curOptical] URLByResolvingSymlinksInPath].path;
+            NSString *targetCanon = [[NSURL fileURLWithPath:canonicalInstallerPath] URLByResolvingSymlinksInPath].path;
+            if (curCanon.length > 0 && [curCanon isEqualToString:targetCanon]) {
+                shouldEjectOptical = YES;
+            }
+        }
+        if (!isExpress && !oldISO && !oldFloppy && !shouldEjectOptical) return YES;
+        NSMutableDictionary *updated = [latest mutableCopy];
+        if (isExpress) updated[@"InstallState"] = @"installed";
+        [updated removeObjectForKey:@"ExpressSetupISO"];
+        [updated removeObjectForKey:@"ExpressFloppy"];
+        if (shouldEjectOptical) {
+            [updated removeObjectForKey:@"OpticalMedia"];
+            ejected = YES;
+        }
+        if (!Save(updated, [self.URL URLByAppendingPathComponent:@"Machine.plist"], error)) return NO;
+        _configuration = [updated copy];
+        identifier = [updated[@"Identifier"] isKindOfClass:NSString.class] ? updated[@"Identifier"] : nil;
+        VIMRemoveWindowsExpressStateMedia(self.URL, oldISO, oldFloppy);
+    } @finally {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+    if (outDidEject) *outDidEject = ejected;
+    if (ejected && identifier.length) {
+        NSDictionary *info = @{
+            @"Identifier": identifier,
+            @"Keys": [NSSet setWithObject:@"OpticalMedia"],
+            @"Changes": @{@"OpticalMedia": NSNull.null},
+            @"Published": @YES,
+        };
+        void (^notify)(void) = ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:VIMMachineSettingsChanged object:self userInfo:info];
+        };
+        if (NSThread.isMainThread) notify();
+        else dispatch_async(dispatch_get_main_queue(), notify);
+    }
+    return YES;
+}
 - (BOOL)completeWindowsExpressInstall:(NSError **)error {
+    return [self completeWindowsExpressInstallAndEjectInstallerISOMatchingPath:nil
+                                                          didEjectInstallerISO:NULL
+                                                                         error:error];
+}
+- (BOOL)abandonWindowsExpressInstallPurgeMedia:(BOOL)purgeMedia error:(NSError **)error {
     if (!self.windowsGuest || !self.URL.isFileURL) return YES;
     int fd = ConfigurationLock(self.URL, error);
     if (fd < 0) return NO;
@@ -1727,23 +1840,36 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         BOOL isExpress = [latest[@"InstallState"] isEqual:@"express-installing"];
         id oldISO = latest[@"ExpressSetupISO"];
         id oldFloppy = latest[@"ExpressFloppy"];
-        if (!isExpress && !oldISO && !oldFloppy) return YES;
         NSMutableDictionary *updated = [latest mutableCopy];
-        if (isExpress) updated[@"InstallState"] = @"installed";
-        [updated removeObjectForKey:@"ExpressSetupISO"];
-        [updated removeObjectForKey:@"ExpressFloppy"];
-        if (!Save(updated, [self.URL URLByAppendingPathComponent:@"Machine.plist"], error)) return NO;
-        _configuration = [updated copy];
-        NSURL *stateDir = [[self.URL URLByAppendingPathComponent:@"State"] URLByResolvingSymlinksInPath];
-        NSString *statePrefix = [stateDir.path stringByAppendingString:@"/"];
-        NSFileManager *fm = NSFileManager.defaultManager;
-        for (id rel in @[oldISO ?: @"", oldFloppy ?: @""]) {
-            if (![rel isKindOfClass:NSString.class]) continue;
-            NSString *path = (NSString *)rel;
-            if (!path.length || [path isAbsolutePath] || [[path pathComponents] containsObject:@".."]) continue;
-            NSURL *target = [[self.URL URLByAppendingPathComponent:path] URLByResolvingSymlinksInPath];
-            if ([target.path hasPrefix:statePrefix]) {
-                [fm removeItemAtURL:target error:nil];
+        BOOL changed = NO;
+        if (isExpress) {
+            updated[@"InstallState"] = @"installed";
+            changed = YES;
+        }
+        if (purgeMedia && (oldISO || oldFloppy)) {
+            [updated removeObjectForKey:@"ExpressSetupISO"];
+            [updated removeObjectForKey:@"ExpressFloppy"];
+            changed = YES;
+        }
+        // P1-6: Abandoning Express mode NEVER auto-ejects Slot 0 OpticalMedia.
+        if (changed) {
+            if (!Save(updated, [self.URL URLByAppendingPathComponent:@"Machine.plist"], error)) return NO;
+            _configuration = [updated copy];
+        }
+        if (purgeMedia) {
+            VIMRemoveWindowsExpressStateMedia(self.URL, oldISO, oldFloppy);
+        }
+        NSURL *stateURL = self.expressInstallStateURL;
+        NSData *stateData = [NSData dataWithContentsOfURL:stateURL];
+        if (stateData.length > 0) {
+            id parsed = [NSPropertyListSerialization propertyListWithData:stateData options:NSPropertyListMutableContainersAndLeaves format:NULL error:NULL];
+            if ([parsed isKindOfClass:NSMutableDictionary.class]) {
+                NSMutableDictionary *st = (NSMutableDictionary *)parsed;
+                st[@"UserDismissedOverlay"] = @YES;
+                st[@"ManualTakeover"] = @YES;
+                NSISO8601DateFormatter *fmt = [NSISO8601DateFormatter new];
+                st[@"LastUpdatedUTC"] = [fmt stringFromDate:NSDate.date] ?: @"";
+                (void)Save(st, stateURL, nil);
             }
         }
         return YES;
@@ -1751,6 +1877,9 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         flock(fd, LOCK_UN);
         close(fd);
     }
+}
+- (BOOL)abandonWindowsExpressInstall:(NSError **)error {
+    return [self abandonWindowsExpressInstallPurgeMedia:YES error:error];
 }
 + (instancetype)importDisk:(NSURL *)disk guest:(NSString *)guest name:(NSString *)name
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram
@@ -1906,7 +2035,8 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     NSString *expressISOPath=[expressISOSrc isKindOfClass:NSURL.class]?[(NSURL *)expressISOSrc path]:([expressISOSrc isKindOfClass:NSString.class]?(NSString *)expressISOSrc:nil);
     if(expressISOPath.length) {
         NSURL *dst=[stage URLByAppendingPathComponent:@"State/express-setup.iso"];
-        if(![fm copyItemAtPath:expressISOPath toPath:dst.path error:error]) {
+        NSData *isoBytes=[NSData dataWithContentsOfFile:expressISOPath options:NSDataReadingMappedIfSafe error:error];
+        if(!isoBytes||!VIMWindowsWriteProtectedFile(isoBytes,dst,error)) {
             [fm removeItemAtURL:stage error:nil];return nil;
         }
         base[@"ExpressSetupISO"]=@"State/express-setup.iso";
@@ -1916,13 +2046,20 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     NSString *expressFloppyPath=[expressFloppySrc isKindOfClass:NSURL.class]?[(NSURL *)expressFloppySrc path]:([expressFloppySrc isKindOfClass:NSString.class]?(NSString *)expressFloppySrc:nil);
     if(expressFloppyPath.length) {
         NSURL *dst=[stage URLByAppendingPathComponent:@"State/express-floppy.img"];
-        if(![fm copyItemAtPath:expressFloppyPath toPath:dst.path error:error]) {
+        NSData *floppyBytes=[NSData dataWithContentsOfFile:expressFloppyPath options:NSDataReadingMappedIfSafe error:error];
+        if(!floppyBytes||!VIMWindowsWriteProtectedFile(floppyBytes,dst,error)) {
             [fm removeItemAtURL:stage error:nil];return nil;
         }
         base[@"ExpressFloppy"]=@"State/express-floppy.img";
         hasExpressMedia=YES;
     }
     if(hasExpressMedia)base[@"InstallState"]=@"express-installing";
+    id expressStateDict=options[@"ExpressInstallState"];
+    if([expressStateDict isKindOfClass:NSDictionary.class]) {
+        if(!Save((NSDictionary *)expressStateDict,[stage URLByAppendingPathComponent:@"State/ExpressInstall.plist"],error)) {
+            [fm removeItemAtURL:stage error:nil];return nil;
+        }
+    }
     NSMutableDictionary *configuration=[VIMNetworkConfigurationWithDefaults(base,library,destination) mutableCopy];
     if(!configuration) {
         [fm removeItemAtURL:stage error:nil];

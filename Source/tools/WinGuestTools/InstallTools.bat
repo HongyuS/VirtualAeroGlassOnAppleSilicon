@@ -538,7 +538,7 @@ if "%NEEDS_REBOOT%"=="1" (
 if "%SKIP_DRIVER%"=="0" if "%HAS_BCDEDIT%"=="1" (
     echo NOTE: The "Test Mode" corner watermark is expected because the open-source viogpu3d driver is test-signed.
 )
-if "%IS_LEGACY_TLS_OS%"=="1" (
+if "%IS_LEGACY_TLS_OS%"=="1" if "%NOWINSAT%"=="0" (
     echo NOTE: After reboot, Windows 7 / Vista enables Aero Glass once Windows Experience Index runs ^("winsat formal"^).
 )
 if "%QUIET%"=="1" goto :launch_agent
@@ -593,7 +593,10 @@ if "%ENABLE_DEV_HARNESS%"=="1" (
 )
 "%SYSNATIVE%\schtasks.exe" /Run /TN "VAGGuestAgent" >nul 2>&1
 if errorlevel 1 (
-    start "" "%AGENT_DIR%\vag-agent.exe"
+    "%AGENT_DIR%\vag-agent.exe" --launch-interactive-agent >nul 2>&1
+    if errorlevel 1 (
+        start "" "%AGENT_DIR%\vag-agent.exe"
+    )
 )
 >> "%INSTALL_LOG%" echo [OK] Launched VAGGuestAgent
 >> "%INSTALL_LOG%" echo === Completed ^(NEEDS_REBOOT=%NEEDS_REBOOT%^) ===

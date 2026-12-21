@@ -35,6 +35,10 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 @property(nonatomic, readonly) NSString *guest;
 /// Windows Vista / Windows 7 guest (SeaBIOS + Hybrid Hypervisor).
 @property(nonatomic, readonly) BOOL windowsGuest;
+/// Canonical URL of `<VM>.vintelmac/State/ExpressInstall.plist`.
+@property(nonatomic, readonly) NSURL *expressInstallStateURL;
+/// YES when this Windows VM's `InstallState` is currently `"express-installing"`.
+@property(nonatomic, readonly) BOOL isWindowsExpressInstalling;
 /// DirectX host backend for Windows guests: @"dxmt" (built-in default) or @"d3dmetal" (optional).
 @property(nonatomic, readonly) NSString *neptuneBackend;
 /// Windows keyboard mapping policy: @"default", @"swap", or @"command-to-control".
@@ -173,5 +177,24 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 - (BOOL)prepareOpenGLRestartWithReport:(NSDictionary *)report error:(NSError **)error;
 - (BOOL)recordOpenGLRestartAcknowledged:(NSError **)error;
 - (BOOL)finishOpenGLSetupWithReport:(NSDictionary *)report error:(NSError **)error;
+/// Purges temporary Express Setup media (`State/express-setup.iso`, `State/express-floppy.img`)
+/// and removes `ExpressSetupISO`/`ExpressFloppy` from `Machine.plist` while preserving
+/// `InstallState = "express-installing"` (used after guest `staged=true`).
+- (BOOL)retireWindowsExpressMedia:(NSError * _Nullable * _Nullable)error;
+/// Transitions a Windows Express VM to `InstallState = "installed"` and purges temporary
+/// Express Setup media without touching Slot 0 `OpticalMedia`.
+- (BOOL)completeWindowsExpressInstall:(NSError * _Nullable * _Nullable)error;
+/// Atomically completes a Windows Express VM (`InstallState = "installed"`), purges temporary
+/// Express Setup media, and ejects Slot 0 `OpticalMedia` ONLY if `InstallState` was
+/// `"express-installing"` and Slot 0 still resolves to `canonicalInstallerPath`.
+- (BOOL)completeWindowsExpressInstallAndEjectInstallerISOMatchingPath:(nullable NSString *)canonicalInstallerPath
+                                                 didEjectInstallerISO:(nullable BOOL *)outDidEject
+                                                                error:(NSError * _Nullable * _Nullable)error;
+/// Permanently exits Express Install mode (`InstallState = "installed"`, marks
+/// `UserDismissedOverlay = YES` in `State/ExpressInstall.plist`, optionally purges temporary
+/// Express media) without touching Slot 0 `OpticalMedia`.
+- (BOOL)abandonWindowsExpressInstallPurgeMedia:(BOOL)purgeMedia
+                                         error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)abandonWindowsExpressInstall:(NSError * _Nullable * _Nullable)error;
 @end
 NS_ASSUME_NONNULL_END

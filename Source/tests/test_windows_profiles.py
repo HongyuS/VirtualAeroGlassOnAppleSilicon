@@ -298,7 +298,33 @@ int main(int argc, const char *argv[]) {
         EXPECT([w10_22h2[@"HyperVFlags"] containsString:@"hv_stimer_direct"] &&
                [w10_22h2[@"HyperVFlags"] containsString:@"hv_tlbflush_ext"], "Win10 1809+ HV tier");
 
-        // 3l. OVMF vs SeaBIOS boot-order priority and canonical single-device NVMe topology
+        // 3l. OVMF default policy, explicit SeaBIOS override, boot-order priority, and canonical single-device NVMe topology
+        EXPECT(VIMWindowsDefaultUEFIForProfile(@"win8", @"x64", 9200, YES), "Win8 x64 + UEFI boot defaults UEFI ON");
+        EXPECT(VIMWindowsDefaultUEFIForProfile(@"win81", @"x64", 9600, YES), "Win8.1 x64 + UEFI boot defaults UEFI ON");
+        EXPECT(VIMWindowsDefaultUEFIForProfile(@"win10", @"x64", 19045, YES), "Win10 x64 + UEFI boot defaults UEFI ON");
+        EXPECT(VIMWindowsDefaultUEFIForProfile(@"win11", @"x64", 26100, YES), "Win11 x64 + UEFI boot defaults UEFI ON");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"win10", @"x64", 19045, NO), "Win10 x64 without UEFI boot defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"win10", @"x86", 19045, YES), "Win10 x86 defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"win81", @"x86", 9600, YES), "Win8.1 x86 defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"win7", @"x64", 7601, YES), "Win7 x64 defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"vista", @"x64", 6002, YES), "Vista x64 defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"winxp", @"x86", 2600, YES), "XP x86 defaults UEFI OFF");
+        EXPECT([VIMWindowsFirmwareSource(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045"}) isEqual:@"ovmf-x64"],
+               "Win10 x64 defaults FirmwareSource to ovmf-x64 when omitted");
+        EXPECT([VIMWindowsFirmwareSource(@"win81", @{@"GuestArch": @"x64", @"GuestBuild": @"9600"}) isEqual:@"ovmf-x64"],
+               "Win8.1 x64 defaults FirmwareSource to ovmf-x64 when omitted");
+        EXPECT([VIMWindowsFirmwareSource(@"win8", @{@"GuestArch": @"x64", @"GuestBuild": @"9200"}) isEqual:@"ovmf-x64"],
+               "Win8 x64 defaults FirmwareSource to ovmf-x64 when omitted");
+        EXPECT([VIMWindowsFirmwareSource(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"FirmwareSource": @"seabios"}) isEqual:@"seabios"],
+               "Win10 x64 honors explicit seabios override");
+        EXPECT([VIMWindowsFirmwareSource(@"win10", @{@"GuestArch": @"x86", @"GuestBuild": @"19045", @"FirmwareSource": @"ovmf-x64"}) isEqual:@"seabios"],
+               "Win10 x86 clamps FirmwareSource to seabios");
+        EXPECT([VIMWindowsFirmwareSource(@"win7", @{@"GuestArch": @"x64", @"GuestBuild": @"7601", @"FirmwareSource": @"ovmf-x64"}) isEqual:@"seabios"],
+               "Win7 x64 clamps FirmwareSource to seabios");
+        EXPECT([VIMWindowsFirmwareSource(@"vista", @{@"GuestArch": @"x64", @"GuestBuild": @"6002"}) isEqual:@"seabios"],
+               "Vista x64 defaults FirmwareSource to seabios");
+        EXPECT([VIMWindowsFirmwareSource(@"win8", @{@"GuestArch": @"x64", @"GuestVersion": @"6.2.7955"}) isEqual:@"seabios"],
+               "Win8 pre-8102 stays on seabios");
         EXPECT(VIMWindowsSystemDiskBootIndex(@"seabios") == 2 && VIMWindowsCDROMBootIndex(@"seabios") == 1,
                "SeaBIOS keeps CD-ROM bootindex=1, system-disk bootindex=2");
         EXPECT(VIMWindowsSystemDiskBootIndex(@"ovmf-x64") == 1 && VIMWindowsCDROMBootIndex(@"ovmf-x64") == 2,
@@ -529,12 +555,53 @@ int main(int argc, const char *argv[]) {
         EXPECT(!VIMWindowsShouldAttachVirtioFS(@"win7", @{@"GuestBuild": @"7600", @"SharedFolderBackend": @"virtiofs"}), "Win7 RTM 7600 never attaches VirtIO-FS");
         EXPECT(!VIMWindowsShouldAttachVirtioFS(@"vista", @{@"SharedFolderBackend": @"virtiofs"}), "Vista never attaches VirtIO-FS");
 
-        // VRAM scaling + strict 32-bit x86 2048 MiB ceiling.
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x86", @"MemoryMiB": @3072, @"WindowsVRAMMiB": @8192}) == 2048, "x86 VRAM locked at 2048");
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win10", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @4096}) == 2048, "Win10 x86 VRAM locked at 2048");
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}) == 2048, "x64 4G RAM defaults 2048 VRAM");
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @8192}) == 4096, "x64 8G RAM defaults 4096 VRAM");
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096, @"WindowsVRAMMiB": @8192}) == 8192, "x64 explicit 8192 VRAM honored");
+        // Host-physical-memory VRAM defaults & caps + strict 32-bit x86 2048 MiB ceiling.
+        NSUInteger liveHostMiB = VIMWindowsHostPhysicalMemoryMiB();
+        EXPECT(liveHostMiB >= 1024, "VIMWindowsHostPhysicalMemoryMiB reports host physical RAM in MiB");
+
+        // Deterministic matrix: 8192 (<= 8 GB Mac) vs 16384 vs 65536 on both x64 and x86.
+        const NSUInteger hostMemCases[] = { 7168, 8192, 8193, 16384, 65536 };
+        for (size_t i = 0; i < sizeof(hostMemCases) / sizeof(hostMemCases[0]); i++) {
+            NSUInteger hm = hostMemCases[i];
+            NSUInteger expMax64 = (hm <= 8192) ? 4096 : 8192;
+            NSUInteger expDef64 = (hm <= 8192) ? 2048 : 4096;
+
+            // 32-bit x86 strictly locked to 2048 MiB regardless of host RAM or configured VRAM.
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, hm) == 2048, "x86 max VRAM locked at 2048");
+            EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, hm) == 2048, "x86 default VRAM locked at 2048");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86", @"MemoryMiB": @3072, @"WindowsVRAMMiB": @8192}, hm) == 2048, "x86 effective VRAM locked at 2048");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @4096}, hm) == 2048, "Win10 x86 effective VRAM locked at 2048");
+
+            // 64-bit max & default depend ONLY on host physical RAM (NOT guest MemoryMiB!).
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, hm) == expMax64, "x64 max VRAM matches host RAM tier");
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64"}, hm) == expMax64, "Win10 x64 max VRAM matches host RAM tier");
+            EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, hm) == expDef64, "x64 4G guest RAM default VRAM follows host RAM");
+            EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @8192}, hm) == expDef64, "x64 8G guest RAM default VRAM follows host RAM");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @2048}, hm) == expDef64, "x64 unset VRAM independent of 2G guest RAM");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, hm) == expDef64, "x64 unset VRAM independent of 4G guest RAM");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64", @"MemoryMiB": @8192}, hm) == expDef64, "Win10 x64 unset VRAM independent of 8G guest RAM");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64", @"MemoryMiB": @16384}, hm) == expDef64, "Win10 x64 unset VRAM independent of 16G guest RAM");
+
+            // Explicit WindowsVRAMMiB honored up to host max, clamped above max (8192 -> 4096 on <= 8 GB Mac).
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @2048}, hm) == 2048, "x64 explicit 2048 VRAM honored");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @4096}, hm) == 4096, "x64 explicit 4096 VRAM honored");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096, @"WindowsVRAMMiB": @8192}, hm) == expMax64, "x64 explicit 8192 VRAM clamped to host max");
+        }
+
+        // Developer env override VIM_WINDOWS_VRAM_MIB bypasses <= 8 GB host cap on x64, never x86 2048 lock.
+        setenv("VIM_WINDOWS_VRAM_MIB", "8192", 1);
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, 8192) == 8192, "VIM_WINDOWS_VRAM_MIB=8192 honored on x64 even on 8G host");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, 65536) == 2048, "VIM_WINDOWS_VRAM_MIB=8192 still locked to 2048 on x86");
+        unsetenv("VIM_WINDOWS_VRAM_MIB");
+
+        // Live-host wrappers match deterministic ForHostMemory(liveHostMiB).
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @8192}) == 2048, "live x86 VRAM locked at 2048");
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}) == VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "live x64 default VRAM matches host memory");
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @8192}) == VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "live x64 8192 VRAM matches host max");
+        NSDictionary *rpVRAM = VIMWindowsResolvedProfile(@"win7", @{@"GuestArch": @"x64"}, YES, NO);
+        EXPECT([rpVRAM[@"DefaultVRAMMiB"] unsignedIntegerValue] == VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "ResolvedProfile DefaultVRAMMiB matches host memory");
+        EXPECT([rpVRAM[@"MaxVRAMMiB"] unsignedIntegerValue] == VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "ResolvedProfile MaxVRAMMiB matches host memory");
+        EXPECT([rpVRAM[@"EffectiveVRAMMiB"] unsignedIntegerValue] == VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64"}), "ResolvedProfile EffectiveVRAMMiB matches live effective VRAM");
         EXPECT([VIMWindowsHostMemArgument(2048) isEqual:@"2G"], "hostmem 2G");
         EXPECT([VIMWindowsHostMemArgument(4096) isEqual:@"4G"], "hostmem 4G");
         EXPECT([VIMWindowsHostMemArgument(8192) isEqual:@"8G"], "hostmem 8G");
@@ -1709,6 +1776,12 @@ int main(int argc, const char *argv[]) {
         EXPECT([@"MZ" writeToFile:[w10EfiDir stringByAppendingPathComponent:@"BOOTX64.EFI"] atomically:YES encoding:NSUTF8StringEncoding error:nil], "write bootx64.efi");
         NSDictionary *w10EfiInfo = VIMWindowsInspectMountedDirectory(w10Dir);
         EXPECT([w10EfiInfo[@"HasUEFIBoot"] boolValue], "w10 with EFI/BOOT/BOOTX64.EFI reports HasUEFIBoot=YES");
+        EXPECT([@"[EditionID]\r\nCore\r\n[Channel]\r\nVolume\r\n[VL]\r\n1\r\n" writeToFile:[w10Sources stringByAppendingPathComponent:@"ei.cfg"] atomically:YES encoding:NSUTF8StringEncoding error:nil], "write ei.cfg");
+        NSDictionary *w10EiInfo = VIMWindowsInspectMountedDirectory(w10Dir);
+        EXPECT([w10EiInfo[@"Channel"] isEqual:@"Volume"] && [w10EiInfo[@"VL"] boolValue] &&
+               [w10EiInfo[@"EiCfgEditionID"] isEqual:@"Core"] &&
+               [w10EiInfo[@"DefaultEditionIndex"] unsignedIntegerValue] == 0,
+               "VIMWindowsInspectMountedDirectory parses sources/ei.cfg Channel/VL/EditionID");
 
         // 1b. Multi-edition Vista SP2 x64 WIM lacking <EDITIONID> falls back to <FLAGS> and picks ULTIMATE (idx 3) over BUSINESS (idx 0).
         NSString *vistaDir = [root stringByAppendingPathComponent:@"vista_iso"];
@@ -1827,7 +1900,13 @@ int main(int argc, const char *argv[]) {
         EXPECT(![w11Xml containsString:@"SkipMachineOOBE"] && ![w11Xml containsString:@"SkipUserOOBE"], "Win11 omits deprecated SkipMachineOOBE/SkipUserOOBE");
         EXPECT([w11Xml containsString:@"BypassNRO"], "Win11 includes BypassNRO");
         EXPECT([w11Xml containsString:@"BypassTPMCheck"] && [w11Xml containsString:@"BypassStorageCheck"], "Win11 includes all LabConfig bypasses");
-        EXPECT([w11Xml containsString:@"User&amp;1"] && [w11Xml containsString:@"p&lt;w&gt;"], "XML escapes special chars");
+        NSString *expectedEncodedPw = VIMWindowsEncodeAutounattendPassword(@"p<w>", NULL);
+        EXPECT([w11Xml containsString:@"User&amp;1"], "XML escapes special chars in username");
+        EXPECT([w11Xml containsString:@"<PlainText>false</PlainText>"] &&
+               [w11Xml containsString:expectedEncodedPw] &&
+               ![w11Xml containsString:@"p&lt;w&gt;"] &&
+               ![w11Xml containsString:@"p<w>"],
+               "Non-empty password uses UTF-16LE Base64 PlainText=false encoding");
 
         // 4b. Product-key guards: Vista client RTM-SP2 + Win8-11 get non-activatable setup keys;
         // exclude Server SKUs, Longhorn, Win7, and pre-Win8 RTM previews (< 9200), matching vag-vm-create.py.

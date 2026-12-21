@@ -884,6 +884,334 @@ int main(int argc, char** argv) {
 
         self.assertEqual(violations, [], 'Batch script safety violations found:\n' + '\n'.join(violations))
 
+    def test_vag_agent_express_telemetry_aero_and_finalize_contracts(self) -> None:
+        src = AGENT_CPP.read_text(encoding='ascii')
+        self.assertIn('static constexpr const char* kAgentVersion = "2.2";', src)
+
+        # CLI helper dispatch modes (must run before single-instance mutex in wWinMain).
+        for flag in (
+            'L"--report-express-phase"',
+            'L"--run-aero-setup-from-system"',
+            'L"--run-aero-setup"',
+            'L"--check-oobe-ready"',
+            'L"--launch-interactive-agent"',
+            'L"--finalize-express"',
+        ):
+            self.assertIn(flag, src, f'Missing CLI mode {flag} in vag_agent.cpp')
+
+        # P0-2: Cross-session sync event uses CreateCrossSessionSyncSd and non-purging COM2 one-shot write.
+        self.assertIn('L"Global\\\\VAGExpressProgressEvent"', src)
+        evt_start = src.index('HANDLE CreateOrOpenGlobalExpressProgressEvent(')
+        evt_end = src.index('\n}\n', evt_start)
+        self.assertIn(
+            'CreateCrossSessionSyncSd(L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;AU)")',
+            src[evt_start:evt_end],
+        )
+
+        oneshot_start = src.index('HANDLE OpenCom2ForOneShotWrite()')
+        oneshot_end = src.index('\n}\n', oneshot_start)
+        oneshot_body = src[oneshot_start:oneshot_end]
+        self.assertNotIn('PurgeComm', oneshot_body, 'OpenCom2ForOneShotWrite must NEVER call PurgeComm')
+        self.assertIn('WriteTotalTimeoutConstant = 1000', oneshot_body)
+
+        # #785 P2: ReleaseMutex strictly guarded on WAIT_OBJECT_0 || WAIT_ABANDONED.
+        try_start = src.index('bool TryWriteOneShotCom2Line(')
+        try_end = src.index('\n}\n', try_start)
+        try_body = src[try_start:try_end]
+        self.assertIn('OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, kGlobalInteractiveMutexName)', try_body)
+        self.assertIn('WaitForSingleObject(hMutex, 0)', try_body)
+        self.assertIn('if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED)', try_body)
+        self.assertIn('ReleaseMutex(hMutex);', try_body)
+
+        # Resident Com2TransportLoop watches Global\VAGExpressProgressEvent + 2s mtime fallback poll.
+        loop_start = src.index('void Com2TransportLoop() {')
+        loop_end = src.index('\n}\n', loop_start)
+        loop_body = src[loop_start:loop_end]
+        self.assertIn('CreateOrOpenGlobalExpressProgressEvent(false)', loop_body)
+        self.assertIn('now - lastExpressPoll >= 2000', loop_body)
+        self.assertIn('ftLastWriteTime', loop_body)
+
+        # All 11 Express/Aero/Desktop telemetry fields emitted in BOTH hello and status.
+        for field in (
+            r'\"expressTelemetry\":true',
+            r'\"expressPhase\":',
+            r'\"expressDetail\":',
+            r'\"expressStep\":',
+            r'\"expressTotalSteps\":',
+            r'\"expressComplete\":',
+            r'\"expressError\":',
+            r'\"aeroSupported\":',
+            r'\"aeroEnabled\":',
+            r'\"aeroStatus\":',
+            r'\"desktopReady\":',
+        ):
+            self.assertIn(field, src, f'Missing telemetry JSON field {field}')
+        self.assertEqual(src.count('AppendExpressStatusJsonFields('), 3)  # 1 def + BuildStatusJson + SendHelloAndStatus
+
+        # P0-3: Dynamic loading ONLY for wtsapi32/dwmapi/userenv/GetProductInfo/WTSGetActiveConsoleSessionId.
+        for forbidden_lib in ('wtsapi32.lib', 'dwmapi.lib', 'userenv.lib'):
+            self.assertNotIn(forbidden_lib, src.lower(), f'Must never statically link {forbidden_lib}')
+        for dyn_sym in (
+            '"WTSQueryUserToken"',
+            '"WTSQuerySessionInformationW"',
+            '"WTSFreeMemory"',
+            '"GetProductInfo"',
+            '"WTSGetActiveConsoleSessionId"',
+            '"ProcessIdToSessionId"',
+            '"DwmIsCompositionEnabled"',
+            '"DwmEnableComposition"',
+            '"CreateEnvironmentBlock"',
+            '"DestroyEnvironmentBlock"',
+        ):
+            self.assertIn(dyn_sym, src, f'Expected dynamic GetProcAddress lookup for {dyn_sym}')
+
+        # Aero setup: TokenLinkedToken elevation, Themes+UxSms, 300s winsat formal, NO CompositionPolicy hack.
+        self.assertIn('TokenElevationTypeLimited', src)
+        self.assertIn('TokenLinkedToken', src)
+        self.assertIn('L"winsta0\\\\default"', src)
+        self.assertIn('EnsureServiceRunning(L"Themes"', src)
+        self.assertIn('EnsureServiceRunning(L"UxSms"', src)
+        self.assertIn('RunWinSatFormalWithTimeout(300000u', src)
+        self.assertNotIn('CompositionPolicy', src, 'Must never use CompositionPolicy=2 hack')
+
+        # P0-3 / P1-4: Safe LSA migration or nullptr deletion + Panther/Sysprep unattend.xml scrub.
+        lsa_start = src.index('bool StoreOrDeleteLsaDefaultPassword(')
+        lsa_end = src.index('\n}\n', lsa_start)
+        lsa_body = src[lsa_start:lsa_end]
+        self.assertIn('LsaOpenPolicy(', lsa_body)
+        self.assertIn('LsaStorePrivateData(hPolicy, &keyName, nullptr)', lsa_body)
+        self.assertIn('0xC0000034L', lsa_body)
+        self.assertIn('SecureZeroMemory(', lsa_body)
+
+        # #870 P0 Win10 defaultuser0 / OOBE guard + #830 P2 aeroStatus order + #864 P2 shutdown defer.
+        oobe_start = src.index('bool IsWindowsOobeOrSetupActive(')
+        oobe_end = src.index('\n}\n', oobe_start)
+        oobe_body = src[oobe_start:oobe_end]
+        for token in ('SystemSetupInProgress', 'OOBEInProgress', 'DefaultUserName', 'IsDefaultUserOobeAccountName', 'VAG_USERNAME'):
+            self.assertIn(token, oobe_body, f'IsWindowsOobeOrSetupActive missing {token}')
+        snap_start = src.index('ExpressProgressSnapshot ReadExpressProgressSnapshot() {')
+        snap_end = src.index('\n}\n', snap_start)
+        snap_body = src[snap_start:snap_end]
+        self.assertIn('if (IsWindowsOobeOrSetupActive()) {\n        snap.desktopReady = false;', snap_body)
+        self.assertLess(
+            snap_body.index('if (!snap.aeroSupported)'),
+            snap_body.index('else if (snap.aeroEnabled)'),
+            'aeroStatus must emit skipped before enabled when !aeroSupported (Win8/10)',
+        )
+        self.assertIn('SM_SHUTTINGDOWN', src)
+        self.assertIn('ERROR_SHUTDOWN_IN_PROGRESS', src)
+
+        fin_start = src.index('bool RunFinalizeExpress(')
+        fin_end = src.index('\n}\n', fin_start)
+        fin_body = src[fin_start:fin_end]
+        self.assertIn('VAG_KEEP_AUTOLOGON', fin_body)
+        self.assertIn('StoreOrDeleteLsaDefaultPassword(&regPw)', fin_body)
+        self.assertIn('StoreOrDeleteLsaDefaultPassword(nullptr)', fin_body)
+        self.assertIn('L"\\\\Panther\\\\unattend.xml"', fin_body)
+        self.assertIn('L"\\\\Panther\\\\Unattend\\\\unattend.xml"', fin_body)
+        self.assertIn('L"\\\\Panther\\\\Unattend\\\\autounattend.xml"', fin_body)
+        self.assertIn('L"Sysprep\\\\unattend.xml"', fin_body)
+        self.assertIn('ScrubDirectoryTree(winRoot + L"\\\\ConfigSetRoot")', fin_body)
+        self.assertIn('L"\\\\ConfigSetRoot"', fin_body)
+        # Ensure ScrubDirectoryTree never follows reparse points (junctions/symlinks).
+        tree_start = src.index('bool ScrubDirectoryTreeRecursive(')
+        tree_end = src.index('\n}\n', tree_start)
+        tree_body = src[tree_start:tree_end]
+        self.assertIn('FILE_ATTRIBUTE_REPARSE_POINT', tree_body)
+        self.assertIn('depth > 16', tree_body)
+
+    def test_express_three_phase_scripts_p0_1_and_p0_4_contracts(self) -> None:
+        stage_txt = STAGE_EXPRESS_CMD.read_text(encoding='ascii')
+        post_txt = POST_INSTALL_CMD.read_text(encoding='ascii')
+        install_txt = INSTALL_BAT.read_text(encoding='ascii')
+
+        # P0-1: stage-express.cmd never overwrites itself and NEVER passes --staged.
+        self.assertIn('if /I not "%%~nxF"=="stage-express.cmd"', stage_txt)
+        self.assertIn('--report-express-phase specialize', stage_txt)
+        self.assertIn('--report-express-phase oobe', stage_txt)
+        self.assertNotIn('--staged', stage_txt, 'stage-express.cmd must NEVER emit staged=true before OOBE finishes')
+        # P0-4: arch-safe vag-agent lookup in stage-express.cmd & post-install.cmd.
+        for label, txt in (('stage-express.cmd', stage_txt), ('post-install.cmd', post_txt)):
+            self.assertIn('vag-agent-x86.exe', txt, f'{label} must select vag-agent-x86.exe on x86')
+            self.assertIn('vag-agent.exe', txt, f'{label} must select vag-agent.exe on x64')
+            self.assertIn('PROCESSOR_ARCHITEW6432', txt, f'{label} must check WOW64 arch')
+
+        # P0-1: post-install.cmd verifies local staging post-OOBE before enabling --staged.
+        self.assertIn(':verify_local_staging', post_txt)
+        self.assertIn('VAG_LOCAL_STAGED=1', post_txt)
+        self.assertIn('--staged', post_txt)
+        # 3-phase flow: per-MSU progress -> /nowinsat -> Phase 3 Session-1 Aero (AERO_ATTEMPTS < 2) -> finalize.
+        self.assertIn(':extract_kb_label', post_txt)
+        self.assertIn('call :report_phase installing_updates "!EKL_OUT!" !MSU_IDX! !MSU_TOTAL!', post_txt)
+        self.assertIn('/quiet /norestart /nowinsat', post_txt)
+        self.assertIn('echo PHASE=3', post_txt)
+        self.assertIn('if !AERO_ATTEMPTS! LSS 2', post_txt)
+        self.assertIn('--run-aero-setup-from-system', post_txt)
+        self.assertIn(':compute_aero_eligibility', post_txt)
+        self.assertIn('call :report_phase installing_drivers "Finalizing setup"', post_txt)
+        self.assertIn('--finalize-express --keep-autologon', post_txt)
+        self.assertIn('call :report_phase ready "aero_!AERO_RESULT!"', post_txt)
+        # #870 P0 Win10 defaultuser0 / OOBE guard must run BEFORE state, staging, or --staged.
+        self.assertIn(':check_oobe_guard', post_txt)
+        self.assertIn('SystemSetupInProgress', post_txt)
+        self.assertIn('OOBEInProgress', post_txt)
+        self.assertIn('DefaultUserName', post_txt)
+        self.assertIn('defaultuser', post_txt)
+        self.assertIn('--check-oobe-ready', post_txt)
+        self.assertLess(post_txt.index('call :check_oobe_guard'), post_txt.index('call :verify_local_staging'))
+        self.assertIn('AERO_SHUTDOWN_DEFER', post_txt)
+        # Ensure --finalize-express runs before express-complete.txt is written.
+        self.assertLess(post_txt.index('call :run_finalize_express'), post_txt.index(r'> "%VAG_ROOT%\express-complete.txt"'))
+
+        # InstallTools.bat supports /nowinsat and Session-1 interactive agent handoff fallback.
+        self.assertIn('/nowinsat', install_txt)
+        self.assertIn('--launch-interactive-agent', install_txt)
+
+        # Round 2 Item 4: WinPE <servicing> CBS CurrentState=0x70 (112) skip + .cab/servicing fallback.
+        self.assertIn(r'%MEDIA%\servicing\*.cab', stage_txt)
+        for token in (
+            ':stage_updates_local',
+            r'%MEDIA%\servicing\*.cab',
+            ':scan_pending_updates',
+            ':is_kb_installed_cbs',
+            ':check_cbs_key_installed',
+            r'Component Based Servicing\Packages',
+            'CurrentState',
+            'if "!CBS_STATE!"=="112" set "CBS_INSTALLED=1"',
+            r'\Packages\Package_for_%CBS_KB%~',
+            r'\Packages\Microsoft-Windows-DGT-Package-TopLevel~',
+            r'\Packages\Microsoft-Windows-AutomationAPI-Package-TopLevel~',
+            r'\Packages\Microsoft-Windows-WPD7IP-Package-TopLevel~',
+            r'\Packages\Microsoft-Windows-UIRibbon-Package-TopLevel~',
+            'if !PENDING_UPD_TOTAL! EQU 0',
+            'Express Phase 1 skipped',
+            ':install_single_update',
+            ':install_single_cab',
+            'if /I "!EKL_OUT!"=="KB4490628"',
+        ):
+            self.assertIn(token, post_txt, f'Missing Item 4 CBS/servicing contract in post-install.cmd: {token}')
+        # Verify scan_pending_updates runs BEFORE emit_initial_phase_telemetry so WinPE-applied Win7 never flickers installing_updates.
+        self.assertLess(
+            post_txt.index('call :scan_pending_updates'),
+            post_txt.index('call :emit_initial_phase_telemetry'),
+        )
+
+    def test_all_viogpu3d_infs_report_simplified_gpu_model_name(self) -> None:
+        inf_dir = SOURCE / 'vendor' / 'win7-drivers'
+        infs = sorted(inf_dir.glob('viogpu3d*.inf'))
+        self.assertEqual(len(infs), 8, f'Expected 8 viogpu3d*.inf templates, found {[p.name for p in infs]}')
+        for inf in infs:
+            txt = inf.read_text(encoding='ascii')
+            desc_lines = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith('VioGpu3D.DeviceDesc')]
+            self.assertEqual(
+                desc_lines,
+                ['VioGpu3D.DeviceDesc = "VirtIO GPU 3D"'],
+                f'{inf.name} must report simplified "VirtIO GPU 3D" model name without WDDM clutter: {desc_lines}',
+            )
+
+    def test_viogpuap_adaptive_resolution_and_session_lifecycle_contracts(self) -> None:
+        patch_path = SOURCE / 'vendor' / 'patches' / 'viogpu-wddm-win7-wddm11.patch'
+        raw = patch_path.read_bytes()
+        self.assertEqual(raw.count(b'\r'), 0, 'viogpu-wddm-win7-wddm11.patch must be LF-only (zero CR bytes)')
+        txt = raw.decode('ascii')
+
+        def patch_section(rel_path: str) -> str:
+            marker = f'diff --git a/{rel_path} b/{rel_path}\n'
+            self.assertIn(marker, txt, f'Missing patch section for {rel_path}')
+            start = txt.index(marker)
+            nxt = txt.find('\ndiff --git ', start + len(marker))
+            return txt[start:] if nxt < 0 else txt[start:nxt]
+
+        gpu_h = patch_section('viogpuap/GpuAdapter.h')
+        for token in (
+            'static bool IsInteractiveDefaultDesktopActive();',
+            'void TryApplyResolution(bool fromEvent);',
+            'ULONG m_AdapterId;',
+            'bool m_HasPendingResolution;',
+            'VIOGPU_DISP_MODE m_PendingMode;',
+            'ULONG m_PendingRefreshNum;',
+            'ULONG m_PendingRefreshDen;',
+            'UINT m_PendingRetryCount;',
+            'UINT m_DesktopWaitCount;',
+        ):
+            self.assertIn(token, gpu_h, f'GpuAdapter.h patch missing {token}')
+
+        gpu_cpp = patch_section('viogpuap/GpuAdapter.cpp')
+        for token in (
+            'static const UINT kMaxPendingRetries = 180;',
+            'static const DWORD kPendingRetryIntervalMs = 1000;',
+            'static const int kQuickApplyAttempts = 2;',
+            'bool GpuAdapter::IsInteractiveDefaultDesktopActive()',
+            '::OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS)',
+            '::GetUserObjectInformationW(hDesk, UOI_NAME,',
+            '_wcsicmp(name, L"Default") == 0',
+            '::CloseDesktop(hDesk);',
+            'if (m_pDisplayPathInfo[PathIdx].flags & DISPLAYCONFIG_PATH_ACTIVE)',
+            'm_Index = (ULONG)-1;',
+            'EventName += std::to_wstring(m_AdapterId);',
+            'm_AdapterId = data.Id;',
+            'static bool RefreshMatches(UINT actualHz, UINT wantHz)',
+            'static bool HasEnumeratedMode(LPCWSTR devName, const VIOGPU_DISP_MODE *mode, UINT wantHz)',
+            'static bool ApplyViaChangeDisplaySettings(',
+            'void GpuAdapter::TryApplyResolution(bool fromEvent)',
+            'if (!IsInteractiveDefaultDesktopActive())',
+            'DWORD waitResult = ::WaitForMultipleObjects(2, handles, FALSE, waitMs);',
+            'if (waitResult == WAIT_OBJECT_0 + 1)',
+            'else if (waitResult == WAIT_TIMEOUT)',
+            'CloseHandle(m_hThread);',
+            'ClearDisplayConfig();',
+            'DeleteDC(m_hDC);',
+        ):
+            self.assertIn(token, gpu_cpp, f'GpuAdapter.cpp patch missing {token}')
+        # Ensure QueryAdapterId no longer overwrites m_Index and old 8-attempt give-up loop is gone.
+        self.assertNotIn('+            m_Index = data.Id;', gpu_cpp)
+        self.assertNotIn('+        for (int attempt = 0; attempt < 8; ++attempt)', gpu_cpp)
+        self.assertNotIn('+    for (int attempt = 0; attempt < 8; ++attempt)', gpu_cpp)
+
+        session_cpp = patch_section('viogpusc/Session.cpp')
+        for token in (
+            '::WaitForSingleObject(m_ProcessInfo.hProcess, 0) == WAIT_TIMEOUT',
+            'HANDLE hProbeToken = NULL;',
+            'if (!WTSQueryUserToken(m_SessionInfo.SessionId, &hProbeToken))',
+            'CloseHandle(hProbeToken);',
+            'dwError = ERROR_INVALID_STATE;',
+            'if (!DuplicateTokenEx(',
+            'CloseHandle(hAdmToken);',
+        ):
+            self.assertIn(token, session_cpp, f'Session.cpp patch missing {token}')
+        # Probe must occur BEFORE allocating PipeServer so pre-logon ERROR_NO_TOKEN leaks nothing.
+        self.assertLess(
+            session_cpp.index('WTSQueryUserToken(m_SessionInfo.SessionId, &hProbeToken)'),
+            session_cpp.index('m_PipeServer = new PipeServer(PipeName);'),
+        )
+
+        session_mgr_cpp = patch_section('viogpusc/SessionMgr.cpp')
+        for token in (
+            'if (evtype == WTS_SESSION_LOGOFF)',
+            'pSession->Close();',
+            'if (evtype == WTS_CONSOLE_DISCONNECT || evtype == WTS_SESSION_LOCK)',
+        ):
+            self.assertIn(token, session_mgr_cpp, f'SessionMgr.cpp patch missing {token}')
+
+        pipe_h = patch_section('shared/pipe.h')
+        self.assertIn('volatile LONG m_bClosing;', pipe_h)
+
+        pipe_cpp = patch_section('shared/pipe.cpp')
+        for token in (
+            '::InterlockedExchange(&m_bClosing, 1);',
+            '::InterlockedCompareExchange(&m_bClosing, 0, 0)',
+            'HANDLE hWake = ::CreateFile(m_sPipeName.c_str(),',
+            '::WaitForSingleObject(m_hThread, 2000)',
+            '::DisconnectNamedPipe(m_hPipe);',
+        ):
+            self.assertIn(token, pipe_cpp, f'pipe.cpp patch missing {token}')
+        # Server thread must be joined BEFORE closing m_hPipe inside PipeServer::Close().
+        pipe_close = pipe_cpp[pipe_cpp.index('void PipeServer::Close()'):]
+        self.assertLess(
+            pipe_close.index('::WaitForSingleObject(m_hThread, 2000)'),
+            pipe_close.index('+        ::CloseHandle(m_hPipe);'),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

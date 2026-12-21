@@ -22,9 +22,15 @@ if not exist "%LOG_DIR%" mkdir "%LOG_DIR%" >nul 2>&1
 
 call :log "=== Virtual Aero Glass Express Staging started (MEDIA=%MEDIA%) ==="
 
-rem 1. Stage express scripts and express.cfg locally.
+rem 1. Stage express scripts and express.cfg locally (avoid overwriting stage-express.cmd while executing locally).
 if exist "%MEDIA%\express\*" (
-    copy /y "%MEDIA%\express\*" "%EXPRESS_DIR%\" >>"%STAGE_LOG%" 2>&1
+    for %%F in ("%MEDIA%\express\*") do (
+        if /I not "%%~nxF"=="stage-express.cmd" (
+            copy /y "%%~fF" "%EXPRESS_DIR%\" >>"%STAGE_LOG%" 2>&1
+        ) else if not exist "%EXPRESS_DIR%\stage-express.cmd" (
+            copy /y "%%~fF" "%EXPRESS_DIR%\" >>"%STAGE_LOG%" 2>&1
+        )
+    )
     attrib -r "%EXPRESS_DIR%\*" >nul 2>&1
     call :log "Staged %MEDIA%\express\* to %EXPRESS_DIR%"
 )
@@ -45,12 +51,44 @@ if exist "%MEDIA%\harness" (
     call :log "Staged %MEDIA%\harness\* to %VAG_ROOT%\harness"
 )
 
-rem 3b. Stage optional offline Windows updates (.msu + manifest.json) locally.
+rem 3b. Stage optional offline Windows updates (.msu/.cab + manifest.json) locally.
 if exist "%MEDIA%\updates" (
     if not exist "%VAG_ROOT%\updates" mkdir "%VAG_ROOT%\updates" >nul 2>&1
     xcopy /E /I /Y "%MEDIA%\updates\*" "%VAG_ROOT%\updates\" >>"%STAGE_LOG%" 2>&1
     attrib -r "%VAG_ROOT%\updates\*" /S >nul 2>&1
     call :log "Staged %MEDIA%\updates\* to %VAG_ROOT%\updates"
+)
+if exist "%MEDIA%\servicing\*.cab" if not exist "%VAG_ROOT%\updates\*.msu" if not exist "%VAG_ROOT%\updates\*.cab" (
+    if not exist "%VAG_ROOT%\updates" mkdir "%VAG_ROOT%\updates" >nul 2>&1
+    xcopy /E /I /Y "%MEDIA%\servicing\*.cab" "%VAG_ROOT%\updates\" >>"%STAGE_LOG%" 2>&1
+    attrib -r "%VAG_ROOT%\updates\*" /S >nul 2>&1
+    call :log "Staged %MEDIA%\servicing\*.cab to %VAG_ROOT%\updates"
+)
+
+rem 3c. Resolve arch-safe vag-agent helper and emit specialize phase telemetry (staged=false; ISO stays mounted through OOBE).
+set "RUNTIME_ARCH=x64"
+if /I "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 set "RUNTIME_ARCH=x86"
+set "NATIVE_PF=%ProgramFiles%"
+if defined ProgramW6432 set "NATIVE_PF=%ProgramW6432%"
+set "VAG_AGENT_BIN=%NATIVE_PF%\Virtual Aero Glass\vag-agent.exe"
+if not exist "%VAG_AGENT_BIN%" (
+    if /I "%RUNTIME_ARCH%"=="x86" (
+        if exist "%VAG_ROOT%\tools\agent\vag-agent-x86.exe" (
+            set "VAG_AGENT_BIN=%VAG_ROOT%\tools\agent\vag-agent-x86.exe"
+        ) else if exist "%VAG_ROOT%\tools\tools\agent\vag-agent-x86.exe" (
+            set "VAG_AGENT_BIN=%VAG_ROOT%\tools\tools\agent\vag-agent-x86.exe"
+        )
+    ) else (
+        if exist "%VAG_ROOT%\tools\agent\vag-agent.exe" (
+            set "VAG_AGENT_BIN=%VAG_ROOT%\tools\agent\vag-agent.exe"
+        ) else if exist "%VAG_ROOT%\tools\tools\agent\vag-agent.exe" (
+            set "VAG_AGENT_BIN=%VAG_ROOT%\tools\tools\agent\vag-agent.exe"
+        )
+    )
+)
+if exist "%VAG_AGENT_BIN%" (
+    call :log "Reporting Express specialize phase via %VAG_AGENT_BIN% (arch=%RUNTIME_ARCH%)"
+    "%VAG_AGENT_BIN%" --report-express-phase specialize --detail "Staging setup files" >>"%STAGE_LOG%" 2>&1
 )
 
 rem 4. Generate battery-safe, locale-independent Task Scheduler 1.2 XML (S-1-5-18 SYSTEM, ONLOGON).
@@ -109,6 +147,7 @@ set "HOOK_CMD=%EXPRESS_DIR%\setup-complete-hook.cmd"
     echo @echo off
     echo echo [SetupComplete] Hook started ^>^>"%STAGE_LOG%"
     echo if exist "%VAG_ROOT%\express-complete.txt" exit /b 0
+    echo if exist "%VAG_AGENT_BIN%" "%VAG_AGENT_BIN%" --report-express-phase oobe --detail "Finishing initial setup" ^>^>"%STAGE_LOG%" 2^>^&1
     echo schtasks /Query /TN "VAGExpressPostInstall" ^>nul 2^>^&1
     echo if not errorlevel 1 exit /b 0
     echo schtasks /Create /TN "VAGExpressPostInstall" /XML "%TASK_XML%" /F ^>^>"%STAGE_LOG%" 2^>^&1

@@ -11,10 +11,32 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
     return map;
 }
 
-@interface VIMSnapshotWindow () <NSOutlineViewDataSource, NSOutlineViewDelegate, NSWindowDelegate>
+@interface VIMSnapshotOutlineView : NSOutlineView
+@property (copy, nullable) void (^deleteKeyHandler)(void);
+@end
+@implementation VIMSnapshotOutlineView
+- (void)keyDown:(NSEvent *)event {
+    NSString *chars = event.charactersIgnoringModifiers;
+    if (chars.length == 1) {
+        unichar ch = [chars characterAtIndex:0];
+        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        BOOL allowedMods = (mods == 0 || mods == NSEventModifierFlagCommand || mods == NSEventModifierFlagFunction);
+        if (allowedMods && (ch == NSDeleteCharacter || ch == NSBackspaceCharacter || ch == NSDeleteFunctionKey)) {
+            if (self.selectedRow >= 0 && self.deleteKeyHandler) {
+                self.deleteKeyHandler();
+                return;
+            }
+        }
+    }
+    [super keyDown:event];
+}
+@end
+
+@interface VIMSnapshotWindow () <NSOutlineViewDataSource, NSOutlineViewDelegate, NSWindowDelegate, NSMenuDelegate>
 @property (strong) VIMMachine *machine;
 @property (strong) NSArray<VIMSnapshot *> *roots;
-@property (strong) NSOutlineView *outline;
+@property (strong) VIMSnapshotOutlineView *outline;
+@property (strong) NSMenu *outlineContextMenu;
 @property (strong) NSTextField *statusLabel;
 @property (strong) NSProgressIndicator *spinner;
 @property (strong) NSButton *takeButton;
@@ -56,7 +78,7 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
         window.tabbingMode=NSWindowTabbingModeDisallowed;
 
         NSView *content=window.contentView;
-        self.outline=[NSOutlineView new];
+        self.outline=[VIMSnapshotOutlineView new];
         self.outline.headerView=nil;
         self.outline.rowHeight=44;
         self.outline.indentationPerLevel=18;
@@ -65,6 +87,17 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
         self.outline.usesAlternatingRowBackgroundColors=YES;
         self.outline.dataSource=self;
         self.outline.delegate=self;
+        self.outline.target=self;
+        self.outline.doubleAction=@selector(doubleClickSnapshot:);
+        __weak typeof(self) weakSelf=self;
+        self.outline.deleteKeyHandler=^{
+            VIMSnapshotWindow *strongSelf=weakSelf;
+            if(strongSelf && strongSelf.deleteButton.enabled)[strongSelf deleteSelected:nil];
+        };
+        self.outlineContextMenu=[NSMenu new];
+        self.outlineContextMenu.autoenablesItems=NO;
+        self.outlineContextMenu.delegate=self;
+        self.outline.menu=self.outlineContextMenu;
         NSTableColumn *column=[[NSTableColumn alloc] initWithIdentifier:@"Snapshot"];
         column.resizingMask=NSTableColumnAutoresizingMask;
         [self.outline addTableColumn:column];
@@ -131,6 +164,9 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
 }
 
 - (void)dealloc {
+    self.outline.delegate=nil;
+    self.outline.dataSource=nil;
+    self.outline.menu=nil;
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
@@ -247,6 +283,48 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
     [self updateControls];
 }
 
+- (nullable VIMSnapshot *)snapshotForContextAction {
+    NSInteger clicked=self.outline.clickedRow;
+    if(clicked>=0) {
+        id item=[self.outline itemAtRow:clicked];
+        if([item isKindOfClass:VIMSnapshot.class])return (VIMSnapshot *)item;
+    }
+    return [self selectedSnapshot];
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if(menu!=self.outlineContextMenu)return;
+    [menu removeAllItems];
+    VIMSnapshot *snap=[self snapshotForContextAction];
+    if(!snap)return;
+    NSInteger clicked=self.outline.clickedRow;
+    if(clicked>=0 && self.outline.selectedRow!=clicked) {
+        [self.outline selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)clicked] byExtendingSelection:NO];
+    }
+    BOOL running=[VIMSession isRunningMachine:self.machine];
+    BOOL canMutate=!running && !self.busy && ![VIMSnapshotManager isBusyForPackage:self.machine.URL];
+
+    NSMenuItem *restoreItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"snapshots.restore", @"Restore") action:@selector(restoreSelected:) keyEquivalent:@""];
+    restoreItem.target=self;restoreItem.enabled=canMutate;
+    [menu addItem:restoreItem];
+
+    NSMenuItem *editItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"snapshots.edit", @"Edit…") action:@selector(editSelected:) keyEquivalent:@""];
+    editItem.target=self;editItem.enabled=!self.busy;
+    [menu addItem:editItem];
+
+    [menu addItem:NSMenuItem.separatorItem];
+
+    NSMenuItem *deleteItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"snapshots.delete", @"Delete…") action:@selector(deleteSelected:) keyEquivalent:@""];
+    deleteItem.target=self;deleteItem.enabled=canMutate;
+    [menu addItem:deleteItem];
+}
+
+- (void)doubleClickSnapshot:(id)sender {
+    (void)sender;
+    if(self.outline.clickedRow<0)return;
+    if(self.editButton.enabled)[self editSelected:nil];
+}
+
 #pragma mark - Actions
 
 - (void)presentSnapshotFormTitle:(NSString *)title confirmTitle:(NSString *)confirmTitle initialName:(NSString *)initialName initialNotes:(NSString *)initialNotes completion:(void (^)(NSString *name, NSString *notes))completion {
@@ -270,6 +348,8 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
     [nameField.widthAnchor constraintEqualToConstant:320].active=YES;
     [notesField.widthAnchor constraintEqualToConstant:320].active=YES;
     alert.accessoryView=form;
+    [alert layout];
+    alert.window.initialFirstResponder=nameField;
 
     VIMPresentAlert(alert,self.window,^(NSModalResponse response){
         if(response!=NSAlertFirstButtonReturn)return;

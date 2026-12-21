@@ -10,6 +10,7 @@
 #endif
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+#import <QuartzCore/CAMediaTimingFunction.h>
 #import <QuartzCore/CADisplayLink.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
 #include <sys/mman.h>
@@ -42,6 +43,7 @@
 @property id<MTLCommandQueue> queue;
 @property id<MTLBuffer> frameBuffer;
 @property CAMetalLayer *presentationLayer;
+@property CALayer *previewBackdropLayer;
 @property BOOL frameInFlight;
 @property(nonatomic,strong) dispatch_queue_t drawableAcquisitionQueue;
 @property NSUInteger coalescedBeforeEncoding;
@@ -55,7 +57,16 @@
 @property(atomic, readwrite) NSUInteger displayEpoch;
 @property NSUInteger displayPowerUpdates;
 @property NSUInteger presentationLayoutUpdates;
-@property NSUInteger completedFrames;
+@property(nonatomic, readwrite) NSUInteger completedFrames;
+@property BOOL customPresentationTransitionActive;
+@property NSUInteger presentationTransitionGeneration;
+@property id<MTLRenderPipelineState> lumaSamplePipeline;
+@property id<MTLTexture> lumaSampleTexture;
+@property id<MTLBuffer> lumaSampleBuffer;
+@property BOOL lumaSampleInFlight;
+@property NSUInteger lastCpuFrameWidth;
+@property NSUInteger lastCpuFrameHeight;
+@property NSUInteger lastCpuFrameStride;
 @property CFTimeInterval lastFrameCompletedAt;
 // Opt-in pacing diagnosis, independent of GPU-completion/ownership ACKs.
 @property BOOL measurePresentation;
@@ -355,6 +366,7 @@ static void VIMRawMouseUnregisterCount(void) {
     _recentCompletionTimes[_recentCompletionHead]=now;
     _recentCompletionHead=(_recentCompletionHead+1)%VIMRecentCompletionCapacity;
     if(_recentCompletionCount<VIMRecentCompletionCapacity)_recentCompletionCount++;
+    if(self.framePresentedObserver)self.framePresentedObserver(self.completedFrames);
 }
 - (NSDictionary *)livePerformanceSnapshot {
     NSAssert(NSThread.isMainThread,@"Performance snapshot is main-thread owned");
@@ -382,7 +394,9 @@ static void VIMRawMouseUnregisterCount(void) {
     id<MTLTexture> reportedTexture=self.lastGuestTexture?:self.lastPresentedTexture;
     double backingScale=self.window.backingScaleFactor>0?self.window.backingScaleFactor:1.0;
     double guestW=reportedTexture.width>0?(double)reportedTexture.width:(double)self.guestPixelSize.width;
-    double logicalW=self.presentationLayer.frame.size.width>0?(double)self.presentationLayer.frame.size.width:(double)self.bounds.size.width;
+    double logicalW=(!NSIsEmptyRect(self.customPresentationRect)&&self.bounds.size.width>0)
+        ?(double)self.bounds.size.width
+        :(self.presentationLayer.frame.size.width>0?(double)self.presentationLayer.frame.size.width:(double)self.bounds.size.width);
     double guestScale=(guestW>0.0&&logicalW>0.0)?(round((guestW/logicalW)*100.0)/100.0):backingScale;
     NSString *scalingFilterName=@"linear";
     switch(self.scalingFilter) {
@@ -779,6 +793,11 @@ static void VIMRawMouseUnregisterCount(void) {
                  "    float rcpL = 1.0 / (4.0 * lobe + 1.0);\n"
                  "    float3 outColor = (lobe * (b + d + f + h) + e) * rcpL;\n"
                  "    return float4(saturate(outColor), 1.0);\n"
+                 "}\n"
+                 "fragment float4 vim_luma_sample_fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
+                 "    constexpr sampler s(address::clamp_to_edge, filter::linear);\n"
+                 "    float4 c = tex.sample(s, in.uv);\n"
+                 "    return float4(c.rgb, 1.0);\n"
                  "}\n";
             NSError *shaderErr=nil;
             id<MTLLibrary> lib=[self.device newLibraryWithSource:kNearestShader options:nil error:&shaderErr];
@@ -803,6 +822,11 @@ static void VIMRawMouseUnregisterCount(void) {
                 rcasDesc.fragmentFunction=[lib newFunctionWithName:@"vim_fsr1_rcas_fs"];
                 rcasDesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
                 self.fsrRcasPipeline=[self.device newRenderPipelineStateWithDescriptor:rcasDesc error:&shaderErr];
+                MTLRenderPipelineDescriptor *lumaDesc=[MTLRenderPipelineDescriptor new];
+                lumaDesc.vertexFunction=[lib newFunctionWithName:@"vim_nearest_vs"];
+                lumaDesc.fragmentFunction=[lib newFunctionWithName:@"vim_luma_sample_fs"];
+                lumaDesc.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+                self.lumaSamplePipeline=[self.device newRenderPipelineStateWithDescriptor:lumaDesc error:&shaderErr];
             }
         }
         self.drawableAcquisitionQueue=dispatch_queue_create("com.mac.virtualintelmac.drawable-acquisition",
@@ -814,6 +838,10 @@ static void VIMRawMouseUnregisterCount(void) {
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         self.layer.backgroundColor = NSColor.blackColor.CGColor;
+        self.previewBackdropLayer = [CALayer layer];
+        self.previewBackdropLayer.backgroundColor = NSColor.blackColor.CGColor;
+        self.previewBackdropLayer.hidden = YES;
+        [self.layer addSublayer:self.previewBackdropLayer];
         self.presentationLayer = [CAMetalLayer layer];
         self.presentationLayer.device = self.device;
         self.presentationLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -824,7 +852,9 @@ static void VIMRawMouseUnregisterCount(void) {
         [self.layer addSublayer:self.presentationLayer];
         __weak VIMMetalView *weakSelf=self;
         self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *event){
-            VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}
+            VIMMetalView *view=weakSelf;
+            if(!view||view.inputLocked)return event;
+            if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}
             return [view recaptureOnReleaseTap:event]?nil:event;
         }];
         self.appBecomeActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf captureInput];[weakSelf syncCapsLockIfNeededWithFlags:[weakSelf currentHostModifierFlags]];[weakSelf refreshNativeCursor];}];
@@ -1011,8 +1041,22 @@ static void VIMRawMouseUnregisterCount(void) {
     if(!inputHandler&&_inputHandler)[self releaseInputCapture];
     _inputHandler=[inputHandler copy];
 }
+- (void)setInputLocked:(BOOL)inputLocked {
+    if(_inputLocked==inputLocked)return;
+    if(inputLocked) {
+        if(self.inputCaptured||self.pressedKeys.count||self.relativeMouseMode||self.pausesSystemShortcuts) {
+            [self releaseInputCapture];
+        }
+        _inputLocked=YES;
+        if(self.window.firstResponder==self)[self.window makeFirstResponder:nil];
+        [self setHostCursorHidden:NO];
+    } else {
+        _inputLocked=NO;
+    }
+    [self refreshNativeCursor];
+}
 - (BOOL)canCaptureInput {
-    return self.inputHandler&&NSApp.isActive&&self.window.isKeyWindow&&!self.window.attachedSheet;
+    return !self.inputLocked&&self.inputHandler&&NSApp.isActive&&self.window.isKeyWindow&&!self.window.attachedSheet;
 }
 - (void)captureInput {
     if(![self canCaptureInput]||self.window.firstResponder!=self)return;
@@ -1048,7 +1092,7 @@ static void VIMRawMouseUnregisterCount(void) {
 // something else in the window (a text field) has keyboard focus.
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event {
     NSResponder *focus=self.window.firstResponder;
-    if(self.inputCaptured||![self canCaptureInput]||(focus&&focus!=self&&focus!=self.window))return NO;
+    if(self.inputLocked||self.inputCaptured||![self canCaptureInput]||(focus&&focus!=self&&focus!=self.window))return NO;
     if(![self releaseKeysTapped:event])return NO;
     [self.window makeFirstResponder:self];[self captureInput];return self.inputCaptured;
 }
@@ -1071,7 +1115,7 @@ static void VIMRawMouseUnregisterCount(void) {
     else if(event.type==NSEventTypeKeyUp)[self keyUp:event];
     else if(event.type==NSEventTypeFlagsChanged)[self flagsChanged:event];
 }
-- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstResponder { return !self.inputLocked; }
 - (BOOL)becomeFirstResponder {
     BOOL accepted=[super becomeFirstResponder];
     if(accepted){
@@ -1137,6 +1181,7 @@ static void VIMRawMouseUnregisterCount(void) {
         self.displayEpoch++;
         self.lastPresentedTexture=nil;
         self.lastGuestTexture=nil;
+        self.lastCpuFrameWidth=self.lastCpuFrameHeight=self.lastCpuFrameStride=0;
         self.presentationLayer.hidden=YES;
         [self cancelPendingSurface];
         [self retirePendingOccludedCapture];
@@ -1162,6 +1207,8 @@ static void VIMRawMouseUnregisterCount(void) {
     self.guestCapsLockState=NO;
     self.displayEpoch++;self.lastPresentedTexture=nil;self.lastGuestTexture=nil;
     self.spatialScaler=nil;self.spatialInputTexture=nil;self.spatialOutputTexture=nil;self.fsrEasuTexture=nil;
+    self.lumaSampleTexture=nil;self.lumaSampleBuffer=nil;self.lumaSampleInFlight=NO;
+    self.lastCpuFrameWidth=self.lastCpuFrameHeight=self.lastCpuFrameStride=0;
     self.spatialInputWidth=self.spatialInputHeight=self.spatialOutputWidth=self.spatialOutputHeight=0;
     self.lastFrameUsedMetalFX=NO;self.lastFrameUsedFSR1=NO;self.lastFrameDirectSurface=NO;
     self.presentationLayer.hidden=YES;self.frameBuffer=nil;
@@ -1216,7 +1263,7 @@ static void VIMRawMouseUnregisterCount(void) {
     [self updateRawMouseActiveRegistration];
 }
 - (void)handleRawRelativeMouseDeltaX:(double)deltaX deltaY:(double)deltaY {
-    if(!self.relativeMouseMode||!self.relativeMouseRawInput||
+    if(self.inputLocked||!self.relativeMouseMode||!self.relativeMouseRawInput||
        !self.window.isKeyWindow||!NSApp.isActive||!self.inputHandler)return;
     if(!isfinite(deltaX)||!isfinite(deltaY))return;
     if(!self.hasCachedCursorState||!self.cachedCursorRelative||!self.cachedCursorActive||!self.hostCursorHidden) {
@@ -1286,7 +1333,7 @@ static void VIMRawMouseUnregisterCount(void) {
         frame.origin.y+(1-normalizedY)*frame.size.height);
     if(self.relativeMouseMode)[self updateRelativeCursorView];
 }
-- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return !self.inputLocked; }
 - (void)setGuestCursorVisible:(BOOL)visible {
     // QEMU also reports visibility while the mouse moves. Reinstalling the
     // identical cursor invalidates AppKit's cursor rectangles and registers
@@ -1377,7 +1424,7 @@ static void VIMRawMouseUnregisterCount(void) {
     return [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
 }
 - (NSCursor *)effectiveCursorAtPoint:(NSPoint)point {
-    if(!self.window.isKeyWindow||!NSApp.isActive||self.hiddenOrHasHiddenAncestor)
+    if(self.inputLocked||!self.window.isKeyWindow||!NSApp.isActive||self.hiddenOrHasHiddenAncestor)
         return NSCursor.arrowCursor;
     if(self.relativeMouseMode)return [self ensureHiddenCursor];
     if(![self pointInsideGuestContent:point])
@@ -1411,6 +1458,13 @@ static void VIMRawMouseUnregisterCount(void) {
     if(!self.window||self.hiddenOrHasHiddenAncestor||self.inLiveResize) {
         self.hasCachedCursorState=NO;
         [self setHostCursorHidden:NO];
+        return;
+    }
+    if(self.inputLocked) {
+        self.hasCachedCursorState=NO;
+        [self setHostCursorHidden:NO];
+        if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor)
+            [self setCursorInstance:NSCursor.arrowCursor];
         return;
     }
     BOOL windowVisible=[self isWindowVisiblyPresented];
@@ -1533,7 +1587,7 @@ static void VIMRawMouseUnregisterCount(void) {
         @"CursorReassertCount":@(self.cursorReassertCount)};
 }
 - (BOOL)wantsUpdateLayer { return YES; }
-- (BOOL)isOpaque { return YES; }
+- (BOOL)isOpaque { return NSIsEmptyRect(self.customPresentationRect)&&!self.customPresentationTransitionActive; }
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if(!self.mouseTracking) {
@@ -1543,7 +1597,7 @@ static void VIMRawMouseUnregisterCount(void) {
         [self addTrackingArea:self.mouseTracking];
     }
 }
-- (void)emit:(NSArray *)events { if(self.inputHandler)self.inputHandler(events); }
+- (void)emit:(NSArray *)events { if(!self.inputLocked&&self.inputHandler)self.inputHandler(events); }
 // Most physical keys have a QCode. JIS keypad comma only has a QNUM in
 // QEMU's keycodemapdb; retain that numeric identity through key-up/focus loss.
 - (NSDictionary *)inputKeyValue:(id)key {
@@ -1651,6 +1705,7 @@ static void VIMRawMouseUnregisterCount(void) {
     }
 }
 - (void)keyDown:(NSEvent *)event {
+    if(self.inputLocked){[super keyDown:event];return;}
     // Typing into a newly focused guest also counts as entering it. After the
     // release shortcut the view no longer owns first responder, so typing is
     // not silently recaptured until the user clicks back into the guest.
@@ -1661,8 +1716,9 @@ static void VIMRawMouseUnregisterCount(void) {
     if(event.modifierFlags&NSEventModifierFlagCommand)self.hostCommandDown=YES;
     id key=[self keyName:event.keyCode];if(key&&!event.isARepeat)[self sendKey:key down:YES];
 }
-- (void)keyUp:(NSEvent *)event { if(!self.inputCaptured)return;[self synchronizeModifiers:event];id key=[self keyName:event.keyCode];if(key)[self sendKey:key down:NO]; }
+- (void)keyUp:(NSEvent *)event { if(self.inputLocked||!self.inputCaptured)return;[self synchronizeModifiers:event];id key=[self keyName:event.keyCode];if(key)[self sendKey:key down:NO]; }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if(self.inputLocked)return [super performKeyEquivalent:event];
     if(self.inputCaptured && self.window.firstResponder==self && (event.modifierFlags & NSEventModifierFlagCommand)) {
         // AppKit does not reliably deliver keyUp for consumed command equivalents.
         [self syncCapsLockIfNeededWithFlags:event.modifierFlags];
@@ -1675,7 +1731,7 @@ static void VIMRawMouseUnregisterCount(void) {
     return [super performKeyEquivalent:event];
 }
 - (void)flagsChanged:(NSEvent *)event {
-    if(!self.inputCaptured)return;
+    if(self.inputLocked||!self.inputCaptured)return;
     BOOL hadCommand=self.hostCommandDown;
     if(event.keyCode==57) {
         [self syncCapsLockIfNeededWithFlags:event.modifierFlags];
@@ -1780,6 +1836,7 @@ static void VIMRawMouseUnregisterCount(void) {
              @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}];
 }
 - (void)mouseMoved:(NSEvent *)event {
+    if(self.inputLocked)return;
     if(self.relativeMouseMode) {
         if(!self.window.isKeyWindow)return;
         if(!self.hasCachedCursorState||!self.cachedCursorRelative||!self.cachedCursorActive||!self.hostCursorHidden) {
@@ -1799,6 +1856,7 @@ static void VIMRawMouseUnregisterCount(void) {
     if(pos)[self emit:pos];
 }
 - (void)button:(NSString *)button event:(NSEvent *)event down:(BOOL)down {
+    if(self.inputLocked)return;
     if(self.relativeMouseMode) {
         if(down&&!self.window.isKeyWindow)return;
         [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];
@@ -1834,6 +1892,7 @@ static void VIMRawMouseUnregisterCount(void) {
 - (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)scrollWheel:(NSEvent *)e {
+    if(self.inputLocked)return;
     if(e.phase==NSEventPhaseCancelled||e.momentumPhase==NSEventPhaseCancelled){self.wheelRemainderX=0;self.wheelRemainderY=0;return;}
     // On precise trackpads, scrollingDeltaX/Y are linear points (10 pt ~= 1
     // line) whereas legacy deltaX/Y already include host acceleration; combining
@@ -1888,14 +1947,14 @@ static void VIMRawMouseUnregisterCount(void) {
                  @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}]];
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    if(!self.fileDropHandler||![self draggedFileURLsFrom:sender].count)return NSDragOperationNone;
+    if(self.inputLocked||!self.fileDropHandler||![self draggedFileURLsFrom:sender].count)return NSDragOperationNone;
     self.layer.borderWidth=3.0;
     self.layer.borderColor=NSColor.controlAccentColor.CGColor;
     [self emitPointerForNormalizedPoint:[self normalizedGuestPointForWindowPoint:sender.draggingLocation]];
     return NSDragOperationCopy;
 }
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
-    if(!self.fileDropHandler||![self draggedFileURLsFrom:sender].count)return NSDragOperationNone;
+    if(self.inputLocked||!self.fileDropHandler||![self draggedFileURLsFrom:sender].count)return NSDragOperationNone;
     [self emitPointerForNormalizedPoint:[self normalizedGuestPointForWindowPoint:sender.draggingLocation]];
     return NSDragOperationCopy;
 }
@@ -1907,6 +1966,7 @@ static void VIMRawMouseUnregisterCount(void) {
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     self.layer.borderWidth=0.0;
     self.layer.borderColor=NULL;
+    if(self.inputLocked)return NO;
     NSArray<NSURL *> *urls=[self draggedFileURLsFrom:sender];
     if(!self.fileDropHandler||!urls.count)return NO;
     CGPoint pt=[self normalizedGuestPointForWindowPoint:sender.draggingLocation];
@@ -1938,16 +1998,215 @@ static void VIMRawMouseUnregisterCount(void) {
     }
     self.frameBuffer = buffer; return YES;
 }
-- (void)layout {
-    [super layout];
+- (BOOL)usesNativeLinearCustomPresentation {
+    return !NSIsEmptyRect(self.customPresentationRect)||self.customPresentationTransitionActive;
+}
+- (CGRect)presentationFrameForContainerRect:(CGRect)container {
     CGSize pixels = self.guestPixelSize.width > 0 && self.guestPixelSize.height > 0 ?
         self.guestPixelSize : self.presentationLayer.drawableSize;
-    CGRect bounds = self.bounds, content = bounds;
-    if (pixels.width > 0 && pixels.height > 0) {
-        CGFloat scale = MIN(bounds.size.width / pixels.width, bounds.size.height / pixels.height);
+    CGRect content = container;
+    if (pixels.width > 0 && pixels.height > 0 && container.size.width > 0 && container.size.height > 0) {
+        CGFloat scale = MIN(container.size.width / pixels.width, container.size.height / pixels.height);
         content.size = CGSizeMake(pixels.width * scale, pixels.height * scale);
-        content.origin = CGPointMake(CGRectGetMidX(bounds) - content.size.width / 2,
-                                    CGRectGetMidY(bounds) - content.size.height / 2);
+        content.origin = CGPointMake(CGRectGetMidX(container) - content.size.width / 2,
+                                     CGRectGetMidY(container) - content.size.height / 2);
+    }
+    return content;
+}
+- (void)syncPresentationLayerAppearance {
+    BOOL custom=[self usesNativeLinearCustomPresentation];
+    NSString *filter=(!custom && self.scalingFilter==VIMMetalScalingFilterNearest)?kCAFilterNearest:kCAFilterLinear;
+    CGFloat radius=NSIsEmptyRect(self.customPresentationRect)?0.0:MAX(0.0,self.customPresentationCornerRadius);
+    [CATransaction begin];[CATransaction setDisableActions:YES];
+    self.layer.backgroundColor=custom?NSColor.clearColor.CGColor:NSColor.blackColor.CGColor;
+    self.presentationLayer.magnificationFilter=filter;
+    self.presentationLayer.minificationFilter=filter;
+    self.presentationLayer.cornerRadius=radius;
+    self.presentationLayer.masksToBounds=(radius>0.0);
+    self.previewBackdropLayer.hidden=NSIsEmptyRect(self.customPresentationRect);
+    if(!NSIsEmptyRect(self.customPresentationRect)) {
+        self.previewBackdropLayer.frame=self.customPresentationRect;
+        self.previewBackdropLayer.cornerRadius=radius;
+        self.previewBackdropLayer.masksToBounds=(radius>0.0);
+    }
+    [CATransaction commit];
+}
+- (void)setCustomPresentationRect:(NSRect)customPresentationRect {
+    if(NSEqualRects(_customPresentationRect,customPresentationRect))return;
+    _customPresentationRect=customPresentationRect;
+    [self syncPresentationLayerAppearance];
+    [self layout];
+    if(NSIsEmptyRect(customPresentationRect)&&!self.customPresentationTransitionActive) {
+        [self reapplyScalingIfIdle];
+    }
+}
+- (void)setCustomPresentationCornerRadius:(CGFloat)customPresentationCornerRadius {
+    CGFloat clamped=MAX(0.0,customPresentationCornerRadius);
+    if(fabs(_customPresentationCornerRadius-clamped)<0.01)return;
+    _customPresentationCornerRadius=clamped;
+    if(!self.customPresentationTransitionActive)[self syncPresentationLayerAppearance];
+}
+- (void)animateCustomPresentationRect:(NSRect)targetRect
+                         cornerRadius:(CGFloat)cornerRadius
+                             duration:(NSTimeInterval)duration
+                           completion:(nullable void (^)(void))completion {
+    NSAssert(NSThread.isMainThread,@"Presentation animation is main-thread owned");
+    CGFloat clampedRadius=MAX(0.0,cornerRadius);
+    self.presentationTransitionGeneration++;
+    NSUInteger gen=self.presentationTransitionGeneration;
+    if(duration<=0.001) {
+        self.customPresentationTransitionActive=NO;
+        _customPresentationRect=targetRect;
+        _customPresentationCornerRadius=clampedRadius;
+        [self syncPresentationLayerAppearance];
+        [self layout];
+        if(NSIsEmptyRect(targetRect))[self reapplyScalingIfIdle];
+        if(completion)completion();
+        return;
+    }
+    self.customPresentationTransitionActive=YES;
+    _customPresentationRect=targetRect;
+    _customPresentationCornerRadius=clampedRadius;
+    CGRect targetContainer=!NSIsEmptyRect(targetRect)?targetRect:self.bounds;
+    CGRect targetFrame=[self presentationFrameForContainerRect:targetContainer];
+    [CATransaction begin];[CATransaction setDisableActions:YES];
+    self.layer.backgroundColor=NSColor.clearColor.CGColor;
+    self.presentationLayer.magnificationFilter=kCAFilterLinear;
+    self.presentationLayer.minificationFilter=kCAFilterLinear;
+    self.presentationLayer.masksToBounds=(clampedRadius>0.0||self.presentationLayer.cornerRadius>0.0);
+    [CATransaction commit];
+    __weak VIMMetalView *weakSelf=self;
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:duration];
+    [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
+    [CATransaction setCompletionBlock:^{
+        VIMMetalView *strongSelf=weakSelf;
+        if(!strongSelf||strongSelf.presentationTransitionGeneration!=gen)return;
+        strongSelf.customPresentationTransitionActive=NO;
+        [strongSelf syncPresentationLayerAppearance];
+        [strongSelf layout];
+        if(NSIsEmptyRect(strongSelf.customPresentationRect))[strongSelf reapplyScalingIfIdle];
+        if(completion)completion();
+    }];
+    self.presentationLayer.frame=targetFrame;
+    self.presentationLayer.cornerRadius=clampedRadius;
+    self.previewBackdropLayer.hidden=NO;
+    self.previewBackdropLayer.frame=targetContainer;
+    self.previewBackdropLayer.cornerRadius=clampedRadius;
+    [CATransaction commit];
+}
+- (void)sampleVisualHashWithCompletion:(void (^)(uint64_t hash, BOOL valid))completion {
+    NSAssert(NSThread.isMainThread,@"Visual hash sampling is main-thread owned");
+    if(!completion)return;
+    if(self.displaySleeping||![self isWindowVisiblyPresented]) {
+        completion(0,NO);
+        return;
+    }
+    static const NSUInteger kW=64,kH=36,kBytesPerRow=256;
+    // Fast CPU shared-framebuffer path (WinPE/OOBE VGA & software scanout):
+    // 64x36 point samples (<15us) detect single-digit WinPE progress updates with
+    // zero GPU commands and zero CAMetalDrawable reuse.
+    id<MTLTexture> tex=self.lastGuestTexture;
+    if(!tex) {
+        NSUInteger fw=self.lastCpuFrameWidth,fh=self.lastCpuFrameHeight,fs=self.lastCpuFrameStride;
+        if(!self.frameBuffer||fw==0||fh==0||fs<fw*4||(uint64_t)fs*(uint64_t)fh>self.frameBuffer.length) {
+            completion(0,NO);
+            return;
+        }
+        uint64_t hash=UINT64_C(1469598103934665603)^((uint64_t)fw)^((uint64_t)fh<<32);
+        const uint8_t *base=(const uint8_t *)self.frameBuffer.contents;
+        for(NSUInteger y=0;y<kH;y++) {
+            NSUInteger py=((y*2+1)*fh)/(kH*2);
+            if(py>=fh)py=fh-1;
+            const uint8_t *row=base+py*fs;
+            for(NSUInteger x=0;x<kW;x++) {
+                NSUInteger px=((x*2+1)*fw)/(kW*2);
+                if(px>=fw)px=fw-1;
+                uint32_t b=row[px*4+0],g=row[px*4+1],r=row[px*4+2];
+                uint8_t luma6=(uint8_t)((r*77U+g*150U+b*29U)>>10);
+                hash=(hash^luma6)*UINT64_C(1099511628211);
+            }
+        }
+        completion(hash,YES);
+        return;
+    }
+    // GPU IOSurface texture path (VirtIO-GPU 3D): sample retained guest texture
+    // (never a recycled CAMetalDrawable texture) into a tiny 64x36 target.
+    if(self.lumaSampleInFlight||!self.device||!self.queue||!self.lumaSamplePipeline||
+       tex.width==0||tex.height==0||(tex.usage&MTLTextureUsageShaderRead)==0) {
+        completion(0,NO);
+        return;
+    }
+    if(!self.lumaSampleTexture) {
+        MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:kW height:kH mipmapped:NO];
+        td.storageMode=MTLStorageModePrivate;
+        td.usage=MTLTextureUsageRenderTarget;
+        self.lumaSampleTexture=[self.device newTextureWithDescriptor:td];
+    }
+    if(!self.lumaSampleBuffer) {
+        self.lumaSampleBuffer=[self.device newBufferWithLength:kBytesPerRow*kH options:MTLResourceStorageModeShared];
+    }
+    if(!self.lumaSampleTexture||!self.lumaSampleBuffer) {
+        completion(0,NO);
+        return;
+    }
+    id<MTLCommandBuffer> command=[self.queue commandBuffer];
+    MTLRenderPassDescriptor *rpd=[MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture=self.lumaSampleTexture;
+    rpd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction=MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:rpd];
+    if(!command||!enc) { completion(0,NO); return; }
+    [enc setRenderPipelineState:self.lumaSamplePipeline];
+    [enc setFragmentTexture:tex atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
+    if(!blit) { completion(0,NO); return; }
+    [blit copyFromTexture:self.lumaSampleTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+               sourceSize:MTLSizeMake(kW,kH,1) toBuffer:self.lumaSampleBuffer destinationOffset:0
+       destinationBytesPerRow:kBytesPerRow destinationBytesPerImage:kBytesPerRow*kH];
+    [blit endEncoding];
+    self.lumaSampleInFlight=YES;
+    NSUInteger epoch=self.displayEpoch;
+    NSUInteger texW=tex.width,texH=tex.height;
+    id<MTLBuffer> buf=self.lumaSampleBuffer;
+    __weak VIMMetalView *weakSelf=self;
+    [command addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        BOOL ok=(finished.status==MTLCommandBufferStatusCompleted);
+        uint64_t hash=0;
+        if(ok) {
+            hash=UINT64_C(1469598103934665603)^((uint64_t)texW)^((uint64_t)texH<<32);
+            const uint8_t *base=(const uint8_t *)buf.contents;
+            for(NSUInteger y=0;y<kH;y++) {
+                const uint8_t *row=base+y*kBytesPerRow;
+                for(NSUInteger x=0;x<kW;x++) {
+                    uint32_t b=row[x*4+0],g=row[x*4+1],r=row[x*4+2];
+                    uint8_t luma6=(uint8_t)((r*77U+g*150U+b*29U)>>10);
+                    hash=(hash^luma6)*UINT64_C(1099511628211);
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            VIMMetalView *strongSelf=weakSelf;
+            if(strongSelf)strongSelf.lumaSampleInFlight=NO;
+            BOOL valid=ok&&strongSelf&&epoch==strongSelf.displayEpoch&&!strongSelf.displaySleeping;
+            completion(valid?hash:0,valid);
+        });
+    }];
+    [command commit];
+}
+- (void)layout {
+    [super layout];
+    CGRect container = !NSIsEmptyRect(self.customPresentationRect) ? self.customPresentationRect : self.bounds;
+    CGRect content = [self presentationFrameForContainerRect:container];
+    if(!NSIsEmptyRect(self.customPresentationRect) && !self.customPresentationTransitionActive) {
+        if(!CGRectEqualToRect(self.previewBackdropLayer.frame,self.customPresentationRect) || self.previewBackdropLayer.hidden) {
+            [CATransaction begin]; [CATransaction setDisableActions:YES];
+            self.previewBackdropLayer.hidden=NO;
+            self.previewBackdropLayer.frame=self.customPresentationRect;
+            [CATransaction commit];
+        }
     }
     if(!CGRectEqualToRect(self.presentationLayer.frame,content)) {
         [CATransaction begin]; [CATransaction setDisableActions:YES];
@@ -2011,11 +2270,7 @@ static void VIMRawMouseUnregisterCount(void) {
 - (void)setScalingFilter:(VIMMetalScalingFilter)scalingFilter {
     BOOL changed=(_scalingFilter!=scalingFilter);
     _scalingFilter=scalingFilter;
-    [CATransaction begin];[CATransaction setDisableActions:YES];
-    NSString *filter=(scalingFilter==VIMMetalScalingFilterNearest)?kCAFilterNearest:kCAFilterLinear;
-    self.presentationLayer.magnificationFilter=filter;
-    self.presentationLayer.minificationFilter=filter;
-    [CATransaction commit];
+    [self syncPresentationLayerAppearance];
     if(scalingFilter!=VIMMetalScalingFilterMetalFX) {
         self.spatialScaler=nil;self.spatialOutputTexture=nil;
         self.spatialInputWidth=self.spatialInputHeight=self.spatialOutputWidth=self.spatialOutputHeight=0;
@@ -2026,7 +2281,7 @@ static void VIMRawMouseUnregisterCount(void) {
     if(scalingFilter!=VIMMetalScalingFilterMetalFX && scalingFilter!=VIMMetalScalingFilterFSR1) {
         self.spatialInputTexture=nil;
     }
-    if(changed)[self reapplyScalingIfIdle];
+    if(changed&&![self usesNativeLinearCustomPresentation])[self reapplyScalingIfIdle];
 }
 - (void)setMetalFXSharpness:(float)metalFXSharpness {
     float clamped=MAX(0.0f,MIN(1.0f,metalFXSharpness));
@@ -2159,11 +2414,12 @@ static void VIMRawMouseUnregisterCount(void) {
     [self layout];
     NSUInteger drawableW=width,drawableH=height;
     BOOL liveResizing=self.inLiveResize||self.window.inLiveResize;
-    // Never churn CAMetalLayer.drawableSize during live border dragging:
-    // reallocating the 3-buffer IOSurface swapchain every mouse-move stalls
-    // AppKit and WindowServer. CoreAnimation scales the fixed swapchain in
-    // hardware at 120Hz until live resize finishes.
-    if(!liveResizing) {
+    BOOL forceLinearNative=[self usesNativeLinearCustomPresentation];
+    // Never churn CAMetalLayer.drawableSize during live border dragging or
+    // Express Install preview/expand animation: reallocating the 3-buffer
+    // IOSurface swapchain stalls AppKit and WindowServer. CoreAnimation scales
+    // the fixed native swapchain smoothly in hardware.
+    if(!liveResizing && !forceLinearNative) {
         CGFloat backingScale=self.window.backingScaleFactor>0?self.window.backingScaleFactor:1.0;
         NSUInteger backingW=(NSUInteger)llround(self.presentationLayer.frame.size.width*backingScale);
         NSUInteger backingH=(NSUInteger)llround(self.presentationLayer.frame.size.height*backingScale);
@@ -2261,8 +2517,9 @@ static void VIMRawMouseUnregisterCount(void) {
     id<MTLTexture> guestTexture=nil;
     BOOL usedMetalFX=NO;
     BOOL usedFSR1=NO;
+    VIMMetalScalingFilter effectiveFilter=[self usesNativeLinearCustomPresentation]?VIMMetalScalingFilterLinear:self.scalingFilter;
 #if VIM_HAS_METALFX
-    if(self.scalingFilter==VIMMetalScalingFilterMetalFX && (drawableW!=width || drawableH!=height)) {
+    if(effectiveFilter==VIMMetalScalingFilterMetalFX && (drawableW!=width || drawableH!=height)) {
         if(@available(macOS 13.0,*)) {
             id<MTLFXSpatialScaler> scaler=[self spatialScalerForInputWidth:width height:height outputWidth:drawableW height:drawableH];
             if(scaler) {
@@ -2348,7 +2605,7 @@ static void VIMRawMouseUnregisterCount(void) {
 #endif
     if(usedMetalFX) {
         // Encoded above via MetalFX Spatial Scaler.
-    } else if(self.scalingFilter==VIMMetalScalingFilterFSR1 && self.fsrEasuPipeline &&
+    } else if(effectiveFilter==VIMMetalScalingFilterFSR1 && self.fsrEasuPipeline &&
               ((drawableW!=width || drawableH!=height) || (self.fsrRcasPipeline && self.fsrSharpness>0.001f))) {
         id<MTLTexture> fsrInput=nil;
         if(sourceTexture && (sourceTexture.usage & MTLTextureUsageShaderRead)) {
@@ -2425,7 +2682,7 @@ static void VIMRawMouseUnregisterCount(void) {
             [rcasEnc endEncoding];
         }
         usedFSR1=YES;
-    } else if(self.scalingFilter==VIMMetalScalingFilterNearest && self.nearestPipeline && (drawableW!=width || drawableH!=height)) {
+    } else if(effectiveFilter==VIMMetalScalingFilterNearest && self.nearestPipeline && (drawableW!=width || drawableH!=height)) {
         if(sourceTexture) {
             guestTexture=sourceTexture;
         } else {
@@ -2558,7 +2815,10 @@ static void VIMRawMouseUnregisterCount(void) {
                 fingerprint.gpuReady=YES;[self resolveFingerprint:fingerprint];}
             self.frameInFlight = NO;
             BOOL current=finished.status==MTLCommandBufferStatusCompleted&&epoch==self.displayEpoch&&!self.displaySleeping;
-            if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;self.lastFrameUsedMetalFX=usedMetalFX;self.lastFrameUsedFSR1=usedFSR1;self.lastFrameDirectSurface=(sourceTexture!=nil);self.presentationLayer.hidden=NO;
+            if(current){self.lastPresentedTexture=presentedTexture;self.lastGuestTexture=guestTexture;
+                if(!sourceTexture){self.lastCpuFrameWidth=width;self.lastCpuFrameHeight=height;self.lastCpuFrameStride=stride;}
+                else{self.lastCpuFrameWidth=self.lastCpuFrameHeight=self.lastCpuFrameStride=0;}
+                self.lastFrameUsedMetalFX=usedMetalFX;self.lastFrameUsedFSR1=usedFSR1;self.lastFrameDirectSurface=(sourceTexture!=nil);self.presentationLayer.hidden=NO;
                 [self recordCompletedFrameAt:CACurrentMediaTime()];}
             // Explicit developer diagnostic only. Snapshot our own shared frame
             // after successful GPU presentation, before returning its ownership.

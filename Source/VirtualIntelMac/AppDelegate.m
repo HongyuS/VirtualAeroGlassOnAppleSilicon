@@ -53,7 +53,28 @@
 }
 @end
 
-@interface AppDelegate () <NSTableViewDataSource, NSTableViewDelegate>
+@interface VIMLibraryFolderTableView : NSTableView
+@property (copy, nullable) void (^deleteKeyHandler)(void);
+@end
+@implementation VIMLibraryFolderTableView
+- (void)keyDown:(NSEvent *)event {
+    NSString *chars = event.charactersIgnoringModifiers;
+    if (chars.length == 1) {
+        unichar ch = [chars characterAtIndex:0];
+        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        BOOL allowedMods = (mods == 0 || mods == NSEventModifierFlagCommand || mods == NSEventModifierFlagFunction);
+        if (allowedMods && (ch == NSDeleteCharacter || ch == NSBackspaceCharacter || ch == NSDeleteFunctionKey)) {
+            if (self.selectedRow >= 0 && self.deleteKeyHandler) {
+                self.deleteKeyHandler();
+                return;
+            }
+        }
+    }
+    [super keyDown:event];
+}
+@end
+
+@interface AppDelegate () <NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate>
 
 @property (strong) IBOutlet NSWindow *window;
 @property (strong) VIMUpdateChecker *updateChecker;
@@ -61,7 +82,8 @@
 @property (strong) VIMLibraryViewController *libraryController;
 @property (strong) NSWindow *settingsWindow;
 @property (strong) NSPopUpButton *libraryLocationPopup;
-@property (strong) NSTableView *libraryTable;
+@property (strong) VIMLibraryFolderTableView *libraryTable;
+@property (strong) NSMenu *libraryTableContextMenu;
 @property (strong) NSArray<NSURL *> *libraryURLs;
 @property (strong) NSButton *removeLibraryButton;
 @property (strong) NSButton *defaultLibraryButton;
@@ -499,7 +521,7 @@
     icon.size=NSMakeSize(16,16);
     NSImageView *iconView=[NSImageView imageViewWithImage:icon];
     [iconView.widthAnchor constraintEqualToConstant:16].active=YES;[iconView.heightAnchor constraintEqualToConstant:16].active=YES;
-    NSTextField *pathLabel=[NSTextField labelWithString:url.path];
+    NSTextField *pathLabel=[NSTextField labelWithString:url.path.stringByAbbreviatingWithTildeInPath];
     pathLabel.font=[NSFont systemFontOfSize:12];pathLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;
     pathLabel.textColor=connected?NSColor.labelColor:NSColor.secondaryLabelColor;
     [pathLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -522,6 +544,41 @@
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
     if(notification.object==self.libraryTable)[self updateLibraryLocationButtons];
 }
+- (void)doubleClickLibraryFolder:(id)sender {
+    (void)sender;
+    NSInteger row=self.libraryTable.clickedRow;
+    if(row<0||row>=(NSInteger)self.libraryURLs.count)return;
+    NSURL *url=self.libraryURLs[(NSUInteger)row];
+    if([NSFileManager.defaultManager fileExistsAtPath:url.path]) {
+        [NSWorkspace.sharedWorkspace openURL:url];
+    }
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if(menu!=self.libraryTableContextMenu)return;
+    [menu removeAllItems];
+    NSInteger clicked=self.libraryTable.clickedRow;
+    if(clicked<0||clicked>=(NSInteger)self.libraryURLs.count)return;
+    if(self.libraryTable.selectedRow!=clicked) {
+        [self.libraryTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)clicked] byExtendingSelection:NO];
+    }
+    NSURL *url=self.libraryURLs[(NSUInteger)clicked];
+    BOOL isDefault=[url.path isEqual:VIMLibraryLocation.currentURL.path];
+    BOOL connected=[NSFileManager.defaultManager fileExistsAtPath:url.path];
+
+    NSMenuItem *revealItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") action:@selector(revealLibrary:) keyEquivalent:@""];
+    revealItem.target=self;revealItem.enabled=connected;
+    [menu addItem:revealItem];
+
+    NSMenuItem *defaultItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"app.set-as-default", @"Set as Default") action:@selector(setDefaultLibraryFolder:) keyEquivalent:@""];
+    defaultItem.target=self;defaultItem.enabled=!isDefault&&connected;
+    [menu addItem:defaultItem];
+
+    [menu addItem:NSMenuItem.separatorItem];
+
+    NSMenuItem *removeItem=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"ui.remove", @"Remove") action:@selector(removeLibraryFolder:) keyEquivalent:@""];
+    removeItem.target=self;removeItem.enabled=self.libraryURLs.count>1;
+    [menu addItem:removeItem];
+}
 - (void)showSettings:(id)sender {
     if(!self.settingsWindow) {
         BOOL multipleLibraries=VIMMultipleLibrariesEnabled();
@@ -534,11 +591,21 @@
         NSViewController *general=[NSViewController new];general.view=[[VIMSettingsPage alloc] initWithFrame:NSMakeRect(0,0,640,generalHeight)];
         NSArray<NSView *> *libraryControls;
         if(multipleLibraries) {
-            self.libraryTable=[NSTableView new];
+            self.libraryTable=[VIMLibraryFolderTableView new];
             self.libraryTable.headerView=nil;self.libraryTable.rowHeight=24;
             self.libraryTable.allowsEmptySelection=NO;self.libraryTable.allowsMultipleSelection=NO;
             self.libraryTable.usesAlternatingRowBackgroundColors=YES;
             self.libraryTable.dataSource=self;self.libraryTable.delegate=self;
+            self.libraryTable.target=self;self.libraryTable.doubleAction=@selector(doubleClickLibraryFolder:);
+            __weak AppDelegate *weakSelf=self;
+            self.libraryTable.deleteKeyHandler=^{
+                AppDelegate *s=weakSelf;
+                if(s&&s.removeLibraryButton.enabled)[s removeLibraryFolder:nil];
+            };
+            self.libraryTableContextMenu=[NSMenu new];
+            self.libraryTableContextMenu.autoenablesItems=NO;
+            self.libraryTableContextMenu.delegate=self;
+            self.libraryTable.menu=self.libraryTableContextMenu;
             self.libraryTable.accessibilityLabel=VIMLocalized(@"app.virtual-macs-folders", @"Virtual Machines folders");
             NSTableColumn *col=[[NSTableColumn alloc] initWithIdentifier:@"Library"];col.width=384;
             [self.libraryTable addTableColumn:col];
@@ -643,10 +710,10 @@
             AppDelegate *s=weakSelf;
             if(!s||!s.windowsUpdatesCacheLabel)return;
             if(fileCount==0) {
-                s.windowsUpdatesCacheLabel.stringValue=VIMLocalized(@"app.windows-updates-cache.empty", @"No cached updates (0 bytes). Windows 7 updates are saved here for offline reuse and excluded from Time Machine.");
+                s.windowsUpdatesCacheLabel.stringValue=VIMLocalized(@"app.windows-updates-cache.empty", @"No cached Windows updates.");
             } else {
                 NSString *sizeStr=[NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
-                s.windowsUpdatesCacheLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"app.windows-updates-cache.summary", @"%lu cached update file(s) (%@) — ready for offline setup, excluded from Time Machine."), (unsigned long)fileCount, sizeStr];
+                s.windowsUpdatesCacheLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"app.windows-updates-cache.summary", @"%lu cached update files (%@)"), (unsigned long)fileCount, sizeStr];
             }
             s.clearWindowsUpdatesCacheButton.enabled=(fileCount>0);
         });
@@ -661,7 +728,7 @@
     (void)sender;
     NSAlert *alert=[NSAlert new];
     alert.messageText=VIMLocalized(@"app.windows-updates-cache.clear-title", @"Clear Windows Updates Cache?");
-    alert.informativeText=VIMLocalized(@"app.windows-updates-cache.clear-detail", @"Saved Windows 7 update files will be removed from this Mac. They can be downloaded again automatically whenever needed.");
+    alert.informativeText=VIMLocalized(@"app.windows-updates-cache.clear-detail", @"Saved Windows update files will be removed from this Mac. They can be downloaded again automatically whenever needed.");
     [alert addButtonWithTitle:VIMLocalized(@"app.windows-updates-cache.clear-confirm", @"Clear Cache")];
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     __weak AppDelegate *weakSelf=self;

@@ -50,6 +50,28 @@ NS_ASSUME_NONNULL_BEGIN
 /// Whether the connected guest agent reports Dev Harness RPCs enabled
 /// (`devRpcEnabled` in `hello` / `status` JSON).
 @property(nonatomic, readonly) BOOL guestDevRpcEnabled;
+/// YES when the connected guest agent supports structured Express Install telemetry (`expressTelemetry`).
+@property(nonatomic, readonly) BOOL guestExpressTelemetry;
+/// Latest Express Install phase reported in resident `hello`/`status` (`expressPhase`), or nil.
+@property(nonatomic, readonly, copy, nullable) NSString *guestExpressPhase;
+/// Latest Express Install substatus detail reported in resident `hello`/`status` (`expressDetail`), or nil.
+@property(nonatomic, readonly, copy, nullable) NSString *guestExpressDetail;
+/// 1-based current step within the active Express phase (`expressStep`, 0 if unreported).
+@property(nonatomic, readonly) NSInteger guestExpressStep;
+/// Total steps within the active Express phase (`expressTotalSteps`, 0 if unreported).
+@property(nonatomic, readonly) NSInteger guestExpressTotalSteps;
+/// YES once guest `C:\vag\express-complete.txt` exists (`expressComplete`).
+@property(nonatomic, readonly) BOOL guestExpressComplete;
+/// Non-empty Express error string reported by guest (`expressError`), or nil.
+@property(nonatomic, readonly, copy, nullable) NSString *guestExpressError;
+/// Whether the guest Windows edition/build supports Aero Glass (`aeroSupported`).
+@property(nonatomic, readonly) BOOL guestAeroSupported;
+/// Whether DWM Aero Glass composition is currently enabled (`aeroEnabled`).
+@property(nonatomic, readonly) BOOL guestAeroEnabled;
+/// Aero setup status string (`"enabled"`, `"unavailable"`, `"skipped"`, `"pending"`), or nil.
+@property(nonatomic, readonly, copy, nullable) NSString *guestAeroStatus;
+/// Whether the interactive Windows desktop (`explorer.exe`) is ready (`desktopReady`).
+@property(nonatomic, readonly) BOOL guestDesktopReady;
 
 /// Host-side security gate for Dev Harness RPCs (`executeDevCommand:`,
 /// `stageHTTPURL:`, `queryEventLog:`, `installDriverINF:`). Defaults to NO and
@@ -73,6 +95,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) void (^onClockSynced)(BOOL ok, int64_t driftMs, NSString *_Nullable errorMessage);
 /// Called on the main thread when the guest updates LogPixels DPI.
 @property(nonatomic, copy, nullable) void (^onDPIUpdated)(NSInteger dpi, BOOL signOutRequired);
+/// Called on the main thread when a one-shot or resident `{"type":"express-event",...}` arrives over COM2.
+/// Receiving an `express-event` does NOT set `connected = YES`.
+@property(nonatomic, copy, nullable) void (^onExpressEvent)(NSDictionary<NSString *, id> *event);
 
 - (BOOL)startWithSocketPath:(NSString *)path error:(NSError **)error;
 - (void)stop;
