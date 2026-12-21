@@ -886,8 +886,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSUInteger bootMenuKeyTicks;
 @property NSTimer *clockSyncTimer;
 @property BOOL windowsAgentWasConnected;
-@property BOOL windowsDesktopReadyResizeReasserted;
-@property(nonatomic, strong, nullable) NSTimer *windowsDesktopReadyResizeVerifyTimer;
 @property BOOL hadKeyFocusForClipboard;
 @property NSTimeInterval lastFocusLostUptime;
 @property NSUInteger windowsSharesRetryCount;
@@ -6787,9 +6785,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSDictionary *settings=self.machine.editableConfiguration;
     self.clipboardSharingEnabled=!settings[@"ClipboardEnabled"]||[settings[@"ClipboardEnabled"] isEqual:@YES];
     self.windowsAgentWasConnected=NO;
-    self.windowsDesktopReadyResizeReasserted=NO;
-    [self.windowsDesktopReadyResizeVerifyTimer invalidate];
-    self.windowsDesktopReadyResizeVerifyTimer=nil;
     VIMWindowsGuestAgent *agent=[VIMWindowsGuestAgent new];
     agent.devRpcAllowed=(self.diagnosticDirectory.length>0);
     self.windowsAgent=agent;
@@ -6826,11 +6821,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         BOOL wasConnected=s.windowsAgentWasConnected;
         BOOL nowConnected=s.windowsAgent.isConnected;
         s.windowsAgentWasConnected=nowConnected;
-        if(!nowConnected) {
-            s.windowsDesktopReadyResizeReasserted=NO;
-            [s.windowsDesktopReadyResizeVerifyTimer invalidate];
-            s.windowsDesktopReadyResizeVerifyTimer=nil;
-        }
         s.guestIPAddresses=s.windowsAgent.guestIPAddresses;
         [s refreshGuestStatus];
         [NSNotificationCenter.defaultCenter postNotificationName:@"VIMNetworkChanged" object:s.machine];
@@ -6842,7 +6832,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(s.windowsInstallerWasRunning&&!installerRunning) {
                 s.guestToolsISOMountedThisBoot=NO;
                 s.windowsToolsUpdateChecked=NO;
-                s.windowsDesktopReadyResizeReasserted=NO;
             }
             s.windowsInstallerWasRunning=installerRunning;
             [s persistWindowsGuestToolsStatus];
@@ -6914,9 +6903,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 }];
             }
             if(!s.expressState.isActive) {
-                if(!installerRunning&&s.windowsAgent.guestDesktopReady) {
-                    [s reassertWindowsNeptuneResizeAfterDesktopReadyIfNeeded];
-                }
                 [s syncWindowsGuestDPIIfNeeded];
                 [s applyDeferredWindowsModernHTTPSCheck];
             }
@@ -8958,9 +8944,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.lastPersistedGuestToolsSnapshot=nil;
     self.windowsInstallerEjectPrompted=NO;
     self.windowsAgentWasConnected=NO;
-    self.windowsDesktopReadyResizeReasserted=NO;
-    [self.windowsDesktopReadyResizeVerifyTimer invalidate];
-    self.windowsDesktopReadyResizeVerifyTimer=nil;
     self.hadKeyFocusForClipboard=NO;self.lastFocusLostUptime=0;
     self.windowsDPISyncInFlight=NO;self.lastRequestedWindowsDPI=0;
     self.windowsTLSFixInFlight=NO;self.windowsTLSFixAttempted=NO;
@@ -9711,47 +9694,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [session.windowsAgent sendSetDisplayModeWidth:(NSInteger)pixels.width height:(NSInteger)pixels.height bpp:32];
         }
     }];
-}
-- (BOOL)windowsGuestDisplayMatchesTargetSize {
-    if(!self.displayView)return NO;
-    NSDictionary *diag=[self.displayView frameDiagnostics];
-    NSUInteger gw=[diag[@"PixelWidth"] unsignedIntegerValue];
-    NSUInteger gh=[diag[@"PixelHeight"] unsignedIntegerValue];
-    NSSize target=self.lastRequestedSize;
-    if(gw==0||gh==0||target.width<=0||target.height<=0)return NO;
-    return fabs((double)gw-target.width)<=4.0&&fabs((double)gh-target.height)<=4.0;
-}
-- (void)scheduleWindowsNeptuneResizeVerifyWithRemainingDelays:(NSArray<NSNumber *> *)delays {
-    [self.windowsDesktopReadyResizeVerifyTimer invalidate];
-    self.windowsDesktopReadyResizeVerifyTimer=nil;
-    if(!delays.count)return;
-    NSTimeInterval interval=delays.firstObject.doubleValue;
-    NSArray<NSNumber *> *nextDelays=(delays.count>1)?[delays subarrayWithRange:NSMakeRange(1,delays.count-1)]:@[];
-    __weak VIMSession *weakSelf=self;
-    self.windowsDesktopReadyResizeVerifyTimer=[NSTimer scheduledTimerWithTimeInterval:interval repeats:NO block:^(NSTimer *timer){
-        (void)timer;
-        VIMSession *live=weakSelf;
-        if(!live)return;
-        live.windowsDesktopReadyResizeVerifyTimer=nil;
-        if(!live.task.running||!live.windowsAgent.isConnected||!live.dynamicResolutionEnabled)return;
-        if(![live.launchedWindowsGPU isEqual:@"neptune"])return;
-        if([live windowsGuestDisplayMatchesTargetSize])return;
-        live.lastRequestedSize=NSZeroSize;
-        [live scheduleResize];
-        [live scheduleWindowsNeptuneResizeVerifyWithRemainingDelays:nextDelays];
-    }];
-}
-- (void)reassertWindowsNeptuneResizeAfterDesktopReadyIfNeeded {
-    if(!self.task.running||!self.machine.windowsGuest)return;
-    if(![self.launchedWindowsGPU isEqual:@"neptune"]||!self.dynamicResolutionEnabled)return;
-    if(self.windowsDesktopReadyResizeReasserted)return;
-    self.windowsDesktopReadyResizeReasserted=YES;
-    if([self windowsGuestDisplayMatchesTargetSize])return;
-    self.lastRequestedSize=NSZeroSize;
-    [self scheduleResize];
-    // Verify at +2.5s and +6.0s total (2.5 + 3.5) in case Session-1 viogpuap.exe
-    // starts a few seconds after Explorer reports DesktopReady; stops immediately on match.
-    [self scheduleWindowsNeptuneResizeVerifyWithRemainingDelays:@[@2.5,@3.5]];
 }
 
 #pragma mark - Windows Express Install UX
@@ -10518,9 +10460,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.expressState saveWithError:nil];
     [self refreshExpressOverlayUI];
 
-    self.windowsDesktopReadyResizeReasserted=NO;
-    [self.windowsDesktopReadyResizeVerifyTimer invalidate];
-    self.windowsDesktopReadyResizeVerifyTimer=nil;
     if([self.launchedWindowsGPU isEqual:@"neptune"]&&self.dynamicResolutionEnabled) {
         self.lastRequestedSize=NSZeroSize;
         [self scheduleResize];
@@ -10564,7 +10503,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             void (^postReveal)(void)=^{
                 VIMSession *post=weakSelf;
                 if(!post||!post.task.running)return;
-                [post reassertWindowsNeptuneResizeAfterDesktopReadyIfNeeded];
                 [post runDeferredPostReadyHostMaintenanceDidEjectInstallerISO:didEjectInstallerISO];
             };
 

@@ -262,6 +262,157 @@ index ccc9bed..b709b66 100644
      cmd->resource_id = res_id;
  
      vbuf->complete_cb = complete_cb;
+diff --git a/shared/pipe.cpp b/shared/pipe.cpp
+index 25c29a6..891e240 100644
+--- a/shared/pipe.cpp
++++ b/shared/pipe.cpp
+@@ -2,7 +2,7 @@
+ #include "log.h"
+ 
+ PipeServer::PipeServer(const std::wstring &sName)
+-    : m_sPipeName(sName), m_hPipe(INVALID_HANDLE_VALUE), m_hThread(NULL), m_buffer(NULL)
++    : m_sPipeName(sName), m_hPipe(INVALID_HANDLE_VALUE), m_hThread(NULL), m_buffer(NULL), m_bClosing(0)
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+     m_buffer = new wchar_t[DATA_BUFFER_LENGTH];
+@@ -11,6 +11,7 @@ PipeServer::PipeServer(const std::wstring &sName)
+ PipeServer::~PipeServer(void)
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
++    Close();
+     delete[] m_buffer;
+     m_buffer = NULL;
+ }
+@@ -54,11 +55,14 @@ bool PipeServer::Init()
+         return false;
+     }
+ 
++    ::InterlockedExchange(&m_bClosing, 0);
+     m_hThread = ::CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)ServerThread, (LPVOID)this, 0, NULL);
+ 
+     if (NULL == m_hThread)
+     {
+         PrintMessage(L"CreateThread failed with error 0x%x\n", GetLastError());
++        ::CloseHandle(m_hPipe);
++        m_hPipe = INVALID_HANDLE_VALUE;
+         return false;
+     }
+     return true;
+@@ -68,8 +72,15 @@ void PipeServer::Run()
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    WaitForClient();
+-    while (Read())
++    if (::InterlockedCompareExchange(&m_bClosing, 0, 0) != 0)
++    {
++        return;
++    }
++    if (!WaitForClient() || ::InterlockedCompareExchange(&m_bClosing, 0, 0) != 0)
++    {
++        return;
++    }
++    while (::InterlockedCompareExchange(&m_bClosing, 0, 0) == 0 && Read())
+     {
+         std::wstring command;
+         GetData(command);
+@@ -115,12 +126,57 @@ void PipeServer::Close()
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    ::FlushFileBuffers(m_hPipe);
+-    ::DisconnectNamedPipe(m_hPipe);
+-    ::CloseHandle(m_hPipe);
+-    m_hPipe = INVALID_HANDLE_VALUE;
+-    ::CloseHandle(m_hThread);
+-    m_hThread = NULL;
++    ::InterlockedExchange(&m_bClosing, 1);
++
++    if (m_hPipe != INVALID_HANDLE_VALUE && m_hThread != NULL &&
++        ::WaitForSingleObject(m_hThread, 0) == WAIT_TIMEOUT)
++    {
++        // Wake a synchronous ConnectNamedPipe call without blocking if a client is already attached.
++        HANDLE hWake = ::CreateFile(m_sPipeName.c_str(),
++                                    GENERIC_READ | GENERIC_WRITE,
++                                    0,
++                                    NULL,
++                                    OPEN_EXISTING,
++                                    0,
++                                    NULL);
++        if (hWake != INVALID_HANDLE_VALUE)
++        {
++            ::CloseHandle(hWake);
++        }
++        ::DisconnectNamedPipe(m_hPipe);
++    }
++
++    if (m_hThread != NULL)
++    {
++        if (::WaitForSingleObject(m_hThread, 2000) == WAIT_TIMEOUT)
++        {
++            HANDLE hWake2 = ::CreateFile(m_sPipeName.c_str(),
++                                         GENERIC_READ | GENERIC_WRITE,
++                                         0,
++                                         NULL,
++                                         OPEN_EXISTING,
++                                         0,
++                                         NULL);
++            if (hWake2 != INVALID_HANDLE_VALUE)
++            {
++                ::CloseHandle(hWake2);
++            }
++            if (m_hPipe != INVALID_HANDLE_VALUE)
++            {
++                ::DisconnectNamedPipe(m_hPipe);
++            }
++            ::WaitForSingleObject(m_hThread, 1000);
++        }
++        ::CloseHandle(m_hThread);
++        m_hThread = NULL;
++    }
++
++    if (m_hPipe != INVALID_HANDLE_VALUE)
++    {
++        ::DisconnectNamedPipe(m_hPipe);
++        ::CloseHandle(m_hPipe);
++        m_hPipe = INVALID_HANDLE_VALUE;
++    }
+ }
+ 
+ bool PipeServer::Read()
+@@ -281,12 +337,16 @@ void PipeClient::Close()
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+-    ::FlushFileBuffers(m_hPipe);
+-    ::DisconnectNamedPipe(m_hPipe);
+-    ::CloseHandle(m_hPipe);
+-    m_hPipe = INVALID_HANDLE_VALUE;
+-    ::CloseHandle(m_hThread);
+-    m_hThread = NULL;
++    if (m_hPipe != INVALID_HANDLE_VALUE)
++    {
++        ::CloseHandle(m_hPipe);
++        m_hPipe = INVALID_HANDLE_VALUE;
++    }
++    if (m_hThread != NULL)
++    {
++        ::CloseHandle(m_hThread);
++        m_hThread = NULL;
++    }
+ }
+ 
+ bool PipeClient::Read()
+diff --git a/shared/pipe.h b/shared/pipe.h
+index c99e6ab..e482a52 100644
+--- a/shared/pipe.h
++++ b/shared/pipe.h
+@@ -60,4 +60,5 @@ class PipeServer
+     HANDLE m_hPipe;
+     HANDLE m_hThread;
+     wchar_t *m_buffer;
++    volatile LONG m_bClosing;
+ };
 diff --git a/shared/viogpum.h b/shared/viogpum.h
 index b859e3b..bc81f5d 100644
 --- a/shared/viogpum.h
@@ -7096,10 +7247,10 @@ index ec1103a..7342f64 100644
  
      // Diagnostics for the bounded fallback: a flip promoted without its token
 diff --git a/viogpuap/GpuAdapter.cpp b/viogpuap/GpuAdapter.cpp
-index bc542f1..a7abb10 100644
+index bc542f1..6619b7d 100644
 --- a/viogpuap/GpuAdapter.cpp
 +++ b/viogpuap/GpuAdapter.cpp
-@@ -29,6 +29,52 @@
+@@ -29,44 +29,242 @@
  
  #include "pch.h"
  
@@ -7147,12 +7298,163 @@ index bc542f1..a7abb10 100644
 +    return kTable;
 +}
 +
++static const UINT kMaxPendingRetries = 180;
++static const DWORD kPendingRetryIntervalMs = 1000;
++static const DWORD kDeferredDesktopSlowIntervalMs = 2000;
++static const UINT kDeferredDesktopFastChecks = 60;
++static const int kQuickApplyAttempts = 2;
++
++static bool RefreshMatches(UINT actualHz, UINT wantHz)
++{
++    if (wantHz == 0 || actualHz == 0)
++    {
++        return true;
++    }
++    if (actualHz == wantHz)
++    {
++        return true;
++    }
++    // Windows DEVMODE.dmDisplayFrequency truncates fractional refresh rates
++    // (e.g. 59.94Hz -> 59, 119.88Hz -> 119) while RoundedHz rounds to nearest integer.
++    UINT diff = (actualHz > wantHz) ? (actualHz - wantHz) : (wantHz - actualHz);
++    return diff <= 1;
++}
++
++static bool HasEnumeratedMode(LPCWSTR devName, const VIOGPU_DISP_MODE *mode, UINT wantHz)
++{
++    DEVMODEW cand = {0};
++    cand.dmSize = sizeof(cand);
++    for (DWORD mi = 0; ::EnumDisplaySettingsW(devName, mi, &cand); ++mi)
++    {
++        if (cand.dmPelsWidth == mode->XResolution && cand.dmPelsHeight == mode->YResolution &&
++            cand.dmBitsPerPel == 32 && RefreshMatches(cand.dmDisplayFrequency, wantHz))
++        {
++            return true;
++        }
++        ZeroMemory(&cand, sizeof(cand));
++        cand.dmSize = sizeof(cand);
++    }
++    return false;
++}
++
++static bool ApplyViaChangeDisplaySettings(LPCWSTR devName,
++                                          const VIOGPU_DISP_MODE *mode,
++                                          UINT wantHz,
++                                          LONG sdcStatus)
++{
++    DEVMODEW best = {0};
++    bool haveBest = false;
++    UINT bestDiff = (UINT)-1;
++
++    DEVMODEW cand = {0};
++    cand.dmSize = sizeof(cand);
++    for (DWORD mi = 0; ::EnumDisplaySettingsW(devName, mi, &cand); ++mi)
++    {
++        if (cand.dmPelsWidth == mode->XResolution && cand.dmPelsHeight == mode->YResolution &&
++            cand.dmBitsPerPel == 32)
++        {
++            if (wantHz > 0)
++            {
++                UINT freq = cand.dmDisplayFrequency;
++                UINT diff = (freq > wantHz) ? (freq - wantHz) : (wantHz - freq);
++                if (!haveBest || diff < bestDiff || (diff == bestDiff && freq > best.dmDisplayFrequency))
++                {
++                    best = cand;
++                    haveBest = true;
++                    bestDiff = diff;
++                    if (diff == 0)
++                    {
++                        break;
++                    }
++                }
++            }
++            else if (!haveBest || cand.dmDisplayFrequency > best.dmDisplayFrequency)
++            {
++                best = cand;
++                haveBest = true;
++            }
++        }
++        ZeroMemory(&cand, sizeof(cand));
++        cand.dmSize = sizeof(cand);
++    }
++
++    if (!haveBest)
++    {
++        return false;
++    }
++
++    bool refreshSatisfied = (wantHz == 0 || RefreshMatches(best.dmDisplayFrequency, wantHz));
++
++    DEVMODEW curDm = {0};
++    curDm.dmSize = sizeof(curDm);
++    if (::EnumDisplaySettingsW(devName, ENUM_CURRENT_SETTINGS, &curDm) &&
++        curDm.dmPelsWidth == best.dmPelsWidth && curDm.dmPelsHeight == best.dmPelsHeight &&
++        curDm.dmBitsPerPel == best.dmBitsPerPel &&
++        curDm.dmDisplayFrequency == best.dmDisplayFrequency)
++    {
++        // Already at the best currently enumerated mode; avoid redundant modeset flicker.
++        // Only treat as fully converged if the requested refresh rate is also satisfied.
++        return refreshSatisfied;
++    }
++
++    best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
++    LONG cds = ::ChangeDisplaySettingsExW(devName,
++                                          &best,
++                                          NULL,
++                                          CDS_UPDATEREGISTRY | CDS_GLOBAL,
++                                          NULL);
++    if (cds == DISP_CHANGE_SUCCESSFUL)
++    {
++        return refreshSatisfied;
++    }
++    PrintMessage(L"%ws ChangeDisplaySettingsExW(%dx%d@%u) -> %ld (sdc=%ld)\n",
++                 __FUNCTIONW__,
++                 mode->XResolution,
++                 mode->YResolution,
++                 best.dmDisplayFrequency,
++                 cds,
++                 sdcStatus);
++    return false;
++}
++
 +} // namespace
 +
  GpuAdapter::GpuAdapter(const std::wstring LinkName)
-     : m_hThread(NULL), m_hStopEvent(NULL), m_hResolutionEvent(NULL), m_hDC(NULL), m_hAdapter(NULL), m_Index(-1),
-       m_PathArrayElements(0), m_ModeInfoArrayElements(0), m_pDisplayPathInfo(NULL), m_pDisplayModeInfo(NULL),
-@@ -43,12 +89,18 @@ void GpuAdapter::UpdateDisplayConfig(void)
+-    : m_hThread(NULL), m_hStopEvent(NULL), m_hResolutionEvent(NULL), m_hDC(NULL), m_hAdapter(NULL), m_Index(-1),
+-      m_PathArrayElements(0), m_ModeInfoArrayElements(0), m_pDisplayPathInfo(NULL), m_pDisplayModeInfo(NULL),
+-      m_Flag(None)
++    : m_hThread(NULL), m_hStopEvent(NULL), m_hResolutionEvent(NULL), m_hDC(NULL), m_hAdapter(NULL),
++      m_AdapterId((ULONG)-1), m_Index((ULONG)-1), m_PathArrayElements(0), m_ModeInfoArrayElements(0),
++      m_pDisplayPathInfo(NULL), m_pDisplayModeInfo(NULL), m_Flag(None), m_HasPendingResolution(false),
++      m_PendingRefreshNum(0), m_PendingRefreshDen(0), m_PendingRetryCount(0), m_DesktopWaitCount(0)
+ {
++    ZeroMemory(&m_PendingMode, sizeof(m_PendingMode));
+     m_DeviceName = LinkName;
+     PrintMessage(L"%ws %ws\n", __FUNCTIONW__, m_DeviceName.c_str());
+     Init();
+ };
+ 
++bool GpuAdapter::IsInteractiveDefaultDesktopActive()
++{
++    HDESK hDesk = ::OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
++    if (!hDesk)
++    {
++        return false;
++    }
++
++    wchar_t name[64] = {0};
++    DWORD needed = 0;
++    bool isDefault = false;
++    if (::GetUserObjectInformationW(hDesk, UOI_NAME, name, sizeof(name) - sizeof(wchar_t), &needed))
++    {
++        name[ARRAYSIZE(name) - 1] = L'\0';
++        isDefault = (_wcsicmp(name, L"Default") == 0);
++    }
++    ::CloseDesktop(hDesk);
++    return isDefault;
++}
++
+ void GpuAdapter::UpdateDisplayConfig(void)
  {
      PrintMessage(L"%ws\n", __FUNCTIONW__);
  
@@ -7174,7 +7476,15 @@ index bc542f1..a7abb10 100644
      {
          PrintMessage(L"GetDisplayConfigBufferSizes faled\n");
          return;
-@@ -59,12 +111,12 @@ void GpuAdapter::UpdateDisplayConfig(void)
+     }
+ 
++    if (m_PathArrayElements == 0 || m_ModeInfoArrayElements == 0)
++    {
++        return;
++    }
++
+     m_pDisplayPathInfo = new DISPLAYCONFIG_PATH_INFO[m_PathArrayElements];
+     m_pDisplayModeInfo = new DISPLAYCONFIG_MODE_INFO[m_ModeInfoArrayElements];
      ZeroMemory(m_pDisplayPathInfo, sizeof(DISPLAYCONFIG_PATH_INFO) * m_PathArrayElements);
      ZeroMemory(m_pDisplayModeInfo, sizeof(DISPLAYCONFIG_MODE_INFO) * m_ModeInfoArrayElements);
  
@@ -7191,9 +7501,12 @@ index bc542f1..a7abb10 100644
 +                                                     m_pDisplayModeInfo,
 +                                                     NULL))))
      {
- 
+-
++        ULONG fallbackIdx = (ULONG)-1;
          for (UINT PathIdx = 0; PathIdx < GetNumbersOfPathArrayElements(); ++PathIdx)
-@@ -75,7 +127,7 @@ void GpuAdapter::UpdateDisplayConfig(void)
+         {
+             DISPLAYCONFIG_SOURCE_DEVICE_NAME SourceName = {};
+@@ -75,15 +273,26 @@ void GpuAdapter::UpdateDisplayConfig(void)
              SourceName.header.adapterId = m_pDisplayPathInfo[PathIdx].sourceInfo.adapterId;
              SourceName.header.id = m_pDisplayPathInfo[PathIdx].sourceInfo.id;
  
@@ -7202,7 +7515,60 @@ index bc542f1..a7abb10 100644
              {
                  if (wcscmp(m_DeviceName.c_str(), SourceName.viewGdiDeviceName) == 0)
                  {
-@@ -194,6 +246,10 @@ bool GpuAdapter::GetCurrentResolution(PVIOGPU_DISP_MODE mode)
+-                    m_Index = PathIdx;
+-                    break;
++                    if (m_pDisplayPathInfo[PathIdx].flags & DISPLAYCONFIG_PATH_ACTIVE)
++                    {
++                        m_Index = PathIdx;
++                        break;
++                    }
++                    if (fallbackIdx == (ULONG)-1)
++                    {
++                        fallbackIdx = PathIdx;
++                    }
+                 }
+             }
+         }
++        if (m_Index == (ULONG)-1)
++        {
++            m_Index = fallbackIdx;
++        }
+     }
+ };
+ 
+@@ -117,6 +326,7 @@ void GpuAdapter::ClearDisplayConfig(void)
+     m_pDisplayModeInfo = NULL;
+     m_PathArrayElements = 0;
+     m_ModeInfoArrayElements = 0;
++    m_Index = (ULONG)-1;
+ }
+ 
+ void GpuAdapter::Init()
+@@ -143,9 +353,13 @@ void GpuAdapter::Init()
+         {
+             std::wstring EventName = GLOBAL_OBJECTS;
+             EventName += RESOLUTION_EVENT_NAME;
+-            EventName += std::to_wstring(m_Index);
++            EventName += std::to_wstring(m_AdapterId);
+             m_hResolutionEvent = ::OpenEvent(EVENT_ALL_ACCESS | EVENT_MODIFY_STATE, FALSE, EventName.c_str());
+             if (m_hResolutionEvent == NULL)
++            {
++                m_hResolutionEvent = ::OpenEvent(SYNCHRONIZE, FALSE, EventName.c_str());
++            }
++            if (m_hResolutionEvent == NULL)
+             {
+                 PrintMessage(L"Cannot open event %ws Error = %d.\n", EventName.c_str(), GetLastError());
+                 return;
+@@ -183,7 +397,7 @@ bool GpuAdapter::QueryAdapterId()
+         }
+         else
+         {
+-            m_Index = data.Id;
++            m_AdapterId = data.Id;
+             return true;
+         }
+     }
+@@ -194,6 +408,10 @@ bool GpuAdapter::GetCurrentResolution(PVIOGPU_DISP_MODE mode)
  {
      PrintMessage(L"%ws\n", __FUNCTIONW__);
  
@@ -7213,7 +7579,7 @@ index bc542f1..a7abb10 100644
      DISPLAYCONFIG_MODE_INFO *pConfig = GetDisplayConfig(m_Index);
      if (pConfig)
      {
-@@ -201,6 +257,15 @@ bool GpuAdapter::GetCurrentResolution(PVIOGPU_DISP_MODE mode)
+@@ -201,6 +419,15 @@ bool GpuAdapter::GetCurrentResolution(PVIOGPU_DISP_MODE mode)
          mode->YResolution = (USHORT)pConfig->sourceMode.height;
          return true;
      }
@@ -7229,7 +7595,7 @@ index bc542f1..a7abb10 100644
      return false;
  }
  
-@@ -232,71 +297,378 @@ bool GpuAdapter::GetCustomResolution(PVIOGPU_DISP_MODE pmode)
+@@ -232,71 +459,442 @@ bool GpuAdapter::GetCustomResolution(PVIOGPU_DISP_MODE pmode)
      return false;
  }
  
@@ -7335,7 +7701,11 @@ index bc542f1..a7abb10 100644
 +bool GpuAdapter::GetActiveRefreshRate(ULONG *pNum, ULONG *pDen)
 +{
 +    PrintMessage(L"%ws\n", __FUNCTIONW__);
-+
+ 
+-    // An inactive path carries DISPLAYCONFIG_PATH_MODE_IDX_INVALID, which would
+-    // index the mode info array out of bounds.
+-    UINT ix = m_pDisplayPathInfo[m_Index].sourceInfo.modeInfoIdx;
+-    if (ix >= GetNumbersOfModeInfoArrayElements())
 +    if (m_hAdapter && pNum && pDen)
 +    {
 +        VIOGPU_ESCAPE data{0};
@@ -7363,11 +7733,7 @@ index bc542f1..a7abb10 100644
 +bool GpuAdapter::GetCurrentRefreshRate(ULONG *pNum, ULONG *pDen)
 +{
 +    PrintMessage(L"%ws\n", __FUNCTIONW__);
- 
--    // An inactive path carries DISPLAYCONFIG_PATH_MODE_IDX_INVALID, which would
--    // index the mode info array out of bounds.
--    UINT ix = m_pDisplayPathInfo[m_Index].sourceInfo.modeInfoIdx;
--    if (ix >= GetNumbersOfModeInfoArrayElements())
++
 +    if (!pNum || !pDen)
      {
 -        PrintMessage(L"%ws m_Index %d has no mode info (idx %d)\n", __FUNCTIONW__, m_Index, ix);
@@ -7413,9 +7779,7 @@ index bc542f1..a7abb10 100644
  
 -    if (m_hThread != NULL && m_hStopEvent != NULL && m_hResolutionEvent != NULL)
 +    if (!mode)
-     {
--        const HANDLE handles[] = {m_hStopEvent, m_hResolutionEvent};
--        while (1)
++    {
 +        return false;
 +    }
 +
@@ -7424,150 +7788,128 @@ index bc542f1..a7abb10 100644
 +    const CcdApiTable &ccd = GetCcdApi();
 +
 +    if (!ccd.available)
-+    {
+     {
+-        const HANDLE handles[] = {m_hStopEvent, m_hResolutionEvent};
+-        while (1)
 +        // Windows Vista (NT 6.0) predates the Win7 CCD APIs; apply mode changes via
 +        // EnumDisplaySettingsW + ChangeDisplaySettingsExW directly.
-+        for (int attempt = 0; attempt < 8; ++attempt)
++        for (int attempt = 0; attempt < kQuickApplyAttempts; ++attempt)
          {
 -            if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0)
 +            if (attempt > 0)
-             {
--                break;
++            {
 +                ::Sleep(200);
 +            }
-+            DEVMODEW best = {0};
-+            bool haveBest = false;
-+            DEVMODEW cand = {0};
-+            cand.dmSize = sizeof(cand);
-+            for (DWORD mi = 0; ::EnumDisplaySettingsW(devName, mi, &cand); ++mi)
-+            {
-+                if (cand.dmPelsWidth == mode->XResolution && cand.dmPelsHeight == mode->YResolution &&
-+                    cand.dmBitsPerPel == 32)
-+                {
-+                    if (!haveBest || (wantHz > 0 && cand.dmDisplayFrequency == wantHz))
-+                    {
-+                        best = cand;
-+                        haveBest = true;
-+                        if (wantHz > 0 && cand.dmDisplayFrequency == wantHz)
-+                        {
-+                            break;
-+                        }
-+                    }
-+                }
-+                ZeroMemory(&cand, sizeof(cand));
-+                cand.dmSize = sizeof(cand);
-+            }
-+            if (haveBest)
-+            {
-+                best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
-+                LONG cds = ::ChangeDisplaySettingsExW(devName,
-+                                                      &best,
-+                                                      NULL,
-+                                                      CDS_UPDATEREGISTRY | CDS_GLOBAL,
-+                                                      NULL);
-+                if (cds == DISP_CHANGE_SUCCESSFUL)
-+                {
-+                    return true;
-+                }
-+                PrintMessage(L"%ws Vista ChangeDisplaySettingsExW(%dx%d@%u) -> %ld\n",
-+                             __FUNCTIONW__,
-+                             mode->XResolution,
-+                             mode->YResolution,
-+                             best.dmDisplayFrequency,
-+                             cds);
-+            }
++            if (ApplyViaChangeDisplaySettings(devName, mode, wantHz, ERROR_NOT_SUPPORTED))
+             {
+-                break;
++                return true;
+             }
+-            VIOGPU_DISP_MODE custom = {0};
 +        }
 +        return false;
 +    }
 +
-+    for (int attempt = 0; attempt < 8; ++attempt)
++    for (int attempt = 0; attempt < kQuickApplyAttempts; ++attempt)
 +    {
 +        if (attempt > 0)
 +        {
 +            ::Sleep(200);
-+            UpdateDisplayConfig();
+             UpdateDisplayConfig();
+-            if (GetCustomResolution(&custom))
 +        }
 +
-+        if (m_pDisplayPathInfo == NULL || m_pDisplayModeInfo == NULL || m_Index >= GetNumbersOfPathArrayElements())
++        DEVMODEW preDm = {0};
++        preDm.dmSize = sizeof(preDm);
++        if (::EnumDisplaySettingsW(devName, ENUM_CURRENT_SETTINGS, &preDm) &&
++            preDm.dmPelsWidth == mode->XResolution && preDm.dmPelsHeight == mode->YResolution)
++        {
++            if (wantHz == 0 || RefreshMatches(preDm.dmDisplayFrequency, wantHz))
+             {
+-                VIOGPU_DISP_MODE current = {0};
+-                // The resolution event fires for every host display event, not only
+-                // for actual mode changes.  SetDisplayConfig with SDC_APPLY forces a
+-                // modeset (screen blank + DWM swapchain rebuild) even when the
+-                // supplied mode equals the current one, so skip no-op applies.
+-                if (GetCurrentResolution(&current) && current.XResolution == custom.XResolution &&
+-                    current.YResolution == custom.YResolution)
+-                {
+-                    PrintMessage(L"%ws resolution unchanged (%dx%d), skipping apply\n",
+-                                 __FUNCTIONW__,
+-                                 custom.XResolution,
+-                                 custom.YResolution);
+-                }
+-                else
++                return true;
++            }
++            if (!HasEnumeratedMode(devName, mode, wantHz))
++            {
++                // Resolution already matches and the new refresh rate has not appeared in
++                // the Win32k mode table yet (e.g. HPD still completing); avoid a redundant
++                // SetDisplayConfig screen blank and let Run() retry cleanly.
++                return false;
++            }
++        }
++
++        LONG sdc = ERROR_NOT_FOUND;
++        if (m_pDisplayPathInfo != NULL && m_pDisplayModeInfo != NULL &&
++            m_Index < GetNumbersOfPathArrayElements())
++        {
++            // An inactive path carries DISPLAYCONFIG_PATH_MODE_IDX_INVALID, which would
++            // index the mode info array out of bounds.
++            UINT ix = m_pDisplayPathInfo[m_Index].sourceInfo.modeInfoIdx;
++            if (ix < GetNumbersOfModeInfoArrayElements())
++            {
++                PrintMessage(L"%ws attempt %d m_Index %d %d (%dx%d @ %uHz)\n",
++                             __FUNCTIONW__,
++                             attempt,
++                             m_Index,
++                             ix,
++                             mode->XResolution,
++                             mode->YResolution,
++                             wantHz);
++                m_pDisplayModeInfo[ix].sourceMode.width = mode->XResolution;
++                m_pDisplayModeInfo[ix].sourceMode.height = mode->YResolution;
++                if (wantNum > 0 && wantDen > 0)
+                 {
+-                    SetResolution(&custom);
++                    m_pDisplayPathInfo[m_Index].targetInfo.refreshRate.Numerator = wantNum;
++                    m_pDisplayPathInfo[m_Index].targetInfo.refreshRate.Denominator = wantDen;
++                    m_pDisplayPathInfo[m_Index].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                 }
++
++                sdc = ccd.setConfig(m_PathArrayElements,
++                                    m_pDisplayPathInfo,
++                                    m_ModeInfoArrayElements,
++                                    m_pDisplayModeInfo,
++                                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
++                                        SDC_SAVE_TO_DATABASE);
+             }
++            else
++            {
++                PrintMessage(L"%ws m_Index %d has no mode info (idx %d)\n", __FUNCTIONW__, m_Index, ix);
++            }
++        }
++        else
 +        {
 +            PrintMessage(L"%ws no display config for m_Index %d\n", __FUNCTIONW__, m_Index);
-+            continue;
 +        }
-+
-+        // An inactive path carries DISPLAYCONFIG_PATH_MODE_IDX_INVALID, which would
-+        // index the mode info array out of bounds.
-+        UINT ix = m_pDisplayPathInfo[m_Index].sourceInfo.modeInfoIdx;
-+        if (ix >= GetNumbersOfModeInfoArrayElements())
-+        {
-+            PrintMessage(L"%ws m_Index %d has no mode info (idx %d)\n", __FUNCTIONW__, m_Index, ix);
-+            continue;
-+        }
-+
-+        PrintMessage(L"%ws attempt %d m_Index %d %d (%dx%d @ %uHz)\n",
-+                     __FUNCTIONW__,
-+                     attempt,
-+                     m_Index,
-+                     ix,
-+                     mode->XResolution,
-+                     mode->YResolution,
-+                     wantHz);
-+        m_pDisplayModeInfo[ix].sourceMode.width = mode->XResolution;
-+        m_pDisplayModeInfo[ix].sourceMode.height = mode->YResolution;
-+        if (wantNum > 0 && wantDen > 0)
-+        {
-+            m_pDisplayPathInfo[m_Index].targetInfo.refreshRate.Numerator = wantNum;
-+            m_pDisplayPathInfo[m_Index].targetInfo.refreshRate.Denominator = wantDen;
-+            m_pDisplayPathInfo[m_Index].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-+        }
-+
-+        LONG sdc = ccd.setConfig(m_PathArrayElements,
-+                                 m_pDisplayPathInfo,
-+                                 m_ModeInfoArrayElements,
-+                                 m_pDisplayModeInfo,
-+                                 SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
-+                                     SDC_SAVE_TO_DATABASE);
 +
 +        DEVMODEW curDm = {0};
 +        curDm.dmSize = sizeof(curDm);
-+        if (::EnumDisplaySettingsW(devName, ENUM_CURRENT_SETTINGS, &curDm) &&
-+            curDm.dmPelsWidth == mode->XResolution && curDm.dmPelsHeight == mode->YResolution &&
-+            (wantHz == 0 || curDm.dmDisplayFrequency == wantHz))
++        bool haveCur = (::EnumDisplaySettingsW(devName, ENUM_CURRENT_SETTINGS, &curDm) != FALSE);
++        if (haveCur && curDm.dmPelsWidth == mode->XResolution && curDm.dmPelsHeight == mode->YResolution &&
++            (wantHz == 0 || RefreshMatches(curDm.dmDisplayFrequency, wantHz)))
 +        {
 +            return true;
 +        }
 +
-+        if (wantHz > 0)
++        if (ApplyViaChangeDisplaySettings(devName, mode, wantHz, sdc))
 +        {
-+            DEVMODEW cand = {0};
-+            cand.dmSize = sizeof(cand);
-+            for (DWORD mi = 0; ::EnumDisplaySettingsW(devName, mi, &cand); ++mi)
-+            {
-+                if (cand.dmPelsWidth == mode->XResolution && cand.dmPelsHeight == mode->YResolution &&
-+                    cand.dmBitsPerPel == 32 && cand.dmDisplayFrequency == wantHz)
-+                {
-+                    cand.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
-+                    LONG cds = ::ChangeDisplaySettingsExW(devName,
-+                                                          &cand,
-+                                                          NULL,
-+                                                          CDS_UPDATEREGISTRY | CDS_GLOBAL,
-+                                                          NULL);
-+                    if (cds == DISP_CHANGE_SUCCESSFUL)
-+                    {
-+                        return true;
-+                    }
-+                    PrintMessage(L"%ws ChangeDisplaySettingsExW(%dx%d@%u) -> %ld (sdc=%ld)\n",
-+                                 __FUNCTIONW__,
-+                                 mode->XResolution,
-+                                 mode->YResolution,
-+                                 wantHz,
-+                                 cds,
-+                                 sdc);
-+                }
-+                ZeroMemory(&cand, sizeof(cand));
-+                cand.dmSize = sizeof(cand);
-             }
++            return true;
 +        }
-+        else if (sdc == ERROR_SUCCESS)
++
++        if (!haveCur && wantHz == 0 && sdc == ERROR_SUCCESS)
 +        {
 +            return true;
 +        }
@@ -7575,83 +7917,225 @@ index bc542f1..a7abb10 100644
 +    return false;
 +}
 +
++void GpuAdapter::TryApplyResolution(bool fromEvent)
++{
++    VIOGPU_DISP_MODE custom = {0};
++    UpdateDisplayConfig();
++    if (!GetCustomResolution(&custom) || custom.XResolution < 640 || custom.YResolution < 480)
++    {
++        m_HasPendingResolution = false;
++        m_PendingRetryCount = 0;
++        m_DesktopWaitCount = 0;
++        return;
++    }
++
++    VIOGPU_DISP_MODE current = {0};
++    ULONG wantNum = 0, wantDen = 0;
++    bool hasWantRefresh = GetActiveRefreshRate(&wantNum, &wantDen);
++    ULONG curNum = 0, curDen = 0;
++    bool hasCurRefresh = hasWantRefresh && GetCurrentRefreshRate(&curNum, &curDen);
++    UINT wantHz = hasWantRefresh ? RoundedHz(wantNum, wantDen) : 0;
++    UINT curHz = hasCurRefresh ? RoundedHz(curNum, curDen) : wantHz;
++
++    // The resolution event fires for every host display event, not only
++    // for actual mode changes.  SetDisplayConfig with SDC_APPLY forces a
++    // modeset (screen blank + DWM swapchain rebuild) even when the
++    // supplied mode equals the current one, so skip no-op applies.
++    if (GetCurrentResolution(&current) && current.XResolution == custom.XResolution &&
++        current.YResolution == custom.YResolution &&
++        (!hasWantRefresh || RefreshMatches(curHz, wantHz)))
++    {
++        PrintMessage(L"%ws mode unchanged (%dx%d @ %uHz), skipping apply\n",
++                     __FUNCTIONW__,
++                     custom.XResolution,
++                     custom.YResolution,
++                     wantHz);
++        m_HasPendingResolution = false;
++        m_PendingRetryCount = 0;
++        m_DesktopWaitCount = 0;
++        if (hasWantRefresh && wantHz > 0 && IsInteractiveDefaultDesktopActive())
++        {
++            SyncDwmRefreshRate(wantHz);
++        }
++        return;
++    }
++
++    if (fromEvent || !m_HasPendingResolution ||
++        m_PendingMode.XResolution != custom.XResolution ||
++        m_PendingMode.YResolution != custom.YResolution ||
++        m_PendingRefreshNum != wantNum ||
++        m_PendingRefreshDen != wantDen)
++    {
++        m_PendingMode = custom;
++        m_PendingRefreshNum = wantNum;
++        m_PendingRefreshDen = wantDen;
++        m_PendingRetryCount = 0;
++        m_DesktopWaitCount = 0;
++    }
++    m_HasPendingResolution = true;
++
++    if (!IsInteractiveDefaultDesktopActive())
++    {
++        if (m_DesktopWaitCount == 0 || (m_DesktopWaitCount % 15) == 0)
++        {
++            PrintMessage(L"%ws deferring %dx%d @ %uHz (input desktop not Default, wait=%u)\n",
++                         __FUNCTIONW__,
++                         custom.XResolution,
++                         custom.YResolution,
++                         wantHz,
++                         m_DesktopWaitCount);
++        }
++        m_DesktopWaitCount++;
++        return;
++    }
++
++    m_DesktopWaitCount = 0;
++
++    if (SetResolution(&custom, wantNum, wantDen))
++    {
++        if (m_PendingRetryCount > 0)
++        {
++            PrintMessage(L"%ws applied pending %dx%d @ %uHz after %u retries\n",
++                         __FUNCTIONW__,
++                         custom.XResolution,
++                         custom.YResolution,
++                         wantHz,
++                         m_PendingRetryCount);
++        }
++        m_HasPendingResolution = false;
++        m_PendingRetryCount = 0;
++        if (hasWantRefresh && wantHz > 0)
++        {
++            SyncDwmRefreshRate(wantHz);
++        }
++        return;
++    }
++
++    m_PendingRetryCount++;
++    if (m_PendingRetryCount >= kMaxPendingRetries)
++    {
++        PrintMessage(L"%ws giving up on %dx%d @ %uHz after %u retries\n",
++                     __FUNCTIONW__,
++                     custom.XResolution,
++                     custom.YResolution,
++                     wantHz,
++                     m_PendingRetryCount);
++        m_HasPendingResolution = false;
++        m_PendingRetryCount = 0;
++    }
++    else if (m_PendingRetryCount == 1 || (m_PendingRetryCount % 15) == 0)
++    {
++        PrintMessage(L"%ws pending %dx%d @ %uHz retry %u/%u\n",
++                     __FUNCTIONW__,
++                     custom.XResolution,
++                     custom.YResolution,
++                     wantHz,
++                     m_PendingRetryCount,
++                     kMaxPendingRetries);
++    }
++}
++
 +void GpuAdapter::Run()
 +{
 +    PrintMessage(L"%ws\n", __FUNCTIONW__);
 +
-+    if (m_hThread != NULL && m_hStopEvent != NULL && m_hResolutionEvent != NULL)
++    if (m_hThread == NULL || m_hStopEvent == NULL || m_hResolutionEvent == NULL)
 +    {
-+        auto applyIfNeeded = [this]() {
-             VIOGPU_DISP_MODE custom = {0};
-             UpdateDisplayConfig();
--            if (GetCustomResolution(&custom))
-+            if (GetCustomResolution(&custom) && custom.XResolution >= 640 && custom.YResolution >= 480)
-             {
-                 VIOGPU_DISP_MODE current = {0};
-+                ULONG wantNum = 0, wantDen = 0;
-+                bool hasWantRefresh = GetActiveRefreshRate(&wantNum, &wantDen);
-+                ULONG curNum = 0, curDen = 0;
-+                bool hasCurRefresh = hasWantRefresh && GetCurrentRefreshRate(&curNum, &curDen);
-+                UINT wantHz = hasWantRefresh ? RoundedHz(wantNum, wantDen) : 0;
-+                UINT curHz = hasCurRefresh ? RoundedHz(curNum, curDen) : wantHz;
++        return;
++    }
 +
-                 // The resolution event fires for every host display event, not only
-                 // for actual mode changes.  SetDisplayConfig with SDC_APPLY forces a
-                 // modeset (screen blank + DWM swapchain rebuild) even when the
-                 // supplied mode equals the current one, so skip no-op applies.
-                 if (GetCurrentResolution(&current) && current.XResolution == custom.XResolution &&
--                    current.YResolution == custom.YResolution)
-+                    current.YResolution == custom.YResolution && (!hasWantRefresh || curHz == wantHz))
-                 {
--                    PrintMessage(L"%ws resolution unchanged (%dx%d), skipping apply\n",
-+                    PrintMessage(L"%ws mode unchanged (%dx%d @ %uHz), skipping apply\n",
-                                  __FUNCTIONW__,
-                                  custom.XResolution,
--                                 custom.YResolution);
-+                                 custom.YResolution,
-+                                 wantHz);
-                 }
-                 else
-                 {
--                    SetResolution(&custom);
-+                    SetResolution(&custom, wantNum, wantDen);
-+                }
-+                if (hasWantRefresh && wantHz > 0)
-+                {
-+                    SyncDwmRefreshRate(wantHz);
-                 }
-             }
-+        };
++    // Sync once on startup in case a host resize arrived while locked,
++    // before logon, or while Winlogon desktop was still active.
++    TryApplyResolution(true);
 +
-+        // Sync once on startup in case a host resize arrived while locked or before logon.
-+        applyIfNeeded();
-+
-+        const HANDLE handles[] = {m_hStopEvent, m_hResolutionEvent};
-+        while (1)
++    const HANDLE handles[] = {m_hStopEvent, m_hResolutionEvent};
++    while (1)
++    {
++        DWORD waitMs = !m_HasPendingResolution
++                           ? INFINITE
++                           : (m_DesktopWaitCount >= kDeferredDesktopFastChecks
++                                  ? kDeferredDesktopSlowIntervalMs
++                                  : kPendingRetryIntervalMs);
++        DWORD waitResult = ::WaitForMultipleObjects(2, handles, FALSE, waitMs);
++        if (waitResult == WAIT_OBJECT_0)
 +        {
-+            if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0)
-+            {
-+                break;
-+            }
-+            applyIfNeeded();
++            break;
++        }
++        if (waitResult == WAIT_OBJECT_0 + 1)
++        {
++            TryApplyResolution(true);
++        }
++        else if (waitResult == WAIT_TIMEOUT)
++        {
++            TryApplyResolution(false);
++        }
++        else
++        {
++            PrintMessage(L"%ws WaitForMultipleObjects failed (result=0x%x err=%lu)\n",
++                         __FUNCTIONW__,
++                         waitResult,
++                         ::GetLastError());
++            break;
          }
      }
  }
+@@ -324,9 +922,12 @@ void GpuAdapter::Close()
+                 TerminateThread(m_hThread, 0);
+             }
+         }
++        CloseHandle(m_hThread);
+         m_hThread = NULL;
+     }
+ 
++    ClearDisplayConfig();
++
+     if (m_hStopEvent)
+     {
+         CloseHandle(m_hStopEvent);
+@@ -352,7 +953,7 @@ void GpuAdapter::Close()
+ 
+     if (m_hDC != NULL)
+     {
+-        ReleaseDC(NULL, m_hDC);
++        DeleteDC(m_hDC);
+         m_hDC = NULL;
+     }
+ }
 diff --git a/viogpuap/GpuAdapter.h b/viogpuap/GpuAdapter.h
-index 4b1db54..2c00997 100644
+index 4b1db54..58c35ea 100644
 --- a/viogpuap/GpuAdapter.h
 +++ b/viogpuap/GpuAdapter.h
-@@ -77,7 +77,9 @@ class GpuAdapter
+@@ -77,7 +77,11 @@ class GpuAdapter
      bool GetCurrentResolution(PVIOGPU_DISP_MODE mode);
      DISPLAYCONFIG_MODE_INFO *GetDisplayConfig(UINT index);
      bool GetCustomResolution(PVIOGPU_DISP_MODE mode);
 -    bool SetResolution(PVIOGPU_DISP_MODE mode);
 +    bool GetActiveRefreshRate(ULONG *pNum, ULONG *pDen);
 +    bool GetCurrentRefreshRate(ULONG *pNum, ULONG *pDen);
++    static bool IsInteractiveDefaultDesktopActive();
++    void TryApplyResolution(bool fromEvent);
 +    bool SetResolution(PVIOGPU_DISP_MODE mode, ULONG wantNum = 0, ULONG wantDen = 0);
      void UpdateDisplayConfig(void);
      void ClearDisplayConfig(void);
  
+@@ -90,10 +94,17 @@ class GpuAdapter
+     HANDLE m_hResolutionEvent;
+     HDC m_hDC;
+     D3DKMT_HANDLE m_hAdapter;
++    ULONG m_AdapterId;
+     ULONG m_Index;
+     UINT m_PathArrayElements;
+     UINT m_ModeInfoArrayElements;
+     DISPLAYCONFIG_PATH_INFO *m_pDisplayPathInfo;
+     DISPLAYCONFIG_MODE_INFO *m_pDisplayModeInfo;
+     Status m_Flag;
++    bool m_HasPendingResolution;
++    VIOGPU_DISP_MODE m_PendingMode;
++    ULONG m_PendingRefreshNum;
++    ULONG m_PendingRefreshDen;
++    UINT m_PendingRetryCount;
++    UINT m_DesktopWaitCount;
+ };
 diff --git a/viogpuap/viogpuap.vcxproj b/viogpuap/viogpuap.vcxproj
 index 8c7e70b..523ed47 100755
 --- a/viogpuap/viogpuap.vcxproj
@@ -7704,6 +8188,202 @@ index 8c7e70b..523ed47 100755
      </Link>
    </ItemDefinitionGroup>
    <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Win11 Release|Win32'">
+diff --git a/viogpusc/Session.cpp b/viogpusc/Session.cpp
+index 03b5c03..ed519c3 100644
+--- a/viogpusc/Session.cpp
++++ b/viogpusc/Session.cpp
+@@ -50,15 +50,51 @@ bool CSession::Init(void)
+ {
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
++    if (m_ProcessInfo.hProcess != NULL)
++    {
++        if (::WaitForSingleObject(m_ProcessInfo.hProcess, 0) == WAIT_TIMEOUT)
++        {
++            return true;
++        }
++        Close();
++    }
++
++    if (WTSGetActiveConsoleSessionId() != m_SessionInfo.SessionId)
++    {
++        PrintMessage(L"Session %u is not active console session, skipping init\n", m_SessionInfo.SessionId);
++        return false;
++    }
++
++    HANDLE hProbeToken = NULL;
++    if (!WTSQueryUserToken(m_SessionInfo.SessionId, &hProbeToken))
++    {
++        PrintMessage(L"WTSQueryUserToken probe failed for session %u (err=0x%x)\n",
++                     m_SessionInfo.SessionId,
++                     GetLastError());
++        return false;
++    }
++    CloseHandle(hProbeToken);
++
++    if (m_PipeServer != NULL)
++    {
++        Close();
++    }
++
+     std::wstring PipeName = PIPE_NAME + std::to_wstring(m_SessionInfo.SessionId);
+     m_PipeServer = new PipeServer(PipeName);
+     if (m_PipeServer && m_PipeServer->Init())
+     {
+         std::wstring AppName = APP_NAME + std::to_wstring(m_SessionInfo.SessionId);
+-        return CreateProcessInSession(AppName);
++        if (CreateProcessInSession(AppName))
++        {
++            return true;
++        }
++        Close();
++        return false;
+     }
+ 
+-    PrintMessage(L"Failed to init Pipe Servern");
++    PrintMessage(L"Failed to init Pipe Server\n");
++    Close();
+     return false;
+ }
+ 
+@@ -111,7 +147,7 @@ bool CSession::CreateProcessInSession(const std::wstring &commandLine)
+     DWORD dwError = ERROR_SUCCESS;
+     wchar_t szUserProfileDir[MAX_PATH];
+     DWORD cchUserProfileDir = ARRAYSIZE(szUserProfileDir);
+-    DWORD dwWaitResult;
++    HANDLE hAdmToken = NULL;
+ 
+     PrintMessage(L"%ws\n", __FUNCTIONW__);
+ 
+@@ -120,6 +156,7 @@ bool CSession::CreateProcessInSession(const std::wstring &commandLine)
+         if (WTSGetActiveConsoleSessionId() != m_SessionInfo.SessionId)
+         {
+             PrintMessage(L"WTSGetActiveConsoleSessionId() != m_SessionInfo.SessionId\n");
++            dwError = ERROR_INVALID_STATE;
+             break;
+         }
+ 
+@@ -131,7 +168,6 @@ bool CSession::CreateProcessInSession(const std::wstring &commandLine)
+         }
+ 
+         TOKEN_LINKED_TOKEN admin = {};
+-        HANDLE hAdmToken = 0;
+         DWORD dw = 0;
+         if (GetTokenInformation(m_hToken,
+                                 (TOKEN_INFORMATION_CLASS)TokenLinkedToken,
+@@ -143,7 +179,12 @@ bool CSession::CreateProcessInSession(const std::wstring &commandLine)
+         }
+         else
+         {
+-            DuplicateTokenEx(m_hToken, MAXIMUM_ALLOWED, NULL, SecurityIdentification, TokenPrimary, &hAdmToken);
++            if (!DuplicateTokenEx(m_hToken, MAXIMUM_ALLOWED, NULL, SecurityIdentification, TokenPrimary, &hAdmToken))
++            {
++                dwError = GetLastError();
++                PrintMessage(L"DuplicateTokenEx failed with error 0x%x\n", dwError);
++                break;
++            }
+         }
+ 
+         if (!CreateEnvironmentBlock(&m_lpvEnv, m_hToken, TRUE))
+@@ -180,6 +221,12 @@ bool CSession::CreateProcessInSession(const std::wstring &commandLine)
+         }
+     } while (0);
+ 
++    if (hAdmToken)
++    {
++        CloseHandle(hAdmToken);
++        hAdmToken = NULL;
++    }
++
+     if (dwError != ERROR_SUCCESS)
+     {
+         SetLastError(dwError);
+diff --git a/viogpusc/SessionMgr.cpp b/viogpusc/SessionMgr.cpp
+index 884a54b..84485b9 100644
+--- a/viogpusc/SessionMgr.cpp
++++ b/viogpusc/SessionMgr.cpp
+@@ -199,6 +199,43 @@ DWORD CSessionMgr::SessionChange(DWORD evtype, PVOID evdata)
+     {
+         return ERROR_INVALID_FUNCTION;
+     }
++    PrintMessage(L"%ws evtype = %u session = %u\n", __FUNCTIONW__, evtype, SessionId);
++
++    if (evtype == WTS_SESSION_LOGOFF)
++    {
++        CSession *pSession = FindSession(SessionId, false);
++        if (pSession)
++        {
++            SESSION_STATUS CurrentStatus = pSession->GetStatus();
++            CurrentStatus.ConsoleConnect = 0;
++            CurrentStatus.SessionLogon = 0;
++            CurrentStatus.SessionLock = 0;
++            pSession->SetStatus(CurrentStatus);
++            pSession->Close();
++            pSession->SetProcess(NULL);
++        }
++        return ERROR_SUCCESS;
++    }
++
++    if (evtype == WTS_CONSOLE_DISCONNECT || evtype == WTS_SESSION_LOCK)
++    {
++        CSession *pSession = FindSession(SessionId, false);
++        if (pSession)
++        {
++            SESSION_STATUS CurrentStatus = pSession->GetStatus();
++            if (evtype == WTS_CONSOLE_DISCONNECT)
++            {
++                CurrentStatus.ConsoleConnect = 0;
++            }
++            else
++            {
++                CurrentStatus.SessionLock = 1;
++            }
++            pSession->SetStatus(CurrentStatus);
++        }
++        return ERROR_SUCCESS;
++    }
++
+     CSession *pSession = FindSession(SessionId, true);
+     if (!pSession)
+     {
+@@ -211,8 +248,6 @@ DWORD CSessionMgr::SessionChange(DWORD evtype, PVOID evdata)
+         return ERROR_INVALID_FUNCTION;
+     }
+ 
+-    PrintMessage(L"%ws evtype = %u\n", __FUNCTIONW__, evtype);
+-
+     SESSION_STATUS CurrentStatus = pSession->GetStatus();
+ 
+     switch (evtype)
+@@ -224,10 +259,6 @@ DWORD CSessionMgr::SessionChange(DWORD evtype, PVOID evdata)
+                 pSession->SetStatus(CurrentStatus);
+             }
+             break;
+-        case WTS_CONSOLE_DISCONNECT:
+-            CurrentStatus.ConsoleConnect = 0;
+-            pSession->SetStatus(CurrentStatus);
+-            break;
+         case WTS_SESSION_LOGON:
+             CurrentStatus.SessionLogon = 1;
+             pSession->SetStatus(CurrentStatus);
+@@ -236,17 +267,6 @@ DWORD CSessionMgr::SessionChange(DWORD evtype, PVOID evdata)
+             CurrentStatus.SessionLock = 0;
+             pSession->SetStatus(CurrentStatus);
+             break;
+-        case WTS_SESSION_LOCK:
+-            CurrentStatus.SessionLock = 1;
+-            pSession->SetStatus(CurrentStatus);
+-            break;
+-        case WTS_SESSION_LOGOFF:
+-            CurrentStatus.ConsoleConnect = 0;
+-            CurrentStatus.SessionLogon = 0;
+-            CurrentStatus.SessionLock = 0;
+-            pSession->SetStatus(CurrentStatus);
+-            pSession->SetProcess(NULL);
+-            break;
+         default:
+             break;
+     }
 diff --git a/viogpusc/viogpusc.vcxproj b/viogpusc/viogpusc.vcxproj
 index f8f250b..ca2b332 100755
 --- a/viogpusc/viogpusc.vcxproj

@@ -1109,6 +1109,109 @@ int main(int argc, char** argv) {
                 f'{inf.name} must report simplified "VirtIO GPU 3D" model name without WDDM clutter: {desc_lines}',
             )
 
+    def test_viogpuap_adaptive_resolution_and_session_lifecycle_contracts(self) -> None:
+        patch_path = SOURCE / 'vendor' / 'patches' / 'viogpu-wddm-win7-wddm11.patch'
+        raw = patch_path.read_bytes()
+        self.assertEqual(raw.count(b'\r'), 0, 'viogpu-wddm-win7-wddm11.patch must be LF-only (zero CR bytes)')
+        txt = raw.decode('ascii')
+
+        def patch_section(rel_path: str) -> str:
+            marker = f'diff --git a/{rel_path} b/{rel_path}\n'
+            self.assertIn(marker, txt, f'Missing patch section for {rel_path}')
+            start = txt.index(marker)
+            nxt = txt.find('\ndiff --git ', start + len(marker))
+            return txt[start:] if nxt < 0 else txt[start:nxt]
+
+        gpu_h = patch_section('viogpuap/GpuAdapter.h')
+        for token in (
+            'static bool IsInteractiveDefaultDesktopActive();',
+            'void TryApplyResolution(bool fromEvent);',
+            'ULONG m_AdapterId;',
+            'bool m_HasPendingResolution;',
+            'VIOGPU_DISP_MODE m_PendingMode;',
+            'ULONG m_PendingRefreshNum;',
+            'ULONG m_PendingRefreshDen;',
+            'UINT m_PendingRetryCount;',
+            'UINT m_DesktopWaitCount;',
+        ):
+            self.assertIn(token, gpu_h, f'GpuAdapter.h patch missing {token}')
+
+        gpu_cpp = patch_section('viogpuap/GpuAdapter.cpp')
+        for token in (
+            'static const UINT kMaxPendingRetries = 180;',
+            'static const DWORD kPendingRetryIntervalMs = 1000;',
+            'static const int kQuickApplyAttempts = 2;',
+            'bool GpuAdapter::IsInteractiveDefaultDesktopActive()',
+            '::OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS)',
+            '::GetUserObjectInformationW(hDesk, UOI_NAME,',
+            '_wcsicmp(name, L"Default") == 0',
+            '::CloseDesktop(hDesk);',
+            'if (m_pDisplayPathInfo[PathIdx].flags & DISPLAYCONFIG_PATH_ACTIVE)',
+            'm_Index = (ULONG)-1;',
+            'EventName += std::to_wstring(m_AdapterId);',
+            'm_AdapterId = data.Id;',
+            'static bool RefreshMatches(UINT actualHz, UINT wantHz)',
+            'static bool HasEnumeratedMode(LPCWSTR devName, const VIOGPU_DISP_MODE *mode, UINT wantHz)',
+            'static bool ApplyViaChangeDisplaySettings(',
+            'void GpuAdapter::TryApplyResolution(bool fromEvent)',
+            'if (!IsInteractiveDefaultDesktopActive())',
+            'DWORD waitResult = ::WaitForMultipleObjects(2, handles, FALSE, waitMs);',
+            'if (waitResult == WAIT_OBJECT_0 + 1)',
+            'else if (waitResult == WAIT_TIMEOUT)',
+            'CloseHandle(m_hThread);',
+            'ClearDisplayConfig();',
+            'DeleteDC(m_hDC);',
+        ):
+            self.assertIn(token, gpu_cpp, f'GpuAdapter.cpp patch missing {token}')
+        # Ensure QueryAdapterId no longer overwrites m_Index and old 8-attempt give-up loop is gone.
+        self.assertNotIn('+            m_Index = data.Id;', gpu_cpp)
+        self.assertNotIn('+        for (int attempt = 0; attempt < 8; ++attempt)', gpu_cpp)
+        self.assertNotIn('+    for (int attempt = 0; attempt < 8; ++attempt)', gpu_cpp)
+
+        session_cpp = patch_section('viogpusc/Session.cpp')
+        for token in (
+            '::WaitForSingleObject(m_ProcessInfo.hProcess, 0) == WAIT_TIMEOUT',
+            'HANDLE hProbeToken = NULL;',
+            'if (!WTSQueryUserToken(m_SessionInfo.SessionId, &hProbeToken))',
+            'CloseHandle(hProbeToken);',
+            'dwError = ERROR_INVALID_STATE;',
+            'if (!DuplicateTokenEx(',
+            'CloseHandle(hAdmToken);',
+        ):
+            self.assertIn(token, session_cpp, f'Session.cpp patch missing {token}')
+        # Probe must occur BEFORE allocating PipeServer so pre-logon ERROR_NO_TOKEN leaks nothing.
+        self.assertLess(
+            session_cpp.index('WTSQueryUserToken(m_SessionInfo.SessionId, &hProbeToken)'),
+            session_cpp.index('m_PipeServer = new PipeServer(PipeName);'),
+        )
+
+        session_mgr_cpp = patch_section('viogpusc/SessionMgr.cpp')
+        for token in (
+            'if (evtype == WTS_SESSION_LOGOFF)',
+            'pSession->Close();',
+            'if (evtype == WTS_CONSOLE_DISCONNECT || evtype == WTS_SESSION_LOCK)',
+        ):
+            self.assertIn(token, session_mgr_cpp, f'SessionMgr.cpp patch missing {token}')
+
+        pipe_h = patch_section('shared/pipe.h')
+        self.assertIn('volatile LONG m_bClosing;', pipe_h)
+
+        pipe_cpp = patch_section('shared/pipe.cpp')
+        for token in (
+            '::InterlockedExchange(&m_bClosing, 1);',
+            '::InterlockedCompareExchange(&m_bClosing, 0, 0)',
+            'HANDLE hWake = ::CreateFile(m_sPipeName.c_str(),',
+            '::WaitForSingleObject(m_hThread, 2000)',
+            '::DisconnectNamedPipe(m_hPipe);',
+        ):
+            self.assertIn(token, pipe_cpp, f'pipe.cpp patch missing {token}')
+        # Server thread must be joined BEFORE closing m_hPipe inside PipeServer::Close().
+        pipe_close = pipe_cpp[pipe_cpp.index('void PipeServer::Close()'):]
+        self.assertLess(
+            pipe_close.index('::WaitForSingleObject(m_hThread, 2000)'),
+            pipe_close.index('+        ::CloseHandle(m_hPipe);'),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
