@@ -108,7 +108,7 @@ typedef struct {
     u32 next_on_frame[2]; // block index + 1
     u32 next_on_page[2]; // block index + 1: the x86 pages it was read from, for a change to their mappings
     u32 next_in_view; // block index + 1: blocks of one view, not of a shared kernel domain
-    bool dead, registered;
+    bool dead, registered, in_shared_hash;
     // For reuse. Only a block on one frame is ever reused, so the chains here are its first ones.
     bool on_frame, on_page, on_view, compat, avx;
     u8 cpl;
@@ -303,7 +303,7 @@ static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
     if (cpl == 3) {
         bool in_shared_dll_va = tr_compat
             ? ((u32)rip >= 0x50000000u)
-            : ((rip >= 0x50000000ULL && rip < 0x100000000ULL) || rip >= 0x70000000000ULL);
+            : (rip >= 0x50000000ULL);
         if (!in_shared_dll_va)
             return 0;
     }
@@ -315,6 +315,15 @@ static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
     u64 pfn = gpa >> 12;
     if (pfn >= frame_first_cr3_count || pfn > 0x00FFFFFFULL)
         return 0;
+    // Promote 64-bit system DLL VA space (SHARED_USER_BASE..SHARED_USER_END = 0x7FF8..0x7FFFFF)
+    // directly to KEY_PFN_USER on first touch so Process 1 does not duplicate shared DLL blocks
+    // into Part 1 and force Process 2 to re-translate them into Part 0, while keeping
+    // single-instance high-entropy ASLR EXEs (0x7FF6..0x7FF7) in private Part 1 with full
+    // cross-page direct linking until a second process shares the frame.
+    if (cpl == 3 && !tr_compat && rip >= SHARED_USER_BASE && rip < SHARED_USER_END) {
+        frame_first_cr3[pfn] = FRAME_SHARED_BIT;
+        return (int)(KEY_PFN_USER | (u32)pfn);
+    }
     u32 tag = (walk_paging_flags & TR_WALK_PAE)
                   ? (u32)((cr3 >> 5) & 0x7FFFFFFFu)
                   : (u32)((cr3 >> 12) & 0x7FFFFFFFu);
@@ -876,10 +885,10 @@ typedef struct {
 static L1MissSite l1_miss[MAX_L1_MISS];
 static int l1_miss_count;
 
-// Inline 64K view-hash fast probe matching _stub_lookup (keeps per-site br/blr for Apple indirect BTB
+// Inline 128K view-hash fast probe matching _stub_lookup (keeps per-site br/blr for Apple indirect BTB
 // and enforces tear-free key->arm->key address-dependent ordering + M3/M4 code_gen ISB check).
 static L1MissSite *emit_inline_hash_probe(bool is_call) {
-    _Static_assert(HASH_ENTRIES == (1ULL << 16), "inline hash probe assumes 64K hash table");
+    _Static_assert(HASH_ENTRIES == (1ULL << 17), "inline hash probe assumes 128K hash table");
     tr_ad_cache_forget();
     L1MissSite *m = &l1_miss[l1_miss_count++];
     m->is_call = is_call;
@@ -892,7 +901,8 @@ static L1MissSite *emit_inline_hash_probe(bool is_call) {
     if (need_sync)
         ldst(1, 8, S4, (Addr){.base = CTX, .imm = CTX_CODE_SYNCED_OFFSET});
     logic_sh(1, 2, 0, S1, S0, S0, 1, 16);                               // eor x17, x16, x16, lsr #16
-    add_ext(1, 0, 0, S3, R_HASH, S1, 1, 4);                             // add x23, x19, w17, uxth #4
+    bitfield(1, 2, S1, S1, 60, 16);                                     // ubfiz x17, x17, #4, #17 ((h & 0x1FFFF) << 4)
+    add_reg(1, 0, 0, S3, R_HASH, S1, 0);                                // add x23, x19, x17
     if (need_sync) {
         ldst(1, 8, AD, (Addr){.base = S3, .imm = 0});                   // ldr x20, [x23]
         logic_reg(1, 2, 0, AD, AD, S0);                                 // eor x20, x20, x16
@@ -8125,9 +8135,9 @@ void tr_init(const TrConfig *config) {
 }
 
 static inline u32 crc32c64(u64 v);
-static void shared_hash_insert(u32 key, u64 rip, u64 arm) {
+static bool shared_hash_insert(u32 key, u64 rip, u64 arm) {
     if (!cfg.priv || !(key & KEY_DOMAIN) || !arm)
-        return;
+        return false;
     SharedHashEntry *t = (SharedHashEntry *)(cfg.priv + OFF_SHARED_HASH);
     u32 h = crc32c64(rip ^ ((u64)key << 40)) & (u32)(SHARED_HASH_ENTRIES - 1);
     u32 tomb = ~0u;
@@ -8141,7 +8151,7 @@ static void shared_hash_insert(u32 key, u64 rip, u64 arm) {
                 __atomic_store_n(&t[h].arm, arm, __ATOMIC_RELAXED);
                 __atomic_store_n(&t[h].seq, s + 2ULL, __ATOMIC_RELEASE);
             }
-            return;
+            return true;
         }
         if (erip == 1 && tomb == ~0u)
             tomb = h;
@@ -8152,7 +8162,7 @@ static void shared_hash_insert(u32 key, u64 rip, u64 arm) {
                 // Never rebuild in-place while EL0 readers probe concurrently: cap load factor at 75%
                 // until the next parked code-cache reset clears OFF_SHARED_HASH cleanly.
                 if (shared_hash_used >= (SHARED_HASH_ENTRIES * 3) / 4)
-                    return;
+                    return false;
                 shared_hash_used++;
             }
             u64 s = t[h].seq;
@@ -8162,9 +8172,10 @@ static void shared_hash_insert(u32 key, u64 rip, u64 arm) {
             __atomic_store_n(&t[h].key, key, __ATOMIC_RELAXED);
             __atomic_store_n(&t[h].rip, rip, __ATOMIC_RELEASE);
             __atomic_store_n(&t[h].seq, s + 2ULL, __ATOMIC_RELEASE);
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single) {
@@ -8195,16 +8206,21 @@ TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx
             r.frames[1] = hblocks[hit - 1].frame[1];
             r.page1 = hblocks[hit - 1].frame[1] != ~0ULL ? hblocks[hit - 1].page1 : 0;
             r.key = hit_key;
-            if (hit_key & KEY_DOMAIN)
-                shared_hash_insert((u32)hit_key, rip, r.arm);
+            if ((hit_key & KEY_DOMAIN) && !last_tr_block->in_shared_hash) {
+                if (shared_hash_insert((u32)hit_key, rip, r.arm))
+                    last_tr_block->in_shared_hash = true;
+            }
             return r;
         }
     }
     TrResult r = do_translate(key, view, cr3, cpl, rip, single);
     if ((r.key & KEY_DOMAIN) && cpl == 3 && !r.unprotected)
         stats.shared_blocks++;
-    if (!single && (r.key & KEY_DOMAIN) && !r.unprotected && !r.fetch_fault_va && r.arm)
-        shared_hash_insert((u32)r.key, rip, r.arm);
+    if (!single && (r.key & KEY_DOMAIN) && !r.unprotected && !r.fetch_fault_va && r.arm) {
+        if (shared_hash_insert((u32)r.key, rip, r.arm) && last_tr_block &&
+            last_tr_block->rip == rip && (int)last_tr_block->view == r.key)
+            last_tr_block->in_shared_hash = true;
+    }
     return r;
 }
 
@@ -8536,6 +8552,7 @@ static void hash_remove_entry(int view, u64 rip, u64 arm, bool sample) {
 
 static void invalidate_shared_hashes(u32 idx, bool sample) {
     HostBlock *hb = &hblocks[idx];
+    hb->in_shared_hash = false;
     if (cfg.priv && (hb->view & KEY_DOMAIN)) {
         SharedHashEntry *st = (SharedHashEntry *)(cfg.priv + OFF_SHARED_HASH);
         u32 sh = crc32c64(hb->rip ^ ((u64)hb->view << 40)) & (u32)(SHARED_HASH_ENTRIES - 1);
@@ -8653,9 +8670,11 @@ int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
 
 void tr_view_forget(int view) {
     fetch_cache_reset();
-    hash_empty(view);
-    hash_slots_used[view] = 0;
-    l1_cache_clear_all_vcpus();
+    if (hash_slots_used[view] != 0) {
+        hash_empty(view);
+        hash_slots_used[view] = 0;
+        l1_cache_clear_all_vcpus();
+    }
     stats.hash_forgets++;
 }
 
@@ -8724,10 +8743,12 @@ void tr_view_drop(int view) {
         }
     }
     view_head[view] = 0;
-    memset(hash_table(view), 0, HASH_BYTES);
-    hash_slots_used[view] = 0;
+    if (hash_slots_used[view] != 0) {
+        memset(hash_table(view), 0, HASH_BYTES);
+        hash_slots_used[view] = 0;
+        l1_cache_clear_all_vcpus();
+    }
     hash_has_part1[view] = false;
-    l1_cache_clear_all_vcpus();
 }
 
 void tr_flush_all(void) {

@@ -32,7 +32,7 @@
 .set MON_FP_RELOAD_X87_BIT, 3
 .set SVC_LOOKUP_MISS, 4
 .set SVC_REP_PAGE, 71
-.set HASH_MASK, 0xFFFF
+.set HASH_MASK, 0x1FFFF
 .set SHARED_HASH_MASK, 0x3FFFFF
 
 .macro SAVE_ALL
@@ -626,14 +626,14 @@ _stub_lookup_l1:
     ldr x20, [x18, #CTX_CODE_SYNCED]
     eor x20, x20, x17
     cbnz x20, 4f
-5:  // Tear-free fill into per-vCPU OFF_L1_CACHE using (rip ^ (rip >> 4)) & 0xFFF, tagged with view via (x19 << 35).
+5:  // Tear-free fill into per-vCPU OFF_L1_CACHE using (rip ^ (rip >> 4)) & 0xFFF, tagged with view via (x19 << 34).
     lsr x17, x16, #48
     cbnz x17, 7f
     add x20, x18, #0xE00, lsl #12
     eor x17, x16, x16, lsr #4
     ubfiz x17, x17, #4, #12
     add x20, x20, x17
-    eor x17, x16, x19, lsl #35
+    eor x17, x16, x19, lsl #34
     stp x22, x17, [x20]
     ldr w17, [x18, #CTX_VCPU_COUNT]
     sub w17, w17, #1
@@ -667,7 +667,7 @@ _stub_lookup_l1_fast:
     ubfiz x17, x17, #4, #12
     add x20, x20, x17
     ldp x22, x23, [x20]
-    eor x17, x16, x19, lsl #35
+    eor x17, x16, x19, lsl #34
     eor x23, x23, x17
     cbnz x23, _stub_lookup_l1
     ret

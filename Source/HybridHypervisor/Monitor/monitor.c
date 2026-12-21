@@ -3657,6 +3657,74 @@ again:;
         }
         mon_unlock();
     }
+    // Lock-free EL1 fast path for same-page direct links inside PFN-shared Windows DLLs:
+    // avoids HC_TRANSLATE + global translatorLock when target is already live in OFF_SHARED_HASH.
+    if (!single && c->hybrid && !c->tr_flushed && !view_avx_disabled() &&
+        site != 0 && kind != 0 && is_ram(w.gpa)) {
+        bool is_leg32_kern = is_legacy32() && c->cpl == 0 && (u32)rip >= 0x80000000u;
+        u64 fgpa = w.gpa & ~0xfffULL;
+        u64 pfn = fgpa >> 12;
+        if ((c->cpl == 3 || is_leg32_kern) && pfn <= 0x00FFFFFFULL &&
+            (__atomic_load_n(&page_info[pfn], __ATOMIC_ACQUIRE) & PI_CODE)) {
+            u32 pfn_key = KEY_PFN_USER | (c->compat ? KEY_PFN_COMPAT : 0u) |
+                          (is_leg32_kern ? KEY_PFN_KERN : 0u) | (u32)pfn;
+            u64 arm = shared_hash_lookup(pfn_key, rip);
+            if (arm && *(u32 *)arm != 0 && *(u32 *)arm != (0xD4000001u | SVC_DEAD << 5)) {
+                BlockEntry *from = find_block(site);
+                BlockEntry *to = find_block(arm);
+                i64 d = ((i64)arm - (i64)site) >> 2;
+                if (from && to && from->key == pfn_key && to->key == pfn_key &&
+                    to->rip == rip && (PRIV_VA + OFF_CC + (u64)to->arm_off * 4ULL) == arm &&
+                    (from->rip & ~0xfffULL) == (rip & ~0xfffULL) &&
+                    d >= -(1 << 25) && d < (1 << 25)) {
+                    u64 fva = rip & ~0xfffULL;
+                    bool tracked = (me->last_x_view == c->view + 1 && me->last_x_va == fva &&
+                                    me->last_x_gpa == fgpa &&
+                                    __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE) == me->last_x_pt_seq &&
+                                    __atomic_load_n(&shadow_evict_seq, __ATOMIC_ACQUIRE) == me->last_x_evict_seq);
+                    if (!tracked) {
+                        mon_lock();
+                        me->lock_site = 3;
+                        bool held_by_peer = false;
+                        for (u32 cpu = 0; smp && cpu < c0->vcpu_count; cpu++) {
+                            MonCpu *m = (MonCpu *)(PRIV_VA + OFF_MON_CPU + cpu * CTX_SLOT);
+                            if (m != me && __atomic_load_n(&m->smc_held, __ATOMIC_ACQUIRE) == fgpa + 1) {
+                                held_by_peer = true;
+                                break;
+                            }
+                        }
+                        if (!held_by_peer && (page_info[pfn] & PI_CODE)) {
+                            pool_reclaim();
+                            track_root(v, rip, &w);
+                            mark_x_slot(shadow_slot(v, rip, &w, 0, 0));
+                            bool moved = false;
+                            if (smp) {
+                                Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
+                                moved = !now.ok || (now.gpa & ~0xfffULL) != fgpa;
+                            }
+                            if (moved) {
+                                mon_unlock();
+                                goto again;
+                            }
+                            if (*(u32 *)arm != 0 && *(u32 *)arm != (0xD4000001u | SVC_DEAD << 5)) {
+                                me->last_x_view = c->view + 1;
+                                me->last_x_va = fva;
+                                me->last_x_gpa = fgpa;
+                                me->last_x_pt_seq = __atomic_load_n(&pt_write_seq, __ATOMIC_ACQUIRE);
+                                me->last_x_evict_seq = __atomic_load_n(&shadow_evict_seq, __ATOMIC_ACQUIRE);
+                                tracked = true;
+                            }
+                        }
+                        mon_unlock();
+                    }
+                    if (tracked) {
+                        link_here(site, kind, arm, rip);
+                        return arm;
+                    }
+                }
+            }
+        }
+    }
     if (!single && is_ram(w.gpa)) {
         u64 fgpa = w.gpa & ~0xfffULL;
         if (!(__atomic_load_n(&page_info[fgpa >> 12], __ATOMIC_ACQUIRE) & PI_CODE)) {
