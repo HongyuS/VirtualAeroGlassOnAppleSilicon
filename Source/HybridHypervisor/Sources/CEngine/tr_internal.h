@@ -403,9 +403,11 @@ void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 typedef struct {
     u16 next_use[8]; // distance to next read of ymm8..15 before drop/overwrite/exit (0xFFFF = none)
     u8 rewrite_mask; // bit r (0..7): ymm(8+r) will be written again before next flush point (safe to defer STR)
+    u8 dead_kill_mask; // bit r (0..7): ymm(8+r) is not read here and guaranteed overwritten within <=3 cache-safe ops
 } YmmInsnHint;
 void tr_ymm_cache_reset(void);
 bool tr_ymm_cache_has_dirty(void);
+bool tr_ymm_cache_has_killed_dirty(void);
 int tr_ymm_cache_dirty_run(void);
 void tr_ymm_cache_set_defer(bool allow_defer);
 void tr_ymm_cache_set_hint(const YmmInsnHint *hint);

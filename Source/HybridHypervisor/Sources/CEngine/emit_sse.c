@@ -71,6 +71,7 @@ static YmmCacheSlot ymm_cache[YMM_CACHE_SLOTS];
 static u32 ymm_cache_clk;
 static int ymm_dirty_run_cnt;
 static bool ymm_cache_allow_defer = true;
+static u8 ymm_killed_dirty_mask;
 static const YmmInsnHint *ymm_cur_hint;
 
 void tr_ymm_cache_reset(void) {
@@ -83,15 +84,20 @@ void tr_ymm_cache_reset(void) {
     ymm_cache_clk = 0;
     ymm_dirty_run_cnt = 0;
     ymm_cache_allow_defer = true;
+    ymm_killed_dirty_mask = 0;
     ymm_cur_hint = NULL;
 }
 
 bool tr_ymm_cache_has_dirty(void) {
+    if (ymm_killed_dirty_mask != 0)
+        return true;
     for (int s = 0; s < YMM_CACHE_SLOTS; s++)
         if (ymm_cache[s].xreg >= YMM_PINNED && ymm_cache[s].dirty)
             return true;
     return false;
 }
+
+bool tr_ymm_cache_has_killed_dirty(void) { return ymm_killed_dirty_mask != 0; }
 
 int tr_ymm_cache_dirty_run(void) { return ymm_dirty_run_cnt; }
 
@@ -123,6 +129,7 @@ void tr_ymm_cache_flush_dirty(void) {
         if (ymm_cache[s].xreg >= YMM_PINNED && ymm_cache[s].dirty)
             ymm_cache_store_slot(s);
     ymm_dirty_run_cnt = 0;
+    ymm_killed_dirty_mask = 0;
 }
 
 void tr_ymm_cache_flush_and_drop(void) {
@@ -185,6 +192,7 @@ static void ymm_cache_drop_xreg(int reg) {
 static void ymm_cache_mark_written_src(int reg, int alt_src) {
     if (reg < YMM_PINNED)
         return;
+    ymm_killed_dirty_mask &= (u8)~(1u << (reg - YMM_PINNED));
     int s = ymm_cache_find_slot(reg);
     if (s < 0)
         return;
@@ -215,8 +223,10 @@ static int ymm_cache_get_ex(int reg, bool load_if_miss, bool will_write, bool al
     for (int s = 0; s < slot_limit; s++) {
         if (ymm_cache[s].xreg == (int8_t)reg) {
             ymm_cache[s].age = ++ymm_cache_clk;
-            if (will_write)
+            if (will_write) {
                 tr_ymm_hi_zero_mask &= (u16)~(1u << reg);
+                ymm_killed_dirty_mask &= (u8)~(1u << (reg - YMM_PINNED));
+            }
             if (pin_mask)
                 *pin_mask |= (u8)(1u << s);
             return ymm_cache_vreg[s];
@@ -226,8 +236,10 @@ static int ymm_cache_get_ex(int reg, bool load_if_miss, bool will_write, bool al
     bool reg_rw = will_write && ymm_cache_allow_defer && ymm_cur_hint &&
                   (((ymm_cur_hint->rewrite_mask >> (reg - YMM_PINNED)) & 1u) != 0);
     if (allow_bypass && ymm_cur_hint && reg_nu == 0xFFFFu && !reg_rw) {
-        if (will_write)
+        if (will_write) {
             tr_ymm_hi_zero_mask &= (u16)~(1u << reg);
+            ymm_killed_dirty_mask &= (u8)~(1u << (reg - YMM_PINNED));
+        }
         return -1;
     }
     int best = -1;
@@ -242,27 +254,46 @@ static int ymm_cache_get_ex(int reg, bool load_if_miss, bool will_write, bool al
             break;
         }
         u16 s_nu = ymm_cur_hint ? ymm_cur_hint->next_use[ymm_cache[s].xreg - YMM_PINNED] : 0u;
+        bool s_kill = ymm_cache[s].dirty && ymm_cache_allow_defer && !tr_single_step && ymm_cur_hint &&
+                      (((ymm_cur_hint->dead_kill_mask >> (ymm_cache[s].xreg - YMM_PINNED)) & 1u) != 0);
+        bool best_kill = best >= 0 && ymm_cache[best].dirty && ymm_cache_allow_defer && !tr_single_step && ymm_cur_hint &&
+                         (((ymm_cur_hint->dead_kill_mask >> (ymm_cache[best].xreg - YMM_PINNED)) & 1u) != 0);
+        bool s_free = !ymm_cache[s].dirty || s_kill;
+        bool best_free = best >= 0 && (!ymm_cache[best].dirty || best_kill);
         if (best < 0 ||
             s_nu > best_nu ||
-            (s_nu == best_nu && !ymm_cache[s].dirty && ymm_cache[best].dirty) ||
-            (s_nu == best_nu && ymm_cache[s].dirty == ymm_cache[best].dirty && ymm_cache[s].age < ymm_cache[best].age)) {
+            (s_nu == best_nu && s_free && !best_free) ||
+            (s_nu == best_nu && s_free == best_free && ymm_cache[s].age < ymm_cache[best].age)) {
             best = s;
             best_nu = s_nu;
         }
     }
     if (best < 0) {
-        if (will_write)
+        if (will_write) {
             tr_ymm_hi_zero_mask &= (u16)~(1u << reg);
+            ymm_killed_dirty_mask &= (u8)~(1u << (reg - YMM_PINNED));
+        }
         return -1;
     }
     if (allow_bypass && ymm_cur_hint && ymm_cache[best].xreg >= YMM_PINNED &&
         best_nu != 0xFFFFu && reg_nu >= best_nu && !reg_rw) {
-        if (will_write)
+        if (will_write) {
             tr_ymm_hi_zero_mask &= (u16)~(1u << reg);
+            ymm_killed_dirty_mask &= (u8)~(1u << (reg - YMM_PINNED));
+        }
         return -1;
     }
-    if (ymm_cache[best].xreg >= YMM_PINNED && ymm_cache[best].dirty)
-        ymm_cache_store_slot(best);
+    if (ymm_cache[best].xreg >= YMM_PINNED && ymm_cache[best].dirty) {
+        int victim_r = ymm_cache[best].xreg - YMM_PINNED;
+        bool can_kill = ymm_cache_allow_defer && !tr_single_step && ymm_cur_hint &&
+                        (((ymm_cur_hint->dead_kill_mask >> victim_r) & 1u) != 0);
+        if (can_kill) {
+            ymm_killed_dirty_mask |= (u8)(1u << victim_r);
+            ymm_cache[best].dirty = false;
+        } else {
+            ymm_cache_store_slot(best);
+        }
+    }
     ymm_cache[best].xreg = (int8_t)reg;
     ymm_cache[best].dirty = false;
     ymm_cache[best].pinned = false;
@@ -278,8 +309,10 @@ static int ymm_cache_get_ex(int reg, bool load_if_miss, bool will_write, bool al
             vldst(4, true, vreg, a);
         }
     }
-    if (will_write)
+    if (will_write) {
         tr_ymm_hi_zero_mask &= (u16)~(1u << reg);
+        ymm_killed_dirty_mask &= (u8)~(1u << (reg - YMM_PINNED));
+    }
     return vreg;
 }
 
@@ -3945,8 +3978,11 @@ static bool ymm_pinned(int ymm) { return ymm < YMM_PINNED; }
 
 // An upper half copied to or from v: a move for a register that has its own, the context for the rest.
 static void ymm_hi_ldst(bool load, int v, int ymm) {
-    if (!load)
+    if (!load) {
         tr_ymm_hi_zero_mask &= (u16)~(1u << ymm);
+        if (ymm >= YMM_PINNED)
+            ymm_killed_dirty_mask &= (u8)~(1u << (ymm - YMM_PINNED));
+    }
     if (ymm_pinned(ymm)) {
         if (load)
             vmov(v, V_YMM_HI + ymm);
@@ -3960,6 +3996,7 @@ static void ymm_hi_ldst(bool load, int v, int ymm) {
 
 static void ymm_hi_zero(int ymm) {
     if (ymm >= YMM_PINNED) {
+        ymm_killed_dirty_mask &= (u8)~(1u << (ymm - YMM_PINNED));
         int ps = ymm_cache_find_slot(ymm);
         if (ps >= 0 && ymm_cache[ps].pinned) {
             if ((tr_ymm_hi_zero_mask >> ymm) & 1u)
@@ -4388,12 +4425,38 @@ static void emit_vex_shift_imm_lane(int dst_v, int src_v, int opc, int sub, int 
     }
 }
 
-// 128-bit lane of vpmaddubsw via FEAT_I8MM USDOT using only {V_S0, V_S1, acc0_tmp}.
-// Requires a and b not in {V_S0, V_S1, acc0_tmp}; safe for any dst aliasing a or b.
+// 128-bit lane of vpmaddubsw via FEAT_I8MM USDOT writing directly into dst as even-pair accumulator.
+// Uses only {V_S0, V_S1}. Requires dst != b, dst/b not in {V_S0, V_S1}, a != V_S0.
+// Safe for dst == a, a == b, and a == V_S1 (uses bic+eor identity when a == V_S1).
+static void emit_pmaddubsw_usdot_lane_in_dst(int dst, int a, int b) {
+    E(0x4F07C7E0u | V_S0);                    // movi  v24.4s, #0xff, msl #8 (0x0000FFFF x4)
+    if (a == V_S1) {
+        RRR(0x4E601C00u, V_S0, V_S1, V_S0);   // bic   v24.16b, v25.16b, v24.16b (odd pairs)
+        RRR(0x6E201C00u, V_S1, V_S1, V_S0);   // eor   v25.16b, v25.16b, v24.16b (even pairs = a ^ odd)
+    } else {
+        RRR(0x4E201C00u, V_S1, a, V_S0);      // and   v25.16b, a.16b, v24.16b (even pairs)
+        RRR(0x4E601C00u, V_S0, a, V_S0);      // bic   v24.16b, a.16b, v24.16b (odd pairs)
+    }
+    E(0x4F00E400u | (u32)dst);                // movi  dst.16b, #0
+    RRR(0x4E809C00u, dst, V_S1, b);           // usdot dst.4s, v25.16b, b.16b
+    E(0x4F00E400u | V_S1);                    // movi  v25.16b, #0
+    RRR(0x4E809C00u, V_S1, V_S0, b);          // usdot v25.4s, v24.16b, b.16b
+    RR(0x0E614800u, dst, dst);                // sqxtn dst.4h, dst.4s
+    RR(0x0E614800u, V_S1, V_S1);              // sqxtn v25.4h, v25.4s
+    RRR(0x4E403800u, dst, dst, V_S1);         // zip1  dst.8h, dst.8h, v25.8h
+}
+
+// 128-bit lane of vpmaddubsw via FEAT_I8MM USDOT using {V_S0, V_S1, acc0_tmp} for dst == b aliasing.
+// Requires b not in {V_S0, V_S1, acc0_tmp}, a not in {V_S0, acc0_tmp}; supports a == V_S1.
 static void emit_pmaddubsw_usdot_lane(int dst, int a, int b, int acc0_tmp) {
     E(0x4F07C7E0u | V_S0);                    // movi  v24.4s, #0xff, msl #8 (0x0000FFFF x4)
-    RRR(0x4E201C00u, V_S1, a, V_S0);          // and   v25.16b, a.16b, v24.16b (even pairs)
-    RRR(0x4E601C00u, V_S0, a, V_S0);          // bic   v24.16b, a.16b, v24.16b (odd pairs)
+    if (a == V_S1) {
+        RRR(0x4E601C00u, V_S0, V_S1, V_S0);   // bic   v24.16b, v25.16b, v24.16b (odd pairs)
+        RRR(0x6E201C00u, V_S1, V_S1, V_S0);   // eor   v25.16b, v25.16b, v24.16b (even pairs)
+    } else {
+        RRR(0x4E201C00u, V_S1, a, V_S0);      // and   v25.16b, a.16b, v24.16b (even pairs)
+        RRR(0x4E601C00u, V_S0, a, V_S0);      // bic   v24.16b, a.16b, v24.16b (odd pairs)
+    }
     E(0x4F00E400u | (u32)acc0_tmp);           // movi  acc0_tmp.16b, #0
     RRR(0x4E809C00u, acc0_tmp, V_S1, b);      // usdot acc0_tmp.4s, v25.16b, b.16b
     E(0x4F00E400u | V_S1);                    // movi  v25.16b, #0
@@ -4401,6 +4464,33 @@ static void emit_pmaddubsw_usdot_lane(int dst, int a, int b, int acc0_tmp) {
     RR(0x0E614800u, acc0_tmp, acc0_tmp);      // sqxtn acc0_tmp.4h, acc0_tmp.4s
     RR(0x0E614800u, V_S1, V_S1);              // sqxtn v25.4h, v25.4s
     RRR(0x4E403800u, dst, acc0_tmp, V_S1);    // zip1  dst.8h, acc0_tmp.8h, v25.8h
+}
+
+static bool vex_pack_ops(const Insn *in, u32 *out_lo, u32 *out_hi) {
+    if (in->pfx != 0x66)
+        return false;
+    if (in->vex_map == 1) {
+        switch (in->opc) {
+            case 0x63: *out_lo = 0x0E214800u; *out_hi = 0x4E214800u; return true; // vpacksswb
+            case 0x67: *out_lo = 0x2E212800u; *out_hi = 0x6E212800u; return true; // vpackuswb
+            case 0x6B: *out_lo = 0x0E614800u; *out_hi = 0x4E614800u; return true; // vpackssdw
+        }
+    } else if (in->vex_map == 2 && in->opc == 0x2B) {
+        *out_lo = 0x2E612800u; *out_hi = 0x6E612800u; return true; // vpackusdw
+    }
+    return false;
+}
+
+// 128-bit lane for vpacksswb/vpackuswb/vpackssdw/vpackusdw. Uses at most V_S0 (only when dst == b).
+static void emit_vex_pack_lane(int dst, int a, int b, u32 op_lo, u32 op_hi) {
+    if (dst != b) {
+        RR(op_lo, dst, a);
+        RR(op_hi, dst, b);
+    } else {
+        RR(op_lo, V_S0, a);
+        RR(op_hi, V_S0, b);
+        vmov(dst, V_S0);
+    }
 }
 
 static bool vex_vnni_is_cache_fast(const Insn *in) {
@@ -4611,11 +4701,25 @@ int tr_vex_cache_preserved_slots(const Insn *in) {
     if (map == 1 &&
         ((opc == 0x6E && pfx == 0x66) || (opc == 0x7E && (pfx == 0xF3 || pfx == 0x66)) || (opc == 0xD6 && pfx == 0x66)))
         return 6;
-    // 13) vpmaddubsw (Map 2 66 04) with FEAT_I8MM preserves slots 0..2 ({v26..v28})
-    if (tr_has_i8mm && map == 2 && pfx == 0x66 && opc == 0x04)
-        return 3;
+    // 13) vpmaddubsw (Map 2 66 04) with FEAT_I8MM USDOT:
+    //   - 128-bit reg-reg (d != rm): preserves all 6 slots ({V_S0, V_S1} only)
+    //   - 128-bit mem / self-alias, 256-bit reg with d<8 or rm<8: preserves 5 slots ({v26..v30})
+    //   - 256-bit mem (ldp q30, q31 for exact #PF) or 256-bit reg with d>=8 && rm>=8: guarantees 4 slots ({v26..v29})
+    if (tr_has_i8mm && map == 2 && pfx == 0x66 && opc == 0x04) {
+        if (!in->vex_l)
+            return (in->rm_reg && in->reg != in->rm) ? 6 : 5;
+        if (!in->rm_reg)
+            return 4;
+        if (in->reg == in->rm)
+            return in->reg < YMM_PINNED ? 5 : 4;
+        return (in->reg < YMM_PINNED || in->rm < YMM_PINNED) ? 5 : 4;
+    }
     // 14) AVX-VNNI cache-preserving forms (W=0 only; W=1 must flush & #UD)
     if (vex_vnni_is_cache_fast(in))
+        return 6;
+    // 15) Packed saturating packs: vpacksswb / vpackuswb / vpackssdw / vpackusdw
+    u32 pack_lo = 0, pack_hi = 0;
+    if (vex_pack_ops(in, &pack_lo, &pack_hi))
         return 6;
     return 0;
 }
@@ -4694,8 +4798,9 @@ void tr_vex_ymm8_15_access(const Insn *in, u8 *out_rd, u8 *out_wr, bool *out_ful
                 rd = (u8)(Y8_BIT(d) | Y8_BIT(v) | (rm_reg ? Y8_BIT(rm) : 0u));
             wr = Y8_BIT(d);
             full = true;
-        } else if ((map == 1 && pfx == 0x66 && (opc == 0xF4 || opc == 0xF5 || opc == 0xE4 || opc == 0xE5)) ||
-                   (map == 2 && pfx == 0x66 && (opc == 0x28 || opc == 0x04))) {
+        } else if ((map == 1 && pfx == 0x66 && (opc == 0xF4 || opc == 0xF5 || opc == 0xE4 || opc == 0xE5 ||
+                                                opc == 0x63 || opc == 0x67 || opc == 0x6B)) ||
+                   (map == 2 && pfx == 0x66 && (opc == 0x28 || opc == 0x04 || opc == 0x2B))) {
             if (L)
                 rd = (u8)(Y8_BIT(v) | (rm_reg ? Y8_BIT(rm) : 0u));
             wr = Y8_BIT(d);
@@ -5493,39 +5598,185 @@ static void emit_vex_body(const Insn *in, int live) {
         return;
     }
 
-    // 13) vpmaddubsw (Map 2 66 04) with FEAT_I8MM USDOT — preserves slots 0..2 ({v26..v28}), borrows {v29..v31}
+    // 13) vpmaddubsw (Map 2 66 04) with FEAT_I8MM USDOT — preserves 4..6 YMM8..15 slots using in-dst accumulator
     if (tr_has_i8mm && map == 2 && pfx == 0x66 && opc == 0x04) {
-        ymm_cache_evict_above(3);
-        int b_lo = in->rm;
         if (!in->rm_reg) {
             int r = addr_reg(in);
-            if (L)
-                E(0xAD400000u | (u32)31 << 10 | (u32)r << 5 | (u32)30); // ldp q30, q31, [r]
-            else
-                vldst(4, true, 30, (Addr){.base = r});
-            b_lo = 30;
-        }
-        emit_pmaddubsw_usdot_lane(d, vvvv, b_lo, 29);
-        if (L) {
+            if (!L) {
+                ymm_cache_evict_above(5);
+                vldst(4, true, 31, (Addr){.base = r});
+                emit_pmaddubsw_usdot_lane_in_dst(d, vvvv, 31);
+                ymm_hi_zero(d);
+                return;
+            }
+            // Load both 128-bit halves before writing d so any #PF leaves architectural state intact.
+            ymm_cache_evict_above(4);
+            E(0xAD400000u | (u32)31 << 10 | (u32)r << 5 | (u32)30); // ldp q30, q31, [r]
+            emit_pmaddubsw_usdot_lane_in_dst(d, vvvv, 30);
             u8 pin = 0;
-            int ha = ymm_cache_get_ex(vvvv, true, false, true, 3, &pin);
+            int ha = ymm_cache_get_ex(vvvv, true, false, true, 4, &pin);
+            int hd = ymm_cache_get_ex(d, false, true, true, 4, &pin);
             if (ha < 0) {
-                ymm_hi_ldst(true, 30, vvvv);
-                ha = 30;
+                ymm_hi_ldst(true, V_S1, vvvv);
+                ha = V_S1;
             }
-            int hb = !in->rm_reg ? 31 : ((in->rm == vvvv) ? ha : ymm_cache_get_ex(in->rm, true, false, true, 3, &pin));
-            if (hb < 0) {
-                ymm_hi_ldst(true, 31, in->rm);
-                hb = 31;
-            }
-            int hd = ymm_cache_get_ex(d, false, true, true, 3, &pin);
-            int out_h = hd >= 0 ? hd : 30;
-            emit_pmaddubsw_usdot_lane(out_h, ha, hb, 29);
+            int out_h = hd >= 0 ? hd : 30; // q30 is dead after the low lane finishes
+            emit_pmaddubsw_usdot_lane_in_dst(out_h, ha, 31);
             if (hd >= 0) {
                 if (d >= YMM_PINNED)
                     ymm_cache_mark_written(d);
             } else {
                 ymm_hi_ldst(false, out_h, d);
+            }
+            return;
+        }
+        if (d != in->rm) {
+            emit_pmaddubsw_usdot_lane_in_dst(d, vvvv, in->rm);
+            if (!L) {
+                ymm_hi_zero(d);
+                return;
+            }
+            u8 pin = 0;
+            int hb = ymm_cache_get_ex(in->rm, true, false, true, 6, &pin);
+            int ha = (vvvv == in->rm) ? hb : ymm_cache_get_ex(vvvv, true, false, true, 6, &pin);
+            int hd = ymm_cache_get_ex(d, false, true, true, 6, &pin);
+            bool hd_cached = (hd >= 0);
+            int out_h = hd;
+            if (hb < 0 && hd_cached && out_h == 31) {
+                hd_cached = false;
+                out_h = -1;
+            }
+            if (hb < 0 && !hd_cached) {
+                // Only reachable when d >= 8 && rm >= 8 (preserved_slots == 4, so v30/v31 are unpinned).
+                if (ha == 30 || ha == 31) {
+                    vmov(V_S1, ha);
+                    ha = V_S1;
+                }
+                ymm_cache_evict_above(4);
+                ymm_hi_ldst(true, 31, in->rm);
+                hb = 31;
+                if (vvvv == in->rm)
+                    ha = 31;
+                out_h = 30;
+            } else if (hb < 0) {
+                if (ha == 31) {
+                    vmov(V_S1, 31);
+                    ha = V_S1;
+                }
+                ymm_cache_evict_above(5);
+                ymm_hi_ldst(true, 31, in->rm);
+                hb = 31;
+                if (vvvv == in->rm)
+                    ha = 31;
+            } else if (!hd_cached) {
+                if (hb == 31) {
+                    // Only reachable when d >= 8 && rm >= 8 (preserved_slots == 4).
+                    // Preserve hb (currently in v31) by using v30 as out_h without evicting v31.
+                    if (ha == 30) {
+                        vmov(V_S1, 30);
+                        ha = V_S1;
+                    }
+                    if (ymm_cache[4].xreg >= YMM_PINNED && ymm_cache[4].dirty)
+                        ymm_cache_store_slot(4);
+                    ymm_cache[4].xreg = -1;
+                    ymm_cache[4].dirty = false;
+                    ymm_cache[4].pinned = false;
+                    out_h = 30;
+                } else {
+                    if (ha == 31) {
+                        vmov(V_S1, 31);
+                        ha = V_S1;
+                    }
+                    ymm_cache_evict_above(5);
+                    out_h = 31;
+                }
+            }
+            if (ha < 0) {
+                ymm_hi_ldst(true, V_S1, vvvv);
+                ha = V_S1;
+            }
+            emit_pmaddubsw_usdot_lane_in_dst(out_h, ha, hb);
+            if (hd_cached) {
+                if (d >= YMM_PINNED)
+                    ymm_cache_mark_written(d);
+            } else {
+                ymm_hi_ldst(false, out_h, d);
+            }
+            return;
+        }
+        // Self-aliasing d == in->rm: borrow v31 as acc0_tmp (preserves 5 slots for d < 8, 4 for d >= 8).
+        ymm_cache_evict_above(5);
+        emit_pmaddubsw_usdot_lane(d, vvvv, in->rm, 31);
+        if (L) {
+            u8 pin = 0;
+            int hb = ymm_cache_get_ex(d, true, true, true, 5, &pin);
+            bool hb_cached = (hb >= 0);
+            int ha = (vvvv == d) ? hb : ymm_cache_get_ex(vvvv, true, false, true, 5, &pin);
+            if (!hb_cached) {
+                if (ha == 30) {
+                    vmov(V_S1, 30);
+                    ha = V_S1;
+                }
+                ymm_cache_evict_above(4);
+                ymm_hi_ldst(true, 30, d);
+                hb = 30;
+                if (vvvv == d)
+                    ha = 30;
+            }
+            if (ha < 0) {
+                ymm_hi_ldst(true, V_S1, vvvv);
+                ha = V_S1;
+            }
+            emit_pmaddubsw_usdot_lane(hb, ha, hb, 31);
+            if (hb_cached) {
+                if (d >= YMM_PINNED)
+                    ymm_cache_mark_written(d);
+            } else {
+                ymm_hi_ldst(false, hb, d);
+            }
+        } else {
+            ymm_hi_zero(d);
+        }
+        return;
+    }
+
+    // 15) vpacksswb / vpackuswb / vpackssdw / vpackusdw — 6-slot YMM8..15 cache-preserving fast path
+    u32 pack_lo = 0, pack_hi = 0;
+    if (vex_pack_ops(in, &pack_lo, &pack_hi)) {
+        int b_lo = in->rm;
+        if (!in->rm_reg) {
+            int r = addr_reg(in);
+            if (L)
+                E(0xAD400000u | (u32)V_S1 << 10 | (u32)r << 5 | (u32)V_S0); // ldp q24, q25, [r]
+            else
+                vldst(4, true, V_S0, (Addr){.base = r});
+            b_lo = V_S0;
+        }
+        emit_vex_pack_lane(d, vvvv, b_lo, pack_lo, pack_hi);
+        if (L) {
+            u8 pin = 0;
+            int ha = ymm_cache_get(vvvv, true, false, &pin);
+            int hb = !in->rm_reg ? V_S1 : ((in->rm == vvvv) ? ha : ymm_cache_get(in->rm, true, false, &pin));
+            int hd = ymm_cache_get(d, false, true, &pin);
+            if (ha < 0) {
+                ymm_hi_ldst(true, V_S0, vvvv);
+                ha = V_S0;
+                if (in->rm_reg && in->rm == vvvv)
+                    hb = V_S0;
+            }
+            if (hb < 0) {
+                ymm_hi_ldst(true, V_S1, in->rm);
+                hb = V_S1;
+            }
+            if (hd >= 0) {
+                emit_vex_pack_lane(hd, ha, hb, pack_lo, pack_hi);
+                if (d >= YMM_PINNED)
+                    ymm_cache_mark_written(d);
+            } else {
+                int out_t = (hb == V_S0) ? V_S1 : V_S0;
+                RR(pack_lo, out_t, ha);
+                RR(pack_hi, out_t, hb);
+                ymm_hi_ldst(false, out_t, d);
             }
         } else {
             ymm_hi_zero(d);

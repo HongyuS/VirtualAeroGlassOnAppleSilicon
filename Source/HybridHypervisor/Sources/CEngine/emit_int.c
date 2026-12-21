@@ -3326,7 +3326,26 @@ static void emit_bitscan(const Insn *in, int live) {
     }
     if (tr_has_cssc) {
         cnt(1, S2, S1);
-    } else if (tr_hybrid) {
+    } else if (!tr_hybrid || tr_sse_get_neon_touched()) {
+        // fmov d24, x17; cnt v24.8b, v24.8b; addv b24, v24.8b; fmov w22, s24
+        E(0x9E670000u | S1 << 5 | V_S0);
+        E(0x0E205800u | V_S0 << 5 | V_S0);
+        E(0x0E31B800u | V_S0 << 5 | V_S0);
+        E(0x1E260000u | V_S0 << 5 | S2);
+    } else {
+        // Hybrid M1-M3 fast path: guard NEON popcnt on CR0.TS == 0 so POPCNT never
+        // triggers a spurious #NM when CR0.TS is set (falls back to scalar SWAR).
+        Addr cr0_a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, cr0)};
+        ldst(1, 4, S2, cr0_a);
+        u32 *slow = tr_cc;
+        tbz(1, S2, 3, 0);
+        E(0x9E670000u | S1 << 5 | V_S0);
+        E(0x0E205800u | V_S0 << 5 | V_S0);
+        E(0x0E31B800u | V_S0 << 5 | V_S0);
+        E(0x1E260000u | V_S0 << 5 | S2);
+        u32 *done = tr_cc;
+        b_rel(0);
+        *slow |= ((u32)(tr_cc - slow) & 0x3fffu) << 5;
         u32 m55, m33, m0f;
         logimm(0x5555555555555555ULL, 1, &m55);
         logimm(0x3333333333333333ULL, 1, &m33);
@@ -3343,12 +3362,7 @@ static void emit_bitscan(const Insn *in, int live) {
         movimm(S3, 0x0101010101010101ULL);
         mul(1, S2, S2, S3);
         lsr_imm(1, S2, S2, 56);
-    } else {
-        // fmov d24, x17; cnt v24.8b, v24.8b; addv b24, v24.8b; fmov w22, s24
-        E(0x9E670000u | S1 << 5 | V_S0);
-        E(0x0E205800u | V_S0 << 5 | V_S0);
-        E(0x0E31B800u | V_S0 << 5 | V_S0);
-        E(0x1E260000u | V_S0 << 5 | S2);
+        *done |= (u32)(tr_cc - done) & 0x3ffffffu;
     }
     gpr_write(in->reg, sz, false, S2);
     if (live) {

@@ -3831,56 +3831,77 @@ static bool ymm_op_drops_cache(const Insn *in) {
 static void compute_ymm_hints(const Insn *list, int ph_lo, int ph_hi, const bool *is_target,
                               int loop_L, u8 ph_kind, YmmInsnHint *hints) {
     u16 next_rd[8], next_wr[8];
+    u8 dead_dist[8];
     for (int r = 0; r < 8; r++) {
         next_rd[r] = 0xFFFFu;
         next_wr[r] = 0xFFFFu;
+        dead_dist[r] = 0xFFu;
     }
     for (int i = ph_hi; i >= ph_lo; i--) {
         const Insn *in = &list[i];
+        bool cache_safe = tr_vex_is_cache_safe_nonfaulting(in);
+        u8 rd_i = 0, wr_i = 0;
+        bool full_wr_i = false;
+        if (in->op == OP_VEX)
+            tr_vex_ymm8_15_access(in, &rd_i, &wr_i, &full_wr_i);
         u8 rw_mask = 0;
+        u8 kill_mask = 0;
         for (int r = 0; r < 8; r++) {
             hints[i].next_use[r] = next_rd[r];
             if (next_wr[r] <= 11u)
                 rw_mask |= (u8)(1u << r);
+            if (cache_safe && !((rd_i >> r) & 1u) &&
+                (dead_dist[r] <= 3u || (full_wr_i && ((wr_i >> r) & 1u))))
+                kill_mask |= (u8)(1u << r);
         }
         hints[i].rewrite_mask = rw_mask;
+        hints[i].dead_kill_mask = kill_mask;
 
         // Advance distances by 1 for instruction i - 1.
         for (int r = 0; r < 8; r++) {
             if (next_rd[r] < 0xFFFEu) next_rd[r]++;
             if (next_wr[r] < 0xFFFEu) next_wr[r]++;
+            if (dead_dist[r] < 0xFEu) dead_dist[r]++;
         }
 
         if (ymm_op_drops_cache(in)) {
             for (int r = 0; r < 8; r++) {
                 next_rd[r] = 0xFFFFu;
                 next_wr[r] = 0xFFFFu;
+                dead_dist[r] = 0xFFu;
             }
         } else if (in->op == OP_VEX) {
-            u8 rd = 0, wr = 0;
-            bool full_wr = false;
-            tr_vex_ymm8_15_access(in, &rd, &wr, &full_wr);
             for (int r = 0; r < 8; r++) {
-                if (((wr >> r) & 1u) && full_wr)
+                if (((wr_i >> r) & 1u) && full_wr_i) {
                     next_rd[r] = 0xFFFFu;
-                if ((rd >> r) & 1u)
+                    if (cache_safe)
+                        dead_dist[r] = 1u;
+                }
+                if ((rd_i >> r) & 1u) {
                     next_rd[r] = 1u;
-                if ((wr >> r) & 1u)
+                    dead_dist[r] = 0xFFu;
+                }
+                if ((wr_i >> r) & 1u)
                     next_wr[r] = 1u;
             }
         }
         // Any non-cache-safe or faulting instruction flushes dirty slots BEFORE executing,
         // so writes from i - 1 or earlier cannot defer past instruction i.
-        if (!tr_vex_is_cache_safe_nonfaulting(in)) {
-            for (int r = 0; r < 8; r++)
-                next_wr[r] = 0xFFFFu;
-        }
-        // A CFG join before instruction i resets non-pinned cache state before i executes.
-        bool cfg_join = is_target[i] && !(i == loop_L && ph_kind == 2);
-        if (cfg_join) {
+        if (!cache_safe) {
             for (int r = 0; r < 8; r++) {
-                next_rd[r] = 0xFFFFu;
                 next_wr[r] = 0xFFFFu;
+                dead_dist[r] = 0xFFu;
+            }
+        }
+        // A CFG join or non-contiguous trace edge before instruction i resets non-pinned cache state.
+        bool cfg_join = is_target[i] && !(i == loop_L && ph_kind == 2);
+        if (cfg_join || (i > ph_lo && list[i - 1].next != in->rip)) {
+            for (int r = 0; r < 8; r++) {
+                if (cfg_join) {
+                    next_rd[r] = 0xFFFFu;
+                    next_wr[r] = 0xFFFFu;
+                }
+                dead_dist[r] = 0xFFu;
             }
         }
     }
@@ -4997,10 +5018,10 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 else
                     stk_cache_forget();
             }
-            if (tr_ymm_cache_has_dirty() &&
-                (!tr_vex_is_cache_safe_nonfaulting(in) || single || deopt_active || mmx_deopt_active ||
-                 tr_ymm_cache_dirty_run() >= 12 ||
-                 (ymm_last_pcmap_cc && (tr_cc - ymm_last_pcmap_cc) >= 40))) {
+            bool hard_ymm_flush = !tr_vex_is_cache_safe_nonfaulting(in) || single || deopt_active || mmx_deopt_active;
+            bool soft_ymm_flush = !tr_ymm_cache_has_killed_dirty() &&
+                (tr_ymm_cache_dirty_run() >= 12 || (ymm_last_pcmap_cc && (tr_cc - ymm_last_pcmap_cc) >= 40));
+            if (tr_ymm_cache_has_dirty() && (hard_ymm_flush || soft_ymm_flush)) {
                 tr_ymm_cache_flush_dirty();
             }
             if (in->op == OP_SSE || in->op == OP_X87 || in->op == OP_LDMXCSR || in->op == OP_STMXCSR ||
