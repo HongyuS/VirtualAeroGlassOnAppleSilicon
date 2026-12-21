@@ -37157,42 +37157,6 @@
         }
       }
     },
-    "creation.section.account" : {
-      "comment" : "VIMNewMachineWindow.m: Config form Account section header",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Account"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "账户"
-          }
-        }
-      }
-    },
-    "creation.section.hardware" : {
-      "comment" : "VIMNewMachineWindow.m: Config form Hardware section header",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Hardware"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "硬件"
-          }
-        }
-      }
-    },
     "creation.windows-express-short" : {
       "comment" : "VIMNewMachineWindow.m: Compact Express Install checkbox title",
       "extractionState" : "manual",
