@@ -205,12 +205,13 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
             (6, 3, 9431, "x64", 0, False, "win81", True, "q35", "ahci", "e1000e", "ich9-intel-hda", True, True),
             (6, 4, 9841, "x64", 0, False, "win10", True, "q35", "ahci", "e1000e", "ich9-intel-hda", True, True),
             (10, 0, 9926, "x64", 0, False, "win10", True, "q35", "ahci", "e1000e", "ich9-intel-hda", True, True),
-            (10, 0, 19045, "x64", 0, False, "win10", False, "q35", "ahci", "e1000e", "ich9-intel-hda", True, True),
-            (10, 0, 21996, "x64", 0, False, "win11", True, "q35", "ahci", "e1000e", "ich9-intel-hda", True, True),
-            (10, 0, 26100, "x64", 0, False, "win11", False, "q35", "ahci", "e1000e", "ich9-intel-hda", True, True),
-            (10, 0, 28000, "x64", 0, False, "win11", False, "q35", "ahci", "e1000e", "ich9-intel-hda", True, True),
-            (10, 0, 30000, "x64", 0, False, "win11", False, "q35", "ahci", "e1000e", "ich9-intel-hda", True, True),
-            (11, 0, 1000, "x64", 0, False, "windows", False, "q35", "ahci", "e1000e", "ich9-intel-hda", True, True),
+            (10, 0, 10240, "x86", 0, False, "win10", False, "pc", "ahci", "e1000e", "intel-hda", True, True),
+            (10, 0, 19045, "x64", 0, False, "win10", False, "q35", "nvme", "e1000e", "ich9-intel-hda", True, True),
+            (10, 0, 21996, "x64", 0, False, "win11", True, "q35", "nvme", "e1000e", "ich9-intel-hda", True, True),
+            (10, 0, 26100, "x64", 0, False, "win11", False, "q35", "nvme", "e1000e", "ich9-intel-hda", True, True),
+            (10, 0, 28000, "x64", 0, False, "win11", False, "q35", "nvme", "e1000e", "ich9-intel-hda", True, True),
+            (10, 0, 30000, "x64", 0, False, "win11", False, "q35", "nvme", "e1000e", "ich9-intel-hda", True, True),
+            (11, 0, 1000, "x64", 0, False, "windows", False, "q35", "nvme", "e1000e", "ich9-intel-hda", True, True),
         ]
         for (
             maj, mn, bld, arch, sp, srv,
@@ -1151,12 +1152,22 @@ class TestSyntheticLifecycleNoExternalISOs(unittest.TestCase):
             self.assertEqual(r_w10_uefi.returncode, 0, r_w10_uefi.stderr)
             w10_uefi_out = json.loads(r_w10_uefi.stdout)
             self.assertEqual(w10_uefi_out["machine_plist"]["FirmwareSource"], "ovmf-x64")
+            self.assertEqual(w10_uefi_out["machine_plist"]["StorageBus"], "nvme")
             with iso_inspect.mount_iso_readonly(Path(w10_uefi_out["vm_bundle"]) / "State" / "VAGExpressSetup.iso") as mnt:
                 axml_u = iso_inspect.find_ci(mnt.mount_point, "Autounattend.xml")
                 assert axml_u is not None
                 raw_u = axml_u.read_bytes()
                 self.assertIn(b"<Type>EFI</Type>", raw_u)
                 self.assertIn(b"<PartitionID>3</PartitionID>", raw_u)
+
+            r_w10_pc_override = _run_cli(
+                "create", "--iso", str(bios_iso), "--name", "Synth Win10 PC Override",
+                "--library", str(tmp_lib), "--chipset", "pc", "--guest-tools", "skip", "--json",
+            )
+            self.assertEqual(r_w10_pc_override.returncode, 0, r_w10_pc_override.stderr)
+            w10_pc_pl = json.loads(r_w10_pc_override.stdout)["machine_plist"]
+            self.assertEqual(w10_pc_pl["MachineChipset"], "pc")
+            self.assertEqual(w10_pc_pl["StorageBus"], "ahci")
 
             r_w10_bios_override = _run_cli(
                 "create", "--iso", str(uefi_iso), "--name", "Synth Win10 BIOS Override",

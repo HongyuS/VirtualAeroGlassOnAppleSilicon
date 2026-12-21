@@ -3165,7 +3165,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     self.log=[NSFileHandle fileHandleForWritingAtPath:logPath];
     if(!self.log) { if(error)*error=VIMSessionError(VIMLocalized(@"session.could-not-open-the-vm-session-log", @"Could not open the VM session log."));[self cleanUp];return NO; }
     [self.log seekToEndOfFile];self.task.standardOutput=self.log;self.task.standardError=self.log;
-    [self.log writeData:[@"\n[Virtual Intel Mac] Memory ordering: normal runtime barriers\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSString *memoryOrdering=emulation?@"normal runtime barriers (TCG)":
+        appleSilicon?@"Apple Silicon hardware TSO (HVDBT)":
+        @"native x86-64 TSO (HVF)";
+    [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] Memory ordering: %@\n",memoryOrdering] dataUsingEncoding:NSUTF8StringEncoding]];
     [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@ runtime: %@\n",
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery())

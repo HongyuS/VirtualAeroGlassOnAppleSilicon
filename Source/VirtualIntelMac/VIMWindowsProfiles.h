@@ -726,9 +726,12 @@ static inline NSString *VIMWindowsCPUArgument(NSString * _Nullable guest,
 }
 
 /// System disk storage bus (`@"ide"`, `@"ahci"`, `@"nvme"`, or `@"virtio-scsi"`).
-/// Defaults: `ide` for `build < 5219` (no inbox AHCI); `ahci` for `build >= 5219`.
-/// Because Q35 has only ICH9 AHCI (no PIIX3 IDE controller), an explicit `"ide"`
-/// selection paired with `q35` normalizes truthfully to `"ahci"`.
+/// Defaults: `ide` for `build < 5219` (no inbox AHCI); `nvme` for Windows 10/11+
+/// x64 on Q35 (`build >= 10240`, native PCIe + inbox `stornvme.sys`); `ahci`
+/// otherwise (Vista/Win7/8/8.1, pre-10240 previews, and 32-bit `pc` guests).
+/// Existing VMs persist `StorageBus` in `Machine.plist` and keep their configured
+/// controller. Because Q35 has only ICH9 AHCI (no PIIX3 IDE controller), an
+/// explicit `"ide"` selection paired with `q35` normalizes truthfully to `"ahci"`.
 static inline NSString *VIMWindowsStorageBus(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     NSString *chipset = VIMWindowsChipset(guest, config);
@@ -740,6 +743,10 @@ static inline NSString *VIMWindowsStorageBus(NSString * _Nullable guest, NSDicti
             return @"ahci";
         }
         return bus;
+    }
+    if ([chipset isEqual:@"q35"] &&
+        VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin10RTM)) {
+        return @"nvme";
     }
     return caps.hasInboxAHCI ? @"ahci" : @"ide";
 }
