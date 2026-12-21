@@ -6612,7 +6612,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 break;
             }
             case OP_XGETBV: {
-                // XGETBV: requires CR4.OSXSAVE (bit 18), else #UD; only ECX==0 (XCR0) is supported, else #GP(0).
+                // XGETBV: requires CR4.OSXSAVE (bit 18), else #UD; ECX==0 (XCR0) and ECX==1
+                // (XGETBV1: XCR0 & XINUSE, conservative XINUSE=all-1s matching QEMU TCG) are
+                // supported, else #GP(0). Preserve RFLAGS (OP_XGETBV has writes == 0).
                 // Load cr4 (once per checked region) and full 64-bit xcr0 upfront in parallel so #UD/#GP checks hide load latency.
                 Addr axcr0 = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, xcr0)};
                 if (!tr_osxsave_checked) {
@@ -6625,8 +6627,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 } else {
                     ldst(1, 8, S1, axcr0);
                 }
-                if (!(((tr_const_gpr_mask >> 1) & 1u) && (u32)tr_const_gpr[1] == 0)) {
-                    cbz(0, 0, 1, 2);   // cbz w1 (ecx), +2
+                if (!(((tr_const_gpr_mask >> 1) & 1u) && (u32)tr_const_gpr[1] <= 1u)) {
+                    lsr_imm(0, S0, 1, 1); // w16 = ecx >> 1 (ignores upper 32b of rcx, preserves flags)
+                    cbz(0, 0, S0, 2);     // cbz w16, +2 (ECX == 0 or 1)
                     svc(SVC_GP0);
                 }
                 mov_reg(0, 0, S1);     // eax = low 32 bits

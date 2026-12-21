@@ -248,7 +248,7 @@ int main(int argc, const char *argv[]) {
         NSString *expectedWin8BaselineCPU = @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
         NSString *expectedModernFeatures =
             @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip,+vaes,+vpclmulqdq,"
-             "+rdpid,+serialize,+wbnoinvd,+fzrm,+arch-capabilities,+spec-ctrl,"
+             "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+arch-capabilities,+spec-ctrl,"
              "+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry,"
              "+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no,"
              "+bhi-no,+pbrsb-no,+gds-no,+rfds-no";
@@ -1143,7 +1143,7 @@ class WindowsProfilesTests(unittest.TestCase):
 
         expected_on = (
             "adx", "rdseed", "sha-ni", "clflushopt", "clwb", "umip", "vaes", "vpclmulqdq",
-            "rdpid", "serialize", "wbnoinvd", "fzrm", "arch-capabilities", "spec-ctrl",
+            "rdpid", "serialize", "wbnoinvd", "fzrm", "xgetbv1", "arch-capabilities", "spec-ctrl",
             "rdctl-no", "ibrs-all", "mds-no", "ssb-no", "skip-l1dfl-vmentry",
             "pschange-mc-no", "taa-no", "sbdr-ssdp-no", "fbsdp-no", "psdp-no",
             "bhi-no", "pbrsb-no", "gds-no", "rfds-no",
@@ -1151,15 +1151,17 @@ class WindowsProfilesTests(unittest.TestCase):
         expected_off = ("smap", "pku", "la57", "invpcid", "rsba")
 
         cases = (
-            ("win10-tcg", fixtures["win10"]["cpu_tcg"], "0", 60, 4),
-            ("win10-hvdbt", fixtures["win10"]["cpu"], "1", 60, 4),
-            ("win11-tcg", fixtures["win11_ahci"]["cpu_tcg"], "0", 165, 3),
-            ("win11-hvdbt", fixtures["win11_ahci"]["cpu"], "1", 165, 3),
+            ("win10-tcg", fixtures["win10"]["cpu_tcg"], "0", 60, 4, expected_on, expected_off, 1),
+            ("win10-hvdbt", fixtures["win10"]["cpu"], "1", 60, 4, expected_on, expected_off, 1),
+            ("win11-tcg", fixtures["win11_ahci"]["cpu_tcg"], "0", 165, 3, expected_on, expected_off, 1),
+            ("win11-hvdbt", fixtures["win11_ahci"]["cpu"], "1", 165, 3, expected_on, expected_off, 1),
+            ("win7-baseline", fixtures["win7"]["cpu"], "0", 60, 4, (), ("xgetbv1", "vaes", "vpclmulqdq", "serialize"), 0),
+            ("win8-baseline", fixtures["tp64"]["cpu"], "0", 60, 4, (), ("xgetbv1", "vaes", "vpclmulqdq", "serialize"), 0),
         )
 
         with tempfile.TemporaryDirectory(prefix="vag-test-modern-isa-qmp-", dir="/tmp") as td:
             root = Path(td)
-            for label, cpu_arg, hvdbt_val, exp_model, exp_stepping in cases:
+            for label, cpu_arg, hvdbt_val, exp_model, exp_stepping, on_props, off_props, min_lvl7 in cases:
                 qmp_sock = root / f"{label}.qmp"
                 env = os.environ.copy()
                 env["LC_HVDBT"] = hvdbt_val
@@ -1191,14 +1193,14 @@ class WindowsProfilesTests(unittest.TestCase):
                         _qmp_recv(s, buf)
                         _qmp_cmd(s, buf, "qmp_capabilities")
                         cpu_path = "/machine/unattached/device[0]"
-                        for prop in expected_on:
+                        for prop in on_props:
                             val = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": prop})
                             self.assertIs(val.get("return"), True, msg=f"{label}: expected {prop}=True, got {val}")
-                        for prop in expected_off:
+                        for prop in off_props:
                             val = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": prop})
                             self.assertIs(val.get("return"), False, msg=f"{label}: expected {prop}=False, got {val}")
                         lvl7 = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": "level-func7"}).get("return")
-                        self.assertGreaterEqual(int(lvl7), 1, msg=f"{label}: level-func7 must be >= 1 for fzrm")
+                        self.assertGreaterEqual(int(lvl7), min_lvl7, msg=f"{label}: level-func7 must be >= {min_lvl7}")
                         model = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": "model"}).get("return")
                         stepping = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": "stepping"}).get("return")
                         self.assertEqual(int(model), exp_model, msg=f"{label}: model mismatch")

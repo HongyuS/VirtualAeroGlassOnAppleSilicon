@@ -21,6 +21,8 @@ and zero unexpected translation fallbacks across:
   7. IA32_ARCH_CAPABILITIES (0x10A), IA32_SPEC_CTRL (0x48), and IA32_PRED_CMD (0x49)
      at CPL 0 (valid values, reserved-bit #GP(0), write-only RDMSR 0x49 #GP(0), read-only
      WRMSR 0x10A #GP(0)) and CPL 3 (#GP(0)).
+  8. XGETBV1 (ECX=0/1 constant & dynamic, high-32b RCX ignored, RFLAGS preservation across
+     distinct flag bitmasks, CPL 3, and ECX=2 / 0xFFFFFFFF #GP(0)).
 
 Usage:
   python3 Source/HybridHypervisor/Tests/test-modern-isa-diff.py [--qemu /path/to/qemu-system-x86_64]
@@ -41,7 +43,7 @@ DEFAULT_BIOS = REPO_ROOT / "Source/vendor/qemu/pc-bios"
 CPU_MODEL = (
     "Haswell-noTSX,-tsc-deadline,-invpcid"
     ",+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip"
-    ",+vaes,+vpclmulqdq,+rdpid,+serialize,+wbnoinvd,+fzrm"
+    ",+vaes,+vpclmulqdq,+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1"
     ",+arch-capabilities,+spec-ctrl"
     ",+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry"
     ",+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no"
@@ -491,6 +493,14 @@ probe_wrmsr:
     xor %eax, %eax
     ret
 
+.globl probe_xgetbv
+probe_xgetbv:
+    mov %rdi, %rcx
+    xgetbv
+    shl $32, %rdx
+    or %rdx, %rax
+    ret
+
 .section .data
 .balign 16
 .globl gdt64
@@ -600,6 +610,7 @@ extern void probe_smsw_mem(uint64_t);
 extern void probe_smsw_reg(uint64_t);
 extern void probe_rdmsr(uint64_t);
 extern void probe_wrmsr(uint64_t);
+extern void probe_xgetbv(uint64_t);
 
 #define VA_RW       0x00400000ULL
 #define VA_RO       0x00401000ULL
@@ -1211,6 +1222,92 @@ static void test_spec_msrs(void) {
     check("pred_cmd.cpl3.gp",  call_cpl3_trap(probe_rdmsr, 0x49u), 13ULL);
 }
 
+/* ---- Suite 8: XGETBV1 (ECX=0/1, RFLAGS preservation, high-32b RCX, invalid ECX #GP(0)) ---- */
+static void test_xgetbv1(void) {
+    /* Constant ECX=0 and ECX=1 with explicit RFLAGS preservation across two distinct flag sets */
+    uint32_t lo = 0, hi = 0;
+    uint64_t fl_before = 0, fl_after = 0;
+
+    asm volatile(
+        "mov $0x7fffffffffffffff, %%r8\n"
+        "add $1, %%r8\n" /* OF=1, SF=1, AF=1, PF=1, ZF=0, CF=0 */
+        "pushfq; popq %[b]\n"
+        "mov $0, %%ecx\n" /* MOV does not alter flags */
+        "xgetbv\n"
+        "pushfq; popq %[a]\n"
+        : "=&a"(lo), "=&d"(hi), [b]"=&r"(fl_before), [a]"=&r"(fl_after)
+        : : "rcx", "r8", "cc"
+    );
+    check("xgetbv.c0.val", ((uint64_t)hi << 32) | lo, 7ULL);
+    check("xgetbv.c0.fl1", fl_after & 0x8D5ULL, fl_before & 0x8D5ULL);
+
+    asm volatile(
+        "mov $0x7fffffffffffffff, %%r8\n"
+        "add $1, %%r8\n" /* OF=1, SF=1, AF=1, PF=1, ZF=0, CF=0 */
+        "pushfq; popq %[b]\n"
+        "mov $1, %%ecx\n"
+        "xgetbv\n"
+        "pushfq; popq %[a]\n"
+        : "=&a"(lo), "=&d"(hi), [b]"=&r"(fl_before), [a]"=&r"(fl_after)
+        : : "rcx", "r8", "cc"
+    );
+    check("xgetbv.c1.val", ((uint64_t)hi << 32) | lo, 7ULL);
+    check("xgetbv.c1.fl1", fl_after & 0x8D5ULL, fl_before & 0x8D5ULL);
+
+    asm volatile(
+        "xor %%r8, %%r8\n" /* ZF=1, PF=1, OF=0, SF=0, AF=0 */
+        "stc\n"            /* CF=1 */
+        "pushfq; popq %[b]\n"
+        "mov $1, %%ecx\n"
+        "xgetbv\n"
+        "pushfq; popq %[a]\n"
+        : "=&a"(lo), "=&d"(hi), [b]"=&r"(fl_before), [a]"=&r"(fl_after)
+        : : "rcx", "r8", "cc"
+    );
+    check("xgetbv.c1.val2", ((uint64_t)hi << 32) | lo, 7ULL);
+    check("xgetbv.c1.fl2", fl_after & 0x8D5ULL, fl_before & 0x8D5ULL);
+
+    /* Runtime-dynamic ECX=0, ECX=1, and RCX with non-zero upper 32 bits */
+    volatile uint64_t dyn_rcx[3] = { 0ULL, 1ULL, 0xDEADBEEF00000001ULL };
+    for (int i = 0; i < 3; i++) {
+        uint64_t rcx_in = dyn_rcx[i];
+        asm volatile(
+            "mov $0x7fffffffffffffff, %%r8\n"
+            "add $1, %%r8\n"
+            "pushfq; popq %[b]\n"
+            "xgetbv\n"
+            "pushfq; popq %[a]\n"
+            : "=&a"(lo), "=&d"(hi), [b]"=&r"(fl_before), [a]"=&r"(fl_after)
+            : "c"(rcx_in)
+            : "r8", "cc"
+        );
+        check("xgetbv.dyn.val", ((uint64_t)hi << 32) | lo, 7ULL);
+        check("xgetbv.dyn.fl1", fl_after & 0x8D5ULL, fl_before & 0x8D5ULL);
+
+        asm volatile(
+            "xor %%r8, %%r8\n"
+            "stc\n"
+            "pushfq; popq %[b]\n"
+            "xgetbv\n"
+            "pushfq; popq %[a]\n"
+            : "=&a"(lo), "=&d"(hi), [b]"=&r"(fl_before), [a]"=&r"(fl_after)
+            : "c"(rcx_in)
+            : "r8", "cc"
+        );
+        check("xgetbv.dyn.fl2", fl_after & 0x8D5ULL, fl_before & 0x8D5ULL);
+    }
+
+    /* CPL 3 XGETBV(ECX=1) succeeds; ECX=2 and 0xFFFFFFFF raise #GP(0) at CPL 0 and CPL 3 */
+    check("xgetbv.cpl3.c1.ok",  call_cpl3_trap(probe_xgetbv, 0xDEADBEEF00000001ULL), 0ULL);
+    check("xgetbv.cpl3.c1.val", trap_ret, 7ULL);
+    check("xgetbv.c2.gp",       call_cpl0_trap(probe_xgetbv, 2ULL), 13ULL);
+    check("xgetbv.c2.err",      trap_err, 0ULL);
+    check("xgetbv.cmax.gp",     call_cpl0_trap(probe_xgetbv, 0xFFFFFFFFULL), 13ULL);
+    check("xgetbv.cmax.err",    trap_err, 0ULL);
+    check("xgetbv.cpl3.c2.gp",  call_cpl3_trap(probe_xgetbv, 2ULL), 13ULL);
+    check("xgetbv.cpl3.c2.err", trap_err, 0ULL);
+}
+
 int run_tests(void) {
     uint32_t eax, ebx, ecx, edx;
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
@@ -1234,6 +1331,9 @@ int run_tests(void) {
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000008u), "c"(0));
     check("cpuid.wbnoinvd", (ebx >> 9) & 1u, 1u);
 
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x0Du), "c"(1));
+    check("cpuid.xgetbv1", (eax >> 2) & 1u, 1u);
+
     test_vaes_vpclmul();
     test_adx_rdseed_shani();
     test_rdpid();
@@ -1241,6 +1341,7 @@ int run_tests(void) {
     test_clflushopt_clwb();
     test_umip();
     test_spec_msrs();
+    test_xgetbv1();
 
     puts("HASH="); put_hex64(fnv_hash); putc('\n');
     puts("FAILS="); put_hex32((uint32_t)fails); putc('\n');
@@ -1394,10 +1495,12 @@ def main():
         hv_m1 = run_mode(args.qemu, args.bios, elf, "HVDBT+M1-fallback", {"LC_HVDBT": "1", "LC_HVDBT_NO_I8MM": "1"})
 
         assert tcg.get("CPUID7_0") is not None, "missing CPUID7_0 output"
-        tcg_b, tcg_c, _ = tcg["CPUID7_0"].split(":")
-        m2_b, m2_c, _ = hv_m2["CPUID7_0"].split(":")
+        tcg_b, tcg_c, tcg_d = tcg["CPUID7_0"].split(":")
+        m2_b, m2_c, m2_d = hv_m2["CPUID7_0"].split(":")
         m1_b, m1_c, _ = hv_m1["CPUID7_0"].split(":")
         assert tcg_b == m2_b == m1_b and tcg_c == m2_c == m1_c, f"CPUID7_0 EBX/ECX mismatch: {tcg['CPUID7_0']} vs {hv_m2['CPUID7_0']}"
+        # HVDBT auto-ORs STIBP|SSBD (0x88000000) in cpu.c; all other EDX bits must match TCG identically.
+        assert (int(m2_d, 16) & ~0x88000000) == int(tcg_d, 16), f"CPUID7_0 EDX mismatch: {m2_d} vs {tcg_d}"
         assert hv_m2["CPUID7_0"] == hv_m1["CPUID7_0"], f"HVDBT M2 vs M1 CPUID7_0 mismatch: {hv_m2['CPUID7_0']} vs {hv_m1['CPUID7_0']}"
         assert tcg["HASH"] == hv_m2["HASH"], f"TCG vs HVDBT+I8MM mismatch: {tcg['HASH']} != {hv_m2['HASH']}"
         assert tcg["HASH"] == hv_m1["HASH"], f"TCG vs HVDBT+M1 mismatch: {tcg['HASH']} != {hv_m1['HASH']}"
