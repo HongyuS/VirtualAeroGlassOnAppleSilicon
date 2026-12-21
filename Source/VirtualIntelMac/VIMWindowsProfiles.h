@@ -762,24 +762,55 @@ static inline BOOL VIMWindowsShouldAttachVirtioFS(NSString * _Nullable guest, NS
     return ![VIMWindowsSharedFolderBackend(guest, config) isEqual:@"webdav"];
 }
 
-/// Default Windows Neptune VRAM (MiB):
+/// Returns the host Mac's physical memory in MiB (`physicalMemory / 1 MiB`).
+static inline NSUInteger VIMWindowsHostPhysicalMemoryMiB(void) {
+    unsigned long long bytes = NSProcessInfo.processInfo.physicalMemory;
+    return (NSUInteger)(bytes / (1024ULL * 1024ULL));
+}
+
+/// Maximum selectable/effective Windows Neptune VRAM (MiB) for the given guest
+/// configuration and host physical memory:
 /// - All 32-bit x86 guests are strictly locked to 2048 MiB (`hostmem=2G`) because
 ///   32-bit `viogpu3d.sys` cannot address >= 4 GiB BAR4 (`0xFFFFFFFF` unaligned trap).
-/// - 64-bit guests with >= 8 GiB RAM default to 4096 MiB (`hostmem=4G`);
-///   < 8 GiB RAM default to 2048 MiB (`hostmem=2G`).
-static inline NSUInteger VIMWindowsDefaultVRAMMiBForMemory(NSString * _Nullable guest,
-                                                       NSDictionary * _Nullable config,
-                                                       NSUInteger memoryMiB) {
+/// - 64-bit guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) cap at 4096 MiB
+///   (never offer or allocate 8 GiB VRAM on an 8 GiB Mac).
+/// - 64-bit guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) cap at 8192 MiB.
+static inline NSUInteger VIMWindowsMaxVRAMMiBForHostMemory(NSString * _Nullable guest,
+                                                           NSDictionary * _Nullable config,
+                                                           NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     if (!caps.is64Bit) {
         return 2048;
     }
-    return (memoryMiB >= 8192) ? 4096 : 2048;
+    return (hostMemoryMiB <= 8192) ? 4096 : 8192;
 }
 
-/// Effective Windows Neptune VRAM (MiB): `2048`, `4096`, or `8192`.
-/// Always enforces 2048 MiB ceiling on 32-bit x86 guests regardless of config/env.
-static inline NSUInteger VIMWindowsEffectiveVRAMMiB(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+/// Default Windows Neptune VRAM (MiB) derived from guest architecture and host
+/// physical memory (independent of guest RAM):
+/// - All 32-bit x86 guests are strictly locked to 2048 MiB (`hostmem=2G`).
+/// - 64-bit guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) default to 2048 MiB.
+/// - 64-bit guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) default to 4096 MiB.
+static inline NSUInteger VIMWindowsDefaultVRAMMiBForHostMemory(NSString * _Nullable guest,
+                                                               NSDictionary * _Nullable config,
+                                                               NSUInteger hostMemoryMiB) {
+    VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.is64Bit) {
+        return 2048;
+    }
+    return (hostMemoryMiB <= 8192) ? 2048 : 4096;
+}
+
+/// Effective Windows Neptune VRAM (MiB) for a given host physical memory: `2048`,
+/// `4096`, or `8192`.
+/// - Always enforces 2048 MiB ceiling on 32-bit x86 guests regardless of config/env.
+/// - Explicit `VIM_WINDOWS_VRAM_MIB` developer env override (`2048`/`4096`/`8192`)
+///   is honored on 64-bit guests (clamped only by 32-bit `2048` / `8192` max).
+/// - Configured `WindowsVRAMMiB` is clamped to `VIMWindowsMaxVRAMMiBForHostMemory`.
+/// - When `WindowsVRAMMiB` is unset/invalid, defaults to
+///   `VIMWindowsDefaultVRAMMiBForHostMemory` (independent of guest `MemoryMiB`).
+static inline NSUInteger VIMWindowsEffectiveVRAMMiBForHostMemory(NSString * _Nullable guest,
+                                                                 NSDictionary * _Nullable config,
+                                                                 NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
     if (!caps.is64Bit) {
         return 2048;
@@ -792,18 +823,18 @@ static inline NSUInteger VIMWindowsEffectiveVRAMMiB(NSString * _Nullable guest, 
             return parsed;
         }
     }
+    NSUInteger maxVRAM = VIMWindowsMaxVRAMMiBForHostMemory(guest, config, hostMemoryMiB);
     NSUInteger configured = 0;
     if (VIMWindowsExtractIntegerNumber(config[@"WindowsVRAMMiB"], 2048, 8192, &configured) &&
         (configured == 2048 || configured == 4096 || configured == 8192)) {
-        return configured;
+        return MIN(configured, maxVRAM);
     }
-    NSUInteger memMiB = 0;
-    if (!VIMWindowsExtractIntegerNumber(config[@"MemoryMiB"], 1024, 1048576, &memMiB)) {
-        memMiB = caps.is64Bit
-            ? (VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin10RS5HV) ? 8192 : 4096)
-            : 3072;
-    }
-    return VIMWindowsDefaultVRAMMiBForMemory(guest, config, memMiB);
+    return MIN(VIMWindowsDefaultVRAMMiBForHostMemory(guest, config, hostMemoryMiB), maxVRAM);
+}
+
+/// Effective Windows Neptune VRAM (MiB) on the current host Mac.
+static inline NSUInteger VIMWindowsEffectiveVRAMMiB(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    return VIMWindowsEffectiveVRAMMiBForHostMemory(guest, config, VIMWindowsHostPhysicalMemoryMiB());
 }
 
 /// Returns QEMU `hostmem=` token (`@"2G"`, `@"4G"`, or `@"8G"`).
@@ -1203,8 +1234,10 @@ static inline NSDictionary<NSString *, id> *VIMWindowsResolvedProfile(NSString *
     NSUInteger defaultMem = VIMWindowsDefaultMemoryMiB(guest, config);
     NSUInteger defaultCPU = VIMWindowsDefaultCPUCount(guest, config);
     NSUInteger defaultDisk = VIMWindowsDefaultDiskGiB(guest, config);
-    NSUInteger defaultVRAM = VIMWindowsDefaultVRAMMiBForMemory(guest, config, defaultMem);
-    NSUInteger effectiveVRAM = VIMWindowsEffectiveVRAMMiB(guest, config);
+    NSUInteger hostMemMiB = VIMWindowsHostPhysicalMemoryMiB();
+    NSUInteger defaultVRAM = VIMWindowsDefaultVRAMMiBForHostMemory(guest, config, hostMemMiB);
+    NSUInteger maxVRAM = VIMWindowsMaxVRAMMiBForHostMemory(guest, config, hostMemMiB);
+    NSUInteger effectiveVRAM = VIMWindowsEffectiveVRAMMiBForHostMemory(guest, config, hostMemMiB);
     BOOL defaultRetina = VIMWindowsDefaultRetinaEnabled(guest, config);
     BOOL defaultAutoScale = VIMWindowsDefaultAutoDisplayScalingEnabled(guest, config);
     NSString *defaultRefresh = VIMWindowsDefaultDisplayRefreshRate(guest, config);
@@ -1247,6 +1280,7 @@ static inline NSDictionary<NSString *, id> *VIMWindowsResolvedProfile(NSString *
         @"DefaultCPUCount": @(defaultCPU),
         @"DefaultDiskGiB": @(defaultDisk),
         @"DefaultVRAMMiB": @(defaultVRAM),
+        @"MaxVRAMMiB": @(maxVRAM),
         @"EffectiveVRAMMiB": @(effectiveVRAM),
         @"DefaultRetinaEnabled": @(defaultRetina),
         @"DefaultAutoDisplayScalingEnabled": @(defaultAutoScale),

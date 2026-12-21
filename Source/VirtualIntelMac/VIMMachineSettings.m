@@ -1056,22 +1056,44 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:")],backendColumn]];
 
             VIMWindowsCapabilities winCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
+            NSUInteger hostMemMiB=VIMWindowsHostPhysicalMemoryMiB();
+            NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(self.machine.guest,c,hostMemMiB);
             NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiB(self.machine.guest,c);
             NSPopUpButton *vramPopup=[NSPopUpButton new];
             vramPopup.accessibilityLabel=VIMLocalized(@"settings.vram.label", @"Video Memory");
             for(NSNumber *mib in @[@2048,@4096,@8192]) {
+                if(mib.unsignedIntegerValue>maxVRAM)continue;
                 NSUInteger gb=mib.unsignedIntegerValue/1024;
                 [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)gb]];
                 vramPopup.lastItem.representedObject=mib;
-                if(!winCaps.is64Bit&&gb>2)vramPopup.lastItem.enabled=NO;
             }
             vramPopup.autoenablesItems=NO;
-            for(NSMenuItem *item in vramPopup.itemArray)if([item.representedObject unsignedIntegerValue]==effectiveVRAM)[vramPopup selectItem:item];
-            vramPopup.enabled=winCaps.is64Bit;
+            BOOL selectedVRAM=NO;
+            for(NSMenuItem *item in vramPopup.itemArray) {
+                if([item.representedObject unsignedIntegerValue]==effectiveVRAM) {
+                    [vramPopup selectItem:item];
+                    selectedVRAM=YES;
+                    break;
+                }
+            }
+            if(!selectedVRAM&&vramPopup.numberOfItems>0) {
+                if(effectiveVRAM>maxVRAM&&(effectiveVRAM%1024)==0) {
+                    [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)(effectiveVRAM/1024)]];
+                    vramPopup.lastItem.representedObject=@(effectiveVRAM);
+                    vramPopup.lastItem.enabled=NO;
+                    [vramPopup selectItem:vramPopup.lastItem];
+                } else {
+                    [vramPopup selectItemAtIndex:vramPopup.numberOfItems-1];
+                }
+            }
+            vramPopup.enabled=winCaps.is64Bit&&maxVRAM>2048;
             vramPopup.target=self;vramPopup.action=@selector(windowsVRAMChanged:);
-            NSTextField *vramHint=VIMText(winCaps.is64Bit
-                ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games.")
-                :VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM."),NO);
+            NSString *vramHintText=!winCaps.is64Bit
+                ?VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.")
+                :(maxVRAM>=8192
+                    ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games.")
+                    :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed; takes effect after restart. 4 GB recommended for 3D games."));
+            NSTextField *vramHint=VIMText(vramHintText,NO);
             vramHint.font=[NSFont systemFontOfSize:11];
             vramHint.textColor=NSColor.secondaryLabelColor;
             [vramHint.widthAnchor constraintEqualToConstant:310].active=YES;
@@ -2776,8 +2798,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     BOOL retina=VIMGuestSupportsRetinaDisplay(editable);
     BOOL winRetina=self.machine.windowsGuest?VIMWindowsDefaultRetinaEnabled(self.machine.guest,editable):NO;
     BOOL winAutoScale=self.machine.windowsGuest?VIMWindowsDefaultAutoDisplayScalingEnabled(self.machine.guest,editable):NO;
-    NSUInteger curMemMiB=[editable[@"MemoryMiB"] unsignedIntegerValue]?:VIMWindowsDefaultMemoryMiB(self.machine.guest,editable);
-    NSUInteger defaultVRAM=self.machine.windowsGuest?VIMWindowsDefaultVRAMMiBForMemory(self.machine.guest,editable,curMemMiB):2048;
+    NSUInteger defaultVRAM=self.machine.windowsGuest?VIMWindowsDefaultVRAMMiBForHostMemory(self.machine.guest,editable,VIMWindowsHostPhysicalMemoryMiB()):2048;
     NSDictionary *displayDefaults=self.machine.windowsGuest?
         @{@"DisplayMode":winRetina?@"space":@"scaled",@"RetinaEnabled":@(winRetina),@"AutoDisplayScalingEnabled":@(winAutoScale),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50,@"DisplayRefreshRate":VIMDefaultDisplayRefreshRate(editable),@"DynamicResolutionEnabled":@YES,@"NeptuneBackend":@"dxmt",@"WindowsVRAMMiB":@(defaultVRAM)}:
         @{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":@"auto",@"DisplayMetalFXSharpness":@40,@"DisplayFSRSharpness":@50};

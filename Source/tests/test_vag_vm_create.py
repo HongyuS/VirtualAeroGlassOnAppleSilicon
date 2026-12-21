@@ -286,12 +286,43 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                 self.assertEqual(pl["DisplayRefreshRate"], exp_hz)
                 self.assertEqual(pl["WindowsGPU"], exp_gpu)
                 self.assertEqual(pl["SharedFolderBackend"], "auto")
-                exp_vram = 4096 if (arch == "x64" and prof.memory_mib >= 8192) else 2048
+                exp_vram = cli.default_vram_mib(arch)
                 self.assertEqual(pl["WindowsVRAMMiB"], exp_vram)
                 self.assertEqual(prof.capabilities.has_virtiofs, prof.nt_version.build >= 7601)
                 self.assertTrue(pl["ClipboardEnabled"])
                 self.assertTrue(pl["RelativeMouseRawInput"])
                 self.assertTrue(pl["DynamicResolutionEnabled"])
+
+    def test_host_memory_vram_defaults_and_caps(self) -> None:
+        live_host = cli.host_physical_memory_mib()
+        self.assertGreaterEqual(live_host, 1024)
+        cases = [
+            (7168, "x64", 2048, 4096),
+            (8192, "x64", 2048, 4096),
+            (8193, "x64", 4096, 8192),
+            (16384, "x64", 4096, 8192),
+            (65536, "x64", 4096, 8192),
+            (8192, "x86", 2048, 2048),
+            (16384, "x86", 2048, 2048),
+            (65536, "x86", 2048, 2048),
+        ]
+        for host_mib, arch, exp_def, exp_max in cases:
+            with self.subTest(host_mib=host_mib, arch=arch):
+                self.assertEqual(cli.default_vram_mib(arch, host_mib), exp_def)
+                self.assertEqual(cli.max_vram_mib(arch, host_mib), exp_max)
+                # Independent of guest RAM (Win7 4G vs Win10 8G produce identical VRAM for same host RAM).
+                p_w7 = cli.default_hardware_profile("win7", arch, "6.1.7601", host_memory_mib=host_mib)
+                p_w10 = cli.default_hardware_profile("win10", arch, "10.0.19045", host_memory_mib=host_mib)
+                self.assertEqual(p_w7.vram_mib, exp_def)
+                self.assertEqual(p_w10.vram_mib, exp_def)
+                cli.validate_vram_mib(arch, exp_def, host_mib)
+                cli.validate_vram_mib(arch, exp_max, host_mib)
+                if exp_max < 8192:
+                    with self.assertRaises(ValueError):
+                        cli.validate_vram_mib(arch, 8192, host_mib)
+                if arch == "x86":
+                    with self.assertRaises(ValueError):
+                        cli.validate_vram_mib(arch, 4096, host_mib)
 
 
 class TestSyntheticISOFallbacksAIOAndWin11(unittest.TestCase):

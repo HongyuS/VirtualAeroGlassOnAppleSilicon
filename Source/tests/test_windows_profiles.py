@@ -555,12 +555,53 @@ int main(int argc, const char *argv[]) {
         EXPECT(!VIMWindowsShouldAttachVirtioFS(@"win7", @{@"GuestBuild": @"7600", @"SharedFolderBackend": @"virtiofs"}), "Win7 RTM 7600 never attaches VirtIO-FS");
         EXPECT(!VIMWindowsShouldAttachVirtioFS(@"vista", @{@"SharedFolderBackend": @"virtiofs"}), "Vista never attaches VirtIO-FS");
 
-        // VRAM scaling + strict 32-bit x86 2048 MiB ceiling.
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x86", @"MemoryMiB": @3072, @"WindowsVRAMMiB": @8192}) == 2048, "x86 VRAM locked at 2048");
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win10", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @4096}) == 2048, "Win10 x86 VRAM locked at 2048");
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}) == 2048, "x64 4G RAM defaults 2048 VRAM");
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @8192}) == 4096, "x64 8G RAM defaults 4096 VRAM");
-        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096, @"WindowsVRAMMiB": @8192}) == 8192, "x64 explicit 8192 VRAM honored");
+        // Host-physical-memory VRAM defaults & caps + strict 32-bit x86 2048 MiB ceiling.
+        NSUInteger liveHostMiB = VIMWindowsHostPhysicalMemoryMiB();
+        EXPECT(liveHostMiB >= 1024, "VIMWindowsHostPhysicalMemoryMiB reports host physical RAM in MiB");
+
+        // Deterministic matrix: 8192 (<= 8 GB Mac) vs 16384 vs 65536 on both x64 and x86.
+        const NSUInteger hostMemCases[] = { 7168, 8192, 8193, 16384, 65536 };
+        for (size_t i = 0; i < sizeof(hostMemCases) / sizeof(hostMemCases[0]); i++) {
+            NSUInteger hm = hostMemCases[i];
+            NSUInteger expMax64 = (hm <= 8192) ? 4096 : 8192;
+            NSUInteger expDef64 = (hm <= 8192) ? 2048 : 4096;
+
+            // 32-bit x86 strictly locked to 2048 MiB regardless of host RAM or configured VRAM.
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, hm) == 2048, "x86 max VRAM locked at 2048");
+            EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, hm) == 2048, "x86 default VRAM locked at 2048");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86", @"MemoryMiB": @3072, @"WindowsVRAMMiB": @8192}, hm) == 2048, "x86 effective VRAM locked at 2048");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @4096}, hm) == 2048, "Win10 x86 effective VRAM locked at 2048");
+
+            // 64-bit max & default depend ONLY on host physical RAM (NOT guest MemoryMiB!).
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, hm) == expMax64, "x64 max VRAM matches host RAM tier");
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64"}, hm) == expMax64, "Win10 x64 max VRAM matches host RAM tier");
+            EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, hm) == expDef64, "x64 4G guest RAM default VRAM follows host RAM");
+            EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @8192}, hm) == expDef64, "x64 8G guest RAM default VRAM follows host RAM");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @2048}, hm) == expDef64, "x64 unset VRAM independent of 2G guest RAM");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, hm) == expDef64, "x64 unset VRAM independent of 4G guest RAM");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64", @"MemoryMiB": @8192}, hm) == expDef64, "Win10 x64 unset VRAM independent of 8G guest RAM");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64", @"MemoryMiB": @16384}, hm) == expDef64, "Win10 x64 unset VRAM independent of 16G guest RAM");
+
+            // Explicit WindowsVRAMMiB honored up to host max, clamped above max (8192 -> 4096 on <= 8 GB Mac).
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @2048}, hm) == 2048, "x64 explicit 2048 VRAM honored");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @4096}, hm) == 4096, "x64 explicit 4096 VRAM honored");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096, @"WindowsVRAMMiB": @8192}, hm) == expMax64, "x64 explicit 8192 VRAM clamped to host max");
+        }
+
+        // Developer env override VIM_WINDOWS_VRAM_MIB bypasses <= 8 GB host cap on x64, never x86 2048 lock.
+        setenv("VIM_WINDOWS_VRAM_MIB", "8192", 1);
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, 8192) == 8192, "VIM_WINDOWS_VRAM_MIB=8192 honored on x64 even on 8G host");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, 65536) == 2048, "VIM_WINDOWS_VRAM_MIB=8192 still locked to 2048 on x86");
+        unsetenv("VIM_WINDOWS_VRAM_MIB");
+
+        // Live-host wrappers match deterministic ForHostMemory(liveHostMiB).
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @8192}) == 2048, "live x86 VRAM locked at 2048");
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}) == VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "live x64 default VRAM matches host memory");
+        EXPECT(VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @8192}) == VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "live x64 8192 VRAM matches host max");
+        NSDictionary *rpVRAM = VIMWindowsResolvedProfile(@"win7", @{@"GuestArch": @"x64"}, YES, NO);
+        EXPECT([rpVRAM[@"DefaultVRAMMiB"] unsignedIntegerValue] == VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "ResolvedProfile DefaultVRAMMiB matches host memory");
+        EXPECT([rpVRAM[@"MaxVRAMMiB"] unsignedIntegerValue] == VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "ResolvedProfile MaxVRAMMiB matches host memory");
+        EXPECT([rpVRAM[@"EffectiveVRAMMiB"] unsignedIntegerValue] == VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64"}), "ResolvedProfile EffectiveVRAMMiB matches live effective VRAM");
         EXPECT([VIMWindowsHostMemArgument(2048) isEqual:@"2G"], "hostmem 2G");
         EXPECT([VIMWindowsHostMemArgument(4096) isEqual:@"4G"], "hostmem 4G");
         EXPECT([VIMWindowsHostMemArgument(8192) isEqual:@"8G"], "hostmem 8G");

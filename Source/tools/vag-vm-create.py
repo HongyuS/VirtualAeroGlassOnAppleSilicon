@@ -333,20 +333,60 @@ def resolve_auto_scaling_filter(
     return "metalfx" if supports_metalfx else "linear"
 
 
-def default_vram_mib(arch: str, memory_mib: int) -> int:
-    """Compute default Windows Neptune VRAM (MiB), isomorphic to VIMWindowsDefaultVRAMMiBForMemory."""
+def host_physical_memory_mib() -> int:
+    """Return host physical memory in MiB, isomorphic to VIMWindowsHostPhysicalMemoryMiB()."""
+    try:
+        if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names and "SC_PHYS_PAGES" in os.sysconf_names:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            if page_size > 0 and phys_pages > 0:
+                return (page_size * phys_pages) // (1024 * 1024)
+    except (OSError, ValueError):
+        pass
+    try:
+        libc = ctypes.CDLL(None)
+        memsize = ctypes.c_uint64(0)
+        size = ctypes.c_size_t(ctypes.sizeof(memsize))
+        if (
+            libc.sysctlbyname(b"hw.memsize", ctypes.byref(memsize), ctypes.byref(size), None, 0) == 0
+            and memsize.value > 0
+        ):
+            return int(memsize.value // (1024 * 1024))
+    except (OSError, AttributeError):
+        pass
+    return 8192
+
+
+def max_vram_mib(arch: str, host_memory_mib: Optional[int] = None) -> int:
+    """Compute maximum Windows Neptune VRAM (MiB), isomorphic to VIMWindowsMaxVRAMMiBForHostMemory."""
     if arch.strip().lower() != "x64":
         return 2048
-    return 4096 if memory_mib >= 8192 else 2048
+    host_mib = host_physical_memory_mib() if host_memory_mib is None else int(host_memory_mib)
+    return 4096 if host_mib <= 8192 else 8192
 
 
-def validate_vram_mib(arch: str, vram_mib: int) -> None:
+def default_vram_mib(arch: str, host_memory_mib: Optional[int] = None) -> int:
+    """Compute default Windows Neptune VRAM (MiB), isomorphic to VIMWindowsDefaultVRAMMiBForHostMemory."""
+    if arch.strip().lower() != "x64":
+        return 2048
+    host_mib = host_physical_memory_mib() if host_memory_mib is None else int(host_memory_mib)
+    return 2048 if host_mib <= 8192 else 4096
+
+
+def validate_vram_mib(arch: str, vram_mib: int, host_memory_mib: Optional[int] = None) -> None:
     if vram_mib not in VALID_VRAM_MIBS:
         raise ValueError(f"WindowsVRAMMiB ({vram_mib}) must be one of {', '.join(str(v) for v in VALID_VRAM_MIBS)}")
     if arch.strip().lower() != "x64" and vram_mib > 2048:
         raise ValueError(
             f"32-bit x86 Windows requires WindowsVRAMMiB == 2048 MiB (got {vram_mib} MiB; "
             "4/8 GB BAR4 exceeds 32-bit physical address space)."
+        )
+    max_mib = max_vram_mib(arch, host_memory_mib)
+    if vram_mib > max_mib:
+        host_mib = host_physical_memory_mib() if host_memory_mib is None else int(host_memory_mib)
+        raise ValueError(
+            f"WindowsVRAMMiB ({vram_mib} MiB) exceeds maximum {max_mib} MiB allowed for "
+            f"host physical memory ({host_mib} MiB)."
         )
 
 
@@ -377,6 +417,7 @@ def default_hardware_profile(
     *,
     is_server: bool = False,
     has_efi_boot_x64: bool = True,
+    host_memory_mib: Optional[int] = None,
 ) -> WindowsHardwareProfile:
     """Compute hardware & UX profile continuously from NTVersion + arch (isomorphic to VIMWindowsProfiles.h)."""
     g = guest.strip().lower()
@@ -428,7 +469,7 @@ def default_hardware_profile(
     retina_enabled = caps.supports_200_hidpi
     auto_display_scaling = retina_enabled
     display_mode = "space" if retina_enabled else "scaled"
-    vram_mib = default_vram_mib(a, memory_mib)
+    vram_mib = default_vram_mib(a, host_memory_mib)
 
     return WindowsHardwareProfile(
         guest=g,
@@ -3072,8 +3113,9 @@ def create_vm_from_args(
     display_mode = "space" if retina_enabled else "scaled"
 
     vram_override = getattr(args, "vram_mib", None)
-    vram_mib = int(vram_override) if vram_override is not None else default_vram_mib(arch, memory_mib)
-    validate_vram_mib(arch, vram_mib)
+    host_mem_mib = host_physical_memory_mib()
+    vram_mib = int(vram_override) if vram_override is not None else default_vram_mib(arch, host_mem_mib)
+    validate_vram_mib(arch, vram_mib, host_mem_mib)
 
     shared_folder_backend = getattr(args, "shared_folder_backend", None) or "auto"
     if shared_folder_backend not in VALID_SHARED_FOLDER_BACKENDS:
@@ -3930,7 +3972,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         choices=VALID_VRAM_MIBS,
         default=None,
-        help="Neptune WindowsVRAMMiB override (2048, 4096, 8192; 32-bit x86 strictly locked to 2048)",
+        help="Neptune WindowsVRAMMiB override (2048, 4096, 8192; 32-bit x86 strictly locked to 2048; <= 8 GB Macs capped at 4096)",
     )
     p_cr.add_argument(
         "--shared-folder-backend",

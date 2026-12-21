@@ -478,6 +478,20 @@ int main(int argc, const char **argv) {
         }];
         EXPECT(xpState == nil, "NT5 XP VM does not activate WIM Express Overlay state");
 
+        // 10. Host-physical-memory VRAM defaults & caps (8192 vs 16384 vs 65536, x64 & x86)
+        EXPECT(VIMWindowsHostPhysicalMemoryMiB() >= 1024, "host physical memory reported in MiB");
+        EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, 8192) == 4096, "8G Mac x64 max VRAM 4096");
+        EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, 16384) == 8192, "16G Mac x64 max VRAM 8192");
+        EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, 65536) == 8192, "64G Mac x64 max VRAM 8192");
+        EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, 65536) == 2048, "64G Mac x86 max VRAM locked 2048");
+        EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64", @"MemoryMiB": @8192}, 8192) == 2048, "8G Mac Win10 x64 default VRAM 2048 regardless of guest RAM");
+        EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, 16384) == 4096, "16G Mac Vista x64 default VRAM 4096 regardless of guest RAM");
+        EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, 65536) == 4096, "64G Mac Win7 x64 default VRAM 4096 regardless of guest RAM");
+        EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, 16384) == 2048, "16G Mac x86 default VRAM locked 2048");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @8192}, 8192) == 4096, "8G Mac clamps saved 8192 VRAM to 4096");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @8192}, 16384) == 8192, "16G Mac honors saved 8192 VRAM");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @4096}, 65536) == 2048, "x86 clamps saved 4096 VRAM to 2048");
+
         if (g_failures == 0) {
             printf("PASS: profiles_and_state_probe\n");
             return 0;
@@ -1447,6 +1461,34 @@ class ExpressInstallUXPythonParityTests(unittest.TestCase):
                 cfg_v = iso_inspect.find_ci(mnt.mount_point, "express", "express.cfg")
                 assert cfg_v is not None
                 self.assertIn("VAG_WINPE_SERVICING=0", cfg_v.read_text(encoding="ascii"))
+
+    def test_host_memory_vram_defaults_and_caps_parity(self) -> None:
+        self.assertGreaterEqual(vag_create.host_physical_memory_mib(), 1024)
+        for host_mib, exp_def_64, exp_max_64 in (
+            (8192, 2048, 4096),
+            (16384, 4096, 8192),
+            (65536, 4096, 8192),
+        ):
+            # 64-bit: host-memory driven, independent of guest RAM tier (Vista/Win7 4G vs Win10 8G)
+            self.assertEqual(vag_create.max_vram_mib("x64", host_mib), exp_max_64)
+            self.assertEqual(vag_create.default_vram_mib("x64", host_mib), exp_def_64)
+            for guest, build in (("vista", "6002"), ("win7", "7601"), ("win10", "19045")):
+                prof = vag_create.default_hardware_profile(guest, "x64", build, host_memory_mib=host_mib)
+                self.assertEqual(prof.vram_mib, exp_def_64)
+            # 32-bit x86: strictly locked at 2048 regardless of host RAM
+            self.assertEqual(vag_create.max_vram_mib("x86", host_mib), 2048)
+            self.assertEqual(vag_create.default_vram_mib("x86", host_mib), 2048)
+            prof_x86 = vag_create.default_hardware_profile("win7", "x86", "7601", host_memory_mib=host_mib)
+            self.assertEqual(prof_x86.vram_mib, 2048)
+
+        # Validation enforces both x86 2048 ceiling and <= 8 GB Mac 4096 ceiling
+        vag_create.validate_vram_mib("x64", 4096, 8192)
+        with self.assertRaises(ValueError):
+            vag_create.validate_vram_mib("x64", 8192, 8192)
+        vag_create.validate_vram_mib("x64", 8192, 16384)
+        vag_create.validate_vram_mib("x64", 8192, 65536)
+        with self.assertRaises(ValueError):
+            vag_create.validate_vram_mib("x86", 4096, 65536)
 
 
 if __name__ == "__main__":

@@ -34979,6 +34979,24 @@
         }
       }
     },
+    "settings.vram.hint-x64-4gb" : {
+      "comment" : "VIMMachineSettings.m: 64-bit Windows VRAM hint on <= 8 GB Mac",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allocated as needed; takes effect after restart. 4 GB recommended for 3D games."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按需分配，重启后生效；3D游戏建议选择4 GB。"
+          }
+        }
+      }
+    },
     "settings.vram.hint-x86" : {
       "comment" : "VIMMachineSettings.m: 32-bit Windows VRAM hint",
       "extractionState" : "manual",

@@ -1006,15 +1006,7 @@ static VIMNewMachineWindow *creationController;
     if(notification.object==self.guestUsername)self.userEditedUsername=YES;
     if(notification.object==self.guestPassword||notification.object==self.visibleGuestPassword)self.userEditedPassword=YES;
     if(notification.object==self.cpuField)self.userEditedCPU=YES;
-    if(notification.object==self.memoryField) {
-        self.userEditedMemory=YES;
-        if(!self.userEditedVRAM) {
-            NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
-            if(VIMIsWindowsGuest(guest)) {
-                [self syncWindowsVRAMControlForGuest:guest seed:[self effectiveWindowsSeedConfigForGuest:guest]];
-            }
-        }
-    }
+    if(notification.object==self.memoryField)self.userEditedMemory=YES;
     if(notification.object==self.diskField)self.diskCustomized=YES;
     if(notification.object==self.windowsProductKeyField&&!self.formattingProductKey) {
         self.userEditedProductKey=YES;
@@ -1443,7 +1435,9 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         self.windowsVRAMPopup=[NSPopUpButton new];
         self.windowsVRAMPopup.autoenablesItems=NO;
         self.windowsVRAMPopup.accessibilityLabel=VIMLocalized(@"creation.label.vram", @"Video Memory");
+        NSUInteger initMaxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(defaultGuest,nil,VIMWindowsHostPhysicalMemoryMiB());
         for(NSNumber *mib in @[@2048,@4096,@8192]) {
+            if(mib.unsignedIntegerValue>initMaxVRAM)continue;
             NSUInteger gb=mib.unsignedIntegerValue/1024;
             [self.windowsVRAMPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)gb]];
             self.windowsVRAMPopup.lastItem.representedObject=mib;
@@ -2674,24 +2668,30 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         self.windowsExpressCheckbox.state=NSControlStateValueOn;
     }
 }
-- (void)syncWindowsVRAMControlForGuest:(NSString *)guest seed:(nullable NSDictionary<NSString *, id> *)seed {
+- (void)syncWindowsVRAMControlForGuest:(NSString *)guest
+                                  seed:(nullable NSDictionary<NSString *, id> *)seed
+                         hostMemoryMiB:(NSUInteger)hostMemoryMiB {
     VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
-    NSUInteger curMemMiB=(NSUInteger)MAX(1,self.memoryField.integerValue)*1024;
-    NSUInteger targetVRAM=2048;
-    if(caps.is64Bit) {
-        if(self.userEditedVRAM&&(self.windowsVRAMUserPreference==2048||self.windowsVRAMUserPreference==4096||self.windowsVRAMUserPreference==8192)) {
-            targetVRAM=self.windowsVRAMUserPreference;
-        } else {
-            targetVRAM=VIMWindowsDefaultVRAMMiBForMemory(guest,seed,curMemMiB);
-        }
+    NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(guest,seed,hostMemoryMiB);
+    NSUInteger targetVRAM=VIMWindowsDefaultVRAMMiBForHostMemory(guest,seed,hostMemoryMiB);
+    if(caps.is64Bit&&self.userEditedVRAM&&
+       (self.windowsVRAMUserPreference==2048||self.windowsVRAMUserPreference==4096||self.windowsVRAMUserPreference==8192)) {
+        targetVRAM=MIN(self.windowsVRAMUserPreference,maxVRAM);
     }
-    for(NSMenuItem *item in self.windowsVRAMPopup.itemArray) {
-        NSUInteger mib=[item.representedObject unsignedIntegerValue];
-        item.enabled=caps.is64Bit||(mib<=2048);
-        if(mib==targetVRAM)[self.windowsVRAMPopup selectItem:item];
+    [self.windowsVRAMPopup removeAllItems];
+    for(NSNumber *mib in @[@2048,@4096,@8192]) {
+        if(mib.unsignedIntegerValue>maxVRAM)continue;
+        NSUInteger gb=mib.unsignedIntegerValue/1024;
+        [self.windowsVRAMPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)gb]];
+        self.windowsVRAMPopup.lastItem.representedObject=mib;
+        self.windowsVRAMPopup.lastItem.enabled=YES;
+        if(mib.unsignedIntegerValue==targetVRAM)[self.windowsVRAMPopup selectItem:self.windowsVRAMPopup.lastItem];
     }
     self.windowsVRAMPopup.enabled=caps.is64Bit&&!self.creating;
     self.windowsVRAMHintLabel.hidden=caps.is64Bit;
+}
+- (void)syncWindowsVRAMControlForGuest:(NSString *)guest seed:(nullable NSDictionary<NSString *, id> *)seed {
+    [self syncWindowsVRAMControlForGuest:guest seed:seed hostMemoryMiB:VIMWindowsHostPhysicalMemoryMiB()];
 }
 - (NSDictionary<NSString *, id> *)effectiveWindowsSeedConfigForGuest:(NSString *)guest {
     NSMutableDictionary<NSString *, id> *seed=[NSMutableDictionary new];
@@ -2705,14 +2705,12 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     BOOL useUEFI=caps.supportsOVMF64&&[self windowsISOAllowsUEFI]&&self.windowsUEFICheckbox.state==NSControlStateValueOn;
     seed[@"FirmwareSource"]=useUEFI?@"ovmf-x64":@"seabios";
     if(caps.hasWDDM) {
-        NSUInteger vramMiB=2048;
-        if(caps.is64Bit) {
-            if(self.userEditedVRAM&&(self.windowsVRAMUserPreference==2048||self.windowsVRAMUserPreference==4096||self.windowsVRAMUserPreference==8192)) {
-                vramMiB=self.windowsVRAMUserPreference;
-            } else {
-                NSUInteger curMemMiB=(NSUInteger)MAX(1,self.memoryField.integerValue)*1024;
-                vramMiB=VIMWindowsDefaultVRAMMiBForMemory(guest,seed,curMemMiB);
-            }
+        NSUInteger hostMemoryMiB=VIMWindowsHostPhysicalMemoryMiB();
+        NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(guest,seed,hostMemoryMiB);
+        NSUInteger vramMiB=VIMWindowsDefaultVRAMMiBForHostMemory(guest,seed,hostMemoryMiB);
+        if(caps.is64Bit&&self.userEditedVRAM&&
+           (self.windowsVRAMUserPreference==2048||self.windowsVRAMUserPreference==4096||self.windowsVRAMUserPreference==8192)) {
+            vramMiB=MIN(self.windowsVRAMUserPreference,maxVRAM);
         }
         seed[@"WindowsVRAMMiB"]=@(vramMiB);
     }
@@ -3364,24 +3362,8 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
             self.nameField.stringValue=windows?VIMSystemTitleForGuest(guest):CreationNames()[self.system.indexOfSelectedItem];
     }
 }
-- (void)memoryChanged:(NSSlider *)sender {
-    self.userEditedMemory=YES;
-    self.memoryField.integerValue=(NSInteger)llround(sender.doubleValue);
-    sender.doubleValue=self.memoryField.integerValue;
-    if(!self.userEditedVRAM) {
-        NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
-        if(VIMIsWindowsGuest(guest))[self syncWindowsVRAMControlForGuest:guest seed:[self effectiveWindowsSeedConfigForGuest:guest]];
-    }
-}
-- (void)memoryFieldChanged:(id)sender {
-    (void)sender;
-    self.userEditedMemory=YES;
-    self.memorySlider.doubleValue=self.memoryField.doubleValue;
-    if(!self.userEditedVRAM) {
-        NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
-        if(VIMIsWindowsGuest(guest))[self syncWindowsVRAMControlForGuest:guest seed:[self effectiveWindowsSeedConfigForGuest:guest]];
-    }
-}
+- (void)memoryChanged:(NSSlider *)sender {self.userEditedMemory=YES;self.memoryField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.memoryField.integerValue;}
+- (void)memoryFieldChanged:(id)sender {(void)sender;self.userEditedMemory=YES;self.memorySlider.doubleValue=self.memoryField.doubleValue;}
 - (void)cpuChanged:(NSSlider *)sender {self.userEditedCPU=YES;self.cpuField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.cpuField.integerValue;}
 - (void)cpuFieldChanged:(id)sender {self.userEditedCPU=YES;self.cpuSlider.doubleValue=self.cpuField.doubleValue;}
 - (void)choose:(id)sender {
