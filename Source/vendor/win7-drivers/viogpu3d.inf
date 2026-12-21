@@ -97,7 +97,7 @@ HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLim
 
 [Strings]
 DiskId1 = "Red Hat VirtIO GPU controller Installation Disk"
-VioGpu3D.DeviceDesc = "Red Hat VirtIO GPU 3D controller (Win7 WDDM 1.1)"
+VioGpu3D.DeviceDesc = "VirtIO GPU 3D"
 VioGpuSvc.DisplayName = "VioGpu Resolution Service"
 RHEL = "Red Hat, Inc."
 

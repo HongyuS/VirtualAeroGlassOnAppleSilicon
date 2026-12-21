@@ -6657,6 +6657,58 @@ void ScrubUnattendXmlFile(const std::wstring& path) {
                          "Scrub " + WideToUtf8(path) + ": " + (ok ? "deleted" : ("failed err=" + std::to_string(GetLastError()))));
 }
 
+bool ScrubDirectoryTreeRecursive(const std::wstring& path, int depth) {
+    if (path.size() < 4 || depth > 16) return false;
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return true;
+    // Never follow junctions/symlinks out of the target directory.
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+            return RemoveDirectoryW(path.c_str()) != FALSE;
+        }
+        return DeleteFileW(path.c_str()) != FALSE;
+    }
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        return DeleteFileW(path.c_str()) != FALSE;
+    }
+
+    bool allOk = true;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW((path + L"\\*").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring child = path + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                BOOL ok = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                              ? RemoveDirectoryW(child.c_str())
+                              : DeleteFileW(child.c_str());
+                if (!ok) allOk = false;
+            } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!ScrubDirectoryTreeRecursive(child, depth + 1)) allOk = false;
+            } else {
+                SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (!DeleteFileW(child.c_str())) allOk = false;
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    if (!RemoveDirectoryW(path.c_str())) allOk = false;
+    return allOk;
+}
+
+void ScrubDirectoryTree(const std::wstring& dirPath) {
+    if (dirPath.size() < 4) return;
+    DWORD attr = GetFileAttributesW(dirPath.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return;
+    bool ok = ScrubDirectoryTreeRecursive(dirPath, 0);
+    AppendExpressLogLine(L"express-finalize.log",
+                         "ScrubDir " + WideToUtf8(dirPath) + ": " +
+                             (ok ? "deleted" : ("partial err=" + std::to_string(GetLastError()))));
+}
+
 bool RunFinalizeExpress(int argc, LPWSTR* argv) {
     bool hasKeepFlag = false;
     bool keepAutoLogon = true;
@@ -6742,13 +6794,18 @@ bool RunFinalizeExpress(int argc, LPWSTR* argv) {
                              "Failed to open Winlogon key: rc=" + std::to_string(openRc));
     }
 
-    // Always scrub cached unattend.xml artifacts across Panther and Sysprep.
+    // Always scrub cached unattend.xml artifacts across Panther, Sysprep, and ConfigSetRoot.
     wchar_t winDir[MAX_PATH] = {};
     if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
         std::wstring winRoot(winDir);
         ScrubUnattendXmlFile(winRoot + L"\\Panther\\unattend.xml");
         ScrubUnattendXmlFile(winRoot + L"\\Panther\\Unattend\\unattend.xml");
         ScrubUnattendXmlFile(winRoot + L"\\Panther\\autounattend.xml");
+        ScrubUnattendXmlFile(winRoot + L"\\Panther\\Unattend\\autounattend.xml");
+        ScrubDirectoryTree(winRoot + L"\\ConfigSetRoot");
+        if (winRoot.size() >= 2 && winRoot[1] == L':') {
+            ScrubDirectoryTree(winRoot.substr(0, 2) + L"\\ConfigSetRoot");
+        }
     }
     ScrubUnattendXmlFile(GetNativeSystem32Path(L"Sysprep\\unattend.xml"));
     return true;

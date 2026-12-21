@@ -1009,7 +1009,16 @@ int main(int argc, char** argv) {
         self.assertIn('StoreOrDeleteLsaDefaultPassword(nullptr)', fin_body)
         self.assertIn('L"\\\\Panther\\\\unattend.xml"', fin_body)
         self.assertIn('L"\\\\Panther\\\\Unattend\\\\unattend.xml"', fin_body)
+        self.assertIn('L"\\\\Panther\\\\Unattend\\\\autounattend.xml"', fin_body)
         self.assertIn('L"Sysprep\\\\unattend.xml"', fin_body)
+        self.assertIn('ScrubDirectoryTree(winRoot + L"\\\\ConfigSetRoot")', fin_body)
+        self.assertIn('L"\\\\ConfigSetRoot"', fin_body)
+        # Ensure ScrubDirectoryTree never follows reparse points (junctions/symlinks).
+        tree_start = src.index('bool ScrubDirectoryTreeRecursive(')
+        tree_end = src.index('\n}\n', tree_start)
+        tree_body = src[tree_start:tree_end]
+        self.assertIn('FILE_ATTRIBUTE_REPARSE_POINT', tree_body)
+        self.assertIn('depth > 16', tree_body)
 
     def test_express_three_phase_scripts_p0_1_and_p0_4_contracts(self) -> None:
         stage_txt = STAGE_EXPRESS_CMD.read_text(encoding='ascii')
@@ -1057,6 +1066,48 @@ int main(int argc, char** argv) {
         # InstallTools.bat supports /nowinsat and Session-1 interactive agent handoff fallback.
         self.assertIn('/nowinsat', install_txt)
         self.assertIn('--launch-interactive-agent', install_txt)
+
+        # Round 2 Item 4: WinPE <servicing> CBS CurrentState=0x70 (112) skip + .cab/servicing fallback.
+        self.assertIn(r'%MEDIA%\servicing\*.cab', stage_txt)
+        for token in (
+            ':stage_updates_local',
+            r'%MEDIA%\servicing\*.cab',
+            ':scan_pending_updates',
+            ':is_kb_installed_cbs',
+            ':check_cbs_key_installed',
+            r'Component Based Servicing\Packages',
+            'CurrentState',
+            'if "!CBS_STATE!"=="112" set "CBS_INSTALLED=1"',
+            r'\Packages\Package_for_%CBS_KB%~',
+            r'\Packages\Microsoft-Windows-DGT-Package-TopLevel~',
+            r'\Packages\Microsoft-Windows-AutomationAPI-Package-TopLevel~',
+            r'\Packages\Microsoft-Windows-WPD7IP-Package-TopLevel~',
+            r'\Packages\Microsoft-Windows-UIRibbon-Package-TopLevel~',
+            'if !PENDING_UPD_TOTAL! EQU 0',
+            'Express Phase 1 skipped',
+            ':install_single_update',
+            ':install_single_cab',
+            'if /I "!EKL_OUT!"=="KB4490628"',
+        ):
+            self.assertIn(token, post_txt, f'Missing Item 4 CBS/servicing contract in post-install.cmd: {token}')
+        # Verify scan_pending_updates runs BEFORE emit_initial_phase_telemetry so WinPE-applied Win7 never flickers installing_updates.
+        self.assertLess(
+            post_txt.index('call :scan_pending_updates'),
+            post_txt.index('call :emit_initial_phase_telemetry'),
+        )
+
+    def test_all_viogpu3d_infs_report_simplified_gpu_model_name(self) -> None:
+        inf_dir = SOURCE / 'vendor' / 'win7-drivers'
+        infs = sorted(inf_dir.glob('viogpu3d*.inf'))
+        self.assertEqual(len(infs), 8, f'Expected 8 viogpu3d*.inf templates, found {[p.name for p in infs]}')
+        for inf in infs:
+            txt = inf.read_text(encoding='ascii')
+            desc_lines = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith('VioGpu3D.DeviceDesc')]
+            self.assertEqual(
+                desc_lines,
+                ['VioGpu3D.DeviceDesc = "VirtIO GPU 3D"'],
+                f'{inf.name} must report simplified "VirtIO GPU 3D" model name without WDDM clutter: {desc_lines}',
+            )
 
 
 if __name__ == '__main__':

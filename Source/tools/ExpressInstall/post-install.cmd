@@ -138,16 +138,7 @@ rem Ensure offline updates, tools, and optional harness are staged locally on %V
 rem signaling staged=true (P0-1: ISO purge only happens once post-OOBE local copy is verified).
 set "MEDIA_UPDATES=%MEDIA%\updates"
 set "UPDATES_DIR=%VAG_ROOT%\updates"
-if /I not "%MEDIA_UPDATES%"=="%UPDATES_DIR%" (
-    if exist "%MEDIA_UPDATES%\*.msu" (
-        if not exist "%UPDATES_DIR%\*.msu" (
-            call :log "Staging offline updates from %MEDIA_UPDATES% to %UPDATES_DIR%..."
-            if not exist "%UPDATES_DIR%" mkdir "%UPDATES_DIR%" >nul 2>&1
-            xcopy /E /I /Y "%MEDIA_UPDATES%\*" "%UPDATES_DIR%\" >>"%LOG%" 2>&1
-            attrib -R "%UPDATES_DIR%\*" /S >nul 2>&1
-        )
-    )
-)
+call :stage_updates_local
 set "TOOLS_DIR=%VAG_ROOT%\tools"
 if /I not "%VAG_GUEST_TOOLS%"=="skip" call :stage_tools_local
 if "%VAG_WITH_HARNESS%"=="1" call :stage_harness_local
@@ -155,6 +146,11 @@ if "%VAG_WITH_HARNESS%"=="1" call :stage_harness_local
 set "IS_OFFLINE_UPDATES_OS=0"
 if %NT_BUILD_NUM% EQU 7601 set "IS_OFFLINE_UPDATES_OS=1"
 if %NT_BUILD_NUM% EQU 6002 set "IS_OFFLINE_UPDATES_OS=1"
+
+set "STAGED_UPD_TOTAL=0"
+set "PENDING_UPD_TOTAL=0"
+set "PENDING_UPD_LIST="
+if "%IS_OFFLINE_UPDATES_OS%"=="1" if !PHASE! LSS 2 call :scan_pending_updates
 
 call :verify_local_staging
 call :resolve_driver_routing
@@ -207,33 +203,38 @@ if "%VAG_CLEANUP_DISM%"=="1" (
 )
 
 rem --- 3b. Vista SP2 (6002) & Win7 SP1 (7601) 3-Phase Offline Updates Pipeline ---
-rem Phase 1: expand Windows*.cab (explicitly skipping WSUSSCAN.cab) + DISM /Add-Package (Win7)
-rem          or start "" /wait pkgmgr.exe /ip /m:<cab> /quiet /norestart (Vista SP2, no dism.exe);
+rem Phase 1: check CBS CurrentState == 0x70 (112) for every staged .msu/.cab; if all updates
+rem          were already applied during WinPE <servicing>, skip Phase 1 and its reboot completely.
+rem          Otherwise apply remaining .cab/.msu payloads via DISM /Add-Package (Win7) or
+rem          start "" /wait pkgmgr.exe /ip /m:<cab> /quiet /norestart (Vista SP2, no dism.exe),
 rem          then in the SAME boot pre-import driver test certs, enable TESTSIGNING,
 rem          pre-install display driver (viogpu3d + viofs on Win7, vista-<arch> viogpu3d on Vista),
 rem          write Schannel TLS 1.2 keys, and trigger ONE reboot.
-rem Phase 2: after reboot (updates + TESTSIGNING + drivers all active),
+rem Phase 2: after reboot (or immediately if WinPE <servicing> applied all updates),
 rem          InstallTools.bat finishes Guest Tools (/nowinsat) and WinFsp + VirtioFsSvc on Win7 SP1.
 rem Phase 3: Session-1+ Aero Glass assessment (--run-aero-setup-from-system, AERO_ATTEMPTS < 2)
-rem          followed by --finalize-express (LSA migration/clear + Panther scrub) and completion.
-if "%IS_OFFLINE_UPDATES_OS%"=="1" if exist "%UPDATES_DIR%\*.msu" (
-    if !PHASE! LSS 2 if !REBOOTS! LSS !MAX_REBOOTS! (
-        call :log "=== Express Phase 1: Installing offline updates for NT build %NT_BUILD_NUM% (%UPDATES_DIR%) ==="
+rem          followed by --finalize-express (LSA migration/clear + Panther/ConfigSetRoot scrub).
+if "%IS_OFFLINE_UPDATES_OS%"=="1" if !PHASE! GEQ 2 (
+    call :log "=== Express Phase 2: Resuming after offline updates reboot (build %NT_BUILD_NUM%) ==="
+)
+if "%IS_OFFLINE_UPDATES_OS%"=="1" if !PHASE! LSS 2 if !STAGED_UPD_TOTAL! GTR 0 (
+    if !PENDING_UPD_TOTAL! EQU 0 (
+        call :log "=== Express Phase 1 skipped: all !STAGED_UPD_TOTAL! staged update(s) already installed in CBS (CurrentState=0x70); proceeding directly to Phase 2 ==="
+    ) else if !REBOOTS! LSS !MAX_REBOOTS! (
+        call :log "=== Express Phase 1: Installing !PENDING_UPD_TOTAL! pending offline update(s) of !STAGED_UPD_TOTAL! staged for NT build %NT_BUILD_NUM% (%UPDATES_DIR%) ==="
         set "NEED_INTERIM_REBOOT=0"
-        set "MSU_LIST=%TEMP%\vag_msu_list_%RANDOM%_%RANDOM%.txt"
-        dir /b /on "%UPDATES_DIR%\*.msu" > "!MSU_LIST!" 2>nul
-        call :count_file_lines "!MSU_LIST!" MSU_TOTAL
+        set "MSU_TOTAL=!PENDING_UPD_TOTAL!"
         set "MSU_IDX=0"
-        for /f "usebackq delims=" %%U in ("!MSU_LIST!") do (
+        for /f "usebackq delims=" %%U in ("!PENDING_UPD_LIST!") do (
             if "!NEED_INTERIM_REBOOT!"=="0" (
                 set /a "MSU_IDX+=1"
                 call :extract_kb_label "%%U"
                 call :report_phase installing_updates "!EKL_OUT!" !MSU_IDX! !MSU_TOTAL! ""
-                call :install_single_msu "%UPDATES_DIR%\%%U"
+                call :install_single_update "%UPDATES_DIR%\%%U"
                 if "!ERRORLEVEL!"=="2" set "NEED_INTERIM_REBOOT=1"
             )
         )
-        if defined MSU_LIST if exist "!MSU_LIST!" del /f /q "!MSU_LIST!" >nul 2>&1
+        if defined PENDING_UPD_LIST if exist "!PENDING_UPD_LIST!" del /f /q "!PENDING_UPD_LIST!" >nul 2>&1
 
         set "NEXT_PHASE=2"
         if "!NEED_INTERIM_REBOOT!"=="1" (
@@ -258,13 +259,11 @@ if "%IS_OFFLINE_UPDATES_OS%"=="1" if exist "%UPDATES_DIR%\*.msu" (
             "%SYSNATIVE%\shutdown.exe" /r /t 5 /c "Virtual Aero Glass Express Install - applying Windows updates" >>"%LOG%" 2>&1
         )
         exit /b 0
-    )
-    if !REBOOTS! GEQ !MAX_REBOOTS! (
-        call :log "[WARN] Reached MAX_REBOOTS (!MAX_REBOOTS!); proceeding directly to Phase 2 Guest Tools installation."
     ) else (
-        call :log "=== Express Phase 2: Resuming after offline updates reboot (build %NT_BUILD_NUM%) ==="
+        call :log "[WARN] Reached MAX_REBOOTS (!MAX_REBOOTS!); proceeding directly to Phase 2 Guest Tools installation."
     )
 )
+if defined PENDING_UPD_LIST if exist "!PENDING_UPD_LIST!" del /f /q "!PENDING_UPD_LIST!" >nul 2>&1
 
 rem --- 4. Stage & run optional Harness BEFORE Guest Tools starts vag-agent ---
 if "%VAG_WITH_HARNESS%"=="1" (
@@ -457,8 +456,15 @@ if /I not "%VAG_GUEST_TOOLS%"=="skip" (
     if !PHASE! GEQ 2 if exist "%NATIVE_PF%\Virtual Aero Glass\vag-agent.exe" set "VLS_TOOLS_OK=1"
     if "!VLS_TOOLS_OK!"=="0" exit /b 0
 )
-if exist "%MEDIA%\updates\*.msu" if !PHASE! LSS 2 (
-    if not exist "%VAG_ROOT%\updates\*.msu" exit /b 0
+set "VLS_MEDIA_UPD=0"
+if exist "%MEDIA%\updates\*.msu" set "VLS_MEDIA_UPD=1"
+if exist "%MEDIA%\updates\*.cab" set "VLS_MEDIA_UPD=1"
+if exist "%MEDIA%\servicing\*.cab" set "VLS_MEDIA_UPD=1"
+if "%VLS_MEDIA_UPD%"=="1" if !PHASE! LSS 2 (
+    set "VLS_LOCAL_UPD=0"
+    if exist "%VAG_ROOT%\updates\*.msu" set "VLS_LOCAL_UPD=1"
+    if exist "%VAG_ROOT%\updates\*.cab" set "VLS_LOCAL_UPD=1"
+    if "!VLS_LOCAL_UPD!"=="0" exit /b 0
 )
 if "%VAG_WITH_HARNESS%"=="1" if exist "%MEDIA%\harness\install-harness.cmd" (
     if not exist "%VAG_ROOT%\harness\install-harness.cmd" exit /b 0
@@ -475,12 +481,8 @@ if "%VAG_ENABLE_AERO%"=="1" if %NT_BUILD_NUM% GEQ 6000 if %NT_BUILD_NUM% LEQ 760
 exit /b 0
 
 :emit_initial_phase_telemetry
-if "%IS_OFFLINE_UPDATES_OS%"=="1" if exist "%UPDATES_DIR%\*.msu" if !PHASE! LSS 2 (
-    set "INIT_MSU_LIST=%TEMP%\vag_init_msu_%RANDOM%_%RANDOM%.txt"
-    dir /b /on "%UPDATES_DIR%\*.msu" > "!INIT_MSU_LIST!" 2>nul
-    call :count_file_lines "!INIT_MSU_LIST!" INIT_MSU_TOTAL
-    if defined INIT_MSU_LIST if exist "!INIT_MSU_LIST!" del /f /q "!INIT_MSU_LIST!" >nul 2>&1
-    call :report_phase installing_updates "Preparing modern Windows updates" 0 !INIT_MSU_TOTAL! ""
+if "%IS_OFFLINE_UPDATES_OS%"=="1" if !PHASE! LSS 2 if !PENDING_UPD_TOTAL! GTR 0 (
+    call :report_phase installing_updates "Preparing modern Windows updates" 0 !PENDING_UPD_TOTAL! ""
     exit /b 0
 )
 if !PHASE! LSS 3 (
@@ -542,7 +544,9 @@ exit /b 0
 :extract_kb_label
 set "EKL_RAW=%~n1"
 set "EKL_OUT=%EKL_RAW%"
-for %%T in (%EKL_RAW:-= %) do (
+set "EKL_SPLIT=%EKL_RAW:-= %"
+set "EKL_SPLIT=!EKL_SPLIT:_= !"
+for %%T in (!EKL_SPLIT!) do (
     set "EKL_TOK=%%T"
     if /I "!EKL_TOK:~0,2!"=="KB" set "EKL_OUT=!EKL_TOK!"
 )
@@ -697,6 +701,158 @@ if /I not "%MEDIA_HARNESS%"=="%HARNESS_DIR%" (
     )
 )
 exit /b 0
+
+:stage_updates_local
+set "SUL_LOCAL_HAS=0"
+if exist "%UPDATES_DIR%\*.msu" set "SUL_LOCAL_HAS=1"
+if exist "%UPDATES_DIR%\*.cab" set "SUL_LOCAL_HAS=1"
+if "%SUL_LOCAL_HAS%"=="1" exit /b 0
+if /I "%MEDIA_UPDATES%"=="%UPDATES_DIR%" exit /b 0
+set "SUL_MEDIA_UPD=0"
+if exist "%MEDIA_UPDATES%\*.msu" set "SUL_MEDIA_UPD=1"
+if exist "%MEDIA_UPDATES%\*.cab" set "SUL_MEDIA_UPD=1"
+if "%SUL_MEDIA_UPD%"=="1" (
+    call :log "Staging offline updates from %MEDIA_UPDATES% to %UPDATES_DIR%..."
+    if not exist "%UPDATES_DIR%" mkdir "%UPDATES_DIR%" >nul 2>&1
+    xcopy /E /I /Y "%MEDIA_UPDATES%\*" "%UPDATES_DIR%\" >>"%LOG%" 2>&1
+    attrib -R "%UPDATES_DIR%\*" /S >nul 2>&1
+    exit /b 0
+)
+if exist "%MEDIA%\servicing\*.cab" (
+    call :log "Staging servicing CAB updates from %MEDIA%\servicing to %UPDATES_DIR%..."
+    if not exist "%UPDATES_DIR%" mkdir "%UPDATES_DIR%" >nul 2>&1
+    xcopy /E /I /Y "%MEDIA%\servicing\*.cab" "%UPDATES_DIR%\" >>"%LOG%" 2>&1
+    if exist "%MEDIA_UPDATES%\manifest.json" copy /Y "%MEDIA_UPDATES%\manifest.json" "%UPDATES_DIR%\" >>"%LOG%" 2>&1
+    attrib -R "%UPDATES_DIR%\*" /S >nul 2>&1
+)
+exit /b 0
+
+:scan_pending_updates
+set "STAGED_UPD_TOTAL=0"
+set "PENDING_UPD_TOTAL=0"
+set "PENDING_UPD_LIST="
+set "SPU_HAS_FILES=0"
+if exist "%UPDATES_DIR%\*.msu" set "SPU_HAS_FILES=1"
+if exist "%UPDATES_DIR%\*.cab" set "SPU_HAS_FILES=1"
+if "%SPU_HAS_FILES%"=="0" exit /b 0
+
+set "SPU_RAW_LIST=%TEMP%\vag_upd_raw_%RANDOM%_%RANDOM%.txt"
+set "SPU_SSU_LIST=%TEMP%\vag_upd_ssu_%RANDOM%_%RANDOM%.txt"
+set "SPU_REST_LIST=%TEMP%\vag_upd_rest_%RANDOM%_%RANDOM%.txt"
+set "PENDING_UPD_LIST=%TEMP%\vag_upd_pending_%RANDOM%_%RANDOM%.txt"
+set "CBS_PKGS_FILE=%TEMP%\vag_cbs_pkgs_%RANDOM%_%RANDOM%.txt"
+
+if defined SPU_RAW_LIST if exist "%SPU_RAW_LIST%" del /f /q "%SPU_RAW_LIST%" >nul 2>&1
+if defined SPU_SSU_LIST if exist "%SPU_SSU_LIST%" del /f /q "%SPU_SSU_LIST%" >nul 2>&1
+if defined SPU_REST_LIST if exist "%SPU_REST_LIST%" del /f /q "%SPU_REST_LIST%" >nul 2>&1
+if defined PENDING_UPD_LIST if exist "%PENDING_UPD_LIST%" del /f /q "%PENDING_UPD_LIST%" >nul 2>&1
+
+if exist "%UPDATES_DIR%\*.msu" dir /b /on "%UPDATES_DIR%\*.msu" >> "%SPU_RAW_LIST%" 2>nul
+if exist "%UPDATES_DIR%\*.cab" dir /b /on "%UPDATES_DIR%\*.cab" >> "%SPU_RAW_LIST%" 2>nul
+
+"%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages" > "%CBS_PKGS_FILE%" 2>nul
+
+if exist "%SPU_RAW_LIST%" (
+    for /f "usebackq delims=" %%U in ("%SPU_RAW_LIST%") do (
+        if /I not "%%U"=="WSUSSCAN.cab" (
+            set /a "STAGED_UPD_TOTAL+=1"
+            call :extract_kb_label "%%U"
+            call :is_kb_installed_cbs "!EKL_OUT!"
+            if "!CBS_INSTALLED!"=="1" (
+                call :log "Skipping already-installed update %%U (!EKL_OUT!, CBS CurrentState=0x70)"
+            ) else (
+                set /a "PENDING_UPD_TOTAL+=1"
+                if /I "!EKL_OUT!"=="KB4490628" (
+                    >> "%SPU_SSU_LIST%" echo %%U
+                ) else (
+                    >> "%SPU_REST_LIST%" echo %%U
+                )
+            )
+        )
+    )
+)
+
+if exist "%SPU_SSU_LIST%" type "%SPU_SSU_LIST%" >> "%PENDING_UPD_LIST%"
+if exist "%SPU_REST_LIST%" type "%SPU_REST_LIST%" >> "%PENDING_UPD_LIST%"
+
+if defined SPU_RAW_LIST if exist "%SPU_RAW_LIST%" del /f /q "%SPU_RAW_LIST%" >nul 2>&1
+if defined SPU_SSU_LIST if exist "%SPU_SSU_LIST%" del /f /q "%SPU_SSU_LIST%" >nul 2>&1
+if defined SPU_REST_LIST if exist "%SPU_REST_LIST%" del /f /q "%SPU_REST_LIST%" >nul 2>&1
+if defined CBS_PKGS_FILE if exist "%CBS_PKGS_FILE%" del /f /q "%CBS_PKGS_FILE%" >nul 2>&1
+if !PENDING_UPD_TOTAL! EQU 0 (
+    if defined PENDING_UPD_LIST if exist "!PENDING_UPD_LIST!" del /f /q "!PENDING_UPD_LIST!" >nul 2>&1
+    set "PENDING_UPD_LIST="
+)
+call :log "Offline updates CBS scan: staged=!STAGED_UPD_TOTAL! pending=!PENDING_UPD_TOTAL!"
+exit /b 0
+
+:is_kb_installed_cbs
+set "CBS_INSTALLED=0"
+set "CBS_KB=%~1"
+if "%CBS_KB%"=="" exit /b 0
+if not defined CBS_PKGS_FILE exit /b 0
+if not exist "%CBS_PKGS_FILE%" exit /b 0
+set "CBS_PAT=\Packages\Package_for_%CBS_KB%~"
+if /I "%CBS_KB%"=="KB971512" set "CBS_PAT=\Packages\Microsoft-Windows-DGT-Package-TopLevel~"
+if /I "%CBS_KB%"=="KB971513" set "CBS_PAT=\Packages\Microsoft-Windows-AutomationAPI-Package-TopLevel~"
+if /I "%CBS_KB%"=="KB971514" set "CBS_PAT=\Packages\Microsoft-Windows-WPD7IP-Package-TopLevel~"
+if /I "%CBS_KB%"=="KB960362" set "CBS_PAT=\Packages\Microsoft-Windows-UIRibbon-Package-TopLevel~"
+set "CBS_MATCH_FILE=%TEMP%\vag_cbs_match_%RANDOM%_%RANDOM%.txt"
+findstr /I /C:"%CBS_PAT%" "%CBS_PKGS_FILE%" > "%CBS_MATCH_FILE%" 2>nul
+if not errorlevel 1 (
+    for /f "usebackq delims=" %%K in ("%CBS_MATCH_FILE%") do (
+        if "!CBS_INSTALLED!"=="0" call :check_cbs_key_installed "%%K"
+    )
+)
+if defined CBS_MATCH_FILE if exist "%CBS_MATCH_FILE%" del /f /q "%CBS_MATCH_FILE%" >nul 2>&1
+exit /b 0
+
+:check_cbs_key_installed
+set "CBS_KEY=%~1"
+set "CBS_STATE=0"
+set "CBS_VAL_FILE=%TEMP%\vag_cbs_val_%RANDOM%_%RANDOM%.txt"
+"%SYSNATIVE%\reg.exe" query "%CBS_KEY%" /v CurrentState > "%CBS_VAL_FILE%" 2>nul
+if not errorlevel 1 (
+    for /f "usebackq tokens=1,2,3" %%A in ("%CBS_VAL_FILE%") do (
+        if /I "%%A"=="CurrentState" (
+            set /a "CBS_STATE=%%C" >nul 2>&1
+            if "!CBS_STATE!"=="112" set "CBS_INSTALLED=1"
+        )
+    )
+)
+if defined CBS_VAL_FILE if exist "%CBS_VAL_FILE%" del /f /q "%CBS_VAL_FILE%" >nul 2>&1
+exit /b 0
+
+:install_single_update
+if /I "%~x1"==".cab" (
+    call :install_single_cab "%~1"
+    exit /b !ERRORLEVEL!
+)
+call :install_single_msu "%~1"
+exit /b !ERRORLEVEL!
+
+:install_single_cab
+setlocal EnableDelayedExpansion
+set "CAB_PATH=%~1"
+set "CAB_NAME=%~nx1"
+if /I "!CAB_NAME!"=="WSUSSCAN.cab" (
+    endlocal & exit /b 0
+)
+set "RES_CODE=0"
+if exist "%SYSNATIVE%\dism.exe" (
+    call :log "Installing staged CAB via DISM: !CAB_NAME!"
+    "%SYSNATIVE%\dism.exe" /Online /Add-Package /PackagePath:"!CAB_PATH!" /Quiet /NoRestart >>"%LOG%" 2>&1
+    set "DRC=!ERRORLEVEL!"
+    call :log "DISM exit code for !CAB_NAME!: !DRC!"
+) else (
+    call :log "Installing staged CAB via pkgmgr: !CAB_NAME!"
+    start "" /wait "%SYSNATIVE%\pkgmgr.exe" /ip /m:"!CAB_PATH!" /quiet /norestart
+    set "DRC=!ERRORLEVEL!"
+    call :log "pkgmgr exit code for !CAB_NAME!: !DRC!"
+)
+if "!DRC!"=="-2146498525" set "RES_CODE=2"
+if "!DRC!"=="2148468771" set "RES_CODE=2"
+endlocal & exit /b %RES_CODE%
 
 :install_single_msu
 setlocal EnableDelayedExpansion
