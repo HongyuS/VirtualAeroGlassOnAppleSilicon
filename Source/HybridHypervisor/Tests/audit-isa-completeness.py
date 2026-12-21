@@ -319,6 +319,19 @@ ISA_MATRIX = [
     ("FMA3", "vfmsubadd231pd %ymm2, %ymm1, %ymm0", 3, 0, 1),
     ("F16C", "vcvtph2ps %xmm1, %ymm0", 3, 0, 1),
     ("F16C", "vcvtps2ph $0, %ymm1, %xmm0", 3, 0, 1),
+    # ---- AVX-VNNI ----
+    ("AVX_VNNI", "{vex} vpdpbusd %xmm2, %xmm1, %xmm0", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpbusd %ymm2, %ymm1, %ymm0", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpbusd (%rdi), %ymm9, %ymm8", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpbusds %xmm2, %xmm1, %xmm0", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpbusds %ymm2, %ymm1, %ymm0", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpbusds (%rdi), %ymm9, %ymm8", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpwssd %xmm2, %xmm1, %xmm0", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpwssd %ymm2, %ymm1, %ymm0", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpwssd (%rdi), %ymm9, %ymm8", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpwssds %xmm2, %xmm1, %xmm0", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpwssds %ymm2, %ymm1, %ymm0", 3, 0, 1),
+    ("AVX_VNNI", "{vex} vpdpwssds (%rdi), %ymm9, %ymm8", 3, 0, 1),
     # ---- MMX ----
     ("MMX", "paddd %mm1, %mm0", 3, 0, 1),
     ("MMX", "emms", 3, 0, 1),
@@ -403,7 +416,7 @@ def assemble_matrix(tmp_dir: Path):
     subprocess.run(
         [
             "clang", "-target", "x86_64-apple-macos11", "-march=haswell",
-            "-madx", "-msha", "-mrdseed", "-mvaes", "-mvpclmulqdq",
+            "-madx", "-msha", "-mrdseed", "-mvaes", "-mvpclmulqdq", "-mavxvnni",
             "-mrdpid", "-mclflushopt", "-mclwb", "-mserialize", "-mwbnoinvd",
             "-c", str(asm_path), "-o", str(obj_path),
         ],

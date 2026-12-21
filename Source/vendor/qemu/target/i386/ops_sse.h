@@ -2539,6 +2539,60 @@ SSE_HELPER_FMAS(helper_fma4sd,  ZMM_D, float64_muladd)
 #if SHIFT >= 1
 SSE_HELPER_FMAP(helper_fma4ps,  ZMM_S, 2 << SHIFT, float32_muladd)
 SSE_HELPER_FMAP(helper_fma4pd,  ZMM_D, 1 << SHIFT, float64_muladd)
+
+/* AVX-VNNI helpers */
+void glue(helper_vpdpbusd, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+{
+    for (int i = 0; i < (2 << SHIFT); i++) {
+        int32_t acc = (int32_t)(uint8_t)v->B(4 * i + 0) * (int8_t)s->B(4 * i + 0)
+                    + (int32_t)(uint8_t)v->B(4 * i + 1) * (int8_t)s->B(4 * i + 1)
+                    + (int32_t)(uint8_t)v->B(4 * i + 2) * (int8_t)s->B(4 * i + 2)
+                    + (int32_t)(uint8_t)v->B(4 * i + 3) * (int8_t)s->B(4 * i + 3);
+        d->L(i) = (uint32_t)(d->L(i) + (uint32_t)acc);
+    }
+}
+
+void glue(helper_vpdpbusds, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+{
+    for (int i = 0; i < (2 << SHIFT); i++) {
+        int64_t acc = (int64_t)(uint8_t)v->B(4 * i + 0) * (int8_t)s->B(4 * i + 0)
+                    + (int64_t)(uint8_t)v->B(4 * i + 1) * (int8_t)s->B(4 * i + 1)
+                    + (int64_t)(uint8_t)v->B(4 * i + 2) * (int8_t)s->B(4 * i + 2)
+                    + (int64_t)(uint8_t)v->B(4 * i + 3) * (int8_t)s->B(4 * i + 3)
+                    + (int64_t)(int32_t)d->L(i);
+        if (acc > INT32_MAX) {
+            acc = INT32_MAX;
+        } else if (acc < INT32_MIN) {
+            acc = INT32_MIN;
+        }
+        d->L(i) = (uint32_t)(int32_t)acc;
+    }
+}
+
+void glue(helper_vpdpwssd, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+{
+    for (int i = 0; i < (2 << SHIFT); i++) {
+        int64_t acc = (int64_t)(int16_t)v->W(2 * i + 0) * (int16_t)s->W(2 * i + 0)
+                    + (int64_t)(int16_t)v->W(2 * i + 1) * (int16_t)s->W(2 * i + 1)
+                    + (int64_t)(int32_t)d->L(i);
+        d->L(i) = (uint32_t)acc;
+    }
+}
+
+void glue(helper_vpdpwssds, SUFFIX)(CPUX86State *env, Reg *d, Reg *v, Reg *s)
+{
+    for (int i = 0; i < (2 << SHIFT); i++) {
+        int64_t acc = (int64_t)(int16_t)v->W(2 * i + 0) * (int16_t)s->W(2 * i + 0)
+                    + (int64_t)(int16_t)v->W(2 * i + 1) * (int16_t)s->W(2 * i + 1)
+                    + (int64_t)(int32_t)d->L(i);
+        if (acc > INT32_MAX) {
+            acc = INT32_MAX;
+        } else if (acc < INT32_MIN) {
+            acc = INT32_MIN;
+        }
+        d->L(i) = (uint32_t)(int32_t)acc;
+    }
+}
 #endif
 
 #if SHIFT == 1

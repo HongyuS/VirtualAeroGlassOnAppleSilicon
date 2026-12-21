@@ -399,6 +399,14 @@ DEF_HELPER_3(vpermq_ymm, void, Reg, Reg, i32)
 #endif
 #endif
 
+/* AVX-VNNI helpers */
+#if SHIFT >= 1
+DEF_HELPER_4(glue(vpdpbusd, SUFFIX), void, env, Reg, Reg, Reg)
+DEF_HELPER_4(glue(vpdpbusds, SUFFIX), void, env, Reg, Reg, Reg)
+DEF_HELPER_4(glue(vpdpwssd, SUFFIX), void, env, Reg, Reg, Reg)
+DEF_HELPER_4(glue(vpdpwssds, SUFFIX), void, env, Reg, Reg, Reg)
+#endif
+
 /* SHA helpers */
 #if SHIFT == 1
 DEF_HELPER_3(sha1rnds4_f0, void, Reg, Reg, Reg)

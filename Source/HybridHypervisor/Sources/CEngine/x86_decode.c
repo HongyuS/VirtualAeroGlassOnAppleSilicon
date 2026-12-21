@@ -769,7 +769,8 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                             if ((vop <= 0x0F) || vop == 0x13 || (vop >= 0x16 && vop <= 0x1A) ||
                                 (vop >= 0x1C && vop <= 0x1E) || (vop >= 0x20 && vop <= 0x25) ||
                                 (vop >= 0x28 && vop <= 0x2F) || (vop >= 0x30 && vop <= 0x41) ||
-                                (vop >= 0x45 && vop <= 0x47) || (vop >= 0x58 && vop <= 0x5A) ||
+                                (vop >= 0x45 && vop <= 0x47) || (vop >= 0x50 && vop <= 0x53) ||
+                                (vop >= 0x58 && vop <= 0x5A) ||
                                 (vop >= 0x78 && vop <= 0x79) || vop == 0x8C || vop == 0x8E ||
                                 (vop >= 0x96 && vop <= 0x9F) || (vop >= 0xA6 && vop <= 0xAF) ||
                                 (vop >= 0xB6 && vop <= 0xBF) || (vop >= 0xDB && vop <= 0xDF)) {
@@ -828,6 +829,9 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                             } else {
                                 set_bad(in, "untranslated VEX 0F3A opcode");
                             }
+                        } else if (vmap == 2 && vop >= 0x50 && vop <= 0x53) {
+                            MODRM();
+                            BADUD("AVX-VNNI requires VEX.pp=66");
                         } else {
                             set_bad(in, "untranslated VEX opcode");
                         }

@@ -967,6 +967,11 @@ BINARY_INT_SSE(VAESDECLAST, aesdeclast)
 BINARY_INT_SSE(VAESENC, aesenc)
 BINARY_INT_SSE(VAESENCLAST, aesenclast)
 
+BINARY_INT_SSE(VPDPBUSD,  vpdpbusd)
+BINARY_INT_SSE(VPDPBUSDS, vpdpbusds)
+BINARY_INT_SSE(VPDPWSSD,  vpdpwssd)
+BINARY_INT_SSE(VPDPWSSDS, vpdpwssds)
+
 #define UNARY_CMP_SSE(uname, lname)                                                \
 static void gen_##uname(DisasContext *s, X86DecodedInsn *decode)                   \
 {                                                                                  \

@@ -23,6 +23,11 @@ and zero unexpected translation fallbacks across:
      WRMSR 0x10A #GP(0)) and CPL 3 (#GP(0)).
   8. XGETBV1 (ECX=0/1 constant & dynamic, high-32b RCX ignored, RFLAGS preservation across
      distinct flag bitmasks, CPL 3, and ECX=2 / 0xFFFFFFFF #GP(0)).
+  9. AVX-VNNI (VPDPBUSD/VPDPBUSDS/VPDPWSSD/VPDPWSSDS 128-bit & 256-bit, reg & unaligned
+     mem, ymm0..7 & ymm8..15, aliasing triples, dirty YMM8..15 residency chain, PRNG &
+     exact saturation corners including (-32768)^2+(-32768)^2=+2^31, VEX.W=1 #UD,
+     VEX.pp!=1 #UD, CR0.TS=1 #NM, and L=0 upper-128b zeroing), cross-checked against both
+     QEMU TCG and a pure-C SDM reference.
 
 Usage:
   python3 Source/HybridHypervisor/Tests/test-modern-isa-diff.py [--qemu /path/to/qemu-system-x86_64]
@@ -43,7 +48,7 @@ DEFAULT_BIOS = REPO_ROOT / "Source/vendor/qemu/pc-bios"
 CPU_MODEL = (
     "Haswell-noTSX,-tsc-deadline,-invpcid"
     ",+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip"
-    ",+vaes,+vpclmulqdq,+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1"
+    ",+vaes,+vpclmulqdq,+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni"
     ",+arch-capabilities,+spec-ctrl"
     ",+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry"
     ",+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no"
@@ -177,6 +182,15 @@ high_main:
 .globl ud_isr
 ud_isr:
     movq $6, trap_vec(%rip)
+    movq $0, trap_err(%rip)
+    movq $0, trap_cr2(%rip)
+    movq ring0_rsp(%rip), %rsp
+    movq ring0_ret(%rip), %rax
+    jmp *%rax
+
+.globl nm_isr
+nm_isr:
+    movq $7, trap_vec(%rip)
     movq $0, trap_err(%rip)
     movq $0, trap_cr2(%rip)
     movq ring0_rsp(%rip), %rsp
@@ -501,6 +515,52 @@ probe_xgetbv:
     or %rdx, %rax
     ret
 
+/* AVX-VNNI illegal VEX.W=1 (0x50..0x53), VEX.pp!=1 (NP/F3/F2), and valid CR0.TS #NM probes */
+.globl probe_vnni_w1_50
+probe_vnni_w1_50:
+    .byte 0xc4, 0xe2, 0xf5, 0x50, 0xc2
+    ret
+
+.globl probe_vnni_w1_51
+probe_vnni_w1_51:
+    .byte 0xc4, 0xe2, 0xf5, 0x51, 0xc2
+    ret
+
+.globl probe_vnni_w1_52
+probe_vnni_w1_52:
+    .byte 0xc4, 0xe2, 0xf5, 0x52, 0xc2
+    ret
+
+.globl probe_vnni_w1_53
+probe_vnni_w1_53:
+    .byte 0xc4, 0xe2, 0xf5, 0x53, 0xc2
+    ret
+
+.globl probe_vnni_pp_np
+probe_vnni_pp_np:
+    .byte 0xc4, 0xe2, 0x74, 0x50, 0xc2
+    ret
+
+.globl probe_vnni_pp_f3
+probe_vnni_pp_f3:
+    .byte 0xc4, 0xe2, 0x76, 0x50, 0xc2
+    ret
+
+.globl probe_vnni_pp_f2
+probe_vnni_pp_f2:
+    .byte 0xc4, 0xe2, 0x77, 0x50, 0xc2
+    ret
+
+.globl probe_vnni_valid
+probe_vnni_valid:
+    .byte 0xc4, 0xe2, 0x75, 0x50, 0xc2
+    ret
+
+.globl probe_vnni_no_avx
+probe_vnni_no_avx:
+    .byte 0xc4, 0xe2, 0x75, 0x50, 0xc2
+    ret
+
 .section .data
 .balign 16
 .globl gdt64
@@ -566,6 +626,7 @@ extern uint8_t tss64[104];
 extern uint64_t idt64[256 * 2];
 extern uint8_t stack_top[];
 extern void ud_isr(void);
+extern void nm_isr(void);
 extern void gp_isr(void);
 extern void pf_isr(void);
 extern void int80_isr(void);
@@ -611,6 +672,15 @@ extern void probe_smsw_reg(uint64_t);
 extern void probe_rdmsr(uint64_t);
 extern void probe_wrmsr(uint64_t);
 extern void probe_xgetbv(uint64_t);
+extern void probe_vnni_w1_50(uint64_t);
+extern void probe_vnni_w1_51(uint64_t);
+extern void probe_vnni_w1_52(uint64_t);
+extern void probe_vnni_w1_53(uint64_t);
+extern void probe_vnni_pp_np(uint64_t);
+extern void probe_vnni_pp_f3(uint64_t);
+extern void probe_vnni_pp_f2(uint64_t);
+extern void probe_vnni_valid(uint64_t);
+extern void probe_vnni_no_avx(uint64_t);
 
 #define VA_RW       0x00400000ULL
 #define VA_RO       0x00401000ULL
@@ -657,6 +727,7 @@ void setup_tables(void) {
     asm volatile("ltr %w0" : : "r"((uint16_t)0x28));
 
     set_idt_gate(6, (uint64_t)ud_isr, 0x8E);
+    set_idt_gate(7, (uint64_t)nm_isr, 0x8E);
     set_idt_gate(13, (uint64_t)gp_isr, 0x8E);
     set_idt_gate(14, (uint64_t)pf_isr, 0x8E);
     set_idt_gate(0x80, (uint64_t)int80_isr, 0xEE);
@@ -1308,6 +1379,256 @@ static void test_xgetbv1(void) {
     check("xgetbv.cpl3.c2.err", trap_err, 0ULL);
 }
 
+/* ---- Suite 9: AVX-VNNI (pure-C SDM reference + 3-mode differential + faults) ---- */
+static int32_t sat_s32(int64_t x) {
+    if (x > 2147483647LL) return 2147483647;
+    if (x < -2147483648LL) return (-2147483647 - 1);
+    return (int32_t)x;
+}
+
+static void ref_vnni(int32_t *out, const int32_t *acc, const uint8_t *src1, const uint8_t *src2, int lanes, int op) {
+    for (int i = 0; i < lanes; i++) {
+        int64_t sum = (int64_t)acc[i];
+        if (op == 0 || op == 1) {
+            for (int k = 0; k < 4; k++) {
+                int64_t a = (int64_t)(uint8_t)src1[i * 4 + k];
+                int64_t b = (int64_t)(int8_t)src2[i * 4 + k];
+                sum += a * b;
+            }
+            out[i] = (op == 1) ? sat_s32(sum) : (int32_t)(uint32_t)sum;
+        } else {
+            for (int k = 0; k < 2; k++) {
+                int16_t a = (int16_t)((uint16_t)src1[i * 4 + k * 2] | ((uint16_t)src1[i * 4 + k * 2 + 1] << 8));
+                int16_t b = (int16_t)((uint16_t)src2[i * 4 + k * 2] | ((uint16_t)src2[i * 4 + k * 2 + 1] << 8));
+                sum += (int64_t)a * (int64_t)b;
+            }
+            out[i] = (op == 3) ? sat_s32(sum) : (int32_t)(uint32_t)sum;
+        }
+    }
+}
+
+static void test_avx_vnni(void) {
+    int32_t acc[8] __attribute__((aligned(32)));
+    uint8_t s1[32] __attribute__((aligned(32)));
+    uint8_t s2[32] __attribute__((aligned(32)));
+    uint8_t s2_unal[48] __attribute__((aligned(32)));
+    int32_t got[8] __attribute__((aligned(32)));
+    int32_t exp[8] __attribute__((aligned(32)));
+    uint8_t poison[32] __attribute__((aligned(32)));
+
+    for (int i = 0; i < 8; i++) acc[i] = (int32_t)(0x12345678u * (uint32_t)(i + 1) - 0x70000000u);
+    for (int i = 0; i < 32; i++) {
+        s1[i] = (uint8_t)(0x37u * (uint32_t)i + 0x81u);
+        s2[i] = (uint8_t)(0x5Bu * (uint32_t)i + 0xC3u);
+        s2_unal[i + 5] = s2[i];
+        poison[i] = 0xA5u;
+    }
+
+    /* 1) All 4 ops x 256-bit: low regs, high regs, mixed, aliasing triples, unaligned mem */
+    ref_vnni(exp, acc, s1, s2, 8, 0);
+    asm volatile("vmovdqa (%[c]), %%ymm0; vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vpdpbusd %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+    check_bytes("vpdpbusd.256.lo", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    asm volatile("vmovdqa (%[c]), %%ymm8; vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vpdpbusd %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+    check_bytes("vpdpbusd.256.hi", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    asm volatile("vmovdqa (%[c]), %%ymm9; vmovdqa (%[a]), %%ymm2; %{vex%} vpdpbusd (%[m]), %%ymm2, %%ymm9; vmovdqa %%ymm9, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [m]"r"(s2_unal + 5), [o]"r"(got) : "ymm2", "ymm9", "memory");
+    check_bytes("vpdpbusd.256.mem", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    ref_vnni(exp, acc, s1, s2, 8, 1);
+    asm volatile("vmovdqa (%[c]), %%ymm8; vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vpdpbusds %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+    check_bytes("vpdpbusds.256.hi", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    asm volatile("vmovdqa (%[c]), %%ymm11; vmovdqa (%[a]), %%ymm3; %{vex%} vpdpbusds (%[m]), %%ymm3, %%ymm11; vmovdqa %%ymm11, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [m]"r"(s2_unal + 5), [o]"r"(got) : "ymm3", "ymm11", "memory");
+    check_bytes("vpdpbusds.256.mem", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    ref_vnni(exp, acc, s1, s2, 8, 2);
+    asm volatile("vmovdqa (%[c]), %%ymm8; vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vpdpwssd %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+    check_bytes("vpdpwssd.256.hi", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    asm volatile("vmovdqa (%[c]), %%ymm12; vmovdqa (%[a]), %%ymm4; %{vex%} vpdpwssd (%[m]), %%ymm4, %%ymm12; vmovdqa %%ymm12, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [m]"r"(s2_unal + 5), [o]"r"(got) : "ymm4", "ymm12", "memory");
+    check_bytes("vpdpwssd.256.mem", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    ref_vnni(exp, acc, s1, s2, 8, 3);
+    asm volatile("vmovdqa (%[c]), %%ymm8; vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vpdpwssds %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+    check_bytes("vpdpwssds.256.hi", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    asm volatile("vmovdqa (%[c]), %%ymm13; vmovdqa (%[a]), %%ymm5; %{vex%} vpdpwssds (%[m]), %%ymm5, %%ymm13; vmovdqa %%ymm13, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [m]"r"(s2_unal + 5), [o]"r"(got) : "ymm5", "ymm13", "memory");
+    check_bytes("vpdpwssds.256.mem", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    /* 2) Register aliasing triples: d==v, d==rm, v==rm, d==v==rm (both low & high regs) */
+    ref_vnni(exp, (const int32_t *)s1, s1, s2, 8, 0);
+    asm volatile("vmovdqa (%[a]), %%ymm8; vmovdqa (%[b]), %%ymm9; %{vex%} vpdpbusd %%ymm9, %%ymm8, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "memory");
+    check_bytes("vpdpbusd.d_eq_v", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    ref_vnni(exp, (const int32_t *)s2, s1, s2, 8, 1);
+    asm volatile("vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm8; %{vex%} vpdpbusds %%ymm8, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "memory");
+    check_bytes("vpdpbusds.d_eq_rm", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    ref_vnni(exp, acc, s1, s1, 8, 2);
+    asm volatile("vmovdqa (%[c]), %%ymm0; vmovdqa (%[a]), %%ymm9; %{vex%} vpdpwssd %%ymm9, %%ymm9, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                 : : [c]"r"(acc), [a]"r"(s1), [o]"r"(got) : "ymm0", "ymm9", "memory");
+    check_bytes("vpdpwssd.v_eq_rm", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    ref_vnni(exp, (const int32_t *)s1, s1, s1, 8, 3);
+    asm volatile("vmovdqa (%[a]), %%ymm15; %{vex%} vpdpwssds %%ymm15, %%ymm15, %%ymm15; vmovdqa %%ymm15, (%[o]); vzeroupper"
+                 : : [a]"r"(s1), [o]"r"(got) : "ymm15", "memory");
+    check_bytes("vpdpwssds.all_same_hi", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    ref_vnni(exp, (const int32_t *)s2, s1, s2, 8, 3);
+    asm volatile("vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm0; %{vex%} vpdpwssds %%ymm0, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                 : : [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm0", "ymm1", "memory");
+    check_bytes("vpdpwssds.d_eq_rm_lo", (uint8_t *)got, (uint8_t *)exp, 32);
+
+    /* 3) Dirty YMM8..15 register-cache residency chain across consecutive VNNI ops */
+    {
+        int32_t t1[8], t2[8];
+        ref_vnni(t1, acc, s1, s2, 8, 0);
+        ref_vnni(t2, t1,  s2, s1, 8, 1);
+        ref_vnni(exp, t2, s1, s2, 8, 2);
+        asm volatile(
+            "vmovdqa (%[c]), %%ymm8; vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10\n"
+            "%{vex%} vpdpbusd  %%ymm10, %%ymm9,  %%ymm8\n"
+            "%{vex%} vpdpbusds %%ymm9,  %%ymm10, %%ymm8\n"
+            "%{vex%} vpdpwssd  %%ymm10, %%ymm9,  %%ymm8\n"
+            "vmovdqa %%ymm8, (%[o]); vzeroupper\n"
+            : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory"
+        );
+        check_bytes("vnni.ymm_cache_chain", (uint8_t *)got, (uint8_t *)exp, 32);
+    }
+
+    /* 4) 128-bit (L=0) forms MUST zero upper 128 bits of YMM (both reg and mem) */
+    for (int op = 0; op < 4; op++) {
+        ref_vnni(exp, acc, s1, s2, 4, op);
+        for (int i = 4; i < 8; i++) exp[i] = 0;
+        if (op == 0) {
+            asm volatile("vmovdqa (%[p]), %%ymm8; vmovdqa (%[c]), %%xmm8; vmovdqa (%[a]), %%xmm9; %{vex%} vpdpbusd (%[m]), %%xmm9, %%xmm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                         : : [p]"r"(poison), [c]"r"(acc), [a]"r"(s1), [m]"r"(s2_unal + 5), [o]"r"(got) : "ymm8", "ymm9", "memory");
+        } else if (op == 1) {
+            asm volatile("vmovdqa (%[p]), %%ymm8; vmovdqa (%[c]), %%xmm8; vmovdqa (%[a]), %%xmm9; %{vex%} vpdpbusds (%[m]), %%xmm9, %%xmm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                         : : [p]"r"(poison), [c]"r"(acc), [a]"r"(s1), [m]"r"(s2_unal + 5), [o]"r"(got) : "ymm8", "ymm9", "memory");
+        } else if (op == 2) {
+            asm volatile("vmovdqa (%[p]), %%ymm8; vmovdqa (%[c]), %%xmm8; vmovdqa (%[a]), %%xmm9; vmovdqa (%[b]), %%xmm10; %{vex%} vpdpwssd %%xmm10, %%xmm9, %%xmm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                         : : [p]"r"(poison), [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+        } else {
+            asm volatile("vmovdqa (%[p]), %%ymm8; vmovdqa (%[c]), %%xmm8; vmovdqa (%[a]), %%xmm9; vmovdqa (%[b]), %%xmm10; %{vex%} vpdpwssds %%xmm10, %%xmm9, %%xmm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                         : : [p]"r"(poison), [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+        }
+        check_bytes("vnni.128_zext_hi", (uint8_t *)got, (uint8_t *)exp, 32);
+    }
+
+    /* 5) Mandatory VPDPBUSDS saturation corners (max positive & min negative clamps) */
+    {
+        uint8_t u_ff[32] __attribute__((aligned(32)));
+        uint8_t s_pos[32] __attribute__((aligned(32)));
+        uint8_t s_neg[32] __attribute__((aligned(32)));
+        for (int i = 0; i < 32; i++) { u_ff[i] = 0xFFu; s_pos[i] = 0x7Fu; s_neg[i] = 0x80u; }
+        int32_t d_busds[8] __attribute__((aligned(32))) = {
+            2147483647, 2147354107, 2147354108, (-2147483647 - 1),
+            -2147353088, -2147353089, 0, -1
+        };
+        ref_vnni(exp, d_busds, u_ff, s_pos, 8, 1);
+        asm volatile("vmovdqa (%[c]), %%ymm0; vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vpdpbusds %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                     : : [c]"r"(d_busds), [a]"r"(u_ff), [b]"r"(s_pos), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+        check_bytes("vpdpbusds.sat.pos", (uint8_t *)got, (uint8_t *)exp, 32);
+
+        ref_vnni(exp, d_busds, u_ff, s_neg, 8, 1);
+        asm volatile("vmovdqa (%[c]), %%ymm8; vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vpdpbusds %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                     : : [c]"r"(d_busds), [a]"r"(u_ff), [b]"r"(s_neg), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+        check_bytes("vpdpbusds.sat.neg", (uint8_t *)got, (uint8_t *)exp, 32);
+    }
+
+    /* 6) Mandatory VPDPWSSDS & VPDPWSSD (-32768)^2 + (-32768)^2 = +2^31 overflow/saturation corners */
+    {
+        int16_t w_min[16] __attribute__((aligned(32)));
+        int16_t w_max[16] __attribute__((aligned(32)));
+        for (int i = 0; i < 16; i++) { w_min[i] = -32768; w_max[i] = 32767; }
+        int32_t d_corners[8] __attribute__((aligned(32))) = {
+            0, -1, -2, -100, 1, 2147483647, (-2147483647 - 1), -2147483647
+        };
+        /* Wrapping vpdpwssd */
+        ref_vnni(exp, d_corners, (const uint8_t *)w_min, (const uint8_t *)w_min, 8, 2);
+        asm volatile("vmovdqa (%[c]), %%ymm0; vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vpdpwssd %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                     : : [c]"r"(d_corners), [a]"r"(w_min), [b]"r"(w_min), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+        check_bytes("vpdpwssd.min_sq", (uint8_t *)got, (uint8_t *)exp, 32);
+
+        /* Saturating vpdpwssds: -1 + 2^31 == 0x7FFFFFFF; -2 + 2^31 == 0x7FFFFFFE (NOT 0x7FFFFFFD!); -100 + 2^31 == 0x7FFFFF9C! */
+        ref_vnni(exp, d_corners, (const uint8_t *)w_min, (const uint8_t *)w_min, 8, 3);
+        asm volatile("vmovdqa (%[c]), %%ymm8; vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vpdpwssds %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                     : : [c]"r"(d_corners), [a]"r"(w_min), [b]"r"(w_min), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+        check_bytes("vpdpwssds.min_sq", (uint8_t *)got, (uint8_t *)exp, 32);
+
+        /* Negative product pair (-32768 * 32767) * 2 = -2^31 + 65536 */
+        ref_vnni(exp, d_corners, (const uint8_t *)w_min, (const uint8_t *)w_max, 8, 3);
+        asm volatile("vmovdqa (%[c]), %%ymm0; vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vpdpwssds %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                     : : [c]"r"(d_corners), [a]"r"(w_min), [b]"r"(w_max), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+        check_bytes("vpdpwssds.neg_sat", (uint8_t *)got, (uint8_t *)exp, 32);
+    }
+
+    /* 7) PRNG sweep across all 4 AVX-VNNI instructions */
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    for (int it = 0; it < 32; it++) {
+        for (int k = 0; k < 32; k++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; s1[k] = (uint8_t)rng;
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; s2[k] = (uint8_t)rng;
+        }
+        for (int k = 0; k < 8; k++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; acc[k] = (int32_t)rng;
+        }
+        ref_vnni(exp, acc, s1, s2, 8, 0);
+        asm volatile("vmovdqa (%[c]), %%ymm0; vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vpdpbusd %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                     : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+        check_bytes("vpdpbusd.prng", (uint8_t *)got, (uint8_t *)exp, 32);
+
+        ref_vnni(exp, acc, s1, s2, 8, 1);
+        asm volatile("vmovdqa (%[c]), %%ymm8; vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vpdpbusds %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                     : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+        check_bytes("vpdpbusds.prng", (uint8_t *)got, (uint8_t *)exp, 32);
+
+        ref_vnni(exp, acc, s1, s2, 8, 2);
+        asm volatile("vmovdqa (%[c]), %%ymm0; vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vpdpwssd %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                     : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+        check_bytes("vpdpwssd.prng", (uint8_t *)got, (uint8_t *)exp, 32);
+
+        ref_vnni(exp, acc, s1, s2, 8, 3);
+        asm volatile("vmovdqa (%[c]), %%ymm8; vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vpdpwssds %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                     : : [c]"r"(acc), [a]"r"(s1), [b]"r"(s2), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+        check_bytes("vpdpwssds.prng", (uint8_t *)got, (uint8_t *)exp, 32);
+    }
+
+    /* 8) Architectural #UD (VEX.W=1, VEX.pp!=1) and #NM (CR0.TS=1) fault checks */
+    check("vnni.w1.50.ud",  call_cpl0_trap(probe_vnni_w1_50, 0), 6ULL);
+    check("vnni.w1.51.ud",  call_cpl0_trap(probe_vnni_w1_51, 0), 6ULL);
+    check("vnni.w1.52.ud",  call_cpl0_trap(probe_vnni_w1_52, 0), 6ULL);
+    check("vnni.w1.53.ud",  call_cpl0_trap(probe_vnni_w1_53, 0), 6ULL);
+    check("vnni.pp.np.ud",  call_cpl0_trap(probe_vnni_pp_np, 0), 6ULL);
+    check("vnni.pp.f3.ud",  call_cpl0_trap(probe_vnni_pp_f3, 0), 6ULL);
+    check("vnni.pp.f2.ud",  call_cpl0_trap(probe_vnni_pp_f2, 0), 6ULL);
+
+    uint64_t cr0_orig = 0;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0_orig));
+    asm volatile("mov %0, %%cr0" : : "r"(cr0_orig | (1ULL << 3)) : "memory");
+    check("vnni.cr0_ts.nm",     call_cpl0_trap(probe_vnni_valid, 0), 7ULL);
+    check("vnni.cr0_ts_w1.ud",  call_cpl0_trap(probe_vnni_w1_50, 0), 6ULL);
+    asm volatile("clts" : : : "memory");
+
+    /* XCR0.AVX=0 (XCR0=3) MUST raise #UD on AVX-VNNI */
+    asm volatile("xor %%ecx, %%ecx; mov $3, %%eax; xor %%edx, %%edx; xsetbv" : : : "rax", "rcx", "rdx", "memory");
+    check("vnni.no_avx.ud", call_cpl0_trap(probe_vnni_no_avx, 0), 6ULL);
+    asm volatile("xor %%ecx, %%ecx; mov $7, %%eax; xor %%edx, %%edx; xsetbv" : : : "rax", "rcx", "rdx", "memory");
+}
+
 int run_tests(void) {
     uint32_t eax, ebx, ecx, edx;
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
@@ -1326,7 +1647,8 @@ int run_tests(void) {
     check("cpuid.arch_cap",   (edx >> 29) & 1u, 1u);
 
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(1));
-    check("cpuid.fzrm", (eax >> 10) & 1u, 1u);
+    check("cpuid.avx_vnni", (eax >> 4) & 1u, 1u);
+    check("cpuid.fzrm",     (eax >> 10) & 1u, 1u);
 
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000008u), "c"(0));
     check("cpuid.wbnoinvd", (ebx >> 9) & 1u, 1u);
@@ -1342,6 +1664,7 @@ int run_tests(void) {
     test_umip();
     test_spec_msrs();
     test_xgetbv1();
+    test_avx_vnni();
 
     puts("HASH="); put_hex64(fnv_hash); putc('\n');
     puts("FAILS="); put_hex32((uint32_t)fails); putc('\n');
@@ -1372,10 +1695,11 @@ ALLOWED_TALLY_FALLBACKS = {
     "smsw, lmsw",
     "unsupported 0F 01 register form",
     "0F AE with a mandatory prefix",
+    "VEX AVX without XCR0.AVX",
     "unknown opcode: #UD or a feature only TCG has",
     "hlt",
 }
-EXPECTED_UD_FALLBACK_COUNT = 13
+EXPECTED_UD_FALLBACK_COUNT = 21
 
 
 def build_kernel(tmpdir: Path) -> Path:
@@ -1391,7 +1715,7 @@ def build_kernel(tmpdir: Path) -> Path:
     subprocess.run(["clang", "-target", "x86_64-unknown-none-elf", "-c", str(boot_s), "-o", str(boot_o)], check=True)
     subprocess.run([
         "clang", "-target", "x86_64-unknown-none-elf", "-march=haswell",
-        "-madx", "-msha", "-mrdseed", "-mvaes", "-mvpclmulqdq",
+        "-madx", "-msha", "-mrdseed", "-mvaes", "-mvpclmulqdq", "-mavxvnni",
         "-mrdpid", "-mclflushopt", "-mclwb", "-mserialize", "-mwbnoinvd",
         "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mno-red-zone", "-fPIE",
         "-c", str(test_c), "-o", str(test_o),

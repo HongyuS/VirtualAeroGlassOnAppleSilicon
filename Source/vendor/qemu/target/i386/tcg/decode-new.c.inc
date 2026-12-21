@@ -757,6 +757,11 @@ static const X86OpEntry opcodes_0F38_00toEF[240] = {
     [0x46] = X86_OP_ENTRY3(VPSRAV,      V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX2) p_66),
     [0x47] = X86_OP_ENTRY3(VPSLLV,      V,x,  H,x,       W,x,  vex6 cpuid(AVX2) p_66),
 
+    [0x50] = X86_OP_ENTRY3(VPDPBUSD,    V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX_VNNI) p_66),
+    [0x51] = X86_OP_ENTRY3(VPDPBUSDS,   V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX_VNNI) p_66),
+    [0x52] = X86_OP_ENTRY3(VPDPWSSD,    V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX_VNNI) p_66),
+    [0x53] = X86_OP_ENTRY3(VPDPWSSDS,   V,x,  H,x,       W,x,  vex6 chk(W0) cpuid(AVX_VNNI) p_66),
+
     [0x90] = X86_OP_ENTRY3(VPGATHERD, V,x,  H,x,  M,d,  vex12 cpuid(AVX2) p_66), /* vpgatherdd/q */
     [0x91] = X86_OP_ENTRY3(VPGATHERQ, V,x,  H,x,  M,q,  vex12 cpuid(AVX2) p_66), /* vpgatherqd/q */
     [0x92] = X86_OP_ENTRY3(VPGATHERD, V,x,  H,x,  M,d,  vex12 cpuid(AVX2) p_66), /* vgatherdps/d */
@@ -2651,6 +2656,9 @@ static bool has_cpuid_feature(DisasContext *s, X86CPUIDFeature cpuid)
     case X86_FEAT_SHA_NI:
         return (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_SHA_NI);
 
+    case X86_FEAT_AVX_VNNI:
+        return (s->cpuid_ext_features & CPUID_EXT_AVX) &&
+               (s->cpuid_7_1_eax_features & CPUID_7_1_EAX_AVX_VNNI);
     case X86_FEAT_CMPCCXADD:
         return (s->cpuid_7_1_eax_features & CPUID_7_1_EAX_CMPCCXADD);
 
