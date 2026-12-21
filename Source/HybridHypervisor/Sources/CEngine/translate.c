@@ -315,15 +315,9 @@ static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
     u64 pfn = gpa >> 12;
     if (pfn >= frame_first_cr3_count || pfn > 0x00FFFFFFULL)
         return 0;
-    // Promote 64-bit system DLL VA space (SHARED_USER_BASE..SHARED_USER_END = 0x7FF8..0x7FFFFF)
-    // directly to KEY_PFN_USER on first touch so Process 1 does not duplicate shared DLL blocks
-    // into Part 1 and force Process 2 to re-translate them into Part 0, while keeping
-    // single-instance high-entropy ASLR EXEs (0x7FF6..0x7FF7) in private Part 1 with full
-    // cross-page direct linking until a second process shares the frame.
-    if (cpl == 3 && !tr_compat && rip >= SHARED_USER_BASE && rip < SHARED_USER_END) {
-        frame_first_cr3[pfn] = FRAME_SHARED_BIT;
-        return (int)(KEY_PFN_USER | (u32)pfn);
-    }
+    // Two-strike promotion via frame_first_cr3: keep single-process 64-bit DLLs (e.g.
+    // application compute modules in 0x7FF8..0x7FFF) in private Part 1 with full cross-page
+    // direct linking until a second distinct CR3 actually shares the physical frame.
     u32 tag = (walk_paging_flags & TR_WALK_PAE)
                   ? (u32)((cr3 >> 5) & 0x7FFFFFFFu)
                   : (u32)((cr3 >> 12) & 0x7FFFFFFFu);

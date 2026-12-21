@@ -1,5 +1,6 @@
-// Unit tests for 128K per-view hash tables, 64-bit system-DLL immediate KEY_PFN_USER
-// promotion, in_shared_hash insertion/invalidation/revival tracking, and empty-view
+// Unit tests for 128K per-view hash tables, two-strike 64-bit DLL KEY_PFN_USER
+// promotion (keeping single-process 0x7FFA... DLLs in Part 1 until a 2nd CR3 shares
+// the frame), in_shared_hash insertion/invalidation/revival tracking, and empty-view
 // tr_view_forget/tr_view_drop guards.
 #include <assert.h>
 #include <stdbool.h>
@@ -146,19 +147,20 @@ int main(void) {
         printf("PASS T1: 128K view hash holds 80,000 entries with 0 refills and refills at 98,304\n");
     }
 
-    // ---- T2: 64-bit SHARED_USER_BASE..SHARED_USER_END immediate KEY_PFN_USER promotion ----
+    // ---- T2: 64-bit 0x7FFA... DLL stays private Part 1 on Proc 1, promotes to KEY_PFN_USER on Proc 2 ----
     // Write small x86-64 function: mov eax, 0x1234; ret
     static const uint8_t fn_bytes[] = {0xB8, 0x34, 0x12, 0x00, 0x00, 0xC3};
     memcpy(g_ram + PFN_DLL_GPA + 0x100, fn_bytes, sizeof(fn_bytes));
     memcpy(g_ram + PFN_EXE7_GPA + 0x100, fn_bytes, sizeof(fn_bytes));
     memcpy(g_ram + PFN_EXE14_GPA + 0x100, fn_bytes, sizeof(fn_bytes));
 
-    const uint64_t dll_va = 0x7FF800010100ULL;
+    const uint64_t dll_va = 0x7FFA00010100ULL;
     const uint64_t exe7_va = 0x7FF710001100ULL;
     const uint64_t exe14_va = 0x0000000140001100ULL;
 
     map_64_page(CR3_PROC1, dll_va, PFN_DLL_GPA);
     map_64_page(CR3_PROC2, dll_va, PFN_DLL_GPA);
+    map_64_page(CR3_PROC3, dll_va, PFN_DLL_GPA);
     map_64_page(CR3_PROC1, exe7_va, PFN_EXE7_GPA);
     map_64_page(CR3_PROC2, exe7_va, PFN_EXE7_GPA);
     map_64_page(CR3_PROC3, exe7_va, PFN_EXE7_GPA);
@@ -168,39 +170,49 @@ int main(void) {
 
     {
         uint32_t want_key = KEY_PFN_USER | (uint32_t)(PFN_DLL_GPA >> 12);
-        uint64_t again_before = tr_stats().again_live;
         uint64_t found_before = tr_stats().shared_found;
 
+        // Proc 1: single-process 0x7FFA... DLL MUST stay private Part 1 (keeps cross-page direct links).
         TrResult r1 = tr_translate(1, CR3_PROC1, 3, false, true, dll_va, false);
         assert(r1.arm != 0 && !r1.fetch_fault_va && !r1.unprotected);
-        assert((uint32_t)r1.key == want_key);
-        assert(r1.arm < PRIV_VA + OFF_CC2); // Part 0!
-        SharedHashEntry *se = find_shared_entry(want_key, dll_va);
-        assert(se != NULL && se->arm == r1.arm && (se->seq & 1ULL) == 0 && se->seq >= 2ULL);
-        uint64_t seq1 = se->seq;
+        assert(r1.key == 1 && !IS_KEY_PFN_USER(r1.key));
+        assert(r1.arm >= PRIV_VA + OFF_CC2); // Part 1!
+        assert(find_shared_entry(want_key, dll_va) == NULL);
 
+        // Proc 2: second distinct CR3 mapping PFN_DLL promotes frame_first_cr3 to KEY_PFN_USER (Part 0).
         TrResult r2 = tr_translate(2, CR3_PROC2, 3, false, true, dll_va, false);
-        assert(r2.arm == r1.arm && (uint32_t)r2.key == want_key);
-        assert(tr_stats().again_live == again_before);
+        assert(r2.arm != 0 && !r2.fetch_fault_va && !r2.unprotected);
+        assert((uint32_t)r2.key == want_key);
+        assert(r2.arm < PRIV_VA + OFF_CC2); // Part 0!
+        SharedHashEntry *se = find_shared_entry(want_key, dll_va);
+        assert(se != NULL && se->arm == r2.arm && (se->seq & 1ULL) == 0 && se->seq >= 2ULL);
+        uint64_t seq2 = se->seq;
+
+        // Proc 3: hits map_find(want_key, dll_va) -> reuses r2.arm; in_shared_hash skips redundant insert.
+        TrResult r3_hit = tr_translate(3, CR3_PROC3, 3, false, true, dll_va, false);
+        assert(r3_hit.arm == r2.arm && (uint32_t)r3_hit.key == want_key);
         assert(tr_stats().shared_found == found_before + 1);
-        assert(se->seq == seq1); // in_shared_hash prevented redundant OFF_SHARED_HASH write
-        printf("PASS T2: 64-bit system DLL VA promotes immediately to KEY_PFN_USER (again_live=0)\n");
+        assert(se->seq == seq2); // in_shared_hash prevented redundant OFF_SHARED_HASH write
+        printf("PASS T2: 64-bit 0x7FFA DLL stays Part 1 on Proc 1, promotes on Proc 2, reuses on Proc 3\n");
 
         // ---- T4: invalidate -> tombstone -> revive -> re-insert in OFF_SHARED_HASH ----
         int killed = tr_invalidate_frame(PFN_DLL_GPA, KILL_STORE);
         assert(killed >= 1);
         SharedHashEntry *slot = shared_slot_at(want_key, dll_va);
-        assert(slot->rip == 1ULL && slot->seq == seq1 + 2ULL);
+        assert(slot->rip == 1ULL && slot->seq == seq2 + 2ULL);
 
-        TrResult r3 = tr_translate(1, CR3_PROC1, 3, false, true, dll_va, false);
-        assert(r3.arm != 0 && (uint32_t)r3.key == want_key);
+        // Frame was cleared in frame_first_cr3 on invalidation; re-prime with Proc 1 + Proc 2.
+        TrResult r_re1 = tr_translate(1, CR3_PROC1, 3, false, true, dll_va, false);
+        assert(r_re1.key == 1 && r_re1.arm >= PRIV_VA + OFF_CC2);
+        TrResult r_re2 = tr_translate(2, CR3_PROC2, 3, false, true, dll_va, false);
+        assert(r_re2.arm != 0 && (uint32_t)r_re2.key == want_key && r_re2.arm < PRIV_VA + OFF_CC2);
         SharedHashEntry *se2 = find_shared_entry(want_key, dll_va);
-        assert(se2 != NULL && se2->arm == r3.arm && (se2->seq & 1ULL) == 0 && se2->seq >= seq1 + 4ULL);
+        assert(se2 != NULL && se2->arm == r_re2.arm && (se2->seq & 1ULL) == 0 && se2->seq >= seq2 + 4ULL);
         uint64_t seq_revived = se2->seq;
 
-        // Next process hits map_find with in_shared_hash already true -> no seq bump.
-        TrResult r4 = tr_translate(2, CR3_PROC2, 3, false, true, dll_va, false);
-        assert(r4.arm == r3.arm && se2->seq == seq_revived);
+        // Proc 3 hits map_find with in_shared_hash already true -> no seq bump.
+        TrResult r_re3 = tr_translate(3, CR3_PROC3, 3, false, true, dll_va, false);
+        assert(r_re3.arm == r_re2.arm && se2->seq == seq_revived);
         printf("PASS T4: in_shared_hash clears on invalidation and re-inserts cleanly on revival\n");
     }
 

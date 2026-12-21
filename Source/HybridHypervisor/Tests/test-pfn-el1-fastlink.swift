@@ -89,14 +89,17 @@ func runTest() -> Int32 {
 
     let cr3Proc1: UInt64      = 0x010000
     let cr3Proc2: UInt64      = 0x020000
-    let pfnDllGPA: UInt64     = 0x040000 // shared across Proc 1 and Proc 2 at 0x7FF8_0001_0000
-    let pfnNeigh1GPA: UInt64  = 0x041000 // Proc 1 neighbor at 0x7FF8_0001_1000
-    let pfnNeigh2GPA: UInt64  = 0x042000 // Proc 2 neighbor at 0x7FF8_0001_1000
-    let pfnPriv1GPA: UInt64   = 0x043000 // Proc 1 private at 0x0000_0000_0040_0000
-    let pfnPriv2GPA: UInt64   = 0x044000 // Proc 2 private at 0x0000_0000_0040_0000
+    let cr3Proc3: UInt64      = 0x030000
+    let pfnDllGPA: UInt64     = 0x040000 // shared across Proc 1..3 at 0x7FFA_0001_0000 (promotes on 2nd CR3)
+    let pfnNeigh1GPA: UInt64  = 0x041000 // Proc 1/2 neighbor at 0x7FFA_0001_1000
+    let pfnNeigh2GPA: UInt64  = 0x042000 // Proc 3 neighbor at 0x7FFA_0001_1000
+    let pfnPriv1GPA: UInt64   = 0x043000 // Proc 1/2 private at 0x0000_0000_0040_0000
+    let pfnPriv2GPA: UInt64   = 0x044000 // Proc 3 private at 0x0000_0000_0040_0000
+    let pfnSoloDllGPA: UInt64 = 0x045000 // single-CR3 compute DLL at 0x7FFA_0002_0000 (must stay Part 1)
 
-    let dllVA: UInt64         = 0x7FF8_0001_0000
-    let neighVA: UInt64       = 0x7FF8_0001_1000
+    let dllVA: UInt64         = 0x7FFA_0001_0000
+    let neighVA: UInt64       = 0x7FFA_0001_1000
+    let soloDllVA: UInt64     = 0x7FFA_0002_0000
     let privVA: UInt64        = 0x0000_0000_0040_0000
     let uStackVA: UInt64      = 0x0000_0000_0040_1000
 
@@ -136,8 +139,8 @@ func runTest() -> Int32 {
         storeU64(pt + i1 * 8, gpa | flags)
     }
 
-    // Map kernel identity pages (0x004000..0x00F000) into BOTH CR3_1 and CR3_2.
-    for cr3 in [cr3Proc1, cr3Proc2] {
+    // Map kernel identity pages (0x004000..0x00F000) into CR3_1..CR3_3.
+    for cr3 in [cr3Proc1, cr3Proc2, cr3Proc3] {
         memset(ram.advanced(by: Int(cr3)), 0, 0x1000)
         for p in stride(from: UInt64(0x4000), to: UInt64(0xF000), by: 0x1000) {
             mapPage(cr3: cr3, va: p, gpa: p, user: false)
@@ -145,10 +148,13 @@ func runTest() -> Int32 {
         mapPage(cr3: cr3, va: uStackVA, gpa: uStackGPA, user: true)
         mapPage(cr3: cr3, va: dllVA, gpa: pfnDllGPA, user: true)
     }
+    mapPage(cr3: cr3Proc1, va: soloDllVA, gpa: pfnSoloDllGPA, user: true)
     mapPage(cr3: cr3Proc1, va: neighVA, gpa: pfnNeigh1GPA, user: true)
-    mapPage(cr3: cr3Proc2, va: neighVA, gpa: pfnNeigh2GPA, user: true)
+    mapPage(cr3: cr3Proc2, va: neighVA, gpa: pfnNeigh1GPA, user: true)
+    mapPage(cr3: cr3Proc3, va: neighVA, gpa: pfnNeigh2GPA, user: true)
     mapPage(cr3: cr3Proc1, va: privVA, gpa: pfnPriv1GPA, user: true)
-    mapPage(cr3: cr3Proc2, va: privVA, gpa: pfnPriv2GPA, user: true)
+    mapPage(cr3: cr3Proc2, va: privVA, gpa: pfnPriv1GPA, user: true)
+    mapPage(cr3: cr3Proc3, va: privVA, gpa: pfnPriv2GPA, user: true)
 
     // GDT: 0x08=kCS64, 0x10=kDS64, 0x18=uCS32(unused), 0x20=uDS64(SS=0x23), 0x28=uCS64(CS=0x2B)
     storeU64(gdtGPA + 0x00, 0)
@@ -164,6 +170,7 @@ func runTest() -> Int32 {
     //   +0x080 (fnCross): call neighVA (+0x1000); syscall
     //   +0x100 (fnB): mov eax, 0x1000; ret
     //   +0x140 (fnInd): call rax; syscall
+    //   +0x180 (fnPrime): mov eax, 0x0077; syscall (first-touch prime in Proc 1 -> stays Part 1)
     memset(ram.advanced(by: Int(pfnDllGPA)), 0x90, 0x1000)
     let fnA1: [UInt8] = [0xE8] + u32LE(UInt32(bitPattern: Int32(0x100 - 5))) + [0x83, 0xC0, 0x10, 0x0F, 0x05]
     // At +0x040: 85 C0 (2B), 74 05 (2B), E8 rel32 (5B, next=+0x049 -> target +0x100 = +0xB7), 83 C0 20 (3B), 0F 05 (2B)
@@ -171,11 +178,16 @@ func runTest() -> Int32 {
     let fnCross: [UInt8] = [0xE8] + u32LE(UInt32(bitPattern: Int32(0x1000 - 0x85))) + [0x0F, 0x05]
     let fnB: [UInt8] = [0xB8] + u32LE(0x1000) + [0xC3]
     let fnInd: [UInt8] = [0xFF, 0xD0, 0x0F, 0x05]
+    let fnPrime: [UInt8] = [0xB8] + u32LE(0x0077) + [0x0F, 0x05]
     writeBytes(pfnDllGPA + 0x000, fnA1)
     writeBytes(pfnDllGPA + 0x040, fnA2)
     writeBytes(pfnDllGPA + 0x080, fnCross)
     writeBytes(pfnDllGPA + 0x100, fnB)
     writeBytes(pfnDllGPA + 0x140, fnInd)
+    writeBytes(pfnDllGPA + 0x180, fnPrime)
+
+    // Single-CR3 compute DLL at soloDllVA (0x7FFA_0002_0000): must stay private Part 1 (0 shared_blocks).
+    writeBytes(pfnSoloDllGPA, [0xB8] + u32LE(0x5010) + [0x0F, 0x05])
 
     // Neighbor pages (distinct per process at neighVA)
     writeBytes(pfnNeigh1GPA, [0xB8] + u32LE(0x1111) + [0xC3])
@@ -217,37 +229,44 @@ func runTest() -> Int32 {
         k += [0x0F, 0x22, 0xD8]                 // mov cr3, rax
     }
 
-    // Phase 1 (Proc 1 / CR3_1):
-    //   slot 0: fnA2(eax=0) -> 0x0020 (compiles fnA2 BEFORE fnB exists, leaving call fnB unlinked!)
-    //   slot 1: fnA1 -> 0x1010 (compiles fnB into KEY_PFN_USER | PFN_DLL in OFF_SHARED_HASH)
-    //   slot 2: fnCross -> 0x1111
-    //   slot 3: fnInd(privVA) -> 0xAAAA (cold -> populates 128K hash)
-    //   slot 4: fnInd(privVA) -> 0xAAAA (warm -> populates & hits L1 x19<<34 cache)
-    emitUserCall(entryVA: dllVA + 0x040, raxArg: 0, slotIdx: 0)
-    emitUserCall(entryVA: dllVA + 0x000, raxArg: 0, slotIdx: 1)
-    emitUserCall(entryVA: dllVA + 0x080, raxArg: 0, slotIdx: 2)
-    emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 3)
-    emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 4)
+    // Phase 0 (Proc 1 / CR3_1):
+    //   slot 0: soloDllVA -> 0x5010 (1-CR3 0x7FFA DLL: stays private Part 1)
+    //   slot 1: fnPrime -> 0x0077 (first CR3 records frame_first_cr3[PFN_DLL] = tag1 in Part 1)
+    emitUserCall(entryVA: soloDllVA, raxArg: 0, slotIdx: 0)
+    emitUserCall(entryVA: dllVA + 0x180, raxArg: 0, slotIdx: 1)
 
-    // Phase 2 (Proc 2 / CR3_2):
-    //   slot 5: fnA2(eax=1) -> 0x1020 (takes unlinked call fnB in brand-new view -> MUST hit EL1 KEY_PFN_USER fast path -> link_here!)
-    //   slot 6: fnA2(eax=1) again -> 0x1020 (runs already-patched direct BL!)
-    //   slot 7: fnCross -> 0x2222 (proves cross-page isolation!)
-    //   slot 8: fnInd(privVA) -> 0xBBBB (proves 128K hash + L1 x19<<34 view isolation!)
-    //   slot 9: fnInd(privVA) -> 0xBBBB (warm L1 hit in Proc 2!)
+    // Phase 1 (Proc 2 / CR3_2): 2nd CR3 promotes PFN_DLL to KEY_PFN_USER | PFN_DLL (Part 0)
+    //   slot 2: fnA2(eax=0) -> 0x0020 (compiles fnA2 BEFORE fnB exists, leaving call fnB unlinked!)
+    //   slot 3: fnA1 -> 0x1010 (compiles fnB into KEY_PFN_USER | PFN_DLL in OFF_SHARED_HASH)
+    //   slot 4: fnCross -> 0x1111
+    //   slot 5: fnInd(privVA) -> 0xAAAA (cold -> populates 128K hash)
+    //   slot 6: fnInd(privVA) -> 0xAAAA (warm -> populates & hits L1 x19<<34 cache)
     emitSwitchCR3(cr3Proc2)
-    emitUserCall(entryVA: dllVA + 0x040, raxArg: 1, slotIdx: 5)
-    emitUserCall(entryVA: dllVA + 0x040, raxArg: 1, slotIdx: 6)
-    emitUserCall(entryVA: dllVA + 0x080, raxArg: 0, slotIdx: 7)
-    emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 8)
-    emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 9)
+    emitUserCall(entryVA: dllVA + 0x040, raxArg: 0, slotIdx: 2)
+    emitUserCall(entryVA: dllVA + 0x000, raxArg: 0, slotIdx: 3)
+    emitUserCall(entryVA: dllVA + 0x080, raxArg: 0, slotIdx: 4)
+    emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 5)
+    emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 6)
 
-    // Phase 3 (Back to Proc 1 / CR3_1):
-    //   slot 10: fnInd(privVA) -> 0xAAAA (proves Proc 2's L1 fill did not poison Proc 1!)
-    //   slot 11: fnCross -> 0x1111
-    emitSwitchCR3(cr3Proc1)
+    // Phase 2 (Proc 3 / CR3_3): brand-new view
+    //   slot 7: fnA2(eax=1) -> 0x1020 (takes unlinked call fnB in brand-new view -> MUST hit EL1 KEY_PFN_USER fast path -> link_here!)
+    //   slot 8: fnA2(eax=1) again -> 0x1020 (runs already-patched direct BL!)
+    //   slot 9: fnCross -> 0x2222 (proves cross-page isolation!)
+    //   slot 10: fnInd(privVA) -> 0xBBBB (proves 128K hash + L1 x19<<34 view isolation!)
+    //   slot 11: fnInd(privVA) -> 0xBBBB (warm L1 hit in Proc 3!)
+    emitSwitchCR3(cr3Proc3)
+    emitUserCall(entryVA: dllVA + 0x040, raxArg: 1, slotIdx: 7)
+    emitUserCall(entryVA: dllVA + 0x040, raxArg: 1, slotIdx: 8)
+    emitUserCall(entryVA: dllVA + 0x080, raxArg: 0, slotIdx: 9)
     emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 10)
-    emitUserCall(entryVA: dllVA + 0x080, raxArg: 0, slotIdx: 11)
+    emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 11)
+
+    // Phase 3 (Back to Proc 2 / CR3_2):
+    //   slot 12: fnInd(privVA) -> 0xAAAA (proves Proc 3's L1 fill did not poison Proc 2!)
+    //   slot 13: fnCross -> 0x1111
+    emitSwitchCR3(cr3Proc2)
+    emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 12)
+    emitUserCall(entryVA: dllVA + 0x080, raxArg: 0, slotIdx: 13)
 
     // Exit cleanly via port 0xF4
     k += [0xB0, 0x00, 0xE6, 0xF4]
@@ -285,18 +304,20 @@ func runTest() -> Int32 {
     }
 
     let expected: [(Int, String, UInt64)] = [
-        (0,  "Proc1 fnA2(skip)",      0x0020),
-        (1,  "Proc1 fnA1->fnB",       0x1010),
-        (2,  "Proc1 fnCross",         0x1111),
-        (3,  "Proc1 fnInd cold",      0xAAAA),
-        (4,  "Proc1 fnInd warm",      0xAAAA),
-        (5,  "Proc2 fnA2->fnB (EL1)", 0x1020),
-        (6,  "Proc2 fnA2 linked",     0x1020),
-        (7,  "Proc2 fnCross",         0x2222),
-        (8,  "Proc2 fnInd cold",      0xBBBB),
-        (9,  "Proc2 fnInd warm",      0xBBBB),
-        (10, "Proc1 fnInd isolated",  0xAAAA),
-        (11, "Proc1 fnCross recheck", 0x1111),
+        (0,  "Proc1 soloDll Part1",   0x5010),
+        (1,  "Proc1 fnPrime Part1",   0x0077),
+        (2,  "Proc2 fnA2(skip)",      0x0020),
+        (3,  "Proc2 fnA1->fnB",       0x1010),
+        (4,  "Proc2 fnCross",         0x1111),
+        (5,  "Proc2 fnInd cold",      0xAAAA),
+        (6,  "Proc2 fnInd warm",      0xAAAA),
+        (7,  "Proc3 fnA2->fnB (EL1)", 0x1020),
+        (8,  "Proc3 fnA2 linked",     0x1020),
+        (9,  "Proc3 fnCross",         0x2222),
+        (10, "Proc3 fnInd cold",      0xBBBB),
+        (11, "Proc3 fnInd warm",      0xBBBB),
+        (12, "Proc2 fnInd isolated",  0xAAAA),
+        (13, "Proc2 fnCross recheck", 0x1111),
     ]
     var ok = true
     for (idx, name, want) in expected {
@@ -312,14 +333,14 @@ func runTest() -> Int32 {
         fputs("FAIL expected EL1 KEY_PFN_USER fast path to perform link_here (stat_links_here == 0)\n", stderr)
         ok = false
     }
-    if tstats.again_live != 0 {
-        fputs("FAIL expected again_live == 0 for immediate 0x7FF8 system DLL promotion (got \(tstats.again_live))\n", stderr)
+    if tstats.shared_blocks == 0 {
+        fputs("FAIL expected shared_blocks > 0 after 2nd CR3 promoted PFN_DLL\n", stderr)
         ok = false
     }
     guard ok else { return 4 }
 
     let l1Env = ProcessInfo.processInfo.environment["VAG_L1_LOOKUP"] ?? "0"
-    print("PASS test-pfn-el1-fastlink (VAG_L1_LOOKUP=\(l1Env): all 12 cross-CR3 checks PASS, stat_links_here=\(linksHere), shared_blocks=\(tstats.shared_blocks), again_live=\(tstats.again_live))")
+    print("PASS test-pfn-el1-fastlink (VAG_L1_LOOKUP=\(l1Env): all 14 cross-CR3 checks PASS, stat_links_here=\(linksHere), shared_blocks=\(tstats.shared_blocks))")
     return 0
 }
 
