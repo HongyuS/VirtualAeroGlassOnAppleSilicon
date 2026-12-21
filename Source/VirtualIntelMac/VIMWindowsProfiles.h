@@ -633,10 +633,10 @@ static inline BOOL VIMWindowsTPMEnabled(NSString * _Nullable guest, NSDictionary
 /// - `build < 2600 && !is64Bit` (Win2k / early Whistler): `coreduo,+sse2,-nx,-monitor`
 /// - `2600 <= build < 5219 && !is64Bit` (XP x86 / Longhorn pre-reset x86): `coreduo,+sse2,+nx,-monitor`
 /// - `build < 7601` (XP x64 / Server 2003 / Longhorn post-reset / Vista / Win7 RTM 7600 without AVX): `Penryn,+sse4.2,+popcnt,+aes,+pclmulqdq`
-/// - `7601 <= build < 8102` (Win7 SP1 / early Win8 M1-M3): `Haswell-noTSX,...`
-/// - `8102 <= build < 10240` (Win8 DP+ / Win8.1 / 6.4-10.0 TP): appends `+3dnowprefetch`
-/// - `10240 <= build < 21996` (Win10 RTM+): appends modern Intel non-AVX-512 ISA & mitigation flags
-/// - `build >= 21996` (Win11 / future): Comet Lake CPUID identity (`model=165,stepping=3`) plus modern Intel non-AVX-512 ISA & mitigation flags
+/// - `7601 <= build < 8102` (Win7 SP1 / early Win8 M1-M3): `Haswell-noTSX` plus userland modern non-AVX-512 ISA flags
+/// - `8102 <= build < 10240` (Win8 DP+ / Win8.1 / 6.4-10.0 TP): appends `+3dnowprefetch` plus userland modern non-AVX-512 ISA flags
+/// - `10240 <= build < 21996` (Win10 RTM+): adds UMIP and architectural mitigation flags
+/// - `build >= 21996` (Win11 / future): Comet Lake CPUID identity (`model=165,stepping=3`) plus full modern non-AVX-512 ISA & mitigation flags
 static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
                                        NSDictionary * _Nullable config,
                                        BOOL appleSilicon) {
@@ -652,24 +652,29 @@ static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
         return @"Penryn,vendor=GenuineIntel,+sse4.2,+popcnt,+aes,+pclmulqdq";
     }
     BOOL noAVX = [NSProcessInfo.processInfo.environment[@"VIM_WIN_NO_AVX"] isEqual:@"1"];
+    // Userland-only modern non-AVX-512 ISA extensions supported by both HVDBT
+    // and QEMU TCG across Windows 7 SP1 through Windows 11.
+    NSString *const modernUserlandFeatures =
+        @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+vaes,+vpclmulqdq,"
+         "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+gfni";
     if (!caps.requiresPrefetchW) {
         if (noAVX) return @"max,-avx,-xsave";
-        return @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid";
+        return [@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid,"
+                stringByAppendingString:modernUserlandFeatures];
     }
     // Windows 8 DP+ / 8.1 / 6.4 TP / 10 / 11 x64 require PREFETCHW (+3dnowprefetch)
     // in CPUID 0x80000001:ECX[8]; QEMU's Haswell-noTSX omits it (BSOD 0x0000005D).
     if (noAVX) return @"max,-avx,-xsave,+3dnowprefetch";
     if (VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin10RTM)) {
-        // Expose modern Intel non-AVX-512 instructions and architectural mitigation
-        // bits supported by both HVDBT and QEMU TCG. Windows 7/8/8.1 stay on the
-        // Haswell-noTSX baseline above.
-        NSString *const modernFeatures =
-            @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip,+vaes,+vpclmulqdq,"
-             "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+gfni,"
-             "+arch-capabilities,+spec-ctrl,"
+        // Windows 10/11 additionally expose UMIP and architectural speculation
+        // mitigation flags.
+        NSString *const modernKernelFeatures =
+            @"+umip,+arch-capabilities,+spec-ctrl,"
              "+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry,"
              "+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no,"
              "+bhi-no,+pbrsb-no,+gds-no,+rfds-no";
+        NSString *const modernFeatures =
+            [NSString stringWithFormat:@"%@,%@", modernUserlandFeatures, modernKernelFeatures];
         if (VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin11)) {
             return [@"Haswell-noTSX,model=165,stepping=3,model-id=Intel Core Processor (Comet Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
                     stringByAppendingString:modernFeatures];
@@ -677,7 +682,8 @@ static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
         return [@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
                 stringByAppendingString:modernFeatures];
     }
-    return @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
+    return [@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
+            stringByAppendingString:modernUserlandFeatures];
 }
 
 /// Comma-prefixed Hyper-V enlightenment flags to append to `-cpu`, or `@""`.

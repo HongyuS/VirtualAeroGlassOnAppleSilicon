@@ -235,9 +235,33 @@ int main(int argc, const char *argv[]) {
         EXPECT([win7RTM[@"CPUModel"] hasPrefix:@"Penryn,"], "Win7 RTM 7600 has no AVX/XSAVE -> Penryn");
         EXPECT([win7RTM[@"HyperVFlags"] isEqual:@",hv_relaxed,hv_time,hv_vapic,hv_spinlocks=0x1fff,hv_tlbflush,hv_frequencies"], "Win7 RTM 6 HV flags");
 
+        NSString *expectedUserlandFeatures =
+            @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+vaes,+vpclmulqdq,"
+             "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+gfni";
+        NSString *expectedKernelFeatures =
+            @"+umip,+arch-capabilities,+spec-ctrl,"
+             "+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry,"
+             "+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no,"
+             "+bhi-no,+pbrsb-no,+gds-no,+rfds-no";
+        NSString *expectedModernFeatures =
+            [NSString stringWithFormat:@"%@,%@", expectedUserlandFeatures, expectedKernelFeatures];
+        NSString *expectedWin7SP1CPU =
+            [@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid,"
+             stringByAppendingString:expectedUserlandFeatures];
+        NSString *expectedWin8CPU =
+            [@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
+             stringByAppendingString:expectedUserlandFeatures];
+        NSString *expectedWin10CPU =
+            [@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
+             stringByAppendingString:expectedModernFeatures];
+
         NSDictionary *win7Legacy = VIMWindowsResolvedProfile(@"win7", @{}, YES, NO);
         EXPECT([win7Legacy[@"GuestArch"] isEqual:@"x64"], "Legacy Win7 x64");
-        EXPECT([win7Legacy[@"CPUModel"] isEqual:@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid"], "Win7 SP1 Haswell baseline");
+        EXPECT([win7Legacy[@"CPUModel"] isEqual:expectedWin7SP1CPU], "Win7 SP1 gets userland-only modern non-AVX-512 ISA");
+        EXPECT(![win7Legacy[@"CPUModel"] containsString:@"+umip"] &&
+               ![win7Legacy[@"CPUModel"] containsString:@"+arch-capabilities"] &&
+               ![win7Legacy[@"CPUModel"] containsString:@"+spec-ctrl"],
+               "Win7 SP1 omits UMIP and kernel mitigation flags");
         EXPECT([win7Legacy[@"HyperVFlags"] isEqual:@",hv_relaxed,hv_time,hv_vapic,hv_spinlocks=0x1fff,hv_tlbflush,hv_frequencies"], "Win7 SP1 6 HV flags");
         EXPECT([win7Legacy[@"StorageBus"] isEqual:@"ahci"], "Win7 SP1 AHCI");
         EXPECT([win7Legacy[@"NetworkAdapter"] isEqual:@"e1000"], "Win7 SP1 e1000");
@@ -245,20 +269,11 @@ int main(int argc, const char *argv[]) {
         EXPECT(![win7Legacy[@"UsesUSB3"] boolValue], "Win7 SP1 no USB3");
 
         // 3g. Win8 early M3 (7955 < 8102) vs Win8 DP (8102) / CP (8250) / RTM (9200)
-        NSString *expectedWin8BaselineCPU = @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
-        NSString *expectedModernFeatures =
-            @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip,+vaes,+vpclmulqdq,"
-             "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+gfni,"
-             "+arch-capabilities,+spec-ctrl,"
-             "+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry,"
-             "+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no,"
-             "+bhi-no,+pbrsb-no,+gds-no,+rfds-no";
-        NSString *expectedWin10CPU = [expectedWin8BaselineCPU stringByAppendingFormat:@",%@", expectedModernFeatures];
-
         NSDictionary *win8Early = VIMWindowsResolvedProfile(@"win8", @{@"GuestVersion": @"6.2.7955", @"GuestArch": @"x64"}, YES, NO);
         EXPECT(![win8Early[@"UsesUSB3"] boolValue], "Win8 7955 pre-xHCI");
         EXPECT([win8Early[@"MachineChipset"] isEqual:@"pc"], "Win8 7955 pc");
         EXPECT([win8Early[@"NetworkAdapter"] isEqual:@"e1000"], "Win8 7955 e1000");
+        EXPECT([win8Early[@"CPUModel"] isEqual:expectedWin7SP1CPU], "Win8 7955 gets userland-only modern ISA");
         EXPECT([VIMImageUSBBusForConfiguration(@"win8", @{@"GuestVersion": @"6.2.7955"}) isEqual:@"usb.0"], "Win8 7955 image bus usb.0");
 
         for (NSString *b in @[@"6.2.8102", @"6.2.8250", @"6.2.8400", @"6.2.9200"]) {
@@ -267,7 +282,7 @@ int main(int argc, const char *argv[]) {
             EXPECT([p[@"MachineChipset"] isEqual:@"q35"], "Win8 DP+ x64 Q35");
             EXPECT([p[@"NetworkAdapter"] isEqual:@"e1000e"], "Win8 DP+ e1000e");
             EXPECT([p[@"AudioDevice"] isEqual:@"ich9-intel-hda"], "Win8 DP+ x64 ich9-intel-hda");
-            EXPECT([p[@"CPUModel"] isEqual:expectedWin8BaselineCPU], "Win8 DP+ stays on Haswell-noTSX baseline");
+            EXPECT([p[@"CPUModel"] isEqual:expectedWin8CPU], "Win8 DP+ gets userland-only modern ISA");
             EXPECT([p[@"HyperVFlags"] containsString:@"hv_stimer"], "Win8 DP+ synic/stimer");
             EXPECT(![p[@"HyperVFlags"] containsString:@"hv_stimer_direct"], "Win8 DP+ no stimer_direct");
             EXPECT(![p[@"HasInboxNVMe"] boolValue], "Win8 no inbox NVMe (<9431)");
@@ -278,7 +293,7 @@ int main(int argc, const char *argv[]) {
         NSDictionary *win81Prev = VIMWindowsResolvedProfile(@"win81", @{@"GuestVersion": @"6.3.9431", @"GuestArch": @"x64"}, YES, NO);
         EXPECT([win81Prev[@"HasInboxNVMe"] boolValue], "Win8.1 Preview 9431 inbox NVMe");
         EXPECT([win81Prev[@"MachineChipset"] isEqual:@"q35"], "Win8.1 Preview Q35");
-        EXPECT([win81Prev[@"CPUModel"] isEqual:expectedWin8BaselineCPU], "Win8.1 stays on Haswell-noTSX baseline");
+        EXPECT([win81Prev[@"CPUModel"] isEqual:expectedWin8CPU], "Win8.1 gets userland-only modern ISA");
 
         // 3i. 2014 Windows Technical Preview (6.4.9841) & 2015 Win10 TP (10.0.9926)
         NSDictionary *tp64 = VIMWindowsResolvedProfile(@"win10", @{@"GuestVersion": @"6.4.9841", @"GuestArch": @"x64"}, YES, NO);
@@ -289,13 +304,13 @@ int main(int argc, const char *argv[]) {
         EXPECT([tp64[@"UsesUSB3"] boolValue], "6.4.9841 USB3");
         EXPECT([tp64[@"HasInboxNVMe"] boolValue], "6.4.9841 NVMe");
         EXPECT([tp64[@"NetworkAdapter"] isEqual:@"e1000e"], "6.4.9841 e1000e");
-        EXPECT([tp64[@"CPUModel"] isEqual:expectedWin8BaselineCPU], "6.4.9841 stays on Haswell-noTSX baseline");
+        EXPECT([tp64[@"CPUModel"] isEqual:expectedWin8CPU], "6.4.9841 gets userland-only modern ISA");
         EXPECT([tp64[@"HyperVFlags"] containsString:@"hv_stimer"] && ![tp64[@"HyperVFlags"] containsString:@"hv_stimer_direct"], "6.4.9841 HV tier");
 
         NSDictionary *tp10 = VIMWindowsResolvedProfile(@"win10", @{@"GuestVersion": @"10.0.9926", @"GuestArch": @"x64"}, YES, NO);
         EXPECT([tp10[@"Major"] unsignedIntegerValue] == 10 && [tp10[@"GuestBuild"] unsignedIntegerValue] == 9926, "10.0.9926 TP");
         EXPECT([tp10[@"MachineChipset"] isEqual:@"q35"] && [tp10[@"UsesUSB3"] boolValue], "10.0.9926 Q35+USB3");
-        EXPECT([tp10[@"CPUModel"] isEqual:expectedWin8BaselineCPU], "10.0.9926 TP (< 10240) stays on Haswell-noTSX baseline");
+        EXPECT([tp10[@"CPUModel"] isEqual:expectedWin8CPU], "10.0.9926 TP (< 10240) gets userland-only modern ISA");
 
         // 3j. Win10 1507 (x86) vs 1809/22H2 (x64)
         NSDictionary *w10_1507_x86 = VIMWindowsResolvedProfile(@"win10", @{@"GuestArch": @"x86", @"GuestBuild": @"1507"}, YES, NO);
@@ -659,6 +674,7 @@ int main(int argc, const char *argv[]) {
 
         // 9. Dump QEMU dry-run fixture arguments when requested.
         if (argc >= 2 && strcmp(argv[1], "--dump-qemu") == 0) {
+            NSDictionary *win81Cfg = @{@"GuestArch": @"x64", @"GuestVersion": @"6.3.9600"};
             NSDictionary *win10Cfg = @{@"GuestArch": @"x64", @"GuestVersion": @"10.0.19045"};
             NSDictionary *win11Cfg = @{@"GuestArch": @"x64", @"GuestVersion": @"10.0.26100"};
             NSDictionary *win11NvmeCfg = @{@"GuestArch": @"x64", @"GuestVersion": @"10.0.28000", @"StorageBus": @"nvme"};
@@ -708,11 +724,18 @@ int main(int argc, const char *argv[]) {
                 @"win7": @{
                     @"machine": VIMWindowsMachineArgument(@"win7", @{}),
                     @"cpu": VIMWindowsCPUArgument(@"win7", @{}, YES, NO),
+                    @"cpu_tcg": VIMWindowsCPUArgument(@"win7", @{}, YES, YES),
                     @"mem": @(VIMWindowsEffectiveMemoryMiB(@"win7", @{}, 4096, 65536)),
                     @"usb": VIMWindowsUSBTopologyArgumentsForConfiguration(@"win7", @{}),
                     @"disk": VIMWindowsSystemDiskDeviceArguments(@"pc", @"ahci", @"system"),
                     @"nic": VIMWindowsNetworkAdapter(@"win7", @{}),
                     @"audio": VIMWindowsAudioDeviceArgumentsForConfiguration(@"win7", @{}, @"intel-hda", NO),
+                },
+                @"win81": @{
+                    @"machine": VIMWindowsMachineArgument(@"win81", win81Cfg),
+                    @"cpu": VIMWindowsCPUArgument(@"win81", win81Cfg, YES, NO),
+                    @"cpu_tcg": VIMWindowsCPUArgument(@"win81", win81Cfg, YES, YES),
+                    @"mem": @(VIMWindowsEffectiveMemoryMiB(@"win81", win81Cfg, 4096, 65536)),
                 },
                 @"tp64": @{
                     @"machine": VIMWindowsMachineArgument(@"win10", tp64Cfg),
@@ -1142,23 +1165,27 @@ class WindowsProfilesTests(unittest.TestCase):
         assert self._probe_bin is not None
         fixtures = json.loads(subprocess.check_output((str(self._probe_bin), "--dump-qemu"), text=True))
 
-        expected_on = (
-            "adx", "rdseed", "sha-ni", "clflushopt", "clwb", "umip", "vaes", "vpclmulqdq",
+        userland_on = (
+            "adx", "rdseed", "sha-ni", "clflushopt", "clwb", "vaes", "vpclmulqdq",
             "rdpid", "serialize", "wbnoinvd", "fzrm", "xgetbv1", "avx-vnni", "gfni",
-            "arch-capabilities", "spec-ctrl",
+        )
+        kernel_on = (
+            "umip", "arch-capabilities", "spec-ctrl",
             "rdctl-no", "ibrs-all", "mds-no", "ssb-no", "skip-l1dfl-vmentry",
             "pschange-mc-no", "taa-no", "sbdr-ssdp-no", "fbsdp-no", "psdp-no",
             "bhi-no", "pbrsb-no", "gds-no", "rfds-no",
         )
+        expected_on = userland_on + kernel_on
         expected_off = ("smap", "pku", "la57", "invpcid", "rsba")
+        win7_win8_off = ("umip", "arch-capabilities", "spec-ctrl") + expected_off
 
         cases = (
             ("win10-tcg", fixtures["win10"]["cpu_tcg"], "0", 60, 4, expected_on, expected_off, 1),
             ("win10-hvdbt", fixtures["win10"]["cpu"], "1", 60, 4, expected_on, expected_off, 1),
             ("win11-tcg", fixtures["win11_ahci"]["cpu_tcg"], "0", 165, 3, expected_on, expected_off, 1),
             ("win11-hvdbt", fixtures["win11_ahci"]["cpu"], "1", 165, 3, expected_on, expected_off, 1),
-            ("win7-baseline", fixtures["win7"]["cpu"], "0", 60, 4, (), ("xgetbv1", "avx-vnni", "gfni", "vaes", "vpclmulqdq", "serialize"), 0),
-            ("win8-baseline", fixtures["tp64"]["cpu"], "0", 60, 4, (), ("xgetbv1", "avx-vnni", "gfni", "vaes", "vpclmulqdq", "serialize"), 0),
+            ("win7-userland", fixtures["win7"]["cpu_tcg"], "0", 60, 4, userland_on, win7_win8_off, 1),
+            ("win81-userland", fixtures["win81"]["cpu_tcg"], "0", 60, 4, userland_on, win7_win8_off, 1),
         )
 
         with tempfile.TemporaryDirectory(prefix="vag-test-modern-isa-qmp-", dir="/tmp") as td:
