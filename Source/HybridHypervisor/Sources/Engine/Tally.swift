@@ -28,6 +28,8 @@ public final class Tally: @unchecked Sendable {
     }
     private var coldByDirectory: [UInt64: SharedFrame] = [:], coldByTable: [UInt64: SharedFrame] = [:]
     private var ports: [UInt16: UInt64] = [:]
+    private var rdmsrs: [UInt32: UInt64] = [:]
+    private var wrmsrs: [UInt32: UInt64] = [:]
     private var boundaries: UInt64 = 0
     private var samples: [String] = []
     private var timeline: [String] = []
@@ -296,6 +298,18 @@ public final class Tally: @unchecked Sendable {
     func port(_ port: UInt16) {
         lock.lock()
         ports[port, default: 0] += 1
+        lock.unlock()
+    }
+
+    func rdmsr(_ msr: UInt32) {
+        lock.lock()
+        rdmsrs[msr, default: 0] += 1
+        lock.unlock()
+    }
+
+    func wrmsr(_ msr: UInt32) {
+        lock.lock()
+        wrmsrs[msr, default: 0] += 1
         lock.unlock()
     }
 
@@ -774,6 +788,18 @@ public final class Tally: @unchecked Sendable {
         o += "\n== ports ==\n"
         for (port, count) in ports.sorted(by: { $0.value > $1.value }).prefix(40) {
             o += String(format: "%12d  ", count) + hex(UInt64(port)) + "\n"
+        }
+        if !rdmsrs.isEmpty {
+            o += "\n== host RDMSR by MSR ==\n"
+            for (msr, count) in rdmsrs.sorted(by: { $0.value > $1.value }).prefix(30) {
+                o += String(format: "%12d  ", count) + hex(UInt64(msr)) + "\n"
+            }
+        }
+        if !wrmsrs.isEmpty {
+            o += "\n== host WRMSR by MSR ==\n"
+            for (msr, count) in wrmsrs.sorted(by: { $0.value > $1.value }).prefix(30) {
+                o += String(format: "%12d  ", count) + hex(UInt64(msr)) + "\n"
+            }
         }
         o +=
             "\n== rip samples: seconds, where, rip. One a second, oldest first; a tcg rip is only as fresh as the last TB exit ==\n"

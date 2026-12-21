@@ -380,8 +380,9 @@ final class HvfSynicTest {
         engine_apic_sync_from_host(handle, &as1)
 
         // Run 2: Phase 3b -> CLI; HLT -> stops with ENGINE_RUN_FALLBACK (FB_HLT)
-        // Only the one-time disarm (0x400000B0, 0) on re-claiming STIMER0 may hit write_msr;
-        // COUNT write AND HC_FALLBACK staging must trigger ZERO hostcall WRMSRs.
+        // Because as1 carried hv_stimer_mask=1 into engine_apic_sync_from_host(), EL1 adopts
+        // STIMER0 symmetrically on re-entry: STIMER0 CONFIG/COUNT writes AND HC_FALLBACK staging
+        // must all trigger ZERO hostcall WRMSRs.
         let r2 = engine_run(handle)
         guard r2 == ENGINE_RUN_FALLBACK else {
             fputs("FAIL expected ENGINE_RUN_FALLBACK in Phase 3b, got \(r2)\n", stderr)
@@ -389,7 +390,7 @@ final class HvfSynicTest {
         }
         var as2 = EngineApicState()
         engine_apic_sync_to_host(handle, &as2)
-        guard hostMsrWrites.count == 1 && hostMsrWrites[0].0 == 0x4000_00B0 && hostMsrWrites[0].1 == 0 else {
+        guard hostMsrWrites.isEmpty else {
             fputs("FAIL H3b unexpected write_msr hostcall during HC_FALLBACK: \(hostMsrWrites)\n", stderr)
             return 9
         }

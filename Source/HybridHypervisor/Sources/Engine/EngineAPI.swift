@@ -270,6 +270,11 @@ public func engine_sync_hv_from_host(_ h: OpaquePointer, _ state: UnsafePointer<
     handle(h).engine.syncHyperVFromHost(state.pointee, mask: mask)
 }
 
+@_cdecl("engine_hv_fast_stimer_enabled")
+public func engine_hv_fast_stimer_enabled(_ h: OpaquePointer) -> Bool {
+    engine_hv_fast_stimer_enabled_priv(handle(h).engine.priv)
+}
+
 @_cdecl("engine_try_post_vector")
 public func engine_try_post_vector(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool, _ deliveredOut: UnsafeMutablePointer<Bool>?) -> Bool {
     let res = handle(h).engine.tryPostVector(vector, level: level, autoEOI: false)

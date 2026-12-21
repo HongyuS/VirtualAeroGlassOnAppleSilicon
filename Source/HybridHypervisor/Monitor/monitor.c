@@ -185,6 +185,9 @@ typedef struct {
         u64 count;
         u64 exp_ns;
         u64 deadline_cnt;
+        u64 saved_exp_ns;
+        u64 saved_cfg;
+        u64 saved_cnt;
         bool fast_owned;
         bool checked_host_cfg;
     } stimer[4];
@@ -3454,6 +3457,7 @@ static inline void stack_check(void) {
 
 static void apic_timer_check(void);
 static void hv_stimer_check(void);
+static void hv_stimer_adopt_from_host(void);
 static void hv_drain_host_sync(void);
 static void hv_stimer_sync_reset(void);
 static inline u64 hv_stimer_earliest_deadline(void);
@@ -7708,6 +7712,7 @@ static void host_resync(void) {
         reset_all_return_stacks();
     }
     hv_drain_host_sync();
+    hv_stimer_adopt_from_host();
     hv_stimer_check();
     c->elr = translate_here(resume_rip, 0, 0, false);
 }
@@ -9212,6 +9217,9 @@ static void hv_stimer_sync_reset(void) {
             me->stimer[i].count = 0;
             me->stimer[i].exp_ns = 0;
             me->stimer[i].deadline_cnt = 0;
+            me->stimer[i].saved_exp_ns = 0;
+            me->stimer[i].saved_cfg = 0;
+            me->stimer[i].saved_cnt = 0;
             me->stimer[i].fast_owned = false;
             me->stimer[i].checked_host_cfg = false;
         }
@@ -9389,12 +9397,84 @@ static void hv_stimer_stage_handoff(void) {
         c->hv_stimer_handoff_cfg[i] = st->config;
         c->hv_stimer_handoff_cnt[i] = st->count;
         mask |= 1u << i;
+        st->saved_exp_ns = st->exp_ns;
+        st->saved_cfg = st->config;
+        st->saved_cnt = st->count;
         st->fast_owned = false;
         st->checked_host_cfg = false;
         st->exp_ns = 0;
         st->deadline_cnt = 0;
     }
     c->hv_stimer_handoff_mask = mask;
+    vtimer_arm_earliest();
+}
+
+static void hv_stimer_adopt_from_host(void) {
+    u32 mask = c->hv_stimer_adopt_mask & 0xFu;
+    if (!mask)
+        return;
+    c->hv_stimer_adopt_mask = 0;
+    hv_stimer_sync_reset();
+    if (!c->hybrid || !hv_fast_stimer_ready()) {
+        // Safety fallback: return any disarmed host timers if EL1 fast STIMER is unavailable.
+        for (int i = 0; i < 4; i++) {
+            if (!(mask & (1u << i)))
+                continue;
+            u64 cfg = c->hv_stimer_adopt_cfg[i] & HV_STIMER_CFG_VALID_MASK;
+            u64 cnt = c->hv_stimer_adopt_cnt[i];
+            c->req_a[0] = HV_MSR_STIMER0_CONFIG + (u32)i * 2u;
+            c->req_a[1] = cfg & ~(HV_STIMER_CFG_ENABLE | HV_STIMER_CFG_AUTOENABLE);
+            hostcall(HC_WRMSR);
+            c->req_a[0] = HV_MSR_STIMER0_COUNT + (u32)i * 2u;
+            c->req_a[1] = cnt;
+            hostcall(HC_WRMSR);
+            c->req_a[0] = HV_MSR_STIMER0_CONFIG + (u32)i * 2u;
+            c->req_a[1] = cfg;
+            hostcall(HC_WRMSR);
+        }
+        return;
+    }
+    u64 now_cnt = RSR(cntvct_el0);
+    u64 now_ns = (now_cnt + c->tsc_counter_offset) * 125ULL / 3ULL + c->tsc_ns_offset;
+    for (int i = 0; i < 4; i++) {
+        if (!(mask & (1u << i)))
+            continue;
+        HvFastStimer *st = &me->stimer[i];
+        u64 cfg = c->hv_stimer_adopt_cfg[i] & HV_STIMER_CFG_VALID_MASK;
+        u64 cnt = c->hv_stimer_adopt_cnt[i];
+        u64 prev_exp = st->saved_exp_ns;
+        u64 prev_cfg = st->saved_cfg;
+        u64 prev_cnt = st->saved_cnt;
+        st->saved_exp_ns = 0;
+        st->saved_cfg = 0;
+        st->saved_cnt = 0;
+        st->config = cfg;
+        st->count = cnt;
+        st->fast_owned = true;
+        st->checked_host_cfg = true;
+        if ((cfg & HV_STIMER_CFG_ENABLE) && cnt != 0) {
+            if ((cfg & HV_STIMER_CFG_PERIODIC) && prev_exp != 0 && prev_cfg == cfg && prev_cnt == cnt) {
+                u64 period_ticks = cnt > 500ULL ? cnt : 500ULL;
+                __uint128_t p128 = (__uint128_t)period_ticks * 100ULL;
+                u64 max_p = 0x7FFFFFFFFFFFFFFFULL / 4ULL;
+                u64 period_ns = p128 > max_p ? max_p : (u64)p128;
+                if (prev_exp <= now_ns) {
+                    st->exp_ns = prev_exp;
+                    hv_stimer_deliver_local(st, now_ns, now_cnt);
+                } else if (prev_exp - now_ns <= period_ns) {
+                    st->exp_ns = prev_exp;
+                    st->deadline_cnt = hv_ns_to_deadline_cnt(prev_exp, now_ns, now_cnt);
+                } else {
+                    hv_stimer_arm_local(st);
+                }
+            } else {
+                hv_stimer_arm_local(st);
+            }
+        } else {
+            st->exp_ns = 0;
+            st->deadline_cnt = 0;
+        }
+    }
     vtimer_arm_earliest();
 }
 
@@ -11738,6 +11818,7 @@ void mon_init(void) {
     fp_trap_sync();
     x87_fast_sync();
     hv_drain_host_sync();
+    hv_stimer_adopt_from_host();
     if (c->compat)
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];

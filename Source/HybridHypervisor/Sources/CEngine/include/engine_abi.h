@@ -638,6 +638,10 @@ typedef struct {
     uint64_t hlt_boundary_next_rip;
     // Non-zero when the VM advertises AVX/VEX support (options.tzcntLzcnt); monitor separates views when AVX is disabled.
     uint32_t avx_cap, avx_cap_pad;
+    // Lockless host->EL1 direct-mode Hyper-V STIMER0..3 adoption staging (populated by engine_apic_sync_from_host).
+    uint64_t hv_stimer_adopt_cfg[4];
+    uint64_t hv_stimer_adopt_cnt[4];
+    uint32_t hv_stimer_adopt_mask, hv_stimer_adopt_pad;
 } EngineCtx;
 
 #define MON_FP_RES_X87_BIT    1

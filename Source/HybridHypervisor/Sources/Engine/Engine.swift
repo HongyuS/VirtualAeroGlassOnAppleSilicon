@@ -991,12 +991,15 @@ public final class Engine {
             }
             if requestStop { return .exited(code: exitCode ?? 0) }
         case Int(HC_RDMSR):
-            let v = machine?.readMSR(UInt32(truncatingIfNeeded: c.pointee.req_a.0))
+            let msr = UInt32(truncatingIfNeeded: c.pointee.req_a.0)
+            tally?.rdmsr(msr)
+            let v = machine?.readMSR(msr)
             c.pointee.req_r.0 = v ?? 0
             c.pointee.req_r.1 = v == nil ? 1 : 0
         case Int(HC_WRMSR):
-            let ok =
-                machine?.writeMSR(UInt32(truncatingIfNeeded: c.pointee.req_a.0), value: c.pointee.req_a.1) ?? false
+            let msr = UInt32(truncatingIfNeeded: c.pointee.req_a.0)
+            tally?.wrmsr(msr)
+            let ok = machine?.writeMSR(msr, value: c.pointee.req_a.1) ?? false
             c.pointee.req_r.1 = ok ? 0 : 1
         case Int(HC_CPUID):
             let leaf = UInt32(truncatingIfNeeded: c.pointee.req_a.0)

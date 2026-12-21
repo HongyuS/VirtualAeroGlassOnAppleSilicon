@@ -63,6 +63,13 @@ void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *s, uint64_
         __atomic_store_n(&c->apic_host_auto_eoi[i], 0, __ATOMIC_RELEASE);
     }
     c->hv_stimer_handoff_mask = 0;
+    c->hv_stimer_adopt_mask = s->hv_stimer_mask & 0xFu;
+    if (c->hv_stimer_adopt_mask) {
+        for (int i = 0; i < 4; i++) {
+            c->hv_stimer_adopt_cfg[i] = s->hv_stimer_cfg[i];
+            c->hv_stimer_adopt_cnt[i] = s->hv_stimer_cnt[i];
+        }
+    }
     c->hlt_boundary_next_rip = 0;
     __atomic_store_n(&c->apic_irr_pending, any_irr ? 1 : 0, __ATOMIC_RELEASE);
     if (s->enabled && s->remaining_ns && s->tmict) {
@@ -113,6 +120,14 @@ void engine_ctx_apic_sync_to_host(void *ctx, EngineApicState *s, uint64_t guest_
             s->hv_stimer_cnt[i] = c->hv_stimer_handoff_cnt[i];
         }
         c->hv_stimer_handoff_mask = 0;
+    } else if (c->hv_stimer_adopt_mask) {
+        // Defensive fallback if engine_run() stopped before EL1 consumed adopted STIMERs.
+        s->hv_stimer_mask = c->hv_stimer_adopt_mask;
+        for (int i = 0; i < 4; i++) {
+            s->hv_stimer_cfg[i] = c->hv_stimer_adopt_cfg[i];
+            s->hv_stimer_cnt[i] = c->hv_stimer_adopt_cnt[i];
+        }
+        c->hv_stimer_adopt_mask = 0;
     }
     s->hlt_boundary_next_rip = c->hlt_boundary_next_rip;
     c->hlt_boundary_next_rip = 0;
@@ -209,6 +224,17 @@ void engine_hv_reset_state(void *priv) {
     hv->pending_ref_tsc_msr = 0ULL;
     __atomic_store_n(&hv->part_sync_done_gen, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&hv->part_sync_seq, 0ULL, __ATOMIC_RELEASE);
+}
+
+bool engine_hv_fast_stimer_enabled_priv(void *priv) {
+    if (!priv)
+        return false;
+    HvSharedBlock *hv = (HvSharedBlock *)((uint8_t *)priv + HV_SHARED_OFF);
+    return __atomic_load_n(&hv->magic, __ATOMIC_ACQUIRE) == HV_SHARED_MAGIC &&
+           hv->enabled != 0 &&
+           (__atomic_load_n(&hv->fast_stimer_ctl, __ATOMIC_ACQUIRE) & 1u) != 0 &&
+           (hv->feat_eax & HV_FEAT_SYNTIMERS) != 0 &&
+           (hv->feat_edx & HV_FEAT_STIMER_DIRECT_EDX) != 0;
 }
 
 void engine_hv_get_state(void *priv, uint32_t cpu_index, EngineHyperVState *out) {
