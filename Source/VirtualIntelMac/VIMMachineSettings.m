@@ -47,6 +47,7 @@ static NSString *const kVIMSettingsCategorySound       = @"Sound";
 static NSString *const kVIMSettingsCategoryHardDisk    = @"Hard Disk";
 static NSString *const kVIMSettingsCategoryOptical     = @"CD/DVD";
 static NSString *const kVIMSettingsCategoryBattery     = @"Battery";
+static NSString *const kVIMSettingsCategorySecurity    = @"Security";
 static NSString *const kVIMSettingsCategoryFileSharing = @"File Sharing";
 static NSString *const kVIMSettingsCategoryRemoteLogin = @"Remote Login";
 static NSString *const kVIMSettingsCategoryClipboard   = @"Clipboard";
@@ -698,6 +699,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         kVIMSettingsCategorySound:@[@"AudioInputDevice",@"AudioOutputDevice"],
         kVIMSettingsCategoryHardDisk:@[@"DiskGiB"],
         kVIMSettingsCategoryOptical:@[@"OpticalMedia",@"AdditionalMedia"],
+        kVIMSettingsCategorySecurity:@[@"TPMEnabled"],
     };
     for(NSString *key in paneKeys[[self resolvedCategory]])
         if([keys containsObject:key]){[self render];return;}
@@ -1481,6 +1483,113 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSTextField *description=VIMText(VIMLocalized(@"settings.battery.description", @"Mirrors this Mac’s battery and AC status to the VM. Applies after restart."),NO);
         NSStackView *column=VIMColumn(@[passPower,description]);
         [description.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        return column;
+    }
+    if([category isEqual:kVIMSettingsCategorySecurity]) {
+        NSString *firmware=VIMWindowsFirmwareSource(self.machine.guest,c);
+        BOOL isUEFI=[firmware isEqual:@"ovmf-x64"];
+        VIMWindowsCapabilities winCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
+        BOOL tpmEffective=VIMWindowsTPMEnabled(self.machine.guest,c);
+        BOOL tpmInitialized=self.machine.hasInitializedTPMState;
+        BOOL running=[VIMSession isRunningMachine:self.machine];
+        BOOL busy=running||[VIMDiskMaintenance isMaintainingPackage:self.machine.URL]||[VIMSnapshotManager isBusyForPackage:self.machine.URL]||[VIMLibraryViewController isMovingPackageURL:self.machine.URL];
+
+        NSTextField *firmwareValue=[NSTextField labelWithString:isUEFI
+            ?VIMLocalized(@"settings.security.firmware.uefi", @"UEFI")
+            :VIMLocalized(@"settings.security.firmware.bios", @"BIOS")];
+        firmwareValue.font=[NSFont systemFontOfSize:13];
+        firmwareValue.textColor=NSColor.labelColor;
+
+        NSButton *tpmCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.security.enable-tpm", @"Enable virtual TPM 2.0") target:self action:@selector(windowsTPMChanged:)];
+        tpmCheck.identifier=@"TPMEnabled";
+        tpmCheck.state=tpmEffective?NSControlStateValueOn:NSControlStateValueOff;
+        BOOL tpmLockedForWin11=(isUEFI&&winCaps.requiresTPM2&&tpmEffective);
+        BOOL tpmToggleable=(isUEFI&&winCaps.supportsTPM2&&!tpmLockedForWin11&&!busy);
+        tpmCheck.enabled=tpmToggleable;
+        self.fields[@"TPMEnabled"]=tpmCheck;
+
+        NSString *tpmHintCopy=nil;
+        if(!isUEFI||!winCaps.supportsTPM2) {
+            tpmHintCopy=VIMLocalized(@"settings.security.tpm-requires-uefi", @"Virtual TPM 2.0 requires 64-bit UEFI firmware.");
+        } else if(tpmLockedForWin11) {
+            tpmHintCopy=VIMLocalized(@"settings.security.tpm-required-win11", @"Required by Windows 11. Stored privately inside this virtual machine bundle (no macOS Keychain items).");
+        } else if(running) {
+            tpmHintCopy=VIMLocalized(@"settings.security.tpm-stop-to-change", @"Shut down this virtual machine to change or reset the virtual TPM. Stored inside this VM bundle (no Keychain items).");
+        } else {
+            tpmHintCopy=VIMLocalized(@"settings.security.tpm-bundle-note", @"Stored privately inside this virtual machine bundle (no macOS Keychain items). Applies on next start.");
+        }
+        NSTextField *tpmHint=VIMText(tpmHintCopy,NO);
+        tpmHint.font=[NSFont systemFontOfSize:11];
+        [tpmHint.widthAnchor constraintEqualToConstant:275].active=YES;
+
+        NSMutableArray<NSView *> *tpmControls=[NSMutableArray arrayWithObjects:tpmCheck,tpmHint,nil];
+        if(tpmEffective||tpmInitialized) {
+            NSString *tpmStatusText=tpmInitialized
+                ?VIMLocalized(@"settings.security.tpm-status.initialized", @"Initialized")
+                :VIMLocalized(@"settings.security.tpm-status.not-initialized", @"Not initialized (creates on next start)");
+            NSImageView *tpmStatusIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:tpmInitialized?@"checkmark.circle.fill":@"info.circle" accessibilityDescription:nil]];
+            tpmStatusIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium];
+            tpmStatusIcon.contentTintColor=tpmInitialized?NSColor.systemGreenColor:NSColor.secondaryLabelColor;
+            tpmStatusIcon.translatesAutoresizingMaskIntoConstraints=NO;
+            [tpmStatusIcon.widthAnchor constraintEqualToConstant:15].active=YES;
+            [tpmStatusIcon.heightAnchor constraintEqualToConstant:15].active=YES;
+            NSTextField *tpmStatusLabel=VIMText(tpmStatusText,NO);
+            tpmStatusLabel.font=[NSFont systemFontOfSize:12];
+            tpmStatusLabel.textColor=NSColor.labelColor;
+            NSStackView *tpmStatusRow=[NSStackView stackViewWithViews:@[tpmStatusIcon,tpmStatusLabel]];
+            tpmStatusRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+            tpmStatusRow.alignment=NSLayoutAttributeCenterY;
+            tpmStatusRow.spacing=6;
+
+            NSButton *resetTPM=[self button:VIMLocalized(@"settings.security.reset-tpm.button", @"Reset TPM…") action:@selector(resetTPMStateAction:)];
+            resetTPM.enabled=!busy&&tpmInitialized;
+            if(running)resetTPM.toolTip=VIMLocalized(@"settings.security.reset-tpm.tooltip-running", @"Shut down this virtual machine before resetting the virtual TPM.");
+            else if(!tpmInitialized)resetTPM.toolTip=VIMLocalized(@"settings.security.reset-tpm.tooltip-empty", @"No virtual TPM state is stored yet.");
+            else resetTPM.toolTip=VIMLocalized(@"settings.security.reset-tpm.tooltip", @"Erase stored virtual TPM 2.0 keys and NVRAM state.");
+
+            [tpmControls addObject:tpmStatusRow];
+            [tpmControls addObject:resetTPM];
+        }
+        NSStackView *tpmColumn=VIMColumn(tpmControls);
+        tpmColumn.spacing=6;
+
+        NSGridView *grid=[NSGridView gridViewWithViews:@[
+            @[[NSTextField labelWithString:VIMLocalized(@"settings.security.firmware-label", @"Firmware:")],firmwareValue],
+            @[[NSTextField labelWithString:VIMLocalized(@"settings.security.tpm-label", @"TPM 2.0:")],tpmColumn],
+        ]];
+        grid.columnSpacing=12;grid.rowSpacing=14;
+        [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
+        [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
+
+        NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
+        NSTextField *sbTitle=VIMText(VIMLocalized(@"settings.security.secure-boot.title", @"UEFI Secure Boot"),YES);
+        NSImageView *sbIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"lock.shield" accessibilityDescription:nil]];
+        sbIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
+        sbIcon.contentTintColor=NSColor.secondaryLabelColor;
+        sbIcon.translatesAutoresizingMaskIntoConstraints=NO;
+        [sbIcon.widthAnchor constraintEqualToConstant:16].active=YES;
+        [sbIcon.heightAnchor constraintEqualToConstant:16].active=YES;
+        NSTextField *sbStatus=VIMText(isUEFI
+            ?VIMLocalized(@"settings.security.secure-boot.supported-off", @"Supported (Off)")
+            :VIMLocalized(@"settings.security.secure-boot.unavailable-bios", @"Unavailable (requires UEFI firmware)"),NO);
+        sbStatus.font=[NSFont systemFontOfSize:12];
+        sbStatus.textColor=NSColor.labelColor;
+        NSStackView *sbStatusRow=[NSStackView stackViewWithViews:@[sbIcon,sbStatus]];
+        sbStatusRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+        sbStatusRow.alignment=NSLayoutAttributeCenterY;
+        sbStatusRow.spacing=6;
+        NSTextField *sbNote=VIMText(isUEFI
+            ?VIMLocalized(@"settings.security.secure-boot.note", @"UEFI Secure Boot is supported so Windows 11 installs normally, and stays off by default so Virtual Aero Glass’s self-signed GPU and Shared Folders drivers can load.")
+            :VIMLocalized(@"settings.security.secure-boot.bios-note", @"UEFI Secure Boot is only available for virtual machines configured with 64-bit UEFI firmware."),NO);
+        sbNote.font=[NSFont systemFontOfSize:11.5];
+        NSStackView *sbSection=VIMColumn(@[sbTitle,sbStatusRow,sbNote]);
+        sbSection.spacing=6;
+        [sbNote.widthAnchor constraintEqualToAnchor:sbSection.widthAnchor].active=YES;
+
+        NSStackView *column=VIMColumn(@[grid,divider,sbSection]);
+        column.spacing=12;
+        [divider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+        [sbSection.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         return column;
     }
     NSString *file=[self.machine.configuration[@"Disk"] lastPathComponent]?:@"System.qcow2";
@@ -2477,9 +2586,20 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         return self.machine.windowsGuest?
             @[kVIMSettingsCategoryFileSharing,kVIMSettingsCategoryClipboard]:
             @[kVIMSettingsCategoryFileSharing,kVIMSettingsCategoryRemoteLogin,kVIMSettingsCategoryClipboard];
-    return (VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&VIMHostHasInternalBattery())?
-        @[kVIMSettingsCategoryCPUMemory,kVIMSettingsCategoryGraphics,kVIMSettingsCategoryInput,kVIMSettingsCategoryNetwork,kVIMSettingsCategorySound,kVIMSettingsCategoryHardDisk,kVIMSettingsCategoryOptical,kVIMSettingsCategoryBattery]:
-        @[kVIMSettingsCategoryCPUMemory,kVIMSettingsCategoryGraphics,kVIMSettingsCategoryInput,kVIMSettingsCategoryNetwork,kVIMSettingsCategorySound,kVIMSettingsCategoryHardDisk,kVIMSettingsCategoryOptical];
+    NSMutableArray<NSString *> *cats=[NSMutableArray arrayWithArray:@[
+        kVIMSettingsCategoryCPUMemory,
+        kVIMSettingsCategoryGraphics,
+        kVIMSettingsCategoryInput,
+        kVIMSettingsCategoryNetwork,
+        kVIMSettingsCategorySound,
+        kVIMSettingsCategoryHardDisk,
+        kVIMSettingsCategoryOptical,
+    ]];
+    if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&VIMHostHasInternalBattery())
+        [cats addObject:kVIMSettingsCategoryBattery];
+    if(self.machine.windowsGuest)
+        [cats addObject:kVIMSettingsCategorySecurity];
+    return [cats copy];
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
     if(tableView==self.sharedFoldersTable)return (NSInteger)self.sharedFoldersItems.count;
@@ -2589,14 +2709,15 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSArray *categories=self.sidebar.categories;
     if(row<0||row>=(NSInteger)categories.count)return nil;
     NSTableCellView *cell=[NSTableCellView new];NSString *title=categories[row];
-    NSString *symbol=@{kVIMSettingsCategoryCPUMemory:@"cpu",kVIMSettingsCategoryGraphics:@"display",kVIMSettingsCategorySound:@"speaker.wave.2",kVIMSettingsCategoryNetwork:@"network",kVIMSettingsCategoryHardDisk:@"internaldrive",kVIMSettingsCategoryInput:@"keyboard",kVIMSettingsCategoryFileSharing:@"folder",kVIMSettingsCategoryRemoteLogin:@"terminal",kVIMSettingsCategoryOptical:@"opticaldisc",kVIMSettingsCategoryBattery:@"battery.100",kVIMSettingsCategoryClipboard:@"doc.on.clipboard"}[title];
+    NSString *symbol=@{kVIMSettingsCategoryCPUMemory:@"cpu",kVIMSettingsCategoryGraphics:@"display",kVIMSettingsCategorySound:@"speaker.wave.2",kVIMSettingsCategoryNetwork:@"network",kVIMSettingsCategoryHardDisk:@"internaldrive",kVIMSettingsCategoryInput:@"keyboard",kVIMSettingsCategoryFileSharing:@"folder",kVIMSettingsCategoryRemoteLogin:@"terminal",kVIMSettingsCategoryOptical:@"opticaldisc",kVIMSettingsCategoryBattery:@"battery.100",kVIMSettingsCategorySecurity:@"lock.shield",kVIMSettingsCategoryClipboard:@"doc.on.clipboard"}[title];
     NSColor *color=@{kVIMSettingsCategoryCPUMemory:NSColor.systemBlueColor,kVIMSettingsCategoryGraphics:NSColor.systemIndigoColor,
         kVIMSettingsCategorySound:NSColor.systemPinkColor,kVIMSettingsCategoryNetwork:NSColor.systemBlueColor,
         kVIMSettingsCategoryHardDisk:NSColor.systemGrayColor,kVIMSettingsCategoryInput:NSColor.darkGrayColor,
         kVIMSettingsCategoryFileSharing:NSColor.systemBlueColor,kVIMSettingsCategoryRemoteLogin:NSColor.darkGrayColor,kVIMSettingsCategoryClipboard:NSColor.systemOrangeColor,
-        kVIMSettingsCategoryOptical:NSColor.systemTealColor,kVIMSettingsCategoryBattery:NSColor.systemGreenColor}[title]?:NSColor.systemBlueColor;
+        kVIMSettingsCategoryOptical:NSColor.systemTealColor,kVIMSettingsCategoryBattery:NSColor.systemGreenColor,kVIMSettingsCategorySecurity:NSColor.systemBlueColor}[title]?:NSColor.systemBlueColor;
     NSView *icon=[[VIMSettingsIcon alloc] initWithSymbol:symbol color:color glyphSize:[title isEqual:kVIMSettingsCategoryClipboard]?16:20];
-    NSTextField *label=[NSTextField labelWithString:VIMLocalizedLabel(title)];label.font=[NSFont systemFontOfSize:13];
+    NSString *displayTitle=[title isEqual:kVIMSettingsCategorySecurity]?VIMLocalized(@"category.security", @"Security"):VIMLocalizedLabel(title);
+    NSTextField *label=[NSTextField labelWithString:displayTitle];label.font=[NSFont systemFontOfSize:13];
     icon.translatesAutoresizingMaskIntoConstraints=NO;label.translatesAutoresizingMaskIntoConstraints=NO;[cell addSubview:icon];[cell addSubview:label];
     [NSLayoutConstraint activateConstraints:@[[icon.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:8],[icon.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],[icon.widthAnchor constraintEqualToConstant:32],[icon.heightAnchor constraintEqualToConstant:32],
         [label.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:8],[label.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],[label.trailingAnchor constraintLessThanOrEqualToAnchor:cell.trailingAnchor constant:-8]]];
@@ -2862,6 +2983,39 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSNumber *vram=sender.selectedItem.representedObject;
     if(![vram isKindOfClass:NSNumber.class])return;
     [self commitSettings:@{@"WindowsVRAMMiB":vram}];
+}
+- (void)windowsTPMChanged:(NSButton *)sender {
+    if([VIMSession isRunningMachine:self.machine]) {
+        self.feedback.stringValue=VIMLocalized(@"settings.security.tpm-stop-before-change", @"Shut down this virtual machine before changing the virtual TPM setting.");
+        [self render];
+        return;
+    }
+    if([self commitSettings:@{@"TPMEnabled":@(sender.state==NSControlStateValueOn)}]) {
+        [self render];
+    }
+}
+- (void)resetTPMStateAction:(id)sender {
+    (void)sender;
+    if([VIMSession isRunningMachine:self.machine]) {
+        self.feedback.stringValue=VIMLocalized(@"settings.security.reset-tpm.stop-first", @"Shut down this virtual machine before resetting its virtual TPM.");
+        return;
+    }
+    NSAlert *alert=[NSAlert new];
+    alert.alertStyle=NSAlertStyleWarning;
+    alert.messageText=VIMLocalized(@"settings.security.reset-tpm.confirm-title", @"Reset virtual TPM 2.0?");
+    alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"settings.security.reset-tpm.confirm-detail", @"Resetting the virtual TPM for “%@” permanently erases stored TPM keys and Windows Hello credentials.\n\nIf BitLocker is enabled inside Windows, you will need your BitLocker recovery key to unlock the drive."),self.machine.name];
+    NSButton *confirm=[alert addButtonWithTitle:VIMLocalized(@"settings.security.reset-tpm.confirm-action", @"Reset TPM")];
+    confirm.hasDestructiveAction=YES;
+    [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+    __weak typeof(self) weakSelf=self;
+    VIMPresentAlert(alert,self.window,^(NSModalResponse response){
+        if(response!=NSAlertFirstButtonReturn)return;
+        NSError *resetError=nil;
+        if(![weakSelf.machine resetTPMState:&resetError]) {
+            VIMPresentError(resetError?:[NSError errorWithDomain:@"VirtualIntelMac.Security" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"settings.security.reset-tpm.failed", @"Could not reset the virtual TPM state.")}],weakSelf.window);
+        }
+        [weakSelf render];
+    });
 }
 - (void)sharedFolderBackendChanged:(NSPopUpButton *)sender {
     NSString *backend=sender.selectedItem.representedObject;

@@ -33399,42 +33399,6 @@
         }
       }
     },
-    "creation.win11-unavailable.title" : {
-      "comment" : "VIMNewMachineWindow.m: Alert title when dropping a Windows 11 ISO",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Windows 11 Is Not Yet Supported"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "暂不支持Windows 11"
-          }
-        }
-      }
-    },
-    "creation.win11-unavailable.detail" : {
-      "comment" : "VIMNewMachineWindow.m: Alert detail when dropping a Windows 11 ISO",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Detected %@.\n\nNative, unmodified Windows 11 installers require TPM 2.0 and Secure Boot certificates, which are not yet supported in Virtual Aero Glass."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已识别镜像：%@。\n\n原生未修改的Windows 11安装镜像需要TPM 2.0与安全启动证书，当前版本的Virtual Aero Glass尚未支持。"
-          }
-        }
-      }
-    },
     "creation.unsupported-wizard-iso" : {
       "comment" : "VIMNewMachineWindow.m: Alert detail when dropping an ISO outside wizard choices",
       "extractionState" : "manual",
@@ -33873,13 +33837,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Not yet supported. Unmodified Windows 11 installation ISOs require TPM 2.0 and Secure Boot certificates, which are not available yet."
+            "value" : "Latest Windows release (24H2/26H2 x64) with UEFI, virtual TPM 2.0, native 200% Retina, adaptive refresh rate, and D3D9–11 acceleration."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂不支持。原生未修改的Windows 11安装镜像需要TPM 2.0与安全启动证书，当前版本尚未支持。"
+            "value" : "最新Windows版本（24H2/26H2 x64），内置UEFI、虚拟TPM 2.0、原生200% Retina、自适应刷新率与D3D9–11硬件加速。"
           }
         }
       }
@@ -33890,13 +33854,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Planned (WDDM 2.2+ · D3D9–11)"
+            "value" : "WDDM 2.2 · D3D9–11 (Metal 3)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "计划支持（WDDM 2.2+ · D3D9–11）"
+            "value" : "WDDM 2.2 · D3D9–11（Metal 3）"
           }
         }
       }
@@ -33907,13 +33871,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Planned (200% Retina)"
+            "value" : "200% Retina on by default · Adaptive Hz"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "计划支持（200% Retina）"
+            "value" : "默认开启200% Retina · 自适应刷新率"
           }
         }
       }
@@ -33924,13 +33888,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Requires UEFI + TPM 2.0 + Secure Boot"
+            "value" : "UEFI + Virtual TPM 2.0"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要UEFI + TPM 2.0 + 安全启动证书"
+            "value" : "UEFI + 虚拟TPM 2.0"
           }
         }
       }
@@ -36372,13 +36336,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "NT %@ · %@ · %@"
+            "value" : "%@ · %@ · %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "NT %@ · %@ · %@"
+            "value" : "%@ · %@ · %@"
           }
         }
       }
@@ -37603,6 +37567,744 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "选择包含Windows 7 SP1更新（.msu）文件的文件夹。"
+          }
+        }
+      }
+    },
+    "category.security" : {
+      "comment" : "VIMMachineSettings.m: Security hardware category label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Security"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安全"
+          }
+        }
+      }
+    },
+    "creation.label.security" : {
+      "comment" : "VIMNewMachineWindow.m: Security row label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Security"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "安全"
+          }
+        }
+      }
+    },
+    "creation.tpm.required-win11-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Win11 required TPM tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Required by Windows 11. Stored privately inside the virtual machine bundle (no Keychain items)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 11必需。状态独立保存于虚拟机包内（不写入macOS钥匙串）。"
+          }
+        }
+      }
+    },
+    "creation.tpm.requires-uefi-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: TPM requires UEFI tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual TPM 2.0 requires UEFI firmware."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟TPM 2.0需要UEFI固件。"
+          }
+        }
+      }
+    },
+    "creation.tpm.tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Optional TPM tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Attach a virtual TPM 2.0 security chip stored privately inside the virtual machine bundle."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加虚拟TPM 2.0安全芯片，状态独立保存于虚拟机包内（不写入钥匙串）。"
+          }
+        }
+      }
+    },
+    "creation.uefi.required-win11-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Win11 required UEFI tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Required by Windows 11."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 11必需。"
+          }
+        }
+      }
+    },
+    "creation.windows-tpm-required" : {
+      "comment" : "VIMNewMachineWindow.m: Required TPM checkbox title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual TPM 2.0 (Required)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟TPM 2.0（必需）"
+          }
+        }
+      }
+    },
+    "creation.windows-tpm-short" : {
+      "comment" : "VIMNewMachineWindow.m: TPM checkbox title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual TPM 2.0"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟TPM 2.0"
+          }
+        }
+      }
+    },
+    "creation.windows-uefi-required" : {
+      "comment" : "VIMNewMachineWindow.m: Required UEFI checkbox title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI (Required)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI（必需）"
+          }
+        }
+      }
+    },
+    "session.swtpm-launch-failed" : {
+      "comment" : "VIMSession.m: swtpm launch error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not start the virtual TPM 2.0 helper: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法启动虚拟TPM 2.0辅助进程：%@"
+          }
+        }
+      }
+    },
+    "session.swtpm-not-found" : {
+      "comment" : "VIMSession.m: swtpm binary missing error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual TPM 2.0 helper (swtpm) was not found in this Virtual Aero Glass build."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此Virtual Aero Glass版本中未找到虚拟TPM 2.0辅助程序（swtpm）。"
+          }
+        }
+      }
+    },
+    "session.swtpm-not-ready" : {
+      "comment" : "VIMSession.m: swtpm readiness timeout/exit error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual TPM 2.0 failed to initialize (%@)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟TPM 2.0初始化失败（%@）。"
+          }
+        }
+      }
+    },
+    "session.swtpm-socket-invalid" : {
+      "comment" : "VIMSession.m: invalid swtpm socket path error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not create a valid virtual TPM control socket path."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法创建有效的虚拟TPM控制套接字路径。"
+          }
+        }
+      }
+    },
+    "session.swtpm-state-dir-failed" : {
+      "comment" : "VIMSession.m: swtpm state dir creation error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not prepare the virtual TPM directory: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法准备虚拟TPM状态目录：%@"
+          }
+        }
+      }
+    },
+    "session.swtpm-state-dir-unsafe" : {
+      "comment" : "VIMSession.m: swtpm state dir permission error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The virtual TPM directory must be a private folder owned by your Mac account."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟TPM状态目录必须为当前Mac账户专属的私有文件夹。"
+          }
+        }
+      }
+    },
+    "settings.security.enable-tpm" : {
+      "comment" : "VIMMachineSettings.m: Enable TPM checkbox",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable virtual TPM 2.0"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用虚拟TPM 2.0"
+          }
+        }
+      }
+    },
+    "settings.security.firmware-label" : {
+      "comment" : "VIMMachineSettings.m: Firmware form label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Firmware:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "固件："
+          }
+        }
+      }
+    },
+    "settings.security.firmware.bios" : {
+      "comment" : "VIMMachineSettings.m: BIOS firmware value",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BIOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BIOS"
+          }
+        }
+      }
+    },
+    "settings.security.firmware.uefi" : {
+      "comment" : "VIMMachineSettings.m: UEFI firmware value",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI"
+          }
+        }
+      }
+    },
+    "settings.security.reset-tpm.button" : {
+      "comment" : "VIMMachineSettings.m: Reset TPM button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reset TPM…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重置TPM…"
+          }
+        }
+      }
+    },
+    "settings.security.reset-tpm.confirm-action" : {
+      "comment" : "VIMMachineSettings.m: Reset TPM destructive action button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reset TPM"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重置TPM"
+          }
+        }
+      }
+    },
+    "settings.security.reset-tpm.confirm-detail" : {
+      "comment" : "VIMMachineSettings.m: Reset TPM confirmation detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resetting the virtual TPM for “%@” permanently erases stored TPM keys and Windows Hello credentials.\n\nIf BitLocker is enabled inside Windows, you will need your BitLocker recovery key to unlock the drive."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重置“%@”的虚拟TPM将永久清除已保存的TPM密钥与Windows Hello凭据。\n\n若Windows内已启用BitLocker，你需要使用BitLocker恢复密钥才能解锁驱动器。"
+          }
+        }
+      }
+    },
+    "settings.security.reset-tpm.confirm-title" : {
+      "comment" : "VIMMachineSettings.m: Reset TPM confirmation title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reset virtual TPM 2.0?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要重置虚拟TPM 2.0吗？"
+          }
+        }
+      }
+    },
+    "settings.security.reset-tpm.failed" : {
+      "comment" : "VIMMachineSettings.m: Reset TPM generic error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not reset the virtual TPM state."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法重置虚拟TPM状态。"
+          }
+        }
+      }
+    },
+    "settings.security.reset-tpm.stop-first" : {
+      "comment" : "VIMMachineSettings.m: Reset TPM while running notice",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down this virtual machine before resetting its virtual TPM."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先关闭此虚拟机，再重置其虚拟TPM。"
+          }
+        }
+      }
+    },
+    "settings.security.reset-tpm.tooltip" : {
+      "comment" : "VIMMachineSettings.m: Reset TPM tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erase stored virtual TPM 2.0 keys and NVRAM state."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除已保存的虚拟TPM 2.0密钥与NVRAM状态。"
+          }
+        }
+      }
+    },
+    "settings.security.reset-tpm.tooltip-empty" : {
+      "comment" : "VIMMachineSettings.m: Reset TPM empty tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No virtual TPM state is stored yet."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚未生成虚拟TPM状态文件。"
+          }
+        }
+      }
+    },
+    "settings.security.reset-tpm.tooltip-running" : {
+      "comment" : "VIMMachineSettings.m: Reset TPM running tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down this virtual machine before resetting the virtual TPM."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先关闭此虚拟机，再重置虚拟TPM。"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.bios-note" : {
+      "comment" : "VIMMachineSettings.m: Secure Boot BIOS note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI Secure Boot is only available for virtual machines configured with 64-bit UEFI firmware."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI安全启动仅适用于配置为64位UEFI固件的虚拟机。"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.note" : {
+      "comment" : "VIMMachineSettings.m: Honest Secure Boot explanation",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI Secure Boot is supported so Windows 11 installs normally, and stays off by default so Virtual Aero Glass’s self-signed GPU and Shared Folders drivers can load."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已支持UEFI安全启动以满足Windows 11安装要求；默认保持关闭，以便加载Virtual Aero Glass的自签名显卡与共享文件夹驱动。"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.supported-off" : {
+      "comment" : "VIMMachineSettings.m: Secure Boot supported-off status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supported (Off)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已支持（关闭）"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.title" : {
+      "comment" : "VIMMachineSettings.m: Secure Boot section heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI Secure Boot"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI安全启动"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.unavailable-bios" : {
+      "comment" : "VIMMachineSettings.m: Secure Boot unavailable on BIOS",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unavailable (requires UEFI firmware)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不可用（需要UEFI固件）"
+          }
+        }
+      }
+    },
+    "settings.security.tpm-bundle-note" : {
+      "comment" : "VIMMachineSettings.m: TPM bundle-local storage note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stored privately inside this virtual machine bundle (no macOS Keychain items). Applies on next start."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "状态独立保存于此虚拟机包内（不写入macOS钥匙串）。下次启动时生效。"
+          }
+        }
+      }
+    },
+    "settings.security.tpm-label" : {
+      "comment" : "VIMMachineSettings.m: TPM 2.0 form label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TPM 2.0:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TPM 2.0："
+          }
+        }
+      }
+    },
+    "settings.security.tpm-required-win11" : {
+      "comment" : "VIMMachineSettings.m: TPM required for Win11 note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Required by Windows 11. Stored privately inside this virtual machine bundle (no macOS Keychain items)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 11必需。状态独立保存于此虚拟机包内（不写入macOS钥匙串）。"
+          }
+        }
+      }
+    },
+    "settings.security.tpm-requires-uefi" : {
+      "comment" : "VIMMachineSettings.m: TPM requires UEFI note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual TPM 2.0 requires 64-bit UEFI firmware."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟TPM 2.0需要64位UEFI固件。"
+          }
+        }
+      }
+    },
+    "settings.security.tpm-status.initialized" : {
+      "comment" : "VIMMachineSettings.m: TPM initialized status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Initialized"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已初始化"
+          }
+        }
+      }
+    },
+    "settings.security.tpm-status.not-initialized" : {
+      "comment" : "VIMMachineSettings.m: TPM not initialized status",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not initialized (creates on next start)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未初始化（将在下次启动时创建）"
+          }
+        }
+      }
+    },
+    "settings.security.tpm-stop-before-change" : {
+      "comment" : "VIMMachineSettings.m: Stop VM before changing TPM",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down this virtual machine before changing the virtual TPM setting."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先关闭此虚拟机，再更改虚拟TPM设置。"
+          }
+        }
+      }
+    },
+    "settings.security.tpm-stop-to-change" : {
+      "comment" : "VIMMachineSettings.m: TPM running notice",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down this virtual machine to change or reset the virtual TPM. Stored inside this VM bundle (no Keychain items)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先关闭此虚拟机以更改或重置虚拟TPM。状态保存于此虚拟机包内（不写入钥匙串）。"
           }
         }
       }
