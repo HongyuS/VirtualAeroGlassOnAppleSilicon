@@ -1843,6 +1843,28 @@ static void hvdbt_put_state(CPUState *cs)
                 uint32_t cur = apic_get_current_count(apic);
                 as.remaining_ns = cur ? ((uint64_t)cur << apic->count_shift) : 0;
             }
+            /* Adopt direct-mode Hyper-V synthetic timers into EL1 so routine
+             * boundary round-trips keep EL1 ownership without BQL MSR churn. */
+            {
+                X86CPU *x86_cpu = X86_CPU(cs);
+                if (hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_STIMER) &&
+                    hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_STIMER_DIRECT) &&
+                    engine_hv_fast_stimer_enabled(HV(cs)->engine)) {
+                    const uint64_t direct_mode = 1ULL << 12; /* HV_STIMER_CFG_DIRECT_MODE */
+                    for (int i = 0; i < HV_STIMER_COUNT; i++) {
+                        uint64_t scfg = env->msr_hv_stimer_config[i];
+                        if (scfg & direct_mode) {
+                            as.hv_stimer_cfg[i] = scfg;
+                            as.hv_stimer_cnt[i] = env->msr_hv_stimer_count[i];
+                            as.hv_stimer_mask |= (1u << i);
+                            x86_hv_synic_msr_write_bql(
+                                x86_cpu,
+                                HV_X64_MSR_STIMER0_CONFIG + (uint32_t)i * 2u,
+                                0);
+                        }
+                    }
+                }
+            }
             /* Clear CPU_INTERRUPT_HARD if no legacy 8259 PIC ExtINT is pending. */
             apic_poll_irq(apic);
             HV(cs)->in_engine_apic = true;
