@@ -129,7 +129,6 @@ void tr_ymm_cache_flush_dirty(void) {
         if (ymm_cache[s].xreg >= YMM_PINNED && ymm_cache[s].dirty)
             ymm_cache_store_slot(s);
     ymm_dirty_run_cnt = 0;
-    ymm_killed_dirty_mask = 0;
 }
 
 void tr_ymm_cache_flush_and_drop(void) {
@@ -343,8 +342,10 @@ void tr_sha256_cache_before_insn(const Insn *in) {
         case OP_PREFETCH:
             return;
         case OP_SSE:
-            // MMX ops use v28/v29 as scratch.
-            if ((in->sub < 3 && in->pfx == 0) || (in->sub == 0 && in->opc == 0x77)) {
+            // MMX ops, gf2p8affineinvqb (sub=4, opc=0xCF), and PCMP*STR* (sub=5, writes xmm0 / SVC)
+            // may clobber v28/v29 or implicit xmm0 state.
+            if ((in->sub < 3 && in->pfx == 0) || (in->sub == 0 && in->opc == 0x77) ||
+                (in->sub == 4 && in->opc == 0xCF) || in->sub == 5) {
                 tr_sha256_cache_invalidate();
                 return;
             }
@@ -4632,7 +4633,8 @@ static void emit_gf2p8inv_lane(int dst, int src, int idx_tmp) {
 }
 
 static void emit_gf2p8affineinv_sse(int d, int s, u8 imm8) {
-    tr_mmx_cached_reg = -1; // V_VA (28) / V_VB (29) aliases MMX scratch
+    tr_mmx_cached_reg = -1; // V_VA (28) / V_VB (29) aliases MMX and SHA-256 cache scratch
+    tr_sha256_cache_invalidate();
     emit_gf2p8inv_lane(V_VA, d, V_VB);
     emit_gf2p8affine_lane(d, V_VA, s, imm8);
 }

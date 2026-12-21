@@ -433,8 +433,32 @@ final class HvfSha256FusionTest {
         c += [0x0F, 0x38, 0xCB, 0x14, 0x25] + u32LE(UInt32(dataGPA + 0x5A0))
         c += movdqaStoreAbs(2, dataGPA + 0x660)
 
-        // Exit Phase 1 (correctness)
+        // Edge 8: gf2p8affineinvqb between sha256rnds2 ops must invalidate v28/v29 cache
+        c += movdqaLoadAbs(0, dataGPA + 0x580)
+        c += movdqaLoadAbs(2, dataGPA + 0x590)
+        c += movdqaLoadAbs(3, dataGPA + 0x5A0)
+        c += movdqaLoadAbs(5, dataGPA + 0x5B0)
+        c += movdqaLoadAbs(6, dataGPA + 0x590)
+        c += sha256rnds2RR(2, 3)
+        c += [0x66, 0x0F, 0x3A, 0xCF, 0xEE, 0x00] // gf2p8affineinvqb xmm5, xmm6, 0x00
+        c += sha256rnds2RR(3, 2)
+        c += movdqaStoreAbs(3, dataGPA + 0x670)
+
+        // Edge 9: pcmpistrm writes implicit xmm0 and must invalidate cached state when abef/cdgh == 0
+        c += movdqaLoadAbs(0, dataGPA + 0x580)
+        c += movdqaLoadAbs(3, dataGPA + 0x5A0)
+        c += movdqaLoadAbs(5, dataGPA + 0x5B0)
+        c += movdqaLoadAbs(6, dataGPA + 0x5B0)
+        c += sha256rnds2RR(0, 3)
+        c += [0x66, 0x0F, 0x3A, 0x62, 0xEE, 0x00] // pcmpistrm xmm5, xmm6, 0x00 (writes xmm0)
+        c += sha256rnds2RR(3, 0)
+        c += movdqaStoreAbs(3, dataGPA + 0x680)
+
+        // Exit Phase 1 (correctness); on resume, jump cleanly to Phase 2 at 0x9800.
         c += [0xB0, 0x00, 0xE6, 0xF4]
+        let jmpBenchDisp = Int32(0x9800 - (Int(codeGPA) + c.count + 5))
+        c += [0xE9] + u32LE(UInt32(bitPattern: jmpBenchDisp))
+        precondition(c.count <= 0x800, "Phase 1 code overflowed into 0x9800 (\(c.count) bytes)")
         writeBytes(codeGPA, c)
 
         // Phase 2 (throughput bench at 0x9800): hash 64 KiB buffer 1024 times = 64 MiB via mode 0 (7z.dll pattern)
@@ -582,6 +606,10 @@ final class HvfSha256FusionTest {
         let wantAliasSelf = Self.refSha256Rnds2(vd: vCd, vs: vCd, wk0: vWk[0], wk1: vWk[1])
         let wantAliasVd0  = Self.refSha256Rnds2(vd: vWk, vs: vAb, wk0: vWk[0], wk1: vWk[1])
         let wantAliasVs0  = Self.refSha256Rnds2(vd: vCd, vs: vWk, wk0: vWk[0], wk1: vWk[1])
+        let wantEdge8     = Self.refSha256Rnds2(vd: vAb, vs: r1, wk0: vWk[0], wk1: vWk[1])
+        // pcmpistrm xmm5, xmm6, 0x00 with equal non-zero bytes in xmm5==xmm6==vAdd sets low 16 bits = 0xFFFF in xmm0
+        let pcmpMaskXmm0: [UInt32] = [0x0000FFFF, 0, 0, 0]
+        let wantEdge9     = Self.refSha256Rnds2(vd: vAb, vs: pcmpMaskXmm0, wk0: pcmpMaskXmm0[0], wk1: pcmpMaskXmm0[1])
 
         func checkVec(_ name: String, _ gpa: UInt64, _ want: [UInt32]) {
             let got = loadVec4(gpa)
@@ -603,22 +631,23 @@ final class HvfSha256FusionTest {
         checkVec("Edge5 vd==0 aliasing", dataGPA + 0x640, wantAliasVd0)
         checkVec("Edge6 vs==0 aliasing", dataGPA + 0x650, wantAliasVs0)
         checkVec("Edge7 memory operand", dataGPA + 0x660, r1)
+        checkVec("Edge8 gf2p8affineinvqb invalidation", dataGPA + 0x670, wantEdge8)
+        checkVec("Edge9 pcmpistrm xmm0 invalidation", dataGPA + 0x680, wantEdge9)
         guard ok else { return 3 }
 
-        // Phase 2: 64 MiB SHA-NI throughput measurement
+        // Phase 2: 64 MiB SHA-NI throughput measurement (resumes into jmp 0x9800 after Phase 1's out 0xF4)
         exitCode = 255
-        var stBench = makeInitState(rip: 0x9800)
-        engine_set_state(h, &stBench)
         let t0 = DispatchTime.now().uptimeNanoseconds
         let rBench: EngineRunResult = CEngine.engine_run(h)
         let t1 = DispatchTime.now().uptimeNanoseconds
         guard rBench == ENGINE_RUN_EXIT && exitCode == 0 else {
-            fputs("FAIL Phase 2 bench stop res=\(rBench.rawValue) exit=\(exitCode)\n", stderr)
+            let errTxt = engine_error_text(h).map { String(cString: $0) } ?? "<none>"
+            fputs("FAIL Phase 2 bench stop res=\(rBench.rawValue) exit=\(exitCode) err=\(errTxt)\n", stderr)
             return 4
         }
         let secs = Double(t1 - t0) / 1e9
         let mbps = 64.0 / secs
-        print(String(format: "PASS test-sha256-fusion (all 4 FIPS patterns + 7 edge/#GP checks PASS; 64 MiB 7z-loop = %.1f MiB/s in %.3fs, digest=%@)",
+        print(String(format: "PASS test-sha256-fusion (all 4 FIPS patterns + 9 edge/#GP checks PASS; 64 MiB 7z-loop = %.1f MiB/s in %.3fs, digest=%@)",
                      mbps, secs, loadSha256Hex(dataGPA + 0x700)))
         return 0
     }
