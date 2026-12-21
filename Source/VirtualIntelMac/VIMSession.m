@@ -874,6 +874,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property uint64_t virtioFsSharesGeneration;
 @property NSTimer *virtioFsFallbackTimer;
 @property BOOL virtioFsFallbackActive;
+@property(strong,nullable) NSTask *swtpmTask;
+@property(copy,nullable) NSString *swtpmSocketPath;
+@property BOOL tpmDeviceAttached;
+- (void)stopSwtpmTask;
 @property BOOL windowsKB4474419BannerDismissed;
 @property BOOL windowsUpdatesInstallInFlight;
 @property NSUInteger ephemeralUpdatesSlot;
@@ -1751,7 +1755,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(session.preparing||session.preparationRequested){if(error)*error=VIMSessionError(VIMLocalized(@"session.guest-preparation-is-already-active", @"Guest preparation is already active."));return NO;}
     session.preparationRequested=YES;[session refreshGuestStatus];return YES;
 }
-+ (void)stopAll { for(VIMSession *session in sessions.allValues){if(session.networkStarting){[session cleanUp];[session showStoppedScreen];}if(session.task.running){session.forceResetRequested=NO;session.relaunchForGraphics=NO;session.relaunchForGuestReboot=NO;session.shutdownRequested=YES;VIMForceTerminateTask(session.task);}} }
++ (void)stopAll { for(VIMSession *session in sessions.allValues){if(session.networkStarting){[session cleanUp];[session showStoppedScreen];}if(session.task.running){session.forceResetRequested=NO;session.relaunchForGraphics=NO;session.relaunchForGuestReboot=NO;session.shutdownRequested=YES;VIMForceTerminateTask(session.task);}[session stopSwtpmTask];} }
 + (NSArray<NSString *> *)runningMachineNames {
     NSMutableArray *names=[NSMutableArray array];for(VIMSession *session in sessions.allValues)if(session.task.running)[names addObject:session.machine.name];return names;
 }
@@ -2442,6 +2446,97 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 @"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,readonly=on,file.locking=off,file=%@",VIMOptionPath(ovmfCode)],
                 @"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,file=%@",VIMOptionPath(vmVars)]]];
         }
+        self.tpmDeviceAttached=NO;
+        if(self.machine.tpmEnabled&&[winFirmware isEqual:@"ovmf-x64"]) {
+            NSString *bundleRuntime=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime"];
+            NSString *bundleSwtpm=[bundleRuntime stringByAppendingPathComponent:@"libexec/swtpm"];
+            NSString *devSwtpm=root.length?[root stringByAppendingPathComponent:@"Build/GPU-arm64/libexec/swtpm"]:nil;
+            NSString *swtpmBin=nil;
+            if([winFM isExecutableFileAtPath:bundleSwtpm])swtpmBin=bundleSwtpm;
+            else if(devSwtpm.length&&[winFM isExecutableFileAtPath:devSwtpm])swtpmBin=devSwtpm;
+            if(!swtpmBin.length) {
+                if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-not-found", @"Virtual TPM 2.0 helper (swtpm) was not found in this Virtual Aero Glass build."));
+                [self cleanUp];return NO;
+            }
+            NSURL *tpmDirURL=self.machine.tpmDirectoryURL;
+            NSError *tpmDirErr=nil;
+            if(!tpmDirURL||![winFM createDirectoryAtURL:tpmDirURL withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:&tpmDirErr]) {
+                if(error)*error=VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.swtpm-state-dir-failed", @"Could not prepare the virtual TPM directory: %@"),tpmDirErr.localizedDescription?:@"unknown error"]);
+                [self cleanUp];return NO;
+            }
+            struct stat tpmDirSt;
+            if(lstat(tpmDirURL.fileSystemRepresentation,&tpmDirSt)!=0||!S_ISDIR(tpmDirSt.st_mode)||tpmDirSt.st_uid!=getuid()||
+               chmod(tpmDirURL.fileSystemRepresentation,0700)!=0) {
+                if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-state-dir-unsafe", @"The virtual TPM directory must be a private folder owned by your Mac account."));
+                [self cleanUp];return NO;
+            }
+            // Safe to clear stale swtpm .lock because State/Session.lock is already held exclusively.
+            NSURL *staleLockURL=[tpmDirURL URLByAppendingPathComponent:@".lock"];
+            struct stat lockSt;
+            if(lstat(staleLockURL.fileSystemRepresentation,&lockSt)==0&&S_ISREG(lockSt.st_mode)) {
+                unlink(staleLockURL.fileSystemRepresentation);
+            }
+            NSString *swtpmSock=[self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.sock"];
+            if([swtpmSock rangeOfString:@","].location!=NSNotFound) {
+                if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-socket-invalid", @"Could not create a valid virtual TPM control socket path."));
+                [self cleanUp];return NO;
+            }
+            unlink(swtpmSock.fileSystemRepresentation);
+            NSString *swtpmLogPath=[self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.log"];
+            int swtpmLogFD=open(swtpmLogPath.fileSystemRepresentation,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
+            NSFileHandle *swtpmLogHandle=(swtpmLogFD>=0)?[[NSFileHandle alloc] initWithFileDescriptor:swtpmLogFD closeOnDealloc:YES]:nil;
+            NSTask *swtpm=[NSTask new];
+            swtpm.executableURL=[NSURL fileURLWithPath:swtpmBin];
+            swtpm.currentDirectoryURL=tpmDirURL;
+            swtpm.arguments=@[
+                @"socket",
+                @"--tpm2",
+                @"--tpmstate",@"dir=.,mode=0600",
+                @"--ctrl",[NSString stringWithFormat:@"type=unixio,path=%@,terminate",swtpmSock],
+                @"--flags",@"not-need-init",
+            ];
+            swtpm.standardInput=[NSFileHandle fileHandleWithNullDevice];
+            swtpm.standardOutput=swtpmLogHandle?:[NSFileHandle fileHandleWithNullDevice];
+            swtpm.standardError=swtpmLogHandle?:[NSFileHandle fileHandleWithNullDevice];
+            NSError *swtpmLaunchErr=nil;
+            if(![swtpm launchAndReturnError:&swtpmLaunchErr]) {
+                swtpmLogHandle=nil;
+                if(error)*error=VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.swtpm-launch-failed", @"Could not start the virtual TPM 2.0 helper: %@"),swtpmLaunchErr.localizedDescription?:@"unknown error"]);
+                [self cleanUp];return NO;
+            }
+            // Child owns its duplicated fd; release parent handle so swtpm.log closes cleanly.
+            swtpmLogHandle=nil;
+            self.swtpmTask=swtpm;
+            self.swtpmSocketPath=swtpmSock;
+            BOOL sockReady=NO;
+            NSDate *readyDeadline=[NSDate dateWithTimeIntervalSinceNow:2.0];
+            while([readyDeadline timeIntervalSinceNow]>0) {
+                struct stat sockSt;
+                if(lstat(swtpmSock.fileSystemRepresentation,&sockSt)==0&&S_ISSOCK(sockSt.st_mode)) {
+                    // Brief settle so listen() completes after bind() without connecting
+                    // (a probe connect/close would trigger --ctrl ...,terminate).
+                    usleep(20000);
+                    sockReady=swtpm.isRunning;
+                    break;
+                }
+                if(!swtpm.isRunning)break;
+                usleep(10000);
+            }
+            if(!sockReady) {
+                NSString *detail=[NSString stringWithContentsOfFile:swtpmLogPath encoding:NSUTF8StringEncoding error:nil];
+                detail=[detail stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if(detail.length>400)detail=[detail substringToIndex:400];
+                NSString *reason=detail.length?detail:(!swtpm.isRunning?[NSString stringWithFormat:@"exit %d",swtpm.terminationStatus]:@"timed out waiting for control socket");
+                if(error)*error=VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.swtpm-not-ready", @"Virtual TPM 2.0 failed to initialize (%@)."),reason]);
+                [self cleanUp];return NO;
+            }
+            [baseArguments addObjectsFromArray:@[
+                @"-chardev",[NSString stringWithFormat:@"socket,id=chrtpm0,path=%@",VIMOptionPath(swtpmSock)],
+                @"-tpmdev",@"emulator,id=tpm0,chardev=chrtpm0",
+                @"-device",@"tpm-crb,tpmdev=tpm0",
+            ]];
+            self.tpmDeviceAttached=YES;
+        }
         [baseArguments addObjectsFromArray:VIMWindowsUSBTopologyArgumentsForConfiguration(self.machine.guest,config)];
         NSUInteger winSystemBootIndex=VIMWindowsSystemDiskBootIndex(winFirmware);
         NSUInteger winCDROMBootIndex=VIMWindowsCDROMBootIndex(winFirmware);
@@ -3075,6 +3170,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         root.length?@"Development override":@"Bundled",qemu] dataUsingEncoding:NSUTF8StringEncoding]];
     if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery())
         [self.log writeData:[@"[Virtual Aero Glass] Battery passthrough: enabled (ACPI PNP0C0A + ACPI0003)\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    if(self.tpmDeviceAttached)
+        [self.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Virtual TPM 2.0: enabled (swtpm pid %d, tpm-crb)\n",self.swtpmTask.processIdentifier] dataUsingEncoding:NSUTF8StringEncoding]];
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
         session.displayView.inputHandler=nil;
@@ -3522,7 +3619,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     if([command[@"Action"] isEqual:@"configuration"]) {
         NSString *pane=command[@"Pane"];
-        if(![@[@"General",@"Graphics",@"Network",@"Sound",@"File Sharing",@"Remote Login",@"Clipboard"] containsObject:pane]){finish(@{@"Error":@"Choose a supported configuration pane."});return;}
+        if(![@[@"General",@"Graphics",@"Network",@"Sound",@"Security",@"File Sharing",@"Remote Login",@"Clipboard"] containsObject:pane]){finish(@{@"Error":@"Choose a supported configuration pane."});return;}
         [VIMMachineSettings showForMachine:self.machine section:[@[@"File Sharing",@"Remote Login",@"Clipboard"] containsObject:pane]?@"Sharing":([pane isEqual:@"General"]?@"General":@"Hardware") category:pane window:self.window];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
             NSError *error=nil;BOOL saved=[VIMMachineSettings captureForMachine:self.machine toURL:[NSURL fileURLWithPath:[self.diagnosticDirectory stringByAppendingPathComponent:@"Configuration.png"]] error:&error];
@@ -3811,8 +3908,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 }];
             };next(0);return;
         }
-        NSString *report=@{@"cpu":@"query-cpus-fast",@"pci":@"query-pci",@"media":@"query-block",@"network":@"x-query-network",@"interrupts":@"x-query-interrupt-controllers"}[command[@"Component"]?:@""];
-        if(!report){finish(@{@"Error":@"Choose cpu, pci, network, interrupts, registers, serial, phy, or link-history."});return;}
+        NSString *report=@{@"cpu":@"query-cpus-fast",@"pci":@"query-pci",@"media":@"query-block",@"network":@"x-query-network",@"interrupts":@"x-query-interrupt-controllers",@"tpm":@"query-tpm"}[command[@"Component"]?:@""];
+        if(!report){finish(@{@"Error":@"Choose cpu, pci, media, network, interrupts, tpm, registers, serial, phy, or link-history."});return;}
         [self.control execute:report arguments:@{}
             completion:^(id result,NSError *error){finish(error?@{@"Error":error.localizedDescription}:@{@"Report":result?:@""});}];return;
     }
@@ -3949,6 +4046,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         state[@"VirtioFSAttached"]=@(self.virtioFsDeviceAttached);
         state[@"VirtioFSGeneration"]=@(self.virtioFsSharesGeneration);
         state[@"WindowsVRAMMiB"]=@(self.launchedWindowsVRAMMiB?:VIMWindowsEffectiveVRAMMiB(self.machine.guest,self.machine.configuration));
+        state[@"WindowsFirmware"]=self.launchedWindowsFirmware?:VIMWindowsFirmwareSource(self.machine.guest,self.machine.configuration);
+        state[@"TPMEnabled"]=@(self.tpmDeviceAttached);
+        state[@"SwtpmPID"]=@(self.swtpmTask.isRunning?self.swtpmTask.processIdentifier:0);
+        state[@"TPMStateInitialized"]=@(self.machine.hasInitializedTPMState);
         state[@"ClipboardEnabled"]=@(self.clipboardSharingEnabled);
         NSDictionary *toolsState=[self guestToolsUpdateState];
         state[@"BundledGuestTools"]=toolsState[@"Bundled"]?:@{};
@@ -8909,6 +9010,37 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)toggleRelativeMouse:(id)sender {
     self.displayView.relativeMouseMode=!self.displayView.relativeMouseMode;
 }
+- (void)stopSwtpmTask {
+    NSTask *swtpm=self.swtpmTask;
+    self.swtpmTask=nil;
+    NSString *sockPath=self.swtpmSocketPath;
+    self.swtpmSocketPath=nil;
+    self.tpmDeviceAttached=NO;
+    if(swtpm) {
+        // Allow swtpm to flush tpm2-00.permall and exit cleanly via --ctrl ...,terminate
+        // once QEMU closes the control socket before escalating to SIGTERM/SIGKILL.
+        NSDate *graceDeadline=[NSDate dateWithTimeIntervalSinceNow:0.5];
+        while(swtpm.isRunning&&[graceDeadline timeIntervalSinceNow]>0) {
+            usleep(10000);
+        }
+        if(swtpm.isRunning) {
+            [swtpm terminate];
+            NSDate *termDeadline=[NSDate dateWithTimeIntervalSinceNow:1.0];
+            while(swtpm.isRunning&&[termDeadline timeIntervalSinceNow]>0) {
+                usleep(10000);
+            }
+        }
+        if(swtpm.isRunning) {
+            pid_t pid=swtpm.processIdentifier;
+            if(pid>0)kill(pid,SIGKILL);
+            NSDate *killDeadline=[NSDate dateWithTimeIntervalSinceNow:0.5];
+            while(swtpm.isRunning&&[killDeadline timeIntervalSinceNow]>0) {
+                usleep(10000);
+            }
+        }
+    }
+    if(sockPath.length)unlink(sockPath.fileSystemRepresentation);
+}
 - (void)cleanUp {
     self.previewSetupNotice=NO;
     [self dismissSetupNotice];
@@ -9001,12 +9133,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.displayConnection stop];[self.displayView discardFrameStorage];
     [self.control close];[self.log closeFile];self.log=nil;
     if(self.screenParamsObserver){[NSNotificationCenter.defaultCenter removeObserver:self.screenParamsObserver];self.screenParamsObserver=nil;}
+    [self stopSwtpmTask];
     if(self.runtimeDirectory) {
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"control"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"guest-agent"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"recovery-agent"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"win-agent"].fileSystemRepresentation);
         unlink([self.runtimeDirectory stringByAppendingPathComponent:@"boot-menu-key"].fileSystemRepresentation);
+        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.sock"].fileSystemRepresentation);
+        unlink([self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.log"].fileSystemRepresentation);
         [NSFileManager.defaultManager removeItemAtPath:[self.runtimeDirectory stringByAppendingPathComponent:@"drops"] error:nil];
         rmdir(self.runtimeDirectory.fileSystemRepresentation);
     }
