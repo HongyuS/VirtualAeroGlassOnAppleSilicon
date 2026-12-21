@@ -30,6 +30,27 @@
 @import AVFoundation;
 @import QuartzCore;
 
+// Canonical top-level toolbar section identifiers (also keys for VIMLocalizedLabel).
+static NSString *const kVIMSettingsSectionGeneral  = @"General";
+static NSString *const kVIMSettingsSectionHardware = @"Hardware";
+static NSString *const kVIMSettingsSectionSharing  = @"Sharing";
+
+// Canonical sidebar category identifiers (also keys for VIMLocalizedLabel and
+// +showForMachine:section:category:window:). Dispatching by stable category ID
+// instead of raw row indices keeps panes invariant when conditional rows such as
+// Battery (laptop-only) or future Security/TPM panes are present or absent.
+static NSString *const kVIMSettingsCategoryCPUMemory   = @"CPU & Memory";
+static NSString *const kVIMSettingsCategoryGraphics    = @"Graphics";
+static NSString *const kVIMSettingsCategoryInput       = @"Mouse & Keyboard";
+static NSString *const kVIMSettingsCategoryNetwork     = @"Network";
+static NSString *const kVIMSettingsCategorySound       = @"Sound";
+static NSString *const kVIMSettingsCategoryHardDisk    = @"Hard Disk";
+static NSString *const kVIMSettingsCategoryOptical     = @"CD/DVD";
+static NSString *const kVIMSettingsCategoryBattery     = @"Battery";
+static NSString *const kVIMSettingsCategoryFileSharing = @"File Sharing";
+static NSString *const kVIMSettingsCategoryRemoteLogin = @"Remote Login";
+static NSString *const kVIMSettingsCategoryClipboard   = @"Clipboard";
+
 @interface VIMConfigurationDocument : NSView
 @property BOOL drawsWindowBackground;
 @end
@@ -379,7 +400,7 @@ static VIMCollectionEdit VIMSetSharedFoldersReadOnlyBatch(NSArray<NSDictionary *
 @property NSDictionary *renderValues;
 @property(copy) void (^completion)(void);
 @property NSString *section;
-@property NSInteger hardwareIndex;
+@property(nonatomic, copy) NSString *selectedCategory;
 @property NSView *body;
 @property NSTextField *feedback;
 @property NSMutableDictionary<NSString *,NSControl *> *fields;
@@ -575,7 +596,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];
     if((self=[super initWithWindow:window])) {
-        self.machine=machine;self.section=@"Hardware";self.hostFiles=YES;window.releasedWhenClosed=NO;window.delegate=self;window.windowController=self;
+        self.machine=machine;self.section=kVIMSettingsSectionHardware;self.selectedCategory=kVIMSettingsCategoryCPUMemory;self.hostFiles=YES;window.releasedWhenClosed=NO;window.delegate=self;window.windowController=self;
         window.backgroundColor=NSColor.windowBackgroundColor;
         window.autorecalculatesKeyViewLoop=YES;
         window.collectionBehavior=NSWindowCollectionBehaviorFullScreenNone;
@@ -618,9 +639,16 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     [self.descriptionTimer invalidate];
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
+- (NSString *)resolvedCategory {
+    NSArray<NSString *> *cats=self.categories;
+    if(self.selectedCategory.length&&[cats containsObject:self.selectedCategory])return self.selectedCategory;
+    return cats.firstObject?:@"";
+}
 - (BOOL)showsNetworkDetails {
-    if(![self.section isEqual:@"Sharing"])return NO;
-    return self.machine.windowsGuest?(self.hardwareIndex==0):(self.hardwareIndex==0||self.hardwareIndex==1);
+    if(![self.section isEqual:kVIMSettingsSectionSharing])return NO;
+    NSString *category=[self resolvedCategory];
+    return [category isEqual:kVIMSettingsCategoryFileSharing]||
+           (!self.machine.windowsGuest&&[category isEqual:kVIMSettingsCategoryRemoteLogin]);
 }
 - (void)machineSettingsChanged:(NSNotification *)note {
     if(![note.userInfo[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])return;
@@ -647,8 +675,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         VIMMachine *fresh=[VIMMachine loadURL:self.machine.URL error:nil];
         if([fresh.configuration[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])self.machine=fresh;
     }
-    if([self.section isEqual:@"General"]&&[keys containsObject:@"DiskGiB"]){[self readStorageSizes];[self render];return;}
-    if([self.section isEqual:@"Sharing"]&&self.hardwareIndex==0&&self.machine.windowsGuest) {
+    if([self.section isEqual:kVIMSettingsSectionGeneral]&&[keys containsObject:@"DiskGiB"]){[self readStorageSizes];[self render];return;}
+    if([self.section isEqual:kVIMSettingsSectionSharing]&&[[self resolvedCategory] isEqual:kVIMSettingsCategoryFileSharing]&&self.machine.windowsGuest) {
         if([keys containsObject:@"SharedFolderBackend"]||[keys containsObject:@"NetworkMode"]||[keys containsObject:@"NetworkConnected"]) {
             [self render];return;
         }
@@ -660,18 +688,18 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     }
     if([self showsNetworkDetails]&&([keys containsObject:@"NetworkMode"]||
        [keys containsObject:@"NetworkConnected"])){[self render];return;}
-    if(![self.section isEqual:@"Hardware"])return;
+    if(![self.section isEqual:kVIMSettingsSectionHardware])return;
     // Only rebuild panes whose layout or available choices depend on the edit.
-    NSDictionary *paneKeys=@{
-        @0:@[@"CPUBackend",@"X87Mode"],
-        @1:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend",@"WindowsVRAMMiB"],
-        @2:@[@"MouseRegionAccommodation",@"InputReleaseShortcut",@"WindowsKeyboardMapping"],
-        @3:@[@"NetworkMode",@"NetworkConnected"],
-        @4:@[@"AudioInputDevice",@"AudioOutputDevice"],
-        @5:@[@"DiskGiB"],
-        @6:@[@"OpticalMedia",@"AdditionalMedia"]
+    NSDictionary<NSString *, NSArray<NSString *> *> *paneKeys=@{
+        kVIMSettingsCategoryCPUMemory:@[@"CPUBackend",@"X87Mode"],
+        kVIMSettingsCategoryGraphics:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend",@"WindowsVRAMMiB"],
+        kVIMSettingsCategoryInput:@[@"MouseRegionAccommodation",@"InputReleaseShortcut",@"WindowsKeyboardMapping"],
+        kVIMSettingsCategoryNetwork:@[@"NetworkMode",@"NetworkConnected"],
+        kVIMSettingsCategorySound:@[@"AudioInputDevice",@"AudioOutputDevice"],
+        kVIMSettingsCategoryHardDisk:@[@"DiskGiB"],
+        kVIMSettingsCategoryOptical:@[@"OpticalMedia",@"AdditionalMedia"],
     };
-    for(NSString *key in paneKeys[@(self.hardwareIndex)])
+    for(NSString *key in paneKeys[[self resolvedCategory]])
         if([keys containsObject:key]){[self render];return;}
 }
 - (void)sessionStateChanged:(NSNotification *)notification {
@@ -714,26 +742,26 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             self.diskBytes=diskSize;self.otherBytes=other;self.sizesReady=YES;
             // Only General displays these values. Replacing Hardware as this
             // scan finishes needlessly recreates its controls just after opening.
-            if(self.window.visible&&[self.section isEqual:@"General"]&&![self.window.firstResponder isKindOfClass:NSTextView.class])[self render];
+            if(self.window.visible&&[self.section isEqual:kVIMSettingsSectionGeneral]&&![self.window.firstResponder isKindOfClass:NSTextView.class])[self render];
         });
     });
 }
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
-    return @[@"General",@"Hardware",@"Sharing",NSToolbarFlexibleSpaceItemIdentifier];
+    return @[kVIMSettingsSectionGeneral,kVIMSettingsSectionHardware,kVIMSettingsSectionSharing,NSToolbarFlexibleSpaceItemIdentifier];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {return [self toolbarDefaultItemIdentifiers:toolbar];}
 - (NSArray *)toolbarSelectableItemIdentifiers:(NSToolbar *)toolbar {
-    return @[@"General",@"Hardware",@"Sharing"];
+    return @[kVIMSettingsSectionGeneral,kVIMSettingsSectionHardware,kVIMSettingsSectionSharing];
 }
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSString *)identifier willBeInsertedIntoToolbar:(BOOL)insert {
     NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];item.label=VIMLocalizedLabel(identifier);
-    NSString *symbol=@{@"General":@"gearshape",@"Hardware":@"cpu",@"Sharing":@"folder"}[identifier];
+    NSString *symbol=@{kVIMSettingsSectionGeneral:@"gearshape",kVIMSettingsSectionHardware:@"cpu",kVIMSettingsSectionSharing:@"folder"}[identifier];
     item.image=[[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:VIMLocalizedLabel(identifier)] imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightRegular]];item.target=self;item.action=@selector(selectSection:);return item;
 }
 - (void)selectSection:(NSToolbarItem *)sender {
     [self saveDescription];
     [self.window makeFirstResponder:nil];if(self.invalidField){self.window.toolbar.selectedItemIdentifier=self.section;return;}
-    self.section=[sender.itemIdentifier isEqual:@"Options"]?@"Sharing":sender.itemIdentifier;self.window.toolbar.selectedItemIdentifier=self.section;self.hardwareIndex=0;[self render];
+    self.section=[sender.itemIdentifier isEqual:@"Options"]?kVIMSettingsSectionSharing:sender.itemIdentifier;self.window.toolbar.selectedItemIdentifier=self.section;self.selectedCategory=self.categories.firstObject;[self render];
 }
 - (NSTextField *)field:(NSString *)key value:(NSString *)value {
     NSTextField *field=[NSTextField textFieldWithString:value];field.identifier=key;field.delegate=self;
@@ -815,7 +843,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (NSView *)hardware {
     NSDictionary *c=self.renderValues?:self.machine.editableConfiguration;
-    if(self.hardwareIndex==0) {
+    NSString *category=[self resolvedCategory];
+    if([category isEqual:kVIMSettingsCategoryCPUMemory]) {
 #if defined(__arm64__)
         BOOL appleSilicon=YES;
 #else
@@ -896,7 +925,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         if(credit)[credit.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         return column;
     }
-    if(self.hardwareIndex==1) {
+    if([category isEqual:kVIMSettingsCategoryGraphics]) {
         NSMutableArray *rows=[NSMutableArray new];
         if(self.machine.windowsGuest) {
             VIMWindowsCapabilities winCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
@@ -1160,7 +1189,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [footer.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         return column;
     }
-    if(self.hardwareIndex==4) {
+    if([category isEqual:kVIMSettingsCategorySound]) {
         NSPopUpButton *output=[self audioPopup:NO],*input=[self audioPopup:YES];
         NSGridView *grid=[NSGridView gridViewWithViews:@[@[[NSTextField labelWithString:VIMLocalized(@"settings.sound-output", @"Sound Output:")],output],@[[NSTextField labelWithString:VIMLocalized(@"settings.microphone", @"Microphone:")],input]]];grid.rowSpacing=20;grid.columnSpacing=12;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         NSButton *hostAccess=[self button:VIMLocalized(@"vimmachinesettings.open-system-settings", @"Open System Settings") action:@selector(microphone:)];
@@ -1168,7 +1197,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         return VIMColumn(@[grid,hostAccess,
             VIMText(VIMLocalized(@"settings.changes-take-effect-the-next-time-the-virtual-mac-starts", @"Changes take effect the next time the virtual machine starts."),NO)]);
     }
-    if(self.hardwareIndex==3) {
+    if([category isEqual:kVIMSettingsCategoryNetwork]) {
         NSPopUpButton *source=[NSPopUpButton new];source.target=self;source.action=@selector(networkChanged:);
         [source addItemsWithTitles:@[VIMLocalized(@"settings.disconnected", @"Disconnected"),VIMLocalized(@"settings.shared-network-recommended", @"Shared Network (Recommended)"),VIMLocalized(@"settings.host-only-network", @"Host-Only Network"),VIMLocalized(@"settings.bridged-network", @"Bridged Network")]];
         NSArray *modes=@[@"shared",@"host",@"bridged"];NSString *mode=VIMNetworkMode(c);
@@ -1295,7 +1324,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [statusRow.widthAnchor constraintEqualToAnchor:httpsSection.widthAnchor].active=YES;
         return column;
     }
-    if(self.hardwareIndex==2) {
+    if([category isEqual:kVIMSettingsCategoryInput]) {
         NSPopUpButton *release=[NSPopUpButton new];[release addItemsWithTitles:@[@"Control–Option",@"Command–Option"]];
         release.identifier=@"InputReleaseShortcut";release.target=self;release.action=@selector(inputPreferenceChanged:);
         [release selectItemAtIndex:[c[release.identifier] isEqual:@"command-option"]?1:0];
@@ -1356,7 +1385,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [rawMouseBox.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         return column;
     }
-    if(self.hardwareIndex==6) {
+    if([category isEqual:kVIMSettingsCategoryOptical]) {
         NSArray *images=[VIMSession connectedImagesForMachine:self.machine];NSMutableArray *rows=[NSMutableArray new];
         NSUInteger driveNumber=0;
         for(NSDictionary *image in images) {
@@ -1447,7 +1476,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [toolsStatusRow.widthAnchor constraintEqualToAnchor:toolsSection.widthAnchor].active=YES;
         return column;
     }
-    if(self.hardwareIndex==7) {
+    if([category isEqual:kVIMSettingsCategoryBattery]) {
         NSButton *passPower=[self toggle:@"PassPowerStatus" title:VIMLocalized(@"settings.battery.pass-power-status", @"Pass power status to VM")];
         NSTextField *description=VIMText(VIMLocalized(@"settings.battery.description", @"Mirrors this Mac’s battery and AC status to the VM. Applies after restart."),NO);
         NSStackView *column=VIMColumn(@[passPower,description]);
@@ -1735,7 +1764,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     });
 }
 - (NSView *)sharingContentForHost:(BOOL)host {
-    BOOL files=self.hardwareIndex==0;
+    BOOL files=[[self resolvedCategory] isEqual:kVIMSettingsCategoryFileSharing];
     NSDictionary *network=[VIMSession networkDetailsForMachine:self.machine];BOOL shared=[network[@"Mode"] isEqual:@"shared"];
     NSInteger hostVersion=NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
     NSString *hostSettings=hostVersion>=13?VIMLocalized(@"settings.system-settings-general-sharing", @"System Settings → General → Sharing"):VIMLocalized(@"settings.system-preferences-sharing", @"System Preferences → Sharing");
@@ -2104,8 +2133,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     return outerBox;
 }
 - (NSView *)sharing {
+    NSString *category=[self resolvedCategory];
     if(self.machine.windowsGuest) {
-        if(self.hardwareIndex==1) {
+        if([category isEqual:kVIMSettingsCategoryClipboard]) {
             NSView *pane=[NSView new];NSButton *enabled=[self toggle:@"ClipboardEnabled" title:VIMLocalized(@"settings.share-clipboard-text-and-images-with-this-mac", @"Share clipboard (text and images) with this Mac")];
             enabled.translatesAutoresizingMaskIntoConstraints=NO;[pane addSubview:enabled];
             [NSLayoutConstraint activateConstraints:@[[enabled.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor constant:24],
@@ -2117,7 +2147,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         }
         return [self windowsFileSharingPane];
     }
-    if(self.hardwareIndex==2) {
+    if([category isEqual:kVIMSettingsCategoryClipboard]) {
         NSView *pane=[NSView new];NSButton *enabled=[self toggle:@"ClipboardEnabled" title:VIMLocalized(@"settings.share-copied-text-with-this-mac", @"Share copied text with this Mac")];
         enabled.translatesAutoresizingMaskIntoConstraints=NO;[pane addSubview:enabled];
         [NSLayoutConstraint activateConstraints:@[[enabled.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor constant:24],
@@ -2157,7 +2187,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)toggleAdvancedSharing:(id)sender {
     [self.window makeFirstResponder:nil];if(self.invalidField)return;
-    BOOL files=self.hardwareIndex==0;NSString *key=files?@"FileSharingEnabled":@"SSHEnabled",*portKey=files?@"FileSharingPort":@"SSHPort";
+    BOOL files=[[self resolvedCategory] isEqual:kVIMSettingsCategoryFileSharing];NSString *key=files?@"FileSharingEnabled":@"SSHEnabled",*portKey=files?@"FileSharingPort":@"SSHPort";
     NSDictionary *c=self.renderValues?:self.machine.editableConfiguration;
     BOOL wasEnabled=c[key]?[c[key] boolValue]:YES;
     NSButton *allowed=[NSButton checkboxWithTitle:files?VIMLocalized(@"settings.allow-connections-to-shared-files", @"Allow connections to shared files"):VIMLocalized(@"settings.allow-ssh-connections", @"Allow SSH connections") target:nil action:nil];allowed.state=wasEnabled;
@@ -2322,12 +2352,26 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // its immutable row model instead of consulting the new section's list.
     self.sidebar.delegate=nil;self.sidebar.dataSource=nil;self.sidebar=nil;
     [self detachSharedFoldersUI];
-    if(![self.section isEqual:@"General"]) {
-        NSArray *cats=self.categories;
-        if(self.hardwareIndex<0||self.hardwareIndex>=(NSInteger)cats.count)self.hardwareIndex=0;
+    NSArray<NSString *> *cats=nil;
+    NSUInteger selectedRow=0;
+    NSString *activeCategory=@"";
+    if(![self.section isEqual:kVIMSettingsSectionGeneral]) {
+        cats=self.categories;
+        activeCategory=[self resolvedCategory];
+        self.selectedCategory=activeCategory;
+        NSUInteger idx=[cats indexOfObject:activeCategory];
+        selectedRow=(idx==NSNotFound)?0:idx;
     }
-    BOOL hasRestore=[self.section isEqual:@"Hardware"]&&[@[@0,@1,@2,@3,@4,@7] containsObject:@(self.hardwareIndex)];
-    CGFloat height=[self.section isEqual:@"General"]?380:([self.section isEqual:@"Hardware"]?460:490);
+    NSSet<NSString *> *restorableCategories=[NSSet setWithArray:@[
+        kVIMSettingsCategoryCPUMemory,
+        kVIMSettingsCategoryGraphics,
+        kVIMSettingsCategoryInput,
+        kVIMSettingsCategoryNetwork,
+        kVIMSettingsCategorySound,
+        kVIMSettingsCategoryBattery,
+    ]];
+    BOOL hasRestore=[self.section isEqual:kVIMSettingsSectionHardware]&&[restorableCategories containsObject:activeCategory];
+    CGFloat height=[self.section isEqual:kVIMSettingsSectionGeneral]?380:([self.section isEqual:kVIMSettingsSectionHardware]?460:490);
     // All panes share one width; long popup titles must not resize the window.
     CGFloat width=kVIMSettingsWindowWidth;
     NSRect frame=self.window.frame;CGFloat top=NSMaxY(frame);[self.window setContentSize:NSMakeSize(width,height)];frame=self.window.frame;frame.origin.y=top-NSHeight(frame);[self.window setFrame:frame display:YES];
@@ -2339,17 +2383,17 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     self.feedback=VIMText(error.localizedDescription?:@"",NO);self.feedback.textColor=NSColor.systemRedColor;
     self.feedback.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:self.feedback];
     CGFloat left=24;
-    if(![self.section isEqual:@"General"]) {
+    if(![self.section isEqual:kVIMSettingsSectionGeneral]) {
         NSScrollView *sidebar=[VIMFixedSidebarScroll new];sidebar.translatesAutoresizingMaskIntoConstraints=NO;
         sidebar.contentView=[VIMFixedSidebarClip new];
         sidebar.borderType=NSLineBorder;sidebar.hasVerticalScroller=NO;sidebar.hasHorizontalScroller=NO;
         sidebar.verticalScrollElasticity=NSScrollElasticityNone;
         sidebar.horizontalScrollElasticity=NSScrollElasticityNone;
-        VIMConfigurationSidebar *table=[VIMConfigurationSidebar new];table.categories=self.categories;self.sidebar=table;
+        VIMConfigurationSidebar *table=[VIMConfigurationSidebar new];table.categories=cats;self.sidebar=table;
         table.headerView=nil;table.style=NSTableViewStylePlain;table.rowHeight=40;table.intercellSpacing=NSZeroSize;table.selectionHighlightStyle=NSTableViewSelectionHighlightStyleRegular;table.backgroundColor=NSColor.textBackgroundColor;
         table.allowsEmptySelection=NO;table.allowsMultipleSelection=NO;
         NSTableColumn *column=[[NSTableColumn alloc] initWithIdentifier:@"category"];column.width=187;[table addTableColumn:column];
-        table.columnAutoresizingStyle=NSTableViewLastColumnOnlyAutoresizingStyle;table.accessibilityLabel=[self.section isEqual:@"Hardware"]?VIMLocalized(@"settings.hardware-categories", @"Hardware categories"):VIMLocalized(@"settings.sharing-categories", @"Sharing categories");
+        table.columnAutoresizingStyle=NSTableViewLastColumnOnlyAutoresizingStyle;table.accessibilityLabel=[self.section isEqual:kVIMSettingsSectionHardware]?VIMLocalized(@"settings.hardware-categories", @"Hardware categories"):VIMLocalized(@"settings.sharing-categories", @"Sharing categories");
         table.dataSource=self;sidebar.documentView=table;[content addSubview:sidebar];
         [NSLayoutConstraint activateConstraints:@[[sidebar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
             [sidebar.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],[sidebar.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12],
@@ -2357,18 +2401,18 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         // With empty selection disallowed, AppKit may select row zero while
         // attaching the data source. Establish the intended category before
         // observing changes, rather than reentering render during setup.
-        [table selectRowIndexes:[NSIndexSet indexSetWithIndex:self.hardwareIndex] byExtendingSelection:NO];table.delegate=self;left=213;
+        if(cats.count)[table selectRowIndexes:[NSIndexSet indexSetWithIndex:selectedRow] byExtendingSelection:NO];table.delegate=self;left=213;
         // Rebuilding the pane must not leave first responder on the discarded
         // table, which makes the newly selected row immediately turn inactive.
         [self.window makeFirstResponder:table];
-        if([self.section isEqual:@"Sharing"]) {
+        if([self.section isEqual:kVIMSettingsSectionSharing]) {
             self.feedback.hidden=!error;
             if(error) [NSLayoutConstraint activateConstraints:@[
                 [self.feedback.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:left],
                 [self.feedback.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
                 [self.feedback.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12]]];
             NSView *tabs=[self sharing];tabs.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:tabs];
-            CGFloat topInset=(self.machine.windowsGuest&&self.hardwareIndex==0)?12:16;
+            CGFloat topInset=(self.machine.windowsGuest&&[activeCategory isEqual:kVIMSettingsCategoryFileSharing])?12:16;
             [NSLayoutConstraint activateConstraints:@[[tabs.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:left],
                 [tabs.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
                 [tabs.topAnchor constraintEqualToAnchor:content.topAnchor constant:topInset],
@@ -2383,12 +2427,12 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [NSLayoutConstraint activateConstraints:@[[box.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:left],[box.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],[box.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],[box.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12]]];
         left+=20;
     }
-    NSScrollView *scroll=[NSScrollView new];scroll.hasVerticalScroller=![self.section isEqual:@"General"];scroll.autohidesScrollers=YES;
+    NSScrollView *scroll=[NSScrollView new];scroll.hasVerticalScroller=![self.section isEqual:kVIMSettingsSectionGeneral];scroll.autohidesScrollers=YES;
     scroll.identifier=@"ConfigurationDetail";
     scroll.verticalScrollElasticity=NSScrollElasticityNone;scroll.horizontalScrollElasticity=NSScrollElasticityNone;
     scroll.drawsBackground=NO;scroll.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:scroll];
     NSView *document=[VIMConfigurationDocument new];document.translatesAutoresizingMaskIntoConstraints=NO;scroll.documentView=document;
-    NSView *pane=[self.section isEqual:@"General"]?[self general]:([self.section isEqual:@"Hardware"]?[self hardware]:[self sharing]);
+    NSView *pane=[self.section isEqual:kVIMSettingsSectionGeneral]?[self general]:([self.section isEqual:kVIMSettingsSectionHardware]?[self hardware]:[self sharing]);
     // A wide footer must not alter a form's leading edge or distribute spare
     // width into its caption column when the CPU backend changes.
     if([pane isKindOfClass:NSStackView.class])for(NSView *view in ((NSStackView *)pane).arrangedSubviews)
@@ -2397,7 +2441,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     pane.translatesAutoresizingMaskIntoConstraints=NO;[document addSubview:pane];
     // Leave the native text-field focus ring inside the clip view. General's
     // fields fill their form; clipping at that exact edge cuts off the ring.
-    CGFloat focusMargin=[self.section isEqual:@"General"]?4:0;
+    CGFloat focusMargin=[self.section isEqual:kVIMSettingsSectionGeneral]?4:0;
     [NSLayoutConstraint activateConstraints:@[[scroll.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:left],
         [scroll.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-24],
         [scroll.topAnchor constraintEqualToAnchor:content.topAnchor constant:24],
@@ -2414,7 +2458,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSButton *restore=[self button:VIMLocalized(@"settings.restore-defaults", @"Restore Defaults") action:@selector(restoreDefaults:)];restore.translatesAutoresizingMaskIntoConstraints=NO;[content addSubview:restore];
         [NSLayoutConstraint activateConstraints:@[[restore.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-32],[restore.bottomAnchor constraintEqualToAnchor:self.feedback.topAnchor constant:-14]]];
     }
-    if([self.section isEqual:@"General"]) {
+    if([self.section isEqual:kVIMSettingsSectionGeneral]) {
         [content layoutSubtreeIfNeeded];
         CGFloat fitting=ceil(pane.fittingSize.height)+12+24+12+ceil(self.feedback.fittingSize.height)+16;
         CGFloat top=NSMaxY(self.window.frame);
@@ -2427,12 +2471,15 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // intrinsic menu width and shrinks on the next AppKit layout pass.
     [content layoutSubtreeIfNeeded];
 }
-- (NSArray *)categories {
-    if(![self.section isEqual:@"Hardware"])
-        return self.machine.windowsGuest?@[@"File Sharing",@"Clipboard"]:@[@"File Sharing",@"Remote Login",@"Clipboard"];
+- (NSArray<NSString *> *)categories {
+    if([self.section isEqual:kVIMSettingsSectionGeneral])return @[];
+    if(![self.section isEqual:kVIMSettingsSectionHardware])
+        return self.machine.windowsGuest?
+            @[kVIMSettingsCategoryFileSharing,kVIMSettingsCategoryClipboard]:
+            @[kVIMSettingsCategoryFileSharing,kVIMSettingsCategoryRemoteLogin,kVIMSettingsCategoryClipboard];
     return (VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&VIMHostHasInternalBattery())?
-        @[@"CPU & Memory",@"Graphics",@"Mouse & Keyboard",@"Network",@"Sound",@"Hard Disk",@"CD/DVD",@"Battery"]:
-        @[@"CPU & Memory",@"Graphics",@"Mouse & Keyboard",@"Network",@"Sound",@"Hard Disk",@"CD/DVD"];
+        @[kVIMSettingsCategoryCPUMemory,kVIMSettingsCategoryGraphics,kVIMSettingsCategoryInput,kVIMSettingsCategoryNetwork,kVIMSettingsCategorySound,kVIMSettingsCategoryHardDisk,kVIMSettingsCategoryOptical,kVIMSettingsCategoryBattery]:
+        @[kVIMSettingsCategoryCPUMemory,kVIMSettingsCategoryGraphics,kVIMSettingsCategoryInput,kVIMSettingsCategoryNetwork,kVIMSettingsCategorySound,kVIMSettingsCategoryHardDisk,kVIMSettingsCategoryOptical];
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
     if(tableView==self.sharedFoldersTable)return (NSInteger)self.sharedFoldersItems.count;
@@ -2542,13 +2589,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSArray *categories=self.sidebar.categories;
     if(row<0||row>=(NSInteger)categories.count)return nil;
     NSTableCellView *cell=[NSTableCellView new];NSString *title=categories[row];
-    NSString *symbol=@{@"CPU & Memory":@"cpu",@"Graphics":@"display",@"Sound":@"speaker.wave.2",@"Network":@"network",@"Hard Disk":@"internaldrive",@"Mouse & Keyboard":@"keyboard",@"File Sharing":@"folder",@"Remote Login":@"terminal",@"CD/DVD":@"opticaldisc",@"Battery":@"battery.100",@"Clipboard":@"doc.on.clipboard"}[title];
-    NSColor *color=@{@"CPU & Memory":NSColor.systemBlueColor,@"Graphics":NSColor.systemIndigoColor,
-        @"Sound":NSColor.systemPinkColor,@"Network":NSColor.systemBlueColor,
-        @"Hard Disk":NSColor.systemGrayColor,@"Mouse & Keyboard":NSColor.darkGrayColor,
-        @"File Sharing":NSColor.systemBlueColor,@"Remote Login":NSColor.darkGrayColor,@"Clipboard":NSColor.systemOrangeColor,
-        @"CD/DVD":NSColor.systemTealColor,@"Battery":NSColor.systemGreenColor}[title]?:NSColor.systemBlueColor;
-    NSView *icon=[[VIMSettingsIcon alloc] initWithSymbol:symbol color:color glyphSize:[title isEqual:@"Clipboard"]?16:20];
+    NSString *symbol=@{kVIMSettingsCategoryCPUMemory:@"cpu",kVIMSettingsCategoryGraphics:@"display",kVIMSettingsCategorySound:@"speaker.wave.2",kVIMSettingsCategoryNetwork:@"network",kVIMSettingsCategoryHardDisk:@"internaldrive",kVIMSettingsCategoryInput:@"keyboard",kVIMSettingsCategoryFileSharing:@"folder",kVIMSettingsCategoryRemoteLogin:@"terminal",kVIMSettingsCategoryOptical:@"opticaldisc",kVIMSettingsCategoryBattery:@"battery.100",kVIMSettingsCategoryClipboard:@"doc.on.clipboard"}[title];
+    NSColor *color=@{kVIMSettingsCategoryCPUMemory:NSColor.systemBlueColor,kVIMSettingsCategoryGraphics:NSColor.systemIndigoColor,
+        kVIMSettingsCategorySound:NSColor.systemPinkColor,kVIMSettingsCategoryNetwork:NSColor.systemBlueColor,
+        kVIMSettingsCategoryHardDisk:NSColor.systemGrayColor,kVIMSettingsCategoryInput:NSColor.darkGrayColor,
+        kVIMSettingsCategoryFileSharing:NSColor.systemBlueColor,kVIMSettingsCategoryRemoteLogin:NSColor.darkGrayColor,kVIMSettingsCategoryClipboard:NSColor.systemOrangeColor,
+        kVIMSettingsCategoryOptical:NSColor.systemTealColor,kVIMSettingsCategoryBattery:NSColor.systemGreenColor}[title]?:NSColor.systemBlueColor;
+    NSView *icon=[[VIMSettingsIcon alloc] initWithSymbol:symbol color:color glyphSize:[title isEqual:kVIMSettingsCategoryClipboard]?16:20];
     NSTextField *label=[NSTextField labelWithString:VIMLocalizedLabel(title)];label.font=[NSFont systemFontOfSize:13];
     icon.translatesAutoresizingMaskIntoConstraints=NO;label.translatesAutoresizingMaskIntoConstraints=NO;[cell addSubview:icon];[cell addSubview:label];
     [NSLayoutConstraint activateConstraints:@[[icon.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:8],[icon.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],[icon.widthAnchor constraintEqualToConstant:32],[icon.heightAnchor constraintEqualToConstant:32],
@@ -2561,9 +2608,17 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [self updateSharedFoldersChrome];
         return;
     }
-    if(table!=self.sidebar||table.selectedRow<0||table.selectedRow==self.hardwareIndex)return;
-    [self.window makeFirstResponder:nil];if(self.invalidField){[table selectRowIndexes:[NSIndexSet indexSetWithIndex:self.hardwareIndex] byExtendingSelection:NO];return;}
-    self.hardwareIndex=table.selectedRow;[self render];
+    if(table!=self.sidebar||table.selectedRow<0||(NSUInteger)table.selectedRow>=self.sidebar.categories.count)return;
+    NSString *chosenCategory=self.sidebar.categories[(NSUInteger)table.selectedRow];
+    NSString *currentCategory=[self resolvedCategory];
+    if([chosenCategory isEqual:currentCategory])return;
+    [self.window makeFirstResponder:nil];
+    if(self.invalidField) {
+        NSUInteger currentRow=[self.sidebar.categories indexOfObject:currentCategory];
+        if(currentRow!=NSNotFound)[table selectRowIndexes:[NSIndexSet indexSetWithIndex:currentRow] byExtendingSelection:NO];
+        return;
+    }
+    self.selectedCategory=chosenCategory;[self render];
 }
 - (NSDragOperation)tableView:(NSTableView *)tableView validateDrop:(id<NSDraggingInfo>)info proposedRow:(NSInteger)row proposedDropOperation:(NSTableViewDropOperation)dropOperation {
     (void)row;(void)dropOperation;
@@ -2753,9 +2808,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     [self saveDescription];
     [self.window makeFirstResponder:nil];
     if(self.invalidField)return;
-    self.section=@"Hardware";
-    self.window.toolbar.selectedItemIdentifier=@"Hardware";
-    self.hardwareIndex=3;
+    self.section=kVIMSettingsSectionHardware;
+    self.window.toolbar.selectedItemIdentifier=kVIMSettingsSectionHardware;
+    self.selectedCategory=kVIMSettingsCategoryNetwork;
     [self render];
 }
 - (void)openGLRendererChanged:(NSPopUpButton *)sender {
@@ -2822,7 +2877,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)restoreDefaults:(id)sender {
     (void)sender;
-    if(self.hardwareIndex==3) {
+    NSString *category=[self resolvedCategory];
+    if([category isEqual:kVIMSettingsCategoryNetwork]) {
         if(![self commitSettings:@{@"MACAddress":@"",@"BridgeInterface":@""}])return;
         [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){
             if(error)VIMPresentError(error,self.window);
@@ -2846,19 +2902,21 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSUInteger defaultWinCPU=self.machine.windowsGuest?MIN(VIMWindowsDefaultCPUCount(self.machine.guest,editable),hostCores):MIN((NSUInteger)4,hostCores);
     NSUInteger defaultWinMem=self.machine.windowsGuest?VIMWindowsEffectiveMemoryMiB(self.machine.guest,editable,0,hostHalfMiB):4096;
     NSDictionary *cpuDefaults=@{@"CPUCount":@(defaultWinCPU),@"MemoryMiB":@(defaultWinMem),@"CPUBackend":@"hybrid",@"X87Mode":@"balanced"};
-    NSDictionary *settings=self.hardwareIndex==0?cpuDefaults:
-        (self.hardwareIndex==1?displayDefaults:
-        (self.hardwareIndex==2?inputDefaults:
-        (self.hardwareIndex==7?@{@"PassPowerStatus":@YES}:
-        @{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
+    NSDictionary *settings=nil;
+    if([category isEqual:kVIMSettingsCategoryCPUMemory])settings=cpuDefaults;
+    else if([category isEqual:kVIMSettingsCategoryGraphics])settings=displayDefaults;
+    else if([category isEqual:kVIMSettingsCategoryInput])settings=inputDefaults;
+    else if([category isEqual:kVIMSettingsCategoryBattery])settings=@{@"PassPowerStatus":@YES};
+    else if([category isEqual:kVIMSettingsCategorySound])settings=@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"};
+    if(!settings)return;
     if([self commitSettings:settings]) {
-        if(self.hardwareIndex==1) {
+        if([category isEqual:kVIMSettingsCategoryGraphics]) {
             [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
             if(self.machine.windowsGuest) {
                 [VIMSession displayRefreshPreferencesChangedForMachine:self.machine];
                 [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
             }
-        } else if(self.hardwareIndex==2) {
+        } else if([category isEqual:kVIMSettingsCategoryInput]) {
             [VIMSession inputPreferencesChangedForMachine:self.machine];
         }
         [self render];
@@ -2880,7 +2938,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)ejectDisc:(id)sender {[VIMSession ejectOpticalMediaForMachine:self.machine window:self.window];}
 - (void)copyConnection:(NSButton *)sender {[NSPasteboard.generalPasteboard clearContents];[NSPasteboard.generalPasteboard setString:sender.identifier forType:NSPasteboardTypeString];}
 - (void)openConnection:(NSButton *)sender {
-    if(self.hardwareIndex==1&&self.machine.preMetalGuest){
+    if([[self resolvedCategory] isEqual:kVIMSettingsCategoryRemoteLogin]&&self.machine.preMetalGuest){
         // Terminal's native profile document opens the interactive connection
         // without AppleEvents permission or global ssh_config edits. There is
         // no credential or generated shell script in this document.
@@ -3149,9 +3207,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     step=^{
         if(cycle==21){step=nil;completion(YES);return;}
         VIMConfigurationSidebar *outgoing=controller.sidebar;
-        NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:cycle%2?@"Sharing":@"Hardware"];
+        NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:cycle%2?kVIMSettingsSectionSharing:kVIMSettingsSectionHardware];
         [controller selectSection:item];[outgoing layoutSubtreeIfNeeded];
-        controller.hardwareIndex=cycle%controller.categories.count;[controller render];
+        NSArray<NSString *> *cats=controller.categories;
+        if(cats.count)controller.selectedCategory=cats[cycle%cats.count];
+        [controller render];
         [controller.window.contentView layoutSubtreeIfNeeded];
         NSScrollView *scroll=controller.sidebar.enclosingScrollView;
         if(scroll.verticalScrollElasticity!=NSScrollElasticityNone||scroll.horizontalScrollElasticity!=NSScrollElasticityNone||
@@ -3182,13 +3242,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     } else [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
 }
 + (void)showForMachine:(VIMMachine *)machine section:(NSString *)section category:(NSString *)category window:(NSWindow *)window {
-    if([category isEqual:@"Sharing"])category=@"File Sharing";
+    if([category isEqual:kVIMSettingsSectionSharing])category=kVIMSettingsCategoryFileSharing;
     [self showForMachine:machine window:window completion:nil];
     for(NSWindow *candidate in NSApp.windows)if([candidate.windowController isKindOfClass:VIMConfigurationWindow.class]) {
         VIMConfigurationWindow *controller=(id)candidate.windowController;
         if(![controller.machine.configuration[@"Identifier"] isEqual:machine.configuration[@"Identifier"]])continue;
         NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:section];[controller selectSection:item];
-        NSUInteger index=[controller.categories indexOfObject:category];if(index!=NSNotFound){controller.hardwareIndex=index;[controller render];}
+        if([controller.categories containsObject:category]){controller.selectedCategory=category;[controller render];}
     }
 }
 + (void)showForMachine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^)(void))completion {
