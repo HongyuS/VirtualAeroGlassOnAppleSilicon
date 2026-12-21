@@ -937,6 +937,12 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             } else if (m == 0xD1) {
                 in->op = OP_XSETBV;
                 p++;
+            } else if (m == 0xE8) {
+                p++;
+                if (p66 || has_f2 || has_f3 || in->lock)
+                    BADUD("serialize illegal prefix");
+                else
+                    in->op = OP_SERIALIZE;
             } else {
                 MODRM();
                 int s = in->reg & 7;
@@ -1203,9 +1209,17 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             } else if ((in->reg & 7) == 6 && in->rm_reg && (!mand || mand == 0x66) && !d_compat && d_has_tzcnt) {
                 in->op = OP_RDRAND;
                 in->writes = F_ARITH;
-            } else if ((in->reg & 7) == 7 && in->rm_reg && !has_f2 && !has_f3 && !in->lock) {
-                in->op = OP_RDSEED;
-                in->writes = F_ARITH;
+            } else if ((in->reg & 7) == 7 && in->rm_reg) {
+                if (has_f3 && !p66 && !has_f2 && !in->lock) {
+                    in->op = OP_RDPID;
+                    in->rep = 0;
+                    w = 4;
+                } else if (!has_f2 && !has_f3 && !in->lock) {
+                    in->op = OP_RDSEED;
+                    in->writes = F_ARITH;
+                } else {
+                    BADUD("0F C7 /7 illegal prefix");
+                }
             } else
                 set_bad(in, "0F C7 group entry");
         } else if (opc >= 0xC8 && opc <= 0xCF) {
@@ -1329,6 +1343,7 @@ bool insn_is_terminator(const Insn *in) {
         case OP_INVLPG:
         case OP_INVPCID:
         case OP_WBINVD:
+        case OP_SERIALIZE:
         case OP_CLTS:
         case OP_LGDT:
         case OP_LTR:

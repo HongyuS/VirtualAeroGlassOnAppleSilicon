@@ -1593,7 +1593,10 @@ static bool insn_may_write_gpr(const Insn *in, int r) {
         case OP_PREFETCH:
         case OP_CLFLUSH:
         case OP_FENCE:
+        case OP_SERIALIZE:
             return false;
+        case OP_RDPID:
+            return in->rm == r;
         case OP_MOV:
         case OP_MOVZX:
         case OP_MOVSX:
@@ -2081,6 +2084,7 @@ static void tr_ad_cache_update(const Insn *in) {
             tr_ad_cache_kill_gpr(in->reg);
             return;
         case OP_BSWAP:
+        case OP_RDPID:
             tr_ad_cache_kill_gpr(in->rm);
             return;
         case OP_BMI:
@@ -2262,6 +2266,9 @@ static void tr_track_update(const Insn *in) {
         case OP_SHIFT:
             if (in->rm_reg)
                 tr_track_clobber(in->high_rm ? (in->rm - 4) : in->rm);
+            return;
+        case OP_RDPID:
+            tr_track_clobber(in->rm);
             return;
         case OP_LEA:
         case OP_MOVSX:
@@ -3427,6 +3434,7 @@ static void stk_cache_update_ex(const Insn *in, bool keep_hoisted) {
             stk_cache_kill_gpr(in->reg);
             return;
         case OP_BSWAP:
+        case OP_RDPID:
             stk_cache_kill_gpr(in->rm);
             return;
         case OP_CWD:
@@ -4301,9 +4309,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     case OP_JMP:
                     case OP_RET:
                     case OP_FENCE:
+                    case OP_SERIALIZE:
                     case OP_PREFETCH:
                     case OP_CLFLUSH:
                         out = m;
+                        break;
+                    case OP_RDPID:
+                        out = (u16)(m | (1u << in->rm));
                         break;
                     case OP_JRCXZ:
                         out = (in->sub == 0) ? m : (u16)(m & ~(1u << 1));
@@ -4988,7 +5000,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
             if (in->op == OP_SSE || in->op == OP_X87 || in->op == OP_LDMXCSR || in->op == OP_STMXCSR ||
                 in->op == OP_FXSAVE || in->op == OP_FXRSTOR || in->op == OP_XSAVE || in->op == OP_XRSTOR ||
-                in->op == OP_STRING || in->op == OP_JMPI || in->op == OP_CALL || in->op == OP_CALLI ||
+                in->op == OP_STRING || in->op == OP_SERIALIZE || in->op == OP_JMPI || in->op == OP_CALL || in->op == OP_CALLI ||
                 in->op == OP_RET || in->op == OP_FAR || is_monitor_or_stop_op(in->op)) {
                 tr_ymm_cache_flush_and_drop();
             } else if (in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) {
@@ -6568,6 +6580,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         mov_reg(1, R_AF, R_PF);
                     }
                 }
+                break;
+            }
+            case OP_RDPID: {
+                // RDPID r32/r64 (F3 0F C7 /7): reads IA32_TSC_AUX[31:0] zero-extended;
+                // ignores CR4.TSD and REX.W and leaves RFLAGS unchanged.
+                Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, tsc_aux)};
+                ldst(1, 4, in->rm, a);
                 break;
             }
             case OP_FSGSBASE: {

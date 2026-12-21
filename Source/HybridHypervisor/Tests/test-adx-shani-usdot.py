@@ -594,7 +594,7 @@ static void test_pmaddubsw(void) {
 
 static void test_msrs(void) {
     static const uint32_t msrs[] = {
-        0x17u, 0xE7u, 0xE8u, 0x199u, 0x19Cu, 0x1A2u, 0x1B1u, 0x1B2u, 0x1D9u,
+        0x17u, 0x199u, 0x19Cu, 0x1A2u, 0x1B1u, 0x1B2u, 0x1D9u,
         0x3F8u, 0x3F9u, 0x3FAu, 0x3FCu, 0x3FDu, 0x3FEu,
         0x606u, 0x60Du, 0x610u, 0x611u, 0x614u, 0x615u, 0x619u, 0x61Du, 0x621u,
         0x630u, 0x631u, 0x632u, 0x638u, 0x639u, 0x641u, 0x690u, 0x6B0u, 0x770u
@@ -604,6 +604,17 @@ static void test_msrs(void) {
         uint32_t lo = 0xDEADBEEFu, hi = 0xDEADBEEFu;
         asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msrs[i]));
         check("rdmsr.zero", ((uint64_t)hi << 32) | lo, 0ULL);
+    }
+    /* IA32_MPERF (0xE7) and IA32_APERF (0xE8) expose live monotonic counters. */
+    static const uint32_t perf_msrs[] = { 0xE7u, 0xE8u };
+    for (int i = 0; i < 2; i++) {
+        uint32_t lo1 = 0, hi1 = 0, lo2 = 0, hi2 = 0;
+        asm volatile("rdmsr" : "=a"(lo1), "=d"(hi1) : "c"(perf_msrs[i]));
+        asm volatile("rdmsr" : "=a"(lo2), "=d"(hi2) : "c"(perf_msrs[i]));
+        uint64_t v1 = ((uint64_t)hi1 << 32) | lo1;
+        uint64_t v2 = ((uint64_t)hi2 << 32) | lo2;
+        check("rdmsr.perf.nz", v1 > 0 ? 1ULL : 0ULL, 1ULL);
+        check("rdmsr.perf.mono", v2 >= v1 ? 1ULL : 0ULL, 1ULL);
     }
     uint64_t gp_ok = enter_ring3_rdmsr();
     check("rdmsr.cpl3.gp", gp_ok, 1ULL);

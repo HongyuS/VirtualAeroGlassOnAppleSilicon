@@ -386,6 +386,9 @@ void tr_alignment_update(const Insn *in) {
             aligned_kill_gpr(0);
             aligned_kill_gpr(2);
             return;
+        case OP_RDPID:
+            aligned_kill_gpr(in->rm);
+            return;
         case OP_ALU:
             if (in->sub == ALU_CMP || in->sub == ALU_TEST)
                 return;
@@ -5870,7 +5873,14 @@ static void emit_vex_body(const Insn *in, int live) {
             return;
         }
 
-        // Remaining Map 2 (0F 38) ops: SSSE3 (00..0B, 1C..1E) and SSE4.1/AES (28..40, DB..DF)
+        // vaesimc (0xDB, 128-bit only, VEX.vvvv must be 1111b)
+        if (opc == 0xDB) {
+            if (L || vvvv != 0) { svc(SVC_UD); return; }
+            vex_lanes(in, in, 3, live);
+            return;
+        }
+
+        // Remaining Map 2 (0F 38) ops: SSSE3 (00..0B, 1C..1E) and SSE4.1/AES (28..40, DC..DF)
         vex_lanes(in, in, (opc <= 0x0B || (opc >= 0x1C && opc <= 0x1E)) ? 1 : 3, live);
         return;
     }
@@ -6131,7 +6141,14 @@ static void emit_vex_body(const Insn *in, int live) {
             return;
         }
 
-        // Remaining Map 3 (0F 3A): vroundps/pd (08/09), vpalignr (0F), vpclmulqdq (44), vaeskeygenassist (DF)
+        // vaeskeygenassist (0xDF, 128-bit only, VEX.vvvv must be 1111b)
+        if (opc == 0xDF) {
+            if (L || vvvv != 0) { svc(SVC_UD); return; }
+            vex_lanes(in, in, 4, live);
+            return;
+        }
+
+        // Remaining Map 3 (0F 3A): vroundps/pd (08/09), vpalignr (0F), vpclmulqdq (44)
         vex_lanes(in, in, opc == 0x0F ? 2 : 4, live);
         return;
     }

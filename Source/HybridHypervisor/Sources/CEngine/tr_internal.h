@@ -138,6 +138,8 @@ enum {
     OP_XRSTOR,
     OP_RDRAND,
     OP_RDSEED,
+    OP_RDPID,
+    OP_SERIALIZE,
     OP_ADX, // sub: 0 adcx, 1 adox
     OP_XGETBV,
     OP_XSETBV,

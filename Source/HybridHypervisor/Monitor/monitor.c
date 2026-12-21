@@ -9990,7 +9990,7 @@ static bool msr_is_hv_range(u32 m) {
 }
 
 static bool msr_is_spec_read(u32 m) {
-    return (m == 0x10au || m == 0x48u) && c->msr_arch_capabilities != 0;
+    return (m == 0x10au || m == 0x48u || m == 0x49u) && c->msr_arch_capabilities != 0;
 }
 
 static bool msr_is_spec_write(u32 m) {
@@ -10137,6 +10137,10 @@ static bool rdmsr(u32 m, u64 *v) {
                 *v = c->msr_spec_ctrl;
                 return true;
             }
+            break;
+        case 0x49u: // MSR_IA32_PRED_CMD: write-only
+            if (c->msr_arch_capabilities != 0)
+                return false;
             break;
     }
     c->req_a[0] = m;
