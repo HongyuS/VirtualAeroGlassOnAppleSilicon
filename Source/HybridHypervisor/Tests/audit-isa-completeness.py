@@ -332,6 +332,22 @@ ISA_MATRIX = [
     ("AVX_VNNI", "{vex} vpdpwssds %xmm2, %xmm1, %xmm0", 3, 0, 1),
     ("AVX_VNNI", "{vex} vpdpwssds %ymm2, %ymm1, %ymm0", 3, 0, 1),
     ("AVX_VNNI", "{vex} vpdpwssds (%rdi), %ymm9, %ymm8", 3, 0, 1),
+    # ---- GFNI (legacy SSE + VEX 128/256) ----
+    ("GFNI", "gf2p8mulb %xmm1, %xmm0", 3, 0, 0),
+    ("GFNI", "gf2p8mulb (%rdi), %xmm8", 3, 0, 0),
+    ("GFNI", "gf2p8affineqb $0x63, %xmm1, %xmm0", 3, 0, 0),
+    ("GFNI", "gf2p8affineqb $0xAA, (%rdi), %xmm8", 3, 0, 0),
+    ("GFNI", "gf2p8affineinvqb $0x63, %xmm1, %xmm0", 3, 0, 0),
+    ("GFNI", "gf2p8affineinvqb $0x55, (%rdi), %xmm8", 3, 0, 0),
+    ("GFNI", "{vex} vgf2p8mulb %xmm2, %xmm1, %xmm0", 3, 0, 1),
+    ("GFNI", "{vex} vgf2p8mulb %ymm2, %ymm1, %ymm0", 3, 0, 1),
+    ("GFNI", "{vex} vgf2p8mulb (%rdi), %ymm9, %ymm8", 3, 0, 1),
+    ("GFNI", "{vex} vgf2p8affineqb $0x63, %xmm2, %xmm1, %xmm0", 3, 0, 1),
+    ("GFNI", "{vex} vgf2p8affineqb $0x63, %ymm2, %ymm1, %ymm0", 3, 0, 1),
+    ("GFNI", "{vex} vgf2p8affineqb $0xAA, (%rdi), %ymm9, %ymm8", 3, 0, 1),
+    ("GFNI", "{vex} vgf2p8affineinvqb $0x63, %xmm2, %xmm1, %xmm0", 3, 0, 1),
+    ("GFNI", "{vex} vgf2p8affineinvqb $0x63, %ymm2, %ymm1, %ymm0", 3, 0, 1),
+    ("GFNI", "{vex} vgf2p8affineinvqb $0x55, (%rdi), %ymm9, %ymm8", 3, 0, 1),
     # ---- MMX ----
     ("MMX", "paddd %mm1, %mm0", 3, 0, 1),
     ("MMX", "emms", 3, 0, 1),
@@ -416,7 +432,7 @@ def assemble_matrix(tmp_dir: Path):
     subprocess.run(
         [
             "clang", "-target", "x86_64-apple-macos11", "-march=haswell",
-            "-madx", "-msha", "-mrdseed", "-mvaes", "-mvpclmulqdq", "-mavxvnni",
+            "-madx", "-msha", "-mrdseed", "-mvaes", "-mvpclmulqdq", "-mavxvnni", "-mgfni",
             "-mrdpid", "-mclflushopt", "-mclwb", "-mserialize", "-mwbnoinvd",
             "-c", str(asm_path), "-o", str(obj_path),
         ],

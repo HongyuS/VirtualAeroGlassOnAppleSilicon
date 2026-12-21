@@ -248,7 +248,8 @@ int main(int argc, const char *argv[]) {
         NSString *expectedWin8BaselineCPU = @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
         NSString *expectedModernFeatures =
             @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip,+vaes,+vpclmulqdq,"
-             "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+arch-capabilities,+spec-ctrl,"
+             "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+gfni,"
+             "+arch-capabilities,+spec-ctrl,"
              "+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry,"
              "+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no,"
              "+bhi-no,+pbrsb-no,+gds-no,+rfds-no";
@@ -1143,7 +1144,7 @@ class WindowsProfilesTests(unittest.TestCase):
 
         expected_on = (
             "adx", "rdseed", "sha-ni", "clflushopt", "clwb", "umip", "vaes", "vpclmulqdq",
-            "rdpid", "serialize", "wbnoinvd", "fzrm", "xgetbv1", "avx-vnni",
+            "rdpid", "serialize", "wbnoinvd", "fzrm", "xgetbv1", "avx-vnni", "gfni",
             "arch-capabilities", "spec-ctrl",
             "rdctl-no", "ibrs-all", "mds-no", "ssb-no", "skip-l1dfl-vmentry",
             "pschange-mc-no", "taa-no", "sbdr-ssdp-no", "fbsdp-no", "psdp-no",
@@ -1156,8 +1157,8 @@ class WindowsProfilesTests(unittest.TestCase):
             ("win10-hvdbt", fixtures["win10"]["cpu"], "1", 60, 4, expected_on, expected_off, 1),
             ("win11-tcg", fixtures["win11_ahci"]["cpu_tcg"], "0", 165, 3, expected_on, expected_off, 1),
             ("win11-hvdbt", fixtures["win11_ahci"]["cpu"], "1", 165, 3, expected_on, expected_off, 1),
-            ("win7-baseline", fixtures["win7"]["cpu"], "0", 60, 4, (), ("xgetbv1", "avx-vnni", "vaes", "vpclmulqdq", "serialize"), 0),
-            ("win8-baseline", fixtures["tp64"]["cpu"], "0", 60, 4, (), ("xgetbv1", "avx-vnni", "vaes", "vpclmulqdq", "serialize"), 0),
+            ("win7-baseline", fixtures["win7"]["cpu"], "0", 60, 4, (), ("xgetbv1", "avx-vnni", "gfni", "vaes", "vpclmulqdq", "serialize"), 0),
+            ("win8-baseline", fixtures["tp64"]["cpu"], "0", 60, 4, (), ("xgetbv1", "avx-vnni", "gfni", "vaes", "vpclmulqdq", "serialize"), 0),
         )
 
         with tempfile.TemporaryDirectory(prefix="vag-test-modern-isa-qmp-", dir="/tmp") as td:

@@ -998,8 +998,8 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
 #endif
 #define TCG_7_0_ECX_FEATURES (CPUID_7_0_ECX_UMIP | CPUID_7_0_ECX_PKU | \
           /* CPUID_7_0_ECX_OSPKE is dynamic */ \
-          CPUID_7_0_ECX_LA57 | CPUID_7_0_ECX_PKS | CPUID_7_0_ECX_VAES | \
-          CPUID_7_0_ECX_VPCLMULQDQ | TCG_7_0_ECX_RDPID)
+          CPUID_7_0_ECX_LA57 | CPUID_7_0_ECX_PKS | CPUID_7_0_ECX_GFNI | \
+          CPUID_7_0_ECX_VAES | CPUID_7_0_ECX_VPCLMULQDQ | TCG_7_0_ECX_RDPID)
 
 #define CPUID_7_0_EDX_KERNEL_FEATURES (CPUID_7_0_EDX_SPEC_CTRL | \
           CPUID_7_0_EDX_STIBP | CPUID_7_0_EDX_ARCH_CAPABILITIES | \

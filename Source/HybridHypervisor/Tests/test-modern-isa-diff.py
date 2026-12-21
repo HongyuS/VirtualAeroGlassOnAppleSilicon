@@ -28,6 +28,11 @@ and zero unexpected translation fallbacks across:
      exact saturation corners including (-32768)^2+(-32768)^2=+2^31, VEX.W=1 #UD,
      VEX.pp!=1 #UD, CR0.TS=1 #NM, and L=0 upper-128b zeroing), cross-checked against both
      QEMU TCG and a pure-C SDM reference.
+ 10. GFNI (GF2P8MULB, GF2P8AFFINEQB, GF2P8AFFINEINVQB across legacy SSE, VEX 128-bit,
+     and VEX 256-bit, reg & mem, ymm0..7 & ymm8..15, aliasing triples, exhaustive 256-byte
+     GF(2^8) inverse & FIPS-197 AES S-Box cross-check, multiple imm8 values, PRNG sweep,
+     legacy 16B alignment #GP(0) vs VEX unaligned mem, VEX.W / VEX.pp / legacy prefix #UD,
+     CR0.TS=1 #NM, XCR0.AVX=0 legacy-ok vs VEX #UD, and L=0 upper-128b zeroing).
 
 Usage:
   python3 Source/HybridHypervisor/Tests/test-modern-isa-diff.py [--qemu /path/to/qemu-system-x86_64]
@@ -48,7 +53,7 @@ DEFAULT_BIOS = REPO_ROOT / "Source/vendor/qemu/pc-bios"
 CPU_MODEL = (
     "Haswell-noTSX,-tsc-deadline,-invpcid"
     ",+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip"
-    ",+vaes,+vpclmulqdq,+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni"
+    ",+vaes,+vpclmulqdq,+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+gfni"
     ",+arch-capabilities,+spec-ctrl"
     ",+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry"
     ",+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no"
@@ -561,6 +566,103 @@ probe_vnni_no_avx:
     .byte 0xc4, 0xe2, 0x75, 0x50, 0xc2
     ret
 
+/* GFNI memory alignment, illegal prefixes/W/pp, CR0.TS #NM, and XCR0.AVX=0 probes */
+.globl probe_gfni_sse_mul_mem
+probe_gfni_sse_mul_mem:
+    .byte 0x66, 0x0f, 0x38, 0xcf, 0x07 /* gf2p8mulb (%rdi), %xmm0 */
+    xor %eax, %eax
+    ret
+
+.globl probe_gfni_sse_aff_mem
+probe_gfni_sse_aff_mem:
+    .byte 0x66, 0x0f, 0x3a, 0xce, 0x07, 0x63 /* gf2p8affineqb $0x63, (%rdi), %xmm0 */
+    xor %eax, %eax
+    ret
+
+.globl probe_gfni_sse_inv_mem
+probe_gfni_sse_inv_mem:
+    .byte 0x66, 0x0f, 0x3a, 0xcf, 0x07, 0x63 /* gf2p8affineinvqb $0x63, (%rdi), %xmm0 */
+    xor %eax, %eax
+    ret
+
+.globl probe_gfni_sse_mul_np
+probe_gfni_sse_mul_np:
+    .byte 0x0f, 0x38, 0xcf, 0xc1
+    ret
+
+.globl probe_gfni_sse_mul_f2
+probe_gfni_sse_mul_f2:
+    .byte 0xf2, 0x0f, 0x38, 0xcf, 0xc1
+    ret
+
+.globl probe_gfni_sse_mul_f3
+probe_gfni_sse_mul_f3:
+    .byte 0xf3, 0x0f, 0x38, 0xcf, 0xc1
+    ret
+
+.globl probe_gfni_sse_mul_lock
+probe_gfni_sse_mul_lock:
+    .byte 0xf0, 0x66, 0x0f, 0x38, 0xcf, 0xc1
+    ret
+
+.globl probe_gfni_sse_aff_np
+probe_gfni_sse_aff_np:
+    .byte 0x0f, 0x3a, 0xce, 0xc1, 0x63
+    ret
+
+.globl probe_gfni_sse_inv_f3
+probe_gfni_sse_inv_f3:
+    .byte 0xf3, 0x0f, 0x3a, 0xcf, 0xc1, 0x63
+    ret
+
+.globl probe_gfni_vex_mul_w1
+probe_gfni_vex_mul_w1:
+    .byte 0xc4, 0xe2, 0xf5, 0xcf, 0xc2 /* vgf2p8mulb W=1 -> #UD */
+    ret
+
+.globl probe_gfni_vex_aff_w0
+probe_gfni_vex_aff_w0:
+    .byte 0xc4, 0xe3, 0x75, 0xce, 0xc2, 0x63 /* vgf2p8affineqb W=0 -> #UD */
+    ret
+
+.globl probe_gfni_vex_inv_w0
+probe_gfni_vex_inv_w0:
+    .byte 0xc4, 0xe3, 0x75, 0xcf, 0xc2, 0x63 /* vgf2p8affineinvqb W=0 -> #UD */
+    ret
+
+.globl probe_gfni_vex_mul_np
+probe_gfni_vex_mul_np:
+    .byte 0xc4, 0xe2, 0x74, 0xcf, 0xc2 /* vgf2p8mulb pp=NP -> #UD */
+    ret
+
+.globl probe_gfni_vex_aff_f3
+probe_gfni_vex_aff_f3:
+    .byte 0xc4, 0xe3, 0xf6, 0xce, 0xc2, 0x63 /* vgf2p8affineqb pp=F3 -> #UD */
+    ret
+
+.globl probe_gfni_vex_inv_f2
+probe_gfni_vex_inv_f2:
+    .byte 0xc4, 0xe3, 0xf7, 0xcf, 0xc2, 0x63 /* vgf2p8affineinvqb pp=F2 -> #UD */
+    ret
+
+.globl probe_gfni_vex_mul_valid
+probe_gfni_vex_mul_valid:
+    .byte 0xc4, 0xe2, 0x71, 0xcf, 0xc2 /* vgf2p8mulb %xmm2, %xmm1, %xmm0 */
+    xor %eax, %eax
+    ret
+
+.globl probe_gfni_vex_aff_valid
+probe_gfni_vex_aff_valid:
+    .byte 0xc4, 0xe3, 0xf1, 0xce, 0xc2, 0x63 /* vgf2p8affineqb $0x63, %xmm2, %xmm1, %xmm0 */
+    xor %eax, %eax
+    ret
+
+.globl probe_gfni_vex_inv_valid
+probe_gfni_vex_inv_valid:
+    .byte 0xc4, 0xe3, 0xf1, 0xcf, 0xc2, 0x63 /* vgf2p8affineinvqb $0x63, %xmm2, %xmm1, %xmm0 */
+    xor %eax, %eax
+    ret
+
 .section .data
 .balign 16
 .globl gdt64
@@ -681,6 +783,24 @@ extern void probe_vnni_pp_f3(uint64_t);
 extern void probe_vnni_pp_f2(uint64_t);
 extern void probe_vnni_valid(uint64_t);
 extern void probe_vnni_no_avx(uint64_t);
+extern void probe_gfni_sse_mul_mem(uint64_t);
+extern void probe_gfni_sse_aff_mem(uint64_t);
+extern void probe_gfni_sse_inv_mem(uint64_t);
+extern void probe_gfni_sse_mul_np(uint64_t);
+extern void probe_gfni_sse_mul_f2(uint64_t);
+extern void probe_gfni_sse_mul_f3(uint64_t);
+extern void probe_gfni_sse_mul_lock(uint64_t);
+extern void probe_gfni_sse_aff_np(uint64_t);
+extern void probe_gfni_sse_inv_f3(uint64_t);
+extern void probe_gfni_vex_mul_w1(uint64_t);
+extern void probe_gfni_vex_aff_w0(uint64_t);
+extern void probe_gfni_vex_inv_w0(uint64_t);
+extern void probe_gfni_vex_mul_np(uint64_t);
+extern void probe_gfni_vex_aff_f3(uint64_t);
+extern void probe_gfni_vex_inv_f2(uint64_t);
+extern void probe_gfni_vex_mul_valid(uint64_t);
+extern void probe_gfni_vex_aff_valid(uint64_t);
+extern void probe_gfni_vex_inv_valid(uint64_t);
 
 #define VA_RW       0x00400000ULL
 #define VA_RO       0x00401000ULL
@@ -1629,6 +1749,441 @@ static void test_avx_vnni(void) {
     asm volatile("xor %%ecx, %%ecx; mov $7, %%eax; xor %%edx, %%edx; xsetbv" : : : "rax", "rcx", "rdx", "memory");
 }
 
+/* ---- Suite 10: GFNI (pure-C SDM reference + 4-mode differential + faults) ---- */
+static uint8_t ref_gf2p8_mul_byte(uint8_t a, uint8_t b) {
+    uint8_t r = 0;
+    for (int i = 0; i < 8; i++) {
+        if (b & 1u) r ^= a;
+        uint8_t hi = (uint8_t)(a & 0x80u);
+        a = (uint8_t)(a << 1);
+        if (hi) a ^= 0x1Bu;
+        b >>= 1;
+    }
+    return r;
+}
+
+static uint8_t ref_gf2p8_inv_byte(uint8_t x) {
+    if (x == 0) return 0;
+    for (int y = 1; y < 256; y++) {
+        if (ref_gf2p8_mul_byte(x, (uint8_t)y) == 1u)
+            return (uint8_t)y;
+    }
+    return 0;
+}
+
+static uint8_t ref_parity8(uint8_t v) {
+    v ^= (uint8_t)(v >> 4);
+    v ^= (uint8_t)(v >> 2);
+    v ^= (uint8_t)(v >> 1);
+    return (uint8_t)(v & 1u);
+}
+
+static void ref_gf2p8_mul(uint8_t *out, const uint8_t *a, const uint8_t *b, int nbytes) {
+    for (int i = 0; i < nbytes; i++)
+        out[i] = ref_gf2p8_mul_byte(a[i], b[i]);
+}
+
+static void ref_gf2p8_affine(uint8_t *out, const uint8_t *a, const uint8_t *b, uint8_t imm8, int nbytes, int do_inv) {
+    for (int q = 0; q < nbytes; q += 8) {
+        for (int j = 0; j < 8; j++) {
+            uint8_t x = do_inv ? ref_gf2p8_inv_byte(a[q + j]) : a[q + j];
+            uint8_t res = 0;
+            for (int bit = 0; bit < 8; bit++) {
+                uint8_t row = b[q + (7 - bit)];
+                uint8_t p = (uint8_t)(ref_parity8((uint8_t)(row & x)) ^ ((imm8 >> bit) & 1u));
+                res |= (uint8_t)(p << bit);
+            }
+            out[q + j] = res;
+        }
+    }
+}
+
+static void test_gfni(void) {
+    uint8_t a[32] __attribute__((aligned(32)));
+    uint8_t b[32] __attribute__((aligned(32)));
+    uint8_t b_unal[48] __attribute__((aligned(32)));
+    uint8_t got[32] __attribute__((aligned(32)));
+    uint8_t exp[32] __attribute__((aligned(32)));
+    uint8_t poison[32] __attribute__((aligned(32)));
+
+    for (int i = 0; i < 32; i++) {
+        a[i] = (uint8_t)(0x3Du * (uint32_t)i + 0x17u);
+        b[i] = (uint8_t)(0x67u * (uint32_t)i + 0x89u);
+        b_unal[i + 5] = b[i];
+        poison[i] = 0x5Au;
+    }
+
+    /* 1) Exhaustive 256-byte GF(2^8) inverse + mul(x, inv(x))==1 + FIPS-197 AES S-Box cross-check */
+    {
+        uint64_t id_mat[4] __attribute__((aligned(32))) = {
+            0x0102040810204080ULL, 0x0102040810204080ULL,
+            0x0102040810204080ULL, 0x0102040810204080ULL
+        };
+        uint64_t aes_mat[4] __attribute__((aligned(32))) = {
+            0xF1E3C78F1F3E7CF8ULL, 0xF1E3C78F1F3E7CF8ULL,
+            0xF1E3C78F1F3E7CF8ULL, 0xF1E3C78F1F3E7CF8ULL
+        };
+        uint8_t vec[32] __attribute__((aligned(32)));
+        uint8_t inv_out[32] __attribute__((aligned(32)));
+        uint8_t prod_out[32] __attribute__((aligned(32)));
+        uint8_t sbox_out[32] __attribute__((aligned(32)));
+        uint8_t prod_exp[32];
+        for (int base = 0; base < 256; base += 32) {
+            for (int k = 0; k < 32; k++) {
+                vec[k] = (uint8_t)(base + k);
+                exp[k] = ref_gf2p8_inv_byte(vec[k]);
+                prod_exp[k] = (vec[k] == 0) ? 0u : 1u;
+            }
+            /* VEX 256-bit inverse via identity affine matrix */
+            asm volatile(
+                "vmovdqa (%[x]), %%ymm9\n"
+                "vmovdqa (%[m]), %%ymm10\n"
+                "%{vex%} vgf2p8affineinvqb $0x00, %%ymm10, %%ymm9, %%ymm8\n"
+                "%{vex%} vgf2p8mulb %%ymm8, %%ymm9, %%ymm11\n"
+                "vmovdqa (%[am]), %%ymm12\n"
+                "%{vex%} vgf2p8affineinvqb $0x63, %%ymm12, %%ymm9, %%ymm13\n"
+                "vmovdqa %%ymm8, (%[io])\n"
+                "vmovdqa %%ymm11, (%[po])\n"
+                "vmovdqa %%ymm13, (%[so])\n"
+                "vzeroupper\n"
+                : : [x]"r"(vec), [m]"r"(id_mat), [am]"r"(aes_mat),
+                    [io]"r"(inv_out), [po]"r"(prod_out), [so]"r"(sbox_out)
+                : "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "memory"
+            );
+            check_bytes("gfni.all256.vex.inv", inv_out, exp, 32);
+            check_bytes("gfni.all256.vex.mul_inv", prod_out, prod_exp, 32);
+            check_bytes("gfni.all256.vex.sbox", sbox_out, AES_SBOX + base, 32);
+            if (base == 0) {
+                check("gfni.inv0", inv_out[0], 0ULL);
+                check("gfni.inv1", inv_out[1], 1ULL);
+            }
+        }
+        /* Legacy SSE exhaustive 256-byte inverse + AES S-Box (16 x 16 bytes) */
+        for (int base = 0; base < 256; base += 16) {
+            for (int k = 0; k < 16; k++) {
+                vec[k] = (uint8_t)(base + k);
+                exp[k] = ref_gf2p8_inv_byte(vec[k]);
+                prod_exp[k] = (vec[k] == 0) ? 0u : 1u;
+            }
+            asm volatile(
+                "movdqa (%[x]), %%xmm8\n"
+                "movdqa %%xmm8, %%xmm9\n"
+                "movdqa %%xmm8, %%xmm10\n"
+                "gf2p8affineinvqb $0x00, (%[m]), %%xmm8\n"
+                "gf2p8mulb %%xmm8, %%xmm9\n"
+                "gf2p8affineinvqb $0x63, (%[am]), %%xmm10\n"
+                "movdqa %%xmm8, (%[io])\n"
+                "movdqa %%xmm9, (%[po])\n"
+                "movdqa %%xmm10, (%[so])\n"
+                : : [x]"r"(vec), [m]"r"(id_mat), [am]"r"(aes_mat),
+                    [io]"r"(inv_out), [po]"r"(prod_out), [so]"r"(sbox_out)
+                : "xmm8", "xmm9", "xmm10", "memory"
+            );
+            check_bytes("gfni.all256.sse.inv", inv_out, exp, 16);
+            check_bytes("gfni.all256.sse.mul_inv", prod_out, prod_exp, 16);
+            check_bytes("gfni.all256.sse.sbox", sbox_out, AES_SBOX + base, 16);
+        }
+    }
+
+    /* 2) Legacy SSE: low/high regs, aligned mem, d==s aliasing, upper YMM preservation, REX.W ignored */
+    ref_gf2p8_mul(exp, a, b, 16);
+    for (int i = 16; i < 32; i++) exp[i] = poison[i];
+    asm volatile(
+        "vmovdqa (%[p]), %%ymm8\n"
+        "movdqa (%[a]), %%xmm8\n"
+        "movdqa (%[b]), %%xmm9\n"
+        "gf2p8mulb %%xmm9, %%xmm8\n"
+        "vmovdqa %%ymm8, (%[o]); vzeroupper\n"
+        : : [p]"r"(poison), [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm8", "xmm9", "memory"
+    );
+    check_bytes("gf2p8mulb.sse.hi_keep_ymm", got, exp, 32);
+
+    /* Legacy SSE with REX.W=1 (ignored per SDM across all 3 GFNI instructions) */
+    asm volatile(
+        "movdqa (%[a]), %%xmm0\n"
+        "movdqa (%[b]), %%xmm1\n"
+        ".byte 0x66, 0x48, 0x0f, 0x38, 0xcf, 0xc1\n" /* REX.W gf2p8mulb %xmm1, %xmm0 */
+        "movdqa %%xmm0, (%[o])\n"
+        : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "xmm0", "xmm1", "memory"
+    );
+    check_bytes("gf2p8mulb.sse.rexw", got, exp, 16);
+
+    ref_gf2p8_affine(exp, a, b, 0xAAu, 16, 0);
+    asm volatile(
+        "movdqa (%[a]), %%xmm0\n"
+        "movdqa (%[b]), %%xmm1\n"
+        ".byte 0x66, 0x48, 0x0f, 0x3a, 0xce, 0xc1, 0xaa\n" /* REX.W gf2p8affineqb $0xAA, %xmm1, %xmm0 */
+        "movdqa %%xmm0, (%[o])\n"
+        : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "xmm0", "xmm1", "memory"
+    );
+    check_bytes("gf2p8affineqb.sse.rexw", got, exp, 16);
+
+    ref_gf2p8_affine(exp, a, b, 0x63u, 16, 1);
+    asm volatile(
+        "movdqa (%[a]), %%xmm0\n"
+        "movdqa (%[b]), %%xmm1\n"
+        ".byte 0x66, 0x48, 0x0f, 0x3a, 0xcf, 0xc1, 0x63\n" /* REX.W gf2p8affineinvqb $0x63, %xmm1, %xmm0 */
+        "movdqa %%xmm0, (%[o])\n"
+        : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "xmm0", "xmm1", "memory"
+    );
+    check_bytes("gf2p8affineinvqb.sse.rexw", got, exp, 16);
+
+    ref_gf2p8_mul(exp, a, a, 16);
+    asm volatile("movdqa (%[a]), %%xmm12; gf2p8mulb %%xmm12, %%xmm12; movdqa %%xmm12, (%[o])"
+                 : : [a]"r"(a), [o]"r"(got) : "xmm12", "memory");
+    check_bytes("gf2p8mulb.sse.d_eq_s", got, exp, 16);
+
+    ref_gf2p8_affine(exp, a, b, 0xAAu, 16, 0);
+    for (int i = 16; i < 32; i++) exp[i] = poison[i];
+    asm volatile(
+        "vmovdqa (%[p]), %%ymm11\n"
+        "movdqa (%[a]), %%xmm11\n"
+        "gf2p8affineqb $0xAA, (%[b]), %%xmm11\n"
+        "vmovdqa %%ymm11, (%[o]); vzeroupper\n"
+        : : [p]"r"(poison), [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm11", "memory"
+    );
+    check_bytes("gf2p8affineqb.sse.mem_keep_ymm", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, a, 0xFFu, 16, 0);
+    asm volatile("movdqa (%[a]), %%xmm3; gf2p8affineqb $0xFF, %%xmm3, %%xmm3; movdqa %%xmm3, (%[o])"
+                 : : [a]"r"(a), [o]"r"(got) : "xmm3", "memory");
+    check_bytes("gf2p8affineqb.sse.d_eq_s", got, exp, 16);
+
+    ref_gf2p8_affine(exp, a, b, 0x63u, 16, 1);
+    for (int i = 16; i < 32; i++) exp[i] = poison[i];
+    asm volatile(
+        "vmovdqa (%[p]), %%ymm14\n"
+        "movdqa (%[a]), %%xmm14\n"
+        "gf2p8affineinvqb $0x63, (%[b]), %%xmm14\n"
+        "vmovdqa %%ymm14, (%[o]); vzeroupper\n"
+        : : [p]"r"(poison), [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm14", "memory"
+    );
+    check_bytes("gf2p8affineinvqb.sse.mem_keep_ymm", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, a, 0x00u, 16, 1);
+    asm volatile("movdqa (%[a]), %%xmm15; gf2p8affineinvqb $0x00, %%xmm15, %%xmm15; movdqa %%xmm15, (%[o])"
+                 : : [a]"r"(a), [o]"r"(got) : "xmm15", "memory");
+    check_bytes("gf2p8affineinvqb.sse.d_eq_s", got, exp, 16);
+
+    /* 3) VEX 256-bit: low/high/mixed regs, unaligned mem, all 4 aliasing triples (d==v, d==m, v==m, d==v==m) */
+    ref_gf2p8_mul(exp, a, b, 32);
+    asm volatile("vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vgf2p8mulb %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+    check_bytes("vgf2p8mulb.256.lo", got, exp, 32);
+
+    asm volatile("vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vgf2p8mulb %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+    check_bytes("vgf2p8mulb.256.hi", got, exp, 32);
+
+    asm volatile("vmovdqa (%[a]), %%ymm9; %{vex%} vgf2p8mulb (%[m]), %%ymm9, %%ymm11; vmovdqa %%ymm11, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [m]"r"(b_unal + 5), [o]"r"(got) : "ymm9", "ymm11", "memory");
+    check_bytes("vgf2p8mulb.256.mem_unal", got, exp, 32);
+
+    asm volatile("vmovdqa (%[a]), %%ymm8; vmovdqa (%[b]), %%ymm9; %{vex%} vgf2p8mulb %%ymm9, %%ymm8, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm8", "ymm9", "memory");
+    check_bytes("vgf2p8mulb.256.d_eq_v", got, exp, 32);
+
+    asm volatile("vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm8; %{vex%} vgf2p8mulb %%ymm8, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm8", "ymm9", "memory");
+    check_bytes("vgf2p8mulb.256.d_eq_m", got, exp, 32);
+
+    ref_gf2p8_mul(exp, a, a, 32);
+    asm volatile("vmovdqa (%[a]), %%ymm9; %{vex%} vgf2p8mulb %%ymm9, %%ymm9, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [o]"r"(got) : "ymm0", "ymm9", "memory");
+    check_bytes("vgf2p8mulb.256.v_eq_m", got, exp, 32);
+
+    asm volatile("vmovdqa (%[a]), %%ymm15; %{vex%} vgf2p8mulb %%ymm15, %%ymm15, %%ymm15; vmovdqa %%ymm15, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [o]"r"(got) : "ymm15", "memory");
+    check_bytes("vgf2p8mulb.256.all_same", got, exp, 32);
+
+    /* VGF2P8AFFINEQB 256-bit across imm8 in {0x00, 0x63, 0xAA, 0xFF}, aliasing, unaligned mem */
+    ref_gf2p8_affine(exp, a, b, 0x00u, 32, 0);
+    asm volatile("vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vgf2p8affineqb $0x00, %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+    check_bytes("vgf2p8affineqb.256.imm00", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, b, 0x63u, 32, 0);
+    asm volatile("vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vgf2p8affineqb $0x63, %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+    check_bytes("vgf2p8affineqb.256.imm63", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, b, 0xAAu, 32, 0);
+    asm volatile("vmovdqa (%[a]), %%ymm12; %{vex%} vgf2p8affineqb $0xAA, (%[m]), %%ymm12, %%ymm12; vmovdqa %%ymm12, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [m]"r"(b_unal + 5), [o]"r"(got) : "ymm12", "memory");
+    check_bytes("vgf2p8affineqb.256.mem_d_eq_v", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, b, 0xFFu, 32, 0);
+    asm volatile("vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm8; %{vex%} vgf2p8affineqb $0xFF, %%ymm8, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm8", "ymm9", "memory");
+    check_bytes("vgf2p8affineqb.256.d_eq_m", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, a, 0x63u, 32, 0);
+    asm volatile("vmovdqa (%[a]), %%ymm13; %{vex%} vgf2p8affineqb $0x63, %%ymm13, %%ymm13, %%ymm13; vmovdqa %%ymm13, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [o]"r"(got) : "ymm13", "memory");
+    check_bytes("vgf2p8affineqb.256.all_same_hi", got, exp, 32);
+
+    asm volatile("vmovdqa (%[a]), %%ymm2; %{vex%} vgf2p8affineqb $0x63, %%ymm2, %%ymm2, %%ymm2; vmovdqa %%ymm2, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [o]"r"(got) : "ymm2", "memory");
+    check_bytes("vgf2p8affineqb.256.all_same_lo", got, exp, 32);
+
+    /* VGF2P8AFFINEINVQB 256-bit across imm8, aliasing (lo & hi), unaligned mem */
+    ref_gf2p8_affine(exp, a, b, 0x00u, 32, 1);
+    asm volatile("vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vgf2p8affineinvqb $0x00, %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+    check_bytes("vgf2p8affineinvqb.256.imm00", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, b, 0x63u, 32, 1);
+    asm volatile("vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm8; %{vex%} vgf2p8affineinvqb $0x63, %%ymm8, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm8", "ymm9", "memory");
+    check_bytes("vgf2p8affineinvqb.256.d_eq_m_hi", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, b, 0xAAu, 32, 1);
+    asm volatile("vmovdqa (%[a]), %%ymm8; %{vex%} vgf2p8affineinvqb $0xAA, (%[m]), %%ymm8, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [m]"r"(b_unal + 5), [o]"r"(got) : "ymm8", "memory");
+    check_bytes("vgf2p8affineinvqb.256.mem_d_eq_v", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, a, 0xFFu, 32, 1);
+    asm volatile("vmovdqa (%[a]), %%ymm14; %{vex%} vgf2p8affineinvqb $0xFF, %%ymm14, %%ymm14, %%ymm14; vmovdqa %%ymm14, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [o]"r"(got) : "ymm14", "memory");
+    check_bytes("vgf2p8affineinvqb.256.all_same_hi", got, exp, 32);
+
+    asm volatile("vmovdqa (%[a]), %%ymm3; %{vex%} vgf2p8affineinvqb $0xFF, %%ymm3, %%ymm3, %%ymm3; vmovdqa %%ymm3, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [o]"r"(got) : "ymm3", "memory");
+    check_bytes("vgf2p8affineinvqb.256.all_same_lo", got, exp, 32);
+
+    asm volatile("vmovdqa (%[a]), %%ymm9; %{vex%} vgf2p8affineinvqb $0xFF, %%ymm9, %%ymm9, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                 : : [a]"r"(a), [o]"r"(got) : "ymm0", "ymm9", "memory");
+    check_bytes("vgf2p8affineinvqb.256.v_eq_m", got, exp, 32);
+
+    /* 4) Dirty YMM8..15 cache flush interoperability: AVX2 dirty writes -> GFNI -> AVX2 */
+    {
+        uint8_t t1[32], t2[32], t3[32];
+        for (int i = 0; i < 32; i++) t1[i] = (uint8_t)(a[i] ^ b[i]);
+        ref_gf2p8_mul(t2, t1, b, 32);
+        ref_gf2p8_affine(t3, t2, a, 0x63u, 32, 1);
+        for (int i = 0; i < 32; i++) exp[i] = (uint8_t)(t3[i] + t1[i]);
+        asm volatile(
+            "vmovdqa (%[a]), %%ymm8; vmovdqa (%[b]), %%ymm9\n"
+            "vpxor %%ymm9, %%ymm8, %%ymm10\n"
+            "%{vex%} vgf2p8mulb %%ymm9, %%ymm10, %%ymm11\n"
+            "%{vex%} vgf2p8affineinvqb $0x63, %%ymm8, %%ymm11, %%ymm12\n"
+            "vpaddb %%ymm10, %%ymm12, %%ymm13\n"
+            "vmovdqa %%ymm13, (%[o]); vzeroupper\n"
+            : : [a]"r"(a), [b]"r"(b), [o]"r"(got)
+            : "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "memory"
+        );
+        check_bytes("gfni.ymm_cache_interop", got, exp, 32);
+    }
+
+    /* 5) VEX 128-bit (L=0) MUST zero upper 128 bits of YMM (all 3 instructions, reg & unaligned mem) */
+    ref_gf2p8_mul(exp, a, b, 16);
+    for (int i = 16; i < 32; i++) exp[i] = 0;
+    asm volatile("vmovdqa (%[p]), %%ymm8; vmovdqa (%[a]), %%xmm9; %{vex%} vgf2p8mulb (%[m]), %%xmm9, %%xmm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [p]"r"(poison), [a]"r"(a), [m]"r"(b_unal + 5), [o]"r"(got) : "ymm8", "ymm9", "memory");
+    check_bytes("vgf2p8mulb.128_zext_hi", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, b, 0xAAu, 16, 0);
+    for (int i = 16; i < 32; i++) exp[i] = 0;
+    asm volatile("vmovdqa (%[p]), %%ymm8; vmovdqa (%[a]), %%xmm9; %{vex%} vgf2p8affineqb $0xAA, (%[m]), %%xmm9, %%xmm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [p]"r"(poison), [a]"r"(a), [m]"r"(b_unal + 5), [o]"r"(got) : "ymm8", "ymm9", "memory");
+    check_bytes("vgf2p8affineqb.128_zext_hi", got, exp, 32);
+
+    ref_gf2p8_affine(exp, a, b, 0x63u, 16, 1);
+    for (int i = 16; i < 32; i++) exp[i] = 0;
+    asm volatile("vmovdqa (%[p]), %%ymm8; vmovdqa (%[a]), %%xmm9; %{vex%} vgf2p8affineinvqb $0x63, (%[m]), %%xmm9, %%xmm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                 : : [p]"r"(poison), [a]"r"(a), [m]"r"(b_unal + 5), [o]"r"(got) : "ymm8", "ymm9", "memory");
+    check_bytes("vgf2p8affineinvqb.128_zext_hi", got, exp, 32);
+
+    /* 6) 32-iteration PRNG sweep across all 3 GFNI instructions (256-bit VEX + legacy SSE) */
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    for (int it = 0; it < 32; it++) {
+        for (int k = 0; k < 32; k++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; a[k] = (uint8_t)rng;
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; b[k] = (uint8_t)rng;
+        }
+        ref_gf2p8_mul(exp, a, b, 32);
+        asm volatile("vmovdqa (%[a]), %%ymm1; vmovdqa (%[b]), %%ymm2; %{vex%} vgf2p8mulb %%ymm2, %%ymm1, %%ymm0; vmovdqa %%ymm0, (%[o]); vzeroupper"
+                     : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm0", "ymm1", "ymm2", "memory");
+        check_bytes("vgf2p8mulb.prng", got, exp, 32);
+
+        ref_gf2p8_affine(exp, a, b, 0x63u, 32, 0);
+        asm volatile("vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vgf2p8affineqb $0x63, %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                     : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+        check_bytes("vgf2p8affineqb.prng", got, exp, 32);
+
+        ref_gf2p8_affine(exp, a, b, 0xAAu, 32, 1);
+        asm volatile("vmovdqa (%[a]), %%ymm9; vmovdqa (%[b]), %%ymm10; %{vex%} vgf2p8affineinvqb $0xAA, %%ymm10, %%ymm9, %%ymm8; vmovdqa %%ymm8, (%[o]); vzeroupper"
+                     : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "ymm8", "ymm9", "ymm10", "memory");
+        check_bytes("vgf2p8affineinvqb.prng", got, exp, 32);
+
+        ref_gf2p8_affine(exp, a, b, 0xFFu, 16, 1);
+        asm volatile("movdqa (%[a]), %%xmm0; movdqa (%[b]), %%xmm1; gf2p8affineinvqb $0xFF, %%xmm1, %%xmm0; movdqa %%xmm0, (%[o])"
+                     : : [a]"r"(a), [b]"r"(b), [o]"r"(got) : "xmm0", "xmm1", "memory");
+        check_bytes("gf2p8affineinvqb.sse.prng", got, exp, 16);
+    }
+
+    /* 7) Architectural fault checks: legacy 16B alignment #GP(0), illegal prefixes/W/pp #UD, CR0.TS #NM, XCR0.AVX=0 */
+    check("gfni.sse.mul.align.ok",   call_cpl0_trap(probe_gfni_sse_mul_mem, (uint64_t)b), 0ULL);
+    check("gfni.sse.mul.unal.gp",    call_cpl0_trap(probe_gfni_sse_mul_mem, (uint64_t)(b_unal + 4)), 13ULL);
+    check("gfni.sse.mul.unal.err",   trap_err, 0ULL);
+    check("gfni.sse.aff.unal.gp",    call_cpl0_trap(probe_gfni_sse_aff_mem, (uint64_t)(b_unal + 4)), 13ULL);
+    check("gfni.sse.aff.unal.err",   trap_err, 0ULL);
+    check("gfni.sse.inv.unal.gp",    call_cpl0_trap(probe_gfni_sse_inv_mem, (uint64_t)(b_unal + 4)), 13ULL);
+    check("gfni.sse.inv.unal.err",   trap_err, 0ULL);
+
+    check("gfni.sse.mul.np.ud",      call_cpl0_trap(probe_gfni_sse_mul_np, 0), 6ULL);
+    check("gfni.sse.mul.f2.ud",      call_cpl0_trap(probe_gfni_sse_mul_f2, 0), 6ULL);
+    check("gfni.sse.mul.f3.ud",      call_cpl0_trap(probe_gfni_sse_mul_f3, 0), 6ULL);
+    check("gfni.sse.mul.lock.ud",    call_cpl0_trap(probe_gfni_sse_mul_lock, 0), 6ULL);
+    check("gfni.sse.aff.np.ud",      call_cpl0_trap(probe_gfni_sse_aff_np, 0), 6ULL);
+    check("gfni.sse.inv.f3.ud",      call_cpl0_trap(probe_gfni_sse_inv_f3, 0), 6ULL);
+
+    check("gfni.vex.mul.w1.ud",      call_cpl0_trap(probe_gfni_vex_mul_w1, 0), 6ULL);
+    check("gfni.vex.aff.w0.ud",      call_cpl0_trap(probe_gfni_vex_aff_w0, 0), 6ULL);
+    check("gfni.vex.inv.w0.ud",      call_cpl0_trap(probe_gfni_vex_inv_w0, 0), 6ULL);
+    check("gfni.vex.mul.np.ud",      call_cpl0_trap(probe_gfni_vex_mul_np, 0), 6ULL);
+    check("gfni.vex.aff.f3.ud",      call_cpl0_trap(probe_gfni_vex_aff_f3, 0), 6ULL);
+    check("gfni.vex.inv.f2.ud",      call_cpl0_trap(probe_gfni_vex_inv_f2, 0), 6ULL);
+
+    /* CR0.TS=1: valid legacy SSE (including unaligned mem) & VEX raise #NM (7), while #UD beats #NM */
+    uint64_t cr0_orig = 0;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0_orig));
+    asm volatile("mov %0, %%cr0" : : "r"(cr0_orig | (1ULL << 3)) : "memory");
+    check("gfni.cr0_ts.sse_mul.nm",  call_cpl0_trap(probe_gfni_sse_mul_mem, (uint64_t)(b_unal + 4)), 7ULL);
+    check("gfni.cr0_ts.sse_aff.nm",  call_cpl0_trap(probe_gfni_sse_aff_mem, (uint64_t)(b_unal + 4)), 7ULL);
+    check("gfni.cr0_ts.sse_inv.nm",  call_cpl0_trap(probe_gfni_sse_inv_mem, (uint64_t)(b_unal + 4)), 7ULL);
+    check("gfni.cr0_ts.vex_mul.nm",  call_cpl0_trap(probe_gfni_vex_mul_valid, 0), 7ULL);
+    check("gfni.cr0_ts.vex_aff.nm",  call_cpl0_trap(probe_gfni_vex_aff_valid, 0), 7ULL);
+    check("gfni.cr0_ts.vex_inv.nm",  call_cpl0_trap(probe_gfni_vex_inv_valid, 0), 7ULL);
+    check("gfni.cr0_ts.mul_w1.ud",   call_cpl0_trap(probe_gfni_vex_mul_w1, 0), 6ULL);
+    check("gfni.cr0_ts.aff_w0.ud",   call_cpl0_trap(probe_gfni_vex_aff_w0, 0), 6ULL);
+    check("gfni.cr0_ts.sse_np.ud",   call_cpl0_trap(probe_gfni_sse_mul_np, 0), 6ULL);
+    asm volatile("clts" : : : "memory");
+
+    /* XCR0.AVX=0 (XCR0=3): legacy SSE GFNI succeeds, VEX GFNI raises #UD (6) */
+    asm volatile("xor %%ecx, %%ecx; mov $3, %%eax; xor %%edx, %%edx; xsetbv" : : : "rax", "rcx", "rdx", "memory");
+    check("gfni.no_avx.sse_mul.ok",  call_cpl0_trap(probe_gfni_sse_mul_mem, (uint64_t)b), 0ULL);
+    check("gfni.no_avx.sse_aff.ok",  call_cpl0_trap(probe_gfni_sse_aff_mem, (uint64_t)b), 0ULL);
+    check("gfni.no_avx.sse_inv.ok",  call_cpl0_trap(probe_gfni_sse_inv_mem, (uint64_t)b), 0ULL);
+    check("gfni.no_avx.vex_mul.ud",  call_cpl0_trap(probe_gfni_vex_mul_valid, 0), 6ULL);
+    check("gfni.no_avx.vex_aff.ud",  call_cpl0_trap(probe_gfni_vex_aff_valid, 0), 6ULL);
+    check("gfni.no_avx.vex_inv.ud",  call_cpl0_trap(probe_gfni_vex_inv_valid, 0), 6ULL);
+    asm volatile("xor %%ecx, %%ecx; mov $7, %%eax; xor %%edx, %%edx; xsetbv" : : : "rax", "rcx", "rdx", "memory");
+
+    /* CR4.OSXSAVE=0 toggle: legacy SSE GFNI succeeds, VEX GFNI raises #UD (6), restore -> VEX succeeds */
+    uint64_t cr4_orig = 0;
+    asm volatile("mov %%cr4, %0" : "=r"(cr4_orig));
+    asm volatile("mov %0, %%cr4" : : "r"(cr4_orig & ~(1ULL << 18)) : "memory");
+    check("gfni.no_osxsave.sse_mul.ok", call_cpl0_trap(probe_gfni_sse_mul_mem, (uint64_t)b), 0ULL);
+    check("gfni.no_osxsave.vex_mul.ud", call_cpl0_trap(probe_gfni_vex_mul_valid, 0), 6ULL);
+    check("gfni.no_osxsave.vex_aff.ud", call_cpl0_trap(probe_gfni_vex_aff_valid, 0), 6ULL);
+    check("gfni.no_osxsave.vex_inv.ud", call_cpl0_trap(probe_gfni_vex_inv_valid, 0), 6ULL);
+    asm volatile("mov %0, %%cr4" : : "r"(cr4_orig) : "memory");
+    check("gfni.osxsave_on.vex_mul.ok", call_cpl0_trap(probe_gfni_vex_mul_valid, 0), 0ULL);
+    check("gfni.osxsave_on.vex_aff.ok", call_cpl0_trap(probe_gfni_vex_aff_valid, 0), 0ULL);
+    check("gfni.osxsave_on.vex_inv.ok", call_cpl0_trap(probe_gfni_vex_inv_valid, 0), 0ULL);
+}
+
 int run_tests(void) {
     uint32_t eax, ebx, ecx, edx;
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
@@ -1639,6 +2194,7 @@ int run_tests(void) {
     check("cpuid.clwb",       (ebx >> 24) & 1u, 1u);
     check("cpuid.shani",      (ebx >> 29) & 1u, 1u);
     check("cpuid.umip",       (ecx >> 2)  & 1u, 1u);
+    check("cpuid.gfni",       (ecx >> 8)  & 1u, 1u);
     check("cpuid.vaes",       (ecx >> 9)  & 1u, 1u);
     check("cpuid.vpclmulqdq", (ecx >> 10) & 1u, 1u);
     check("cpuid.rdpid",      (ecx >> 22) & 1u, 1u);
@@ -1665,6 +2221,7 @@ int run_tests(void) {
     test_spec_msrs();
     test_xgetbv1();
     test_avx_vnni();
+    test_gfni();
 
     puts("HASH="); put_hex64(fnv_hash); putc('\n');
     puts("FAILS="); put_hex32((uint32_t)fails); putc('\n');
@@ -1699,7 +2256,7 @@ ALLOWED_TALLY_FALLBACKS = {
     "unknown opcode: #UD or a feature only TCG has",
     "hlt",
 }
-EXPECTED_UD_FALLBACK_COUNT = 21
+EXPECTED_UD_FALLBACK_COUNT = 36
 
 
 def build_kernel(tmpdir: Path) -> Path:
@@ -1715,7 +2272,7 @@ def build_kernel(tmpdir: Path) -> Path:
     subprocess.run(["clang", "-target", "x86_64-unknown-none-elf", "-c", str(boot_s), "-o", str(boot_o)], check=True)
     subprocess.run([
         "clang", "-target", "x86_64-unknown-none-elf", "-march=haswell",
-        "-madx", "-msha", "-mrdseed", "-mvaes", "-mvpclmulqdq", "-mavxvnni",
+        "-madx", "-msha", "-mrdseed", "-mvaes", "-mvpclmulqdq", "-mavxvnni", "-mgfni",
         "-mrdpid", "-mclflushopt", "-mclwb", "-mserialize", "-mwbnoinvd",
         "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mno-red-zone", "-fPIE",
         "-c", str(test_c), "-o", str(test_o),
@@ -1817,18 +2374,25 @@ def main():
         tcg = run_mode(args.qemu, args.bios, elf, "TCG", {"LC_HVDBT": "0"})
         hv_m2 = run_mode(args.qemu, args.bios, elf, "HVDBT+I8MM", {"LC_HVDBT": "1", "LC_HVDBT_NO_I8MM": "0"}, tally_path=tally_path)
         hv_m1 = run_mode(args.qemu, args.bios, elf, "HVDBT+M1-fallback", {"LC_HVDBT": "1", "LC_HVDBT_NO_I8MM": "1"})
+        hv_nc = run_mode(args.qemu, args.bios, elf, "HVDBT+no-ymm-cache", {"LC_HVDBT": "1", "LC_HVDBT_NO_YMM_CACHE": "1"})
 
         assert tcg.get("CPUID7_0") is not None, "missing CPUID7_0 output"
         tcg_b, tcg_c, tcg_d = tcg["CPUID7_0"].split(":")
         m2_b, m2_c, m2_d = hv_m2["CPUID7_0"].split(":")
         m1_b, m1_c, _ = hv_m1["CPUID7_0"].split(":")
-        assert tcg_b == m2_b == m1_b and tcg_c == m2_c == m1_c, f"CPUID7_0 EBX/ECX mismatch: {tcg['CPUID7_0']} vs {hv_m2['CPUID7_0']}"
+        nc_b, nc_c, _ = hv_nc["CPUID7_0"].split(":")
+        assert tcg_b == m2_b == m1_b == nc_b and tcg_c == m2_c == m1_c == nc_c, (
+            f"CPUID7_0 EBX/ECX mismatch: {tcg['CPUID7_0']} vs {hv_m2['CPUID7_0']}"
+        )
         # HVDBT auto-ORs STIBP|SSBD (0x88000000) in cpu.c; all other EDX bits must match TCG identically.
         assert (int(m2_d, 16) & ~0x88000000) == int(tcg_d, 16), f"CPUID7_0 EDX mismatch: {m2_d} vs {tcg_d}"
-        assert hv_m2["CPUID7_0"] == hv_m1["CPUID7_0"], f"HVDBT M2 vs M1 CPUID7_0 mismatch: {hv_m2['CPUID7_0']} vs {hv_m1['CPUID7_0']}"
+        assert hv_m2["CPUID7_0"] == hv_m1["CPUID7_0"] == hv_nc["CPUID7_0"], (
+            f"HVDBT mode CPUID7_0 mismatch: {hv_m2['CPUID7_0']} vs {hv_m1['CPUID7_0']} vs {hv_nc['CPUID7_0']}"
+        )
         assert tcg["HASH"] == hv_m2["HASH"], f"TCG vs HVDBT+I8MM mismatch: {tcg['HASH']} != {hv_m2['HASH']}"
         assert tcg["HASH"] == hv_m1["HASH"], f"TCG vs HVDBT+M1 mismatch: {tcg['HASH']} != {hv_m1['HASH']}"
-        print(f"PASS: 0 bit differences across TCG, HVDBT+I8MM, and HVDBT+M1-fallback (hvdbt_sdm_fails=0, tally=clean, hash={tcg['HASH']})")
+        assert tcg["HASH"] == hv_nc["HASH"], f"TCG vs HVDBT+no-ymm-cache mismatch: {tcg['HASH']} != {hv_nc['HASH']}"
+        print(f"PASS: 0 bit differences across TCG, HVDBT+I8MM, HVDBT+M1-fallback, and HVDBT+no-ymm-cache (hvdbt_sdm_fails=0, tally=clean, hash={tcg['HASH']})")
 
 
 if __name__ == "__main__":

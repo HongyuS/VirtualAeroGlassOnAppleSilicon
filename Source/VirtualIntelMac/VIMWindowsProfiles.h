@@ -665,7 +665,8 @@ static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
         // Haswell-noTSX baseline above.
         NSString *const modernFeatures =
             @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip,+vaes,+vpclmulqdq,"
-             "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+arch-capabilities,+spec-ctrl,"
+             "+rdpid,+serialize,+wbnoinvd,+fzrm,+xgetbv1,+avx-vnni,+gfni,"
+             "+arch-capabilities,+spec-ctrl,"
              "+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry,"
              "+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no,"
              "+bhi-no,+pbrsb-no,+gds-no,+rfds-no";

@@ -858,6 +858,7 @@ static const X86OpEntry opcodes_0F38_00toEF[240] = {
     [0xcb] = X86_OP_ENTRY2(SHA256RNDS2, V,dq, W,dq, cpuid(SHA_NI)),
     [0xcc] = X86_OP_ENTRY2(SHA256MSG1,  V,dq, W,dq, cpuid(SHA_NI)),
     [0xcd] = X86_OP_ENTRY2(SHA256MSG2,  V,dq, W,dq, cpuid(SHA_NI)),
+    [0xcf] = X86_OP_ENTRY3(GF2P8MULB,   V,x,  H,x,       W,x,  vex4 chk(W0) cpuid(GFNI) p_66),
 
     [0xdb] = X86_OP_ENTRY3(VAESIMC,     V,dq, None,None, W,dq, vex4 cpuid(AES) p_66),
     [0xdc] = X86_OP_ENTRY3(VAESENC,     V,x,  H,x,       W,x,  vex4 cpuid(AES) p_66),
@@ -1020,6 +1021,8 @@ static const X86OpEntry opcodes_0F3A[256] = {
     [0x4c] = X86_OP_ENTRY4(VPBLENDVB, V,x,  H,x,  W,x,   vex6 chk(W0) cpuid(AVX) p_66 avx2_256),
 
     [0xcc] = X86_OP_ENTRY3(SHA1RNDS4,  V,dq, W,dq, I,b,  cpuid(SHA_NI)),
+    [0xce] = X86_OP_ENTRY4(GF2P8AFFINEQB,    V,x,  H,x,  W,x,  vex4 chk(W1) cpuid(GFNI) p_66),
+    [0xcf] = X86_OP_ENTRY4(GF2P8AFFINEINVQB, V,x,  H,x,  W,x,  vex4 chk(W1) cpuid(GFNI) p_66),
 
     [0xdf] = X86_OP_ENTRY3(VAESKEYGEN, V,dq, W,dq, I,b,  vex4 cpuid(AES) p_66),
 
@@ -2655,6 +2658,11 @@ static bool has_cpuid_feature(DisasContext *s, X86CPUIDFeature cpuid)
         return (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_FSGSBASE);
     case X86_FEAT_SHA_NI:
         return (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_SHA_NI);
+    case X86_FEAT_GFNI:
+        if (!(s->cpuid_7_0_ecx_features & CPUID_7_0_ECX_GFNI)) {
+            return false;
+        }
+        return !(s->prefix & PREFIX_VEX) || (s->cpuid_ext_features & CPUID_EXT_AVX);
 
     case X86_FEAT_AVX_VNNI:
         return (s->cpuid_ext_features & CPUID_EXT_AVX) &&
@@ -3036,11 +3044,13 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         if ((decode.e.check & X86_CHECK_VEX128) && s->vex_l) {
             goto illegal_op;
         }
-        if ((decode.e.check & X86_CHECK_W0) && s->vex_w) {
-            goto illegal_op;
-        }
-        if ((decode.e.check & X86_CHECK_W1) && !s->vex_w) {
-            goto illegal_op;
+        if (s->prefix & PREFIX_VEX) {
+            if ((decode.e.check & X86_CHECK_W0) && s->vex_w) {
+                goto illegal_op;
+            }
+            if ((decode.e.check & X86_CHECK_W1) && !s->vex_w) {
+                goto illegal_op;
+            }
         }
     }
 

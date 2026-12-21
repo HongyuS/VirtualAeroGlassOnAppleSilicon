@@ -2018,7 +2018,7 @@ static bool view_kern_pml4_set(View *v, u32 pml4_idx, u32 key) {
 }
 
 static void view_shared_slot_set(View *v, u32 slot, u32 key) {
-    if (slot >= 31 || !key)
+    if (v->cpl != 3 || slot >= 31 || !key)
         return;
     u32 idx = (u32)(v - views);
     if (v->shared_slot_key[slot] == key && (v->shared_slot_mask & (1u << slot))) {
@@ -2439,9 +2439,15 @@ static View *domain_keeper(u64 pml4e_target, View *requester) {
     return requester;
 }
 
+// Bit 6 (64u): set only when an AVX-capable VM currently has AVX disabled (CR4.OSXSAVE=0 or XCR0[2:1]!=3),
+// keeping steady-state AVX-enabled views and non-AVX VMs at v->cpl == 0 / 3 for shared-domain lookups.
+static inline bool view_avx_disabled(void) {
+    return c->avx_cap != 0 && !((c->cr4 & (1ULL << 18)) != 0 && (c->xcr0 & 6ULL) == 6ULL);
+}
+
 static inline u32 view_mode(void) {
     return c->cpl | (c->compat ? 4u : 0u) | ((c->cpl == 0 && !(c->cr0 & (1ULL << 16))) ? 8u : 0u) |
-           (is_legacy32() ? 16u : 0u) | (is_pae32() ? 32u : 0u);
+           (is_legacy32() ? 16u : 0u) | (is_pae32() ? 32u : 0u) | (view_avx_disabled() ? 64u : 0u);
 }
 // The table alone: shadows are always in step, so a PCID separates nothing here, and XNU gives one address space a PCID per CPU, which would be a view per CPU.
 // In 32-bit PAE, CR3 is 32-byte aligned and multiple 32-bit processes can share one 4 KiB page for their 32-byte PDPTs.
@@ -3216,7 +3222,7 @@ static int shared_row_lookup_or_add(u64 directory, const View *v, u64 rip) {
 // Whether the rip's directory (or L1 2 MB page table on macOS 10.6-10.12) is shared, deciding it now if a second address space has just reached it. Returns its row, or -1.
 static int shared_row(const Walk *w, const View *v, u64 rip) {
     bool compat = c->compat && engine_shared_compat_address(rip);
-    if (!c->share_user || (c->cpl != 3 && !(compat && c->cpl == 0)) ||
+    if (view_avx_disabled() || !c->share_user || (c->cpl != 3 && !(compat && c->cpl == 0)) ||
         (!compat && (c->compat || !engine_shared_user_address(rip))) ||
         w->leaf_level > (compat ? 0 : 1))
         return -1;
@@ -3482,7 +3488,7 @@ again:;
         }
         // Lock-free fast path targeting an already-validated shared kernel PML4 or shared 1 GB user directory
         // in this view: avoids x86_walk() and mon_lock() for both direct links and indirect/return lookups.
-        if (!is_legacy32() && !c->tr_flushed) {
+        if (!is_legacy32() && !c->tr_flushed && !view_avx_disabled()) {
             u32 fast_key = 0;
             if (c->cpl == 0 && (rip >> 47) && c->kern_pml4_active) {
                 u32 pml4 = (u32)((rip >> 39) & 0x1ff);
@@ -3542,7 +3548,7 @@ again:;
     int shared = -1;
     bool need_shared_row = false;
     bool take_pre_lock = false;
-    if (!single && c->share_user && !is_legacy32()) {
+    if (!single && c->share_user && !is_legacy32() && !view_avx_disabled()) {
         bool compat_shared = c->compat && engine_shared_compat_address(rip) && w.leaf_level <= 0;
         bool user64_shared = !c->compat && c->cpl == 3 && engine_shared_user_address(rip) && w.leaf_level <= 1;
         bool kern64_shared = !c->compat && c->cpl == 0 && (rip >> 47);
@@ -3586,11 +3592,11 @@ again:;
         me->lock_site = 2;
         shared = shared_row(&w, v, rip);
         need_shared_row = false;
-        if (!is_legacy32() && !c->tr_flushed) {
+        if (!is_legacy32() && !c->tr_flushed && !view_avx_disabled()) {
             u32 domain_key = 0;
             bool is_kern_shared = false;
             bool is_l2_user = false;
-            if (c->share_user && c->cpl == 0 && (rip >> 47)) {
+            if (c->share_user && !view_avx_disabled() && c->cpl == 0 && (rip >> 47)) {
                 domain_key = 0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu);
                 is_kern_shared = true;
             } else if (shared >= 0) {
@@ -3795,7 +3801,7 @@ again:;
                 }
             }
         }
-    } else if (!is_legacy32() && c->share_user && c->cpl == 0 && (rip >> 47)) {
+    } else if (!is_legacy32() && !view_avx_disabled() && c->share_user && c->cpl == 0 && (rip >> 47)) {
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
         shadow_slot(v, rip, &w, 2, 0);
         v->sees_shared = 1;
@@ -3811,7 +3817,7 @@ again:;
             0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu));
     } else {
         mark_x_slot(shadow_slot(v, rip, &w, 0, 0));
-        if (!is_legacy32() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
+        if (!is_legacy32() && !view_avx_disabled() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
             View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
             if (keeper != v)
                 mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
@@ -9057,6 +9063,7 @@ static void do_mov_cr_write(void) {
                 stop(STOP_UNSUPPORTED, here, 11, v, 0);
             pt_retain_release();
             u64 changed = c->cr4 ^ v;
+            bool was_avx_dis = view_avx_disabled();
             c->cr4 = v;
             if (changed & ((1ULL << 5) | (1ULL << 4) | (1ULL << 20))) {
                 mon_lock();
@@ -9066,6 +9073,10 @@ static void do_mov_cr_write(void) {
                 u64 next = next_rip_lit();
                 if (c->hybrid && dr_state_needs_tcg(c->dr))
                     stop(STOP_FALLBACK, next, FB_DR, 4, c->cr4);
+                c->elr = translate_here(next, 0, 0, false);
+            } else if (view_avx_disabled() != was_avx_dis) {
+                u64 next = next_rip_lit();
+                view_switch(cr3_key(c->cr3), view_mode());
                 c->elr = translate_here(next, 0, 0, false);
             }
             break;
@@ -11551,7 +11562,13 @@ static void mon_sync_body(void) {
                     x86_gp0();
                     break;
                 }
+                bool was_avx_dis = view_avx_disabled();
                 c->xcr0 = val;
+                if (view_avx_disabled() != was_avx_dis) {
+                    u64 next = next_rip_lit();
+                    view_switch(cr3_key(c->cr3), view_mode());
+                    c->elr = translate_here(next, 0, 0, false);
+                }
                 break;
             }
             case SVC_LSL:

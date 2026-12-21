@@ -333,6 +333,9 @@ static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
 }
 
 static int block_key(int view, u64 cr3, int cpl, u64 rip, bool single) {
+    // Keep AVX-disabled blocks on an AVX-capable VM private to their view so they never alias AVX-enabled shared blocks.
+    if (tr_has_tzcnt && !tr_has_avx)
+        return view;
     if (walk_paging_flags & TR_WALK_LEGACY32) {
         if (!single) {
             int pfn_shared = pfn_user_key(cr3, cpl, rip);
@@ -6409,20 +6412,29 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         break;
                     }
                     if (in->reg == 4) {
-                        // Fast-path CR4 writes (e.g. XNU's CR4.PGE toggle TLB flushes) when only supported CR4_OK bits are set.
+                        // Fast-path CR4 writes (e.g. XNU's CR4.PGE toggle TLB flushes) when only supported CR4_OK bits are set
+                        // and no view/paging mode bit (PSE, PAE, OSXSAVE, SMEP) changes.
                         // Keep emit_monitor_op(in) last for consistent terminator layout.
                         const u64 cr4_ok = (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6) |
                             (1ULL << 7) | (1ULL << 8) | (1ULL << 9) | (1ULL << 10) | (1ULL << 16) | (1ULL << 17) |
                             (1ULL << 18) | (1ULL << 20);
+                        const u64 cr4_mode = (1ULL << 4) | (1ULL << 5) | (1ULL << 18) | (1ULL << 20);
+                        Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)};
                         movimm(S0, ~cr4_ok);
                         logic_reg(1, 0, 0, S1, in->rm, S0);
-                        u32 *slow = tr_cc;
+                        u32 *slow1 = tr_cc;
                         cbz(1, 1, S1, 0); // unsupported CR4 bit -> monitor stop/fallback
-                        Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)};
+                        ldst(1, 8, S2, a);
+                        logic_reg(1, 2, 0, S1, S2, in->rm);
+                        movimm(S0, cr4_mode);
+                        logic_reg(1, 0, 0, S1, S1, S0);
+                        u32 *slow2 = tr_cc;
+                        cbz(1, 1, S1, 0); // mode-changing CR4 bit -> monitor view/shadow switch
                         ldst(0, 8, in->rm, a);
                         u32 *done = tr_cc;
                         b_rel(0);
-                        *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
+                        *slow1 |= ((u32)(tr_cc - slow1) & 0x7ffff) << 5;
+                        *slow2 |= ((u32)(tr_cc - slow2) & 0x7ffff) << 5;
                         emit_monitor_op(in);
                         *done |= (u32)(tr_cc - done) & 0x3ffffff;
                         break;
@@ -8127,7 +8139,7 @@ TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx
             if (hit)
                 hit_key = view;
         }
-        if (hit) {
+        if (hit && hblocks[hit - 1].avx == tr_has_avx) {
             if ((hit_key & KEY_DOMAIN) && cpl == 3)
                 stats.shared_found++;
             TrResult r = {0};

@@ -46,6 +46,7 @@
 #define OFF_CTX_END (10ULL << 20) // 4 MB = 64 * 64 KB
 #define OFF_MON_CPU (10ULL << 20) // EL1 rw: per vCPU, CTX_SLOT apart too (10..14 MB), the monitor's own state and stack
 #define OFF_CONST (14ULL << 20) // EL0 ro: tables translated code reads, as it cannot read its own code cache (14..16 MB). recip.h's come first
+#define OFF_CONST_GF2P8_INV (OFF_CONST + 0x4000ULL) // 256-byte GF(2^8) multiplicative inverse LUT mod 0x11B (inv(0) = 0)
 #define OFF_PT (16ULL << 20) // EL1 rw: static hole tables (16..20 MB)
 #define PT_STATIC_BYTES (4ULL << 20)
 // Exact per-frame DMA/TCG write overflow bitmaps (128..146 MB, lazily paged; 16 MB L0 = 1 bit/frame up to 512 GB, 256 KB L1 = 1 bit/64 L0 words).
@@ -635,6 +636,8 @@ typedef struct {
     // Non-zero when HC_BOUNDARY exited from SVC_HLT: holds the post-HLT RIP so QEMU can
     // retire HLT cleanly if a queued vCPU-thread timer work item posts an interrupt.
     uint64_t hlt_boundary_next_rip;
+    // Non-zero when the VM advertises AVX/VEX support (options.tzcntLzcnt); monitor separates views when AVX is disabled.
+    uint32_t avx_cap, avx_cap_pad;
 } EngineCtx;
 
 #define MON_FP_RES_X87_BIT    1

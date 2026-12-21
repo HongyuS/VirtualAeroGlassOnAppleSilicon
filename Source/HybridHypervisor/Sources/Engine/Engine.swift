@@ -400,6 +400,7 @@ public final class Engine {
             sys_icache_invalidate(priv + Int(sOff), stubCopyBytes)
         }
         memcpy(priv + Int(kOffConst), engine_recip_table_ptr(), 2 * Int(RECIP_ENTRIES) * MemoryLayout<UInt32>.size)
+        memcpy(priv + Int(kOffConstGf2p8Inv), engine_gf2p8_inv_table_ptr(), 256)
 
         // Static tables for the private slots, 2 MB blocks, shared by every shadow root.
         var next = kOffPT
@@ -566,6 +567,7 @@ public final class Engine {
         ctx.pointee.cr0 = 0x8001_0033
         ctx.pointee.cr4 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 0x50620 : 0x620
         ctx.pointee.xcr0 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 7 : 0
+        ctx.pointee.avx_cap = options.tzcntLzcnt ? 1 : 0
         ctx.pointee.efer = 0xD01
         ctx.pointee.dr.6 = 0xFFFF_0FF0
         ctx.pointee.dr.7 = 0x400
