@@ -47,10 +47,9 @@ NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
 }
 
 /// Whether a guest shown in the New Machine wizard is currently enabled for VM creation.
-/// Windows 11 stays visible (disabled with an info popover) until TPM 2.0 and
-/// Secure Boot certificates are supported for unmodified Windows 11 ISOs.
+/// All Windows creation eras (including Windows 11 with virtual TPM 2.0 + UEFI) are enabled.
 NS_INLINE BOOL VIMCreationGuestIsEnabled(NSString *guest) {
-    return ![guest isEqual:@"win11"];
+    return [VIMCreationGuestChoices(NO) containsObject:guest ?: @""];
 }
 
 // Budget populated System/Data bytes, their sparse QCOW2 export and working

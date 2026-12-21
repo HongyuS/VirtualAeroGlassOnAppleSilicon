@@ -1,6 +1,7 @@
 #import "VIMSnapshotManager.h"
 #import "VIMLocalization.h"
 #import "VIMHostSupport.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -10,7 +11,7 @@
 - (instancetype)init {
     if((self=[super init])) {
         self.identifier=@"";self.parentIdentifier=@"";self.name=@"";self.notes=@"";
-        self.createdAt=[NSDate date];self.tag=@"";self.nvramFile=@"";
+        self.createdAt=[NSDate date];self.tag=@"";self.nvramFile=@"";self.tpmFile=@"";
         self.children=[NSMutableArray array];
     }
     return self;
@@ -26,6 +27,131 @@ static NSMutableSet<NSString *> *VIMActiveSnapshotPackages(void) {
 
 static NSError *VIMSnapshotError(NSString *message) {
     return [NSError errorWithDomain:@"VirtualIntelMac.Snapshots" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+
+static NSError *VIMSnapshotPOSIXError(int err) {
+    return [NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil];
+}
+
+static NSURL * _Nullable VIMResolveSnapshotArtifactURL(NSURL *package, NSString *relPath) {
+    if(!relPath.length||relPath.isAbsolutePath||[[relPath pathComponents] containsObject:@".."])return nil;
+    NSURL *base=package.URLByStandardizingPath;
+    NSURL *resolved=[[base URLByAppendingPathComponent:relPath] URLByStandardizingPath];
+    NSString *prefix=[base.path stringByAppendingString:@"/"];
+    return [resolved.path hasPrefix:prefix]?resolved:nil;
+}
+
+static BOOL VIMEnsureDirectoryWithMode(NSURL *dirURL, mode_t mode, NSError **error) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    if(![fm createDirectoryAtURL:dirURL withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@(mode)} error:error]) {
+        return NO;
+    }
+    struct stat st;
+    if(lstat(dirURL.fileSystemRepresentation,&st)!=0) {
+        if(error)*error=VIMSnapshotPOSIXError(errno);
+        return NO;
+    }
+    if(!S_ISDIR(st.st_mode)) {
+        if(error)*error=VIMSnapshotPOSIXError(ENOTDIR);
+        return NO;
+    }
+    if(chmod(dirURL.fileSystemRepresentation,mode)!=0) {
+        if(error)*error=VIMSnapshotPOSIXError(errno);
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL VIMAtomicCopyRegularFile(NSURL *srcURL, NSURL *dstURL, mode_t fileMode, NSError **error) {
+    int srcFD=open(srcURL.fileSystemRepresentation, O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if(srcFD<0) {
+        if(error)*error=VIMSnapshotPOSIXError(errno);
+        return NO;
+    }
+    struct stat srcStat;
+    if(fstat(srcFD,&srcStat)!=0) {
+        int saved=errno;
+        close(srcFD);
+        if(error)*error=VIMSnapshotPOSIXError(saved);
+        return NO;
+    }
+    if(!S_ISREG(srcStat.st_mode)) {
+        close(srcFD);
+        if(error)*error=VIMSnapshotPOSIXError(EINVAL);
+        return NO;
+    }
+    NSURL *parentDir=dstURL.URLByDeletingLastPathComponent;
+    NSString *tmpName=[NSString stringWithFormat:@".%@.%@.tmp",dstURL.lastPathComponent,NSUUID.UUID.UUIDString];
+    NSURL *tmpURL=[parentDir URLByAppendingPathComponent:tmpName];
+    int dstFD=open(tmpURL.fileSystemRepresentation, O_CREAT|O_WRONLY|O_EXCL|O_NOFOLLOW|O_CLOEXEC, fileMode);
+    if(dstFD<0) {
+        int saved=errno;
+        close(srcFD);
+        if(error)*error=VIMSnapshotPOSIXError(saved);
+        return NO;
+    }
+    if(fchmod(dstFD,fileMode)!=0) {
+        int saved=errno;
+        close(dstFD);close(srcFD);
+        unlink(tmpURL.fileSystemRepresentation);
+        if(error)*error=VIMSnapshotPOSIXError(saved);
+        return NO;
+    }
+    uint8_t buf[65536];
+    for(;;) {
+        ssize_t nread=read(srcFD,buf,sizeof(buf));
+        if(nread<0) {
+            if(errno==EINTR)continue;
+            int saved=errno;
+            close(dstFD);close(srcFD);
+            unlink(tmpURL.fileSystemRepresentation);
+            if(error)*error=VIMSnapshotPOSIXError(saved);
+            return NO;
+        }
+        if(nread==0)break;
+        ssize_t off=0;
+        while(off<nread) {
+            ssize_t nw=write(dstFD,buf+off,(size_t)(nread-off));
+            if(nw<0) {
+                if(errno==EINTR)continue;
+                int saved=errno;
+                close(dstFD);close(srcFD);
+                unlink(tmpURL.fileSystemRepresentation);
+                if(error)*error=VIMSnapshotPOSIXError(saved);
+                return NO;
+            }
+            off+=nw;
+        }
+    }
+    if(fsync(dstFD)!=0) {
+        int saved=errno;
+        close(dstFD);close(srcFD);
+        unlink(tmpURL.fileSystemRepresentation);
+        if(error)*error=VIMSnapshotPOSIXError(saved);
+        return NO;
+    }
+    close(srcFD);
+    if(close(dstFD)!=0) {
+        int saved=errno;
+        unlink(tmpURL.fileSystemRepresentation);
+        if(error)*error=VIMSnapshotPOSIXError(saved);
+        return NO;
+    }
+    if(rename(tmpURL.fileSystemRepresentation,dstURL.fileSystemRepresentation)!=0) {
+        int saved=errno;
+        unlink(tmpURL.fileSystemRepresentation);
+        if(error)*error=VIMSnapshotPOSIXError(saved);
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL VIMUnlinkIfPresent(NSURL *url, NSError **error) {
+    if(unlink(url.fileSystemRepresentation)!=0 && errno!=ENOENT && errno!=ENOTDIR) {
+        if(error)*error=VIMSnapshotPOSIXError(errno);
+        return NO;
+    }
+    return YES;
 }
 
 static NSURL *VIMSnapshotsPlistURL(NSURL *package) {
@@ -120,6 +246,7 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
         snap.createdAt=[entry[@"CreatedAt"] isKindOfClass:NSDate.class]?entry[@"CreatedAt"]:[NSDate dateWithTimeIntervalSince1970:0];
         snap.tag=tag;
         snap.nvramFile=[entry[@"NVRAMFile"] isKindOfClass:NSString.class]?entry[@"NVRAMFile"]:@"";
+        snap.tpmFile=[entry[@"TPMFile"] isKindOfClass:NSString.class]?entry[@"TPMFile"]:@"";
         snap.isCurrent=current.length&&[ident isEqual:current];
         [list addObject:snap];
     }
@@ -150,7 +277,10 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
         [VIMActiveSnapshotPackages() addObject:key];
     }
     NSString *diskRel=machine.configuration[@"Disk"]?:@"Disks/System.qcow2";
-    NSString *nvramRel=machine.configuration[@"NVRAM"]?:@"Firmware/NVRAM.fd";
+    NSString *nvramRel=machine.configuration[@"NVRAM"];
+    if(![nvramRel isKindOfClass:NSString.class]||!nvramRel.length) {
+        nvramRel=machine.windowsGuest?@"State/OVMF_VARS.fd":@"Firmware/NVRAM.fd";
+    }
     NSURL *diskURL=[package URLByAppendingPathComponent:diskRel];
     NSURL *nvramURL=[package URLByAppendingPathComponent:nvramRel];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -192,14 +322,48 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
         NSString *tag=[@"vim-" stringByAppendingString:[cleanHex substringToIndex:MIN(12,cleanHex.length)]];
         NSError *error=nil;
         if(!VIMRunQemuImg(qemuImage, @[@"snapshot",@"-c",tag,diskURL.path], &error)){finish(nil,error);return;}
-        NSString *nvramRel=@"";
-        if([fm fileExistsAtPath:nvramURL.path]) {
+        __block NSString *nvramRel=@"";
+        __block NSString *tpmRel=@"";
+        void (^rollback)(void)=^{
+            VIMRunQemuImg(qemuImage, @[@"snapshot",@"-d",tag,diskURL.path], NULL);
+            if(nvramRel.length)unlink([package URLByAppendingPathComponent:nvramRel].fileSystemRepresentation);
+            if(tpmRel.length)unlink([package URLByAppendingPathComponent:tpmRel].fileSystemRepresentation);
+        };
+        struct stat nvStat;
+        BOOL hasNVRAM=NO;
+        if(lstat(nvramURL.fileSystemRepresentation,&nvStat)==0) {
+            if(!S_ISREG(nvStat.st_mode)){rollback();finish(nil,VIMSnapshotPOSIXError(EINVAL));return;}
+            hasNVRAM=YES;
+        } else if(errno!=ENOENT && errno!=ENOTDIR) {
+            int saved=errno;rollback();finish(nil,VIMSnapshotPOSIXError(saved));return;
+        }
+        NSURL *tpmURL=[package URLByAppendingPathComponent:@"State/tpm/tpm2-00.permall"];
+        struct stat tpmStat;
+        BOOL hasTPM=NO;
+        if(lstat(tpmURL.fileSystemRepresentation,&tpmStat)==0) {
+            if(!S_ISREG(tpmStat.st_mode)){rollback();finish(nil,VIMSnapshotPOSIXError(EINVAL));return;}
+            hasTPM=(tpmStat.st_size>0);
+        } else if(errno!=ENOENT && errno!=ENOTDIR) {
+            int saved=errno;rollback();finish(nil,VIMSnapshotPOSIXError(saved));return;
+        }
+        if(hasNVRAM || hasTPM) {
             NSURL *snapDir=VIMSnapshotsDirectoryURL(package);
-            if([fm createDirectoryAtURL:snapDir withIntermediateDirectories:YES attributes:nil error:&error]) {
-                nvramRel=[NSString stringWithFormat:@"State/Snapshots/%@-NVRAM.fd",identifier];
-                NSURL *nvramCopy=[package URLByAppendingPathComponent:nvramRel];
-                [fm removeItemAtURL:nvramCopy error:nil];
-                if(![fm copyItemAtURL:nvramURL toURL:nvramCopy error:&error])nvramRel=@"";
+            if(!VIMEnsureDirectoryWithMode(snapDir, 0700, &error)){rollback();finish(nil,error);return;}
+        }
+        if(hasNVRAM) {
+            nvramRel=[NSString stringWithFormat:@"State/Snapshots/%@-NVRAM.fd",identifier];
+            NSURL *nvramCopy=[package URLByAppendingPathComponent:nvramRel];
+            if(!VIMAtomicCopyRegularFile(nvramURL, nvramCopy, 0600, &error)) {
+                nvramRel=@"";
+                rollback();finish(nil,error);return;
+            }
+        }
+        if(hasTPM) {
+            tpmRel=[NSString stringWithFormat:@"State/Snapshots/%@-tpm2-00.permall",identifier];
+            NSURL *tpmCopy=[package URLByAppendingPathComponent:tpmRel];
+            if(!VIMAtomicCopyRegularFile(tpmURL, tpmCopy, 0600, &error)) {
+                tpmRel=@"";
+                rollback();finish(nil,error);return;
             }
         }
         NSDictionary *existing=[NSDictionary dictionaryWithContentsOfURL:VIMSnapshotsPlistURL(package)];
@@ -213,18 +377,18 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
             @"Notes":trimmedNotes,
             @"CreatedAt":now,
             @"Tag":tag,
-            @"NVRAMFile":nvramRel
+            @"NVRAMFile":nvramRel,
+            @"TPMFile":tpmRel
         };
         [entries addObject:record];
         NSDictionary *updated=@{@"FormatVersion":@1,@"CurrentSnapshotIdentifier":identifier,@"Snapshots":entries};
         if(!VIMWriteSnapshotPlist(updated, VIMSnapshotsPlistURL(package), &error)) {
-            VIMRunQemuImg(qemuImage, @[@"snapshot",@"-d",tag,diskURL.path], NULL);
-            if(nvramRel.length)[fm removeItemAtURL:[package URLByAppendingPathComponent:nvramRel] error:nil];
+            rollback();
             finish(nil,error);return;
         }
         VIMSnapshot *snap=[VIMSnapshot new];
         snap.identifier=identifier;snap.parentIdentifier=parent;snap.name=trimmedName;snap.notes=trimmedNotes;
-        snap.createdAt=now;snap.tag=tag;snap.nvramFile=nvramRel;snap.isCurrent=YES;
+        snap.createdAt=now;snap.tag=tag;snap.nvramFile=nvramRel;snap.tpmFile=tpmRel;snap.isCurrent=YES;
         finish(snap,nil);
     } completion:^(id result, NSError *error) {
         completion((VIMSnapshot *)result, error);
@@ -237,13 +401,45 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
     [self runLockedOperationForMachine:machine block:^(NSURL *package, NSURL *diskURL, NSURL *nvramURL, void (^finish)(id, NSError *)) {
         NSFileManager *fm=NSFileManager.defaultManager;
         NSError *error=nil;
-        if(!VIMRunQemuImg(qemuImage, @[@"snapshot",@"-a",snapshot.tag,diskURL.path], &error)){finish(nil,error);return;}
+        NSURL *savedNVRAM=nil;
         if(snapshot.nvramFile.length) {
-            NSURL *savedNVRAM=[package URLByAppendingPathComponent:snapshot.nvramFile];
-            if([fm fileExistsAtPath:savedNVRAM.path]) {
-                NSData *nvramData=[NSData dataWithContentsOfURL:savedNVRAM options:0 error:&error];
-                if(nvramData)[nvramData writeToURL:nvramURL options:NSDataWritingAtomic error:nil];
-            }
+            savedNVRAM=VIMResolveSnapshotArtifactURL(package, snapshot.nvramFile);
+            if(!savedNVRAM){finish(nil,VIMSnapshotError(VIMLocalized(@"snapshots.invalid-snapshot", @"This snapshot record is invalid.")));return;}
+            struct stat st;
+            if(lstat(savedNVRAM.fileSystemRepresentation,&st)!=0){finish(nil,VIMSnapshotPOSIXError(errno));return;}
+            if(!S_ISREG(st.st_mode)){finish(nil,VIMSnapshotPOSIXError(EINVAL));return;}
+        }
+        NSURL *savedTPM=nil;
+        if(snapshot.tpmFile.length) {
+            savedTPM=VIMResolveSnapshotArtifactURL(package, snapshot.tpmFile);
+            if(!savedTPM){finish(nil,VIMSnapshotError(VIMLocalized(@"snapshots.invalid-snapshot", @"This snapshot record is invalid.")));return;}
+            struct stat st;
+            if(lstat(savedTPM.fileSystemRepresentation,&st)!=0){finish(nil,VIMSnapshotPOSIXError(errno));return;}
+            if(!S_ISREG(st.st_mode)||st.st_size<=0){finish(nil,VIMSnapshotPOSIXError(EINVAL));return;}
+        }
+        if(!VIMRunQemuImg(qemuImage, @[@"snapshot",@"-a",snapshot.tag,diskURL.path], &error)){finish(nil,error);return;}
+        if(savedNVRAM) {
+            if(![fm createDirectoryAtURL:nvramURL.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&error]){finish(nil,error);return;}
+            if(!VIMAtomicCopyRegularFile(savedNVRAM, nvramURL, 0600, &error)){finish(nil,error);return;}
+        }
+        NSURL *tpmDir=[package URLByAppendingPathComponent:@"State/tpm" isDirectory:YES];
+        NSURL *tpmURL=[tpmDir URLByAppendingPathComponent:@"tpm2-00.permall"];
+        NSURL *tpmLockURL=[tpmDir URLByAppendingPathComponent:@".lock"];
+        struct stat tpmDirStat;
+        BOOL hasTPMDir=NO;
+        if(lstat(tpmDir.fileSystemRepresentation,&tpmDirStat)==0) {
+            if(!S_ISDIR(tpmDirStat.st_mode)){finish(nil,VIMSnapshotPOSIXError(ENOTDIR));return;}
+            hasTPMDir=YES;
+        } else if(errno!=ENOENT) {
+            finish(nil,VIMSnapshotPOSIXError(errno));return;
+        }
+        if(hasTPMDir && !VIMUnlinkIfPresent(tpmLockURL, &error)){finish(nil,error);return;}
+        if(savedTPM) {
+            if(!VIMEnsureDirectoryWithMode(tpmDir, 0700, &error)){finish(nil,error);return;}
+            if(!VIMAtomicCopyRegularFile(savedTPM, tpmURL, 0600, &error)){finish(nil,error);return;}
+        } else if(hasTPMDir) {
+            // Rolling back to a pre-TPM snapshot removes post-snapshot TPM state so disk & TPM never desync.
+            if(!VIMUnlinkIfPresent(tpmURL, &error)){finish(nil,error);return;}
         }
         NSMutableDictionary *doc=[[NSDictionary dictionaryWithContentsOfURL:VIMSnapshotsPlistURL(package)] mutableCopy]?:[NSMutableDictionary dictionary];
         doc[@"FormatVersion"]=@1;
@@ -271,7 +467,14 @@ static BOOL VIMRunQemuImg(NSURL *qemuImage, NSArray<NSString *> *arguments, NSEr
                 }
             }
         }
-        if(snapshot.nvramFile.length)[fm removeItemAtURL:[package URLByAppendingPathComponent:snapshot.nvramFile] error:nil];
+        if(snapshot.nvramFile.length) {
+            NSURL *nvramArtifact=VIMResolveSnapshotArtifactURL(package, snapshot.nvramFile);
+            if(nvramArtifact)VIMUnlinkIfPresent(nvramArtifact, NULL);
+        }
+        if(snapshot.tpmFile.length) {
+            NSURL *tpmArtifact=VIMResolveSnapshotArtifactURL(package, snapshot.tpmFile);
+            if(tpmArtifact)VIMUnlinkIfPresent(tpmArtifact, NULL);
+        }
         NSDictionary *existing=[NSDictionary dictionaryWithContentsOfURL:VIMSnapshotsPlistURL(package)];
         NSArray *entries=[existing[@"Snapshots"] isKindOfClass:NSArray.class]?existing[@"Snapshots"]:@[];
         NSString *parentOfDeleted=@"";

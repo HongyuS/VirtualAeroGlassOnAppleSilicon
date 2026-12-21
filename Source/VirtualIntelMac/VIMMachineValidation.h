@@ -65,6 +65,7 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"BridgeInterface": SettingText(64),
             @"NetworkConnected": flag,
             @"ModernHTTPSEnabled": flag,
+            @"TPMEnabled": flag,
             @"MACAddress": ^BOOL(id value, NSString *guest) {
                 return [value isKindOfClass:NSString.class] && (![value length] || VIMNetworkMACAddressIsValid(value));
             },

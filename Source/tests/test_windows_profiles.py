@@ -343,13 +343,15 @@ int main(int argc, const char *argv[]) {
                [biosNvme[1] isEqual:@"nvme,id=system-disk,drive=system,serial=VAG00001,bootindex=2"],
                "SeaBIOS NVMe defaults to bootindex=2 on single PCI nvme device");
 
-        // 3k. Windows 11 (21996, 21H2, 22H2 UBR, 24H2, 26H1, bare Guest="win11") & Future 10.0.30000 / 11.0.32000
+        // 3k. Windows 11 (21996, 21H2, 22H2 UBR, 24H2, 26H2, 26H1, bare Guest="win11") & Future 10.0.30000 / 11.0.32000
+        NSString *expectedWin11CPU = @"Haswell-noTSX,model=165,stepping=3,model-id=Intel Core Processor (Comet Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
         for (NSDictionary *tc in @[
             @{@"guest": @"win11", @"cfg": @{}, @"expBuild": @26100},
             @{@"guest": @"win11", @"cfg": @{@"GuestVersion": @"10.0.21996"}, @"expBuild": @21996},
             @{@"guest": @"win11", @"cfg": @{@"GuestBuild": @"21h2"}, @"expBuild": @22000},
             @{@"guest": @"win11", @"cfg": @{@"GuestBuild": @"10.0.22621.3007"}, @"expBuild": @22621},
             @{@"guest": @"win11", @"cfg": @{@"GuestBuild": @"24h2"}, @"expBuild": @26100},
+            @{@"guest": @"win11", @"cfg": @{@"GuestBuild": @"26h2"}, @"expBuild": @26300},
             @{@"guest": @"win11", @"cfg": @{@"GuestBuild": @"26h1"}, @"expBuild": @28000},
             @{@"guest": @"windows", @"cfg": @{@"GuestVersion": @"10.0.30000", @"GuestArch": @"x64"}, @"expBuild": @30000},
             @{@"guest": @"windows", @"cfg": @{@"GuestVersion": @"11.0.32000", @"GuestArch": @"x64"}, @"expBuild": @32000},
@@ -364,11 +366,32 @@ int main(int argc, const char *argv[]) {
             EXPECT([p[@"AudioDevice"] isEqual:@"ich9-intel-hda"], "Win11/future ich9-intel-hda");
             EXPECT([p[@"WindowsGPU"] isEqual:@"neptune"], "Win11/future neptune");
             EXPECT([p[@"SupportsOVMF64"] boolValue], "Win11/future OVMF64");
-            EXPECT([p[@"CPUModel"] containsString:@"+3dnowprefetch"], "Win11/future prefetchw");
+            EXPECT([p[@"UsesUEFI"] boolValue], "Win11/future UsesUEFI");
+            EXPECT([p[@"RequiresTPM2"] boolValue], "Win11/future RequiresTPM2");
+            EXPECT([p[@"SupportsTPM2"] boolValue], "Win11/future SupportsTPM2");
+            EXPECT([p[@"TPMEnabled"] boolValue], "Win11/future TPMEnabled default YES");
+            EXPECT([p[@"CPUModel"] isEqual:expectedWin11CPU], "Win11/future Tier A Comet Lake CPUID");
             EXPECT([p[@"HyperVFlags"] containsString:@"hv_stimer_direct"] &&
                    [p[@"HyperVFlags"] containsString:@"hv_tlbflush_ext"], "Win11/future 12 HV flags");
             EXPECT([VIMWindowsFirmwareSource(tc[@"guest"], @{@"FirmwareSource": @"ovmf-x64", @"GuestVersion": p[@"GuestVersion"], @"GuestArch": @"x64"}) isEqual:@"ovmf-x64"], "Win11/future honors ovmf-x64");
         }
+
+        // 3m. Virtual TPM 2.0 capability & enablement matrix (VIMWindowsUsesUEFI / VIMWindowsTPMEnabled)
+        EXPECT(VIMWindowsUsesUEFI(@"win11", @{}), "Win11 uses UEFI by default");
+        EXPECT(VIMWindowsTPMEnabled(@"win11", @{}), "Win11 enables TPM 2.0 by default");
+        EXPECT(!VIMWindowsTPMEnabled(@"win11", @{@"TPMEnabled": @NO}), "Win11 honors explicit TPMEnabled=NO");
+        EXPECT(!VIMWindowsTPMEnabled(@"win11", @{@"FirmwareSource": @"seabios"}), "Win11 SeaBIOS forces TPMEnabled=NO");
+        EXPECT(!VIMWindowsTPMEnabled(@"win11", @{@"FirmwareSource": @"seabios", @"TPMEnabled": @YES}), "Win11 SeaBIOS ignores TPMEnabled=YES");
+        EXPECT(!VIMWindowsTPMEnabled(@"win10", @{@"GuestArch": @"x64"}), "Win10 x64 UEFI defaults TPMEnabled=NO");
+        EXPECT(VIMWindowsTPMEnabled(@"win10", @{@"GuestArch": @"x64", @"TPMEnabled": @YES}), "Win10 x64 UEFI honors TPMEnabled=YES");
+        EXPECT(!VIMWindowsTPMEnabled(@"win10", @{@"GuestArch": @"x64", @"FirmwareSource": @"seabios", @"TPMEnabled": @YES}), "Win10 SeaBIOS forces TPMEnabled=NO");
+        EXPECT(!VIMWindowsTPMEnabled(@"win10", @{@"GuestArch": @"x86", @"TPMEnabled": @YES}), "Win10 x86 forces TPMEnabled=NO");
+        EXPECT(VIMWindowsTPMEnabled(@"win81", @{@"GuestArch": @"x64", @"TPMEnabled": @YES}), "Win8.1 x64 UEFI supports opt-in TPM 2.0");
+        EXPECT(VIMWindowsTPMEnabled(@"win8", @{@"GuestArch": @"x64", @"TPMEnabled": @YES}), "Win8 x64 UEFI supports opt-in TPM 2.0");
+        EXPECT(!VIMWindowsTPMEnabled(@"win7", @{@"GuestArch": @"x64", @"TPMEnabled": @YES}), "Win7 forces TPMEnabled=NO");
+        EXPECT(!VIMWindowsTPMEnabled(@"vista", @{@"GuestArch": @"x64", @"TPMEnabled": @YES}), "Vista forces TPMEnabled=NO");
+        EXPECT(!VIMWindowsTPMEnabled(@"winxp", @{@"GuestArch": @"x86", @"TPMEnabled": @YES}), "XP forces TPMEnabled=NO");
+        EXPECT(![VIMWindowsCPUModel(@"win10", @{@"GuestArch": @"x64"}, YES) containsString:@"Comet Lake"], "Win10 keeps Haswell-noTSX CPUID");
 
         // Generic Guest="windows" with XP version infers x86 + XP capabilities cleanly.
         NSDictionary *genericXP = VIMWindowsResolvedProfile(@"windows", @{@"GuestVersion": @"5.1.2600"}, YES, NO);
@@ -471,10 +494,10 @@ int main(int argc, const char *argv[]) {
         }
         NSArray<NSString *> *expectedChoices = @[@"winxp", @"vista", @"win7", @"win8", @"win81", @"win10", @"win11"];
         EXPECT([VIMCreationGuestChoices(NO) isEqual:expectedChoices], "VIMCreationGuestChoices exposes full XP..Win11 family");
-        for (NSString *g in @[@"winxp", @"vista", @"win7", @"win8", @"win81", @"win10"]) {
-            EXPECT(VIMCreationGuestIsEnabled(g), "XP..Win10 enabled in New Machine wizard");
+        for (NSString *g in @[@"winxp", @"vista", @"win7", @"win8", @"win81", @"win10", @"win11"]) {
+            EXPECT(VIMCreationGuestIsEnabled(g), "XP..Win11 enabled in New Machine wizard");
         }
-        EXPECT(!VIMCreationGuestIsEnabled(@"win11"), "Win11 disabled in New Machine wizard until TPM 2.0 / Secure Boot support");
+        EXPECT(!VIMCreationGuestIsEnabled(@"unknown-guest"), "Unknown guest disabled in New Machine wizard");
 
         // Era 1: Pre-WDDM (< 6000: Win2k / XP x86 / XP x64 / Longhorn 4074)
         EXPECT(VIMWindowsDefaultDiskGiB(@"winxp", @{@"GuestArch": @"x86"}) == 32, "XP x86 32G");
@@ -1899,7 +1922,42 @@ int main(int argc, const char *argv[]) {
         EXPECT(![w11Xml containsString:@"NetworkLocation"], "Win11 omits deprecated NetworkLocation");
         EXPECT(![w11Xml containsString:@"SkipMachineOOBE"] && ![w11Xml containsString:@"SkipUserOOBE"], "Win11 omits deprecated SkipMachineOOBE/SkipUserOOBE");
         EXPECT([w11Xml containsString:@"BypassNRO"], "Win11 includes BypassNRO");
-        EXPECT([w11Xml containsString:@"BypassTPMCheck"] && [w11Xml containsString:@"BypassStorageCheck"], "Win11 includes all LabConfig bypasses");
+        EXPECT(![w11Xml containsString:@"LabConfig"] &&
+               ![w11Xml containsString:@"BypassTPMCheck"] &&
+               ![w11Xml containsString:@"BypassSecureBootCheck"] &&
+               ![w11Xml containsString:@"BypassCPUCheck"] &&
+               ![w11Xml containsString:@"BypassRAMCheck"] &&
+               ![w11Xml containsString:@"BypassStorageCheck"],
+               "Standard UEFI+TPM Win11 emits ZERO LabConfig bypasses");
+
+        NSString *w11NoTpmXml = VIMWindowsRenderAutounattendXMLWithHardware(
+            @"win11", @"x64", 26100, 1, @"Professional", nil, @"en-US", @"User", @"", YES, nil, YES, NO, 8192, 80, NO, NO);
+        EXPECT([[NSXMLDocument alloc] initWithXMLString:w11NoTpmXml options:NSXMLNodeLoadExternalEntitiesNever error:&xmlErr] != nil, "Win11 no-TPM XML parses strictly");
+        EXPECT([w11NoTpmXml containsString:@"BypassTPMCheck"] &&
+               ![w11NoTpmXml containsString:@"BypassSecureBootCheck"] &&
+               ![w11NoTpmXml containsString:@"BypassCPUCheck"] &&
+               ![w11NoTpmXml containsString:@"BypassRAMCheck"] &&
+               ![w11NoTpmXml containsString:@"BypassStorageCheck"],
+               "Win11 UEFI with TPM disabled emits ONLY BypassTPMCheck");
+
+        NSString *w11LowHwXml = VIMWindowsRenderAutounattendXMLWithHardware(
+            @"win11", @"x64", 26300, 1, @"Professional", nil, @"en-US", @"User", @"", YES, nil, YES, YES, 3072, 32, NO, NO);
+        EXPECT([[NSXMLDocument alloc] initWithXMLString:w11LowHwXml options:NSXMLNodeLoadExternalEntitiesNever error:&xmlErr] != nil, "Win11 low-HW XML parses strictly");
+        EXPECT(![w11LowHwXml containsString:@"BypassTPMCheck"] &&
+               ![w11LowHwXml containsString:@"BypassSecureBootCheck"] &&
+               ![w11LowHwXml containsString:@"BypassCPUCheck"] &&
+               [w11LowHwXml containsString:@"BypassRAMCheck"] &&
+               [w11LowHwXml containsString:@"BypassStorageCheck"],
+               "Win11 UEFI+TPM below RAM/Storage minimums emits ONLY BypassRAMCheck + BypassStorageCheck");
+
+        NSString *w11BiosXml = VIMWindowsRenderAutounattendXMLWithHardware(
+            @"win11", @"x64", 26100, 1, @"Professional", nil, @"en-US", @"User", @"", YES, nil, NO, NO, 8192, 80, NO, NO);
+        EXPECT([w11BiosXml containsString:@"BypassTPMCheck"] &&
+               [w11BiosXml containsString:@"BypassSecureBootCheck"] &&
+               ![w11BiosXml containsString:@"BypassCPUCheck"] &&
+               ![w11BiosXml containsString:@"BypassRAMCheck"] &&
+               ![w11BiosXml containsString:@"BypassStorageCheck"],
+               "Win11 SeaBIOS emits BypassTPMCheck + BypassSecureBootCheck and never BypassCPUCheck");
         NSString *expectedEncodedPw = VIMWindowsEncodeAutounattendPassword(@"p<w>", NULL);
         EXPECT([w11Xml containsString:@"User&amp;1"], "XML escapes special chars in username");
         EXPECT([w11Xml containsString:@"<PlainText>false</PlainText>"] &&
@@ -2014,8 +2072,7 @@ int main(int argc, const char *argv[]) {
         self.assertIn("if(self.inspectingISO)return;", new_win_src)
         self.assertIn("creation.express-floppy-failed", new_win_src)
         self.assertIn("VIMCreationGuestIsEnabled", new_win_src)
-        self.assertIn("creation.win11-unavailable.title", new_win_src)
-        self.assertIn("showGuestInfo:", new_win_src)
+        self.assertNotIn("creation.win11-unavailable.title", new_win_src)
         self.assertIn("VIMCardInfoButton", new_win_src)
         self.assertIn("creation.windows-storage-note", new_win_src)
         self.assertIn("HasUEFIBoot", new_win_src)

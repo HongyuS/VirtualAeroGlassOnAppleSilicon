@@ -504,12 +504,15 @@ int main(int argc, const char **argv) {
 
 AGENT_AND_MACHINE_PROBE_M = r"""
 #import <AppKit/AppKit.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #import "VIMWindowsGuestAgent.h"
 #import "VIMMachine.h"
+#import "VIMSnapshotManager.h"
 #import "VIMExpressInstallState.h"
 #import "VIMWindowsProfiles.h"
 
@@ -732,6 +735,165 @@ int main(int argc, const char **argv) {
                                                      error:&merr];
         EXPECT(mBios != nil && [mBios.configuration[@"FirmwareSource"] isEqual:@"seabios"],
                "VIMMachine honors explicit FirmwareSource=seabios override for Win10 x64");
+        EXPECT(!mUefi.tpmEnabled && [mUefi.configuration[@"TPMEnabled"] isEqual:@NO],
+               "VIMMachine Win10 x64 defaults TPMEnabled=NO");
+        EXPECT([mUefi saveSettings:@{@"TPMEnabled": @YES} error:&merr] && mUefi.tpmEnabled,
+               "VIMMachine Win10 x64 UEFI honors TPMEnabled=YES");
+        EXPECT(!mBios.tpmEnabled && [mBios saveSettings:@{@"TPMEnabled": @YES} error:&merr] && !mBios.tpmEnabled,
+               "VIMMachine Win10 SeaBIOS clamps tpmEnabled=NO even if TPMEnabled=YES");
+
+        // Win11 TPM 2.0 lifecycle: default TPMEnabled=YES, hasInitializedTPMState, resetTPMState (locked + unlocked),
+        // comma-in-VM-name movePackageToDirectory:, and VIMSnapshotManager NVRAM + TPM atomic 0600 create/restore/rollback/delete.
+        NSURL *qemuImgURL = [NSURL fileURLWithPath:qemuImgPath];
+        VIMMachine *m11 = [VIMMachine createWindowsGuest:@"win11" name:@"Win11, TPM Test" diskGiB:80 cores:4 memoryMiB:4096
+                                            installerISO:origISO
+                                                 options:@{@"GuestArch": @"x64", @"GuestBuild": @26100}
+                                                 library:libURL
+                                               qemuImage:qemuImgURL
+                                                   error:&merr];
+        EXPECT(m11 != nil && merr == nil, "create Win11 VM with comma in name");
+        EXPECT([m11.configuration[@"FirmwareSource"] isEqual:@"ovmf-x64"] &&
+               [m11.configuration[@"TPMEnabled"] isEqual:@YES] && m11.tpmEnabled,
+               "Win11 VM defaults FirmwareSource=ovmf-x64 and tpmEnabled=YES");
+        EXPECT([m11.tpmDirectoryURL.lastPathComponent isEqual:@"tpm"] &&
+               [m11.tpmStateFileURL.lastPathComponent isEqual:@"tpm2-00.permall"],
+               "tpmDirectoryURL and tpmStateFileURL point to State/tpm/tpm2-00.permall");
+        EXPECT(!m11.hasInitializedTPMState, "hasInitializedTPMState is NO before TPM init");
+        EXPECT([m11 resetTPMState:&merr] && merr == nil, "resetTPMState succeeds idempotently when absent");
+
+        // 0-byte stub and symlink must NOT count as initialized TPM state
+        NSFileManager *fm = NSFileManager.defaultManager;
+        EXPECT([fm createDirectoryAtURL:m11.tpmDirectoryURL withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:&merr],
+               "create State/tpm dir");
+        EXPECT([[NSData data] writeToURL:m11.tpmStateFileURL atomically:YES], "write 0-byte TPM stub");
+        EXPECT(!m11.hasInitializedTPMState, "0-byte tpm2-00.permall is NOT initialized");
+        EXPECT([m11 resetTPMState:&merr], "reset removes 0-byte stub");
+        EXPECT(symlink("/etc/hosts", m11.tpmStateFileURL.fileSystemRepresentation) == 0, "create forged symlink");
+        EXPECT(!m11.hasInitializedTPMState, "symlink tpm2-00.permall is NOT initialized");
+        EXPECT([m11 resetTPMState:&merr], "reset unlinks symlink without following");
+        EXPECT([fm fileExistsAtPath:@"/etc/hosts"], "symlink target untouched");
+
+        // Snapshot 1 (pre-TPM): State/OVMF_VARS.fd = VARS-V1, NO tpm2-00.permall
+        NSURL *ovmfVarsURL = [m11.URL URLByAppendingPathComponent:@"State/OVMF_VARS.fd"];
+        EXPECT([[@"VARS-V1" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:ovmfVarsURL atomically:YES], "seed OVMF_VARS.fd V1");
+        __block BOOL opDone = NO;
+        __block VIMSnapshot *snap1 = nil;
+        __block NSError *opErr = nil;
+        [VIMSnapshotManager createSnapshotForMachine:m11 name:@"Pre-TPM" notes:@"Before TPM init" qemuImage:qemuImgURL completion:^(VIMSnapshot *s, NSError *e) {
+            snap1 = s; opErr = e; opDone = YES;
+        }];
+        for (int i = 0; i < 400 && !opDone; i++) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        EXPECT(opDone && snap1 != nil && opErr == nil, "create pre-TPM snapshot succeeds");
+        EXPECT(snap1.nvramFile.length > 0 && snap1.tpmFile.length == 0, "pre-TPM snapshot captures OVMF_VARS.fd and empty tpmFile");
+        struct stat stSnap;
+        EXPECT(lstat([m11.URL URLByAppendingPathComponent:snap1.nvramFile].fileSystemRepresentation, &stSnap) == 0 &&
+               (stSnap.st_mode & 0777) == 0600, "snapshotted OVMF_VARS.fd has mode 0600");
+        EXPECT(lstat([m11.URL URLByAppendingPathComponent:@"State/Snapshots"].fileSystemRepresentation, &stSnap) == 0 &&
+               (stSnap.st_mode & 0777) == 0700, "State/Snapshots directory has mode 0700");
+
+        // Initialize TPM state V2 + OVMF_VARS V2 + stale .lock, then take Snapshot 2
+        EXPECT([[@"VARS-V2" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:ovmfVarsURL atomically:YES], "seed OVMF_VARS.fd V2");
+        EXPECT([[@"TPM-STATE-V2" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:m11.tpmStateFileURL atomically:YES], "seed tpm2-00.permall V2");
+        NSURL *tpmLockFile = [m11.tpmDirectoryURL URLByAppendingPathComponent:@".lock"];
+        EXPECT([[@"LOCK" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:tpmLockFile atomically:YES], "seed stale .lock");
+        EXPECT(m11.hasInitializedTPMState, "hasInitializedTPMState is YES on non-empty regular file");
+
+        opDone = NO; opErr = nil;
+        __block VIMSnapshot *snap2 = nil;
+        [VIMSnapshotManager createSnapshotForMachine:m11 name:@"With-TPM" notes:@"After TPM init" qemuImage:qemuImgURL completion:^(VIMSnapshot *s, NSError *e) {
+            snap2 = s; opErr = e; opDone = YES;
+        }];
+        for (int i = 0; i < 400 && !opDone; i++) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        EXPECT(opDone && snap2 != nil && opErr == nil, "create TPM snapshot succeeds");
+        EXPECT(snap2.nvramFile.length > 0 && snap2.tpmFile.length > 0, "TPM snapshot captures BOTH OVMF_VARS.fd and tpm2-00.permall");
+        EXPECT(lstat([m11.URL URLByAppendingPathComponent:snap2.tpmFile].fileSystemRepresentation, &stSnap) == 0 &&
+               (stSnap.st_mode & 0777) == 0600, "snapshotted tpm2-00.permall has mode 0600");
+        NSArray<VIMSnapshot *> *loadedSnaps = [VIMSnapshotManager snapshotsForMachineURL:m11.URL currentIdentifier:NULL];
+        EXPECT(loadedSnaps.count == 2 && [loadedSnaps[1].tpmFile isEqual:snap2.tpmFile], "Snapshots.plist persists TPMFile");
+
+        // Mutate live state to V3 + stale .lock, then restore Snapshot 2
+        EXPECT([[@"VARS-V3" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:ovmfVarsURL atomically:YES], "mutate OVMF_VARS.fd V3");
+        EXPECT([[@"TPM-STATE-V3" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:m11.tpmStateFileURL atomically:YES], "mutate tpm2-00.permall V3");
+        EXPECT([[@"STALE" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:tpmLockFile atomically:YES], "recreate stale .lock");
+        opDone = NO; opErr = nil;
+        [VIMSnapshotManager restoreSnapshot:snap2 forMachine:m11 qemuImage:qemuImgURL completion:^(NSError *e) {
+            opErr = e; opDone = YES;
+        }];
+        for (int i = 0; i < 400 && !opDone; i++) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        EXPECT(opDone && opErr == nil, "restore Snapshot 2 succeeds");
+        EXPECT([[NSString stringWithContentsOfURL:ovmfVarsURL encoding:NSUTF8StringEncoding error:nil] isEqual:@"VARS-V2"], "restore recovers OVMF_VARS.fd V2");
+        EXPECT([[NSString stringWithContentsOfURL:m11.tpmStateFileURL encoding:NSUTF8StringEncoding error:nil] isEqual:@"TPM-STATE-V2"], "restore recovers tpm2-00.permall V2");
+        EXPECT(lstat(m11.tpmStateFileURL.fileSystemRepresentation, &stSnap) == 0 && (stSnap.st_mode & 0777) == 0600, "restored tpm2-00.permall has mode 0600");
+        EXPECT(lstat(m11.tpmDirectoryURL.fileSystemRepresentation, &stSnap) == 0 && (stSnap.st_mode & 0777) == 0700, "restored State/tpm has mode 0700");
+        EXPECT(![fm fileExistsAtPath:tpmLockFile.path], "restore removes stale State/tpm/.lock");
+
+        // Restore Snapshot 1 (pre-TPM): MUST delete post-snapshot tpm2-00.permall and restore OVMF_VARS V1!
+        opDone = NO; opErr = nil;
+        [VIMSnapshotManager restoreSnapshot:snap1 forMachine:m11 qemuImage:qemuImgURL completion:^(NSError *e) {
+            opErr = e; opDone = YES;
+        }];
+        for (int i = 0; i < 400 && !opDone; i++) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        EXPECT(opDone && opErr == nil, "restore pre-TPM Snapshot 1 succeeds");
+        EXPECT([[NSString stringWithContentsOfURL:ovmfVarsURL encoding:NSUTF8StringEncoding error:nil] isEqual:@"VARS-V1"], "pre-TPM restore recovers OVMF_VARS.fd V1");
+        EXPECT(!m11.hasInitializedTPMState && ![fm fileExistsAtPath:m11.tpmStateFileURL.path],
+               "pre-TPM restore deletes post-snapshot State/tpm/tpm2-00.permall");
+
+        // Delete Snapshot 2: MUST remove BOTH NVRAM and TPM snapshot artifacts
+        NSURL *snap2NvramPath = [m11.URL URLByAppendingPathComponent:snap2.nvramFile];
+        NSURL *snap2TpmPath = [m11.URL URLByAppendingPathComponent:snap2.tpmFile];
+        opDone = NO; opErr = nil;
+        [VIMSnapshotManager deleteSnapshot:snap2 forMachine:m11 qemuImage:qemuImgURL completion:^(NSError *e) {
+            opErr = e; opDone = YES;
+        }];
+        for (int i = 0; i < 400 && !opDone; i++) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        EXPECT(opDone && opErr == nil, "delete Snapshot 2 succeeds");
+        EXPECT(![fm fileExistsAtPath:snap2NvramPath.path] && ![fm fileExistsAtPath:snap2TpmPath.path],
+               "deleteSnapshot removes both NVRAM and TPM snapshot artifacts");
+
+        // Error propagation: missing snapshot artifact MUST fail loudly (never silently swallowed)
+        EXPECT([fm removeItemAtURL:[m11.URL URLByAppendingPathComponent:snap1.nvramFile] error:nil], "delete snap1 nvram artifact");
+        opDone = NO; opErr = nil;
+        [VIMSnapshotManager restoreSnapshot:snap1 forMachine:m11 qemuImage:qemuImgURL completion:^(NSError *e) {
+            opErr = e; opDone = YES;
+        }];
+        for (int i = 0; i < 400 && !opDone; i++) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        EXPECT(opDone && opErr != nil, "restoreSnapshot surfaces error when saved artifact is missing");
+
+        // Re-seed TPM state, test locked-session refusal on resetTPMState:, comma-in-VM-name move, then unlocked reset!
+        EXPECT([[@"TPM-MOVE" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:m11.tpmStateFileURL atomically:YES], "reseed TPM state");
+        EXPECT([[@"LOCK" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:tpmLockFile atomically:YES], "reseed .lock");
+        int runningFD = open([m11.URL URLByAppendingPathComponent:@"State/Session.lock"].fileSystemRepresentation, O_RDWR|O_CREAT|O_CLOEXEC, 0600);
+        EXPECT(runningFD >= 0 && flock(runningFD, LOCK_EX|LOCK_NB) == 0, "acquire simulated running Session.lock");
+        merr = nil;
+        EXPECT(![m11 resetTPMState:&merr] && merr != nil && m11.hasInitializedTPMState,
+               "resetTPMState refuses running VM and preserves TPM state");
+        close(runningFD);
+
+        merr = nil;
+        NSURL *moveDest = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"MovedMachines"] isDirectory:YES];
+        EXPECT([fm createDirectoryAtURL:moveDest withIntermediateDirectories:YES attributes:nil error:&merr], "create move dest dir");
+        merr = nil;
+        NSURL *movedURL = [m11 movePackageToDirectory:moveDest error:&merr];
+        EXPECT(movedURL != nil && merr == nil && [movedURL.lastPathComponent isEqual:@"Win11, TPM Test.vintelmac"],
+               "movePackageToDirectory handles comma in VM name");
+        EXPECT(m11.hasInitializedTPMState &&
+               [[NSString stringWithContentsOfURL:m11.tpmStateFileURL encoding:NSUTF8StringEncoding error:nil] isEqual:@"TPM-MOVE"],
+               "movePackageToDirectory preserves State/tpm/tpm2-00.permall");
+        EXPECT([m11 resetTPMState:&merr] && merr == nil && !m11.hasInitializedTPMState &&
+               ![fm fileExistsAtPath:[m11.tpmDirectoryURL URLByAppendingPathComponent:@".lock"].path],
+               "resetTPMState removes tpm2-00.permall and stale .lock when stopped");
 
         if (g_failures == 0) {
             printf("PASS: agent_and_machine_probe\n");
@@ -811,6 +973,7 @@ class ExpressInstallUXObjCTests(unittest.TestCase):
                     probe_m,
                     VIM_DIR / "VIMWindowsGuestAgent.m",
                     VIM_DIR / "VIMMachine.m",
+                    VIM_DIR / "VIMSnapshotManager.m",
                     VIM_DIR / "VIMExpressInstallState.m",
                 )
             ):
@@ -847,6 +1010,7 @@ class ExpressInstallUXObjCTests(unittest.TestCase):
                     f"-I{VIM_DIR}",
                     *strict_objs,
                     str(VIM_DIR / "VIMInstallerAssembly.m"),
+                    str(VIM_DIR / "VIMHostSupport.m"),
                     str(VIM_DIR / "VIMFirmwareBoot.m"),
                     str(VIM_DIR / "VIMLibraryLocation.m"),
                     str(VIM_DIR / "VIMAlerts.m"),
