@@ -19,6 +19,9 @@
 //   7. Multi-timer same-SINT pending chain: STIMER0 + STIMER1 both expire while SIMP[3] is busy;
 //      draining STIMER0 sets HV_MESSAGE_FLAG_PENDING so ISR auto-issues EOM and drains STIMER1.
 //   8. Masking SINT3 buffers expiry in msg_pending; unmasking SINT3 drains immediately on WRMSR.
+//   9. Clearing/disarming/re-arming STIMER0 via CONFIG=0, non-zero CONFIG (ENABLE=0), COUNT=0,
+//      or future COUNT clears stale msg_pending so subsequent EOM writes neither corrupt SIMP[0]
+//      nor inject spurious SINT0/SINT3 interrupts.
 import CEngine
 import Engine
 import Foundation
@@ -52,8 +55,11 @@ final class HvfStimerSynicMsgTest {
     //   +0x70: t1_sint3_hits (number of SINT3 messages with timer_index == 1)
     //   +0x78: pending_flag_seen (number of SINT3 messages delivered with HV_MESSAGE_FLAG_PENDING == 1)
     //   +0x80: masked_cnt51_snap (cnt_51 snapshot while SINT3 was masked)
+    //   +0x88: cnt_50 (SINT0 hits — must remain 0 in Scenario 9!)
+    //   +0x90: clear_pending_delta51 (cnt_51 delta across Scenario 9a..9d EOMs — must be 0!)
     let dataGPA: UInt64   = 0x6000
     let codeGPA: UInt64   = 0x7000
+    let isr50GPA: UInt64  = 0x7700
     let isr51GPA: UInt64  = 0x7800
     let isr62GPA: UInt64  = 0x7A00
     let stackTop: UInt64  = 0x9000
@@ -62,6 +68,7 @@ final class HvfStimerSynicMsgTest {
     let msrTimeRef: UInt32    = 0x4000_0020
     let msrSimp: UInt32       = 0x4000_0083
     let msrEom: UInt32        = 0x4000_0084
+    let msrSint0: UInt32      = 0x4000_0090
     let msrSint3: UInt32      = 0x4000_0093
     let msrSint4: UInt32      = 0x4000_0094
     let msrStimer0Cfg: UInt32 = 0x4000_00B0
@@ -188,6 +195,18 @@ final class HvfStimerSynicMsgTest {
         return isr
     }
 
+    // SINT0 ISR (vector 0x50, edge EOI — canary for stale msg_pending leaking to SINT0):
+    func emitIsrSint0() -> [UInt8] {
+        var isr: [UInt8] = []
+        isr += [0x50, 0x51, 0x52]
+        isr += [0x48, 0xFF, 0x04, 0x25] + u32LE(UInt32(dataGPA + 0x88))
+        isr += [0x31, 0xC0, 0x31, 0xD2]
+        isr += [0xB9] + u32LE(0x80B)
+        isr += [0x0F, 0x30]
+        isr += [0x5A, 0x59, 0x58, 0x48, 0xCF]
+        return isr
+    }
+
     // SINT4 ISR (vector 0x62, HV_SINT_AUTO_EOI=1 -> MUST NOT write x2APIC EOI):
     func emitIsrSint4AutoEoi() -> [UInt8] {
         let slot4 = UInt32(simpGPA + 4 * 256)
@@ -218,6 +237,7 @@ final class HvfStimerSynicMsgTest {
         storeU64(gdtGPA + 0x08, 0x00AF_9A00_0000_FFFF)
         storeU64(gdtGPA + 0x10, 0x00CF_9200_0000_FFFF)
 
+        setIDTEntry(vector: 0x50, target: isr50GPA)
         setIDTEntry(vector: 0x51, target: isr51GPA)
         setIDTEntry(vector: 0x62, target: isr62GPA)
 
@@ -226,6 +246,7 @@ final class HvfStimerSynicMsgTest {
         for b in 0..<8 { idtr[2 + b] = UInt8((idtGPA >> (b * 8)) & 0xFF) }
         writeBytes(idtrGPA, idtr)
 
+        writeBytes(isr50GPA, emitIsrSint0())
         writeBytes(isr51GPA, emitIsrSint3())
         writeBytes(isr62GPA, emitIsrSint4AutoEoi())
 
@@ -350,6 +371,53 @@ final class HvfStimerSynicMsgTest {
         let waitUnmask = c.count
         c += [0x4C, 0x39, 0x2C, 0x25] + u32LE(UInt32(dataGPA + 0))     // cmp [cnt_51], r13
         c += [0x72, UInt8(bitPattern: Int8(waitUnmask - (c.count + 2)))]
+
+        // Scenario 9: Unmask SINT0 (0x50) as canary and verify STIMER0_CONFIG=0, non-zero
+        // STIMER0_CONFIG (ENABLE=0), STIMER0_COUNT=0, and future STIMER0_COUNT re-arm ALL clear
+        // stale msg_pending so EOM neither corrupts SIMP[0] nor fires spurious SINT0/SINT3 IRQs.
+        emitWrmsrImm(&c, msr: msrSint0, val: 0x50)
+        c += [0x48, 0x8B, 0x04, 0x25] + u32LE(UInt32(dataGPA + 0))
+        c += [0x48, 0x89, 0x04, 0x25] + u32LE(UInt32(dataGPA + 0x90))  // baseline cnt_51
+
+        // 9a: busy SIMP[3] + expired STIMER0 -> STIMER0_CONFIG = 0 -> clear SIMP[3] + EOM
+        c += [0x48, 0xB8] + u32LE(0xBEEF_0001) + u32LE(0)
+        c += [0x48, 0x89, 0x04, 0x25] + u32LE(slot3)
+        emitWrmsrImm(&c, msr: msrStimer0Cnt, val: 12345)
+        emitWrmsrImm(&c, msr: msrStimer0Cfg, val: 0)
+        c += [0xC7, 0x04, 0x25] + u32LE(slot3) + u32LE(0)
+        emitWrmsrImm(&c, msr: msrEom, val: 0)
+
+        // 9b: busy SIMP[3] + expired STIMER0 -> non-zero CONFIG (ENABLE=0) -> clear SIMP[3] + EOM
+        emitWrmsrImm(&c, msr: msrStimer0Cfg, val: stimer0Sint3AutoCfg)
+        c += [0x48, 0xB8] + u32LE(0xBEEF_0002) + u32LE(0)
+        c += [0x48, 0x89, 0x04, 0x25] + u32LE(slot3)
+        emitWrmsrImm(&c, msr: msrStimer0Cnt, val: 12345)
+        emitWrmsrImm(&c, msr: msrStimer0Cfg, val: stimer0Sint3AutoCfg) // non-direct, ENABLE=0
+        c += [0xC7, 0x04, 0x25] + u32LE(slot3) + u32LE(0)
+        emitWrmsrImm(&c, msr: msrEom, val: 0)
+
+        // 9c: busy SIMP[3] + expired STIMER0 -> STIMER0_COUNT = 0 -> clear SIMP[3] + EOM
+        c += [0x48, 0xB8] + u32LE(0xBEEF_0003) + u32LE(0)
+        c += [0x48, 0x89, 0x04, 0x25] + u32LE(slot3)
+        emitWrmsrImm(&c, msr: msrStimer0Cnt, val: 12345)
+        emitWrmsrImm(&c, msr: msrStimer0Cnt, val: 0)
+        c += [0xC7, 0x04, 0x25] + u32LE(slot3) + u32LE(0)
+        emitWrmsrImm(&c, msr: msrEom, val: 0)
+
+        // 9d: busy SIMP[3] + expired STIMER0 -> re-arm STIMER0_COUNT (+5s) -> clear SIMP[3] + EOM
+        c += [0x48, 0xB8] + u32LE(0xBEEF_0004) + u32LE(0)
+        c += [0x48, 0x89, 0x04, 0x25] + u32LE(slot3)
+        emitWrmsrImm(&c, msr: msrStimer0Cnt, val: 12345)
+        emitArmRelative(&c, countMsr: msrStimer0Cnt, delta100ns: 50_000_000)
+        c += [0xC7, 0x04, 0x25] + u32LE(slot3) + u32LE(0)
+        emitWrmsrImm(&c, msr: msrEom, val: 0)
+        emitWrmsrImm(&c, msr: msrStimer0Cfg, val: 0)
+        c += [0x90, 0x90, 0x90, 0x90]
+
+        // Record cnt_51 delta across Scenario 9a..9d (must be 0!)
+        c += [0x48, 0x8B, 0x04, 0x25] + u32LE(UInt32(dataGPA + 0))
+        c += [0x48, 0x2B, 0x04, 0x25] + u32LE(UInt32(dataGPA + 0x90))
+        c += [0x48, 0x89, 0x04, 0x25] + u32LE(UInt32(dataGPA + 0x90))
 
         c += [0xB0, 0x00, 0xE6, 0xF4]
         writeBytes(codeGPA, c)
@@ -561,6 +629,10 @@ final class HvfStimerSynicMsgTest {
         let t1Hits = loadU64(dataGPA + 0x70)
         let pendingSeen = loadU64(dataGPA + 0x78)
         let maskedDelta = loadU64(dataGPA + 0x80)
+        let cnt50 = loadU64(dataGPA + 0x88)
+        let clearPendingDelta51 = loadU64(dataGPA + 0x90)
+        let simp0Hdr = loadU64(simpGPA)
+        let simp3Hdr = loadU64(simpGPA + 3 * 256)
 
         guard exitCode == 0 && iters == 8 else {
             fputs("FAIL exit=\(exitCode) iters=\(iters)\n", stderr)
@@ -582,6 +654,10 @@ final class HvfStimerSynicMsgTest {
             fputs("FAIL Scenario 8 masked SINT3 fired prematurely: maskedDelta=\(maskedDelta)\n", stderr)
             return 13
         }
+        guard cnt50 == 0 && clearPendingDelta51 == 0 && simp0Hdr == 0 && (simp3Hdr & 0xFFFF_FFFF) == 0 else {
+            fputs("FAIL Scenario 9 stale msg_pending leaked: cnt50=\(cnt50) delta51=\(clearPendingDelta51) simp0=0x\(String(simp0Hdr, radix: 16)) simp3=0x\(String(simp3Hdr, radix: 16))\n", stderr)
+            return 14
+        }
 
         // Verify Scenario 3: busy slot preserved payload, set PENDING (bit 40), preserved across boundary, then drained on EOM!
         let expectedBusyHdr: UInt64 = 0x1234_5678 | (1 << 40)
@@ -602,7 +678,7 @@ final class HvfStimerSynicMsgTest {
             return 10
         }
 
-        print("PASS test-hv-stimer-synic-msg (boundaries=\(boundaryCount) cnt51=\(cnt51) cnt62=\(cnt62) perHits=\(perHits) t1Chain=\(t1Hits) pendSeen=\(pendingSeen) pendingBoundary=1 st0_host=0 st2_host=0)")
+        print("PASS test-hv-stimer-synic-msg (boundaries=\(boundaryCount) cnt51=\(cnt51) cnt62=\(cnt62) cnt50=\(cnt50) perHits=\(perHits) t1Chain=\(t1Hits) pendSeen=\(pendingSeen) pendingBoundary=1 clearPendingDelta=\(clearPendingDelta51) st0_host=0 st2_host=0)")
         return 0
     }
 }

@@ -10173,14 +10173,14 @@ static bool hv_wrmsr(u32 m, u64 v) {
                                 st->config = 0;
                                 st->exp_ns = 0;
                                 st->deadline_cnt = 0;
+                                st->msg_pending = false;
+                                st->pending_exp_time = 0;
                                 vtimer_arm_earliest();
                                 return true;
                             }
                             if (hv_fast_stimer_cfg_ready(v_masked)) {
-                                if (v_masked & HV_STIMER_CFG_DIRECT_MODE) {
-                                    st->msg_pending = false;
-                                    st->pending_exp_time = 0;
-                                }
+                                st->msg_pending = false;
+                                st->pending_exp_time = 0;
                                 st->config = v_masked;
                                 if (!(st->config & HV_STIMER_CFG_DIRECT_MODE))
                                     hv_synic_ensure_cached((u32)((st->config >> 16) & 0xFu));
@@ -10250,12 +10250,17 @@ static bool hv_wrmsr(u32 m, u64 v) {
                                     st->config &= ~HV_STIMER_CFG_ENABLE;
                                     st->exp_ns = 0;
                                     st->deadline_cnt = 0;
+                                    st->msg_pending = false;
+                                    st->pending_exp_time = 0;
                                     vtimer_arm_earliest();
                                 } else {
                                     if (st->config & HV_STIMER_CFG_AUTOENABLE)
                                         st->config |= HV_STIMER_CFG_ENABLE;
-                                    if (st->config & HV_STIMER_CFG_ENABLE)
+                                    if (st->config & HV_STIMER_CFG_ENABLE) {
+                                        st->msg_pending = false;
+                                        st->pending_exp_time = 0;
                                         hv_stimer_arm_local(idx);
+                                    }
                                 }
                                 return true;
                             }
