@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <math.h>
 @import AVFoundation;
+@import QuartzCore;
 
 @interface VIMConfigurationDocument : NSView
 @property BOOL drawsWindowBackground;
@@ -167,6 +168,41 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 - (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
     [super concludeDragOperation:sender];
     if(self.dragHighlightHandler)self.dragHighlightHandler(NO);
+}
+@end
+
+@interface VIMSharedFoldersListCardView : NSView
+@property(nonatomic) BOOL dragHighlighted;
+@end
+@implementation VIMSharedFoldersListCardView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if((self=[super initWithFrame:frame])) {
+        self.wantsLayer=YES;
+        self.clipsToBounds=YES;
+        self.layer.cornerRadius=8.0;
+        self.layer.cornerCurve=kCACornerCurveContinuous;
+        self.layer.masksToBounds=YES;
+        [self updateCardAppearance];
+    }
+    return self;
+}
+- (void)setDragHighlighted:(BOOL)dragHighlighted {
+    if(_dragHighlighted==dragHighlighted)return;
+    _dragHighlighted=dragHighlighted;
+    [self updateCardAppearance];
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self updateCardAppearance];
+}
+- (void)updateCardAppearance {
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor=NSColor.textBackgroundColor.CGColor;
+        self.layer.borderColor=self.dragHighlighted
+            ?NSColor.controlAccentColor.CGColor
+            :NSColor.separatorColor.CGColor;
+        self.layer.borderWidth=self.dragHighlighted?1.5:0.5;
+    }];
 }
 @end
 
@@ -366,7 +402,7 @@ static VIMCollectionEdit VIMSetSharedFoldersReadOnlyBatch(NSArray<NSDictionary *
 @property VIMConfigurationSidebar *sidebar;
 @property VIMSharedFoldersTableView *sharedFoldersTable;
 @property NSArray<NSDictionary *> *sharedFoldersItems;
-@property NSBox *sharedFoldersListBox;
+@property VIMSharedFoldersListCardView *sharedFoldersListBox;
 @property NSView *sharedFoldersEmptyView;
 @property NSSegmentedControl *sharedFoldersActions;
 @property NSTextField *sharedFoldersFooterLabel;
@@ -1792,6 +1828,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSBox *outerBox=[NSBox new];
     outerBox.identifier=@"ConfigurationDetailFrame";
     outerBox.boxType=NSBoxCustom;outerBox.borderWidth=0.5;outerBox.borderColor=NSColor.separatorColor;outerBox.cornerRadius=4;
+    outerBox.wantsLayer=YES;outerBox.layer.cornerCurve=kCACornerCurveContinuous;
     if(@available(macOS 26.0,*))outerBox.fillColor=NSColor.controlBackgroundColor;
     else outerBox.fillColor=NSColor.clearColor;
     outerBox.contentViewMargins=NSMakeSize(16,14);
@@ -1800,6 +1837,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSTextField *titleLabel=VIMText(VIMLocalized(@"settings.zero-config-shared-folders", @"Shared Folders"),YES);
     NSBox *badgeBox=[NSBox new];
     badgeBox.boxType=NSBoxCustom;badgeBox.cornerRadius=9;badgeBox.borderWidth=0.5;
+    badgeBox.wantsLayer=YES;badgeBox.layer.cornerCurve=kCACornerCurveContinuous;
     badgeBox.contentViewMargins=NSMakeSize(8,2);
     NSColor *badgeTint=willUseVirtioFS?NSColor.systemGreenColor:NSColor.secondaryLabelColor;
     badgeBox.fillColor=[badgeTint colorWithAlphaComponent:willUseVirtioFS?0.12:0.10];
@@ -1864,7 +1902,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSBox *warningBox=nil;
     if(!willUseVirtioFS&&(!networkConnected||![networkMode isEqual:@"shared"])) {
         warningBox=[NSBox new];
-        warningBox.boxType=NSBoxCustom;warningBox.cornerRadius=6;warningBox.borderWidth=0.5;
+        warningBox.boxType=NSBoxCustom;warningBox.cornerRadius=8;warningBox.borderWidth=0.5;
+        warningBox.wantsLayer=YES;warningBox.layer.cornerCurve=kCACornerCurveContinuous;
         warningBox.borderColor=[NSColor.systemOrangeColor colorWithAlphaComponent:0.45];
         warningBox.fillColor=[NSColor.systemOrangeColor colorWithAlphaComponent:0.10];
         warningBox.contentViewMargins=NSMakeSize(10,8);
@@ -1895,19 +1934,15 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         ]];
     }
 
-    // 4. Native Shared Folders list box + centered empty state + attached macOS +/− footer
-    NSBox *listBox=[NSBox new];
-    listBox.boxType=NSBoxCustom;listBox.cornerRadius=6;listBox.borderWidth=0.5;
-    listBox.borderColor=NSColor.separatorColor;listBox.fillColor=NSColor.textBackgroundColor;
-    listBox.contentViewMargins=NSZeroSize;
-    listBox.wantsLayer=YES;listBox.clipsToBounds=YES;listBox.layer.masksToBounds=YES;
+    // 4. Native Shared Folders list card + centered empty state + attached macOS +/− footer
+    VIMSharedFoldersListCardView *listBox=[[VIMSharedFoldersListCardView alloc] initWithFrame:NSZeroRect];
     self.sharedFoldersListBox=listBox;
 
     VIMSharedFoldersTableView *table=[VIMSharedFoldersTableView new];
-    table.headerView=nil;table.style=NSTableViewStylePlain;
-    table.rowHeight=48;table.intercellSpacing=NSZeroSize;
-    table.gridStyleMask=NSTableViewSolidHorizontalGridLineMask;
-    table.gridColor=[NSColor.separatorColor colorWithAlphaComponent:0.35];
+    table.headerView=nil;table.style=NSTableViewStyleInset;
+    table.rowHeight=50;table.intercellSpacing=NSMakeSize(0,2);
+    table.gridStyleMask=NSTableViewGridNone;
+    table.usesAlternatingRowBackgroundColors=NO;
     table.selectionHighlightStyle=NSTableViewSelectionHighlightStyleRegular;
     table.backgroundColor=NSColor.clearColor;
     table.allowsMultipleSelection=YES;table.allowsEmptySelection=YES;
@@ -1926,8 +1961,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     table.dragHighlightHandler=^(BOOL active){
         VIMConfigurationWindow *s=weakSelf;
         if(!s||!s.sharedFoldersListBox)return;
-        s.sharedFoldersListBox.borderColor=active?NSColor.controlAccentColor:NSColor.separatorColor;
-        s.sharedFoldersListBox.borderWidth=active?1.5:0.5;
+        s.sharedFoldersListBox.dragHighlighted=active;
     };
     self.sharedFoldersContextMenu=[NSMenu new];
     self.sharedFoldersContextMenu.autoenablesItems=NO;
@@ -1969,7 +2003,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     self.sharedFoldersEmptyView=emptyView;
 
     NSBox *footerSeparator=[NSBox new];
-    footerSeparator.boxType=NSBoxSeparator;
+    footerSeparator.boxType=NSBoxCustom;footerSeparator.borderWidth=0;
+    footerSeparator.fillColor=NSColor.separatorColor;
     footerSeparator.translatesAutoresizingMaskIntoConstraints=NO;
 
     NSBox *footerBar=[NSBox new];
@@ -2005,33 +2040,34 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     [footerBar.contentView addSubview:actions];
     [footerBar.contentView addSubview:footerLabel];
     [NSLayoutConstraint activateConstraints:@[
-        [footerBar.heightAnchor constraintEqualToConstant:28],
-        [actions.leadingAnchor constraintEqualToAnchor:footerBar.contentView.leadingAnchor constant:6],
+        [footerBar.heightAnchor constraintEqualToConstant:30],
+        [actions.leadingAnchor constraintEqualToAnchor:footerBar.contentView.leadingAnchor constant:8],
         [actions.centerYAnchor constraintEqualToAnchor:footerBar.contentView.centerYAnchor],
         [footerLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:actions.trailingAnchor constant:10],
         [footerLabel.trailingAnchor constraintEqualToAnchor:footerBar.contentView.trailingAnchor constant:-10],
         [footerLabel.centerYAnchor constraintEqualToAnchor:footerBar.contentView.centerYAnchor]
     ]];
 
-    [listBox.contentView addSubview:listScroll];
-    [listBox.contentView addSubview:emptyView];
-    [listBox.contentView addSubview:footerSeparator];
-    [listBox.contentView addSubview:footerBar];
+    [listBox addSubview:listScroll];
+    [listBox addSubview:emptyView];
+    [listBox addSubview:footerSeparator];
+    [listBox addSubview:footerBar];
     [NSLayoutConstraint activateConstraints:@[
-        [listScroll.leadingAnchor constraintEqualToAnchor:listBox.contentView.leadingAnchor],
-        [listScroll.trailingAnchor constraintEqualToAnchor:listBox.contentView.trailingAnchor],
-        [listScroll.topAnchor constraintEqualToAnchor:listBox.contentView.topAnchor],
+        [listScroll.leadingAnchor constraintEqualToAnchor:listBox.leadingAnchor],
+        [listScroll.trailingAnchor constraintEqualToAnchor:listBox.trailingAnchor],
+        [listScroll.topAnchor constraintEqualToAnchor:listBox.topAnchor],
         [listScroll.bottomAnchor constraintEqualToAnchor:footerSeparator.topAnchor],
         [emptyView.leadingAnchor constraintEqualToAnchor:listScroll.leadingAnchor],
         [emptyView.trailingAnchor constraintEqualToAnchor:listScroll.trailingAnchor],
         [emptyView.topAnchor constraintEqualToAnchor:listScroll.topAnchor],
         [emptyView.bottomAnchor constraintEqualToAnchor:listScroll.bottomAnchor],
-        [footerSeparator.leadingAnchor constraintEqualToAnchor:listBox.contentView.leadingAnchor],
-        [footerSeparator.trailingAnchor constraintEqualToAnchor:listBox.contentView.trailingAnchor],
+        [footerSeparator.leadingAnchor constraintEqualToAnchor:listBox.leadingAnchor],
+        [footerSeparator.trailingAnchor constraintEqualToAnchor:listBox.trailingAnchor],
+        [footerSeparator.heightAnchor constraintEqualToConstant:0.5],
         [footerSeparator.bottomAnchor constraintEqualToAnchor:footerBar.topAnchor],
-        [footerBar.leadingAnchor constraintEqualToAnchor:listBox.contentView.leadingAnchor],
-        [footerBar.trailingAnchor constraintEqualToAnchor:listBox.contentView.trailingAnchor],
-        [footerBar.bottomAnchor constraintEqualToAnchor:listBox.contentView.bottomAnchor]
+        [footerBar.leadingAnchor constraintEqualToAnchor:listBox.leadingAnchor],
+        [footerBar.trailingAnchor constraintEqualToAnchor:listBox.trailingAnchor],
+        [footerBar.bottomAnchor constraintEqualToAnchor:listBox.bottomAnchor]
     ]];
 
     // Assemble outer card vertically with listBox expanding to fill remaining space
@@ -2486,7 +2522,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [cell addSubview:textStack];
         [cell addSubview:accessPopup];
         [NSLayoutConstraint activateConstraints:@[
-            [iconView.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:10],
+            [iconView.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:6],
             [iconView.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
             [iconView.widthAnchor constraintEqualToConstant:28],
             [iconView.heightAnchor constraintEqualToConstant:28],
@@ -2494,7 +2530,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [textStack.trailingAnchor constraintLessThanOrEqualToAnchor:accessPopup.leadingAnchor constant:-10],
             [textStack.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
             [pathLabel.widthAnchor constraintLessThanOrEqualToAnchor:textStack.widthAnchor],
-            [accessPopup.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-10],
+            [accessPopup.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-6],
             [accessPopup.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
             [accessPopup.widthAnchor constraintGreaterThanOrEqualToConstant:100]
         ]];
