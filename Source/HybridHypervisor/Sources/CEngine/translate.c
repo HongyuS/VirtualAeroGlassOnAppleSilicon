@@ -4977,6 +4977,8 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
             bool joined = is_target[i] || !tr_alignment_keeps(in);
             bool cfg_join = is_target[i] && !(i == loop_L && ph_kind == 2);
+            if (is_target[i])
+                tr_sha256_cache_invalidate();
             if (cfg_join) {
                 bool prev_fell_through = (i > ph_lo && !is_uncond_term_op(list[i - 1].op) && list[i - 1].next == in->rip);
                 if (prev_fell_through && tr_ymm_cache_has_dirty())
@@ -5014,6 +5016,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
             tr_ymm_cache_set_defer(!single && !deopt_active && !mmx_deopt_active);
             tr_ymm_cache_set_hint((tr_opt_ymm_cache && !single && !tr_compat && tr_has_avx) ? &ymm_hints[i] : NULL);
+            tr_sha256_cache_before_insn(in);
             insn_arm[i] = tr_cc;
             if (joined)
                 tr_ad_page = ~0ULL;
@@ -5203,6 +5206,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             u32 *aes_done = NULL;
             int n = emit_aes_chain(list, i, span_end, &aes_done);
             if (n > 0) {
+                tr_sha256_cache_invalidate();
                 if (aes_done) {
                     run_done = aes_done;
                     run_end = i + n;
@@ -5227,6 +5231,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         if (!single && !run_done && in->op == OP_SSE && i + 1 < span_end) {
             const Insn *next = &list[i + 1];
             if (tr_try_emit_mov_shufps_fusion(in, next) || tr_try_emit_mov_sse_alu_fusion(in, next)) {
+                tr_sha256_cache_before_insn(next);
                 insn_arm[i + 1] = NULL;
                 stats.op_insns[next->op & 127]++;
                 stats.insns++;
@@ -6277,8 +6282,28 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             case OP_SSE:
             case OP_LDMXCSR:
             case OP_STMXCSR: {
+                int sha_n = (in->op == OP_SSE && !single && !run_done && !mmx_deopt_active && i + 2 < span_end)
+                    ? tr_try_emit_sha256_pair_fusion(list, i, span_end, is_target) : 0;
+                if (sha_n > 0) {
+                    tr_sse_mark_neon_used();
+                    for (int k = 1; k < sha_n; k++) {
+                        insn_arm[i + k] = NULL;
+                        stats.op_insns[list[i + k].op & 127]++;
+                        stats.insns++;
+                    }
+                    for (int k = 0; k < sha_n; k++) {
+                        byte_mask_xmm = update_byte_mask_xmm(byte_mask_xmm, &list[i + k]);
+                        tr_track_update(&list[i + k]);
+                        tr_alignment_update(&list[i + k]);
+                        stk_cache_update_ex(&list[i + k], keep_stk_hoist && peel_stk_nf_mask[i + k]);
+                    }
+                    i += sha_n - 1;
+                    goto check_non_adj;
+                }
                 if (in->op == OP_SSE && !single && !run_done && i + 2 < span_end &&
                     tr_try_emit_pshufd_punpckldq_fusion(in, &list[i + 1], &list[i + 2])) {
+                    tr_sha256_cache_before_insn(&list[i + 1]);
+                    tr_sha256_cache_before_insn(&list[i + 2]);
                     tr_sse_mark_neon_used();
                     insn_arm[i + 1] = NULL;
                     insn_arm[i + 2] = NULL;

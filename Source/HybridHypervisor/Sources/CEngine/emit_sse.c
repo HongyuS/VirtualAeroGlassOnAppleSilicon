@@ -44,6 +44,14 @@ static u8 tr_mmx_exp_set_mask;
 static bool tr_mmx_fp_d_flushed;
 static bool tr_mmx_defer_store;
 
+// Intra-block read-cache for SHA-NI sha256rnds2: when valid, v28 holds unpacked
+// [A, B, C, D] and v29 holds unpacked [E, F, G, H] matching architectural XMM pair
+// (tr_sha256_abef = [F, E, B, A], tr_sha256_cdgh = [H, G, D, C]). Architectural
+// destinations are always written eagerly so every x86 boundary remains exact.
+static bool tr_sha256_valid;
+static int tr_sha256_abef = -1;
+static int tr_sha256_cdgh = -1;
+
 // Tier-1 register cache for upper 128 bits of YMM8..YMM15 across straight-line AVX runs and
 // peeled inner loops. Uses {v26..v31} while hot AVX fast paths use only V_S0 (v24) and V_S1 (v25)
 // (with partial-slot preservation for vpmaddubsw using {v29..v31} while keeping {v26..v28} alive).
@@ -281,6 +289,51 @@ static int ymm_cache_get(int reg, bool load_if_miss, bool will_write, u8 *pin_ma
 
 void tr_alignment_forget(void) { aligned_count = 0; }
 
+void tr_sha256_cache_invalidate(void) {
+    tr_sha256_valid = false;
+    tr_sha256_abef = -1;
+    tr_sha256_cdgh = -1;
+}
+
+void tr_sha256_cache_before_insn(const Insn *in) {
+    if (!tr_sha256_valid)
+        return;
+    switch (in->op) {
+        case OP_MOV:
+        case OP_ALU:
+        case OP_LEA:
+        case OP_INCDEC:
+        case OP_NOP:
+        case OP_MOVZX:
+        case OP_MOVSX:
+        case OP_SHIFT:
+        case OP_PREFETCH:
+            return;
+        case OP_SSE:
+            // MMX ops use v28/v29 as scratch.
+            if ((in->sub < 3 && in->pfx == 0) || (in->sub == 0 && in->opc == 0x77)) {
+                tr_sha256_cache_invalidate();
+                return;
+            }
+            if (in->sub == 6 && in->opc == 0xCB)
+                return;
+            if (in->reg == tr_sha256_abef || in->reg == tr_sha256_cdgh) {
+                tr_sha256_cache_invalidate();
+                return;
+            }
+            if (in->rm_reg && in->sub == 0 &&
+                (in->opc == 0x11 || in->opc == 0x29 || in->opc == 0x7F || in->opc == 0xD6 ||
+                 in->opc == 0x71 || in->opc == 0x72 || in->opc == 0x73) &&
+                (in->rm == tr_sha256_abef || in->rm == tr_sha256_cdgh)) {
+                tr_sha256_cache_invalidate();
+            }
+            return;
+        default:
+            tr_sha256_cache_invalidate();
+            return;
+    }
+}
+
 void tr_sse_state_forget(void) {
     tr_neon_touched = false;
     tr_ymm_hi_zero_mask = 0;
@@ -291,6 +344,7 @@ void tr_sse_state_forget(void) {
     tr_mmx_exp_set_mask = 0;
     tr_mmx_fp_d_flushed = false;
     tr_mmx_defer_store = false;
+    tr_sha256_cache_invalidate();
     tr_ymm_cache_reset();
 }
 
@@ -2841,6 +2895,29 @@ static void emit_sha_ni(const Insn *in) {
             sha_rev128_32(vd, V_S0);
             return;
         case 0xCB: // sha256rnds2 xmm1, xmm2/m128, <xmm0>: 2 rounds using implicit xmm0[63:0]
+            if (in->rm_reg && vd != vs && vd != 0 && vs != 0) {
+                bool hit = tr_sha256_valid && tr_sha256_abef == vs && tr_sha256_cdgh == vd;
+                if (!hit) {
+                    RR(0x4EA00800u, V_S0, vs);        // rev64 V_S0.4s, vs.4s  ([E,F,A,B])
+                    RR(0x4EA00800u, V_S1, vd);        // rev64 V_S1.4s, vd.4s  ([G,H,C,D])
+                    RRR(0x4EC07800u, 28, V_S0, V_S1); // zip2  v28.2d, V_S0.2d, V_S1.2d ([A,B,C,D])
+                    RRR(0x4EC03800u, 29, V_S0, V_S1); // zip1  v29.2d, V_S0.2d, V_S1.2d ([E,F,G,H])
+                }
+                vmov(V_S0, 28);                       // save [A0,B0,C0,D0]
+                vmov(V_S1, 29);                       // save [E0,F0,G0,H0]
+                RRR(0x5E004000u, 28, 29, 0);          // sha256h  q28, q29, v0.4s
+                RRR(0x5E005000u, 29, V_S0, 0);        // sha256h2 q29, q_V_S0, v0.4s
+                RRR(0x4EC07800u, vd, 29, 28);         // zip2  vd.2d, v29.2d, v28.2d ([E2,F2,A2,B2])
+                RR(0x4EA00800u, vd, vd);              // rev64 vd.4s, vd.4s  ([F2,E2,B2,A2])
+                E(0x6E000000u | (u32)V_S0 << 16 | 8u << 11 | 28u << 5 | 28u); // ext v28.16b, v28.16b, V_S0.16b, #8 ([A2,B2,A0,B0])
+                E(0x6E000000u | (u32)V_S1 << 16 | 8u << 11 | 29u << 5 | 29u); // ext v29.16b, v29.16b, V_S1.16b, #8 ([E2,F2,E0,F0])
+                tr_mmx_cached_reg = -1;
+                tr_sha256_valid = true;
+                tr_sha256_abef = vd;
+                tr_sha256_cdgh = vs;
+                return;
+            }
+            tr_sha256_cache_invalidate();
             RR(0x4EA00800u, V_S0, vs);                                                  // rev64 V_S0.4s, vs.4s  ([E,F,A,B])
             RR(0x4EA00800u, V_S1, vd);                                                  // rev64 V_S1.4s, vd.4s  ([G,H,C,D])
             RRR(0x4EC07800u, V_S2, V_S0, V_S1);                                         // zip2  V_S2.2d, V_S0.2d, V_S1.2d ([A,B,C,D])
@@ -3758,6 +3835,103 @@ static void update_xmm_hi_zero(const Insn *in) {
 void emit_sse(const Insn *in, int live) {
     emit_sse_body(in, live);
     update_xmm_hi_zero(in);
+}
+
+static bool is_sha256_xmm0_hi_to_lo(const Insn *in) {
+    if (in->op != OP_SSE || in->sub != 0 || in->pfx != 0x66 || !in->rm_reg || in->memop || in->writes)
+        return false;
+    if (in->opc == 0x70 && in->reg == 0 && in->rm == 0 && ((u32)in->imm & 0xFu) == 0xEu)
+        return true; // pshufd $0x?E, xmm0, xmm0
+    if (in->opc == 0x73 && (in->reg & 7) == 3 && in->rm == 0 && ((u32)in->imm & 0xFFu) == 8u)
+        return true; // psrldq $8, xmm0
+    if (in->opc == 0x6D && in->reg == 0 && in->rm == 0)
+        return true; // punpckhqdq xmm0, xmm0
+    return false;
+}
+
+static bool is_sha256_safe_intervening(const Insn *in, int vd1, int vs1) {
+    if (in->op != OP_SSE || !in->rm_reg || in->memop || in->writes)
+        return false;
+    if (in->reg == 0 || in->reg == vd1 || in->reg == vs1 ||
+        in->rm == 0 || in->rm == vd1 || in->rm == vs1)
+        return false;
+    if (in->sub == 6 && (in->opc == 0xCC || in->opc == 0xCD))
+        return true; // sha256msg1 / sha256msg2
+    if (in->sub == 0 && in->pfx == 0x66 &&
+        (in->opc == 0x6F || in->opc == 0x7F || in->opc == 0xFE || in->opc == 0xEF || in->opc == 0x70))
+        return true; // movdqa, paddd, pxor, pshufd
+    if (in->sub == 1 && in->pfx == 0x66 && in->opc == 0x00)
+        return true; // pshufb
+    if (in->sub == 2 && in->pfx == 0x66 && in->opc == 0x0F)
+        return true; // palignr
+    return false;
+}
+
+// Fuse alternating 4-round SHA-NI pairs:
+//   sha256rnds2 vd1, vs1, <xmm0>
+//   [0..6 independent reg-only SSE message-schedule ops]
+//   pshufd $0x?E / psrldq $8 / punpckhqdq xmm0, xmm0
+//   [0..6 independent reg-only SSE message-schedule ops]
+//   sha256rnds2 vs1, vd1, <xmm0>
+// into one ARM64 sha256h + sha256h2 pair while keeping (ABCD, EFGH) cached in (v28, v29)
+// across consecutive 4-round groups and eagerly materializing both vd1 and vs1.
+int tr_try_emit_sha256_pair_fusion(const Insn *list, int idx, int span_end, const bool *is_target) {
+    const Insn *in0 = &list[idx];
+    if (in0->op != OP_SSE || in0->sub != 6 || in0->opc != 0xCB || !in0->rm_reg || in0->memop)
+        return 0;
+    int vd1 = in0->reg, vs1 = in0->rm;
+    if (vd1 == vs1 || vd1 == 0 || vs1 == 0)
+        return 0;
+    int limit = idx + 8;
+    if (limit >= span_end)
+        limit = span_end - 1;
+    int k_shuf = -1, k_end = -1;
+    for (int j = idx + 1; j <= limit; j++) {
+        if (is_target[j] || list[j - 1].next != list[j].rip)
+            return 0;
+        const Insn *ij = &list[j];
+        if (ij->op == OP_SSE && ij->sub == 6 && ij->opc == 0xCB && ij->rm_reg && !ij->memop &&
+            ij->reg == vs1 && ij->rm == vd1) {
+            if (k_shuf >= 0)
+                k_end = j;
+            break;
+        }
+        if (k_shuf < 0 && is_sha256_xmm0_hi_to_lo(ij)) {
+            k_shuf = j;
+            continue;
+        }
+        if (!is_sha256_safe_intervening(ij, vd1, vs1))
+            return 0;
+    }
+    if (k_end < 0)
+        return 0;
+
+    bool hit = tr_sha256_valid && tr_sha256_abef == vs1 && tr_sha256_cdgh == vd1;
+    if (!hit) {
+        RR(0x4EA00800u, V_S0, vs1);        // rev64 V_S0.4s, vs1.4s  ([E0,F0,A0,B0])
+        RR(0x4EA00800u, V_S1, vd1);        // rev64 V_S1.4s, vd1.4s  ([G0,H0,C0,D0])
+        RRR(0x4EC07800u, 28, V_S0, V_S1);  // zip2  v28.2d, V_S0.2d, V_S1.2d ([A0,B0,C0,D0])
+        RRR(0x4EC03800u, 29, V_S0, V_S1);  // zip1  v29.2d, V_S0.2d, V_S1.2d ([E0,F0,G0,H0])
+    }
+    vmov(V_S0, 28);                        // save [A0,B0,C0,D0]
+    RRR(0x5E004000u, 28, 29, 0);           // sha256h  q28, q29, v0.4s   -> [A4,B4,A2,B2]
+    RRR(0x5E005000u, 29, V_S0, 0);         // sha256h2 q29, q_V_S0, v0.4s -> [E4,F4,E2,F2]
+    // Materialize both architectural destinations off the crypto critical path.
+    RRR(0x4EC07800u, vd1, 29, 28);         // zip2  vd1.2d, v29.2d, v28.2d ([E2,F2,A2,B2])
+    RR(0x4EA00800u, vd1, vd1);             // rev64 vd1.4s, vd1.4s         ([F2,E2,B2,A2])
+    RRR(0x4EC03800u, vs1, 29, 28);         // zip1  vs1.2d, v29.2d, v28.2d ([E4,F4,A4,B4])
+    RR(0x4EA00800u, vs1, vs1);             // rev64 vs1.4s, vs1.4s         ([F4,E4,B4,A4])
+    update_xmm_hi_zero(in0);
+    update_xmm_hi_zero(&list[k_end]);
+
+    for (int j = idx + 1; j < k_end; j++)
+        emit_sse(&list[j], 0);
+
+    tr_mmx_cached_reg = -1;
+    tr_sha256_valid = true;
+    tr_sha256_abef = vs1;
+    tr_sha256_cdgh = vd1;
+    return k_end - idx + 1;
 }
 
 // ---- AVX / AVX2 / FMA3 / F16C (OP_VEX) ----
