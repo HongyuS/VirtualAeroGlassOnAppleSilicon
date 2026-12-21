@@ -47,8 +47,9 @@ static const NSUInteger VIMWindowsBuildWin8HV = 8100;                // Hyper-V 
 static const NSUInteger VIMWindowsBuildWin8DP = 8102;                // usbxhci.sys, e1i63 (e1000e), Q35/OVMF x64, PREFETCHW
 static const NSUInteger VIMWindowsBuildWin81PreviewNVMe = 9431;      // Inbox stornvme.sys
 static const NSUInteger VIMWindowsBuildWin81HiDPI = 9600;            // Native 200% (192 DPI) & Per-Monitor DPI
+static const NSUInteger VIMWindowsBuildWin10RTM = 10240;             // Windows 10 RTM (modern Intel non-AVX-512 ISA baseline)
 static const NSUInteger VIMWindowsBuildWin10RS5HV = 17763;           // hv_stimer_direct, hv_tlbflush_ext, 8G/6c tier
-static const NSUInteger VIMWindowsBuildWin11 = 21996;                // Windows 11 (TPM 2.0 + UEFI + Tier A Comet Lake CPU)
+static const NSUInteger VIMWindowsBuildWin11 = 21996;                // Windows 11 (TPM 2.0 + UEFI + Comet Lake CPUID)
 
 typedef struct VIMWindowsNTVersion {
     NSUInteger major;
@@ -633,8 +634,9 @@ static inline BOOL VIMWindowsTPMEnabled(NSString * _Nullable guest, NSDictionary
 /// - `2600 <= build < 5219 && !is64Bit` (XP x86 / Longhorn pre-reset x86): `coreduo,+sse2,+nx,-monitor`
 /// - `build < 7601` (XP x64 / Server 2003 / Longhorn post-reset / Vista / Win7 RTM 7600 without AVX): `Penryn,+sse4.2,+popcnt,+aes,+pclmulqdq`
 /// - `7601 <= build < 8102` (Win7 SP1 / early Win8 M1-M3): `Haswell-noTSX,...`
-/// - `8102 <= build < 21996` (Win8 DP+ / 6.4 TP / Win10): appends `+3dnowprefetch`
-/// - `build >= 21996` (Win11 / future): Tier A Comet Lake CPUID identity (`model=165,stepping=3`) on Haswell-noTSX HVDBT envelope
+/// - `8102 <= build < 10240` (Win8 DP+ / Win8.1 / 6.4-10.0 TP): appends `+3dnowprefetch`
+/// - `10240 <= build < 21996` (Win10 RTM+): appends modern Intel non-AVX-512 ISA & mitigation flags
+/// - `build >= 21996` (Win11 / future): Comet Lake CPUID identity (`model=165,stepping=3`) plus modern Intel non-AVX-512 ISA & mitigation flags
 static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
                                        NSDictionary * _Nullable config,
                                        BOOL appleSilicon) {
@@ -657,8 +659,22 @@ static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
     // Windows 8 DP+ / 8.1 / 6.4 TP / 10 / 11 x64 require PREFETCHW (+3dnowprefetch)
     // in CPUID 0x80000001:ECX[8]; QEMU's Haswell-noTSX omits it (BSOD 0x0000005D).
     if (noAVX) return @"max,-avx,-xsave,+3dnowprefetch";
-    if (VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin11)) {
-        return @"Haswell-noTSX,model=165,stepping=3,model-id=Intel Core Processor (Comet Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
+    if (VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin10RTM)) {
+        // Expose modern Intel non-AVX-512 instructions and architectural mitigation
+        // bits supported by both HVDBT and QEMU TCG. Windows 7/8/8.1 stay on the
+        // Haswell-noTSX baseline above.
+        NSString *const modernFeatures =
+            @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip,+vaes,+vpclmulqdq,"
+             "+rdpid,+serialize,+wbnoinvd,+fzrm,+arch-capabilities,+spec-ctrl,"
+             "+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry,"
+             "+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no,"
+             "+bhi-no,+pbrsb-no,+gds-no,+rfds-no";
+        if (VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin11)) {
+            return [@"Haswell-noTSX,model=165,stepping=3,model-id=Intel Core Processor (Comet Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
+                    stringByAppendingString:modernFeatures];
+        }
+        return [@"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
+                stringByAppendingString:modernFeatures];
     }
     return @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
 }

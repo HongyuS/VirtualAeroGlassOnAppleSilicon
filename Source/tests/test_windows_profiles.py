@@ -245,6 +245,15 @@ int main(int argc, const char *argv[]) {
         EXPECT(![win7Legacy[@"UsesUSB3"] boolValue], "Win7 SP1 no USB3");
 
         // 3g. Win8 early M3 (7955 < 8102) vs Win8 DP (8102) / CP (8250) / RTM (9200)
+        NSString *expectedWin8BaselineCPU = @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
+        NSString *expectedModernFeatures =
+            @"+adx,+rdseed,+sha-ni,+clflushopt,+clwb,+umip,+vaes,+vpclmulqdq,"
+             "+rdpid,+serialize,+wbnoinvd,+fzrm,+arch-capabilities,+spec-ctrl,"
+             "+rdctl-no,+ibrs-all,+mds-no,+ssb-no,+skip-l1dfl-vmentry,"
+             "+pschange-mc-no,+taa-no,+sbdr-ssdp-no,+fbsdp-no,+psdp-no,"
+             "+bhi-no,+pbrsb-no,+gds-no,+rfds-no";
+        NSString *expectedWin10CPU = [expectedWin8BaselineCPU stringByAppendingFormat:@",%@", expectedModernFeatures];
+
         NSDictionary *win8Early = VIMWindowsResolvedProfile(@"win8", @{@"GuestVersion": @"6.2.7955", @"GuestArch": @"x64"}, YES, NO);
         EXPECT(![win8Early[@"UsesUSB3"] boolValue], "Win8 7955 pre-xHCI");
         EXPECT([win8Early[@"MachineChipset"] isEqual:@"pc"], "Win8 7955 pc");
@@ -257,7 +266,7 @@ int main(int argc, const char *argv[]) {
             EXPECT([p[@"MachineChipset"] isEqual:@"q35"], "Win8 DP+ x64 Q35");
             EXPECT([p[@"NetworkAdapter"] isEqual:@"e1000e"], "Win8 DP+ e1000e");
             EXPECT([p[@"AudioDevice"] isEqual:@"ich9-intel-hda"], "Win8 DP+ x64 ich9-intel-hda");
-            EXPECT([p[@"CPUModel"] containsString:@"+3dnowprefetch"], "Win8 DP+ +3dnowprefetch");
+            EXPECT([p[@"CPUModel"] isEqual:expectedWin8BaselineCPU], "Win8 DP+ stays on Haswell-noTSX baseline");
             EXPECT([p[@"HyperVFlags"] containsString:@"hv_stimer"], "Win8 DP+ synic/stimer");
             EXPECT(![p[@"HyperVFlags"] containsString:@"hv_stimer_direct"], "Win8 DP+ no stimer_direct");
             EXPECT(![p[@"HasInboxNVMe"] boolValue], "Win8 no inbox NVMe (<9431)");
@@ -268,6 +277,7 @@ int main(int argc, const char *argv[]) {
         NSDictionary *win81Prev = VIMWindowsResolvedProfile(@"win81", @{@"GuestVersion": @"6.3.9431", @"GuestArch": @"x64"}, YES, NO);
         EXPECT([win81Prev[@"HasInboxNVMe"] boolValue], "Win8.1 Preview 9431 inbox NVMe");
         EXPECT([win81Prev[@"MachineChipset"] isEqual:@"q35"], "Win8.1 Preview Q35");
+        EXPECT([win81Prev[@"CPUModel"] isEqual:expectedWin8BaselineCPU], "Win8.1 stays on Haswell-noTSX baseline");
 
         // 3i. 2014 Windows Technical Preview (6.4.9841) & 2015 Win10 TP (10.0.9926)
         NSDictionary *tp64 = VIMWindowsResolvedProfile(@"win10", @{@"GuestVersion": @"6.4.9841", @"GuestArch": @"x64"}, YES, NO);
@@ -278,12 +288,13 @@ int main(int argc, const char *argv[]) {
         EXPECT([tp64[@"UsesUSB3"] boolValue], "6.4.9841 USB3");
         EXPECT([tp64[@"HasInboxNVMe"] boolValue], "6.4.9841 NVMe");
         EXPECT([tp64[@"NetworkAdapter"] isEqual:@"e1000e"], "6.4.9841 e1000e");
-        EXPECT([tp64[@"CPUModel"] containsString:@"+3dnowprefetch"], "6.4.9841 prefetchw");
+        EXPECT([tp64[@"CPUModel"] isEqual:expectedWin8BaselineCPU], "6.4.9841 stays on Haswell-noTSX baseline");
         EXPECT([tp64[@"HyperVFlags"] containsString:@"hv_stimer"] && ![tp64[@"HyperVFlags"] containsString:@"hv_stimer_direct"], "6.4.9841 HV tier");
 
         NSDictionary *tp10 = VIMWindowsResolvedProfile(@"win10", @{@"GuestVersion": @"10.0.9926", @"GuestArch": @"x64"}, YES, NO);
         EXPECT([tp10[@"Major"] unsignedIntegerValue] == 10 && [tp10[@"GuestBuild"] unsignedIntegerValue] == 9926, "10.0.9926 TP");
         EXPECT([tp10[@"MachineChipset"] isEqual:@"q35"] && [tp10[@"UsesUSB3"] boolValue], "10.0.9926 Q35+USB3");
+        EXPECT([tp10[@"CPUModel"] isEqual:expectedWin8BaselineCPU], "10.0.9926 TP (< 10240) stays on Haswell-noTSX baseline");
 
         // 3j. Win10 1507 (x86) vs 1809/22H2 (x64)
         NSDictionary *w10_1507_x86 = VIMWindowsResolvedProfile(@"win10", @{@"GuestArch": @"x86", @"GuestBuild": @"1507"}, YES, NO);
@@ -291,10 +302,12 @@ int main(int argc, const char *argv[]) {
         EXPECT([w10_1507_x86[@"MachineChipset"] isEqual:@"pc"], "Win10 x86 pc");
         EXPECT([w10_1507_x86[@"AudioDevice"] isEqual:@"intel-hda"], "Win10 x86 pc intel-hda");
         EXPECT([w10_1507_x86[@"UsesUSB3"] boolValue], "Win10 x86 USB3");
+        EXPECT([w10_1507_x86[@"CPUModel"] isEqual:expectedWin10CPU], "Win10 1507 x86 gets modern Intel non-AVX-512 ISA");
         EXPECT(![w10_1507_x86[@"HyperVFlags"] containsString:@"hv_stimer_direct"], "1507 no stimer_direct");
 
         NSDictionary *w10_22h2 = VIMWindowsResolvedProfile(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"22h2"}, YES, NO);
         EXPECT([w10_22h2[@"GuestBuild"] unsignedIntegerValue] == 19045, "Win10 22h2 -> 19045");
+        EXPECT([w10_22h2[@"CPUModel"] isEqual:expectedWin10CPU], "Win10 22H2 x64 gets modern Intel non-AVX-512 ISA");
         EXPECT([w10_22h2[@"HyperVFlags"] containsString:@"hv_stimer_direct"] &&
                [w10_22h2[@"HyperVFlags"] containsString:@"hv_tlbflush_ext"], "Win10 1809+ HV tier");
 
@@ -344,7 +357,8 @@ int main(int argc, const char *argv[]) {
                "SeaBIOS NVMe defaults to bootindex=2 on single PCI nvme device");
 
         // 3k. Windows 11 (21996, 21H2, 22H2 UBR, 24H2, 26H2, 26H1, bare Guest="win11") & Future 10.0.30000 / 11.0.32000
-        NSString *expectedWin11CPU = @"Haswell-noTSX,model=165,stepping=3,model-id=Intel Core Processor (Comet Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
+        NSString *expectedWin11CPU = [@"Haswell-noTSX,model=165,stepping=3,model-id=Intel Core Processor (Comet Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid,"
+                                      stringByAppendingString:expectedModernFeatures];
         for (NSDictionary *tc in @[
             @{@"guest": @"win11", @"cfg": @{}, @"expBuild": @26100},
             @{@"guest": @"win11", @"cfg": @{@"GuestVersion": @"10.0.21996"}, @"expBuild": @21996},
@@ -370,7 +384,7 @@ int main(int argc, const char *argv[]) {
             EXPECT([p[@"RequiresTPM2"] boolValue], "Win11/future RequiresTPM2");
             EXPECT([p[@"SupportsTPM2"] boolValue], "Win11/future SupportsTPM2");
             EXPECT([p[@"TPMEnabled"] boolValue], "Win11/future TPMEnabled default YES");
-            EXPECT([p[@"CPUModel"] isEqual:expectedWin11CPU], "Win11/future Tier A Comet Lake CPUID");
+            EXPECT([p[@"CPUModel"] isEqual:expectedWin11CPU], "Win11/future Comet Lake CPUID and modern ISA");
             EXPECT([p[@"HyperVFlags"] containsString:@"hv_stimer_direct"] &&
                    [p[@"HyperVFlags"] containsString:@"hv_tlbflush_ext"], "Win11/future 12 HV flags");
             EXPECT([VIMWindowsFirmwareSource(tc[@"guest"], @{@"FirmwareSource": @"ovmf-x64", @"GuestVersion": p[@"GuestVersion"], @"GuestArch": @"x64"}) isEqual:@"ovmf-x64"], "Win11/future honors ovmf-x64");
@@ -644,6 +658,7 @@ int main(int argc, const char *argv[]) {
 
         // 9. Dump QEMU dry-run fixture arguments when requested.
         if (argc >= 2 && strcmp(argv[1], "--dump-qemu") == 0) {
+            NSDictionary *win10Cfg = @{@"GuestArch": @"x64", @"GuestVersion": @"10.0.19045"};
             NSDictionary *win11Cfg = @{@"GuestArch": @"x64", @"GuestVersion": @"10.0.26100"};
             NSDictionary *win11NvmeCfg = @{@"GuestArch": @"x64", @"GuestVersion": @"10.0.28000", @"StorageBus": @"nvme"};
             NSDictionary *xp64Cfg = @{@"GuestArch": @"x64", @"GuestVersion": @"5.2.3790"};
@@ -712,9 +727,16 @@ int main(int argc, const char *argv[]) {
                                       @(VIMImageUSBPortForConfiguration(@"win10", tp64Cfg, 3))],
                     @"extra_bus": VIMImageUSBBusForConfiguration(@"win10", tp64Cfg),
                 },
+                @"win10": @{
+                    @"machine": VIMWindowsMachineArgument(@"win10", win10Cfg),
+                    @"cpu": VIMWindowsCPUArgument(@"win10", win10Cfg, YES, NO),
+                    @"cpu_tcg": VIMWindowsCPUArgument(@"win10", win10Cfg, YES, YES),
+                    @"mem": @(VIMWindowsEffectiveMemoryMiB(@"win10", win10Cfg, 4096, 65536)),
+                },
                 @"win11_ahci": @{
                     @"machine": VIMWindowsMachineArgument(@"win11", win11Cfg),
                     @"cpu": VIMWindowsCPUArgument(@"win11", win11Cfg, YES, NO),
+                    @"cpu_tcg": VIMWindowsCPUArgument(@"win11", win11Cfg, YES, YES),
                     @"mem": @(VIMWindowsEffectiveMemoryMiB(@"win11", win11Cfg, 4096, 65536)),
                     @"usb": VIMWindowsUSBTopologyArgumentsForConfiguration(@"win11", win11Cfg),
                     @"disk": VIMWindowsSystemDiskDeviceArguments(@"q35", @"ahci", @"system"),
@@ -1113,6 +1135,87 @@ class WindowsProfilesTests(unittest.TestCase):
                 if cproc.stderr is not None:
                     cproc.stderr.close()
             self.assertTrue(comma_com1.is_file(), "QEMU must open State/com1.log at raw comma+space path")
+
+    @unittest.skipUnless(QEMU_BIN.exists(), "Prebuilt QEMU binary not present")
+    def test_qemu_qmp_win10_win11_modern_isa_zero_warnings(self):
+        assert self._probe_bin is not None
+        fixtures = json.loads(subprocess.check_output((str(self._probe_bin), "--dump-qemu"), text=True))
+
+        expected_on = (
+            "adx", "rdseed", "sha-ni", "clflushopt", "clwb", "umip", "vaes", "vpclmulqdq",
+            "rdpid", "serialize", "wbnoinvd", "fzrm", "arch-capabilities", "spec-ctrl",
+            "rdctl-no", "ibrs-all", "mds-no", "ssb-no", "skip-l1dfl-vmentry",
+            "pschange-mc-no", "taa-no", "sbdr-ssdp-no", "fbsdp-no", "psdp-no",
+            "bhi-no", "pbrsb-no", "gds-no", "rfds-no",
+        )
+        expected_off = ("smap", "pku", "la57", "invpcid", "rsba")
+
+        cases = (
+            ("win10-tcg", fixtures["win10"]["cpu_tcg"], "0", 60, 4),
+            ("win10-hvdbt", fixtures["win10"]["cpu"], "1", 60, 4),
+            ("win11-tcg", fixtures["win11_ahci"]["cpu_tcg"], "0", 165, 3),
+            ("win11-hvdbt", fixtures["win11_ahci"]["cpu"], "1", 165, 3),
+        )
+
+        with tempfile.TemporaryDirectory(prefix="vag-test-modern-isa-qmp-", dir="/tmp") as td:
+            root = Path(td)
+            for label, cpu_arg, hvdbt_val, exp_model, exp_stepping in cases:
+                qmp_sock = root / f"{label}.qmp"
+                env = os.environ.copy()
+                env["LC_HVDBT"] = hvdbt_val
+                proc = subprocess.Popen(
+                    [
+                        str(QEMU_BIN), "-L", str(BIOS_DIR),
+                        "-machine", "q35,hpet=on",
+                        "-accel", "tcg,thread=multi",
+                        "-cpu", cpu_arg,
+                        "-m", "512", "-nodefaults", "-vga", "none", "-display", "none", "-S",
+                        "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                )
+                try:
+                    deadline = time.time() + 10.0
+                    while not qmp_sock.exists():
+                        if proc.poll() is not None:
+                            err = proc.stderr.read().decode("utf-8", "replace")
+                            self.fail(f"QEMU exited early for {label} (rc={proc.returncode}): {err}")
+                        if time.time() > deadline:
+                            self.fail(f"Timed out waiting for QMP socket for {label}")
+                        time.sleep(0.05)
+
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        s.settimeout(5.0)
+                        s.connect(str(qmp_sock))
+                        buf = bytearray()
+                        _qmp_recv(s, buf)
+                        _qmp_cmd(s, buf, "qmp_capabilities")
+                        cpu_path = "/machine/unattached/device[0]"
+                        for prop in expected_on:
+                            val = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": prop})
+                            self.assertIs(val.get("return"), True, msg=f"{label}: expected {prop}=True, got {val}")
+                        for prop in expected_off:
+                            val = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": prop})
+                            self.assertIs(val.get("return"), False, msg=f"{label}: expected {prop}=False, got {val}")
+                        lvl7 = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": "level-func7"}).get("return")
+                        self.assertGreaterEqual(int(lvl7), 1, msg=f"{label}: level-func7 must be >= 1 for fzrm")
+                        model = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": "model"}).get("return")
+                        stepping = _qmp_cmd(s, buf, "qom-get", {"path": cpu_path, "property": "stepping"}).get("return")
+                        self.assertEqual(int(model), exp_model, msg=f"{label}: model mismatch")
+                        self.assertEqual(int(stepping), exp_stepping, msg=f"{label}: stepping mismatch")
+                        _qmp_cmd(s, buf, "quit")
+                    _, stderr_bytes = proc.communicate(timeout=5.0)
+                    stderr_text = stderr_bytes.decode("utf-8", "replace").strip()
+                    self.assertEqual(proc.returncode, 0, msg=f"{label} exited with rc={proc.returncode}: {stderr_text}")
+                    self.assertEqual(stderr_text, "", msg=f"{label} emitted unexpected QEMU/TCG warnings: {stderr_text}")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                    if proc.stderr is not None:
+                        proc.stderr.close()
 
     def test_session_dev_rpc_channel_a_wiring(self):
         session_m = (VIM_DIR / "VIMSession.m").read_text()
