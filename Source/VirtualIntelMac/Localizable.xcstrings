@@ -2076,23 +2076,6 @@
         }
       }
     },
-    "creation.choose-windows-version-intro" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a version of Windows to install from your installation ISO image."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "选择要安装的Windows版本，然后选取安装ISO映像。"
-          }
-        }
-      }
-    },
     "creation.configure-named" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3557,23 +3540,6 @@
         }
       }
     },
-    "creation.windows-7.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.1 Aero Glass\nBest classic D3D9–11"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.1 Aero Glass\n经典D3D9–11首选"
-          }
-        }
-      }
-    },
     "creation.windows-created-but-could-not-start" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3659,23 +3625,6 @@
         }
       }
     },
-    "creation.windows-vista.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.0/1.1 Aero\nClassic Vista SP2"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.0/1.1 Aero\n经典Vista SP2"
-          }
-        }
-      }
-    },
     "creation.vista-updates-cached-title" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3689,23 +3638,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Windows Vista SP2更新（%@）"
-          }
-        }
-      }
-    },
-    "creation.vista-updates-download-badge" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Saved for reuse · Enables DirectX 11 & modern HTTPS"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "缓存后可离线复用 · 启用DirectX 11与现代HTTPS"
           }
         }
       }
@@ -3778,23 +3710,6 @@
         }
       }
     },
-    "creation.vista-updates-import-message" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a folder containing downloaded Windows Vista SP2 update (.msu) files. Verified files will be saved to your local cache for offline reuse."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "选择包含已下载的Windows Vista SP2更新（.msu）文件的文件夹。校验通过的文件将保存到本地缓存以供离线复用。"
-          }
-        }
-      }
-    },
     "creation.vista-updates-import-none-detail" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3808,40 +3723,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "所选文件夹中未找到校验通过的Windows Vista SP2更新（.msu）文件。"
-          }
-        }
-      }
-    },
-    "creation.vista-updates-tooltip" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Downloads official Windows Vista SP2 updates (Platform Update + TLS 1.2) from Microsoft into a local cache for offline reuse, enabling DirectX 11, Direct2D, and modern HTTPS."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "从微软官方下载Windows Vista SP2更新（平台更新与TLS 1.2）并缓存到本地以供离线复用，用于启用DirectX 11、Direct2D与现代HTTPS。"
-          }
-        }
-      }
-    },
-    "creation.windows-updates-cached-badge" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cached locally — ready offline"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已缓存至本地 · 可离线使用"
           }
         }
       }
@@ -3910,23 +3791,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "下载Windows 7更新"
-          }
-        }
-      }
-    },
-    "creation.windows-updates-download-badge" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Saved for reuse · Enables fast shared folders"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "缓存后可离线复用 · 启用高速共享文件夹"
           }
         }
       }
@@ -4067,23 +3931,6 @@
         }
       }
     },
-    "creation.windows-updates-import-message" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a folder containing downloaded Windows 7 SP1 update (.msu) files. Verified files will be saved to your local cache for offline reuse."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "选择包含已下载的Windows 7 SP1更新（.msu）文件的文件夹。校验通过的文件将保存到本地缓存以供离线复用。"
-          }
-        }
-      }
-    },
     "creation.windows-updates-import-none-detail" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4152,23 +3999,6 @@
         }
       }
     },
-    "creation.windows-updates-partial-badge" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%lu of %lu cached · Saved for reuse"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已缓存%lu/%lu · 可离线复用"
-          }
-        }
-      }
-    },
     "creation.windows-updates-retry" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4182,23 +4012,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "重试"
-          }
-        }
-      }
-    },
-    "creation.windows-updates-tooltip" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Downloads official Windows 7 SP1 updates from Microsoft into a local cache for offline reuse, enabling fast shared folders and modern HTTPS."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "从微软官方下载Windows 7 SP1更新并缓存到本地以供离线复用，用于启用高速共享文件夹和现代HTTPS。"
           }
         }
       }
@@ -33392,42 +33205,6 @@
         }
       }
     },
-    "creation.windows-express-install" : {
-      "comment" : "VIMNewMachineWindow.m: Express Install checkbox",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Express Install (Unattended)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "快速安装（无人值守）"
-          }
-        }
-      }
-    },
-    "creation.windows-uefi-ovmf" : {
-      "comment" : "VIMNewMachineWindow.m: UEFI OVMF x64 firmware checkbox",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "UEFI (OVMF x64)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "UEFI（OVMF x64）"
-          }
-        }
-      }
-    },
     "creation.label.edition" : {
       "comment" : "VIMNewMachineWindow.m: Windows ISO edition picker label",
       "extractionState" : "manual",
@@ -33478,91 +33255,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "从下方选择Windows版本，或将安装ISO拖放到此窗口自动识别。"
-          }
-        }
-      }
-    },
-    "creation.windows-xp.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "32-bit XDDM 2D\nClassic XP SP3"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "32位XDDM 2D\n经典XP SP3"
-          }
-        }
-      }
-    },
-    "creation.windows-8.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.2 D3D11\nx86 & x64"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.2 D3D11\nx86与x64"
-          }
-        }
-      }
-    },
-    "creation.windows-81.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.3 · 200% Retina\nBIOS & OVMF UEFI"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 1.3 · 200% Retina\nBIOS与OVMF UEFI"
-          }
-        }
-      }
-    },
-    "creation.windows-10.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 2.0/2.2 · 200% Retina\nD3D9–11 · 1507–22H2"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 2.0/2.2 · 200% Retina\nD3D9–11 · 1507–22H2"
-          }
-        }
-      }
-    },
-    "creation.windows-11.subtitle" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 2.2 · 200% Retina\nModern x64"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "WDDM 2.2 · 200% Retina\n现代x64"
           }
         }
       }
@@ -33779,42 +33471,6 @@
         }
       }
     },
-    "creation.windows-express-tooltip" : {
-      "comment" : "VIMNewMachineWindow.m: Express Install checkbox tooltip",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Automates Windows installation, partitioning, and initial account setup. Install Guest Tools from the prompt or menu after reaching the desktop."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "自动完成Windows分区、安装与初始账户设置；进入桌面后再按提示安装客户机工具。"
-          }
-        }
-      }
-    },
-    "creation.windows-uefi-tooltip" : {
-      "comment" : "VIMNewMachineWindow.m: UEFI OVMF x64 checkbox tooltip",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Default is legacy BIOS (MBR), compatible with both 32-bit and 64-bit ISOs. Enable UEFI (OVMF x64 / GPT) only for 64-bit Windows 8, 8.1, or 10 ISOs."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "默认使用传统BIOS（MBR），同时兼容32位和64位镜像。仅在安装64位Windows 8 / 8.1 / 10时启用UEFI（OVMF x64 / GPT）。"
-          }
-        }
-      }
-    },
     "creation.info.tooltip" : {
       "comment" : "VIMNewMachineWindow.m: OS card info button tooltip",
       "extractionState" : "manual",
@@ -33901,42 +33557,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "固件"
-          }
-        }
-      }
-    },
-    "creation.info.firmware.bios-only" : {
-      "comment" : "VIMNewMachineWindow.m: BIOS-only firmware value",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "BIOS (SeaBIOS · MBR)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "BIOS（SeaBIOS · MBR）"
-          }
-        }
-      }
-    },
-    "creation.info.firmware.bios-opt-uefi" : {
-      "comment" : "VIMNewMachineWindow.m: BIOS default with optional UEFI value",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "BIOS default · Optional UEFI (OVMF x64)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "默认BIOS · 64位可选UEFI（OVMF）"
           }
         }
       }
@@ -34549,42 +34169,6 @@
         }
       }
     },
-    "creation.windows-product-key-toggle-closed" : {
-      "comment" : "VIMNewMachineWindow.m: Collapsed product key toggle",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Product key (optional) ▸"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "产品密钥（可选）▸"
-          }
-        }
-      }
-    },
-    "creation.windows-product-key-toggle-open" : {
-      "comment" : "VIMNewMachineWindow.m: Expanded product key toggle",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Product key (optional) ▾"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "产品密钥（可选）▾"
-          }
-        }
-      }
-    },
     "creation.windows-server-password-hint" : {
       "comment" : "VIMNewMachineWindow.m: Server complexity hint",
       "extractionState" : "manual",
@@ -34711,24 +34295,6 @@
         }
       }
     },
-    "express.banner.aero-unavailable-detail" : {
-      "comment" : "VIMSession.m: Aero fallback banner detail",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aero Glass could not be verified automatically. Run Windows Experience Index in Control Panel."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "未能自动开启Aero Glass，可在控制面板中运行Windows体验指数来启用。"
-          }
-        }
-      }
-    },
     "express.banner.manual.detail" : {
       "comment" : "VIMSession.m: Manual takeover banner detail",
       "extractionState" : "manual",
@@ -34797,60 +34363,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "手动接管中"
-          }
-        }
-      }
-    },
-    "express.banner.ready-aero" : {
-      "comment" : "VIMSession.m: Ready banner with Aero Glass",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ with Aero Glass is ready"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@已准备就绪（已启用Aero Glass）"
-          }
-        }
-      }
-    },
-    "express.banner.ready-basic" : {
-      "comment" : "VIMSession.m: Ready banner basic",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ is ready"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@已准备就绪"
-          }
-        }
-      }
-    },
-    "express.banner.ready-standard" : {
-      "comment" : "VIMSession.m: Ready banner standard",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ is ready"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@已准备就绪"
           }
         }
       }
@@ -35053,42 +34565,6 @@
         }
       }
     },
-    "express.status.aero" : {
-      "comment" : "VIMSession.m: Enabling Aero status",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Running graphics check…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在评估图形性能并启用Aero Glass…"
-          }
-        }
-      }
-    },
-    "express.status.booting" : {
-      "comment" : "VIMSession.m: Booting installer status",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Starting installer…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在启动Windows安装程序…"
-          }
-        }
-      }
-    },
     "express.status.configuring" : {
       "comment" : "VIMSession.m: Specialize/OOBE status",
       "extractionState" : "manual",
@@ -35103,24 +34579,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在配置Windows系统…"
-          }
-        }
-      }
-    },
-    "express.status.drivers" : {
-      "comment" : "VIMSession.m: Installing drivers status",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Installing graphics & tools…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在安装显卡驱动与客户机工具…"
           }
         }
       }
@@ -35143,42 +34601,6 @@
         }
       }
     },
-    "express.status.installing-windows" : {
-      "comment" : "VIMSession.m: Installing Windows status",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Copying Windows files…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在安装Windows系统文件…"
-          }
-        }
-      }
-    },
-    "express.status.ready" : {
-      "comment" : "VIMSession.m: Ready settling status",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Almost ready…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "即将完成…"
-          }
-        }
-      }
-    },
     "express.status.updating" : {
       "comment" : "VIMSession.m: Installing updates status",
       "extractionState" : "manual",
@@ -35193,24 +34615,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在安装系统更新…"
-          }
-        }
-      }
-    },
-    "express.status.updating-step" : {
-      "comment" : "VIMSession.m: Installing specific KB step",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Installing %@ (%ld/%ld)…"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在安装系统更新（第%2$ld/%3$ld项：%1$@）…"
           }
         }
       }
@@ -35420,13 +34824,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No cached updates (0 bytes). Windows updates are saved here for offline reuse and excluded from Time Machine."
+            "value" : "No cached Windows updates."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂无缓存更新（0字节）。Windows更新会缓存在此处以供离线复用，且不计入时间机器备份。"
+            "value" : "暂无已缓存的Windows更新。"
           }
         }
       }
@@ -35438,13 +34842,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lu cached update file(s) (%@) — ready for offline setup, excluded from Time Machine."
+            "value" : "%lu cached update files (%@)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已缓存%lu个更新文件（%@）—可用于离线安装，且不计入时间机器备份。"
+            "value" : "已缓存%lu个更新文件（%@）"
           }
         }
       }
@@ -35564,13 +34968,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sparse on-demand GPU memory (applies after restart; 4–8 GB recommended for large 3D games)."
+            "value" : "Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按需稀疏分配GPU显存（重启后生效；大型3D游戏建议4–8 GB）。"
+            "value" : "按需分配，重启后生效；3D游戏建议选择4–8 GB。"
           }
         }
       }
@@ -35600,13 +35004,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Folders added here are mounted automatically as local drive Z: via high-speed VirtIO-FS (works offline and across all network modes). You can also drag and drop files directly onto the virtual machine window."
+            "value" : "Folders added here appear as drive Z: in Windows. You can also drag files directly onto the virtual machine window."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "添加到此处的文件夹将通过高速VirtIO-FS自动挂载为本地Z:盘（支持离线及所有网络模式）。你也可以直接将文件拖放到虚拟机窗口中。"
+            "value" : "添加到此处的文件夹会在Windows中显示为Z:盘。也可以直接将文件拖放到虚拟机窗口中。"
           }
         }
       }
@@ -35618,13 +35022,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shared Folder Engine"
+            "value" : "Sharing Mode"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "共享文件夹引擎"
+            "value" : "共享模式"
           }
         }
       }
@@ -35636,13 +35040,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shared Folder Engine:"
+            "value" : "Sharing Mode:"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "共享文件夹引擎："
+            "value" : "共享模式："
           }
         }
       }
@@ -35654,13 +35058,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Automatic (VirtIO-FS, WebDAV Fallback)"
+            "value" : "Automatic (Recommended)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自动（优先VirtIO-FS，回退WebDAV）"
+            "value" : "自动（推荐）"
           }
         }
       }
@@ -35672,13 +35076,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VirtIO-FS Only (High-Speed Local Z:)"
+            "value" : "VirtIO-FS (High Speed)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅VirtIO-FS（高速本地Z:盘）"
+            "value" : "VirtIO-FS（高速）"
           }
         }
       }
@@ -35690,13 +35094,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WebDAV Only (Legacy Network Z:)"
+            "value" : "WebDAV (Compatibility)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅WebDAV（传统网络Z:盘）"
+            "value" : "WebDAV（兼容模式）"
           }
         }
       }
@@ -35708,13 +35112,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Changing the shared folder engine takes effect after restarting this virtual machine. Adding or removing folders applies immediately."
+            "value" : "Changing the sharing mode takes effect after restart. Folder changes apply immediately."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更改共享文件夹引擎将在重启虚拟机后生效；添加或移除文件夹会立即生效。"
+            "value" : "更改共享模式将在重启后生效；增删文件夹立即生效。"
           }
         }
       }
@@ -35726,13 +35130,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VirtIO-FS requires Windows 7 SP1 or later; this guest uses WebDAV."
+            "value" : "This version of Windows uses WebDAV."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VirtIO-FS需要Windows 7 SP1或更高版本；此系统使用WebDAV。"
+            "value" : "当前Windows版本使用WebDAV模式。"
           }
         }
       }
@@ -35744,13 +35148,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Automatic uses high-speed local VirtIO-FS when Guest Tools and required updates are installed, falling back to WebDAV otherwise."
+            "value" : "Automatically uses the fastest available sharing mode."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "“自动”会在已安装客户机工具和必需更新时使用高速本地VirtIO-FS，否则自动回退至WebDAV。"
+            "value" : "自动选择当前系统可用的最快共享方式。"
           }
         }
       }
@@ -36507,24 +35911,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "安装Windows 7更新以启用高速共享文件夹"
-          }
-        }
-      }
-    },
-    "session.win7-updates.banner-detail" : {
-      "comment" : "VIMSession.m: Install Win7 updates prompt banner detail",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Download and install official Microsoft updates once (saved for reuse). Shared folders keep working in compatibility mode meanwhile."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "从微软官方下载并安装所需更新（会缓存以供复用）。在此期间共享文件夹仍可在兼容模式下正常使用。"
           }
         }
       }
@@ -37681,24 +37067,6 @@
         }
       }
     },
-    "creation.windows-hero.subtitle" : {
-      "comment" : "VIMNewMachineWindow.m: ISO-first Windows hero subtitle",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Drop a Windows installation ISO here or choose one to get started."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "将Windows安装ISO拖放到此处，或点击下方按钮选择镜像即可开始。"
-          }
-        }
-      }
-    },
     "creation.windows-hero.drop-prompt" : {
       "comment" : "VIMNewMachineWindow.m: ISO drop zone idle prompt",
       "extractionState" : "manual",
@@ -37713,24 +37081,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "将Windows ISO拖放到此处"
-          }
-        }
-      }
-    },
-    "creation.windows-hero.drop-active" : {
-      "comment" : "VIMNewMachineWindow.m: ISO drop zone active drag prompt",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Release to inspect ISO"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "松开以识别ISO镜像"
           }
         }
       }
@@ -37789,114 +37139,6 @@
         }
       }
     },
-    "creation.windows-hero.supported-list" : {
-      "comment" : "VIMNewMachineWindow.m: Supported Windows versions summary",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Windows Vista SP2 · Windows 7 · Windows 8 / 8.1 · Windows 10"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Windows Vista SP2 · Windows 7 · Windows 8 / 8.1 · Windows 10"
-          }
-        }
-      }
-    },
-    "creation.windows-hero.supported-experimental" : {
-      "comment" : "VIMNewMachineWindow.m: Experimental XP note on main screen",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Also supports Windows XP SP3 (2D)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "亦支持Windows XP SP3（2D）"
-          }
-        }
-      }
-    },
-    "creation.windows-hero.auto-detect-note" : {
-      "comment" : "VIMNewMachineWindow.m: Auto-detect explanation on main screen",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Version, architecture, and optimal hardware are configured automatically from your ISO."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "将根据所选ISO自动识别系统版本、架构并匹配最佳硬件配置。"
-          }
-        }
-      }
-    },
-    "creation.windows-hero.manual-version-prompt" : {
-      "comment" : "VIMNewMachineWindow.m: Version picker prompt when configuring without ISO",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Choose a Windows version:"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "选择Windows版本："
-          }
-        }
-      }
-    },
-    "creation.windows-uefi-tooltip-default-on" : {
-      "comment" : "VIMNewMachineWindow.m: UEFI checkbox tooltip when UEFI defaults ON",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Enabled by default for 64-bit Windows 8, 8.1, and 10 ISOs with UEFI boot (GPT). Uncheck to use legacy BIOS (MBR)."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "支持UEFI引导的64位Windows 8、8.1和10默认启用UEFI（OVMF x64 / GPT）。取消勾选可改用传统BIOS（MBR）。"
-          }
-        }
-      }
-    },
-    "creation.info.firmware.uefi-default" : {
-      "comment" : "VIMNewMachineWindow.m: Firmware summary when UEFI defaults ON",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "UEFI (OVMF x64) default · Optional BIOS"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "默认UEFI（OVMF x64）· 可选BIOS"
-          }
-        }
-      }
-    },
     "creation.section.system" : {
       "comment" : "VIMNewMachineWindow.m: Config form System section header",
       "extractionState" : "manual",
@@ -37951,60 +37193,6 @@
         }
       }
     },
-    "creation.windows-config.subtitle-iso" : {
-      "comment" : "VIMNewMachineWindow.m: Config form subtitle when ISO selected",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Version and hardware defaults are prefilled from your ISO."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已根据所选ISO预填系统版本与推荐硬件配置。"
-          }
-        }
-      }
-    },
-    "creation.windows-config.subtitle-no-iso" : {
-      "comment" : "VIMNewMachineWindow.m: Config form subtitle when no ISO selected yet",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Drop an ISO anytime — your entered settings will be kept."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "可随时拖入ISO镜像，已填写的配置信息不会被清空。"
-          }
-        }
-      }
-    },
-    "creation.windows-updates-info-tooltip" : {
-      "comment" : "VIMNewMachineWindow.m: Concise updates info tooltip",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Downloads official Microsoft updates once and caches them locally for offline reuse."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "从微软官方下载所需系统更新并缓存到本地，后续创建虚拟机可离线复用。"
-          }
-        }
-      }
-    },
     "creation.windows-express-short" : {
       "comment" : "VIMNewMachineWindow.m: Compact Express Install checkbox title",
       "extractionState" : "manual",
@@ -38037,6 +37225,402 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "UEFI"
+          }
+        }
+      }
+    },
+    "creation.hero.subtitle" : {
+      "comment" : "VIMNewMachineWindow.m: Concise ISO-first hero subtitle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop a Windows ISO here or choose a file."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拖入Windows ISO镜像，或点击选择文件。"
+          }
+        }
+      }
+    },
+    "creation.hero.drop-ready" : {
+      "comment" : "VIMNewMachineWindow.m: Drop zone active prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop to use this ISO"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "松开以使用此镜像"
+          }
+        }
+      }
+    },
+    "creation.hero.change-iso" : {
+      "comment" : "VIMNewMachineWindow.m: Change selected ISO button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Change ISO…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更换镜像…"
+          }
+        }
+      }
+    },
+    "creation.hero.xp-note" : {
+      "comment" : "VIMNewMachineWindow.m: Compact XP 2D badge/note",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows XP SP3 (2D)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows XP SP3（2D）"
+          }
+        }
+      }
+    },
+    "creation.card.essentials" : {
+      "comment" : "VIMNewMachineWindow.m: Essential configuration card header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Configuration"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "基本配置"
+          }
+        }
+      }
+    },
+    "creation.card.account" : {
+      "comment" : "VIMNewMachineWindow.m: Account & setup card header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Account & Setup"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "账户与安装"
+          }
+        }
+      }
+    },
+    "creation.advanced.toggle-closed" : {
+      "comment" : "VIMNewMachineWindow.m: Collapsed Advanced disclosure button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced Options ▸"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高级选项 ▸"
+          }
+        }
+      }
+    },
+    "creation.advanced.toggle-open" : {
+      "comment" : "VIMNewMachineWindow.m: Expanded Advanced disclosure button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced Options ▾"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高级选项 ▾"
+          }
+        }
+      }
+    },
+    "creation.label.firmware" : {
+      "comment" : "VIMNewMachineWindow.m: Firmware row label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Firmware"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "固件"
+          }
+        }
+      }
+    },
+    "creation.label.vram" : {
+      "comment" : "VIMNewMachineWindow.m: Video memory row label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Video Memory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显存"
+          }
+        }
+      }
+    },
+    "creation.uefi.tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Concise user-facing UEFI tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use UEFI firmware (recommended for 64-bit Windows 8 and later)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用UEFI固件（推荐用于64位Windows 8及更新版本）。"
+          }
+        }
+      }
+    },
+    "creation.firmware.uefi-or-bios" : {
+      "comment" : "VIMNewMachineWindow.m: Concise firmware info popover text",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI (recommended) or BIOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI（推荐）或BIOS"
+          }
+        }
+      }
+    },
+    "creation.updates.vista-summary" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Vista updates benefit badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables DirectX 11 & modern HTTPS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用DirectX 11与现代HTTPS"
+          }
+        }
+      }
+    },
+    "creation.updates.win7-summary" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Win7 updates benefit badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables fast shared folders & modern HTTPS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用高速共享文件夹与现代HTTPS"
+          }
+        }
+      }
+    },
+    "creation.updates.ready-offline" : {
+      "comment" : "VIMNewMachineWindow.m: Concise cached updates ready badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ready offline"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已就绪（离线可用）"
+          }
+        }
+      }
+    },
+    "creation.updates.partial-ready" : {
+      "comment" : "VIMNewMachineWindow.m: Concise partial updates ready badge",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lu of %lu ready"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已下载%lu/%lu"
+          }
+        }
+      }
+    },
+    "creation.updates.vista-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Vista updates tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads official Microsoft updates for Windows Vista SP2 to enable DirectX 11 and modern HTTPS."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从微软官方下载Windows Vista SP2系统更新，用于启用DirectX 11与现代HTTPS。"
+          }
+        }
+      }
+    },
+    "creation.updates.win7-tooltip" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Win7 updates tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads official Microsoft updates for Windows 7 SP1 to enable fast shared folders and modern HTTPS."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从微软官方下载Windows 7 SP1系统更新，用于启用高速共享文件夹与现代HTTPS。"
+          }
+        }
+      }
+    },
+    "session.win7-updates.banner-detail-clean" : {
+      "comment" : "VIMSession.m: Concise Win7 updates prompt detail",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download and install official Microsoft updates to enable fast shared folders. Compatibility mode remains available meanwhile."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载并安装微软官方更新以启用高速共享文件夹；在此期间仍可在兼容模式下使用。"
+          }
+        }
+      }
+    },
+    "creation.firmware.bios" : {
+      "comment" : "VIMNewMachineWindow.m: Concise BIOS firmware label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BIOS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "BIOS"
+          }
+        }
+      }
+    },
+    "creation.updates.vista-import" : {
+      "comment" : "VIMNewMachineWindow.m: Concise Vista MSU import prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a folder containing Windows Vista SP2 update (.msu) files."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择包含Windows Vista SP2更新（.msu）文件的文件夹。"
+          }
+        }
+      }
+    },
+    "creation.updates.win7-import" : {
+      "comment" : "VIMNewMachineWindow.m / VIMSession.m: Concise Win7 MSU import prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a folder containing Windows 7 SP1 update (.msu) files."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择包含Windows 7 SP1更新（.msu）文件的文件夹。"
           }
         }
       }

@@ -710,10 +710,10 @@
             AppDelegate *s=weakSelf;
             if(!s||!s.windowsUpdatesCacheLabel)return;
             if(fileCount==0) {
-                s.windowsUpdatesCacheLabel.stringValue=VIMLocalized(@"app.windows-updates-cache.empty", @"No cached updates (0 bytes). Windows updates are saved here for offline reuse and excluded from Time Machine.");
+                s.windowsUpdatesCacheLabel.stringValue=VIMLocalized(@"app.windows-updates-cache.empty", @"No cached Windows updates.");
             } else {
                 NSString *sizeStr=[NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
-                s.windowsUpdatesCacheLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"app.windows-updates-cache.summary", @"%lu cached update file(s) (%@) — ready for offline setup, excluded from Time Machine."), (unsigned long)fileCount, sizeStr];
+                s.windowsUpdatesCacheLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"app.windows-updates-cache.summary", @"%lu cached update files (%@)"), (unsigned long)fileCount, sizeStr];
             }
             s.clearWindowsUpdatesCacheButton.enabled=(fileCount>0);
         });

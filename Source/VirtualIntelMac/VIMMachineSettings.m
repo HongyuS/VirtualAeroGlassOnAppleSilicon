@@ -1070,7 +1070,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             vramPopup.enabled=winCaps.is64Bit;
             vramPopup.target=self;vramPopup.action=@selector(windowsVRAMChanged:);
             NSTextField *vramHint=VIMText(winCaps.is64Bit
-                ?VIMLocalized(@"settings.vram.hint-x64", @"Sparse on-demand GPU memory (applies after restart; 4–8 GB recommended for large 3D games).")
+                ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games.")
                 :VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM."),NO);
             vramHint.font=[NSFont systemFontOfSize:11];
             vramHint.textColor=NSColor.secondaryLabelColor;
@@ -1801,26 +1801,26 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     titleRow.alignment=NSLayoutAttributeCenterY;titleRow.spacing=8;
 
     NSTextField *descLabel=VIMText(willUseVirtioFS
-        ?VIMLocalized(@"settings.windows-shared-folders-description-virtiofs", @"Folders added here are mounted automatically as local drive Z: via high-speed VirtIO-FS (works offline and across all network modes). You can also drag and drop files directly onto the virtual machine window.")
+        ?VIMLocalized(@"settings.windows-shared-folders-description-virtiofs", @"Folders added here appear as drive Z: in Windows. You can also drag files directly onto the virtual machine window.")
         :VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."),NO);
     descLabel.font=[NSFont systemFontOfSize:12];
 
-    // 2. Shared Folder Engine selector + concise note
+    // 2. Shared Folder Mode selector + concise note
     NSPopUpButton *backendPopup=[NSPopUpButton new];
-    backendPopup.accessibilityLabel=VIMLocalized(@"settings.sharing.backend-label", @"Shared Folder Engine");
-    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-auto", @"Automatic (VirtIO-FS, WebDAV Fallback)")];
+    backendPopup.accessibilityLabel=VIMLocalized(@"settings.sharing.backend-label", @"Sharing Mode");
+    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-auto", @"Automatic (Recommended)")];
     backendPopup.lastItem.representedObject=@"auto";
-    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-virtiofs", @"VirtIO-FS Only (High-Speed Local Z:)")];
+    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-virtiofs", @"VirtIO-FS (High Speed)")];
     backendPopup.lastItem.representedObject=@"virtiofs";
-    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-webdav", @"WebDAV Only (Legacy Network Z:)")];
+    [backendPopup addItemWithTitle:VIMLocalized(@"settings.sharing.backend-webdav", @"WebDAV (Compatibility)")];
     backendPopup.lastItem.representedObject=@"webdav";
     NSString *curShareBackend=VIMWindowsSharedFolderBackend(self.machine.guest,c);
     for(NSMenuItem *item in backendPopup.itemArray)if([item.representedObject isEqual:curShareBackend])[backendPopup selectItem:item];
     backendPopup.enabled=shareCaps.hasVirtioFS;
     backendPopup.target=self;backendPopup.action=@selector(sharedFolderBackendChanged:);
-    backendPopup.toolTip=VIMLocalized(@"settings.sharing.backend-tooltip", @"Automatic uses high-speed local VirtIO-FS when Guest Tools and required updates are installed, falling back to WebDAV otherwise.");
+    backendPopup.toolTip=VIMLocalized(@"settings.sharing.backend-tooltip", @"Automatically uses the fastest available sharing mode.");
     [backendPopup setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSTextField *backendTitle=[NSTextField labelWithString:VIMLocalized(@"settings.sharing.backend-title", @"Shared Folder Engine:")];
+    NSTextField *backendTitle=[NSTextField labelWithString:VIMLocalized(@"settings.sharing.backend-title", @"Sharing Mode:")];
     backendTitle.font=[NSFont systemFontOfSize:12.5];
     [backendTitle setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
     [backendTitle setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -1828,8 +1828,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     backendRow.spacing=8;backendRow.alignment=NSLayoutAttributeFirstBaseline;
 
     NSTextField *backendNote=VIMText(shareCaps.hasVirtioFS
-        ?VIMLocalized(@"settings.sharing.backend-note", @"Changing the shared folder engine takes effect after restarting this virtual machine. Adding or removing folders applies immediately.")
-        :VIMLocalized(@"settings.sharing.backend-legacy-note", @"VirtIO-FS requires Windows 7 SP1 or later; this guest uses WebDAV."),NO);
+        ?VIMLocalized(@"settings.sharing.backend-note", @"Changing the sharing mode takes effect after restart. Folder changes apply immediately.")
+        :VIMLocalized(@"settings.sharing.backend-legacy-note", @"This version of Windows uses WebDAV."),NO);
     backendNote.font=[NSFont systemFontOfSize:11];
     backendNote.textColor=NSColor.secondaryLabelColor;
 
