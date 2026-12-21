@@ -38,11 +38,19 @@ typedef NS_ENUM(NSInteger, VIMExpressStepStatus) {
 @property(nonatomic, readonly, copy, nullable) NSString *detail;
 @property(nonatomic, readonly) NSInteger stepIndex;
 @property(nonatomic, readonly) NSInteger totalSteps;
+/// Normalized milestone anchor position in `[0.0, 1.0]` along the progress bar.
+@property(nonatomic, readonly) double progressAnchor;
 - (instancetype)initWithStepID:(NSString *)stepID
                         status:(VIMExpressStepStatus)status
                         detail:(nullable NSString *)detail
                      stepIndex:(NSInteger)stepIndex
-                    totalSteps:(NSInteger)totalSteps NS_DESIGNATED_INITIALIZER;
+                    totalSteps:(NSInteger)totalSteps
+                progressAnchor:(double)progressAnchor NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithStepID:(NSString *)stepID
+                        status:(VIMExpressStepStatus)status
+                        detail:(nullable NSString *)detail
+                     stepIndex:(NSInteger)stepIndex
+                    totalSteps:(NSInteger)totalSteps;
 - (instancetype)init NS_UNAVAILABLE;
 @end
 
@@ -101,6 +109,9 @@ typedef NS_ENUM(NSInteger, VIMExpressStepStatus) {
 @property(nonatomic, readonly) BOOL allowsWinPEStallDetection;
 /// Dynamic ordered timeline tailored to `expectsUpdates` and `expectsAero`.
 @property(nonatomic, readonly, copy) NSArray<VIMExpressStepItem *> *timelineSteps;
+
+/// Normalized `[0.0, 1.0]` milestone start position along the progress bar for a canonical `VIMExpressStep*` ID.
+- (double)progressAnchorForStepID:(NSString *)stepID;
 
 /// Canonical path `<machineURL>/State/ExpressInstall.plist`.
 + (NSURL *)stateURLForMachineURL:(NSURL *)machineURL;

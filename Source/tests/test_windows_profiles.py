@@ -298,7 +298,33 @@ int main(int argc, const char *argv[]) {
         EXPECT([w10_22h2[@"HyperVFlags"] containsString:@"hv_stimer_direct"] &&
                [w10_22h2[@"HyperVFlags"] containsString:@"hv_tlbflush_ext"], "Win10 1809+ HV tier");
 
-        // 3l. OVMF vs SeaBIOS boot-order priority and canonical single-device NVMe topology
+        // 3l. OVMF default policy, explicit SeaBIOS override, boot-order priority, and canonical single-device NVMe topology
+        EXPECT(VIMWindowsDefaultUEFIForProfile(@"win8", @"x64", 9200, YES), "Win8 x64 + UEFI boot defaults UEFI ON");
+        EXPECT(VIMWindowsDefaultUEFIForProfile(@"win81", @"x64", 9600, YES), "Win8.1 x64 + UEFI boot defaults UEFI ON");
+        EXPECT(VIMWindowsDefaultUEFIForProfile(@"win10", @"x64", 19045, YES), "Win10 x64 + UEFI boot defaults UEFI ON");
+        EXPECT(VIMWindowsDefaultUEFIForProfile(@"win11", @"x64", 26100, YES), "Win11 x64 + UEFI boot defaults UEFI ON");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"win10", @"x64", 19045, NO), "Win10 x64 without UEFI boot defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"win10", @"x86", 19045, YES), "Win10 x86 defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"win81", @"x86", 9600, YES), "Win8.1 x86 defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"win7", @"x64", 7601, YES), "Win7 x64 defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"vista", @"x64", 6002, YES), "Vista x64 defaults UEFI OFF");
+        EXPECT(!VIMWindowsDefaultUEFIForProfile(@"winxp", @"x86", 2600, YES), "XP x86 defaults UEFI OFF");
+        EXPECT([VIMWindowsFirmwareSource(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045"}) isEqual:@"ovmf-x64"],
+               "Win10 x64 defaults FirmwareSource to ovmf-x64 when omitted");
+        EXPECT([VIMWindowsFirmwareSource(@"win81", @{@"GuestArch": @"x64", @"GuestBuild": @"9600"}) isEqual:@"ovmf-x64"],
+               "Win8.1 x64 defaults FirmwareSource to ovmf-x64 when omitted");
+        EXPECT([VIMWindowsFirmwareSource(@"win8", @{@"GuestArch": @"x64", @"GuestBuild": @"9200"}) isEqual:@"ovmf-x64"],
+               "Win8 x64 defaults FirmwareSource to ovmf-x64 when omitted");
+        EXPECT([VIMWindowsFirmwareSource(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"FirmwareSource": @"seabios"}) isEqual:@"seabios"],
+               "Win10 x64 honors explicit seabios override");
+        EXPECT([VIMWindowsFirmwareSource(@"win10", @{@"GuestArch": @"x86", @"GuestBuild": @"19045", @"FirmwareSource": @"ovmf-x64"}) isEqual:@"seabios"],
+               "Win10 x86 clamps FirmwareSource to seabios");
+        EXPECT([VIMWindowsFirmwareSource(@"win7", @{@"GuestArch": @"x64", @"GuestBuild": @"7601", @"FirmwareSource": @"ovmf-x64"}) isEqual:@"seabios"],
+               "Win7 x64 clamps FirmwareSource to seabios");
+        EXPECT([VIMWindowsFirmwareSource(@"vista", @{@"GuestArch": @"x64", @"GuestBuild": @"6002"}) isEqual:@"seabios"],
+               "Vista x64 defaults FirmwareSource to seabios");
+        EXPECT([VIMWindowsFirmwareSource(@"win8", @{@"GuestArch": @"x64", @"GuestVersion": @"6.2.7955"}) isEqual:@"seabios"],
+               "Win8 pre-8102 stays on seabios");
         EXPECT(VIMWindowsSystemDiskBootIndex(@"seabios") == 2 && VIMWindowsCDROMBootIndex(@"seabios") == 1,
                "SeaBIOS keeps CD-ROM bootindex=1, system-disk bootindex=2");
         EXPECT(VIMWindowsSystemDiskBootIndex(@"ovmf-x64") == 1 && VIMWindowsCDROMBootIndex(@"ovmf-x64") == 2,

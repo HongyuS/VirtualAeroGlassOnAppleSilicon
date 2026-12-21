@@ -30,15 +30,30 @@ static const NSInteger kVIMExpressStateSchemaVersion = 1;
                         status:(VIMExpressStepStatus)status
                         detail:(nullable NSString *)detail
                      stepIndex:(NSInteger)stepIndex
-                    totalSteps:(NSInteger)totalSteps {
+                    totalSteps:(NSInteger)totalSteps
+                progressAnchor:(double)progressAnchor {
     if ((self = [super init])) {
         _stepID = [stepID copy];
         _status = status;
         _detail = [detail copy];
         _stepIndex = stepIndex;
         _totalSteps = totalSteps;
+        _progressAnchor = (isfinite(progressAnchor) ? MAX(0.0, MIN(1.0, progressAnchor)) : 0.0);
     }
     return self;
+}
+
+- (instancetype)initWithStepID:(NSString *)stepID
+                        status:(VIMExpressStepStatus)status
+                        detail:(nullable NSString *)detail
+                     stepIndex:(NSInteger)stepIndex
+                    totalSteps:(NSInteger)totalSteps {
+    return [self initWithStepID:stepID
+                         status:status
+                         detail:detail
+                      stepIndex:stepIndex
+                     totalSteps:totalSteps
+                 progressAnchor:0.0];
 }
 @end
 
@@ -538,6 +553,25 @@ static NSString *VIMExpressTimelineStepForPhase(NSString *phase) {
     self.lastUpdatedUTC = NSDate.date;
 }
 
+- (double)progressAnchorForStepID:(NSString *)stepID {
+    if ([stepID isEqualToString:VIMExpressStepInstallingWindows]) return 0.0;
+    if ([stepID isEqualToString:VIMExpressStepReady]) return 1.0;
+    BOOL upd = self.expectsUpdates;
+    BOOL aero = self.expectsAero;
+    if ([stepID isEqualToString:VIMExpressStepInstallingUpdates]) {
+        return aero ? 0.45 : 0.48;
+    }
+    if ([stepID isEqualToString:VIMExpressStepInstallingDrivers]) {
+        if (upd && aero) return 0.70;
+        if (upd && !aero) return 0.75;
+        return 0.60;
+    }
+    if ([stepID isEqualToString:VIMExpressStepEnablingAero]) {
+        return upd ? 0.85 : 0.82;
+    }
+    return 0.0;
+}
+
 - (NSArray<VIMExpressStepItem *> *)timelineSteps {
     NSMutableArray<NSString *> *order = [NSMutableArray arrayWithObject:VIMExpressStepInstallingWindows];
     if (self.expectsUpdates) [order addObject:VIMExpressStepInstallingUpdates];
@@ -575,7 +609,8 @@ static NSString *VIMExpressTimelineStepForPhase(NSString *phase) {
                                                              status:status
                                                              detail:detail
                                                           stepIndex:stepIdx
-                                                         totalSteps:total]];
+                                                         totalSteps:total
+                                                     progressAnchor:[self progressAnchorForStepID:sid]]];
     }
     return [items copy];
 }

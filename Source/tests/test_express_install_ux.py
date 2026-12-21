@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -57,6 +58,7 @@ def _load_module(name: str, path: Path):
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 vag_create = _load_module("vag_vm_create_express_ux_test", TOOLS_DIR / "vag-vm-create.py")
+iso_inspect = vag_create.iso_inspect
 
 
 PROFILES_AND_STATE_PROBE_M = r"""
@@ -254,6 +256,85 @@ int main(int argc, const char **argv) {
                "VIMWindowsWriteProtectedFile writes floppy");
         EXPECT(stat(floppyURL.path.fileSystemRepresentation, &st) == 0 && (st.st_mode & 0777) == 0600,
                "Express floppy has exact 0600 POSIX permissions");
+
+        // 7b. Win7 SP1 WinPE <servicing> injection vs Vista SP2 online-only & corrupt-MSU fallback
+        EXPECT(VIMWindowsUsesWinPEServicing(@"win7", 7601), "Win7 SP1 7601 uses WinPE <servicing>");
+        EXPECT(!VIMWindowsUsesWinPEServicing(@"win7", 7600), "Win7 RTM 7600 does not use WinPE <servicing>");
+        EXPECT(!VIMWindowsUsesWinPEServicing(@"vista", 6002), "Vista SP2 6002 stays on online pkgmgr.exe");
+        EXPECT(!VIMWindowsUsesWinPEServicing(@"win10", 19045), "Win10 does not use WinPE <servicing>");
+
+        NSString *injectedW7 = VIMWindowsInjectServicingIntoAutounattendXML(w7NoAuto, @[
+            @{
+                @"cabFilename": @"Windows6.1-KB4490628-x64.cab",
+                @"identity": @{
+                    @"name": @"Package_for_KB4490628",
+                    @"version": @"6.1.1.2",
+                    @"language": @"neutral",
+                    @"processorArchitecture": @"amd64",
+                    @"publicKeyToken": @"31bf3856ad364e35",
+                },
+            },
+        ]);
+        EXPECT(injectedW7 != nil, "VIMWindowsInjectServicingIntoAutounattendXML succeeds on Win7 XML");
+        NSXMLDocument *injDoc = [[NSXMLDocument alloc] initWithXMLString:injectedW7 options:NSXMLNodeLoadExternalEntitiesNever error:&xmlErr];
+        EXPECT(injDoc != nil && !xmlErr, "Injected <servicing> XML parses strictly");
+        NSRange servRange = [injectedW7 rangeOfString:@"<servicing>"];
+        NSRange wpRange = [injectedW7 rangeOfString:@"<settings pass=\"windowsPE\">"];
+        NSRange cfgSetRange = [injectedW7 rangeOfString:@"<UseConfigurationSet>true</UseConfigurationSet>"];
+        NSRange udRange = [injectedW7 rangeOfString:@"<UserData>"];
+        EXPECT(servRange.location != NSNotFound && wpRange.location != NSNotFound && servRange.location < wpRange.location,
+               "<servicing> precedes <settings pass=windowsPE>");
+        EXPECT(cfgSetRange.location != NSNotFound && udRange.location != NSNotFound && cfgSetRange.location < udRange.location,
+               "<UseConfigurationSet>true</UseConfigurationSet> precedes <UserData>");
+        EXPECT([injectedW7 containsString:@"location=\"%configsetroot%\\servicing\\Windows6.1-KB4490628-x64.cab\""],
+               "<servicing> source location uses %configsetroot%\\servicing\\<cab>");
+
+        // Synthetic dummy (non-archive) MSU triggers safe online fallback without failing ISO build
+        NSString *dummyMsu = [tmpDir stringByAppendingPathComponent:@"dummy.msu"];
+        [@"not-a-real-msu" writeToFile:dummyMsu atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        BOOL usedServicingFallback = YES;
+        NSURL *fbISO = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"win7-fallback.iso"]];
+        BOOL fbOK = VIMWindowsCreateExpressISOWithServicingOptions(
+            w7NoAuto, @"win7", @"x64", 7601, @"Alice", YES, YES, nil,
+            @[@{@"order": @1, @"kb": @"KB4490628", @"isoFilename": @"01_KB4490628_x64.msu", @"localPath": dummyMsu, @"sha256": @"00", @"bytes": @14}],
+            templatesDir, fbISO, &usedServicingFallback, &isoErr);
+        EXPECT(fbOK && !isoErr && !usedServicingFallback,
+               "Non-archive MSU cleanly falls back to online updates without breaking ISO creation");
+
+        // Synthetic valid archive MSU (tar-wrapped .cab + .xml readable by bsdtar) triggers WinPE <servicing> on Win7,
+        // while remaining strictly online on Vista SP2 (6002).
+        NSString *msuStage = [tmpDir stringByAppendingPathComponent:@"msu-stage"];
+        [NSFileManager.defaultManager createDirectoryAtPath:msuStage withIntermediateDirectories:YES attributes:nil error:nil];
+        [@"MSCF-CAB-PAYLOAD" writeToFile:[msuStage stringByAppendingPathComponent:@"Windows6.1-KB4490628-x64.cab"]
+                              atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"<?xml version=\"1.0\" encoding=\"utf-8\"?><unattend xmlns=\"urn:schemas-microsoft-com:unattend\"><servicing><package action=\"install\"><assemblyIdentity name=\"Package_for_KB4490628\" version=\"6.1.1.2\" language=\"neutral\" processorArchitecture=\"amd64\" publicKeyToken=\"31bf3856ad364e35\"/><source location=\"%configsetroot%\\Windows6.1-KB4490628-x64.CAB\"/></package></servicing></unattend>"
+            writeToFile:[msuStage stringByAppendingPathComponent:@"Windows6.1-KB4490628-x64.xml"]
+             atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSString *synthMsu = [tmpDir stringByAppendingPathComponent:@"synth-kb4490628.msu"];
+        NSTask *mkArchive = [NSTask new];
+        mkArchive.executableURL = [NSURL fileURLWithPath:@"/usr/bin/bsdtar"];
+        mkArchive.arguments = @[@"-cf", synthMsu, @"-C", msuStage, @"Windows6.1-KB4490628-x64.cab", @"Windows6.1-KB4490628-x64.xml"];
+        [mkArchive launchAndReturnError:nil];
+        [mkArchive waitUntilExit];
+        EXPECT(mkArchive.terminationStatus == 0, "created synthetic bsdtar-readable MSU archive");
+
+        BOOL usedServicingW7 = NO;
+        NSURL *w7ServISO = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"win7-servicing.iso"]];
+        BOOL w7ServOK = VIMWindowsCreateExpressISOWithServicingOptions(
+            w7NoAuto, @"win7", @"x64", 7601, @"Alice", YES, YES, nil,
+            @[@{@"order": @1, @"kb": @"KB4490628", @"isoFilename": @"01_KB4490628_x64.msu", @"localPath": synthMsu, @"sha256": @"aa", @"bytes": @100}],
+            templatesDir, w7ServISO, &usedServicingW7, &isoErr);
+        EXPECT(w7ServOK && !isoErr && usedServicingW7,
+               "Win7 SP1 7601 activates WinPE <servicing> when MSU extracts cleanly");
+
+        BOOL usedServicingVista = YES;
+        NSURL *vistaISO = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"vista-online.iso"]];
+        BOOL vistaOK = VIMWindowsCreateExpressISOWithServicingOptions(
+            vistaVL, @"vista", @"x64", 6002, @"Alice", YES, YES, nil,
+            @[@{@"order": @1, @"kb": @"KB971512", @"isoFilename": @"01_KB971512_x64.msu", @"localPath": synthMsu, @"sha256": @"bb", @"bytes": @100}],
+            templatesDir, vistaISO, &usedServicingVista, &isoErr);
+        EXPECT(vistaOK && !isoErr && !usedServicingVista,
+               "Vista SP2 6002 NEVER activates WinPE <servicing> and stays online");
         excluded = nil;
         EXPECT([floppyURL getResourceValue:&excluded forKey:NSURLIsExcludedFromBackupKey error:nil] && excluded.boolValue,
                "Express floppy has NSURLIsExcludedFromBackupKey = YES");
@@ -365,6 +446,31 @@ int main(int argc, const char **argv) {
         }];
         EXPECT(synth != nil && synth.expectsAero && [synth.phase isEqualToString:VIMExpressPhaseBootingInstaller],
                "CLI VM without ExpressInstall.plist synthesizes Vista Aero initial state");
+
+        // Progress milestone anchors across all 4 (expectsUpdates, expectsAero) curves
+        struct { BOOL upd; BOOL aero; NSUInteger count; double anchors[5]; } curveCases[4] = {
+            { YES, YES, 5, { 0.0, 0.45, 0.70, 0.85, 1.0 } },
+            { NO,  YES, 4, { 0.0, 0.60, 0.82, 1.0,  0.0 } },
+            { YES, NO,  4, { 0.0, 0.48, 0.75, 1.0,  0.0 } },
+            { NO,  NO,  3, { 0.0, 0.60, 1.0,  0.0,  0.0 } },
+        };
+        for (int ci = 0; ci < 4; ci++) {
+            VIMExpressInstallState *cs = [VIMExpressInstallState initialStateForMachineURL:cliVM
+                                                                            expectsUpdates:curveCases[ci].upd
+                                                                         stagedUpdateCount:curveCases[ci].upd ? 3 : 0
+                                                                               expectsAero:curveCases[ci].aero
+                                                                             keepAutoLogon:YES
+                                                                               hasPassword:NO
+                                                                      originalInstallerISO:nil];
+            NSArray<VIMExpressStepItem *> *cSteps = cs.timelineSteps;
+            EXPECT(cSteps.count == curveCases[ci].count, "milestone curve step count matches");
+            for (NSUInteger si = 0; si < cSteps.count && si < curveCases[ci].count; si++) {
+                double got = cSteps[si].progressAnchor;
+                double exp = curveCases[ci].anchors[si];
+                EXPECT(fabs(got - exp) < 1e-6 && fabs([cs progressAnchorForStepID:cSteps[si].stepID] - exp) < 1e-6,
+                       "timelineStep progressAnchor matches single-source-of-truth curve");
+            }
+        }
         // XP / NT5 returns nil (never locks input)
         VIMExpressInstallState *xpState = [VIMExpressInstallState loadForMachineURL:cliVM configuration:@{
             @"Guest": @"winxp", @"GuestBuild": @2600, @"InstallState": @"express-installing",
@@ -594,6 +700,24 @@ int main(int argc, const char **argv) {
         NSDictionary *abandonedState = [NSDictionary dictionaryWithContentsOfURL:m3.expressInstallStateURL];
         EXPECT([abandonedState[@"UserDismissedOverlay"] boolValue] == YES,
                "abandon persists UserDismissedOverlay=YES in State/ExpressInstall.plist");
+
+        // UEFI default ON for Win10 x64 in VIMMachine + explicit seabios override
+        VIMMachine *mUefi = [VIMMachine createWindowsGuest:@"win10" name:@"Win10UefiDefault" diskGiB:32 cores:4 memoryMiB:4096
+                                              installerISO:origISO
+                                                   options:@{@"GuestArch": @"x64", @"GuestBuild": @19045}
+                                                   library:libURL
+                                                 qemuImage:[NSURL fileURLWithPath:qemuImgPath]
+                                                     error:&merr];
+        EXPECT(mUefi != nil && [mUefi.configuration[@"FirmwareSource"] isEqual:@"ovmf-x64"],
+               "VIMMachine defaults Win10 x64 FirmwareSource to ovmf-x64");
+        VIMMachine *mBios = [VIMMachine createWindowsGuest:@"win10" name:@"Win10BiosOverride" diskGiB:32 cores:4 memoryMiB:4096
+                                              installerISO:origISO
+                                                   options:@{@"GuestArch": @"x64", @"GuestBuild": @19045, @"FirmwareSource": @"seabios"}
+                                                   library:libURL
+                                                 qemuImage:[NSURL fileURLWithPath:qemuImgPath]
+                                                     error:&merr];
+        EXPECT(mBios != nil && [mBios.configuration[@"FirmwareSource"] isEqual:@"seabios"],
+               "VIMMachine honors explicit FirmwareSource=seabios override for Win10 x64");
 
         if (g_failures == 0) {
             printf("PASS: agent_and_machine_probe\n");
@@ -1121,6 +1245,208 @@ class ExpressInstallUXPythonParityTests(unittest.TestCase):
             srv_state = plistlib.loads((Path(res_srv["vm_bundle"]) / "State" / "ExpressInstall.plist").read_bytes())
             self.assertFalse(srv_state["ExpectsAero"])
             self.assertFalse(srv_state["ExpectsUpdates"])
+
+    def test_python_win7_winpe_servicing_injection_and_vista_online_guard(self) -> None:
+        self.assertTrue(vag_create.uses_winpe_servicing("win7", 7601))
+        self.assertTrue(vag_create.uses_winpe_servicing("win7", "7601"))
+        self.assertFalse(vag_create.uses_winpe_servicing("win7", 7600))
+        self.assertFalse(vag_create.uses_winpe_servicing("vista", 6002))
+        self.assertFalse(vag_create.uses_winpe_servicing("win10", 19045))
+
+        with tempfile.TemporaryDirectory(prefix="vag-servicing-py-") as td:
+            tmp = Path(td)
+            # Build synthetic bsdtar-readable MSU (works on CI without cached Microsoft MSUs)
+            msu_stage = tmp / "msu_stage"
+            msu_stage.mkdir()
+            (msu_stage / "Windows6.1-KB4490628-x64.cab").write_bytes(b"MSCF-SYNTH-CAB")
+            (msu_stage / "Windows6.1-KB4490628-x64.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<unattend xmlns="urn:schemas-microsoft-com:unattend"><servicing><package action="install">'
+                '<assemblyIdentity name="Package_for_KB4490628" version="6.1.1.2" language="neutral" '
+                'processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35"/>'
+                '<source location="%configsetroot%\\Windows6.1-KB4490628-x64.CAB"/>'
+                "</package></servicing></unattend>",
+                encoding="utf-8",
+            )
+            synth_msu = tmp / "synth-kb4490628.msu"
+            subprocess.run(
+                [
+                    "/usr/bin/bsdtar",
+                    "-cf",
+                    str(synth_msu),
+                    "-C",
+                    str(msu_stage),
+                    "Windows6.1-KB4490628-x64.cab",
+                    "Windows6.1-KB4490628-x64.xml",
+                ],
+                check=True,
+            )
+
+            # Use real cached Win7 SP1 x64 MSUs if present on this machine, otherwise synthetic MSU.
+            cache_dir = Path.home() / "Library/Application Support/Virtual Aero Glass/UpdatesCache"
+            real_entries = vag_create.matching_updates_for_guest("win7", "x64", 7601)
+            real_staged = []
+            for entry in real_entries:
+                p = vag_create.verify_cached_update(entry, cache_dir)
+                if p is not None:
+                    real_staged.append({**entry, "localPath": str(p)})
+            if len(real_staged) == len(real_entries) and real_staged:
+                win7_staged = real_staged
+                expected_kbs = [e["kb"] for e in real_entries]
+            else:
+                win7_staged = [
+                    {
+                        "order": 1,
+                        "kb": "KB4490628",
+                        "isoFilename": "01_KB4490628_x64.msu",
+                        "sha256": "0" * 64,
+                        "bytes": synth_msu.stat().st_size,
+                        "localPath": str(synth_msu),
+                    }
+                ]
+                expected_kbs = ["KB4490628"]
+
+            w7_xml = vag_create.build_autounattend_xml(
+                guest="win7",
+                arch="x64",
+                image_index=4,
+                winpe_lang="zh-CN",
+                install_lang="zh-CN",
+                input_locale="0804:00000804",
+                system_locale="zh-CN",
+                user_locale="zh-CN",
+                product_key="",
+                username="Alice",
+                password="",
+                computer_name="VAG-W7",
+                windows_timezone="China Standard Time",
+                firmware="seabios",
+                nt_version=iso_inspect.NTVersion(6, 1, 7601),
+            )
+            w7_iso = tmp / "w7-servicing.iso"
+            w7_info = vag_create.build_express_setup_iso(
+                output_iso=w7_iso,
+                guest="win7",
+                arch="x64",
+                build="7601",
+                autounattend_bytes=w7_xml,
+                guest_tools_mode="skip",
+                guest_tools_source=None,
+                with_harness=False,
+                harness_dir=None,
+                driver_dir=None,
+                compact_os="off",
+                cleanup_dism=False,
+                auto_reboot=True,
+                username="Alice",
+                staged_updates=win7_staged,
+                keep_auto_logon=True,
+                enable_aero=True,
+            )
+            self.assertTrue(w7_info["winpe_servicing"])
+            self.assertEqual(w7_info["servicing_packages"], expected_kbs)
+
+            with iso_inspect.mount_iso_readonly(w7_iso) as mnt:
+                axml = iso_inspect.find_ci(mnt.mount_point, "Autounattend.xml")
+                assert axml is not None
+                raw_xml = axml.read_bytes()
+                self.assertFalse(raw_xml.startswith(b"\xef\xbb\xbf"))
+                xml_text = raw_xml.decode("utf-8")
+                self.assertLess(xml_text.index("<servicing>"), xml_text.index('<settings pass="windowsPE">'))
+                self.assertLess(xml_text.index("<UseConfigurationSet>true</UseConfigurationSet>"), xml_text.index("<UserData>"))
+                root = ET.fromstring(raw_xml)
+                ns = {"u": "urn:schemas-microsoft-com:unattend"}
+                pkgs = root.findall("u:servicing/u:package", ns)
+                self.assertEqual(len(pkgs), len(expected_kbs))
+                for pkg in pkgs:
+                    src = pkg.find("u:source", ns)
+                    assert src is not None
+                    loc = src.attrib.get("location", "")
+                    self.assertTrue(loc.startswith("%configsetroot%\\servicing\\"))
+                    self.assertLessEqual(len(loc), 259)
+                    cab_name = loc.split("\\")[-1]
+                    self.assertIsNotNone(iso_inspect.find_ci(mnt.mount_point, "servicing", cab_name))
+                # Verify all <Path> & <CommandLine> still respect 259-char XSD limit
+                for el in list(root.findall(".//u:RunSynchronousCommand/u:Path", ns)) + list(
+                    root.findall(".//u:SynchronousCommand/u:CommandLine", ns)
+                ):
+                    self.assertLessEqual(len(el.text or ""), 259)
+                # Zero duplicated .msu payloads in updates/; manifest.json + servicing-order.txt present
+                upd_dir = iso_inspect.find_ci(mnt.mount_point, "updates")
+                assert upd_dir is not None
+                self.assertEqual(list(upd_dir.glob("*.msu")), [])
+                manifest = json.loads((upd_dir / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["servicingMode"], "winpe")
+                self.assertTrue((upd_dir / "servicing-order.txt").is_file())
+                cfg = iso_inspect.find_ci(mnt.mount_point, "express", "express.cfg")
+                assert cfg is not None
+                cfg_text = cfg.read_text(encoding="ascii")
+                self.assertIn("VAG_HAS_UPDATES=1", cfg_text)
+                self.assertIn("VAG_WINPE_SERVICING=1", cfg_text)
+
+            # Vista SP2 (6002) MUST NOT emit <servicing> or <UseConfigurationSet> (stays online pkgmgr.exe)
+            vista_xml = vag_create.build_autounattend_xml(
+                guest="vista",
+                arch="x64",
+                image_index=4,
+                winpe_lang="zh-CN",
+                install_lang="zh-CN",
+                input_locale="0804:00000804",
+                system_locale="zh-CN",
+                user_locale="zh-CN",
+                product_key="",
+                username="Alice",
+                password="",
+                computer_name="VAG-VISTA",
+                windows_timezone="China Standard Time",
+                firmware="seabios",
+                nt_version=iso_inspect.NTVersion(6, 0, 6002),
+            )
+            vista_iso = tmp / "vista-online.iso"
+            vista_info = vag_create.build_express_setup_iso(
+                output_iso=vista_iso,
+                guest="vista",
+                arch="x64",
+                build="6002",
+                autounattend_bytes=vista_xml,
+                guest_tools_mode="skip",
+                guest_tools_source=None,
+                with_harness=False,
+                harness_dir=None,
+                driver_dir=None,
+                compact_os="off",
+                cleanup_dism=False,
+                auto_reboot=True,
+                username="Alice",
+                staged_updates=[
+                    {
+                        "order": 1,
+                        "kb": "KB971512",
+                        "isoFilename": "01_KB971512_x64.msu",
+                        "sha256": "0" * 64,
+                        "bytes": synth_msu.stat().st_size,
+                        "localPath": str(synth_msu),
+                    }
+                ],
+                keep_auto_logon=True,
+                enable_aero=True,
+            )
+            self.assertFalse(vista_info["winpe_servicing"])
+            with iso_inspect.mount_iso_readonly(vista_iso) as mnt:
+                axml_v = iso_inspect.find_ci(mnt.mount_point, "Autounattend.xml")
+                assert axml_v is not None
+                v_text = axml_v.read_text(encoding="utf-8")
+                self.assertNotIn("<servicing>", v_text)
+                self.assertNotIn("<UseConfigurationSet>", v_text)
+                self.assertIsNone(iso_inspect.find_ci(mnt.mount_point, "servicing"))
+                self.assertIsNotNone(iso_inspect.find_ci(mnt.mount_point, "updates", "01_KB971512_x64.msu"))
+                manifest_v = json.loads(
+                    (iso_inspect.find_ci(mnt.mount_point, "updates", "manifest.json")).read_text(encoding="utf-8")
+                )
+                self.assertEqual(manifest_v["servicingMode"], "online")
+                cfg_v = iso_inspect.find_ci(mnt.mount_point, "express", "express.cfg")
+                assert cfg_v is not None
+                self.assertIn("VAG_WINPE_SERVICING=0", cfg_v.read_text(encoding="ascii"))
 
 
 if __name__ == "__main__":

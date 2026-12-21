@@ -228,6 +228,13 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                 self.assertEqual(prof.audio_device, exp_aud)
                 self.assertEqual(prof.capabilities.has_inbox_xhci, exp_xhci)
                 self.assertEqual(prof.capabilities.has_inbox_nvme, exp_nvme)
+                exp_fw = "ovmf-x64" if prof.capabilities.supports_ovmf64 else "seabios"
+                self.assertEqual(prof.firmware_source, exp_fw)
+                if prof.capabilities.supports_ovmf64:
+                    prof_no_efi = cli.default_hardware_profile(
+                        cls.guest, arch, f"{maj}.{mn}.{bld}", is_server=srv, has_efi_boot_x64=False
+                    )
+                    self.assertEqual(prof_no_efi.firmware_source, "seabios")
                 if arch == "x86":
                     self.assertLess(prof.memory_mib, 3584)
 
@@ -1007,6 +1014,58 @@ class TestSyntheticLifecycleNoExternalISOs(unittest.TestCase):
             self.assertEqual(plist["GuestVersion"], "6.1.7601")
             self.assertEqual(plist["WindowsGPU"], "neptune")
             self.assertEqual(plist["StorageBus"], "ahci")
+            self.assertEqual(plist["FirmwareSource"], "seabios")
+
+            # Synthetic Win10 x64 ISO WITH efi/boot/bootx64.efi defaults to ovmf-x64 + GPT;
+            # WITHOUT bootx64.efi defaults to seabios + MBR; explicit --firmware seabios overrides UEFI ISO.
+            win10_wim = _make_minimal_wim_bytes(
+                "<WIM><IMAGE INDEX='1'><NAME>Windows 10 Pro</NAME>"
+                "<WINDOWS><ARCH>9</ARCH><EDITIONID>Professional</EDITIONID>"
+                "<VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>19045</BUILD><SPBUILD>0</SPBUILD></VERSION>"
+                "<LANGUAGES><LANGUAGE>en-US</LANGUAGE><DEFAULT>en-US</DEFAULT></LANGUAGES>"
+                "</WINDOWS></IMAGE></WIM>"
+            )
+            uefi_src = tmp_lib / "win10-uefi-src"
+            (uefi_src / "sources").mkdir(parents=True)
+            (uefi_src / "efi" / "boot").mkdir(parents=True)
+            (uefi_src / "sources" / "install.wim").write_bytes(win10_wim)
+            (uefi_src / "efi" / "boot" / "bootx64.efi").write_bytes(b"MZ")
+            uefi_iso = tmp_lib / "win10-uefi.iso"
+            _make_iso_from_dir(uefi_src, uefi_iso)
+
+            bios_src = tmp_lib / "win10-bios-src"
+            (bios_src / "sources").mkdir(parents=True)
+            (bios_src / "sources" / "install.wim").write_bytes(win10_wim)
+            bios_iso = tmp_lib / "win10-bios.iso"
+            _make_iso_from_dir(bios_src, bios_iso)
+
+            r_w10_uefi = _run_cli(
+                "create", "--iso", str(uefi_iso), "--name", "Synth Win10 Default UEFI",
+                "--library", str(tmp_lib), "--guest-tools", "skip", "--json",
+            )
+            self.assertEqual(r_w10_uefi.returncode, 0, r_w10_uefi.stderr)
+            w10_uefi_out = json.loads(r_w10_uefi.stdout)
+            self.assertEqual(w10_uefi_out["machine_plist"]["FirmwareSource"], "ovmf-x64")
+            with iso_inspect.mount_iso_readonly(Path(w10_uefi_out["vm_bundle"]) / "State" / "VAGExpressSetup.iso") as mnt:
+                axml_u = iso_inspect.find_ci(mnt.mount_point, "Autounattend.xml")
+                assert axml_u is not None
+                raw_u = axml_u.read_bytes()
+                self.assertIn(b"<Type>EFI</Type>", raw_u)
+                self.assertIn(b"<PartitionID>3</PartitionID>", raw_u)
+
+            r_w10_bios_override = _run_cli(
+                "create", "--iso", str(uefi_iso), "--name", "Synth Win10 BIOS Override",
+                "--library", str(tmp_lib), "--firmware", "seabios", "--guest-tools", "skip", "--json",
+            )
+            self.assertEqual(r_w10_bios_override.returncode, 0, r_w10_bios_override.stderr)
+            self.assertEqual(json.loads(r_w10_bios_override.stdout)["machine_plist"]["FirmwareSource"], "seabios")
+
+            r_w10_no_efi = _run_cli(
+                "create", "--iso", str(bios_iso), "--name", "Synth Win10 Legacy ISO",
+                "--library", str(tmp_lib), "--guest-tools", "skip", "--json",
+            )
+            self.assertEqual(r_w10_no_efi.returncode, 0, r_w10_no_efi.stderr)
+            self.assertEqual(json.loads(r_w10_no_efi.stdout)["machine_plist"]["FirmwareSource"], "seabios")
 
             axml = cli.build_autounattend_xml(
                 guest="win7",

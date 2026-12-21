@@ -563,15 +563,34 @@ static inline NSString *VIMWindowsMachineArgument(NSString * _Nullable guest, NS
     return [NSString stringWithFormat:@"%@,hpet=%@", chipset, hpet ? @"on" : @"off"];
 }
 
+/// Returns YES when UEFI (OVMF x64) should be enabled by default for the given
+/// Windows profile & ISO capability (`build >= 8102 && x64 && hasUEFIBoot`).
+/// Pass `hasUEFIBoot = YES` when no ISO has been inspected yet.
+static inline BOOL VIMWindowsDefaultUEFIForProfile(NSString * _Nullable guest,
+                                                   NSString * _Nullable arch,
+                                                   NSUInteger build,
+                                                   BOOL hasUEFIBoot) {
+    if (!hasUEFIBoot) return NO;
+    NSMutableDictionary *cfg = [NSMutableDictionary dictionary];
+    if (arch.length) cfg[@"GuestArch"] = arch;
+    if (build > 0) cfg[@"GuestBuild"] = [NSString stringWithFormat:@"%lu", (unsigned long)build];
+    return VIMWindowsCapabilitiesForConfiguration(guest, cfg).supportsOVMF64;
+}
+
 /// Firmware source (`@"seabios"` or `@"ovmf-x64"`).
-/// Defaults to `seabios`; honors explicit `ovmf-x64` whenever `build >= 8102 && x64`.
+/// Defaults to `ovmf-x64` whenever `build >= 8102 && x64` (`supportsOVMF64`);
+/// honors explicit `seabios` override and clamps unsupported guests/arches to `seabios`.
 static inline NSString *VIMWindowsFirmwareSource(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
-    id configured = config[@"FirmwareSource"];
-    if (caps.supportsOVMF64 && [configured isKindOfClass:NSString.class] && [configured isEqual:@"ovmf-x64"]) {
-        return @"ovmf-x64";
+    if (!caps.supportsOVMF64) {
+        return @"seabios";
     }
-    return @"seabios";
+    id configured = config[@"FirmwareSource"];
+    if ([configured isKindOfClass:NSString.class]) {
+        if ([configured isEqual:@"seabios"]) return @"seabios";
+        if ([configured isEqual:@"ovmf-x64"]) return @"ovmf-x64";
+    }
+    return @"ovmf-x64";
 }
 
 /// Base `-cpu` model string (without Hyper-V enlightenments), derived continuously
@@ -2363,21 +2382,197 @@ static inline NSString * _Nullable VIMWindowsExpressTemplatesDirectory(void) {
     return nil;
 }
 
+/// Returns YES when offline Windows updates are injected natively into WinPE
+/// `<servicing>` ("Installing updates" during Windows Setup) rather than run
+/// post-boot via `post-install.cmd` Phase 1. Empirically proven 3/3 PASS on
+/// Windows 7 SP1 (`7601`); strictly NO on Vista SP2 (`6002`), which stays on
+/// online `pkgmgr.exe`.
+static inline BOOL VIMWindowsUsesWinPEServicing(NSString * _Nullable guest, NSUInteger build) {
+    NSString *g = [(guest ?: @"") lowercaseString];
+    return [g isEqualToString:@"win7"] && build == VIMWindowsBuildWin7SP1;
+}
+
+static inline BOOL VIMWindowsIsSafeServicingCabFilename(NSString * _Nullable name) {
+    if (!name.length || name.length > 60) return NO;
+    if ([name isEqualToString:@"."] || [name isEqualToString:@".."] || [name containsString:@".."]) return NO;
+    NSString *lower = name.lowercaseString;
+    if (![lower hasSuffix:@".cab"] || [lower containsString:@"wsusscan"]) return NO;
+    for (NSUInteger i = 0; i < name.length; i++) {
+        unichar ch = [name characterAtIndex:i];
+        BOOL ok = ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                   (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-');
+        if (!ok) return NO;
+    }
+    return YES;
+}
+
+static inline BOOL VIMWindowsIsSafeServicingAttrValue(NSString * _Nullable val) {
+    if (!val.length || val.length > 160) return NO;
+    for (NSUInteger i = 0; i < val.length; i++) {
+        unichar ch = [val characterAtIndex:i];
+        if (ch < 0x21 || ch > 0x7E || ch == '<' || ch == '>' || ch == '"' || ch == '\'' || ch == '&') {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// Extracts the inner Windows update `.cab` and Microsoft's embedded `<assemblyIdentity>`
+/// metadata from an `.msu` package using macOS inbox `/usr/bin/bsdtar` (zero Homebrew deps).
+/// Returns NO (without breaking Express ISO creation) if the input is not a valid MSU.
+static inline BOOL VIMWindowsExtractServicingPackageFromMSU(NSString *msuPath,
+                                                            NSString *destServicingDir,
+                                                            NSString * _Nullable * _Nullable outCabFilename,
+                                                            NSDictionary<NSString *, NSString *> * _Nullable * _Nullable outIdentity,
+                                                            unsigned long long * _Nullable outCabBytes) {
+    if (!msuPath.length || !destServicingDir.length) return NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm isReadableFileAtPath:msuPath] || ![fm isExecutableFileAtPath:@"/usr/bin/bsdtar"]) return NO;
+
+    NSString *extractDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"vag-msu-ex-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    if (![fm createDirectoryAtPath:extractDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil]) {
+        return NO;
+    }
+    (void)chmod(extractDir.fileSystemRepresentation, 0700);
+    BOOL ok = NO;
+    @try {
+        NSTask *tar = [NSTask new];
+        tar.executableURL = [NSURL fileURLWithPath:@"/usr/bin/bsdtar"];
+        tar.arguments = @[@"-xf", msuPath, @"-C", extractDir];
+        tar.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        tar.standardError = [NSFileHandle fileHandleWithNullDevice];
+        if (![tar launchAndReturnError:nil]) return NO;
+        [tar waitUntilExit];
+        if (tar.terminationStatus != 0) return NO;
+
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:extractDir error:nil];
+        if (!items.count) return NO;
+
+        NSMutableArray<NSString *> *cabs = [NSMutableArray array];
+        NSMutableArray<NSString *> *xmls = [NSMutableArray array];
+        for (NSString *entry in items) {
+            NSString *full = [extractDir stringByAppendingPathComponent:entry];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+            if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
+            NSString *lower = entry.lowercaseString;
+            if ([lower hasSuffix:@".cab"] && ![lower containsString:@"wsusscan"]) {
+                [cabs addObject:entry];
+            } else if ([lower hasSuffix:@".xml"]) {
+                [xmls addObject:entry];
+            }
+        }
+        if (cabs.count != 1 || xmls.count != 1) return NO;
+
+        NSString *cabName = cabs[0];
+        if (!VIMWindowsIsSafeServicingCabFilename(cabName)) return NO;
+
+        NSData *xmlData = [NSData dataWithContentsOfFile:[extractDir stringByAppendingPathComponent:xmls[0]]];
+        if (!xmlData.length) return NO;
+        NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:xmlData options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+        if (!doc) return NO;
+        NSArray<NSXMLNode *> *identNodes = [doc nodesForXPath:@"//*[local-name()='assemblyIdentity']" error:nil];
+        if (!identNodes.count || ![identNodes[0] isKindOfClass:NSXMLElement.class]) return NO;
+        NSXMLElement *identEl = (NSXMLElement *)identNodes[0];
+
+        NSArray<NSString *> *reqKeys = @[@"name", @"version", @"language", @"processorArchitecture", @"publicKeyToken"];
+        NSMutableDictionary<NSString *, NSString *> *ident = [NSMutableDictionary dictionaryWithCapacity:6];
+        for (NSString *k in reqKeys) {
+            NSString *v = [identEl attributeForName:k].stringValue;
+            if (!VIMWindowsIsSafeServicingAttrValue(v)) return NO;
+            ident[k] = v;
+        }
+        NSString *buildType = [identEl attributeForName:@"buildType"].stringValue;
+        if (buildType.length) {
+            if (!VIMWindowsIsSafeServicingAttrValue(buildType)) return NO;
+            ident[@"buildType"] = buildType;
+        }
+
+        NSString *srcCab = [extractDir stringByAppendingPathComponent:cabName];
+        NSString *dstCab = [destServicingDir stringByAppendingPathComponent:cabName];
+        if ([fm fileExistsAtPath:dstCab]) return NO;
+        if (![fm copyItemAtPath:srcCab toPath:dstCab error:nil]) return NO;
+        (void)chmod(dstCab.fileSystemRepresentation, 0644);
+
+        NSDictionary *cabAttrs = [fm attributesOfItemAtPath:dstCab error:nil];
+        unsigned long long cabBytes = [cabAttrs[NSFileSize] unsignedLongLongValue];
+        if (cabBytes == 0) return NO;
+
+        if (outCabFilename) *outCabFilename = cabName;
+        if (outIdentity) *outIdentity = [ident copy];
+        if (outCabBytes) *outCabBytes = cabBytes;
+        ok = YES;
+    } @finally {
+        [fm removeItemAtPath:extractDir error:nil];
+    }
+    return ok;
+}
+
+/// Injects top-level `<servicing>` packages and `<UseConfigurationSet>true</UseConfigurationSet>`
+/// into a rendered `Autounattend.xml` string so Windows Setup applies updates natively during
+/// WinPE's "Installing updates" step. Returns nil if the input XML lacks expected anchors.
+static inline NSString * _Nullable VIMWindowsInjectServicingIntoAutounattendXML(NSString *xml,
+                                                                                NSArray<NSDictionary<NSString *, id> *> *servicingPackages) {
+    if (!xml.length || !servicingPackages.count) return xml;
+    if ([xml containsString:@"<servicing>"] || [xml containsString:@"<UseConfigurationSet>"]) {
+        return xml;
+    }
+    NSRange winpeRange = [xml rangeOfString:@"<settings pass=\"windowsPE\">"];
+    NSRange userDataRange = [xml rangeOfString:@"<UserData>"];
+    if (winpeRange.location == NSNotFound || userDataRange.location == NSNotFound) {
+        return nil;
+    }
+
+    NSMutableString *servicingBlock = [NSMutableString stringWithString:@"  <servicing>\r\n"];
+    NSArray<NSString *> *attrOrder = @[@"name", @"version", @"language", @"processorArchitecture", @"publicKeyToken", @"buildType"];
+    for (NSDictionary<NSString *, id> *pkg in servicingPackages) {
+        NSString *cabName = [pkg[@"cabFilename"] isKindOfClass:NSString.class] ? pkg[@"cabFilename"] : nil;
+        NSDictionary *ident = [pkg[@"identity"] isKindOfClass:NSDictionary.class] ? pkg[@"identity"] : nil;
+        if (!VIMWindowsIsSafeServicingCabFilename(cabName) || !ident.count) return nil;
+        NSMutableArray<NSString *> *attrPairs = [NSMutableArray arrayWithCapacity:6];
+        for (NSString *k in attrOrder) {
+            NSString *v = [ident[k] isKindOfClass:NSString.class] ? ident[k] : nil;
+            if (!v.length) continue;
+            [attrPairs addObject:[NSString stringWithFormat:@"%@=\"%@\"", k, VIMWindowsEscapeXML(v)]];
+        }
+        if (attrPairs.count < 5) return nil;
+        NSString *loc = [NSString stringWithFormat:@"%%configsetroot%%\\servicing\\%@", cabName];
+        if (loc.length > 259) return nil;
+        [servicingBlock appendFormat:
+            @"    <package action=\"install\">\r\n"
+             "      <assemblyIdentity %@ />\r\n"
+             "      <source location=\"%@\" />\r\n"
+             "    </package>\r\n",
+            [attrPairs componentsJoinedByString:@" "], VIMWindowsEscapeXML(loc)];
+    }
+    [servicingBlock appendString:@"  </servicing>\r\n"];
+
+    // Apply edits from back to front so earlier ranges stay valid.
+    NSMutableString *result = [xml mutableCopy];
+    [result insertString:@"<UseConfigurationSet>true</UseConfigurationSet>" atIndex:userDataRange.location];
+    NSRange lineStart = [result rangeOfString:@"\n" options:NSBackwardsSearch range:NSMakeRange(0, winpeRange.location)];
+    NSUInteger insertIdx = (lineStart.location != NSNotFound) ? (lineStart.location + 1) : winpeRange.location;
+    [result insertString:servicingBlock atIndex:insertIdx];
+    return [result copy];
+}
+
 /// Unified Express Setup ISO generator (GUI + CLI parity) with P1-5 zero-TOCTOU
 /// `0700` staging directory, `0600` file permissions BEFORE move into `outputISOURL`,
-/// `NSURLIsExcludedFromBackupKey = @YES`, and `VAG_KEEP_AUTOLOGON` / `VAG_ENABLE_AERO`.
-static inline BOOL VIMWindowsCreateExpressISOWithOptions(NSString *xml,
-                                                         NSString *guest,
-                                                         NSString *arch,
-                                                         NSUInteger build,
-                                                         NSString * _Nullable username,
-                                                         BOOL keepAutoLogon,
-                                                         BOOL enableAero,
-                                                         NSString * _Nullable guestToolsISOPath,
-                                                         NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates,
-                                                         NSString * _Nullable templatesDirOverride,
-                                                         NSURL *outputISOURL,
-                                                         NSError * _Nullable * _Nullable error) {
+/// `NSURLIsExcludedFromBackupKey = @YES`, `VAG_KEEP_AUTOLOGON` / `VAG_ENABLE_AERO`,
+/// and automatic Win7 SP1 WinPE `<servicing>` injection (with seamless online fallback).
+static inline BOOL VIMWindowsCreateExpressISOWithServicingOptions(NSString *xml,
+                                                                  NSString *guest,
+                                                                  NSString *arch,
+                                                                  NSUInteger build,
+                                                                  NSString * _Nullable username,
+                                                                  BOOL keepAutoLogon,
+                                                                  BOOL enableAero,
+                                                                  NSString * _Nullable guestToolsISOPath,
+                                                                  NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates,
+                                                                  NSString * _Nullable templatesDirOverride,
+                                                                  NSURL *outputISOURL,
+                                                                  BOOL * _Nullable outUsedWinPEServicing,
+                                                                  NSError * _Nullable * _Nullable error) {
+    if (outUsedWinPEServicing) *outUsedWinPEServicing = NO;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"vag-express-" stringByAppendingString:NSUUID.UUID.UUIDString]];
     NSString *tmpDir = [tmpRoot stringByAppendingPathComponent:@"content"];
@@ -2390,10 +2585,139 @@ static inline BOOL VIMWindowsCreateExpressISOWithOptions(NSString *xml,
         return NO;
     }
     BOOL ok = NO;
+    BOOL usedWinPEServicing = NO;
     NSString *mountedToolsDir = nil;
     @try {
+        NSString *effectiveXML = xml;
+
+        if (stagedUpdates.count > 0) {
+            // Validate every staged update entry first (fail-closed on bad metadata / Joliet 60-char rule).
+            NSMutableArray<NSDictionary<NSString *, id> *> *validatedUpdates = [NSMutableArray arrayWithCapacity:stagedUpdates.count];
+            NSUInteger fallbackIdx = 0;
+            for (NSDictionary<NSString *, id> *u in stagedUpdates) {
+                fallbackIdx++;
+                NSString *srcPath = [u[@"localPath"] isKindOfClass:NSString.class] ? u[@"localPath"] : @"";
+                NSString *isoName = [u[@"isoFilename"] isKindOfClass:NSString.class] ? u[@"isoFilename"] : @"";
+                NSString *kb = [u[@"kb"] isKindOfClass:NSString.class] ? u[@"kb"] : @"";
+                NSString *sha = [u[@"sha256"] isKindOfClass:NSString.class] ? u[@"sha256"] : @"";
+                NSNumber *orderNum = [u[@"order"] isKindOfClass:NSNumber.class] ? u[@"order"] : @(fallbackIdx);
+                NSNumber *bytesNum = [u[@"bytes"] isKindOfClass:NSNumber.class] ? u[@"bytes"] : @0;
+                BOOL badIsoName = (!isoName.length || isoName.length > 60 ||
+                                   [isoName isEqualToString:@"."] || [isoName isEqualToString:@".."] ||
+                                   [isoName containsString:@"/"] || [isoName containsString:@"\\"] ||
+                                   [isoName containsString:@".."]);
+                if (!srcPath.length || badIsoName) {
+                    if (error) {
+                        *error = [NSError errorWithDomain:@"VirtualAeroGlass.Express" code:2
+                                                 userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"windows.express.invalid-staged-update", @"Invalid staged update metadata or filename violates path/Joliet 60-char safety rules.")}];
+                    }
+                    return NO;
+                }
+                [validatedUpdates addObject:@{
+                    @"localPath": srcPath,
+                    @"isoFilename": isoName,
+                    @"kb": kb,
+                    @"sha256": sha.lowercaseString,
+                    @"order": orderNum,
+                    @"bytes": bytesNum,
+                }];
+            }
+            [validatedUpdates sortUsingComparator:^NSComparisonResult(NSDictionary<NSString *, id> *a, NSDictionary<NSString *, id> *b) {
+                NSInteger oa = [a[@"order"] integerValue];
+                NSInteger ob = [b[@"order"] integerValue];
+                if (oa != ob) return oa < ob ? NSOrderedAscending : NSOrderedDescending;
+                return [(NSString *)a[@"kb"] compare:(NSString *)b[@"kb"]];
+            }];
+
+            NSString *updatesDir = [tmpDir stringByAppendingPathComponent:@"updates"];
+            if (![fm createDirectoryAtPath:updatesDir withIntermediateDirectories:YES attributes:privateDirAttrs error:error]) return NO;
+
+            NSMutableArray<NSDictionary<NSString *, id> *> *servicingPackages = [NSMutableArray array];
+            if (VIMWindowsUsesWinPEServicing(guest, build) && xml.length > 0) {
+                NSString *servicingDir = [tmpDir stringByAppendingPathComponent:@"servicing"];
+                if ([fm createDirectoryAtPath:servicingDir withIntermediateDirectories:YES attributes:privateDirAttrs error:nil]) {
+                    BOOL allExtracted = YES;
+                    for (NSDictionary<NSString *, id> *u in validatedUpdates) {
+                        NSString *cabName = nil;
+                        NSDictionary<NSString *, NSString *> *ident = nil;
+                        unsigned long long cabBytes = 0;
+                        if (!VIMWindowsExtractServicingPackageFromMSU(u[@"localPath"], servicingDir, &cabName, &ident, &cabBytes)) {
+                            allExtracted = NO;
+                            break;
+                        }
+                        [servicingPackages addObject:@{
+                            @"order": u[@"order"],
+                            @"kb": u[@"kb"],
+                            @"isoFilename": u[@"isoFilename"],
+                            @"cabFilename": cabName,
+                            @"servicingPath": [@"servicing/" stringByAppendingString:cabName],
+                            @"packageName": ident[@"name"] ?: @"",
+                            @"identity": ident,
+                            @"sha256": u[@"sha256"],
+                            @"bytes": @(cabBytes),
+                        }];
+                    }
+                    if (allExtracted && servicingPackages.count == validatedUpdates.count) {
+                        NSString *injected = VIMWindowsInjectServicingIntoAutounattendXML(xml, servicingPackages);
+                        if (injected.length > 0) {
+                            effectiveXML = injected;
+                            usedWinPEServicing = YES;
+                        }
+                    }
+                    if (!usedWinPEServicing) {
+                        [fm removeItemAtPath:servicingDir error:nil];
+                        [servicingPackages removeAllObjects];
+                    }
+                }
+            }
+
+            NSMutableArray<NSDictionary<NSString *, id> *> *manifestEntries = [NSMutableArray arrayWithCapacity:validatedUpdates.count];
+            if (usedWinPEServicing) {
+                NSMutableString *orderText = [NSMutableString string];
+                for (NSDictionary<NSString *, id> *sp in servicingPackages) {
+                    [manifestEntries addObject:@{
+                        @"order": sp[@"order"],
+                        @"kb": sp[@"kb"],
+                        @"isoFilename": sp[@"isoFilename"],
+                        @"cabFilename": sp[@"cabFilename"],
+                        @"servicingPath": sp[@"servicingPath"],
+                        @"packageName": sp[@"packageName"],
+                        @"sha256": sp[@"sha256"],
+                        @"bytes": sp[@"bytes"],
+                    }];
+                    [orderText appendFormat:@"%02ld|%@|%@|%@\r\n",
+                        (long)[sp[@"order"] integerValue], sp[@"kb"], sp[@"packageName"], sp[@"cabFilename"]];
+                }
+                if (![orderText writeToFile:[updatesDir stringByAppendingPathComponent:@"servicing-order.txt"]
+                                 atomically:YES encoding:NSASCIIStringEncoding error:error]) return NO;
+            } else {
+                for (NSDictionary<NSString *, id> *u in validatedUpdates) {
+                    NSString *dstFile = [updatesDir stringByAppendingPathComponent:u[@"isoFilename"]];
+                    if (![fm copyItemAtPath:u[@"localPath"] toPath:dstFile error:error]) return NO;
+                    [manifestEntries addObject:@{
+                        @"order": u[@"order"],
+                        @"kb": u[@"kb"],
+                        @"isoFilename": u[@"isoFilename"],
+                        @"sha256": u[@"sha256"],
+                        @"bytes": u[@"bytes"],
+                    }];
+                }
+            }
+            NSDictionary *manifest = @{
+                @"schemaVersion": @1,
+                @"guest": guest ?: @"win7",
+                @"arch": arch ?: @"x64",
+                @"build": @(build),
+                @"servicingMode": usedWinPEServicing ? @"winpe" : @"online",
+                @"updates": manifestEntries,
+            };
+            NSData *manifestData = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:error];
+            if (!manifestData) return NO;
+            if (![manifestData writeToFile:[updatesDir stringByAppendingPathComponent:@"manifest.json"] options:NSDataWritingAtomic error:error]) return NO;
+        }
+
         NSString *xmlPath = [tmpDir stringByAppendingPathComponent:@"Autounattend.xml"];
-        if (![xml writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:error]) return NO;
+        if (![effectiveXML writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:error]) return NO;
 
         NSString *templatesDir = templatesDirOverride.length ? templatesDirOverride : VIMWindowsExpressTemplatesDirectory();
         if (templatesDir.length) {
@@ -2437,12 +2761,14 @@ static inline BOOL VIMWindowsCreateExpressISOWithOptions(NSString *xml,
                  "VAG_CLEANUP_DISM=0\r\n"
                  "VAG_AUTO_REBOOT=1\r\n"
                  "VAG_HAS_UPDATES=%d\r\n"
+                 "VAG_WINPE_SERVICING=%d\r\n"
                  "VAG_KEEP_AUTOLOGON=%d\r\n"
                  "VAG_ENABLE_AERO=%d\r\n"
                  "VAG_USERNAME=%@\r\n",
                 guest ?: @"win7", arch ?: @"x64", (unsigned long)build,
                 guestToolsISOPath.length ? @"auto" : @"skip",
                 hasUpdates ? 1 : 0,
+                usedWinPEServicing ? 1 : 0,
                 keepAutoLogon ? 1 : 0,
                 enableAero ? 1 : 0,
                 safeUser];
@@ -2487,50 +2813,6 @@ static inline BOOL VIMWindowsCreateExpressISOWithOptions(NSString *xml,
             }
         }
 
-        if (stagedUpdates.count > 0) {
-            NSString *updatesDir = [tmpDir stringByAppendingPathComponent:@"updates"];
-            if (![fm createDirectoryAtPath:updatesDir withIntermediateDirectories:YES attributes:privateDirAttrs error:error]) return NO;
-            NSMutableArray<NSDictionary<NSString *, id> *> *manifestEntries = [NSMutableArray arrayWithCapacity:stagedUpdates.count];
-            for (NSDictionary<NSString *, id> *u in stagedUpdates) {
-                NSString *srcPath = [u[@"localPath"] isKindOfClass:NSString.class] ? u[@"localPath"] : @"";
-                NSString *isoName = [u[@"isoFilename"] isKindOfClass:NSString.class] ? u[@"isoFilename"] : @"";
-                NSString *kb = [u[@"kb"] isKindOfClass:NSString.class] ? u[@"kb"] : @"";
-                NSString *sha = [u[@"sha256"] isKindOfClass:NSString.class] ? u[@"sha256"] : @"";
-                NSNumber *orderNum = [u[@"order"] isKindOfClass:NSNumber.class] ? u[@"order"] : @(manifestEntries.count + 1);
-                NSNumber *bytesNum = [u[@"bytes"] isKindOfClass:NSNumber.class] ? u[@"bytes"] : @0;
-                BOOL badIsoName = (!isoName.length || isoName.length > 60 ||
-                                   [isoName isEqualToString:@"."] || [isoName isEqualToString:@".."] ||
-                                   [isoName containsString:@"/"] || [isoName containsString:@"\\"] ||
-                                   [isoName containsString:@".."]);
-                if (!srcPath.length || badIsoName) {
-                    if (error) {
-                        *error = [NSError errorWithDomain:@"VirtualAeroGlass.Express" code:2
-                                                 userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"windows.express.invalid-staged-update", @"Invalid staged update metadata or filename violates path/Joliet 60-char safety rules.")}];
-                    }
-                    return NO;
-                }
-                NSString *dstFile = [updatesDir stringByAppendingPathComponent:isoName];
-                if (![fm copyItemAtPath:srcPath toPath:dstFile error:error]) return NO;
-                [manifestEntries addObject:@{
-                    @"order": orderNum,
-                    @"kb": kb,
-                    @"isoFilename": isoName,
-                    @"sha256": sha.lowercaseString,
-                    @"bytes": bytesNum,
-                }];
-            }
-            NSDictionary *manifest = @{
-                @"schemaVersion": @1,
-                @"guest": guest ?: @"win7",
-                @"arch": arch ?: @"x64",
-                @"build": @(build),
-                @"updates": manifestEntries,
-            };
-            NSData *manifestData = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:error];
-            if (!manifestData) return NO;
-            if (![manifestData writeToFile:[updatesDir stringByAppendingPathComponent:@"manifest.json"] options:NSDataWritingAtomic error:error]) return NO;
-        }
-
         // P1-5 zero-TOCTOU: build ISO inside our 0700 tmpRoot, chmod 0600 BEFORE moving out.
         NSTask *task = [NSTask new];
         task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/hdiutil"];
@@ -2564,6 +2846,7 @@ static inline BOOL VIMWindowsCreateExpressISOWithOptions(NSString *xml,
             [outputISOURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
         }
         ok = [fm isReadableFileAtPath:outputISOURL.path];
+        if (ok && outUsedWinPEServicing) *outUsedWinPEServicing = usedWinPEServicing;
     } @finally {
         if (mountedToolsDir.length) {
             NSTask *detach = [NSTask new];
@@ -2577,6 +2860,25 @@ static inline BOOL VIMWindowsCreateExpressISOWithOptions(NSString *xml,
         [fm removeItemAtPath:tmpRoot error:nil];
     }
     return ok;
+}
+
+static inline BOOL VIMWindowsCreateExpressISOWithOptions(NSString *xml,
+                                                         NSString *guest,
+                                                         NSString *arch,
+                                                         NSUInteger build,
+                                                         NSString * _Nullable username,
+                                                         BOOL keepAutoLogon,
+                                                         BOOL enableAero,
+                                                         NSString * _Nullable guestToolsISOPath,
+                                                         NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates,
+                                                         NSString * _Nullable templatesDirOverride,
+                                                         NSURL *outputISOURL,
+                                                         NSError * _Nullable * _Nullable error) {
+    return VIMWindowsCreateExpressISOWithServicingOptions(xml, guest, arch, build, username,
+                                                          keepAutoLogon, enableAero,
+                                                          guestToolsISOPath, stagedUpdates,
+                                                          templatesDirOverride, outputISOURL,
+                                                          NULL, error);
 }
 
 static inline BOOL VIMWindowsCreateExpressISO(NSString *xml,

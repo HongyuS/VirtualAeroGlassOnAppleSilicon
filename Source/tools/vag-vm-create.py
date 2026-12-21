@@ -43,8 +43,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 import xml.sax.saxutils as xml_escape
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
@@ -375,6 +376,7 @@ def default_hardware_profile(
     build_or_version: str = "",
     *,
     is_server: bool = False,
+    has_efi_boot_x64: bool = True,
 ) -> WindowsHardwareProfile:
     """Compute hardware & UX profile continuously from NTVersion + arch (isomorphic to VIMWindowsProfiles.h)."""
     g = guest.strip().lower()
@@ -439,7 +441,7 @@ def default_hardware_profile(
         network_adapter=network_adapter,
         audio_device=audio_device,
         windows_gpu=windows_gpu,
-        firmware_source="seabios",
+        firmware_source="ovmf-x64" if (caps.supports_ovmf64 and has_efi_boot_x64) else "seabios",
         cpu_count=cpu_count,
         memory_mib=memory_mib,
         disk_gib=disk_gib,
@@ -2427,6 +2429,142 @@ def ensure_updates_staged(
     }
 
 
+def uses_winpe_servicing(guest: str, build: Union[int, str]) -> bool:
+    """Return True when offline updates should be injected into WinPE <servicing>.
+
+    Empirically proven 3/3 PASS on Windows 7 SP1 (7601); strictly False on Vista SP2 (6002),
+    which stays on the proven post-boot pkgmgr.exe pipeline.
+    """
+    b = int(build) if isinstance(build, int) else (int(build) if str(build).isdigit() else 0)
+    return guest.strip().lower() == "win7" and b == 7601
+
+
+def _is_safe_servicing_cab_name(name: str) -> bool:
+    if not name or len(name) > 60 or name in (".", "..") or ".." in name:
+        return False
+    low = name.lower()
+    if not low.endswith(".cab") or "wsusscan" in low:
+        return False
+    return bool(re.match(r"^[A-Za-z0-9._-]+$", name))
+
+
+def _is_safe_servicing_attr(val: str) -> bool:
+    if not val or len(val) > 160:
+        return False
+    return all(0x21 <= ord(ch) <= 0x7E and ch not in '<>"\'&' for ch in val)
+
+
+def extract_msu_servicing_package(
+    msu_path: Path,
+    dest_servicing_dir: Path,
+) -> Optional[Tuple[str, Dict[str, str], int]]:
+    """Extract inner .cab + Microsoft <assemblyIdentity> from an .msu using macOS inbox /usr/bin/bsdtar."""
+    bsdtar = Path("/usr/bin/bsdtar")
+    if not msu_path.is_file() or not bsdtar.is_file():
+        return None
+    with tempfile.TemporaryDirectory(prefix="vag-msu-ex-") as td:
+        os.chmod(td, 0o700)
+        res = subprocess.run(
+            [str(bsdtar), "-xf", str(msu_path), "-C", td],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode != 0:
+            return None
+        td_path = Path(td)
+        cabs: List[Path] = []
+        xmls: List[Path] = []
+        for entry in sorted(td_path.iterdir()):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            low = entry.name.lower()
+            if low.endswith(".cab") and "wsusscan" not in low:
+                cabs.append(entry)
+            elif low.endswith(".xml"):
+                xmls.append(entry)
+        if len(cabs) != 1 or len(xmls) != 1:
+            return None
+        cab = cabs[0]
+        if not _is_safe_servicing_cab_name(cab.name):
+            return None
+        try:
+            root = ET.fromstring(xmls[0].read_bytes())
+        except ET.ParseError:
+            return None
+        ai_raw: Optional[Dict[str, str]] = None
+        for elem in root.iter():
+            if elem.tag.endswith("assemblyIdentity"):
+                ai_raw = dict(elem.attrib)
+                break
+        if not ai_raw:
+            return None
+        req_keys = ("name", "version", "language", "processorArchitecture", "publicKeyToken")
+        identity: Dict[str, str] = {}
+        for k in req_keys:
+            v = str(ai_raw.get(k) or "")
+            if not _is_safe_servicing_attr(v):
+                return None
+            identity[k] = v
+        bt = str(ai_raw.get("buildType") or "")
+        if bt:
+            if not _is_safe_servicing_attr(bt):
+                return None
+            identity["buildType"] = bt
+        dst_cab = dest_servicing_dir / cab.name
+        if dst_cab.exists():
+            return None
+        shutil.copy2(cab, dst_cab)
+        os.chmod(dst_cab, 0o644)
+        cab_size = dst_cab.stat().st_size
+        if cab_size <= 0:
+            return None
+        return cab.name, identity, cab_size
+
+
+def inject_servicing_into_autounattend_xml(
+    xml_bytes: bytes,
+    servicing_packages: Sequence[Dict[str, Any]],
+) -> Optional[bytes]:
+    """Inject top-level <servicing> + windowsPE <UseConfigurationSet>true</UseConfigurationSet> into Autounattend.xml."""
+    if not xml_bytes or not servicing_packages:
+        return xml_bytes
+    text = xml_bytes.decode("utf-8")
+    if "<servicing>" in text or "<UseConfigurationSet>" in text:
+        return xml_bytes
+    winpe_idx = text.find('<settings pass="windowsPE">')
+    ud_idx = text.find("<UserData>")
+    if winpe_idx < 0 or ud_idx < 0:
+        return None
+    attr_order = ("name", "version", "language", "processorArchitecture", "publicKeyToken", "buildType")
+    lines = ["  <servicing>"]
+    for pkg in servicing_packages:
+        cab_name = str(pkg.get("cabFilename") or "")
+        ident = pkg.get("identity")
+        if not _is_safe_servicing_cab_name(cab_name) or not isinstance(ident, dict):
+            return None
+        pairs = [f'{k}="{_xe(str(ident[k]))}"' for k in attr_order if ident.get(k)]
+        if len(pairs) < 5:
+            return None
+        loc = f"%configsetroot%\\servicing\\{cab_name}"
+        if len(loc) > 259:
+            return None
+        lines.append('    <package action="install">')
+        lines.append(f"      <assemblyIdentity {' '.join(pairs)} />")
+        lines.append(f'      <source location="{_xe(loc)}" />')
+        lines.append("    </package>")
+    lines.append("  </servicing>")
+    servicing_block = "\r\n".join(lines) + "\r\n"
+
+    # Insert from back to front so earlier indices stay valid.
+    text = text[:ud_idx] + "<UseConfigurationSet>true</UseConfigurationSet>\r\n      " + text[ud_idx:]
+    line_start = text.rfind("\n", 0, winpe_idx)
+    insert_idx = (line_start + 1) if line_start >= 0 else winpe_idx
+    text = text[:insert_idx] + servicing_block + text[insert_idx:]
+    out = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
+    assert not out.startswith(b"\xef\xbb\xbf"), "Autounattend.xml must NOT contain UTF-8 BOM"
+    return out
+
+
 def build_express_setup_iso(
     *,
     output_iso: Path,
@@ -2466,8 +2604,119 @@ def build_express_setup_iso(
         ]
         _write_crlf_ascii(stage / "VAG_EXPRESS.TAG", "\n".join(tag_lines) + "\n")
 
-        if autounattend_bytes is not None:
-            (stage / "Autounattend.xml").write_bytes(autounattend_bytes)
+        effective_autounattend = autounattend_bytes
+        used_winpe_servicing = False
+        servicing_packages: List[Dict[str, Any]] = []
+        bundled_updates = 0
+
+        if staged_updates:
+            validated_items: List[Dict[str, Any]] = []
+            for idx, item in enumerate(staged_updates, start=1):
+                src_path = Path(str(item["localPath"]))
+                iso_name = str(item["isoFilename"])
+                if not _is_safe_path_token(iso_name, 60):
+                    raise UpdateIntegrityError(
+                        f"Update ISO filename {iso_name!r} is unsafe or exceeds Joliet 60-char safe limit"
+                    )
+                if not src_path.is_file():
+                    raise FileNotFoundError(f"Staged update file not found: {src_path}")
+                validated_items.append(
+                    {
+                        "order": int(item.get("order", idx)),
+                        "kb": str(item.get("kb", "")),
+                        "isoFilename": iso_name,
+                        "sha256": str(item.get("sha256", "")).lower(),
+                        "bytes": int(item.get("bytes", src_path.stat().st_size)),
+                        "localPath": src_path,
+                    }
+                )
+            validated_items.sort(key=lambda x: (x["order"], x["kb"]))
+
+            updates_dir = stage / "updates"
+            updates_dir.mkdir(parents=True, exist_ok=True)
+
+            if uses_winpe_servicing(guest, build) and effective_autounattend is not None:
+                servicing_dir = stage / "servicing"
+                servicing_dir.mkdir(parents=True, exist_ok=True)
+                extracted: List[Dict[str, Any]] = []
+                all_ok = True
+                for item in validated_items:
+                    ex = extract_msu_servicing_package(item["localPath"], servicing_dir)
+                    if ex is None:
+                        all_ok = False
+                        break
+                    cab_name, ident, cab_bytes = ex
+                    extracted.append(
+                        {
+                            "order": item["order"],
+                            "kb": item["kb"],
+                            "isoFilename": item["isoFilename"],
+                            "cabFilename": cab_name,
+                            "servicingPath": f"servicing/{cab_name}",
+                            "packageName": ident["name"],
+                            "identity": ident,
+                            "sha256": item["sha256"],
+                            "bytes": cab_bytes,
+                        }
+                    )
+                if all_ok and len(extracted) == len(validated_items):
+                    injected = inject_servicing_into_autounattend_xml(effective_autounattend, extracted)
+                    if injected is not None:
+                        effective_autounattend = injected
+                        used_winpe_servicing = True
+                        servicing_packages = extracted
+                if not used_winpe_servicing:
+                    shutil.rmtree(servicing_dir, ignore_errors=True)
+
+            manifest_entries: List[Dict[str, Any]] = []
+            if used_winpe_servicing:
+                order_lines: List[str] = []
+                for sp in servicing_packages:
+                    manifest_entries.append(
+                        {
+                            "order": sp["order"],
+                            "kb": sp["kb"],
+                            "isoFilename": sp["isoFilename"],
+                            "cabFilename": sp["cabFilename"],
+                            "servicingPath": sp["servicingPath"],
+                            "packageName": sp["packageName"],
+                            "sha256": sp["sha256"],
+                            "bytes": sp["bytes"],
+                        }
+                    )
+                    order_lines.append(f"{sp['order']:02d}|{sp['kb']}|{sp['packageName']}|{sp['cabFilename']}")
+                    bundled_updates += 1
+                _write_crlf_ascii(updates_dir / "servicing-order.txt", "\n".join(order_lines) + "\n")
+            else:
+                for item in validated_items:
+                    dst_file = updates_dir / item["isoFilename"]
+                    shutil.copy2(item["localPath"], dst_file)
+                    os.chmod(dst_file, 0o644)
+                    manifest_entries.append(
+                        {
+                            "order": item["order"],
+                            "kb": item["kb"],
+                            "isoFilename": item["isoFilename"],
+                            "sha256": item["sha256"],
+                            "bytes": item["bytes"],
+                        }
+                    )
+                    bundled_updates += 1
+
+            manifest_obj = {
+                "schemaVersion": 1,
+                "guest": guest,
+                "arch": arch,
+                "build": int(build) if build.isdigit() else 0,
+                "servicingMode": "winpe" if used_winpe_servicing else "online",
+                "updates": manifest_entries,
+            }
+            (updates_dir / "manifest.json").write_text(
+                json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8"
+            )
+
+        if effective_autounattend is not None:
+            (stage / "Autounattend.xml").write_bytes(effective_autounattend)
 
         use_nt5_script = installer_kind == "xp" or (build.isdigit() and int(build) < BUILD_INBOX_AHCI)
         tpl_names = ("xp-post-install.cmd",) if use_nt5_script else ("stage-express.cmd", "post-install.cmd")
@@ -2491,6 +2740,7 @@ def build_express_setup_iso(
             f"VAG_CLEANUP_DISM={'1' if cleanup_dism else '0'}",
             f"VAG_AUTO_REBOOT={'1' if auto_reboot else '0'}",
             f"VAG_HAS_UPDATES={'1' if has_updates else '0'}",
+            f"VAG_WINPE_SERVICING={'1' if used_winpe_servicing else '0'}",
             f"VAG_KEEP_AUTOLOGON={'1' if keep_auto_logon else '0'}",
             f"VAG_ENABLE_AERO={'1' if enable_aero else '0'}",
         ]
@@ -2524,44 +2774,6 @@ def build_express_setup_iso(
                 raise FileNotFoundError(f"Harness directory not found: {harness_dir}")
             _copy_tree_writable(harness_dir, stage / "harness")
             bundled_harness = True
-
-        bundled_updates = 0
-        if staged_updates:
-            updates_dir = stage / "updates"
-            updates_dir.mkdir(parents=True, exist_ok=True)
-            manifest_entries: List[Dict[str, Any]] = []
-            for idx, item in enumerate(staged_updates, start=1):
-                src_path = Path(str(item["localPath"]))
-                iso_name = str(item["isoFilename"])
-                if not _is_safe_path_token(iso_name, 60):
-                    raise UpdateIntegrityError(
-                        f"Update ISO filename {iso_name!r} is unsafe or exceeds Joliet 60-char safe limit"
-                    )
-                if not src_path.is_file():
-                    raise FileNotFoundError(f"Staged update file not found: {src_path}")
-                dst_file = updates_dir / iso_name
-                shutil.copy2(src_path, dst_file)
-                os.chmod(dst_file, 0o644)
-                manifest_entries.append(
-                    {
-                        "order": int(item.get("order", idx)),
-                        "kb": str(item.get("kb", "")),
-                        "isoFilename": iso_name,
-                        "sha256": str(item.get("sha256", "")).lower(),
-                        "bytes": int(item.get("bytes", dst_file.stat().st_size)),
-                    }
-                )
-                bundled_updates += 1
-            manifest_obj = {
-                "schemaVersion": 1,
-                "guest": guest,
-                "arch": arch,
-                "build": int(build) if build.isdigit() else 0,
-                "updates": manifest_entries,
-            }
-            (updates_dir / "manifest.json").write_text(
-                json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8"
-            )
 
         # P1-5 zero-TOCTOU: build ISO inside 0700 td, chmod 0600 BEFORE moving to output_iso.
         output_iso.parent.mkdir(parents=True, exist_ok=True)
@@ -2602,6 +2814,8 @@ def build_express_setup_iso(
         "bundled_drivers": bundled_drivers,
         "bundled_harness": bundled_harness,
         "bundled_updates": bundled_updates,
+        "winpe_servicing": used_winpe_servicing,
+        "servicing_packages": [sp["kb"] for sp in servicing_packages],
     }
 
 
@@ -2803,7 +3017,13 @@ def create_vm_from_args(
     if arch not in VALID_ARCHES:
         raise ValueError(f"Unsupported arch {arch!r} (valid: {', '.join(VALID_ARCHES)})")
 
-    base_prof = default_hardware_profile(guest, arch, version_spec, is_server=is_server)
+    base_prof = default_hardware_profile(
+        guest,
+        arch,
+        version_spec,
+        is_server=is_server,
+        has_efi_boot_x64=(inspection.has_efi_boot_x64 if inspection is not None else True),
+    )
     caps = base_prof.capabilities
     chipset = args.chipset or base_prof.chipset
     storage_bus = args.storage or base_prof.storage_bus
@@ -3102,6 +3322,7 @@ def create_vm_from_args(
             if not is_nt5_express:
                 # Persist State/ExpressInstall.plist (SchemaVersion=1, zero secrets) matching VIMExpressInstallState.m.
                 now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                winpe_servicing_used = bool(iso_info.get("winpe_servicing"))
                 express_state_dict: Dict[str, Any] = {
                     "SchemaVersion": 1,
                     "Phase": "booting_installer",
@@ -3112,8 +3333,8 @@ def create_vm_from_args(
                     "HighWaterProgress": 0.05,
                     "RebootCount": 0,
                     "InRebootTransition": False,
-                    "ExpectsUpdates": len(staged_updates) > 0,
-                    "StagedUpdateCount": len(staged_updates),
+                    "ExpectsUpdates": bool(staged_updates) and not winpe_servicing_used,
+                    "StagedUpdateCount": 0 if winpe_servicing_used else len(staged_updates),
                     "ExpectsAero": enable_aero,
                     "KeepAutoLogon": keep_auto_logon,
                     "HasPassword": bool(password),
