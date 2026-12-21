@@ -53,6 +53,20 @@
     "tag": "v4.1.1",
     "patch": null
   },
+  "libtpms": {
+    "url": "https://github.com/stefanberger/libtpms.git",
+    "commit": "e09759c53e2184f5a4865f21aa03ef7036e29bbb",
+    "branch": "v0.10.3",
+    "tag": "v0.10.3",
+    "patch": null
+  },
+  "swtpm": {
+    "url": "https://github.com/stefanberger/swtpm.git",
+    "commit": "32b5a0575991a73398de9749d63cafd847008af2",
+    "branch": "v0.10.2",
+    "tag": "v0.10.2",
+    "patch": null
+  },
   "wine_tests": {
     "url": "https://github.com/wine-mirror/wine.git",
     "commit": "db11d0fe6a169c457e23d007e20404643d067aa8",

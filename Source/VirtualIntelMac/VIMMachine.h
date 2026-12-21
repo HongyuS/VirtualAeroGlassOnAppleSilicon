@@ -53,6 +53,14 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 @property(nonatomic, readonly) NSInteger autoFitHeight;
 /// Whether modern HTTPS (TLS 1.2 + updated root certificates) is enabled.
 @property(nonatomic, readonly) BOOL modernHTTPSEnabled;
+/// Canonical `<VM>.vintelmac/State/tpm` directory holding virtual TPM 2.0 state.
+@property(nonatomic, readonly) NSURL *tpmDirectoryURL;
+/// Canonical `<VM>.vintelmac/State/tpm/tpm2-00.permall` persisted by swtpm.
+@property(nonatomic, readonly) NSURL *tpmStateFileURL;
+/// YES when virtual TPM 2.0 is active for this VM (`windowsGuest && VIMWindowsTPMEnabled(...)`).
+@property(nonatomic, readonly) BOOL tpmEnabled;
+/// YES iff `<VM>.vintelmac/State/tpm/tpm2-00.permall` exists as a non-empty regular file.
+@property(nonatomic, readonly) BOOL hasInitializedTPMState;
 /// Whether Relative Mouse mode uses raw unaccelerated mouse input via GCMouse (default YES).
 @property(nonatomic, readonly) BOOL relativeMouseRawInputEnabled;
 /// Per-VM dismissed Guest Tools update signature, or nil if none dismissed.
@@ -151,6 +159,9 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 /// refused, and disks with snapshots are refused). Updates DiskGiB in
 /// Machine.plist and posts VIMMachineSettingsChanged on success.
 - (BOOL)resizePrimaryDiskToGiB:(NSUInteger)newSizeGiB qemuImgPath:(nullable NSString *)qemuImgPath error:(NSError **)error;
+/// Permanently clears `<VM>.vintelmac/State/tpm/tpm2-00.permall` and stale `State/tpm/.lock`
+/// while the VM is stopped (acquires `State/Session.lock` non-blocking). Succeeds if already absent.
+- (BOOL)resetTPMState:(NSError **)error;
 - (VIMSettingsResult *)saveSettingsWithResult:(NSDictionary *)settings;
 - (BOOL)saveSettings:(NSDictionary *)settings error:(NSError **)error;
 /// Pre-first-boot, non-secret policy only; credentials stay private on the host.

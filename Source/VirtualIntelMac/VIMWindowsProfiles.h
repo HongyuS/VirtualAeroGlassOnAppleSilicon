@@ -48,6 +48,7 @@ static const NSUInteger VIMWindowsBuildWin8DP = 8102;                // usbxhci.
 static const NSUInteger VIMWindowsBuildWin81PreviewNVMe = 9431;      // Inbox stornvme.sys
 static const NSUInteger VIMWindowsBuildWin81HiDPI = 9600;            // Native 200% (192 DPI) & Per-Monitor DPI
 static const NSUInteger VIMWindowsBuildWin10RS5HV = 17763;           // hv_stimer_direct, hv_tlbflush_ext, 8G/6c tier
+static const NSUInteger VIMWindowsBuildWin11 = 21996;                // Windows 11 (TPM 2.0 + UEFI + Tier A Comet Lake CPU)
 
 typedef struct VIMWindowsNTVersion {
     NSUInteger major;
@@ -74,6 +75,8 @@ typedef struct VIMWindowsCapabilities {
     BOOL requiresLegacyModernHTTPS; // 6000 <= build <= 7601 (Vista/Win7 lack default TLS 1.2)
     BOOL supports200PercentHiDPI;   // build >= 9600 (Win8.1/10/11 native 200% / 192 DPI)
     BOOL hasVirtioFS;               // build >= 7601 (Win7 SP1+ KMDF 1.9 viofs.sys + WinFsp v2.2)
+    BOOL requiresTPM2;              // build >= 21996 && is64Bit (Windows 11 virtual TPM 2.0 default)
+    BOOL supportsTPM2;              // build >= 8102 && is64Bit (UEFI OVMF x64 Tcg2 + swtpm)
 } VIMWindowsCapabilities;
 
 /// Canonical Windows guest family identifiers, oldest first plus generic fallback.
@@ -348,6 +351,7 @@ static inline BOOL VIMWindowsParseNTVersionString(NSString * _Nullable raw,
         @"23h2": @22631,
         @"24h2": @26100, @"ge": @26100, @"win11": @26100,
         @"25h2": @26200,
+        @"26h2": @26300,
         @"26h1": @28000,
     };
     NSNumber *aliasBuild = aliases[trimmed];
@@ -511,6 +515,8 @@ static inline VIMWindowsCapabilities VIMWindowsCapabilitiesForVersion(VIMWindows
                                       version.build <= VIMWindowsBuildWin7SP1);
     caps.supports200PercentHiDPI = VIMWindowsVersionAtLeastBuild(version, VIMWindowsBuildWin81HiDPI);
     caps.hasVirtioFS = VIMWindowsVersionAtLeastBuild(version, VIMWindowsBuildWin7SP1);
+    caps.requiresTPM2 = VIMWindowsVersionAtLeastBuild(version, VIMWindowsBuildWin11) && is64Bit;
+    caps.supportsTPM2 = caps.supportsOVMF64;
     return caps;
 }
 
@@ -593,6 +599,33 @@ static inline NSString *VIMWindowsFirmwareSource(NSString * _Nullable guest, NSD
     return @"ovmf-x64";
 }
 
+/// Returns YES when this Windows VM boots with UEFI (OVMF x64) rather than SeaBIOS.
+static inline BOOL VIMWindowsUsesUEFI(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    return [VIMWindowsFirmwareSource(guest, config) isEqual:@"ovmf-x64"];
+}
+
+/// Returns YES when virtual TPM 2.0 (`swtpm` + QEMU `tpm-crb`) should be attached.
+/// Requires UEFI (OVMF x64 with `TPM2_ENABLE=TRUE`) and `supportsTPM2` (`build >= 8102 && x64`).
+/// Honors an explicit boolean `TPMEnabled` setting when present; otherwise defaults to `caps.requiresTPM2`
+/// (`YES` for Windows 11, `NO` for Windows 8/8.1/10 unless explicitly enabled).
+static inline BOOL VIMWindowsTPMEnabled(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    if (!VIMWindowsUsesUEFI(guest, config)) {
+        return NO;
+    }
+    VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.supportsTPM2) {
+        return NO;
+    }
+    id configured = config[@"TPMEnabled"];
+    if ([configured isKindOfClass:NSNumber.class]) {
+        double v = [(NSNumber *)configured doubleValue];
+        if (v == 0.0 || v == 1.0) {
+            return v != 0.0;
+        }
+    }
+    return caps.requiresTPM2;
+}
+
 /// Base `-cpu` model string (without Hyper-V enlightenments), derived continuously
 /// from `(version, is64Bit)`.
 /// - `!appleSilicon` (Intel HVF): `"host"`
@@ -600,7 +633,8 @@ static inline NSString *VIMWindowsFirmwareSource(NSString * _Nullable guest, NSD
 /// - `2600 <= build < 5219 && !is64Bit` (XP x86 / Longhorn pre-reset x86): `coreduo,+sse2,+nx,-monitor`
 /// - `build < 7601` (XP x64 / Server 2003 / Longhorn post-reset / Vista / Win7 RTM 7600 without AVX): `Penryn,+sse4.2,+popcnt,+aes,+pclmulqdq`
 /// - `7601 <= build < 8102` (Win7 SP1 / early Win8 M1-M3): `Haswell-noTSX,...`
-/// - `build >= 8102` (Win8 DP+ / 6.4 TP / Win10 / Win11 / future): appends `+3dnowprefetch`
+/// - `8102 <= build < 21996` (Win8 DP+ / 6.4 TP / Win10): appends `+3dnowprefetch`
+/// - `build >= 21996` (Win11 / future): Tier A Comet Lake CPUID identity (`model=165,stepping=3`) on Haswell-noTSX HVDBT envelope
 static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
                                        NSDictionary * _Nullable config,
                                        BOOL appleSilicon) {
@@ -623,6 +657,9 @@ static inline NSString *VIMWindowsCPUModel(NSString * _Nullable guest,
     // Windows 8 DP+ / 8.1 / 6.4 TP / 10 / 11 x64 require PREFETCHW (+3dnowprefetch)
     // in CPUID 0x80000001:ECX[8]; QEMU's Haswell-noTSX omits it (BSOD 0x0000005D).
     if (noAVX) return @"max,-avx,-xsave,+3dnowprefetch";
+    if (VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin11)) {
+        return @"Haswell-noTSX,model=165,stepping=3,model-id=Intel Core Processor (Comet Lake),vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
+    }
     return @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+3dnowprefetch,+pcid,-tsc-deadline,-invpcid";
 }
 
@@ -1254,6 +1291,10 @@ static inline NSDictionary<NSString *, id> *VIMWindowsResolvedProfile(NSString *
         @"HPET": @(hpet),
         @"MachineArgument": VIMWindowsMachineArgument(guest, config),
         @"FirmwareSource": firmware,
+        @"UsesUEFI": @(VIMWindowsUsesUEFI(guest, config)),
+        @"RequiresTPM2": @(caps.requiresTPM2),
+        @"SupportsTPM2": @(caps.supportsTPM2),
+        @"TPMEnabled": @(VIMWindowsTPMEnabled(guest, config)),
         @"CPUModel": cpuModel,
         @"HyperVFlags": hvFlags,
         @"CPUArgument": VIMWindowsCPUArgument(guest, config, appleSilicon, emulation),
@@ -1301,7 +1342,7 @@ static inline NSString *VIMWindowsGuestForNTVersion(VIMWindowsNTVersion v) {
     if (v.major == 6 && v.minor == 2) return @"win8";
     if (v.major == 6 && v.minor == 3) return @"win81";
     if (v.major == 6 && v.minor == 4) return @"win10";
-    if (v.major >= 11 || (v.major == 10 && v.build >= 21996)) return @"win11";
+    if (v.major >= 11 || (v.major == 10 && v.build >= VIMWindowsBuildWin11)) return @"win11";
     if (v.major == 10) return @"win10";
     return @"windows";
 }
@@ -2184,20 +2225,28 @@ static inline NSString *VIMWindowsTimeZoneForIANA(NSString * _Nullable iana, NSS
 ///   empty passwords always use `<Value></Value><PlainText>true</PlainText>`.
 /// - `specialize` copies `stage-express.cmd` to `%SystemDrive%\vag\express\` BEFORE executing it
 ///   locally so early post-OOBE ISO ejection can never truncate an in-flight batch read (P0-1).
-static inline NSString *VIMWindowsRenderAutounattendXMLFull(NSString *guest,
-                                                            NSString *arch,
-                                                            NSUInteger build,
-                                                            NSInteger imageIndex,
-                                                            NSString * _Nullable editionID,
-                                                            NSString * _Nullable channel,
-                                                            NSString * _Nullable language,
-                                                            NSString *username,
-                                                            NSString * _Nullable password,
-                                                            BOOL autoLogon,
-                                                            NSString * _Nullable userProductKey,
-                                                            BOOL uefiGPT,
-                                                            BOOL isServer,
-                                                            BOOL includeExpressHook) {
+/// - `tpmEnabled`: whether virtual TPM 2.0 is attached (when `YES` alongside `uefiGPT == YES`,
+///   standard Windows 11 installs emit ZERO `LabConfig` bypass keys).
+/// - `memoryMiB` / `diskGiB`: configured VM RAM (MiB) and disk (GiB), or `0` when meeting
+///   default hardware requirements. Conditional `BypassRAMCheck` (< 4096 MiB) / `BypassStorageCheck`
+///   (< 64 GiB) are emitted only on Windows 11 when explicitly below Microsoft's minimums.
+static inline NSString *VIMWindowsRenderAutounattendXMLWithHardware(NSString *guest,
+                                                                    NSString *arch,
+                                                                    NSUInteger build,
+                                                                    NSInteger imageIndex,
+                                                                    NSString * _Nullable editionID,
+                                                                    NSString * _Nullable channel,
+                                                                    NSString * _Nullable language,
+                                                                    NSString *username,
+                                                                    NSString * _Nullable password,
+                                                                    BOOL autoLogon,
+                                                                    NSString * _Nullable userProductKey,
+                                                                    BOOL uefiGPT,
+                                                                    BOOL tpmEnabled,
+                                                                    NSUInteger memoryMiB,
+                                                                    NSUInteger diskGiB,
+                                                                    BOOL isServer,
+                                                                    BOOL includeExpressHook) {
     NSUInteger effectiveBuild = build ?: VIMWindowsResolveNTVersion(guest, nil).build;
     NSString *xmlArch = [arch isEqual:@"x64"] ? @"amd64" : @"x86";
     NSString *lang = language.length ? language : @"en-US";
@@ -2255,14 +2304,35 @@ static inline NSString *VIMWindowsRenderAutounattendXMLFull(NSString *guest,
                                "<HideLocalAccountScreen>true</HideLocalAccountScreen>"];
     }
 
-    NSString *bypassBlock = (effectiveBuild >= 21996)
-        ? @"<RunSynchronous>"
-           "<RunSynchronousCommand wcm:action=\"add\"><Order>1</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>"
-           "<RunSynchronousCommand wcm:action=\"add\"><Order>2</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>"
-           "<RunSynchronousCommand wcm:action=\"add\"><Order>3</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>"
-           "<RunSynchronousCommand wcm:action=\"add\"><Order>4</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassCPUCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>"
-           "<RunSynchronousCommand wcm:action=\"add\"><Order>5</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>"
-           "</RunSynchronous>"
+    // Windows 11 (21996+): Tier A Comet Lake CPU passes hwreqchk.dll natively (NEVER emit BypassCPUCheck).
+    // Blank OVMF_VARS.fd + OVMF TPM2_ENABLE=TRUE passes Secure Boot capability & TPM 2.0 natively —
+    // emit LabConfig bypasses ONLY when explicitly configured below Win11 requirements.
+    NSMutableArray<NSString *> *labConfigCmds = [NSMutableArray array];
+    if (effectiveBuild >= VIMWindowsBuildWin11) {
+        NSInteger labOrder = 1;
+        if (!uefiGPT || !tpmEnabled) {
+            [labConfigCmds addObject:[NSString stringWithFormat:
+                @"<RunSynchronousCommand wcm:action=\"add\"><Order>%ld</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>",
+                (long)labOrder++]];
+        }
+        if (!uefiGPT) {
+            [labConfigCmds addObject:[NSString stringWithFormat:
+                @"<RunSynchronousCommand wcm:action=\"add\"><Order>%ld</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>",
+                (long)labOrder++]];
+        }
+        if (memoryMiB > 0 && memoryMiB < 4096) {
+            [labConfigCmds addObject:[NSString stringWithFormat:
+                @"<RunSynchronousCommand wcm:action=\"add\"><Order>%ld</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>",
+                (long)labOrder++]];
+        }
+        if (diskGiB > 0 && diskGiB < 64) {
+            [labConfigCmds addObject:[NSString stringWithFormat:
+                @"<RunSynchronousCommand wcm:action=\"add\"><Order>%ld</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>",
+                (long)labOrder++]];
+        }
+    }
+    NSString *bypassBlock = labConfigCmds.count
+        ? [NSString stringWithFormat:@"<RunSynchronous>%@</RunSynchronous>", [labConfigCmds componentsJoinedByString:@""]]
         : @"";
 
     NSMutableArray<NSString *> *specializeCmds = [NSMutableArray array];
@@ -2358,6 +2428,25 @@ static inline NSString *VIMWindowsRenderAutounattendXMLFull(NSString *guest,
         xmlArch, escTZ, specializeExtra,
         xmlArch, escIn, escLang, escLang, escLang,
         xmlArch, oobeBody, escUser, escUser, escPass, plainTextTag, (long)logonCount, escUser, escPass, plainTextTag, firstLogonBlock];
+}
+
+static inline NSString *VIMWindowsRenderAutounattendXMLFull(NSString *guest,
+                                                            NSString *arch,
+                                                            NSUInteger build,
+                                                            NSInteger imageIndex,
+                                                            NSString * _Nullable editionID,
+                                                            NSString * _Nullable channel,
+                                                            NSString * _Nullable language,
+                                                            NSString *username,
+                                                            NSString * _Nullable password,
+                                                            BOOL autoLogon,
+                                                            NSString * _Nullable userProductKey,
+                                                            BOOL uefiGPT,
+                                                            BOOL isServer,
+                                                            BOOL includeExpressHook) {
+    return VIMWindowsRenderAutounattendXMLWithHardware(guest, arch, build, imageIndex, editionID, channel,
+                                                       language, username, password, autoLogon, userProductKey,
+                                                       uefiGPT, uefiGPT, 0, 0, isServer, includeExpressHook);
 }
 
 static inline NSString *VIMWindowsRenderAutounattendXMLWithOptions(NSString *guest,

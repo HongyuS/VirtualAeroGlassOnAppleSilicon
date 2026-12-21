@@ -284,6 +284,8 @@ class WindowsCapabilities:
     supports_q35: bool
     supports_ovmf64: bool
     has_virtiofs: bool = False
+    requires_tpm2: bool = False
+    supports_tpm2: bool = False
 
 
 @dataclass(frozen=True)
@@ -310,6 +312,7 @@ class WindowsHardwareProfile:
     capabilities: WindowsCapabilities
     vram_mib: int = 2048
     shared_folder_backend: str = "auto"
+    tpm_enabled: bool = False
 
 
 def version_at_least_build(nt_version: NTVersion, min_build: int) -> bool:
@@ -393,6 +396,7 @@ def validate_vram_mib(arch: str, vram_mib: int, host_memory_mib: Optional[int] =
 def derive_capabilities(nt_version: NTVersion, arch: str) -> WindowsCapabilities:
     """Derive Windows in-box kernel & driver capabilities continuously from (major, minor, build) + arch."""
     is_64bit = arch.lower() == "x64"
+    supports_ovmf64 = version_at_least_build(nt_version, BUILD_SUPPORTS_OVMF64) and is_64bit
     return WindowsCapabilities(
         nt_version=nt_version,
         is_64bit=is_64bit,
@@ -405,9 +409,16 @@ def derive_capabilities(nt_version: NTVersion, arch: str) -> WindowsCapabilities
         supports_200_hidpi=version_at_least_build(nt_version, BUILD_WIN81_HIDPI),
         allows_q35=version_at_least_build(nt_version, BUILD_INBOX_AHCI),
         supports_q35=(version_at_least_build(nt_version, BUILD_SUPPORTS_Q35) and is_64bit),
-        supports_ovmf64=(version_at_least_build(nt_version, BUILD_SUPPORTS_OVMF64) and is_64bit),
+        supports_ovmf64=supports_ovmf64,
         has_virtiofs=version_at_least_build(nt_version, BUILD_VIRTIOFS),
+        requires_tpm2=(version_at_least_build(nt_version, BUILD_WIN11_MIN) and is_64bit),
+        supports_tpm2=supports_ovmf64,
     )
+
+
+def default_tpm_enabled(caps: WindowsCapabilities, firmware: str) -> bool:
+    """Default virtual TPM 2.0 policy (isomorphic to VIMWindowsTPMEnabled with no explicit override)."""
+    return firmware == "ovmf-x64" and caps.supports_tpm2 and caps.requires_tpm2
 
 
 def default_hardware_profile(
@@ -470,6 +481,8 @@ def default_hardware_profile(
     auto_display_scaling = retina_enabled
     display_mode = "space" if retina_enabled else "scaled"
     vram_mib = default_vram_mib(a, host_memory_mib)
+    firmware_source = "ovmf-x64" if (caps.supports_ovmf64 and has_efi_boot_x64) else "seabios"
+    tpm_enabled = default_tpm_enabled(caps, firmware_source)
 
     return WindowsHardwareProfile(
         guest=g,
@@ -482,7 +495,7 @@ def default_hardware_profile(
         network_adapter=network_adapter,
         audio_device=audio_device,
         windows_gpu=windows_gpu,
-        firmware_source="ovmf-x64" if (caps.supports_ovmf64 and has_efi_boot_x64) else "seabios",
+        firmware_source=firmware_source,
         cpu_count=cpu_count,
         memory_mib=memory_mib,
         disk_gib=disk_gib,
@@ -494,6 +507,7 @@ def default_hardware_profile(
         capabilities=caps,
         vram_mib=vram_mib,
         shared_folder_backend="auto",
+        tpm_enabled=tpm_enabled,
     )
 
 
@@ -833,6 +847,9 @@ def build_autounattend_xml(
     nt_version: Optional[NTVersion] = None,
     has_winpe_drivers: bool = False,
     auto_logon: bool = True,
+    tpm_enabled: Optional[bool] = None,
+    memory_mib: Optional[int] = None,
+    disk_gib: Optional[int] = None,
 ) -> bytes:
     """Generate a UTF-8 (strictly NO BOM) multilingual Autounattend.xml driven by continuous NT version."""
     if nt_version is not None:
@@ -915,24 +932,30 @@ def build_autounattend_xml(
       </DriverPaths>
     </component>"""
 
-    # Windows 11 (21996+ and future): inject Microsoft LabConfig keys in WinPE so setup
-    # does not block on missing emulated TPM 2.0 / Secure Boot in SeaBIOS or non-TPM OVMF.
+    # Windows 11 (21996+ and future): Tier A Comet Lake CPU passes hwreqchk.dll natively
+    # (NEVER emit BypassCPUCheck). Blank OVMF_VARS.fd + OVMF TPM2_ENABLE=TRUE passes Secure Boot
+    # capability and TPM 2.0 checks natively — emit LabConfig bypasses ONLY when explicitly
+    # configured below Windows 11 hardware minimums (SeaBIOS, --no-tpm, < 4096 MiB RAM, < 64 GiB disk).
+    effective_tpm = use_gpt if tpm_enabled is None else (use_gpt and bool(tpm_enabled))
     winpe_run_sync_xml = ""
+    bypass_values: List[str] = []
     if version_at_least_build(nt_ver, BUILD_WIN11_MIN):
-        bypass_keys = (
-            ("1", "BypassTPMCheck"),
-            ("2", "BypassSecureBootCheck"),
-            ("3", "BypassRAMCheck"),
-            ("4", "BypassCPUCheck"),
-            ("5", "BypassStorageCheck"),
-        )
+        if not use_gpt or not effective_tpm:
+            bypass_values.append("BypassTPMCheck")
+        if not use_gpt:
+            bypass_values.append("BypassSecureBootCheck")
+        if memory_mib is not None and memory_mib < 4096:
+            bypass_values.append("BypassRAMCheck")
+        if disk_gib is not None and disk_gib < 64:
+            bypass_values.append("BypassStorageCheck")
+    if bypass_values:
         cmds = "\n".join(
             f"""        <RunSynchronousCommand wcm:action="add">
           <Order>{order}</Order>
           <Description>Win11 LabConfig {val}</Description>
           <Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v {val} /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>"""
-            for order, val in bypass_keys
+            for order, val in enumerate(bypass_values, start=1)
         )
         winpe_run_sync_xml = f"""
       <RunSynchronous>
@@ -2945,6 +2968,7 @@ def _create_machine_plist(
         "WindowsVRAMMiB": profile.vram_mib,
         "SharedFolderBackend": profile.shared_folder_backend,
         "FirmwareSource": profile.firmware_source,
+        "TPMEnabled": profile.tpm_enabled,
         "CPUCount": profile.cpu_count,
         "MemoryMiB": profile.memory_mib,
         "Disk": "Disks/System.qcow2",
@@ -3124,6 +3148,24 @@ def create_vm_from_args(
             f"(valid: {', '.join(VALID_SHARED_FOLDER_BACKENDS)})"
         )
 
+    tpm_override = getattr(args, "tpm", None)
+    if tpm_override is True:
+        if not caps.supports_tpm2:
+            raise ValueError(
+                f"Virtual TPM 2.0 (--tpm) requires 64-bit Windows build >= {BUILD_SUPPORTS_OVMF64} "
+                f"with UEFI (got {guest} {arch} build {base_prof.build})."
+            )
+        if firmware != "ovmf-x64":
+            raise ValueError(
+                "Virtual TPM 2.0 (--tpm) requires UEFI firmware (--firmware ovmf-x64); "
+                "SeaBIOS does not support virtual TPM 2.0."
+            )
+        tpm_enabled = True
+    elif tpm_override is False:
+        tpm_enabled = False
+    else:
+        tpm_enabled = default_tpm_enabled(caps, firmware)
+
     profile = WindowsHardwareProfile(
         guest=guest,
         arch=arch,
@@ -3147,6 +3189,7 @@ def create_vm_from_args(
         capabilities=caps,
         vram_mib=vram_mib,
         shared_folder_backend=shared_folder_backend,
+        tpm_enabled=tpm_enabled,
     )
 
     library = args.library.expanduser().resolve()
@@ -3284,7 +3327,20 @@ def create_vm_from_args(
                     nt_version=profile.nt_version,
                     has_winpe_drivers=args.driver_dir is not None,
                     auto_logon=keep_auto_logon,
+                    tpm_enabled=profile.tpm_enabled,
+                    memory_mib=profile.memory_mib,
+                    disk_gib=profile.disk_gib,
                 )
+                win11_bypasses: List[str] = []
+                if version_at_least_build(profile.nt_version, BUILD_WIN11_MIN):
+                    if firmware != "ovmf-x64" or not profile.tpm_enabled:
+                        win11_bypasses.append("BypassTPMCheck")
+                    if firmware != "ovmf-x64":
+                        win11_bypasses.append("BypassSecureBootCheck")
+                    if profile.memory_mib < 4096:
+                        win11_bypasses.append("BypassRAMCheck")
+                    if profile.disk_gib < 64:
+                        win11_bypasses.append("BypassStorageCheck")
                 express_meta["autounattend"] = {
                     "image_index": img_idx,
                     "sku_id": sku_id,
@@ -3293,10 +3349,12 @@ def create_vm_from_args(
                     "input_locale": in_locale,
                     "timezone": win_tz,
                     "firmware": firmware,
+                    "tpm_enabled": profile.tpm_enabled,
                     "has_product_key": bool(pkey),
                     "keep_auto_logon": keep_auto_logon,
                     "enable_aero": enable_aero,
-                    "win11_labconfig_bypass": version_at_least_build(profile.nt_version, BUILD_WIN11_MIN),
+                    "win11_labconfig_bypass": bool(win11_bypasses),
+                    "win11_labconfig_keys": win11_bypasses,
                 }
 
             updates_mode = getattr(args, "windows_updates", "auto") or "auto"
@@ -3471,7 +3529,8 @@ def cmd_create(args: argparse.Namespace) -> int:
         print(
             f"  Profile: {p['Guest']} {p['GuestArch']} (NT {p['GuestVersion']}, build {p['GuestBuild']}) | "
             f"{p['MachineChipset']} | {p['StorageBus']} | {p['NetworkAdapter']} | "
-            f"{p['AudioDevice']} | {p['WindowsGPU']} | {p['FirmwareSource']}"
+            f"{p['AudioDevice']} | {p['WindowsGPU']} | {p['FirmwareSource']} | "
+            f"TPM2={'on' if p.get('TPMEnabled') else 'off'}"
         )
         print(
             f"  Compute: {p['CPUCount']} vCPU, {p['MemoryMiB']} MiB RAM, {p['DiskGiB']} GiB Disk | "
@@ -3572,6 +3631,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
             vram_mib=None,
             shared_folder_backend=None,
             firmware=None,
+            tpm=None,
             driver_dir=None,
             guest_tools=args.guest_tools,
             windows_updates=getattr(args, "windows_updates", "auto"),
@@ -3981,6 +4041,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="SharedFolderBackend override (auto, virtiofs, webdav)",
     )
     p_cr.add_argument("--firmware", choices=VALID_FIRMWARE_SOURCES, default=None, help="FirmwareSource override")
+    p_cr.add_argument("--tpm", dest="tpm", action="store_true", default=None, help="Force virtual TPM 2.0 enabled (requires UEFI x64 Win8+)")
+    p_cr.add_argument("--no-tpm", dest="tpm", action="store_false", help="Disable virtual TPM 2.0 (injects BypassTPMCheck on Win11 Express Setup)")
     p_cr.add_argument("--retina", dest="retina", action="store_true", default=None, help="Force RetinaEnabled=True (overrides era default)")
     p_cr.add_argument("--no-retina", dest="retina", action="store_false", help="Force RetinaEnabled=False (overrides era default)")
     p_cr.add_argument("--driver-dir", type=Path, default=None, help="Optional $WinPEDriver$ directory to inject")

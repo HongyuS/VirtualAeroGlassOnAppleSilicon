@@ -25,6 +25,8 @@ All external GPU and Windows driver components are pinned to exact commits and c
 | **WDDM KMD** | [utmapp/viogpu-wddm](https://github.com/utmapp/viogpu-wddm) | [d25bb08c4a9](https://github.com/utmapp/viogpu-wddm/commit/d25bb08c4a9cfb034f4db9ea9e2982a8be02e86b) | `neptune` | BSD-3-Clause | [`viogpu-wddm-win7-wddm11.patch`](../Source/vendor/patches/viogpu-wddm-win7-wddm11.patch) |
 | **Triton / Neptune UMD** | [utmapp/mesa](https://github.com/utmapp/mesa) | [68b837cda82](https://github.com/utmapp/mesa/commit/68b837cda82b83e4778f60dc40b471b0545ea9c3) | `neptune` | MIT | [`mesa-triton-win7-ddi.patch`](../Source/vendor/patches/mesa-triton-win7-ddi.patch) |
 | **Zydis** | [zyantific/zydis](https://github.com/zyantific/zydis) | [a2278f1d254](https://github.com/zyantific/zydis/commit/a2278f1d254e492f6a6b39f6cb5d1f5d515659dc) | `v4.1.1` | MIT | — |
+| **libtpms** | [stefanberger/libtpms](https://github.com/stefanberger/libtpms) | [e09759c53e2](https://github.com/stefanberger/libtpms/commit/e09759c53e2184f5a4865f21aa03ef7036e29bbb) | `v0.10.3` | BSD-2-Clause | — *(statically linked into out-of-process `swtpm`)* |
+| **swtpm** | [stefanberger/swtpm](https://github.com/stefanberger/swtpm) | [32b5a057599](https://github.com/stefanberger/swtpm/commit/32b5a0575991a73398de9749d63cafd847008af2) | `v0.10.2` | BSD-3-Clause | — *(bundled out-of-process as `libexec/swtpm`)* |
 | **Wine DX Tests *(optional)*** | [wine-mirror/wine](https://github.com/wine-mirror/wine) | [db11d0fe6a1](https://github.com/wine-mirror/wine/commit/db11d0fe6a169c457e23d007e20404643d067aa8) | [wine-11.0](https://github.com/wine-mirror/wine/tree/wine-11.0) | LGPL-2.1-or-later | Fetched on demand by `build-wine-dx-tests.py` (never committed or bundled) |
 
 ---
@@ -79,7 +81,7 @@ Output artifacts (under `Source/Build/Win7-Drivers/` by default, or `-OutDir`):
 - **macOS 26 Tahoe** or **macOS 27 Golden Gate** with **Xcode 26** or **Xcode 27** (command line tools & macOS SDK; macOS 27 is the primary verified development host and is required for optional Apple D3DMetal 4.0 beta 4+, while built-in DXMT Neptune supports macOS 26+)
 - **Homebrew** packages:
   ```bash
-  brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb python@3.13
+  brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb autoconf automake libtool openssl@3 json-glib libtasn1 python@3.13
   ```
 
 ### 3.1 Build Host GPU Runtime, HybridHypervisor & QEMU
@@ -89,12 +91,13 @@ Run [`Source/scripts/build-host-runtime.py`](../Source/scripts/build-host-runtim
 python3 Source/scripts/build-host-runtime.py
 ```
 
-This fetches and patches `ANGLE`, `libepoxy`, **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt)), `d3dmetal-native` (MIT bridge shim), and `virglrenderer`, builds `Source/HybridHypervisor`, and configures + builds `qemu-system-x86_64` and `qemu-img` in `Source/Build/QEMU-arm64/`.
+This fetches and patches `ANGLE`, `libepoxy`, **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt)), `d3dmetal-native` (MIT bridge shim), `virglrenderer`, and out-of-process vTPM 2.0 (`libtpms` + `swtpm`), builds `Source/HybridHypervisor`, and configures + builds `qemu-system-x86_64` (with `--enable-tpm`) and `qemu-img` in `Source/Build/QEMU-arm64/`.
 
 You can also rebuild a single component via `--component`:
 ```bash
 python3 Source/scripts/build-host-runtime.py --component dxmt --skip-fetch
 python3 Source/scripts/build-host-runtime.py --component d3dmetal --skip-fetch
+python3 Source/scripts/build-host-runtime.py --component vtpm --skip-fetch
 python3 Source/scripts/build-host-runtime.py --component qemu --skip-fetch
 ```
 

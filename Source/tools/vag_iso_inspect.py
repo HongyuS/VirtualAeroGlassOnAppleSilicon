@@ -103,6 +103,7 @@ WIN11_RELEASE_MAP: Dict[int, str] = {
     22631: "23H2",
     26100: "24H2",
     26200: "25H2",
+    26300: "26H2",
     28000: "26H1",
 }
 
@@ -241,6 +242,7 @@ RELEASE_ALIASES: Dict[str, Tuple[int, int, int]] = {
     "23h2": (10, 0, 22631),
     "24h2": (10, 0, 26100),
     "25h2": (10, 0, 26200),
+    "26h2": (10, 0, 26300),
     "26h1": (10, 0, 28000),
 }
 
@@ -647,19 +649,19 @@ def classify_windows_version(
                 label = base_lbl
                 tier = "supported"
             return WindowsClassification("win10", label, False, is_server, tier, False, tuple(advisories))
-        # Windows 11 (21996 leak, 22000 21H2, ..., 26100 24H2, 28000 26H1, and any future build!)
+        # Windows 11 (21996 leak, 22000 21H2, ..., 26100 24H2, 26300 26H2, 28000 26H1, and any future build!)
         is_preview = build < 22000
         if is_server:
             label = "Server 2025" if build == 26100 else f"Server ({build})"
+            tier = "experimental"
         elif is_preview:
             label = f"Preview ({build})"
+            tier = "experimental"
+            advisories.append(f"Windows 11 pre-release build {build} is experimental.")
         else:
             label = WIN11_RELEASE_MAP.get(build, str(build))
-        advisories.append(
-            f"Windows 11 build {build} is best-effort: Virtual Aero Glass does not emulate a hardware TPM 2.0; "
-            "Express Setup injects LabConfig bypass keys (BypassTPMCheck/BypassSecureBootCheck/BypassRAMCheck) and BypassNRO."
-        )
-        return WindowsClassification("win11", label, is_preview, is_server, "best-effort", True, tuple(advisories))
+            tier = "supported"
+        return WindowsClassification("win11", label, is_preview, is_server, tier, True, tuple(advisories))
 
     # Any future Windows major version (> 10) or exotic NT version
     label = f"{major}.{minor}.{build}"

@@ -546,6 +546,21 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     if([value isKindOfClass:NSNumber.class])return [value boolValue];
     return self.windowsGuest&&VIMWindowsCapabilitiesForConfiguration(self.guest,self.configuration).requiresLegacyModernHTTPS;
 }
+- (NSURL *)tpmDirectoryURL {
+    return [[self.URL URLByAppendingPathComponent:@"State" isDirectory:YES]
+            URLByAppendingPathComponent:@"tpm" isDirectory:YES];
+}
+- (NSURL *)tpmStateFileURL {
+    return [self.tpmDirectoryURL URLByAppendingPathComponent:@"tpm2-00.permall"];
+}
+- (BOOL)tpmEnabled {
+    return self.windowsGuest&&VIMWindowsTPMEnabled(self.guest,self.configuration);
+}
+- (BOOL)hasInitializedTPMState {
+    struct stat st;
+    if(lstat(self.tpmStateFileURL.fileSystemRepresentation,&st)!=0)return NO;
+    return S_ISREG(st.st_mode)&&st.st_size>0;
+}
 - (BOOL)relativeMouseRawInputEnabled {
     id value=self.editableConfiguration[@"RelativeMouseRawInput"];
     return [value isKindOfClass:NSNumber.class]?[value boolValue]:YES;
@@ -1163,6 +1178,48 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
         else dispatch_async(dispatch_get_main_queue(),notify);
     }
     return resized;
+}
+- (BOOL)resetTPMState:(NSError **)error {
+    if(error)*error=nil;
+    if(!RegularDirectory(self.URL)||!RegularDirectory([self.URL URLByAppendingPathComponent:@"State"])) {
+        return Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This Mac’s State folder is missing or is not a regular folder."));
+    }
+    NSURL *lockURL=[self.URL URLByAppendingPathComponent:@"State/Session.lock"];
+    int sessionFD=open(lockURL.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    struct stat lockInfo;
+    if(sessionFD<0||fstat(sessionFD,&lockInfo)||!S_ISREG(lockInfo.st_mode)||lockInfo.st_nlink!=1||flock(sessionFD,LOCK_EX|LOCK_NB)) {
+        if(sessionFD>=0)close(sessionFD);
+        return Fail(error,VIMLocalized(@"library.shut-down-the-virtual-mac-and-close-any-other-virtual", @"Shut down the virtual machine and close any other Virtual Aero Glass session using it, then try again."));
+    }
+    int configFD=ConfigurationLock(self.URL,error);
+    if(configFD<0){close(sessionFD);return NO;}
+    @try {
+        NSURL *tpmDir=self.tpmDirectoryURL;
+        struct stat dirStat;
+        if(lstat(tpmDir.fileSystemRepresentation,&dirStat)!=0) {
+            if(errno==ENOENT)return YES;
+            if(error)*error=[NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+            return NO;
+        }
+        if(!S_ISDIR(dirStat.st_mode)) {
+            if(error)*error=[NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTDIR userInfo:nil];
+            return NO;
+        }
+        NSArray<NSURL *> *targets=@[
+            self.tpmStateFileURL,
+            [tpmDir URLByAppendingPathComponent:@".lock"],
+        ];
+        for(NSURL *target in targets) {
+            if(unlink(target.fileSystemRepresentation)!=0&&errno!=ENOENT) {
+                if(error)*error=[NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+                return NO;
+            }
+        }
+        return YES;
+    } @finally {
+        close(configFD);
+        close(sessionFD);
+    }
 }
 - (BOOL)saveAutomaticSetup:(NSDictionary *)profile error:(NSError **)error {
     if(![VIMAutomaticSetup supportsGuest:self.guest]||![self.configuration[@"InstallState"] isEqual:@"installing"]||
@@ -1984,7 +2041,7 @@ static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable ol
     NSMutableDictionary *seed=[NSMutableDictionary new];
     for(NSString *k in @[@"GuestArch",@"GuestVersion",@"GuestBuild",@"MachineChipset",@"StorageBus",
                          @"NetworkAdapter",@"AudioDevice",@"WindowsGPU",@"FirmwareSource",
-                         @"WindowsVRAMMiB",@"SharedFolderBackend"]) {
+                         @"WindowsVRAMMiB",@"SharedFolderBackend",@"TPMEnabled"]) {
         if(options[k])seed[k]=options[k];
     }
     VIMWindowsCapabilities defaultCaps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
@@ -2014,6 +2071,7 @@ static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable ol
         @"Disk":@"Disks/System.qcow2",
         @"DiskGiB":@(diskGiB),
         @"FirmwareSource":VIMWindowsFirmwareSource(guest,seed),
+        @"TPMEnabled":@(VIMWindowsTPMEnabled(guest,seed)),
         @"InstallState":@"installed",
         @"DisplayMode":defaultRetina?@"space":@"scaled",
         @"RetinaEnabled":@(defaultRetina),

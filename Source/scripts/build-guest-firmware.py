@@ -193,7 +193,8 @@ def main():
     flags = ['-a', 'X64', '-b', a.configuration, '-t', 'CLANGPDB', '-n', str(a.jobs),
              '-p', 'OvmfPkg/OvmfPkgX64.dsc', '-D', 'FD_SIZE_4MB=TRUE',
              '-D', 'BUILD_SHELL=FALSE', '-D', 'NETWORK_ENABLE=FALSE',
-             '-D', 'TPM2_ENABLE=FALSE', '-D', 'TPM1_ENABLE=FALSE',
+             '-D', 'SECURE_BOOT_ENABLE=TRUE', '-D', 'SMM_REQUIRE=FALSE',
+             '-D', 'TPM2_ENABLE=TRUE', '-D', 'TPM1_ENABLE=FALSE',
              '-D', 'CC_MEASUREMENT_ENABLE=FALSE',
              '--pcd', 'gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel='+('0x8000004f' if a.verbose_diagnostics else '0x80000000'),
              '--pcd', 'gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut=0']
@@ -213,7 +214,8 @@ def main():
         'Freshness': freshness.seal(build_inputs, freshness.snapshot(SOURCE, 'firmware'), output,
                                     [output/name for name in hashes]),
         'EDKRevision': revision, 'Configuration': a.configuration, 'GuestArchitecture': 'x86_64',
-        'QuietBoot': True, 'S3MemoryBinGuard': True, 'VerboseDiagnostics': a.verbose_diagnostics, 'Hashes': hashes,
+        'QuietBoot': True, 'S3MemoryBinGuard': True, 'SecureBootEnable': True, 'Tpm2Enable': True,
+        'SmmRequire': False, 'VerboseDiagnostics': a.verbose_diagnostics, 'Hashes': hashes,
         'Tools': {name: checksum for name, (_, checksum) in TOOL_INPUTS.items()},
         'SourceReceipt': source_receipt,
     }))

@@ -458,8 +458,16 @@ class TestSyntheticISOFallbacksAIOAndWin11(unittest.TestCase):
             self.assertEqual(res_w11.arch, "x64")
             self.assertEqual(res_w11.build, "26100")
             self.assertEqual(res_w11.release_label, "24H2")
-            self.assertEqual(res_w11.support_tier, "best-effort")
+            self.assertEqual(res_w11.support_tier, "supported")
             self.assertTrue(res_w11.requires_ovmf_tpm)
+
+            # 26H2 (build 26300) classification & alias mapping
+            cls_26h2 = iso_inspect.classify_windows_version(10, 0, 26300)
+            self.assertEqual(cls_26h2.guest, "win11")
+            self.assertEqual(cls_26h2.release_label, "26H2")
+            self.assertEqual(cls_26h2.support_tier, "supported")
+            self.assertTrue(cls_26h2.requires_ovmf_tpm)
+            self.assertEqual(iso_inspect.parse_nt_version("26h2").build, 26300)
 
             tp64_dir = tmp_root / "tp64_src"
             (tp64_dir / "sources").mkdir(parents=True)
@@ -503,25 +511,92 @@ class TestSyntheticISOFallbacksAIOAndWin11(unittest.TestCase):
                 self.assertEqual(pl["MachineChipset"], "q35")
                 self.assertEqual(pl["NetworkAdapter"], "e1000e")
                 self.assertEqual(pl["AudioDevice"], "ich9-intel-hda")
-                self.assertTrue(out_w11["express"]["autounattend"]["win11_labconfig_bypass"])
+                self.assertEqual(pl["FirmwareSource"], "ovmf-x64")
+                self.assertTrue(pl["TPMEnabled"])
+                self.assertFalse(out_w11["express"]["autounattend"]["win11_labconfig_bypass"])
+                self.assertEqual(out_w11["express"]["autounattend"]["win11_labconfig_keys"], [])
 
                 with iso_inspect.mount_iso_readonly(Path(out_w11["vm_bundle"]) / "State" / "VAGExpressSetup.iso") as mnt:
                     axml = iso_inspect.find_ci(mnt.mount_point, "Autounattend.xml")
                     assert axml is not None
                     raw = axml.read_bytes()
-                    for bypass in (
+                    for required in (
+                        b"BypassNRO",
+                        b"stage-express.cmd",
+                        b"VK7JG-NPHTM-C97JM-9MPGT-3V66T",
+                    ):
+                        self.assertIn(required, raw)
+                    for forbidden in (
+                        b"LabConfig",
                         b"BypassTPMCheck",
                         b"BypassSecureBootCheck",
                         b"BypassRAMCheck",
                         b"BypassCPUCheck",
                         b"BypassStorageCheck",
-                        b"BypassNRO",
-                        b"stage-express.cmd",
-                        b"VK7JG-NPHTM-C97JM-9MPGT-3V66T",
                     ):
-                        self.assertIn(bypass, raw)
+                        self.assertNotIn(forbidden, raw)
                     self.assertIsNotNone(iso_inspect.find_ci(mnt.mount_point / "express", "stage-express.cmd"))
                     self.assertIsNotNone(iso_inspect.find_ci(mnt.mount_point / "express", "post-install.cmd"))
+
+                # Win11 --no-tpm disables TPM and injects ONLY BypassTPMCheck (never BypassCPUCheck)
+                r_w11_notpm = _run_cli(
+                    "create", "--iso", str(w11_iso), "--name", "Win11 NoTPM", "--no-tpm",
+                    "--library", str(lib), "--guest-tools", "skip", "--json",
+                )
+                self.assertEqual(r_w11_notpm.returncode, 0, f"Win11 --no-tpm failed: {r_w11_notpm.stderr}")
+                out_notpm = json.loads(r_w11_notpm.stdout)
+                self.assertFalse(out_notpm["machine_plist"]["TPMEnabled"])
+                self.assertTrue(out_notpm["express"]["autounattend"]["win11_labconfig_bypass"])
+                self.assertEqual(out_notpm["express"]["autounattend"]["win11_labconfig_keys"], ["BypassTPMCheck"])
+                with iso_inspect.mount_iso_readonly(Path(out_notpm["vm_bundle"]) / "State" / "VAGExpressSetup.iso") as mnt:
+                    axml = iso_inspect.find_ci(mnt.mount_point, "Autounattend.xml")
+                    assert axml is not None
+                    raw_notpm = axml.read_bytes()
+                    self.assertIn(b"BypassTPMCheck", raw_notpm)
+                    for forbidden in (b"BypassSecureBootCheck", b"BypassCPUCheck", b"BypassRAMCheck", b"BypassStorageCheck"):
+                        self.assertNotIn(forbidden, raw_notpm)
+
+                # Win11 below RAM/disk minimums injects ONLY BypassRAMCheck + BypassStorageCheck
+                r_w11_low = _run_cli(
+                    "create", "--iso", str(w11_iso), "--name", "Win11 LowHW",
+                    "--memory", "3072", "--disk-gb", "32",
+                    "--library", str(lib), "--guest-tools", "skip", "--json",
+                )
+                self.assertEqual(r_w11_low.returncode, 0, f"Win11 low-HW failed: {r_w11_low.stderr}")
+                out_low = json.loads(r_w11_low.stdout)
+                self.assertTrue(out_low["machine_plist"]["TPMEnabled"])
+                self.assertEqual(
+                    out_low["express"]["autounattend"]["win11_labconfig_keys"],
+                    ["BypassRAMCheck", "BypassStorageCheck"],
+                )
+
+                # Win10 UEFI defaults TPMEnabled=False, honors --tpm, rejects --tpm on Win7/SeaBIOS
+                r_w10_def = _run_cli(
+                    "create", "--guest", "win10", "--arch", "x64", "--name", "Win10 DefTPM",
+                    "--library", str(lib), "--no-express", "--json",
+                )
+                self.assertEqual(r_w10_def.returncode, 0, r_w10_def.stderr)
+                self.assertFalse(json.loads(r_w10_def.stdout)["machine_plist"]["TPMEnabled"])
+
+                r_w10_tpm = _run_cli(
+                    "create", "--guest", "win10", "--arch", "x64", "--name", "Win10 OptInTPM", "--tpm",
+                    "--library", str(lib), "--no-express", "--json",
+                )
+                self.assertEqual(r_w10_tpm.returncode, 0, r_w10_tpm.stderr)
+                self.assertTrue(json.loads(r_w10_tpm.stdout)["machine_plist"]["TPMEnabled"])
+
+                r_w7_tpm = _run_cli(
+                    "create", "--guest", "win7", "--arch", "x64", "--name", "Win7 BadTPM", "--tpm",
+                    "--library", str(lib), "--no-express",
+                )
+                self.assertNotEqual(r_w7_tpm.returncode, 0, "--tpm must be rejected on Win7")
+
+                r_w11_bios_tpm = _run_cli(
+                    "create", "--guest", "win11", "--arch", "x64", "--name", "Win11 BiosBadTPM",
+                    "--firmware", "seabios", "--tpm",
+                    "--library", str(lib), "--no-express",
+                )
+                self.assertNotEqual(r_w11_bios_tpm.returncode, 0, "--tpm must be rejected on SeaBIOS")
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
 
@@ -662,11 +737,10 @@ class TestSyntheticMultilingualParsingAndXML(unittest.TestCase):
                     self.assertNotIn("SkipUserOOBE", oobe_tags)
                     self.assertNotIn("SkipMachineOOBE", oobe_tags)
 
-                # Win11 LabConfig bypass injected iff build >= 21996
-                if bld >= 21996:
-                    self.assertIn(b"BypassTPMCheck", xml_bytes)
-                else:
-                    self.assertNotIn(b"BypassTPMCheck", xml_bytes)
+                # Standard UEFI+TPM Win11 emits ZERO LabConfig bypasses; pre-Win11 never emits LabConfig
+                self.assertNotIn(b"LabConfig", xml_bytes)
+                self.assertNotIn(b"BypassTPMCheck", xml_bytes)
+                self.assertNotIn(b"BypassCPUCheck", xml_bytes)
 
                 # specialize stages express/tools as NT AUTHORITY\SYSTEM via stage-express.cmd
                 spec_paths = [

@@ -231,6 +231,13 @@ def verify_portability(app: Path) -> None:
         for rp in otool_rpaths(path):
             if any(bad in rp for bad in forbidden):
                 raise RuntimeError(f'External LC_RPATH in {path}: {rp}')
+    # Enforce GPLv2-only QEMU separation: Apache-2.0 OpenSSL and libtpms belong strictly to out-of-process swtpm.
+    qemu_bin = app / 'Contents/Resources/Runtime/bin/qemu-system-x86_64'
+    if qemu_bin.is_file():
+        for dep in otool_deps(qemu_bin):
+            dep_lower = Path(dep).name.lower()
+            if any(bad in dep_lower for bad in ('libcrypto', 'libssl', 'libtpms', 'libswtpm')):
+                raise RuntimeError(f'GPLv2 license boundary violation in {qemu_bin}: {dep}')
 
 
 def extract_guest_tools_metadata_from_iso(iso_path: Path, out_json: Path) -> None:
@@ -344,6 +351,14 @@ def main() -> int:
         raise FileNotFoundError(f'Missing virgl_render_server: {render_server}')
     shutil.copy2(render_server, rt_libexec / 'virgl_render_server')
 
+    # Copy out-of-process BSD-3-Clause swtpm vTPM 2.0 daemon (statically linking libtpms).
+    swtpm_bin = gpu_build / 'libexec/swtpm'
+    if not swtpm_bin.is_file():
+        raise FileNotFoundError(
+            f'Missing swtpm binary: {swtpm_bin}. Build via: python3 Source/scripts/build-host-runtime.py --component vtpm'
+        )
+    shutil.copy2(swtpm_bin, rt_libexec / 'swtpm')
+
     angle_lib = gpu_build / 'ANGLE.xcarchive/Products/usr/local/lib'
     gpu_libs = [
         gpu_build / 'lib/libvirglrenderer.1.dylib',
@@ -364,7 +379,12 @@ def main() -> int:
         queue.append(dst)
 
     search_dirs = [gpu_build / 'lib', angle_lib]
-    for bin_path in (rt_bin / 'qemu-system-x86_64', rt_bin / 'qemu-img', rt_libexec / 'virgl_render_server'):
+    for bin_path in (
+        rt_bin / 'qemu-system-x86_64',
+        rt_bin / 'qemu-img',
+        rt_libexec / 'virgl_render_server',
+        rt_libexec / 'swtpm',
+    ):
         relocate_macho(bin_path, rt_lib, False, search_dirs, copied_libs, queue)
 
     while queue:
@@ -440,6 +460,7 @@ def main() -> int:
         if not dylib.is_symlink():
             subprocess.run(sign_flags + [str(dylib)], check=True)
     subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.virgl-render-server', str(rt_libexec / 'virgl_render_server')], check=True)
+    subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.swtpm', str(rt_libexec / 'swtpm')], check=True)
     subprocess.run(sign_flags + ['--identifier', 'com.hongyus.virtualaeroglass.qemu-img', str(rt_bin / 'qemu-img')], check=True)
     qemu_entitlements = source / 'support/QEMU.entitlements'
     if not qemu_entitlements.is_file():

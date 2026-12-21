@@ -213,6 +213,7 @@ def main():
     parser.add_argument('--configuration', choices=('Debug', 'Release'), default='Debug')
     parser.add_argument('--firmware-build', type=Path, help='explicit development candidate from build-guest-firmware.py; preserves the existing NVRAM template')
     parser.add_argument('--boot-policy-build', type=Path, help='rebuilt EFI policy components; default is verified checked-in components')
+    parser.add_argument('--swtpm', type=Path, help='optional out-of-process swtpm helper binary to bundle into Runtime/libexec/swtpm')
     args = parser.parse_args()
     source = Path(__file__).resolve().parents[1]
     from build_signing import resolve_identity
@@ -275,6 +276,14 @@ def main():
         'Donor/ParavirtualizedGraphics.framework/Versions/A/ParavirtualizedGraphics': donor/'Versions/A/ParavirtualizedGraphics',
         'Donor/libLLVM.dylib': donor_root/'System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/31001/Libraries/libLLVM.dylib',
     }
+    swtpm_src = args.swtpm.resolve() if args.swtpm else None
+    if swtpm_src is None:
+        for cand in (args.runtime_bin/'swtpm', args.runtime_bin.parent/'libexec/swtpm'):
+            if cand.is_file():
+                swtpm_src = cand.resolve()
+                break
+    if swtpm_src is not None:
+        inputs['libexec/swtpm'] = swtpm_src
     opengl_host=runpy.run_path(str(source/'scripts/build-opengl-host.py'))['build'](source/'Build/PassthroughOpenGLHostRuntime')
     require_universal(opengl_host)
     inputs['bin/libVIMPassthroughOpenGLHost.dylib']=opengl_host
@@ -420,7 +429,7 @@ def main():
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(original, dest)
         dest.chmod(original.stat().st_mode & 0o777)
-        if relative.startswith(('bin/', 'Donor/', 'GuestTools/')):
+        if relative.startswith(('bin/', 'libexec/', 'Donor/', 'GuestTools/')):
             queue.append((original.resolve(), dest))
     # This app always emulates an Intel PC, including on ARM hosts. Do not ship
     # firmware for SPARC, POWER, s390, RISC-V, etc., or QEMU's alternative UEFI
@@ -517,11 +526,18 @@ def main():
         else:
             # TCC and helper trust depend on the host identity surviving every
             # rebuild. Guest executables intentionally retain guest signing.
-            host_binary = binary.parent in (runtime/'bin', runtime/'lib')
+            host_binary = binary.parent in (runtime/'bin', runtime/'lib', runtime/'libexec')
             command = ['/usr/bin/codesign', '--force', '--sign', args.signing_identity if host_binary else '-']
             if binary == runtime/'bin/qemu-system-x86_64':
                 command += ['--entitlements', str(args.qemu/'accel/hvf/entitlements.plist')]
+            elif binary == runtime/'libexec/swtpm':
+                command += ['--identifier', 'com.hongyus.virtualaeroglass.swtpm']
             run(*command, binary)
+        if binary == runtime/'bin/qemu-system-x86_64':
+            for dep in dependencies(binary):
+                dep_lower = Path(dep).name.lower()
+                if any(bad in dep_lower for bad in ('libcrypto', 'libssl', 'libtpms', 'libswtpm')):
+                    raise RuntimeError(f'GPLv2 license boundary violation in {binary}: {dep}')
         remaining = [p for p in dependencies(binary) if not p.startswith(('/System/Library/', '/usr/lib/', '@loader_path/'))]
         if remaining:
             raise RuntimeError(f'non-portable dependencies in {binary}: {remaining}')

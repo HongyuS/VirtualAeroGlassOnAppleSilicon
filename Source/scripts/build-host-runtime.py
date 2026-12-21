@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 if sys.version_info < (3, 12):
     candidates = [os.environ.get('VIM_BUILD_PYTHON', '')]
@@ -135,6 +136,132 @@ def ensure_repo(name: str, spec: dict, src_dir: Path, repo_root: Path, skip_fetc
     return dest
 
 
+def detect_openssl_prefix(brew_prefix: Path) -> Path:
+    brew = shutil.which('brew')
+    for formula in ('openssl@3', 'openssl@4'):
+        if brew:
+            res = subprocess.run([brew, '--prefix', formula], capture_output=True, text=True)
+            if res.returncode == 0:
+                cand = Path(res.stdout.strip())
+                if (cand / 'lib/pkgconfig/libcrypto.pc').is_file():
+                    return cand
+        for base in (brew_prefix, Path('/opt/homebrew'), Path('/usr/local')):
+            cand = base / 'opt' / formula
+            if (cand / 'lib/pkgconfig/libcrypto.pc').is_file():
+                return cand
+    raise FileNotFoundError('OpenSSL development files (libcrypto.pc) not found. Install via: brew install openssl@3')
+
+
+def detect_glibtoolize(brew_prefix: Path) -> Path:
+    for cand in (
+        shutil.which('glibtoolize') or '',
+        str(brew_prefix / 'bin/glibtoolize'),
+        '/opt/homebrew/bin/glibtoolize',
+        '/usr/local/bin/glibtoolize',
+    ):
+        if cand and Path(cand).is_file():
+            return Path(cand)
+    raise FileNotFoundError('GNU glibtoolize not found. Install via: brew install libtool')
+
+
+def vtpm_outputs_ready(gpu_build: Path) -> bool:
+    return (gpu_build / 'libexec/swtpm').is_file()
+
+
+def build_vtpm(libtpms_dir: Path, swtpm_dir: Path, gpu_build: Path, brew_prefix: Path) -> None:
+    """Build out-of-process BSD-3-Clause swtpm (statically linking BSD-2-Clause libtpms) into gpu_build/libexec/swtpm.
+
+    Keeps libtpms staged in an isolated temporary prefix so libtpms/libcrypto are NEVER visible
+    on QEMU's PKG_CONFIG_PATH (strict GPLv2-only QEMU vs Apache-2.0 OpenSSL separation).
+    """
+    openssl_prefix = detect_openssl_prefix(brew_prefix)
+    glibtoolize = detect_glibtoolize(brew_prefix)
+    ncpu = str(max(1, os.cpu_count() or 4))
+
+    with tempfile.TemporaryDirectory(prefix='vag-vtpm-stage-') as stage_tmp:
+        stage_prefix = Path(stage_tmp) / 'prefix'
+        stage_prefix.mkdir(parents=True, exist_ok=True)
+
+        env = os.environ.copy()
+        brew_bin = str(brew_prefix / 'bin')
+        path_parts = env.get('PATH', '').split(':') if env.get('PATH') else []
+        if brew_bin not in path_parts:
+            env['PATH'] = f'{brew_bin}:{env.get("PATH", "")}'
+        env['LIBTOOLIZE'] = str(glibtoolize)
+        env['PKG_CONFIG_PATH'] = (
+            f'{stage_prefix / "lib/pkgconfig"}:'
+            f'{openssl_prefix / "lib/pkgconfig"}:'
+            f'{brew_prefix / "lib/pkgconfig"}'
+        )
+        env['CPPFLAGS'] = f'-I{openssl_prefix / "include"}'
+        env['LDFLAGS'] = f'-L{openssl_prefix / "lib"}'
+        env['NOCONFIGURE'] = '1'
+
+        # 1. Build static TPM 2.0-only libtpms into isolated stage_prefix.
+        run(['./autogen.sh'], cwd=libtpms_dir, env=env)
+        libtpms_build = libtpms_dir / 'build-arm64'
+        if libtpms_build.exists():
+            shutil.rmtree(libtpms_build)
+        libtpms_build.mkdir(parents=True, exist_ok=True)
+        run(
+            [
+                str(libtpms_dir / 'configure'),
+                f'--prefix={stage_prefix}',
+                '--with-openssl',
+                '--without-tpm1',
+                '--with-tpm2',
+                '--disable-shared',
+                '--enable-static',
+            ],
+            cwd=libtpms_build,
+            env=env,
+        )
+        run(['make', f'-j{ncpu}'], cwd=libtpms_build, env=env)
+        run(['make', 'install'], cwd=libtpms_build, env=env)
+
+        # 2. Build ONLY the swtpm daemon binary (no swtpm_setup/localca/cert/gnutls/tests).
+        run(['./autogen.sh'], cwd=swtpm_dir, env=env)
+        swtpm_build = swtpm_dir / 'build-arm64'
+        if swtpm_build.exists():
+            shutil.rmtree(swtpm_build)
+        swtpm_build.mkdir(parents=True, exist_ok=True)
+        run(
+            [
+                str(swtpm_dir / 'configure'),
+                f'--prefix={stage_prefix}',
+                '--with-openssl',
+                '--without-gnutls',
+                '--without-seccomp',
+                '--without-cuse',
+                '--without-selinux',
+                '--disable-tests',
+                '--disable-shared',
+                '--enable-static',
+            ],
+            cwd=swtpm_build,
+            env=env,
+        )
+        run(['make', '-C', 'src/utils', f'-j{ncpu}'], cwd=swtpm_build, env=env)
+        run(['make', '-C', 'src/swtpm', f'-j{ncpu}', 'swtpm'], cwd=swtpm_build, env=env)
+
+        swtpm_bin = swtpm_build / 'src/swtpm/swtpm'
+        if not swtpm_bin.is_file():
+            raise FileNotFoundError(f'Expected swtpm binary missing after build: {swtpm_bin}')
+
+        # Verify libtpms was linked statically (zero libtpms/libswtpm dylib references).
+        otool_out = subprocess.check_output(['otool', '-L', str(swtpm_bin)], text=True)
+        for dep_line in otool_out.splitlines()[1:]:
+            dep_name = Path(dep_line.strip().split(' (', 1)[0]).name.lower()
+            if 'libtpms' in dep_name or 'libswtpm' in dep_name:
+                raise RuntimeError(f'Expected static libtpms/libswtpm linkage in swtpm, found dynamic dep: {dep_line.strip()}')
+
+        dst_libexec = gpu_build / 'libexec'
+        dst_libexec.mkdir(parents=True, exist_ok=True)
+        dst_swtpm = dst_libexec / 'swtpm'
+        shutil.copy2(swtpm_bin, dst_swtpm)
+        dst_swtpm.chmod(0o755)
+
+
 def gpu_outputs_ready(gpu_build: Path, angle_include: Path) -> bool:
     required = [
         gpu_build / 'ANGLE.xcarchive/Products/usr/local/lib/libEGL.dylib',
@@ -222,6 +349,7 @@ def build_qemu(qemu_src: Path, qemu_build: Path, gpu_build: Path, hybrid_pkg: Pa
         '--enable-sdl',
         '--enable-coreaudio',
         '--enable-libusb',
+        '--enable-tpm',
         '--enable-tools',
         '--enable-hmp',
         '--disable-docs',
@@ -239,6 +367,13 @@ def build_qemu(qemu_src: Path, qemu_build: Path, gpu_build: Path, hybrid_pkg: Pa
     ]
     run(configure_cmd, cwd=qemu_build, env=env)
     run(['ninja', '-C', str(qemu_build), 'qemu-system-x86_64', 'qemu-img'], env=env)
+    # Enforce strict GPLv2-only QEMU separation: never link Apache-2.0 OpenSSL or libtpms into QEMU.
+    qemu_bin = qemu_build / 'qemu-system-x86_64'
+    qemu_deps = subprocess.check_output(['otool', '-L', str(qemu_bin)], text=True)
+    for dep_line in qemu_deps.splitlines()[1:]:
+        dep_name = Path(dep_line.strip().split(' (', 1)[0]).name.lower()
+        if any(bad in dep_name for bad in ('libcrypto', 'libssl', 'libtpms', 'libswtpm')):
+            raise RuntimeError(f'GPLv2 license boundary violation: qemu-system-x86_64 linked {dep_line.strip()}')
 
 
 def main() -> int:
@@ -258,7 +393,7 @@ def main() -> int:
     parser.add_argument('--llvm-prefix', type=Path,
                         help='Path to Homebrew llvm@15 prefix (auto-detected if omitted)')
     parser.add_argument('--component',
-                        choices=('all', 'gpu', 'angle', 'libepoxy', 'dxmt', 'd3dmetal', 'virglrenderer', 'hybrid', 'qemu'),
+                        choices=('all', 'gpu', 'angle', 'libepoxy', 'dxmt', 'd3dmetal', 'virglrenderer', 'vtpm', 'hybrid', 'qemu'),
                         default='all',
                         help='Build only a specific component or the full runtime')
     parser.add_argument('--skip-fetch', action='store_true',
@@ -281,6 +416,7 @@ def main() -> int:
     want_dxmt = want_gpu or comp == 'dxmt'
     want_d3dmetal = want_gpu or comp == 'd3dmetal'
     want_virgl = want_gpu or comp == 'virglrenderer'
+    want_vtpm = comp in ('all', 'vtpm')
     want_hybrid = comp in ('all', 'hybrid')
     want_qemu = comp in ('all', 'qemu')
 
@@ -288,6 +424,9 @@ def main() -> int:
     if args.skip_gpu_if_present and gpu_outputs_ready(gpu_build, angle_include):
         print(f'GPU runtime outputs already present in {gpu_build}; skipping GPU build.', flush=True)
         want_angle = want_epoxy = want_dxmt = want_d3dmetal = want_virgl = False
+    if args.skip_gpu_if_present and comp == 'all' and vtpm_outputs_ready(gpu_build):
+        print(f'vTPM runtime output already present in {gpu_build / "libexec/swtpm"}; skipping vTPM build.', flush=True)
+        want_vtpm = False
 
     gpu_build.mkdir(parents=True, exist_ok=True)
 
@@ -355,6 +494,11 @@ def main() -> int:
             ],
             env=ensure_pyyaml_env(src_dir),
         )
+
+    if want_vtpm:
+        libtpms_dir = ensure_repo('libtpms', manifest['libtpms'], src_dir, repo_root, args.skip_fetch)
+        swtpm_dir = ensure_repo('swtpm', manifest['swtpm'], src_dir, repo_root, args.skip_fetch)
+        build_vtpm(libtpms_dir, swtpm_dir, gpu_build, brew_prefix)
 
     hybrid_pkg = hybrid_build / 'Package'
     if want_hybrid:

@@ -293,9 +293,9 @@ jobs:
 
       - name: Install Homebrew dependencies
         run: |
-          brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb
+          brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb autoconf automake libtool openssl@3 json-glib libtasn1
 
-      - name: Compute host GPU & Zydis cache key
+      - name: Compute host GPU, vTPM & Zydis cache key
         id: gpu-key
         env:
           RUNNER_LABEL: ${{ inputs.macos_runner || 'xcode-27' }}
@@ -305,7 +305,7 @@ jobs:
 
           h = hashlib.sha256()
           manifest = json.loads(pathlib.Path("Source/vendor/upstream-sources.json").read_text(encoding="utf-8"))
-          host_keys = ("webkit_angle", "libepoxy", "dxmt", "d3dmetal_native", "virglrenderer", "zydis")
+          host_keys = ("webkit_angle", "libepoxy", "dxmt", "d3dmetal_native", "virglrenderer", "zydis", "libtpms", "swtpm")
           host_slice = {k: manifest[k] for k in host_keys if k in manifest}
           h.update(json.dumps(host_slice, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
@@ -315,6 +315,8 @@ jobs:
               *sorted(glob.glob("Source/vendor/patches/dxmt-*.patch")),
               *sorted(glob.glob("Source/vendor/patches/d3dmetal-native-*.patch")),
               *sorted(glob.glob("Source/vendor/patches/virglrenderer-*.patch")),
+              *sorted(glob.glob("Source/vendor/patches/libtpms-*.patch")),
+              *sorted(glob.glob("Source/vendor/patches/swtpm-*.patch")),
           ]
           for path_str in inputs:
               p = pathlib.Path(path_str)
@@ -326,7 +328,7 @@ jobs:
           print(f"key={runner}-gpu-host-{h.hexdigest()}")
           PY
 
-      - name: Cache host GPU runtime (ANGLE, libepoxy, DXMT, d3dmetal-native, virglrenderer)
+      - name: Cache host GPU & vTPM runtime (ANGLE, libepoxy, DXMT, d3dmetal-native, virglrenderer, swtpm)
         uses: actions/cache@v6
         with:
           path: |
@@ -428,6 +430,7 @@ jobs:
                       shutil.copytree(s, q_dst / "pc-bios" / sub)
 
               shutil.copy2(gpu_src / "libexec/virgl_render_server", g_dst / "libexec/virgl_render_server")
+              shutil.copy2(gpu_src / "libexec/swtpm", g_dst / "libexec/swtpm")
               gpu_libs = [
                   gpu_src / "lib/libvirglrenderer.1.dylib",
                   gpu_src / "lib/libdxmt-native.dylib",
@@ -443,6 +446,7 @@ jobs:
                   q_dst / "qemu-system-x86_64",
                   q_dst / "qemu-img",
                   g_dst / "libexec/virgl_render_server",
+                  g_dst / "libexec/swtpm",
               ])
               for lib in gpu_libs:
                   shutil.copy2(lib.resolve(), g_dst / "lib" / lib.name)

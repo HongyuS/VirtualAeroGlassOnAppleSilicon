@@ -338,11 +338,11 @@ static NSTextField *AlertParagraph(NSView *view,NSString *copy) {
         center.alignment=NSTextAlignmentCenter;
         center.lineBreakMode=NSLineBreakByTruncatingTail;
         NSDictionary *attrs=@{
-            NSFontAttributeName:[NSFont systemFontOfSize:11.5 weight:self.mutedEra?NSFontWeightRegular:NSFontWeightMedium],
+            NSFontAttributeName:[NSFont systemFontOfSize:11.0 weight:self.mutedEra?NSFontWeightRegular:NSFontWeightMedium],
             NSForegroundColorAttributeName:self.mutedEra?NSColor.secondaryLabelColor:NSColor.labelColor,
             NSParagraphStyleAttributeName:center,
         };
-        [self.eraTitle drawInRect:NSMakeRect(6.0,49.0,NSWidth(self.bounds)-12.0,16.0) withAttributes:attrs];
+        [self.eraTitle drawInRect:NSMakeRect(3.0,49.0,NSWidth(self.bounds)-6.0,16.0) withAttributes:attrs];
     }
 }
 @end
@@ -839,6 +839,7 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property NSPopUpButton *windowsEditionPopup;
 @property NSButton *windowsExpressCheckbox;
 @property NSButton *windowsUEFICheckbox;
+@property NSButton *windowsTPMCheckbox;
 @property NSPopUpButton *windowsVRAMPopup;
 @property NSTextField *windowsVRAMHintLabel;
 @property NSButton *windowsUpdatesCheckbox;
@@ -850,6 +851,7 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property BOOL windowsAutoLogonPreference;
 @property BOOL windowsExpressUserPreference;
 @property BOOL windowsUEFIUserPreference;
+@property BOOL windowsTPMUserPreference;
 @property NSUInteger windowsVRAMUserPreference;
 @property BOOL configurationInitializedForSession;
 @property BOOL userEditedName;
@@ -861,6 +863,7 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property BOOL userEditedMemory;
 @property BOOL userEditedExpress;
 @property BOOL userEditedUEFI;
+@property BOOL userEditedTPM;
 @property BOOL userEditedVRAM;
 @property BOOL windowsAdvancedExpanded;
 @property BOOL formattingProductKey;
@@ -964,8 +967,9 @@ typedef NS_ENUM(NSUInteger, VIMAccountFormRow) {
 };
 typedef NS_ENUM(NSUInteger, VIMAdvancedFormRow) {
     kVIMAdvRowFirmware = 0,
-    kVIMAdvRowVRAM = 1,
-    kVIMAdvRowProductKey = 2,
+    kVIMAdvRowTPM = 1,
+    kVIMAdvRowVRAM = 2,
+    kVIMAdvRowProductKey = 3,
 };
 
 @implementation VIMNewMachineWindow
@@ -984,9 +988,11 @@ static VIMNewMachineWindow *creationController;
     self.diskCustomized=NO;
     self.userEditedExpress=NO;
     self.userEditedUEFI=NO;
+    self.userEditedTPM=NO;
     self.userEditedVRAM=NO;
     self.windowsExpressUserPreference=YES;
     self.windowsUEFIUserPreference=YES;
+    self.windowsTPMUserPreference=NO;
     self.windowsVRAMUserPreference=2048;
     self.windowsUpdatesUserPreference=YES;
     self.windowsAutoLogonPreference=YES;
@@ -1427,10 +1433,14 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
             [accountContent.bottomAnchor constraintEqualToAnchor:self.windowsAccountCard.bottomAnchor constant:-12],
         ]];
 
-        // Section 4 — Collapsed Advanced Options Disclosure (Firmware, Video Memory, Product Key)
+        // Section 4 — Collapsed Advanced Options Disclosure (Firmware, Security/TPM, Video Memory, Product Key)
         self.windowsUEFICheckbox=[NSButton checkboxWithTitle:VIMLocalized(@"creation.windows-uefi-short", @"UEFI") target:self action:@selector(windowsOptionsChanged:)];
         self.windowsUEFICheckbox.state=NSControlStateValueOff;
         self.windowsUEFICheckbox.toolTip=VIMLocalized(@"creation.uefi.tooltip", @"Use UEFI firmware (recommended for 64-bit Windows 8 and later).");
+
+        self.windowsTPMCheckbox=[NSButton checkboxWithTitle:VIMLocalized(@"creation.windows-tpm-short", @"Virtual TPM 2.0") target:self action:@selector(windowsOptionsChanged:)];
+        self.windowsTPMCheckbox.state=NSControlStateValueOff;
+        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.tooltip", @"Attach a virtual TPM 2.0 security chip stored privately inside the virtual machine bundle.");
 
         self.windowsVRAMPopup=[NSPopUpButton new];
         self.windowsVRAMPopup.autoenablesItems=NO;
@@ -1468,6 +1478,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 
         NSGridView *advancedForm=[NSGridView gridViewWithViews:@[
             @[[self alignedFormLabel:@"Firmware" symbol:@"gearshape"],self.windowsUEFICheckbox],
+            @[[self alignedFormLabel:@"Security" symbol:@"lock.shield"],self.windowsTPMCheckbox],
             @[[self alignedFormLabel:@"VRAM" symbol:@"display"],vramStack],
             @[[self alignedFormLabel:@"ProductKey" symbol:@"key.horizontal"],productKeyStack],
         ]];
@@ -1677,6 +1688,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         @"Options":VIMLocalized(@"creation.label.options", @"Setup"),
         @"Updates":VIMLocalized(@"creation.label.updates", @"Updates"),
         @"Firmware":VIMLocalized(@"creation.label.firmware", @"Firmware"),
+        @"Security":VIMLocalized(@"creation.label.security", @"Security"),
         @"VRAM":VIMLocalized(@"creation.label.vram", @"Video Memory"),
         @"ProductKey":VIMLocalized(@"creation.label.product-key", @"Key")};
     NSImage *image=[[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]
@@ -2038,11 +2050,12 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         AddAssistantView(page,supportedHeading);
 
         NSArray<NSDictionary<NSString *, id> *> *eraItems=@[
-            @{@"guest":@"vista", @"title":@"Windows Vista", @"muted":@NO},
-            @{@"guest":@"win7",  @"title":@"Windows 7",     @"muted":@NO},
+            @{@"guest":@"vista", @"title":@"Windows Vista",   @"muted":@NO},
+            @{@"guest":@"win7",  @"title":@"Windows 7",       @"muted":@NO},
             @{@"guest":@"win81", @"title":@"Windows 8 / 8.1", @"muted":@NO},
-            @{@"guest":@"win10", @"title":@"Windows 10",    @"muted":@NO},
-            @{@"guest":@"winxp", @"title":@"Windows XP",    @"muted":@YES, @"tag":@"2D", @"tip":VIMLocalized(@"creation.hero.xp-note", @"Windows XP SP3 (2D)")},
+            @{@"guest":@"win10", @"title":@"Windows 10",      @"muted":@NO},
+            @{@"guest":@"win11", @"title":@"Windows 11",      @"muted":@NO},
+            @{@"guest":@"winxp", @"title":@"Windows XP",      @"muted":@YES, @"tag":@"2D", @"tip":VIMLocalized(@"creation.hero.xp-note", @"Windows XP SP3 (2D)")},
         ];
         NSMutableArray<NSView *> *eraViews=[NSMutableArray arrayWithCapacity:eraItems.count];
         for(NSDictionary<NSString *, id> *item in eraItems) {
@@ -2060,14 +2073,14 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
                 tile.target=self;
                 tile.action=@selector(showGuestInfo:);
             }
-            [tile.widthAnchor constraintEqualToConstant:118].active=YES;
+            [tile.widthAnchor constraintEqualToConstant:98].active=YES;
             [tile.heightAnchor constraintEqualToConstant:72].active=YES;
             [eraViews addObject:tile];
         }
         NSStackView *eraStrip=[NSStackView stackViewWithViews:eraViews];
         eraStrip.orientation=NSUserInterfaceLayoutOrientationHorizontal;
         eraStrip.alignment=NSLayoutAttributeCenterY;
-        eraStrip.spacing=10;
+        eraStrip.spacing=8;
         AddAssistantView(page,eraStrip);
 
         NSTextField *hint=AssistantText(self.installer?[self currentWindowsISOHintText]:@"",11.5,NSFontWeightRegular);
@@ -2134,7 +2147,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         if(!guestEnabled) {
             button.badge=VIMLocalized(@"creation.badge.unavailable", @"Unavailable");
             button.badgeMuted=YES;
-        } else if([guest isEqual:@"win7"]||[guest isEqual:@"win10"]) {
+        } else if([guest isEqual:@"win7"]||[guest isEqual:@"win10"]||[guest isEqual:@"win11"]) {
             button.badge=VIMLocalized(@"creation.badge.recommended", @"Recommended");
         }
         button.roundel=VIMGuestIconImage(guest)?:[NSImage imageWithSystemSymbolName:@"desktopcomputer" accessibilityDescription:button.title];
@@ -2236,11 +2249,11 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
             @"firmware": VIMLocalized(@"creation.firmware.uefi-or-bios", @"UEFI (recommended) or BIOS"),
         },
         @"win11": @{
-            @"badge": VIMLocalized(@"creation.badge.unavailable", @"Unavailable"),
-            @"summary": VIMLocalized(@"creation.info.win11.summary", @"Not yet supported. Unmodified Windows 11 installation ISOs require TPM 2.0 and Secure Boot certificates, which are not available yet."),
-            @"graphics": VIMLocalized(@"creation.info.win11.graphics", @"Planned (WDDM 2.2+ · D3D9–11)"),
-            @"display": VIMLocalized(@"creation.info.win11.display", @"Planned (200% Retina)"),
-            @"firmware": VIMLocalized(@"creation.info.win11.firmware", @"Requires UEFI + TPM 2.0 + Secure Boot"),
+            @"badge": VIMLocalized(@"creation.badge.recommended", @"Recommended"),
+            @"summary": VIMLocalized(@"creation.info.win11.summary", @"Latest Windows release (24H2/26H2 x64) with UEFI, virtual TPM 2.0, native 200% Retina, adaptive refresh rate, and D3D9–11 acceleration."),
+            @"graphics": VIMLocalized(@"creation.info.win11.graphics", @"WDDM 2.2 · D3D9–11 (Metal 3)"),
+            @"display": VIMLocalized(@"creation.info.win11.display", @"200% Retina on by default · Adaptive Hz"),
+            @"firmware": VIMLocalized(@"creation.info.win11.firmware", @"UEFI + Virtual TPM 2.0"),
         },
     };
     return catalog[guest]?:@{};
@@ -2283,7 +2296,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         NSView *spacer=[NSView new];[spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
         NSTextField *badgeLabel=[NSTextField labelWithString:badge];
         badgeLabel.font=[NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
-        BOOL accent=[guest isEqual:@"win7"]||[guest isEqual:@"win10"];
+        BOOL accent=[guest isEqual:@"win7"]||[guest isEqual:@"win10"]||[guest isEqual:@"win11"];
         badgeLabel.textColor=accent?NSColor.controlAccentColor:NSColor.secondaryLabelColor;
         [headerViews addObject:spacer];
         [headerViews addObject:badgeLabel];
@@ -2655,12 +2668,27 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if(build==0)build=VIMWindowsResolveNTVersion(guest,nil).build;
     BOOL hasUEFIBoot=[self windowsISOAllowsUEFI];
     BOOL defaultUEFI=VIMWindowsDefaultUEFIForProfile(guest,arch,build,hasUEFIBoot);
-    if(!defaultUEFI) {
-        self.windowsUEFICheckbox.state=NSControlStateValueOff;
-    } else if(self.userEditedUEFI) {
-        self.windowsUEFICheckbox.state=self.windowsUEFIUserPreference?NSControlStateValueOn:NSControlStateValueOff;
-    } else {
+    NSMutableDictionary *probeCfg=[NSMutableDictionary dictionary];
+    if(arch.length)probeCfg[@"GuestArch"]=arch;
+    if(build>0)probeCfg[@"GuestBuild"]=[NSString stringWithFormat:@"%lu",(unsigned long)build];
+    VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,probeCfg);
+    if(caps.requiresTPM2&&hasUEFIBoot) {
         self.windowsUEFICheckbox.state=NSControlStateValueOn;
+        self.windowsTPMCheckbox.state=NSControlStateValueOn;
+    } else {
+        if(!defaultUEFI) {
+            self.windowsUEFICheckbox.state=NSControlStateValueOff;
+        } else if(self.userEditedUEFI) {
+            self.windowsUEFICheckbox.state=self.windowsUEFIUserPreference?NSControlStateValueOn:NSControlStateValueOff;
+        } else {
+            self.windowsUEFICheckbox.state=NSControlStateValueOn;
+        }
+        BOOL uefiOn=(self.windowsUEFICheckbox.state==NSControlStateValueOn);
+        if(caps.supportsTPM2&&uefiOn&&self.userEditedTPM) {
+            self.windowsTPMCheckbox.state=self.windowsTPMUserPreference?NSControlStateValueOn:NSControlStateValueOff;
+        } else {
+            self.windowsTPMCheckbox.state=NSControlStateValueOff;
+        }
     }
     if(self.userEditedExpress) {
         self.windowsExpressCheckbox.state=self.windowsExpressUserPreference?NSControlStateValueOn:NSControlStateValueOff;
@@ -2702,8 +2730,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         if(ed[@"Build"])seed[@"GuestBuild"]=[NSString stringWithFormat:@"%@",ed[@"Build"]];
     }
     VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
-    BOOL useUEFI=caps.supportsOVMF64&&[self windowsISOAllowsUEFI]&&self.windowsUEFICheckbox.state==NSControlStateValueOn;
+    BOOL useUEFI=caps.supportsOVMF64&&[self windowsISOAllowsUEFI]&&(caps.requiresTPM2||self.windowsUEFICheckbox.state==NSControlStateValueOn);
     seed[@"FirmwareSource"]=useUEFI?@"ovmf-x64":@"seabios";
+    BOOL useTPM=useUEFI&&caps.supportsTPM2&&(caps.requiresTPM2||self.windowsTPMCheckbox.state==NSControlStateValueOn);
+    seed[@"TPMEnabled"]=@(useTPM);
     if(caps.hasWDDM) {
         NSUInteger hostMemoryMiB=VIMWindowsHostPhysicalMemoryMiB();
         NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(guest,seed,hostMemoryMiB);
@@ -2778,10 +2808,8 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
             NSArray *rawEditions=[info[@"Editions"] isKindOfClass:NSArray.class]?info[@"Editions"]:@[];
             NSString *detectedGuest=info[@"Guest"];
             NSMutableArray *enabledEditions=[NSMutableArray array];
-            BOOL sawWin11=([detectedGuest isEqual:@"win11"]);
             for(NSDictionary *ed in rawEditions) {
                 NSString *eg=ed[@"Guest"]?:@"";
-                if([eg isEqual:@"win11"])sawWin11=YES;
                 if([CreationGuests() containsObject:eg]&&VIMCreationGuestIsEnabled(eg)) {
                     [enabledEditions addObject:ed];
                 }
@@ -2796,13 +2824,8 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                 s.windowsHintLabel.textColor=NSColor.secondaryLabelColor;
                 s.windowsHintLabel.hidden=(s.windowsHeroDropZone!=nil);
                 s.mediaLabel.stringValue=[s currentWindowsISOHintText];
-                if(sawWin11) {
-                    [s presentCreationTitle:VIMLocalized(@"creation.win11-unavailable.title", @"Windows 11 Is Not Yet Supported")
-                                     detail:[NSString stringWithFormat:VIMLocalized(@"creation.win11-unavailable.detail", @"Detected %@.\n\nNative, unmodified Windows 11 installers require TPM 2.0 and Secure Boot certificates, which are not yet supported in Virtual Aero Glass."),summary]];
-                } else {
-                    [s presentCreationTitle:VIMLocalized(@"creation.unsupported-windows-iso", @"Unsupported Windows ISO")
-                                     detail:[NSString stringWithFormat:VIMLocalized(@"creation.unsupported-wizard-iso", @"Detected %@. This Windows version is not supported in the setup wizard yet."),summary]];
-                }
+                [s presentCreationTitle:VIMLocalized(@"creation.unsupported-windows-iso", @"Unsupported Windows ISO")
+                                 detail:[NSString stringWithFormat:VIMLocalized(@"creation.unsupported-wizard-iso", @"Detected %@. This Windows version is not supported in the setup wizard yet."),summary]];
                 return;
             }
             NSMutableDictionary *filteredInfo=[info mutableCopy];
@@ -2875,6 +2898,14 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     } else if(sender==self.windowsUEFICheckbox) {
         self.userEditedUEFI=YES;
         self.windowsUEFIUserPreference=(sender.state==NSControlStateValueOn);
+        if(sender.state==NSControlStateValueOff) {
+            self.windowsTPMCheckbox.state=NSControlStateValueOff;
+        } else if(self.userEditedTPM) {
+            self.windowsTPMCheckbox.state=self.windowsTPMUserPreference?NSControlStateValueOn:NSControlStateValueOff;
+        }
+    } else if(sender==self.windowsTPMCheckbox) {
+        self.userEditedTPM=YES;
+        self.windowsTPMUserPreference=(sender.state==NSControlStateValueOn);
     }
     [self automaticSetupChanged:nil];
     [self refreshWindowsISORow];
@@ -3013,7 +3044,20 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
             self.windowsISOLabel.stringValue=VIMLocalized(@"creation.iso-inspecting-short", @"Inspecting Windows ISO…");
             self.windowsISOLabel.hidden=NO;
         } else if(ed) {
-            self.windowsISOLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"creation.iso-detail-format", @"NT %@ · %@ · %@"),ed[@"GuestVersion"]?:@"",ed[@"Arch"]?:@"",ed[@"Language"]?:@"en-US"];
+            NSUInteger edBuild=[ed[@"Build"] unsignedIntegerValue];
+            NSString *verText=nil;
+            NSDictionary<NSNumber *, NSString *> *releaseNames=@{
+                @28000:@"26H1", @26300:@"26H2", @26200:@"25H2", @26100:@"24H2",
+                @22631:@"23H2", @22621:@"22H2", @22000:@"21H2",
+                @19045:@"22H2", @19044:@"21H2", @19043:@"21H1", @19042:@"20H2", @19041:@"2004",
+                @18363:@"1909", @18362:@"1903", @17763:@"1809", @17134:@"1803",
+                @16299:@"1709", @15063:@"1703", @14393:@"1607", @10586:@"1511", @10240:@"1507",
+                @7601:@"SP1", @6002:@"SP2", @6001:@"SP1",
+            };
+            verText=releaseNames[@(edBuild)];
+            if(!verText&&edBuild==2600&&[ed[@"Name"] isKindOfClass:NSString.class]&&[ed[@"Name"] containsString:@"SP3"])verText=@"SP3";
+            if(!verText)verText=[NSString stringWithFormat:@"NT %@",ed[@"GuestVersion"]?:@""];
+            self.windowsISOLabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"creation.iso-detail-format", @"%@ · %@ · %@"),verText,ed[@"Arch"]?:@"",ed[@"Language"]?:@"en-US"];
             self.windowsISOLabel.hidden=NO;
         } else {
             self.windowsISOLabel.stringValue=@"";
@@ -3043,10 +3087,43 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
     BOOL canExpress=windows&&self.installer!=nil&&[self.inspectedWindowsISO[@"Supported"] boolValue];
     BOOL canUEFI=windows&&caps.supportsOVMF64&&[self windowsISOAllowsUEFI];
+    BOOL canTPM=canUEFI&&caps.supportsTPM2;
     BOOL canVRAM=windows&&caps.hasWDDM;
     self.windowsExpressCheckbox.hidden=!canExpress;
     self.windowsUEFICheckbox.hidden=!canUEFI;
-    if(!canUEFI)self.windowsUEFICheckbox.state=NSControlStateValueOff;
+    if(!canUEFI) {
+        self.windowsUEFICheckbox.state=NSControlStateValueOff;
+        self.windowsUEFICheckbox.enabled=NO;
+    } else if(caps.requiresTPM2) {
+        self.windowsUEFICheckbox.state=NSControlStateValueOn;
+        self.windowsUEFICheckbox.enabled=NO;
+        self.windowsUEFICheckbox.title=VIMLocalized(@"creation.windows-uefi-required", @"UEFI (Required)");
+        self.windowsUEFICheckbox.toolTip=VIMLocalized(@"creation.uefi.required-win11-tooltip", @"Required by Windows 11.");
+    } else {
+        self.windowsUEFICheckbox.enabled=!self.creating;
+        self.windowsUEFICheckbox.title=VIMLocalized(@"creation.windows-uefi-short", @"UEFI");
+        self.windowsUEFICheckbox.toolTip=VIMLocalized(@"creation.uefi.tooltip", @"Use UEFI firmware (recommended for 64-bit Windows 8 and later).");
+    }
+    self.windowsTPMCheckbox.hidden=!canTPM;
+    BOOL uefiOn=(canUEFI&&self.windowsUEFICheckbox.state==NSControlStateValueOn);
+    if(!canTPM) {
+        self.windowsTPMCheckbox.state=NSControlStateValueOff;
+        self.windowsTPMCheckbox.enabled=NO;
+    } else if(caps.requiresTPM2) {
+        self.windowsTPMCheckbox.state=NSControlStateValueOn;
+        self.windowsTPMCheckbox.enabled=NO;
+        self.windowsTPMCheckbox.title=VIMLocalized(@"creation.windows-tpm-required", @"Virtual TPM 2.0 (Required)");
+        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.required-win11-tooltip", @"Required by Windows 11. Stored privately inside the virtual machine bundle (no Keychain items).");
+    } else if(!uefiOn) {
+        self.windowsTPMCheckbox.state=NSControlStateValueOff;
+        self.windowsTPMCheckbox.enabled=NO;
+        self.windowsTPMCheckbox.title=VIMLocalized(@"creation.windows-tpm-short", @"Virtual TPM 2.0");
+        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.requires-uefi-tooltip", @"Virtual TPM 2.0 requires UEFI firmware.");
+    } else {
+        self.windowsTPMCheckbox.enabled=!self.creating;
+        self.windowsTPMCheckbox.title=VIMLocalized(@"creation.windows-tpm-short", @"Virtual TPM 2.0");
+        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.tooltip", @"Attach a virtual TPM 2.0 security chip stored privately inside the virtual machine bundle.");
+    }
     if(windows)[self syncWindowsVRAMControlForGuest:guest seed:seed];
 
     NSUInteger previewBuild=[ed[@"Build"] unsignedIntegerValue]?:VIMWindowsResolveNTVersion(guest,seed).build;
@@ -3151,9 +3228,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     [self setGrid:self.windowsAccountForm row:kVIMAccRowUpdates hidden:!showUpdates];
 
     [self setGrid:self.windowsAdvancedForm row:kVIMAdvRowFirmware hidden:!canUEFI];
+    [self setGrid:self.windowsAdvancedForm row:kVIMAdvRowTPM hidden:!canTPM];
     [self setGrid:self.windowsAdvancedForm row:kVIMAdvRowVRAM hidden:!canVRAM];
     [self setGrid:self.windowsAdvancedForm row:kVIMAdvRowProductKey hidden:!expressOn];
-    BOOL hasAnyAdvanced=(canUEFI||canVRAM||expressOn);
+    BOOL hasAnyAdvanced=(canUEFI||canTPM||canVRAM||expressOn);
     self.windowsAdvancedSection.hidden=!hasAnyAdvanced;
     self.windowsAdvancedCard.hidden=!(hasAnyAdvanced&&self.windowsAdvancedExpanded);
     self.windowsAdvancedToggle.title=self.windowsAdvancedExpanded
@@ -3522,8 +3600,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         self.chooseButton.enabled=self.backButton.enabled=self.changeISOButton.enabled=self.clearISOButton.enabled=
         self.locationPopup.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=
         self.cpuField.enabled=self.memoryField.enabled=self.cpuSlider.enabled=self.memorySlider.enabled=
-        self.windowsEditionPopup.enabled=self.windowsExpressCheckbox.enabled=self.windowsUEFICheckbox.enabled=
+        self.windowsEditionPopup.enabled=self.windowsExpressCheckbox.enabled=
         self.windowsUpdatesImportButton.enabled=self.windowsAdvancedToggle.enabled=self.windowsProductKeyField.enabled=enabled;
+        self.windowsUEFICheckbox.enabled=enabled&&createCaps.supportsOVMF64&&[self windowsISOAllowsUEFI]&&!createCaps.requiresTPM2;
+        self.windowsTPMCheckbox.enabled=enabled&&createCaps.supportsTPM2&&!createCaps.requiresTPM2&&(self.windowsUEFICheckbox.state==NSControlStateValueOn);
         self.windowsVRAMPopup.enabled=enabled&&createCaps.is64Bit;
         self.windowsUpdatesCheckbox.enabled=enabled&&self.windowsUpdatesCompatible;
         self.windowsAutoLogonCheckbox.enabled=enabled&&(expressPass.length>0);
@@ -3564,12 +3644,13 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                         }
                     } else {
                         BOOL uefiGPT=[createOptions[@"FirmwareSource"] isEqual:@"ovmf-x64"];
+                        BOOL tpmEnabled=VIMWindowsTPMEnabled(guest,createOptions);
                         NSString *edArch=selectedEd[@"Arch"]?:@"x64";
                         NSUInteger edBuild=[selectedEd[@"Build"] unsignedIntegerValue]?:VIMWindowsResolveNTVersion(guest,createOptions).build;
                         BOOL isServer=[selectedEd[@"IsServer"] boolValue];
                         BOOL hasTemplates=(VIMWindowsExpressTemplatesDirectory()!=nil);
                         BOOL enableAero=VIMWindowsShouldEnableAeroForEdition(guest,edBuild,selectedEd[@"EditionID"],isServer);
-                        NSString *xml=VIMWindowsRenderAutounattendXMLFull(
+                        NSString *xml=VIMWindowsRenderAutounattendXMLWithHardware(
                             guest,
                             edArch,
                             edBuild,
@@ -3582,6 +3663,9 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                             keepAutoLogon,
                             expressProductKey,
                             uefiGPT,
+                            tpmEnabled,
+                            memoryMiB,
+                            (NSUInteger)size,
                             isServer,
                             hasTemplates);
                         tempExpressFile=[NSURL fileURLWithPath:[tmpPath stringByAppendingPathExtension:@"iso"]];

@@ -11,6 +11,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (strong) NSDate *createdAt;
 @property (copy) NSString *tag;
 @property (copy) NSString *nvramFile;
+@property (copy) NSString *tpmFile;
 @property (assign) BOOL isCurrent;
 @property (strong) NSMutableArray<VIMSnapshot *> *children;
 @end
