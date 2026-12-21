@@ -66,7 +66,7 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                              bool d_compat, int d_cpl, bool d_has_tzcnt, bool d_has_avx) {
     const u8 *p = b;
     int rex = 0, sz = 4;
-    bool has_rex = false, p66 = false, has_f2 = false, has_f3 = false;
+    bool has_rex = false, any_rex = false, p66 = false, has_f2 = false, has_f3 = false;
     u8 last_mand = 0;
     in->addr32 = d_compat;
     for (;; p++) {
@@ -75,20 +75,25 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             return;
         }
         u8 c = *p;
+        if (!d_compat && (c & 0xF0) == 0x40) { // in 32-bit code these are inc and dec
+            rex = c & 15;
+            has_rex = true;
+            any_rex = true;
+            continue;
+        }
         if (c == 0x66) {
             p66 = true;
             sz = 2;
-        } else if (c == 0x2E || c == 0x36 || c == 0x3E || c == 0x26)
-            continue; // cs, ss, ds, es overrides are ignored in 64-bit mode
-        else if (c == 0x64)
+        } else if (c == 0x2E || c == 0x36 || c == 0x3E || c == 0x26) {
+            // cs, ss, ds, es overrides are ignored in 64-bit mode
+        } else if (c == 0x64)
             in->seg = 1;
         else if (c == 0x65)
             in->seg = 2;
         else if (c == 0x67) {
             in->addr32 = true;
             in->addr16 = d_compat;
-        }
-        else if (c == 0xF0)
+        } else if (c == 0xF0)
             in->lock = true;
         else if (c == 0xF2 || c == 0xF3) {
             in->rep = c;
@@ -99,10 +104,10 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                 has_f3 = true;
         } else
             break;
-    }
-    if (!d_compat && (*p & 0xF0) == 0x40) { // in 32-bit code these are inc and dec
-        rex = *p++ & 15;
-        has_rex = true;
+        // Intel SDM Vol. 2A 2.2.1: only a REX immediately preceding the opcode/escape takes effect;
+        // any legacy prefix following a REX cancels the earlier REX.
+        rex = 0;
+        has_rex = false;
     }
     if (rex & 8)
         sz = 8;
@@ -635,7 +640,7 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             w = stack_w;
         } else if (d_has_tzcnt && (opc == 0xC4 || opc == 0xC5)) {
             // VEX 2-byte (0xC5) and 3-byte (0xC4) prefix. In 32-bit code les and lds took the memory forms above, so these are VEX too.
-            if (p66 || in->rep || in->lock || has_rex) {
+            if (p66 || in->rep || in->lock || any_rex) {
                 BADUD("legacy prefix before VEX");
             } else {
                 u8 vmap, vr, vx, vb, vw, vvvv, vl, vpp;
@@ -1215,7 +1220,7 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             if ((in->reg & 7) == 1 && !in->rm_reg) {
                 in->op = OP_CMPXCHG8B;
                 in->writes = F_Z;
-            } else if ((in->reg & 7) == 6 && in->rm_reg && (!mand || mand == 0x66) && !d_compat && d_has_tzcnt) {
+            } else if ((in->reg & 7) == 6 && in->rm_reg && (!mand || mand == 0x66) && d_has_tzcnt) {
                 in->op = OP_RDRAND;
                 in->writes = F_ARITH;
             } else if ((in->reg & 7) == 7 && in->rm_reg) {
