@@ -36,20 +36,19 @@ if /I "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 se
 set "ELEV_PF=%ProgramFiles%"
 if defined ProgramW6432 set "ELEV_PF=%ProgramW6432%"
 set "ELEV_AGENT="
-if exist "%ELEV_PF%\Virtual Aero Glass\vag-agent.exe" set "ELEV_AGENT=%ELEV_PF%\Virtual Aero Glass\vag-agent.exe"
-if not defined ELEV_AGENT if exist "%ELEV_SCRIPT_DIR%vag-agent.exe" set "ELEV_AGENT=%ELEV_SCRIPT_DIR%vag-agent.exe"
-if not defined ELEV_AGENT (
-    if /I "%ELEV_ARCH%"=="x86" (
-        if exist "%ELEV_ROOT%agent\vag-agent-x86.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent-x86.exe"
-    ) else (
-        if exist "%ELEV_ROOT%agent\vag-agent.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent.exe"
-    )
+if /I "%ELEV_ARCH%"=="x86" (
+    if exist "%ELEV_ROOT%agent\vag-agent-x86.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent-x86.exe"
+) else (
+    if exist "%ELEV_ROOT%agent\vag-agent.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent.exe"
 )
 if not defined ELEV_AGENT if exist "%ELEV_ROOT%agent\vag-agent-x86.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent-x86.exe"
+if not defined ELEV_AGENT if exist "%ELEV_SCRIPT_DIR%vag-agent.exe" set "ELEV_AGENT=%ELEV_SCRIPT_DIR%vag-agent.exe"
 
 set "ELEV_RC=1"
 if defined ELEV_AGENT goto :tls_elevate_via_agent
 if exist "%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" goto :tls_elevate_via_ps
+if exist "%ELEV_PF%\Virtual Aero Glass\vag-agent.exe" set "ELEV_AGENT=%ELEV_PF%\Virtual Aero Glass\vag-agent.exe"
+if defined ELEV_AGENT goto :tls_elevate_via_agent
 goto :tls_elevate_done
 
 :tls_elevate_via_agent
@@ -116,17 +115,16 @@ set "NATIVE_PF=%ProgramFiles%"
 if defined ProgramW6432 set "NATIVE_PF=%ProgramW6432%"
 set "ARCH=x64"
 if /I "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 set "ARCH=x86"
-set "AGENT_EXE=%NATIVE_PF%\Virtual Aero Glass\vag-agent.exe"
-if not exist "%AGENT_EXE%" if exist "%SCRIPT_DIR%vag-agent.exe" set "AGENT_EXE=%SCRIPT_DIR%vag-agent.exe"
-if not exist "%AGENT_EXE%" (
-    if /I "%ARCH%"=="x86" (
-        if exist "%ROOT%agent\vag-agent-x86.exe" set "AGENT_EXE=%ROOT%agent\vag-agent-x86.exe"
-    ) else (
-        if exist "%ROOT%agent\vag-agent.exe" set "AGENT_EXE=%ROOT%agent\vag-agent.exe"
-    )
+set "AGENT_EXE="
+if /I "%ARCH%"=="x86" (
+    if exist "%ROOT%agent\vag-agent-x86.exe" set "AGENT_EXE=%ROOT%agent\vag-agent-x86.exe"
+) else (
+    if exist "%ROOT%agent\vag-agent.exe" set "AGENT_EXE=%ROOT%agent\vag-agent.exe"
 )
+if not defined AGENT_EXE if exist "%SCRIPT_DIR%vag-agent.exe" set "AGENT_EXE=%SCRIPT_DIR%vag-agent.exe"
+if not defined AGENT_EXE if exist "%NATIVE_PF%\Virtual Aero Glass\vag-agent.exe" set "AGENT_EXE=%NATIVE_PF%\Virtual Aero Glass\vag-agent.exe"
 
-if exist "%AGENT_EXE%" (
+if defined AGENT_EXE if exist "%AGENT_EXE%" (
     echo Using installed Guest Agent for instant in-process TLS 1.2 + Root CA configuration...
     "%AGENT_EXE%" --apply-tls-fix
     if not errorlevel 1 (
@@ -268,42 +266,56 @@ set "GSV_DLL=%~1"
 set "GSV_VAR=%~2"
 set "GSV_VAL="
 set "GSV_OUT=%TEMP%\vag_ver_%RANDOM%_%RANDOM%.log"
-if defined AGENT_EXE if exist "%AGENT_EXE%" goto :gsv_via_agent
-if exist "%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" goto :gsv_via_ps
-if exist "%SYSNATIVE%\wbem\wmic.exe" goto :gsv_via_wmic
-goto :gsv_done
 
-:gsv_via_agent
-"%AGENT_EXE%" --file-version "%SystemRoot%\System32\%GSV_DLL%" "%GSV_OUT%" >nul 2>&1
-goto :gsv_read
+if defined AGENT_EXE if exist "%AGENT_EXE%" (
+    "%AGENT_EXE%" --file-version "%SystemRoot%\System32\%GSV_DLL%" "%GSV_OUT%" >nul 2>&1
+    call :gsv_read_file "%GSV_OUT%" GSV_VAL
+    if defined GSV_OUT if exist "%GSV_OUT%" del /f /q "%GSV_OUT%" >nul 2>&1
+)
+if defined GSV_VAL goto :gsv_done
 
-:gsv_via_ps
-set "VAG_VER_PATH=%SystemRoot%\System32\%GSV_DLL%"
-"%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path -LiteralPath $env:VAG_VER_PATH) { $v = (Get-Item -LiteralPath $env:VAG_VER_PATH).VersionInfo; '{0}.{1}.{2}.{3}' -f $v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart }" > "%GSV_OUT%" 2>nul
-goto :gsv_read
+if exist "%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" (
+    set "VAG_VER_PATH=%SystemRoot%\System32\%GSV_DLL%"
+    "%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path -LiteralPath $env:VAG_VER_PATH) { $v = (Get-Item -LiteralPath $env:VAG_VER_PATH).VersionInfo; '{0}.{1}.{2}.{3}' -f $v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart }" > "%GSV_OUT%" 2>nul
+    call :gsv_read_file "%GSV_OUT%" GSV_VAL
+    if defined GSV_OUT if exist "%GSV_OUT%" del /f /q "%GSV_OUT%" >nul 2>&1
+)
+if defined GSV_VAL goto :gsv_done
 
-:gsv_via_wmic
-set "GSV_WMIC_PATH=%SystemRoot:\=\\%\\System32\\%GSV_DLL%"
-"%SYSNATIVE%\wbem\wmic.exe" datafile where "name='%GSV_WMIC_PATH%'" get Version /value 2>nul | "%SYSNATIVE%\findstr.exe" /I "Version=" > "%GSV_OUT%"
-
-:gsv_read
-if exist "%GSV_OUT%" (
-    for /f "usebackq tokens=1,* delims==" %%A in ("%GSV_OUT%") do (
-        if /I "%%A"=="Version" (
-            for /f "delims=" %%C in ("%%B") do (
-                if not defined GSV_VAL set "GSV_VAL=%%C"
-            )
-        ) else if "%%B"=="" (
-            for /f "delims=" %%C in ("%%A") do (
-                if not defined GSV_VAL set "GSV_VAL=%%C"
-            )
-        )
-    )
+if exist "%SYSNATIVE%\wbem\wmic.exe" (
+    set "GSV_WMIC_PATH=%SystemRoot:\=\\%\\System32\\%GSV_DLL%"
+    call :gsv_run_wmic "%GSV_OUT%"
+    call :gsv_read_file "%GSV_OUT%" GSV_VAL
+    if defined GSV_OUT if exist "%GSV_OUT%" del /f /q "%GSV_OUT%" >nul 2>&1
 )
 
 :gsv_done
 if defined GSV_OUT if exist "%GSV_OUT%" del /f /q "%GSV_OUT%" >nul 2>&1
 endlocal & set "%GSV_VAR%=%GSV_VAL%" & exit /b 0
+
+:gsv_run_wmic
+"%SYSNATIVE%\wbem\wmic.exe" datafile where "name='%GSV_WMIC_PATH%'" get Version /value 2>nul | "%SYSNATIVE%\findstr.exe" /I "Version=" > "%~1"
+exit /b 0
+
+:gsv_read_file
+setlocal
+set "GSR_FILE=%~1"
+set "GSR_VAR=%~2"
+set "GSR_VAL="
+if exist "%GSR_FILE%" (
+    for /f "usebackq tokens=1,* delims==" %%A in ("%GSR_FILE%") do (
+        if /I "%%A"=="Version" (
+            for /f "delims=" %%C in ("%%B") do (
+                if not defined GSR_VAL set "GSR_VAL=%%C"
+            )
+        ) else if "%%B"=="" (
+            for /f "delims=" %%C in ("%%A") do (
+                if not defined GSR_VAL set "GSR_VAL=%%C"
+            )
+        )
+    )
+)
+endlocal & set "%GSR_VAR%=%GSR_VAL%" & exit /b 0
 
 :fail
 if defined ProgramData (

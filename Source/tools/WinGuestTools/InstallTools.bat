@@ -81,11 +81,12 @@ if /I "%ELEV_ARCH%"=="x86" (
     if exist "%ELEV_ROOT%agent\vag-agent.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent.exe"
 )
 if not defined ELEV_AGENT if exist "%ELEV_ROOT%agent\vag-agent-x86.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent-x86.exe"
-if not defined ELEV_AGENT if exist "%ELEV_PF%\Virtual Aero Glass\vag-agent.exe" set "ELEV_AGENT=%ELEV_PF%\Virtual Aero Glass\vag-agent.exe"
 
 set "ELEV_RC=1"
 if defined ELEV_AGENT goto :elevate_via_agent
 if exist "%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" goto :elevate_via_ps
+if exist "%ELEV_PF%\Virtual Aero Glass\vag-agent.exe" set "ELEV_AGENT=%ELEV_PF%\Virtual Aero Glass\vag-agent.exe"
+if defined ELEV_AGENT goto :elevate_via_agent
 goto :elevate_done
 
 :elevate_via_agent
