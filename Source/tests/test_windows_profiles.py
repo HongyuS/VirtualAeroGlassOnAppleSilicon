@@ -2267,6 +2267,10 @@ int main(int argc, const char *argv[]) {
         EXPECT(!VIMWindowsRequiresPrealignedMBR(@"win11", nil), "Win11 does not require pre-aligned MBR");
 
         EXPECT(VIMWindowsBuildAlignedMBRData(0) == nil, "0 GiB MBR returns nil");
+        VIMWindowsAlignedFAT32Layout lay32;
+        EXPECT(VIMWindowsComputeAlignedFAT32Layout(32, &lay32), "32 GiB FAT32 layout valid");
+        EXPECT(lay32.startLBA == 2048U && lay32.sectorCount == 67101456U && (lay32.sectorCount % 8U) == 0, "32 GiB cylinder-clamped 4K sector count");
+        EXPECT(lay32.sectorsPerCluster == 32U && lay32.reservedSectors == 32U && ((lay32.reservedSectors + 2U * lay32.fatSectors) % 8U) == 0, "32 GiB FAT32 data area 4K-aligned for KB314878 ConvertNTFS");
         NSData *mbr32 = VIMWindowsBuildAlignedMBRData(32);
         EXPECT(mbr32.length == 512, "32 GiB aligned MBR is exact 512 bytes");
         const uint8_t *m32 = (const uint8_t *)mbr32.bytes;
@@ -2277,25 +2281,40 @@ int main(int argc, const char *argv[]) {
         EXPECT(bootAreaZero && tailEntriesZero, "MBR boot area and entries 2..4 are zeroed");
         EXPECT(m32[446] == 0x00, "MBR partition 1 status is inactive 0x00");
         EXPECT(m32[447] == 32 && m32[448] == 33 && m32[449] == 0, "MBR start CHS matches LBA 2048 (32, 33, 0)");
-        EXPECT(m32[450] == 0x07, "MBR partition 1 type is 0x07 (NTFS)");
+        EXPECT(m32[450] == 0x0C, "MBR partition 1 type is 0x0C (FAT32 LBA)");
         EXPECT(m32[451] == 0xFE && m32[452] == 0xFF && m32[453] == 0xFF, "MBR 32 GiB end CHS saturated to 0xFE 0xFF 0xFF");
         uint32_t lba32 = 0, cnt32 = 0;
         memcpy(&lba32, m32 + 454, 4);
         memcpy(&cnt32, m32 + 458, 4);
-        EXPECT(lba32 == 2048U && cnt32 == (32U * 2097152U - 2048U), "MBR 32 GiB start LBA 2048 and exact sector count");
+        EXPECT(lba32 == 2048U && cnt32 == 67101456U, "MBR 32 GiB start LBA 2048 and cylinder-clamped sector count");
         EXPECT(m32[510] == 0x55 && m32[511] == 0xAA, "MBR signature 0x55AA");
+
+        NSURL *seed32 = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"xp_seed_32g.raw"]];
+        NSError *seedErr = nil;
+        EXPECT(VIMWindowsWriteAlignedFAT32SeedImage(32, seed32, &seedErr) && seedErr == nil, "write 32 GiB sparse FAT32 seed image");
+        NSData *seedBytes = [NSData dataWithContentsOfURL:seed32];
+        EXPECT(seedBytes.length == ((NSUInteger)lay32.fat2LBA + 1U) * 512U, "seed image length matches fat2LBA + 1 sectors");
+        const uint8_t *sb = (const uint8_t *)seedBytes.bytes;
+        EXPECT(memcmp(sb, m32, 512) == 0, "seed sector 0 matches MBR");
+        EXPECT(memcmp(sb + 2048U * 512U + 82, "FAT32   ", 8) == 0 && sb[2048U * 512U + 510] == 0x55 && sb[2048U * 512U + 511] == 0xAA, "seed LBA 2048 holds FAT32 VBR");
+        EXPECT(memcmp(sb + 2048U * 512U, sb + 2054U * 512U, 512) == 0, "backup VBR at LBA 2054 mirrors primary VBR");
+        EXPECT(memcmp(sb + 2049U * 512U, "RRaA", 4) == 0 && memcmp(sb + 2049U * 512U + 484, "rrAa", 4) == 0, "FSInfo at LBA 2049 valid");
+        EXPECT(memcmp(sb + 2049U * 512U, sb + 2055U * 512U, 512) == 0, "backup FSInfo at LBA 2055 mirrors primary FSInfo");
+        const uint8_t expectedFatHead[12] = {0xF8, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F};
+        EXPECT(memcmp(sb + (NSUInteger)lay32.fat1LBA * 512U, expectedFatHead, 12) == 0, "FAT1[0] valid");
+        EXPECT(memcmp(sb + (NSUInteger)lay32.fat2LBA * 512U, expectedFatHead, 12) == 0, "FAT2[0] valid");
 
         NSData *mbr1 = VIMWindowsBuildAlignedMBRData(1);
         const uint8_t *m1 = (const uint8_t *)mbr1.bytes;
-        EXPECT(mbr1.length == 512 && m1[451] == 138 && m1[452] == 8 && m1[453] == 130, "MBR 1 GiB end CHS exact (138, 8, 130)");
+        EXPECT(mbr1.length == 512 && m1[451] == 254 && m1[452] == 61 && m1[453] == 129, "MBR 1 GiB cylinder-clamped end CHS exact (254, 61, 129)");
 
         NSData *mbr2t = VIMWindowsBuildAlignedMBRData(2048);
         const uint8_t *m2t = (const uint8_t *)mbr2t.bytes;
         uint32_t lba2t = 0, cnt2t = 0;
         memcpy(&lba2t, m2t + 454, 4);
         memcpy(&cnt2t, m2t + 458, 4);
-        EXPECT(mbr2t.length == 512 && lba2t == 2048U && cnt2t == 4294965240U && (cnt2t % 8U) == 0 && ((uint64_t)lba2t + cnt2t) <= UINT32_MAX,
-               "MBR 2048 GiB clamps safely under UINT32_MAX with 4 KiB alignment");
+        EXPECT(mbr2t.length == 512 && lba2t == 2048U && cnt2t == 4294959632U && (cnt2t % 8U) == 0 && ((uint64_t)lba2t + cnt2t) <= UINT32_MAX,
+               "MBR 2048 GiB clamps safely inside whole cylinders under UINT32_MAX with 4 KiB alignment");
         return 0;
     }
 }

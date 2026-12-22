@@ -1186,35 +1186,154 @@ def _encode_mbr_chs(lba: int) -> bytes:
     return bytes((head & 0xFF, (sector & 0x3F) | ((cyl >> 2) & 0xC0), cyl & 0xFF))
 
 
-def build_aligned_mbr_bytes(disk_gib: int) -> bytes:
-    """Build a 512-byte MBR with a single inactive NTFS partition starting at LBA 2048 (1 MiB).
+@dataclass(frozen=True)
+class AlignedFAT32Layout:
+    start_lba: int
+    sector_count: int
+    sectors_per_cluster: int
+    reserved_sectors: int
+    fat_sectors: int
+    cluster_count: int
+    fat1_lba: int
+    fat2_lba: int
+    total_sectors: int
 
-    Leaving partition status at 0x00 lets Windows XP BOOTFIX.BIN boot straight from the
-    installer ISO without prompting on first boot; text-mode Setup marks it active (0x80)
-    before rebooting. Sector count is clamped so start_lba + sector_count <= 0xFFFFFFFF
-    and remains 4 KiB (8-sector) aligned.
+
+def compute_aligned_fat32_layout(disk_gib: int) -> AlignedFAT32Layout:
+    """Compute cylinder-safe, 4 KiB-aligned FAT32 geometry starting at LBA 2048 (1 MiB).
+
+    Clamps Partition 1 inside whole 255x63 cylinders so Windows XP USETUP.EXE never sees
+    Partition 1 exceed Disk 0, and rounds BPB_FATSz32 up to a multiple of 8 sectors with
+    SecPerClus >= 8 so FileSystem=ConvertNTFS (AUTOCONV.EXE) preserves 4 KiB NTFS clusters.
     """
     if disk_gib <= 0:
         raise ValueError(f"disk_gib must be positive, got {disk_gib}")
     start_lba = 2048
     sectors_per_gib = 2097152  # 1 GiB / 512 B
-    max_end_exclusive = 0xFFFFFFFF if disk_gib >= 2048 else disk_gib * sectors_per_gib
-    sector_count = (max_end_exclusive - start_lba) & ~7
+    sectors_per_cyl = 255 * 63  # 16065
+    total_sectors = 0xFFFFFFFF if disk_gib >= 2048 else disk_gib * sectors_per_gib
+    cyl_aligned_end = (total_sectors // sectors_per_cyl) * sectors_per_cyl
+    if cyl_aligned_end <= start_lba:
+        raise ValueError(f"disk_gib too small for LBA 2048 alignment: {disk_gib}")
+    sector_count = (cyl_aligned_end - start_lba) & ~7
     if sector_count <= 0:
         raise ValueError(f"disk_gib too small for LBA 2048 alignment: {disk_gib}")
-    end_lba = start_lba + sector_count - 1
+
+    if disk_gib <= 8:
+        spc = 8
+    elif disk_gib <= 16:
+        spc = 16
+    elif disk_gib <= 32:
+        spc = 32
+    else:
+        spc = 64
+
+    rsvd = 32
+    num_fats = 2
+    tmp1 = sector_count - rsvd
+    tmp2 = 128 * spc + 1
+    fat_sz = ((tmp1 + tmp2 - 1) // tmp2 + 7) & ~7
+    while True:
+        data_sectors = sector_count - rsvd - num_fats * fat_sz
+        if data_sectors <= 0:
+            raise ValueError(f"disk_gib too small for FAT32 volume: {disk_gib}")
+        clusters = data_sectors // spc
+        if clusters + 2 <= fat_sz * 128:
+            break
+        fat_sz += 8
+    if clusters < 65525 or clusters > 0x0FFFFFF4 or fat_sz > 0xFFFFFFFF:
+        raise ValueError(f"FAT32 cluster count out of spec ({clusters}) for {disk_gib} GiB")
+
+    fat1_lba = start_lba + rsvd
+    fat2_lba = fat1_lba + fat_sz
+    return AlignedFAT32Layout(
+        start_lba=start_lba,
+        sector_count=sector_count,
+        sectors_per_cluster=spc,
+        reserved_sectors=rsvd,
+        fat_sectors=fat_sz,
+        cluster_count=clusters,
+        fat1_lba=fat1_lba,
+        fat2_lba=fat2_lba,
+        total_sectors=total_sectors,
+    )
+
+
+def build_aligned_mbr_bytes(disk_gib: int) -> bytes:
+    """Build a 512-byte MBR with a single inactive FAT32 LBA (0x0C) partition at LBA 2048.
+
+    Leaving partition status at 0x00 lets Windows XP BOOTFIX.BIN boot straight from the
+    installer ISO without prompting on first boot; text-mode Setup marks it active (0x80)
+    before rebooting.
+    """
+    layout = compute_aligned_fat32_layout(disk_gib)
+    end_lba = layout.start_lba + layout.sector_count - 1
 
     mbr = bytearray(512)
     entry = bytearray(16)
     entry[0] = 0x00  # Inactive so BOOTFIX.BIN does not prompt on first CD boot
-    entry[1:4] = _encode_mbr_chs(start_lba)
-    entry[4] = 0x07  # HPFS/NTFS
+    entry[1:4] = _encode_mbr_chs(layout.start_lba)
+    entry[4] = 0x0C  # FAT32 (LBA) for unattended XP selection + FileSystem=ConvertNTFS
     entry[5:8] = _encode_mbr_chs(end_lba)
-    struct.pack_into("<II", entry, 8, start_lba, sector_count)
+    struct.pack_into("<II", entry, 8, layout.start_lba, layout.sector_count)
     mbr[446:462] = entry
     mbr[510] = 0x55
     mbr[511] = 0xAA
     return bytes(mbr)
+
+
+def write_aligned_fat32_seed_image(path: Path, disk_gib: int, *, full_size: bool = False) -> AlignedFAT32Layout:
+    """Write a sparse raw seed image containing the pre-aligned MBR + valid empty FAT32 volume."""
+    layout = compute_aligned_fat32_layout(disk_gib)
+    mbr = build_aligned_mbr_bytes(disk_gib)
+
+    vbr = bytearray(512)
+    vbr[0:3] = b"\xEB\x58\x90"
+    vbr[3:11] = b"MSWIN4.1"
+    struct.pack_into(
+        "<HBHBHHBHHHII",
+        vbr,
+        11,
+        512,
+        layout.sectors_per_cluster,
+        layout.reserved_sectors,
+        2,
+        0,
+        0,
+        0xF8,
+        0,
+        63,
+        255,
+        layout.start_lba,
+        layout.sector_count,
+    )
+    struct.pack_into("<IHHIHH", vbr, 36, layout.fat_sectors, 0, 0, 2, 1, 6)
+    struct.pack_into("<BBBI11s8s", vbr, 64, 0x80, 0x00, 0x29, 0x20485850, b"NO NAME    ", b"FAT32   ")
+    vbr[510:512] = b"\x55\xAA"
+
+    fsi = bytearray(512)
+    struct.pack_into("<I", fsi, 0, 0x41615252)
+    struct.pack_into("<III", fsi, 484, 0x61417272, layout.cluster_count - 1, 3)
+    struct.pack_into("<I", fsi, 508, 0xAA550000)
+
+    fat0 = bytearray(512)
+    struct.pack_into("<III", fat0, 0, 0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF)
+
+    with open(path, "wb") as f:
+        for lba, sec in (
+            (0, mbr),
+            (layout.start_lba, vbr),
+            (layout.start_lba + 1, fsi),
+            (layout.start_lba + 6, vbr),
+            (layout.start_lba + 7, fsi),
+            (layout.fat1_lba, fat0),
+            (layout.fat2_lba, fat0),
+        ):
+            f.seek(lba * 512)
+            f.write(sec)
+        if full_size:
+            f.truncate(layout.total_sectors * 512)
+    return layout
 
 
 def build_xp_winnt_sif(
@@ -3271,7 +3390,7 @@ def create_vm_from_args(
         disk_path = stage / "Disks" / "System.qcow2"
         if requires_prealigned_mbr(caps):
             mbr_path = stage / "Disks" / ".mbr.raw"
-            mbr_path.write_bytes(build_aligned_mbr_bytes(disk_gib))
+            write_aligned_fat32_seed_image(mbr_path, disk_gib)
             convert_cmd = [str(qemu_img), "convert", "-f", "raw", "-O", "qcow2"]
             if args.extended_l2:
                 convert_cmd.extend(["-o", "extended_l2=on"])

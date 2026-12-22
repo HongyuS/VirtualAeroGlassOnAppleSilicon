@@ -1120,17 +1120,27 @@ class TestHardwareGuardsAndAtomicOverwrite(unittest.TestCase):
                 f"requires_prealigned_mbr mismatch for {guest} {arch} {ver}",
             )
 
-        # 2. Exact 512-byte MBR layout across 1 GiB (unsaturated CHS), 32 GiB, 64 GiB, and 2048 GiB (2 TiB clamp).
+        # 2. Exact 512-byte cylinder-clamped MBR + 4 KiB-aligned FAT32 layout across 1, 8, 32, 64, and 2048 GiB.
         with self.assertRaises(ValueError):
             cli.build_aligned_mbr_bytes(0)
 
-        for disk_gib, exp_cnt, exp_end_chs in (
-            (1, 2097152 - 2048, bytes((138, 8, 130))),
-            (8, 8 * 2097152 - 2048, bytes((0xFE, 0xFF, 0xFF))),
-            (32, 32 * 2097152 - 2048, bytes((0xFE, 0xFF, 0xFF))),
-            (64, 64 * 2097152 - 2048, bytes((0xFE, 0xFF, 0xFF))),
-            (2048, 4294965240, bytes((0xFE, 0xFF, 0xFF))),
+        for disk_gib, exp_cnt, exp_spc, exp_end_chs in (
+            (1, 2086400, 8, bytes((254, 61, 129))),
+            (8, 16769808, 8, bytes((0xFE, 0xFF, 0xFF))),
+            (32, 67101456, 32, bytes((0xFE, 0xFF, 0xFF))),
+            (64, 134204960, 64, bytes((0xFE, 0xFF, 0xFF))),
+            (2048, 4294959632, 64, bytes((0xFE, 0xFF, 0xFF))),
         ):
+            lay = cli.compute_aligned_fat32_layout(disk_gib)
+            self.assertEqual(lay.start_lba, 2048)
+            self.assertEqual(lay.sector_count, exp_cnt)
+            self.assertEqual(lay.sectors_per_cluster, exp_spc)
+            self.assertEqual(lay.reserved_sectors, 32)
+            self.assertEqual((lay.reserved_sectors + 2 * lay.fat_sectors) % 8, 0)
+            self.assertGreaterEqual(lay.cluster_count, 65525)
+            self.assertLessEqual(lay.cluster_count, 0x0FFFFFF4)
+            self.assertLessEqual(lay.start_lba + lay.sector_count, (lay.total_sectors // 16065) * 16065)
+
             mbr = cli.build_aligned_mbr_bytes(disk_gib)
             self.assertEqual(len(mbr), 512)
             self.assertEqual(mbr[:446], b"\x00" * 446)
@@ -1141,17 +1151,53 @@ class TestHardwareGuardsAndAtomicOverwrite(unittest.TestCase):
             )
             self.assertEqual(status, 0x00)
             self.assertEqual(bytes((s_h, s_s, s_c)), bytes((32, 33, 0)))
-            self.assertEqual(ptype, 0x07)
+            self.assertEqual(ptype, 0x0C)
             self.assertEqual(bytes((e_h, e_s, e_c)), exp_end_chs)
             self.assertEqual(start_lba, 2048)
             self.assertEqual(sector_count, exp_cnt)
             self.assertEqual(sector_count % 8, 0)
             self.assertLessEqual(start_lba + sector_count, 0xFFFFFFFF)
 
+        # 2b. Validate real FAT32 filesystem integrity via macOS fsck_msdos -n on 8 GiB & 32 GiB raw disks.
+        if sys.platform == "darwin" and Path("/sbin/fsck_msdos").is_file():
+            tmp_fsck = Path(tempfile.mkdtemp(prefix="vag-test-fsck-fat32-", dir="/tmp"))
+            try:
+                for gib in (8, 32):
+                    img = tmp_fsck / f"xp_{gib}g.img"
+                    cli.write_aligned_fat32_seed_image(img, gib, full_size=True)
+                    att = subprocess.check_output(
+                        ["hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage", "-nomount", str(img)],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    dev_whole = None
+                    dev_slice = None
+                    for line in att.splitlines():
+                        parts = line.split()
+                        if not parts:
+                            continue
+                        if parts[0].endswith("s1"):
+                            dev_slice = parts[0]
+                        elif dev_whole is None and parts[0].startswith("/dev/disk"):
+                            dev_whole = parts[0]
+                    try:
+                        self.assertIsNotNone(dev_slice, f"Missing MBR s1 slice for {gib}G: {att}")
+                        fsck = subprocess.run(["/sbin/fsck_msdos", "-n", dev_slice], capture_output=True, text=True)
+                        self.assertEqual(
+                            fsck.returncode,
+                            0,
+                            f"fsck_msdos -n failed on {gib}G FAT32 disk: {fsck.stdout}\n{fsck.stderr}",
+                        )
+                    finally:
+                        if dev_whole:
+                            subprocess.run(["hdiutil", "detach", "-force", dev_whole], capture_output=True)
+            finally:
+                shutil.rmtree(tmp_fsck, ignore_errors=True)
+
         if not QEMU_IMG.is_file():
             return
 
-        # 3. End-to-end QCOW2 verification via qemu-img: XP gets LBA 2048 MBR, Vista+ stays blank.
+        # 3. End-to-end QCOW2 verification via qemu-img: XP gets LBA 2048 FAT32 volume, Vista+ stays blank.
         tmp_dir = Path(tempfile.mkdtemp(prefix="vag-test-cli-mbr-", dir="/tmp"))
         try:
             r_xp = _run_cli(
@@ -1175,13 +1221,21 @@ class TestHardwareGuardsAndAtomicOverwrite(unittest.TestCase):
             self.assertLess(xp_info["actual-size"], 2 * 1024 * 1024)
             self.assertTrue(xp_info["format-specific"]["data"]["extended-l2"])
 
-            xp_sec0 = tmp_dir / "xp_sec0.bin"
+            lay32 = cli.compute_aligned_fat32_layout(32)
+            expected_seed = tmp_dir / "expected_32g.raw"
+            cli.write_aligned_fat32_seed_image(expected_seed, 32)
+            seed_bytes = expected_seed.read_bytes()
+            xp_head = tmp_dir / "xp_head.bin"
             subprocess.run(
-                [str(QEMU_IMG), "dd", "-f", "qcow2", f"if={xp_disk}", f"of={xp_sec0}", "bs=512", "count=1"],
+                [
+                    str(QEMU_IMG), "dd", "-f", "qcow2",
+                    f"if={xp_disk}", f"of={xp_head}",
+                    "bs=512", f"count={lay32.fat2_lba + 1}",
+                ],
                 check=True,
                 capture_output=True,
             )
-            self.assertEqual(xp_sec0.read_bytes(), cli.build_aligned_mbr_bytes(32))
+            self.assertEqual(xp_head.read_bytes(), seed_bytes)
 
             r_vista = _run_cli(
                 "create",

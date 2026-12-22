@@ -922,6 +922,25 @@ int main(int argc, const char **argv) {
         EXPECT(xpSec0Data != nil && [xpSec0Data isEqualToData:expectedMBR],
                "WinXP QCOW2 sector 0 matches VIMWindowsBuildAlignedMBRData(32) byte-for-byte");
 
+        VIMWindowsAlignedFAT32Layout lay32;
+        EXPECT(VIMWindowsComputeAlignedFAT32Layout(32, &lay32), "compute 32 GiB FAT32 layout");
+        NSURL *xpHead = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"xp_head.bin"]];
+        NSTask *ddHead = [NSTask new];
+        ddHead.executableURL = qemuImgURL;
+        ddHead.arguments = @[@"dd", @"-f", @"qcow2",
+                             [@"if=" stringByAppendingString:[mXP.URL URLByAppendingPathComponent:@"Disks/System.qcow2"].path],
+                             [@"of=" stringByAppendingString:xpHead.path],
+                             @"bs=512", [NSString stringWithFormat:@"count=%u", lay32.fat2LBA + 1U]];
+        EXPECT([ddHead launchAndReturnError:&merr], "launch qemu-img dd on WinXP FAT32 head");
+        [ddHead waitUntilExit];
+        EXPECT(ddHead.terminationStatus == 0, "qemu-img dd on WinXP FAT32 head succeeded");
+        NSURL *expectedSeedURL = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"expected_xp_seed.raw"]];
+        EXPECT(VIMWindowsWriteAlignedFAT32SeedImage(32, expectedSeedURL, &merr), "build reference FAT32 seed");
+        NSData *xpHeadData = [NSData dataWithContentsOfURL:xpHead];
+        NSData *expectedSeedData = [NSData dataWithContentsOfURL:expectedSeedURL];
+        EXPECT(xpHeadData != nil && expectedSeedData != nil && [xpHeadData isEqualToData:expectedSeedData],
+               "WinXP QCOW2 head sectors match VIMWindowsWriteAlignedFAT32SeedImage(32) byte-for-byte");
+
         NSTask *ddW7 = [NSTask new];
         ddW7.executableURL = qemuImgURL;
         ddW7.arguments = @[@"dd", @"-f", @"qcow2",

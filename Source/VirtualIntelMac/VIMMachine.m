@@ -2037,21 +2037,16 @@ static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable ol
     NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
     if(ok) {
         if(VIMWindowsRequiresPrealignedMBR(guest,seed)) {
-            NSData *mbrData=VIMWindowsBuildAlignedMBRData(diskGiB);
-            if(!mbrData) {
-                ok=Fail(error,VIMLocalized(@"creation.windows-invalid-parameters", @"Choose a supported Windows version, a valid name, and a disk size from 8 to 2048 GB."));
-            } else {
-                NSURL *mbrFile=[stage URLByAppendingPathComponent:@"Disks/.mbr.raw"];
-                ok=[mbrData writeToURL:mbrFile options:NSDataWritingAtomic error:error];
-                if(ok) {
-                    ok=Run(qemuImage,@[@"convert",@"-f",@"raw",@"-O",@"qcow2",mbrFile.path,disk.path],
-                           [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
-                }
-                [fm removeItemAtURL:mbrFile error:nil];
-                if(ok) {
-                    ok=Run(qemuImage,@[@"resize",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
-                           [stage URLByAppendingPathComponent:@"Logs/ResizeDisk.log"],error);
-                }
+            NSURL *seedFile=[stage URLByAppendingPathComponent:@"Disks/.mbr.raw"];
+            ok=VIMWindowsWriteAlignedFAT32SeedImage(diskGiB,seedFile,error);
+            if(ok) {
+                ok=Run(qemuImage,@[@"convert",@"-f",@"raw",@"-O",@"qcow2",seedFile.path,disk.path],
+                       [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
+            }
+            [fm removeItemAtURL:seedFile error:nil];
+            if(ok) {
+                ok=Run(qemuImage,@[@"resize",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
+                       [stage URLByAppendingPathComponent:@"Logs/ResizeDisk.log"],error);
             }
         } else {
             ok=Run(qemuImage,@[@"create",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
