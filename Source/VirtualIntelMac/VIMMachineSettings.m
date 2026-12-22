@@ -1157,9 +1157,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             vramPopup.target=self;vramPopup.action=@selector(windowsVRAMChanged:);
             NSString *vramHintText=!winCaps.is64Bit
                 ?VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.")
-                :(maxVRAM>=8192
-                    ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games.")
-                    :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed; takes effect after restart. 4 GB recommended for 3D games."));
+                :(maxVRAM<=2048
+                    ?VIMLocalized(@"settings.vram.hint-vista", @"Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility.")
+                    :(maxVRAM>=8192
+                        ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games.")
+                        :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed; takes effect after restart. 4 GB recommended for 3D games.")));
             NSTextField *vramHint=VIMText(vramHintText,NO);
             vramHint.font=[NSFont systemFontOfSize:11];
             vramHint.textColor=NSColor.secondaryLabelColor;

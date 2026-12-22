@@ -361,23 +361,35 @@ def host_physical_memory_mib() -> int:
     return 8192
 
 
-def max_vram_mib(arch: str, host_memory_mib: Optional[int] = None) -> int:
+BUILD_WIN7_HIGH_VRAM = 7000  # Vista WDDM 1.0 WinSAT wraps at 4 GiB (0x1_0000_0000); cap < 7000 to 2048 MiB
+
+
+def max_vram_mib(arch: str, host_memory_mib: Optional[int] = None, build: Optional[int] = None) -> int:
     """Compute maximum Windows Neptune VRAM (MiB), isomorphic to VIMWindowsMaxVRAMMiBForHostMemory."""
     if arch.strip().lower() != "x64":
+        return 2048
+    if build is not None and int(build) < BUILD_WIN7_HIGH_VRAM:
         return 2048
     host_mib = host_physical_memory_mib() if host_memory_mib is None else int(host_memory_mib)
     return 4096 if host_mib <= 8192 else 8192
 
 
-def default_vram_mib(arch: str, host_memory_mib: Optional[int] = None) -> int:
+def default_vram_mib(arch: str, host_memory_mib: Optional[int] = None, build: Optional[int] = None) -> int:
     """Compute default Windows Neptune VRAM (MiB), isomorphic to VIMWindowsDefaultVRAMMiBForHostMemory."""
     if arch.strip().lower() != "x64":
+        return 2048
+    if build is not None and int(build) < BUILD_WIN7_HIGH_VRAM:
         return 2048
     host_mib = host_physical_memory_mib() if host_memory_mib is None else int(host_memory_mib)
     return 2048 if host_mib <= 8192 else 4096
 
 
-def validate_vram_mib(arch: str, vram_mib: int, host_memory_mib: Optional[int] = None) -> None:
+def validate_vram_mib(
+    arch: str,
+    vram_mib: int,
+    host_memory_mib: Optional[int] = None,
+    build: Optional[int] = None,
+) -> None:
     if vram_mib not in VALID_VRAM_MIBS:
         raise ValueError(f"WindowsVRAMMiB ({vram_mib}) must be one of {', '.join(str(v) for v in VALID_VRAM_MIBS)}")
     if arch.strip().lower() != "x64" and vram_mib > 2048:
@@ -385,7 +397,13 @@ def validate_vram_mib(arch: str, vram_mib: int, host_memory_mib: Optional[int] =
             f"32-bit x86 Windows requires WindowsVRAMMiB == 2048 MiB (got {vram_mib} MiB; "
             "4/8 GB BAR4 exceeds 32-bit physical address space)."
         )
-    max_mib = max_vram_mib(arch, host_memory_mib)
+    if build is not None and int(build) < BUILD_WIN7_HIGH_VRAM and vram_mib > 2048:
+        raise ValueError(
+            f"Windows build {int(build)} (< {BUILD_WIN7_HIGH_VRAM}, Vista/earlier) requires "
+            f"WindowsVRAMMiB == 2048 MiB (got {vram_mib} MiB; Vista WinSAT wraps at 4 GiB VRAM "
+            "and disables Aero Glass)."
+        )
+    max_mib = max_vram_mib(arch, host_memory_mib, build=build)
     if vram_mib > max_mib:
         host_mib = host_physical_memory_mib() if host_memory_mib is None else int(host_memory_mib)
         raise ValueError(
@@ -486,7 +504,7 @@ def default_hardware_profile(
     retina_enabled = caps.supports_200_hidpi
     auto_display_scaling = retina_enabled
     display_mode = "space" if retina_enabled else "scaled"
-    vram_mib = default_vram_mib(a, host_memory_mib)
+    vram_mib = default_vram_mib(a, host_memory_mib, build=b)
     firmware_source = "ovmf-x64" if (caps.supports_ovmf64 and has_efi_boot_x64) else "seabios"
     tpm_enabled = default_tpm_enabled(caps, firmware_source)
 
@@ -3316,8 +3334,12 @@ def create_vm_from_args(
 
     vram_override = getattr(args, "vram_mib", None)
     host_mem_mib = host_physical_memory_mib()
-    vram_mib = int(vram_override) if vram_override is not None else default_vram_mib(arch, host_mem_mib)
-    validate_vram_mib(arch, vram_mib, host_mem_mib)
+    vram_mib = (
+        int(vram_override)
+        if vram_override is not None
+        else default_vram_mib(arch, host_mem_mib, build=base_prof.nt_version.build)
+    )
+    validate_vram_mib(arch, vram_mib, host_mem_mib, build=base_prof.nt_version.build)
 
     shared_folder_backend = getattr(args, "shared_folder_backend", None) or "auto"
     if shared_folder_backend not in VALID_SHARED_FOLDER_BACKENDS:

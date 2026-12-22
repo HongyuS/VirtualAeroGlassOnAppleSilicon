@@ -638,7 +638,16 @@ int main(int argc, const char *argv[]) {
             EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86", @"MemoryMiB": @3072, @"WindowsVRAMMiB": @8192}, hm) == 2048, "x86 effective VRAM locked at 2048");
             EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @4096}, hm) == 2048, "Win10 x86 effective VRAM locked at 2048");
 
-            // 64-bit max & default depend ONLY on host physical RAM (NOT guest MemoryMiB!).
+            // Windows Vista and earlier (build < 7000) cap at 2048 MiB even on 64-bit / 64 GB host
+            // because Vista WDDM 1.0 WinSAT wraps at 4096 MiB (0x1_0000_0000) and disables Aero Glass.
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64"}, hm) == 2048, "Vista x64 max VRAM capped at 2048");
+            EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64"}, hm) == 2048, "Vista x64 default VRAM capped at 2048");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @4096}, hm) == 2048, "Vista x64 explicit 4096 VRAM clamped to 2048");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @8192}, hm) == 2048, "Vista x64 explicit 8192 VRAM clamped to 2048");
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"winxp", @{@"GuestArch": @"x64", @"GuestBuild": @"3790"}, hm) == 2048, "XP x64 max VRAM capped at 2048");
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"GuestBuild": @"7000"}, hm) == expMax64, "Win7 Beta 7000 x64 unlocks high VRAM");
+
+            // 64-bit Win7+ max & default depend ONLY on host physical RAM (NOT guest MemoryMiB!).
             EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, hm) == expMax64, "x64 max VRAM matches host RAM tier");
             EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64"}, hm) == expMax64, "Win10 x64 max VRAM matches host RAM tier");
             EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, hm) == expDef64, "x64 4G guest RAM default VRAM follows host RAM");

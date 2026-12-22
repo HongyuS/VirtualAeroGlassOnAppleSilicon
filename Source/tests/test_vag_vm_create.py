@@ -287,7 +287,7 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                 self.assertEqual(pl["DisplayRefreshRate"], exp_hz)
                 self.assertEqual(pl["WindowsGPU"], exp_gpu)
                 self.assertEqual(pl["SharedFolderBackend"], "auto")
-                exp_vram = cli.default_vram_mib(arch)
+                exp_vram = cli.default_vram_mib(arch, build=prof.nt_version.build)
                 self.assertEqual(pl["WindowsVRAMMiB"], exp_vram)
                 self.assertEqual(prof.capabilities.has_virtiofs, prof.nt_version.build >= 7601)
                 self.assertTrue(pl["ClipboardEnabled"])
@@ -324,6 +324,16 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                 if arch == "x86":
                     with self.assertRaises(ValueError):
                         cli.validate_vram_mib(arch, 4096, host_mib)
+                # Windows Vista and earlier (build < 7000) strictly cap at 2048 MiB even on 64-bit high-RAM hosts.
+                p_vista = cli.default_hardware_profile("vista", arch, "6.0.6002", host_memory_mib=host_mib)
+                self.assertEqual(p_vista.vram_mib, 2048)
+                self.assertEqual(cli.default_vram_mib(arch, host_mib, build=6002), 2048)
+                self.assertEqual(cli.max_vram_mib(arch, host_mib, build=6002), 2048)
+                cli.validate_vram_mib(arch, 2048, host_mib, build=6002)
+                with self.assertRaises(ValueError):
+                    cli.validate_vram_mib(arch, 4096, host_mib, build=6002)
+                with self.assertRaises(ValueError):
+                    cli.validate_vram_mib(arch, 8192, host_mib, build=6002)
 
 
 class TestSyntheticISOFallbacksAIOAndWin11(unittest.TestCase):

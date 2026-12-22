@@ -34925,6 +34925,24 @@
         }
       }
     },
+    "settings.vram.hint-vista" : {
+      "comment" : "VIMMachineSettings.m / VIMNewMachineWindow.m: Windows Vista 2 GB VRAM cap hint",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Vista 为保证 Aero 毛玻璃兼容，显存上限为 2 GB。"
+          }
+        }
+      }
+    },
     "settings.vram.hint-x64" : {
       "comment" : "VIMMachineSettings.m: 64-bit Windows VRAM hint",
       "extractionState" : "manual",

@@ -41,6 +41,7 @@ static const NSUInteger VIMWindowsBuildXPRTM = 2600;
 static const NSUInteger VIMWindowsBuildLonghornPostResetAHCI = 5219; // msahci.sys, e1g60, HPET, Q35-safe acpi.sys
 static const NSUInteger VIMWindowsBuildVistaRTM = 6000;              // WDDM 1.0+, safe Hyper-V enlightenments
 static const NSUInteger VIMWindowsBuildWin7HDA = 6500;               // Reliable inbox HDA + MSI
+static const NSUInteger VIMWindowsBuildWin7HighVRAM = 7000;          // 64-bit WinSAT supports >= 4 GiB VRAM (Vista < 7000 wraps at 4 GiB)
 static const NSUInteger VIMWindowsBuildWin7RTM = 7600;               // Win7 Hyper-V baseline (no AVX/XSAVE)
 static const NSUInteger VIMWindowsBuildWin7SP1 = 7601;               // Kernel XSAVE/AVX support
 static const NSUInteger VIMWindowsBuildWin8HV = 8100;                // Hyper-V synic/stimer/runtime
@@ -839,29 +840,32 @@ static inline NSUInteger VIMWindowsHostPhysicalMemoryMiB(void) {
 /// configuration and host physical memory:
 /// - All 32-bit x86 guests are strictly locked to 2048 MiB (`hostmem=2G`) because
 ///   32-bit `viogpu3d.sys` cannot address >= 4 GiB BAR4 (`0xFFFFFFFF` unaligned trap).
-/// - 64-bit guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) cap at 4096 MiB
+/// - Windows Vista and earlier (`build < 7000`) are capped at 2048 MiB because
+///   Vista WDDM 1.0 `WinSAT.exe` fails/wraps on `4096 MiB` (`0x1_0000_0000`),
+///   permanently disabling Aero Glass.
+/// - 64-bit Windows 7+ guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) cap at 4096 MiB
 ///   (never offer or allocate 8 GiB VRAM on an 8 GiB Mac).
-/// - 64-bit guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) cap at 8192 MiB.
+/// - 64-bit Windows 7+ guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) cap at 8192 MiB.
 static inline NSUInteger VIMWindowsMaxVRAMMiBForHostMemory(NSString * _Nullable guest,
                                                            NSDictionary * _Nullable config,
                                                            NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
-    if (!caps.is64Bit) {
+    if (!caps.is64Bit || !VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin7HighVRAM)) {
         return 2048;
     }
     return (hostMemoryMiB <= 8192) ? 4096 : 8192;
 }
 
-/// Default Windows Neptune VRAM (MiB) derived from guest architecture and host
-/// physical memory (independent of guest RAM):
-/// - All 32-bit x86 guests are strictly locked to 2048 MiB (`hostmem=2G`).
-/// - 64-bit guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) default to 2048 MiB.
-/// - 64-bit guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) default to 4096 MiB.
+/// Default Windows Neptune VRAM (MiB) derived from guest architecture, build,
+/// and host physical memory (independent of guest RAM):
+/// - All 32-bit x86 guests and Windows Vista / earlier (`build < 7000`) default to 2048 MiB.
+/// - 64-bit Windows 7+ guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) default to 2048 MiB.
+/// - 64-bit Windows 7+ guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) default to 4096 MiB.
 static inline NSUInteger VIMWindowsDefaultVRAMMiBForHostMemory(NSString * _Nullable guest,
                                                                NSDictionary * _Nullable config,
                                                                NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
-    if (!caps.is64Bit) {
+    if (!caps.is64Bit || !VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin7HighVRAM)) {
         return 2048;
     }
     return (hostMemoryMiB <= 8192) ? 2048 : 4096;
