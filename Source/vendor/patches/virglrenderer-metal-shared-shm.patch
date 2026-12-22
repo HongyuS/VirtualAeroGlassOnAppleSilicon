@@ -45,6 +45,31 @@ index 58b116c..070a4b8 100644
  
     posix_spawn_file_actions_t file_actions;
     if (posix_spawn_file_actions_init(&file_actions) != 0) {
+diff --git a/src/meson.build b/src/meson.build
+index d79cf2b..2a42199 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -301,11 +301,20 @@ if with_host_windows
+   virgl_sources += ['mman_win32.c']
+ endif
+ 
++virgl_c_args = []
++if with_neptune
++   # On Apple Clang AArch64 the machine outliner is enabled even at -O3 and
++   # splits the generated COM dispatch loops and handle-lookup probes into
++   # dozens of tiny OUTLINED_FUNCTION stubs executed per handle argument.
++   virgl_c_args += cc.get_supported_arguments(['-mno-outline'])
++endif
++
+ libvirgl = static_library(
+    'virgl',
+    virgl_sources,
+    include_directories: [inc_gallium, inc_configuration, 'venus', 'drm', 'neptune'],
+    dependencies : [virgl_depends, drm_uapi_dep],
++   c_args : virgl_c_args,
+    objc_args : ['-fno-objc-arc'],
+ )
+ 
 diff --git a/src/neptune/neptune-protocol/npt_protocol_transport.h b/src/neptune/neptune-protocol/npt_protocol_transport.h
 index 4a3200c..86600a2 100644
 --- a/src/neptune/neptune-protocol/npt_protocol_transport.h
@@ -96,10 +121,37 @@ index f098cb0..8a5fb7c 100644
  
  /* uint16_t (not enum) so the protocol generator can emit new tags
 diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
-index eec0f73..72906cd 100644
+index eec0f73..6f3374b 100644
 --- a/src/neptune/npt_context.c
 +++ b/src/neptune/npt_context.c
-@@ -94,18 +94,109 @@ npt_context_free_detached_resource(struct npt_resource *res)
+@@ -43,12 +43,23 @@ equal_uint32(const void *a, const void *b)
+    return *(const uint32_t *)a == *(const uint32_t *)b;
+ }
+ 
+-/* Pointer-based IDs share low zero-bits on aligned objects; XXH32
+- * spreads them uniformly. */
++/* Pointer-based IDs share low zero-bits and fixed heap strides;
++ * splitmix64 spreads aligned pointers and sequential counters uniformly
++ * without byte-loop hashing overhead. */
++static inline uint64_t
++npt_mix_u64(uint64_t v)
++{
++   v ^= v >> 33;
++   v *= 0xff51afd7ed558ccdull;
++   v ^= v >> 33;
++   v *= 0xc4ceb9fe1a85ec53ull;
++   return v ^ (v >> 33);
++}
++
+ static uint32_t
+ hash_uint64(const void *key)
+ {
+-   return XXH32(key, sizeof(uint64_t), 0);
++   return (uint32_t)npt_mix_u64(*(const uint64_t *)key);
+ }
+ 
+ static bool
+@@ -94,18 +105,109 @@ npt_context_free_detached_resource(struct npt_resource *res)
     npt_resource_free(res);
  }
  
@@ -212,7 +264,7 @@ index eec0f73..72906cd 100644
  
     return res;
  }
-@@ -113,12 +204,13 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
+@@ -113,12 +215,13 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
  void
  npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res)
  {
@@ -228,7 +280,102 @@ index eec0f73..72906cd 100644
  
     if (free_now) {
        npt_log("last pin on destroyed res %u dropped; completing deferred "
-@@ -373,13 +465,14 @@ npt_context_register_object(struct npt_context *ctx,
+@@ -307,15 +410,77 @@ npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
+    return false;
+ }
+ 
++static_assert(NPT_OBJECT_TYPE_COUNT <= UINT16_MAX,
++              "npt_object_type must fit uint16_t cache slots");
++static_assert(NPT_CS_LOOKUP_CACHE_SETS <= 0x10000u,
++              "lookup cache set index must fit 16-bit inv_ring slot");
++
++static once_flag npt_type_compat_once = ONCE_FLAG_INIT;
++static uint64_t npt_type_compat_bits[NPT_OBJECT_TYPE_COUNT]
++                                    [(NPT_OBJECT_TYPE_COUNT + 63u) / 64u];
++static uint64_t npt_type_derives_bits[NPT_OBJECT_TYPE_COUNT]
++                                     [(NPT_OBJECT_TYPE_COUNT + 63u) / 64u];
++
++static void
++npt_type_compat_init(void)
++{
++   for (uint32_t a = 0; a < NPT_OBJECT_TYPE_COUNT; a++) {
++      for (uint32_t b = 0; b < NPT_OBJECT_TYPE_COUNT; b++) {
++         const bool derives =
++            (a == b) ||
++            npt_object_type_has_ancestor((npt_object_type)a,
++                                         (npt_object_type)b);
++         const bool ok =
++            derives ||
++            (a == NPT_OBJECT_TYPE_IUNKNOWN) ||
++            (b == NPT_OBJECT_TYPE_IUNKNOWN) ||
++            npt_object_type_has_ancestor((npt_object_type)b,
++                                         (npt_object_type)a);
++         if (derives)
++            npt_type_derives_bits[a][b >> 6] |= (1ull << (b & 63u));
++         if (ok)
++            npt_type_compat_bits[a][b >> 6] |= (1ull << (b & 63u));
++      }
++   }
++}
++
++static inline bool
++npt_object_type_is_compatible_fast(npt_object_type actual,
++                                   npt_object_type expected)
++{
++   if (likely(actual == expected))
++      return true;
++   if (unlikely(actual >= NPT_OBJECT_TYPE_COUNT ||
++                expected >= NPT_OBJECT_TYPE_COUNT))
++      return false;
++   return (npt_type_compat_bits[actual][expected >> 6] &
++           (1ull << (expected & 63u))) != 0;
++}
++
+ static inline uint32_t
+-npt_lookup_cache_slot(uint64_t id)
++npt_lookup_cache_set(uint64_t id)
++{
++   /* Fold upper pointer bits down and take the top bits of a 64-bit
++    * Fibonacci product: breaks constant Windows heap strides (0x40,
++    * 0x100, 0x1000, 0x1000000) and sequential handles in 3 ops. */
++   const uint64_t h = (id ^ (id >> 29)) * 0x9e3779b97f4a7c15ull;
++   return (uint32_t)(h >> (64u - NPT_CS_LOOKUP_CACHE_BITS));
++}
++
++/* Caller holds object_mutex (single writer).  Records the affected set in
++ * object_inv_ring before release-publishing the next epoch so decoders can
++ * selectively invalidate only that set without per-lookup atomics. */
++static inline void
++npt_context_bump_object_epoch_locked(struct npt_context *ctx, uint64_t id)
+ {
+-   /* ids are COM pointers (16-byte aligned) or small monotonic guest
+-    * counters.  Fibonacci hashing: the multiply mixes every input bit into
+-    * the top bits, so aligned pointers and consecutive counters both spread
+-    * evenly across the slots. */
+-   return (uint32_t)((id * 0x9E3779B97F4A7C15ull) >>
+-                     (64u - NPT_CS_LOOKUP_CACHE_BITS));
++   const uint32_t set = npt_lookup_cache_set(id);
++   const uint64_t next_ep =
++      atomic_load_explicit(&ctx->object_epoch, memory_order_relaxed) + 1u;
++   atomic_store_explicit(
++      &ctx->object_inv_ring[next_ep & (NPT_OBJECT_INV_RING_SIZE - 1u)],
++      ((next_ep & 0xffffffffffffull) << 16) | (uint64_t)set,
++      memory_order_relaxed);
++   atomic_store_explicit(&ctx->object_epoch, next_ep, memory_order_release);
+ }
+ 
+ /* Caller holds object_mutex.  Raises an entry's type to `type` when
+@@ -330,8 +495,7 @@ npt_object_upgrade_type_locked(struct npt_context *ctx, struct npt_object *e,
+    if (e->type == NPT_OBJECT_TYPE_IUNKNOWN ||
+        npt_object_type_has_ancestor(type, e->type)) {
+       e->type = type;
+-      atomic_fetch_add_explicit(&ctx->object_gen[npt_lookup_cache_slot(e->id)],
+-                                1, memory_order_release);
++      npt_context_bump_object_epoch_locked(ctx, e->id);
+    } else if (type != NPT_OBJECT_TYPE_IUNKNOWN &&
+               !npt_object_type_has_ancestor(e->type, type)) {
+       npt_log("object table: id 0x%016" PRIx64
+@@ -373,13 +537,14 @@ npt_context_register_object(struct npt_context *ctx,
  
     void *identity = npt_object_identity_of(obj);
  
@@ -245,7 +392,7 @@ index eec0f73..72906cd 100644
  }
  
  /* Caller holds object_mutex.  The id already registered for `ident`'s
-@@ -441,7 +534,8 @@ npt_context_register_canonical_as(struct npt_context *ctx,
+@@ -441,7 +606,8 @@ npt_context_register_canonical_as(struct npt_context *ctx,
     if (!identity)
        identity = npt_object_identity_of(obj);
  
@@ -255,7 +402,7 @@ index eec0f73..72906cd 100644
     struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
     struct npt_object *e = entry ? entry->data : NULL;
     if (e) {
-@@ -473,7 +567,7 @@ npt_context_register_canonical_as(struct npt_context *ctx,
+@@ -473,7 +639,7 @@ npt_context_register_canonical_as(struct npt_context *ctx,
        ref->primary_id = npt_identity_primary_locked(ctx, e);
        ref->type = (uint32_t)e->type;
     }
@@ -264,7 +411,7 @@ index eec0f73..72906cd 100644
  
     if (drop)
        npt_com_release(drop);
-@@ -498,9 +592,10 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
+@@ -498,9 +664,10 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
     /* An id already in the table has its own outcome: in particular a
      * Create handed to a worker (npt_context_create_async) registers the
      * id first and reports a failure itself. */
@@ -277,7 +424,7 @@ index eec0f73..72906cd 100644
        return;
     }
     struct npt_object *e = calloc(1, sizeof(*e));
-@@ -510,7 +605,7 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
+@@ -510,7 +677,7 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
        if (ctx->object_waiters)
           cnd_broadcast(&ctx->object_cond);
     }
@@ -286,7 +433,7 @@ index eec0f73..72906cd 100644
     npt_log("object table: Create for id 0x%016" PRIx64 " failed on the "
             "host; its calls will be dropped", id);
  }
-@@ -524,7 +619,8 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+@@ -524,7 +691,8 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
     const bool failed = !obj;
     void *identity = obj ? npt_object_identity_of(obj) : NULL;
  
@@ -296,7 +443,7 @@ index eec0f73..72906cd 100644
     struct hash_entry *entry =
        _mesa_hash_table_search(ctx->object_table, &job->guest_id);
     /* Every path that removes an id settles it first, so the entry is
-@@ -542,7 +638,7 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+@@ -542,7 +710,7 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
     }
     if (ctx->object_waiters)
        cnd_broadcast(&ctx->object_cond);
@@ -305,7 +452,7 @@ index eec0f73..72906cd 100644
  
     if (obj)
        npt_com_release(obj);
-@@ -557,22 +653,29 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+@@ -557,22 +725,29 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
   * (a use is waiting, so it jumps the queue), otherwise wait for the
   * worker.  Returns the entry for the same id, now settled. */
  static struct npt_object *
@@ -338,7 +485,7 @@ index eec0f73..72906cd 100644
        struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
        e = entry ? entry->data : NULL;
     }
-@@ -617,10 +720,11 @@ npt_context_create_async(struct npt_context *ctx,
+@@ -617,10 +792,11 @@ npt_context_create_async(struct npt_context *ctx,
     if (!job->guest_id || !ctx->object_table)
        return false;
  
@@ -352,7 +499,7 @@ index eec0f73..72906cd 100644
        return false;
     }
     while (ctx->async_create.thread_count < NPT_ASYNC_CREATE_THREADS) {
-@@ -632,7 +736,7 @@ npt_context_create_async(struct npt_context *ctx,
+@@ -632,7 +808,7 @@ npt_context_create_async(struct npt_context *ctx,
     struct npt_object *e = ctx->async_create.thread_count ?
                            calloc(1, sizeof(*e)) : NULL;
     if (!e) {
@@ -361,7 +508,7 @@ index eec0f73..72906cd 100644
        return false;
     }
     e->id = job->guest_id;
-@@ -645,7 +749,7 @@ npt_context_create_async(struct npt_context *ctx,
+@@ -645,7 +821,7 @@ npt_context_create_async(struct npt_context *ctx,
     cnd_signal(&ctx->async_create.cond);
     if (ctx->object_waiters)
        cnd_broadcast(&ctx->object_cond);
@@ -370,7 +517,7 @@ index eec0f73..72906cd 100644
     return true;
  }
  
-@@ -675,7 +779,8 @@ npt_async_create_fini(struct npt_context *ctx)
+@@ -675,7 +851,8 @@ npt_async_create_fini(struct npt_context *ctx)
   * and will be decoded unless that ring is wedged.  Returns the entry,
   * or NULL after the timeout / on fatal. */
  static struct npt_object *
@@ -380,7 +527,7 @@ index eec0f73..72906cd 100644
  {
     const uint64_t slice_ns = 10ull * 1000 * 1000;
     /* Longer than any legitimate cross-ring lag by orders of magnitude,
-@@ -685,6 +790,7 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
+@@ -685,6 +862,7 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
     const uint64_t give_up_ns = 1000ull * 1000 * 1000;
     uint64_t waited_ns = 0;
     const struct npt_ring *self = npt_ring_current();
@@ -388,7 +535,7 @@ index eec0f73..72906cd 100644
  
     ctx->object_waiters++;
     for (;;) {
-@@ -701,7 +807,9 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
+@@ -701,7 +879,9 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
                   waited_ns / 1000000);
           return NULL;
        }
@@ -398,7 +545,20 @@ index eec0f73..72906cd 100644
        waited_ns += slice_ns;
     }
  }
-@@ -727,11 +835,12 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+@@ -715,10 +895,9 @@ npt_context_unregister_locked(struct npt_context *ctx, struct hash_entry *entry)
+    npt_identity_remove_locked(ctx, e);
+    free(e);
+    _mesa_hash_table_remove(ctx->object_table, entry);
+-   /* Invalidate this id's slot in every decoder's lookup cache before
++   /* Invalidate this id's set in every decoder's lookup cache before
+     * the id can be reused by a new object. */
+-   atomic_fetch_add_explicit(&ctx->object_gen[npt_lookup_cache_slot(id)],
+-                             1, memory_order_release);
++   npt_context_bump_object_epoch_locked(ctx, id);
+ }
+ 
+ void
+@@ -727,11 +906,12 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
     if (!id || !ctx || !ctx->object_table)
        return;
  
@@ -413,7 +573,39 @@ index eec0f73..72906cd 100644
  }
  
  /* Accept on exact match, downcast (registered is a descendant of
-@@ -763,16 +872,17 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
+@@ -741,17 +921,24 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+  * in the chain.  D3D/DXGI single-inheritance ABI places the derived
+  * vtable at the same physical pointer as the base, so dispatch is
+  * still well defined; unrelated chains still fail. */
+-static bool
++bool
+ npt_object_type_is_compatible(npt_object_type actual,
+                               npt_object_type expected)
+ {
+-   if (actual == expected)
+-      return true;
+-   if (expected == NPT_OBJECT_TYPE_IUNKNOWN ||
+-       actual == NPT_OBJECT_TYPE_IUNKNOWN)
++   return npt_object_type_is_compatible_fast(actual, expected);
++}
++
++bool
++npt_object_type_derives_from(npt_object_type actual,
++                             npt_object_type base)
++{
++   if (likely(actual == base))
+       return true;
+-   return npt_object_type_has_ancestor(actual, expected) ||
+-          npt_object_type_has_ancestor(expected, actual);
++   if (unlikely(actual >= NPT_OBJECT_TYPE_COUNT ||
++                base >= NPT_OBJECT_TYPE_COUNT))
++      return false;
++   return (npt_type_derives_bits[actual][base >> 6] &
++           (1ull << (base & 63u))) != 0;
+ }
+ 
+ /* Callers pick an API family with this for an id that is legitimately
+@@ -763,94 +950,265 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
  {
     if (!id)
        return false;
@@ -423,11 +615,20 @@ index eec0f73..72906cd 100644
     const struct hash_entry *entry =
        _mesa_hash_table_search(ctx->object_table, &id);
     struct npt_object *obj = entry ? entry->data : NULL;
-    if (!obj && npt_ring_current())
+-   if (!obj && npt_ring_current())
 -      obj = npt_context_await_object_locked(ctx, id);
 -   obj = npt_context_settle_locked(ctx, obj);
-+      obj = npt_context_await_object_locked(ctx, id, &ls);
-+   obj = npt_context_settle_locked(ctx, obj, &ls);
++   if (!obj && npt_ring_current()) {
++      npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
++      npt_ring_flush_pending_head(npt_ring_current());
++      npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
++      entry = _mesa_hash_table_search(ctx->object_table, &id);
++      obj = entry ? entry->data : NULL;
++      if (!obj)
++         obj = npt_context_await_object_locked(ctx, id, &ls);
++   }
++   if (unlikely(obj && obj->pending))
++      obj = npt_context_settle_locked(ctx, obj, &ls);
     const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
     const bool present = obj && obj->host_ptr;
 -   mtx_unlock(&ctx->object_mutex);
@@ -435,58 +636,377 @@ index eec0f73..72906cd 100644
     return present && npt_object_type_is_compatible(actual, want);
  }
  
-@@ -807,7 +917,7 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
-                  npt_object_type_is_compatible((npt_object_type)ce->type,
-                                                expected))) {
-          if (npt_profile_enabled())
++static void NPT_COLD_NOINLINE
++npt_cs_decoder_sync_epoch_slow(struct npt_context *ctx,
++                               struct npt_cs_decoder *dec,
++                               uint64_t cur_ep)
++{
++   /* Freshly initialized decoder has an empty cache (all sets have gen=0 !=
++    * local_gen=1 and self_cache.id=0), so just adopt cur_ep immediately. */
++   if (dec->cache_epoch == 0) {
++      dec->cache_epoch = cur_ep;
++      return;
++   }
+ 
+-/* On a non-permissive failure of a nonzero id, sets *miss and leaves
+- * the error policy to the caller: npt_context_lookup_object goes
+- * decoder-fatal, npt_cs_handle_lookup records a decoder-private miss
+- * the generated dispatch may absorb. */
+-static void *
+-npt_context_lookup_object_impl(struct npt_context *ctx,
++   const uint64_t delta = cur_ep - dec->cache_epoch;
++   if (delta <= NPT_OBJECT_INV_RING_SIZE) {
++      for (uint64_t e = dec->cache_epoch + 1u; e <= cur_ep; e++) {
++         const uint64_t slot = atomic_load_explicit(
++            &ctx->object_inv_ring[e & (NPT_OBJECT_INV_RING_SIZE - 1u)],
++            memory_order_relaxed);
++         if (unlikely((slot >> 16) != (e & 0xffffffffffffull)))
++            goto full_wipe;
++         const uint32_t bad_set = (uint32_t)(slot & 0xffffu);
++         if (likely(bad_set < NPT_CS_LOOKUP_CACHE_SETS)) {
++            dec->lookup_cache[bad_set].gen = 0;
++            if (dec->self_cache.set == bad_set)
++               dec->self_cache.id = 0;
++         }
++      }
++      dec->cache_epoch = cur_ep;
++      return;
++   }
++
++full_wipe:
++   dec->self_cache.id = 0;
++   dec->local_gen++;
++   if (unlikely(dec->local_gen == 0)) {
++      memset(dec->lookup_cache, 0,
++             NPT_CS_LOOKUP_CACHE_SETS * sizeof(*dec->lookup_cache));
++      dec->local_gen = 1;
++   }
++   dec->cache_epoch =
++      atomic_load_explicit(&ctx->object_epoch, memory_order_acquire);
++}
++
++static inline void
++npt_cs_decoder_sync_epoch(struct npt_context *ctx, struct npt_cs_decoder *dec)
++{
++   const uint64_t cur_ep =
++      atomic_load_explicit(&ctx->object_epoch, memory_order_acquire);
++   if (unlikely(cur_ep != dec->cache_epoch))
++      npt_cs_decoder_sync_epoch_slow(ctx, dec, cur_ep);
++}
++
++static inline void
++npt_lookup_cache_update_self(struct npt_cs_decoder *dec, uint64_t id,
++                             void *host_ptr, uint32_t set,
++                             npt_object_type actual, npt_object_type compat)
++{
++   struct npt_cs_lookup_mru *sc = &dec->self_cache;
++   sc->id = id;
++   sc->host_ptr = host_ptr;
++   sc->set = set;
++   sc->type = (uint16_t)actual;
++   sc->compat = (uint16_t)compat;
++}
++
++static void * NPT_COLD_NOINLINE
++npt_lookup_hit_profiled(void *host_ptr)
++{
++   npt_profile_record_lookup(npt_profile_current_ring(), 0, false, 0);
++   return host_ptr;
++}
++
++/* Lock-free, atomic-free per-decoder cache probe.  Caller has already synced
++ * dec->cache_epoch against ctx->object_epoch (at command entry).  Returns the
++ * host COM pointer on a validated cache hit, or NULL to fall through to
++ * npt_context_lookup_object_slow. */
++static NPT_ALWAYS_INLINE void *
++npt_lookup_cache_probe(struct npt_cs_decoder *dec,
++                       uint64_t id,
++                       npt_object_type expected,
++                       npt_object_type *out_type)
++{
++   /* Fast path 0: 1-slot MRU for repeated command target (`_self` /
++    * `context_id`). */
++   struct npt_cs_lookup_mru *sc = &dec->self_cache;
++   if (likely(sc->id == id &&
++              (sc->type == expected || sc->compat == expected ||
++               expected == NPT_OBJECT_TYPE_IUNKNOWN))) {
++      if (out_type)
++         *out_type = (npt_object_type)sc->type;
++      return sc->host_ptr;
++   }
++
++   /* Fast path 1: 4-way set-associative L1D-resident per-decoder cache. */
++   const uint32_t set = npt_lookup_cache_set(id);
++   struct npt_cs_lookup_set *s = &dec->lookup_cache[set];
++   if (likely(s->gen == dec->local_gen)) {
++      for (uint32_t w = 0; w < NPT_CS_LOOKUP_CACHE_WAYS; w++) {
++         if (s->id[w] == id) {
++            const npt_object_type actual = (npt_object_type)s->type[w];
++            if (likely(actual == expected || s->compat[w] == expected ||
++                       expected == NPT_OBJECT_TYPE_IUNKNOWN)) {
++               if (out_type)
++                  *out_type = actual;
++               if (id == dec->cur_cmd_object_id)
++                  npt_lookup_cache_update_self(
++                     dec, id, s->host_ptr[w], set, actual,
++                     expected == NPT_OBJECT_TYPE_IUNKNOWN
++                        ? (npt_object_type)s->compat[w] : expected);
++               return s->host_ptr[w];
++            }
++            if (npt_object_type_is_compatible_fast(actual, expected)) {
++               s->compat[w] = (uint16_t)expected;
++               if (out_type)
++                  *out_type = actual;
++               if (id == dec->cur_cmd_object_id)
++                  npt_lookup_cache_update_self(dec, id, s->host_ptr[w], set,
++                                               actual, expected);
++               return s->host_ptr[w];
++            }
++            /* Registered type incompatible with expected: fall through to
++             * slow path for uniform miss diagnostics. */
++            return NULL;
++         }
++      }
++   }
++   return NULL;
++}
++
++/* Cold slow path for cache misses, NULL decoders, or type mismatches.  Kept
++ * out-of-line so the fast-path lookup wrappers stay register-light leaf
++ * functions with zero callee-saved spills on hit. */
++static void * NPT_COLD_NOINLINE
++npt_context_lookup_object_slow(struct npt_context *ctx,
+                                struct npt_cs_decoder *dec,
+                                uint64_t id,
+                                npt_object_type expected,
++                               npt_object_type *out_type,
+                                bool *miss)
+ {
+-   if (!id)
+-      return NULL;
+-
+-   /* Fast path: this decoder's private cache, valid while the slot's
+-    * generation has not moved since the entry was filled (see npt_cs.h).
+-    * The acquire load pairs with the release bump in unregister / type
+-    * change, so a hit can never hand out an id that was removed before
+-    * this call. */
+-   struct npt_cs_lookup_entry *ce = NULL;
+-   uint64_t gen = 0;
+-   if (likely(dec)) {
+-      const uint32_t slot = npt_lookup_cache_slot(id);
+-      gen = atomic_load_explicit(&ctx->object_gen[slot],
+-                                 memory_order_acquire);
+-      ce = &dec->lookup_cache[slot];
+-      if (likely(ce->id == id && ce->gen == gen &&
+-                 npt_object_type_is_compatible((npt_object_type)ce->type,
+-                                               expected))) {
+-         if (npt_profile_enabled())
 -            npt_profile_record_lookup(0, false, 0);
-+            npt_profile_record_lookup(npt_profile_current_ring(), 0, false, 0);
-          return ce->host_ptr;
-       }
-    }
-@@ -816,9 +926,13 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
+-         return ce->host_ptr;
+-      }
+-   }
++   if (dec)
++      npt_cs_decoder_sync_epoch(ctx, dec);
+ 
+    /* IUNKNOWN lookups are permissive: COM_RELEASE doesn't deref by type
      * and can legitimately race a Create that would register the id. */
     const bool permissive = (expected == NPT_OBJECT_TYPE_IUNKNOWN);
  
 +   struct npt_profile_ring *prof =
-+      npt_profile_enabled() ? npt_profile_current_ring() : NULL;
++      unlikely(npt_profile_enabled()) ? npt_profile_current_ring() : NULL;
     const uint64_t prof_t0 =
-       npt_profile_enabled() ? npt_profile_now_ns() : 0;
+-      npt_profile_enabled() ? npt_profile_now_ns() : 0;
 -   mtx_lock(&ctx->object_mutex);
++      unlikely(npt_profile_enabled()) ? npt_profile_now_ns_fast() : 0;
 +   struct npt_profile_lock_scope ls;
 +   npt_profile_mtx_lock_ring(prof, &ctx->object_mutex,
 +                             NPT_PROFILE_LOCK_OBJECT, &ls);
     const struct hash_entry *entry =
        _mesa_hash_table_search(ctx->object_table, &id);
     struct npt_object *obj = entry ? entry->data : NULL;
-@@ -826,14 +940,14 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
-     * ring carrying the Create has registered the id.  Wait for it here
-     * rather than have the guest serialise the two rings. */
-    if (!obj && !permissive && npt_ring_current())
+    /* Rings decode in parallel, so a use can reach this ring before the
+-    * ring carrying the Create has registered the id.  Wait for it here
+-    * rather than have the guest serialise the two rings. */
+-   if (!obj && !permissive && npt_ring_current())
 -      obj = npt_context_await_object_locked(ctx, id);
 -   obj = npt_context_settle_locked(ctx, obj);
-+      obj = npt_context_await_object_locked(ctx, id, &ls);
-+   obj = npt_context_settle_locked(ctx, obj, &ls);
++    * ring carrying the Create has registered the id.  Flush any batched
++    * ring head outside object_mutex first so a peer ring waiting on our
++    * head cannot deadlock with this wait. */
++   if (unlikely(!obj && !permissive && npt_ring_current())) {
++      npt_profile_mtx_unlock_ring(prof, &ctx->object_mutex, &ls);
++      npt_ring_flush_pending_head(npt_ring_current());
++      npt_profile_mtx_lock_ring(prof, &ctx->object_mutex,
++                                NPT_PROFILE_LOCK_OBJECT, &ls);
++      entry = _mesa_hash_table_search(ctx->object_table, &id);
++      obj = entry ? entry->data : NULL;
++      if (!obj)
++         obj = npt_context_await_object_locked(ctx, id, &ls);
++   }
++   if (unlikely(obj && obj->pending))
++      obj = npt_context_settle_locked(ctx, obj, &ls);
     const bool failed_create = obj && !obj->host_ptr;
     if (failed_create)
        obj = NULL;
     const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
     void *host_ptr = obj ? obj->host_ptr : NULL;
 -   mtx_unlock(&ctx->object_mutex);
+-   if (obj && ce) {
+-      /* Stamp the generation read before the table lookup: an unregister
+-       * that raced it bumps past this value and the entry reads stale. */
+-      ce->id = id;
+-      ce->host_ptr = host_ptr;
+-      ce->gen = gen;
+-      ce->type = (uint32_t)actual;
+-   }
+-   if (npt_profile_enabled()) {
++   const uint64_t locked_ep =
++      atomic_load_explicit(&ctx->object_epoch, memory_order_relaxed);
 +   npt_profile_mtx_unlock_ring(prof, &ctx->object_mutex, &ls);
-    if (obj && ce) {
-       /* Stamp the generation read before the table lookup: an unregister
-        * that raced it bumps past this value and the entry reads stale. */
-@@ -844,7 +958,7 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
-    }
-    if (npt_profile_enabled()) {
++
++   const bool compat =
++      obj && npt_object_type_is_compatible_fast(actual, expected);
++   if (dec) {
++      /* If object_epoch moved during object_mutex wait, flush_pending_head,
++       * await_object_locked, or settle_locked, sync the decoder cache now
++       * so later handle lookups in this same command cannot hit a stale or
++       * freed entry. */
++      if (unlikely(locked_ep != dec->cache_epoch))
++         npt_cs_decoder_sync_epoch(ctx, dec);
++      if (obj && locked_ep == dec->cache_epoch) {
++         /* Populate only when no invalidation happened after we unlocked
++          * object_mutex.  Any subsequent unregister bumps object_epoch past
++          * dec->cache_epoch and invalidates this set on the next sync. */
++         const uint32_t set = npt_lookup_cache_set(id);
++         struct npt_cs_lookup_set *s = &dec->lookup_cache[set];
++         if (s->gen != dec->local_gen) {
++            memset(s->id, 0, sizeof(s->id));
++            s->rr = 0;
++            s->gen = dec->local_gen;
++         }
++         uint32_t victim = NPT_CS_LOOKUP_CACHE_WAYS;
++         for (uint32_t w = 0; w < NPT_CS_LOOKUP_CACHE_WAYS; w++) {
++            if (s->id[w] == id) {
++               victim = w;
++               break;
++            }
++            if (s->id[w] == 0 && victim == NPT_CS_LOOKUP_CACHE_WAYS)
++               victim = w;
++         }
++         if (victim == NPT_CS_LOOKUP_CACHE_WAYS) {
++            victim = s->rr & (NPT_CS_LOOKUP_CACHE_WAYS - 1u);
++            s->rr = (uint8_t)(victim + 1u);
++         }
++         s->id[victim] = id;
++         s->host_ptr[victim] = host_ptr;
++         s->type[victim] = (uint16_t)actual;
++         s->compat[victim] =
++            (uint16_t)((compat && expected != NPT_OBJECT_TYPE_IUNKNOWN)
++                          ? expected : actual);
++         if (compat && id == dec->cur_cmd_object_id)
++            npt_lookup_cache_update_self(
++               dec, id, host_ptr, set, actual,
++               expected == NPT_OBJECT_TYPE_IUNKNOWN ? actual : expected);
++      }
++   }
++   if (unlikely(npt_profile_enabled())) {
        /* cmd_type=0: per-method attribution happens at the ring loop. */
 -      npt_profile_record_lookup(npt_profile_now_ns() - prof_t0,
-+      npt_profile_record_lookup(prof, npt_profile_now_ns() - prof_t0,
-                                 !obj || !npt_object_type_is_compatible(
-                                           actual, expected),
-                                 0);
-@@ -890,13 +1004,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+-                                !obj || !npt_object_type_is_compatible(
+-                                          actual, expected),
+-                                0);
++      npt_profile_record_lookup(prof, npt_profile_now_ns_fast() - prof_t0,
++                                !compat, 0);
+    }
+ 
+-   if (likely(obj && npt_object_type_is_compatible(actual, expected)))
++   if (out_type)
++      *out_type = actual;
++
++   if (likely(compat))
+       return host_ptr;
+ 
+    if (obj) {
+@@ -868,17 +1226,74 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
+    return NULL;
+ }
+ 
++static void * NPT_COLD_NOINLINE
++npt_context_lookup_object_fatal_slow(struct npt_context *ctx,
++                                     struct npt_cs_decoder *dec,
++                                     uint64_t id,
++                                     npt_object_type expected)
++{
++   bool miss = false;
++   void *obj = npt_context_lookup_object_slow(ctx, dec, id, expected,
++                                              NULL, &miss);
++   if (miss && dec)
++      npt_cs_decoder_set_fatal(dec);
++   return obj;
++}
++
+ void *
+ npt_context_lookup_object(struct npt_context *ctx,
+                           struct npt_cs_decoder *dec,
+                           uint64_t id,
+                           npt_object_type expected)
++{
++   if (unlikely(!id))
++      return NULL;
++   if (likely(dec)) {
++      npt_cs_decoder_sync_epoch(ctx, dec);
++      void *hit = npt_lookup_cache_probe(dec, id, expected, NULL);
++      if (likely(hit)) {
++         if (unlikely(npt_profile_enabled()))
++            return npt_lookup_hit_profiled(hit);
++         return hit;
++      }
++   }
++   return npt_context_lookup_object_fatal_slow(ctx, dec, id, expected);
++}
++
++static void * NPT_COLD_NOINLINE
++npt_context_lookup_object_cached_slow(struct npt_context *ctx,
++                                      struct npt_cs_decoder *dec,
++                                      uint64_t id,
++                                      npt_object_type expected,
++                                      npt_object_type *out_type)
+ {
+    bool miss = false;
+-   void *obj = npt_context_lookup_object_impl(ctx, dec, id, expected, &miss);
+-   if (miss && dec)
+-      npt_cs_decoder_set_fatal(dec);
+-   return obj;
++   return npt_context_lookup_object_slow(ctx, dec, id, expected,
++                                         out_type, &miss);
++}
++
++void *
++npt_context_lookup_object_cached(struct npt_context *ctx,
++                                 struct npt_cs_decoder *dec,
++                                 uint64_t id,
++                                 npt_object_type expected,
++                                 npt_object_type *out_type)
++{
++   if (unlikely(!id)) {
++      if (out_type)
++         *out_type = 0;
++      return NULL;
++   }
++   if (likely(dec)) {
++      void *hit = npt_lookup_cache_probe(dec, id, expected, out_type);
++      if (likely(hit)) {
++         if (unlikely(npt_profile_enabled()))
++            return npt_lookup_hit_profiled(hit);
++         return hit;
++      }
++   }
++   return npt_context_lookup_object_cached_slow(ctx, dec, id, expected,
++                                                out_type);
+ }
+ 
+ void
+@@ -890,13 +1305,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
     /* Permissive: stray RELEASE on an unregistered id (e.g. racing a
      * host-failed QI) is silent; the guest-side wrapper dtor emits
      * COM_RELEASE unconditionally. */
@@ -504,7 +1024,7 @@ index eec0f73..72906cd 100644
        return;
     }
     entry = _mesa_hash_table_search(ctx->object_table, &guest_id);
-@@ -905,14 +1020,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+@@ -905,14 +1321,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
        /* A surplus registration: the id stays, with the state keyed by
         * it (feedback, heap pins), and only its host-library ref goes. */
        e->regs--;
@@ -521,7 +1041,7 @@ index eec0f73..72906cd 100644
  
     /* Order: feedback_unregister BEFORE IUnknown::Release, otherwise a
      * between-commands poll could call GetData / GetCompletedValue on
-@@ -941,18 +1056,19 @@ npt_context_query_interface(struct npt_context *ctx,
+@@ -941,18 +1357,19 @@ npt_context_query_interface(struct npt_context *ctx,
      * has not reached the Create yet, so wait for it explicitly. */
     void *src = NULL;
     void *identity = NULL;
@@ -545,7 +1065,55 @@ index eec0f73..72906cd 100644
     if (!src || !new_guest_id)
        return NPT_E_NOINTERFACE;
  
-@@ -1142,6 +1258,9 @@ npt_context_create(uint32_t ctx_id,
+@@ -973,22 +1390,39 @@ npt_context_query_interface(struct npt_context *ctx,
+ 
+ /* Out-of-line because npt_cs.h must not include npt_context.h
+  * (header cycle through the generated dispatch types). */
+-void *
+-npt_cs_handle_lookup(struct npt_dispatch_context *dispatch,
+-                     npt_object_id id,
+-                     npt_object_type type)
++static void * NPT_COLD_NOINLINE
++npt_cs_handle_lookup_slow(struct npt_dispatch_context *dispatch,
++                          npt_object_id id,
++                          npt_object_type type)
+ {
+-   if (!id)
+-      return NULL;
+    struct npt_context *ctx = npt_context_from_dispatch(dispatch);
+    bool miss = false;
+-   void *obj = npt_context_lookup_object_impl(ctx, dispatch->decoder, id,
+-                                              type, &miss);
++   void *obj = npt_context_lookup_object_slow(ctx, dispatch->decoder, id,
++                                              type, NULL, &miss);
+    if (miss)
+       npt_cs_decoder_note_handle_miss(dispatch->decoder);
+    return obj;
+ }
+ 
++void *
++npt_cs_handle_lookup(struct npt_dispatch_context *dispatch,
++                     npt_object_id id,
++                     npt_object_type type)
++{
++   if (unlikely(!id))
++      return NULL;
++   struct npt_cs_decoder *dec = dispatch->decoder;
++   if (likely(dec)) {
++      void *hit = npt_lookup_cache_probe(dec, id, type, NULL);
++      if (likely(hit)) {
++         if (unlikely(npt_profile_enabled()))
++            return npt_lookup_hit_profiled(hit);
++         return hit;
++      }
++   }
++   return npt_cs_handle_lookup_slow(dispatch, id, type);
++}
++
+ void
+ npt_cs_handle_register_guest_id(struct npt_dispatch_context *dispatch,
+                                 uint64_t guest_id,
+@@ -1142,6 +1576,9 @@ npt_context_create(uint32_t ctx_id,
  
     if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
        goto err_resource_mutex;
@@ -555,7 +1123,18 @@ index eec0f73..72906cd 100644
  
     ctx->resource_table = _mesa_hash_table_create(NULL, hash_uint32, equal_uint32);
     if (!ctx->resource_table)
-@@ -1238,6 +1357,8 @@ err_pending_blob_table:
+@@ -1177,8 +1614,8 @@ npt_context_create(uint32_t ctx_id,
+    if (cnd_init(&ctx->async_create.cond) != thrd_success)
+       goto err_async_create_cond;
+    list_inithead(&ctx->async_create.queue);
+-   for (uint32_t i = 0; i < NPT_CS_LOOKUP_CACHE_SIZE; i++)
+-      atomic_store_explicit(&ctx->object_gen[i], 0, memory_order_relaxed);
++   call_once(&npt_type_compat_once, npt_type_compat_init);
++   atomic_init(&ctx->object_epoch, 1u);
+ 
+    if (mtx_init(&ctx->deferred_mutex, mtx_plain) != thrd_success)
+       goto err_deferred_mutex;
+@@ -1238,6 +1675,8 @@ err_pending_blob_table:
  err_pending_blob_mutex:
     _mesa_hash_table_destroy(ctx->resource_table, NULL);
  err_resource_table:
@@ -564,7 +1143,7 @@ index eec0f73..72906cd 100644
     mtx_destroy(&ctx->resource_mutex);
  err_resource_mutex:
     cnd_destroy(&ctx->wait_ring.cond);
-@@ -1269,6 +1390,8 @@ npt_context_destroy(struct npt_context *ctx)
+@@ -1269,6 +1708,8 @@ npt_context_destroy(struct npt_context *ctx)
        npt_ring_destroy(ring);
     }
  
@@ -573,7 +1152,7 @@ index eec0f73..72906cd 100644
     for (uint32_t i = 0; i < ARRAY_SIZE(ctx->sync_queues); i++) {
        if (ctx->sync_queues[i]) {
           npt_queue_destroy(ctx->sync_queues[i]);
-@@ -1319,6 +1442,7 @@ npt_context_destroy(struct npt_context *ctx)
+@@ -1319,6 +1760,7 @@ npt_context_destroy(struct npt_context *ctx)
     mtx_destroy(&ctx->heap_import_mutex);
  
     _mesa_hash_table_destroy(ctx->resource_table, npt_context_free_resource);
@@ -581,7 +1160,70 @@ index eec0f73..72906cd 100644
     mtx_destroy(&ctx->resource_mutex);
  
     if (ctx->sync_maps.count)
-@@ -1670,12 +1794,14 @@ npt_context_pair_event_fence(struct npt_context *ctx,
+@@ -1560,29 +2002,48 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
+                                  struct npt_cs_decoder *dec,
+                                  struct npt_cs_encoder *enc)
+ {
+-   struct npt_command_header peek;
+-   npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
+-   if (npt_cs_decoder_get_fatal(dec))
++   if (unlikely((size_t)(dec->end - dec->cur) < sizeof(struct npt_command_header))) {
++      struct npt_command_header dummy;
++      npt_cs_decoder_peek_oob(dec, sizeof(dummy), &dummy, sizeof(dummy));
+       return false;
++   }
++
++   /* Sync decoder handle cache once per command (single acquire load in
++    * steady state; zero atomics per handle lookup during dispatch). */
++   npt_cs_decoder_sync_epoch(ctx, dec);
+ 
+-   const uint32_t group = (peek.cmd_type >> 24) & 0xFFu;
++   uint32_t cmd_type;
++   memcpy(&cmd_type, dec->cur + offsetof(struct npt_command_header, cmd_type),
++          sizeof(cmd_type));
++   const uint32_t group = (cmd_type >> 24) & 0xFFu;
+ 
+-   if (group == 0) {
+-      npt_cs_decoder_read(dec, sizeof(peek), &peek, sizeof(peek));
+-      if (!npt_transport_dispatch(ctx, dispatch, dec, enc, &peek)) {
++   if (likely(group != 0)) {
++      uint64_t object_id;
++      memcpy(&object_id,
++             dec->cur + offsetof(struct npt_command_header, object_id),
++             sizeof(object_id));
++      dec->cur_cmd_object_id = object_id;
++
++      /* Generated dispatcher reads its own header and validates cmd_size. */
++      npt_dispatch_command(dispatch);
++      /* Event handles the decode substituted stay pinned for the
++       * duration of the call they were passed to. */
++      if (unlikely(dec->has_event_pins)) {
++         dec->has_event_pins = false;
++         npt_event_unpin_dispatched(ctx);
++      }
++   } else {
++      struct npt_command_header hdr;
++      memcpy(&hdr, dec->cur, sizeof(hdr));
++      dec->cur += sizeof(hdr);
++      if (!npt_transport_dispatch(ctx, dispatch, dec, enc, &hdr)) {
+          npt_log("unhandled transport command: cmd_type=0x%08x",
+-                 peek.cmd_type);
++                 hdr.cmd_type);
+          npt_cs_decoder_set_fatal(dec);
+          return false;
+       }
+       /* A matched transport handler may still set fatal; the common
+        * tail check catches that. */
+-   } else {
+-      /* Generated dispatcher reads its own header. */
+-      npt_dispatch_command(dispatch);
+-      /* Event handles the decode substituted stay pinned for the
+-       * duration of the call they were passed to. */
+-      npt_event_unpin_dispatched(ctx);
+    }
+ 
+    return !npt_cs_decoder_get_fatal(dec);
+@@ -1670,12 +2131,14 @@ npt_context_pair_event_fence(struct npt_context *ctx,
     int sync_fd = paired->fd;
     /* No vkGetDeviceQueue2 equivalent: create the sync queue on
      * first use for a given ring_idx. */
@@ -598,7 +1240,7 @@ index eec0f73..72906cd 100644
           npt_log("pair_event_fence: failed to create sync queue for "
                   "ring_idx %u", ring_idx);
           close(sync_fd);
-@@ -1687,7 +1813,7 @@ npt_context_pair_event_fence(struct npt_context *ctx,
+@@ -1687,7 +2150,7 @@ npt_context_pair_event_fence(struct npt_context *ctx,
        }
        ctx->sync_queues[ring_idx] = queue;
     }
@@ -607,7 +1249,7 @@ index eec0f73..72906cd 100644
  
     if (!npt_queue_sync_submit(queue, ring_idx, fence_id, paired)) {
        /* The submit released the paired wait source, so nothing is left
-@@ -1774,6 +1900,8 @@ npt_context_create_resource(struct npt_context *ctx,
+@@ -1774,6 +2237,8 @@ npt_context_create_resource(struct npt_context *ctx,
           return false;
        }
        _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
@@ -616,7 +1258,7 @@ index eec0f73..72906cd 100644
        mtx_unlock(&ctx->resource_mutex);
  
        /* CACHED, not WC: the host maps these pages write-back, so a WC
-@@ -1867,15 +1995,11 @@ npt_context_import_resource(struct npt_context *ctx,
+@@ -1867,15 +2332,11 @@ npt_context_import_resource(struct npt_context *ctx,
     res->size = size;
  
     /* Defer fd ownership until the hash-table insert succeeds: on
@@ -635,7 +1277,7 @@ index eec0f73..72906cd 100644
     case VIRGL_RESOURCE_FD_DMABUF:
     case VIRGL_RESOURCE_FD_OPAQUE:
        break;
-@@ -1888,17 +2012,16 @@ npt_context_import_resource(struct npt_context *ctx,
+@@ -1888,17 +2349,16 @@ npt_context_import_resource(struct npt_context *ctx,
     if (_mesa_hash_table_search(ctx->resource_table, &res->res_id)) {
        mtx_unlock(&ctx->resource_mutex);
        npt_log("import_resource: duplicate res_id %u", res_id);
@@ -658,7 +1300,7 @@ index eec0f73..72906cd 100644
  
     return true;
 diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
-index 86b0f00..9355859 100644
+index 86b0f00..89484f4 100644
 --- a/src/neptune/npt_context.h
 +++ b/src/neptune/npt_context.h
 @@ -141,6 +141,8 @@ struct npt_context {
@@ -670,7 +1312,36 @@ index 86b0f00..9355859 100644
     struct hash_table *resource_table;
  
     /* Active sync maps, keyed (resource_id, subresource); see
-@@ -323,16 +325,19 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
+@@ -183,15 +185,19 @@ struct npt_context {
+     * time, and runs on the ring thread that settles its last watch. */
+    mtx_t deferred_mutex;
+    struct list_head deferred_releases;
+-   /* One generation per decoder lookup-cache slot (npt_cs.h), bumped
+-    * (release) when an id hashing to that slot leaves the table or
+-    * changes type; a cache entry is valid only while its slot's
+-    * generation still equals the one it was filled under (acquire).
+-    * Per slot so that one id leaving the table invalidates one entry
+-    * per decoder, not every decoder's whole cache.  Registration of a
+-    * NEW id never bumps: a cache can only hold ids that were present,
+-    * and a fresh id is a miss until first looked up. */
+-   _Atomic uint64_t object_gen[NPT_CS_LOOKUP_CACHE_SIZE];
++   /* Monotonic invalidation epoch and packed ring buffer of invalidated
++    * decoder lookup-cache sets (npt_cs.h).  Updated only under
++    * object_mutex when an id leaves the table or changes type: writer
++    * records `(next_ep << 16) | set` in `object_inv_ring[next_ep & 31]`
++    * (relaxed) and then publishes `next_ep` to `object_epoch` (release).
++    * Each decoder checks `object_epoch` (acquire) once per command: in
++    * steady state (no unregisters) it performs zero per-lookup atomics,
++    * and on rare unregisters it selectively invalidates only the affected
++    * cache sets (falling back to an O(1) local_gen full wipe if >32
++    * invalidations elapsed or the ring wrapped concurrently). */
++#define NPT_OBJECT_INV_RING_SIZE 32u
++   _Atomic uint64_t object_epoch;
++   _Atomic uint64_t object_inv_ring[NPT_OBJECT_INV_RING_SIZE];
+ 
+    mtx_t pending_blob_mutex;
+    struct hash_table *pending_blob_table;  /* blob_id -> npt_pending_blob */
+@@ -323,16 +329,19 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
  void
  npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res);
  
@@ -700,24 +1371,410 @@ index 86b0f00..9355859 100644
  
  /* Takes ownership of the fd. */
  bool
+@@ -483,6 +492,18 @@ bool
+ npt_context_object_is(struct npt_context *ctx, uint64_t id,
+                       npt_object_type want);
+ 
++/* Same inheritance compatibility check used by object-table lookups
++ * (exact match, ancestor/descendant, or IUnknown either way). */
++bool
++npt_object_type_is_compatible(npt_object_type actual,
++                              npt_object_type expected);
++
++/* Strict derivation check: true only when `actual` is `base` or a
++ * descendant of `base` (does not accept upcasts or IUnknown). */
++bool
++npt_object_type_derives_from(npt_object_type actual,
++                             npt_object_type base);
++
+ /* Returns the pointer when the registered type is compatible with
+  * `expected` (exact match, or either is an ancestor of the other;
+  * IUNKNOWN matches anything).  On miss / type-mismatch logs the
+@@ -498,6 +519,17 @@ npt_context_lookup_object(struct npt_context *ctx,
+                           uint64_t id,
+                           npt_object_type expected);
+ 
++/* Like npt_context_lookup_object, using `dec`'s per-decoder lookup cache
++ * and optionally returning the registered `out_type`, but never marking
++ * `dec` fatal on a miss.  Used by transport resource commands whose error
++ * policy is to fail/return the command rather than tear down the ring. */
++void *
++npt_context_lookup_object_cached(struct npt_context *ctx,
++                                 struct npt_cs_decoder *dec,
++                                 uint64_t id,
++                                 npt_object_type expected,
++                                 npt_object_type *out_type);
++
+ /* COM_RELEASE coordination: drop one registration of the id and the
+  * host-library ref it holds via IUnknown::Release; on the last one also
+  * drop the feedback entry (if any) and unmap the object_table entry
+diff --git a/src/neptune/npt_cs.c b/src/neptune/npt_cs.c
+index a7b10d3..d4a5d81 100644
+--- a/src/neptune/npt_cs.c
++++ b/src/neptune/npt_cs.c
+@@ -57,7 +57,22 @@ npt_cs_decoder_init(struct npt_cs_decoder *dec, bool *fatal_error)
+ {
+    memset(dec, 0, sizeof(*dec));
+    dec->fatal_error = fatal_error;
+-   return mtx_init(&dec->resource_mutex, mtx_plain);
++   dec->local_gen = 1;
++
++   void *cache = NULL;
++   const size_t cache_bytes =
++      NPT_CS_LOOKUP_CACHE_SETS * sizeof(*dec->lookup_cache);
++   if (posix_memalign(&cache, 128, cache_bytes) != 0 || !cache)
++      return thrd_nomem;
++   memset(cache, 0, cache_bytes);
++   dec->lookup_cache = cache;
++
++   int ret = mtx_init(&dec->resource_mutex, mtx_plain);
++   if (ret != thrd_success) {
++      free(dec->lookup_cache);
++      dec->lookup_cache = NULL;
++   }
++   return ret;
+ }
+ 
+ void
+@@ -69,6 +84,9 @@ npt_cs_decoder_fini(struct npt_cs_decoder *dec)
+    if (pool->buffers)
+       free(pool->buffers);
+ 
++   free(dec->lookup_cache);
++   dec->lookup_cache = NULL;
++
+    mtx_destroy(&dec->resource_mutex);
+ }
+ 
+@@ -120,6 +138,8 @@ npt_cs_decoder_reset(struct npt_cs_decoder *dec)
+    /* Defensive: an unmatched save would leak state into the next reset. */
+    dec->saved_state_valid = false;
+    dec->handle_miss = false;
++   dec->has_event_pins = false;
++   dec->cur_cmd_object_id = 0;
+ 
+    /* No lock needed: reset() runs only between submissions on the
+     * owning ring, with no concurrent reader. */
+@@ -205,6 +225,25 @@ npt_cs_decoder_grow_temp_pool(struct npt_cs_decoder *dec)
+    return true;
+ }
+ 
++void
++npt_cs_decoder_read_oob(struct npt_cs_decoder *dec, size_t size,
++                        void *val, size_t val_size)
++{
++   npt_log("failed to read %zu bytes (remaining=%zu)", size,
++           (size_t)(dec->end - dec->cur));
++   npt_cs_decoder_set_fatal(dec);
++   memset(val, 0, val_size);
++}
++
++void
++npt_cs_decoder_peek_oob(const struct npt_cs_decoder *dec, size_t size,
++                        void *val, size_t val_size)
++{
++   npt_log("failed to peek %zu bytes", size);
++   npt_cs_decoder_set_fatal(dec);
++   memset(val, 0, val_size);
++}
++
+ bool
+ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
+ {
+@@ -212,7 +251,7 @@ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
+ 
+    if (pool->buffer_count >= pool->buffer_max) {
+       if (!npt_cs_decoder_grow_temp_pool(dec))
+-         return false;
++         goto fail;
+       assert(pool->buffer_count < pool->buffer_max);
+    }
+ 
+@@ -220,14 +259,14 @@ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
+       pool->buffer_count ? pool->end - pool->buffers[pool->buffer_count - 1] : 0;
+    const size_t buf_size = next_buffer_size(cur_buf_size, 4096, size);
+    if (!buf_size)
+-      return false;
++      goto fail;
+ 
+    if (buf_size > NPT_CS_DECODER_TEMP_POOL_MAX_SIZE - pool->total_size)
+-      return false;
++      goto fail;
+ 
+    uint8_t *buf = malloc(buf_size);
+    if (!buf)
+-      return false;
++      goto fail;
+ 
+    pool->total_size += buf_size;
+    pool->buffers[pool->buffer_count++] = buf;
+@@ -238,4 +277,9 @@ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
+    npt_cs_decoder_sanity_check(dec);
+ 
+    return true;
++
++fail:
++   npt_log("failed to suballocate %zu bytes from the temp pool", size);
++   npt_cs_decoder_set_fatal(dec);
++   return false;
+ }
+diff --git a/src/neptune/npt_cs.h b/src/neptune/npt_cs.h
+index 48da48e..f79fd4c 100644
+--- a/src/neptune/npt_cs.h
++++ b/src/neptune/npt_cs.h
+@@ -189,18 +189,38 @@ struct npt_cs_decoder_saved_state {
+  * Every ring thread owns one decoder, so this is private to the thread
+  * and a hit touches no shared cache line -- the table's mutex would cost
+  * every ring thread an exclusive line acquisition per handle argument.
+- * Direct-mapped; an entry is invalidated when its slot's generation in the
+- * context moves (an unregister / type change of an id hashing there).
+- * Sized for a frame's working set, since a conflict miss costs the table
+- * mutex.  Lives inside the heap-allocated ring and context, never on a
+- * stack. */
+-#define NPT_CS_LOOKUP_CACHE_BITS 12u
+-#define NPT_CS_LOOKUP_CACHE_SIZE (1u << NPT_CS_LOOKUP_CACHE_BITS)
+-struct npt_cs_lookup_entry {
++ * 4-way set-associative (1024 sets x 4 ways = 4096 entries, 128 bytes per
++ * set = 128 KiB total, 128-byte aligned so each set occupies a single
++ * cache line and preserves the full 4096-entry capacity without direct-
++ * mapped conflict thrashing).  Invalidation is driven per-command from
++ * ctx->object_epoch + ctx->object_inv_ring so individual handle lookups
++ * execute with zero atomics and zero locks.  `compat` caches the most
++ * recent expected base interface proven compatible with `type`, avoiding
++ * repeated inheritance checks (e.g. ID3D11DeviceContext4 dispatched as
++ * ID3D11DeviceContext). */
++#define NPT_CS_LOOKUP_CACHE_BITS 10u
++#define NPT_CS_LOOKUP_CACHE_SETS (1u << NPT_CS_LOOKUP_CACHE_BITS)
++#define NPT_CS_LOOKUP_CACHE_WAYS 4u
++struct npt_cs_lookup_set {
++   uint64_t id[NPT_CS_LOOKUP_CACHE_WAYS];       /* 0 = empty way */
++   void    *host_ptr[NPT_CS_LOOKUP_CACHE_WAYS];
++   uint16_t type[NPT_CS_LOOKUP_CACHE_WAYS];     /* registered npt_object_type */
++   uint16_t compat[NPT_CS_LOOKUP_CACHE_WAYS];   /* last compatible expected type */
++   uint32_t gen;                                /* == dec->local_gen when valid */
++   uint8_t  rr;                                 /* round-robin eviction cursor */
++   uint8_t  _pad[43];                           /* pad to 128B cache line */
++};
++static_assert(sizeof(struct npt_cs_lookup_set) == 128,
++              "npt_cs_lookup_set must fit one 128B cache line");
++
++/* 1-slot MRU cache for the command target (`_self` / `context_id`),
++ * which repeats across consecutive D3D11/D3D12 draws and state binds. */
++struct npt_cs_lookup_mru {
+    uint64_t id;
+-   void *host_ptr;
+-   uint64_t gen;   /* the slot's npt_context.object_gen when filled */
+-   uint32_t type;
++   void    *host_ptr;
++   uint32_t set;
++   uint16_t type;
++   uint16_t compat;
+ };
+ 
+ struct npt_cs_decoder {
+@@ -213,9 +233,25 @@ struct npt_cs_decoder {
+     * ring's dispatch raised concurrently. */
+    bool handle_miss;
+ 
+-   struct npt_cs_decoder_temp_pool temp_pool;
++   /* Set by npt_event_replace_by_token when a command pins a Win32 event
++    * proxy, so the hot path skips the out-of-line unpin call on the
++    * 99.99% of commands that carry no event handles. */
++   bool has_event_pins;
++
++   /* Primary target object_id of the command currently being dispatched,
++    * used to keep `self_cache` pinned to the command target rather than
++    * evicted by bound buffer/SRV arguments. */
++   uint64_t cur_cmd_object_id;
++   struct npt_cs_lookup_mru self_cache;
+ 
+-   struct npt_cs_lookup_entry lookup_cache[NPT_CS_LOOKUP_CACHE_SIZE];
++   /* Synced ctx->object_epoch and local generation for O(1) full wipes. */
++   uint64_t cache_epoch;
++   uint32_t local_gen;
++
++   /* 128-byte aligned array of NPT_CS_LOOKUP_CACHE_SETS sets. */
++   struct npt_cs_lookup_set *lookup_cache;
++
++   struct npt_cs_decoder_temp_pool temp_pool;
+ 
+    struct npt_cs_decoder_saved_state saved_state;
+    bool saved_state_valid;
+@@ -301,20 +337,33 @@ npt_cs_decoder_save_state(struct npt_cs_decoder *dec);
+ void
+ npt_cs_decoder_restore_state(struct npt_cs_decoder *dec);
+ 
++#if defined(__GNUC__) || defined(__clang__)
++#define NPT_COLD_NOINLINE __attribute__((noinline, cold))
++#define NPT_ALWAYS_INLINE __attribute__((always_inline)) inline
++#else
++#define NPT_COLD_NOINLINE
++#define NPT_ALWAYS_INLINE inline
++#endif
++
++void
++npt_cs_decoder_read_oob(struct npt_cs_decoder *dec, size_t size,
++                        void *val, size_t val_size) NPT_COLD_NOINLINE;
++
++void
++npt_cs_decoder_peek_oob(const struct npt_cs_decoder *dec, size_t size,
++                        void *val, size_t val_size) NPT_COLD_NOINLINE;
++
+ static inline void
+ npt_cs_decoder_read(struct npt_cs_decoder *dec, size_t size, void *val, size_t val_size)
+ {
+    assert(val_size <= size);
+ 
+    if (unlikely(size > (size_t)(dec->end - dec->cur))) {
+-      npt_log("failed to read %zu bytes (remaining=%zu)", size, (size_t)(dec->end - dec->cur));
+-      npt_cs_decoder_set_fatal(dec);
+-      memset(val, 0, val_size);
++      npt_cs_decoder_read_oob(dec, size, val, val_size);
+       return;
+    }
+ 
+-   if (dec->cur != val)
+-      memcpy(val, dec->cur, val_size);
++   memcpy(val, dec->cur, val_size);
+    dec->cur += size;
+ }
+ 
+@@ -327,18 +376,15 @@ npt_cs_decoder_peek(const struct npt_cs_decoder *dec,
+    assert(val_size <= size);
+ 
+    if (unlikely(size > (size_t)(dec->end - dec->cur))) {
+-      npt_log("failed to peek %zu bytes", size);
+-      npt_cs_decoder_set_fatal(dec);
+-      memset(val, 0, val_size);
++      npt_cs_decoder_peek_oob(dec, size, val, val_size);
+       return;
+    }
+ 
+-   if (dec->cur != val)
+-      memcpy(val, dec->cur, val_size);
++   memcpy(val, dec->cur, val_size);
+ }
+ 
+ bool
+-npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size);
++npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size) NPT_COLD_NOINLINE;
+ 
+ static inline void *
+ npt_cs_decoder_alloc_temp(struct npt_cs_decoder *dec, size_t size)
+@@ -351,11 +397,8 @@ npt_cs_decoder_alloc_temp(struct npt_cs_decoder *dec, size_t size)
+       size = 1;
+ 
+    if (unlikely(size > (size_t)(pool->end - pool->cur))) {
+-      if (!npt_cs_decoder_alloc_temp_internal(dec, size)) {
+-         npt_log("failed to suballocate %zu bytes from the temp pool", size);
+-         npt_cs_decoder_set_fatal(dec);
++      if (!npt_cs_decoder_alloc_temp_internal(dec, size))
+          return NULL;
+-      }
+    }
+ 
+    /* align to 64-bit */
 diff --git a/src/neptune/npt_dispatch.c b/src/neptune/npt_dispatch.c
-index 0ac935f..d3c1a9b 100644
+index 0ac935f..5e0c51c 100644
 --- a/src/neptune/npt_dispatch.c
 +++ b/src/neptune/npt_dispatch.c
-@@ -234,6 +234,7 @@ npt_dispatch_resource_update(struct npt_context *ctx,
-    npt_resource_update(ctx, cmd.context_id, header->object_id,
+@@ -45,7 +45,7 @@ npt_dispatch_bind_d3d11_buffer_shmem(struct npt_context *ctx,
+       return;
+ 
+    const HRESULT hr = npt_resource_bind_d3d11_buffer_shmem(
+-      ctx, header->object_id, cmd.shmem_res_id, cmd.byte_size, cmd.cookie,
++      ctx, dec, header->object_id, cmd.shmem_res_id, cmd.byte_size, cmd.cookie,
+       cmd.reserved);
+ 
+    if (header->cmd_flags & NPT_CMD_FLAG_REPLY) {
+@@ -231,9 +231,10 @@ npt_dispatch_resource_update(struct npt_context *ctx,
+          return;
+    }
+ 
+-   npt_resource_update(ctx, cmd.context_id, header->object_id,
++   npt_resource_update(ctx, dec, cmd.context_id, header->object_id,
                         cmd.subresource,
                         cmd.row_pitch, cmd.depth_pitch, cmd.byte_size,
 +                       cmd.copy_flags,
                         !!cmd.has_box,
                         cmd.box_left, cmd.box_top, cmd.box_front,
                         cmd.box_right, cmd.box_bottom, cmd.box_back,
+@@ -379,7 +380,7 @@ npt_dispatch_map_resource(struct npt_context *ctx,
+    memset(&reply, 0, sizeof(reply));
+    reply.header.cmd_type = header->cmd_type;
+    reply.header.cmd_return = (uint32_t)npt_resource_map(
+-      ctx, cmd.context_id, cmd.resource_id, cmd.subresource,
++      ctx, dec, cmd.context_id, cmd.resource_id, cmd.subresource,
+       cmd.access_flags, cmd.api_map_flags, cmd.shmem_res_id,
+       cmd.read_range_begin, cmd.read_range_end,
+       cmd.byte_size, cmd.mip_rows, cmd.mip_depth,
+@@ -409,7 +410,7 @@ npt_dispatch_unmap_resource(struct npt_context *ctx,
+    if (npt_cs_decoder_get_fatal(dec))
+       return;
+ 
+-   const HRESULT hr = npt_resource_unmap(ctx, cmd.context_id,
++   const HRESULT hr = npt_resource_unmap(ctx, dec, cmd.context_id,
+                                          cmd.resource_id, cmd.subresource,
+                                          cmd.shmem_res_id, cmd.shmem_offset,
+                                          cmd.byte_size, cmd.access_flags,
+diff --git a/src/neptune/npt_event.c b/src/neptune/npt_event.c
+index d10982d..233da39 100644
+--- a/src/neptune/npt_event.c
++++ b/src/neptune/npt_event.c
+@@ -693,6 +693,8 @@ npt_event_replace_by_token(struct npt_dispatch_context *dispatch,
+       if (event_cmd_pins.count < NPT_EVENT_MAX_PINS_PER_CMD) {
+          pr->refcount++;
+          event_cmd_pins.pr[event_cmd_pins.count++] = pr;
++         if (dispatch->decoder)
++            dispatch->decoder->has_event_pins = true;
+       } else {
+          /* No command carries this many event args; keep the handle
+           * usable but loudly unpinned rather than corrupt the list. */
 diff --git a/src/neptune/npt_feedback.c b/src/neptune/npt_feedback.c
-index 1ff2e62..d6a1e33 100644
+index 1ff2e62..66053e3 100644
 --- a/src/neptune/npt_feedback.c
 +++ b/src/neptune/npt_feedback.c
-@@ -264,10 +264,17 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
-    if (now - st->last_poll_ns < min_interval_ns)
+@@ -71,7 +71,7 @@ npt_feedback_fini(struct npt_context *ctx)
+    _mesa_hash_table_destroy(st->table, NULL);
+    st->table = NULL;
+    list_inithead(&st->pending);
+-   st->pending_count = 0;
++   atomic_store_explicit(&st->pending_count, 0, memory_order_relaxed);
+    mtx_unlock(&st->mutex);
+    mtx_destroy(&st->mutex);
+ }
+@@ -122,7 +122,7 @@ npt_feedback_set_pending_locked(struct npt_context *ctx,
+       return;
+    list_addtail(&entry->pending_head, &st->pending);
+    entry->pending = true;
+-   st->pending_count++;
++   atomic_fetch_add_explicit(&st->pending_count, 1, memory_order_relaxed);
+ }
+ 
+ void
+@@ -134,7 +134,7 @@ npt_feedback_clear_pending_locked(struct npt_context *ctx,
+       return;
+    list_del(&entry->pending_head);
+    entry->pending = false;
+-   st->pending_count--;
++   atomic_fetch_sub_explicit(&st->pending_count, 1, memory_order_relaxed);
+ }
+ 
+ struct npt_feedback_entry *
+@@ -256,18 +256,26 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
+    if (!st->table)
+       return;
+ 
+-   if (atomic_load_explicit((_Atomic uint32_t *)&st->pending_count,
+-                            memory_order_relaxed) == 0)
++   if (atomic_load_explicit(&st->pending_count, memory_order_relaxed) == 0)
+       return;
+ 
+    const uint64_t now = npt_profile_now_ns();
+-   if (now - st->last_poll_ns < min_interval_ns)
++   const uint64_t last =
++      atomic_load_explicit(&st->last_poll_ns, memory_order_relaxed);
++   if (now >= last && now - last < min_interval_ns)
        return;
  
 +   struct npt_profile_ring *prof =
@@ -726,22 +1783,85 @@ index 1ff2e62..d6a1e33 100644
 +      npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_METAL_GPU_WAIT);
 +
     mtx_lock(&st->mutex);
-    if (st->pending_count == 0) {
-       st->last_poll_ns = now;
+-   if (st->pending_count == 0) {
+-      st->last_poll_ns = now;
++   if (atomic_load_explicit(&st->pending_count, memory_order_relaxed) == 0) {
++      atomic_store_explicit(&st->last_poll_ns, now, memory_order_relaxed);
        mtx_unlock(&st->mutex);
 +      if (prof)
 +         npt_profile_scope_exit(prof);
        return;
     }
  
-@@ -296,6 +303,8 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
+@@ -294,8 +302,10 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
+    const uint64_t end_ns = npt_profile_now_ns();
+    st->total_poll_ns += end_ns - now;
     st->poll_count++;
-    st->last_poll_ns = end_ns;
+-   st->last_poll_ns = end_ns;
++   atomic_store_explicit(&st->last_poll_ns, end_ns, memory_order_relaxed);
     mtx_unlock(&st->mutex);
 +   if (prof)
 +      npt_profile_scope_exit(prof);
  }
  
+ /* ================================================================== */
+diff --git a/src/neptune/npt_feedback.h b/src/neptune/npt_feedback.h
+index c78e7a3..9ef3f3c 100644
+--- a/src/neptune/npt_feedback.h
++++ b/src/neptune/npt_feedback.h
+@@ -18,11 +18,13 @@
+ #ifndef NPT_FEEDBACK_H
+ #define NPT_FEEDBACK_H
+ 
++#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+ #include "c11/threads.h"
+ #include "util/list.h"
++#include "util/macros.h"
+ 
+ struct hash_table;
+ struct npt_context;
+@@ -108,10 +110,11 @@ struct npt_feedback_state {
+    struct hash_table *table;       /* obj_id -> npt_feedback_entry */
+ 
+    struct list_head pending;
+-   uint32_t pending_count;
++   _Atomic uint32_t pending_count;
+ 
+-   /* Last poll wall-clock; drives the rate-limit. */
+-   uint64_t last_poll_ns;
++   /* Last poll wall-clock; atomic because multiple rings check the
++    * rate-limit locklessly before taking st->mutex. */
++   _Atomic uint64_t last_poll_ns;
+    uint64_t total_poll_ns;
+    uint64_t poll_count;
+ };
+@@ -204,6 +207,24 @@ void npt_feedback_poll(struct npt_context *ctx, uint32_t *skip);
+ void npt_feedback_poll_interval(struct npt_context *ctx,
+                                 uint64_t min_interval_ns);
+ 
++/* Inline hot-path wrapper for the ring decode loop: skips the out-of-line
++ * call completely while the countdown is nonzero or no feedback entries
++ * are pending. */
++static inline void
++npt_feedback_poll_fast(struct npt_context *ctx,
++                       struct npt_feedback_state *st,
++                       uint32_t *skip)
++{
++   if (likely(*skip)) {
++      (*skip)--;
++      return;
++   }
++   *skip = NPT_FEEDBACK_POLL_CHECK_EVERY - 1u;
++   if (unlikely(atomic_load_explicit(&st->pending_count,
++                                     memory_order_relaxed) != 0))
++      npt_feedback_poll_interval(ctx, NPT_FEEDBACK_POLL_INTERVAL_NS);
++}
++
+ /* ================================================================== */
+ /* Query feedback                                                      */
  /* ================================================================== */
 diff --git a/src/neptune/npt_library.c b/src/neptune/npt_library.c
 index dd04782..4cad4ec 100644
@@ -884,10 +2004,10 @@ index c8ba978..98c7f4e 100644
  #define NPT_D3D11_LIBRARY_DEFAULT "libd3d11.so"
  #define NPT_DXGI_LIBRARY_DEFAULT  "libdxgi.so"
 diff --git a/src/neptune/npt_profile.c b/src/neptune/npt_profile.c
-index 2f78948..44cd275 100644
+index 2f78948..1303cfb 100644
 --- a/src/neptune/npt_profile.c
 +++ b/src/neptune/npt_profile.c
-@@ -16,9 +16,53 @@
+@@ -16,15 +16,257 @@
  
  #include "npt_common.h"
  #include "npt_ring.h"
@@ -941,10 +2061,15 @@ index 2f78948..44cd275 100644
  uint64_t
  npt_profile_now_ns(void)
  {
-@@ -27,58 +71,413 @@ npt_profile_now_ns(void)
++#if defined(__APPLE__) && defined(CLOCK_UPTIME_RAW)
++   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
- }
- 
++#endif
++}
++
 +void
 +npt_profile_set_current_ring(struct npt_profile_ring *p)
 +{
@@ -1137,10 +2262,10 @@ index 2f78948..44cd275 100644
 +   default:
 +      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
 +   }
-+}
-+
+ }
+ 
  void
- npt_profile_init(void)
+@@ -32,53 +274,214 @@ npt_profile_init(void)
  {
     mtx_init(&npt_profile.rings_mutex, mtx_plain);
     list_inithead(&npt_profile.rings);
@@ -1371,7 +2496,7 @@ index 2f78948..44cd275 100644
        snprintf(buf, buf_size, "xport.%u", t);
     } else {
        snprintf(buf, buf_size, "unk.0x%08x", cmd_type);
-@@ -88,8 +487,8 @@ npt_profile_format_cmd(char *buf, size_t buf_size, uint32_t cmd_type)
+@@ -88,8 +491,8 @@ npt_profile_format_cmd(char *buf, size_t buf_size, uint32_t cmd_type)
  static int
  npt_profile_cmp_desc(const void *a, const void *b)
  {
@@ -1382,7 +2507,7 @@ index 2f78948..44cd275 100644
     if (pb->dispatch_ns != pa->dispatch_ns)
        return pb->dispatch_ns > pa->dispatch_ns ? 1 : -1;
     return 0;
-@@ -98,44 +497,104 @@ npt_profile_cmp_desc(const void *a, const void *b)
+@@ -98,44 +501,104 @@ npt_profile_cmp_desc(const void *a, const void *b)
  void
  npt_profile_dump(const char *reason)
  {
@@ -1512,7 +2637,7 @@ index 2f78948..44cd275 100644
             (unsigned long long)agg.dispatches,
             (unsigned long long)agg.dispatch_ns,
             (unsigned long long)agg.relax_ns,
-@@ -143,37 +602,68 @@ npt_profile_dump(const char *reason)
+@@ -143,37 +606,68 @@ npt_profile_dump(const char *reason)
             (unsigned long long)agg.idle_waits,
             (unsigned long long)agg.idle_wait_ns,
             (unsigned long long)agg.read_bytes,
@@ -1603,18 +2728,23 @@ index 2f78948..44cd275 100644
  
  void
 diff --git a/src/neptune/npt_profile.h b/src/neptune/npt_profile.h
-index 7e6276c..54fd592 100644
+index 7e6276c..cf96f8e 100644
 --- a/src/neptune/npt_profile.h
 +++ b/src/neptune/npt_profile.h
-@@ -10,6 +10,7 @@
+@@ -10,8 +10,12 @@
  #ifndef NPT_PROFILE_H
  #define NPT_PROFILE_H
  
 +#include <stdatomic.h>
  #include <stdbool.h>
  #include <stdint.h>
++#if defined(__APPLE__)
++#include <time.h>
++#endif
  
-@@ -19,42 +20,119 @@
+ #include "util/list.h"
+ #include "util/macros.h"
+@@ -19,42 +23,119 @@
  
  struct npt_ring;
  
@@ -1756,8 +2886,22 @@ index 7e6276c..54fd592 100644
  };
  
  extern struct npt_profile npt_profile;
-@@ -65,6 +143,14 @@ void npt_profile_dump(const char *reason);
+@@ -63,8 +144,28 @@ void npt_profile_init(void);
+ uint64_t npt_profile_now_ns(void);
+ void npt_profile_dump(const char *reason);
  
++/* Fast inline monotonic timestamp for profiling hooks (~2x faster than
++ * clock_gettime(CLOCK_MONOTONIC) on macOS Apple Silicon). */
++static inline uint64_t
++npt_profile_now_ns_fast(void)
++{
++#if defined(__APPLE__) && defined(CLOCK_UPTIME_RAW)
++   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#else
++   return npt_profile_now_ns();
++#endif
++}
++
  void npt_profile_register_ring(struct npt_ring *ring);
  void npt_profile_unregister_ring(struct npt_ring *ring);
 +void npt_profile_register_ring_state(struct npt_profile_ring *p, uint64_t ring_id);
@@ -1771,7 +2915,7 @@ index 7e6276c..54fd592 100644
  
  /* Emit one NPT-Q-RETIRE line per fence the queue worker retires.
   * poll_us is the wall-time spent in npt_wait_sync_fd; rc is its
-@@ -72,62 +158,301 @@ void npt_profile_unregister_ring(struct npt_ring *ring);
+@@ -72,62 +173,301 @@ void npt_profile_unregister_ring(struct npt_ring *ring);
  void npt_profile_log_q_retire(uint32_t ring_idx, uint64_t fence_id,
                                int sync_fd, uint64_t poll_us, int rc);
  
@@ -1836,18 +2980,17 @@ index 7e6276c..54fd592 100644
 +   if (!npt_profile_enabled() || !p)
 +      return;
 +   if (p->wall_start_ns == 0)
-+      p->wall_start_ns = npt_profile_now_ns();
++      p->wall_start_ns = npt_profile_now_ns_fast();
 +}
 +
 +static inline void
 +npt_profile_scope_enter(struct npt_profile_ring *p, uint8_t bucket)
- {
--   if (!npt_profile.enabled)
++{
 +   if (!npt_profile_enabled() || !p)
-       return;
++      return;
 +   if (unlikely(p->scope_depth >= NPT_PROFILE_MAX_SCOPE_DEPTH))
 +      return;
-+   const uint64_t now = npt_profile_now_ns();
++   const uint64_t now = npt_profile_now_ns_fast();
 +   if (unlikely(p->wall_start_ns == 0))
 +      p->wall_start_ns = now;
 +   struct npt_profile_scope_frame *f = &p->scope_stack[p->scope_depth++];
@@ -1855,15 +2998,13 @@ index 7e6276c..54fd592 100644
 +   f->start_ns = now;
 +   f->child_ns = 0;
 +}
- 
--   p->dispatches++;
--   p->dispatch_ns += dispatch_ns;
++
 +static inline uint64_t
 +npt_profile_scope_exit(struct npt_profile_ring *p)
 +{
 +   if (!npt_profile_enabled() || !p || unlikely(p->scope_depth == 0))
 +      return 0;
-+   const uint64_t now = npt_profile_now_ns();
++   const uint64_t now = npt_profile_now_ns_fast();
 +   struct npt_profile_scope_frame *f = &p->scope_stack[--p->scope_depth];
 +   const uint64_t total_ns = now >= f->start_ns ? now - f->start_ns : 0;
 +   const uint64_t excl_ns = total_ns > f->child_ns ? total_ns - f->child_ns : 0;
@@ -1881,7 +3022,7 @@ index 7e6276c..54fd592 100644
 +   }
 +   return total_ns;
 +}
- 
++
 +static inline void
 +npt_profile_record_lock_acquired(struct npt_profile_ring *p,
 +                                 enum npt_profile_lock_id lock_id,
@@ -1914,9 +3055,10 @@ index 7e6276c..54fd592 100644
 +npt_profile_record_lock_hold(struct npt_profile_ring *p,
 +                             enum npt_profile_lock_id lock_id,
 +                             uint64_t hold_ns)
-+{
+ {
+-   if (!npt_profile.enabled)
 +   if (unlikely(lock_id >= NPT_PROFILE_LOCK_COUNT))
-+      return;
+       return;
 +   if (p) {
 +      npt_prof_add_u64(&p->locks[lock_id].hold_ns, hold_ns);
 +   } else {
@@ -1924,7 +3066,9 @@ index 7e6276c..54fd592 100644
 +                                hold_ns, memory_order_relaxed);
 +   }
 +}
-+
+ 
+-   p->dispatches++;
+-   p->dispatch_ns += dispatch_ns;
 +static inline void
 +npt_profile_mtx_lock_ring(struct npt_profile_ring *p, mtx_t *mtx,
 +                          enum npt_profile_lock_id lock_id,
@@ -1935,22 +3079,22 @@ index 7e6276c..54fd592 100644
 +      mtx_lock(mtx);
 +      return;
 +   }
-+   const uint64_t t0 = npt_profile_now_ns();
++   const uint64_t t0 = npt_profile_now_ns_fast();
 +   mtx_lock(mtx);
-+   const uint64_t t1 = npt_profile_now_ns();
++   const uint64_t t1 = npt_profile_now_ns_fast();
 +   const uint64_t wait_ns = t1 >= t0 ? t1 - t0 : 0;
 +   npt_profile_record_lock_acquired(p, lock_id, wait_ns, t1);
 +   scope->lock_id = lock_id;
 +   scope->hold_t0 = t1;
 +   scope->active = true;
 +}
-+
+ 
 +static inline void
 +npt_profile_mtx_unlock_ring(struct npt_profile_ring *p, mtx_t *mtx,
 +                            struct npt_profile_lock_scope *scope)
 +{
 +   if (unlikely(scope->active)) {
-+      const uint64_t now = npt_profile_now_ns();
++      const uint64_t now = npt_profile_now_ns_fast();
 +      const uint64_t hold_ns = now >= scope->hold_t0 ? now - scope->hold_t0 : 0;
 +      scope->active = false;
 +      mtx_unlock(mtx);
@@ -1965,7 +3109,7 @@ index 7e6276c..54fd592 100644
 +                                struct npt_profile_lock_scope *scope)
 +{
 +   if (unlikely(scope->active)) {
-+      const uint64_t now = npt_profile_now_ns();
++      const uint64_t now = npt_profile_now_ns_fast();
 +      const uint64_t hold_ns = now >= scope->hold_t0 ? now - scope->hold_t0 : 0;
 +      npt_profile_record_lock_hold(p, scope->lock_id, hold_ns);
 +      scope->hold_t0 = now;
@@ -1976,7 +3120,7 @@ index 7e6276c..54fd592 100644
 +npt_profile_mtx_resume_hold_ring(struct npt_profile_lock_scope *scope)
 +{
 +   if (unlikely(scope->active))
-+      scope->hold_t0 = npt_profile_now_ns();
++      scope->hold_t0 = npt_profile_now_ns_fast();
 +}
 +
 +static inline void
@@ -2052,9 +3196,7 @@ index 7e6276c..54fd592 100644
  {
 -   if (!npt_profile.enabled)
 +   if (!npt_profile_enabled())
-       return;
--   npt_profile.lookups++;
--   npt_profile.lookup_ns += lookup_ns;
++      return;
 +   if (!p)
 +      p = npt_profile_current_ring();
 +
@@ -2066,7 +3208,9 @@ index 7e6276c..54fd592 100644
 +      if (miss)
 +         atomic_fetch_add_explicit(&npt_profile.detached.lookup_misses, 1,
 +                                   memory_order_relaxed);
-+      return;
+       return;
+-   npt_profile.lookups++;
+-   npt_profile.lookup_ns += lookup_ns;
 +   }
 +
 +   npt_prof_add_u64(&p->lookups, 1);
@@ -2100,7 +3244,7 @@ index 7e6276c..54fd592 100644
           return;
     }
  }
-@@ -135,39 +460,44 @@ npt_profile_record_lookup(uint64_t lookup_ns, bool miss, uint32_t cmd_type)
+@@ -135,39 +475,69 @@ npt_profile_record_lookup(uint64_t lookup_ns, bool miss, uint32_t cmd_type)
  static inline void
  npt_profile_record_relax(struct npt_profile_ring *p, uint64_t relax_ns)
  {
@@ -2147,7 +3291,7 @@ index 7e6276c..54fd592 100644
 -   if (now - npt_profile.last_dump_ns >= npt_profile.period_ns) {
 -      npt_profile.last_dump_ns = now;
 -      npt_profile_dump("periodic");
-+   const uint64_t now = npt_profile_now_ns();
++   const uint64_t now = npt_profile_now_ns_fast();
 +   uint64_t last = atomic_load_explicit(&npt_profile.last_dump_ns,
 +                                        memory_order_relaxed);
 +   if (now > last && now - last >= npt_profile.period_ns) {
@@ -2155,6 +3299,31 @@ index 7e6276c..54fd592 100644
 +             &npt_profile.last_dump_ns, &last, now,
 +             memory_order_acq_rel, memory_order_relaxed)) {
 +         npt_profile_dump("periodic");
++      }
++   }
++}
++
++/* Variant for callers holding an active outer scope (e.g. batch-level
++ * RPC_DECODE): closes the outer scope only when a periodic dump actually
++ * fires so in-flight bucket time is committed before snapshotting and the
++ * dump itself is not billed to the enclosing bucket. */
++static inline void
++npt_profile_maybe_dump_scoped(struct npt_profile_ring *p, uint8_t outer_bucket)
++{
++   if (!npt_profile_enabled() || !p)
++      return;
++   if (likely(npt_prof_load_u64(&p->dispatches) & 0xFFFu))
++      return;
++   const uint64_t now = npt_profile_now_ns_fast();
++   uint64_t last = atomic_load_explicit(&npt_profile.last_dump_ns,
++                                        memory_order_relaxed);
++   if (now > last && now - last >= npt_profile.period_ns) {
++      if (atomic_compare_exchange_strong_explicit(
++             &npt_profile.last_dump_ns, &last, now,
++             memory_order_acq_rel, memory_order_relaxed)) {
++         npt_profile_scope_exit(p);
++         npt_profile_dump("periodic");
++         npt_profile_scope_enter(p, outer_bucket);
 +      }
     }
  }
@@ -2323,10 +3492,10 @@ index b7ff91f..35b895b 100644
  
     npt_state.cbs = NULL;
 diff --git a/src/neptune/npt_resource.c b/src/neptune/npt_resource.c
-index 50d6624..faf0d41 100644
+index 50d6624..5e8b1fe 100644
 --- a/src/neptune/npt_resource.c
 +++ b/src/neptune/npt_resource.c
-@@ -19,16 +19,60 @@
+@@ -19,25 +19,71 @@
  #include "npt_context.h"
  #include "npt_hostmem.h"
  #include "npt_library.h"
@@ -2380,7 +3549,9 @@ index 50d6624..faf0d41 100644
 +}
 +
  void
- npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+-npt_resource_update(struct npt_context *ctx, uint64_t context_id,
++npt_resource_update(struct npt_context *ctx, struct npt_cs_decoder *dec,
++                    uint64_t context_id,
                      uint64_t resource_id, uint32_t subresource,
                      uint32_t row_pitch, uint32_t depth_pitch,
 -                    UNUSED uint32_t byte_size,
@@ -2388,14 +3559,42 @@ index 50d6624..faf0d41 100644
                      bool has_box,
                      uint32_t box_left, uint32_t box_top, uint32_t box_front,
                      uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
-@@ -102,18 +146,18 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+                     const void *payload)
+ {
+-   /* Recover the device and immediate context from the resource.
+-    * Both calls add refs that we release after UpdateSubresource. */
+-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
+-                                              NPT_OBJECT_TYPE_IUNKNOWN);
++   /* Resolve the resource and its registered type in one cached lookup
++    * (no object_mutex on hit). */
++   npt_object_type res_type = 0;
++   void *resource = npt_context_lookup_object_cached(
++      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
+    if (!resource) {
+       npt_log("resource_update: NULL resource");
+       return;
+@@ -50,7 +96,8 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+     * shape. WriteToSubresource requires the resource to be mapped, and the
+     * guest's no-pointer Map is local bookkeeping that never reaches the host,
+     * so the bracket has to be applied here. */
+-   if (npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D12RESOURCE)) {
++   if (unlikely(npt_object_type_is_compatible(res_type,
++                                              NPT_OBJECT_TYPE_ID3D12RESOURCE))) {
+       PFN_ID3D12Resource_WriteToSubresource wts12 =
+          NPT_COM_VTBL_FUNC(PFN_ID3D12Resource_WriteToSubresource,
+                            npt_com_vtable(resource),
+@@ -102,18 +149,21 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
     }
  
     if (context_id) {
 -      void *deferred = npt_context_lookup_object(
-+      void *d3d11_ctx = npt_context_lookup_object(
-          ctx, NULL, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+-         ctx, NULL, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
 -      if (!deferred) {
++      if (dec)
++         dec->cur_cmd_object_id = context_id;
++      npt_object_type ctx_type = 0;
++      void *d3d11_ctx = npt_context_lookup_object_cached(
++         ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, &ctx_type);
 +      if (!d3d11_ctx) {
           npt_log("resource_update: no context 0x%" PRIx64, context_id);
           return;
@@ -2407,15 +3606,15 @@ index 50d6624..faf0d41 100644
 -      update(deferred, resource, subresource, box_arg, payload, row_pitch,
 -             depth_pitch);
 +      const bool is_ctx1 = copy_flags &&
-+         npt_context_object_is(ctx, context_id,
-+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT1);
++         npt_object_type_derives_from(ctx_type,
++                                      NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT1);
 +      npt_d3d11_invoke_update_subresource(d3d11_ctx, is_ctx1, resource,
 +                                          subresource, box_arg, payload,
 +                                          row_pitch, depth_pitch, copy_flags);
        return;
     }
  
-@@ -140,12 +184,9 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+@@ -140,12 +190,9 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
        return;
     }
  
@@ -2431,7 +3630,65 @@ index 50d6624..faf0d41 100644
  
     npt_com_release(imm_ctx);
     npt_com_release(device);
-@@ -313,12 +354,21 @@ npt_resource_map_pinned(struct npt_context *ctx,
+@@ -160,12 +207,12 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+  * selects -- a resource registered under no precise type answers to either
+  * family -- and the object table only vetoes a definite contradiction. */
+ static bool
+-npt_resource_family_matches(struct npt_context *ctx, uint64_t resource_id,
+-                            uint64_t context_id, const char *what)
++npt_resource_family_matches_type(npt_object_type res_type, uint64_t resource_id,
++                                 uint64_t context_id, const char *what)
+ {
+    const npt_object_type want = context_id ? NPT_OBJECT_TYPE_ID3D11RESOURCE
+                                            : NPT_OBJECT_TYPE_ID3D12RESOURCE;
+-   if (npt_context_object_is(ctx, resource_id, want))
++   if (likely(npt_object_type_is_compatible(res_type, want)))
+       return true;
+ 
+    npt_log("%s: resource 0x%" PRIx64 " is not a D3D%s resource "
+@@ -233,7 +280,7 @@ npt_sync_map_remove(struct npt_context *ctx, struct npt_sync_map_entry *e)
+ }
+ 
+ static HRESULT
+-npt_resource_map_pinned(struct npt_context *ctx,
++npt_resource_map_pinned(struct npt_context *ctx, struct npt_cs_decoder *dec,
+                         uint64_t context_id, uint64_t resource_id,
+                         uint32_t subresource, uint32_t access_flags,
+                         uint32_t api_map_flags,
+@@ -252,14 +299,15 @@ npt_resource_map_pinned(struct npt_context *ctx,
+    *out_mapped_size = 0;
+    *out_external_cookie = NPT_EXTERNAL_COOKIE_NONE;
+ 
+-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
+-                                              NPT_OBJECT_TYPE_IUNKNOWN);
++   npt_object_type res_type = 0;
++   void *resource = npt_context_lookup_object_cached(
++      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
+    if (!resource) {
+       npt_log("map_resource: NULL resource");
+       return NPT_E_FAIL;
+    }
+-   if (!npt_resource_family_matches(ctx, resource_id, context_id,
+-                                    "map_resource"))
++   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
++                                         "map_resource"))
+       return NPT_E_INVALIDARG;
+ 
+    if ((uint64_t)shmem_offset >= shmem_res->size) {
+@@ -302,8 +350,10 @@ npt_resource_map_pinned(struct npt_context *ctx,
+       }
+       mapped.pData = pData;
+    } else {
+-      void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
+-                                                NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
++      if (dec)
++         dec->cur_cmd_object_id = context_id;
++      void *imm_ctx = npt_context_lookup_object_cached(
++         ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
+       if (!imm_ctx) {
+          npt_log("map_resource: NULL immediate context");
+          return NPT_E_FAIL;
+@@ -313,12 +363,21 @@ npt_resource_map_pinned(struct npt_context *ctx,
  
        /* May block on GPU sync; the guest's spin on the ring head
         * propagates the stall. */
@@ -2453,12 +3710,135 @@ index 50d6624..faf0d41 100644
  
        /* A DO_NOT_WAIT Map that finds the resource busy must still make
         * progress: neither backend commits the pending work behind it, so
+@@ -408,7 +467,7 @@ npt_resource_map_pinned(struct npt_context *ctx,
+ }
+ 
+ static HRESULT
+-npt_resource_unmap_pinned(struct npt_context *ctx,
++npt_resource_unmap_pinned(struct npt_context *ctx, struct npt_cs_decoder *dec,
+                           uint64_t context_id, uint64_t resource_id,
+                           uint32_t subresource,
+                           struct npt_resource *shmem_res,
+@@ -417,14 +476,15 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
+                           uint64_t written_range_begin,
+                           uint64_t written_range_end)
+ {
+-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
+-                                              NPT_OBJECT_TYPE_IUNKNOWN);
++   npt_object_type res_type = 0;
++   void *resource = npt_context_lookup_object_cached(
++      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
+    if (!resource) {
+       npt_log("unmap_resource: NULL resource");
+       return NPT_E_FAIL;
+    }
+-   if (!npt_resource_family_matches(ctx, resource_id, context_id,
+-                                    "unmap_resource"))
++   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
++                                         "unmap_resource"))
+       return NPT_E_INVALIDARG;
+ 
+    /* Bounds check the slot window. */
+@@ -446,8 +506,10 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
+          return NPT_E_FAIL;
+       }
+ 
+-      void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
+-                                                 NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
++      if (dec)
++         dec->cur_cmd_object_id = context_id;
++      void *imm_ctx = npt_context_lookup_object_cached(
++         ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
+       if (!imm_ctx) {
+          npt_log("unmap_resource: NULL immediate context");
+          return NPT_E_FAIL;
+@@ -532,8 +594,10 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
+       return NPT_S_OK;
+    }
+ 
+-   void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
+-                                              NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
++   if (dec)
++      dec->cur_cmd_object_id = context_id;
++   void *imm_ctx = npt_context_lookup_object_cached(
++      ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
+    if (!imm_ctx) {
+       npt_log("unmap_resource: NULL immediate context");
+       return NPT_E_FAIL;
+@@ -552,7 +616,7 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
+ /* MAP/UNMAP copy through the guest's shmem for the whole call, outside
+  * resource_mutex, so the shmem resource is pinned around it. */
+ HRESULT
+-npt_resource_map(struct npt_context *ctx,
++npt_resource_map(struct npt_context *ctx, struct npt_cs_decoder *dec,
+                  uint64_t context_id, uint64_t resource_id,
+                  uint32_t subresource, uint32_t access_flags,
+                  uint32_t api_map_flags, uint32_t shmem_res_id,
+@@ -576,7 +640,7 @@ npt_resource_map(struct npt_context *ctx,
+       return NPT_E_FAIL;
+    }
+    const HRESULT hr = npt_resource_map_pinned(
+-      ctx, context_id, resource_id, subresource, access_flags,
++      ctx, dec, context_id, resource_id, subresource, access_flags,
+       api_map_flags, shmem_res, read_range_begin, read_range_end,
+       byte_size, mip_rows, mip_depth, shmem_offset,
+       out_row_pitch, out_depth_pitch, out_mapped_size,
+@@ -587,6 +651,7 @@ npt_resource_map(struct npt_context *ctx,
+ 
+ HRESULT
+ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
++                                     struct npt_cs_decoder *dec,
+                                      uint64_t buffer_id,
+                                      uint32_t shmem_res_id,
+                                      uint64_t byte_size,
+@@ -598,8 +663,8 @@ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
+    if (!byte_size || cookie == NPT_EXTERNAL_COOKIE_NONE || reserved)
+       return NPT_E_INVALIDARG;
+ 
+-   void *buffer = npt_context_lookup_object(ctx, NULL, buffer_id,
+-                                            NPT_OBJECT_TYPE_ID3D11BUFFER);
++   void *buffer = npt_context_lookup_object_cached(
++      ctx, dec, buffer_id, NPT_OBJECT_TYPE_ID3D11BUFFER, NULL);
+    if (!buffer) {
+       npt_log("bind_d3d11_buffer_shmem: NULL buffer");
+       return NPT_E_INVALIDARG;
+@@ -644,7 +709,7 @@ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
+ }
+ 
+ HRESULT
+-npt_resource_unmap(struct npt_context *ctx,
++npt_resource_unmap(struct npt_context *ctx, struct npt_cs_decoder *dec,
+                    uint64_t context_id, uint64_t resource_id,
+                    uint32_t subresource, uint32_t shmem_res_id,
+                    uint32_t shmem_offset, uint64_t byte_size,
+@@ -659,7 +724,7 @@ npt_resource_unmap(struct npt_context *ctx,
+       return NPT_E_FAIL;
+    }
+    const HRESULT hr = npt_resource_unmap_pinned(
+-      ctx, context_id, resource_id, subresource, shmem_res, shmem_offset,
++      ctx, dec, context_id, resource_id, subresource, shmem_res, shmem_offset,
+       byte_size, access_flags, written_range_begin, written_range_end);
+    npt_context_unpin_resource(ctx, shmem_res);
+    return hr;
 diff --git a/src/neptune/npt_resource.h b/src/neptune/npt_resource.h
-index 7284986..2fe7888 100644
+index 7284986..664c064 100644
 --- a/src/neptune/npt_resource.h
 +++ b/src/neptune/npt_resource.h
-@@ -30,7 +30,7 @@ void
- npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+@@ -16,6 +16,7 @@
+ #include "npt_com.h"
+ 
+ struct npt_context;
++struct npt_cs_decoder;
+ 
+ /* Hard cap on per-call payload byte_size: 2 GB, the guest client's map
+  * slot cap, and bounded so the byte_size+7 alignment math can't wrap to 0
+@@ -27,10 +28,11 @@ struct npt_context;
+  * `context_id` names the deferred context to record a D3D11 update on;
+  * 0 applies it on the immediate context. */
+ void
+-npt_resource_update(struct npt_context *ctx, uint64_t context_id,
++npt_resource_update(struct npt_context *ctx, struct npt_cs_decoder *dec,
++                    uint64_t context_id,
                      uint64_t resource_id, uint32_t subresource,
                      uint32_t row_pitch, uint32_t depth_pitch,
 -                    uint32_t byte_size,
@@ -2466,11 +3846,79 @@ index 7284986..2fe7888 100644
                      bool has_box,
                      uint32_t box_left, uint32_t box_top, uint32_t box_front,
                      uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
+@@ -39,7 +41,7 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+ /* RESOURCE_MAP.  read_range_{begin,end} are accepted for the D3D12
+  * path (pReadRange) and ignored on D3D11. */
+ HRESULT
+-npt_resource_map(struct npt_context *ctx,
++npt_resource_map(struct npt_context *ctx, struct npt_cs_decoder *dec,
+                  uint64_t context_id, uint64_t resource_id,
+                  uint32_t subresource, uint32_t access_flags,
+                  uint32_t api_map_flags, uint32_t shmem_res_id,
+@@ -53,6 +55,7 @@ npt_resource_map(struct npt_context *ctx,
+ /* RESOURCE_BIND_D3D11_BUFFER_SHMEM. */
+ HRESULT
+ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
++                                     struct npt_cs_decoder *dec,
+                                      uint64_t buffer_id,
+                                      uint32_t shmem_res_id,
+                                      uint64_t byte_size,
+@@ -61,7 +64,7 @@ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
+ /* RESOURCE_UNMAP.  written_range_{begin,end} are accepted for the
+  * D3D12 path (pWrittenRange) and ignored on D3D11. */
+ HRESULT
+-npt_resource_unmap(struct npt_context *ctx,
++npt_resource_unmap(struct npt_context *ctx, struct npt_cs_decoder *dec,
+                    uint64_t context_id, uint64_t resource_id,
+                    uint32_t subresource, uint32_t shmem_res_id,
+                    uint32_t shmem_offset, uint64_t byte_size,
 diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
-index 0f56d73..785d191 100644
+index 0f56d73..3cbff47 100644
 --- a/src/neptune/npt_ring.c
 +++ b/src/neptune/npt_ring.c
-@@ -228,23 +228,29 @@ npt_ring_store_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
+@@ -100,6 +100,41 @@ npt_ring_store_head(struct npt_ring *ring, uint32_t ring_head)
+    atomic_store_explicit(ring->control.head, ring_head, memory_order_release);
+ }
+ 
++static void
++npt_ring_publish_head(struct npt_ring *ring, uint32_t cur_ring_head)
++{
++   ring->has_pending_head = false;
++   npt_ring_store_head(ring, cur_ring_head);
++
++   /* Dekker pairing with npt_ring_wait_peer_seqno: it registers as
++    * a waiter, fences, then reads the head; this side publishes the
++    * head, fences, then reads the waiter count.  One of the two
++    * always sees the other, so a waiter never sleeps on a head that
++    * was published without a broadcast. */
++   atomic_thread_fence(memory_order_seq_cst);
++   if (unlikely(atomic_load_explicit(&ring->peer_waiters,
++                                     memory_order_acquire)) &&
++       npt_seqno_ge(cur_ring_head,
++                    atomic_load_explicit(&ring->peer_wake_at,
++                                         memory_order_relaxed)))
++      npt_ring_wake(ring);
++
++   if (unlikely(atomic_load_explicit(&ring->watch_pending,
++                                     memory_order_relaxed)))
++      npt_ring_settle_watches(ring, cur_ring_head);
++
++   if (unlikely(atomic_load_explicit(&ring->context->wait_ring.id,
++                                     memory_order_acquire) == ring->id))
++      npt_context_on_ring_seqno_update(ring->context, ring->id, cur_ring_head);
++}
++
++void
++npt_ring_flush_pending_head(struct npt_ring *ring)
++{
++   if (ring && ring->has_pending_head)
++      npt_ring_publish_head(ring, ring->pending_head);
++}
++
+ static void
+ npt_ring_unset_status_bits(struct npt_ring *ring, uint32_t mask)
+ {
+@@ -228,23 +263,32 @@ npt_ring_store_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
      * wait_virtqueue_seqno waiter share this mutex/cond and test
      * different predicates, so a single wake could land on a waiter that
      * just sleeps again and swallow it. */
@@ -2487,6 +3935,9 @@ index 0f56d73..785d191 100644
  bool
  npt_ring_wait_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
  {
++   if (npt_ring_current() == ring)
++      npt_ring_flush_pending_head(ring);
++
     bool ok = true;
 -   mtx_lock(&ring->mutex);
 +   struct npt_profile_ring *prof = npt_profile_current_ring();
@@ -2505,62 +3956,180 @@ index 0f56d73..785d191 100644
  
     return ok && !stopped;
  }
-@@ -324,24 +330,39 @@ npt_ring_submit_cmd(struct npt_ring *ring,
-       /* Peek for per-method attribution; the dispatcher peeks again. */
+@@ -266,7 +310,7 @@ npt_ring_now(void)
+ static bool
+ npt_ring_feedback_pending(const struct npt_context *ctx)
+ {
+-   return atomic_load_explicit((_Atomic uint32_t *)&ctx->feedback.pending_count,
++   return atomic_load_explicit(&ctx->feedback.pending_count,
+                                memory_order_relaxed) != 0;
+ }
+ 
+@@ -304,6 +348,13 @@ npt_ring_relax(uint32_t *iter)
+ #endif
+ }
+ 
++/* Batch head publication across fire-and-forget commands to amortize the
++ * shared-memory release store and seq_cst Dekker fence while still freeing
++ * ring space promptly mid-batch.  Sync replies, control/wait commands, and
++ * batch ends always publish immediately. */
++#define NPT_RING_HEAD_PUBLISH_CMDS  32u
++#define NPT_RING_HEAD_PUBLISH_BYTES 16384u
++
+ static bool
+ npt_ring_submit_cmd(struct npt_ring *ring,
+                     const uint8_t *buffer,
+@@ -318,64 +369,112 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+ 
+    npt_cs_decoder_set_buffer_stream(dec, buffer, size);
+    const bool prof_enabled = npt_profile_enabled();
+-   npt_profile_record_read(&ring->profile, (uint32_t)size);
++   if (unlikely(prof_enabled)) {
++      npt_profile_record_read(&ring->profile, (uint32_t)size);
++      npt_profile_scope_enter(&ring->profile, NPT_PROFILE_BUCKET_RPC_DECODE);
++   }
++
++   const uint32_t publish_bytes =
++      MIN2(ring->buffer.size >> 2, NPT_RING_HEAD_PUBLISH_BYTES);
++   const uint32_t cmd_resource_update =
++      NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_RESOURCE,
++                             NPT_TRANSPORT_RESOURCE_UPDATE);
++   uint32_t published_head = ring_head;
++   uint32_t unpub_cmds = 0;
+ 
+    while (npt_cs_decoder_has_command(dec)) {
+-      /* Peek for per-method attribution; the dispatcher peeks again. */
        uint32_t cmd_type = 0;
++      uint32_t cmd_flags = 0;
++      if (likely((size_t)(dec->end - dec->cur) >= sizeof(struct npt_command_header))) {
++         memcpy(&cmd_type,
++                dec->cur + offsetof(struct npt_command_header, cmd_type),
++                sizeof(cmd_type));
++         memcpy(&cmd_flags,
++                dec->cur + offsetof(struct npt_command_header, cmd_flags),
++                sizeof(cmd_flags));
++      }
++
++      const uint32_t group = (cmd_type >> 24) & 0xFFu;
++      const bool is_sync_or_ctrl =
++         (cmd_flags & NPT_CMD_FLAG_REPLY) ||
++         (group == 0u && cmd_type != cmd_resource_update);
++
++      /* Flush any batched head before a sync/control command (such as
++       * WAIT_PEER, WAIT_VQ_SEQNO, COM_RELEASE, MAP/UNMAP) so peers and
++       * waiters always see prior commands' progress first. */
++      if (unlikely(is_sync_or_ctrl) && ring->has_pending_head) {
++         npt_ring_publish_head(ring, ring->pending_head);
++         published_head = ring->pending_head;
++         unpub_cmds = 0;
++      }
++
        uint64_t t0 = 0;
-+      bool sub_scope = false;
-       if (prof_enabled) {
-+         npt_profile_scope_enter(&ring->profile, NPT_PROFILE_BUCKET_RPC_DECODE);
-          struct npt_command_header peek;
-          npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
-          cmd_type = peek.cmd_type;
+-      if (prof_enabled) {
+-         struct npt_command_header peek;
+-         npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
+-         cmd_type = peek.cmd_type;
 -         t0 = npt_profile_now_ns();
++      bool sub_scope = false;
++      if (unlikely(prof_enabled)) {
 +         const enum npt_profile_bucket cmd_bucket =
 +            npt_profile_classify_cmd(cmd_type);
 +         if (cmd_bucket != NPT_PROFILE_BUCKET_RPC_DECODE) {
 +            npt_profile_scope_enter(&ring->profile, (uint8_t)cmd_bucket);
 +            sub_scope = true;
 +         } else {
-+            t0 = npt_profile_now_ns();
++            t0 = npt_profile_now_ns_fast();
 +         }
        }
  
-       if (!npt_context_dispatch_one_command(ring->context, &ring->dispatch,
-                                             dec, &ring->encoder)) {
-+         if (prof_enabled) {
+-      if (!npt_context_dispatch_one_command(ring->context, &ring->dispatch,
+-                                            dec, &ring->encoder)) {
++      if (unlikely(!npt_context_dispatch_one_command(ring->context, &ring->dispatch,
++                                                     dec, &ring->encoder))) {
++         if (unlikely(prof_enabled)) {
 +            if (sub_scope)
 +               npt_profile_scope_exit(&ring->profile);
 +            npt_profile_scope_exit(&ring->profile);
 +         }
++         npt_ring_flush_pending_head(ring);
           npt_log("ring_submit_cmd: dispatch failed");
           npt_cs_decoder_reset(dec);
           return false;
        }
  
-       if (prof_enabled) {
+-      if (prof_enabled) {
 -         const uint64_t dispatch_ns = npt_profile_now_ns() - t0;
++      if (unlikely(prof_enabled)) {
 +         const uint64_t dispatch_ns =
 +            sub_scope ? npt_profile_scope_exit(&ring->profile)
-+                      : (npt_profile_now_ns() - t0);
++                      : (npt_profile_now_ns_fast() - t0);
           npt_profile_record_dispatch(&ring->profile, cmd_type, dispatch_ns);
 -         npt_profile_maybe_dump(&ring->profile);
        }
  
-       /* Publish head mid-stream so the producer can refill space. */
-@@ -374,6 +395,11 @@ npt_ring_submit_cmd(struct npt_ring *ring,
-        * single-threaded; the poll rate-limits itself and early-outs when
-        * nothing is pending. */
-       npt_feedback_poll(ring->context, &ring->feedback_poll_skip);
+-      /* Publish head mid-stream so the producer can refill space. */
+-      const uint32_t cur_ring_head = ring_head + (dec->cur - buffer);
+-      npt_ring_store_head(ring, cur_ring_head);
+-
+-      /* Dekker pairing with npt_ring_wait_peer_seqno: it registers as
+-       * a waiter, fences, then reads the head; this side publishes the
+-       * head, fences, then reads the waiter count.  One of the two
+-       * always sees the other, so a waiter never sleeps on a head that
+-       * was published without a broadcast. */
+-      atomic_thread_fence(memory_order_seq_cst);
+-      if (unlikely(atomic_load_explicit(&ring->peer_waiters,
+-                                        memory_order_acquire)) &&
+-          npt_seqno_ge(cur_ring_head,
+-                       atomic_load_explicit(&ring->peer_wake_at,
+-                                            memory_order_relaxed)))
+-         npt_ring_wake(ring);
+-
+-      if (unlikely(atomic_load_explicit(&ring->watch_pending,
+-                                        memory_order_relaxed)))
+-         npt_ring_settle_watches(ring, cur_ring_head);
+-
+-      npt_context_on_ring_seqno_update(ring->context, ring->id, cur_ring_head);
++      const uint32_t cur_ring_head = ring_head + (uint32_t)(dec->cur - buffer);
++      ring->pending_head = cur_ring_head;
++      ring->has_pending_head = true;
++      unpub_cmds++;
 +
-+      if (prof_enabled) {
-+         npt_profile_scope_exit(&ring->profile);
-+         npt_profile_maybe_dump(&ring->profile);
++      if (unlikely(is_sync_or_ctrl ||
++                   unpub_cmds >= NPT_RING_HEAD_PUBLISH_CMDS ||
++                   (cur_ring_head - published_head) >= publish_bytes ||
++                   !npt_cs_decoder_has_command(dec))) {
++         npt_ring_publish_head(ring, cur_ring_head);
++         published_head = cur_ring_head;
++         unpub_cmds = 0;
 +      }
+ 
+       /* A sustained batch keeps the ring busy for seconds at a time, so
+        * publishing feedback only once the ring drains would freeze the
+        * guest-visible fence values and stall every guest wait keyed on them.
+        * This runs on the dispatch thread, keeping the host D3D11 context
+-       * single-threaded; the poll rate-limits itself and early-outs when
+-       * nothing is pending. */
+-      npt_feedback_poll(ring->context, &ring->feedback_poll_skip);
++       * single-threaded; the inline fast path skips the out-of-line call
++       * while the countdown is nonzero or nothing is pending. */
++      npt_feedback_poll_fast(ring->context, &ring->context->feedback,
++                             &ring->feedback_poll_skip);
++
++      if (unlikely(prof_enabled))
++         npt_profile_maybe_dump_scoped(&ring->profile,
++                                       NPT_PROFILE_BUCKET_RPC_DECODE);
     }
  
++   if (unlikely(ring->has_pending_head))
++      npt_ring_publish_head(ring, ring->pending_head);
++
++   if (unlikely(prof_enabled))
++      npt_profile_scope_exit(&ring->profile);
++
     npt_cs_decoder_reset(dec);
-@@ -390,6 +416,8 @@ npt_ring_thread(void *arg)
+    return true;
+ }
+@@ -390,6 +489,8 @@ npt_ring_thread(void *arg)
     snprintf(thread_name, ARRAY_SIZE(thread_name), "npt-ring-%d", ctx->ctx_id);
     u_thread_setname(thread_name);
     npt_ring_thread_current = ring;
@@ -2569,7 +4138,7 @@ index 0f56d73..785d191 100644
  
  #if defined(__APPLE__)
     /* Darwin has no per-thread nice: setpriority(PRIO_PROCESS, 0, ...)
-@@ -457,8 +485,9 @@ npt_ring_thread(void *arg)
+@@ -457,8 +558,9 @@ npt_ring_thread(void *arg)
        bool notified = false;
        bool parked_empty = false;
        if (idle_timed && npt_ring_now() >= idle_since + ring->idle_timeout) {
@@ -2581,7 +4150,7 @@ index 0f56d73..785d191 100644
  
           /* Clearing the flags, reading the tail and entering the wait
            * all happen under ring->mutex -- the lock the notify helpers
-@@ -466,7 +495,9 @@ npt_ring_thread(void *arg)
+@@ -466,7 +568,9 @@ npt_ring_thread(void *arg)
            * mid-decision unmissable: it either lands before the clear and
            * is seen here, or it blocks on the mutex until this thread is
            * inside the wait, where the broadcast reaches it. */
@@ -2592,7 +4161,7 @@ index 0f56d73..785d191 100644
           ring->pending_notify = false;
           /* A poll is owed if an entry is on the pending list or one was
            * armed off this thread since the last look. */
-@@ -484,6 +515,11 @@ npt_ring_thread(void *arg)
+@@ -484,6 +588,11 @@ npt_ring_thread(void *arg)
           npt_ring_set_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
           const bool wait = ring->buffer.cur == npt_ring_load_tail(ring);
           if (wait && ring->started) {
@@ -2604,7 +4173,7 @@ index 0f56d73..785d191 100644
              if (poll_owed) {
                 /* Sleep straight to the next poll deadline instead of
                  * spending the yield/10us relax ramp to get there. */
-@@ -501,6 +537,11 @@ npt_ring_thread(void *arg)
+@@ -501,6 +610,11 @@ npt_ring_thread(void *arg)
                    ring->park_ns = NPT_RING_PARK_MIN_NS;
                 }
              }
@@ -2616,7 +4185,7 @@ index 0f56d73..785d191 100644
           }
           npt_ring_unset_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
           /* Only a guest doorbell puts the thread back on the hot path.
-@@ -509,11 +550,10 @@ npt_ring_thread(void *arg)
+@@ -509,11 +623,10 @@ npt_ring_thread(void *arg)
            * wait exists to avoid -- so read the doorbell flag rather than
            * the wait's return code, which cannot tell them apart. */
           notified = ring->pending_notify;
@@ -2631,7 +4200,7 @@ index 0f56d73..785d191 100644
  
           if (!ring->started)
              break;
-@@ -534,7 +574,9 @@ npt_ring_thread(void *arg)
+@@ -534,7 +647,9 @@ npt_ring_thread(void *arg)
           }
  
           const uint32_t ring_head = ring->buffer.cur;
@@ -2641,7 +4210,7 @@ index 0f56d73..785d191 100644
  
           if (!npt_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head)) {
              ret = -EINVAL;
-@@ -544,6 +586,10 @@ npt_ring_thread(void *arg)
+@@ -544,6 +659,10 @@ npt_ring_thread(void *arg)
           relax_iter = 0;
           idle_timed = false;
        } else {
@@ -2652,7 +4221,7 @@ index 0f56d73..785d191 100644
           if (!idle_timed && relax_iter + 1 >= NPT_RING_RELAX_SLEEP_ITER) {
              idle_since = npt_ring_now();
              idle_timed = true;
-@@ -556,6 +602,8 @@ npt_ring_thread(void *arg)
+@@ -556,6 +675,8 @@ npt_ring_thread(void *arg)
                                               &wait_ring_seqno)) {
              const uint32_t ring_tail = npt_ring_load_tail(ring);
              if (unlikely(!npt_seqno_ge(ring_tail, wait_ring_seqno))) {
@@ -2661,7 +4230,7 @@ index 0f56d73..785d191 100644
                 npt_log("%s: ring seqno(%u) unable to reach wait seqno(%u)",
                         __func__, ring_tail, wait_ring_seqno);
                 ret = -EINVAL;
-@@ -582,15 +630,20 @@ npt_ring_thread(void *arg)
+@@ -582,15 +703,20 @@ npt_ring_thread(void *arg)
  
           /* Straight back into the park after an empty one: the relax
            * nanosleep cannot be cut short by a doorbell. */
@@ -2688,7 +4257,7 @@ index 0f56d73..785d191 100644
        }
     }
  
-@@ -599,6 +652,8 @@ npt_ring_thread(void *arg)
+@@ -599,6 +725,8 @@ npt_ring_thread(void *arg)
        npt_context_on_ring_fatal(ring->context);
     }
  
@@ -2697,7 +4266,7 @@ index 0f56d73..785d191 100644
     return ret;
  }
  
-@@ -642,27 +697,30 @@ npt_ring_stop(struct npt_ring *ring)
+@@ -642,27 +770,30 @@ npt_ring_stop(struct npt_ring *ring)
  void
  npt_ring_notify(struct npt_ring *ring)
  {
@@ -2734,7 +4303,16 @@ index 0f56d73..785d191 100644
  }
  
  static void
-@@ -680,15 +738,19 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+@@ -673,6 +804,8 @@ void
+ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+                          uint64_t target_id, uint32_t seqno)
+ {
++   npt_ring_flush_pending_head(self);
++
+    const uint64_t report_ns = 5000000000ull;
+    const uint64_t t0 = npt_ring_now();
+    uint64_t next_report = t0 + report_ns;
+@@ -680,15 +813,19 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
     /* Register as a waiter under the list lock: destroy_by_id drops a
      * ring only once it sees no waiters under that same lock, so from
      * here until the decrement the target cannot go away. */
@@ -2757,7 +4335,7 @@ index 0f56d73..785d191 100644
     struct npt_ring_peer_wait wait = { .seqno = seqno };
     list_addtail(&wait.head, &target->peer_waits);
     npt_ring_update_peer_wake_at(target);
-@@ -702,7 +764,9 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+@@ -702,7 +839,9 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
     atomic_thread_fence(memory_order_seq_cst);
     while (!npt_seqno_ge(npt_ring_load_head(target), seqno) &&
            target->started && self->started && !ctx->cs_fatal_error) {
@@ -2767,7 +4345,7 @@ index 0f56d73..785d191 100644
        const uint64_t now = npt_ring_now();
        if (now >= next_report) {
           npt_log("wait_peer: ring %" PRIu64 " has waited %" PRIu64
-@@ -715,7 +779,7 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+@@ -715,7 +854,7 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
     list_del(&wait.head);
     npt_ring_update_peer_wake_at(target);
     atomic_fetch_sub_explicit(&target->peer_waiters, 1, memory_order_relaxed);
@@ -2776,7 +4354,7 @@ index 0f56d73..785d191 100644
     atomic_fetch_sub_explicit(&target->peer_pins, 1, memory_order_release);
  }
  
-@@ -859,7 +923,8 @@ npt_ring_validate_layout(const struct npt_ring_layout *layout)
+@@ -859,7 +998,8 @@ npt_ring_validate_layout(const struct npt_ring_layout *layout)
  struct npt_ring *
  npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id)
  {
@@ -2786,7 +4364,7 @@ index 0f56d73..785d191 100644
     struct npt_ring *ring = NULL;
     list_for_each_entry(struct npt_ring, r, &ctx->rings, head) {
        if (r->id == ring_id) {
-@@ -867,7 +932,7 @@ npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id)
+@@ -867,7 +1007,7 @@ npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id)
           break;
        }
     }
@@ -2795,7 +4373,7 @@ index 0f56d73..785d191 100644
     return ring;
  }
  
-@@ -954,13 +1019,15 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
+@@ -954,13 +1094,15 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
     }
  
     ring->id = cmd->ring_id;
@@ -2812,7 +4390,7 @@ index 0f56d73..785d191 100644
     if (cmd->monitor_report_period_us) {
        ring->monitor = true;
        npt_ring_heartbeat(ring);
-@@ -969,7 +1036,7 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
+@@ -969,7 +1111,7 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
        atomic_store_explicit(&ctx->multi_ring, true, memory_order_release);
     list_addtail(&ring->head, &ctx->rings);
     cnd_broadcast(&ctx->ring_cond);
@@ -2821,6 +4399,35 @@ index 0f56d73..785d191 100644
  
     if (cmd->monitor_report_period_us &&
         !npt_context_ring_monitor_init(ctx, cmd->monitor_report_period_us)) {
+diff --git a/src/neptune/npt_ring.h b/src/neptune/npt_ring.h
+index 24611b2..1002116 100644
+--- a/src/neptune/npt_ring.h
++++ b/src/neptune/npt_ring.h
+@@ -76,6 +76,11 @@ struct npt_ring {
+    uint64_t park_ns;
+    /* Per-ring countdown for npt_feedback_poll (dispatch-thread private). */
+    uint32_t feedback_poll_skip;
++   /* Latest decoded ring head not yet published to control.head (ring-thread
++    * private).  Flushed periodically mid-batch, on sync/control commands,
++    * before blocking waits, and unconditionally at end of batch. */
++   uint32_t pending_head;
++   bool has_pending_head;
+    void *cmd;
+ 
+    mtx_t mutex;
+@@ -247,6 +252,12 @@ npt_ring_from_dispatch(struct npt_dispatch_context *dispatch)
+ struct npt_ring *
+ npt_ring_current(void);
+ 
++/* Publish any batched ring head immediately (ring-thread only).  Called
++ * before blocking on another ring or waiting for an object registered by a
++ * peer ring so cross-ring ordering edges can never deadlock. */
++void
++npt_ring_flush_pending_head(struct npt_ring *ring);
++
+ /* Block the calling ring thread until ring target_id's decode position
+  * reaches seqno.  Returns once satisfied, once the target stops or is
+  * gone (a destroyed ring was drained by its DESTROY_RING, so the edge
 diff --git a/src/neptune/npt_shared.c b/src/neptune/npt_shared.c
 index d185cb3..84385de 100644
 --- a/src/neptune/npt_shared.c
