@@ -142,8 +142,9 @@ extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
 '''
         self.assertEqual(scan_source_text(good_ntddi, 'viogpu3d/driver.cpp'), [])
 
-        # 4. Properly guarded with #ifndef VIOGPU_WIN7 (non-Vista file) -> PASS.
-        good_ifndef_win7 = '''
+        # 4. Bare `#ifndef VIOGPU_WIN7` alone STILL leaks into Vista (which defines VIOGPU_VISTA=1,
+        # not VIOGPU_WIN7), even when VIOGPU_VISTA does not appear anywhere in the file -> MUST FAIL!
+        bare_ifndef_win7 = '''
 extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
 {
 #ifndef VIOGPU_WIN7
@@ -152,48 +153,87 @@ extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
     return STATUS_SUCCESS;
 }
 '''
-        self.assertEqual(scan_source_text(good_ifndef_win7, 'viogpu3d/driver.cpp'), [])
+        v_bare_win7 = scan_source_text(bare_ifndef_win7, 'viogpu3d/driver.cpp')
+        self.assertIn('UNCONDITIONAL_EX_INITIALIZE_DRIVER_RUNTIME', [v.rule for v in v_bare_win7])
 
-        # 5. File with VIOGPU_VISTA that only guards `#ifndef VIOGPU_WIN7` leaks into Vista -> FAIL!
-        vista_leak = '''
+        # 5. `#ifdef VIOGPU_VISTA ... #else` leaks into Win7 -> MUST FAIL!
+        vista_else_leak = '''
 extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
 {
 #ifdef VIOGPU_VISTA
     ULONG ver = 1;
-#endif
-#ifndef VIOGPU_WIN7
+#else
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
 #endif
     return STATUS_SUCCESS;
 }
 '''
-        v_vista = scan_source_text(vista_leak, 'viogpu3d/driver.cpp')
-        self.assertIn('UNCONDITIONAL_EX_INITIALIZE_DRIVER_RUNTIME', [v.rule for v in v_vista])
+        v_vista_else = scan_source_text(vista_else_leak, 'viogpu3d/driver.cpp')
+        self.assertIn('UNCONDITIONAL_EX_INITIALIZE_DRIVER_RUNTIME', [v.rule for v in v_vista_else])
 
-        # 6. File with VIOGPU_VISTA properly guarded with !defined(VIOGPU_VISTA) && !defined(VIOGPU_WIN7) -> PASS!
-        vista_safe = '''
+        # 6. `#ifdef VIOGPU_WIN8 ... #else` leaks into BOTH Vista and Win7 -> MUST FAIL!
+        win8_else_leak = '''
 extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
 {
-#ifdef VIOGPU_VISTA
-    ULONG ver = 1;
+#ifdef VIOGPU_WIN8
+    ULONG ver = 8;
+#else
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
 #endif
+    return STATUS_SUCCESS;
+}
+'''
+        v_win8_else = scan_source_text(win8_else_leak, 'viogpu3d/driver.cpp')
+        self.assertIn('UNCONDITIONAL_EX_INITIALIZE_DRIVER_RUNTIME', [v.rule for v in v_win8_else])
+
+        # 7. Properly guarded with !defined(VIOGPU_VISTA) && !defined(VIOGPU_WIN7) -> PASS!
+        vista_win7_safe = '''
+extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
+{
 #if !defined(VIOGPU_VISTA) && !defined(VIOGPU_WIN7)
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
 #endif
     return STATUS_SUCCESS;
 }
 '''
-        self.assertEqual(scan_source_text(vista_safe, 'viogpu3d/driver.cpp'), [])
+        self.assertEqual(scan_source_text(vista_win7_safe, 'viogpu3d/driver.cpp'), [])
 
-        # 7. Dynamic runtime lookup via MmGetSystemRoutineAddress -> PASS!
+        # 8. Properly guarded via `#ifndef VIOGPU_WDDM1` or `#else` of Vista||Win7 -> PASS!
+        wddm1_safe = '''
+extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
+{
+#ifndef VIOGPU_WDDM1
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+#endif
+    return STATUS_SUCCESS;
+}
+'''
+        self.assertEqual(scan_source_text(wddm1_safe, 'viogpu3d/driver.cpp'), [])
+
+        else_after_vista_or_win7 = '''
+extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
+{
+#if defined(VIOGPU_VISTA) || defined(VIOGPU_WIN7)
+    ULONG legacy = 1;
+#else
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+#endif
+    return STATUS_SUCCESS;
+}
+'''
+        self.assertEqual(scan_source_text(else_after_vista_or_win7, 'viogpu3d/driver.cpp'), [])
+
+        # 9. Dynamic runtime lookup via MmGetSystemRoutineAddress, including pointer variable
+        # whose name contains the substring `ExInitializeDriverRuntime` -> PASS!
         dynamic_optin = '''
 extern "C" NTSTATUS DriverEntry(DRIVER_OBJECT *drv, UNICODE_STRING *reg)
 {
     typedef VOID (*PFN_EX_INIT_DRV_RT)(ULONG);
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"ExInitializeDriverRuntime");
-    PFN_EX_INIT_DRV_RT pfn = (PFN_EX_INIT_DRV_RT)MmGetSystemRoutineAddress(&name);
-    if (pfn) {
-        pfn(DrvRtPoolNxOptIn);
+    PFN_EX_INIT_DRV_RT pExInitializeDriverRuntime =
+        (PFN_EX_INIT_DRV_RT)MmGetSystemRoutineAddress(&name);
+    if (pExInitializeDriverRuntime) {
+        pExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     }
     return STATUS_SUCCESS;
 }

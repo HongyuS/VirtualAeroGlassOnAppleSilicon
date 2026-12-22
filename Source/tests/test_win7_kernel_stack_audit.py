@@ -474,8 +474,9 @@ Disassembly of section .text:
         self.assertEqual(report['max_call_chain_bytes'], 276 + 1288)
         self.assertTrue(report['flags']['dynamic_stack_allocation'])
 
-    def test_zero_functions_never_silently_reports_zero(self) -> None:
+    def test_zero_functions_never_silently_reports_zero_and_fails_closed(self) -> None:
         rep = audit_pe_stack_from_inputs(arch='x86', funcs={}, warnings=[])
+        self.assertFalse(rep['passed'])
         self.assertIsNone(rep['max_function_frame_bytes'])
         self.assertIsNone(rep['max_call_chain_bytes'])
         self.assertTrue(rep['flags']['unresolvable_boundaries'])
@@ -539,6 +540,26 @@ Disassembly of section .text:
         self.assertEqual(rep_fb['boundaries_source'], 'pe-pdata-fallback')
         self.assertEqual(rep_fb['max_function_frame_bytes'], 80)
         self.assertEqual(rep_fb['max_call_chain_bytes'], 120)
+
+        # Verify auto-discovered llvm-readobj crash (e.g. LLVM 15 SIGTRAP rc=-5 on Win64EH v2 EPILOG)
+        # falls back cleanly to pure-Python .pdata with a note, whereas explicit --llvm-readobj fails closed.
+        crashing_tool = self.td / 'fake_crash_readobj.sh'
+        crashing_tool.write_text('#!/bin/sh\necho "simulated crash" >&2\nexit 133\n', encoding='utf-8')
+        crashing_tool.chmod(0o755)
+        with mock.patch(
+            'win7_kernel_stack_audit.find_llvm_tool',
+            side_effect=lambda name, override=None: (
+                str(crashing_tool) if (name == 'llvm-readobj' and override is None) else real_find(name, override)
+            ),
+        ):
+            rep_crash_fb = audit_sys_binary(pe_x64, arch='x64')
+        self.assertTrue(rep_crash_fb['passed'])
+        self.assertEqual(rep_crash_fb['boundaries_source'], 'pe-pdata-fallback')
+        self.assertEqual(rep_crash_fb['max_call_chain_bytes'], 120)
+        self.assertTrue(any('llvm_readobj_fallback' in n for n in rep_crash_fb['notes']))
+
+        with self.assertRaisesRegex(KernelStackAuditError, 'rc=133'):
+            audit_sys_binary(pe_x64, arch='x64', llvm_readobj=str(crashing_tool))
 
         # CLI JSON pass (exit 0) and threshold failure (exit 1) and arch mismatch (exit 2).
         out, err = io.StringIO(), io.StringIO()
@@ -629,6 +650,23 @@ Disassembly of section .text:
             fb = parse_pe_x64_unwind_fallback(raw, inspect_pe_bytes(raw))
             self.assertEqual(len(fb), rep_x64['function_count'])
             self.assertEqual(max(f.frame_bytes for f in fb.values()), rep_x64['max_function_frame_bytes'])
+
+            # If Homebrew llvm@15 is installed (known Win64EH v2 EPILOG crash), verify auto-fallback recovers.
+            llvm15_ro = Path('/opt/homebrew/opt/llvm@15/bin/llvm-readobj')
+            if llvm15_ro.is_file():
+                real_find = find_llvm_tool
+                with mock.patch(
+                    'win7_kernel_stack_audit.find_llvm_tool',
+                    side_effect=lambda name, override=None: (
+                        str(llvm15_ro) if (name == 'llvm-readobj' and override is None) else real_find(name, override)
+                    ),
+                ):
+                    rep_l15 = audit_sys_binary(w7_x64, arch='x64')
+                self.assertEqual(rep_l15['boundaries_source'], 'pe-pdata-fallback')
+                self.assertEqual(rep_l15['function_count'], rep_x64['function_count'])
+                self.assertEqual(rep_l15['max_function_frame_bytes'], rep_x64['max_function_frame_bytes'])
+                self.assertEqual(rep_l15['max_call_chain_bytes'], rep_x64['max_call_chain_bytes'])
+                self.assertTrue(any('llvm_readobj_fallback' in n for n in rep_l15['notes']))
 
 
 if __name__ == '__main__':

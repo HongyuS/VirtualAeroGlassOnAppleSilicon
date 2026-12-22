@@ -196,12 +196,58 @@ def strip_c_comments_and_literals(source: str) -> str:
     return ''.join(out)
 
 
+ALL_OS_TARGETS: frozenset[str] = frozenset(('vista', 'win7', 'win8', 'modern'))
+
+_TARGET_NTDDI: dict[str, int] = {
+    'vista': 0x06000000,
+    'win7': 0x06010000,
+    'win8': 0x06020000,
+    'modern': 0x0A000000,
+}
+
+_TARGET_WINNT: dict[str, int] = {
+    'vista': 0x0600,
+    'win7': 0x0601,
+    'win8': 0x0602,
+    'modern': 0x0A00,
+}
+
+_KNOWN_PREPROC_CONSTS: dict[str, int] = {
+    'NTDDI_VISTA': 0x06000000,
+    'NTDDI_VISTASP1': 0x06000100,
+    'NTDDI_VISTASP2': 0x06000200,
+    'NTDDI_WIN7': 0x06010000,
+    'NTDDI_WIN8': 0x06020000,
+    'NTDDI_WINBLUE': 0x06030000,
+    'NTDDI_WINTHRESHOLD': 0x0A000000,
+    'NTDDI_WIN10': 0x0A000000,
+    '_WIN32_WINNT_VISTA': 0x0600,
+    '_WIN32_WINNT_WIN7': 0x0601,
+    '_WIN32_WINNT_WIN8': 0x0602,
+    '_WIN32_WINNT_WINBLUE': 0x0603,
+    '_WIN32_WINNT_WIN10': 0x0A00,
+}
+
+_PP_TOKEN_RE = re.compile(
+    r'\s*(?:(\|\||&&|>=|<=|==|!=|[!()<>])|(0x[0-9a-fA-F]+[uUlL]*|\d+[uUlL]*)|([A-Za-z_][A-Za-z0-9_]*)|(\S))'
+)
+
+
 @dataclass(frozen=True)
 class GuardContext:
-    legacy_win7_or_vista_only: bool = False
-    legacy_pre_win10: bool = False
-    modern_win8plus: bool = False
-    excludes_vista: bool = False
+    reachable_targets: frozenset[str] = ALL_OS_TARGETS
+
+    @property
+    def legacy_win7_or_vista_only(self) -> bool:
+        return bool(self.reachable_targets) and self.reachable_targets <= frozenset(('vista', 'win7'))
+
+    @property
+    def legacy_pre_win10(self) -> bool:
+        return 'modern' not in self.reachable_targets
+
+    @property
+    def safe_for_ex_init_driver_runtime(self) -> bool:
+        return 'vista' not in self.reachable_targets and 'win7' not in self.reachable_targets
 
 
 @dataclass
@@ -211,162 +257,212 @@ class _PreprocFrame:
     is_else: bool = False
 
 
-def _eval_condition_props(cond: str) -> GuardContext:
-    """Classify a single C preprocessor condition string for Vista/Win7/Win8/Win10 guards."""
-    c = ' '.join(cond.split())
-    if not c:
-        return GuardContext()
-
-    # Negative forms first (e.g. !defined(VIOGPU_WIN7), !defined(VIOGPU_WDDM1))
-    has_not_win7 = bool(re.search(r'!\s*defined\s*\(\s*VIOGPU_WIN7\s*\)|!\s*defined\s+VIOGPU_WIN7\b', c))
-    has_not_vista = bool(re.search(r'!\s*defined\s*\(\s*VIOGPU_VISTA\s*\)|!\s*defined\s+VIOGPU_VISTA\b', c))
-    has_not_wddm1 = bool(re.search(r'!\s*defined\s*\(\s*VIOGPU_WDDM1\s*\)|!\s*defined\s+VIOGPU_WDDM1\b', c))
-
-    # Positive macro checks (excluding negated occurrences)
-    pos_text = re.sub(r'!\s*defined\s*(?:\(\s*[A-Za-z_]\w*\s*\)|[A-Za-z_]\w*)', '', c)
-    has_pos_win7 = bool(re.search(r'\bVIOGPU_WIN7\b', pos_text))
-    has_pos_vista = bool(re.search(r'\bVIOGPU_VISTA\b', pos_text))
-    has_pos_win8 = bool(re.search(r'\bVIOGPU_WIN8\b', pos_text))
-    has_pos_wddm1 = bool(re.search(r'\bVIOGPU_WDDM1\b', pos_text))
-
-    # NTDDI_VERSION / _WIN32_WINNT comparisons
-    ntddi_ge_win8 = bool(re.search(
-        r'\bNTDDI_VERSION\s*>=\s*(?:NTDDI_WIN8|NTDDI_WINBLUE|NTDDI_WINTHRESHOLD|NTDDI_WIN10\w*|0x060[23]\d*|0x0A00\d*)\b',
-        c,
-    ))
-    ntddi_lt_win8 = bool(re.search(
-        r'\bNTDDI_VERSION\s*<\s*(?:NTDDI_WIN8|0x0602\d*)\b|\bNTDDI_VERSION\s*<=\s*(?:NTDDI_WIN7\w*|NTDDI_VISTA\w*|0x0601\d*)\b',
-        c,
-    ))
-    ntddi_lt_win10 = bool(re.search(
-        r'\bNTDDI_VERSION\s*<\s*(?:NTDDI_WINTHRESHOLD|NTDDI_WIN10\w*|0x0A00\d*)\b',
-        c,
-    ))
-    winnt_ge_win8 = bool(re.search(r'\b_WIN32_WINNT\s*>=\s*(?:0x060[23]|0x0A00|_WIN32_WINNT_WIN8|_WIN32_WINNT_WINBLUE|_WIN32_WINNT_WIN10)\b', c))
-    winnt_lt_win8 = bool(re.search(r'\b_WIN32_WINNT\s*<\s*(?:0x0602|_WIN32_WINNT_WIN8)\b', c))
-    winnt_lt_win10 = bool(re.search(r'\b_WIN32_WINNT\s*<\s*(?:0x0A00|_WIN32_WINNT_WIN10)\b', c))
-
-    legacy_win7_or_vista_only = (
-        ((has_pos_win7 or has_pos_vista) and not has_pos_win8 and not has_pos_wddm1)
-        or ntddi_lt_win8
-        or winnt_lt_win8
-    )
-
-    legacy_pre_win10 = (
-        legacy_win7_or_vista_only
-        or has_pos_wddm1
-        or has_pos_win8
-        or ntddi_lt_win10
-        or winnt_lt_win10
-    )
-
-    has_disjunction = '||' in c
-    modern_win8plus = (
-        not has_disjunction
-        and (
-            ntddi_ge_win8
-            or winnt_ge_win8
-            or has_not_wddm1
-            or has_not_win7
-            or (has_pos_win8 and not has_pos_win7 and not has_pos_vista and not has_pos_wddm1)
-        )
-    )
-
-    excludes_vista = (
-        not has_disjunction
-        and (
-            ntddi_ge_win8
-            or winnt_ge_win8
-            or has_not_wddm1
-            or has_not_vista
-            or (has_pos_win8 and not has_pos_vista and not has_pos_wddm1)
-        )
-    )
-
-    return GuardContext(
-        legacy_win7_or_vista_only=legacy_win7_or_vista_only,
-        legacy_pre_win10=legacy_pre_win10,
-        modern_win8plus=modern_win8plus,
-        excludes_vista=excludes_vista,
-    )
+def _to_tribool(val: Any) -> bool | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val != 0
+    return None
 
 
-def _negate_condition_props(cond: str) -> GuardContext:
-    """Classify the `#else` / negated branch of a previous `#if` condition."""
-    c = ' '.join(cond.split())
-    pos = _eval_condition_props(c)
+def _tri_not(val: bool | None) -> bool | None:
+    return None if val is None else (not val)
 
-    # Negating a Win7/Vista-only or WDDM1 guard yields a modern guard.
-    has_pos_win7 = bool(re.search(r'(?<!defined\s)\bVIOGPU_WIN7\b|\bdefined\s*\(\s*VIOGPU_WIN7\s*\)', c)) and not bool(
-        re.search(r'!\s*defined\s*\(\s*VIOGPU_WIN7\s*\)', c)
-    )
-    has_pos_vista = bool(re.search(r'\bVIOGPU_VISTA\b', c)) and not bool(
-        re.search(r'!\s*defined\s*\(\s*VIOGPU_VISTA\s*\)', c)
-    )
-    has_pos_wddm1 = bool(re.search(r'\bVIOGPU_WDDM1\b', c)) and not bool(
-        re.search(r'!\s*defined\s*\(\s*VIOGPU_WDDM1\s*\)', c)
-    )
 
-    modern = False
-    excludes_vista = False
-    if pos.legacy_pre_win10 or has_pos_win7 or has_pos_wddm1:
-        modern = True
-    if has_pos_vista or has_pos_wddm1 or bool(re.search(r'\bNTDDI_VERSION\s*<|\b_WIN32_WINNT\s*<', c)):
-        excludes_vista = True
+def _tri_and(a: bool | None, b: bool | None) -> bool | None:
+    if a is False or b is False:
+        return False
+    if a is True and b is True:
+        return True
+    return None
 
-    legacy_win7_only = False
-    legacy_pre_win10 = False
-    if bool(re.search(r'!\s*defined\s*\(\s*VIOGPU_WIN7\s*\)', c)) and '&&' not in c:
-        legacy_win7_only = True
-        legacy_pre_win10 = True
-    elif bool(re.search(r'!\s*defined\s*\(\s*VIOGPU_WDDM1\s*\)', c)) and '&&' not in c:
-        legacy_pre_win10 = True
-    elif bool(re.search(r'\bNTDDI_VERSION\s*>=\s*NTDDI_WIN8\b', c)):
-        legacy_win7_only = True
-        legacy_pre_win10 = True
-    elif bool(re.search(r'\bNTDDI_VERSION\s*>=\s*(?:NTDDI_WIN10|NTDDI_WINTHRESHOLD)\b', c)):
-        legacy_pre_win10 = True
 
-    return GuardContext(
-        legacy_win7_or_vista_only=legacy_win7_only,
-        legacy_pre_win10=legacy_pre_win10,
-        modern_win8plus=modern,
-        excludes_vista=excludes_vista,
-    )
+def _tri_or(a: bool | None, b: bool | None) -> bool | None:
+    if a is True or b is True:
+        return True
+    if a is False and b is False:
+        return False
+    return None
+
+
+def _eval_defined_for_target(macro: str, target: str) -> bool | None:
+    if macro == 'VIOGPU_VISTA':
+        return target == 'vista'
+    if macro == 'VIOGPU_WIN7':
+        return target == 'win7'
+    if macro == 'VIOGPU_WIN8':
+        return target == 'win8'
+    if macro == 'VIOGPU_WDDM1':
+        return target in ('vista', 'win7', 'win8')
+    if macro in ('NTDDI_VERSION', '_WIN32_WINNT'):
+        return True
+    return None
+
+
+def _eval_ident_for_target(ident: str, target: str) -> int | None:
+    if ident == 'NTDDI_VERSION':
+        return _TARGET_NTDDI[target]
+    if ident == '_WIN32_WINNT':
+        return _TARGET_WINNT[target]
+    if ident in _KNOWN_PREPROC_CONSTS:
+        return _KNOWN_PREPROC_CONSTS[ident]
+    if ident.startswith('NTDDI_WIN10_'):
+        return 0x0A000000
+    if ident.startswith('NTDDI_WIN7'):
+        return 0x06010000
+    if ident.startswith('NTDDI_VISTA'):
+        return 0x06000000
+    if ident == 'VIOGPU_VISTA':
+        return 1 if target == 'vista' else 0
+    if ident == 'VIOGPU_WIN7':
+        return 1 if target == 'win7' else 0
+    if ident == 'VIOGPU_WIN8':
+        return 1 if target == 'win8' else 0
+    if ident == 'VIOGPU_WDDM1':
+        return 1 if target in ('vista', 'win7', 'win8') else 0
+    return None
+
+
+def _eval_preproc_condition_for_target(cond: str, target: str) -> bool | None:
+    """Evaluate a C preprocessor `#if` expression on one OS target in 3-valued logic."""
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(cond):
+        m = _PP_TOKEN_RE.match(cond, pos)
+        if not m:
+            break
+        pos = m.end()
+        if m.group(1):
+            tokens.append(('OP', m.group(1)))
+        elif m.group(2):
+            tokens.append(('NUM', m.group(2)))
+        elif m.group(3):
+            tokens.append(('IDENT', m.group(3)))
+        elif m.group(4):
+            tokens.append(('OTHER', m.group(4)))
+
+    if not tokens:
+        return None
+
+    idx = 0
+
+    def peek() -> tuple[str, str] | None:
+        return tokens[idx] if idx < len(tokens) else None
+
+    def consume() -> tuple[str, str]:
+        nonlocal idx
+        tok = tokens[idx]
+        idx += 1
+        return tok
+
+    def parse_or() -> Any:
+        left = parse_and()
+        while (tok := peek()) is not None and tok == ('OP', '||'):
+            consume()
+            right = parse_and()
+            left = _tri_or(_to_tribool(left), _to_tribool(right))
+        return left
+
+    def parse_and() -> Any:
+        left = parse_cmp()
+        while (tok := peek()) is not None and tok == ('OP', '&&'):
+            consume()
+            right = parse_cmp()
+            left = _tri_and(_to_tribool(left), _to_tribool(right))
+        return left
+
+    def parse_cmp() -> Any:
+        left = parse_unary()
+        tok = peek()
+        if tok is not None and tok[0] == 'OP' and tok[1] in ('>=', '<=', '>', '<', '==', '!='):
+            op = consume()[1]
+            right = parse_unary()
+            if type(left) is int and type(right) is int:
+                if op == '>=':
+                    return left >= right
+                if op == '<=':
+                    return left <= right
+                if op == '>':
+                    return left > right
+                if op == '<':
+                    return left < right
+                if op == '==':
+                    return left == right
+                if op == '!=':
+                    return left != right
+            return None
+        return left
+
+    def parse_unary() -> Any:
+        tok = peek()
+        if tok == ('OP', '!'):
+            consume()
+            return _tri_not(_to_tribool(parse_unary()))
+        return parse_primary()
+
+    def parse_primary() -> Any:
+        tok = peek()
+        if tok is None:
+            return None
+        kind, val = tok
+        if tok == ('OP', '('):
+            consume()
+            inner = parse_or()
+            if peek() == ('OP', ')'):
+                consume()
+            return inner
+        if kind == 'IDENT' and val == 'defined':
+            consume()
+            if peek() == ('OP', '('):
+                consume()
+                nt = peek()
+                macro = consume()[1] if (nt is not None and nt[0] == 'IDENT') else ''
+                if peek() == ('OP', ')'):
+                    consume()
+                return _eval_defined_for_target(macro, target) if macro else None
+            nt = peek()
+            if nt is not None and nt[0] == 'IDENT':
+                return _eval_defined_for_target(consume()[1], target)
+            return None
+        if kind == 'NUM':
+            consume()
+            num_str = val.rstrip('uUlL')
+            try:
+                return int(num_str, 0)
+            except ValueError:
+                return None
+        if kind == 'IDENT':
+            consume()
+            return _eval_ident_for_target(val, target)
+        consume()
+        return None
+
+    res = parse_or()
+    if idx != len(tokens):
+        return None
+    return _to_tribool(res)
 
 
 def _compute_guard_contexts(stripped_lines: list[str]) -> list[GuardContext]:
-    """Compute effective GuardContext for every 0-based line in `stripped_lines`."""
+    """Compute exact reachable OS target set for every 0-based line in `stripped_lines`."""
     stack: list[_PreprocFrame] = []
     contexts: list[GuardContext] = []
 
     def current_ctx() -> GuardContext:
-        leg_7 = False
-        leg_10 = False
-        mod_8 = False
-        no_vista = False
+        reachable = set(ALL_OS_TARGETS)
         for frame in stack:
-            if not frame.is_else:
-                p = _eval_condition_props(frame.current_condition)
-                leg_7 = leg_7 or p.legacy_win7_or_vista_only
-                leg_10 = leg_10 or p.legacy_pre_win10
-                mod_8 = mod_8 or p.modern_win8plus
-                no_vista = no_vista or p.excludes_vista
-            for prior in frame.prior_conditions:
-                np = _negate_condition_props(prior)
-                leg_7 = leg_7 or np.legacy_win7_or_vista_only
-                leg_10 = leg_10 or np.legacy_pre_win10
-                mod_8 = mod_8 or np.modern_win8plus
-                no_vista = no_vista or np.excludes_vista
-        # If an inner branch explicitly targets legacy Win7/Vista, modern_win8plus is false!
-        if leg_7:
-            mod_8 = False
-        return GuardContext(
-            legacy_win7_or_vista_only=leg_7,
-            legacy_pre_win10=leg_10,
-            modern_win8plus=mod_8,
-            excludes_vista=no_vista,
-        )
+            for target in list(reachable):
+                # Target cannot reach this branch if any prior branch in the same
+                # `#if/#elif` chain was unconditionally True on this target.
+                if any(_eval_preproc_condition_for_target(p, target) is True for p in frame.prior_conditions):
+                    reachable.discard(target)
+                    continue
+                if not frame.is_else:
+                    if _eval_preproc_condition_for_target(frame.current_condition, target) is False:
+                        reachable.discard(target)
+        return GuardContext(reachable_targets=frozenset(reachable))
 
     i = 0
     total = len(stripped_lines)
@@ -522,7 +618,6 @@ def scan_source_text(
     if len(stripped_lines) < len(raw_lines):
         stripped_lines.extend([''] * (len(raw_lines) - len(stripped_lines)))
     contexts = _compute_guard_contexts(stripped_lines)
-    file_uses_vista_macro = bool(re.search(r'\bVIOGPU_VISTA\b', stripped))
 
     def map_line(idx_1based: int) -> int:
         if line_numbers is not None and 1 <= idx_1based <= len(line_numbers):
@@ -594,27 +689,16 @@ def scan_source_text(
         if _DECL_PREFIX_RE.search(prefix):
             continue
         ctx = ctx_at(line_idx)
-        if not ctx.modern_win8plus:
+        if not ctx.safe_for_ex_init_driver_runtime:
+            leaked = sorted(t for t in ('vista', 'win7') if t in ctx.reachable_targets)
             violations.append(SafetyViolation(
                 rule='UNCONDITIONAL_EX_INITIALIZE_DRIVER_RUNTIME',
                 path=rel_path,
                 line=map_line(line_idx),
                 message=(
-                    'Unconditional static ExInitializeDriverRuntime() breaks Windows Vista/7 '
+                    f'Static ExInitializeDriverRuntime() is reachable on {", ".join(leaked)} '
                     '(export absent in Vista/Win7 ntoskrnl.exe); guard with NTDDI_VERSION >= NTDDI_WIN8 '
                     'or !defined(VIOGPU_VISTA) && !defined(VIOGPU_WIN7) / !defined(VIOGPU_WDDM1)'
-                ),
-                snippet=raw_snippet(line_idx),
-            ))
-        elif file_uses_vista_macro and not ctx.excludes_vista:
-            violations.append(SafetyViolation(
-                rule='UNCONDITIONAL_EX_INITIALIZE_DRIVER_RUNTIME',
-                path=rel_path,
-                line=map_line(line_idx),
-                message=(
-                    'ExInitializeDriverRuntime() guard excludes VIOGPU_WIN7 but still reaches VIOGPU_VISTA '
-                    '(Vista ntoskrnl.exe lacks ExInitializeDriverRuntime); also exclude VIOGPU_VISTA or use '
-                    'NTDDI_VERSION >= NTDDI_WIN8 / !defined(VIOGPU_WDDM1)'
                 ),
                 snippet=raw_snippet(line_idx),
             ))
@@ -638,16 +722,20 @@ def scan_source_text(
                 ctx = ctx_at(call_line)
                 call_args = _extract_balanced_call_args(body_text, em.end() - 1)
                 if call_args is not None and re.search(r'\bDrvRtPoolNxOptIn\b', call_args[0]):
-                    if ctx.modern_win8plus and (not file_uses_vista_macro or ctx.excludes_vista):
+                    if 'modern' in ctx.reachable_targets and ctx.safe_for_ex_init_driver_runtime:
                         has_valid_nx_optin = True
                         break
 
             # Also accept dynamic runtime opt-in via function pointer passing DrvRtPoolNxOptIn
             if not has_valid_nx_optin:
                 for opt_m in re.finditer(r'\bDrvRtPoolNxOptIn\b', body_text):
-                    # Verify it is passed to a call that is not an unguarded static ExInitializeDriverRuntime
-                    before = body_text[max(0, opt_m.start() - 60):opt_m.start()]
-                    if '(' in before and 'ExInitializeDriverRuntime' not in before:
+                    opt_abs = body_start_offset + opt_m.start()
+                    opt_line = _line_number_at(stripped, opt_abs)
+                    ctx = ctx_at(opt_line)
+                    if 'modern' not in ctx.reachable_targets:
+                        continue
+                    before = body_text[max(0, opt_m.start() - 80):opt_m.start()]
+                    if '(' in before and not re.search(r'\bExInitializeDriverRuntime\s*\([^()]*$', before):
                         has_valid_nx_optin = True
                         break
 

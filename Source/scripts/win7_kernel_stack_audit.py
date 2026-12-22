@@ -1550,6 +1550,7 @@ def audit_pe_stack_from_inputs(
     strict_warnings: bool = False,
     binary_label: str = '<synthetic>',
     top_n: int = 10,
+    notes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate stack thresholds, cycles, and warnings against parsed function stack info."""
     if arch not in DEFAULT_THRESHOLDS:
@@ -1591,14 +1592,16 @@ def audit_pe_stack_from_inputs(
     ]
     has_dynamic_stack = bool(dynamic_funcs)
 
-    if not funcs and not unresolvable_boundaries:
+    if not funcs:
         unresolvable_boundaries = True
-        warnings = list(warnings) + [
-            'unresolvable_function_boundaries: zero functions discovered; refusing to silently report 0 bytes'
-        ]
+        if not any('zero functions discovered' in w for w in warnings):
+            warnings = list(warnings) + [
+                'unresolvable_function_boundaries: zero functions discovered; refusing to silently pass or report 0 bytes'
+            ]
 
     passed = (
-        len(frame_violations) == 0
+        len(funcs) > 0
+        and len(frame_violations) == 0
         and len(chain_violations) == 0
         and len(cycle_violations) == 0
         and (not strict_warnings or (not warnings and not has_dynamic_stack and not unresolvable_boundaries))
@@ -1649,6 +1652,7 @@ def audit_pe_stack_from_inputs(
             'dynamic_stack_allocation': has_dynamic_stack,
         },
         'warnings': list(warnings),
+        'notes': list(notes or ()),
         'dynamic_stack_functions': dynamic_funcs,
         'frame_violations': frame_violations,
         'chain_violations': chain_violations,
@@ -1706,6 +1710,7 @@ def audit_sys_binary(
     insns = parse_objdump_disassembly(dis_proc.stdout)
 
     warnings: list[str] = []
+    notes: list[str] = []
     unresolvable_boundaries = False
 
     if pe.arch == 'x64':
@@ -1717,12 +1722,20 @@ def audit_sys_binary(
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            if uw_proc.returncode != 0:
+            if uw_proc.returncode == 0:
+                funcs = parse_x64_unwind_text(uw_proc.stdout)
+                boundaries_source = 'llvm-readobj-pdata'
+            elif llvm_readobj is not None:
                 raise KernelStackAuditError(
                     f'{readobj_bin} --unwind failed on {binary_path} (rc={uw_proc.returncode}): {uw_proc.stderr.strip()}'
                 )
-            funcs = parse_x64_unwind_text(uw_proc.stdout)
-            boundaries_source = 'llvm-readobj-pdata'
+            else:
+                notes.append(
+                    f'llvm_readobj_fallback: {readobj_bin} --unwind failed (rc={uw_proc.returncode}); '
+                    'fell back to pure-Python PE32+ .pdata/UNWIND_INFO parser'
+                )
+                funcs = parse_pe_x64_unwind_fallback(raw_pe, pe)
+                boundaries_source = 'pe-pdata-fallback'
         else:
             funcs = parse_pe_x64_unwind_fallback(raw_pe, pe)
             boundaries_source = 'pe-pdata-fallback'
@@ -1795,6 +1808,7 @@ def audit_sys_binary(
         strict_warnings=strict_warnings,
         binary_label=str(binary_path),
         top_n=top_n,
+        notes=notes,
     )
 
 
@@ -1811,6 +1825,9 @@ def format_report_text(report: dict[str, Any]) -> str:
         f"  Max single frame: {report['max_function_frame_bytes']} B (limit <= {th['max_frame_bytes']} B) | "
         f"Max direct call chain: {report['max_call_chain_bytes']} B (limit <= {th['max_chain_bytes']} B)"
     )
+
+    for note in report.get('notes', ()):
+        lines.append(f"  NOTE: {note}")
 
     for w in report['warnings']:
         lines.append(f"  WARNING: {w}")
