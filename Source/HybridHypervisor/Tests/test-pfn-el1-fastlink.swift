@@ -7,6 +7,10 @@
 //   3. 128K view hash (_stub_lookup HASH_MASK=0x1FFFF) and L1 indirect cache tag
 //      (Monitor/vectors.s x19 << 34 under VAG_L1_LOOKUP=1) isolation across two views
 //      calling the same virtual address mapped to different physical frames.
+//   4. Sequential standby-cache relaunch: Proc 1 executes soloDllVA -> soloDllVA+0x1000,
+//      zeroes its leaf PTEs (real Monitor PI_PT -> HC_VIEW_INVALIDATE_VA -> tr_invalidate_view_va),
+//      then Proc 2 executes the exact same physical frames -> MUST stay in private Part 1
+//      (exact shared_blocks == 5, zero false promotion of soloDllVA / soloDllVA+0x1000).
 import CEngine
 import Engine
 import Foundation
@@ -95,11 +99,13 @@ func runTest() -> Int32 {
     let pfnNeigh2GPA: UInt64  = 0x042000 // Proc 3 neighbor at 0x7FFA_0001_1000
     let pfnPriv1GPA: UInt64   = 0x043000 // Proc 1/2 private at 0x0000_0000_0040_0000
     let pfnPriv2GPA: UInt64   = 0x044000 // Proc 3 private at 0x0000_0000_0040_0000
-    let pfnSoloDllGPA: UInt64 = 0x045000 // single-CR3 compute DLL at 0x7FFA_0002_0000 (must stay Part 1)
+    let pfnSoloDllGPA: UInt64  = 0x045000 // sequential standby DLL page A at 0x7FFA_0002_0000 (must stay Part 1)
+    let pfnSoloDll2GPA: UInt64 = 0x046000 // sequential standby DLL page B at 0x7FFA_0002_1000 (cross-page callee)
 
     let dllVA: UInt64         = 0x7FFA_0001_0000
     let neighVA: UInt64       = 0x7FFA_0001_1000
     let soloDllVA: UInt64     = 0x7FFA_0002_0000
+    let soloDll2VA: UInt64    = 0x7FFA_0002_1000
     let privVA: UInt64        = 0x0000_0000_0040_0000
     let uStackVA: UInt64      = 0x0000_0000_0040_1000
 
@@ -112,7 +118,8 @@ func runTest() -> Int32 {
         memset(ram.advanced(by: Int(p)), 0, 0x1000)
         return p
     }
-    func mapPage(cr3: UInt64, va: UInt64, gpa: UInt64, user: Bool) {
+    @discardableResult
+    func mapPage(cr3: UInt64, va: UInt64, gpa: UInt64, user: Bool) -> UInt64 {
         let flags: UInt64 = user ? 7 : 3 // P | RW | (US if user)
         let i4 = (va >> 39) & 0x1FF
         let i3 = (va >> 30) & 0x1FF
@@ -136,19 +143,28 @@ func runTest() -> Int32 {
             storeU64(pd + i2 * 8, e2)
         }
         let pt = e2 & 0x000F_FFFF_FFFF_F000
-        storeU64(pt + i1 * 8, gpa | flags)
+        let pteAddr = pt + i1 * 8
+        storeU64(pteAddr, gpa | flags)
+        return pteAddr
     }
 
-    // Map kernel identity pages (0x004000..0x00F000) into CR3_1..CR3_3.
+    // Map kernel identity pages (0x004000..0x00F000 + PT pool 0x080000..0x0C0000) into CR3_1..CR3_3.
     for cr3 in [cr3Proc1, cr3Proc2, cr3Proc3] {
         memset(ram.advanced(by: Int(cr3)), 0, 0x1000)
         for p in stride(from: UInt64(0x4000), to: UInt64(0xF000), by: 0x1000) {
             mapPage(cr3: cr3, va: p, gpa: p, user: false)
         }
+        for p in stride(from: UInt64(0x80000), to: UInt64(0xC0000), by: 0x1000) {
+            mapPage(cr3: cr3, va: p, gpa: p, user: false)
+        }
         mapPage(cr3: cr3, va: uStackVA, gpa: uStackGPA, user: true)
         mapPage(cr3: cr3, va: dllVA, gpa: pfnDllGPA, user: true)
     }
-    mapPage(cr3: cr3Proc1, va: soloDllVA, gpa: pfnSoloDllGPA, user: true)
+    let solo1PteA = mapPage(cr3: cr3Proc1, va: soloDllVA, gpa: pfnSoloDllGPA, user: true)
+    let solo1PteB = mapPage(cr3: cr3Proc1, va: soloDll2VA, gpa: pfnSoloDll2GPA, user: true)
+    // Proc 2 maps the exact same standby PFNs after Proc 1 tears down solo1PteA/solo1PteB!
+    mapPage(cr3: cr3Proc2, va: soloDllVA, gpa: pfnSoloDllGPA, user: true)
+    mapPage(cr3: cr3Proc2, va: soloDll2VA, gpa: pfnSoloDll2GPA, user: true)
     mapPage(cr3: cr3Proc1, va: neighVA, gpa: pfnNeigh1GPA, user: true)
     mapPage(cr3: cr3Proc2, va: neighVA, gpa: pfnNeigh1GPA, user: true)
     mapPage(cr3: cr3Proc3, va: neighVA, gpa: pfnNeigh2GPA, user: true)
@@ -186,8 +202,11 @@ func runTest() -> Int32 {
     writeBytes(pfnDllGPA + 0x140, fnInd)
     writeBytes(pfnDllGPA + 0x180, fnPrime)
 
-    // Single-CR3 compute DLL at soloDllVA (0x7FFA_0002_0000): must stay private Part 1 (0 shared_blocks).
-    writeBytes(pfnSoloDllGPA, [0xB8] + u32LE(0x5010) + [0x0F, 0x05])
+    // Sequential standby-cache DLL at soloDllVA (0x7FFA_0002_0000 -> calls soloDll2VA +0x1000):
+    //   soloDllVA:  call +0x1000 (soloDll2VA); add eax, 0x0010; syscall
+    //   soloDll2VA: mov eax, 0x5000; ret
+    writeBytes(pfnSoloDllGPA, [0xE8] + u32LE(UInt32(bitPattern: Int32(0x1000 - 5))) + [0x83, 0xC0, 0x10, 0x0F, 0x05])
+    writeBytes(pfnSoloDll2GPA, [0xB8] + u32LE(0x5000) + [0xC3])
 
     // Neighbor pages (distinct per process at neighVA)
     writeBytes(pfnNeigh1GPA, [0xB8] + u32LE(0x1111) + [0xC3])
@@ -230,23 +249,32 @@ func runTest() -> Int32 {
     }
 
     // Phase 0 (Proc 1 / CR3_1):
-    //   slot 0: soloDllVA -> 0x5010 (1-CR3 0x7FFA DLL: stays private Part 1)
+    //   slot 0: soloDllVA -> soloDll2VA -> 0x5010 (1-CR3 0x7FFA DLL: stays private Part 1)
     //   slot 1: fnPrime -> 0x0077 (first CR3 records frame_first_cr3[PFN_DLL] = tag1 in Part 1)
+    // Then tear down Proc 1's leaf PTEs for soloDllVA & soloDll2VA (simulating Windows
+    // MmCleanProcessAddressSpace putting both PFNs into the Standby Page Cache!).
     emitUserCall(entryVA: soloDllVA, raxArg: 0, slotIdx: 0)
     emitUserCall(entryVA: dllVA + 0x180, raxArg: 0, slotIdx: 1)
+    k += [0x48, 0xB8] + u64LE(solo1PteA)        // mov rax, solo1PteA
+    k += [0x48, 0xC7, 0x00, 0x00, 0x00, 0x00, 0x00] // mov qword [rax], 0
+    k += [0x48, 0xB8] + u64LE(solo1PteB)        // mov rax, solo1PteB
+    k += [0x48, 0xC7, 0x00, 0x00, 0x00, 0x00, 0x00] // mov qword [rax], 0
 
-    // Phase 1 (Proc 2 / CR3_2): 2nd CR3 promotes PFN_DLL to KEY_PFN_USER | PFN_DLL (Part 0)
+    // Phase 1 (Proc 2 / CR3_2): 2nd CR3 promotes concurrently-live PFN_DLL to KEY_PFN_USER (Part 0),
+    // while sequential standby relaunch of soloDllVA/soloDll2VA MUST stay in private Part 1!
     //   slot 2: fnA2(eax=0) -> 0x0020 (compiles fnA2 BEFORE fnB exists, leaving call fnB unlinked!)
     //   slot 3: fnA1 -> 0x1010 (compiles fnB into KEY_PFN_USER | PFN_DLL in OFF_SHARED_HASH)
     //   slot 4: fnCross -> 0x1111
     //   slot 5: fnInd(privVA) -> 0xAAAA (cold -> populates 128K hash)
     //   slot 6: fnInd(privVA) -> 0xAAAA (warm -> populates & hits L1 x19<<34 cache)
+    //   slot 14: soloDllVA -> soloDll2VA -> 0x5010 (sequential relaunch on standby PFNs -> stays Part 1!)
     emitSwitchCR3(cr3Proc2)
     emitUserCall(entryVA: dllVA + 0x040, raxArg: 0, slotIdx: 2)
     emitUserCall(entryVA: dllVA + 0x000, raxArg: 0, slotIdx: 3)
     emitUserCall(entryVA: dllVA + 0x080, raxArg: 0, slotIdx: 4)
     emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 5)
     emitUserCall(entryVA: dllVA + 0x140, raxArg: privVA, slotIdx: 6)
+    emitUserCall(entryVA: soloDllVA, raxArg: 0, slotIdx: 14)
 
     // Phase 2 (Proc 3 / CR3_3): brand-new view
     //   slot 7: fnA2(eax=1) -> 0x1020 (takes unlinked call fnB in brand-new view -> MUST hit EL1 KEY_PFN_USER fast path -> link_here!)
@@ -316,8 +344,9 @@ func runTest() -> Int32 {
         (9,  "Proc3 fnCross",         0x2222),
         (10, "Proc3 fnInd cold",      0xBBBB),
         (11, "Proc3 fnInd warm",      0xBBBB),
-        (12, "Proc2 fnInd isolated",  0xAAAA),
-        (13, "Proc2 fnCross recheck", 0x1111),
+        (12, "Proc2 fnInd isolated",   0xAAAA),
+        (13, "Proc2 fnCross recheck",  0x1111),
+        (14, "Proc2 soloDll standby",  0x5010),
     ]
     var ok = true
     for (idx, name, want) in expected {
@@ -333,14 +362,14 @@ func runTest() -> Int32 {
         fputs("FAIL expected EL1 KEY_PFN_USER fast path to perform link_here (stat_links_here == 0)\n", stderr)
         ok = false
     }
-    if tstats.shared_blocks == 0 {
-        fputs("FAIL expected shared_blocks > 0 after 2nd CR3 promoted PFN_DLL\n", stderr)
+    if tstats.shared_blocks != 5 {
+        fputs("FAIL expected exact shared_blocks == 5 (only PFN_DLL blocks, NOT sequential standby soloDll): got \(tstats.shared_blocks)\n", stderr)
         ok = false
     }
     guard ok else { return 4 }
 
     let l1Env = ProcessInfo.processInfo.environment["VAG_L1_LOOKUP"] ?? "0"
-    print("PASS test-pfn-el1-fastlink (VAG_L1_LOOKUP=\(l1Env): all 14 cross-CR3 checks PASS, stat_links_here=\(linksHere), shared_blocks=\(tstats.shared_blocks))")
+    print("PASS test-pfn-el1-fastlink (VAG_L1_LOOKUP=\(l1Env): all 15 cross-CR3 + standby checks PASS, stat_links_here=\(linksHere), shared_blocks=\(tstats.shared_blocks))")
     return 0
 }
 

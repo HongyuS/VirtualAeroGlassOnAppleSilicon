@@ -1,7 +1,7 @@
 // Unit tests for 128K per-view hash tables, two-strike 64-bit DLL KEY_PFN_USER
-// promotion (keeping single-process 0x7FFA... DLLs in Part 1 until a 2nd CR3 shares
-// the frame), in_shared_hash insertion/invalidation/revival tracking, and empty-view
-// tr_view_forget/tr_view_drop guards.
+// promotion (keeping single-process and sequential standby-cache relaunch DLLs in
+// Part 1 until a 2nd concurrently live view shares the frame), in_shared_hash
+// insertion/invalidation/revival tracking, and empty-view tr_view_forget/tr_view_drop guards.
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -18,10 +18,14 @@
 #define CR3_PROC1 0x00010000ULL
 #define CR3_PROC2 0x00020000ULL
 #define CR3_PROC3 0x00030000ULL
+#define CR3_PROC4 0x00040000ULL
 
-#define PFN_DLL_GPA   0x00100000ULL
-#define PFN_EXE7_GPA  0x00101000ULL
-#define PFN_EXE14_GPA 0x00102000ULL
+#define PFN_DLL_GPA       0x00100000ULL
+#define PFN_EXE7_GPA      0x00101000ULL
+#define PFN_EXE14_GPA     0x00102000ULL
+#define PFN_STANDBY_A_GPA 0x00103000ULL
+#define PFN_STANDBY_B_GPA 0x00104000ULL
+#define PFN_REUSE_GPA     0x00105000ULL
 
 static uint8_t *g_priv;
 static uint8_t *g_ram;
@@ -258,6 +262,74 @@ int main(void) {
         printf("PASS T5: empty-view tr_view_forget/tr_view_drop guard + non-empty clear verified\n");
     }
 
-    printf("ALL 5/5 test-pfn-sharing-and-hash128k tests PASS\n");
+    // ---- T6: Sequential standby-cache relaunch stays Part 1; concurrent live sharing promotes ----
+    {
+        // Standby page A calls cross-page callee on standby page B (+0x1000): e8 fb 0f 00 00 c3
+        static const uint8_t call_next_page[] = {0xE8, 0xFB, 0x0F, 0x00, 0x00, 0xC3};
+        memcpy(g_ram + PFN_STANDBY_A_GPA + 0x000, call_next_page, sizeof(call_next_page));
+        memcpy(g_ram + PFN_STANDBY_B_GPA + 0x000, fn_bytes, sizeof(fn_bytes));
+        memcpy(g_ram + PFN_REUSE_GPA + 0x100, fn_bytes, sizeof(fn_bytes));
+
+        const uint64_t sb_a_va = 0x7FFA00050000ULL;
+        const uint64_t sb_b_va = 0x7FFA00051000ULL;
+        const uint64_t reuse_va = 0x7FFA00060100ULL;
+        const uint64_t reuse_va2 = 0x7FFA00070100ULL;
+
+        uint64_t cr3s[4] = {CR3_PROC1, CR3_PROC2, CR3_PROC3, CR3_PROC4};
+        for (int i = 0; i < 4; i++) {
+            map_64_page(cr3s[i], sb_a_va, PFN_STANDBY_A_GPA);
+            map_64_page(cr3s[i], sb_b_va, PFN_STANDBY_B_GPA);
+            map_64_page(cr3s[i], reuse_va, PFN_REUSE_GPA);
+            map_64_page(cr3s[i], reuse_va2, PFN_REUSE_GPA);
+        }
+
+        // T6a: Proc 1 runs -> exits via leaf PTE invalidation (tr_invalidate_view_va, standby cache keeps PFN!)
+        //      -> Proc 2 runs same PFN -> MUST stay Part 1 (no false promotion) with cross-page direct linking!
+        TrResult p1a = tr_translate(10, CR3_PROC1, 3, false, true, sb_a_va, false);
+        TrResult p1b = tr_translate(10, CR3_PROC1, 3, false, true, sb_b_va, false);
+        assert(p1a.key == 10 && p1a.arm >= PRIV_VA + OFF_CC2);
+        assert(p1b.key == 10 && p1b.arm >= PRIV_VA + OFF_CC2);
+
+        assert(tr_invalidate_view_va(10, sb_a_va, KILL_PT_LEAF, false, false) >= 1);
+        assert(tr_invalidate_view_va(10, sb_b_va, KILL_PT_LEAF, false, false) >= 1);
+
+        TrResult p2a = tr_translate(11, CR3_PROC2, 3, false, true, sb_a_va, false);
+        TrResult p2b = tr_translate(11, CR3_PROC2, 3, false, true, sb_b_va, false);
+        assert(p2a.key == 11 && !IS_KEY_PFN_USER(p2a.key) && p2a.arm >= PRIV_VA + OFF_CC2);
+        assert(p2b.key == 11 && !IS_KEY_PFN_USER(p2b.key) && p2b.arm >= PRIV_VA + OFF_CC2);
+
+        // T6b: Proc 2 exits via tr_view_drop -> Proc 3 runs same PFN -> STILL stays Part 1!
+        tr_view_drop(11);
+        TrResult p3a = tr_translate(12, CR3_PROC3, 3, false, true, sb_a_va, false);
+        TrResult p3b = tr_translate(12, CR3_PROC3, 3, false, true, sb_b_va, false);
+        assert(p3a.key == 12 && !IS_KEY_PFN_USER(p3a.key) && p3a.arm >= PRIV_VA + OFF_CC2);
+        assert(p3b.key == 12 && !IS_KEY_PFN_USER(p3b.key) && p3b.arm >= PRIV_VA + OFF_CC2);
+
+        // T6c: While Proc 3 (view 12) stays LIVE on PFN_STANDBY_A_GPA, Proc 4 (view 13) translates it
+        //      -> MUST promote to KEY_PFN_USER (Part 0) for genuine concurrent sharing!
+        uint32_t want_sb_a = KEY_PFN_USER | (uint32_t)(PFN_STANDBY_A_GPA >> 12);
+        TrResult p4a = tr_translate(13, CR3_PROC4, 3, false, true, sb_a_va, false);
+        assert((uint32_t)p4a.key == want_sb_a && p4a.arm < PRIV_VA + OFF_CC2);
+
+        // T6d: Dead-block pruning + reuse_dead_block re-linking onto frame_head[1] + concurrent promotion.
+        TrResult u1 = tr_translate(14, CR3_PROC1, 3, false, true, reuse_va, false);
+        assert(u1.key == 14 && u1.arm >= PRIV_VA + OFF_CC2);
+        assert(tr_invalidate_view_va(14, reuse_va, KILL_PT_LEAF, false, false) == 1);
+        // Proc 2 runs at a distinct VA (different ASLR base), pruning view 14's dead block off frame_head[1] and staying Part 1
+        TrResult u2 = tr_translate(15, CR3_PROC2, 3, false, true, reuse_va2, false);
+        assert(u2.key == 15 && u2.arm >= PRIV_VA + OFF_CC2);
+        tr_view_drop(15);
+        // Proc 1 revives its dead block via reuse_dead_block (re-links onto frame_head[1]) and stays Part 1
+        uint64_t reused_before = tr_stats().reused;
+        TrResult u1_rev = tr_translate(14, CR3_PROC1, 3, false, true, reuse_va, false);
+        assert(u1_rev.key == 14 && u1_rev.arm == u1.arm && tr_stats().reused == reused_before + 1);
+        // Concurrent Proc 3 MUST see view 14's revived live block on frame_head[1] and promote!
+        uint32_t want_reuse = KEY_PFN_USER | (uint32_t)(PFN_REUSE_GPA >> 12);
+        TrResult u3 = tr_translate(16, CR3_PROC3, 3, false, true, reuse_va, false);
+        assert((uint32_t)u3.key == want_reuse && u3.arm < PRIV_VA + OFF_CC2);
+        printf("PASS T6: sequential standby relaunch (va-inval + view-drop + reuse) stays Part 1; concurrent promotes\n");
+    }
+
+    printf("ALL 6/6 test-pfn-sharing-and-hash128k tests PASS\n");
     return 0;
 }

@@ -296,7 +296,27 @@ static u64 walk_cr3;
 static int walk_cpl;
 static bool fetch_walk(u64 va, u64 *gpa);
 
-static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
+static bool frame_has_live_other_private_block(u64 pfn, int view, int cpl) {
+    u64 frame = pfn << 12;
+    u32 *link = &frame_head[1][pfn];
+    while (*link) {
+        HostBlock *hb = &hblocks[*link - 1];
+        u32 *next = hb->frame[0] == frame ? &hb->next_on_frame[0] : &hb->next_on_frame[1];
+        if (hb->dead) {
+            if (hb->frame[1] == ~0ULL)
+                hb->on_frame = false;
+            *link = *next;
+            *next = 0;
+            continue;
+        }
+        if (hb->view != (u32)view && hb->cpl == (u8)cpl && hb->compat == tr_compat)
+            return true;
+        link = next;
+    }
+    return false;
+}
+
+static int pfn_user_key(int view, u64 cr3, int cpl, u64 rip) {
     bool is_leg32_kern = (walk_paging_flags & TR_WALK_LEGACY32) && cpl == 0 && (u32)rip >= 0x80000000u;
     if (!cfg.share_user_pfn || (cpl != 3 && !is_leg32_kern) || !frame_first_cr3)
         return 0;
@@ -315,9 +335,10 @@ static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
     u64 pfn = gpa >> 12;
     if (pfn >= frame_first_cr3_count || pfn > 0x00FFFFFFULL)
         return 0;
-    // Two-strike promotion via frame_first_cr3: keep single-process 64-bit DLLs (e.g.
-    // application compute modules in 0x7FF8..0x7FFF) in private Part 1 with full cross-page
-    // direct linking until a second distinct CR3 actually shares the physical frame.
+    // Two-strike promotion via frame_first_cr3: keep single-process DLLs (including
+    // sequential relaunches backed by the OS standby page cache) in private Part 1
+    // with full cross-page direct linking until a second concurrently live view still
+    // holds a live private block on the physical frame.
     u32 tag = (walk_paging_flags & TR_WALK_PAE)
                   ? (u32)((cr3 >> 5) & 0x7FFFFFFFu)
                   : (u32)((cr3 >> 12) & 0x7FFFFFFFu);
@@ -330,8 +351,13 @@ static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
     }
     if (seen == tag)
         return 0;
-    if (!(seen & FRAME_SHARED_BIT))
+    if (!(seen & FRAME_SHARED_BIT)) {
+        if (!frame_has_live_other_private_block(pfn, view, cpl)) {
+            frame_first_cr3[pfn] = tag;
+            return 0;
+        }
         frame_first_cr3[pfn] = FRAME_SHARED_BIT;
+    }
     return (int)(KEY_PFN_USER | (tr_compat ? KEY_PFN_COMPAT : 0u) | (is_leg32_kern ? KEY_PFN_KERN : 0u) | (u32)pfn);
 }
 
@@ -341,7 +367,7 @@ static int block_key(int view, u64 cr3, int cpl, u64 rip, bool single) {
         return view;
     if (walk_paging_flags & TR_WALK_LEGACY32) {
         if (!single) {
-            int pfn_shared = pfn_user_key(cr3, cpl, rip);
+            int pfn_shared = pfn_user_key(view, cr3, cpl, rip);
             if (pfn_shared)
                 return pfn_shared;
         }
@@ -358,7 +384,7 @@ static int block_key(int view, u64 cr3, int cpl, u64 rip, bool single) {
     if (shared)
         return shared;
     if (!single) {
-        int pfn_shared = pfn_user_key(cr3, cpl, rip);
+        int pfn_shared = pfn_user_key(view, cr3, cpl, rip);
         if (pfn_shared)
             return pfn_shared;
     }
