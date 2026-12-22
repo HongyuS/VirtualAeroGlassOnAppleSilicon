@@ -2734,7 +2734,7 @@ int main(int argc, const char *argv[]) {
             if name.startswith(("Select compatible Xcode", "Install Homebrew", "Build host ")):
                 self.assertIn("cache-hit != 'true'", str(st.get("if", "")))
 
-        # 5. Parallel unittest runner includes all 9 host suites and every file exists.
+        # 5. Parallel unittest runner includes all 11 host suites and every file exists.
         runner_path = REPO_ROOT / "Source/scripts/run-host-unit-tests.py"
         spec_r = importlib.util.spec_from_file_location("run_host_unit_tests", runner_path)
         assert spec_r and spec_r.loader
@@ -2744,6 +2744,8 @@ int main(int argc, const char *argv[]) {
             "Source/tests/test_win_guest_tools_installer.py",
             "Source/tests/test_win7_driver_signing.py",
             "Source/tests/test_win7_pe_imports.py",
+            "Source/tests/test_win7_kernel_stack_audit.py",
+            "Source/tests/test_check_wddm_kernel_safety.py",
             "Source/tests/test_windows_profiles.py",
             "Source/tests/test_windows_updates_catalog.py",
             "Source/tests/test_vag_vm_create.py",
