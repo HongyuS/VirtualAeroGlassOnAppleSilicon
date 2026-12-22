@@ -333,6 +333,9 @@ static int pfn_user_key(u64 cr3, int cpl, u64 rip) {
 }
 
 static int block_key(int view, u64 cr3, int cpl, u64 rip, bool single) {
+    // Keep AVX-disabled blocks on an AVX-capable VM private to their view so they never alias AVX-enabled shared blocks.
+    if (tr_has_tzcnt && !tr_has_avx)
+        return view;
     if (walk_paging_flags & TR_WALK_LEGACY32) {
         if (!single) {
             int pfn_shared = pfn_user_key(cr3, cpl, rip);
@@ -1593,7 +1596,10 @@ static bool insn_may_write_gpr(const Insn *in, int r) {
         case OP_PREFETCH:
         case OP_CLFLUSH:
         case OP_FENCE:
+        case OP_SERIALIZE:
             return false;
+        case OP_RDPID:
+            return in->rm == r;
         case OP_MOV:
         case OP_MOVZX:
         case OP_MOVSX:
@@ -2081,6 +2087,7 @@ static void tr_ad_cache_update(const Insn *in) {
             tr_ad_cache_kill_gpr(in->reg);
             return;
         case OP_BSWAP:
+        case OP_RDPID:
             tr_ad_cache_kill_gpr(in->rm);
             return;
         case OP_BMI:
@@ -2262,6 +2269,9 @@ static void tr_track_update(const Insn *in) {
         case OP_SHIFT:
             if (in->rm_reg)
                 tr_track_clobber(in->high_rm ? (in->rm - 4) : in->rm);
+            return;
+        case OP_RDPID:
+            tr_track_clobber(in->rm);
             return;
         case OP_LEA:
         case OP_MOVSX:
@@ -3427,6 +3437,7 @@ static void stk_cache_update_ex(const Insn *in, bool keep_hoisted) {
             stk_cache_kill_gpr(in->reg);
             return;
         case OP_BSWAP:
+        case OP_RDPID:
             stk_cache_kill_gpr(in->rm);
             return;
         case OP_CWD:
@@ -4301,9 +4312,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     case OP_JMP:
                     case OP_RET:
                     case OP_FENCE:
+                    case OP_SERIALIZE:
                     case OP_PREFETCH:
                     case OP_CLFLUSH:
                         out = m;
+                        break;
+                    case OP_RDPID:
+                        out = (u16)(m | (1u << in->rm));
                         break;
                     case OP_JRCXZ:
                         out = (in->sub == 0) ? m : (u16)(m & ~(1u << 1));
@@ -4988,7 +5003,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
             }
             if (in->op == OP_SSE || in->op == OP_X87 || in->op == OP_LDMXCSR || in->op == OP_STMXCSR ||
                 in->op == OP_FXSAVE || in->op == OP_FXRSTOR || in->op == OP_XSAVE || in->op == OP_XRSTOR ||
-                in->op == OP_STRING || in->op == OP_JMPI || in->op == OP_CALL || in->op == OP_CALLI ||
+                in->op == OP_STRING || in->op == OP_SERIALIZE || in->op == OP_JMPI || in->op == OP_CALL || in->op == OP_CALLI ||
                 in->op == OP_RET || in->op == OP_FAR || is_monitor_or_stop_op(in->op)) {
                 tr_ymm_cache_flush_and_drop();
             } else if (in->op == OP_JCC || in->op == OP_JRCXZ || in->op == OP_JMP) {
@@ -6397,20 +6412,29 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                         break;
                     }
                     if (in->reg == 4) {
-                        // Fast-path CR4 writes (e.g. XNU's CR4.PGE toggle TLB flushes) when only supported CR4_OK bits are set.
+                        // Fast-path CR4 writes (e.g. XNU's CR4.PGE toggle TLB flushes) when only supported CR4_OK bits are set
+                        // and no view/paging mode bit (PSE, PAE, OSXSAVE, SMEP) changes.
                         // Keep emit_monitor_op(in) last for consistent terminator layout.
                         const u64 cr4_ok = (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6) |
                             (1ULL << 7) | (1ULL << 8) | (1ULL << 9) | (1ULL << 10) | (1ULL << 16) | (1ULL << 17) |
                             (1ULL << 18) | (1ULL << 20);
+                        const u64 cr4_mode = (1ULL << 4) | (1ULL << 5) | (1ULL << 18) | (1ULL << 20);
+                        Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)};
                         movimm(S0, ~cr4_ok);
                         logic_reg(1, 0, 0, S1, in->rm, S0);
-                        u32 *slow = tr_cc;
+                        u32 *slow1 = tr_cc;
                         cbz(1, 1, S1, 0); // unsupported CR4 bit -> monitor stop/fallback
-                        Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, cr4)};
+                        ldst(1, 8, S2, a);
+                        logic_reg(1, 2, 0, S1, S2, in->rm);
+                        movimm(S0, cr4_mode);
+                        logic_reg(1, 0, 0, S1, S1, S0);
+                        u32 *slow2 = tr_cc;
+                        cbz(1, 1, S1, 0); // mode-changing CR4 bit -> monitor view/shadow switch
                         ldst(0, 8, in->rm, a);
                         u32 *done = tr_cc;
                         b_rel(0);
-                        *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
+                        *slow1 |= ((u32)(tr_cc - slow1) & 0x7ffff) << 5;
+                        *slow2 |= ((u32)(tr_cc - slow2) & 0x7ffff) << 5;
                         emit_monitor_op(in);
                         *done |= (u32)(tr_cc - done) & 0x3ffffff;
                         break;
@@ -6570,6 +6594,13 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 }
                 break;
             }
+            case OP_RDPID: {
+                // RDPID r32/r64 (F3 0F C7 /7): reads IA32_TSC_AUX[31:0] zero-extended;
+                // ignores CR4.TSD and REX.W and leaves RFLAGS unchanged.
+                Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, tsc_aux)};
+                ldst(1, 4, in->rm, a);
+                break;
+            }
             case OP_FSGSBASE: {
                 // RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE: requires CR4.FSGSBASE (bit 16), else #UD.
                 // 64-bit WR*SBASE requires canonical address, else #GP(0). Never modifies RFLAGS.
@@ -6593,7 +6624,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 break;
             }
             case OP_XGETBV: {
-                // XGETBV: requires CR4.OSXSAVE (bit 18), else #UD; only ECX==0 (XCR0) is supported, else #GP(0).
+                // XGETBV: requires CR4.OSXSAVE (bit 18), else #UD; ECX==0 (XCR0) and ECX==1
+                // (XGETBV1: XCR0 & XINUSE, conservative XINUSE=all-1s matching QEMU TCG) are
+                // supported, else #GP(0). Preserve RFLAGS (OP_XGETBV has writes == 0).
                 // Load cr4 (once per checked region) and full 64-bit xcr0 upfront in parallel so #UD/#GP checks hide load latency.
                 Addr axcr0 = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, xcr0)};
                 if (!tr_osxsave_checked) {
@@ -6606,8 +6639,9 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 } else {
                     ldst(1, 8, S1, axcr0);
                 }
-                if (!(((tr_const_gpr_mask >> 1) & 1u) && (u32)tr_const_gpr[1] == 0)) {
-                    cbz(0, 0, 1, 2);   // cbz w1 (ecx), +2
+                if (!(((tr_const_gpr_mask >> 1) & 1u) && (u32)tr_const_gpr[1] <= 1u)) {
+                    lsr_imm(0, S0, 1, 1); // w16 = ecx >> 1 (ignores upper 32b of rcx, preserves flags)
+                    cbz(0, 0, S0, 2);     // cbz w16, +2 (ECX == 0 or 1)
                     svc(SVC_GP0);
                 }
                 mov_reg(0, 0, S1);     // eax = low 32 bits
@@ -8105,7 +8139,7 @@ TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx
             if (hit)
                 hit_key = view;
         }
-        if (hit) {
+        if (hit && hblocks[hit - 1].avx == tr_has_avx) {
             if ((hit_key & KEY_DOMAIN) && cpl == 3)
                 stats.shared_found++;
             TrResult r = {0};

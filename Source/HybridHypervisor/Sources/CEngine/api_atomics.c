@@ -1,5 +1,6 @@
 // Host-side atomics on state shared with the monitor. Swift has no atomics on imported C fields.
 #include <fcntl.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include "engine_abi.h"
@@ -158,6 +159,153 @@ void engine_ctx_apic_eoi_ptrs(void *ctx, uint32_t **isr, uint32_t **tmr, uint32_
     if (tmr) *tmr = c->apic_tmr;
     if (vapic) *vapic = &c->hybrid_apic_vapic;
     if (pending) *pending = &c->hybrid_eoi_pending;
+}
+
+void engine_hv_init_block(void *priv, bool enabled, uint32_t feat_eax, uint32_t feat_edx,
+                          uint32_t enlighten_eax, uint32_t spinlock_attempts, bool fast_stimer) {
+    if (!priv)
+        return;
+    HvSharedBlock *hv = (HvSharedBlock *)((uint8_t *)priv + HV_SHARED_OFF);
+    if (__atomic_load_n(&hv->magic, __ATOMIC_ACQUIRE) == HV_SHARED_MAGIC)
+        return;
+    memset(hv, 0, HV_SHARED_SIZE);
+    hv->version = HV_SHARED_VERSION;
+    if (enabled) {
+        hv->feat_eax = feat_eax;
+        hv->feat_edx = feat_edx;
+        hv->enlighten_eax = enlighten_eax;
+        hv->spinlock_attempts = spinlock_attempts;
+        hv->fast_stimer_ctl = fast_stimer ? 1u : 0u;
+        hv->enabled = 1u;
+    } else {
+        hv->enabled = 0u;
+    }
+    __atomic_store_n(&hv->magic, HV_SHARED_MAGIC, __ATOMIC_RELEASE);
+}
+
+void engine_hv_reset_state(void *priv) {
+    if (!priv)
+        return;
+    HvSharedBlock *hv = (HvSharedBlock *)((uint8_t *)priv + HV_SHARED_OFF);
+    if (__atomic_load_n(&hv->magic, __ATOMIC_ACQUIRE) != HV_SHARED_MAGIC)
+        return;
+    __atomic_store_n(&hv->guest_os_id, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&hv->hypercall_msr, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&hv->ref_tsc_msr, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&hv->tsc_seq, 0u, __ATOMIC_RELEASE);
+    uint32_t prev_ctl = __atomic_load_n(&hv->fast_stimer_ctl, __ATOMIC_RELAXED);
+    uint32_t next_ctl = (((prev_ctl >> 1) + 1u) << 1) | (prev_ctl & 1u);
+    __atomic_store_n(&hv->fast_stimer_ctl, next_ctl, __ATOMIC_RELEASE);
+    for (int i = 0; i < MAX_VCPUS; i++) {
+        __atomic_store_n(&hv->cpu[i].apic_assist_msr, 0ULL, __ATOMIC_RELEASE);
+        hv->cpu[i].pending_apic_assist_val = 0ULL;
+        __atomic_store_n(&hv->cpu[i].pending_apic_assist, 0u, __ATOMIC_RELEASE);
+    }
+    hv->part_sync_gen_os_id = 0ULL;
+    hv->part_sync_gen_hypercall = 0ULL;
+    hv->part_sync_gen_ref_tsc = 0ULL;
+    hv->pending_guest_os_id = 0ULL;
+    hv->pending_hypercall_msr = 0ULL;
+    hv->pending_ref_tsc_msr = 0ULL;
+    __atomic_store_n(&hv->part_sync_done_gen, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&hv->part_sync_seq, 0ULL, __ATOMIC_RELEASE);
+}
+
+void engine_hv_get_state(void *priv, uint32_t cpu_index, EngineHyperVState *out) {
+    if (!out)
+        return;
+    out->guest_os_id = 0;
+    out->hypercall_msr = 0;
+    out->ref_tsc_msr = 0;
+    out->apic_assist_msr = 0;
+    if (!priv || cpu_index >= MAX_VCPUS)
+        return;
+    HvSharedBlock *hv = (HvSharedBlock *)((uint8_t *)priv + HV_SHARED_OFF);
+    if (__atomic_load_n(&hv->magic, __ATOMIC_ACQUIRE) != HV_SHARED_MAGIC ||
+        __atomic_load_n(&hv->enabled, __ATOMIC_ACQUIRE) == 0)
+        return;
+    uint32_t feat = __atomic_load_n(&hv->feat_eax, __ATOMIC_RELAXED);
+    uint64_t s1, done, g_os, g_hc, g_tsc, v_os, v_hc, v_tsc;
+    for (;;) {
+        s1 = __atomic_load_n(&hv->part_sync_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1ULL) {
+            __asm__ volatile("yield");
+            continue;
+        }
+        done = __atomic_load_n(&hv->part_sync_done_gen, __ATOMIC_ACQUIRE);
+        g_os = hv->part_sync_gen_os_id;
+        g_hc = hv->part_sync_gen_hypercall;
+        g_tsc = hv->part_sync_gen_ref_tsc;
+        v_os = hv->pending_guest_os_id;
+        v_hc = hv->pending_hypercall_msr;
+        v_tsc = hv->pending_ref_tsc_msr;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&hv->part_sync_seq, __ATOMIC_ACQUIRE) == s1)
+            break;
+    }
+    bool os_pending = g_os > done && g_os <= s1;
+    bool hc_pending = g_hc > done && g_hc <= s1;
+    bool tsc_pending = g_tsc > done && g_tsc <= s1;
+
+    uint64_t os_id = os_pending ? v_os : __atomic_load_n(&hv->guest_os_id, __ATOMIC_ACQUIRE);
+    uint64_t hc_msr;
+    if (hc_pending) {
+        hc_msr = (os_id != 0 && (v_hc & 1ULL)) ? ((v_hc & ~0xFFFULL) | 1ULL) : (v_hc & ~1ULL);
+    } else {
+        hc_msr = __atomic_load_n(&hv->hypercall_msr, __ATOMIC_ACQUIRE);
+        if (os_pending && !os_id)
+            hc_msr &= ~1ULL;
+    }
+    uint64_t tsc_msr = (tsc_pending && (feat & HV_FEAT_REFERENCE_TSC))
+        ? v_tsc : __atomic_load_n(&hv->ref_tsc_msr, __ATOMIC_ACQUIRE);
+
+    HvCpuShared *hvc = &hv->cpu[cpu_index];
+    uint64_t aa_msr;
+    if (__atomic_load_n(&hvc->pending_apic_assist, __ATOMIC_ACQUIRE) != 0 &&
+        (feat & HV_FEAT_APIC_ACCESS)) {
+        aa_msr = hvc->pending_apic_assist_val;
+    } else {
+        aa_msr = __atomic_load_n(&hvc->apic_assist_msr, __ATOMIC_ACQUIRE);
+    }
+
+    out->guest_os_id = os_id;
+    out->hypercall_msr = hc_msr;
+    out->ref_tsc_msr = tsc_msr;
+    out->apic_assist_msr = aa_msr;
+}
+
+void engine_hv_sync_from_host(void *priv, uint32_t cpu_index, const EngineHyperVState *state, uint32_t mask) {
+    if (!priv || !state || !mask || cpu_index >= MAX_VCPUS)
+        return;
+    HvSharedBlock *hv = (HvSharedBlock *)((uint8_t *)priv + HV_SHARED_OFF);
+    if (__atomic_load_n(&hv->magic, __ATOMIC_ACQUIRE) != HV_SHARED_MAGIC ||
+        __atomic_load_n(&hv->enabled, __ATOMIC_ACQUIRE) == 0)
+        return;
+    uint32_t part_mask = mask & (ENGINE_HV_SYNC_GUEST_OS_ID | ENGINE_HV_SYNC_HYPERCALL | ENGINE_HV_SYNC_REF_TSC);
+    if (part_mask) {
+        uint64_t s = __atomic_load_n(&hv->part_sync_seq, __ATOMIC_RELAXED);
+        uint64_t next = s + 2ULL;
+        __atomic_store_n(&hv->part_sync_seq, s + 1ULL, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (part_mask & ENGINE_HV_SYNC_GUEST_OS_ID) {
+            hv->pending_guest_os_id = state->guest_os_id;
+            hv->part_sync_gen_os_id = next;
+        }
+        if (part_mask & ENGINE_HV_SYNC_HYPERCALL) {
+            hv->pending_hypercall_msr = state->hypercall_msr;
+            hv->part_sync_gen_hypercall = next;
+        }
+        if (part_mask & ENGINE_HV_SYNC_REF_TSC) {
+            hv->pending_ref_tsc_msr = state->ref_tsc_msr;
+            hv->part_sync_gen_ref_tsc = next;
+        }
+        __atomic_store_n(&hv->part_sync_seq, next, __ATOMIC_RELEASE);
+    }
+    if (mask & ENGINE_HV_SYNC_APIC_ASSIST) {
+        HvCpuShared *hvc = &hv->cpu[cpu_index];
+        hvc->pending_apic_assist_val = state->apic_assist_msr;
+        __atomic_store_n(&hvc->pending_apic_assist, 1u, __ATOMIC_RELEASE);
+    }
 }
 
 // Puts each frame of a written range that holds code or page tables on the monitor's list. True if there were any: the vCPU then needs a kick.

@@ -144,7 +144,7 @@ int main(void) {
     cfg.stub_ret_miss = PRIV_VA + OFF_STUBS + 0x80;
     cfg.stub_pushf = PRIV_VA + OFF_STUBS + 0x100;
     cfg.stub_sahf = PRIV_VA + OFF_STUBS + 0x180;
-    cfg.has_tzcnt_lzcnt = true;
+    cfg.has_tzcnt_lzcnt = false; // matches has_avx=false calls below (AVX-disabled views stay private when AVX-capable)
     cfg.hybrid = true;
     cfg.share_user_pfn = true;
     tr_init(&cfg);

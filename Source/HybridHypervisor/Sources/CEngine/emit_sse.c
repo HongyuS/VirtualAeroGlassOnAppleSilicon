@@ -386,6 +386,9 @@ void tr_alignment_update(const Insn *in) {
             aligned_kill_gpr(0);
             aligned_kill_gpr(2);
             return;
+        case OP_RDPID:
+            aligned_kill_gpr(in->rm);
+            return;
         case OP_ALU:
             if (in->sub == ALU_CMP || in->sub == ALU_TEST)
                 return;
@@ -1638,6 +1641,11 @@ static void emit_maskmov_bytes(const Insn *in, int src_v, int mask_v, bool is_12
     }
 }
 
+// Forward declarations for GFNI lane helpers (defined alongside AVX-VNNI after V_V* scratch enum).
+static void emit_gf2p8mulb_lane(int dst, int a, int b);
+static void emit_gf2p8affine_lane(int dst, int a, int b, u8 imm8);
+static void emit_gf2p8affineinv_sse(int d, int s, u8 imm8);
+
 // SSE4.1, AES and PCLMUL, the forms libraries and kexts reach for, each with an exact NEON or crypto counterpart.
 static void emit_sse41(const Insn *in, int live) {
     int opc = in->opc, d = in->reg, imm = (int)(in->imm & 0xff);
@@ -1778,6 +1786,19 @@ static void emit_sse41(const Insn *in, int live) {
                 }
                 return;
             }
+            case 0xCE:
+            case 0xCF: { // gf2p8affineqb / gf2p8affineinvqb: touch NEON before alignment check so CR0.TS #NM beats #GP(0)
+                if (!tr_neon_touched) {
+                    E(0x4F00E400u | V_S0);
+                    tr_neon_touched = true;
+                }
+                int s = src_op(in, 4, true);
+                if (opc == 0xCF)
+                    emit_gf2p8affineinv_sse(d, s, (u8)imm);
+                else
+                    emit_gf2p8affine_lane(d, d, s, (u8)imm);
+                return;
+            }
             case 0xDF: { // aeskeygenassist: aese does ShiftRows and SubBytes, and the table puts each byte back where the x86 result wants it
                 int s = src_op(in, 4, true);
                 E(0x6E201C00u | V_S0 << 16 | V_S0 << 5 | V_S0);
@@ -1814,6 +1835,15 @@ static void emit_sse41(const Insn *in, int live) {
             svc(SVC_UD);
         else
             vldst(4, true, d, mem16(in, true));
+        return;
+    }
+    if (opc == 0xCF) { // gf2p8mulb: touch NEON before alignment check so CR0.TS #NM beats #GP(0)
+        if (!tr_neon_touched) {
+            E(0x4F00E400u | V_S0);
+            tr_neon_touched = true;
+        }
+        int s = src_op(in, 4, true);
+        emit_gf2p8mulb_lane(d, d, s);
         return;
     }
     int s = src_op(in, 4, true);
@@ -4199,6 +4229,150 @@ static void emit_pmaddubsw_usdot_lane(int dst, int a, int b, int acc0_tmp) {
     RRR(0x4E403800u, dst, acc0_tmp, V_S1);    // zip1  dst.8h, acc0_tmp.8h, v25.8h
 }
 
+static bool vex_vnni_is_cache_fast(const Insn *in) {
+    if (in->vex_map != 2 || in->pfx != 0x66 || in->vex_w)
+        return false;
+    if (in->opc == 0x50)
+        return tr_has_i8mm; // vpdpbusd: 0 scratch (reg or 128/256-bit mem)
+    if (in->opc == 0x51)
+        return tr_has_i8mm && (in->rm_reg || !in->vex_l); // vpdpbusds: V_S0 scratch (reg or 128-bit mem in V_S1)
+    if (in->opc == 0x52)
+        return in->rm_reg; // vpdpwssd: V_S0/V_S1 scratch (reg-only on all Apple Silicon generations)
+    return false;
+}
+
+// Single 128-bit lane for AVX-VNNI (VEX.66.0F38.{50..53}, W=0): dst += dot(a, b) with optional saturation.
+// Caller guarantees dst, a, b do not alias the scratch registers used by the chosen form:
+// - 0x50 (tr_has_i8mm): none
+// - 0x51 (tr_has_i8mm): V_S0
+// - 0x52: V_S0, V_S1
+// - 0x50/0x51 (!tr_has_i8mm) & 0x53: V_S0, V_S1, V_S2
+static void emit_vnni_lane(int opc, int dst, int a, int b) {
+    if (opc == 0x50 || opc == 0x51) {
+        bool sat = (opc == 0x51);
+        if (tr_has_i8mm) {
+            if (!sat) {
+                RRR(0x4E809C00u, dst, a, b); // usdot dst.4s, a.16b, b.16b
+            } else {
+                // 4-term u8*s8 sum lies in [-130560, +129540], never overflows s32 before saturating add.
+                E(0x4F00E400u | (u32)V_S0);   // movi  V_S0.16b, #0
+                RRR(0x4E809C00u, V_S0, a, b); // usdot V_S0.4s, a.16b, b.16b
+                RRR(0x4EA00C00u, dst, dst, V_S0); // sqadd dst.4s, dst.4s, V_S0.4s
+            }
+            return;
+        }
+        // M1 fallback using baseline FEAT_DotProd SDOT:
+        // sum(u8(a) * s8(b)) == 128 * sum(s8(b)) + sum(s8(a ^ 0x80) * s8(b)).
+        E(0x4F00E420u | (u32)V_S2);        // movi V_S2.16b, #1
+        E(0x4F00E400u | (u32)V_S0);        // movi V_S0.16b, #0
+        RRR(0x4E809400u, V_S0, b, V_S2);   // sdot V_S0.4s, b.16b, V_S2.16b
+        RR(0x4F275400u, V_S0, V_S0);       // shl  V_S0.4s, V_S0.4s, #7
+        E(0x4F04E400u | (u32)V_S2);        // movi V_S2.16b, #0x80
+        RRR(0x6E201C00u, V_S1, a, V_S2);   // eor  V_S1.16b, a.16b, V_S2.16b
+        RRR(0x4E809400u, V_S0, V_S1, b);   // sdot V_S0.4s, V_S1.16b, b.16b
+        RRR(sat ? 0x4EA00C00u : 0x4EA08400u, dst, dst, V_S0); // sqadd / add dst.4s, dst.4s, V_S0.4s
+        return;
+    }
+    if (opc == 0x52) {
+        RRR(0x0E60C000u, V_S0, a, b);      // smull  V_S0.4s, a.4h, b.4h
+        RRR(0x4E60C000u, V_S1, a, b);      // smull2 V_S1.4s, a.8h, b.8h
+        RRR(0x4EA0BC00u, V_S0, V_S0, V_S1); // addp  V_S0.4s, V_S0.4s, V_S1.4s
+        RRR(0x4EA08400u, dst, dst, V_S0);  // add    dst.4s, dst.4s, V_S0.4s
+        return;
+    }
+    // 0x53 (vpdpwssds): accumulate in 64-bit signed lanes so (-32768)^2 + (-32768)^2 = +2^31
+    // never wraps to -2^31 and never suffers off-by-1 premature saturation when dst < 0.
+    RRR(0x0E60C000u, V_S0, a, b);          // smull  V_S0.4s, a.4h, b.4h
+    RRR(0x4E60C000u, V_S1, a, b);          // smull2 V_S1.4s, a.8h, b.8h
+    RRR(0x4E801800u, V_S2, V_S0, V_S1);    // uzp1   V_S2.4s, V_S0.4s, V_S1.4s (even products)
+    RRR(0x4E805800u, V_S1, V_S0, V_S1);    // uzp2   V_S1.4s, V_S0.4s, V_S1.4s (odd products)
+    RRR(0x0EA00000u, V_S0, V_S2, V_S1);    // saddl  V_S0.2d, V_S2.2s, V_S1.2s
+    RRR(0x4EA00000u, V_S1, V_S2, V_S1);    // saddl2 V_S1.2d, V_S2.4s, V_S1.4s
+    RRR(0x0EA01000u, V_S0, V_S0, dst);     // saddw  V_S0.2d, V_S0.2d, dst.2s
+    RRR(0x4EA01000u, V_S1, V_S1, dst);     // saddw2 V_S1.2d, V_S1.2d, dst.4s
+    RR(0x0EA14800u, dst, V_S0);            // sqxtn  dst.2s, V_S0.2d
+    RR(0x4EA14800u, dst, V_S1);            // sqxtn2 dst.4s, V_S1.2d
+}
+
+static void emit_movi_16b(int rd, u8 imm8) {
+    E(0x4F00E400u | ((u32)(imm8 & 0xE0u) << 11) | ((u32)(imm8 & 0x1Fu) << 5) | (u32)rd);
+}
+
+// Single 128-bit lane for GF2P8MULB / VGF2P8MULB: 16x bytewise GF(2^8) multiply mod x^8+x^4+x^3+x+1 (0x11B).
+// Uses only {V_S0(24), V_S1(25), V_S2(26), V_V1(27)}; caller guarantees dst, a, b are outside 24..27.
+// Alias-safe for any combination of dst, a, b (reads a, b only in the first two instructions).
+static void emit_gf2p8mulb_lane(int dst, int a, int b) {
+    RRR(0x0E20E000u, V_S0, a, b);          // pmull  V_S0.8h, a.8b, b.8b
+    RRR(0x4E20E000u, V_S1, a, b);          // pmull2 V_S1.8h, a.16b, b.16b
+    RRR(0x4E001800u, V_S2, V_S0, V_S1);    // uzp1   V_S2.16b, V_S0.16b, V_S1.16b (low product bytes)
+    RRR(0x4E005800u, V_S0, V_S0, V_S1);    // uzp2   V_S0.16b, V_S0.16b, V_S1.16b (high 7-bit poly)
+    emit_movi_16b(V_V1, 0x1Bu);            // movi   V_V1.16b, #0x1B
+    RRR(0x0E20E000u, V_S1, V_S0, V_V1);    // pmull  V_S1.8h, V_S0.8b, V_V1.8b
+    RRR(0x4E20E000u, V_S0, V_S0, V_V1);    // pmull2 V_S0.8h, V_S0.16b, V_V1.16b
+    RRR(0x4E001800u, dst, V_S1, V_S0);     // uzp1   dst.16b, V_S1.16b, V_S0.16b (m_lo)
+    RRR(0x4E005800u, V_S0, V_S1, V_S0);    // uzp2   V_S0.16b, V_S1.16b, V_S0.16b (m_hi, 3-bit)
+    RRR(0x6E209C00u, V_S0, V_S0, V_V1);    // pmul   V_S0.16b, V_S0.16b, V_V1.16b (m_hi * 0x1B, <= 7 bits)
+    RRR(0x6E201C00u, dst, dst, V_S2);      // eor    dst.16b, dst.16b, V_S2.16b
+    RRR(0x6E201C00u, dst, dst, V_S0);      // eor    dst.16b, dst.16b, V_S0.16b
+}
+
+// Single 128-bit lane for GF2P8AFFINEQB / VGF2P8AFFINEQB:
+// For each 64-bit qword q and byte x in a, bit r (0..7) = parity(b[8*q + (7 - r)] & x) ^ ((imm8 >> r) & 1).
+// Uses only {V_S0(24), V_S1(25), V_S2(26), V_V1(27)}; caller guarantees dst, a, b are outside 24..27.
+// Alias-safe for any combination of dst, a, b (writes dst only in the epilogue).
+static void emit_gf2p8affine_lane(int dst, int a, int b, u8 imm8) {
+    emit_movi_16b(V_V1, 1u);               // V_V1 = {1, 1, ..., 1}
+    emit_movi_16b(V_S2, 8u);               // V_S2 = {8, ..., 8}
+    vzero(V_S0);
+    ins_elem(V_S2, 0, V_S0, 0, 8);         // V_S2 = {0..0, 8..8} (row byte indices for k = 0, i.e. output bit 7)
+    for (int k = 0; k < 8; k++) {
+        RRR(0x4E000000u, V_S0, b, V_S2);   // tbl V_S0.16b, {b.16b}, V_S2.16b
+        RRR(0x4E201C00u, V_S0, V_S0, a);   // and V_S0.16b, V_S0.16b, a.16b
+        RR(0x4E205800u, V_S0, V_S0);       // cnt V_S0.16b, V_S0.16b
+        if (k == 0) {
+            RRR(0x4E201C00u, V_S1, V_S0, V_V1); // and V_S1.16b, V_S0.16b, #1 (output bit 7)
+        } else {
+            RRR(0x4E201C00u, V_S0, V_S0, V_V1); // and V_S0.16b, V_S0.16b, #1
+            RR(0x4F095400u, V_S1, V_S1);        // shl V_S1.16b, V_S1.16b, #1
+            RRR(0x4EA01C00u, V_S1, V_S1, V_S0); // orr V_S1.16b, V_S1.16b, V_S0.16b
+        }
+        if (k < 7)
+            RRR(0x4E208400u, V_S2, V_S2, V_V1); // add V_S2.16b, V_S2.16b, #1
+    }
+    if (imm8 != 0) {
+        emit_movi_16b(V_S0, imm8);
+        RRR(0x6E201C00u, dst, V_S1, V_S0); // eor dst.16b, V_S1.16b, #imm8
+    } else {
+        vmov(dst, V_S1);
+    }
+}
+
+// Single 128-bit lane bytewise GF(2^8) multiplicative inverse mod 0x11B (inv(0) = 0) via 4x 64-byte TBL4/TBX4
+// from EL0 read-only OFF_CONST_GF2P8_INV. Uses {V_S0(24), V_S1(25), V_S2(26), V_V1(27)} and S0.
+// Caller guarantees dst, src, idx_tmp are pairwise distinct and all outside 24..27.
+static void emit_gf2p8inv_lane(int dst, int src, int idx_tmp) {
+    _Static_assert(V_S0 == 24 && V_S1 == 25 && V_S2 == 26 && V_V1 == 27,
+                   "GFNI TBL4 requires v24..v27 to be consecutive");
+    movimm(S0, PRIV_VA + OFF_CONST_GF2P8_INV);
+    for (int chunk = 0; chunk < 4; chunk++) {
+        u32 off0 = (u32)(chunk * 4);       // scaled by 16 bytes (0, 64, 128, 192)
+        u32 off1 = (u32)(chunk * 4 + 2);   // scaled by 16 bytes (32, 96, 160, 224)
+        if (chunk > 0) {
+            emit_movi_16b(V_S0, 64u);
+            RRR(0x6E208400u, idx_tmp, chunk == 1 ? src : idx_tmp, V_S0); // sub idx_tmp.16b, prev, #64
+        }
+        E(0xAD400000u | (off0 << 15) | ((u32)V_S1 << 10) | ((u32)S0 << 5) | (u32)V_S0); // ldp q24, q25, [S0, #off]
+        E(0xAD400000u | (off1 << 15) | ((u32)V_V1 << 10) | ((u32)S0 << 5) | (u32)V_S2); // ldp q26, q27, [S0, #off+32]
+        RRR(chunk == 0 ? 0x4E006000u : 0x4E007000u, dst, V_S0, chunk == 0 ? src : idx_tmp); // tbl / tbx {v24..v27}
+    }
+}
+
+static void emit_gf2p8affineinv_sse(int d, int s, u8 imm8) {
+    tr_mmx_cached_reg = -1; // V_VA (28) / V_VB (29) aliases MMX scratch
+    emit_gf2p8inv_lane(V_VA, d, V_VB);
+    emit_gf2p8affine_lane(d, V_VA, s, imm8);
+}
+
 // How many YMM8..15 cache slots (0..6, starting from slot 0 = v26) are guaranteed preserved across `in`.
 // Returns 6 for V_S0/V_S1-only fast paths, 3 for FEAT_I8MM vpmaddubsw (borrows v29..v31), 0 for fallbacks/#UD.
 int tr_vex_cache_preserved_slots(const Insn *in) {
@@ -4266,6 +4440,9 @@ int tr_vex_cache_preserved_slots(const Insn *in) {
     // 13) vpmaddubsw (Map 2 66 04) with FEAT_I8MM preserves slots 0..2 ({v26..v28})
     if (tr_has_i8mm && map == 2 && pfx == 0x66 && opc == 0x04)
         return 3;
+    // 14) AVX-VNNI cache-preserving forms (W=0 only; W=1 must flush & #UD)
+    if (vex_vnni_is_cache_fast(in))
+        return 6;
     return 0;
 }
 
@@ -4338,6 +4515,11 @@ void tr_vex_ymm8_15_access(const Insn *in, u8 *out_rd, u8 *out_wr, bool *out_ful
                 rd = (u8)(Y8_BIT(d) | Y8_BIT(v) | (rm_reg ? Y8_BIT(rm) : 0u));
             wr = Y8_BIT(d);
             full = true;
+        } else if (map == 2 && pfx == 0x66 && opc >= 0x50 && opc <= 0x53 && !in->vex_w) {
+            if (L)
+                rd = (u8)(Y8_BIT(d) | Y8_BIT(v) | (rm_reg ? Y8_BIT(rm) : 0u));
+            wr = Y8_BIT(d);
+            full = true;
         } else if ((map == 1 && pfx == 0x66 && (opc == 0xF4 || opc == 0xF5 || opc == 0xE4 || opc == 0xE5)) ||
                    (map == 2 && pfx == 0x66 && (opc == 0x28 || opc == 0x04))) {
             if (L)
@@ -4384,6 +4566,15 @@ static void emit_vex_body(const Insn *in, int live) {
     int d = in->reg, vvvv = in->vvvv;
     bool L = in->vex_l, W = in->vex_w;
     tr_mmx_cached_reg = -1; // V_VA (28) / V_VB (29) aliases MMX scratch
+
+    // AVX-VNNI W=1 and GFNI wrong VEX.W are always #UD (checked before NEON touch so #UD beats #NM on CR0.TS=1):
+    // vpdp* and vgf2p8mulb require W=0; vgf2p8affineqb / vgf2p8affineinvqb require W=1.
+    if ((map == 2 && pfx == 0x66 && ((opc >= 0x50 && opc <= 0x53) || opc == 0xCF) && W) ||
+        (map == 3 && pfx == 0x66 && (opc == 0xCE || opc == 0xCF) && !W)) {
+        tr_ymm_cache_flush_and_drop();
+        svc(SVC_UD);
+        return;
+    }
 
     // Touch NEON once per straight-line run so CR0.TS=1 always traps #NM before any memory/GPR/GP side effect.
     // Uses V_S0 (v24) so the 6-slot YMM8..15 cache {v26..v31} is untouched.
@@ -5168,6 +5359,52 @@ static void emit_vex_body(const Insn *in, int live) {
         return;
     }
 
+    // 14) AVX-VNNI (Map 2 66 50..52, W=0): 6-slot YMM8..15 cache-preserving fast paths
+    if (vex_vnni_is_cache_fast(in)) {
+        int b_lo = in->rm;
+        if (!in->rm_reg) {
+            int r = addr_reg(in);
+            if (L) {
+                E(0xAD400000u | (u32)V_S1 << 10 | (u32)r << 5 | (u32)V_S0); // ldp q24, q25, [r]
+                b_lo = V_S0;
+            } else {
+                // Load 128-bit mem into V_S1 so V_S0 remains free for vpdpbusds saturation temp.
+                vldst(4, true, V_S1, (Addr){.base = r});
+                b_lo = V_S1;
+            }
+        }
+        emit_vnni_lane(opc, d, vvvv, b_lo);
+        if (L) {
+            u8 pin = 0;
+            int h1 = ymm_cache_get(d, true, true, &pin);
+            int h2 = (vvvv == d) ? h1 : ymm_cache_get(vvvv, true, false, &pin);
+            int h3 = in->rm_reg ? ((in->rm == d) ? h1 : (in->rm == vvvv) ? h2 : ymm_cache_get(in->rm, true, false, &pin)) : V_S1;
+            if (h1 < 0)
+                h1 = ymm_cache_get_ex(d, true, true, false, YMM_CACHE_SLOTS, &pin);
+            if (h2 < 0)
+                h2 = (vvvv == d) ? h1 : ymm_cache_get_ex(vvvv, true, false, false, YMM_CACHE_SLOTS, &pin);
+            if (in->rm_reg && h3 < 0)
+                h3 = (in->rm == d) ? h1 : (in->rm == vvvv) ? h2 : ymm_cache_get_ex(in->rm, true, false, false, YMM_CACHE_SLOTS, &pin);
+            if (h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                emit_vnni_lane(opc, h1, h2, h3);
+                if (d >= YMM_PINNED)
+                    ymm_cache_mark_written(d);
+                return;
+            }
+            // Defensive fallback if pinned slots leave <3 regs for 3 unpinned operands.
+            tr_ymm_cache_flush_and_drop();
+            int hd = ymm_hi_at(d, V_VC);
+            int dh = ymm_hi_in(d, V_VC);
+            int vh = (vvvv == d) ? dh : ymm_hi_in(vvvv, V_VD);
+            int rmh = in->rm_reg ? ((in->rm == d) ? dh : (in->rm == vvvv) ? vh : ymm_hi_in(in->rm, V_VB)) : V_S1;
+            emit_vnni_lane(opc, hd, vh, rmh);
+            ymm_hi_ldst(false, hd, d);
+        } else {
+            ymm_hi_zero(d);
+        }
+        return;
+    }
+
     // All remaining OP_VEX forms may use v26..v31 freely: flush & drop the YMM8..15 cache first.
     tr_ymm_cache_flush_and_drop();
 
@@ -5870,7 +6107,45 @@ static void emit_vex_body(const Insn *in, int live) {
             return;
         }
 
-        // Remaining Map 2 (0F 38) ops: SSSE3 (00..0B, 1C..1E) and SSE4.1/AES (28..40, DB..DF)
+        // AVX-VNNI (0x50..0x53, W=0): general path for M1 SDOT fallback, 256-bit mem, and vpdpwssds
+        if (opc >= 0x50 && opc <= 0x53) {
+            Halves op3 = vex_rm(in, V_VA, V_VB);
+            emit_vnni_lane(opc, d, vvvv, op3.lo);
+            if (L) {
+                int hd = ymm_hi_at(d, V_VC);
+                int h1 = ymm_hi_in(d, V_VC);
+                int h2 = (vvvv == d) ? h1 : ymm_hi_in(vvvv, V_VD);
+                emit_vnni_lane(opc, hd, h2, op3.hi);
+                ymm_hi_ldst(false, hd, d);
+            } else {
+                ymm_hi_zero(d);
+            }
+            return;
+        }
+
+        // vgf2p8mulb (0xCF, W=0): 16x/32x bytewise GF(2^8) multiply mod 0x11B
+        if (opc == 0xCF) {
+            Halves op3 = vex_rm(in, V_VA, V_VB);
+            emit_gf2p8mulb_lane(d, vvvv, op3.lo);
+            if (L) {
+                int hd = ymm_hi_at(d, V_VC);
+                int ha = ymm_hi_in(vvvv, V_VD);
+                emit_gf2p8mulb_lane(hd, ha, op3.hi);
+                ymm_hi_ldst(false, hd, d);
+            } else {
+                ymm_hi_zero(d);
+            }
+            return;
+        }
+
+        // vaesimc (0xDB, 128-bit only, VEX.vvvv must be 1111b)
+        if (opc == 0xDB) {
+            if (L || vvvv != 0) { svc(SVC_UD); return; }
+            vex_lanes(in, in, 3, live);
+            return;
+        }
+
+        // Remaining Map 2 (0F 38) ops: SSSE3 (00..0B, 1C..1E) and SSE4.1/AES (28..40, DC..DF)
         vex_lanes(in, in, (opc <= 0x0B || (opc >= 0x1C && opc <= 0x1E)) ? 1 : 3, live);
         return;
     }
@@ -6131,7 +6406,39 @@ static void emit_vex_body(const Insn *in, int live) {
             return;
         }
 
-        // Remaining Map 3 (0F 3A): vroundps/pd (08/09), vpalignr (0F), vpclmulqdq (44), vaeskeygenassist (DF)
+        // vgf2p8affineqb (0xCE, W=1) / vgf2p8affineinvqb (0xCF, W=1)
+        if (opc == 0xCE || opc == 0xCF) {
+            Halves op3 = vex_rm(in, V_VA, V_VB);
+            if (opc == 0xCF) {
+                emit_gf2p8inv_lane(V_VC, vvvv, V_VD);
+                emit_gf2p8affine_lane(d, V_VC, op3.lo, (u8)imm);
+            } else {
+                emit_gf2p8affine_lane(d, vvvv, op3.lo, (u8)imm);
+            }
+            if (L) {
+                int hd = ymm_hi_at(d, V_VC);
+                int ha = ymm_hi_in(vvvv, V_VD);
+                if (opc == 0xCF) {
+                    emit_gf2p8inv_lane(V_VA, ha, V_VC);
+                    emit_gf2p8affine_lane(hd, V_VA, op3.hi, (u8)imm);
+                } else {
+                    emit_gf2p8affine_lane(hd, ha, op3.hi, (u8)imm);
+                }
+                ymm_hi_ldst(false, hd, d);
+            } else {
+                ymm_hi_zero(d);
+            }
+            return;
+        }
+
+        // vaeskeygenassist (0xDF, 128-bit only, VEX.vvvv must be 1111b)
+        if (opc == 0xDF) {
+            if (L || vvvv != 0) { svc(SVC_UD); return; }
+            vex_lanes(in, in, 4, live);
+            return;
+        }
+
+        // Remaining Map 3 (0F 3A): vroundps/pd (08/09), vpalignr (0F), vpclmulqdq (44)
         vex_lanes(in, in, opc == 0x0F ? 2 : 4, live);
         return;
     }

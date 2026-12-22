@@ -769,10 +769,11 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                             if ((vop <= 0x0F) || vop == 0x13 || (vop >= 0x16 && vop <= 0x1A) ||
                                 (vop >= 0x1C && vop <= 0x1E) || (vop >= 0x20 && vop <= 0x25) ||
                                 (vop >= 0x28 && vop <= 0x2F) || (vop >= 0x30 && vop <= 0x41) ||
-                                (vop >= 0x45 && vop <= 0x47) || (vop >= 0x58 && vop <= 0x5A) ||
+                                (vop >= 0x45 && vop <= 0x47) || (vop >= 0x50 && vop <= 0x53) ||
+                                (vop >= 0x58 && vop <= 0x5A) ||
                                 (vop >= 0x78 && vop <= 0x79) || vop == 0x8C || vop == 0x8E ||
                                 (vop >= 0x96 && vop <= 0x9F) || (vop >= 0xA6 && vop <= 0xAF) ||
-                                (vop >= 0xB6 && vop <= 0xBF) || (vop >= 0xDB && vop <= 0xDF)) {
+                                (vop >= 0xB6 && vop <= 0xBF) || vop == 0xCF || (vop >= 0xDB && vop <= 0xDF)) {
                                 MODRM();
                                 in->op = OP_VEX;
                                 if (vop == 0x0E || vop == 0x0F || vop == 0x17)
@@ -818,7 +819,7 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                                 (vop >= 0x14 && vop <= 0x19) || vop == 0x1D || (vop >= 0x20 && vop <= 0x22) ||
                                 (vop >= 0x38 && vop <= 0x39) || (vop >= 0x40 && vop <= 0x42) ||
                                 vop == 0x44 || vop == 0x46 || (vop >= 0x4A && vop <= 0x4C) ||
-                                (vop >= 0x60 && vop <= 0x63) || vop == 0xDF) {
+                                (vop >= 0x60 && vop <= 0x63) || vop == 0xCE || vop == 0xCF || vop == 0xDF) {
                                 MODRM();
                                 in->op = OP_VEX;
                                 in->has_imm = true;
@@ -828,6 +829,14 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                             } else {
                                 set_bad(in, "untranslated VEX 0F3A opcode");
                             }
+                        } else if (vmap == 2 && vop >= 0x50 && vop <= 0x53) {
+                            MODRM();
+                            BADUD("AVX-VNNI requires VEX.pp=66");
+                        } else if ((vmap == 2 && vop == 0xCF) || (vmap == 3 && (vop == 0xCE || vop == 0xCF))) {
+                            MODRM();
+                            if (vmap == 3)
+                                p++;
+                            BADUD("GFNI requires VEX.pp=66");
                         } else {
                             set_bad(in, "untranslated VEX opcode");
                         }
@@ -937,6 +946,12 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             } else if (m == 0xD1) {
                 in->op = OP_XSETBV;
                 p++;
+            } else if (m == 0xE8) {
+                p++;
+                if (p66 || has_f2 || has_f3 || in->lock)
+                    BADUD("serialize illegal prefix");
+                else
+                    in->op = OP_SERIALIZE;
             } else {
                 MODRM();
                 int s = in->reg & 7;
@@ -1035,7 +1050,7 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             } else if (mand == 0x66 && opc == 0x38 &&
                        (p[0] == 0x10 || p[0] == 0x14 || p[0] == 0x15 || p[0] == 0x17 || (p[0] >= 0x20 && p[0] <= 0x25) ||
                         (p[0] >= 0x28 && p[0] <= 0x2B) || (p[0] >= 0x30 && p[0] <= 0x35) || (p[0] >= 0x37 && p[0] <= 0x41) ||
-                        (p[0] >= 0xDB && p[0] <= 0xDF))) {
+                        p[0] == 0xCF || (p[0] >= 0xDB && p[0] <= 0xDF))) {
                 opc = *p++;
                 SSE_FORM();
                 in->sub = 3;
@@ -1043,7 +1058,7 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
                     in->writes = F_ARITH; // ptest
             } else if (mand == 0x66 && opc == 0x3A &&
                        ((p[0] >= 0x08 && p[0] <= 0x0E) || (p[0] >= 0x14 && p[0] <= 0x17) || (p[0] >= 0x20 && p[0] <= 0x22) ||
-                        (p[0] >= 0x40 && p[0] <= 0x42) || p[0] == 0x44 || p[0] == 0xDF)) {
+                        (p[0] >= 0x40 && p[0] <= 0x42) || p[0] == 0x44 || p[0] == 0xCE || p[0] == 0xCF || p[0] == 0xDF)) {
                 opc = *p++;
                 SSE_FORM();
                 in->sub = 4;
@@ -1203,9 +1218,17 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             } else if ((in->reg & 7) == 6 && in->rm_reg && (!mand || mand == 0x66) && !d_compat && d_has_tzcnt) {
                 in->op = OP_RDRAND;
                 in->writes = F_ARITH;
-            } else if ((in->reg & 7) == 7 && in->rm_reg && !has_f2 && !has_f3 && !in->lock) {
-                in->op = OP_RDSEED;
-                in->writes = F_ARITH;
+            } else if ((in->reg & 7) == 7 && in->rm_reg) {
+                if (has_f3 && !p66 && !has_f2 && !in->lock) {
+                    in->op = OP_RDPID;
+                    in->rep = 0;
+                    w = 4;
+                } else if (!has_f2 && !has_f3 && !in->lock) {
+                    in->op = OP_RDSEED;
+                    in->writes = F_ARITH;
+                } else {
+                    BADUD("0F C7 /7 illegal prefix");
+                }
             } else
                 set_bad(in, "0F C7 group entry");
         } else if (opc >= 0xC8 && opc <= 0xCF) {
@@ -1329,6 +1352,7 @@ bool insn_is_terminator(const Insn *in) {
         case OP_INVLPG:
         case OP_INVPCID:
         case OP_WBINVD:
+        case OP_SERIALIZE:
         case OP_CLTS:
         case OP_LGDT:
         case OP_LTR:
@@ -1344,6 +1368,7 @@ bool insn_is_terminator(const Insn *in) {
         case OP_FXRSTOR:
         case OP_XSAVE:
         case OP_XRSTOR:
+        case OP_XSETBV:
             return true;
         default:
             return false;

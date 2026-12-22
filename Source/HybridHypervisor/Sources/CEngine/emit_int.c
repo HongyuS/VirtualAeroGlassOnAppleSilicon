@@ -5126,6 +5126,10 @@ void emit_int(const Insn *in, int live) {
         case OP_FENCE:
             dmb(in->sub == 0 ? 0xB : in->sub == 1 ? 0xA : 0x9);
             break;
+        case OP_SERIALIZE:
+            E(0xD5033B9Fu); // dsb ish
+            E(0xD5033FDFu); // isb
+            break;
         case OP_PREFETCH:
             break; // prefetch never faults
         case OP_CLFLUSH: {

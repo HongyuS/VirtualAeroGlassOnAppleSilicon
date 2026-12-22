@@ -382,7 +382,7 @@ static void verify_inline_hash_probe_and_real_shared_hash(void) {
     ctx->vcpu_count = 4; // SMP => need_sync = true => tear-free probe required!
     tr_set_walk_mode(TR_WALK_NXE);
 
-    TrResult r = tr_translate(1, cr3, 0, false, false, code_va, false);
+    TrResult r = tr_translate(1, cr3, 0, false, true, code_va, false);
     assert(r.arm != 0 && !r.fetch_fault_va && !r.unprotected);
 
     uint32_t *insns = (uint32_t *)(g_priv + OFF_CC + (r.arm - PRIV_VA - OFF_CC));

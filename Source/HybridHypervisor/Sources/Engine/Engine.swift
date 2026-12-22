@@ -82,6 +82,7 @@ public enum RunOutcome: Equatable, Sendable {
 /// Who is in the code cache. Resetting it needs them all out, each at an x86 boundary or out of the engine, and none back in until it is done.
 final class CodeCacheGate: @unchecked Sendable {
     let condition = NSCondition()
+    let hvSyncLock = NSLock()
     var inside = 0
     var flushing = false
     var engines: [Engine] = []
@@ -400,6 +401,7 @@ public final class Engine {
             sys_icache_invalidate(priv + Int(sOff), stubCopyBytes)
         }
         memcpy(priv + Int(kOffConst), engine_recip_table_ptr(), 2 * Int(RECIP_ENTRIES) * MemoryLayout<UInt32>.size)
+        memcpy(priv + Int(kOffConstGf2p8Inv), engine_gf2p8_inv_table_ptr(), 256)
 
         // Static tables for the private slots, 2 MB blocks, shared by every shadow root.
         var next = kOffPT
@@ -566,6 +568,7 @@ public final class Engine {
         ctx.pointee.cr0 = 0x8001_0033
         ctx.pointee.cr4 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 0x50620 : 0x620
         ctx.pointee.xcr0 = (!options.hybrid && !options.kernelModel && options.tzcntLzcnt) ? 7 : 0
+        ctx.pointee.avx_cap = options.tzcntLzcnt ? 1 : 0
         ctx.pointee.efer = 0xD01
         ctx.pointee.dr.6 = 0xFFFF_0FF0
         ctx.pointee.dr.7 = 0x400
@@ -573,50 +576,49 @@ public final class Engine {
 
     // ---- Hyper-V Enlightenments shared block at OFF_MON_DATA + 0x101000 ----
     static let hvSharedOffset = Int(kOffMonData) + 0x101000
-    static let hvSharedSize = 16384
-    static let hvSharedMagic: UInt64 = 0x4856_454E_4C49_4748 // "HVENLIGH"
-    static let hvSharedVersion: UInt32 = 1
+    static let hvSharedSize = Int(HV_SHARED_SIZE)
+    static let hvSharedMagic: UInt64 = HV_SHARED_MAGIC // "HVENLIGH"
+    static let hvSharedVersion: UInt32 = UInt32(HV_SHARED_VERSION)
     static let hvCpuBaseOffset = 64
     static let hvCpuStride = 192
 
-    private func initHyperVSharedBlock() {
+    public func initHyperVSharedBlock() {
+        gate.hvSyncLock.lock()
+        defer { gate.hvSyncLock.unlock() }
         let base = priv + Self.hvSharedOffset
         if base.load(fromByteOffset: 0, as: UInt64.self) == Self.hvSharedMagic { return }
         guard let machine else { return }
         let iface = machine.cpuid(leaf: 0x4000_0001, subleaf: 0)
-        memset(base, 0, Self.hvSharedSize)
         if iface.eax == 0x3123_7648 { // "Hv#1"
             let feat = machine.cpuid(leaf: 0x4000_0003, subleaf: 0)
             let enl = machine.cpuid(leaf: 0x4000_0004, subleaf: 0)
             let fastStimer = options.hybrid && ProcessInfo.processInfo.environment["LC_HVDBT_FAST_STIMER"] != "0"
-            base.storeBytes(of: Self.hvSharedVersion, toByteOffset: 0x08, as: UInt32.self)
-            base.storeBytes(of: feat.eax, toByteOffset: 0x10, as: UInt32.self)
-            base.storeBytes(of: feat.edx, toByteOffset: 0x14, as: UInt32.self)
-            base.storeBytes(of: enl.eax, toByteOffset: 0x18, as: UInt32.self)
-            base.storeBytes(of: enl.ebx, toByteOffset: 0x1C, as: UInt32.self)
-            base.storeBytes(of: UInt32(fastStimer ? 1 : 0), toByteOffset: 0x3C, as: UInt32.self)
-            base.storeBytes(of: UInt32(1), toByteOffset: 0x0C, as: UInt32.self)
-            base.storeBytes(of: Self.hvSharedMagic, toByteOffset: 0x00, as: UInt64.self)
+            engine_hv_init_block(priv, true, feat.eax, feat.edx, enl.eax, enl.ebx, fastStimer)
         } else {
-            base.storeBytes(of: Self.hvSharedVersion, toByteOffset: 0x08, as: UInt32.self)
-            base.storeBytes(of: UInt32(0), toByteOffset: 0x0C, as: UInt32.self)
-            base.storeBytes(of: Self.hvSharedMagic, toByteOffset: 0x00, as: UInt64.self)
+            engine_hv_init_block(priv, false, 0, 0, 0, 0, false)
         }
     }
 
     private func resetHyperVSharedState() {
-        let base = priv + Self.hvSharedOffset
-        guard base.load(fromByteOffset: 0, as: UInt64.self) == Self.hvSharedMagic else { return }
-        base.storeBytes(of: UInt64(0), toByteOffset: 0x20, as: UInt64.self) // guest_os_id
-        base.storeBytes(of: UInt64(0), toByteOffset: 0x28, as: UInt64.self) // hypercall_msr
-        base.storeBytes(of: UInt64(0), toByteOffset: 0x30, as: UInt64.self) // ref_tsc_msr
-        base.storeBytes(of: UInt32(0), toByteOffset: 0x38, as: UInt32.self) // tsc_seq
-        let prevCtl = base.load(fromByteOffset: 0x3C, as: UInt32.self)
-        let nextCtl = (((prevCtl >> 1) &+ 1) << 1) | (prevCtl & 1)
-        base.storeBytes(of: nextCtl, toByteOffset: 0x3C, as: UInt32.self) // bump reset_gen, preserve fast_stimer enable
-        for cpu in 0..<Int(MAX_VCPUS) {
-            base.storeBytes(of: UInt64(0), toByteOffset: Self.hvCpuBaseOffset + cpu * Self.hvCpuStride, as: UInt64.self)
-        }
+        gate.hvSyncLock.lock()
+        engine_hv_reset_state(priv)
+        gate.hvSyncLock.unlock()
+    }
+
+    public func hyperVState() -> EngineHyperVState {
+        if cpuIndex == 0 { initHyperVSharedBlock() }
+        var state = EngineHyperVState()
+        engine_hv_get_state(priv, cpuIndex, &state)
+        return state
+    }
+
+    public func syncHyperVFromHost(_ state: EngineHyperVState, mask: UInt32) {
+        if cpuIndex == 0 { initHyperVSharedBlock() }
+        guard mask != 0 else { return }
+        var copy = state
+        gate.hvSyncLock.lock()
+        engine_hv_sync_from_host(priv, cpuIndex, &copy, mask)
+        gate.hvSyncLock.unlock()
     }
 
     // ---- Running ----

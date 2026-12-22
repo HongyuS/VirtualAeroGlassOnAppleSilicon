@@ -46,6 +46,7 @@
 #define OFF_CTX_END (10ULL << 20) // 4 MB = 64 * 64 KB
 #define OFF_MON_CPU (10ULL << 20) // EL1 rw: per vCPU, CTX_SLOT apart too (10..14 MB), the monitor's own state and stack
 #define OFF_CONST (14ULL << 20) // EL0 ro: tables translated code reads, as it cannot read its own code cache (14..16 MB). recip.h's come first
+#define OFF_CONST_GF2P8_INV (OFF_CONST + 0x4000ULL) // 256-byte GF(2^8) multiplicative inverse LUT mod 0x11B (inv(0) = 0)
 #define OFF_PT (16ULL << 20) // EL1 rw: static hole tables (16..20 MB)
 #define PT_STATIC_BYTES (4ULL << 20)
 // Exact per-frame DMA/TCG write overflow bitmaps (128..146 MB, lazily paged; 16 MB L0 = 1 bit/frame up to 512 GB, 256 KB L1 = 1 bit/64 L0 words).
@@ -635,6 +636,8 @@ typedef struct {
     // Non-zero when HC_BOUNDARY exited from SVC_HLT: holds the post-HLT RIP so QEMU can
     // retire HLT cleanly if a queued vCPU-thread timer work item posts an interrupt.
     uint64_t hlt_boundary_next_rip;
+    // Non-zero when the VM advertises AVX/VEX support (options.tzcntLzcnt); monitor separates views when AVX is disabled.
+    uint32_t avx_cap, avx_cap_pad;
 } EngineCtx;
 
 #define MON_FP_RES_X87_BIT    1
@@ -767,3 +770,79 @@ typedef struct {
     uint8_t  pad[3];
     int32_t  imm;
 } FlagDeopt;
+
+// ---- Hyper-V Enlightenments shared block (OFF_MON_DATA + 0x101000, 16 KiB) ----
+// Shared across Monitor/monitor.c (EL1), CEngine/api_atomics.c, Engine.swift, and Tally.swift.
+#define HV_SHARED_OFF (OFF_MON_DATA + 0x101000ULL)
+#define HV_SHARED_SIZE 16384u
+#define HV_SHARED_MAGIC 0x4856454E4C494748ULL // "HVENLIGH"
+#define HV_SHARED_VERSION 1u
+
+#define HV_FEAT_VP_RUNTIME        (1u << 0)
+#define HV_FEAT_TIME_REF_COUNT    (1u << 1)
+#define HV_FEAT_SYNIC             (1u << 2)
+#define HV_FEAT_SYNTIMERS         (1u << 3)
+#define HV_FEAT_APIC_ACCESS       (1u << 4)
+#define HV_FEAT_HYPERCALL         (1u << 5)
+#define HV_FEAT_VP_INDEX          (1u << 6)
+#define HV_FEAT_REFERENCE_TSC     (1u << 9)
+#define HV_FEAT_ACCESS_FREQ_MSRS  (1u << 11)
+#define HV_FEAT_STIMER_DIRECT_EDX (1u << 19)
+
+typedef struct {
+    uint64_t apic_assist_msr;
+    uint64_t stat_msr_time_ref;
+    uint64_t stat_msr_ref_tsc_w;
+    uint64_t stat_msr_eoi;
+    uint64_t stat_msr_eoi_fast;
+    uint64_t stat_msr_tpr_r;
+    uint64_t stat_msr_tpr_w;
+    uint64_t stat_msr_icr_r;
+    uint64_t stat_msr_icr_w;
+    uint64_t stat_msr_apic_assist_w;
+    uint64_t stat_msr_vp_index;
+    uint64_t stat_msr_guest_os_id_w;
+    uint64_t stat_msr_hypercall_w;
+    uint64_t stat_hc_spinwait;
+    uint64_t stat_hc_flush_space;
+    uint64_t stat_hc_flush_list;
+    uint64_t stat_hc_flush_space_ex;
+    uint64_t stat_hc_flush_list_ex;
+    uint64_t stat_hc_flush_gva_reps;
+    uint64_t stat_hc_unknown;
+    uint64_t last_unknown_code;
+    uint64_t pending_apic_assist_val;
+    uint32_t pending_apic_assist;
+    uint32_t pad_u32;
+    uint64_t pad_u64;
+} HvCpuShared __attribute__((aligned(64)));
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t enabled;
+    uint32_t feat_eax;
+    uint32_t feat_edx;
+    uint32_t enlighten_eax;
+    uint32_t spinlock_attempts;
+    uint64_t guest_os_id;
+    uint64_t hypercall_msr;
+    uint64_t ref_tsc_msr;
+    uint32_t tsc_seq;
+    uint32_t fast_stimer_ctl; // bit 0: EL1 direct-mode STIMER enabled; bits 31:1: VM reset generation
+    HvCpuShared cpu[MAX_VCPUS];
+    // Partition-wide host->EL1 sync mailbox (host writes under gate.hvSyncLock; EL1 advances part_sync_done_gen under mon_lock).
+    uint64_t part_sync_seq;           // odd = host updating; even = stable snapshot
+    uint64_t part_sync_done_gen;      // last even part_sync_seq applied by EL1
+    uint64_t part_sync_gen_os_id;     // even seq of last host update to pending_guest_os_id
+    uint64_t part_sync_gen_hypercall; // even seq of last host update to pending_hypercall_msr
+    uint64_t part_sync_gen_ref_tsc;   // even seq of last host update to pending_ref_tsc_msr
+    uint64_t pending_guest_os_id;
+    uint64_t pending_hypercall_msr;
+    uint64_t pending_ref_tsc_msr;
+} HvSharedBlock;
+
+_Static_assert(sizeof(HvCpuShared) == 192, "HvCpuShared must be 192 bytes (3 cache lines) to match Swift");
+_Static_assert(__builtin_offsetof(HvSharedBlock, cpu) == 64, "HvSharedBlock.cpu offset must be 64 to match Swift");
+_Static_assert(sizeof(HvSharedBlock) <= HV_SHARED_SIZE, "HvSharedBlock must fit within 16 KiB reservation");
+_Static_assert(HV_SHARED_OFF + sizeof(HvSharedBlock) <= OFF_MON_CPU, "HvSharedBlock overlaps OFF_MON_CPU");

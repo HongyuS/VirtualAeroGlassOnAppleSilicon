@@ -2018,7 +2018,7 @@ static bool view_kern_pml4_set(View *v, u32 pml4_idx, u32 key) {
 }
 
 static void view_shared_slot_set(View *v, u32 slot, u32 key) {
-    if (slot >= 31 || !key)
+    if (v->cpl != 3 || slot >= 31 || !key)
         return;
     u32 idx = (u32)(v - views);
     if (v->shared_slot_key[slot] == key && (v->shared_slot_mask & (1u << slot))) {
@@ -2439,9 +2439,15 @@ static View *domain_keeper(u64 pml4e_target, View *requester) {
     return requester;
 }
 
+// Bit 6 (64u): set only when an AVX-capable VM currently has AVX disabled (CR4.OSXSAVE=0 or XCR0[2:1]!=3),
+// keeping steady-state AVX-enabled views and non-AVX VMs at v->cpl == 0 / 3 for shared-domain lookups.
+static inline bool view_avx_disabled(void) {
+    return c->avx_cap != 0 && !((c->cr4 & (1ULL << 18)) != 0 && (c->xcr0 & 6ULL) == 6ULL);
+}
+
 static inline u32 view_mode(void) {
     return c->cpl | (c->compat ? 4u : 0u) | ((c->cpl == 0 && !(c->cr0 & (1ULL << 16))) ? 8u : 0u) |
-           (is_legacy32() ? 16u : 0u) | (is_pae32() ? 32u : 0u);
+           (is_legacy32() ? 16u : 0u) | (is_pae32() ? 32u : 0u) | (view_avx_disabled() ? 64u : 0u);
 }
 // The table alone: shadows are always in step, so a PCID separates nothing here, and XNU gives one address space a PCID per CPU, which would be a view per CPU.
 // In 32-bit PAE, CR3 is 32-byte aligned and multiple 32-bit processes can share one 4 KiB page for their 32-byte PDPTs.
@@ -3216,7 +3222,7 @@ static int shared_row_lookup_or_add(u64 directory, const View *v, u64 rip) {
 // Whether the rip's directory (or L1 2 MB page table on macOS 10.6-10.12) is shared, deciding it now if a second address space has just reached it. Returns its row, or -1.
 static int shared_row(const Walk *w, const View *v, u64 rip) {
     bool compat = c->compat && engine_shared_compat_address(rip);
-    if (!c->share_user || (c->cpl != 3 && !(compat && c->cpl == 0)) ||
+    if (view_avx_disabled() || !c->share_user || (c->cpl != 3 && !(compat && c->cpl == 0)) ||
         (!compat && (c->compat || !engine_shared_user_address(rip))) ||
         w->leaf_level > (compat ? 0 : 1))
         return -1;
@@ -3448,6 +3454,7 @@ static inline void stack_check(void) {
 
 static void apic_timer_check(void);
 static void hv_stimer_check(void);
+static void hv_drain_host_sync(void);
 static void hv_stimer_sync_reset(void);
 static inline u64 hv_stimer_earliest_deadline(void);
 static void apic_merge_host(void);
@@ -3482,7 +3489,7 @@ again:;
         }
         // Lock-free fast path targeting an already-validated shared kernel PML4 or shared 1 GB user directory
         // in this view: avoids x86_walk() and mon_lock() for both direct links and indirect/return lookups.
-        if (!is_legacy32() && !c->tr_flushed) {
+        if (!is_legacy32() && !c->tr_flushed && !view_avx_disabled()) {
             u32 fast_key = 0;
             if (c->cpl == 0 && (rip >> 47) && c->kern_pml4_active) {
                 u32 pml4 = (u32)((rip >> 39) & 0x1ff);
@@ -3542,7 +3549,7 @@ again:;
     int shared = -1;
     bool need_shared_row = false;
     bool take_pre_lock = false;
-    if (!single && c->share_user && !is_legacy32()) {
+    if (!single && c->share_user && !is_legacy32() && !view_avx_disabled()) {
         bool compat_shared = c->compat && engine_shared_compat_address(rip) && w.leaf_level <= 0;
         bool user64_shared = !c->compat && c->cpl == 3 && engine_shared_user_address(rip) && w.leaf_level <= 1;
         bool kern64_shared = !c->compat && c->cpl == 0 && (rip >> 47);
@@ -3586,11 +3593,11 @@ again:;
         me->lock_site = 2;
         shared = shared_row(&w, v, rip);
         need_shared_row = false;
-        if (!is_legacy32() && !c->tr_flushed) {
+        if (!is_legacy32() && !c->tr_flushed && !view_avx_disabled()) {
             u32 domain_key = 0;
             bool is_kern_shared = false;
             bool is_l2_user = false;
-            if (c->share_user && c->cpl == 0 && (rip >> 47)) {
+            if (c->share_user && !view_avx_disabled() && c->cpl == 0 && (rip >> 47)) {
                 domain_key = 0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu);
                 is_kern_shared = true;
             } else if (shared >= 0) {
@@ -3795,7 +3802,7 @@ again:;
                 }
             }
         }
-    } else if (!is_legacy32() && c->share_user && c->cpl == 0 && (rip >> 47)) {
+    } else if (!is_legacy32() && !view_avx_disabled() && c->share_user && c->cpl == 0 && (rip >> 47)) {
         // As for a shared user domain: only the keeper's marks kill, as this view may well be a process about to exit, which would take the kernel's translations with it.
         shadow_slot(v, rip, &w, 2, 0);
         v->sees_shared = 1;
@@ -3811,7 +3818,7 @@ again:;
             0x40000000u | (u32)((w.read[3] >> 12) & 0x3FFFFFFFu));
     } else {
         mark_x_slot(shadow_slot(v, rip, &w, 0, 0));
-        if (!is_legacy32() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
+        if (!is_legacy32() && !view_avx_disabled() && c->cpl == 0 && (rip >> 47)) { // shared with other views: the domain's keeper must see writes to this mapping too
             View *keeper = domain_keeper(w.read[3] & X_ADDR, v);
             if (keeper != v)
                 mark_x_slot(shadow_slot(keeper, rip, &w, 0, 0));
@@ -7676,6 +7683,7 @@ static u64 next_boundary_pc(u64 pc) {
 }
 
 static void host_resync(void) {
+    u64 resume_rip = c->req_r[0];
     me->wow64_xmm_saved = false;
     me->deopt_synced = false;
     c->mon_fp_mode = 0;
@@ -7690,7 +7698,7 @@ static void host_resync(void) {
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];
     view_switch(cr3_key(c->cr3), view_mode());
-    if (c->irq_shadow_rip != c->req_r[0])
+    if (c->irq_shadow_rip != resume_rip)
         c->irq_shadow_rip = ~0ULL;
     me->shadow_stepping = false;
     deliver_depth = 0;
@@ -7699,8 +7707,9 @@ static void host_resync(void) {
         code_cache_reset = true;
         reset_all_return_stacks();
     }
+    hv_drain_host_sync();
     hv_stimer_check();
-    c->elr = translate_here(c->req_r[0], 0, 0, false);
+    c->elr = translate_here(resume_rip, 0, 0, false);
 }
 
 static void sync_host_irq(bool can_acknowledge) {
@@ -9057,6 +9066,7 @@ static void do_mov_cr_write(void) {
                 stop(STOP_UNSUPPORTED, here, 11, v, 0);
             pt_retain_release();
             u64 changed = c->cr4 ^ v;
+            bool was_avx_dis = view_avx_disabled();
             c->cr4 = v;
             if (changed & ((1ULL << 5) | (1ULL << 4) | (1ULL << 20))) {
                 mon_lock();
@@ -9066,6 +9076,10 @@ static void do_mov_cr_write(void) {
                 u64 next = next_rip_lit();
                 if (c->hybrid && dr_state_needs_tcg(c->dr))
                     stop(STOP_FALLBACK, next, FB_DR, 4, c->cr4);
+                c->elr = translate_here(next, 0, 0, false);
+            } else if (view_avx_disabled() != was_avx_dis) {
+                u64 next = next_rip_lit();
+                view_switch(cr3_key(c->cr3), view_mode());
                 c->elr = translate_here(next, 0, 0, false);
             }
             break;
@@ -9095,22 +9109,7 @@ static void do_mov_cr_write(void) {
 #define MSR_SYSENTER_EIP 0x176u
 
 // ---- Hyper-V Enlightenments (Microsoft TLFS, EL1 zero-VM-exit fast paths) ----
-// Shared with Swift (Engine.swift / Tally.swift) at +0x101000 inside OFF_MON_DATA
-// (after the 1 MiB handoff/hole page, well below OFF_MON_CPU at +1.5 MiB) across 16 KiB (64 vCPUs).
-#define HV_SHARED_OFF (OFF_MON_DATA + 0x101000ULL)
-#define HV_SHARED_MAGIC 0x4856454E4C494748ULL // "HVENLIGH"
-#define HV_SHARED_VERSION 1u
-
-#define HV_FEAT_VP_RUNTIME (1u << 0)
-#define HV_FEAT_TIME_REF_COUNT (1u << 1)
-#define HV_FEAT_SYNIC (1u << 2)
-#define HV_FEAT_SYNTIMERS (1u << 3)
-#define HV_FEAT_APIC_ACCESS (1u << 4)
-#define HV_FEAT_HYPERCALL (1u << 5)
-#define HV_FEAT_VP_INDEX (1u << 6)
-#define HV_FEAT_REFERENCE_TSC (1u << 9)
-#define HV_FEAT_ACCESS_FREQ_MSRS (1u << 11)
-#define HV_FEAT_STIMER_DIRECT_EDX (1u << 19)
+// Shared layout (HvSharedBlock / HvCpuShared / HV_SHARED_* / HV_FEAT_*) lives in engine_abi.h.
 
 #define HV_STIMER_CFG_ENABLE (1ULL << 0)
 #define HV_STIMER_CFG_PERIODIC (1ULL << 1)
@@ -9155,61 +9154,16 @@ static void do_mov_cr_write(void) {
 #define HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST_EX 0x0014u
 
 typedef struct {
-    u64 apic_assist_msr;
-    u64 stat_msr_time_ref;
-    u64 stat_msr_ref_tsc_w;
-    u64 stat_msr_eoi;
-    u64 stat_msr_eoi_fast;
-    u64 stat_msr_tpr_r;
-    u64 stat_msr_tpr_w;
-    u64 stat_msr_icr_r;
-    u64 stat_msr_icr_w;
-    u64 stat_msr_apic_assist_w;
-    u64 stat_msr_vp_index;
-    u64 stat_msr_guest_os_id_w;
-    u64 stat_msr_hypercall_w;
-    u64 stat_hc_spinwait;
-    u64 stat_hc_flush_space;
-    u64 stat_hc_flush_list;
-    u64 stat_hc_flush_space_ex;
-    u64 stat_hc_flush_list_ex;
-    u64 stat_hc_flush_gva_reps;
-    u64 stat_hc_unknown;
-    u64 last_unknown_code;
-    u64 pad[3];
-} HvCpuShared __attribute__((aligned(64)));
-
-typedef struct {
-    u64 magic;
-    u32 version;
-    u32 enabled;
-    u32 feat_eax;
-    u32 feat_edx;
-    u32 enlighten_eax;
-    u32 spinlock_attempts;
-    u64 guest_os_id;
-    u64 hypercall_msr;
-    u64 ref_tsc_msr;
-    u32 tsc_seq;
-    u32 fast_stimer_ctl; // bit 0: EL1 direct-mode STIMER enabled; bits 31:1: VM reset generation
-    HvCpuShared cpu[MAX_VCPUS];
-} HvSharedBlock;
-
-typedef struct {
     u32 tsc_sequence;
     u32 reserved1;
     u64 tsc_scale;
     i64 tsc_offset;
 } HvReferenceTscPage;
 
-_Static_assert(sizeof(HvCpuShared) == 192, "HvCpuShared must be 192 bytes (3 cache lines) to match Swift");
-_Static_assert(__builtin_offsetof(HvSharedBlock, cpu) == 64, "HvSharedBlock.cpu offset must be 64 to match Swift");
-_Static_assert(sizeof(HvSharedBlock) <= 16384, "HvSharedBlock must fit within 16 KiB reservation");
-_Static_assert(HV_SHARED_OFF + sizeof(HvSharedBlock) <= OFF_MON_CPU, "HvSharedBlock overlaps OFF_MON_CPU");
-
 #define hv_blk ((HvSharedBlock *)PRIV(HV_SHARED_OFF))
 static inline bool hv_active(void) {
-    return hv_blk->magic == HV_SHARED_MAGIC && hv_blk->enabled != 0;
+    return __atomic_load_n(&hv_blk->magic, __ATOMIC_ACQUIRE) == HV_SHARED_MAGIC &&
+           __atomic_load_n(&hv_blk->enabled, __ATOMIC_RELAXED) != 0;
 }
 
 static bool udiv128(u64 hi, u64 lo, u64 d, u64 *q, u64 *r);
@@ -9249,6 +9203,8 @@ static void hv_stimer_sync_reset(void) {
     u32 gen = __atomic_load_n(&hv_blk->fast_stimer_ctl, __ATOMIC_ACQUIRE) >> 1;
     if (__builtin_expect(gen != me->hv_stimer_reset_gen, 0)) {
         me->hv_stimer_reset_gen = gen;
+        me->hv_hc_va_cached = 0;
+        me->hv_hc_gpa_cached = 0;
         me->hlt_sleep_ticks = 0;
         me->vp_runtime_last = 0;
         for (int i = 0; i < 4; i++) {
@@ -9464,19 +9420,16 @@ static void hv_prepare_guest_page_write(u64 gpa) {
     }
 }
 
-static bool hv_setup_hypercall_page(u64 val) {
-    mon_lock();
+static bool hv_setup_hypercall_page_locked(u64 val) {
+    LOCK_REQUIRED();
     u64 os_id = __atomic_load_n(&hv_blk->guest_os_id, __ATOMIC_ACQUIRE);
     if (!(val & 1ULL) || !os_id) {
         __atomic_store_n(&hv_blk->hypercall_msr, val & ~1ULL, __ATOMIC_RELEASE);
-        mon_unlock();
         return true;
     }
     u64 gpa = val & ~0xFFFULL;
-    if (!is_ram(gpa)) {
-        mon_unlock();
+    if (!is_ram(gpa))
         return false;
-    }
     hv_prepare_guest_page_write(gpa);
     u8 *pg = (u8 *)RAM(gpa);
     memset(pg, 0, 4096);
@@ -9487,12 +9440,18 @@ static bool hv_setup_hypercall_page(u64 val) {
     pg[3] = 0xC3;
     __asm__ volatile("dsb ishst" : : : "memory");
     __atomic_store_n(&hv_blk->hypercall_msr, gpa | 1ULL, __ATOMIC_RELEASE);
-    mon_unlock();
     return true;
 }
 
-static bool hv_setup_ref_tsc_page(u64 val) {
+static bool hv_setup_hypercall_page(u64 val) {
     mon_lock();
+    bool ok = hv_setup_hypercall_page_locked(val);
+    mon_unlock();
+    return ok;
+}
+
+static bool hv_setup_ref_tsc_page_locked(u64 val) {
+    LOCK_REQUIRED();
     if (!(val & 1ULL)) {
         u64 old = __atomic_load_n(&hv_blk->ref_tsc_msr, __ATOMIC_ACQUIRE);
         if (old & 1ULL) {
@@ -9503,20 +9462,15 @@ static bool hv_setup_ref_tsc_page(u64 val) {
             }
         }
         __atomic_store_n(&hv_blk->ref_tsc_msr, val, __ATOMIC_RELEASE);
-        mon_unlock();
         return true;
     }
     u64 gpa = val & ~0xFFFULL;
-    if (!is_ram(gpa)) {
-        mon_unlock();
+    if (!is_ram(gpa))
         return false;
-    }
     u64 tsc_freq = hv_tsc_freq_hz();
     u64 scale = 0, rem = 0;
-    if (!udiv128(10000000ULL, 0, tsc_freq, &scale, &rem)) {
-        mon_unlock();
+    if (!udiv128(10000000ULL, 0, tsc_freq, &scale, &rem))
         return false;
-    }
     if (rem * 2 >= tsc_freq)
         scale++;
     i64 off = 0;
@@ -9542,8 +9496,14 @@ static bool hv_setup_ref_tsc_page(u64 val) {
     __asm__ volatile("dsb ishst" : : : "memory");
     __atomic_store_n(&pg->tsc_sequence, seq, __ATOMIC_RELEASE);
     __atomic_store_n(&hv_blk->ref_tsc_msr, val, __ATOMIC_RELEASE);
-    mon_unlock();
     return true;
+}
+
+static bool hv_setup_ref_tsc_page(u64 val) {
+    mon_lock();
+    bool ok = hv_setup_ref_tsc_page_locked(val);
+    mon_unlock();
+    return ok;
 }
 
 static bool hv_setup_apic_assist_page(u64 val) {
@@ -9557,11 +9517,76 @@ static bool hv_setup_apic_assist_page(u64 val) {
         __asm__ volatile("dsb ishst" : : : "memory");
         mon_unlock();
     }
-    hv_blk->cpu[cpu_index()].apic_assist_msr = val;
+    __atomic_store_n(&hv_blk->cpu[cpu_index()].apic_assist_msr, val, __ATOMIC_RELEASE);
     return true;
 }
 
+static void hv_drain_host_sync_slow(void) {
+    u64 seq = __atomic_load_n(&hv_blk->part_sync_seq, __ATOMIC_ACQUIRE);
+    u64 done = __atomic_load_n(&hv_blk->part_sync_done_gen, __ATOMIC_ACQUIRE);
+    if (seq != done) {
+        mon_lock();
+        for (;;) {
+            u64 s1 = __atomic_load_n(&hv_blk->part_sync_seq, __ATOMIC_ACQUIRE);
+            u64 cur_done = __atomic_load_n(&hv_blk->part_sync_done_gen, __ATOMIC_RELAXED);
+            if (s1 == cur_done)
+                break;
+            if (s1 & 1ULL) {
+                __asm__ volatile("yield");
+                continue;
+            }
+            u64 g_os = hv_blk->part_sync_gen_os_id;
+            u64 g_hc = hv_blk->part_sync_gen_hypercall;
+            u64 g_tsc = hv_blk->part_sync_gen_ref_tsc;
+            u64 v_os = hv_blk->pending_guest_os_id;
+            u64 v_hc = hv_blk->pending_hypercall_msr;
+            u64 v_tsc = hv_blk->pending_ref_tsc_msr;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&hv_blk->part_sync_seq, __ATOMIC_ACQUIRE) != s1)
+                continue;
+            if (g_os > cur_done && g_os <= s1) {
+                __atomic_store_n(&hv_blk->guest_os_id, v_os, __ATOMIC_RELEASE);
+                if (!v_os) {
+                    __atomic_store_n(&hv_blk->hypercall_msr,
+                                     __atomic_load_n(&hv_blk->hypercall_msr, __ATOMIC_RELAXED) & ~1ULL,
+                                     __ATOMIC_RELEASE);
+                }
+            }
+            if (g_hc > cur_done && g_hc <= s1) {
+                me->hv_hc_va_cached = 0;
+                me->hv_hc_gpa_cached = 0;
+                (void)hv_setup_hypercall_page_locked(v_hc);
+            }
+            if (g_tsc > cur_done && g_tsc <= s1) {
+                if (hv_blk->feat_eax & HV_FEAT_REFERENCE_TSC)
+                    (void)hv_setup_ref_tsc_page_locked(v_tsc);
+            }
+            __atomic_store_n(&hv_blk->part_sync_done_gen, s1, __ATOMIC_RELEASE);
+        }
+        mon_unlock();
+    }
+    HvCpuShared *hvc = &hv_blk->cpu[cpu_index()];
+    if (__atomic_load_n(&hvc->pending_apic_assist, __ATOMIC_ACQUIRE) != 0) {
+        u64 v_aa = hvc->pending_apic_assist_val;
+        if (hv_blk->feat_eax & HV_FEAT_APIC_ACCESS)
+            (void)hv_setup_apic_assist_page(v_aa);
+        __atomic_store_n(&hvc->pending_apic_assist, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+static void hv_drain_host_sync(void) {
+    if (!hv_active())
+        return;
+    u64 seq = __atomic_load_n(&hv_blk->part_sync_seq, __ATOMIC_ACQUIRE);
+    u64 done = __atomic_load_n(&hv_blk->part_sync_done_gen, __ATOMIC_ACQUIRE);
+    HvCpuShared *hvc = &hv_blk->cpu[cpu_index()];
+    if (__builtin_expect(seq == done && !__atomic_load_n(&hvc->pending_apic_assist, __ATOMIC_ACQUIRE), 1))
+        return;
+    hv_drain_host_sync_slow();
+}
+
 static bool hv_rdmsr(u32 m, u64 *v) {
+    hv_drain_host_sync();
     u32 feat = hv_blk->feat_eax;
     HvCpuShared *hvc = &hv_blk->cpu[cpu_index()];
     switch (m) {
@@ -9629,7 +9654,7 @@ static bool hv_rdmsr(u32 m, u64 *v) {
         case HV_MSR_APIC_ASSIST_PAGE:
             if (!(feat & HV_FEAT_APIC_ACCESS))
                 return false;
-            *v = hvc->apic_assist_msr;
+            *v = __atomic_load_n(&hvc->apic_assist_msr, __ATOMIC_ACQUIRE);
             return true;
         default:
             if (c->hybrid) {
@@ -9662,16 +9687,19 @@ static bool hv_rdmsr(u32 m, u64 *v) {
 }
 
 static bool hv_wrmsr(u32 m, u64 v) {
+    hv_drain_host_sync();
     u32 feat = hv_blk->feat_eax;
     HvCpuShared *hvc = &hv_blk->cpu[cpu_index()];
     switch (m) {
         case HV_MSR_GUEST_OS_ID:
             hvc->stat_msr_guest_os_id_w++;
+            mon_lock();
             __atomic_store_n(&hv_blk->guest_os_id, v, __ATOMIC_RELEASE);
             if (!v)
                 __atomic_store_n(&hv_blk->hypercall_msr,
                                  __atomic_load_n(&hv_blk->hypercall_msr, __ATOMIC_RELAXED) & ~1ULL,
                                  __ATOMIC_RELEASE);
+            mon_unlock();
             return true;
         case HV_MSR_HYPERCALL:
             hvc->stat_msr_hypercall_w++;
@@ -9834,6 +9862,7 @@ static bool hv_wrmsr(u32 m, u64 v) {
 static bool try_hv_vmcall(u64 rip) {
     if (!hv_active() || c->cpl != 0)
         return false;
+    hv_drain_host_sync();
     u64 hc_msr = __atomic_load_n(&hv_blk->hypercall_msr, __ATOMIC_ACQUIRE);
     if (!(hc_msr & 1ULL))
         return false;
@@ -9990,7 +10019,7 @@ static bool msr_is_hv_range(u32 m) {
 }
 
 static bool msr_is_spec_read(u32 m) {
-    return (m == 0x10au || m == 0x48u) && c->msr_arch_capabilities != 0;
+    return (m == 0x10au || m == 0x48u || m == 0x49u) && c->msr_arch_capabilities != 0;
 }
 
 static bool msr_is_spec_write(u32 m) {
@@ -10137,6 +10166,10 @@ static bool rdmsr(u32 m, u64 *v) {
                 *v = c->msr_spec_ctrl;
                 return true;
             }
+            break;
+        case 0x49u: // MSR_IA32_PRED_CMD: write-only
+            if (c->msr_arch_capabilities != 0)
+                return false;
             break;
     }
     c->req_a[0] = m;
@@ -11547,7 +11580,13 @@ static void mon_sync_body(void) {
                     x86_gp0();
                     break;
                 }
+                bool was_avx_dis = view_avx_disabled();
                 c->xcr0 = val;
+                if (view_avx_disabled() != was_avx_dis) {
+                    u64 next = next_rip_lit();
+                    view_switch(cr3_key(c->cr3), view_mode());
+                    c->elr = translate_here(next, 0, 0, false);
+                }
                 break;
             }
             case SVC_LSL:
@@ -11647,6 +11686,7 @@ void mon_fiq(void) { stop(STOP_MONITOR_FAULT, 0, 0, 0, c->elr); }
 
 // Set by the host once: runs first, on the initial entry.
 void mon_init(void) {
+    u64 entry = c->req_a[0];
     zap_why = KILL_RECLAIM;
     me->wow64_xmm_saved = false;
     me->deopt_synced = false;
@@ -11697,7 +11737,7 @@ void mon_init(void) {
         c->fcw = 0x37F;
     fp_trap_sync();
     x87_fast_sync();
-    u64 entry = c->req_a[0];
+    hv_drain_host_sync();
     if (c->compat)
         for (int i = 0; i < 8; i++)
             c->x[i] = (u32)c->x[i];

@@ -97,6 +97,7 @@ public func engine_create(_ config: UnsafePointer<EngineConfig>, _ ops: UnsafePo
     }
     let machine = CMachine(ops: ops.pointee)
     engine.machine = machine
+    engine.initHyperVSharedBlock()
     return OpaquePointer(Unmanaged.passRetained(Handle(engine: engine, machine: machine)).toOpaque())
 }
 
@@ -121,6 +122,7 @@ public func engine_create_secondary(_ first: OpaquePointer, _ index: UInt32, _ o
     }
     let machine = CMachine(ops: ops.pointee)
     engine.machine = machine
+    engine.initHyperVSharedBlock()
     return OpaquePointer(Unmanaged.passRetained(Handle(engine: engine, machine: machine)).toOpaque())
 }
 
@@ -256,6 +258,16 @@ public func engine_apic_sync_from_host(_ h: OpaquePointer, _ state: UnsafePointe
 @_cdecl("engine_apic_sync_to_host")
 public func engine_apic_sync_to_host(_ h: OpaquePointer, _ state: UnsafeMutablePointer<EngineApicState>) {
     state.pointee = handle(h).engine.apicSyncToHost()
+}
+
+@_cdecl("engine_get_hv_state")
+public func engine_get_hv_state(_ h: OpaquePointer, _ out: UnsafeMutablePointer<EngineHyperVState>) {
+    out.pointee = handle(h).engine.hyperVState()
+}
+
+@_cdecl("engine_sync_hv_from_host")
+public func engine_sync_hv_from_host(_ h: OpaquePointer, _ state: UnsafePointer<EngineHyperVState>, _ mask: UInt32) {
+    handle(h).engine.syncHyperVFromHost(state.pointee, mask: mask)
 }
 
 @_cdecl("engine_try_post_vector")

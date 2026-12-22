@@ -167,6 +167,8 @@ typedef struct {
     pthread_cond_t hlt_cond;
     bool hlt_init;
     bool hlt_kicked;
+    /* Last Hyper-V MSR values mirrored between CPUX86State and the EL1 shared block. */
+    EngineHyperVState last_hv;
 } HvCpu;
 
 static HvCpu hv_cpus[HVDBT_MAX_CPUS];
@@ -1878,6 +1880,48 @@ static void hvdbt_put_state(CPUState *cs)
      * negative bias on every CPU and hand-off, allowing time to run backwards
      * in XNU's scheduler. Use the VM clock's actual shared offset. */
     engine_set_tsc(HV(cs)->engine, cpu_get_ticks_offset(), env->tsc_offset, num / g, den / g);
+
+    /*
+     * Push only Hyper-V MSRs modified in QEMU TCG since the last handoff so an
+     * AP joining with zeroed TCG MSRs never clobbers live partition-wide state.
+     */
+    {
+        HvCpu *cpu = HV(cs);
+        EngineHyperVState cur = {
+            .guest_os_id = env->msr_hv_guest_os_id,
+            .hypercall_msr = env->msr_hv_hypercall,
+            .ref_tsc_msr = env->msr_hv_tsc,
+            .apic_assist_msr = env->msr_hv_vapic,
+        };
+        EngineHyperVState live;
+        engine_get_hv_state(cpu->engine, &live);
+        uint32_t mask = 0;
+        if (cur.guest_os_id != cpu->last_hv.guest_os_id &&
+            cur.guest_os_id != live.guest_os_id) {
+            mask |= ENGINE_HV_SYNC_GUEST_OS_ID;
+        }
+        if (cur.hypercall_msr != cpu->last_hv.hypercall_msr &&
+            cur.hypercall_msr != live.hypercall_msr) {
+            mask |= ENGINE_HV_SYNC_HYPERCALL;
+        }
+        if (cur.ref_tsc_msr != cpu->last_hv.ref_tsc_msr &&
+            cur.ref_tsc_msr != live.ref_tsc_msr) {
+            mask |= ENGINE_HV_SYNC_REF_TSC;
+        }
+        if (cur.apic_assist_msr != cpu->last_hv.apic_assist_msr &&
+            cur.apic_assist_msr != live.apic_assist_msr) {
+            mask |= ENGINE_HV_SYNC_APIC_ASSIST;
+        }
+        if (mask != 0) {
+            engine_sync_hv_from_host(cpu->engine, &cur, mask);
+            engine_get_hv_state(cpu->engine, &live);
+        }
+        cpu->last_hv = live;
+        env->msr_hv_guest_os_id = live.guest_os_id;
+        env->msr_hv_hypercall = live.hypercall_msr;
+        env->msr_hv_tsc = live.ref_tsc_msr;
+        env->msr_hv_vapic = live.apic_assist_msr;
+    }
 }
 
 /*
@@ -1995,6 +2039,15 @@ static void hvdbt_get_state(CPUState *cs)
     env->kernelgsbase = s.kernel_gs_base;
     if (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES) {
         env->spec_ctrl = engine_get_spec_ctrl(HV(cs)->engine);
+    }
+    {
+        EngineHyperVState live;
+        engine_get_hv_state(HV(cs)->engine, &live);
+        env->msr_hv_guest_os_id = live.guest_os_id;
+        env->msr_hv_hypercall = live.hypercall_msr;
+        env->msr_hv_tsc = live.ref_tsc_msr;
+        env->msr_hv_vapic = live.apic_assist_msr;
+        HV(cs)->last_hv = live;
     }
     env->tsc_aux = s.tsc_aux;
     env->gdt.base = lma ? s.gdt_base : (uint32_t)s.gdt_base;
@@ -2336,6 +2389,7 @@ static void hvdbt_reset(void *opaque)
         hv_cpus[i].fallback_hist_next = 0;
         hv_cpus[i].transition_guard = false;
         hv_cpus[i].qos_need_reset = true;
+        memset(&hv_cpus[i].last_hv, 0, sizeof(hv_cpus[i].last_hv));
     }
 }
 
