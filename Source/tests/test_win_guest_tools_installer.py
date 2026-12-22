@@ -9,6 +9,7 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[1]
 TOOLS_DIR = SOURCE / 'tools' / 'WinGuestTools'
 INSTALL_BAT = TOOLS_DIR / 'InstallTools.bat'
+INSTALL_TLS_BAT = TOOLS_DIR / 'InstallTLSFix.bat'
 README_TXT = TOOLS_DIR / 'README.txt'
 SETUP_DIR = TOOLS_DIR / 'Setup'
 SETUP_CPP = SETUP_DIR / 'setup.cpp'
@@ -18,6 +19,7 @@ AGENT_CMD = SOURCE / 'tools' / 'WinGuestAgent' / 'build-agent.cmd'
 EXPRESS_DIR = SOURCE / 'tools' / 'ExpressInstall'
 STAGE_EXPRESS_CMD = EXPRESS_DIR / 'stage-express.cmd'
 POST_INSTALL_CMD = EXPRESS_DIR / 'post-install.cmd'
+XP_POST_INSTALL_CMD = EXPRESS_DIR / 'xp-post-install.cmd'
 VERIFY_HDR = SETUP_DIR / 'driver_verify_logic.h'
 INF_X64 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d.inf'
 INF_X86 = SOURCE / 'vendor' / 'win7-drivers' / 'viogpu3d_x86.inf'
@@ -27,133 +29,71 @@ KMD_PATCH = SOURCE / 'vendor' / 'patches' / 'viogpu-wddm-win7-wddm11.patch'
 UMD_PATCH = SOURCE / 'vendor' / 'patches' / 'mesa-triton-win7-ddi.patch'
 
 
-def unescape_cmd_echo(payload: str) -> str:
-    """Simulate cmd.exe echo escaping outside double quotes and verify no unescaped metacharacters."""
-    out = []
-    in_quotes = False
-    i = 0
-    n = len(payload)
-    while i < n:
-        ch = payload[i]
-        if ch == '"':
-            in_quotes = not in_quotes
-            out.append(ch)
-            i += 1
-        elif not in_quotes and ch == '^':
-            if i + 1 >= n:
-                raise AssertionError(f'Trailing caret in echo payload: {payload!r}')
-            out.append(payload[i + 1])
-            i += 2
-        elif not in_quotes and ch in '<>&|':
-            raise AssertionError(f'Unescaped cmd metacharacter {ch!r} outside quotes in: {payload!r}')
-        else:
-            out.append(ch)
-            i += 1
-    if in_quotes:
-        raise AssertionError(f'Unbalanced double quotes in echo payload: {payload!r}')
-    return ''.join(out)
-
-
-def extract_embedded_vbs_scripts(bat_text: str) -> dict[str, list[str]]:
-    """Extract all VBScripts written via > / >> "%VAR%" echo ... in InstallTools.bat."""
-    scripts: dict[str, list[str]] = {}
-    pat = re.compile(r'^\s*(>>?)\s*"%([A-Z0-9_]+_VBS)%"\s+echo\s?(.*)$')
-    for lineno, raw_line in enumerate(bat_text.splitlines(), 1):
-        m = pat.match(raw_line)
-        if not m:
-            continue
-        redir, var_name, payload = m.groups()
-        # Ensure no unescaped percent expansion leaks into VBS lines
-        if '%' in payload:
-            raise AssertionError(f'InstallTools.bat:{lineno}: raw % in VBS echo line: {raw_line!r}')
-        try:
-            vbs_line = unescape_cmd_echo(payload)
-        except AssertionError as exc:
-            raise AssertionError(f'InstallTools.bat:{lineno}: {exc}') from exc
-        if redir == '>' or var_name not in scripts:
-            scripts[var_name] = [vbs_line]
-        else:
-            scripts[var_name].append(vbs_line)
-    return scripts
-
-
-def assert_balanced_vbs_blocks(vbs_lines: list[str], name: str) -> None:
-    """Check VBScript structural block balance and common non-short-circuit / Dim pitfalls."""
-    stack: list[tuple[str, int]] = []
-    for idx, raw in enumerate(vbs_lines, 1):
-        line = raw.strip()
-        if not line or line.startswith("'"):
-            continue
-        low = line.lower()
-
-        # Check non-short-circuiting And/Or hazard with CompareQuad or st.Size
-        if 'comparequad(' in low and (' and ' in low or ' or ' in low):
-            raise AssertionError(f'{name}:{idx}: non-short-circuiting And/Or with CompareQuad: {raw}')
-        if 'st.size' in low and (' and ' in low or ' or ' in low):
-            raise AssertionError(f'{name}:{idx}: non-short-circuiting And/Or with st.Size: {raw}')
-
-        # Check Dim inside a loop
-        if re.match(r'^dim\b', low) and any(kind in ('for', 'do') for kind, _ in stack):
-            raise AssertionError(f'{name}:{idx}: Dim declared inside loop: {raw}')
-
-        if re.match(r'^function\s+', low):
-            stack.append(('function', idx))
-        elif re.match(r'^end\s+function\b', low):
-            if not stack or stack[-1][0] != 'function':
-                raise AssertionError(f'{name}:{idx}: unmatched End Function')
-            stack.pop()
-        elif re.match(r'^for\s+', low):
-            if not re.search(r':\s*next\b', low):
-                stack.append(('for', idx))
-        elif re.match(r'^next\b', low):
-            if not stack or stack[-1][0] != 'for':
-                raise AssertionError(f'{name}:{idx}: unmatched Next')
-            stack.pop()
-        elif re.match(r'^do\s+while\b', low):
-            stack.append(('do', idx))
-        elif re.match(r'^loop\b', low):
-            if not stack or stack[-1][0] != 'do':
-                raise AssertionError(f'{name}:{idx}: unmatched Loop')
-            stack.pop()
-        elif re.match(r'^if\b', low):
-            # Multi-line If ends with "Then" at EOL; single-line If has statement after "Then"
-            if re.search(r'\bthen$', low):
-                stack.append(('if', idx))
-        elif re.match(r'^end\s+if\b', low):
-            if not stack or stack[-1][0] != 'if':
-                raise AssertionError(f'{name}:{idx}: unmatched End If')
-            stack.pop()
-
-    if stack:
-        raise AssertionError(f'{name}: unclosed VBScript blocks: {stack}')
+ZERO_VBS_FORBIDDEN_RE = re.compile(
+    r'\.vbs\b|\bcscript\b|\bwscript\b|vbscript|createobject|mshta|jscript|Schedule\.Service|Shell\.Application',
+    re.IGNORECASE,
+)
 
 
 class InstallToolsBatchTests(unittest.TestCase):
     def setUp(self) -> None:
         self.bat_text = INSTALL_BAT.read_text(encoding='utf-8')
 
-    def test_embedded_vbs_escaping_and_balance(self) -> None:
-        scripts = extract_embedded_vbs_scripts(self.bat_text)
-        self.assertIn('V_VBS', scripts)
-        self.assertIn('T_VBS', scripts)
-        self.assertIn('ELEV_VBS', scripts)
-        self.assertIn('TASK_VBS', scripts)
-        for name, lines in scripts.items():
-            assert_balanced_vbs_blocks(lines, name)
+    def test_zero_vbscript_and_native_agent_cli_helpers(self) -> None:
+        # Permanent repo-wide zero-VBScript regression guard across all guest/host tools in Source/tools/.
+        tools_root = SOURCE / 'tools'
+        hits: list[str] = []
+        for path in sorted(tools_root.rglob('*')):
+            if not path.is_file():
+                continue
+            if path.suffix.lower() in ('.exe', '.dll', '.sys', '.cat', '.msi', '.iso', '.img', '.pyc', '.ico', '.png'):
+                continue
+            try:
+                text = path.read_text(encoding='utf-8')
+            except UnicodeDecodeError:
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                m = ZERO_VBS_FORBIDDEN_RE.search(line)
+                if m:
+                    rel = path.relative_to(SOURCE)
+                    hits.append(f'{rel}:{lineno}: matched {m.group(0)!r}: {line.strip()}')
+        self.assertEqual(hits, [], 'Forbidden VBScript/WSH references found in Source/tools/:\n' + '\n'.join(hits))
 
-        verify_src = '\n'.join(scripts['V_VBS'])
-        self.assertIn('VEN_1AF4&DEV_1050', verify_src)
-        self.assertIn('Win32_PnPEntity', verify_src)
-        self.assertIn('viogpu3d_inst', verify_src)
-        self.assertIn('display.inf', verify_src)
-        self.assertIn('basicdisplay.inf', verify_src)
-        self.assertIn('viogpu3d.inf_amd64_', verify_src)
-        self.assertIn('viogpu3d.inf_x86_', verify_src)
-        self.assertIn('Chr(239) & Chr(187) & Chr(191)', verify_src)
-        self.assertIn('ChrW(&HFEFF)', verify_src)
-        # Fallback must enumerate live Services\*\Enum, never raw Enum\PCI\VEN_1AF4&DEV_1050*
-        self.assertIn('Services\\" & sName & "\\Enum\\Count', verify_src)
-        self.assertNotIn('Enum\\PCI\\VEN_1AF4', verify_src)
+        # Guest batch scripts delegate all formerly-VBScript actions to native vag-agent*.exe CLI helpers.
+        tls_text = INSTALL_TLS_BAT.read_text(encoding='utf-8')
+        xp_post_text = XP_POST_INSTALL_CMD.read_text(encoding='utf-8')
+        for flag in (
+            '--elevate',
+            '--verify-viogpu3d',
+            '--setupapi-tail',
+            '--register-logon-task',
+            '--register-system-task',
+            '--check-kb4474419',
+        ):
+            self.assertIn(flag, self.bat_text, f'InstallTools.bat must invoke {flag}')
+        self.assertIn('--elevate', tls_text)
+        self.assertIn('--file-version', tls_text)
+        self.assertIn('--resolve-admin-group', xp_post_text)
+
+        # vag_agent.cpp implements all 8 pre-mutex CLI subcommands reusing driver_verify_logic.h
+        # while keeping setupapi.dll, cfgmgr32.dll, and oleaut32.dll dynamically loaded.
+        agent_src = AGENT_CPP.read_text(encoding='utf-8')
+        self.assertIn('#include "../WinGuestTools/Setup/driver_verify_logic.h"', agent_src)
+        for cli_flag in (
+            'L"--elevate"',
+            'L"--resolve-admin-group"',
+            'L"--file-version"',
+            'L"--verify-viogpu3d"',
+            'L"--setupapi-tail"',
+            'L"--register-logon-task"',
+            'L"--register-system-task"',
+            'L"--check-kb4474419"',
+        ):
+            self.assertIn(cli_flag, agent_src, f'vag_agent.cpp missing CLI dispatch for {cli_flag}')
+        for dyn_dll in ('LoadLibraryW(L"setupapi.dll")', 'LoadLibraryW(L"cfgmgr32.dll")', 'LoadLibraryW(L"oleaut32.dll")'):
+            self.assertIn(dyn_dll, agent_src, f'vag_agent.cpp must dynamically load {dyn_dll}')
+        self.assertIn('VEN_1AF4&DEV_1050', agent_src)
+        self.assertIn('FindStagedVioGpu3dVersionCli', agent_src)
 
     def test_sysnative_wow64_hygiene(self) -> None:
         self.assertIn(
@@ -512,17 +452,15 @@ int main(int argc, char** argv) {
         self.assertNotIn('depend= WinFsp.Launcher', text)
         self.assertIn('VAGInstallUpdates', text)
         self.assertIn('--install-updates', text)
-        # Win7 SP1 KB4474419-v3 gate must require CBS CurrentState=112 (0x70) +
-        # ci.dll >= 6.1.7601.24158 and wintrust.dll >= 6.1.7601.24382 (official VS_FIXEDFILEINFO).
-        self.assertIn('kb4474419', text)
-        self.assertIn('CurrentState', text)
-        self.assertIn('CLng(stVal) = 112', text)
-        self.assertIn('24158', text)
-        self.assertIn('24382', text)
-        self.assertNotIn('24499', text)
-        # WOW64 guard: %SYSNATIVE%\cscript.exe is native-arch, so it MUST receive %SystemRoot%\System32, NOT %SYSNATIVE%!
-        self.assertIn(r'"%SYSNATIVE%\cscript.exe" //nologo "%KB_VBS%" "%SystemRoot%\System32"', text)
-        self.assertNotIn(r'"%SYSNATIVE%\cscript.exe" //nologo "%KB_VBS%" "%SYSNATIVE%"', text)
+        # Win7 SP1 KB4474419-v3 gate delegates to native vag-agent*.exe --check-kb4474419,
+        # which requires CBS CurrentState=0x70 (112) + ci.dll >= 6.1.7601.24158 and
+        # wintrust.dll >= 6.1.7601.24382 (official VS_FIXEDFILEINFO).
+        self.assertIn('"%AGENT_HELPER%" --check-kb4474419', text)
+        agent_src = AGENT_CPP.read_text(encoding='utf-8')
+        self.assertIn('state == 0x70u', agent_src)
+        self.assertIn('24158', agent_src)
+        self.assertIn('24382', agent_src)
+        self.assertNotIn('24499', agent_src)
 
     def test_setup_cpp_and_readme_virtiofs_and_winfsp_floss_contracts(self) -> None:
         cpp = SETUP_CPP.read_text(encoding='utf-8')
@@ -637,7 +575,13 @@ int main(int argc, char** argv) {
         # installed; both installers must allow rc=1 ONLY on NT 6.0 into strict fail-closed verification
         # and support Vista's DriverStore viogpu3d.inf_<hash> layout (no _amd64_/_x86_ infix).
         self.assertIn('if "%WIN_VER%"=="6.0" if "%PNPRC%"=="1" set "PNPUTIL_OK=1"', install_txt)
-        self.assertIn('Left(subLow, 13) = "viogpu3d.inf_" And InStr(subLow, otherArch) = 0', install_txt)
+        self.assertIn('"%AGENT_HELPER%" --verify-viogpu3d "%V_INF%" "%V_ARCH%" "%V_TESTSIGN%" "%V_PNPRC%" "%V_OUT%"', install_txt)
+        agent_src = AGENT_CPP.read_text(encoding='utf-8')
+        cli_find_start = agent_src.index('std::wstring FindStagedVioGpu3dVersionCli(')
+        cli_find_end = agent_src.index('\n}\n', cli_find_start)
+        cli_find_body = agent_src[cli_find_start:cli_find_end]
+        self.assertIn('L"\\\\viogpu3d.inf_*"', cli_find_body)
+        self.assertIn('oppositeArch', cli_find_body)
         setup_src = SETUP_CPP.read_text(encoding='utf-8')
         self.assertIn('const bool isVistaPnputilAlreadyInstalled = (nt.major == 6 && nt.minor == 0 && rc == 1);', setup_src)
         self.assertIn('!isVistaPnputilAlreadyInstalled', setup_src)
