@@ -75,6 +75,22 @@ class InstallToolsBatchTests(unittest.TestCase):
         self.assertIn('--file-version', tls_text)
         self.assertIn('--resolve-admin-group', xp_post_text)
 
+        # Upgrade-path guard: InstallTLSFix.bat must prefer co-located media/sibling agent BEFORE
+        # previously installed Program Files agent (which may predate --elevate / --file-version),
+        # and :get_sys_dll_version must fall through to PowerShell/WMIC when agent leaves GSV_VAL unset.
+        self.assertLess(
+            tls_text.index(r'%ELEV_ROOT%agent\vag-agent.exe'),
+            tls_text.index(r'%ELEV_PF%\Virtual Aero Glass\vag-agent.exe'),
+            'InstallTLSFix.bat elevation must check co-located media agent before Program Files',
+        )
+        self.assertLess(
+            tls_text.index(r'%ROOT%agent\vag-agent.exe'),
+            tls_text.index(r'%NATIVE_PF%\Virtual Aero Glass\vag-agent.exe'),
+            'InstallTLSFix.bat must check co-located media agent before Program Files',
+        )
+        self.assertIn('call :gsv_read_file "%GSV_OUT%" GSV_VAL', tls_text)
+        self.assertIn('if defined GSV_VAL goto :gsv_done', tls_text)
+
         # vag_agent.cpp implements all 8 pre-mutex CLI subcommands reusing driver_verify_logic.h
         # while keeping setupapi.dll, cfgmgr32.dll, and oleaut32.dll dynamically loaded.
         agent_src = AGENT_CPP.read_text(encoding='utf-8')
