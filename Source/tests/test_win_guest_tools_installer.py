@@ -1172,6 +1172,38 @@ int main(int argc, char** argv) {
             pipe_close.index('+        ::CloseHandle(m_hPipe);'),
         )
 
+    def test_vista_kmd_shmem_clamp_and_winsat_xml_patterns(self) -> None:
+        # 1. KMD Vista track clamps m_VioDev.shmem.length <= 2 GiB at the single source of truth right after HWInit.
+        patch_txt = (SOURCE / 'vendor' / 'patches' / 'viogpu-wddm-win7-wddm11.patch').read_text(encoding='ascii')
+        marker = 'diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp\n'
+        self.assertIn(marker, patch_txt)
+        start = patch_txt.index(marker)
+        nxt = patch_txt.find('\ndiff --git ', start + len(marker))
+        adapter_cpp = patch_txt[start:] if nxt < 0 else patch_txt[start:nxt]
+        for token in (
+            '+#ifdef VIOGPU_VISTA',
+            '+    const ULONGLONG kVistaMaxShmemBytes = (ULONGLONG)2048 * 1024 * 1024;',
+            '+    if (m_VioDev.shmem.available && m_VioDev.shmem.length > kVistaMaxShmemBytes)',
+            '+        m_VioDev.shmem.length = kVistaMaxShmemBytes;',
+        ):
+            self.assertIn(token, adapter_cpp, f'viogpu_adapter.cpp patch missing Vista VRAM clamp token: {token}')
+        self.assertLess(
+            adapter_cpp.index('m_VioDev.shmem.length = kVistaMaxShmemBytes;'),
+            adapter_cpp.index('[viogpu3d] StartDevice HWInit OK shmem='),
+            'Vista 2 GiB shmem clamp must occur BEFORE StartDevice log and all segment/allocator consumers',
+        )
+
+        # 2. All 4 WinSAT formal assessment scanners accept both Win7+ and Vista XML naming formats.
+        for rel in (
+            'tools/WinGuestAgent/vag_agent.cpp',
+            'tools/WinGuestTools/Setup/setup.cpp',
+            'tools/WinGuestTools/InstallTools.bat',
+            'probes/win7-d3d/d3dprobe.cpp',
+        ):
+            txt = (SOURCE / rel).read_text(encoding='utf-8')
+            self.assertIn('*Formal.Assessment*.xml', txt, f'{rel} missing Win7+ WinSAT XML glob')
+            self.assertIn('*Assessment (Formal)*.xml', txt, f'{rel} missing Vista WinSAT XML glob')
+
 
 if __name__ == '__main__':
     unittest.main()

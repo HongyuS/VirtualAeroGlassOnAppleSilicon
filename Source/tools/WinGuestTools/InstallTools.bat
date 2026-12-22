@@ -599,7 +599,10 @@ if /I "%TLS_CHOICE%"=="Y" (
 
 if "%NOWINSAT%"=="1" goto :after_winsat
 if "%IS_LEGACY_TLS_OS%"=="0" goto :after_winsat
-if exist "%WINDIR%\Performance\WinSAT\DataStore\*Formal.Assessment*.xml" (
+set "HAS_WINSAT_FORMAL=0"
+if exist "%WINDIR%\Performance\WinSAT\DataStore\*Formal.Assessment*.xml" set "HAS_WINSAT_FORMAL=1"
+if exist "%WINDIR%\Performance\WinSAT\DataStore\*Assessment (Formal)*.xml" set "HAS_WINSAT_FORMAL=1"
+if "%HAS_WINSAT_FORMAL%"=="1" (
     echo.
     echo Existing WinSAT Aero performance rating detected; skipping winsat scheduling.
     goto :after_winsat

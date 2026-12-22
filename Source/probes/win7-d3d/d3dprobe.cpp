@@ -1266,27 +1266,32 @@ static void step_winsat(void)
         out("[probe]   WinSAT registry key absent (rc=%ld; normal on Win8+/Win10 before assessment)\n", rc);
     }
 
-    /* 2. Inspect %WinDir%\Performance\WinSAT\DataStore\*Formal.Assessment*.xml (authoritative Vista..Win11). */
-    char pattern[MAX_PATH];
-    _snprintf_s(pattern, sizeof(pattern), _TRUNCATE,
-                "%s\\Performance\\WinSAT\\DataStore\\*Formal.Assessment*.xml", winDir);
-    WIN32_FIND_DATAA fd;
-    HANDLE hFind = FindFirstFileA(pattern, &fd);
+    /* 2. Inspect %WinDir%\Performance\WinSAT\DataStore formal XMLs (Win7+: *Formal.Assessment*.xml, Vista: *Assessment (Formal)*.xml). */
+    static const char *const kWinSatPatterns[] = {
+        "%s\\Performance\\WinSAT\\DataStore\\*Formal.Assessment*.xml",
+        "%s\\Performance\\WinSAT\\DataStore\\*Assessment (Formal)*.xml",
+    };
     int xmlCount = 0;
     char newestName[MAX_PATH];
     FILETIME newestTime;
     memset(newestName, 0, sizeof(newestName));
     memset(&newestTime, 0, sizeof(newestTime));
-    if (hFind != INVALID_HANDLE_VALUE) {
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            ++xmlCount;
-            if (xmlCount == 1 || CompareFileTime(&fd.ftLastWriteTime, &newestTime) >= 0) {
-                newestTime = fd.ftLastWriteTime;
-                _snprintf_s(newestName, sizeof(newestName), _TRUNCATE, "%s", fd.cFileName);
-            }
-        } while (FindNextFileA(hFind, &fd));
-        FindClose(hFind);
+    for (int pi = 0; pi < 2; ++pi) {
+        char pattern[MAX_PATH];
+        _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, kWinSatPatterns[pi], winDir);
+        WIN32_FIND_DATAA fd;
+        HANDLE hFind = FindFirstFileA(pattern, &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                ++xmlCount;
+                if (xmlCount == 1 || CompareFileTime(&fd.ftLastWriteTime, &newestTime) >= 0) {
+                    newestTime = fd.ftLastWriteTime;
+                    _snprintf_s(newestName, sizeof(newestName), _TRUNCATE, "%s", fd.cFileName);
+                }
+            } while (FindNextFileA(hFind, &fd));
+            FindClose(hFind);
+        }
     }
     g_sum.winsat_xml_count = xmlCount;
 

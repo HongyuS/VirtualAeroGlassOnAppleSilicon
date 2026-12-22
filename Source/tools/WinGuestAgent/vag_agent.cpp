@@ -6205,12 +6205,21 @@ bool EnsureServiceRunning(const wchar_t* serviceName, bool restartIfRunning, DWO
 bool HasWinSatFormalAssessment() {
     wchar_t winDir[MAX_PATH] = {};
     if (GetWindowsDirectoryW(winDir, MAX_PATH) == 0) return false;
-    std::wstring pattern = std::wstring(winDir) + L"\\Performance\\WinSAT\\DataStore\\*Formal.Assessment*.xml";
-    WIN32_FIND_DATAW fd = {};
-    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return false;
-    FindClose(hFind);
-    return true;
+    // Windows 7+ writes "*Formal.Assessment*.xml"; Windows Vista writes "*Assessment (Formal)*.xml".
+    const wchar_t* patterns[] = {
+        L"\\Performance\\WinSAT\\DataStore\\*Formal.Assessment*.xml",
+        L"\\Performance\\WinSAT\\DataStore\\*Assessment (Formal)*.xml",
+    };
+    for (const wchar_t* suffix : patterns) {
+        std::wstring pattern = std::wstring(winDir) + suffix;
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            FindClose(hFind);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool RunWinSatFormalWithTimeout(DWORD timeoutMs, DWORD* outExitCode) {
