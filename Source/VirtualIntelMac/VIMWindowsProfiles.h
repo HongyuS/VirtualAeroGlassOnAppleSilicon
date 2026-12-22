@@ -3098,7 +3098,7 @@ static inline NSString *VIMWindowsRenderXPWinntSIFWithProductKey(NSString *usern
          "OemPreinstall=No\r\n"
          "TargetPath=\\WINDOWS\r\n"
          "FileSystem=ConvertNTFS\r\n"
-         "Repartition=Yes\r\n"
+         "Repartition=No\r\n"
          "WaitForReboot=\"No\"\r\n"
          "DriverSigningPolicy=Ignore\r\n"
          "NonDriverSigningPolicy=Ignore\r\n\r\n"
@@ -3135,6 +3135,73 @@ static inline NSString *VIMWindowsRenderXPWinntSIFWithProductKey(NSString *usern
 
 static inline NSString *VIMWindowsRenderXPWinntSIF(NSString *username, NSString * _Nullable password, NSString * _Nullable language) {
     return VIMWindowsRenderXPWinntSIFWithProductKey(username, password, language, nil);
+}
+
+/// Returns YES when a newly created Windows virtual disk should be pre-initialized
+/// with a 4 KiB-aligned (LBA 2048 / 1 MiB) MBR partition table.
+/// NT 5.x and pre-reset Longhorn (`build < 5219`, `!hasInboxAHCI`) text-mode Setup
+/// aligns new partitions at legacy LBA 63 (31.5 KiB), splitting every 4 KiB NTFS
+/// cluster across host APFS and QCOW2 block boundaries. Vista+ (`build >= 5219`)
+/// aligns partitions to 1 MiB natively and uses GPT under UEFI.
+static inline BOOL VIMWindowsRequiresPrealignedMBR(NSString * _Nullable guest,
+                                                   NSDictionary * _Nullable config) {
+    return !VIMWindowsCapabilitiesForConfiguration(guest, config).hasInboxAHCI;
+}
+
+/// Builds a 512-byte MBR containing a single inactive (`0x00`) NTFS (`0x07`) primary
+/// partition starting at LBA 2048 (1 MiB) and spanning the remainder of `diskGiB`
+/// (clamped below 2 TiB so `startLBA + sectorCount <= UINT32_MAX`, 4 KiB-aligned).
+/// Keeping the entry inactive lets Windows XP `BOOTFIX.BIN` boot directly from the
+/// installer ISO on first boot; text-mode Setup marks it active (`0x80`) before rebooting.
+static inline NSData * _Nullable VIMWindowsBuildAlignedMBRData(NSUInteger diskGiB) {
+    if (diskGiB == 0) return nil;
+    const uint32_t kStartLBA = 2048U;
+    const uint64_t kSectorsPerGiB = 2097152ULL; // 1 GiB / 512 B
+    uint64_t maxEndExclusive = (diskGiB >= 2048UL)
+        ? (uint64_t)UINT32_MAX
+        : ((uint64_t)diskGiB * kSectorsPerGiB);
+    if (maxEndExclusive <= kStartLBA) return nil;
+    uint32_t sectorCount = (uint32_t)((maxEndExclusive - kStartLBA) & ~7ULL);
+    if (sectorCount == 0) return nil;
+    uint64_t endLBA = (uint64_t)kStartLBA + (uint64_t)sectorCount - 1ULL;
+
+    NSMutableData *mbr = [NSMutableData dataWithLength:512];
+    uint8_t *b = (uint8_t *)mbr.mutableBytes;
+
+    void (^encodeCHS)(uint64_t, uint8_t *) = ^(uint64_t lba, uint8_t *out) {
+        const uint64_t kSectorsPerCyl = 255ULL * 63ULL;
+        uint64_t cyl = lba / kSectorsPerCyl;
+        if (cyl >= 1024ULL) {
+            out[0] = 0xFE;
+            out[1] = 0xFF;
+            out[2] = 0xFF;
+            return;
+        }
+        uint64_t rem = lba % kSectorsPerCyl;
+        uint64_t head = rem / 63ULL;
+        uint64_t sector = (rem % 63ULL) + 1ULL;
+        out[0] = (uint8_t)head;
+        out[1] = (uint8_t)((sector & 0x3FU) | ((cyl >> 2) & 0xC0U));
+        out[2] = (uint8_t)(cyl & 0xFFU);
+    };
+
+    uint8_t *entry = b + 446;
+    entry[0] = 0x00; // Inactive so BOOTFIX.BIN boots the installer ISO without prompting
+    encodeCHS(kStartLBA, entry + 1);
+    entry[4] = 0x07; // HPFS/NTFS
+    encodeCHS(endLBA, entry + 5);
+    entry[8]  = (uint8_t)(kStartLBA & 0xFFU);
+    entry[9]  = (uint8_t)((kStartLBA >> 8) & 0xFFU);
+    entry[10] = (uint8_t)((kStartLBA >> 16) & 0xFFU);
+    entry[11] = (uint8_t)((kStartLBA >> 24) & 0xFFU);
+    entry[12] = (uint8_t)(sectorCount & 0xFFU);
+    entry[13] = (uint8_t)((sectorCount >> 8) & 0xFFU);
+    entry[14] = (uint8_t)((sectorCount >> 16) & 0xFFU);
+    entry[15] = (uint8_t)((sectorCount >> 24) & 0xFFU);
+
+    b[510] = 0x55;
+    b[511] = 0xAA;
+    return [mbr copy];
 }
 
 /// Builds a 1.44 MiB (2880 x 512) FAT12 floppy image containing `WINNT.SIF` in its root directory.

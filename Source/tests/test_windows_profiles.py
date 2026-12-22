@@ -2238,10 +2238,11 @@ int main(int argc, const char *argv[]) {
         NSData *isoData = [NSData dataWithContentsOfURL:expressISO];
         EXPECT(isoData.length >= 32768, "Express ISO non-trivial size");
 
-        // 6. XP WINNT.SIF + 1.44 MiB FAT12 floppy image.
+        // 6. XP WINNT.SIF + 1.44 MiB FAT12 floppy image + 4 KiB LBA 2048 MBR pre-alignment.
         NSString *sif = VIMWindowsRenderXPWinntSIF(@"Tester", @"", @"zh-CN");
         EXPECT([sif containsString:@"UnattendMode=DefaultHide"] && [sif containsString:@"SystemLocale=00000804"], "WINNT.SIF zh-CN uses DefaultHide without product key");
         EXPECT([sif containsString:@"DriverSigningPolicy=Ignore"] && [sif containsString:@"Xresolution=1280"], "WINNT.SIF sets signing policy and 1280x800 display");
+        EXPECT([sif containsString:@"AutoPartition=1\r\n"] && [sif containsString:@"Repartition=No\r\n"] && [sif containsString:@"FileSystem=ConvertNTFS\r\n"] && ![sif containsString:@"Repartition=Yes"], "WINNT.SIF preserves pre-aligned MBR with Repartition=No");
         NSString *sifNonASCII = VIMWindowsRenderXPWinntSIF(@"测试用户", @"", @"zh-CN");
         EXPECT([sifNonASCII containsString:@"FullName=\"User\""], "WINNT.SIF sanitizes non-ASCII FullName to ASCII fallback");
         NSData *flp = VIMWindowsBuildFAT12FloppyWithWinntSIF(sif);
@@ -2253,6 +2254,48 @@ int main(int argc, const char *argv[]) {
         EXPECT(memcmp(fb + 19 * 512, "WINNT   SIF", 11) == 0, "Root dir contains WINNT.SIF");
         NSData *sifBytes = [sif dataUsingEncoding:NSUTF8StringEncoding];
         EXPECT(memcmp(fb + 33 * 512, sifBytes.bytes, sifBytes.length) == 0, "Cluster 2 contains exact WINNT.SIF");
+
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"win2k", nil), "Win2k requires pre-aligned MBR");
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"winxp", nil), "WinXP x86 requires pre-aligned MBR");
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"winxp", @{@"GuestArch": @"x64", @"GuestBuild": @"3790"}), "WinXP x64 / Server 2003 x64 requires pre-aligned MBR");
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"winxp", @{@"GuestArch": @"x86", @"GuestBuild": @"3790"}), "Server 2003 x86 requires pre-aligned MBR");
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"longhorn", @{@"GuestBuild": @"4074"}), "Pre-reset Longhorn requires pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"longhorn", @{@"GuestBuild": @"5219"}), "Post-reset Longhorn 5219+ does not require pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"vista", nil), "Vista SP2 does not require pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"win7", nil), "Win7 does not require pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"win10", nil), "Win10 does not require pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"win11", nil), "Win11 does not require pre-aligned MBR");
+
+        EXPECT(VIMWindowsBuildAlignedMBRData(0) == nil, "0 GiB MBR returns nil");
+        NSData *mbr32 = VIMWindowsBuildAlignedMBRData(32);
+        EXPECT(mbr32.length == 512, "32 GiB aligned MBR is exact 512 bytes");
+        const uint8_t *m32 = (const uint8_t *)mbr32.bytes;
+        BOOL bootAreaZero = YES;
+        for (int i = 0; i < 446; i++) { if (m32[i] != 0) bootAreaZero = NO; }
+        BOOL tailEntriesZero = YES;
+        for (int i = 462; i < 510; i++) { if (m32[i] != 0) tailEntriesZero = NO; }
+        EXPECT(bootAreaZero && tailEntriesZero, "MBR boot area and entries 2..4 are zeroed");
+        EXPECT(m32[446] == 0x00, "MBR partition 1 status is inactive 0x00");
+        EXPECT(m32[447] == 32 && m32[448] == 33 && m32[449] == 0, "MBR start CHS matches LBA 2048 (32, 33, 0)");
+        EXPECT(m32[450] == 0x07, "MBR partition 1 type is 0x07 (NTFS)");
+        EXPECT(m32[451] == 0xFE && m32[452] == 0xFF && m32[453] == 0xFF, "MBR 32 GiB end CHS saturated to 0xFE 0xFF 0xFF");
+        uint32_t lba32 = 0, cnt32 = 0;
+        memcpy(&lba32, m32 + 454, 4);
+        memcpy(&cnt32, m32 + 458, 4);
+        EXPECT(lba32 == 2048U && cnt32 == (32U * 2097152U - 2048U), "MBR 32 GiB start LBA 2048 and exact sector count");
+        EXPECT(m32[510] == 0x55 && m32[511] == 0xAA, "MBR signature 0x55AA");
+
+        NSData *mbr1 = VIMWindowsBuildAlignedMBRData(1);
+        const uint8_t *m1 = (const uint8_t *)mbr1.bytes;
+        EXPECT(mbr1.length == 512 && m1[451] == 138 && m1[452] == 8 && m1[453] == 130, "MBR 1 GiB end CHS exact (138, 8, 130)");
+
+        NSData *mbr2t = VIMWindowsBuildAlignedMBRData(2048);
+        const uint8_t *m2t = (const uint8_t *)mbr2t.bytes;
+        uint32_t lba2t = 0, cnt2t = 0;
+        memcpy(&lba2t, m2t + 454, 4);
+        memcpy(&cnt2t, m2t + 458, 4);
+        EXPECT(mbr2t.length == 512 && lba2t == 2048U && cnt2t == 4294965240U && (cnt2t % 8U) == 0 && ((uint64_t)lba2t + cnt2t) <= UINT32_MAX,
+               "MBR 2048 GiB clamps safely under UINT32_MAX with 4 KiB alignment");
         return 0;
     }
 }

@@ -2027,17 +2027,6 @@ static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable ol
     BOOL ok=YES;
     for(NSString *folder in @[@"Disks",@"State",@"Logs"])
         if(!(ok=[fm createDirectoryAtURL:[stage URLByAppendingPathComponent:folder] withIntermediateDirectories:NO attributes:nil error:error]))break;
-    NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
-    if(ok) {
-        ok=Run(qemuImage,@[@"create",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
-               [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
-    }
-    if(!ok) { [fm removeItemAtURL:stage error:nil]; return nil; }
-#if defined(__arm64__)
-    BOOL appleSilicon=YES;
-#else
-    BOOL appleSilicon=NO;
-#endif
     NSMutableDictionary *seed=[NSMutableDictionary new];
     for(NSString *k in @[@"GuestArch",@"GuestVersion",@"GuestBuild",@"MachineChipset",@"StorageBus",
                          @"NetworkAdapter",@"AudioDevice",@"WindowsGPU",@"FirmwareSource",
@@ -2045,6 +2034,36 @@ static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable ol
         if(options[k])seed[k]=options[k];
     }
     VIMWindowsCapabilities defaultCaps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
+    NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
+    if(ok) {
+        if(VIMWindowsRequiresPrealignedMBR(guest,seed)) {
+            NSData *mbrData=VIMWindowsBuildAlignedMBRData(diskGiB);
+            if(!mbrData) {
+                ok=Fail(error,VIMLocalized(@"creation.windows-invalid-parameters", @"Choose a supported Windows version, a valid name, and a disk size from 8 to 2048 GB."));
+            } else {
+                NSURL *mbrFile=[stage URLByAppendingPathComponent:@"Disks/.mbr.raw"];
+                ok=[mbrData writeToURL:mbrFile options:NSDataWritingAtomic error:error];
+                if(ok) {
+                    ok=Run(qemuImage,@[@"convert",@"-f",@"raw",@"-O",@"qcow2",mbrFile.path,disk.path],
+                           [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
+                }
+                [fm removeItemAtURL:mbrFile error:nil];
+                if(ok) {
+                    ok=Run(qemuImage,@[@"resize",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
+                           [stage URLByAppendingPathComponent:@"Logs/ResizeDisk.log"],error);
+                }
+            }
+        } else {
+            ok=Run(qemuImage,@[@"create",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
+                   [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
+        }
+    }
+    if(!ok) { [fm removeItemAtURL:stage error:nil]; return nil; }
+#if defined(__arm64__)
+    BOOL appleSilicon=YES;
+#else
+    BOOL appleSilicon=NO;
+#endif
     NSUInteger defaultCores=VIMWindowsDefaultCPUCount(guest,seed);
     NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:defaultCores,VIMMaximumProcessorCount(nil,appleSilicon)));
     NSUInteger clampedMemory=VIMWindowsEffectiveMemoryMiB(guest,seed,memoryMiB,VIMMaximumMemoryMiB(nil,appleSilicon));

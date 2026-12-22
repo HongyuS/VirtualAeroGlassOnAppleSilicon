@@ -895,6 +895,46 @@ int main(int argc, const char **argv) {
                ![fm fileExistsAtPath:[m11.tpmDirectoryURL URLByAppendingPathComponent:@".lock"].path],
                "resetTPMState removes tpm2-00.permall and stale .lock when stopped");
 
+        // Windows XP (NT 5.x) VIMMachine disk creation writes pre-aligned LBA 2048 MBR while Win7 stays blank.
+        merr = nil;
+        VIMMachine *mXP = [VIMMachine createWindowsGuest:@"winxp" name:@"XPAlignedTest" diskGiB:32 cores:2 memoryMiB:1024
+                                            installerISO:origISO
+                                                 options:@{@"GuestArch": @"x86", @"GuestBuild": @2600}
+                                                 library:libURL
+                                               qemuImage:qemuImgURL
+                                                   error:&merr];
+        EXPECT(mXP != nil && merr == nil, "create WinXP VM with pre-aligned LBA 2048 MBR");
+        EXPECT(![fm fileExistsAtPath:[mXP.URL URLByAppendingPathComponent:@"Disks/.mbr.raw"].path],
+               "temporary .mbr.raw cleaned up after WinXP disk creation");
+        NSURL *xpSec0 = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"xp_sec0.bin"]];
+        NSURL *w7Sec0 = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"w7_sec0.bin"]];
+        NSTask *ddXP = [NSTask new];
+        ddXP.executableURL = qemuImgURL;
+        ddXP.arguments = @[@"dd", @"-f", @"qcow2",
+                           [@"if=" stringByAppendingString:[mXP.URL URLByAppendingPathComponent:@"Disks/System.qcow2"].path],
+                           [@"of=" stringByAppendingString:xpSec0.path],
+                           @"bs=512", @"count=1"];
+        EXPECT([ddXP launchAndReturnError:&merr], "launch qemu-img dd on WinXP disk");
+        [ddXP waitUntilExit];
+        EXPECT(ddXP.terminationStatus == 0, "qemu-img dd on WinXP disk succeeded");
+        NSData *xpSec0Data = [NSData dataWithContentsOfURL:xpSec0];
+        NSData *expectedMBR = VIMWindowsBuildAlignedMBRData(32);
+        EXPECT(xpSec0Data != nil && [xpSec0Data isEqualToData:expectedMBR],
+               "WinXP QCOW2 sector 0 matches VIMWindowsBuildAlignedMBRData(32) byte-for-byte");
+
+        NSTask *ddW7 = [NSTask new];
+        ddW7.executableURL = qemuImgURL;
+        ddW7.arguments = @[@"dd", @"-f", @"qcow2",
+                           [@"if=" stringByAppendingString:[m1.URL URLByAppendingPathComponent:@"Disks/System.qcow2"].path],
+                           [@"of=" stringByAppendingString:w7Sec0.path],
+                           @"bs=512", @"count=1"];
+        EXPECT([ddW7 launchAndReturnError:&merr], "launch qemu-img dd on Win7 disk");
+        [ddW7 waitUntilExit];
+        EXPECT(ddW7.terminationStatus == 0, "qemu-img dd on Win7 disk succeeded");
+        NSData *w7Sec0Data = [NSData dataWithContentsOfURL:w7Sec0];
+        EXPECT(w7Sec0Data != nil && [w7Sec0Data isEqualToData:[NSMutableData dataWithLength:512]],
+               "Win7 QCOW2 sector 0 remains untouched all-zero");
+
         if (g_failures == 0) {
             printf("PASS: agent_and_machine_probe\n");
             return 0;

@@ -1169,6 +1169,54 @@ def build_autounattend_xml(
     return raw
 
 
+def requires_prealigned_mbr(caps: WindowsCapabilities) -> bool:
+    """Return True for NT 5.x / pre-reset Longhorn guests whose Setup aligns at LBA 63."""
+    return not caps.has_inbox_ahci
+
+
+def _encode_mbr_chs(lba: int) -> bytes:
+    """Encode an LBA into 3-byte MBR CHS (255 heads x 63 sectors/track, LBA-saturated)."""
+    sectors_per_cyl = 255 * 63
+    cyl = lba // sectors_per_cyl
+    if cyl >= 1024:
+        return bytes((0xFE, 0xFF, 0xFF))
+    rem = lba % sectors_per_cyl
+    head = rem // 63
+    sector = (rem % 63) + 1
+    return bytes((head & 0xFF, (sector & 0x3F) | ((cyl >> 2) & 0xC0), cyl & 0xFF))
+
+
+def build_aligned_mbr_bytes(disk_gib: int) -> bytes:
+    """Build a 512-byte MBR with a single inactive NTFS partition starting at LBA 2048 (1 MiB).
+
+    Leaving partition status at 0x00 lets Windows XP BOOTFIX.BIN boot straight from the
+    installer ISO without prompting on first boot; text-mode Setup marks it active (0x80)
+    before rebooting. Sector count is clamped so start_lba + sector_count <= 0xFFFFFFFF
+    and remains 4 KiB (8-sector) aligned.
+    """
+    if disk_gib <= 0:
+        raise ValueError(f"disk_gib must be positive, got {disk_gib}")
+    start_lba = 2048
+    sectors_per_gib = 2097152  # 1 GiB / 512 B
+    max_end_exclusive = 0xFFFFFFFF if disk_gib >= 2048 else disk_gib * sectors_per_gib
+    sector_count = (max_end_exclusive - start_lba) & ~7
+    if sector_count <= 0:
+        raise ValueError(f"disk_gib too small for LBA 2048 alignment: {disk_gib}")
+    end_lba = start_lba + sector_count - 1
+
+    mbr = bytearray(512)
+    entry = bytearray(16)
+    entry[0] = 0x00  # Inactive so BOOTFIX.BIN does not prompt on first CD boot
+    entry[1:4] = _encode_mbr_chs(start_lba)
+    entry[4] = 0x07  # HPFS/NTFS
+    entry[5:8] = _encode_mbr_chs(end_lba)
+    struct.pack_into("<II", entry, 8, start_lba, sector_count)
+    mbr[446:462] = entry
+    mbr[510] = 0x55
+    mbr[511] = 0xAA
+    return bytes(mbr)
+
+
 def build_xp_winnt_sif(
     *,
     language_group: str,
@@ -1202,7 +1250,7 @@ def build_xp_winnt_sif(
         "    OemSkipEula=Yes",
         "    OemPreinstall=No",
         r"    TargetPath=\WINNT" if is_win2k_class else r"    TargetPath=\WINDOWS",
-        "    Repartition=Yes",
+        "    Repartition=No",
         "    FileSystem=ConvertNTFS",
         '    WaitForReboot="No"',
         "    DriverSigningPolicy=Ignore",
@@ -3221,16 +3269,42 @@ def create_vm_from_args(
             (stage / sub).mkdir(parents=True, exist_ok=True)
 
         disk_path = stage / "Disks" / "System.qcow2"
-        qimg_cmd = [str(qemu_img), "create", "-f", "qcow2"]
-        if args.extended_l2:
-            qimg_cmd.extend(["-o", "extended_l2=on"])
-        qimg_cmd.extend([str(disk_path), f"{disk_gib}G"])
-        res_disk = subprocess.run(qimg_cmd, capture_output=True, text=True)
-        (stage / "Logs" / "CreateDisk.log").write_text(
-            f"$ {' '.join(qimg_cmd)}\n{res_disk.stdout}\n{res_disk.stderr}\n", encoding="utf-8"
-        )
-        if res_disk.returncode != 0:
-            raise RuntimeError(f"qemu-img create failed ({res_disk.returncode}): {res_disk.stderr}")
+        if requires_prealigned_mbr(caps):
+            mbr_path = stage / "Disks" / ".mbr.raw"
+            mbr_path.write_bytes(build_aligned_mbr_bytes(disk_gib))
+            convert_cmd = [str(qemu_img), "convert", "-f", "raw", "-O", "qcow2"]
+            if args.extended_l2:
+                convert_cmd.extend(["-o", "extended_l2=on"])
+            convert_cmd.extend([str(mbr_path), str(disk_path)])
+            try:
+                res_convert = subprocess.run(convert_cmd, capture_output=True, text=True)
+            finally:
+                mbr_path.unlink(missing_ok=True)
+            log_parts = [f"$ {' '.join(convert_cmd)}\n{res_convert.stdout}\n{res_convert.stderr}\n"]
+            if res_convert.returncode != 0:
+                (stage / "Logs" / "CreateDisk.log").write_text("\n".join(log_parts), encoding="utf-8")
+                raise RuntimeError(
+                    f"qemu-img convert (pre-aligned MBR) failed ({res_convert.returncode}): {res_convert.stderr}"
+                )
+            resize_cmd = [str(qemu_img), "resize", "-f", "qcow2", str(disk_path), f"{disk_gib}G"]
+            res_resize = subprocess.run(resize_cmd, capture_output=True, text=True)
+            log_parts.append(f"$ {' '.join(resize_cmd)}\n{res_resize.stdout}\n{res_resize.stderr}\n")
+            (stage / "Logs" / "CreateDisk.log").write_text("\n".join(log_parts), encoding="utf-8")
+            if res_resize.returncode != 0:
+                raise RuntimeError(
+                    f"qemu-img resize (pre-aligned MBR) failed ({res_resize.returncode}): {res_resize.stderr}"
+                )
+        else:
+            qimg_cmd = [str(qemu_img), "create", "-f", "qcow2"]
+            if args.extended_l2:
+                qimg_cmd.extend(["-o", "extended_l2=on"])
+            qimg_cmd.extend([str(disk_path), f"{disk_gib}G"])
+            res_disk = subprocess.run(qimg_cmd, capture_output=True, text=True)
+            (stage / "Logs" / "CreateDisk.log").write_text(
+                f"$ {' '.join(qimg_cmd)}\n{res_disk.stdout}\n{res_disk.stderr}\n", encoding="utf-8"
+            )
+            if res_disk.returncode != 0:
+                raise RuntimeError(f"qemu-img create failed ({res_disk.returncode}): {res_disk.stderr}")
 
         express_enabled = args.express and inspection is not None
         express_iso_rel: Optional[str] = None
