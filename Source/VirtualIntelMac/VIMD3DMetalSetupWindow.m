@@ -191,7 +191,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
 
     NSTextField *titleLabel = [NSTextField labelWithString:VIMLocalized(@"d3dmetal.setup.header-title", @"Apple D3DMetal")];
     titleLabel.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
-    NSTextField *subtitleLabel = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.header-subtitle", @"Built-in DXMT Neptune is the default high-performance DirectX 9–11 backend. Apple D3DMetal 4.0b4+ is an optional Apple-supplied alternative backend for compatibility and testing on macOS 27+.")];
+    NSTextField *subtitleLabel = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.header-subtitle", @"Optional Apple DirectX backend for macOS 27+.")];
     subtitleLabel.font = [NSFont systemFontOfSize:12];
     subtitleLabel.textColor = NSColor.secondaryLabelColor;
 
@@ -221,7 +221,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     [infoIcon.widthAnchor constraintEqualToConstant:18].active = YES;
     [infoIcon.heightAnchor constraintEqualToConstant:18].active = YES;
 
-    NSTextField *bannerText = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.license-banner", @"Requires native ARM64 D3DMetal 4.0 beta 4 or later (4.0 beta 3 and older are x86_64-only). Supplied directly by you under Apple’s license and never bundled.")];
+    NSTextField *bannerText = [NSTextField wrappingLabelWithString:VIMLocalized(@"d3dmetal.setup.license-banner", @"Requires native ARM64 D3DMetal 4.0 beta 4 or later, provided separately by you under Apple’s license.")];
     bannerText.font = [NSFont systemFontOfSize:11.5];
     bannerText.textColor = NSColor.secondaryLabelColor;
 
@@ -438,7 +438,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
                                 detail:VIMLocalized(@"d3dmetal.setup.status.requires-4b4", @"Requires 4.0 beta 4+")
                                toolTip:nil];
         [self.slicesRow setBadgeState:VIMD3DMetalBadgeNeutral
-                               detail:VIMLocalized(@"d3dmetal.setup.status.arm64-pending", @"Requires native ARM64 (5/5)")
+                               detail:VIMLocalized(@"d3dmetal.setup.status.arm64-pending", @"Requires ARM64")
                               toolTip:nil];
         [self.minOSRow setBadgeState:VIMD3DMetalBadgeNeutral
                               detail:[NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.status.host-os", @"Running macOS %@"), v.hostOSString]
@@ -521,7 +521,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
                                 toolTip:nil];
     } else {
         [self.selfTestRow setBadgeState:VIMD3DMetalBadgeFail
-                                 detail:VIMLocalized(@"d3dmetal.setup.status.selftest-blocked", @"Requires compatible 4.0b4+ framework")
+                                 detail:VIMLocalized(@"d3dmetal.setup.status.selftest-blocked", @"Requires compatible framework")
                                 toolTip:nil];
     }
 
@@ -553,12 +553,12 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     panel.allowsMultipleSelection = NO;
     panel.allowedContentTypes = @[UTTypeDiskImage];
     panel.prompt = VIMLocalized(@"d3dmetal.setup.panel.import", @"Import");
-    panel.message = VIMLocalized(@"d3dmetal.setup.panel.import-dmg-message", @"Select Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer (.dmg). The disk image will be mounted read-only, validated, copied into Application Support, and detached immediately.");
+    panel.message = VIMLocalized(@"d3dmetal.setup.panel.import-dmg-message", @"Choose Apple’s D3DMetal 4.0 beta 4 or newer disk image (.dmg) to import.");
 
     __weak typeof(self) weakSelf = self;
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
         if (response != NSModalResponseOK || !panel.URL) return;
-        [weakSelf setBusyState:YES message:VIMLocalized(@"d3dmetal.setup.busy.importing-dmg", @"Mounting DMG read-only, validating ARM64 slices, and importing…")];
+        [weakSelf setBusyState:YES message:VIMLocalized(@"d3dmetal.setup.busy.importing-dmg", @"Importing D3DMetal.framework…")];
         [VIMD3DMetalManager importFromDMGAtURL:panel.URL completion:^(VIMD3DMetalValidationResult *result, NSError *error) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
@@ -628,11 +628,11 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     NSString *fromLine = sourceLabel.length
         ? [NSString stringWithFormat:@"%@ (%@)", sourceLabel, check.frameworkPath.stringByAbbreviatingWithTildeInPath]
         : check.frameworkPath.stringByAbbreviatingWithTildeInPath;
-    choice.informativeText = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.alert.install-mode-detail", @"Validated %lu/5 native ARM64 binaries (macOS %@+).\n%@\n\nCopy into Virtual Aero Glass’s Application Support folder so it stays available even if the original location moves, or reference it in place."),
+    choice.informativeText = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.setup.alert.install-mode-detail", @"Verified %lu/5 ARM64 binaries (macOS %@+).\n%@\n\nCopy into Virtual Aero Glass so it stays available if the original moves, or use it in place."),
                               (unsigned long)check.arm64SliceCount,
                               check.requiredMinOSString ?: @"27.0",
                               fromLine];
-    [choice addButtonWithTitle:VIMLocalized(@"d3dmetal.setup.alert.copy-recommended", @"Copy to Application Support")];
+    [choice addButtonWithTitle:VIMLocalized(@"d3dmetal.setup.alert.copy-recommended", @"Copy into App")];
     [choice addButtonWithTitle:VIMLocalized(@"d3dmetal.setup.alert.use-in-place", @"Use in Place")];
     [choice addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
 
@@ -641,7 +641,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         if (resp != NSAlertFirstButtonReturn && resp != NSAlertSecondButtonReturn) return;
         BOOL shouldCopy = (resp == NSAlertFirstButtonReturn);
         [weakSelf setBusyState:YES message:shouldCopy
-            ? VIMLocalized(@"d3dmetal.setup.busy.copying", @"Copying D3DMetal.framework into Application Support…")
+            ? VIMLocalized(@"d3dmetal.setup.busy.copying", @"Copying D3DMetal.framework…")
             : VIMLocalized(@"d3dmetal.setup.busy.validating", @"Validating D3DMetal.framework…")];
         [VIMD3DMetalManager installFrameworkAtURL:[NSURL fileURLWithPath:check.frameworkPath isDirectory:YES]
                          copyToApplicationSupport:shouldCopy
@@ -687,9 +687,9 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
         if (incompatibleSummary.length) {
             alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@",
                                      incompatibleSummary,
-                                     VIMLocalized(@"d3dmetal.setup.detect.import-hint", @"Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import DMG…")];
+                                     VIMLocalized(@"d3dmetal.setup.detect.import-hint", @"Download Apple’s D3DMetal 4.0 beta 4+ DMG and click Import DMG…")];
         } else {
-            alert.informativeText = VIMLocalized(@"d3dmetal.setup.detect.none-detail", @"No local D3DMetal.framework was found in standard paths. Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import DMG…");
+            alert.informativeText = VIMLocalized(@"d3dmetal.setup.detect.none-detail", @"No local D3DMetal.framework was found. Download Apple’s D3DMetal 4.0 beta 4+ DMG and click Import DMG…");
         }
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
         [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.setup.open-apple-downloads", @"Open Apple Developer Downloads…")];
@@ -748,7 +748,7 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     if (self.busy) return;
     NSString *path = [VIMD3DMetalManager configuredFrameworkPath];
     if (!path.length) return;
-    [self setBusyState:YES message:VIMLocalized(@"d3dmetal.setup.busy.selftest", @"Running isolated ARM64 D3DMetal self-test…")];
+    [self setBusyState:YES message:VIMLocalized(@"d3dmetal.setup.busy.selftest", @"Running D3DMetal self-test…")];
     __weak typeof(self) weakSelf = self;
     [VIMD3DMetalManager runSelfTestForFrameworkAtPath:path completion:^(VIMD3DMetalSelfTestResult *result) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -769,8 +769,8 @@ static VIMD3DMetalSetupWindow *gSharedSetupWindow = nil;
     confirm.alertStyle = NSAlertStyleWarning;
     confirm.messageText = VIMLocalized(@"d3dmetal.setup.remove-confirm-title", @"Remove D3DMetal Configuration?");
     confirm.informativeText = hasManaged
-        ? VIMLocalized(@"d3dmetal.setup.remove-confirm-managed", @"This deletes Virtual Aero Glass’s user-imported copy of D3DMetal.framework from Application Support and resets the saved path. External installations such as CrossOver are never modified.")
-        : VIMLocalized(@"d3dmetal.setup.remove-confirm-external", @"This clears the saved external D3DMetal.framework path from Virtual Aero Glass. The external framework on disk will not be deleted.");
+        ? VIMLocalized(@"d3dmetal.setup.remove-confirm-managed", @"Removes the imported copy of D3DMetal.framework from Virtual Aero Glass. External apps such as CrossOver are not affected.")
+        : VIMLocalized(@"d3dmetal.setup.remove-confirm-external", @"Removes the D3DMetal.framework reference from Virtual Aero Glass. The original file will not be deleted.");
     [confirm addButtonWithTitle:VIMLocalized(@"d3dmetal.setup.remove", @"Remove")];
     [confirm addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
 

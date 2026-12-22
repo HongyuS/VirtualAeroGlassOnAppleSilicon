@@ -899,11 +899,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 VIMLocalized(@"settings.cpu.x87-mode.fast", @"High Performance (Fast x87)")]];
             NSInteger modeIndex=[@[@"accurate",@"balanced",@"fast"] indexOfObject:mode];
             [x87Mode selectItemAtIndex:modeIndex==NSNotFound?1:modeIndex];
-            x87Mode.toolTip=VIMLocalized(@"settings.cpu.x87-mode.tooltip", @"Selects x87 floating-point precision and optimization level for Hybrid Hypervisor. Changes apply after restart.");
+            x87Mode.toolTip=VIMLocalized(@"settings.cpu.x87-mode.tooltip", @"Controls x87 floating-point precision. Applies after restart.");
             [x87Mode.widthAnchor constraintEqualToConstant:MAX(170,x87Mode.intrinsicContentSize.width)].active=YES;
-            NSString *helpCopy=[mode isEqual:@"accurate"]?VIMLocalized(@"settings.cpu.x87-mode.help.accurate", @"Strict 80-bit x87 precision."):
-                ([mode isEqual:@"fast"]?VIMLocalized(@"settings.cpu.x87-mode.help.fast", @"64-bit x87 with loop coalescing for top speed."):
-                VIMLocalized(@"settings.cpu.x87-mode.help.balanced", @"Hybrid 53-bit x87 balancing speed and accuracy."));
+            NSString *helpCopy=[mode isEqual:@"accurate"]?VIMLocalized(@"settings.cpu.x87-mode.help.accurate", @"Full 80-bit precision for compatibility."):
+                ([mode isEqual:@"fast"]?VIMLocalized(@"settings.cpu.x87-mode.help.fast", @"Fastest performance using 64-bit math."):
+                VIMLocalized(@"settings.cpu.x87-mode.help.balanced", @"Balances speed and precision."));
             NSTextField *x87Help=VIMText(helpCopy,NO);
             x87Help.font=[NSFont systemFontOfSize:11];
             [x87Help.widthAnchor constraintEqualToConstant:310].active=YES;
@@ -946,10 +946,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             self.fields[@"AutoDisplayScalingEnabled"]=autoScaleCheck;
 
             NSString *scaleNoteText=!winCaps.hasWDDM?
-                VIMLocalized(@"settings.graphics.windows-auto-scaling-note-legacy", @"Retina DPI scaling requires Windows Vista or later; Windows XP uses crisp 1x scaling."):
+                VIMLocalized(@"settings.graphics.windows-auto-scaling-note-legacy", @"Requires Windows Vista or later."):
                 (winCaps.supports200PercentHiDPI?
-                    VIMLocalized(@"settings.graphics.windows-auto-scaling-note-200", @"Matches Retina with Windows DPI (up to 200% DPI); applies on next sign-in or boot."):
-                    VIMLocalized(@"settings.graphics.windows-auto-scaling-note", @"Matches Retina with Windows DPI (150% DPI on Vista/Win7/Win8); applies on next sign-in or boot."));
+                    VIMLocalized(@"settings.graphics.windows-auto-scaling-note-200", @"Matches Retina scaling (up to 200%). Applies after sign-in or restart."):
+                    VIMLocalized(@"settings.graphics.windows-auto-scaling-note", @"Uses 150% Windows scaling on Retina displays. Applies after sign-in or restart."));
             NSTextField *autoScaleNote=VIMText(scaleNoteText,NO);
             autoScaleNote.font=[NSFont systemFontOfSize:11];
             NSView *autoScalePair=[NSView new];
@@ -1003,7 +1003,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         BOOL showMetalFX=metalFXSupported||[currentFilterPref isEqual:@"metalfx"]||[effectiveFilter isEqual:@"metalfx"]||[autoFilter isEqual:@"metalfx"];
         NSString *autoFilterTitle=[autoFilter isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
             ([autoFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):
-            ([autoFilter isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear")));
+            ([autoFilter isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0"):VIMLocalized(@"ui.linear", @"Linear")));
         [filter addItemWithTitle:[NSString stringWithFormat:VIMLocalized(@"settings.scaling-filter.auto", @"Automatic (%@)"),autoFilterTitle]];
         filter.lastItem.representedObject=@"auto";
         [filter addItemWithTitle:VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor")];
@@ -1014,12 +1014,12 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [filter addItemWithTitle:VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX")];
             filter.lastItem.representedObject=@"metalfx";
         }
-        [filter addItemWithTitle:VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)")];
+        [filter addItemWithTitle:VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0")];
         filter.lastItem.representedObject=@"fsr1";
         for(NSMenuItem *item in filter.itemArray)if([item.representedObject isEqual:currentFilterPref])[filter selectItem:item];
         filter.target=self;filter.action=@selector(scalingFilterChanged:);
         if(self.machine.windowsGuest) {
-            filter.toolTip=VIMLocalized(@"settings.scaling-filter.windows-auto-tooltip", @"Automatic selects Nearest Neighbor when Retina is off, MetalFX on Retina Vista/Win7/Win8 (150% DPI), and Linear on Retina Win8.1/Win10/Win11 (200% DPI).");
+            filter.toolTip=VIMLocalized(@"settings.scaling-filter.windows-auto-tooltip", @"Automatically chooses the best scaling filter for your display and Windows version.");
         }
         [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.scaling-filter", @"Scaling Filter:")],filter]];
 
@@ -1034,7 +1034,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [self.metalFXSharpnessValue.widthAnchor constraintEqualToConstant:44].active=YES;
             NSStackView *sliderRow=[NSStackView stackViewWithViews:@[self.metalFXSharpnessSlider,self.metalFXSharpnessValue]];
             sliderRow.spacing=8;sliderRow.alignment=NSLayoutAttributeCenterY;
-            NSTextField *sharpHelp=VIMText(VIMLocalized(@"settings.metalfx-sharpness.help", @"0% = smooth linear; 40% recommended for crisp ClearType text."),NO);
+            NSTextField *sharpHelp=VIMText(VIMLocalized(@"settings.metalfx-sharpness.help", @"40% recommended for crisp text."),NO);
             sharpHelp.font=[NSFont systemFontOfSize:11];
             [sharpHelp.widthAnchor constraintEqualToConstant:310].active=YES;
             NSStackView *sharpCol=VIMColumn(@[sliderRow,sharpHelp]);sharpCol.spacing=3;
@@ -1051,7 +1051,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             [self.fsrSharpnessValue.widthAnchor constraintEqualToConstant:44].active=YES;
             NSStackView *sliderRow=[NSStackView stackViewWithViews:@[self.fsrSharpnessSlider,self.fsrSharpnessValue]];
             sliderRow.spacing=8;sliderRow.alignment=NSLayoutAttributeCenterY;
-            NSTextField *sharpHelp=VIMText(VIMLocalized(@"settings.fsr-sharpness.help", @"0% = EASU only; higher values increase RCAS sharpening."),NO);
+            NSTextField *sharpHelp=VIMText(VIMLocalized(@"settings.fsr-sharpness.help", @"Higher values increase edge sharpening."),NO);
             sharpHelp.font=[NSFont systemFontOfSize:11];
             [sharpHelp.widthAnchor constraintEqualToConstant:310].active=YES;
             NSStackView *sharpCol=VIMColumn(@[sliderRow,sharpHelp]);sharpCol.spacing=3;
@@ -1090,7 +1090,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSString *currentBackend=[c[@"NeptuneBackend"] isEqual:@"d3dmetal"]?@"d3dmetal":@"dxmt";
             for(NSMenuItem *item in backendPopup.itemArray)if([item.representedObject isEqual:currentBackend])[backendPopup selectItem:item];
             backendPopup.target=self;backendPopup.action=@selector(neptuneBackendChanged:);
-            backendPopup.toolTip=VIMLocalized(@"settings.directx-backend.tooltip", @"Choose the host DirectX backend. DXMT Neptune is the default high-performance DirectX 9–11 backend; Apple D3DMetal is an optional Apple-supplied alternative on macOS 27+.");
+            backendPopup.toolTip=VIMLocalized(@"settings.directx-backend.tooltip", @"Choose the DirectX 9–11 graphics backend. Apple D3DMetal requires macOS 27+.");
 
             VIMD3DMetalValidationResult *d3dmStatus=[VIMD3DMetalManager validateConfiguredFramework];
             NSString *hintText=nil;
@@ -1098,7 +1098,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSColor *hintColor=NSColor.secondaryLabelColor;
             if([currentBackend isEqual:@"d3dmetal"]) {
                 if(d3dmStatus.valid) {
-                    hintText=[NSString stringWithFormat:VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready (macOS 27+)."),d3dmStatus.displayVersion];
+                    hintText=[NSString stringWithFormat:VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready."),d3dmStatus.displayVersion];
                     hintColor=NSColor.systemGreenColor;
                 } else {
                     hintText=VIMLocalized(@"settings.directx-backend.hint-missing", @"Not configured (requires D3DMetal 4.0b4+ on macOS 27+).");
@@ -1106,7 +1106,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                     hintColor=NSColor.systemOrangeColor;
                 }
             } else {
-                hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Default DirectX 9–11 backend.");
+                hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in DirectX 9–11 backend.");
             }
             NSTextField *backendHint=VIMText(hintText,NO);
             backendHint.font=[NSFont systemFontOfSize:11];
@@ -1160,8 +1160,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 :(maxVRAM<=2048
                     ?VIMLocalized(@"settings.vram.hint-vista", @"Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility.")
                     :(maxVRAM>=8192
-                        ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games.")
-                        :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed; takes effect after restart. 4 GB recommended for 3D games.")));
+                        ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed. 4–8 GB recommended for 3D games.")
+                        :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed. 4 GB recommended for 3D games.")));
             NSTextField *vramHint=VIMText(vramHintText,NO);
             vramHint.font=[NSFont systemFontOfSize:11];
             vramHint.textColor=NSColor.secondaryLabelColor;
@@ -1186,7 +1186,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         NSTextField *footer=VIMText(self.machine.windowsGuest?
-            VIMLocalized(@"settings.graphics.windows-footer", @"Display options apply immediately; DirectX Backend applies after restart."):
+            VIMLocalized(@"settings.graphics.windows-footer", @"Display changes apply immediately; DirectX Backend and Video Memory apply after restart."):
             VIMLocalized(@"vimmachinesettings.changes-apply-after-restart-the-scaling-filter-applies-immediately", @"Changes apply after restart. The scaling filter applies immediately."),NO);
         footer.font=[NSFont systemFontOfSize:11];
         NSStackView *column=VIMColumn(@[grid,footer]);column.spacing=self.machine.windowsGuest?10:14;
@@ -1293,7 +1293,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 actionEnabled=vmRunning&&agentConnected&&!installerRunning;
             }
         } else {
-            statusText=VIMLocalized(@"settings.network.modern-https.status.not-configured", @"Not configured (configured automatically by Guest Tools)");
+            statusText=VIMLocalized(@"settings.network.modern-https.status.not-configured", @"Not configured");
             iconName=@"info.circle";
             iconColor=NSColor.secondaryLabelColor;
             actionTitle=VIMLocalized(@"settings.network.modern-https.action.enable", @"Enable Modern HTTPS…");
@@ -1333,7 +1333,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         release.identifier=@"InputReleaseShortcut";release.target=self;release.action=@selector(inputPreferenceChanged:);
         [release selectItemAtIndex:[c[release.identifier] isEqual:@"command-option"]?1:0];
         NSButton *rawMouse=[self toggle:@"RelativeMouseRawInput" title:VIMLocalized(@"settings.input.relative-mouse-raw", @"Disable macOS pointer acceleration in Relative Mouse mode")];
-        NSTextField *rawMouseNote=VIMText(VIMLocalized(@"settings.input.relative-mouse-raw-description", @"Uses raw unaccelerated mouse input for 1:1 Windows feel and games. Trackpads continue using macOS gestures."),NO);
+        NSTextField *rawMouseNote=VIMText(VIMLocalized(@"settings.input.relative-mouse-raw-description", @"Provides 1:1 mouse movement for games. Trackpads keep macOS gestures."),NO);
         rawMouseNote.font=[NSFont systemFontOfSize:11];
         NSView *rawMouseBox=[NSView new];
         rawMouse.translatesAutoresizingMaskIntoConstraints=NO;
@@ -1481,8 +1481,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         return column;
     }
     if([category isEqual:kVIMSettingsCategoryBattery]) {
-        NSButton *passPower=[self toggle:@"PassPowerStatus" title:VIMLocalized(@"settings.battery.pass-power-status", @"Pass power status to VM")];
-        NSTextField *description=VIMText(VIMLocalized(@"settings.battery.description", @"Mirrors this Mac’s battery and AC status to the VM. Applies after restart."),NO);
+        NSButton *passPower=[self toggle:@"PassPowerStatus" title:VIMLocalized(@"settings.battery.pass-power-status", @"Share Mac power status")];
+        NSTextField *description=VIMText(VIMLocalized(@"settings.battery.description", @"Applies after restart."),NO);
         NSStackView *column=VIMColumn(@[passPower,description]);
         [description.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
         return column;
@@ -1512,13 +1512,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 
         NSString *tpmHintCopy=nil;
         if(!isUEFI||!winCaps.supportsTPM2) {
-            tpmHintCopy=VIMLocalized(@"settings.security.tpm-requires-uefi", @"Virtual TPM 2.0 requires 64-bit UEFI firmware.");
+            tpmHintCopy=VIMLocalized(@"settings.security.tpm-requires-uefi", @"Requires 64-bit UEFI firmware.");
         } else if(tpmLockedForWin11) {
-            tpmHintCopy=VIMLocalized(@"settings.security.tpm-required-win11", @"Required by Windows 11. Stored privately inside this virtual machine bundle (no macOS Keychain items).");
+            tpmHintCopy=VIMLocalized(@"settings.security.tpm-required-win11", @"Required by Windows 11.");
         } else if(running) {
-            tpmHintCopy=VIMLocalized(@"settings.security.tpm-stop-to-change", @"Shut down this virtual machine to change or reset the virtual TPM. Stored inside this VM bundle (no Keychain items).");
+            tpmHintCopy=VIMLocalized(@"settings.security.tpm-stop-to-change", @"Shut down to change or reset TPM.");
         } else {
-            tpmHintCopy=VIMLocalized(@"settings.security.tpm-bundle-note", @"Stored privately inside this virtual machine bundle (no macOS Keychain items). Applies on next start.");
+            tpmHintCopy=VIMLocalized(@"settings.security.tpm-bundle-note", @"Applies on next start.");
         }
         NSTextField *tpmHint=VIMText(tpmHintCopy,NO);
         tpmHint.font=[NSFont systemFontOfSize:11];
@@ -1528,7 +1528,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         if(tpmEffective||tpmInitialized) {
             NSString *tpmStatusText=tpmInitialized
                 ?VIMLocalized(@"settings.security.tpm-status.initialized", @"Initialized")
-                :VIMLocalized(@"settings.security.tpm-status.not-initialized", @"Not initialized (creates on next start)");
+                :VIMLocalized(@"settings.security.tpm-status.not-initialized", @"Initializes on next start");
             NSImageView *tpmStatusIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:tpmInitialized?@"checkmark.circle.fill":@"info.circle" accessibilityDescription:nil]];
             tpmStatusIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium];
             tpmStatusIcon.contentTintColor=tpmInitialized?NSColor.systemGreenColor:NSColor.secondaryLabelColor;
@@ -1546,8 +1546,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSButton *resetTPM=[self button:VIMLocalized(@"settings.security.reset-tpm.button", @"Reset TPM…") action:@selector(resetTPMStateAction:)];
             resetTPM.enabled=!busy&&tpmInitialized;
             if(running)resetTPM.toolTip=VIMLocalized(@"settings.security.reset-tpm.tooltip-running", @"Shut down this virtual machine before resetting the virtual TPM.");
-            else if(!tpmInitialized)resetTPM.toolTip=VIMLocalized(@"settings.security.reset-tpm.tooltip-empty", @"No virtual TPM state is stored yet.");
-            else resetTPM.toolTip=VIMLocalized(@"settings.security.reset-tpm.tooltip", @"Erase stored virtual TPM 2.0 keys and NVRAM state.");
+            else if(!tpmInitialized)resetTPM.toolTip=VIMLocalized(@"settings.security.reset-tpm.tooltip-empty", @"No TPM data stored yet.");
+            else resetTPM.toolTip=VIMLocalized(@"settings.security.reset-tpm.tooltip", @"Erase stored TPM keys and data.");
 
             [tpmControls addObject:tpmStatusRow];
             [tpmControls addObject:resetTPM];
@@ -1573,7 +1573,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [sbIcon.heightAnchor constraintEqualToConstant:16].active=YES;
         NSTextField *sbStatus=VIMText(isUEFI
             ?VIMLocalized(@"settings.security.secure-boot.supported-off", @"Supported (Off)")
-            :VIMLocalized(@"settings.security.secure-boot.unavailable-bios", @"Unavailable (requires UEFI firmware)"),NO);
+            :VIMLocalized(@"settings.security.secure-boot.unavailable-bios", @"Unavailable"),NO);
         sbStatus.font=[NSFont systemFontOfSize:12];
         sbStatus.textColor=NSColor.labelColor;
         NSStackView *sbStatusRow=[NSStackView stackViewWithViews:@[sbIcon,sbStatus]];
@@ -1581,8 +1581,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         sbStatusRow.alignment=NSLayoutAttributeCenterY;
         sbStatusRow.spacing=6;
         NSTextField *sbNote=VIMText(isUEFI
-            ?VIMLocalized(@"settings.security.secure-boot.note", @"UEFI Secure Boot is supported so Windows 11 installs normally, and stays off by default so Virtual Aero Glass’s self-signed GPU and Shared Folders drivers can load.")
-            :VIMLocalized(@"settings.security.secure-boot.bios-note", @"UEFI Secure Boot is only available for virtual machines configured with 64-bit UEFI firmware."),NO);
+            ?VIMLocalized(@"settings.security.secure-boot.note", @"Kept off so Virtual Aero Glass drivers can load.")
+            :VIMLocalized(@"settings.security.secure-boot.bios-note", @"Requires 64-bit UEFI firmware."),NO);
         sbNote.font=[NSFont systemFontOfSize:11.5];
         NSStackView *sbSection=VIMColumn(@[sbTitle,sbStatusRow,sbNote]);
         sbSection.spacing=6;
@@ -1791,8 +1791,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
     VIMAlignFormBaselines(grid);
     NSTextField *note=VIMText(self.machine.windowsGuest?
-        VIMLocalized(@"settings.disk.resize-note-windows", @"Virtual disks can only be enlarged (up to 2048 GB). After resizing, start Windows and use Disk Management (diskmgmt.msc) to extend the partition into the added space."):
-        VIMLocalized(@"settings.disk.resize-note-generic", @"Virtual disks can only be enlarged (up to 2048 GB). After resizing, expand the partition inside the virtual machine to use the added space."),NO);
+        VIMLocalized(@"settings.disk.resize-note-windows", @"Disks can only be enlarged (up to 2048 GB). Afterward, extend the partition in Windows Disk Management (diskmgmt.msc)."):
+        VIMLocalized(@"settings.disk.resize-note-generic", @"Disks can only be enlarged (up to 2048 GB). Afterward, expand the partition inside the virtual machine."),NO);
     [note.widthAnchor constraintEqualToConstant:360].active=YES;
     VIMConfigurationSheet *sheet=[[VIMConfigurationSheet alloc] initWithTitle:VIMLocalized(@"settings.disk.resize-title", @"Resize Virtual Disk") content:VIMColumn(@[grid,note])];
     __block NSUInteger requestedGiB=0;
@@ -2001,8 +2001,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     titleRow.alignment=NSLayoutAttributeCenterY;titleRow.spacing=8;
 
     NSTextField *descLabel=VIMText(willUseVirtioFS
-        ?VIMLocalized(@"settings.windows-shared-folders-description-virtiofs", @"Folders added here appear as drive Z: in Windows. You can also drag files directly onto the virtual machine window.")
-        :VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."),NO);
+        ?VIMLocalized(@"settings.windows-shared-folders-description-virtiofs", @"Folders added here appear as drive Z: in Windows. You can also drag files onto the window.")
+        :VIMLocalized(@"settings.windows-shared-folders-description", @"Folders added here appear as drive Z: in Windows (requires Guest Tools). You can also drag files onto the window."),NO);
     descLabel.font=[NSFont systemFontOfSize:12];
 
     // 2. Shared Folder Mode selector + concise note
@@ -2053,8 +2053,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [warnIcon.widthAnchor constraintEqualToConstant:16].active=YES;
         [warnIcon.heightAnchor constraintEqualToConstant:16].active=YES;
         NSString *warnCopy=![networkMode isEqual:@"shared"]?
-            VIMLocalized(@"settings.sharing.requires-shared-network", @"Drive Z: shared folders and WebDAV drag-and-drop require Shared Network (10.0.2.2). Switch to Shared Network in Hardware → Network to use drive Z:; drag-and-drop will fall back to serial transfer."):
-            VIMLocalized(@"settings.sharing.network-disconnected", @"This virtual machine’s network is disconnected. Connect Shared Network (10.0.2.2) in Hardware → Network to mount drive Z: and use WebDAV drag-and-drop.");
+            VIMLocalized(@"settings.sharing.requires-shared-network", @"Shared folders require Shared Network. Switch to Shared Network in Hardware → Network."):
+            VIMLocalized(@"settings.sharing.network-disconnected", @"Network is disconnected. Connect Shared Network in Hardware → Network to use shared folders.");
         NSTextField *warnLabel=VIMText(warnCopy,NO);
         warnLabel.font=[NSFont systemFontOfSize:11.5];
         warnLabel.textColor=NSColor.labelColor;

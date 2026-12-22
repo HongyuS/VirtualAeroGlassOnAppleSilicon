@@ -168,7 +168,7 @@ extern void VIMRecordSettingRule(NSString *key);
 
 static int ConfigurationLock(NSURL *package,NSError **error) {
     if (!RegularDirectory(package) || !RegularDirectory([package URLByAppendingPathComponent:@"State"])) {
-        Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This Mac’s State folder is missing or is not a regular folder."));
+        Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This virtual machine’s State folder is missing or is not a regular folder."));
         return -1;
     }
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
@@ -451,7 +451,7 @@ static NSDictionary *ValidatedPackage(NSURL *URL, NSData *data, NSError **error)
     }
     if(!SettingsValid(c)) { Fail(error,VIMLocalized(@"ui.this-mac-has-invalid-memory-processor-or-network-settings", @"This Mac has invalid memory, processor or network settings."));return nil; }
     NSDictionary *state=[NSFileManager.defaultManager attributesOfItemAtPath:[URL URLByAppendingPathComponent:@"State"].path error:error];
-    if(![state[NSFileType] isEqual:NSFileTypeDirectory]){Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This Mac’s State folder is missing or is not a regular folder."));return nil;}
+    if(![state[NSFileType] isEqual:NSFileTypeDirectory]){Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This virtual machine’s State folder is missing or is not a regular folder."));return nil;}
     return c;
 }
 
@@ -1182,7 +1182,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
 - (BOOL)resetTPMState:(NSError **)error {
     if(error)*error=nil;
     if(!RegularDirectory(self.URL)||!RegularDirectory([self.URL URLByAppendingPathComponent:@"State"])) {
-        return Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This Mac’s State folder is missing or is not a regular folder."));
+        return Fail(error,VIMLocalized(@"ui.this-mac-s-state-folder-is-missing-or-is-not-a-regular", @"This virtual machine’s State folder is missing or is not a regular folder."));
     }
     NSURL *lockURL=[self.URL URLByAppendingPathComponent:@"State/Session.lock"];
     int sessionFD=open(lockURL.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);

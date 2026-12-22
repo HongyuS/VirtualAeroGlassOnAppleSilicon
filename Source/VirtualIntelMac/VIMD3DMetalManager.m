@@ -816,7 +816,7 @@ static void VIMD3DMetalPostConfigurationChanged(void) {
         if (!hasShort && !hasBundle) {
             result.failureReason = VIMLocalized(@"d3dmetal.error.missing-version", @"Could not read version information from D3DMetal.framework/Resources/Info.plist. Native ARM64 D3DMetal 4.0 beta 4 or newer is required.");
         } else {
-            result.failureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.version-too-old", @"Detected D3DMetal %@. Native ARM64 D3DMetal 4.0 beta 4 or newer is required (4.0 beta 3 and older are incompatible)."), verLabel];
+            result.failureReason = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.error.version-too-old", @"Detected D3DMetal %@. Native ARM64 D3DMetal 4.0 beta 4 or newer is required."), verLabel];
         }
         return result;
     }
@@ -1404,7 +1404,7 @@ static NSString *VIMD3DMetalFormatFeatureLevel(uint32_t fl) {
         VIMD3DMetalSelfTestResult *failed = [VIMD3DMetalSelfTestResult new];
         failed.frameworkPath = validation.frameworkPath;
         failed.frameworkVersion = validation.displayVersion;
-        failed.errorMessage = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.selftest.crashed", @"The isolated D3DMetal self-test crashed with signal %d. This framework is incompatible with this macOS version."), out.exitCode];
+        failed.errorMessage = [NSString stringWithFormat:VIMLocalized(@"d3dmetal.selftest.crashed", @"D3DMetal self-test crashed (signal %d). This framework may be incompatible with this macOS version."), out.exitCode];
         return failed;
     }
 

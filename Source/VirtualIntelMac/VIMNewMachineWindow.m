@@ -1292,11 +1292,11 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         NSStackView *cpu=[NSStackView stackViewWithViews:@[self.cpuSlider,self.cpuField,[NSTextField labelWithString:VIMLocalized(@"ui.cores", @"cores")]]];cpu.spacing=8;cpu.alignment=NSLayoutAttributeCenterY;
         self.storageInfoButton=[[VIMCardInfoButton alloc] initWithFrame:NSZeroRect];
         self.storageInfoButton.target=self;self.storageInfoButton.action=@selector(showStorageInfo:);
-        self.storageInfoButton.toolTip=VIMLocalized(@"creation.windows-storage-note", @"The virtual disk expands dynamically as files are written and can be enlarged later in Settings.");
+        self.storageInfoButton.toolTip=VIMLocalized(@"creation.windows-storage-note", @"Grows as needed; can be enlarged later in Settings.");
         self.storageInfoButton.accessibilityLabel=VIMLocalized(@"creation.info.tooltip", @"View details");
         [self.storageInfoButton.widthAnchor constraintEqualToConstant:18].active=YES;
         [self.storageInfoButton.heightAnchor constraintEqualToConstant:18].active=YES;
-        self.diskField.toolTip=VIMLocalized(@"creation.windows-storage-note", @"The virtual disk expands dynamically as files are written and can be enlarged later in Settings.");
+        self.diskField.toolTip=VIMLocalized(@"creation.windows-storage-note", @"Grows as needed; can be enlarged later in Settings.");
         NSStackView *disk=[NSStackView stackViewWithViews:@[self.diskField,[NSTextField labelWithString:@"GB"],self.storageInfoButton]];disk.spacing=8;disk.alignment=NSLayoutAttributeCenterY;
 
         NSGridView *essentialsForm=[NSGridView gridViewWithViews:@[
@@ -1440,7 +1440,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 
         self.windowsTPMCheckbox=[NSButton checkboxWithTitle:VIMLocalized(@"creation.windows-tpm-short", @"Virtual TPM 2.0") target:self action:@selector(windowsOptionsChanged:)];
         self.windowsTPMCheckbox.state=NSControlStateValueOff;
-        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.tooltip", @"Attach a virtual TPM 2.0 security chip stored privately inside the virtual machine bundle.");
+        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.tooltip", @"Enable a virtual TPM 2.0 security chip.");
 
         self.windowsVRAMPopup=[NSPopUpButton new];
         self.windowsVRAMPopup.autoenablesItems=NO;
@@ -1954,7 +1954,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     }
     [self.guestInfoPopover close];
     [self.otherSystemsPopover close];
-    NSTextField *body=AssistantText(VIMLocalized(@"creation.windows-storage-note", @"The virtual disk expands dynamically as files are written and can be enlarged later in Settings."),12.5,NSFontWeightRegular);
+    NSTextField *body=AssistantText(VIMLocalized(@"creation.windows-storage-note", @"Grows as needed; can be enlarged later in Settings."),12.5,NSFontWeightRegular);
     body.preferredMaxLayoutWidth=260;
     body.translatesAutoresizingMaskIntoConstraints=NO;
     NSView *container=[[NSView alloc] initWithFrame:NSMakeRect(0,0,288,64)];
@@ -2211,46 +2211,46 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 - (NSDictionary<NSString *, NSString *> *)guestInfoDetailsForGuest:(NSString *)guest {
     NSDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *catalog=@{
         @"winxp": @{
-            @"summary": VIMLocalized(@"creation.info.winxp.summary", @"Classic 32-bit Windows XP (SP3 recommended). Suitable for legacy apps and basic desktop use; 3D acceleration is not yet supported."),
-            @"graphics": VIMLocalized(@"creation.info.winxp.graphics", @"2D XDDM (no 3D acceleration yet)"),
+            @"summary": VIMLocalized(@"creation.info.winxp.summary", @"32-bit Windows XP (SP3 recommended) for legacy apps and basic desktop use."),
+            @"graphics": VIMLocalized(@"creation.info.winxp.graphics", @"2D graphics (no 3D acceleration)"),
             @"display": VIMLocalized(@"creation.info.winxp.display", @"Standard 1x (96 DPI) · 60 Hz"),
             @"firmware": VIMLocalized(@"creation.firmware.bios", @"BIOS"),
         },
         @"vista": @{
-            @"summary": VIMLocalized(@"creation.info.vista.summary", @"Classic Windows Vista SP2 (x64 or x86) with Aero Glass desktop, WDDM 1.0 3D acceleration, and DirectX 9–11 via Microsoft Platform Update."),
+            @"summary": VIMLocalized(@"creation.info.vista.summary", @"Windows Vista SP2 (x64 or x86) with Aero Glass and DirectX 9–11."),
             @"graphics": VIMLocalized(@"creation.info.vista.graphics", @"WDDM 1.0 · D3D9–11 (Metal 3)"),
             @"display": VIMLocalized(@"creation.info.vista.display", @"1x default (optional 150% Retina + MetalFX · 60 Hz)"),
             @"firmware": VIMLocalized(@"creation.firmware.bios", @"BIOS"),
         },
         @"win7": @{
             @"badge": VIMLocalized(@"creation.badge.recommended", @"Recommended"),
-            @"summary": VIMLocalized(@"creation.info.win7.summary", @"Best choice for classic Windows apps, Aero Glass desktop, and DirectX 9–11 compatibility (SP1 x64 or x86)."),
+            @"summary": VIMLocalized(@"creation.info.win7.summary", @"Ideal for classic apps, Aero Glass, and DirectX 9–11 games (SP1 x64 or x86)."),
             @"graphics": VIMLocalized(@"creation.info.win7.graphics", @"WDDM 1.1 · D3D9–11 (Metal 3)"),
             @"display": VIMLocalized(@"creation.info.win7.display", @"1x default (optional 150% Retina + MetalFX · 60 Hz)"),
             @"firmware": VIMLocalized(@"creation.firmware.bios", @"BIOS"),
         },
         @"win8": @{
-            @"summary": VIMLocalized(@"creation.info.win8.summary", @"Supports x64 and x86 with hardware-accelerated D3D9–11 and USB 3.0. Choose Windows 8.1 for native 200% Retina scaling."),
+            @"summary": VIMLocalized(@"creation.info.win8.summary", @"Windows 8 (x64 or x86) with DirectX 9–11 and USB 3.0. Use Windows 8.1 for 200% Retina."),
             @"graphics": VIMLocalized(@"creation.info.win8.graphics", @"WDDM 1.2 · D3D9–11 (Metal 3)"),
             @"display": VIMLocalized(@"creation.info.win8.display", @"1x default (optional 150% Retina · Adaptive Hz)"),
             @"firmware": VIMLocalized(@"creation.firmware.uefi-or-bios", @"UEFI (recommended) or BIOS"),
         },
         @"win81": @{
-            @"summary": VIMLocalized(@"creation.info.win81.summary", @"Lightweight modern-era Windows (x64 and x86) with full D3D9–11 acceleration and crisp native 200% Retina scaling out of the box."),
+            @"summary": VIMLocalized(@"creation.info.win81.summary", @"Lightweight Windows (x64 or x86) with DirectX 9–11 and native 200% Retina."),
             @"graphics": VIMLocalized(@"creation.info.win81.graphics", @"WDDM 1.3 · D3D9–11 (Metal 3)"),
             @"display": VIMLocalized(@"creation.info.win81.display", @"200% Retina on by default · Adaptive Hz"),
             @"firmware": VIMLocalized(@"creation.firmware.uefi-or-bios", @"UEFI (recommended) or BIOS"),
         },
         @"win10": @{
             @"badge": VIMLocalized(@"creation.badge.recommended", @"Recommended"),
-            @"summary": VIMLocalized(@"creation.info.win10.summary", @"Best choice for modern apps and games (1507–22H2, x64 and x86), with native 200% Retina, adaptive refresh rate, and D3D9–11 acceleration."),
+            @"summary": VIMLocalized(@"creation.info.win10.summary", @"Great for modern apps and games (1507–22H2, x64 or x86)."),
             @"graphics": VIMLocalized(@"creation.info.win10.graphics", @"WDDM 2.0/2.2 · D3D9–11 (Metal 3)"),
             @"display": VIMLocalized(@"creation.info.win10.display", @"200% Retina on by default · Adaptive Hz"),
             @"firmware": VIMLocalized(@"creation.firmware.uefi-or-bios", @"UEFI (recommended) or BIOS"),
         },
         @"win11": @{
             @"badge": VIMLocalized(@"creation.badge.recommended", @"Recommended"),
-            @"summary": VIMLocalized(@"creation.info.win11.summary", @"Latest Windows release (24H2/26H2 x64) with UEFI, virtual TPM 2.0, native 200% Retina, adaptive refresh rate, and D3D9–11 acceleration."),
+            @"summary": VIMLocalized(@"creation.info.win11.summary", @"Latest Windows release (24H2/26H2 x64)."),
             @"graphics": VIMLocalized(@"creation.info.win11.graphics", @"WDDM 2.2 · D3D9–11 (Metal 3)"),
             @"display": VIMLocalized(@"creation.info.win11.display", @"200% Retina on by default · Adaptive Hz"),
             @"firmware": VIMLocalized(@"creation.info.win11.firmware", @"UEFI + Virtual TPM 2.0"),
@@ -2647,7 +2647,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if(self.installer) {
         return [NSString stringWithFormat:VIMLocalized(@"creation.iso-selected", @"ISO: %@"),self.installer.lastPathComponent];
     }
-    return VIMLocalized(@"creation.windows-iso-hint-drag", @"Don’t have an ISO ready? You can create the virtual machine first and attach an ISO later.");
+    return VIMLocalized(@"creation.windows-iso-hint-drag", @"You can also attach an ISO after creating the virtual machine.");
 }
 - (nullable NSDictionary<NSString *, id> *)selectedWindowsEdition {
     NSArray *editions=[self.inspectedWindowsISO[@"Editions"] isKindOfClass:NSArray.class]?self.inspectedWindowsISO[@"Editions"]:nil;
@@ -3121,7 +3121,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         self.windowsTPMCheckbox.state=NSControlStateValueOn;
         self.windowsTPMCheckbox.enabled=NO;
         self.windowsTPMCheckbox.title=VIMLocalized(@"creation.windows-tpm-required", @"Virtual TPM 2.0 (Required)");
-        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.required-win11-tooltip", @"Required by Windows 11. Stored privately inside the virtual machine bundle (no Keychain items).");
+        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.required-win11-tooltip", @"Required by Windows 11.");
     } else if(!uefiOn) {
         self.windowsTPMCheckbox.state=NSControlStateValueOff;
         self.windowsTPMCheckbox.enabled=NO;
@@ -3130,7 +3130,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     } else {
         self.windowsTPMCheckbox.enabled=!self.creating;
         self.windowsTPMCheckbox.title=VIMLocalized(@"creation.windows-tpm-short", @"Virtual TPM 2.0");
-        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.tooltip", @"Attach a virtual TPM 2.0 security chip stored privately inside the virtual machine bundle.");
+        self.windowsTPMCheckbox.toolTip=VIMLocalized(@"creation.tpm.tooltip", @"Enable a virtual TPM 2.0 security chip.");
     }
     if(windows)[self syncWindowsVRAMControlForGuest:guest seed:seed];
 

@@ -80,13 +80,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Changing libraries does not move existing virtual machines. Setups already in progress keep their original location."
+            "value" : "Changing libraries does not move existing virtual machines."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "切换虚拟机库不会移动现有虚拟机。正在进行的设置会继续使用原位置。"
+            "value" : "切换虚拟机库不会移动现有虚拟机。"
           }
         }
       }
@@ -4928,7 +4928,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "没有更多可是解耦方案模糊空间"
+            "value" : "没有更多可释放的空间"
           }
         }
       }
@@ -10842,13 +10842,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Run Windows 7 or Windows Vista in its own window."
+            "value" : "Run Windows in its own window."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在独立窗口中运行Windows 7或Windows Vista。"
+            "value" : "在独立窗口中运行Windows。"
           }
         }
       }
@@ -14595,13 +14595,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting). You can also run tools\\InstallTools.bat as Administrator."
+            "value" : "Open the Virtual Aero Glass Tools drive in Windows Explorer and run Setup.exe to install graphics drivers and integration tools."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请在Windows资源管理器中打开Virtual Aero Glass Tools光驱并运行Setup.exe，以安装WDDM显卡驱动、证书及宿客协同功能（剪贴板、共享文件夹、IP上报）。也可选择以管理员身份运行tools\\InstallTools.bat。"
+            "value" : "请在Windows资源管理器中打开Virtual Aero Glass Tools光驱并运行Setup.exe，以安装显卡驱动和集成工具。"
           }
         }
       }
@@ -14612,13 +14612,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VirtualAeroGlassTools.iso was not found in the application runtime."
+            "value" : "Guest Tools disc image is missing from this app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在应用运行时目录中未找到VirtualAeroGlassTools.iso。"
+            "value" : "此应用缺少客户机工具光盘映像。"
           }
         }
       }
@@ -18087,13 +18087,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Strict 80-bit x87 precision."
+            "value" : "Full 80-bit precision for compatibility."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "严格80位x87精度。"
+            "value" : "完整80位精度，兼容性最佳。"
           }
         }
       }
@@ -18104,13 +18104,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hybrid 53-bit x87 balancing speed and accuracy."
+            "value" : "Balances speed and precision."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "混合53位x87，兼顾速度与精度。"
+            "value" : "兼顾速度与精度。"
           }
         }
       }
@@ -18121,13 +18121,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "64-bit x87 with loop coalescing for top speed."
+            "value" : "Fastest performance using 64-bit math."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "64位x87与循环合并，优先最高性能。"
+            "value" : "优先性能，使用64位浮点运算。"
           }
         }
       }
@@ -18172,13 +18172,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Selects x87 floating-point precision and optimization level for Hybrid Hypervisor. Changes apply after restart."
+            "value" : "Controls x87 floating-point precision. Applies after restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择融合式硬件加速虚拟化的x87浮点精度与优化级别。更改将在重新启动后生效。"
+            "value" : "控制x87浮点精度，重启后生效。"
           }
         }
       }
@@ -19747,13 +19747,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Folders added here are mounted automatically as drive Z: inside Windows when Guest Tools are installed. You can also drag and drop files or folders directly onto the virtual machine window to copy them to the Windows Desktop."
+            "value" : "Folders added here appear as drive Z: in Windows (requires Guest Tools). You can also drag files onto the window."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "安装客户机工具后，添加到此处的文件夹会自动挂载为Windows中的Z: 盘。你也可以直接将文件或文件夹拖放到虚拟机窗口中，将其拷贝到Windows桌面。"
+            "value" : "添加到此处的文件夹会在Windows中显示为Z:盘（需要客户机工具）。也可以直接拖放文件到窗口。"
           }
         }
       }
@@ -22392,7 +22392,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This Mac’s State folder is missing or is not a regular folder."
+            "value" : "This virtual machine’s State folder is missing or is not a regular folder."
           }
         },
         "zh-Hans" : {
@@ -22998,13 +22998,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The following virtual machines must shut down cleanly before Virtual Aero Glass can replace itself and restart:\n\n%@"
+            "value" : "Shut down these virtual machines before installing the update:\n\n%@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在Virtual Aero Glass替换自身并重启前，必须先优雅关闭以下运行中的虚拟机：\n\n%@"
+            "value" : "安装更新前，请先关闭以下运行中的虚拟机：\n\n%@"
           }
         }
       }
@@ -23417,7 +23417,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在等待虚拟机优雅关机…"
+            "value" : "正在关闭运行中的虚拟机…"
           }
         }
       }
@@ -25904,13 +25904,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Pass power status to VM"
+            "value" : "Share Mac power status"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将宿主机电池状态透传到虚拟机"
+            "value" : "同步Mac电源与电池状态"
           }
         }
       }
@@ -25921,13 +25921,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mirrors this Mac’s battery and AC status to the VM. Applies after restart."
+            "value" : "Applies after restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将Mac电池与电源状态同步给虚拟机，重启后生效。"
+            "value" : "重启后生效。"
           }
         }
       }
@@ -26242,13 +26242,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Detected D3DMetal %@. Native ARM64 D3DMetal 4.0 beta 4 or newer is required (4.0 beta 3 and older are incompatible)."
+            "value" : "Detected D3DMetal %@. Native ARM64 D3DMetal 4.0 beta 4 or newer is required."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "检测到D3DMetal %@。需要原生ARM64版D3DMetal 4.0 beta 4或更高版本（4.0 beta 3及更早版本不兼容）。"
+            "value" : "检测到D3DMetal %@，需要原生ARM64版D3DMetal 4.0 beta 4或更高版本。"
           }
         }
       }
@@ -26274,13 +26274,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@\n\nOpen D3DMetal Setup to configure Apple D3DMetal 4.0 beta 4 or newer (native ARM64), or continue starting this virtual machine with the built-in DXMT backend."
+            "value" : "%@\n\nOpen D3DMetal Setup to configure it, or continue with built-in DXMT."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@\n\n可打开D3DMetal设置以配置原生ARM64版Apple D3DMetal 4.0 beta 4或更高版本，或使用内置DXMT后端继续启动此虚拟机。"
+            "value" : "%@\n\n可打开D3DMetal设置进行配置，或改用内置DXMT继续启动。"
           }
         }
       }
@@ -26354,13 +26354,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The isolated D3DMetal self-test crashed with signal %d. This framework is incompatible with this macOS version."
+            "value" : "D3DMetal self-test crashed (signal %d). This framework may be incompatible with this macOS version."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "隔离的D3DMetal自检因信号%d崩溃。此框架与当前macOS版本不兼容。"
+            "value" : "D3DMetal自检崩溃（信号%d），此框架可能与当前macOS版本不兼容。"
           }
         }
       }
@@ -26514,13 +26514,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Copy to Application Support"
+            "value" : "Copy into App"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "复制到Application Support"
+            "value" : "复制到应用内"
           }
         }
       }
@@ -26562,13 +26562,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Validated %lu/5 native ARM64 binaries (macOS %@+).\n%@\n\nCopy into Virtual Aero Glass’s Application Support folder so it stays available even if the original location moves, or reference it in place."
+            "value" : "Verified %lu/5 ARM64 binaries (macOS %@+).\n%@\n\nCopy into Virtual Aero Glass so it stays available if the original moves, or use it in place."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已验证%lu/5个原生ARM64二进制（需要macOS %@+）。\n%@\n\n可复制到Virtual Aero Glass的Application Support文件夹以防原路径移动，或直接原地引用。"
+            "value" : "已验证%lu/5个ARM64二进制文件（macOS %@+）。\n%@\n\n可复制到Virtual Aero Glass内以防原路径变动，或直接原地引用。"
           }
         }
       }
@@ -26626,13 +26626,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Copying D3DMetal.framework into Application Support…"
+            "value" : "Copying D3DMetal.framework…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在将D3DMetal.framework复制到Application Support…"
+            "value" : "正在复制D3DMetal.framework…"
           }
         }
       }
@@ -26642,13 +26642,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mounting DMG read-only, validating ARM64 slices, and importing…"
+            "value" : "Importing D3DMetal.framework…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在只读挂载DMG、校验ARM64架构并导入…"
+            "value" : "正在导入D3DMetal.framework…"
           }
         }
       }
@@ -26658,13 +26658,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Running isolated ARM64 D3DMetal self-test…"
+            "value" : "Running D3DMetal self-test…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在运行隔离的ARM64 D3DMetal自检…"
+            "value" : "正在运行D3DMetal自检…"
           }
         }
       }
@@ -26771,13 +26771,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import DMG…"
+            "value" : "Download Apple’s D3DMetal 4.0 beta 4+ DMG and click Import DMG…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请下载Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本DMG，然后点击“导入DMG…”。"
+            "value" : "请下载Apple D3DMetal 4.0 beta 4+ DMG，然后点击“导入DMG…”。"
           }
         }
       }
@@ -26803,13 +26803,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No local D3DMetal.framework was found in standard paths. Download Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer DMG and click Import DMG…"
+            "value" : "No local D3DMetal.framework was found. Download Apple’s D3DMetal 4.0 beta 4+ DMG and click Import DMG…"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未在常见路径找到本地D3DMetal.framework。请下载Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本DMG，然后点击“导入DMG…”。"
+            "value" : "未找到本地D3DMetal.framework。请下载Apple D3DMetal 4.0 beta 4+ DMG，然后点击“导入DMG…”。"
           }
         }
       }
@@ -26951,13 +26951,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Built-in DXMT Neptune is the default high-performance DirectX 9–11 backend. Apple D3DMetal 4.0b4+ is an optional Apple-supplied alternative backend for compatibility and testing on macOS 27+."
+            "value" : "Optional Apple DirectX backend for macOS 27+."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "内置DXMT Neptune是默认的高性能DirectX 9–11后端；Apple D3DMetal 4.0b4+是可选的Apple官方替代后端，用于在macOS 27+上进行兼容性测试。"
+            "value" : "适用于macOS 27+的可选Apple DirectX后端。"
           }
         }
       }
@@ -27002,13 +27002,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Requires native ARM64 D3DMetal 4.0 beta 4 or later (4.0 beta 3 and older are x86_64-only). Supplied directly by you under Apple’s license and never bundled."
+            "value" : "Requires native ARM64 D3DMetal 4.0 beta 4 or later, provided separately by you under Apple’s license."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要原生ARM64版D3DMetal 4.0 beta 4及以上（4.0 beta 3及更旧版本仅支持x86_64）。由你按Apple许可自行提供，应用不内置也不分发。"
+            "value" : "需要原生ARM64版D3DMetal 4.0 beta 4或更高版本，须由你按Apple许可自行提供。"
           }
         }
       }
@@ -27100,13 +27100,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Select Apple’s Evaluation environment for Windows games 4.0 beta 4 or newer (.dmg). The disk image will be mounted read-only, validated, copied into Application Support, and detached immediately."
+            "value" : "Choose Apple’s D3DMetal 4.0 beta 4 or newer disk image (.dmg) to import."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择Apple的Evaluation environment for Windows games 4.0 beta 4或更高版本(.dmg)。磁盘映像将以只读方式挂载、校验、复制到Application Support并立即卸载。"
+            "value" : "选择要导入的Apple D3DMetal 4.0 beta 4或更高版本磁盘映像（.dmg）。"
           }
         }
       }
@@ -27132,13 +27132,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This clears the saved external D3DMetal.framework path from Virtual Aero Glass. The external framework on disk will not be deleted."
+            "value" : "Removes the D3DMetal.framework reference from Virtual Aero Glass. The original file will not be deleted."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此操作仅清除Virtual Aero Glass中保存的外部D3DMetal.framework路径，不会删除磁盘上的外部框架。"
+            "value" : "仅移除Virtual Aero Glass中的引用，不会删除磁盘上的原文件。"
           }
         }
       }
@@ -27148,13 +27148,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This deletes Virtual Aero Glass’s user-imported copy of D3DMetal.framework from Application Support and resets the saved path. External installations such as CrossOver are never modified."
+            "value" : "Removes the imported copy of D3DMetal.framework from Virtual Aero Glass. External apps such as CrossOver are not affected."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此操作将删除Application Support中由用户导入的D3DMetal.framework副本并清除已保存路径，不会影响CrossOver等外部安装。"
+            "value" : "将删除Virtual Aero Glass中导入的D3DMetal.framework副本，不会影响CrossOver等外部应用。"
           }
         }
       }
@@ -27316,13 +27316,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Requires native ARM64 (5/5)"
+            "value" : "Requires ARM64"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要原生ARM64（5/5）"
+            "value" : "需要ARM64"
           }
         }
       }
@@ -27373,7 +27373,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要macOS %@+（当前 %@）"
+            "value" : "需要macOS %@+（当前%@）"
           }
         }
       }
@@ -27435,13 +27435,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Requires compatible 4.0b4+ framework"
+            "value" : "Requires compatible framework"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要兼容的4.0b4+ 框架"
+            "value" : "需要兼容框架"
           }
         }
       }
@@ -27765,13 +27765,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Default DirectX 9–11 backend."
+            "value" : "Built-in DirectX 9–11 backend."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认DirectX 9–11后端。"
+            "value" : "内置DirectX 9–11后端。"
           }
         }
       }
@@ -27799,13 +27799,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "D3DMetal %@ ready (macOS 27+)."
+            "value" : "D3DMetal %@ ready."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "D3DMetal %@已就绪（macOS 27+）。"
+            "value" : "D3DMetal %@已就绪。"
           }
         }
       }
@@ -27884,13 +27884,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose the host DirectX backend. DXMT Neptune is the default high-performance DirectX 9–11 backend; Apple D3DMetal is an optional Apple-supplied alternative on macOS 27+."
+            "value" : "Choose the DirectX 9–11 graphics backend. Apple D3DMetal requires macOS 27+."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择宿主机DirectX后端。DXMT Neptune为默认高性能DirectX 9–11后端；Apple D3DMetal为macOS 27+上的可选Apple官方替代后端。"
+            "value" : "选择DirectX 9–11图形后端。Apple D3DMetal需要macOS 27+。"
           }
         }
       }
@@ -28105,13 +28105,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Restoring an earlier snapshot makes it the parent for new snapshots, letting you branch and compare states."
+            "value" : "Restore any snapshot to return to that state or branch from it."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "恢复较早的快照会将其设为后续新快照的父节点，便于创建分支并对比状态。"
+            "value" : "可恢复任意快照以回到该状态或从此创建分支。"
           }
         }
       }
@@ -28224,13 +28224,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This snapshot will be permanently deleted. Child snapshots will be preserved and re-attached to its parent."
+            "value" : "This snapshot will be permanently deleted. Child snapshots will be kept."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此快照将被永久删除。其子快照将被保留并重新挂接到上级父快照。"
+            "value" : "此快照将被永久删除，子快照将被保留。"
           }
         }
       }
@@ -28360,13 +28360,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No snapshots yet. Take a snapshot to save the current disk and firmware state, or branch from any earlier snapshot."
+            "value" : "No snapshots yet. Take a snapshot to save the current state."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂无快照。拍摄快照可保存当前的磁盘与固件状态，也可从任意较早快照创建分支。"
+            "value" : "暂无快照。拍摄快照可保存当前状态。"
           }
         }
       }
@@ -28717,13 +28717,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Using a relative mouse, for games with their own cursor or aim. Click to switch back to the tablet pointer for normal use."
+            "value" : "Relative mouse for games. Click to switch back to standard pointer (⌘⇧M)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "当前使用相对鼠标（适合自带光标或瞄准的游戏）。点击切回常规绝对指针。"
+            "value" : "游戏相对鼠标。点击切回常规指针（⌘⇧M）。"
           }
         }
       }
@@ -28734,13 +28734,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M)."
+            "value" : "Standard pointer. Click to switch to relative mouse for games (⌘⇧M)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "当前使用绝对指针（适合日常操作）。点击切换为游戏相对鼠标（⌘⇧M）。"
+            "value" : "常规指针。点击切换为游戏相对鼠标（⌘⇧M）。"
           }
         }
       }
@@ -29278,13 +29278,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "You can authenticate as an administrator to install automatically, or reveal the verified app in Finder to replace it manually."
+            "value" : "Authenticate as an administrator to install automatically, or show the new app in Finder to replace it manually."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "你可以输入管理员密码自动完成替换安装，或在访达中显示已校验的新版本手动替换。"
+            "value" : "输入管理员密码自动安装，或在访达中显示新版应用手动替换。"
           }
         }
       }
@@ -30152,13 +30152,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This forcibly restarts the virtual machine and opens the SeaBIOS boot device menu (F2). Unsaved work in Windows will be lost."
+            "value" : "Forcibly restarts the virtual machine and opens the BIOS boot menu. Unsaved work will be lost."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这将强制重启虚拟机并打开SeaBIOS引导设备菜单（F2）。Windows中未保存的工作将会丢失。"
+            "value" : "强制重启虚拟机并打开BIOS引导菜单。未保存的工作将会丢失。"
           }
         }
       }
@@ -30224,13 +30224,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Install Virtual Aero Glass Guest Tools in Windows for WDDM Aero graphics, clipboard sync, shared folders, and drag-and-drop."
+            "value" : "Install Guest Tools for 3D graphics, clipboard sharing, shared folders, and drag-and-drop."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在Windows中安装Virtual Aero Glass客户机工具，以获得WDDM Aero图形、剪贴板同步、共享文件夹与拖放文件功能。"
+            "value" : "安装客户机工具以启用3D图形加速、剪贴板共享、共享文件夹与文件拖放。"
           }
         }
       }
@@ -30566,13 +30566,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shared folders (Z:) require Shared Network (10.0.2.2)"
+            "value" : "Shared folders (Z:) require Shared Network"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "共享文件夹（Z:）需要“共享网络”（10.0.2.2）"
+            "value" : "共享文件夹（Z:）需要“共享网络”"
           }
         }
       }
@@ -30674,13 +30674,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Connect the Guest Tools CD and run Setup.exe in Windows (or tools\\InstallTLSFix.bat as Administrator) to configure Modern HTTPS automatically."
+            "value" : "Mount the Guest Tools disc and run Setup.exe in Windows to enable Modern HTTPS."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请连接客户机工具光盘并在Windows中运行Setup.exe（或以管理员身份运行tools\\InstallTLSFix.bat），以自动配置现代HTTPS。"
+            "value" : "请挂载客户机工具光盘并在Windows中运行Setup.exe，以启用现代HTTPS。"
           }
         }
       }
@@ -30764,13 +30764,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@\n\nYou can mount the Guest Tools CD and run Setup.exe (or tools\\InstallTLSFix.bat as Administrator) inside Windows."
+            "value" : "%@\n\nYou can mount the Guest Tools disc and run Setup.exe inside Windows."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@\n\n你可以挂载客户机工具光盘，并在Windows中运行Setup.exe（或以管理员身份运行tools\\InstallTLSFix.bat）。"
+            "value" : "%@\n\n你可以挂载客户机工具光盘，并在Windows中运行Setup.exe。"
           }
         }
       }
@@ -30818,13 +30818,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe (or tools\\InstallTLSFix.bat as Administrator) to enable TLS 1.2 and update trusted root certificates."
+            "value" : "Open the Virtual Aero Glass Tools drive in Windows Explorer and run Setup.exe to enable TLS 1.2 and update root certificates."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在Windows资源管理器中打开Virtual Aero Glass Tools光驱并运行Setup.exe（或以管理员身份运行tools\\InstallTLSFix.bat），以启用TLS 1.2并更新受信任的根证书。"
+            "value" : "在Windows资源管理器中打开Virtual Aero Glass Tools光驱并运行Setup.exe，以启用TLS 1.2并更新根证书。"
           }
         }
       }
@@ -31160,13 +31160,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual disks can only be enlarged (up to 2048 GB). After resizing, expand the partition inside the virtual machine to use the added space."
+            "value" : "Disks can only be enlarged (up to 2048 GB). Afterward, expand the partition inside the virtual machine."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟磁盘仅支持扩容（最高2048 GB）。调整大小后，请在虚拟机内扩展分区以使用新增空间。"
+            "value" : "磁盘仅支持扩容（最高2048 GB）。扩容后请在虚拟机内扩展分区。"
           }
         }
       }
@@ -31178,13 +31178,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual disks can only be enlarged (up to 2048 GB). After resizing, start Windows and use Disk Management (diskmgmt.msc) to extend the partition into the added space."
+            "value" : "Disks can only be enlarged (up to 2048 GB). Afterward, extend the partition in Windows Disk Management (diskmgmt.msc)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟磁盘仅支持扩容（最高2048 GB）。调整大小后，请启动Windows并打开“磁盘管理”（diskmgmt.msc）将分区扩展到新增空间。"
+            "value" : "磁盘仅支持扩容（最高2048 GB）。扩容后请在Windows“磁盘管理”（diskmgmt.msc）中扩展分区。"
           }
         }
       }
@@ -31358,13 +31358,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Matches Retina with Windows DPI (150% DPI on Vista/Win7/Win8); applies on next sign-in or boot."
+            "value" : "Uses 150% Windows scaling on Retina displays. Applies after sign-in or restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按Retina自动匹配Windows DPI（Vista/Win7/Win8为150% DPI），注销或下次开机生效。"
+            "value" : "在Retina显示屏上使用150%缩放，重新登录或重启后生效。"
           }
         }
       }
@@ -31376,13 +31376,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Display options apply immediately; DirectX Backend applies after restart."
+            "value" : "Display changes apply immediately; DirectX Backend and Video Memory apply after restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "显示选项即时生效，更改DirectX后端需重启生效。"
+            "value" : "显示更改即时生效，DirectX后端与显存更改需重启生效。"
           }
         }
       }
@@ -31556,13 +31556,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This virtual machine’s network is disconnected. Connect Shared Network (10.0.2.2) in Hardware → Network to mount drive Z: and use WebDAV drag-and-drop."
+            "value" : "Network is disconnected. Connect Shared Network in Hardware → Network to use shared folders."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此虚拟机的网络已断开。请在“硬件”→“网络”中连接共享网络（10.0.2.2）以挂载Z:盘并使用WebDAV拖放传输。"
+            "value" : "网络已断开。请在“硬件”→“网络”中连接共享网络以使用共享文件夹。"
           }
         }
       }
@@ -31592,13 +31592,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Drive Z: shared folders and WebDAV drag-and-drop require Shared Network (10.0.2.2). Switch to Shared Network in Hardware → Network to use drive Z:; drag-and-drop will fall back to serial transfer."
+            "value" : "Shared folders require Shared Network. Switch to Shared Network in Hardware → Network."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Z:共享文件夹与WebDAV拖放传输需要“共享网络”（10.0.2.2）。请在“硬件”→“网络”中切换为共享网络以使用Z:盘；拖放传输将回退至串口通道。"
+            "value" : "共享文件夹需要“共享网络”，请在“硬件”→“网络”中切换。"
           }
         }
       }
@@ -32150,13 +32150,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FSR 1.0 (EASU + RCAS)"
+            "value" : "FSR 1.0"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FSR 1.0 (EASU + RCAS)"
+            "value" : "FSR 1.0"
           }
         }
       }
@@ -32204,13 +32204,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "0% = EASU only; higher values increase RCAS sharpening."
+            "value" : "Higher values increase edge sharpening."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "0%仅启用EASU放大，调高可增强RCAS锐化。"
+            "value" : "数值越高，边缘锐化越明显。"
           }
         }
       }
@@ -32276,13 +32276,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "0% = smooth linear; 40% recommended for crisp ClearType text."
+            "value" : "40% recommended for crisp text."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "0%为平滑线性，推荐40%以兼顾ClearType文字清晰度。"
+            "value" : "推荐40%，文字显示更清晰。"
           }
         }
       }
@@ -32384,13 +32384,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass Guest Tools %@ (driver %@) is ready to install."
+            "value" : "Guest Tools %@ (driver %@) is ready to install."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新版Virtual Aero Glass客户机工具 %@（驱动 %@）已就绪，可供安装。"
+            "value" : "新版客户机工具%@（驱动%@）已就绪。"
           }
         }
       }
@@ -32834,13 +32834,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Uses raw unaccelerated mouse input for 1:1 Windows feel and games. Trackpads continue using macOS gestures."
+            "value" : "Provides 1:1 mouse movement for games. Trackpads keep macOS gestures."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用未加速的原始鼠标输入，以获得1:1原生Windows手感和游戏体验。触控板仍继续使用macOS手势。"
+            "value" : "为游戏提供1:1原生鼠标移动，触控板仍保留macOS手势。"
           }
         }
       }
@@ -32960,13 +32960,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Not configured (configured automatically by Guest Tools)"
+            "value" : "Not configured"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未配置（将由客户机工具自动配置）"
+            "value" : "未配置"
           }
         }
       }
@@ -33158,13 +33158,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Retina DPI scaling requires Windows Vista or later; Windows XP uses crisp 1x scaling."
+            "value" : "Requires Windows Vista or later."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Retina DPI缩放需要Windows Vista或更高版本；Windows XP使用清晰1倍缩放。"
+            "value" : "需要Windows Vista或更高版本。"
           }
         }
       }
@@ -33176,13 +33176,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Matches Retina with Windows DPI (up to 200% DPI); applies on next sign-in or boot."
+            "value" : "Matches Retina scaling (up to 200%). Applies after sign-in or restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按Retina自动匹配Windows DPI（最高200% DPI），注销或下次开机生效。"
+            "value" : "自动匹配Retina缩放（最高200%），重新登录或重启后生效。"
           }
         }
       }
@@ -33194,13 +33194,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Automatic selects Nearest Neighbor when Retina is off, MetalFX on Retina Vista/Win7/Win8 (150% DPI), and Linear on Retina Win8.1/Win10/Win11 (200% DPI)."
+            "value" : "Automatically chooses the best scaling filter for your display and Windows version."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "自动模式在关闭Retina时选择邻近像素，在Vista/Win7/Win8开启Retina（150% DPI）时选择MetalFX，在Win8.1/Win10/Win11开启Retina（200% DPI）时选择线性过滤。"
+            "value" : "根据显示器与Windows版本自动选择最佳缩放滤镜。"
           }
         }
       }
@@ -33299,13 +33299,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Don’t have an ISO ready? You can create the virtual machine first and attach an ISO later."
+            "value" : "You can also attach an ISO after creating the virtual machine."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "也可以先创建虚拟机，稍后再挂载安装ISO。"
+            "value" : "也可以先创建虚拟机，稍后再挂载ISO。"
           }
         }
       },
@@ -33424,13 +33424,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual disk expands dynamically as files are written and can be enlarged later in Settings."
+            "value" : "Grows as needed; can be enlarged later in Settings."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟磁盘按实际占用动态增长，后续也可以在虚拟机设置中扩容。"
+            "value" : "按实际占用动态增长，可在设置中扩容。"
           }
         }
       }
@@ -33531,13 +33531,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Classic 32-bit Windows XP (SP3 recommended). Suitable for legacy apps and basic desktop use; 3D acceleration is not yet supported."
+            "value" : "32-bit Windows XP (SP3 recommended) for legacy apps and basic desktop use."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "经典32位Windows XP（推荐SP3）。适合运行老旧应用与基础桌面体验，暂不支持3D加速。"
+            "value" : "32位Windows XP（推荐SP3），适合运行旧版应用与基础桌面。"
           }
         }
       }
@@ -33548,13 +33548,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2D XDDM (no 3D acceleration yet)"
+            "value" : "2D graphics (no 3D acceleration)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2D XDDM（暂不支持3D加速）"
+            "value" : "2D图形（不支持3D加速）"
           }
         }
       }
@@ -33582,13 +33582,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Classic Windows Vista SP2 (x64 or x86) with Aero Glass desktop, WDDM 1.0 3D acceleration, and DirectX 9–11 via Microsoft Platform Update."
+            "value" : "Windows Vista SP2 (x64 or x86) with Aero Glass and DirectX 9–11."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "经典Windows Vista SP2（x64或x86），支持Aero毛玻璃桌面、WDDM 1.0 3D加速，并可通过微软平台更新支持DirectX 9–11。"
+            "value" : "Windows Vista SP2（x64/x86），支持Aero毛玻璃与DirectX 9–11。"
           }
         }
       }
@@ -33633,13 +33633,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Best choice for classic Windows apps, Aero Glass desktop, and DirectX 9–11 compatibility (SP1 x64 or x86)."
+            "value" : "Ideal for classic apps, Aero Glass, and DirectX 9–11 games (SP1 x64 or x86)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "经典应用、Aero毛玻璃桌面与DirectX 9–11兼容性的最佳选择（支持SP1 x64 / x86）。"
+            "value" : "经典应用、Aero毛玻璃与DirectX 9–11游戏的理想选择（SP1 x64/x86）。"
           }
         }
       }
@@ -33656,7 +33656,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 1.1 · 完整D3D9–11（Metal 3加速）"
+            "value" : "WDDM 1.1 · D3D9–11（Metal 3）"
           }
         }
       }
@@ -33684,13 +33684,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Supports x64 and x86 with hardware-accelerated D3D9–11 and USB 3.0. Choose Windows 8.1 for native 200% Retina scaling."
+            "value" : "Windows 8 (x64 or x86) with DirectX 9–11 and USB 3.0. Use Windows 8.1 for 200% Retina."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "支持x64与x86，具备硬件加速D3D9–11与USB 3.0。如需原生200% Retina缩放建议选择Windows 8.1。"
+            "value" : "支持x64/x86、DirectX 9–11与USB 3.0。如需200% Retina建议选择Windows 8.1。"
           }
         }
       }
@@ -33707,7 +33707,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 1.2 · 完整D3D9–11（Metal 3加速）"
+            "value" : "WDDM 1.2 · D3D9–11（Metal 3）"
           }
         }
       }
@@ -33735,13 +33735,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Lightweight modern-era Windows (x64 and x86) with full D3D9–11 acceleration and crisp native 200% Retina scaling out of the box."
+            "value" : "Lightweight Windows (x64 or x86) with DirectX 9–11 and native 200% Retina."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "轻量现代版Windows（支持x64 / x86），提供完整D3D9–11加速，开箱即享清晰原生200% Retina高分屏。"
+            "value" : "轻量版Windows（x64/x86），支持DirectX 9–11与原生200% Retina。"
           }
         }
       }
@@ -33758,7 +33758,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 1.3 · 完整D3D9–11（Metal 3加速）"
+            "value" : "WDDM 1.3 · D3D9–11（Metal 3）"
           }
         }
       }
@@ -33786,13 +33786,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Best choice for modern apps and games (1507–22H2, x64 and x86), with native 200% Retina, adaptive refresh rate, and D3D9–11 acceleration."
+            "value" : "Great for modern apps and games (1507–22H2, x64 or x86)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "现代软件与游戏的首选（支持1507–22H2 x64 / x86），默认开启200% Retina、自适应刷新率与完整D3D9–11加速。"
+            "value" : "适合现代应用与游戏（1507–22H2，x64/x86）。"
           }
         }
       }
@@ -33809,7 +33809,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "WDDM 2.0/2.2 · 完整D3D9–11（Metal 3加速）"
+            "value" : "WDDM 2.0/2.2 · D3D9–11（Metal 3）"
           }
         }
       }
@@ -33837,13 +33837,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Latest Windows release (24H2/26H2 x64) with UEFI, virtual TPM 2.0, native 200% Retina, adaptive refresh rate, and D3D9–11 acceleration."
+            "value" : "Latest Windows release (24H2/26H2 x64)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "最新Windows版本（24H2/26H2 x64），内置UEFI、虚拟TPM 2.0、原生200% Retina、自适应刷新率与D3D9–11硬件加速。"
+            "value" : "最新Windows版本（24H2/26H2 x64）。"
           }
         }
       }
@@ -34344,7 +34344,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "退出后，你可在此窗口中像普通虚拟机一样手动继续安装Windows。"
+            "value" : "退出后，可在此窗口中手动继续安装Windows。"
           }
         }
       }
@@ -34842,13 +34842,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Saved Windows update files will be removed from this Mac. They can be downloaded again automatically whenever needed."
+            "value" : "Removes cached Windows update files from this Mac. They can be downloaded again if needed."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将从此Mac移除已保存的Windows更新文件。需要时可随时自动重新下载。"
+            "value" : "将移除本地缓存的Windows更新文件，需要时可重新下载。"
           }
         }
       }
@@ -34938,7 +34938,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows Vista 为保证 Aero 毛玻璃兼容，显存上限为 2 GB。"
+            "value" : "Windows Vista为兼容Aero毛玻璃，显存上限为2 GB。"
           }
         }
       }
@@ -34950,13 +34950,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allocated as needed; takes effect after restart. 4–8 GB recommended for 3D games."
+            "value" : "Allocated as needed. 4–8 GB recommended for 3D games."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按需分配，重启后生效；3D游戏建议选择4–8 GB。"
+            "value" : "按需分配，3D游戏建议4–8 GB。"
           }
         }
       }
@@ -34968,13 +34968,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Allocated as needed; takes effect after restart. 4 GB recommended for 3D games."
+            "value" : "Allocated as needed. 4 GB recommended for 3D games."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "按需分配，重启后生效；3D游戏建议选择4 GB。"
+            "value" : "按需分配，3D游戏建议4 GB。"
           }
         }
       }
@@ -35004,13 +35004,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Folders added here appear as drive Z: in Windows. You can also drag files directly onto the virtual machine window."
+            "value" : "Folders added here appear as drive Z: in Windows. You can also drag files onto the window."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "添加到此处的文件夹会在Windows中显示为Z:盘。也可以直接将文件拖放到虚拟机窗口中。"
+            "value" : "添加到此处的文件夹会在Windows中显示为Z:盘。也可以直接拖放文件到窗口。"
           }
         }
       }
@@ -36570,13 +36570,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Invalid staged update metadata or filename violates path/Joliet 60-char safety rules."
+            "value" : "Invalid update file or unsupported filename."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂存更新元数据无效，或文件名违反路径/Joliet 60字符安全规则。"
+            "value" : "更新文件无效或文件名不受支持。"
           }
         }
       }
@@ -37632,13 +37632,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Required by Windows 11. Stored privately inside the virtual machine bundle (no Keychain items)."
+            "value" : "Required by Windows 11."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows 11必需。状态独立保存于虚拟机包内（不写入macOS钥匙串）。"
+            "value" : "Windows 11必需。"
           }
         }
       }
@@ -37668,13 +37668,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Attach a virtual TPM 2.0 security chip stored privately inside the virtual machine bundle."
+            "value" : "Enable a virtual TPM 2.0 security chip."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "添加虚拟TPM 2.0安全芯片，状态独立保存于虚拟机包内（不写入钥匙串）。"
+            "value" : "启用虚拟TPM 2.0安全芯片。"
           }
         }
       }
@@ -37758,13 +37758,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Could not start the virtual TPM 2.0 helper: %@"
+            "value" : "Could not start virtual TPM 2.0: %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法启动虚拟TPM 2.0辅助进程：%@"
+            "value" : "无法启动虚拟TPM 2.0：%@"
           }
         }
       }
@@ -37776,13 +37776,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual TPM 2.0 helper (swtpm) was not found in this Virtual Aero Glass build."
+            "value" : "Virtual TPM 2.0 component is missing from this app."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此Virtual Aero Glass版本中未找到虚拟TPM 2.0辅助程序（swtpm）。"
+            "value" : "此应用缺少虚拟TPM 2.0组件。"
           }
         }
       }
@@ -37812,13 +37812,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Could not create a valid virtual TPM control socket path."
+            "value" : "Could not initialize virtual TPM connection."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法创建有效的虚拟TPM控制套接字路径。"
+            "value" : "无法初始化虚拟TPM连接。"
           }
         }
       }
@@ -37830,13 +37830,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Could not prepare the virtual TPM directory: %@"
+            "value" : "Could not prepare virtual TPM storage: %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无法准备虚拟TPM状态目录：%@"
+            "value" : "无法准备虚拟TPM存储目录：%@"
           }
         }
       }
@@ -37848,13 +37848,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The virtual TPM directory must be a private folder owned by your Mac account."
+            "value" : "The virtual TPM folder must be owned by your Mac account."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟TPM状态目录必须为当前Mac账户专属的私有文件夹。"
+            "value" : "虚拟TPM文件夹必须归当前Mac账户所有。"
           }
         }
       }
@@ -38046,13 +38046,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Erase stored virtual TPM 2.0 keys and NVRAM state."
+            "value" : "Erase stored TPM keys and data."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "清除已保存的虚拟TPM 2.0密钥与NVRAM状态。"
+            "value" : "清除已保存的TPM密钥与数据。"
           }
         }
       }
@@ -38064,13 +38064,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No virtual TPM state is stored yet."
+            "value" : "No TPM data stored yet."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "尚未生成虚拟TPM状态文件。"
+            "value" : "尚未生成TPM数据。"
           }
         }
       }
@@ -38100,13 +38100,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "UEFI Secure Boot is only available for virtual machines configured with 64-bit UEFI firmware."
+            "value" : "Requires 64-bit UEFI firmware."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "UEFI安全启动仅适用于配置为64位UEFI固件的虚拟机。"
+            "value" : "需要64位UEFI固件。"
           }
         }
       }
@@ -38118,13 +38118,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "UEFI Secure Boot is supported so Windows 11 installs normally, and stays off by default so Virtual Aero Glass’s self-signed GPU and Shared Folders drivers can load."
+            "value" : "Kept off so Virtual Aero Glass drivers can load."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已支持UEFI安全启动以满足Windows 11安装要求；默认保持关闭，以便加载Virtual Aero Glass的自签名显卡与共享文件夹驱动。"
+            "value" : "默认关闭，以加载Virtual Aero Glass驱动。"
           }
         }
       }
@@ -38172,13 +38172,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Unavailable (requires UEFI firmware)"
+            "value" : "Unavailable"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不可用（需要UEFI固件）"
+            "value" : "不可用"
           }
         }
       }
@@ -38190,13 +38190,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stored privately inside this virtual machine bundle (no macOS Keychain items). Applies on next start."
+            "value" : "Applies on next start."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "状态独立保存于此虚拟机包内（不写入macOS钥匙串）。下次启动时生效。"
+            "value" : "下次启动时生效。"
           }
         }
       }
@@ -38226,13 +38226,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Required by Windows 11. Stored privately inside this virtual machine bundle (no macOS Keychain items)."
+            "value" : "Required by Windows 11."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows 11必需。状态独立保存于此虚拟机包内（不写入macOS钥匙串）。"
+            "value" : "Windows 11必需。"
           }
         }
       }
@@ -38244,13 +38244,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual TPM 2.0 requires 64-bit UEFI firmware."
+            "value" : "Requires 64-bit UEFI firmware."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "虚拟TPM 2.0需要64位UEFI固件。"
+            "value" : "需要64位UEFI固件。"
           }
         }
       }
@@ -38280,13 +38280,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Not initialized (creates on next start)"
+            "value" : "Initializes on next start"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未初始化（将在下次启动时创建）"
+            "value" : "下次启动时初始化"
           }
         }
       }
@@ -38316,13 +38316,31 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Shut down this virtual machine to change or reset the virtual TPM. Stored inside this VM bundle (no Keychain items)."
+            "value" : "Shut down to change or reset TPM."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先关闭此虚拟机以更改或重置虚拟TPM。状态保存于此虚拟机包内（不写入钥匙串）。"
+            "value" : "请先关闭虚拟机，再更改或重置TPM。"
+          }
+        }
+      }
+    },
+    "windows.disk.invalid-seed-parameters" : {
+      "comment" : "VIMWindowsProfiles.h: invalid virtual disk seed parameters error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid virtual disk size or location."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟磁盘大小或保存位置无效。"
           }
         }
       }

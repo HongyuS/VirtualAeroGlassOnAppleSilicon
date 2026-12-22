@@ -643,7 +643,7 @@
         NSString *verStr=curBuild.length?[NSString stringWithFormat:VIMLocalized(@"app.current-version-with-build", @"Current version: %@ (build %@)"),curVer.length?curVer:@"-",curBuild]:[NSString stringWithFormat:VIMLocalized(@"app.current-version", @"Current version: %@"),curVer.length?curVer:@"-"];
         NSTextField *versionLabel=[NSTextField wrappingLabelWithString:verStr];versionLabel.textColor=NSColor.secondaryLabelColor;
         NSButton *showLibrary=[NSButton buttonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder") target:self action:@selector(revealLibrary:)];
-        NSTextField *explanation=[NSTextField wrappingLabelWithString:VIMLocalized(@"app.changing-libraries-does-not-move-existing-macs-setups-already-in", @"Changing libraries does not move existing virtual machines. Setups already in progress keep their original location.")];explanation.textColor=NSColor.secondaryLabelColor;
+        NSTextField *explanation=[NSTextField wrappingLabelWithString:VIMLocalized(@"app.changing-libraries-does-not-move-existing-macs-setups-already-in", @"Changing libraries does not move existing virtual machines.")];explanation.textColor=NSColor.secondaryLabelColor;
         NSStackView *libraryActions=[NSStackView stackViewWithViews:@[showLibrary]];libraryActions.spacing=12;
         NSButton *check=[NSButton buttonWithTitle:VIMLocalized(@"app.check-now", @"Check Now") target:self action:@selector(checkForUpdates:)];
         self.updateResult=[NSTextField wrappingLabelWithString:[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@""];
@@ -728,7 +728,7 @@
     (void)sender;
     NSAlert *alert=[NSAlert new];
     alert.messageText=VIMLocalized(@"app.windows-updates-cache.clear-title", @"Clear Windows Updates Cache?");
-    alert.informativeText=VIMLocalized(@"app.windows-updates-cache.clear-detail", @"Saved Windows update files will be removed from this Mac. They can be downloaded again automatically whenever needed.");
+    alert.informativeText=VIMLocalized(@"app.windows-updates-cache.clear-detail", @"Removes cached Windows update files from this Mac. They can be downloaded again if needed.");
     [alert addButtonWithTitle:VIMLocalized(@"app.windows-updates-cache.clear-confirm", @"Clear Cache")];
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     __weak AppDelegate *weakSelf=self;
