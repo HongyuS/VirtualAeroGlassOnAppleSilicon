@@ -1,0 +1,303 @@
+name: Warm CI Caches
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Source/vendor/upstream-sources.json'
+      - 'Source/vendor/patches/dxmt-*.patch'
+      - 'Source/vendor/patches/d3dmetal-native-*.patch'
+      - 'Source/vendor/patches/virglrenderer-*.patch'
+      - 'Source/vendor/patches/libtpms-*.patch'
+      - 'Source/vendor/patches/swtpm-*.patch'
+      - 'Source/scripts/build-host-runtime.py'
+      - 'Source/scripts/prepare-zydis.py'
+      - 'Source/scripts/build-win7-drivers.ps1'
+      - 'Source/scripts/ci-cache-keys.py'
+      - '.github/workflows/warm-ci-caches.yml'
+      - '.github/workflows/pr-build.yml'
+      - '.github/workflows/build-release.yml'
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: 'macOS runner image whose GPU & vTPM caches should be warmed'
+        type: choice
+        options:
+          - xcode-27
+          - macos-26
+          - macos-15
+        default: xcode-27
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  warm-windows-caches:
+    name: Warm Windows WDK / WinFsp / YY-Thunks Caches
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Compute Windows cache keys
+        id: cache-keys
+        shell: pwsh
+        run: |
+          python Source/scripts/ci-cache-keys.py | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Restore WDK 22621 km\x86 + KMDF 1.9 cache
+        id: wdk-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/wdk-22621
+          key: ${{ steps.cache-keys.outputs.win_wdk_key }}
+
+      - name: Restore official WinFsp v2.2 MSI cache
+        id: winfsp-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/winfsp-v2.2
+          key: ${{ steps.cache-keys.outputs.win_winfsp_key }}
+
+      - name: Restore YY-Thunks v1.2.3 cache
+        id: yy-thunks-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/yy-thunks-v1.2.3
+          key: ${{ steps.cache-keys.outputs.win_yy_thunks_key }}
+
+      - name: Populate WDK 22621 km\x86 + KMDF 1.9 cache on miss
+        if: steps.wdk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $kitsRoot = 'C:\Program Files (x86)\Windows Kits\10'
+          $cacheRoot = Join-Path $env:RUNNER_TEMP 'wdk-22621'
+          $cacheKmX86 = Join-Path $cacheRoot 'km\x86'
+          $cacheKmdf19 = Join-Path $cacheRoot 'wdf\kmdf'
+          New-Item -ItemType Directory -Force -Path $cacheKmX86, $cacheKmdf19 | Out-Null
+
+          $kmX86Ready = ''
+          $sysKmX86 = Join-Path $kitsRoot 'Lib\10.0.22621.0\km\x86'
+          if ((Test-Path (Join-Path $sysKmX86 'displib.lib')) -and
+              (Test-Path (Join-Path $sysKmX86 'BufferOverflowK.lib')) -and
+              (Test-Path (Join-Path $sysKmX86 'ntoskrnl.lib'))) {
+            Copy-Item -Force -Recurse -Path (Join-Path $sysKmX86 '*') -Destination $cacheKmX86
+            $kmX86Ready = $cacheKmX86
+          }
+
+          $kmdf19Ready = ''
+          if ((Test-Path (Join-Path $kitsRoot 'Include\wdf\kmdf\1.9\wdf.h')) -and
+              (Test-Path (Join-Path $kitsRoot 'Lib\wdf\kmdf\x64\1.9\wdfldr.lib')) -and
+              (Test-Path (Join-Path $kitsRoot 'Lib\wdf\kmdf\x86\1.9\wdfldr.lib'))) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $cacheKmdf19 'include\1.9'), (Join-Path $cacheKmdf19 'lib\x64\1.9'), (Join-Path $cacheKmdf19 'lib\x86\1.9') | Out-Null
+            Copy-Item -Force -Path (Join-Path $kitsRoot 'Include\wdf\kmdf\1.9\*') -Destination (Join-Path $cacheKmdf19 'include\1.9')
+            Copy-Item -Force -Path (Join-Path $kitsRoot 'Lib\wdf\kmdf\x64\1.9\*') -Destination (Join-Path $cacheKmdf19 'lib\x64\1.9')
+            Copy-Item -Force -Path (Join-Path $kitsRoot 'Lib\wdf\kmdf\x86\1.9\*') -Destination (Join-Path $cacheKmdf19 'lib\x86\1.9')
+            $kmdf19Ready = $cacheKmdf19
+          }
+
+          if (-not $kmX86Ready -or -not $kmdf19Ready) {
+            Write-Host 'Extracting WDK 10.0.22621.0 km\x86 + KMDF 1.9 libraries side-by-side...'
+            $tmpRoot = Join-Path $env:RUNNER_TEMP 'wdk-22621-tmp'
+            $layoutDir = Join-Path $tmpRoot 'layout'
+            $extractDir = Join-Path $tmpRoot 'extract'
+            $setupExe = Join-Path $tmpRoot 'wdksetup-22621.exe'
+            New-Item -ItemType Directory -Force -Path $layoutDir, $extractDir | Out-Null
+            try {
+              Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/?linkid=2330411' -OutFile $setupExe
+              $lp = Start-Process -FilePath $setupExe -ArgumentList "/layout `"$layoutDir`" /quiet /norestart" -Wait -PassThru
+              if ($lp.ExitCode -ne 0 -and $lp.ExitCode -ne 3010) {
+                throw "WDK 22621 /layout failed with exit code $($lp.ExitCode)"
+              }
+              $msis = Get-ChildItem (Join-Path $layoutDir 'Installers') -Filter '*.msi' -ErrorAction SilentlyContinue
+              if (-not $msis) { $msis = Get-ChildItem $layoutDir -Filter '*.msi' -Recurse -ErrorAction SilentlyContinue }
+              $seen = @{}
+              $ordered = New-Object System.Collections.Generic.List[object]
+              foreach ($pat in @('(?i)driver.*framework.*headers.*libs', '(?i)driver.*kit.*headers.*libs', '(?i)(headers|libraries).*x86', '(?i)(headers|libraries)', '.*')) {
+                foreach ($m in ($msis | Where-Object { $_.Name -match $pat })) {
+                  if ($m -and -not $seen.ContainsKey($m.FullName)) {
+                    $seen[$m.FullName] = $true
+                    $ordered.Add($m)
+                  }
+                }
+              }
+              foreach ($msi in $ordered) {
+                if ($kmX86Ready -and $kmdf19Ready) { break }
+                Write-Host "Extracting $($msi.Name)..."
+                $mp = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$extractDir`"" -Wait -PassThru
+                if ($mp.ExitCode -ne 0 -and $mp.ExitCode -ne 3010) { continue }
+                if (-not $kmX86Ready) {
+                  $disp = Get-ChildItem $extractDir -Filter 'displib.lib' -Recurse -ErrorAction SilentlyContinue |
+                    Where-Object { $_.DirectoryName -match '(?i)[\\/]km[\\/]x86$' } | Select-Object -First 1
+                  if ($disp -and (Test-Path (Join-Path $disp.DirectoryName 'BufferOverflowK.lib')) -and (Test-Path (Join-Path $disp.DirectoryName 'ntoskrnl.lib'))) {
+                    Copy-Item -Force -Recurse -Path (Join-Path $disp.DirectoryName '*') -Destination $cacheKmX86
+                    $kmX86Ready = $cacheKmX86
+                  }
+                }
+                if (-not $kmdf19Ready) {
+                  $extKits = Join-Path $extractDir 'Windows Kits\10'
+                  if ((Test-Path (Join-Path $extKits 'Include\wdf\kmdf\1.9\wdf.h')) -and
+                      (Test-Path (Join-Path $extKits 'Lib\wdf\kmdf\x64\1.9\wdfldr.lib')) -and
+                      (Test-Path (Join-Path $extKits 'Lib\wdf\kmdf\x86\1.9\wdfldr.lib'))) {
+                    New-Item -ItemType Directory -Force -Path (Join-Path $cacheKmdf19 'include\1.9'), (Join-Path $cacheKmdf19 'lib\x64\1.9'), (Join-Path $cacheKmdf19 'lib\x86\1.9') | Out-Null
+                    Copy-Item -Force -Path (Join-Path $extKits 'Include\wdf\kmdf\1.9\*') -Destination (Join-Path $cacheKmdf19 'include\1.9')
+                    Copy-Item -Force -Path (Join-Path $extKits 'Lib\wdf\kmdf\x64\1.9\*') -Destination (Join-Path $cacheKmdf19 'lib\x64\1.9')
+                    Copy-Item -Force -Path (Join-Path $extKits 'Lib\wdf\kmdf\x86\1.9\*') -Destination (Join-Path $cacheKmdf19 'lib\x86\1.9')
+                    $kmdf19Ready = $cacheKmdf19
+                  }
+                }
+              }
+            } finally {
+              if (Test-Path $tmpRoot) { Remove-Item -Recurse -Force $tmpRoot -ErrorAction SilentlyContinue }
+            }
+          }
+          if (-not $kmX86Ready -or -not $kmdf19Ready) {
+            throw 'Failed to populate WDK 22621 km\x86 + KMDF 1.9 cache.'
+          }
+          Write-Host "Warmed WDK 22621 cache: km\x86=$kmX86Ready, kmdf19=$kmdf19Ready"
+
+      - name: Populate official WinFsp MSI cache on miss
+        if: steps.winfsp-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -LiteralPath 'Source\vendor\upstream-sources.json' -Raw | ConvertFrom-Json
+          $spec = $manifest.winfsp_msi
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'winfsp-v2.2'
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          $target = Join-Path $cacheDir ([string]$spec.filename)
+          $part = "$target.part"
+          try {
+            Invoke-WebRequest -UseBasicParsing -Uri ([string]$spec.url) -OutFile $part
+            $actual = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expected = ([string]$spec.sha256).ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "WinFsp MSI SHA-256 mismatch: expected $expected, got $actual"
+            }
+            Move-Item -Force -LiteralPath $part -Destination $target
+            Write-Host "Warmed WinFsp cache: $target"
+          } finally {
+            if (Test-Path -LiteralPath $part) { Remove-Item -Force -LiteralPath $part -ErrorAction SilentlyContinue }
+          }
+
+      - name: Populate YY-Thunks v1.2.3 cache on miss
+        if: steps.yy-thunks-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $version = 'v1.2.3'
+          $expected = '4DC68EC8784E0AFED7284E4393AEC672873608161C3A5AE52FAF618875D95B81'
+          $url = "https://github.com/Chuyu-Team/YY-Thunks/releases/download/$version/YY-Thunks-Objs.zip"
+          $targetDir = Join-Path $env:RUNNER_TEMP 'yy-thunks-v1.2.3'
+          $tmpZip = Join-Path $env:RUNNER_TEMP "YY-Thunks-Objs-$version.zip"
+          New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+          try {
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmpZip
+            $actual = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($actual -ne $expected) {
+              throw "YY-Thunks SHA-256 mismatch: expected $expected, got $actual"
+            }
+            Expand-Archive -LiteralPath $tmpZip -DestinationPath $targetDir -Force
+            foreach ($rel in @(
+              'objs\x86\YY_Thunks_for_WinXP.obj',
+              'objs\x64\YY_Thunks_for_WinXP.obj',
+              'objs\x86\YY_Thunks_for_Vista.obj',
+              'objs\x64\YY_Thunks_for_Vista.obj'
+            )) {
+              if (-not (Test-Path -LiteralPath (Join-Path $targetDir $rel))) {
+                throw "YY-Thunks archive missing expected file: $rel"
+              }
+            }
+            Write-Host "Warmed YY-Thunks cache: $targetDir"
+          } finally {
+            if (Test-Path -LiteralPath $tmpZip) { Remove-Item -Force -LiteralPath $tmpZip -ErrorAction SilentlyContinue }
+          }
+
+  warm-macos-caches:
+    name: Warm macOS GPU & vTPM Caches
+    runs-on: ${{ inputs.macos_runner || 'xcode-27' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Compute host GPU & vTPM cache keys
+        id: cache-keys
+        env:
+          RUNNER_LABEL: ${{ inputs.macos_runner || 'xcode-27' }}
+        run: |
+          python3 Source/scripts/ci-cache-keys.py --runner "$RUNNER_LABEL" >> "$GITHUB_OUTPUT"
+
+      - name: Restore host GPU & Zydis runtime cache
+        id: gpu-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            Source/Build/GPU-arm64/ANGLE.xcarchive
+            Source/Build/GPU-arm64/bin
+            Source/Build/GPU-arm64/include
+            Source/Build/GPU-arm64/lib
+            Source/Build/GPU-arm64/libexec/virgl_render_server
+            Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
+            Source/Build/Vendor-src/zydis
+          key: ${{ steps.cache-keys.outputs.gpu_key }}
+
+      - name: Restore host vTPM runtime cache
+        id: vtpm-cache
+        uses: actions/cache@v6
+        with:
+          path: Source/Build/GPU-arm64/libexec/swtpm
+          key: ${{ steps.cache-keys.outputs.vtpm_key }}
+
+      - name: Select compatible Xcode toolchain (Xcode 26+)
+        if: steps.gpu-cache.outputs.cache-hit != 'true' || steps.vtpm-cache.outputs.cache-hit != 'true'
+        run: |
+          ACTIVE_MAJOR="$(xcodebuild -version | awk '/^Xcode / {split($2, v, "."); print v[1]}')"
+          echo "Active Xcode: $(xcodebuild -version | tr '\n' ' ') (SDK $(xcrun --show-sdk-version))"
+          if [ "${ACTIVE_MAJOR:-0}" -lt 26 ]; then
+            XCODE26="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' | sort -V | tail -n 1)"
+            if [ -n "$XCODE26" ]; then
+              echo "Switching developer directory to $XCODE26 (MACOSX_DEPLOYMENT_TARGET=26.0 requires Xcode 26+)"
+              sudo xcode-select -s "$XCODE26/Contents/Developer"
+              echo "Selected Xcode: $(xcodebuild -version | tr '\n' ' ') (SDK $(xcrun --show-sdk-version))"
+            else
+              echo "Error: Xcode 26 or newer is required, found Xcode ${ACTIVE_MAJOR:-unknown}" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Install Homebrew dependencies for cache miss
+        if: steps.gpu-cache.outputs.cache-hit != 'true' || steps.vtpm-cache.outputs.cache-hit != 'true'
+        run: |
+          BREW_PKGS=(pkg-config)
+          if [ "${{ steps.gpu-cache.outputs.cache-hit }}" != "true" ]; then
+            BREW_PKGS+=(meson ninja llvm@15)
+          fi
+          if [ "${{ steps.vtpm-cache.outputs.cache-hit }}" != "true" ]; then
+            BREW_PKGS+=(autoconf automake libtool openssl@3 json-glib libtasn1 glib)
+          fi
+          echo "Installing Homebrew packages for cache warming: ${BREW_PKGS[*]}"
+          brew install "${BREW_PKGS[@]}"
+
+      - name: Build host GPU runtime & fetch Zydis cache on miss
+        if: steps.gpu-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 Source/scripts/build-host-runtime.py --component gpu
+          python3 Source/scripts/prepare-zydis.py
+
+      - name: Build host vTPM runtime cache on miss
+        if: steps.vtpm-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 Source/scripts/build-host-runtime.py --component vtpm

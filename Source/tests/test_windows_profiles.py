@@ -2583,6 +2583,219 @@ int main(int argc, const char *argv[]) {
                     continue
                 self.assertNotIn("/Users/", line, f"Hardcoded /Users/ path in {p}: {line}")
 
+    def test_ci_workflows_yaml_cache_key_parity_and_ast_isolation(self) -> None:
+        """Verify pr-build, build-release, and warm-ci-caches YAML parity, split cache isolation, and parallel tests."""
+        import importlib.util
+
+        def load_yaml(path: Path) -> dict:
+            try:
+                import yaml  # type: ignore
+                return yaml.safe_load(path.read_text(encoding="utf-8"))
+            except ImportError:
+                out = subprocess.check_output(
+                    [
+                        "/usr/bin/ruby", "-ryaml", "-rjson", "-e",
+                        "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))",
+                        str(path),
+                    ],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+                return json.loads(out)
+
+        wf_dir = REPO_ROOT / ".github/workflows"
+        pr_doc = load_yaml(wf_dir / "pr-build.yml")
+        rel_doc = load_yaml(wf_dir / "build-release.yml")
+        warm_doc = load_yaml(wf_dir / "warm-ci-caches.yml")
+
+        # 1. xcode-27 preserved as default macOS runner across all three workflows.
+        self.assertEqual(pr_doc["jobs"]["macos-host-runtime-tests"]["runs-on"], "xcode-27")
+        self.assertEqual(pr_doc["jobs"]["macos-pr-test-build"]["runs-on"], "xcode-27")
+        rel_on = rel_doc.get("on") or rel_doc.get(True) or rel_doc.get("true")
+        self.assertEqual(rel_on["workflow_dispatch"]["inputs"]["macos_runner"]["default"], "xcode-27")
+        warm_on = warm_doc.get("on") or warm_doc.get(True) or warm_doc.get("true")
+        self.assertEqual(warm_on["workflow_dispatch"]["inputs"]["macos_runner"]["default"], "xcode-27")
+        self.assertEqual(warm_on["push"]["branches"], ["main"])
+        self.assertTrue(warm_on["push"]["paths"], "warm-ci-caches push trigger must scope to cache-key input paths")
+
+        # 2. Split GPU vs vTPM cache paths & keys are identical across all 3 workflows and strictly disjoint.
+        def step_by_id(steps: list[dict], sid: str) -> tuple[int, dict]:
+            for idx, st in enumerate(steps):
+                if st.get("id") == sid:
+                    return idx, st
+            self.fail(f"Step id={sid!r} not found")
+
+        def step_by_name_prefix(steps: list[dict], prefix: str) -> tuple[int, dict]:
+            for idx, st in enumerate(steps):
+                if str(st.get("name", "")).startswith(prefix):
+                    return idx, st
+            self.fail(f"Step starting with {prefix!r} not found")
+
+        gpu_paths_set = []
+        vtpm_paths_set = []
+        for wf_name, steps in (
+            ("pr-build.yml", pr_doc["jobs"]["macos-host-runtime-tests"]["steps"]),
+            ("build-release.yml", rel_doc["jobs"]["macos-host-runtime-tests"]["steps"]),
+            ("warm-ci-caches.yml", warm_doc["jobs"]["warm-macos-caches"]["steps"]),
+        ):
+            key_idx, key_step = step_by_id(steps, "cache-keys")
+            self.assertIn("Source/scripts/ci-cache-keys.py", key_step["run"])
+            gpu_idx, gpu_step = step_by_id(steps, "gpu-cache")
+            vtpm_idx, vtpm_step = step_by_id(steps, "vtpm-cache")
+            self.assertLess(key_idx, gpu_idx)
+            self.assertLess(key_idx, vtpm_idx)
+            self.assertEqual(gpu_step["with"]["key"], "${{ steps.cache-keys.outputs.gpu_key }}")
+            self.assertEqual(vtpm_step["with"]["key"], "${{ steps.cache-keys.outputs.vtpm_key }}")
+            g_paths = [ln.strip() for ln in str(gpu_step["with"]["path"]).splitlines() if ln.strip()]
+            v_paths = [ln.strip() for ln in str(vtpm_step["with"]["path"]).splitlines() if ln.strip()]
+            self.assertFalse(set(g_paths) & set(v_paths), f"Overlapping GPU/vTPM cache paths in {wf_name}")
+            self.assertNotIn("Source/Build/GPU-arm64", g_paths, "GPU cache must not overlap whole GPU-arm64 dir with swtpm")
+            self.assertIn("Source/Build/GPU-arm64/libexec/virgl_render_server", g_paths)
+            self.assertEqual(v_paths, ["Source/Build/GPU-arm64/libexec/swtpm"])
+            gpu_paths_set.append(g_paths)
+            vtpm_paths_set.append(v_paths)
+
+            # Cache restore strictly precedes Homebrew install.
+            brew_idx, brew_step = step_by_name_prefix(steps, "Install Homebrew dependencies")
+            self.assertGreater(brew_idx, gpu_idx, f"brew install must follow gpu-cache in {wf_name}")
+            self.assertGreater(brew_idx, vtpm_idx, f"brew install must follow vtpm-cache in {wf_name}")
+            self.assertIn("llvm@15", brew_step["run"])
+            self.assertIn("steps.gpu-cache.outputs.cache-hit", brew_step["run"])
+            self.assertIn("steps.vtpm-cache.outputs.cache-hit", brew_step["run"])
+            if wf_name != "warm-ci-caches.yml":
+                # Runtime deps of swtpm must stay unconditional when packaging macos-runtime.tar.gz.
+                self.assertIn("openssl@3 json-glib", brew_step["run"])
+                _, test_step = step_by_name_prefix(steps, "Run host unit")
+                self.assertIn("Source/scripts/run-host-unit-tests.py", test_step["run"])
+
+        self.assertEqual(gpu_paths_set[0], gpu_paths_set[1])
+        self.assertEqual(gpu_paths_set[0], gpu_paths_set[2])
+        self.assertEqual(vtpm_paths_set[0], vtpm_paths_set[1])
+        self.assertEqual(vtpm_paths_set[0], vtpm_paths_set[2])
+
+        # 3. Windows cache keys shared across all 3 workflows via ci-cache-keys.py.
+        for wf_name, win_job in (
+            ("pr-build.yml", pr_doc["jobs"]["win7-drivers"]),
+            ("build-release.yml", rel_doc["jobs"]["win7-drivers"]),
+            ("warm-ci-caches.yml", warm_doc["jobs"]["warm-windows-caches"]),
+        ):
+            steps = win_job["steps"]
+            _, ck = step_by_id(steps, "cache-keys")
+            self.assertIn("Source/scripts/ci-cache-keys.py", ck["run"])
+            cache_keys_used = [
+                st["with"]["key"]
+                for st in steps
+                if str(st.get("uses", "")).startswith("actions/cache@")
+            ]
+            self.assertEqual(
+                cache_keys_used,
+                [
+                    "${{ steps.cache-keys.outputs.win_wdk_key }}",
+                    "${{ steps.cache-keys.outputs.win_winfsp_key }}",
+                    "${{ steps.cache-keys.outputs.win_yy_thunks_key }}",
+                ],
+                f"Windows cache key mismatch in {wf_name}",
+            )
+
+        # 4. warm-ci-caches fast-exit guards: every heavy step is conditioned on cache-hit != 'true'.
+        for st in warm_doc["jobs"]["warm-windows-caches"]["steps"]:
+            if str(st.get("name", "")).startswith("Populate "):
+                self.assertIn("cache-hit != 'true'", str(st.get("if", "")))
+        for st in warm_doc["jobs"]["warm-macos-caches"]["steps"]:
+            name = str(st.get("name", ""))
+            if name.startswith(("Select compatible Xcode", "Install Homebrew", "Build host ")):
+                self.assertIn("cache-hit != 'true'", str(st.get("if", "")))
+
+        # 5. Parallel unittest runner includes all 9 host suites and every file exists.
+        runner_path = REPO_ROOT / "Source/scripts/run-host-unit-tests.py"
+        spec_r = importlib.util.spec_from_file_location("run_host_unit_tests", runner_path)
+        assert spec_r and spec_r.loader
+        runner_mod = importlib.util.module_from_spec(spec_r)
+        spec_r.loader.exec_module(runner_mod)
+        expected_suites = {
+            "Source/tests/test_win_guest_tools_installer.py",
+            "Source/tests/test_win7_driver_signing.py",
+            "Source/tests/test_win7_pe_imports.py",
+            "Source/tests/test_windows_profiles.py",
+            "Source/tests/test_windows_updates_catalog.py",
+            "Source/tests/test_vag_vm_create.py",
+            "Source/tests/test_vag_ctl.py",
+            "Source/tests/test_vim_display_metal.py",
+            "Source/tests/test_express_install_ux.py",
+        }
+        self.assertEqual(set(runner_mod.DEFAULT_SUITES), expected_suites)
+        for rel in runner_mod.DEFAULT_SUITES:
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing test suite {rel}")
+
+        # 6. ci-cache-keys.py AST split-key isolation + fail-closed fallback.
+        ck_path = REPO_ROOT / "Source/scripts/ci-cache-keys.py"
+        spec_c = importlib.util.spec_from_file_location("ci_cache_keys", ck_path)
+        assert spec_c and spec_c.loader
+        ck_mod = importlib.util.module_from_spec(spec_c)
+        spec_c.loader.exec_module(ck_mod)
+
+        with tempfile.TemporaryDirectory(prefix="vag-ci-keys-", dir="/tmp") as td:
+            root = Path(td)
+            (root / "Source/vendor/patches").mkdir(parents=True)
+            (root / "Source/scripts").mkdir(parents=True)
+            shutil.copy2(REPO_ROOT / "Source/vendor/upstream-sources.json", root / "Source/vendor/upstream-sources.json")
+            shutil.copy2(REPO_ROOT / "Source/scripts/build-host-runtime.py", root / "Source/scripts/build-host-runtime.py")
+            shutil.copy2(REPO_ROOT / "Source/scripts/prepare-zydis.py", root / "Source/scripts/prepare-zydis.py")
+            for patch in (REPO_ROOT / "Source/vendor/patches").glob("*.patch"):
+                shutil.copy2(patch, root / "Source/vendor/patches" / patch.name)
+
+            rt = root / "Source/scripts/build-host-runtime.py"
+            orig_rt = rt.read_text(encoding="utf-8")
+            base_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertTrue(base_keys["gpu_key"].startswith("xcode-27-gpu-v2-"))
+            self.assertTrue(base_keys["vtpm_key"].startswith("xcode-27-vtpm-v2-"))
+            self.assertEqual(base_keys["win_wdk_key"], "windows-2022-wdk-22621-km-x86-kmdf19-v2")
+            self.assertEqual(base_keys["win_winfsp_key"], "windows-2022-winfsp-2.2.26323")
+            self.assertEqual(base_keys["win_yy_thunks_key"], "windows-2022-yy-thunks-v1.2.3")
+
+            # Editing build_qemu() must NOT bust either GPU or vTPM cache key.
+            self.assertIn("'--enable-hmp',", orig_rt)
+            rt.write_text(orig_rt.replace("'--enable-hmp',", "'--enable-hmp',\n        '--enable-debug-info',", 1), encoding="utf-8")
+            qemu_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertEqual(qemu_keys["gpu_key"], base_keys["gpu_key"])
+            self.assertEqual(qemu_keys["vtpm_key"], base_keys["vtpm_key"])
+
+            # Editing build_vtpm() must bust ONLY vtpm_key, leaving gpu_key warm.
+            self.assertIn("'--without-selinux',", orig_rt)
+            rt.write_text(orig_rt.replace("'--without-selinux',", "'--without-selinux',\n                '--disable-docs',", 1), encoding="utf-8")
+            vtpm_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertEqual(vtpm_keys["gpu_key"], base_keys["gpu_key"])
+            self.assertNotEqual(vtpm_keys["vtpm_key"], base_keys["vtpm_key"])
+
+            # Editing build_angle() must bust ONLY gpu_key, leaving vtpm_key warm.
+            self.assertIn("'ARCHS=arm64',", orig_rt)
+            rt.write_text(orig_rt.replace("'ARCHS=arm64',", "'ARCHS=arm64',\n        'DEBUG_INFORMATION_FORMAT=dwarf',", 1), encoding="utf-8")
+            gpu_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertNotEqual(gpu_keys["gpu_key"], base_keys["gpu_key"])
+            self.assertEqual(gpu_keys["vtpm_key"], base_keys["vtpm_key"])
+
+            # Renaming a tracked function must fail closed to full-file hash (busting gpu_key).
+            rt.write_text(orig_rt.replace("def build_angle(", "def build_angle_v2(", 1), encoding="utf-8")
+            fallback_slice = ck_mod._extract_runtime_slice(rt, ck_mod.GPU_RUNTIME_FUNCS, ck_mod.GPU_MAIN_IF_VARS)
+            self.assertTrue(fallback_slice.startswith(b"FULL\0"))
+            fallback_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertNotEqual(fallback_keys["gpu_key"], base_keys["gpu_key"])
+
+            # Manifest-declared patch content edits (even outside fixed filename globs) must bust the matching key.
+            rt.write_text(orig_rt, encoding="utf-8")
+            m_path = root / "Source/vendor/upstream-sources.json"
+            m_data = json.loads(m_path.read_text(encoding="utf-8"))
+            custom_patch = root / "Source/vendor/patches/custom-zydis-fix.patch"
+            custom_patch.write_text("--- a/foo\n+++ b/foo\n+v1\n", encoding="utf-8")
+            m_data["zydis"]["patch"] = "Source/vendor/patches/custom-zydis-fix.patch"
+            m_path.write_text(json.dumps(m_data, indent=2), encoding="utf-8")
+            patch_v1 = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertEqual(patch_v1["vtpm_key"], base_keys["vtpm_key"])
+            custom_patch.write_text("--- a/foo\n+++ b/foo\n+v2\n", encoding="utf-8")
+            patch_v2 = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertNotEqual(patch_v2["gpu_key"], patch_v1["gpu_key"])
+            self.assertEqual(patch_v2["vtpm_key"], base_keys["vtpm_key"])
+
 
 if __name__ == "__main__":
     unittest.main()
