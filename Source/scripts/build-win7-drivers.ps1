@@ -1361,9 +1361,10 @@ $msbuildX64Args = @(
 Invoke-Checked $VS.MSBuild $msbuildX64Args
 
 $KmdSys64 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_amd64\amd64\viogpu3d.sys'
+$KmdMap64 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_amd64\amd64\viogpu3d.map'
 $ViogpuAp64 = Join-Path $ViogpuDir 'viogpuap\objfre_win10_amd64\amd64\viogpuap.exe'
 $VgpusRv64 = Join-Path $ViogpuDir 'viogpusc\objfre_win10_amd64\amd64\vgpusrv.exe'
-foreach ($f in @($KmdSys64, $ViogpuAp64, $VgpusRv64)) {
+foreach ($f in @($KmdSys64, $KmdMap64, $ViogpuAp64, $VgpusRv64)) {
   if (-not (Test-Path -LiteralPath $f)) { throw "Missing x64 KMD build artifact: $f" }
 }
 Verify-Win7PeBinary -BinaryPath $KmdSys64 -Role 'viogpu3d_sys' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-x64.cmd')
@@ -1396,9 +1397,10 @@ Set-Content -LiteralPath $KmdX86Wrapper -Value $KmdX86Lines -Encoding ascii
 Invoke-Checked 'cmd.exe' @('/c', $KmdX86Wrapper)
 
 $KmdSys86 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_x86\i386\viogpu3d.sys'
+$KmdMap86 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_x86\i386\viogpu3d.map'
 $ViogpuAp86 = Join-Path $ViogpuDir 'viogpuap\objfre_win10_x86\i386\viogpuap.exe'
 $VgpusRv86 = Join-Path $ViogpuDir 'viogpusc\objfre_win10_x86\i386\vgpusrv.exe'
-foreach ($f in @($KmdSys86, $ViogpuAp86, $VgpusRv86)) {
+foreach ($f in @($KmdSys86, $KmdMap86, $ViogpuAp86, $VgpusRv86)) {
   if (-not (Test-Path -LiteralPath $f)) { throw "Missing x86 KMD build artifact: $f" }
 }
 Verify-Win7PeBinary -BinaryPath $KmdSys86 -Role 'viogpu3d_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-x86.cmd')
@@ -1425,7 +1427,9 @@ $msbuildVistaX64Args = @(
 )
 Invoke-Checked $VS.MSBuild $msbuildVistaX64Args
 $KmdVistaSys64 = Join-Path $ViogpuDir 'viogpu3d\objfre_vista_amd64\amd64\viogpu3d.sys'
+$KmdVistaMap64 = Join-Path $ViogpuDir 'viogpu3d\objfre_vista_amd64\amd64\viogpu3d.map'
 if (-not (Test-Path -LiteralPath $KmdVistaSys64)) { throw "Missing Vista x64 WDDM 1.0 KMD artifact: $KmdVistaSys64" }
+if (-not (Test-Path -LiteralPath $KmdVistaMap64)) { throw "Missing Vista x64 WDDM 1.0 KMD map artifact: $KmdVistaMap64" }
 Verify-Win7PeBinary -BinaryPath $KmdVistaSys64 -Role 'viogpu3d_vista_sys' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-vista-x64.cmd')
 Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdVistaSys64 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-vista-ver-x64.cmd') -Track 'Vista' -Arch 'x64'
 
@@ -1440,7 +1444,9 @@ $KmdVistaX86Lines = @(
 Set-Content -LiteralPath $KmdVistaX86Wrapper -Value $KmdVistaX86Lines -Encoding ascii
 Invoke-Checked 'cmd.exe' @('/c', $KmdVistaX86Wrapper)
 $KmdVistaSys86 = Join-Path $ViogpuDir 'viogpu3d\objfre_vista_x86\i386\viogpu3d.sys'
+$KmdVistaMap86 = Join-Path $ViogpuDir 'viogpu3d\objfre_vista_x86\i386\viogpu3d.map'
 if (-not (Test-Path -LiteralPath $KmdVistaSys86)) { throw "Missing Vista x86 WDDM 1.0 KMD artifact: $KmdVistaSys86" }
+if (-not (Test-Path -LiteralPath $KmdVistaMap86)) { throw "Missing Vista x86 WDDM 1.0 KMD map artifact: $KmdVistaMap86" }
 Verify-Win7PeBinary -BinaryPath $KmdVistaSys86 -Role 'viogpu3d_vista_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-vista-x86.cmd')
 Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdVistaSys86 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-vista-ver-x86.cmd') -Track 'Vista' -Arch 'x86'
 
@@ -1459,7 +1465,9 @@ $msbuildModernX64Args = @(
 )
 Invoke-Checked $VS.MSBuild $msbuildModernX64Args
 $KmdModernSys64 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_wddm2_amd64\amd64\viogpu3d.sys'
+$KmdModernMap64 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_wddm2_amd64\amd64\viogpu3d.map'
 if (-not (Test-Path -LiteralPath $KmdModernSys64)) { throw "Missing modern x64 WDDM 2.x KMD artifact: $KmdModernSys64" }
+if (-not (Test-Path -LiteralPath $KmdModernMap64)) { throw "Missing modern x64 WDDM 2.x KMD map artifact: $KmdModernMap64" }
 Verify-Win7PeBinary -BinaryPath $KmdModernSys64 -Role 'viogpu3d_modern_sys' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-modern-x64.cmd')
 Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdModernSys64 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-modern-ver-x64.cmd') -Track 'Modern' -Arch 'x64'
 
@@ -1474,7 +1482,9 @@ $KmdModernX86Lines = @(
 Set-Content -LiteralPath $KmdModernX86Wrapper -Value $KmdModernX86Lines -Encoding ascii
 Invoke-Checked 'cmd.exe' @('/c', $KmdModernX86Wrapper)
 $KmdModernSys86 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_wddm2_x86\i386\viogpu3d.sys'
+$KmdModernMap86 = Join-Path $ViogpuDir 'viogpu3d\objfre_win10_wddm2_x86\i386\viogpu3d.map'
 if (-not (Test-Path -LiteralPath $KmdModernSys86)) { throw "Missing modern x86 WDDM 2.x KMD artifact: $KmdModernSys86" }
+if (-not (Test-Path -LiteralPath $KmdModernMap86)) { throw "Missing modern x86 WDDM 2.x KMD map artifact: $KmdModernMap86" }
 Verify-Win7PeBinary -BinaryPath $KmdModernSys86 -Role 'viogpu3d_modern_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-modern-x86.cmd')
 Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdModernSys86 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-modern-ver-x86.cmd') -Track 'Modern' -Arch 'x86'
 
@@ -1493,7 +1503,9 @@ $msbuildWin8X64Args = @(
 )
 Invoke-Checked $VS.MSBuild $msbuildWin8X64Args
 $KmdWin8Sys64 = Join-Path $ViogpuDir 'viogpu3d\objfre_win8_amd64\amd64\viogpu3d.sys'
+$KmdWin8Map64 = Join-Path $ViogpuDir 'viogpu3d\objfre_win8_amd64\amd64\viogpu3d.map'
 if (-not (Test-Path -LiteralPath $KmdWin8Sys64)) { throw "Missing Win8 x64 WDDM 1.2/1.3 KMD artifact: $KmdWin8Sys64" }
+if (-not (Test-Path -LiteralPath $KmdWin8Map64)) { throw "Missing Win8 x64 WDDM 1.2/1.3 KMD map artifact: $KmdWin8Map64" }
 Verify-Win7PeBinary -BinaryPath $KmdWin8Sys64 -Role 'viogpu3d_win8_sys' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-win8-x64.cmd')
 Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdWin8Sys64 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-win8-ver-x64.cmd') -Track 'Win8' -Arch 'x64'
 
@@ -1508,7 +1520,9 @@ $KmdWin8X86Lines = @(
 Set-Content -LiteralPath $KmdWin8X86Wrapper -Value $KmdWin8X86Lines -Encoding ascii
 Invoke-Checked 'cmd.exe' @('/c', $KmdWin8X86Wrapper)
 $KmdWin8Sys86 = Join-Path $ViogpuDir 'viogpu3d\objfre_win8_x86\i386\viogpu3d.sys'
+$KmdWin8Map86 = Join-Path $ViogpuDir 'viogpu3d\objfre_win8_x86\i386\viogpu3d.map'
 if (-not (Test-Path -LiteralPath $KmdWin8Sys86)) { throw "Missing Win8 x86 WDDM 1.2/1.3 KMD artifact: $KmdWin8Sys86" }
+if (-not (Test-Path -LiteralPath $KmdWin8Map86)) { throw "Missing Win8 x86 WDDM 1.2/1.3 KMD map artifact: $KmdWin8Map86" }
 Verify-Win7PeBinary -BinaryPath $KmdWin8Sys86 -Role 'viogpu3d_win8_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-win8-x86.cmd')
 Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdWin8Sys86 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-win8-ver-x86.cmd') -Track 'Win8' -Arch 'x86'
 
@@ -1516,6 +1530,7 @@ Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPat
 $XpVbeSrcDir = Join-Path $SourceDir 'drivers\xp-vbe'
 $XpVbeBuildDir = Join-Path $BuildRoot 'xp-vbe-x86'
 $XpVbeSys = Join-Path $XpVbeBuildDir 'vagvbe.sys'
+$XpVbeMap = Join-Path $XpVbeBuildDir 'vagvbe.map'
 if (-not (Test-Path -LiteralPath (Join-Path $XpVbeSrcDir 'vagvbe.c'))) {
   throw "Missing XP Bochs VBE miniport source: $XpVbeSrcDir\vagvbe.c"
 }
@@ -1527,9 +1542,10 @@ link /NOLOGO /DLL /NOENTRY /NODEFAULTLIB /MACHINE:X86 /DEF:"$XpVbeSrcDir\videopr
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /c /O2 /Os /W4 /WX /GS- /Zl /TC /I"$XpVbeSrcDir" "$XpVbeSrcDir\vagvbe.c" /Fo:"$XpVbeBuildDir\vagvbe.obj"
 if errorlevel 1 exit /b 1
-link /NOLOGO /DRIVER /SUBSYSTEM:NATIVE,5.01 /OSVERSION:5.01 /ENTRY:DriverEntry@8 /NODEFAULTLIB /INCREMENTAL:NO /RELEASE /OPT:REF /OPT:ICF /BASE:0x10000 /MACHINE:X86 /OUT:"$XpVbeSys" "$XpVbeBuildDir\vagvbe.obj" "$XpVbeBuildDir\videoprt.lib"
+link /NOLOGO /DRIVER /SUBSYSTEM:NATIVE,5.01 /OSVERSION:5.01 /ENTRY:DriverEntry@8 /NODEFAULTLIB /INCREMENTAL:NO /RELEASE /OPT:REF /OPT:ICF /BASE:0x10000 /MACHINE:X86 /MAP:"$XpVbeMap" /OUT:"$XpVbeSys" "$XpVbeBuildDir\vagvbe.obj" "$XpVbeBuildDir\videoprt.lib"
 "@
 if (-not (Test-Path -LiteralPath $XpVbeSys)) { throw "Missing XP Bochs VBE miniport artifact: $XpVbeSys" }
+if (-not (Test-Path -LiteralPath $XpVbeMap)) { throw "Missing XP Bochs VBE miniport map artifact: $XpVbeMap" }
 Verify-Win7PeBinary -BinaryPath $XpVbeSys -Role 'vagvbe_xp_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-xp-vbe-x86.cmd')
 
 # 2. Build Neptune/Triton UMD x64 & x86 (static /MT, Windows 7 SP1 target)
@@ -1765,6 +1781,7 @@ Copy-Item -Force $ViogpuAp64 (Join-Path $PkgDir64 'viogpuap.exe')
 Invoke-Checked $Wdk.Inf2Cat @('/os:7_X64', "/driver:$PkgDir64")
 $CatPath64 = Join-Path $PkgDir64 'viogpu3d.cat'
 $sig64 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPath64 -DigestAlg 'sha1'
+Copy-Item -Force $KmdMap64 (Join-Path $PkgDir64 'viogpu3d.map')
 
 # 5b. Win7 x86 package (pkg<Minor>-x86, matching pack-driver.ps1 & build-win7-guest-tools-iso.py)
 $PkgDir86 = Join-Path $OutDir ("pkg$Minor-x86")
@@ -1787,6 +1804,7 @@ Copy-Item -Force $ViogpuAp86 (Join-Path $PkgDir86 'viogpuap.exe')
 Invoke-Checked $Wdk.Inf2Cat @('/os:7_X86', "/driver:$PkgDir86")
 $CatPath86 = Join-Path $PkgDir86 'viogpu3d.cat'
 $sig86 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPath86 -DigestAlg 'sha1'
+Copy-Item -Force $KmdMap86 (Join-Path $PkgDir86 'viogpu3d.map')
 
 if ($sig64.Thumbprint -ne $sig86.Thumbprint) {
   throw ("x64 and x86 Win7 catalogs were signed with different certificates: {0} vs {1}" -f $sig64.Thumbprint, $sig86.Thumbprint)
@@ -1816,6 +1834,7 @@ Copy-Item -Force $ViogpuAp64 (Join-Path $PkgDirVista64 'viogpuap.exe')
 Invoke-Checked $Wdk.Inf2Cat @('/os:Vista_X64', "/driver:$PkgDirVista64")
 $CatPathVista64 = Join-Path $PkgDirVista64 'viogpu3d.cat'
 $sigVista64 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPathVista64 -DigestAlg 'sha1'
+Copy-Item -Force $KmdVistaMap64 (Join-Path $PkgDirVista64 'viogpu3d.map')
 
 # 5b-vistab. Vista / Server 2008 WDDM 1.0 x86 package (pkg<Minor>-vista-x86)
 $PkgDirVista86 = Join-Path $OutDir ("pkg$Minor-vista-x86")
@@ -1839,6 +1858,7 @@ Copy-Item -Force $ViogpuAp86 (Join-Path $PkgDirVista86 'viogpuap.exe')
 Invoke-Checked $Wdk.Inf2Cat @('/os:Vista_X86', "/driver:$PkgDirVista86")
 $CatPathVista86 = Join-Path $PkgDirVista86 'viogpu3d.cat'
 $sigVista86 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPathVista86 -DigestAlg 'sha1'
+Copy-Item -Force $KmdVistaMap86 (Join-Path $PkgDirVista86 'viogpu3d.map')
 
 if ($sig64.Thumbprint -ne $sigVista64.Thumbprint -or
     $sig64.Thumbprint -ne $sigVista86.Thumbprint) {
@@ -1878,6 +1898,7 @@ foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 
 Invoke-Checked $Wdk.Inf2Cat @('/os:10_X64', "/driver:$PkgDirMod64")
 $CatPathMod64 = Join-Path $PkgDirMod64 'viogpu3d.cat'
 $sigMod64 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPathMod64 -DigestAlg 'sha256'
+Copy-Item -Force $KmdModernMap64 (Join-Path $PkgDirMod64 'viogpu3d.map')
 
 # 5d. Modern Win10+ WDDM 2.0/2.2 x86 package (pkg<Minor>-modern-x86)
 $PkgDirMod86 = Join-Path $OutDir ("pkg$Minor-modern-x86")
@@ -1907,6 +1928,7 @@ foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'vgpusrv.exe', 'viogpua
 Invoke-Checked $Wdk.Inf2Cat @('/os:10_X86', "/driver:$PkgDirMod86")
 $CatPathMod86 = Join-Path $PkgDirMod86 'viogpu3d.cat'
 $sigMod86 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPathMod86 -DigestAlg 'sha256'
+Copy-Item -Force $KmdModernMap86 (Join-Path $PkgDirMod86 'viogpu3d.map')
 
 if ($sig64.Thumbprint -ne $sigMod64.Thumbprint -or
     $sig64.Thumbprint -ne $sigMod86.Thumbprint) {
@@ -1942,6 +1964,7 @@ foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 
 Invoke-Checked $Wdk.Inf2Cat @('/os:8_X64,6_3_X64', "/driver:$PkgDirWin864")
 $CatPathWin864 = Join-Path $PkgDirWin864 'viogpu3d.cat'
 $sigWin864 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPathWin864 -DigestAlg 'sha256'
+Copy-Item -Force $KmdWin8Map64 (Join-Path $PkgDirWin864 'viogpu3d.map')
 
 # 5d-win8b. Win8.0/8.1 WDDM 1.2/1.3 x86 package (pkg<Minor>-win8-x86)
 $PkgDirWin886 = Join-Path $OutDir ("pkg$Minor-win8-x86")
@@ -1971,6 +1994,7 @@ foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'vgpusrv.exe', 'viogpua
 Invoke-Checked $Wdk.Inf2Cat @('/os:8_X86,6_3_X86', "/driver:$PkgDirWin886")
 $CatPathWin886 = Join-Path $PkgDirWin886 'viogpu3d.cat'
 $sigWin886 = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $CatPathWin886 -DigestAlg 'sha256'
+Copy-Item -Force $KmdWin8Map86 (Join-Path $PkgDirWin886 'viogpu3d.map')
 
 if ($sig64.Thumbprint -ne $sigWin864.Thumbprint -or
     $sig64.Thumbprint -ne $sigWin886.Thumbprint) {
@@ -2016,6 +2040,7 @@ if ($xpCatExit -eq 0 -and (Test-Path -LiteralPath (Join-Path $PkgDirXp86 'viogpu
     Where-Object { $_ -notmatch '^CatalogFile=' } |
     Set-Content -LiteralPath $XpInfDst -Encoding ascii
 }
+Copy-Item -Force $XpVbeMap (Join-Path $PkgDirXp86 'vagvbe.map')
 
 # 5f. VirtIO-FS KMDF 1.9 driver packages (Win7 SHA-1 & Modern Win8/8.1/10/11 SHA-256, x64 + x86)
 $VioFsVi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($VioFsSys64)

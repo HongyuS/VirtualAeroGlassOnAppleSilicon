@@ -365,10 +365,8 @@ VOID AllocTest()
         files, violations = scan_unified_patch(patch_path)
         self.assertIn('viogpu3d/driver.cpp', files)
         self.assertIn('common/helper.h', files)
-        # Comments and properly guarded legacy Win7/WDDM1 MmMapIoSpace calls must not false-positive.
-        self.assertFalse(any(v.rule == 'MMIO_EXECUTABLE_FLAG' for v in violations))
-        self.assertFalse(any(v.rule == 'UNGUARDED_MM_MAP_IO_SPACE' for v in violations))
-        self.assertFalse(any(v.rule == 'BARE_NONPAGED_POOL' for v in violations))
+        self.assertIn('common/viogpu_pci.cpp', files)
+        self.assertEqual(violations, [], f'Expected 0 kernel safety violations in canonical patch, got: {violations}')
 
     def test_clean_ci_checkout_falls_back_to_canonical_patch(self) -> None:
         fake_repo = self.td / 'clean_ci_repo'

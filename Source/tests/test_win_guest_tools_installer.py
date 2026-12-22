@@ -1204,6 +1204,59 @@ int main(int argc, char** argv) {
             self.assertIn('*Formal.Assessment*.xml', txt, f'{rel} missing Win7+ WinSAT XML glob')
             self.assertIn('*Assessment (Formal)*.xml', txt, f'{rel} missing Vista WinSAT XML glob')
 
+    def test_kmd_kernel_stack_hvci_nx_and_map_emission_contracts(self) -> None:
+        patch_txt = (SOURCE / 'vendor' / 'patches' / 'viogpu-wddm-win7-wddm11.patch').read_text(encoding='ascii')
+
+        def patch_section(rel_path: str) -> str:
+            marker = f'diff --git a/{rel_path} b/{rel_path}\n'
+            self.assertIn(marker, patch_txt, f'Missing patch section for {rel_path}')
+            start = patch_txt.index(marker)
+            nxt = patch_txt.find('\ndiff --git ', start + len(marker))
+            return patch_txt[start:] if nxt < 0 else patch_txt[start:nxt]
+
+        # 1. CtrlQueue pre-allocates its SG scratch list in NonPagedPoolNx under queue lock
+        #    and removes both 4 KB VirtIOBufferDescriptor sg[SGLIST_SIZE] stack arrays.
+        queue_h = patch_section('common/viogpu_queue.h')
+        self.assertIn('+    VirtIOBufferDescriptor *m_pSgList;', queue_h)
+        self.assertIn('+    ~CtrlQueue();', queue_h)
+        queue_cpp = patch_section('common/viogpu_queue.cpp')
+        self.assertIn('+    VirtIOBufferDescriptor *sgList = new (NonPagedPoolNx) VirtIOBufferDescriptor[SGLIST_SIZE];', queue_cpp)
+        self.assertNotIn('+    VirtIOBufferDescriptor sg[SGLIST_SIZE];', queue_cpp)
+
+        # 2. MapFrameBuffer guards bare MmMapIoSpace to WDDM1 (pre-Win10) and uses
+        #    non-executable MmMapIoSpaceEx flags on modern WDDM 2.x builds.
+        pci_cpp = patch_section('common/viogpu_pci.cpp')
+        self.assertIn('+#ifdef VIOGPU_WDDM1', pci_cpp)
+        self.assertIn('+    *VirtualAddress = MmMapIoSpaceEx(PhysicalAddress, Length, PAGE_READWRITE | PAGE_WRITECOMBINE);', pci_cpp)
+        self.assertIn('+        *VirtualAddress = MmMapIoSpaceEx(PhysicalAddress, Length, PAGE_READWRITE | PAGE_NOCACHE);', pci_cpp)
+        self.assertNotIn('PAGE_EXECUTE', pci_cpp)
+
+        # 3. DriverEntry opts Win8+/modern builds into DrvRtPoolNxOptIn (excluding Vista/Win7)
+        #    and allocates DRIVER_INITIALIZATION_DATA from NonPagedPoolNx instead of the stack.
+        driver_cpp = patch_section('viogpu3d/driver.cpp')
+        self.assertIn('+#if !defined(VIOGPU_VISTA) && !defined(VIOGPU_WIN7)', driver_cpp)
+        self.assertIn('+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);', driver_cpp)
+        self.assertIn('+    DRIVER_INITIALIZATION_DATA *pInitialData =', driver_cpp)
+        self.assertIn('+    ExFreePoolWithTag(pInitialData, VIOGPUTAG);', driver_cpp)
+        props = patch_section('viogpu3d/viogpu3d.props')
+        self.assertIn('VIOGPU_WIN8=1;WIN9X_COMPAT_SPINLOCK=1;POOL_NX_OPTIN=1;', props)
+        self.assertIn('VIOGPU_WDDM2=1;POOL_NX_OPTIN=1;', props)
+
+        # 4. ExecuteGdiRenderKmStream writes transfer headers directly into the heap buffer.
+        cmd_cpp = patch_section('viogpu3d/viogpu_command.cpp')
+        self.assertNotIn('+    UCHAR xferBuf[16 * (sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_TRANSFER_CMD))];', cmd_cpp)
+
+        # 5. MSVC emits .map files for viogpu3d.sys and vagvbe.sys into local build output
+        #    AFTER Inf2Cat/SignTool, and build-win7-guest-tools-iso.py never stages .map files.
+        vcxproj = patch_section('viogpu3d/viogpu3d.vcxproj')
+        self.assertIn('+<GenerateMapFile>true</GenerateMapFile>', vcxproj.replace(' ', ''))
+        build_ps1 = (SOURCE / 'scripts' / 'build-win7-drivers.ps1').read_text(encoding='utf-8')
+        self.assertIn('/MAP:"$XpVbeMap"', build_ps1)
+        self.assertIn("Copy-Item -Force $KmdMap86 (Join-Path $PkgDir86 'viogpu3d.map')", build_ps1)
+        self.assertIn("Copy-Item -Force $XpVbeMap (Join-Path $PkgDirXp86 'vagvbe.map')", build_ps1)
+        iso_py = (SOURCE / 'scripts' / 'build-win7-guest-tools-iso.py').read_text(encoding='utf-8')
+        self.assertNotIn('.map', iso_py)
+
 
 if __name__ == '__main__':
     unittest.main()

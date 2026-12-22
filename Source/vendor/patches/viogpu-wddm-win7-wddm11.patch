@@ -115,7 +115,7 @@ index ffa0628..ee63411 100644
          if (m_items)
          {
 diff --git a/common/viogpu_pci.cpp b/common/viogpu_pci.cpp
-index e55ae7d..f8c4dab 100644
+index e55ae7d..7aec58c 100644
 --- a/common/viogpu_pci.cpp
 +++ b/common/viogpu_pci.cpp
 @@ -216,7 +216,8 @@ PAGED_CODE_SEG_END
@@ -128,8 +128,40 @@ index e55ae7d..f8c4dab 100644
  }
  
  void *pci_map_address_range(void *context, int bar, size_t offset, size_t maxlen)
+@@ -569,10 +570,10 @@ MapFrameBuffer(_In_ PHYSICAL_ADDRESS PhysicalAddress,
+         return STATUS_INVALID_PARAMETER;
+     }
+ 
++#ifdef VIOGPU_WDDM1
+     *VirtualAddress = MmMapIoSpace(PhysicalAddress, Length, MmWriteCombined);
+     if (*VirtualAddress == NULL)
+     {
+-
+         *VirtualAddress = MmMapIoSpace(PhysicalAddress, Length, MmNonCached);
+         if (*VirtualAddress == NULL)
+         {
+@@ -581,6 +582,19 @@ MapFrameBuffer(_In_ PHYSICAL_ADDRESS PhysicalAddress,
+             return STATUS_NO_MEMORY;
+         }
+     }
++#else
++    *VirtualAddress = MmMapIoSpaceEx(PhysicalAddress, Length, PAGE_READWRITE | PAGE_WRITECOMBINE);
++    if (*VirtualAddress == NULL)
++    {
++        *VirtualAddress = MmMapIoSpaceEx(PhysicalAddress, Length, PAGE_READWRITE | PAGE_NOCACHE);
++        if (*VirtualAddress == NULL)
++        {
++            DbgPrint(TRACE_LEVEL_ERROR,
++                     ("MmMapIoSpaceEx returned a NULL buffer when trying to allocate %lu bytes", Length));
++            return STATUS_NO_MEMORY;
++        }
++    }
++#endif
+ 
+     DbgPrint(TRACE_LEVEL_FATAL,
+              ("%s PhysicalAddress.QuadPart (0x%I64x), Length (%lu), VirtualAddress (%p)\n",
 diff --git a/common/viogpu_queue.cpp b/common/viogpu_queue.cpp
-index ccc9bed..b709b66 100644
+index ccc9bed..8f1b99b 100644
 --- a/common/viogpu_queue.cpp
 +++ b/common/viogpu_queue.cpp
 @@ -683,8 +683,10 @@ bool CtrlQueue::CreateResourceBlob(UINT res_id, UINT ctx_id, VIOGPU_RESOURCE_BLO
@@ -262,6 +294,256 @@ index ccc9bed..b709b66 100644
      cmd->resource_id = res_id;
  
      vbuf->complete_cb = complete_cb;
+@@ -1394,17 +1412,19 @@ static BOOLEAN BuildVbufSGList(PGPU_VBUFFER buf, VirtIOBufferDescriptor sg[], UI
+         PVOID data_buf = (PVOID)buf->data_buf;
+         while (data_size)
+         {
+-            if (BuildSGElement(&sg[outcnt + incnt], data_buf, data_size))
++            if (!BuildSGElement(&sg[outcnt + incnt], data_buf, data_size))
+             {
+-                data_buf = (PVOID)((LONG_PTR)(data_buf) + PAGE_SIZE);
+-                data_size -= min(data_size, PAGE_SIZE);
+-                outcnt++;
+-                sgleft--;
+-                if (sgleft == 0)
+-                {
+-                    DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s no more sgelenamt spots left %d\n", __FUNCTION__, outcnt));
+-                    return FALSE;
+-                }
++                DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s invalid data_buf %p remaining %lu\n", __FUNCTION__, data_buf, data_size));
++                return FALSE;
++            }
++            data_buf = (PVOID)((LONG_PTR)(data_buf) + PAGE_SIZE);
++            data_size -= min(data_size, PAGE_SIZE);
++            outcnt++;
++            sgleft--;
++            if (sgleft == 0)
++            {
++                DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s no more sgelenamt spots left %d\n", __FUNCTION__, outcnt));
++                return FALSE;
+             }
+         }
+     }
+@@ -1431,39 +1451,79 @@ static BOOLEAN BuildVbufSGList(PGPU_VBUFFER buf, VirtIOBufferDescriptor sg[], UI
+     return TRUE;
+ }
+ 
+-UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf, BOOLEAN kick)
++CtrlQueue::~CtrlQueue()
+ {
+-    DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
++    Close();
++}
+ 
+-    VirtIOBufferDescriptor sg[SGLIST_SIZE];
+-    UINT outcnt = 0, incnt = 0;
++BOOLEAN CtrlQueue::Init(_In_ VirtIODevice *pVIODevice, _In_ struct virtqueue *pVirtQueue, _In_ UINT index)
++{
++    if ((pVIODevice == NULL) || (pVirtQueue == NULL))
++    {
++        return FALSE;
++    }
++
++    VirtIOBufferDescriptor *sgList = new (NonPagedPoolNx) VirtIOBufferDescriptor[SGLIST_SIZE];
++    if (!sgList)
++    {
++        DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s failed to allocate SG scratch buffer\n", __FUNCTION__));
++        return FALSE;
++    }
++
++    VirtIOBufferDescriptor *oldSgList = NULL;
+     KIRQL SavedIrql;
++    Lock(&SavedIrql);
++    oldSgList = m_pSgList;
++    m_pSgList = sgList;
++    Unlock(SavedIrql);
+ 
+-    if (!BuildVbufSGList(buf, sg, &outcnt, &incnt))
++    if (oldSgList)
+     {
+-        // Don't leak the fence: fire the completion callback and release the
+-        // vbuf (mirroring the AddBuf-failure arm) so the owning command
+-        // advances and dxgkrnl sees the fence retire instead of timing the
+-        // engine out (VidSchWaitForCompletionEvent TDR).
+-        if (buf->complete_cb && InterlockedExchange(&buf->complete_fired, 1) == 0)
+-        {
+-            buf->complete_cb(buf->complete_ctx, buf->buf, buf->resp_buf);
+-        }
+-        if (buf->auto_release)
++        delete[] oldSgList;
++    }
++
++    if (!VioGpuQueue::Init(pVIODevice, pVirtQueue, index))
++    {
++        Lock(&SavedIrql);
++        oldSgList = m_pSgList;
++        m_pSgList = NULL;
++        Unlock(SavedIrql);
++        if (oldSgList)
+         {
+-            ReleaseBuffer(buf);
++            delete[] oldSgList;
+         }
+-        // A previously deferred (kick=FALSE) buffer must not be stranded by
+-        // this one's failure.
+-        FlushKick();
+-        return 0;
++        return FALSE;
+     }
+ 
++    return TRUE;
++}
++
++UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf, BOOLEAN kick)
++{
++    DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
++
++    UINT outcnt = 0, incnt = 0;
++    KIRQL SavedIrql;
++    BOOLEAN sgValid = TRUE;
+     int rc = 0;
+     BOOLEAN pended = FALSE;
+ 
++    // Build the SG list into the pre-allocated m_pSgList scratch buffer while
++    // holding m_SpinLock (DISPATCH_LEVEL) so no 4 KB array lives on the kernel
++    // stack and no concurrent caller or DPC can alias the scratch buffer.
+     Lock(&SavedIrql);
+-    if (!IsListEmpty(&m_PendingBufs) && IsActive())
++    if (!IsActive() || !m_pSgList)
++    {
++        rc = -1;
++    }
++    else if (!BuildVbufSGList(buf, m_pSgList, &outcnt, &incnt))
++    {
++        sgValid = FALSE;
++        // A previously deferred (kick=FALSE) buffer must not be stranded by
++        // this one's failure.
++        Kick();
++    }
++    else if (!IsListEmpty(&m_PendingBufs))
+     {
+         // Older commands are already parked waiting for ring space; see
+         // m_PendingBufs -- adding directly would overtake them.
+@@ -1476,7 +1536,7 @@ UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf, BOOLEAN kick)
+     }
+     else
+     {
+-        rc = AddBuf(&sg[0], outcnt, incnt, buf, NULL, 0);
++        rc = AddBuf(&m_pSgList[0], outcnt, incnt, buf, NULL, 0);
+         if (rc < 0 && rc != -1 && outcnt + incnt <= GetQueueSize())
+         {
+             // -ENOSPC on a live queue: every descriptor is held by an
+@@ -1509,6 +1569,23 @@ UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf, BOOLEAN kick)
+     }
+     Unlock(SavedIrql);
+ 
++    if (!sgValid)
++    {
++        // Don't leak the fence: fire the completion callback and release the
++        // vbuf (mirroring the AddBuf-failure arm) so the owning command
++        // advances and dxgkrnl sees the fence retire instead of timing the
++        // engine out (VidSchWaitForCompletionEvent TDR).
++        if (buf->complete_cb && InterlockedExchange(&buf->complete_fired, 1) == 0)
++        {
++            buf->complete_cb(buf->complete_ctx, buf->buf, buf->resp_buf);
++        }
++        if (buf->auto_release)
++        {
++            ReleaseBuffer(buf);
++        }
++        return 0;
++    }
++
+     if (pended)
+     {
+         DbgPrint(TRACE_LEVEL_WARNING, ("<--> %s ring full, parked vbuf %p\n", __FUNCTION__, buf));
+@@ -1548,18 +1625,25 @@ UINT CtrlQueue::QueueBuffer(PGPU_VBUFFER buf, BOOLEAN kick)
+ // that still does not fit; the next response's drain pass retries.
+ void CtrlQueue::SubmitPendingLocked()
+ {
+-    VirtIOBufferDescriptor sg[SGLIST_SIZE];
+     BOOLEAN added = FALSE;
+ 
++    if (!m_pSgList)
++    {
++        return;
++    }
++
+     while (!IsListEmpty(&m_PendingBufs))
+     {
+         PGPU_VBUFFER buf = CONTAINING_RECORD(m_PendingBufs.Flink, GPU_VBUFFER, pending_entry);
+         UINT outcnt = 0, incnt = 0;
+ 
+-        // Cannot fail: the vbuf built successfully when it was parked and
+-        // BuildVbufSGList is deterministic in the vbuf's fields.
+-        BuildVbufSGList(buf, sg, &outcnt, &incnt);
+-        if (AddBuf(&sg[0], outcnt, incnt, buf, NULL, 0) < 0)
++        // Cannot fail in normal flow: the vbuf built successfully when it was
++        // parked and BuildVbufSGList is deterministic in the vbuf's fields.
++        if (!BuildVbufSGList(buf, m_pSgList, &outcnt, &incnt))
++        {
++            break;
++        }
++        if (AddBuf(&m_pSgList[0], outcnt, incnt, buf, NULL, 0) < 0)
+         {
+             break;
+         }
+@@ -1606,15 +1690,23 @@ void CtrlQueue::Close(void)
+     // parks only while IsActive(), so nothing is added behind this drain.
+     LIST_ENTRY parked;
+     InitializeListHead(&parked);
++    VirtIOBufferDescriptor *oldSgList = NULL;
+     KIRQL SavedIrql;
+ 
+     Lock(&SavedIrql);
++    oldSgList = m_pSgList;
++    m_pSgList = NULL;
+     while (!IsListEmpty(&m_PendingBufs))
+     {
+         InsertTailList(&parked, RemoveHeadList(&m_PendingBufs));
+     }
+     Unlock(SavedIrql);
+ 
++    if (oldSgList)
++    {
++        delete[] oldSgList;
++    }
++
+     // Callbacks fire outside the queue lock: they wake waiters and may
+     // release buffers.
+     while (!IsListEmpty(&parked))
+diff --git a/common/viogpu_queue.h b/common/viogpu_queue.h
+index 3a2b2d3..710d442 100644
+--- a/common/viogpu_queue.h
++++ b/common/viogpu_queue.h
+@@ -288,8 +288,15 @@ class CtrlQueue : public VioGpuQueue
+     {
+         //RtlZeroMemory((void *)&m_FenceIdr[0], sizeof(m_FenceIdr));
+         m_FenceIdr = 0;
++        m_pSgList = NULL;
+         InitializeListHead(&m_PendingBufs);
+     };
++    ~CtrlQueue();
++
++    // Shadows VioGpuQueue::Init to pre-allocate the queue-lock-protected SG
++    // scratch buffer so QueueBuffer/SubmitPendingLocked never put 4 KB on the
++    // kernel stack.
++    BOOLEAN Init(_In_ VirtIODevice *pVIODevice, _In_ struct virtqueue *pVirtQueue, _In_ UINT index);
+ 
+     // Shadows the non-virtual VioGpuQueue::Close: once the virtqueue is
+     // gone no drain pass will resubmit parked vbufs, so this also
+@@ -365,6 +372,11 @@ class CtrlQueue : public VioGpuQueue
+     // AddBuf directly: the host executes the ring in order, so a direct
+     // add would let a newer command overtake every parked one.
+     LIST_ENTRY m_PendingBufs;
++
++    // Pre-allocated NonPagedPoolNx scatter-gather scratch array (SGLIST_SIZE
++    // entries) owned by this queue and accessed strictly while holding
++    // VioGpuQueue::m_SpinLock.
++    VirtIOBufferDescriptor *m_pSgList;
+ };
+ 
+ class CrsrQueue : public VioGpuQueue
 diff --git a/shared/pipe.cpp b/shared/pipe.cpp
 index 25c29a6..891e240 100644
 --- a/shared/pipe.cpp
@@ -511,7 +793,7 @@ index b859e3b..bc81f5d 100644
  // Per-submission DMA private data.  The KMD's build-phase DDIs and the D3D12
  // DDI's SubmitCommandCb (virtual contexts) both carry the command `body` by
 diff --git a/viogpu3d/driver.cpp b/viogpu3d/driver.cpp
-index 6057bae..1af90f3 100644
+index 6057bae..ddfd9d6 100644
 --- a/viogpu3d/driver.cpp
 +++ b/viogpu3d/driver.cpp
 @@ -37,6 +37,7 @@
@@ -531,7 +813,7 @@ index 6057bae..1af90f3 100644
      if (path == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("%s failed to allocate registry path\n", __FUNCTION__));
-@@ -133,6 +134,90 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
+@@ -133,25 +134,148 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
      }
  }
  
@@ -622,14 +904,32 @@ index 6057bae..1af90f3 100644
  extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
  {
      PAGED_CODE();
-@@ -141,17 +226,40 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
++#if !defined(VIOGPU_VISTA) && !defined(VIOGPU_WIN7)
++    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
++#endif
+     WPP_INIT_TRACING(pDriverObject, pRegistryPath)
+     g_pDriverObject = pDriverObject;
      DbgPrint(TRACE_LEVEL_FATAL, ("---> VIOGPU FULL build on on %s %s\n", __DATE__, __TIME__));
-     DRIVER_INITIALIZATION_DATA InitialData = {0};
+-    DRIVER_INITIALIZATION_DATA InitialData = {0};
  
 -    // 2.2 is the highest version that costs nothing above the 2.0 (GpuMmu)
 -    // feature set this driver implements: every DDI new in 2.1/2.2 is cap- or
 -    // callback-conditional, and no dxgkrnl validation above 2.0 is keyed on
 -    // the version alone.
++    // Allocate DRIVER_INITIALIZATION_DATA on NonPagedPoolNx rather than the
++    // kernel stack (~1.5 KB on x64 / ~780 B on x86) so DriverEntry stays well
++    // within strict kernel stack budgets.
++    DRIVER_INITIALIZATION_DATA *pInitialData =
++        (DRIVER_INITIALIZATION_DATA *)VioGpuAllocZero(NonPagedPoolNx, sizeof(*pInitialData), VIOGPUTAG);
++    if (pInitialData == NULL)
++    {
++        DbgPrint(TRACE_LEVEL_ERROR, ("Failed to allocate DRIVER_INITIALIZATION_DATA\n"));
++        WPP_CLEANUP(pDriverObject);
++        g_pDriverObject = NULL;
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    DRIVER_INITIALIZATION_DATA &InitialData = *pInitialData;
++
 +    // Query the running Windows build number once at driver load so the
 +    // modern WDDM 2.x binary can select WDDM 2.0 (0x5023) on Win10 1507-1607
 +    // (< 15063) and WDDM 2.2 (0x700A) on Win10 1703-22H2 / Win11 (>= 15063).
@@ -668,7 +968,7 @@ index 6057bae..1af90f3 100644
  
      InitialData.DxgkDdiAddDevice = VioGpu3DAddDevice;
      InitialData.DxgkDdiStartDevice = VioGpu3DStartDevice;
-@@ -179,14 +287,30 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -179,14 +303,30 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      InitialData.DxgkDdiGetStandardAllocationDriverData = VioGpu3DGetStandardAllocationDriverData;
      InitialData.DxgkDdiBuildPagingBuffer = VioGpu3DBuildPagingBuffer;
  
@@ -701,7 +1001,7 @@ index 6057bae..1af90f3 100644
      InitialData.DxgkDdiPatch = VioGpu3DPatch;
      InitialData.DxgkDdiSubmitCommand = VioGpu3DSubmitCommand;
  
-@@ -200,11 +324,15 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -200,11 +340,15 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      InitialData.DxgkDdiUpdateActiveVidPnPresentPath = VioGpu3DUpdateActiveVidPnPresentPath;
      InitialData.DxgkDdiSetVidPnSourceAddress = VioGpu3DSetVidPnSourceAddress;
      InitialData.DxgkDdiRecommendMonitorModes = VioGpu3DRecommendMonitorModes;
@@ -717,7 +1017,7 @@ index 6057bae..1af90f3 100644
  
      InitialData.DxgkDdiCreateDevice = VioGpu3DCreateDevice;
      InitialData.DxgkDdiDestroyDevice = VioGpu3DDestroyDevice;
-@@ -215,14 +343,31 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -215,14 +359,31 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      InitialData.DxgkDdiCollectDbgInfo = VioGpu3DDdiCollectDbgInfo;
      InitialData.DxgkDdiQueryCurrentFence = VioGpu3DDdiQueryCurrentFence;
  
@@ -750,7 +1050,7 @@ index 6057bae..1af90f3 100644
      // WDDM2 (GpuMmu) DDIs.
      InitialData.DxgkDdiCreateProcess = VioGpu3DCreateProcess;
      InitialData.DxgkDdiDestroyProcess = VioGpu3DDestroyProcess;
-@@ -236,10 +381,19 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
+@@ -236,10 +397,22 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
      // DDI", then 549 StartAdapter_AddAdapterFailed, 0xC000000D).
      InitialData.DxgkDdiCalibrateGpuClock = VioGpu3DDdiCalibrateGpuClock;
      InitialData.DxgkDdiSetStablePowerState = VioGpu3DDdiSetStablePowerState;
@@ -758,19 +1058,23 @@ index 6057bae..1af90f3 100644
  
      VioGpuReadDriverParameters(pRegistryPath);
  
-     NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, &InitialData);
+-    NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, &InitialData);
++    const ULONG ddiVersion = InitialData.Version;
++    NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, pInitialData);
++    ExFreePoolWithTag(pInitialData, VIOGPUTAG);
++    pInitialData = NULL;
 +    VioGpuComLog("[viogpu3d] DriverEntry osBuild=%lu build=%d.%d.%d.%d DxgkInitialize(ver=0x%x) -> 0x%x\n",
 +                 g_OsBuildNumber,
 +                 _NT_TARGET_MAJ,
 +                 _RHEL_RELEASE_VERSION_,
 +                 _BUILD_MAJOR_VERSION_,
 +                 _BUILD_MINOR_VERSION_,
-+                 InitialData.Version,
++                 ddiVersion,
 +                 Status);
  
      if (!NT_SUCCESS(Status))
      {
-@@ -451,7 +605,7 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
+@@ -451,7 +624,7 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
  
      // WDDMv2 packs the physical adapter index into the high word.
      NodeOrdinal = DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinal);
@@ -779,7 +1083,7 @@ index 6057bae..1af90f3 100644
      {
          return STATUS_INVALID_PARAMETER;
      }
-@@ -459,13 +613,25 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
+@@ -459,13 +632,25 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
      // Zero the WHOLE out-struct: dxgkrnl appends FriendlyName to the node
      // name (RtlAppendUnicodeStringToString) and an uninitialized array
      // here is a kernel AV (bugcheck 0x7E during adapter init).
@@ -808,7 +1112,7 @@ index 6057bae..1af90f3 100644
  
      return STATUS_SUCCESS;
  };
-@@ -550,7 +716,17 @@ VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOC
+@@ -550,7 +735,17 @@ VioGpu3DCreateAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEALLOC
                   ("<---> %s VioGpu (%p) is being called when not active!\n", __FUNCTION__, pAdapter));
          return STATUS_UNSUCCESSFUL;
      }
@@ -827,7 +1131,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -564,7 +740,9 @@ VioGpu3DDescribeAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_DESCRIBEA
+@@ -564,7 +759,9 @@ VioGpu3DDescribeAllocation(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_DESCRIBEA
      VioGpuAllocation *pAllocation = VioGpuAllocation::FromHandle(pDescribeAllocation->hAllocation);
      VIOGPU_ASSERT_CHK(pAllocation != NULL);
  
@@ -838,7 +1142,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -578,7 +756,13 @@ VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCAT
+@@ -578,7 +775,13 @@ VioGpu3DOpenAllocation(_In_ CONST HANDLE hDevice, _In_ CONST DXGKARG_OPENALLOCAT
      VioGpuDevice *pDxContext = VioGpuDevice::FromHandle(hDevice);
      VIOGPU_ASSERT_CHK(pDxContext != NULL);
  
@@ -853,7 +1157,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -608,6 +792,7 @@ VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_DESTROY
+@@ -608,6 +811,7 @@ VioGpu3DDestroyAllocation(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_DESTROY
      PAGED_CODE();
      UNREFERENCED_PARAMETER(hAdapter);
      VIOGPU_ASSERT_CHK(pDestroyAllocation != NULL);
@@ -861,7 +1165,7 @@ index 6057bae..1af90f3 100644
  
      for (ULONG i = 0; i < pDestroyAllocation->NumAllocations; i++)
      {
-@@ -642,7 +827,12 @@ VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
+@@ -642,7 +846,12 @@ VioGpu3DGetStandardAllocationDriverData(_In_ CONST HANDLE hAdapter,
      UNREFERENCED_PARAMETER(hAdapter);
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
@@ -875,7 +1179,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -655,6 +845,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -655,6 +864,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s operation=%d\n", __FUNCTION__, pBuildPagingBuffer->Operation));
@@ -883,7 +1187,7 @@ index 6057bae..1af90f3 100644
  
      // Paging DMA buffers are recycled with their private-data area.  A cookie
      // left by a buffer that was built but never submitted still names a live
-@@ -782,17 +973,85 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -782,17 +992,85 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
              }
          case DXGK_OPERATION_TRANSFER:
              {
@@ -979,7 +1283,7 @@ index 6057bae..1af90f3 100644
                  return STATUS_SUCCESS;
              }
          case DXGK_OPERATION_READ_PHYSICAL:
-@@ -999,20 +1258,14 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
+@@ -999,20 +1277,14 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
      };
  }
  
@@ -1003,7 +1307,7 @@ index 6057bae..1af90f3 100644
      return STATUS_SUCCESS;
  }
  
-@@ -1021,13 +1274,8 @@ APIENTRY
+@@ -1021,13 +1293,8 @@ APIENTRY
  VioGpu3DReleaseSwizzlingRange(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_RELEASESWIZZLINGRANGE *pReleaseSwizzlingRange)
  {
      PAGED_CODE();
@@ -1019,7 +1323,7 @@ index 6057bae..1af90f3 100644
      return STATUS_SUCCESS;
  }
  #endif
-@@ -1052,6 +1300,7 @@ VioGpu3DPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH *pPatch)
+@@ -1052,6 +1319,7 @@ VioGpu3DPatch(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PATCH *pPatch)
          // retired by the SubmitCommand that follows this call.
          return STATUS_SUCCESS;
      }
@@ -1027,7 +1331,7 @@ index 6057bae..1af90f3 100644
      return pAdapter->commander.Patch(pPatch);
  };
  
-@@ -1076,11 +1325,21 @@ VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMA
+@@ -1076,11 +1344,21 @@ VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMA
          // See VioGpu3DPatch: an error here is a guaranteed 0x119 bugcheck, so
          // the packet is dropped and its fence retired instead.
          pAdapter->CompleteFenceWithoutWork(pSubmitCommand->SubmissionFenceId,
@@ -1050,7 +1354,7 @@ index 6057bae..1af90f3 100644
  };
  #pragma code_seg(pop)
  
-@@ -1108,7 +1367,8 @@ VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *p
+@@ -1108,7 +1386,8 @@ VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *p
          return STATUS_NO_MEMORY;
      }
      pCreateDevice->hDevice = pDevice->ToHandle();
@@ -1060,7 +1364,7 @@ index 6057bae..1af90f3 100644
  
      return STATUS_SUCCESS;
  }
-@@ -1120,6 +1380,7 @@ VioGpu3DDestroyDevice(_In_ VOID *pDeviceContext)
+@@ -1120,6 +1399,7 @@ VioGpu3DDestroyDevice(_In_ VOID *pDeviceContext)
      PAGED_CODE();
      DbgPrint(TRACE_LEVEL_FATAL, ("---> %s 0x%p\n", __FUNCTION__, pDeviceContext));
  
@@ -1068,7 +1372,7 @@ index 6057bae..1af90f3 100644
      VioGpuDevice *pDxContext = VioGpuDevice::FromHandle(pDeviceContext);
  
      if (pDxContext)
-@@ -1162,19 +1423,19 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
+@@ -1162,19 +1442,19 @@ VioGpu3DDdiCreateContext(_In_ CONST HANDLE hDevice, _Inout_ DXGKARG_CREATECONTEX
      pCreateContext->ContextInfo.AllocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
      pCreateContext->ContextInfo.PatchLocationListSize = kernelContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : 1024;
  
@@ -1097,7 +1401,7 @@ index 6057bae..1af90f3 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1186,6 +1447,7 @@ VioGpu3DDdiDestroyContext(_In_ CONST HANDLE hContext)
+@@ -1186,6 +1466,7 @@ VioGpu3DDdiDestroyContext(_In_ CONST HANDLE hContext)
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
  
@@ -1105,7 +1409,7 @@ index 6057bae..1af90f3 100644
      UNREFERENCED_PARAMETER(hContext);
  
      return STATUS_SUCCESS;
-@@ -1210,7 +1472,7 @@ VioGpu3DCreateProcess(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEPROCESS
+@@ -1210,7 +1491,7 @@ VioGpu3DCreateProcess(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEPROCESS
      // page table behind it -- nothing dereferences GPU VAs in the
      // rendering-bypass model.
      VIOGPU_WDDM2_PROCESS *pProcess = (VIOGPU_WDDM2_PROCESS *)
@@ -1114,7 +1418,7 @@ index 6057bae..1af90f3 100644
      if (pProcess == NULL)
      {
          DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s failed to allocate process struct\n", __FUNCTION__));
-@@ -1321,7 +1583,19 @@ VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT *pPresent)
+@@ -1321,7 +1602,19 @@ VioGpu3DPresent(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_PRESENT *pPresent)
      VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hContext);
      VIOGPU_ASSERT_CHK(pDevice != NULL);
  
@@ -1135,7 +1439,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -1334,9 +1608,25 @@ VioGpu3DRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRender)
+@@ -1334,9 +1627,25 @@ VioGpu3DRender(_In_ CONST HANDLE hContext, _Inout_ DXGKARG_RENDER *pRender)
      VioGpuDevice *pDevice = VioGpuDevice::FromHandle(hContext);
      VIOGPU_ASSERT_CHK(pDevice != NULL);
  
@@ -1161,7 +1465,7 @@ index 6057bae..1af90f3 100644
  NTSTATUS
  APIENTRY
  VioGpu3DStopDeviceAndReleasePostDisplayOwnership(_In_ VOID *pDeviceContext,
-@@ -1367,7 +1657,9 @@ VioGpu3DIsSupportedVidPn(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_ISSUPPORTED
+@@ -1367,7 +1676,9 @@ VioGpu3DIsSupportedVidPn(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_ISSUPPORTED
          DbgPrint(TRACE_LEVEL_WARNING, ("VIOGPU (%p) is being called when not active!", pAdapter));
          return STATUS_UNSUCCESSFUL;
      }
@@ -1172,7 +1476,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -1386,7 +1678,9 @@ VioGpu3DRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
+@@ -1386,7 +1697,9 @@ VioGpu3DRecommendFunctionalVidPn(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -1183,7 +1487,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -1405,7 +1699,9 @@ VioGpu3DRecommendVidPnTopology(_In_ CONST HANDLE hAdapter,
+@@ -1405,7 +1718,9 @@ VioGpu3DRecommendVidPnTopology(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -1194,7 +1498,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -1443,7 +1739,9 @@ VioGpu3DEnumVidPnCofuncModality(_In_ CONST HANDLE hAdapter,
+@@ -1443,7 +1758,9 @@ VioGpu3DEnumVidPnCofuncModality(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -1205,7 +1509,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -1462,7 +1760,9 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
+@@ -1462,7 +1779,9 @@ VioGpu3DSetVidPnSourceVisibility(_In_ CONST HANDLE hAdapter,
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -1216,7 +1520,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -1480,7 +1780,9 @@ VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *
+@@ -1480,7 +1799,9 @@ VioGpu3DCommitVidPn(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COMMITVIDPN *
          VIOGPU_LOG_ASSERTION1("VIOGPU (%p) is being called when not active!", pAdapter);
          return STATUS_UNSUCCESSFUL;
      }
@@ -1227,7 +1531,7 @@ index 6057bae..1af90f3 100644
  }
  
  NTSTATUS
-@@ -1532,6 +1834,7 @@ VioGpu3DDdiControlInterrupt(_In_ CONST HANDLE hAdapter,
+@@ -1532,6 +1853,7 @@ VioGpu3DDdiControlInterrupt(_In_ CONST HANDLE hAdapter,
      UNREFERENCED_PARAMETER(InterruptType);
      UNREFERENCED_PARAMETER(EnableInterrupt);
  
@@ -1235,7 +1539,7 @@ index 6057bae..1af90f3 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1540,13 +1843,53 @@ APIENTRY
+@@ -1540,13 +1862,53 @@ APIENTRY
  VioGpu3DDdiGetScanLine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_GETSCANLINE *pGetScanLine)
  {
      PAGED_CODE();
@@ -1295,7 +1599,7 @@ index 6057bae..1af90f3 100644
      return STATUS_SUCCESS;
  }
  
-@@ -1593,9 +1936,28 @@ NTSTATUS VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
+@@ -1593,9 +1955,28 @@ NTSTATUS VioGpu3DSetVidPnSourceAddress(_In_ CONST HANDLE hAdapter,
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
  
      pAdapter->vidpn.SetVidPnSourceAddress(pSetVidPnSourceAddress);
@@ -1324,7 +1628,7 @@ index 6057bae..1af90f3 100644
  
  VOID VioGpu3DResetDevice(_In_ VOID *pDeviceContext)
  {
-@@ -1668,6 +2030,7 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
+@@ -1668,6 +2049,7 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
                __FUNCTION__, pPreemptCommand->PreemptionFenceId,
                pPreemptCommand->NodeOrdinal, pPreemptCommand->EngineOrdinal));
  
@@ -1332,7 +1636,7 @@ index 6057bae..1af90f3 100644
      pAdapter->ReportDmaPreempted(pPreemptCommand->PreemptionFenceId,
                                   pPreemptCommand->NodeOrdinal,
                                   pPreemptCommand->EngineOrdinal);
-@@ -1715,7 +2078,12 @@ VioGpu3DDdiCalibrateGpuClock(_In_ CONST HANDLE hAdapter,
+@@ -1715,7 +2097,12 @@ VioGpu3DDdiCalibrateGpuClock(_In_ CONST HANDLE hAdapter,
      LARGE_INTEGER frequency;
      LARGE_INTEGER counter = KeQueryPerformanceCounter(&frequency);
  
@@ -1346,7 +1650,7 @@ index 6057bae..1af90f3 100644
      pClockCalibration->GpuFrequency = (ULONGLONG)frequency.QuadPart;
      pClockCalibration->GpuClockCounter = (ULONGLONG)counter.QuadPart;
      pClockCalibration->CpuClockCounter = (ULONGLONG)counter.QuadPart;
-@@ -1746,8 +2114,8 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
+@@ -1746,8 +2133,8 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
  
      VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
      VIOGPU_ASSERT_CHK(pAdapter != NULL);
@@ -1357,7 +1661,7 @@ index 6057bae..1af90f3 100644
      return STATUS_SUCCESS;
  };
  
-@@ -1764,10 +2132,10 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
+@@ -1764,10 +2151,10 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
      }
  
      // LastAbortedFenceId is [out] and must be written or the scheduler reads
@@ -1372,7 +1676,7 @@ index 6057bae..1af90f3 100644
      pResetEngine->LastAbortedFenceId = syncedTo;
  
      DbgPrint(TRACE_LEVEL_ERROR,
-@@ -1780,6 +2148,28 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
+@@ -1780,6 +2167,28 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
      return STATUS_SUCCESS;
  };
  
@@ -1401,7 +1705,7 @@ index 6057bae..1af90f3 100644
  NTSTATUS
  APIENTRY
  VioGpu3DDdiQueryEngineStatus(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYENGINESTATUS *pQueryEngineStatus)
-@@ -1816,9 +2206,12 @@ VioGpu3DDdiCollectDbgInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COLLECT
+@@ -1816,9 +2225,12 @@ VioGpu3DDdiCollectDbgInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COLLECT
          VioGpuAdapter *adapter = VioGpuAdapter::FromHandle(hAdapter);
          if (adapter)
          {
@@ -1417,7 +1721,7 @@ index 6057bae..1af90f3 100644
          }
      }
  
-@@ -1829,13 +2222,17 @@ NTSTATUS
+@@ -1829,13 +2241,17 @@ NTSTATUS
  APIENTRY
  VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
  {
@@ -1491,7 +1795,7 @@ index d56e93b..ae82556 100644
  APIENTRY
  VioGpu3DDdiQueryEngineStatus(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYENGINESTATUS *pQueryEngineStatus);
 diff --git a/viogpu3d/viogpu3d.props b/viogpu3d/viogpu3d.props
-index 13f12a0..5b6f0ba 100644
+index 13f12a0..ae7ceca 100644
 --- a/viogpu3d/viogpu3d.props
 +++ b/viogpu3d/viogpu3d.props
 @@ -21,4 +21,60 @@ Enabling and customizing virtio build features
@@ -1530,7 +1834,7 @@ index 13f12a0..5b6f0ba 100644
 +  <ItemDefinitionGroup Condition="'$(VioGpuWddmWin8)'=='true'">
 +    <ClCompile>
 +      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-+      <PreprocessorDefinitions>VIOGPU_WIN8=1;WIN9X_COMPAT_SPINLOCK=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
++      <PreprocessorDefinitions>VIOGPU_WIN8=1;WIN9X_COMPAT_SPINLOCK=1;POOL_NX_OPTIN=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
 +      <ControlFlowGuard>false</ControlFlowGuard>
 +    </ClCompile>
 +    <Link Condition="'$(Platform)'=='Win32'">
@@ -1544,7 +1848,7 @@ index 13f12a0..5b6f0ba 100644
 +  <ItemDefinitionGroup Condition="'$(VioGpuWddm2)'=='true'">
 +    <ClCompile>
 +      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
-+      <PreprocessorDefinitions>VIOGPU_WDDM2=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
++      <PreprocessorDefinitions>VIOGPU_WDDM2=1;POOL_NX_OPTIN=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
 +      <ControlFlowGuard>false</ControlFlowGuard>
 +    </ClCompile>
 +    <Link Condition="'$(Platform)'=='Win32'">
@@ -1556,7 +1860,7 @@ index 13f12a0..5b6f0ba 100644
 +  </ItemDefinitionGroup>
  </Project>
 diff --git a/viogpu3d/viogpu3d.vcxproj b/viogpu3d/viogpu3d.vcxproj
-index 0f0ba41..cfef6d0 100644
+index 0f0ba41..9c31967 100644
 --- a/viogpu3d/viogpu3d.vcxproj
 +++ b/viogpu3d/viogpu3d.vcxproj
 @@ -186,8 +186,15 @@
@@ -1595,7 +1899,7 @@ index 0f0ba41..cfef6d0 100644
      <TargetName>viogpu3d</TargetName>
    </PropertyGroup>
    <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Win11 Release|x64'">
-@@ -257,6 +271,7 @@
+@@ -257,9 +271,14 @@
      <IntDir>objchk_win11_arm64\arm64\</IntDir>
    </PropertyGroup>
    <PropertyGroup>
@@ -1603,7 +1907,14 @@ index 0f0ba41..cfef6d0 100644
      <CustomBuildAfterTargets>dvl</CustomBuildAfterTargets>
    </PropertyGroup>
    <ItemDefinitionGroup>
-@@ -269,7 +284,7 @@
++    <Link>
++      <GenerateMapFile>true</GenerateMapFile>
++      <MapFileName>$(OutDir)$(TargetName).map</MapFileName>
++    </Link>
+     <CustomBuildStep>
+       <Command>copy /Y $(ProjectDir)viogpu3d.DVL.XML $(ProjectDir)$(PackOne_DestinationPrefix)Install\$(TargetOS)\$(TargetArch)</Command>
+       <Inputs>$(ProjectDir)viogpu3d.DVL.XML</Inputs>
+@@ -269,7 +288,7 @@
    <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Win10 Release|Win32'">
      <Link>
        <AdditionalDependencies>%(AdditionalDependencies);$(KernelBufferOverflowLib);$(DDK_LIB_PATH)ntoskrnl.lib;$(DDK_LIB_PATH)hal.lib;$(DDK_LIB_PATH)wmilib.lib;$(DDK_LIB_PATH)\displib.lib;virtiolib.lib</AdditionalDependencies>
@@ -1612,7 +1923,7 @@ index 0f0ba41..cfef6d0 100644
      </Link>
      <ClCompile>
        <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories);$(DDK_INC_PATH);$(SDK_INC_PATH);..\common;..\shared;..\VirtIO;..\viogpu3d\;</AdditionalIncludeDirectories>
-@@ -328,13 +343,13 @@
+@@ -328,13 +347,13 @@
      </ClCompile>
      <PostBuildEvent />
    </ItemDefinitionGroup>
@@ -1628,7 +1939,7 @@ index 0f0ba41..cfef6d0 100644
      <Link>
        <AdditionalDependencies>%(AdditionalDependencies);$(KernelBufferOverflowLib);$(DDK_LIB_PATH)ntoskrnl.lib;$(DDK_LIB_PATH)hal.lib;$(DDK_LIB_PATH)wmilib.lib;$(DDK_LIB_PATH)\displib.lib</AdditionalDependencies>
        <AdditionalLibraryDirectories>..\VirtIO\objfre_win11_x86\amd64\</AdditionalLibraryDirectories>
-@@ -349,7 +364,7 @@
+@@ -349,7 +368,7 @@
      </ClCompile>
      <Link>
        <AdditionalDependencies>%(AdditionalDependencies);$(KernelBufferOverflowLib);$(DDK_LIB_PATH)ntoskrnl.lib;$(DDK_LIB_PATH)hal.lib;$(DDK_LIB_PATH)wmilib.lib;$(DDK_LIB_PATH)\displib.lib;virtiolib.lib</AdditionalDependencies>
@@ -1637,7 +1948,7 @@ index 0f0ba41..cfef6d0 100644
      </Link>
      <PostBuildEvent>
      </PostBuildEvent>
-@@ -493,11 +508,11 @@
+@@ -493,11 +512,11 @@
    </ItemGroup>
    <ItemGroup>
      <FilesToPackage Include="$(TargetPath)" />
@@ -1651,7 +1962,7 @@ index 0f0ba41..cfef6d0 100644
        <PackageRelativeDirectory>
        </PackageRelativeDirectory>
      </FilesToPackage>
-@@ -545,10 +560,10 @@
+@@ -545,10 +564,10 @@
        <PackageRelativeDirectory>
        </PackageRelativeDirectory>
      </FilesToPackage>
@@ -3916,7 +4227,7 @@ index 1b3f266..990e641 100644
      VioGpuAllocationLockGuard LockGuard() {
          return VioGpuAllocationLockGuard{this};
 diff --git a/viogpu3d/viogpu_command.cpp b/viogpu3d/viogpu_command.cpp
-index 3a8798f..6548fe3 100644
+index 3a8798f..89bf694 100644
 --- a/viogpu3d/viogpu_command.cpp
 +++ b/viogpu3d/viogpu_command.cpp
 @@ -99,7 +99,13 @@ void VioGpuCommand::PrepareSubmit(const DXGKARG_SUBMITCOMMAND *pSubmitCommand)
@@ -4067,7 +4378,7 @@ index 3a8798f..6548fe3 100644
      UnlockQueue(oldIrql);
      KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
  }
-@@ -1035,6 +1068,972 @@ void VioGpuCommander::PreemptRelease(UINT dropThrough)
+@@ -1035,6 +1068,975 @@ void VioGpuCommander::PreemptRelease(UINT dropThrough)
  
  PAGED_CODE_SEG_BEGIN
  
@@ -4958,80 +5269,83 @@ index 3a8798f..6548fe3 100644
 +    m_pCommand = (char *)cur;
 +
 +    // Emit VIOGPU_CMD_TRANSFER_TO_HOST for each modified host-backed GDI texture
-+    // and replace the remaining command stream so Run() dispatches them via
-+    // ctrlQueue.TransferHostCmd before completing the submission fence.
-+    const SIZE_T xferBytes = sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_TRANSFER_CMD);
-+    UCHAR xferBuf[16 * (sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_TRANSFER_CMD))];
-+    SIZE_T xferPos = 0;
-+    const UINT xferFlags = (m_pDevice && !m_pDevice->m_Virgl.IsEmpty()) ? VIOGPU_EXECBUF_VIRGL : 0;
-+
-+    for (UINT i = 0; i < nDirty; i++)
++    // directly into the heap-allocated replacement stream (avoiding a 1.1 KB
++    // stack staging buffer) so Run() dispatches them via ctrlQueue.TransferHostCmd
++    // before completing the submission fence.
++    if (nDirty > 0)
 +    {
-+        VioGpuAllocation *alloc = dirty[i].Alloc;
-+        if (!alloc || alloc->GetId() == 0)
-+        {
-+            continue;
-+        }
-+        RECT b = dirty[i].Bounds;
-+        if (b.left < 0) b.left = 0;
-+        if (b.top < 0) b.top = 0;
-+        if (b.right > (LONG)alloc->GetWidth()) b.right = (LONG)alloc->GetWidth();
-+        if (b.bottom > (LONG)alloc->GetHeight()) b.bottom = (LONG)alloc->GetHeight();
-+        if (b.left >= b.right || b.top >= b.bottom)
-+        {
-+            continue;
-+        }
-+        ULONG stride = 0;
-+        ULONGLONG off = 0;
-+        if (!alloc->GetTransferLayout(b.left, b.top, &stride, &off))
-+        {
-+            continue;
-+        }
-+        if (xferPos + xferBytes > sizeof(xferBuf))
-+        {
-+            break;
-+        }
-+        VIOGPU_COMMAND_HDR *xh = (VIOGPU_COMMAND_HDR *)(xferBuf + xferPos);
-+        xh->type = VIOGPU_CMD_TRANSFER_TO_HOST;
-+        xh->size = sizeof(VIOGPU_TRANSFER_CMD);
-+        xh->flags = xferFlags;
-+        xh->ring_idx = 0;
-+        xferPos += sizeof(VIOGPU_COMMAND_HDR);
-+
-+        VIOGPU_TRANSFER_CMD *xc = (VIOGPU_TRANSFER_CMD *)(xferBuf + xferPos);
-+        xc->res_id = alloc->GetId();
-+        xc->box.x = b.left;
-+        xc->box.y = b.top;
-+        xc->box.z = 0;
-+        xc->box.width = b.right - b.left;
-+        xc->box.height = b.bottom - b.top;
-+        xc->box.depth = 1;
-+        xc->layer_stride = 0;
-+        xc->stride = stride;
-+        xc->level = 0;
-+        xc->offset = off;
-+        xferPos += sizeof(VIOGPU_TRANSFER_CMD);
-+    }
-+
-+    if (xferPos > 0)
-+    {
-+        SIZE_T tailLen = (SIZE_T)(end - cur);
-+        UCHAR *nextBuf = new (NonPagedPoolNx) UCHAR[xferPos + tailLen];
++        const SIZE_T xferBytes = sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_TRANSFER_CMD);
++        const SIZE_T tailLen = (SIZE_T)(end - cur);
++        const SIZE_T maxXferBytes = (SIZE_T)nDirty * xferBytes;
++        UCHAR *nextBuf = new (NonPagedPoolNx) UCHAR[maxXferBytes + tailLen];
 +        if (nextBuf)
 +        {
-+            RtlCopyMemory(nextBuf, xferBuf, xferPos);
-+            if (tailLen > 0)
++            SIZE_T xferPos = 0;
++            const UINT xferFlags = (m_pDevice && !m_pDevice->m_Virgl.IsEmpty()) ? VIOGPU_EXECBUF_VIRGL : 0;
++
++            for (UINT i = 0; i < nDirty; i++)
 +            {
-+                RtlCopyMemory(nextBuf + xferPos, cur, tailLen);
++                VioGpuAllocation *alloc = dirty[i].Alloc;
++                if (!alloc || alloc->GetId() == 0)
++                {
++                    continue;
++                }
++                RECT b = dirty[i].Bounds;
++                if (b.left < 0) b.left = 0;
++                if (b.top < 0) b.top = 0;
++                if (b.right > (LONG)alloc->GetWidth()) b.right = (LONG)alloc->GetWidth();
++                if (b.bottom > (LONG)alloc->GetHeight()) b.bottom = (LONG)alloc->GetHeight();
++                if (b.left >= b.right || b.top >= b.bottom)
++                {
++                    continue;
++                }
++                ULONG stride = 0;
++                ULONGLONG off = 0;
++                if (!alloc->GetTransferLayout(b.left, b.top, &stride, &off))
++                {
++                    continue;
++                }
++                VIOGPU_COMMAND_HDR *xh = (VIOGPU_COMMAND_HDR *)(nextBuf + xferPos);
++                xh->type = VIOGPU_CMD_TRANSFER_TO_HOST;
++                xh->size = sizeof(VIOGPU_TRANSFER_CMD);
++                xh->flags = xferFlags;
++                xh->ring_idx = 0;
++                xferPos += sizeof(VIOGPU_COMMAND_HDR);
++
++                VIOGPU_TRANSFER_CMD *xc = (VIOGPU_TRANSFER_CMD *)(nextBuf + xferPos);
++                xc->res_id = alloc->GetId();
++                xc->box.x = b.left;
++                xc->box.y = b.top;
++                xc->box.z = 0;
++                xc->box.width = b.right - b.left;
++                xc->box.height = b.bottom - b.top;
++                xc->box.depth = 1;
++                xc->layer_stride = 0;
++                xc->stride = stride;
++                xc->level = 0;
++                xc->offset = off;
++                xferPos += sizeof(VIOGPU_TRANSFER_CMD);
 +            }
-+            if (m_privBodyCopy)
++
++            if (xferPos > 0)
 +            {
-+                delete[] m_privBodyCopy;
++                if (tailLen > 0)
++                {
++                    RtlCopyMemory(nextBuf + xferPos, cur, tailLen);
++                }
++                if (m_privBodyCopy)
++                {
++                    delete[] m_privBodyCopy;
++                }
++                m_privBodyCopy = nextBuf;
++                m_privBodySize = xferPos + tailLen;
++                m_pCommand = (char *)nextBuf;
++                m_pEnd = m_pCommand + m_privBodySize;
 +            }
-+            m_privBodyCopy = nextBuf;
-+            m_privBodySize = xferPos + tailLen;
-+            m_pCommand = (char *)nextBuf;
-+            m_pEnd = m_pCommand + m_privBodySize;
++            else
++            {
++                delete[] nextBuf;
++            }
 +        }
 +    }
 +}
@@ -5040,7 +5354,7 @@ index 3a8798f..6548fe3 100644
  NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
  {
      PAGED_CODE();
-@@ -1051,6 +2050,16 @@ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
+@@ -1051,6 +2053,16 @@ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
          if (allocation)
          {
              allocation->m_SegmentAddress = allocList->PhysicalAddress;
@@ -5057,7 +5371,7 @@ index 3a8798f..6548fe3 100644
          }
          if (allocation && allocation->IsBlob())
          {
-@@ -1115,12 +2124,22 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
+@@ -1115,12 +2127,22 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
      // finds nothing and builds a fresh fence-only command.  Resurrecting a
      // command twice would double-insert it into the submit queue (0x139).
      VioGpuCommand *cmd = NULL;
@@ -5083,7 +5397,7 @@ index 3a8798f..6548fe3 100644
          InterlockedCompareExchangePointer(&m_pAdapter->m_PagingStampPriv,
                                            NULL,
                                            pSubmitCommand->pDmaBufferPrivateData);
-@@ -1138,13 +2157,18 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
+@@ -1138,13 +2160,18 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
                    __FUNCTION__,
                    pSubmitCommand->SubmissionFenceId));
          m_pAdapter->CompleteFenceWithoutWork(pSubmitCommand->SubmissionFenceId,
@@ -5103,7 +5417,7 @@ index 3a8798f..6548fe3 100644
      QueueSubmitted(cmd);
  
      DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
-@@ -1193,7 +2217,8 @@ NTSTATUS VioGpuCommander::SubmitCommandVirtual(const DXGKARG_SUBMITCOMMANDVIRTUA
+@@ -1193,7 +2220,8 @@ NTSTATUS VioGpuCommander::SubmitCommandVirtual(const DXGKARG_SUBMITCOMMANDVIRTUA
      }
  
      cmd->PrepareSubmitVirtual(pSubmitCommand);
