@@ -2,13 +2,17 @@
 setlocal EnableExtensions
 
 set "SELF=%~f0"
+set "SYSNATIVE=%SystemRoot%\System32"
+if defined PROCESSOR_ARCHITEW6432 if exist "%SystemRoot%\Sysnative\cmd.exe" set "SYSNATIVE=%SystemRoot%\Sysnative"
 set "QUIET=0"
 for %%A in (%*) do (
     if /I "%%~A"=="/quiet" set "QUIET=1"
     if /I "%%~A"=="-quiet" set "QUIET=1"
 )
 
-net session >nul 2>&1
+"%SYSNATIVE%\net.exe" session >nul 2>&1
+if not errorlevel 1 goto :elevated
+"%SYSNATIVE%\fltmc.exe" >nul 2>&1
 if not errorlevel 1 goto :elevated
 
 if "%QUIET%"=="1" (
@@ -17,12 +21,48 @@ if "%QUIET%"=="1" (
 )
 
 echo Requesting Administrator privileges...
-set "ELEV_VBS=%TEMP%\vag_tls_elev_%RANDOM%_%RANDOM%.vbs"
-> "%ELEV_VBS%" echo Set sh = CreateObject("Shell.Application")
->> "%ELEV_VBS%" echo sh.ShellExecute WScript.Arguments(0), "", "", "runas", 1
-cscript //nologo "%ELEV_VBS%" "%SELF%"
+set "ELEV_SCRIPT_DIR=%~dp0"
+set "ELEV_ROOT=%ELEV_SCRIPT_DIR%"
+if not exist "%ELEV_ROOT%agent\vag-agent.exe" if not exist "%ELEV_ROOT%agent\vag-agent-x86.exe" (
+    if exist "%ELEV_SCRIPT_DIR%..\agent\vag-agent.exe" (
+        for %%I in ("%ELEV_SCRIPT_DIR%..") do set "ELEV_ROOT=%%~fI"
+    ) else if exist "%ELEV_SCRIPT_DIR%..\agent\vag-agent-x86.exe" (
+        for %%I in ("%ELEV_SCRIPT_DIR%..") do set "ELEV_ROOT=%%~fI"
+    )
+)
+if not "%ELEV_ROOT:~-1%"=="\" set "ELEV_ROOT=%ELEV_ROOT%\"
+set "ELEV_ARCH=x64"
+if /I "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 set "ELEV_ARCH=x86"
+set "ELEV_PF=%ProgramFiles%"
+if defined ProgramW6432 set "ELEV_PF=%ProgramW6432%"
+set "ELEV_AGENT="
+if exist "%ELEV_PF%\Virtual Aero Glass\vag-agent.exe" set "ELEV_AGENT=%ELEV_PF%\Virtual Aero Glass\vag-agent.exe"
+if not defined ELEV_AGENT if exist "%ELEV_SCRIPT_DIR%vag-agent.exe" set "ELEV_AGENT=%ELEV_SCRIPT_DIR%vag-agent.exe"
+if not defined ELEV_AGENT (
+    if /I "%ELEV_ARCH%"=="x86" (
+        if exist "%ELEV_ROOT%agent\vag-agent-x86.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent-x86.exe"
+    ) else (
+        if exist "%ELEV_ROOT%agent\vag-agent.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent.exe"
+    )
+)
+if not defined ELEV_AGENT if exist "%ELEV_ROOT%agent\vag-agent-x86.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent-x86.exe"
+
+set "ELEV_RC=1"
+if defined ELEV_AGENT goto :tls_elevate_via_agent
+if exist "%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" goto :tls_elevate_via_ps
+goto :tls_elevate_done
+
+:tls_elevate_via_agent
+"%ELEV_AGENT%" --elevate "%SELF%"
 set "ELEV_RC=%errorlevel%"
-if defined ELEV_VBS if exist "%ELEV_VBS%" del /f /q "%ELEV_VBS%" >nul 2>&1
+goto :tls_elevate_done
+
+:tls_elevate_via_ps
+set "VAG_ELEV_TARGET=%SELF%"
+"%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process -FilePath $env:VAG_ELEV_TARGET -Verb RunAs -ErrorAction Stop } catch { exit 1 }" >nul 2>&1
+set "ELEV_RC=%errorlevel%"
+
+:tls_elevate_done
 if not "%ELEV_RC%"=="0" (
     echo ERROR: Automatic elevation failed ^(exit code %ELEV_RC%^).
     echo Please right-click InstallTLSFix.bat and select "Run as administrator".
@@ -35,6 +75,13 @@ set "SCRIPT_DIR=%~dp0"
 set "ROOT=%SCRIPT_DIR%"
 if not exist "%ROOT%certs" if exist "%SCRIPT_DIR%..\certs" (
     for %%I in ("%SCRIPT_DIR%..") do set "ROOT=%%~fI"
+)
+if not exist "%ROOT%agent\vag-agent.exe" if not exist "%ROOT%agent\vag-agent-x86.exe" (
+    if exist "%SCRIPT_DIR%..\agent\vag-agent.exe" (
+        for %%I in ("%SCRIPT_DIR%..") do set "ROOT=%%~fI"
+    ) else if exist "%SCRIPT_DIR%..\agent\vag-agent-x86.exe" (
+        for %%I in ("%SCRIPT_DIR%..") do set "ROOT=%%~fI"
+    )
 )
 if not "%ROOT:~-1%"=="\" set "ROOT=%ROOT%\"
 
@@ -67,8 +114,17 @@ if not "%WIN_VER%"=="6.0" if not "%WIN_VER%"=="6.1" (
 
 set "NATIVE_PF=%ProgramFiles%"
 if defined ProgramW6432 set "NATIVE_PF=%ProgramW6432%"
+set "ARCH=x64"
+if /I "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 set "ARCH=x86"
 set "AGENT_EXE=%NATIVE_PF%\Virtual Aero Glass\vag-agent.exe"
 if not exist "%AGENT_EXE%" if exist "%SCRIPT_DIR%vag-agent.exe" set "AGENT_EXE=%SCRIPT_DIR%vag-agent.exe"
+if not exist "%AGENT_EXE%" (
+    if /I "%ARCH%"=="x86" (
+        if exist "%ROOT%agent\vag-agent-x86.exe" set "AGENT_EXE=%ROOT%agent\vag-agent-x86.exe"
+    ) else (
+        if exist "%ROOT%agent\vag-agent.exe" set "AGENT_EXE=%ROOT%agent\vag-agent.exe"
+    )
+)
 
 if exist "%AGENT_EXE%" (
     echo Using installed Guest Agent for instant in-process TLS 1.2 + Root CA configuration...
@@ -108,12 +164,8 @@ reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v Se
 echo [3/4] Checking Windows TLS 1.2 prerequisite update status...
 set "WINHTTP_VER="
 set "SCHANNEL_VER="
-set "VER_VBS=%TEMP%\vag_ver_%RANDOM%_%RANDOM%.vbs"
-> "%VER_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
->> "%VER_VBS%" echo If fso.FileExists(WScript.Arguments(0)) Then WScript.Echo fso.GetFileVersion(WScript.Arguments(0))
-for /f "usebackq delims=" %%I in (`cscript //nologo "%VER_VBS%" "%SystemRoot%\System32\winhttp.dll" 2^>nul`) do set "WINHTTP_VER=%%I"
-for /f "usebackq delims=" %%I in (`cscript //nologo "%VER_VBS%" "%SystemRoot%\System32\schannel.dll" 2^>nul`) do set "SCHANNEL_VER=%%I"
-if defined VER_VBS if exist "%VER_VBS%" del /f /q "%VER_VBS%" >nul 2>&1
+call :get_sys_dll_version "winhttp.dll" WINHTTP_VER
+call :get_sys_dll_version "schannel.dll" SCHANNEL_VER
 if defined WINHTTP_VER echo       winhttp.dll version: %WINHTTP_VER%
 if defined SCHANNEL_VER echo       schannel.dll version: %SCHANNEL_VER%
 
@@ -209,6 +261,49 @@ echo Modern HTTPS ^(TLS 1.2 + Root CA^) configuration completed!
 echo NOTE: Restart Windows so Schannel activates TLS 1.2 system-wide.
 if "%QUIET%"=="0" pause
 exit /b 0
+
+:get_sys_dll_version
+setlocal
+set "GSV_DLL=%~1"
+set "GSV_VAR=%~2"
+set "GSV_VAL="
+set "GSV_OUT=%TEMP%\vag_ver_%RANDOM%_%RANDOM%.log"
+if defined AGENT_EXE if exist "%AGENT_EXE%" goto :gsv_via_agent
+if exist "%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" goto :gsv_via_ps
+if exist "%SYSNATIVE%\wbem\wmic.exe" goto :gsv_via_wmic
+goto :gsv_done
+
+:gsv_via_agent
+"%AGENT_EXE%" --file-version "%SystemRoot%\System32\%GSV_DLL%" "%GSV_OUT%" >nul 2>&1
+goto :gsv_read
+
+:gsv_via_ps
+set "VAG_VER_PATH=%SystemRoot%\System32\%GSV_DLL%"
+"%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path -LiteralPath $env:VAG_VER_PATH) { $v = (Get-Item -LiteralPath $env:VAG_VER_PATH).VersionInfo; '{0}.{1}.{2}.{3}' -f $v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart }" > "%GSV_OUT%" 2>nul
+goto :gsv_read
+
+:gsv_via_wmic
+set "GSV_WMIC_PATH=%SystemRoot:\=\\%\\System32\\%GSV_DLL%"
+"%SYSNATIVE%\wbem\wmic.exe" datafile where "name='%GSV_WMIC_PATH%'" get Version /value 2>nul | "%SYSNATIVE%\findstr.exe" /I "Version=" > "%GSV_OUT%"
+
+:gsv_read
+if exist "%GSV_OUT%" (
+    for /f "usebackq tokens=1,* delims==" %%A in ("%GSV_OUT%") do (
+        if /I "%%A"=="Version" (
+            for /f "delims=" %%C in ("%%B") do (
+                if not defined GSV_VAL set "GSV_VAL=%%C"
+            )
+        ) else if "%%B"=="" (
+            for /f "delims=" %%C in ("%%A") do (
+                if not defined GSV_VAL set "GSV_VAL=%%C"
+            )
+        )
+    )
+)
+
+:gsv_done
+if defined GSV_OUT if exist "%GSV_OUT%" del /f /q "%GSV_OUT%" >nul 2>&1
+endlocal & set "%GSV_VAR%=%GSV_VAL%" & exit /b 0
 
 :fail
 if defined ProgramData (
