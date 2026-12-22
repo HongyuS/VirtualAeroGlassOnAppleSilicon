@@ -287,7 +287,7 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                 self.assertEqual(pl["DisplayRefreshRate"], exp_hz)
                 self.assertEqual(pl["WindowsGPU"], exp_gpu)
                 self.assertEqual(pl["SharedFolderBackend"], "auto")
-                exp_vram = cli.default_vram_mib(arch)
+                exp_vram = cli.default_vram_mib(arch, build=prof.nt_version.build)
                 self.assertEqual(pl["WindowsVRAMMiB"], exp_vram)
                 self.assertEqual(prof.capabilities.has_virtiofs, prof.nt_version.build >= 7601)
                 self.assertTrue(pl["ClipboardEnabled"])
@@ -324,6 +324,16 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                 if arch == "x86":
                     with self.assertRaises(ValueError):
                         cli.validate_vram_mib(arch, 4096, host_mib)
+                # Windows Vista and earlier (build < 7000) strictly cap at 2048 MiB even on 64-bit high-RAM hosts.
+                p_vista = cli.default_hardware_profile("vista", arch, "6.0.6002", host_memory_mib=host_mib)
+                self.assertEqual(p_vista.vram_mib, 2048)
+                self.assertEqual(cli.default_vram_mib(arch, host_mib, build=6002), 2048)
+                self.assertEqual(cli.max_vram_mib(arch, host_mib, build=6002), 2048)
+                cli.validate_vram_mib(arch, 2048, host_mib, build=6002)
+                with self.assertRaises(ValueError):
+                    cli.validate_vram_mib(arch, 4096, host_mib, build=6002)
+                with self.assertRaises(ValueError):
+                    cli.validate_vram_mib(arch, 8192, host_mib, build=6002)
 
 
 class TestSyntheticISOFallbacksAIOAndWin11(unittest.TestCase):
@@ -925,6 +935,10 @@ class TestXPFAT12FloppyAndWinntSif(unittest.TestCase):
             build=2195,
         ).decode("ascii")
         self.assertIn(r"TargetPath=\WINNT", sif_w2k)
+        self.assertIn("AutoPartition=1", sif_w2k)
+        self.assertIn("Repartition=No", sif_w2k)
+        self.assertIn("FileSystem=ConvertNTFS", sif_w2k)
+        self.assertNotIn("Repartition=Yes", sif_w2k)
         self.assertNotIn("AutomaticUpdates=no", sif_w2k)
         self.assertNotIn("UnattendSwitch", sif_w2k)
 
@@ -943,6 +957,10 @@ class TestXPFAT12FloppyAndWinntSif(unittest.TestCase):
         sif_text = sif_fpp.decode("ascii")
         self.assertNotIn("\n", sif_text.replace("\r\n", ""))
         self.assertIn("UnattendMode=DefaultHide", sif_text)
+        self.assertIn("AutoPartition=1", sif_text)
+        self.assertIn("Repartition=No", sif_text)
+        self.assertIn("FileSystem=ConvertNTFS", sif_text)
+        self.assertNotIn("Repartition=Yes", sif_text)
         self.assertNotIn("ProductKey=", sif_text)
         self.assertIn("LanguageGroup=1,10", sif_text)
         self.assertIn("TimeZone=210", sif_text)
@@ -1087,6 +1105,167 @@ class TestHardwareGuardsAndAtomicOverwrite(unittest.TestCase):
                 self.assertEqual(new_pl["GuestBuild"], "3790")
                 leftovers = [p for p in (tmp_dir / "Machines").iterdir() if p.name.endswith(".old")]
                 self.assertEqual(leftovers, [])
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_nt5_prealigned_mbr_bytes_and_qcow2_creation(self) -> None:
+        # 1. Capability gating: NT 5.x + pre-reset Longhorn (< 5219) require pre-aligned MBR; Vista+ do not.
+        for guest, arch, ver, expected in (
+            ("win2k", "x86", "5.0.2195", True),
+            ("winxp", "x86", "5.1.2600", True),
+            ("winxp", "x86", "5.2.3790", True),
+            ("winxp", "x64", "5.2.3790", True),
+            ("longhorn", "x86", "6.0.4074", True),
+            ("longhorn", "x86", "6.0.5219", False),
+            ("vista", "x64", "6.0.6002", False),
+            ("win7", "x64", "6.1.7601", False),
+            ("win81", "x64", "6.3.9600", False),
+            ("win10", "x64", "10.0.19045", False),
+            ("win11", "x64", "10.0.26100", False),
+        ):
+            caps = cli.default_hardware_profile(guest, arch, ver).capabilities
+            self.assertEqual(
+                cli.requires_prealigned_mbr(caps),
+                expected,
+                f"requires_prealigned_mbr mismatch for {guest} {arch} {ver}",
+            )
+
+        # 2. Exact 512-byte cylinder-clamped MBR + 4 KiB-aligned FAT32 layout across 1, 8, 32, 64, and 2048 GiB.
+        with self.assertRaises(ValueError):
+            cli.build_aligned_mbr_bytes(0)
+
+        for disk_gib, exp_cnt, exp_spc, exp_end_chs in (
+            (1, 2086400, 8, bytes((254, 61, 129))),
+            (8, 16769808, 8, bytes((0xFE, 0xFF, 0xFF))),
+            (32, 67101456, 32, bytes((0xFE, 0xFF, 0xFF))),
+            (64, 134204960, 64, bytes((0xFE, 0xFF, 0xFF))),
+            (2048, 4294959632, 64, bytes((0xFE, 0xFF, 0xFF))),
+        ):
+            lay = cli.compute_aligned_fat32_layout(disk_gib)
+            self.assertEqual(lay.start_lba, 2048)
+            self.assertEqual(lay.sector_count, exp_cnt)
+            self.assertEqual(lay.sectors_per_cluster, exp_spc)
+            self.assertEqual(lay.reserved_sectors, 32)
+            self.assertEqual((lay.reserved_sectors + 2 * lay.fat_sectors) % 8, 0)
+            self.assertGreaterEqual(lay.cluster_count, 65525)
+            self.assertLessEqual(lay.cluster_count, 0x0FFFFFF4)
+            self.assertLessEqual(lay.start_lba + lay.sector_count, (lay.total_sectors // 16065) * 16065)
+
+            mbr = cli.build_aligned_mbr_bytes(disk_gib)
+            self.assertEqual(len(mbr), 512)
+            self.assertEqual(mbr[:446], b"\x00" * 446)
+            self.assertEqual(mbr[462:510], b"\x00" * 48)
+            self.assertEqual(mbr[510:512], b"\x55\xAA")
+            status, s_h, s_s, s_c, ptype, e_h, e_s, e_c, start_lba, sector_count = struct.unpack_from(
+                "<BBBBBBBBII", mbr, 446
+            )
+            self.assertEqual(status, 0x00)
+            self.assertEqual(bytes((s_h, s_s, s_c)), bytes((32, 33, 0)))
+            self.assertEqual(ptype, 0x0C)
+            self.assertEqual(bytes((e_h, e_s, e_c)), exp_end_chs)
+            self.assertEqual(start_lba, 2048)
+            self.assertEqual(sector_count, exp_cnt)
+            self.assertEqual(sector_count % 8, 0)
+            self.assertLessEqual(start_lba + sector_count, 0xFFFFFFFF)
+
+        # 2b. Validate real FAT32 filesystem integrity via macOS fsck_msdos -n on 8 GiB & 32 GiB raw disks.
+        if sys.platform == "darwin" and Path("/sbin/fsck_msdos").is_file():
+            tmp_fsck = Path(tempfile.mkdtemp(prefix="vag-test-fsck-fat32-", dir="/tmp"))
+            try:
+                for gib in (8, 32):
+                    img = tmp_fsck / f"xp_{gib}g.img"
+                    cli.write_aligned_fat32_seed_image(img, gib, full_size=True)
+                    att = subprocess.check_output(
+                        ["hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage", "-nomount", str(img)],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    dev_whole = None
+                    dev_slice = None
+                    for line in att.splitlines():
+                        parts = line.split()
+                        if not parts:
+                            continue
+                        if parts[0].endswith("s1"):
+                            dev_slice = parts[0]
+                        elif dev_whole is None and parts[0].startswith("/dev/disk"):
+                            dev_whole = parts[0]
+                    try:
+                        self.assertIsNotNone(dev_slice, f"Missing MBR s1 slice for {gib}G: {att}")
+                        fsck = subprocess.run(["/sbin/fsck_msdos", "-n", dev_slice], capture_output=True, text=True)
+                        self.assertEqual(
+                            fsck.returncode,
+                            0,
+                            f"fsck_msdos -n failed on {gib}G FAT32 disk: {fsck.stdout}\n{fsck.stderr}",
+                        )
+                    finally:
+                        if dev_whole:
+                            subprocess.run(["hdiutil", "detach", "-force", dev_whole], capture_output=True)
+            finally:
+                shutil.rmtree(tmp_fsck, ignore_errors=True)
+
+        if not QEMU_IMG.is_file():
+            return
+
+        # 3. End-to-end QCOW2 verification via qemu-img: XP gets LBA 2048 FAT32 volume, Vista+ stays blank.
+        tmp_dir = Path(tempfile.mkdtemp(prefix="vag-test-cli-mbr-", dir="/tmp"))
+        try:
+            r_xp = _run_cli(
+                "create",
+                "--guest", "winxp",
+                "--arch", "x86",
+                "--disk-gb", "32",
+                "--extended-l2",
+                "--name", "Aligned XP",
+                "--library", str(tmp_dir),
+                "--json",
+            )
+            self.assertEqual(r_xp.returncode, 0, r_xp.stderr)
+            xp_bundle = Path(json.loads(r_xp.stdout)["vm_bundle"])
+            xp_disk = xp_bundle / "Disks" / "System.qcow2"
+            self.assertFalse((xp_bundle / "Disks" / ".mbr.raw").exists())
+            xp_info = json.loads(
+                subprocess.check_output([str(QEMU_IMG), "info", "--output=json", str(xp_disk)], text=True)
+            )
+            self.assertEqual(xp_info["virtual-size"], 32 * 1024 * 1024 * 1024)
+            self.assertLess(xp_info["actual-size"], 2 * 1024 * 1024)
+            self.assertTrue(xp_info["format-specific"]["data"]["extended-l2"])
+
+            lay32 = cli.compute_aligned_fat32_layout(32)
+            expected_seed = tmp_dir / "expected_32g.raw"
+            cli.write_aligned_fat32_seed_image(expected_seed, 32)
+            seed_bytes = expected_seed.read_bytes()
+            xp_head = tmp_dir / "xp_head.bin"
+            subprocess.run(
+                [
+                    str(QEMU_IMG), "dd", "-f", "qcow2",
+                    f"if={xp_disk}", f"of={xp_head}",
+                    "bs=512", f"count={lay32.fat2_lba + 1}",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(xp_head.read_bytes(), seed_bytes)
+
+            r_vista = _run_cli(
+                "create",
+                "--guest", "vista",
+                "--arch", "x64",
+                "--disk-gb", "32",
+                "--name", "Blank Vista",
+                "--library", str(tmp_dir),
+                "--json",
+            )
+            self.assertEqual(r_vista.returncode, 0, r_vista.stderr)
+            vista_bundle = Path(json.loads(r_vista.stdout)["vm_bundle"])
+            vista_disk = vista_bundle / "Disks" / "System.qcow2"
+            vista_sec0 = tmp_dir / "vista_sec0.bin"
+            subprocess.run(
+                [str(QEMU_IMG), "dd", "-f", "qcow2", f"if={vista_disk}", f"of={vista_sec0}", "bs=512", "count=1"],
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(vista_sec0.read_bytes(), b"\x00" * 512)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

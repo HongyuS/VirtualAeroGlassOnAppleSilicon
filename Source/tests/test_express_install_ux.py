@@ -485,7 +485,9 @@ int main(int argc, const char **argv) {
         EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, 65536) == 8192, "64G Mac x64 max VRAM 8192");
         EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, 65536) == 2048, "64G Mac x86 max VRAM locked 2048");
         EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64", @"MemoryMiB": @8192}, 8192) == 2048, "8G Mac Win10 x64 default VRAM 2048 regardless of guest RAM");
-        EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, 16384) == 4096, "16G Mac Vista x64 default VRAM 4096 regardless of guest RAM");
+        EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, 16384) == 2048, "16G Mac Vista x64 default VRAM capped at 2048 for Aero Glass");
+        EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64"}, 65536) == 2048, "64G Mac Vista x64 max VRAM capped at 2048");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @4096}, 65536) == 2048, "Vista x64 clamps saved 4096 VRAM to 2048");
         EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, 65536) == 4096, "64G Mac Win7 x64 default VRAM 4096 regardless of guest RAM");
         EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86"}, 16384) == 2048, "16G Mac x86 default VRAM locked 2048");
         EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @8192}, 8192) == 4096, "8G Mac clamps saved 8192 VRAM to 4096");
@@ -894,6 +896,65 @@ int main(int argc, const char **argv) {
         EXPECT([m11 resetTPMState:&merr] && merr == nil && !m11.hasInitializedTPMState &&
                ![fm fileExistsAtPath:[m11.tpmDirectoryURL URLByAppendingPathComponent:@".lock"].path],
                "resetTPMState removes tpm2-00.permall and stale .lock when stopped");
+
+        // Windows XP (NT 5.x) VIMMachine disk creation writes pre-aligned LBA 2048 MBR while Win7 stays blank.
+        merr = nil;
+        VIMMachine *mXP = [VIMMachine createWindowsGuest:@"winxp" name:@"XPAlignedTest" diskGiB:32 cores:2 memoryMiB:1024
+                                            installerISO:origISO
+                                                 options:@{@"GuestArch": @"x86", @"GuestBuild": @2600}
+                                                 library:libURL
+                                               qemuImage:qemuImgURL
+                                                   error:&merr];
+        EXPECT(mXP != nil && merr == nil, "create WinXP VM with pre-aligned LBA 2048 MBR");
+        EXPECT(![fm fileExistsAtPath:[mXP.URL URLByAppendingPathComponent:@"Disks/.mbr.raw"].path],
+               "temporary .mbr.raw cleaned up after WinXP disk creation");
+        NSURL *xpSec0 = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"xp_sec0.bin"]];
+        NSURL *w7Sec0 = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"w7_sec0.bin"]];
+        NSTask *ddXP = [NSTask new];
+        ddXP.executableURL = qemuImgURL;
+        ddXP.arguments = @[@"dd", @"-f", @"qcow2",
+                           [@"if=" stringByAppendingString:[mXP.URL URLByAppendingPathComponent:@"Disks/System.qcow2"].path],
+                           [@"of=" stringByAppendingString:xpSec0.path],
+                           @"bs=512", @"count=1"];
+        EXPECT([ddXP launchAndReturnError:&merr], "launch qemu-img dd on WinXP disk");
+        [ddXP waitUntilExit];
+        EXPECT(ddXP.terminationStatus == 0, "qemu-img dd on WinXP disk succeeded");
+        NSData *xpSec0Data = [NSData dataWithContentsOfURL:xpSec0];
+        NSData *expectedMBR = VIMWindowsBuildAlignedMBRData(32);
+        EXPECT(xpSec0Data != nil && [xpSec0Data isEqualToData:expectedMBR],
+               "WinXP QCOW2 sector 0 matches VIMWindowsBuildAlignedMBRData(32) byte-for-byte");
+
+        VIMWindowsAlignedFAT32Layout lay32;
+        EXPECT(VIMWindowsComputeAlignedFAT32Layout(32, &lay32), "compute 32 GiB FAT32 layout");
+        NSURL *xpHead = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"xp_head.bin"]];
+        NSTask *ddHead = [NSTask new];
+        ddHead.executableURL = qemuImgURL;
+        ddHead.arguments = @[@"dd", @"-f", @"qcow2",
+                             [@"if=" stringByAppendingString:[mXP.URL URLByAppendingPathComponent:@"Disks/System.qcow2"].path],
+                             [@"of=" stringByAppendingString:xpHead.path],
+                             @"bs=512", [NSString stringWithFormat:@"count=%u", lay32.fat2LBA + 1U]];
+        EXPECT([ddHead launchAndReturnError:&merr], "launch qemu-img dd on WinXP FAT32 head");
+        [ddHead waitUntilExit];
+        EXPECT(ddHead.terminationStatus == 0, "qemu-img dd on WinXP FAT32 head succeeded");
+        NSURL *expectedSeedURL = [NSURL fileURLWithPath:[tmpDir stringByAppendingPathComponent:@"expected_xp_seed.raw"]];
+        EXPECT(VIMWindowsWriteAlignedFAT32SeedImage(32, expectedSeedURL, &merr), "build reference FAT32 seed");
+        NSData *xpHeadData = [NSData dataWithContentsOfURL:xpHead];
+        NSData *expectedSeedData = [NSData dataWithContentsOfURL:expectedSeedURL];
+        EXPECT(xpHeadData != nil && expectedSeedData != nil && [xpHeadData isEqualToData:expectedSeedData],
+               "WinXP QCOW2 head sectors match VIMWindowsWriteAlignedFAT32SeedImage(32) byte-for-byte");
+
+        NSTask *ddW7 = [NSTask new];
+        ddW7.executableURL = qemuImgURL;
+        ddW7.arguments = @[@"dd", @"-f", @"qcow2",
+                           [@"if=" stringByAppendingString:[m1.URL URLByAppendingPathComponent:@"Disks/System.qcow2"].path],
+                           [@"of=" stringByAppendingString:w7Sec0.path],
+                           @"bs=512", @"count=1"];
+        EXPECT([ddW7 launchAndReturnError:&merr], "launch qemu-img dd on Win7 disk");
+        [ddW7 waitUntilExit];
+        EXPECT(ddW7.terminationStatus == 0, "qemu-img dd on Win7 disk succeeded");
+        NSData *w7Sec0Data = [NSData dataWithContentsOfURL:w7Sec0];
+        EXPECT(w7Sec0Data != nil && [w7Sec0Data isEqualToData:[NSMutableData dataWithLength:512]],
+               "Win7 QCOW2 sector 0 remains untouched all-zero");
 
         if (g_failures == 0) {
             printf("PASS: agent_and_machine_probe\n");
@@ -1633,19 +1694,24 @@ class ExpressInstallUXPythonParityTests(unittest.TestCase):
             (16384, 4096, 8192),
             (65536, 4096, 8192),
         ):
-            # 64-bit: host-memory driven, independent of guest RAM tier (Vista/Win7 4G vs Win10 8G)
+            # 64-bit Win7+: host-memory driven, independent of guest RAM tier (Win7 4G vs Win10 8G)
             self.assertEqual(vag_create.max_vram_mib("x64", host_mib), exp_max_64)
             self.assertEqual(vag_create.default_vram_mib("x64", host_mib), exp_def_64)
-            for guest, build in (("vista", "6002"), ("win7", "7601"), ("win10", "19045")):
+            for guest, build in (("win7", "7601"), ("win10", "19045")):
                 prof = vag_create.default_hardware_profile(guest, "x64", build, host_memory_mib=host_mib)
                 self.assertEqual(prof.vram_mib, exp_def_64)
+            # Vista x64 (< 7000): locked at 2048 regardless of host RAM for Aero Glass / WinSAT compatibility
+            self.assertEqual(vag_create.max_vram_mib("x64", host_mib, build=6002), 2048)
+            self.assertEqual(vag_create.default_vram_mib("x64", host_mib, build=6002), 2048)
+            prof_vista = vag_create.default_hardware_profile("vista", "x64", "6002", host_memory_mib=host_mib)
+            self.assertEqual(prof_vista.vram_mib, 2048)
             # 32-bit x86: strictly locked at 2048 regardless of host RAM
             self.assertEqual(vag_create.max_vram_mib("x86", host_mib), 2048)
             self.assertEqual(vag_create.default_vram_mib("x86", host_mib), 2048)
             prof_x86 = vag_create.default_hardware_profile("win7", "x86", "7601", host_memory_mib=host_mib)
             self.assertEqual(prof_x86.vram_mib, 2048)
 
-        # Validation enforces both x86 2048 ceiling and <= 8 GB Mac 4096 ceiling
+        # Validation enforces x86 2048 ceiling, Vista (< 7000) 2048 ceiling, and <= 8 GB Mac 4096 ceiling
         vag_create.validate_vram_mib("x64", 4096, 8192)
         with self.assertRaises(ValueError):
             vag_create.validate_vram_mib("x64", 8192, 8192)
@@ -1653,6 +1719,8 @@ class ExpressInstallUXPythonParityTests(unittest.TestCase):
         vag_create.validate_vram_mib("x64", 8192, 65536)
         with self.assertRaises(ValueError):
             vag_create.validate_vram_mib("x86", 4096, 65536)
+        with self.assertRaises(ValueError):
+            vag_create.validate_vram_mib("x64", 4096, 65536, build=6002)
 
 
 if __name__ == "__main__":

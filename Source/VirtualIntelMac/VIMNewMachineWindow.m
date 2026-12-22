@@ -2715,8 +2715,16 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         self.windowsVRAMPopup.lastItem.enabled=YES;
         if(mib.unsignedIntegerValue==targetVRAM)[self.windowsVRAMPopup selectItem:self.windowsVRAMPopup.lastItem];
     }
-    self.windowsVRAMPopup.enabled=caps.is64Bit&&!self.creating;
-    self.windowsVRAMHintLabel.hidden=caps.is64Bit;
+    self.windowsVRAMPopup.enabled=caps.is64Bit&&maxVRAM>2048&&!self.creating;
+    if(!caps.is64Bit) {
+        self.windowsVRAMHintLabel.stringValue=VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.");
+        self.windowsVRAMHintLabel.hidden=NO;
+    } else if(maxVRAM<=2048) {
+        self.windowsVRAMHintLabel.stringValue=VIMLocalized(@"settings.vram.hint-vista", @"Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility.");
+        self.windowsVRAMHintLabel.hidden=NO;
+    } else {
+        self.windowsVRAMHintLabel.hidden=YES;
+    }
 }
 - (void)syncWindowsVRAMControlForGuest:(NSString *)guest seed:(nullable NSDictionary<NSString *, id> *)seed {
     [self syncWindowsVRAMControlForGuest:guest seed:seed hostMemoryMiB:VIMWindowsHostPhysicalMemoryMiB()];
@@ -3596,6 +3604,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     }
 
     VIMWindowsCapabilities createCaps=VIMWindowsCapabilitiesForConfiguration(guest,createOptions);
+    NSUInteger createMaxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(guest,createOptions,VIMWindowsHostPhysicalMemoryMiB());
     void (^setControlsEnabled)(BOOL)=^(BOOL enabled){
         self.chooseButton.enabled=self.backButton.enabled=self.changeISOButton.enabled=self.clearISOButton.enabled=
         self.locationPopup.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=
@@ -3604,7 +3613,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         self.windowsUpdatesImportButton.enabled=self.windowsAdvancedToggle.enabled=self.windowsProductKeyField.enabled=enabled;
         self.windowsUEFICheckbox.enabled=enabled&&createCaps.supportsOVMF64&&[self windowsISOAllowsUEFI]&&!createCaps.requiresTPM2;
         self.windowsTPMCheckbox.enabled=enabled&&createCaps.supportsTPM2&&!createCaps.requiresTPM2&&(self.windowsUEFICheckbox.state==NSControlStateValueOn);
-        self.windowsVRAMPopup.enabled=enabled&&createCaps.is64Bit;
+        self.windowsVRAMPopup.enabled=enabled&&createCaps.is64Bit&&createMaxVRAM>2048;
         self.windowsUpdatesCheckbox.enabled=enabled&&self.windowsUpdatesCompatible;
         self.windowsAutoLogonCheckbox.enabled=enabled&&(expressPass.length>0);
         self.createButton.enabled=enabled&&!self.inspectingISO;

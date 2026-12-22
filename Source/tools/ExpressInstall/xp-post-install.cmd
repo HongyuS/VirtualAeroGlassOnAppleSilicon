@@ -92,16 +92,7 @@ if defined VAG_USERNAME if /I not "%VAG_USERNAME%"=="Administrator" (
 
     rem Resolve localized Administrators group name via Well-Known SID S-1-5-32-544 (locale-independent).
     set "ADM_GROUP="
-    set "SID_VBS=%TEMP%\vag_adm_sid.vbs"
-    (
-        echo On Error Resume Next
-        echo Set s = GetObject^("winmgmts:\\.\root\cimv2:Win32_SID.SID='S-1-5-32-544'"^)
-        echo If Not s Is Nothing Then If Len^(s.AccountName^) ^> 0 Then WScript.Echo s.AccountName
-    ) > "!SID_VBS!"
-    for /f "usebackq delims=" %%G in (`cscript //nologo "!SID_VBS!" 2^>nul`) do (
-        if not defined ADM_GROUP set "ADM_GROUP=%%G"
-    )
-    if defined SID_VBS if exist "!SID_VBS!" del /f /q "!SID_VBS!" >nul 2>&1
+    call :resolve_admin_group ADM_GROUP
     if not defined ADM_GROUP set "ADM_GROUP=Administrators"
     call :log "Adding %VAG_USERNAME% to local group !ADM_GROUP!..."
     net localgroup "!ADM_GROUP!" "%VAG_USERNAME%" /add >>"%LOG%" 2>&1
@@ -208,6 +199,39 @@ if "%NEEDS_REBOOT%"=="1" if "%VAG_AUTO_REBOOT%"=="1" (
 )
 
 exit /b 0
+
+:resolve_admin_group
+setlocal DisableDelayedExpansion
+set "RAG_VAR=%~1"
+set "RAG_VAL="
+set "RAG_AGENT_NAME=vag-agent-x86.exe"
+if /I "%RUNTIME_ARCH%"=="x64" set "RAG_AGENT_NAME=vag-agent.exe"
+set "RAG_AGENT="
+if exist "%MEDIA%\tools\agent\%RAG_AGENT_NAME%" set "RAG_AGENT=%MEDIA%\tools\agent\%RAG_AGENT_NAME%"
+if not defined RAG_AGENT if exist "%MEDIA%\tools\%RAG_AGENT_NAME%" set "RAG_AGENT=%MEDIA%\tools\%RAG_AGENT_NAME%"
+if not defined RAG_AGENT if exist "%VAG_ROOT%\tools\agent\%RAG_AGENT_NAME%" set "RAG_AGENT=%VAG_ROOT%\tools\agent\%RAG_AGENT_NAME%"
+if not defined RAG_AGENT if exist "%VAG_ROOT%\tools\%RAG_AGENT_NAME%" set "RAG_AGENT=%VAG_ROOT%\tools\%RAG_AGENT_NAME%"
+set "RAG_OUT=%TEMP%\vag_adm_sid_%RANDOM%_%RANDOM%.log"
+if defined RAG_AGENT (
+    "%RAG_AGENT%" --resolve-admin-group "%RAG_OUT%" >nul 2>&1
+    if exist "%RAG_OUT%" (
+        for /f "usebackq delims=" %%G in ("%RAG_OUT%") do (
+            if not defined RAG_VAL set "RAG_VAL=%%G"
+        )
+    )
+)
+if not defined RAG_VAL if exist "%SystemRoot%\System32\wbem\wmic.exe" (
+    "%SystemRoot%\System32\wbem\wmic.exe" group where "SID='S-1-5-32-544'" get Name /value 2>nul | findstr /I "Name=" > "%RAG_OUT%"
+    if exist "%RAG_OUT%" (
+        for /f "usebackq tokens=1,* delims==" %%A in ("%RAG_OUT%") do (
+            if /I "%%A"=="Name" for /f "delims=" %%C in ("%%B") do (
+                if not defined RAG_VAL set "RAG_VAL=%%C"
+            )
+        )
+    )
+)
+if defined RAG_OUT if exist "%RAG_OUT%" del /f /q "%RAG_OUT%" >nul 2>&1
+endlocal & set "%RAG_VAR%=%RAG_VAL%" & exit /b 0
 
 :log
 setlocal EnableDelayedExpansion

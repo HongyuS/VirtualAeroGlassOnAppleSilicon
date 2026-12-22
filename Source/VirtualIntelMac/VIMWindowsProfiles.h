@@ -41,6 +41,7 @@ static const NSUInteger VIMWindowsBuildXPRTM = 2600;
 static const NSUInteger VIMWindowsBuildLonghornPostResetAHCI = 5219; // msahci.sys, e1g60, HPET, Q35-safe acpi.sys
 static const NSUInteger VIMWindowsBuildVistaRTM = 6000;              // WDDM 1.0+, safe Hyper-V enlightenments
 static const NSUInteger VIMWindowsBuildWin7HDA = 6500;               // Reliable inbox HDA + MSI
+static const NSUInteger VIMWindowsBuildWin7HighVRAM = 7000;          // 64-bit WinSAT supports >= 4 GiB VRAM (Vista < 7000 wraps at 4 GiB)
 static const NSUInteger VIMWindowsBuildWin7RTM = 7600;               // Win7 Hyper-V baseline (no AVX/XSAVE)
 static const NSUInteger VIMWindowsBuildWin7SP1 = 7601;               // Kernel XSAVE/AVX support
 static const NSUInteger VIMWindowsBuildWin8HV = 8100;                // Hyper-V synic/stimer/runtime
@@ -839,29 +840,32 @@ static inline NSUInteger VIMWindowsHostPhysicalMemoryMiB(void) {
 /// configuration and host physical memory:
 /// - All 32-bit x86 guests are strictly locked to 2048 MiB (`hostmem=2G`) because
 ///   32-bit `viogpu3d.sys` cannot address >= 4 GiB BAR4 (`0xFFFFFFFF` unaligned trap).
-/// - 64-bit guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) cap at 4096 MiB
+/// - Windows Vista and earlier (`build < 7000`) are capped at 2048 MiB because
+///   Vista WDDM 1.0 `WinSAT.exe` fails/wraps on `4096 MiB` (`0x1_0000_0000`),
+///   permanently disabling Aero Glass.
+/// - 64-bit Windows 7+ guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) cap at 4096 MiB
 ///   (never offer or allocate 8 GiB VRAM on an 8 GiB Mac).
-/// - 64-bit guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) cap at 8192 MiB.
+/// - 64-bit Windows 7+ guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) cap at 8192 MiB.
 static inline NSUInteger VIMWindowsMaxVRAMMiBForHostMemory(NSString * _Nullable guest,
                                                            NSDictionary * _Nullable config,
                                                            NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
-    if (!caps.is64Bit) {
+    if (!caps.is64Bit || !VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin7HighVRAM)) {
         return 2048;
     }
     return (hostMemoryMiB <= 8192) ? 4096 : 8192;
 }
 
-/// Default Windows Neptune VRAM (MiB) derived from guest architecture and host
-/// physical memory (independent of guest RAM):
-/// - All 32-bit x86 guests are strictly locked to 2048 MiB (`hostmem=2G`).
-/// - 64-bit guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) default to 2048 MiB.
-/// - 64-bit guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) default to 4096 MiB.
+/// Default Windows Neptune VRAM (MiB) derived from guest architecture, build,
+/// and host physical memory (independent of guest RAM):
+/// - All 32-bit x86 guests and Windows Vista / earlier (`build < 7000`) default to 2048 MiB.
+/// - 64-bit Windows 7+ guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) default to 2048 MiB.
+/// - 64-bit Windows 7+ guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) default to 4096 MiB.
 static inline NSUInteger VIMWindowsDefaultVRAMMiBForHostMemory(NSString * _Nullable guest,
                                                                NSDictionary * _Nullable config,
                                                                NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
-    if (!caps.is64Bit) {
+    if (!caps.is64Bit || !VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin7HighVRAM)) {
         return 2048;
     }
     return (hostMemoryMiB <= 8192) ? 2048 : 4096;
@@ -3098,7 +3102,7 @@ static inline NSString *VIMWindowsRenderXPWinntSIFWithProductKey(NSString *usern
          "OemPreinstall=No\r\n"
          "TargetPath=\\WINDOWS\r\n"
          "FileSystem=ConvertNTFS\r\n"
-         "Repartition=Yes\r\n"
+         "Repartition=No\r\n"
          "WaitForReboot=\"No\"\r\n"
          "DriverSigningPolicy=Ignore\r\n"
          "NonDriverSigningPolicy=Ignore\r\n\r\n"
@@ -3135,6 +3139,242 @@ static inline NSString *VIMWindowsRenderXPWinntSIFWithProductKey(NSString *usern
 
 static inline NSString *VIMWindowsRenderXPWinntSIF(NSString *username, NSString * _Nullable password, NSString * _Nullable language) {
     return VIMWindowsRenderXPWinntSIFWithProductKey(username, password, language, nil);
+}
+
+/// Returns YES when a newly created Windows virtual disk should be pre-initialized
+/// with a 4 KiB-aligned (LBA 2048 / 1 MiB) MBR partition table.
+/// NT 5.x and pre-reset Longhorn (`build < 5219`, `!hasInboxAHCI`) text-mode Setup
+/// aligns new partitions at legacy LBA 63 (31.5 KiB), splitting every 4 KiB NTFS
+/// cluster across host APFS and QCOW2 block boundaries. Vista+ (`build >= 5219`)
+/// aligns partitions to 1 MiB natively and uses GPT under UEFI.
+static inline BOOL VIMWindowsRequiresPrealignedMBR(NSString * _Nullable guest,
+                                                   NSDictionary * _Nullable config) {
+    return !VIMWindowsCapabilitiesForConfiguration(guest, config).hasInboxAHCI;
+}
+
+/// Layout metadata for a 4 KiB-aligned FAT32 (`0x0C`) partition starting at LBA 2048.
+typedef struct {
+    uint32_t startLBA;
+    uint32_t sectorCount;
+    uint8_t sectorsPerCluster;
+    uint16_t reservedSectors;
+    uint32_t fatSectors;
+    uint32_t clusterCount;
+    uint32_t fat1LBA;
+    uint32_t fat2LBA;
+} VIMWindowsAlignedFAT32Layout;
+
+/// Computes cylinder-safe, 4 KiB-aligned FAT32 geometry for an NT 5.x virtual disk.
+/// Clamps the partition end within whole `255x63` cylinders so Windows XP text-mode
+/// Setup (`USETUP.EXE`) never reports Partition 1 larger than Disk 0, and aligns
+/// `reservedSectors + 2 * fatSectors` to 8 sectors (4 KiB) with `sectorsPerCluster >= 8`
+/// so `FileSystem=ConvertNTFS` (`AUTOCONV.EXE`) preserves 4 KiB NTFS clusters.
+static inline BOOL VIMWindowsComputeAlignedFAT32Layout(NSUInteger diskGiB,
+                                                       VIMWindowsAlignedFAT32Layout *outLayout) {
+    if (diskGiB == 0 || !outLayout) return NO;
+    const uint32_t kStartLBA = 2048U;
+    const uint64_t kSectorsPerGiB = 2097152ULL; // 1 GiB / 512 B
+    const uint64_t kSectorsPerCyl = 255ULL * 63ULL; // 16065
+    uint64_t totalSectors = (diskGiB >= 2048UL)
+        ? (uint64_t)UINT32_MAX
+        : ((uint64_t)diskGiB * kSectorsPerGiB);
+    uint64_t cylAlignedEnd = (totalSectors / kSectorsPerCyl) * kSectorsPerCyl;
+    if (cylAlignedEnd <= kStartLBA) return NO;
+    uint32_t sectorCount = (uint32_t)((cylAlignedEnd - kStartLBA) & ~7ULL);
+    if (sectorCount == 0) return NO;
+
+    uint8_t spc = (diskGiB <= 8UL) ? 8U : ((diskGiB <= 16UL) ? 16U : ((diskGiB <= 32UL) ? 32U : 64U));
+    const uint16_t rsvd = 32U;
+    const uint64_t numFATs = 2ULL;
+    if ((uint64_t)sectorCount <= (uint64_t)rsvd + 16ULL) return NO;
+
+    uint64_t tmp1 = (uint64_t)sectorCount - (uint64_t)rsvd;
+    uint64_t tmp2 = 128ULL * (uint64_t)spc + 1ULL;
+    uint64_t rawFat = (tmp1 + tmp2 - 1ULL) / tmp2;
+    uint64_t fatSz = (rawFat + 7ULL) & ~7ULL;
+    uint64_t clusters = 0;
+    for (;;) {
+        if ((uint64_t)rsvd + numFATs * fatSz >= (uint64_t)sectorCount) return NO;
+        uint64_t dataSectors = (uint64_t)sectorCount - (uint64_t)rsvd - numFATs * fatSz;
+        clusters = dataSectors / (uint64_t)spc;
+        if (clusters + 2ULL <= fatSz * 128ULL) break;
+        fatSz += 8ULL;
+    }
+    if (clusters < 65525ULL || clusters > 0x0FFFFFF4ULL || fatSz > UINT32_MAX) return NO;
+
+    outLayout->startLBA = kStartLBA;
+    outLayout->sectorCount = sectorCount;
+    outLayout->sectorsPerCluster = spc;
+    outLayout->reservedSectors = rsvd;
+    outLayout->fatSectors = (uint32_t)fatSz;
+    outLayout->clusterCount = (uint32_t)clusters;
+    outLayout->fat1LBA = kStartLBA + (uint32_t)rsvd;
+    outLayout->fat2LBA = outLayout->fat1LBA + (uint32_t)fatSz;
+    return YES;
+}
+
+/// Builds a 512-byte MBR containing a single inactive (`0x00`) FAT32 LBA (`0x0C`)
+/// primary partition starting at LBA 2048 (1 MiB) sized via `VIMWindowsComputeAlignedFAT32Layout`.
+/// Keeping the entry inactive lets Windows XP `BOOTFIX.BIN` boot directly from the
+/// installer ISO on first boot; text-mode Setup marks it active (`0x80`) before rebooting.
+static inline NSData * _Nullable VIMWindowsBuildAlignedMBRData(NSUInteger diskGiB) {
+    VIMWindowsAlignedFAT32Layout layout;
+    if (!VIMWindowsComputeAlignedFAT32Layout(diskGiB, &layout)) return nil;
+    uint64_t endLBA = (uint64_t)layout.startLBA + (uint64_t)layout.sectorCount - 1ULL;
+
+    NSMutableData *mbr = [NSMutableData dataWithLength:512];
+    uint8_t *b = (uint8_t *)mbr.mutableBytes;
+
+    void (^encodeCHS)(uint64_t, uint8_t *) = ^(uint64_t lba, uint8_t *out) {
+        const uint64_t kSectorsPerCyl = 255ULL * 63ULL;
+        uint64_t cyl = lba / kSectorsPerCyl;
+        if (cyl >= 1024ULL) {
+            out[0] = 0xFE;
+            out[1] = 0xFF;
+            out[2] = 0xFF;
+            return;
+        }
+        uint64_t rem = lba % kSectorsPerCyl;
+        uint64_t head = rem / 63ULL;
+        uint64_t sector = (rem % 63ULL) + 1ULL;
+        out[0] = (uint8_t)head;
+        out[1] = (uint8_t)((sector & 0x3FU) | ((cyl >> 2) & 0xC0U));
+        out[2] = (uint8_t)(cyl & 0xFFU);
+    };
+
+    uint8_t *entry = b + 446;
+    entry[0] = 0x00; // Inactive so BOOTFIX.BIN boots the installer ISO without prompting
+    encodeCHS(layout.startLBA, entry + 1);
+    entry[4] = 0x0C; // FAT32 (LBA) for unattended XP selection + FileSystem=ConvertNTFS
+    encodeCHS(endLBA, entry + 5);
+    entry[8]  = (uint8_t)(layout.startLBA & 0xFFU);
+    entry[9]  = (uint8_t)((layout.startLBA >> 8) & 0xFFU);
+    entry[10] = (uint8_t)((layout.startLBA >> 16) & 0xFFU);
+    entry[11] = (uint8_t)((layout.startLBA >> 24) & 0xFFU);
+    entry[12] = (uint8_t)(layout.sectorCount & 0xFFU);
+    entry[13] = (uint8_t)((layout.sectorCount >> 8) & 0xFFU);
+    entry[14] = (uint8_t)((layout.sectorCount >> 16) & 0xFFU);
+    entry[15] = (uint8_t)((layout.sectorCount >> 24) & 0xFFU);
+
+    b[510] = 0x55;
+    b[511] = 0xAA;
+    return [mbr copy];
+}
+
+/// Writes a sparse raw seed image containing the pre-aligned MBR (sector 0) plus a valid
+/// empty FAT32 volume at LBA 2048 (VBR, FSInfo, backup VBR/FSInfo, and FAT1/FAT2 head
+/// sectors). Convert with `qemu-img convert -f raw -O qcow2` followed by `qemu-img resize`
+/// to materialize the full sparse virtual disk cleanly on APFS, HFS+, and exFAT.
+static inline BOOL VIMWindowsWriteAlignedFAT32SeedImage(NSUInteger diskGiB,
+                                                        NSURL *rawFileURL,
+                                                        NSError * _Nullable * _Nullable error) {
+    VIMWindowsAlignedFAT32Layout layout;
+    NSData *mbrData = VIMWindowsBuildAlignedMBRData(diskGiB);
+    if (!mbrData || !VIMWindowsComputeAlignedFAT32Layout(diskGiB, &layout) || !rawFileURL.isFileURL) {
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:@{
+                NSLocalizedDescriptionKey: @"Invalid disk size or output path for pre-aligned FAT32 disk image."
+            }];
+        }
+        return NO;
+    }
+
+    void (^putLE16)(uint8_t *, uint16_t) = ^(uint8_t *p, uint16_t v) {
+        p[0] = (uint8_t)(v & 0xFFU);
+        p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    };
+    void (^putLE32)(uint8_t *, uint32_t) = ^(uint8_t *p, uint32_t v) {
+        p[0] = (uint8_t)(v & 0xFFU);
+        p[1] = (uint8_t)((v >> 8) & 0xFFU);
+        p[2] = (uint8_t)((v >> 16) & 0xFFU);
+        p[3] = (uint8_t)((v >> 24) & 0xFFU);
+    };
+
+    // FAT32 Volume Boot Record (VBR) at LBA 2048 and backup at LBA 2054.
+    uint8_t vbr[512];
+    memset(vbr, 0, sizeof(vbr));
+    vbr[0] = 0xEB; vbr[1] = 0x58; vbr[2] = 0x90;
+    memcpy(vbr + 3, "MSWIN4.1", 8);
+    putLE16(vbr + 11, 512U);                    // BPB_BytsPerSec
+    vbr[13] = layout.sectorsPerCluster;         // BPB_SecPerClus
+    putLE16(vbr + 14, layout.reservedSectors);  // BPB_RsvdSecCnt (32)
+    vbr[16] = 2U;                               // BPB_NumFATs
+    vbr[21] = 0xF8;                             // BPB_Media (fixed disk)
+    putLE16(vbr + 24, 63U);                     // BPB_SecPerTrk
+    putLE16(vbr + 26, 255U);                    // BPB_NumHeads
+    putLE32(vbr + 28, layout.startLBA);         // BPB_HiddSec (2048)
+    putLE32(vbr + 32, layout.sectorCount);      // BPB_TotSec32
+    putLE32(vbr + 36, layout.fatSectors);       // BPB_FATSz32
+    putLE32(vbr + 44, 2U);                      // BPB_RootClus
+    putLE16(vbr + 48, 1U);                      // BPB_FSInfo
+    putLE16(vbr + 50, 6U);                      // BPB_BkBootSec
+    vbr[64] = 0x80;                             // BS_DrvNum
+    vbr[66] = 0x29;                             // BS_BootSig
+    putLE32(vbr + 67, 0x20485850U);             // BS_VolID
+    memcpy(vbr + 71, "NO NAME    ", 11);        // BS_VolLab
+    memcpy(vbr + 82, "FAT32   ", 8);            // BS_FilSysType
+    vbr[510] = 0x55; vbr[511] = 0xAA;
+
+    // FAT32 FSInfo at LBA 2049 and backup at LBA 2055.
+    uint8_t fsi[512];
+    memset(fsi, 0, sizeof(fsi));
+    putLE32(fsi + 0, 0x41615252U);              // FSI_LeadSig ("RRaA")
+    putLE32(fsi + 484, 0x61417272U);            // FSI_StrucSig ("rrAa")
+    putLE32(fsi + 488, layout.clusterCount - 1U); // FSI_Free_Count (cluster 2 allocated)
+    putLE32(fsi + 492, 3U);                     // FSI_Nxt_Free
+    putLE32(fsi + 508, 0xAA550000U);            // FSI_TrailSig
+
+    // FAT1[0] and FAT2[0]: media descriptor + clean EOC + root dir cluster 2 EOC.
+    uint8_t fat0[512];
+    memset(fat0, 0, sizeof(fat0));
+    putLE32(fat0 + 0, 0x0FFFFFF8U);
+    putLE32(fat0 + 4, 0x0FFFFFFFU);
+    putLE32(fat0 + 8, 0x0FFFFFFFU);
+
+    const char *fsPath = rawFileURL.fileSystemRepresentation;
+    int fd = open(fsPath, O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        return NO;
+    }
+
+    const struct {
+        uint64_t lba;
+        const uint8_t *bytes;
+    } writes[] = {
+        { 0ULL, (const uint8_t *)mbrData.bytes },
+        { (uint64_t)layout.startLBA, vbr },
+        { (uint64_t)layout.startLBA + 1ULL, fsi },
+        { (uint64_t)layout.startLBA + 6ULL, vbr },
+        { (uint64_t)layout.startLBA + 7ULL, fsi },
+        { (uint64_t)layout.fat1LBA, fat0 },
+        { (uint64_t)layout.fat2LBA, fat0 },
+    };
+
+    for (size_t i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
+        off_t baseOff = (off_t)(writes[i].lba * 512ULL);
+        size_t done = 0;
+        while (done < 512U) {
+            ssize_t n = pwrite(fd, writes[i].bytes + done, 512U - done, baseOff + (off_t)done);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                int saved = errno;
+                close(fd);
+                unlink(fsPath);
+                if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:saved userInfo:nil];
+                return NO;
+            }
+            done += (size_t)n;
+        }
+    }
+
+    if (close(fd) != 0) {
+        int saved = errno;
+        unlink(fsPath);
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:saved userInfo:nil];
+        return NO;
+    }
+    return YES;
 }
 
 /// Builds a 1.44 MiB (2880 x 512) FAT12 floppy image containing `WINNT.SIF` in its root directory.

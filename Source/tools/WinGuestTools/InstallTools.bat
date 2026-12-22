@@ -60,18 +60,51 @@ if "%ENABLE_DEV_HARNESS%"=="1" (
     if defined ARGS (set "ARGS=%ARGS% /enable-dev-harness") else (set "ARGS=/enable-dev-harness")
 )
 
-set "ELEV_VBS=%TEMP%\vag_elevate_%RANDOM%_%RANDOM%.vbs"
-> "%ELEV_VBS%" echo Set sh = CreateObject("Shell.Application")
->> "%ELEV_VBS%" echo args = ""
->> "%ELEV_VBS%" echo If WScript.Arguments.Count = 2 Then args = WScript.Arguments(1)
->> "%ELEV_VBS%" echo sh.ShellExecute WScript.Arguments(0), args, "", "runas", 1
-if defined ARGS (
-    "%SYSNATIVE%\cscript.exe" //nologo "%ELEV_VBS%" "%SELF%" "%ARGS%"
+set "ELEV_SCRIPT_DIR=%~dp0"
+set "ELEV_ROOT=%ELEV_SCRIPT_DIR%"
+if not exist "%ELEV_ROOT%agent\vag-agent.exe" if not exist "%ELEV_ROOT%agent\vag-agent-x86.exe" (
+    if exist "%ELEV_SCRIPT_DIR%..\agent\vag-agent.exe" (
+        for %%I in ("%ELEV_SCRIPT_DIR%..") do set "ELEV_ROOT=%%~fI"
+    ) else if exist "%ELEV_SCRIPT_DIR%..\agent\vag-agent-x86.exe" (
+        for %%I in ("%ELEV_SCRIPT_DIR%..") do set "ELEV_ROOT=%%~fI"
+    )
+)
+if not "%ELEV_ROOT:~-1%"=="\" set "ELEV_ROOT=%ELEV_ROOT%\"
+set "ELEV_ARCH=x64"
+if /I "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 set "ELEV_ARCH=x86"
+set "ELEV_PF=%ProgramFiles%"
+if defined ProgramW6432 set "ELEV_PF=%ProgramW6432%"
+set "ELEV_AGENT="
+if /I "%ELEV_ARCH%"=="x86" (
+    if exist "%ELEV_ROOT%agent\vag-agent-x86.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent-x86.exe"
 ) else (
-    "%SYSNATIVE%\cscript.exe" //nologo "%ELEV_VBS%" "%SELF%"
+    if exist "%ELEV_ROOT%agent\vag-agent.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent.exe"
+)
+if not defined ELEV_AGENT if exist "%ELEV_ROOT%agent\vag-agent-x86.exe" set "ELEV_AGENT=%ELEV_ROOT%agent\vag-agent-x86.exe"
+
+set "ELEV_RC=1"
+if defined ELEV_AGENT goto :elevate_via_agent
+if exist "%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" goto :elevate_via_ps
+if exist "%ELEV_PF%\Virtual Aero Glass\vag-agent.exe" set "ELEV_AGENT=%ELEV_PF%\Virtual Aero Glass\vag-agent.exe"
+if defined ELEV_AGENT goto :elevate_via_agent
+goto :elevate_done
+
+:elevate_via_agent
+if defined ARGS (
+    "%ELEV_AGENT%" --elevate "%SELF%" "%ARGS%"
+) else (
+    "%ELEV_AGENT%" --elevate "%SELF%"
 )
 set "ELEV_RC=%errorlevel%"
-if defined ELEV_VBS if exist "%ELEV_VBS%" del /f /q "%ELEV_VBS%" >nul 2>&1
+goto :elevate_done
+
+:elevate_via_ps
+set "VAG_ELEV_TARGET=%SELF%"
+set "VAG_ELEV_ARGS=%ARGS%"
+"%SYSNATIVE%\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "try { if ($env:VAG_ELEV_ARGS) { Start-Process -FilePath $env:VAG_ELEV_TARGET -ArgumentList $env:VAG_ELEV_ARGS -Verb RunAs -ErrorAction Stop } else { Start-Process -FilePath $env:VAG_ELEV_TARGET -Verb RunAs -ErrorAction Stop } } catch { exit 1 }" >nul 2>&1
+set "ELEV_RC=%errorlevel%"
+
+:elevate_done
 if not "%ELEV_RC%"=="0" (
     echo ERROR: Automatic elevation failed ^(exit code %ELEV_RC%^).
     echo Please right-click InstallTools.bat and select "Run as administrator".
@@ -232,6 +265,7 @@ if not exist "%AGENT_SRC%" (
     >> "%INSTALL_LOG%" echo ERROR: Guest Agent executable not found for %ARCH%: %AGENT_SRC%
     goto :fail
 )
+set "AGENT_HELPER=%AGENT_SRC%"
 
 if "%SKIP_DRIVER%"=="1" goto :skip_driver_steps
 
@@ -404,6 +438,7 @@ if errorlevel 1 (
     goto :fail
 )
 "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\vag-agent.exe" >nul 2>&1
+set "AGENT_HELPER=%AGENT_DIR%\vag-agent.exe"
 
 if "%HAS_ICACLS%"=="1" (
     "%SYSNATIVE%\icacls.exe" "%VAG_DATA_DIR%" /grant "*S-1-5-32-545:(OI)(CI)M" /T >nul 2>&1
@@ -564,7 +599,10 @@ if /I "%TLS_CHOICE%"=="Y" (
 
 if "%NOWINSAT%"=="1" goto :after_winsat
 if "%IS_LEGACY_TLS_OS%"=="0" goto :after_winsat
-if exist "%WINDIR%\Performance\WinSAT\DataStore\*Formal.Assessment*.xml" (
+set "HAS_WINSAT_FORMAL=0"
+if exist "%WINDIR%\Performance\WinSAT\DataStore\*Formal.Assessment*.xml" set "HAS_WINSAT_FORMAL=1"
+if exist "%WINDIR%\Performance\WinSAT\DataStore\*Assessment (Formal)*.xml" set "HAS_WINSAT_FORMAL=1"
+if "%HAS_WINSAT_FORMAL%"=="1" (
     echo.
     echo Existing WinSAT Aero performance rating detected; skipping winsat scheduling.
     goto :after_winsat
@@ -663,325 +701,21 @@ set "V_INF=%~1"
 set "V_ARCH=%~2"
 set "V_TESTSIGN=%~3"
 set "V_PNPRC=%~4"
-set "V_VBS=%TEMP%\vag_verify_drv_%RANDOM%_%RANDOM%.vbs"
 set "V_OUT=%TEMP%\vag_verify_drv_%RANDOM%_%RANDOM%.log"
-> "%V_VBS%" echo Option Explicit
->> "%V_VBS%" echo Dim fso, sh, infPath, arch, testSigning, pnpRc, sysnative
->> "%V_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
->> "%V_VBS%" echo Set sh = CreateObject("WScript.Shell")
->> "%V_VBS%" echo infPath = WScript.Arguments(0)
->> "%V_VBS%" echo arch = LCase(WScript.Arguments(1))
->> "%V_VBS%" echo testSigning = (WScript.Arguments(2) = "1")
->> "%V_VBS%" echo pnpRc = WScript.Arguments(3)
->> "%V_VBS%" echo sysnative = WScript.Arguments(4)
->> "%V_VBS%" echo Function RegReadStr(path)
->> "%V_VBS%" echo   On Error Resume Next
->> "%V_VBS%" echo   Dim v : v = sh.RegRead(path)
->> "%V_VBS%" echo   If Err.Number ^<^> 0 Or IsNull(v) Or IsEmpty(v) Then
->> "%V_VBS%" echo     Err.Clear : RegReadStr = ""
->> "%V_VBS%" echo   Else
->> "%V_VBS%" echo     RegReadStr = CStr(v)
->> "%V_VBS%" echo   End If
->> "%V_VBS%" echo End Function
->> "%V_VBS%" echo Function RegReadInt(path, defVal)
->> "%V_VBS%" echo   On Error Resume Next
->> "%V_VBS%" echo   Dim v : v = sh.RegRead(path)
->> "%V_VBS%" echo   If Err.Number ^<^> 0 Or IsNull(v) Or IsEmpty(v) Then
->> "%V_VBS%" echo     Err.Clear : RegReadInt = defVal
->> "%V_VBS%" echo   Else
->> "%V_VBS%" echo     RegReadInt = CLng(v)
->> "%V_VBS%" echo   End If
->> "%V_VBS%" echo End Function
->> "%V_VBS%" echo Function ParseQuad(s)
->> "%V_VBS%" echo   Dim t, parts, i, seg, j, ch, res(3)
->> "%V_VBS%" echo   t = Trim(CStr(s))
->> "%V_VBS%" echo   If Len(t) = 0 Or Right(t, 1) = "." Then ParseQuad = Empty : Exit Function
->> "%V_VBS%" echo   parts = Split(t, ".")
->> "%V_VBS%" echo   If UBound(parts) ^< 0 Or UBound(parts) ^> 3 Then ParseQuad = Empty : Exit Function
->> "%V_VBS%" echo   For i = 0 To 3 : res(i) = 0 : Next
->> "%V_VBS%" echo   For i = 0 To UBound(parts)
->> "%V_VBS%" echo     seg = Trim(parts(i))
->> "%V_VBS%" echo     If Len(seg) = 0 Then ParseQuad = Empty : Exit Function
->> "%V_VBS%" echo     For j = 1 To Len(seg)
->> "%V_VBS%" echo       ch = Mid(seg, j, 1)
->> "%V_VBS%" echo       If ch ^< "0" Or ch ^> "9" Then ParseQuad = Empty : Exit Function
->> "%V_VBS%" echo     Next
->> "%V_VBS%" echo     res(i) = CDbl(seg)
->> "%V_VBS%" echo   Next
->> "%V_VBS%" echo   ParseQuad = res
->> "%V_VBS%" echo End Function
->> "%V_VBS%" echo Function CompareQuad(a, b)
->> "%V_VBS%" echo   Dim i
->> "%V_VBS%" echo   If (Not IsArray(a)) Or (Not IsArray(b)) Then CompareQuad = 0 : Exit Function
->> "%V_VBS%" echo   For i = 0 To 3
->> "%V_VBS%" echo     If a(i) ^< b(i) Then CompareQuad = -1 : Exit Function
->> "%V_VBS%" echo     If a(i) ^> b(i) Then CompareQuad = 1 : Exit Function
->> "%V_VBS%" echo   Next
->> "%V_VBS%" echo   CompareQuad = 0
->> "%V_VBS%" echo End Function
->> "%V_VBS%" echo Function ParseInfDriverVer(path)
->> "%V_VBS%" echo   ParseInfDriverVer = ""
->> "%V_VBS%" echo   If Not fso.FileExists(path) Then Exit Function
->> "%V_VBS%" echo   On Error Resume Next
->> "%V_VBS%" echo   Dim ts, st, b, isUtf16, isUtf8Bom, fullText, lines, li, line, sc, inVer, eqPos, k, v, cPos, verStr
->> "%V_VBS%" echo   isUtf16 = False : isUtf8Bom = False : fullText = ""
->> "%V_VBS%" echo   Set st = CreateObject("ADODB.Stream")
->> "%V_VBS%" echo   st.Type = 1 : st.Open : st.LoadFromFile path
->> "%V_VBS%" echo   If Err.Number = 0 Then
->> "%V_VBS%" echo     If st.Size ^>= 2 Then
->> "%V_VBS%" echo       b = st.Read(3)
->> "%V_VBS%" echo       If LenB(b) ^>= 2 Then
->> "%V_VBS%" echo         If AscB(MidB(b, 1, 1)) = 255 And AscB(MidB(b, 2, 1)) = 254 Then isUtf16 = True
->> "%V_VBS%" echo       End If
->> "%V_VBS%" echo       If (Not isUtf16) And LenB(b) ^>= 3 Then
->> "%V_VBS%" echo         If AscB(MidB(b, 1, 1)) = 239 And AscB(MidB(b, 2, 1)) = 187 And AscB(MidB(b, 3, 1)) = 191 Then isUtf8Bom = True
->> "%V_VBS%" echo       End If
->> "%V_VBS%" echo       If isUtf8Bom Then
->> "%V_VBS%" echo         st.Position = 0 : st.Type = 2 : st.Charset = "utf-8"
->> "%V_VBS%" echo         fullText = st.ReadText
->> "%V_VBS%" echo       End If
->> "%V_VBS%" echo     End If
->> "%V_VBS%" echo   End If
->> "%V_VBS%" echo   st.Close
->> "%V_VBS%" echo   Err.Clear
->> "%V_VBS%" echo   If fullText = "" Then
->> "%V_VBS%" echo     If isUtf16 Then Set ts = fso.OpenTextFile(path, 1, False, -1) Else Set ts = fso.OpenTextFile(path, 1, False, 0)
->> "%V_VBS%" echo     If Err.Number ^<^> 0 Then Err.Clear : Exit Function
->> "%V_VBS%" echo     fullText = ts.ReadAll
->> "%V_VBS%" echo     ts.Close
->> "%V_VBS%" echo   End If
->> "%V_VBS%" echo   If Left(fullText, 1) = ChrW(^&HFEFF) Then fullText = Mid(fullText, 2)
->> "%V_VBS%" echo   If Left(fullText, 3) = Chr(239) ^& Chr(187) ^& Chr(191) Then fullText = Mid(fullText, 4)
->> "%V_VBS%" echo   lines = Split(Replace(fullText, vbCrLf, vbLf), vbLf)
->> "%V_VBS%" echo   inVer = False
->> "%V_VBS%" echo   For li = 0 To UBound(lines)
->> "%V_VBS%" echo     line = lines(li)
->> "%V_VBS%" echo     sc = InStr(line, ";")
->> "%V_VBS%" echo     If sc ^> 0 Then line = Left(line, sc - 1)
->> "%V_VBS%" echo     line = Trim(line)
->> "%V_VBS%" echo     If Len(line) ^>= 2 And Left(line, 1) = "[" And Right(line, 1) = "]" Then
->> "%V_VBS%" echo       inVer = (LCase(Trim(Mid(line, 2, Len(line) - 2))) = "version")
->> "%V_VBS%" echo     ElseIf inVer And Len(line) ^> 0 Then
->> "%V_VBS%" echo       eqPos = InStr(line, "=")
->> "%V_VBS%" echo       If eqPos ^> 0 Then
->> "%V_VBS%" echo         k = LCase(Trim(Left(line, eqPos - 1)))
->> "%V_VBS%" echo         If k = "driverver" Then
->> "%V_VBS%" echo           v = Trim(Mid(line, eqPos + 1))
->> "%V_VBS%" echo           cPos = InStr(v, ",")
->> "%V_VBS%" echo           If cPos ^> 0 Then verStr = Trim(Mid(v, cPos + 1)) Else verStr = v
->> "%V_VBS%" echo           If IsArray(ParseQuad(verStr)) Then ParseInfDriverVer = verStr : Exit For
->> "%V_VBS%" echo         End If
->> "%V_VBS%" echo       End If
->> "%V_VBS%" echo     End If
->> "%V_VBS%" echo   Next
->> "%V_VBS%" echo End Function
->> "%V_VBS%" echo Dim targetVer, targetQuad
->> "%V_VBS%" echo targetVer = ParseInfDriverVer(infPath)
->> "%V_VBS%" echo targetQuad = ParseQuad(targetVer)
->> "%V_VBS%" echo WScript.Echo "      Target INF: " ^& infPath ^& " (DriverVer " ^& targetVer ^& ")"
->> "%V_VBS%" echo Dim devs, devErrs, devWmiSvc, wmiOk, wmi, items, item, devId
->> "%V_VBS%" echo Set devs = CreateObject("Scripting.Dictionary")
->> "%V_VBS%" echo Set devErrs = CreateObject("Scripting.Dictionary")
->> "%V_VBS%" echo Set devWmiSvc = CreateObject("Scripting.Dictionary")
->> "%V_VBS%" echo devs.CompareMode = 1 : devErrs.CompareMode = 1 : devWmiSvc.CompareMode = 1
->> "%V_VBS%" echo wmiOk = False
->> "%V_VBS%" echo On Error Resume Next
->> "%V_VBS%" echo Set wmi = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\cimv2")
->> "%V_VBS%" echo If Err.Number = 0 Then
->> "%V_VBS%" echo   Set items = wmi.ExecQuery("SELECT DeviceID, Service, ConfigManagerErrorCode FROM Win32_PnPEntity WHERE DeviceID LIKE 'PCI" ^& Chr(37) ^& "'")
->> "%V_VBS%" echo   If Err.Number = 0 Then
->> "%V_VBS%" echo     For Each item In items
->> "%V_VBS%" echo       If Not IsNull(item.DeviceID) Then devId = CStr(item.DeviceID) Else devId = ""
->> "%V_VBS%" echo       If InStr(1, UCase(devId), "VEN_1AF4&DEV_1050", 1) ^> 0 Then
->> "%V_VBS%" echo         devs(devId) = True
->> "%V_VBS%" echo         If IsNull(item.ConfigManagerErrorCode) Then devErrs(devId) = -1 Else devErrs(devId) = CLng(item.ConfigManagerErrorCode)
->> "%V_VBS%" echo         If IsNull(item.Service) Then devWmiSvc(devId) = "" Else devWmiSvc(devId) = CStr(item.Service)
->> "%V_VBS%" echo       End If
->> "%V_VBS%" echo     Next
->> "%V_VBS%" echo     If Err.Number = 0 Then wmiOk = True
->> "%V_VBS%" echo   End If
->> "%V_VBS%" echo End If
->> "%V_VBS%" echo Err.Clear
->> "%V_VBS%" echo On Error GoTo 0
->> "%V_VBS%" echo If Not wmiOk Then
->> "%V_VBS%" echo   Dim svcList, sName, cnt, idx, inst
->> "%V_VBS%" echo   svcList = Array("VioGpu3D", "vga", "VgaSave", "BasicDisplay")
->> "%V_VBS%" echo   For Each sName In svcList
->> "%V_VBS%" echo     cnt = RegReadInt("HKLM\SYSTEM\CurrentControlSet\Services\" ^& sName ^& "\Enum\Count", 0)
->> "%V_VBS%" echo     For idx = 0 To cnt - 1
->> "%V_VBS%" echo       inst = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Services\" ^& sName ^& "\Enum\" ^& idx)
->> "%V_VBS%" echo       If InStr(1, UCase(inst), "VEN_1AF4&DEV_1050", 1) ^> 0 Then
->> "%V_VBS%" echo         devs(inst) = True
->> "%V_VBS%" echo         If Not devErrs.Exists(inst) Then devErrs(inst) = -1
->> "%V_VBS%" echo         If Not devWmiSvc.Exists(inst) Then devWmiSvc(inst) = sName
->> "%V_VBS%" echo       End If
->> "%V_VBS%" echo     Next
->> "%V_VBS%" echo   Next
->> "%V_VBS%" echo End If
->> "%V_VBS%" echo Dim failed, needReboot, kDev, svc, drvKey, infP, infSec, drvVer, errCode, boundQuad, isBound, verTooOld
->> "%V_VBS%" echo failed = False : needReboot = False
->> "%V_VBS%" echo If devs.Count ^> 0 Then
->> "%V_VBS%" echo   For Each kDev In devs.Keys
->> "%V_VBS%" echo     svc = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Enum\" ^& kDev ^& "\Service")
->> "%V_VBS%" echo     If svc = "" Then svc = devWmiSvc(kDev)
->> "%V_VBS%" echo     drvKey = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Enum\" ^& kDev ^& "\Driver")
->> "%V_VBS%" echo     infP = "" : infSec = "" : drvVer = ""
->> "%V_VBS%" echo     If drvKey ^<^> "" Then
->> "%V_VBS%" echo       infP = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Control\Class\" ^& drvKey ^& "\InfPath")
->> "%V_VBS%" echo       infSec = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Control\Class\" ^& drvKey ^& "\InfSection")
->> "%V_VBS%" echo       drvVer = RegReadStr("HKLM\SYSTEM\CurrentControlSet\Control\Class\" ^& drvKey ^& "\DriverVersion")
->> "%V_VBS%" echo     End If
->> "%V_VBS%" echo     errCode = devErrs(kDev)
->> "%V_VBS%" echo     WScript.Echo "      Present VirtIO GPU: " ^& kDev ^& " | Service=" ^& svc ^& " | InfPath=" ^& infP ^& " | InfSection=" ^& infSec ^& " | DriverVersion=" ^& drvVer ^& " | ErrorCode=" ^& errCode
->> "%V_VBS%" echo     boundQuad = ParseQuad(drvVer)
->> "%V_VBS%" echo     isBound = (LCase(svc) = "viogpu3d") And (infP ^<^> "") And (LCase(infP) ^<^> "display.inf") And (LCase(infP) ^<^> "basicdisplay.inf") And (LCase(Left(infSec, 13)) = "viogpu3d_inst") And IsArray(boundQuad)
->> "%V_VBS%" echo     If Not isBound Then
->> "%V_VBS%" echo       WScript.Echo "ERROR: Display driver viogpu3d did not bind to " ^& kDev ^& " (currently Service=" ^& svc ^& ", InfPath=" ^& infP ^& "; pnputil exit code " ^& pnpRc ^& ")."
->> "%V_VBS%" echo       failed = True
->> "%V_VBS%" echo     Else
->> "%V_VBS%" echo       verTooOld = False
->> "%V_VBS%" echo       If IsArray(targetQuad) Then
->> "%V_VBS%" echo         If CompareQuad(boundQuad, targetQuad) ^< 0 Then verTooOld = True
->> "%V_VBS%" echo       End If
->> "%V_VBS%" echo       If verTooOld Then
->> "%V_VBS%" echo         WScript.Echo "ERROR: Display driver update did not apply to " ^& kDev ^& ": bound VioGpu3D " ^& drvVer ^& " is older than package " ^& targetVer ^& " (pnputil exit code " ^& pnpRc ^& ")."
->> "%V_VBS%" echo         failed = True
->> "%V_VBS%" echo       ElseIf errCode = 52 Then
->> "%V_VBS%" echo         If Not testSigning Then
->> "%V_VBS%" echo           needReboot = True
->> "%V_VBS%" echo           WScript.Echo "      Device reported Code 52 before reboot (expected until Test Mode activates after restart)."
->> "%V_VBS%" echo         Else
->> "%V_VBS%" echo           WScript.Echo "ERROR: VioGpu3D bound to " ^& kDev ^& " but Windows rejected its signature (Code 52) even though Test Mode is active."
->> "%V_VBS%" echo           failed = True
->> "%V_VBS%" echo         End If
->> "%V_VBS%" echo       ElseIf errCode = 28 Or errCode = 48 Then
->> "%V_VBS%" echo         WScript.Echo "ERROR: VioGpu3D device " ^& kDev ^& " reported fatal configuration error (Code " ^& errCode ^& ")."
->> "%V_VBS%" echo         failed = True
->> "%V_VBS%" echo       ElseIf errCode = 14 Then
->> "%V_VBS%" echo         needReboot = True
->> "%V_VBS%" echo         WScript.Echo "      Device requires a reboot to activate VioGpu3D (Code 14)."
->> "%V_VBS%" echo       End If
->> "%V_VBS%" echo     End If
->> "%V_VBS%" echo   Next
->> "%V_VBS%" echo   If failed Then WScript.Quit 1
->> "%V_VBS%" echo   WScript.Echo "      Verified VioGpu3D bound to " ^& devs.Count ^& " present PCI\VEN_1AF4&DEV_1050 device(s)."
->> "%V_VBS%" echo   If needReboot Then WScript.Quit 2 Else WScript.Quit 0
->> "%V_VBS%" echo Else
->> "%V_VBS%" echo   Dim repoDir, prefix, otherArch, folder, subf, subLow, isMatch, candInf, candCat, candVer, candQuad, bestVer, bestQuad, stagedOk
->> "%V_VBS%" echo   repoDir = sysnative ^& "\DriverStore\FileRepository"
->> "%V_VBS%" echo   If arch = "x64" Then prefix = "viogpu3d.inf_amd64_" : otherArch = "_x86_" Else prefix = "viogpu3d.inf_x86_" : otherArch = "_amd64_"
->> "%V_VBS%" echo   bestVer = "" : bestQuad = Empty
->> "%V_VBS%" echo   If fso.FolderExists(repoDir) Then
->> "%V_VBS%" echo     Set folder = fso.GetFolder(repoDir)
->> "%V_VBS%" echo     For Each subf In folder.SubFolders
->> "%V_VBS%" echo       subLow = LCase(subf.Name)
->> "%V_VBS%" echo       isMatch = (Left(subLow, Len(prefix)) = prefix) Or (Left(subLow, 13) = "viogpu3d.inf_" And InStr(subLow, otherArch) = 0)
->> "%V_VBS%" echo       If isMatch Then
->> "%V_VBS%" echo         candInf = subf.Path ^& "\viogpu3d.inf"
->> "%V_VBS%" echo         candCat = subf.Path ^& "\viogpu3d.cat"
->> "%V_VBS%" echo         If fso.FileExists(candInf) And fso.FileExists(candCat) Then
->> "%V_VBS%" echo           candVer = ParseInfDriverVer(candInf)
->> "%V_VBS%" echo           candQuad = ParseQuad(candVer)
->> "%V_VBS%" echo           If IsArray(candQuad) Then
->> "%V_VBS%" echo             If Not IsArray(bestQuad) Then
->> "%V_VBS%" echo               bestQuad = candQuad : bestVer = candVer
->> "%V_VBS%" echo             ElseIf CompareQuad(candQuad, bestQuad) ^> 0 Then
->> "%V_VBS%" echo               bestQuad = candQuad : bestVer = candVer
->> "%V_VBS%" echo             End If
->> "%V_VBS%" echo           End If
->> "%V_VBS%" echo         End If
->> "%V_VBS%" echo       End If
->> "%V_VBS%" echo     Next
->> "%V_VBS%" echo   End If
->> "%V_VBS%" echo   stagedOk = False
->> "%V_VBS%" echo   If IsArray(bestQuad) Then
->> "%V_VBS%" echo     If Not IsArray(targetQuad) Then
->> "%V_VBS%" echo       stagedOk = True
->> "%V_VBS%" echo     ElseIf CompareQuad(bestQuad, targetQuad) ^>= 0 Then
->> "%V_VBS%" echo       stagedOk = True
->> "%V_VBS%" echo     End If
->> "%V_VBS%" echo   End If
->> "%V_VBS%" echo   If stagedOk Then
->> "%V_VBS%" echo     WScript.Echo "      [WARN] No PCI\VEN_1AF4&DEV_1050 device is currently attached; verified viogpu3d v" ^& bestVer ^& " is staged in Driver Store."
->> "%V_VBS%" echo     WScript.Quit 0
->> "%V_VBS%" echo   Else
->> "%V_VBS%" echo     WScript.Echo "ERROR: No PCI\VEN_1AF4&DEV_1050 device is present and viogpu3d v" ^& targetVer ^& " was not staged in the Windows Driver Store (pnputil exit code " ^& pnpRc ^& ")."
->> "%V_VBS%" echo     WScript.Quit 1
->> "%V_VBS%" echo   End If
->> "%V_VBS%" echo End If
-"%SYSNATIVE%\cscript.exe" //nologo "%V_VBS%" "%V_INF%" "%V_ARCH%" "%V_TESTSIGN%" "%V_PNPRC%" "%SYSNATIVE%" > "%V_OUT%" 2>&1
+"%AGENT_HELPER%" --verify-viogpu3d "%V_INF%" "%V_ARCH%" "%V_TESTSIGN%" "%V_PNPRC%" "%V_OUT%" >nul 2>&1
 set "V_RC=%errorlevel%"
-type "%V_OUT%" 2>nul
-type "%V_OUT%" >> "%INSTALL_LOG%" 2>nul
-if defined V_VBS if exist "%V_VBS%" del /f /q "%V_VBS%" >nul 2>&1
+if exist "%V_OUT%" type "%V_OUT%" 2>nul
+if exist "%V_OUT%" type "%V_OUT%" >> "%INSTALL_LOG%" 2>nul
 if defined V_OUT if exist "%V_OUT%" del /f /q "%V_OUT%" >nul 2>&1
 endlocal & exit /b %V_RC%
 
 :log_setupapi_tail
 setlocal
 if not exist "%SETUPAPI_LOG%" endlocal & exit /b 0
-set "T_VBS=%TEMP%\vag_setupapi_tail_%RANDOM%_%RANDOM%.vbs"
-> "%T_VBS%" echo On Error Resume Next
->> "%T_VBS%" echo Dim fso, logPath, f, maxLines, ring(), count, idx, ts, line, txt, arr, i
->> "%T_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
->> "%T_VBS%" echo logPath = WScript.Arguments(0)
->> "%T_VBS%" echo If Not fso.FileExists(logPath) Then WScript.Quit 0
->> "%T_VBS%" echo Set f = fso.GetFile(logPath)
->> "%T_VBS%" echo maxLines = 200 : ReDim ring(maxLines - 1) : count = 0 : txt = ""
->> "%T_VBS%" echo If f.Size ^> 262144 Then
->> "%T_VBS%" echo   Dim st1, st2, bytes
->> "%T_VBS%" echo   Set st1 = CreateObject("ADODB.Stream")
->> "%T_VBS%" echo   st1.Type = 1 : st1.Open : st1.LoadFromFile logPath
->> "%T_VBS%" echo   st1.Position = f.Size - 65536
->> "%T_VBS%" echo   bytes = st1.Read : st1.Close
->> "%T_VBS%" echo   Set st2 = CreateObject("ADODB.Stream")
->> "%T_VBS%" echo   st2.Type = 1 : st2.Open : st2.Write bytes
->> "%T_VBS%" echo   st2.Position = 0 : st2.Type = 2 : st2.Charset = "iso-8859-1"
->> "%T_VBS%" echo   txt = st2.ReadText : st2.Close
->> "%T_VBS%" echo End If
->> "%T_VBS%" echo If Err.Number ^<^> 0 Then Err.Clear : txt = ""
->> "%T_VBS%" echo If Len(txt) ^> 0 Then
->> "%T_VBS%" echo   arr = Split(Replace(txt, vbCrLf, vbLf), vbLf)
->> "%T_VBS%" echo   For i = 0 To UBound(arr)
->> "%T_VBS%" echo     line = Trim(arr(i))
->> "%T_VBS%" echo     If Len(line) ^> 0 Then ring(count Mod maxLines) = line : count = count + 1
->> "%T_VBS%" echo   Next
->> "%T_VBS%" echo Else
->> "%T_VBS%" echo   Set ts = fso.OpenTextFile(logPath, 1, False, 0)
->> "%T_VBS%" echo   If Err.Number ^<^> 0 Then WScript.Quit 0
->> "%T_VBS%" echo   Do While Not ts.AtEndOfStream
->> "%T_VBS%" echo     line = Trim(ts.ReadLine)
->> "%T_VBS%" echo     If Len(line) ^> 0 Then ring(count Mod maxLines) = line : count = count + 1
->> "%T_VBS%" echo   Loop
->> "%T_VBS%" echo   ts.Close
->> "%T_VBS%" echo End If
->> "%T_VBS%" echo If count = 0 Then WScript.Quit 0
->> "%T_VBS%" echo Dim total, ordered(), startIdx, sections, emitted, low
->> "%T_VBS%" echo If count ^< maxLines Then total = count Else total = maxLines
->> "%T_VBS%" echo ReDim ordered(total - 1)
->> "%T_VBS%" echo For i = 0 To total - 1
->> "%T_VBS%" echo   If count ^< maxLines Then idx = i Else idx = (count + i) Mod maxLines
->> "%T_VBS%" echo   ordered(i) = ring(idx)
->> "%T_VBS%" echo Next
->> "%T_VBS%" echo startIdx = 0 : sections = 0
->> "%T_VBS%" echo For i = total - 1 To 0 Step -1
->> "%T_VBS%" echo   If Left(ordered(i), 6) = ">>>  [" Then
->> "%T_VBS%" echo     startIdx = i : sections = sections + 1
->> "%T_VBS%" echo     If sections ^>= 3 Then Exit For
->> "%T_VBS%" echo   End If
->> "%T_VBS%" echo Next
->> "%T_VBS%" echo WScript.Echo "  --- Recent setupapi.dev.log diagnostics (" ^& logPath ^& ") ---"
->> "%T_VBS%" echo emitted = 0
->> "%T_VBS%" echo For i = startIdx To total - 1
->> "%T_VBS%" echo   If emitted ^>= 45 Then Exit For
->> "%T_VBS%" echo   line = ordered(i) : low = LCase(line)
->> "%T_VBS%" echo   If Left(line, 3) = ">>>" Or Left(line, 3) = "<<<" Or InStr(low, "!!!") ^> 0 Or InStr(low, "0x800") ^> 0 Or InStr(low, "0xe00") ^> 0 Or InStr(low, "signer score") ^> 0 Or InStr(low, "failure(") ^> 0 Or InStr(low, "verifying") ^> 0 Or InStr(low, "catalog") ^> 0 Or InStr(low, "viogpu3d") ^> 0 Then
->> "%T_VBS%" echo     WScript.Echo "  [setupapi.dev.log] " ^& line
->> "%T_VBS%" echo     emitted = emitted + 1
->> "%T_VBS%" echo   End If
->> "%T_VBS%" echo Next
-"%SYSNATIVE%\cscript.exe" //nologo "%T_VBS%" "%SETUPAPI_LOG%" >> "%INSTALL_LOG%" 2>nul
-if defined T_VBS if exist "%T_VBS%" del /f /q "%T_VBS%" >nul 2>&1
+set "T_OUT=%TEMP%\vag_setupapi_tail_%RANDOM%_%RANDOM%.log"
+"%AGENT_HELPER%" --setupapi-tail "%SETUPAPI_LOG%" "%T_OUT%" >nul 2>&1
+if exist "%T_OUT%" type "%T_OUT%" >> "%INSTALL_LOG%" 2>nul
+if defined T_OUT if exist "%T_OUT%" del /f /q "%T_OUT%" >nul 2>&1
 endlocal & exit /b 0
 
 :register_logon_task
@@ -992,48 +726,8 @@ set "TARGS=%~3"
 set "TRUNLEVEL=%~4"
 set "TLIMIT=%~5"
 set "TALLUSERS=%~6"
-set "TASK_VBS=%TEMP%\vag_logon_task_%RANDOM%_%RANDOM%.vbs"
-> "%TASK_VBS%" echo On Error Resume Next
->> "%TASK_VBS%" echo Set svc = CreateObject("Schedule.Service")
->> "%TASK_VBS%" echo svc.Connect
->> "%TASK_VBS%" echo If Err.Number ^<^> 0 Then WScript.Quit 1
->> "%TASK_VBS%" echo Set folder = svc.GetFolder("\")
->> "%TASK_VBS%" echo Set td = svc.NewTask(0)
->> "%TASK_VBS%" echo td.RegistrationInfo.Author = "Virtual Aero Glass"
->> "%TASK_VBS%" echo Set trig = td.Triggers.Create(9)
->> "%TASK_VBS%" echo trig.Enabled = True
->> "%TASK_VBS%" echo td.Principal.RunLevel = CLng(WScript.Arguments(3))
->> "%TASK_VBS%" echo td.Settings.Enabled = True
->> "%TASK_VBS%" echo td.Settings.AllowDemandStart = True
->> "%TASK_VBS%" echo td.Settings.DisallowStartIfOnBatteries = False
->> "%TASK_VBS%" echo td.Settings.StopIfGoingOnBatteries = False
->> "%TASK_VBS%" echo td.Settings.ExecutionTimeLimit = WScript.Arguments(4)
->> "%TASK_VBS%" echo td.Settings.MultipleInstances = 2
->> "%TASK_VBS%" echo Set act = td.Actions.Create(0)
->> "%TASK_VBS%" echo act.Path = WScript.Arguments(1)
->> "%TASK_VBS%" echo If Len(WScript.Arguments(2)) ^> 0 Then act.Arguments = WScript.Arguments(2)
->> "%TASK_VBS%" echo Err.Clear
->> "%TASK_VBS%" echo If WScript.Arguments(5) = "1" Then
->> "%TASK_VBS%" echo   td.Principal.GroupId = "S-1-5-4"
->> "%TASK_VBS%" echo   td.Principal.LogonType = 4
->> "%TASK_VBS%" echo   folder.RegisterTaskDefinition WScript.Arguments(0), td, 6, "S-1-5-4", Empty, 4
->> "%TASK_VBS%" echo Else
->> "%TASK_VBS%" echo   Err.Raise 1
->> "%TASK_VBS%" echo End If
->> "%TASK_VBS%" echo If Err.Number ^<^> 0 Then
->> "%TASK_VBS%" echo   Err.Clear
->> "%TASK_VBS%" echo   Set net = CreateObject("WScript.Network")
->> "%TASK_VBS%" echo   uid = net.UserDomain ^& "\" ^& net.UserName
->> "%TASK_VBS%" echo   td.Principal.GroupId = ""
->> "%TASK_VBS%" echo   td.Principal.UserId = uid
->> "%TASK_VBS%" echo   td.Principal.LogonType = 3
->> "%TASK_VBS%" echo   folder.RegisterTaskDefinition WScript.Arguments(0), td, 6, uid, Empty, 3
->> "%TASK_VBS%" echo   If Err.Number ^<^> 0 Then WScript.Quit 2
->> "%TASK_VBS%" echo End If
->> "%TASK_VBS%" echo WScript.Quit 0
-"%SYSNATIVE%\cscript.exe" //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TRUNLEVEL%" "%TLIMIT%" "%TALLUSERS%" >nul 2>&1
+"%AGENT_HELPER%" --register-logon-task "%TNAME%" "%TEXE%" "%TARGS%" "%TRUNLEVEL%" "%TLIMIT%" "%TALLUSERS%" >nul 2>&1
 set "TASK_RC=%errorlevel%"
-if defined TASK_VBS if exist "%TASK_VBS%" del /f /q "%TASK_VBS%" >nul 2>&1
 endlocal & exit /b %TASK_RC%
 
 :register_system_task
@@ -1042,38 +736,8 @@ set "TNAME=%~1"
 set "TEXE=%~2"
 set "TARGS=%~3"
 set "TLIMIT=%~4"
-set "TASK_VBS=%TEMP%\vag_task_%RANDOM%_%RANDOM%.vbs"
-> "%TASK_VBS%" echo On Error Resume Next
->> "%TASK_VBS%" echo Set svc = CreateObject("Schedule.Service")
->> "%TASK_VBS%" echo svc.Connect
->> "%TASK_VBS%" echo If Err.Number ^<^> 0 Then WScript.Quit 1
->> "%TASK_VBS%" echo Set folder = svc.GetFolder("\")
->> "%TASK_VBS%" echo Set td = svc.NewTask(0)
->> "%TASK_VBS%" echo td.RegistrationInfo.Author = "Virtual Aero Glass"
->> "%TASK_VBS%" echo td.Principal.UserId = "S-1-5-18"
->> "%TASK_VBS%" echo td.Principal.LogonType = 5
->> "%TASK_VBS%" echo td.Principal.RunLevel = 1
->> "%TASK_VBS%" echo td.Settings.Enabled = True
->> "%TASK_VBS%" echo td.Settings.AllowDemandStart = True
->> "%TASK_VBS%" echo td.Settings.DisallowStartIfOnBatteries = False
->> "%TASK_VBS%" echo td.Settings.StopIfGoingOnBatteries = False
->> "%TASK_VBS%" echo td.Settings.ExecutionTimeLimit = WScript.Arguments(3)
->> "%TASK_VBS%" echo Set act = td.Actions.Create(0)
->> "%TASK_VBS%" echo act.Path = WScript.Arguments(1)
->> "%TASK_VBS%" echo act.Arguments = WScript.Arguments(2)
->> "%TASK_VBS%" echo sddl = "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)"
->> "%TASK_VBS%" echo Err.Clear
->> "%TASK_VBS%" echo Set regTask = folder.RegisterTaskDefinition(WScript.Arguments(0), td, 6, "S-1-5-18", Empty, 5, sddl)
->> "%TASK_VBS%" echo If Err.Number ^<^> 0 Then
->> "%TASK_VBS%" echo   Err.Clear
->> "%TASK_VBS%" echo   Set regTask = folder.RegisterTaskDefinition(WScript.Arguments(0), td, 6, "S-1-5-18", Empty, 5)
->> "%TASK_VBS%" echo   If Err.Number ^<^> 0 Then WScript.Quit 2
->> "%TASK_VBS%" echo   regTask.SetSecurityDescriptor sddl, 0
->> "%TASK_VBS%" echo End If
->> "%TASK_VBS%" echo WScript.Quit 0
-"%SYSNATIVE%\cscript.exe" //nologo "%TASK_VBS%" "%TNAME%" "%TEXE%" "%TARGS%" "%TLIMIT%" >nul 2>&1
+"%AGENT_HELPER%" --register-system-task "%TNAME%" "%TEXE%" "%TARGS%" "%TLIMIT%" >nul 2>&1
 set "TASK_RC=%errorlevel%"
-if defined TASK_VBS if exist "%TASK_VBS%" del /f /q "%TASK_VBS%" >nul 2>&1
 endlocal & exit /b %TASK_RC%
 
 :install_viofs_driver
@@ -1105,62 +769,8 @@ endlocal & exit /b 0
 
 :check_kb4474419_active
 setlocal
-set "KB_VBS=%TEMP%\vag_kb4474419_%RANDOM%_%RANDOM%.vbs"
-> "%KB_VBS%" echo Option Explicit
->> "%KB_VBS%" echo Dim fso, reg, sysnative, keys, k, stVal, hasCbs, ciVer, wtVer
->> "%KB_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
->> "%KB_VBS%" echo sysnative = WScript.Arguments(0)
->> "%KB_VBS%" echo Function ParseQuad(s)
->> "%KB_VBS%" echo   Dim t, parts, i, res(3)
->> "%KB_VBS%" echo   t = Trim(CStr(s))
->> "%KB_VBS%" echo   parts = Split(t, ".")
->> "%KB_VBS%" echo   If UBound(parts) ^< 3 Then ParseQuad = Empty : Exit Function
->> "%KB_VBS%" echo   For i = 0 To 3
->> "%KB_VBS%" echo     If Not IsNumeric(parts(i)) Then ParseQuad = Empty : Exit Function
->> "%KB_VBS%" echo     res(i) = CDbl(parts(i))
->> "%KB_VBS%" echo   Next
->> "%KB_VBS%" echo   ParseQuad = res
->> "%KB_VBS%" echo End Function
->> "%KB_VBS%" echo Function VersionAtLeast(verStr, a, b, c, d)
->> "%KB_VBS%" echo   Dim q, target, i
->> "%KB_VBS%" echo   q = ParseQuad(verStr)
->> "%KB_VBS%" echo   If Not IsArray(q) Then VersionAtLeast = False : Exit Function
->> "%KB_VBS%" echo   target = Array(CDbl(a), CDbl(b), CDbl(c), CDbl(d))
->> "%KB_VBS%" echo   For i = 0 To 3
->> "%KB_VBS%" echo     If q(i) ^< target(i) Then VersionAtLeast = False : Exit Function
->> "%KB_VBS%" echo     If q(i) ^> target(i) Then VersionAtLeast = True : Exit Function
->> "%KB_VBS%" echo   Next
->> "%KB_VBS%" echo   VersionAtLeast = True
->> "%KB_VBS%" echo End Function
->> "%KB_VBS%" echo hasCbs = False
->> "%KB_VBS%" echo On Error Resume Next
->> "%KB_VBS%" echo Set reg = GetObject("winmgmts:{impersonationLevel=impersonate}!\\.\root\default:StdRegProv")
->> "%KB_VBS%" echo If Err.Number = 0 Then
->> "%KB_VBS%" echo   If reg.EnumKey(^&H80000002, "SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages", keys) = 0 Then
->> "%KB_VBS%" echo     If IsArray(keys) Then
->> "%KB_VBS%" echo       For Each k In keys
->> "%KB_VBS%" echo         If InStr(1, LCase(CStr(k)), "kb4474419", 1) ^> 0 Then
->> "%KB_VBS%" echo           stVal = 0
->> "%KB_VBS%" echo           If reg.GetDWORDValue(^&H80000002, "SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages\" ^& k, "CurrentState", stVal) = 0 Then
->> "%KB_VBS%" echo             If CLng(stVal) = 112 Then hasCbs = True : Exit For
->> "%KB_VBS%" echo           End If
->> "%KB_VBS%" echo         End If
->> "%KB_VBS%" echo       Next
->> "%KB_VBS%" echo     End If
->> "%KB_VBS%" echo   End If
->> "%KB_VBS%" echo End If
->> "%KB_VBS%" echo ciVer = "" : wtVer = ""
->> "%KB_VBS%" echo If fso.FileExists(sysnative ^& "\ci.dll") Then ciVer = fso.GetFileVersion(sysnative ^& "\ci.dll")
->> "%KB_VBS%" echo If fso.FileExists(sysnative ^& "\wintrust.dll") Then wtVer = fso.GetFileVersion(sysnative ^& "\wintrust.dll")
->> "%KB_VBS%" echo If hasCbs And VersionAtLeast(ciVer, 6, 1, 7601, 24158) And VersionAtLeast(wtVer, 6, 1, 7601, 24382) Then
->> "%KB_VBS%" echo   WScript.Quit 0
->> "%KB_VBS%" echo Else
->> "%KB_VBS%" echo   WScript.Quit 1
->> "%KB_VBS%" echo End If
-rem Pass %SystemRoot%\System32 (NOT %SYSNATIVE%) because %SYSNATIVE%\cscript.exe is already native-arch and Sysnative does not exist inside a native 64-bit process.
-"%SYSNATIVE%\cscript.exe" //nologo "%KB_VBS%" "%SystemRoot%\System32" >nul 2>&1
+"%AGENT_HELPER%" --check-kb4474419 >nul 2>&1
 set "KB_RC=%errorlevel%"
-if defined KB_VBS if exist "%KB_VBS%" del /f /q "%KB_VBS%" >nul 2>&1
 endlocal & exit /b %KB_RC%
 
 :install_virtiofs_stack

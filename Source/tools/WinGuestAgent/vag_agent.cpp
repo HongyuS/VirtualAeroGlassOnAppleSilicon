@@ -20,6 +20,9 @@
 #include <aclapi.h>
 #include <tlhelp32.h>
 #include <ntsecapi.h>
+#include <taskschd.h>
+
+#include "../WinGuestTools/Setup/driver_verify_logic.h"
 
 #include <algorithm>
 #include <atomic>
@@ -6202,12 +6205,21 @@ bool EnsureServiceRunning(const wchar_t* serviceName, bool restartIfRunning, DWO
 bool HasWinSatFormalAssessment() {
     wchar_t winDir[MAX_PATH] = {};
     if (GetWindowsDirectoryW(winDir, MAX_PATH) == 0) return false;
-    std::wstring pattern = std::wstring(winDir) + L"\\Performance\\WinSAT\\DataStore\\*Formal.Assessment*.xml";
-    WIN32_FIND_DATAW fd = {};
-    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return false;
-    FindClose(hFind);
-    return true;
+    // Windows 7+ writes "*Formal.Assessment*.xml"; Windows Vista writes "*Assessment (Formal)*.xml".
+    const wchar_t* patterns[] = {
+        L"\\Performance\\WinSAT\\DataStore\\*Formal.Assessment*.xml",
+        L"\\Performance\\WinSAT\\DataStore\\*Assessment (Formal)*.xml",
+    };
+    for (const wchar_t* suffix : patterns) {
+        std::wstring pattern = std::wstring(winDir) + suffix;
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            FindClose(hFind);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool RunWinSatFormalWithTimeout(DWORD timeoutMs, DWORD* outExitCode) {
@@ -7212,6 +7224,911 @@ void UnregisterClipboardListenerCompat(HWND hwnd) {
     if (fnRemove) fnRemove(hwnd);
 }
 
+// ---------------- Native Installer CLI Helpers ----------------
+
+bool WriteBytesToPathOrStdout(const wchar_t* outPath, const std::string& data) {
+    if (outPath && outPath[0] && wcscmp(outPath, L"-") != 0) {
+        HANDLE hf = CreateFileW(outPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+        size_t off = 0;
+        bool ok = true;
+        while (off < data.size()) {
+            DWORD chunk = (DWORD)std::min<size_t>(data.size() - off, 65536);
+            DWORD written = 0;
+            if (!WriteFile(hf, data.data() + off, chunk, &written, nullptr) || written == 0) {
+                ok = false;
+                break;
+            }
+            off += written;
+        }
+        CloseHandle(hf);
+        return ok;
+    }
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    bool attachedConsole = false;
+    if (!hOut || hOut == INVALID_HANDLE_VALUE || GetFileType(hOut) == FILE_TYPE_UNKNOWN) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            attachedConsole = true;
+            hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        }
+    }
+    if (!hOut || hOut == INVALID_HANDLE_VALUE || GetFileType(hOut) == FILE_TYPE_UNKNOWN) {
+        if (attachedConsole) FreeConsole();
+        return true;
+    }
+    size_t off = 0;
+    bool ok = true;
+    while (off < data.size()) {
+        DWORD chunk = (DWORD)std::min<size_t>(data.size() - off, 65536);
+        DWORD written = 0;
+        if (!WriteFile(hOut, data.data() + off, chunk, &written, nullptr) || written == 0) {
+            ok = false;
+            break;
+        }
+        off += written;
+    }
+    if (attachedConsole) FreeConsole();
+    return ok;
+}
+
+std::string WideToCodePage(const std::wstring& w, UINT cp) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(cp, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(cp, 0, w.data(), (int)w.size(), &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+bool ContainsInsensitiveWide(const std::wstring& hay, const wchar_t* needle) {
+    if (!needle || !needle[0]) return true;
+    size_t nlen = wcslen(needle);
+    if (nlen > hay.size()) return false;
+    for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (vag_driver_verify::AsciiLower(hay[i + j]) != vag_driver_verify::AsciiLower(needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+std::wstring ReadRegStringCli(HKEY k, const wchar_t* name) {
+    DWORD type = 0, bytes = 0;
+    if (RegQueryValueExW(k, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t) || bytes > 8192) {
+        return L"";
+    }
+    std::wstring buf(bytes / sizeof(wchar_t), L'\0');
+    if (RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<LPBYTE>(&buf[0]), &bytes) != ERROR_SUCCESS) {
+        return L"";
+    }
+    size_t nul = buf.find(L'\0');
+    if (nul != std::wstring::npos) buf.resize(nul);
+    return buf;
+}
+
+std::vector<uint8_t> ReadFileBytesLimitedCli(const std::wstring& path, size_t maxBytes) {
+    std::vector<uint8_t> out;
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return out;
+    LARGE_INTEGER sz = {};
+    if (GetFileSizeEx(hf, &sz) && sz.QuadPart > 0) {
+        size_t toRead = (size_t)std::min<LONGLONG>(sz.QuadPart, (LONGLONG)maxBytes);
+        out.resize(toRead);
+        size_t off = 0;
+        while (off < toRead) {
+            DWORD chunk = (DWORD)std::min<size_t>(toRead - off, 65536);
+            DWORD got = 0;
+            if (!ReadFile(hf, out.data() + off, chunk, &got, nullptr) || got == 0) break;
+            off += got;
+        }
+        out.resize(off);
+    }
+    CloseHandle(hf);
+    return out;
+}
+
+int RunElevateCli(int argc, LPWSTR* argv) {
+    if (argc < 3 || !argv[2] || !argv[2][0]) return 1;
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"runas";
+    sei.lpFile = argv[2];
+    sei.lpParameters = (argc >= 4 && argv[3] && argv[3][0]) ? argv[3] : nullptr;
+    sei.nShow = SW_SHOWNORMAL;
+    BOOL ok = ShellExecuteExW(&sei);
+    if (SUCCEEDED(hrCo)) CoUninitialize();
+    return ok ? 0 : 1;
+}
+
+int RunResolveAdminGroupCli(int argc, LPWSTR* argv) {
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    PSID adminSid = nullptr;
+    if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                                  0, 0, 0, 0, 0, 0, &adminSid) || !adminSid) {
+        return 1;
+    }
+    wchar_t nameBuf[256] = {};
+    wchar_t domBuf[256] = {};
+    DWORD nameLen = 256, domLen = 256;
+    SID_NAME_USE use = SidTypeUnknown;
+    BOOL ok = LookupAccountSidW(nullptr, adminSid, nameBuf, &nameLen, domBuf, &domLen, &use);
+    FreeSid(adminSid);
+    if (!ok || !nameBuf[0]) return 1;
+    // Emit in active console / OEM codepage so cmd.exe `for /f` + `net localgroup` preserves localized names on XP..Win11.
+    UINT cp = GetConsoleOutputCP();
+    if (cp == 0) cp = GetOEMCP();
+    std::string encoded = WideToCodePage(nameBuf, cp);
+    if (encoded.empty() && cp != GetOEMCP()) encoded = WideToCodePage(nameBuf, GetOEMCP());
+    if (encoded.empty()) encoded = WideToCodePage(nameBuf, CP_ACP);
+    if (encoded.empty()) return 1;
+    encoded += "\r\n";
+    const wchar_t* outPath = (argc >= 3 && argv[2] && argv[2][0]) ? argv[2] : nullptr;
+    return WriteBytesToPathOrStdout(outPath, encoded) ? 0 : 1;
+}
+
+int RunFileVersionCli(int argc, LPWSTR* argv) {
+    if (argc < 3 || !argv[2] || !argv[2][0]) return 1;
+    std::wstring path(argv[2]);
+    // Normalize System32 / Sysnative symmetrically so callers work identically under native x64 and WOW64.
+    wchar_t winDirBuf[MAX_PATH] = {};
+    std::wstring winDir = (GetWindowsDirectoryW(winDirBuf, MAX_PATH) > 0) ? std::wstring(winDirBuf) : L"C:\\Windows";
+    while (!winDir.empty() && (winDir.back() == L'\\' || winDir.back() == L'/')) winDir.pop_back();
+    std::wstring sysnativePrefix = winDir + L"\\Sysnative\\";
+    std::wstring system32Prefix = winDir + L"\\System32\\";
+#if defined(_WIN64)
+    if (vag_driver_verify::StartsWithInsensitiveAscii(path, sysnativePrefix.c_str())) {
+        path = system32Prefix + path.substr(sysnativePrefix.size());
+    }
+#else
+    if (Is64BitWindows() && vag_driver_verify::StartsWithInsensitiveAscii(path, system32Prefix.c_str())) {
+        std::wstring candidate = sysnativePrefix + path.substr(system32Prefix.size());
+        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            path = candidate;
+        }
+    }
+#endif
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (sz == 0 || sz > 2 * 1024 * 1024) return 1;
+    std::vector<uint8_t> buf(sz);
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data())) return 1;
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &len) ||
+        !ffi || len < sizeof(VS_FIXEDFILEINFO)) {
+        return 1;
+    }
+    char line[64];
+    std::snprintf(line, sizeof(line), "%u.%u.%u.%u\r\n",
+                  (unsigned)HIWORD(ffi->dwFileVersionMS),
+                  (unsigned)LOWORD(ffi->dwFileVersionMS),
+                  (unsigned)HIWORD(ffi->dwFileVersionLS),
+                  (unsigned)LOWORD(ffi->dwFileVersionLS));
+    const wchar_t* outPath = (argc >= 4 && argv[3] && argv[3][0]) ? argv[3] : nullptr;
+    return WriteBytesToPathOrStdout(outPath, line) ? 0 : 1;
+}
+
+std::vector<vag_driver_verify::VirtioGpuDeviceInfo> InspectPresentVirtioGpuDevicesCli() {
+    std::vector<vag_driver_verify::VirtioGpuDeviceInfo> result;
+    const REGSAM regRead = KEY_READ | Native64RegFlag();
+
+    struct CliSpDevInfoData {
+        DWORD cbSize;
+        GUID ClassGuid;
+        DWORD DevInst;
+        ULONG_PTR Reserved;
+    };
+    static_assert(sizeof(CliSpDevInfoData) == (sizeof(void*) == 8 ? 32 : 28),
+                  "SP_DEVINFO_DATA ABI mismatch");
+
+    typedef HANDLE(WINAPI* PFN_SetupDiGetClassDevsW)(const GUID*, PCWSTR, HWND, DWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiEnumDeviceInfo)(HANDLE, DWORD, CliSpDevInfoData*);
+    typedef BOOL(WINAPI* PFN_SetupDiGetDeviceRegistryPropertyW)(
+        HANDLE, const CliSpDevInfoData*, DWORD, PDWORD, PBYTE, DWORD, PDWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiGetDeviceInstanceIdW)(
+        HANDLE, const CliSpDevInfoData*, PWSTR, DWORD, PDWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiDestroyDeviceInfoList)(HANDLE);
+    typedef DWORD(WINAPI* PFN_CM_Get_DevNode_Status)(PULONG, PULONG, DWORD, ULONG);
+
+    HMODULE hSetup = LoadLibraryW(L"setupapi.dll");
+    HMODULE hCfg = LoadLibraryW(L"cfgmgr32.dll");
+    auto fnGetClassDevs = hSetup ? reinterpret_cast<PFN_SetupDiGetClassDevsW>(
+                                       GetProcAddress(hSetup, "SetupDiGetClassDevsW")) : nullptr;
+    auto fnEnumDev = hSetup ? reinterpret_cast<PFN_SetupDiEnumDeviceInfo>(
+                                  GetProcAddress(hSetup, "SetupDiEnumDeviceInfo")) : nullptr;
+    auto fnGetRegProp = hSetup ? reinterpret_cast<PFN_SetupDiGetDeviceRegistryPropertyW>(
+                                     GetProcAddress(hSetup, "SetupDiGetDeviceRegistryPropertyW")) : nullptr;
+    auto fnGetInstId = hSetup ? reinterpret_cast<PFN_SetupDiGetDeviceInstanceIdW>(
+                                    GetProcAddress(hSetup, "SetupDiGetDeviceInstanceIdW")) : nullptr;
+    auto fnDestroyList = hSetup ? reinterpret_cast<PFN_SetupDiDestroyDeviceInfoList>(
+                                      GetProcAddress(hSetup, "SetupDiDestroyDeviceInfoList")) : nullptr;
+    auto fnGetStatus = hCfg ? reinterpret_cast<PFN_CM_Get_DevNode_Status>(
+                                  GetProcAddress(hCfg, "CM_Get_DevNode_Status")) : nullptr;
+
+    auto populateFromRegistry = [&](vag_driver_verify::VirtioGpuDeviceInfo& info) {
+        if ((info.service.empty() || info.driverKey.empty()) && !info.instanceId.empty()) {
+            HKEY hEnum = nullptr;
+            std::wstring enumPath = L"SYSTEM\\CurrentControlSet\\Enum\\" + info.instanceId;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enumPath.c_str(), 0, regRead, &hEnum) == ERROR_SUCCESS) {
+                if (info.service.empty()) info.service = ReadRegStringCli(hEnum, L"Service");
+                if (info.driverKey.empty()) info.driverKey = ReadRegStringCli(hEnum, L"Driver");
+                RegCloseKey(hEnum);
+            }
+        }
+        if (!info.driverKey.empty()) {
+            HKEY hClass = nullptr;
+            std::wstring classPath = L"SYSTEM\\CurrentControlSet\\Control\\Class\\" + info.driverKey;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, classPath.c_str(), 0, regRead, &hClass) == ERROR_SUCCESS) {
+                info.infPath = ReadRegStringCli(hClass, L"InfPath");
+                info.infSection = ReadRegStringCli(hClass, L"InfSection");
+                info.driverVersion = ReadRegStringCli(hClass, L"DriverVersion");
+                info.matchingDeviceId = ReadRegStringCli(hClass, L"MatchingDeviceId");
+                RegCloseKey(hClass);
+            }
+        }
+    };
+
+    bool setupOk = false;
+    if (fnGetClassDevs && fnEnumDev && fnGetRegProp && fnDestroyList) {
+        constexpr DWORD kDigcfPresent = 0x00000002u;
+        constexpr DWORD kDigcfAllClasses = 0x00000004u;
+        constexpr DWORD kSpdrpHardwareId = 1u;
+        constexpr DWORD kSpdrpService = 4u;
+        constexpr DWORD kSpdrpDriver = 9u;
+
+        HANDLE hDevInfo = fnGetClassDevs(nullptr, L"PCI", nullptr, kDigcfAllClasses | kDigcfPresent);
+        if (hDevInfo != INVALID_HANDLE_VALUE) {
+            setupOk = true;
+            auto getPropStr = [&](const CliSpDevInfoData& d, DWORD prop) -> std::wstring {
+                DWORD type = 0, needed = 0;
+                fnGetRegProp(hDevInfo, &d, prop, &type, nullptr, 0, &needed);
+                if (needed < sizeof(wchar_t) || needed > 16384) return L"";
+                std::vector<BYTE> buf(needed + sizeof(wchar_t), 0);
+                if (!fnGetRegProp(hDevInfo, &d, prop, &type, buf.data(), needed, &needed)) return L"";
+                return std::wstring(reinterpret_cast<const wchar_t*>(buf.data()));
+            };
+            auto getPropMultiSz = [&](const CliSpDevInfoData& d, DWORD prop) -> std::vector<std::wstring> {
+                std::vector<std::wstring> vals;
+                DWORD type = 0, needed = 0;
+                fnGetRegProp(hDevInfo, &d, prop, &type, nullptr, 0, &needed);
+                if (needed < sizeof(wchar_t) || needed > 65536) return vals;
+                std::vector<BYTE> buf(needed + 2 * sizeof(wchar_t), 0);
+                if (!fnGetRegProp(hDevInfo, &d, prop, &type, buf.data(), needed, &needed)) return vals;
+                const wchar_t* p = reinterpret_cast<const wchar_t*>(buf.data());
+                while (*p) {
+                    vals.emplace_back(p);
+                    p += wcslen(p) + 1;
+                }
+                return vals;
+            };
+
+            CliSpDevInfoData devData = {};
+            devData.cbSize = sizeof(devData);
+            for (DWORD idx = 0; fnEnumDev(hDevInfo, idx, &devData); ++idx) {
+                std::wstring instId;
+                if (fnGetInstId) {
+                    wchar_t instBuf[512] = {};
+                    if (fnGetInstId(hDevInfo, &devData, instBuf, 512, nullptr)) {
+                        instId = instBuf;
+                    }
+                }
+                bool matched = ContainsInsensitiveWide(instId, L"ven_1af4&dev_1050");
+                if (!matched) {
+                    auto hwIds = getPropMultiSz(devData, kSpdrpHardwareId);
+                    for (const auto& id : hwIds) {
+                        if (ContainsInsensitiveWide(id, L"ven_1af4&dev_1050")) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) continue;
+
+                vag_driver_verify::VirtioGpuDeviceInfo info;
+                info.instanceId = instId;
+                info.service = getPropStr(devData, kSpdrpService);
+                info.driverKey = getPropStr(devData, kSpdrpDriver);
+                populateFromRegistry(info);
+                if (fnGetStatus) {
+                    ULONG status = 0, problem = 0;
+                    if (fnGetStatus(&status, &problem, devData.DevInst, 0) == 0) {
+                        info.devNodeStatus = static_cast<uint32_t>(status);
+                        info.problemNumber = static_cast<uint32_t>(problem);
+                        info.hasStatus = true;
+                    }
+                }
+                result.push_back(std::move(info));
+            }
+            fnDestroyList(hDevInfo);
+        }
+    }
+
+    if (!setupOk) {
+        // Fallback: enumerate volatile live PnP service Enum bindings (never raw Enum\PCI\VEN_1AF4*).
+        static const wchar_t* const kSvcNames[] = { L"VioGpu3D", L"vga", L"VgaSave", L"BasicDisplay" };
+        for (const wchar_t* svcName : kSvcNames) {
+            std::wstring enumPath = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") + svcName + L"\\Enum";
+            HKEY hSvcEnum = nullptr;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enumPath.c_str(), 0, regRead, &hSvcEnum) != ERROR_SUCCESS) {
+                continue;
+            }
+            DWORD count = 0, type = 0, cb = sizeof(count);
+            if (RegQueryValueExW(hSvcEnum, L"Count", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(&count), &cb) == ERROR_SUCCESS &&
+                type == REG_DWORD) {
+                if (count > 32) count = 32;
+                for (DWORD i = 0; i < count; ++i) {
+                    wchar_t idxName[16] = {};
+                    swprintf(idxName, 16, L"%lu", (unsigned long)i);
+                    std::wstring inst = ReadRegStringCli(hSvcEnum, idxName);
+                    if (!ContainsInsensitiveWide(inst, L"ven_1af4&dev_1050")) continue;
+                    bool dup = false;
+                    for (const auto& existing : result) {
+                        if (vag_driver_verify::EqualsInsensitiveAscii(existing.instanceId, inst.c_str())) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    vag_driver_verify::VirtioGpuDeviceInfo info;
+                    info.instanceId = inst;
+                    info.service = svcName;
+                    populateFromRegistry(info);
+                    result.push_back(std::move(info));
+                }
+            }
+            RegCloseKey(hSvcEnum);
+        }
+    }
+
+    if (hCfg) FreeLibrary(hCfg);
+    if (hSetup) FreeLibrary(hSetup);
+    return result;
+}
+
+std::wstring FindStagedVioGpu3dVersionCli(bool is64, const vag_driver_verify::QuadVersion& minVer) {
+    std::wstring repoDir = GetNativeSystem32Path(L"DriverStore\\FileRepository");
+    // Win7+ uses viogpu3d.inf_amd64_* / viogpu3d.inf_x86_*; Vista uses viogpu3d.inf_<hash>.
+    const wchar_t* patterns[] = {
+        is64 ? L"\\viogpu3d.inf_amd64_*" : L"\\viogpu3d.inf_x86_*",
+        L"\\viogpu3d.inf_*",
+    };
+    const wchar_t* oppositeArch = is64 ? L"_x86_" : L"_amd64_";
+
+    vag_driver_verify::QuadVersion bestQuad;
+    std::wstring bestStr;
+    for (const wchar_t* suffix : patterns) {
+        std::wstring pattern = repoDir + suffix;
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            std::wstring dirName(fd.cFileName);
+            if (ContainsInsensitiveWide(dirName, oppositeArch)) continue;
+            std::wstring pkgDir = repoDir + L"\\" + dirName;
+            std::wstring infFile = pkgDir + L"\\viogpu3d.inf";
+            std::wstring catFile = pkgDir + L"\\viogpu3d.cat";
+            if (!FileExistsNormal(infFile) || !FileExistsNormal(catFile)) continue;
+            auto raw = ReadFileBytesLimitedCli(infFile, 2 * 1024 * 1024);
+            std::wstring verStr = vag_driver_verify::ParseDriverVersionFromInfText(
+                vag_driver_verify::DecodeInfBytesToWide(raw));
+            vag_driver_verify::QuadVersion q = vag_driver_verify::ParseQuadVersion(verStr);
+            if (!q.valid) continue;
+            if (!bestQuad.valid || vag_driver_verify::CompareQuadVersion(q, bestQuad) > 0) {
+                bestQuad = q;
+                bestStr = verStr;
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    if (!bestQuad.valid) return L"";
+    if (minVer.valid && vag_driver_verify::CompareQuadVersion(bestQuad, minVer) < 0) return L"";
+    return bestStr;
+}
+
+int RunVerifyVioGpu3dCli(int argc, LPWSTR* argv) {
+    if (argc < 6) return 1;
+    std::wstring infPath = argv[2];
+    std::wstring arch = argv[3];
+    bool testSigningActive = (wcscmp(argv[4], L"1") == 0);
+    std::wstring pnpRc = argv[5];
+    const wchar_t* outPath = (argc >= 7 && argv[6] && argv[6][0]) ? argv[6] : nullptr;
+
+    bool is64 = !vag_driver_verify::EqualsInsensitiveAscii(arch, L"x86");
+    std::wstring log;
+    auto appendLine = [&](const std::wstring& s) {
+        log += s;
+        log += L"\r\n";
+    };
+
+    auto rawInf = ReadFileBytesLimitedCli(infPath, 2 * 1024 * 1024);
+    std::wstring targetVer = vag_driver_verify::ParseDriverVersionFromInfText(
+        vag_driver_verify::DecodeInfBytesToWide(rawInf));
+    vag_driver_verify::QuadVersion targetQuad = vag_driver_verify::ParseQuadVersion(targetVer);
+    appendLine(L"      Target INF: " + infPath + L" (DriverVer " + targetVer + L")");
+
+    auto devices = InspectPresentVirtioGpuDevicesCli();
+    if (!devices.empty()) {
+        bool failed = false;
+        bool needReboot = false;
+        for (const auto& d : devices) {
+            wchar_t stHex[32] = {};
+            swprintf(stHex, 32, L"0x%08X", (unsigned)d.devNodeStatus);
+            std::wstring errStr = d.hasStatus ? std::to_wstring(d.problemNumber) : L"-1";
+            appendLine(L"      Present VirtIO GPU: " + d.instanceId +
+                       L" | Service=" + d.service +
+                       L" | InfPath=" + d.infPath +
+                       L" | InfSection=" + d.infSection +
+                       L" | DriverVersion=" + d.driverVersion +
+                       L" | Status=" + stHex +
+                       L" | Problem=" + errStr);
+
+            auto ev = vag_driver_verify::EvaluateVirtioGpuDevice(d, targetQuad, testSigningActive);
+            switch (ev.verdict) {
+                case vag_driver_verify::BindingVerdict::NotBound:
+                    appendLine(L"ERROR: Display driver viogpu3d did not bind to " + d.instanceId +
+                               L" (currently Service=" + d.service + L", InfPath=" + d.infPath +
+                               L"; pnputil exit code " + pnpRc + L").");
+                    failed = true;
+                    break;
+                case vag_driver_verify::BindingVerdict::VersionTooOld:
+                    appendLine(L"ERROR: Display driver update did not apply to " + d.instanceId +
+                               L": bound VioGpu3D " + d.driverVersion + L" is older than package " +
+                               targetVer + L" (pnputil exit code " + pnpRc + L").");
+                    failed = true;
+                    break;
+                case vag_driver_verify::BindingVerdict::UnsignedDriverInTestMode:
+                    appendLine(L"ERROR: VioGpu3D bound to " + d.instanceId +
+                               L" but Windows rejected its signature (Code 52) even though Test Mode is active.");
+                    failed = true;
+                    break;
+                case vag_driver_verify::BindingVerdict::FatalProblemCode:
+                    appendLine(L"ERROR: VioGpu3D device " + d.instanceId +
+                               L" reported fatal configuration error (Code " + std::to_wstring(ev.problemNumber) + L").");
+                    failed = true;
+                    break;
+                case vag_driver_verify::BindingVerdict::NeedsReboot:
+                    needReboot = true;
+                    if (ev.problemNumber == vag_driver_verify::kCmProbUnsignedDriver) {
+                        appendLine(L"      Device reported Code 52 before reboot (expected until Test Mode activates after restart).");
+                    } else {
+                        appendLine(L"      Device requires a reboot to activate VioGpu3D (Code " +
+                                   std::to_wstring(ev.problemNumber) + L").");
+                    }
+                    break;
+                case vag_driver_verify::BindingVerdict::Ok:
+                    break;
+            }
+        }
+        if (failed) {
+            WriteBytesToPathOrStdout(outPath, WideToCodePage(log, CP_ACP));
+            return 1;
+        }
+        appendLine(L"      Verified VioGpu3D bound to " + std::to_wstring(devices.size()) +
+                   L" present PCI\\VEN_1AF4&DEV_1050 device(s).");
+        WriteBytesToPathOrStdout(outPath, WideToCodePage(log, CP_ACP));
+        return needReboot ? 2 : 0;
+    }
+
+    std::wstring stagedVer = FindStagedVioGpu3dVersionCli(is64, targetQuad);
+    if (!stagedVer.empty()) {
+        appendLine(L"      [WARN] No PCI\\VEN_1AF4&DEV_1050 device is currently attached; verified viogpu3d v" +
+                   stagedVer + L" is staged in Driver Store.");
+        WriteBytesToPathOrStdout(outPath, WideToCodePage(log, CP_ACP));
+        return 0;
+    }
+    appendLine(L"ERROR: No PCI\\VEN_1AF4&DEV_1050 device is present and viogpu3d v" + targetVer +
+               L" was not staged in the Windows Driver Store (pnputil exit code " + pnpRc + L").");
+    WriteBytesToPathOrStdout(outPath, WideToCodePage(log, CP_ACP));
+    return 1;
+}
+
+int RunSetupApiTailCli(int argc, LPWSTR* argv) {
+    if (argc < 3 || !argv[2] || !argv[2][0]) return 0;
+    std::wstring logPath(argv[2]);
+    const wchar_t* outPath = (argc >= 4 && argv[3] && argv[3][0]) ? argv[3] : nullptr;
+
+    HANDLE hf = CreateFileW(logPath.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER sz = {};
+    if (!GetFileSizeEx(hf, &sz) || sz.QuadPart <= 0) {
+        CloseHandle(hf);
+        return 0;
+    }
+    const LONGLONG kMaxTail = 65536;
+    if (sz.QuadPart > kMaxTail) {
+        LARGE_INTEGER seekPos = {};
+        seekPos.QuadPart = sz.QuadPart - kMaxTail;
+        SetFilePointerEx(hf, seekPos, nullptr, FILE_BEGIN);
+    }
+    DWORD toRead = (DWORD)((sz.QuadPart > kMaxTail) ? kMaxTail : sz.QuadPart);
+    std::string raw(toRead, '\0');
+    DWORD got = 0;
+    BOOL ok = ReadFile(hf, &raw[0], toRead, &got, nullptr);
+    CloseHandle(hf);
+    if (!ok || got == 0) return 0;
+    raw.resize(got);
+
+    int wlen = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wlen <= 0) return 0;
+    std::wstring wide((size_t)wlen, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), &wide[0], wlen);
+
+    std::vector<std::wstring> lines;
+    size_t pos = 0;
+    while (pos < wide.size()) {
+        size_t nl = wide.find(L'\n', pos);
+        std::wstring line = vag_driver_verify::TrimWide(
+            nl == std::wstring::npos ? wide.substr(pos) : wide.substr(pos, nl - pos));
+        if (!line.empty()) lines.push_back(std::move(line));
+        if (nl == std::wstring::npos) break;
+        pos = nl + 1;
+    }
+    if (lines.empty()) return 0;
+
+    size_t minIdx = (lines.size() > 200) ? (lines.size() - 200) : 0;
+    size_t startIdx = minIdx;
+    int sectionsFound = 0;
+    for (size_t i = lines.size(); i > minIdx; --i) {
+        if (vag_driver_verify::StartsWithInsensitiveAscii(lines[i - 1], L">>>  [")) {
+            startIdx = i - 1;
+            if (++sectionsFound >= 3) break;
+        }
+    }
+
+    std::wstring out = L"  --- Recent setupapi.dev.log diagnostics (" + logPath + L") ---\r\n";
+    int emitted = 0;
+    for (size_t i = startIdx; i < lines.size() && emitted < 45; ++i) {
+        const std::wstring& ln = lines[i];
+        bool interesting =
+            vag_driver_verify::StartsWithInsensitiveAscii(ln, L">>>") ||
+            vag_driver_verify::StartsWithInsensitiveAscii(ln, L"<<<") ||
+            ContainsInsensitiveWide(ln, L"!!!") ||
+            ContainsInsensitiveWide(ln, L"0x800") ||
+            ContainsInsensitiveWide(ln, L"0xe00") ||
+            ContainsInsensitiveWide(ln, L"signer score") ||
+            ContainsInsensitiveWide(ln, L"failure(") ||
+            ContainsInsensitiveWide(ln, L"verifying") ||
+            ContainsInsensitiveWide(ln, L"catalog") ||
+            ContainsInsensitiveWide(ln, L"viogpu3d");
+        if (interesting) {
+            out += L"  [setupapi.dev.log] " + ln + L"\r\n";
+            ++emitted;
+        }
+    }
+    WriteBytesToPathOrStdout(outPath, WideToCodePage(out, CP_ACP));
+    return 0;
+}
+
+// Dynamic oleaut32.dll wrappers keep oleaut32.dll out of vag-agent's static PE import allowlist.
+struct DynOleAutFns {
+    typedef BSTR(WINAPI* PFN_SysAllocString)(const OLECHAR*);
+    typedef void(WINAPI* PFN_SysFreeString)(BSTR);
+    typedef HRESULT(WINAPI* PFN_VariantClear)(VARIANTARG*);
+
+    HMODULE hMod = nullptr;
+    PFN_SysAllocString sysAllocString = nullptr;
+    PFN_SysFreeString sysFreeString = nullptr;
+    PFN_VariantClear variantClear = nullptr;
+
+    bool Load() {
+        hMod = LoadLibraryW(L"oleaut32.dll");
+        if (!hMod) return false;
+        sysAllocString = reinterpret_cast<PFN_SysAllocString>(GetProcAddress(hMod, "SysAllocString"));
+        sysFreeString = reinterpret_cast<PFN_SysFreeString>(GetProcAddress(hMod, "SysFreeString"));
+        variantClear = reinterpret_cast<PFN_VariantClear>(GetProcAddress(hMod, "VariantClear"));
+        return sysAllocString && sysFreeString && variantClear;
+    }
+    ~DynOleAutFns() {
+        if (hMod) FreeLibrary(hMod);
+    }
+};
+
+struct DynBstr {
+    const DynOleAutFns* api = nullptr;
+    BSTR val = nullptr;
+    DynBstr(const DynOleAutFns& a, const wchar_t* s) : api(&a) {
+        if (s && api->sysAllocString) val = api->sysAllocString(s);
+    }
+    DynBstr(const DynOleAutFns& a, const std::wstring& s) : DynBstr(a, s.c_str()) {}
+    ~DynBstr() {
+        if (val && api && api->sysFreeString) api->sysFreeString(val);
+    }
+    DynBstr(const DynBstr&) = delete;
+    DynBstr& operator=(const DynBstr&) = delete;
+    BSTR Get() const { return val; }
+};
+
+struct DynVar {
+    const DynOleAutFns* api = nullptr;
+    VARIANT v = {};
+    explicit DynVar(const DynOleAutFns& a) : api(&a) {
+        v.vt = VT_EMPTY;
+    }
+    DynVar(const DynOleAutFns& a, const wchar_t* s) : api(&a) {
+        v.vt = VT_EMPTY;
+        Set(s);
+    }
+    DynVar(const DynOleAutFns& a, const std::wstring& s) : DynVar(a, s.c_str()) {}
+    ~DynVar() {
+        if (api && api->variantClear) api->variantClear(&v);
+    }
+    DynVar(const DynVar&) = delete;
+    DynVar& operator=(const DynVar&) = delete;
+    void Set(const wchar_t* s) {
+        if (api && api->variantClear) api->variantClear(&v);
+        v.vt = VT_EMPTY;
+        if (s && api && api->sysAllocString) {
+            v.vt = VT_BSTR;
+            v.bstrVal = api->sysAllocString(s);
+        }
+    }
+    const VARIANT& Get() const { return v; }
+};
+
+template <typename T>
+struct CliComPtr {
+    T* p = nullptr;
+    CliComPtr() = default;
+    ~CliComPtr() { Reset(); }
+    CliComPtr(const CliComPtr&) = delete;
+    CliComPtr& operator=(const CliComPtr&) = delete;
+    void Reset() {
+        if (p) {
+            p->Release();
+            p = nullptr;
+        }
+    }
+    T** Put() {
+        Reset();
+        return &p;
+    }
+    T* Get() const { return p; }
+    T* operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+
+// Inline Task Scheduler 2.0 GUIDs (avoids static taskschd.lib / uuid.lib dependencies).
+static const GUID kClsidTaskScheduler =
+    { 0x0f87369f, 0xa4e5, 0x4cfc, { 0xbd, 0x3e, 0x73, 0xe6, 0x15, 0x45, 0x72, 0xdd } };
+static const GUID kIidTaskService =
+    { 0x2faba4c7, 0x4da9, 0x4013, { 0x96, 0x97, 0x20, 0xcc, 0x3f, 0xd4, 0x0f, 0x85 } };
+static const GUID kIidLogonTrigger =
+    { 0x72dade38, 0xfae4, 0x4b3e, { 0xba, 0xf4, 0x5d, 0x00, 0x9a, 0xf0, 0x2b, 0x1c } };
+static const GUID kIidExecAction =
+    { 0x4c3d624d, 0xfd6b, 0x49a3, { 0xb9, 0xb7, 0x09, 0xcb, 0x3c, 0xd3, 0xf0, 0x47 } };
+
+std::wstring CurrentProcessUserSidStringCli() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return L"";
+    DWORD needed = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
+    std::wstring sidStr;
+    if (needed > 0 && needed < 65536) {
+        std::vector<uint8_t> buf(needed);
+        if (GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed)) {
+            auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+            LPWSTR rawSid = nullptr;
+            if (tu && tu->User.Sid && ConvertSidToStringSidW(tu->User.Sid, &rawSid) && rawSid) {
+                sidStr = rawSid;
+                LocalFree(rawSid);
+            }
+        }
+    }
+    CloseHandle(tok);
+    return sidStr;
+}
+
+bool ConfigureBatterySafeTaskSettingsCli(const DynOleAutFns& oa, ITaskDefinition* td,
+                                         const wchar_t* execLimit, TASK_INSTANCES_POLICY policy) {
+    CliComPtr<ITaskSettings> settings;
+    if (FAILED(td->get_Settings(settings.Put())) || !settings) return false;
+    settings->put_Enabled(VARIANT_TRUE);
+    settings->put_AllowDemandStart(VARIANT_TRUE);
+    settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
+    settings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
+    settings->put_MultipleInstances(policy);
+    if (execLimit && execLimit[0]) {
+        settings->put_ExecutionTimeLimit(DynBstr(oa, execLimit).Get());
+    }
+    return true;
+}
+
+bool AddExecActionCli(const DynOleAutFns& oa, ITaskDefinition* td,
+                      const std::wstring& exePath, const std::wstring& args) {
+    CliComPtr<IActionCollection> actions;
+    if (FAILED(td->get_Actions(actions.Put())) || !actions) return false;
+    CliComPtr<IAction> action;
+    if (FAILED(actions->Create(TASK_ACTION_EXEC, action.Put())) || !action) return false;
+    CliComPtr<IExecAction> execAction;
+    if (FAILED(action->QueryInterface(kIidExecAction, reinterpret_cast<void**>(execAction.Put()))) || !execAction) {
+        return false;
+    }
+    if (FAILED(execAction->put_Path(DynBstr(oa, exePath).Get()))) return false;
+    if (!args.empty()) {
+        if (FAILED(execAction->put_Arguments(DynBstr(oa, args).Get()))) return false;
+    }
+    return true;
+}
+
+int RunRegisterLogonTaskCli(int argc, LPWSTR* argv) {
+    // Args: --register-logon-task <name> <exe> <args> <run_level_0_1> <time_limit> <all_users_0_1>
+    if (argc < 8) return 1;
+    std::wstring taskName = argv[2];
+    std::wstring exePath = argv[3];
+    std::wstring taskArgs = argv[4];
+    TASK_RUNLEVEL_TYPE runLevel = (wcscmp(argv[5], L"1") == 0) ? TASK_RUNLEVEL_HIGHEST : TASK_RUNLEVEL_LUA;
+    std::wstring timeLimit = argv[6];
+    bool allUsers = (wcscmp(argv[7], L"1") == 0);
+
+    DynOleAutFns oa;
+    if (!oa.Load()) return 1;
+
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (hrCo == RPC_E_CHANGED_MODE) {
+        hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    }
+    bool needUninit = SUCCEEDED(hrCo);
+    int rc = 1;
+    {
+        CliComPtr<ITaskService> svc;
+        HRESULT hr = CoCreateInstance(kClsidTaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+                                      kIidTaskService, reinterpret_cast<void**>(svc.Put()));
+        if (SUCCEEDED(hr) && svc) {
+            hr = svc->Connect(DynVar(oa).Get(), DynVar(oa).Get(), DynVar(oa).Get(), DynVar(oa).Get());
+        }
+        CliComPtr<ITaskFolder> rootFolder;
+        if (SUCCEEDED(hr) && svc) {
+            hr = svc->GetFolder(DynBstr(oa, L"\\").Get(), rootFolder.Put());
+        }
+        CliComPtr<ITaskDefinition> td;
+        if (SUCCEEDED(hr) && rootFolder) {
+            hr = svc->NewTask(0, td.Put());
+        }
+        if (SUCCEEDED(hr) && td) {
+            CliComPtr<IRegistrationInfo> regInfo;
+            if (SUCCEEDED(td->get_RegistrationInfo(regInfo.Put())) && regInfo) {
+                regInfo->put_Author(DynBstr(oa, L"Virtual Aero Glass").Get());
+            }
+            CliComPtr<ITriggerCollection> triggers;
+            CliComPtr<ITrigger> trigger;
+            bool trigOk = SUCCEEDED(td->get_Triggers(triggers.Put())) && triggers &&
+                          SUCCEEDED(triggers->Create(TASK_TRIGGER_LOGON, trigger.Put())) && trigger;
+            if (trigOk) {
+                CliComPtr<ILogonTrigger> logonTrig;
+                if (SUCCEEDED(trigger->QueryInterface(kIidLogonTrigger, reinterpret_cast<void**>(logonTrig.Put()))) && logonTrig) {
+                    logonTrig->put_Enabled(VARIANT_TRUE);
+                } else {
+                    trigger->put_Enabled(VARIANT_TRUE);
+                }
+            }
+            bool cfgOk = trigOk &&
+                         ConfigureBatterySafeTaskSettingsCli(oa, td.Get(), timeLimit.c_str(), TASK_INSTANCES_IGNORE_NEW) &&
+                         AddExecActionCli(oa, td.Get(), exePath, taskArgs);
+            CliComPtr<IPrincipal> principal;
+            if (cfgOk && SUCCEEDED(td->get_Principal(principal.Put())) && principal) {
+                principal->put_RunLevel(runLevel);
+                CliComPtr<IRegisteredTask> regTask;
+                HRESULT regHr = E_FAIL;
+                if (allUsers) {
+                    const wchar_t* groupSid = (runLevel == TASK_RUNLEVEL_HIGHEST) ? L"S-1-5-32-544" : L"S-1-5-4";
+                    principal->put_GroupId(DynBstr(oa, groupSid).Get());
+                    principal->put_LogonType(TASK_LOGON_GROUP);
+                    regHr = rootFolder->RegisterTaskDefinition(
+                        DynBstr(oa, taskName).Get(), td.Get(), TASK_CREATE_OR_UPDATE,
+                        DynVar(oa, groupSid).Get(), DynVar(oa).Get(),
+                        TASK_LOGON_GROUP, DynVar(oa).Get(), regTask.Put());
+                }
+                if (FAILED(regHr)) {
+                    std::wstring userSid = CurrentProcessUserSidStringCli();
+                    principal->put_GroupId(nullptr);
+                    if (!userSid.empty()) {
+                        principal->put_UserId(DynBstr(oa, userSid).Get());
+                    }
+                    principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
+                    DynVar userVar(oa);
+                    if (!userSid.empty()) userVar.Set(userSid.c_str());
+                    regHr = rootFolder->RegisterTaskDefinition(
+                        DynBstr(oa, taskName).Get(), td.Get(), TASK_CREATE_OR_UPDATE,
+                        userVar.Get(), DynVar(oa).Get(),
+                        TASK_LOGON_INTERACTIVE_TOKEN, DynVar(oa).Get(), regTask.Put());
+                }
+                rc = SUCCEEDED(regHr) ? 0 : 3;
+            } else {
+                rc = 2;
+            }
+        }
+    }
+    if (needUninit) CoUninitialize();
+    return rc;
+}
+
+int RunRegisterSystemTaskCli(int argc, LPWSTR* argv) {
+    // Args: --register-system-task <name> <exe> <args> <time_limit>
+    if (argc < 6) return 1;
+    std::wstring taskName = argv[2];
+    std::wstring exePath = argv[3];
+    std::wstring taskArgs = argv[4];
+    std::wstring timeLimit = argv[5];
+
+    DynOleAutFns oa;
+    if (!oa.Load()) return 1;
+
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (hrCo == RPC_E_CHANGED_MODE) {
+        hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    }
+    bool needUninit = SUCCEEDED(hrCo);
+    int rc = 1;
+    {
+        CliComPtr<ITaskService> svc;
+        HRESULT hr = CoCreateInstance(kClsidTaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+                                      kIidTaskService, reinterpret_cast<void**>(svc.Put()));
+        if (SUCCEEDED(hr) && svc) {
+            hr = svc->Connect(DynVar(oa).Get(), DynVar(oa).Get(), DynVar(oa).Get(), DynVar(oa).Get());
+        }
+        CliComPtr<ITaskFolder> rootFolder;
+        if (SUCCEEDED(hr) && svc) {
+            hr = svc->GetFolder(DynBstr(oa, L"\\").Get(), rootFolder.Put());
+        }
+        CliComPtr<ITaskDefinition> td;
+        if (SUCCEEDED(hr) && rootFolder) {
+            hr = svc->NewTask(0, td.Put());
+        }
+        if (SUCCEEDED(hr) && td) {
+            CliComPtr<IRegistrationInfo> regInfo;
+            if (SUCCEEDED(td->get_RegistrationInfo(regInfo.Put())) && regInfo) {
+                regInfo->put_Author(DynBstr(oa, L"Virtual Aero Glass").Get());
+            }
+            CliComPtr<IPrincipal> principal;
+            bool cfgOk = SUCCEEDED(td->get_Principal(principal.Put())) && principal;
+            if (cfgOk) {
+                principal->put_UserId(DynBstr(oa, L"S-1-5-18").Get());
+                principal->put_LogonType(TASK_LOGON_SERVICE_ACCOUNT);
+                principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST);
+                cfgOk = ConfigureBatterySafeTaskSettingsCli(oa, td.Get(), timeLimit.c_str(), TASK_INSTANCES_PARALLEL) &&
+                        AddExecActionCli(oa, td.Get(), exePath, taskArgs);
+            }
+            if (cfgOk) {
+                static const wchar_t* kSddl = L"D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)";
+                CliComPtr<IRegisteredTask> regTask;
+                HRESULT regHr = rootFolder->RegisterTaskDefinition(
+                    DynBstr(oa, taskName).Get(), td.Get(), TASK_CREATE_OR_UPDATE,
+                    DynVar(oa, L"S-1-5-18").Get(), DynVar(oa).Get(),
+                    TASK_LOGON_SERVICE_ACCOUNT, DynVar(oa, kSddl).Get(), regTask.Put());
+                if (FAILED(regHr)) {
+                    regHr = rootFolder->RegisterTaskDefinition(
+                        DynBstr(oa, taskName).Get(), td.Get(), TASK_CREATE_OR_UPDATE,
+                        DynVar(oa, L"S-1-5-18").Get(), DynVar(oa).Get(),
+                        TASK_LOGON_SERVICE_ACCOUNT, DynVar(oa).Get(), regTask.Put());
+                    if (SUCCEEDED(regHr) && regTask) {
+                        regTask->SetSecurityDescriptor(DynBstr(oa, kSddl).Get(), 0);
+                    }
+                }
+                rc = SUCCEEDED(regHr) ? 0 : 3;
+            } else {
+                rc = 2;
+            }
+        }
+    }
+    if (needUninit) CoUninitialize();
+    return rc;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
@@ -7291,6 +8208,46 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             int64_t utcMs = _wcstoi64(argv[2], nullptr, 10);
             DWORD err = 0;
             bool ok = TrySetSystemTimeFromUtcMs(utcMs, err);
+            LocalFree(argv);
+            return ok ? 0 : 1;
+        }
+        if (argc >= 3 && wcscmp(argv[1], L"--elevate") == 0) {
+            int rc = RunElevateCli(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--resolve-admin-group") == 0) {
+            int rc = RunResolveAdminGroupCli(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 3 && wcscmp(argv[1], L"--file-version") == 0) {
+            int rc = RunFileVersionCli(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 6 && wcscmp(argv[1], L"--verify-viogpu3d") == 0) {
+            int rc = RunVerifyVioGpu3dCli(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 3 && wcscmp(argv[1], L"--setupapi-tail") == 0) {
+            int rc = RunSetupApiTailCli(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 8 && wcscmp(argv[1], L"--register-logon-task") == 0) {
+            int rc = RunRegisterLogonTaskCli(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 6 && wcscmp(argv[1], L"--register-system-task") == 0) {
+            int rc = RunRegisterSystemTaskCli(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--check-kb4474419") == 0) {
+            bool ok = IsKB4474419Present(true);
             LocalFree(argv);
             return ok ? 0 : 1;
         }

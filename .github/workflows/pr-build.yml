@@ -31,23 +31,29 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install meson ninja mako pyyaml
 
+      - name: Compute Windows cache keys
+        id: cache-keys
+        shell: pwsh
+        run: |
+          python Source/scripts/ci-cache-keys.py | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Cache WDK 22621 km\x86 + KMDF 1.9 libraries
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/wdk-22621
-          key: windows-2022-wdk-22621-km-x86-kmdf19-v2
+          key: ${{ steps.cache-keys.outputs.win_wdk_key }}
 
       - name: Cache official WinFsp v2.2 MSI
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/winfsp-v2.2
-          key: windows-2022-winfsp-2.2.26323
+          key: ${{ steps.cache-keys.outputs.win_winfsp_key }}
 
       - name: Cache YY-Thunks v1.2.3 (for Windows XP SP3 thunking)
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/yy-thunks-v1.2.3
-          key: windows-2022-yy-thunks-v1.2.3
+          key: ${{ steps.cache-keys.outputs.win_yy_thunks_key }}
 
       - name: Ensure Windows Driver Kit (WDK) and 22621 km\x86 + KMDF 1.9 libs are installed
         shell: pwsh
@@ -265,48 +271,43 @@ jobs:
             fi
           fi
 
-      - name: Install Homebrew dependencies
+      - name: Compute host GPU & vTPM cache keys
+        id: cache-keys
         run: |
-          brew install meson ninja pkg-config llvm@15 zstd pixman glib libslirp sdl2 libusb autoconf automake libtool openssl@3 json-glib libtasn1
+          python3 Source/scripts/ci-cache-keys.py --runner xcode-27 >> "$GITHUB_OUTPUT"
 
-      - name: Compute host GPU, vTPM & Zydis cache key
-        id: gpu-key
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import glob, hashlib, json, pathlib
-
-          h = hashlib.sha256()
-          manifest = json.loads(pathlib.Path("Source/vendor/upstream-sources.json").read_text(encoding="utf-8"))
-          host_keys = ("webkit_angle", "libepoxy", "dxmt", "d3dmetal_native", "virglrenderer", "zydis", "libtpms", "swtpm")
-          host_slice = {k: manifest[k] for k in host_keys if k in manifest}
-          h.update(json.dumps(host_slice, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-
-          inputs = [
-              "Source/scripts/build-host-runtime.py",
-              "Source/scripts/prepare-zydis.py",
-              *sorted(glob.glob("Source/vendor/patches/dxmt-*.patch")),
-              *sorted(glob.glob("Source/vendor/patches/d3dmetal-native-*.patch")),
-              *sorted(glob.glob("Source/vendor/patches/virglrenderer-*.patch")),
-              *sorted(glob.glob("Source/vendor/patches/libtpms-*.patch")),
-              *sorted(glob.glob("Source/vendor/patches/swtpm-*.patch")),
-          ]
-          for path_str in inputs:
-              p = pathlib.Path(path_str)
-              if p.is_file():
-                  h.update(b"\0" + path_str.encode("utf-8") + b"\0")
-                  h.update(p.read_bytes())
-
-          print(f"key=xcode-27-gpu-host-{h.hexdigest()}")
-          PY
-
-      - name: Cache host GPU & vTPM runtime (ANGLE, libepoxy, DXMT, d3dmetal-native, virglrenderer, swtpm)
+      - name: Cache host GPU & Zydis runtime (ANGLE, libepoxy, DXMT, d3dmetal-native, virglrenderer, Zydis)
+        id: gpu-cache
         uses: actions/cache@v6
         with:
           path: |
-            Source/Build/GPU-arm64
+            Source/Build/GPU-arm64/ANGLE.xcarchive
+            Source/Build/GPU-arm64/bin
+            Source/Build/GPU-arm64/include
+            Source/Build/GPU-arm64/lib
+            Source/Build/GPU-arm64/libexec/virgl_render_server
             Source/Build/GPU-src/WebKit/Source/ThirdParty/ANGLE/include
             Source/Build/Vendor-src/zydis
-          key: ${{ steps.gpu-key.outputs.key }}
+          key: ${{ steps.cache-keys.outputs.gpu_key }}
+
+      - name: Cache host vTPM runtime (swtpm)
+        id: vtpm-cache
+        uses: actions/cache@v6
+        with:
+          path: Source/Build/GPU-arm64/libexec/swtpm
+          key: ${{ steps.cache-keys.outputs.vtpm_key }}
+
+      - name: Install Homebrew dependencies
+        run: |
+          BREW_PKGS=(meson ninja pkg-config zstd pixman glib libslirp sdl2 libusb openssl@3 json-glib)
+          if [ "${{ steps.gpu-cache.outputs.cache-hit }}" != "true" ]; then
+            BREW_PKGS+=(llvm@15)
+          fi
+          if [ "${{ steps.vtpm-cache.outputs.cache-hit }}" != "true" ]; then
+            BREW_PKGS+=(autoconf automake libtool libtasn1)
+          fi
+          echo "Installing Homebrew packages (gpu-hit=${{ steps.gpu-cache.outputs.cache-hit || 'false' }}, vtpm-hit=${{ steps.vtpm-cache.outputs.cache-hit || 'false' }}): ${BREW_PKGS[*]}"
+          brew install "${BREW_PKGS[@]}"
 
       - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)
         run: |
@@ -315,16 +316,7 @@ jobs:
       - name: Run host unit & HybridHypervisor regression tests
         run: |
           set -euo pipefail
-          python3 -m unittest -v \
-            Source/tests/test_win_guest_tools_installer.py \
-            Source/tests/test_win7_driver_signing.py \
-            Source/tests/test_win7_pe_imports.py \
-            Source/tests/test_windows_profiles.py \
-            Source/tests/test_windows_updates_catalog.py \
-            Source/tests/test_vag_vm_create.py \
-            Source/tests/test_vag_ctl.py \
-            Source/tests/test_vim_display_metal.py \
-            Source/tests/test_express_install_ux.py
+          python3 Source/scripts/run-host-unit-tests.py -j 4
           ./Source/scripts/test-machine-configuration
 
           TMP_HH="$(mktemp -d "$RUNNER_TEMP/vag-hh-tests.XXXXXX")"

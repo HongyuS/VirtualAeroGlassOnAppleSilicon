@@ -638,7 +638,16 @@ int main(int argc, const char *argv[]) {
             EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x86", @"MemoryMiB": @3072, @"WindowsVRAMMiB": @8192}, hm) == 2048, "x86 effective VRAM locked at 2048");
             EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x86", @"WindowsVRAMMiB": @4096}, hm) == 2048, "Win10 x86 effective VRAM locked at 2048");
 
-            // 64-bit max & default depend ONLY on host physical RAM (NOT guest MemoryMiB!).
+            // Windows Vista and earlier (build < 7000) cap at 2048 MiB even on 64-bit / 64 GB host
+            // because Vista WDDM 1.0 WinSAT wraps at 4096 MiB (0x1_0000_0000) and disables Aero Glass.
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64"}, hm) == 2048, "Vista x64 max VRAM capped at 2048");
+            EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64"}, hm) == 2048, "Vista x64 default VRAM capped at 2048");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @4096}, hm) == 2048, "Vista x64 explicit 4096 VRAM clamped to 2048");
+            EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @8192}, hm) == 2048, "Vista x64 explicit 8192 VRAM clamped to 2048");
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"winxp", @{@"GuestArch": @"x64", @"GuestBuild": @"3790"}, hm) == 2048, "XP x64 max VRAM capped at 2048");
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"GuestBuild": @"7000"}, hm) == expMax64, "Win7 Beta 7000 x64 unlocks high VRAM");
+
+            // 64-bit Win7+ max & default depend ONLY on host physical RAM (NOT guest MemoryMiB!).
             EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, hm) == expMax64, "x64 max VRAM matches host RAM tier");
             EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win10", @{@"GuestArch": @"x64"}, hm) == expMax64, "Win10 x64 max VRAM matches host RAM tier");
             EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"MemoryMiB": @4096}, hm) == expDef64, "x64 4G guest RAM default VRAM follows host RAM");
@@ -2238,10 +2247,11 @@ int main(int argc, const char *argv[]) {
         NSData *isoData = [NSData dataWithContentsOfURL:expressISO];
         EXPECT(isoData.length >= 32768, "Express ISO non-trivial size");
 
-        // 6. XP WINNT.SIF + 1.44 MiB FAT12 floppy image.
+        // 6. XP WINNT.SIF + 1.44 MiB FAT12 floppy image + 4 KiB LBA 2048 MBR pre-alignment.
         NSString *sif = VIMWindowsRenderXPWinntSIF(@"Tester", @"", @"zh-CN");
         EXPECT([sif containsString:@"UnattendMode=DefaultHide"] && [sif containsString:@"SystemLocale=00000804"], "WINNT.SIF zh-CN uses DefaultHide without product key");
         EXPECT([sif containsString:@"DriverSigningPolicy=Ignore"] && [sif containsString:@"Xresolution=1280"], "WINNT.SIF sets signing policy and 1280x800 display");
+        EXPECT([sif containsString:@"AutoPartition=1\r\n"] && [sif containsString:@"Repartition=No\r\n"] && [sif containsString:@"FileSystem=ConvertNTFS\r\n"] && ![sif containsString:@"Repartition=Yes"], "WINNT.SIF preserves pre-aligned MBR with Repartition=No");
         NSString *sifNonASCII = VIMWindowsRenderXPWinntSIF(@"测试用户", @"", @"zh-CN");
         EXPECT([sifNonASCII containsString:@"FullName=\"User\""], "WINNT.SIF sanitizes non-ASCII FullName to ASCII fallback");
         NSData *flp = VIMWindowsBuildFAT12FloppyWithWinntSIF(sif);
@@ -2253,6 +2263,67 @@ int main(int argc, const char *argv[]) {
         EXPECT(memcmp(fb + 19 * 512, "WINNT   SIF", 11) == 0, "Root dir contains WINNT.SIF");
         NSData *sifBytes = [sif dataUsingEncoding:NSUTF8StringEncoding];
         EXPECT(memcmp(fb + 33 * 512, sifBytes.bytes, sifBytes.length) == 0, "Cluster 2 contains exact WINNT.SIF");
+
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"win2k", nil), "Win2k requires pre-aligned MBR");
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"winxp", nil), "WinXP x86 requires pre-aligned MBR");
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"winxp", @{@"GuestArch": @"x64", @"GuestBuild": @"3790"}), "WinXP x64 / Server 2003 x64 requires pre-aligned MBR");
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"winxp", @{@"GuestArch": @"x86", @"GuestBuild": @"3790"}), "Server 2003 x86 requires pre-aligned MBR");
+        EXPECT(VIMWindowsRequiresPrealignedMBR(@"longhorn", @{@"GuestBuild": @"4074"}), "Pre-reset Longhorn requires pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"longhorn", @{@"GuestBuild": @"5219"}), "Post-reset Longhorn 5219+ does not require pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"vista", nil), "Vista SP2 does not require pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"win7", nil), "Win7 does not require pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"win10", nil), "Win10 does not require pre-aligned MBR");
+        EXPECT(!VIMWindowsRequiresPrealignedMBR(@"win11", nil), "Win11 does not require pre-aligned MBR");
+
+        EXPECT(VIMWindowsBuildAlignedMBRData(0) == nil, "0 GiB MBR returns nil");
+        VIMWindowsAlignedFAT32Layout lay32;
+        EXPECT(VIMWindowsComputeAlignedFAT32Layout(32, &lay32), "32 GiB FAT32 layout valid");
+        EXPECT(lay32.startLBA == 2048U && lay32.sectorCount == 67101456U && (lay32.sectorCount % 8U) == 0, "32 GiB cylinder-clamped 4K sector count");
+        EXPECT(lay32.sectorsPerCluster == 32U && lay32.reservedSectors == 32U && ((lay32.reservedSectors + 2U * lay32.fatSectors) % 8U) == 0, "32 GiB FAT32 data area 4K-aligned for KB314878 ConvertNTFS");
+        NSData *mbr32 = VIMWindowsBuildAlignedMBRData(32);
+        EXPECT(mbr32.length == 512, "32 GiB aligned MBR is exact 512 bytes");
+        const uint8_t *m32 = (const uint8_t *)mbr32.bytes;
+        BOOL bootAreaZero = YES;
+        for (int i = 0; i < 446; i++) { if (m32[i] != 0) bootAreaZero = NO; }
+        BOOL tailEntriesZero = YES;
+        for (int i = 462; i < 510; i++) { if (m32[i] != 0) tailEntriesZero = NO; }
+        EXPECT(bootAreaZero && tailEntriesZero, "MBR boot area and entries 2..4 are zeroed");
+        EXPECT(m32[446] == 0x00, "MBR partition 1 status is inactive 0x00");
+        EXPECT(m32[447] == 32 && m32[448] == 33 && m32[449] == 0, "MBR start CHS matches LBA 2048 (32, 33, 0)");
+        EXPECT(m32[450] == 0x0C, "MBR partition 1 type is 0x0C (FAT32 LBA)");
+        EXPECT(m32[451] == 0xFE && m32[452] == 0xFF && m32[453] == 0xFF, "MBR 32 GiB end CHS saturated to 0xFE 0xFF 0xFF");
+        uint32_t lba32 = 0, cnt32 = 0;
+        memcpy(&lba32, m32 + 454, 4);
+        memcpy(&cnt32, m32 + 458, 4);
+        EXPECT(lba32 == 2048U && cnt32 == 67101456U, "MBR 32 GiB start LBA 2048 and cylinder-clamped sector count");
+        EXPECT(m32[510] == 0x55 && m32[511] == 0xAA, "MBR signature 0x55AA");
+
+        NSURL *seed32 = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"xp_seed_32g.raw"]];
+        NSError *seedErr = nil;
+        EXPECT(VIMWindowsWriteAlignedFAT32SeedImage(32, seed32, &seedErr) && seedErr == nil, "write 32 GiB sparse FAT32 seed image");
+        NSData *seedBytes = [NSData dataWithContentsOfURL:seed32];
+        EXPECT(seedBytes.length == ((NSUInteger)lay32.fat2LBA + 1U) * 512U, "seed image length matches fat2LBA + 1 sectors");
+        const uint8_t *sb = (const uint8_t *)seedBytes.bytes;
+        EXPECT(memcmp(sb, m32, 512) == 0, "seed sector 0 matches MBR");
+        EXPECT(memcmp(sb + 2048U * 512U + 82, "FAT32   ", 8) == 0 && sb[2048U * 512U + 510] == 0x55 && sb[2048U * 512U + 511] == 0xAA, "seed LBA 2048 holds FAT32 VBR");
+        EXPECT(memcmp(sb + 2048U * 512U, sb + 2054U * 512U, 512) == 0, "backup VBR at LBA 2054 mirrors primary VBR");
+        EXPECT(memcmp(sb + 2049U * 512U, "RRaA", 4) == 0 && memcmp(sb + 2049U * 512U + 484, "rrAa", 4) == 0, "FSInfo at LBA 2049 valid");
+        EXPECT(memcmp(sb + 2049U * 512U, sb + 2055U * 512U, 512) == 0, "backup FSInfo at LBA 2055 mirrors primary FSInfo");
+        const uint8_t expectedFatHead[12] = {0xF8, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF, 0xFF, 0x0F};
+        EXPECT(memcmp(sb + (NSUInteger)lay32.fat1LBA * 512U, expectedFatHead, 12) == 0, "FAT1[0] valid");
+        EXPECT(memcmp(sb + (NSUInteger)lay32.fat2LBA * 512U, expectedFatHead, 12) == 0, "FAT2[0] valid");
+
+        NSData *mbr1 = VIMWindowsBuildAlignedMBRData(1);
+        const uint8_t *m1 = (const uint8_t *)mbr1.bytes;
+        EXPECT(mbr1.length == 512 && m1[451] == 254 && m1[452] == 61 && m1[453] == 129, "MBR 1 GiB cylinder-clamped end CHS exact (254, 61, 129)");
+
+        NSData *mbr2t = VIMWindowsBuildAlignedMBRData(2048);
+        const uint8_t *m2t = (const uint8_t *)mbr2t.bytes;
+        uint32_t lba2t = 0, cnt2t = 0;
+        memcpy(&lba2t, m2t + 454, 4);
+        memcpy(&cnt2t, m2t + 458, 4);
+        EXPECT(mbr2t.length == 512 && lba2t == 2048U && cnt2t == 4294959632U && (cnt2t % 8U) == 0 && ((uint64_t)lba2t + cnt2t) <= UINT32_MAX,
+               "MBR 2048 GiB clamps safely inside whole cylinders under UINT32_MAX with 4 KiB alignment");
         return 0;
     }
 }
@@ -2539,6 +2610,219 @@ int main(int argc, const char *argv[]) {
                 if "forbidden =" in line:
                     continue
                 self.assertNotIn("/Users/", line, f"Hardcoded /Users/ path in {p}: {line}")
+
+    def test_ci_workflows_yaml_cache_key_parity_and_ast_isolation(self) -> None:
+        """Verify pr-build, build-release, and warm-ci-caches YAML parity, split cache isolation, and parallel tests."""
+        import importlib.util
+
+        def load_yaml(path: Path) -> dict:
+            try:
+                import yaml  # type: ignore
+                return yaml.safe_load(path.read_text(encoding="utf-8"))
+            except ImportError:
+                out = subprocess.check_output(
+                    [
+                        "/usr/bin/ruby", "-ryaml", "-rjson", "-e",
+                        "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))",
+                        str(path),
+                    ],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+                return json.loads(out)
+
+        wf_dir = REPO_ROOT / ".github/workflows"
+        pr_doc = load_yaml(wf_dir / "pr-build.yml")
+        rel_doc = load_yaml(wf_dir / "build-release.yml")
+        warm_doc = load_yaml(wf_dir / "warm-ci-caches.yml")
+
+        # 1. xcode-27 preserved as default macOS runner across all three workflows.
+        self.assertEqual(pr_doc["jobs"]["macos-host-runtime-tests"]["runs-on"], "xcode-27")
+        self.assertEqual(pr_doc["jobs"]["macos-pr-test-build"]["runs-on"], "xcode-27")
+        rel_on = rel_doc.get("on") or rel_doc.get(True) or rel_doc.get("true")
+        self.assertEqual(rel_on["workflow_dispatch"]["inputs"]["macos_runner"]["default"], "xcode-27")
+        warm_on = warm_doc.get("on") or warm_doc.get(True) or warm_doc.get("true")
+        self.assertEqual(warm_on["workflow_dispatch"]["inputs"]["macos_runner"]["default"], "xcode-27")
+        self.assertEqual(warm_on["push"]["branches"], ["main"])
+        self.assertTrue(warm_on["push"]["paths"], "warm-ci-caches push trigger must scope to cache-key input paths")
+
+        # 2. Split GPU vs vTPM cache paths & keys are identical across all 3 workflows and strictly disjoint.
+        def step_by_id(steps: list[dict], sid: str) -> tuple[int, dict]:
+            for idx, st in enumerate(steps):
+                if st.get("id") == sid:
+                    return idx, st
+            self.fail(f"Step id={sid!r} not found")
+
+        def step_by_name_prefix(steps: list[dict], prefix: str) -> tuple[int, dict]:
+            for idx, st in enumerate(steps):
+                if str(st.get("name", "")).startswith(prefix):
+                    return idx, st
+            self.fail(f"Step starting with {prefix!r} not found")
+
+        gpu_paths_set = []
+        vtpm_paths_set = []
+        for wf_name, steps in (
+            ("pr-build.yml", pr_doc["jobs"]["macos-host-runtime-tests"]["steps"]),
+            ("build-release.yml", rel_doc["jobs"]["macos-host-runtime-tests"]["steps"]),
+            ("warm-ci-caches.yml", warm_doc["jobs"]["warm-macos-caches"]["steps"]),
+        ):
+            key_idx, key_step = step_by_id(steps, "cache-keys")
+            self.assertIn("Source/scripts/ci-cache-keys.py", key_step["run"])
+            gpu_idx, gpu_step = step_by_id(steps, "gpu-cache")
+            vtpm_idx, vtpm_step = step_by_id(steps, "vtpm-cache")
+            self.assertLess(key_idx, gpu_idx)
+            self.assertLess(key_idx, vtpm_idx)
+            self.assertEqual(gpu_step["with"]["key"], "${{ steps.cache-keys.outputs.gpu_key }}")
+            self.assertEqual(vtpm_step["with"]["key"], "${{ steps.cache-keys.outputs.vtpm_key }}")
+            g_paths = [ln.strip() for ln in str(gpu_step["with"]["path"]).splitlines() if ln.strip()]
+            v_paths = [ln.strip() for ln in str(vtpm_step["with"]["path"]).splitlines() if ln.strip()]
+            self.assertFalse(set(g_paths) & set(v_paths), f"Overlapping GPU/vTPM cache paths in {wf_name}")
+            self.assertNotIn("Source/Build/GPU-arm64", g_paths, "GPU cache must not overlap whole GPU-arm64 dir with swtpm")
+            self.assertIn("Source/Build/GPU-arm64/libexec/virgl_render_server", g_paths)
+            self.assertEqual(v_paths, ["Source/Build/GPU-arm64/libexec/swtpm"])
+            gpu_paths_set.append(g_paths)
+            vtpm_paths_set.append(v_paths)
+
+            # Cache restore strictly precedes Homebrew install.
+            brew_idx, brew_step = step_by_name_prefix(steps, "Install Homebrew dependencies")
+            self.assertGreater(brew_idx, gpu_idx, f"brew install must follow gpu-cache in {wf_name}")
+            self.assertGreater(brew_idx, vtpm_idx, f"brew install must follow vtpm-cache in {wf_name}")
+            self.assertIn("llvm@15", brew_step["run"])
+            self.assertIn("steps.gpu-cache.outputs.cache-hit", brew_step["run"])
+            self.assertIn("steps.vtpm-cache.outputs.cache-hit", brew_step["run"])
+            if wf_name != "warm-ci-caches.yml":
+                # Runtime deps of swtpm must stay unconditional when packaging macos-runtime.tar.gz.
+                self.assertIn("openssl@3 json-glib", brew_step["run"])
+                _, test_step = step_by_name_prefix(steps, "Run host unit")
+                self.assertIn("Source/scripts/run-host-unit-tests.py", test_step["run"])
+
+        self.assertEqual(gpu_paths_set[0], gpu_paths_set[1])
+        self.assertEqual(gpu_paths_set[0], gpu_paths_set[2])
+        self.assertEqual(vtpm_paths_set[0], vtpm_paths_set[1])
+        self.assertEqual(vtpm_paths_set[0], vtpm_paths_set[2])
+
+        # 3. Windows cache keys shared across all 3 workflows via ci-cache-keys.py.
+        for wf_name, win_job in (
+            ("pr-build.yml", pr_doc["jobs"]["win7-drivers"]),
+            ("build-release.yml", rel_doc["jobs"]["win7-drivers"]),
+            ("warm-ci-caches.yml", warm_doc["jobs"]["warm-windows-caches"]),
+        ):
+            steps = win_job["steps"]
+            _, ck = step_by_id(steps, "cache-keys")
+            self.assertIn("Source/scripts/ci-cache-keys.py", ck["run"])
+            cache_keys_used = [
+                st["with"]["key"]
+                for st in steps
+                if str(st.get("uses", "")).startswith("actions/cache@")
+            ]
+            self.assertEqual(
+                cache_keys_used,
+                [
+                    "${{ steps.cache-keys.outputs.win_wdk_key }}",
+                    "${{ steps.cache-keys.outputs.win_winfsp_key }}",
+                    "${{ steps.cache-keys.outputs.win_yy_thunks_key }}",
+                ],
+                f"Windows cache key mismatch in {wf_name}",
+            )
+
+        # 4. warm-ci-caches fast-exit guards: every heavy step is conditioned on cache-hit != 'true'.
+        for st in warm_doc["jobs"]["warm-windows-caches"]["steps"]:
+            if str(st.get("name", "")).startswith("Populate "):
+                self.assertIn("cache-hit != 'true'", str(st.get("if", "")))
+        for st in warm_doc["jobs"]["warm-macos-caches"]["steps"]:
+            name = str(st.get("name", ""))
+            if name.startswith(("Select compatible Xcode", "Install Homebrew", "Build host ")):
+                self.assertIn("cache-hit != 'true'", str(st.get("if", "")))
+
+        # 5. Parallel unittest runner includes all 9 host suites and every file exists.
+        runner_path = REPO_ROOT / "Source/scripts/run-host-unit-tests.py"
+        spec_r = importlib.util.spec_from_file_location("run_host_unit_tests", runner_path)
+        assert spec_r and spec_r.loader
+        runner_mod = importlib.util.module_from_spec(spec_r)
+        spec_r.loader.exec_module(runner_mod)
+        expected_suites = {
+            "Source/tests/test_win_guest_tools_installer.py",
+            "Source/tests/test_win7_driver_signing.py",
+            "Source/tests/test_win7_pe_imports.py",
+            "Source/tests/test_windows_profiles.py",
+            "Source/tests/test_windows_updates_catalog.py",
+            "Source/tests/test_vag_vm_create.py",
+            "Source/tests/test_vag_ctl.py",
+            "Source/tests/test_vim_display_metal.py",
+            "Source/tests/test_express_install_ux.py",
+        }
+        self.assertEqual(set(runner_mod.DEFAULT_SUITES), expected_suites)
+        for rel in runner_mod.DEFAULT_SUITES:
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing test suite {rel}")
+
+        # 6. ci-cache-keys.py AST split-key isolation + fail-closed fallback.
+        ck_path = REPO_ROOT / "Source/scripts/ci-cache-keys.py"
+        spec_c = importlib.util.spec_from_file_location("ci_cache_keys", ck_path)
+        assert spec_c and spec_c.loader
+        ck_mod = importlib.util.module_from_spec(spec_c)
+        spec_c.loader.exec_module(ck_mod)
+
+        with tempfile.TemporaryDirectory(prefix="vag-ci-keys-", dir="/tmp") as td:
+            root = Path(td)
+            (root / "Source/vendor/patches").mkdir(parents=True)
+            (root / "Source/scripts").mkdir(parents=True)
+            shutil.copy2(REPO_ROOT / "Source/vendor/upstream-sources.json", root / "Source/vendor/upstream-sources.json")
+            shutil.copy2(REPO_ROOT / "Source/scripts/build-host-runtime.py", root / "Source/scripts/build-host-runtime.py")
+            shutil.copy2(REPO_ROOT / "Source/scripts/prepare-zydis.py", root / "Source/scripts/prepare-zydis.py")
+            for patch in (REPO_ROOT / "Source/vendor/patches").glob("*.patch"):
+                shutil.copy2(patch, root / "Source/vendor/patches" / patch.name)
+
+            rt = root / "Source/scripts/build-host-runtime.py"
+            orig_rt = rt.read_text(encoding="utf-8")
+            base_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertTrue(base_keys["gpu_key"].startswith("xcode-27-gpu-v2-"))
+            self.assertTrue(base_keys["vtpm_key"].startswith("xcode-27-vtpm-v2-"))
+            self.assertEqual(base_keys["win_wdk_key"], "windows-2022-wdk-22621-km-x86-kmdf19-v2")
+            self.assertEqual(base_keys["win_winfsp_key"], "windows-2022-winfsp-2.2.26323")
+            self.assertEqual(base_keys["win_yy_thunks_key"], "windows-2022-yy-thunks-v1.2.3")
+
+            # Editing build_qemu() must NOT bust either GPU or vTPM cache key.
+            self.assertIn("'--enable-hmp',", orig_rt)
+            rt.write_text(orig_rt.replace("'--enable-hmp',", "'--enable-hmp',\n        '--enable-debug-info',", 1), encoding="utf-8")
+            qemu_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertEqual(qemu_keys["gpu_key"], base_keys["gpu_key"])
+            self.assertEqual(qemu_keys["vtpm_key"], base_keys["vtpm_key"])
+
+            # Editing build_vtpm() must bust ONLY vtpm_key, leaving gpu_key warm.
+            self.assertIn("'--without-selinux',", orig_rt)
+            rt.write_text(orig_rt.replace("'--without-selinux',", "'--without-selinux',\n                '--disable-docs',", 1), encoding="utf-8")
+            vtpm_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertEqual(vtpm_keys["gpu_key"], base_keys["gpu_key"])
+            self.assertNotEqual(vtpm_keys["vtpm_key"], base_keys["vtpm_key"])
+
+            # Editing build_angle() must bust ONLY gpu_key, leaving vtpm_key warm.
+            self.assertIn("'ARCHS=arm64',", orig_rt)
+            rt.write_text(orig_rt.replace("'ARCHS=arm64',", "'ARCHS=arm64',\n        'DEBUG_INFORMATION_FORMAT=dwarf',", 1), encoding="utf-8")
+            gpu_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertNotEqual(gpu_keys["gpu_key"], base_keys["gpu_key"])
+            self.assertEqual(gpu_keys["vtpm_key"], base_keys["vtpm_key"])
+
+            # Renaming a tracked function must fail closed to full-file hash (busting gpu_key).
+            rt.write_text(orig_rt.replace("def build_angle(", "def build_angle_v2(", 1), encoding="utf-8")
+            fallback_slice = ck_mod._extract_runtime_slice(rt, ck_mod.GPU_RUNTIME_FUNCS, ck_mod.GPU_MAIN_IF_VARS)
+            self.assertTrue(fallback_slice.startswith(b"FULL\0"))
+            fallback_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertNotEqual(fallback_keys["gpu_key"], base_keys["gpu_key"])
+
+            # Manifest-declared patch content edits (even outside fixed filename globs) must bust the matching key.
+            rt.write_text(orig_rt, encoding="utf-8")
+            m_path = root / "Source/vendor/upstream-sources.json"
+            m_data = json.loads(m_path.read_text(encoding="utf-8"))
+            custom_patch = root / "Source/vendor/patches/custom-zydis-fix.patch"
+            custom_patch.write_text("--- a/foo\n+++ b/foo\n+v1\n", encoding="utf-8")
+            m_data["zydis"]["patch"] = "Source/vendor/patches/custom-zydis-fix.patch"
+            m_path.write_text(json.dumps(m_data, indent=2), encoding="utf-8")
+            patch_v1 = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertEqual(patch_v1["vtpm_key"], base_keys["vtpm_key"])
+            custom_patch.write_text("--- a/foo\n+++ b/foo\n+v2\n", encoding="utf-8")
+            patch_v2 = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertNotEqual(patch_v2["gpu_key"], patch_v1["gpu_key"])
+            self.assertEqual(patch_v2["vtpm_key"], base_keys["vtpm_key"])
 
 
 if __name__ == "__main__":
