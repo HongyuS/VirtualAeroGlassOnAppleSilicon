@@ -365,6 +365,9 @@ void tr_emit_fcmp_only(const Insn *in);
 bool tr_try_emit_mov_shufps_fusion(const Insn *mov_in, const Insn *shuf_in);
 bool tr_try_emit_mov_sse_alu_fusion(const Insn *mov_in, const Insn *alu_in);
 bool tr_try_emit_pshufd_punpckldq_fusion(const Insn *in0, const Insn *in1, const Insn *in2);
+int tr_try_emit_sha256_pair_fusion(const Insn *list, int idx, int span_end, const bool *is_target);
+void tr_sha256_cache_before_insn(const Insn *in);
+void tr_sha256_cache_invalidate(void);
 void tr_emit_shrn_pmovmskb_head(int xmm_src, bool is256, bool known_mask);
 void tr_emit_shrn_pmovmskb_bitscan(int xmm_src, bool is256, bool known_mask, const Insn *bs_in);
 void tr_emit_pmovmskb_exact(int rd, int xmm_src, bool is256);
@@ -400,9 +403,11 @@ void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 typedef struct {
     u16 next_use[8]; // distance to next read of ymm8..15 before drop/overwrite/exit (0xFFFF = none)
     u8 rewrite_mask; // bit r (0..7): ymm(8+r) will be written again before next flush point (safe to defer STR)
+    u8 dead_kill_mask; // bit r (0..7): ymm(8+r) is not read here and guaranteed overwritten within <=3 cache-safe ops
 } YmmInsnHint;
 void tr_ymm_cache_reset(void);
 bool tr_ymm_cache_has_dirty(void);
+bool tr_ymm_cache_has_killed_dirty(void);
 int tr_ymm_cache_dirty_run(void);
 void tr_ymm_cache_set_defer(bool allow_defer);
 void tr_ymm_cache_set_hint(const YmmInsnHint *hint);

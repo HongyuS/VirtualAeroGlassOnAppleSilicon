@@ -293,6 +293,7 @@ int main(int argc, const char *argv[]) {
         NSDictionary *win81Prev = VIMWindowsResolvedProfile(@"win81", @{@"GuestVersion": @"6.3.9431", @"GuestArch": @"x64"}, YES, NO);
         EXPECT([win81Prev[@"HasInboxNVMe"] boolValue], "Win8.1 Preview 9431 inbox NVMe");
         EXPECT([win81Prev[@"MachineChipset"] isEqual:@"q35"], "Win8.1 Preview Q35");
+        EXPECT([win81Prev[@"StorageBus"] isEqual:@"ahci"], "Win8.1 stays on AHCI by default");
         EXPECT([win81Prev[@"CPUModel"] isEqual:expectedWin8CPU], "Win8.1 gets userland-only modern ISA");
 
         // 3i. 2014 Windows Technical Preview (6.4.9841) & 2015 Win10 TP (10.0.9926)
@@ -301,6 +302,7 @@ int main(int argc, const char *argv[]) {
         EXPECT([tp64[@"GuestBuild"] unsignedIntegerValue] == 9841, "6.4.9841 build");
         EXPECT([VIMWindowsDefaultOSVersionStringForConfiguration(@"win10", @{@"GuestVersion": @"6.4.9841"}) isEqual:@"6.4"], "6.4 default OS version");
         EXPECT([tp64[@"MachineChipset"] isEqual:@"q35"], "6.4.9841 Q35");
+        EXPECT([tp64[@"StorageBus"] isEqual:@"ahci"], "6.4.9841 pre-10240 stays on AHCI");
         EXPECT([tp64[@"UsesUSB3"] boolValue], "6.4.9841 USB3");
         EXPECT([tp64[@"HasInboxNVMe"] boolValue], "6.4.9841 NVMe");
         EXPECT([tp64[@"NetworkAdapter"] isEqual:@"e1000e"], "6.4.9841 e1000e");
@@ -310,12 +312,14 @@ int main(int argc, const char *argv[]) {
         NSDictionary *tp10 = VIMWindowsResolvedProfile(@"win10", @{@"GuestVersion": @"10.0.9926", @"GuestArch": @"x64"}, YES, NO);
         EXPECT([tp10[@"Major"] unsignedIntegerValue] == 10 && [tp10[@"GuestBuild"] unsignedIntegerValue] == 9926, "10.0.9926 TP");
         EXPECT([tp10[@"MachineChipset"] isEqual:@"q35"] && [tp10[@"UsesUSB3"] boolValue], "10.0.9926 Q35+USB3");
+        EXPECT([tp10[@"StorageBus"] isEqual:@"ahci"], "10.0.9926 pre-10240 stays on AHCI");
         EXPECT([tp10[@"CPUModel"] isEqual:expectedWin8CPU], "10.0.9926 TP (< 10240) gets userland-only modern ISA");
 
         // 3j. Win10 1507 (x86) vs 1809/22H2 (x64)
         NSDictionary *w10_1507_x86 = VIMWindowsResolvedProfile(@"win10", @{@"GuestArch": @"x86", @"GuestBuild": @"1507"}, YES, NO);
         EXPECT([w10_1507_x86[@"GuestBuild"] unsignedIntegerValue] == 10240, "1507 -> 10240");
         EXPECT([w10_1507_x86[@"MachineChipset"] isEqual:@"pc"], "Win10 x86 pc");
+        EXPECT([w10_1507_x86[@"StorageBus"] isEqual:@"ahci"], "Win10 x86 on pc stays on AHCI");
         EXPECT([w10_1507_x86[@"AudioDevice"] isEqual:@"intel-hda"], "Win10 x86 pc intel-hda");
         EXPECT([w10_1507_x86[@"UsesUSB3"] boolValue], "Win10 x86 USB3");
         EXPECT([w10_1507_x86[@"CPUModel"] isEqual:expectedWin10CPU], "Win10 1507 x86 gets modern Intel non-AVX-512 ISA");
@@ -323,9 +327,18 @@ int main(int argc, const char *argv[]) {
 
         NSDictionary *w10_22h2 = VIMWindowsResolvedProfile(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"22h2"}, YES, NO);
         EXPECT([w10_22h2[@"GuestBuild"] unsignedIntegerValue] == 19045, "Win10 22h2 -> 19045");
+        EXPECT([w10_22h2[@"StorageBus"] isEqual:@"nvme"], "Win10 x64 Q35 defaults to NVMe");
         EXPECT([w10_22h2[@"CPUModel"] isEqual:expectedWin10CPU], "Win10 22H2 x64 gets modern Intel non-AVX-512 ISA");
         EXPECT([w10_22h2[@"HyperVFlags"] containsString:@"hv_stimer_direct"] &&
                [w10_22h2[@"HyperVFlags"] containsString:@"hv_tlbflush_ext"], "Win10 1809+ HV tier");
+        EXPECT([VIMWindowsStorageBus(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"StorageBus": @"ahci"}) isEqual:@"ahci"],
+               "Existing Win10 x64 VM with explicit StorageBus=ahci stays on AHCI");
+        EXPECT([VIMWindowsStorageBus(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"MachineChipset": @"pc"}) isEqual:@"ahci"],
+               "Win10 x64 forced to pc chipset stays on AHCI");
+        EXPECT([VIMWindowsStorageBus(@"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100"}) isEqual:@"nvme"],
+               "Win11 x64 Q35 defaults to NVMe");
+        EXPECT([VIMWindowsStorageBus(@"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"StorageBus": @"ahci"}) isEqual:@"ahci"],
+               "Existing Win11 x64 VM with explicit StorageBus=ahci stays on AHCI");
 
         // 3l. OVMF default policy, explicit SeaBIOS override, boot-order priority, and canonical single-device NVMe topology
         EXPECT(VIMWindowsDefaultUEFIForProfile(@"win8", @"x64", 9200, YES), "Win8 x64 + UEFI boot defaults UEFI ON");
@@ -1263,6 +1276,8 @@ class WindowsProfilesTests(unittest.TestCase):
         # QEMU -serial file:<path> takes raw path (qemu_chr_parse_compat), NEVER QemuOpts VIMOptionPath comma-doubling.
         self.assertNotIn('@"-serial",[NSString stringWithFormat:@"file:%@",VIMOptionPath(', session_m)
         self.assertIn('@"-serial",[NSString stringWithFormat:@"file:%@",[self.machine.URL.path stringByAppendingPathComponent:@"State/com1.log"]],', session_m)
+        self.assertIn('Apple Silicon hardware TSO (HVDBT)', session_m)
+        self.assertNotIn('[Virtual Intel Mac] Memory ordering: normal runtime barriers\\n', session_m)
         for action in (
             "windows-agent-state",
             "windows-exec",

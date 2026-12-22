@@ -466,12 +466,14 @@ static void test_api_atomics_contracts(void) {
     // Re-posting same vector reports already pending (delivered == false)
     assert(!engine_ctx_post_vector_ex(ctx, 0x62, false, true));
 
-    // Stage direct-mode STIMER handoff
+    // Stage STIMER handoff (direct + classic SynIC pending message)
     ctx->hv_stimer_handoff_cfg[0] = 0x0000000000020519ULL; // direct + enable + autoenable + vec 0x51
     ctx->hv_stimer_handoff_cnt[0] = 0x0000000012345678ULL;
-    ctx->hv_stimer_handoff_cfg[2] = 0x0000000000020523ULL;
+    ctx->hv_stimer_handoff_cfg[2] = 0x0000000000030008ULL; // classic SINT3 + autoenable
     ctx->hv_stimer_handoff_cnt[2] = 0x00000000000F4240ULL;
     ctx->hv_stimer_handoff_mask = (1u << 0) | (1u << 2);
+    ctx->hv_stimer_handoff_pending_mask = (1u << 2);
+    ctx->hv_stimer_handoff_pending_exp[2] = 0x00000000000F4240ULL;
 
     EngineApicState as;
     memset(&as, 0xAA, sizeof(as));
@@ -479,21 +481,37 @@ static void test_api_atomics_contracts(void) {
     assert((as.irr[0x62 / 32] & (1u << (0x62 & 31))) != 0);
     assert((as.auto_eoi[0x62 / 32] & (1u << (0x62 & 31))) != 0);
     assert((as.tmr[0x62 / 32] & (1u << (0x62 & 31))) == 0);
+    assert(as.hv_synic_valid == 0);
+    assert(as.hv_synic_simp == 0);
     assert(as.hv_stimer_mask == ((1u << 0) | (1u << 2)));
+    assert(as.hv_stimer_pending_mask == (1u << 2));
+    assert(as.hv_stimer_pending_exp[2] == 0x00000000000F4240ULL);
+    assert(as.hv_stimer_pending_exp[0] == 0);
     assert(as.hv_stimer_cfg[0] == 0x0000000000020519ULL);
     assert(as.hv_stimer_cnt[0] == 0x0000000012345678ULL);
-    assert(as.hv_stimer_cfg[2] == 0x0000000000020523ULL);
+    assert(as.hv_stimer_cfg[2] == 0x0000000000030008ULL);
     assert(as.hv_stimer_cnt[2] == 0x00000000000F4240ULL);
     assert(ctx->hv_stimer_handoff_mask == 0);
+    assert(ctx->hv_stimer_handoff_pending_mask == 0);
     assert(ctx->apic_irr_pending == 0);
 
-    // 3b: sync_from_host propagates auto_eoi and clears handoff mask & host queues
+    // 3b: sync_from_host propagates auto_eoi, SynIC SIMP/SINT, and pending STIMER state
     ctx->hv_stimer_handoff_mask = 0xFu;
+    ctx->hv_stimer_handoff_pending_mask = 0xFu;
+    as.hv_synic_valid = 1;
+    as.hv_synic_simp = 0x0000000000012001ULL;
+    as.hv_synic_sint[3] = 0x0000000000020062ULL;
     engine_ctx_apic_sync_from_host(ctx, &as, 3000);
     assert((ctx->apic_irr[0x62 / 32] & (1u << (0x62 & 31))) != 0);
     assert((ctx->apic_auto_eoi[0x62 / 32] & (1u << (0x62 & 31))) != 0);
     assert(ctx->apic_host_auto_eoi[0x62 / 32] == 0);
     assert(ctx->hv_stimer_handoff_mask == 0);
+    assert(ctx->hv_stimer_handoff_pending_mask == 0);
+    assert(ctx->hv_synic_valid == 1);
+    assert(ctx->hv_synic_simp == 0x0000000000012001ULL);
+    assert(ctx->hv_synic_sint[3] == 0x0000000000020062ULL);
+    assert(ctx->hv_stimer_adopt_pending_mask == (1u << 2));
+    assert(ctx->hv_stimer_adopt_pending_exp[2] == 0x00000000000F4240ULL);
     assert(ctx->apic_irr_pending == 1);
 
     // 3c: Posting normal edge vector overrides auto_eoi bit on sync_to_host

@@ -233,6 +233,11 @@ typedef struct {
     uint64_t hv_stimer_cnt[4];
     uint32_t hv_stimer_mask;
     uint64_t hlt_boundary_next_rip;
+    uint64_t hv_synic_simp;
+    uint64_t hv_synic_sint[16];
+    uint32_t hv_synic_valid;
+    uint32_t hv_stimer_pending_mask;
+    uint64_t hv_stimer_pending_exp[4];
 } EngineApicState;
 
 void engine_apic_sync_from_host(EngineHandle *engine, const EngineApicState *state);
@@ -260,6 +265,8 @@ void engine_get_hv_state(EngineHandle *engine, EngineHyperVState *out);
 // into the EL1 shared block; EL1 materializes any enabled page setup (hypercall stub,
 // Reference TSC page, APIC assist page) on next entry under mon_lock().
 void engine_sync_hv_from_host(EngineHandle *engine, const EngineHyperVState *state, uint32_t mask);
+// True when EL1 Hyper-V synthetic timers (direct or SynIC message mode) are active for this VM (respecting LC_HVDBT_FAST_STIMER).
+bool engine_hv_fast_stimer_enabled(EngineHandle *engine);
 
 // Atomic helpers the Swift side needs, implemented in C.
 bool engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
@@ -271,6 +278,7 @@ void engine_hv_init_block(void *priv, bool enabled, uint32_t feat_eax, uint32_t 
 void engine_hv_reset_state(void *priv);
 void engine_hv_get_state(void *priv, uint32_t cpu_index, EngineHyperVState *out);
 void engine_hv_sync_from_host(void *priv, uint32_t cpu_index, const EngineHyperVState *state, uint32_t mask);
+bool engine_hv_fast_stimer_enabled_priv(void *priv);
 void engine_ctx_set_stop(void *ctx);
 bool engine_ctx_stop_requested(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);

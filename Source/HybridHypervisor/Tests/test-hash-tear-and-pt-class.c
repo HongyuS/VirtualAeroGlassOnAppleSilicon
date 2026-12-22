@@ -60,7 +60,7 @@ static __attribute__((noinline)) uint64_t stub_lookup_asm(const uint64_t *table,
     uint64_t h, tmp, slot;
     __asm__ volatile(
         "eor %[h], %[rip], %[rip], lsr #16\n"
-        "and %w[h], %w[h], #0xffff\n"
+        "and %w[h], %w[h], #0x1ffff\n"
         "1:\n"
         "add %[slot], %[tbl], %[h], lsl #4\n"
         "ldr %[tmp], [%[slot]]\n"
@@ -77,7 +77,7 @@ static __attribute__((noinline)) uint64_t stub_lookup_asm(const uint64_t *table,
         "b 4f\n"
         "3:\n"
         "add %w[h], %w[h], #1\n"
-        "and %w[h], %w[h], #0xffff\n"
+        "and %w[h], %w[h], #0x1ffff\n"
         "b 1b\n"
         "2:\n"
         "mov %[arm], xzr\n"
@@ -395,24 +395,25 @@ static void verify_inline_hash_probe_and_real_shared_hash(void) {
     //   - eor x20, x22, x22 (0xCA1602D4)
     //   - add x20, x23, x20 (0x8B1402F4)
     //   - ldr x20, [x20] (0xF9400294)
-    bool saw_ldp = false, saw_cbz_rip = false, saw_ldr_key = false, saw_add_dep1 = false;
+    bool saw_ldp = false, saw_cbz_rip = false, saw_ubfiz = false, saw_ldr_key = false, saw_add_dep1 = false;
     bool saw_ldr_arm = false, saw_eor_dep2 = false, saw_ldr_recheck = false;
     int idx_cbz_rip = -1, idx_ldr_key = -1;
     for (int i = 0; i < 40; i++) {
         uint32_t w = insns[i];
         if (w == 0xA9405AF4u) saw_ldp = true;
         if ((w & 0xFF00001Fu) == 0xB4000010u && idx_cbz_rip < 0) { saw_cbz_rip = true; idx_cbz_rip = i; }
+        if (w == 0xD37C4231u) saw_ubfiz = true; // ubfiz x17, x17, #4, #17 (128K view hash mask)
         if (w == 0xF94002F4u) { saw_ldr_key = true; if (idx_ldr_key < 0) idx_ldr_key = i; }
         if (w == 0x8B1402F7u) saw_add_dep1 = true;
         if (w == 0xF94006F6u) saw_ldr_arm = true;
         if (w == 0xCA1602D4u) saw_eor_dep2 = true;
         if (w == 0xF9400294u) saw_ldr_recheck = true;
     }
-    if (saw_ldp || !saw_cbz_rip || idx_cbz_rip >= idx_ldr_key ||
+    if (saw_ldp || !saw_cbz_rip || !saw_ubfiz || idx_cbz_rip >= idx_ldr_key ||
         !saw_ldr_key || !saw_add_dep1 || !saw_ldr_arm || !saw_eor_dep2 || !saw_ldr_recheck) {
         fprintf(stderr, "FAIL: emit_inline_hash_probe SMP tear-free check failed "
-                        "(ldp=%d cbz_rip=%d@%d ldr_key=%d@%d dep1=%d ldr_arm=%d dep2=%d recheck=%d)\n",
-                saw_ldp, saw_cbz_rip, idx_cbz_rip, saw_ldr_key, idx_ldr_key,
+                        "(ldp=%d cbz_rip=%d@%d ubfiz=%d ldr_key=%d@%d dep1=%d ldr_arm=%d dep2=%d recheck=%d)\n",
+                saw_ldp, saw_cbz_rip, idx_cbz_rip, saw_ubfiz, saw_ldr_key, idx_ldr_key,
                 saw_add_dep1, saw_ldr_arm, saw_eor_dep2, saw_ldr_recheck);
         for (int i = 0; i < 28; i++)
             fprintf(stderr, "  [%2d] 0x%08x\n", i, insns[i]);

@@ -52,7 +52,7 @@
 // Exact per-frame DMA/TCG write overflow bitmaps (128..146 MB, lazily paged; 16 MB L0 = 1 bit/frame up to 512 GB, 256 KB L1 = 1 bit/64 L0 words).
 #define OFF_NOTE_BITMAP (128ULL << 20)
 #define OFF_NOTE_L1 (144ULL << 20)
-#define HASH_ENTRIES (1ULL << 16)
+#define HASH_ENTRIES (1ULL << 17)
 #define HASH_BYTES (HASH_ENTRIES * 16)
 // The region where XNU nests its shared libraries (dyld shared cache), whatever process maps it.
 // Snow Leopard..Sierra slide up into 0x7FFFC0000000..0x7FFFFEFFFFFF (2 MB L1 page tables);
@@ -127,24 +127,24 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_PTE_RMAP (3968ULL << 20) // EL1 rw: u32 rmap node index per shadow pool PTE slot (3968..4480 MB, 512 MB)
 #define OFF_SHADOW_POOL (4480ULL << 20) // EL1 rw: 1024 MB = 262,144 4 KB shadow pages (4480..5504 MB)
 #define SHADOW_POOL_BYTES (1024ULL << 20)
-// Per-view indirect-branch tables (512 MB) and per-vCPU return stacks (512 MB) (5504..6528 MB < 8192 MB PRIV_SIZE, lazily paged).
-#define OFF_HASH (5504ULL << 20) // EL0 ro, per view: 512 * 1 MB = 512 MB (5504..6016 MB)
-#define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 64 * 512 * 16 KB = 512 MB (6016..6528 MB)
-// Stage-1 2 MiB L2 Block + 64 KiB PTE_CONT rmap tables (6560..6577 MB, lazily paged).
-#define OFF_RMAP2M_HEAD (6560ULL << 20) // EL1 rw: u32 per 2 MiB chunk (512 GB / 2 MiB = 262,144 = 1 MB)
-#define OFF_RMAP2M_NODES (6561ULL << 20) // EL1 rw: 16 MB = 2M 8-byte RmapNodes
+// Per-view indirect-branch tables (1024 MB) and per-vCPU return stacks (512 MB) (5504..7040 MB < 8192 MB PRIV_SIZE, lazily paged).
+#define OFF_HASH (5504ULL << 20) // EL0 ro, per view: 512 * 2 MB = 1024 MB (5504..6528 MB)
+#define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 64 * 512 * 16 KB = 512 MB (6528..7040 MB)
+// Stage-1 2 MiB L2 Block + 64 KiB PTE_CONT rmap tables (7072..7089 MB, lazily paged).
+#define OFF_RMAP2M_HEAD (7072ULL << 20) // EL1 rw: u32 per 2 MiB chunk (512 GB / 2 MiB = 262,144 = 1 MB)
+#define OFF_RMAP2M_NODES (7073ULL << 20) // EL1 rw: 16 MB = 2M 8-byte RmapNodes
 #define RMAP2M_NODES ((16ULL << 20) / 8)
-// Striped 5-level shadow PT lock arrays (6580..6581 MB, EL1 rw, lazily paged).
-#define OFF_STRIPED_LOCKS (6580ULL << 20)
+// Striped 5-level shadow PT lock arrays (7092..7093 MB, EL1 rw, lazily paged).
+#define OFF_STRIPED_LOCKS (7092ULL << 20)
 // Per-vCPU L1 indirect/ret lookup cache (20..24 MB, EL0/EL1 rw, 2 MiB aligned, lazily paged; 14 MiB above OFF_CTX).
 #define OFF_L1_CACHE (20ULL << 20)
 #define L1_CACHE_ENTRIES 4096ULL
 #define L1_CACHE_BYTES (L1_CACHE_ENTRIES * 16ULL)
 #define L1_CACHE_TOTAL_BYTES (MAX_VCPUS * L1_CACHE_BYTES)
-// Cold-path deferred flag reconstruction metadata (6592..6640 MB, host/EL1 rw, lazily paged).
-#define OFF_FLAG_DEOPT (6592ULL << 20)
+// Cold-path deferred flag reconstruction metadata (7104..7152 MB, host/EL1 rw, lazily paged).
+#define OFF_FLAG_DEOPT (7104ULL << 20)
 #define FLAG_DEOPT_BYTES (32ULL << 20)
-#define OFF_FLAG_DEOPT2 (6624ULL << 20)
+#define OFF_FLAG_DEOPT2 (7136ULL << 20)
 #define FLAG_DEOPT_BYTES_1 (16ULL << 20)
 
 typedef struct {
@@ -638,6 +638,19 @@ typedef struct {
     uint64_t hlt_boundary_next_rip;
     // Non-zero when the VM advertises AVX/VEX support (options.tzcntLzcnt); monitor separates views when AVX is disabled.
     uint32_t avx_cap, avx_cap_pad;
+    // Lockless host->EL1 Hyper-V STIMER0..3 adoption staging (populated by engine_apic_sync_from_host).
+    uint64_t hv_stimer_adopt_cfg[4];
+    uint64_t hv_stimer_adopt_cnt[4];
+    uint32_t hv_stimer_adopt_mask, hv_stimer_adopt_pad;
+    // Lockless host->EL1 SynIC SIMP/SINT snapshot and bidirectional STIMER pending-message handoff.
+    uint64_t hv_synic_simp;
+    uint64_t hv_synic_sint[16];
+    uint32_t hv_synic_valid;
+    uint32_t hv_stimer_handoff_pending_mask;
+    uint64_t hv_stimer_handoff_pending_exp[4];
+    uint32_t hv_stimer_adopt_pending_mask;
+    uint32_t hv_stimer_adopt_pending_pad;
+    uint64_t hv_stimer_adopt_pending_exp[4];
 } EngineCtx;
 
 #define MON_FP_RES_X87_BIT    1
@@ -689,7 +702,7 @@ _Static_assert(OFF_PT + PT_STATIC_BYTES <= OFF_L1_CACHE && OFF_L1_CACHE + L1_CAC
 _Static_assert((OFF_L1_CACHE - OFF_CTX) == (14ULL << 20) && L1_CACHE_BYTES == CTX_SLOT,
                "update L1_CACHE_CTX_DELTA in Monitor/vectors.s");
 _Static_assert(__builtin_offsetof(EngineCtx, vcpu_count) == CTX_VCPU_COUNT_OFFSET, "update CTX_VCPU_COUNT in Monitor/vectors.s");
-_Static_assert(HASH_BYTES == (1ULL << 20) && MAX_VIEWS <= 512, "update L1 view-tag shift (x19 << 35) in Monitor/vectors.s");
+_Static_assert(HASH_BYTES == (1ULL << 21) && MAX_VIEWS <= 512, "update L1 view-tag shift (x19 << 34) in Monitor/vectors.s");
 _Static_assert(OFF_RSTACKS + (uint64_t)MAX_VCPUS * MAX_VIEWS * RSTACK_SLOT <= OFF_RMAP2M_HEAD, "return stacks overlap OFF_RMAP2M_HEAD");
 _Static_assert(__builtin_offsetof(EngineCtx, req_a) == 336, "req_a offset changed");
 _Static_assert(__builtin_offsetof(EngineCtx, cr0) == CTX_CR0_OFFSET, "update CTX_CR0 in Monitor/vectors.s");
@@ -829,7 +842,7 @@ typedef struct {
     uint64_t hypercall_msr;
     uint64_t ref_tsc_msr;
     uint32_t tsc_seq;
-    uint32_t fast_stimer_ctl; // bit 0: EL1 direct-mode STIMER enabled; bits 31:1: VM reset generation
+    uint32_t fast_stimer_ctl; // bit 0: EL1 Hyper-V STIMER fast path enabled; bits 31:1: VM reset generation
     HvCpuShared cpu[MAX_VCPUS];
     // Partition-wide host->EL1 sync mailbox (host writes under gate.hvSyncLock; EL1 advances part_sync_done_gen under mon_lock).
     uint64_t part_sync_seq;           // odd = host updating; even = stable snapshot

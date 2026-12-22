@@ -1843,6 +1843,54 @@ static void hvdbt_put_state(CPUState *cs)
                 uint32_t cur = apic_get_current_count(apic);
                 as.remaining_ns = cur ? ((uint64_t)cur << apic->count_shift) : 0;
             }
+            /* Sync SynIC SIMP/SINT snapshots and adopt eligible direct-mode and
+             * classic SynIC message-mode Hyper-V synthetic timers into EL1 so
+             * routine boundary round-trips keep EL1 ownership without BQL churn. */
+            {
+                X86CPU *x86_cpu = X86_CPU(cs);
+                bool has_synic = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_SYNIC);
+                bool has_stimer = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_STIMER);
+                if (has_synic || has_stimer) {
+                    QEMU_BUILD_BUG_ON(sizeof(as.hv_synic_sint) !=
+                                      sizeof(env->msr_hv_synic_sint));
+                    as.hv_synic_valid = 1;
+                    as.hv_synic_simp = env->msr_hv_synic_msg_page;
+                    memcpy(as.hv_synic_sint, env->msr_hv_synic_sint,
+                           sizeof(as.hv_synic_sint));
+                }
+                if (has_stimer &&
+                    engine_hv_fast_stimer_enabled(HV(cs)->engine) &&
+                    !x86_cpu->hv_stimer_due_mask &&
+                    !x86_cpu->hv_stimer_work_queued) {
+                    const uint64_t direct_mode = 1ULL << 12; /* HV_STIMER_CFG_DIRECT_MODE */
+                    bool can_direct = hyperv_feat_enabled(x86_cpu, HYPERV_FEAT_STIMER_DIRECT);
+                    bool can_msg = has_synic;
+                    for (int i = 0; i < HV_STIMER_COUNT; i++) {
+                        uint64_t scfg = env->msr_hv_stimer_config[i];
+                        bool pending = x86_cpu->hv_stimers[i].msg_pending;
+                        if (!(scfg || pending)) {
+                            continue;
+                        }
+                        if (!((scfg & direct_mode) ? can_direct : can_msg)) {
+                            continue;
+                        }
+                        as.hv_stimer_cfg[i] = scfg;
+                        as.hv_stimer_cnt[i] = env->msr_hv_stimer_count[i];
+                        as.hv_stimer_mask |= (1u << i);
+                        if (pending) {
+                            as.hv_stimer_pending_mask |= (1u << i);
+                            as.hv_stimer_pending_exp[i] =
+                                x86_cpu->hv_stimers[i].pending_exp_time;
+                            x86_cpu->hv_stimers[i].msg_pending = false;
+                            x86_cpu->hv_stimers[i].pending_exp_time = 0;
+                        }
+                        x86_hv_synic_msr_write_bql(
+                            x86_cpu,
+                            HV_X64_MSR_STIMER0_CONFIG + (uint32_t)i * 2u,
+                            0);
+                    }
+                }
+            }
             /* Clear CPU_INTERRUPT_HARD if no legacy 8259 PIC ExtINT is pending. */
             apic_poll_irq(apic);
             HV(cs)->in_engine_apic = true;
@@ -1997,6 +2045,11 @@ static void hvdbt_get_state(CPUState *cs)
                         x86_hv_stimer_restore_bql(x86_cpu, i,
                                                   as.hv_stimer_cfg[i],
                                                   as.hv_stimer_cnt[i]);
+                        if (as.hv_stimer_pending_mask & (1u << i)) {
+                            x86_cpu->hv_stimers[i].msg_pending = true;
+                            x86_cpu->hv_stimers[i].pending_exp_time =
+                                as.hv_stimer_pending_exp[i];
+                        }
                     }
                 }
             }

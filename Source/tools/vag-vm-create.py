@@ -112,6 +112,7 @@ BUILD_SUPPORTS_OVMF64 = 8102  # Win8 Developer Preview+ x64
 BUILD_INBOX_NVME = 9431       # Win8.1 Preview+ (stornvme.sys)
 BUILD_WIN81_HIDPI = 9600      # Win8.1 RTM+ native 200% (192 DPI) HiDPI & Retina default ON
 BUILD_OOBE_ONLINE_HIDE = 8102 # Win8+ <OOBE><HideOnlineAccountScreens>
+BUILD_WIN10_RTM = 10240       # Win10 1507+ (Q35 x64 NVMe default, modern Intel ISA baseline)
 BUILD_OOBE_NO_NETLOC = 10240  # Win10 1507+ deprecated <NetworkLocation>
 BUILD_MODERN_HEAVY = 17763    # Win10 1809+ / Win11 higher RAM/disk defaults
 BUILD_WIN11_MIN = 21996       # Windows 11 (21996 leaked preview .. 28000+ & future)
@@ -443,7 +444,12 @@ def default_hardware_profile(
     b = nt_ver.build
 
     chipset = "q35" if caps.supports_q35 else "pc"
-    storage_bus = "ahci" if caps.has_inbox_ahci else "ide"
+    if chipset == "q35" and version_at_least_build(nt_ver, BUILD_WIN10_RTM):
+        storage_bus = "nvme"
+    elif caps.has_inbox_ahci:
+        storage_bus = "ahci"
+    else:
+        storage_bus = "ide"
     if caps.has_inbox_e1000e:
         network_adapter = "e1000e"
     elif caps.has_inbox_e1000:
@@ -3091,7 +3097,12 @@ def create_vm_from_args(
     )
     caps = base_prof.capabilities
     chipset = args.chipset or base_prof.chipset
-    storage_bus = args.storage or base_prof.storage_bus
+    if args.storage:
+        storage_bus = args.storage
+    elif chipset != "q35" and base_prof.storage_bus == "nvme":
+        storage_bus = "ahci"
+    else:
+        storage_bus = base_prof.storage_bus
     network_adapter = args.network or base_prof.network_adapter
     audio_device = args.audio or base_prof.audio_device
     windows_gpu = args.gpu or base_prof.windows_gpu
