@@ -765,10 +765,27 @@ index 9564723..268c339 100644
  class GFXTOSInterface;
  
 diff --git a/src/dmn_share_metal.mm b/src/dmn_share_metal.mm
-index eef73fc..2e6b3d7 100644
+index eef73fc..4fb452f 100644
 --- a/src/dmn_share_metal.mm
 +++ b/src/dmn_share_metal.mm
-@@ -2215,6 +2215,7 @@ id swz_dev_newqdesc(id self, SEL _cmd, id desc) {
+@@ -95,6 +95,16 @@ - (id)newBufferWithLength:(NSUInteger)len
+     return [_give.device newBufferWithLength:(len ? len : 16)
+                                      options:MTLResourceStorageModeShared];
+ }
++/* MetalTools' -[MTLToolsResource dealloc] calls [[self heap]
++ * notifyResourceReleasing:self] on every resource and texture view whose
++ * -heap is non-nil.  Because _give is an MTLBuffer rather than an
++ * MTLToolsHeap, forwarding cannot answer this selector and MTL_DEBUG_LAYER=1
++ * aborts with NSInvalidArgumentException when a substituted shared texture or
++ * view is destroyed.  DmnShadowHeap tracks no sub-allocations, so this is a
++ * no-op. */
++- (void)notifyResourceReleasing:(id)resource {
++    (void)resource;
++}
+ /* The impostor is duck-typed: it implements only the selectors D3DMetal
+  * actually sends it.  MetalTools sends others.  With MTL_DEBUG_LAYER=1,
+  * -[MTLDebugCommandBuffer preCommit] walks every resource in the command
+@@ -2215,6 +2225,7 @@ id swz_dev_newqdesc(id self, SEL _cmd, id desc) {
  void swizzle_device_class(Class cls) {
      static const SwizzleJob jobs[] = {
          { @selector(newTextureWithDescriptor:), (IMP)swz_dev_newtex },
@@ -888,3 +905,108 @@ index 3d15830..909d71e 100644
      // A wrong-sized in-out struct is rejected, not read.
      {
          D3D11_FEATURE_DATA_FORMAT_SUPPORT fs={DXGI_FORMAT_R8G8B8A8_UNORM,0};
+diff --git a/tests/shadow_heap_forward_test.mm b/tests/shadow_heap_forward_test.mm
+index 58fbc53..ab363e9 100644
+--- a/tests/shadow_heap_forward_test.mm
++++ b/tests/shadow_heap_forward_test.mm
+@@ -77,6 +77,23 @@ int main() {
+             ((NSUInteger (*)(id, SEL))objc_msgSend)(sh, @selector(size));
+         EXPECT(size == kLen, "-size (implemented) did not answer the claim");
+ 
++        /* MetalTools' -[MTLToolsResource dealloc] notifies [self heap] via
++         * -notifyResourceReleasing: when a substituted shared texture or a
++         * texture view over it is destroyed under MTL_DEBUG_LAYER=1.  The
++         * backing MTLBuffer does not implement this MTLToolsHeap selector, so
++         * DmnShadowHeap must absorb it directly without throwing. */
++        @try {
++            ((void (*)(id, SEL, id))objc_msgSend)(
++                sh, @selector(notifyResourceReleasing:), backing);
++            ((void (*)(id, SEL, id))objc_msgSend)(
++                sh, @selector(notifyResourceReleasing:), nil);
++        } @catch (NSException *e) {
++            fprintf(stderr,
++                    T_TAG ": FAIL -notifyResourceReleasing: raised %s: %s\n",
++                    [[e name] UTF8String], [[e reason] UTF8String]);
++            return 1;
++        }
++
+         /* -length is NOT implemented by the impostor, but MTLBuffer has it.
+          * Before the fix this raises NSInvalidArgumentException. Catching it
+          * turns the abort into a legible failure rather than SIGABRT. */
+diff --git a/tests/shared_contract_test.cpp b/tests/shared_contract_test.cpp
+index 9a7fcc8..a48e2fc 100644
+--- a/tests/shared_contract_test.cpp
++++ b/tests/shared_contract_test.cpp
+@@ -325,6 +325,63 @@ int test_reject_unshareable_shapes(ID3D11Device* dev) {
+     return 0;
+ }
+ 
++/* 6. Shared texture view teardown under Metal validation: creating and
++ * releasing typed/sRGB RTV and SRV views over a MISC_SHARED texture (both
++ * producer and imported consumer) drives -[MTLToolsTexture dealloc] ->
++ * -[MTLToolsResource dealloc] -> -[DmnShadowHeap notifyResourceReleasing:]
++ * when MTL_DEBUG_LAYER=1 is active. */
++int test_shared_srgb_views_teardown(ID3D11Device* dev,
++                                    ID3D11DeviceContext* ctx) {
++    D3D11_TEXTURE2D_DESC td =
++        shared_desc(64, 64, DXGI_FORMAT_B8G8R8A8_TYPELESS,
++                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
++    Com<ID3D11Texture2D> prod;
++    CK(dev->CreateTexture2D(&td, nullptr, &prod),
++       "shared typeless BGRA8 texture create");
++
++    D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
++    rtvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
++    rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
++    rtvd.Texture2D.MipSlice = 0;
++
++    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
++    srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
++    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++    srvd.Texture2D.MostDetailedMip = 0;
++    srvd.Texture2D.MipLevels = 1;
++
++    {
++        Com<ID3D11RenderTargetView> rtv;
++        Com<ID3D11ShaderResourceView> srv;
++        CK(dev->CreateRenderTargetView(prod.ptr(), &rtvd, &rtv),
++           "shared producer sRGB RTV create");
++        CK(dev->CreateShaderResourceView(prod.ptr(), &srvd, &srv),
++           "shared producer sRGB SRV create");
++        const float clear[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
++        ctx->ClearRenderTargetView(rtv.ptr(), clear);
++        ctx->Flush();
++    }
++
++    dxn_shared_texture pod{};
++    EXPECT(export_pod(prod.ptr(), &pod), "shared typeless export");
++    {
++        Com<ID3D11Texture2D> cons;
++        CK(dev->OpenSharedResource((HANDLE)&pod, __uuidof(ID3D11Texture2D),
++                                   (void**)&cons),
++           "shared typeless import");
++        Com<ID3D11RenderTargetView> cons_rtv;
++        Com<ID3D11ShaderResourceView> cons_srv;
++        CK(dev->CreateRenderTargetView(cons.ptr(), &rtvd, &cons_rtv),
++           "shared consumer sRGB RTV create");
++        CK(dev->CreateShaderResourceView(cons.ptr(), &srvd, &cons_srv),
++           "shared consumer sRGB SRV create");
++        ctx->Flush();
++    }
++
++    printf(T_TAG ": shared typeless sRGB RTV/SRV create + release: OK\n");
++    return 0;
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -349,6 +406,8 @@ int main() {
+         return 1;
+     if (test_reject_unshareable_shapes(dev.ptr()) != 0)
+         return 1;
++    if (test_shared_srgb_views_teardown(dev.ptr(), ctx.ptr()) != 0)
++        return 1;
+ 
+     T_PASS();
+     return 0;
