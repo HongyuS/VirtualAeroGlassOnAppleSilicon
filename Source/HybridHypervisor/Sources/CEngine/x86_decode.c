@@ -189,7 +189,7 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
         }                                                                                                              \
     } while (0)
 #define IMMSZ(s) ((s) == 8 ? 4 : (s))
-#define BADUD(msg) do { in->op = OP_UD; in->why = msg; } while (0)
+#define BADUD(msg) do { in->op = OP_UD; in->sub = 0; in->why = msg; } while (0)
     // A byte-register number 4-7 without any REX prefix means ah, ch, dh, bh.
 #define MARK_HIGH()                                                                                                    \
     do {                                                                                                               \
@@ -924,6 +924,11 @@ static void decode_inner_ctx(u64 rip, Insn *in, const u8 *b, int avail,
             in->writes = F_ARITH;
         } else if (opc == 0x0B) {
             BADUD("ud2");
+            // Architectural UD2 (0F 0B) unconditionally raises #UD on every x86 CPU when
+            // total length <= 15 bytes. Mark sub=1 so hybrid mode delivers vector 6 directly
+            // in EL1 without a TCG fallback (over-long >15B and LOCK forms reset sub=0).
+            if (p - b <= 15 && !in->lock)
+                in->sub = 1;
         } else if (opc == 0x0D) {
             MODRM();
             in->op = in->rm_reg ? OP_UD : OP_PREFETCH;

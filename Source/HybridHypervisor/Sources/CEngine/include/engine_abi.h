@@ -252,8 +252,8 @@ enum {
     SVC_IRET,
     SVC_INT, // x16 next rip, x17 vector
     SVC_INT3,
-    SVC_INTO_UNUSED,
-    SVC_UD, // #UD at this instruction, literal rip
+    SVC_UD2, // architectural UD2 (0F 0B): unconditional #UD delivered directly in EL1
+    SVC_UD, // #UD at this instruction, literal rip (hybrid mode delegates oracle to TCG)
     SVC_DE, // #DE
     SVC_GP0, // #GP(0)
     SVC_HLT,

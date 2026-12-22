@@ -11412,6 +11412,9 @@ static void mon_sync_body(void) {
             case SVC_INT3:
                 deliver(3, 0, false, next_rip_lit(), true);
                 break;
+            case SVC_UD2:
+                x86_ud();
+                break;
             case SVC_UD:
                 if (c->hybrid)
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_UD, 0, 0);

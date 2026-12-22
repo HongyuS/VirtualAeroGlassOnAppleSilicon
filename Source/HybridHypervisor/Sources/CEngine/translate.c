@@ -6328,7 +6328,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 emit_stop(in->rip, in->why);
                 break;
             case OP_UD:
-                svc(SVC_UD);
+                svc(in->sub == 1 ? SVC_UD2 : SVC_UD);
                 break;
             case OP_SSE:
             case OP_LDMXCSR:
