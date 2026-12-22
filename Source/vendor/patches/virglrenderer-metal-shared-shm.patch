@@ -96,10 +96,10 @@ index f098cb0..8a5fb7c 100644
  
  /* uint16_t (not enum) so the protocol generator can emit new tags
 diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
-index eec0f73..a2677fe 100644
+index eec0f73..72906cd 100644
 --- a/src/neptune/npt_context.c
 +++ b/src/neptune/npt_context.c
-@@ -94,6 +94,94 @@ npt_context_free_detached_resource(struct npt_resource *res)
+@@ -94,18 +94,109 @@ npt_context_free_detached_resource(struct npt_resource *res)
     npt_resource_free(res);
  }
  
@@ -120,16 +120,18 @@ index eec0f73..a2677fe 100644
 +   return true;
 +}
 +
-+struct npt_resource *
+ struct npt_resource *
+-npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
 +npt_context_get_resource(struct npt_context *ctx, uint32_t res_id)
-+{
-+   mtx_lock(&ctx->resource_mutex);
+ {
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->resource_mutex, NPT_PROFILE_LOCK_RESOURCE, &ls);
 +   const struct hash_entry *entry =
 +      _mesa_hash_table_search(ctx->resource_table, &res_id);
 +   struct npt_resource *res = likely(entry) ? entry->data : NULL;
 +   if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM && !res->u.data)
 +      npt_resource_ensure_mapped_locked(res);
-+   mtx_unlock(&ctx->resource_mutex);
++   npt_profile_mtx_unlock(&ctx->resource_mutex, &ls);
 +
 +   return res;
 +}
@@ -158,7 +160,7 @@ index eec0f73..a2677fe 100644
 +   bool found = false;
 +   int found_type = -1;
 +
-+   mtx_lock(&ctx->resource_mutex);
+    mtx_lock(&ctx->resource_mutex);
 +   struct hash_entry *entry =
 +      _mesa_hash_table_search(ctx->resource_table, &res_id);
 +   if (!entry && timeout_ms > 0) {
@@ -191,10 +193,11 @@ index eec0f73..a2677fe 100644
 +   return dup_fd;
 +}
 +
- struct npt_resource *
- npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
- {
-@@ -101,7 +189,8 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
++struct npt_resource *
++npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
++{
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->resource_mutex, NPT_PROFILE_LOCK_RESOURCE, &ls);
     const struct hash_entry *entry =
        _mesa_hash_table_search(ctx->resource_table, &res_id);
     struct npt_resource *res = entry ? entry->data : NULL;
@@ -204,7 +207,345 @@ index eec0f73..a2677fe 100644
        res->pin_count++;
     else
        res = NULL;
-@@ -1142,6 +1231,9 @@ npt_context_create(uint32_t ctx_id,
+-   mtx_unlock(&ctx->resource_mutex);
++   npt_profile_mtx_unlock(&ctx->resource_mutex, &ls);
+ 
+    return res;
+ }
+@@ -113,12 +204,13 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
+ void
+ npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res)
+ {
+-   mtx_lock(&ctx->resource_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->resource_mutex, NPT_PROFILE_LOCK_RESOURCE, &ls);
+    assert(res->pin_count > 0);
+    res->pin_count--;
+    const bool free_now = res->zombie && res->pin_count == 0;
+    const uint32_t res_id = res->res_id;
+-   mtx_unlock(&ctx->resource_mutex);
++   npt_profile_mtx_unlock(&ctx->resource_mutex, &ls);
+ 
+    if (free_now) {
+       npt_log("last pin on destroyed res %u dropped; completing deferred "
+@@ -373,13 +465,14 @@ npt_context_register_object(struct npt_context *ctx,
+ 
+    void *identity = npt_object_identity_of(obj);
+ 
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
+    struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
+    if (entry)
+       npt_object_upgrade_type_locked(ctx, entry->data, type);
+    else
+       npt_object_insert_locked(ctx, id, obj, identity, type);
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+ }
+ 
+ /* Caller holds object_mutex.  The id already registered for `ident`'s
+@@ -441,7 +534,8 @@ npt_context_register_canonical_as(struct npt_context *ctx,
+    if (!identity)
+       identity = npt_object_identity_of(obj);
+ 
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
+    struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
+    struct npt_object *e = entry ? entry->data : NULL;
+    if (e) {
+@@ -473,7 +567,7 @@ npt_context_register_canonical_as(struct npt_context *ctx,
+       ref->primary_id = npt_identity_primary_locked(ctx, e);
+       ref->type = (uint32_t)e->type;
+    }
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+ 
+    if (drop)
+       npt_com_release(drop);
+@@ -498,9 +592,10 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
+    /* An id already in the table has its own outcome: in particular a
+     * Create handed to a worker (npt_context_create_async) registers the
+     * id first and reports a failure itself. */
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
+    if (_mesa_hash_table_search(ctx->object_table, &id)) {
+-      mtx_unlock(&ctx->object_mutex);
++      npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+       return;
+    }
+    struct npt_object *e = calloc(1, sizeof(*e));
+@@ -510,7 +605,7 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
+       if (ctx->object_waiters)
+          cnd_broadcast(&ctx->object_cond);
+    }
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+    npt_log("object table: Create for id 0x%016" PRIx64 " failed on the "
+            "host; its calls will be dropped", id);
+ }
+@@ -524,7 +619,8 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+    const bool failed = !obj;
+    void *identity = obj ? npt_object_identity_of(obj) : NULL;
+ 
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
+    struct hash_entry *entry =
+       _mesa_hash_table_search(ctx->object_table, &job->guest_id);
+    /* Every path that removes an id settles it first, so the entry is
+@@ -542,7 +638,7 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+    }
+    if (ctx->object_waiters)
+       cnd_broadcast(&ctx->object_cond);
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+ 
+    if (obj)
+       npt_com_release(obj);
+@@ -557,22 +653,29 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+  * (a use is waiting, so it jumps the queue), otherwise wait for the
+  * worker.  Returns the entry for the same id, now settled. */
+ static struct npt_object *
+-npt_context_settle_locked(struct npt_context *ctx, struct npt_object *e)
++npt_context_settle_locked(struct npt_context *ctx, struct npt_object *e,
++                          struct npt_profile_lock_scope *obj_ls)
+ {
+    while (e && e->pending) {
++      struct npt_profile_ring *prof = npt_profile_current_ring();
+       struct npt_async_create *job = e->pending;
+       const uint64_t id = e->id;
++      npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE);
+       if (!job->started) {
+          job->started = true;
+          list_del(&job->head);
+-         mtx_unlock(&ctx->object_mutex);
++         npt_profile_mtx_unlock_ring(prof, &ctx->object_mutex, obj_ls);
+          npt_async_create_execute(ctx, job);
+-         mtx_lock(&ctx->object_mutex);
++         npt_profile_mtx_lock_ring(prof, &ctx->object_mutex,
++                                   NPT_PROFILE_LOCK_OBJECT, obj_ls);
+       } else {
+          ctx->object_waiters++;
++         npt_profile_mtx_pause_hold_ring(prof, obj_ls);
+          cnd_wait(&ctx->object_cond, &ctx->object_mutex);
++         npt_profile_mtx_resume_hold_ring(obj_ls);
+          ctx->object_waiters--;
+       }
++      npt_profile_scope_exit(prof);
+       struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
+       e = entry ? entry->data : NULL;
+    }
+@@ -617,10 +720,11 @@ npt_context_create_async(struct npt_context *ctx,
+    if (!job->guest_id || !ctx->object_table)
+       return false;
+ 
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
+    if (ctx->async_create.stop ||
+        _mesa_hash_table_search(ctx->object_table, &job->guest_id)) {
+-      mtx_unlock(&ctx->object_mutex);
++      npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+       return false;
+    }
+    while (ctx->async_create.thread_count < NPT_ASYNC_CREATE_THREADS) {
+@@ -632,7 +736,7 @@ npt_context_create_async(struct npt_context *ctx,
+    struct npt_object *e = ctx->async_create.thread_count ?
+                           calloc(1, sizeof(*e)) : NULL;
+    if (!e) {
+-      mtx_unlock(&ctx->object_mutex);
++      npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+       return false;
+    }
+    e->id = job->guest_id;
+@@ -645,7 +749,7 @@ npt_context_create_async(struct npt_context *ctx,
+    cnd_signal(&ctx->async_create.cond);
+    if (ctx->object_waiters)
+       cnd_broadcast(&ctx->object_cond);
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+    return true;
+ }
+ 
+@@ -675,7 +779,8 @@ npt_async_create_fini(struct npt_context *ctx)
+  * and will be decoded unless that ring is wedged.  Returns the entry,
+  * or NULL after the timeout / on fatal. */
+ static struct npt_object *
+-npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
++npt_context_await_object_locked(struct npt_context *ctx, uint64_t id,
++                                struct npt_profile_lock_scope *obj_ls)
+ {
+    const uint64_t slice_ns = 10ull * 1000 * 1000;
+    /* Longer than any legitimate cross-ring lag by orders of magnitude,
+@@ -685,6 +790,7 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
+    const uint64_t give_up_ns = 1000ull * 1000 * 1000;
+    uint64_t waited_ns = 0;
+    const struct npt_ring *self = npt_ring_current();
++   struct npt_profile_ring *prof = npt_profile_current_ring();
+ 
+    ctx->object_waiters++;
+    for (;;) {
+@@ -701,7 +807,9 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
+                  waited_ns / 1000000);
+          return NULL;
+       }
++      npt_profile_mtx_pause_hold_ring(prof, obj_ls);
+       npt_cnd_wait_rel_ns(&ctx->object_cond, &ctx->object_mutex, slice_ns);
++      npt_profile_mtx_resume_hold_ring(obj_ls);
+       waited_ns += slice_ns;
+    }
+ }
+@@ -727,11 +835,12 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+    if (!id || !ctx || !ctx->object_table)
+       return;
+ 
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
+    struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
+    if (entry)
+       npt_context_unregister_locked(ctx, entry);
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+ }
+ 
+ /* Accept on exact match, downcast (registered is a descendant of
+@@ -763,16 +872,17 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
+ {
+    if (!id)
+       return false;
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
+    const struct hash_entry *entry =
+       _mesa_hash_table_search(ctx->object_table, &id);
+    struct npt_object *obj = entry ? entry->data : NULL;
+    if (!obj && npt_ring_current())
+-      obj = npt_context_await_object_locked(ctx, id);
+-   obj = npt_context_settle_locked(ctx, obj);
++      obj = npt_context_await_object_locked(ctx, id, &ls);
++   obj = npt_context_settle_locked(ctx, obj, &ls);
+    const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
+    const bool present = obj && obj->host_ptr;
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+    return present && npt_object_type_is_compatible(actual, want);
+ }
+ 
+@@ -807,7 +917,7 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
+                  npt_object_type_is_compatible((npt_object_type)ce->type,
+                                                expected))) {
+          if (npt_profile_enabled())
+-            npt_profile_record_lookup(0, false, 0);
++            npt_profile_record_lookup(npt_profile_current_ring(), 0, false, 0);
+          return ce->host_ptr;
+       }
+    }
+@@ -816,9 +926,13 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
+     * and can legitimately race a Create that would register the id. */
+    const bool permissive = (expected == NPT_OBJECT_TYPE_IUNKNOWN);
+ 
++   struct npt_profile_ring *prof =
++      npt_profile_enabled() ? npt_profile_current_ring() : NULL;
+    const uint64_t prof_t0 =
+       npt_profile_enabled() ? npt_profile_now_ns() : 0;
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock_ring(prof, &ctx->object_mutex,
++                             NPT_PROFILE_LOCK_OBJECT, &ls);
+    const struct hash_entry *entry =
+       _mesa_hash_table_search(ctx->object_table, &id);
+    struct npt_object *obj = entry ? entry->data : NULL;
+@@ -826,14 +940,14 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
+     * ring carrying the Create has registered the id.  Wait for it here
+     * rather than have the guest serialise the two rings. */
+    if (!obj && !permissive && npt_ring_current())
+-      obj = npt_context_await_object_locked(ctx, id);
+-   obj = npt_context_settle_locked(ctx, obj);
++      obj = npt_context_await_object_locked(ctx, id, &ls);
++   obj = npt_context_settle_locked(ctx, obj, &ls);
+    const bool failed_create = obj && !obj->host_ptr;
+    if (failed_create)
+       obj = NULL;
+    const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
+    void *host_ptr = obj ? obj->host_ptr : NULL;
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock_ring(prof, &ctx->object_mutex, &ls);
+    if (obj && ce) {
+       /* Stamp the generation read before the table lookup: an unregister
+        * that raced it bumps past this value and the entry reads stale. */
+@@ -844,7 +958,7 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
+    }
+    if (npt_profile_enabled()) {
+       /* cmd_type=0: per-method attribution happens at the ring loop. */
+-      npt_profile_record_lookup(npt_profile_now_ns() - prof_t0,
++      npt_profile_record_lookup(prof, npt_profile_now_ns() - prof_t0,
+                                 !obj || !npt_object_type_is_compatible(
+                                           actual, expected),
+                                 0);
+@@ -890,13 +1004,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+    /* Permissive: stray RELEASE on an unregistered id (e.g. racing a
+     * host-failed QI) is silent; the guest-side wrapper dtor emits
+     * COM_RELEASE unconditionally. */
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
+    struct hash_entry *entry =
+       _mesa_hash_table_search(ctx->object_table, &guest_id);
+    struct npt_object *e =
+-      npt_context_settle_locked(ctx, entry ? entry->data : NULL);
++      npt_context_settle_locked(ctx, entry ? entry->data : NULL, &ls);
+    if (!e) {
+-      mtx_unlock(&ctx->object_mutex);
++      npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+       return;
+    }
+    entry = _mesa_hash_table_search(ctx->object_table, &guest_id);
+@@ -905,14 +1020,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+       /* A surplus registration: the id stays, with the state keyed by
+        * it (feedback, heap pins), and only its host-library ref goes. */
+       e->regs--;
+-      mtx_unlock(&ctx->object_mutex);
++      npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+       npt_com_release(obj);
+       return;
+    }
+    /* The id leaves the table under the lock, so no canonical answer can
+     * name it again on its way out. */
+    npt_context_unregister_locked(ctx, entry);
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+ 
+    /* Order: feedback_unregister BEFORE IUnknown::Release, otherwise a
+     * between-commands poll could call GetData / GetCompletedValue on
+@@ -941,18 +1056,19 @@ npt_context_query_interface(struct npt_context *ctx,
+     * has not reached the Create yet, so wait for it explicitly. */
+    void *src = NULL;
+    void *identity = NULL;
+-   mtx_lock(&ctx->object_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->object_mutex, NPT_PROFILE_LOCK_OBJECT, &ls);
+    struct hash_entry *entry =
+       _mesa_hash_table_search(ctx->object_table, &src_guest_id);
+    struct npt_object *obj = entry ? entry->data : NULL;
+    if (!obj && src_guest_id && npt_ring_current())
+-      obj = npt_context_await_object_locked(ctx, src_guest_id);
+-   obj = npt_context_settle_locked(ctx, obj);
++      obj = npt_context_await_object_locked(ctx, src_guest_id, &ls);
++   obj = npt_context_settle_locked(ctx, obj, &ls);
+    if (obj) {
+       src = obj->host_ptr;
+       identity = obj->identity;
+    }
+-   mtx_unlock(&ctx->object_mutex);
++   npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
+    if (!src || !new_guest_id)
+       return NPT_E_NOINTERFACE;
+ 
+@@ -1142,6 +1258,9 @@ npt_context_create(uint32_t ctx_id,
  
     if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
        goto err_resource_mutex;
@@ -214,7 +555,7 @@ index eec0f73..a2677fe 100644
  
     ctx->resource_table = _mesa_hash_table_create(NULL, hash_uint32, equal_uint32);
     if (!ctx->resource_table)
-@@ -1238,6 +1330,8 @@ err_pending_blob_table:
+@@ -1238,6 +1357,8 @@ err_pending_blob_table:
  err_pending_blob_mutex:
     _mesa_hash_table_destroy(ctx->resource_table, NULL);
  err_resource_table:
@@ -223,7 +564,16 @@ index eec0f73..a2677fe 100644
     mtx_destroy(&ctx->resource_mutex);
  err_resource_mutex:
     cnd_destroy(&ctx->wait_ring.cond);
-@@ -1319,6 +1413,7 @@ npt_context_destroy(struct npt_context *ctx)
+@@ -1269,6 +1390,8 @@ npt_context_destroy(struct npt_context *ctx)
+       npt_ring_destroy(ring);
+    }
+ 
++   npt_profile_dump("context_destroy");
++
+    for (uint32_t i = 0; i < ARRAY_SIZE(ctx->sync_queues); i++) {
+       if (ctx->sync_queues[i]) {
+          npt_queue_destroy(ctx->sync_queues[i]);
+@@ -1319,6 +1442,7 @@ npt_context_destroy(struct npt_context *ctx)
     mtx_destroy(&ctx->heap_import_mutex);
  
     _mesa_hash_table_destroy(ctx->resource_table, npt_context_free_resource);
@@ -231,7 +581,33 @@ index eec0f73..a2677fe 100644
     mtx_destroy(&ctx->resource_mutex);
  
     if (ctx->sync_maps.count)
-@@ -1774,6 +1869,8 @@ npt_context_create_resource(struct npt_context *ctx,
+@@ -1670,12 +1794,14 @@ npt_context_pair_event_fence(struct npt_context *ctx,
+    int sync_fd = paired->fd;
+    /* No vkGetDeviceQueue2 equivalent: create the sync queue on
+     * first use for a given ring_idx. */
+-   mtx_lock(&ctx->sync_queues_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->sync_queues_mutex,
++                        NPT_PROFILE_LOCK_SYNC_QUEUE, &ls);
+    struct npt_queue *queue = ctx->sync_queues[ring_idx];
+    if (!queue) {
+       queue = npt_queue_create(ctx, ring_idx);
+       if (!queue) {
+-         mtx_unlock(&ctx->sync_queues_mutex);
++         npt_profile_mtx_unlock(&ctx->sync_queues_mutex, &ls);
+          npt_log("pair_event_fence: failed to create sync queue for "
+                  "ring_idx %u", ring_idx);
+          close(sync_fd);
+@@ -1687,7 +1813,7 @@ npt_context_pair_event_fence(struct npt_context *ctx,
+       }
+       ctx->sync_queues[ring_idx] = queue;
+    }
+-   mtx_unlock(&ctx->sync_queues_mutex);
++   npt_profile_mtx_unlock(&ctx->sync_queues_mutex, &ls);
+ 
+    if (!npt_queue_sync_submit(queue, ring_idx, fence_id, paired)) {
+       /* The submit released the paired wait source, so nothing is left
+@@ -1774,6 +1900,8 @@ npt_context_create_resource(struct npt_context *ctx,
           return false;
        }
        _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
@@ -240,7 +616,7 @@ index eec0f73..a2677fe 100644
        mtx_unlock(&ctx->resource_mutex);
  
        /* CACHED, not WC: the host maps these pages write-back, so a WC
-@@ -1867,15 +1964,11 @@ npt_context_import_resource(struct npt_context *ctx,
+@@ -1867,15 +1995,11 @@ npt_context_import_resource(struct npt_context *ctx,
     res->size = size;
  
     /* Defer fd ownership until the hash-table insert succeeds: on
@@ -259,7 +635,7 @@ index eec0f73..a2677fe 100644
     case VIRGL_RESOURCE_FD_DMABUF:
     case VIRGL_RESOURCE_FD_OPAQUE:
        break;
-@@ -1888,17 +1981,16 @@ npt_context_import_resource(struct npt_context *ctx,
+@@ -1888,17 +2012,16 @@ npt_context_import_resource(struct npt_context *ctx,
     if (_mesa_hash_table_search(ctx->resource_table, &res->res_id)) {
        mtx_unlock(&ctx->resource_mutex);
        npt_log("import_resource: duplicate res_id %u", res_id);
@@ -336,6 +712,37 @@ index 0ac935f..d3c1a9b 100644
                         !!cmd.has_box,
                         cmd.box_left, cmd.box_top, cmd.box_front,
                         cmd.box_right, cmd.box_bottom, cmd.box_back,
+diff --git a/src/neptune/npt_feedback.c b/src/neptune/npt_feedback.c
+index 1ff2e62..d6a1e33 100644
+--- a/src/neptune/npt_feedback.c
++++ b/src/neptune/npt_feedback.c
+@@ -264,10 +264,17 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
+    if (now - st->last_poll_ns < min_interval_ns)
+       return;
+ 
++   struct npt_profile_ring *prof =
++      npt_profile_enabled() ? npt_profile_current_ring() : NULL;
++   if (prof)
++      npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_METAL_GPU_WAIT);
++
+    mtx_lock(&st->mutex);
+    if (st->pending_count == 0) {
+       st->last_poll_ns = now;
+       mtx_unlock(&st->mutex);
++      if (prof)
++         npt_profile_scope_exit(prof);
+       return;
+    }
+ 
+@@ -296,6 +303,8 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
+    st->poll_count++;
+    st->last_poll_ns = end_ns;
+    mtx_unlock(&st->mutex);
++   if (prof)
++      npt_profile_scope_exit(prof);
+ }
+ 
+ /* ================================================================== */
 diff --git a/src/neptune/npt_library.c b/src/neptune/npt_library.c
 index dd04782..4cad4ec 100644
 --- a/src/neptune/npt_library.c
@@ -476,8 +883,1369 @@ index c8ba978..98c7f4e 100644
  #else
  #define NPT_D3D11_LIBRARY_DEFAULT "libd3d11.so"
  #define NPT_DXGI_LIBRARY_DEFAULT  "libdxgi.so"
+diff --git a/src/neptune/npt_profile.c b/src/neptune/npt_profile.c
+index 2f78948..44cd275 100644
+--- a/src/neptune/npt_profile.c
++++ b/src/neptune/npt_profile.c
+@@ -16,9 +16,53 @@
+ 
+ #include "npt_common.h"
+ #include "npt_ring.h"
++#include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_transport.h"
+ 
+ struct npt_profile npt_profile;
+ 
++static _Thread_local struct npt_profile_ring *npt_profile_tls_ring;
++
++struct npt_profile_slot_plain {
++   uint32_t cmd_type;
++   uint32_t count;
++   uint64_t dispatch_ns;
++   uint64_t lookup_ns;
++};
++
++struct npt_profile_ring_snap {
++   uint64_t ring_id;
++   uint64_t dispatches;
++   uint64_t dispatch_ns;
++   uint64_t relax_ns;
++   uint64_t relax_calls;
++   uint64_t idle_waits;
++   uint64_t idle_wait_ns;
++   uint64_t read_bytes;
++};
++
++struct npt_profile_agg {
++   uint64_t dispatches;
++   uint64_t dispatch_ns;
++   uint64_t relax_ns;
++   uint64_t relax_calls;
++   uint64_t idle_waits;
++   uint64_t idle_wait_ns;
++   uint64_t read_bytes;
++   uint64_t lookups;
++   uint64_t lookup_ns;
++   uint64_t lookup_misses;
++   uint64_t buckets[NPT_PROFILE_BUCKET_COUNT];
++   uint64_t total_idle_ns;
++   uint64_t ring_wall_ns;
++   struct {
++      uint64_t epochs;
++      uint64_t wait_ns;
++      uint64_t hold_ns;
++      uint64_t max_wait_ns;
++   } locks[NPT_PROFILE_LOCK_COUNT];
++};
++
+ uint64_t
+ npt_profile_now_ns(void)
+ {
+@@ -27,58 +71,413 @@ npt_profile_now_ns(void)
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+ }
+ 
++void
++npt_profile_set_current_ring(struct npt_profile_ring *p)
++{
++   npt_profile_tls_ring = p;
++}
++
++struct npt_profile_ring *
++npt_profile_current_ring(void)
++{
++   return npt_profile_tls_ring;
++}
++
++const char *
++npt_profile_lock_name(enum npt_profile_lock_id lock_id)
++{
++   switch (lock_id) {
++   case NPT_PROFILE_LOCK_OBJECT:     return "object_mutex";
++   case NPT_PROFILE_LOCK_RINGS:      return "rings_mutex";
++   case NPT_PROFILE_LOCK_CTX_RING:   return "ctx_ring_mutex";
++   case NPT_PROFILE_LOCK_RING:       return "ring_mutex";
++   case NPT_PROFILE_LOCK_SYNC_QUEUE: return "sync_queue_mutex";
++   case NPT_PROFILE_LOCK_RESOURCE:   return "resource_mutex";
++   default:                          return "unknown_mutex";
++   }
++}
++
++enum npt_profile_bucket
++npt_profile_classify_cmd(uint32_t cmd_type)
++{
++   const uint32_t group = (cmd_type >> 24) & 0xFFu;
++
++   if (group == 0u) {
++      const uint32_t subgroup = (cmd_type >> 16) & 0xFFu;
++      const uint32_t method = cmd_type & 0xFFFFu;
++      switch (subgroup) {
++      case NPT_TRANSPORT_SUBGROUP_SHARED:
++         return NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT;
++      case NPT_TRANSPORT_SUBGROUP_RING:
++         switch (method) {
++         case NPT_TRANSPORT_RING_WAIT_SEQNO:
++         case NPT_TRANSPORT_RING_WAIT_VQ_SEQNO:
++         case NPT_TRANSPORT_RING_WAIT_PEER:
++            return NPT_PROFILE_BUCKET_METAL_GPU_WAIT;
++         default:
++            return NPT_PROFILE_BUCKET_RPC_DECODE;
++         }
++      case NPT_TRANSPORT_SUBGROUP_EVENT:
++         switch (method) {
++         case NPT_TRANSPORT_EVENT_ARM_FENCE:
++         case NPT_TRANSPORT_EVENT_GATE_WAIT:
++            return NPT_PROFILE_BUCKET_METAL_GPU_WAIT;
++         default:
++            return NPT_PROFILE_BUCKET_RPC_DECODE;
++         }
++      case NPT_TRANSPORT_SUBGROUP_RESOURCE:
++         return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++      default:
++         return NPT_PROFILE_BUCKET_RPC_DECODE;
++      }
++   }
++
++   if (group >= 1u && group <= 3u)
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   if (group != 255u)
++      return NPT_PROFILE_BUCKET_RPC_DECODE;
++
++   const uint16_t iface_id = (uint16_t)((cmd_type >> 8) & 0xFFFFu);
++   const uint32_t method = cmd_type & 0xFFu;
++
++   switch (iface_id) {
++   case NPT_IFACE_ID_ID3D11Device:
++      switch (method) {
++      case NPT_METHOD_ID3D11Device_CreateInputLayout:
++      case NPT_METHOD_ID3D11Device_CreateVertexShader:
++      case NPT_METHOD_ID3D11Device_CreateGeometryShader:
++      case NPT_METHOD_ID3D11Device_CreateGeometryShaderWithStreamOutput:
++      case NPT_METHOD_ID3D11Device_CreatePixelShader:
++      case NPT_METHOD_ID3D11Device_CreateHullShader:
++      case NPT_METHOD_ID3D11Device_CreateDomainShader:
++      case NPT_METHOD_ID3D11Device_CreateComputeShader:
++         return NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE;
++      case NPT_METHOD_ID3D11Device_OpenSharedResource:
++         return NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT;
++      default:
++         return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++      }
++
++   case NPT_IFACE_ID_ID3D12Device:
++      switch (method) {
++      case NPT_METHOD_ID3D12Device_CreateGraphicsPipelineState:
++      case NPT_METHOD_ID3D12Device_CreateComputePipelineState:
++         return NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE;
++      case NPT_METHOD_ID3D12Device_CreateSharedHandle:
++      case NPT_METHOD_ID3D12Device_OpenSharedHandle:
++      case NPT_METHOD_ID3D12Device_OpenSharedHandleByName:
++         return NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT;
++      default:
++         return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++      }
++
++   case NPT_IFACE_ID_ID3D12Device2:
++      if (method == NPT_METHOD_ID3D12Device2_CreatePipelineState)
++         return NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_ID3D12Device5:
++      if (method == NPT_METHOD_ID3D12Device5_CreateStateObject)
++         return NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_ID3D12PipelineLibrary:
++   case NPT_IFACE_ID_ID3D12PipelineLibrary1:
++      return NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE;
++
++   case NPT_IFACE_ID_IDXGISwapChain:
++      if (method == NPT_METHOD_IDXGISwapChain_Present)
++         return NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_IDXGISwapChain1:
++      if (method == NPT_METHOD_IDXGISwapChain1_Present1)
++         return NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_IDXGIResource:
++      if (method == NPT_METHOD_IDXGIResource_GetSharedHandle)
++         return NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT;
++      return NPT_PROFILE_BUCKET_RPC_DECODE;
++
++   case NPT_IFACE_ID_IDXGIOutput:
++      if (method == NPT_METHOD_IDXGIOutput_WaitForVBlank)
++         return NPT_PROFILE_BUCKET_METAL_GPU_WAIT;
++      if (method == NPT_METHOD_IDXGIOutput_GetDisplaySurfaceData)
++         return NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT;
++      return NPT_PROFILE_BUCKET_RPC_DECODE;
++
++   case NPT_IFACE_ID_IDXGIKeyedMutex:
++      if (method == NPT_METHOD_IDXGIKeyedMutex_AcquireSync)
++         return NPT_PROFILE_BUCKET_METAL_GPU_WAIT;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_ID3D11DeviceContext:
++      if (method == NPT_METHOD_ID3D11DeviceContext_GetData)
++         return NPT_PROFILE_BUCKET_METAL_GPU_WAIT;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_ID3D11DeviceContext4:
++      if (method == NPT_METHOD_ID3D11DeviceContext4_Wait)
++         return NPT_PROFILE_BUCKET_METAL_GPU_WAIT;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_ID3D11Fence:
++      if (method == NPT_METHOD_ID3D11Fence_GetCompletedValue ||
++          method == NPT_METHOD_ID3D11Fence_SetEventOnCompletion)
++         return NPT_PROFILE_BUCKET_METAL_GPU_WAIT;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_ID3D12Fence:
++   case NPT_IFACE_ID_ID3D12Fence1:
++      if (method == NPT_METHOD_ID3D12Fence_GetCompletedValue ||
++          method == NPT_METHOD_ID3D12Fence_SetEventOnCompletion)
++         return NPT_PROFILE_BUCKET_METAL_GPU_WAIT;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_ID3D12CommandQueue:
++      if (method == NPT_METHOD_ID3D12CommandQueue_Wait)
++         return NPT_PROFILE_BUCKET_METAL_GPU_WAIT;
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++
++   case NPT_IFACE_ID_IUnknown:
++   case NPT_IFACE_ID_IDXGIObject:
++   case NPT_IFACE_ID_IDXGIDeviceSubObject:
++   case NPT_IFACE_ID_IDXGIAdapter:
++   case NPT_IFACE_ID_IDXGIAdapter1:
++   case NPT_IFACE_ID_IDXGIAdapter2:
++   case NPT_IFACE_ID_IDXGIAdapter3:
++   case NPT_IFACE_ID_IDXGIAdapter4:
++   case NPT_IFACE_ID_IDXGIFactory:
++   case NPT_IFACE_ID_IDXGIFactory1:
++   case NPT_IFACE_ID_IDXGIFactory2:
++   case NPT_IFACE_ID_IDXGIFactory3:
++   case NPT_IFACE_ID_IDXGIFactory4:
++   case NPT_IFACE_ID_IDXGIFactory5:
++   case NPT_IFACE_ID_IDXGIFactory6:
++   case NPT_IFACE_ID_IDXGIFactory7:
++   case NPT_IFACE_ID_ID3D10Blob:
++      return NPT_PROFILE_BUCKET_RPC_DECODE;
++
++   default:
++      return NPT_PROFILE_BUCKET_DXMT_ENCODE;
++   }
++}
++
+ void
+ npt_profile_init(void)
+ {
+    mtx_init(&npt_profile.rings_mutex, mtx_plain);
+    list_inithead(&npt_profile.rings);
++   npt_profile.retired_rings = 0;
++   memset(&npt_profile.retired, 0, sizeof(npt_profile.retired));
++   memset(&npt_profile.detached, 0, sizeof(npt_profile.detached));
++
++   const uint64_t now = npt_profile_now_ns();
++   npt_profile.init_ns = now;
++   atomic_store_explicit(&npt_profile.last_dump_ns, now, memory_order_relaxed);
+ 
+    if (!NPT_DEBUG(PROFILE)) {
+-      npt_profile.enabled = false;
++      atomic_store_explicit(&npt_profile.enabled, false, memory_order_release);
+       return;
+    }
+ 
+-   npt_profile.enabled = true;
+    npt_profile.period_ns =
+       (uint64_t)npt_profile_period_ms * 1000000ull;
+-   npt_profile.last_dump_ns = npt_profile_now_ns();
++   atomic_store_explicit(&npt_profile.enabled, true, memory_order_release);
+    npt_log("profile: enabled, period=%ums",
+            (unsigned)npt_profile_period_ms);
+ }
+ 
++static void
++npt_profile_merge_slots_into_atomic(struct npt_profile_slot *dst,
++                                    const struct npt_profile_slot *src)
++{
++   for (uint32_t i = 0; i < NPT_PROFILE_NUM_SLOTS; i++) {
++      const uint32_t cmd_type =
++         atomic_load_explicit(&src[i].cmd_type, memory_order_acquire);
++      if (cmd_type == 0)
++         continue;
++      const uint32_t count =
++         atomic_load_explicit(&src[i].count, memory_order_relaxed);
++      const uint64_t dispatch_ns = npt_prof_load_u64(&src[i].dispatch_ns);
++      const uint64_t lookup_ns = npt_prof_load_u64(&src[i].lookup_ns);
++
++      const uint32_t h = npt_profile_hash_cmd(cmd_type);
++      for (uint32_t j = 0; j < NPT_PROFILE_NUM_SLOTS; j++) {
++         const uint32_t idx = (h + j) & (NPT_PROFILE_NUM_SLOTS - 1u);
++         struct npt_profile_slot *d = &dst[idx];
++         const uint32_t existing =
++            atomic_load_explicit(&d->cmd_type, memory_order_relaxed);
++         if (existing == 0 || existing == cmd_type) {
++            const uint32_t dc =
++               atomic_load_explicit(&d->count, memory_order_relaxed);
++            atomic_store_explicit(&d->count, dc + count, memory_order_relaxed);
++            npt_prof_add_u64(&d->dispatch_ns, dispatch_ns);
++            npt_prof_add_u64(&d->lookup_ns, lookup_ns);
++            if (existing == 0)
++               atomic_store_explicit(&d->cmd_type, cmd_type,
++                                     memory_order_release);
++            break;
++         }
++      }
++   }
++}
++
++static void
++npt_profile_merge_slots_plain(struct npt_profile_slot_plain *dst,
++                              const struct npt_profile_slot *src)
++{
++   for (uint32_t i = 0; i < NPT_PROFILE_NUM_SLOTS; i++) {
++      const uint32_t cmd_type =
++         atomic_load_explicit(&src[i].cmd_type, memory_order_acquire);
++      if (cmd_type == 0)
++         continue;
++      const uint32_t count =
++         atomic_load_explicit(&src[i].count, memory_order_relaxed);
++      const uint64_t dispatch_ns = npt_prof_load_u64(&src[i].dispatch_ns);
++      const uint64_t lookup_ns = npt_prof_load_u64(&src[i].lookup_ns);
++
++      const uint32_t h = npt_profile_hash_cmd(cmd_type);
++      for (uint32_t j = 0; j < NPT_PROFILE_NUM_SLOTS; j++) {
++         const uint32_t idx = (h + j) & (NPT_PROFILE_NUM_SLOTS - 1u);
++         struct npt_profile_slot_plain *d = &dst[idx];
++         if (d->cmd_type == 0 || d->cmd_type == cmd_type) {
++            d->cmd_type = cmd_type;
++            d->count += count;
++            d->dispatch_ns += dispatch_ns;
++            d->lookup_ns += lookup_ns;
++            break;
++         }
++      }
++   }
++}
++
++/* Caller holds npt_profile.rings_mutex. */
++static void
++npt_profile_retire_locked(const struct npt_profile_ring *src)
++{
++   struct npt_profile_ring *dst = &npt_profile.retired;
++   npt_prof_add_u64(&dst->dispatches, npt_prof_load_u64(&src->dispatches));
++   npt_prof_add_u64(&dst->dispatch_ns, npt_prof_load_u64(&src->dispatch_ns));
++   npt_prof_add_u64(&dst->relax_ns, npt_prof_load_u64(&src->relax_ns));
++   npt_prof_add_u64(&dst->relax_calls, npt_prof_load_u64(&src->relax_calls));
++   npt_prof_add_u64(&dst->idle_waits, npt_prof_load_u64(&src->idle_waits));
++   npt_prof_add_u64(&dst->idle_wait_ns, npt_prof_load_u64(&src->idle_wait_ns));
++   npt_prof_add_u64(&dst->read_bytes, npt_prof_load_u64(&src->read_bytes));
++   npt_prof_add_u64(&dst->lookups, npt_prof_load_u64(&src->lookups));
++   npt_prof_add_u64(&dst->lookup_ns, npt_prof_load_u64(&src->lookup_ns));
++   npt_prof_add_u64(&dst->lookup_misses, npt_prof_load_u64(&src->lookup_misses));
++   npt_prof_add_u64(&dst->total_idle_ns, npt_prof_load_u64(&src->total_idle_ns));
++   npt_prof_add_u64(&dst->wall_ns, npt_prof_load_u64(&src->wall_ns));
++
++   for (uint32_t b = 0; b < NPT_PROFILE_BUCKET_COUNT; b++)
++      npt_prof_add_u64(&dst->buckets[b], npt_prof_load_u64(&src->buckets[b]));
++
++   for (uint32_t l = 0; l < NPT_PROFILE_LOCK_COUNT; l++) {
++      npt_prof_add_u64(&dst->locks[l].epochs,
++                       npt_prof_load_u64(&src->locks[l].epochs));
++      npt_prof_add_u64(&dst->locks[l].wait_ns,
++                       npt_prof_load_u64(&src->locks[l].wait_ns));
++      npt_prof_add_u64(&dst->locks[l].hold_ns,
++                       npt_prof_load_u64(&src->locks[l].hold_ns));
++      npt_prof_max_u64(&dst->locks[l].max_wait_ns,
++                       npt_prof_load_u64(&src->locks[l].max_wait_ns));
++   }
++
++   npt_profile_merge_slots_into_atomic(dst->slots, src->slots);
++   npt_profile.retired_rings++;
++}
++
++static void
++npt_profile_accum_ring(struct npt_profile_agg *agg,
++                       const struct npt_profile_ring *p,
++                       struct npt_profile_slot_plain *merged_slots)
++{
++   agg->dispatches    += npt_prof_load_u64(&p->dispatches);
++   agg->dispatch_ns   += npt_prof_load_u64(&p->dispatch_ns);
++   agg->relax_ns      += npt_prof_load_u64(&p->relax_ns);
++   agg->relax_calls   += npt_prof_load_u64(&p->relax_calls);
++   agg->idle_waits    += npt_prof_load_u64(&p->idle_waits);
++   agg->idle_wait_ns  += npt_prof_load_u64(&p->idle_wait_ns);
++   agg->read_bytes    += npt_prof_load_u64(&p->read_bytes);
++   agg->lookups       += npt_prof_load_u64(&p->lookups);
++   agg->lookup_ns     += npt_prof_load_u64(&p->lookup_ns);
++   agg->lookup_misses += npt_prof_load_u64(&p->lookup_misses);
++   agg->total_idle_ns += npt_prof_load_u64(&p->total_idle_ns);
++   agg->ring_wall_ns  += npt_prof_load_u64(&p->wall_ns);
++
++   for (uint32_t b = 0; b < NPT_PROFILE_BUCKET_COUNT; b++)
++      agg->buckets[b] += npt_prof_load_u64(&p->buckets[b]);
++
++   for (uint32_t l = 0; l < NPT_PROFILE_LOCK_COUNT; l++) {
++      agg->locks[l].epochs  += npt_prof_load_u64(&p->locks[l].epochs);
++      agg->locks[l].wait_ns += npt_prof_load_u64(&p->locks[l].wait_ns);
++      agg->locks[l].hold_ns += npt_prof_load_u64(&p->locks[l].hold_ns);
++      const uint64_t mw = npt_prof_load_u64(&p->locks[l].max_wait_ns);
++      if (mw > agg->locks[l].max_wait_ns)
++         agg->locks[l].max_wait_ns = mw;
++   }
++
++   if (merged_slots)
++      npt_profile_merge_slots_plain(merged_slots, p->slots);
++}
++
++void
++npt_profile_register_ring_state(struct npt_profile_ring *p, uint64_t ring_id)
++{
++   memset(p, 0, sizeof(*p));
++   list_inithead(&p->head);
++   npt_prof_store_u64(&p->ring_id, ring_id);
++
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&npt_profile.rings_mutex, NPT_PROFILE_LOCK_RINGS, &ls);
++   list_addtail(&p->head, &npt_profile.rings);
++   npt_profile_mtx_unlock(&npt_profile.rings_mutex, &ls);
++}
++
++void
++npt_profile_unregister_ring_state(struct npt_profile_ring *p)
++{
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&npt_profile.rings_mutex, NPT_PROFILE_LOCK_RINGS, &ls);
++   if (!list_is_empty(&p->head)) {
++      list_del(&p->head);
++      list_inithead(&p->head);
++      if (npt_profile_enabled())
++         npt_profile_retire_locked(p);
++   }
++   npt_profile_mtx_unlock(&npt_profile.rings_mutex, &ls);
++}
++
+ void
+ npt_profile_register_ring(struct npt_ring *ring)
+ {
+    list_inithead(&ring->profile_head);
+-   memset(&ring->profile, 0, sizeof(ring->profile));
+-   mtx_lock(&npt_profile.rings_mutex);
+-   list_addtail(&ring->profile_head, &npt_profile.rings);
+-   mtx_unlock(&npt_profile.rings_mutex);
++   npt_profile_register_ring_state(&ring->profile, ring->id);
+ }
+ 
+ void
+ npt_profile_unregister_ring(struct npt_ring *ring)
+ {
+-   mtx_lock(&npt_profile.rings_mutex);
+-   if (!list_is_empty(&ring->profile_head))
+-      list_del(&ring->profile_head);
+-   mtx_unlock(&npt_profile.rings_mutex);
++   npt_profile_unregister_ring_state(&ring->profile);
+ }
+ 
+ static void
+ npt_profile_format_cmd(char *buf, size_t buf_size, uint32_t cmd_type)
+ {
+-   uint32_t group = (cmd_type >> 24) & 0xFFu;
++   const uint32_t group = (cmd_type >> 24) & 0xFFu;
+    if (group == 255u) {
+       /* bits 23:8 = interface_id, bits 7:0 = method wire index. */
+-      uint32_t iface_id = (cmd_type >> 8) & 0xFFFFu;
+-      uint32_t method = cmd_type & 0xFFu;
++      const uint32_t iface_id = (cmd_type >> 8) & 0xFFFFu;
++      const uint32_t method = cmd_type & 0xFFu;
+       snprintf(buf, buf_size, "com.iface%u.m%u", iface_id, method);
+    } else if (group >= 1u && group <= 3u) {
+-      uint32_t func_id = cmd_type & 0x00FFFFFFu;
++      const uint32_t func_id = cmd_type & 0x00FFFFFFu;
+       snprintf(buf, buf_size, "top.%u.%u", group, func_id);
+    } else if (group == 0u) {
+-      uint32_t t = cmd_type & 0x00FFFFFFu;
++      const uint32_t t = cmd_type & 0x00FFFFFFu;
+       snprintf(buf, buf_size, "xport.%u", t);
+    } else {
+       snprintf(buf, buf_size, "unk.0x%08x", cmd_type);
+@@ -88,8 +487,8 @@ npt_profile_format_cmd(char *buf, size_t buf_size, uint32_t cmd_type)
+ static int
+ npt_profile_cmp_desc(const void *a, const void *b)
+ {
+-   const struct npt_profile_slot *pa = a;
+-   const struct npt_profile_slot *pb = b;
++   const struct npt_profile_slot_plain *pa = a;
++   const struct npt_profile_slot_plain *pb = b;
+    if (pb->dispatch_ns != pa->dispatch_ns)
+       return pb->dispatch_ns > pa->dispatch_ns ? 1 : -1;
+    return 0;
+@@ -98,44 +497,104 @@ npt_profile_cmp_desc(const void *a, const void *b)
+ void
+ npt_profile_dump(const char *reason)
+ {
+-   if (!npt_profile.enabled)
++   if (!npt_profile_enabled())
+       return;
+ 
+-   struct npt_profile_ring agg;
++   struct npt_profile_agg agg;
+    memset(&agg, 0, sizeof(agg));
+ 
+-   mtx_lock(&npt_profile.rings_mutex);
+-   list_for_each_entry(struct npt_ring, r, &npt_profile.rings,
+-                       profile_head) {
+-      const struct npt_profile_ring *p = &r->profile;
+-      agg.dispatches   += p->dispatches;
+-      agg.dispatch_ns  += p->dispatch_ns;
+-      agg.relax_ns     += p->relax_ns;
+-      agg.relax_calls  += p->relax_calls;
+-      agg.idle_waits   += p->idle_waits;
+-      agg.idle_wait_ns += p->idle_wait_ns;
+-      agg.read_bytes   += p->read_bytes;
++   struct npt_profile_slot_plain *merged =
++      calloc(NPT_PROFILE_NUM_SLOTS, sizeof(*merged));
++   struct npt_profile_ring_snap stack_snaps[16];
++   struct npt_profile_ring_snap *ring_snaps = stack_snaps;
++   uint32_t ring_snap_cap = ARRAY_SIZE(stack_snaps);
++   uint32_t rings_active = 0;
++   uint64_t rings_retired = 0;
++
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&npt_profile.rings_mutex, NPT_PROFILE_LOCK_RINGS, &ls);
+ 
++   rings_retired = npt_profile.retired_rings;
++   npt_profile_accum_ring(&agg, &npt_profile.retired, merged);
++
++   list_for_each_entry(struct npt_profile_ring, p, &npt_profile.rings, head) {
++      npt_profile_accum_ring(&agg, p, merged);
++
++      if (rings_active == ring_snap_cap) {
++         const uint32_t new_cap = ring_snap_cap * 2u;
++         struct npt_profile_ring_snap *grown;
++         if (ring_snaps == stack_snaps) {
++            grown = malloc(new_cap * sizeof(*grown));
++            if (grown)
++               memcpy(grown, stack_snaps, rings_active * sizeof(*grown));
++         } else {
++            grown = realloc(ring_snaps, new_cap * sizeof(*grown));
++         }
++         if (grown) {
++            ring_snaps = grown;
++            ring_snap_cap = new_cap;
++         }
++      }
++      if (rings_active < ring_snap_cap) {
++         ring_snaps[rings_active] = (struct npt_profile_ring_snap){
++            .ring_id      = npt_prof_load_u64(&p->ring_id),
++            .dispatches   = npt_prof_load_u64(&p->dispatches),
++            .dispatch_ns  = npt_prof_load_u64(&p->dispatch_ns),
++            .relax_ns     = npt_prof_load_u64(&p->relax_ns),
++            .relax_calls  = npt_prof_load_u64(&p->relax_calls),
++            .idle_waits   = npt_prof_load_u64(&p->idle_waits),
++            .idle_wait_ns = npt_prof_load_u64(&p->idle_wait_ns),
++            .read_bytes   = npt_prof_load_u64(&p->read_bytes),
++         };
++      }
++      rings_active++;
++   }
++
++   npt_profile_mtx_unlock(&npt_profile.rings_mutex, &ls);
++
++   agg.lookups       += npt_prof_load_u64(&npt_profile.detached.lookups);
++   agg.lookup_ns     += npt_prof_load_u64(&npt_profile.detached.lookup_ns);
++   agg.lookup_misses += npt_prof_load_u64(&npt_profile.detached.lookup_misses);
++   for (uint32_t l = 0; l < NPT_PROFILE_LOCK_COUNT; l++) {
++      agg.locks[l].epochs  += npt_prof_load_u64(&npt_profile.detached.locks[l].epochs);
++      agg.locks[l].wait_ns += npt_prof_load_u64(&npt_profile.detached.locks[l].wait_ns);
++      agg.locks[l].hold_ns += npt_prof_load_u64(&npt_profile.detached.locks[l].hold_ns);
++      const uint64_t mw = npt_prof_load_u64(&npt_profile.detached.locks[l].max_wait_ns);
++      if (mw > agg.locks[l].max_wait_ns)
++         agg.locks[l].max_wait_ns = mw;
++   }
++
++   const uint64_t now = npt_profile_now_ns();
++   const uint64_t window_wall_ns =
++      now >= npt_profile.init_ns ? now - npt_profile.init_ns : 0;
++   const char *r_str = reason ? reason : "?";
++
++   const uint32_t snap_count =
++      rings_active < ring_snap_cap ? rings_active : ring_snap_cap;
++   for (uint32_t i = 0; i < snap_count; i++) {
++      const struct npt_profile_ring_snap *s = &ring_snaps[i];
+       npt_log("NPT-PROF-HOST-RING reason=%s ring_id=%llu "
+               "dispatches=%llu dispatch_ns=%llu relax_ns=%llu "
+               "relax_calls=%llu idle_waits=%llu idle_ns=%llu "
+               "read_bytes=%llu",
+-              reason ? reason : "?",
+-              (unsigned long long)r->id,
+-              (unsigned long long)p->dispatches,
+-              (unsigned long long)p->dispatch_ns,
+-              (unsigned long long)p->relax_ns,
+-              (unsigned long long)p->relax_calls,
+-              (unsigned long long)p->idle_waits,
+-              (unsigned long long)p->idle_wait_ns,
+-              (unsigned long long)p->read_bytes);
+-   }
+-   mtx_unlock(&npt_profile.rings_mutex);
++              r_str,
++              (unsigned long long)s->ring_id,
++              (unsigned long long)s->dispatches,
++              (unsigned long long)s->dispatch_ns,
++              (unsigned long long)s->relax_ns,
++              (unsigned long long)s->relax_calls,
++              (unsigned long long)s->idle_waits,
++              (unsigned long long)s->idle_wait_ns,
++              (unsigned long long)s->read_bytes);
++   }
++
++   if (ring_snaps != stack_snaps)
++      free(ring_snaps);
+ 
+    npt_log("NPT-PROF-HOST reason=%s dispatches=%llu dispatch_ns=%llu "
+            "relax_ns=%llu relax_calls=%llu idle_waits=%llu idle_ns=%llu "
+            "read_bytes=%llu lookups=%llu lookup_ns=%llu lookup_misses=%llu",
+-           reason ? reason : "?",
++           r_str,
+            (unsigned long long)agg.dispatches,
+            (unsigned long long)agg.dispatch_ns,
+            (unsigned long long)agg.relax_ns,
+@@ -143,37 +602,68 @@ npt_profile_dump(const char *reason)
+            (unsigned long long)agg.idle_waits,
+            (unsigned long long)agg.idle_wait_ns,
+            (unsigned long long)agg.read_bytes,
+-           (unsigned long long)npt_profile.lookups,
+-           (unsigned long long)npt_profile.lookup_ns,
+-           (unsigned long long)npt_profile.lookup_misses);
+-
+-   /* Snapshot slots before sorting + printing.  Ring threads keep
+-    * writing into npt_profile.slots[] concurrently (the per-cmd_type
+-    * counter race is benign — see npt_profile.h).  Copying entire
+-    * slot structs into a local snapshot bounds the race to at most
+-    * one torn read per slot, avoiding the much worse case where a
+-    * slot is re-keyed to a different cmd_type between filter and
+-    * format. */
+-   struct npt_profile_slot snap[NPT_PROFILE_NUM_SLOTS];
++           (unsigned long long)agg.lookups,
++           (unsigned long long)agg.lookup_ns,
++           (unsigned long long)agg.lookup_misses);
++
++   npt_log("NPT-PROF-HOST-BUCKETS reason=%s rpc_decode_ns=%llu "
++           "lock_wait_ns=%llu shader_pso_compile_ns=%llu "
++           "dxmt_encode_ns=%llu metal_gpu_wait_ns=%llu "
++           "scanout_shm_present_ns=%llu idle_wait_ns=%llu "
++           "cond_idle_ns=%llu relax_ns=%llu ring_wall_ns=%llu "
++           "window_wall_ns=%llu rings_active=%u rings_retired=%llu",
++           r_str,
++           (unsigned long long)agg.buckets[NPT_PROFILE_BUCKET_RPC_DECODE],
++           (unsigned long long)agg.buckets[NPT_PROFILE_BUCKET_LOCK_WAIT],
++           (unsigned long long)agg.buckets[NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE],
++           (unsigned long long)agg.buckets[NPT_PROFILE_BUCKET_DXMT_ENCODE],
++           (unsigned long long)agg.buckets[NPT_PROFILE_BUCKET_METAL_GPU_WAIT],
++           (unsigned long long)agg.buckets[NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT],
++           (unsigned long long)agg.total_idle_ns,
++           (unsigned long long)agg.idle_wait_ns,
++           (unsigned long long)agg.relax_ns,
++           (unsigned long long)agg.ring_wall_ns,
++           (unsigned long long)window_wall_ns,
++           (unsigned)rings_active,
++           (unsigned long long)rings_retired);
++
++   for (uint32_t l = 0; l < NPT_PROFILE_LOCK_COUNT; l++) {
++      if (agg.locks[l].epochs == 0 &&
++          l != NPT_PROFILE_LOCK_OBJECT &&
++          l != NPT_PROFILE_LOCK_RINGS)
++         continue;
++      npt_log("NPT-PROF-HOST-LOCKS reason=%s lock=%s epochs=%llu "
++              "wait_ns=%llu hold_ns=%llu max_wait_ns=%llu",
++              r_str,
++              npt_profile_lock_name((enum npt_profile_lock_id)l),
++              (unsigned long long)agg.locks[l].epochs,
++              (unsigned long long)agg.locks[l].wait_ns,
++              (unsigned long long)agg.locks[l].hold_ns,
++              (unsigned long long)agg.locks[l].max_wait_ns);
++   }
++
++   if (!merged)
++      return;
++
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < NPT_PROFILE_NUM_SLOTS; i++) {
+-      struct npt_profile_slot s = npt_profile.slots[i];
+-      if (s.cmd_type != 0 && s.count != 0)
+-         snap[n++] = s;
++      if (merged[i].cmd_type != 0 && merged[i].count != 0)
++         merged[n++] = merged[i];
+    }
+-   qsort(snap, n, sizeof(snap[0]), npt_profile_cmp_desc);
++   qsort(merged, n, sizeof(merged[0]), npt_profile_cmp_desc);
+ 
+    const uint32_t top_n = n < 20u ? n : 20u;
+    for (uint32_t i = 0; i < top_n; i++) {
+       char label[32];
+-      npt_profile_format_cmd(label, sizeof(label), snap[i].cmd_type);
++      npt_profile_format_cmd(label, sizeof(label), merged[i].cmd_type);
+       npt_log("NPT-PROF-HOST-METHOD cmd=0x%08x %s count=%u "
+               "dispatch_ns=%llu lookup_ns=%llu",
+-              (unsigned)snap[i].cmd_type, label,
+-              (unsigned)snap[i].count,
+-              (unsigned long long)snap[i].dispatch_ns,
+-              (unsigned long long)snap[i].lookup_ns);
++              (unsigned)merged[i].cmd_type, label,
++              (unsigned)merged[i].count,
++              (unsigned long long)merged[i].dispatch_ns,
++              (unsigned long long)merged[i].lookup_ns);
+    }
++   free(merged);
+ }
+ 
+ void
+diff --git a/src/neptune/npt_profile.h b/src/neptune/npt_profile.h
+index 7e6276c..54fd592 100644
+--- a/src/neptune/npt_profile.h
++++ b/src/neptune/npt_profile.h
+@@ -10,6 +10,7 @@
+ #ifndef NPT_PROFILE_H
+ #define NPT_PROFILE_H
+ 
++#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+@@ -19,42 +20,119 @@
+ 
+ struct npt_ring;
+ 
+-#define NPT_PROFILE_NUM_SLOTS 1024u
++#define NPT_PROFILE_NUM_SLOTS       1024u
++#define NPT_PROFILE_MAX_SCOPE_DEPTH 8u
+ 
+-/* Per-ring counters (written only by the owning ring thread; no atomics
+- * needed).  The dump walker aggregates across all registered rings. */
+-struct npt_profile_ring {
+-   uint64_t dispatches;
+-   uint64_t dispatch_ns;
+-   uint64_t relax_ns;
+-   uint64_t relax_calls;
+-   uint64_t idle_waits;
+-   uint64_t idle_wait_ns;
+-   uint64_t read_bytes;
++/* Six strictly mutually exclusive active accounting buckets plus the
++ * non-active idle wait class (cond_wait park + empty-ring relax).
++ * Nested scopes and nested lock waits subtract their duration from the
++ * enclosing active scope so sum(6 active buckets) + total_idle_ns
++ * converges to the ring's elapsed monotonic wall time. */
++enum npt_profile_bucket {
++   NPT_PROFILE_BUCKET_RPC_DECODE = 0,
++   NPT_PROFILE_BUCKET_LOCK_WAIT = 1,
++   NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE = 2,
++   NPT_PROFILE_BUCKET_DXMT_ENCODE = 3,
++   NPT_PROFILE_BUCKET_METAL_GPU_WAIT = 4,
++   NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT = 5,
++   NPT_PROFILE_BUCKET_COUNT = 6,
++   NPT_PROFILE_BUCKET_IDLE_WAIT = 6,
++};
++
++enum npt_profile_lock_id {
++   NPT_PROFILE_LOCK_OBJECT = 0,
++   NPT_PROFILE_LOCK_RINGS = 1,
++   NPT_PROFILE_LOCK_CTX_RING = 2,
++   NPT_PROFILE_LOCK_RING = 3,
++   NPT_PROFILE_LOCK_SYNC_QUEUE = 4,
++   NPT_PROFILE_LOCK_RESOURCE = 5,
++   NPT_PROFILE_LOCK_COUNT = 6,
+ };
+ 
+ struct npt_profile_slot {
+-   uint32_t cmd_type;
+-   uint32_t count;
+-   uint64_t dispatch_ns;
+-   uint64_t lookup_ns;
++   _Atomic uint32_t cmd_type;
++   _Atomic uint32_t count;
++   _Atomic uint64_t dispatch_ns;
++   _Atomic uint64_t lookup_ns;
++};
++
++struct npt_profile_lock_stats {
++   _Atomic uint64_t epochs;
++   _Atomic uint64_t wait_ns;
++   _Atomic uint64_t hold_ns;
++   _Atomic uint64_t max_wait_ns;
++};
++
++struct npt_profile_scope_frame {
++   uint8_t bucket;
++   uint64_t start_ns;
++   uint64_t child_ns;
++};
++
++struct npt_profile_lock_scope {
++   enum npt_profile_lock_id lock_id;
++   uint64_t hold_t0;
++   bool active;
++};
++
++/* Per-ring counters: written exclusively by the owning ring thread using
++ * plain relaxed stores (no RMW atomics or locks on the hot path) so the
++ * dump walker can snapshot concurrently without C11 data races. */
++struct npt_profile_ring {
++   struct list_head head;
++   _Atomic uint64_t ring_id;
++
++   _Atomic uint64_t dispatches;
++   _Atomic uint64_t dispatch_ns;
++   _Atomic uint64_t relax_ns;
++   _Atomic uint64_t relax_calls;
++   _Atomic uint64_t idle_waits;
++   _Atomic uint64_t idle_wait_ns;
++   _Atomic uint64_t read_bytes;
++
++   _Atomic uint64_t lookups;
++   _Atomic uint64_t lookup_ns;
++   _Atomic uint64_t lookup_misses;
++
++   _Atomic uint64_t buckets[NPT_PROFILE_BUCKET_COUNT];
++   _Atomic uint64_t total_idle_ns;
++   _Atomic uint64_t wall_ns;
++
++   struct npt_profile_lock_stats locks[NPT_PROFILE_LOCK_COUNT];
++   struct npt_profile_slot slots[NPT_PROFILE_NUM_SLOTS];
++
++   /* Ring-thread-private nesting state (never touched by dump walker). */
++   uint64_t wall_start_ns;
++   uint32_t scope_depth;
++   struct npt_profile_scope_frame scope_stack[NPT_PROFILE_MAX_SCOPE_DEPTH];
++};
++
++struct npt_profile_detached {
++   _Atomic uint64_t lookups;
++   _Atomic uint64_t lookup_ns;
++   _Atomic uint64_t lookup_misses;
++   struct npt_profile_lock_stats locks[NPT_PROFILE_LOCK_COUNT];
+ };
+ 
+ struct npt_profile {
+-   bool enabled;
++   _Atomic bool enabled;
+    uint64_t period_ns;
++   uint64_t init_ns;
+ 
+    mtx_t rings_mutex;
+    struct list_head rings;
+ 
+-   /* Process-global because object_mutex is shared across rings. */
+-   uint64_t lookups;
+-   uint64_t lookup_ns;
+-   uint64_t lookup_misses;
++   /* Guarded by rings_mutex: accumulates exiting rings on unregister so
++    * short-lived rings never lose counts. */
++   uint64_t retired_rings;
++   struct npt_profile_ring retired;
+ 
+-   struct npt_profile_slot slots[NPT_PROFILE_NUM_SLOTS];
++   /* Multi-writer atomic fallback for lookups and mutex acquisitions
++    * executed off a ring thread (context, async-create, and sync-queue
++    * threads). */
++   struct npt_profile_detached detached;
+ 
+-   uint64_t last_dump_ns;
++   _Atomic uint64_t last_dump_ns;
+ };
+ 
+ extern struct npt_profile npt_profile;
+@@ -65,6 +143,14 @@ void npt_profile_dump(const char *reason);
+ 
+ void npt_profile_register_ring(struct npt_ring *ring);
+ void npt_profile_unregister_ring(struct npt_ring *ring);
++void npt_profile_register_ring_state(struct npt_profile_ring *p, uint64_t ring_id);
++void npt_profile_unregister_ring_state(struct npt_profile_ring *p);
++
++void npt_profile_set_current_ring(struct npt_profile_ring *p);
++struct npt_profile_ring *npt_profile_current_ring(void);
++
++enum npt_profile_bucket npt_profile_classify_cmd(uint32_t cmd_type);
++const char *npt_profile_lock_name(enum npt_profile_lock_id lock_id);
+ 
+ /* Emit one NPT-Q-RETIRE line per fence the queue worker retires.
+  * poll_us is the wall-time spent in npt_wait_sync_fd; rc is its
+@@ -72,62 +158,301 @@ void npt_profile_unregister_ring(struct npt_ring *ring);
+ void npt_profile_log_q_retire(uint32_t ring_idx, uint64_t fence_id,
+                               int sync_fd, uint64_t poll_us, int rc);
+ 
++static inline uint64_t
++npt_prof_load_u64(const _Atomic uint64_t *p)
++{
++   return atomic_load_explicit((_Atomic uint64_t *)p, memory_order_relaxed);
++}
++
++static inline void
++npt_prof_store_u64(_Atomic uint64_t *p, uint64_t val)
++{
++   atomic_store_explicit(p, val, memory_order_relaxed);
++}
++
++/* Single-writer increment: compiles to plain load/add/store without RMW. */
++static inline void
++npt_prof_add_u64(_Atomic uint64_t *p, uint64_t delta)
++{
++   uint64_t v = atomic_load_explicit(p, memory_order_relaxed);
++   atomic_store_explicit(p, v + delta, memory_order_relaxed);
++}
++
++static inline void
++npt_prof_max_u64(_Atomic uint64_t *p, uint64_t val)
++{
++   uint64_t cur = atomic_load_explicit(p, memory_order_relaxed);
++   if (val > cur)
++      atomic_store_explicit(p, val, memory_order_relaxed);
++}
++
++static inline void
++npt_prof_atomic_max_u64(_Atomic uint64_t *p, uint64_t val)
++{
++   uint64_t cur = atomic_load_explicit(p, memory_order_relaxed);
++   while (val > cur &&
++          !atomic_compare_exchange_weak_explicit(
++             p, &cur, val, memory_order_relaxed, memory_order_relaxed)) {
++   }
++}
++
+ static inline bool
+ npt_profile_enabled(void)
+ {
+-   return npt_profile.enabled;
++   return unlikely(atomic_load_explicit(&npt_profile.enabled,
++                                        memory_order_relaxed));
+ }
+ 
+ static inline void
+-npt_profile_record_dispatch(struct npt_profile_ring *p, uint32_t cmd_type,
+-                            uint64_t dispatch_ns)
++npt_profile_set_ring_id(struct npt_profile_ring *p, uint64_t ring_id)
++{
++   if (p)
++      npt_prof_store_u64(&p->ring_id, ring_id);
++}
++
++static inline void
++npt_profile_ring_begin(struct npt_profile_ring *p)
++{
++   if (!npt_profile_enabled() || !p)
++      return;
++   if (p->wall_start_ns == 0)
++      p->wall_start_ns = npt_profile_now_ns();
++}
++
++static inline void
++npt_profile_scope_enter(struct npt_profile_ring *p, uint8_t bucket)
+ {
+-   if (!npt_profile.enabled)
++   if (!npt_profile_enabled() || !p)
+       return;
++   if (unlikely(p->scope_depth >= NPT_PROFILE_MAX_SCOPE_DEPTH))
++      return;
++   const uint64_t now = npt_profile_now_ns();
++   if (unlikely(p->wall_start_ns == 0))
++      p->wall_start_ns = now;
++   struct npt_profile_scope_frame *f = &p->scope_stack[p->scope_depth++];
++   f->bucket = bucket;
++   f->start_ns = now;
++   f->child_ns = 0;
++}
+ 
+-   p->dispatches++;
+-   p->dispatch_ns += dispatch_ns;
++static inline uint64_t
++npt_profile_scope_exit(struct npt_profile_ring *p)
++{
++   if (!npt_profile_enabled() || !p || unlikely(p->scope_depth == 0))
++      return 0;
++   const uint64_t now = npt_profile_now_ns();
++   struct npt_profile_scope_frame *f = &p->scope_stack[--p->scope_depth];
++   const uint64_t total_ns = now >= f->start_ns ? now - f->start_ns : 0;
++   const uint64_t excl_ns = total_ns > f->child_ns ? total_ns - f->child_ns : 0;
++
++   if (f->bucket < NPT_PROFILE_BUCKET_COUNT) {
++      npt_prof_add_u64(&p->buckets[f->bucket], excl_ns);
++   } else if (f->bucket == NPT_PROFILE_BUCKET_IDLE_WAIT) {
++      npt_prof_add_u64(&p->total_idle_ns, excl_ns);
++   }
++
++   if (p->scope_depth > 0) {
++      p->scope_stack[p->scope_depth - 1].child_ns += total_ns;
++   } else if (p->wall_start_ns != 0 && now >= p->wall_start_ns) {
++      npt_prof_store_u64(&p->wall_ns, now - p->wall_start_ns);
++   }
++   return total_ns;
++}
+ 
++static inline void
++npt_profile_record_lock_acquired(struct npt_profile_ring *p,
++                                 enum npt_profile_lock_id lock_id,
++                                 uint64_t wait_ns,
++                                 uint64_t acquired_ns)
++{
++   if (unlikely(lock_id >= NPT_PROFILE_LOCK_COUNT))
++      return;
++   if (p) {
++      struct npt_profile_lock_stats *ls = &p->locks[lock_id];
++      npt_prof_add_u64(&ls->epochs, 1);
++      npt_prof_add_u64(&ls->wait_ns, wait_ns);
++      npt_prof_max_u64(&ls->max_wait_ns, wait_ns);
++
++      npt_prof_add_u64(&p->buckets[NPT_PROFILE_BUCKET_LOCK_WAIT], wait_ns);
++      if (p->scope_depth > 0) {
++         p->scope_stack[p->scope_depth - 1].child_ns += wait_ns;
++      } else if (p->wall_start_ns != 0 && acquired_ns >= p->wall_start_ns) {
++         npt_prof_store_u64(&p->wall_ns, acquired_ns - p->wall_start_ns);
++      }
++   } else {
++      struct npt_profile_lock_stats *ls = &npt_profile.detached.locks[lock_id];
++      atomic_fetch_add_explicit(&ls->epochs, 1, memory_order_relaxed);
++      atomic_fetch_add_explicit(&ls->wait_ns, wait_ns, memory_order_relaxed);
++      npt_prof_atomic_max_u64(&ls->max_wait_ns, wait_ns);
++   }
++}
++
++static inline void
++npt_profile_record_lock_hold(struct npt_profile_ring *p,
++                             enum npt_profile_lock_id lock_id,
++                             uint64_t hold_ns)
++{
++   if (unlikely(lock_id >= NPT_PROFILE_LOCK_COUNT))
++      return;
++   if (p) {
++      npt_prof_add_u64(&p->locks[lock_id].hold_ns, hold_ns);
++   } else {
++      atomic_fetch_add_explicit(&npt_profile.detached.locks[lock_id].hold_ns,
++                                hold_ns, memory_order_relaxed);
++   }
++}
++
++static inline void
++npt_profile_mtx_lock_ring(struct npt_profile_ring *p, mtx_t *mtx,
++                          enum npt_profile_lock_id lock_id,
++                          struct npt_profile_lock_scope *scope)
++{
++   if (!npt_profile_enabled()) {
++      scope->active = false;
++      mtx_lock(mtx);
++      return;
++   }
++   const uint64_t t0 = npt_profile_now_ns();
++   mtx_lock(mtx);
++   const uint64_t t1 = npt_profile_now_ns();
++   const uint64_t wait_ns = t1 >= t0 ? t1 - t0 : 0;
++   npt_profile_record_lock_acquired(p, lock_id, wait_ns, t1);
++   scope->lock_id = lock_id;
++   scope->hold_t0 = t1;
++   scope->active = true;
++}
++
++static inline void
++npt_profile_mtx_unlock_ring(struct npt_profile_ring *p, mtx_t *mtx,
++                            struct npt_profile_lock_scope *scope)
++{
++   if (unlikely(scope->active)) {
++      const uint64_t now = npt_profile_now_ns();
++      const uint64_t hold_ns = now >= scope->hold_t0 ? now - scope->hold_t0 : 0;
++      scope->active = false;
++      mtx_unlock(mtx);
++      npt_profile_record_lock_hold(p, scope->lock_id, hold_ns);
++      return;
++   }
++   mtx_unlock(mtx);
++}
++
++static inline void
++npt_profile_mtx_pause_hold_ring(struct npt_profile_ring *p,
++                                struct npt_profile_lock_scope *scope)
++{
++   if (unlikely(scope->active)) {
++      const uint64_t now = npt_profile_now_ns();
++      const uint64_t hold_ns = now >= scope->hold_t0 ? now - scope->hold_t0 : 0;
++      npt_profile_record_lock_hold(p, scope->lock_id, hold_ns);
++      scope->hold_t0 = now;
++   }
++}
++
++static inline void
++npt_profile_mtx_resume_hold_ring(struct npt_profile_lock_scope *scope)
++{
++   if (unlikely(scope->active))
++      scope->hold_t0 = npt_profile_now_ns();
++}
++
++static inline void
++npt_profile_mtx_lock(mtx_t *mtx, enum npt_profile_lock_id lock_id,
++                     struct npt_profile_lock_scope *scope)
++{
++   if (!npt_profile_enabled()) {
++      scope->active = false;
++      mtx_lock(mtx);
++      return;
++   }
++   npt_profile_mtx_lock_ring(npt_profile_current_ring(), mtx, lock_id, scope);
++}
++
++static inline void
++npt_profile_mtx_unlock(mtx_t *mtx, struct npt_profile_lock_scope *scope)
++{
++   if (unlikely(scope->active)) {
++      npt_profile_mtx_unlock_ring(npt_profile_current_ring(), mtx, scope);
++      return;
++   }
++   mtx_unlock(mtx);
++}
++
++static inline uint32_t
++npt_profile_hash_cmd(uint32_t cmd_type)
++{
+    uint32_t h = cmd_type;
+    h = (h ^ (h >> 16)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13)) * 0xc2b2ae35u;
+-   h = (h ^ (h >> 16)) & (NPT_PROFILE_NUM_SLOTS - 1u);
++   return (h ^ (h >> 16)) & (NPT_PROFILE_NUM_SLOTS - 1u);
++}
++
++static inline void
++npt_profile_record_dispatch(struct npt_profile_ring *p, uint32_t cmd_type,
++                            uint64_t dispatch_ns)
++{
++   if (!npt_profile_enabled() || !p)
++      return;
++
++   npt_prof_add_u64(&p->dispatches, 1);
++   npt_prof_add_u64(&p->dispatch_ns, dispatch_ns);
++
++   const uint32_t h = npt_profile_hash_cmd(cmd_type);
+    for (uint32_t i = 0; i < NPT_PROFILE_NUM_SLOTS; i++) {
+-      uint32_t idx = (h + i) & (NPT_PROFILE_NUM_SLOTS - 1u);
+-      struct npt_profile_slot *s = &npt_profile.slots[idx];
+-      if (s->cmd_type == 0 || s->cmd_type == cmd_type) {
+-         s->cmd_type = cmd_type;
+-         s->count++;
+-         s->dispatch_ns += dispatch_ns;
++      const uint32_t idx = (h + i) & (NPT_PROFILE_NUM_SLOTS - 1u);
++      struct npt_profile_slot *s = &p->slots[idx];
++      const uint32_t existing =
++         atomic_load_explicit(&s->cmd_type, memory_order_relaxed);
++      if (existing == 0 || existing == cmd_type) {
++         const uint32_t c =
++            atomic_load_explicit(&s->count, memory_order_relaxed);
++         atomic_store_explicit(&s->count, c + 1u, memory_order_relaxed);
++         npt_prof_add_u64(&s->dispatch_ns, dispatch_ns);
++         if (existing == 0)
++            atomic_store_explicit(&s->cmd_type, cmd_type, memory_order_release);
+          return;
+       }
+    }
+ }
+ 
+ static inline void
+-npt_profile_record_lookup(uint64_t lookup_ns, bool miss, uint32_t cmd_type)
++npt_profile_record_lookup(struct npt_profile_ring *p, uint64_t lookup_ns,
++                          bool miss, uint32_t cmd_type)
+ {
+-   if (!npt_profile.enabled)
++   if (!npt_profile_enabled())
+       return;
+-   npt_profile.lookups++;
+-   npt_profile.lookup_ns += lookup_ns;
++   if (!p)
++      p = npt_profile_current_ring();
++
++   if (!p) {
++      atomic_fetch_add_explicit(&npt_profile.detached.lookups, 1,
++                                memory_order_relaxed);
++      atomic_fetch_add_explicit(&npt_profile.detached.lookup_ns, lookup_ns,
++                                memory_order_relaxed);
++      if (miss)
++         atomic_fetch_add_explicit(&npt_profile.detached.lookup_misses, 1,
++                                   memory_order_relaxed);
++      return;
++   }
++
++   npt_prof_add_u64(&p->lookups, 1);
++   npt_prof_add_u64(&p->lookup_ns, lookup_ns);
+    if (miss)
+-      npt_profile.lookup_misses++;
++      npt_prof_add_u64(&p->lookup_misses, 1);
+ 
+    if (!cmd_type)
+       return;
+-   uint32_t h = cmd_type;
+-   h = (h ^ (h >> 16)) * 0x85ebca6bu;
+-   h = (h ^ (h >> 13)) * 0xc2b2ae35u;
+-   h = (h ^ (h >> 16)) & (NPT_PROFILE_NUM_SLOTS - 1u);
++   const uint32_t h = npt_profile_hash_cmd(cmd_type);
+    for (uint32_t i = 0; i < NPT_PROFILE_NUM_SLOTS; i++) {
+-      uint32_t idx = (h + i) & (NPT_PROFILE_NUM_SLOTS - 1u);
+-      struct npt_profile_slot *s = &npt_profile.slots[idx];
+-      if (s->cmd_type == cmd_type) {
+-         s->lookup_ns += lookup_ns;
++      const uint32_t idx = (h + i) & (NPT_PROFILE_NUM_SLOTS - 1u);
++      struct npt_profile_slot *s = &p->slots[idx];
++      const uint32_t existing =
++         atomic_load_explicit(&s->cmd_type, memory_order_relaxed);
++      if (existing == cmd_type) {
++         npt_prof_add_u64(&s->lookup_ns, lookup_ns);
+          return;
+       }
+-      if (s->cmd_type == 0)
++      if (existing == 0)
+          return;
+    }
+ }
+@@ -135,39 +460,44 @@ npt_profile_record_lookup(uint64_t lookup_ns, bool miss, uint32_t cmd_type)
+ static inline void
+ npt_profile_record_relax(struct npt_profile_ring *p, uint64_t relax_ns)
+ {
+-   if (!npt_profile.enabled)
++   if (!npt_profile_enabled() || !p)
+       return;
+-   p->relax_ns += relax_ns;
+-   p->relax_calls++;
++   npt_prof_add_u64(&p->relax_ns, relax_ns);
++   npt_prof_add_u64(&p->relax_calls, 1);
+ }
+ 
+ static inline void
+ npt_profile_record_idle_wait(struct npt_profile_ring *p, uint64_t wait_ns)
+ {
+-   if (!npt_profile.enabled)
++   if (!npt_profile_enabled() || !p)
+       return;
+-   p->idle_waits++;
+-   p->idle_wait_ns += wait_ns;
++   npt_prof_add_u64(&p->idle_waits, 1);
++   npt_prof_add_u64(&p->idle_wait_ns, wait_ns);
+ }
+ 
+ static inline void
+ npt_profile_record_read(struct npt_profile_ring *p, uint32_t bytes)
+ {
+-   if (npt_profile.enabled)
+-      p->read_bytes += bytes;
++   if (npt_profile_enabled() && p)
++      npt_prof_add_u64(&p->read_bytes, bytes);
+ }
+ 
+ static inline void
+ npt_profile_maybe_dump(struct npt_profile_ring *p)
+ {
+-   if (!npt_profile.enabled)
++   if (!npt_profile_enabled() || !p)
+       return;
+-   if (likely(p->dispatches & 0xFFFu))
++   if (likely(npt_prof_load_u64(&p->dispatches) & 0xFFFu))
+       return;
+-   uint64_t now = npt_profile_now_ns();
+-   if (now - npt_profile.last_dump_ns >= npt_profile.period_ns) {
+-      npt_profile.last_dump_ns = now;
+-      npt_profile_dump("periodic");
++   const uint64_t now = npt_profile_now_ns();
++   uint64_t last = atomic_load_explicit(&npt_profile.last_dump_ns,
++                                        memory_order_relaxed);
++   if (now > last && now - last >= npt_profile.period_ns) {
++      if (atomic_compare_exchange_strong_explicit(
++             &npt_profile.last_dump_ns, &last, now,
++             memory_order_acq_rel, memory_order_relaxed)) {
++         npt_profile_dump("periodic");
++      }
+    }
+ }
+ 
+diff --git a/src/neptune/npt_queue.c b/src/neptune/npt_queue.c
+index 6ff6798..4f2d823 100644
+--- a/src/neptune/npt_queue.c
++++ b/src/neptune/npt_queue.c
+@@ -127,10 +127,12 @@ npt_queue_sync_submit(struct npt_queue *queue,
+    }
+ 
+    /* Append to the queue's sync list and wake the worker. */
+-   mtx_lock(&queue->sync_thread.mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&queue->sync_thread.mutex,
++                        NPT_PROFILE_LOCK_SYNC_QUEUE, &ls);
+    list_addtail(&sync->head, &queue->sync_thread.syncs);
+    cnd_signal(&queue->sync_thread.cond);
+-   mtx_unlock(&queue->sync_thread.mutex);
++   npt_profile_mtx_unlock(&queue->sync_thread.mutex, &ls);
+ 
+    return true;
+ }
+@@ -195,10 +197,15 @@ npt_queue_thread(void *arg)
+    const int kGatePollTimeoutMs = 250;
+    const int kGateFastPollMs = 2;
+ 
+-   mtx_lock(&queue->sync_thread.mutex);
++   struct npt_profile_lock_scope q_ls;
++   npt_profile_mtx_lock(&queue->sync_thread.mutex,
++                        NPT_PROFILE_LOCK_SYNC_QUEUE, &q_ls);
+    while (true) {
+-      while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join)
++      while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join) {
++         npt_profile_mtx_pause_hold_ring(NULL, &q_ls);
+          cnd_wait(&queue->sync_thread.cond, &queue->sync_thread.mutex);
++         npt_profile_mtx_resume_hold_ring(&q_ls);
++      }
+ 
+       if (queue->sync_thread.join)
+          break;
+@@ -206,7 +213,7 @@ npt_queue_thread(void *arg)
+       struct npt_queue_sync *sync =
+          list_first_entry(&queue->sync_thread.syncs, struct npt_queue_sync, head);
+ 
+-      mtx_unlock(&queue->sync_thread.mutex);
++      npt_profile_mtx_unlock(&queue->sync_thread.mutex, &q_ls);
+ 
+       struct timespec t0, t1;
+       const bool trace = NPT_DEBUG(FENCE_TRACE);
+@@ -223,7 +230,8 @@ npt_queue_thread(void *arg)
+           * full period while the value sits complete. */
+          if (npt_d3d12_gate_reached(sync->check_fence, sync->check_value)) {
+             npt_queue_drain_wakeups(sync->sync_fd);
+-            mtx_lock(&queue->sync_thread.mutex);
++            npt_profile_mtx_lock(&queue->sync_thread.mutex,
++                                 NPT_PROFILE_LOCK_SYNC_QUEUE, &q_ls);
+             goto retire;
+          }
+ 
+@@ -237,7 +245,8 @@ npt_queue_thread(void *arg)
+                                             sync->check_value);
+          }
+ 
+-         mtx_lock(&queue->sync_thread.mutex);
++         npt_profile_mtx_lock(&queue->sync_thread.mutex,
++                              NPT_PROFILE_LOCK_SYNC_QUEUE, &q_ls);
+          if (stale) {
+             /* A fire arrived but the value is not ours: this gate's own
+              * fire may already have been drained by an earlier one and
+@@ -265,7 +274,8 @@ npt_queue_thread(void *arg)
+       if (rc > 0)
+          npt_queue_drain_wakeups(sync->sync_fd);
+ 
+-      mtx_lock(&queue->sync_thread.mutex);
++      npt_profile_mtx_lock(&queue->sync_thread.mutex,
++                           NPT_PROFILE_LOCK_SYNC_QUEUE, &q_ls);
+ 
+       if (rc == 0) {
+          /* Poll timeout: keep waiting until the device-lost budget is
+@@ -291,7 +301,7 @@ retire:;
+       list_del(&sync->head);
+       npt_queue_sync_retire(queue, sync);
+    }
+-   mtx_unlock(&queue->sync_thread.mutex);
++   npt_profile_mtx_unlock(&queue->sync_thread.mutex, &q_ls);
+ 
+    return 0;
+ }
 diff --git a/src/neptune/npt_renderer.c b/src/neptune/npt_renderer.c
-index b7ff91f..893a6dc 100644
+index b7ff91f..35b895b 100644
 --- a/src/neptune/npt_renderer.c
 +++ b/src/neptune/npt_renderer.c
 @@ -47,7 +47,7 @@ npt_capset_probe_d3d12(void)
@@ -545,11 +2313,26 @@ index b7ff91f..893a6dc 100644
     /* Every D3D12 backend takes DXBC.  DXIL is claimed only for a backend
      * the UMD's DXIL path is validated on, which no Linux backend is, and
      * nothing a backend reports can stand in for that validation.
+@@ -171,6 +181,8 @@ npt_renderer_fini(void)
+       npt_context_destroy(ctx);
+    }
+ 
++   npt_profile_dump("fini");
++
+    npt_library_fini(&npt_state.library);
+ 
+    npt_state.cbs = NULL;
 diff --git a/src/neptune/npt_resource.c b/src/neptune/npt_resource.c
-index 50d6624..df4d89d 100644
+index 50d6624..faf0d41 100644
 --- a/src/neptune/npt_resource.c
 +++ b/src/neptune/npt_resource.c
-@@ -24,11 +24,54 @@
+@@ -19,16 +19,60 @@
+ #include "npt_context.h"
+ #include "npt_hostmem.h"
+ #include "npt_library.h"
++#include "npt_profile.h"
+ #include "neptune-protocol/npt_protocol_transport.h"
+ 
  #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
  #include "neptune-protocol/npt_protocol_host_id3d12resource.h"
  
@@ -605,7 +2388,7 @@ index 50d6624..df4d89d 100644
                      bool has_box,
                      uint32_t box_left, uint32_t box_top, uint32_t box_front,
                      uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
-@@ -102,18 +145,18 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+@@ -102,18 +146,18 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
     }
  
     if (context_id) {
@@ -632,7 +2415,7 @@ index 50d6624..df4d89d 100644
        return;
     }
  
-@@ -140,12 +183,9 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+@@ -140,12 +184,9 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
        return;
     }
  
@@ -648,6 +2431,28 @@ index 50d6624..df4d89d 100644
  
     npt_com_release(imm_ctx);
     npt_com_release(device);
+@@ -313,12 +354,21 @@ npt_resource_map_pinned(struct npt_context *ctx,
+ 
+       /* May block on GPU sync; the guest's spin on the ring head
+        * propagates the stall. */
++      const bool sync_map =
++         (access_flags & NPT_MAP_ACCESS_READ) ||
++         !(access_flags & (NPT_MAP_ACCESS_DISCARD | NPT_MAP_ACCESS_NO_OVERWRITE));
++      struct npt_profile_ring *prof =
++         sync_map && npt_profile_enabled() ? npt_profile_current_ring() : NULL;
++      if (prof)
++         npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_METAL_GPU_WAIT);
+       PFN_ID3D11DeviceContext_Map map_fn =
+          NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_Map,
+                            npt_com_vtable(imm_ctx),
+                            NPT_VTBL_ID3D11DeviceContext_Map);
+       hr = map_fn(imm_ctx, resource, subresource,
+                   d3d11_map_type, api_map_flags, &mapped);
++      if (prof)
++         npt_profile_scope_exit(prof);
+ 
+       /* A DO_NOT_WAIT Map that finds the resource busy must still make
+        * progress: neither backend commits the pending work behind it, so
 diff --git a/src/neptune/npt_resource.h b/src/neptune/npt_resource.h
 index 7284986..2fe7888 100644
 --- a/src/neptune/npt_resource.h
@@ -661,6 +2466,361 @@ index 7284986..2fe7888 100644
                      bool has_box,
                      uint32_t box_left, uint32_t box_top, uint32_t box_front,
                      uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index 0f56d73..785d191 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -228,23 +228,29 @@ npt_ring_store_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
+     * wait_virtqueue_seqno waiter share this mutex/cond and test
+     * different predicates, so a single wake could land on a waiter that
+     * just sleeps again and swallow it. */
+-   mtx_lock(&ring->mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ring->mutex, NPT_PROFILE_LOCK_RING, &ls);
+    if (seqno > ring->virtqueue_seqno)
+       ring->virtqueue_seqno = seqno;
+    cnd_broadcast(&ring->cond);
+-   mtx_unlock(&ring->mutex);
++   npt_profile_mtx_unlock(&ring->mutex, &ls);
+ }
+ 
+ bool
+ npt_ring_wait_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
+ {
+    bool ok = true;
+-   mtx_lock(&ring->mutex);
++   struct npt_profile_ring *prof = npt_profile_current_ring();
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock_ring(prof, &ring->mutex, NPT_PROFILE_LOCK_RING, &ls);
+    while (ok && ring->started && !ring->context->cs_fatal_error &&
+-          ring->virtqueue_seqno < seqno)
++          ring->virtqueue_seqno < seqno) {
++      npt_profile_mtx_pause_hold_ring(prof, &ls);
+       ok = cnd_wait(&ring->cond, &ring->mutex) == thrd_success;
++      npt_profile_mtx_resume_hold_ring(&ls);
++   }
+    const bool stopped = !ring->started || ring->context->cs_fatal_error;
+-   mtx_unlock(&ring->mutex);
++   npt_profile_mtx_unlock_ring(prof, &ring->mutex, &ls);
+ 
+    return ok && !stopped;
+ }
+@@ -324,24 +330,39 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+       /* Peek for per-method attribution; the dispatcher peeks again. */
+       uint32_t cmd_type = 0;
+       uint64_t t0 = 0;
++      bool sub_scope = false;
+       if (prof_enabled) {
++         npt_profile_scope_enter(&ring->profile, NPT_PROFILE_BUCKET_RPC_DECODE);
+          struct npt_command_header peek;
+          npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
+          cmd_type = peek.cmd_type;
+-         t0 = npt_profile_now_ns();
++         const enum npt_profile_bucket cmd_bucket =
++            npt_profile_classify_cmd(cmd_type);
++         if (cmd_bucket != NPT_PROFILE_BUCKET_RPC_DECODE) {
++            npt_profile_scope_enter(&ring->profile, (uint8_t)cmd_bucket);
++            sub_scope = true;
++         } else {
++            t0 = npt_profile_now_ns();
++         }
+       }
+ 
+       if (!npt_context_dispatch_one_command(ring->context, &ring->dispatch,
+                                             dec, &ring->encoder)) {
++         if (prof_enabled) {
++            if (sub_scope)
++               npt_profile_scope_exit(&ring->profile);
++            npt_profile_scope_exit(&ring->profile);
++         }
+          npt_log("ring_submit_cmd: dispatch failed");
+          npt_cs_decoder_reset(dec);
+          return false;
+       }
+ 
+       if (prof_enabled) {
+-         const uint64_t dispatch_ns = npt_profile_now_ns() - t0;
++         const uint64_t dispatch_ns =
++            sub_scope ? npt_profile_scope_exit(&ring->profile)
++                      : (npt_profile_now_ns() - t0);
+          npt_profile_record_dispatch(&ring->profile, cmd_type, dispatch_ns);
+-         npt_profile_maybe_dump(&ring->profile);
+       }
+ 
+       /* Publish head mid-stream so the producer can refill space. */
+@@ -374,6 +395,11 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+        * single-threaded; the poll rate-limits itself and early-outs when
+        * nothing is pending. */
+       npt_feedback_poll(ring->context, &ring->feedback_poll_skip);
++
++      if (prof_enabled) {
++         npt_profile_scope_exit(&ring->profile);
++         npt_profile_maybe_dump(&ring->profile);
++      }
+    }
+ 
+    npt_cs_decoder_reset(dec);
+@@ -390,6 +416,8 @@ npt_ring_thread(void *arg)
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "npt-ring-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
+    npt_ring_thread_current = ring;
++   npt_profile_set_current_ring(&ring->profile);
++   npt_profile_ring_begin(&ring->profile);
+ 
+ #if defined(__APPLE__)
+    /* Darwin has no per-thread nice: setpriority(PRIO_PROCESS, 0, ...)
+@@ -457,8 +485,9 @@ npt_ring_thread(void *arg)
+       bool notified = false;
+       bool parked_empty = false;
+       if (idle_timed && npt_ring_now() >= idle_since + ring->idle_timeout) {
+-         const uint64_t idle_t0 =
+-            npt_profile_enabled() ? npt_profile_now_ns() : 0;
++         const bool prof = npt_profile_enabled();
++         if (prof)
++            npt_profile_scope_enter(&ring->profile, NPT_PROFILE_BUCKET_RPC_DECODE);
+ 
+          /* Clearing the flags, reading the tail and entering the wait
+           * all happen under ring->mutex -- the lock the notify helpers
+@@ -466,7 +495,9 @@ npt_ring_thread(void *arg)
+           * mid-decision unmissable: it either lands before the clear and
+           * is seen here, or it blocks on the mutex until this thread is
+           * inside the wait, where the broadcast reaches it. */
+-         mtx_lock(&ring->mutex);
++         struct npt_profile_lock_scope ring_ls;
++         npt_profile_mtx_lock_ring(&ring->profile, &ring->mutex,
++                                   NPT_PROFILE_LOCK_RING, &ring_ls);
+          ring->pending_notify = false;
+          /* A poll is owed if an entry is on the pending list or one was
+           * armed off this thread since the last look. */
+@@ -484,6 +515,11 @@ npt_ring_thread(void *arg)
+          npt_ring_set_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
+          const bool wait = ring->buffer.cur == npt_ring_load_tail(ring);
+          if (wait && ring->started) {
++            if (prof) {
++               npt_profile_mtx_pause_hold_ring(&ring->profile, &ring_ls);
++               npt_profile_scope_enter(&ring->profile,
++                                       NPT_PROFILE_BUCKET_IDLE_WAIT);
++            }
+             if (poll_owed) {
+                /* Sleep straight to the next poll deadline instead of
+                 * spending the yield/10us relax ramp to get there. */
+@@ -501,6 +537,11 @@ npt_ring_thread(void *arg)
+                   ring->park_ns = NPT_RING_PARK_MIN_NS;
+                }
+             }
++            if (prof) {
++               const uint64_t wait_ns = npt_profile_scope_exit(&ring->profile);
++               npt_profile_record_idle_wait(&ring->profile, wait_ns);
++               npt_profile_mtx_resume_hold_ring(&ring_ls);
++            }
+          }
+          npt_ring_unset_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
+          /* Only a guest doorbell puts the thread back on the hot path.
+@@ -509,11 +550,10 @@ npt_ring_thread(void *arg)
+           * wait exists to avoid -- so read the doorbell flag rather than
+           * the wait's return code, which cannot tell them apart. */
+          notified = ring->pending_notify;
+-         mtx_unlock(&ring->mutex);
++         npt_profile_mtx_unlock_ring(&ring->profile, &ring->mutex, &ring_ls);
+ 
+-         if (wait && npt_profile_enabled())
+-            npt_profile_record_idle_wait(&ring->profile,
+-                                         npt_profile_now_ns() - idle_t0);
++         if (prof)
++            npt_profile_scope_exit(&ring->profile);
+ 
+          if (!ring->started)
+             break;
+@@ -534,7 +574,9 @@ npt_ring_thread(void *arg)
+          }
+ 
+          const uint32_t ring_head = ring->buffer.cur;
++         npt_profile_scope_enter(&ring->profile, NPT_PROFILE_BUCKET_RPC_DECODE);
+          npt_ring_read_buffer(ring, ring->cmd, cmd_size);
++         npt_profile_scope_exit(&ring->profile);
+ 
+          if (!npt_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head)) {
+             ret = -EINVAL;
+@@ -544,6 +586,10 @@ npt_ring_thread(void *arg)
+          relax_iter = 0;
+          idle_timed = false;
+       } else {
++         const bool prof = npt_profile_enabled();
++         if (prof)
++            npt_profile_scope_enter(&ring->profile, NPT_PROFILE_BUCKET_RPC_DECODE);
++
+          if (!idle_timed && relax_iter + 1 >= NPT_RING_RELAX_SLEEP_ITER) {
+             idle_since = npt_ring_now();
+             idle_timed = true;
+@@ -556,6 +602,8 @@ npt_ring_thread(void *arg)
+                                              &wait_ring_seqno)) {
+             const uint32_t ring_tail = npt_ring_load_tail(ring);
+             if (unlikely(!npt_seqno_ge(ring_tail, wait_ring_seqno))) {
++               if (prof)
++                  npt_profile_scope_exit(&ring->profile);
+                npt_log("%s: ring seqno(%u) unable to reach wait seqno(%u)",
+                        __func__, ring_tail, wait_ring_seqno);
+                ret = -EINVAL;
+@@ -582,15 +630,20 @@ npt_ring_thread(void *arg)
+ 
+          /* Straight back into the park after an empty one: the relax
+           * nanosleep cannot be cut short by a doorbell. */
+-         if (parked_empty)
++         if (parked_empty) {
++            if (prof)
++               npt_profile_scope_exit(&ring->profile);
+             continue;
++         }
+ 
+-         const uint64_t relax_t0 =
+-            npt_profile_enabled() ? npt_profile_now_ns() : 0;
++         if (prof)
++            npt_profile_scope_enter(&ring->profile, NPT_PROFILE_BUCKET_IDLE_WAIT);
+          npt_ring_relax(&relax_iter);
+-         if (npt_profile_enabled())
+-            npt_profile_record_relax(&ring->profile,
+-                                     npt_profile_now_ns() - relax_t0);
++         if (prof) {
++            const uint64_t relax_ns = npt_profile_scope_exit(&ring->profile);
++            npt_profile_record_relax(&ring->profile, relax_ns);
++            npt_profile_scope_exit(&ring->profile);
++         }
+       }
+    }
+ 
+@@ -599,6 +652,8 @@ npt_ring_thread(void *arg)
+       npt_context_on_ring_fatal(ring->context);
+    }
+ 
++   npt_profile_set_current_ring(NULL);
++   npt_ring_thread_current = NULL;
+    return ret;
+ }
+ 
+@@ -642,27 +697,30 @@ npt_ring_stop(struct npt_ring *ring)
+ void
+ npt_ring_notify(struct npt_ring *ring)
+ {
+-   mtx_lock(&ring->mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ring->mutex, NPT_PROFILE_LOCK_RING, &ls);
+    ring->pending_notify = true;
+    cnd_broadcast(&ring->cond);
+-   mtx_unlock(&ring->mutex);
++   npt_profile_mtx_unlock(&ring->mutex, &ls);
+ }
+ 
+ void
+ npt_ring_notify_feedback(struct npt_ring *ring)
+ {
+-   mtx_lock(&ring->mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ring->mutex, NPT_PROFILE_LOCK_RING, &ls);
+    ring->feedback_notify = true;
+    cnd_broadcast(&ring->cond);
+-   mtx_unlock(&ring->mutex);
++   npt_profile_mtx_unlock(&ring->mutex, &ls);
+ }
+ 
+ void
+ npt_ring_wake(struct npt_ring *ring)
+ {
+-   mtx_lock(&ring->mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ring->mutex, NPT_PROFILE_LOCK_RING, &ls);
+    cnd_broadcast(&ring->cond);
+-   mtx_unlock(&ring->mutex);
++   npt_profile_mtx_unlock(&ring->mutex, &ls);
+ }
+ 
+ static void
+@@ -680,15 +738,19 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+    /* Register as a waiter under the list lock: destroy_by_id drops a
+     * ring only once it sees no waiters under that same lock, so from
+     * here until the decrement the target cannot go away. */
+-   mtx_lock(&ctx->ring_mutex);
++   struct npt_profile_lock_scope ctx_ls;
++   npt_profile_mtx_lock_ring(&self->profile, &ctx->ring_mutex,
++                             NPT_PROFILE_LOCK_CTX_RING, &ctx_ls);
+    struct npt_ring *target = npt_ring_lookup_wait_locked(ctx, target_id);
+    if (target)
+       atomic_fetch_add_explicit(&target->peer_pins, 1, memory_order_relaxed);
+-   mtx_unlock(&ctx->ring_mutex);
++   npt_profile_mtx_unlock_ring(&self->profile, &ctx->ring_mutex, &ctx_ls);
+    if (!target)
+       return;
+ 
+-   mtx_lock(&target->mutex);
++   struct npt_profile_lock_scope tgt_ls;
++   npt_profile_mtx_lock_ring(&self->profile, &target->mutex,
++                             NPT_PROFILE_LOCK_RING, &tgt_ls);
+    struct npt_ring_peer_wait wait = { .seqno = seqno };
+    list_addtail(&wait.head, &target->peer_waits);
+    npt_ring_update_peer_wake_at(target);
+@@ -702,7 +764,9 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+    atomic_thread_fence(memory_order_seq_cst);
+    while (!npt_seqno_ge(npt_ring_load_head(target), seqno) &&
+           target->started && self->started && !ctx->cs_fatal_error) {
++      npt_profile_mtx_pause_hold_ring(&self->profile, &tgt_ls);
+       npt_ring_cond_wait_ns(target, 10ull * 1000 * 1000);
++      npt_profile_mtx_resume_hold_ring(&tgt_ls);
+       const uint64_t now = npt_ring_now();
+       if (now >= next_report) {
+          npt_log("wait_peer: ring %" PRIu64 " has waited %" PRIu64
+@@ -715,7 +779,7 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+    list_del(&wait.head);
+    npt_ring_update_peer_wake_at(target);
+    atomic_fetch_sub_explicit(&target->peer_waiters, 1, memory_order_relaxed);
+-   mtx_unlock(&target->mutex);
++   npt_profile_mtx_unlock_ring(&self->profile, &target->mutex, &tgt_ls);
+    atomic_fetch_sub_explicit(&target->peer_pins, 1, memory_order_release);
+ }
+ 
+@@ -859,7 +923,8 @@ npt_ring_validate_layout(const struct npt_ring_layout *layout)
+ struct npt_ring *
+ npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id)
+ {
+-   mtx_lock(&ctx->ring_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->ring_mutex, NPT_PROFILE_LOCK_CTX_RING, &ls);
+    struct npt_ring *ring = NULL;
+    list_for_each_entry(struct npt_ring, r, &ctx->rings, head) {
+       if (r->id == ring_id) {
+@@ -867,7 +932,7 @@ npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id)
+          break;
+       }
+    }
+-   mtx_unlock(&ctx->ring_mutex);
++   npt_profile_mtx_unlock(&ctx->ring_mutex, &ls);
+    return ring;
+ }
+ 
+@@ -954,13 +1019,15 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
+    }
+ 
+    ring->id = cmd->ring_id;
++   npt_profile_set_ring_id(&ring->profile, cmd->ring_id);
+ 
+    /* Arm the ring as monitored and stamp a first heartbeat before
+     * publishing it to ctx->rings, under the same lock the monitor thread
+     * scans.  The guest watchdog only judges a counter it has seen move
+     * off zero, so a ring is covered from creation rather than from the
+     * monitor's first tick one report period later. */
+-   mtx_lock(&ctx->ring_mutex);
++   struct npt_profile_lock_scope ls;
++   npt_profile_mtx_lock(&ctx->ring_mutex, NPT_PROFILE_LOCK_CTX_RING, &ls);
+    if (cmd->monitor_report_period_us) {
+       ring->monitor = true;
+       npt_ring_heartbeat(ring);
+@@ -969,7 +1036,7 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
+       atomic_store_explicit(&ctx->multi_ring, true, memory_order_release);
+    list_addtail(&ring->head, &ctx->rings);
+    cnd_broadcast(&ctx->ring_cond);
+-   mtx_unlock(&ctx->ring_mutex);
++   npt_profile_mtx_unlock(&ctx->ring_mutex, &ls);
+ 
+    if (cmd->monitor_report_period_us &&
+        !npt_context_ring_monitor_init(ctx, cmd->monitor_report_period_us)) {
 diff --git a/src/neptune/npt_shared.c b/src/neptune/npt_shared.c
 index d185cb3..84385de 100644
 --- a/src/neptune/npt_shared.c
@@ -1300,3 +3460,649 @@ index 814eb7e..fa2bf90 100644
  #endif
  
     uint64_t size;
+diff --git a/tests/test_neptune_profile.c b/tests/test_neptune_profile.c
+new file mode 100644
+index 0000000..b1ce501
+--- /dev/null
++++ b/tests/test_neptune_profile.c
+@@ -0,0 +1,640 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * Multi-threaded ThreadSanitizer / ASan+UBSan stress test and accounting
++ * conservation test for Neptune host profiling (npt_profile.{h,c}).
++ */
++
++#include <assert.h>
++#include <inttypes.h>
++#include <stdarg.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#include "npt_common.h"
++#include "npt_profile.h"
++#include "npt_ring.h"
++#include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_transport.h"
++
++/* Globals normally supplied by npt_common.c. */
++uint32_t npt_debug_flags = 0;
++uint32_t npt_profile_period_ms = 1000;
++
++#define TEST_COM_CMD(iface, method) \
++   ((255u << 24) | (((uint32_t)(iface) & 0xFFFFu) << 8) | ((uint32_t)(method) & 0xFFu))
++
++/* Thread-safe log capture for verifying emitted NPT-PROF-HOST* lines. */
++static mtx_t g_log_mtx;
++static bool g_log_mtx_init = false;
++static uint64_t g_log_lines = 0;
++static uint64_t g_periodic_dumps = 0;
++static char g_last_host_line[1024];
++static char g_last_buckets_line[1024];
++static char g_last_lock_object_line[1024];
++static char g_last_lock_rings_line[1024];
++static uint64_t g_last_periodic_ts_ns = 0;
++static uint64_t g_periodic_min_gap_ns = UINT64_MAX;
++
++void
++npt_log(const char *fmt, ...)
++{
++   char buf[1024];
++   va_list va;
++   va_start(va, fmt);
++   vsnprintf(buf, sizeof(buf), fmt, va);
++   va_end(va);
++
++   if (!g_log_mtx_init)
++      return;
++
++   mtx_lock(&g_log_mtx);
++   g_log_lines++;
++   if (strncmp(buf, "NPT-PROF-HOST ", 14) == 0) {
++      snprintf(g_last_host_line, sizeof(g_last_host_line), "%s", buf);
++      if (strstr(buf, "reason=periodic ") != NULL) {
++         uint64_t now = npt_profile_now_ns();
++         if (g_last_periodic_ts_ns != 0 && now >= g_last_periodic_ts_ns) {
++            uint64_t gap = now - g_last_periodic_ts_ns;
++            if (gap < g_periodic_min_gap_ns)
++               g_periodic_min_gap_ns = gap;
++         }
++         g_last_periodic_ts_ns = now;
++         g_periodic_dumps++;
++      }
++   } else if (strncmp(buf, "NPT-PROF-HOST-BUCKETS ", 22) == 0) {
++      snprintf(g_last_buckets_line, sizeof(g_last_buckets_line), "%s", buf);
++   } else if (strncmp(buf, "NPT-PROF-HOST-LOCKS ", 20) == 0) {
++      if (strstr(buf, "lock=object_mutex ") != NULL)
++         snprintf(g_last_lock_object_line, sizeof(g_last_lock_object_line), "%s", buf);
++      else if (strstr(buf, "lock=rings_mutex ") != NULL)
++         snprintf(g_last_lock_rings_line, sizeof(g_last_lock_rings_line), "%s", buf);
++   }
++   mtx_unlock(&g_log_mtx);
++}
++
++static void
++reset_log_capture(void)
++{
++   mtx_lock(&g_log_mtx);
++   g_log_lines = 0;
++   g_periodic_dumps = 0;
++   g_last_host_line[0] = '\0';
++   g_last_buckets_line[0] = '\0';
++   g_last_lock_object_line[0] = '\0';
++   g_last_lock_rings_line[0] = '\0';
++   g_last_periodic_ts_ns = 0;
++   g_periodic_min_gap_ns = UINT64_MAX;
++   mtx_unlock(&g_log_mtx);
++}
++
++static uint64_t
++parse_u64_field(const char *line, const char *key)
++{
++   char pat[64];
++   snprintf(pat, sizeof(pat), "%s=", key);
++   const char *p = strstr(line, pat);
++   if (!p) {
++      fprintf(stderr, "FAIL: field '%s' missing in line: %s\n", key, line);
++      abort();
++   }
++   p += strlen(pat);
++   char *end = NULL;
++   unsigned long long v = strtoull(p, &end, 10);
++   if (end == p) {
++      fprintf(stderr, "FAIL: field '%s' not integer in line: %s\n", key, line);
++      abort();
++   }
++   return (uint64_t)v;
++}
++
++static void
++busy_spin_ns(uint64_t ns)
++{
++   const uint64_t end = npt_profile_now_ns() + ns;
++   volatile uint64_t sink = 0;
++   while (npt_profile_now_ns() < end)
++      sink++;
++   (void)sink;
++}
++
++static void
++sleep_ns(uint64_t ns)
++{
++   struct timespec ts = {
++      .tv_sec = (time_t)(ns / 1000000000ull),
++      .tv_nsec = (long)(ns % 1000000000ull),
++   };
++   nanosleep(&ts, NULL);
++}
++
++/* ------------------------------------------------------------------ */
++/* Test 1: Multi-threaded race, retired-ring, and periodic-dump stress */
++/* ------------------------------------------------------------------ */
++
++#define STRESS_RINGS         8u
++#define STRESS_DISPATCHES    16384u
++#define STRESS_CHURN_THREADS 2u
++#define STRESS_CHURN_ITERS   24u
++#define STRESS_CHURN_DISPS   256u
++#define STRESS_DETACHED_THRS 2u
++#define STRESS_DETACHED_OPS  2048u
++
++static mtx_t g_shared_object_mtx;
++
++struct stress_ring_arg {
++   uint64_t ring_id;
++};
++
++static int
++stress_ring_worker(void *arg)
++{
++   struct stress_ring_arg *a = arg;
++   struct npt_profile_ring *prof = calloc(1, sizeof(*prof));
++   assert(prof != NULL);
++
++   npt_profile_register_ring_state(prof, a->ring_id);
++   npt_profile_set_current_ring(prof);
++   npt_profile_ring_begin(prof);
++
++   const uint32_t cmds[6] = {
++      NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM, NPT_TRANSPORT_COM_RELEASE),
++      TEST_COM_CMD(NPT_IFACE_ID_ID3D11Device, NPT_METHOD_ID3D11Device_CreatePixelShader),
++      TEST_COM_CMD(NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_DrawIndexed),
++      TEST_COM_CMD(NPT_IFACE_ID_ID3D11DeviceContext, NPT_METHOD_ID3D11DeviceContext_GetData),
++      NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_SHARED, NPT_TRANSPORT_SHARED_EXPORT_BLOB),
++      TEST_COM_CMD(NPT_IFACE_ID_IDXGISwapChain, NPT_METHOD_IDXGISwapChain_Present),
++   };
++
++   for (uint32_t i = 0; i < STRESS_DISPATCHES; i++) {
++      const uint32_t cmd = cmds[(i + a->ring_id) % 6u];
++      const enum npt_profile_bucket bucket = npt_profile_classify_cmd(cmd);
++
++      npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_RPC_DECODE);
++      if (bucket != NPT_PROFILE_BUCKET_RPC_DECODE)
++         npt_profile_scope_enter(prof, (uint8_t)bucket);
++
++      if ((i & 7u) == 0) {
++         struct npt_profile_lock_scope ls;
++         npt_profile_mtx_lock_ring(prof, &g_shared_object_mtx,
++                                   NPT_PROFILE_LOCK_OBJECT, &ls);
++         busy_spin_ns(200);
++         npt_profile_mtx_unlock_ring(prof, &g_shared_object_mtx, &ls);
++      }
++
++      npt_profile_record_lookup(prof, 50, (i & 31u) == 0, cmd);
++      npt_profile_record_read(prof, 64);
++
++      uint64_t disp_ns = 0;
++      if (bucket != NPT_PROFILE_BUCKET_RPC_DECODE)
++         disp_ns = npt_profile_scope_exit(prof);
++      else
++         disp_ns = 100;
++
++      npt_profile_record_dispatch(prof, cmd, disp_ns);
++      npt_profile_scope_exit(prof);
++      npt_profile_maybe_dump(prof);
++   }
++
++   npt_profile_set_current_ring(NULL);
++   npt_profile_unregister_ring_state(prof);
++   free(prof);
++   return 0;
++}
++
++static int
++stress_churn_worker(void *arg)
++{
++   const uint64_t base_id = (uint64_t)(uintptr_t)arg;
++   const uint32_t cmd = TEST_COM_CMD(
++      NPT_IFACE_ID_ID3D11DeviceContext,
++      NPT_METHOD_ID3D11DeviceContext_Draw);
++
++   for (uint32_t iter = 0; iter < STRESS_CHURN_ITERS; iter++) {
++      struct npt_profile_ring *prof = calloc(1, sizeof(*prof));
++      assert(prof != NULL);
++      npt_profile_register_ring_state(prof, base_id + iter);
++      npt_profile_set_current_ring(prof);
++      npt_profile_ring_begin(prof);
++
++      for (uint32_t j = 0; j < STRESS_CHURN_DISPS; j++) {
++         npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_DXMT_ENCODE);
++         npt_profile_record_dispatch(prof, cmd, 120);
++         npt_profile_record_lookup(prof, 30, false, cmd);
++         npt_profile_scope_exit(prof);
++      }
++
++      npt_profile_set_current_ring(NULL);
++      npt_profile_unregister_ring_state(prof);
++      free(prof);
++   }
++   return 0;
++}
++
++static int
++stress_detached_worker(void *arg)
++{
++   (void)arg;
++   npt_profile_set_current_ring(NULL);
++   for (uint32_t i = 0; i < STRESS_DETACHED_OPS; i++) {
++      struct npt_profile_lock_scope ls;
++      npt_profile_mtx_lock(&g_shared_object_mtx, NPT_PROFILE_LOCK_OBJECT, &ls);
++      busy_spin_ns(150);
++      npt_profile_mtx_unlock(&g_shared_object_mtx, &ls);
++      npt_profile_record_lookup(NULL, 40, (i & 15u) == 0, 0);
++   }
++   return 0;
++}
++
++static void
++run_test_multithreaded_stress(void)
++{
++   npt_debug_flags = NPT_DEBUG_PROFILE;
++   npt_profile_period_ms = 5;
++   npt_profile_init();
++   reset_log_capture();
++
++   mtx_init(&g_shared_object_mtx, mtx_plain);
++
++   thrd_t ring_thrs[STRESS_RINGS];
++   struct stress_ring_arg ring_args[STRESS_RINGS];
++   thrd_t churn_thrs[STRESS_CHURN_THREADS];
++   thrd_t det_thrs[STRESS_DETACHED_THRS];
++
++   for (uint32_t i = 0; i < STRESS_RINGS; i++) {
++      ring_args[i].ring_id = 100u + i;
++      assert(thrd_create(&ring_thrs[i], stress_ring_worker, &ring_args[i]) == thrd_success);
++   }
++   for (uint32_t i = 0; i < STRESS_CHURN_THREADS; i++) {
++      assert(thrd_create(&churn_thrs[i], stress_churn_worker,
++                         (void *)(uintptr_t)(1000u + i * 100u)) == thrd_success);
++   }
++   for (uint32_t i = 0; i < STRESS_DETACHED_THRS; i++) {
++      assert(thrd_create(&det_thrs[i], stress_detached_worker, NULL) == thrd_success);
++   }
++
++   for (uint32_t i = 0; i < STRESS_RINGS; i++)
++      thrd_join(ring_thrs[i], NULL);
++   for (uint32_t i = 0; i < STRESS_CHURN_THREADS; i++)
++      thrd_join(churn_thrs[i], NULL);
++   for (uint32_t i = 0; i < STRESS_DETACHED_THRS; i++)
++      thrd_join(det_thrs[i], NULL);
++
++   npt_profile_dump("stress_final");
++   mtx_destroy(&g_shared_object_mtx);
++
++   const uint64_t expected_dispatches =
++      (uint64_t)STRESS_RINGS * STRESS_DISPATCHES +
++      (uint64_t)STRESS_CHURN_THREADS * STRESS_CHURN_ITERS * STRESS_CHURN_DISPS;
++   const uint64_t expected_lookups =
++      expected_dispatches + (uint64_t)STRESS_DETACHED_THRS * STRESS_DETACHED_OPS;
++   const uint64_t expected_misses =
++      (uint64_t)STRESS_RINGS * (STRESS_DISPATCHES / 32u) +
++      (uint64_t)STRESS_DETACHED_THRS * (STRESS_DETACHED_OPS / 16u);
++   const uint64_t expected_obj_epochs =
++      (uint64_t)STRESS_RINGS * (STRESS_DISPATCHES / 8u) +
++      (uint64_t)STRESS_DETACHED_THRS * STRESS_DETACHED_OPS;
++   const uint64_t expected_retired =
++      STRESS_RINGS + STRESS_CHURN_THREADS * STRESS_CHURN_ITERS;
++
++   const uint64_t got_dispatches = parse_u64_field(g_last_host_line, "dispatches");
++   const uint64_t got_lookups = parse_u64_field(g_last_host_line, "lookups");
++   const uint64_t got_misses = parse_u64_field(g_last_host_line, "lookup_misses");
++   const uint64_t got_active = parse_u64_field(g_last_buckets_line, "rings_active");
++   const uint64_t got_retired = parse_u64_field(g_last_buckets_line, "rings_retired");
++   const uint64_t got_obj_epochs = parse_u64_field(g_last_lock_object_line, "epochs");
++   const uint64_t got_rings_epochs = parse_u64_field(g_last_lock_rings_line, "epochs");
++
++   assert(got_dispatches == expected_dispatches);
++   assert(got_lookups == expected_lookups);
++   assert(got_misses == expected_misses);
++   assert(got_active == 0);
++   assert(got_retired == expected_retired);
++   assert(got_obj_epochs == expected_obj_epochs);
++   assert(got_rings_epochs >= expected_retired * 2u);
++
++   printf("[PASS] test_multithreaded_stress: dispatches=%" PRIu64
++          " lookups=%" PRIu64 " misses=%" PRIu64
++          " retired_rings=%" PRIu64 " obj_lock_epochs=%" PRIu64
++          " periodic_dumps=%" PRIu64 "\n",
++          got_dispatches, got_lookups, got_misses, got_retired,
++          got_obj_epochs, g_periodic_dumps);
++}
++
++/* ------------------------------------------------------------------ */
++/* Test 2: Mutual exclusion + nested lock_wait subtraction conservation */
++/* ------------------------------------------------------------------ */
++
++#define CONS_RINGS 4u
++#define CONS_ITERS 12u
++
++static mtx_t g_cons_mtx;
++
++static int
++conservation_worker(void *arg)
++{
++   const uint64_t ring_id = (uint64_t)(uintptr_t)arg;
++   struct npt_profile_ring *prof = calloc(1, sizeof(*prof));
++   assert(prof != NULL);
++
++   npt_profile_register_ring_state(prof, ring_id);
++   npt_profile_set_current_ring(prof);
++   npt_profile_ring_begin(prof);
++
++   for (uint32_t i = 0; i < CONS_ITERS; i++) {
++      /* Active batch: outer RPC_DECODE with nested DXMT_ENCODE, nested
++       * SHADER_PSO_COMPILE, nested contended LOCK_WAIT, METAL_GPU_WAIT,
++       * and SCANOUT_SHM_PRESENT. */
++      npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_RPC_DECODE);
++      busy_spin_ns(300000); /* 0.3 ms RPC decode */
++
++      npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_DXMT_ENCODE);
++      busy_spin_ns(500000); /* 0.5 ms encode */
++      {
++         struct npt_profile_lock_scope ls;
++         npt_profile_mtx_lock_ring(prof, &g_cons_mtx,
++                                   NPT_PROFILE_LOCK_OBJECT, &ls);
++         /* Hold mutex for 0.4 ms so sibling rings experience real contention
++          * wait_ns that MUST be subtracted from DXMT_ENCODE! */
++         busy_spin_ns(400000);
++         npt_profile_mtx_unlock_ring(prof, &g_cons_mtx, &ls);
++      }
++      if ((i % 3u) == 0) {
++         npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE);
++         busy_spin_ns(600000); /* 0.6 ms shader compile */
++         npt_profile_scope_exit(prof);
++      }
++      npt_profile_scope_exit(prof); /* DXMT_ENCODE */
++
++      npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_METAL_GPU_WAIT);
++      busy_spin_ns(400000); /* 0.4 ms sync wait */
++      npt_profile_scope_exit(prof);
++
++      npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT);
++      busy_spin_ns(300000); /* 0.3 ms scanout present */
++      npt_profile_scope_exit(prof);
++
++      npt_profile_scope_exit(prof); /* RPC_DECODE */
++
++      /* Idle park wait */
++      npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_IDLE_WAIT);
++      sleep_ns(1500000); /* 1.5 ms idle */
++      uint64_t idle_ns = npt_profile_scope_exit(prof);
++      npt_profile_record_idle_wait(prof, idle_ns);
++   }
++
++   npt_profile_set_current_ring(NULL);
++   npt_profile_unregister_ring_state(prof);
++   free(prof);
++   return 0;
++}
++
++static void
++run_test_bucket_conservation(void)
++{
++   npt_debug_flags = NPT_DEBUG_PROFILE;
++   npt_profile_period_ms = 60000;
++   npt_profile_init();
++   reset_log_capture();
++
++   mtx_init(&g_cons_mtx, mtx_plain);
++
++   thrd_t thrs[CONS_RINGS];
++   for (uint32_t i = 0; i < CONS_RINGS; i++) {
++      assert(thrd_create(&thrs[i], conservation_worker,
++                         (void *)(uintptr_t)(200u + i)) == thrd_success);
++   }
++   for (uint32_t i = 0; i < CONS_RINGS; i++)
++      thrd_join(thrs[i], NULL);
++
++   npt_profile_dump("conservation_final");
++   mtx_destroy(&g_cons_mtx);
++
++   const uint64_t b_rpc     = parse_u64_field(g_last_buckets_line, "rpc_decode_ns");
++   const uint64_t b_lock    = parse_u64_field(g_last_buckets_line, "lock_wait_ns");
++   const uint64_t b_shader  = parse_u64_field(g_last_buckets_line, "shader_pso_compile_ns");
++   const uint64_t b_encode  = parse_u64_field(g_last_buckets_line, "dxmt_encode_ns");
++   const uint64_t b_wait    = parse_u64_field(g_last_buckets_line, "metal_gpu_wait_ns");
++   const uint64_t b_present = parse_u64_field(g_last_buckets_line, "scanout_shm_present_ns");
++   const uint64_t idle_ns   = parse_u64_field(g_last_buckets_line, "idle_wait_ns");
++   const uint64_t ring_wall = parse_u64_field(g_last_buckets_line, "ring_wall_ns");
++
++   const uint64_t obj_epochs = parse_u64_field(g_last_lock_object_line, "epochs");
++   const uint64_t obj_wait   = parse_u64_field(g_last_lock_object_line, "wait_ns");
++   const uint64_t obj_hold   = parse_u64_field(g_last_lock_object_line, "hold_ns");
++
++   assert(b_rpc > 0);
++   assert(b_lock > 0);
++   assert(b_shader > 0);
++   assert(b_encode > 0);
++   assert(b_wait > 0);
++   assert(b_present > 0);
++   assert(idle_ns > 0);
++   assert(ring_wall > 0);
++   assert(obj_epochs == CONS_RINGS * CONS_ITERS);
++   assert(obj_wait > 0);
++   assert(obj_hold > 0);
++   /* All ring-thread lock wait came from object_mutex (rings_mutex ran on
++    * detached thread before/after set_current_ring). */
++   assert(b_lock == obj_wait);
++
++   const uint64_t accounted =
++      b_rpc + b_lock + b_shader + b_encode + b_wait + b_present + idle_ns;
++   const double pct = 100.0 * (double)accounted / (double)ring_wall;
++
++   printf("[PASS] test_bucket_conservation: accounted=%" PRIu64 " ns / ring_wall=%" PRIu64
++          " ns (%.3f%%) [rpc=%.2fms lock_wait=%.2fms shader=%.2fms encode=%.2fms "
++          "gpu_wait=%.2fms present=%.2fms idle=%.2fms obj_hold=%.2fms]\n",
++          accounted, ring_wall, pct,
++          b_rpc / 1e6, b_lock / 1e6, b_shader / 1e6, b_encode / 1e6,
++          b_wait / 1e6, b_present / 1e6, idle_ns / 1e6, obj_hold / 1e6);
++
++   /* Tight conservation bound: proves zero double-counting of nested scopes
++    * or nested lock_wait and negligible unaccounted scaffolding. */
++   if (pct < 98.0 || pct > 100.5) {
++      fprintf(stderr, "FAIL: conservation %.3f%% outside [98.0%%, 100.5%%]\n", pct);
++      abort();
++   }
++}
++
++/* ------------------------------------------------------------------ */
++/* Test 3: Default OFF zero-emission & zero-mutation check             */
++/* ------------------------------------------------------------------ */
++
++static void
++run_test_disabled_default(void)
++{
++   npt_debug_flags = 0;
++   npt_profile_period_ms = 1;
++   npt_profile_init();
++   reset_log_capture();
++
++   assert(!npt_profile_enabled());
++
++   struct npt_profile_ring *prof = calloc(1, sizeof(*prof));
++   assert(prof != NULL);
++   npt_profile_register_ring_state(prof, 42);
++   npt_profile_set_current_ring(prof);
++   npt_profile_ring_begin(prof);
++
++   mtx_t m;
++   mtx_init(&m, mtx_plain);
++   struct npt_profile_lock_scope ls;
++   npt_profile_scope_enter(prof, NPT_PROFILE_BUCKET_DXMT_ENCODE);
++   npt_profile_mtx_lock_ring(prof, &m, NPT_PROFILE_LOCK_OBJECT, &ls);
++   npt_profile_mtx_unlock_ring(prof, &m, &ls);
++   npt_profile_record_dispatch(prof, 1, 100);
++   npt_profile_record_lookup(prof, 50, true, 1);
++   npt_profile_record_read(prof, 128);
++   npt_profile_record_relax(prof, 1000);
++   npt_profile_record_idle_wait(prof, 2000);
++   npt_profile_scope_exit(prof);
++   npt_profile_maybe_dump(prof);
++   npt_profile_dump("manual_disabled");
++
++   assert(g_log_lines == 0);
++   assert(npt_prof_load_u64(&prof->dispatches) == 0);
++   assert(npt_prof_load_u64(&prof->lookups) == 0);
++   assert(npt_prof_load_u64(&prof->wall_ns) == 0);
++
++   mtx_destroy(&m);
++   npt_profile_set_current_ring(NULL);
++   npt_profile_unregister_ring_state(prof);
++   free(prof);
++
++   printf("[PASS] test_disabled_default: 0 logs, 0 counter writes when OFF\n");
++}
++
++/* ------------------------------------------------------------------ */
++/* Test 4: Command classifier sanity                                   */
++/* ------------------------------------------------------------------ */
++
++static void
++run_test_classifier(void)
++{
++   assert(npt_profile_classify_cmd(
++             TEST_COM_CMD(NPT_IFACE_ID_ID3D11Device,
++                          NPT_METHOD_ID3D11Device_CreatePixelShader)) ==
++          NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE);
++   assert(npt_profile_classify_cmd(
++             TEST_COM_CMD(NPT_IFACE_ID_ID3D12Device,
++                          NPT_METHOD_ID3D12Device_CreateGraphicsPipelineState)) ==
++          NPT_PROFILE_BUCKET_SHADER_PSO_COMPILE);
++   assert(npt_profile_classify_cmd(
++             TEST_COM_CMD(NPT_IFACE_ID_ID3D11DeviceContext,
++                          NPT_METHOD_ID3D11DeviceContext_DrawIndexed)) ==
++          NPT_PROFILE_BUCKET_DXMT_ENCODE);
++   assert(npt_profile_classify_cmd(
++             TEST_COM_CMD(NPT_IFACE_ID_ID3D11DeviceContext,
++                          NPT_METHOD_ID3D11DeviceContext_GetData)) ==
++          NPT_PROFILE_BUCKET_METAL_GPU_WAIT);
++   assert(npt_profile_classify_cmd(
++             NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_EVENT,
++                                    NPT_TRANSPORT_EVENT_GATE_WAIT)) ==
++          NPT_PROFILE_BUCKET_METAL_GPU_WAIT);
++   assert(npt_profile_classify_cmd(
++             NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_SHARED,
++                                    NPT_TRANSPORT_SHARED_EXPORT_BLOB)) ==
++          NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT);
++   assert(npt_profile_classify_cmd(
++             TEST_COM_CMD(NPT_IFACE_ID_IDXGISwapChain,
++                          NPT_METHOD_IDXGISwapChain_Present)) ==
++          NPT_PROFILE_BUCKET_SCANOUT_SHM_PRESENT);
++   assert(npt_profile_classify_cmd(
++             NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_COM,
++                                    NPT_TRANSPORT_COM_RELEASE)) ==
++          NPT_PROFILE_BUCKET_RPC_DECODE);
++
++   printf("[PASS] test_classifier: all 8 representative command classes verified\n");
++}
++
++/* ------------------------------------------------------------------ */
++/* Test 5: Concurrent barrier CAS check (exactly one periodic dump)    */
++/* ------------------------------------------------------------------ */
++
++#define CAS_THREADS 8u
++
++static _Atomic uint32_t g_cas_ready = 0;
++static _Atomic bool g_cas_go = false;
++
++static int
++cas_dump_worker(void *arg)
++{
++   const uint64_t ring_id = (uint64_t)(uintptr_t)arg;
++   struct npt_profile_ring *prof = calloc(1, sizeof(*prof));
++   assert(prof != NULL);
++   npt_profile_register_ring_state(prof, ring_id);
++   npt_profile_set_current_ring(prof);
++
++   /* Set dispatches to 4096 (0x1000) so (dispatches & 0xFFF) == 0. */
++   npt_prof_store_u64(&prof->dispatches, 4096u);
++
++   atomic_fetch_add_explicit(&g_cas_ready, 1, memory_order_release);
++   while (!atomic_load_explicit(&g_cas_go, memory_order_acquire))
++      thrd_yield();
++
++   npt_profile_maybe_dump(prof);
++
++   npt_profile_set_current_ring(NULL);
++   npt_profile_unregister_ring_state(prof);
++   free(prof);
++   return 0;
++}
++
++static void
++run_test_no_double_dump(void)
++{
++   npt_debug_flags = NPT_DEBUG_PROFILE;
++   npt_profile_period_ms = 500;
++   npt_profile_init();
++   reset_log_capture();
++
++   /* Wind last_dump_ns back past period_ns so all 8 racing threads see an
++    * expired period simultaneously and race on the CAS. */
++   const uint64_t now = npt_profile_now_ns();
++   atomic_store_explicit(&npt_profile.last_dump_ns,
++                         now - npt_profile.period_ns - 1000000ull,
++                         memory_order_release);
++
++   atomic_store_explicit(&g_cas_ready, 0, memory_order_relaxed);
++   atomic_store_explicit(&g_cas_go, false, memory_order_relaxed);
++
++   thrd_t thrs[CAS_THREADS];
++   for (uint32_t i = 0; i < CAS_THREADS; i++) {
++      assert(thrd_create(&thrs[i], cas_dump_worker,
++                         (void *)(uintptr_t)(300u + i)) == thrd_success);
++   }
++   while (atomic_load_explicit(&g_cas_ready, memory_order_acquire) < CAS_THREADS)
++      thrd_yield();
++   atomic_store_explicit(&g_cas_go, true, memory_order_release);
++
++   for (uint32_t i = 0; i < CAS_THREADS; i++)
++      thrd_join(thrs[i], NULL);
++
++   assert(g_periodic_dumps == 1);
++   printf("[PASS] test_no_double_dump: %u concurrent threads raced -> exactly %" PRIu64
++          " periodic dump\n", CAS_THREADS, g_periodic_dumps);
++}
++
++int
++main(void)
++{
++   mtx_init(&g_log_mtx, mtx_plain);
++   g_log_mtx_init = true;
++
++   run_test_classifier();
++   run_test_disabled_default();
++   run_test_no_double_dump();
++   run_test_multithreaded_stress();
++   run_test_bucket_conservation();
++
++   mtx_destroy(&g_log_mtx);
++   printf("ALL NEPTUNE PROFILE TESTS PASSED\n");
++   return 0;
++}
