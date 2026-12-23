@@ -243,7 +243,7 @@ static NSURL *VIMResolveMoveDestinationDirectory(NSURL *chosen) {
     self.pendingSetup.translatesAutoresizingMaskIntoConstraints=NO;self.pendingSetup.hidden=YES;[self.view addSubview:self.pendingSetup];
     self.emptyTitle=[NSTextField labelWithString:VIMLocalized(@"library.create-your-first-mac", @"Create your first virtual machine")];
     self.emptyTitle.font=[NSFont systemFontOfSize:22 weight:NSFontWeightSemibold];
-    self.emptyDetail=[NSTextField wrappingLabelWithString:VIMLocalized(@"library.run-macos-mojave-catalina-or-big-sur-in-its-own", @"Run Windows 7 or Windows Vista in its own window.")];
+    self.emptyDetail=[NSTextField wrappingLabelWithString:VIMLocalized(@"library.run-macos-mojave-catalina-or-big-sur-in-its-own", @"Run Windows in its own window.")];
     self.emptyDetail.alignment=NSTextAlignmentCenter;self.emptyDetail.textColor=NSColor.secondaryLabelColor;
     NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"desktopcomputer" accessibilityDescription:nil]];
     [icon.heightAnchor constraintEqualToConstant:48].active=YES;
@@ -615,7 +615,7 @@ static NSURL *VIMResolveMoveDestinationDirectory(NSURL *chosen) {
     if(index!=NSNotFound)[self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:index] byExtendingSelection:NO];
     self.emptyState.hidden=self.visibleMachines.count!=0;
     self.emptyTitle.stringValue=query.length?VIMLocalized(@"library.no-matching-macs", @"No matching virtual machines"):VIMLocalized(@"library.create-your-first-mac", @"Create your first virtual machine");
-    self.emptyDetail.stringValue=query.length?VIMLocalized(@"library.try-a-different-name", @"Try a different name."):VIMLocalized(@"library.run-macos-mojave-catalina-or-big-sur-in-its-own", @"Run Windows 7 or Windows Vista in its own window.");
+    self.emptyDetail.stringValue=query.length?VIMLocalized(@"library.try-a-different-name", @"Try a different name."):VIMLocalized(@"library.run-macos-mojave-catalina-or-big-sur-in-its-own", @"Run Windows in its own window.");
     self.emptyState.hidden=YES;[self sizeLibraryWindow];
     [self.view layoutSubtreeIfNeeded];
     CGFloat maxTop=MAX(0,self.visibleMachines.count*self.table.rowHeight-NSHeight(self.scroll.contentView.bounds));

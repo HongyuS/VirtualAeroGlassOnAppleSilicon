@@ -114,12 +114,12 @@
         [filterValues addObject:@"fsr1"];
         NSString *autoName=[autoFilter isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
             ([autoFilter isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):
-            ([autoFilter isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear")));
+            ([autoFilter isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0"):VIMLocalized(@"ui.linear", @"Linear")));
         for(NSString *value in filterValues) {
             NSString *title=[value isEqual:@"auto"]?[NSString stringWithFormat:VIMLocalized(@"settings.scaling-filter.auto", @"Automatic (%@)"),autoName]:
                 ([value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):
                 ([value isEqual:@"metalfx"]?VIMLocalized(@"settings.scaling-filter.metalfx", @"MetalFX"):
-                ([value isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0 (EASU + RCAS)"):VIMLocalized(@"ui.linear", @"Linear"))));
+                ([value isEqual:@"fsr1"]?VIMLocalized(@"settings.scaling-filter.fsr1", @"FSR 1.0"):VIMLocalized(@"ui.linear", @"Linear"))));
             NSMenuItem *item=[self add:title action:@selector(changeDisplayScalingFilter:) key:@"" to:filter.submenu target:session];
             item.representedObject=value;item.state=[session.displayScalingFilter isEqual:value]?NSControlStateValueOn:NSControlStateValueOff;
         }

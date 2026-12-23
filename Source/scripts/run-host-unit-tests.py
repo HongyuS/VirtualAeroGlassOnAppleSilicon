@@ -20,6 +20,8 @@ DEFAULT_SUITES: tuple[str, ...] = (
     "Source/tests/test_win_guest_tools_installer.py",
     "Source/tests/test_win7_driver_signing.py",
     "Source/tests/test_win7_pe_imports.py",
+    "Source/tests/test_win7_kernel_stack_audit.py",
+    "Source/tests/test_check_wddm_kernel_safety.py",
     "Source/tests/test_vag_ctl.py",
 )
 
@@ -49,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "suites",
         nargs="*",
-        help="Optional subset of unittest files to run (defaults to all 9 host suites)",
+        help=f"Optional subset of unittest files to run (defaults to all {len(DEFAULT_SUITES)} host suites)",
     )
     args = parser.parse_args(argv)
 

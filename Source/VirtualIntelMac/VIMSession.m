@@ -1403,8 +1403,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         BOOL relative=self.displayView.relativeMouseMode;
         NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
         item.label=relative?VIMLocalized(@"session.relative-mouse", @"Relative Mouse"):VIMLocalized(@"session.tablet-mouse", @"Tablet Mouse");
-        item.toolTip=relative?VIMLocalized(@"session.relative-mouse.tooltip", @"Using a relative mouse, for games with their own cursor or aim. Click to switch back to the tablet pointer for normal use."):
-            VIMLocalized(@"session.tablet-mouse.tooltip", @"Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M).");
+        item.toolTip=relative?VIMLocalized(@"session.relative-mouse.tooltip", @"Relative mouse for games. Click to switch back to standard pointer (⌘⇧M)."):
+            VIMLocalized(@"session.tablet-mouse.tooltip", @"Standard pointer. Click to switch to relative mouse for games (⌘⇧M).");
         item.image=[NSImage imageWithSystemSymbolName:relative?@"computermouse.fill":@"computermouse" accessibilityDescription:item.label];
         item.target=self;item.action=@selector(toggleRelativeMouse:);return item;
     }
@@ -1573,7 +1573,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         NSAlert *alert=[NSAlert new];
                         alert.alertStyle=NSAlertStyleWarning;
                         alert.messageText=VIMLocalized(@"d3dmetal.fallback.alert-title", @"Apple D3DMetal Is Not Ready");
-                        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"d3dmetal.fallback.alert-detail", @"%@\n\nOpen D3DMetal Setup to configure Apple D3DMetal 4.0 beta 4 or newer (native ARM64), or continue starting this virtual machine with the built-in DXMT backend."),reason];
+                        alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"d3dmetal.fallback.alert-detail", @"%@\n\nOpen D3DMetal Setup to configure it, or continue with built-in DXMT."),reason];
                         [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.fallback.open-setup", @"Open D3DMetal Setup…")];
                         [alert addButtonWithTitle:VIMLocalized(@"d3dmetal.fallback.continue-dxmt", @"Continue with Built-in DXMT")];
                         [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
@@ -2455,19 +2455,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if([winFM isExecutableFileAtPath:bundleSwtpm])swtpmBin=bundleSwtpm;
             else if(devSwtpm.length&&[winFM isExecutableFileAtPath:devSwtpm])swtpmBin=devSwtpm;
             if(!swtpmBin.length) {
-                if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-not-found", @"Virtual TPM 2.0 helper (swtpm) was not found in this Virtual Aero Glass build."));
+                if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-not-found", @"Virtual TPM 2.0 component is missing from this app."));
                 [self cleanUp];return NO;
             }
             NSURL *tpmDirURL=self.machine.tpmDirectoryURL;
             NSError *tpmDirErr=nil;
             if(!tpmDirURL||![winFM createDirectoryAtURL:tpmDirURL withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:&tpmDirErr]) {
-                if(error)*error=VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.swtpm-state-dir-failed", @"Could not prepare the virtual TPM directory: %@"),tpmDirErr.localizedDescription?:@"unknown error"]);
+                if(error)*error=VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.swtpm-state-dir-failed", @"Could not prepare virtual TPM storage: %@"),tpmDirErr.localizedDescription?:@"unknown error"]);
                 [self cleanUp];return NO;
             }
             struct stat tpmDirSt;
             if(lstat(tpmDirURL.fileSystemRepresentation,&tpmDirSt)!=0||!S_ISDIR(tpmDirSt.st_mode)||tpmDirSt.st_uid!=getuid()||
                chmod(tpmDirURL.fileSystemRepresentation,0700)!=0) {
-                if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-state-dir-unsafe", @"The virtual TPM directory must be a private folder owned by your Mac account."));
+                if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-state-dir-unsafe", @"The virtual TPM folder must be owned by your Mac account."));
                 [self cleanUp];return NO;
             }
             // Safe to clear stale swtpm .lock because State/Session.lock is already held exclusively.
@@ -2478,7 +2478,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
             NSString *swtpmSock=[self.runtimeDirectory stringByAppendingPathComponent:@"swtpm.sock"];
             if([swtpmSock rangeOfString:@","].location!=NSNotFound) {
-                if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-socket-invalid", @"Could not create a valid virtual TPM control socket path."));
+                if(error)*error=VIMSessionError(VIMLocalized(@"session.swtpm-socket-invalid", @"Could not initialize virtual TPM connection."));
                 [self cleanUp];return NO;
             }
             unlink(swtpmSock.fileSystemRepresentation);
@@ -2501,7 +2501,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             NSError *swtpmLaunchErr=nil;
             if(![swtpm launchAndReturnError:&swtpmLaunchErr]) {
                 swtpmLogHandle=nil;
-                if(error)*error=VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.swtpm-launch-failed", @"Could not start the virtual TPM 2.0 helper: %@"),swtpmLaunchErr.localizedDescription?:@"unknown error"]);
+                if(error)*error=VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.swtpm-launch-failed", @"Could not start virtual TPM 2.0: %@"),swtpmLaunchErr.localizedDescription?:@"unknown error"]);
                 [self cleanUp];return NO;
             }
             // Child owns its duplicated fd; release parent handle so swtpm.log closes cleanly.
@@ -5746,10 +5746,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             }
             statusSymbol=@"exclamationmark.triangle";
         } else if(!self.virtioFsDeviceAttached&&!isSharedNet) {
-            statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network (10.0.2.2)");
+            statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network");
             statusSymbol=@"exclamationmark.triangle";
         } else if(self.task.running&&!usingVirtioFS&&!isSharedNet) {
-            statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network (10.0.2.2)");
+            statusTitle=VIMLocalized(@"session.sharing.requires-shared-network", @"Shared folders (Z:) require Shared Network");
             statusSymbol=@"exclamationmark.triangle";
         } else if(self.task.running&&!usingVirtioFS&&!self.networkLinkConnected) {
             statusTitle=VIMLocalized(@"session.sharing.network-disconnected", @"Network is disconnected — Z: unavailable");
@@ -6013,7 +6013,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(VIMSkipsDevelopmentPowerConfirmation()){restart();return;}
     NSAlert *alert=[NSAlert new];
     alert.messageText=VIMLocalized(@"session.bios-boot-menu.restart-title", @"Restart to BIOS Boot Menu?");
-    alert.informativeText=VIMLocalized(@"session.bios-boot-menu.restart-detail", @"This forcibly restarts the virtual machine and opens the SeaBIOS boot device menu (F2). Unsaved work in Windows will be lost.");
+    alert.informativeText=VIMLocalized(@"session.bios-boot-menu.restart-detail", @"Forcibly restarts the virtual machine and opens the BIOS boot menu. Unsaved work will be lost.");
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert addButtonWithTitle:VIMLocalized(@"session.bios-boot-menu.restart-action", @"Restart to BIOS Boot Menu")];
     VIMPresentAlert(alert,self.window,^(NSModalResponse response){
@@ -6520,7 +6520,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         return;
     }
     if(!self.windowsAgent.isConnected) {
-        NSString *msg=VIMLocalized(@"session.tls.agent-not-connected.detail", @"Connect the Guest Tools CD and run Setup.exe in Windows (or tools\\InstallTLSFix.bat as Administrator) to configure Modern HTTPS automatically.");
+        NSString *msg=VIMLocalized(@"session.tls.agent-not-connected.detail", @"Mount the Guest Tools disc and run Setup.exe in Windows to enable Modern HTTPS.");
         if(!interactive){if(completion)completion(NO,msg);return;}
         NSAlert *alert=[NSAlert new];
         alert.messageText=VIMLocalized(@"session.tls.agent-not-connected.title", @"Windows Guest Agent Not Connected");
@@ -6533,7 +6533,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(error){VIMPresentError(error,hostWindow);if(completion)completion(NO,error.localizedDescription);return;}
                 NSAlert *done=[NSAlert new];
                 done.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
-                done.informativeText=VIMLocalized(@"session.tls.manual-instructions", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe (or tools\\InstallTLSFix.bat as Administrator) to enable TLS 1.2 and update trusted root certificates.");
+                done.informativeText=VIMLocalized(@"session.tls.manual-instructions", @"Open the Virtual Aero Glass Tools drive in Windows Explorer and run Setup.exe to enable TLS 1.2 and update root certificates.");
                 [done addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
                 VIMPresentAlert(done,hostWindow,nil);
                 if(completion)completion(NO,nil);
@@ -6583,7 +6583,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 NSAlert *alert=[NSAlert new];
                 alert.alertStyle=NSAlertStyleWarning;
                 alert.messageText=VIMLocalized(@"session.tls.failed.title", @"Modern HTTPS Could Not Be Applied Automatically");
-                alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.tls.failed.detail", @"%@\n\nYou can mount the Guest Tools CD and run Setup.exe (or tools\\InstallTLSFix.bat as Administrator) inside Windows."),err?:VIMLocalized(@"session.tls.failed.unknown", @"The guest agent could not apply the TLS 1.2 configuration.")];
+                alert.informativeText=[NSString stringWithFormat:VIMLocalized(@"session.tls.failed.detail", @"%@\n\nYou can mount the Guest Tools disc and run Setup.exe inside Windows."),err?:VIMLocalized(@"session.tls.failed.unknown", @"The guest agent could not apply the TLS 1.2 configuration.")];
                 [alert addButtonWithTitle:VIMLocalized(@"session.tls.mount-tools-cd", @"Mount Guest Tools CD")];
                 [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
                 VIMPresentAlert(alert,hostWindow,^(NSModalResponse response){
@@ -6820,7 +6820,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                           priority:30
                               icon:@"opticaldisc"
                              title:VIMLocalized(@"session.guest-tools-banner.title", @"Install Guest Tools")
-                            detail:VIMLocalized(@"session.guest-tools-banner.detail", @"Install Virtual Aero Glass Guest Tools in Windows for WDDM Aero graphics, clipboard sync, shared folders, and drag-and-drop.")
+                            detail:VIMLocalized(@"session.guest-tools-banner.detail", @"Install Guest Tools for 3D graphics, clipboard sharing, shared folders, and drag-and-drop.")
                       primaryTitle:VIMLocalized(@"menu.install-guest-tools", @"Install Guest Tools…")
                      primaryAction:^{
                          VIMSession *live=weakSelf;
@@ -7231,14 +7231,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     NSString *isoPath=[self guestToolsISOPath];
     if(!isoPath.length) {
-        VIMPresentError(VIMSessionError(VIMLocalized(@"session.guest-tools-iso-missing", @"VirtualAeroGlassTools.iso was not found in the application runtime.")),presentWindow);
+        VIMPresentError(VIMSessionError(VIMLocalized(@"session.guest-tools-iso-missing", @"Guest Tools disc image is missing from this app.")),presentWindow);
         return;
     }
     for(NSDictionary *img in [self connectedImagesForMachine:machine]) {
         if([img[@"Path"] isEqualToString:isoPath]) {
             NSAlert *alert=[NSAlert new];
             alert.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
-            alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting). You can also run tools\\InstallTools.bat as Administrator.");
+            alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools drive in Windows Explorer and run Setup.exe to install graphics drivers and integration tools.");
             [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
             VIMPresentAlert(alert,presentWindow,nil);
             return;
@@ -7256,7 +7256,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(error){VIMPresentError(error,presentWindow);return;}
         NSAlert *alert=[NSAlert new];
         alert.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
-        alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting). You can also run tools\\InstallTools.bat as Administrator.");
+        alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools drive in Windows Explorer and run Setup.exe to install graphics drivers and integration tools.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
         VIMPresentAlert(alert,presentWindow,nil);
     }];
@@ -7311,7 +7311,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                              icon:@"arrow.down.circle"
                             title:VIMLocalized(@"session.guest-tools-banner.update-title", @"Guest Tools Update Available")
                            detail:[NSString stringWithFormat:
-                               VIMLocalized(@"session.guest-tools-banner.update-detail", @"Virtual Aero Glass Guest Tools %@ (driver %@) is ready to install."),
+                               VIMLocalized(@"session.guest-tools-banner.update-detail", @"Guest Tools %@ (driver %@) is ready to install."),
                                bundledAgent.length?bundledAgent:@"-",bundledDriver.length?bundledDriver:@"-"]
                      primaryTitle:VIMLocalized(@"session.guest-tools-banner.update-action", @"Update Guest Tools…")
                     primaryAction:^{
@@ -8285,7 +8285,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)mountGuestToolsWithCompletion:(void (^)(NSString *_Nullable isoPath,NSUInteger slot,NSError *_Nullable error))completion {
     NSString *isoPath=[self guestToolsISOPath];
     if(!isoPath.length) {
-        completion(nil,NSNotFound,VIMSessionError(VIMLocalized(@"session.guest-tools-iso-missing", @"VirtualAeroGlassTools.iso was not found in the application runtime.")));
+        completion(nil,NSNotFound,VIMSessionError(VIMLocalized(@"session.guest-tools-iso-missing", @"Guest Tools disc image is missing from this app.")));
         return;
     }
     if(!self.windowsAgent.isConnected&&self.control) {
@@ -8325,7 +8325,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         if(error){VIMPresentError(error,hostWindow);return;}
         NSAlert *alert=[NSAlert new];
         alert.messageText=VIMLocalized(@"session.guest-tools-cd-inserted", @"Guest Tools CD Inserted");
-        alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools CD drive in Windows Explorer and run Setup.exe to install WDDM graphics drivers, certificates, and host integration (clipboard, shared folders, IP reporting). You can also run tools\\InstallTools.bat as Administrator.");
+        alert.informativeText=VIMLocalized(@"session.guest-tools-cd-inserted-info", @"Open the Virtual Aero Glass Tools drive in Windows Explorer and run Setup.exe to install graphics drivers and integration tools.");
         [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
         VIMPresentAlert(alert,hostWindow,nil);
     }];

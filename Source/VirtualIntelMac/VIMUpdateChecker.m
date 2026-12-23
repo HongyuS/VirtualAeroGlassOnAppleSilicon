@@ -1378,7 +1378,7 @@ static NSURL *VIMUpdateAPIURL(void) {
         NSAlert *alert = [NSAlert new];
         alert.messageText = VIMLocalized(@"updatechecker.running-vms-title", @"Shut Down Running Virtual Machines?");
         alert.informativeText = [NSString stringWithFormat:
-            VIMLocalized(@"updatechecker.running-vms-detail", @"The following virtual machines must shut down cleanly before Virtual Aero Glass can replace itself and restart:\n\n%@"),
+            VIMLocalized(@"updatechecker.running-vms-detail", @"Shut down these virtual machines before installing the update:\n\n%@"),
             [names componentsJoinedByString:@", "]];
         [alert addButtonWithTitle:VIMLocalized(@"updatechecker.shutdown-and-install", @"Shut Down VMs and Install")];
         [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
@@ -1593,7 +1593,7 @@ static NSURL *VIMUpdateAPIURL(void) {
         if (needsAdmin) {
             alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@",
                 reason ?: @"",
-                VIMLocalized(@"updatechecker.admin-install-hint", @"You can authenticate as an administrator to install automatically, or reveal the verified app in Finder to replace it manually.")];
+                VIMLocalized(@"updatechecker.admin-install-hint", @"Authenticate as an administrator to install automatically, or show the new app in Finder to replace it manually.")];
             [alert addButtonWithTitle:VIMLocalized(@"updatechecker.install-with-admin", @"Install with Administrator Password…")];
             [alert addButtonWithTitle:VIMLocalized(@"app.show-in-finder", @"Show in Finder")];
             [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];

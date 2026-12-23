@@ -23,6 +23,80 @@ index 4a3200c..86600a2 100644
     uint64_t context_id;
     /* followed by `byte_size` bytes of payload */
  };
+diff --git a/src/virtio/neptune/npt_com.h b/src/virtio/neptune/npt_com.h
+index f64f510..fb7f6e9 100644
+--- a/src/virtio/neptune/npt_com.h
++++ b/src/virtio/neptune/npt_com.h
+@@ -151,20 +151,27 @@ npt_com_self_ring(void *self)
+       if (ring->staging) {
+          /* Single ring: the previous thread's calls on this object may
+           * still sit in its staging buffer; publish them before this
+-          * thread appends to its own. */
++          * thread appends to its own.  Fast-path avoids atomic RMW when
++          * the same thread keeps driving this sequential-use object. */
+          const uint32_t index = npt_ring_stage_self_index(ring);
+-         const uint32_t prev = atomic_exchange_explicit(
+-            &com->base.stage_index, index, memory_order_acq_rel);
+-         if (prev && prev != index)
+-            npt_ring_stage_flush_index(ring, prev);
++         if (unlikely(atomic_load_explicit(&com->base.stage_index,
++                                           memory_order_relaxed) != index)) {
++            const uint32_t prev = atomic_exchange_explicit(
++               &com->base.stage_index, index, memory_order_acq_rel);
++            if (prev && prev != index)
++               npt_ring_stage_flush_index(ring, prev);
++         }
+          return ring;
+       }
+-      uint64_t prev = atomic_exchange_explicit(
+-         &com->base.order_ring_id, ring->id, memory_order_acq_rel);
+-      if (prev && prev != ring->id) {
+-         uint32_t tail;
+-         if (npt_tls_ring_tail_by_id(com->base.device, prev, &tail))
+-            npt_ring_order_after(ring, prev, tail);
++      if (unlikely(atomic_load_explicit(&com->base.order_ring_id,
++                                        memory_order_relaxed) != ring->id)) {
++         uint64_t prev = atomic_exchange_explicit(
++            &com->base.order_ring_id, ring->id, memory_order_acq_rel);
++         if (prev && prev != ring->id) {
++            uint32_t tail;
++            if (npt_tls_ring_tail_by_id(com->base.device, prev, &tail))
++               npt_ring_order_after(ring, prev, tail);
++         }
+       }
+    }
+    return ring;
+diff --git a/src/virtio/neptune/npt_common.h b/src/virtio/neptune/npt_common.h
+index cca14b6..b7e8352 100644
+--- a/src/virtio/neptune/npt_common.h
++++ b/src/virtio/neptune/npt_common.h
+@@ -46,11 +46,15 @@ static inline int cnd_wait(cnd_t *c, mtx_t *m) {
+    return SleepConditionVariableCS(c, m, INFINITE) ? thrd_success : thrd_error;
+ }
+ /* FLS rather than TLS so the destructor fires on thread exit, matching
+- * C11 tss_create(dtor). */
++ * C11 tss_create(dtor).  FlsAlloc invokes the callback with NTAPI
++ * (__stdcall on 32-bit x86), so destructors must carry NPT_TSS_DTOR_CC
++ * and we pass dtor to FlsAlloc without casting so the compiler enforces
++ * the calling convention. */
++#define NPT_TSS_DTOR_CC NTAPI
+ typedef DWORD tss_t;
+-typedef void (*tss_dtor_t)(void *);
++typedef void (NPT_TSS_DTOR_CC *tss_dtor_t)(void *);
+ static inline int tss_create(tss_t *key, tss_dtor_t dtor) {
+-   *key = FlsAlloc((PFLS_CALLBACK_FUNCTION)dtor);
++   *key = FlsAlloc(dtor);
+    return (*key == FLS_OUT_OF_INDEXES) ? thrd_error : thrd_success;
+ }
+ static inline void *tss_get(tss_t key) { return FlsGetValue(key); }
+@@ -109,6 +113,7 @@ static inline void npt_relax_sleep_us(unsigned us) {
+    Sleep(us / 1000u);
+ }
+ #else
++#define NPT_TSS_DTOR_CC
+ #include "c11/threads.h"
+ #include "util/macros.h"
+ #include "util/os_misc.h"
 diff --git a/src/virtio/neptune/npt_device.c b/src/virtio/neptune/npt_device.c
 index 5b561dd..3f4e400 100644
 --- a/src/virtio/neptune/npt_device.c
@@ -50,10 +124,31 @@ index 5b561dd..3f4e400 100644
  
  struct npt_device *
 diff --git a/src/virtio/neptune/npt_dispatch.c b/src/virtio/neptune/npt_dispatch.c
-index abaf135..2e07700 100644
+index abaf135..d96627f 100644
 --- a/src/virtio/neptune/npt_dispatch.c
 +++ b/src/virtio/neptune/npt_dispatch.c
-@@ -416,7 +416,7 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t context_id,
+@@ -217,6 +217,20 @@ npt_dispatch_resource_unmap_seqno(struct npt_ring *ring, uint64_t context_id,
+    return npt_ring_submit_raw_seqno(ring, &cmd, sizeof(cmd), out_seqno);
+ }
+ 
++bool
++npt_dispatch_resource_unmap_staged(struct npt_ring *ring, uint64_t context_id,
++                                   uint64_t resource_id, uint32_t subresource,
++                                   uint32_t shmem_res_id, uint64_t byte_size,
++                                   uint32_t shmem_offset, uint32_t access_flags,
++                                   uint32_t *out_seqno, uint64_t *out_stage_ref)
++{
++   struct npt_cmd_unmap_resource cmd;
++   fill_unmap_cmd(&cmd, context_id, resource_id, subresource, shmem_res_id,
++                  byte_size, shmem_offset, access_flags);
++   return npt_ring_submit_raw_staged_seqno(ring, &cmd, sizeof(cmd),
++                                           out_seqno, out_stage_ref);
++}
++
+ /* D3D12 flavors: context_id = 0 routes the host to
+  * ID3D12Resource::Map/Unmap; the read/written ranges ride the wire
+  * (NPT_MAP_RANGE_NULL encodes a NULL range pointer). */
+@@ -416,7 +430,7 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t context_id,
                               uint32_t subresource, uint32_t row_pitch,
                               uint32_t depth_pitch, const D3D11_BOX *box,
                               const void *data, uint32_t byte_size,
@@ -62,7 +157,7 @@ index abaf135..2e07700 100644
  {
     if (!ring || !resource_host_id || !data || !byte_size ||
         !copy_size || copy_size > byte_size)
-@@ -434,6 +434,7 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t context_id,
+@@ -434,6 +448,7 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t context_id,
     cmd.header.object_id = resource_host_id;
     cmd.header.cmd_size = cmd_size;
     cmd.context_id = context_id;
@@ -70,11 +165,46 @@ index abaf135..2e07700 100644
     cmd.subresource = subresource;
     cmd.row_pitch = row_pitch;
     cmd.depth_pitch = depth_pitch;
+@@ -451,7 +466,15 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t context_id,
+    /* Bytes between copy_size and payload_aligned stay unwritten ring
+     * memory: D3D guarantees `data` readable only up to copy_size,
+     * while the host may consume the full pitch of the final row from
+-    * the reserved byte_size region. */
++    * the reserved byte_size region.  Small context-ordered updates
++    * (e.g. constant buffer UpdateSubresource) stage into the calling
++    * thread's buffer alongside draws and state binds; initial-data
++    * uploads during Create* (context_id == 0) stay immediate so other
++    * threads see them without cross-thread stage flushes. */
++   if (context_id != 0 && cmd_size <= 8192u)
++      return npt_ring_submit_raw_with_payload_staged(ring, &cmd, sizeof(cmd),
++                                                     data, copy_size,
++                                                     payload_aligned);
+    return npt_ring_submit_raw_with_payload(ring, &cmd, sizeof(cmd),
+                                            data, copy_size, payload_aligned);
+ }
 diff --git a/src/virtio/neptune/npt_dispatch.h b/src/virtio/neptune/npt_dispatch.h
-index 822ded0..f14d34c 100644
+index 822ded0..f3961bc 100644
 --- a/src/virtio/neptune/npt_dispatch.h
 +++ b/src/virtio/neptune/npt_dispatch.h
-@@ -155,7 +155,8 @@ bool npt_dispatch_resource_update(struct npt_ring *ring,
+@@ -130,6 +130,17 @@ bool npt_dispatch_resource_unmap_seqno(struct npt_ring *ring,
+                                        uint32_t access_flags,
+                                        uint32_t *out_seqno);
+ 
++bool npt_dispatch_resource_unmap_staged(struct npt_ring *ring,
++                                        uint64_t context_id,
++                                        uint64_t resource_id,
++                                        uint32_t subresource,
++                                        uint32_t shmem_res_id,
++                                        uint64_t byte_size,
++                                        uint32_t shmem_offset,
++                                        uint32_t access_flags,
++                                        uint32_t *out_seqno,
++                                        uint64_t *out_stage_ref);
++
+ /* Sync: import the guest SHM blob window as an ID3D12Heap on
+  * device_id (VK_EXT_external_memory_host host-side) and register it
+  * under mint_heap_id.  Returns the host HRESULT. */
+@@ -155,7 +166,8 @@ bool npt_dispatch_resource_update(struct npt_ring *ring,
                                    const D3D11_BOX *box,
                                    const void *data,
                                    uint32_t byte_size,
@@ -85,10 +215,142 @@ index 822ded0..f14d34c 100644
  /* ==========================================================================
   * SHARED
 diff --git a/src/virtio/neptune/npt_overrides_d3d11_context.c b/src/virtio/neptune/npt_overrides_d3d11_context.c
-index 1e994e6..821e762 100644
+index 1e994e6..783cfd0 100644
 --- a/src/virtio/neptune/npt_overrides_d3d11_context.c
 +++ b/src/virtio/neptune/npt_overrides_d3d11_context.c
-@@ -481,11 +481,11 @@ ctx_Unmap_override(void *self, ID3D11Resource *pResource, UINT Subresource)
+@@ -41,6 +41,10 @@ npt_d3d11_context_aux_init(struct npt_com_base *com, struct npt_device *dev,
+                            uint64_t host_id)
+ {
+    com->aux_destroy = npt_d3d11_context_aux_destroy;
++   /* D3D11 contexts are sequential-use-by-contract; mark ring_ordered so a
++    * cross-thread transition (e.g. DWM present thread touching pCtx1) flushes
++    * the previous thread's stage buffer before submitting. */
++   com->base.ring_ordered = true;
+    (void)dev; (void)host_id;
+ }
+ 
+@@ -120,7 +124,7 @@ ctx_Map_buffer_shared_discard(void *self, struct npt_d3d11_buffer *b,
+       npt_d3d11_buffer_slot_offset(b, 0),
+       &row_pitch, &depth_pitch, &cookie);
+    if (NPT_FAILED(hr)) {
+-      npt_d3d11_buffer_map_close(b, key, NULL, 0);
++      npt_d3d11_buffer_map_close(b, key, NULL, 0, 0);
+       return hr;
+    }
+ 
+@@ -263,7 +267,7 @@ ctx_Map_buffer(void *self, struct npt_d3d11_buffer *b, UINT Subresource,
+       /*shmem_offset=*/npt_d3d11_buffer_slot_offset(b, 0),
+       &row_pitch, &depth_pitch, NULL);
+    if (NPT_FAILED(hr)) {
+-      npt_d3d11_buffer_map_close(b, key, NULL, 0);
++      npt_d3d11_buffer_map_close(b, key, NULL, 0, 0);
+       return hr;
+    }
+ 
+@@ -365,7 +369,7 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
+       hr = NPT_E_FAIL;
+    }
+    if (NPT_FAILED(hr)) {
+-      npt_d3d11_texture_map_close(t, key, Subresource, NULL, 0);
++      npt_d3d11_texture_map_close(t, key, Subresource, NULL, 0, 0);
+       return hr;
+    }
+    npt_d3d11_texture_map_set_byte_size(t, key, Subresource, byte_size);
+@@ -388,26 +392,42 @@ ctx_Unmap_buffer(void *self, struct npt_d3d11_buffer *b, UINT Subresource)
+    if (!npt_d3d11_buffer_map_find(b, key, &rec))
+       return;
+    if (rec.in_place) {
+-      npt_d3d11_buffer_map_close(b, key, NULL, 0);
++      npt_d3d11_buffer_map_close(b, key, NULL, 0, 0);
+       return;
+    }
+ 
+    struct npt_ring *ring = npt_com_self_ring(self);
+    npt_d3d11_buffer_slot_visible(b, rec.slot, ring);
+    uint32_t seqno = 0;
+-   npt_dispatch_resource_unmap_seqno(ring,
+-      ((struct npt_com_base *)self)->base.id,
+-      ((struct npt_com_base *)b)->base.id,
+-      Subresource,
+-      npt_d3d11_buffer_get_slot_shmem_res_id(b, rec.slot),
+-      npt_d3d11_buffer_get_byte_width(b),
+-      npt_d3d11_buffer_slot_offset(b, rec.slot),
+-      rec.access_flags,
+-      &seqno);
++   npt_ring_stage_ref stage_ref = 0;
++   if (rec.access_flags != 0) {
++      /* Rename-ring dynamic Map (WRITE_DISCARD / WRITE_NO_OVERWRITE): stage
++       * the UNMAP alongside draws and state binds so bursty CB/VB updates
++       * avoid per-Unmap ring locks and fences. */
++      npt_dispatch_resource_unmap_staged(ring,
++         ((struct npt_com_base *)self)->base.id,
++         ((struct npt_com_base *)b)->base.id,
++         Subresource,
++         npt_d3d11_buffer_get_slot_shmem_res_id(b, rec.slot),
++         npt_d3d11_buffer_get_byte_width(b),
++         npt_d3d11_buffer_slot_offset(b, rec.slot),
++         rec.access_flags,
++         &seqno, &stage_ref);
++   } else {
++      npt_dispatch_resource_unmap_seqno(ring,
++         ((struct npt_com_base *)self)->base.id,
++         ((struct npt_com_base *)b)->base.id,
++         Subresource,
++         npt_d3d11_buffer_get_slot_shmem_res_id(b, rec.slot),
++         npt_d3d11_buffer_get_byte_width(b),
++         npt_d3d11_buffer_slot_offset(b, rec.slot),
++         rec.access_flags,
++         &seqno);
++   }
+ 
+    /* Slot 0 of a sync Map goes in flight too: a DYNAMIC buffer's DISCARD
+     * on the map ring rotates through it. */
+-   npt_d3d11_buffer_map_close(b, key, ring, seqno);
++   npt_d3d11_buffer_map_close(b, key, ring, seqno, stage_ref);
+ }
+ 
+ static void
+@@ -423,16 +443,29 @@ ctx_Unmap_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource)
+    struct npt_ring *ring = npt_com_self_ring(self);
+    npt_d3d11_texture_slot_visible(t, rec.slot, ring);
+    uint32_t seqno = 0;
+-   npt_dispatch_resource_unmap_seqno(ring,
+-      ((struct npt_com_base *)self)->base.id,
+-      ((struct npt_com_base *)t)->base.id,
+-      rec.subresource,
+-      npt_d3d11_texture_get_slot_shmem_res_id(t, rec.slot),
+-      rec.byte_size,
+-      /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, rec.slot),
+-      rec.access_flags,
+-      &seqno);
+-   npt_d3d11_texture_map_close(t, key, Subresource, ring, seqno);
++   npt_ring_stage_ref stage_ref = 0;
++   if (rec.access_flags != 0) {
++      npt_dispatch_resource_unmap_staged(ring,
++         ((struct npt_com_base *)self)->base.id,
++         ((struct npt_com_base *)t)->base.id,
++         rec.subresource,
++         npt_d3d11_texture_get_slot_shmem_res_id(t, rec.slot),
++         rec.byte_size,
++         /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, rec.slot),
++         rec.access_flags,
++         &seqno, &stage_ref);
++   } else {
++      npt_dispatch_resource_unmap_seqno(ring,
++         ((struct npt_com_base *)self)->base.id,
++         ((struct npt_com_base *)t)->base.id,
++         rec.subresource,
++         npt_d3d11_texture_get_slot_shmem_res_id(t, rec.slot),
++         rec.byte_size,
++         /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, rec.slot),
++         rec.access_flags,
++         &seqno);
++   }
++   npt_d3d11_texture_map_close(t, key, Subresource, ring, seqno, stage_ref);
+ }
+ 
+ /* Resources without a wrapper fall through to E_NOTIMPL / no-op. */
+@@ -481,11 +514,11 @@ ctx_Unmap_override(void *self, ID3D11Resource *pResource, UINT Subresource)
   *   tex2d:     SrcRowPitch * rows_of_memory(height_box)
   *   tex3d:     SrcDepthPitch * depth_box
   */
@@ -105,7 +367,7 @@ index 1e994e6..821e762 100644
  {
     if (!pDstResource || !pSrcData)
        return;
-@@ -595,18 +595,28 @@ ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
+@@ -595,18 +628,28 @@ ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
        return;
     }
  
@@ -140,7 +402,7 @@ index 1e994e6..821e762 100644
  /*
   * Query feedback: each query has a 128-B shmem slot.  End clears
   * the flag and bumps a version; the host's poll writes [result,
-@@ -703,18 +713,18 @@ ctx_GetData_override(void *self, ID3D11Asynchronous *pAsync, void *pData,
+@@ -703,18 +746,18 @@ ctx_GetData_override(void *self, ID3D11Asynchronous *pAsync, void *pData,
     return NPT_S_FALSE;
  }
  
@@ -376,10 +638,190 @@ index 0a17920..b016ba4 100644
        npt_log("virtgpu: D3DKMTCreateContext failed 0x%lx", status);
        return false;
 diff --git a/src/virtio/neptune/npt_resource.c b/src/virtio/neptune/npt_resource.c
-index 222f0cd..cb3a312 100644
+index 222f0cd..9456700 100644
 --- a/src/virtio/neptune/npt_resource.c
 +++ b/src/virtio/neptune/npt_resource.c
-@@ -995,12 +995,14 @@ static bool
+@@ -194,6 +194,8 @@ npt_d3d_map_ring_init(struct npt_d3d_map_ring *r, struct npt_com_base *com)
+ {
+    memset(r, 0, sizeof(*r));
+    r->com = com;
++   r->records = r->inline_records;
++   r->record_cap = 2u;
+    mtx_init(&r->lock, mtx_plain);
+ }
+ 
+@@ -223,6 +225,7 @@ alloc_slot_locked(struct npt_d3d_map_ring *r, uint32_t idx)
+    r->slots[idx].shmem_res_id = s->res_id;
+    r->slots[idx].offset = (uint32_t)off;
+    r->slots[idx].pending_seqno = 0;
++   r->slots[idx].pending_stage_ref = 0;
+    r->slots[idx].pending_ring = NULL;
+    r->slots[idx].in_flight = false;
+    if (idx + 1u > r->active_count)
+@@ -287,7 +290,9 @@ void
+ npt_d3d_map_ring_fini(struct npt_d3d_map_ring *r)
+ {
+    if (!r->slots) {
+-      free(r->records);
++      if (r->records && r->records != r->inline_records)
++         free(r->records);
++      r->records = NULL;
+       mtx_destroy(&r->lock);
+       return;
+    }
+@@ -302,7 +307,8 @@ npt_d3d_map_ring_fini(struct npt_d3d_map_ring *r)
+    }
+    free(r->slots);
+    r->slots = NULL;
+-   free(r->records);
++   if (r->records && r->records != r->inline_records)
++      free(r->records);
+    r->records = NULL;
+    r->record_count = r->record_cap = 0;
+    r->active_count = 0;
+@@ -313,24 +319,53 @@ npt_d3d_map_ring_fini(struct npt_d3d_map_ring *r)
+    mtx_destroy(&r->lock);
+ }
+ 
++/* Caller holds r->lock.  Non-blocking retirement check: clears in_flight
++ * without dropping r->lock whenever the host has already consumed the
++ * previous Unmap on this slot. */
++static inline bool
++slot_check_retired_locked(struct npt_d3d_map_ring *r,
++                          struct npt_d3d_map_slot *s)
++{
++   if (!s->in_flight)
++      return true;
++   struct npt_ring *const ring = s->pending_ring ? s->pending_ring
++                                                 : r->com->base.device->ring;
++   const bool passed = s->pending_stage_ref
++      ? npt_ring_stage_ref_passed(ring, s->pending_stage_ref)
++      : npt_ring_seqno_passed(ring, s->pending_seqno);
++   if (passed) {
++      s->in_flight = false;
++      s->pending_ring = NULL;
++      s->pending_stage_ref = 0;
++   }
++   return passed;
++}
++
+ /* Caller holds r->lock, which is dropped and retaken around the wait. */
+ static void
+ wait_slot_locked(struct npt_d3d_map_ring *r, uint32_t slot)
+ {
+    struct npt_d3d_map_slot *s = &r->slots[slot];
+-   if (!s->in_flight)
++   if (slot_check_retired_locked(r, s))
+       return;
+    struct npt_ring *const pending_ring = s->pending_ring;
++   struct npt_ring *const wait_ring = pending_ring ? pending_ring
++                                                   : r->com->base.device->ring;
+    const uint32_t seqno = s->pending_seqno;
++   const npt_ring_stage_ref stage_ref = s->pending_stage_ref;
+    mtx_unlock(&r->lock);
+-   npt_ring_wait_seqno(pending_ring ? pending_ring
+-                                    : r->com->base.device->ring, seqno);
++   if (stage_ref)
++      npt_ring_stage_ref_wait(wait_ring, stage_ref);
++   else
++      npt_ring_wait_seqno(wait_ring, seqno);
+    mtx_lock(&r->lock);
+    /* Another Unmap may have resubmitted the slot meanwhile. */
+    if (s->in_flight && s->pending_seqno == seqno &&
++       s->pending_stage_ref == stage_ref &&
+        s->pending_ring == pending_ring) {
+       s->in_flight = false;
+       s->pending_ring = NULL;
++      s->pending_stage_ref = 0;
+    }
+ }
+ 
+@@ -356,7 +391,8 @@ next_slot_locked(struct npt_d3d_map_ring *r, bool *wait)
+ 
+    const uint32_t cnt = r->active_count;
+    uint32_t next = (r->current_slot + 1u) % cnt;
+-   if (!r->slots[next].in_flight && !slot_held_locked(r, next))
++   if (!slot_held_locked(r, next) &&
++       slot_check_retired_locked(r, &r->slots[next]))
+       return next;
+ 
+    /* Grow path: bring up a fresh slot at active_count. */
+@@ -364,10 +400,10 @@ next_slot_locked(struct npt_d3d_map_ring *r, bool *wait)
+       return cnt;
+ 
+    /* At cap (or grow failed): the first slot no open Map holds, waiting
+-    * for the host there. */
++    * for the host there only if still genuinely in flight. */
+    for (uint32_t i = 0; i < cnt && slot_held_locked(r, next); i++)
+       next = (next + 1u) % cnt;
+-   *wait = r->slots[next].in_flight;
++   *wait = !slot_check_retired_locked(r, &r->slots[next]);
+    return next;
+ }
+ 
+@@ -395,9 +431,16 @@ npt_d3d_map_ring_open(struct npt_d3d_map_ring *r,
+       find_record_locked(r, rec->context, rec->subresource);
+    if (!slot_rec) {
+       if (r->record_count == r->record_cap) {
+-         const uint32_t cap = r->record_cap ? r->record_cap * 2u : 2u;
+-         struct npt_d3d_map_record *records =
+-            realloc(r->records, cap * sizeof(*records));
++         const uint32_t cap = r->record_cap ? r->record_cap * 2u : 4u;
++         struct npt_d3d_map_record *records;
++         if (r->records == r->inline_records) {
++            records = malloc(cap * sizeof(*records));
++            if (records)
++               memcpy(records, r->inline_records,
++                      r->record_count * sizeof(*records));
++         } else {
++            records = realloc(r->records, cap * sizeof(*records));
++         }
+          if (!records) {
+             mtx_unlock(&r->lock);
+             return false;
+@@ -428,7 +471,7 @@ npt_d3d_map_ring_open(struct npt_d3d_map_ring *r,
+          rec->slot = next_slot_locked(r, &wait);
+       } else {
+          rec->slot = 0;
+-         wait = r->slots && r->slots[0].in_flight;
++         wait = r->slots && !slot_check_retired_locked(r, &r->slots[0]);
+       }
+       r->current_slot = rec->slot;
+       break;
+@@ -470,7 +513,7 @@ npt_d3d_map_ring_find(struct npt_d3d_map_ring *r, const void *context,
+ void
+ npt_d3d_map_ring_close(struct npt_d3d_map_ring *r, const void *context,
+                        uint32_t subresource, struct npt_ring *ring,
+-                       uint32_t seqno)
++                       uint32_t seqno, npt_ring_stage_ref stage_ref)
+ {
+    mtx_lock(&r->lock);
+    struct npt_d3d_map_record *rec =
+@@ -479,6 +522,7 @@ npt_d3d_map_ring_close(struct npt_d3d_map_ring *r, const void *context,
+       if (ring && rec->slot < r->active_count) {
+          struct npt_d3d_map_slot *s = &r->slots[rec->slot];
+          s->pending_seqno = seqno;
++         s->pending_stage_ref = stage_ref;
+          s->pending_ring = ring;
+          s->in_flight = true;
+       }
+@@ -780,11 +824,13 @@ npt_d3d11_buffer_map_find(struct npt_d3d11_buffer *b, const void *context,
+ 
+ void
+ npt_d3d11_buffer_map_close(struct npt_d3d11_buffer *b, const void *context,
+-                           struct npt_ring *ring, uint32_t seqno)
++                           struct npt_ring *ring, uint32_t seqno,
++                           npt_ring_stage_ref stage_ref)
+ {
+    struct npt_d3d11_buffer_aux *aux = buf_aux(b);
+    if (aux)
+-      npt_d3d_map_ring_close(&aux->map_ring, context, 0, ring, seqno);
++      npt_d3d_map_ring_close(&aux->map_ring, context, 0, ring, seqno,
++                             stage_ref);
+ }
+ 
+ uint32_t
+@@ -995,12 +1041,14 @@ static bool
  update_send(struct npt_ring *ring, uint64_t context_id, uint64_t resource_id,
              uint32_t subresource,
              const D3D11_BOX *box, uint32_t row_pitch, uint32_t depth_pitch,
@@ -396,7 +838,7 @@ index 222f0cd..cb3a312 100644
  }
  
  bool
-@@ -1009,13 +1011,14 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+@@ -1009,13 +1057,14 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
                      uint32_t subresource, const D3D11_BOX *box,
                      uint32_t row_pitch, uint32_t depth_pitch,
                      const void *data, uint64_t full, uint64_t copy,
@@ -412,7 +854,7 @@ index 222f0cd..cb3a312 100644
  
     const uint64_t cap = NPT_RESOURCE_UPDATE_CHUNK_BYTES;
     const uint8_t *src = data;
-@@ -1023,6 +1026,13 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+@@ -1023,6 +1072,13 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
      * band but the final one reads its whole footprint. */
     const uint64_t tail = full - copy;
     bool ok = true;
@@ -426,7 +868,7 @@ index 222f0cd..cb3a312 100644
  
     if (split && split->buffer) {
        const uint32_t left = split->extent.left;
-@@ -1031,7 +1041,8 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+@@ -1031,7 +1087,8 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
           const uint32_t r = right - l > cap ? l + (uint32_t)cap : right;
           const D3D11_BOX b = { l, 0, 0, r, 1, 1 };
           ok = update_send(ring, context_id, resource_id, subresource, &b, 0, 0,
@@ -436,7 +878,7 @@ index 222f0cd..cb3a312 100644
           l = r;
        }
        return ok;
-@@ -1060,7 +1071,8 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+@@ -1060,7 +1117,8 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
           b.back = b.front + n;
           ok = update_send(ring, context_id, resource_id, subresource, &b, row_pitch,
                            depth_pitch, src + (uint64_t)depth_pitch * s0, band,
@@ -446,7 +888,7 @@ index 222f0cd..cb3a312 100644
        }
        return ok;
     }
-@@ -1083,7 +1095,8 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+@@ -1083,7 +1141,8 @@ npt_resource_update(struct npt_ring *ring, uint64_t context_id,
                            depth_pitch,
                            src + (uint64_t)depth_pitch * s +
                               (uint64_t)row_pitch * r0,
@@ -456,11 +898,56 @@ index 222f0cd..cb3a312 100644
        }
     }
     return ok;
+@@ -1565,12 +1624,13 @@ void npt_d3d11_texture_map_set_byte_size(struct npt_d3d11_texture *t,
+ 
+ void npt_d3d11_texture_map_close(struct npt_d3d11_texture *t,
+                                  const void *context, uint32_t subresource,
+-                                 struct npt_ring *ring, uint32_t seqno)
++                                 struct npt_ring *ring, uint32_t seqno,
++                                 npt_ring_stage_ref stage_ref)
+ {
+    struct npt_d3d11_texture_aux *aux = tex_aux(t);
+    if (aux)
+       npt_d3d_map_ring_close(&aux->map_ring, context, subresource, ring,
+-                             seqno);
++                             seqno, stage_ref);
+ }
+ 
+ uint32_t npt_d3d11_texture_get_cached_row_pitch(const struct npt_d3d11_texture *t)
 diff --git a/src/virtio/neptune/npt_resource.h b/src/virtio/neptune/npt_resource.h
-index 01d1ba6..bb106bd 100644
+index 01d1ba6..b50d3b3 100644
 --- a/src/virtio/neptune/npt_resource.h
 +++ b/src/virtio/neptune/npt_resource.h
-@@ -206,6 +206,7 @@ bool npt_resource_update(struct npt_ring *ring, uint64_t context_id,
+@@ -46,6 +46,8 @@ struct npt_d3d_map_slot {
+    uint32_t offset;
+    /* Next rotate must wait until host head passes this. */
+    uint32_t pending_seqno;
++   /* Non-zero when the Unmap was staged: wait/passed queries stage epoch. */
++   npt_ring_stage_ref pending_stage_ref;
+    /* Ring the Unmap was submitted on; NULL = dev->ring. */
+    struct npt_ring *pending_ring;
+    bool in_flight;
+@@ -94,7 +96,9 @@ struct npt_d3d_map_ring {
+    uint32_t current_slot;
+    /* max_slots entries, allocated with the first shmem; NULL until then. */
+    struct npt_d3d_map_slot *slots;
+-   /* Open Maps: record_count of record_cap entries. */
++   /* Open Maps: record_count of record_cap entries.  inline_records avoids
++    * heap alloc/free for the common 1-2 concurrent open Maps case. */
++   struct npt_d3d_map_record inline_records[2];
+    struct npt_d3d_map_record *records;
+    uint32_t record_count, record_cap;
+ };
+@@ -164,7 +168,7 @@ bool npt_d3d_map_ring_find(struct npt_d3d_map_ring *r, const void *context,
+  * the slot before the host has copied out of it. */
+ void npt_d3d_map_ring_close(struct npt_d3d_map_ring *r, const void *context,
+                             uint32_t subresource, struct npt_ring *ring,
+-                            uint32_t seqno);
++                            uint32_t seqno, npt_ring_stage_ref stage_ref);
+ 
+ /* Orders `ring` after the host's create of the slot's shmem; call before
+  * a command on `ring` names the slot. */
+@@ -206,6 +210,7 @@ bool npt_resource_update(struct npt_ring *ring, uint64_t context_id,
                           uint32_t subresource, const D3D11_BOX *box,
                           uint32_t row_pitch, uint32_t depth_pitch,
                           const void *data, uint64_t full, uint64_t copy,
@@ -468,6 +955,447 @@ index 01d1ba6..bb106bd 100644
                           const struct npt_update_split *split);
  
  /* Texel rows covered by one row of memory: 4 for block-compressed
+@@ -298,7 +303,7 @@ bool npt_d3d11_buffer_map_find(struct npt_d3d11_buffer *b,
+                                struct npt_d3d_map_record *out);
+ void npt_d3d11_buffer_map_close(struct npt_d3d11_buffer *b,
+                                 const void *context, struct npt_ring *ring,
+-                                uint32_t seqno);
++                                uint32_t seqno, npt_ring_stage_ref stage_ref);
+ 
+ /* Byte offset of a slot in its (pool-shared) shmem. */
+ uint32_t npt_d3d11_buffer_slot_offset(const struct npt_d3d11_buffer *b,
+@@ -395,7 +400,8 @@ void npt_d3d11_texture_map_set_byte_size(struct npt_d3d11_texture *t,
+                                          uint32_t byte_size);
+ void npt_d3d11_texture_map_close(struct npt_d3d11_texture *t,
+                                  const void *context, uint32_t subresource,
+-                                 struct npt_ring *ring, uint32_t seqno);
++                                 struct npt_ring *ring, uint32_t seqno,
++                                 npt_ring_stage_ref stage_ref);
+ 
+ /* 0 = uncached: next Map must take the sync path to learn the
+  * host's pitches.  Once cached, Map returns a shmem pointer with no
+diff --git a/src/virtio/neptune/npt_ring.c b/src/virtio/neptune/npt_ring.c
+index 9a31a09..1d5e2a4 100644
+--- a/src/virtio/neptune/npt_ring.c
++++ b/src/virtio/neptune/npt_ring.c
+@@ -8,6 +8,7 @@
+ #include "npt_device.h"
+ #include "npt_profile.h"
+ #include "npt_tls.h"
++#include "neptune-protocol/npt_protocol_defs.h"
+ 
+ #include "util/os_misc.h"
+ #ifndef _WIN32
+@@ -326,10 +327,12 @@ npt_ring_submit_locked(struct npt_ring *ring, const void *data,
+ 
+ /* Thread exit: publish what the thread still holds and hand the stage
+  * over for adoption -- or free it, when the ring went first. */
+-static void
++static void NPT_TSS_DTOR_CC
+ npt_ring_stage_thread_exit(void *data)
+ {
+    struct npt_ring_stage *stage = data;
++   if (!stage)
++      return;
+    npt_ring_lock_acquire(&stage->lock);
+    if (stage->ring) {
+       npt_ring_stage_flush_locked(stage);
+@@ -339,7 +342,8 @@ npt_ring_stage_thread_exit(void *data)
+       npt_ring_lock_release(&stage->lock);
+       free(stage);
+    }
+-   npt_tl_stage = NULL;
++   if (npt_tl_stage == stage)
++      npt_tl_stage = NULL;
+ }
+ 
+ /* Dynamic unload of the driver: the stage key's destructor is code in this
+@@ -389,7 +393,12 @@ npt_ring_stage_get(struct npt_ring *ring)
+       /* A thread stages on one ring only. */
+       if (stage->ring)
+          return NULL;
+-      /* Left over from a destroyed ring: the destroy left it to us. */
++      /* Left over from a destroyed ring: the destroy left it to us.
++       * Clear the FLS slot before freeing so thread exit / DLL unload
++       * cannot invoke npt_ring_stage_thread_exit on a freed pointer if
++       * no new stage is acquired below. */
++      if (npt_stage_key_ok)
++         tss_set(npt_stage_key, NULL);
+       free(stage);
+       npt_tl_stage = NULL;
+       stage = NULL;
+@@ -425,6 +434,8 @@ npt_ring_stage_get(struct npt_ring *ring)
+          stage->index = count;
+          atomic_store_explicit(&stage->used, 0, memory_order_relaxed);
+          atomic_store_explicit(&stage->epoch, 0, memory_order_relaxed);
++         for (uint32_t j = 0; j < NPT_RING_STAGE_SEQNO_HISTORY; j++)
++            atomic_store_explicit(&stage->flush_seqnos[j], 0, memory_order_relaxed);
+          stage->live = true;
+          stage->last_ref = 0;
+          atomic_store_explicit(&ring->stages[count], stage,
+@@ -452,24 +463,30 @@ npt_ring_stage_flush_locked(struct npt_ring_stage *stage)
+    if (!used)
+       return;
+    struct npt_ring *ring = stage->ring;
++   uint32_t flush_seqno = 0;
+    if (ring) {
+       npt_ring_lock_acquire(&ring->lock);
+       npt_ring_submit_locked(ring, stage->buf, used);
++      flush_seqno = ring->cur;
+       npt_profile_record_stage_flush(&ring->profile, used);
+       npt_ring_unlock_and_notify(ring);
+    }
++   const uint64_t old_epoch =
++      atomic_load_explicit(&stage->epoch, memory_order_relaxed);
++   atomic_store_explicit(
++      &stage->flush_seqnos[old_epoch & (NPT_RING_STAGE_SEQNO_HISTORY - 1u)],
++      flush_seqno, memory_order_relaxed);
+    atomic_store_explicit(&stage->used, 0, memory_order_relaxed);
+-   /* Release: a thread that sees the new epoch appends behind the bytes
+-    * just published (ring positions are handed out under ring->lock). */
+-   atomic_store_explicit(&stage->epoch,
+-                         atomic_load_explicit(&stage->epoch,
+-                                              memory_order_relaxed) + 1,
+-                         memory_order_release);
++   /* Release: a thread that sees the new epoch also observes flush_seqnos
++    * and appends behind the bytes just published (ring positions are
++    * handed out under ring->lock). */
++   atomic_store_explicit(&stage->epoch, old_epoch + 1, memory_order_release);
+ }
+ 
+ /* Stage the command; false when it must go straight to the ring. */
+ static bool
+-npt_ring_stage_append(struct npt_ring *ring, const void *data, uint32_t size)
++npt_ring_stage_append_ref(struct npt_ring *ring, const void *data,
++                          uint32_t size, npt_ring_stage_ref *out_ref)
+ {
+    if (size > NPT_RING_STAGE_SIZE)
+       return false;
+@@ -488,6 +505,48 @@ npt_ring_stage_append(struct npt_ring *ring, const void *data, uint32_t size)
+    }
+    memcpy(stage->buf + used, data, size);
+    atomic_store_explicit(&stage->used, used + size, memory_order_release);
++   const npt_ring_stage_ref ref = npt_ring_stage_ref_pack(
++      stage, atomic_load_explicit(&stage->epoch, memory_order_relaxed));
++   stage->last_ref = ref;
++   npt_ring_lock_release(&stage->lock);
++   if (out_ref)
++      *out_ref = ref;
++   return true;
++}
++
++static bool
++npt_ring_stage_append(struct npt_ring *ring, const void *data, uint32_t size)
++{
++   return npt_ring_stage_append_ref(ring, data, size, NULL);
++}
++
++static bool
++npt_ring_stage_append_split(struct npt_ring *ring,
++                            const void *header, uint32_t header_size,
++                            const void *payload, uint32_t payload_size,
++                            uint32_t payload_padded_size)
++{
++   const uint32_t total = header_size + payload_padded_size;
++   if (total > NPT_RING_STAGE_SIZE)
++      return false;
++   struct npt_ring_stage *stage = npt_ring_stage_get(ring);
++   if (!stage)
++      return false;
++   npt_ring_lock_acquire(&stage->lock);
++   if (unlikely(!stage->ring)) {
++      npt_ring_lock_release(&stage->lock);
++      return false;
++   }
++   uint32_t used = atomic_load_explicit(&stage->used, memory_order_relaxed);
++   if (used + total > NPT_RING_STAGE_SIZE) {
++      npt_ring_stage_flush_locked(stage);
++      used = 0;
++   }
++   uint8_t *dst = stage->buf + used;
++   memcpy(dst, header, header_size);
++   if (payload_size)
++      memcpy(dst + header_size, payload, payload_size);
++   atomic_store_explicit(&stage->used, used + total, memory_order_release);
+    stage->last_ref = npt_ring_stage_ref_pack(
+       stage, atomic_load_explicit(&stage->epoch, memory_order_relaxed));
+    npt_ring_lock_release(&stage->lock);
+@@ -551,6 +610,63 @@ npt_ring_stage_ensure_flushed(struct npt_ring *ring, npt_ring_stage_ref ref)
+    npt_ring_lock_release(&stage->lock);
+ }
+ 
++bool
++npt_ring_stage_ref_passed(struct npt_ring *ring, npt_ring_stage_ref ref)
++{
++   const uint32_t index = npt_ring_stage_ref_index(ref);
++   if (!ring || !index)
++      return true;
++   struct npt_ring_stage *stage = npt_ring_stage_at(ring, index - 1);
++   if (!stage)
++      return true;
++   const uint64_t ref_epoch = npt_ring_stage_ref_epoch(ref);
++   const uint64_t cur_epoch =
++      atomic_load_explicit(&stage->epoch, memory_order_acquire);
++   if (cur_epoch <= ref_epoch)
++      return false;
++   const uint64_t delta = cur_epoch - ref_epoch;
++   const uint64_t target_epoch =
++      (delta < NPT_RING_STAGE_SEQNO_HISTORY)
++         ? ref_epoch
++         : (cur_epoch - (NPT_RING_STAGE_SEQNO_HISTORY - 1u));
++   const uint32_t seqno = atomic_load_explicit(
++      &stage->flush_seqnos[target_epoch & (NPT_RING_STAGE_SEQNO_HISTORY - 1u)],
++      memory_order_relaxed);
++   return npt_ring_seqno_passed(ring, seqno);
++}
++
++void
++npt_ring_stage_ref_wait(struct npt_ring *ring, npt_ring_stage_ref ref)
++{
++   const uint32_t index = npt_ring_stage_ref_index(ref);
++   if (!ring || !index)
++      return;
++   struct npt_ring_stage *stage = npt_ring_stage_at(ring, index - 1);
++   if (!stage)
++      return;
++   const uint64_t ref_epoch = npt_ring_stage_ref_epoch(ref);
++   uint64_t cur_epoch =
++      atomic_load_explicit(&stage->epoch, memory_order_acquire);
++   if (cur_epoch <= ref_epoch) {
++      npt_ring_lock_acquire(&stage->lock);
++      if (atomic_load_explicit(&stage->epoch, memory_order_relaxed) <= ref_epoch)
++         npt_ring_stage_flush_locked(stage);
++      cur_epoch = atomic_load_explicit(&stage->epoch, memory_order_acquire);
++      npt_ring_lock_release(&stage->lock);
++      if (cur_epoch <= ref_epoch)
++         return;
++   }
++   const uint64_t delta = cur_epoch - ref_epoch;
++   const uint64_t target_epoch =
++      (delta < NPT_RING_STAGE_SEQNO_HISTORY)
++         ? ref_epoch
++         : (cur_epoch - (NPT_RING_STAGE_SEQNO_HISTORY - 1u));
++   const uint32_t seqno = atomic_load_explicit(
++      &stage->flush_seqnos[target_epoch & (NPT_RING_STAGE_SEQNO_HISTORY - 1u)],
++      memory_order_relaxed);
++   npt_ring_wait_seqno(ring, seqno);
++}
++
+ void
+ npt_ring_stage_flush_index(struct npt_ring *ring, uint32_t index)
+ {
+@@ -1300,6 +1416,87 @@ npt_ring_submit_raw_seqno(struct npt_ring *ring, const void *data,
+    return ok;
+ }
+ 
++bool
++npt_ring_submit_raw_with_payload_staged(struct npt_ring *ring,
++                                        const void *header, uint32_t header_size,
++                                        const void *payload, uint32_t payload_size,
++                                        uint32_t payload_padded_size)
++{
++   if (!ring || !header || !header_size)
++      return false;
++   if (payload_size && !payload)
++      return false;
++   if (payload_size > payload_padded_size)
++      return false;
++
++   if (ring->staging &&
++       npt_ring_stage_append_split(ring, header, header_size,
++                                   payload, payload_size, payload_padded_size))
++      return true;
++
++   return npt_ring_submit_raw_with_payload(ring, header, header_size,
++                                           payload, payload_size,
++                                           payload_padded_size);
++}
++
++bool
++npt_ring_submit_raw_staged_seqno(struct npt_ring *ring, const void *data,
++                                 uint32_t size, uint32_t *out_seqno,
++                                 npt_ring_stage_ref *out_stage_ref)
++{
++   if (out_seqno)
++      *out_seqno = 0;
++   if (out_stage_ref)
++      *out_stage_ref = 0;
++   if (!ring || !data || !size)
++      return false;
++
++   if (ring->staging && out_stage_ref) {
++      npt_ring_stage_ref ref = 0;
++      if (npt_ring_stage_append_ref(ring, data, size, &ref)) {
++         *out_stage_ref = ref;
++         return true;
++      }
++   }
++
++   return npt_ring_submit_raw_seqno(ring, data, size, out_seqno);
++}
++
++/* Async fire-and-forget D3D11 DeviceContext{,1..3} state/draw/dispatch/copy
++ * methods can coalesce in the calling thread's stage buffer just like D3D12
++ * command list recording; ordering boundaries (Flush, Flush1, End, GetData,
++ * ExecuteCommandList, FinishCommandList, Map, and Context4 Signal/Wait)
++ * stay immediate and flush the stage ahead of themselves. */
++static inline bool
++npt_cmd_is_d3d11_stageable(uint32_t cmd_type)
++{
++   if (((cmd_type >> 24) & 0xFFu) != 255u)
++      return false;
++   const uint32_t iface_id = (cmd_type >> 8) & 0xFFFFu;
++   const uint32_t method = cmd_type & 0xFFu;
++   switch (iface_id) {
++   case NPT_IFACE_ID_ID3D11DeviceContext:
++      switch (method) {
++      case NPT_METHOD_ID3D11DeviceContext_Map:
++      case NPT_METHOD_ID3D11DeviceContext_End:
++      case NPT_METHOD_ID3D11DeviceContext_GetData:
++      case NPT_METHOD_ID3D11DeviceContext_ExecuteCommandList:
++      case NPT_METHOD_ID3D11DeviceContext_Flush:
++      case NPT_METHOD_ID3D11DeviceContext_FinishCommandList:
++         return false;
++      default:
++         return true;
++      }
++   case NPT_IFACE_ID_ID3D11DeviceContext1:
++   case NPT_IFACE_ID_ID3D11DeviceContext2:
++      return true;
++   case NPT_IFACE_ID_ID3D11DeviceContext3:
++      return method != NPT_METHOD_ID3D11DeviceContext3_Flush1;
++   default:
++      return false;
++   }
++}
++
+ struct npt_cs_encoder *
+ npt_ring_submit_command_init(struct npt_ring *ring,
+                              struct npt_ring_submit_command *submit,
+@@ -1312,7 +1509,8 @@ npt_ring_submit_command_init(struct npt_ring *ring,
+    submit->reply_size = reply_size;
+    submit->enc.cur = (uint8_t *)cmd_data;
+    submit->enc.end = (uint8_t *)cmd_data + cmd_size;
+-   memset(&submit->dec, 0, sizeof(submit->dec));
++   if (unlikely(reply_size))
++      memset(&submit->dec, 0, sizeof(submit->dec));
+    submit->reply_shmem = NULL;
+    submit->reply_offset = 0;
+    submit->seqno = 0;
+@@ -1333,11 +1531,16 @@ npt_ring_submit_command(struct npt_ring *ring,
+    struct npt_profile_submit_state prof;
+    npt_profile_submit_begin(submit, ring->direct_size, &prof);
+ 
+-   if (submit->staged && !submit->reply_size && ring->staging &&
+-       npt_ring_stage_append(ring, submit->cmd_data,
+-                             (uint32_t)submit->cmd_size)) {
+-      npt_profile_submit_finalize(&ring->profile, &prof);
+-      return;
++   if (!submit->reply_size && ring->staging) {
++      const bool can_stage = submit->staged ||
++         (submit->cmd_size >= sizeof(uint32_t) &&
++          npt_cmd_is_d3d11_stageable(*(const uint32_t *)submit->cmd_data));
++      if (can_stage &&
++          npt_ring_stage_append(ring, submit->cmd_data,
++                                (uint32_t)submit->cmd_size)) {
++         npt_profile_submit_finalize(&ring->profile, &prof);
++         return;
++      }
+    }
+ 
+    /* Immediate: behind everything this thread has staged. */
+diff --git a/src/virtio/neptune/npt_ring.h b/src/virtio/neptune/npt_ring.h
+index 4c3ae55..d727e4c 100644
+--- a/src/virtio/neptune/npt_ring.h
++++ b/src/virtio/neptune/npt_ring.h
+@@ -168,10 +168,14 @@ npt_ring_lock_release(struct npt_ring_lock *l)
+  * uncontended in the common case.  Lock order is stage -> ring; no
+  * thread holds its own stage lock while taking another's.
+  */
++/* Per-thread staging buffer size.  16 KiB coalesces ~250-400 D3D11/D3D12
++ * commands per ring lock + fence while keeping rename-ring recycle latency
++ * low and staying well below direct_size on a 2 MiB primary ring. */
+ #define NPT_RING_STAGE_SIZE (16u * 1024u)
+ /* Bounded by the reader masks in the descriptor tracking (one bit per
+  * stage); a thread past the limit submits immediately. */
+ #define NPT_RING_STAGE_MAX  64u
++#define NPT_RING_STAGE_SEQNO_HISTORY 256u
+ 
+ struct npt_ring_stage {
+    struct npt_ring_lock lock;
+@@ -184,6 +188,9 @@ struct npt_ring_stage {
+    /* Flushes completed.  A command appended while epoch == e is
+     * published by flush e + 1.  Never rewinds, across adoption too. */
+    _Atomic uint64_t epoch;
++   /* Ring position (ring->cur) published when flush epoch e drained to
++    * the ring; indexed by e & (NPT_RING_STAGE_SEQNO_HISTORY - 1). */
++   _Atomic uint32_t flush_seqnos[NPT_RING_STAGE_SEQNO_HISTORY];
+    /* Cleared by the owning thread at exit; a later thread adopts the
+     * stage.  Guarded by lock. */
+    bool live;
+@@ -356,6 +363,15 @@ bool
+ npt_ring_submit_raw_seqno(struct npt_ring *ring, const void *data,
+                           uint32_t size, uint32_t *out_seqno);
+ 
++/* Staged twin of npt_ring_submit_raw_seqno for high-frequency async
++ * unmaps on single-ring devices: appends to the thread's stage buffer
++ * and returns a non-zero *out_stage_ref (with *out_seqno = 0), falling
++ * back to an immediate ring submit when staging is off or unavailable. */
++bool
++npt_ring_submit_raw_staged_seqno(struct npt_ring *ring, const void *data,
++                                 uint32_t size, uint32_t *out_seqno,
++                                 npt_ring_stage_ref *out_stage_ref);
++
+ /* Submit [header || payload || padding] without forcing the caller to
+  * first coalesce into one malloc'd buffer.  Reserves
+  * header_size + payload_padded_size bytes in the ring (so the host
+@@ -370,6 +386,16 @@ npt_ring_submit_raw_with_payload(struct npt_ring *ring,
+                                  const void *payload, uint32_t payload_size,
+                                  uint32_t payload_padded_size);
+ 
++/* Staged twin of npt_ring_submit_raw_with_payload for small context-
++ * ordered updates (e.g. constant buffer UpdateSubresource): appends
++ * directly into the thread's stage buffer when staging is active and
++ * the total fits within the stage cap. */
++bool
++npt_ring_submit_raw_with_payload_staged(struct npt_ring *ring,
++                                        const void *header, uint32_t header_size,
++                                        const void *payload, uint32_t payload_size,
++                                        uint32_t payload_padded_size);
++
+ /* Order `ring` after the host's create of `shmem`, once per shmem and
+  * ring: every later command on `ring` may name shmem->res_id.  A
+  * virtqueue-seqno roundtrip (SUBMIT via the renderer's sync path +
+@@ -452,6 +478,16 @@ npt_ring_stage_last_ref(struct npt_ring *ring);
+ void
+ npt_ring_stage_ensure_flushed(struct npt_ring *ring, npt_ring_stage_ref ref);
+ 
++/* True once the staged append `ref` has been flushed to `ring` AND the
++ * host has advanced head past its ring position.  Non-blocking. */
++bool
++npt_ring_stage_ref_passed(struct npt_ring *ring, npt_ring_stage_ref ref);
++
++/* Flush the stage holding `ref` (including the calling thread's own
++ * stage) if still buffered, then wait until the host has consumed it. */
++void
++npt_ring_stage_ref_wait(struct npt_ring *ring, npt_ring_stage_ref ref);
++
+ /* Publish everything stage `index` (1-based) holds. */
+ void
+ npt_ring_stage_flush_index(struct npt_ring *ring, uint32_t index);
+diff --git a/src/virtio/neptune/npt_tls.c b/src/virtio/neptune/npt_tls.c
+index c4748bf..714e0c7 100644
+--- a/src/virtio/neptune/npt_tls.c
++++ b/src/virtio/neptune/npt_tls.c
+@@ -30,7 +30,7 @@ static tss_t npt_tls_key;
+ /* 0=uninit, 1=initing, 2=done, 3=failed-stay-off */
+ static _Atomic int npt_tls_init_state;
+ 
+-static void
++static void NPT_TSS_DTOR_CC
+ npt_tls_free(void *data)
+ {
+    struct npt_tls *tls = data;
 diff --git a/src/virtio/neptune/npt_workaround.h b/src/virtio/neptune/npt_workaround.h
 index f34830a..7ae2de7 100644
 --- a/src/virtio/neptune/npt_workaround.h
@@ -527,7 +1455,7 @@ index 2826778..cc929a3 100644
           * carry destructors in this image; free them before it goes.
           * Process termination keeps the image mapped until the end. */
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
-index 8956126..888ce4d 100644
+index 8956126..5669ded 100644
 --- a/src/virtio/neptune/triton/triton.h
 +++ b/src/virtio/neptune/triton/triton.h
 @@ -82,11 +82,16 @@ typedef struct TRITON_DEVICE {
@@ -547,7 +1475,22 @@ index 8956126..888ce4d 100644
  
      /* The reconciled VS currently bound on the context, or NULL when the app's
       * own VS is bound.  A reconciled VS belongs to one layout; if a resolve
-@@ -125,13 +130,36 @@ typedef struct TRITON_DEVICE {
+@@ -94,6 +99,14 @@ typedef struct TRITON_DEVICE {
+      * and feed the draw mistyped vertex data. */
+     ID3D11VertexShader             *pBoundReconVS;
+ 
++    /* Lazily resolved host IA input layout & VS bindings: tracked here so
++     * IaSetInputLayout + VsSetShader defer resolution until Draw, avoiding
++     * phantom (new IL, old VS) builds and redundant context binds. */
++    ID3D11InputLayout              *pBoundLayout;
++    ID3D11VertexShader             *pBoundVS;
++    BOOL                            ilDirty;
++    BOOL                            ilBoundOnce;
++
+     /* Target-independent rasterization (tritonShader.c): the bound PS
+      * (weak, cleared from its destroy path), the bound rasterizer's
+      * ForcedSampleCount, and the host PS the context last received, the
+@@ -125,13 +138,36 @@ typedef struct TRITON_DEVICE {
      const D3D11DDI_CORELAYER_DEVICECALLBACKS        *pUMCallbacks;
  
      /* Kernel context for present submission, created lazily via
@@ -586,7 +1529,7 @@ index 8956126..888ce4d 100644
  
      /* Escapes, runtime virtio context and residency requests on the
       * runtime's kernel device (tritonKm.h); its lock is kmCtxLock. */
-@@ -303,6 +331,7 @@ typedef struct TRITON_RESOURCE {
+@@ -303,6 +339,7 @@ typedef struct TRITON_RESOURCE {
      UINT                   MipLevels;
      UINT                   ArraySize;
      UINT                   BindFlags;
@@ -594,7 +1537,7 @@ index 8956126..888ce4d 100644
      UINT                   MiscFlags;
      UINT                   MapFlags;     /* D3D10_DDI_CPU_ACCESS_* */
      UINT                   Usage;        /* D3D10_DDI_USAGE_* */
-@@ -315,11 +344,21 @@ typedef struct TRITON_RESOURCE {
+@@ -315,11 +352,21 @@ typedef struct TRITON_RESOURCE {
       * via SET_SCANOUT_BLOB. */
      BOOL                   IsPresentable;
  
@@ -616,7 +1559,37 @@ index 8956126..888ce4d 100644
      /* The runtime resource hKMAllocation was minted against
       * (ALLOCATE.hResource); travels with hKMAllocation through identity
       * rotation, since freeing it takes that handle. */
-@@ -446,8 +485,19 @@ typedef enum TRITON_SHADER_KIND {
+@@ -410,9 +457,11 @@ typedef struct TRITON_SAMPLER {
+     ID3D11SamplerState   *pState;
+ } TRITON_SAMPLER, *PTRITON_SAMPLER;
+ 
+-/* One host input layout built for one VS (see tritonResolveInputLayout). */
++/* One host input layout cached per VS input signature (or per VS cookie when
++ * the host backend needs format-reconciled VS copies). */
+ typedef struct TRITON_IL_ENTRY {
+-    UINT64                          VsCookie;   /* cookie of the VS it was built against; 0 = empty */
++    UINT64                          KeyLo;      /* sigHashLo or VsCookie; 0 with KeyHi==0 = empty */
++    UINT64                          KeyHi;      /* sigHashHi (bit 0 set), or 0 for VsCookie mode */
+     ID3D11InputLayout              *pLayout;
+     /* Reconciled VS: a private copy of that VS whose input-signature
+      * component types are retyped from this layout's vertex formats, so
+@@ -422,11 +471,10 @@ typedef struct TRITON_IL_ENTRY {
+     UINT64                          LastUse;    /* LRU stamp from IlClock */
+ } TRITON_IL_ENTRY;
+ 
+-/* Input layouts built per element layout: apps routinely pair one layout
+- * with several vertex shaders, and building a host layout is costly
+- * (signature parse, synthesized DXBC + MD5, host CreateInputLayout), so a
+- * small LRU set keeps the ones for the recently bound shaders. */
+-#define TRITON_IL_CACHE_SIZE 8
++/* Input layouts built per element layout: 64-entry LRU set holds every
++ * distinct VS input signature (or per-VS entry under D3DMetal reconciliation)
++ * without thrashing CreateInputLayout + COM_RELEASE on every draw call. */
++#define TRITON_IL_CACHE_SIZE 64
+ 
+ typedef struct TRITON_ELEMENTLAYOUT {
+     UINT                            NumElements;
+@@ -446,13 +494,30 @@ typedef enum TRITON_SHADER_KIND {
  
  typedef struct TRITON_QUERY {
      ID3D11Query       *pQuery;
@@ -636,7 +1609,18 @@ index 8956126..888ce4d 100644
  typedef struct TRITON_SHADER {
      TRITON_SHADER_KIND     kind;
      void                  *pBytecode;   /* heap copy; freed on destroy */
-@@ -464,16 +514,16 @@ typedef struct TRITON_SHADER {
+     SIZE_T                 cbBytecode;
+     UINT64                 cookie;       /* unique instance id; input-layout cache key */
++    /* Precomputed 128-bit hash of the VS DXBC input signature (ISGN/ISG1) so
++     * vertex shaders sharing an identical input signature reuse one host
++     * ID3D11InputLayout without re-parsing DXBC or thrashing CreateInputLayout. */
++    UINT64                 inputSigHashLo;
++    UINT64                 inputSigHashHi;
++    BOOL                   hasInputSigHash;
+     union {
+         ID3D11DeviceChild       *pDeviceChild;
+         ID3D11VertexShader      *pVS;
+@@ -464,16 +529,16 @@ typedef struct TRITON_SHADER {
      } u;
      /* Stream-output-only GS (created without bytecode): no GS runs, the
       * bound VS/DS output is streamed. The DDI declaration is kept as given;
@@ -657,10 +1641,13 @@ index 8956126..888ce4d 100644
      /* A PS that reads vCoverage keeps its bytecode for the copies bound under
       * target-independent rasterization, one per ForcedSampleCount N in slot
       * log2(N) - 1 (N = 2, 4, 8, 16).  TirTried marks the slots attempted; a
-@@ -496,6 +546,9 @@ void tritonApplyBlendState(PTRITON_DEVICE pD);
+@@ -496,6 +561,12 @@ void tritonApplyBlendState(PTRITON_DEVICE pD);
   * target-independent rasterization for it (tritonShader.c). */
  void tritonUpdateTirPixelShader(PTRITON_DEVICE pD);
  
++/* Resolve and bind the lazy host input layout and VS before a draw (tritonShader.c). */
++void tritonEnsureInputLayout(PTRITON_DEVICE pD);
++
 +/* Resolve and bind a lazy stream-output-only GS before a draw (tritonShader.c). */
 +void tritonEnsureSoOnlyGS(PTRITON_DEVICE pD);
 +
@@ -14475,7 +15462,7 @@ index 0000000..506b09d
 +    f->pfnDeletePixelShader      = tr9_DeletePixelShader;
 +}
 diff --git a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
-index 43541ff..51efd98 100644
+index 43541ff..131f846 100644
 --- a/src/virtio/neptune/triton/tritonDxgi.c
 +++ b/src/virtio/neptune/triton/tritonDxgi.c
 @@ -22,6 +22,9 @@
@@ -14497,7 +15484,17 @@ index 43541ff..51efd98 100644
     return TRUE;
  }
  
-@@ -305,9 +308,9 @@ tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
+@@ -233,7 +236,8 @@ tritonGateTraceMs(void)
+ }
+ 
+ static void
+-tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
++tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait,
++                          BOOL allowPacketGate)
+ {
+    if (!pD->pCtx1)
+       return;
+@@ -305,9 +309,9 @@ tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
                 maxAhead = TRITON_PRESENT_MAX_AHEAD;
              if ((UINT)maxAhead != pD->lastPaceDepthLogged) {
                 pD->lastPaceDepthLogged = (UINT)maxAhead;
@@ -14510,7 +15507,35 @@ index 43541ff..51efd98 100644
              }
              if (v > maxAhead && done < v - maxAhead)
                 paceTarget = v - maxAhead;
-@@ -573,7 +576,10 @@ tritonPresentSubmitCb(PTRITON_DEVICE pD, DXGIDDICB_PRESENT *cb)
+@@ -348,6 +352,27 @@ tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
+       return;
+    }
+ 
++   /* Packet-gated flip present (matching tritonPresent12.c): ask the KMD to
++    * park this flip packet's DMA completion on the token just stamped by
++    * SetEventOnCompletion so DWM/dxgkrnl see GPU-complete frames while our
++    * CPU thread returns and keeps building frame N+1 (paced to maxAhead).
++    * Runs outside presentLock to preserve the presentLock / kmCtxLock
++    * disjointness invariant. */
++   if (wait && allowPacketGate) {
++      VIOGPU_ESCAPE esc;
++      memset(&esc, 0, sizeof(esc));
++      esc.Type = VIOGPU_PRESENT_GATE_HINT;
++      esc.DataLength = 0;
++      if (SUCCEEDED(tritonKmEscape(&pD->Km, &esc))) {
++         wait = FALSE;
++         UINT64 maxAhead = pD->lastFlipChainLength;
++         if (maxAhead == 0 || maxAhead > TRITON_PRESENT_MAX_AHEAD)
++            maxAhead = TRITON_PRESENT_MAX_AHEAD;
++         if (v > maxAhead && done < v - maxAhead)
++            paceTarget = v - maxAhead;
++      }
++   }
++
+    if (!wait) {
+       /* Scanout primary: the KMD orders the flip (see the function comment),
+        * so this present does not wait for its OWN frame -- only, when the
+@@ -573,7 +598,10 @@ tritonPresentSubmitCb(PTRITON_DEVICE pD, DXGIDDICB_PRESENT *cb)
  static void
  tritonPresentAmortize(PTRITON_DEVICE pD)
  {
@@ -14522,7 +15547,7 @@ index 43541ff..51efd98 100644
        pD->pUMCallbacks->pfnPerformAmortizedProcessingCb(pD->hRTCoreLayer);
  }
  
-@@ -595,7 +601,11 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -595,7 +623,11 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
      * context may not exist yet; create it here or the present is lost. */
     if (!pD->hKMContext)
        tritonPresentEnsureKernelContext(pD);
@@ -14535,7 +15560,7 @@ index 43541ff..51efd98 100644
        /* Presents must not be dropped silently in steady state; a burst
         * here means a device lost its kernel context or an allocation-less
         * surface is being presented. */
-@@ -603,7 +613,7 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -603,7 +635,7 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
        LONG n = InterlockedIncrement(&dropCount);
        if (n == 1 || (n & 1023) == 0)
           TR_LOG("Present dropped #%ld (kmalloc=0x%x %ux%u)",
@@ -14544,7 +15569,17 @@ index 43541ff..51efd98 100644
        InterlockedDecrement(&pD->presentInFlight);
        return S_OK;
     }
-@@ -631,11 +641,19 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+@@ -621,7 +653,8 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
+       tritonResourceSyncPresentCompanion(pD, src);
+       tritonPresentUnlock(pD);
+    }
+-   tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */);
++   tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */,
++                             pArgs->Flags.Flip && !pArgs->Flags.Blt && !dst);
+ 
+    /* DXGIDDICB_PRESENT (MSDN):
+     *   hSrcAllocation  the rendered back buffer to present (a flip-primary
+@@ -631,11 +664,19 @@ tritonDxgiPresent(DXGI_DDI_ARG_PRESENT *pArgs)
      *   pDXGIContext    runtime cookie threaded through unchanged. */
     DXGIDDICB_PRESENT cb;
     memset(&cb, 0, sizeof(cb));
@@ -14566,7 +15601,7 @@ index 43541ff..51efd98 100644
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
  }
-@@ -674,7 +692,10 @@ tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *pArgs)
+@@ -674,7 +715,10 @@ tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *pArgs)
     D3DDDICB_SETDISPLAYMODE cb;
     memset(&cb, 0, sizeof(cb));
     cb.hPrimaryAllocation = r->hKMAllocation;
@@ -14578,7 +15613,7 @@ index 43541ff..51efd98 100644
  }
  
  static HRESULT APIENTRY
-@@ -726,8 +747,8 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+@@ -726,8 +770,8 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
     {
        PTRITON_RESOURCE r0 = (PTRITON_RESOURCE)(uintptr_t)pArgs->pResources[0];
        if (r0->IsPresentable && pD->lastFlipChainLength != n) {
@@ -14589,7 +15624,7 @@ index 43541ff..51efd98 100644
           pD->lastFlipChainLength = n;
        }
     }
-@@ -744,31 +765,34 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+@@ -744,31 +788,34 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
        ID3D11Resource *tmpRes    = r0->pResource;
        ID3D11Resource *tmpComp   = r0->pPresentCompanion;
        D3DKMT_HANDLE   tmpAlloc  = r0->hKMAllocation;
@@ -14637,7 +15672,7 @@ index 43541ff..51efd98 100644
        }
     }
  
-@@ -783,6 +807,7 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+@@ -783,6 +830,7 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
      * required to reapply currently bound views" — MSDN). */
     {
        const D3D11DDI_CORELAYER_DEVICECALLBACKS *cb = pD->pUMCallbacks;
@@ -14645,7 +15680,7 @@ index 43541ff..51efd98 100644
        if (cb) {
           if (cb->pfnStateVsSrvCb)
              cb->pfnStateVsSrvCb(pD->hRTCoreLayer, 0,
-@@ -793,20 +818,22 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
+@@ -793,20 +841,22 @@ tritonDxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArg
           if (cb->pfnStatePsSrvCb)
              cb->pfnStatePsSrvCb(pD->hRTCoreLayer, 0,
                                  D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
@@ -14682,7 +15717,7 @@ index 43541ff..51efd98 100644
           if (cb->pfnStateOmRenderTargetsCb)
              cb->pfnStateOmRenderTargetsCb(pD->hRTCoreLayer);
        }
-@@ -913,6 +940,38 @@ tritonBltHostFormat(const TRITON_RESOURCE *r)
+@@ -913,6 +963,38 @@ tritonBltHostFormat(const TRITON_RESOURCE *r)
        ? (DXGI_FORMAT)npt_shared_texture_host_format(r->Format) : r->Format;
  }
  
@@ -14721,7 +15756,7 @@ index 43541ff..51efd98 100644
  /* GPU stretch/convert blit: draw the source box into the dst rect through a
   * fullscreen triangle.  CopySubresourceRegion cannot stretch, and the host
   * D3D stack silently copies ZEROS across format families -- the runtime's
-@@ -934,10 +993,21 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -934,10 +1016,21 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
                       PTRITON_RESOURCE src, UINT SrcSubresource,
                       const D3D11_BOX *box)
  {
@@ -14745,7 +15780,7 @@ index 43541ff..51efd98 100644
     const UINT srcMips  = src->MipLevels ? src->MipLevels : 1;
     const UINT srcMip   = SrcSubresource % srcMips;
     const UINT srcSlice = SrcSubresource / srcMips;
-@@ -979,36 +1049,84 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -979,36 +1072,84 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
     }
  
     const DXGI_FORMAT dstHost = tritonBltHostFormat(dst);
@@ -14848,7 +15883,7 @@ index 43541ff..51efd98 100644
        ID3D11ShaderResourceView_Release(srv);
        return FAILED(hr) ? hr : E_FAIL;
     }
-@@ -1027,6 +1145,7 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1027,6 +1168,7 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
        tritonPresentUnlock(pD);
        ID3D11ShaderResourceView_Release(srv);
        ID3D11RenderTargetView_Release(rtv);
@@ -14856,7 +15891,7 @@ index 43541ff..51efd98 100644
        return E_FAIL;
     }
     ID3D11DeviceContext1 *c = pD->pCtx1;
-@@ -1038,10 +1157,10 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1038,10 +1180,10 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
     ID3D11DeviceContext1_RSSetState(c, NULL);
     {
        D3D11_VIEWPORT vp;
@@ -14871,7 +15906,18 @@ index 43541ff..51efd98 100644
        vp.MinDepth = 0.0f;
        vp.MaxDepth = 1.0f;
        ID3D11DeviceContext1_RSSetViewports(c, 1, &vp);
-@@ -1066,14 +1185,28 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1049,6 +1191,10 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+    ID3D11DeviceContext1_IASetInputLayout(c, NULL);
+    ID3D11DeviceContext1_IASetPrimitiveTopology(c, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext1_VSSetShader(c, pD->pBlitVS, NULL, 0);
++   pD->pBoundLayout  = NULL;
++   pD->pBoundVS      = pD->pBlitVS;
++   pD->pBoundReconVS = NULL;
++   pD->ilDirty       = TRUE;
+    ID3D11DeviceContext1_PSSetShader(c, pD->pBlitPS, NULL, 0);
+    ID3D11DeviceContext1_GSSetShader(c, NULL, NULL, 0);
+    ID3D11DeviceContext1_HSSetShader(c, NULL, NULL, 0);
+@@ -1066,14 +1212,28 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
        ID3D11DeviceContext1_PSSetShaderResources(c, 0, 1, &nullSrv);
        ID3D11DeviceContext1_OMSetRenderTargets(c, 1, &nullRtv, NULL);
     }
@@ -14900,7 +15946,7 @@ index 43541ff..51efd98 100644
        if (cb) {
           if (cb->pfnStateOmRenderTargetsCb)
              cb->pfnStateOmRenderTargetsCb(pD->hRTCoreLayer);
-@@ -1095,10 +1228,12 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1095,10 +1255,12 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
              cb->pfnStatePsShaderCb(pD->hRTCoreLayer);
           if (cb->pfnStateGsShaderCb)
              cb->pfnStateGsShaderCb(pD->hRTCoreLayer);
@@ -14917,7 +15963,7 @@ index 43541ff..51efd98 100644
           if (cb->pfnStatePsSrvCb)
              cb->pfnStatePsSrvCb(pD->hRTCoreLayer, 0, 1);
           if (cb->pfnStatePsSamplerCb)
-@@ -1110,6 +1245,26 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1110,6 +1272,27 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
     return S_OK;
  }
  
@@ -14930,7 +15976,8 @@ index 43541ff..51efd98 100644
 +tritonDxgiBltFinishPresent(PTRITON_DEVICE pD,
 +                           PTRITON_RESOURCE dst, PTRITON_RESOURCE src)
 +{
-+   tritonPresentFlushAndGate(pD, TRUE /* arm */, !dst->IsPresentable /* wait */);
++   tritonPresentFlushAndGate(pD, TRUE /* arm */, !dst->IsPresentable /* wait */,
++                             FALSE /* allowPacketGate */);
 +   if (!dst->IsPresentable) {
 +      pD->pendingPresentBltDst =
 +         dst->hKMAllocation ? dst->hKMAllocation : dst->hOpenKMAllocation;
@@ -14944,7 +15991,7 @@ index 43541ff..51efd98 100644
  /* Shared body for Blt and Blt1.  Blt has no explicit source rectangle
   * (the whole source subresource is the implied src); Blt1 passes one. */
  static HRESULT
-@@ -1140,7 +1295,7 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
+@@ -1140,7 +1323,7 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
                                                (DXGI_FORMAT)dst->Format);
        tritonPresentUnlock(pD);
        if (Flags.Present)
@@ -14953,7 +16000,7 @@ index 43541ff..51efd98 100644
        InterlockedDecrement(&pD->presentInFlight);
        return S_OK;
     }
-@@ -1177,7 +1332,7 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
+@@ -1177,7 +1360,7 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
                                              src, SrcSubresource, &box);
           if (SUCCEEDED(shr)) {
              if (Flags.Present)
@@ -14962,7 +16009,7 @@ index 43541ff..51efd98 100644
              InterlockedDecrement(&pD->presentInFlight);
              return S_OK;
           }
-@@ -1205,9 +1360,11 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
+@@ -1205,9 +1388,11 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
                                                src->pResource, SrcSubresource,
                                                &box);
     tritonPresentUnlock(pD);
@@ -14976,7 +16023,7 @@ index 43541ff..51efd98 100644
     InterlockedDecrement(&pD->presentInFlight);
     return S_OK;
  }
-@@ -1320,12 +1477,14 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1320,12 +1505,14 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
     InterlockedIncrement(&pD->presentInFlight);   /* see tritonDxgiPresent */
     if (!pD->hKMContext)
        tritonPresentEnsureKernelContext(pD);
@@ -14993,7 +16040,13 @@ index 43541ff..51efd98 100644
        InterlockedDecrement(&pD->presentInFlight);
        return S_OK;
     }
-@@ -1342,11 +1501,19 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1338,15 +1525,24 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+       tritonResourceSyncPresentCompanion(pD, src);
+       tritonPresentUnlock(pD);
+    }
+-   tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */);
++   tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */,
++                             pArgs->Flags.Flip && !pArgs->Flags.Blt && !dst);
  
     DXGIDDICB_PRESENT cb;
     memset(&cb, 0, sizeof(cb));
@@ -15015,7 +16068,7 @@ index 43541ff..51efd98 100644
     tritonPresentAmortize(pD);
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
-@@ -1514,25 +1681,26 @@ tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
+@@ -1514,25 +1710,26 @@ tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
      * where the runtime actually supplies a 1.5 or 1.6.1 struct). */
     if (IS_DXGI1_6_1_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version)) {
        triton_fill_1_6_1(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1);
@@ -15395,7 +16448,7 @@ index 03eb4d1..a9da46f 100644
  
  void APIENTRY
 diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
-index 6297e75..c6b677f 100644
+index 6297e75..4d3406b 100644
 --- a/src/virtio/neptune/triton/tritonResource.c
 +++ b/src/virtio/neptune/triton/tritonResource.c
 @@ -1,4 +1,4 @@
@@ -15652,11 +16705,81 @@ index 6297e75..c6b677f 100644
      ID3D11DeviceContext1_CopySubresourceRegion1(
          pD->pCtx1, d->pResource, DstSubresource, DstX, DstY, DstZ,
          s->pResource, SrcSubresource, (const D3D11_BOX *)(pSrcBox), CopyFlags);
+@@ -929,8 +996,8 @@ tritonCs_ ## stage ## _Set10(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,
+                              const D3D10DDI_HRESOURCE *phB)                                 \
+ {                                                                                           \
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);              \
+-    if (!pD) return;                                                                        \
+-    ID3D11Buffer *aB[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};               \
++    if (!pD || N == 0) return;                                                              \
++    ID3D11Buffer *aB[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];                    \
+     if (!tritonFillConstantBuffers(Start, N, phB, aB,                                       \
+                        D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)) {                \
+         return;                                                                             \
+@@ -954,8 +1021,8 @@ tritonCs_ ## stage ## _Set11_1(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,
+                                const UINT *pFirst, const UINT *pNum)                        \
+ {                                                                                           \
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);              \
+-    if (!pD) return;                                                                        \
+-    ID3D11Buffer *aB[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};               \
++    if (!pD || N == 0) return;                                                              \
++    ID3D11Buffer *aB[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];                    \
+     if (!tritonFillConstantBuffers(Start, N, phB, aB,                                       \
+                        D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)) {                \
+         return;                                                                             \
 diff --git a/src/virtio/neptune/triton/tritonShader.c b/src/virtio/neptune/triton/tritonShader.c
-index a2852e6..4be37d9 100644
+index a2852e6..59649bf 100644
 --- a/src/virtio/neptune/triton/tritonShader.c
 +++ b/src/virtio/neptune/triton/tritonShader.c
-@@ -131,7 +131,8 @@ static void tritonCreateShaderCommon(D3D10DDI_HDEVICE hDevice, TRITON_SHADER_KIN
+@@ -16,8 +16,39 @@
+ #include "npt_workaround.h"  /* npt_host_workaround_flags() + NPT_WA_* bits */
+ #include "tritonDxbc.h"
+ 
+-/* Declared early so tritonVsSetShader can call it. */
+-BOOL tritonResolveInputLayout(PTRITON_DEVICE pD);
++/* Precompute a 128-bit hash of a VS's DXBC input signature (ISGN/ISG1) once
++ * at CreateVertexShader time so every VS sharing the same register->semantic
++ * mapping reuses one host ID3D11InputLayout. */
++static BOOL tritonComputeVsInputSigHash(const void *pBytecode, SIZE_T cbBytecode,
++                                        UINT64 *pLo, UINT64 *pHi)
++{
++    TritonDxbcSig sigs[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT * 2];
++    const UINT cSigs = tritonDxbcParseSig(pBytecode, cbBytecode, TRUE, sigs,
++                                          sizeof(sigs) / sizeof(sigs[0]));
++    if (cSigs == 0)
++        return FALSE;
++
++    UINT64 h1 = 14695981039346656037ULL;
++    UINT64 h2 = 0x9E3779B97F4A7C15ULL;
++    h1 = (h1 ^ (UINT64)cSigs) * 1099511628211ULL;
++    h2 = (h2 ^ ((UINT64)cSigs + 0x517cc1b727220a95ULL)) * 0xbf58476d1ce4e5b9ULL;
++    for (UINT i = 0; i < cSigs; ++i) {
++        const UINT64 meta = ((UINT64)sigs[i].Register << 32) |
++                            (UINT64)sigs[i].SemanticIndex;
++        h1 = (h1 ^ meta) * 1099511628211ULL;
++        h2 = (h2 ^ (meta + 0x94d049bb133111ebULL)) * 0xbf58476d1ce4e5b9ULL;
++        for (const char *p = sigs[i].Name; *p; ++p) {
++            const UINT64 ch = (UINT64)(unsigned char)*p;
++            h1 = (h1 ^ ch) * 1099511628211ULL;
++            h2 = (h2 ^ (ch + 0x2545f4914f6cdd1dULL)) * 0xbf58476d1ce4e5b9ULL;
++        }
++        h1 = (h1 ^ 0xFFULL) * 1099511628211ULL;
++        h2 = (h2 ^ 0xFFULL) * 0xbf58476d1ce4e5b9ULL;
++    }
++    *pLo = h1;
++    *pHi = h2 | 1ULL; /* non-zero bit 0 distinguishes sig-hash from VsCookie (KeyHi==0) */
++    return TRUE;
++}
+ 
+ static SIZE_T tritonShaderTokenBytes(const UINT *pShaderCode)
+ {
+@@ -128,10 +159,14 @@ static void tritonCreateShaderCommon(D3D10DDI_HDEVICE hDevice, TRITON_SHADER_KIN
+     s->cbBytecode     = 0;
+     s->u.pDeviceChild = NULL;
+     s->cookie         = ++pD->nextShaderCookie;
++    s->inputSigHashLo = 0;
++    s->inputSigHashHi = 0;
++    s->hasInputSigHash = FALSE;
      s->fSoOnly        = FALSE;
      s->pSoDecl        = NULL;
      s->cSoDecl        = 0;
@@ -15666,7 +16789,18 @@ index a2852e6..4be37d9 100644
      s->fReadsCoverage = FALSE;
      memset(s->apTirPS, 0, sizeof(s->apTirPS));
      s->TirTried       = 0;
-@@ -229,14 +230,23 @@ tritonDestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+@@ -179,6 +214,10 @@ static void tritonCreateShaderCommon(D3D10DDI_HDEVICE hDevice, TRITON_SHADER_KIN
+         return;
+     }
+     s->fReadsCoverage = tritonDxbcReadsInputCoverage(pShaderCode, cbTokens);
++    if (kind == TRITON_SHADER_VS)
++        s->hasInputSigHash = tritonComputeVsInputSigHash(
++            s->pBytecode, s->cbBytecode,
++            &s->inputSigHashLo, &s->inputSigHashHi);
+     tritonShaderDropUnusedBytecode(s);
+ }
+ 
+@@ -229,14 +268,28 @@ tritonDestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      PTRITON_SHADER s = (PTRITON_SHADER)(hShader.pDrvPrivate);
      if (!s) return;
@@ -15675,7 +16809,12 @@ index a2852e6..4be37d9 100644
 -    if (pD && pD->pCurrentDS == s) pD->pCurrentDS = NULL;
 +    if (pD && pD->pCurrentVS == s) {
 +        pD->pCurrentVS = NULL;
++        pD->ilDirty = TRUE;
 +        if (pD->pCurrentGS && pD->pCurrentGS->fSoOnly) pD->soOnlyGsDirty = TRUE;
++    }
++    if (pD && s->kind == TRITON_SHADER_VS && s->u.pVS && pD->pBoundVS == s->u.pVS) {
++        pD->pBoundVS = NULL;
++        pD->ilDirty = TRUE;
 +    }
 +    if (pD && pD->pCurrentGS == s) { pD->pCurrentGS = NULL; pD->soOnlyGsDirty = FALSE; }
 +    if (pD && pD->pCurrentDS == s) {
@@ -15694,17 +16833,28 @@ index a2852e6..4be37d9 100644
      if (s->pSoDecl)        { HeapFree(GetProcessHeap(), 0, s->pSoDecl);    s->pSoDecl = NULL; }
      if (s->pBytecode)      { HeapFree(GetProcessHeap(), 0, s->pBytecode);  s->pBytecode = NULL; }
      s->cbBytecode = 0;
-@@ -257,7 +267,8 @@ tritonVsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
-     if (!tritonResolveInputLayout(pD))
-         ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
-             (s && s->u.pVS) ? s->u.pVS : NULL, NULL, 0);
+@@ -250,14 +303,13 @@ tritonVsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_SHADER s  = (PTRITON_SHADER)(hShader.pDrvPrivate);
+     if (!pD) return;
+-    pD->pBoundReconVS = NULL;
++    /* Defer input-layout resolution and VS binding until Draw so switching
++     * (IL, VS) pairs never synthesizes phantom (new IL, old VS) layouts or
++     * emits duplicate IASetInputLayout / VSSetShader commands. */
+     pD->pCurrentVS = s;
+-    /* The resolver binds the VS itself (or its format-reconciled copy)
+-     * whenever it binds a layout. */
+-    if (!tritonResolveInputLayout(pD))
+-        ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
+-            (s && s->u.pVS) ? s->u.pVS : NULL, NULL, 0);
 -    tritonBindSoOnlyGS(pD);
++    pD->ilDirty = TRUE;
 +    if (pD->pCurrentGS && pD->pCurrentGS->fSoOnly)
 +        pD->soOnlyGsDirty = TRUE;
  }
  
  /* Target-independent rasterization: a ForcedSampleCount N > 1 with render
-@@ -353,9 +364,10 @@ tritonGsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+@@ -353,9 +405,10 @@ tritonGsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
      if (!pD) return;
      pD->pCurrentGS = s;
      if (s && s->fSoOnly) {
@@ -15716,7 +16866,7 @@ index a2852e6..4be37d9 100644
      ID3D11DeviceContext1_GSSetShader(pD->pCtx1,
          (s && s->u.pGS) ? s->u.pGS : NULL, NULL, 0);
  }
-@@ -379,7 +391,8 @@ tritonDsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+@@ -379,7 +432,8 @@ tritonDsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
      pD->pCurrentDS = s;
      ID3D11DeviceContext1_DSSetShader(pD->pCtx1,
          (s && s->u.pDS) ? s->u.pDS : NULL, NULL, 0);
@@ -15726,7 +16876,7 @@ index a2852e6..4be37d9 100644
  }
  
  void APIENTRY
-@@ -453,7 +466,7 @@ static const TritonDxbcSig *tritonDxbcFindSig(const TritonDxbcSig *p, UINT cnt,
+@@ -453,7 +507,7 @@ static const TritonDxbcSig *tritonDxbcFindSig(const TritonDxbcSig *p, UINT cnt,
   *     Stream, BufferStridesInBytes[NumStrides], RasterizedStream. */
  
  TR_CALC_PRIVATE_SIZE(tritonCalcPrivateGSWithSOSize, TRITON_SHADER,
@@ -15735,7 +16885,7 @@ index a2852e6..4be37d9 100644
  
  /* Fills the API SO declaration for a DDI one against the output signature
   * of the bytecode that will feed it. The DDI gives Stream + RegisterIndex +
-@@ -461,15 +474,19 @@ TR_CALC_PRIVATE_SIZE(tritonCalcPrivateGSWithSOSize, TRITON_SHADER,
+@@ -461,15 +515,19 @@ TR_CALC_PRIVATE_SIZE(tritonCalcPrivateGSWithSOSize, TRITON_SHADER,
   * (OSG5 for SM5, OSGN for SM4). `dxsigs` is caller storage the names point
   * into for as long as `dstEntries` is used.
   *
@@ -15760,7 +16910,7 @@ index a2852e6..4be37d9 100644
                               TritonDxbcSig *dxsigs /* [128] */)
  {
      const UINT cDxSigs = tritonDxbcParseSig(pBytecode, cbBytecode, FALSE,
-@@ -477,7 +494,7 @@ static BOOL tritonFillSoDecl(const void *pBytecode, SIZE_T cbBytecode,
+@@ -477,7 +535,7 @@ static BOOL tritonFillSoDecl(const void *pBytecode, SIZE_T cbBytecode,
      if (cDxSigs == 0)
          TR_LOG("CreateGSWithSO: no output signature parsed");
  
@@ -15769,7 +16919,7 @@ index a2852e6..4be37d9 100644
  
      for (UINT i = 0; i < NumEntries; ++i) {
          const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *src = &pDdi[i];
-@@ -508,21 +525,93 @@ static BOOL tritonFillSoDecl(const void *pBytecode, SIZE_T cbBytecode,
+@@ -508,21 +566,93 @@ static BOOL tritonFillSoDecl(const void *pBytecode, SIZE_T cbBytecode,
          }
  
          if (!sig) {
@@ -15871,7 +17021,13 @@ index a2852e6..4be37d9 100644
  }
  
  void APIENTRY
-@@ -543,7 +632,8 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
+@@ -540,10 +670,14 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
+     s->cbBytecode     = 0;
+     s->u.pDeviceChild = NULL;
+     s->cookie         = ++pD->nextShaderCookie;
++    s->inputSigHashLo = 0;
++    s->inputSigHashHi = 0;
++    s->hasInputSigHash = FALSE;
      s->fSoOnly        = FALSE;
      s->pSoDecl        = NULL;
      s->cSoDecl        = 0;
@@ -15881,7 +17037,7 @@ index a2852e6..4be37d9 100644
      s->fReadsCoverage = FALSE;
      memset(s->apTirPS, 0, sizeof(s->apTirPS));
      s->TirTried       = 0;
-@@ -609,8 +699,10 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
+@@ -609,8 +743,10 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
      D3D11_SO_DECLARATION_ENTRY soEntries[D3D11_SO_STREAM_COUNT *
                                           D3D11_SO_OUTPUT_COMPONENT_COUNT];
      TritonDxbcSig dxsigs[128];
@@ -15893,7 +17049,7 @@ index a2852e6..4be37d9 100644
          /* No pfnDestroyShader after a create error - free the container. */
          HeapFree(GetProcessHeap(), 0, s->pBytecode);
          s->pBytecode  = NULL;
-@@ -622,7 +714,7 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
+@@ -622,7 +758,7 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
      HRESULT hr = ID3D11Device1_CreateGeometryShaderWithStreamOutput(
          pD->pDev1,
          s->pBytecode, s->cbBytecode,
@@ -15902,7 +17058,7 @@ index a2852e6..4be37d9 100644
          pArgs->BufferStridesInBytes, pArgs->NumStrides,
          pArgs->RasterizedStream,
          NULL,
-@@ -640,12 +732,53 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
+@@ -640,12 +776,53 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
      tritonShaderDropUnusedBytecode(s);
  }
  
@@ -15961,7 +17117,7 @@ index a2852e6..4be37d9 100644
      PTRITON_SHADER gs = pD->pCurrentGS;
      if (!gs || !gs->fSoOnly)
          return;
-@@ -654,29 +787,49 @@ static void tritonBindSoOnlyGS(PTRITON_DEVICE pD)
+@@ -654,29 +831,49 @@ static void tritonBindSoOnlyGS(PTRITON_DEVICE pD)
          ID3D11DeviceContext1_GSSetShader(pD->pCtx1, NULL, NULL, 0);
          return;
      }
@@ -16031,6 +17187,345 @@ index a2852e6..4be37d9 100644
  }
  
  /* ---------- Lazy CreateInputLayout ----------
+@@ -693,180 +890,176 @@ static void tritonBindSoOnlyGS(PTRITON_DEVICE pD)
+  * reused at the same address would otherwise alias a layout built against
+  * the old VS's input signature. */
+ 
+-/* Drop a reconciled VS left over from a previous layout.  Costs one pointer
+- * test when none was ever bound, which is the common case. */
+-void tritonUnbindReconVs(PTRITON_DEVICE pD)
++/* Lazily resolve and bind the host ID3D11InputLayout and ID3D11VertexShader
++ * at Draw time.  On backends without vertex-format VS reconciliation (DXMT),
++ * cache entries key on the VS's 128-bit input-signature hash so all vertex
++ * shaders sharing an input signature reuse a single host ID3D11InputLayout. */
++void tritonEnsureInputLayout(PTRITON_DEVICE pD)
+ {
+-    if (!pD || !pD->pBoundReconVS)
++    if (!pD || !pD->ilDirty)
+         return;
+-    pD->pBoundReconVS = NULL;
+-    ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
+-        (pD->pCurrentVS && pD->pCurrentVS->u.pVS) ? pD->pCurrentVS->u.pVS : NULL,
+-        NULL, 0);
+-}
++    pD->ilDirty = FALSE;
+ 
+-/* Returns TRUE when it bound a layout and, with it, the VS. */
+-BOOL tritonResolveInputLayout(PTRITON_DEVICE pD)
+-{
+-    if (!pD) return FALSE;
+     PTRITON_ELEMENTLAYOUT e  = pD->pCurrentLayout;
+     PTRITON_SHADER        vs = pD->pCurrentVS;
+-    if (!e || !vs || !vs->pBytecode || !e->pElements || e->NumElements == 0) {
+-        tritonUnbindReconVs(pD);
+-        return FALSE;
+-    }
+-    /* Hit: a host layout already built for this VS. */
+-    TRITON_IL_ENTRY *ent = NULL;
+-    for (UINT i = 0; i < TRITON_IL_CACHE_SIZE; ++i) {
+-        if (e->aIl[i].pLayout && e->aIl[i].VsCookie == vs->cookie) {
+-            ent = &e->aIl[i];
+-            break;
+-        }
+-    }
+-    if (ent) {
+-        ent->LastUse = ++e->IlClock;
+-        ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, ent->pLayout);
+-        /* Bind the format-reconciled VS if this layout needed one; otherwise
+-         * re-assert the app's VS, so a reconciled VS left bound for a previous
+-         * layout does not leak into this draw. */
+-        ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
+-            ent->pReconVS ? ent->pReconVS : vs->u.pVS, NULL, 0);
+-        pD->pBoundReconVS = ent->pReconVS;
+-        return TRUE;
+-    }
+-    /* Miss: build into an empty slot, else evict the least recently used.
+-     * Releasing a layout or reconciled VS that is still bound is safe: the
+-     * context keeps its own reference until the binding below replaces it. */
+-    ent = &e->aIl[0];
+-    for (UINT i = 0; i < TRITON_IL_CACHE_SIZE; ++i) {
+-        if (!e->aIl[i].pLayout) { ent = &e->aIl[i]; break; }
+-        if (e->aIl[i].LastUse < ent->LastUse)
+-            ent = &e->aIl[i];
+-    }
+-    if (ent->pLayout) {
+-        ID3D11InputLayout_Release(ent->pLayout);
+-        ent->pLayout = NULL;
+-    }
+-    if (ent->pReconVS) {
+-        ID3D11VertexShader_Release(ent->pReconVS);
+-        ent->pReconVS = NULL;
+-    }
+-    ent->VsCookie = 0;
+-
+-    TritonDxbcSig sigs[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT * 2];
+-    const UINT cSigs = tritonDxbcParseSig(vs->pBytecode, vs->cbBytecode,
+-                                          TRUE, sigs,
+-                                          sizeof(sigs) / sizeof(sigs[0]));
+-    if (cSigs == 0) {
+-        TR_LOG("ResolveInputLayout: VS has no ISGN/ISG1 chunk");
+-        tritonUnbindReconVs(pD);
+-        return FALSE;
+-    }
+-
+-    D3D11_INPUT_ELEMENT_DESC descs[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENTS_COMPONENTS];
+-    if (e->NumElements > (sizeof(descs) / sizeof(descs[0]))) {
+-        TR_LOG("ResolveInputLayout: %u elements exceeds cap", e->NumElements);
+-        tritonUnbindReconVs(pD);
+-        return FALSE;
+-    }
+-
+-    /* Collect the matched entries to synthesise a signature describing
+-     * exactly this element set (see below). */
+-    const char *sigNames[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENTS_COMPONENTS];
+-    UINT        sigSemIdx[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENTS_COMPONENTS];
+-    UINT        sigRegs[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENTS_COMPONENTS];
+-    UINT        cMatched = 0;
+-
+-    for (UINT i = 0; i < e->NumElements; ++i) {
+-        const D3D10DDIARG_INPUT_ELEMENT_DESC *src = &e->pElements[i];
+-        D3D11_INPUT_ELEMENT_DESC             *dst = &descs[i];
+-
+-        const TritonDxbcSig *sig = NULL;
+-        for (UINT j = 0; j < cSigs; ++j) {
+-            if (sigs[j].Register == src->InputRegister) {
+-                sig = &sigs[j];
++    ID3D11InputLayout    *wantLayout  = NULL;
++    ID3D11VertexShader   *wantVS      = (vs && vs->u.pVS) ? vs->u.pVS : NULL;
++    ID3D11VertexShader   *wantReconVS = NULL;
++
++    if (e && vs && vs->pBytecode && e->pElements && e->NumElements > 0) {
++        const BOOL needRecon =
++            (npt_host_workaround_flags() & NPT_WA_TYPE_VS_INPUT_FROM_VERTEX_FORMAT) != 0;
++        const UINT64 keyLo = (!needRecon && vs->hasInputSigHash)
++            ? vs->inputSigHashLo : vs->cookie;
++        const UINT64 keyHi = (!needRecon && vs->hasInputSigHash)
++            ? vs->inputSigHashHi : 0ULL;
++
++        TRITON_IL_ENTRY *ent = NULL;
++        for (UINT i = 0; i < TRITON_IL_CACHE_SIZE; ++i) {
++            if (e->aIl[i].pLayout &&
++                e->aIl[i].KeyLo == keyLo && e->aIl[i].KeyHi == keyHi) {
++                ent = &e->aIl[i];
+                 break;
+             }
+         }
+-        dst->SemanticName         = sig ? sig->Name : "";
+-        dst->SemanticIndex        = sig ? sig->SemanticIndex : 0;
+-        dst->Format               = src->Format;
+-        dst->InputSlot            = src->InputSlot;
+-        dst->AlignedByteOffset    = src->AlignedByteOffset;
+-        dst->InputSlotClass       = (D3D11_INPUT_CLASSIFICATION)src->InputSlotClass;
+-        dst->InstanceDataStepRate = src->InstanceDataStepRate;
+-
+-        if (sig) {
+-            sigNames[cMatched]  = sig->Name;
+-            sigSemIdx[cMatched] = sig->SemanticIndex;
+-            sigRegs[cMatched]   = src->InputRegister;
+-            ++cMatched;
++        if (ent) {
++            ent->LastUse = ++e->IlClock;
++            wantLayout  = ent->pLayout;
++            wantReconVS = ent->pReconVS;
++            if (wantReconVS)
++                wantVS = wantReconVS;
++        } else {
++            /* Miss: build into an empty slot, else evict the least recently used. */
++            ent = &e->aIl[0];
++            for (UINT i = 0; i < TRITON_IL_CACHE_SIZE; ++i) {
++                if (!e->aIl[i].pLayout) { ent = &e->aIl[i]; break; }
++                if (e->aIl[i].LastUse < ent->LastUse)
++                    ent = &e->aIl[i];
++            }
++            if (ent->pLayout) {
++                if (pD->pBoundLayout == ent->pLayout)
++                    pD->pBoundLayout = NULL;
++                ID3D11InputLayout_Release(ent->pLayout);
++                ent->pLayout = NULL;
++            }
++            if (ent->pReconVS) {
++                if (pD->pBoundVS == ent->pReconVS)
++                    pD->pBoundVS = NULL;
++                if (pD->pBoundReconVS == ent->pReconVS)
++                    pD->pBoundReconVS = NULL;
++                ID3D11VertexShader_Release(ent->pReconVS);
++                ent->pReconVS = NULL;
++            }
++            ent->KeyLo = 0;
++            ent->KeyHi = 0;
++
++            TritonDxbcSig sigs[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT * 2];
++            const UINT cSigs = tritonDxbcParseSig(vs->pBytecode, vs->cbBytecode,
++                                                  TRUE, sigs,
++                                                  sizeof(sigs) / sizeof(sigs[0]));
++            D3D11_INPUT_ELEMENT_DESC descs[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENTS_COMPONENTS];
++            if (cSigs == 0) {
++                TR_LOG("ResolveInputLayout: VS has no ISGN/ISG1 chunk");
++            } else if (e->NumElements > (sizeof(descs) / sizeof(descs[0]))) {
++                TR_LOG("ResolveInputLayout: %u elements exceeds cap", e->NumElements);
++            } else {
++                const char *sigNames[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENTS_COMPONENTS];
++                UINT        sigSemIdx[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENTS_COMPONENTS];
++                UINT        sigRegs[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENTS_COMPONENTS];
++                UINT        cMatched = 0;
++
++                for (UINT i = 0; i < e->NumElements; ++i) {
++                    const D3D10DDIARG_INPUT_ELEMENT_DESC *src = &e->pElements[i];
++                    D3D11_INPUT_ELEMENT_DESC             *dst = &descs[i];
++
++                    const TritonDxbcSig *sig = NULL;
++                    for (UINT j = 0; j < cSigs; ++j) {
++                        if (sigs[j].Register == src->InputRegister) {
++                            sig = &sigs[j];
++                            break;
++                        }
++                    }
++                    dst->SemanticName         = sig ? sig->Name : "";
++                    dst->SemanticIndex        = sig ? sig->SemanticIndex : 0;
++                    dst->Format               = src->Format;
++                    dst->InputSlot            = src->InputSlot;
++                    dst->AlignedByteOffset    = src->AlignedByteOffset;
++                    dst->InputSlotClass       = (D3D11_INPUT_CLASSIFICATION)src->InputSlotClass;
++                    dst->InstanceDataStepRate = src->InstanceDataStepRate;
++
++                    if (sig) {
++                        sigNames[cMatched]  = sig->Name;
++                        sigSemIdx[cMatched] = sig->SemanticIndex;
++                        sigRegs[cMatched]   = src->InputRegister;
++                        ++cMatched;
++                    }
++                }
++
++                if (needRecon) {
++                    unsigned char compReg[32] = { 0 };
++                    for (UINT i = 0; i < e->NumElements; ++i) {
++                        UINT reg = e->pElements[i].InputRegister;
++                        if (reg >= 32) continue;
++                        compReg[reg] = tritonDxbcFormatCompType((UINT)e->pElements[i].Format);
++                    }
++                    SIZE_T cbRecon = 0;
++                    void *pRecon = tritonReconcileVsInputSig(
++                        vs->pBytecode, vs->cbBytecode, compReg, &cbRecon);
++                    if (pRecon) {
++                        HRESULT hrv = ID3D11Device1_CreateVertexShader(
++                            pD->pDev1, pRecon, cbRecon, NULL, &ent->pReconVS);
++                        if (FAILED(hrv)) {
++                            TR_LOG("ResolveInputLayout: reconciled CreateVertexShader failed 0x%08lx", hrv);
++                            ent->pReconVS = NULL;
++                        }
++                        HeapFree(GetProcessHeap(), 0, pRecon);
++                    }
++                }
++
++                const void *pSigBc   = vs->pBytecode;
++                SIZE_T      cbSigBc  = vs->cbBytecode;
++                void       *pSynthBc = NULL;
++                if (cMatched > 0) {
++                    SIZE_T cbSynth = 0;
++                    pSynthBc = tritonBuildInputSigDxbc(sigNames, sigSemIdx, sigRegs,
++                                                       cMatched, &cbSynth);
++                    if (pSynthBc) { pSigBc = pSynthBc; cbSigBc = cbSynth; }
++                }
++
++                HRESULT hr = ID3D11Device1_CreateInputLayout(
++                    pD->pDev1, descs, e->NumElements, pSigBc, cbSigBc, &ent->pLayout);
++                if (pSynthBc)
++                    HeapFree(GetProcessHeap(), 0, pSynthBc);
++                if (FAILED(hr)) {
++                    TR_LOG("ResolveInputLayout: CreateInputLayout failed 0x%08lx", hr);
++                    ent->pLayout = NULL;
++                    if (ent->pReconVS) {
++                        ID3D11VertexShader_Release(ent->pReconVS);
++                        ent->pReconVS = NULL;
++                    }
++                } else {
++                    ent->KeyLo   = keyLo;
++                    ent->KeyHi   = keyHi;
++                    ent->LastUse = ++e->IlClock;
++                    wantLayout   = ent->pLayout;
++                    wantReconVS  = ent->pReconVS;
++                    if (wantReconVS)
++                        wantVS = wantReconVS;
++                }
++            }
+         }
+     }
+ 
+-    /* The vertex formats are only known here, so derive the component type per
+-     * input register from them and, when the VS ISGN disagrees, bind a
+-     * corrected private copy of the VS in its place (rationale in
+-     * tritonReconcileVsInputSig). */
+-    unsigned char compReg[32] = { 0 };
+-    for (UINT i = 0; i < e->NumElements; ++i) {
+-        UINT reg = e->pElements[i].InputRegister;
+-        if (reg >= 32) continue;
+-        compReg[reg] = tritonDxbcFormatCompType((UINT)e->pElements[i].Format);
+-    }
+-    SIZE_T cbRecon = 0;
+-    void *pRecon = NULL;
+-    if (npt_host_workaround_flags() & NPT_WA_TYPE_VS_INPUT_FROM_VERTEX_FORMAT)
+-        pRecon = tritonReconcileVsInputSig(vs->pBytecode, vs->cbBytecode,
+-                                           compReg, &cbRecon);
+-    if (pRecon) {
+-        HRESULT hrv = ID3D11Device1_CreateVertexShader(pD->pDev1, pRecon, cbRecon,
+-                                                       NULL, &ent->pReconVS);
+-        if (FAILED(hrv)) {
+-            TR_LOG("ResolveInputLayout: reconciled CreateVertexShader failed 0x%08lx", hrv);
+-            ent->pReconVS = NULL;
+-        }
+-        HeapFree(GetProcessHeap(), 0, pRecon);
+-    }
+-
+-    /* CreateInputLayout validates the element descs against an input
+-     * signature, and the bound VS frequently declares more inputs than this
+-     * layout binds, which dxvk rejects (see tritonBuildInputSigDxbc).  Pass a
+-     * synthesised signature mirroring exactly the matched elements; the layout
+-     * is still re-validated against the real VS at draw-time pipeline
+-     * creation. */
+-    const void *pSigBc  = vs->pBytecode;
+-    SIZE_T      cbSigBc  = vs->cbBytecode;
+-    void       *pSynthBc = NULL;
+-    if (cMatched > 0) {
+-        SIZE_T cbSynth = 0;
+-        pSynthBc = tritonBuildInputSigDxbc(sigNames, sigSemIdx, sigRegs,
+-                                           cMatched, &cbSynth);
+-        if (pSynthBc) { pSigBc = pSynthBc; cbSigBc = cbSynth; }
+-    }
+-
+-    HRESULT hr = ID3D11Device1_CreateInputLayout(pD->pDev1, descs, e->NumElements,
+-                                                 pSigBc, cbSigBc, &ent->pLayout);
+-    if (pSynthBc)
+-        HeapFree(GetProcessHeap(), 0, pSynthBc);
+-    if (FAILED(hr)) {
+-        TR_LOG("ResolveInputLayout: CreateInputLayout failed 0x%08lx", hr);
+-        ent->pLayout = NULL;
+-        ent->VsCookie = 0;
+-        if (ent->pReconVS) {
+-            ID3D11VertexShader_Release(ent->pReconVS);
+-            ent->pReconVS = NULL;
+-        }
+-        tritonUnbindReconVs(pD);
+-        return FALSE;
++    if (!pD->ilBoundOnce || wantLayout != pD->pBoundLayout) {
++        ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, wantLayout);
++        pD->pBoundLayout = wantLayout;
+     }
+-    ent->VsCookie = vs->cookie;
+-    ent->LastUse  = ++e->IlClock;
+-    ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, ent->pLayout);
+-    ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
+-        ent->pReconVS ? ent->pReconVS : vs->u.pVS, NULL, 0);
+-    pD->pBoundReconVS = ent->pReconVS;
+-    return TRUE;
++    if (!pD->ilBoundOnce || wantVS != pD->pBoundVS) {
++        ID3D11DeviceContext1_VSSetShader(pD->pCtx1, wantVS, NULL, 0);
++        pD->pBoundVS = wantVS;
++    }
++    pD->pBoundReconVS = wantReconVS;
++    pD->ilBoundOnce = TRUE;
+ }
+ 
+ /* WDDM 2.0: RetrieveShaderComment. Triton's shader path is pure DXBC
 diff --git a/src/virtio/neptune/triton/tritonSharedBridge.c b/src/virtio/neptune/triton/tritonSharedBridge.c
 index 03a9cfb..b79fe27 100644
 --- a/src/virtio/neptune/triton/tritonSharedBridge.c
@@ -16110,7 +17605,7 @@ index 3332973..92fa5e4 100644
   * private-data struct (VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS). */
  struct triton_shared_texture_desc {
 diff --git a/src/virtio/neptune/triton/tritonState.c b/src/virtio/neptune/triton/tritonState.c
-index 4b20676..5074596 100644
+index 4b20676..e494e3e 100644
 --- a/src/virtio/neptune/triton/tritonState.c
 +++ b/src/virtio/neptune/triton/tritonState.c
 @@ -72,6 +72,39 @@ tritonDestroyBlendState(D3D10DDI_HDEVICE hDev, D3D10DDI_HBLENDSTATE hState)
@@ -16153,7 +17648,121 @@ index 4b20676..5074596 100644
  /* ---------- Blend (11.0 device table — D3D10.1 desc) ----------
   * The D3D11DDI_DEVICEFUNCS table installs a PFND3D10_1DDI_CREATEBLENDSTATE
   * slot, so the desc handed in here is D3D10_1_DDI_BLEND_DESC (per-RT
-@@ -560,8 +593,9 @@ tritonIaSetIndexBuffer(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuffer,
+@@ -391,10 +424,10 @@ triton ## stage ## SetSamplers(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,
+                                const D3D10DDI_HSAMPLER *ph)                               \
+ {                                                                                         \
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);                            \
+-    if (!pD) return;                                                                      \
+-    ID3D11SamplerState *a[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};                    \
++    if (!pD || N == 0) return;                                                            \
+     if (Start > D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT ||                                  \
+         N > D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - Start) return;                        \
++    ID3D11SamplerState *a[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];                         \
+     for (UINT i = 0; i < N; ++i) {                                                        \
+         PTRITON_SAMPLER s = ph ? (PTRITON_SAMPLER)(ph[i].pDrvPrivate) : NULL;             \
+         a[i] = s ? s->pState : NULL;                                                      \
+@@ -438,21 +471,38 @@ tritonCreateElementLayout(D3D10DDI_HDEVICE hDevice,
+     }
+ }
+ 
+-BOOL tritonResolveInputLayout(PTRITON_DEVICE pD);
+-void tritonUnbindReconVs(PTRITON_DEVICE pD);
+-
+ void APIENTRY
+ tritonDestroyElementLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMENTLAYOUT hLayout)
+ {
+     PTRITON_DEVICE        pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_ELEMENTLAYOUT e  = (PTRITON_ELEMENTLAYOUT)(hLayout.pDrvPrivate);
+     if (!e) return;
+-    if (pD && pD->pCurrentLayout == e) pD->pCurrentLayout = NULL;
++    if (pD && pD->pCurrentLayout == e) {
++        pD->pCurrentLayout = NULL;
++        pD->ilDirty = TRUE;
++    }
+     for (UINT i = 0; i < TRITON_IL_CACHE_SIZE; ++i) {
+         TRITON_IL_ENTRY *ent = &e->aIl[i];
+-        if (ent->pLayout)  { ID3D11InputLayout_Release(ent->pLayout); ent->pLayout = NULL; }
+-        if (ent->pReconVS) { ID3D11VertexShader_Release(ent->pReconVS); ent->pReconVS = NULL; }
+-        ent->VsCookie = 0;
++        if (ent->pLayout) {
++            if (pD && pD->pBoundLayout == ent->pLayout) {
++                pD->pBoundLayout = NULL;
++                pD->ilDirty = TRUE;
++            }
++            ID3D11InputLayout_Release(ent->pLayout);
++            ent->pLayout = NULL;
++        }
++        if (ent->pReconVS) {
++            if (pD && pD->pBoundVS == ent->pReconVS) {
++                pD->pBoundVS = NULL;
++                pD->ilDirty = TRUE;
++            }
++            if (pD && pD->pBoundReconVS == ent->pReconVS)
++                pD->pBoundReconVS = NULL;
++            ID3D11VertexShader_Release(ent->pReconVS);
++            ent->pReconVS = NULL;
++        }
++        ent->KeyLo = 0;
++        ent->KeyHi = 0;
+     }
+     if (e->pElements) { HeapFree(GetProcessHeap(), 0, e->pElements); e->pElements = NULL; }
+     e->NumElements      = 0;
+@@ -465,21 +515,7 @@ tritonIaSetInputLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMENTLAYOUT hLayout
+     PTRITON_ELEMENTLAYOUT e  = (PTRITON_ELEMENTLAYOUT)(hLayout.pDrvPrivate);
+     if (!pD) return;
+     pD->pCurrentLayout = e;
+-    /* Layout unbound: propagate immediately so a previous layout stays
+-     * unbound; the resolver below early-returns on NULL. */
+-    if (!e) {
+-        ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, NULL);
+-        tritonUnbindReconVs(pD);
+-        return;
+-    }
+-    /* Resolve eagerly if a VS is already bound; otherwise the next
+-     * tritonVsSetShader will trigger the resolver. */
+-    if (pD->pCurrentVS) {
+-        tritonResolveInputLayout(pD);
+-    } else {
+-        ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, NULL);
+-        tritonUnbindReconVs(pD);
+-    }
++    pD->ilDirty = TRUE;
+ }
+ 
+ /* ---------- Viewports / scissors / topology ---------- */
+@@ -491,8 +527,8 @@ tritonSetViewports(D3D10DDI_HDEVICE hDevice, UINT NumViewports, UINT ClearViewpo
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
+     (void)ClearViewports;
+-    D3D11_VIEWPORT a[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+     if (NumViewports > D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) return;
++    D3D11_VIEWPORT a[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+     for (UINT i = 0; i < NumViewports; ++i) {
+         a[i].TopLeftX = pViewports[i].TopLeftX;
+         a[i].TopLeftY = pViewports[i].TopLeftY;
+@@ -511,8 +547,8 @@ tritonSetScissorRects(D3D10DDI_HDEVICE hDevice, UINT NumRects, UINT ClearRects,
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
+     (void)ClearRects;
+-    D3D11_RECT a[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+     if (NumRects > D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE) return;
++    D3D11_RECT a[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+     for (UINT i = 0; i < NumRects; ++i) {
+         a[i].left   = pRects[i].left;
+         a[i].top    = pRects[i].top;
+@@ -540,9 +576,9 @@ tritonIaSetVertexBuffers(D3D10DDI_HDEVICE hDevice, UINT StartSlot, UINT NumBuffe
+                          const UINT *pStrides, const UINT *pOffsets)
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+-    if (!pD) return;
+-    ID3D11Buffer *aBuf[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
++    if (!pD || NumBuffers == 0) return;
+     if (NumBuffers > D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return;
++    ID3D11Buffer *aBuf[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+     for (UINT i = 0; i < NumBuffers; ++i) {
+         PTRITON_RESOURCE r = phBuffers
+             ? (PTRITON_RESOURCE)(phBuffers[i].pDrvPrivate)
+@@ -560,17 +596,28 @@ tritonIaSetIndexBuffer(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBuffer,
      PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuffer.pDrvPrivate);
      if (!pD) return;
@@ -16165,71 +17774,82 @@ index 4b20676..5074596 100644
  }
  
  /* ---------- Draw + dispatch ---------- */
-@@ -571,6 +605,7 @@ tritonDraw(D3D10DDI_HDEVICE hDevice, UINT VertexCount, UINT StartVertexLocation)
+ 
++static inline void
++tritonPrepareDraw(PTRITON_DEVICE pD)
++{
++    if (pD->ilDirty)
++        tritonEnsureInputLayout(pD);
++    if (pD->soOnlyGsDirty)
++        tritonEnsureSoOnlyGS(pD);
++}
++
+ void APIENTRY
+ tritonDraw(D3D10DDI_HDEVICE hDevice, UINT VertexCount, UINT StartVertexLocation)
  {
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      if (!pD) return;
-+    tritonEnsureSoOnlyGS(pD);
++    tritonPrepareDraw(pD);
      ID3D11DeviceContext1_Draw(pD->pCtx1, VertexCount, StartVertexLocation);
  }
  
-@@ -579,7 +614,8 @@ tritonDrawIndexed(D3D10DDI_HDEVICE hDevice, UINT IndexCount,
+@@ -579,7 +626,8 @@ tritonDrawIndexed(D3D10DDI_HDEVICE hDevice, UINT IndexCount,
                    UINT StartIndexLocation, INT BaseVertexLocation)
  {
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
 -    if (!pD) return;
 +    if (!pD || !pD->pCurrentIB || IndexCount == 0) return;
-+    tritonEnsureSoOnlyGS(pD);
++    tritonPrepareDraw(pD);
      ID3D11DeviceContext1_DrawIndexed(pD->pCtx1, IndexCount, StartIndexLocation, BaseVertexLocation);
  }
  
-@@ -590,6 +626,7 @@ tritonDrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
+@@ -590,6 +638,7 @@ tritonDrawInstanced(D3D10DDI_HDEVICE hDevice, UINT VertexCountPerInstance,
  {
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      if (!pD) return;
-+    tritonEnsureSoOnlyGS(pD);
++    tritonPrepareDraw(pD);
      ID3D11DeviceContext1_DrawInstanced(pD->pCtx1, VertexCountPerInstance, InstanceCount,
                                         StartVertexLocation, StartInstanceLocation);
  }
-@@ -600,7 +637,8 @@ tritonDrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance,
+@@ -600,7 +649,8 @@ tritonDrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerInstance,
                             INT BaseVertexLocation, UINT StartInstanceLocation)
  {
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
 -    if (!pD) return;
 +    if (!pD || !pD->pCurrentIB || IndexCountPerInstance == 0 || InstanceCount == 0) return;
-+    tritonEnsureSoOnlyGS(pD);
++    tritonPrepareDraw(pD);
      ID3D11DeviceContext1_DrawIndexedInstanced(pD->pCtx1, IndexCountPerInstance, InstanceCount,
                                                StartIndexLocation, BaseVertexLocation,
                                                StartInstanceLocation);
-@@ -611,6 +649,8 @@ tritonDrawAuto(D3D10DDI_HDEVICE hDevice)
+@@ -611,6 +661,8 @@ tritonDrawAuto(D3D10DDI_HDEVICE hDevice)
  {
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      if (!pD) return;
 +    TR_STUB("DrawAuto");
-+    tritonEnsureSoOnlyGS(pD);
++    tritonPrepareDraw(pD);
      ID3D11DeviceContext1_DrawAuto(pD->pCtx1);
  }
  
-@@ -621,6 +661,7 @@ tritonDrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
+@@ -621,6 +673,7 @@ tritonDrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
      PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
      if (!pD || !r || !r->pResource) return;
-+    tritonEnsureSoOnlyGS(pD);
++    tritonPrepareDraw(pD);
      ID3D11DeviceContext1_DrawInstancedIndirect(
          pD->pCtx1, (ID3D11Buffer *)r->pResource, Offset);
  }
-@@ -631,7 +672,8 @@ tritonDrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
+@@ -631,7 +684,8 @@ tritonDrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
  {
      PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hBuf.pDrvPrivate);
 -    if (!pD || !r || !r->pResource) return;
 +    if (!pD || !pD->pCurrentIB || !r || !r->pResource) return;
-+    tritonEnsureSoOnlyGS(pD);
++    tritonPrepareDraw(pD);
      ID3D11DeviceContext1_DrawIndexedInstancedIndirect(
          pD->pCtx1, (ID3D11Buffer *)r->pResource, Offset);
  }
 diff --git a/src/virtio/neptune/triton/tritonView.c b/src/virtio/neptune/triton/tritonView.c
-index 7970564..1970117 100644
+index 7970564..6c7b2b1 100644
 --- a/src/virtio/neptune/triton/tritonView.c
 +++ b/src/virtio/neptune/triton/tritonView.c
 @@ -15,6 +15,8 @@
@@ -16297,7 +17917,16 @@ index 7970564..1970117 100644
      ID3D11DeviceContext1_Flush(pD->pCtx1);
      return TRUE;
  }
-@@ -357,27 +389,33 @@ tritonSetRenderTargets(D3D10DDI_HDEVICE hDevice,
+@@ -346,7 +378,7 @@ tritonSetRenderTargets(D3D10DDI_HDEVICE hDevice,
+         return;
+     }
+     (void)ClearSlots;
+-    ID3D11RenderTargetView *aRTV[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
++    ID3D11RenderTargetView *aRTV[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+     for (UINT i = 0; i < NumRTVs; ++i) {
+         PTRITON_RTVIEW v = phRTVs
+             ? (PTRITON_RTVIEW)(phRTVs[i].pDrvPrivate)
+@@ -357,27 +389,34 @@ tritonSetRenderTargets(D3D10DDI_HDEVICE hDevice,
      PTRITON_DSVIEW dsv = (PTRITON_DSVIEW)(hDSV.pDrvPrivate);
      ID3D11DepthStencilView *pDSV = dsv ? dsv->pDSV : NULL;
  
@@ -16334,7 +17963,7 @@ index 7970564..1970117 100644
 +        if (UAVStartSlot > D3D11_1_UAV_SLOT_COUNT ||
 +            NumUAVs > D3D11_1_UAV_SLOT_COUNT - UAVStartSlot)
 +            return;
-+        ID3D11UnorderedAccessView *aUAV[D3D11_1_UAV_SLOT_COUNT] = {};
++        ID3D11UnorderedAccessView *aUAV[D3D11_1_UAV_SLOT_COUNT];
 +        for (UINT i = 0; i < NumUAVs; ++i) {
 +            PTRITON_UAVIEW u = phUAVs
 +                ? (PTRITON_UAVIEW)(phUAVs[i].pDrvPrivate)
@@ -16343,7 +17972,8 @@ index 7970564..1970117 100644
 +        }
 +        ID3D11DeviceContext1_OMSetRenderTargetsAndUnorderedAccessViews(
 +            pD->pCtx1, NumRTVs, aRTV, pDSV,
-+            UAVStartSlot, NumUAVs, aUAV, NumUAVs ? pUAVInitialCounts : NULL);
++            UAVStartSlot, NumUAVs, NumUAVs ? aUAV : NULL,
++            NumUAVs ? pUAVInitialCounts : NULL);
      }
 -    ID3D11DeviceContext1_OMSetRenderTargetsAndUnorderedAccessViews(
 -        pD->pCtx1, NumRTVs, aRTV, pDSV,
@@ -16351,7 +17981,7 @@ index 7970564..1970117 100644
  
      BOOL hasTargets = pDSV != NULL;
      for (UINT i = 0; i < NumRTVs && !hasTargets; ++i)
-@@ -390,6 +428,17 @@ tritonSetRenderTargets(D3D10DDI_HDEVICE hDevice,
+@@ -390,6 +429,17 @@ tritonSetRenderTargets(D3D10DDI_HDEVICE hDevice,
      tritonUpdateTirPixelShader(pD);
  }
  
@@ -16369,7 +17999,20 @@ index 7970564..1970117 100644
  /* ---------- ShaderResourceView ---------- */
  
  TR_CALC_PRIVATE_SIZE(tritonCalcPrivateSRVSize, TRITON_SRVIEW,
-@@ -584,7 +633,9 @@ tritonCreateDSV(D3D10DDI_HDEVICE hDevice,
+@@ -433,7 +483,11 @@ tritonBuildSrvDesc(const TRITON_RESOURCE *r, const D3DWDDM2_0DDIARG_CREATESHADER
+         d->ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+         d->BufferEx.FirstElement = a->BufferEx.FirstElement;
+         d->BufferEx.NumElements  = a->BufferEx.NumElements;
+-        d->BufferEx.Flags        = a->BufferEx.Flags;
++        /* D3D11DDIARG_BUFFEREX_SHADERRESOURCEVIEW only defines bit 0
++         * (D3D11_DDI_BUFFEREX_SRV_FLAG_RAW); Windows 11 d3d11.dll can leave
++         * uninitialized upper bits set in Flags, which strict D3D11 API
++         * validation rejects with E_INVALIDARG. */
++        d->BufferEx.Flags        = a->BufferEx.Flags & D3D11_DDI_BUFFEREX_SRV_FLAG_RAW;
+         break;
+     case D3D10DDIRESOURCE_TEXTURE1D:
+         if (fIsArray) {
+@@ -584,7 +638,9 @@ tritonCreateDSV(D3D10DDI_HDEVICE hDevice,
      v->pDSV      = NULL;
  
      D3D11_DEPTH_STENCIL_VIEW_DESC d = {};
@@ -16380,7 +18023,34 @@ index 7970564..1970117 100644
      d.Flags  = pArgs->Flags;
      const BOOL fIsArray = (r->ArraySize > 1);
      switch (pArgs->ResourceDimension) {
-@@ -900,6 +951,8 @@ tritonFlush_WDDM2_0(D3D10DDI_HDEVICE hDevice, UINT ContextType, UINT FlushFlags)
+@@ -827,10 +883,10 @@ triton ## stage ## SetShaderResources(D3D10DDI_HDEVICE hDevice, UINT Start, UINT
+                                       const D3D10DDI_HSHADERRESOURCEVIEW *ph)            \
+ {                                                                                        \
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);                           \
+-    if (!pD) return;                                                                     \
++    if (!pD || N == 0) return;                                                           \
+     if (Start > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ||                          \
+         N > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - Start) return;                \
+-    ID3D11ShaderResourceView *a[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};      \
++    ID3D11ShaderResourceView *a[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];           \
+     for (UINT i = 0; i < N; ++i) {                                                       \
+         PTRITON_SRVIEW v = ph                                                            \
+             ? (PTRITON_SRVIEW)(ph[i].pDrvPrivate)                                        \
+@@ -854,11 +910,11 @@ tritonCsSetUAVs(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,
+                 const D3D11DDI_HUNORDEREDACCESSVIEW *ph, const UINT *pInitial)
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+-    if (!pD) return;
++    if (!pD || N == 0) return;
+     if (N > D3D11_1_UAV_SLOT_COUNT || Start >= D3D11_1_UAV_SLOT_COUNT ||
+         N + Start > D3D11_1_UAV_SLOT_COUNT)
+         return;
+-    ID3D11UnorderedAccessView *a[D3D11_1_UAV_SLOT_COUNT] = {};
++    ID3D11UnorderedAccessView *a[D3D11_1_UAV_SLOT_COUNT];
+     for (UINT i = 0; i < N; ++i) {
+         PTRITON_UAVIEW v = ph
+             ? (PTRITON_UAVIEW)(ph[i].pDrvPrivate)
+@@ -900,6 +956,8 @@ tritonFlush_WDDM2_0(D3D10DDI_HDEVICE hDevice, UINT ContextType, UINT FlushFlags)
  {
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      if (!pD) return FALSE;

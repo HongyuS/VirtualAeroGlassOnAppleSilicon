@@ -215,8 +215,8 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
     } else {
         [self.spinner stopAnimation:nil];
         if(running)self.statusLabel.stringValue=VIMLocalized(@"snapshots.shut-down-to-manage", @"Shut down this virtual machine to take, restore, or delete snapshots.");
-        else if(!self.roots.count)self.statusLabel.stringValue=VIMLocalized(@"snapshots.empty-hint", @"No snapshots yet. Take a snapshot to save the current disk and firmware state, or branch from any earlier snapshot.");
-        else self.statusLabel.stringValue=VIMLocalized(@"snapshots.branch-hint", @"Restoring an earlier snapshot makes it the parent for new snapshots, letting you branch and compare states.");
+        else if(!self.roots.count)self.statusLabel.stringValue=VIMLocalized(@"snapshots.empty-hint", @"No snapshots yet. Take a snapshot to save the current state.");
+        else self.statusLabel.stringValue=VIMLocalized(@"snapshots.branch-hint", @"Restore any snapshot to return to that state or branch from it.");
     }
 }
 
@@ -407,7 +407,7 @@ static NSMutableDictionary<NSString *, VIMSnapshotWindow *> *VIMOpenSnapshotWind
     VIMSnapshot *snap=[self selectedSnapshot];if(!snap)return;
     NSAlert *alert=[NSAlert new];
     alert.messageText=[NSString stringWithFormat:VIMLocalized(@"snapshots.delete-confirm-title", @"Delete snapshot “%@”?"),snap.name];
-    alert.informativeText=VIMLocalized(@"snapshots.delete-confirm-detail", @"This snapshot will be permanently deleted. Child snapshots will be preserved and re-attached to its parent.");
+    alert.informativeText=VIMLocalized(@"snapshots.delete-confirm-detail", @"This snapshot will be permanently deleted. Child snapshots will be kept.");
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert addButtonWithTitle:VIMLocalized(@"snapshots.delete-confirm-action", @"Delete")];
     VIMPresentAlert(alert,self.window,^(NSModalResponse response){

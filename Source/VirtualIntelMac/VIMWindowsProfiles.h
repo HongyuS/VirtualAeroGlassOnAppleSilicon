@@ -2766,7 +2766,7 @@ static inline BOOL VIMWindowsCreateExpressISOWithServicingOptions(NSString *xml,
                 if (!srcPath.length || badIsoName) {
                     if (error) {
                         *error = [NSError errorWithDomain:@"VirtualAeroGlass.Express" code:2
-                                                 userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"windows.express.invalid-staged-update", @"Invalid staged update metadata or filename violates path/Joliet 60-char safety rules.")}];
+                                                 userInfo:@{NSLocalizedDescriptionKey: VIMLocalized(@"windows.express.invalid-staged-update", @"Invalid update file or unsupported filename.")}];
                     }
                     return NO;
                 }
@@ -3273,7 +3273,7 @@ static inline BOOL VIMWindowsWriteAlignedFAT32SeedImage(NSUInteger diskGiB,
     if (!mbrData || !VIMWindowsComputeAlignedFAT32Layout(diskGiB, &layout) || !rawFileURL.isFileURL) {
         if (error) {
             *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:@{
-                NSLocalizedDescriptionKey: @"Invalid disk size or output path for pre-aligned FAT32 disk image."
+                NSLocalizedDescriptionKey: VIMLocalized(@"windows.disk.invalid-seed-parameters", @"Invalid virtual disk size or location.")
             }];
         }
         return NO;
