@@ -66,6 +66,37 @@ index f64f510..fb7f6e9 100644
        }
     }
     return ring;
+diff --git a/src/virtio/neptune/npt_common.h b/src/virtio/neptune/npt_common.h
+index cca14b6..b7e8352 100644
+--- a/src/virtio/neptune/npt_common.h
++++ b/src/virtio/neptune/npt_common.h
+@@ -46,11 +46,15 @@ static inline int cnd_wait(cnd_t *c, mtx_t *m) {
+    return SleepConditionVariableCS(c, m, INFINITE) ? thrd_success : thrd_error;
+ }
+ /* FLS rather than TLS so the destructor fires on thread exit, matching
+- * C11 tss_create(dtor). */
++ * C11 tss_create(dtor).  FlsAlloc invokes the callback with NTAPI
++ * (__stdcall on 32-bit x86), so destructors must carry NPT_TSS_DTOR_CC
++ * and we pass dtor to FlsAlloc without casting so the compiler enforces
++ * the calling convention. */
++#define NPT_TSS_DTOR_CC NTAPI
+ typedef DWORD tss_t;
+-typedef void (*tss_dtor_t)(void *);
++typedef void (NPT_TSS_DTOR_CC *tss_dtor_t)(void *);
+ static inline int tss_create(tss_t *key, tss_dtor_t dtor) {
+-   *key = FlsAlloc((PFLS_CALLBACK_FUNCTION)dtor);
++   *key = FlsAlloc(dtor);
+    return (*key == FLS_OUT_OF_INDEXES) ? thrd_error : thrd_success;
+ }
+ static inline void *tss_get(tss_t key) { return FlsGetValue(key); }
+@@ -109,6 +113,7 @@ static inline void npt_relax_sleep_us(unsigned us) {
+    Sleep(us / 1000u);
+ }
+ #else
++#define NPT_TSS_DTOR_CC
+ #include "c11/threads.h"
+ #include "util/macros.h"
+ #include "util/os_misc.h"
 diff --git a/src/virtio/neptune/npt_device.c b/src/virtio/neptune/npt_device.c
 index 5b561dd..3f4e400 100644
 --- a/src/virtio/neptune/npt_device.c
@@ -944,7 +975,7 @@ index 01d1ba6..b50d3b3 100644
  /* 0 = uncached: next Map must take the sync path to learn the
   * host's pitches.  Once cached, Map returns a shmem pointer with no
 diff --git a/src/virtio/neptune/npt_ring.c b/src/virtio/neptune/npt_ring.c
-index 9a31a09..181c62c 100644
+index 9a31a09..1d5e2a4 100644
 --- a/src/virtio/neptune/npt_ring.c
 +++ b/src/virtio/neptune/npt_ring.c
 @@ -8,6 +8,7 @@
@@ -955,7 +986,45 @@ index 9a31a09..181c62c 100644
  
  #include "util/os_misc.h"
  #ifndef _WIN32
-@@ -425,6 +426,8 @@ npt_ring_stage_get(struct npt_ring *ring)
+@@ -326,10 +327,12 @@ npt_ring_submit_locked(struct npt_ring *ring, const void *data,
+ 
+ /* Thread exit: publish what the thread still holds and hand the stage
+  * over for adoption -- or free it, when the ring went first. */
+-static void
++static void NPT_TSS_DTOR_CC
+ npt_ring_stage_thread_exit(void *data)
+ {
+    struct npt_ring_stage *stage = data;
++   if (!stage)
++      return;
+    npt_ring_lock_acquire(&stage->lock);
+    if (stage->ring) {
+       npt_ring_stage_flush_locked(stage);
+@@ -339,7 +342,8 @@ npt_ring_stage_thread_exit(void *data)
+       npt_ring_lock_release(&stage->lock);
+       free(stage);
+    }
+-   npt_tl_stage = NULL;
++   if (npt_tl_stage == stage)
++      npt_tl_stage = NULL;
+ }
+ 
+ /* Dynamic unload of the driver: the stage key's destructor is code in this
+@@ -389,7 +393,12 @@ npt_ring_stage_get(struct npt_ring *ring)
+       /* A thread stages on one ring only. */
+       if (stage->ring)
+          return NULL;
+-      /* Left over from a destroyed ring: the destroy left it to us. */
++      /* Left over from a destroyed ring: the destroy left it to us.
++       * Clear the FLS slot before freeing so thread exit / DLL unload
++       * cannot invoke npt_ring_stage_thread_exit on a freed pointer if
++       * no new stage is acquired below. */
++      if (npt_stage_key_ok)
++         tss_set(npt_stage_key, NULL);
+       free(stage);
+       npt_tl_stage = NULL;
+       stage = NULL;
+@@ -425,6 +434,8 @@ npt_ring_stage_get(struct npt_ring *ring)
           stage->index = count;
           atomic_store_explicit(&stage->used, 0, memory_order_relaxed);
           atomic_store_explicit(&stage->epoch, 0, memory_order_relaxed);
@@ -964,7 +1033,7 @@ index 9a31a09..181c62c 100644
           stage->live = true;
           stage->last_ref = 0;
           atomic_store_explicit(&ring->stages[count], stage,
-@@ -452,24 +455,30 @@ npt_ring_stage_flush_locked(struct npt_ring_stage *stage)
+@@ -452,24 +463,30 @@ npt_ring_stage_flush_locked(struct npt_ring_stage *stage)
     if (!used)
        return;
     struct npt_ring *ring = stage->ring;
@@ -1002,7 +1071,7 @@ index 9a31a09..181c62c 100644
  {
     if (size > NPT_RING_STAGE_SIZE)
        return false;
-@@ -488,6 +497,48 @@ npt_ring_stage_append(struct npt_ring *ring, const void *data, uint32_t size)
+@@ -488,6 +505,48 @@ npt_ring_stage_append(struct npt_ring *ring, const void *data, uint32_t size)
     }
     memcpy(stage->buf + used, data, size);
     atomic_store_explicit(&stage->used, used + size, memory_order_release);
@@ -1051,7 +1120,7 @@ index 9a31a09..181c62c 100644
     stage->last_ref = npt_ring_stage_ref_pack(
        stage, atomic_load_explicit(&stage->epoch, memory_order_relaxed));
     npt_ring_lock_release(&stage->lock);
-@@ -551,6 +602,63 @@ npt_ring_stage_ensure_flushed(struct npt_ring *ring, npt_ring_stage_ref ref)
+@@ -551,6 +610,63 @@ npt_ring_stage_ensure_flushed(struct npt_ring *ring, npt_ring_stage_ref ref)
     npt_ring_lock_release(&stage->lock);
  }
  
@@ -1115,7 +1184,7 @@ index 9a31a09..181c62c 100644
  void
  npt_ring_stage_flush_index(struct npt_ring *ring, uint32_t index)
  {
-@@ -1300,6 +1408,87 @@ npt_ring_submit_raw_seqno(struct npt_ring *ring, const void *data,
+@@ -1300,6 +1416,87 @@ npt_ring_submit_raw_seqno(struct npt_ring *ring, const void *data,
     return ok;
  }
  
@@ -1203,7 +1272,7 @@ index 9a31a09..181c62c 100644
  struct npt_cs_encoder *
  npt_ring_submit_command_init(struct npt_ring *ring,
                               struct npt_ring_submit_command *submit,
-@@ -1312,7 +1501,8 @@ npt_ring_submit_command_init(struct npt_ring *ring,
+@@ -1312,7 +1509,8 @@ npt_ring_submit_command_init(struct npt_ring *ring,
     submit->reply_size = reply_size;
     submit->enc.cur = (uint8_t *)cmd_data;
     submit->enc.end = (uint8_t *)cmd_data + cmd_size;
@@ -1213,7 +1282,7 @@ index 9a31a09..181c62c 100644
     submit->reply_shmem = NULL;
     submit->reply_offset = 0;
     submit->seqno = 0;
-@@ -1333,11 +1523,16 @@ npt_ring_submit_command(struct npt_ring *ring,
+@@ -1333,11 +1531,16 @@ npt_ring_submit_command(struct npt_ring *ring,
     struct npt_profile_submit_state prof;
     npt_profile_submit_begin(submit, ring->direct_size, &prof);
  
@@ -1314,6 +1383,19 @@ index 4c3ae55..d727e4c 100644
  /* Publish everything stage `index` (1-based) holds. */
  void
  npt_ring_stage_flush_index(struct npt_ring *ring, uint32_t index);
+diff --git a/src/virtio/neptune/npt_tls.c b/src/virtio/neptune/npt_tls.c
+index c4748bf..714e0c7 100644
+--- a/src/virtio/neptune/npt_tls.c
++++ b/src/virtio/neptune/npt_tls.c
+@@ -30,7 +30,7 @@ static tss_t npt_tls_key;
+ /* 0=uninit, 1=initing, 2=done, 3=failed-stay-off */
+ static _Atomic int npt_tls_init_state;
+ 
+-static void
++static void NPT_TSS_DTOR_CC
+ npt_tls_free(void *data)
+ {
+    struct npt_tls *tls = data;
 diff --git a/src/virtio/neptune/npt_workaround.h b/src/virtio/neptune/npt_workaround.h
 index f34830a..7ae2de7 100644
 --- a/src/virtio/neptune/npt_workaround.h
