@@ -1,14 +1,14 @@
 {
   "webkit_angle": {
     "url": "https://github.com/utmapp/WebKit.git",
-    "commit": "6a7f464047e2f6f2b65fe315aaad5d1ff3229cb7",
+    "commit": "ed78ab6e1a37f4f11583a0bd038f22ec91f3ff10",
     "branch": "main",
     "sparse_paths": [
       "Configurations",
       "Source/ThirdParty/ANGLE",
       "Tools/ccache"
     ],
-    "patch": null
+    "patch": "Source/vendor/patches/webkit-angle-dylib-loader.patch"
   },
   "libepoxy": {
     "url": "https://github.com/utmapp/libepoxy.git",
