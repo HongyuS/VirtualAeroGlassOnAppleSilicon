@@ -1,8 +1,129 @@
 diff --git a/server/render_worker.c b/server/render_worker.c
-index 58b116c..070a4b8 100644
+index 58b116c..bbfe52d 100644
 --- a/server/render_worker.c
 +++ b/server/render_worker.c
-@@ -455,14 +455,12 @@ render_worker_jail_detach_workers(struct render_worker_jail *jail)
+@@ -10,6 +10,7 @@
+ #undef LIST_ENTRY
+ #endif
+ #include "render_worker.h"
++#include "virglrenderer.h"
+ 
+ /* One and only one of ENABLE_RENDER_SERVER_WORKER_* must be set.
+  *
+@@ -57,6 +58,12 @@ struct render_worker {
+ #endif
+    bool destroyed;
+    bool reaped;
++#if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_PROCESS)
++   uint64_t spawn_ns;
++   /* A neptune worker on the D3DMetal backend: the one whose deaths can
++    * come from its shader cache. */
++   bool d3dmetal;
++#endif
+ 
+    struct list_head head;
+ 
+@@ -241,6 +248,82 @@ create_sigchld_fd(void)
+ 
+ #endif /* !ENABLE_RENDER_SERVER_WORKER_THREAD */
+ 
++#if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_PROCESS)
++
++#include <sys/stat.h>
++#include <limits.h>
++#include <removefile.h>
++#include <stdio.h>
++#include <time.h>
++
++static uint64_t
++render_worker_now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++/* D3DMetal keeps an on-disk shader cache which every worker opens when it
++ * creates its device, at <user cache dir>/<bundle id>/d3dm/<process>/
++ * shaders.cache.  A worker killed or crashed while writing it can leave a
++ * slot which makes every later worker that reads it crash inside device
++ * creation, until the cache is deleted: D3D in the guest then fails for
++ * good, across VM and app restarts.  So when workers keep dying right after
++ * they start, the cache of this process is moved aside (the previous one
++ * moved aside is deleted) and the next workers make a new one.  Only the
++ * caches of UTM's own bundles are touched. */
++#define RENDER_WORKER_EARLY_DEATH_NS (30ull * 1000000000ull)
++#define RENDER_WORKER_EARLY_DEATH_WINDOW_NS (120ull * 1000000000ull)
++#define RENDER_WORKER_EARLY_DEATHS 3
++
++static void
++render_worker_move_shader_cache_aside(void)
++{
++   /* The render server runs in the app sandbox, where the user cache dir is
++    * already the bundle's own: D3DMetal's cache of this process is
++    * <user cache dir>/d3dm/<process>/shaders.cache, and nothing else is
++    * touched. */
++   char cache[PATH_MAX], path[PATH_MAX], aside[PATH_MAX];
++   if (!confstr(_CS_DARWIN_USER_CACHE_DIR, cache, sizeof(cache)))
++      return;
++   snprintf(path, sizeof(path), "%s/d3dm/%s/shaders.cache", cache,
++            getprogname());
++   struct stat st;
++   if (stat(path, &st)) {
++      render_log("workers keep dying as they start: no D3DMetal shader cache "
++                 "at %s", path);
++      return;
++   }
++   snprintf(aside, sizeof(aside), "%s.damaged", path);
++   removefile(aside, NULL, REMOVEFILE_RECURSIVE);
++   if (!rename(path, aside))
++      render_log("workers keep dying as they start: moved the D3DMetal "
++                 "shader cache aside to %s", aside);
++}
++
++static void
++render_worker_note_early_death(void)
++{
++   static uint64_t deaths[RENDER_WORKER_EARLY_DEATHS];
++   static unsigned next;
++   static bool moved;
++   const uint64_t now = render_worker_now_ns();
++   deaths[next++ % RENDER_WORKER_EARLY_DEATHS] = now;
++   const uint64_t oldest = deaths[next % RENDER_WORKER_EARLY_DEATHS];
++   if (!oldest || now - oldest > RENDER_WORKER_EARLY_DEATH_WINDOW_NS)
++      return;
++   /* Once per server: a damaged cache stays damaged across restarts, so one
++    * move is enough, and workers a guest keeps crashing for other reasons
++    * cannot make the shared cache be rebuilt over and over. */
++   if (moved)
++      return;
++   moved = true;
++   render_worker_move_shader_cache_aside();
++}
++
++#endif /* __APPLE__ && ENABLE_RENDER_SERVER_WORKER_PROCESS */
++
+ static void
+ render_worker_jail_add_worker(struct render_worker_jail *jail,
+                               struct render_worker *worker)
+@@ -299,6 +382,16 @@ render_worker_jail_reap_any_worker(struct render_worker_jail *jail, bool block)
+    else if (siginfo.si_code == CLD_EXITED && siginfo.si_status != 0)
+       render_log("worker %d exited with status %d", pid, siginfo.si_status);
+ 
++#if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_PROCESS)
++   /* A crash, not a kill from outside (memory pressure, a user, a test):
++    * only a crash says anything about the cache. */
++   if (reaped && reaped->d3dmetal && !killed_by_us &&
++       (siginfo.si_code == CLD_KILLED || siginfo.si_code == CLD_DUMPED) &&
++       siginfo.si_status != SIGKILL && siginfo.si_status != SIGTERM &&
++       render_worker_now_ns() - reaped->spawn_ns < RENDER_WORKER_EARLY_DEATH_NS)
++      render_worker_note_early_death();
++#endif
++
+    if (!reaped)
+       render_log("unknown child process %d", pid);
+ 
+@@ -455,14 +548,12 @@ render_worker_jail_detach_workers(struct render_worker_jail *jail)
  #if defined(ENABLE_RENDER_SERVER_WORKER_PROCESS) && defined(__APPLE__)
  
  #include <crt_externs.h>
@@ -17,7 +138,7 @@ index 58b116c..070a4b8 100644
  
  /* On macOS, fork() without exec() inherits stale XPC connections
   * (Mach port based), breaking Metal shader compilation in worker
-@@ -505,24 +503,9 @@ render_worker_spawn(const struct render_context_args *ctx_args)
+@@ -505,24 +596,9 @@ render_worker_spawn(const struct render_context_args *ctx_args)
        return -1;
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
  
@@ -45,11 +166,30 @@ index 58b116c..070a4b8 100644
  
     posix_spawn_file_actions_t file_actions;
     if (posix_spawn_file_actions_init(&file_actions) != 0) {
+@@ -575,6 +651,10 @@ render_worker_create(struct render_worker_jail *jail,
+          (const struct render_context_args *)worker->thread_data;
+       worker->pid = render_worker_spawn(ctx_args);
+       ok = worker->pid >= 0;
++      worker->spawn_ns = render_worker_now_ns();
++      const char *backend = getenv("NPT_BACKEND");
++      worker->d3dmetal = (ctx_args->init_flags & VIRGL_RENDERER_NEPTUNE) &&
++                         !(backend && !strcmp(backend, "dxmt"));
+    }
+ #else
+    worker->pid = fork();
 diff --git a/src/meson.build b/src/meson.build
-index d79cf2b..2a42199 100644
+index d79cf2b..02f32f7 100644
 --- a/src/meson.build
 +++ b/src/meson.build
-@@ -301,11 +301,20 @@ if with_host_windows
+@@ -111,6 +111,7 @@ neptune_sources = [
+    'neptune/npt_common.c',
+    'neptune/npt_context.c',
+    'neptune/npt_cs.c',
++   'neptune/npt_descriptor.c',
+    'neptune/npt_feedback.c',
+    'neptune/npt_event.c',
+    'neptune/npt_heap12.c',
+@@ -301,11 +302,20 @@ if with_host_windows
    virgl_sources += ['mman_win32.c']
  endif
  
@@ -70,6 +210,754 @@ index d79cf2b..2a42199 100644
     objc_args : ['-fno-objc-arc'],
  )
  
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_cs.h b/src/neptune/neptune-protocol/npt_protocol_host_cs.h
+index f366aab..7b0b954 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_cs.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_cs.h
+@@ -73,6 +73,23 @@
+  *   dispatch absorbs it when it drops a call, and the absorb must not erase
+  *   an error raised through another decoder.
+  *
++ *   -- CPU descriptor handles --
++ *   bool npt_cs_cpu_descriptors_valid(struct npt_dispatch_context *ctx,
++ *                                     uint64_t ptr, uint32_t heap_type,
++ *                                     uint64_t count)
++ *       Whether `count` descriptors from the D3D12 CPU descriptor handle
++ *       `ptr` lie inside one live descriptor heap of `heap_type`, `ptr`
++ *       at a descriptor boundary of it.  True for a count of 0.  The
++ *       handle is a host address the back end writes or reads through,
++ *       so the consumer keeps the address range of every descriptor heap
++ *       it creates.  Called from every call that carries one (the
++ *       overlay's cpu_descriptor), parameters and structure members
++ *       alike; the call is refused at the first false.
++ *   void npt_cs_cpu_descriptor_refused(struct npt_dispatch_context *ctx,
++ *                                      const char *call, bool owes_reply)
++ *       Reports a refused call.  The generated dispatch then drops it,
++ *       or goes decoder-fatal when it owes a reply.
++ *
+  *   The host implementation of npt_*_from_id is typically a no-op cast
+  *   ((void *)(uintptr_t)id), since the host needs the raw ID stored in
+  *   the field for the subsequent npt_replace_*_handle pass to convert
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_id3d12device.h b/src/neptune/neptune-protocol/npt_protocol_host_id3d12device.h
+index 39cc25c..91c71ea 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_id3d12device.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_id3d12device.h
+@@ -1653,6 +1653,16 @@ npt_replace_ID3D12Device_CreateConstantBufferView_args_handle(struct npt_dispatc
+ {
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device_CreateConstantBufferView_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device_CreateConstantBufferView *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DestDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device_CreateConstantBufferView_reply(struct npt_cs_encoder *enc,
+                                                        const struct npt_command_ID3D12Device_CreateConstantBufferView *args)
+@@ -1726,6 +1736,23 @@ npt_dispatch_ID3D12Device_CreateConstantBufferView(struct npt_dispatch_context *
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device_CreateConstantBufferView_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateConstantBufferView", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateConstantBufferView", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device_CreateConstantBufferView _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device_CreateConstantBufferView, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device_CreateConstantBufferView);
+@@ -1794,6 +1821,16 @@ npt_replace_ID3D12Device_CreateShaderResourceView_args_handle(struct npt_dispatc
+     args->pResource = npt_cs_handle_lookup(ctx, (npt_object_id)(uintptr_t)args->pResource, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device_CreateShaderResourceView_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device_CreateShaderResourceView *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DestDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device_CreateShaderResourceView_reply(struct npt_cs_encoder *enc,
+                                                        const struct npt_command_ID3D12Device_CreateShaderResourceView *args)
+@@ -1867,6 +1904,23 @@ npt_dispatch_ID3D12Device_CreateShaderResourceView(struct npt_dispatch_context *
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device_CreateShaderResourceView_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateShaderResourceView", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateShaderResourceView", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device_CreateShaderResourceView _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device_CreateShaderResourceView, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device_CreateShaderResourceView);
+@@ -1943,6 +1997,16 @@ npt_replace_ID3D12Device_CreateUnorderedAccessView_args_handle(struct npt_dispat
+     args->pCounterResource = npt_cs_handle_lookup(ctx, (npt_object_id)(uintptr_t)args->pCounterResource, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device_CreateUnorderedAccessView_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device_CreateUnorderedAccessView *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DestDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device_CreateUnorderedAccessView_reply(struct npt_cs_encoder *enc,
+                                                         const struct npt_command_ID3D12Device_CreateUnorderedAccessView *args)
+@@ -2016,6 +2080,23 @@ npt_dispatch_ID3D12Device_CreateUnorderedAccessView(struct npt_dispatch_context
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device_CreateUnorderedAccessView_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateUnorderedAccessView", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateUnorderedAccessView", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device_CreateUnorderedAccessView _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device_CreateUnorderedAccessView, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device_CreateUnorderedAccessView);
+@@ -2084,6 +2165,16 @@ npt_replace_ID3D12Device_CreateRenderTargetView_args_handle(struct npt_dispatch_
+     args->pResource = npt_cs_handle_lookup(ctx, (npt_object_id)(uintptr_t)args->pResource, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device_CreateRenderTargetView_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device_CreateRenderTargetView *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DestDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_RTV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device_CreateRenderTargetView_reply(struct npt_cs_encoder *enc,
+                                                      const struct npt_command_ID3D12Device_CreateRenderTargetView *args)
+@@ -2157,6 +2248,23 @@ npt_dispatch_ID3D12Device_CreateRenderTargetView(struct npt_dispatch_context *ct
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device_CreateRenderTargetView_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateRenderTargetView", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateRenderTargetView", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device_CreateRenderTargetView _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device_CreateRenderTargetView, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device_CreateRenderTargetView);
+@@ -2225,6 +2333,16 @@ npt_replace_ID3D12Device_CreateDepthStencilView_args_handle(struct npt_dispatch_
+     args->pResource = npt_cs_handle_lookup(ctx, (npt_object_id)(uintptr_t)args->pResource, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device_CreateDepthStencilView_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device_CreateDepthStencilView *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DestDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_DSV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device_CreateDepthStencilView_reply(struct npt_cs_encoder *enc,
+                                                      const struct npt_command_ID3D12Device_CreateDepthStencilView *args)
+@@ -2298,6 +2416,23 @@ npt_dispatch_ID3D12Device_CreateDepthStencilView(struct npt_dispatch_context *ct
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device_CreateDepthStencilView_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateDepthStencilView", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateDepthStencilView", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device_CreateDepthStencilView _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device_CreateDepthStencilView, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device_CreateDepthStencilView);
+@@ -2360,6 +2495,16 @@ npt_replace_ID3D12Device_CreateSampler_args_handle(struct npt_dispatch_context *
+ {
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device_CreateSampler_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device_CreateSampler *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DestDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device_CreateSampler_reply(struct npt_cs_encoder *enc,
+                                             const struct npt_command_ID3D12Device_CreateSampler *args)
+@@ -2433,6 +2578,23 @@ npt_dispatch_ID3D12Device_CreateSampler(struct npt_dispatch_context *ctx,
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device_CreateSampler_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateSampler", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CreateSampler", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device_CreateSampler _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device_CreateSampler, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device_CreateSampler);
+@@ -2567,6 +2729,33 @@ npt_replace_ID3D12Device_CopyDescriptors_args_handle(struct npt_dispatch_context
+ {
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device_CopyDescriptors_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device_CopyDescriptors *args)
++{
++    uint64_t _cpud_total_pDestDescriptorRangeStarts = 0;
++    uint64_t _cpud_total_pSrcDescriptorRangeStarts = 0;
++    if (args->pDestDescriptorRangeStarts) {
++        for (uint32_t _i = 0; _i < (uint32_t)(args->NumDestDescriptorRanges); _i++) {
++            if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->pDestDescriptorRangeStarts[_i].ptr, (uint32_t)(args->DescriptorHeapsType), (uint64_t)(args->pDestDescriptorRangeSizes ? args->pDestDescriptorRangeSizes[_i] : 1)))
++                return false;
++            _cpud_total_pDestDescriptorRangeStarts += (uint64_t)(args->pDestDescriptorRangeSizes ? args->pDestDescriptorRangeSizes[_i] : 1);
++        }
++    }
++    if (args->pSrcDescriptorRangeStarts) {
++        for (uint32_t _i = 0; _i < (uint32_t)(args->NumSrcDescriptorRanges); _i++) {
++            if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->pSrcDescriptorRangeStarts[_i].ptr, (uint32_t)(args->DescriptorHeapsType), (uint64_t)(args->pSrcDescriptorRangeSizes ? args->pSrcDescriptorRangeSizes[_i] : 1)))
++                return false;
++            _cpud_total_pSrcDescriptorRangeStarts += (uint64_t)(args->pSrcDescriptorRangeSizes ? args->pSrcDescriptorRangeSizes[_i] : 1);
++        }
++    }
++    /* Copied ranges hold as many descriptors on both sides. */
++    if (_cpud_total_pDestDescriptorRangeStarts != _cpud_total_pSrcDescriptorRangeStarts)
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device_CopyDescriptors_reply(struct npt_cs_encoder *enc,
+                                               const struct npt_command_ID3D12Device_CopyDescriptors *args)
+@@ -2640,6 +2829,23 @@ npt_dispatch_ID3D12Device_CopyDescriptors(struct npt_dispatch_context *ctx,
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device_CopyDescriptors_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CopyDescriptors", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CopyDescriptors", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device_CopyDescriptors _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device_CopyDescriptors, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device_CopyDescriptors);
+@@ -2700,6 +2906,18 @@ npt_replace_ID3D12Device_CopyDescriptorsSimple_args_handle(struct npt_dispatch_c
+ {
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device_CopyDescriptorsSimple_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device_CopyDescriptorsSimple *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DestDescriptorRangeStart.ptr, (uint32_t)(args->DescriptorHeapsType), (uint64_t)(args->NumDescriptors)))
++        return false;
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->SrcDescriptorRangeStart.ptr, (uint32_t)(args->DescriptorHeapsType), (uint64_t)(args->NumDescriptors)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device_CopyDescriptorsSimple_reply(struct npt_cs_encoder *enc,
+                                                     const struct npt_command_ID3D12Device_CopyDescriptorsSimple *args)
+@@ -2773,6 +2991,23 @@ npt_dispatch_ID3D12Device_CopyDescriptorsSimple(struct npt_dispatch_context *ctx
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device_CopyDescriptorsSimple_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CopyDescriptorsSimple", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device_CopyDescriptorsSimple", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device_CopyDescriptorsSimple _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device_CopyDescriptorsSimple, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device_CopyDescriptorsSimple);
+@@ -10454,6 +10689,16 @@ npt_replace_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView_args_handle(s
+     args->pFeedbackResource = npt_cs_handle_lookup(ctx, (npt_object_id)(uintptr_t)args->pFeedbackResource, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DestDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView_reply(struct npt_cs_encoder *enc,
+                                                                         const struct npt_command_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView *args)
+@@ -10527,6 +10772,23 @@ npt_dispatch_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView(struct npt_d
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device8_CreateSamplerFeedbackUnorderedAccessView);
+@@ -11927,6 +12189,16 @@ npt_replace_ID3D12Device11_CreateSampler2_args_handle(struct npt_dispatch_contex
+ {
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12Device11_CreateSampler2_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12Device11_CreateSampler2 *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DestDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12Device11_CreateSampler2_reply(struct npt_cs_encoder *enc,
+                                                const struct npt_command_ID3D12Device11_CreateSampler2 *args)
+@@ -12000,6 +12272,23 @@ npt_dispatch_ID3D12Device11_CreateSampler2(struct npt_dispatch_context *ctx,
+         return;
+     }
+ 
++    if (!npt_check_ID3D12Device11_CreateSampler2_cpu_descriptors(ctx, &args)) {
++        /* A CPU descriptor handle is a host address the back end writes
++         * or reads descriptors through; one outside every live heap of
++         * its type would have it write or read anywhere.  Same policy as
++         * an unknown handle: drop when nothing awaits a reply, go fatal
++         * when something does. */
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device11_CreateSampler2", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12Device11_CreateSampler2", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12Device11_CreateSampler2 _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12Device11_CreateSampler2, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12Device11_CreateSampler2);
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_id3d12graphicscommandlist.h b/src/neptune/neptune-protocol/npt_protocol_host_id3d12graphicscommandlist.h
+index 4971ebc..d5c1ecd 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_id3d12graphicscommandlist.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_id3d12graphicscommandlist.h
+@@ -5215,6 +5215,24 @@ npt_replace_ID3D12GraphicsCommandList_OMSetRenderTargets_args_handle(struct npt_
+ {
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12GraphicsCommandList_OMSetRenderTargets_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12GraphicsCommandList_OMSetRenderTargets *args)
++{
++    if (!args->pRenderTargetDescriptors && (args->NumRenderTargetDescriptors != 0))
++        return false;
++    if (args->pRenderTargetDescriptors) {
++        for (uint32_t _i = 0; _i < (uint32_t)(args->RTsSingleHandleToDescriptorRange ? 1 : args->NumRenderTargetDescriptors); _i++) {
++            if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->pRenderTargetDescriptors[_i].ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_RTV), (uint64_t)(args->RTsSingleHandleToDescriptorRange ? args->NumRenderTargetDescriptors : 1)))
++                return false;
++        }
++    }
++    if (args->pDepthStencilDescriptor && !npt_cs_cpu_descriptors_valid(ctx, (uint64_t)(*args->pDepthStencilDescriptor).ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_DSV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12GraphicsCommandList_OMSetRenderTargets_reply(struct npt_cs_encoder *enc,
+                                                               const struct npt_command_ID3D12GraphicsCommandList_OMSetRenderTargets *args)
+@@ -5288,6 +5306,18 @@ npt_dispatch_ID3D12GraphicsCommandList_OMSetRenderTargets(struct npt_dispatch_co
+         return;
+     }
+ 
++    if (!npt_check_ID3D12GraphicsCommandList_OMSetRenderTargets_cpu_descriptors(ctx, &args)) {
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_OMSetRenderTargets", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_OMSetRenderTargets", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12GraphicsCommandList_OMSetRenderTargets _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12GraphicsCommandList_OMSetRenderTargets, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12GraphicsCommandList_OMSetRenderTargets);
+@@ -5372,6 +5402,16 @@ npt_replace_ID3D12GraphicsCommandList_ClearDepthStencilView_args_handle(struct n
+ {
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12GraphicsCommandList_ClearDepthStencilView_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12GraphicsCommandList_ClearDepthStencilView *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->DepthStencilView.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_DSV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12GraphicsCommandList_ClearDepthStencilView_reply(struct npt_cs_encoder *enc,
+                                                                  const struct npt_command_ID3D12GraphicsCommandList_ClearDepthStencilView *args)
+@@ -5445,6 +5485,18 @@ npt_dispatch_ID3D12GraphicsCommandList_ClearDepthStencilView(struct npt_dispatch
+         return;
+     }
+ 
++    if (!npt_check_ID3D12GraphicsCommandList_ClearDepthStencilView_cpu_descriptors(ctx, &args)) {
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_ClearDepthStencilView", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_ClearDepthStencilView", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12GraphicsCommandList_ClearDepthStencilView _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12GraphicsCommandList_ClearDepthStencilView, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12GraphicsCommandList_ClearDepthStencilView);
+@@ -5526,6 +5578,16 @@ npt_replace_ID3D12GraphicsCommandList_ClearRenderTargetView_args_handle(struct n
+ {
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12GraphicsCommandList_ClearRenderTargetView_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12GraphicsCommandList_ClearRenderTargetView *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->RenderTargetView.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_RTV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12GraphicsCommandList_ClearRenderTargetView_reply(struct npt_cs_encoder *enc,
+                                                                  const struct npt_command_ID3D12GraphicsCommandList_ClearRenderTargetView *args)
+@@ -5599,6 +5661,18 @@ npt_dispatch_ID3D12GraphicsCommandList_ClearRenderTargetView(struct npt_dispatch
+         return;
+     }
+ 
++    if (!npt_check_ID3D12GraphicsCommandList_ClearRenderTargetView_cpu_descriptors(ctx, &args)) {
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_ClearRenderTargetView", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_ClearRenderTargetView", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12GraphicsCommandList_ClearRenderTargetView _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12GraphicsCommandList_ClearRenderTargetView, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12GraphicsCommandList_ClearRenderTargetView);
+@@ -5691,6 +5765,16 @@ npt_replace_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint_args_handle(s
+     args->pResource = npt_cs_handle_lookup(ctx, (npt_object_id)(uintptr_t)args->pResource, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->ViewCPUHandle.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint_reply(struct npt_cs_encoder *enc,
+                                                                         const struct npt_command_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint *args)
+@@ -5764,6 +5848,18 @@ npt_dispatch_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint(struct npt_d
+         return;
+     }
+ 
++    if (!npt_check_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint_cpu_descriptors(ctx, &args)) {
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint);
+@@ -5856,6 +5952,16 @@ npt_replace_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat_args_handle(
+     args->pResource = npt_cs_handle_lookup(ctx, (npt_object_id)(uintptr_t)args->pResource, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat *args)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)args->ViewCPUHandle.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat_reply(struct npt_cs_encoder *enc,
+                                                                          const struct npt_command_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat *args)
+@@ -5929,6 +6035,18 @@ npt_dispatch_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat(struct npt_
+         return;
+     }
+ 
++    if (!npt_check_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat_cpu_descriptors(ctx, &args)) {
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat);
+@@ -8530,6 +8648,24 @@ npt_replace_ID3D12GraphicsCommandList4_BeginRenderPass_args_handle(struct npt_di
+         npt_replace_D3D12_RENDER_PASS_DEPTH_STENCIL_DESC_handle(ctx, (D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *)args->pDepthStencil);
+ }
+ 
++/* Whether every CPU descriptor handle the call carries names descriptors
++ * of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_ID3D12GraphicsCommandList4_BeginRenderPass_cpu_descriptors(struct npt_dispatch_context *ctx, const struct npt_command_ID3D12GraphicsCommandList4_BeginRenderPass *args)
++{
++    if (!args->pRenderTargets && (args->NumRenderTargets != 0))
++        return false;
++    if (args->pRenderTargets) {
++        for (uint32_t _i = 0; _i < (uint32_t)(args->NumRenderTargets); _i++) {
++            if (!npt_check_D3D12_RENDER_PASS_RENDER_TARGET_DESC_cpu_descriptors(ctx, &args->pRenderTargets[_i]))
++                return false;
++        }
++    }
++    if (args->pDepthStencil && !npt_check_D3D12_RENDER_PASS_DEPTH_STENCIL_DESC_cpu_descriptors(ctx, args->pDepthStencil))
++        return false;
++    return true;
++}
++
+ static inline void
+ npt_encode_ID3D12GraphicsCommandList4_BeginRenderPass_reply(struct npt_cs_encoder *enc,
+                                                             const struct npt_command_ID3D12GraphicsCommandList4_BeginRenderPass *args)
+@@ -8603,6 +8739,18 @@ npt_dispatch_ID3D12GraphicsCommandList4_BeginRenderPass(struct npt_dispatch_cont
+         return;
+     }
+ 
++    if (!npt_check_ID3D12GraphicsCommandList4_BeginRenderPass_cpu_descriptors(ctx, &args)) {
++        if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
++            npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList4_BeginRenderPass", false);
++
++            npt_cs_decoder_reset_temp_pool(ctx->decoder);
++            return;
++        }
++        npt_cs_cpu_descriptor_refused(ctx, "ID3D12GraphicsCommandList4_BeginRenderPass", true);
++        npt_cs_decoder_set_fatal(ctx->decoder);
++        return;
++    }
++
+     PFN_ID3D12GraphicsCommandList4_BeginRenderPass _original = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12GraphicsCommandList4_BeginRenderPass, npt_com_vtable(args._self),
+         NPT_VTBL_ID3D12GraphicsCommandList4_BeginRenderPass);
+diff --git a/src/neptune/neptune-protocol/npt_protocol_host_structs.h b/src/neptune/neptune-protocol/npt_protocol_host_structs.h
+index 5391957..fd08f6f 100644
+--- a/src/neptune/neptune-protocol/npt_protocol_host_structs.h
++++ b/src/neptune/neptune-protocol/npt_protocol_host_structs.h
+@@ -1457,10 +1457,12 @@ static inline size_t npt_sizeof_D3D12_RENDER_PASS_RENDER_TARGET_DESC(const D3D12
+ static inline void npt_encode_D3D12_RENDER_PASS_RENDER_TARGET_DESC(struct npt_cs_encoder *enc, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *val);
+ static inline void npt_decode_D3D12_RENDER_PASS_RENDER_TARGET_DESC(struct npt_cs_decoder *dec, D3D12_RENDER_PASS_RENDER_TARGET_DESC *val);
+ static inline void npt_replace_D3D12_RENDER_PASS_RENDER_TARGET_DESC_handle(struct npt_dispatch_context *ctx, D3D12_RENDER_PASS_RENDER_TARGET_DESC *val);
++static inline bool npt_check_D3D12_RENDER_PASS_RENDER_TARGET_DESC_cpu_descriptors(struct npt_dispatch_context *ctx, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *val);
+ static inline size_t npt_sizeof_D3D12_RENDER_PASS_DEPTH_STENCIL_DESC(const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *val, int max_mode);
+ static inline void npt_encode_D3D12_RENDER_PASS_DEPTH_STENCIL_DESC(struct npt_cs_encoder *enc, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *val);
+ static inline void npt_decode_D3D12_RENDER_PASS_DEPTH_STENCIL_DESC(struct npt_cs_decoder *dec, D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *val);
+ static inline void npt_replace_D3D12_RENDER_PASS_DEPTH_STENCIL_DESC_handle(struct npt_dispatch_context *ctx, D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *val);
++static inline bool npt_check_D3D12_RENDER_PASS_DEPTH_STENCIL_DESC_cpu_descriptors(struct npt_dispatch_context *ctx, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *val);
+ static inline size_t npt_sizeof_D3D12_DISPATCH_RAYS_DESC(const D3D12_DISPATCH_RAYS_DESC *val, int max_mode);
+ static inline void npt_encode_D3D12_DISPATCH_RAYS_DESC(struct npt_cs_encoder *enc, const D3D12_DISPATCH_RAYS_DESC *val);
+ static inline void npt_decode_D3D12_DISPATCH_RAYS_DESC(struct npt_cs_decoder *dec, D3D12_DISPATCH_RAYS_DESC *val);
+@@ -21135,6 +21137,16 @@ npt_replace_D3D12_RENDER_PASS_RENDER_TARGET_DESC_handle(struct npt_dispatch_cont
+     npt_replace_D3D12_RENDER_PASS_ENDING_ACCESS_handle(ctx, &val->EndingAccess);
+ }
+ 
++/* Whether every CPU descriptor handle the structure holds names
++ * descriptors of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_D3D12_RENDER_PASS_RENDER_TARGET_DESC_cpu_descriptors(struct npt_dispatch_context *ctx, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *val)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)val->cpuDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_RTV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ /* D3D12_RENDER_PASS_DEPTH_STENCIL_DESC (struct) */
+ 
+ static inline size_t
+@@ -21176,6 +21188,16 @@ npt_replace_D3D12_RENDER_PASS_DEPTH_STENCIL_DESC_handle(struct npt_dispatch_cont
+     npt_replace_D3D12_RENDER_PASS_ENDING_ACCESS_handle(ctx, &val->StencilEndingAccess);
+ }
+ 
++/* Whether every CPU descriptor handle the structure holds names
++ * descriptors of a live heap of its type (see npt_cs_cpu_descriptors_valid). */
++static inline bool
++npt_check_D3D12_RENDER_PASS_DEPTH_STENCIL_DESC_cpu_descriptors(struct npt_dispatch_context *ctx, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *val)
++{
++    if (!npt_cs_cpu_descriptors_valid(ctx, (uint64_t)val->cpuDescriptor.ptr, (uint32_t)(D3D12_DESCRIPTOR_HEAP_TYPE_DSV), (uint64_t)(1)))
++        return false;
++    return true;
++}
++
+ /* D3D12_DISPATCH_RAYS_DESC (struct) */
+ 
+ static inline size_t
 diff --git a/src/neptune/neptune-protocol/npt_protocol_transport.h b/src/neptune/neptune-protocol/npt_protocol_transport.h
 index 4a3200c..86600a2 100644
 --- a/src/neptune/neptune-protocol/npt_protocol_transport.h
@@ -121,7 +1009,7 @@ index f098cb0..8a5fb7c 100644
  
  /* uint16_t (not enum) so the protocol generator can emit new tags
 diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
-index eec0f73..6f3374b 100644
+index eec0f73..23c36ed 100644
 --- a/src/neptune/npt_context.c
 +++ b/src/neptune/npt_context.c
 @@ -43,12 +43,23 @@ equal_uint32(const void *a, const void *b)
@@ -175,7 +1063,7 @@ index eec0f73..6f3374b 100644
  struct npt_resource *
 -npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
 +npt_context_get_resource(struct npt_context *ctx, uint32_t res_id)
- {
++{
 +   struct npt_profile_lock_scope ls;
 +   npt_profile_mtx_lock(&ctx->resource_mutex, NPT_PROFILE_LOCK_RESOURCE, &ls);
 +   const struct hash_entry *entry =
@@ -190,7 +1078,7 @@ index eec0f73..6f3374b 100644
 +
 +static uint64_t
 +npt_monotonic_ns(void)
-+{
+ {
 +   struct timespec ts;
 +   clock_gettime(CLOCK_MONOTONIC, &ts);
 +   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
@@ -280,7 +1168,128 @@ index eec0f73..6f3374b 100644
  
     if (free_now) {
        npt_log("last pin on destroyed res %u dropped; completing deferred "
-@@ -307,15 +410,77 @@ npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
+@@ -178,13 +281,19 @@ struct npt_object {
+ 
+ /* Every id registered for one host object, keyed by its IUnknown.  The
+  * primary is the id QueryInterface(IID_IUnknown) answers with: the
+- * object's first registration while it lives, then the oldest left. */
++ * object's first registration while it lives, then the oldest left.
++ * `unlisted` counts registrations whose id could not be added to `ids`
++ * (out of memory), so the record outlives them all.  `maybe_heap`: some
++ * registration was of a type a D3D12 descriptor heap can be registered
++ * as, so the object may be one npt_descriptor.c records. */
+ struct npt_identity {
+    void *unknown;
+    uint64_t primary_id;
+    uint64_t *ids;
+    uint32_t count;
+    uint32_t cap;
++   uint32_t unlisted;
++   bool maybe_heap;
+ };
+ 
+ /* The object behind an interface pointer, as COM defines it. */
+@@ -208,10 +317,27 @@ npt_identity_find_locked(struct npt_context *ctx, void *unknown)
+    return entry ? entry->data : NULL;
+ }
+ 
+-/* Caller holds object_mutex.  Records `id` as a registration of the
+- * object `unknown`; the first one becomes the primary. */
++static bool
++npt_object_type_has_ancestor(npt_object_type t, npt_object_type target);
++
++/* Whether an object registered as `type` can be a D3D12 descriptor heap:
++ * CreateDescriptorHeap registers its heap as the interface its riid
++ * names, which may be any the heap derives from, or one the IID table
++ * does not know (IUNKNOWN). */
++static bool
++npt_object_type_may_be_descriptor_heap(npt_object_type type)
++{
++   return type == NPT_OBJECT_TYPE_IUNKNOWN ||
++          npt_object_type_has_ancestor(NPT_OBJECT_TYPE_ID3D12DESCRIPTORHEAP,
++                                       type);
++}
++
++/* Caller holds object_mutex.  Records `id`, registered as `type`, as a
++ * registration of the object `unknown`; the first one becomes the
++ * primary. */
+ static void
+-npt_identity_add_locked(struct npt_context *ctx, void *unknown, uint64_t id)
++npt_identity_add_locked(struct npt_context *ctx, void *unknown, uint64_t id,
++                        npt_object_type type)
+ {
+    struct npt_identity *ident = npt_identity_find_locked(ctx, unknown);
+    if (!ident) {
+@@ -222,11 +348,16 @@ npt_identity_add_locked(struct npt_context *ctx, void *unknown, uint64_t id)
+       ident->primary_id = id;
+       _mesa_hash_table_insert(ctx->identity_table, ident->unknown, ident);
+    }
++   ident->maybe_heap |= npt_object_type_may_be_descriptor_heap(type);
+    if (ident->count == ident->cap) {
+       const uint32_t cap = ident->cap ? ident->cap * 2 : 4;
+       uint64_t *ids = realloc(ident->ids, cap * sizeof(*ids));
+-      if (!ids)
++      if (!ids) {
++         /* Still a registration: the record must not count down to its
++          * last one while this id lives. */
++         ident->unlisted++;
+          return;
++      }
+       ident->ids = ids;
+       ident->cap = cap;
+    }
+@@ -241,17 +372,29 @@ npt_identity_remove_locked(struct npt_context *ctx, const struct npt_object *e)
+    if (!e->identity)
+       return;
+    struct npt_identity *ident = npt_identity_find_locked(ctx, e->identity);
+-   if (!ident)
++   if (!ident) {
++      /* Untracked (its record failed to allocate): this may be the last
++       * registration, so a descriptor heap it is takes no more handles. */
++      npt_descriptor_heap_forget(ctx, e->identity);
+       return;
++   }
++   bool listed = false;
+    for (uint32_t i = 0; i < ident->count; i++) {
+       if (ident->ids[i] != e->id)
+          continue;
+       memmove(&ident->ids[i], &ident->ids[i + 1],
+               (ident->count - i - 1) * sizeof(ident->ids[0]));
+       ident->count--;
++      listed = true;
+       break;
+    }
+-   if (ident->count == 0) {
++   if (!listed && ident->unlisted)
++      ident->unlisted--;
++   if (ident->count == 0 && ident->unlisted == 0) {
++      /* The context's last registration of the object: a descriptor heap
++       * it is stops taking handles before the release that may free it. */
++      if (ident->maybe_heap)
++         npt_descriptor_heap_forget(ctx, ident->unknown);
+       struct hash_entry *entry =
+          _mesa_hash_table_search(ctx->identity_table, ident->unknown);
+       if (entry)
+@@ -260,7 +403,7 @@ npt_identity_remove_locked(struct npt_context *ctx, const struct npt_object *e)
+       free(ident);
+       return;
+    }
+-   if (ident->primary_id == e->id)
++   if (ident->primary_id == e->id && ident->count)
+       ident->primary_id = ident->ids[0];
+ }
+ 
+@@ -269,7 +412,8 @@ npt_identity_primary_locked(struct npt_context *ctx, const struct npt_object *e)
+ {
+    struct npt_identity *ident =
+       e->identity ? npt_identity_find_locked(ctx, e->identity) : NULL;
+-   return ident ? ident->primary_id : e->id;
++   /* With only unlisted ids left the primary may be one that is gone. */
++   return ident && ident->count ? ident->primary_id : e->id;
+ }
+ 
+ static bool
+@@ -307,15 +451,77 @@ npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
     return false;
  }
  
@@ -365,7 +1374,7 @@ index eec0f73..6f3374b 100644
  }
  
  /* Caller holds object_mutex.  Raises an entry's type to `type` when
-@@ -330,8 +495,7 @@ npt_object_upgrade_type_locked(struct npt_context *ctx, struct npt_object *e,
+@@ -330,8 +536,7 @@ npt_object_upgrade_type_locked(struct npt_context *ctx, struct npt_object *e,
     if (e->type == NPT_OBJECT_TYPE_IUNKNOWN ||
         npt_object_type_has_ancestor(type, e->type)) {
        e->type = type;
@@ -375,7 +1384,16 @@ index eec0f73..6f3374b 100644
     } else if (type != NPT_OBJECT_TYPE_IUNKNOWN &&
                !npt_object_type_has_ancestor(e->type, type)) {
        npt_log("object table: id 0x%016" PRIx64
-@@ -373,13 +537,14 @@ npt_context_register_object(struct npt_context *ctx,
+@@ -356,7 +561,7 @@ npt_object_insert_locked(struct npt_context *ctx, uint64_t id, void *obj,
+ 
+    /* Key points into e->id so the hash key stays valid for e's lifetime. */
+    _mesa_hash_table_insert(ctx->object_table, &e->id, e);
+-   npt_identity_add_locked(ctx, identity, id);
++   npt_identity_add_locked(ctx, identity, id, type);
+    if (ctx->object_waiters)
+       cnd_broadcast(&ctx->object_cond);
+    return e;
+@@ -373,13 +578,14 @@ npt_context_register_object(struct npt_context *ctx,
  
     void *identity = npt_object_identity_of(obj);
  
@@ -392,7 +1410,7 @@ index eec0f73..6f3374b 100644
  }
  
  /* Caller holds object_mutex.  The id already registered for `ident`'s
-@@ -441,7 +606,8 @@ npt_context_register_canonical_as(struct npt_context *ctx,
+@@ -441,7 +647,8 @@ npt_context_register_canonical_as(struct npt_context *ctx,
     if (!identity)
        identity = npt_object_identity_of(obj);
  
@@ -402,7 +1420,7 @@ index eec0f73..6f3374b 100644
     struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
     struct npt_object *e = entry ? entry->data : NULL;
     if (e) {
-@@ -473,7 +639,7 @@ npt_context_register_canonical_as(struct npt_context *ctx,
+@@ -473,7 +680,7 @@ npt_context_register_canonical_as(struct npt_context *ctx,
        ref->primary_id = npt_identity_primary_locked(ctx, e);
        ref->type = (uint32_t)e->type;
     }
@@ -411,7 +1429,7 @@ index eec0f73..6f3374b 100644
  
     if (drop)
        npt_com_release(drop);
-@@ -498,9 +664,10 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
+@@ -498,9 +705,10 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
     /* An id already in the table has its own outcome: in particular a
      * Create handed to a worker (npt_context_create_async) registers the
      * id first and reports a failure itself. */
@@ -424,7 +1442,7 @@ index eec0f73..6f3374b 100644
        return;
     }
     struct npt_object *e = calloc(1, sizeof(*e));
-@@ -510,7 +677,7 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
+@@ -510,7 +718,7 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
        if (ctx->object_waiters)
           cnd_broadcast(&ctx->object_cond);
     }
@@ -433,7 +1451,7 @@ index eec0f73..6f3374b 100644
     npt_log("object table: Create for id 0x%016" PRIx64 " failed on the "
             "host; its calls will be dropped", id);
  }
-@@ -524,7 +691,8 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+@@ -524,7 +732,8 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
     const bool failed = !obj;
     void *identity = obj ? npt_object_identity_of(obj) : NULL;
  
@@ -443,7 +1461,14 @@ index eec0f73..6f3374b 100644
     struct hash_entry *entry =
        _mesa_hash_table_search(ctx->object_table, &job->guest_id);
     /* Every path that removes an id settles it first, so the entry is
-@@ -542,7 +710,7 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+@@ -536,13 +745,13 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+       if (obj) {
+          e->host_ptr = obj;
+          e->identity = identity;
+-         npt_identity_add_locked(ctx, identity, e->id);
++         npt_identity_add_locked(ctx, identity, e->id, e->type);
+          obj = NULL;
+       }
     }
     if (ctx->object_waiters)
        cnd_broadcast(&ctx->object_cond);
@@ -452,7 +1477,7 @@ index eec0f73..6f3374b 100644
  
     if (obj)
        npt_com_release(obj);
-@@ -557,22 +725,29 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+@@ -557,22 +766,29 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
   * (a use is waiting, so it jumps the queue), otherwise wait for the
   * worker.  Returns the entry for the same id, now settled. */
  static struct npt_object *
@@ -485,7 +1510,7 @@ index eec0f73..6f3374b 100644
        struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
        e = entry ? entry->data : NULL;
     }
-@@ -617,10 +792,11 @@ npt_context_create_async(struct npt_context *ctx,
+@@ -617,10 +833,11 @@ npt_context_create_async(struct npt_context *ctx,
     if (!job->guest_id || !ctx->object_table)
        return false;
  
@@ -499,7 +1524,7 @@ index eec0f73..6f3374b 100644
        return false;
     }
     while (ctx->async_create.thread_count < NPT_ASYNC_CREATE_THREADS) {
-@@ -632,7 +808,7 @@ npt_context_create_async(struct npt_context *ctx,
+@@ -632,7 +849,7 @@ npt_context_create_async(struct npt_context *ctx,
     struct npt_object *e = ctx->async_create.thread_count ?
                            calloc(1, sizeof(*e)) : NULL;
     if (!e) {
@@ -508,7 +1533,7 @@ index eec0f73..6f3374b 100644
        return false;
     }
     e->id = job->guest_id;
-@@ -645,7 +821,7 @@ npt_context_create_async(struct npt_context *ctx,
+@@ -645,7 +862,7 @@ npt_context_create_async(struct npt_context *ctx,
     cnd_signal(&ctx->async_create.cond);
     if (ctx->object_waiters)
        cnd_broadcast(&ctx->object_cond);
@@ -517,7 +1542,7 @@ index eec0f73..6f3374b 100644
     return true;
  }
  
-@@ -675,7 +851,8 @@ npt_async_create_fini(struct npt_context *ctx)
+@@ -675,7 +892,8 @@ npt_async_create_fini(struct npt_context *ctx)
   * and will be decoded unless that ring is wedged.  Returns the entry,
   * or NULL after the timeout / on fatal. */
  static struct npt_object *
@@ -527,7 +1552,7 @@ index eec0f73..6f3374b 100644
  {
     const uint64_t slice_ns = 10ull * 1000 * 1000;
     /* Longer than any legitimate cross-ring lag by orders of magnitude,
-@@ -685,6 +862,7 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
+@@ -685,6 +903,7 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
     const uint64_t give_up_ns = 1000ull * 1000 * 1000;
     uint64_t waited_ns = 0;
     const struct npt_ring *self = npt_ring_current();
@@ -535,7 +1560,7 @@ index eec0f73..6f3374b 100644
  
     ctx->object_waiters++;
     for (;;) {
-@@ -701,7 +879,9 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
+@@ -701,7 +920,9 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
                   waited_ns / 1000000);
           return NULL;
        }
@@ -545,7 +1570,7 @@ index eec0f73..6f3374b 100644
        waited_ns += slice_ns;
     }
  }
-@@ -715,10 +895,9 @@ npt_context_unregister_locked(struct npt_context *ctx, struct hash_entry *entry)
+@@ -715,10 +936,15 @@ npt_context_unregister_locked(struct npt_context *ctx, struct hash_entry *entry)
     npt_identity_remove_locked(ctx, e);
     free(e);
     _mesa_hash_table_remove(ctx->object_table, entry);
@@ -555,10 +1580,16 @@ index eec0f73..6f3374b 100644
 -   atomic_fetch_add_explicit(&ctx->object_gen[npt_lookup_cache_slot(id)],
 -                             1, memory_order_release);
 +   npt_context_bump_object_epoch_locked(ctx, id);
++}
++
++void *
++npt_context_object_identity(void *obj)
++{
++   return npt_object_identity_of(obj);
  }
  
  void
-@@ -727,11 +906,12 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+@@ -727,11 +953,12 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
     if (!id || !ctx || !ctx->object_table)
        return;
  
@@ -573,7 +1604,7 @@ index eec0f73..6f3374b 100644
  }
  
  /* Accept on exact match, downcast (registered is a descendant of
-@@ -741,17 +921,24 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+@@ -741,17 +968,24 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
   * in the chain.  D3D/DXGI single-inheritance ABI places the derived
   * vtable at the same physical pointer as the base, so dispatch is
   * still well defined; unrelated chains still fail. */
@@ -605,7 +1636,7 @@ index eec0f73..6f3374b 100644
  }
  
  /* Callers pick an API family with this for an id that is legitimately
-@@ -763,94 +950,265 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
+@@ -763,94 +997,265 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
  {
     if (!id)
        return false;
@@ -927,7 +1958,7 @@ index eec0f73..6f3374b 100644
        return host_ptr;
  
     if (obj) {
-@@ -868,17 +1226,74 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
+@@ -868,17 +1273,260 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
     return NULL;
  }
  
@@ -1003,10 +2034,196 @@ index eec0f73..6f3374b 100644
 +   }
 +   return npt_context_lookup_object_cached_slow(ctx, dec, id, expected,
 +                                                out_type);
++}
++
++/* == Releases a decoder may still be using ================================
++ * The guest releases an object on one thread -- the context path, or any
++ * ring -- while another may be inside a call it looked the object up for:
++ * calls hold no reference of their own, and a guest that releases out of
++ * order would have the host library free the object under the call.  So
++ * the last host reference goes only once every decoder that was inside a
++ * command when the id left the table has left it: none can find the id
++ * after that (the table and every lookup cache lose it first), and what a
++ * command looked up it uses only until its end.  A command that waits
++ * long (a peer ring, a back-end call) holds the releases made meanwhile;
++ * a decoder that runs no command holds none. */
++struct npt_retire {
++   struct list_head head;
++   void *obj;
++   void *heap_import;
++   uint32_t count;
++   struct {
++      struct npt_cs_decoder *dec;
++      uint32_t seq;
++   } wait[];
++};
++
++static void
++npt_context_retire_now(struct npt_context *ctx, void *obj, void *heap_import)
++{
++   npt_com_release(obj);
++   /* Only after the host library dropped the heap, and with it the
++    * import: releasing the pin can complete a deferred munmap. */
++   npt_heap12_drop_released(ctx, heap_import);
++}
++
++/* Release what no decoder waits out any more. */
++static void
++npt_context_retire_run(struct npt_context *ctx)
++{
++   struct list_head ready;
++   list_inithead(&ready);
++   mtx_lock(&ctx->deferred_mutex);
++   list_for_each_entry_safe(struct npt_retire, r, &ctx->retires, head) {
++      for (uint32_t i = 0; i < r->count;) {
++         if (atomic_load(&r->wait[i].dec->cmd_seq) != r->wait[i].seq)
++            r->wait[i] = r->wait[--r->count];
++         else
++            i++;
++      }
++      if (!r->count) {
++         list_del(&r->head);
++         list_addtail(&r->head, &ready);
++      }
++   }
++   atomic_store(&ctx->retire_pending, !list_is_empty(&ctx->retires));
++   mtx_unlock(&ctx->deferred_mutex);
++
++   list_for_each_entry_safe(struct npt_retire, r, &ready, head) {
++      list_del(&r->head);
++      npt_context_retire_now(ctx, r->obj, r->heap_import);
++      free(r);
++   }
++}
++
++/* The decoder of the thread this is: a ring's, or else the context's
++ * (the context path, or its teardown, when no command runs). */
++static struct npt_cs_decoder *
++npt_context_current_decoder(struct npt_context *ctx)
++{
++   struct npt_ring *ring = npt_ring_current();
++   return ring ? &ring->decoder : &ctx->decoder;
++}
++
++/* Whether a release waits for `dec`: inside a command, and not the
++ * releasing thread's own -- the release is its current command, and what
++ * its earlier ones looked up they no longer use. */
++static bool
++npt_context_retire_waits(const struct npt_cs_decoder *dec,
++                         const struct npt_cs_decoder *self, uint32_t seq)
++{
++   return dec != self && (seq & 1);
++}
++
++/* The guest's last host reference to `obj`, whose id has left the table:
++ * released now when no other decoder is inside a command, else once each
++ * one that is has left it. */
++static void
++npt_context_retire_object(struct npt_context *ctx, void *obj,
++                          void *heap_import)
++{
++   const struct npt_cs_decoder *self = npt_context_current_decoder(ctx);
++   /* Pairs with npt_context_decoder_enter: either the decoder's command
++    * began after the id left the table and cannot find it, or it is seen
++    * inside its command here. */
++   atomic_thread_fence(memory_order_seq_cst);
++   mtx_lock(&ctx->deferred_mutex);
++   uint32_t busy = 0;
++   for (uint32_t i = 0; i < ctx->decoder_count; i++)
++      busy += npt_context_retire_waits(ctx->decoders[i], self,
++                                       atomic_load(&ctx->decoders[i]->cmd_seq));
++   struct npt_retire *r =
++      busy ? malloc(sizeof(*r) + busy * sizeof(r->wait[0])) : NULL;
++   if (r) {
++      r->obj = obj;
++      r->heap_import = heap_import;
++      r->count = 0;
++      for (uint32_t i = 0; i < ctx->decoder_count; i++) {
++         const uint32_t seq = atomic_load(&ctx->decoders[i]->cmd_seq);
++         if (npt_context_retire_waits(ctx->decoders[i], self, seq) &&
++             r->count < busy) {
++            r->wait[r->count].dec = ctx->decoders[i];
++            r->wait[r->count].seq = seq;
++            r->count++;
++         }
++      }
++      list_addtail(&r->head, &ctx->retires);
++      atomic_store(&ctx->retire_pending, true);
++   }
++   mtx_unlock(&ctx->deferred_mutex);
++
++   if (!busy) {
++      npt_context_retire_now(ctx, obj, heap_import);
++   } else if (!r) {
++      /* Kept rather than freed under a call: a leaked reference. */
++      npt_log("object table: no memory to defer a release; the object is "
++              "kept");
++   } else {
++      /* A decoder that left before retire_pending was set did not look:
++       * whatever it waited out is released here. */
++      npt_context_retire_run(ctx);
++   }
++}
++
++void
++npt_context_decoder_enter(struct npt_cs_decoder *dec)
++{
++   if (dec->cmd_depth++)
++      return;
++   atomic_fetch_add(&dec->cmd_seq, 1);
++   /* Before the command's first lookup: pairs with the fence in
++    * npt_context_retire_object. */
++   atomic_thread_fence(memory_order_seq_cst);
++}
++
++void
++npt_context_decoder_leave(struct npt_context *ctx, struct npt_cs_decoder *dec)
++{
++   if (--dec->cmd_depth)
++      return;
++   atomic_fetch_add(&dec->cmd_seq, 1);
++   if (atomic_load(&ctx->retire_pending))
++      npt_context_retire_run(ctx);
++}
++
++bool
++npt_context_decoder_register(struct npt_context *ctx,
++                             struct npt_cs_decoder *dec)
++{
++   mtx_lock(&ctx->deferred_mutex);
++   const bool ok = ctx->decoder_count < NPT_CONTEXT_DECODERS_MAX;
++   if (ok)
++      ctx->decoders[ctx->decoder_count++] = dec;
++   mtx_unlock(&ctx->deferred_mutex);
++   return ok;
++}
++
++void
++npt_context_decoder_unregister(struct npt_context *ctx,
++                               struct npt_cs_decoder *dec)
++{
++   mtx_lock(&ctx->deferred_mutex);
++   for (uint32_t i = 0; i < ctx->decoder_count; i++) {
++      if (ctx->decoders[i] == dec) {
++         ctx->decoders[i] = ctx->decoders[--ctx->decoder_count];
++         break;
++      }
++   }
++   /* It runs no command any more: nothing waits for it. */
++   list_for_each_entry(struct npt_retire, r, &ctx->retires, head) {
++      for (uint32_t i = 0; i < r->count;) {
++         if (r->wait[i].dec == dec)
++            r->wait[i] = r->wait[--r->count];
++         else
++            i++;
++      }
++   }
++   mtx_unlock(&ctx->deferred_mutex);
++   npt_context_retire_run(ctx);
  }
  
  void
-@@ -890,13 +1305,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+@@ -890,13 +1538,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
     /* Permissive: stray RELEASE on an unregistered id (e.g. racing a
      * host-failed QI) is silent; the guest-side wrapper dtor emits
      * COM_RELEASE unconditionally. */
@@ -1024,7 +2241,7 @@ index eec0f73..6f3374b 100644
        return;
     }
     entry = _mesa_hash_table_search(ctx->object_table, &guest_id);
-@@ -905,14 +1321,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+@@ -905,28 +1554,29 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
        /* A surplus registration: the id stays, with the state keyed by
         * it (feedback, heap pins), and only its host-library ref goes. */
        e->regs--;
@@ -1041,7 +2258,28 @@ index eec0f73..6f3374b 100644
  
     /* Order: feedback_unregister BEFORE IUnknown::Release, otherwise a
      * between-commands poll could call GetData / GetCompletedValue on
-@@ -941,18 +1357,19 @@ npt_context_query_interface(struct npt_context *ctx,
+     * a freed pointer. */
+    npt_feedback_unregister(ctx, guest_id);
+ 
+-   if (!obj)
++   /* Out of the import table now, as the id is out of the object table:
++    * the guest may reuse it at once. */
++   void *heap_import = npt_heap12_take_released(ctx, guest_id);
++   if (!obj) {
++      npt_heap12_drop_released(ctx, heap_import);
+       return;
++   }
+ 
+-   npt_com_release(obj);
+-
+-   /* Only after the host library dropped the heap, and with it the
+-    * import: releasing the pin can complete a deferred munmap. */
+-   npt_heap12_on_release_object(ctx, guest_id);
++   npt_context_retire_object(ctx, obj, heap_import);
+ }
+ 
+ HRESULT
+@@ -941,18 +1591,19 @@ npt_context_query_interface(struct npt_context *ctx,
      * has not reached the Create yet, so wait for it explicitly. */
     void *src = NULL;
     void *identity = NULL;
@@ -1065,7 +2303,7 @@ index eec0f73..6f3374b 100644
     if (!src || !new_guest_id)
        return NPT_E_NOINTERFACE;
  
-@@ -973,22 +1390,39 @@ npt_context_query_interface(struct npt_context *ctx,
+@@ -973,22 +1624,39 @@ npt_context_query_interface(struct npt_context *ctx,
  
  /* Out-of-line because npt_cs.h must not include npt_context.h
   * (header cycle through the generated dispatch types). */
@@ -1113,7 +2351,7 @@ index eec0f73..6f3374b 100644
  void
  npt_cs_handle_register_guest_id(struct npt_dispatch_context *dispatch,
                                  uint64_t guest_id,
-@@ -1142,6 +1576,9 @@ npt_context_create(uint32_t ctx_id,
+@@ -1142,6 +1810,9 @@ npt_context_create(uint32_t ctx_id,
  
     if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
        goto err_resource_mutex;
@@ -1123,7 +2361,7 @@ index eec0f73..6f3374b 100644
  
     ctx->resource_table = _mesa_hash_table_create(NULL, hash_uint32, equal_uint32);
     if (!ctx->resource_table)
-@@ -1177,8 +1614,8 @@ npt_context_create(uint32_t ctx_id,
+@@ -1177,12 +1848,15 @@ npt_context_create(uint32_t ctx_id,
     if (cnd_init(&ctx->async_create.cond) != thrd_success)
        goto err_async_create_cond;
     list_inithead(&ctx->async_create.queue);
@@ -1134,7 +2372,39 @@ index eec0f73..6f3374b 100644
  
     if (mtx_init(&ctx->deferred_mutex, mtx_plain) != thrd_success)
        goto err_deferred_mutex;
-@@ -1238,6 +1675,8 @@ err_pending_blob_table:
+    list_inithead(&ctx->deferred_releases);
++   list_inithead(&ctx->retires);
++   atomic_store(&ctx->retire_pending, false);
++   ctx->decoder_count = 0;
+ 
+    ctx->object_table =
+       _mesa_hash_table_create(NULL, hash_uint64, equal_uint64);
+@@ -1192,11 +1866,15 @@ npt_context_create(uint32_t ctx_id,
+    if (!ctx->identity_table)
+       goto err_identity_table;
+ 
++   if (!npt_descriptor_heaps_init(&ctx->descriptor_heaps))
++      goto err_descriptor_heaps;
++
+    if (npt_cs_encoder_init(&ctx->encoder, &ctx->cs_fatal_error))
+       goto err_encoder;
+ 
+    if (npt_cs_decoder_init(&ctx->decoder, &ctx->cs_fatal_error))
+       goto err_decoder;
++   npt_context_decoder_register(ctx, &ctx->decoder);
+ 
+    npt_feedback_init(ctx);
+ 
+@@ -1212,6 +1890,8 @@ npt_context_create(uint32_t ctx_id,
+ err_decoder:
+    npt_cs_encoder_fini(&ctx->encoder);
+ err_encoder:
++   npt_descriptor_heaps_fini(&ctx->descriptor_heaps);
++err_descriptor_heaps:
+    _mesa_hash_table_destroy(ctx->identity_table, NULL);
+ err_identity_table:
+    _mesa_hash_table_destroy(ctx->object_table, NULL);
+@@ -1238,6 +1918,8 @@ err_pending_blob_table:
  err_pending_blob_mutex:
     _mesa_hash_table_destroy(ctx->resource_table, NULL);
  err_resource_table:
@@ -1143,16 +2413,27 @@ index eec0f73..6f3374b 100644
     mtx_destroy(&ctx->resource_mutex);
  err_resource_mutex:
     cnd_destroy(&ctx->wait_ring.cond);
-@@ -1269,6 +1708,8 @@ npt_context_destroy(struct npt_context *ctx)
+@@ -1268,6 +1950,11 @@ npt_context_destroy(struct npt_context *ctx)
+       npt_ring_stop(ring);
        npt_ring_destroy(ring);
     }
- 
-+   npt_profile_dump("context_destroy");
++   /* No decoder runs a command now: what the guest released while one did
++    * goes, while the back end's objects are all there. */
++   npt_context_decoder_unregister(ctx, &ctx->decoder);
 +
++   npt_profile_dump("context_destroy");
+ 
     for (uint32_t i = 0; i < ARRAY_SIZE(ctx->sync_queues); i++) {
        if (ctx->sync_queues[i]) {
-          npt_queue_destroy(ctx->sync_queues[i]);
-@@ -1319,6 +1760,7 @@ npt_context_destroy(struct npt_context *ctx)
+@@ -1306,6 +1993,7 @@ npt_context_destroy(struct npt_context *ctx)
+    cnd_destroy(&ctx->async_create.cond);
+    cnd_destroy(&ctx->object_cond);
+    mtx_destroy(&ctx->object_mutex);
++   npt_descriptor_heaps_fini(&ctx->descriptor_heaps);
+ 
+    npt_feedback_fini(ctx);
+ 
+@@ -1319,6 +2007,7 @@ npt_context_destroy(struct npt_context *ctx)
     mtx_destroy(&ctx->heap_import_mutex);
  
     _mesa_hash_table_destroy(ctx->resource_table, npt_context_free_resource);
@@ -1160,7 +2441,7 @@ index eec0f73..6f3374b 100644
     mtx_destroy(&ctx->resource_mutex);
  
     if (ctx->sync_maps.count)
-@@ -1560,29 +2002,48 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
+@@ -1560,30 +2249,57 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
                                   struct npt_cs_decoder *dec,
                                   struct npt_cs_encoder *enc)
  {
@@ -1176,6 +2457,8 @@ index eec0f73..6f3374b 100644
 +   /* Sync decoder handle cache once per command (single acquire load in
 +    * steady state; zero atomics per handle lookup during dispatch). */
 +   npt_cs_decoder_sync_epoch(ctx, dec);
++
++   npt_context_decoder_enter(dec);
  
 -   const uint32_t group = (peek.cmd_type >> 24) & 0xFFu;
 +   uint32_t cmd_type;
@@ -1210,6 +2493,7 @@ index eec0f73..6f3374b 100644
 -                 peek.cmd_type);
 +                 hdr.cmd_type);
           npt_cs_decoder_set_fatal(dec);
++         npt_context_decoder_leave(ctx, dec);
           return false;
        }
        /* A matched transport handler may still set fatal; the common
@@ -1221,9 +2505,33 @@ index eec0f73..6f3374b 100644
 -       * duration of the call they were passed to. */
 -      npt_event_unpin_dispatched(ctx);
     }
++   /* Descriptor heaps the call's CPU descriptor handles were checked in
++    * stay pinned for the call; a transport command (COM_RELEASE among
++    * them) may also have dropped one this decoder still holds. */
++   npt_descriptor_command_done(ctx, dispatch->decoder);
++   npt_context_decoder_leave(ctx, dec);
  
     return !npt_cs_decoder_get_fatal(dec);
-@@ -1670,12 +2131,14 @@ npt_context_pair_event_fence(struct npt_context *ctx,
+ }
+@@ -1604,14 +2320,17 @@ npt_context_submit_cmd(struct npt_context *ctx, const void *buffer, size_t size)
+    struct npt_cs_decoder *dec = &ctx->decoder;
+    npt_cs_decoder_set_buffer_stream(dec, buffer, size);
+ 
++   npt_context_decoder_enter(dec);
+    while (npt_cs_decoder_has_command(dec)) {
+       if (!npt_context_dispatch_one_command(ctx, &ctx->dispatch, dec,
+                                             &ctx->encoder)) {
+          npt_log("context %u: dispatch failed", ctx->ctx_id);
++         npt_context_decoder_leave(ctx, dec);
+          npt_cs_decoder_reset(dec);
+          return false;
+       }
+    }
++   npt_context_decoder_leave(ctx, dec);
+ 
+    npt_cs_decoder_reset(dec);
+    return true;
+@@ -1670,12 +2389,14 @@ npt_context_pair_event_fence(struct npt_context *ctx,
     int sync_fd = paired->fd;
     /* No vkGetDeviceQueue2 equivalent: create the sync queue on
      * first use for a given ring_idx. */
@@ -1240,7 +2548,7 @@ index eec0f73..6f3374b 100644
           npt_log("pair_event_fence: failed to create sync queue for "
                   "ring_idx %u", ring_idx);
           close(sync_fd);
-@@ -1687,7 +2150,7 @@ npt_context_pair_event_fence(struct npt_context *ctx,
+@@ -1687,7 +2408,7 @@ npt_context_pair_event_fence(struct npt_context *ctx,
        }
        ctx->sync_queues[ring_idx] = queue;
     }
@@ -1249,7 +2557,7 @@ index eec0f73..6f3374b 100644
  
     if (!npt_queue_sync_submit(queue, ring_idx, fence_id, paired)) {
        /* The submit released the paired wait source, so nothing is left
-@@ -1774,6 +2237,8 @@ npt_context_create_resource(struct npt_context *ctx,
+@@ -1774,6 +2495,8 @@ npt_context_create_resource(struct npt_context *ctx,
           return false;
        }
        _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
@@ -1258,7 +2566,7 @@ index eec0f73..6f3374b 100644
        mtx_unlock(&ctx->resource_mutex);
  
        /* CACHED, not WC: the host maps these pages write-back, so a WC
-@@ -1867,15 +2332,11 @@ npt_context_import_resource(struct npt_context *ctx,
+@@ -1867,15 +2590,11 @@ npt_context_import_resource(struct npt_context *ctx,
     res->size = size;
  
     /* Defer fd ownership until the hash-table insert succeeds: on
@@ -1277,7 +2585,7 @@ index eec0f73..6f3374b 100644
     case VIRGL_RESOURCE_FD_DMABUF:
     case VIRGL_RESOURCE_FD_OPAQUE:
        break;
-@@ -1888,17 +2349,16 @@ npt_context_import_resource(struct npt_context *ctx,
+@@ -1888,17 +2607,16 @@ npt_context_import_resource(struct npt_context *ctx,
     if (_mesa_hash_table_search(ctx->resource_table, &res->res_id)) {
        mtx_unlock(&ctx->resource_mutex);
        npt_log("import_resource: duplicate res_id %u", res_id);
@@ -1300,10 +2608,29 @@ index eec0f73..6f3374b 100644
  
     return true;
 diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
-index 86b0f00..89484f4 100644
+index 86b0f00..8accdbf 100644
 --- a/src/neptune/npt_context.h
 +++ b/src/neptune/npt_context.h
-@@ -141,6 +141,8 @@ struct npt_context {
+@@ -10,6 +10,7 @@
+ 
+ #include "npt_common.h"
+ #include "npt_cs.h"
++#include "npt_descriptor.h"
+ #include "npt_event.h"
+ #include "npt_feedback.h"
+ #include "npt_renderer.h"
+@@ -86,6 +87,10 @@ struct npt_resource {
+    bool zombie;
+ };
+ 
++/* The decoders a context runs commands on: its own and one per ring
++ * thread. */
++#define NPT_CONTEXT_DECODERS_MAX 32
++
+ struct npt_context {
+    uint32_t ctx_id;
+ 
+@@ -141,6 +146,8 @@ struct npt_context {
     } wait_ring;
  
     mtx_t resource_mutex;
@@ -1312,7 +2639,7 @@ index 86b0f00..89484f4 100644
     struct hash_table *resource_table;
  
     /* Active sync maps, keyed (resource_id, subresource); see
-@@ -183,15 +185,19 @@ struct npt_context {
+@@ -183,19 +190,35 @@ struct npt_context {
      * time, and runs on the ring thread that settles its last watch. */
     mtx_t deferred_mutex;
     struct list_head deferred_releases;
@@ -1325,6 +2652,14 @@ index 86b0f00..89484f4 100644
 -    * NEW id never bumps: a cache can only hold ids that were present,
 -    * and a fresh id is a miss until first looked up. */
 -   _Atomic uint64_t object_gen[NPT_CS_LOOKUP_CACHE_SIZE];
++   /* Host objects the guest released while a decoder was inside a
++    * command, released once every such decoder has left it
++    * (npt_context_retire_object); and the decoders that run commands --
++    * the context's and each ring thread's.  Under deferred_mutex. */
++   struct list_head retires;
++   atomic_bool retire_pending;
++   struct npt_cs_decoder *decoders[NPT_CONTEXT_DECODERS_MAX];
++   uint32_t decoder_count;
 +   /* Monotonic invalidation epoch and packed ring buffer of invalidated
 +    * decoder lookup-cache sets (npt_cs.h).  Updated only under
 +    * object_mutex when an id leaves the table or changes type: writer
@@ -1341,7 +2676,46 @@ index 86b0f00..89484f4 100644
  
     mtx_t pending_blob_mutex;
     struct hash_table *pending_blob_table;  /* blob_id -> npt_pending_blob */
-@@ -323,16 +329,19 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
+ 
++   /* Address ranges of the D3D12 descriptor heaps this context created,
++    * against which CPU descriptor handles are checked. */
++   struct npt_descriptor_heaps descriptor_heaps;
++
+    /* Shmem-imported D3D12 heaps: heap guest id -> backing SHM
+     * npt_resource, consulted on COM_RELEASE to drop that resource's
+     * import pin. */
+@@ -262,6 +285,30 @@ npt_context_destroy(struct npt_context *ctx);
+ bool
+ npt_context_submit_cmd(struct npt_context *ctx, const void *buffer, size_t size);
+ 
++/* A decoder enters before it runs a command, or a batch of them, and
++ * leaves after; nested pairs count once.  Between the two, a host object
++ * the guest releases on another thread stays alive: a call this decoder
++ * looked it up for may still use it (npt_context_retire_object). */
++void
++npt_context_decoder_enter(struct npt_cs_decoder *dec);
++void
++npt_context_decoder_leave(struct npt_context *ctx, struct npt_cs_decoder *dec);
++
++/* The decoders whose commands npt_context_retire_object waits out: the
++ * context's own and each ring thread's, from before its first command to
++ * after its last.  False when NPT_CONTEXT_DECODERS_MAX are registered. */
++bool
++npt_context_decoder_register(struct npt_context *ctx,
++                             struct npt_cs_decoder *dec);
++void
++npt_context_decoder_unregister(struct npt_context *ctx,
++                               struct npt_cs_decoder *dec);
++
++/* The object behind an interface pointer, as COM defines it: its
++ * IUnknown, the key under which the context counts its registrations. */
++void *
++npt_context_object_identity(void *obj);
++
+ /* Peek one command header, route to transport dispatch (group 0) or
+  * the generated protocol dispatcher otherwise.  Shared by context and
+  * ring submit_cmd loops.  Returns false on group-0 with no handler
+@@ -323,16 +370,19 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
  void
  npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res);
  
@@ -1371,7 +2745,7 @@ index 86b0f00..89484f4 100644
  
  /* Takes ownership of the fd. */
  bool
-@@ -483,6 +492,18 @@ bool
+@@ -483,6 +533,18 @@ bool
  npt_context_object_is(struct npt_context *ctx, uint64_t id,
                        npt_object_type want);
  
@@ -1390,7 +2764,7 @@ index 86b0f00..89484f4 100644
  /* Returns the pointer when the registered type is compatible with
   * `expected` (exact match, or either is an ancestor of the other;
   * IUNKNOWN matches anything).  On miss / type-mismatch logs the
-@@ -498,6 +519,17 @@ npt_context_lookup_object(struct npt_context *ctx,
+@@ -498,6 +560,17 @@ npt_context_lookup_object(struct npt_context *ctx,
                            uint64_t id,
                            npt_object_type expected);
  
@@ -1409,10 +2783,10 @@ index 86b0f00..89484f4 100644
   * host-library ref it holds via IUnknown::Release; on the last one also
   * drop the feedback entry (if any) and unmap the object_table entry
 diff --git a/src/neptune/npt_cs.c b/src/neptune/npt_cs.c
-index a7b10d3..d4a5d81 100644
+index a7b10d3..2f1cdb5 100644
 --- a/src/neptune/npt_cs.c
 +++ b/src/neptune/npt_cs.c
-@@ -57,7 +57,22 @@ npt_cs_decoder_init(struct npt_cs_decoder *dec, bool *fatal_error)
+@@ -57,18 +57,38 @@ npt_cs_decoder_init(struct npt_cs_decoder *dec, bool *fatal_error)
  {
     memset(dec, 0, sizeof(*dec));
     dec->fatal_error = fatal_error;
@@ -1436,7 +2810,13 @@ index a7b10d3..d4a5d81 100644
  }
  
  void
-@@ -69,6 +84,9 @@ npt_cs_decoder_fini(struct npt_cs_decoder *dec)
+ npt_cs_decoder_fini(struct npt_cs_decoder *dec)
+ {
++   npt_descriptor_decoder_fini(dec);
++
+    struct npt_cs_decoder_temp_pool *pool = &dec->temp_pool;
+    for (uint32_t i = 0; i < pool->buffer_count; i++)
+       free(pool->buffers[i]);
     if (pool->buffers)
        free(pool->buffers);
  
@@ -1446,7 +2826,7 @@ index a7b10d3..d4a5d81 100644
     mtx_destroy(&dec->resource_mutex);
  }
  
-@@ -120,6 +138,8 @@ npt_cs_decoder_reset(struct npt_cs_decoder *dec)
+@@ -120,6 +140,8 @@ npt_cs_decoder_reset(struct npt_cs_decoder *dec)
     /* Defensive: an unmatched save would leak state into the next reset. */
     dec->saved_state_valid = false;
     dec->handle_miss = false;
@@ -1455,7 +2835,7 @@ index a7b10d3..d4a5d81 100644
  
     /* No lock needed: reset() runs only between submissions on the
      * owning ring, with no concurrent reader. */
-@@ -205,6 +225,25 @@ npt_cs_decoder_grow_temp_pool(struct npt_cs_decoder *dec)
+@@ -205,6 +227,25 @@ npt_cs_decoder_grow_temp_pool(struct npt_cs_decoder *dec)
     return true;
  }
  
@@ -1481,7 +2861,7 @@ index a7b10d3..d4a5d81 100644
  bool
  npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
  {
-@@ -212,7 +251,7 @@ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
+@@ -212,7 +253,7 @@ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
  
     if (pool->buffer_count >= pool->buffer_max) {
        if (!npt_cs_decoder_grow_temp_pool(dec))
@@ -1490,7 +2870,7 @@ index a7b10d3..d4a5d81 100644
        assert(pool->buffer_count < pool->buffer_max);
     }
  
-@@ -220,14 +259,14 @@ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
+@@ -220,14 +261,14 @@ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
        pool->buffer_count ? pool->end - pool->buffers[pool->buffer_count - 1] : 0;
     const size_t buf_size = next_buffer_size(cur_buf_size, 4096, size);
     if (!buf_size)
@@ -1508,7 +2888,7 @@ index a7b10d3..d4a5d81 100644
  
     pool->total_size += buf_size;
     pool->buffers[pool->buffer_count++] = buf;
-@@ -238,4 +277,9 @@ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
+@@ -238,4 +279,9 @@ npt_cs_decoder_alloc_temp_internal(struct npt_cs_decoder *dec, size_t size)
     npt_cs_decoder_sanity_check(dec);
  
     return true;
@@ -1519,10 +2899,10 @@ index a7b10d3..d4a5d81 100644
 +   return false;
  }
 diff --git a/src/neptune/npt_cs.h b/src/neptune/npt_cs.h
-index 48da48e..f79fd4c 100644
+index 48da48e..85493ce 100644
 --- a/src/neptune/npt_cs.h
 +++ b/src/neptune/npt_cs.h
-@@ -189,18 +189,38 @@ struct npt_cs_decoder_saved_state {
+@@ -189,23 +189,69 @@ struct npt_cs_decoder_saved_state {
   * Every ring thread owns one decoder, so this is private to the thread
   * and a hit touches no shared cache line -- the table's mutex would cost
   * every ring thread an exclusive line acquisition per handle argument.
@@ -1564,15 +2944,45 @@ index 48da48e..f79fd4c 100644
     uint64_t id;
 -   void *host_ptr;
 -   uint64_t gen;   /* the slot's npt_context.object_gen when filled */
--   uint32_t type;
 +   void    *host_ptr;
 +   uint32_t set;
 +   uint16_t type;
 +   uint16_t compat;
++};
++
++/* Per-decoder cache of the descriptor heaps CPU descriptor handles last
++ * fell in (see npt_descriptor.h): a copy of a heap's range, valid while
++ * the context's heap generation still equals `gen`, and a reference to
++ * the heap, which keeps it from being freed between a check and the call
++ * it passed.  Private to the decoder's thread, so a hit takes no lock.  A
++ * few entries, since one call can name two heaps (CopyDescriptors from a
++ * staging heap into a shader-visible one) and a frame interleaves a few
++ * kinds. */
++#define NPT_CS_DESC_HEAP_CACHE_SIZE 4u
++struct npt_cs_desc_heap_entry {
++   uint64_t start;
++   uint64_t size;
++   uint64_t gen;
++   uint32_t increment;
+    uint32_t type;
++   void *heap;   /* a reference to the heap's IUnknown; NULL when empty */
  };
  
  struct npt_cs_decoder {
-@@ -213,9 +233,25 @@ struct npt_cs_decoder {
+    bool *fatal_error;
+ 
++   /* Odd while the decoder runs a command (or a batch of them): a host
++    * object the guest releases meanwhile may be in use by it, and is
++    * released only once this moves (npt_context_retire_object).
++    * `cmd_depth` nests a command stream's commands inside the command
++    * that executes it; decoder-thread private. */
++   atomic_uint cmd_seq;
++   uint32_t cmd_depth;
++
+    /* A nonzero object id npt_cs_handle_lookup could not resolve.
+     * Decoder-private, unlike fatal_error, which every decoder of the
+     * context shares: the generated dispatch absorbs a miss to drop a
+@@ -213,9 +259,42 @@ struct npt_cs_decoder {
      * ring's dispatch raised concurrently. */
     bool handle_miss;
  
@@ -1587,8 +2997,7 @@ index 48da48e..f79fd4c 100644
 +    * evicted by bound buffer/SRV arguments. */
 +   uint64_t cur_cmd_object_id;
 +   struct npt_cs_lookup_mru self_cache;
- 
--   struct npt_cs_lookup_entry lookup_cache[NPT_CS_LOOKUP_CACHE_SIZE];
++
 +   /* Synced ctx->object_epoch and local generation for O(1) full wipes. */
 +   uint64_t cache_epoch;
 +   uint32_t local_gen;
@@ -1596,11 +3005,29 @@ index 48da48e..f79fd4c 100644
 +   /* 128-byte aligned array of NPT_CS_LOOKUP_CACHE_SETS sets. */
 +   struct npt_cs_lookup_set *lookup_cache;
 +
++   struct npt_cs_desc_heap_entry desc_heap_cache[NPT_CS_DESC_HEAP_CACHE_SIZE];
++   uint32_t desc_heap_cache_next;
++   /* Heap references the cache let go of during the current command: a
++    * check earlier in it may have passed on one of those heaps, so they
++    * are released only once the command returns
++    * (npt_descriptor_command_done). */
++   void **desc_heap_unpins;
++   uint32_t desc_heap_unpin_count;
++   uint32_t desc_heap_unpin_cap;
++   /* The CPU descriptor handle npt_cs_cpu_descriptors_valid last refused,
++    * for the refusal's log line. */
++   struct {
++      uint64_t ptr;
++      uint64_t count;
++      uint32_t type;
++   } desc_refused;
+ 
+-   struct npt_cs_lookup_entry lookup_cache[NPT_CS_LOOKUP_CACHE_SIZE];
 +   struct npt_cs_decoder_temp_pool temp_pool;
  
     struct npt_cs_decoder_saved_state saved_state;
     bool saved_state_valid;
-@@ -301,20 +337,33 @@ npt_cs_decoder_save_state(struct npt_cs_decoder *dec);
+@@ -301,20 +380,33 @@ npt_cs_decoder_save_state(struct npt_cs_decoder *dec);
  void
  npt_cs_decoder_restore_state(struct npt_cs_decoder *dec);
  
@@ -1639,7 +3066,7 @@ index 48da48e..f79fd4c 100644
     dec->cur += size;
  }
  
-@@ -327,18 +376,15 @@ npt_cs_decoder_peek(const struct npt_cs_decoder *dec,
+@@ -327,18 +419,15 @@ npt_cs_decoder_peek(const struct npt_cs_decoder *dec,
     assert(val_size <= size);
  
     if (unlikely(size > (size_t)(dec->end - dec->cur))) {
@@ -1661,7 +3088,7 @@ index 48da48e..f79fd4c 100644
  
  static inline void *
  npt_cs_decoder_alloc_temp(struct npt_cs_decoder *dec, size_t size)
-@@ -351,11 +397,8 @@ npt_cs_decoder_alloc_temp(struct npt_cs_decoder *dec, size_t size)
+@@ -351,11 +440,8 @@ npt_cs_decoder_alloc_temp(struct npt_cs_decoder *dec, size_t size)
        size = 1;
  
     if (unlikely(size > (size_t)(pool->end - pool->cur))) {
@@ -1674,6 +3101,492 @@ index 48da48e..f79fd4c 100644
     }
  
     /* align to 64-bit */
+@@ -432,6 +518,22 @@ npt_cs_handle_lookup(struct npt_dispatch_context *ctx,
+                      npt_object_id id,
+                      npt_object_type type);
+ 
++/* Whether `count` descriptors from the D3D12 CPU descriptor handle `ptr`
++ * lie inside one live descriptor heap of `heap_type` this context
++ * created, `ptr` at a descriptor boundary of it; true for a count of 0.
++ * The generated dispatch refuses a call at the first false (see
++ * npt_descriptor.h). */
++bool
++npt_cs_cpu_descriptors_valid(struct npt_dispatch_context *ctx, uint64_t ptr,
++                             uint32_t heap_type, uint64_t count);
++
++/* Logs a call the generated dispatch refuses for a CPU descriptor handle:
++ * a dropped one once per heap type, one that owes a reply (and so takes
++ * the context down) always. */
++void
++npt_cs_cpu_descriptor_refused(struct npt_dispatch_context *ctx,
++                              const char *call, bool owes_reply);
++
+ /* Safe with id == 0 or obj == NULL. */
+ void
+ npt_cs_handle_register_guest_id(struct npt_dispatch_context *ctx,
+diff --git a/src/neptune/npt_descriptor.c b/src/neptune/npt_descriptor.c
+new file mode 100644
+index 0000000..e4cfb0a
+--- /dev/null
++++ b/src/neptune/npt_descriptor.c
+@@ -0,0 +1,353 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * D3D12 descriptor heap address ranges; see npt_descriptor.h.
++ */
++
++#include "npt_descriptor.h"
++
++#include <stdio.h>
++
++#include "npt_com.h"
++#include "npt_context.h"
++
++#include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_host_dispatch_types.h"
++
++bool
++npt_descriptor_heaps_init(struct npt_descriptor_heaps *heaps)
++{
++   memset(heaps, 0, sizeof(*heaps));
++   atomic_init(&heaps->gen, 1);
++   atomic_init(&heaps->refusals_logged, 0);
++   if (mtx_init(&heaps->mutex, mtx_plain) != thrd_success)
++      return false;
++   heaps->by_identity = _mesa_pointer_hash_table_create(NULL);
++   if (!heaps->by_identity) {
++      mtx_destroy(&heaps->mutex);
++      return false;
++   }
++   return true;
++}
++
++void
++npt_descriptor_heaps_fini(struct npt_descriptor_heaps *heaps)
++{
++   _mesa_hash_table_destroy(heaps->by_identity, NULL);
++   free(heaps->heaps);
++   mtx_destroy(&heaps->mutex);
++}
++
++/* Caller holds the mutex.  The index of the first heap starting past
++ * `ptr`: the heap `ptr` can lie in, if any, is the one before it. */
++static uint32_t
++npt_descriptor_heaps_upper_locked(const struct npt_descriptor_heaps *heaps,
++                                  uint64_t ptr)
++{
++   uint32_t lo = 0, hi = heaps->count;
++   while (lo < hi) {
++      const uint32_t mid = lo + (hi - lo) / 2;
++      if (heaps->heaps[mid].start <= ptr)
++         lo = mid + 1;
++      else
++         hi = mid;
++   }
++   return lo;
++}
++
++void
++npt_descriptor_heap_created(struct npt_context *ctx, void *device, void *obj)
++{
++   void *heap = NULL;
++   if (NPT_FAILED(npt_com_query_interface(obj, &NPT_IID_ID3D12DescriptorHeap,
++                                          &heap)) ||
++       !heap)
++      return;
++
++   D3D12_DESCRIPTOR_HEAP_DESC desc;
++   memset(&desc, 0, sizeof(desc));
++   NPT_COM_VTBL_FUNC(PFN_ID3D12DescriptorHeap_GetDesc, npt_com_vtable(heap),
++                     NPT_VTBL_ID3D12DescriptorHeap_GetDesc)(heap, &desc);
++   D3D12_CPU_DESCRIPTOR_HANDLE start = { 0 };
++   NPT_COM_VTBL_FUNC(PFN_ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart,
++                     npt_com_vtable(heap),
++                     NPT_VTBL_ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart)(
++      heap, &start);
++   void *identity = npt_context_object_identity(heap);
++   npt_com_release(heap);
++
++   const uint32_t type = (uint32_t)desc.Type;
++   const uint32_t increment =
++      type < D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES
++         ? NPT_COM_VTBL_FUNC(PFN_ID3D12Device_GetDescriptorHandleIncrementSize,
++                             npt_com_vtable(device),
++                             NPT_VTBL_ID3D12Device_GetDescriptorHandleIncrementSize)(
++              device, desc.Type)
++         : 0;
++   const uint64_t size = (uint64_t)desc.NumDescriptors * increment;
++   if (!start.ptr || !size || (uint64_t)start.ptr + size < (uint64_t)start.ptr) {
++      npt_log("descriptor heap %p (type %u, %u descriptors, increment %u) "
++              "has no CPU address range; handles into it are refused",
++              heap, type, desc.NumDescriptors, increment);
++      return;
++   }
++
++   struct npt_descriptor_heaps *heaps = &ctx->descriptor_heaps;
++   const struct npt_descriptor_heap entry = {
++      .start = (uint64_t)start.ptr,
++      .size = size,
++      .increment = increment,
++      .type = type,
++      .identity = identity,
++   };
++
++   mtx_lock(&heaps->mutex);
++   const uint32_t at = npt_descriptor_heaps_upper_locked(heaps, entry.start);
++   /* Live heaps are distinct allocations.  An overlap means the back end
++    * hands out ranges this table cannot tell apart; keep the heap out of
++    * it rather than let a handle pass for one of another type. */
++   const bool overlaps =
++      (at > 0 && heaps->heaps[at - 1].start + heaps->heaps[at - 1].size >
++                    entry.start) ||
++      (at < heaps->count && entry.start + entry.size > heaps->heaps[at].start);
++   const char *why = NULL;
++   if (_mesa_hash_table_search(heaps->by_identity, identity)) {
++      /* The object is recorded already: one the back end handed out again,
++       * or a record its release never dropped. */
++      why = "is recorded already";
++   } else if (overlaps) {
++      why = "overlaps a live one";
++   } else if (heaps->count == heaps->cap) {
++      const uint32_t cap = heaps->cap ? heaps->cap * 2 : 16;
++      struct npt_descriptor_heap *grown =
++         realloc(heaps->heaps, cap * sizeof(*grown));
++      if (grown) {
++         heaps->heaps = grown;
++         heaps->cap = cap;
++      } else {
++         why = "could not be recorded (out of memory)";
++      }
++   }
++   if (!why && !_mesa_hash_table_insert(heaps->by_identity, identity, NULL))
++      why = "could not be recorded (out of memory)";
++   if (why) {
++      mtx_unlock(&heaps->mutex);
++      npt_log("descriptor heap %p (type %u, %u descriptors) %s; handles into "
++              "it are refused", heap, type, desc.NumDescriptors, why);
++      return;
++   }
++   memmove(&heaps->heaps[at + 1], &heaps->heaps[at],
++           (heaps->count - at) * sizeof(heaps->heaps[0]));
++   heaps->heaps[at] = entry;
++   heaps->count++;
++   mtx_unlock(&heaps->mutex);
++}
++
++void
++npt_descriptor_heap_forget(struct npt_context *ctx, void *identity)
++{
++   struct npt_descriptor_heaps *heaps = &ctx->descriptor_heaps;
++   if (!identity)
++      return;
++   mtx_lock(&heaps->mutex);
++   struct hash_entry *he = heaps->count
++      ? _mesa_hash_table_search(heaps->by_identity, identity)
++      : NULL;
++   if (!he) {
++      mtx_unlock(&heaps->mutex);
++      return;
++   }
++   _mesa_hash_table_remove(heaps->by_identity, he);
++   for (uint32_t i = 0; i < heaps->count; i++) {
++      if (heaps->heaps[i].identity != identity)
++         continue;
++      memmove(&heaps->heaps[i], &heaps->heaps[i + 1],
++              (heaps->count - i - 1) * sizeof(heaps->heaps[0]));
++      heaps->count--;
++      break;
++   }
++   /* Before the object goes: every decoder's cached copy of this heap
++    * reads stale from here on.  A decoder holding one keeps the heap
++    * alive until the command it is in returns. */
++   atomic_fetch_add_explicit(&heaps->gen, 1, memory_order_release);
++   mtx_unlock(&heaps->mutex);
++}
++
++/* A reference the cache let go of, released once the current command
++ * returns.  False when there is no room to note it. */
++static bool
++npt_descriptor_defer_unpin(struct npt_cs_decoder *dec, void *heap)
++{
++   if (dec->desc_heap_unpin_count == dec->desc_heap_unpin_cap) {
++      const uint32_t cap =
++         dec->desc_heap_unpin_cap ? dec->desc_heap_unpin_cap * 2 : 8;
++      void **grown = realloc(dec->desc_heap_unpins, cap * sizeof(*grown));
++      if (!grown)
++         return false;
++      dec->desc_heap_unpins = grown;
++      dec->desc_heap_unpin_cap = cap;
++   }
++   dec->desc_heap_unpins[dec->desc_heap_unpin_count++] = heap;
++   return true;
++}
++
++void
++npt_descriptor_command_done(struct npt_context *ctx,
++                            struct npt_cs_decoder *dec)
++{
++   for (uint32_t i = 0; i < dec->desc_heap_unpin_count; i++)
++      npt_com_release(dec->desc_heap_unpins[i]);
++   dec->desc_heap_unpin_count = 0;
++
++   /* A cached heap the context has dropped since is let go of too, so a
++    * released heap outlives no decoder's next command.  (A decoder with
++    * no command left holds it until it goes.) */
++   uint64_t gen = 0;
++   for (uint32_t i = 0; i < NPT_CS_DESC_HEAP_CACHE_SIZE; i++) {
++      struct npt_cs_desc_heap_entry *e = &dec->desc_heap_cache[i];
++      if (!e->heap)
++         continue;
++      if (!gen)
++         gen = atomic_load_explicit(&ctx->descriptor_heaps.gen,
++                                    memory_order_acquire);
++      if (e->gen == gen)
++         continue;
++      npt_com_release(e->heap);
++      memset(e, 0, sizeof(*e));
++   }
++}
++
++void
++npt_descriptor_decoder_fini(struct npt_cs_decoder *dec)
++{
++   for (uint32_t i = 0; i < dec->desc_heap_unpin_count; i++)
++      npt_com_release(dec->desc_heap_unpins[i]);
++   free(dec->desc_heap_unpins);
++   dec->desc_heap_unpins = NULL;
++   dec->desc_heap_unpin_count = dec->desc_heap_unpin_cap = 0;
++   for (uint32_t i = 0; i < NPT_CS_DESC_HEAP_CACHE_SIZE; i++) {
++      struct npt_cs_desc_heap_entry *e = &dec->desc_heap_cache[i];
++      if (e->heap)
++         npt_com_release(e->heap);
++      memset(e, 0, sizeof(*e));
++   }
++}
++
++static inline bool
++npt_descriptor_range_fits(uint64_t start, uint64_t size, uint32_t increment,
++                          uint64_t ptr, uint64_t count)
++{
++   const uint64_t offset = ptr - start;
++   if (offset % increment)
++      return false;
++   /* offset < size, so the heap has at least one descriptor left. */
++   return count <= (size - offset) / increment;
++}
++
++bool
++npt_cs_cpu_descriptors_valid(struct npt_dispatch_context *dispatch,
++                             uint64_t ptr, uint32_t heap_type, uint64_t count)
++{
++   if (!count)
++      return true;
++
++   struct npt_context *ctx = npt_context_from_dispatch(dispatch);
++   struct npt_cs_decoder *dec = dispatch->decoder;
++   struct npt_descriptor_heaps *heaps = &ctx->descriptor_heaps;
++
++   /* Pairs with the release bump in npt_descriptor_heap_forget: a hit can
++    * never be a heap dropped before this load.  One dropped after it is
++    * still alive, held by the entry until this command returns. */
++   const uint64_t gen =
++      atomic_load_explicit(&heaps->gen, memory_order_acquire);
++   for (uint32_t i = 0; i < NPT_CS_DESC_HEAP_CACHE_SIZE; i++) {
++      const struct npt_cs_desc_heap_entry *e = &dec->desc_heap_cache[i];
++      if (e->gen == gen && e->type == heap_type && ptr - e->start < e->size) {
++         if (likely(npt_descriptor_range_fits(e->start, e->size, e->increment,
++                                              ptr, count)))
++            return true;
++         goto refused;
++      }
++   }
++
++   mtx_lock(&heaps->mutex);
++   const uint32_t at = npt_descriptor_heaps_upper_locked(heaps, ptr);
++   const struct npt_descriptor_heap *h = at ? &heaps->heaps[at - 1] : NULL;
++   if (!h || ptr - h->start >= h->size || h->type != heap_type) {
++      mtx_unlock(&heaps->mutex);
++      goto refused;
++   }
++   /* The slot's reference may be to a heap a check earlier in this
++    * command passed on, so it goes only when the command returns. */
++   struct npt_cs_desc_heap_entry *e =
++      &dec->desc_heap_cache[dec->desc_heap_cache_next %
++                            NPT_CS_DESC_HEAP_CACHE_SIZE];
++   if (e->heap && !npt_descriptor_defer_unpin(dec, e->heap)) {
++      mtx_unlock(&heaps->mutex);
++      npt_log("descriptor heap cache: out of memory; refusing a handle");
++      goto refused;
++   }
++   dec->desc_heap_cache_next++;
++   /* Taken while the heap is in the table, so before the release that may
++    * free it: another ring can drop the heap's last registration at any
++    * point after this check, and the back end must still find the heap's
++    * memory when this command's call writes or reads through the handle.
++    * Stamped with the generation read before the search: a heap dropped
++    * since bumped past it, and the entry reads stale. */
++   npt_com_add_ref(h->identity);
++   e->heap = h->identity;
++   e->start = h->start;
++   e->size = h->size;
++   e->increment = h->increment;
++   e->type = h->type;
++   e->gen = gen;
++   mtx_unlock(&heaps->mutex);
++   if (npt_descriptor_range_fits(e->start, e->size, e->increment, ptr, count))
++      return true;
++
++refused:
++   dec->desc_refused.ptr = ptr;
++   dec->desc_refused.count = count;
++   dec->desc_refused.type = heap_type;
++   return false;
++}
++
++void
++npt_cs_cpu_descriptor_refused(struct npt_dispatch_context *dispatch,
++                              const char *call, bool owes_reply)
++{
++   struct npt_context *ctx = npt_context_from_dispatch(dispatch);
++   struct npt_cs_decoder *dec = dispatch->decoder;
++   char what[160];
++   /* No handle recorded: the call was refused for an absent array of
++    * handles it needs, or for copy ranges of unequal totals. */
++   if (dec->desc_refused.count)
++      snprintf(what, sizeof(what),
++               "%" PRIu64 " descriptor(s) from CPU handle 0x%016" PRIx64
++               " are not in one live descriptor heap of type %u",
++               dec->desc_refused.count, dec->desc_refused.ptr,
++               dec->desc_refused.type);
++   else
++      snprintf(what, sizeof(what),
++               "its CPU descriptor handles are absent or its copy ranges "
++               "differ in size");
++   /* Logged once per heap type, and once for everything else. */
++   const uint32_t type = dec->desc_refused.count &&
++                               dec->desc_refused.type <
++                                  D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES
++                            ? dec->desc_refused.type
++                            : (uint32_t)D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES;
++   memset(&dec->desc_refused, 0, sizeof(dec->desc_refused));
++
++   if (owes_reply) {
++      npt_log("%s: %s, and the call owes a reply", call, what);
++      return;
++   }
++   const unsigned bit = 1u << type;
++   if (atomic_fetch_or_explicit(&ctx->descriptor_heaps.refusals_logged, bit,
++                                memory_order_relaxed) &
++       bit)
++      return;
++   npt_log("dropping %s: %s; further such drops are not logged", call, what);
++}
+diff --git a/src/neptune/npt_descriptor.h b/src/neptune/npt_descriptor.h
+new file mode 100644
+index 0000000..d18f16e
+--- /dev/null
++++ b/src/neptune/npt_descriptor.h
+@@ -0,0 +1,98 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * D3D12 descriptor heap address ranges.
++ *
++ * A D3D12 CPU descriptor handle is an address in this process: the guest
++ * learns a heap's from GetCPUDescriptorHandleForHeapStart, steps it by
++ * GetDescriptorHandleIncrementSize, and hands it back in Create*View,
++ * CopyDescriptors, Clear*View, OMSetRenderTargets and BeginRenderPass,
++ * where the back end writes or reads descriptors through it.  The context
++ * keeps the range of every descriptor heap it creates, and the generated
++ * decoders refuse a call whose handle (with every descriptor the call
++ * reaches from it) lies outside the live heaps of its type
++ * (npt_cs_cpu_descriptors_valid in npt_cs.h).
++ *
++ * The ranges sit in an array sorted by start, under a mutex taken only to
++ * add or drop a heap and on a decoder's cache miss.  Each decoder keeps
++ * the few heaps it hit last (npt_cs_desc_heap_entry), valid while the
++ * context's generation has not moved; dropping a heap moves it, adding
++ * one does not.  A check that hits touches no lock and no line another
++ * thread writes, except the generation, written once per heap release.
++ *
++ * A check passes some time before the call it guards reaches the back
++ * end, and another ring can release the heap's last registration in
++ * between.  So each cached heap holds a reference, taken under the mutex
++ * while the heap is still in the table: a heap a check passed on lives at
++ * least until the command it is in returns.  The decoder lets go of the
++ * references it no longer needs -- evicted ones, and cached heaps the
++ * context has dropped -- when a command returns
++ * (npt_descriptor_command_done), and of all of them when it goes.
++ */
++
++#ifndef NPT_DESCRIPTOR_H
++#define NPT_DESCRIPTOR_H
++
++#include "npt_common.h"
++
++struct npt_context;
++struct npt_cs_decoder;
++
++struct npt_descriptor_heap {
++   uint64_t start;      /* GetCPUDescriptorHandleForHeapStart */
++   uint64_t size;       /* NumDescriptors * increment, in bytes */
++   uint32_t increment;  /* GetDescriptorHandleIncrementSize(type) */
++   uint32_t type;       /* D3D12_DESCRIPTOR_HEAP_TYPE */
++   void *identity;      /* the heap object's IUnknown */
++};
++
++struct npt_descriptor_heaps {
++   mtx_t mutex;
++   /* Live heaps, sorted by start; they never overlap.  Under mutex. */
++   struct npt_descriptor_heap *heaps;
++   uint32_t count;
++   uint32_t cap;
++   /* Live heaps by identity, to drop one with its object.  Under mutex. */
++   struct hash_table *by_identity;
++   /* Bumped (release) when a heap leaves; a decoder's cached heap is
++    * valid only while it still equals the value it was cached under
++    * (acquire).  Starts at 1, so a zeroed cache entry never matches. */
++   _Atomic uint64_t gen;
++   /* Heap types (bit 1 << type, bit 4 for any other) whose dropped calls
++    * have been logged. */
++   atomic_uint refusals_logged;
++};
++
++bool
++npt_descriptor_heaps_init(struct npt_descriptor_heaps *heaps);
++
++void
++npt_descriptor_heaps_fini(struct npt_descriptor_heaps *heaps);
++
++/* The back end created `heap` (any interface of it) on `device` (an
++ * ID3D12Device): record its address range.  A heap whose range the back
++ * end does not describe -- no CPU handle, no increment, a type it does
++ * not know -- is not recorded, and handles into it are refused. */
++void
++npt_descriptor_heap_created(struct npt_context *ctx, void *device,
++                            void *heap);
++
++/* The context dropped its last registration of the object `identity`:
++ * forget the heap it is, if it is one.  Called before the context
++ * releases the object, under object_mutex, for every object registered
++ * as a type a descriptor heap can be registered as. */
++void
++npt_descriptor_heap_forget(struct npt_context *ctx, void *identity);
++
++/* The command `dec` was decoding returned: release the heap references
++ * its checks no longer need (see above).  On the decoder's thread. */
++void
++npt_descriptor_command_done(struct npt_context *ctx,
++                            struct npt_cs_decoder *dec);
++
++/* The decoder goes: release every heap reference it holds. */
++void
++npt_descriptor_decoder_fini(struct npt_cs_decoder *dec);
++
++#endif /* NPT_DESCRIPTOR_H */
 diff --git a/src/neptune/npt_dispatch.c b/src/neptune/npt_dispatch.c
 index 0ac935f..5e0c51c 100644
 --- a/src/neptune/npt_dispatch.c
@@ -1863,6 +3776,69 @@ index c78e7a3..9ef3f3c 100644
  /* ================================================================== */
  /* Query feedback                                                      */
  /* ================================================================== */
+diff --git a/src/neptune/npt_heap12.c b/src/neptune/npt_heap12.c
+index 6db281f..5fb6060 100644
+--- a/src/neptune/npt_heap12.c
++++ b/src/neptune/npt_heap12.c
+@@ -256,11 +256,11 @@ npt_heap12_drop_import(struct npt_context *ctx, struct npt_heap_import *imp)
+    free(imp);
+ }
+ 
+-void
+-npt_heap12_on_release_object(struct npt_context *ctx, uint64_t guest_id)
++void *
++npt_heap12_take_released(struct npt_context *ctx, uint64_t guest_id)
+ {
+    if (!guest_id || !ctx->heap_import_table)
+-      return;
++      return NULL;
+ 
+    mtx_lock(&ctx->heap_import_mutex);
+    struct hash_entry *entry =
+@@ -269,11 +269,14 @@ npt_heap12_on_release_object(struct npt_context *ctx, uint64_t guest_id)
+    if (entry)
+       _mesa_hash_table_remove(ctx->heap_import_table, entry);
+    mtx_unlock(&ctx->heap_import_mutex);
++   return imp;
++}
+ 
+-   if (!imp)
+-      return;
+-
+-   npt_heap12_drop_import(ctx, imp);
++void
++npt_heap12_drop_released(struct npt_context *ctx, void *import)
++{
++   if (import)
++      npt_heap12_drop_import(ctx, import);
+ }
+ 
+ void
+diff --git a/src/neptune/npt_heap12.h b/src/neptune/npt_heap12.h
+index 245ab66..bc76dc5 100644
+--- a/src/neptune/npt_heap12.h
++++ b/src/neptune/npt_heap12.h
+@@ -22,12 +22,15 @@ npt_dispatch_create_heap_from_shmem(struct npt_context *ctx,
+                                     struct npt_cs_encoder *enc,
+                                     const struct npt_command_header *header);
+ 
+-/* COM_RELEASE hook: if guest_id is a shmem-imported heap, drop the
+- * backing resource's pin and complete a deferred zombie
+- * munmap.  Must run AFTER the host library released the heap object.
+- * Silent no-op for non-heap ids. */
++/* COM_RELEASE hook, in two steps.  The import guest_id names, if it is a
++ * shmem-imported heap, leaves the import table at once (the guest may
++ * reuse the id), NULL for any other id; npt_heap12_drop_released then
++ * drops the backing resource's pin and completes a deferred zombie
++ * munmap, AFTER the host library released the heap object. */
++void *
++npt_heap12_take_released(struct npt_context *ctx, uint64_t guest_id);
+ void
+-npt_heap12_on_release_object(struct npt_context *ctx, uint64_t guest_id);
++npt_heap12_drop_released(struct npt_context *ctx, void *import);
+ 
+ /* Context teardown: free zombie resources kept alive only by the
+  * import table.  Call BEFORE resource_table destruction. */
 diff --git a/src/neptune/npt_library.c b/src/neptune/npt_library.c
 index dd04782..4cad4ec 100644
 --- a/src/neptune/npt_library.c
@@ -2003,6 +3979,56 @@ index c8ba978..98c7f4e 100644
  #else
  #define NPT_D3D11_LIBRARY_DEFAULT "libd3d11.so"
  #define NPT_DXGI_LIBRARY_DEFAULT  "libdxgi.so"
+diff --git a/src/neptune/npt_overrides_d3d12_device.c b/src/neptune/npt_overrides_d3d12_device.c
+index d8fba93..c905485 100644
+--- a/src/neptune/npt_overrides_d3d12_device.c
++++ b/src/neptune/npt_overrides_d3d12_device.c
+@@ -17,9 +17,15 @@
+  * guest left in it, and the backend dereferences it -- for
+  * PROTECTED_RESOURCE_SESSION_TYPES, writes through it -- inside the
+  * render server.
++ *
++ * CreateDescriptorHeap records the heap's CPU address range, against
++ * which every CPU descriptor handle the guest sends is checked
++ * (npt_descriptor.h).
+  */
+ 
+ #include "npt_common.h"
++#include "npt_context.h"
++#include "npt_descriptor.h"
+ #include "npt_overrides.h"
+ 
+ #include "neptune-protocol/npt_protocol_defs.h"
+@@ -103,11 +109,29 @@ npt_override_ID3D12Device_CheckFeatureSupport(
+    return args->ret;
+ }
+ 
++/* A descriptor heap's CPU address range is recorded as it is made, so
++ * the CPU descriptor handles the guest derives from it can be checked
++ * (npt_descriptor.h). */
++static HRESULT
++npt_override_ID3D12Device_CreateDescriptorHeap(
++   struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D12Device_CreateDescriptorHeap *args,
++   PFN_ID3D12Device_CreateDescriptorHeap original)
++{
++   args->ret = original(args->_self, args->pDescriptorHeapDesc, args->riid,
++                        args->ppvHeap);
++   if (NPT_SUCCEEDED(args->ret) && args->ppvHeap && *args->ppvHeap)
++      npt_descriptor_heap_created(npt_context_from_dispatch(ctx),
++                                  args->_self, *args->ppvHeap);
++   return args->ret;
++}
++
+ struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides = {
+    .CreateSharedHandle = reject_ID3D12Device_CreateSharedHandle,
+    .OpenSharedHandle = reject_ID3D12Device_OpenSharedHandle,
+    .OpenSharedHandleByName = reject_ID3D12Device_OpenSharedHandleByName,
+    .CheckFeatureSupport = npt_override_ID3D12Device_CheckFeatureSupport,
++   .CreateDescriptorHeap = npt_override_ID3D12Device_CreateDescriptorHeap,
+    .CreateGraphicsPipelineState =
+       npt_override_ID3D12Device_CreateGraphicsPipelineState,
+    .CreateComputePipelineState =
 diff --git a/src/neptune/npt_profile.c b/src/neptune/npt_profile.c
 index 2f78948..1303cfb 100644
 --- a/src/neptune/npt_profile.c
@@ -3492,10 +5518,10 @@ index b7ff91f..35b895b 100644
  
     npt_state.cbs = NULL;
 diff --git a/src/neptune/npt_resource.c b/src/neptune/npt_resource.c
-index 50d6624..5e8b1fe 100644
+index 50d6624..a7f3bf3 100644
 --- a/src/neptune/npt_resource.c
 +++ b/src/neptune/npt_resource.c
-@@ -19,25 +19,71 @@
+@@ -19,25 +19,407 @@
  #include "npt_context.h"
  #include "npt_hostmem.h"
  #include "npt_library.h"
@@ -3505,6 +5531,342 @@ index 50d6624..5e8b1fe 100644
  #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
  #include "neptune-protocol/npt_protocol_host_id3d12resource.h"
  
++/* The block a DXGI format is laid out in: `bw` x `bh` texels in `bytes`
++ * bytes.  A planar format is described by its luma plane, one element per
++ * texel; *chroma_den says how many rows its chroma planes add to the luma rows
++ * of a whole subresource in D3D11's single-subresource layout (0 for a
++ * format that is not planar).  False for a value which is no format, or
++ * one whose footprint is not documented (P208, V208, V408, the sampler
++ * feedback formats): a source of unknown size cannot be bounded. */
++static bool
++npt_format_block(DXGI_FORMAT fmt, uint32_t *bw, uint32_t *bh, uint32_t *bytes,
++                 uint32_t *chroma_den)
++{
++#define NPT_FMT_IN(lo, hi) (f >= (int)DXGI_FORMAT_##lo && f <= (int)DXGI_FORMAT_##hi)
++   const int f = (int)fmt;
++   *bw = *bh = 1;
++   *chroma_den = 0;
++   *bytes = 0;
++   if (NPT_FMT_IN(R32G32B32A32_TYPELESS, R32G32B32A32_SINT))
++      *bytes = 16;
++   else if (NPT_FMT_IN(R32G32B32_TYPELESS, R32G32B32_SINT))
++      *bytes = 12;
++   else if (NPT_FMT_IN(R16G16B16A16_TYPELESS, X32_TYPELESS_G8X24_UINT) ||
++            f == DXGI_FORMAT_Y416)
++      *bytes = 8;
++   else if (NPT_FMT_IN(R10G10B10A2_TYPELESS, X24_TYPELESS_G8_UINT) ||
++            f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
++            NPT_FMT_IN(B8G8R8A8_UNORM, B8G8R8X8_UNORM_SRGB) ||
++            f == DXGI_FORMAT_AYUV || f == DXGI_FORMAT_Y410)
++      *bytes = 4;
++   else if (NPT_FMT_IN(R8G8_TYPELESS, R16_SINT) ||
++            f == DXGI_FORMAT_B5G6R5_UNORM || f == DXGI_FORMAT_B5G5R5A1_UNORM ||
++            f == DXGI_FORMAT_A8P8 || f == DXGI_FORMAT_B4G4R4A4_UNORM ||
++            f == DXGI_FORMAT_A4B4G4R4_UNORM)
++      *bytes = 2;
++   else if (NPT_FMT_IN(R8_TYPELESS, A8_UNORM) || f == DXGI_FORMAT_AI44 ||
++            f == DXGI_FORMAT_IA44 || f == DXGI_FORMAT_P8)
++      *bytes = 1;
++   else if (f == DXGI_FORMAT_R1_UNORM) {
++      *bw = 8;
++      *bytes = 1;
++   } else if (f == DXGI_FORMAT_R8G8_B8G8_UNORM ||
++              f == DXGI_FORMAT_G8R8_G8B8_UNORM || f == DXGI_FORMAT_YUY2) {
++      *bw = 2;
++      *bytes = 4;
++   } else if (f == DXGI_FORMAT_Y210 || f == DXGI_FORMAT_Y216) {
++      *bw = 2;
++      *bytes = 8;
++   } else if (NPT_FMT_IN(BC1_TYPELESS, BC1_UNORM_SRGB) ||
++              NPT_FMT_IN(BC4_TYPELESS, BC4_SNORM)) {
++      *bw = *bh = 4;
++      *bytes = 8;
++   } else if (NPT_FMT_IN(BC2_TYPELESS, BC3_UNORM_SRGB) ||
++              NPT_FMT_IN(BC5_TYPELESS, BC5_SNORM) ||
++              NPT_FMT_IN(BC6H_TYPELESS, BC7_UNORM_SRGB)) {
++      *bw = *bh = 4;
++      *bytes = 16;
++   } else if (f == DXGI_FORMAT_NV12 || f == DXGI_FORMAT_420_OPAQUE) {
++      /* A half-height chroma plane after the luma rows. */
++      *bytes = 1;
++      *chroma_den = 2;
++   } else if (f == DXGI_FORMAT_P010 || f == DXGI_FORMAT_P016) {
++      *bytes = 2;
++      *chroma_den = 2;
++   } else if (f == DXGI_FORMAT_NV11) {
++      /* A full-height chroma plane after the luma rows. */
++      *bytes = 1;
++      *chroma_den = 1;
++   }
++#undef NPT_FMT_IN
++   return *bytes != 0;
++}
++
++/* How many bytes an update of `w` x `h` x `d` texels of `fmt` reads from
++ * its source with these pitches: every slice but the last at depth_pitch,
++ * every row of the last slice but its last at row_pitch, and that row's
++ * own bytes -- what D3D says the source must hold.  `whole_planar` counts
++ * a planar format's chroma rows too (a D3D11 update of a planar texture).
++ * False when the format cannot be bounded or the size overflows. */
++static bool
++npt_update_source_bytes(DXGI_FORMAT fmt, uint32_t w, uint32_t h, uint32_t d,
++                        bool whole_planar, uint32_t row_pitch,
++                        uint32_t depth_pitch, uint64_t *out)
++{
++   uint32_t bw, bh, bytes, chroma_den;
++   if (!npt_format_block(fmt, &bw, &bh, &bytes, &chroma_den))
++      return false;
++   uint64_t rows = (h + (uint64_t)bh - 1) / bh;
++   if (whole_planar && chroma_den)
++      rows += (h + (uint64_t)chroma_den - 1) / chroma_den;
++   const uint64_t row_bytes = (w + (uint64_t)bw - 1) / bw * bytes;
++   uint64_t a, b;
++   if (__builtin_mul_overflow((uint64_t)(d - 1), (uint64_t)depth_pitch, &a) ||
++       __builtin_mul_overflow(rows - 1, (uint64_t)row_pitch, &b) ||
++       __builtin_add_overflow(a, b, &a) ||
++       __builtin_add_overflow(a, row_bytes, out))
++      return false;
++   return true;
++}
++
++enum npt_update_region_kind {
++   NPT_UPDATE_REGION_EMPTY,   /* D3D defines an empty box as doing nothing */
++   NPT_UPDATE_REGION_OK,
++   NPT_UPDATE_REGION_OUTSIDE, /* reaches past the subresource */
++};
++
++/* The region an update covers: the box, or the whole of mip `mip` of a
++ * resource of `width` x `height` x `depth`.  A box reaching past that is
++ * refused: the back ends write the box into the resource as given (a
++ * D3D12 WriteToSubresource is a CPU copy into the mapping), and the
++ * runtime checks that would catch it are the guest's. */
++static enum npt_update_region_kind
++npt_update_region(bool has_box, uint32_t box_left, uint32_t box_top,
++                  uint32_t box_front, uint32_t box_right, uint32_t box_bottom,
++                  uint32_t box_back, uint64_t width, uint32_t height,
++                  uint32_t depth, uint32_t mip, uint32_t *w, uint32_t *h,
++                  uint32_t *d, bool *whole)
++{
++   const uint64_t mw = mip < 64 ? width >> mip : 0;
++   const uint32_t mh = mip < 32 ? height >> mip : 0;
++   const uint32_t md = mip < 32 ? depth >> mip : 0;
++   const uint32_t full_w = mw ? (mw > UINT32_MAX ? UINT32_MAX : (uint32_t)mw) : 1;
++   const uint32_t full_h = mh ? mh : 1;
++   const uint32_t full_d = md ? md : 1;
++   if (!has_box) {
++      *w = full_w;
++      *h = full_h;
++      *d = full_d;
++      *whole = true;
++      return NPT_UPDATE_REGION_OK;
++   }
++   if (box_right <= box_left || box_bottom <= box_top || box_back <= box_front)
++      return NPT_UPDATE_REGION_EMPTY;
++   if (box_right > full_w || box_bottom > full_h || box_back > full_d)
++      return NPT_UPDATE_REGION_OUTSIDE;
++   *w = box_right - box_left;
++   *h = box_bottom - box_top;
++   *d = box_back - box_front;
++   *whole = box_top == 0 && *h == full_h;
++   return NPT_UPDATE_REGION_OK;
++}
++
++/* A buffer's box is one row and one slice (D3D11_BOX/D3D12_BOX for a
++ * buffer: top 0, bottom 1, front 0, back 1); the back ends take the box
++ * as given, so one with more would have them copy rows the payload was
++ * never sized for. */
++static enum npt_update_region_kind
++npt_update_buffer_region(bool has_box, uint32_t box_left, uint32_t box_top,
++                         uint32_t box_front, uint32_t box_right,
++                         uint32_t box_bottom, uint32_t box_back,
++                         uint64_t width, uint32_t *w)
++{
++   uint32_t h, d;
++   bool whole;
++   if (has_box && box_right > box_left &&
++       (box_top != 0 || box_bottom != 1 || box_front != 0 || box_back != 1))
++      return NPT_UPDATE_REGION_OUTSIDE;
++   return npt_update_region(has_box, box_left, 0, 0, box_right, 1, 1, width,
++                            1, 1, 0, w, &h, &d, &whole);
++}
++
++/* The source an update reads is the command's payload, `byte_size` bytes:
++ * a region it does not hold would be read past it.  So the region and
++ * pitches are sized here, from the resource's own description, and an
++ * update whose payload is short is dropped -- as is one for a region or
++ * format that cannot be sized. */
++static bool
++npt_update_fits(uint64_t resource_id, uint32_t subresource, const char *what,
++                bool known, uint64_t need, uint32_t byte_size)
++{
++   if (known && need <= byte_size)
++      return true;
++   if (!known)
++      npt_log("resource_update: %s 0x%" PRIx64 " sub %u: its region is "
++              "outside the subresource, or it cannot be sized; dropped", what,
++              resource_id, subresource);
++   else
++      npt_log("resource_update: %s 0x%" PRIx64 " sub %u reads %" PRIu64
++              " bytes from a %u-byte payload; dropped", what, resource_id,
++              subresource, need, byte_size);
++   return false;
++}
++
++/* What an update of D3D12 resource `resource` reads from its source, or
++ * false when it cannot be sized.  *empty: an empty box, nothing to do. */
++static bool
++npt_update_source_bytes_d3d12(void *resource, uint32_t subresource,
++                              bool has_box, uint32_t box_left,
++                              uint32_t box_top, uint32_t box_front,
++                              uint32_t box_right, uint32_t box_bottom,
++                              uint32_t box_back, uint32_t row_pitch,
++                              uint32_t depth_pitch, uint64_t *need,
++                              bool *empty)
++{
++   D3D12_RESOURCE_DESC desc;
++   memset(&desc, 0, sizeof(desc));
++   PFN_ID3D12Resource_GetDesc get_desc =
++      NPT_COM_VTBL_FUNC(PFN_ID3D12Resource_GetDesc, npt_com_vtable(resource),
++                        NPT_VTBL_ID3D12Resource_GetDesc);
++   get_desc(resource, &desc);
++
++   uint32_t w, h, d;
++   bool whole;
++   if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
++      const enum npt_update_region_kind k = npt_update_buffer_region(
++         has_box, box_left, box_top, box_front, box_right, box_bottom,
++         box_back, desc.Width, &w);
++      if (k == NPT_UPDATE_REGION_EMPTY)
++         *empty = true;
++      if (k != NPT_UPDATE_REGION_OK)
++         return k == NPT_UPDATE_REGION_EMPTY;
++      *need = w;
++      return true;
++   }
++   const uint32_t mips = desc.MipLevels ? desc.MipLevels : 1;
++   const bool is_3d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
++   const uint32_t slices = is_3d ? 1 : (desc.DepthOrArraySize ? desc.DepthOrArraySize : 1);
++   /* A planar format's planes are subresources of their own here: plane
++    * 1, the chroma plane, holds two-component texels at a fraction of the
++    * luma plane's size. */
++   uint32_t bw, bh, bytes, chroma_den;
++   if (!npt_format_block(desc.Format, &bw, &bh, &bytes, &chroma_den))
++      return false;
++   const uint32_t planes = chroma_den ? 2 : 1;
++   if ((uint64_t)subresource >= (uint64_t)mips * slices * planes)
++      return false;
++   const bool chroma = subresource >= mips * slices;
++   const uint32_t wdiv = chroma ? (chroma_den == 1 ? 4 : 2) : 1;
++   const uint32_t hdiv = chroma ? chroma_den : 1;
++   const enum npt_update_region_kind k = npt_update_region(
++      has_box, box_left, box_top, box_front, box_right, box_bottom, box_back,
++      desc.Width / wdiv, desc.Height / hdiv,
++      is_3d ? desc.DepthOrArraySize : 1, subresource % mips, &w, &h, &d,
++      &whole);
++   if (k == NPT_UPDATE_REGION_EMPTY)
++      *empty = true;
++   if (k != NPT_UPDATE_REGION_OK)
++      return k == NPT_UPDATE_REGION_EMPTY;
++   /* Sized in luma texels: a chroma texel is two of them. */
++   return npt_update_source_bytes(desc.Format, chroma ? w * 2 : w, h, d,
++                                  false, row_pitch, depth_pitch, need);
++}
++
++/* The same for D3D11 resource `resource`. */
++static bool
++npt_update_source_bytes_d3d11(void *resource, uint32_t subresource,
++                              bool has_box, uint32_t box_left,
++                              uint32_t box_top, uint32_t box_front,
++                              uint32_t box_right, uint32_t box_bottom,
++                              uint32_t box_back, uint32_t row_pitch,
++                              uint32_t depth_pitch, uint64_t *need,
++                              bool *empty)
++{
++   D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
++   PFN_ID3D11Resource_GetType get_type =
++      NPT_COM_VTBL_FUNC(PFN_ID3D11Resource_GetType, npt_com_vtable(resource),
++                        NPT_VTBL_ID3D11Resource_GetType);
++   get_type(resource, &dim);
++
++   uint64_t width;
++   uint32_t height = 1, depth = 1, mips = 1, slices = 1;
++   DXGI_FORMAT format;
++   switch (dim) {
++   case D3D11_RESOURCE_DIMENSION_BUFFER: {
++      D3D11_BUFFER_DESC desc;
++      memset(&desc, 0, sizeof(desc));
++      NPT_COM_VTBL_FUNC(PFN_ID3D11Buffer_GetDesc, npt_com_vtable(resource),
++                        NPT_VTBL_ID3D11Buffer_GetDesc)(resource, &desc);
++      uint32_t w;
++      const enum npt_update_region_kind k = npt_update_buffer_region(
++         has_box, box_left, box_top, box_front, box_right, box_bottom,
++         box_back, desc.ByteWidth, &w);
++      if (k == NPT_UPDATE_REGION_EMPTY)
++         *empty = true;
++      if (k != NPT_UPDATE_REGION_OK)
++         return k == NPT_UPDATE_REGION_EMPTY;
++      *need = w;
++      return true;
++   }
++   case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
++      D3D11_TEXTURE1D_DESC desc;
++      memset(&desc, 0, sizeof(desc));
++      NPT_COM_VTBL_FUNC(PFN_ID3D11Texture1D_GetDesc, npt_com_vtable(resource),
++                        NPT_VTBL_ID3D11Texture1D_GetDesc)(resource, &desc);
++      width = desc.Width;
++      mips = desc.MipLevels;
++      slices = desc.ArraySize;
++      format = desc.Format;
++      break;
++   }
++   case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
++      D3D11_TEXTURE2D_DESC desc;
++      memset(&desc, 0, sizeof(desc));
++      NPT_COM_VTBL_FUNC(PFN_ID3D11Texture2D_GetDesc, npt_com_vtable(resource),
++                        NPT_VTBL_ID3D11Texture2D_GetDesc)(resource, &desc);
++      width = desc.Width;
++      height = desc.Height;
++      mips = desc.MipLevels;
++      slices = desc.ArraySize;
++      format = desc.Format;
++      break;
++   }
++   case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
++      D3D11_TEXTURE3D_DESC desc;
++      memset(&desc, 0, sizeof(desc));
++      NPT_COM_VTBL_FUNC(PFN_ID3D11Texture3D_GetDesc, npt_com_vtable(resource),
++                        NPT_VTBL_ID3D11Texture3D_GetDesc)(resource, &desc);
++      width = desc.Width;
++      height = desc.Height;
++      depth = desc.Depth;
++      mips = desc.MipLevels;
++      format = desc.Format;
++      break;
++   }
++   default:
++      return false;
++   }
++
++   if (!mips)
++      mips = 1;
++   if ((uint64_t)subresource >= (uint64_t)mips * (slices ? slices : 1))
++      return false;
++   uint32_t w, h, d;
++   bool whole;
++   const enum npt_update_region_kind k = npt_update_region(
++      has_box, box_left, box_top, box_front, box_right, box_bottom, box_back,
++      width, height, depth, subresource % mips, &w, &h, &d, &whole);
++   if (k == NPT_UPDATE_REGION_EMPTY)
++      *empty = true;
++   if (k != NPT_UPDATE_REGION_OK)
++      return k == NPT_UPDATE_REGION_EMPTY;
++   /* A planar format's subresource carries chroma rows after the luma rows
++    * for a box as for the whole: the back end reads the box's chroma from
++    * there too. */
++   return npt_update_source_bytes(format, w, h, d, true, row_pitch,
++                                  depth_pitch, need);
++}
++
 +static void
 +npt_d3d11_invoke_update_subresource(void *d3d11_ctx, bool is_ctx1,
 +                                    void *resource,
@@ -3555,7 +5917,7 @@ index 50d6624..5e8b1fe 100644
                      uint64_t resource_id, uint32_t subresource,
                      uint32_t row_pitch, uint32_t depth_pitch,
 -                    UNUSED uint32_t byte_size,
-+                    UNUSED uint32_t byte_size, uint32_t copy_flags,
++                    uint32_t byte_size, uint32_t copy_flags,
                      bool has_box,
                      uint32_t box_left, uint32_t box_top, uint32_t box_front,
                      uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
@@ -3573,17 +5935,46 @@ index 50d6624..5e8b1fe 100644
     if (!resource) {
        npt_log("resource_update: NULL resource");
        return;
-@@ -50,7 +96,8 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+@@ -50,7 +432,19 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
      * shape. WriteToSubresource requires the resource to be mapped, and the
      * guest's no-pointer Map is local bookkeeping that never reaches the host,
      * so the bracket has to be applied here. */
 -   if (npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D12RESOURCE)) {
 +   if (unlikely(npt_object_type_is_compatible(res_type,
 +                                              NPT_OBJECT_TYPE_ID3D12RESOURCE))) {
++      uint64_t need = 0;
++      bool empty = false;
++      const bool known = npt_update_source_bytes_d3d12(
++         resource, subresource, has_box, box_left, box_top, box_front,
++         box_right, box_bottom, box_back, row_pitch, depth_pitch, &need,
++         &empty);
++      if (empty)
++         return;
++      if (!npt_update_fits(resource_id, subresource, "D3D12 resource",
++                           known, need, byte_size))
++         return;
        PFN_ID3D12Resource_WriteToSubresource wts12 =
           NPT_COM_VTBL_FUNC(PFN_ID3D12Resource_WriteToSubresource,
                             npt_com_vtable(resource),
-@@ -102,18 +149,21 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+@@ -89,6 +483,17 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+       return;
+    }
+ 
++   uint64_t need = 0;
++   bool empty = false;
++   const bool known = npt_update_source_bytes_d3d11(
++      resource, subresource, has_box, box_left, box_top, box_front,
++      box_right, box_bottom, box_back, row_pitch, depth_pitch, &need, &empty);
++   if (empty)
++      return;
++   if (!npt_update_fits(resource_id, subresource, "D3D11 resource",
++                        known, need, byte_size))
++      return;
++
+    D3D11_BOX box;
+    const D3D11_BOX *box_arg = NULL;
+    if (has_box) {
+@@ -102,18 +507,21 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
     }
  
     if (context_id) {
@@ -3614,7 +6005,7 @@ index 50d6624..5e8b1fe 100644
        return;
     }
  
-@@ -140,12 +190,9 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+@@ -140,12 +548,9 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
        return;
     }
  
@@ -3630,7 +6021,7 @@ index 50d6624..5e8b1fe 100644
  
     npt_com_release(imm_ctx);
     npt_com_release(device);
-@@ -160,12 +207,12 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
+@@ -160,12 +565,12 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
   * selects -- a resource registered under no precise type answers to either
   * family -- and the object table only vetoes a definite contradiction. */
  static bool
@@ -3646,7 +6037,7 @@ index 50d6624..5e8b1fe 100644
        return true;
  
     npt_log("%s: resource 0x%" PRIx64 " is not a D3D%s resource "
-@@ -233,7 +280,7 @@ npt_sync_map_remove(struct npt_context *ctx, struct npt_sync_map_entry *e)
+@@ -233,7 +638,7 @@ npt_sync_map_remove(struct npt_context *ctx, struct npt_sync_map_entry *e)
  }
  
  static HRESULT
@@ -3655,7 +6046,7 @@ index 50d6624..5e8b1fe 100644
                          uint64_t context_id, uint64_t resource_id,
                          uint32_t subresource, uint32_t access_flags,
                          uint32_t api_map_flags,
-@@ -252,14 +299,15 @@ npt_resource_map_pinned(struct npt_context *ctx,
+@@ -252,14 +657,15 @@ npt_resource_map_pinned(struct npt_context *ctx,
     *out_mapped_size = 0;
     *out_external_cookie = NPT_EXTERNAL_COOKIE_NONE;
  
@@ -3675,7 +6066,7 @@ index 50d6624..5e8b1fe 100644
        return NPT_E_INVALIDARG;
  
     if ((uint64_t)shmem_offset >= shmem_res->size) {
-@@ -302,8 +350,10 @@ npt_resource_map_pinned(struct npt_context *ctx,
+@@ -302,8 +708,10 @@ npt_resource_map_pinned(struct npt_context *ctx,
        }
        mapped.pData = pData;
     } else {
@@ -3688,7 +6079,7 @@ index 50d6624..5e8b1fe 100644
        if (!imm_ctx) {
           npt_log("map_resource: NULL immediate context");
           return NPT_E_FAIL;
-@@ -313,12 +363,21 @@ npt_resource_map_pinned(struct npt_context *ctx,
+@@ -313,12 +721,21 @@ npt_resource_map_pinned(struct npt_context *ctx,
  
        /* May block on GPU sync; the guest's spin on the ring head
         * propagates the stall. */
@@ -3710,7 +6101,7 @@ index 50d6624..5e8b1fe 100644
  
        /* A DO_NOT_WAIT Map that finds the resource busy must still make
         * progress: neither backend commits the pending work behind it, so
-@@ -408,7 +467,7 @@ npt_resource_map_pinned(struct npt_context *ctx,
+@@ -408,7 +825,7 @@ npt_resource_map_pinned(struct npt_context *ctx,
  }
  
  static HRESULT
@@ -3719,7 +6110,7 @@ index 50d6624..5e8b1fe 100644
                            uint64_t context_id, uint64_t resource_id,
                            uint32_t subresource,
                            struct npt_resource *shmem_res,
-@@ -417,14 +476,15 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
+@@ -417,14 +834,15 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
                            uint64_t written_range_begin,
                            uint64_t written_range_end)
  {
@@ -3739,7 +6130,7 @@ index 50d6624..5e8b1fe 100644
        return NPT_E_INVALIDARG;
  
     /* Bounds check the slot window. */
-@@ -446,8 +506,10 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
+@@ -446,8 +864,10 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
           return NPT_E_FAIL;
        }
  
@@ -3752,7 +6143,7 @@ index 50d6624..5e8b1fe 100644
        if (!imm_ctx) {
           npt_log("unmap_resource: NULL immediate context");
           return NPT_E_FAIL;
-@@ -532,8 +594,10 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
+@@ -532,8 +952,10 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
        return NPT_S_OK;
     }
  
@@ -3765,7 +6156,7 @@ index 50d6624..5e8b1fe 100644
     if (!imm_ctx) {
        npt_log("unmap_resource: NULL immediate context");
        return NPT_E_FAIL;
-@@ -552,7 +616,7 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
+@@ -552,7 +974,7 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
  /* MAP/UNMAP copy through the guest's shmem for the whole call, outside
   * resource_mutex, so the shmem resource is pinned around it. */
  HRESULT
@@ -3774,7 +6165,7 @@ index 50d6624..5e8b1fe 100644
                   uint64_t context_id, uint64_t resource_id,
                   uint32_t subresource, uint32_t access_flags,
                   uint32_t api_map_flags, uint32_t shmem_res_id,
-@@ -576,7 +640,7 @@ npt_resource_map(struct npt_context *ctx,
+@@ -576,7 +998,7 @@ npt_resource_map(struct npt_context *ctx,
        return NPT_E_FAIL;
     }
     const HRESULT hr = npt_resource_map_pinned(
@@ -3783,7 +6174,7 @@ index 50d6624..5e8b1fe 100644
        api_map_flags, shmem_res, read_range_begin, read_range_end,
        byte_size, mip_rows, mip_depth, shmem_offset,
        out_row_pitch, out_depth_pitch, out_mapped_size,
-@@ -587,6 +651,7 @@ npt_resource_map(struct npt_context *ctx,
+@@ -587,6 +1009,7 @@ npt_resource_map(struct npt_context *ctx,
  
  HRESULT
  npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
@@ -3791,7 +6182,7 @@ index 50d6624..5e8b1fe 100644
                                       uint64_t buffer_id,
                                       uint32_t shmem_res_id,
                                       uint64_t byte_size,
-@@ -598,8 +663,8 @@ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
+@@ -598,8 +1021,8 @@ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
     if (!byte_size || cookie == NPT_EXTERNAL_COOKIE_NONE || reserved)
        return NPT_E_INVALIDARG;
  
@@ -3802,7 +6193,7 @@ index 50d6624..5e8b1fe 100644
     if (!buffer) {
        npt_log("bind_d3d11_buffer_shmem: NULL buffer");
        return NPT_E_INVALIDARG;
-@@ -644,7 +709,7 @@ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
+@@ -644,7 +1067,7 @@ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
  }
  
  HRESULT
@@ -3811,7 +6202,7 @@ index 50d6624..5e8b1fe 100644
                     uint64_t context_id, uint64_t resource_id,
                     uint32_t subresource, uint32_t shmem_res_id,
                     uint32_t shmem_offset, uint64_t byte_size,
-@@ -659,7 +724,7 @@ npt_resource_unmap(struct npt_context *ctx,
+@@ -659,7 +1082,7 @@ npt_resource_unmap(struct npt_context *ctx,
        return NPT_E_FAIL;
     }
     const HRESULT hr = npt_resource_unmap_pinned(
@@ -3873,7 +6264,7 @@ index 7284986..664c064 100644
                     uint32_t subresource, uint32_t shmem_res_id,
                     uint32_t shmem_offset, uint64_t byte_size,
 diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
-index 0f56d73..3cbff47 100644
+index 0f56d73..b8f60b2 100644
 --- a/src/neptune/npt_ring.c
 +++ b/src/neptune/npt_ring.c
 @@ -100,6 +100,41 @@ npt_ring_store_head(struct npt_ring *ring, uint32_t ring_head)
@@ -3979,9 +6370,12 @@ index 0f56d73..3cbff47 100644
  static bool
  npt_ring_submit_cmd(struct npt_ring *ring,
                      const uint8_t *buffer,
-@@ -318,64 +369,112 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+@@ -317,65 +368,117 @@ npt_ring_submit_cmd(struct npt_ring *ring,
+    }
  
     npt_cs_decoder_set_buffer_stream(dec, buffer, size);
++   /* One batch for the release barrier (npt_context_decoder_enter). */
++   npt_context_decoder_enter(dec);
     const bool prof_enabled = npt_profile_enabled();
 -   npt_profile_record_read(&ring->profile, (uint32_t)size);
 +   if (unlikely(prof_enabled)) {
@@ -4053,6 +6447,7 @@ index 0f56d73..3cbff47 100644
 +         }
 +         npt_ring_flush_pending_head(ring);
           npt_log("ring_submit_cmd: dispatch failed");
++         npt_context_decoder_leave(ring->context, dec);
           npt_cs_decoder_reset(dec);
           return false;
        }
@@ -4126,10 +6521,11 @@ index 0f56d73..3cbff47 100644
 +   if (unlikely(prof_enabled))
 +      npt_profile_scope_exit(&ring->profile);
 +
++   npt_context_decoder_leave(ring->context, dec);
     npt_cs_decoder_reset(dec);
     return true;
  }
-@@ -390,6 +489,8 @@ npt_ring_thread(void *arg)
+@@ -390,6 +493,8 @@ npt_ring_thread(void *arg)
     snprintf(thread_name, ARRAY_SIZE(thread_name), "npt-ring-%d", ctx->ctx_id);
     u_thread_setname(thread_name);
     npt_ring_thread_current = ring;
@@ -4138,7 +6534,24 @@ index 0f56d73..3cbff47 100644
  
  #if defined(__APPLE__)
     /* Darwin has no per-thread nice: setpriority(PRIO_PROCESS, 0, ...)
-@@ -457,8 +558,9 @@ npt_ring_thread(void *arg)
+@@ -444,7 +549,15 @@ npt_ring_thread(void *arg)
+    bool idle_timed = false;
+    uint32_t relax_iter = 0;
+    int ret = 0;
+-   while (ring->started) {
++   /* Before its first command: a release waits out the commands of every
++    * decoder registered (npt_context_retire_object). */
++   const bool registered = npt_context_decoder_register(ctx, &ring->decoder);
++   if (!registered) {
++      npt_log("ring %" PRIu64 ": more decoders than a context keeps",
++              ring->id);
++      ret = -EINVAL;
++   }
++   while (registered && ring->started) {
+ #if defined(__APPLE__)
+       if (unlikely(!ring->qos_utility) &&
+           atomic_load_explicit(&ctx->multi_ring, memory_order_acquire)) {
+@@ -457,8 +570,9 @@ npt_ring_thread(void *arg)
        bool notified = false;
        bool parked_empty = false;
        if (idle_timed && npt_ring_now() >= idle_since + ring->idle_timeout) {
@@ -4150,7 +6563,7 @@ index 0f56d73..3cbff47 100644
  
           /* Clearing the flags, reading the tail and entering the wait
            * all happen under ring->mutex -- the lock the notify helpers
-@@ -466,7 +568,9 @@ npt_ring_thread(void *arg)
+@@ -466,7 +580,9 @@ npt_ring_thread(void *arg)
            * mid-decision unmissable: it either lands before the clear and
            * is seen here, or it blocks on the mutex until this thread is
            * inside the wait, where the broadcast reaches it. */
@@ -4161,7 +6574,7 @@ index 0f56d73..3cbff47 100644
           ring->pending_notify = false;
           /* A poll is owed if an entry is on the pending list or one was
            * armed off this thread since the last look. */
-@@ -484,6 +588,11 @@ npt_ring_thread(void *arg)
+@@ -484,6 +600,11 @@ npt_ring_thread(void *arg)
           npt_ring_set_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
           const bool wait = ring->buffer.cur == npt_ring_load_tail(ring);
           if (wait && ring->started) {
@@ -4173,7 +6586,7 @@ index 0f56d73..3cbff47 100644
              if (poll_owed) {
                 /* Sleep straight to the next poll deadline instead of
                  * spending the yield/10us relax ramp to get there. */
-@@ -501,6 +610,11 @@ npt_ring_thread(void *arg)
+@@ -501,6 +622,11 @@ npt_ring_thread(void *arg)
                    ring->park_ns = NPT_RING_PARK_MIN_NS;
                 }
              }
@@ -4185,7 +6598,7 @@ index 0f56d73..3cbff47 100644
           }
           npt_ring_unset_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
           /* Only a guest doorbell puts the thread back on the hot path.
-@@ -509,11 +623,10 @@ npt_ring_thread(void *arg)
+@@ -509,11 +635,10 @@ npt_ring_thread(void *arg)
            * wait exists to avoid -- so read the doorbell flag rather than
            * the wait's return code, which cannot tell them apart. */
           notified = ring->pending_notify;
@@ -4200,7 +6613,7 @@ index 0f56d73..3cbff47 100644
  
           if (!ring->started)
              break;
-@@ -534,7 +647,9 @@ npt_ring_thread(void *arg)
+@@ -534,7 +659,9 @@ npt_ring_thread(void *arg)
           }
  
           const uint32_t ring_head = ring->buffer.cur;
@@ -4210,7 +6623,7 @@ index 0f56d73..3cbff47 100644
  
           if (!npt_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head)) {
              ret = -EINVAL;
-@@ -544,6 +659,10 @@ npt_ring_thread(void *arg)
+@@ -544,6 +671,10 @@ npt_ring_thread(void *arg)
           relax_iter = 0;
           idle_timed = false;
        } else {
@@ -4221,7 +6634,7 @@ index 0f56d73..3cbff47 100644
           if (!idle_timed && relax_iter + 1 >= NPT_RING_RELAX_SLEEP_ITER) {
              idle_since = npt_ring_now();
              idle_timed = true;
-@@ -556,6 +675,8 @@ npt_ring_thread(void *arg)
+@@ -556,6 +687,8 @@ npt_ring_thread(void *arg)
                                               &wait_ring_seqno)) {
              const uint32_t ring_tail = npt_ring_load_tail(ring);
              if (unlikely(!npt_seqno_ge(ring_tail, wait_ring_seqno))) {
@@ -4230,7 +6643,7 @@ index 0f56d73..3cbff47 100644
                 npt_log("%s: ring seqno(%u) unable to reach wait seqno(%u)",
                         __func__, ring_tail, wait_ring_seqno);
                 ret = -EINVAL;
-@@ -582,15 +703,20 @@ npt_ring_thread(void *arg)
+@@ -582,15 +715,20 @@ npt_ring_thread(void *arg)
  
           /* Straight back into the park after an empty one: the relax
            * nanosleep cannot be cut short by a doorbell. */
@@ -4257,16 +6670,18 @@ index 0f56d73..3cbff47 100644
        }
     }
  
-@@ -599,6 +725,8 @@ npt_ring_thread(void *arg)
+@@ -599,6 +737,10 @@ npt_ring_thread(void *arg)
        npt_context_on_ring_fatal(ring->context);
     }
  
 +   npt_profile_set_current_ring(NULL);
 +   npt_ring_thread_current = NULL;
++   if (registered)
++      npt_context_decoder_unregister(ctx, &ring->decoder);
     return ret;
  }
  
-@@ -642,27 +770,30 @@ npt_ring_stop(struct npt_ring *ring)
+@@ -642,27 +784,30 @@ npt_ring_stop(struct npt_ring *ring)
  void
  npt_ring_notify(struct npt_ring *ring)
  {
@@ -4303,7 +6718,7 @@ index 0f56d73..3cbff47 100644
  }
  
  static void
-@@ -673,6 +804,8 @@ void
+@@ -673,6 +818,8 @@ void
  npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
                           uint64_t target_id, uint32_t seqno)
  {
@@ -4312,7 +6727,7 @@ index 0f56d73..3cbff47 100644
     const uint64_t report_ns = 5000000000ull;
     const uint64_t t0 = npt_ring_now();
     uint64_t next_report = t0 + report_ns;
-@@ -680,15 +813,19 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+@@ -680,15 +827,19 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
     /* Register as a waiter under the list lock: destroy_by_id drops a
      * ring only once it sees no waiters under that same lock, so from
      * here until the decrement the target cannot go away. */
@@ -4335,7 +6750,7 @@ index 0f56d73..3cbff47 100644
     struct npt_ring_peer_wait wait = { .seqno = seqno };
     list_addtail(&wait.head, &target->peer_waits);
     npt_ring_update_peer_wake_at(target);
-@@ -702,7 +839,9 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+@@ -702,7 +853,9 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
     atomic_thread_fence(memory_order_seq_cst);
     while (!npt_seqno_ge(npt_ring_load_head(target), seqno) &&
            target->started && self->started && !ctx->cs_fatal_error) {
@@ -4345,7 +6760,7 @@ index 0f56d73..3cbff47 100644
        const uint64_t now = npt_ring_now();
        if (now >= next_report) {
           npt_log("wait_peer: ring %" PRIu64 " has waited %" PRIu64
-@@ -715,7 +854,7 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
+@@ -715,7 +868,7 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
     list_del(&wait.head);
     npt_ring_update_peer_wake_at(target);
     atomic_fetch_sub_explicit(&target->peer_waiters, 1, memory_order_relaxed);
@@ -4354,7 +6769,7 @@ index 0f56d73..3cbff47 100644
     atomic_fetch_sub_explicit(&target->peer_pins, 1, memory_order_release);
  }
  
-@@ -859,7 +998,8 @@ npt_ring_validate_layout(const struct npt_ring_layout *layout)
+@@ -859,7 +1012,8 @@ npt_ring_validate_layout(const struct npt_ring_layout *layout)
  struct npt_ring *
  npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id)
  {
@@ -4364,7 +6779,7 @@ index 0f56d73..3cbff47 100644
     struct npt_ring *ring = NULL;
     list_for_each_entry(struct npt_ring, r, &ctx->rings, head) {
        if (r->id == ring_id) {
-@@ -867,7 +1007,7 @@ npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id)
+@@ -867,7 +1021,7 @@ npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id)
           break;
        }
     }
@@ -4373,7 +6788,7 @@ index 0f56d73..3cbff47 100644
     return ring;
  }
  
-@@ -954,13 +1094,15 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
+@@ -954,13 +1108,15 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
     }
  
     ring->id = cmd->ring_id;
@@ -4390,7 +6805,7 @@ index 0f56d73..3cbff47 100644
     if (cmd->monitor_report_period_us) {
        ring->monitor = true;
        npt_ring_heartbeat(ring);
-@@ -969,7 +1111,7 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
+@@ -969,7 +1125,7 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
        atomic_store_explicit(&ctx->multi_ring, true, memory_order_release);
     list_addtail(&ring->head, &ctx->rings);
     cnd_broadcast(&ctx->ring_cond);
