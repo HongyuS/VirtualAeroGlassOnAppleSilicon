@@ -4668,7 +4668,7 @@ index 09c204c..9377c4e 100644
        }
     }
 diff --git a/src/vrend/vrend_metal.h b/src/vrend/vrend_metal.h
-index f56a05e..e4684da 100644
+index f56a05e..eff1bab 100644
 --- a/src/vrend/vrend_metal.h
 +++ b/src/vrend/vrend_metal.h
 @@ -9,6 +9,8 @@
@@ -4680,18 +4680,23 @@ index f56a05e..e4684da 100644
  typedef void *MTLDevice_id;
  typedef void *MTLTexture_id;
  
-@@ -43,4 +45,6 @@ MTLTexture_id virgl_metal_retain_texture(MTLTexture_id tex);
+@@ -43,4 +45,11 @@ MTLTexture_id virgl_metal_retain_texture(MTLTexture_id tex);
  
  void virgl_metal_release_texture(MTLTexture_id tex);
  
 +void *virgl_metal_texture_buffer_contents(MTLTexture_id tex);
 +
++bool virgl_metal_texture_get_linear_layout(MTLTexture_id tex,
++                                           void **out_ptr,
++                                           uint32_t *out_stride,
++                                           size_t *out_size);
++
  #endif
 diff --git a/src/vrend/vrend_metal.m b/src/vrend/vrend_metal.m
-index 02a0f89..a4d8314 100644
+index 02a0f89..4e022e5 100644
 --- a/src/vrend/vrend_metal.m
 +++ b/src/vrend/vrend_metal.m
-@@ -198,3 +198,11 @@ void virgl_metal_release_texture(MTLTexture_id tex)
+@@ -198,3 +198,39 @@ void virgl_metal_release_texture(MTLTexture_id tex)
  
     [mtl_texture release];
  }
@@ -4703,11 +4708,49 @@ index 02a0f89..a4d8314 100644
 +
 +   return buf ? buf.contents : NULL;
 +}
++
++bool virgl_metal_texture_get_linear_layout(MTLTexture_id tex,
++                                           void **out_ptr,
++                                           uint32_t *out_stride,
++                                           size_t *out_size)
++{
++   id<MTLTexture> mtl_texture = (id<MTLTexture>)tex;
++   if (!mtl_texture)
++      return false;
++
++   id<MTLBuffer> buf = mtl_texture.buffer;
++   if (!buf || !buf.contents)
++      return false;
++
++   const NSUInteger offset = mtl_texture.bufferOffset;
++   const NSUInteger stride = mtl_texture.bufferBytesPerRow;
++   const NSUInteger length = buf.length;
++   if (!stride || stride > UINT32_MAX || offset >= length)
++      return false;
++
++   if (out_ptr)
++      *out_ptr = (uint8_t *)buf.contents + offset;
++   if (out_stride)
++      *out_stride = (uint32_t)stride;
++   if (out_size)
++      *out_size = (size_t)(length - offset);
++   return true;
++}
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 7ea111b..2faca15 100644
+index 7ea111b..dc7829f 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -74,6 +74,12 @@
+@@ -30,6 +30,9 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <errno.h>
++#if defined(ENABLE_METAL) && (defined(__aarch64__) || defined(__ARM_NEON))
++#include <arm_neon.h>
++#endif
+ #include "pipe/p_shader_tokens.h"
+ 
+ #include "pipe/p_defines.h"
+@@ -74,6 +77,12 @@
  #include "vrend_video.h"
  #endif
  
@@ -4720,7 +4763,167 @@ index 7ea111b..2faca15 100644
  #ifdef WIN32
  #include <dxgi1_2.h>
  #endif
-@@ -7647,6 +7653,17 @@ static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct p
+@@ -407,6 +416,10 @@ struct global_renderer_state {
+ #endif
+    bool native_share_texture : 1;
+    bool gbm_layout_feat : 1;
++#ifdef ENABLE_METAL
++   uint64_t metal_gl_gen;
++   uint64_t metal_gl_finished_gen;
++#endif
+ };
+ 
+ struct sysval_uniform_block {
+@@ -1055,6 +1068,67 @@ vrend_resource_is_metal_native(const struct vrend_resource *res)
+ #endif
+ }
+ 
++#ifdef ENABLE_METAL
++static inline uint32_t vrend_metal_resource_format(const struct vrend_resource *res)
++{
++   return res->metal_format ? res->metal_format : res->base.format;
++}
++
++static inline void vrend_metal_mark_gl_write(struct vrend_resource *res)
++{
++   if (res && res->metal_shm_ptr) {
++      res->metal_gl_write_gen = ++vrend_state.metal_gl_gen;
++   }
++}
++
++static inline void vrend_metal_mark_gl_read(struct vrend_resource *res)
++{
++   if (res && res->metal_shm_ptr) {
++      res->metal_gl_read_gen = ++vrend_state.metal_gl_gen;
++   }
++}
++
++static inline bool vrend_metal_needs_gl_finish(const struct vrend_resource *res,
++                                               bool need_write_access)
++{
++   if (!res || !res->metal_shm_ptr)
++      return false;
++   if (res->metal_gl_write_gen > vrend_state.metal_gl_finished_gen)
++      return true;
++   if (need_write_access &&
++       res->metal_gl_read_gen > vrend_state.metal_gl_finished_gen)
++      return true;
++   return false;
++}
++
++static inline void vrend_metal_finish_current_gl_if_pending(void)
++{
++   if (vrend_state.current_hw_ctx != NULL &&
++       vrend_state.metal_gl_gen > vrend_state.metal_gl_finished_gen) {
++      glFinish();
++      vrend_state.metal_gl_finished_gen = vrend_state.metal_gl_gen;
++   }
++}
++
++static inline bool vrend_metal_sync_gl_if_needed(struct vrend_context *ctx,
++                                                 const struct vrend_resource *r1,
++                                                 bool r1_write,
++                                                 const struct vrend_resource *r2,
++                                                 bool r2_write)
++{
++   (void)ctx;
++   if (!vrend_metal_needs_gl_finish(r1, r1_write) &&
++       !vrend_metal_needs_gl_finish(r2, r2_write))
++      return true;
++
++   /* Invariant: every GL context switch/clear calls
++    * vrend_metal_finish_current_gl_if_pending(), so only current_hw_ctx
++    * can hold unfinished GL work touching a metal_shm resource. */
++   vrend_metal_finish_current_gl_if_pending();
++   return true;
++}
++#endif
++
+ static inline bool
+ vrend_resource_needs_redblue_swizzle(struct vrend_resource *res,
+                                      enum virgl_formats view_format)
+@@ -4982,6 +5056,19 @@ void vrend_clear(struct vrend_context *ctx, unsigned buffers,
+    if (bits)
+       glClear(bits);
+ 
++#ifdef ENABLE_METAL
++   if (buffers & PIPE_CLEAR_COLOR) {
++      for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
++         if (sub_ctx->surf[i] && sub_ctx->surf[i]->texture)
++            vrend_metal_mark_gl_write(sub_ctx->surf[i]->texture);
++      }
++   }
++   if ((buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) &&
++       sub_ctx->zsurf && sub_ctx->zsurf->texture) {
++      vrend_metal_mark_gl_write(sub_ctx->zsurf->texture);
++   }
++#endif
++
+    vrend_clear_finish(sub_ctx, buffers);
+ }
+ 
+@@ -5022,6 +5109,9 @@ int vrend_clear_texture(struct vrend_context* ctx,
+                          box->width, box->height, box->depth,
+                          format, type, data);
+    }
++#ifdef ENABLE_METAL
++   vrend_metal_mark_gl_write(res);
++#endif
+    return 0;
+ }
+ 
+@@ -5082,6 +5172,10 @@ void vrend_clear_surface(struct vrend_context *ctx, uint32_t surf_handle,
+ 
+    glClear(bits);
+ 
++#ifdef ENABLE_METAL
++   vrend_metal_mark_gl_write(surf->texture);
++#endif
++
+    vrend_clear_finish(sub_ctx, buffers);
+ 
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+@@ -5374,6 +5468,10 @@ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
+    while (mask) {
+       int i = u_bit_scan(&mask);
+       struct vrend_sampler_view *tview = shader_view->views[i];
++#ifdef ENABLE_METAL
++      if (tview && tview->texture)
++         vrend_metal_mark_gl_read(tview->texture);
++#endif
+ 
+       if ((dirty & (1 << i)) && tview) {
+          glActiveTexture(GL_TEXTURE0 + next_sampler_id);
+@@ -5573,6 +5671,12 @@ static void vrend_draw_bind_images_shader(struct vrend_sub_context *sub_ctx, int
+       if (binding == -1)
+           continue;
+       iview = &sub_ctx->image_views[shader_type][i];
++#ifdef ENABLE_METAL
++      if (iview->texture) {
++         vrend_metal_mark_gl_read(iview->texture);
++         vrend_metal_mark_gl_write(iview->texture);
++      }
++#endif
+       tex_id = iview->texture->gl_id;
+       if (has_bit(iview->texture->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+          if (!iview->texture->tbo_tex_id)
+@@ -6311,6 +6415,15 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+ 
+    if (use_advanced_blending)
+       glDisable(GL_BLEND);
++
++#ifdef ENABLE_METAL
++   for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
++      if (sub_ctx->surf[i] && sub_ctx->surf[i]->texture)
++         vrend_metal_mark_gl_write(sub_ctx->surf[i]->texture);
++   }
++   if (sub_ctx->zsurf && sub_ctx->zsurf->texture)
++      vrend_metal_mark_gl_write(sub_ctx->zsurf->texture);
++#endif
+    return 0;
+ }
+ 
+@@ -7647,6 +7760,17 @@ static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct p
     }
  #endif
  
@@ -4738,32 +4941,60 @@ index 7ea111b..2faca15 100644
     return VIRGL_RESOURCE_FD_INVALID;
  }
  
-@@ -8761,17 +8778,65 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+@@ -7936,6 +8060,10 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+    vrend_state.native_share_texture = flags & VREND_NATIVE_SHARE_TEXTURE;
+ 
+    vrend_state.gbm_layout_feat = vrend_use_gbm_layout_feature(flags);
++#ifdef ENABLE_METAL
++   vrend_state.metal_gl_gen = 0;
++   vrend_state.metal_gl_finished_gen = 0;
++#endif
+ 
+    return 0;
+ cleanup_and_fail:
+@@ -8100,6 +8228,9 @@ void vrend_destroy_context(struct vrend_context *ctx)
+ {
+    bool switch_0 = (ctx == vrend_state.current_ctx);
+    struct vrend_context *cur = vrend_state.current_ctx;
++#ifdef ENABLE_METAL
++   vrend_metal_finish_current_gl_if_pending();
++#endif
+    if (switch_0) {
+       vrend_state.current_ctx = NULL;
+       vrend_state.current_hw_ctx = NULL;
+@@ -8761,17 +8892,75 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
  {
  #if defined(ENABLE_METAL) && defined(HAVE_EPOXY_EGL_H)
     MTLTexture_id tex = NULL;
+-
+-   if (!vrend_state.native_share_texture)
+-      return;
+-
+-   if ((gr->base.bind & VIRGL_RES_BIND_SCANOUT) == 0)
 +   int shm_fd = -1;
 +   void *shm_ptr = MAP_FAILED;
 +   size_t shm_size = 0;
 +   uint32_t stride = 0;
- 
--   if (!vrend_state.native_share_texture)
--      return;
++
 +   const bool want_shared = (gr->base.bind & VIRGL_BIND_SHARED) != 0;
-+   const bool want_scanout = vrend_state.native_share_texture &&
-+                             (gr->base.bind & VIRGL_RES_BIND_SCANOUT) != 0;
- 
--   if ((gr->base.bind & VIRGL_RES_BIND_SCANOUT) == 0)
-+   if (!want_shared && !want_scanout)
++   /* Back VIRGL_RES_BIND_SCANOUT resources with linear Metal SHM even when
++    * native_share_texture is off: WDDM STAGINGSURFACE/SHADOWSURFACE always set
++    * VIRGL_BIND_SCANOUT, while older viogpu-wddm CreateResource3D drops
++    * options->flags (VIRGL_RESOURCE_FLAG_MAP_COHERENT) on the virtio wire. */
++   const bool want_scanout = (gr->base.bind & VIRGL_RES_BIND_SCANOUT) != 0;
++   const bool want_coherent = gr->map_coherent;
++
++   if (!want_shared && !want_scanout && !want_coherent)
        return;
  
     if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
        return;
  
 -   if (!virgl_egl_metal_create_texture(egl, &gr->base, format, &tex))
-+   /* Back 2D scanout/shared textures with shared memory laid out with
++   /* Back 2D scanout/shared/coherent textures with shared memory laid out with
 +    * row stride align(row_bytes, VIRGL_METAL_SHM_ROW_ALIGN) so cross-process
-+    * contexts (Neptune / DWM) can attach and sample KMD standard allocations. */
++    * contexts (Neptune / DWM) and CPU transfers can access linear unified
++    * memory without ANGLE tiled readback. */
 +   const uint64_t min_row = util_format_get_stride(format, gr->base.width0);
 +   if ((gr->base.target == PIPE_TEXTURE_2D || gr->base.target == PIPE_TEXTURE_RECT) &&
 +       min_row > 0 && gr->base.height0 > 0) {
@@ -4787,8 +5018,13 @@ index 7ea111b..2faca15 100644
 +               /* Reuse the MTLBuffer's existing mmap instead of creating a
 +                * second mapping of the same shm object; the MTLBuffer
 +                * deallocator owns munmap when gr->metal_texture is released. */
-+               shm_ptr = virgl_metal_texture_buffer_contents(tex);
-+               if (!shm_ptr) {
++               uint32_t actual_stride = 0;
++               size_t actual_size = 0;
++               if (virgl_metal_texture_get_linear_layout(tex, &shm_ptr,
++                                                         &actual_stride, &actual_size)) {
++                  stride = actual_stride;
++                  shm_size = actual_size;
++               } else {
 +                  shm_ptr = MAP_FAILED;
 +                  virgl_metal_release_texture(tex);
 +                  tex = NULL;
@@ -4808,10 +5044,12 @@ index 7ea111b..2faca15 100644
        goto fail;
  
     gr->egl_image = virgl_egl_metal_image_from_texture(egl, tex);
-@@ -8780,6 +8845,12 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+@@ -8780,6 +8969,14 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
  
     gr->metal_texture = tex;
     gr->metal_native = true;
++   gr->metal_format = format;
++   gr->metal_shm_fd = -1;
 +   if (shm_fd >= 0 && shm_ptr != MAP_FAILED && shm_size > 0) {
 +      gr->metal_shm_fd = shm_fd;
 +      gr->metal_shm_size = shm_size;
@@ -4821,7 +5059,7 @@ index 7ea111b..2faca15 100644
  
     gr->storage_bits |= VREND_STORAGE_NATIVE_TEXTURE;
     gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
-@@ -8788,6 +8859,8 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+@@ -8788,6 +8985,8 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
  fail:
     if (tex)
        virgl_metal_release_texture(tex);
@@ -4830,7 +5068,19 @@ index 7ea111b..2faca15 100644
     gr->metal_texture = NULL;
  #endif
  }
-@@ -9169,6 +9242,13 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+@@ -9096,6 +9295,11 @@ vrend_resource_create(const struct vrend_renderer_resource_create_args *args)
+ 
+    if (args->flags & VIRGL_RESOURCE_Y_0_TOP)
+       gr->y_0_top = true;
++#ifdef ENABLE_METAL
++   gr->metal_shm_fd = -1;
++   if (args->flags & VIRGL_RESOURCE_FLAG_MAP_COHERENT)
++      gr->map_coherent = true;
++#endif
+ 
+    pipe_reference_init(&gr->base.reference, 1);
+ 
+@@ -9169,6 +9373,13 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
  #ifdef ENABLE_METAL
     if (res->metal_texture)
        virgl_metal_release_texture(res->metal_texture);
@@ -4844,7 +5094,17 @@ index 7ea111b..2faca15 100644
  #endif
     free(res);
  }
-@@ -10242,6 +10322,148 @@ static void vrend_renderer_blit_int(struct vrend_context *ctx,
+@@ -9815,6 +10026,9 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+       if (need_temp)
+          free(data);
+    }
++#ifdef ENABLE_METAL
++   vrend_metal_mark_gl_write(res);
++#endif
+    return 0;
+ }
+ 
+@@ -10242,6 +10456,148 @@ static void vrend_renderer_blit_int(struct vrend_context *ctx,
                                      struct vrend_resource *dst_res,
                                      const struct pipe_blit_info *info);
  
@@ -4993,7 +5253,7 @@ index 7ea111b..2faca15 100644
  static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
                                              struct vrend_resource *res,
                                              const struct vrend_transfer_info *info,
-@@ -10253,9 +10475,6 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+@@ -10253,9 +10609,6 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
     if (!info->box)
        return EINVAL;
  
@@ -5003,16 +5263,17 @@ index 7ea111b..2faca15 100644
     assert(check_transfer_iovec(res, info));
     if (info->iovec && info->iovec_cnt) {
        iov = info->iovec;
-@@ -10265,6 +10484,30 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+@@ -10265,6 +10618,33 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
        num_iovs = res->num_iovs;
     }
  
 +#ifdef ENABLE_METAL
-+   /* Pure CPU shared-memory transfer does not touch GL/ANGLE state; handle it
-+    * before vrend_hw_switch_context to avoid EGL_MakeCurrent + Metal flush. */
++   /* Direct CPU shared-memory transfer avoids ANGLE EGL_MakeCurrent +
++    * glReadPixels + AGX::Texture::readRegion untwiddling + BGRA swizzle.
++    * Guarded by monotonic GL hazard generations so any pending GL write
++    * (for FROM_HOST) or pending GL write/read (for TO_HOST) finishes first. */
 +   if (res->metal_shm_ptr &&
-+       (transfer_mode == VIRGL_TRANSFER_TO_HOST ||
-+        !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))) {
++       vrend_metal_resource_format(res) == res->base.format) {
 +      if (!ctx || (ctx->ctx_id != 0 && ctx->in_error))
 +         return EINVAL;
 +      if (!resource_contains_box(res, info->box, info->level)) {
@@ -5023,7 +5284,9 @@ index 7ea111b..2faca15 100644
 +         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_TRANSFER_IOV_BOUNDS, res->gl_id);
 +         return EINVAL;
 +      }
-+      if (vrend_metal_shm_transfer(res, iov, num_iovs, info, transfer_mode))
++      const bool need_write_access = (transfer_mode == VIRGL_TRANSFER_TO_HOST);
++      if (vrend_metal_sync_gl_if_needed(ctx, res, need_write_access, NULL, false) &&
++          vrend_metal_shm_transfer(res, iov, num_iovs, info, transfer_mode))
 +         return 0;
 +   }
 +#endif
@@ -5034,12 +5297,14 @@ index 7ea111b..2faca15 100644
  #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
     if (res->gbm_bo && (transfer_mode == VIRGL_TRANSFER_TO_HOST ||
                         !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))) {
-@@ -10369,6 +10612,14 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
+@@ -10369,6 +10749,16 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
     }
  #endif
  
 +#ifdef ENABLE_METAL
 +   if (res->metal_shm_ptr &&
++       vrend_metal_resource_format(res) == res->base.format &&
++       vrend_metal_sync_gl_if_needed(ctx, res, true, NULL, false) &&
 +       vrend_metal_shm_transfer(res, info->iovec, info->iovec_cnt, info,
 +                                VIRGL_TRANSFER_TO_HOST)) {
 +      return 0;
@@ -5049,21 +5314,386 @@ index 7ea111b..2faca15 100644
     return vrend_renderer_transfer_write_iov(ctx, res, info->iovec, info->iovec_cnt, info);
  
  }
+@@ -11003,6 +11393,10 @@ cleanup:
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    free(tptr);
+    glBindTexture(dst_res->target, 0);
++#ifdef ENABLE_METAL
++   vrend_metal_mark_gl_read(src_res);
++   vrend_metal_mark_gl_write(dst_res);
++#endif
+ }
+ 
+ static inline void
+@@ -11023,6 +11417,10 @@ vrend_copy_sub_image(struct vrend_resource* src_res, struct vrend_resource * dst
+        glGetError() != GL_NO_ERROR) {
+       virgl_warn("glCopyImageSubData maybe fail\n");
+    }
++#ifdef ENABLE_METAL
++   vrend_metal_mark_gl_read(src_res);
++   vrend_metal_mark_gl_write(dst_res);
++#endif
+ }
+ 
+ static bool resource_dest_contains_box(struct vrend_resource *src_res,
+@@ -11070,6 +11468,162 @@ static bool resource_dest_contains_box(struct vrend_resource *src_res,
+    return resource_contains_box(dst_res, &dst_box, dst_level);
+ }
+ 
++#ifdef ENABLE_METAL
++static inline bool vrend_metal_format_is_32bpp_rgba_or_bgra(uint32_t fmt, bool *is_bgra)
++{
++   switch (fmt) {
++   case VIRGL_FORMAT_B8G8R8A8_UNORM:
++   case VIRGL_FORMAT_B8G8R8X8_UNORM:
++      *is_bgra = true;
++      return true;
++   case VIRGL_FORMAT_R8G8B8A8_UNORM:
++   case VIRGL_FORMAT_R8G8B8X8_UNORM:
++      *is_bgra = false;
++      return true;
++   default:
++      return false;
++   }
++}
++
++static void vrend_copy_row_rb_swap_32(uint8_t *dst, const uint8_t *src, uint32_t pixels)
++{
++   uint32_t i = 0;
++#if defined(__aarch64__) || defined(__ARM_NEON)
++   static const uint8_t kSwapMask[16] = {
++      2, 1, 0, 3,  6, 5, 4, 7,  10, 9, 8, 11,  14, 13, 12, 15
++   };
++   const uint8x16_t mask = vld1q_u8(kSwapMask);
++   for (; i + 4 <= pixels; i += 4) {
++      uint8x16_t v = vld1q_u8(src + (size_t)i * 4);
++      vst1q_u8(dst + (size_t)i * 4, vqtbl1q_u8(v, mask));
++   }
++#endif
++   for (; i < pixels; i++) {
++      const uint8_t *s = src + (size_t)i * 4;
++      uint8_t *d = dst + (size_t)i * 4;
++      d[0] = s[2];
++      d[1] = s[1];
++      d[2] = s[0];
++      d[3] = s[3];
++   }
++}
++
++static bool vrend_metal_shm_copy_region(struct vrend_context *ctx,
++                                        struct vrend_resource *dst_res,
++                                        uint32_t dst_level,
++                                        uint32_t dstx, uint32_t dsty, uint32_t dstz,
++                                        struct vrend_resource *src_res,
++                                        uint32_t src_level,
++                                        const struct pipe_box *src_box)
++{
++   if (!src_res->metal_shm_ptr || !dst_res->metal_shm_ptr ||
++       !src_res->metal_shm_size || !dst_res->metal_shm_size ||
++       !src_res->metal_shm_stride || !dst_res->metal_shm_stride)
++      return false;
++
++   /* Keep top-down (!y_0_top) level-0 single-sample 2D slices on the SHM fast path;
++    * y_0_top resources fall back to GL so row-reversal matches glBlitFramebuffer. */
++   if (src_res->y_0_top || dst_res->y_0_top)
++      return false;
++
++   if (src_level != 0 || dst_level != 0 ||
++       src_res->base.nr_samples > 1 || dst_res->base.nr_samples > 1 ||
++       src_box->z != 0 || dstz != 0 || src_box->depth != 1 ||
++       src_box->x < 0 || src_box->y < 0 ||
++       src_box->width < 0 || src_box->height < 0)
++      return false;
++
++   const uint32_t src_fmt = vrend_metal_resource_format(src_res);
++   const uint32_t dst_fmt = vrend_metal_resource_format(dst_res);
++   bool src_bgra = false, dst_bgra = false;
++   if (!vrend_metal_format_is_32bpp_rgba_or_bgra(src_fmt, &src_bgra) ||
++       !vrend_metal_format_is_32bpp_rgba_or_bgra(dst_fmt, &dst_bgra))
++      return false;
++
++   /* Do not copy undefined X-channel bytes into an alpha-bearing destination. */
++   const bool src_has_alpha = (src_fmt == VIRGL_FORMAT_B8G8R8A8_UNORM ||
++                               src_fmt == VIRGL_FORMAT_R8G8B8A8_UNORM);
++   const bool dst_has_alpha = (dst_fmt == VIRGL_FORMAT_B8G8R8A8_UNORM ||
++                               dst_fmt == VIRGL_FORMAT_R8G8B8A8_UNORM);
++   if (!src_has_alpha && dst_has_alpha)
++      return false;
++
++   const uint32_t width = (uint32_t)src_box->width;
++   const uint32_t height = (uint32_t)src_box->height;
++   if (width == 0 || height == 0)
++      return true;
++
++   const uint64_t row_bytes = (uint64_t)width * 4u;
++   const uint64_t src_x = (uint32_t)src_box->x;
++   const uint64_t src_y = (uint32_t)src_box->y;
++
++   if (src_x + width > src_res->base.width0 ||
++       src_y + height > src_res->base.height0 ||
++       (uint64_t)dstx + width > dst_res->base.width0 ||
++       (uint64_t)dsty + height > dst_res->base.height0)
++      return false;
++
++   const uint64_t src_end = (src_y + height - 1u) * src_res->metal_shm_stride +
++                            src_x * 4u + row_bytes;
++   const uint64_t dst_end = ((uint64_t)dsty + height - 1u) * dst_res->metal_shm_stride +
++                            (uint64_t)dstx * 4u + row_bytes;
++   if (src_end > src_res->metal_shm_size || dst_end > dst_res->metal_shm_size)
++      return false;
++
++   /* Retire any pending GL write to src or pending GL write/read on dst. */
++   if (!vrend_metal_sync_gl_if_needed(ctx, src_res, src_res == dst_res, dst_res, true))
++      return false;
++
++   const uint8_t *src_base = (const uint8_t *)src_res->metal_shm_ptr;
++   uint8_t *dst_base = (uint8_t *)dst_res->metal_shm_ptr;
++
++   /* Overlap-safe self-copy (e.g. GDI scroll/BitBlt): GLES glBlitFramebuffer
++    * on overlapping same-texture rects is undefined behavior (and races on
++    * TBDR GPUs), whereas directional row iteration + memmove is exact for all
++    * overlap directions. Same resource implies identical format (no swap). */
++   if (src_res == dst_res) {
++      if (src_x == dstx && src_y == dsty)
++         return true;
++      if ((uint64_t)dsty > src_y) {
++         for (uint32_t row = height; row-- > 0;) {
++            const uint8_t *s = src_base + (src_y + row) * src_res->metal_shm_stride + src_x * 4u;
++            uint8_t *d = dst_base + ((uint64_t)dsty + row) * dst_res->metal_shm_stride + (uint64_t)dstx * 4u;
++            memmove(d, s, (size_t)row_bytes);
++         }
++      } else {
++         for (uint32_t row = 0; row < height; row++) {
++            const uint8_t *s = src_base + (src_y + row) * src_res->metal_shm_stride + src_x * 4u;
++            uint8_t *d = dst_base + ((uint64_t)dsty + row) * dst_res->metal_shm_stride + (uint64_t)dstx * 4u;
++            memmove(d, s, (size_t)row_bytes);
++         }
++      }
++      return true;
++   }
++
++   const bool need_swap = (src_bgra != dst_bgra);
++
++   if (!need_swap &&
++       src_x == 0 && dstx == 0 &&
++       row_bytes == src_res->metal_shm_stride &&
++       src_res->metal_shm_stride == dst_res->metal_shm_stride) {
++      memcpy(dst_base + (uint64_t)dsty * dst_res->metal_shm_stride,
++             src_base + src_y * src_res->metal_shm_stride,
++             (size_t)(height * row_bytes));
++      return true;
++   }
++
++   for (uint32_t row = 0; row < height; row++) {
++      const uint8_t *s = src_base + (src_y + row) * src_res->metal_shm_stride + src_x * 4u;
++      uint8_t *d = dst_base + ((uint64_t)dsty + row) * dst_res->metal_shm_stride + (uint64_t)dstx * 4u;
++      if (need_swap)
++         vrend_copy_row_rb_swap_32(d, s, width);
++      else
++         memcpy(d, s, (size_t)row_bytes);
++   }
++   return true;
++}
++#endif
++
+ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+                                          uint32_t dst_handle, uint32_t dst_level,
+                                          uint32_t dstx, uint32_t dsty, uint32_t dstz,
+@@ -11107,6 +11661,12 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+       return;
+    }
+ 
++#ifdef ENABLE_METAL
++   if (vrend_metal_shm_copy_region(ctx, dst_res, dst_level, dstx, dsty, dstz,
++                                   src_res, src_level, src_box))
++      return;
++#endif
++
+    VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: From %s ms:%d [%d, %d, %d]+[%d, %d, %d] lvl:%d "
+                                    "To %s ms:%d [%d, %d, %d]\n",
+                                    util_format_name(src_res->base.format), src_res->base.nr_samples,
+@@ -11214,6 +11774,11 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+                      dy2,
+                      glmask, GL_NEAREST);
+ 
++#ifdef ENABLE_METAL
++   vrend_metal_mark_gl_read(src_res);
++   vrend_metal_mark_gl_write(dst_res);
++#endif
++
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, ctx->sub->blit_fb_ids[0]);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, 0, 0);
+@@ -11621,8 +12186,20 @@ static void vrend_renderer_blit_int(struct vrend_context *ctx,
+ 
+       VREND_DEBUG(dbg_blit, ctx, "BLIT_INT: use GL fallback\n");
+       vrend_renderer_blit_gl(ctx, src_res, dst_res, &blit_info);
++#ifdef ENABLE_METAL
++      /* vrend_renderer_blit_gl renders on the separate blitter GL context;
++       * retire its Metal command buffer before switching back to ctx so
++       * ctx's glFinish() is never relied upon to wait on blitter work. */
++      if (src_res->metal_shm_ptr || dst_res->metal_shm_ptr) {
++         glFinish();
++      }
++#endif
+       vrend_sync_make_current(ctx->sub->gl_context);
+    }
++#ifdef ENABLE_METAL
++   vrend_metal_mark_gl_read(src_res);
++   vrend_metal_mark_gl_write(dst_res);
++#endif
+ 
+    if (blit_info.src_view != src_res->gl_id)
+       glDeleteTextures(1, &blit_info.src_view);
+@@ -12031,6 +12608,9 @@ static bool vrend_hw_switch_context_with_sub(struct vrend_context *ctx, int sub_
+ 
+    /* force the gl context switch to occur */
+    if (ctx->sub != sub) {
++#ifdef ENABLE_METAL
++      vrend_metal_finish_current_gl_if_pending();
++#endif
+       vrend_state.current_hw_ctx = NULL;
+       ctx->sub = sub;
+    }
+@@ -12089,6 +12669,14 @@ static void vrend_finish_context_switch(struct vrend_context *ctx)
+    if (vrend_state.current_hw_ctx == ctx)
+       return;
+ 
++#ifdef ENABLE_METAL
++   /* ANGLE/Metal ContextMtl::finish() waits only on the active context's own
++    * MTLCommandBuffer. Retire any pending metal_shm GL work on the outgoing
++    * context before switching away so only current_hw_ctx ever holds pending
++    * work. */
++   vrend_metal_finish_current_gl_if_pending();
++#endif
++
+    vrend_state.current_hw_ctx = ctx;
+ 
+    vrend_clicbs->make_current(ctx->sub->gl_context);
+@@ -13647,6 +14235,9 @@ void *vrend_renderer_get_cursor_contents(struct pipe_resource *pres,
+ void vrend_renderer_force_ctx_0(void)
+ {
+    TRACE_FUNC();
++#ifdef ENABLE_METAL
++   vrend_metal_finish_current_gl_if_pending();
++#endif
+    vrend_state.current_ctx = NULL;
+    vrend_state.current_hw_ctx = NULL;
+    vrend_hw_switch_context(vrend_state.ctx0, true);
+@@ -13844,6 +14435,9 @@ void vrend_renderer_create_sub_ctx(struct vrend_context *ctx, int sub_ctx_id)
+    ctx_params.compat_ctx = !vrend_state.use_core_profile && !vrend_state.use_gles;
+    sub->gl_context = vrend_clicbs->create_gl_context(0, &ctx_params);
+    sub->parent = ctx;
++#ifdef ENABLE_METAL
++   vrend_metal_finish_current_gl_if_pending();
++#endif
+    vrend_clicbs->make_current(sub->gl_context);
+ 
+    /* enable if vrend_renderer_init function has done it as well */
+@@ -13916,6 +14510,9 @@ void vrend_renderer_destroy_sub_ctx(struct vrend_context *ctx, int sub_ctx_id)
+          if (ctx->sub == sub) {
+             ctx->sub = ctx->sub0;
+          }
++#ifdef ENABLE_METAL
++         vrend_metal_finish_current_gl_if_pending();
++#endif
+          vrend_destroy_sub_context(sub);
+          vrend_clicbs->make_current(ctx->sub->gl_context);
+          break;
+@@ -13927,6 +14524,9 @@ void vrend_renderer_set_sub_ctx(struct vrend_context *ctx, int sub_ctx_id)
+ {
+    struct vrend_sub_context *sub = vrend_renderer_find_sub_ctx(ctx, sub_ctx_id);
+    if (sub && ctx->sub != sub) {
++#ifdef ENABLE_METAL
++      vrend_metal_finish_current_gl_if_pending();
++#endif
+       ctx->sub = sub;
+       vrend_clicbs->make_current(sub->gl_context);
+    }
+@@ -13947,6 +14547,10 @@ void vrend_renderer_reset(void)
+    vrend_destroy_context(vrend_state.ctx0);
+ 
+    vrend_state.ctx0 = vrend_create_context(0, strlen("HOST"), "HOST");
++#ifdef ENABLE_METAL
++   vrend_state.metal_gl_gen = 0;
++   vrend_state.metal_gl_finished_gen = 0;
++#endif
+ 
+    if (vrend_state.use_async_fence_cb)
+       vrend_renderer_use_threaded_sync();
+@@ -14153,19 +14757,41 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+             return EINVAL;
+          }
+          gr->egl_image = virgl_egl_metal_image_from_texture(egl, texture);
+-         virgl_metal_release_texture(texture);
+          if (!gr->egl_image) {
+-            virgl_error("%s: failed to create egl image\n", __func__);
++            virgl_metal_release_texture(texture);
+             FREE(gr);
++            virgl_error("%s: failed to create egl image\n", __func__);
+             return EINVAL;
+          }
+ 
++         gr->metal_texture = texture;
+          gr->metal_native = true;
++         gr->metal_format = desc.format;
++         /* res->fd belongs to virgl_resource, NOT gr: keep metal_shm_fd = -1
++          * so vrend_renderer_resource_destroy() never closes fd 0 or
++          * double-closes res->fd. */
++         gr->metal_shm_fd = -1;
++         {
++            void *shm_ptr = NULL;
++            uint32_t shm_stride = 0;
++            size_t shm_size = 0;
++            if (virgl_metal_texture_get_linear_layout(texture, &shm_ptr,
++                                                      &shm_stride, &shm_size)) {
++               gr->metal_shm_ptr = shm_ptr;
++               gr->metal_shm_stride = shm_stride;
++               gr->metal_shm_size = shm_size;
++            }
++         }
++         gr->storage_bits |= VREND_STORAGE_NATIVE_TEXTURE;
+          gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+ 
+          ret = vrend_resource_alloc_texture(gr, args->format, gr->egl_image);
+          if (ret) {
+             virgl_egl_image_destroy(egl, gr->egl_image);
++            virgl_metal_release_texture(gr->metal_texture);
++            gr->metal_texture = NULL;
++            gr->metal_shm_ptr = NULL;
++            gr->metal_shm_size = 0;
+             FREE(gr);
+             return ret;
+          }
 diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
-index 814eb7e..fa2bf90 100644
+index 814eb7e..09e6413 100644
 --- a/src/vrend/vrend_renderer.h
 +++ b/src/vrend/vrend_renderer.h
-@@ -117,6 +117,13 @@ struct vrend_resource {
+@@ -117,6 +117,27 @@ struct vrend_resource {
      * in the correct channel order, so the red/blue compensation swizzle that
      * other imported (vulkan/dmabuf) EGL images need must be skipped for them. */
     bool metal_native;
-+   /* Shared-memory backing for scanout/shared 2D Metal textures so cross-process
-+    * contexts (e.g. Neptune / DWM) can attach and sample KMD standard allocations.
++   /* Created with VIRGL_RESOURCE_FLAG_MAP_COHERENT (e.g. WDDM STAGINGSURFACE /
++    * SHADOWSURFACE / GDISURFACE): back 2D textures with linear shared-memory
++    * Metal storage so host<->guest transfers and SHM copies avoid tiled ANGLE
++    * readback. */
++   bool map_coherent;
++   /* Authoritative virgl format of metal_shm_ptr (equals res->export_format
++    * when imported via PIPE_RESOURCE_SET_TYPE, or base.format otherwise). */
++   uint32_t metal_format;
++   /* Shared-memory backing for scanout/shared/coherent 2D Metal textures so
++    * cross-process contexts (e.g. Neptune / DWM) and CPU transfers can access
++    * linear unified memory directly.
 +    * Guarded by metal_shm_size > 0 so zero-initialized resources never close fd 0. */
 +   int metal_shm_fd;
 +   size_t metal_shm_size;
 +   uint32_t metal_shm_stride;
 +   void *metal_shm_ptr;
++   /* Monotonic GL hazard generations (compared against
++    * vrend_state.metal_gl_finished_gen). Any GL write/read stamps the next
++    * generation; a single glFinish() retires all pending work in O(1). */
++   uint64_t metal_gl_write_gen;
++   uint64_t metal_gl_read_gen;
  #endif
  
     uint64_t size;
@@ -5711,5 +6341,867 @@ index 0000000..b1ce501
 +
 +   mtx_destroy(&g_log_mtx);
 +   printf("ALL NEPTUNE PROFILE TESTS PASSED\n");
++   return 0;
++}
+diff --git a/tests/test_vrend_metal_shm.c b/tests/test_vrend_metal_shm.c
+new file mode 100644
+index 0000000..b559768
+--- /dev/null
++++ b/tests/test_vrend_metal_shm.c
+@@ -0,0 +1,856 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * Host regression & correctness test suite for ENABLE_METAL linear SHM
++ * backing of MAP_COHERENT 2D textures, PIPE_RESOURCE_SET_TYPE linear SHM
++ * retention, COPY_REGION SHM fast path (same-format + NEON R<->B swizzle),
++ * TRANSFER_FROM_HOST / TRANSFER_TO_HOST GL hazard ordering, and error-path
++ * teardown under ANGLE/Metal + MTL_DEBUG_LAYER=1.
++ */
++
++#include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <epoxy/egl.h>
++
++#include "virglrenderer.h"
++#include "virgl_hw.h"
++#include "virgl_protocol.h"
++#include "virgl_resource.h"
++#include "util/anon_file.h"
++#include "vrend/vrend_renderer.h"
++
++#ifndef EGL_PLATFORM_ANGLE_ANGLE
++#define EGL_PLATFORM_ANGLE_ANGLE 0x3202
++#define EGL_PLATFORM_ANGLE_TYPE_ANGLE 0x3203
++#define EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE 0x3489
++#endif
++
++#define TEST_ASSERT(cond)                                                     \
++   do {                                                                       \
++      if (!(cond)) {                                                          \
++         fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
++         exit(1);                                                             \
++      }                                                                       \
++   } while (0)
++
++static EGLDisplay g_egl_dpy = EGL_NO_DISPLAY;
++static EGLConfig g_egl_cfg = NULL;
++static EGLContext g_root_ctx = EGL_NO_CONTEXT;
++
++static void
++test_write_fence(void *cookie, uint32_t fence)
++{
++   (void)cookie;
++   (void)fence;
++}
++
++static virgl_renderer_gl_context
++test_create_gl_context(void *cookie, int scanout_idx,
++                       struct virgl_renderer_gl_ctx_param *param)
++{
++   (void)cookie;
++   (void)scanout_idx;
++   const EGLint attrs[] = {
++      EGL_CONTEXT_MAJOR_VERSION, param->major_ver,
++      EGL_CONTEXT_MINOR_VERSION, param->minor_ver,
++      EGL_NONE,
++   };
++   EGLContext share = param->shared ? g_root_ctx : EGL_NO_CONTEXT;
++   EGLContext ctx = eglCreateContext(g_egl_dpy, g_egl_cfg, share, attrs);
++   if (!param->shared && g_root_ctx == EGL_NO_CONTEXT && ctx != EGL_NO_CONTEXT)
++      g_root_ctx = ctx;
++   return (virgl_renderer_gl_context)ctx;
++}
++
++static void
++test_destroy_gl_context(void *cookie, virgl_renderer_gl_context ctx)
++{
++   (void)cookie;
++   if ((EGLContext)ctx == g_root_ctx)
++      g_root_ctx = EGL_NO_CONTEXT;
++   eglDestroyContext(g_egl_dpy, (EGLContext)ctx);
++}
++
++static int
++test_make_current(void *cookie, int scanout_idx, virgl_renderer_gl_context ctx)
++{
++   (void)cookie;
++   (void)scanout_idx;
++   return eglMakeCurrent(g_egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE,
++                         (EGLContext)ctx) ? 0 : -1;
++}
++
++static void *
++test_get_egl_display(void *cookie)
++{
++   (void)cookie;
++   return (void *)g_egl_dpy;
++}
++
++static struct virgl_renderer_callbacks g_cbs = {
++   .version = 4,
++   .write_fence = test_write_fence,
++   .create_gl_context = test_create_gl_context,
++   .destroy_gl_context = test_destroy_gl_context,
++   .make_current = test_make_current,
++   .get_egl_display = test_get_egl_display,
++};
++
++static void
++init_egl_and_virgl(void)
++{
++   const EGLint platform_attrs[] = {
++      EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE,
++      EGL_NONE,
++   };
++   PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display =
++      (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
++   if (get_platform_display) {
++      g_egl_dpy = get_platform_display(EGL_PLATFORM_ANGLE_ANGLE,
++                                       (void *)(uintptr_t)EGL_DEFAULT_DISPLAY,
++                                       platform_attrs);
++   }
++   if (g_egl_dpy == EGL_NO_DISPLAY) {
++      g_egl_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++   }
++   TEST_ASSERT(g_egl_dpy != EGL_NO_DISPLAY);
++
++   EGLint major = 0, minor = 0;
++   TEST_ASSERT(eglInitialize(g_egl_dpy, &major, &minor));
++   TEST_ASSERT(eglBindAPI(EGL_OPENGL_ES_API));
++
++   const EGLint cfg_attrs[] = {
++      EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
++      EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
++      EGL_RED_SIZE, 8,
++      EGL_GREEN_SIZE, 8,
++      EGL_BLUE_SIZE, 8,
++      EGL_ALPHA_SIZE, 8,
++      EGL_NONE,
++   };
++   EGLint ncfg = 0;
++   TEST_ASSERT(eglChooseConfig(g_egl_dpy, cfg_attrs, &g_egl_cfg, 1, &ncfg));
++   TEST_ASSERT(ncfg >= 1);
++
++   /* Match QEMU macOS flags: USE_GLES without NATIVE_SHARE_TEXTURE. */
++   int ret = virgl_renderer_init(&g_cbs, VIRGL_RENDERER_USE_GLES, &g_cbs);
++   TEST_ASSERT(ret == 0);
++}
++
++static uint32_t g_next_res_id = 10;
++
++static uint32_t
++create_3d_tex(uint32_t ctx_id, uint32_t format, uint32_t bind, uint32_t flags,
++              uint32_t w, uint32_t h, void **out_guest_buf, size_t *out_buf_size)
++{
++   uint32_t res_id = g_next_res_id++;
++   struct virgl_renderer_resource_create_args args = {
++      .handle = res_id,
++      .target = PIPE_TEXTURE_2D,
++      .format = format,
++      .bind = bind,
++      .width = w,
++      .height = h,
++      .depth = 1,
++      .array_size = 1,
++      .last_level = 0,
++      .nr_samples = 0,
++      .flags = flags,
++   };
++   TEST_ASSERT(virgl_renderer_resource_create(&args, NULL, 0) == 0);
++
++   size_t sz = (size_t)w * h * 4u;
++   void *buf = calloc(1, sz);
++   TEST_ASSERT(buf != NULL);
++   struct iovec *iov = calloc(1, sizeof(*iov));
++   TEST_ASSERT(iov != NULL);
++   iov->iov_base = buf;
++   iov->iov_len = sz;
++   TEST_ASSERT(virgl_renderer_resource_attach_iov(res_id, iov, 1) == 0);
++
++   virgl_renderer_ctx_attach_resource(ctx_id, res_id);
++
++   if (out_guest_buf) *out_guest_buf = buf;
++   if (out_buf_size) *out_buf_size = sz;
++   return res_id;
++}
++
++static void
++destroy_3d_tex(uint32_t ctx_id, uint32_t res_id, void *guest_buf)
++{
++   struct iovec *iov = NULL;
++   int niov = 0;
++   virgl_renderer_ctx_detach_resource(ctx_id, res_id);
++   virgl_renderer_resource_detach_iov(res_id, &iov, &niov);
++   virgl_renderer_resource_unref(res_id);
++   free(iov);
++   free(guest_buf);
++}
++
++static void
++submit_copy_region(uint32_t ctx_id, uint32_t dst_id, uint32_t dstx, uint32_t dsty,
++                   uint32_t src_id, uint32_t srcx, uint32_t srcy,
++                   uint32_t w, uint32_t h)
++{
++   uint32_t cmd[VIRGL_CMD_RESOURCE_COPY_REGION_SIZE + 1];
++   cmd[0] = VIRGL_CMD0(VIRGL_CCMD_RESOURCE_COPY_REGION, 0,
++                       VIRGL_CMD_RESOURCE_COPY_REGION_SIZE);
++   cmd[1] = dst_id;
++   cmd[2] = 0;
++   cmd[3] = dstx;
++   cmd[4] = dsty;
++   cmd[5] = 0;
++   cmd[6] = src_id;
++   cmd[7] = 0;
++   cmd[8] = srcx;
++   cmd[9] = srcy;
++   cmd[10] = 0;
++   cmd[11] = w;
++   cmd[12] = h;
++   cmd[13] = 1;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd, ctx_id,
++                                         VIRGL_CMD_RESOURCE_COPY_REGION_SIZE + 1) == 0);
++}
++
++static void
++transfer_to_host(uint32_t ctx_id, uint32_t res_id,
++                 uint32_t x, uint32_t y, uint32_t w, uint32_t h,
++                 uint32_t stride, uint64_t offset)
++{
++   struct virgl_box box = { x, y, 0, w, h, 1 };
++   TEST_ASSERT(virgl_renderer_transfer_write_iov(res_id, ctx_id, 0, stride, 0,
++                                                 &box, offset, NULL, 0) == 0);
++}
++
++static void
++transfer_from_host(uint32_t ctx_id, uint32_t res_id,
++                   uint32_t x, uint32_t y, uint32_t w, uint32_t h,
++                   uint32_t stride, uint64_t offset)
++{
++   struct virgl_box box = { x, y, 0, w, h, 1 };
++   TEST_ASSERT(virgl_renderer_transfer_read_iov(res_id, ctx_id, 0, stride, 0,
++                                                &box, offset, NULL, 0) == 0);
++}
++
++static uint32_t
++make_pixel(uint32_t x, uint32_t y, uint8_t tag)
++{
++   uint8_t b0 = (uint8_t)((x * 7u + 13u) & 0xFFu);
++   uint8_t b1 = (uint8_t)((y * 11u + 29u) & 0xFFu);
++   uint8_t b2 = (uint8_t)(((x ^ y) * 5u + tag) & 0xFFu);
++   uint8_t b3 = 0xFFu;
++   return (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
++}
++
++static uint32_t
++swap_rb(uint32_t px)
++{
++   return (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) | ((px & 0x000000FFu) << 16);
++}
++
++/* Test (a): MAP_COHERENT STAGINGSURFACE gets linear metal_shm without VIRGL_BIND_SHARED;
++ * COPY_REGION same-format + RGBA<->BGRA NEON swizzle (with scalar tail) + partial sub-rect
++ * + TRANSFER_FROM_HOST_3D all run via pure linear SHM (zero GL write gen bump). */
++static void
++test_a_shm_copy_and_swizzle(uint32_t ctx_id)
++{
++   printf("[Test A] MAP_COHERENT linear SHM COPY_REGION (same-format + NEON R<->B + sub-rect)...\n");
++   /* Odd width 37 exercises both ARM64 NEON 4-pixel vectors (36 px) and 1-px scalar tail. */
++   const uint32_t W = 37, H = 23;
++   const uint32_t bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW |
++                         VIRGL_BIND_DISPLAY_TARGET | VIRGL_BIND_SCANOUT;
++
++   /* Test both real viogpu-wddm STAGINGSURFACE wire encoding (VIRGL_BIND_SCANOUT
++    * with flags=0, since CtrlQueue::CreateResource3D omits options->flags) AND
++    * explicit VIRGL_RESOURCE_FLAG_MAP_COHERENT without SCANOUT/SHARED. */
++   const uint32_t non_scanout_bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW;
++   void *src_bgra_buf = NULL, *src_rgba_buf = NULL, *dst_bgrx_buf = NULL;
++   uint32_t src_bgra = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM, non_scanout_bind,
++                                     VIRGL_RESOURCE_FLAG_MAP_COHERENT, W, H,
++                                     &src_bgra_buf, NULL);
++   uint32_t src_rgba = create_3d_tex(ctx_id, VIRGL_FORMAT_R8G8B8A8_UNORM, non_scanout_bind,
++                                     VIRGL_RESOURCE_FLAG_MAP_COHERENT, W, H,
++                                     &src_rgba_buf, NULL);
++   uint32_t dst_bgrx = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8X8_UNORM, bind,
++                                     0 /* flags=0 matches viogpu-wddm STAGINGSURFACE */, W, H,
++                                     &dst_bgrx_buf, NULL);
++
++   /* Verify both VIRGL_BIND_SCANOUT (flags=0) and MAP_COHERENT (no SCANOUT/SHARED)
++    * provisioned linear metal_shm even with native_share_texture==false. */
++   struct vrend_resource *gr_dst = (struct vrend_resource *)virgl_resource_lookup(dst_bgrx)->pipe_resource;
++   struct vrend_resource *gr_rgba = (struct vrend_resource *)virgl_resource_lookup(src_rgba)->pipe_resource;
++   TEST_ASSERT(gr_dst && gr_dst->metal_shm_ptr != NULL && gr_dst->metal_shm_fd >= 0);
++   TEST_ASSERT(gr_rgba && gr_rgba->metal_shm_ptr != NULL && gr_rgba->metal_shm_fd >= 0);
++   TEST_ASSERT(gr_dst->metal_gl_write_gen == 0);
++
++   uint32_t *p_bgra = (uint32_t *)src_bgra_buf;
++   uint32_t *p_rgba = (uint32_t *)src_rgba_buf;
++   uint32_t *p_dst  = (uint32_t *)dst_bgrx_buf;
++   for (uint32_t y = 0; y < H; y++) {
++      for (uint32_t x = 0; x < W; x++) {
++         p_bgra[y * W + x] = make_pixel(x, y, 0x11);
++         p_rgba[y * W + x] = make_pixel(x, y, 0x55);
++         p_dst[y * W + x]  = 0xDEADBEEFu;
++      }
++   }
++
++   /* 1. Same-format full copy: BGRA -> BGRX. */
++   transfer_to_host(ctx_id, src_bgra, 0, 0, W, H, W * 4u, 0);
++   submit_copy_region(ctx_id, dst_bgrx, 0, 0, src_bgra, 0, 0, W, H);
++   TEST_ASSERT(gr_dst->metal_gl_write_gen == 0); /* stayed on pure SHM fast path! */
++   transfer_from_host(ctx_id, dst_bgrx, 0, 0, W, H, W * 4u, 0);
++   for (uint32_t y = 0; y < H; y++) {
++      for (uint32_t x = 0; x < W; x++) {
++         TEST_ASSERT(p_dst[y * W + x] == p_bgra[y * W + x]);
++      }
++   }
++
++   /* 2. Cross-format partial sub-rect copy: RGBA -> BGRX (NEON R<->B swap + tail). */
++   const uint32_t sx = 5, sy = 3, dx = 7, dy = 4, sw = 19, sh = 11;
++   transfer_to_host(ctx_id, src_rgba, 0, 0, W, H, W * 4u, 0);
++   submit_copy_region(ctx_id, dst_bgrx, dx, dy, src_rgba, sx, sy, sw, sh);
++   TEST_ASSERT(gr_dst->metal_gl_write_gen == 0); /* pure SHM NEON swizzle path! */
++
++   /* Read back ONLY the modified sub-rect with exact guest offset. */
++   memset(p_dst, 0xCC, (size_t)W * H * 4u);
++   uint64_t sub_off = (uint64_t)dy * (W * 4u) + (uint64_t)dx * 4u;
++   transfer_from_host(ctx_id, dst_bgrx, dx, dy, sw, sh, W * 4u, sub_off);
++   for (uint32_t row = 0; row < sh; row++) {
++      for (uint32_t col = 0; col < sw; col++) {
++         uint32_t got = p_dst[(dy + row) * W + (dx + col)];
++         uint32_t exp = swap_rb(p_rgba[(sy + row) * W + (sx + col)]);
++         TEST_ASSERT(got == exp);
++      }
++   }
++
++   /* Verify untouched border pixels in dst_bgrx still hold original BGRA data. */
++   transfer_from_host(ctx_id, dst_bgrx, 0, 0, W, H, W * 4u, 0);
++   for (uint32_t y = 0; y < H; y++) {
++      for (uint32_t x = 0; x < W; x++) {
++         uint32_t exp;
++         if (x >= dx && x < dx + sw && y >= dy && y < dy + sh) {
++            exp = swap_rb(p_rgba[(sy + (y - dy)) * W + (sx + (x - dx))]);
++         } else {
++            exp = p_bgra[y * W + x];
++         }
++         TEST_ASSERT(p_dst[y * W + x] == exp);
++      }
++   }
++
++   /* 3. BGRX -> BGRA (undefined X -> meaningful alpha): must fall back to GL,
++    * never blindly copy X bytes into alpha. */
++   void *dst_bgra_buf = NULL;
++   uint32_t dst_bgra = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM, bind,
++                                     VIRGL_RESOURCE_FLAG_MAP_COHERENT, W, H,
++                                     &dst_bgra_buf, NULL);
++   struct vrend_resource *gr_dst_bgra = (struct vrend_resource *)virgl_resource_lookup(dst_bgra)->pipe_resource;
++   submit_copy_region(ctx_id, dst_bgra, 0, 0, dst_bgrx, 0, 0, W, H);
++   TEST_ASSERT(gr_dst_bgra->metal_gl_write_gen > 0);
++   destroy_3d_tex(ctx_id, dst_bgra, dst_bgra_buf);
++
++   /* 4. Bounds check on a dedicated error context (context errors latch in_error):
++    * out-of-range transfer must fail with EINVAL without touching memory. */
++   const uint32_t err_ctx = 99;
++   TEST_ASSERT(virgl_renderer_context_create_with_flags(
++                  err_ctx, 2 /* VIRGL2 */,
++                  strlen("metal-shm-err"), "metal-shm-err") == 0);
++   virgl_renderer_ctx_attach_resource(err_ctx, dst_bgrx);
++   struct virgl_box bad_box = { W - 1u, 0, 0, 4, 1, 1 };
++   TEST_ASSERT(virgl_renderer_transfer_read_iov(dst_bgrx, err_ctx, 0, W * 4u, 0,
++                                                &bad_box, 0, NULL, 0) != 0);
++   virgl_renderer_ctx_detach_resource(err_ctx, dst_bgrx);
++   virgl_renderer_context_destroy(err_ctx);
++
++   destroy_3d_tex(ctx_id, src_bgra, src_bgra_buf);
++   destroy_3d_tex(ctx_id, src_rgba, src_rgba_buf);
++   destroy_3d_tex(ctx_id, dst_bgrx, dst_bgrx_buf);
++   printf("  PASS\n");
++}
++
++/* Test (b): Overlapping src_res == dst_res self-copy handles ALL overlap
++ * directions deterministically via directional row-order + memmove without
++ * forward-memcpy aliasing corruption or GLES/TBDR feedback-loop UB. */
++static void
++test_b_overlapping_self_copy_fallback(uint32_t ctx_id)
++{
++   printf("[Test B] Overlapping src_res == dst_res self-copy (all overlap directions)...\n");
++   const uint32_t W = 64, H = 64;
++   const uint32_t bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW | VIRGL_BIND_SCANOUT;
++   void *buf = NULL;
++   uint32_t tex = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM, bind,
++                                VIRGL_RESOURCE_FLAG_MAP_COHERENT, W, H, &buf, NULL);
++   struct vrend_resource *gr = (struct vrend_resource *)virgl_resource_lookup(tex)->pipe_resource;
++   TEST_ASSERT(gr && gr->metal_shm_ptr != NULL);
++
++   uint32_t *px = (uint32_t *)buf;
++   uint32_t orig[64 * 64];
++   for (uint32_t y = 0; y < H; y++) {
++      for (uint32_t x = 0; x < W; x++) {
++         orig[y * W + x] = make_pixel(x, y, 0x33);
++      }
++   }
++
++   /* Test all 6 non-trivial overlap directions: down-right, up-left, right-same-row,
++    * left-same-row, down-left, up-right. */
++   const struct { uint32_t sx, sy, dx, dy, cw, ch; } cases[] = {
++      {  0,  0,  6,  5, 40, 40 }, /* down-right */
++      {  8,  7,  2,  1, 40, 40 }, /* up-left */
++      {  4, 10, 11, 10, 40, 20 }, /* right same-row */
++      { 12, 10,  5, 10, 40, 20 }, /* left same-row */
++      { 10,  2,  3,  9, 36, 36 }, /* down-left */
++      {  3,  9, 10,  2, 36, 36 }, /* up-right */
++   };
++   for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
++      memcpy(px, orig, sizeof(orig));
++      transfer_to_host(ctx_id, tex, 0, 0, W, H, W * 4u, 0);
++
++      submit_copy_region(ctx_id, tex, cases[c].dx, cases[c].dy,
++                         tex, cases[c].sx, cases[c].sy, cases[c].cw, cases[c].ch);
++      TEST_ASSERT(gr->metal_gl_write_gen == 0); /* deterministic SHM directional memmove */
++
++      memset(px, 0, sizeof(orig));
++      transfer_from_host(ctx_id, tex, 0, 0, W, H, W * 4u, 0);
++      for (uint32_t y = 0; y < cases[c].ch; y++) {
++         for (uint32_t x = 0; x < cases[c].cw; x++) {
++            uint32_t got = px[(cases[c].dy + y) * W + (cases[c].dx + x)];
++            uint32_t exp = orig[(cases[c].sy + y) * W + (cases[c].sx + x)];
++            TEST_ASSERT(got == exp);
++         }
++      }
++   }
++
++   destroy_3d_tex(ctx_id, tex, buf);
++   printf("  PASS\n");
++}
++
++/* Test (c): y_0_top resources fall back to GL instead of SHM COPY_REGION. */
++static void
++test_c_y0top_fallback(uint32_t ctx_id)
++{
++   printf("[Test C] y_0_top COPY_REGION GL fallback...\n");
++   const uint32_t W = 32, H = 32;
++   const uint32_t bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW | VIRGL_BIND_SCANOUT;
++   void *src_buf = NULL, *dst_buf = NULL;
++   uint32_t src = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM, bind,
++                                VIRGL_RESOURCE_FLAG_MAP_COHERENT | VIRGL_RESOURCE_Y_0_TOP,
++                                W, H, &src_buf, NULL);
++   uint32_t dst = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM, bind,
++                                VIRGL_RESOURCE_FLAG_MAP_COHERENT,
++                                W, H, &dst_buf, NULL);
++   struct vrend_resource *gr_src = (struct vrend_resource *)virgl_resource_lookup(src)->pipe_resource;
++   struct vrend_resource *gr_dst = (struct vrend_resource *)virgl_resource_lookup(dst)->pipe_resource;
++   TEST_ASSERT(gr_src->y_0_top == true && gr_dst->y_0_top == false);
++   TEST_ASSERT(gr_src->metal_shm_ptr != NULL && gr_dst->metal_shm_ptr != NULL);
++
++   uint32_t *ps = (uint32_t *)src_buf;
++   uint32_t *pd = (uint32_t *)dst_buf;
++   for (uint32_t y = 0; y < H; y++) {
++      for (uint32_t x = 0; x < W; x++) {
++         ps[y * W + x] = make_pixel(x, y, 0x77);
++         pd[y * W + x] = 0;
++      }
++   }
++   transfer_to_host(ctx_id, src, 0, 0, W, H, W * 4u, 0);
++   submit_copy_region(ctx_id, dst, 0, 0, src, 0, 0, W, H);
++   TEST_ASSERT(gr_dst->metal_gl_write_gen > 0); /* y_0_top must take GL fallback! */
++
++   /* glBlitFramebuffer in vrend_renderer_resource_copy_region uses sy1<sy2 and dy1<dy2
++    * without inverting Y between y_0_top=true and y_0_top=false, so guest row y in
++    * y_0_top src (stored at Metal row H-1-y) lands at Metal/guest row H-1-y in !y_0_top dst. */
++   transfer_from_host(ctx_id, dst, 0, 0, W, H, W * 4u, 0);
++   for (uint32_t y = 0; y < H; y++) {
++      for (uint32_t x = 0; x < W; x++) {
++         TEST_ASSERT(pd[y * W + x] == ps[(H - 1u - y) * W + x]);
++      }
++   }
++
++   /* Also verify y_0_top -> y_0_top takes GL fallback and round-trips identical guest rows. */
++   void *dst_y0_buf = NULL;
++   uint32_t dst_y0 = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM, bind,
++                                   VIRGL_RESOURCE_FLAG_MAP_COHERENT | VIRGL_RESOURCE_Y_0_TOP,
++                                   W, H, &dst_y0_buf, NULL);
++   struct vrend_resource *gr_dst_y0 = (struct vrend_resource *)virgl_resource_lookup(dst_y0)->pipe_resource;
++   submit_copy_region(ctx_id, dst_y0, 0, 0, src, 0, 0, W, H);
++   TEST_ASSERT(gr_dst_y0->metal_gl_write_gen > 0);
++   transfer_from_host(ctx_id, dst_y0, 0, 0, W, H, W * 4u, 0);
++   uint32_t *pd_y0 = (uint32_t *)dst_y0_buf;
++   for (uint32_t y = 0; y < H; y++) {
++      for (uint32_t x = 0; x < W; x++) {
++         TEST_ASSERT(pd_y0[y * W + x] == ps[y * W + x]);
++      }
++   }
++
++   destroy_3d_tex(ctx_id, dst_y0, dst_y0_buf);
++   destroy_3d_tex(ctx_id, src, src_buf);
++   destroy_3d_tex(ctx_id, dst, dst_buf);
++   printf("  PASS\n");
++}
++
++/* Test (d): GL write -> FROM_HOST (RAW flush) and GL read -> TO_HOST (WAR flush). */
++static void
++test_d_gl_hazard_ordering(uint32_t ctx_id)
++{
++   printf("[Test D] GL write -> FROM_HOST (RAW) and GL read -> TO_HOST (WAR) flush ordering...\n");
++   const uint32_t W = 32, H = 32;
++   const uint32_t bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW | VIRGL_BIND_SCANOUT;
++
++   /* Part 1: GL CLEAR into MAP_COHERENT surface -> immediate FROM_HOST readback. */
++   void *fbo_buf = NULL;
++   uint32_t fbo_tex = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM, bind,
++                                    VIRGL_RESOURCE_FLAG_MAP_COHERENT, W, H, &fbo_buf, NULL);
++   struct vrend_resource *gr_fbo = (struct vrend_resource *)virgl_resource_lookup(fbo_tex)->pipe_resource;
++   TEST_ASSERT(gr_fbo && gr_fbo->metal_shm_ptr != NULL);
++
++   /* Pre-fill with 0x11223344 via SHM TO_HOST. */
++   uint32_t *pf = (uint32_t *)fbo_buf;
++   for (uint32_t i = 0; i < W * H; i++) pf[i] = 0x11223344u;
++   transfer_to_host(ctx_id, fbo_tex, 0, 0, W, H, W * 4u, 0);
++
++   /* Create VirGL surface handle 1, bind FBO, CLEAR to (R=0x20, G=0x60, B=0xC0, A=0xFF). */
++   uint32_t surf_handle = 1;
++   uint32_t cmd_create_surf[VIRGL_OBJ_SURFACE_SIZE + 1];
++   cmd_create_surf[0] = VIRGL_CMD0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_SURFACE,
++                                   VIRGL_OBJ_SURFACE_SIZE);
++   cmd_create_surf[1] = surf_handle;
++   cmd_create_surf[2] = fbo_tex;
++   cmd_create_surf[3] = VIRGL_FORMAT_B8G8R8A8_UNORM;
++   cmd_create_surf[4] = 0;
++   cmd_create_surf[5] = 0;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_create_surf, ctx_id,
++                                         VIRGL_OBJ_SURFACE_SIZE + 1) == 0);
++
++   uint32_t cmd_set_fb[4];
++   cmd_set_fb[0] = VIRGL_CMD0(VIRGL_CCMD_SET_FRAMEBUFFER_STATE, 0, 3);
++   cmd_set_fb[1] = 1; /* nr_cbufs */
++   cmd_set_fb[2] = 0; /* zsurf */
++   cmd_set_fb[3] = surf_handle;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_set_fb, ctx_id, 4) == 0);
++
++   union { float f; uint32_t u; } cr = { .f = 32.0f / 255.0f };
++   union { float f; uint32_t u; } cg = { .f = 96.0f / 255.0f };
++   union { float f; uint32_t u; } cb = { .f = 192.0f / 255.0f };
++   union { float f; uint32_t u; } ca = { .f = 1.0f };
++   uint32_t cmd_clear[VIRGL_OBJ_CLEAR_SIZE + 1];
++   cmd_clear[0] = VIRGL_CMD0(VIRGL_CCMD_CLEAR, 0, VIRGL_OBJ_CLEAR_SIZE);
++   cmd_clear[1] = PIPE_CLEAR_COLOR0;
++   cmd_clear[2] = cr.u;
++   cmd_clear[3] = cg.u;
++   cmd_clear[4] = cb.u;
++   cmd_clear[5] = ca.u;
++   cmd_clear[6] = 0; /* depth lo */
++   cmd_clear[7] = 0; /* depth hi */
++   cmd_clear[8] = 0; /* stencil */
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_clear, ctx_id,
++                                         VIRGL_OBJ_CLEAR_SIZE + 1) == 0);
++   TEST_ASSERT(gr_fbo->metal_gl_write_gen > 0);
++
++   /* Immediate FROM_HOST without guest glFinish: must flush GL first and read cleared BGRA. */
++   memset(pf, 0, (size_t)W * H * 4u);
++   transfer_from_host(ctx_id, fbo_tex, 0, 0, W, H, W * 4u, 0);
++   for (uint32_t i = 0; i < W * H; i++) {
++      uint8_t b = (uint8_t)(pf[i] & 0xFFu);
++      uint8_t g = (uint8_t)((pf[i] >> 8) & 0xFFu);
++      uint8_t r = (uint8_t)((pf[i] >> 16) & 0xFFu);
++      uint8_t a = (uint8_t)((pf[i] >> 24) & 0xFFu);
++      TEST_ASSERT(abs((int)b - 192) <= 1);
++      TEST_ASSERT(abs((int)g - 96) <= 1);
++      TEST_ASSERT(abs((int)r - 32) <= 1);
++      TEST_ASSERT(a == 255);
++   }
++
++   /* Unbind FBO + destroy surface before freeing texture. */
++   uint32_t cmd_unbind_fb[3];
++   cmd_unbind_fb[0] = VIRGL_CMD0(VIRGL_CCMD_SET_FRAMEBUFFER_STATE, 0, 2);
++   cmd_unbind_fb[1] = 0;
++   cmd_unbind_fb[2] = 0;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_unbind_fb, ctx_id, 3) == 0);
++
++   uint32_t cmd_del_surf[2];
++   cmd_del_surf[0] = VIRGL_CMD0(VIRGL_CCMD_DESTROY_OBJECT, VIRGL_OBJECT_SURFACE, 1);
++   cmd_del_surf[1] = surf_handle;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_del_surf, ctx_id, 2) == 0);
++
++   /* Part 2: GL read (BLIT from A to non-SHM B) followed immediately by TO_HOST overwrite of A.
++    * TO_HOST must glFinish() before mutating A->metal_shm_ptr so B sees A's pre-overwrite pixels! */
++   void *a_buf = NULL, *b_buf = NULL;
++   uint32_t tex_a = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM, bind,
++                                  VIRGL_RESOURCE_FLAG_MAP_COHERENT, W, H, &a_buf, NULL);
++   /* tex_b has no MAP_COHERENT and no VIRGL_BIND_SHARED -> ANGLE GL texture -> GL copy path. */
++   uint32_t tex_b = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM,
++                                  VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
++                                  0, W, H, &b_buf, NULL);
++   struct vrend_resource *gr_a = (struct vrend_resource *)virgl_resource_lookup(tex_a)->pipe_resource;
++   struct vrend_resource *gr_b = (struct vrend_resource *)virgl_resource_lookup(tex_b)->pipe_resource;
++   TEST_ASSERT(gr_a->metal_shm_ptr != NULL && gr_b->metal_shm_ptr == NULL);
++
++   uint32_t *pa = (uint32_t *)a_buf;
++   uint32_t *pb = (uint32_t *)b_buf;
++   const uint32_t kPreColor = 0xFF1080E0u;
++   const uint32_t kPostColor = 0xFFE02010u;
++   for (uint32_t i = 0; i < W * H; i++) pa[i] = kPreColor;
++   transfer_to_host(ctx_id, tex_a, 0, 0, W, H, W * 4u, 0);
++
++   /* Repeat 16 times to catch any async GPU race if WAR glFinish() were missing. */
++   for (int iter = 0; iter < 16; iter++) {
++      uint32_t pre = (iter & 1) ? kPostColor : kPreColor;
++      uint32_t post = (iter & 1) ? kPreColor : kPostColor;
++      for (uint32_t i = 0; i < W * H; i++) pa[i] = pre;
++      transfer_to_host(ctx_id, tex_a, 0, 0, W, H, W * 4u, 0);
++
++      /* GL blit reads tex_a -> writes tex_b (asynchronously queued in ANGLE/Metal). */
++      submit_copy_region(ctx_id, tex_b, 0, 0, tex_a, 0, 0, W, H);
++      TEST_ASSERT(gr_a->metal_gl_read_gen > 0);
++
++      /* Immediately overwrite tex_a via SHM TO_HOST (must sync GL read first!). */
++      for (uint32_t i = 0; i < W * H; i++) pa[i] = post;
++      transfer_to_host(ctx_id, tex_a, 0, 0, W, H, W * 4u, 0);
++
++      /* Read tex_b back: must contain `pre`, NEVER `post`. */
++      memset(pb, 0, (size_t)W * H * 4u);
++      transfer_from_host(ctx_id, tex_b, 0, 0, W, H, W * 4u, 0);
++      for (uint32_t i = 0; i < W * H; i++) {
++         TEST_ASSERT(pb[i] == pre);
++      }
++   }
++
++   /* Part 3: Cross-context GL write (ctx1) -> force_ctx_0 / idle ctx2 FROM_HOST.
++    * Verifies ANGLE per-context CommandBuffer retirement on context switch/clear! */
++   const uint32_t ctx2 = 2;
++   TEST_ASSERT(virgl_renderer_context_create_with_flags(
++                  ctx2, 2 /* VIRGL2 */,
++                  strlen("metal-shm-ctx2"), "metal-shm-ctx2") == 0);
++   /* Match QEMU's per-command virgl_renderer_force_ctx_0() after ctx create,
++    * since vrend_renderer_create_sub_ctx calls make_current(ctx2) directly. */
++   virgl_renderer_force_ctx_0();
++   void *xctx_buf = NULL;
++   uint32_t xctx_tex = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8A8_UNORM, bind,
++                                     VIRGL_RESOURCE_FLAG_MAP_COHERENT, W, H, &xctx_buf, NULL);
++   virgl_renderer_ctx_attach_resource(ctx2, xctx_tex);
++
++   uint32_t *pxc = (uint32_t *)xctx_buf;
++   for (uint32_t i = 0; i < W * H; i++) pxc[i] = 0x55667788u;
++   transfer_to_host(ctx_id, xctx_tex, 0, 0, W, H, W * 4u, 0);
++
++   /* ctx1 GL-clears xctx_tex to (R=0x40, G=0xA0, B=0x20, A=0xFF). */
++   uint32_t xsurf = 2;
++   cmd_create_surf[1] = xsurf;
++   cmd_create_surf[2] = xctx_tex;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_create_surf, ctx_id,
++                                         VIRGL_OBJ_SURFACE_SIZE + 1) == 0);
++   cmd_set_fb[3] = xsurf;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_set_fb, ctx_id, 4) == 0);
++   cr.f = 64.0f / 255.0f;
++   cg.f = 160.0f / 255.0f;
++   cb.f = 32.0f / 255.0f;
++   ca.f = 1.0f;
++   cmd_clear[2] = cr.u;
++   cmd_clear[3] = cg.u;
++   cmd_clear[4] = cb.u;
++   cmd_clear[5] = ca.u;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_clear, ctx_id,
++                                         VIRGL_OBJ_CLEAR_SIZE + 1) == 0);
++
++   /* Simulate QEMU virtio_gpu_virgl_process_cmd forcing ctx0 before idle ctx2 readback. */
++   virgl_renderer_force_ctx_0();
++   memset(pxc, 0, (size_t)W * H * 4u);
++   transfer_from_host(ctx2, xctx_tex, 0, 0, W, H, W * 4u, 0);
++   for (uint32_t i = 0; i < W * H; i++) {
++      uint8_t b = (uint8_t)(pxc[i] & 0xFFu);
++      uint8_t g = (uint8_t)((pxc[i] >> 8) & 0xFFu);
++      uint8_t r = (uint8_t)((pxc[i] >> 16) & 0xFFu);
++      uint8_t a = (uint8_t)((pxc[i] >> 24) & 0xFFu);
++      TEST_ASSERT(abs((int)b - 32) <= 1);
++      TEST_ASSERT(abs((int)g - 160) <= 1);
++      TEST_ASSERT(abs((int)r - 64) <= 1);
++      TEST_ASSERT(a == 255);
++   }
++
++   /* Second cross-context pass WITHOUT force_ctx_0: direct ctx1 GL-clear -> ctx2 FROM_HOST. */
++   cr.f = 200.0f / 255.0f;
++   cg.f = 50.0f / 255.0f;
++   cb.f = 120.0f / 255.0f;
++   cmd_clear[2] = cr.u;
++   cmd_clear[3] = cg.u;
++   cmd_clear[4] = cb.u;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_clear, ctx_id,
++                                         VIRGL_OBJ_CLEAR_SIZE + 1) == 0);
++   memset(pxc, 0, (size_t)W * H * 4u);
++   transfer_from_host(ctx2, xctx_tex, 0, 0, W, H, W * 4u, 0);
++   for (uint32_t i = 0; i < W * H; i++) {
++      uint8_t b = (uint8_t)(pxc[i] & 0xFFu);
++      uint8_t g = (uint8_t)((pxc[i] >> 8) & 0xFFu);
++      uint8_t r = (uint8_t)((pxc[i] >> 16) & 0xFFu);
++      uint8_t a = (uint8_t)((pxc[i] >> 24) & 0xFFu);
++      TEST_ASSERT(abs((int)b - 120) <= 1);
++      TEST_ASSERT(abs((int)g - 50) <= 1);
++      TEST_ASSERT(abs((int)r - 200) <= 1);
++      TEST_ASSERT(a == 255);
++   }
++
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_unbind_fb, ctx_id, 3) == 0);
++   cmd_del_surf[1] = xsurf;
++   TEST_ASSERT(virgl_renderer_submit_cmd(cmd_del_surf, ctx_id, 2) == 0);
++   virgl_renderer_ctx_detach_resource(ctx2, xctx_tex);
++   destroy_3d_tex(ctx_id, xctx_tex, xctx_buf);
++   virgl_renderer_context_destroy(ctx2);
++
++   destroy_3d_tex(ctx_id, fbo_tex, fbo_buf);
++   destroy_3d_tex(ctx_id, tex_a, a_buf);
++   destroy_3d_tex(ctx_id, tex_b, b_buf);
++   printf("  PASS\n");
++}
++
++/* Test (e): PIPE_RESOURCE_SET_TYPE (VIRGL_RESOURCE_FD_SHM) retains linear SHM with
++ * non-zero offset + authoritative export_format + metal_shm_fd==-1 (zero double-close /
++ * fd-0 close), runs pure SHM COPY_REGION -> STAGINGSURFACE, and cleans up on error. */
++static void
++test_e_pipe_resource_set_type_and_cleanup(uint32_t ctx_id)
++{
++   printf("[Test E] PIPE_RESOURCE_SET_TYPE linear SHM import, export_format, error cleanup & fd safety...\n");
++   const uint32_t W = 29, H = 17;
++   const uint32_t stride = ((W * 4u) + 255u) & ~255u; /* 256B aligned */
++   const uint32_t offset = 256u;                      /* non-zero bufferOffset */
++   const size_t page_sz = (size_t)getpagesize();
++   const size_t raw_sz = offset + (size_t)stride * H;
++   const size_t map_sz = (raw_sz + page_sz - 1u) & ~(page_sz - 1u);
++
++   int shm_fd = os_create_anonymous_file((off_t)map_sz, "test-npt-blob");
++   TEST_ASSERT(shm_fd >= 0);
++
++   uint8_t *mapped = (uint8_t *)mmap(NULL, map_sz, PROT_READ | PROT_WRITE,
++                                     MAP_SHARED, shm_fd, 0);
++   TEST_ASSERT(mapped != MAP_FAILED);
++   memset(mapped, 0xAA, map_sz);
++   for (uint32_t y = 0; y < H; y++) {
++      uint32_t *row = (uint32_t *)(mapped + offset + (size_t)y * stride);
++      for (uint32_t x = 0; x < W; x++) {
++         row[x] = make_pixel(x, y, 0x99); /* RGBA pixels in Neptune shared texture */
++      }
++   }
++   munmap(mapped, map_sz);
++
++   /* Register as a VIRGL_RESOURCE_FD_SHM blob with authoritative export_format = R8G8B8A8_UNORM. */
++   uint32_t blob_id = g_next_res_id++;
++   int dup_fd = dup(shm_fd);
++   TEST_ASSERT(dup_fd >= 0);
++   struct virgl_resource *vres = virgl_resource_create_from_fd(
++      blob_id, VIRGL_RESOURCE_FD_SHM, dup_fd, NULL, 0, NULL,
++      VIRGL_FORMAT_R8G8B8A8_UNORM);
++   TEST_ASSERT(vres != NULL);
++   vres->map_size = map_sz;
++   virgl_renderer_ctx_attach_resource(ctx_id, blob_id);
++
++   /* Emit PIPE_RESOURCE_SET_TYPE passing B8G8R8A8 as guest guess (like KMD GenerateBltPresent). */
++   uint32_t set_type[VIRGL_PIPE_RES_SET_TYPE_SIZE(1) + 1];
++   set_type[0] = VIRGL_CMD0(VIRGL_CCMD_PIPE_RESOURCE_SET_TYPE, 0,
++                            VIRGL_PIPE_RES_SET_TYPE_SIZE(1));
++   set_type[1] = blob_id;
++   set_type[2] = VIRGL_FORMAT_B8G8R8A8_UNORM; /* guest guess; export_format must win */
++   set_type[3] = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SHARED;
++   set_type[4] = W;
++   set_type[5] = H;
++   set_type[6] = 0;
++   set_type[7] = 0xFFFFFFFFu;
++   set_type[8] = 0x00FFFFFFu;
++   set_type[9] = stride;
++   set_type[10] = offset;
++   TEST_ASSERT(virgl_renderer_submit_cmd(set_type, ctx_id,
++                                         VIRGL_PIPE_RES_SET_TYPE_SIZE(1) + 1) == 0);
++
++   struct vrend_resource *gr_blob = (struct vrend_resource *)vres->pipe_resource;
++   TEST_ASSERT(gr_blob != NULL);
++   TEST_ASSERT(gr_blob->metal_texture != NULL);
++   TEST_ASSERT(gr_blob->metal_shm_ptr != NULL);
++   TEST_ASSERT(gr_blob->metal_shm_fd == -1); /* MUST stay -1 so destroy never closes fd 0 or dup_fd! */
++   TEST_ASSERT(gr_blob->metal_format == VIRGL_FORMAT_R8G8B8A8_UNORM);
++   TEST_ASSERT(gr_blob->metal_shm_stride == stride);
++
++   /* Copy imported RGBA blob -> MAP_COHERENT BGRX STAGINGSURFACE and read back via FROM_HOST. */
++   const uint32_t bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW |
++                         VIRGL_BIND_DISPLAY_TARGET | VIRGL_BIND_SCANOUT;
++   void *stg_buf = NULL;
++   uint32_t stg_id = create_3d_tex(ctx_id, VIRGL_FORMAT_B8G8R8X8_UNORM, bind,
++                                   VIRGL_RESOURCE_FLAG_MAP_COHERENT, W, H, &stg_buf, NULL);
++   struct vrend_resource *gr_stg = (struct vrend_resource *)virgl_resource_lookup(stg_id)->pipe_resource;
++   TEST_ASSERT(gr_stg->metal_gl_write_gen == 0);
++
++   submit_copy_region(ctx_id, stg_id, 0, 0, blob_id, 0, 0, W, H);
++   TEST_ASSERT(gr_stg->metal_gl_write_gen == 0); /* pure SHM NEON R<->B swap! */
++
++   memset(stg_buf, 0, (size_t)W * H * 4u);
++   transfer_from_host(ctx_id, stg_id, 0, 0, W, H, W * 4u, 0);
++   uint32_t *ps = (uint32_t *)stg_buf;
++   for (uint32_t y = 0; y < H; y++) {
++      for (uint32_t x = 0; x < W; x++) {
++         TEST_ASSERT(ps[y * W + x] == swap_rb(make_pixel(x, y, 0x99)));
++      }
++   }
++
++   /* Tear down imported blob and verify fd 0 (stdin) and shm_fd are still intact. */
++   virgl_renderer_ctx_detach_resource(ctx_id, blob_id);
++   virgl_renderer_resource_unref(blob_id);
++   TEST_ASSERT(fcntl(0, F_GETFD) != -1);
++   TEST_ASSERT(fcntl(shm_fd, F_GETFD) != -1);
++
++   /* Failure cleanup test: invalid offset/stride exceeding map_size must fail cleanly. */
++   uint32_t bad_id = g_next_res_id++;
++   int dup_fd2 = dup(shm_fd);
++   TEST_ASSERT(dup_fd2 >= 0);
++   struct virgl_resource *bad_res = virgl_resource_create_from_fd(
++      bad_id, VIRGL_RESOURCE_FD_SHM, dup_fd2, NULL, 0, NULL,
++      VIRGL_FORMAT_B8G8R8A8_UNORM);
++   TEST_ASSERT(bad_res != NULL);
++   bad_res->map_size = map_sz;
++   virgl_renderer_ctx_attach_resource(ctx_id, bad_id);
++
++   set_type[1] = bad_id;
++   set_type[4] = 4096; /* exceeds map_sz -> virgl_egl_metal_create_texture_from_shm fails */
++   set_type[5] = 4096;
++   set_type[9] = 4096 * 4u;
++   set_type[10] = 0;
++   (void)virgl_renderer_submit_cmd(set_type, ctx_id,
++                                   VIRGL_PIPE_RES_SET_TYPE_SIZE(1) + 1);
++   TEST_ASSERT(bad_res->pipe_resource == NULL);
++   virgl_renderer_ctx_detach_resource(ctx_id, bad_id);
++   virgl_renderer_resource_unref(bad_id);
++   TEST_ASSERT(fcntl(0, F_GETFD) != -1);
++   TEST_ASSERT(fcntl(shm_fd, F_GETFD) != -1);
++
++   destroy_3d_tex(ctx_id, stg_id, stg_buf);
++   close(shm_fd);
++   printf("  PASS\n");
++}
++
++int
++main(void)
++{
++   init_egl_and_virgl();
++
++   const uint32_t ctx_id = 1;
++   TEST_ASSERT(virgl_renderer_context_create_with_flags(
++                  ctx_id, 2 /* VIRGL2 */,
++                  strlen("metal-shm-test"), "metal-shm-test") == 0);
++
++   test_a_shm_copy_and_swizzle(ctx_id);
++   test_b_overlapping_self_copy_fallback(ctx_id);
++   test_c_y0top_fallback(ctx_id);
++   test_d_gl_hazard_ordering(ctx_id);
++   test_e_pipe_resource_set_type_and_cleanup(ctx_id);
++
++   virgl_renderer_context_destroy(ctx_id);
++   virgl_renderer_cleanup(NULL);
++   eglTerminate(g_egl_dpy);
++
++   printf("ALL 5 METAL SHM REGRESSION SUITES PASSED\n");
 +   return 0;
 +}
