@@ -24,7 +24,7 @@
   },
   "d3dmetal_native": {
     "url": "https://github.com/utmapp/d3dmetal-native.git",
-    "commit": "af1ee1710711fadff41dead87960d0f1336c1047",
+    "commit": "f799d73b73c3617b0dc400c06a8aafb325d351c8",
     "branch": "main",
     "patch": "Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch"
   },

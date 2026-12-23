@@ -29,7 +29,7 @@ index 5e11eef..d9916cb 100644
  
  #define RGB(r,g,b)          ((COLORREF)(((BYTE)(r)|((WORD)((BYTE)(g))<<8))|(((DWORD)(BYTE)(b))<<16)))
 diff --git a/meson.build b/meson.build
-index b89747b..0b059d8 100644
+index fc7ddbc..38643e1 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -11,9 +11,8 @@ project('d3dmetal-native', ['c', 'cpp', 'objcpp'],
@@ -45,10 +45,10 @@ index b89747b..0b059d8 100644
  
  add_project_arguments('-std=gnu++17', '-fno-objc-arc', language: 'objcpp')
 diff --git a/src/dmn_com_hooks.cpp b/src/dmn_com_hooks.cpp
-index 0729bcd..5d42a99 100644
+index a82904d..07447b1 100644
 --- a/src/dmn_com_hooks.cpp
 +++ b/src/dmn_com_hooks.cpp
-@@ -252,7 +252,16 @@ HRESULT vend_pod_owned(Pod pod, HANDLE* out) {
+@@ -254,7 +254,16 @@ HRESULT vend_pod_owned(Pod pod, HANDLE* out) {
   * is validated by the evict-contract meson test against the vendored
   * framework, not re-probed at runtime. */
  
@@ -66,7 +66,7 @@ index 0729bcd..5d42a99 100644
  
  /* {7D3A1F7B-9C44-4A6E-8F21-5D0E6B3CA942} — private-data slot for the sentinel. */
  const GUID kDmnEvictGuid = {0x7d3a1f7b, 0x9c44, 0x4a6e,
-@@ -265,6 +274,7 @@ const char* evict_kind_name(int kind) {
+@@ -267,6 +276,7 @@ const char* evict_kind_name(int kind) {
      case EV_FENCE: return "fence";
      case EV_UNSHARED: return "unshareable";
      case EV_SPARSE: return "sparse-reserved";
@@ -74,7 +74,7 @@ index 0729bcd..5d42a99 100644
      default:       return "?";
      }
  }
-@@ -296,6 +306,13 @@ void evict_identity(void* id, int kind) {
+@@ -299,6 +309,13 @@ void evict_identity(void* id, int kind) {
      case EV_SPARSE:
          dmn_sparse_unregister(id);
          break;
@@ -88,16 +88,13 @@ index 0729bcd..5d42a99 100644
      }
      close_owned_fd(id);
      free_pod(id);
-@@ -648,6 +665,18 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CheckFeatureSupport(ID3D11Device*, D3D11_FE
+@@ -708,6 +725,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CheckFeatureSupport(ID3D11Device*, D3D11_FE
      UINT);
  HRESULT STDMETHODCALLTYPE hook_d3d11_CreateBlendState1(ID3D11Device1*,
      const D3D11_BLEND_DESC1*, ID3D11BlendState1**);
 +HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView(ID3D11Device*,
 +    ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC*,
 +    ID3D11ShaderResourceView**);
-+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(ID3D11Device*,
-+    ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC*,
-+    ID3D11UnorderedAccessView**);
 +HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView(ID3D11Device*,
 +    ID3D11Resource*, const D3D11_RENDER_TARGET_VIEW_DESC*,
 +    ID3D11RenderTargetView**);
@@ -107,10 +104,10 @@ index 0729bcd..5d42a99 100644
  HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView1(ID3D11Device3*,
      ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC1*,
      ID3D11ShaderResourceView1**);
-@@ -657,6 +686,14 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView1(ID3D11Device3*,
- HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(ID3D11Device3*,
-     ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC1*,
-     ID3D11UnorderedAccessView1**);
+@@ -720,6 +746,14 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(ID3D11Device3*,
+ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(ID3D11Device*,
+     ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC*,
+     ID3D11UnorderedAccessView**);
 +HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext(ID3D11Device*,
 +    UINT, ID3D11DeviceContext**);
 +HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDeferredContext1(ID3D11Device1*,
@@ -122,7 +119,7 @@ index 0729bcd..5d42a99 100644
  HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResource(ID3D11Device*, HANDLE, REFIID, void**);
  HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResource1(ID3D11Device1*, HANDLE, REFIID, void**);
  HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResourceByName(ID3D11Device1*, LPCWSTR, DWORD,
-@@ -666,6 +703,38 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateFence(ID3D11Device5*, UINT64, D3D11_F
+@@ -729,6 +763,38 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateFence(ID3D11Device5*, UINT64, D3D11_F
  HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedFence(ID3D11Device5*, HANDLE, REFIID, void**);
  HRESULT STDMETHODCALLTYPE hook_ctx_Signal(ID3D11DeviceContext4*, ID3D11Fence*, UINT64);
  HRESULT STDMETHODCALLTYPE hook_ctx_Wait(ID3D11DeviceContext4*, ID3D11Fence*, UINT64);
@@ -161,17 +158,17 @@ index 0729bcd..5d42a99 100644
  
  /* DXGI resource exports + keyed-mutex QI (patched per shared resource). */
  HRESULT STDMETHODCALLTYPE hook_GetSharedHandle(IDXGIResource*, HANDLE*);
-@@ -803,9 +872,17 @@ DMN_HOOK_STATE(d3d11_CheckFeatureSupport);
+@@ -873,10 +939,17 @@ DMN_HOOK_STATE(d3d11_CheckFeatureSupport);
  DMN_HOOK_STATE(d3d11_CheckMultisampleQualityLevels);
  DMN_HOOK_STATE(d3d11_CheckMultisampleQualityLevels1);
  DMN_HOOK_STATE(d3d11_CreateBlendState1);
 +DMN_HOOK_STATE(d3d11_CreateShaderResourceView);
-+DMN_HOOK_STATE(d3d11_CreateUnorderedAccessView);
 +DMN_HOOK_STATE(d3d11_CreateRenderTargetView);
 +DMN_HOOK_STATE(d3d11_CreateDepthStencilView);
  DMN_HOOK_STATE(d3d11_CreateShaderResourceView1);
  DMN_HOOK_STATE(d3d11_CreateRenderTargetView1);
  DMN_HOOK_STATE(d3d11_CreateUnorderedAccessView1);
+ DMN_HOOK_STATE(d3d11_CreateUnorderedAccessView);
 +DMN_HOOK_STATE(d3d11_CreateDeferredContext);
 +DMN_HOOK_STATE(d3d11_CreateDeferredContext1);
 +DMN_HOOK_STATE(d3d11_CreateDeferredContext2);
@@ -179,7 +176,7 @@ index 0729bcd..5d42a99 100644
  DMN_HOOK_STATE(d3d11_OpenSharedResource);
  DMN_HOOK_STATE(d3d11_OpenSharedResource1);
  DMN_HOOK_STATE(d3d11_OpenSharedResourceByName);
-@@ -813,6 +890,23 @@ DMN_HOOK_STATE(d3d11_CreateFence);
+@@ -884,6 +957,23 @@ DMN_HOOK_STATE(d3d11_CreateFence);
  DMN_HOOK_STATE(d3d11_OpenSharedFence);
  DMN_HOOK_STATE(ctx_Signal);
  DMN_HOOK_STATE(ctx_Wait);
@@ -203,7 +200,7 @@ index 0729bcd..5d42a99 100644
  DMN_HOOK_STATE(GetSharedHandle);
  DMN_HOOK_STATE(res_CreateSharedHandle);
  DMN_HOOK_STATE(res_QueryInterface);
-@@ -1023,6 +1117,7 @@ void record_texture_pod(IUnknown* tex, const dxn_shared_texture& pod,
+@@ -1094,6 +1184,7 @@ void record_texture_pod(IUnknown* tex, const dxn_shared_texture& pod,
                          bool init_kmtx) {
      void* id = dmn_com_identity(tex);
      dxn_shared_texture rec = pod;
@@ -211,7 +208,7 @@ index 0729bcd..5d42a99 100644
      rec.fd = register_owned_fd(id, pod.fd);
      {
          std::lock_guard<std::mutex> lk(g_reg_mtx);
-@@ -1240,7 +1335,7 @@ HRESULT import_texture_d3d11(ID3D11Device* dev, const dxn_shared_texture* pod,
+@@ -1311,7 +1402,7 @@ HRESULT import_texture_d3d11(ID3D11Device* dev, const dxn_shared_texture* pod,
                         ? pod->meta.bind_flags
                         : (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
      td.CPUAccessFlags = pod->meta.cpu_access_flags;
@@ -220,7 +217,7 @@ index 0729bcd..5d42a99 100644
  
      /* Initial data, pointing at the sentinel. Creating the texture with none
       * leaves D3DMetal treating it as undefined, and the first render pass that
-@@ -1505,6 +1600,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture2D(
+@@ -1576,6 +1667,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture2D(
          return E_FAIL;
      if (desc && !d3d11_format_ok(desc->Format))
          return E_INVALIDARG;
@@ -236,7 +233,7 @@ index 0729bcd..5d42a99 100644
      /* is_armed: a consumer reconstruct is mid-flight; pass straight to the
       * swizzle instead of re-detecting a producer create. */
      if (!desc || dmn_share_is_armed() || !is_shared_misc(desc->MiscFlags))
-@@ -1541,6 +1645,12 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture2D1(
+@@ -1612,6 +1712,12 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture2D1(
          return E_FAIL;
      if (desc && !d3d11_format_ok(desc->Format))
          return E_INVALIDARG;
@@ -249,7 +246,7 @@ index 0729bcd..5d42a99 100644
      if (!desc || dmn_share_is_armed() || !is_shared_misc(desc->MiscFlags))
          return orig(This, desc, init, out);
      if (!share_shape_ok(desc->MipLevels, desc->ArraySize, desc->SampleDesc.Count,
-@@ -1663,6 +1773,78 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateBlendState1(
+@@ -1798,6 +1904,54 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateBlendState1(
      return S_OK;
  }
  
@@ -273,30 +270,6 @@ index 0729bcd..5d42a99 100644
 +    if (!res)
 +        return E_INVALIDARG;
 +    auto orig = DMN_ORIG(d3d11_CreateShaderResourceView, This);
-+    return orig ? orig(This, res, desc, out) : E_FAIL;
-+}
-+
-+template <typename Desc>
-+static bool typed_buffer_uav_ok(ID3D11Resource* res, const Desc* desc) {
-+    if (!desc ||
-+        desc->ViewDimension != D3D11_UAV_DIMENSION_BUFFER ||
-+        resource_dim(res) != D3D11_RESOURCE_DIMENSION_BUFFER ||
-+        desc->Format == DXGI_FORMAT_UNKNOWN ||
-+        (desc->Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW) != 0)
-+        return true;
-+    return dmn_format_typed_buffer_uav_ok((uint32_t)desc->Format);
-+}
-+
-+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(
-+        ID3D11Device* This, ID3D11Resource* res,
-+        const D3D11_UNORDERED_ACCESS_VIEW_DESC* desc,
-+        ID3D11UnorderedAccessView** out) {
-+    if (!res || !typed_buffer_uav_ok(res, desc)) {
-+        if (out)
-+            *out = nullptr;
-+        return E_INVALIDARG;
-+    }
-+    auto orig = DMN_ORIG(d3d11_CreateUnorderedAccessView, This);
 +    return orig ? orig(This, res, desc, out) : E_FAIL;
 +}
 +
@@ -328,7 +301,7 @@ index 0729bcd..5d42a99 100644
  /* == Create*View1 repair ===================================================
   * D3DMetal answers E_NOTIMPL for the ID3D11Device3 view creates
   * (CreateShaderResourceView1 / CreateRenderTargetView1 /
-@@ -1682,6 +1864,8 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView1(
+@@ -1817,6 +1971,8 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateShaderResourceView1(
          ID3D11Device3* This, ID3D11Resource* res,
          const D3D11_SHADER_RESOURCE_VIEW_DESC1* desc1,
          ID3D11ShaderResourceView1** out) {
@@ -337,7 +310,7 @@ index 0729bcd..5d42a99 100644
      auto orig = DMN_ORIG(d3d11_CreateShaderResourceView1, This);
      if (!orig)
          return E_FAIL;
-@@ -1718,6 +1902,9 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView1(
+@@ -1853,6 +2009,9 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView1(
          ID3D11Device3* This, ID3D11Resource* res,
          const D3D11_RENDER_TARGET_VIEW_DESC1* desc1,
          ID3D11RenderTargetView1** out) {
@@ -347,11 +320,31 @@ index 0729bcd..5d42a99 100644
      auto orig = DMN_ORIG(d3d11_CreateRenderTargetView1, This);
      if (!orig)
          return E_FAIL;
-@@ -1754,6 +1941,11 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
+@@ -1906,12 +2065,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(
+         ID3D11Device* This, ID3D11Resource* res,
+         const D3D11_UNORDERED_ACCESS_VIEW_DESC* desc,
+         ID3D11UnorderedAccessView** out) {
++    if (!res || (desc && !d3d11_buffer_uav_ok(desc->ViewDimension, desc->Format,
++                                              desc->Buffer.Flags))) {
++        if (out)
++            *out = nullptr;
++        return E_INVALIDARG;
++    }
+     auto orig = DMN_ORIG(d3d11_CreateUnorderedAccessView, This);
+     if (!orig)
+         return E_FAIL;
+-    if (desc && !d3d11_buffer_uav_ok(desc->ViewDimension, desc->Format,
+-                                     desc->Buffer.Flags))
+-        return E_INVALIDARG;
+     return orig(This, res, desc, out);
+ }
+ 
+@@ -1919,12 +2081,15 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
          ID3D11Device3* This, ID3D11Resource* res,
          const D3D11_UNORDERED_ACCESS_VIEW_DESC1* desc1,
          ID3D11UnorderedAccessView1** out) {
-+    if (!res || !typed_buffer_uav_ok(res, desc1)) {
++    if (!res || (desc1 && !d3d11_buffer_uav_ok(desc1->ViewDimension, desc1->Format,
++                                               desc1->Buffer.Flags))) {
 +        if (out)
 +            *out = nullptr;
 +        return E_INVALIDARG;
@@ -359,7 +352,13 @@ index 0729bcd..5d42a99 100644
      auto orig = DMN_ORIG(d3d11_CreateUnorderedAccessView1, This);
      if (!orig)
          return E_FAIL;
-@@ -1786,6 +1978,254 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
+-    if (desc1 && !d3d11_buffer_uav_ok(desc1->ViewDimension, desc1->Format,
+-                                      desc1->Buffer.Flags))
+-        return E_INVALIDARG;
+     HRESULT hr = orig(This, res, desc1, out);
+     if (hr != E_NOTIMPL)
+         return hr;
+@@ -1954,6 +2119,254 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
      return hr;
  }
  
@@ -614,19 +613,109 @@ index 0729bcd..5d42a99 100644
  /* D3D11 shares only 2D textures (D3D11_RESOURCE_MISC_SHARED: "The only
   * resources that can be shared are 2D non-mipmapped textures"). */
  HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture1D(
-@@ -3704,6 +4144,11 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+@@ -4177,6 +4590,41 @@ bool dev_parkable(ID3D11Device* dev) {
+     return ctx->Release() <= 1; /* the device's own reference */
+ }
+ 
++} // namespace
++
++ULONG STDMETHODCALLTYPE hook_d3d11_Release(ID3D11Device* This);
++DMN_HOOK_STATE(d3d11_Release);
++
++namespace {
++/* Query IDXGIDevice1 and release it without leaking a device reference on
++ * D3DMetal 4.0b4 ARM64, where QueryInterface(IDXGIDevice1) increments the
++ * ID3D11Device refcount while IDXGIDevice1::Release only decrements the
++ * wrapper's separate counter. */
++static ULONG dev_raw_refs(ID3D11Device* dev) {
++    dev->AddRef();
++    auto orig = DMN_ORIG(d3d11_Release, dev);
++    return orig ? orig(dev) : dev->Release();
++}
++
++static void dev_release_dxgi1(ID3D11Device* dev, IDXGIDevice1* dx,
++                              ULONG dev_before) {
++    const ULONG dev_after = dev_raw_refs(dev);
++    if (dev_after == dev_before + 1 && (void*)dx != (void*)dev) {
++        dx->AddRef();
++        const ULONG dev_after_dx = dev_raw_refs(dev);
++        dx->Release();
++        if (dev_after_dx == dev_after) {
++            auto orig = DMN_ORIG(d3d11_Release, dev);
++            if (orig)
++                orig(dev);
++            else
++                dev->Release();
++            return;
++        }
++    }
++    dx->Release();
++}
++
+ DevState dev_state_of(ID3D11Device* dev) {
+     DevState st;
+     st.exception_mode = dev->GetExceptionMode();
+@@ -4191,12 +4639,13 @@ DevState dev_state_of(ID3D11Device* dev) {
+     }
+     if (ctx)
+         ctx->Release();
++    const ULONG dev_before = dev_raw_refs(dev);
+     IDXGIDevice1* dx = nullptr;
+     if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx)) &&
+         dx) {
+         st.has_latency = SUCCEEDED(dx->GetMaximumFrameLatency(&st.latency));
+         st.has_priority = SUCCEEDED(dx->GetGPUThreadPriority(&st.priority));
+-        dx->Release();
++        dev_release_dxgi1(dev, dx, dev_before);
+     }
+     return st;
+ }
+@@ -4230,8 +4679,6 @@ bool dev_reset_context(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+ }
+ } // namespace
+ 
+-ULONG STDMETHODCALLTYPE hook_d3d11_Release(ID3D11Device* This);
+-DMN_HOOK_STATE(d3d11_Release);
+ HRESULT STDMETHODCALLTYPE hook_d3d11_SetPrivateData(ID3D11Device* This,
+                                                     REFGUID guid, UINT size,
+                                                     const void* data);
+@@ -4296,14 +4743,16 @@ void dev_restore(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+         mt->Release();
+     }
+     IDXGIDevice1* dx = nullptr;
+-    if ((st.has_latency || st.has_priority) &&
+-        SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx)) &&
+-        dx) {
+-        if (st.has_latency)
+-            dx->SetMaximumFrameLatency(st.latency);
+-        if (st.has_priority)
+-            dx->SetGPUThreadPriority(st.priority);
+-        dx->Release();
++    if (st.has_latency || st.has_priority) {
++        const ULONG dev_before = dev_raw_refs(dev);
++        if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1),
++                                          (void**)&dx)) && dx) {
++            if (st.has_latency)
++                dx->SetMaximumFrameLatency(st.latency);
++            if (st.has_priority)
++                dx->SetGPUThreadPriority(st.priority);
++            dev_release_dxgi1(dev, dx, dev_before);
++        }
+     }
+ }
+ 
+@@ -4433,6 +4882,10 @@ extern "C" void dmn_hooks_after_d3d11_device(
          DMN_PATCH(d0, ID3D11Device, CreateTexture1D, d3d11_CreateTexture1D);
          DMN_PATCH(d0, ID3D11Device, CreateTexture3D, d3d11_CreateTexture3D);
          DMN_PATCH(d0, ID3D11Device, CreateBuffer, d3d11_CreateBuffer);
 +        DMN_PATCH(d0, ID3D11Device, CreateShaderResourceView, d3d11_CreateShaderResourceView);
-+        DMN_PATCH(d0, ID3D11Device, CreateUnorderedAccessView, d3d11_CreateUnorderedAccessView);
 +        DMN_PATCH(d0, ID3D11Device, CreateRenderTargetView, d3d11_CreateRenderTargetView);
 +        DMN_PATCH(d0, ID3D11Device, CreateDepthStencilView, d3d11_CreateDepthStencilView);
 +        DMN_PATCH(d0, ID3D11Device, CreateDeferredContext, d3d11_CreateDeferredContext);
-         DMN_PATCH(d0, ID3D11Device, OpenSharedResource, d3d11_OpenSharedResource);
-         /* Format capability reporting (dmn_formats.mm) — replaces D3DMetal's
-          * all-bits-or-nothing answer. */
-@@ -3711,11 +4156,12 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+         DMN_PATCH(d0, ID3D11Device, CreateVertexShader, d3d11_CreateVertexShader);
+         DMN_PATCH(d0, ID3D11Device, CreateGeometryShader, d3d11_CreateGeometryShader);
+         DMN_PATCH(d0, ID3D11Device, CreateGeometryShaderWithStreamOutput,
+@@ -4450,11 +4903,12 @@ extern "C" void dmn_hooks_after_d3d11_device(
          DMN_PATCH(d0, ID3D11Device, CheckFeatureSupport, d3d11_CheckFeatureSupport);
          DMN_PATCH(d0, ID3D11Device, CheckMultisampleQualityLevels,
                    d3d11_CheckMultisampleQualityLevels);
@@ -641,7 +730,7 @@ index 0729bcd..5d42a99 100644
              ID3D11DeviceContext4* c4 = nullptr;
              if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext4),
                                                reinterpret_cast<void**>(&c4))) && c4) {
-@@ -3730,6 +4176,7 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+@@ -4469,6 +4923,7 @@ extern "C" void dmn_hooks_after_d3d11_device(
      ID3D11Device1* d1 = nullptr;
      if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device1),
                                        reinterpret_cast<void**>(&d1))) && d1) {
@@ -649,7 +738,7 @@ index 0729bcd..5d42a99 100644
          DMN_PATCH(d1, ID3D11Device1, OpenSharedResource1, d3d11_OpenSharedResource1);
          DMN_PATCH(d1, ID3D11Device1, OpenSharedResourceByName, d3d11_OpenSharedResourceByName);
          /* Repairs a 4.0b1 CreateBlendState1 that answers S_OK with no state. */
-@@ -3739,6 +4186,7 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+@@ -4478,6 +4933,7 @@ extern "C" void dmn_hooks_after_d3d11_device(
      ID3D11Device2* d2 = nullptr;
      if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device2),
                                        reinterpret_cast<void**>(&d2))) && d2) {
@@ -657,7 +746,7 @@ index 0729bcd..5d42a99 100644
          DMN_PATCH(d2, ID3D11Device2, CheckMultisampleQualityLevels1,
                    d3d11_CheckMultisampleQualityLevels1);
          d2->Release();
-@@ -3747,6 +4195,7 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+@@ -4486,6 +4942,7 @@ extern "C" void dmn_hooks_after_d3d11_device(
      if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device3),
                                        reinterpret_cast<void**>(&d3))) && d3) {
          DMN_PATCH(d3, ID3D11Device3, CreateTexture2D1, d3d11_CreateTexture2D1);
@@ -665,70 +754,6 @@ index 0729bcd..5d42a99 100644
          /* Repairs the E_NOTIMPL ...View1 creates (D3D11.3 DDI-tier UMDs). */
          DMN_PATCH(d3, ID3D11Device3, CreateShaderResourceView1, d3d11_CreateShaderResourceView1);
          DMN_PATCH(d3, ID3D11Device3, CreateRenderTargetView1, d3d11_CreateRenderTargetView1);
-diff --git a/src/dmn_formats.h b/src/dmn_formats.h
-index 807ef9c..9676a91 100644
---- a/src/dmn_formats.h
-+++ b/src/dmn_formats.h
-@@ -83,6 +83,12 @@ bool dmn_format_support(uint32_t dxgi_format, uint32_t* out_support);
-  * UAV atomics, tiled). */
- bool dmn_format_support2(uint32_t dxgi_format, uint32_t* out_support2);
- 
-+/* True when Metal can bind `dxgi_format` as a shader-writable texture buffer
-+ * (typed buffer UAV). BGRA8Unorm is writable as a texture but only readable
-+ * as a texture buffer, so Metal API validation aborts on a writable BGRA8Unorm
-+ * texture buffer. */
-+bool dmn_format_typed_buffer_uav_ok(uint32_t dxgi_format);
-+
- /* False when the table knows Metal cannot carry `sample_count` samples of
-  * this format: the format is not multisample-renderable, or the device does
-  * not take the count.  A format the table does not describe is not its to
-diff --git a/src/dmn_formats.mm b/src/dmn_formats.mm
-index 1795a11..f2424fb 100644
---- a/src/dmn_formats.mm
-+++ b/src/dmn_formats.mm
-@@ -1146,13 +1146,25 @@ bool dmn_format_support2(uint32_t dxgi_format, uint32_t* out_support2) {
-     const uint32_t caps = caps_for(desc.pixel);
-     uint32_t support2 = 0;
- 
--    if (caps & kCapBufferRead)
-+    /* A typed UAV load reads a UAV the shader may also write: a format Metal
-+     * only reads as a texture buffer (BGRA8Unorm) has none. Metal documents no
-+     * read_write access to BGRA8Unorm textures either, and D3D lists no typed
-+     * UAV load of B8G8R8A8_UNORM. */
-+    if ((caps & (kCapBufferRead | kCapBufferWrite)) ==
-+        (kCapBufferRead | kCapBufferWrite))
-         support2 |= DMN_FMT_SUPPORT2_UAV_TYPED_LOAD;
-     if (caps & kCapBufferWrite)
-         support2 |= DMN_FMT_SUPPORT2_UAV_TYPED_STORE;
-     if (caps & kCapBufferReadWrite)
-         support2 |= DMN_FMT_SUPPORT2_UAV_TYPED_LOAD |
-                     DMN_FMT_SUPPORT2_UAV_TYPED_STORE;
-+    /* One bit for textures and buffers alike. BGRA8Unorm is writable as a
-+     * texture but only readable as a texture buffer, and D3D11 allows a typed
-+     * UAV of B8G8R8A8_UNORM (not of its X8, typeless, or sRGB variants, which
-+     * share the pixel format): without this bit, the D3D11 runtime clears
-+     * TYPED_UNORDERED_ACCESS_VIEW and refuses SRV|RTV|UAV textures of it. */
-+    if (dxgi_format == DXGI_FORMAT_B8G8R8A8_UNORM && (caps & kCapWrite))
-+        support2 |= DMN_FMT_SUPPORT2_UAV_TYPED_STORE;
-     if (caps & kCapAtomic)
-         support2 |= kAtomicBits | DMN_FMT_SUPPORT2_SHAREABLE;
-     if (caps & kCapSparse)
-@@ -1161,3 +1173,15 @@ bool dmn_format_support2(uint32_t dxgi_format, uint32_t* out_support2) {
-     *out_support2 = support2 & ~disallowed(dxgi_format).support2;
-     return true;
- }
-+
-+bool dmn_format_typed_buffer_uav_ok(uint32_t dxgi_format) {
-+    if (dxgi_format == DXGI_FORMAT_UNKNOWN)
-+        return true;
-+    DmnFormatDesc desc;
-+    if (!describe(dxgi_format, desc))
-+        return false;
-+    const uint32_t caps = caps_for(desc.pixel);
-+    return (caps & (kCapBufferWrite | kCapBufferReadWrite)) != 0 &&
-+           (disallowed(dxgi_format).support2 &
-+            DMN_FMT_SUPPORT2_UAV_TYPED_STORE) == 0;
-+}
 diff --git a/src/dmn_hook.h b/src/dmn_hook.h
 index 5c373ed..c4db168 100644
 --- a/src/dmn_hook.h
@@ -749,7 +774,7 @@ index 5c373ed..c4db168 100644
  
  /* == One hooked method ===================================================== */
 diff --git a/src/dmn_private.h b/src/dmn_private.h
-index 9564723..268c339 100644
+index 87b945d..cb6709c 100644
 --- a/src/dmn_private.h
 +++ b/src/dmn_private.h
 @@ -19,7 +19,11 @@
@@ -765,7 +790,7 @@ index 9564723..268c339 100644
  class GFXTOSInterface;
  
 diff --git a/src/dmn_share_metal.mm b/src/dmn_share_metal.mm
-index eef73fc..4fb452f 100644
+index c2e7dec..12c5cd1 100644
 --- a/src/dmn_share_metal.mm
 +++ b/src/dmn_share_metal.mm
 @@ -95,6 +95,16 @@ - (id)newBufferWithLength:(NSUInteger)len
@@ -785,7 +810,7 @@ index eef73fc..4fb452f 100644
  /* The impostor is duck-typed: it implements only the selectors D3DMetal
   * actually sends it.  MetalTools sends others.  With MTL_DEBUG_LAYER=1,
   * -[MTLDebugCommandBuffer preCommit] walks every resource in the command
-@@ -2215,6 +2225,7 @@ id swz_dev_newqdesc(id self, SEL _cmd, id desc) {
+@@ -2286,6 +2296,7 @@ void swizzle_shared_event_class(id<MTLDevice> device) {
  void swizzle_device_class(Class cls) {
      static const SwizzleJob jobs[] = {
          { @selector(newTextureWithDescriptor:), (IMP)swz_dev_newtex },
@@ -793,118 +818,6 @@ index eef73fc..4fb452f 100644
          { @selector(newBufferWithLength:options:), (IMP)swz_dev_newbuf },
          { @selector(newHeapWithDescriptor:), (IMP)swz_dev_newheap },
          { @selector(newCommandQueue), (IMP)swz_dev_newq },
-diff --git a/tests/format_caps_test.cpp b/tests/format_caps_test.cpp
-index 3d15830..909d71e 100644
---- a/tests/format_caps_test.cpp
-+++ b/tests/format_caps_test.cpp
-@@ -5,7 +5,7 @@
- // format fails against the unhooked path.  Also checks that CheckFeatureSupport
- // agrees with CheckFormatSupport (they are the same query in D3D11) and that
- // features we do not own still reach D3DMetal.
--#include <d3d11_2.h>
-+#include <d3d11_3.h>
- #include <d3d12.h>
- #include "dmn_d3d12_up.h"
- #include <cstdio>
-@@ -242,6 +242,98 @@ int main(){
-                a.OutFormatSupport2,b.OutFormatSupport2);
-     }
- 
-+    // B8G8R8A8_UNORM supports typed UAV store on textures (needed for
-+    // SRV|RTV|UAV textures) without claiming typed UAV load; its X8, typeless,
-+    // and sRGB variants allow neither. Typed buffer UAVs of B8G8R8A8_UNORM
-+    // must be rejected with E_INVALIDARG because Metal cannot write a
-+    // BGRA8Unorm texture buffer from a shader, while R8G8B8A8_UNORM and raw
-+    // R32_TYPELESS buffer UAVs still succeed.
-+    {
-+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 a={DXGI_FORMAT_B8G8R8A8_UNORM,0};
-+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 x={DXGI_FORMAT_B8G8R8X8_UNORM,0};
-+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 s={DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,0};
-+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 t={DXGI_FORMAT_B8G8R8A8_TYPELESS,0};
-+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 r={DXGI_FORMAT_R8G8B8A8_UNORM,0};
-+        dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&a,sizeof(a));
-+        dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&x,sizeof(x));
-+        dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&s,sizeof(s));
-+        dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&t,sizeof(t));
-+        dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&r,sizeof(r));
-+        expect((a.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE)!=0,
-+               "B8G8R8A8_UNORM has UAV_TYPED_STORE");
-+        expect((a.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD)==0,
-+               "B8G8R8A8_UNORM has no UAV_TYPED_LOAD");
-+        expect(((x.OutFormatSupport2|s.OutFormatSupport2|t.OutFormatSupport2)&
-+                (D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD|
-+                 D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE))==0,
-+               "B8G8R8X8/SRGB/TYPELESS have no typed UAV load/store");
-+        expect((r.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD)!=0&&
-+               (r.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE)!=0,
-+               "R8G8B8A8_UNORM has UAV_TYPED_LOAD and UAV_TYPED_STORE");
-+
-+        D3D11_TEXTURE2D_DESC td={};
-+        td.Width=16; td.Height=16; td.MipLevels=1; td.ArraySize=1;
-+        td.Format=DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count=1;
-+        td.Usage=D3D11_USAGE_DEFAULT;
-+        td.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET|
-+                     D3D11_BIND_UNORDERED_ACCESS;
-+        Com<ID3D11Texture2D> bgra_tex;
-+        Com<ID3D11UnorderedAccessView> bgra_tuav;
-+        expect(SUCCEEDED(dev->CreateTexture2D(&td,nullptr,&bgra_tex)),
-+               "B8G8R8A8_UNORM SRV|RTV|UAV texture succeeds");
-+        if(bgra_tex.ptr()){
-+            expect(SUCCEEDED(dev->CreateUnorderedAccessView(bgra_tex.ptr(),nullptr,&bgra_tuav)),
-+                   "B8G8R8A8_UNORM texture UAV succeeds");
-+        }
-+
-+        D3D11_BUFFER_DESC bd={};
-+        bd.ByteWidth=256;
-+        bd.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
-+        Com<ID3D11Buffer> buf;
-+        expect(SUCCEEDED(dev->CreateBuffer(&bd,nullptr,&buf)),
-+               "typed UAV test buffer succeeds");
-+        if(buf.ptr()){
-+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud={};
-+            ud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
-+            ud.Buffer.NumElements=64;
-+            ud.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-+            Com<ID3D11UnorderedAccessView> bad_uav;
-+            expect(dev->CreateUnorderedAccessView(buf.ptr(),&ud,&bad_uav)==E_INVALIDARG&&
-+                   !bad_uav.ptr(),
-+                   "B8G8R8A8_UNORM typed buffer UAV returns E_INVALIDARG");
-+            Com<ID3D11Device3> d3;
-+            if(SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device3),(void**)&d3))){
-+                D3D11_UNORDERED_ACCESS_VIEW_DESC1 ud1={};
-+                ud1.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
-+                ud1.Buffer.NumElements=64;
-+                ud1.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-+                Com<ID3D11UnorderedAccessView1> bad_uav1;
-+                expect(d3->CreateUnorderedAccessView1(buf.ptr(),&ud1,&bad_uav1)==E_INVALIDARG&&
-+                       !bad_uav1.ptr(),
-+                       "B8G8R8A8_UNORM typed buffer UAV1 returns E_INVALIDARG");
-+            }
-+            ud.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
-+            Com<ID3D11UnorderedAccessView> ok_uav;
-+            expect(SUCCEEDED(dev->CreateUnorderedAccessView(buf.ptr(),&ud,&ok_uav)),
-+                   "R8G8B8A8_UNORM typed buffer UAV succeeds");
-+        }
-+        D3D11_BUFFER_DESC rbd={};
-+        rbd.ByteWidth=256;
-+        rbd.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
-+        rbd.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-+        Com<ID3D11Buffer> rbuf;
-+        if(SUCCEEDED(dev->CreateBuffer(&rbd,nullptr,&rbuf))){
-+            D3D11_UNORDERED_ACCESS_VIEW_DESC rud={};
-+            rud.Format=DXGI_FORMAT_R32_TYPELESS;
-+            rud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
-+            rud.Buffer.NumElements=64;
-+            rud.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
-+            Com<ID3D11UnorderedAccessView> raw_uav;
-+            expect(SUCCEEDED(dev->CreateUnorderedAccessView(rbuf.ptr(),&rud,&raw_uav)),
-+                   "R32_TYPELESS raw buffer UAV succeeds");
-+        }
-+    }
-+
-     // A wrong-sized in-out struct is rejected, not read.
-     {
-         D3D11_FEATURE_DATA_FORMAT_SUPPORT fs={DXGI_FORMAT_R8G8B8A8_UNORM,0};
 diff --git a/tests/shadow_heap_forward_test.mm b/tests/shadow_heap_forward_test.mm
 index 58fbc53..ab363e9 100644
 --- a/tests/shadow_heap_forward_test.mm
