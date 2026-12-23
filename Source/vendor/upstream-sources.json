@@ -18,7 +18,7 @@
   },
   "dxmt": {
     "url": "https://github.com/HongyuS/dxmt.git",
-    "commit": "a974250e70719aa0dd0477905e660173a24eef51",
+    "commit": "a24c0d024f8d8c22db626da75879b8e57219d8c8",
     "branch": "neptune",
     "patch": null
   },
