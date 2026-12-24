@@ -210,6 +210,31 @@ UMD_REQUIRED_EXPORTS: frozenset[str] = frozenset((
     'OpenAdapter12',
 ))
 
+VULKAN_ICD_REQUIRED_EXPORTS: frozenset[str] = frozenset((
+    'vk_icdGetInstanceProcAddr',
+    'vk_icdNegotiateLoaderICDInterfaceVersion',
+))
+
+WGL_ICD_REQUIRED_EXPORTS: frozenset[str] = frozenset((
+    'DrvCreateContext',
+    'DrvCreateLayerContext',
+    'DrvDeleteContext',
+    'DrvDescribePixelFormat',
+    'DrvSetContext',
+    'DrvSwapBuffers',
+    'DrvValidateVersion',
+))
+
+VULKAN_LOADER_REQUIRED_EXPORTS: frozenset[str] = frozenset((
+    'vkCreateInstance',
+    'vkGetInstanceProcAddr',
+    'vkEnumerateInstanceExtensionProperties',
+))
+
+DXIL_REQUIRED_EXPORTS: frozenset[str] = frozenset((
+    'DxcCreateInstance',
+))
+
 
 @dataclass(frozen=True)
 class RoleSpec:
@@ -226,6 +251,7 @@ class RoleSpec:
     require_nonzero_checksum: bool = False
     forbid_decorated_imports: bool = False
     require_nonempty_imports: bool = False
+    allow_win10_apisets: bool = False
 
 
 ROLE_SPECS: dict[str, RoleSpec] = {
@@ -442,6 +468,120 @@ ROLE_SPECS: dict[str, RoleSpec] = {
         allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_WINDOWS_CUI,)),
         strict_os_version_always=True,
     ),
+    'vulkan_virtio': RoleSpec(
+        name='vulkan_virtio',
+        default_arch='x64',
+        allowed_dlls=frozenset((
+            'kernel32.dll',
+            'user32.dll',
+            'gdi32.dll',
+            'advapi32.dll',
+            'ole32.dll',
+            'shell32.dll',
+            'ws2_32.dll',
+            'shlwapi.dll',
+        )),
+        required_exports=VULKAN_ICD_REQUIRED_EXPORTS,
+    ),
+    'vulkan_virtio_x86': RoleSpec(
+        name='vulkan_virtio_x86',
+        default_arch='x86',
+        allowed_dlls=frozenset((
+            'kernel32.dll',
+            'user32.dll',
+            'gdi32.dll',
+            'advapi32.dll',
+            'ole32.dll',
+            'shell32.dll',
+            'ws2_32.dll',
+            'shlwapi.dll',
+        )),
+        required_exports=VULKAN_ICD_REQUIRED_EXPORTS,
+    ),
+    'libgallium_wgl': RoleSpec(
+        name='libgallium_wgl',
+        default_arch='x64',
+        allowed_dlls=frozenset((
+            'kernel32.dll',
+            'user32.dll',
+            'gdi32.dll',
+            'advapi32.dll',
+            'ole32.dll',
+            'shell32.dll',
+            'ws2_32.dll',
+            'shlwapi.dll',
+            'version.dll',
+        )),
+        required_exports=WGL_ICD_REQUIRED_EXPORTS,
+    ),
+    'libgallium_wgl_x86': RoleSpec(
+        name='libgallium_wgl_x86',
+        default_arch='x86',
+        allowed_dlls=frozenset((
+            'kernel32.dll',
+            'user32.dll',
+            'gdi32.dll',
+            'advapi32.dll',
+            'ole32.dll',
+            'shell32.dll',
+            'ws2_32.dll',
+            'shlwapi.dll',
+            'version.dll',
+        )),
+        required_exports=WGL_ICD_REQUIRED_EXPORTS,
+    ),
+    'vulkan_loader': RoleSpec(
+        name='vulkan_loader',
+        default_arch='x64',
+        allowed_dlls=frozenset((
+            'kernel32.dll',
+            'user32.dll',
+            'gdi32.dll',
+            'advapi32.dll',
+            'cfgmgr32.dll',
+            'setupapi.dll',
+            'shlwapi.dll',
+            'ntdll.dll',
+        )),
+        required_exports=VULKAN_LOADER_REQUIRED_EXPORTS,
+    ),
+    'vulkan_loader_x86': RoleSpec(
+        name='vulkan_loader_x86',
+        default_arch='x86',
+        allowed_dlls=frozenset((
+            'kernel32.dll',
+            'user32.dll',
+            'gdi32.dll',
+            'advapi32.dll',
+            'cfgmgr32.dll',
+            'setupapi.dll',
+            'shlwapi.dll',
+            'ntdll.dll',
+        )),
+        required_exports=VULKAN_LOADER_REQUIRED_EXPORTS,
+    ),
+    'dxil_win10': RoleSpec(
+        name='dxil_win10',
+        default_arch='x64',
+        allowed_dlls=frozenset(('kernel32.dll', 'ntdll.dll', 'ole32.dll', 'oleaut32.dll', 'advapi32.dll', 'rpcrt4.dll')),
+        required_exports=DXIL_REQUIRED_EXPORTS,
+        max_subsys_version=MAX_MODERN_SUBSYSTEM_VERSION,
+        max_os_version=MAX_MODERN_OS_VERSION,
+        forbidden_symbols=frozenset(),
+        target_label='Windows 10+ (DXIL Validator)',
+        allow_win10_apisets=True,
+    ),
+    'dxil_win10_x86': RoleSpec(
+        name='dxil_win10_x86',
+        default_arch='x86',
+        allowed_dlls=frozenset(('kernel32.dll', 'ntdll.dll', 'ole32.dll', 'oleaut32.dll', 'advapi32.dll', 'rpcrt4.dll')),
+        required_exports=DXIL_REQUIRED_EXPORTS,
+        max_subsys_version=MAX_MODERN_SUBSYSTEM_VERSION,
+        max_os_version=MAX_MODERN_OS_VERSION,
+        forbidden_symbols=frozenset(),
+        target_label='Windows 10+ (DXIL Validator)',
+        allow_win10_apisets=True,
+    ),
 }
 
 # Expected relative POSIX paths (lowercased) inside VirtualAeroGlassTools.iso staging dir.
@@ -451,10 +591,16 @@ ISO_STAGING_PE_MAP: dict[str, tuple[str, str]] = {
     'agent/vag-agent-x86.exe': ('vag_agent', 'x86'),
     'drivers/viogpu3d/neptune_umd.dll': ('neptune_umd', 'x64'),
     'drivers/viogpu3d/neptune_umd_x86.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/viogpu3d/vulkan_virtio.dll': ('vulkan_virtio', 'x64'),
+    'drivers/viogpu3d/vulkan_virtio_x86.dll': ('vulkan_virtio_x86', 'x86'),
+    'drivers/viogpu3d/libgallium_wgl.dll': ('libgallium_wgl', 'x64'),
+    'drivers/viogpu3d/libgallium_wgl_x86.dll': ('libgallium_wgl_x86', 'x86'),
     'drivers/viogpu3d/viogpu3d.sys': ('viogpu3d_sys', 'x64'),
     'drivers/viogpu3d/vgpusrv.exe': ('vgpusrv', 'x64'),
     'drivers/viogpu3d/viogpuap.exe': ('viogpuap', 'x64'),
     'drivers/viogpu3d-x86/neptune_umd.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/viogpu3d-x86/vulkan_virtio.dll': ('vulkan_virtio_x86', 'x86'),
+    'drivers/viogpu3d-x86/libgallium_wgl.dll': ('libgallium_wgl_x86', 'x86'),
     'drivers/viogpu3d-x86/viogpu3d.sys': ('viogpu3d_sys', 'x86'),
     'drivers/viogpu3d-x86/vgpusrv.exe': ('vgpusrv', 'x86'),
     'drivers/viogpu3d-x86/viogpuap.exe': ('viogpuap', 'x86'),
@@ -471,23 +617,41 @@ ISO_STAGING_PE_MAP: dict[str, tuple[str, str]] = {
     # Win8.0/8.1 WDDM 1.2/1.3 track
     'drivers/wddm-win8-x64/neptune_umd.dll': ('neptune_umd', 'x64'),
     'drivers/wddm-win8-x64/neptune_umd_x86.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/wddm-win8-x64/vulkan_virtio.dll': ('vulkan_virtio', 'x64'),
+    'drivers/wddm-win8-x64/vulkan_virtio_x86.dll': ('vulkan_virtio_x86', 'x86'),
+    'drivers/wddm-win8-x64/libgallium_wgl.dll': ('libgallium_wgl', 'x64'),
+    'drivers/wddm-win8-x64/libgallium_wgl_x86.dll': ('libgallium_wgl_x86', 'x86'),
     'drivers/wddm-win8-x64/viogpu3d.sys': ('viogpu3d_win8_sys', 'x64'),
     'drivers/wddm-win8-x64/vgpusrv.exe': ('vgpusrv', 'x64'),
     'drivers/wddm-win8-x64/viogpuap.exe': ('viogpuap', 'x64'),
     'drivers/wddm-win8-x86/neptune_umd.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/wddm-win8-x86/vulkan_virtio.dll': ('vulkan_virtio_x86', 'x86'),
+    'drivers/wddm-win8-x86/libgallium_wgl.dll': ('libgallium_wgl_x86', 'x86'),
     'drivers/wddm-win8-x86/viogpu3d.sys': ('viogpu3d_win8_sys', 'x86'),
     'drivers/wddm-win8-x86/vgpusrv.exe': ('vgpusrv', 'x86'),
     'drivers/wddm-win8-x86/viogpuap.exe': ('viogpuap', 'x86'),
     # Modern Win10+ WDDM 2.0/2.2 track
     'drivers/wddm-modern-x64/neptune_umd.dll': ('neptune_umd', 'x64'),
     'drivers/wddm-modern-x64/neptune_umd_x86.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/wddm-modern-x64/vulkan_virtio.dll': ('vulkan_virtio', 'x64'),
+    'drivers/wddm-modern-x64/vulkan_virtio_x86.dll': ('vulkan_virtio_x86', 'x86'),
+    'drivers/wddm-modern-x64/libgallium_wgl.dll': ('libgallium_wgl', 'x64'),
+    'drivers/wddm-modern-x64/libgallium_wgl_x86.dll': ('libgallium_wgl_x86', 'x86'),
+    'drivers/wddm-modern-x64/dxil.dll': ('dxil_win10', 'x64'),
+    'drivers/wddm-modern-x64/dxil_x86.dll': ('dxil_win10_x86', 'x86'),
     'drivers/wddm-modern-x64/viogpu3d.sys': ('viogpu3d_modern_sys', 'x64'),
     'drivers/wddm-modern-x64/vgpusrv.exe': ('vgpusrv', 'x64'),
     'drivers/wddm-modern-x64/viogpuap.exe': ('viogpuap', 'x64'),
     'drivers/wddm-modern-x86/neptune_umd.dll': ('neptune_umd_x86', 'x86'),
+    'drivers/wddm-modern-x86/vulkan_virtio.dll': ('vulkan_virtio_x86', 'x86'),
+    'drivers/wddm-modern-x86/libgallium_wgl.dll': ('libgallium_wgl_x86', 'x86'),
+    'drivers/wddm-modern-x86/dxil.dll': ('dxil_win10_x86', 'x86'),
     'drivers/wddm-modern-x86/viogpu3d.sys': ('viogpu3d_modern_sys', 'x86'),
     'drivers/wddm-modern-x86/vgpusrv.exe': ('vgpusrv', 'x86'),
     'drivers/wddm-modern-x86/viogpuap.exe': ('viogpuap', 'x86'),
+    # Bundled Khronos Vulkan Loader (Win7 SP1+ x64 & x86)
+    'redist/vulkan/x64/vulkan-1.dll': ('vulkan_loader', 'x64'),
+    'redist/vulkan/x86/vulkan-1.dll': ('vulkan_loader_x86', 'x86'),
     # Windows XP SP3 x86 2D XDDM miniport track
     'drivers/xp-x86/vagvbe.sys': ('vagvbe_xp_sys', 'x86'),
     # VirtIO-FS kernel driver (KMDF 1.9, Win7 SP1 & Modern Win8-11) & user-mode service
@@ -908,6 +1072,12 @@ def validate_pe_file(
     for table_kind, table in (('import', pe.imports), ('delay-load import', pe.delay_imports)):
         for dll_name, symbols in table.items():
             dll_lower = dll_name.lower()
+            if spec.allow_win10_apisets and (
+                dll_lower.startswith('api-ms-win-') or
+                dll_lower.startswith('ext-ms-win-') or
+                dll_lower.startswith('ucrtbase')
+            ):
+                continue
             bad_prefix = _matched_forbidden_prefix(dll_lower)
             if bad_prefix is not None:
                 violations.append(

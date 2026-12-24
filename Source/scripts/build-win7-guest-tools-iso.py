@@ -39,6 +39,24 @@ REQUIRED_DRIVER_FILES_X86 = (
     'viogpuap.exe',
 )
 
+OPTIONAL_GRAPHICS_ICD_FILES_X64 = (
+    'vulkan_virtio.dll',
+    'vulkan_virtio_x86.dll',
+    'virtio_icd.json',
+    'virtio_icd_x86.json',
+    'libgallium_wgl.dll',
+    'libgallium_wgl_x86.dll',
+    'dxil.dll',
+    'dxil_x86.dll',
+)
+
+OPTIONAL_GRAPHICS_ICD_FILES_X86 = (
+    'vulkan_virtio.dll',
+    'virtio_icd.json',
+    'libgallium_wgl.dll',
+    'dxil.dll',
+)
+
 REQUIRED_DRIVER_FILES_XP_X86 = (
     'vagvbe.sys',
     'viogpu_xp.inf',
@@ -195,6 +213,18 @@ def load_build_manifest(manifest_path: Path) -> dict[str, object]:
             'sha256': str(winfsp_obj.get('sha256') or '').strip().lower(),
         }
 
+    resolved_vulkan_loader: dict[str, Path] = {}
+    vk_loader_obj = raw.get('vulkan_loader')
+    if vk_loader_obj is not None:
+        if not isinstance(vk_loader_obj, dict):
+            raise ValueError(f'Build manifest "vulkan_loader" must be a JSON object: {mpath}')
+        for key in ('x64', 'x86'):
+            if key in vk_loader_obj:
+                p = _resolve_manifest_rel_path(base_dir, vk_loader_obj[key], f'vulkan_loader.{key}')
+                if not p.is_file():
+                    raise FileNotFoundError(f'Build manifest vulkan_loader.{key} file not found: {p}')
+                resolved_vulkan_loader[key] = p
+
     return {
         'raw': raw,
         'base_dir': base_dir,
@@ -203,6 +233,7 @@ def load_build_manifest(manifest_path: Path) -> dict[str, object]:
         'viofs': resolved_viofs,
         'virtiofs': resolved_virtiofs,
         'winfsp': resolved_winfsp,
+        'vulkan_loader': resolved_vulkan_loader,
         'driver_cert_thumbprint': str(raw.get('driver_cert_thumbprint') or '').strip().upper(),
         'driver_cert_mode': str(raw.get('driver_cert_mode') or '').strip(),
     }
@@ -525,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest_viofs: dict[str, Path] = manifest['viofs'] if manifest is not None else {}  # type: ignore[assignment]
     manifest_virtiofs: dict[str, Path] = manifest['virtiofs'] if manifest is not None else {}  # type: ignore[assignment]
     manifest_winfsp: dict[str, object] | None = manifest['winfsp'] if manifest is not None else None  # type: ignore[assignment]
+    manifest_vulkan_loader: dict[str, Path] = manifest.get('vulkan_loader', {}) if manifest is not None else {}  # type: ignore[assignment]
 
     # When neither --build-manifest nor explicit --drivers is supplied, auto-discover
     # all available tracks from Source/Build/Win7-Drivers/. When --drivers IS supplied
@@ -646,6 +678,21 @@ def main(argv: list[str] | None = None) -> int:
             winfsp_msi_path, winfsp_spec['sha256'], manifest_sha256=manifest_sha
         )
 
+    vulkan_loader_x64: Path | None = None
+    vulkan_loader_x86: Path | None = None
+    if 'x64' in manifest_vulkan_loader:
+        vulkan_loader_x64 = manifest_vulkan_loader['x64']
+    elif auto_discover_siblings:
+        cand = win7_dir / 'vulkan-loader/x64/vulkan-1.dll'
+        if cand.is_file():
+            vulkan_loader_x64 = cand.resolve()
+    if 'x86' in manifest_vulkan_loader:
+        vulkan_loader_x86 = manifest_vulkan_loader['x86']
+    elif auto_discover_siblings:
+        cand = win7_dir / 'vulkan-loader/x86/vulkan-1.dll'
+        if cand.is_file():
+            vulkan_loader_x86 = cand.resolve()
+
     if args.agent is not None:
         agent_exe = args.agent.resolve()
     elif 'x64' in manifest_agent:
@@ -732,10 +779,16 @@ def main(argv: list[str] | None = None) -> int:
 
         for name in REQUIRED_DRIVER_FILES:
             shutil.copy2(driver_dir / name, stage / 'drivers/viogpu3d' / name)
+        for name in OPTIONAL_GRAPHICS_ICD_FILES_X64:
+            if (driver_dir / name).is_file():
+                shutil.copy2(driver_dir / name, stage / 'drivers/viogpu3d' / name)
 
         if driver_dir_x86 is not None:
             for name in REQUIRED_DRIVER_FILES_X86:
                 shutil.copy2(driver_dir_x86 / name, stage / 'drivers/viogpu3d-x86' / name)
+            for name in OPTIONAL_GRAPHICS_ICD_FILES_X86:
+                if (driver_dir_x86 / name).is_file():
+                    shutil.copy2(driver_dir_x86 / name, stage / 'drivers/viogpu3d-x86' / name)
 
         if driver_dir_vista is not None:
             for name in REQUIRED_DRIVER_FILES:
@@ -748,18 +801,30 @@ def main(argv: list[str] | None = None) -> int:
         if driver_dir_win8 is not None:
             for name in REQUIRED_DRIVER_FILES:
                 shutil.copy2(driver_dir_win8 / name, stage / 'drivers/wddm-win8-x64' / name)
+            for name in OPTIONAL_GRAPHICS_ICD_FILES_X64:
+                if (driver_dir_win8 / name).is_file():
+                    shutil.copy2(driver_dir_win8 / name, stage / 'drivers/wddm-win8-x64' / name)
 
         if driver_dir_win8_x86 is not None:
             for name in REQUIRED_DRIVER_FILES_X86:
                 shutil.copy2(driver_dir_win8_x86 / name, stage / 'drivers/wddm-win8-x86' / name)
+            for name in OPTIONAL_GRAPHICS_ICD_FILES_X86:
+                if (driver_dir_win8_x86 / name).is_file():
+                    shutil.copy2(driver_dir_win8_x86 / name, stage / 'drivers/wddm-win8-x86' / name)
 
         if driver_dir_modern is not None:
             for name in REQUIRED_DRIVER_FILES:
                 shutil.copy2(driver_dir_modern / name, stage / 'drivers/wddm-modern-x64' / name)
+            for name in OPTIONAL_GRAPHICS_ICD_FILES_X64:
+                if (driver_dir_modern / name).is_file():
+                    shutil.copy2(driver_dir_modern / name, stage / 'drivers/wddm-modern-x64' / name)
 
         if driver_dir_modern_x86 is not None:
             for name in REQUIRED_DRIVER_FILES_X86:
                 shutil.copy2(driver_dir_modern_x86 / name, stage / 'drivers/wddm-modern-x86' / name)
+            for name in OPTIONAL_GRAPHICS_ICD_FILES_X86:
+                if (driver_dir_modern_x86 / name).is_file():
+                    shutil.copy2(driver_dir_modern_x86 / name, stage / 'drivers/wddm-modern-x86' / name)
 
         if driver_dir_xp_x86 is not None:
             for entry in sorted(driver_dir_xp_x86.iterdir()):
@@ -787,6 +852,13 @@ def main(argv: list[str] | None = None) -> int:
         if winfsp_msi_path is not None and winfsp_spec is not None:
             (stage / 'redist').mkdir(parents=True, exist_ok=True)
             shutil.copy2(winfsp_msi_path, stage / 'redist' / winfsp_spec['filename'])
+
+        if vulkan_loader_x64 is not None:
+            (stage / 'redist/vulkan/x64').mkdir(parents=True, exist_ok=True)
+            shutil.copy2(vulkan_loader_x64, stage / 'redist/vulkan/x64/vulkan-1.dll')
+        if vulkan_loader_x86 is not None:
+            (stage / 'redist/vulkan/x86').mkdir(parents=True, exist_ok=True)
+            shutil.copy2(vulkan_loader_x86, stage / 'redist/vulkan/x86/vulkan-1.dll')
 
         shutil.copy2(agent_exe, stage / 'agent/vag-agent.exe')
         if agent_exe_x86 is not None:

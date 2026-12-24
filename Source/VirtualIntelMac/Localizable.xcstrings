@@ -27810,6 +27810,24 @@
         }
       }
     },
+    "settings.directx-backend.hint-ready-dx12" : {
+      "comment" : "VIMMachineSettings.m: Apple D3DMetal ready hint on Windows 10/11",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@ ready (DirectX 9–12)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "D3DMetal %@已就绪（DirectX 9–12）。"
+          }
+        }
+      }
+    },
     "settings.directx-backend.label" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -27884,13 +27902,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose the DirectX 9–11 graphics backend. Apple D3DMetal requires macOS 27+."
+            "value" : "Choose the DirectX graphics backend. Apple D3DMetal requires macOS 27+."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择DirectX 9–11图形后端。Apple D3DMetal需要macOS 27+。"
+            "value" : "选择DirectX图形后端。Apple D3DMetal需要macOS 27+。"
           }
         }
       }
@@ -31334,19 +31352,19 @@
       }
     },
     "settings.graphics.windows-auto-scaling" : {
-      "comment" : "VIMMachineSettings.m: Automatically adjust user interface size in Windows",
+      "comment" : "VIMMachineSettings.m: Automatically adjust Windows interface size",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Automatically adjust user interface size in Windows"
+            "value" : "Automatically adjust Windows interface size"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在Windows中自动调整界面大小"
+            "value" : "自动调整Windows界面大小"
           }
         }
       }
@@ -31376,13 +31394,67 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Display changes apply immediately; DirectX Backend and Video Memory apply after restart."
+            "value" : "Display changes apply immediately; 3D Graphics changes apply after restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "显示更改即时生效，DirectX后端与显存更改需重启生效。"
+            "value" : "显示更改即时生效，3D图形更改需重启生效。"
+          }
+        }
+      }
+    },
+    "settings.graphics.windows-footer-display-only" : {
+      "comment" : "VIMMachineSettings.m: Windows Graphics footer when 3D controls are omitted",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Display changes apply immediately."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示更改即时生效。"
+          }
+        }
+      }
+    },
+    "settings.graphics.section-display" : {
+      "comment" : "VIMMachineSettings.m: Windows Graphics Display section header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Display"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示"
+          }
+        }
+      }
+    },
+    "settings.graphics.section-3d" : {
+      "comment" : "VIMMachineSettings.m: Windows Graphics 3D Graphics section header",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "3D Graphics"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "3D图形"
           }
         }
       }

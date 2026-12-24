@@ -214,10 +214,22 @@ def verify_portability(app: Path) -> None:
         'libdxilconv.dylib',
         'libdxccontainer.dylib',
     )
+    # macOS 26+ policy: bundle KosmicKrisp Vulkan ICD only; never bundle MoltenVK.
+    forbidden_vulkan_names = {
+        'libmoltenvk.dylib',
+        'moltenvk.framework',
+        'moltenvk',
+    }
+    forbidden_vulkan_deps = (
+        'MoltenVK.framework',
+        'libMoltenVK.dylib',
+    )
     magics = (b'\xca\xfe\xba\xbe', b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe')
     for path in sorted(app.rglob('*')):
         if path.name.lower() in forbidden_apple_names:
             raise RuntimeError(f'Forbidden Apple proprietary D3DMetal file inside app bundle: {path}')
+        if path.name.lower() in forbidden_vulkan_names:
+            raise RuntimeError(f'Forbidden MoltenVK file inside app bundle (KosmicKrisp-only policy): {path}')
         if not path.is_file() or path.is_symlink():
             continue
         with path.open('rb') as f:
@@ -228,6 +240,8 @@ def verify_portability(app: Path) -> None:
                 raise RuntimeError(f'Unrelocated external dependency in {path}: {dep}')
             if any(bad in dep for bad in forbidden_apple_deps):
                 raise RuntimeError(f'Forbidden Apple D3DMetal dependency linked in {path}: {dep}')
+            if any(bad in dep for bad in forbidden_vulkan_deps):
+                raise RuntimeError(f'Forbidden MoltenVK dependency linked in {path}: {dep}')
         for rp in otool_rpaths(path):
             if any(bad in rp for bad in forbidden):
                 raise RuntimeError(f'External LC_RPATH in {path}: {rp}')
@@ -378,6 +392,24 @@ def main() -> int:
         copied_libs[lib.name] = dst
         queue.append(dst)
 
+    kosmickrisp_lib = gpu_build / 'lib/libvulkan_kosmickrisp.dylib'
+    if kosmickrisp_lib.is_file():
+        dst = rt_lib / kosmickrisp_lib.name
+        shutil.copy2(kosmickrisp_lib.resolve(), dst)
+        copied_libs[kosmickrisp_lib.name] = dst
+        queue.append(dst)
+        mesa_license = source / 'vendor/licenses/Mesa-LICENSE.txt'
+        if not mesa_license.is_file():
+            raise FileNotFoundError(f'Missing Mesa license notice required for KosmicKrisp bundling: {mesa_license}')
+        rt_licenses = runtime / 'licenses'
+        rt_licenses.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(mesa_license, rt_licenses / 'Mesa-LICENSE.txt')
+    else:
+        print(
+            f'Note: {kosmickrisp_lib} not present; packaging app without bundled KosmicKrisp Vulkan ICD.',
+            flush=True,
+        )
+
     search_dirs = [gpu_build / 'lib', angle_lib]
     for bin_path in (
         rt_bin / 'qemu-system-x86_64',
@@ -395,6 +427,17 @@ def main() -> int:
     while queue:
         lib_path = queue.popleft()
         relocate_macho(lib_path, rt_lib, True, search_dirs, copied_libs, queue)
+
+    # Verify bundled KosmicKrisp ICD links strictly against macOS system libraries only.
+    bundled_kk = rt_lib / 'libvulkan_kosmickrisp.dylib'
+    if bundled_kk.is_file():
+        for dep in otool_deps(bundled_kk):
+            if Path(dep).name == 'libvulkan_kosmickrisp.dylib' and dep.startswith('@rpath/'):
+                continue
+            if not is_system_dep(dep):
+                raise RuntimeError(
+                    f'Bundled KosmicKrisp dylib has unexpected non-system dependency: {dep}'
+                )
 
     # Compatibility symlinks for dlopen unversioned names
     for link_name, target_name in (('libvirglrenderer.dylib', 'libvirglrenderer.1.dylib'),

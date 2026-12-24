@@ -262,6 +262,81 @@ def build_vtpm(libtpms_dir: Path, swtpm_dir: Path, gpu_build: Path, brew_prefix:
         dst_swtpm.chmod(0o755)
 
 
+def detect_kosmickrisp_dylib(explicit_sdk: Path | None, preferred_version: str | None = None) -> Path | None:
+    """Locate libvulkan_kosmickrisp.dylib from an explicit Vulkan SDK, env var, or standard install."""
+    def probe_root(root: Path) -> Path | None:
+        if root.is_file() and root.name == 'libvulkan_kosmickrisp.dylib':
+            return root.resolve()
+        for rel in ('lib/libvulkan_kosmickrisp.dylib', 'macOS/lib/libvulkan_kosmickrisp.dylib'):
+            cand = root / rel
+            if cand.is_file():
+                return cand.resolve()
+        return None
+
+    if explicit_sdk is not None:
+        found = probe_root(explicit_sdk.expanduser())
+        if not found:
+            raise FileNotFoundError(
+                f'libvulkan_kosmickrisp.dylib not found under explicit --vulkan-sdk path: {explicit_sdk}'
+            )
+        return found
+
+    for env_key in ('VULKAN_SDK', 'VAG_VULKAN_SDK'):
+        env_val = os.environ.get(env_key, '').strip()
+        if not env_val:
+            continue
+        found = probe_root(Path(env_val).expanduser())
+        if found:
+            return found
+
+    sdk_base = Path.home() / 'VulkanSDK'
+    if sdk_base.is_dir():
+        if preferred_version:
+            found = probe_root(sdk_base / preferred_version)
+            if found:
+                return found
+        version_dirs = sorted(
+            (p for p in sdk_base.iterdir() if p.is_dir()),
+            key=lambda p: tuple(int(part) if part.isdigit() else 0 for part in p.name.split('.')),
+            reverse=True,
+        )
+        for vdir in version_dirs:
+            found = probe_root(vdir)
+            if found:
+                return found
+
+    usr_local = Path('/usr/local/lib/libvulkan_kosmickrisp.dylib')
+    if usr_local.is_file():
+        return usr_local.resolve()
+
+    return None
+
+
+def stage_kosmickrisp(src_dylib: Path, gpu_build: Path) -> Path:
+    """Stage libvulkan_kosmickrisp.dylib into gpu_build/lib after verifying zero non-system deps."""
+    otool_out = subprocess.check_output(['otool', '-L', str(src_dylib)], text=True)
+    for dep_line in otool_out.splitlines()[1:]:
+        dep = dep_line.strip().split(' (', 1)[0]
+        if not dep:
+            continue
+        if 'moltenvk' in dep.lower():
+            raise RuntimeError(f'Forbidden MoltenVK dependency in KosmicKrisp dylib {src_dylib}: {dep}')
+        if Path(dep).name == 'libvulkan_kosmickrisp.dylib':
+            continue
+        if not dep.startswith(('/System/Library/', '/usr/lib/')):
+            raise RuntimeError(
+                f'Unexpected non-system dependency in KosmicKrisp dylib {src_dylib}: {dep}'
+            )
+
+    dst_lib = gpu_build / 'lib'
+    dst_lib.mkdir(parents=True, exist_ok=True)
+    dst = dst_lib / 'libvulkan_kosmickrisp.dylib'
+    shutil.copy2(src_dylib.resolve(), dst)
+    dst.chmod(0o755)
+    print(f'Staged KosmicKrisp Vulkan ICD: {src_dylib} -> {dst}', flush=True)
+    return dst
+
+
 def gpu_outputs_ready(gpu_build: Path, angle_include: Path) -> bool:
     required = [
         gpu_build / 'ANGLE.xcarchive/Products/usr/local/lib/libEGL.dylib',
@@ -392,8 +467,10 @@ def main() -> int:
                         help='HybridHypervisor build output directory')
     parser.add_argument('--llvm-prefix', type=Path,
                         help='Path to Homebrew llvm@15 prefix (auto-detected if omitted)')
+    parser.add_argument('--vulkan-sdk', type=Path,
+                        help='Path to LunarG Vulkan SDK root or libvulkan_kosmickrisp.dylib (falls back to VULKAN_SDK / ~/VulkanSDK)')
     parser.add_argument('--component',
-                        choices=('all', 'gpu', 'angle', 'libepoxy', 'dxmt', 'd3dmetal', 'virglrenderer', 'vtpm', 'hybrid', 'qemu'),
+                        choices=('all', 'gpu', 'angle', 'libepoxy', 'dxmt', 'd3dmetal', 'virglrenderer', 'kosmickrisp', 'vtpm', 'hybrid', 'qemu'),
                         default='all',
                         help='Build only a specific component or the full runtime')
     parser.add_argument('--skip-fetch', action='store_true',
@@ -416,6 +493,7 @@ def main() -> int:
     want_dxmt = want_gpu or comp == 'dxmt'
     want_d3dmetal = want_gpu or comp == 'd3dmetal'
     want_virgl = want_gpu or comp == 'virglrenderer'
+    want_kosmickrisp = want_gpu or comp in ('virglrenderer', 'kosmickrisp')
     want_vtpm = comp in ('all', 'vtpm')
     want_hybrid = comp in ('all', 'hybrid')
     want_qemu = comp in ('all', 'qemu')
@@ -484,7 +562,7 @@ def main() -> int:
             [
                 '-Dbuildtype=release',
                 f'-Dc_args=-I{angle_include} -I{gpu_build / "include"} -Wno-gnu-zero-variadic-macro-arguments',
-                '-Dvenus=false',
+                '-Dvenus=true',
                 '-Dneptune=true',
                 '-Drender-server-worker=process',
                 '-Dcheck-gl-errors=false',
@@ -494,6 +572,18 @@ def main() -> int:
             ],
             env=ensure_pyyaml_env(src_dir),
         )
+
+    if want_kosmickrisp and (args.vulkan_sdk is not None or not (gpu_build / 'lib/libvulkan_kosmickrisp.dylib').is_file() or comp in ('virglrenderer', 'kosmickrisp')):
+        kk_spec = manifest.get('kosmickrisp_sdk') or {}
+        kk_dylib = detect_kosmickrisp_dylib(args.vulkan_sdk, kk_spec.get('version'))
+        if kk_dylib is not None:
+            stage_kosmickrisp(kk_dylib, gpu_build)
+        else:
+            print(
+                'Note: Vulkan SDK / libvulkan_kosmickrisp.dylib not found; skipping KosmicKrisp staging '
+                '(pass --vulkan-sdk or set VULKAN_SDK to bundle Vulkan 1.4 / Venus support).',
+                flush=True,
+            )
 
     if want_vtpm:
         libtpms_dir = ensure_repo('libtpms', manifest['libtpms'], src_dir, repo_root, args.skip_fetch)

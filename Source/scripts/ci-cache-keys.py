@@ -16,6 +16,7 @@ GPU_MANIFEST_KEYS = (
     "dxmt",
     "d3dmetal_native",
     "virglrenderer",
+    "kosmickrisp_sdk",
     "zydis",
 )
 VTPM_MANIFEST_KEYS = ("libtpms", "swtpm")
@@ -29,6 +30,8 @@ GPU_RUNTIME_FUNCS = (
     "build_angle",
     "ensure_pyyaml_env",
     "meson_build_install",
+    "detect_kosmickrisp_dylib",
+    "stage_kosmickrisp",
 )
 GPU_MAIN_IF_VARS = (
     "want_angle",

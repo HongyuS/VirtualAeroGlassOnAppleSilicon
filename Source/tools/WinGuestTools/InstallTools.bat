@@ -407,6 +407,10 @@ if not "%VERIFY_RC%"=="0" if not "%VERIFY_RC%"=="2" (
 >> "%INSTALL_LOG%" echo [OK] Verified viogpu3d driver installation ^(pnputil exit code %PNPRC%, verify exit code %VERIFY_RC%^)
 
 if defined VIOFS_INF if exist "%VIOFS_INF%" call :install_viofs_driver "%VIOFS_INF%" "%ARCH%"
+set "CAN_INSTALL_VULKAN=0"
+if %WIN_MAJOR_DEC% GTR 6 set "CAN_INSTALL_VULKAN=1"
+if %WIN_MAJOR_DEC% EQU 6 if %WIN_MINOR_DEC% GEQ 1 set "CAN_INSTALL_VULKAN=1"
+if "%CAN_INSTALL_VULKAN%"=="1" call :install_vulkan_loader "%ARCH%"
 goto :after_driver_steps
 
 :skip_driver_steps
@@ -833,6 +837,79 @@ if "%VF_NEED_REBOOT%"=="1" (
     endlocal & set "NEEDS_REBOOT=1" & exit /b 0
 )
 endlocal & exit /b 0
+
+:install_vulkan_loader
+setlocal
+set "VKL_ARCH=%~1"
+if /I "%VKL_ARCH%"=="x64" (
+    call :install_versioned_dll "%ROOT%redist\vulkan\x64\vulkan-1.dll" "%SYSNATIVE%\vulkan-1.dll" "Vulkan Loader x64"
+    if exist "%SystemRoot%\SysWOW64\kernel32.dll" (
+        call :install_versioned_dll "%ROOT%redist\vulkan\x86\vulkan-1.dll" "%SystemRoot%\SysWOW64\vulkan-1.dll" "Vulkan Loader x86 WoW64"
+    )
+) else (
+    call :install_versioned_dll "%ROOT%redist\vulkan\x86\vulkan-1.dll" "%SYSNATIVE%\vulkan-1.dll" "Vulkan Loader x86"
+)
+endlocal & exit /b 0
+
+:install_versioned_dll
+setlocal
+set "IVD_SRC=%~1"
+set "IVD_DST=%~2"
+set "IVD_LABEL=%~3"
+if not exist "%IVD_SRC%" endlocal & exit /b 0
+set "IVD_SHOULD_COPY=1"
+if not exist "%IVD_DST%" goto :ivd_copy_check
+set "IVD_SF=%TEMP%\vag_ver_src_%RANDOM%_%RANDOM%.txt"
+set "IVD_DF=%TEMP%\vag_ver_dst_%RANDOM%_%RANDOM%.txt"
+set "IVD_SV="
+set "IVD_DV="
+"%AGENT_HELPER%" --file-version "%IVD_SRC%" "%IVD_SF%" >nul 2>&1
+if exist "%IVD_SF%" for /f "usebackq tokens=1" %%V in ("%IVD_SF%") do if not defined IVD_SV set "IVD_SV=%%V"
+if defined IVD_SF if exist "%IVD_SF%" del /f /q "%IVD_SF%" >nul 2>&1
+"%AGENT_HELPER%" --file-version "%IVD_DST%" "%IVD_DF%" >nul 2>&1
+if exist "%IVD_DF%" for /f "usebackq tokens=1" %%V in ("%IVD_DF%") do if not defined IVD_DV set "IVD_DV=%%V"
+if defined IVD_DF if exist "%IVD_DF%" del /f /q "%IVD_DF%" >nul 2>&1
+if defined IVD_SV if defined IVD_DV (
+    call :compare_quad_ver "%IVD_DV%" "%IVD_SV%"
+    if not errorlevel 1 set "IVD_SHOULD_COPY=0"
+)
+:ivd_copy_check
+if not "%IVD_SHOULD_COPY%"=="0" goto :ivd_do_copy
+echo       %IVD_LABEL%: existing version is current or newer; keeping installed copy.
+>> "%INSTALL_LOG%" echo [OK] %IVD_LABEL%: kept existing version at %IVD_DST%
+endlocal & exit /b 0
+:ivd_do_copy
+if exist "%IVD_DST%" "%SYSNATIVE%\attrib.exe" -R "%IVD_DST%" >nul 2>&1
+copy /Y "%IVD_SRC%" "%IVD_DST%" >nul 2>&1
+if not errorlevel 1 goto :ivd_copy_ok
+echo       [WARN] Failed to copy %IVD_LABEL% to %IVD_DST%.
+>> "%INSTALL_LOG%" echo [WARN] Failed to copy %IVD_LABEL% to %IVD_DST%
+endlocal & exit /b 0
+:ivd_copy_ok
+"%SYSNATIVE%\attrib.exe" -R "%IVD_DST%" >nul 2>&1
+echo       Installed %IVD_LABEL%.
+>> "%INSTALL_LOG%" echo [OK] Installed %IVD_LABEL% to %IVD_DST%
+endlocal & exit /b 0
+
+:compare_quad_ver
+rem Returns exit code 0 if arg1 >= arg2, exit code 1 if arg1 < arg2.
+setlocal
+set "CQ_A=%~1"
+set "CQ_B=%~2"
+for /f "tokens=1-4 delims=." %%a in ("%CQ_A%") do (
+    set /a A1=%%a+0, A2=%%b+0, A3=%%c+0, A4=%%d+0 2>nul
+)
+for /f "tokens=1-4 delims=." %%a in ("%CQ_B%") do (
+    set /a B1=%%a+0, B2=%%b+0, B3=%%c+0, B4=%%d+0 2>nul
+)
+if %A1% GTR %B1% endlocal & exit /b 0
+if %A1% LSS %B1% endlocal & exit /b 1
+if %A2% GTR %B2% endlocal & exit /b 0
+if %A2% LSS %B2% endlocal & exit /b 1
+if %A3% GTR %B3% endlocal & exit /b 0
+if %A3% LSS %B3% endlocal & exit /b 1
+if %A4% GEQ %B4% endlocal & exit /b 0
+endlocal & exit /b 1
 
 :fail
 echo.

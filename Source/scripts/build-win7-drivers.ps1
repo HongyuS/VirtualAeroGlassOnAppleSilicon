@@ -96,11 +96,35 @@ function Find-VisualStudio {
   if (-not (Test-Path -LiteralPath $vcvars)) {
     throw "vcvarsall.bat not found at $vcvars"
   }
+  $cmake = & $vswhere -path $vsInstall -find 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe' | Select-Object -First 1
+  if (-not $cmake -or -not (Test-Path -LiteralPath $cmake)) {
+    $cmakeCmd = Get-Command cmake -ErrorAction SilentlyContinue
+    if ($cmakeCmd) { $cmake = $cmakeCmd.Source }
+  }
   return @{
     InstallPath = $vsInstall
     MSBuild = $msbuild
     VcVarsAll = $vcvars
+    CMake = $cmake
   }
+}
+
+function Write-VirtioIcdJson {
+  param(
+    [Parameter(Mandatory=$true)][string]$Path,
+    [Parameter(Mandatory=$true)][string]$LibraryPath,
+    [string]$ApiVersion = '1.4.0'
+  )
+  $obj = [ordered]@{
+    file_format_version = '1.0.0'
+    ICD = [ordered]@{
+      library_path = $LibraryPath
+      api_version = $ApiVersion
+    }
+  }
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $json = (($obj | ConvertTo-Json -Depth 4) -replace "`r`n", "`n").TrimEnd("`n") + "`n"
+  [System.IO.File]::WriteAllText($Path, $json, $utf8NoBom)
 }
 
 function Find-Wdk {
@@ -1548,10 +1572,13 @@ if (-not (Test-Path -LiteralPath $XpVbeSys)) { throw "Missing XP Bochs VBE minip
 if (-not (Test-Path -LiteralPath $XpVbeMap)) { throw "Missing XP Bochs VBE miniport map artifact: $XpVbeMap" }
 Verify-Win7PeBinary -BinaryPath $XpVbeSys -Role 'vagvbe_xp_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-xp-vbe-x86.cmd')
 
-# 2. Build Neptune/Triton UMD x64 & x86 (static /MT, Windows 7 SP1 target)
+# 2. Build Neptune/Triton UMD + VirtIO Venus Vulkan ICD + Gallium WGL OpenGL ICD x64 & x86
+# (static /MT, Windows 7 SP1 target).
 # Mesa defaults min-windows-version to 8, which links synchronization.lib and emits
 # static imports from api-ms-win-core-synch-l1-2-0.dll (WaitOnAddress / WakeByAddress*),
 # breaking clean Windows 7 SP1 guests (Issue #24). Pinning 7 defines WINDOWS_NO_FUTEX.
+# Tiered OpenGL backend priority in libgallium_wgl.dll: d3d12 (OpenGLOn12 on Win10/11 when
+# D3D12 + dxil.dll are present) -> zink (over VirtIO Vulkan) -> softpipe fallback.
 $UmdVer = "8.17.1.$Minor"
 $CommonMesonArgs = @(
   '--buildtype=release',
@@ -1563,9 +1590,10 @@ $CommonMesonArgs = @(
   '-Dnpt_wine=false',
   '-Dnpt_umd=ddi',
   "-Dnpt_umd_version=$UmdVer",
-  '-Dgallium-drivers=',
-  '-Dvulkan-drivers=',
-  '-Dopengl=false',
+  '-Dgallium-drivers=d3d12,zink,softpipe',
+  '-Dgallium-d3d12-video=disabled',
+  '-Dvulkan-drivers=virtio',
+  '-Dopengl=true',
   '-Dgles1=disabled',
   '-Dgles2=disabled',
   '-Dglx=disabled',
@@ -1621,13 +1649,21 @@ set "PYTHONUTF8=1"
 set "VSLANG=1033"
 meson setup "$MesaX64Build" "$MesaDir" --cross-file "$MesonCrossX64" $CommonMesonArgs
 if errorlevel 1 exit /b 1
-ninja -C "$MesaX64Build" src/virtio/neptune/triton/neptune_umd.dll
+ninja -C "$MesaX64Build" -j 1 src/compiler/glsl/glcpp/glcpp-lex.c src/compiler/glsl/glcpp/glcpp-parse.c src/compiler/glsl/glsl_lexer.cpp src/compiler/glsl/glsl_parser.cpp src/mesa/program/lex.yy.c src/mesa/program/program_parse.tab.c
+if errorlevel 1 exit /b 1
+ninja -C "$MesaX64Build" src/virtio/neptune/triton/neptune_umd.dll src/virtio/vulkan/vulkan_virtio.dll src/gallium/targets/wgl/libgallium_wgl.dll
 "@
 $Umd64Dll = Join-Path $MesaX64Build 'src\virtio\neptune\triton\neptune_umd.dll'
-if (-not (Test-Path -LiteralPath $Umd64Dll)) { throw "Missing x64 UMD: $Umd64Dll" }
+$VulkanVirtio64Dll = Join-Path $MesaX64Build 'src\virtio\vulkan\vulkan_virtio.dll'
+$Wgl64Dll = Join-Path $MesaX64Build 'src\gallium\targets\wgl\libgallium_wgl.dll'
+foreach ($f in @($Umd64Dll, $VulkanVirtio64Dll, $Wgl64Dll)) {
+  if (-not (Test-Path -LiteralPath $f)) { throw "Missing x64 Mesa graphics binary: $f" }
+}
 Verify-Win7PeBinary -BinaryPath $Umd64Dll -Role 'neptune_umd' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-x64.cmd')
 Verify-Win7PeBinary -BinaryPath $Umd64Dll -Role 'neptune_umd_vista' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-vista-x64.cmd')
 Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $Umd64Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-legacy-vista-x64.cmd') -TargetOS 'Vista' -Arch 'x64' -YyThunksRoot $YyThunks.Root
+Verify-Win7PeBinary -BinaryPath $VulkanVirtio64Dll -Role 'vulkan_virtio' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vk-icd-x64.cmd')
+Verify-Win7PeBinary -BinaryPath $Wgl64Dll -Role 'libgallium_wgl' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-wgl-icd-x64.cmd')
 
 $MesaX86Build = Join-Path $BuildRoot 'mesa-win7-x86'
 if (Test-Path -LiteralPath $MesaX86Build) { Remove-Item -Recurse -Force -LiteralPath $MesaX86Build }
@@ -1637,13 +1673,77 @@ set "PYTHONUTF8=1"
 set "VSLANG=1033"
 meson setup "$MesaX86Build" "$MesaDir" --cross-file "$MesonCrossX86" $CommonMesonArgs
 if errorlevel 1 exit /b 1
-ninja -C "$MesaX86Build" src/virtio/neptune/triton/neptune_umd.dll
+ninja -C "$MesaX86Build" -j 1 src/compiler/glsl/glcpp/glcpp-lex.c src/compiler/glsl/glcpp/glcpp-parse.c src/compiler/glsl/glsl_lexer.cpp src/compiler/glsl/glsl_parser.cpp src/mesa/program/lex.yy.c src/mesa/program/program_parse.tab.c
+if errorlevel 1 exit /b 1
+ninja -C "$MesaX86Build" src/virtio/neptune/triton/neptune_umd.dll src/virtio/vulkan/vulkan_virtio.dll src/gallium/targets/wgl/libgallium_wgl.dll
 "@
 $Umd86Dll = Join-Path $MesaX86Build 'src\virtio\neptune\triton\neptune_umd.dll'
-if (-not (Test-Path -LiteralPath $Umd86Dll)) { throw "Missing x86 UMD: $Umd86Dll" }
+$VulkanVirtio86Dll = Join-Path $MesaX86Build 'src\virtio\vulkan\vulkan_virtio.dll'
+$Wgl86Dll = Join-Path $MesaX86Build 'src\gallium\targets\wgl\libgallium_wgl.dll'
+foreach ($f in @($Umd86Dll, $VulkanVirtio86Dll, $Wgl86Dll)) {
+  if (-not (Test-Path -LiteralPath $f)) { throw "Missing x86 Mesa graphics binary: $f" }
+}
 Verify-Win7PeBinary -BinaryPath $Umd86Dll -Role 'neptune_umd_x86' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-x86.cmd')
 Verify-Win7PeBinary -BinaryPath $Umd86Dll -Role 'neptune_umd_vista_x86' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-umd-vista-x86.cmd')
 Verify-LegacyPeBinary -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -BinaryPath $Umd86Dll -WrapperPath (Join-Path $BuildRoot 'verify-umd-legacy-vista-x86.cmd') -TargetOS 'Vista' -Arch 'x86' -YyThunksRoot $YyThunks.Root
+Verify-Win7PeBinary -BinaryPath $VulkanVirtio86Dll -Role 'vulkan_virtio_x86' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vk-icd-x86.cmd')
+Verify-Win7PeBinary -BinaryPath $Wgl86Dll -Role 'libgallium_wgl_x86' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-wgl-icd-x86.cmd')
+
+# 2b. Build official Khronos Vulkan-Loader (vulkan-1.dll x64 & x86, Apache-2.0, Win7 SP1 PE-valid)
+if (-not $VS.CMake -or -not (Test-Path -LiteralPath $VS.CMake)) {
+  throw 'cmake.exe not found (required to build Khronos Vulkan-Loader). Install Visual Studio CMake tools or cmake on PATH.'
+}
+$VulkanHeadersDir = Ensure-PatchedRepo -Name 'vulkan-headers' -Spec $Manifest.vulkan_headers -SrcRoot $SrcRoot
+$VulkanLoaderDir = Ensure-PatchedRepo -Name 'vulkan-loader' -Spec $Manifest.vulkan_loader -SrcRoot $SrcRoot
+
+$VulkanHeadersBuild = Join-Path $BuildRoot 'vulkan-headers-build'
+$VulkanHeadersInstall = Join-Path $BuildRoot 'vulkan-headers-install'
+if (Test-Path -LiteralPath $VulkanHeadersBuild) { Remove-Item -Recurse -Force -LiteralPath $VulkanHeadersBuild }
+if (Test-Path -LiteralPath $VulkanHeadersInstall) { Remove-Item -Recurse -Force -LiteralPath $VulkanHeadersInstall }
+Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-vulkan-headers.cmd') -Body @"
+"$($VS.CMake)" -G Ninja -S "$VulkanHeadersDir" -B "$VulkanHeadersBuild" -DCMAKE_INSTALL_PREFIX="$VulkanHeadersInstall"
+if errorlevel 1 exit /b 1
+"$($VS.CMake)" --install "$VulkanHeadersBuild"
+"@
+
+$VulkanLoaderX64Build = Join-Path $BuildRoot 'vulkan-loader-x64'
+if (Test-Path -LiteralPath $VulkanLoaderX64Build) { Remove-Item -Recurse -Force -LiteralPath $VulkanLoaderX64Build }
+Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-vulkan-loader-x64.cmd') -Body @"
+"$($VS.CMake)" -G Ninja -S "$VulkanLoaderDir" -B "$VulkanLoaderX64Build" -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=AMD64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_ASM_MASM_COMPILER=ml64 -DVULKAN_HEADERS_INSTALL_DIR="$VulkanHeadersInstall" -DDYNAMIC_LINK_MSVC_RUNTIME_LIBRARY=OFF -DBUILD_TESTS=OFF -DENABLE_WERROR=OFF -DCMAKE_C_FLAGS="/D_WIN32_WINNT=0x0601" -DCMAKE_SHARED_LINKER_FLAGS="/SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.01"
+if errorlevel 1 exit /b 1
+ninja -C "$VulkanLoaderX64Build" vulkan
+"@
+$VulkanLoaderBuilt64 = Join-Path $VulkanLoaderX64Build 'loader\vulkan-1.dll'
+if (-not (Test-Path -LiteralPath $VulkanLoaderBuilt64)) { throw "Missing x64 Vulkan-Loader: $VulkanLoaderBuilt64" }
+Verify-Win7PeBinary -BinaryPath $VulkanLoaderBuilt64 -Role 'vulkan_loader' -Arch 'x64' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vk-loader-x64.cmd')
+
+$VulkanLoaderX86Build = Join-Path $BuildRoot 'vulkan-loader-x86'
+if (Test-Path -LiteralPath $VulkanLoaderX86Build) { Remove-Item -Recurse -Force -LiteralPath $VulkanLoaderX86Build }
+Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX86 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-vulkan-loader-x86.cmd') -Body @"
+"$($VS.CMake)" -G Ninja -S "$VulkanLoaderDir" -B "$VulkanLoaderX86Build" -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_ASM_MASM_COMPILER=ml -DVULKAN_HEADERS_INSTALL_DIR="$VulkanHeadersInstall" -DDYNAMIC_LINK_MSVC_RUNTIME_LIBRARY=OFF -DBUILD_TESTS=OFF -DENABLE_WERROR=OFF -DCMAKE_C_FLAGS="/D_WIN32_WINNT=0x0601" -DCMAKE_SHARED_LINKER_FLAGS="/SUBSYSTEM:WINDOWS,6.01 /OSVERSION:6.01"
+if errorlevel 1 exit /b 1
+ninja -C "$VulkanLoaderX86Build" vulkan
+"@
+$VulkanLoaderBuilt86 = Join-Path $VulkanLoaderX86Build 'loader\vulkan-1.dll'
+if (-not (Test-Path -LiteralPath $VulkanLoaderBuilt86)) { throw "Missing x86 Vulkan-Loader: $VulkanLoaderBuilt86" }
+Verify-Win7PeBinary -BinaryPath $VulkanLoaderBuilt86 -Role 'vulkan_loader_x86' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-vk-loader-x86.cmd')
+
+$VulkanLoaderOut64Dir = Join-Path $OutDir 'vulkan-loader\x64'
+$VulkanLoaderOut86Dir = Join-Path $OutDir 'vulkan-loader\x86'
+New-Item -ItemType Directory -Force -Path $VulkanLoaderOut64Dir, $VulkanLoaderOut86Dir | Out-Null
+$VulkanLoaderOut64 = Join-Path $VulkanLoaderOut64Dir 'vulkan-1.dll'
+$VulkanLoaderOut86 = Join-Path $VulkanLoaderOut86Dir 'vulkan-1.dll'
+Copy-Item -Force $VulkanLoaderBuilt64 $VulkanLoaderOut64
+Copy-Item -Force $VulkanLoaderBuilt86 $VulkanLoaderOut86
+
+# 2c. Locate and validate Microsoft-signed Windows SDK dxil.dll (x64 & x86, Win10/11 OpenGLOn12)
+$Dxil64Dll = Join-Path $Wdk.BinDir 'x64\dxil.dll'
+$Dxil86Dll = Join-Path $Wdk.BinDir 'x86\dxil.dll'
+foreach ($f in @($Dxil64Dll, $Dxil86Dll)) {
+  if (-not (Test-Path -LiteralPath $f)) { throw "Missing Windows SDK dxil.dll: $f" }
+}
+Verify-Win7PeBinary -BinaryPath $Dxil64Dll -Role 'dxil_win10' -Arch 'x64' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-dxil-x64.cmd')
+Verify-Win7PeBinary -BinaryPath $Dxil86Dll -Role 'dxil_win10_x86' -Arch 'x86' -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-dxil-x86.cmd')
 } # end if (-not $ToolsOnly)
 
 # 3. Build Guest Agent x64 (vag-agent.exe) & x86 (vag-agent-x86.exe) with YY-Thunks (XP SP3 -> Win10 22H2)
@@ -1760,6 +1860,10 @@ $SignContext = if ($PrevalidatedSignContext) {
   Resolve-SigningContext -PfxPath $PfxPath -PfxPassword $PfxPassword -CertThumbprint $CertThumbprint
 }
 
+# Dual-sign bundled Khronos Vulkan Loader binaries (redist/vulkan/{x64,x86}/vulkan-1.dll).
+[void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath $VulkanLoaderOut64)
+[void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath $VulkanLoaderOut86)
+
 # 5a. Win7 x64 package (pkg<Minor>)
 $PkgDir64 = Join-Path $OutDir ("pkg$Minor")
 if (Test-Path -LiteralPath $PkgDir64) { Remove-Item -Recurse -Force -LiteralPath $PkgDir64 }
@@ -1775,6 +1879,12 @@ Copy-Item -Force $InfSrc64 $InfDst64
 Copy-Item -Force $KmdSys64 (Join-Path $PkgDir64 'viogpu3d.sys')
 Copy-Item -Force $Umd64Dll (Join-Path $PkgDir64 'neptune_umd.dll')
 Copy-Item -Force $Umd86Dll (Join-Path $PkgDir64 'neptune_umd_x86.dll')
+Copy-Item -Force $VulkanVirtio64Dll (Join-Path $PkgDir64 'vulkan_virtio.dll')
+Copy-Item -Force $VulkanVirtio86Dll (Join-Path $PkgDir64 'vulkan_virtio_x86.dll')
+Write-VirtioIcdJson -Path (Join-Path $PkgDir64 'virtio_icd.json') -LibraryPath '.\vulkan_virtio.dll'
+Write-VirtioIcdJson -Path (Join-Path $PkgDir64 'virtio_icd_x86.json') -LibraryPath '.\vulkan_virtio_x86.dll'
+Copy-Item -Force $Wgl64Dll (Join-Path $PkgDir64 'libgallium_wgl.dll')
+Copy-Item -Force $Wgl86Dll (Join-Path $PkgDir64 'libgallium_wgl_x86.dll')
 Copy-Item -Force $VgpusRv64 (Join-Path $PkgDir64 'vgpusrv.exe')
 Copy-Item -Force $ViogpuAp64 (Join-Path $PkgDir64 'viogpuap.exe')
 
@@ -1798,6 +1908,9 @@ Copy-Item -Force $InfSrc86 $InfDst86
 
 Copy-Item -Force $KmdSys86 (Join-Path $PkgDir86 'viogpu3d.sys')
 Copy-Item -Force $Umd86Dll (Join-Path $PkgDir86 'neptune_umd.dll')
+Copy-Item -Force $VulkanVirtio86Dll (Join-Path $PkgDir86 'vulkan_virtio.dll')
+Write-VirtioIcdJson -Path (Join-Path $PkgDir86 'virtio_icd.json') -LibraryPath '.\vulkan_virtio.dll'
+Copy-Item -Force $Wgl86Dll (Join-Path $PkgDir86 'libgallium_wgl.dll')
 Copy-Item -Force $VgpusRv86 (Join-Path $PkgDir86 'vgpusrv.exe')
 Copy-Item -Force $ViogpuAp86 (Join-Path $PkgDir86 'viogpuap.exe')
 
@@ -1889,10 +2002,19 @@ Copy-Item -Force $InfSrcMod64 $InfDstMod64
 Copy-Item -Force $KmdModernSys64 (Join-Path $PkgDirMod64 'viogpu3d.sys')
 Copy-Item -Force $Umd64Dll (Join-Path $PkgDirMod64 'neptune_umd.dll')
 Copy-Item -Force $Umd86Dll (Join-Path $PkgDirMod64 'neptune_umd_x86.dll')
+Copy-Item -Force $VulkanVirtio64Dll (Join-Path $PkgDirMod64 'vulkan_virtio.dll')
+Copy-Item -Force $VulkanVirtio86Dll (Join-Path $PkgDirMod64 'vulkan_virtio_x86.dll')
+Write-VirtioIcdJson -Path (Join-Path $PkgDirMod64 'virtio_icd.json') -LibraryPath '.\vulkan_virtio.dll'
+Write-VirtioIcdJson -Path (Join-Path $PkgDirMod64 'virtio_icd_x86.json') -LibraryPath '.\vulkan_virtio_x86.dll'
+Copy-Item -Force $Wgl64Dll (Join-Path $PkgDirMod64 'libgallium_wgl.dll')
+Copy-Item -Force $Wgl86Dll (Join-Path $PkgDirMod64 'libgallium_wgl_x86.dll')
+# Preserve Microsoft's Authenticode signature on SDK dxil.dll (never re-sign).
+Copy-Item -Force $Dxil64Dll (Join-Path $PkgDirMod64 'dxil.dll')
+Copy-Item -Force $Dxil86Dll (Join-Path $PkgDirMod64 'dxil_x86.dll')
 Copy-Item -Force $VgpusRv64 (Join-Path $PkgDirMod64 'vgpusrv.exe')
 Copy-Item -Force $ViogpuAp64 (Join-Path $PkgDirMod64 'viogpuap.exe')
 
-foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 'vgpusrv.exe', 'viogpuap.exe')) {
+foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 'vulkan_virtio.dll', 'vulkan_virtio_x86.dll', 'libgallium_wgl.dll', 'libgallium_wgl_x86.dll', 'vgpusrv.exe', 'viogpuap.exe')) {
   [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath (Join-Path $PkgDirMod64 $peName))
 }
 Invoke-Checked $Wdk.Inf2Cat @('/os:10_X64', "/driver:$PkgDirMod64")
@@ -1919,10 +2041,15 @@ Copy-Item -Force $InfSrcMod86 $InfDstMod86
 
 Copy-Item -Force $KmdModernSys86 (Join-Path $PkgDirMod86 'viogpu3d.sys')
 Copy-Item -Force $Umd86Dll (Join-Path $PkgDirMod86 'neptune_umd.dll')
+Copy-Item -Force $VulkanVirtio86Dll (Join-Path $PkgDirMod86 'vulkan_virtio.dll')
+Write-VirtioIcdJson -Path (Join-Path $PkgDirMod86 'virtio_icd.json') -LibraryPath '.\vulkan_virtio.dll'
+Copy-Item -Force $Wgl86Dll (Join-Path $PkgDirMod86 'libgallium_wgl.dll')
+# Preserve Microsoft's Authenticode signature on SDK dxil.dll (never re-sign).
+Copy-Item -Force $Dxil86Dll (Join-Path $PkgDirMod86 'dxil.dll')
 Copy-Item -Force $VgpusRv86 (Join-Path $PkgDirMod86 'vgpusrv.exe')
 Copy-Item -Force $ViogpuAp86 (Join-Path $PkgDirMod86 'viogpuap.exe')
 
-foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'vgpusrv.exe', 'viogpuap.exe')) {
+foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'vulkan_virtio.dll', 'libgallium_wgl.dll', 'vgpusrv.exe', 'viogpuap.exe')) {
   [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath (Join-Path $PkgDirMod86 $peName))
 }
 Invoke-Checked $Wdk.Inf2Cat @('/os:10_X86', "/driver:$PkgDirMod86")
@@ -1955,10 +2082,16 @@ Copy-Item -Force $InfSrcWin864 $InfDstWin864
 Copy-Item -Force $KmdWin8Sys64 (Join-Path $PkgDirWin864 'viogpu3d.sys')
 Copy-Item -Force $Umd64Dll (Join-Path $PkgDirWin864 'neptune_umd.dll')
 Copy-Item -Force $Umd86Dll (Join-Path $PkgDirWin864 'neptune_umd_x86.dll')
+Copy-Item -Force $VulkanVirtio64Dll (Join-Path $PkgDirWin864 'vulkan_virtio.dll')
+Copy-Item -Force $VulkanVirtio86Dll (Join-Path $PkgDirWin864 'vulkan_virtio_x86.dll')
+Write-VirtioIcdJson -Path (Join-Path $PkgDirWin864 'virtio_icd.json') -LibraryPath '.\vulkan_virtio.dll'
+Write-VirtioIcdJson -Path (Join-Path $PkgDirWin864 'virtio_icd_x86.json') -LibraryPath '.\vulkan_virtio_x86.dll'
+Copy-Item -Force $Wgl64Dll (Join-Path $PkgDirWin864 'libgallium_wgl.dll')
+Copy-Item -Force $Wgl86Dll (Join-Path $PkgDirWin864 'libgallium_wgl_x86.dll')
 Copy-Item -Force $VgpusRv64 (Join-Path $PkgDirWin864 'vgpusrv.exe')
 Copy-Item -Force $ViogpuAp64 (Join-Path $PkgDirWin864 'viogpuap.exe')
 
-foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 'vgpusrv.exe', 'viogpuap.exe')) {
+foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 'vulkan_virtio.dll', 'vulkan_virtio_x86.dll', 'libgallium_wgl.dll', 'libgallium_wgl_x86.dll', 'vgpusrv.exe', 'viogpuap.exe')) {
   [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath (Join-Path $PkgDirWin864 $peName))
 }
 Invoke-Checked $Wdk.Inf2Cat @('/os:8_X64,6_3_X64', "/driver:$PkgDirWin864")
@@ -1985,10 +2118,13 @@ Copy-Item -Force $InfSrcWin886 $InfDstWin886
 
 Copy-Item -Force $KmdWin8Sys86 (Join-Path $PkgDirWin886 'viogpu3d.sys')
 Copy-Item -Force $Umd86Dll (Join-Path $PkgDirWin886 'neptune_umd.dll')
+Copy-Item -Force $VulkanVirtio86Dll (Join-Path $PkgDirWin886 'vulkan_virtio.dll')
+Write-VirtioIcdJson -Path (Join-Path $PkgDirWin886 'virtio_icd.json') -LibraryPath '.\vulkan_virtio.dll'
+Copy-Item -Force $Wgl86Dll (Join-Path $PkgDirWin886 'libgallium_wgl.dll')
 Copy-Item -Force $VgpusRv86 (Join-Path $PkgDirWin886 'vgpusrv.exe')
 Copy-Item -Force $ViogpuAp86 (Join-Path $PkgDirWin886 'viogpuap.exe')
 
-foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'vgpusrv.exe', 'viogpuap.exe')) {
+foreach ($peName in @('viogpu3d.sys', 'neptune_umd.dll', 'vulkan_virtio.dll', 'libgallium_wgl.dll', 'vgpusrv.exe', 'viogpuap.exe')) {
   [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath (Join-Path $PkgDirWin886 $peName))
 }
 Invoke-Checked $Wdk.Inf2Cat @('/os:8_X86,6_3_X86', "/driver:$PkgDirWin886")
@@ -2114,6 +2250,10 @@ $BuildManifestObj = [ordered]@{
     msi     = ('redist/' + $WinFsp.Filename)
     version = $WinFsp.Version
     sha256  = $WinFsp.Sha256
+  }
+  vulkan_loader = [ordered]@{
+    x64 = 'vulkan-loader/x64/vulkan-1.dll'
+    x86 = 'vulkan-loader/x86/vulkan-1.dll'
   }
 }
 if ($ProbeExe64 -and $ProbeExe86) {

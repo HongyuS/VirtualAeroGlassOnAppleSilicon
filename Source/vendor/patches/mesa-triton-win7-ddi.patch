@@ -1,3 +1,119 @@
+diff --git a/src/gallium/drivers/d3d12/d3d12_screen.cpp b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+index 6ee3b19..94d6455 100644
+--- a/src/gallium/drivers/d3d12/d3d12_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+@@ -29,6 +29,9 @@
+ #include "d3d12_nir_passes.h"
+ #include "nir.h"
+ #include "nir_to_dxil.h"
++#ifdef _WIN32
++#include "dxil_validator.h"
++#endif
+ #endif // HAVE_GALLIUM_D3D12_GRAPHICS
+ #include "d3d12_context.h"
+ #include "d3d12_debug.h"
+@@ -1586,8 +1589,20 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
+    if (FAILED(screen->dev->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS,
+                                                &feature_levels,
+                                                sizeof(feature_levels)))) {
+-      debug_printf("D3D12: failed to get device feature levels\n");
+-      return false;
++#ifndef _GAMING_XBOX
++      /* Older D3D12 runtimes (such as Windows 10 inbox D3D12Core.dll) do not
++       * recognize D3D_FEATURE_LEVEL_1_0_GENERIC and return E_INVALIDARG.
++       * Retry without it, matching create_device()'s fallback above. */
++      feature_levels.NumFeatureLevels = ARRAY_SIZE(levels) - 1;
++      feature_levels.pFeatureLevelsRequested = levels + 1;
++      if (FAILED(screen->dev->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS,
++                                                  &feature_levels,
++                                                  sizeof(feature_levels))))
++#endif
++      {
++         debug_printf("D3D12: failed to get device feature levels\n");
++         return false;
++      }
+    }
+ 
+ #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+@@ -1714,6 +1729,16 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
+                                     screen->max_shader_model,
+                                     supported_int_sizes,
+                                     supported_float_sizes);
++#ifdef _WIN32
++      if (!(d3d12_debug & D3D12_DEBUG_EXPERIMENTAL)) {
++         struct dxil_validator *val = dxil_create_validator(NULL);
++         if (!val) {
++            debug_printf("D3D12: DXIL.dll not available; failing screen init\n");
++            return false;
++         }
++         dxil_destroy_validator(val);
++      }
++#endif
+    }
+ #endif // HAVE_GALLIUM_D3D12_GRAPHICS
+ 
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index cea4a9f..4cd2d4e 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -5528,7 +5528,13 @@ zink_context_replace_buffer_storage(struct pipe_context *pctx, struct pipe_resou
+    zink_batch_reference_resource(ctx, d);
+    /* don't be too creative */
+    zink_resource_object_reference(screen, &d->obj, s->obj);
+-   d->valid_buffer_range = s->valid_buffer_range;
++   /* Copy only the range bounds, never the embedded simple_mtx_t: on
++    * non-futex platforms (such as Windows 7 where CRITICAL_SECTION owns a
++    * heap-allocated DebugInfo), struct assignment leaks d's mutex state and
++    * double-frees s's mutex state when both resources are destroyed.
++    */
++   d->valid_buffer_range.start = s->valid_buffer_range.start;
++   d->valid_buffer_range.end = s->valid_buffer_range.end;
+    s->real_buffer_range = &d->valid_buffer_range;
+    zink_resource_copies_reset(d);
+    /* force counter buffer reset */
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 1ccf4af..e1751f5 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -40,6 +40,13 @@
+ #include <sys/syscall.h>
+ #endif
+ 
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
++
+ 
+ /* Define 256MB */
+ #define S_256MB (256 * 1024 * 1024)
+@@ -67,6 +74,24 @@ atexit_handler(void)
+ {
+    struct util_queue *iter;
+ 
++#ifdef _WIN32
++   /* When invoked from CRT DllMain(DLL_PROCESS_DETACH) during ExitProcess(),
++    * the OS has already terminated worker threads without releasing their
++    * CRITICAL_SECTIONs (notably on Windows 7), so locking or joining queues
++    * under the loader lock deadlocks. Normal FreeLibrary() sees FALSE here
++    * and drains queues cleanly.
++    */
++   typedef BOOLEAN (WINAPI *PFN_RtlDllShutdownInProgress)(void);
++   HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
++   if (ntdll) {
++      PFN_RtlDllShutdownInProgress pfn =
++         (PFN_RtlDllShutdownInProgress)(void *)GetProcAddress(
++            ntdll, "RtlDllShutdownInProgress");
++      if (pfn && pfn())
++         return;
++   }
++#endif
++
+    mtx_lock(&exit_mutex);
+    /* Wait for all queues to assert idle. */
+    LIST_FOR_EACH_ENTRY(iter, &queue_list, head) {
 diff --git a/src/virtio/neptune/neptune-protocol/npt_protocol_transport.h b/src/virtio/neptune/neptune-protocol/npt_protocol_transport.h
 index 4a3200c..86600a2 100644
 --- a/src/virtio/neptune/neptune-protocol/npt_protocol_transport.h
@@ -1654,6 +1770,21 @@ index 8956126..5669ded 100644
  /* Fill r's present companion, if any (tritonResource.c). */
  void tritonResourceSyncPresentCompanion(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
  
+diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/triton12.h
+index e308108..be74b47 100644
+--- a/src/virtio/neptune/triton/triton12.h
++++ b/src/virtio/neptune/triton/triton12.h
+@@ -51,6 +51,10 @@ typedef struct TRITON12_ADAPTER
+      * discrete adapter but takes the layout on Apple's unified memory, and
+      * the caps report UMA where either holds. */
+     BOOL                    CpuVisibleTextures;
++    /* Observed runtime DDI tier from GetCaps queries: 0 = unknown,
++     * 1 = pre-R8 (e.g. Win10 inbox D3D12Core.dll negotiating _0075),
++     * 2 = R8+ (_0082).  Caps SHADER_MODELS at SM 6.5 on pre-R8 runtimes. */
++    UINT8                   DdiTier;
+ } TRITON12_ADAPTER, *PTRITON12_ADAPTER;
+ 
+ /* Command queues per device tracked for cross-queue ordering.  The cap only
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
 index f012201..cae64eb 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
@@ -2552,6 +2683,184 @@ index f012201..cae64eb 100644
      return S_OK;
  }
  
+diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton/tritonDDI12.c
+index c3c5218..d8a2cef 100644
+--- a/src/virtio/neptune/triton/tritonDDI12.c
++++ b/src/virtio/neptune/triton/tritonDDI12.c
+@@ -160,20 +160,27 @@ triton12GetSupportedVersions(D3D12DDI_HADAPTER hAdapter,
+                              UINT32 *puEntries,
+                              UINT64 *pSupportedDDIInterfaceVersions)
+ {
+-    /* One revision.  A lower revision is not a weaker promise but a
+-     * different one -- smaller tables the fill must know how to populate
+-     * -- so the list holds exactly the build FillDDITable assembles:
+-     * _0082 (R8) on a host with a DXIL front end, _0022 (R3) without
+-     * one.  The R8 contract makes the runtime refuse a driver that
+-     * advertises no DXIL (D3D12CreateDevice fails DXGI_ERROR_UNSUPPORTED
+-     * right after its caps sweep); under R3 the SM 5.1-only list at
+-     * FL 11_1 is accepted.  FillDDITable copies the _0022 image for an
+-     * R3-sized table. */
++    /* Offer the exact revisions FillDDITable knows how to populate:
++     * - On a host with a DXIL front end (e.g. Apple D3DMetal): _0082 (R8,
++     *   Win11 / Agility SDK) first, and _0075 (R7, Win10 2004-22H2 inbox
++     *   D3D12Core.dll whose ceiling is 0076) as fallback.  Both share
++     *   COMMAND_LIST_FUNCS_3D_0074, and DEVICE_FUNCS_CORE_0075 is an exact
++     *   121-slot prefix of DEVICE_FUNCS_CORE_0080 (missing only trailing
++     *   pfnImplicitShaderCacheControl).
++     * - Without DXIL (e.g. DXMT): _0022 (R2) only.  R7/R8 runtimes refuse
++     *   a driver that advertises no DXIL (D3D12CreateDevice fails
++     *   DXGI_ERROR_UNSUPPORTED right after its caps sweep); under _0022
++     *   the SM 5.1-only list at FL 11_1/12_x is accepted. */
+     PTRITON12_ADAPTER pAdapter = (PTRITON12_ADAPTER)hAdapter.pDrvPrivate;
+     const BOOL hostDxil = pAdapter && (pAdapter->HostCaps & TRITON_HOSTCAP_DXIL);
+-    const UINT64 kSupportedVersions[] = { hostDxil ? D3D12DDI_SUPPORTED_0082
+-                                                   : D3D12DDI_SUPPORTED_0022 };
+-    const UINT32 kCount = 1;
++    UINT64 kSupportedVersions[2];
++    UINT32 kCount = 0;
++    if (hostDxil) {
++        kSupportedVersions[kCount++] = D3D12DDI_SUPPORTED_0082;
++        kSupportedVersions[kCount++] = D3D12DDI_SUPPORTED_0075;
++    } else {
++        kSupportedVersions[kCount++] = D3D12DDI_SUPPORTED_0022;
++    }
+ 
+     if (!puEntries)
+         return E_INVALIDARG;
+@@ -298,6 +305,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+                                             : (UINT)D3D12DDI_3DPIPELINELEVEL_11_1;
+ 
+     if ((int)pArgs->Type == D3D12DDICAPS_TYPE_0081_3DPIPELINESUPPORT1) {
++        if (pAdapter)
++            pAdapter->DdiTier = 2;
+         /* In/out struct, exempt from the zero-fill default: field 0 is
+          * the runtime's input (HighestRuntimeSupportedFeatureLevel) and
+          * field 1 our answer, where zero reads as "no pipeline". */
+@@ -324,19 +333,23 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+          * DXIL apps hand their containers through pfnCreateShader
+          * (tritonPipeline12.c detects the container magic).  The range
+          * follows the host's SHADER_MODEL.HighestShaderModel, capped at
+-         * 6.6: 6.7+ carry cap types (SHADER_MODEL_6_8_OPTIONS_0110) this
++         * 6.6 on R8 (_0082) and 6.5 on R7 (_0075, Win10 inbox runtime):
++         * 6.7+ carry cap types (SHADER_MODEL_6_8_OPTIONS_0110) this
+          * DDI revision cannot answer. */
+         UINT models[16];
+         UINT cModels = 0;
+         models[cModels++] = 0x00050015; /* D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011 */
+         UINT highest = 0;
+         if (hostCaps & TRITON_HOSTCAP_DXIL) {
++            const UINT smCap = (pAdapter && pAdapter->DdiTier == 1) ? 0x65 : 0x66;
+             UINT hostHighest = HC12(SHADER_MODEL)
+                                    ? (UINT)hc->shaderModel.HighestShaderModel
+-                                   : 0x66;
++                                   : smCap;
+             CAP12_TODO("SHADER_MODELS.Highest", highest, SHADER_MODEL,
+-                       hostHighest, hostHighest > 0x66 ? 0x66 : hostHighest,
+-                       "SM 6.7+ needs the _0110 cap types: DDI revision bump");
++                       hostHighest, hostHighest > smCap ? smCap : hostHighest,
++                       smCap < 0x66
++                           ? "SM 6.6+ requires DDI R8 (_0082); capped to SM 6.5 on R7"
++                           : "SM 6.7+ needs the _0110 cap types: DDI revision bump");
+             /* Release-bit encoding: 0x0006MMm5 for 6.M (d3d12umddi.h). */
+             for (UINT minor = 0; highest >= 0x60 && minor <= (highest & 0xf); minor++)
+                 models[cModels++] = 0x00060005 | (minor << 4);
+@@ -367,6 +380,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+ 
+     switch ((int)pArgs->Type) {
+     case D3D12DDICAPS_TYPE_3DPIPELINESUPPORT: {
++        if (pAdapter && pAdapter->DdiTier == 0)
++            pAdapter->DdiTier = 1;
+         /* "For D3D12, drivers only report the maximum level they
+          * support" (d3d12umddi.h).  Same gate as 3DPIPELINESUPPORT1. */
+         *(D3D12DDI_3DPIPELINELEVEL *)pArgs->pData =
+@@ -628,11 +643,15 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+                        "pfnCreateSamplerFeedbackUnorderedAccessView not implemented");
+         }
+         if (OPT12_AT(0080)) {
++            if (pAdapter)
++                pAdapter->DdiTier = 2;
+             D3D12DDI_D3D12_OPTIONS_DATA_0080 *o =
+                 (D3D12DDI_D3D12_OPTIONS_DATA_0080 *)pArgs->pData;
+             CAP12_FIXED("OPTIONS.DriverManagedShaderCachePresent",
+                         o->DriverManagedShaderCachePresent, OPTIONS, 0, TRUE,
+                         "shaders compile host-side; both backends keep their own caches");
++        } else if (pAdapter && pAdapter->DdiTier == 0) {
++            pAdapter->DdiTier = 1;
+         }
+         if (OPT12_AT(0081)) {
+             D3D12DDI_D3D12_OPTIONS_DATA_0081 *o =
+@@ -707,6 +726,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+                             0, "SM 6.2 requirement; SM 5.1 only (no-DXIL host)");
+         }
+         if (pArgs->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0082)) {
++            if (pAdapter)
++                pAdapter->DdiTier = 2;
+             /* Reached only once the advertised DDI revision is >= R8;
+              * shader-side features the host executes from forwarded
+              * DXIL, so host truth applies as-is. */
+@@ -746,6 +767,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+                         D3D12DDI_WAVE_MMA_TIER_NOT_SUPPORTED,
+                         "API tier 1.0 has no encoding in D3D12DDI_WAVE_MMA_TIER");
+         } else {
++            if (pAdapter && pAdapter->DdiTier == 0)
++                pAdapter->DdiTier = 1;
+             const char *why = "SHADER_CAPS_0082 is DDI R8; the runtime "
+                               "sized the query below it";
+             if (pArgs->DataSize < sizeof(D3D12DDI_SHADER_CAPS_0042))
+@@ -1231,6 +1254,13 @@ triton12GetOptionalDDITables(D3D12DDI_HADAPTER hAdapter,
+     return S_OK;
+ }
+ 
++/* _0075 (121 slots) is an exact prefix of _0080 (122 slots), omitting only
++ * trailing pfnImplicitShaderCacheControl, so FillDDITable can assemble the
++ * _0080 image and copy sizeof(_0075) bytes for R7 (_0075) runtimes. */
++C_ASSERT(offsetof(D3D12DDI_DEVICE_FUNCS_CORE_0080,
++                  pfnImplicitShaderCacheControl) ==
++         sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0075));
++
+ static HRESULT APIENTRY
+ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
+                      D3D12DDI_TABLE_TYPE tableType,
+@@ -1273,7 +1303,7 @@ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
+         triton12InstallPipelineFuncs(t);
+         triton12InstallPresentDeviceFuncs(t);
+         triton12InstallQueryDeviceFuncs(t);
+-        if (tableSize >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0080)) {
++        if (tableSize >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0075)) {
+             D3D12DDI_DEVICE_FUNCS_CORE_0033 *t33 =
+                 (D3D12DDI_DEVICE_FUNCS_CORE_0033 *)&image;
+             triton12InstallQueueDeviceFuncs0033(t33);
+@@ -1288,15 +1318,22 @@ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
+             T12_COPY_DEVICE_FUNCS_0043_TO_0062(&image62, &image43);
+             triton12InstallQueueDeviceFuncs0062(&image62);
+             triton12InstallListDeviceFuncs0062(&image62);
+-            D3D12DDI_DEVICE_FUNCS_CORE_0080 *t80 =
+-                (D3D12DDI_DEVICE_FUNCS_CORE_0080 *)pTable;
+-            T12_COPY_DEVICE_FUNCS_0062_TO_0080(t80, &image62);
+-            triton12InstallPipelineFuncs0080(t80);
+-            triton12InstallResourceFuncs0080(t80);
+-            triton12InstallListDeviceFuncs0080(t80);
+-            t12StubFill_D3D12DDI_DEVICE_FUNCS_CORE_0080(t80, tableSize);
++            D3D12DDI_DEVICE_FUNCS_CORE_0080 image80;
++            memset(&image80, 0, sizeof(image80));
++            T12_COPY_DEVICE_FUNCS_0062_TO_0080(&image80, &image62);
++            triton12InstallPipelineFuncs0080(&image80);
++            triton12InstallResourceFuncs0080(&image80);
++            triton12InstallListDeviceFuncs0080(&image80);
++            t12StubFill_D3D12DDI_DEVICE_FUNCS_CORE_0080(&image80, sizeof(image80));
++            /* _0075 (121 slots) is an exact prefix of _0080 (122 slots),
++             * omitting only trailing pfnImplicitShaderCacheControl. */
++            const SIZE_T copySize =
++                (tableSize >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0080))
++                    ? sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0080)
++                    : sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0075);
++            memcpy(pTable, &image80, copySize);
+         } else {
+-            /* R3 (_0022) negotiation on a no-DXIL host: the runtime's
++            /* R2 (_0022) negotiation on a no-DXIL host: the runtime's
+              * table is the _0022 image itself. */
+             memcpy(pTable, &image, sizeof(image));
+             t12StubFill_D3D12DDI_DEVICE_FUNCS_CORE_0022(
 diff --git a/src/virtio/neptune/triton/tritonDDI9.c b/src/virtio/neptune/triton/tritonDDI9.c
 new file mode 100644
 index 0000000..5b0b437
@@ -16448,7 +16757,7 @@ index 03eb4d1..a9da46f 100644
  
  void APIENTRY
 diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
-index 6297e75..4d3406b 100644
+index 6297e75..47900cd 100644
 --- a/src/virtio/neptune/triton/tritonResource.c
 +++ b/src/virtio/neptune/triton/tritonResource.c
 @@ -1,4 +1,4 @@
@@ -16457,7 +16766,19 @@ index 6297e75..4d3406b 100644
   * Copyright 2026 Turing Software LLC
   * SPDX-License-Identifier: MIT
   *
-@@ -157,18 +157,25 @@ tritonRegisterSharedBlob(PTRITON_DEVICE pD, PTRITON_RESOURCE r,
+@@ -74,7 +74,10 @@ static void tritonTranslateUsage(const D3D11DDIARG_CREATERESOURCE *a,
+     UINT mf = 0;
+     const UINT dmf = a->MiscFlags;
+     if (dmf & D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP)         mf |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
+-    if (dmf & D3D10_DDI_RESOURCE_MISC_SHARED)              mf |= D3D11_RESOURCE_MISC_SHARED;
++    if (dmf & ((UINT)D3D10_DDI_RESOURCE_MISC_SHARED |
++               (UINT)D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
++               (UINT)D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
++        mf |= D3D11_RESOURCE_MISC_SHARED;
+     if (dmf & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS)   mf |= D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+     if (dmf & D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS) mf |= D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+     if (dmf & D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED)   mf |= D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+@@ -157,18 +160,25 @@ tritonRegisterSharedBlob(PTRITON_DEVICE pD, PTRITON_RESOURCE r,
      ai.PrivateDriverDataSize = sizeof(ax);
      if (primary) {
          ai.Flags.Primary = 1;
@@ -16486,7 +16807,7 @@ index 6297e75..4d3406b 100644
          return FALSE;
      }
      r->hKMAllocation = ai.hAllocation;
-@@ -199,6 +206,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -199,6 +209,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
      r->MipLevels   = pArgs->MipLevels;
      r->ArraySize   = pArgs->ArraySize;
      r->BindFlags   = pArgs->BindFlags;
@@ -16494,7 +16815,7 @@ index 6297e75..4d3406b 100644
      r->MiscFlags   = pArgs->MiscFlags;
      r->MapFlags    = pArgs->MapFlags;
      r->Usage       = pArgs->Usage;
-@@ -214,8 +222,11 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -214,8 +225,11 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
       * as ordinary shared textures and that must never claim the scanout. */
      r->IsPresentable    = !!(pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) &&
                            pArgs->pPrimaryDesc != NULL;
@@ -16508,7 +16829,28 @@ index 6297e75..4d3406b 100644
      r->IsShared         = FALSE;
      r->IsOpened         = FALSE;
      r->hImportAlloc     = 0;
-@@ -267,9 +278,9 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -239,14 +253,18 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+      * present time (tritonResourceSyncPresentCompanion). */
+     const BOOL is2D = !r->IsPresentable &&
+                       pArgs->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D;
++    const BOOL hasSharedFlag =
++        (pArgs->MiscFlags & ((UINT)D3D10_DDI_RESOURCE_MISC_SHARED |
++                             (UINT)D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
++                             (UINT)D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) != 0;
+     const BOOL presentOnly = is2D &&
+-        (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) == 0 &&
++        !hasSharedFlag &&
+         (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
+     const BOOL exportableShape = pArgs->MipLevels <= 1 &&
+                                  pArgs->ArraySize <= 1 &&
+                                  pArgs->SampleDesc.Count <= 1;
+     BOOL isShared = is2D &&
+-                    ((pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0 ||
++                    (hasSharedFlag ||
+                      (presentOnly && exportableShape));
+     const BOOL needCompanion = presentOnly && !exportableShape;
+ 
+@@ -267,9 +285,9 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
       * the host GPU runs out of memory. The video, palettized and R1 formats
       * have no Metal pixel format and report no support bits at all.
       * E_OUTOFMEMORY is the create error the runtime hands back to the app. */
@@ -16519,7 +16861,7 @@ index 6297e75..4d3406b 100644
          tritonCheckFormatSupport(hDevice, pArgs->Format, &ddiSupport);
          if (ddiSupport == 0) {
              TR_LOG("CreateResource: format %u has no host support; refused",
-@@ -317,6 +328,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -317,6 +335,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
              return;
          }
          r->pResource = (ID3D11Resource *)tex;
@@ -16527,7 +16869,7 @@ index 6297e75..4d3406b 100644
  
          if (!tritonRegisterSharedBlob(pD, r, r->pResource, D3D11_USAGE_DEFAULT,
                                        D3D11_BIND_RENDER_TARGET |
-@@ -348,6 +360,24 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -348,6 +367,24 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
          misc |= D3D11_RESOURCE_MISC_SHARED;
      }
  
@@ -16552,7 +16894,7 @@ index 6297e75..4d3406b 100644
      BOOL initOom;
      D3D11_SUBRESOURCE_DATA *initData = tritonBuildInitData(pArgs, &initOom);
      if (initOom) {
-@@ -356,6 +386,19 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -356,6 +393,19 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
      }
      HRESULT hr = E_NOTIMPL;
  
@@ -16572,7 +16914,7 @@ index 6297e75..4d3406b 100644
      switch (pArgs->ResourceDimension) {
      case D3D10DDIRESOURCE_TEXTURE2D: {
          D3D11_TEXTURE2D_DESC d = {};
-@@ -363,7 +406,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -363,7 +413,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
          d.Height           = r->Height;
          d.MipLevels        = r->MipLevels;
          d.ArraySize        = r->ArraySize;
@@ -16581,7 +16923,7 @@ index 6297e75..4d3406b 100644
          d.SampleDesc       = r->SampleDesc;
          d.Usage            = usage;
          d.BindFlags        = bind;
-@@ -396,7 +439,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -396,7 +446,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
          d.Width          = r->Width;
          d.MipLevels      = r->MipLevels;
          d.ArraySize      = r->ArraySize;
@@ -16590,7 +16932,7 @@ index 6297e75..4d3406b 100644
          d.Usage          = usage;
          d.BindFlags      = bind;
          d.CPUAccessFlags = cpuAccess;
-@@ -412,7 +455,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -412,7 +462,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
          d.Height         = r->Height;
          d.Depth          = r->Depth;
          d.MipLevels      = r->MipLevels;
@@ -16599,7 +16941,7 @@ index 6297e75..4d3406b 100644
          d.Usage          = usage;
          d.BindFlags      = bind;
          d.CPUAccessFlags = cpuAccess;
-@@ -429,7 +472,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -429,7 +479,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
          d.Height           = r->Height;
          d.MipLevels        = r->MipLevels;
          d.ArraySize        = r->ArraySize ? r->ArraySize : 6;
@@ -16608,7 +16950,7 @@ index 6297e75..4d3406b 100644
          d.SampleDesc       = r->SampleDesc;
          d.Usage            = usage;
          d.BindFlags        = bind;
-@@ -456,7 +499,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -456,7 +506,7 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
  
      if (isShared) {
          if (!tritonRegisterSharedBlob(pD, r, r->pResource, (UINT)usage, bind,
@@ -16617,7 +16959,7 @@ index 6297e75..4d3406b 100644
              TR_LOG("shared: registration failed; texture stays process-local");
      } else if (needCompanion) {
          D3D11_TEXTURE2D_DESC cd = {};
-@@ -520,6 +563,8 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+@@ -520,6 +570,8 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
      }
  
      if (r->pResource) {
@@ -16626,7 +16968,7 @@ index 6297e75..4d3406b 100644
          ID3D11Resource_Release(r->pResource);
          r->pResource = NULL;
      }
-@@ -665,13 +710,16 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pAr
+@@ -665,13 +717,16 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pAr
      r->MipLevels          = so->mip_levels ? so->mip_levels : 1;
      r->ArraySize          = so->array_size ? so->array_size : 1;
      r->BindFlags          = so->bind_flags;
@@ -16644,7 +16986,7 @@ index 6297e75..4d3406b 100644
  
      /* The KMD attaches opened allocations to this device's virtio
       * context; make sure it exists first. */
-@@ -738,6 +786,7 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pAr
+@@ -738,6 +793,7 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pAr
      }
      r->pResource = (ID3D11Resource *)imported;
      r->IsOpened  = TRUE;
@@ -16652,7 +16994,7 @@ index 6297e75..4d3406b 100644
      TR_LOG_HOT("shared: consumer opened res_id=%u %ux%u", res_id,
                 r->Width, r->Height);
  }
-@@ -810,6 +859,20 @@ tritonResourceIsStagingBusy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResour
+@@ -810,6 +866,20 @@ tritonResourceIsStagingBusy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResour
      return FALSE;
  }
  
@@ -16673,7 +17015,7 @@ index 6297e75..4d3406b 100644
  void APIENTRY
  tritonResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
                                    UINT DstSubresource, const D3D10_DDI_BOX *pDstBox,
-@@ -818,6 +881,7 @@ tritonResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE h
+@@ -818,6 +888,7 @@ tritonResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE h
      PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hResource.pDrvPrivate);
      if (!pD || !r || !r->pResource) return;
@@ -16681,7 +17023,7 @@ index 6297e75..4d3406b 100644
      ID3D11DeviceContext1_UpdateSubresource(
          pD->pCtx1, r->pResource, DstSubresource,
          (const D3D11_BOX *)(pDstBox), pSrc, SrcRowPitch, SrcDepthPitch);
-@@ -832,6 +896,7 @@ tritonResourceUpdateSubresourceUP_11_1(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOU
+@@ -832,6 +903,7 @@ tritonResourceUpdateSubresourceUP_11_1(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOU
      PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hResource.pDrvPrivate);
      if (!pD || !r || !r->pResource) return;
@@ -16689,7 +17031,7 @@ index 6297e75..4d3406b 100644
      ID3D11DeviceContext1_UpdateSubresource1(
          pD->pCtx1, r->pResource, DstSubresource,
          (const D3D11_BOX *)(pDstBox), pSrc, SrcRowPitch, SrcDepthPitch, CopyFlags);
-@@ -859,6 +924,7 @@ tritonResourceCopyRegion(D3D10DDI_HDEVICE hDevice,
+@@ -859,6 +931,7 @@ tritonResourceCopyRegion(D3D10DDI_HDEVICE hDevice,
      PTRITON_RESOURCE d  = (PTRITON_RESOURCE)(hDst.pDrvPrivate);
      PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
      if (!pD || !d || !s || !d->pResource || !s->pResource) return;
@@ -16697,7 +17039,7 @@ index 6297e75..4d3406b 100644
      ID3D11DeviceContext1_CopySubresourceRegion(
          pD->pCtx1, d->pResource, DstSubresource, DstX, DstY, DstZ,
          s->pResource, SrcSubresource, (const D3D11_BOX *)(pSrcBox));
-@@ -875,6 +941,7 @@ tritonResourceCopyRegion_11_1(D3D10DDI_HDEVICE hDevice,
+@@ -875,6 +948,7 @@ tritonResourceCopyRegion_11_1(D3D10DDI_HDEVICE hDevice,
      PTRITON_RESOURCE d  = (PTRITON_RESOURCE)(hDst.pDrvPrivate);
      PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
      if (!pD || !d || !s || !d->pResource || !s->pResource) return;
@@ -16705,7 +17047,7 @@ index 6297e75..4d3406b 100644
      ID3D11DeviceContext1_CopySubresourceRegion1(
          pD->pCtx1, d->pResource, DstSubresource, DstX, DstY, DstZ,
          s->pResource, SrcSubresource, (const D3D11_BOX *)(pSrcBox), CopyFlags);
-@@ -929,8 +996,8 @@ tritonCs_ ## stage ## _Set10(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,
+@@ -929,8 +1003,8 @@ tritonCs_ ## stage ## _Set10(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,
                               const D3D10DDI_HRESOURCE *phB)                                 \
  {                                                                                           \
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);              \
@@ -16716,7 +17058,7 @@ index 6297e75..4d3406b 100644
      if (!tritonFillConstantBuffers(Start, N, phB, aB,                                       \
                         D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)) {                \
          return;                                                                             \
-@@ -954,8 +1021,8 @@ tritonCs_ ## stage ## _Set11_1(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,
+@@ -954,8 +1028,8 @@ tritonCs_ ## stage ## _Set11_1(D3D10DDI_HDEVICE hDevice, UINT Start, UINT N,
                                 const UINT *pFirst, const UINT *pNum)                        \
  {                                                                                           \
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);              \
@@ -18123,3 +18465,2396 @@ index e2da5c4..78e839e 100644
      } DUMMYUNIONNAME;
  } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
  #pragma pack()
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index acf5d10..f4f3cca 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -389,6 +389,14 @@ vn_device_fix_create_info(const struct vn_device *dev,
+       /* see vn_physical_device_get_native_extensions */
+       block_exts[block_count++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
+    }
++   if (app_exts->KHR_win32_keyed_mutex) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME;
++   }
++   if (app_exts->EXT_frame_boundary) {
++      /* see vn_physical_device_get_native_extensions */
++      block_exts[block_count++] = VK_EXT_FRAME_BOUNDARY_EXTENSION_NAME;
++   }
+ #endif
+ 
+    assert(extra_count <= ARRAY_SIZE(extra_exts));
+diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+index 4386d62..58dfad7 100644
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -141,6 +141,8 @@ vn_device_memory_import_handle(struct vn_device *dev,
+ 
+    vn_ring_roundtrip(dev->primary_ring);
+ 
++   const VkDeviceSize import_size =
++      MAX2(alloc_info->allocationSize, bo->shared_size);
+    const VkImportMemoryResourceInfoMESA import_memory_resource_info = {
+       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA,
+       .pNext = alloc_info->pNext,
+@@ -149,19 +151,19 @@ vn_device_memory_import_handle(struct vn_device *dev,
+    const VkMemoryAllocateInfo memory_allocate_info = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+       .pNext = &import_memory_resource_info,
+-      .allocationSize = alloc_info->allocationSize,
++      .allocationSize = import_size,
+       .memoryTypeIndex = alloc_info->memoryTypeIndex,
+    };
+-   result = vn_device_memory_alloc_simple(dev, mem, &memory_allocate_info);
++   VkDevice dev_handle = vn_device_to_handle(dev);
++   VkDeviceMemory mem_handle = vn_device_memory_to_handle(mem);
++   result = vn_call_vkAllocateMemory(dev->primary_ring, dev_handle,
++                                     &memory_allocate_info, NULL, &mem_handle);
+    if (result != VK_SUCCESS) {
+       vn_renderer_bo_unref(dev->renderer, bo);
+       return result;
+    }
+ 
+-   if (!is_kmt) {
+-      /* need to close import fd on success to avoid fd leak */
+-      CloseHandle((HANDLE) handle);
+-   }
++   mem->base.vk.size = import_size;
+    mem->base_bo = bo;
+ 
+    return VK_SUCCESS;
+@@ -474,7 +476,10 @@ vn_AllocateMemory(VkDevice device,
+    const VkImportMemoryWin32HandleInfoKHR *import_win32_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
+    if (import_win32_info) {
+-      const bool is_kmt = !(import_win32_info->handleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT);
++      const bool is_kmt =
++         (import_win32_info->handleType &
++          (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT |
++           VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT)) != 0;
+       result = vn_device_memory_import_handle(dev, mem, pAllocateInfo,
+                                               is_kmt, import_win32_info->handle);
+    } else {
+@@ -719,10 +724,14 @@ vn_GetMemoryWin32HandlePropertiesKHR(VkDevice device,
+    VkResult result = VK_SUCCESS;
+ 
+    if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT &&
+-       handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT)
++       handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT &&
++       handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT &&
++       handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT)
+       return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+ 
+-   const bool is_kmt = handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
++   const bool is_kmt =
++      handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT ||
++      handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+ 
+    result = vn_get_memory_handle_properties(
+       dev, is_kmt, handle, pMemoryWin32HandleProperties, &mem_type_bits);
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index 584ccb8..ab6c92b 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -821,6 +821,16 @@ vn_BindImageMemory2(VkDevice device,
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
+       if (pBindInfos[i].memory == VK_NULL_HANDLE)
+          return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++      else {
++         /* Only used for tracking written primary bos on Windows */
++         struct vn_image *img = vn_image_from_handle(pBindInfos[i].image);
++         struct vn_device_memory *mem =
++            vn_device_memory_from_handle(pBindInfos[i].memory);
++         if (img)
++            img->mem = mem;
++      }
++#endif
+    }
+ 
+    vn_async_vkBindImageMemory2(dev->primary_ring, device, bindInfoCount,
+diff --git a/src/virtio/vulkan/vn_image.h b/src/virtio/vulkan/vn_image.h
+index 4e18632..c012123 100644
+--- a/src/virtio/vulkan/vn_image.h
++++ b/src/virtio/vulkan/vn_image.h
+@@ -70,6 +70,10 @@ struct vn_image {
+       /* For VK_ANDROID_native_buffer, the WSI image owns the memory. */
+       struct vn_device_memory *anb_mem;
+    } wsi;
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   /* memory bound to this image */
++   struct vn_device_memory *mem;
++#endif
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_image,
+                                base.vk.base,
+diff --git a/src/virtio/vulkan/vn_instance.c b/src/virtio/vulkan/vn_instance.c
+index a02f1ec..23e38cc 100644
+--- a/src/virtio/vulkan/vn_instance.c
++++ b/src/virtio/vulkan/vn_instance.c
+@@ -115,9 +115,17 @@ vn_instance_init_renderer_versions(struct vn_instance *instance)
+              VK_VERSION_PATCH(instance_version));
+    }
+ 
+-   /* request at least VN_MIN_RENDERER_VERSION internally */
++   /* Request the highest API version mutually supported by the guest driver,
++    * host renderer, and protocol xml version so physical device feature and
++    * property queries (including Vulkan 1.2+ umbrella features such as
++    * VkPhysicalDeviceVulkan12Features::descriptorIndexing) match native
++    * drivers even when an application creates a Vulkan 1.0 or 1.1 instance
++    * against a 1.2+ physical device.
++    */
+    instance->renderer_api_version =
+-      MAX2(instance->base.vk.app_info.api_version, VN_MIN_RENDERER_VERSION);
++      MAX2(instance->base.vk.app_info.api_version,
++           MIN3(instance_version, VN_MAX_API_VERSION,
++                instance->renderer->info.vk_xml_version));
+ 
+    /* instance version for internal use is capped */
+    instance_version = MIN3(instance_version, instance->renderer_api_version,
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 3355409..22904f8 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -446,6 +446,11 @@ vn_physical_device_init_features(struct vn_physical_device *physical_dev)
+    feats->swapchainMaintenance1 = true;
+ #endif
+ 
++#if DETECT_OS_WINDOWS
++   if (supported_exts->EXT_frame_boundary)
++      feats->frameBoundary = true;
++#endif
++
+    /* Host commands require custom protocol level support. Disable it
+     * since it'd be non-trivial to make it performant.
+     */
+@@ -1051,6 +1056,12 @@ vn_physical_device_init_external_memory(
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+       physical_dev->external_memory.supported_handle_types |=
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++#elif DETECT_OS_WINDOWS
++      physical_dev->external_memory.supported_handle_types =
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT |
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT |
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT |
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+ #else
+       physical_dev->external_memory.supported_handle_types =
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+@@ -1218,7 +1229,9 @@ vn_physical_device_get_native_extensions(
+    if (physical_dev->external_memory.renderer_handle_type) {
+ #if DETECT_OS_WINDOWS
+       exts->KHR_external_memory_win32 = true;
+-      exts->KHR_win32_keyed_mutex = true;
++      exts->KHR_win32_keyed_mutex =
++         physical_dev->instance->renderer->info.has_keyed_mutex;
++      exts->EXT_frame_boundary = true;
+ #else
+       exts->KHR_external_memory_fd = true;
+       exts->EXT_external_memory_dma_buf = true;
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+index fd5d1c7..5b7986c 100644
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -18,7 +18,9 @@
+ 
+ #include "vn_command_buffer.h"
+ #include "vn_device.h"
++#include "vn_device_memory.h"
+ #include "vn_feedback.h"
++#include "vn_image.h"
+ #include "vn_instance.h"
+ #include "vn_physical_device.h"
+ #include "vn_query_pool.h"
+@@ -1009,6 +1011,9 @@ vn_queue_submission_prepare_submit(struct vn_queue_submission *submit)
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++vn_queue_wait_idle_internal(struct vn_device *dev, struct vn_queue *queue);
++
+ static VkResult
+ vn_queue_submit(struct vn_queue_submission *submit)
+ {
+@@ -1034,6 +1039,56 @@ vn_queue_submit(struct vn_queue_submission *submit)
+    if (!submit->batch_count && submit->fence_handle == VK_NULL_HANDLE)
+       return VK_SUCCESS;
+ 
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   bool need_acquire_roundtrip = false;
++   uint32_t km_release_count = 0;
++   for (uint32_t i = 0; i < submit->batch_count; i++) {
++      const void *batch_pnext =
++         submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2
++            ? submit->submit2_batches[i].pNext
++            : submit->submit_batches[i].pNext;
++      const VkWin32KeyedMutexAcquireReleaseInfoKHR *km =
++         vk_find_struct_const(batch_pnext,
++                              WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR);
++      if (km) {
++         for (uint32_t j = 0; j < km->acquireCount; j++) {
++            struct vn_device_memory *mem =
++               vn_device_memory_from_handle(km->pAcquireSyncs[j]);
++            result = vn_renderer_bo_acquire(dev->renderer, mem->base_bo,
++                                            km->pAcquireKeys[j],
++                                            km->pAcquireTimeouts[j]);
++            if (result != VK_SUCCESS) {
++               vn_queue_submission_cleanup(submit);
++               return vn_error(instance, result);
++            }
++            need_acquire_roundtrip = true;
++         }
++         km_release_count += km->releaseCount;
++      }
++
++      const VkFrameBoundaryEXT *fb =
++         vk_find_struct_const(batch_pnext, FRAME_BOUNDARY_EXT);
++      if (fb && fb->imageCount > 0) {
++         STACK_ARRAY(struct vn_renderer_bo *, bos, fb->imageCount);
++         uint32_t valid_bos = 0;
++         for (uint32_t j = 0; j < fb->imageCount; j++) {
++            struct vn_image *img = vn_image_from_handle(fb->pImages[j]);
++            struct vn_device_memory *mem = img ? img->mem : NULL;
++            struct vn_renderer_bo *bo = mem ? mem->base_bo : NULL;
++            if (bo)
++               bos[valid_bos++] = bo;
++         }
++         if (valid_bos > 0) {
++            vn_ring_roundtrip2(dev->primary_ring, valid_bos, bos);
++            need_acquire_roundtrip = false;
++         }
++         STACK_ARRAY_FINISH(bos);
++      }
++   }
++   if (need_acquire_roundtrip)
++      vn_ring_roundtrip(dev->primary_ring);
++#endif
++
+    if (VN_PERF(NO_ASYNC_QUEUE_SUBMIT)) {
+       if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
+          result = vn_call_vkQueueSubmit2(
+@@ -1092,6 +1147,53 @@ vn_queue_submit(struct vn_queue_submission *submit)
+       }
+    }
+ 
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   if (km_release_count > 0) {
++      /* Copy keyed-mutex release targets before cleaning up this submission
++       * and waiting via queue->wait_fence (which re-enters vn_queue_submit
++       * with an empty fence-only batch and reuses queue->storage). Venus
++       * forbids wire vkQueueWaitIdle commands on the ring.
++       */
++      STACK_ARRAY(struct vn_renderer_bo *, km_release_bos, km_release_count);
++      STACK_ARRAY(uint64_t, km_release_keys, km_release_count);
++      uint32_t km_idx = 0;
++      for (uint32_t i = 0; i < submit->batch_count; i++) {
++         const void *batch_pnext =
++            submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2
++               ? submit->submit2_batches[i].pNext
++               : submit->submit_batches[i].pNext;
++         const VkWin32KeyedMutexAcquireReleaseInfoKHR *km =
++            vk_find_struct_const(batch_pnext,
++                                 WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR);
++         if (!km)
++            continue;
++         for (uint32_t j = 0; j < km->releaseCount; j++) {
++            struct vn_device_memory *mem =
++               vn_device_memory_from_handle(km->pReleaseSyncs[j]);
++            km_release_bos[km_idx] = mem->base_bo;
++            km_release_keys[km_idx] = km->pReleaseKeys[j];
++            km_idx++;
++         }
++      }
++      assert(km_idx == km_release_count);
++
++      vn_queue_submission_cleanup(submit);
++
++      /* Wait for host Vulkan queue completion before releasing keyed mutex so
++       * D3D11/DXGI WSI sees finished pixels in the cross-process SHM surface.
++       */
++      result = vn_queue_wait_idle_internal(dev, queue);
++      for (uint32_t i = 0; result == VK_SUCCESS && i < km_release_count; i++) {
++         result = vn_renderer_bo_release(dev->renderer, km_release_bos[i],
++                                         km_release_keys[i]);
++      }
++
++      STACK_ARRAY_FINISH(km_release_bos);
++      STACK_ARRAY_FINISH(km_release_keys);
++      return result == VK_SUCCESS ? VK_SUCCESS : vn_error(instance, result);
++   }
++#endif
++
+    vn_queue_submission_cleanup(submit);
+ 
+    return VK_SUCCESS;
+@@ -1131,6 +1233,27 @@ vn_queue_submit_2_to_1(struct vn_device *dev,
+    VkProtectedSubmitInfo _protected;
+    VkDeviceGroupSubmitInfo _group;
+    VkTimelineSemaphoreSubmitInfo _timeline;
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   VkWin32KeyedMutexAcquireReleaseInfoKHR _keyed_mutex;
++   VkFrameBoundaryEXT _frame_boundary;
++
++   const VkWin32KeyedMutexAcquireReleaseInfoKHR *keyed_mutex =
++      vk_find_struct_const(submit->pNext,
++                           WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR);
++   if (keyed_mutex) {
++      _keyed_mutex = *keyed_mutex;
++      _keyed_mutex.pNext = pnext;
++      pnext = &_keyed_mutex;
++   }
++
++   const VkFrameBoundaryEXT *frame_boundary =
++      vk_find_struct_const(submit->pNext, FRAME_BOUNDARY_EXT);
++   if (frame_boundary) {
++      _frame_boundary = *frame_boundary;
++      _frame_boundary.pNext = pnext;
++      pnext = &_frame_boundary;
++   }
++#endif
+ 
+    STACK_ARRAY(VkSemaphore, _wait_sem_handles,
+                submit->waitSemaphoreInfoCount);
+@@ -1517,17 +1640,13 @@ vn_QueueBindSparse(VkQueue queue,
+    return VK_SUCCESS;
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_QueueWaitIdle(VkQueue _queue)
++static VkResult
++vn_queue_wait_idle_internal(struct vn_device *dev, struct vn_queue *queue)
+ {
+-   VN_TRACE_FUNC();
+-   struct vn_queue *queue = vn_queue_from_handle(_queue);
+-   VkDevice dev_handle = vk_device_to_handle(queue->base.vk.base.device);
+-   struct vn_device *dev = vn_device_from_handle(dev_handle);
++   VkDevice dev_handle = vn_device_to_handle(dev);
++   VkQueue queue_handle = vn_queue_to_handle(queue);
+    VkResult result;
+ 
+-   vn_wsi_flush(queue);
+-
+    /* lazily create queue wait fence for queue idle waiting */
+    if (queue->wait_fence == VK_NULL_HANDLE) {
+       const VkFenceCreateInfo create_info = {
+@@ -1542,7 +1661,7 @@ vn_QueueWaitIdle(VkQueue _queue)
+ 
+    result = vn_queue_submit(&(struct vn_queue_submission){
+       .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+-      .queue_handle = _queue,
++      .queue_handle = queue_handle,
+       .fence_handle = queue->wait_fence,
+    });
+    if (result != VK_SUCCESS)
+@@ -1552,7 +1671,20 @@ vn_QueueWaitIdle(VkQueue _queue)
+       vn_WaitForFences(dev_handle, 1, &queue->wait_fence, true, UINT64_MAX);
+    vn_ResetFences(dev_handle, 1, &queue->wait_fence);
+ 
+-   return vn_result(dev->instance, result);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_QueueWaitIdle(VkQueue _queue)
++{
++   VN_TRACE_FUNC();
++   struct vn_queue *queue = vn_queue_from_handle(_queue);
++   VkDevice dev_handle = vk_device_to_handle(queue->base.vk.base.device);
++   struct vn_device *dev = vn_device_from_handle(dev_handle);
++
++   vn_wsi_flush(queue);
++
++   return vn_result(dev->instance, vn_queue_wait_idle_internal(dev, queue));
+ }
+ 
+ /* fence commands */
+diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+index dbee43f..8d9f38a 100644
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -26,6 +26,11 @@ struct vn_renderer_bo {
+    /* for internal use only */
+    size_t mmap_size;
+    void *mmap_ptr;
++#if DETECT_OS_WINDOWS
++   uint64_t shared_pitch;
++   uint64_t shared_offset;
++   uint64_t shared_size;
++#endif
+ };
+ 
+ /*
+@@ -63,6 +68,9 @@ struct vn_renderer_info {
+    bool has_external_sync;
+    bool has_implicit_fencing;
+    bool has_guest_vram;
++#if DETECT_OS_WINDOWS
++   bool has_keyed_mutex;
++#endif
+ 
+    uint32_t max_timeline_count;
+ 
+@@ -165,6 +173,13 @@ struct vn_renderer_bo_ops {
+                                   VkMemoryPropertyFlags flags,
+                                   const VkMemoryAllocateInfo *alloc_info,
+                                   struct vn_renderer_bo **out_bo);
++   VkResult (*acquire)(struct vn_renderer *renderer,
++                       struct vn_renderer_bo *bo,
++                       uint64_t key,
++                       uint32_t timeout);
++   VkResult (*release)(struct vn_renderer *renderer,
++                       struct vn_renderer_bo *bo,
++                       uint64_t key);
+ #else
+    VkResult (*create_from_dma_buf)(struct vn_renderer *renderer,
+                                    VkDeviceSize size,
+@@ -402,6 +417,23 @@ vn_renderer_bo_create_from_handle(struct vn_renderer *renderer,
+    *out_bo = bo;
+    return VK_SUCCESS;
+ }
++
++static inline VkResult
++vn_renderer_bo_acquire(struct vn_renderer *renderer,
++                       struct vn_renderer_bo *bo,
++                       uint64_t key,
++                       uint32_t timeout)
++{
++   return renderer->bo_ops.acquire(renderer, bo, key, timeout);
++}
++
++static inline VkResult
++vn_renderer_bo_release(struct vn_renderer *renderer,
++                       struct vn_renderer_bo *bo,
++                       uint64_t key)
++{
++   return renderer->bo_ops.release(renderer, bo, key);
++}
+ #else
+ static inline VkResult
+ vn_renderer_bo_create_from_dma_buf(struct vn_renderer *renderer,
+diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
+index 8a013b0..16092c6 100644
+--- a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
+@@ -47,6 +47,9 @@ struct virtgpu_bo {
+    } /* resource */;
+    uint32_t blob_flags;
+    uint64_t cookie;
++   D3DKMT_HANDLE keyed_mutex;
++   D3DKMT_HANDLE legacy_fence;
++   uint64_t fence_value;
+    /* KMD-owned BAR window handed out by RES_INFO; NULL means map by lock. */
+    void *kmd_va;
+ };
+@@ -72,6 +75,12 @@ struct virtgpu_sync {
+    uint32_t syncobj_handle;
+ };
+ 
++struct virtgpu_cpu_sync {
++   struct list_head head;
++   D3DKMT_HANDLE sync_obj;
++   HANDLE event;
++};
++
+ struct virtgpu {
+    struct vn_renderer base;
+ 
+@@ -88,6 +97,7 @@ struct virtgpu {
+          PFND3DKMT_ESCAPE escape;
+          PFND3DKMT_RENDER render;
+          PFND3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 signalSynchronizationObject2;
++         PFND3DKMT_CREATESYNCHRONIZATIONOBJECT2 createSynchronizationObject2;
+          PFND3DKMT_CREATECONTEXT createContext;
+          PFND3DKMT_DESTROYCONTEXT destroyContext;
+          PFND3DKMT_CREATEALLOCATION createAllocation;
+@@ -96,6 +106,12 @@ struct virtgpu {
+          PFND3DKMT_UNLOCK unlock;
+          PFND3DKMT_QUERYRESOURCEINFO queryResourceInfo;
+          PFND3DKMT_OPENRESOURCE openResource;
++         PFND3DKMT_QUERYRESOURCEINFOFROMNTHANDLE queryResourceInfoFromNtHandle;
++         PFND3DKMT_OPENRESOURCEFROMNTHANDLE openResourceFromNtHandle;
++         PFND3DKMT_ACQUIREKEYEDMUTEX acquireKeyedMutex;
++         PFND3DKMT_RELEASEKEYEDMUTEX releaseKeyedMutex;
++         PFND3DKMT_DESTROYKEYEDMUTEX destroyKeyedMutex;
++         PFND3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroySynchronizationObject;
+          PFND3DKMT_CREATEDEVICE createDevice;
+          PFND3DKMT_DESTROYDEVICE destroyDevice;
+          PFND3DKMT_OPENADAPTERFROMHDC openAdapterFromHdc;
+@@ -132,6 +148,11 @@ struct virtgpu {
+ 
+    /* The KMD runs under GpuMmu: blob map/unmap take the BY_ID wire. */
+    bool wddm2;
++   /* Cached once Windows 7 (WDDM 1.1) rejects Flags.EnqueueCpuEvent so
++    * virtgpu_ioctl_signal falls back directly to D3DDDI_CPU_NOTIFICATION. */
++   bool no_enqueue_cpu_event;
++   mtx_t cpu_sync_lock;
++   struct list_head pending_cpu_syncs;
+ 
+    struct {
+       uint32_t id;
+@@ -594,6 +615,15 @@ virtgpu_ioctl_create_context(struct virtgpu *gpu)
+ 
+       NTSTATUS status = gpu->d3dkmt.cb.createContext(&context);
+       if (!NT_SUCCESS(status)) {
++         /* Older WDDM 1.0/1.1 runtimes may reject D3DKMT_CLIENTHINT_VULKAN;
++          * retry with D3DKMT_CLIENTHINT_UNKNOWN (0). */
++         memset(&context, 0, sizeof(context));
++         context.hDevice = gpu->d3dkmt.device;
++         context.ClientHint = D3DKMT_CLIENTHINT_UNKNOWN;
++         status = gpu->d3dkmt.cb.createContext(&context);
++      }
++      if (!NT_SUCCESS(status)) {
++         vn_log(gpu->instance, "D3DKMTCreateContext failed: 0x%lx", status);
+          return status;
+       }
+ 
+@@ -670,9 +700,67 @@ virtgpu_ioctl_render(struct virtgpu *gpu,
+    }
+ }
+ 
++static void
++virtgpu_destroy_cpu_sync_obj(struct virtgpu *gpu, D3DKMT_HANDLE sync_obj)
++{
++   if (sync_obj && gpu->d3dkmt.cb.destroySynchronizationObject) {
++      D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = {
++         .hSyncObject = sync_obj,
++      };
++      gpu->d3dkmt.cb.destroySynchronizationObject(&destroy);
++   }
++}
++
++static void
++virtgpu_reap_cpu_syncs(struct virtgpu *gpu, bool force_all)
++{
++   mtx_lock(&gpu->cpu_sync_lock);
++   list_for_each_entry_safe(struct virtgpu_cpu_sync, entry,
++                            &gpu->pending_cpu_syncs, head) {
++      if (force_all || WaitForSingleObject(entry->event, 0) == WAIT_OBJECT_0) {
++         list_del(&entry->head);
++         virtgpu_destroy_cpu_sync_obj(gpu, entry->sync_obj);
++         CloseHandle(entry->event);
++         free(entry);
++      }
++   }
++   mtx_unlock(&gpu->cpu_sync_lock);
++}
++
++static void
++virtgpu_track_cpu_sync(struct virtgpu *gpu,
++                       D3DKMT_HANDLE sync_obj,
++                       HANDLE fence)
++{
++   virtgpu_reap_cpu_syncs(gpu, false);
++
++   struct virtgpu_cpu_sync *entry = calloc(1, sizeof(*entry));
++   HANDLE dup_event = NULL;
++   HANDLE proc = GetCurrentProcess();
++   if (entry && DuplicateHandle(proc, fence, proc, &dup_event, 0, FALSE,
++                                DUPLICATE_SAME_ACCESS)) {
++      entry->sync_obj = sync_obj;
++      entry->event = dup_event;
++      mtx_lock(&gpu->cpu_sync_lock);
++      list_addtail(&entry->head, &gpu->pending_cpu_syncs);
++      mtx_unlock(&gpu->cpu_sync_lock);
++      return;
++   }
++
++   free(entry);
++   /* Fallback if tracking allocation failed: wait until the kernel retires
++    * the signal before destroying the CPU notification sync object. */
++   WaitForSingleObject(fence, INFINITE);
++   virtgpu_destroy_cpu_sync_obj(gpu, sync_obj);
++}
++
+ static NTSTATUS
+-virtgpu_ioctl_signal(struct virtgpu *gpu, HANDLE fence)
++virtgpu_ioctl_signal(struct virtgpu *gpu,
++                     HANDLE fence,
++                     D3DKMT_HANDLE *out_cpu_sync)
+ {
++   *out_cpu_sync = 0;
++
+    if (gpu->ddicb != NULL) {
+       D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal = {
+            .hContext = gpu->ctx.h,
+@@ -687,17 +775,66 @@ virtgpu_ioctl_signal(struct virtgpu *gpu, HANDLE fence)
+          gpu, gpu->ddicb->pKTCallbacks->pfnSignalSynchronizationObject2Cb(
+                  gpu->ddicb->hRTDevice, &signal));
+    } else {
+-      D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 signal = {
+-           .hContext = gpu->ctx.kmt,
+-           .ObjectCount = 0,
+-           .BroadcastContextCount = 0,
+-           .Flags = {
+-               .EnqueueCpuEvent = TRUE,
+-           },
+-           .CpuEventHandle = fence,
+-       };
++      if (!gpu->d3dkmt.cb.signalSynchronizationObject2)
++         return STATUS_NOT_SUPPORTED;
++
++      NTSTATUS status = STATUS_INVALID_PARAMETER;
++      if (!gpu->no_enqueue_cpu_event) {
++         D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 signal = {
++              .hContext = gpu->ctx.kmt,
++              .ObjectCount = 0,
++              .BroadcastContextCount = 0,
++              .Flags = {
++                  .EnqueueCpuEvent = TRUE,
++              },
++              .CpuEventHandle = fence,
++          };
++         status = gpu->d3dkmt.cb.signalSynchronizationObject2(&signal);
++         if (status != STATUS_INVALID_PARAMETER)
++            return status;
++         gpu->no_enqueue_cpu_event = true;
++      }
+ 
+-      return gpu->d3dkmt.cb.signalSynchronizationObject2(&signal);
++      /* Windows 7 (WDDM 1.1) rejects Flags.EnqueueCpuEvent (WDDM 1.2+);
++       * fall back to a D3DDDI_CPU_NOTIFICATION sync object wrapping `fence`. */
++      if (!gpu->d3dkmt.cb.createSynchronizationObject2 ||
++          !gpu->d3dkmt.cb.destroySynchronizationObject) {
++         vn_log(gpu->instance,
++                "D3DKMTCreateSynchronizationObject2 unavailable for Win7 fallback");
++         return status;
++      }
++
++      D3DKMT_CREATESYNCHRONIZATIONOBJECT2 create = {
++         .hDevice = gpu->d3dkmt.device,
++         .Info = {
++            .Type = D3DDDI_CPU_NOTIFICATION,
++            .CPUNotification = { .Event = fence },
++         },
++      };
++      status = gpu->d3dkmt.cb.createSynchronizationObject2(&create);
++      if (!NT_SUCCESS(status)) {
++         vn_log(gpu->instance,
++                "D3DKMTCreateSynchronizationObject2(CPU_NOTIFICATION) failed: 0x%lx",
++                status);
++         return status;
++      }
++
++      D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 sig = {
++         .hContext = gpu->ctx.kmt,
++         .ObjectCount = 1,
++         .ObjectHandleArray = { create.hSyncObject },
++      };
++      status = gpu->d3dkmt.cb.signalSynchronizationObject2(&sig);
++      if (!NT_SUCCESS(status)) {
++         vn_log(gpu->instance,
++                "D3DKMTSignalSynchronizationObject2(CPU_NOTIFICATION) failed: 0x%lx",
++                status);
++         virtgpu_destroy_cpu_sync_obj(gpu, create.hSyncObject);
++         return status;
++      }
++
++      *out_cpu_sync = create.hSyncObject;
++      return STATUS_SUCCESS;
+    }
+ }
+ 
+@@ -733,18 +870,27 @@ sim_submit(struct virtgpu *gpu, const struct vn_renderer_submit *submit)
+       mtx_unlock(&gpu->ctx.lock);
+       if (!NT_SUCCESS(status)) {
+          vn_log(gpu->instance, "failed to render: 0x%lx", status);
++         ret = VK_ERROR_DEVICE_LOST;
+          break;
+       }
+ 
+       if (batch->sync_count > 0) {
+          HANDLE fence = CreateEventA(NULL, TRUE, FALSE, NULL);
++         if (!fence) {
++            ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++            break;
++         }
+          // vn_log(gpu->instance, "created handle %p", fence);
+-         NTSTATUS status = virtgpu_ioctl_signal(gpu, fence);
++         D3DKMT_HANDLE cpu_sync = 0;
++         NTSTATUS status = virtgpu_ioctl_signal(gpu, fence, &cpu_sync);
+          if (!NT_SUCCESS(status)) {
+             vn_log(gpu->instance, "failed to execbuffer: 0x%lx", status);
+             CloseHandle(fence);
++            ret = VK_ERROR_DEVICE_LOST;
+             break;
+          }
++         if (cpu_sync)
++            virtgpu_track_cpu_sync(gpu, cpu_sync, fence);
+ 
+          ret = sim_submit_signal_syncs(gpu, fence, batch->syncs,
+                                        batch->sync_values, batch->sync_count,
+@@ -837,14 +983,19 @@ virtgpu_ioctl_wait(struct virtgpu *gpu)
+       return STATUS_NO_MEMORY;
+    }
+    // vn_log(gpu->instance, "created handle %p", fence);
+-   NTSTATUS status = virtgpu_ioctl_signal(gpu, fence);
++   D3DKMT_HANDLE cpu_sync = 0;
++   NTSTATUS status = virtgpu_ioctl_signal(gpu, fence, &cpu_sync);
+    if (!NT_SUCCESS(status)) {
++      vn_log(gpu->instance, "virtgpu_ioctl_wait: signal failed: 0x%lx", status);
+       CloseHandle(fence);
+       return status;
+    }
+    // vn_log(gpu->instance, "waiting for handle %p", fence);
+    DWORD wr = WaitForSingleObject(fence, INFINITE);
++   virtgpu_destroy_cpu_sync_obj(gpu, cpu_sync);
+    CloseHandle(fence);
++   if (gpu->no_enqueue_cpu_event)
++      virtgpu_reap_cpu_syncs(gpu, false);
+    if (wr != WAIT_OBJECT_0) {
+       return STATUS_ABANDONED_WAIT_0;
+    }
+@@ -1358,11 +1509,14 @@ virtgpu_find_adapter(struct virtgpu *gpu)
+       if (_strnicmp(adapter.DeviceID, VIRTGPU_WIN_DEVICE_ID,
+                     strlen(VIRTGPU_WIN_DEVICE_ID)) == 0) {
+          HDC hdc = CreateDC(NULL, adapter.DeviceName, NULL, NULL);
++         if (!hdc)
++            continue;
+          D3DKMT_OPENADAPTERFROMHDC open_adapter = {
+             .hDc = hdc,
+          };
+ 
+          NTSTATUS status = gpu->d3dkmt.cb.openAdapterFromHdc(&open_adapter);
++         DeleteDC(hdc);
+          if (!NT_SUCCESS(status)) {
+             if (VN_DEBUG(INIT)) {
+                vn_log(gpu->instance, "failed to open adapter %s: 0x%lx",
+@@ -1371,7 +1525,6 @@ virtgpu_find_adapter(struct virtgpu *gpu)
+ 
+             continue;
+          }
+-         // TODO: ReleaseDC(NULL, hdc);
+          gpu->d3dkmt.adapter = open_adapter.hAdapter;
+          gpu->d3dkmt.luid = open_adapter.AdapterLuid;
+ 
+@@ -1464,6 +1617,8 @@ virtgpu_open(struct virtgpu *gpu, void *info)
+          (void *)GetProcAddress(gdi32lib, "D3DKMTRender");
+       gpu->d3dkmt.cb.signalSynchronizationObject2 = (void *)GetProcAddress(
+          gdi32lib, "D3DKMTSignalSynchronizationObject2");
++      gpu->d3dkmt.cb.createSynchronizationObject2 = (void *)GetProcAddress(
++         gdi32lib, "D3DKMTCreateSynchronizationObject2");
+       gpu->d3dkmt.cb.createContext =
+          (void *)GetProcAddress(gdi32lib, "D3DKMTCreateContext");
+       gpu->d3dkmt.cb.destroyContext =
+@@ -1479,6 +1634,18 @@ virtgpu_open(struct virtgpu *gpu, void *info)
+          (void *)GetProcAddress(gdi32lib, "D3DKMTQueryResourceInfo");
+       gpu->d3dkmt.cb.openResource =
+          (void *)GetProcAddress(gdi32lib, "D3DKMTOpenResource");
++      gpu->d3dkmt.cb.queryResourceInfoFromNtHandle = (void *)GetProcAddress(
++         gdi32lib, "D3DKMTQueryResourceInfoFromNtHandle");
++      gpu->d3dkmt.cb.openResourceFromNtHandle = (void *)GetProcAddress(
++         gdi32lib, "D3DKMTOpenResourceFromNtHandle");
++      gpu->d3dkmt.cb.acquireKeyedMutex =
++         (void *)GetProcAddress(gdi32lib, "D3DKMTAcquireKeyedMutex");
++      gpu->d3dkmt.cb.releaseKeyedMutex =
++         (void *)GetProcAddress(gdi32lib, "D3DKMTReleaseKeyedMutex");
++      gpu->d3dkmt.cb.destroyKeyedMutex =
++         (void *)GetProcAddress(gdi32lib, "D3DKMTDestroyKeyedMutex");
++      gpu->d3dkmt.cb.destroySynchronizationObject = (void *)GetProcAddress(
++         gdi32lib, "D3DKMTDestroySynchronizationObject");
+       gpu->d3dkmt.cb.createDevice =
+          (void *)GetProcAddress(gdi32lib, "D3DKMTCreateDevice");
+       gpu->d3dkmt.cb.destroyDevice =
+@@ -1488,14 +1655,16 @@ virtgpu_open(struct virtgpu *gpu, void *info)
+       gpu->d3dkmt.cb.closeAdapter =
+          (void *)GetProcAddress(gdi32lib, "D3DKMTCloseAdapter");
+ 
+-      NTSTATUS status = virtgpu_find_adapter(gpu);
+-      if (!NT_SUCCESS(status)) {
++      VkResult find_res = virtgpu_find_adapter(gpu);
++      if (find_res != VK_SUCCESS) {
++         vn_log(gpu->instance, "virtgpu_find_adapter failed: %d", find_res);
+          return VK_ERROR_DEVICE_LOST;
+       }
+    }
+ 
+    NTSTATUS status = virtgpu_ioctl_create_device(gpu);
+    if (!NT_SUCCESS(status)) {
++      vn_log(gpu->instance, "D3DKMTCreateDevice failed: 0x%lx", status);
+       return VK_ERROR_DEVICE_LOST;
+    }
+ 
+@@ -1638,6 +1807,195 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
+    }
+ }
+ 
++static NTSTATUS
++virtgpu_ioctl_open_resource_from_nthandle(struct virtgpu *gpu,
++                                          HANDLE nt_handle,
++                                          D3DKMT_HANDLE *alloc,
++                                          D3DKMT_HANDLE *res_kmt_local,
++                                          D3DKMT_HANDLE *keyed_mutex,
++                                          D3DKMT_HANDLE *legacy_fence,
++                                          VIOGPU_RES_INFO_REQ *res_info,
++                                          uint64_t *cookie,
++                                          uint64_t *shared_pitch,
++                                          uint64_t *shared_offset,
++                                          uint64_t *shared_size)
++{
++   *cookie = 0;
++   *keyed_mutex = 0;
++   *legacy_fence = 0;
++   *shared_pitch = 0;
++   *shared_offset = 0;
++   *shared_size = 0;
++
++   if (gpu->ddicb != NULL || !gpu->d3dkmt.cb.queryResourceInfoFromNtHandle ||
++       !gpu->d3dkmt.cb.openResourceFromNtHandle) {
++      return STATUS_NOT_SUPPORTED;
++   }
++
++   D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE query = {
++      .hDevice = gpu->d3dkmt.device,
++      .hNtHandle = nt_handle,
++   };
++   NTSTATUS status = gpu->d3dkmt.cb.queryResourceInfoFromNtHandle(&query);
++   if (!NT_SUCCESS(status))
++      return status;
++
++   if (query.NumAllocations == 0)
++      return STATUS_INVALID_PARAMETER;
++
++   size_t runtime_data_off = 0;
++   size_t res_priv_off =
++      runtime_data_off + align64(query.PrivateRuntimeDataSize, 8);
++   size_t alloc_priv_off =
++      res_priv_off + align64(query.ResourcePrivateDriverDataSize, 8);
++   size_t alloc_list_off =
++      alloc_priv_off + align64(query.TotalPrivateDriverDataSize, 8);
++
++   size_t total_size = alloc_list_off + sizeof(D3DDDI_OPENALLOCATIONINFO2) *
++                                           query.NumAllocations;
++   void *data = calloc(total_size, 1);
++   if (!data)
++      return STATUS_NO_MEMORY;
++   uintptr_t p = (uintptr_t)data;
++
++   void *runtime = (void *)(p + runtime_data_off);
++   void *resource_priv = (void *)(p + res_priv_off);
++   uint8_t *full_alloc_priv = (uint8_t *)(p + alloc_priv_off);
++   D3DDDI_OPENALLOCATIONINFO2 *alloc_list = (void *)(p + alloc_list_off);
++
++   const uint32_t priv_per_alloc =
++      query.TotalPrivateDriverDataSize / query.NumAllocations;
++   for (uint32_t i = 0; i < query.NumAllocations; i++) {
++      alloc_list[i].pPrivateDriverData = full_alloc_priv + priv_per_alloc * i;
++      alloc_list[i].PrivateDriverDataSize = priv_per_alloc;
++   }
++
++   D3DKMT_OPENRESOURCEFROMNTHANDLE open = {
++      .hDevice = gpu->d3dkmt.device,
++      .hNtHandle = nt_handle,
++      .NumAllocations = query.NumAllocations,
++      .pOpenAllocationInfo2 = alloc_list,
++      .pResourcePrivateDriverData = resource_priv,
++      .ResourcePrivateDriverDataSize = query.ResourcePrivateDriverDataSize,
++      .pPrivateRuntimeData = runtime,
++      .PrivateRuntimeDataSize = query.PrivateRuntimeDataSize,
++      .pTotalPrivateDriverDataBuffer = full_alloc_priv,
++      .TotalPrivateDriverDataBufferSize = query.TotalPrivateDriverDataSize,
++   };
++
++   status = gpu->d3dkmt.cb.openResourceFromNtHandle(&open);
++   if (!NT_SUCCESS(status))
++      goto end;
++
++   const VIOGPU_CREATE_ALLOCATION_EXCHANGE *alloc_priv =
++      alloc_list[0].pPrivateDriverData;
++   if (alloc_priv &&
++       alloc_list[0].PrivateDriverDataSize >=
++          sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX)) {
++      *cookie =
++         ((const VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX *)alloc_priv)
++            ->LookupCookie;
++   }
++   if (alloc_priv &&
++       alloc_list[0].PrivateDriverDataSize >=
++          sizeof(VIOGPU_CREATE_ALLOCATION_EXCHANGE) &&
++       alloc_priv->Type == VIOGPU_RESOURCE_TYPE_SHARED) {
++      if (*cookie == 0) {
++         *cookie = VioGpuSharedTexCookie(
++            alloc_priv->OptionsShared.create_ctx_id,
++            alloc_priv->OptionsShared.blob_id);
++      }
++      if (alloc_priv->OptionsShared.plane_count >= 1) {
++         *shared_pitch = alloc_priv->OptionsShared.planes[0].pitch;
++         *shared_offset = alloc_priv->OptionsShared.planes[0].offset;
++         *shared_size = alloc_priv->OptionsShared.planes[0].offset +
++                        alloc_priv->OptionsShared.allocation_size;
++      }
++   }
++
++   *alloc = alloc_list[0].hAllocation;
++   *res_kmt_local = open.hResource;
++   *keyed_mutex = open.hKeyedMutex;
++   *legacy_fence = open.hSyncObject;
++
++   VIOGPU_ESCAPE res_esc = {
++      .Type = VIOGPU_RES_INFO,
++      .DataLength = sizeof(res_esc.ResourceInfo),
++      .ResourceInfo = {
++         .ResHandle = *alloc,
++         .LookupCookie = *cookie,
++      },
++   };
++   status = virtgpu_ioctl_escape(gpu, &res_esc);
++   if (!NT_SUCCESS(status))
++      goto end;
++   *res_info = res_esc.ResourceInfo;
++
++end:
++   free(data);
++   return status;
++}
++
++static VkResult
++virtgpu_bo_acquire(struct vn_renderer *renderer,
++                   struct vn_renderer_bo *bo_,
++                   uint64_t key,
++                   uint32_t timeout_ms)
++{
++   struct virtgpu *gpu = (struct virtgpu *)renderer;
++   struct virtgpu_bo *bo = (struct virtgpu_bo *)bo_;
++
++   if (!gpu->d3dkmt.cb.acquireKeyedMutex || bo->keyed_mutex == 0)
++      return VK_ERROR_DEVICE_LOST;
++
++   LARGE_INTEGER timeout = {
++      .QuadPart = (int64_t)timeout_ms * -10000ll,
++   };
++   D3DKMT_ACQUIREKEYEDMUTEX acquire = {
++      .hKeyedMutex = bo->keyed_mutex,
++      .Key = key,
++      .pTimeout = timeout_ms != INFINITE ? &timeout : NULL,
++   };
++   NTSTATUS status = gpu->d3dkmt.cb.acquireKeyedMutex(&acquire);
++   if (status == STATUS_TIMEOUT)
++      return VK_TIMEOUT;
++   if (!NT_SUCCESS(status)) {
++      vn_log(gpu->instance, "failed to acquire keyed mutex: 0x%lx", status);
++      return VK_ERROR_DEVICE_LOST;
++   }
++   bo->fence_value = acquire.FenceValue;
++   return VK_SUCCESS;
++}
++
++static VkResult
++virtgpu_bo_release(struct vn_renderer *renderer,
++                   struct vn_renderer_bo *bo_,
++                   uint64_t key)
++{
++   struct virtgpu *gpu = (struct virtgpu *)renderer;
++   struct virtgpu_bo *bo = (struct virtgpu_bo *)bo_;
++
++   if (!gpu->d3dkmt.cb.releaseKeyedMutex || bo->keyed_mutex == 0)
++      return VK_ERROR_DEVICE_LOST;
++
++   /* Venus drains host Vulkan work via vn_queue_wait_idle_internal() before
++    * releasing the keyed mutex and does not signal bo->legacy_fence on the
++    * WDDM GPU timeline. Keep bo->fence_value unchanged so the next D3D11
++    * acquirer does not stall its WDDM context on an unsignaled fence value.
++    */
++   D3DKMT_RELEASEKEYEDMUTEX release = {
++      .hKeyedMutex = bo->keyed_mutex,
++      .Key = key,
++      .FenceValue = bo->fence_value,
++   };
++   NTSTATUS status = gpu->d3dkmt.cb.releaseKeyedMutex(&release);
++   if (!NT_SUCCESS(status)) {
++      vn_log(gpu->instance, "failed to release keyed mutex: 0x%lx", status);
++      return VK_ERROR_DEVICE_LOST;
++   }
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+                               VkDeviceSize size,
+@@ -1653,24 +2011,29 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+ 
+    VIOGPU_RES_INFO_REQ res_info = {};
+    uint64_t cookie = 0;
++   uint64_t shared_pitch = 0, shared_offset = 0, shared_size = 0;
++   D3DKMT_HANDLE alloc = 0, kmt_local = 0, kmt_global = 0;
++   D3DKMT_HANDLE keyed_mutex = 0, legacy_fence = 0;
+ 
+    mtx_lock(&gpu->win32_handle_import_mutex);
+ 
+-   // TODO: virtgpu_ioctl_open_resource_from_nthandle
+-   assert(is_kmt);
+-
+-   D3DKMT_HANDLE alloc, kmt_local,
++   NTSTATUS status;
++   if (is_kmt) {
+       kmt_global = (D3DKMT_HANDLE)(uintptr_t)handle;
+-
+-   const VkD3DDDIOpenResource *d3d_open =
+-      vk_find_struct_const(alloc_info, D3DDDI_OPEN_RESOURCE);
+-
+-   NTSTATUS status =
+-      virtgpu_ioctl_open_resource(gpu, kmt_global, &alloc, &kmt_local,
+-                                  &res_info, &cookie, d3d_open);
++      const VkD3DDDIOpenResource *d3d_open =
++         vk_find_struct_const(alloc_info, D3DDDI_OPEN_RESOURCE);
++      status = virtgpu_ioctl_open_resource(gpu, kmt_global, &alloc, &kmt_local,
++                                           &res_info, &cookie, d3d_open);
++   } else {
++      status = virtgpu_ioctl_open_resource_from_nthandle(
++         gpu, (HANDLE)handle, &alloc, &kmt_local, &keyed_mutex, &legacy_fence,
++         &res_info, &cookie, &shared_pitch, &shared_offset, &shared_size);
++   }
+    if (!NT_SUCCESS(status)) {
+-      vn_log(gpu->instance, "failed to open resource: 0x%lx", status);
+-      return VK_ERROR_DEVICE_LOST;
++      vn_log(gpu->instance, "failed to open resource (is_kmt=%d): 0x%lx",
++             is_kmt, status);
++      mtx_unlock(&gpu->win32_handle_import_mutex);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+ 
+    if (!alloc)
+@@ -1745,10 +2108,15 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+             .refcount = VN_REFCOUNT_INIT(1),
+             .res_id = res_info.Id,
+             .mmap_size = mmap_size,
++            .shared_pitch = shared_pitch,
++            .shared_offset = shared_offset,
++            .shared_size = shared_size,
+          },
+          .alloc = alloc,
+          .blob_flags = blob_flags,
+          .cookie = cookie,
++         .keyed_mutex = keyed_mutex,
++         .legacy_fence = legacy_fence,
+          /* RES_INFO mapped the KMD-owned window into this process (WDDM2);
+           * D3DKMTLock would return staging pages. */
+          .kmd_va = (blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE)
+@@ -1973,10 +2341,22 @@ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
+     * tracked handles.
+     */
+    const D3DKMT_HANDLE alloc = bo->alloc, kmt = bo->kmt.local;
++   const D3DKMT_HANDLE km = bo->keyed_mutex, lf = bo->legacy_fence;
+    const HANDLE h = bo->h;
+    bo->alloc = 0;
+    bo->kmt.local = 0;
++   bo->keyed_mutex = 0;
++   bo->legacy_fence = 0;
++   bo->fence_value = 0;
+    bo->h = NULL;
++   if (km && gpu->d3dkmt.cb.destroyKeyedMutex) {
++      D3DKMT_DESTROYKEYEDMUTEX destroy_km = { .hKeyedMutex = km };
++      gpu->d3dkmt.cb.destroyKeyedMutex(&destroy_km);
++   }
++   if (lf && gpu->d3dkmt.cb.destroySynchronizationObject) {
++      D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy_lf = { .hSyncObject = lf };
++      gpu->d3dkmt.cb.destroySynchronizationObject(&destroy_lf);
++   }
+    virtgpu_ioctl_resource_destroy_blob(gpu, alloc, kmt, h);
+ 
+    mtx_unlock(&gpu->win32_handle_import_mutex);
+@@ -2266,6 +2646,12 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
+    //if (gpu->bo_blob_mem == VIOGPU_BLOB_MEM_HOST3D && capset->use_guest_vram)
+    //   info->has_guest_vram = true;
+    info->has_guest_vram = false;
++   info->has_keyed_mutex =
++      gpu->ddicb == NULL &&
++      gpu->d3dkmt.cb.queryResourceInfoFromNtHandle != NULL &&
++      gpu->d3dkmt.cb.openResourceFromNtHandle != NULL &&
++      gpu->d3dkmt.cb.acquireKeyedMutex != NULL &&
++      gpu->d3dkmt.cb.releaseKeyedMutex != NULL;
+ 
+    if (gpu->ddicb != NULL) {
+       info->id.has_luid = true;
+@@ -2322,8 +2708,9 @@ virtgpu_destroy(struct vn_renderer *renderer,
+ 
+    vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
+ 
+-   if (gpu->ctx.h)
++   if (gpu->ddicb != NULL ? (gpu->ctx.h != NULL) : (gpu->ctx.kmt != 0))
+       virtgpu_ioctl_destroy_context(gpu);
++   virtgpu_reap_cpu_syncs(gpu, true);
+    if (gpu->d3dkmt.device)
+       virtgpu_ioctl_destroy_device(gpu);
+    if (gpu->d3dkmt.adapter)
+@@ -2331,6 +2718,7 @@ virtgpu_destroy(struct vn_renderer *renderer,
+    if (gpu->d3dkmt.lib)
+       FreeLibrary(gpu->d3dkmt.lib);
+ 
++   mtx_destroy(&gpu->cpu_sync_lock);
+    mtx_destroy(&gpu->win32_handle_import_mutex);
+    mtx_destroy(&gpu->ctx.lock);
+ 
+@@ -2351,6 +2739,8 @@ virtgpu_init(struct virtgpu *gpu, void *info)
+    util_sparse_array_init(&gpu->bo_array, sizeof(struct virtgpu_bo), 1024);
+ 
+    mtx_init(&gpu->win32_handle_import_mutex, mtx_plain);
++   mtx_init(&gpu->cpu_sync_lock, mtx_plain);
++   list_inithead(&gpu->pending_cpu_syncs);
+ 
+    mtx_init(&gpu->ctx.lock, mtx_plain);
+ 
+@@ -2382,6 +2772,8 @@ virtgpu_init(struct virtgpu *gpu, void *info)
+       virtgpu_bo_create_from_device_memory;
+    gpu->base.bo_ops.destroy = virtgpu_bo_destroy;
+    gpu->base.bo_ops.create_from_handle = virtgpu_bo_create_from_handle;
++   gpu->base.bo_ops.acquire = virtgpu_bo_acquire;
++   gpu->base.bo_ops.release = virtgpu_bo_release;
+    gpu->base.bo_ops.export_handle = virtgpu_bo_export_handle;
+    gpu->base.bo_ops.map = virtgpu_bo_map;
+    gpu->base.bo_ops.flush = virtgpu_bo_flush;
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+index 5bbe8bd..18af759 100644
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -760,6 +760,38 @@ vn_ring_submit_roundtrip(struct vn_ring *ring, uint64_t *roundtrip_seqno)
+    return result;
+ }
+ 
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++VkResult
++vn_ring_submit_roundtrip2(struct vn_ring *ring, uint64_t *roundtrip_seqno,
++                          uint32_t bo_count, struct vn_renderer_bo *const *bos)
++{
++   uint32_t local_data[8];
++   struct vn_cs_encoder local_enc =
++      VN_CS_ENCODER_INITIALIZER_LOCAL(local_data, sizeof(local_data));
++
++   mtx_lock(&ring->roundtrip_mutex);
++   const uint64_t seqno = ring->roundtrip_next++;
++   vn_encode_vkSubmitVirtqueueSeqnoMESA(&local_enc, 0, ring->id, seqno);
++
++   const struct vn_renderer_submit_batch batch = {
++      .cs_data = local_data,
++      .cs_size = vn_cs_encoder_get_len(&local_enc),
++      .ring_idx = 0,
++   };
++   const struct vn_renderer_submit submit = {
++      .bos = bos,
++      .bo_count = bo_count,
++      .batches = &batch,
++      .batch_count = 1,
++   };
++   VkResult result = vn_renderer_submit(ring->instance->renderer, &submit);
++   mtx_unlock(&ring->roundtrip_mutex);
++
++   *roundtrip_seqno = seqno;
++   return result;
++}
++#endif
++
+ void
+ vn_ring_wait_roundtrip(struct vn_ring *ring, uint64_t roundtrip_seqno)
+ {
+diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
+index 5128fa4..dd03a6b 100644
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -127,6 +127,12 @@ vn_ring_submit_command_simple(struct vn_ring *ring,
+ VkResult
+ vn_ring_submit_roundtrip(struct vn_ring *ring, uint64_t *roundtrip_seqno);
+ 
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++VkResult
++vn_ring_submit_roundtrip2(struct vn_ring *ring, uint64_t *roundtrip_seqno,
++                          uint32_t bo_count, struct vn_renderer_bo *const *bos);
++#endif
++
+ void
+ vn_ring_wait_roundtrip(struct vn_ring *ring, uint64_t roundtrip_seqno);
+ 
+@@ -138,4 +144,16 @@ vn_ring_roundtrip(struct vn_ring *ring)
+       vn_ring_wait_roundtrip(ring, roundtrip_seqno);
+ }
+ 
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++static inline void
++vn_ring_roundtrip2(struct vn_ring *ring, uint32_t bo_count,
++                   struct vn_renderer_bo *const *bos)
++{
++   uint64_t roundtrip_seqno;
++   if (vn_ring_submit_roundtrip2(ring, &roundtrip_seqno,
++                                 bo_count, bos) == VK_SUCCESS)
++      vn_ring_wait_roundtrip(ring, roundtrip_seqno);
++}
++#endif
++
+ #endif /* VN_RING_H */
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+index 71ff678..71bf667 100644
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -14,10 +14,12 @@
+ #include "wsi_common_entrypoints.h"
+ 
+ #include "vn_device.h"
++#include "vn_device_memory.h"
+ #include "vn_image.h"
+ #include "vn_instance.h"
+ #include "vn_physical_device.h"
+ #include "vn_queue.h"
++#include "vn_renderer.h"
+ 
+ #ifdef VK_USE_PLATFORM_WIN32_KHR
+ #include <windows.h>
+@@ -132,12 +134,37 @@ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+       &physical_dev->instance->base.vk, pName);
+ }
+ 
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++static bool
++vn_wsi_win32_get_memory_shared_layout(UNUSED VkDevice device,
++                                      VkDeviceMemory memory,
++                                      uint64_t *out_pitch,
++                                      uint64_t *out_offset,
++                                      uint64_t *out_size)
++{
++   struct vn_device_memory *mem = vn_device_memory_from_handle(memory);
++   if (!mem || !mem->base_bo || !mem->base_bo->shared_pitch ||
++       !mem->base_bo->shared_size)
++      return false;
++
++   *out_pitch = mem->base_bo->shared_pitch;
++   *out_offset = mem->base_bo->shared_offset;
++   *out_size = mem->base_bo->shared_size;
++   return true;
++}
++#endif
++
+ VkResult
+ vn_wsi_init(struct vn_physical_device *physical_dev)
+ {
+    const bool use_sw_device =
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++      !physical_dev->base.vk.supported_extensions.KHR_win32_keyed_mutex ||
++      !physical_dev->base.vk.supported_extensions.KHR_external_memory_win32 ||
++#else
+       !physical_dev->base.vk.supported_extensions
+           .EXT_external_memory_dma_buf ||
++#endif
+       (physical_dev->renderer_driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+        physical_dev->renderer_driver_version <
+           VN_MAKE_NVIDIA_VERSION(590, 48, 1, 0));
+@@ -157,6 +184,10 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
+    physical_dev->wsi_device.supports_scanout = false;
+    physical_dev->wsi_device.supports_modifiers =
+       physical_dev->base.vk.supported_extensions.EXT_image_drm_format_modifier;
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   physical_dev->wsi_device.win32.get_memory_shared_layout =
++      vn_wsi_win32_get_memory_shared_layout;
++#endif
+    physical_dev->base.vk.wsi_device = &physical_dev->wsi_device;
+ 
+    return VK_SUCCESS;
+@@ -492,6 +523,7 @@ vn_wsi_flush(struct vn_queue *queue)
+    simple_mtx_unlock(&queue->async_present.queue_mutex);
+ }
+ 
++#ifndef VK_USE_PLATFORM_WIN32_KHR
+ static VkPresentInfoKHR *
+ vn_wsi_clone_present_info(struct vn_device *dev, const VkPresentInfoKHR *pi)
+ {
+@@ -799,6 +831,7 @@ vn_wsi_present_async(struct vn_device *dev,
+ 
+    return result;
+ }
++#endif /* !VK_USE_PLATFORM_WIN32_KHR */
+ 
+ /* swapchain commands */
+ 
+@@ -891,6 +924,11 @@ vn_AcquireNextImage2KHR(VkDevice device,
+    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+       return vn_error(dev->instance, result);
+ 
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   if (!dev->physical_device->wsi_device.sw)
++      return vn_result(dev->instance, result);
++#endif
++
+ #ifdef VK_USE_PLATFORM_WIN32_KHR
+    /* XXX this relies on renderer side doing implicit fencing */
+    if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
+@@ -1008,14 +1046,20 @@ vn_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+ {
+    VN_TRACE_FUNC();
+    VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
+-   struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+ 
++#ifndef VK_USE_PLATFORM_WIN32_KHR
++   struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+    if (!dev->renderer->info.has_implicit_fencing &&
+        !VN_PERF(NO_ASYNC_PRESENT)) {
+       struct vn_queue *queue = vn_queue_from_handle(_queue);
+       return vn_wsi_present_async(dev, queue, pPresentInfo);
+    }
++#endif
+ 
++   /* On Win32, execute DXGI/DComp/GDI presentation synchronously on the
++    * caller thread to preserve D3D11 immediate-context and HWND thread
++    * affinity and return present errors immediately on the failing frame.
++    */
+    return wsi_common_queue_present(
+       queue_vk->base.device->physical->wsi_device, queue_vk, pPresentInfo);
+ }
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 10669f8..05b4dde 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -177,6 +177,9 @@ wsi_device_init(struct wsi_device *wsi,
+    wsi->has_timeline_semaphore =
+       supported_extensions->KHR_timeline_semaphore;
+ 
++   wsi->has_dxgi_keyed_mutex =
++      supported_extensions->KHR_win32_keyed_mutex;
++
+    /* We cannot expose KHR_present_wait without timeline semaphores. */
+    assert(!wsi->has_present_wait || wsi->has_timeline_semaphore);
+ 
+@@ -227,6 +230,7 @@ wsi_device_init(struct wsi_device *wsi,
+    WSI_GET_CB(GetSemaphoreFdKHR);
+    WSI_GET_CB(ResetFences);
+    WSI_GET_CB(QueueSubmit2);
++   WSI_GET_CB(GetDeviceQueue);
+    WSI_GET_CB(SetDebugUtilsObjectNameEXT);
+    WSI_GET_CB(WaitForFences);
+    WSI_GET_CB(MapMemory);
+@@ -1862,7 +1866,7 @@ wsi_signal_semaphore_for_image(struct vk_device *device,
+                                const struct wsi_image *image,
+                                VkSemaphore _semaphore)
+ {
+-   if (device->physical->supported_sync_types == NULL)
++   if (device->physical->supported_sync_types == NULL || chain->image_info.dxgi_keyed_mutex)
+       return VK_SUCCESS;
+ 
+    VK_FROM_HANDLE(vk_semaphore, semaphore, _semaphore);
+@@ -1892,7 +1896,7 @@ wsi_signal_fence_for_image(struct vk_device *device,
+                            const struct wsi_image *image,
+                            VkFence _fence)
+ {
+-   if (device->physical->supported_sync_types == NULL)
++   if (device->physical->supported_sync_types == NULL || chain->image_info.dxgi_keyed_mutex)
+       return VK_SUCCESS;
+ 
+    VK_FROM_HANDLE(vk_fence, fence, _fence);
+@@ -2015,7 +2019,10 @@ wsi_queue_submit2_unordered(const struct wsi_device *wsi,
+                             uint32_t fence_count,
+                             const VkFence *fences)
+ {
+-   if (!wsi->disable_unordered_submits &&
++   const VkWin32KeyedMutexAcquireReleaseInfoKHR *keyed_mutex_info =
++      vk_find_struct_const(info->pNext, WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR);
++
++   if (!wsi->disable_unordered_submits && keyed_mutex_info == NULL &&
+        info->commandBufferInfoCount == 0 &&
+        queue->base.device->copy_sync_payloads != NULL) {
+       /* This helper is unordered so if there are no command buffers, we can
+@@ -2305,12 +2312,24 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+                   ARRAY_SIZE(image_signal_infos[0].fences));
+       uint32_t command_buffer_count = 0, signal_semaphore_count = 0, fence_count = 0;
+ 
++      STACK_ARRAY(VkDeviceMemory, release_memories, pPresentInfo->swapchainCount);
++      STACK_ARRAY(uint64_t, release_keys, pPresentInfo->swapchainCount);
++      uint32_t release_count = 0;
++
+       for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+          VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
+          uint32_t image_index = pPresentInfo->pImageIndices[i];
+          struct wsi_image *image =
+             swapchain->get_wsi_image(swapchain, image_index);
+ 
++         if (swapchain->image_info.dxgi_keyed_mutex) {
++            release_memories[release_count] =
++               swapchain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT
++                  ? image->blit.memory : image->memory;
++            release_keys[release_count] = DXGI_MUTEX_KEY_D3D11;
++            release_count++;
++         }
++
+          bool separate_queue_blit = swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT &&
+                                     swapchain->blit.queue != NULL;
+ 
+@@ -2372,8 +2391,21 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+          }
+       }
+ 
++      const void *pnext = NULL;
++
++      VkWin32KeyedMutexAcquireReleaseInfoKHR keyed_mutex = {
++         .sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR,
++         .releaseCount = release_count,
++         .pReleaseSyncs = release_memories,
++         .pReleaseKeys = release_keys,
++      };
++
++      if (release_count > 0)
++         pnext = &keyed_mutex;
++
+       const VkSubmitInfo2 submit_info = {
+          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
++         .pNext = pnext,
+          .waitSemaphoreInfoCount = pPresentInfo->waitSemaphoreCount,
+          .pWaitSemaphoreInfos = semaphore_wait_infos,
+          .commandBufferInfoCount = command_buffer_count,
+@@ -2383,6 +2415,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+       };
+       VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
+                                                     fence_count, fences);
++      STACK_ARRAY_FINISH(release_memories);
++      STACK_ARRAY_FINISH(release_keys);
+       if (result != VK_SUCCESS) {
+          /* If this failed, everything failed */
+          for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+@@ -2836,7 +2870,8 @@ wsi_cmd_blit_image_to_buffer(VkCommandBuffer cmd_buffer,
+                              uint32_t qfi)
+ {
+    assert(info->image_type == WSI_IMAGE_TYPE_CPU ||
+-          info->image_type == WSI_IMAGE_TYPE_DRM);
++          info->image_type == WSI_IMAGE_TYPE_DRM ||
++          info->image_type == WSI_IMAGE_TYPE_DXGI);
+ 
+    VkImageMemoryBarrier img_mem_barrier = {
+       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+@@ -2864,9 +2899,11 @@ wsi_cmd_blit_image_to_buffer(VkCommandBuffer cmd_buffer,
+                            0, NULL,
+                            1, &img_mem_barrier);
+ 
++   const uint32_t row_pitch =
++      image->row_pitches[0] ? image->row_pitches[0] : info->linear_stride;
+    struct VkBufferImageCopy buffer_image_copy = {
+-      .bufferOffset = 0,
+-      .bufferRowLength = info->linear_stride /
++      .bufferOffset = image->offsets[0],
++      .bufferRowLength = row_pitch /
+                          vk_format_get_blocksize(info->create.format),
+       .bufferImageHeight = 0,
+       .imageSubresource = {
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index 8c9f1f1..3777cc8 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -149,6 +149,10 @@ struct wsi_device {
+       VkResult (*create_image_memory)(VkDevice device, void *resource,
+                                       const VkAllocationCallbacks *alloc,
+                                       VkDeviceMemory *out);
++      bool (*get_memory_shared_layout)(VkDevice device, VkDeviceMemory memory,
++                                       uint64_t *out_pitch,
++                                       uint64_t *out_offset,
++                                       uint64_t *out_size);
+    } win32;
+ 
+    struct {
+@@ -169,6 +173,7 @@ struct wsi_device {
+     * to be able to synchronize with the WSI present semaphore being unsignalled.
+     * This requires VK_KHR_timeline_semaphore. */
+    bool has_present_wait;
++   bool has_dxgi_keyed_mutex;
+ 
+    struct {
+       /* Don't use the commit-timing protocol for pacing */
+@@ -246,6 +251,7 @@ struct wsi_device {
+    WSI_CB(GetSemaphoreFdKHR);
+    WSI_CB(ResetFences);
+    WSI_CB(QueueSubmit2);
++   WSI_CB(GetDeviceQueue);
+    WSI_CB(SetDebugUtilsObjectNameEXT);
+    WSI_CB(WaitForFences);
+    WSI_CB(MapMemory);
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 0b90eac..5bca5c8 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -78,6 +78,9 @@ struct wsi_dxgi_image_params {
+    bool storage_image;
+ };
+ 
++#define DXGI_MUTEX_KEY_VULKAN 0
++#define DXGI_MUTEX_KEY_D3D11  1
++
+ typedef uint32_t (*wsi_memory_type_select_cb)(const struct wsi_device *wsi,
+                                               uint32_t type_bits);
+ 
+@@ -103,6 +106,7 @@ struct wsi_image_info {
+     * or the scanned-out frame being flipped away from).
+     */
+    bool explicit_sync;
++   bool dxgi_keyed_mutex;
+ 
+    bool prime_use_linear_modifier;
+ 
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index df41fd9..7c02abb 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -26,6 +26,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
++#include "util/bitscan.h"
+ #include "vk_format.h"
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
+@@ -33,9 +34,12 @@
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
+ 
++#include <strsafe.h>
++
+ #define D3D12_IGNORE_SDK_LAYERS
+-#include <dxgi1_4.h>
++#include <dxgi1_5.h>
+ #include <directx/d3d12.h>
++#include <d3d11_4.h>
+ #include <dxguids/dxguids.h>
+ 
+ #include <dcomp.h>
+@@ -57,6 +61,10 @@ struct wsi_win32 {
+       IDXGIFactory4 *factory;
+       IDCompositionDevice *dcomp;
+    } dxgi;
++   struct {
++      ID3D11Device5 *device;
++      ID3D11DeviceContext4 *context;
++   } d3d11;
+ };
+ 
+ enum wsi_win32_image_state {
+@@ -71,6 +79,8 @@ struct wsi_win32_image {
+    struct wsi_win32_swapchain *chain;
+    struct {
+       ID3D12Resource *swapchain_res;
++      ID3D11Texture2D *blit_tex;
++      IDXGIKeyedMutex *keyed_mutex;
+    } dxgi;
+    struct {
+       HDC dc;
+@@ -103,8 +113,10 @@ struct wsi_win32_swapchain {
+    uint64_t                     flip_sequence;
+    VkResult                     status;
+    VkExtent2D                 extent;
++   bool                         allow_tearing;
+    HWND wnd;
+    HDC chain_dc;
++   VkQueue queue;
+    struct wsi_win32_image     images[0];
+ };
+ 
+@@ -181,16 +193,36 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
+ 
+    caps->minImageCount = 1;
+ 
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
++
+    if (!wsi_device->sw && wsi_device->win32.get_d3d12_command_queue) {
+       /* DXGI doesn't support random presenting order (images need to
+        * be presented in the order they were acquired), so we can't
+        * expose more than two image per swapchain.
+        */
+       caps->minImageCount = caps->maxImageCount = 2;
++      caps->supportedCompositeAlpha =
++         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
++         VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
++   } else if (!wsi_device->sw && wsi_device->has_dxgi_keyed_mutex && pdevice->properties.deviceLUIDValid) {
++      /* Random presenting order is supported because we have to blit Vulkan
++       * swapchain images to the actual DXGI swapchain in D3D11.
++       */
++      caps->minImageCount = 2;
++      caps->maxImageCount = DXGI_MAX_SWAP_CHAIN_BUFFERS;
++      /* DXGI CreateSwapChainForComposition does not support
++       * DXGI_ALPHA_MODE_STRAIGHT.
++       */
++      caps->supportedCompositeAlpha =
++         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
++         VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+    } else {
+       caps->minImageCount = 1;
+-      /* Software callbacke, there is no real maximum */
++      /* Software fallbacks, there is no real maximum */
+       caps->maxImageCount = 0;
++      /* GDI StretchBlt is opaque-only. */
++      caps->supportedCompositeAlpha =
++         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    }
+ 
+    caps->currentExtent = {
+@@ -207,14 +239,8 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
+    caps->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    caps->maxImageArrayLayers = 1;
+ 
+-   caps->supportedCompositeAlpha =
+-      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
+-      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR |
+-      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+-
+    caps->supportedUsageFlags = wsi_caps_get_image_usage();
+ 
+-   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
+    if (pdevice->supported_extensions.EXT_attachment_feedback_loop_layout)
+       caps->supportedUsageFlags |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+ 
+@@ -382,7 +408,11 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
+ {
+    const VkPresentModeKHR *array;
+    size_t array_size;
+-   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
++
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
++   if (wsi_device->sw || (!wsi_device->win32.get_d3d12_command_queue &&
++                          (!pdevice->properties.deviceLUIDValid ||
++                           !wsi_device->has_dxgi_keyed_mutex))) {
+       array = present_modes_gdi;
+       array_size = ARRAY_SIZE(present_modes_gdi);
+    } else {
+@@ -431,17 +461,179 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
+    struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
+    const struct wsi_device *wsi = chain->base.wsi;
+ 
+-   assert(chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT);
+-
+    struct wsi_win32_image *win32_image =
+       container_of(image, struct wsi_win32_image, base);
+    uint32_t image_idx =
+       ((uintptr_t)win32_image - (uintptr_t)chain->images) /
+       sizeof(*win32_image);
+-   if (FAILED(chain->dxgi->GetBuffer(image_idx,
+-                                     IID_PPV_ARGS(&win32_image->dxgi.swapchain_res))))
++   if (chain->wsi->d3d11.device) {
++      ID3D11Texture2D *swapchain_tex = NULL;
++      if (FAILED(chain->dxgi->GetBuffer(image_idx,
++                                        IID_PPV_ARGS(&swapchain_tex))))
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++      D3D11_TEXTURE2D_DESC desc;
++      swapchain_tex->GetDesc(&desc);
++      swapchain_tex->Release();
++      desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
++
++      if (FAILED(chain->wsi->d3d11.device->CreateTexture2D(&desc, NULL,
++                                                           &win32_image->dxgi.blit_tex)))
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++      IDXGIResource1 *dxgi_res;
++      if (FAILED(win32_image->dxgi.blit_tex->QueryInterface(&dxgi_res)))
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++      IDXGIKeyedMutex *keyed_mutex;
++      if (FAILED(win32_image->dxgi.blit_tex->QueryInterface(&keyed_mutex))) {
++         dxgi_res->Release();
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      }
++
++      HANDLE handle;
++      if (FAILED(dxgi_res->CreateSharedHandle(NULL, DXGI_SHARED_RESOURCE_READ
++          | DXGI_SHARED_RESOURCE_WRITE, NULL, &handle))) {
++         dxgi_res->Release();
++         keyed_mutex->Release();
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      }
++      dxgi_res->Release();
++
++      keyed_mutex->AcquireSync(DXGI_MUTEX_KEY_VULKAN, INFINITE);
++      keyed_mutex->ReleaseSync(DXGI_MUTEX_KEY_D3D11);
++      keyed_mutex->AcquireSync(DXGI_MUTEX_KEY_D3D11, INFINITE);
++      keyed_mutex->ReleaseSync(DXGI_MUTEX_KEY_VULKAN);
++      win32_image->dxgi.keyed_mutex = keyed_mutex;
++
++      VkMemoryRequirements reqs;
++      wsi->GetImageMemoryRequirements(chain->base.device, image->image, &reqs);
++
++      if (chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
++         const uint32_t blocksize = vk_format_get_blocksize(info->create.format);
++         const VkDeviceSize min_linear_size =
++            (VkDeviceSize)desc.Width * desc.Height * blocksize;
++
++         VkImportMemoryWin32HandleInfoKHR memory_win32_handle_info = {
++            VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
++            nullptr,
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
++            handle,
++         };
++         const VkMemoryAllocateInfo buf_mem_info = {
++            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++            &memory_win32_handle_info,
++            min_linear_size,
++            info->select_blit_dst_memory_type(wsi, UINT32_MAX),
++         };
++
++         VkResult result = wsi->AllocateMemory(chain->base.device, &buf_mem_info,
++                                               &chain->base.alloc, &image->blit.memory);
++         CloseHandle(handle);
++         if (result != VK_SUCCESS)
++            return result;
++
++         uint64_t shared_pitch = 0, shared_offset = 0, shared_size = 0;
++         if (!wsi->win32.get_memory_shared_layout ||
++             !wsi->win32.get_memory_shared_layout(chain->base.device,
++                                                  image->blit.memory,
++                                                  &shared_pitch,
++                                                  &shared_offset,
++                                                  &shared_size)) {
++            return VK_ERROR_INITIALIZATION_FAILED;
++         }
++
++         if (blocksize == 0 || desc.Height == 0 ||
++             shared_pitch < (uint64_t)desc.Width * blocksize ||
++             (shared_pitch % blocksize) != 0 ||
++             shared_pitch > UINT32_MAX || shared_offset > UINT32_MAX ||
++             shared_size > UINT32_MAX || shared_offset > shared_size ||
++             (shared_size - shared_offset) / shared_pitch < desc.Height) {
++            return VK_ERROR_INITIALIZATION_FAILED;
++         }
++
++         const VkBufferCreateFlags buf_flags =
++            (chain->base.create_flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)
++               ? VK_BUFFER_CREATE_PROTECTED_BIT : 0;
++         const VkExternalMemoryBufferCreateInfo buf_ext_info = {
++            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++            nullptr,
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
++         };
++         const VkBufferCreateInfo buf_info = {
++            VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++            &buf_ext_info,
++            buf_flags,
++            shared_size,
++            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++            VK_SHARING_MODE_EXCLUSIVE,
++            0,
++            nullptr,
++         };
++         result = wsi->CreateBuffer(chain->base.device, &buf_info,
++                                    &chain->base.alloc, &image->blit.buffer);
++         if (result != VK_SUCCESS)
++            return result;
++
++         result = wsi->BindBufferMemory(chain->base.device, image->blit.buffer,
++                                        image->blit.memory, 0);
++         if (result != VK_SUCCESS)
++            return result;
++
++         const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
++            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++            nullptr,
++            image->image,
++            VK_NULL_HANDLE,
++         };
++         const VkMemoryAllocateInfo memory_info = {
++            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++            &memory_dedicated_info,
++            reqs.size,
++            info->select_image_memory_type(wsi, reqs.memoryTypeBits),
++         };
++         result = wsi->AllocateMemory(chain->base.device, &memory_info,
++                                      &chain->base.alloc, &image->memory);
++         if (result != VK_SUCCESS)
++            return result;
++
++         image->num_planes = 1;
++         image->row_pitches[0] = (uint32_t)shared_pitch;
++         image->offsets[0] = (uint32_t)shared_offset;
++         image->sizes[0] = (uint32_t)shared_size;
++         image->blit.to_foreign_queue = false;
++         return VK_SUCCESS;
++      }
++
++      VkImportMemoryWin32HandleInfoKHR memory_win32_handle_info = {
++         VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
++         nullptr,
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
++         handle,
++      };
++      const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
++         VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++         &memory_win32_handle_info,
++         image->image,
++         VK_NULL_HANDLE,
++      };
++      const VkMemoryAllocateInfo memory_info = {
++         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++         &memory_dedicated_info,
++         reqs.size,
++         wsi_select_device_memory_type(wsi, reqs.memoryTypeBits),
++      };
++
++      VkResult result = wsi->AllocateMemory(chain->base.device, &memory_info,
++                                            &chain->base.alloc, &image->memory);
++      CloseHandle(handle);
++      return result;
++   } else if (FAILED(chain->dxgi->GetBuffer(image_idx,
++                                            IID_PPV_ARGS(&win32_image->dxgi.swapchain_res))))
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
++   assert(chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT);
++
+    VkResult result =
+       wsi->win32.create_image_memory(chain->base.device,
+                                      win32_image->dxgi.swapchain_res,
+@@ -494,6 +686,10 @@ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
+                           const struct wsi_dxgi_image_params *params,
+                           VkDevice device)
+ {
++   if (!wsi->win32.get_d3d12_command_queue &&
++       wsi->has_dxgi_keyed_mutex &&
++       wsi->win32.get_memory_shared_layout)
++      return WSI_SWAPCHAIN_BUFFER_BLIT;
+    if (wsi->win32.requires_blits && wsi->win32.requires_blits(device))
+       return WSI_SWAPCHAIN_IMAGE_BLIT;
+    else if (params->storage_image)
+@@ -502,20 +698,30 @@ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
+ }
+ 
+ VkResult
+-wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
++wsi_dxgi_configure_image(const struct wsi_swapchain *drv_chain,
+                          const VkSwapchainCreateInfoKHR *pCreateInfo,
+                          const struct wsi_dxgi_image_params *params,
+                          struct wsi_image_info *info)
+ {
++   VkExternalMemoryHandleTypeFlags handle_types = 0;
++   struct wsi_win32_swapchain *chain =
++      (struct wsi_win32_swapchain *)drv_chain;
++   if (chain->wsi->d3d11.device &&
++       drv_chain->blit.type != WSI_SWAPCHAIN_BUFFER_BLIT)
++      handle_types |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
++
+    VkResult result =
+-      wsi_configure_image(chain, pCreateInfo, 0, info);
++      wsi_configure_image(drv_chain, pCreateInfo, handle_types, info);
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   if (chain->wsi->d3d11.device)
++      info->dxgi_keyed_mutex = true;
++
+    info->create_mem = wsi_create_dxgi_image_mem;
+ 
+-   if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+-      wsi_configure_image_blit_image(chain, info);
++   if (drv_chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
++      wsi_configure_image_blit_image(drv_chain, info);
+       info->select_image_memory_type = wsi_select_device_memory_type;
+       info->select_blit_dst_memory_type = wsi_select_device_memory_type;
+    }
+@@ -542,7 +748,8 @@ wsi_win32_image_init(VkDevice device_h,
+    if (chain->dxgi)
+       return VK_SUCCESS;
+ 
+-   chain->chain_dc = GetDC(chain->wnd);
++   if (!chain->chain_dc)
++      chain->chain_dc = GetDC(chain->wnd);
+    image->sw.dc = CreateCompatibleDC(chain->chain_dc);
+    HBITMAP bmp = NULL;
+ 
+@@ -575,6 +782,10 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
+ {
+    if (image->dxgi.swapchain_res)
+       image->dxgi.swapchain_res->Release();
++   if (image->dxgi.blit_tex)
++      image->dxgi.blit_tex->Release();
++   if (image->dxgi.keyed_mutex)
++      image->dxgi.keyed_mutex->Release();
+ 
+    if (image->sw.dc)
+       DeleteDC(image->sw.dc);
+@@ -593,7 +804,10 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
+ 
+-   DeleteDC(chain->chain_dc);
++   if (chain->chain_dc) {
++      ReleaseDC(chain->wnd, chain->chain_dc);
++      chain->chain_dc = NULL;
++   }
+ 
+    if (chain->surface->current_swapchain == chain)
+       chain->surface->current_swapchain = NULL;
+@@ -637,6 +851,54 @@ wsi_win32_release_images(struct wsi_swapchain *drv_chain,
+ }
+ 
+ 
++static VkResult
++wsi_win32_acquire_next_image_d3d11(struct wsi_win32_swapchain *chain,
++                                   const VkAcquireNextImageInfoKHR *info,
++                                   uint32_t *image_index)
++{
++   uint32_t index = chain->flip_sequence % chain->base.image_count;
++   struct wsi_win32_image *image = &chain->images[index];
++
++   const uint64_t key = DXGI_MUTEX_KEY_VULKAN;
++   const uint32_t timeout = info->timeout == UINT64_MAX ? INFINITE :
++      MIN2(DIV_ROUND_UP(info->timeout, 1000 * 1000), INT32_MAX);
++   VkDeviceMemory sync_mem =
++      chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT
++         ? image->base.blit.memory : image->base.memory;
++
++   VkWin32KeyedMutexAcquireReleaseInfoKHR keyed_mutex_info = {};
++   keyed_mutex_info.sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR;
++   keyed_mutex_info.acquireCount = 1;
++   keyed_mutex_info.pAcquireSyncs = &sync_mem;
++   keyed_mutex_info.pAcquireKeys = &key;
++   keyed_mutex_info.pAcquireTimeouts = &timeout;
++
++   VkSemaphoreSubmitInfo signal_info = {};
++   signal_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
++   signal_info.semaphore = info->semaphore;
++   signal_info.value = 0;
++   signal_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++   signal_info.deviceIndex = 0;
++
++   VkSubmitInfo2 submit_info = {};
++   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++   submit_info.pNext = &keyed_mutex_info;
++   submit_info.commandBufferInfoCount = 0;
++   submit_info.signalSemaphoreInfoCount = info->semaphore == VK_NULL_HANDLE ? 0u : 1u;
++   submit_info.pSignalSemaphoreInfos = &signal_info;
++
++   VkResult result =
++      chain->base.wsi->QueueSubmit2(chain->queue, 1, &submit_info, info->fence);
++
++   if (result == VK_SUCCESS) {
++      chain->flip_sequence++;
++      image->state = WSI_IMAGE_DRAWING;
++      *image_index = index;
++   }
++
++   return result;
++}
++
+ static VkResult
+ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+                              const VkAcquireNextImageInfoKHR *info,
+@@ -649,6 +911,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+    if (chain->status != VK_SUCCESS)
+       return chain->status;
+ 
++   if (chain->dxgi && chain->wsi->d3d11.device)
++      return wsi_win32_acquire_next_image_d3d11(chain, info, image_index);
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       if (chain->images[i].state == WSI_IMAGE_IDLE) {
+          *image_index = i;
+@@ -678,6 +943,8 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+                              struct wsi_win32_image *image,
+                              const VkPresentRegionKHR *damage)
+ {
++   VkResult result = VK_SUCCESS;
++   bool acquired_mutex = false;
+    uint32_t rect_count = damage ? damage->rectangleCount : 0;
+    STACK_ARRAY(RECT, rects, rect_count);
+ 
+@@ -688,26 +955,125 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+       rects[r].bottom = damage->pRectangles[r].offset.y + damage->pRectangles[r].extent.height;
+    }
+ 
++   /* DXGI requires pDirtyRects == NULL whenever DirtyRectsCount == 0;
++    * STACK_ARRAY(RECT, rects, 0) always yields a non-NULL stack pointer.
++    */
+    DXGI_PRESENT_PARAMETERS params = {
+       rect_count,
+-      rects,
++      rect_count ? rects : nullptr,
++      nullptr,
++      nullptr,
+    };
++   UINT sync_interval = 0;
++   UINT present_flags = 0;
++   HRESULT hres = S_OK;
++
++   if (image->dxgi.blit_tex) {
++      hres = image->dxgi.keyed_mutex->AcquireSync(DXGI_MUTEX_KEY_D3D11, INFINITE);
++      switch (hres) {
++      case WAIT_ABANDONED:
++         fprintf(stderr, "wsi_win32_dxgi: AcquireSync abandoned hr=0x%08lx\n",
++                 (unsigned long)hres);
++         result = VK_ERROR_DEVICE_LOST;
++         goto out;
++      case WAIT_TIMEOUT:
++         result = VK_TIMEOUT;
++         goto out;
++      default:
++         if (FAILED(hres)) {
++            fprintf(stderr, "wsi_win32_dxgi: AcquireSync failed hr=0x%08lx\n",
++                    (unsigned long)hres);
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            goto out;
++         }
++         break;
++      }
++      acquired_mutex = true;
++
++      ID3D11Texture2D *swapchain_tex = NULL;
++      hres = chain->dxgi->GetBuffer(0, IID_PPV_ARGS(&swapchain_tex));
++      switch (hres) {
++      case DXGI_ERROR_DEVICE_REMOVED:
++         fprintf(stderr, "wsi_win32_dxgi: GetBuffer device removed hr=0x%08lx\n",
++                 (unsigned long)hres);
++         result = VK_ERROR_DEVICE_LOST;
++         goto out;
++      case E_OUTOFMEMORY:
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         goto out;
++      default:
++         if (FAILED(hres)) {
++            fprintf(stderr, "wsi_win32_dxgi: GetBuffer failed hr=0x%08lx\n",
++                    (unsigned long)hres);
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            goto out;
++         }
++         break;
++      }
++
++      for (uint32_t r = 0; r < rect_count; r++) {
++         D3D11_BOX box = {};
++         box.left = (UINT)rects[r].left;
++         box.top = (UINT)rects[r].top;
++         box.front = 0;
++         box.right = (UINT)rects[r].right;
++         box.bottom = (UINT)rects[r].bottom;
++         box.back = 1;
++         image->chain->wsi->d3d11.context->CopySubresourceRegion(
++            swapchain_tex, 0, box.left, box.top, box.front,
++            image->dxgi.blit_tex, 0, &box);
++      }
++
++      if (!rect_count) {
++         image->chain->wsi->d3d11.context->CopyResource(swapchain_tex,
++                                                        image->dxgi.blit_tex);
++      }
++
++      swapchain_tex->Release();
++   }
+ 
+    image->state = WSI_IMAGE_QUEUED;
+-   UINT sync_interval = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0;
+-   UINT present_flags = chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ?
++   sync_interval = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0;
++   present_flags = (chain->allow_tearing && sync_interval == 0 && rect_count == 0) ?
+       DXGI_PRESENT_ALLOW_TEARING : 0;
+ 
+-   HRESULT hres = chain->dxgi->Present1(sync_interval, present_flags, &params);
++   hres = chain->dxgi->Present1(sync_interval, present_flags, &params);
++   if (hres == DXGI_ERROR_INVALID_CALL && (present_flags & DXGI_PRESENT_ALLOW_TEARING)) {
++      chain->allow_tearing = false;
++      present_flags &= ~DXGI_PRESENT_ALLOW_TEARING;
++      hres = chain->dxgi->Present1(sync_interval, present_flags, &params);
++   }
+    switch (hres) {
+-   case DXGI_ERROR_DEVICE_REMOVED: return VK_ERROR_DEVICE_LOST;
+-   case E_OUTOFMEMORY: return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   case DXGI_ERROR_DEVICE_REMOVED:
++      fprintf(stderr, "wsi_win32_dxgi: Present1 device removed hr=0x%08lx\n",
++              (unsigned long)hres);
++      result = VK_ERROR_DEVICE_LOST;
++      goto out;
++   case E_OUTOFMEMORY:
++      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      goto out;
+    default:
+-      if (FAILED(hres))
+-         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      if (FAILED(hres)) {
++         fprintf(stderr,
++                 "wsi_win32_dxgi: Present1 failed hr=0x%08lx (sync=%u flags=0x%x rects=%u)\n",
++                 (unsigned long)hres, sync_interval, present_flags, rect_count);
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto out;
++      }
+       break;
+    }
+ 
++   if (acquired_mutex) {
++      acquired_mutex = false;
++      HRESULT rel_hr = image->dxgi.keyed_mutex->ReleaseSync(DXGI_MUTEX_KEY_VULKAN);
++      if (FAILED(rel_hr)) {
++         fprintf(stderr, "wsi_win32_dxgi: ReleaseSync failed hr=0x%08lx\n",
++                 (unsigned long)rel_hr);
++         result = VK_ERROR_DEVICE_LOST;
++         goto out;
++      }
++   }
++
+    if (chain->surface->current_swapchain != chain) {
+       chain->surface->visual->SetContent(chain->dxgi);
+       chain->wsi->dxgi.dcomp->Commit();
+@@ -716,7 +1082,18 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+ 
+    /* Mark the other image idle */
+    chain->status = VK_SUCCESS;
+-   return VK_SUCCESS;
++   result = VK_SUCCESS;
++
++out:
++   if (acquired_mutex) {
++      HRESULT rel_hr = image->dxgi.keyed_mutex->ReleaseSync(DXGI_MUTEX_KEY_VULKAN);
++      if (FAILED(rel_hr)) {
++         fprintf(stderr, "wsi_win32_dxgi: cleanup ReleaseSync failed hr=0x%08lx\n",
++                 (unsigned long)rel_hr);
++      }
++   }
++   STACK_ARRAY_FINISH(rects);
++   return result;
+ }
+ 
+ static VkResult
+@@ -759,8 +1136,17 @@ wsi_win32_surface_create_swapchain_dxgi(
+    struct wsi_win32_swapchain *chain)
+ {
+    IDXGIFactory4 *factory = wsi->dxgi.factory;
+-   ID3D12CommandQueue *queue =
+-      (ID3D12CommandQueue *)wsi->wsi->win32.get_d3d12_command_queue(device);
++
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi->physical_device);
++   IUnknown *d3d_device = nullptr;
++   if (wsi->wsi->win32.get_d3d12_command_queue) {
++      d3d_device = (ID3D12CommandQueue *)
++         wsi->wsi->win32.get_d3d12_command_queue(device);
++   } else if (pdevice->properties.deviceLUIDValid && wsi->wsi->has_dxgi_keyed_mutex) {
++      d3d_device = wsi->d3d11.device;
++   } else {
++      UNREACHABLE("wsi_win32_surface_create_swapchain_dxgi");
++   }
+ 
+    DXGI_ALPHA_MODE alpha_mode;
+    switch (create_info->compositeAlpha) {
+@@ -778,6 +1164,20 @@ wsi_win32_surface_create_swapchain_dxgi(
+       break;
+    }
+ 
++   bool allow_tearing = false;
++   if (chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
++      IDXGIFactory5 *factory5 = nullptr;
++      if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory5)))) {
++         BOOL tearing_supported = FALSE;
++         if (SUCCEEDED(factory5->CheckFeatureSupport(
++                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
++                &tearing_supported, sizeof(tearing_supported)))) {
++            allow_tearing = tearing_supported != FALSE;
++         }
++         factory5->Release();
++      }
++   }
++
+    DXGI_SWAP_CHAIN_DESC1 desc = {
+       create_info->imageExtent.width,
+       create_info->imageExtent.height,
+@@ -789,8 +1189,7 @@ wsi_win32_surface_create_swapchain_dxgi(
+       DXGI_SCALING_STRETCH,
+       DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+       alpha_mode,
+-      chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ?
+-         DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u
++      allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u
+    };
+ 
+    if (create_info->imageUsage &
+@@ -801,10 +1200,21 @@ wsi_win32_surface_create_swapchain_dxgi(
+    if (create_info->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+       desc.BufferUsage |= DXGI_USAGE_RENDER_TARGET_OUTPUT;
+ 
+-   IDXGISwapChain1 *swapchain1;
+-   if (FAILED(factory->CreateSwapChainForComposition(queue, &desc, NULL, &swapchain1)) ||
+-       FAILED(swapchain1->QueryInterface(&chain->dxgi)))
++   IDXGISwapChain1 *swapchain1 = nullptr;
++   HRESULT hr = factory->CreateSwapChainForComposition(d3d_device, &desc, NULL, &swapchain1);
++   if (FAILED(hr) && allow_tearing) {
++      allow_tearing = false;
++      desc.Flags = 0;
++      hr = factory->CreateSwapChainForComposition(d3d_device, &desc, NULL, &swapchain1);
++   }
++   if (FAILED(hr) || FAILED(swapchain1->QueryInterface(&chain->dxgi))) {
++      fprintf(stderr, "wsi_win32_dxgi: CreateSwapChainForComposition failed hr=0x%08lx\n",
++              (unsigned long)hr);
++      if (swapchain1)
++         swapchain1->Release();
+       return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   chain->allow_tearing = allow_tearing;
+ 
+    swapchain1->Release();
+ 
+@@ -824,6 +1234,77 @@ wsi_win32_surface_create_swapchain_dxgi(
+    return VK_SUCCESS;
+ }
+ 
++static HMODULE
++load_system_library(const wchar_t *name)
++{
++   wchar_t system_path[MAX_PATH] = L"";
++   GetSystemDirectoryW(system_path, MAX_PATH);
++   StringCchCatW(system_path, MAX_PATH, L"\\");
++   StringCchCatW(system_path, MAX_PATH, name);
++   return LoadLibraryW(system_path);
++}
++
++static bool
++d3d11_init_device_and_context(struct wsi_win32 *wsi, bool debug)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi->physical_device);
++   if (!pdevice->properties.deviceLUIDValid)
++      return false;
++
++   HMODULE d3d11_mod = load_system_library(L"D3D11.DLL");
++   if (!d3d11_mod)
++      return false;
++
++   typedef HRESULT (STDAPICALLTYPE *PFN_D3D11_CREATE_DEVICE)(
++      IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
++      const D3D_FEATURE_LEVEL *, UINT, UINT,
++      ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
++   PFN_D3D11_CREATE_DEVICE pfnD3D11CreateDevice =
++      (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11_mod, "D3D11CreateDevice");
++   if (!pfnD3D11CreateDevice)
++      return false;
++
++   LUID adapter_luid;
++   static_assert(sizeof(adapter_luid) == VK_LUID_SIZE, "LUID size mismatch");
++   memcpy(&adapter_luid, pdevice->properties.deviceLUID, VK_LUID_SIZE);
++
++   IDXGIAdapter *adapter = nullptr;
++   HRESULT hr = wsi->dxgi.factory->EnumAdapterByLuid(adapter_luid,
++                                                     IID_PPV_ARGS(&adapter));
++   if (FAILED(hr))
++      return false;
++
++   UINT flags = 0;
++   if (debug)
++      flags |= D3D11_CREATE_DEVICE_DEBUG;
++
++   ID3D11Device *device = nullptr;
++   ID3D11DeviceContext *context = nullptr;
++
++   hr = pfnD3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, flags, NULL, 0,
++                             D3D11_SDK_VERSION, &device, NULL, &context);
++   adapter->Release();
++   if (FAILED(hr))
++      return false;
++
++   hr = device->QueryInterface(&wsi->d3d11.device);
++   device->Release();
++   if (FAILED(hr)) {
++      context->Release();
++      return false;
++   }
++
++   hr = context->QueryInterface(&wsi->d3d11.context);
++   context->Release();
++   if (FAILED(hr)) {
++      wsi->d3d11.device->Release();
++      wsi->d3d11.device = NULL;
++      return false;
++   }
++
++   return true;
++}
++
+ static VkResult
+ wsi_win32_surface_create_swapchain(
+    VkIcdSurfaceBase *icd_surface,
+@@ -848,6 +1329,7 @@ wsi_win32_surface_create_swapchain(
+ 
+    if (chain == NULL)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
++   chain->wsi = wsi;
+ 
+    struct wsi_dxgi_image_params dxgi_image_params = {
+       { WSI_IMAGE_TYPE_DXGI },
+@@ -858,9 +1340,30 @@ wsi_win32_surface_create_swapchain(
+       { WSI_IMAGE_TYPE_CPU },
+    };
+ 
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi->physical_device);
+    bool supports_dxgi = wsi->dxgi.factory &&
+                         wsi->dxgi.dcomp &&
+-                        wsi->wsi->win32.get_d3d12_command_queue;
++                        (wsi->wsi->win32.get_d3d12_command_queue ||
++                         (pdevice->properties.deviceLUIDValid &&
++                          wsi->wsi->has_dxgi_keyed_mutex));
++
++   if (supports_dxgi && !wsi->wsi->win32.get_d3d12_command_queue) {
++      if (!wsi->d3d11.device &&
++          !d3d11_init_device_and_context(wsi, WSI_DEBUG & WSI_DEBUG_DXGI)) {
++         /* Fall back cleanly to CPU/GDI WSI if D3D11 device creation fails. */
++         supports_dxgi = false;
++      } else {
++         /* We always have to do D3D11 blit because we cannot import non-shared DXGI
++          * swapchain textures, but common wsi assumes Vulkan would perform the blit.
++          */
++         dxgi_image_params.storage_image = false;
++
++         uint64_t blit_mask = wsi_device->queue_supports_blit;
++         uint32_t queue_family_index = blit_mask ? (uint32_t)u_bit_scan64(&blit_mask) : 0;
++         wsi_device->GetDeviceQueue(device, queue_family_index, 0, &chain->queue);
++      }
++   }
++
+    struct wsi_base_image_params *image_params = supports_dxgi ?
+       &dxgi_image_params.base : &cpu_image_params.base;
+ 
+@@ -880,7 +1383,6 @@ wsi_win32_surface_create_swapchain(
+    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
+    chain->extent = create_info->imageExtent;
+ 
+-   chain->wsi = wsi;
+    chain->status = VK_SUCCESS;
+ 
+    chain->surface = surface;
+@@ -918,7 +1420,7 @@ fail:
+ static IDXGIFactory4 *
+ dxgi_get_factory(bool debug)
+ {
+-   HMODULE dxgi_mod = LoadLibraryA("DXGI.DLL");
++   HMODULE dxgi_mod = load_system_library(L"DXGI.DLL");
+    if (!dxgi_mod) {
+       return NULL;
+    }
+@@ -947,7 +1449,7 @@ dxgi_get_factory(bool debug)
+ static IDCompositionDevice *
+ dcomp_get_device()
+ {
+-   HMODULE dcomp_mod = LoadLibraryA("DComp.DLL");
++   HMODULE dcomp_mod = load_system_library(L"DComp.DLL");
+    if (!dcomp_mod) {
+       return NULL;
+    }
+@@ -990,17 +1492,21 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+ 
+    if (!wsi_device->sw) {
+       wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
+-      if (!wsi->dxgi.factory) {
+-         vk_free(alloc, wsi);
+-         result = VK_ERROR_INITIALIZATION_FAILED;
+-         goto fail;
+-      }
+-      wsi->dxgi.dcomp = dcomp_get_device();
+-      if (!wsi->dxgi.dcomp) {
+-         wsi->dxgi.factory->Release();
+-         vk_free(alloc, wsi);
+-         result = VK_ERROR_INITIALIZATION_FAILED;
+-         goto fail;
++      if (wsi->dxgi.factory)
++         wsi->dxgi.dcomp = dcomp_get_device();
++      if (!wsi->dxgi.factory || !wsi->dxgi.dcomp) {
++         /* Windows 7 / older WDDM systems lack CreateDXGIFactory2 or DComp.DLL;
++          * fall back cleanly to software WSI instead of failing Vulkan init.
++          */
++         if (wsi->dxgi.dcomp) {
++            wsi->dxgi.dcomp->Release();
++            wsi->dxgi.dcomp = NULL;
++         }
++         if (wsi->dxgi.factory) {
++            wsi->dxgi.factory->Release();
++            wsi->dxgi.factory = NULL;
++         }
++         wsi_device->sw = true;
+       }
+    }
+ 
+@@ -1035,6 +1541,10 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
+       wsi->dxgi.factory->Release();
+    if (wsi->dxgi.dcomp)
+       wsi->dxgi.dcomp->Release();
++   if (wsi->d3d11.device)
++      wsi->d3d11.device->Release();
++   if (wsi->d3d11.context)
++      wsi->d3d11.context->Release();
+ 
+    vk_free(alloc, wsi);
+ }

@@ -482,6 +482,16 @@ static BOOL VIMHasD3DMetalBridgeInLibPaths(NSString *colonSeparatedPaths) {
     }
     return NO;
 }
+static NSString *_Nullable VIMResolveKosmicKrispLibraryInLibPaths(NSString *colonSeparatedPaths) {
+    if(!colonSeparatedPaths.length)return nil;
+    NSFileManager *fm=NSFileManager.defaultManager;
+    for(NSString *dir in [colonSeparatedPaths componentsSeparatedByString:@":"]) {
+        if(!dir.length)continue;
+        NSString *candidate=[dir stringByAppendingPathComponent:@"libvulkan_kosmickrisp.dylib"];
+        if([fm isReadableFileAtPath:candidate])return candidate;
+    }
+    return nil;
+}
 static BOOL VIMApplyAudioDeviceEnvironment(NSMutableDictionary *environment,NSDictionary *config,NSString *audioInput,NSError **error) {
     // Never inherit a developer's routing override into an unrelated VM.
     [environment removeObjectForKey:@"VIM_AUDIO_OUTPUT_DEVICE"];
@@ -2331,9 +2341,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSMutableDictionary<NSNumber *,NSString *> *unavailableImages=[NSMutableDictionary new];
     NSMutableArray *baseArguments=nil;
     BOOL windowsNeptuneGPU=NO;
+    BOOL windowsVenusGPU=NO;
     NSString *requestedWindowsGPU=@"vga";
     NSString *neptuneLibPath=nil;
     NSString *neptuneRenderServer=nil;
+    NSString *venusVulkanLibrary=nil;
     self.expressSetupISOAttached=NO;
     self.expressFloppyAttached=NO;
     self.expressInstallCleanupInFlight=NO;
@@ -2378,6 +2390,15 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 neptuneRenderServer=devServer;
                 neptuneLibPath=[NSString stringWithFormat:@"%@:%@",devLib,devAngle];
                 windowsNeptuneGPU=YES;
+            }
+            if(windowsNeptuneGPU&&![NSProcessInfo.processInfo.environment[@"VIM_DISABLE_VENUS"] isEqual:@"1"]) {
+                venusVulkanLibrary=VIMResolveKosmicKrispLibraryInLibPaths(neptuneLibPath);
+                if(!venusVulkanLibrary.length) {
+                    NSString *envVulkanLib=NSProcessInfo.processInfo.environment[@"VKR_VULKAN_LIBRARY"];
+                    if(envVulkanLib.length&&[NSFileManager.defaultManager isReadableFileAtPath:envVulkanLib])
+                        venusVulkanLibrary=envVulkanLib;
+                }
+                windowsVenusGPU=(venusVulkanLibrary.length>0);
             }
         }
         NSString *vgaArg=windowsNeptuneGPU?@"none":([requestedWindowsGPU isEqual:@"vmware-svga"]?@"vmware":@"std");
@@ -2583,8 +2604,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             self.displayView.asynchronousDrawableAcquisition=YES;
             self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
             self.displayView.targetRefreshRateHz=(initialRefreshMHz+500)/1000;
-            [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,hostmem=%@,blob=true,neptune=true,xres=%lu,yres=%lu,refresh_rate=%u",
-                VIMWindowsHostMemArgument(winVRAMMiB),(unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
+            [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,hostmem=%@,blob=true,neptune=true%@,xres=%lu,yres=%lu,refresh_rate=%u",
+                VIMWindowsHostMemArgument(winVRAMMiB),windowsVenusGPU?@",venus=true":@"",(unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
             self.lastRequestedSize=initialPixels;
             if(self.dynamicResolutionEnabled)
                 [self.displayConnection requestWidth:initialPixels.width height:initialPixels.height density:0];
@@ -3032,6 +3053,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 environment[@"ANGLE_DEFAULT_PLATFORM"]=@"metal";
                 environment[@"DYLD_FALLBACK_LIBRARY_PATH"]=neptuneLibPath;
                 environment[@"RENDER_SERVER_EXEC_PATH"]=neptuneRenderServer;
+                if(windowsVenusGPU&&venusVulkanLibrary.length) {
+                    environment[@"VKR_VULKAN_LIBRARY"]=venusVulkanLibrary;
+                    [self.log writeData:[[NSString stringWithFormat:@"[Virtual Intel Mac] Vulkan backend: Venus + KosmicKrisp (%@)\n",venusVulkanLibrary] dataUsingEncoding:NSUTF8StringEncoding]];
+                } else {
+                    [environment removeObjectForKey:@"VKR_VULKAN_LIBRARY"];
+                }
                 if([neptuneBackend isEqual:@"d3dmetal"]) {
                     NSString *resolvedFramework=[VIMD3DMetalManager resolvedFrameworkPathForEnvironment:NSProcessInfo.processInfo.environment];
                     VIMD3DMetalValidationResult *validation=[VIMD3DMetalManager validateFrameworkAtPath:resolvedFramework];

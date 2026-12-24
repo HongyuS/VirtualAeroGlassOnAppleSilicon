@@ -1257,6 +1257,100 @@ int main(int argc, char** argv) {
         iso_py = (SOURCE / 'scripts' / 'build-win7-guest-tools-iso.py').read_text(encoding='utf-8')
         self.assertNotIn('.map', iso_py)
 
+    def test_vulkan_and_opengl_icd_inf_and_installer_contracts(self) -> None:
+        # 1. All 6 Win7/Win8/Modern INFs register Gallium WGL OpenGL + VirtIO Vulkan ICDs.
+        inf_dir = SOURCE / 'vendor' / 'win7-drivers'
+        for name, is_x64, is_modern in (
+            ('viogpu3d.inf', True, False),
+            ('viogpu3d_x86.inf', False, False),
+            ('viogpu3d_win8.inf', True, False),
+            ('viogpu3d_win8_x86.inf', False, False),
+            ('viogpu3d_modern.inf', True, True),
+            ('viogpu3d_modern_x86.inf', False, True),
+        ):
+            txt = (inf_dir / name).read_text(encoding='utf-8')
+            for token in (
+                'vulkan_virtio.dll',
+                'virtio_icd.json',
+                'libgallium_wgl.dll',
+                'OpenGLDriverName',
+                'OpenGLFlags',
+                'OpenGLVersion',
+            ):
+                self.assertIn(token, txt, f'{name} missing {token}')
+            if is_x64:
+                for token in (
+                    'vulkan_virtio_x86.dll',
+                    'virtio_icd_x86.json',
+                    'libgallium_wgl_x86.dll',
+                    'OpenGLDriverNameWow',
+                    'OpenGLFlagsWow',
+                    'OpenGLVersionWow',
+                ):
+                    self.assertIn(token, txt, f'{name} missing WoW64 token {token}')
+            if is_modern:
+                self.assertIn('VulkanDriverName', txt, f'{name} missing VulkanDriverName')
+                self.assertIn('dxil.dll', txt, f'{name} missing dxil.dll')
+                if is_x64:
+                    self.assertIn('VulkanDriverNameWow', txt, f'{name} missing VulkanDriverNameWow')
+                    self.assertIn('dxil.dll,dxil_x86.dll,,0', txt, f'{name} missing SysWOW64 dxil_x86.dll rename')
+            else:
+                self.assertIn(r'SOFTWARE\Khronos\Vulkan\Drivers', txt, f'{name} missing Khronos registry key')
+                if is_x64:
+                    self.assertIn(r'SOFTWARE\Wow6432Node\Khronos\Vulkan\Drivers', txt, f'{name} missing WoW64 Khronos key')
+
+        # 2. Both Setup.exe and InstallTools.bat install redist\vulkan\{x64,x86}\vulkan-1.dll with version guard.
+        setup_txt = SETUP_CPP.read_text(encoding='utf-8')
+        self.assertIn('InstallBundledVulkanLoader', setup_txt)
+        self.assertIn('InstallVersionGuardedDll', setup_txt)
+        self.assertIn('redist\\\\vulkan\\\\x64\\\\vulkan-1.dll', setup_txt)
+        self.assertIn('redist\\\\vulkan\\\\x86\\\\vulkan-1.dll', setup_txt)
+
+        bat_txt = INSTALL_BAT.read_text(encoding='utf-8')
+        self.assertIn(':install_vulkan_loader', bat_txt)
+        self.assertIn(':install_versioned_dll', bat_txt)
+        self.assertIn(r'redist\vulkan\x64\vulkan-1.dll', bat_txt)
+        self.assertIn(r'redist\vulkan\x86\vulkan-1.dll', bat_txt)
+
+        # Regression guard: cmd.exe aborts if an unquoted variable containing ')'
+        # (e.g. "Vulkan Loader (x64)") expands inside an `if (...)` block.
+        vkl_start = bat_txt.index(':install_vulkan_loader')
+        ivd_start = bat_txt.index(':install_versioned_dll', vkl_start)
+        cqv_start = bat_txt.index(':compare_quad_ver', ivd_start)
+        vkl_section = bat_txt[vkl_start:ivd_start]
+        ivd_section = bat_txt[ivd_start:cqv_start]
+        for call_m in re.finditer(r'call\s+:install_versioned_dll\s+"[^"]*"\s+"[^"]*"\s+"([^"]*)"', vkl_section):
+            label = call_m.group(1)
+            self.assertNotIn('(', label, f'InstallTools.bat :install_vulkan_loader label contains "(": {label!r}')
+            self.assertNotIn(')', label, f'InstallTools.bat :install_vulkan_loader label contains ")": {label!r}')
+        paren_depth = 0
+        for lineno, line in enumerate(ivd_section.splitlines(), 1):
+            stripped = line.strip()
+            if stripped.lower().startswith('rem '):
+                continue
+            if paren_depth > 0:
+                self.assertNotIn(
+                    '%IVD_LABEL%',
+                    line,
+                    f':install_versioned_dll line {lineno} expands %IVD_LABEL% inside parenthesized block: {line!r}',
+                )
+                self.assertNotIn(
+                    '%IVD_DST%',
+                    line,
+                    f':install_versioned_dll line {lineno} expands %IVD_DST% inside parenthesized block: {line!r}',
+                )
+            if stripped.endswith('('):
+                paren_depth += 1
+            elif stripped == ')':
+                paren_depth = max(0, paren_depth - 1)
+
+        # 3. Upstream manifest pins official Khronos Vulkan-Headers and Vulkan-Loader commits.
+        import json
+        manifest = json.loads((SOURCE / 'vendor' / 'upstream-sources.json').read_text(encoding='utf-8'))
+        for key in ('vulkan_headers', 'vulkan_loader'):
+            self.assertIn(key, manifest)
+            self.assertEqual(len(manifest[key]['commit']), 40)
+
 
 if __name__ == '__main__':
     unittest.main()

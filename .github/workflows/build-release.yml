@@ -57,6 +57,18 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install meson ninja mako pyyaml
 
+      - name: Install WinFlexBison (for Mesa GLSL compiler)
+        shell: pwsh
+        run: |
+          choco install -y --no-progress winflexbison3
+          $chocoBin = 'C:\ProgramData\chocolatey\bin'
+          if (Test-Path $chocoBin) {
+            $chocoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$chocoBin;$env:PATH"
+          }
+          Get-Command win_flex -ErrorAction Stop | Format-List Source
+          Get-Command win_bison -ErrorAction Stop | Format-List Source
+
       - name: Compute Windows cache keys
         id: cache-keys
         shell: pwsh
@@ -337,9 +349,32 @@ jobs:
           echo "Installing Homebrew packages (gpu-hit=${{ steps.gpu-cache.outputs.cache-hit || 'false' }}, vtpm-hit=${{ steps.vtpm-cache.outputs.cache-hit || 'false' }}): ${BREW_PKGS[*]}"
           brew install "${BREW_PKGS[@]}"
 
+      - name: Provision KosmicKrisp Vulkan ICD from LunarG Vulkan SDK (on cache miss)
+        if: steps.gpu-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          SDK_VER="$(python3 -c 'import json; print(json.load(open("Source/vendor/upstream-sources.json"))["kosmickrisp_sdk"]["version"])')"
+          SDK_SHA="$(python3 -c 'import json; print(json.load(open("Source/vendor/upstream-sources.json"))["kosmickrisp_sdk"]["sha256"])')"
+          WORK="$RUNNER_TEMP/vulkan-sdk"
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          curl -fsSL "https://sdk.lunarg.com/sdk/download/${SDK_VER}/mac/vulkansdk-macos-${SDK_VER}.zip" -o "$WORK/vulkansdk.zip"
+          unzip -q "$WORK/vulkansdk.zip" -d "$WORK/unpacked"
+          INSTALLER="$(find "$WORK/unpacked" -maxdepth 4 -type f -path "*.app/Contents/MacOS/vulkansdk-*" | head -n 1)"
+          test -x "$INSTALLER"
+          "$INSTALLER" --root "$WORK/root" --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.core
+          DYLIB="$WORK/root/macOS/lib/libvulkan_kosmickrisp.dylib"
+          test -f "$DYLIB"
+          ACTUAL_SHA="$(shasum -a 256 "$DYLIB" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$SDK_SHA" ]; then
+            echo "KosmicKrisp SHA-256 mismatch: expected $SDK_SHA, got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          echo "VULKAN_SDK=$WORK/root" >> "$GITHUB_ENV"
+
       - name: Build host runtime (GPU stack, HybridHypervisor, QEMU)
         run: |
           python3 Source/scripts/build-host-runtime.py --skip-gpu-if-present
+          rm -rf "$RUNNER_TEMP/vulkan-sdk"
 
       - name: Run host unit & HybridHypervisor regression tests
         run: |
@@ -427,6 +462,7 @@ jobs:
                   gpu_src / "lib/libdxmt-native.dylib",
                   gpu_src / "lib/libd3dmetal-native.dylib",
                   gpu_src / "lib/libepoxy.0.dylib",
+                  gpu_src / "lib/libvulkan_kosmickrisp.dylib",
               ]
               angle_libs = [
                   gpu_src / angle_rel / "libEGL.dylib",

@@ -651,10 +651,9 @@ bool IsTls12RegistryEnabled() {
     return winHttpOk;
 }
 
-bool GetSystemFileQuadVersion(const wchar_t* leaf, uint16_t outVer[4]) {
+bool GetFileQuadVersionAtPath(const std::wstring& path, uint16_t outVer[4]) {
     if (!outVer) return false;
     outVer[0] = outVer[1] = outVer[2] = outVer[3] = 0;
-    std::wstring path = NativeSystemExe(leaf);
     DWORD dummy = 0;
     DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
     if (sz == 0 || sz > 2 * 1024 * 1024) return false;
@@ -670,6 +669,10 @@ bool GetSystemFileQuadVersion(const wchar_t* leaf, uint16_t outVer[4]) {
     outVer[2] = HIWORD(ffi->dwFileVersionLS);
     outVer[3] = LOWORD(ffi->dwFileVersionLS);
     return true;
+}
+
+bool GetSystemFileQuadVersion(const wchar_t* leaf, uint16_t outVer[4]) {
+    return GetFileQuadVersionAtPath(NativeSystemExe(leaf), outVer);
 }
 
 bool IsQuadVersionAtLeast(const uint16_t v[4], uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
@@ -1982,6 +1985,56 @@ bool CopyFileOverwriteWritable(const std::wstring& src, const std::wstring& dst)
     return true;
 }
 
+bool InstallVersionGuardedDll(const std::wstring& src, const std::wstring& dst, const wchar_t* label) {
+    if (!FileExists(src)) {
+        return true;
+    }
+    uint16_t srcVer[4] = {};
+    uint16_t dstVer[4] = {};
+    bool hasSrcVer = GetFileQuadVersionAtPath(src, srcVer);
+    if (FileExists(dst) && hasSrcVer && GetFileQuadVersionAtPath(dst, dstVer) &&
+        IsQuadVersionAtLeast(dstVer, srcVer[0], srcVer[1], srcVer[2], srcVer[3])) {
+        LogLine(std::wstring(L"  Keeping newer/equal ") + label + L" at " + dst + L" (v" +
+                std::to_wstring(dstVer[0]) + L"." + std::to_wstring(dstVer[1]) + L"." +
+                std::to_wstring(dstVer[2]) + L"." + std::to_wstring(dstVer[3]) + L").");
+        return true;
+    }
+    if (CopyFileOverwriteWritable(src, dst)) {
+        LogLine(std::wstring(L"  Installed ") + label + L" -> " + dst +
+                (hasSrcVer ? (L" (v" + std::to_wstring(srcVer[0]) + L"." + std::to_wstring(srcVer[1]) +
+                              L"." + std::to_wstring(srcVer[2]) + L"." + std::to_wstring(srcVer[3]) + L")")
+                           : L""));
+        return true;
+    }
+    LogLine(std::wstring(L"  [WARN] Failed to install ") + label + L" -> " + dst +
+            L" (error " + std::to_wstring(GetLastError()) + L").");
+    return false;
+}
+
+void InstallBundledVulkanLoader(const std::wstring& isoRoot, const WindowsNTVersion& nt, bool is64) {
+    // Khronos Vulkan Loader requires Windows 7 SP1+ (NT 6.1+).
+    if (nt.major < 6 || (nt.major == 6 && nt.minor < 1)) {
+        return;
+    }
+    if (is64) {
+        std::wstring src64 = isoRoot + L"\\redist\\vulkan\\x64\\vulkan-1.dll";
+        std::wstring dst64 = NativeSystemDir() + L"\\vulkan-1.dll";
+        InstallVersionGuardedDll(src64, dst64, L"Vulkan Loader (x64)");
+
+        // Setup.exe is 32-bit; GetSystemDirectoryW resolves to SysWOW64 on 64-bit Windows.
+        wchar_t wowDir[MAX_PATH] = {};
+        if (GetSystemDirectoryW(wowDir, MAX_PATH) > 0) {
+            std::wstring src86 = isoRoot + L"\\redist\\vulkan\\x86\\vulkan-1.dll";
+            std::wstring dst86 = std::wstring(wowDir) + L"\\vulkan-1.dll";
+            InstallVersionGuardedDll(src86, dst86, L"Vulkan Loader (x86 WoW64)");
+        }
+    } else {
+        std::wstring src86 = isoRoot + L"\\redist\\vulkan\\x86\\vulkan-1.dll";
+        std::wstring dst86 = NativeSystemDir() + L"\\vulkan-1.dll";
+        InstallVersionGuardedDll(src86, dst86, L"Vulkan Loader (x86)");
+    }
+}
+
 bool CopyDirectoryFiles(const std::wstring& srcDir, const std::wstring& dstDir) {
     if (!DirExists(srcDir)) return true;
     SHCreateDirectoryExW(nullptr, dstDir.c_str(), nullptr);
@@ -2328,6 +2381,9 @@ void RunInstallationWorker() {
                         L" (WebDAV fallback remains available).");
             }
         }
+
+        // Install Khronos Vulkan Loader (vulkan-1.dll x64 + x86) with version guard on Win7+.
+        InstallBundledVulkanLoader(g_isoRoot, nt, is64);
     }
 
     // Step 4: Configure WebClient for Shared Folders
