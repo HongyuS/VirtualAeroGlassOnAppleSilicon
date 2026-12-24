@@ -6985,6 +6985,882 @@ index 11e2187..a833863 100644
  
        close_res_fd = true;
     }
+diff --git a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
+index c10503d..6d42794 100644
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -77,6 +77,8 @@ vkr_dispatch_vkGetBufferMemoryRequirements(
+ 
+    vn_replace_vkGetBufferMemoryRequirements_args_handle(args);
+    vk->GetBufferMemoryRequirements(args->device, args->buffer, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryTypeBits = vkr_physical_device_fix_memory_type_bits(
++      dev->physical_device, args->pMemoryRequirements->memoryTypeBits, false);
+ }
+ 
+ static void
+@@ -89,6 +91,10 @@ vkr_dispatch_vkGetBufferMemoryRequirements2(
+ 
+    vn_replace_vkGetBufferMemoryRequirements2_args_handle(args);
+    vk->GetBufferMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits =
++      vkr_physical_device_fix_memory_type_bits(
++         dev->physical_device,
++         args->pMemoryRequirements->memoryRequirements.memoryTypeBits, false);
+ }
+ 
+ static void
+@@ -101,6 +107,8 @@ vkr_dispatch_vkBindBufferMemory(UNUSED struct vn_dispatch_context *dispatch,
+    vn_replace_vkBindBufferMemory_args_handle(args);
+    args->ret =
+       vk->BindBufferMemory(args->device, args->buffer, args->memory, args->memoryOffset);
++   if (args->ret != VK_SUCCESS)
++      vkr_log("vkBindBufferMemory failed: ret=%d", args->ret);
+ }
+ 
+ static void
+@@ -112,6 +120,9 @@ vkr_dispatch_vkBindBufferMemory2(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkBindBufferMemory2_args_handle(args);
+    args->ret = vk->BindBufferMemory2(args->device, args->bindInfoCount, args->pBindInfos);
++   if (args->ret != VK_SUCCESS)
++      vkr_log("vkBindBufferMemory2 failed: ret=%d count=%u", args->ret,
++              args->bindInfoCount);
+ }
+ 
+ static void
+@@ -164,6 +175,10 @@ vkr_dispatch_vkGetDeviceBufferMemoryRequirements(
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits =
++      vkr_physical_device_fix_memory_type_bits(
++         dev->physical_device,
++         args->pMemoryRequirements->memoryRequirements.memoryTypeBits, false);
+ }
+ 
+ void
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 2ea5898..9547674 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -6,6 +6,7 @@
+ #include "vkr_context.h"
+ 
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
+@@ -189,9 +190,9 @@ static inline void
+ vkr_context_free_resource(struct hash_entry *entry)
+ {
+    struct vkr_resource *res = entry->data;
+-   if (res->fd_type == VIRGL_RESOURCE_FD_SHM)
++   if (res->u.data)
+       munmap(res->u.data, res->size);
+-   else if (res->u.fd >= 0)
++   if (res->u.fd >= 0)
+       close(res->u.fd);
+    free(res);
+ }
+@@ -228,7 +229,10 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+                                      int fd,
+                                      void *mmap_ptr)
+ {
+-   assert(!vkr_context_get_resource(ctx, res_id));
++   if (vkr_context_get_resource(ctx, res_id)) {
++      vkr_log("failed to import resource: duplicate res_id %u", res_id);
++      return false;
++   }
+ 
+    struct vkr_resource *res = malloc(sizeof(*res));
+    if (!res)
+@@ -237,13 +241,8 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+    res->res_id = res_id;
+    res->fd_type = fd_type;
+    res->size = blob_size;
+-
+-   /* fd and mmap_ptr cannot be valid at the same time, but allowed to be -1 and NULL */
+-   assert(fd < 0 || !mmap_ptr);
+-   if (mmap_ptr)
+-      res->u.data = mmap_ptr;
+-   else
+-      res->u.fd = fd;
++   res->u.fd = fd;
++   res->u.data = mmap_ptr;
+ 
+    if (!vkr_context_add_resource(ctx, res)) {
+       free(res);
+@@ -259,14 +258,30 @@ vkr_context_import_resource_from_shm(struct vkr_context *ctx,
+                                      uint64_t blob_size,
+                                      int fd)
+ {
+-   assert(!vkr_context_get_resource(ctx, res_id));
++   if (vkr_context_get_resource(ctx, res_id)) {
++      vkr_log("failed to import shm resource: duplicate res_id %u", res_id);
++      return false;
++   }
++   if (fd < 0 || !blob_size)
++      return false;
++
++   struct stat st;
++   if (fstat(fd, &st) < 0) {
++      vkr_log("failed to fstat shm resource %u: %s", res_id, strerror(errno));
++      return false;
++   }
++   if (st.st_size < 0 || (uint64_t)st.st_size < blob_size) {
++      vkr_log("failed to import shm resource %u: backing size %lld < %" PRIu64,
++              res_id, (long long)st.st_size, blob_size);
++      return false;
++   }
+ 
+    void *mmap_ptr = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
+    if (mmap_ptr == MAP_FAILED)
+       return false;
+ 
+    if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
+-                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr)) {
++                                             VIRGL_RESOURCE_FD_SHM, fd, mmap_ptr)) {
+       munmap(mmap_ptr, blob_size);
+       return false;
+    }
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 12541a7..6ef2421 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -24,10 +24,10 @@ struct vkr_resource {
+ 
+    enum virgl_resource_fd_type fd_type;
+ 
+-   union {
+-      /* valid when fd_type is dma_buf or opaque */
++   struct {
++      /* valid when >= 0 (dma_buf, opaque, or shm with retained fd) */
+       int fd;
+-      /* valid when fd_type is shm */
++      /* valid when non-NULL (shm mapping for command streams/rings) */
+       uint8_t *data;
+    } u;
+ 
+diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+index a9e3f09..b6ef3b6 100644
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -80,8 +80,8 @@ vkr_cs_decoder_set_resource_stream(struct vkr_cs_decoder *dec,
+ {
+    mtx_lock(&dec->resource_mutex);
+    struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
+-   if (unlikely(!res || res->fd_type != VIRGL_RESOURCE_FD_SHM || size > res->size ||
+-                offset > res->size - size)) {
++   if (unlikely(!res || res->fd_type != VIRGL_RESOURCE_FD_SHM || !res->u.data ||
++                size > res->size || offset > res->size - size)) {
+       mtx_unlock(&dec->resource_mutex);
+       return false;
+    }
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 81c694c..ba1e8c9 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -197,6 +197,11 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
+    if (args->ret != VK_SUCCESS) {
++      vkr_log("vkCreateDevice failed: ret=%d exts=%u has_pEnabledFeatures=%d",
++              args->ret, args->pCreateInfo->enabledExtensionCount,
++              args->pCreateInfo->pEnabledFeatures != NULL);
++      for (const VkBaseInStructure *s = args->pCreateInfo->pNext; s; s = s->pNext)
++         vkr_log("  vkCreateDevice pNext sType=%d", (int)s->sType);
+       free(exts);
+       free(dev);
+       return;
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 1c460fd..3b1d869 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -11,23 +11,17 @@
+ 
+ #include "vkr_device_memory_gen.h"
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include "util/anon_file.h"
+ #include "vkr_physical_device.h"
+ 
+ static bool
+-vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+-                                   const VkImportMemoryResourceInfoMESA *res_info,
+-                                   VkImportMemoryFdInfoKHR *out)
++vkr_get_fd_info_from_resource(const struct vkr_resource *res,
++                              const VkImportMemoryResourceInfoMESA *res_info,
++                              VkImportMemoryFdInfoKHR *out)
+ {
+-   struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
+-   if (!res) {
+-      vkr_log("failed to import resource: invalid res_id %u", res_info->resourceId);
+-      vkr_context_set_fatal(ctx);
+-      return false;
+-   }
+-
+    VkExternalMemoryHandleTypeFlagBits handle_type;
+    switch (res->fd_type) {
+    case VIRGL_RESOURCE_FD_DMABUF:
+@@ -40,6 +34,9 @@ vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+       return false;
+    }
+ 
++   if (res->u.fd < 0)
++      return false;
++
+    int fd = os_dupfd_cloexec(res->u.fd);
+    if (fd < 0)
+       return false;
+@@ -274,6 +271,52 @@ vkr_shm_alloc(uint64_t size)
+    return shm;
+ }
+ 
++static struct vkr_shm *
++vkr_shm_import_fd(int src_fd, uint64_t alloc_size)
++{
++   if (src_fd < 0 || !alloc_size)
++      return NULL;
++
++   const size_t page_size = (size_t)getpagesize();
++   if (alloc_size > SIZE_MAX - (page_size - 1))
++      return NULL;
++   const size_t aligned_size =
++      (size_t)((alloc_size + page_size - 1) & ~((uint64_t)page_size - 1));
++
++   struct stat st;
++   if (fstat(src_fd, &st) < 0) {
++      vkr_log("failed to fstat shm fd: %s", strerror(errno));
++      return NULL;
++   }
++   if (st.st_size < 0 || (uint64_t)st.st_size < aligned_size) {
++      vkr_log("failed to import shm fd: backing size %lld < aligned alloc %" PRIu64,
++              (long long)st.st_size, (uint64_t)aligned_size);
++      return NULL;
++   }
++
++   int fd = os_dupfd_cloexec(src_fd);
++   if (fd < 0)
++      return NULL;
++
++   void *ptr = mmap(NULL, aligned_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (ptr == MAP_FAILED) {
++      close(fd);
++      return NULL;
++   }
++
++   struct vkr_shm *shm = calloc(1, sizeof(*shm));
++   if (!shm) {
++      munmap(ptr, aligned_size);
++      close(fd);
++      return NULL;
++   }
++
++   shm->fd = fd;
++   shm->ptr = ptr;
++   shm->size = aligned_size;
++   return shm;
++}
++
+ static void
+ vkr_shm_free(struct vkr_shm *shm)
+ {
+@@ -301,19 +344,105 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
+-   /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
++   const bool is_synthetic_device_local =
++      physical_dev->has_synthetic_device_local_type &&
++      mem_type_index == physical_dev->synthetic_device_local_type_index;
++   const uint32_t host_mem_type_index =
++      is_synthetic_device_local ? physical_dev->synthetic_device_local_host_index
++                                : mem_type_index;
++   alloc_info->memoryTypeIndex = host_mem_type_index;
++
++   /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR or
++    * VkImportMemoryHostPointerInfoEXT (for VIRGL_RESOURCE_FD_SHM when dma_buf is
++    * emulated) in place
++    */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
++   VkImportMemoryHostPointerInfoEXT local_host_import;
++   struct vkr_shm *shm = NULL;
++   uint32_t valid_fd_types = 0;
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+    VkBaseInStructure *prev_of_res_info = vkr_find_prev_struct(
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+    if (prev_of_res_info) {
+       res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+-      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
++      if (!res) {
++         vkr_log("failed to import resource: invalid res_id %u", res_info->resourceId);
++         vkr_context_set_fatal(ctx);
+          return;
+       }
+ 
+-      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++      if (physical_dev->is_dma_buf_emulated && res->fd_type == VIRGL_RESOURCE_FD_SHM) {
++         const size_t page_size = (size_t)getpagesize();
++         const uint64_t res_aligned_size =
++            res->size <= UINT64_MAX - (page_size - 1)
++               ? ((res->size + page_size - 1) & ~((uint64_t)page_size - 1))
++               : res->size;
++         if (res->u.fd < 0 || !dev->GetMemoryHostPointerPropertiesEXT ||
++             !alloc_info->allocationSize ||
++             alloc_info->allocationSize > res_aligned_size) {
++            vkr_log("failed to import shm resource %u: fd=%d has_ext=%d "
++                    "alloc_size=%" PRIu64 " res_size=%" PRIu64 " (aligned=%" PRIu64 ")",
++                    res_info->resourceId, res->u.fd,
++                    dev->GetMemoryHostPointerPropertiesEXT != NULL,
++                    (uint64_t)alloc_info->allocationSize, res->size,
++                    res_aligned_size);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++
++         shm = vkr_shm_import_fd(res->u.fd, alloc_info->allocationSize);
++         if (!shm) {
++            vkr_log("failed to map shm resource %u (fd=%d alloc_size=%" PRIu64 ")",
++                    res_info->resourceId, res->u.fd,
++                    (uint64_t)alloc_info->allocationSize);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++
++         VkMemoryHostPointerPropertiesEXT host_props = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++         };
++         args->ret = dev->GetMemoryHostPointerPropertiesEXT(
++            dev->base.handle.device,
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, shm->ptr,
++            &host_props);
++         if (args->ret == VK_SUCCESS &&
++             !(host_props.memoryTypeBits & (1u << host_mem_type_index))) {
++            vkr_log("imported shm host memory for resource %u is unsupported for "
++                    "memory type %u (host=%u bits=0x%x)",
++                    res_info->resourceId, mem_type_index, host_mem_type_index,
++                    host_props.memoryTypeBits);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         } else if (args->ret != VK_SUCCESS) {
++            vkr_log("vkGetMemoryHostPointerPropertiesEXT failed for resource %u: ret=%d",
++                    res_info->resourceId, args->ret);
++         }
++         if (args->ret != VK_SUCCESS) {
++            vkr_shm_free(shm);
++            return;
++         }
++
++         local_host_import = (VkImportMemoryHostPointerInfoEXT){
++            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++            .pNext = res_info->pNext,
++            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            .pHostPointer = shm->ptr,
++         };
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_host_import;
++         alloc_info->allocationSize = shm->size;
++         valid_fd_types = 1 << VIRGL_RESOURCE_FD_SHM;
++      } else {
++         if (!vkr_get_fd_info_from_resource(res, res_info, &local_import_info)) {
++            vkr_log("failed to import resource %u: fd_type=%d fd=%d "
++                    "is_dma_buf_emulated=%d",
++                    res_info->resourceId, (int)res->fd_type, res->u.fd,
++                    physical_dev->is_dma_buf_emulated);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++      }
+    }
+ 
+    VkExportMemoryAllocateInfo *export_info =
+@@ -322,6 +451,16 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    /* track if driver has requested export allocation */
+    const bool might_export = export_info && export_info->handleTypes;
+ 
++   if (physical_dev->is_dma_buf_emulated && shm && export_info) {
++      /* Strip emulated dma_buf/opaque export info on imported shm memory so the
++       * host driver never sees an unsupported fd handle type.
++       */
++      VkBaseInStructure *prev_of_export_info = vkr_find_prev_struct(
++         alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
++      prev_of_export_info->pNext = export_info->pNext;
++      export_info = NULL;
++   }
++
+    /* XXX Force dma_buf/opaque fd export or gbm bo import until a new extension that
+     * supports direct export from host visible memory
+     *
+@@ -335,12 +474,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+     */
+    const uint32_t property_flags =
+       physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
+-   uint32_t valid_fd_types = 0;
+    int udmabuf_fd = -1;
+    void *gbm_bo = NULL;
+-   struct vkr_shm *shm = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+-   VkImportMemoryHostPointerInfoEXT local_host_import;
+ 
+    /* Importing host memory is the only way this host can hand memory out as an
+     * fd, so it has to cover everything the guest may want an fd for: host
+@@ -380,8 +516,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       args->ret = dev->GetMemoryHostPointerPropertiesEXT(
+          dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+          shm->ptr, &host_props);
+-      if (args->ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << mem_type_index))) {
+-         vkr_log("host memory import is unsupported for memory type %u", mem_type_index);
++      if (args->ret == VK_SUCCESS &&
++          !(host_props.memoryTypeBits & (1u << host_mem_type_index))) {
++         vkr_log("host memory import is unsupported for memory type %u (host=%u bits=0x%x)",
++                 mem_type_index, host_mem_type_index, host_props.memoryTypeBits);
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       }
+       if (args->ret != VK_SUCCESS) {
+@@ -485,6 +623,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (!mem) {
++      vkr_log("vkAllocateMemory failed: ret=%d size=%" PRIu64 " mem_type=%u "
++              "res_id=%u shm=%d",
++              args->ret, (uint64_t)alloc_info->allocationSize, mem_type_index,
++              res_info ? res_info->resourceId : 0u, shm != NULL);
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
+       if (gbm_bo)
+@@ -501,7 +643,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    mem->gbm_bo = gbm_bo;
+    mem->shm = shm;
+    mem->allocation_size = alloc_info->allocationSize;
+-   mem->memory_type_index = mem_type_index;
++   mem->memory_type_index = host_mem_type_index;
+ }
+ 
+ static void
+@@ -564,6 +706,72 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+       return;
+    }
+ 
++   if (dev->physical_device->is_dma_buf_emulated &&
++       res->fd_type == VIRGL_RESOURCE_FD_SHM) {
++      if (!dev->GetMemoryHostPointerPropertiesEXT) {
++         vkr_log("failed to query shm resource %u props: missing GetMemoryHostPointerPropertiesEXT",
++                 args->resourceId);
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++
++      void *probe_ptr = res->u.data;
++      size_t probe_size = 0;
++      if (!probe_ptr) {
++         if (res->u.fd < 0 || !res->size) {
++            vkr_log("failed to query shm resource %u props: fd=%d size=%" PRIu64,
++                    args->resourceId, res->u.fd, res->size);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         const size_t page_size = (size_t)getpagesize();
++         struct stat st;
++         if (fstat(res->u.fd, &st) < 0) {
++            vkr_log("failed to fstat shm resource %u: %s", args->resourceId,
++                    strerror(errno));
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         if (st.st_size < (off_t)page_size || (uint64_t)st.st_size < res->size) {
++            vkr_log("failed to query shm resource %u props: backing size %lld < %" PRIu64,
++                    args->resourceId, (long long)st.st_size, res->size);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         probe_ptr = mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
++                          res->u.fd, 0);
++         if (probe_ptr == MAP_FAILED) {
++            vkr_log("failed to mmap shm resource %u props: %s", args->resourceId,
++                    strerror(errno));
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         probe_size = page_size;
++      }
++
++      VkMemoryHostPointerPropertiesEXT host_props = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++      };
++      args->ret = dev->GetMemoryHostPointerPropertiesEXT(
++         dev->base.handle.device,
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, probe_ptr,
++         &host_props);
++      if (probe_size)
++         munmap(probe_ptr, probe_size);
++      if (args->ret != VK_SUCCESS)
++         return;
++
++      args->pMemoryResourceProperties->memoryTypeBits = host_props.memoryTypeBits;
++
++      VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
++         vkr_find_struct(
++            args->pMemoryResourceProperties->pNext,
++            VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
++      if (alloc_size_props)
++         alloc_size_props->allocationSize = res->size;
++      return;
++   }
++
+    if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
+       args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       return;
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index c9d9964..69f6b76 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -93,7 +93,10 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+     * situation because the app does not consider the memory external.
+     */
+ 
+-   vkr_image_create_and_add(dispatch->data, args);
++   const VkImageTiling tiling = args->pCreateInfo->tiling;
++   struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
++   if (img)
++      img->tiling = tiling;
+ }
+ 
+ static void
+@@ -109,10 +112,14 @@ vkr_dispatch_vkGetImageMemoryRequirements(
+    struct vn_command_vkGetImageMemoryRequirements *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_image *img = vkr_image_from_handle(args->image);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryTypeBits = vkr_physical_device_fix_memory_type_bits(
++      dev->physical_device, args->pMemoryRequirements->memoryTypeBits,
++      img && img->tiling == VK_IMAGE_TILING_OPTIMAL);
+ }
+ 
+ static void
+@@ -121,10 +128,16 @@ vkr_dispatch_vkGetImageMemoryRequirements2(
+    struct vn_command_vkGetImageMemoryRequirements2 *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_image *img = vkr_image_from_handle(args->pInfo->image);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits =
++      vkr_physical_device_fix_memory_type_bits(
++         dev->physical_device,
++         args->pMemoryRequirements->memoryRequirements.memoryTypeBits,
++         img && img->tiling == VK_IMAGE_TILING_OPTIMAL);
+ }
+ 
+ static void
+@@ -165,6 +178,8 @@ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
+    vn_replace_vkBindImageMemory_args_handle(args);
+    args->ret =
+       vk->BindImageMemory(args->device, args->image, args->memory, args->memoryOffset);
++   if (args->ret != VK_SUCCESS)
++      vkr_log("vkBindImageMemory failed: ret=%d", args->ret);
+ }
+ 
+ static void
+@@ -176,6 +191,9 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkBindImageMemory2_args_handle(args);
+    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);
++   if (args->ret != VK_SUCCESS)
++      vkr_log("vkBindImageMemory2 failed: ret=%d count=%u", args->ret,
++              args->bindInfoCount);
+ }
+ 
+ static void
+@@ -288,12 +306,17 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
++   const bool is_optimal = args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL;
+ 
+    vkr_image_fix_create_info(dev, (VkImageCreateInfo *)args->pInfo->pCreateInfo);
+ 
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits =
++      vkr_physical_device_fix_memory_type_bits(
++         dev->physical_device,
++         args->pMemoryRequirements->memoryRequirements.memoryTypeBits, is_optimal);
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
+index 70a9800..a491b8d 100644
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -10,6 +10,7 @@
+ 
+ struct vkr_image {
+    struct vkr_object base;
++   VkImageTiling tiling;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+diff --git a/src/venus/vkr_library.c b/src/venus/vkr_library.c
+index dc1f42c..24983df 100644
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -6,6 +6,7 @@
+ #include "vkr_common.h"
+ 
+ #include <dlfcn.h>
++#include <stdlib.h>
+ 
+ #include "vkr_library.h"
+ 
+@@ -42,20 +43,29 @@ vkr_library_load(struct vulkan_library *lib)
+    if (lib->handle)
+       return true;
+ 
++   const char *env_lib = getenv("VKR_VULKAN_LIBRARY");
++   if (env_lib && env_lib[0] != '\0') {
++      lib->handle = dlopen(env_lib, RTLD_NOW | RTLD_LOCAL);
++      if (lib->handle == NULL) {
++         vkr_log("failed to open VKR_VULKAN_LIBRARY '%s': %s", env_lib, dlerror());
++         return false;
++      }
++   } else {
+ #ifdef __APPLE__
+-   lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+-   if (lib->handle == NULL)
+-      lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+-   if (lib->handle == NULL)
+-      lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
++      lib->handle = dlopen("libvulkan_kosmickrisp.dylib", RTLD_NOW | RTLD_LOCAL);
++      if (lib->handle == NULL)
++         lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
++      if (lib->handle == NULL)
++         lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+ #else
+-   lib->handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+-   if (lib->handle == NULL)
+-      lib->handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
++      lib->handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
++      if (lib->handle == NULL)
++         lib->handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+ #endif
+-   if (lib->handle == NULL) {
+-      vkr_log("failed to open libvulkan: %s", dlerror());
+-      return false;
++      if (lib->handle == NULL) {
++         vkr_log("failed to open libvulkan: %s", dlerror());
++         return false;
++      }
+    }
+ 
+    /* Clear any existing error */
+@@ -66,6 +76,14 @@ vkr_library_load(struct vulkan_library *lib)
+    /* ISO C forbids conversion of object pointer to function pointer type */
+    lib->GetInstanceProcAddr =
+       (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vkGetInstanceProcAddr");
++   if (lib->GetInstanceProcAddr == NULL) {
++      /* Direct ICD loading (e.g. libvulkan_kosmickrisp.dylib) exports
++       * vk_icdGetInstanceProcAddr instead of the loader's vkGetInstanceProcAddr.
++       */
++      dlerror();
++      lib->GetInstanceProcAddr =
++         (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vk_icdGetInstanceProcAddr");
++   }
+ #pragma GCC diagnostic pop
+ 
+    char *error = dlerror();
+@@ -75,7 +93,7 @@ vkr_library_load(struct vulkan_library *lib)
+    }
+ 
+    if (lib->GetInstanceProcAddr == NULL) {
+-      vkr_log("failed to load vkGetInstanceProcAddr: %s", dlerror());
++      vkr_log("failed to load vkGetInstanceProcAddr / vk_icdGetInstanceProcAddr");
+       goto fail;
+    }
+ 
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 774705e..cf774b7 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -173,6 +173,44 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
+    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
+ 
++   /* On UMA hosts where dma_buf is emulated via VK_EXT_external_memory_host
++    * (e.g. KosmicKrisp on Apple Silicon), every host memory type may carry
++    * VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT. Because vkr_dispatch_vkAllocateMemory
++    * backs HOST_VISIBLE allocations with imported POSIX shm, optimal-tiling
++    * images cannot bind to that memory (Metal linear buffer textures do not
++    * support VK_IMAGE_TILING_OPTIMAL). Synthesize a non-HOST_VISIBLE
++    * DEVICE_LOCAL memory type backed by the same host type/heap without shm
++    * import, and steer VK_IMAGE_TILING_OPTIMAL images to it.
++    */
++   if (physical_dev->is_dma_buf_emulated &&
++       physical_dev->memory_properties.memoryTypeCount < VK_MAX_MEMORY_TYPES) {
++      bool has_non_host_device_local = false;
++      uint32_t host_device_local_idx = VK_MAX_MEMORY_TYPES;
++      for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount; i++) {
++         const VkMemoryPropertyFlags flags =
++            physical_dev->memory_properties.memoryTypes[i].propertyFlags;
++         if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
++            if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++               has_non_host_device_local = true;
++               break;
++            }
++            if (host_device_local_idx == VK_MAX_MEMORY_TYPES)
++               host_device_local_idx = i;
++         }
++      }
++      if (!has_non_host_device_local && host_device_local_idx < VK_MAX_MEMORY_TYPES) {
++         const uint32_t synth_idx = physical_dev->memory_properties.memoryTypeCount++;
++         physical_dev->memory_properties.memoryTypes[synth_idx] = (VkMemoryType){
++            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++            .heapIndex =
++               physical_dev->memory_properties.memoryTypes[host_device_local_idx].heapIndex,
++         };
++         physical_dev->has_synthetic_device_local_type = true;
++         physical_dev->synthetic_device_local_type_index = synth_idx;
++         physical_dev->synthetic_device_local_host_index = host_device_local_idx;
++      }
++   }
++
+    /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
+     * assume any VkDeviceMemory with the memory type can be made external and
+     * be exportable.  That is incorrect but is what we have to live with with
+@@ -290,6 +328,32 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          physical_dev->EXT_external_memory_host = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+          physical_dev->KHR_portability_subset = true;
++      else if (!strcmp(props->extensionName,
++                       VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
++         /* Only advertise VK_EXT_extended_dynamic_state3 when the host supports
++          * extendedDynamicState3PolygonMode. Some applications (e.g. FurMark 2)
++          * check only the extension name and blindly request
++          * extendedDynamicState3PolygonMode = VK_TRUE at vkCreateDevice without
++          * querying VkPhysicalDeviceExtendedDynamicState3FeaturesEXT, failing
++          * with VK_ERROR_FEATURE_NOT_PRESENT on Metal/KosmicKrisp where
++          * fillModeNonSolid is unsupported. Mesa Zink already disables
++          * VK_EXT_extended_dynamic_state3 when extendedDynamicState3PolygonMode
++          * is false.
++          */
++         VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_feats = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
++         };
++         VkPhysicalDeviceFeatures2 feats2 = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
++            .pNext = &eds3_feats,
++         };
++         vk->GetPhysicalDeviceFeatures2(handle, &feats2);
++         if (!eds3_feats.extendedDynamicState3PolygonMode) {
++            vkr_log("withholding %s: host lacks extendedDynamicState3PolygonMode",
++                    props->extensionName);
++            continue;
++         }
++      }
+ 
+       const uint32_t spec_ver = vkr_extension_get_spec_version(props->extensionName);
+       if (spec_ver) {
+@@ -753,6 +817,7 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
+       vn_replace_vkGetPhysicalDeviceMemoryProperties2_args_handle(args);
+       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
+                                              args->pMemoryProperties);
++      args->pMemoryProperties->memoryProperties = physical_dev->memory_properties;
+    }
+ }
+ 
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index d51c9f4..d396c9f 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -36,6 +36,9 @@ struct vkr_physical_device {
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
+    bool is_dma_buf_emulated;
++   bool has_synthetic_device_local_type;
++   uint32_t synthetic_device_local_type_index;
++   uint32_t synthetic_device_local_host_index;
+    void *gbm_device;
+    int udmabuf_dev_fd;
+ 
+@@ -46,6 +49,32 @@ struct vkr_physical_device {
+ };
+ VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysicalDevice)
+ 
++static inline uint32_t
++vkr_physical_device_fix_memory_type_bits(const struct vkr_physical_device *physical_dev,
++                                         uint32_t memory_type_bits,
++                                         bool disallow_host_visible_shm)
++{
++   if (!physical_dev->has_synthetic_device_local_type)
++      return memory_type_bits;
++
++   const uint32_t host_bit = 1u << physical_dev->synthetic_device_local_host_index;
++   const uint32_t synth_bit = 1u << physical_dev->synthetic_device_local_type_index;
++   if (memory_type_bits & host_bit) {
++      memory_type_bits |= synth_bit;
++      if (disallow_host_visible_shm) {
++         uint32_t non_host_bits = 0;
++         for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount; i++) {
++            if (!(physical_dev->memory_properties.memoryTypes[i].propertyFlags &
++                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++               non_host_bits |= (1u << i);
++         }
++         if (memory_type_bits & non_host_bits)
++            memory_type_bits &= non_host_bits;
++      }
++   }
++   return memory_type_bits;
++}
++
+ void
+ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+ 
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index 0b3a7e6..2c0afec 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -226,7 +226,8 @@ vkr_renderer_import_resource(uint32_t ctx_id,
+    TRACE_FUNC();
+ 
+    assert(res_id);
+-   assert(fd_type == VIRGL_RESOURCE_FD_DMABUF || fd_type == VIRGL_RESOURCE_FD_OPAQUE);
++   assert(fd_type == VIRGL_RESOURCE_FD_DMABUF || fd_type == VIRGL_RESOURCE_FD_OPAQUE ||
++          fd_type == VIRGL_RESOURCE_FD_SHM);
+    assert(fd >= 0);
+    assert(size);
+ 
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index 85c0294..3e3dc14 100644
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -18,7 +18,7 @@ vkr_dispatch_vkSetReplyCommandStreamMESA(
+ {
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_resource *res = vkr_context_get_resource(ctx, args->pStream->resourceId);
+-   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM) {
++   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM || !res->u.data) {
+       vkr_log("failed to set reply stream: invalid res_id %u", args->pStream->resourceId);
+       vkr_context_set_fatal(ctx);
+       return;
+@@ -198,7 +198,7 @@ vkr_dispatch_vkCreateRingMESA(struct vn_dispatch_context *dispatch,
+    }
+ 
+    const struct vkr_resource *res = vkr_context_get_resource(ctx, info->resourceId);
+-   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM) {
++   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM || !res->u.data) {
+       vkr_context_set_fatal(ctx);
+       return;
+    }
 diff --git a/src/virgl_resource.c b/src/virgl_resource.c
 index 2055527..d5e8656 100644
 --- a/src/virgl_resource.c
