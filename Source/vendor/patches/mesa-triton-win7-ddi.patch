@@ -2684,7 +2684,7 @@ index f012201..cae64eb 100644
  }
  
 diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton/tritonDDI12.c
-index c3c5218..d8a2cef 100644
+index c3c5218..55eadb8 100644
 --- a/src/virtio/neptune/triton/tritonDDI12.c
 +++ b/src/virtio/neptune/triton/tritonDDI12.c
 @@ -160,20 +160,27 @@ triton12GetSupportedVersions(D3D12DDI_HADAPTER hAdapter,
@@ -2727,7 +2727,35 @@ index c3c5218..d8a2cef 100644
  
      if (!puEntries)
          return E_INVALIDARG;
-@@ -298,6 +305,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -229,17 +236,20 @@ triton12HostCaps(PTRITON12_ADAPTER pAdapter)
+     return pAdapter->pHostCaps12 ? pAdapter->pHostCaps12 : &kNone;
+ }
+ 
+-/* Whether to report a UMA adapter: the host says UMA, or textures on its
+- * CPU-visible custom heaps can be given a CPU address.  UMA is what invites
+- * apps to put textures on such heaps and upload them in place with
+- * WriteToSubresource; DEFAULT heaps stay CPU-inaccessible either way
+- * (GetCustomHeapProperties). */
++/* Report UMA strictly from the host backend's ARCHITECTURE1 cap.
++ * Advertising UMA=TRUE on a discrete-reporting backend (such as D3DMetal)
++ * merely because a 1x1 single-mip ROW_MAJOR probe succeeded invites apps
++ * (e.g. GTA V Enhanced's Gen9 renderer) to place mipped/arrayed/custom-heap
++ * textures on CPU-visible heaps and Map() them directly; D3D12Core then
++ * rejects Map() for every non-ROW_MAJOR texture before reaching the UMD.
++ * Keeping CpuVisibleTextures for explicit simple-2D CPU-heap layouts while
++ * reporting honest host UMA lets apps use standard discrete UPLOAD buffers
++ * + CopyTextureRegion for arbitrary textures. */
+ static BOOL
+ t12AdapterIsUma(PTRITON12_ADAPTER pAdapter)
+ {
+     const struct triton_host_caps12 *hc = triton12HostCaps(pAdapter);
+-    return ((hc->have & TRITON_HC12_ARCH1) != 0 && hc->arch1.UMA) ||
+-           pAdapter->CpuVisibleTextures;
++    return (hc->have & TRITON_HC12_ARCH1) != 0 && hc->arch1.UMA;
+ }
+ 
+ BOOL
+@@ -298,6 +308,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
                                              : (UINT)D3D12DDI_3DPIPELINELEVEL_11_1;
  
      if ((int)pArgs->Type == D3D12DDICAPS_TYPE_0081_3DPIPELINESUPPORT1) {
@@ -2736,7 +2764,7 @@ index c3c5218..d8a2cef 100644
          /* In/out struct, exempt from the zero-fill default: field 0 is
           * the runtime's input (HighestRuntimeSupportedFeatureLevel) and
           * field 1 our answer, where zero reads as "no pipeline". */
-@@ -324,19 +333,23 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -324,19 +336,23 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
           * DXIL apps hand their containers through pfnCreateShader
           * (tritonPipeline12.c detects the container magic).  The range
           * follows the host's SHADER_MODEL.HighestShaderModel, capped at
@@ -2764,7 +2792,7 @@ index c3c5218..d8a2cef 100644
              /* Release-bit encoding: 0x0006MMm5 for 6.M (d3d12umddi.h). */
              for (UINT minor = 0; highest >= 0x60 && minor <= (highest & 0xf); minor++)
                  models[cModels++] = 0x00060005 | (minor << 4);
-@@ -367,6 +380,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -367,6 +383,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
  
      switch ((int)pArgs->Type) {
      case D3D12DDICAPS_TYPE_3DPIPELINESUPPORT: {
@@ -2773,7 +2801,7 @@ index c3c5218..d8a2cef 100644
          /* "For D3D12, drivers only report the maximum level they
           * support" (d3d12umddi.h).  Same gate as 3DPIPELINESUPPORT1. */
          *(D3D12DDI_3DPIPELINELEVEL *)pArgs->pData =
-@@ -628,11 +643,15 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -628,11 +646,15 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
                         "pfnCreateSamplerFeedbackUnorderedAccessView not implemented");
          }
          if (OPT12_AT(0080)) {
@@ -2789,7 +2817,7 @@ index c3c5218..d8a2cef 100644
          }
          if (OPT12_AT(0081)) {
              D3D12DDI_D3D12_OPTIONS_DATA_0081 *o =
-@@ -707,6 +726,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -707,6 +729,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
                              0, "SM 6.2 requirement; SM 5.1 only (no-DXIL host)");
          }
          if (pArgs->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0082)) {
@@ -2798,7 +2826,7 @@ index c3c5218..d8a2cef 100644
              /* Reached only once the advertised DDI revision is >= R8;
               * shader-side features the host executes from forwarded
               * DXIL, so host truth applies as-is. */
-@@ -746,6 +767,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -746,6 +770,8 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
                          D3D12DDI_WAVE_MMA_TIER_NOT_SUPPORTED,
                          "API tier 1.0 has no encoding in D3D12DDI_WAVE_MMA_TIER");
          } else {
@@ -2807,7 +2835,7 @@ index c3c5218..d8a2cef 100644
              const char *why = "SHADER_CAPS_0082 is DDI R8; the runtime "
                                "sized the query below it";
              if (pArgs->DataSize < sizeof(D3D12DDI_SHADER_CAPS_0042))
-@@ -1231,6 +1254,13 @@ triton12GetOptionalDDITables(D3D12DDI_HADAPTER hAdapter,
+@@ -1231,6 +1257,13 @@ triton12GetOptionalDDITables(D3D12DDI_HADAPTER hAdapter,
      return S_OK;
  }
  
@@ -2821,7 +2849,7 @@ index c3c5218..d8a2cef 100644
  static HRESULT APIENTRY
  triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
                       D3D12DDI_TABLE_TYPE tableType,
-@@ -1273,7 +1303,7 @@ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
+@@ -1273,7 +1306,7 @@ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
          triton12InstallPipelineFuncs(t);
          triton12InstallPresentDeviceFuncs(t);
          triton12InstallQueryDeviceFuncs(t);
@@ -2830,7 +2858,7 @@ index c3c5218..d8a2cef 100644
              D3D12DDI_DEVICE_FUNCS_CORE_0033 *t33 =
                  (D3D12DDI_DEVICE_FUNCS_CORE_0033 *)&image;
              triton12InstallQueueDeviceFuncs0033(t33);
-@@ -1288,15 +1318,22 @@ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
+@@ -1288,15 +1321,22 @@ triton12FillDDITable(D3D12DDI_HADAPTER hAdapter,
              T12_COPY_DEVICE_FUNCS_0043_TO_0062(&image62, &image43);
              triton12InstallQueueDeviceFuncs0062(&image62);
              triton12InstallListDeviceFuncs0062(&image62);
