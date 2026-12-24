@@ -643,7 +643,7 @@ jobs:
           fi
           MARKETING_VER="${RAW_TAG#v}"
           if [ -z "$MARKETING_VER" ]; then
-            MARKETING_VER="2.3.0-dev.${{ github.run_number }}"
+            MARKETING_VER="3.0.0-dev.${{ github.run_number }}"
           fi
           PRE_INPUT="${{ github.event.inputs.prerelease }}"
           if [ "$PRE_INPUT" = "true" ]; then

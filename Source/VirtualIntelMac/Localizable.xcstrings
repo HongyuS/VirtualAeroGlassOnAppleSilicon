@@ -34950,13 +34950,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, viogpu-wddm, and WinFsp\n%@\n%@"
+            "value" : "Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, KosmicKrisp, virglrenderer, viogpu-wddm, swtpm, and WinFsp\n%@\n%@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Virtual Aero Glass由HongyuS开发\n基于nfzerox的Virtual Intel Mac与Sam Henri Gold的融合式硬件加速虚拟化\n%@\n由DXMT、virglrenderer、viogpu-wddm与WinFsp驱动\n%@\n%@"
+            "value" : "Virtual Aero Glass由HongyuS开发\n基于nfzerox的Virtual Intel Mac与Sam Henri Gold的融合式硬件加速虚拟化\n%@\n由DXMT、KosmicKrisp、virglrenderer、viogpu-wddm、swtpm与WinFsp驱动\n%@\n%@"
           }
         }
       }
