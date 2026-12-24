@@ -773,15 +773,17 @@
         developers[0][0],developers[1][0],developers[2][0],developers[3][0],developers[4][0],developers[5][0],developers[6][0]];
     NSString *projectLink=VIMLocalized(@"app.project-on-github", @"Project on GitHub");
     NSString *winfspNotice=@"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
-    NSString *creditText=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits-winfsp", @"Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, virglrenderer, viogpu-wddm, and WinFsp\n%@\n%@"),contributorLine,winfspNotice,projectLink];
+    NSString *creditText=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits-winfsp", @"Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, KosmicKrisp, virglrenderer, viogpu-wddm, swtpm, and WinFsp\n%@\n%@"),contributorLine,winfspNotice,projectLink];
     NSMutableAttributedString *credits=[[NSMutableAttributedString alloc] initWithString:creditText
         attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:paragraph,NSUnderlineStyleAttributeName:@0}];
     NSArray *links=@[@[@"HongyuS",@"https://github.com/HongyuS"],
         @[@"nfzerox",@"https://github.com/nfzerox"],
         @[@"Sam Henri Gold",@"https://github.com/samhenrigold"],
         @[@"DXMT",@"https://github.com/HongyuS/dxmt"],
+        @[@"KosmicKrisp",@"https://github.com/LunarG/KosmicKrisp"],
         @[@"virglrenderer",@"https://gitlab.freedesktop.org/virgl/virglrenderer"],
         @[@"viogpu-wddm",@"https://github.com/virtio-win/kvm-guest-drivers-windows"],
+        @[@"swtpm",@"https://github.com/stefanberger/swtpm"],
         @[winfspNotice,@"https://github.com/winfsp/winfsp"],
         @[projectLink,@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"]];
     for(NSArray *entry in [links arrayByAddingObjectsFromArray:developers]) {
