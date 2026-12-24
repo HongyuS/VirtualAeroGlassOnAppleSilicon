@@ -19,6 +19,10 @@ VioGpu3D_Files.Umd     = 11     ; System32
 [SourceDisksFiles]
 viogpu3d.sys = 1,,
 neptune_umd.dll = 1,,
+vulkan_virtio.dll = 1,,
+virtio_icd.json = 1,,
+libgallium_wgl.dll = 1,,
+dxil.dll = 1,,
 vgpusrv.exe = 1,,
 viogpuap.exe = 1,,
 
@@ -33,6 +37,10 @@ viogpu3d.sys,,,2
 
 [VioGpu3D_Files.Umd]
 neptune_umd.dll,,,0
+vulkan_virtio.dll,,,0
+virtio_icd.json,,,0
+libgallium_wgl.dll,,,0
+dxil.dll,,,0
 vgpusrv.exe,,,0
 viogpuap.exe,,,0
 
@@ -74,6 +82,10 @@ HKR,, FlexResolution,              %REG_DWORD%, 1
 HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
 HKR,, InstalledDisplayDrivers,     %REG_MULTI_SZ%, neptune_umd,neptune_umd,neptune_umd,neptune_umd
 HKR,, UserModeDriverName,          %REG_MULTI_SZ%, neptune_umd.dll,neptune_umd.dll,neptune_umd.dll,neptune_umd.dll
+HKR,, OpenGLDriverName,            %REG_MULTI_SZ%, libgallium_wgl.dll
+HKR,, OpenGLFlags,                 %REG_DWORD%,    0x00000003
+HKR,, OpenGLVersion,               %REG_DWORD%,    0x00000001
+HKR,, VulkanDriverName,            %REG_SZ%,       %11%\virtio_icd.json
 HKR,, VgaCompatible,               %REG_DWORD%, 0
 ; Describe dedicated video memory for D3D9/DXGI queries (1 GiB).
 HKR,, HardwareInformation.MemorySize,   %REG_DWORD%, 0x00100000

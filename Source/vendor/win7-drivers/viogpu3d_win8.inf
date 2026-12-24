@@ -21,6 +21,12 @@ VioGpu3D_Files.UmdWow  = 16425  ; SysWOW64
 viogpu3d.sys = 1,,
 neptune_umd.dll = 1,,
 neptune_umd_x86.dll = 1,,
+vulkan_virtio.dll = 1,,
+vulkan_virtio_x86.dll = 1,,
+virtio_icd.json = 1,,
+virtio_icd_x86.json = 1,,
+libgallium_wgl.dll = 1,,
+libgallium_wgl_x86.dll = 1,,
 vgpusrv.exe = 1,,
 viogpuap.exe = 1,,
 
@@ -35,11 +41,17 @@ viogpu3d.sys,,,2
 
 [VioGpu3D_Files.Umd64]
 neptune_umd.dll,,,0
+vulkan_virtio.dll,,,0
+virtio_icd.json,,,0
+libgallium_wgl.dll,,,0
 vgpusrv.exe,,,0
 viogpuap.exe,,,0
 
 [VioGpu3D_Files.UmdWow]
 neptune_umd_x86.dll,,,0
+vulkan_virtio_x86.dll,,,0
+virtio_icd_x86.json,,,0
+libgallium_wgl_x86.dll,,,0
 
 [VioGpu3D_Inst]
 FeatureScore=F9
@@ -80,6 +92,14 @@ HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
 HKR,, InstalledDisplayDrivers,     %REG_MULTI_SZ%, neptune_umd,neptune_umd,neptune_umd,neptune_umd
 HKR,, UserModeDriverName,          %REG_MULTI_SZ%, neptune_umd.dll,neptune_umd.dll,neptune_umd.dll,neptune_umd.dll
 HKR,, UserModeDriverNameWow,       %REG_MULTI_SZ%, neptune_umd_x86.dll,neptune_umd_x86.dll,neptune_umd_x86.dll,neptune_umd_x86.dll
+HKR,, OpenGLDriverName,            %REG_MULTI_SZ%, libgallium_wgl.dll
+HKR,, OpenGLDriverNameWow,         %REG_MULTI_SZ%, libgallium_wgl_x86.dll
+HKR,, OpenGLFlags,                 %REG_DWORD%,    0x00000003
+HKR,, OpenGLFlagsWow,              %REG_DWORD%,    0x00000003
+HKR,, OpenGLVersion,               %REG_DWORD%,    0x00000001
+HKR,, OpenGLVersionWow,            %REG_DWORD%,    0x00000001
+HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%11%\virtio_icd.json",%REG_DWORD%,0
+HKLM,"SOFTWARE\Wow6432Node\Khronos\Vulkan\Drivers","%16425%\virtio_icd_x86.json",%REG_DWORD%,0
 HKR,, VgaCompatible,               %REG_DWORD%, 0
 ; Describe dedicated video memory for D3D9/DXGI/WinSAT queries (1 GiB).
 HKR,, HardwareInformation.MemorySize,   %REG_DWORD%, 0x00100000

@@ -97,6 +97,29 @@
     ],
     "patch": "Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch"
   },
+  "kosmickrisp_sdk": {
+    "version": "1.4.370.0",
+    "url": "https://github.com/LunarG/KosmicKrisp.git",
+    "commit": "adad2398e9916187715a8e79e698ad8d1da69eb6",
+    "dylib": "libvulkan_kosmickrisp.dylib",
+    "sha256": "ea86832e87331e83d0f9b96a2cc1d65426e927906b46e437fea4ae02fb454631",
+    "license": "MIT",
+    "license_file": "Source/vendor/licenses/Mesa-LICENSE.txt"
+  },
+  "vulkan_headers": {
+    "url": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+    "commit": "ca4ece43971296ea761ab4d80425b2bdc142db71",
+    "branch": "vulkan-sdk-1.4.370.0",
+    "tag": "vulkan-sdk-1.4.370.0",
+    "patch": null
+  },
+  "vulkan_loader": {
+    "url": "https://github.com/KhronosGroup/Vulkan-Loader.git",
+    "commit": "664d675319b3b59671709f9af46563ac65a51e6b",
+    "branch": "vulkan-sdk-1.4.370.0",
+    "tag": "vulkan-sdk-1.4.370.0",
+    "patch": null
+  },
   "winfsp_msi": {
     "url": "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi",
     "version": "2.2.26323",

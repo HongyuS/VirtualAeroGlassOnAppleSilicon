@@ -1237,6 +1237,125 @@ class TestWin7PEValidation(unittest.TestCase):
         with self.assertRaisesRegex(Win7PEValidationError, 'vista-x64/viogpuap.exe'):
             validate_iso_staging_dir(stage)
 
+    def test_vulkan_wgl_loader_and_dxil_roles_and_iso_staging(self) -> None:
+        vk_icd_exports = ['vk_icdGetInstanceProcAddr', 'vk_icdNegotiateLoaderICDInterfaceVersion']
+        wgl_exports = [
+            'DrvCreateContext', 'DrvCreateLayerContext', 'DrvDeleteContext', 'DrvSwapBuffers',
+            'DrvSetContext', 'DrvGetProcAddress', 'DrvDescribePixelFormat', 'DrvValidateVersion',
+        ]
+        loader_exports = ['vkGetInstanceProcAddr', 'vkCreateInstance', 'vkEnumerateInstanceExtensionProperties']
+        dxil_exports = ['DxcCreateInstance']
+
+        vk_icds: dict[str, bytes] = {}
+        wgl_icds: dict[str, bytes] = {}
+        loaders: dict[str, bytes] = {}
+        dxils: dict[str, bytes] = {}
+
+        for arch in ('x64', 'x86'):
+            vk_role = 'vulkan_virtio' if arch == 'x64' else 'vulkan_virtio_x86'
+            wgl_role = 'libgallium_wgl' if arch == 'x64' else 'libgallium_wgl_x86'
+            ldr_role = 'vulkan_loader' if arch == 'x64' else 'vulkan_loader_x86'
+            dxil_role = 'dxil_win10' if arch == 'x64' else 'dxil_win10_x86'
+
+            vk_blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={'KERNEL32.dll': ['GetCurrentThreadId', 'LoadLibraryA'], 'GDI32.dll': ['D3DKMTEscape'], 'WS2_32.dll': [115]},
+                exports=vk_icd_exports,
+            )
+            wgl_blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                subsystem_version=(6, 0),
+                os_version=(6, 0),
+                imports={'KERNEL32.dll': ['LoadLibraryA'], 'USER32.dll': ['GetDC'], 'GDI32.dll': ['StretchDIBits'], 'WS2_32.dll': [115], 'VERSION.dll': ['GetFileVersionInfoW']},
+                exports=wgl_exports,
+            )
+            ldr_blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(6, 1),
+                os_version=(6, 1),
+                imports={'KERNEL32.dll': ['LoadLibraryW'], 'ADVAPI32.dll': ['RegOpenKeyExW'], 'CFGMGR32.dll': ['CM_Get_Device_ID_ListW']},
+                exports=loader_exports,
+            )
+            dxil_blob = build_synthetic_pe(
+                arch=arch,
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_CUI,
+                subsystem_version=(10, 0),
+                os_version=(10, 0),
+                imports={'KERNEL32.dll': ['GetCurrentProcessId'], 'api-ms-win-crt-runtime-l1-1-0.dll': ['_initterm']},
+                exports=dxil_exports,
+            )
+            vk_icds[arch] = vk_blob
+            wgl_icds[arch] = wgl_blob
+            loaders[arch] = ldr_blob
+            dxils[arch] = dxil_blob
+
+            self.assertEqual(validate_pe_file(self._write_pe(f'vk_{arch}.dll', vk_blob), role=vk_role)['arch'], arch)
+            self.assertEqual(validate_pe_file(self._write_pe(f'wgl_{arch}.dll', wgl_blob), role=wgl_role)['arch'], arch)
+            self.assertEqual(validate_pe_file(self._write_pe(f'ldr_{arch}.dll', ldr_blob), role=ldr_role, strict_os_version=True)['arch'], arch)
+            self.assertEqual(validate_pe_file(self._write_pe(f'dxil_{arch}.dll', dxil_blob), role=dxil_role)['arch'], arch)
+
+        # Reject missing exports and Win8+ imports on Win7-targeted Vulkan/WGL/Loader binaries
+        bad_vk = self._write_pe(
+            'bad_vk.dll',
+            build_synthetic_pe(arch='x64', imports={'KERNEL32.dll': ['WaitOnAddress']}, exports=['vk_icdGetInstanceProcAddr']),
+        )
+        with self.assertRaises(Win7PEValidationError) as ctx:
+            validate_pe_file(bad_vk, role='vulkan_virtio')
+        self.assertIn('WaitOnAddress', str(ctx.exception))
+        self.assertIn('vk_icdNegotiateLoaderICDInterfaceVersion', str(ctx.exception))
+
+        bad_wgl = self._write_pe(
+            'bad_wgl.dll',
+            build_synthetic_pe(arch='x64', imports={'api-ms-win-core-synch-l1-2-0.dll': ['WaitOnAddress']}, exports=['DrvCreateContext']),
+        )
+        with self.assertRaises(Win7PEValidationError) as ctx:
+            validate_pe_file(bad_wgl, role='libgallium_wgl')
+        self.assertIn('api-ms-win-core-synch-l1-2-0.dll', str(ctx.exception))
+        self.assertIn('DrvSwapBuffers', str(ctx.exception))
+
+        bad_ldr = self._write_pe(
+            'bad_ldr.dll',
+            build_synthetic_pe(arch='x64', imports={'CFGMGR32.dll': ['CM_Register_Notification']}, exports=loader_exports),
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'CM_Register_Notification'):
+            validate_pe_file(bad_ldr, role='vulkan_loader')
+
+        # ISO staging validates Vulkan/WGL ICDs + DXIL (modern) + redist Vulkan Loader
+        stage = self.td / 'VAG_TOOLS_VK_GL'
+        self._populate_valid_iso_stage(stage)
+        extra_files = {
+            'drivers/viogpu3d/vulkan_virtio.dll': vk_icds['x64'],
+            'drivers/viogpu3d/vulkan_virtio_x86.dll': vk_icds['x86'],
+            'drivers/viogpu3d/libgallium_wgl.dll': wgl_icds['x64'],
+            'drivers/viogpu3d/libgallium_wgl_x86.dll': wgl_icds['x86'],
+            'drivers/viogpu3d-x86/vulkan_virtio.dll': vk_icds['x86'],
+            'drivers/viogpu3d-x86/libgallium_wgl.dll': wgl_icds['x86'],
+            'drivers/wddm-modern-x64/dxil.dll': dxils['x64'],
+            'drivers/wddm-modern-x64/dxil_x86.dll': dxils['x86'],
+            'drivers/wddm-modern-x86/dxil.dll': dxils['x86'],
+            'redist/vulkan/x64/vulkan-1.dll': loaders['x64'],
+            'redist/vulkan/x86/vulkan-1.dll': loaders['x86'],
+        }
+        for rel, blob in extra_files.items():
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+
+        results = validate_iso_staging_dir(stage)
+        self.assertEqual(len(results), 12 + len(extra_files))
+
+        # Corrupt staged vulkan-1.dll with Win8+ symbol -> fail closed
+        (stage / 'redist/vulkan/x64/vulkan-1.dll').write_bytes(
+            build_synthetic_pe(arch='x64', imports={'KERNEL32.dll': ['GetSystemTimePreciseAsFileTime']}, exports=loader_exports)
+        )
+        with self.assertRaisesRegex(Win7PEValidationError, 'redist/vulkan/x64/vulkan-1.dll'):
+            validate_iso_staging_dir(stage)
+
 
 if __name__ == '__main__':
     unittest.main()
