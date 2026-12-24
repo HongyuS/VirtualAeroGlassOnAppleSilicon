@@ -1,34 +1,53 @@
-# Windows 7 Aero Glass Architecture
+# Multi-OS Windows Graphics & Aero Glass Architecture
 
-This document summarizes the key architectural mechanisms enabling **zero-hack Windows 7 SP1 x64/x86 WDDM 1.1 Aero Glass** and **D3D8 / D3D9Ex / D3D10.1 / D3D11 hardware acceleration** on Apple silicon via `HybridHypervisor`, `QEMU`, `virglrenderer`, built-in **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt) @ [a6921ad](https://github.com/HongyuS/dxmt/commit/a6921addf2d0c5b09de12cb2421fbfdc0acb4e0b), or optional pure-`arm64` user-supplied `Apple D3DMetal 4.0b4+`), and `Metal`.
+This document summarizes the key architectural mechanisms powering **Virtual Aero Glass** across Windows XP SP3 through Windows 11 26H2 on Apple silicon — including **zero-hack Windows Vista WDDM 1.0 & Windows 7 SP1 WDDM 1.1 Aero Glass**, **Direct3D 8–12**, **Vulkan 1.4**, **tiered OpenGL**, **VirtIO-FS shared folders**, and **local vTPM 2.0** over `HybridHypervisor`, `QEMU`, `virglrenderer`, built-in **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt) @ [2c2ebf1](https://github.com/HongyuS/dxmt/commit/2c2ebf19cd02d405d7bd72c88c76216425544155)), **KosmicKrisp**, optional pure-`arm64` user-supplied **Apple D3DMetal 4.0 beta 4+**, and **Metal**.
 
 ---
 
-## 1. End-to-End Graphics & Compositing Data Path
+## 1. End-to-End Multi-API Graphics & Compositing Data Path
 
 ```text
-Windows 7 Guest (x86_64 & native 32-bit x86 under HybridHypervisor 2.3)
-  ├── DWM (dwm.exe / dwmcore.dll, D3D10.1 FL 10_1)
-  ├── D3D11 / D3D10.1 / D3D10 / D3D9Ex Apps (x64 & x86 WOW64)
-  │     │
-  │     ▼
-  │   neptune_umd.dll / neptune_umd_x86.dll (Mesa Triton + D3D9-on-D3D11 bridge)
-  │     │  VirtIO-GPU 3D commands (Neptune capset 7) + Host-visible shared blobs
-  │     ▼
-  └── viogpu3d.sys (WDDM 1.1 KMD, KMTQAITYPE_DRIVERVERSION = 1105 + DxgkDdiRenderKm)
-        │  VirtIO-GPU PCI BAR / 40-bit high_direct hostmem + VidPn flip scanout
+Windows Guest (XP SP3 x86 -> Vista SP2 -> Win7 SP1 -> Win8/8.1 -> Win10 -> Win11 26H2)
+  ├── DWM (Aero Glass on Vista WDDM 1.0 & Win7 WDDM 1.1; Modern DWM on Win8–Win11)
+  ├── Direct3D 8 / 9Ex / 10 / 10.1 / 11 / 12 Apps (x64 & x86 WoW64)
+  │     └── neptune_umd.dll / neptune_umd_x86.dll (Mesa Triton + D3D9Ex-on-D3D11 + D3D12 DDI 0075/0082)
+  ├── Vulkan 1.4 Apps (Win7–Win11, x64 & x86 WoW64)
+  │     └── vulkan-1.dll (Khronos) -> vulkan_virtio{,_x86}.dll (Mesa Venus + DXGI / GDI WSI)
+  ├── OpenGL Apps (Win7–Win11, x64 & x86 WoW64)
+  │     └── libgallium_wgl{,_x86}.dll (Tiered: OpenGLOn12 4.2 -> Zink 2.1 over Venus -> softpipe 3.3)
+  │           │
+  │           ▼  VirtIO-GPU 3D commands (Neptune capset + Venus capset) & shared blobs
+  └── viogpu3d.sys (WDDM 1.0 / 1.1 / 1.2 / 1.3 / 2.2 KMD)  [or vagvbe.sys XDDM 2D on WinXP SP3]
+        │  VirtIO-GPU PCI BAR / high_direct hostmem + VidPn flip scanout
         ▼
 macOS Host (pure arm64, zero Rosetta 2)
-  ├── QEMU (virtio-vga-gl, blob=true, hostmem=2G, phase-locked ns refresh timer)
-  │     ├── virgl_render_server (NPT_BACKEND=dxmt -> libdxmt-native [HongyuS/dxmt neptune, built-in default]
-  │     │                        or NPT_BACKEND=d3dmetal -> libd3dmetal-native [MIT] -> user-supplied Apple D3DMetal 4.0b4+)
-  │     └── SHM-backed linear MTLTexture export (VIRGL_RESOURCE_FD_SHM)
+  ├── QEMU (virtio-vga-gl, blob=true, venus=true, in-process virtio-fs-pci, swtpm vTPM 2.0, phase-locked ns timer)
+  │     ├── virgl_render_server
+  │     │     ├── Neptune: NPT_BACKEND=dxmt -> libdxmt-native.dylib [HongyuS/dxmt neptune, built-in default]
+  │     │     │        or  NPT_BACKEND=d3dmetal -> libd3dmetal-native.dylib [MIT] -> user Apple D3DMetal 4.0b4+
+  │     │     └── Venus:   VKR_VULKAN_LIBRARY -> libvulkan_kosmickrisp.dylib [LunarG KosmicKrisp MIT on Metal]
+  │     └── Linear Metal shared-memory scanout export (VIRGL_RESOURCE_FD_SHM)
   └── Virtual Aero Glass.app (VIMDisplayConnection -> VIMMetalView CAMetalLayer)
 ```
 
 ---
 
-## 2. Genuine WDDM 1.1 (`1105`) & `DxgkDdiRenderKm`
+## 2. Multi-OS WDDM Driver Tracks (WDDM 1.0 through WDDM 2.2)
+
+`build-win7-drivers.ps1` compiles and signs dedicated driver packages for each Windows WDDM generation (plus XDDM 2D on Windows XP) from a unified `viogpu-wddm` + `mesa` source base:
+
+| Windows Track | Driver Model | Direct3D | Vulkan 1.4 | OpenGL | Notes |
+|---|---|---|---|---|---|
+| **Windows XP SP3 (x86)** | XDDM 2D (`vagvbe.sys`) | 2D / GDI | — | Software | Automated LBA 2048 aligned sparse FAT32 pre-format; `Setup.exe` & `vag-agent-x86.exe` linked with `YY-Thunks` |
+| **Windows Vista SP2 (x64 & x86)** | **WDDM 1.0** (`8.17.1.*`) | D3D8 / 9Ex / 10.0 (+ 10.1 / 11 with Platform Update) | — | Software / GDI | Genuine frosted Aero Glass (`WinSAT 5.9`); VRAM clamped `<= 2 GiB` to prevent WDDM 1.0 WinSAT 4 GiB wrap; `usb-audio` default |
+| **Windows 7 SP1 (x64 & x86)** | **WDDM 1.1** (`1105`, `8.17.1.*`) | D3D8 / 9Ex / 10.0 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Zero-hack Aero Glass (`DxgkDdiRenderKm`, `WinSAT 7.9`); VirtIO-FS (`Z:`) + optional Modern HTTPS TLS 1.2 |
+| **Windows 8.0 / 8.1 (x64 & x86)** | **WDDM 1.2 / 1.3** (`100.6.101.*`) | D3D8 / 9Ex / 10 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Native DWM composition, Retina DPI scaling, VirtIO-FS (`Z:`) |
+| **Windows 10 (1507–22H2, x64 & x86)** | **WDDM 2.2** (`GpuMmu`, `100.6.101.*`) | D3D8–11 (DXMT) · **+ D3D12 FL 12_0 / SM 6_5** (D3DMetal) | Venus (DXGI WSI) | **OpenGLOn12 4.2** (D3DMetal) / Zink 2.1 (DXMT) | `nvme` default on x64; D3D12 DDI 0075/0082 support |
+| **Windows 11 (24H2 / 26H2, x64)** | **WDDM 2.2** (`GpuMmu`, `100.6.101.*`) | D3D8–11 (DXMT) · **+ D3D12 FL 12_1 / SM 6_6** (D3DMetal) | Venus (DXGI WSI) | **OpenGLOn12 4.2** (D3DMetal) / Zink 2.1 (DXMT) | Local `swtpm` vTPM 2.0 + UEFI OVMF + `nvme` + Raptor Lake non-AVX-512 ISA |
+
+---
+
+## 3. Genuine Vista WDDM 1.0 & Windows 7 WDDM 1.1 (`1105`) Aero Glass
 
 By inspecting Windows 7 `dxgkrnl.sys` and `dwmcore.dll`:
 - `dwmcore.dll` creates its compositor device via `d3d10_1.dll!D3D10CreateDevice1` on a feature-level ladder (`10.1 → 10.0 → 9.3 → 9.2 → 9.1`).
@@ -36,51 +55,55 @@ By inspecting Windows 7 `dxgkrnl.sys` and `dwmcore.dll`:
   1. Sets `DXGKDDI_INTERFACE_VERSION_WIN7` (`0x2005`) and `WDDMVersion = DXGKDDI_WDDMv1`, and
   2. Implements **`DxgkDdiRenderKm`** alongside `DXGK_DRIVERCAPS.PresentationCaps.SupportKernelModeCommandBuffer = 1`.
 - When `KMTQAITYPE_DRIVERVERSION == 1105`, `dwmcore.dll` natively selects **`D3D_FEATURE_LEVEL_10_1`** with **zero registry overrides** (no `Force10OnWDDM1_0`, no `CompositionPolicy`, no forged WinSAT XML).
+- On **Windows Vista SP2 (WDDM 1.0)**, `viogpu3d.sys` clamps reported shared video memory to `<= 2 GiB` (`VIOGPU_VISTA`, matching the host `build < 7000` cap) so Vista's 32-bit `WinSAT` memory calculations do not wrap on 4 GiB+, enabling native frosted Aero Glass (`5.9` WinSAT) and D3D10.0 (+ D3D10.1/11 when Microsoft's Platform Update is installed locally).
 
 ### `DxgkDdiRenderKm` GDI Acceleration Invariants (`viogpu3d.sys`)
-1. **Segment placement**: All 6 `D3DKMDT_GDISURFACETYPE` allocations must reside in cache-coherent **Aperture Segment 1** (`m_pMDL` system RAM), never in unmapped PCI BAR memory (Segment 2).
-2. **Patch list & DMA slot**: `RenderKm` must populate `pPatchLocationListOut` for referenced allocations (so `dxgmms1.sys` issues `BuildPagingBuffer(MAP_APERTURE_SEGMENT)`) and advance the full `sizeof(VIOGPU_DMA_PRIVATE)` slot so `dxgkrnl` does not pack two `RenderKm` submissions onto one private buffer.
+1. **Segment placement**: All 6 `D3DKMDT_GDISURFACETYPE` allocations reside in cache-coherent **Aperture Segment 1** (`m_pMDL` system RAM), never in unmapped PCI BAR memory (Segment 2).
+2. **Patch list & DMA slot**: `RenderKm` populates `pPatchLocationListOut` for referenced allocations (so `dxgmms1.sys` issues `BuildPagingBuffer(MAP_APERTURE_SEGMENT)`) and advances the full `sizeof(VIOGPU_DMA_PRIVATE)` slot so `dxgkrnl` does not pack two `RenderKm` submissions onto one private buffer.
 3. **Execution timing**: GDI ops (`ExecuteGdiRenderKmStream`) run in `VioGpuCommand::Run()`, not `DxgkDdiPatch`, because `dxgkrnl` skips `Patch` on subsequent repaints when allocations remain resident at the same segment address.
 4. **Dynamic-pitch `cdd.dll` staging**: `cdd.dll` uses its 4 MiB `STAGING_CPUVISIBLE` surface as a linear arena where `SrcRect.top * SrcPitch + SrcRect.left * Bpp` can exceed `alloc->GetHeight()`; operations with non-zero pitch overrides (`HasOverridePitch`) skip height clamping and bounds-check rows against `ByteSize`.
+5. **Kernel safety**: Kernel stack usage is audited per-function across KMD builds, MMIO mappings enforce non-executable pool/mapping attributes where supported (`MmMapIoSpaceEx`), and Vista/Win7 builds exclude Win8+ `DrvRtPoolNxOptIn`.
 
----
-
-## 3. Runtime-Created Primary Allocation Contract
-
-When `dxgkrnl` creates the desktop primary allocation itself, `pCreateAllocation->PrivateDriverDataSize == 0`, while `allocationInfo->PrivateDriverDataSize` may still hold an uninitialized non-zero size (`204`).
-
-`viogpu3d.sys` explicitly checks `pCreateAllocation->PrivateDriverDataSize == 0` as the signal for a runtime-created primary, reads the active geometry from the committed VidPn mode, synthesizes a shareable `VIOGPU_RESOURCE_TYPE_BLOB` (`HOST3D | USE_SHAREABLE`), and returns a Segment 2 CPU-visible `DXGK_ALLOCATIONINFO` descriptor (`PreferredSegment.SegmentId0 = 2`, `Flags.CpuVisible = TRUE`, `Alignment = 0`, `PitchAlignedSize = 0`).
+### Runtime-Created Primary Allocation Contract
+When `dxgkrnl` creates the desktop primary allocation itself, `pCreateAllocation->PrivateDriverDataSize == 0`, while `allocationInfo->PrivateDriverDataSize` may still hold an uninitialized non-zero size (`204`). `viogpu3d.sys` explicitly checks `pCreateAllocation->PrivateDriverDataSize == 0`, reads the active geometry from the committed VidPn mode, synthesizes a shareable `VIOGPU_RESOURCE_TYPE_BLOB` (`HOST3D | USE_SHAREABLE`), and returns a Segment 2 CPU-visible `DXGK_ALLOCATIONINFO` descriptor (`PreferredSegment.SegmentId0 = 2`, `Flags.CpuVisible = TRUE`, `Alignment = 0`, `PitchAlignedSize = 0`).
 
 ---
 
 ## 4. Host Shared-Memory Metal Scanout & Selectable Neptune Backends
 
-- **Shared texture export**: When `(gr->base.bind & VIRGL_BIND_SHARED) != 0`, `virglrenderer` (`vrend_metal.m`) creates a 256-byte row-aligned linear `MTLTexture` backed by macOS POSIX shared memory (`shm_open` with a short name `< 31` chars) and exports it via `VIRGL_RESOURCE_FD_SHM`.
-- **`fstat` size query**: On macOS, `lseek(..., SEEK_END)` returns `ESPIPE` on POSIX `shm_open` file descriptors; `proxy_context_attach_resource` uses `fstat()` to query the backing size cleanly.
-- **Built-in DXMT (`NPT_BACKEND=dxmt`, default)**: Fetched directly from the dedicated LGPL-2.1-or-later native fork [HongyuS/dxmt](https://github.com/HongyuS/dxmt) ([neptune](https://github.com/HongyuS/dxmt/tree/neptune) branch @ [a6921ad](https://github.com/HongyuS/dxmt/commit/a6921addf2d0c5b09de12cb2421fbfdc0acb4e0b), based on [3Shain/dxmt v0.81](https://github.com/3Shain/dxmt/releases/tag/v0.81) + [utmapp/dxmt](https://github.com/utmapp/dxmt) native ABI), providing `R32G32B32_*` Texture1D/2D emulation with synthetic alpha=1.0 on typeless float SRVs, cross-dimension `CopySubresourceRegion`, multi-slot / indexed VS & GS Stream Output, zero-viewport SO Metal validation safety, safe immediate-context teardown, and Apple Silicon Tier 1–3 DX11 optimizations (CB suballocation, queue-wide `MTLResidencySet`, two-pass TBDR `StoreActionDontCare`/`MultisampleResolve`, `airconv` LLVM & narrow-varying passes, wide GS Object TG, and packed-strip tessellation) — with zero LGPL DXMT patch code stored in this MIT repository.
-- **Optional Pure-ARM64 Apple D3DMetal 4.0b4+ (`NPT_BACKEND=d3dmetal`)**: Dynamically loads the MIT-licensed `libd3dmetal-native.dylib` bridge shim, which in turn `dlopen`s a user-supplied, native `arm64` Apple `D3DMetal.framework` (`>= 4.0b4`, validated across all 5 Mach-O binaries, `LC_SOURCE_VERSION`, and `LC_BUILD_VERSION` `minos`). Apple's proprietary `D3DMetal.framework` is never bundled or redistributed; `dmn_com_hooks.cpp` guards upstream D3DMetal 4.0b4 NULL-IB draw and Buffer-RTV/DSV SIGSEGVs and swizzles shared-texture creation for linear scanout export.
+- **Linear Metal Shared-Memory Scanout**: When `(gr->base.bind & VIRGL_BIND_SHARED) != 0`, `virglrenderer` (`vrend_metal.m`) creates a 256-byte row-aligned linear `MTLTexture` backed by macOS POSIX shared memory (`shm_open` with a short name `< 31` chars) and exports it via `VIRGL_RESOURCE_FD_SHM`, enabling zero-copy coherent 2D transfers and linear scanout presentation. `proxy_context_attach_resource` uses `fstat()` because macOS `lseek(..., SEEK_END)` returns `ESPIPE` on POSIX `shm_open` descriptors.
+- **Built-in DXMT Neptune (`NPT_BACKEND=dxmt`, default)**: Fetched directly from the dedicated LGPL-2.1-or-later native fork [HongyuS/dxmt](https://github.com/HongyuS/dxmt) ([neptune](https://github.com/HongyuS/dxmt/tree/neptune) branch, based on [3Shain/dxmt v0.81](https://github.com/3Shain/dxmt/releases/tag/v0.81) + [utmapp/dxmt](https://github.com/utmapp/dxmt) native ABI). Includes `R32G32B32_*` Texture1D/2D emulation, cross-dimension `CopySubresourceRegion`, multi-slot / indexed VS & GS Stream Output, exact FP-contraction / depth-comparison lowering (resolving Unigine Superposition shadow artifacts), 32-bit typeless-to-`R32` UAV casting, native per-app profile overrides, queue-wide `MTLResidencySet`, two-pass TBDR `StoreActionDontCare`/`MultisampleResolve`, wide GS Object TG, and packed-strip tessellation.
+- **Optional Pure-ARM64 Apple D3DMetal 4.0 beta 4+ (`NPT_BACKEND=d3dmetal`)**: Dynamically loads the MIT-licensed `libd3dmetal-native.dylib` bridge shim, which `dlopen`s a user-supplied, native `arm64` Apple `D3DMetal.framework` (`>= 4.0b4`, validated across all 5 Mach-O binaries). Enables native **Direct3D 12** (`FL 12_1` / `SM 6_6` on Win11, `FL 12_0` / `SM 6_5` on Win10 22H2) and **OpenGL 4.2** via `OpenGLOn12`. Includes `MTL4CommandQueue` residency-set hooking for imported shared-memory donor heaps, `MDEFenceD3DMetal` D3D11 fence capture, `DmnShadowHeap -notifyResourceReleasing:` safety under Metal API validation, and NULL-IB / buffer-view crash guards. Apple's proprietary `D3DMetal.framework` is never bundled or redistributed.
+- **Neptune RPC & Guest UMD Optimizations**:
+  - Guest `neptune_umd.dll` / `neptune_umd_x86.dll` stages fire-and-forget D3D11 `DeviceContext{,1,2,3}` calls and small updates into a per-thread 16 KiB command staging buffer with ring-ordered cross-thread flushing, caches input layouts by 128-bit DXBC input-signature hash, and eliminates per-call hot-array zeroing.
+  - Host `virglrenderer` batches Neptune ring-head writes and uses fast handle lookup tables, reducing Superposition host `dxmt_encode` by 48% and `lock_wait` by 95%.
 
 ---
 
-## 5. Windows 7 UMD Compatibility (`neptune_umd.dll`)
+## 5. Vulkan 1.4 (Venus + KosmicKrisp) & Tiered OpenGL
 
-- **WDDM 1.1 sync fallback**: `npt_renderer_virtgpu_win32.c` avoids WDDM 1.2+ `D3DKMTSignalSynchronizationObject2` (`Flags.EnqueueCpuEvent`), which fails with `0xc000000d` on Windows 7, falling back to `D3DDDI_CPU_NOTIFICATION` sync objects for `virtgpu_drain` and cross-process shared surfaces.
-- **Version-bounded callback tables**: `tritonCreateDevice` copies `D3DDDI_DEVICECALLBACKS` bounded strictly by `pArgs->Interface` so WDDM 1.1 runtimes never trigger out-of-bounds reads past the Win7 callback struct size.
-- **D3D9Ex-on-D3D11 Bridge (`tritonDDI9*.c`)**: Translates D3D9Ex DDI calls (used by `winsat formal`, DWM shared surface redirection, VMR9/DXVA2 video playback, WPF, and DX9 games) onto an internal Neptune D3D11 device inside `neptune_umd.dll` / `neptune_umd_x86.dll`, including SM2/SM3 → SM4 DXBC shader translation, zero-IPC shared-memory command rings for DXMT, and wire-compatible `UpdateSubresource1` `CopyFlags` (`COPY_DISCARD` / `COPY_NO_OVERWRITE`) + `512K/256K/512K` dynamic rings with `fastPresentStreak` hysteresis for non-external-buffer backends (Apple D3DMetal).
-- **Static CRT (`/MT`)**: Both x64 and x86 UMDs link statically against the MSVC CRT so they depend only on core Win7 system DLLs (`KERNEL32.dll`, `USER32.dll`, `GDI32.dll`).
-
----
-
-## 6. Display Refresh Rate, ProMotion VSync & Live Resize
-
-- **Phase-locked nanosecond refresh**: QEMU `ui/console.c` uses a nanosecond `DisplayState.gui_timer` (`timer_new_ns`) so fractional refresh intervals such as 120 Hz (`8.333 ms`) or 75 Hz (`13.333 ms`) do not drift or beat against 1 ms integer truncation.
-- **EDID / DisplayID propagation**: Host display refresh settings (`Auto / 60 / 75 / 90 / 120 / 144 Hz`) propagate through QEMU `virtio-gpu` EDID/DisplayID blocks into `viogpu3d.sys`, with high-resolution waitable timers in `FlipThread` avoiding Windows 7's default 15.625 ms `KeSetTimer` quantization.
-- **Non-blocking Metal presentation & DPI sync**: `VIMMetalView` supports asynchronous `nextDrawable` acquisition off the AppKit main thread, disables `CAMetalLayer.displaySyncEnabled` during `inLiveResize`, and detects ProMotion refresh rates via `NSScreen` (`maximumFramesPerSecond` / `minimumRefreshInterval`) first before falling back to `CVDisplayLink`. Auto-Fit logical target dimensions persist across refresh/Retina switches, and optional Windows DPI sync updates `LogPixels` (100% / 125% / 150%) through `vag-agent`.
+- **Host Vulkan 1.4 without MoltenVK**: `virglrenderer` builds with Venus enabled alongside Neptune and loads the bundled MIT-licensed **KosmicKrisp** ICD (`libvulkan_kosmickrisp.dylib`, LunarG Vulkan SDK `1.4.370.0`) fail-closed via `VKR_VULKAN_LIBRARY` (with direct `vk_icdGetInstanceProcAddr` fallback and strict rejection of MoltenVK). On Apple Silicon UMA hosts, Venus synthesizes a non-`HOST_VISIBLE` `DEVICE_LOCAL` memory type so `VK_IMAGE_TILING_OPTIMAL` images remain on native GPU memory rather than host-pointer SHM imports, and withholds optional `VK_EXT_extended_dynamic_state3` when `extendedDynamicState3PolygonMode` is absent.
+- **Guest Vulkan 1.4 ICD (`vulkan_virtio{,_x86}.dll`)**: Paired with official Khronos `vulkan-1.dll` (installed without downgrading newer versions). Uses D3D11/DXGI keyed-mutex buffer-blit WSI with synchronous Win32 presentation on Windows 10/11 and GDI software WSI on Windows 7/8. Supports Windows 7 WDDM 1.1 sync fallback (`D3DDDI_CPU_NOTIFICATION`) and queries host features at the highest mutually supported API version so Vulkan 1.0/1.1 applications receive full Vulkan 1.2+ features.
+- **Tiered Gallium WGL OpenGL (`libgallium_wgl{,_x86}.dll`)**: Automatically selects the highest available backend at runtime:
+  1. **`OpenGLOn12` (OpenGL 4.2 Core & Compatibility)**: Active on Windows 10 22H2 & Windows 11 when Direct3D 12 (via optional Apple D3DMetal) and Microsoft-signed Windows SDK `dxil.dll` are present.
+  2. **Hardware `Zink` over Venus (OpenGL 2.1)**: Active out of the box on built-in DXMT across Windows 7 through Windows 11 (hardware-accelerated over KosmicKrisp Vulkan 1.4).
+  3. **`softpipe` (OpenGL 3.3)**: Automatic software fallback when neither D3D12 nor Venus is available.
 
 ---
 
-## 7. Guest Integration & Modern HTTPS (`COM2` + WebDAV)
+## 6. Windows 7 / Legacy UMD Compatibility (`neptune_umd.dll`)
 
-- **Driverless COM2 `vag-agent` (v1.2)**: Runs inside the interactive Windows user session over standard `isa-serial` COM2 (JSON-Lines, zero third-party VirtIO-serial drivers). `InstallTools.bat` registers `VAGGuestAgent` at `/SC ONLOGON /RL LIMITED` so mapped `Z:` WebDAV drives stay visible to non-elevated Windows Explorer.
-- **Least-privilege on-demand elevation**: Privileged operations (`sync-clock` after macOS host wake or VM pause/resume, and `apply-tls-fix` for Schannel TLS 1.2 + bundled Root CA installation via `InstallTLSFix.bat`) delegate to on-demand `NT AUTHORITY\SYSTEM` (`S-1-5-18`) Scheduled Tasks (`VAGClockSync`, `VAGApplyTLSFix`) registered with an authenticated-user invoke ACL.
-- **Zero-copy WebDAV & drag-and-drop**: Host `VIMSharedFolderServer` serves shared folders (`Z:`) and zero-copy drag-and-drop transfer tokens over localhost WebDAV Class 2 (with reversible Win32 filename sanitization, progress reporting, and cancel/rollback), falling back automatically to backpressure-controlled COM2 inline chunks when WebDAV is unavailable.
+- **WDDM 1.1 sync fallback**: `npt_renderer_virtgpu_win32.c` avoids WDDM 1.2+ `D3DKMTSignalSynchronizationObject2` (`Flags.EnqueueCpuEvent`), which fails with `0xc000000d` on Windows 7, falling back to `D3DDDI_CPU_NOTIFICATION` sync objects.
+- **Version-bounded callback tables**: `tritonCreateDevice` copies `D3DDDI_DEVICECALLBACKS` bounded strictly by `pArgs->Interface`.
+- **D3D8 / D3D9Ex-on-D3D11 Bridge (`tritonDDI9*.c`)**: Translates D3D8/D3D9Ex DDI calls onto an internal Neptune D3D11 device (SM2/SM3 → SM4 DXBC shader translation, zero-IPC shared-memory rings for DXMT, `UpdateSubresource1` `CopyFlags` + `512K/256K/512K` rings with `fastPresentStreak` hysteresis for D3DMetal, and `NTAPI` FLS destructors safe for 32-bit x86 WoW64 teardown).
+- **Static CRT (`/MT`) & `-Dmin-windows-version=7`**: All guest UMDs and tools link statically against the MSVC CRT and avoid Win8+ `synchronization.lib` imports (enforced fail-closed by `win7_pe_validation.py`).
+
+---
+
+## 7. High-Performance VirtIO-FS, vTPM 2.0, Modern ISA HVDBT & Display
+
+- **VirtIO-FS Shared Folders (`Z:`)**: QEMU embeds an in-process macOS `virtio-fs-pci` FUSE device (`Source/vendor/qemu/hw/virtio/virtio-fs*.{c,h}`), paired in Windows 7–11 guests with BSD-3-Clause `viofs.sys`, `virtiofs.exe` / `virtiofs-x86.exe`, and the official unmodified signed WinFsp v2.2 MSI (`winfsp-2.2.26323.msi`). Includes a fix for Windows Cache Manager (`Cc`) read-only-to-read-write paging-write durability (`0` `FUSE_WRITE` errors, verified across 21/21 conformance gates). Windows Vista and XP automatically fall back to zero-copy localhost WebDAV Class 2 (`Z:`).
+- **Local vTPM 2.0 (`swtpm`)**: Bundled out-of-process BSD-3-Clause `swtpm` (statically linking TPM 2.0-only `libtpms`) provides per-VM persistent TPM 2.0 state over a Unix domain socket for Windows 11 UEFI boot and BitLocker/Windows Security compatibility, while keeping GPLv2-only QEMU strictly separated from OpenSSL and `libtpms`.
+- **Modern Intel ISA & SMP HVDBT**: Hybrid Hypervisor supports modern non-AVX-512 Intel Raptor Lake instructions (`VAES`, `VPCLMULQDQ`, `GFNI`, `AVX-VNNI`, `SHA-NI` 4-round fusion, `RDPID`, `SERIALIZE`, `XGETBV1`, multi-REX decoding, 32-bit `RDRAND`, direct EL1 `#UD` delivery), bidirectional Hyper-V enlightenment MSR synchronization across QEMU TCG and EL1 handoffs, EL1 message-mode SynIC `STIMER` acceleration, lock-free EL1 PFN fast links with 128K view hash tables and live-view-only sharing, and default `nvme` storage on Windows 10/11 x64.
+- **Display Refresh Rate, ProMotion VSync & Live Resize**: Phase-locked nanosecond QEMU refresh timer (`Auto / 60 / 75 / 90 / 120 / 144 Hz`), EDID/DisplayID propagation into `viogpu3d.sys`, high-resolution `FlipThread` waitable timers, asynchronous `VIMMetalView` `nextDrawable` acquisition, persistent Auto-Fit sizing, and optional automatic Windows DPI sync via `vag-agent`.
+- **Driverless `vag-agent` (COM2) & Zero-VBScript Guest Tools**: `vag-agent` runs over standard `isa-serial` COM2 (JSON-Lines) and handles clipboard sync, graceful shutdown, UTC clock sync, drag-and-drop transfer, and native Win32/COM installer tasks (zero `.vbs` helper scripts), delegating privileged clock sync and Modern HTTPS TLS 1.2 + Root CA installation to on-demand `NT AUTHORITY\SYSTEM` Scheduled Tasks (`VAGClockSync`, `VAGApplyTLSFix`).
