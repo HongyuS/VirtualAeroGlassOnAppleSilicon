@@ -291,11 +291,34 @@ jobs:
           echo "Installing Homebrew packages for cache warming: ${BREW_PKGS[*]}"
           brew install "${BREW_PKGS[@]}"
 
+      - name: Provision KosmicKrisp Vulkan ICD from LunarG Vulkan SDK (on cache miss)
+        if: steps.gpu-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          SDK_VER="$(python3 -c 'import json; print(json.load(open("Source/vendor/upstream-sources.json"))["kosmickrisp_sdk"]["version"])')"
+          SDK_SHA="$(python3 -c 'import json; print(json.load(open("Source/vendor/upstream-sources.json"))["kosmickrisp_sdk"]["sha256"])')"
+          WORK="$RUNNER_TEMP/vulkan-sdk"
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          curl -fsSL "https://sdk.lunarg.com/sdk/download/${SDK_VER}/mac/vulkansdk-macos-${SDK_VER}.zip" -o "$WORK/vulkansdk.zip"
+          unzip -q "$WORK/vulkansdk.zip" -d "$WORK/unpacked"
+          INSTALLER="$(find "$WORK/unpacked" -maxdepth 4 -type f -path "*.app/Contents/MacOS/vulkansdk-*" | head -n 1)"
+          test -x "$INSTALLER"
+          "$INSTALLER" --root "$WORK/root" --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.core
+          DYLIB="$WORK/root/macOS/lib/libvulkan_kosmickrisp.dylib"
+          test -f "$DYLIB"
+          ACTUAL_SHA="$(shasum -a 256 "$DYLIB" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$SDK_SHA" ]; then
+            echo "KosmicKrisp SHA-256 mismatch: expected $SDK_SHA, got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          echo "VULKAN_SDK=$WORK/root" >> "$GITHUB_ENV"
+
       - name: Build host GPU runtime & fetch Zydis cache on miss
         if: steps.gpu-cache.outputs.cache-hit != 'true'
         run: |
           python3 Source/scripts/build-host-runtime.py --component gpu
           python3 Source/scripts/prepare-zydis.py
+          rm -rf "$RUNNER_TEMP/vulkan-sdk"
 
       - name: Build host vTPM runtime cache on miss
         if: steps.vtpm-cache.outputs.cache-hit != 'true'
