@@ -570,6 +570,24 @@ static void VIMAlignFormBaselines(NSView *view) {
         }
     }
     for(NSView *child in view.subviews)VIMAlignFormBaselines(child);
+    // Keep caption columns aligned across sibling two-column grids in the same pane.
+    if([view isKindOfClass:NSStackView.class]) {
+        CGFloat sharedCaptionWidth=0;
+        NSUInteger twoColumnGridCount=0;
+        for(NSView *child in ((NSStackView *)view).arrangedSubviews) {
+            if([child isKindOfClass:NSGridView.class]&&((NSGridView *)child).numberOfColumns==2) {
+                twoColumnGridCount++;
+                sharedCaptionWidth=MAX(sharedCaptionWidth,[((NSGridView *)child) columnAtIndex:0].width);
+            }
+        }
+        if(twoColumnGridCount>1&&sharedCaptionWidth>0) {
+            for(NSView *child in ((NSStackView *)view).arrangedSubviews) {
+                if([child isKindOfClass:NSGridView.class]&&((NSGridView *)child).numberOfColumns==2) {
+                    [((NSGridView *)child) columnAtIndex:0].width=sharedCaptionWidth;
+                }
+            }
+        }
+    }
 }
 static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([view isKindOfClass:NSGridView.class]) {
@@ -939,7 +957,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             self.fields[@"RetinaEnabled"]=retinaCheck;
 
             BOOL autoScaleOn=VIMWindowsAutoDisplayScalingEnabled(c);
-            NSButton *autoScaleCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.windows-auto-scaling", @"Automatically adjust user interface size in Windows") target:self action:@selector(autoDisplayScalingChanged:)];
+            NSButton *autoScaleCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.windows-auto-scaling", @"Automatically adjust Windows interface size") target:self action:@selector(autoDisplayScalingChanged:)];
             autoScaleCheck.identifier=@"AutoDisplayScalingEnabled";
             autoScaleCheck.state=(winCaps.hasWDDM&&autoScaleOn)?NSControlStateValueOn:NSControlStateValueOff;
             autoScaleCheck.enabled=winCaps.hasWDDM;
@@ -960,7 +978,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 [autoScaleCheck.trailingAnchor constraintLessThanOrEqualToAnchor:autoScalePair.trailingAnchor],
                 [autoScaleNote.topAnchor constraintEqualToAnchor:autoScaleCheck.bottomAnchor constant:2],
                 [autoScaleNote.leadingAnchor constraintEqualToAnchor:autoScalePair.leadingAnchor constant:20],
-                [autoScaleNote.widthAnchor constraintEqualToConstant:300],
+                [autoScaleNote.widthAnchor constraintEqualToConstant:290],
                 [autoScaleNote.trailingAnchor constraintEqualToAnchor:autoScalePair.trailingAnchor],
                 [autoScaleNote.bottomAnchor constraintEqualToAnchor:autoScalePair.bottomAnchor]]];
 
@@ -968,7 +986,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             NSNumber *dynVal=c[@"DynamicResolutionEnabled"];
             autoFit.state=(dynVal?dynVal.boolValue:YES)?NSControlStateValueOn:NSControlStateValueOff;
 
-            NSStackView *displayStack=VIMColumn(@[retinaCheck,autoScalePair,autoFit]);displayStack.spacing=6;
+            NSStackView *displayStack=VIMColumn(@[retinaCheck,autoScalePair,autoFit]);displayStack.spacing=4;
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.resolution", @"Resolution:")],displayStack]];
         } else {
             NSMutableArray *views=[NSMutableArray new];
@@ -1063,7 +1081,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         }
 
         NSPopUpButton *refreshPopup=nil;
+        NSMutableArray *gpuRows=nil;
         if(self.machine.windowsGuest) {
+            VIMWindowsCapabilities winCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
             uint32_t detectedMHz=60000u;
             VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&detectedMHz);
             NSUInteger detectedHz=(detectedMHz+500)/1000;
@@ -1081,94 +1101,102 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             refreshPopup.target=self;refreshPopup.action=@selector(refreshRateChanged:);
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refreshPopup]];
 
-            NSPopUpButton *backendPopup=[NSPopUpButton new];
-            backendPopup.accessibilityLabel=VIMLocalized(@"settings.directx-backend.label", @"DirectX Backend");
-            [backendPopup addItemWithTitle:VIMLocalized(@"settings.directx-backend.dxmt", @"DXMT Neptune (Default)")];
-            backendPopup.lastItem.representedObject=@"dxmt";
-            [backendPopup addItemWithTitle:VIMLocalized(@"settings.directx-backend.d3dmetal", @"Apple D3DMetal")];
-            backendPopup.lastItem.representedObject=@"d3dmetal";
-            NSString *currentBackend=[c[@"NeptuneBackend"] isEqual:@"d3dmetal"]?@"d3dmetal":@"dxmt";
-            for(NSMenuItem *item in backendPopup.itemArray)if([item.representedObject isEqual:currentBackend])[backendPopup selectItem:item];
-            backendPopup.target=self;backendPopup.action=@selector(neptuneBackendChanged:);
-            backendPopup.toolTip=VIMLocalized(@"settings.directx-backend.tooltip", @"Choose the DirectX 9–11 graphics backend. Apple D3DMetal requires macOS 27+.");
+            BOOL usesNeptuneGPU=winCaps.hasWDDM&&[VIMWindowsGPUModel(self.machine.guest,c) isEqual:@"neptune"];
+            if(usesNeptuneGPU) {
+                gpuRows=[NSMutableArray new];
 
-            VIMD3DMetalValidationResult *d3dmStatus=[VIMD3DMetalManager validateConfiguredFramework];
-            NSString *hintText=nil;
-            NSString *hintToolTip=nil;
-            NSColor *hintColor=NSColor.secondaryLabelColor;
-            if([currentBackend isEqual:@"d3dmetal"]) {
-                if(d3dmStatus.valid) {
-                    hintText=[NSString stringWithFormat:VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready."),d3dmStatus.displayVersion];
-                    hintColor=NSColor.systemGreenColor;
-                } else {
-                    hintText=VIMLocalized(@"settings.directx-backend.hint-missing", @"Not configured (requires D3DMetal 4.0b4+ on macOS 27+).");
-                    hintToolTip=d3dmStatus.failureReason;
-                    hintColor=NSColor.systemOrangeColor;
-                }
-            } else {
-                hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in DirectX 9–11 backend.");
-            }
-            NSTextField *backendHint=VIMText(hintText,NO);
-            backendHint.font=[NSFont systemFontOfSize:11];
-            backendHint.textColor=hintColor;
-            backendHint.toolTip=hintToolTip;
-            [backendHint.widthAnchor constraintEqualToConstant:310].active=YES;
-            NSButton *setupButton=[self button:VIMLocalized(@"settings.directx-backend.setup-button", @"Configure…") action:@selector(openD3DMetalSetup:)];
-            setupButton.toolTip=VIMLocalized(@"settings.directx-backend.setup-tooltip", @"Open Apple D3DMetal Setup…");
-            NSStackView *backendRow=[NSStackView stackViewWithViews:@[backendPopup,setupButton]];
-            backendRow.spacing=8;
-            backendRow.alignment=NSLayoutAttributeFirstBaseline;
-            NSStackView *backendColumn=VIMColumn(@[backendRow,backendHint]);
-            backendColumn.spacing=3;
-            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:")],backendColumn]];
+                NSPopUpButton *backendPopup=[NSPopUpButton new];
+                backendPopup.accessibilityLabel=VIMLocalized(@"settings.directx-backend.label", @"DirectX Backend");
+                [backendPopup addItemWithTitle:VIMLocalized(@"settings.directx-backend.dxmt", @"DXMT Neptune (Default)")];
+                backendPopup.lastItem.representedObject=@"dxmt";
+                [backendPopup addItemWithTitle:VIMLocalized(@"settings.directx-backend.d3dmetal", @"Apple D3DMetal")];
+                backendPopup.lastItem.representedObject=@"d3dmetal";
+                NSString *currentBackend=[c[@"NeptuneBackend"] isEqual:@"d3dmetal"]?@"d3dmetal":@"dxmt";
+                for(NSMenuItem *item in backendPopup.itemArray)if([item.representedObject isEqual:currentBackend])[backendPopup selectItem:item];
+                backendPopup.target=self;backendPopup.action=@selector(neptuneBackendChanged:);
+                backendPopup.toolTip=VIMLocalized(@"settings.directx-backend.tooltip", @"Choose the DirectX graphics backend. Apple D3DMetal requires macOS 27+.");
 
-            VIMWindowsCapabilities winCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
-            NSUInteger hostMemMiB=VIMWindowsHostPhysicalMemoryMiB();
-            NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(self.machine.guest,c,hostMemMiB);
-            NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiB(self.machine.guest,c);
-            NSPopUpButton *vramPopup=[NSPopUpButton new];
-            vramPopup.accessibilityLabel=VIMLocalized(@"settings.vram.label", @"Video Memory");
-            for(NSNumber *mib in @[@2048,@4096,@8192]) {
-                if(mib.unsignedIntegerValue>maxVRAM)continue;
-                NSUInteger gb=mib.unsignedIntegerValue/1024;
-                [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)gb]];
-                vramPopup.lastItem.representedObject=mib;
-            }
-            vramPopup.autoenablesItems=NO;
-            BOOL selectedVRAM=NO;
-            for(NSMenuItem *item in vramPopup.itemArray) {
-                if([item.representedObject unsignedIntegerValue]==effectiveVRAM) {
-                    [vramPopup selectItem:item];
-                    selectedVRAM=YES;
-                    break;
-                }
-            }
-            if(!selectedVRAM&&vramPopup.numberOfItems>0) {
-                if(effectiveVRAM>maxVRAM&&(effectiveVRAM%1024)==0) {
-                    [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)(effectiveVRAM/1024)]];
-                    vramPopup.lastItem.representedObject=@(effectiveVRAM);
-                    vramPopup.lastItem.enabled=NO;
-                    [vramPopup selectItem:vramPopup.lastItem];
+                VIMD3DMetalValidationResult *d3dmStatus=[VIMD3DMetalManager validateConfiguredFramework];
+                BOOL supportsDX12=VIMWindowsVersionAtLeastBuild(winCaps.version,VIMWindowsBuildWin10RTM);
+                NSString *hintText=nil;
+                NSString *hintToolTip=nil;
+                NSColor *hintColor=NSColor.secondaryLabelColor;
+                if([currentBackend isEqual:@"d3dmetal"]) {
+                    if(d3dmStatus.valid) {
+                        hintText=[NSString stringWithFormat:supportsDX12?
+                            VIMLocalized(@"settings.directx-backend.hint-ready-dx12", @"D3DMetal %@ ready (DirectX 9–12)."):
+                            VIMLocalized(@"settings.directx-backend.hint-ready", @"D3DMetal %@ ready."),
+                            d3dmStatus.displayVersion];
+                        hintColor=NSColor.systemGreenColor;
+                    } else {
+                        hintText=VIMLocalized(@"settings.directx-backend.hint-missing", @"Not configured (requires D3DMetal 4.0b4+ on macOS 27+).");
+                        hintToolTip=d3dmStatus.failureReason;
+                        hintColor=NSColor.systemOrangeColor;
+                    }
                 } else {
-                    [vramPopup selectItemAtIndex:vramPopup.numberOfItems-1];
+                    hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in DirectX 9–11 backend.");
                 }
+                NSTextField *backendHint=VIMText(hintText,NO);
+                backendHint.font=[NSFont systemFontOfSize:11];
+                backendHint.textColor=hintColor;
+                backendHint.toolTip=hintToolTip;
+                [backendHint.widthAnchor constraintEqualToConstant:310].active=YES;
+                NSButton *setupButton=[self button:VIMLocalized(@"settings.directx-backend.setup-button", @"Configure…") action:@selector(openD3DMetalSetup:)];
+                setupButton.toolTip=VIMLocalized(@"settings.directx-backend.setup-tooltip", @"Open Apple D3DMetal Setup…");
+                NSStackView *backendRow=[NSStackView stackViewWithViews:@[backendPopup,setupButton]];
+                backendRow.spacing=8;
+                backendRow.alignment=NSLayoutAttributeFirstBaseline;
+                NSStackView *backendColumn=VIMColumn(@[backendRow,backendHint]);
+                backendColumn.spacing=3;
+                [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.directx-backend.title", @"DirectX Backend:")],backendColumn]];
+
+                NSUInteger hostMemMiB=VIMWindowsHostPhysicalMemoryMiB();
+                NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(self.machine.guest,c,hostMemMiB);
+                NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiB(self.machine.guest,c);
+                NSPopUpButton *vramPopup=[NSPopUpButton new];
+                vramPopup.accessibilityLabel=VIMLocalized(@"settings.vram.label", @"Video Memory");
+                for(NSNumber *mib in @[@2048,@4096,@8192]) {
+                    if(mib.unsignedIntegerValue>maxVRAM)continue;
+                    NSUInteger gb=mib.unsignedIntegerValue/1024;
+                    [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)gb]];
+                    vramPopup.lastItem.representedObject=mib;
+                }
+                vramPopup.autoenablesItems=NO;
+                BOOL selectedVRAM=NO;
+                for(NSMenuItem *item in vramPopup.itemArray) {
+                    if([item.representedObject unsignedIntegerValue]==effectiveVRAM) {
+                        [vramPopup selectItem:item];
+                        selectedVRAM=YES;
+                        break;
+                    }
+                }
+                if(!selectedVRAM&&vramPopup.numberOfItems>0) {
+                    if(effectiveVRAM>maxVRAM&&(effectiveVRAM%1024)==0) {
+                        [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)(effectiveVRAM/1024)]];
+                        vramPopup.lastItem.representedObject=@(effectiveVRAM);
+                        vramPopup.lastItem.enabled=NO;
+                        [vramPopup selectItem:vramPopup.lastItem];
+                    } else {
+                        [vramPopup selectItemAtIndex:vramPopup.numberOfItems-1];
+                    }
+                }
+                vramPopup.enabled=winCaps.is64Bit&&maxVRAM>2048;
+                vramPopup.target=self;vramPopup.action=@selector(windowsVRAMChanged:);
+                NSString *vramHintText=!winCaps.is64Bit
+                    ?VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.")
+                    :(maxVRAM<=2048
+                        ?VIMLocalized(@"settings.vram.hint-vista", @"Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility.")
+                        :(maxVRAM>=8192
+                            ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed. 4–8 GB recommended for 3D games.")
+                            :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed. 4 GB recommended for 3D games.")));
+                NSTextField *vramHint=VIMText(vramHintText,NO);
+                vramHint.font=[NSFont systemFontOfSize:11];
+                vramHint.textColor=NSColor.secondaryLabelColor;
+                [vramHint.widthAnchor constraintEqualToConstant:310].active=YES;
+                NSStackView *vramCol=VIMColumn(@[vramPopup,vramHint]);
+                vramCol.spacing=3;
+                [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.vram.title", @"Video Memory:")],vramCol]];
             }
-            vramPopup.enabled=winCaps.is64Bit&&maxVRAM>2048;
-            vramPopup.target=self;vramPopup.action=@selector(windowsVRAMChanged:);
-            NSString *vramHintText=!winCaps.is64Bit
-                ?VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.")
-                :(maxVRAM<=2048
-                    ?VIMLocalized(@"settings.vram.hint-vista", @"Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility.")
-                    :(maxVRAM>=8192
-                        ?VIMLocalized(@"settings.vram.hint-x64", @"Allocated as needed. 4–8 GB recommended for 3D games.")
-                        :VIMLocalized(@"settings.vram.hint-x64-4gb", @"Allocated as needed. 4 GB recommended for 3D games.")));
-            NSTextField *vramHint=VIMText(vramHintText,NO);
-            vramHint.font=[NSFont systemFontOfSize:11];
-            vramHint.textColor=NSColor.secondaryLabelColor;
-            [vramHint.widthAnchor constraintEqualToConstant:310].active=YES;
-            NSStackView *vramCol=VIMColumn(@[vramPopup,vramHint]);
-            vramCol.spacing=3;
-            [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.vram.title", @"Video Memory:")],vramCol]];
         }
         NSPopUpButton *renderer=nil;
         if([self.machine.guest isEqual:@"mojave"]) {
@@ -1182,11 +1210,32 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         // The grid must own both controls before their cross-view constraint.
         if(renderer)[renderer.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
         if(refreshPopup)[refreshPopup.widthAnchor constraintEqualToAnchor:filter.widthAnchor].active=YES;
-        grid.columnSpacing=12;grid.rowSpacing=self.machine.windowsGuest?12:16;
+        grid.columnSpacing=12;grid.rowSpacing=self.machine.windowsGuest?8:16;
         [grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         [grid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
+        if(gpuRows.count) {
+            NSTextField *displayHeading=VIMText(VIMLocalized(@"settings.graphics.section-display", @"Display"),YES);
+            displayHeading.font=[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+            NSBox *sectionDivider=[NSBox new];sectionDivider.boxType=NSBoxSeparator;
+            NSTextField *gpuHeading=VIMText(VIMLocalized(@"settings.graphics.section-3d", @"3D Graphics"),YES);
+            gpuHeading.font=[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+            NSGridView *gpuGrid=[NSGridView gridViewWithViews:gpuRows];
+            gpuGrid.columnSpacing=12;gpuGrid.rowSpacing=8;
+            [gpuGrid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
+            [gpuGrid columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
+            NSTextField *footer=VIMText(VIMLocalized(@"settings.graphics.windows-footer", @"Display changes apply immediately; 3D Graphics changes apply after restart."),NO);
+            footer.font=[NSFont systemFontOfSize:11];
+            NSStackView *column=VIMColumn(@[displayHeading,grid,sectionDivider,gpuHeading,gpuGrid,footer]);
+            column.spacing=8;
+            [column setCustomSpacing:4 afterView:displayHeading];
+            [column setCustomSpacing:10 afterView:grid];
+            [column setCustomSpacing:4 afterView:gpuHeading];
+            [sectionDivider.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+            [footer.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+            return column;
+        }
         NSTextField *footer=VIMText(self.machine.windowsGuest?
-            VIMLocalized(@"settings.graphics.windows-footer", @"Display changes apply immediately; DirectX Backend and Video Memory apply after restart."):
+            VIMLocalized(@"settings.graphics.windows-footer-display-only", @"Display changes apply immediately."):
             VIMLocalized(@"vimmachinesettings.changes-apply-after-restart-the-scaling-filter-applies-immediately", @"Changes apply after restart. The scaling filter applies immediately."),NO);
         footer.font=[NSFont systemFontOfSize:11];
         NSStackView *column=VIMColumn(@[grid,footer]);column.spacing=self.machine.windowsGuest?10:14;
