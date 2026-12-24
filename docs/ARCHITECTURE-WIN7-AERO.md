@@ -42,8 +42,8 @@ macOS Host (pure arm64, zero Rosetta 2)
 | **Windows Vista SP2 (x64 & x86)** | **WDDM 1.0** (`8.17.1.*`) | D3D8 / 9Ex / 10.0 (+ 10.1 / 11 with Platform Update) | — | Software / GDI | Genuine frosted Aero Glass (`WinSAT 5.9`); VRAM clamped `<= 2 GiB` to prevent WDDM 1.0 WinSAT 4 GiB wrap; `usb-audio` default |
 | **Windows 7 SP1 (x64 & x86)** | **WDDM 1.1** (`1105`, `8.17.1.*`) | D3D8 / 9Ex / 10.0 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Zero-hack Aero Glass (`DxgkDdiRenderKm`, `WinSAT 7.9`); VirtIO-FS (`Z:`) + optional Modern HTTPS TLS 1.2 |
 | **Windows 8.0 / 8.1 (x64 & x86)** | **WDDM 1.2 / 1.3** (`100.6.101.*`) | D3D8 / 9Ex / 10 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Native DWM composition, Retina DPI scaling, VirtIO-FS (`Z:`) |
-| **Windows 10 (1507–22H2, x64 & x86)** | **WDDM 2.2** (`GpuMmu`, `100.6.101.*`) | D3D8–11 (DXMT) · **+ D3D12 FL 12_0 / SM 6_5** (D3DMetal) | Venus (DXGI WSI) | **OpenGLOn12 4.2** (D3DMetal) / Zink 2.1 (DXMT) | `nvme` default on x64; D3D12 DDI 0075/0082 support |
-| **Windows 11 (24H2 / 26H2, x64)** | **WDDM 2.2** (`GpuMmu`, `100.6.101.*`) | D3D8–11 (DXMT) · **+ D3D12 FL 12_1 / SM 6_6** (D3DMetal) | Venus (DXGI WSI) | **OpenGLOn12 4.2** (D3DMetal) / Zink 2.1 (DXMT) | Local `swtpm` vTPM 2.0 + UEFI OVMF + `nvme` + Raptor Lake non-AVX-512 ISA |
+| **Windows 10 (1507–22H2, x64 & x86)** | **WDDM 2.2** (`GpuMmu`, `100.6.101.*`) | D3D8–11 (DXMT) · **+ D3D12 FL 12_0 / SM 6_5** (D3DMetal) | Venus (DXGI WSI) | **OpenGLOn12 4.2** (when D3D12 enabled) / Zink 2.1 (over Venus) | `nvme` default on x64; D3D12 DDI 0075/0082 support |
+| **Windows 11 (24H2 / 26H2, x64)** | **WDDM 2.2** (`GpuMmu`, `100.6.101.*`) | D3D8–11 (DXMT) · **+ D3D12 FL 12_1 / SM 6_6** (D3DMetal) | Venus (DXGI WSI) | **OpenGLOn12 4.2** (when D3D12 enabled) / Zink 2.1 (over Venus) | Local `swtpm` vTPM 2.0 + UEFI OVMF + `nvme` + Raptor Lake non-AVX-512 ISA |
 
 ---
 
@@ -86,7 +86,7 @@ When `dxgkrnl` creates the desktop primary allocation itself, `pCreateAllocation
 - **Guest Vulkan 1.4 ICD (`vulkan_virtio{,_x86}.dll`)**: Paired with official Khronos `vulkan-1.dll` (installed without downgrading newer versions). Uses D3D11/DXGI keyed-mutex buffer-blit WSI with synchronous Win32 presentation on Windows 10/11 and GDI software WSI on Windows 7/8. Supports Windows 7 WDDM 1.1 sync fallback (`D3DDDI_CPU_NOTIFICATION`) and queries host features at the highest mutually supported API version so Vulkan 1.0/1.1 applications receive full Vulkan 1.2+ features.
 - **Tiered Gallium WGL OpenGL (`libgallium_wgl{,_x86}.dll`)**: Automatically selects the highest available backend at runtime:
   1. **`OpenGLOn12` (OpenGL 4.2 Core & Compatibility)**: Active on Windows 10 22H2 & Windows 11 when Direct3D 12 (via optional Apple D3DMetal) and Microsoft-signed Windows SDK `dxil.dll` are present.
-  2. **Hardware `Zink` over Venus (OpenGL 2.1)**: Active out of the box on built-in DXMT across Windows 7 through Windows 11 (hardware-accelerated over KosmicKrisp Vulkan 1.4).
+  2. **Hardware `Zink` over Venus (OpenGL 2.1)**: Active out of the box across Windows 7 through Windows 11 whenever Direct3D 12 is not enabled (handled independently of DXMT, hardware-accelerated over Venus + KosmicKrisp Vulkan 1.4).
   3. **`softpipe` (OpenGL 3.3)**: Automatic software fallback when neither D3D12 nor Venus is available.
 
 ---

@@ -1,102 +1,103 @@
 # Virtual Aero Glass on Apple silicon
 
-Run **Windows XP SP3 through Windows 11 26H2** (x64 and x86) on Apple silicon with genuine **Aero Glass** (Windows Vista WDDM 1.0 & Windows 7 SP1 WDDM 1.1), **Direct3D 8–12**, **Vulkan 1.4**, **OpenGL**, **Zero-Click Express Install**, **VirtIO-FS shared folders**, and **local vTPM 2.0** — all pure `arm64`, zero Rosetta 2.
+Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native, and with **no Rosetta 2**. Enjoy real **Windows Vista & Windows 7 Aero Glass**, modern **3D games (DirectX 8–12, Vulkan 1.4, OpenGL)**, **one-click Windows installation**, **fast shared folders**, and **Windows 11 TPM 2.0** right out of the box.
 
 <p align="center">
   <a href="https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Aero Glass"></a>
 </p>
 
-Virtual Aero Glass pairs [Hybrid Hypervisor](Source/HybridHypervisor) (64-bit long mode and native 32-bit protected mode dynamic binary translation on `Hypervisor.framework` with modern non-AVX-512 Intel Raptor Lake ISA, SDM-exact x87, and Hyper-V enlightenments) with a custom multi-OS `viogpu3d` WDDM 1.0–2.2 driver stack (`neptune_umd`, Mesa Venus Vulkan 1.4 ICD, and tiered Gallium WGL OpenGL ICD) backed by `virglrenderer`, built-in **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt)), **KosmicKrisp** Vulkan-on-Metal, and optional user-supplied pure-`arm64` **Apple D3DMetal 4.0 beta 4+**.
-
 Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBuddy, Parallels Desktop, Microsoft, or Apple. Contributions are welcome!
 
-## Recommended Project: AotianNeo/VirtualIntelMacOnAppleSilicon
+## Looking for an Alternative Without Windows Test Mode?
 
 > [!TIP]
-> **Looking for an off-the-shelf signed GPU driver without Windows Test Signing Mode?**
-> We warmly recommend checking out [**AotianNeo/VirtualIntelMacOnAppleSilicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon):
-> - **Signed GPU driver route (no Test Mode required)**: Virtual Aero Glass ships a custom test-signed `viogpu3d` WDDM driver stack (which requires `bcdedit /set testsigning on` inside Windows). `AotianNeo`'s GPU route works directly with ready-to-use signed drivers without enabling Windows Test Signing Mode, avoiding Test Mode watermarks and anti-cheat / compatibility quirks.
-> - **Pioneering HVDBT breakthroughs**: `AotianNeo` pioneered major Hybrid Hypervisor advances — including parallel translation, disk AOT code caching, hot-loop recompilation, and Legacy32/translator innovations — that directly inspired many of the CPU, MMU, and device improvements in this repository.
+> Check out [**AotianNeo/VirtualIntelMacOnAppleSilicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon):
+> - **No Windows Test Signing Mode needed**: Virtual Aero Glass uses a custom test-signed graphics driver (which turns on Windows Test Mode). `AotianNeo`'s fork uses a standard signed driver route, avoiding the Test Mode watermark and certain anti-cheat blocks.
+> - **Major speed breakthroughs**: Many of the CPU and translator speedups in this project were inspired by `AotianNeo`'s pioneering work on Hybrid Hypervisor.
 
 ## Showcase
 
 <p align="center">
-  <a href="Source/screenshots/showcase_vista_sp2_aero.png"><img src="Source/screenshots/showcase_vista_sp2_aero.png" alt="Windows Vista SP2 x64 — Genuine WDDM 1.0 frosted Aero Glass desktop" width="48%"></a>
-  <a href="Source/screenshots/showcase_win7_sp1_aero.png"><img src="Source/screenshots/showcase_win7_sp1_aero.png" alt="Windows 7 SP1 x64 — Genuine WDDM 1.1 Aero Glass desktop with 7.9 Aero & Gaming graphics, Computer, and Calculator" width="48%"></a>
+  <a href="Source/screenshots/showcase_vista_sp2_aero.png"><img src="Source/screenshots/showcase_vista_sp2_aero.png" alt="Windows Vista SP2 — Real Aero Glass desktop" width="48%"></a>
+  <a href="Source/screenshots/showcase_win7_sp1_aero.png"><img src="Source/screenshots/showcase_win7_sp1_aero.png" alt="Windows 7 SP1 — Real Aero Glass desktop (WEI 7.9)" width="48%"></a>
 </p>
 <p align="center">
-  <a href="Source/screenshots/showcase_win81_desktop.png"><img src="Source/screenshots/showcase_win81_desktop.png" alt="Windows 8.1 x64 — WDDM 1.3 HiDPI desktop with System, File Explorer (Z: shared folder), and Calculator" width="48%"></a>
-  <a href="Source/screenshots/showcase_win10_1507.png"><img src="Source/screenshots/showcase_win10_1507.png" alt="Windows 10 1507 x64 — Classic original Windows 10 desktop and apps" width="48%"></a>
+  <a href="Source/screenshots/showcase_win81_desktop.png"><img src="Source/screenshots/showcase_win81_desktop.png" alt="Windows 8.1 — Crisp Retina desktop with Z: shared folder" width="48%"></a>
+  <a href="Source/screenshots/showcase_win10_1507.png"><img src="Source/screenshots/showcase_win10_1507.png" alt="Windows 10 1507 — Classic Windows 10 desktop" width="48%"></a>
 </p>
 <p align="center">
-  <a href="Source/screenshots/showcase_win10_22h2_ffxiv.png"><img src="Source/screenshots/showcase_win10_22h2_ffxiv.png" alt="Windows 10 22H2 x64 running Final Fantasy XIV benchmark (DX11 on built-in DXMT Neptune)" width="48%"></a>
-  <a href="Source/screenshots/showcase_win11_26h2_sottr_dx12.png"><img src="Source/screenshots/showcase_win11_26h2_sottr_dx12.png" alt="Windows 11 26H2 x64 running Shadow of the Tomb Raider (DX12 on optional Apple D3DMetal)" width="48%"></a>
+  <a href="Source/screenshots/showcase_win10_22h2_ffxiv.png"><img src="Source/screenshots/showcase_win10_22h2_ffxiv.png" alt="Windows 10 22H2 — Final Fantasy XIV benchmark (DirectX 11)" width="48%"></a>
+  <a href="Source/screenshots/showcase_win11_26h2_sottr_dx12.png"><img src="Source/screenshots/showcase_win11_26h2_sottr_dx12.png" alt="Windows 11 26H2 — Shadow of the Tomb Raider (DirectX 12)" width="48%"></a>
 </p>
 <p align="center">
-  <a href="Source/screenshots/showcase_win11_26h2_wukong_dx12.png"><img src="Source/screenshots/showcase_win11_26h2_wukong_dx12.png" alt="Windows 11 26H2 x64 running Black Myth: Wukong Benchmark Tool (DX12 UE5 on optional Apple D3DMetal)" width="48%"></a>
-  <a href="Source/screenshots/showcase_win11_26h2_gtav_dx12.png"><img src="Source/screenshots/showcase_win11_26h2_gtav_dx12.png" alt="Windows 11 26H2 x64 running Grand Theft Auto V Enhanced (DX12 on optional Apple D3DMetal)" width="48%"></a>
+  <a href="Source/screenshots/showcase_win11_26h2_wukong_dx12.png"><img src="Source/screenshots/showcase_win11_26h2_wukong_dx12.png" alt="Windows 11 26H2 — Black Myth: Wukong Benchmark (DirectX 12)" width="48%"></a>
+  <a href="Source/screenshots/showcase_win11_26h2_gtav_dx12.png"><img src="Source/screenshots/showcase_win11_26h2_gtav_dx12.png" alt="Windows 11 26H2 — Grand Theft Auto V Enhanced (DirectX 12)" width="48%"></a>
 </p>
 
-> Full benchmark score screenshots (WEI 7.9, 3DMark 06/Vantage/11, PCMark 7/Vantage, Cinebench R15, Unigine Heaven/Valley, CPU-Z, CrystalDiskMark) and Windows 11 26H2 / Windows 10 22H2 game & CPU tables are in [**docs/BENCHMARKS.md**](docs/BENCHMARKS.md).
+> Want the full benchmark numbers and score screenshots? See [**docs/BENCHMARKS.md**](docs/BENCHMARKS.md).
 
-## Windows Guest Compatibility
+## What Windows Versions Work?
 
-| Guest OS | Architecture | Firmware / Storage | Graphics & Highlights |
-|---|---|---|---|
-| **Windows 11 (24H2 / 26H2)** | x64 | UEFI (OVMF) + local `swtpm` vTPM 2.0 · NVMe | WDDM 2.2 · DX8–11 + Vulkan 1.4 + Zink GL 2.1 (built-in) · **+ DX12 (FL 12_1 / SM 6_6) & OpenGL 4.2** (optional D3DMetal) · VirtIO-FS (`Z:`) |
-| **Windows 10 (1507–22H2)** | x64 & x86 | UEFI / SeaBIOS · NVMe (x64) / AHCI | WDDM 2.2 · DX8–11 + Vulkan 1.4 + Zink GL 2.1 (built-in) · **+ DX12 (FL 12_0 / SM 6_5) & OpenGL 4.2** on 22H2 (optional D3DMetal) · VirtIO-FS (`Z:`) |
-| **Windows 8 / 8.1** | x64 & x86 | UEFI / SeaBIOS · AHCI | WDDM 1.2 / 1.3 · DX8–11 + Vulkan 1.4 + Zink GL 2.1 · VirtIO-FS (`Z:`) |
-| **Windows 7 SP1** | x64 & x86 | SeaBIOS · AHCI | **Genuine WDDM 1.1 (`1105`) Aero Glass** (zero registry hacks, WEI **7.9**) · DX8–11 + Vulkan 1.4 + Zink GL 2.1 · VirtIO-FS (`Z:`) · Modern HTTPS (TLS 1.2) |
-| **Windows Vista SP2** | x64 & x86 | SeaBIOS · AHCI | **Genuine WDDM 1.0 frosted Aero Glass** (WinSAT **5.9**) · DX8–10.0 (+ DX10.1/11 with local Microsoft Platform Update) · WebDAV (`Z:`) · USB Audio |
-| **Windows XP SP3** | x86 | SeaBIOS · IDE (LBA 2048 aligned) | XDDM 2D (`vagvbe.sys`) · Automated Express Install with 4K-aligned sparse FAT32 pre-format · WebDAV (`Z:`) |
+| Windows Version | 64-bit / 32-bit | What Works |
+|---|---|---|
+| **Windows 11** *(24H2 / 26H2)* | 64-bit | Built-in TPM 2.0 + UEFI + fast NVMe storage · DirectX 8–11, Vulkan 1.4, OpenGL 2.1 out of the box · **+ DirectX 12 & OpenGL 4.2** with optional Apple D3DMetal · Fast `Z:` shared folders |
+| **Windows 10** *(1507–22H2)* | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 out of the box · **+ DirectX 12 & OpenGL 4.2** on 22H2 with optional Apple D3DMetal · Fast `Z:` shared folders |
+| **Windows 8 / 8.1** | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Crisp Retina scaling · Fast `Z:` shared folders |
+| **Windows 7 SP1** | 64-bit & 32-bit | **Real Aero Glass** (no hacks, Windows Experience Index **7.9**) · DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Fast `Z:` shared folders · Optional modern HTTPS fix |
+| **Windows Vista SP2** | 64-bit & 32-bit | **Real Aero Glass** (WinSAT **5.9**) · DirectX 8–10 (+ DirectX 11 with Microsoft Platform Update) · `Z:` shared folders · Audio out of the box |
+| **Windows XP SP3** | 32-bit | 2D display acceleration · Hands-free Express Install · `Z:` shared folders |
 
-## Graphics API Matrix
+## How 3D Graphics Work
 
-| Backend | Direct3D | Vulkan | OpenGL | macOS Host |
+Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate pieces so you get hardware 3D right after install — with an optional upgrade if you want DirectX 12 games:
+
+| DirectX Setting (in VM Settings) | DirectX | Vulkan *(always built-in)* | OpenGL *(Mesa Gallium WGL)* | macOS Required |
 |---|---|---|---|---|
-| **Built-in DXMT Neptune** *(open-source default)* | **D3D8 / D3D9Ex / D3D10 / D3D10.1 / D3D11** (Vista–Win11) | **Vulkan 1.4** via Mesa Venus + LunarG **KosmicKrisp** on Metal *(zero MoltenVK)* | **Hardware Zink OpenGL 2.1** over Venus *(with `softpipe` 3.3 fallback)* | macOS 26 Tahoe & macOS 27 Golden Gate |
-| **Optional Apple D3DMetal 4.0 beta 4+** *(user-supplied pure `arm64`, zero Rosetta 2)* | **D3D8–D3D11 + Native Direct3D 12** (`FL 12_1 / SM 6_6` on Win11; `FL 12_0 / SM 6_5` on Win10 22H2) | **Vulkan 1.4** via Mesa Venus + LunarG **KosmicKrisp** on Metal | **Hardware OpenGL 4.2** (Core & Compatibility) via Mesa `OpenGLOn12` (Win10 22H2 / Win11) | macOS 27 Golden Gate+ |
+| **Built-in DXMT** *(default)* | **DirectX 8, 9, 10, 11** (Vista–Win11) | **Vulkan 1.4** via LunarG KosmicKrisp *(no MoltenVK)* | **OpenGL 2.1** via hardware Zink over Vulkan *(software fallback: 3.3)* | macOS 26 or 27 |
+| **Optional Apple D3DMetal 4.0 beta 4+** *(bring your own)* | **DirectX 8–11 + DirectX 12** (Win10 22H2 & Win11) | **Vulkan 1.4** via LunarG KosmicKrisp | **OpenGL 4.2** via `OpenGLOn12` (runs on top of DirectX 12) | macOS 27+ |
 
-## Quick Start (Zero-Click Express Install)
+## Quick Start (3 Easy Steps)
 
-1. **Download** `VirtualAeroGlass.dmg` (drag-and-drop installer) or `VirtualAeroGlass.zip` from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases) (or see [docs/BUILDING.md](docs/BUILDING.md) to build from source).
-2. **Select any Windows ISO** (XP SP3 through Windows 11 26H2): Virtual Aero Glass automatically inspects the ISO, detects OS version/edition/architecture, presents a clean pre-install configuration form (account, disk size, optional local Microsoft Update Catalog downloads for Vista/Win7 with resume and caching), and runs **Zero-Click Express Install** with a live preview overlay and Liquid Glass manual takeover if you ever want to intervene.
-3. **Automatic Drivers, Aero Glass & Guest Integration**: Express Install automatically enables `testsigning`, installs the matching `viogpu3d` WDDM (or XP XDDM) driver, Vulkan 1.4 / OpenGL ICDs, VirtIO-FS (`Z:`) with WinFsp v2.2, `vag-agent`, and Aero Glass (`winsat formal` on Vista/Win7), then cleanly ejects the Guest Tools ISO.
-   - *Manual / Existing VMs*: Choose **Actions → Install Guest Tools…** and run **`Setup.exe`** or **`InstallTools.bat`** from the mounted CD drive.
-   - *Optional Direct3D 12 & OpenGL 4.2*: On macOS 27+, open **Virtual Aero Glass → D3DMetal Setup…** to point to your own Apple `D3DMetal.framework` (4.0 beta 4+), then switch a Windows 10/11 VM's **Settings → Graphics → DirectX Backend** to **Apple D3DMetal**.
-   - *Optional Modern HTTPS on Vista/Win7*: Enable **Settings → Hardware → Network → Enable modern HTTPS (TLS 1.2 & Root CA)** (or run **`InstallTLSFix.bat`** from Guest Tools).
+1. **Download & install** `VirtualAeroGlass.dmg` (or `.zip`) from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases).
+2. **Drop in any Windows ISO** (XP SP3 through Windows 11 26H2): the app recognizes your Windows version automatically, lets you pick a username and disk size, and installs Windows hands-free with a live preview (you can click **Take Over** anytime if you want manual control).
+3. **Wait for the desktop**: drivers, shared folders (`Z:`), clipboard sync, and Aero Glass (on Vista/Win7) are installed automatically — no manual driver hunting required.
+   - *Already have a VM?* Click **Actions → Install Guest Tools…** and run **`Setup.exe`** on the CD drive.
+   - *Want DirectX 12 & OpenGL 4.2 on Windows 10/11?* On macOS 27+, open **Virtual Aero Glass → D3DMetal Setup…** to select your own copy of Apple's `D3DMetal.framework` (4.0 beta 4+), then switch **Settings → Graphics → DirectX Backend** to **Apple D3DMetal**.
+   - *Need modern websites on Vista or Windows 7?* Turn on **Settings → Hardware → Network → Enable modern HTTPS**.
 
-## Key Features & Architecture
+## Highlights
 
-- **Zero-Click Express Install & Multi-OS Lifecycle**: Automatic Windows ISO inspection, pre-install setup form, automated local Microsoft Update Catalog downloads (SHA-256 verified, resumable, cached locally — never redistributed), live preview overlay with Liquid Glass manual takeover, automatic LBA 2048 aligned disk pre-formatting for Windows XP SP3, and local out-of-process `swtpm` vTPM 2.0 + UEFI OVMF for Windows 11.
-- **Multi-API Metal Graphics (`DXMT Neptune` + `KosmicKrisp` + Optional `D3DMetal`)**: Custom WDDM 1.0–2.2 (`viogpu3d.sys` + `neptune_umd`) and Vulkan/OpenGL (`vulkan_virtio`, `libgallium_wgl`) stack over pure-`arm64` `virglrenderer` and Metal. Supports ProMotion `Auto / 60–144 Hz` VSync, Retina scaling + automatic Windows DPI sync, persistent Auto-Fit sizing, and a pinnable **Performance HUD** (`⌘⌥P`). See [docs/ARCHITECTURE-WIN7-AERO.md](docs/ARCHITECTURE-WIN7-AERO.md).
-- **Modern Intel ISA HVDBT & NVMe Storage (`Hybrid Hypervisor`)**: Full-system 64-bit (`x86_64`) and native 32-bit (`x86` PAE/Non-PAE) dynamic binary translation on `Hypervisor.framework` with modern non-AVX-512 Intel Raptor Lake ISA (`VAES`, `VPCLMULQDQ`, `GFNI`, `AVX-VNNI`, 4-round fused `SHA-NI`, `RDPID`, `SERIALIZE`, `XGETBV1`), `Accurate` (`108/108` SDM-exact) / `Balanced` / `Fast` x87 modes, vendored minimal **Zydis v4.1.1**, Hyper-V SynIC `STIMER` acceleration, KVA Shadow immunity, up to 64 vCPUs / 512 GiB RAM, and default NVMe storage on Windows 10/11 x64 with QCOW2 online `TRIM`/`UNMAP`. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-- **High-Performance VirtIO-FS Shared Folders (`Z:`) & Driverless Guest Integration**: In-process QEMU `virtio-fs-pci` paired with signed `viofs.sys`, `virtiofs.exe`, and official WinFsp v2.2 delivers ~95.5k 4K random read IOPS and 1.44 GB/s multi-thread throughput on Windows 7–11 (with automatic zero-copy WebDAV Class 2 fallback on Vista/XP). Built-in COM2 `vag-agent` provides bidirectional text/image clipboard, graceful shutdown, UTC clock sync after sleep/wake, drag-and-drop file transfer, and zero-VBScript native Win32/COM installer integration.
-- **Native macOS Input, Hardware & VM Management**: SkyLight zero-Accessibility shortcut capture, inactive-window click-through, linear trackpad scrolling, 5-button mouse support, 3D Relative Mouse Mode (`⌘⇧M`), Caps Lock sync, optional `Command ↔ Ctrl` mapping & PC keys (`Win+L`, `Print Screen`, `Insert`, `Context Menu`), macOS host battery & AC passthrough (`acpi-battery`), ICH9 USB2/UHCI passthrough (`useUSB2Only`) for Vista/Win7 inbox drivers, CoreAudio recovery, VM Pause/Resume (`⌘⌃P`), SeaBIOS `F2` Boot Menu, Offline Snapshots (`Actions → Snapshots…`), Multiple Libraries with per-VM **Move…** and **Resize Disk…** (up to 2048 GB), and signed in-app auto-updates.
+- **Hands-Free Windows Setup**: Works from Windows XP SP3 all the way to Windows 11 26H2, including optional automatic downloads of official Microsoft updates for Vista and Windows 7 (saved locally on your Mac, never bundled).
+- **Smooth Display & Gaming Feel**: ProMotion up to 144 Hz, sharp Retina scaling, automatic window resizing, 3D mouse lock (`⌘⇧M`), 5-button mouse support, and a pinnable **FPS / Performance HUD** (`⌘⌥P`).
+- **Fast Native Speed**: Translates modern x86/x64 Windows instructions directly to Apple silicon ARM64 (no Rosetta 2), supports up to 64 virtual CPU cores and 512 GB RAM, and uses fast NVMe disks on Windows 10/11.
+- **Easy File Sharing (`Z:`) & Mac Integration**: Share any Mac folder into Windows as drive `Z:` (fast VirtIO-FS on Windows 7–11, automatic WebDAV on Vista/XP), copy/paste text and images across Mac and Windows, drag-and-drop files, pass through USB devices and Mac battery status, take offline snapshots, and move or resize VM disks anytime.
 
-## Documentation
+## Technical Docs
 
-- [**Building from Source**](docs/BUILDING.md) — Pinned upstream repos (`ANGLE`, `libepoxy`, [HongyuS/dxmt](https://github.com/HongyuS/dxmt) `neptune`, `d3dmetal-native`, `KosmicKrisp`, `virglrenderer`, `viogpu-wddm`, `mesa`, `Vulkan-Loader`/`Vulkan-Headers`, `swtpm`/`libtpms`, `kvm-guest-drivers-windows`, `WinFsp`), canonical patches, and end-to-end Windows + macOS build instructions.
-- [**Multi-OS Graphics & Aero Glass Architecture**](docs/ARCHITECTURE-WIN7-AERO.md) — WDDM 1.0–2.2 driver tracks, WDDM 1.1 (`1105`) / `DxgkDdiRenderKm` invariants, DXMT / D3DMetal Neptune backends, Venus + KosmicKrisp Vulkan 1.4, tiered OpenGL (`OpenGLOn12` / `Zink` / `softpipe`), VirtIO-FS, and local vTPM 2.0.
-- [**Benchmarks & Performance Highlights**](docs/BENCHMARKS.md) — Verified Windows 11 26H2, Windows 10 22H2, and Windows 7 SP1 (x64 & x86) CPU, DX11/DX12 game, Vulkan 1.4, OpenGL, and VirtIO-FS results, including honest comparisons against VMPal x64.
-- [**DirectX 8–11 Conformance Testing**](Source/probes/win7-d3d/conformance/README.md) — Four-layer conformance suite (`npt_backend_test`, on-demand Wine 11.0 tests, `vag-dxtest` pixel diffs) and verified multi-OS baselines.
-- [**CI Builds, Test-Signing & Apple Notarization**](docs/CI-SIGNING.md) — Automated GitHub Actions workflow, persistent Windows test-signing `.pfx` setup, and macOS Developer ID + Notarization secrets guide.
+- [**Building from Source**](docs/BUILDING.md) — How to build the macOS app, host runtime, and Windows drivers yourself.
+- [**Graphics & Architecture Deep Dive**](docs/ARCHITECTURE-WIN7-AERO.md) — WDDM 1.0–2.2 driver design, Aero Glass internals, DXMT / D3DMetal, Vulkan 1.4 (Venus + KosmicKrisp), OpenGL tiers, VirtIO-FS, and vTPM 2.0.
+- [**Benchmarks & Comparisons**](docs/BENCHMARKS.md) — Full CPU, game, 3D, Vulkan, OpenGL, and shared-folder test results.
+- [**DirectX Conformance Suite**](Source/probes/win7-d3d/conformance/README.md) — Automated pixel and API tests across Windows versions.
+- [**CI, Signing & Notarization**](docs/CI-SIGNING.md) — Automated GitHub Actions builds and code-signing setup.
 
-## Frequently Asked Questions
+## FAQ
 
-### Which host macOS versions are supported?
+### Which Macs and macOS versions are supported?
 
-Virtual Aero Glass supports **macOS 26 Tahoe** and **macOS 27 Golden Gate** on Apple silicon (`MACOSX_DEPLOYMENT_TARGET = 26.0`). Built-in **DXMT Neptune** and **KosmicKrisp Vulkan 1.4** run on both macOS 26 and macOS 27; optional pure-`arm64` **Apple D3DMetal 4.0 beta 4+** (for Direct3D 12 and OpenGL 4.2) requires **macOS 27 Golden Gate** or later.
+Any **Apple silicon Mac** (M1 / M2 / M3 / M4 series) running **macOS 26 Tahoe** or **macOS 27 Golden Gate**. Built-in DirectX 8–11, Vulkan 1.4, and OpenGL work on both macOS 26 and macOS 27. Optional **Apple D3DMetal 4.0 beta 4+** (for DirectX 12 and OpenGL 4.2) requires **macOS 27** or newer.
 
-### What kind of performance does Virtual Aero Glass offer?
+### How fast is it?
 
-On Apple M4 Max (`12 vCPU / 24 GiB RAM`), Windows 11 26H2 achieves **Cinebench R23 `13,725` MT / `1,251` ST**, **y-cruncher 100M `3.94 s`**, **7-Zip SHA-256 `2,016 MB/s`**, **Superposition `162–166 FPS`**, **FFXIV Dawntrail `9,799` (Win11) / `10,454` (Win10)** on built-in DXMT Neptune, and **Shadow of the Tomb Raider DX12 `110–114 FPS`**, **GravityMark DX12 `199–205 FPS`**, **Black Myth: Wukong Benchmark `45 FPS`** (`1080p High`, native TSR 100%), **GTA V Enhanced `113.7–127.8 FPS`** (`2880×1620` High 5-pass benchmark), and **FurMark 2 OpenGL 4.2 `114.6 FPS`** with optional Apple D3DMetal. Windows 7 SP1 achieves **WEI `7.9`**, **3DMark 11 `P26,379`**, **3DMark Vantage `P74,211`**, **Unigine Heaven D3D11 `108.9 FPS`**, and **VirtIO-FS `95.5k` 4K random read IOPS**. Full tables and test conditions are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+On an Apple M4 Max (`12 vCPU / 24 GB RAM`):
+- **Windows 11 26H2**: Cinebench R23 **`13,725` MT / `1,251` ST**, *Shadow of the Tomb Raider* DX12 **`110–114 FPS`**, *GTA V Enhanced* (`2880×1620` High, DX12) **`114–128 FPS`**, *Black Myth: Wukong* Benchmark (`1080p High`, DX12) **`45 FPS`**, *Final Fantasy XIV* (`1080p High`, built-in DXMT) **`71–75 FPS`**, Unigine Superposition (`1080p Medium`, built-in DXMT) **`162–166 FPS`**.
+- **Windows 7 SP1**: Windows Experience Index **`7.9`**, 3DMark 11 **`P26,379`**, 3DMark Vantage **`P74,211`**, Unigine Heaven **`108.9 FPS`**, and `Z:` shared-folder reads up to **`95.5k IOPS`**.
 
-### What if I encounter crashes, bugs, or other issues?
+Full numbers and settings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-First, choose **Virtual Aero Glass → Check for Updates…** or check [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases), and temporarily disable third-party macOS tweaks such as [Ammonia](https://github.com/CoreBedtime/ammonia) that may interfere with virtualization software.
+### Something crashed or isn't working — what should I do?
 
-If the issue remains, [open a GitHub issue](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/issues?q=is%3Aissue) or submit a pull request. Include reproduction steps, a screenshot or recording, and diagnostics exported via **Settings → Export Diagnostics** (`Virtual Aero Glass Diagnostics.zip`, including `State/session.log` and `State/com1.log`).
+1. Check **Virtual Aero Glass → Check for Updates…** (or [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases)) and temporarily disable macOS injection tweaks such as [Ammonia](https://github.com/CoreBedtime/ammonia).
+2. [Open a GitHub issue](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/issues?q=is%3Aissue) with what happened, a screenshot, and the zip file from **Settings → Export Diagnostics**.
 
 ## Credits & Third-Party Licenses
 
@@ -106,7 +107,7 @@ Virtual Aero Glass is licensed under the [MIT License](LICENSE). It builds on up
 - [Hybrid Hypervisor](Source/HybridHypervisor) (MIT), invented by Sam Henri Gold, powers the dynamic binary translation engine on Apple silicon.
 - [Zydis](https://github.com/zyantific/zydis) (`v4.1.1`, MIT, minimal decoder mode) provides Intel-SDM-exact fallback instruction decoding in Hybrid Hypervisor.
 - [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) ([utmapp fork](https://github.com/utmapp/virglrenderer), MIT) bridges VirtIO-GPU Neptune and Venus 3D commands from Windows to host Metal backends.
-- [DXMT](https://github.com/3Shain/dxmt) (`v0.81`, LGPL-2.1-or-later, Copyright Feifan He / CodeWeavers), [utmapp/dxmt](https://github.com/utmapp/dxmt) (LGPL-2.1-or-later), and our dedicated native fork [HongyuS/dxmt](https://github.com/HongyuS/dxmt) (`neptune` branch, LGPL-2.1-or-later) translate Direct3D 10/11 (and `D3D8`/`D3D9Ex`-on-`D3D11`) onto Apple Metal as dynamically linked `libdxmt-native.dylib`.
+- [DXMT](https://github.com/3Shain/dxmt) (`v0.81`, LGPL-2.1-or-later, Copyright Feifan He / CodeWeavers), [utmapp/dxmt](https://github.com/utmapp/dxmt) (LGPL-2.1-or-later), and the dedicated native fork [HongyuS/dxmt](https://github.com/HongyuS/dxmt) (`neptune` branch, LGPL-2.1-or-later) translate Direct3D 10/11 (and `D3D8`/`D3D9Ex`-on-`D3D11`) onto Apple Metal as dynamically linked `libdxmt-native.dylib`.
 - [KosmicKrisp](https://github.com/LunarG/KosmicKrisp) (LunarG Vulkan SDK `1.4.370.0`, MIT, [`Mesa-LICENSE.txt`](Source/vendor/licenses/Mesa-LICENSE.txt)) provides native macOS Metal Vulkan 1.4 (`libvulkan_kosmickrisp.dylib`) for host Venus without MoltenVK.
 - [Khronos Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) & [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) (`1.4.370.0`, Apache-2.0) provide the guest `vulkan-1.dll` loader bundled in `VirtualAeroGlassTools.iso`.
 - [d3dmetal-native](https://github.com/utmapp/d3dmetal-native) (MIT, Copyright Turing Software LLC / UTM) provides the open-source pure-`arm64` bridge shim (`libd3dmetal-native.dylib`) for the optional Apple D3DMetal backend.
@@ -118,8 +119,3 @@ Virtual Aero Glass is licensed under the [MIT License](LICENSE). It builds on up
 - [libusb](https://libusb.info) (LGPL-2.1) and [usbredir](https://www.spice-space.org/usbredir.html) (LGPL-2.1) provide USB capture and redirection.
 - [YY-Thunks](https://github.com/Chuyu-Team/YY-Thunks) (`v1.2.3`, MIT) provides Windows XP / Vista / 7 ABI thunks for statically linked guest tools.
 - **WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos** ([github.com/winfsp/winfsp](https://github.com/winfsp/winfsp), GPLv3 + [WinFsp FLOSS License Exception](https://github.com/winfsp/winfsp/blob/master/License.txt)): redistributed as the unmodified official signed MSI inside `VirtualAeroGlassTools.iso` alongside BSD-3-Clause `viofs.sys` and `virtiofs.exe` ([virtio-win/kvm-guest-drivers-windows](https://github.com/virtio-win/kvm-guest-drivers-windows)).
-- [Wine](https://www.winehq.org) (`wine-11.0`, LGPL-2.1-or-later) Direct3D/DXGI tests are fetched on demand by [`Source/scripts/build-wine-dx-tests.py`](Source/scripts/build-wine-dx-tests.py) for developer conformance testing only and are never committed or bundled.
-- [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (Apache License 2.0, Windows icons by [lammersbjorn](https://github.com/lammersbjorn)) provides bundled Windows OS icons (Microsoft and Windows trademarks remain the property of Microsoft Corporation).
-
-> [!IMPORTANT]
-> **Apple D3DMetal Compliance & Non-Redistribution Notice**: Apple's `D3DMetal.framework` and its shader compiler libraries (`libmetalirconverter`, `libdxcompiler`, `libdxilconv`, `libdxccontainer`) from Apple's *Evaluation environment for Windows games* (4.0 beta 4 or later) are **proprietary Apple software**. Virtual Aero Glass **never** commits, bundles, redistributes, or automatically downloads any Apple D3DMetal binaries (enforced by automated packaging checks in `package-vag-runtime.py` and `build-windows-app.py`). Built-in open-source **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt)) is always the default; users who opt into the optional Apple D3DMetal backend must supply `D3DMetal.framework` directly under Apple's software license via **D3DMetal Setup…**. Apple, Metal, and macOS are trademarks of Apple Inc.
