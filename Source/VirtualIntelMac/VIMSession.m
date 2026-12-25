@@ -129,9 +129,9 @@ static BOOL VIMSampleProcessTreeCPUAndFootprint(pid_t rootPid, uint64_t *outCPUN
     int pidCount=0;
     pids[pidCount++]=rootPid;
     pid_t children[63];
-    int childBytes=proc_listchildpids(rootPid, children, (int)sizeof(children));
-    if(childBytes>0) {
-        int childCount=childBytes/(int)sizeof(pid_t);
+    // proc_listchildpids takes a byte capacity but returns a PID count.
+    int childCount=proc_listchildpids(rootPid, children, (int)sizeof(children));
+    if(childCount>0) {
         if(childCount>63)childCount=63;
         for(int i=0;i<childCount;i++) {
             if(children[i]>0&&pidCount<64)pids[pidCount++]=children[i];
