@@ -3468,7 +3468,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Framebuffer/emulator reports need no guest agent. Explicit process-only
     // inspection can also coexist with a provisioning child on the existing
     // multiplexed owner; it never stages files or changes that transaction.
-    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic",@"input",@"input-sequence",@"menu-state",@"sync-guest-clock",@"probe-windows-arch",@"windows-agent-state",@"virtiofs-stats",@"windows-exec",@"guest-exec",@"windows-stage-http",@"windows-query-events",@"windows-install-driver"] containsObject:command[@"Action"]?:@""];
+    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"performance-sample",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic",@"input",@"input-sequence",@"menu-state",@"sync-guest-clock",@"probe-windows-arch",@"windows-agent-state",@"virtiofs-stats",@"windows-exec",@"guest-exec",@"windows-stage-http",@"windows-query-events",@"windows-install-driver"] containsObject:command[@"Action"]?:@""];
     if(!stale&&!independent&&(self.guestPending||self.preparing||self.bootPolicyPending||self.clipboardPending))return;
     NSString *consumed=[self.diagnosticDirectory stringByAppendingPathComponent:@"Running.json"];
     if(rename(request.fileSystemRepresentation,consumed.fileSystemRepresentation))return;
@@ -3613,6 +3613,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // emulator/display path, synthetic host input or window geometry hack.
         [self.window toggleFullScreen:nil];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC),dispatch_get_main_queue(),^{complete(NO);});return;
+    }
+    if([command[@"Action"] isEqual:@"performance-sample"]) {
+        if(!self.task.running){finish(@{@"Error":@"VM is not running."});return;}
+        finish(@{@"QemuPID":@(self.task.processIdentifier),
+                 @"ConfiguredMiB":self.machine.configuration[@"MemoryMiB"]?:@0,
+                 @"VCPUs":self.machine.configuration[@"CPUCount"]?:@0,
+                 @"AgentConnected":@(self.windowsAgent.isConnected),
+                 @"Visible":@((self.window.occlusionState&NSWindowOcclusionStateVisible)!=0),
+                 @"Frame":[self.displayView livePerformanceSnapshot]?:@{}});
+        return;
     }
     if([command[@"Action"] isEqual:@"display-state"]) {
         NSMenu *view=VIMMenuItem(NSApp.mainMenu, @"vim.view").submenu;[view update];
