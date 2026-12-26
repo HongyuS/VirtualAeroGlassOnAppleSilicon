@@ -125,16 +125,24 @@ static BOOL VIMSampleProcessTreeCPUAndFootprint(pid_t rootPid, uint64_t *outCPUN
         mach_timebase_info(&tb);
         if(tb.denom==0){tb.numer=1;tb.denom=1;}
     });
-    pid_t pids[64];
-    int pidCount=0;
-    pids[pidCount++]=rootPid;
-    pid_t children[63];
-    int childBytes=proc_listchildpids(rootPid, children, (int)sizeof(children));
-    if(childBytes>0) {
-        int childCount=childBytes/(int)sizeof(pid_t);
-        if(childCount>63)childCount=63;
-        for(int i=0;i<childCount;i++) {
-            if(children[i]>0&&pidCount<64)pids[pidCount++]=children[i];
+    // QEMU starts a virgl_render_server master which forks the render workers.
+    // Use the sample list as a bounded breadth-first queue, root included.
+    enum { maxProcesses=64 };
+    pid_t pids[maxProcesses]={rootPid};
+    int pidCount=1;
+    pid_t children[maxProcesses-1];
+    for(int parent=0;parent<pidCount&&pidCount<maxProcesses;parent++) {
+        // proc_listchildpids takes a byte capacity but returns a PID count.
+        int count=proc_listchildpids(pids[parent],children,(int)sizeof(children));
+        if(count<=0)continue;
+        if(count>maxProcesses-1)count=maxProcesses-1;
+        for(int i=0;i<count&&pidCount<maxProcesses;i++) {
+            pid_t child=children[i];
+            if(child<=0)continue;
+            // Process relationships can change between enumeration calls.
+            int j=0;
+            while(j<pidCount&&pids[j]!=child)j++;
+            if(j==pidCount)pids[pidCount++]=child;
         }
     }
     uint64_t totalNanos=0;
@@ -3468,7 +3476,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     // Framebuffer/emulator reports need no guest agent. Explicit process-only
     // inspection can also coexist with a provisioning child on the existing
     // multiplexed owner; it never stages files or changes that transaction.
-    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic",@"input",@"input-sequence",@"menu-state",@"sync-guest-clock",@"probe-windows-arch",@"windows-agent-state",@"virtiofs-stats",@"windows-exec",@"guest-exec",@"windows-stage-http",@"windows-query-events",@"windows-install-driver"] containsObject:command[@"Action"]?:@""];
+    BOOL independent=[@[@"capture",@"inspect-hardware",@"guest-processes",@"guest-process-sample",@"installer-log",@"cursor-state",@"network-details",@"configuration",@"performance-sample",@"display-state",@"display-fingerprint",@"display-buffer-count",@"display-acquire-async",@"pointer-workload",@"key-workload",@"fullscreen",@"performance-hud",@"passthrough-opengl-release-bql",@"opengl-pirq-f-pic",@"input",@"input-sequence",@"menu-state",@"sync-guest-clock",@"probe-windows-arch",@"windows-agent-state",@"virtiofs-stats",@"windows-exec",@"guest-exec",@"windows-stage-http",@"windows-query-events",@"windows-install-driver"] containsObject:command[@"Action"]?:@""];
     if(!stale&&!independent&&(self.guestPending||self.preparing||self.bootPolicyPending||self.clipboardPending))return;
     NSString *consumed=[self.diagnosticDirectory stringByAppendingPathComponent:@"Running.json"];
     if(rename(request.fileSystemRepresentation,consumed.fileSystemRepresentation))return;
@@ -3613,6 +3621,16 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         // emulator/display path, synthetic host input or window geometry hack.
         [self.window toggleFullScreen:nil];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC),dispatch_get_main_queue(),^{complete(NO);});return;
+    }
+    if([command[@"Action"] isEqual:@"performance-sample"]) {
+        if(!self.task.running){finish(@{@"Error":@"VM is not running."});return;}
+        finish(@{@"QemuPID":@(self.task.processIdentifier),
+                 @"ConfiguredMiB":self.machine.configuration[@"MemoryMiB"]?:@0,
+                 @"VCPUs":self.machine.configuration[@"CPUCount"]?:@0,
+                 @"AgentConnected":@(self.windowsAgent.isConnected),
+                 @"Visible":@((self.window.occlusionState&NSWindowOcclusionStateVisible)!=0),
+                 @"Frame":[self.displayView livePerformanceSnapshot]?:@{}});
+        return;
     }
     if([command[@"Action"] isEqual:@"display-state"]) {
         NSMenu *view=VIMMenuItem(NSApp.mainMenu, @"vim.view").submenu;[view update];

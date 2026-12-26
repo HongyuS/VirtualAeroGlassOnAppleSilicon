@@ -10,11 +10,33 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import subprocess
 
 
 ENGINE = Path(__file__).resolve().parents[1]
-BASELINE = 'cdf727f5b87abb8d656e20d9eb9f957c5b06f570'
+# Independent fetch control without census hooks. Keep legacy address wrapping.
+BASELINE = r"""int tr_fetch(u64 va, u8 *out, int n) {
+    if (walk_paging_flags & TR_WALK_LEGACY32)
+        va = (u32)va;
+    int got = 0;
+    if (va < fetch_lo)
+        fetch_lo = va;
+    if (va + (u64)n > fetch_hi)
+        fetch_hi = va + (u64)n;
+    while (got < n) {
+        u64 cur = va + (u64)got;
+        if (walk_paging_flags & TR_WALK_LEGACY32)
+            cur = (u32)cur;
+        u64 gpa;
+        if (!fetch_walk(cur, &gpa))
+            return got;
+        int chunk = 4096 - (int)(cur & 0xfff);
+        if (chunk > n - got)
+            chunk = n - got;
+        memcpy(out + got, ram_at(gpa), chunk);
+        got += chunk;
+    }
+    return got;
+}"""
 
 
 def function(source, name):
@@ -47,7 +69,6 @@ def emit(path):
     if 'config.profile_compile_inputs = environment["LC_HVDBT_PROFILE_COMPILE_INPUTS"] == "1"' not in control:
         raise ValueError('census must remain an explicit default-OFF switch')
     source = source_path.read_text()
-    baseline = subprocess.check_output(['git', 'show', BASELINE+':Source/Engine/Sources/CEngine/translate.c'], cwd=ENGINE, text=True)
     start = source.index('// ---- Inert analyzed-input recurrence census ----')
     end = source.index('// ---- End inert analyzed-input recurrence census ----', start)
     section = source[start:end]
@@ -61,7 +82,7 @@ def emit(path):
     begin = 'compile_inputs_begin(rip, cpl, tr_compat, (u32)key, res.frames[0], single);'
     if not (translate.index('reuse_dead_block(') < translate.index('fetch_walk(rip, &gpa0);') < translate.index(begin) < translate.index('x86_decode(')):
         raise ValueError('capture must begin after reuse and initial frame walk')
-    if translate.count('compile_inputs_begin(') != 1 or translate.count('compile_inputs_finish();') != 3:
+    if translate.count('compile_inputs_begin(') != 1 or translate.count('compile_inputs_finish();') != 4:
         raise ValueError('review translation capture lifetime')
     if not (translate.index('for (int i = 0; i < pend_count; i++)') < translate.rindex('compile_inputs_finish();') < translate.index('// How many blocks')):
         raise ValueError('normal capture must include liveness and pending fixups')
@@ -80,17 +101,17 @@ def emit(path):
         raise ValueError('tr_fetch must capture only bytes already copied')
     if 'compile_inputs_reject(TR_CI_PARTIAL);\n            return got;' not in fetch:
         raise ValueError('partial fetch must reject before its existing return')
-    expected_fetch = function(baseline, 'tr_fetch')
+    expected_fetch = BASELINE
     expected_fetch = expected_fetch.replace('    int got = 0;\n', '    int got = 0;\n    if (cfg.profile_compile_inputs)\n        compile_inputs_request(va, n);\n', 1)
-    expected_fetch = expected_fetch.replace('        if (!fetch_walk(va + got, &gpa))\n            return got;', '        if (!fetch_walk(va + got, &gpa)) {\n            compile_inputs_reject(TR_CI_PARTIAL);\n            return got;\n        }', 1)
-    expected_fetch = expected_fetch.replace('        memcpy(out + got, ram_at(gpa), chunk);\n', '        memcpy(out + got, ram_at(gpa), chunk);\n        if (cfg.profile_compile_inputs)\n            compile_inputs_read(va + got, out + got, chunk, gpa);\n', 1)
+    expected_fetch = expected_fetch.replace('        if (!fetch_walk(cur, &gpa))\n            return got;', '        if (!fetch_walk(cur, &gpa)) {\n            compile_inputs_reject(TR_CI_PARTIAL);\n            return got;\n        }', 1)
+    expected_fetch = expected_fetch.replace('        memcpy(out + got, ram_at(gpa), chunk);\n', '        memcpy(out + got, ram_at(gpa), chunk);\n        if (cfg.profile_compile_inputs)\n            compile_inputs_read(cur, out + got, chunk, gpa);\n', 1)
     if fetch != expected_fetch:
         raise ValueError('tr_fetch may add only the reviewed observation hooks')
-    original = function(baseline, 'tr_fetch').replace('int tr_fetch(', 'int baseline_fetch(', 1)
+    original = BASELINE.replace('int tr_fetch(', 'int baseline_fetch(', 1)
     data = (PREFIX.replace('HEADER', json.dumps(str(header))) + section + '\n' + fetch + '\n' + original + CHECKS)
     path.write_text(data)
     receipt = {'schema': 1, 'source': str(source_path), 'source_sha256': digest(source.encode()),
-               'header_sha256': digest(header.read_bytes()), 'baseline': BASELINE,
+               'header_sha256': digest(header.read_bytes()), 'baseline_sha256': digest(BASELINE.encode()),
                'control_sha256': digest(control.encode()), 'default_off_source_checked': True,
                'actual_functions': list(names), 'actual_section_sha256': digest(section.encode()),
                'generated_c_sha256': digest(data.encode()), 'generated_c_bytes': len(data.encode()),
@@ -147,6 +168,7 @@ static void observed_free(void *p) {
     free(allocations[i].base);memset(&allocations[i],0,sizeof allocations[i]);
 }
 static u8 ram[4*4096];
+static u32 walk_paging_flags;
 static u64 walk_page,walk_frame,fetch_lo,fetch_hi;
 static unsigned walk_calls,walk_fail;
 static bool fetch_walk(u64 va,u64 *gpa) {
@@ -321,6 +343,9 @@ int main(int argc,char **argv) {
         baseline_fetch(0x4020,out,15);finish();CHECK(stats.compile_inputs_admitted==1); // must fail: old tr_fetch never captures
         return 0;
     }
+    reset(false,0);walk_paging_flags=TR_WALK_LEGACY32;
+    fetch(0x100004020ULL,15);CHECK(fetch_lo==0x4020&&fetch_hi==0x402f);
+    walk_paging_flags=0;
     allocation_and_epoch();exact_and_masks();rejections();identity_and_collision();
     conserved();cfg.profile_compile_inputs=false;compile_inputs_init();CHECK(live_allocs==0&&live_bytes==0);
     printf("PASS actual-C compile-input census checks=%u slots=%u peak_bytes=%zu generated_code_executed=0\n",checks,COMPILE_INPUT_SLOTS,peak_bytes);

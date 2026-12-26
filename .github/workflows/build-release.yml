@@ -426,6 +426,7 @@ jobs:
           cc "${CFLAGS[@]}" -pthread Source/HybridHypervisor/Tests/synic-stimer-hlt-race.c "$TMP_HH/libhh_test.a" -o "$TMP_HH/synic-stimer-hlt-race"
           "$TMP_HH/synic-stimer-hlt-race"
           python3 Source/HybridHypervisor/Tests/test-pt-class-and-walk.py
+          python3 Source/HybridHypervisor/Tests/run-cache-fixtures.py
 
       - name: Package hermetic macOS host runtime archive
         run: |
