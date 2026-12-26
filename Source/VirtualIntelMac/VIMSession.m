@@ -125,16 +125,24 @@ static BOOL VIMSampleProcessTreeCPUAndFootprint(pid_t rootPid, uint64_t *outCPUN
         mach_timebase_info(&tb);
         if(tb.denom==0){tb.numer=1;tb.denom=1;}
     });
-    pid_t pids[64];
-    int pidCount=0;
-    pids[pidCount++]=rootPid;
-    pid_t children[63];
-    // proc_listchildpids takes a byte capacity but returns a PID count.
-    int childCount=proc_listchildpids(rootPid, children, (int)sizeof(children));
-    if(childCount>0) {
-        if(childCount>63)childCount=63;
-        for(int i=0;i<childCount;i++) {
-            if(children[i]>0&&pidCount<64)pids[pidCount++]=children[i];
+    // QEMU starts a virgl_render_server master which forks the render workers.
+    // Use the sample list as a bounded breadth-first queue, root included.
+    enum { maxProcesses=64 };
+    pid_t pids[maxProcesses]={rootPid};
+    int pidCount=1;
+    pid_t children[maxProcesses-1];
+    for(int parent=0;parent<pidCount&&pidCount<maxProcesses;parent++) {
+        // proc_listchildpids takes a byte capacity but returns a PID count.
+        int count=proc_listchildpids(pids[parent],children,(int)sizeof(children));
+        if(count<=0)continue;
+        if(count>maxProcesses-1)count=maxProcesses-1;
+        for(int i=0;i<count&&pidCount<maxProcesses;i++) {
+            pid_t child=children[i];
+            if(child<=0)continue;
+            // Process relationships can change between enumeration calls.
+            int j=0;
+            while(j<pidCount&&pids[j]!=child)j++;
+            if(j==pidCount)pids[pidCount++]=child;
         }
     }
     uint64_t totalNanos=0;
