@@ -8,17 +8,32 @@ nice -n10 /private/tmp/retain-dead --baseline-negative-control  # must exit1
 
 Only libc and native uint32 atomics execute. No guest/Engine/generated code runs.
 Fetch permission walks and instruction-cache maintenance are observable stubs.
-The original flush function is retained as a deliberate positive-test negative control.
+The negative control clears all hints on a private flush.
 """
 import argparse
 import hashlib
 import json
 from pathlib import Path
 import re
-import subprocess
 
 ENGINE = Path(__file__).resolve().parents[1]
-BASELINE = 'bfc0c5e4597895143a162a6476bcf4be8861a5e0'
+# Preserve the fixture's source review gate without requiring old Git objects.
+# These helpers and the reset call site were reviewed at 440f93eb.
+REVIEWED = {
+    'part_full': '1528b0af2511bcf54ff91f16fa57bee9730652702c850fc51844059056d59a20',
+    'dead_slot': '9a40b5fd89668fc9cdeab8b77d8d282c6cbd502e114a69e67ef4deec205654b7',
+    'reuse_rejected': '7e96fb863b9576624e1d11dc1eaabc8cab0005603434a30d400ece9b314c840e',
+    'reuse_dead_block': '7e462c34b8eb8c0f420f4b12641b7588d0c080f7a9dfa33290f6f00013906f81',
+    'link_block': 'c913fa7e8245339513f05ceda959ef4007f123d38b385878ebfb13bac3514a9d',
+    'map_hash': '7644078cef48eef562700a873fed6207532797042bf2de5168b41d76ead2d461',
+    'map_find': '775eadc214f846b8cedd30dfb2a4cc7f8a4f854fdbd1cb04abd5c3c0cb1fd27d',
+    'map_insert': '2b6e56b3a67e52c7fa70c19442d99467890fd087a1102a27f503681f9403f235',
+    'page_slot': 'b3c506648fe19a917873b7a3dbb928c9ae859ea04eb89aa1b6814bd4fff5e8e3',
+    'ram_at': 'c9539521b04a1c21c0529c8715e6e497eb1b2463f680fbcdbf67125411be58aa',
+    'tr_cc_va': 'eb43e1ab1bb1937a853ecf94ca047de7cc3f360adad1708341f3c86b96a47c35',
+    'membership_clear_all': 'd9e1bf3a3a1b8ab57a6b8f432fb007dc1744a60a3c66c0bf5616ff1ff3f1d6c8',
+    'tr_flush_parked': '8a2ded5dc17ddb1a5f9c62f82176e2966a0a0736ec3d68355580dfe42705e3b1',
+}
 
 
 def function(source, name):
@@ -35,16 +50,9 @@ def function(source, name):
 def emit(path):
     source = (ENGINE/'Sources/CEngine/translate.c').read_text()
     header = ENGINE/'Sources/CEngine/include/translator.h'
-    before = subprocess.check_output(['git', 'show', BASELINE+':Source/Engine/Sources/CEngine/translate.c'], cwd=ENGINE, text=True)
-    unchanged = ('part_full', 'dead_slot', 'reuse_rejected', 'reuse_dead_block', 'link_block',
-                 'map_hash', 'map_find', 'map_insert', 'page_slot', 'ram_at', 'tr_cc_va', 'membership_clear_all')
-    for name in unchanged:
-        if function(source, name) != function(before, name):
+    for name, expected in REVIEWED.items():
+        if hashlib.sha256(function(source, name).encode()).hexdigest() != expected:
             raise ValueError('fixture review required: ' + name + ' changed')
-    old_flush = function(before, 'tr_flush_parked')
-    expected = old_flush.replace('memset(dead_slots, 0, DEAD_SLOTS * sizeof(u32));', 'flush_dead_slots(everything);')
-    if function(source, 'tr_flush_parked') != expected:
-        raise ValueError('fixture expects only the reviewed flush call-site change')
     if 'bool retain_shared_dead;' not in header.read_text():
         raise ValueError('actual config field missing')
     typedefs = []
@@ -53,15 +61,17 @@ def emit(path):
         if len(rows) != 1:
             raise ValueError('actual typedef identity: ' + name)
         typedefs.append(rows[0])
-    body_names = ('tr_cc_va', 'map_hash', 'map_find', 'map_insert', 'ram_at', 'page_slot', 'part_full',
+    body_names = ('tr_cc_va', 'map_hash', 'map_find', 'map_rebuild', 'map_insert', 'map_remove', 'ram_at', 'page_slot', 'part_full',
                   'dead_slot', 'flush_dead_slots', 'reuse_rejected', 'reuse_dead_block', 'link_block',
                   'membership_clear_all', 'tr_flush_parked')
     bodies = '\n\n'.join(function(source, name) for name in body_names)
-    baseline = old_flush.replace('void tr_flush_parked(', 'void baseline_flush_parked(', 1)
+    baseline = function(source, 'tr_flush_parked').replace(
+        'void tr_flush_parked(', 'void baseline_flush_parked(', 1).replace(
+        'flush_dead_slots(everything);', 'memset(dead_slots, 0, DEAD_SLOTS * sizeof(u32));')
     data = PREFIX.replace('HEADER', json.dumps(str(header))).replace('TYPEDEFS', '\n'.join(typedefs)) + bodies + '\n' + baseline + CHECKS
     path.write_text(data)
     receipt = {'schema': 1, 'source': str(ENGINE/'Sources/CEngine/translate.c'),
-               'source_sha256': hashlib.sha256(source.encode()).hexdigest(), 'baseline': BASELINE,
+               'source_sha256': hashlib.sha256(source.encode()).hexdigest(), 'baseline_sha256': hashlib.sha256(baseline.encode()).hexdigest(),
                'actual_functions': list(body_names), 'actual_typedefs': ['HostBlock', 'MapEntry'],
                'generated_c_sha256': hashlib.sha256(data.encode()).hexdigest(),
                'generated_c_bytes': len(data.encode()), 'generated_guest_words_executed': False,
@@ -98,6 +108,7 @@ typedef uint8_t u8;
 #define READ_COPY_BYTES 512u
 #define MAX_INSNS 4
 #define PCMAP_ENTRIES 64u
+#define PCMAP_ENTRIES_1 64u
 #define KEY_DOMAIN 0x40000000u
 #define WORD_NOP 0xD503201Fu
 #define WORD_DEAD (0xD4000001u | SVC_DEAD << 5)
@@ -115,10 +126,19 @@ static TrStats stats;
 static HostBlock block_storage[BLOCKS_MAX*2],*hblocks=block_storage;
 static MapEntry maps[MAP_SIZE],*block_map=maps;
 static u32 words[CC_PART2_WORD*2],*cc_base=words,*cc_cursor[2];
-static u64 cc_limit;
+static u64 cc_limit[2],frame_first_cr3_count;
+static u32 *frame_first_cr3,flag_deopt_used[2],map_live,map_dead,shared_hash_used;
+static HostBlock *last_tr_block;
+static bool hash_has_part1[MAX_VIEWS],tr_has_avx;
+static void code_published(void) {}
+static void fetch_cache_reset(void) {}
+static void clear_code(int part,u32 *start,u32 *end) {
+    CHECK(start==words+part*CC_PART2_WORD&&end==cc_cursor[part]);
+    memset(start,0,(size_t)(end-start)*sizeof(u32));
+}
 static u32 hblock_count[2],pc_map_used[2],read_copied[2];
 static u32 dead_storage[DEAD_SLOTS],*dead_slots=dead_storage;
-static u32 frame_storage[4],*frame_head=frame_storage,page_storage[PAGE_HEADS],*page_head=page_storage;
+static u32 frame_head[2][4],page_head[2][PAGE_HEADS];
 static u32 view_head[MAX_VIEWS],hash_slots_used[MAX_VIEWS];
 static u64 hashes[3][HASH_BYTES/sizeof(u64)];
 static u64 membership[BLOCKS_MAX][MAX_VIEWS/64],(*shared_hash_views)[MAX_VIEWS/64]=membership;
@@ -164,21 +184,21 @@ static void clear_trace(void) { memset(trace,0,sizeof trace);trace_n=0;fetch_cou
 static void block(u32 index,u64 rip,bool dead) {
     HostBlock *b=&hblocks[index];memset(b,0,sizeof *b);
     b->rip=rip;b->view=key;b->entry_word=8+index*8;b->frame[0]=0x1000;b->frame[1]=~0ULL;
-    b->dead=dead;b->registered=true;b->on_frame=b->on_page=b->on_view=true;
+    b->dead=dead;b->registered=true;
     b->cpl=3;b->read_bytes=4;b->read_copy=1+index*8;b->first_word=WORD_NOP;
-    b->next_on_frame[0]=b->next_on_page[0]=b->next_in_view=BLOCKS_MAX+1; // stale PRIVATE links
     words[b->entry_word]=dead?WORD_DEAD:WORD_NOP;
 }
 static void seed(bool enabled) {
     memset(&ctx,0,sizeof ctx);memset(&cfg,0,sizeof cfg);memset(&stats,0,sizeof stats);
     memset(hblocks,0,sizeof block_storage);memset(maps,0,sizeof maps);memset(words,0,sizeof words);
-    memset(dead_slots,0,sizeof dead_storage);memset(frame_head,0,sizeof frame_storage);
-    memset(page_head,0,sizeof page_storage);memset(view_head,0,sizeof view_head);
-    memset(hashes,0x5a,sizeof hashes);memset(hash_slots_used,0x11,sizeof hash_slots_used);memset(membership,0x7f,sizeof membership);
+    memset(dead_slots,0,sizeof dead_storage);memset(frame_head,0,sizeof frame_head);
+    memset(page_head,0,sizeof page_head);memset(view_head,0,sizeof view_head);
+    map_live=map_dead=0;memset(hash_has_part1,1,sizeof hash_has_part1);
+    memset(hashes,0x5a,sizeof hashes);memset(hash_slots_used,0x11,(view_high+1)*sizeof(u32));memset(membership,0x7f,sizeof membership);
     memset(ram,0xa5,sizeof ram);memset(copies,0xa5,sizeof copies);
     cfg.ram=ram;cfg.ram_size=sizeof ram;cfg.profile_invalidations=true;cfg.retain_shared_dead=enabled;
     stats.retain_shared_dead_enabled=enabled;ctx.vcpu_count=2;ctx.block_count=80;ctx.block_count_private=20;
-    cc_limit=0x40000+sizeof words;cc_cursor[0]=words+80;cc_cursor[1]=words+CC_PART2_WORD+20;
+    cc_limit[0]=cc_limit[1]=0x80000+sizeof words;cc_cursor[0]=words+80;cc_cursor[1]=words+CC_PART2_WORD+20;
     hblock_count[0]=4;hblock_count[1]=1;pc_map_used[0]=4;pc_map_used[1]=65;read_copied[0]=73;read_copied[1]=300;
     block(0,0x4000,true);primary_slot=dead_slot(key,hblocks[0].rip);
     winner_rip=0x6000;while(dead_slot(key,winner_rip)==primary_slot)winner_rip+=4096;
@@ -197,8 +217,12 @@ static void seed(bool enabled) {
     CHECK(invalid_slot<DEAD_SLOTS);
     dead_slots[primary_slot]=1;dead_slots[live_slot]=2;dead_slots[collision_slot]=3;
     dead_slots[private_slot]=BLOCKS_MAX+1;dead_slots[invalid_slot]=5;
-    map_insert((int)key,hblocks[0].rip,1);map_insert((int)key,hblocks[1].rip,2);map_insert(1,hblocks[BLOCKS_MAX].rip,BLOCKS_MAX+1);
-    frame_head[1]=BLOCKS_MAX+1;page_head[page_slot(hblocks[0].rip)]=BLOCKS_MAX+1;view_head[1]=BLOCKS_MAX+1;
+    // Current private flushes preserve the shared chains in place. Seed
+    // a linked live shared block, a detached dead one and a live private one.
+    link_block(1);map_insert((int)key,hblocks[1].rip,2);
+    hblocks[BLOCKS_MAX].dead=false;link_block(BLOCKS_MAX);
+    map_insert(1,hblocks[BLOCKS_MAX].rip,BLOCKS_MAX+1);
+    stats.invalidation_membership_reliable=1;
     fetch_ok=true;fetch_gpa=0x1000;tr_compat=false;verify_clear_order=false;clear_trace();
 }
 static void flush(bool all,bool baseline) {
@@ -220,7 +244,10 @@ static void clean_structures(void) {
     CHECK(cc_cursor[1]==words+CC_PART2_WORD&&pc_map_used[1]==64&&read_copied[1]==READ_COPY_BYTES/2);
     for(u32 i=0;i<sizeof hashes/sizeof(u64);i++)CHECK(((u64 *)hashes)[i]==0);
     for(u32 i=0;i<MAX_VIEWS;i++)CHECK(hash_slots_used[i]==0&&view_head[i]==0);
-    for(u32 i=0;i<sizeof membership/sizeof(u64);i++)CHECK(((u64 *)membership)[i]==0);
+    CHECK(frame_head[1][1]==0&&page_head[1][page_slot(0x9000)]==0);
+    for(u32 i=0;i<expected_shared_count;i++)
+        for(u32 j=0;j<MAX_VIEWS/64;j++)
+            CHECK(membership[i][j]==(expect_full?0:0x7f7f7f7f7f7f7f7fULL));
     CHECK(stats.invalidation_membership_reliable==1);
 }
 static void positive(bool baseline) {
@@ -234,23 +261,23 @@ static void positive(bool baseline) {
     CHECK(map_find((int)key,hblocks[1].rip)==2&&map_count(2)==1&&map_find((int)key,hblocks[0].rip)==0);
     CHECK(map_find(1,hblocks[BLOCKS_MAX].rip)==0);
     CHECK(!hblocks[0].on_frame&&!hblocks[0].on_page&&!hblocks[0].on_view);
-    CHECK(chain_count(frame_head[1],2,true)==1&&frame_head[1]==2);
+    CHECK(chain_count(frame_head[0][1],2,true)==1&&frame_head[0][1]==2);
     TrResult result={0};clear_trace();CHECK(reuse_dead_block(key,3,hblocks[0].rip,&result));
     CHECK(!hblocks[0].dead&&words[hblocks[0].entry_word]==WORD_NOP&&result.arm==tr_cc_va(words+hblocks[0].entry_word)&&result.frames[0]==0x1000);
     CHECK(strcmp(trace,"FBCI")==0&&fetch_count==1&&bytes_count==1&&cas_count==1&&icache_count==1);
     CHECK(stats.reused==1&&hblocks[0].on_frame&&hblocks[0].on_page&&!hblocks[0].on_view);
-    CHECK(chain_count(frame_head[1],1,true)==1&&chain_count(frame_head[1],2,true)==1&&map_count(1)==1);
+    CHECK(chain_count(frame_head[0][1],1,true)==1&&chain_count(frame_head[0][1],2,true)==1&&map_count(1)==1);
     CHECK(hblocks[0].next_on_frame[0]==2&&hblocks[0].next_on_page[0]!=BLOCKS_MAX+1);
     clear_trace();CHECK(!reuse_dead_block(key,3,hblocks[0].rip,&result));CHECK(trace_n==0&&stats.reused==1&&map_count(1)==1);
-    CHECK(chain_count(frame_head[1],1,true)==1&&chain_count(page_head[page_slot(hblocks[0].rip)],1,false)==1);
+    CHECK(chain_count(frame_head[0][1],1,true)==1&&chain_count(page_head[0][page_slot(hblocks[0].rip)],1,false)==1);
     flush(false,false);clean_structures();
     CHECK(stats.shared_dead_retained_hints==6&&stats.shared_dead_cleared_hints==2);
     CHECK(map_find((int)key,hblocks[0].rip)==1&&map_count(1)==1&&map_count(2)==1);
-    CHECK(chain_count(frame_head[1],1,true)==1&&chain_count(frame_head[1],2,true)==1);
+    CHECK(chain_count(frame_head[0][1],1,true)==1&&chain_count(frame_head[0][1],2,true)==1);
     clear_trace();u64 old_reject=stats.reuse_reject[TR_REUSE_RIP];CHECK(!reuse_dead_block(key,3,hblocks[3].rip,&result));
     CHECK(stats.reuse_reject[TR_REUSE_RIP]==old_reject+1&&trace_n==0&&dead_slots[collision_slot]==3); // overwritten later-index hint stays lost
     clear_trace();CHECK(reuse_dead_block(key,3,winner_rip,&result));CHECK(map_find((int)key,winner_rip)==3&&map_count(3)==1);
-    puts("PASS partial retention: same entry revived, fresh chains/map once, live rebuild, collision winner only");
+    puts("PASS partial retention: same entry revived, fresh chains/map once, live preservation, collision winner only");
 }
 static void off_control(void) {
     seed(false);flush(false,false);clean_structures();
@@ -258,7 +285,7 @@ static void off_control(void) {
     CHECK(stats.shared_dead_retained_hints==0&&stats.shared_dead_cleared_hints==0);
     TrResult result={0};CHECK(!reuse_dead_block(key,3,hblocks[0].rip,&result));CHECK(stats.reuse_reject[TR_REUSE_NO_SLOT]==1&&trace_n==0);
     CHECK(map_find((int)key,hblocks[1].rip)==2&&map_count(2)==1);
-    puts("PASS OFF original clearing and shared-live rebuild");
+    puts("PASS OFF original clearing and shared-live preservation");
 }
 static void full_reset(bool escalate) {
     seed(true);if(escalate)hblock_count[0]=BLOCKS_MAX-2;
@@ -296,7 +323,7 @@ static void rejection_guards(void) {
         case TR_REUSE_CPL:b->cpl=0;break;
         case TR_REUSE_COMPAT:b->compat=true;break;
         case TR_REUSE_FETCH:fetch_ok=false;break;
-        case TR_REUSE_FRAME:fetch_gpa=0x2000;break;
+        case TR_REUSE_FRAME:fetch_gpa=cfg.ram_size;break;
         case TR_REUSE_SMP_ENTRY:b->first_word=1;break;
         case TR_REUSE_BYTES:ram[0x1000]=0;break;
         case TR_REUSE_ENTRY_CAS:words[b->entry_word]=1;break;

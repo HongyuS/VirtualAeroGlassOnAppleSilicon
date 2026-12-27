@@ -16,6 +16,7 @@ DEFAULT_SUITES: tuple[str, ...] = (
     "Source/tests/test_windows_profiles.py",
     "Source/tests/test_express_install_ux.py",
     "Source/tests/test_vag_vm_create.py",
+    "Source/tests/test_session_sampling.py",
     "Source/tests/test_vim_display_metal.py",
     "Source/tests/test_win_guest_tools_installer.py",
     "Source/tests/test_win7_driver_signing.py",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit a host-only fixture comparing production census behavior with the pre-census a0c12f4f reuse implementation.
+"""Emit a host-only fixture comparing production census behavior with the uncounted reuse reference.
 
     python3 Tests/test-invalidation-census.py --emit-c /tmp/invalidation-census.c
     nice -n 10 clang -O2 -Wall -Wextra -Werror /tmp/invalidation-census.c -o /tmp/invalidation-census
@@ -8,16 +8,14 @@
 No guest, Engine or executable generated code is run. fetch/bytes/CAS/cache helpers are observable stubs.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
-import subprocess
 
 engine = Path(__file__).resolve().parents[1]
 current = (engine / 'Sources/CEngine/translate.c').read_text()
-baseline = subprocess.check_output(['git', 'show', 'a0c12f4f:Source/Engine/Sources/CEngine/translate.c'], cwd=engine, text=True)
 monitor = (engine / 'Monitor/monitor.c').read_text()
-baseline_monitor = subprocess.check_output(['git', 'show', 'd5207348:Source/Engine/Monitor/monitor.c'], cwd=engine, text=True)
 
 
 def function(source, name):
@@ -35,9 +33,18 @@ parser.add_argument('--emit-c', type=Path, required=True)
 args = parser.parse_args()
 # Retain the original state-changing dispatch, walks, invalidation and return-stack reset sites.
 assert 'if (pt_flood_decision(d, nobody_home)) {' in monitor
-assert 'mmu_xmark_zap(v, d->view);\n            walk_any_tables = true;' in monitor
-for name in ('pt_slot_changed', 'handle_data_abort', 'shadow_write_finish', 'pool_reclaim'):
-    assert function(monitor, name) == function(baseline_monitor, name), name + ' behavior unexpectedly changed'
+# Pin the reviewed dispatch paths, including the implementation behind the wrapper.
+# Refresh only after reviewing changes to the invalidation and return-stack logic.
+reviewed = {
+    'pt_slot_changed': '87368c010c723de8efe43a2d2cac49a60e54e7bdcd7f67050115446d49cebe30',
+    'pt_slot_changed_ex': '33a5cdfcb15f950e057d75a11f66b534702dc467d0439ec4de0c95e85931d3f4',
+    'handle_data_abort': '4ae936bfd0e3a318b7e902c08b244c5ebbcf1edbd389d2fb62c89fc260847b44',
+    'shadow_write_finish': 'b189308d81c7066a140b95d59dd61bd894ee08d7340475df9e7e4d561b07f57b',
+    'pool_reclaim': '9c9f4e8629113562de51b71aa7843d3e6be0feadc20d341ec776bac9c6365953',
+}
+for name, expected in reviewed.items():
+    if hashlib.sha256(function(monitor, name).encode()).hexdigest() != expected:
+        raise ValueError('review monitor changes to ' + name)
 # Runtime policy/path coverage comes from the actual two/four-CPU and pool-
 # pressure fixtures, not the spelling of an environment initializer. This
 # historical census comparison is narrower than those functional tests.
@@ -55,14 +62,18 @@ typedef uint32_t u32;
 #define WORD_DEAD (0xd4000001u | SVC_DEAD << 5)
 #define PT_FLOOD_WRITES 64
 typedef struct { u64 rip; u32 view,entry_word; u64 frame[2]; u32 next_on_frame[2],next_on_page[2],next_in_view;
-    bool dead,on_frame,on_page,on_view,compat; int cpl; u32 first_word,read_copy; uint16_t read_bytes,read_off; } HostBlock;
-typedef struct { u32 level,view,writes; u64 *parent; } ShadowDesc;
+    bool dead,on_frame,on_page,on_view,compat,avx; int cpl; u32 first_word,read_copy; uint16_t read_bytes,read_off; } HostBlock;
+typedef struct { u32 level,view,writes; u64 *parent;u32 xmark_count; } ShadowDesc;
 static struct {u32 keeper;} views[2];
 static EngineCtx context,*ctx_ptr=&context,*c=&context;
 static TrConfig cfg;
 static TrStats stats;
 static HostBlock hblocks[1];
-static u32 dead_slots[1],frame_head[2],page_head[1],view_head[2],words[1],*cc_base=words;
+static HostBlock *last_tr_block;
+static bool tr_has_avx;
+static void code_published(void) {}
+static u32 frame_head[2][2],page_head[2][1];
+static u32 dead_slots[1],view_head[2],words[1],*cc_base=words;
 static unsigned char ram[256],saved[256],*read_copies=saved;
 static bool tr_compat,fetch_ok;
 static u64 fetch_gpa;
@@ -82,8 +93,38 @@ static u64 tr_cc_va(const u32 *p){return (u64)(uintptr_t)p;}
 #define memcmp fixture_memcmp
 #define __atomic_compare_exchange_n fixture_cas
 '''.replace('HEADER', header)
+# Deliberately independent of production rejection accounting. The fixture
+# supplies one single-frame block, one slot and initially empty chains.
+reference = r"""
+static bool reuse_baseline(u32 key, int cpl, u64 rip, TrResult *res) {
+    HostBlock *b = &hblocks[0];
+    u64 gpa;
+    if (cfg.no_reuse || !dead_slots[0] || !b->dead || b->rip != rip ||
+        b->view != key || !b->read_bytes || b->cpl != cpl ||
+        b->compat != tr_compat || b->avx != tr_has_avx ||
+        !fetch_walk(rip, &gpa) || (gpa & ~0xfffULL) != b->frame[0] ||
+        (context.vcpu_count > 1 && b->first_word != WORD_NOP) ||
+        memcmp(ram, saved, b->read_bytes))
+        return false;
+    u32 dead = WORD_DEAD;
+    if (!__atomic_compare_exchange_n(words, &dead, b->first_word, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return false;
+    sys_icache_invalidate(words, 4);
+    b->dead = false;
+    b->on_frame = b->on_page = b->on_view = true;
+    frame_head[0][1] = page_head[0][0] = view_head[key] = 1;
+    map_insert(key, rip, 1);
+    last_tr_block = b;
+    res->arm = tr_cc_va(words);
+    res->frames[0] = b->frame[0];
+    res->key = key;
+    stats.reused++;
+    return true;
+}
+"""
 functions = '\n'.join((function(current, 'reuse_rejected'), function(current, 'reuse_dead_block'),
-                        function(baseline, 'reuse_dead_block').replace('reuse_dead_block(', 'reuse_baseline(', 1),
+                        reference,
                         function(monitor, 'mmu_xmark_zap'), function(monitor, 'pt_flood_decision')))
 checks = r'''
 #undef memcmp
@@ -92,8 +133,8 @@ static void reset(int failure,bool enabled){
     memset(hblocks,0,sizeof(hblocks));memset(frame_head,0,sizeof(frame_head));memset(page_head,0,sizeof(page_head));memset(view_head,0,sizeof(view_head));
     memset(ram,0,sizeof(ram));memset(saved,0,sizeof(saved));memset(trace,0,sizeof(trace));trace_n=0;
     cfg.profile_invalidations=enabled;dead_slots[0]=1;fetch_ok=true;fetch_gpa=0x1000;tr_compat=false;
-    context.vcpu_count=2;words[0]=WORD_DEAD;
-    HostBlock *b=hblocks;b->dead=true;b->rip=0x4000;b->view=1;b->cpl=3;b->read_bytes=4;b->frame[0]=0x1000;b->first_word=WORD_NOP;
+    last_tr_block=NULL;context.vcpu_count=2;words[0]=WORD_DEAD;
+    HostBlock *b=hblocks;b->dead=true;b->rip=0x4000;b->view=1;b->cpl=3;b->read_bytes=4;b->frame[0]=0x1000;b->frame[1]=~0ULL;cfg.ram_size=0x2000;b->first_word=WORD_NOP;
     switch(failure){
     case TR_REUSE_DISABLED:cfg.no_reuse=true;break;
     case TR_REUSE_NO_SLOT:dead_slots[0]=0;break;
@@ -117,10 +158,12 @@ int main(void){
     for(int enabled=0;enabled<2;enabled++)for(int failure=0;failure<=TR_REUSE_REJECT_KINDS;failure++){
         TrResult a={0},b={0};reset(failure,enabled);bool old=reuse_baseline(1,3,0x4000,&a);
         HostBlock block=hblocks[0];u32 word=words[0];char oldtrace[32];memcpy(oldtrace,trace,sizeof(trace));
-        u32 frame=frame_head[1],page=page_head[0],view=view_head[1];u64 reused=stats.reused;
+        u32 frame=frame_head[0][1],page=page_head[0][0],view=view_head[1];u64 reused=stats.reused;
         reset(failure,enabled);bool now=reuse_dead_block(1,3,0x4000,&b);
+        assert(old==(failure==TR_REUSE_REJECT_KINDS));
+        assert(last_tr_block==(old?hblocks:NULL));
         assert(old==now&&memcmp(&a,&b,sizeof(a))==0&&memcmp(&block,hblocks,sizeof(block))==0);
-        assert(word==words[0]&&frame==frame_head[1]&&page==page_head[0]&&view==view_head[1]&&reused==stats.reused);
+        assert(word==words[0]&&frame==frame_head[0][1]&&page==page_head[0][0]&&view==view_head[1]&&reused==stats.reused);
         assert(strcmp(oldtrace,trace)==0);assert(stats.reuse_attempts==(u64)enabled);
         for(int i=0;i<TR_REUSE_REJECT_KINDS;i++)assert(stats.reuse_reject[i]==(u64)(enabled&&i==failure));
     }
@@ -129,9 +172,10 @@ int main(void){
     for(int enabled=0;enabled<2;enabled++)for(u32 level=0;level<4;level++)for(int parent=0;parent<2;parent++)
     for(int inactive=0;inactive<2;inactive++)for(int keeper=0;keeper<2;keeper++)for(size_t i=0;i<4;i++){
         memset(&context,0,sizeof(context));context.profile_mmu_observations=enabled;views[0].keeper=keeper;
-        ShadowDesc a={level,0,writes[i],parent?(u64 *)words:NULL},b=a;
+        ShadowDesc a={level,0,writes[i],parent?(u64 *)words:NULL,0},b=a;
         bool old=a.level<3&&a.parent&&(++a.writes>PT_FLOOD_WRITES||inactive);
-        bool now=pt_flood_decision(&b,inactive);assert(old==now&&a.writes==b.writes);
+        bool now=pt_flood_decision(&b,inactive);
+        assert(old==now&&a.writes==b.writes);
         u32 threshold=b.writes>PT_FLOOD_WRITES,cause=threshold?(inactive?2:0):1;
         for(u32 k=0;k<6;k++)assert(context.stat_mmu_flood_decisions[k]==(u64)(enabled&&old&&k==cause*2+(u32)keeper));
     }
@@ -144,7 +188,7 @@ int main(void){
     for(int profile=0;profile<2;profile++)for(int guard=0;guard<2;guard++)for(u32 level=0;level<4;level++)
     for(int parent=0;parent<2;parent++)for(int inactive=0;inactive<2;inactive++)for(int keeper=0;keeper<2;keeper++)for(size_t i=0;i<4;i++){
         memset(&context,0,sizeof(context));context.profile_mmu_observations=profile;context.keeper_inactive_guard=guard;views[0].keeper=keeper;
-        ShadowDesc a={level,0,writes[i],parent?(u64 *)words:NULL},b=a;
+        ShadowDesc a={level,0,writes[i],parent?(u64 *)words:NULL,0},b=a;
         bool eligible=a.level<3&&a.parent;
         bool old=eligible&&(++a.writes>PT_FLOOD_WRITES||inactive);
         bool suppressed=guard&&eligible&&inactive&&keeper&&a.writes<=PT_FLOOD_WRITES;
@@ -156,9 +200,16 @@ int main(void){
         u64 decisions=0;for(u32 k=0;k<6;k++)decisions+=context.stat_mmu_flood_decisions[k];
         assert(decisions==(u64)(profile&&now));
     }
+    // Hybrid code-bearing leaf tables get the extended threshold and a
+    // grace period for inactive, non-keeper views.
+    memset(&context,0,sizeof(context));context.hybrid=1;views[0].keeper=0;
+    ShadowDesc code={0,0,0,(u64 *)words,1};
+    for(u32 n=1;n<=33;n++)assert(pt_flood_decision(&code,true)==(n>32));
+    code.writes=0;
+    for(u32 n=1;n<=129;n++)assert(pt_flood_decision(&code,false)==(n>128));
     // With no walks resetting writes, stores1..64 stay tracked and store65 takes the original fallback.
     memset(&context,0,sizeof(context));context.keeper_inactive_guard=1;views[0].keeper=1;
-    ShadowDesc table={0,0,0,(u64 *)words};
+    ShadowDesc table={0,0,0,(u64 *)words,0};
     for(u32 n=1;n<=65;n++){assert(pt_flood_decision(&table,true)==(n>64));assert(table.writes==n);}
     assert(context.stat_keeper_inactive_suppressed==64&&context.stat_keeper_inactive_threshold_fallbacks==1);
     puts("PASS: reuse state/order and flood baseline equivalence; guard on/off eligibility/increments/wrap/counters and65-store fallback");

@@ -2750,6 +2750,7 @@ int main(int argc, const char *argv[]) {
             "Source/tests/test_windows_updates_catalog.py",
             "Source/tests/test_vag_vm_create.py",
             "Source/tests/test_vag_ctl.py",
+            "Source/tests/test_session_sampling.py",
             "Source/tests/test_vim_display_metal.py",
             "Source/tests/test_express_install_ux.py",
         }

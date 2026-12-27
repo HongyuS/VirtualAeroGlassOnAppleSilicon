@@ -22,6 +22,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import ctypes
 from dataclasses import dataclass
 import json
 import math
@@ -607,6 +608,107 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+# Darwin sys/resource.h (RUSAGE_INFO_V0) and sys/sysctl.h (vm.swapusage).
+class RUsage(ctypes.Structure):
+    _fields_ = [("uuid", ctypes.c_ubyte * 16)] + [
+        (field, ctypes.c_uint64) for field in (
+            "user", "system", "idle_wakeups", "interrupt_wakeups", "pageins",
+            "wired", "resident", "footprint", "start", "exit",
+        )
+    ]
+
+
+class SwapUsage(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                ("used", ctypes.c_uint64), ("page_size", ctypes.c_uint32),
+                ("encrypted", ctypes.c_int)]
+
+
+def read_sysctl(lib, key, value):
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    if lib.sysctlbyname(key, ctypes.byref(value), ctypes.byref(size), None, 0) or size.value != ctypes.sizeof(value):
+        raise VagCtlError(f"Unable to read {key.decode()}")
+    return value
+
+
+def process_tree(lib, root):
+    """Return (pid, start time) -> (CPU ticks, footprint), including render workers."""
+    pending = [root]
+    seen = set()
+    result = {}
+    while pending:
+        pid = pending.pop()
+        if pid <= 0 or pid in seen:
+            continue
+        seen.add(pid)
+        usage = RUsage()
+        if lib.proc_pid_rusage(pid, 0, ctypes.byref(usage)):
+            if pid == root:
+                raise VagCtlError("QEMU process unavailable")
+            continue  # A short-lived worker may have exited between calls.
+        result[pid, usage.start] = (usage.user + usage.system, usage.footprint)
+        capacity = 16
+        while True:
+            children = (ctypes.c_int * capacity)()
+            count = lib.proc_listchildpids(pid, children, ctypes.sizeof(children))
+            if count < 0:
+                raise VagCtlError(f"Cannot enumerate children of PID {pid}")
+            if count < capacity:
+                pending.extend(children[:count])
+                break
+            capacity *= 2
+    return result
+
+
+def cpu_percent(previous, current, seconds, ns_per_tick):
+    # Count only workers seen at both endpoints, never subtract a departed
+    # worker's lifetime or charge a reused PID's lifetime to one interval.
+    ticks = sum(current[k][0] - previous[k][0] for k in current.keys() & previous.keys())
+    return ticks * ns_per_tick / (seconds * 1e7)
+
+
+def cmd_sample(args: argparse.Namespace) -> int:
+    if sys.platform != "darwin":
+        raise VagCtlError("Resource sampling requires a macOS host")
+    if args.samples < 1 or not math.isfinite(args.interval) or args.interval < 0.1:
+        raise VagCtlError("Use at least one sample and a finite interval >= 0.1 seconds")
+    directory = resolve_vm_diag_dir(args.diag_dir, args.diag_root, args.vm)
+    lib = ctypes.CDLL(None)
+    timebase = (ctypes.c_uint32 * 2)()
+    if lib.mach_timebase_info(ctypes.byref(timebase)) or not timebase[1]:
+        raise VagCtlError("Cannot determine the Mach clock rate")
+    previous = None
+    for index in range(args.samples):
+        if previous is not None:
+            time.sleep(max(0, last + args.interval - time.monotonic()))
+        reply = send_diag_request(directory, {"Action": "performance-sample"}, timeout=args.timeout)
+        if reply.get("Error"):
+            raise VagCtlError(reply["Error"])
+        pid = reply.get("QemuPID")
+        if not isinstance(pid, int) or pid <= 0 or not reply.get("Session") or "Frame" not in reply:
+            raise VagCtlError("Expected a running VM with performance-sample support")
+        tree = process_tree(lib, pid)
+        now = time.monotonic()
+        identity = (reply["Session"], next(iter(tree)))
+        if previous is None:
+            initial = identity
+            start = now
+            cpu = None
+        elif identity != initial:
+            raise VagCtlError("VM session or QEMU process changed during sampling")
+        else:
+            cpu = cpu_percent(previous, tree, now - last, timebase[0] / timebase[1])
+        pressure = read_sysctl(lib, b"kern.memorystatus_vm_pressure_level", ctypes.c_int()).value
+        swap = read_sysctl(lib, b"vm.swapusage", SwapUsage())
+        row = {key: reply[key] for key in ("ConfiguredMiB", "VCPUs", "AgentConnected", "Visible", "Frame")}
+        row.update(ElapsedSeconds=now-start, CPUPercent=cpu, Processes=len(tree),
+                   FootprintBytes=sum(item[1] for item in tree.values()),
+                   HostPressureLevel=pressure, HostSwapUsedBytes=swap.used)
+        print(json.dumps(row, sort_keys=True), flush=True)
+        previous, last = tree, now
+    return 0
+
+
 def cmd_simple_action(args: argparse.Namespace, action_payload: dict) -> int:
     diag_dir = resolve_vm_diag_dir(args.diag_dir, args.diag_root, args.vm)
     resp = send_diag_request(diag_dir, action_payload, timeout=args.timeout)
@@ -957,6 +1059,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("list", help="List active VM sessions under --diag-root")
     sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("sample", help="Sample VM resources and presentation timing as JSON Lines")
+    sp.add_argument("--samples", type=int, default=61, help="Number of observations (first seeds CPU)")
+    sp.add_argument("--interval", type=float, default=1.0, help="Seconds between observations")
+    sp.set_defaults(func=cmd_sample)
 
     sp = sub.add_parser("status", help="Run read-only status-probe")
     sp.set_defaults(func=lambda a: cmd_simple_action(a, {"Action": "status-probe"}))

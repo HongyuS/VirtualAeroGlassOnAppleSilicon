@@ -164,3 +164,44 @@ Apples-to-apples comparison on Windows 7 SP1 (`12` vCPUs, pure `arm64`, zero Ros
 | **`winsat dwm -v` (Win7 x64 / x86)** | `472,062` / `473,710 MB/s` | **`544,751` / `511,940 MB/s`** (`+15.4%` / `+8.1%`) | **`588,550` / `586,737 MB/s`** *(`2.32×` / `2.28×`)* |
 | **Host `npt_backend_test` (`MTL_DEBUG_LAYER=1`)** | `324/0/1` (`0` errs) | **`324/0/1`** (`0` errs) | `300/2/3` (`13/13` CRCs identical) |
 | **Guest `vag-dxtest` (x64 + wow64 + x86)** | `60/60 (100%)` | **`60/60 (100%)`** (`39/39` x64+wow64, `21/21` x86) | `57/60` (upstream `dx11.rgb32_texture2d`) |
+
+## Sampling a running VM on macOS
+
+Use a private diagnostic directory and an idle test copy of the VM. Build the app
+and the CLI from the same checkout. Launch the app with an absolute VM path.
+
+```sh
+diag=$(mktemp -d)
+"$app/Contents/MacOS/Virtual Aero Glass" --open-vm "$vm" --guest-diagnostics "$diag" &
+# Once Session.json appears in $diag, use a single diagnostic client.
+python3 Source/tools/vag-ctl.py --diag-dir "$diag" sample --samples 91 --interval 1 > run.jsonl
+```
+
+Keep the window visible and hold resolution, guest tools, vCPU count, guest
+workload, power source and host background load constant. Record the commit,
+host model and OS, guest version, RAM, backend and cache state. Compare the same
+phase across runs. For example, separate startup from the last 30 seconds of a
+quiet desktop. Agent connection is a useful milestone but does not prove the
+desktop is idle.
+
+Each JSON line records elapsed monotonic time, configured memory, vCPUs,
+guest agent connection, visibility and the following measurements.
+
+* `FootprintBytes` sums physical footprints for QEMU and its observable
+  descendants, including renderer workers. It excludes the AppKit process.
+  Shared allocations may be counted more than once. This total is distinct
+  from guest RAM, resident size and unique physical pages.
+* `CPUPercent` uses 100% per core. The first value is null. An interval
+  includes only processes with matching PID and start time at both endpoints.
+  Short-lived workers may be missed. Use elapsed timestamps for the interval.
+* `HostPressureLevel` is the raw macOS pressure level (1 normal, 2 warning,
+  4 critical). `HostSwapUsedBytes` is system-wide. Compare its change with
+  the pre-run value and record concurrent activity.
+* `Frame` comes from the display view. `CompletedFrames` is cumulative,
+  `FPS` covers the last second, and `P50Ms` and `P90Ms` describe recent
+  completion gaps. Idle desktops may produce few frames. These counters
+  measure host presentation, not guest game FPS or GPU utilization.
+
+The tool stops on a diagnostic error or session change. Keep incomplete
+captures separate. Diagnostic mode enables other guest control commands,
+so quit the test instance when finished.

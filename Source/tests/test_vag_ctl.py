@@ -109,6 +109,54 @@ class TestVagCtl(unittest.TestCase):
         (d / "Session.json").write_text(json.dumps(data), encoding="utf-8")
         return d
 
+    def test_cpu_worker_churn(self):
+        before = {(1, 10): (100, 0), (2, 20): (400, 0), (3, 30): (500, 0)}
+        after = {(1, 10): (200, 0), (2, 20): (600, 0), (3, 40): (1, 0)}
+        self.assertEqual(vag_ctl.cpu_percent(before, after, 2, 1e6), 15)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires libproc")
+    def test_resource_sampling(self):
+        directory = self._make_vm_session("bench", "Windows 7", "win7")
+        reply = {"QemuPID": os.getpid(), "Session": "sess-1", "ConfiguredMiB": 1024,
+                 "VCPUs": 4, "AgentConnected": True, "Visible": True, "Frame": {"FPS": 30}}
+        app = MockAppResponder(directory, "sess-1", lambda request: reply.copy())
+        app.start()
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = vag_ctl.main(["--diag-dir", str(directory), "--timeout", "3", "sample", "--samples", "2",
+                                   "--interval", "0.1"])
+            self.assertEqual(rc, 0)
+            first, second = map(json.loads, out.getvalue().splitlines())
+            self.assertIsNone(first["CPUPercent"])
+            self.assertGreaterEqual(second["CPUPercent"], 0)
+            self.assertGreater(second["FootprintBytes"], 0)
+            self.assertGreaterEqual(second["HostSwapUsedBytes"], 0)
+            self.assertEqual(second["Frame"]["FPS"], 30)
+            self.assertEqual([req["Action"] for req in app.received], ["performance-sample"] * 2)
+        finally:
+            app.stop()
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires libproc")
+    def test_sampling_stops_on_session_change(self):
+        directory = self._make_vm_session("bench", "Windows 7", "win7")
+        sessions = iter(["sess-1", "sess-2"])
+
+        def reply(request):
+            return {"QemuPID": os.getpid(), "Session": next(sessions), "ConfiguredMiB": 1024,
+                    "VCPUs": 4, "AgentConnected": True, "Visible": True, "Frame": {}}
+
+        app = MockAppResponder(directory, "sess-1", reply)
+        app.start()
+        try:
+            args = vag_ctl.build_parser().parse_args(
+                ["--diag-dir", str(directory), "--timeout", "3", "sample", "--samples", "2",
+                 "--interval", "0.1"])
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(vag_ctl.VagCtlError, "changed"):
+                vag_ctl.cmd_sample(args)
+        finally:
+            app.stop()
+
     def test_multi_vm_discovery_and_resolution(self) -> None:
         d1 = self._make_vm_session("11111111-aaaa", "WinXP SP3", "winxp", "s-xp")
         d2 = self._make_vm_session("22222222-bbbb", "Win10 22H2 x64", "win10", "s-w10")
