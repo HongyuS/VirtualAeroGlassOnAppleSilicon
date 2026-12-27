@@ -335,6 +335,22 @@ static void set_nonblock(int fd) {
     assert(fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0);
 }
 
+static _Atomic int g_accept_calls = 0;
+static _Atomic int g_accept_mode = 0;
+static int mock_accept_retry(int fd, struct sockaddr *addr, socklen_t *len) {
+    int n = atomic_fetch_add(&g_accept_calls, 1);
+    int mode = atomic_load(&g_accept_mode);
+    if (mode == 0) {
+        if (n == 0) { errno = EINTR; return -1; }
+        if (n == 1) { errno = EAGAIN; return -1; }
+        if (n == 2) { errno = EWOULDBLOCK; return -1; }
+        if (n == 3) { errno = ECONNABORTED; return -1; }
+        return accept(fd, addr, len);
+    }
+    errno = EINVAL;
+    return -1;
+}
+
 int main(void) { @autoreleasepool {
     // 1. Buffer tuning test on AF_UNIX socketpair.
     int sp[2] = {-1, -1};
@@ -594,6 +610,113 @@ int main(void) { @autoreleasepool {
         close(sock[0]); close(sock[1]); close(lp[0]); close(lp[1]);
     }
 
+    // 7. NumberInRange: reject CFBoolean / non-integers / <= 0 / out-of-range; accept >= 2^63.
+    {
+        assert(!NumberInRange(nil, UINT64_MAX));
+        assert(!NumberInRange(@"1", UINT64_MAX));
+        assert(!NumberInRange(@YES, UINT64_MAX));
+        assert(!NumberInRange(@NO, UINT64_MAX));
+        assert(!NumberInRange((__bridge id)kCFBooleanTrue, UINT32_MAX));
+        assert(!NumberInRange((__bridge id)kCFBooleanFalse, UINT32_MAX));
+        assert(!NumberInRange(@0, UINT64_MAX));
+        assert(!NumberInRange(@(-1), UINT64_MAX));
+        assert(!NumberInRange(@(INT64_MIN), UINT64_MAX));
+        assert(!NumberInRange(@(1.5), UINT64_MAX));
+        assert(!NumberInRange(@(1.0), UINT64_MAX));
+        assert(!NumberInRange(@(NAN), UINT64_MAX));
+        assert(!NumberInRange(@(INFINITY), UINT64_MAX));
+        assert(NumberInRange(@1, 1));
+        assert(!NumberInRange(@2, 1));
+        assert(NumberInRange(@(127), 127));
+        assert(!NumberInRange(@(128), 127));
+        assert(NumberInRange(@(UINT32_MAX), UINT32_MAX));
+        assert(!NumberInRange(@((uint64_t)UINT32_MAX + 1ULL), UINT32_MAX));
+        uint64_t highBit = 1ULL << 63;
+        assert(NumberInRange(@(highBit), UINT64_MAX));
+        assert(NumberInRange(@(highBit + 42ULL), UINT64_MAX));
+        assert(NumberInRange(@(UINT64_MAX), UINT64_MAX));
+        assert(!NumberInRange(@(highBit), (uint64_t)INT64_MAX));
+    }
+
+    // 8. APFS snapshot mount source normalization.
+    {
+        assert([USBMountSourceDevicePath("/dev/disk4s1") isEqual:@"/dev/disk4s1"]);
+        assert([USBMountSourceDevicePath("com.apple.os.update-ABC@/dev/disk3s1s1") isEqual:@"/dev/disk3s1s1"]);
+        assert([USBMountSourceDevicePath("backup@2026@/dev/disk5s2") isEqual:@"/dev/disk5s2"]);
+        assert([USBMountSourceDevicePath("user@host:/export") isEqual:@"user@host:/export"]);
+        assert([USBMountSourceDevicePath(NULL) isEqual:@""]);
+    }
+
+    // 9. accept() retry on EINTR / EAGAIN / EWOULDBLOCK / ECONNABORTED and fail-fast on fatal error,
+    //    plus LOCAL_PEERTOKEN + SecCodeCopyGuestWithAttributes peer verification.
+    {
+        char tmpl[] = "/tmp/vag-usb-accept-XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        assert(dir != NULL);
+        NSString *sockPath = [@(dir) stringByAppendingPathComponent:@"u.sock"];
+        int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(srv >= 0);
+        struct sockaddr_un addr = {0};
+        addr.sun_family = AF_UNIX;
+        strlcpy(addr.sun_path, sockPath.fileSystemRepresentation, sizeof(addr.sun_path));
+        assert(bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        assert(listen(srv, 4) == 0);
+        USBSetNonBlocking(srv);
+
+        int cli = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(cli >= 0);
+        assert(connect(cli, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+
+        VIMUSBWorker *worker = [VIMUSBWorker new];
+        atomic_store(&g_accept_calls, 0);
+        atomic_store(&g_accept_mode, 0);
+        int accepted = USBAcceptFromListener(worker, srv, mock_accept_retry);
+        assert(accepted >= 0);
+        assert(atomic_load(&g_accept_calls) == 5);
+
+        // Derived requirement strings for all three persistent signing modes must parse cleanly.
+        NSArray<NSString *> *clientReqs = @[
+            @"anchor apple generic and identifier \"com.hongyus.virtualaeroglass\" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"ABC1234567\"",
+            @"anchor apple generic and identifier \"com.hongyus.virtualaeroglass\" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.12] /* exists */ and certificate leaf[subject.OU] = \"ABC1234567\"",
+            @"identifier \"com.hongyus.virtualaeroglass\" and certificate leaf = H\"0123456789abcdef0123456789abcdef01234567\"",
+        ];
+        for (NSString *req in clientReqs) {
+            NSString *childReq = USBChildRequirementForClientRequirement(req);
+            assert([childReq containsString:@"identifier \"com.hongyus.virtualaeroglass.qemu\""]);
+            assert([childReq containsString:@"identifier \"qemu-system-x86_64\""]);
+            assert([childReq containsString:@"identifier \"com.hongyus.virtualaeroglass\""]);
+            SecRequirementRef parsed = NULL;
+            OSStatus st = SecRequirementCreateWithString((__bridge CFStringRef)childReq, kSecCSDefaultFlags, &parsed);
+            assert(st == errSecSuccess && parsed != NULL);
+            CFRelease(parsed);
+        }
+
+        // Verify LOCAL_PEERTOKEN + SecCodeCopyGuestWithAttributes against the live connecting peer (self).
+        NSString *selfReq = @"identifier \"helper_harness\"";
+        assert(USBVerifyPeerSocket(accepted, geteuid(), getpid(), getppid(), selfReq));
+        assert(!USBVerifyPeerSocket(accepted, geteuid(), getpid(), getppid(), @"identifier \"com.example.wrong\""));
+        assert(!USBVerifyPeerSocket(accepted, geteuid(), getpid() + 1, getppid(), selfReq));
+        assert(!USBVerifyPeerSocket(accepted, geteuid(), getpid(), getppid() + 1, selfReq));
+        assert(!USBVerifyPeerSocket(accepted, geteuid() + 1, getpid(), getppid(), selfReq));
+        assert(!USBVerifyPeerSocket(accepted, geteuid(), getpid(), getppid(), @"invalid requirement syntax ???"));
+        close(accepted);
+        close(cli);
+
+        // Fatal accept() error must break immediately on the first call.
+        int cli2 = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(cli2 >= 0);
+        assert(connect(cli2, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        atomic_store(&g_accept_calls, 0);
+        atomic_store(&g_accept_mode, 1);
+        int failed = USBAcceptFromListener(worker, srv, mock_accept_retry);
+        assert(failed < 0);
+        assert(atomic_load(&g_accept_calls) == 1);
+        close(cli2);
+        close(srv);
+        unlink(sockPath.fileSystemRepresentation);
+        rmdir(dir);
+    }
+
     return 0;
 } }
 """
@@ -814,12 +937,14 @@ class USBClientTests(unittest.TestCase):
                                     self.assertFalse(listener.exists())
                                     reply = {"return": True}
                                 else:
-                                    reply = {"return": outcome == "attach" and polls > 1}
+                                    reply = {"return": outcome in ("attach", "disconnect-not-found") and polls > 1}
                         elif command == "device_del":
                             self.assertEqual(args, {"id": "usb01"})
                             del_attempts += 1
                             if outcome == "gone":
                                 reply = {"error": {"desc": "Device already gone"}}
+                            elif outcome == "disconnect-not-found":
+                                reply = {"error": {"desc": "Device 'usb01' not found"}}
                             elif outcome == "reconcile-transient-errors" and del_attempts == 1:
                                 reply = {"error": {"desc": "Device 'usb01' is busy"}}
                             elif outcome == "post-attach-del-timeout" and del_attempts == 1:
@@ -862,7 +987,7 @@ class USBClientTests(unittest.TestCase):
             self.assertEqual(state["begun"], 1)
             self.assertGreaterEqual(state["listenerSendBuf"], 512 * 1024)
             self.assertGreaterEqual(state["listenerRecvBuf"], 512 * 1024)
-            self.assertEqual(state["deletions"], 0 if outcome in ("full", "add-error", "gone", "add-timeout-other") else 1)
+            self.assertEqual(state["deletions"], 0 if outcome in ("full", "add-error", "gone", "add-timeout-other", "disconnect-not-found") else 1)
             self.assertEqual(state["ended"], 0 if outcome == "stop" else 1)
             self.assertEqual(ports, [str(port) for port in expected_ports])
             self.assertEqual(commands.count("chardev-add"), 1)
@@ -893,7 +1018,7 @@ class USBClientTests(unittest.TestCase):
                 self.assertEqual(commands.count("device_del"), 1)
                 self.assertLess(commands.index("device_del"), commands.index("chardev-remove"))
                 self.assertGreater(polls, 0)
-            if outcome == "attach":
+            if outcome in ("attach", "disconnect-not-found"):
                 self.assertEqual(polls, 2)
                 self.assertEqual(state["error"], "")
             return state["error"], polls
@@ -967,6 +1092,33 @@ class USBClientTests(unittest.TestCase):
     def test_post_attach_device_del_timeout_defers_cleanup(self):
         error, _ = self.run_session("windows", 6, [8], outcome="post-attach-del-timeout")
         self.assertIn("cleanup", error.lower())
+
+    def test_disconnect_not_found_clears_session_and_ends_helper(self):
+        error, polls = self.run_session("windows", 6, [8], outcome="disconnect-not-found")
+        self.assertEqual(error, "")
+        self.assertEqual(polls, 2)
+
+    def test_helper_peer_auth_snapshot_and_qmp_ready_hardening(self):
+        helper = HELPER.read_text()
+        self.assertEqual(helper.count("#include <sys/un.h>"), 1)
+        self.assertIn("LOCAL_PEERTOKEN", helper)
+        self.assertIn("SecCodeCopyGuestWithAttributes(", helper)
+        self.assertIn("kSecGuestAttributeAudit", helper)
+        self.assertIn("USBMountSourceDevicePath(", helper)
+        self.assertNotIn("fcntl(listener,F_SETFL,O_NONBLOCK)", helper)
+        self.assertNotIn("fcntl(_socket,F_SETFL,O_NONBLOCK)", helper)
+
+        host_usb = (APP / "VIMHostUSB.m").read_text()
+        self.assertIn("USBMountSourceDevicePath(", host_usb)
+
+        session = (APP / "VIMSession.m").read_text()
+        self.assertIn("requestPreservedUSBStorageAccessWithDeadline:", session)
+        self.assertNotIn("VIMLibraryLocation.rootURL", session)
+        self.assertGreaterEqual(session.count("VIMLibraryLocation.configuredURLs"), 4)
+
+        qmp = (APP / "VIMQMPConnection.m").read_text()
+        connect_fn = qmp.split("- (NSError *)connectOnQueue", 1)[1].split("- (void)connectWithCompletion:", 1)[0]
+        self.assertIn("[self.lock lock];\n                self.ready=(error==nil&&!self.stopped&&self.descriptor>=0);\n                [self.lock unlock];", connect_fn)
 
 
 BOOT_CLIENT_PROBE = r"""

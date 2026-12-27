@@ -15,7 +15,7 @@
 #include <sys/stat.h>
 #include <sys/proc_info.h>
 #include <libproc.h>
-#include <sys/un.h>
+#include <bsm/libbsm.h>
 #include <poll.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -42,8 +42,60 @@ static id Property(io_registry_entry_t entry,CFStringRef key) {
     return CFBridgingRelease(IORegistryEntryCreateCFProperty(entry,key,NULL,0));
 }
 #import "VIMUSBPolicyProbe.h"
+static void USBSetNonBlocking(int fd) {
+    if(fd<0)return;
+    int flags=fcntl(fd,F_GETFL,0);
+    if(flags>=0)fcntl(fd,F_SETFL,flags|O_NONBLOCK);
+}
+
+static NSString *USBMountSourceDevicePath(const char *mntfromname) {
+    if(!mntfromname)return @"";
+    const char *at=strrchr(mntfromname,'@');
+    if(at&&strncmp(at+1,"/dev/",5)==0)return @(at+1);
+    return @(mntfromname);
+}
+
+static NSString *USBChildRequirementForClientRequirement(NSString *clientRequirement) {
+    if(![clientRequirement isKindOfClass:NSString.class]||!clientRequirement.length)return nil;
+    NSRegularExpression *regex=[NSRegularExpression regularExpressionWithPattern:@"identifier\\s+\"([^\"]+)\"" options:0 error:NULL];
+    NSTextCheckingResult *match=[regex firstMatchInString:clientRequirement options:0 range:NSMakeRange(0,clientRequirement.length)];
+    if(!match||match.numberOfRanges<2)return clientRequirement;
+    NSString *appID=[clientRequirement substringWithRange:[match rangeAtIndex:1]];
+    if(!appID.length)return clientRequirement;
+    NSString *expanded=[NSString stringWithFormat:@"(identifier \"%@.qemu\" or identifier \"qemu-system-x86_64\" or identifier \"%@\")",appID,appID];
+    return [clientRequirement stringByReplacingCharactersInRange:match.range withString:expanded];
+}
+
+static BOOL USBVerifyPeerSocket(int fd,uid_t expectedUID,pid_t expectedChildPID,pid_t expectedClientPID,NSString *requirement) {
+    if(fd<0||expectedChildPID<=0||expectedClientPID<=0||!requirement.length)return NO;
+    audit_token_t peerToken;
+    socklen_t peerTokenLen=sizeof(peerToken);
+    memset(&peerToken,0,sizeof(peerToken));
+    if(getsockopt(fd,SOL_LOCAL,LOCAL_PEERTOKEN,&peerToken,&peerTokenLen)!=0||peerTokenLen!=sizeof(peerToken))return NO;
+    if(audit_token_to_euid(peerToken)!=expectedUID||audit_token_to_pid(peerToken)!=expectedChildPID)return NO;
+    uid_t uid=0;gid_t gid=0;
+    if(getpeereid(fd,&uid,&gid)!=0||uid!=expectedUID)return NO;
+    struct proc_bsdinfo child;
+    if(proc_pidinfo(expectedChildPID,PROC_PIDTBSDINFO,0,&child,sizeof(child))!=sizeof(child)||
+       child.pbi_uid!=expectedUID||child.pbi_ppid!=(uint32_t)expectedClientPID)return NO;
+    SecCodeRef peerCode=NULL;SecRequirementRef policy=NULL;
+    NSData *tokenData=[NSData dataWithBytes:&peerToken length:sizeof(peerToken)];
+    NSDictionary *attributes=@{(__bridge NSString *)kSecGuestAttributeAudit:tokenData};
+    OSStatus status=SecCodeCopyGuestWithAttributes(NULL,(__bridge CFDictionaryRef)attributes,kSecCSDefaultFlags,&peerCode);
+    if(!status)status=SecRequirementCreateWithString((__bridge CFStringRef)requirement,kSecCSDefaultFlags,&policy);
+    if(!status)status=SecCodeCheckValidity(peerCode,kSecCSDefaultFlags,policy);
+    if(peerCode)CFRelease(peerCode);
+    if(policy)CFRelease(policy);
+    return status==errSecSuccess;
+}
+
 static BOOL NumberInRange(id value,uint64_t maximum) {
-    return [value isKindOfClass:NSNumber.class]&&[value longLongValue]>0&&[value unsignedLongLongValue]<=maximum;
+    if(![value isKindOfClass:NSNumber.class]||CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID())return NO;
+    NSNumber *number=(NSNumber *)value;
+    if(CFGetTypeID((__bridge CFTypeRef)number)!=CFNumberGetTypeID()||CFNumberIsFloatType((__bridge CFNumberRef)number))return NO;
+    if([number compare:@0]!=NSOrderedDescending)return NO;
+    uint64_t raw=number.unsignedLongLongValue;
+    return raw>0&&raw<=maximum&&[number isEqual:@(raw)];
 }
 static NSString *TrimmedString(id value) {
     if(![value isKindOfClass:NSString.class])return @"";
@@ -88,7 +140,7 @@ static NSDictionary *ResolveDevice(NSDictionary *identity,NSError **error) {
         // Independently refuse all mounted storage. The unprivileged app may
         // normally eject a selected disk, but root never unmounts or opens one.
         struct statfs *mounts=NULL;int count=getmntinfo_r_np(&mounts,MNT_NOWAIT);BOOL mounted=count<=0;
-        for(int i=0;i<count;i++)if([disks containsObject:@(mounts[i].f_mntfromname)])mounted=YES;
+        for(int i=0;i<count;i++)if([disks containsObject:USBMountSourceDevicePath(mounts[i].f_mntfromname)])mounted=YES;
         free(mounts);
         if(mounted){*error=VIMUSBErrorWithCode(VIMUSBErrorCodeMountedStorage,@"Eject this device’s disks on this Mac before connecting it to the virtual machine.");continue;}
         NSNumber *address=Property(device,CFSTR("USB Address"));
@@ -237,6 +289,26 @@ static void USBPollFDRemoved(int fd,void *userData) {
     pthread_mutex_unlock(&worker->_pollLock);
     [worker wakeEventLoop];
 }
+static int USBAcceptFromListener(VIMUSBWorker *worker,int listener,int (*acceptFn)(int,struct sockaddr *,socklen_t *)) {
+    // Bound accept without blocking the service or its invalidation handlers.
+    for(int ticks=0;ticks<300&&!atomic_load_explicit(&worker->_cancelledFlag,memory_order_acquire);ticks++) {
+        struct pollfd pending[2]={{listener,POLLIN,0},{worker->_wakeReadFD,(short)(worker->_wakeReadFD>=0?POLLIN:0),0}};
+        int available=poll(pending,worker->_wakeReadFD>=0?2:1,100);
+        if(available<0&&errno==EINTR)continue;
+        if(worker->_wakeReadFD>=0&&(pending[1].revents&POLLIN)) {
+            uint8_t drain[32];while(read(worker->_wakeReadFD,drain,sizeof(drain))>0){}
+            if(atomic_load_explicit(&worker->_cancelledFlag,memory_order_acquire))break;
+        }
+        if(available>0&&(pending[0].revents&POLLIN)) {
+            int accepted=acceptFn(listener,NULL,NULL);
+            if(accepted>=0)return accepted;
+            if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK||errno==ECONNABORTED)continue;
+            break;
+        }
+        if(available<0||pending[0].revents&(POLLHUP|POLLERR|POLLNVAL))break;
+    }
+    return -1;
+}
 @implementation VIMUSBWorker
 - (instancetype)init {
     if((self=[super init])) {
@@ -366,26 +438,13 @@ static void USBPollFDRemoved(int fd,void *userData) {
     // Darwin Unix sockets reject SO_ACCEPTCONN with ENOPROTOOPT, including on
     // a valid listener. A successful accept below proves passive/listening state
     // before any device capture. Keep it nonblocking even if the peer vanishes.
-    fcntl(listener,F_SETFL,O_NONBLOCK);
-    // Bound accept without blocking the service or its invalidation handlers.
-    for(int ticks=0;ticks<300&&!self.isCancelled;ticks++) {
-        struct pollfd pending[2]={{listener,POLLIN,0},{_wakeReadFD,(short)(_wakeReadFD>=0?POLLIN:0),0}};
-        int available=poll(pending,_wakeReadFD>=0?2:1,100);
-        if(available<0&&errno==EINTR)continue;
-        if(_wakeReadFD>=0&&(pending[1].revents&POLLIN)) {
-            uint8_t drain[32];while(read(_wakeReadFD,drain,sizeof(drain))>0){}
-            if(self.isCancelled)break;
-        }
-        if(available>0&&(pending[0].revents&POLLIN)){_socket=accept(listener,NULL,NULL);break;}
-        if(available<0||pending[0].revents&(POLLHUP|POLLERR|POLLNVAL))break;
-    }
+    USBSetNonBlocking(listener);
+    _socket=USBAcceptFromListener(self,listener,accept);
     if(_socket<0){failure=VIMUSBError(@"The virtual machine did not connect to its USB service. Try connecting the device again.");goto finished;}
-    uid_t uid;gid_t gid;pid_t peer=0;optionLength=sizeof(peer);struct proc_bsdinfo child;
-    if(getpeereid(_socket,&uid,&gid)||uid!=self.clientUID||getsockopt(_socket,SOL_LOCAL,LOCAL_PEERPID,&peer,&optionLength)||peer!=self.childPID||
-       proc_pidinfo(peer,PROC_PIDTBSDINFO,0,&child,sizeof(child))!=sizeof(child)||child.pbi_uid!=uid||child.pbi_ppid!=(uint32_t)self.clientPID) {
+    if(!USBVerifyPeerSocket(_socket,self.clientUID,self.childPID,self.clientPID,USBChildRequirementForClientRequirement(VIM_USB_CLIENT_REQUIREMENT))) {
         failure=VIMUSBError(@"The USB connection does not belong to this app’s virtual machine.");goto finished;
     }
-    int noSignal=1;setsockopt(_socket,SOL_SOCKET,SO_NOSIGPIPE,&noSignal,sizeof(noSignal));fcntl(_socket,F_SETFL,O_NONBLOCK);fcntl(_socket,F_SETFD,FD_CLOEXEC);
+    int noSignal=1;setsockopt(_socket,SOL_SOCKET,SO_NOSIGPIPE,&noSignal,sizeof(noSignal));USBSetNonBlocking(_socket);fcntl(_socket,F_SETFD,FD_CLOEXEC);
     USBConfigureSocketBuffers(_socket);
     device=ResolveDevice(self.identity,&failure);
     if(!device||self.isCancelled)goto finished;

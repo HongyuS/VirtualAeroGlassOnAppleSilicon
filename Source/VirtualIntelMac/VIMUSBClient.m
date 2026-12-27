@@ -899,12 +899,33 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
 - (void)disconnectDevice:(NSString *)identifier control:(VIMQMPConnection *)control completion:(void (^)(NSError *))completion {
     NSDictionary *session=self.sessions[identifier];
     if(!session){completion(VIMUSBError(VIMLocalized(@"usbclient.this-usb-connection-has-already-ended", @"This USB connection has already ended.")));return;}
-    self.retiringCharacters[identifier]=session[@"Character"];
+    NSString *character=session[@"Character"];
+    NSString *rootID=session[@"RootID"];
+    NSString *path=session[@"Path"];
+    self.retiringCharacters[identifier]=character;
     [control execute:@"device_del" arguments:@{@"id":identifier} completion:^(id result,NSError *error){
-        if(error){[self.retiringCharacters removeObjectForKey:identifier];completion(error);return;}
+        (void)result;
+        BOOL notFound=USBErrorMeansNotFound(error);
+        if(error&&!notFound){[self.retiringCharacters removeObjectForKey:identifier];completion(error);return;}
         id<VIMUSBHelperProtocol> proxy=[self.connection remoteObjectProxyWithErrorHandler:^(NSError *failure){}];
-        [proxy endSession:session[@"RootID"] reply:^{}];
-        [self.sessions removeObjectForKey:identifier];unlink([session[@"Path"] fileSystemRepresentation]);
+        if(rootID.length)[proxy endSession:rootID reply:^{}];
+        [self.sessions removeObjectForKey:identifier];
+        if(path.length)unlink(path.fileSystemRepresentation);
+        if(notFound) {
+            // QEMU already removed the device, so DEVICE_DELETED will not arrive;
+            // clean up any lingering chardev directly and complete without error
+            // so callers clear their attached-device menu state.
+            [self.retiringCharacters removeObjectForKey:identifier];
+            if(character.length&&!self.stopped) {
+                [control execute:@"chardev-remove" arguments:@{@"id":character} completion:^(id ignored,NSError *rmError){
+                    (void)ignored;
+                    if(!self.stopped&&rmError&&!USBErrorMeansNotFound(rmError))
+                        [self scheduleCleanupReconciliationForIdentifier:identifier character:character control:control];
+                    completion(nil);
+                }];
+                return;
+            }
+        }
         completion(nil);
     }];
 }

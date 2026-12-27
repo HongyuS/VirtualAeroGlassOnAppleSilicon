@@ -11,6 +11,12 @@
 #include <errno.h>
 
 static NSError *USBReleaseError(NSString *text) {return [NSError errorWithDomain:@"VirtualIntelMac.USB" code:1 userInfo:@{NSLocalizedDescriptionKey:text}];}
+static NSString *USBMountSourceDevicePath(const char *mntfromname) {
+    if(!mntfromname)return @"";
+    const char *at=strrchr(mntfromname,'@');
+    if(at&&strncmp(at+1,"/dev/",5)==0)return @(at+1);
+    return @(mntfromname);
+}
 static void USBRegistryChanged(void *context,io_iterator_t iterator) {
     (void)context;
     for(io_object_t device;(device=IOIteratorNext(iterator));IOObjectRelease(device)){}
@@ -96,7 +102,7 @@ NSDictionary *VIMHostUSBStorageInfo(NSDictionary *device,NSArray<NSURL *> *prote
     }IOObjectRelease(selected);
     struct statfs *mounts=NULL;int count=getmntinfo_r_np(&mounts,MNT_NOWAIT);
     NSMutableArray *mounted=[NSMutableArray new];BOOL protected=NO;
-    for(int i=0;i<count;i++)if([allMedia containsObject:@(mounts[i].f_mntfromname)]) {
+    for(int i=0;i<count;i++)if([allMedia containsObject:USBMountSourceDevicePath(mounts[i].f_mntfromname)]) {
         NSString *path=@(mounts[i].f_mntonname);[mounted addObject:path];
         if([path isEqual:@"/"])protected=YES;
         for(NSURL *URL in protectedURLs) {

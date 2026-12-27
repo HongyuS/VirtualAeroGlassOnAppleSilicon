@@ -55,8 +55,10 @@ static NSError *VIMQMPTransportError(NSString *message) {
 }
 - (NSError *)connectOnQueue {
     NSError *error=nil;
-    if (!self.ready) {
-        [self.lock lock]; BOOL stopped=self.stopped; [self.lock unlock];
+    [self.lock lock];
+    BOOL ready=self.ready,stopped=self.stopped;
+    [self.lock unlock];
+    if (!ready) {
         if (stopped) return VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-is-not-ready-for-commands", @"The virtual machine is not ready for commands."));
         struct sockaddr_un address={.sun_family=AF_UNIX};
         if (strlen(self.path.fileSystemRepresentation)>=sizeof(address.sun_path)) {
@@ -99,7 +101,9 @@ static NSError *VIMQMPTransportError(NSString *message) {
                         error=VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-sent-an-invalid-control-greeting", @"The virtual machine sent an invalid control greeting."));
                     if(!error)[self request:@"qmp_capabilities" arguments:@{} error:&error];
                 }
-                self.ready=error==nil;
+                [self.lock lock];
+                self.ready=(error==nil&&!self.stopped&&self.descriptor>=0);
+                [self.lock unlock];
             }
         }
     }
@@ -268,8 +272,10 @@ static NSError *VIMQMPTransportError(NSString *message) {
     completion:(void (^)(id,NSError *))completion {
     dispatch_async(self.queue, ^{
         NSError *error=nil;id result=nil;
-        if(!self.ready) {
-            [self.lock lock];BOOL stopped=self.stopped;[self.lock unlock];
+        [self.lock lock];
+        BOOL ready=self.ready,stopped=self.stopped;
+        [self.lock unlock];
+        if(!ready) {
             error=stopped?
                 VIMQMPError(VIMLocalized(@"qmpconnection.the-virtual-machine-is-not-ready-for-commands", @"The virtual machine is not ready for commands.")):
                 VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-virtual-machine-is-not-ready-for-commands", @"The virtual machine is not ready for commands."));

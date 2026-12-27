@@ -3266,7 +3266,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSArray<NSDictionary *> *requestedUSB=self.preservedUSBDevices;
         self.preservedUSBDevices=nil;
         NSArray<NSDictionary *> *hostDevices=VIMHostUSBDevices();
-        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+        NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+        [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
         for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
         if(self.machine.URL)[protected addObject:self.machine.URL];
         NSMutableDictionary<NSString *,NSMutableSet<NSString *> *> *occupied=VIMOccupiedUSBPortsFromArguments(self.task.arguments);
@@ -3594,7 +3595,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                         }];
                         return;
                     }
-                    NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+                    NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+                    [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
                     for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
                     if(ready.machine.URL)[protected addObject:ready.machine.URL];
                     [ready attachBootUSBDevices:bootList index:0 protected:protected completion:^{
@@ -3973,7 +3975,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self ensureUSBClient];
         [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *runError){
             if(runError){done(runError);return;}
-            NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+            NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+            [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
             for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
             NSError *error=nil;NSDictionary *storage=VIMHostUSBStorageInfo(selected,protected,&error);
             if(!storage||[storage[@"Protected"] boolValue]){done(error?:VIMSessionError(@"The selected USB device contains the app or a virtual Mac library."));return;}
@@ -6220,6 +6223,46 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [cur waitForPreservedUSBDevice:preserved deadline:deadline completion:completion];
     });
 }
+- (void)requestPreservedUSBStorageAccessWithDeadline:(NSTimeInterval)deadline
+                                          launchTask:(NSTask *)launchTask
+                                             attempt:(NSUInteger)attempt
+                                              device:(NSDictionary *)device
+                                           protected:(NSArray<NSURL *> *)protectedURLs
+                                               probe:(void (^)(void (^reply)(BOOL verifiedStorageAccess,NSError *error)))probe
+                                          completion:(void (^)(BOOL verifiedStorageAccess,NSError *error))completion {
+    if(!self.task||self.task!=launchTask||!self.task.running||self.shutdownRequested||self.forceResetRequested) {
+        completion(NO,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));
+        return;
+    }
+    __weak VIMSession *weakSelf=self;
+    probe(^(BOOL verifiedStorageAccess,NSError *error){
+        VIMSession *cur=weakSelf;
+        if(!cur||cur.task!=launchTask||!cur.task.running||cur.shutdownRequested||cur.forceResetRequested) {
+            completion(NO,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));
+            return;
+        }
+        if(!error&&verifiedStorageAccess){completion(YES,nil);return;}
+        BOOL privacyDenied=(error&&[error.domain isEqual:@"VirtualIntelMac.USB"]&&
+            ((uint32_t)error.code==(uint32_t)kIOReturnNotPermitted||(uint32_t)error.code==(uint32_t)kIOReturnNotPrivileged));
+        if(privacyDenied){completion(NO,error);return;}
+        NSError *infoError=nil;
+        NSDictionary *info=VIMHostUSBStorageInfo(device,protectedURLs,&infoError);
+        if(info&&[info[@"Protected"] boolValue]){completion(NO,error?:infoError);return;}
+        NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+        if(now>=deadline){completion(NO,error);return;}
+        int64_t delayMs=(int64_t)MIN((NSUInteger)350,(NSUInteger)(150+attempt*100));
+        NSTimeInterval remainingMs=(deadline-now)*1000.0;
+        if(remainingMs<(double)delayMs)delayMs=MAX((int64_t)50,(int64_t)remainingMs);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delayMs*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+            VIMSession *retry=weakSelf;
+            if(!retry||retry.task!=launchTask||!retry.task.running||retry.shutdownRequested||retry.forceResetRequested) {
+                completion(NO,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));
+                return;
+            }
+            [retry requestPreservedUSBStorageAccessWithDeadline:deadline launchTask:launchTask attempt:attempt+1 device:device protected:protectedURLs probe:probe completion:completion];
+        });
+    });
+}
 - (void)attachBootUSBDevices:(NSArray<NSDictionary *> *)bootList
                        index:(NSUInteger)index
                    protected:(NSArray *)protected
@@ -6259,7 +6302,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 return VIMHostUSBStorageInfo(checked,protected,err);
             },
             ^(void (^reply)(BOOL verifiedStorageAccess,NSError *error)){
-                VIMHostRequestUSBStorageAccessWithResult(checked,protected,reply);
+                VIMSession *session=weakSelf;
+                if(!session){reply(NO,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+                NSTimeInterval accessDeadline=NSProcessInfo.processInfo.systemUptime+2.5;
+                [session requestPreservedUSBStorageAccessWithDeadline:accessDeadline launchTask:launchTask attempt:0 device:checked protected:protected probe:^(void (^probeReply)(BOOL,NSError *)){
+                    VIMHostRequestUSBStorageAccessWithResult(checked,protected,probeReply);
+                } completion:reply];
             },
             ^(void (^reply)(NSError *error)){
                 VIMHostReleaseUSBDisks(checked,protected,NO,reply);
@@ -6560,7 +6608,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.usbClient disconnectDevice:identifier control:self.control completion:^(NSError *error){
             weakSelf.usbOperationPending=NO;
             if(error)VIMPresentError(error,weakSelf.window);
-            else {[weakSelf.usbAttached removeObjectForKey:identifier];[weakSelf.usbAttachedDevices removeObjectForKey:identifier];}
+            else {[weakSelf.usbAttached removeObjectForKey:identifier];[weakSelf.usbAttachedDevices removeObjectForKey:identifier];[weakSelf refreshUSBToolbar:nil];}
         }];
         return;
     }
@@ -6572,7 +6620,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.usbOperationPending=NO;
         if(runError){VIMPresentError(runError,session.window);return;}
         if(!session.task.running)return;
-        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+        NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+        [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
         for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
         NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
         if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Aero Glass, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first.")),session.window);return;}
