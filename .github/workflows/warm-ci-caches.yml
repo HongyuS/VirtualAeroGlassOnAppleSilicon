@@ -28,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: 'macOS runner image whose GPU & vTPM caches should be warmed'
+        description: 'macOS runner image whose GPU, vTPM & USB caches should be warmed'
         type: choice
         options:
           - xcode-27
@@ -229,7 +229,7 @@ jobs:
           }
 
   warm-macos-caches:
-    name: Warm macOS GPU & vTPM Caches
+    name: Warm macOS GPU, vTPM & USB Caches
     runs-on: ${{ inputs.macos_runner || 'xcode-27' }}
     steps:
       - name: Checkout repository
@@ -240,7 +240,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Compute host GPU & vTPM cache keys
+      - name: Compute host GPU, vTPM & USB cache keys
         id: cache-keys
         env:
           RUNNER_LABEL: ${{ inputs.macos_runner || 'xcode-27' }}
@@ -298,16 +298,16 @@ jobs:
         if: steps.gpu-cache.outputs.cache-hit != 'true' || steps.vtpm-cache.outputs.cache-hit != 'true' || steps.usb-cache.outputs.cache-hit != 'true'
         run: |
           BREW_PKGS=(pkg-config)
+          if [ "${{ steps.gpu-cache.outputs.cache-hit }}" != "true" ] || [ "${{ steps.usb-cache.outputs.cache-hit }}" != "true" ]; then
+            BREW_PKGS+=(meson ninja)
+          fi
           if [ "${{ steps.gpu-cache.outputs.cache-hit }}" != "true" ]; then
-            BREW_PKGS+=(meson ninja llvm@15)
+            BREW_PKGS+=(llvm@15)
           fi
           if [ "${{ steps.vtpm-cache.outputs.cache-hit }}" != "true" ]; then
             BREW_PKGS+=(autoconf automake libtool openssl@3 json-glib libtasn1 glib)
           fi
-          if [ "${{ steps.usb-cache.outputs.cache-hit }}" != "true" ]; then
-            BREW_PKGS+=(meson ninja glib)
-          fi
-          echo "Installing Homebrew packages for cache warming: ${BREW_PKGS[*]}"
+          echo "Installing Homebrew packages for cache warming (gpu-hit=${{ steps.gpu-cache.outputs.cache-hit || 'false' }}, vtpm-hit=${{ steps.vtpm-cache.outputs.cache-hit || 'false' }}, usb-hit=${{ steps.usb-cache.outputs.cache-hit || 'false' }}): ${BREW_PKGS[*]}"
           brew install "${BREW_PKGS[@]}"
 
       - name: Provision KosmicKrisp Vulkan ICD from LunarG Vulkan SDK (on cache miss)

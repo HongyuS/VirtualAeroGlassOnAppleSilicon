@@ -1995,6 +1995,135 @@ int main(int argc, const char *argv[]) {
             self.assertTrue(conn3_completed, msg="COM2 silence test did not complete post-stop restart connection")
             self.assertEqual([m.get("type") for m in reconnect_probes], ["query-status"])
 
+    def test_com2_late_connect_recovers_via_hello_beacon_and_enables_reconnect_probe(self):
+        probe_src = r'''
+#import <Foundation/Foundation.h>
+#import "VIMWindowsGuestAgent.h"
+
+#define EXPECT(cond, msg) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL: %s\n", (msg)); return 1; } \
+} while (0)
+
+static BOOL spinUntil(NSTimeInterval timeoutSec, BOOL (^pred)(void)) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
+    while (!pred() && [deadline timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+    return pred();
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        if (argc < 2) return 2;
+        NSString *sockPath = [NSString stringWithUTF8String:argv[1]];
+        VIMWindowsGuestAgent *agent = [VIMWindowsGuestAgent new];
+        __block int statusChanges = 0;
+        agent.statusDidChange = ^{
+            statusChanges++;
+        };
+        NSError *err = nil;
+        EXPECT([agent startWithSocketPath:sockPath error:&err], "startWithSocketPath succeeds");
+        EXPECT(!agent.isConnected, "late connect starts disconnected before hello beacon");
+
+        // 1. After missing the initial hello, a subsequent guest hello beacon connects the agent.
+        EXPECT(spinUntil(6.0, ^BOOL { return agent.isConnected; }), "subsequent hello beacon connects agent");
+        EXPECT([agent.guestOS isEqualToString:@"Windows 11"], "hello beacon populates guestOS");
+        EXPECT([agent.agentVersion isEqualToString:@"3.0.0"], "hello beacon populates agentVersion");
+        EXPECT(statusChanges >= 1, "hello beacon fires statusDidChange");
+
+        // 2. Once connected via hello beacon, socket drop enables normal reconnect query-status probing.
+        EXPECT(spinUntil(5.0, ^BOOL { return !agent.isConnected; }), "socket drop marks agent disconnected");
+        EXPECT(spinUntil(6.0, ^BOOL { return agent.isConnected && agent.guestIPAddresses.count == 1; }),
+               "reconnect query-status probe recovers connected state and guest IPs");
+        EXPECT([agent.guestIPAddresses.firstObject isEqualToString:@"10.0.2.15"], "reconnect status updates guestIPAddresses");
+        [agent stop];
+        return 0;
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="vag-test-com2-beacon-", dir="/tmp") as td:
+            root = Path(td)
+            src = root / "com2_beacon_probe.m"
+            bin_path = root / "com2_beacon_probe"
+            sock_path = root / "com2.sock"
+            src.write_text(probe_src)
+            subprocess.run(
+                (
+                    "xcrun", "clang", "-fobjc-arc",
+                    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                    "-I", str(VIM_DIR),
+                    str(src),
+                    str(VIM_DIR / "VIMWindowsGuestAgent.m"),
+                    "-framework", "Cocoa",
+                    "-o", str(bin_path),
+                ),
+                check=True,
+            )
+
+            server_err: list[str] = []
+            reconnect_probes: list[dict] = []
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(10.0)
+
+            def assert_no_host_bytes(conn: socket.socket, duration: float, label: str) -> None:
+                deadline = time.monotonic() + duration
+                while time.monotonic() < deadline:
+                    rem = max(0.05, deadline - time.monotonic())
+                    conn.settimeout(rem)
+                    try:
+                        data = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if data:
+                        raise AssertionError(f"Unexpected unsolicited COM2 bytes during {label}: {data!r}")
+                    raise AssertionError(f"Host unexpectedly closed COM2 during {label}")
+
+            def serve():
+                try:
+                    # Connection 1: host connects late after missing the guest's initial hello.
+                    # Host must stay silent until a subsequent periodic hello beacon arrives,
+                    # after which we drop the socket to verify normal reconnect probing.
+                    conn1, _ = srv.accept()
+                    with conn1:
+                        assert_no_host_bytes(conn1, 2.3, "late-connect pre-beacon silence")
+                        beacon = {"type": "hello", "os": "Windows 11", "agentVersion": "3.0.0"}
+                        conn1.sendall((json.dumps(beacon) + "\n").encode("utf-8"))
+                        time.sleep(0.15)
+                    # Connection 2: after hello beacon set hasSeenResidentAgent, reconnect MUST probe query-status.
+                    conn2, _ = srv.accept()
+                    with conn2:
+                        conn2.settimeout(5.0)
+                        buf = bytearray()
+                        while b"\n" not in buf:
+                            chunk = conn2.recv(4096)
+                            if not chunk:
+                                raise AssertionError("Host closed reconnect socket before sending query-status")
+                            buf.extend(chunk)
+                        line, _, _ = buf.partition(b"\n")
+                        msg = json.loads(line.decode("utf-8"))
+                        reconnect_probes.append(msg)
+                        if msg.get("type") != "query-status":
+                            raise AssertionError(f"Expected query-status probe on reconnect, got {msg}")
+                        conn2.sendall((json.dumps({"type": "status", "ips": ["10.0.2.15"]}) + "\n").encode("utf-8"))
+                        conn2.settimeout(5.0)
+                        while conn2.recv(4096):
+                            pass
+                except Exception as exc:
+                    server_err.append(str(exc))
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            res = subprocess.run((str(bin_path), str(sock_path)), capture_output=True, text=True, timeout=20.0)
+            t.join(timeout=10.0)
+            self.assertFalse(t.is_alive(), msg="COM2 beacon server thread did not terminate")
+            self.assertEqual(server_err, [], msg=f"COM2 beacon server errors: {server_err}")
+            self.assertEqual(res.returncode, 0, msg=f"com2_beacon_probe failed: {res.stderr}")
+            self.assertEqual([m.get("type") for m in reconnect_probes], ["query-status"])
+
     @unittest.skipUnless(QEMU_BIN.exists(), "Prebuilt QEMU binary not present")
     def test_qemu_qmp_display_globals_vgamem32_and_pci_hole64(self):
         with tempfile.TemporaryDirectory(prefix="vag-test-hypervisor-compat-disp-", dir="/tmp") as td:
@@ -2806,7 +2935,7 @@ int main(int argc, const char *argv[]) {
         self.assertEqual(warm_on["push"]["branches"], ["main"])
         self.assertTrue(warm_on["push"]["paths"], "warm-ci-caches push trigger must scope to cache-key input paths")
 
-        # 2. Split GPU vs vTPM cache paths & keys are identical across all 3 workflows and strictly disjoint.
+        # 2. Split GPU, vTPM, and USB cache paths & keys are identical across all 3 workflows and strictly disjoint.
         def step_by_id(steps: list[dict], sid: str) -> tuple[int, dict]:
             for idx, st in enumerate(steps):
                 if st.get("id") == sid:
@@ -2821,6 +2950,7 @@ int main(int argc, const char *argv[]) {
 
         gpu_paths_set = []
         vtpm_paths_set = []
+        usb_paths_set = []
         for wf_name, steps in (
             ("pr-build.yml", pr_doc["jobs"]["macos-host-runtime-tests"]["steps"]),
             ("build-release.yml", rel_doc["jobs"]["macos-host-runtime-tests"]["steps"]),
@@ -2830,36 +2960,56 @@ int main(int argc, const char *argv[]) {
             self.assertIn("Source/scripts/ci-cache-keys.py", key_step["run"])
             gpu_idx, gpu_step = step_by_id(steps, "gpu-cache")
             vtpm_idx, vtpm_step = step_by_id(steps, "vtpm-cache")
+            usb_idx, usb_step = step_by_id(steps, "usb-cache")
             self.assertLess(key_idx, gpu_idx)
             self.assertLess(key_idx, vtpm_idx)
+            self.assertLess(key_idx, usb_idx)
             self.assertEqual(gpu_step["with"]["key"], "${{ steps.cache-keys.outputs.gpu_key }}")
             self.assertEqual(vtpm_step["with"]["key"], "${{ steps.cache-keys.outputs.vtpm_key }}")
+            self.assertEqual(usb_step["with"]["key"], "${{ steps.cache-keys.outputs.usb_key }}")
             g_paths = [ln.strip() for ln in str(gpu_step["with"]["path"]).splitlines() if ln.strip()]
             v_paths = [ln.strip() for ln in str(vtpm_step["with"]["path"]).splitlines() if ln.strip()]
+            u_paths = [ln.strip() for ln in str(usb_step["with"]["path"]).splitlines() if ln.strip()]
             self.assertFalse(set(g_paths) & set(v_paths), f"Overlapping GPU/vTPM cache paths in {wf_name}")
+            self.assertFalse(set(g_paths) & set(u_paths), f"Overlapping GPU/USB cache paths in {wf_name}")
+            self.assertFalse(set(v_paths) & set(u_paths), f"Overlapping vTPM/USB cache paths in {wf_name}")
             self.assertNotIn("Source/Build/GPU-arm64", g_paths, "GPU cache must not overlap whole GPU-arm64 dir with swtpm")
             self.assertIn("Source/Build/GPU-arm64/libexec/virgl_render_server", g_paths)
             self.assertEqual(v_paths, ["Source/Build/GPU-arm64/libexec/swtpm"])
+            self.assertEqual(
+                u_paths,
+                ["Source/Build/USBDeps-arm64/arm64", "Source/Build/USBDeps-arm64/.usb-inputs-sha256"],
+            )
             gpu_paths_set.append(g_paths)
             vtpm_paths_set.append(v_paths)
+            usb_paths_set.append(u_paths)
 
             # Cache restore strictly precedes Homebrew install.
             brew_idx, brew_step = step_by_name_prefix(steps, "Install Homebrew dependencies")
             self.assertGreater(brew_idx, gpu_idx, f"brew install must follow gpu-cache in {wf_name}")
             self.assertGreater(brew_idx, vtpm_idx, f"brew install must follow vtpm-cache in {wf_name}")
+            self.assertGreater(brew_idx, usb_idx, f"brew install must follow usb-cache in {wf_name}")
             self.assertIn("llvm@15", brew_step["run"])
             self.assertIn("steps.gpu-cache.outputs.cache-hit", brew_step["run"])
             self.assertIn("steps.vtpm-cache.outputs.cache-hit", brew_step["run"])
+            self.assertIn("steps.usb-cache.outputs.cache-hit", brew_step["run"])
             if wf_name != "warm-ci-caches.yml":
                 # Runtime deps of swtpm must stay unconditional when packaging macos-runtime.tar.gz.
                 self.assertIn("openssl@3 json-glib", brew_step["run"])
+                # Static libusb is built from vendored sources; Homebrew libusb must not be installed.
+                self.assertNotIn("libusb", brew_step["run"])
                 _, test_step = step_by_name_prefix(steps, "Run host unit")
                 self.assertIn("Source/scripts/run-host-unit-tests.py", test_step["run"])
+                _, stage_step = step_by_name_prefix(steps, "Package hermetic macOS host runtime archive")
+                self.assertIn("Missing static USB dependencies directory", stage_step["run"])
+                self.assertIn("Missing static USB dependencies stamp", stage_step["run"])
 
         self.assertEqual(gpu_paths_set[0], gpu_paths_set[1])
         self.assertEqual(gpu_paths_set[0], gpu_paths_set[2])
         self.assertEqual(vtpm_paths_set[0], vtpm_paths_set[1])
         self.assertEqual(vtpm_paths_set[0], vtpm_paths_set[2])
+        self.assertEqual(usb_paths_set[0], usb_paths_set[1])
+        self.assertEqual(usb_paths_set[0], usb_paths_set[2])
 
         # 3. Windows cache keys shared across all 3 workflows via ci-cache-keys.py.
         for wf_name, win_job in (
@@ -2894,7 +3044,7 @@ int main(int argc, const char *argv[]) {
             if name.startswith(("Select compatible Xcode", "Install Homebrew", "Build host ")):
                 self.assertIn("cache-hit != 'true'", str(st.get("if", "")))
 
-        # 5. Parallel unittest runner includes all 14 host suites and every file exists.
+        # 5. Parallel unittest runner includes all 15 host suites and every file exists.
         runner_path = REPO_ROOT / "Source/scripts/run-host-unit-tests.py"
         spec_r = importlib.util.spec_from_file_location("run_host_unit_tests", runner_path)
         assert spec_r and spec_r.loader
@@ -2965,19 +3115,41 @@ int main(int argc, const char *argv[]) {
             self.assertEqual(qemu_keys["vtpm_key"], base_keys["vtpm_key"])
             self.assertEqual(qemu_keys["usb_key"], base_keys["usb_key"])
 
-            # Editing build_vtpm() must bust ONLY vtpm_key, leaving gpu_key warm.
+            # Editing build_vtpm() must bust ONLY vtpm_key, leaving gpu_key and usb_key warm.
             self.assertIn("'--without-selinux',", orig_rt)
             rt.write_text(orig_rt.replace("'--without-selinux',", "'--without-selinux',\n                '--disable-docs',", 1), encoding="utf-8")
             vtpm_keys = ck_mod.compute_cache_keys(root, "xcode-27")
             self.assertEqual(vtpm_keys["gpu_key"], base_keys["gpu_key"])
             self.assertNotEqual(vtpm_keys["vtpm_key"], base_keys["vtpm_key"])
+            self.assertEqual(vtpm_keys["usb_key"], base_keys["usb_key"])
 
-            # Editing build_angle() must bust ONLY gpu_key, leaving vtpm_key warm.
+            # Editing build_angle() must bust ONLY gpu_key, leaving vtpm_key and usb_key warm.
             self.assertIn("'ARCHS=arm64',", orig_rt)
             rt.write_text(orig_rt.replace("'ARCHS=arm64',", "'ARCHS=arm64',\n        'DEBUG_INFORMATION_FORMAT=dwarf',", 1), encoding="utf-8")
             gpu_keys = ck_mod.compute_cache_keys(root, "xcode-27")
             self.assertNotEqual(gpu_keys["gpu_key"], base_keys["gpu_key"])
             self.assertEqual(gpu_keys["vtpm_key"], base_keys["vtpm_key"])
+            self.assertEqual(gpu_keys["usb_key"], base_keys["usb_key"])
+
+            # Editing build_usb_deps.py or usbredir sources must bust ONLY usb_key, leaving gpu_key and vtpm_key warm.
+            rt.write_text(orig_rt, encoding="utf-8")
+            usb_script_path = root / "Source/scripts/build_usb_deps.py"
+            orig_usb_script = usb_script_path.read_text(encoding="utf-8")
+            usb_script_path.write_text(orig_usb_script + "\n# cache-key-isolation-test\n", encoding="utf-8")
+            usb_script_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertEqual(usb_script_keys["gpu_key"], base_keys["gpu_key"])
+            self.assertEqual(usb_script_keys["vtpm_key"], base_keys["vtpm_key"])
+            self.assertNotEqual(usb_script_keys["usb_key"], base_keys["usb_key"])
+            usb_script_path.write_text(orig_usb_script, encoding="utf-8")
+
+            usbredir_file = root / "Source/vendor/usbredir/meson.build"
+            orig_usbredir = usbredir_file.read_text(encoding="utf-8")
+            usbredir_file.write_text(orig_usbredir + "\n# cache-key-isolation-test\n", encoding="utf-8")
+            usbredir_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertEqual(usbredir_keys["gpu_key"], base_keys["gpu_key"])
+            self.assertEqual(usbredir_keys["vtpm_key"], base_keys["vtpm_key"])
+            self.assertNotEqual(usbredir_keys["usb_key"], base_keys["usb_key"])
+            usbredir_file.write_text(orig_usbredir, encoding="utf-8")
 
             # Renaming a tracked function must fail closed to full-file hash (busting gpu_key).
             rt.write_text(orig_rt.replace("def build_angle(", "def build_angle_v2(", 1), encoding="utf-8")
