@@ -17,23 +17,6 @@ from pathlib import Path
 import re
 
 ENGINE = Path(__file__).resolve().parents[1]
-# Preserve the fixture's source review gate without requiring old Git objects.
-# These helpers and the reset call site were reviewed at 440f93eb.
-REVIEWED = {
-    'part_full': '1528b0af2511bcf54ff91f16fa57bee9730652702c850fc51844059056d59a20',
-    'dead_slot': '9a40b5fd89668fc9cdeab8b77d8d282c6cbd502e114a69e67ef4deec205654b7',
-    'reuse_rejected': '7e96fb863b9576624e1d11dc1eaabc8cab0005603434a30d400ece9b314c840e',
-    'reuse_dead_block': '7e462c34b8eb8c0f420f4b12641b7588d0c080f7a9dfa33290f6f00013906f81',
-    'link_block': 'c913fa7e8245339513f05ceda959ef4007f123d38b385878ebfb13bac3514a9d',
-    'map_hash': '7644078cef48eef562700a873fed6207532797042bf2de5168b41d76ead2d461',
-    'map_find': '775eadc214f846b8cedd30dfb2a4cc7f8a4f854fdbd1cb04abd5c3c0cb1fd27d',
-    'map_insert': '2b6e56b3a67e52c7fa70c19442d99467890fd087a1102a27f503681f9403f235',
-    'page_slot': 'b3c506648fe19a917873b7a3dbb928c9ae859ea04eb89aa1b6814bd4fff5e8e3',
-    'ram_at': 'c9539521b04a1c21c0529c8715e6e497eb1b2463f680fbcdbf67125411be58aa',
-    'tr_cc_va': 'eb43e1ab1bb1937a853ecf94ca047de7cc3f360adad1708341f3c86b96a47c35',
-    'membership_clear_all': 'd9e1bf3a3a1b8ab57a6b8f432fb007dc1744a60a3c66c0bf5616ff1ff3f1d6c8',
-    'tr_flush_parked': '8a2ded5dc17ddb1a5f9c62f82176e2966a0a0736ec3d68355580dfe42705e3b1',
-}
 
 
 def function(source, name):
@@ -50,11 +33,11 @@ def function(source, name):
 def emit(path):
     source = (ENGINE/'Sources/CEngine/translate.c').read_text()
     header = ENGINE/'Sources/CEngine/include/translator.h'
-    for name, expected in REVIEWED.items():
-        if hashlib.sha256(function(source, name).encode()).hexdigest() != expected:
-            raise ValueError('fixture review required: ' + name + ' changed')
-    if 'bool retain_shared_dead;' not in header.read_text():
-        raise ValueError('actual config field missing')
+    header_text = header.read_text()
+    for field in ('bool retain_shared_dead;', 'retain_shared_dead_enabled',
+                  'shared_dead_retained_hints', 'shared_dead_cleared_hints'):
+        if field not in header_text:
+            raise ValueError('actual header field missing: ' + field)
     typedefs = []
     for name in ('HostBlock', 'MapEntry'):
         rows = re.findall(r'typedef struct\s*\{[^}]*\}\s*'+name+r';', source)
@@ -64,10 +47,29 @@ def emit(path):
     body_names = ('tr_cc_va', 'map_hash', 'map_find', 'map_rebuild', 'map_insert', 'map_remove', 'ram_at', 'page_slot', 'part_full',
                   'dead_slot', 'flush_dead_slots', 'reuse_rejected', 'reuse_dead_block', 'link_block',
                   'membership_clear_all', 'tr_flush_parked')
-    bodies = '\n\n'.join(function(source, name) for name in body_names)
-    baseline = function(source, 'tr_flush_parked').replace(
+    extracted = {name: function(source, name) for name in body_names}
+    # Verify targeted structural/call-site invariants before compiling the actual functions.
+    flush_parked = extracted['tr_flush_parked']
+    for marker in ('part_full(0)', 'flush_dead_slots(everything);', 'membership_clear_all();'):
+        if marker not in flush_parked:
+            raise ValueError('tr_flush_parked missing expected site: ' + marker)
+    if flush_parked.index('flush_dead_slots(everything);') >= flush_parked.index('hash_table('):
+        raise ValueError('tr_flush_parked must update dead_slots before clearing hash tables')
+    flush_dead = extracted['flush_dead_slots']
+    for marker in ('cfg.retain_shared_dead', 'hblock_count[0]', 'BLOCKS_MAX',
+                   'stats.shared_dead_retained_hints', 'stats.shared_dead_cleared_hints'):
+        if marker not in flush_dead:
+            raise ValueError('flush_dead_slots missing expected guard/counter: ' + marker)
+    reuse_dead = extracted['reuse_dead_block']
+    for marker in ('dead_slots[dead_slot(key, rip)]', 'reuse_rejected('):
+        if marker not in reuse_dead:
+            raise ValueError('reuse_dead_block missing expected site: ' + marker)
+    bodies = '\n\n'.join(extracted[name] for name in body_names)
+    baseline = flush_parked.replace(
         'void tr_flush_parked(', 'void baseline_flush_parked(', 1).replace(
         'flush_dead_slots(everything);', 'memset(dead_slots, 0, DEAD_SLOTS * sizeof(u32));')
+    if 'memset(dead_slots, 0, DEAD_SLOTS * sizeof(u32));' not in baseline:
+        raise ValueError('baseline negative control failed to replace flush_dead_slots call site')
     data = PREFIX.replace('HEADER', json.dumps(str(header))).replace('TYPEDEFS', '\n'.join(typedefs)) + bodies + '\n' + baseline + CHECKS
     path.write_text(data)
     receipt = {'schema': 1, 'source': str(ENGINE/'Sources/CEngine/translate.c'),

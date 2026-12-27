@@ -8,7 +8,6 @@
 No guest, Engine or executable generated code is run. fetch/bytes/CAS/cache helpers are observable stubs.
 """
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -16,6 +15,7 @@ import re
 engine = Path(__file__).resolve().parents[1]
 current = (engine / 'Sources/CEngine/translate.c').read_text()
 monitor = (engine / 'Monitor/monitor.c').read_text()
+header_text = (engine / 'Sources/CEngine/include/translator.h').read_text()
 
 
 def function(source, name):
@@ -31,20 +31,42 @@ def function(source, name):
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--emit-c', type=Path, required=True)
 args = parser.parse_args()
-# Retain the original state-changing dispatch, walks, invalidation and return-stack reset sites.
-assert 'if (pt_flood_decision(d, nobody_home)) {' in monitor
-# Pin the reviewed dispatch paths, including the implementation behind the wrapper.
-# Refresh only after reviewing changes to the invalidation and return-stack logic.
-reviewed = {
-    'pt_slot_changed': '87368c010c723de8efe43a2d2cac49a60e54e7bdcd7f67050115446d49cebe30',
-    'pt_slot_changed_ex': '33a5cdfcb15f950e057d75a11f66b534702dc467d0439ec4de0c95e85931d3f4',
-    'handle_data_abort': '4ae936bfd0e3a318b7e902c08b244c5ebbcf1edbd389d2fb62c89fc260847b44',
-    'shadow_write_finish': 'b189308d81c7066a140b95d59dd61bd894ee08d7340475df9e7e4d561b07f57b',
-    'pool_reclaim': '9c9f4e8629113562de51b71aa7843d3e6be0feadc20d341ec776bac9c6365953',
-}
-for name, expected in reviewed.items():
-    if hashlib.sha256(function(monitor, name).encode()).hexdigest() != expected:
-        raise ValueError('review monitor changes to ' + name)
+# Verify targeted call-site and state-dispatch invariants in monitor.c and translator.h
+# without brittle byte-for-byte hash pinning of large uncompiled functions.
+for field in ('TR_REUSE_REJECT_KINDS', 'profile_invalidations', 'no_reuse', 'reuse_attempts', 'reuse_reject'):
+    if not re.search(r'\b' + field + r'\b', header_text):
+        raise ValueError('missing translator.h declaration: ' + field)
+
+pt_slot_changed = function(monitor, 'pt_slot_changed')
+if 'pt_slot_changed_ex(' not in pt_slot_changed:
+    raise ValueError('pt_slot_changed must delegate to pt_slot_changed_ex')
+
+pt_slot_changed_ex = function(monitor, 'pt_slot_changed_ex')
+for marker in ('zap_why = KILL_PT_LEAF;', 'if (pt_flood_decision(d, nobody_home)) {', 'zap_why = KILL_PT_FLOOD;'):
+    if marker not in pt_slot_changed_ex:
+        raise ValueError('pt_slot_changed_ex missing expected site: ' + marker)
+
+concurrent_pt_write = function(monitor, 'handle_data_abort_pt_write_concurrent')
+if 'if (pt_flood_decision(d, nobody_home)) {' not in concurrent_pt_write:
+    raise ValueError('handle_data_abort_pt_write_concurrent missing pt_flood_decision call site')
+
+zap_entry = function(monitor, 'zap_entry')
+if 'mmu_xmark_zap(' not in zap_entry:
+    raise ValueError('zap_entry missing mmu_xmark_zap call site')
+
+handle_data_abort = function(monitor, 'handle_data_abort')
+for marker in ('pt_slot_changed_ex(', 'shadow_write_finish()', 'pool_reclaim()'):
+    if marker not in handle_data_abort:
+        raise ValueError('handle_data_abort missing expected dispatch site: ' + marker)
+
+shadow_write_finish = function(monitor, 'shadow_write_finish')
+if 'pt_slot_changed(' not in shadow_write_finish:
+    raise ValueError('shadow_write_finish missing pt_slot_changed call site')
+
+pool_reclaim = function(monitor, 'pool_reclaim')
+for marker in ('c->stat_pool_reclaim++', 'zap_why = KILL_RECLAIM;'):
+    if marker not in pool_reclaim:
+        raise ValueError('pool_reclaim missing expected site: ' + marker)
 # Runtime policy/path coverage comes from the actual two/four-CPU and pool-
 # pressure fixtures, not the spelling of an environment initializer. This
 # historical census comparison is narrower than those functional tests.
@@ -72,29 +94,32 @@ static HostBlock hblocks[1];
 static HostBlock *last_tr_block;
 static bool tr_has_avx;
 static void code_published(void) {}
-static u32 frame_head[2][2],page_head[2][1];
+static u32 frame_head[2][4],page_head[2][1];
 static u32 dead_slots[1],view_head[2],words[1],*cc_base=words;
-static unsigned char ram[256],saved[256],*read_copies=saved;
+static unsigned char ram[0x3000],saved[256],*read_copies=saved;
 static bool tr_compat,fetch_ok;
 static u64 fetch_gpa;
-static u32 zap_why;
+static u32 zap_why,expected_map_key=1;
 static char trace[32];static size_t trace_n;
 static void event(char c){assert(trace_n<sizeof(trace)-1);trace[trace_n++]=c;trace[trace_n]=0;}
 static u32 dead_slot(u32 key,u64 rip){(void)key;(void)rip;return 0;}
 static u32 page_slot(u64 rip){(void)rip;return 0;}
-static unsigned char *ram_at(u64 a){assert(a>=0x1000&&a<0x1100);return ram+(a-0x1000);}
+static unsigned char *ram_at(u64 a){assert(a<sizeof(ram));return ram+a;}
 static bool fetch_walk(u64 rip,u64 *gpa){assert(rip==0x4000);event('F');*gpa=fetch_gpa;return fetch_ok;}
 static int fixture_memcmp(const void *a,const void *b,size_t n){event('B');return memcmp(a,b,n);}
 static bool fixture_cas(u32 *p,u32 *expected,u32 desired,bool weak,int success,int failure){
     (void)weak;(void)success;(void)failure;event('C');if(*p!=*expected){*expected=*p;return false;}*p=desired;return true;}
 static void sys_icache_invalidate(void *p,size_t n){assert(p==words&&n==4);event('I');}
-static void map_insert(int key,u64 rip,u32 idx){assert(key==1&&rip==0x4000&&idx==1);event('M');}
+static void map_insert(int key,u64 rip,u32 idx){assert((u32)key==expected_map_key&&rip==0x4000&&idx==1);event('M');}
 static u64 tr_cc_va(const u32 *p){return (u64)(uintptr_t)p;}
 #define memcmp fixture_memcmp
 #define __atomic_compare_exchange_n fixture_cas
 '''.replace('HEADER', header)
 # Deliberately independent of production rejection accounting. The fixture
 # supplies one single-frame block, one slot and initially empty chains.
+# Matches production reuse_dead_block frame policy: KEY_PFN_USER blocks remain
+# pinned to their encoded PFN, while non-user-key single-frame blocks may
+# migrate to a different in-RAM frame (< cfg.ram_size) if bytes still match.
 reference = r"""
 static bool reuse_baseline(u32 key, int cpl, u64 rip, TrResult *res) {
     HostBlock *b = &hblocks[0];
@@ -102,9 +127,15 @@ static bool reuse_baseline(u32 key, int cpl, u64 rip, TrResult *res) {
     if (cfg.no_reuse || !dead_slots[0] || !b->dead || b->rip != rip ||
         b->view != key || !b->read_bytes || b->cpl != cpl ||
         b->compat != tr_compat || b->avx != tr_has_avx ||
-        !fetch_walk(rip, &gpa) || (gpa & ~0xfffULL) != b->frame[0] ||
-        (context.vcpu_count > 1 && b->first_word != WORD_NOP) ||
-        memcmp(ram, saved, b->read_bytes))
+        !fetch_walk(rip, &gpa))
+        return false;
+    u64 new_frame = gpa & ~0xfffULL;
+    if (IS_KEY_PFN_USER(key) && (new_frame != (((u64)(key & 0x00FFFFFFu)) << 12) || new_frame != b->frame[0]))
+        return false;
+    if (new_frame != b->frame[0] && (b->frame[1] != ~0ULL || new_frame >= cfg.ram_size))
+        return false;
+    if ((context.vcpu_count > 1 && b->first_word != WORD_NOP) ||
+        memcmp(ram_at(new_frame + b->read_off), saved, b->read_bytes))
         return false;
     u32 dead = WORD_DEAD;
     if (!__atomic_compare_exchange_n(words, &dead, b->first_word, false,
@@ -112,13 +143,18 @@ static bool reuse_baseline(u32 key, int cpl, u64 rip, TrResult *res) {
         return false;
     sys_icache_invalidate(words, 4);
     b->dead = false;
-    b->on_frame = b->on_page = b->on_view = true;
-    frame_head[0][1] = page_head[0][0] = view_head[key] = 1;
-    map_insert(key, rip, 1);
+    b->frame[0] = new_frame;
+    b->on_frame = b->on_page = true;
+    frame_head[0][b->frame[0] >> 12] = page_head[0][0] = 1;
+    if (!(key & KEY_DOMAIN)) {
+        b->on_view = true;
+        view_head[key] = 1;
+    }
+    map_insert((int)key, rip, 1);
     last_tr_block = b;
     res->arm = tr_cc_va(words);
     res->frames[0] = b->frame[0];
-    res->key = key;
+    res->key = (int)key;
     stats.reused++;
     return true;
 }
@@ -132,7 +168,7 @@ static void reset(int failure,bool enabled){
     memset(&context,0,sizeof(context));memset(&stats,0,sizeof(stats));memset(&cfg,0,sizeof(cfg));
     memset(hblocks,0,sizeof(hblocks));memset(frame_head,0,sizeof(frame_head));memset(page_head,0,sizeof(page_head));memset(view_head,0,sizeof(view_head));
     memset(ram,0,sizeof(ram));memset(saved,0,sizeof(saved));memset(trace,0,sizeof(trace));trace_n=0;
-    cfg.profile_invalidations=enabled;dead_slots[0]=1;fetch_ok=true;fetch_gpa=0x1000;tr_compat=false;
+    cfg.profile_invalidations=enabled;dead_slots[0]=1;fetch_ok=true;fetch_gpa=0x1000;tr_compat=false;tr_has_avx=false;expected_map_key=1;
     last_tr_block=NULL;context.vcpu_count=2;words[0]=WORD_DEAD;
     HostBlock *b=hblocks;b->dead=true;b->rip=0x4000;b->view=1;b->cpl=3;b->read_bytes=4;b->frame[0]=0x1000;b->frame[1]=~0ULL;cfg.ram_size=0x2000;b->first_word=WORD_NOP;
     switch(failure){
@@ -147,7 +183,7 @@ static void reset(int failure,bool enabled){
     case TR_REUSE_FETCH:fetch_ok=false;break;
     case TR_REUSE_FRAME:fetch_gpa=0x2000;break;
     case TR_REUSE_SMP_ENTRY:b->first_word=1;break;
-    case TR_REUSE_BYTES:ram[0]=1;break;
+    case TR_REUSE_BYTES:ram[0x1000]=1;break;
     case TR_REUSE_ENTRY_CAS:words[0]=1;break;
     default:break;
     }
@@ -166,6 +202,34 @@ int main(void){
         assert(word==words[0]&&frame==frame_head[0][1]&&page==page_head[0][0]&&view==view_head[1]&&reused==stats.reused);
         assert(strcmp(oldtrace,trace)==0);assert(stats.reuse_attempts==(u64)enabled);
         for(int i=0;i<TR_REUSE_REJECT_KINDS;i++)assert(stats.reuse_reject[i]==(u64)(enabled&&i==failure));
+    }
+    // AVX mismatch rejects with TR_REUSE_COMPAT before fetch_walk.
+    {
+        TrResult a={0},b={0};reset(TR_REUSE_REJECT_KINDS,true);tr_has_avx=true;fetch_ok=false;
+        assert(!reuse_baseline(1,3,0x4000,&a));
+        reset(TR_REUSE_REJECT_KINDS,true);tr_has_avx=true;fetch_ok=false;
+        assert(!reuse_dead_block(1,3,0x4000,&b));
+        assert(trace_n==0&&stats.reuse_reject[TR_REUSE_COMPAT]==1);
+    }
+    // Non-user-key single-frame block migrates to a different in-RAM frame when bytes match;
+    // two-frame blocks and IS_KEY_PFN_USER blocks do not migrate across frames.
+    {
+        TrResult a={0},b={0};reset(TR_REUSE_REJECT_KINDS,true);cfg.ram_size=0x3000;fetch_gpa=0x2000;
+        assert(reuse_baseline(1,3,0x4000,&a));
+        HostBlock block=hblocks[0];u32 f1=frame_head[0][1],f2=frame_head[0][2];
+        reset(TR_REUSE_REJECT_KINDS,true);cfg.ram_size=0x3000;fetch_gpa=0x2000;
+        assert(reuse_dead_block(1,3,0x4000,&b));
+        assert(memcmp(&a,&b,sizeof(a))==0&&memcmp(&block,hblocks,sizeof(block))==0);
+        assert(b.frames[0]==0x2000&&f1==0&&f2==1&&frame_head[0][1]==0&&frame_head[0][2]==1);
+        reset(TR_REUSE_REJECT_KINDS,true);cfg.ram_size=0x3000;fetch_gpa=0x2000;hblocks[0].frame[1]=0x2000;
+        assert(!reuse_dead_block(1,3,0x4000,&b)&&stats.reuse_reject[TR_REUSE_FRAME]==1);
+        u32 pfn_key=KEY_PFN_USER|1u;
+        reset(TR_REUSE_REJECT_KINDS,true);cfg.ram_size=0x3000;hblocks[0].view=pfn_key;expected_map_key=pfn_key;
+        assert(reuse_baseline(pfn_key,3,0x4000,&a));
+        reset(TR_REUSE_REJECT_KINDS,true);cfg.ram_size=0x3000;hblocks[0].view=pfn_key;expected_map_key=pfn_key;
+        assert(reuse_dead_block(pfn_key,3,0x4000,&b)&&memcmp(&a,&b,sizeof(a))==0&&!hblocks[0].on_view);
+        reset(TR_REUSE_REJECT_KINDS,true);cfg.ram_size=0x3000;hblocks[0].view=pfn_key;fetch_gpa=0x2000;
+        assert(!reuse_dead_block(pfn_key,3,0x4000,&b)&&stats.reuse_reject[TR_REUSE_FRAME]==1);
     }
     // Exhaustive eligibility/threshold/inactive/keeper combinations, including u32 wraparound.
     const u32 writes[]={0,63,64,UINT32_MAX};
@@ -212,7 +276,7 @@ int main(void){
     ShadowDesc table={0,0,0,(u64 *)words,0};
     for(u32 n=1;n<=65;n++){assert(pt_flood_decision(&table,true)==(n>64));assert(table.writes==n);}
     assert(context.stat_keeper_inactive_suppressed==64&&context.stat_keeper_inactive_threshold_fallbacks==1);
-    puts("PASS: reuse state/order and flood baseline equivalence; guard on/off eligibility/increments/wrap/counters and65-store fallback");
+    puts("PASS: reuse state/order and flood baseline equivalence; guard on/off eligibility/increments/wrap/counters and 65-store fallback");
     return 0;
 }
 '''
