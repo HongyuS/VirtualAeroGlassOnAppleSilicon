@@ -960,20 +960,34 @@ void Com2TransportLoop();
 bool IsDevRpcEnabled();
 void DevExecServicePipeLoop();
 
-VOID WINAPI AgentServiceCtrlHandler(DWORD ctrlCode) {
-    if ((ctrlCode == SERVICE_CONTROL_STOP || ctrlCode == SERVICE_CONTROL_SHUTDOWN) && g_agentServiceStatusHandle) {
-        SERVICE_STATUS st = {};
-        st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-        st.dwCurrentState = SERVICE_STOP_PENDING;
-        st.dwWaitHint = 5000;
-        SetServiceStatus(g_agentServiceStatusHandle, &st);
+DWORD WINAPI AgentServiceCtrlHandlerEx(DWORD ctrlCode, DWORD eventType, LPVOID, LPVOID) {
+    if (ctrlCode == SERVICE_CONTROL_STOP || ctrlCode == SERVICE_CONTROL_SHUTDOWN) {
+        if (g_agentServiceStatusHandle) {
+            SERVICE_STATUS st = {};
+            st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+            st.dwCurrentState = SERVICE_STOP_PENDING;
+            st.dwWaitHint = 5000;
+            SetServiceStatus(g_agentServiceStatusHandle, &st);
+        }
         g_stopping.store(true);
         if (g_stopEvent) SetEvent(g_stopEvent);
+        return NO_ERROR;
     }
+    if (ctrlCode == SERVICE_CONTROL_POWEREVENT) {
+        if (eventType == PBT_APMRESUMEAUTOMATIC || eventType == PBT_APMRESUMESUSPEND) {
+            g_hostSeenOnCom2.store(false);
+        }
+        return NO_ERROR;
+    }
+    if (ctrlCode == SERVICE_CONTROL_INTERROGATE) {
+        return NO_ERROR;
+    }
+    return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
 VOID WINAPI AgentServiceMain(DWORD, LPWSTR*) {
-    g_agentServiceStatusHandle = RegisterServiceCtrlHandlerW(L"VAGGuestAgentService", AgentServiceCtrlHandler);
+    g_agentServiceStatusHandle = RegisterServiceCtrlHandlerExW(
+        L"VAGGuestAgentService", AgentServiceCtrlHandlerEx, nullptr);
     if (!g_agentServiceStatusHandle) return;
 
     SERVICE_STATUS st = {};
@@ -998,7 +1012,7 @@ VOID WINAPI AgentServiceMain(DWORD, LPWSTR*) {
     g_stopping.store(false);
 
     st.dwCurrentState = SERVICE_RUNNING;
-    st.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    st.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT;
     st.dwWaitHint = 0;
     SetServiceStatus(g_agentServiceStatusHandle, &st);
 
