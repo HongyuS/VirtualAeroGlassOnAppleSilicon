@@ -446,6 +446,40 @@ static VIMMetalScalingFilter VIMScalingFilterFromString(NSString *value) {
     return VIMMetalScalingFilterLinear;
 }
 static NSString *VIMOptionPath(NSString *path) { return [path stringByReplacingOccurrencesOfString:@"," withString:@",,"]; }
+static NSMutableDictionary<NSString *,NSMutableSet<NSString *> *> *VIMOccupiedUSBPortsFromArguments(NSArray<NSString *> *arguments) {
+    NSMutableDictionary<NSString *,NSMutableSet<NSString *> *> *occupied=[NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *implicitBuses=[NSMutableArray array];
+    for(NSUInteger i=0;i+1<arguments.count;i++) {
+        if(![arguments[i] isEqual:@"-device"])continue;
+        NSString *spec=arguments[i+1];
+        NSString *bus=nil,*port=nil;
+        for(NSString *token in [spec componentsSeparatedByString:@","]) {
+            if([token hasPrefix:@"bus="])bus=[token substringFromIndex:4];
+            else if([token hasPrefix:@"port="])port=[token substringFromIndex:5];
+        }
+        if(![bus isEqual:@"xhci.0"]&&![bus isEqual:@"usb.0"])continue;
+        if(port.length) {
+            NSString *rootPort=[port componentsSeparatedByString:@"."].firstObject;
+            if(rootPort.length) {
+                NSMutableSet<NSString *> *set=occupied[bus]?:[NSMutableSet set];
+                [set addObject:rootPort];
+                occupied[bus]=set;
+            }
+        } else {
+            [implicitBuses addObject:bus];
+        }
+    }
+    for(NSString *bus in implicitBuses) {
+        NSUInteger maxPort=[bus isEqual:@"xhci.0"]?8:6;
+        NSMutableSet<NSString *> *set=occupied[bus]?:[NSMutableSet set];
+        for(NSUInteger p=1;p<=maxPort;p++) {
+            NSString *candidate=[NSString stringWithFormat:@"%lu",(unsigned long)p];
+            if(![set containsObject:candidate]){[set addObject:candidate];break;}
+        }
+        occupied[bus]=set;
+    }
+    return occupied;
+}
 static NSError *VIMSessionError(NSString *message) {
     return [NSError errorWithDomain:@"VirtualIntelMac.Session" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
 }
@@ -843,6 +877,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property NSString *clipboardConfiguredBoot;
 @property NSDate *clipboardRetryAfter;
 @property NSMutableDictionary<NSString *,NSString *> *usbAttached;
+@property NSMutableDictionary<NSString *,NSDictionary *> *usbAttachedDevices;
+@property NSArray<NSDictionary *> *preservedUSBDevices;
+@property NSMutableArray<NSDictionary *> *pendingBootUSBAttachments;
 @property NSArray<NSDictionary *> *audioOutputChoices;
 @property NSArray<NSDictionary *> *audioInputChoices;
 @property BOOL audioChoicesPending;
@@ -938,6 +975,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL expressInstallCleanupInFlight;
 @property BOOL expressInstallCleanupDone;
 @property NSTimer *expressInstallCleanupTimer;
+@property BOOL startupCoordinationPending;
 @end
 
 @interface VIMInputCoalescer ()
@@ -1348,7 +1386,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSString *tip=paused
         ?(self.machine.windowsGuest?VIMLocalized(@"session.resume-this-vm", @"Resume this virtual machine"):VIMLocalized(@"session.resume-this-mac", @"Resume this virtual machine"))
         :(self.machine.windowsGuest?VIMLocalized(@"session.pause-this-vm", @"Pause this virtual machine"):VIMLocalized(@"session.pause-this-mac", @"Pause this virtual machine"));
-    BOOL enabled=self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+    BOOL enabled=self.task.running&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
     BOOL appearanceChanged=!item.image||![item.label isEqualToString:title]||![item.toolTip isEqualToString:tip];
     if(appearanceChanged) {
         NSImage *image=[NSImage imageWithSystemSymbolName:paused?@"play.fill":@"pause.fill" accessibilityDescription:title];
@@ -1381,10 +1419,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (BOOL)validateToolbarItem:(NSToolbarItem *)item {
     if([item.itemIdentifier isEqual:@"GuestPause"]||item.action==@selector(togglePause:)) {
         [self configurePauseToolbarItem:item];
-        return self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+        return self.task.running&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
     }
     if([item.itemIdentifier isEqual:@"GuestMouse"]||item.action==@selector(toggleRelativeMouse:)) {
-        return !self.expressInputLocked&&self.task.running&&!self.isPaused&&!self.pauseTransitionPending&&!self.preparing&&[self supportsRelativeMouse];
+        return !self.expressInputLocked&&self.task.running&&!self.isPaused&&!self.startupCoordinationPending&&!self.pauseTransitionPending&&!self.preparing&&[self supportsRelativeMouse];
     }
     return YES;
 }
@@ -1525,7 +1563,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return [self openMachine:machine bootToFirmware:NO error:error];
 }
 + (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
-    return [self requestMachine:machine operation:VIMBootStart bootToFirmware:bootToFirmware error:error];
+    return [self openMachine:machine bootToFirmware:bootToFirmware preservedUSBDevices:nil error:error];
+}
++ (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware preservedUSBDevices:(NSArray<NSDictionary *> *)preservedUSBDevices error:(NSError **)error {
+    return [self requestMachine:machine operation:VIMBootStart bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:error];
 }
 + (void)startMachineToBootMenu:(VIMMachine *)machine {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
@@ -1547,11 +1588,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return [self performBootOperation:operation machine:machine forceDXMT:NO bootToFirmware:NO error:error];
 }
 + (BOOL)performBootOperation:(VIMBootOperation)operation machine:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
+    return [self performBootOperation:operation machine:machine forceDXMT:forceDXMT bootToFirmware:bootToFirmware preservedUSBDevices:nil error:error];
+}
++ (BOOL)performBootOperation:(VIMBootOperation)operation machine:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT bootToFirmware:(BOOL)bootToFirmware preservedUSBDevices:(NSArray<NSDictionary *> *)preservedUSBDevices error:(NSError **)error {
     if([VIMDiskMaintenance isMaintainingPackage:machine.URL]) {
         if(error)*error=VIMSessionError(VIMLocalized(@"diskmaintenance.wait-for-this-mac-s-disk-maintenance-to-finish-before-starting-it", @"Wait for this virtual machine’s disk maintenance to finish before starting it."));return NO;
     }
     switch(operation) {
-        case VIMBootStart:return [self openMachineAfterHostCheck:machine forceDXMT:forceDXMT bootToFirmware:bootToFirmware error:error];
+        case VIMBootStart:return [self openMachineAfterHostCheck:machine forceDXMT:forceDXMT bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:error];
         case VIMBootPrepare:return [self prepareMachineAfterHostCheck:machine error:error];
         case VIMBootInstall:return [self installMachineAfterHostCheck:machine error:error];
         case VIMBootRepair:return [self repairMachineAfterHostCheck:machine error:error];
@@ -1559,6 +1603,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return NO;
 }
 + (BOOL)requestMachine:(VIMMachine *)machine operation:(VIMBootOperation)operation bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
+    return [self requestMachine:machine operation:operation bootToFirmware:bootToFirmware preservedUSBDevices:nil error:error];
+}
++ (BOOL)requestMachine:(VIMMachine *)machine operation:(VIMBootOperation)operation bootToFirmware:(BOOL)bootToFirmware preservedUSBDevices:(NSArray<NSDictionary *> *)preservedUSBDevices error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
     if(machine.windowsGuest) {
         VIMSession *existing=sessions[SessionKey(machine)];
@@ -1600,7 +1647,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                                 [VIMD3DMetalSetupWindow showFromWindow:window];
                             } else if(response==NSAlertSecondButtonReturn) {
                                 NSError *failure=nil;
-                                if(![self performBootOperation:operation machine:machine forceDXMT:YES bootToFirmware:bootToFirmware error:&failure])
+                                if(![self performBootOperation:operation machine:machine forceDXMT:YES bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:&failure])
                                     VIMPresentError(failure,window);
                             }
                         });
@@ -1611,15 +1658,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
     }
     if(!VIMGuestRequiresPVGHostSupport(machine.guest))
-        return [self performBootOperation:operation machine:machine forceDXMT:NO bootToFirmware:bootToFirmware error:error];
+        return [self performBootOperation:operation machine:machine forceDXMT:NO bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:error];
     NSString *notice=VIMHostUpdateNoticeForGuest(NSProcessInfo.processInfo.operatingSystemVersion,machine.guest);
     if(notice){VIMPresentHostUpdateRequiredAlert(notice,sessions[SessionKey(machine)].window?:NSApp.mainWindow);return YES;}
-    return [self performBootOperation:operation machine:machine error:error];
+    return [self performBootOperation:operation machine:machine forceDXMT:NO bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSBDevices error:error];
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine error:(NSError **)error {
-    return [self openMachineAfterHostCheck:machine forceDXMT:NO bootToFirmware:NO error:error];
+    return [self openMachineAfterHostCheck:machine forceDXMT:NO bootToFirmware:NO preservedUSBDevices:nil error:error];
 }
 + (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error {
+    return [self openMachineAfterHostCheck:machine forceDXMT:forceDXMT bootToFirmware:bootToFirmware preservedUSBDevices:nil error:error];
+}
++ (BOOL)openMachineAfterHostCheck:(VIMMachine *)machine forceDXMT:(BOOL)forceDXMT bootToFirmware:(BOOL)bootToFirmware preservedUSBDevices:(NSArray<NSDictionary *> *)preservedUSBDevices error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
     if(!sessions)sessions=[NSMutableDictionary dictionary];
     NSString *key=SessionKey(machine);
@@ -1643,6 +1693,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     VIMSession *session=[[self alloc] initWithWindow:existing.window];session.machine=machine;
     session.forceDXMTFallback=forceDXMT;
     session.bootToFirmwareRequested=bootToFirmware&&machine.windowsGuest;
+    session.preservedUSBDevices=[preservedUSBDevices copy];
     if(![VIMNetworkMode(machine.configuration) isEqual:@"shared"]) {
         session.networkClient=[VIMNetworkClient new];session.networkStarting=YES;
         if(existing)existing.window=nil;sessions[key]=session;
@@ -2348,6 +2399,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         audioInput=@"disabled";
     NSMutableDictionary<NSNumber *,NSString *> *unavailableImages=[NSMutableDictionary new];
     NSMutableArray *baseArguments=nil;
+    BOOL hasStartPausedFlag=NO;
     BOOL windowsNeptuneGPU=NO;
     BOOL windowsVenusGPU=NO;
     NSString *requestedWindowsGPU=@"vga";
@@ -2627,7 +2679,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [baseArguments addObjectsFromArray:@[@"-audiodev",audio]];
             [baseArguments addObjectsFromArray:VIMWindowsAudioDeviceArgumentsForConfiguration(self.machine.guest,config,winAudio,[audioInput isEqual:@"disabled"])];
         }
-        if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])[baseArguments addObject:@"-S"];
+        if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])VIMEnsureStartPausedFlag(baseArguments,&hasStartPausedFlag);
         NSString *optical=config[@"OpticalMedia"];
         NSError *opticalFailure=nil;
         NSString *opticalFormat=optical.length?VIMOpticalImageFormat(optical,&opticalFailure):nil;
@@ -2867,7 +2919,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [baseArguments addObjectsFromArray:@[@"-netdev",network]];
     // Establish an unplugged cable before executing any guest instruction.
     // Keep the backend available so reconnecting never needs a guest reboot.
-    if(openGLInprocess || (config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue]))[baseArguments addObject:@"-S"];
+    if(openGLInprocess || (config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue]))VIMEnsureStartPausedFlag(baseArguments,&hasStartPausedFlag);
     NSMutableArray *mediaArguments=baseArguments;
     // Explicit development diagnosis only: capture boot-time PHY accesses
     // through QEMU's disabled-by-default tracing, not a second QMP client.
@@ -3210,6 +3262,77 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self.log writeData:[@"[Virtual Aero Glass] Battery passthrough: enabled (ACPI PNP0C0A + ACPI0003)\n" dataUsingEncoding:NSUTF8StringEncoding]];
     if(self.tpmDeviceAttached)
         [self.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Virtual TPM 2.0: enabled (swtpm pid %d, tpm-crb)\n",self.swtpmTask.processIdentifier] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(self.preservedUSBDevices.count) {
+        NSArray<NSDictionary *> *requestedUSB=self.preservedUSBDevices;
+        self.preservedUSBDevices=nil;
+        NSArray<NSDictionary *> *hostDevices=VIMHostUSBDevices();
+        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+        for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
+        if(self.machine.URL)[protected addObject:self.machine.URL];
+        NSMutableDictionary<NSString *,NSMutableSet<NSString *> *> *occupied=VIMOccupiedUSBPortsFromArguments(self.task.arguments);
+        NSMutableArray<NSString *> *usbArguments=[NSMutableArray array];
+        self.pendingBootUSBAttachments=[NSMutableArray array];
+        [self ensureUSBClient];
+        for(NSDictionary *preserved in requestedUSB) {
+            NSDictionary *matched=nil;
+            BOOL locationOccupiedByDifferentDevice=NO;
+            for(NSDictionary *candidate in hostDevices) {
+                if(VIMHostUSBDeviceMatchesPreserved(candidate,preserved)) {
+                    matched=candidate;
+                    break;
+                }
+                if([candidate[@"LocationID"] isEqual:preserved[@"LocationID"]]) {
+                    locationOccupiedByDifferentDevice=YES;
+                }
+            }
+            if(!matched&&locationOccupiedByDifferentDevice) {
+                [self.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Skipped preserved USB device \"%@\" on restart (port now holds a different device).\n",
+                    preserved[@"Name"]?:preserved[@"Identifier"]?:@"unknown"] dataUsingEncoding:NSUTF8StringEncoding]];
+                continue;
+            }
+            if(matched) {
+                NSError *storageError=nil;
+                NSMutableDictionary *checked=[matched mutableCopy];
+                if(![VIMUSBTrimmedStringProperty(matched[@"SerialNumber"]) length])checked[@"RequireExactRegistryEntry"]=@YES;
+                NSDictionary *storage=VIMHostUSBStorageInfo(checked,protected,&storageError);
+                if(storage&&[storage[@"Protected"] boolValue]) {
+                    [self.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Skipped preserved USB device \"%@\" on restart (%@).\n",
+                        matched[@"Name"]?:@"unknown",storageError.localizedDescription?:@"contains protected app or VM library"] dataUsingEncoding:NSUTF8StringEncoding]];
+                    continue;
+                }
+            }
+            // If matched is temporarily nil right after the previous worker's
+            // libusb_close(), or lacks StorageInterface during re-enumeration,
+            // merge preserved storage/speed metadata so controller routing and
+            // bulk-only compatibility stay intact while waiting in -S prelaunch.
+            NSDictionary *seed=VIMMergePreservedUSBDeviceMetadata(matched,preserved);
+            NSError *prepError=nil;
+            NSDictionary *prepared=[self.usbClient prepareBootDevice:seed directory:self.runtimeDirectory occupiedPorts:occupied error:&prepError];
+            if(!prepared) {
+                [self.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Could not prepare preserved USB device \"%@\" for boot (%@).\n",
+                    seed[@"Name"]?:@"unknown",prepError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                continue;
+            }
+            NSString *bus=prepared[@"Bus"],*port=prepared[@"Port"];
+            if(bus.length&&port.length) {
+                NSMutableSet<NSString *> *busPorts=occupied[bus]?:[NSMutableSet set];
+                [busPorts addObject:port];
+                occupied[bus]=busPorts;
+            }
+            [usbArguments addObjectsFromArray:prepared[@"Arguments"]];
+            [self.pendingBootUSBAttachments addObject:prepared];
+            [self.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Prepared preserved USB device \"%@\" for boot on %@ port %@.\n",
+                seed[@"Name"]?:@"unknown",bus?:@"?",port?:@"?"] dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+        if(usbArguments.count) {
+            NSMutableArray *updated=[self.task.arguments mutableCopy];
+            [updated addObjectsFromArray:usbArguments];
+            VIMEnsureStartPausedFlag(updated,&hasStartPausedFlag);
+            self.task.arguments=updated;
+        } else {
+            self.pendingBootUSBAttachments=nil;
+        }
+    }
     self.task.terminationHandler=^(NSTask *task){dispatch_async(dispatch_get_main_queue(), ^{
         VIMSession *session=weakSelf;if(!session||session.task!=task)return;
         session.displayView.inputHandler=nil;
@@ -3249,6 +3372,26 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSURL *waitingURL=relaunch?session.pendingHostConnectionURL:nil;
         void (^waitingCompletion)(NSError *)=relaunch?session.pendingHostConnectionCompletion:nil;
         if(relaunch){session.pendingHostConnectionURL=nil;session.pendingHostConnectionCompletion=nil;}
+        NSMutableArray<NSDictionary *> *preservedUSB=nil;
+        if(relaunch&&(session.usbAttachedDevices.count||session.pendingBootUSBAttachments.count)) {
+            preservedUSB=[NSMutableArray array];
+            NSMutableSet<NSString *> *seen=[NSMutableSet set];
+            for(NSString *identifier in session.usbAttachedDevices) {
+                NSDictionary *device=session.usbAttachedDevices[identifier];
+                if([device isKindOfClass:NSDictionary.class]&&![seen containsObject:identifier]) {
+                    [seen addObject:identifier];
+                    [preservedUSB addObject:device];
+                }
+            }
+            for(NSDictionary *prepared in session.pendingBootUSBAttachments) {
+                NSDictionary *device=prepared[@"Device"];
+                NSString *identifier=prepared[@"Identifier"];
+                if([device isKindOfClass:NSDictionary.class]&&identifier.length&&![seen containsObject:identifier]) {
+                    [seen addObject:identifier];
+                    [preservedUSB addObject:device];
+                }
+            }
+        }
         session.shutdownButton.enabled=NO;[session cleanUp];
         if(!relaunch&&task.terminationReason==NSTaskTerminationReasonExit&&task.terminationStatus==0)[session showStoppedScreen];
         if(rebootLoop)VIMPresentError(VIMSessionError(VIMLocalized(@"session.this-mac-restarted-repeatedly-and-was-stopped-open-session-details", @"This virtual machine restarted repeatedly and was stopped. Open Session Details to check its boot log, then try starting it again.")),session.window);
@@ -3264,7 +3407,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             // The new session chooses its own safe display hardware. A valid
             // setup/privacy restart must also work before graphics publishing;
             // requiring acceleration here strands an otherwise bootable VM.
-            if(fresh&&[VIMSession openMachine:fresh bootToFirmware:bootToFirmware error:&failure]) {
+            if(fresh&&[VIMSession openMachine:fresh bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSB error:&failure]) {
                 VIMSession *replacement=sessions[SessionKey(fresh)];
                 replacement.pendingHostConnectionURL=waitingURL;replacement.pendingHostConnectionCompletion=waitingCompletion;
                 if(guestReboot)replacement.recentGuestReboots=recent;
@@ -3367,10 +3510,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     BOOL windowsDynamicDisplay=windowsGuest&&windowsNeptuneGPU;
     self.resizeArmed=!installerDisplay||(openGLDirectDisplay&&!classicInstaller)||windowsDynamicDisplay;
+    BOOL launchNetworkDisconnected=(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue]);
+    BOOL launchPausedAtStart=hasStartPausedFlag;
+    self.startupCoordinationPending=launchPausedAtStart;
+    [self updatePauseToolbarItem];
     [self connectControlWithCompletion:^(NSError *failure){
         VIMSession *session=weakSelf;if(!session.task.running)return;
+        if(failure&&launchPausedAtStart) {
+            [session abortFailedPausedStartupWithError:failure];
+            return;
+        }
         session.status.stringValue=failure?failure.localizedDescription:VIMLocalized(@"session.running", @"Running");
-        session.shutdownButton.enabled=failure==nil;
+        session.shutdownButton.enabled=(failure==nil)&&!launchPausedAtStart;
         if(!failure){[session.window.contentView layoutSubtreeIfNeeded];[session scheduleResize];}
         // Seed the known installed/installer range before delivering input;
         // the later bound-driver observation can still override it.
@@ -3394,18 +3545,99 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [session installInputHandler];
         }
         if(!failure) {
-            if(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue])
-                [session.control execute:@"set_link" arguments:@{@"name":@"ethernet",@"up":@NO} completion:^(id result,NSError *error){
-                    if(error){VIMPresentError(error,session.window);return;}
-                    [session.control execute:@"cont" arguments:@{} completion:^(id result,NSError *failure){if(failure)VIMPresentError(failure,session.window);}];
+            BOOL networkDisconnected=launchNetworkDisconnected;
+            BOOL hasBootUSB=session.pendingBootUSBAttachments.count>0;
+            BOOL pausedAtLaunch=launchPausedAtStart;
+            void (^finishStartup)(void)=^{
+                VIMSession *live=weakSelf;
+                if(!live||!live.task.running)return;
+                if(pausedAtLaunch&&(live.shutdownRequested||live.forceResetRequested)) {
+                    [live abortFailedPausedStartupWithError:nil];
+                    return;
+                }
+                if(!pausedAtLaunch) {
+                    live.startupCoordinationPending=NO;
+                    live.shutdownButton.enabled=YES;
+                    [live updatePauseToolbarItem];
+                    [live refreshRunState];
+                    if(windowsGuest&&live.bootToFirmwareRequested)[live startBootMenuKeyInjection];
+                    return;
+                }
+                [live completePausedStartupWithNetworkDisconnected:networkDisconnected windowsGuest:windowsGuest remainingAttempts:2];
+            };
+            void (^attachBootUSBThenResume)(void)=^{
+                VIMSession *live=weakSelf;
+                if(!live||!live.task.running)return;
+                if(live.shutdownRequested||live.forceResetRequested){finishStartup();return;}
+                if(!hasBootUSB){finishStartup();return;}
+                NSArray<NSDictionary *> *bootList=[live.pendingBootUSBAttachments copy];
+                live.usbOperationPending=YES;
+                [live ensureUSBClient];
+                [live.usbClient prepareWithCompletion:^(NSError *prepError){
+                    VIMSession *ready=weakSelf;
+                    if(!ready||!ready.task.running){ready.usbOperationPending=NO;return;}
+                    if(ready.shutdownRequested||ready.forceResetRequested) {
+                        ready.usbOperationPending=NO;
+                        finishStartup();
+                        return;
+                    }
+                    if(prepError) {
+                        [ready.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Skipping preserved boot USB devices (helper unavailable: %@).\n",
+                            prepError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                        [ready abortBootUSBDevices:bootList fromIndex:0 completion:^{
+                            VIMSession *doneSession=weakSelf;
+                            if(!VIMShouldPreserveResetOnPrelaunchAbort(doneSession.forceResetRequested,doneSession.shutdownRequested))
+                                doneSession.pendingBootUSBAttachments=nil;
+                            doneSession.usbOperationPending=NO;
+                            [doneSession refreshUSBToolbar:nil];
+                            finishStartup();
+                        }];
+                        return;
+                    }
+                    NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+                    for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
+                    if(ready.machine.URL)[protected addObject:ready.machine.URL];
+                    [ready attachBootUSBDevices:bootList index:0 protected:protected completion:^{
+                        VIMSession *doneSession=weakSelf;
+                        if(!VIMShouldPreserveResetOnPrelaunchAbort(doneSession.forceResetRequested,doneSession.shutdownRequested))
+                            doneSession.pendingBootUSBAttachments=nil;
+                        doneSession.usbOperationPending=NO;
+                        [doneSession refreshUSBToolbar:nil];
+                        finishStartup();
+                    }];
                 }];
+            };
+            if(networkDisconnected) {
+                [session applyInitialNetworkLinkDownWithRemainingAttempts:2 completion:^(NSError *linkError){
+                    VIMSession *cur=weakSelf;
+                    if(!cur||!cur.task.running)return;
+                    if(linkError) {
+                        VIMHandleInitialNetworkLinkDownFailure(
+                            linkError,
+                            cur.pendingBootUSBAttachments,
+                            ^BOOL{
+                                VIMSession *live=weakSelf;
+                                return live&&VIMShouldPreserveResetOnPrelaunchAbort(live.forceResetRequested,live.shutdownRequested);
+                            },
+                            ^(NSArray<NSDictionary *> *bootList,void (^done)(void)){
+                                VIMSession *live=weakSelf;
+                                if(!live){done();return;}
+                                live.usbOperationPending=YES;
+                                [live abortBootUSBDevices:bootList fromIndex:0 completion:done];
+                            },
+                            ^(NSError *abortError){
+                                [weakSelf abortFailedPausedStartupWithError:abortError];
+                            });
+                        return;
+                    }
+                    attachBootUSBThenResume();
+                }];
+            } else {
+                attachBootUSBThenResume();
+            }
             // A newly opened guest accepts typing immediately, without requiring
             // a mouse click on its framebuffer first. Don't steal focus if the
             // user has already switched to another window during startup.
-            if(openGLInprocess && !(config[@"NetworkConnected"]&&![config[@"NetworkConnected"] boolValue]))
-                [session.control execute:@"cont" arguments:@{} completion:^(id result,NSError *error){
-                    if(error)VIMPresentError(error,session.window);
-                }];
             if(session.window.isKeyWindow&&!session.expressInputLocked){[session.window makeFirstResponder:session.displayView];[session.displayView captureInput];}
             [session refreshRunState];
             [session refreshGuestStatus];
@@ -3439,25 +3671,32 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                     [weakSelf serviceDiagnosticRequest];
                 }];
             }
-            if(windowsGuest&&session.bootToFirmwareRequested)[session startBootMenuKeyInjection];
             if(windowsGuest&&!session.diagnosticDirectory.length&&!session.expressState.isActive)[session scheduleWindowsGuestToolsFirstRunPrompt];
         }
     }];
     return YES;
 }
 - (void)connectControlWithCompletion:(void (^)(NSError *))completion {
+    NSTimeInterval deadline=self.startupCoordinationPending?(NSProcessInfo.processInfo.systemUptime+45.0):0;
+    [self connectControlWithDeadline:deadline completion:completion];
+}
+- (void)connectControlWithDeadline:(NSTimeInterval)deadline completion:(void (^)(NSError *))completion {
     if(!self.task.running)return;
     __weak VIMSession *weakSelf=self;
     [self.control connectWithCompletion:^(NSError *error){
         VIMSession *session=weakSelf;if(!session.task.running)return;
         if(!error){completion(nil);return;}
+        if(deadline>0&&NSProcessInfo.processInfo.systemUptime>=deadline) {
+            completion(error);
+            return;
+        }
         // Cold Rosetta startup / busy TCG can outlast the initial greeting.
         // Retry the same authenticated app-owned socket, not guest services.
         // Otherwise a visible installer can permanently have no input handler.
         session.status.stringValue=error.localizedDescription;
         [session.controlRetryTimer invalidate];
         session.controlRetryTimer=[NSTimer scheduledTimerWithTimeInterval:2 repeats:NO block:^(NSTimer *timer){
-            [weakSelf connectControlWithCompletion:completion];
+            [weakSelf connectControlWithDeadline:deadline completion:completion];
         }];
     }];
 }
@@ -3722,26 +3961,38 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [self ensureUSBClient];
         NSString *identifier=selected[@"Identifier"];self.usbOperationPending=YES;
         void (^done)(NSError *)=^(NSError *error){self.usbOperationPending=NO;if(!error){
-            if([command[@"Action"] isEqual:@"usb-disconnect"])[self.usbAttached removeObjectForKey:identifier];
-            else {if(!self.usbAttached)self.usbAttached=[NSMutableDictionary new];self.usbAttached[identifier]=selected[@"Name"];}
+            if([command[@"Action"] isEqual:@"usb-disconnect"]){[self.usbAttached removeObjectForKey:identifier];[self.usbAttachedDevices removeObjectForKey:identifier];}
+            else {
+                if(!self.usbAttached)self.usbAttached=[NSMutableDictionary new];
+                if(!self.usbAttachedDevices)self.usbAttachedDevices=[NSMutableDictionary new];
+                self.usbAttached[identifier]=selected[@"Name"];
+                self.usbAttachedDevices[identifier]=selected;
+            }
         }finish(error?@{@"Error":error.localizedDescription}:@{@"Attached":self.usbAttached?:@{}});};
         if([command[@"Action"] isEqual:@"usb-disconnect"]){[self.usbClient disconnectDevice:identifier control:self.control completion:done];return;}
-        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
-        for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
-        NSError *error=nil;NSDictionary *storage=VIMHostUSBStorageInfo(selected,protected,&error);
-        if(!storage||[storage[@"Protected"] boolValue]){done(error?:VIMSessionError(@"The selected USB device contains the app or a virtual Mac library."));return;}
-        void (^connect)(void)=^{[self.usbClient prepareWithCompletion:^(NSError *failure){if(failure){done(failure);return;}
-            [self.usbClient connectDevice:selected processID:self.task.processIdentifier directory:self.runtimeDirectory control:self.control completion:done];
-        }];};
-        BOOL mounted=[storage[@"MountedVolumes"] count]>0;
-        if(mounted&&![command[@"Unmount"] isEqual:@YES]){done(VIMSessionError(@"Explicit normal-unmount confirmation is required."));return;}
-        VIMHostRequestUSBStorageAccess(selected,protected,^(NSError *failure){
-            if(failure){done(failure);return;}
-            if(!self.task.running){done(VIMSessionError(@"This virtual Mac has stopped."));return;}
-            // Developer harness can confirm only normal unmount, never force.
-            if(mounted)VIMHostReleaseUSBDisks(selected,protected,NO,^(NSError *error){if(error)done(error);else connect();});
-            else connect();
-        });return;
+        [self ensureUSBClient];
+        [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *runError){
+            if(runError){done(runError);return;}
+            NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+            for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
+            NSError *error=nil;NSDictionary *storage=VIMHostUSBStorageInfo(selected,protected,&error);
+            if(!storage||[storage[@"Protected"] boolValue]){done(error?:VIMSessionError(@"The selected USB device contains the app or a virtual Mac library."));return;}
+            void (^connect)(void)=^{[self.usbClient prepareWithCompletion:^(NSError *failure){if(failure){done(failure);return;}
+                [self.usbClient connectDevice:selected processID:self.task.processIdentifier directory:self.runtimeDirectory control:self.control completion:done];
+            }];};
+            BOOL mounted=[storage[@"MountedVolumes"] count]>0;
+            if(mounted&&![command[@"Unmount"] isEqual:@YES]){done(VIMSessionError(@"Explicit normal-unmount confirmation is required."));return;}
+            VIMHostRequestUSBStorageAccess(selected,protected,^(NSError *failure){
+                if(failure){done(failure);return;}
+                if(!self.task.running){done(VIMSessionError(@"This virtual Mac has stopped."));return;}
+                [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *stillRunningError){
+                    if(stillRunningError){done(stillRunningError);return;}
+                    // Developer harness can confirm only normal unmount, never force.
+                    if(mounted)VIMHostReleaseUSBDisks(selected,protected,NO,^(NSError *error){if(error)done(error);else connect();});
+                    else connect();
+                }];
+            });
+        }];return;
     }
     if([command[@"Action"] isEqual:@"insert-disc"]) {
         NSString *path=command[@"Path"];
@@ -5610,20 +5861,20 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(item.action==@selector(takeScreenshot:))return self.task.running&&!self.preparing;
     if(item.action==@selector(sendForceQuitKey:)||item.action==@selector(sendMenuShortcut:))return !self.expressInputLocked&&self.task.running&&!self.preparing&&!self.isPaused&&!self.pauseTransitionPending;
     if([@[@"undo:",@"cut:",@"copy:",@"paste:",@"selectAll:"] containsObject:NSStringFromSelector(item.action)])return !self.expressInputLocked&&self.task.running&&!self.isPaused&&!self.pauseTransitionPending;
-    if(item.action==@selector(shutdown:))return self.task.running&&self.shutdownButton.enabled&&!self.preparing&&!self.shutdownRequested;
+    if(item.action==@selector(shutdown:))return self.task.running&&self.shutdownButton.enabled&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested;
     if(item.action==@selector(forceStop:))return self.task.running;
     if(item.action==@selector(togglePause:)) {
         BOOL paused=self.isPaused;
         item.title=paused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause");
         item.image=VIMSystemSymbolImage(paused?@"play.fill":@"pause.fill",item.title);
         item.state=paused?NSControlStateValueOn:NSControlStateValueOff;
-        return self.task.running&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+        return self.task.running&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
     }
     if(item.action==@selector(pauseMachine:)) {
-        return self.task.running&&!self.isPaused&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+        return self.task.running&&!self.isPaused&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
     }
     if(item.action==@selector(resumeMachine:)) {
-        return self.task.running&&self.isPaused&&!self.preparing&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
+        return self.task.running&&self.isPaused&&!self.preparing&&!self.startupCoordinationPending&&!self.shutdownRequested&&!self.forceResetRequested&&!self.pauseTransitionPending;
     }
     if(item.action==@selector(toggleUSBDevice:))return self.task.running&&self.shutdownButton.enabled;
     if(item.action==@selector(copyGuestIPAddress:))return self.task.running&&self.networkLinkConnected&&[self.guestIPAddresses containsObject:item.representedObject];
@@ -5937,6 +6188,368 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         self.usbClient.useXHCIOnly=winUSB3;
     }
 }
+- (void)abortBootUSBDevices:(NSArray<NSDictionary *> *)bootList fromIndex:(NSUInteger)index completion:(void (^)(void))completion {
+    if(!self.task.running||index>=bootList.count){if(completion)completion();return;}
+    __weak VIMSession *weakSelf=self;
+    [self.usbClient abortBootDevice:bootList[index] control:self.control completion:^{
+        VIMSession *cur=weakSelf;
+        if(!cur||!cur.task.running){if(completion)completion();return;}
+        [cur abortBootUSBDevices:bootList fromIndex:index+1 completion:completion];
+    }];
+}
+- (void)waitForPreservedUSBDevice:(NSDictionary *)preserved
+                         deadline:(NSTimeInterval)deadline
+                       completion:(void (^)(NSDictionary *matched,BOOL replaced))completion {
+    if(!self.task.running||self.shutdownRequested||self.forceResetRequested){completion(nil,NO);return;}
+    BOOL locationOccupiedByDifferentDevice=NO;
+    for(NSDictionary *candidate in VIMHostUSBDevices()) {
+        if(VIMHostUSBDeviceMatchesPreserved(candidate,preserved)) {
+            completion(candidate,NO);
+            return;
+        }
+        if([candidate[@"LocationID"] isEqual:preserved[@"LocationID"]]) {
+            locationOccupiedByDifferentDevice=YES;
+        }
+    }
+    if(locationOccupiedByDifferentDevice){completion(nil,YES);return;}
+    if(NSProcessInfo.processInfo.systemUptime>=deadline){completion(nil,NO);return;}
+    __weak VIMSession *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        VIMSession *cur=weakSelf;
+        if(!cur||!cur.task.running||cur.shutdownRequested||cur.forceResetRequested){completion(nil,NO);return;}
+        [cur waitForPreservedUSBDevice:preserved deadline:deadline completion:completion];
+    });
+}
+- (void)attachBootUSBDevices:(NSArray<NSDictionary *> *)bootList
+                       index:(NSUInteger)index
+                   protected:(NSArray *)protected
+                  completion:(void (^)(void))completion {
+    NSTask *launchTask=self.task;
+    if(!launchTask||!launchTask.running||self.shutdownRequested||self.forceResetRequested||index>=bootList.count){if(completion)completion();return;}
+    NSDictionary *prepared=bootList[index];
+    NSDictionary *preserved=prepared[@"Device"];
+    NSString *identifier=prepared[@"Identifier"];
+    __weak VIMSession *weakSelf=self;
+    void (^advance)(void)=^{
+        VIMSession *cur=weakSelf;
+        if(!cur||cur.task!=launchTask||!cur.task.running||cur.shutdownRequested||cur.forceResetRequested){if(completion)completion();return;}
+        [cur attachBootUSBDevices:bootList index:index+1 protected:protected completion:completion];
+    };
+    NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+2.5;
+    [self waitForPreservedUSBDevice:preserved deadline:deadline completion:^(NSDictionary *matched,BOOL replaced){
+        VIMSession *cur=weakSelf;
+        if(!cur||cur.task!=launchTask||!cur.task.running||cur.shutdownRequested||cur.forceResetRequested){if(completion)completion();return;}
+        if(!matched) {
+            [cur.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Skipping preserved USB device \"%@\" on restart (%@).\n",
+                preserved[@"Name"]?:identifier,replaced?@"different device detected on same port":@"device did not reappear"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [cur.usbClient abortBootDevice:prepared control:cur.control completion:advance];
+            return;
+        }
+        NSDictionary *mergedMatched=VIMMergePreservedUSBDeviceMetadata(matched,preserved);
+        NSMutableDictionary *checked=[mergedMatched mutableCopy];
+        if(![VIMUSBTrimmedStringProperty(mergedMatched[@"SerialNumber"]) length])checked[@"RequireExactRegistryEntry"]=@YES;
+        BOOL knownStorage=[preserved[@"StorageInterface"] boolValue]||[mergedMatched[@"StorageInterface"] boolValue];
+        VIMRunPreservedUSBStoragePreflight(
+            knownStorage,
+            ^BOOL{
+                VIMSession *alive=weakSelf;
+                return alive&&alive.task==launchTask&&alive.task.running&&!alive.shutdownRequested&&!alive.forceResetRequested;
+            },
+            ^NSDictionary *(NSError **err){
+                return VIMHostUSBStorageInfo(checked,protected,err);
+            },
+            ^(void (^reply)(BOOL verifiedStorageAccess,NSError *error)){
+                VIMHostRequestUSBStorageAccessWithResult(checked,protected,reply);
+            },
+            ^(void (^reply)(NSError *error)){
+                VIMHostReleaseUSBDisks(checked,protected,NO,reply);
+            },
+            ^NSError *{
+                return VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped."));
+            },
+            ^NSError *{
+                return VIMSessionError(VIMLocalized(@"hostusb.this-device-contains-virtual-intel-mac-or-its-library-and-2", @"This device contains Virtual Aero Glass or its library and cannot be unmounted. Move the app and library to another drive first."));
+            },
+            ^NSError *{
+                return VIMSessionError(VIMLocalized(@"session.usb-storage-access-could-not-be-verified", @"USB storage access could not be verified before unmounting."));
+            },
+            ^(void (^releaseRemountedStorage)(void (^done)(NSError *error))){
+                VIMSession *cap=weakSelf;
+                if(!cap||cap.task!=launchTask||!cap.task.running||cap.shutdownRequested||cap.forceResetRequested){advance();return;}
+                [cap.usbClient completeBootDevice:prepared device:checked processID:cap.task.processIdentifier control:cap.control releaseMountedStorage:releaseRemountedStorage shouldAbort:^BOOL{
+                    VIMSession *live=weakSelf;
+                    return !live||live.task!=launchTask||!live.task.running||live.shutdownRequested||live.forceResetRequested;
+                } completion:^(NSError *captureError){
+                    VIMSession *doneSession=weakSelf;
+                    if(!doneSession||doneSession.task!=launchTask||!doneSession.task.running){advance();return;}
+                    BOOL qmpUncertain=(captureError&&[captureError.domain isEqual:@"VirtualIntelMac.Control"]&&captureError.code==3);
+                    if(qmpUncertain) {
+                        // Helper captured the device and the client kept its
+                        // session intact. Record it for post-reconnect
+                        // reconciliation and recover QMP before touching remaining
+                        // boot devices.
+                        if(!doneSession.usbAttached)doneSession.usbAttached=[NSMutableDictionary dictionary];
+                        if(!doneSession.usbAttachedDevices)doneSession.usbAttachedDevices=[NSMutableDictionary dictionary];
+                        doneSession.usbAttached[identifier]=mergedMatched[@"Name"];
+                        doneSession.usbAttachedDevices[identifier]=mergedMatched;
+                        [doneSession.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] QMP transport was interrupted while confirming boot USB device \"%@\" (%@); reconnecting before continuing.\n",
+                            mergedMatched[@"Name"]?:identifier,captureError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                        if(doneSession.control.isReady) {
+                            advance();
+                        } else {
+                            [doneSession.control reconnectWithCompletion:^(NSError *reconnError){
+                                VIMSession *afterReconn=weakSelf;
+                                if(!afterReconn||afterReconn.task!=launchTask||!afterReconn.task.running){if(completion)completion();return;}
+                                if(reconnError) {
+                                    // Still guaranteed in RUN_STATE_PRELAUNCH (cont
+                                    // has not been sent); abort cleanly instead of
+                                    // launching with unattached boot placeholders.
+                                    [afterReconn abortFailedPausedStartupWithError:reconnError];
+                                    return;
+                                }
+                                advance();
+                            }];
+                        }
+                        return;
+                    }
+                    if(captureError) {
+                        [doneSession.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Preserved USB device \"%@\" could not be attached before boot (%@).\n",
+                            mergedMatched[@"Name"]?:identifier,captureError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                    } else {
+                        if(!doneSession.usbAttached)doneSession.usbAttached=[NSMutableDictionary dictionary];
+                        if(!doneSession.usbAttachedDevices)doneSession.usbAttachedDevices=[NSMutableDictionary dictionary];
+                        doneSession.usbAttached[identifier]=mergedMatched[@"Name"];
+                        doneSession.usbAttachedDevices[identifier]=mergedMatched;
+                        [doneSession.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Preserved USB device \"%@\" attached to guest controller before firmware boot.\n",
+                            mergedMatched[@"Name"]?:identifier] dataUsingEncoding:NSUTF8StringEncoding]];
+                    }
+                    advance();
+                }];
+            },
+            ^(NSString *reason){
+                VIMSession *aborted=weakSelf;
+                if(!aborted||aborted.task!=launchTask||!aborted.task.running){advance();return;}
+                [aborted.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Skipping preserved USB device \"%@\" (%@).\n",
+                    mergedMatched[@"Name"]?:identifier,reason?:@"authorization unavailable"] dataUsingEncoding:NSUTF8StringEncoding]];
+                [aborted.usbClient abortBootDevice:prepared control:aborted.control completion:advance];
+            });
+    }];
+}
+- (void)reconcileAttachedBootUSBDevicesWithResultCompletion:(void (^)(BOOL transportUncertain))completion {
+    if(!self.task.running||!self.usbClient||!self.usbAttached.count) {
+        if(completion)completion(NO);
+        return;
+    }
+    NSArray<NSString *> *identifiers=[self.usbAttached.allKeys copy];
+    __weak VIMSession *weakSelf=self;
+    [self.usbClient reconcileBootDevices:identifiers control:self.control resultCompletion:^(NSSet<NSString *> *dropped,BOOL transportUncertain){
+        VIMSession *cur=weakSelf;
+        if(cur&&dropped.count) {
+            for(NSString *identifier in dropped) {
+                NSString *name=cur.usbAttached[identifier]?:identifier;
+                [cur.usbAttached removeObjectForKey:identifier];
+                [cur.usbAttachedDevices removeObjectForKey:identifier];
+                [cur.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Removed disconnected boot USB device \"%@\".\n",name] dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+            [cur refreshUSBToolbar:nil];
+        }
+        if(completion)completion(transportUncertain);
+    }];
+}
+- (void)applyInitialNetworkLinkDownWithRemainingAttempts:(NSUInteger)remainingAttempts completion:(void (^)(NSError *))completion {
+    if(!self.task.running){if(completion)completion(VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+    __weak VIMSession *weakSelf=self;
+    [self.control execute:@"set_link" arguments:@{@"name":@"ethernet",@"up":@NO} completion:^(id result,NSError *error){
+        (void)result;
+        VIMSession *cur=weakSelf;
+        if(!cur||!cur.task.running){if(completion)completion(error?:VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+        if(!error){if(completion)completion(nil);return;}
+        if(remainingAttempts==0||cur.shutdownRequested||cur.forceResetRequested){if(completion)completion(error);return;}
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(400*NSEC_PER_MSEC)),dispatch_get_main_queue(),^{
+            VIMSession *retry=weakSelf;
+            if(!retry||!retry.task.running){if(completion)completion(error);return;}
+            if(retry.control.isReady) {
+                [retry applyInitialNetworkLinkDownWithRemainingAttempts:remainingAttempts-1 completion:completion];
+                return;
+            }
+            [retry.control reconnectWithCompletion:^(NSError *reconnError){
+                if(reconnError){if(completion)completion(reconnError);return;}
+                [weakSelf applyInitialNetworkLinkDownWithRemainingAttempts:remainingAttempts-1 completion:completion];
+            }];
+        });
+    }];
+}
+- (void)abortFailedPausedStartupWithError:(NSError *)error {
+    BOOL hadShutdownRequested=self.shutdownRequested;
+    BOOL preserveRequestedReset=VIMShouldPreserveResetOnPrelaunchAbort(self.forceResetRequested,self.shutdownRequested);
+    self.startupCoordinationPending=NO;
+    self.usbOperationPending=NO;
+    for(NSDictionary *prepared in self.pendingBootUSBAttachments) {
+        [prepared[@"Listener"] closeAndReturnError:NULL];
+        NSString *path=prepared[@"Path"];
+        if(path.length)unlink(path.fileSystemRepresentation);
+    }
+    if(!preserveRequestedReset) {
+        self.pendingBootUSBAttachments=nil;
+        self.usbAttached=nil;
+        self.usbAttachedDevices=nil;
+        self.forceResetRequested=NO;
+        self.relaunchToBootMenu=NO;
+        self.relaunchForGraphics=NO;
+        self.relaunchForGuestReboot=NO;
+        self.shutdownRequested=YES;
+    }
+    [self.usbClient stop];self.usbClient=nil;
+    [self updatePauseToolbarItem];
+    [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] %@; terminating prelaunch instance.\n",
+        (error&&!preserveRequestedReset&&!hadShutdownRequested)?
+            [NSString stringWithFormat:@"Startup failed while paused in prelaunch (%@)",error.localizedDescription?:@"unknown error"]:
+            (preserveRequestedReset?@"Startup cancelled for requested reset while paused in prelaunch":@"Startup cancelled while paused in prelaunch")] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(self.task.running)VIMForceTerminateTask(self.task);
+    if(error&&!preserveRequestedReset&&!hadShutdownRequested)VIMPresentError(error,self.window);
+}
+- (void)handleUncertainStartupRecoveryFailure:(NSError *)error {
+    self.startupCoordinationPending=NO;
+    self.shutdownButton.enabled=YES;
+    [self updatePauseToolbarItem];
+    [self refreshRunState];
+    [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Control channel could not confirm guest state after resume (%@); leaving VM running to avoid data loss.\n",
+        error.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+    if(error)VIMPresentError(error,self.window);
+}
+- (void)reconcilePostResumeBootUSBWithRemainingAttempts:(NSUInteger)remainingAttempts {
+    [self reconcilePostResumeBootUSBWithRemainingAttempts:remainingAttempts forceRecovery:NO];
+}
+- (void)reconcilePostResumeBootUSBWithRemainingAttempts:(NSUInteger)remainingAttempts forceRecovery:(BOOL)forceRecovery {
+    NSTask *launchTask=self.task;
+    BOOL needsReconcile=(self.usbClient&&self.usbAttached.count>0);
+    BOOL needsControlRecovery=(self.control&&!self.control.isReady);
+    if(!launchTask||!launchTask.running||(!forceRecovery&&!needsReconcile&&!needsControlRecovery))return;
+    __weak VIMSession *weakSelf=self;
+    void (^runReconcile)(void)=^{
+        VIMSession *live=weakSelf;
+        if(!live||live.task!=launchTask||!live.task.running)return;
+        [live reconcileAttachedBootUSBDevicesWithResultCompletion:^(BOOL transportUncertain){
+            VIMSession *after=weakSelf;
+            if(!after||after.task!=launchTask||!after.task.running)return;
+            if(!transportUncertain) {
+                [after refreshRunState];
+                return;
+            }
+            if(remainingAttempts==0) {
+                [after.log writeData:[@"[Virtual Aero Glass] Post-resume boot USB reconciliation failed after QMP reconnect retries.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+                [after refreshRunState];
+                VIMPresentError(VIMSessionError(VIMLocalized(@"session.the-control-connection-was-interrupted-while-verifying-boot-usb-devices", @"The control connection was interrupted while verifying boot USB devices.")),after.window);
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(500*NSEC_PER_MSEC)),dispatch_get_main_queue(),^{
+                VIMSession *retry=weakSelf;
+                if(!retry||retry.task!=launchTask||!retry.task.running)return;
+                [retry reconcilePostResumeBootUSBWithRemainingAttempts:remainingAttempts-1 forceRecovery:YES];
+            });
+        }];
+    };
+    if(self.control.isReady) {
+        runReconcile();
+        return;
+    }
+    [self.control reconnectWithCompletion:^(NSError *reconnError){
+        VIMSession *afterReconn=weakSelf;
+        if(!afterReconn||afterReconn.task!=launchTask||!afterReconn.task.running)return;
+        if(reconnError) {
+            if(remainingAttempts==0) {
+                [afterReconn.log writeData:[[NSString stringWithFormat:@"[Virtual Aero Glass] Control channel reconnect failed after guest resume (%@).\n",
+                    reconnError.localizedDescription?:@"unknown error"] dataUsingEncoding:NSUTF8StringEncoding]];
+                [afterReconn refreshRunState];
+                VIMPresentError(reconnError,afterReconn.window);
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(500*NSEC_PER_MSEC)),dispatch_get_main_queue(),^{
+                VIMSession *retry=weakSelf;
+                if(!retry||retry.task!=launchTask||!retry.task.running)return;
+                [retry reconcilePostResumeBootUSBWithRemainingAttempts:remainingAttempts-1 forceRecovery:YES];
+            });
+            return;
+        }
+        runReconcile();
+    }];
+}
+- (void)completePausedStartupWithNetworkDisconnected:(BOOL)networkDisconnected windowsGuest:(BOOL)windowsGuest remainingAttempts:(NSUInteger)remainingAttempts {
+    [self completePausedStartupWithNetworkDisconnected:networkDisconnected windowsGuest:windowsGuest remainingAttempts:remainingAttempts confirmedPaused:YES];
+}
+- (void)completePausedStartupWithNetworkDisconnected:(BOOL)networkDisconnected windowsGuest:(BOOL)windowsGuest remainingAttempts:(NSUInteger)remainingAttempts confirmedPaused:(BOOL)confirmedPaused {
+    NSTask *launchTask=self.task;
+    if(!launchTask||!launchTask.running){self.startupCoordinationPending=NO;[self updatePauseToolbarItem];return;}
+    __weak VIMSession *weakSelf=self;
+    VIMCoordinatePausedStartup(
+        networkDisconnected,
+        remainingAttempts,
+        confirmedPaused,
+        ^BOOL{
+            VIMSession *cur=weakSelf;
+            if(!cur||cur.task!=launchTask||!cur.task.running) {
+                if(cur){cur.startupCoordinationPending=NO;[cur updatePauseToolbarItem];}
+                return NO;
+            }
+            return YES;
+        },
+        ^BOOL{
+            VIMSession *cur=weakSelf;
+            return !cur||cur.shutdownRequested||cur.forceResetRequested;
+        },
+        ^BOOL{
+            VIMSession *cur=weakSelf;
+            return cur.control.isReady;
+        },
+        ^(void (^done)(NSError *error)){
+            VIMSession *cur=weakSelf;
+            if(!cur){done(VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+            [cur.control reconnectWithCompletion:done];
+        },
+        ^(void (^done)(BOOL transportUncertain)){
+            VIMSession *cur=weakSelf;
+            if(!cur){done(YES);return;}
+            [cur reconcileAttachedBootUSBDevicesWithResultCompletion:done];
+        },
+        ^(NSString *command,void (^done)(id result,NSError *error)){
+            VIMSession *cur=weakSelf;
+            if(!cur){done(nil,VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+            [cur.control execute:command arguments:@{} completion:done];
+        },
+        ^(void (^done)(NSError *error)){
+            VIMSession *cur=weakSelf;
+            if(!cur){done(VIMSessionError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual machine has stopped.")));return;}
+            [cur applyInitialNetworkLinkDownWithRemainingAttempts:1 completion:done];
+        },
+        ^(void (^work)(void)){
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(400*NSEC_PER_MSEC)),dispatch_get_main_queue(),work);
+        },
+        ^NSError *{
+            return VIMSessionError(VIMLocalized(@"session.the-control-connection-did-not-confirm-guest-startup", @"The control connection did not confirm guest startup."));
+        },
+        ^NSError *{
+            return VIMSessionError(VIMLocalized(@"session.the-control-connection-was-interrupted-while-verifying-boot-usb-devices", @"The control connection was interrupted while verifying boot USB devices."));
+        },
+        ^NSError *(NSString *runState){
+            return VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.the-virtual-machine-entered-an-unexpected-state-during-startup", @"The virtual machine entered an unexpected state (%@) during startup."),runState?:@"unknown"]);
+        },
+        ^{
+            VIMSession *live=weakSelf;
+            if(!live||live.task!=launchTask||!live.task.running)return;
+            live.startupCoordinationPending=NO;
+            live.shutdownButton.enabled=YES;
+            [live updatePauseToolbarItem];
+            [live refreshRunState];
+            if(windowsGuest&&live.bootToFirmwareRequested)[live startBootMenuKeyInjection];
+            [live reconcilePostResumeBootUSBWithRemainingAttempts:3];
+        },
+        ^(NSError *error){
+            [weakSelf abortFailedPausedStartupWithError:error];
+        },
+        ^(NSError *error){
+            [weakSelf handleUncertainStartupRecoveryFailure:error];
+        });
+}
 - (void)toggleUSBDevice:(NSMenuItem *)sender {
     if(self.usbOperationPending||!self.task.running)return;
     NSDictionary *device=sender.representedObject;NSString *identifier=device[@"Identifier"];
@@ -5946,52 +6559,88 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         self.usbOperationPending=YES;
         [self.usbClient disconnectDevice:identifier control:self.control completion:^(NSError *error){
             weakSelf.usbOperationPending=NO;
-            if(error)VIMPresentError(error,weakSelf.window);else [weakSelf.usbAttached removeObjectForKey:identifier];
+            if(error)VIMPresentError(error,weakSelf.window);
+            else {[weakSelf.usbAttached removeObjectForKey:identifier];[weakSelf.usbAttachedDevices removeObjectForKey:identifier];}
         }];
         return;
     }
-    NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
-    for(VIMSession *session in sessions.allValues)if(session.machine.URL)[protected addObject:session.machine.URL];
-    NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
-    if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Aero Glass, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first.")),self.window);return;}
-    void (^connect)(void)=^{
-        VIMSession *session=weakSelf;if(!session.task.running)return;
-        session.usbOperationPending=YES;
-        [session ensureUSBClient];
-        [session.usbClient prepareWithCompletion:^(NSError *error){
-            if(error||!weakSelf.task.running){weakSelf.usbOperationPending=NO;if(error)VIMPresentError(error,weakSelf.window);return;}
-            [weakSelf.usbClient connectDevice:device processID:weakSelf.task.processIdentifier directory:weakSelf.runtimeDirectory control:weakSelf.control completion:^(NSError *captureError){
-                weakSelf.usbOperationPending=NO;
-                if(captureError)VIMPresentError(captureError,weakSelf.window);else weakSelf.usbAttached[identifier]=device[@"Name"];
+    self.usbOperationPending=YES;
+    [self ensureUSBClient];
+    [self.usbClient verifyGuestRunningWithControl:self.control completion:^(NSError *runError){
+        VIMSession *session=weakSelf;
+        if(!session)return;
+        session.usbOperationPending=NO;
+        if(runError){VIMPresentError(runError,session.window);return;}
+        if(!session.task.running)return;
+        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+        for(VIMSession *other in sessions.allValues)if(other.machine.URL)[protected addObject:other.machine.URL];
+        NSError *failure=nil;NSDictionary *storage=VIMHostUSBStorageInfo(device,protected,&failure);
+        if(!storage||[storage[@"Protected"] boolValue]){VIMPresentError(failure?:VIMSessionError(VIMLocalized(@"session.this-device-contains-virtual-intel-mac-a-virtual-mac-or", @"This device contains Virtual Aero Glass, a virtual machine, or its library and cannot be unmounted. Move those files to another drive first.")),session.window);return;}
+        void (^connect)(void)=^{
+            VIMSession *active=weakSelf;if(!active.task.running)return;
+            active.usbOperationPending=YES;
+            [active ensureUSBClient];
+            [active.usbClient prepareWithCompletion:^(NSError *error){
+                if(error||!weakSelf.task.running){weakSelf.usbOperationPending=NO;if(error)VIMPresentError(error,weakSelf.window);return;}
+                [weakSelf.usbClient connectDevice:device processID:weakSelf.task.processIdentifier directory:weakSelf.runtimeDirectory control:weakSelf.control completion:^(NSError *captureError){
+                    weakSelf.usbOperationPending=NO;
+                    if(captureError)VIMPresentError(captureError,weakSelf.window);
+                    else {
+                        weakSelf.usbAttached[identifier]=device[@"Name"];
+                        if(!weakSelf.usbAttachedDevices)weakSelf.usbAttachedDevices=[NSMutableDictionary dictionary];
+                        weakSelf.usbAttachedDevices[identifier]=device;
+                    }
+                }];
             }];
-        }];
-    };
-    void (^requestAccess)(void (^)(void))=^(void (^next)(void)){
-        weakSelf.usbOperationPending=YES;
-        VIMHostRequestUSBStorageAccess(device,protected,^(NSError *error){
-            weakSelf.usbOperationPending=NO;
-            if(error){VIMPresentError(error,weakSelf.window);return;}
-            if(weakSelf.task.running)next();
-        });
-    };
-    if(![storage[@"MountedVolumes"] count]){requestAccess(connect);return;}
-    NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.connect-to-this-virtual-mac", @"Connect “%@” to this virtual machine?"),device[@"Name"]];
-    alert.informativeText=VIMLocalized(@"session.its-disks-must-first-be-unmounted-from-this-mac-save", @"Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual machine instead.");
-    [alert addButtonWithTitle:VIMLocalized(@"session.unmount-and-connect", @"Unmount and Connect")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-unmount", @"Force Unmount…")];
-    VIMPresentAlert(alert,self.window,^(NSModalResponse response){
-        if(response==NSAlertSecondButtonReturn)return;
-        void (^unmount)(BOOL)=^(BOOL force){
-            requestAccess(^{
-                weakSelf.usbOperationPending=YES;
-                [weakSelf releaseUSBDisks:device protected:protected force:force completion:^{connect();}];
+        };
+        void (^requestAccess)(void (^)(void))=^(void (^next)(void)){
+            weakSelf.usbOperationPending=YES;
+            VIMHostRequestUSBStorageAccess(device,protected,^(NSError *error){
+                VIMSession *active=weakSelf;
+                if(!active)return;
+                active.usbOperationPending=NO;
+                if(error){VIMPresentError(error,active.window);return;}
+                if(active.task.running)next();
             });
         };
-        if(response==NSAlertFirstButtonReturn){unmount(NO);return;}
-        NSAlert *confirm=[NSAlert new];confirm.messageText=[NSString stringWithFormat:VIMLocalized(@"session.force-unmount-2", @"Force unmount “%@”?"),device[@"Name"]];
-        confirm.informativeText=VIMLocalized(@"session.unsaved-changes-on-this-device-may-be-lost-close-apps", @"Unsaved changes on this device may be lost. Close apps using it first if possible.");
-        [confirm addButtonWithTitle:VIMLocalized(@"session.force-unmount-and-connect", @"Force Unmount and Connect")];[confirm addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
-        VIMPresentAlert(confirm,weakSelf.window,^(NSModalResponse answer){if(answer==NSAlertFirstButtonReturn)unmount(YES);});
-    });
+        if(![storage[@"MountedVolumes"] count]){requestAccess(connect);return;}
+        NSAlert *alert=[NSAlert new];alert.messageText=[NSString stringWithFormat:VIMLocalized(@"session.connect-to-this-virtual-mac", @"Connect “%@” to this virtual machine?"),device[@"Name"]];
+        alert.informativeText=VIMLocalized(@"session.its-disks-must-first-be-unmounted-from-this-mac-save", @"Its disks must first be unmounted from this Mac. Save your work on this device before continuing. They’ll be available to the virtual machine instead.");
+        [alert addButtonWithTitle:VIMLocalized(@"session.unmount-and-connect", @"Unmount and Connect")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-unmount", @"Force Unmount…")];
+        VIMPresentAlert(alert,session.window,^(NSModalResponse response){
+            if(response==NSAlertSecondButtonReturn)return;
+            void (^unmount)(BOOL)=^(BOOL force){
+                if(!weakSelf.task.running)return;
+                weakSelf.usbOperationPending=YES;
+                [weakSelf ensureUSBClient];
+                [weakSelf.usbClient verifyGuestRunningWithControl:weakSelf.control completion:^(NSError *stillRunningError){
+                    VIMSession *active=weakSelf;
+                    if(!active)return;
+                    active.usbOperationPending=NO;
+                    if(stillRunningError){VIMPresentError(stillRunningError,active.window);return;}
+                    if(!active.task.running)return;
+                    requestAccess(^{
+                        VIMSession *ready=weakSelf;
+                        if(!ready||!ready.task.running)return;
+                        ready.usbOperationPending=YES;
+                        [ready ensureUSBClient];
+                        [ready.usbClient verifyGuestRunningWithControl:ready.control completion:^(NSError *postAuthError){
+                            VIMSession *live=weakSelf;
+                            if(!live)return;
+                            if(postAuthError){live.usbOperationPending=NO;VIMPresentError(postAuthError,live.window);return;}
+                            if(!live.task.running){live.usbOperationPending=NO;return;}
+                            [live releaseUSBDisks:device protected:protected force:force completion:^{connect();}];
+                        }];
+                    });
+                }];
+            };
+            if(response==NSAlertFirstButtonReturn){unmount(NO);return;}
+            NSAlert *confirm=[NSAlert new];confirm.messageText=[NSString stringWithFormat:VIMLocalized(@"session.force-unmount-2", @"Force unmount “%@”?"),device[@"Name"]];
+            confirm.informativeText=VIMLocalized(@"session.unsaved-changes-on-this-device-may-be-lost-close-apps", @"Unsaved changes on this device may be lost. Close apps using it first if possible.");
+            [confirm addButtonWithTitle:VIMLocalized(@"session.force-unmount-and-connect", @"Force Unmount and Connect")];[confirm addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+            VIMPresentAlert(confirm,weakSelf.window,^(NSModalResponse answer){if(answer==NSAlertFirstButtonReturn)unmount(YES);});
+        });
+    }];
 }
 - (void)releaseUSBDisks:(NSDictionary *)device protected:(NSArray *)protected force:(BOOL)force completion:(void (^)(void))completion {
     __weak VIMSession *weakSelf=self;
@@ -6005,7 +6654,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         VIMPresentAlert(alert,session.window,^(NSModalResponse answer){
             if(answer==NSAlertSecondButtonReturn&&weakSelf.task.running) {
                 weakSelf.usbOperationPending=YES;
-                [weakSelf releaseUSBDisks:device protected:protected force:YES completion:completion];
+                [weakSelf ensureUSBClient];
+                [weakSelf.usbClient verifyGuestRunningWithControl:weakSelf.control completion:^(NSError *recheckError){
+                    if(!weakSelf)return;
+                    if(recheckError){weakSelf.usbOperationPending=NO;VIMPresentError(recheckError,weakSelf.window);return;}
+                    if(!weakSelf.task.running){weakSelf.usbOperationPending=NO;return;}
+                    [weakSelf releaseUSBDisks:device protected:protected force:YES completion:completion];
+                }];
             }
         });
     });
@@ -8875,7 +9530,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }];
 }
 - (void)shutdown:(id)sender {
-    if(!self.task.running||self.shutdownRequested||self.preparing)return;
+    if(!self.task.running||self.shutdownRequested||self.preparing||self.startupCoordinationPending)return;
     [self captureLibraryThumbnailForced:YES];
     self.relaunchForGraphics=NO;
     self.forceResetRequested=NO;self.shutdownRequested=YES;self.shutdownButton.enabled=NO;[self.displayView releasePressedKeys];
@@ -8978,7 +9633,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (IBAction)pauseMachine:(id)sender {
     (void)sender;
-    if(!self.task.running||!self.control||self.isPaused||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
+    if(!self.task.running||!self.control||self.isPaused||self.startupCoordinationPending||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
     // The view emits one synchronous release batch on the main thread.
     // Admit it through the normal input handler before closing that gate.
     [self.displayView releasePressedKeys];
@@ -8995,7 +9650,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (IBAction)resumeMachine:(id)sender {
     (void)sender;
-    if(!self.task.running||!self.control||!self.isPaused||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
+    if(!self.task.running||!self.control||!self.isPaused||self.startupCoordinationPending||self.pauseTransitionPending||self.shutdownRequested||self.forceResetRequested)return;
     NSUInteger generation=[self beginPauseTransition];
     __weak VIMSession *weakSelf=self;
     [self.control execute:@"cont" arguments:@{} completion:^(id result,NSError *error){
@@ -9143,7 +9798,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.controlRetryTimer invalidate];self.controlRetryTimer=nil;
     self.bootPolicyPending=NO;self.bootPolicyCheckedBoot=nil;self.mojaveAppPolicyBoot=nil;
     self.networkStarting=NO;[self.networkClient stop];self.networkClient=nil;self.guestIPAddresses=nil;
-    [self.usbClient stop];self.usbClient=nil;self.usbOperationPending=NO;self.usbAttached=nil;
+    [self.usbClient stop];self.usbClient=nil;self.usbOperationPending=NO;self.startupCoordinationPending=NO;self.usbAttached=nil;self.usbAttachedDevices=nil;self.pendingBootUSBAttachments=nil;self.preservedUSBDevices=nil;
     [self.smbService stop];self.smbService=nil;
     [self.sharedFolderServer stop];self.sharedFolderServer=nil;
     self.windowsAgent.devRpcAllowed=NO;
