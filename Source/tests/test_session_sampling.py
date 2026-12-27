@@ -24,6 +24,7 @@ sys.stdin.read()
 MASTER = """
 import subprocess, sys
 workers = []
+eof_reached = False
 try:
     for _ in range(3):
         worker = subprocess.Popen([sys.executable, '-S', '-c', sys.argv[1]],
@@ -33,9 +34,21 @@ try:
             sys.exit(1)
     print('ready', flush=True)
     sys.stdin.read()
+    eof_reached = True
 finally:
+    if not eof_reached:
+        for worker in workers:
+            if worker.poll() is None:
+                try:
+                    worker.terminate()
+                except OSError:
+                    pass
     for worker in workers:
-        worker.wait()
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait()
 """
 
 
@@ -101,3 +114,36 @@ class SessionSamplingTests(unittest.TestCase):
             # Sampling the master directly includes its workers even with
             # the old depth-one implementation. The root must include them too.
             check_tree([[MASTER, CHILD]], grandchildren=3)
+
+    def test_master_abnormal_startup_terminates_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / 'started'
+            failing_worker = (
+                f"import os, sys\n"
+                f"p = {str(marker)!r}\n"
+                f"try:\n"
+                f"    fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n"
+                f"    os.close(fd)\n"
+                f"except FileExistsError:\n"
+                f"    sys.exit(2)\n"
+                f"print('ready', flush=True)\n"
+                f"sys.stdin.read()\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, '-S', '-c', MASTER, failing_worker],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            try:
+                # Keep stdin open: MASTER must terminate already-spawned workers
+                # instead of deadlocking in finally waiting on inherited stdin.
+                self.assertEqual(proc.stdout.readline(), b'')
+                self.assertEqual(proc.wait(timeout=5), 1)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdin:
+                    proc.stdin.close()
+                if proc.stdout:
+                    proc.stdout.close()

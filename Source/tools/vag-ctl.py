@@ -624,6 +624,29 @@ class SwapUsage(ctypes.Structure):
                 ("encrypted", ctypes.c_int)]
 
 
+_MAX_CHILD_PID_CAPACITY = 65536
+_PERFORMANCE_SAMPLE_KEYS = ("ConfiguredMiB", "VCPUs", "AgentConnected", "Visible", "Frame")
+
+
+def _load_darwin_lib() -> ctypes.CDLL:
+    lib = ctypes.CDLL(None)
+    lib.sysctlbyname.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.sysctlbyname.restype = ctypes.c_int
+    lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    lib.proc_pid_rusage.restype = ctypes.c_int
+    lib.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_listchildpids.restype = ctypes.c_int
+    lib.mach_timebase_info.argtypes = [ctypes.c_void_p]
+    lib.mach_timebase_info.restype = ctypes.c_int
+    return lib
+
+
 def read_sysctl(lib, key, value):
     size = ctypes.c_size_t(ctypes.sizeof(value))
     if lib.sysctlbyname(key, ctypes.byref(value), ctypes.byref(size), None, 0) or size.value != ctypes.sizeof(value):
@@ -652,18 +675,22 @@ def process_tree(lib, root):
             children = (ctypes.c_int * capacity)()
             count = lib.proc_listchildpids(pid, children, ctypes.sizeof(children))
             if count < 0:
-                raise VagCtlError(f"Cannot enumerate children of PID {pid}")
-            if count < capacity:
-                pending.extend(children[:count])
+                if pid == root:
+                    raise VagCtlError(f"Cannot enumerate children of PID {pid}")
+                break  # A short-lived worker may have exited between calls.
+            if count < capacity or capacity >= _MAX_CHILD_PID_CAPACITY:
+                pending.extend(children[:min(count, capacity)])
                 break
-            capacity *= 2
+            capacity = min(capacity * 2, _MAX_CHILD_PID_CAPACITY)
     return result
 
 
 def cpu_percent(previous, current, seconds, ns_per_tick):
     # Count only workers seen at both endpoints, never subtract a departed
     # worker's lifetime or charge a reused PID's lifetime to one interval.
-    ticks = sum(current[k][0] - previous[k][0] for k in current.keys() & previous.keys())
+    if not (seconds > 0):
+        return 0.0
+    ticks = sum(max(0, current[k][0] - previous[k][0]) for k in current.keys() & previous.keys())
     return ticks * ns_per_tick / (seconds * 1e7)
 
 
@@ -673,7 +700,7 @@ def cmd_sample(args: argparse.Namespace) -> int:
     if args.samples < 1 or not math.isfinite(args.interval) or args.interval < 0.1:
         raise VagCtlError("Use at least one sample and a finite interval >= 0.1 seconds")
     directory = resolve_vm_diag_dir(args.diag_dir, args.diag_root, args.vm)
-    lib = ctypes.CDLL(None)
+    lib = _load_darwin_lib()
     timebase = (ctypes.c_uint32 * 2)()
     if lib.mach_timebase_info(ctypes.byref(timebase)) or not timebase[1]:
         raise VagCtlError("Cannot determine the Mach clock rate")
@@ -685,8 +712,19 @@ def cmd_sample(args: argparse.Namespace) -> int:
         if reply.get("Error"):
             raise VagCtlError(reply["Error"])
         pid = reply.get("QemuPID")
-        if not isinstance(pid, int) or pid <= 0 or not reply.get("Session") or "Frame" not in reply:
+        if (
+            isinstance(pid, bool)
+            or not isinstance(pid, int)
+            or pid <= 0
+            or not isinstance(reply.get("Session"), str)
+            or not reply["Session"]
+        ):
             raise VagCtlError("Expected a running VM with performance-sample support")
+        missing = [key for key in _PERFORMANCE_SAMPLE_KEYS if key not in reply]
+        if missing:
+            raise VagCtlError(
+                f"Incomplete performance-sample reply; missing: {', '.join(missing)}"
+            )
         tree = process_tree(lib, pid)
         now = time.monotonic()
         identity = (reply["Session"], next(iter(tree)))
@@ -700,7 +738,7 @@ def cmd_sample(args: argparse.Namespace) -> int:
             cpu = cpu_percent(previous, tree, now - last, timebase[0] / timebase[1])
         pressure = read_sysctl(lib, b"kern.memorystatus_vm_pressure_level", ctypes.c_int()).value
         swap = read_sysctl(lib, b"vm.swapusage", SwapUsage())
-        row = {key: reply[key] for key in ("ConfiguredMiB", "VCPUs", "AgentConnected", "Visible", "Frame")}
+        row = {key: reply[key] for key in _PERFORMANCE_SAMPLE_KEYS}
         row.update(ElapsedSeconds=now-start, CPUPercent=cpu, Processes=len(tree),
                    FootprintBytes=sum(item[1] for item in tree.values()),
                    HostPressureLevel=pressure, HostSwapUsedBytes=swap.used)

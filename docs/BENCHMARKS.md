@@ -165,7 +165,9 @@ Apples-to-apples comparison on Windows 7 SP1 (`12` vCPUs, pure `arm64`, zero Ros
 | **Host `npt_backend_test` (`MTL_DEBUG_LAYER=1`)** | `324/0/1` (`0` errs) | **`324/0/1`** (`0` errs) | `300/2/3` (`13/13` CRCs identical) |
 | **Guest `vag-dxtest` (x64 + wow64 + x86)** | `60/60 (100%)` | **`60/60 (100%)`** (`39/39` x64+wow64, `21/21` x86) | `57/60` (upstream `dx11.rgb32_texture2d`) |
 
-## Sampling a running VM on macOS
+---
+
+## 6. Sampling a Running VM on macOS
 
 Use a private diagnostic directory and an idle test copy of the VM. Build the app
 and the CLI from the same checkout. Launch the app with an absolute VM path.
@@ -181,12 +183,15 @@ Keep the window visible and hold resolution, guest tools, vCPU count, guest
 workload, power source and host background load constant. Record the commit,
 host model and OS, guest version, RAM, backend and cache state. Compare the same
 phase across runs. For example, separate startup from the last 30 seconds of a
-quiet desktop. Agent connection is a useful milestone but does not prove the
-desktop is idle.
+quiet desktop. Windows guest agent connection is a useful milestone but does not
+prove the desktop is idle.
 
 Each JSON line records elapsed monotonic time, configured memory, vCPUs,
-guest agent connection, visibility and the following measurements.
+Windows guest agent connection, visibility and the following measurements.
 
+* `AgentConnected` reflects the Windows guest agent (`windowsAgent.isConnected`),
+  not generic non-Windows QEMU Guest Agent (QGA) connections; on non-Windows
+  guests it remains `false`.
 * `FootprintBytes` sums physical footprints for QEMU and its observable
   descendants, including renderer workers. It excludes the AppKit process.
   Shared allocations may be counted more than once. This total is distinct

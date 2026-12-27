@@ -2,6 +2,7 @@
 """Unit tests for multi-VM Source/tools/vag-ctl.py."""
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import io
 import json
@@ -113,6 +114,137 @@ class TestVagCtl(unittest.TestCase):
         before = {(1, 10): (100, 0), (2, 20): (400, 0), (3, 30): (500, 0)}
         after = {(1, 10): (200, 0), (2, 20): (600, 0), (3, 40): (1, 0)}
         self.assertEqual(vag_ctl.cpu_percent(before, after, 2, 1e6), 15)
+
+    def test_cpu_percent_guards_nonpositive_interval_and_negative_deltas(self):
+        before = {(1, 10): (500, 0), (2, 20): (100, 0)}
+        after = {(1, 10): (400, 0), (2, 20): (300, 0)}
+        self.assertEqual(vag_ctl.cpu_percent(before, after, 0, 1e6), 0.0)
+        self.assertEqual(vag_ctl.cpu_percent(before, after, -1.0, 1e6), 0.0)
+        self.assertEqual(vag_ctl.cpu_percent(before, after, float("nan"), 1e6), 0.0)
+        # Negative delta on PID 1 is clamped to 0 rather than reducing PID 2's positive delta.
+        self.assertEqual(vag_ctl.cpu_percent(before, after, 2, 1e6), 10.0)
+        self.assertEqual(
+            vag_ctl.cpu_percent({(1, 10): (500, 0)}, {(1, 10): (400, 0)}, 2, 1e6),
+            0.0,
+        )
+
+    def test_process_tree_non_root_child_enum_error_and_capacity_cap(self):
+        class FakeLib:
+            def __init__(self, rusage_map, children_fn):
+                self.rusage_map = rusage_map
+                self.children_fn = children_fn
+
+            def proc_pid_rusage(self, pid, flavor, out_ptr):
+                if pid not in self.rusage_map:
+                    return -1
+                usage = ctypes.cast(out_ptr, ctypes.POINTER(vag_ctl.RUsage)).contents
+                usage.start, usage.user, usage.system, usage.footprint = self.rusage_map[pid]
+                return 0
+
+            def proc_listchildpids(self, pid, buf, bufsize):
+                return self.children_fn(pid, buf, bufsize)
+
+        # 1. Non-root proc_listchildpids < 0 is tolerated without aborting the sample.
+        def non_root_fails(pid, buf, bufsize):
+            if pid == 100:
+                buf[0] = 200
+                buf[1] = 201
+                return 2
+            if pid == 200:
+                return -1
+            return 0
+
+        lib_ok = FakeLib(
+            {
+                100: (10, 50, 25, 1024),
+                200: (20, 10, 5, 512),
+                201: (30, 5, 5, 256),
+            },
+            non_root_fails,
+        )
+        tree = vag_ctl.process_tree(lib_ok, 100)
+        self.assertEqual(
+            tree,
+            {
+                (100, 10): (75, 1024),
+                (200, 20): (15, 512),
+                (201, 30): (10, 256),
+            },
+        )
+
+        # 2. Root proc_listchildpids < 0 still raises VagCtlError.
+        lib_root_fail = FakeLib({100: (10, 50, 25, 1024)}, lambda pid, buf, size: -1)
+        with self.assertRaisesRegex(vag_ctl.VagCtlError, "Cannot enumerate children of PID 100"):
+            vag_ctl.process_tree(lib_root_fail, 100)
+
+        # 3. Capacity doubling stops at _MAX_CHILD_PID_CAPACITY (65536) without overflowing buffersize.
+        observed_capacities: list[int] = []
+        observed_sizes: list[int] = []
+
+        def always_full(pid, buf, bufsize):
+            observed_capacities.append(len(buf))
+            observed_sizes.append(bufsize)
+            return len(buf)
+
+        lib_cap = FakeLib({100: (10, 50, 25, 1024)}, always_full)
+        tree_cap = vag_ctl.process_tree(lib_cap, 100)
+        self.assertEqual(tree_cap, {(100, 10): (75, 1024)})
+        self.assertEqual(observed_capacities[-1], vag_ctl._MAX_CHILD_PID_CAPACITY)
+        self.assertEqual(observed_capacities[-1], 65536)
+        self.assertEqual(observed_sizes[-1], 65536 * ctypes.sizeof(ctypes.c_int))
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Darwin ctypes bindings")
+    def test_darwin_lib_ctypes_signatures(self):
+        lib = vag_ctl._load_darwin_lib()
+        self.assertEqual(
+            lib.sysctlbyname.argtypes,
+            [
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ],
+        )
+        self.assertIs(lib.sysctlbyname.restype, ctypes.c_int)
+        self.assertEqual(lib.proc_pid_rusage.argtypes, [ctypes.c_int, ctypes.c_int, ctypes.c_void_p])
+        self.assertIs(lib.proc_pid_rusage.restype, ctypes.c_int)
+        self.assertEqual(lib.proc_listchildpids.argtypes, [ctypes.c_int, ctypes.c_void_p, ctypes.c_int])
+        self.assertIs(lib.proc_listchildpids.restype, ctypes.c_int)
+        self.assertEqual(lib.mach_timebase_info.argtypes, [ctypes.c_void_p])
+        self.assertIs(lib.mach_timebase_info.restype, ctypes.c_int)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires libproc")
+    def test_sampling_rejects_bool_pid_and_missing_required_keys(self):
+        directory = self._make_vm_session("bench", "Windows 7", "win7")
+        base_reply = {
+            "QemuPID": os.getpid(),
+            "Session": "sess-1",
+            "ConfiguredMiB": 1024,
+            "VCPUs": 4,
+            "AgentConnected": True,
+            "Visible": True,
+            "Frame": {"FPS": 30},
+        }
+        cases = [("bool_pid", {**base_reply, "QemuPID": True})]
+        for key in ("ConfiguredMiB", "VCPUs", "AgentConnected", "Visible", "Frame"):
+            incomplete = base_reply.copy()
+            del incomplete[key]
+            cases.append((f"missing_{key}", incomplete))
+
+        for label, bad_reply in cases:
+            with self.subTest(case=label):
+                app = MockAppResponder(directory, "sess-1", lambda request, r=bad_reply: r.copy())
+                app.start()
+                try:
+                    args = vag_ctl.build_parser().parse_args(
+                        ["--diag-dir", str(directory), "--timeout", "3", "sample", "--samples", "1",
+                         "--interval", "0.1"]
+                    )
+                    with redirect_stdout(io.StringIO()), self.assertRaises(vag_ctl.VagCtlError):
+                        vag_ctl.cmd_sample(args)
+                finally:
+                    app.stop()
 
     @unittest.skipUnless(sys.platform == "darwin", "requires libproc")
     def test_resource_sampling(self):
