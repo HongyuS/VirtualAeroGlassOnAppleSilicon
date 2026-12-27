@@ -350,6 +350,8 @@ def build_usb_deps(
         CXXFLAGS=" ".join(flags),
         LDFLAGS=" ".join(flags),
     )
+    for var in ("CPPFLAGS", "CPATH", "LIBRARY_PATH"):
+        env.pop(var, None)
 
     # 1. Static libusb-1.0 (arm64, with Darwin bulk-stream cancel patch)
     libusb_build = work / f"{arch}-libusb"

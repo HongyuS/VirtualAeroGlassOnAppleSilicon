@@ -133,12 +133,20 @@ class USBDependencies(TemporaryTest):
                 configure.write_bytes(patch.read_bytes())
 
         def build(cmd, **kwargs):
+            env = kwargs.get("env") or {}
+            for leaked in ("CPPFLAGS", "CPATH", "LIBRARY_PATH"):
+                self.assertNotIn(leaked, env)
             if cmd[1] == "install" and cmd[0] == "meson":
                 for rel in usb.REQUIRED_REL_PATHS:
                     if rel != usb.LIBUSB_LICENSE:
                         write(work / rel, b"prefix=/old\n" if rel.endswith(".pc") else b"fresh")
 
-        with (mock.patch.object(usb, "usb_inputs_hash", side_effect=lambda _: patch.read_text() if patch.exists() else "removed"),
+        with (mock.patch.dict(os.environ, {
+                  "CPPFLAGS": "-I/opt/homebrew/include",
+                  "CPATH": "/opt/homebrew/include",
+                  "LIBRARY_PATH": "/opt/homebrew/lib",
+              }),
+              mock.patch.object(usb, "usb_inputs_hash", side_effect=lambda _: patch.read_text() if patch.exists() else "removed"),
               mock.patch.object(usb, "apply_libusb_patches", side_effect=apply_patches) as patches,
               mock.patch.object(usb.shutil, "which", side_effect=lambda tool: tool),
               mock.patch.object(usb.subprocess, "check_output", return_value="/sdk"),
@@ -544,7 +552,8 @@ class Packaging(TemporaryTest):
                   mock.patch.object(windows, "__file__", str(self.source / "scripts" / args[0])),
                   mock.patch.object(windows, "_load_packager", return_value=fake_pkg),
                   mock.patch.object(windows, "run") as run,
-                  mock.patch.object(usb, "verify_qemu_linkage"),
+                  mock.patch.object(windows, "detect_brew_prefix", return_value=Path("/opt/homebrew")),
+                  mock.patch.object(usb, "verify_qemu_linkage") as verify_linkage,
                   mock.patch.object(usb, "usb_deps_outputs_ready", return_value=True),
                   mock.patch.object(usb, "build_usb_deps", return_value=self.deps),
                   mock.patch.object(signing, "resolve_certificate", return_value=cert),
@@ -552,6 +561,8 @@ class Packaging(TemporaryTest):
                 windows.main()
                 run.assert_any_call(["ninja", "-j2", "qemu-system-x86_64", "qemu-img"], cwd=self.qemu)
                 self.assertFalse(any(call.args[0][0].endswith("/configure") for call in run.call_args_list))
+                verify_linkage.assert_called_once()
+                self.assertIn(Path("/opt/homebrew/lib"), verify_linkage.call_args.args[1])
                 run.assert_any_call(signing.codesign_flags(cert) + [str(self.app)])
                 self.assertEqual(build.called, bool(cert.apple_kind))
                 self.assertEqual(fake_pkg.relocate_macho.call_count, 2)
@@ -593,6 +604,72 @@ class Packaging(TemporaryTest):
         self.assertEqual(hashes[0], hashes[1])
         self.assertNotEqual(hashes[1], hashes[2])
 
+    def test_build_dmg_local_and_apple_signing_identity_resolution(self):
+        dmg = load_script("build-dmg")
+        app = self.root / "Virtual Aero Glass.app"
+        write(app / "Contents/Info.plist", plistlib.dumps({"CFBundleIdentifier": APP_ID}))
+        local_cert = signing.CertificateInfo(FINGERPRINT, signing.LOCAL_NAME, signing.LOCAL_NAME)
+        cases = (
+            ("local", local_cert, "--timestamp=none"),
+            (FINGERPRINT, local_cert, "--timestamp=none"),
+            (DEV_ID, developer_cert(), "--timestamp"),
+            ("-", None, None),
+            ("", None, None),
+        )
+        for requested, resolved_cert, expected_ts in cases:
+            with self.subTest(requested=requested):
+                out_dmg = self.root / f"out-{requested or 'empty'}.dmg"
+                codesign_cmds = []
+
+                def fake_render(*, work_dir, **_kwargs):
+                    bg = write(work_dir / "background.tiff", b"tiff")
+                    icns = write(work_dir / "VolumeIcon.icns", b"icns")
+                    return bg, icns
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[:2] == ["hdiutil", "attach"]:
+                        mp = cmd[cmd.index("-mountpoint") + 1]
+                        plist_out = plistlib.dumps(
+                            {"system-entities": [{"dev-entry": "/dev/disk99", "mount-point": mp}]}
+                        ).decode("utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, plist_out, "")
+                    if cmd[0] == "ditto":
+                        Path(cmd[2]).mkdir(parents=True, exist_ok=True)
+                    elif cmd[:2] == ["hdiutil", "convert"]:
+                        out_path = Path(cmd[cmd.index("-o") + 1])
+                        out_path.write_bytes(b"udzo-dmg")
+                    elif cmd[0] == "codesign":
+                        codesign_cmds.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with (mock.patch("sys.stdout", new_callable=io.StringIO),
+                      mock.patch.object(dmg, "measure_dir_mib", return_value=10),
+                      mock.patch.object(dmg, "render_assets", side_effect=fake_render),
+                      mock.patch.object(dmg, "run", side_effect=fake_run),
+                      mock.patch.object(dmg, "hide_path"),
+                      mock.patch.object(dmg, "hide_extension"),
+                      mock.patch.object(dmg, "set_custom_volume_icon_flag"),
+                      mock.patch.object(dmg, "write_dmg_ds_store", side_effect=lambda *, mount_point, **_: write(mount_point / ".DS_Store", b"ds")),
+                      mock.patch.object(dmg, "detach_volume"),
+                      mock.patch.object(dmg.build_signing, "resolve_certificate", return_value=resolved_cert) as resolve_cert):
+                    rc = dmg.main([
+                        "--app", str(app),
+                        "--output", str(out_dmg),
+                        "--signing-identity", requested,
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertTrue(out_dmg.is_file())
+                if resolved_cert is None:
+                    resolve_cert.assert_not_called()
+                    self.assertEqual(codesign_cmds, [])
+                else:
+                    resolve_cert.assert_called_once_with(SOURCE, requested)
+                    self.assertEqual(len(codesign_cmds), 1)
+                    self.assertEqual(codesign_cmds[0][:5], [
+                        "codesign", "--force", "--sign", resolved_cert.fingerprint, expected_ts
+                    ])
+                    self.assertNotIn("--options", codesign_cmds[0])
+
 
 class BuildIntegration(unittest.TestCase):
     def test_usb_helper_service_identifier_is_consistent(self):
@@ -606,7 +683,8 @@ class BuildIntegration(unittest.TestCase):
         workflow = (REPO_ROOT / ".github/workflows/build-release.yml").read_text()
         self.assertIn("verify-release-build.py", workflow)
         self.assertIn("target_commitish: ${{ github.sha }}", workflow)
-        self.assertIn('if ! LS_REMOTE_OUT=$(git ls-remote', workflow)
+        self.assertIn('if ! LS_REMOTE_OUT=$(git ls-remote "${{ github.server_url }}/${{ github.repository }}.git"', workflow)
+        self.assertNotIn('https://github.com/${{ github.repository }}.git', workflow)
         self.assertIn('PEELED_SHA=', workflow)
         self.assertIn('EXISTING_SHA="${PEELED_SHA:-$LIGHTWEIGHT_SHA}"', workflow)
 
@@ -653,6 +731,176 @@ class BuildIntegration(unittest.TestCase):
                 (app / "Contents/Resources/Licenses/QEMU-GPL-2.0.txt").unlink()
                 with self.assertRaisesRegex(RuntimeError, "Missing required license/notice"):
                     verifier.verify_usb_runtime(app, runtime, require_helper=False)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Mach-O helper compilation requires macOS xcrun clang")
+    def test_release_verifier_usb_helper_present_reciprocal_and_launchd_checks(self):
+        verifier = load_script("verify-release-build")
+        client_req, helper_req = signing.build_smjobbless_requirements(APP_ID, verifier.USB_HELPER_LABEL, developer_cert())
+
+        def compile_helper(dest: Path, info_dict: dict | None, launchd_dict: dict | None) -> Path:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory() as td:
+                work = Path(td)
+                src = work / "stub.c"
+                src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+                cmd = ["xcrun", "clang", "-arch", "arm64", str(src)]
+                if info_dict is not None:
+                    ip = work / "Info.plist"
+                    ip.write_bytes(plistlib.dumps(info_dict))
+                    cmd.append(f"-Wl,-sectcreate,__TEXT,__info_plist,{ip}")
+                if launchd_dict is not None:
+                    lp = work / "Launchd.plist"
+                    lp.write_bytes(plistlib.dumps(launchd_dict))
+                    cmd.append(f"-Wl,-sectcreate,__TEXT,__launchd_plist,{lp}")
+                cmd += ["-o", str(dest)]
+                subprocess.run(cmd, check=True, capture_output=True)
+            return dest
+
+        def base_info():
+            return {
+                "CFBundleIdentifier": verifier.USB_HELPER_LABEL,
+                "SMAuthorizedClients": [client_req],
+            }
+
+        def base_launchd():
+            return {
+                "Label": verifier.USB_HELPER_LABEL,
+                "MachServices": {verifier.USB_HELPER_LABEL: True},
+                "ProgramArguments": ["/Library/PrivilegedHelperTools/" + verifier.USB_HELPER_LABEL],
+                "AssociatedBundleIdentifiers": [APP_ID],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            app = Path(td) / "Virtual Aero Glass.app"
+            runtime = app / "Contents/Resources/Runtime"
+            qemu = write(runtime / "bin/qemu-system-x86_64", MACHO)
+            app_info = {
+                "CFBundleIdentifier": APP_ID,
+                "SMPrivilegedExecutables": {verifier.USB_HELPER_LABEL: helper_req},
+                "VIMUSBHelperSourceHash": "deadbeef",
+            }
+            write(app / "Contents/Info.plist", plistlib.dumps(app_info))
+            for name in verifier.REQUIRED_USB_LICENSES:
+                write(app / "Contents/Resources/Licenses" / name, b"notice")
+            helper_bin = app / "Contents/Library/LaunchServices" / verifier.USB_HELPER_LABEL
+            compile_helper(helper_bin, base_info(), base_launchd())
+            ok_help = subprocess.CompletedProcess([str(qemu)], 0, "usb-redir options:\n  chardev=<str>\n", "")
+
+            # 1. Valid helper passes and verifies BOTH helper requirement and reciprocal app requirement.
+            with (mock.patch.object(verifier.build_usb_deps, "verify_qemu_linkage"),
+                  mock.patch.object(verifier.build_usb_deps, "otool_deps", return_value=["/usr/lib/libSystem.B.dylib"]),
+                  mock.patch.object(verifier.subprocess, "run", return_value=ok_help),
+                  mock.patch.object(verifier, "run", return_value="") as run_mock):
+                verifier.verify_usb_runtime(app, runtime, require_helper=True)
+                run_mock.assert_any_call("codesign", "--verify", "--strict", helper_bin)
+                run_mock.assert_any_call("codesign", "--verify", "--strict", "-R", "=" + helper_req, helper_bin)
+                run_mock.assert_any_call("codesign", "--verify", "--strict", "-R", "=" + client_req, app)
+                with self.assertRaisesRegex(RuntimeError, "Unexpected USB helper"):
+                    verifier.verify_usb_runtime(app, runtime, forbid_helper=True)
+
+            # 2. Mismatched SMAuthorizedClients requirement rejected when main .app fails codesign -R.
+            def fail_app_req(*cmd):
+                if cmd[-1] == app and "-R" in cmd:
+                    raise subprocess.CalledProcessError(1, list(map(str, cmd)))
+                return ""
+
+            with (mock.patch.object(verifier.build_usb_deps, "verify_qemu_linkage"),
+                  mock.patch.object(verifier.build_usb_deps, "otool_deps", return_value=["/usr/lib/libSystem.B.dylib"]),
+                  mock.patch.object(verifier.subprocess, "run", return_value=ok_help),
+                  mock.patch.object(verifier, "run", side_effect=fail_app_req),
+                  self.assertRaisesRegex(RuntimeError, "SMAuthorizedClients")):
+                verifier.verify_usb_runtime(app, runtime, require_helper=True)
+
+            # 3. Invalid embedded __info_plist / __launchd_plist fields rejected.
+            bad_cases = (
+                ("empty-clients", {**base_info(), "SMAuthorizedClients": []}, base_launchd(), "SMAuthorizedClients"),
+                ("legacy-info-id", {**base_info(), "CFBundleIdentifier": verifier.LEGACY_USB_HELPER_LABEL}, base_launchd(), "CFBundleIdentifier"),
+                ("legacy-launchd-label", base_info(), {**base_launchd(), "Label": verifier.LEGACY_USB_HELPER_LABEL}, "Label"),
+                ("bad-mach-services", base_info(), {**base_launchd(), "MachServices": {verifier.USB_HELPER_LABEL: False}}, "MachServices"),
+                ("bad-prog-args", base_info(), {**base_launchd(), "ProgramArguments": ["/tmp/evil"]}, "ProgramArguments"),
+                ("bad-assoc-bundle", base_info(), {**base_launchd(), "AssociatedBundleIdentifiers": ["com.other.app"]}, "AssociatedBundleIdentifiers"),
+                ("missing-launchd", base_info(), None, "__launchd_plist"),
+            )
+            for label, info_d, launchd_d, err_pat in bad_cases:
+                with self.subTest(case=label):
+                    compile_helper(helper_bin, info_d, launchd_d)
+                    with (mock.patch.object(verifier.build_usb_deps, "verify_qemu_linkage"),
+                          mock.patch.object(verifier.build_usb_deps, "otool_deps", return_value=["/usr/lib/libSystem.B.dylib"]),
+                          mock.patch.object(verifier.subprocess, "run", return_value=ok_help),
+                          mock.patch.object(verifier, "run", return_value=""),
+                          self.assertRaisesRegex(RuntimeError, err_pat)):
+                        verifier.verify_usb_runtime(app, runtime, require_helper=True)
+
+            # 4. Legacy helper path in LaunchServices rejected.
+            compile_helper(helper_bin, base_info(), base_launchd())
+            legacy_bin = write(app / "Contents/Library/LaunchServices" / verifier.LEGACY_USB_HELPER_LABEL, MACHO)
+            with (mock.patch.object(verifier.build_usb_deps, "verify_qemu_linkage"),
+                  mock.patch.object(verifier.subprocess, "run", return_value=ok_help),
+                  self.assertRaisesRegex(RuntimeError, "Legacy USB helper")):
+                verifier.verify_usb_runtime(app, runtime, require_helper=True)
+            legacy_bin.unlink()
+
+    def test_release_verifier_arm64_inspects_optional_binaries_and_legacy_skip(self):
+        verifier = load_script("verify-release-build")
+        with tempfile.TemporaryDirectory() as td:
+            app = Path(td) / "Virtual Aero Glass.app"
+            runtime = app / "Contents/Resources/Runtime"
+            write(app / "Contents/Info.plist", plistlib.dumps({
+                "CFBundleIdentifier": APP_ID,
+                "LSMinimumSystemVersion": "26.0",
+            }))
+            for rel in (
+                "Contents/MacOS/Virtual Aero Glass",
+                "Contents/Resources/Runtime/bin/qemu-system-x86_64",
+                "Contents/Resources/Runtime/bin/qemu-img",
+                "Contents/Resources/Runtime/libexec/virgl_render_server",
+                "Contents/Resources/Runtime/libexec/swtpm",
+                f"Contents/Library/LaunchServices/{verifier.USB_HELPER_LABEL}",
+            ):
+                write(app / rel, MACHO)
+
+            lipo_targets = []
+
+            def fake_run(*cmd):
+                if cmd[:2] == ("lipo", "-archs"):
+                    lipo_targets.append(Path(cmd[2]).name)
+                    return "arm64"
+                return ""
+
+            ent_calls = []
+
+            def fake_subproc(cmd, **kwargs):
+                ent_calls.append(Path(cmd[-1]).name)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            argv = ["verify-release-build.py", "--app", str(app), "--source", str(SOURCE),
+                    "--configuration", "Release", "--usb-helper", "require"]
+            with (mock.patch("sys.stdout", new_callable=io.StringIO),
+                  mock.patch.object(sys, "argv", argv),
+                  mock.patch.object(verifier, "run", side_effect=fake_run),
+                  mock.patch.object(verifier.subprocess, "run", side_effect=fake_subproc),
+                  mock.patch.object(verifier, "verify_usb_runtime")):
+                verifier.main()
+
+            for expected_bin in ("virgl_render_server", "swtpm", verifier.USB_HELPER_LABEL):
+                self.assertIn(expected_bin, lipo_targets)
+                self.assertIn(expected_bin, ent_calls)
+
+            # Release entitlement check must reject get-task-allow on optional binaries (e.g. swtpm).
+            def bad_swtpm_ent(cmd, **kwargs):
+                payload = b"<key>com.apple.security.get-task-allow</key><true/>" if Path(cmd[-1]).name == "swtpm" else b""
+                return subprocess.CompletedProcess(cmd, 0, payload, b"")
+
+            with (mock.patch.object(sys, "argv", argv),
+                  mock.patch.object(verifier, "run", side_effect=fake_run),
+                  mock.patch.object(verifier.subprocess, "run", side_effect=bad_swtpm_ent),
+                  mock.patch.object(verifier, "verify_usb_runtime"),
+                  self.assertRaisesRegex(RuntimeError, "swtpm")):
+                verifier.main()
+
+        # Legacy VIM branch must omit USB helper from hosts when --usb-helper skip is passed.
+        src_text = (SCRIPTS / "verify-release-build.py").read_text(encoding="utf-8")
+        self.assertIn("if args.usb_helper != 'skip':\n        hosts.append(app/'Contents/Library/LaunchServices'/USB_HELPER_LABEL)", src_text)
 
 
 if __name__ == "__main__":

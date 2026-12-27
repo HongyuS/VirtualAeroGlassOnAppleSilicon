@@ -32,6 +32,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import build_signing
+
 # Logical Finder content-area geometry (points)
 WINDOW_WIDTH = 660
 WINDOW_HEIGHT = 400
@@ -583,9 +588,18 @@ def build_dmg(
         raise ValueError(f"--app must be an existing .app bundle: {app_path}")
 
     script_dir = Path(__file__).resolve().parent
+    source_dir = script_dir.parent
     renderer_script = script_dir / "dmg-assets" / "render-dmg-assets.swift"
     if not renderer_script.is_file():
         raise FileNotFoundError(f"Missing Swift asset renderer: {renderer_script}")
+
+    # Resolve signing identity up front so local/SHA-1/CN errors fail fast.
+    ident = (signing_identity or "").strip()
+    cert_info: build_signing.CertificateInfo | None = None
+    if ident and ident != "-":
+        resolved = build_signing.resolve_certificate(source_dir, ident)
+        if resolved.fingerprint != "-":
+            cert_info = resolved
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     app_name = app_path.name
@@ -722,16 +736,15 @@ def build_dmg(
         # Verify integrity of the compressed DMG
         run(["hdiutil", "verify", str(tmp_final_dmg)], verbose=verbose)
 
-        # Optional Developer ID signing (skip when omitted, empty, or "-")
-        ident = (signing_identity or "").strip()
-        if ident and ident != "-":
+        # Optional codesigning (skip when omitted, empty, or "-"; timestamp only for Apple-issued certs)
+        if cert_info is not None:
             run(
                 [
                     "codesign",
                     "--force",
                     "--sign",
-                    ident,
-                    "--timestamp",
+                    cert_info.fingerprint,
+                    "--timestamp" if cert_info.apple_kind else "--timestamp=none",
                     str(tmp_final_dmg),
                 ],
                 verbose=verbose,
@@ -775,7 +788,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--signing-identity",
         default="",
-        help="Optional codesign identity (skipped if omitted, empty, or '-').",
+        help="Optional codesign identity ('local', cert CN, or 40-char SHA-1; skipped if omitted, empty, or '-').",
     )
     parser.add_argument(
         "-v",

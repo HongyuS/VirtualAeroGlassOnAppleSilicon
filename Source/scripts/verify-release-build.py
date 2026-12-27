@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import plistlib
 import runpy
+import struct
 import subprocess
 import sys
 
@@ -155,6 +156,113 @@ REQUIRED_USB_LICENSES = (
 )
 
 
+def _extract_macho_section_from_slice(
+    data: bytes,
+    offset: int,
+    size: int,
+    segment: bytes,
+    section: bytes,
+) -> bytes:
+    if offset < 0 or size < 28 or offset + size > len(data):
+        raise RuntimeError('Truncated Mach-O slice')
+    magic = struct.unpack_from('>I', data, offset)[0]
+    if magic == 0xFEEDFACF:
+        endian, is_64, hdr_size = '>', True, 32
+    elif magic == 0xCFFAEDFE:
+        endian, is_64, hdr_size = '<', True, 32
+    elif magic == 0xFEEDFACE:
+        endian, is_64, hdr_size = '>', False, 28
+    elif magic == 0xCEFAEDFE:
+        endian, is_64, hdr_size = '<', False, 28
+    else:
+        raise RuntimeError(f'Unsupported Mach-O magic 0x{magic:08x}')
+
+    if size < hdr_size:
+        raise RuntimeError('Truncated Mach-O header')
+    ncmds, sizeofcmds = struct.unpack_from(endian + 'II', data, offset + 16)
+    cmd_end = offset + hdr_size + sizeofcmds
+    if cmd_end > offset + size:
+        raise RuntimeError('Mach-O load commands extend beyond slice')
+
+    seg_cmd = 0x19 if is_64 else 0x01
+    seg_hdr_size = 72 if is_64 else 56
+    sect_size = 80 if is_64 else 68
+    nsects_off = 64 if is_64 else 48
+
+    pos = offset + hdr_size
+    for _ in range(ncmds):
+        if pos + 8 > cmd_end:
+            raise RuntimeError('Truncated Mach-O load command')
+        cmd, cmdsize = struct.unpack_from(endian + 'II', data, pos)
+        if cmdsize < 8 or pos + cmdsize > cmd_end:
+            raise RuntimeError('Invalid Mach-O load command size')
+        if cmd == seg_cmd and cmdsize >= seg_hdr_size:
+            segname = data[pos + 8:pos + 24].split(b'\x00', 1)[0]
+            if segname == segment:
+                nsects = struct.unpack_from(endian + 'I', data, pos + nsects_off)[0]
+                if seg_hdr_size + nsects * sect_size > cmdsize:
+                    raise RuntimeError('Mach-O sections overflow segment load command')
+                for idx in range(nsects):
+                    spos = pos + seg_hdr_size + idx * sect_size
+                    sectname = data[spos:spos + 16].split(b'\x00', 1)[0]
+                    s_segname = data[spos + 16:spos + 32].split(b'\x00', 1)[0]
+                    if sectname == section and s_segname == segment:
+                        if is_64:
+                            sec_len, sec_off = struct.unpack_from(endian + 'QI', data, spos + 40)
+                        else:
+                            sec_len, sec_off = struct.unpack_from(endian + 'II', data, spos + 36)
+                        if sec_off + sec_len > size:
+                            raise RuntimeError(
+                                f'Mach-O section {segment.decode()},{section.decode()} out of bounds'
+                            )
+                        return data[offset + sec_off:offset + sec_off + sec_len]
+        pos += cmdsize
+    raise RuntimeError(f'Missing Mach-O section {segment.decode()},{section.decode()}')
+
+
+def extract_macho_section_plist(path: Path, segment: str, section: str) -> dict:
+    """Extract and parse an embedded plist section from a thin or universal Mach-O binary."""
+    data = path.read_bytes()
+    if len(data) < 8:
+        raise RuntimeError(f'Invalid Mach-O binary (too small): {path}')
+    magic = struct.unpack_from('>I', data, 0)[0]
+    slices: list[tuple[int, int]] = []
+    if magic == 0xCAFEBABE:
+        nfat = struct.unpack_from('>I', data, 4)[0]
+        if nfat == 0 or 8 + nfat * 20 > len(data):
+            raise RuntimeError(f'Invalid universal Mach-O header: {path}')
+        for idx in range(nfat):
+            _, _, s_off, s_size, _ = struct.unpack_from('>IIIII', data, 8 + idx * 20)
+            slices.append((s_off, s_size))
+    elif magic == 0xCAFEBABF:
+        nfat = struct.unpack_from('>I', data, 4)[0]
+        if nfat == 0 or 8 + nfat * 32 > len(data):
+            raise RuntimeError(f'Invalid 64-bit universal Mach-O header: {path}')
+        for idx in range(nfat):
+            _, _, s_off, s_size, _, _ = struct.unpack_from('>IIQQII', data, 8 + idx * 32)
+            slices.append((s_off, s_size))
+    else:
+        slices.append((0, len(data)))
+
+    seg_b = segment.encode('ascii')
+    sec_b = section.encode('ascii')
+    parsed: dict | None = None
+    for s_off, s_size in slices:
+        raw = _extract_macho_section_from_slice(data, s_off, s_size, seg_b, sec_b)
+        try:
+            obj = plistlib.loads(raw)
+        except Exception as exc:
+            raise RuntimeError(f'Invalid plist in {path} ({segment},{section}): {exc}') from exc
+        if not isinstance(obj, dict):
+            raise RuntimeError(f'Expected dictionary plist in {path} ({segment},{section})')
+        if parsed is None:
+            parsed = obj
+        elif obj != parsed:
+            raise RuntimeError(f'Universal Mach-O slices disagree on ({segment},{section}) in {path}')
+    assert parsed is not None
+    return parsed
+
+
 def verify_usb_runtime(app: Path, runtime: Path, *, require_helper: bool = False, forbid_helper: bool = False) -> None:
     """Verify static libusb/usbredir QEMU linkage, usb-redir support, notices, and USB helper policy."""
     qemu = runtime / 'bin/qemu-system-x86_64'
@@ -184,6 +292,9 @@ def verify_usb_runtime(app: Path, runtime: Path, *, require_helper: bool = False
     if helper.exists():
         if forbid_helper:
             raise RuntimeError(f'Unexpected USB helper embedded when forbidden: {helper}')
+        app_id = info.get('CFBundleIdentifier')
+        if not isinstance(app_id, str) or not app_id.strip():
+            raise RuntimeError('App bundle missing CFBundleIdentifier required for SMJobBless verification')
         run('codesign', '--verify', '--strict', helper)
         for dep in build_usb_deps.otool_deps(helper):
             build_usb_deps.reject_dynamic_usb(helper, dep)
@@ -193,6 +304,43 @@ def verify_usb_runtime(app: Path, runtime: Path, *, require_helper: bool = False
         if not helper_req or not info.get('VIMUSBHelperSourceHash'):
             raise RuntimeError('Embedded USB helper missing SMPrivilegedExecutables or VIMUSBHelperSourceHash in Info.plist')
         run('codesign', '--verify', '--strict', '-R', '=' + helper_req, helper)
+
+        helper_info = extract_macho_section_plist(helper, '__TEXT', '__info_plist')
+        if helper_info.get('CFBundleIdentifier') != USB_HELPER_LABEL:
+            raise RuntimeError(
+                f"USB helper __info_plist CFBundleIdentifier mismatch: {helper_info.get('CFBundleIdentifier')!r}"
+            )
+        authorized_clients = helper_info.get('SMAuthorizedClients')
+        if (not isinstance(authorized_clients, list) or not authorized_clients
+                or not all(isinstance(req, str) and req.strip() for req in authorized_clients)):
+            raise RuntimeError('USB helper __info_plist missing non-empty SMAuthorizedClients')
+        for client_req in authorized_clients:
+            if LEGACY_USB_HELPER_LABEL in client_req:
+                raise RuntimeError(f'Legacy USB helper identifier found in SMAuthorizedClients: {client_req}')
+            try:
+                run('codesign', '--verify', '--strict', '-R', '=' + client_req, app)
+            except subprocess.CalledProcessError as exc:
+                raise RuntimeError(
+                    f'App bundle does not satisfy USB helper SMAuthorizedClients requirement: {client_req}'
+                ) from exc
+
+        launchd_plist = extract_macho_section_plist(helper, '__TEXT', '__launchd_plist')
+        if launchd_plist.get('Label') != USB_HELPER_LABEL:
+            raise RuntimeError(f"USB helper __launchd_plist Label mismatch: {launchd_plist.get('Label')!r}")
+        if launchd_plist.get('MachServices') != {USB_HELPER_LABEL: True}:
+            raise RuntimeError(
+                f"USB helper __launchd_plist MachServices mismatch: {launchd_plist.get('MachServices')!r}"
+            )
+        expected_prog_args = ['/Library/PrivilegedHelperTools/' + USB_HELPER_LABEL]
+        if launchd_plist.get('ProgramArguments') != expected_prog_args:
+            raise RuntimeError(
+                f"USB helper __launchd_plist ProgramArguments mismatch: {launchd_plist.get('ProgramArguments')!r}"
+            )
+        if launchd_plist.get('AssociatedBundleIdentifiers') != [app_id]:
+            raise RuntimeError(
+                'USB helper __launchd_plist AssociatedBundleIdentifiers mismatch: '
+                f"{launchd_plist.get('AssociatedBundleIdentifiers')!r} (expected {[app_id]!r})"
+            )
     else:
         if require_helper:
             raise RuntimeError(f'Required privileged USB helper missing: {helper}')
@@ -217,9 +365,22 @@ def main():
         if not info.get('LSMinimumSystemVersion'):
             raise RuntimeError('App bundle is missing LSMinimumSystemVersion')
         run('codesign', '--verify', '--deep', '--strict', app)
-        for path in (app/'Contents/MacOS/Virtual Aero Glass', runtime/'bin/qemu-system-x86_64', runtime/'bin/qemu-img'):
+        required_bins = [
+            app / 'Contents/MacOS/Virtual Aero Glass',
+            runtime / 'bin/qemu-system-x86_64',
+            runtime / 'bin/qemu-img',
+        ]
+        optional_bins = [
+            runtime / 'libexec/virgl_render_server',
+            runtime / 'libexec/swtpm',
+            app / 'Contents/Library/LaunchServices' / USB_HELPER_LABEL,
+        ]
+        for path in required_bins:
             if not path.is_file():
                 raise RuntimeError(f'Missing required Virtual Aero Glass binary: {path}')
+        for path in required_bins + [p for p in optional_bins if p.exists()]:
+            if not path.is_file():
+                raise RuntimeError(f'Expected regular Virtual Aero Glass binary: {path}')
             if 'arm64' not in set(run('lipo', '-archs', path).split()):
                 raise RuntimeError(f'Expected arm64 architecture in {path}')
             if args.configuration == 'Release':
@@ -270,8 +431,9 @@ def main():
              runtime/'HostInstall/mountainlion-cache', runtime/'HostInstall/mavericks-cache',
              runtime/'HostInstall/yosemite-cache', runtime/'HostInstall/elcapitan-cache', runtime/'HostInstall/sierra-cache',
              runtime/'HostInstall/highsierra-cache', runtime/'HostInstall/mojave-cache', runtime/'HostInstall/catalina-cache',
-             app/'Contents/Library/LaunchServices/com.hongyus.virtualaeroglass.usb-helper',
              app/'Contents/Library/LaunchServices/com.mac.virtualintelmac.network-helper']
+    if args.usb_helper != 'skip':
+        hosts.append(app/'Contents/Library/LaunchServices'/USB_HELPER_LABEL)
     for path in hosts:
         architectures = set(run('lipo', '-archs', path).split())
         expected = {'x86_64'} if path.name in ('apple-gfx-helper','VIMRosettaInstaller') else {'arm64', 'x86_64'}

@@ -68,6 +68,21 @@ def run(cmd, cwd=None, env=None):
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
+def detect_brew_prefix() -> Path:
+    brew = shutil.which("brew")
+    if brew:
+        try:
+            out = subprocess.check_output([brew, "--prefix"], text=True).strip()
+            if out:
+                return Path(out)
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    for cand in (Path("/opt/homebrew"), Path("/usr/local")):
+        if cand.is_dir():
+            return cand
+    return Path("/opt/homebrew")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--configuration", choices=["Debug", "Release"], default="Debug")
@@ -89,6 +104,7 @@ def main():
     embed_usb_helper = build_signing.should_embed_usb_helper(signing_identity, args.usb_helper)
 
     build_root = source / "Build"
+    brew_prefix = detect_brew_prefix()
     engine_out = build_root / "HybridEngine"
     engine_pkg = engine_out / "Package"
     usb_deps_root = build_root / "USBDeps-arm64"
@@ -151,7 +167,7 @@ def main():
                 f"--extra-ldflags=-L{angle_lib} -Wl,-rpath,@executable_path/../lib",
             ])
             pkg_config_paths.append(str(gpu_prefix / "lib/pkgconfig"))
-        pkg_config_paths.append("/opt/homebrew/lib/pkgconfig")
+        pkg_config_paths.append(str(brew_prefix / "lib/pkgconfig"))
         if cfg_env.get("PKG_CONFIG_PATH"):
             pkg_config_paths.append(cfg_env["PKG_CONFIG_PATH"])
         cfg_env["PKG_CONFIG_PATH"] = ":".join(pkg_config_paths)
@@ -160,7 +176,10 @@ def main():
     # A changed static archive must trigger an incremental relink even if both tools exist.
     run(["ninja", f"-j{args.jobs}", "qemu-system-x86_64", "qemu-img"], cwd=qemu_build)
 
-    build_usb_deps.verify_qemu_linkage(qemu_build / "qemu-system-x86_64", (gpu_prefix / "lib", angle_lib))
+    build_usb_deps.verify_qemu_linkage(
+        qemu_build / "qemu-system-x86_64",
+        (gpu_prefix / "lib", angle_lib, brew_prefix / "lib"),
+    )
 
     # 3. Xcode App
     run([
