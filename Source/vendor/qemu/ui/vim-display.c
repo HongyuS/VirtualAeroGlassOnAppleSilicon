@@ -35,12 +35,14 @@ extern bool vim_metal_surface_submit(void *mtl_texture,
                                      vim_metal_surface_release_cb release_cb,
                                      void *release_opaque,
                                      bool *out_busy);
+extern void vim_metal_surface_wait_texture(void *mtl_texture);
 extern void vim_metal_surface_bump_generation(void);
 
 #define VIM_FRAME_SIZE (8192u * 8192u * 4u)
 #define VIM_IDLE_HOLD_NS         (500ULL * SCALE_MS)
 #define VIM_IDLE_EVENT_NS        (1000ULL * SCALE_MS)
 #define VIM_IDLE_POLL_NS         (100ULL * SCALE_MS)
+#define VIM_WAKE_FALLBACK_NS     (50ULL * SCALE_MS)
 #define VIM_OCCLUDED_INTERVAL_NS ((uint64_t)GUI_REFRESH_INTERVAL_IDLE * SCALE_MS)
 typedef struct VIMDisplay {
     DisplayChangeListener dcl;
@@ -52,6 +54,7 @@ typedef struct VIMDisplay {
     bool window_occluded, idle_throttle;
     uint64_t active_interval_ns, last_activity_ns;
     QEMUBH *event_bh;
+    QEMUTimer *wake_fallback_timer;
     uint64_t sequence;
     AppleGFXAppMessage input;
     size_t input_used;
@@ -175,6 +178,17 @@ static void vim_kick(VIMDisplay *s)
         (s->cursor_dirty || s->visibility_dirty || (s->dirty && !s->busy))) {
         qemu_bh_schedule(s->event_bh);
     }
+}
+
+static void vim_wake_fallback_cb(void *opaque)
+{
+    VIMDisplay *s = opaque;
+    if (s->window_occluded) {
+        return;
+    }
+    s->dirty = true;
+    vim_note_activity(s);
+    vim_kick(s);
 }
 static void vim_write(void *opaque)
 {
@@ -379,7 +393,21 @@ static void vim_read(void *opaque)
             if (s->window_occluded != occluded) {
                 s->window_occluded = occluded;
                 if (occluded) {
+                    if (s->wake_fallback_timer) {
+                        timer_del(s->wake_fallback_timer);
+                    }
                     vim_apply_refresh_interval(s, VIM_OCCLUDED_INTERVAL_NS);
+                } else if (vim_has_push_scanout(s) && s->wake_fallback_timer) {
+                    /* Drop any stale dirty mark accumulated while occluded so
+                     * we do not submit an outgoing scanout right before the
+                     * guest flips and clears it. Active guests present a fresh
+                     * scanout within milliseconds and cancel this timer; idle
+                     * desktops fall back after 50 ms. */
+                    s->dirty = false;
+                    vim_note_activity(s);
+                    timer_mod(s->wake_fallback_timer,
+                              qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + VIM_WAKE_FALLBACK_NS);
+                    vim_kick(s);
                 } else {
                     s->dirty = true;
                     vim_note_activity(s);
@@ -763,6 +791,15 @@ bool vim_display_set_metal_scanout(QemuConsole *con,
     if (!s || !mtl_texture || (con && s->dcl.con != con)) {
         return false;
     }
+    if (!s->window_occluded && s->wake_fallback_timer) {
+        timer_del(s->wake_fallback_timer);
+    }
+    if (s->metal_handle && s->metal_handle != mtl_texture) {
+        /* Drain any in-flight GPU scanout copy reading the outgoing frontbuffer
+         * before this SET_SCANOUT completes back to the guest and unlocks the
+         * old surface for next-frame ClearRenderTargetView / reuse. */
+        vim_metal_surface_wait_texture(s->metal_handle);
+    }
     vim_release_metal(s);
 #ifdef CONFIG_OPENGL
     s->gl_tex_id = 0;
@@ -782,6 +819,12 @@ bool vim_display_set_metal_scanout(QemuConsole *con,
 static void vim_gl_scanout_disable(DisplayChangeListener *dcl)
 {
     VIMDisplay *s = container_of(dcl, VIMDisplay, dcl);
+    if (s->wake_fallback_timer) {
+        timer_del(s->wake_fallback_timer);
+    }
+    if (s->metal_handle) {
+        vim_metal_surface_wait_texture(s->metal_handle);
+    }
     vim_release_metal(s);
     vim_metal_surface_bump_generation();
 #ifdef CONFIG_OPENGL
@@ -840,6 +883,9 @@ static void vim_gl_update(DisplayChangeListener *dcl,
     (void)y;
     (void)w;
     (void)h;
+    if (!s->window_occluded && s->wake_fallback_timer) {
+        timer_del(s->wake_fallback_timer);
+    }
     s->dirty = true;
     vim_note_activity(s);
     vim_kick(s);
@@ -944,6 +990,8 @@ void vim_display_init(void)
     if (s->event_driven) {
         s->event_bh = qemu_bh_new(vim_event_refresh, s);
     }
+    s->wake_fallback_timer = timer_new_ns(QEMU_CLOCK_REALTIME,
+                                          vim_wake_fallback_cb, s);
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     if (strlen(path) >= sizeof(address.sun_path)) {
         vim_fail("socket path is too long");

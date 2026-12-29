@@ -21,17 +21,23 @@ import unittest
 
 SOURCE = Path(__file__).resolve().parents[1]
 VIM_DISPLAY_METAL = SOURCE / "vendor/qemu/ui/vim-display-metal.m"
+VIM_DISPLAY_C = SOURCE / "vendor/qemu/ui/vim-display.c"
 
 HARNESS_OBJC = r"""
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#include <mach/mach.h>
+#include <servers/bootstrap.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+typedef void (*vim_metal_surface_release_cb)(void *opaque, uint64_t ack_ns);
 
 extern bool vim_metal_texture_copy_bgra(void *mtl_texture,
                                         uint32_t x, uint32_t y,
@@ -43,6 +49,32 @@ extern bool vim_metal_encode_scanout(void *mtl_command_buffer,
                                      uint32_t w, uint32_t h,
                                      void *mtl_dst_bgra_unorm,
                                      void *mtl_dst_bgra_srgb);
+extern bool vim_metal_surface_submit(void *mtl_texture,
+                                     uint32_t x, uint32_t y,
+                                     uint32_t w, uint32_t h,
+                                     vim_metal_surface_release_cb release_cb,
+                                     void *release_opaque,
+                                     bool *out_busy);
+extern void vim_metal_surface_wait_texture(void *mtl_texture);
+
+struct VIMSurfaceFrameMessage {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t surface;
+    uint64_t generation, ticket;
+    uint32_t slot, width, height, version;
+};
+
+struct VIMSurfaceReleaseMessage {
+    mach_msg_header_t header;
+    uint64_t generation, ticket;
+    uint32_t slot, status;
+};
+
+static void dummy_release_cb(void *opaque, uint64_t ack_ns) {
+    (void)opaque;
+    (void)ack_ns;
+}
 
 static int g_failures = 0;
 
@@ -362,6 +394,173 @@ int main(void) {
             free(dst);
         }
 
+        /* 5. Flip-reuse race guard:
+         *    (a) Linear StorageModeShared MTLBuffer-backed scanouts (RGBA8/BGRA8
+         *        UNORM+sRGB) snapshot synchronously via NEON before submit
+         *        returns, so immediately zeroing the backing buffer (simulating
+         *        next-frame ClearRenderTargetView(0)) cannot corrupt the output.
+         *    (b) Non-buffer MTLTextures take the async GPU path, and
+         *        vim_metal_surface_wait_texture drains in-flight work before
+         *        the producer overwrites the texture with zeros. */
+        {
+            vim_metal_surface_wait_texture(NULL);
+            mach_port_t rx_port = MACH_PORT_NULL;
+            kern_return_t kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &rx_port);
+            if (kr == KERN_SUCCESS) {
+                kr = mach_port_insert_right(mach_task_self(), rx_port, rx_port, MACH_MSG_TYPE_MAKE_SEND);
+            }
+            NSString *svc_name = [NSString stringWithFormat:@"com.mac.vimtest.scanout.%d.%u",
+                                  (int)getpid(), arc4random()];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            if (kr == KERN_SUCCESS) {
+                kr = bootstrap_register(bootstrap_port, (char *)svc_name.UTF8String, rx_port);
+            }
+#pragma clang diagnostic pop
+            if (kr == KERN_SUCCESS) {
+                NSString *plist_path = [NSString stringWithFormat:@"%@/endpoint-%d.plist",
+                                        NSTemporaryDirectory(), (int)getpid()];
+                NSDictionary *ep = @{
+                    @"Version": @(1),
+                    @"RendererPID": @((int64_t)getpid()),
+                    @"Service": svc_name,
+                };
+                NSData *ep_data = [NSPropertyListSerialization dataWithPropertyList:ep
+                    format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+                BOOL wrote = [ep_data writeToFile:plist_path atomically:YES];
+                CHECK(wrote, "failed to write temp surface endpoint plist");
+                setenv("VIM_DISPLAY_SURFACE_ENDPOINT", plist_path.UTF8String, 1);
+
+                /* Width 515 tests 16-px NEON + 4-px NEON + scalar tail paths. */
+                const uint32_t rw = 515, rh = 320;
+                uint8_t *src_rgba = calloc((size_t)rw * rh, 4);
+                uint8_t *src_bgra = calloc((size_t)rw * rh, 4);
+                uint8_t *zero_pat = calloc((size_t)rw * rh, 4);
+                fill_pattern(src_rgba, rw, rh, true);
+                fill_pattern(src_bgra, rw, rh, false);
+                NSUInteger align = [dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGBA8Unorm];
+                if (align < 64) align = 64;
+                uint32_t src_bpr = (uint32_t)(((size_t)rw * 4u + align - 1u) & ~(align - 1u));
+                id<MTLBuffer> shm_buf = [dev newBufferWithLength:(NSUInteger)src_bpr * rh
+                                                         options:MTLResourceStorageModeShared];
+
+                MTLPixelFormat fmts[4] = {
+                    MTLPixelFormatRGBA8Unorm,
+                    MTLPixelFormatRGBA8Unorm_sRGB,
+                    MTLPixelFormatBGRA8Unorm,
+                    MTLPixelFormatBGRA8Unorm_sRGB,
+                };
+                id<MTLTexture> lin_texs[4];
+                id<MTLTexture> tiled_texs[4];
+                for (int f = 0; f < 4; f++) {
+                    MTLTextureDescriptor *td = [MTLTextureDescriptor
+                        texture2DDescriptorWithPixelFormat:fmts[f]
+                                                     width:rw height:rh mipmapped:NO];
+                    td.storageMode = MTLStorageModeShared;
+                    td.usage = MTLTextureUsageShaderRead;
+                    lin_texs[f] = [shm_buf newTextureWithDescriptor:td offset:0 bytesPerRow:src_bpr];
+                    tiled_texs[f] = [dev newTextureWithDescriptor:td];
+                    CHECK(lin_texs[f] != nil && tiled_texs[f] != nil,
+                          "failed to create race-guard textures fmt=%d", f);
+                }
+
+                for (int iter = 0; iter < 16; iter++) {
+                    int f = iter % 4;
+                    bool is_rgba = (f < 2);
+                    bool linear_mode = ((iter / 4) % 2 == 0);
+                    const uint8_t *pat = is_rgba ? src_rgba : src_bgra;
+                    id<MTLTexture> src_tex = linear_mode ? lin_texs[f] : tiled_texs[f];
+                    if (linear_mode) {
+                        uint8_t *dst_mem = (uint8_t *)shm_buf.contents;
+                        for (uint32_t y = 0; y < rh; y++) {
+                            memcpy(dst_mem + (size_t)y * src_bpr, pat + (size_t)y * rw * 4u, (size_t)rw * 4u);
+                        }
+                    } else {
+                        [src_tex replaceRegion:MTLRegionMake2D(0, 0, rw, rh)
+                                   mipmapLevel:0 withBytes:pat
+                                   bytesPerRow:(NSUInteger)rw * 4u];
+                    }
+                    bool busy = false;
+                    bool submitted = vim_metal_surface_submit((__bridge void *)src_tex,
+                        0, 0, rw, rh, dummy_release_cb, NULL, &busy);
+                    CHECK(submitted && !busy, "surface_submit iter %d failed (busy=%d)", iter, (int)busy);
+                    if (linear_mode) {
+                        /* Linear shared buffer copied synchronously before submit
+                         * returned: immediate zero-clear without wait must be safe. */
+                        memset(shm_buf.contents, 0, (size_t)src_bpr * rh);
+                    } else {
+                        /* Non-buffer async GPU path must drain on wait_texture. */
+                        vim_metal_surface_wait_texture((__bridge void *)src_tex);
+                        [src_tex replaceRegion:MTLRegionMake2D(0, 0, rw, rh)
+                                   mipmapLevel:0 withBytes:zero_pat
+                                   bytesPerRow:(NSUInteger)rw * 4u];
+                    }
+
+                    struct {
+                        struct VIMSurfaceFrameMessage m;
+                        mach_msg_max_trailer_t trailer;
+                    } pkt;
+                    memset(&pkt, 0, sizeof(pkt));
+                    kern_return_t rkr = mach_msg(&pkt.m.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                                 0, sizeof(pkt), rx_port, 2000, MACH_PORT_NULL);
+                    CHECK(rkr == KERN_SUCCESS, "iter %d mach_msg recv failed: %d", iter, (int)rkr);
+                    if (rkr == KERN_SUCCESS) {
+                        IOSurfaceRef got_surf = IOSurfaceLookupFromMachPort(pkt.m.surface.name);
+                        CHECK(got_surf != NULL, "iter %d IOSurfaceLookupFromMachPort returned NULL", iter);
+                        if (got_surf) {
+                            IOSurfaceLock(got_surf, kIOSurfaceLockReadOnly, NULL);
+                            verify_bgra_output(linear_mode ? "linear_sync_race_guard" : "gpu_wait_race_guard",
+                                (const uint8_t *)IOSurfaceGetBaseAddress(got_surf),
+                                (uint32_t)IOSurfaceGetBytesPerRow(got_surf),
+                                pat, rw, 0, 0, rw, rh, is_rgba, is_rgba);
+                            IOSurfaceUnlock(got_surf, kIOSurfaceLockReadOnly, NULL);
+
+                            /* Also verify Metal texture coherence over IOSurface. */
+                            MTLTextureDescriptor *vdesc = [MTLTextureDescriptor
+                                texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                             width:rw height:rh mipmapped:NO];
+                            vdesc.storageMode = MTLStorageModeShared;
+                            vdesc.usage = MTLTextureUsageShaderRead;
+                            id<MTLTexture> view_tex = [dev newTextureWithDescriptor:vdesc
+                                                                          iosurface:got_surf
+                                                                              plane:0];
+                            CHECK(view_tex != nil, "iter %d iosurface MTLTexture view failed", iter);
+                            if (view_tex) {
+                                uint8_t *rb = calloc((size_t)rw * rh, 4);
+                                [view_tex getBytes:rb bytesPerRow:(NSUInteger)rw * 4u
+                                        fromRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0];
+                                verify_bgra_output(linear_mode ? "linear_sync_mtl_view" : "gpu_wait_mtl_view",
+                                    rb, rw * 4u, pat, rw, 0, 0, rw, rh, is_rgba, is_rgba);
+                                free(rb);
+                            }
+                            CFRelease(got_surf);
+                        }
+                        /* Ack release back to reaper so slot returns to pool. */
+                        struct VIMSurfaceReleaseMessage rel;
+                        memset(&rel, 0, sizeof(rel));
+                        rel.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+                        rel.header.msgh_size = sizeof(rel);
+                        rel.header.msgh_remote_port = pkt.m.header.msgh_remote_port;
+                        rel.header.msgh_id = 0x56494d54u;
+                        rel.generation = pkt.m.generation;
+                        rel.ticket = pkt.m.ticket;
+                        rel.slot = pkt.m.slot;
+                        rel.status = 0;
+                        mach_msg(&rel.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                                 sizeof(rel), 0, MACH_PORT_NULL, 500, MACH_PORT_NULL);
+                        mach_port_deallocate(mach_task_self(), pkt.m.surface.name);
+                    }
+                }
+                free(zero_pat);
+                free(src_bgra);
+                free(src_rgba);
+                unlink(plist_path.UTF8String);
+            }
+            if (rx_port != MACH_PORT_NULL) {
+                mach_port_destroy(mach_task_self(), rx_port);
+            }
+        }
+
         free(rgba_pat);
         free(bgra_pat);
 
@@ -381,6 +580,14 @@ class VimDisplayMetalScanoutTests(unittest.TestCase):
         src = VIM_DISPLAY_METAL.read_text(encoding="utf-8")
         self.assertIn("return float4(c.r, c.g, c.b, 1.0);", src)
         self.assertNotIn("return float4(c.b, c.g, c.r", src)
+
+    def test_vim_display_drains_scanout_on_flip_and_unocclusion(self) -> None:
+        src = VIM_DISPLAY_C.read_text(encoding="utf-8")
+        self.assertIn("vim_metal_surface_wait_texture(s->metal_handle);", src)
+        self.assertIn("VIM_WAKE_FALLBACK_NS", src)
+        self.assertIn("wake_fallback_timer", src)
+        metal_src = VIM_DISPLAY_METAL.read_text(encoding="utf-8")
+        self.assertIn("vim_surface_copy_linear_sync", metal_src)
 
     def test_metal_scanout_formats_under_debug_layer(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vim-display-metal-test-") as tmp:

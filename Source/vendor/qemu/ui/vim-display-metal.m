@@ -44,6 +44,7 @@ bool vim_metal_surface_submit(void *mtl_texture,
                               vim_metal_surface_release_cb release_cb,
                               void *release_opaque,
                               bool *out_busy);
+void vim_metal_surface_wait_texture(void *mtl_texture);
 void vim_metal_surface_bump_generation(void);
 
 /* Matches Source/PassthroughOpenGL/display-surface-message.h ABI v1. */
@@ -75,6 +76,9 @@ typedef struct VIMSurfaceSlot {
     uint64_t generation;
     uint64_t ticket;
     uint64_t submitted_ns;
+    void *in_flight_src;
+    id<MTLCommandBuffer> in_flight_cmd;
+    bool gpu_done;
     bool in_flight;
 } VIMSurfaceSlot;
 
@@ -590,6 +594,134 @@ bool vim_metal_encode_scanout(void *mtl_command_buffer,
     }
 }
 
+/* Direct synchronous copy for StorageModeShared linear MTLBuffer-backed
+ * scanouts (all cross-process SHM Metal scanouts from virgl_render_server).
+ * Submitting an async Metal render pass on QEMU's separate command queue
+ * leaves the shared scanout buffer unread for 1-13 ms while competing behind
+ * the guest's active 3D queue; at high frame rates with SyncInterval=0 the
+ * backend can recycle and ClearRenderTargetView(0) the buffer before QEMU's
+ * GPU pass reads it, producing solid-black frames. Copying the already-
+ * coherent linear buffer directly into the BGRA IOSurface with NEON takes
+ * ~0.25 ms at 1080p with zero GPU queue wait or contention. */
+static void vim_copy_rect_rgba_to_bgra(uint8_t *dst_base, size_t dst_bpr,
+                                       const uint8_t *src_base, size_t src_bpr,
+                                       uint32_t x, uint32_t y,
+                                       uint32_t w, uint32_t h)
+{
+#if defined(__aarch64__)
+    static const uint8_t kPerm[16] = {
+        2, 1, 0, 3,  6, 5, 4, 7,
+        10, 9, 8, 11, 14, 13, 12, 15
+    };
+    static const uint8_t kAlpha[16] = {
+        0, 0, 0, 0xFF, 0, 0, 0, 0xFF,
+        0, 0, 0, 0xFF, 0, 0, 0, 0xFF
+    };
+    uint8x16_t perm = vld1q_u8(kPerm);
+    uint8x16_t alpha_ff = vld1q_u8(kAlpha);
+#endif
+    for (uint32_t ry = 0; ry < h; ry++) {
+        const uint8_t *src = src_base + (size_t)(y + ry) * src_bpr + (size_t)x * 4u;
+        uint8_t *dst = dst_base + (size_t)ry * dst_bpr;
+        uint32_t rx = 0;
+#if defined(__aarch64__)
+        for (; rx + 16 <= w; rx += 16, src += 64, dst += 64) {
+            uint8x16_t v0 = vld1q_u8(src);
+            uint8x16_t v1 = vld1q_u8(src + 16);
+            uint8x16_t v2 = vld1q_u8(src + 32);
+            uint8x16_t v3 = vld1q_u8(src + 48);
+            vst1q_u8(dst,      vorrq_u8(vqtbl1q_u8(v0, perm), alpha_ff));
+            vst1q_u8(dst + 16, vorrq_u8(vqtbl1q_u8(v1, perm), alpha_ff));
+            vst1q_u8(dst + 32, vorrq_u8(vqtbl1q_u8(v2, perm), alpha_ff));
+            vst1q_u8(dst + 48, vorrq_u8(vqtbl1q_u8(v3, perm), alpha_ff));
+        }
+        for (; rx + 4 <= w; rx += 4, src += 16, dst += 16) {
+            uint8x16_t v = vld1q_u8(src);
+            vst1q_u8(dst, vorrq_u8(vqtbl1q_u8(v, perm), alpha_ff));
+        }
+#endif
+        for (; rx < w; rx++, src += 4, dst += 4) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 0xFF;
+        }
+    }
+}
+
+static bool vim_surface_copy_linear_sync(id<MTLTexture> src_tex,
+                                         uint32_t x, uint32_t y,
+                                         uint32_t w, uint32_t h,
+                                         bool is_rgba,
+                                         IOSurfaceRef dst_surf)
+{
+    if (!src_tex || !dst_surf ||
+        src_tex.textureType != MTLTextureType2D ||
+        src_tex.storageMode != MTLStorageModeShared) {
+        return false;
+    }
+    id<MTLBuffer> src_buf = src_tex.buffer;
+    if (!src_buf || !src_buf.contents) {
+        return false;
+    }
+    size_t src_off = (size_t)src_tex.bufferOffset;
+    size_t src_bpr = (size_t)src_tex.bufferBytesPerRow;
+    size_t src_len = (size_t)src_buf.length;
+    if (src_bpr < (size_t)(x + w) * 4u || src_off >= src_len) {
+        return false;
+    }
+    size_t src_avail = src_len - src_off;
+    size_t need_src = (size_t)(y + h - 1u) * src_bpr + (size_t)(x + w) * 4u;
+    if (need_src > src_avail) {
+        return false;
+    }
+    if (IOSurfaceLock(dst_surf, 0, NULL) != kIOReturnSuccess) {
+        return false;
+    }
+    uint8_t *dst_base = (uint8_t *)IOSurfaceGetBaseAddress(dst_surf);
+    size_t dst_bpr = IOSurfaceGetBytesPerRow(dst_surf);
+    size_t dst_alloc = IOSurfaceGetAllocSize(dst_surf);
+    bool ok = dst_base && dst_bpr >= (size_t)w * 4u &&
+              (size_t)(h - 1u) * dst_bpr + (size_t)w * 4u <= dst_alloc;
+    if (ok) {
+        const uint8_t *src_base = (const uint8_t *)src_buf.contents + src_off;
+        if (is_rgba) {
+            vim_copy_rect_rgba_to_bgra(dst_base, dst_bpr, src_base, src_bpr,
+                                       x, y, w, h);
+        } else {
+            size_t row_bytes = (size_t)w * 4u;
+            for (uint32_t ry = 0; ry < h; ry++) {
+                memcpy(dst_base + (size_t)ry * dst_bpr,
+                       src_base + (size_t)(y + ry) * src_bpr + (size_t)x * 4u,
+                       row_bytes);
+            }
+        }
+    }
+    IOSurfaceUnlock(dst_surf, 0, NULL);
+    return ok;
+}
+
+void vim_metal_surface_wait_texture(void *mtl_texture)
+{
+    id<MTLCommandBuffer> pending[VIM_SURFACE_SLOT_COUNT];
+    uint32_t count = 0;
+
+    pthread_mutex_lock(&g_surf_lock);
+    for (uint32_t i = 0; i < VIM_SURFACE_SLOT_COUNT; i++) {
+        VIMSurfaceSlot *slot = &g_slots[i];
+        if (slot->in_flight_cmd &&
+            (!mtl_texture || slot->in_flight_src == mtl_texture)) {
+            pending[count++] = [slot->in_flight_cmd retain];
+        }
+    }
+    pthread_mutex_unlock(&g_surf_lock);
+
+    for (uint32_t i = 0; i < count; i++) {
+        [pending[i] waitUntilCompleted];
+        [pending[i] release];
+    }
+}
+
 void vim_metal_surface_bump_generation(void)
 {
     pthread_mutex_lock(&g_surf_lock);
@@ -628,11 +760,20 @@ bool vim_metal_surface_submit(void *mtl_texture,
         bool is_srgb = (fmt == MTLPixelFormatBGRA8Unorm_sRGB ||
                         fmt == MTLPixelFormatRGBA8Unorm_sRGB);
         id<MTLDevice> dev = src_tex.device;
-        if (!vim_ensure_metal_queue(dev)) {
+        if (!dev) {
             return false;
         }
-        if (is_rgba && !vim_ensure_rgba_to_bgra_pipeline(dev, is_srgb)) {
-            return false;
+        bool use_sync_copy =
+            (src_tex.textureType == MTLTextureType2D &&
+             src_tex.storageMode == MTLStorageModeShared &&
+             src_tex.buffer != nil);
+        if (!use_sync_copy) {
+            if (!vim_ensure_metal_queue(dev)) {
+                return false;
+            }
+            if (is_rgba && !vim_ensure_rgba_to_bgra_pipeline(dev, is_srgb)) {
+                return false;
+            }
         }
 
         pthread_mutex_lock(&g_surf_lock);
@@ -686,13 +827,17 @@ bool vim_metal_surface_submit(void *mtl_texture,
             return false;
         }
 
+        uint64_t now_ns = vim_monotonic_ns();
         uint64_t gen = g_generation;
         uint64_t ticket = ++g_next_ticket;
         mach_port_t dest = g_dest_port;
         slot->reply_port = reply;
         slot->generation = gen;
         slot->ticket = ticket;
-        slot->submitted_ns = vim_monotonic_ns();
+        slot->submitted_ns = now_ns;
+        slot->in_flight_src = NULL;
+        slot->in_flight_cmd = nil;
+        slot->gpu_done = use_sync_copy;
         slot->in_flight = true;
 
         IOSurfaceRef retained_surf = (IOSurfaceRef)CFRetain(slot->surface);
@@ -700,11 +845,55 @@ bool vim_metal_surface_submit(void *mtl_texture,
         void *retained_dst = (void *)[target_tex retain];
         pthread_mutex_unlock(&g_surf_lock);
 
-        id<MTLCommandBuffer> cmd = [g_cached_queue commandBuffer];
-        bool encoded = cmd && vim_metal_encode_scanout(
-            cmd, src_tex, x, y, w, h,
-            is_srgb ? NULL : retained_dst,
-            is_srgb ? retained_dst : NULL);
+        uint32_t slot_idx = (uint32_t)chosen;
+        if (use_sync_copy) {
+            bool copied = vim_surface_copy_linear_sync(
+                src_tex, x, y, w, h, is_rgba, retained_surf);
+            if (copied) {
+                [(id<MTLTexture>)retained_dst release];
+                kern_return_t kr = vim_surface_frame_send(
+                    dest, reply, retained_surf, gen, ticket,
+                    slot_idx, w, h, 50);
+                CFRelease(retained_surf);
+                if (kr != KERN_SUCCESS) {
+                    vim_metal_surface_release_cb cb = NULL;
+                    void *cb_opaque = NULL;
+                    pthread_mutex_lock(&g_surf_lock);
+                    VIMSurfaceSlot *s = &g_slots[slot_idx];
+                    if (s->in_flight && s->reply_port == reply) {
+                        s->reply_port = MACH_PORT_NULL;
+                        s->in_flight = false;
+                        cb = g_release_cb;
+                        cb_opaque = g_release_opaque;
+                        mach_port_mod_refs(mach_task_self(), reply,
+                                           MACH_PORT_RIGHT_RECEIVE, -1);
+                    }
+                    pthread_mutex_unlock(&g_surf_lock);
+                    if (cb) {
+                        cb(cb_opaque, 0);
+                    }
+                }
+                return true;
+            }
+            /* Linear sync copy declined (e.g. non-buffer or unexpected layout):
+             * fall through to the GPU render/blit path cleanly. */
+            pthread_mutex_lock(&g_surf_lock);
+            if (slot->in_flight && slot->generation == gen && slot->ticket == ticket) {
+                slot->gpu_done = false;
+            }
+            pthread_mutex_unlock(&g_surf_lock);
+        }
+
+        id<MTLCommandBuffer> cmd = nil;
+        bool encoded = false;
+        if (vim_ensure_metal_queue(dev) &&
+            (!is_rgba || vim_ensure_rgba_to_bgra_pipeline(dev, is_srgb))) {
+            cmd = [g_cached_queue commandBuffer];
+            encoded = cmd && vim_metal_encode_scanout(
+                cmd, src_tex, x, y, w, h,
+                is_srgb ? NULL : retained_dst,
+                is_srgb ? retained_dst : NULL);
+        }
 
         if (!encoded) {
             CFRelease(retained_surf);
@@ -721,9 +910,22 @@ bool vim_metal_surface_submit(void *mtl_texture,
         }
 
         void *retained_src = (void *)[src_tex retain];
-        uint32_t slot_idx = (uint32_t)chosen;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> finished) {
             @autoreleasepool {
+                id<MTLCommandBuffer> done_cmd = nil;
+                pthread_mutex_lock(&g_surf_lock);
+                VIMSurfaceSlot *done_slot = &g_slots[slot_idx];
+                if (done_slot->generation == gen && done_slot->ticket == ticket) {
+                    done_slot->gpu_done = true;
+                    if (done_slot->in_flight_cmd == finished) {
+                        done_cmd = done_slot->in_flight_cmd;
+                        done_slot->in_flight_cmd = nil;
+                        done_slot->in_flight_src = NULL;
+                    }
+                }
+                pthread_mutex_unlock(&g_surf_lock);
+                [done_cmd release];
+
                 [(id<MTLTexture>)retained_src release];
                 [(id<MTLTexture>)retained_dst release];
                 bool sent = false;
@@ -755,6 +957,13 @@ bool vim_metal_surface_submit(void *mtl_texture,
             }
         }];
         [cmd commit];
+        pthread_mutex_lock(&g_surf_lock);
+        if (slot->in_flight && slot->generation == gen &&
+            slot->ticket == ticket && !slot->gpu_done) {
+            slot->in_flight_src = mtl_texture;
+            slot->in_flight_cmd = [cmd retain];
+        }
+        pthread_mutex_unlock(&g_surf_lock);
         return true;
     }
 }
