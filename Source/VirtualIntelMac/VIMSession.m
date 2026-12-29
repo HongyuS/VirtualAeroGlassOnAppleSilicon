@@ -43,6 +43,7 @@
 #import "VIMSharedFolderServer.h"
 #import "VIMWindowsGuestAgent.h"
 #import "VIMWindowsArchProbe.h"
+#import "VIMWindowsOVMFSecureBoot.h"
 #import "VIMExpressInstallState.h"
 #import "VIMExpressOverlayView.h"
 #import "VIMUpdateChecker.h"
@@ -828,6 +829,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property BOOL windowsToolsUpdateChecked;
 @property(copy,nullable) NSString *windowsToolsCheckedVersion;
 @property(copy,nullable) NSString *windowsToolsUpdateAlertedSignature;
+@property BOOL windowsDriverSwitchInFlight;
+@property(copy,nullable) NSString *pendingAutoSwitchDriverTrack;
+@property BOOL ovmfSecureBootLaunched;
 @property BOOL windowsDiagnosticClipboardBypass;
 @property(nonatomic, strong, nullable) VIMExpressInstallState *expressState;
 @property(nonatomic, strong, nullable) NSVisualEffectView *expressBackdropView;
@@ -2523,9 +2527,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 if(error)*error=VIMSessionError([NSString stringWithFormat:@"Could not make OVMF_VARS.fd writable: %@",permErr.localizedDescription?:@"unknown error"]);
                 [self cleanUp];return NO;
             }
+            BOOL wantSecureBoot=VIMWindowsSecureBootEnabled(self.machine.guest,config);
+            NSError *sbErr=nil;
+            if(!VIMOVMFVarsSetSecureBootEnabled(vmVars,wantSecureBoot,&sbErr)) {
+                if(error)*error=VIMSessionError([NSString stringWithFormat:VIMLocalized(@"session.ovmf-secure-boot-sync-failed", @"Could not configure UEFI Secure Boot NVRAM: %@"),sbErr.localizedDescription?:@"unknown error"]);
+                [self cleanUp];return NO;
+            }
+            self.ovmfSecureBootLaunched=wantSecureBoot;
             [baseArguments addObjectsFromArray:@[
                 @"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,readonly=on,file.locking=off,file=%@",VIMOptionPath(ovmfCode)],
                 @"-drive",[NSString stringWithFormat:@"if=pflash,format=raw,file=%@",VIMOptionPath(vmVars)]]];
+        } else {
+            self.ovmfSecureBootLaunched=NO;
         }
         self.tpmDeviceAttached=NO;
         if(self.machine.tpmEnabled&&[winFirmware isEqual:@"ovmf-x64"]) {
@@ -2658,6 +2671,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [baseArguments addObjectsFromArray:@[@"-smbios",[NSString stringWithFormat:@"type=11,value=VAG_DPI=%u",desiredDPI]]];
         }
         [baseArguments addObjectsFromArray:@[@"-smbios",[NSString stringWithFormat:@"type=11,value=VAG_MOUSE_ACCEL=%d",self.machine.relativeMouseRawInputEnabled?0:1]]];
+        [baseArguments addObjectsFromArray:@[@"-smbios",[NSString stringWithFormat:@"type=11,value=VAG_DRIVER_TRACK=%@",VIMWindowsEffectiveDriverTrack(self.machine.guest,config)]]];
         if(windowsNeptuneGPU) {
             uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
             self.lastRequestedRefreshMHz=initialRefreshMHz;
@@ -3372,7 +3386,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.relaunchForGraphics=NO;session.relaunchForGuestReboot=NO;
         NSURL *waitingURL=relaunch?session.pendingHostConnectionURL:nil;
         void (^waitingCompletion)(NSError *)=relaunch?session.pendingHostConnectionCompletion:nil;
-        if(relaunch){session.pendingHostConnectionURL=nil;session.pendingHostConnectionCompletion=nil;}
+        NSString *pendingDriverTrack=relaunch?[session.pendingAutoSwitchDriverTrack copy]:nil;
+        if(relaunch){session.pendingHostConnectionURL=nil;session.pendingHostConnectionCompletion=nil;session.pendingAutoSwitchDriverTrack=nil;}
         NSMutableArray<NSDictionary *> *preservedUSB=nil;
         if(relaunch&&(session.usbAttachedDevices.count||session.pendingBootUSBAttachments.count)) {
             preservedUSB=[NSMutableArray array];
@@ -3411,6 +3426,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(fresh&&[VIMSession openMachine:fresh bootToFirmware:bootToFirmware preservedUSBDevices:preservedUSB error:&failure]) {
                 VIMSession *replacement=sessions[SessionKey(fresh)];
                 replacement.pendingHostConnectionURL=waitingURL;replacement.pendingHostConnectionCompletion=waitingCompletion;
+                replacement.pendingAutoSwitchDriverTrack=pendingDriverTrack;
                 if(guestReboot)replacement.recentGuestReboots=recent;
                 [replacement.window setFrame:previousFrame display:YES];
                 if(replacement.window!=previousWindow)[previousWindow close];
@@ -4349,6 +4365,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         state[@"VirtioFSGeneration"]=@(self.virtioFsSharesGeneration);
         state[@"WindowsVRAMMiB"]=@(self.launchedWindowsVRAMMiB?:VIMWindowsEffectiveVRAMMiB(self.machine.guest,self.machine.configuration));
         state[@"WindowsFirmware"]=self.launchedWindowsFirmware?:VIMWindowsFirmwareSource(self.machine.guest,self.machine.configuration);
+        state[@"WindowsDriverTrack"]=self.machine.windowsDriverTrack;
+        state[@"ActiveWindowsDriverTrack"]=self.activeWindowsDriverTrack;
+        state[@"SupportsSignedDriverTrack"]=@(self.machine.supportsSignedDriverTrack);
+        state[@"SecureBootEnabled"]=@(self.machine.secureBootEnabled);
+        state[@"OVMFSecureBootLaunched"]=@(self.ovmfSecureBootLaunched);
         state[@"TPMEnabled"]=@(self.tpmDeviceAttached);
         state[@"SwtpmPID"]=@(self.swtpmTask.isRunning?self.swtpmTask.processIdentifier:0);
         state[@"TPMStateInitialized"]=@(self.machine.hasInitializedTPMState);
@@ -4400,6 +4421,18 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             if(error){finish(@{@"Error":error.localizedDescription});return;}
             finish(@{@"Mounted":@YES,@"Path":isoPath?:@"",@"Slot":@(slot)});
         }];return;
+    }
+    if([command[@"Action"] isEqual:@"windows-switch-driver-track"]) {
+        if(!self.machine.windowsGuest){finish(@{@"OK":@NO,@"Error":@"Not a Windows guest."});return;}
+        if(!self.diagnosticDirectory.length){finish(@{@"OK":@NO,@"Error":@"Requires --guest-diagnostics mode."});return;}
+        if(!self.machine.supportsSignedDriverTrack){finish(@{@"OK":@NO,@"Error":@"Signed driver mode requires 64-bit Windows 11."});return;}
+        NSString *track=[command[@"Track"] isKindOfClass:NSString.class]?[(NSString *)command[@"Track"] lowercaseString]:@"";
+        if(![track isEqual:@"signed"]&&![track isEqual:@"custom"]){finish(@{@"OK":@NO,@"Error":@"Track must be 'signed' or 'custom'."});return;}
+        BOOL reboot=[command[@"Reboot"] isKindOfClass:NSNumber.class]?[command[@"Reboot"] boolValue]:YES;
+        [self performAutomatedDriverTrackSwitch:track reboot:reboot completion:^(NSDictionary<NSString *,id> *res){
+            finish(res);
+        }];
+        return;
     }
     if([command[@"Action"] isEqual:@"sync-guest-clock"]) {
         if(!self.machine.windowsGuest){finish(@{@"Error":@"Not a Windows guest."});return;}
@@ -5908,6 +5941,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(item.action==@selector(togglePerformanceHUD:))return VIMPerformanceHUDEnabled()&&self.task.running&&!self.preparing;
     if(item.action==@selector(showSnapshots:))return VIMSnapshotsEnabled();
     if(item.action==@selector(showGuestDiagnostics:))return YES;
+    if(item.action==@selector(switchWindowsDriverTrackMenuAction:)) {
+        NSString *target=[item.representedObject isKindOfClass:NSString.class]?item.representedObject:@"";
+        item.state=[self.activeWindowsDriverTrack isEqual:target]?NSControlStateValueOn:NSControlStateValueOff;
+        return self.supportsSignedDriverTrack&&!self.expressInputLocked&&!self.windowsDriverSwitchInFlight&&
+               !self.windowsAgent.guestInstallerRunning;
+    }
     BOOL idle=self.task.running&&!self.preparing&&!self.preparationRequested&&!self.guestPending&&!self.relaunchForGraphics;
     BOOL recorded=[NSFileManager.defaultManager fileExistsAtPath:[self.machine.URL URLByAppendingPathComponent:@"State/GuestInstallation.plist"].path];
     if(item.action==@selector(checkGraphicsSetup:))return idle&&recorded;
@@ -7760,6 +7799,20 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [s applyDeferredWindowsModernHTTPSCheck];
             }
         }
+        if(nowConnected&&!s.expressState.isActive&&s.pendingAutoSwitchDriverTrack.length&&
+           !s.windowsDriverSwitchInFlight&&!s.windowsAgent.guestInstallerRunning) {
+            NSString *deferredTrack=[s.pendingAutoSwitchDriverTrack copy];
+            s.pendingAutoSwitchDriverTrack=nil;
+            if(!s.windowsAgent.guestSecureBootEnabled) {
+                [s performLiveWindowsDriverTrackSwitch:deferredTrack
+                                                reboot:YES
+                                           interactive:(s.diagnosticDirectory.length==0)
+                                                window:s.window
+                                            completion:nil];
+            } else {
+                [s.log writeData:[@"\n[Virtual Aero Glass] Warning: deferred Test Mode driver switch aborted because UEFI Secure Boot is still active in Windows.\n" dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+        }
         if(nowConnected&&!s.expressState.isActive) {
             [s evaluateVirtioFSStateAndBanners];
         }
@@ -7824,6 +7877,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(bundled.length)[candidates addObject:bundled];
     NSString *root=VIMDevelopmentSourceRoot();
     if(root.length) {
+        [candidates addObject:[root stringByAppendingPathComponent:@"Build/Signed-Drivers/GuestToolsVersion.json"]];
+        [candidates addObject:[root stringByAppendingPathComponent:@"Source/Build/Signed-Drivers/GuestToolsVersion.json"]];
         [candidates addObject:[root stringByAppendingPathComponent:@"Build/Win7-Drivers/VirtualAeroGlassTools.version.json"]];
         [candidates addObject:[root stringByAppendingPathComponent:@"Source/Build/Win7-Drivers/VirtualAeroGlassTools.version.json"]];
     }
@@ -7838,11 +7893,70 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (nullable NSDictionary<NSString *, id> *)bundledGuestToolsVersionInfo {
     return [VIMSession bundledGuestToolsVersionInfo];
 }
+static void VIMResolveBundledTrackVersions(NSDictionary * _Nullable bundled,
+                                           VIMMachine * _Nullable machine,
+                                           NSString * _Nullable reportedTrack,
+                                           NSString * _Nullable installedDriverVersion,
+                                           NSInteger reportedOSBuild,
+                                           BOOL testSigningEnabled,
+                                           NSString * _Nonnull * _Nullable outActiveTrack,
+                                           BOOL * _Nullable outTrackVerified,
+                                           NSString * _Nonnull * _Nullable outBundledDriver,
+                                           NSString * _Nonnull * _Nullable outBundledViofs) {
+    NSDictionary *config=machine.editableConfiguration;
+    NSString *driverSlot=@"",*viofsSlot=@"";
+    VIMWindowsResolveGuestToolsSlots(machine.guest,config,reportedOSBuild,&driverSlot,&viofsSlot);
+    NSDictionary *tracks=[bundled[@"tracks"] isKindOfClass:NSDictionary.class]?bundled[@"tracks"]:nil;
+
+    NSString *activeTrack=VIMWindowsEffectiveDriverTrack(machine.guest,config);
+    BOOL trackVerified=NO;
+    if([reportedTrack isEqualToString:@"signed"]||[reportedTrack isEqualToString:@"custom"]) {
+        activeTrack=reportedTrack;
+        trackVerified=YES;
+    } else if(tracks&&driverSlot.length&&installedDriverVersion.length) {
+        NSString *signedVer=tracks[@"signed"][@"drivers"][driverSlot];
+        if([signedVer isKindOfClass:NSString.class]&&[signedVer isEqualToString:installedDriverVersion]&&!testSigningEnabled) {
+            activeTrack=@"signed";
+            trackVerified=YES;
+        } else {
+            // Legacy agent (< 2.3) with any non-matching installed version (e.g. older custom
+            // 100.6.101.58200) or TestSigning active must remain on custom so updates are not suppressed.
+            activeTrack=@"custom";
+            trackVerified=NO;
+        }
+    } else if(testSigningEnabled) {
+        activeTrack=@"custom";
+        trackVerified=NO;
+    }
+
+    NSString *bundledDriver=@"";
+    NSString *bundledViofs=@"";
+    if(tracks&&driverSlot.length) {
+        NSDictionary *trackDict=[tracks[activeTrack] isKindOfClass:NSDictionary.class]?tracks[activeTrack]:tracks[@"custom"];
+        if([trackDict isKindOfClass:NSDictionary.class]) {
+            NSDictionary *drvMap=[trackDict[@"drivers"] isKindOfClass:NSDictionary.class]?trackDict[@"drivers"]:nil;
+            NSDictionary *vfsMap=[trackDict[@"viofs"] isKindOfClass:NSDictionary.class]?trackDict[@"viofs"]:nil;
+            if([drvMap[driverSlot] isKindOfClass:NSString.class])bundledDriver=drvMap[driverSlot];
+            if(viofsSlot.length&&[vfsMap[viofsSlot] isKindOfClass:NSString.class])bundledViofs=vfsMap[viofsSlot];
+        }
+    }
+    if(!bundledDriver.length&&[bundled[@"driver_version"] isKindOfClass:NSString.class]) {
+        bundledDriver=bundled[@"driver_version"];
+    }
+    if(outActiveTrack)*outActiveTrack=activeTrack;
+    if(outTrackVerified)*outTrackVerified=trackVerified;
+    if(outBundledDriver)*outBundledDriver=bundledDriver;
+    if(outBundledViofs)*outBundledViofs=bundledViofs;
+}
 - (void)persistWindowsGuestToolsStatus {
     if(!self.machine.windowsGuest||!self.machine.URL||!self.windowsAgent.isConnected)return;
     NSString *agentVer=self.windowsAgent.agentVersion?:@"";
     NSString *driverVer=self.windowsAgent.driverVersion?:@"";
+    NSString *driverTrack=self.windowsAgent.driverTrack?:@"";
+    NSString *viofsVer=self.windowsAgent.viofsDriverVersion?:@"";
+    NSString *viofsTrack=self.windowsAgent.viofsDriverTrack?:@"";
     NSString *osVer=self.windowsAgent.guestOSVersion?:@"";
+    NSInteger osBuild=self.windowsAgent.guestOSBuild;
     NSString *rootCertVer=self.windowsAgent.guestRootCertBundleVersion?:@"";
     BOOL tls12=(self.windowsAgent.guestTLS12RegistryEnabled||self.windowsAgent.guestTLS12Enabled);
     NSDictionary *existingPersisted=[self readPersistedGuestToolsStatus];
@@ -7850,7 +7964,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     snapshot[@"InstalledOnce"]=@YES;
     if(agentVer.length)snapshot[@"AgentVersion"]=agentVer;
     if(driverVer.length)snapshot[@"DriverVersion"]=driverVer;
+    if(driverTrack.length)snapshot[@"DriverTrack"]=driverTrack;
+    if(viofsVer.length)snapshot[@"VioFsDriverVersion"]=viofsVer;
+    if(viofsTrack.length)snapshot[@"VioFsDriverTrack"]=viofsTrack;
     if(osVer.length)snapshot[@"GuestOSVersion"]=osVer;
+    if(osBuild>0)snapshot[@"GuestOSBuild"]=@(osBuild);
+    snapshot[@"TestSigningEnabled"]=@(self.windowsAgent.guestTestSigningEnabled);
+    snapshot[@"SecureBootEnabled"]=@(self.windowsAgent.guestSecureBootEnabled);
     snapshot[@"TLS12Enabled"]=@(tls12);
     snapshot[@"KB3140245Present"]=@(self.windowsAgent.guestKB3140245Present);
     snapshot[@"KB4019276Present"]=@(self.windowsAgent.guestKB4019276Present);
@@ -7870,42 +7990,70 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSDictionary *bundled=[self bundledGuestToolsVersionInfo];
     if(!bundled)return @{@"Bundled":@{},@"Available":@NO,@"Signature":@""};
     NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
-    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
     NSString *guestAgent=self.windowsAgent.agentVersion?:@"";
     NSString *guestDriver=self.windowsAgent.driverVersion?:@"";
+    NSString *guestViofs=self.windowsAgent.viofsDriverVersion?:@"";
+    NSString *activeTrack=@"",*bundledDriver=@"",*bundledViofs=@"";
+    BOOL trackVerified=NO;
+    VIMResolveBundledTrackVersions(bundled,self.machine,self.windowsAgent.driverTrack,guestDriver,
+                                   self.windowsAgent.guestOSBuild,self.windowsAgent.guestTestSigningEnabled,
+                                   &activeTrack,&trackVerified,&bundledDriver,&bundledViofs);
     BOOL agentOutdated=bundledAgent.length&&guestAgent.length&&
         ([VIMUpdateChecker compareVersion:bundledAgent toVersion:guestAgent]==NSOrderedDescending);
     BOOL driverMissing=self.windowsAgent.isConnected&&bundledDriver.length&&!guestDriver.length&&
         (!self.launchedWindowsGPU.length||[self.launchedWindowsGPU isEqual:@"neptune"]);
     BOOL driverOutdated=driverMissing||(bundledDriver.length&&guestDriver.length&&
         ([VIMUpdateChecker compareVersion:bundledDriver toVersion:guestDriver]==NSOrderedDescending));
-    NSString *sig=[NSString stringWithFormat:@"%@|%@",bundledDriver,bundledAgent];
-    return @{@"Bundled":bundled,@"Available":@(agentOutdated||driverOutdated),@"Signature":sig};
+    BOOL viofsOutdated=bundledViofs.length&&guestViofs.length&&
+        ([VIMUpdateChecker compareVersion:bundledViofs toVersion:guestViofs]==NSOrderedDescending);
+    NSString *sig=[NSString stringWithFormat:@"%@|%@|%@|%@",activeTrack,bundledDriver,bundledViofs,bundledAgent];
+    return @{@"Bundled":bundled,@"BundledDriverVersion":bundledDriver,@"BundledVioFsVersion":bundledViofs,@"ActiveTrack":activeTrack,@"Available":@(agentOutdated||driverOutdated||viofsOutdated),@"Signature":sig};
 }
 - (BOOL)guestToolsUpdateAvailable {
     if(!self.machine.windowsGuest)return NO;
     return [[VIMSession guestToolsStatusForMachine:self.machine][@"UpdateAvailable"] boolValue];
+}
+- (BOOL)supportsSignedDriverTrack {
+    return self.machine.supportsSignedDriverTrack;
+}
+- (NSString *)activeWindowsDriverTrack {
+    if(self.windowsAgent.isConnected) {
+        NSString *t=self.windowsAgent.driverTrack;
+        if([t isEqualToString:@"signed"]||[t isEqualToString:@"custom"])return t;
+    }
+    return self.machine.windowsDriverTrack;
 }
 + (NSDictionary<NSString *, id> *)guestToolsStatusForMachine:(VIMMachine *)machine {
     VIMSession *session=machine?sessions[SessionKey(machine)]:nil;
     BOOL running=(session!=nil&&session.task.running);
     BOOL connected=(running&&session.windowsAgent.isConnected);
     NSDictionary *bundled=[self bundledGuestToolsVersionInfo];
-    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
     NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
     NSString *bundledRootCert=[bundled[@"root_cert_bundle_version"] isKindOfClass:NSString.class]?bundled[@"root_cert_bundle_version"]:@"";
     NSDictionary *persisted=machine?[self readPersistedGuestToolsStatusForMachine:machine]:nil;
     NSString *persistedDriver=[persisted[@"DriverVersion"] isKindOfClass:NSString.class]?persisted[@"DriverVersion"]:@"";
+    NSString *persistedTrack=[persisted[@"DriverTrack"] isKindOfClass:NSString.class]?persisted[@"DriverTrack"]:@"";
+    NSString *persistedViofs=[persisted[@"VioFsDriverVersion"] isKindOfClass:NSString.class]?persisted[@"VioFsDriverVersion"]:@"";
     NSString *persistedAgent=[persisted[@"AgentVersion"] isKindOfClass:NSString.class]?persisted[@"AgentVersion"]:@"";
     NSString *persistedOS=[persisted[@"GuestOSVersion"] isKindOfClass:NSString.class]?persisted[@"GuestOSVersion"]:@"";
+    NSInteger persistedBuild=[persisted[@"GuestOSBuild"] isKindOfClass:NSNumber.class]?[persisted[@"GuestOSBuild"] integerValue]:0;
     NSString *persistedRootCert=[persisted[@"RootCertBundleVersion"] isKindOfClass:NSString.class]?persisted[@"RootCertBundleVersion"]:@"";
 
     NSString *driverVer=connected?(session.windowsAgent.driverVersion?:@""):persistedDriver;
+    NSString *reportedTrack=connected?(session.windowsAgent.driverTrack?:@""):persistedTrack;
+    NSString *viofsVer=connected?(session.windowsAgent.viofsDriverVersion?:@""):persistedViofs;
     NSString *agentVer=connected?(session.windowsAgent.agentVersion?:@""):persistedAgent;
+    NSInteger osBuild=connected?session.windowsAgent.guestOSBuild:persistedBuild;
     NSString *guestOSVer=@"";
     if(connected&&session.windowsAgent.guestOSVersion.length)guestOSVer=session.windowsAgent.guestOSVersion;
     else if(persistedOS.length)guestOSVer=persistedOS;
     else guestOSVer=VIMWindowsDefaultOSVersionStringForConfiguration(machine.guest,machine.configuration);
+
+    BOOL testSigningEnabled=connected?session.windowsAgent.guestTestSigningEnabled:[persisted[@"TestSigningEnabled"] boolValue];
+    NSString *activeTrack=@"",*bundledDriver=@"",*bundledViofs=@"";
+    BOOL trackVerified=NO;
+    VIMResolveBundledTrackVersions(bundled,machine,reportedTrack,driverVer,osBuild,testSigningEnabled,
+                                   &activeTrack,&trackVerified,&bundledDriver,&bundledViofs);
 
     BOOL installed=connected||[persisted[@"InstalledOnce"] boolValue]||driverVer.length>0||agentVer.length>0;
     BOOL agentOutdated=bundledAgent.length&&agentVer.length&&
@@ -7914,7 +8062,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         (!session.launchedWindowsGPU.length||[session.launchedWindowsGPU isEqual:@"neptune"]);
     BOOL driverOutdated=driverMissing||(bundledDriver.length&&driverVer.length&&
         ([VIMUpdateChecker compareVersion:bundledDriver toVersion:driverVer]==NSOrderedDescending));
-    BOOL updateAvailable=installed&&(agentOutdated||driverOutdated);
+    BOOL viofsOutdated=bundledViofs.length&&viofsVer.length&&
+        ([VIMUpdateChecker compareVersion:bundledViofs toVersion:viofsVer]==NSOrderedDescending);
+    BOOL updateAvailable=installed&&(agentOutdated||driverOutdated||viofsOutdated);
 
     BOOL tls12Enabled=connected?(session.windowsAgent.guestTLS12RegistryEnabled||session.windowsAgent.guestTLS12Enabled):
         [persisted[@"TLS12Enabled"] boolValue];
@@ -7924,6 +8074,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSString *rootCertVer=connected?(session.windowsAgent.guestRootCertBundleVersion?:@""):persistedRootCert;
     BOOL rootCertsOutdated=(bundledRootCert.length>0&&installed&&![bundledRootCert isEqualToString:rootCertVer]);
     BOOL installerRunning=connected?session.windowsAgent.guestInstallerRunning:NO;
+    BOOL secureBootEnabled=connected?session.windowsAgent.guestSecureBootEnabled:(machine?machine.secureBootEnabled:NO);
 
     return @{
         @"Running":@(running),
@@ -7931,11 +8082,19 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         @"Installed":@(installed),
         @"UpdateAvailable":@(updateAvailable),
         @"DriverVersion":driverVer?:@"",
+        @"DriverTrack":activeTrack?:@"",
+        @"ReportedDriverTrack":reportedTrack?:@"",
+        @"DriverTrackVerified":@(trackVerified),
+        @"ConfiguredDriverTrack":machine?machine.windowsDriverTrack:@"custom",
+        @"VioFsDriverVersion":viofsVer?:@"",
         @"AgentVersion":agentVer?:@"",
         @"BundledDriverVersion":bundledDriver?:@"",
+        @"BundledVioFsVersion":bundledViofs?:@"",
         @"BundledAgentVersion":bundledAgent?:@"",
         @"BundledRootCertVersion":bundledRootCert?:@"",
         @"GuestOSVersion":guestOSVer?:@"",
+        @"TestSigningEnabled":@(testSigningEnabled),
+        @"SecureBootEnabled":@(secureBootEnabled),
         @"TLS12Enabled":@(tls12Enabled),
         @"TLSRebootRequired":@(tlsRebootRequired),
         @"KB3140245Present":@(kb3140245Present),
@@ -8052,7 +8211,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if([dismissed isEqualToString:sig])return;
     self.windowsToolsUpdateAlertedSignature=sig;
     NSDictionary *bundled=state[@"Bundled"];
-    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *bundledDriver=[state[@"BundledDriverVersion"] isKindOfClass:NSString.class]&&[state[@"BundledDriverVersion"] length]?
+        state[@"BundledDriverVersion"]:
+        ([bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"");
     NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
     __weak VIMSession *weakSelf=self;
     [self showWindowsBannerWithID:@"guest-tools-update"
@@ -9082,6 +9243,203 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (IBAction)installGuestTools:(id)sender {
     (void)sender;
     [self presentInstallGuestToolsInWindow:self.window];
+}
+- (void)performLiveWindowsDriverTrackSwitch:(NSString *)track
+                                     reboot:(BOOL)reboot
+                                interactive:(BOOL)interactive
+                                     window:(nullable NSWindow *)presentWindow
+                                 completion:(void (^_Nullable)(NSDictionary<NSString *, id> *result))completion {
+    NSWindow *hostWindow=presentWindow?:self.window?:NSApp.mainWindow;
+    if(!self.task.running||!self.windowsAgent.isConnected) {
+        NSString *msg=VIMLocalized(@"session.driver-mode.agent-not-connected", @"Mount Guest Tools and run Setup.exe inside Windows to switch driver modes.");
+        if(interactive) {
+            NSAlert *alert=[NSAlert new];
+            alert.messageText=VIMLocalized(@"session.tls.agent-not-connected.title", @"Windows Guest Agent Not Connected");
+            alert.informativeText=msg;
+            [alert addButtonWithTitle:VIMLocalized(@"session.tls.mount-tools-cd", @"Mount Guest Tools CD")];
+            [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+            VIMPresentAlert(alert,hostWindow,^(NSModalResponse response){
+                if(response==NSAlertFirstButtonReturn) {
+                    [self mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *err){
+                        (void)isoPath;(void)slot;
+                        if(err)VIMPresentError(err,hostWindow);
+                    }];
+                }
+            });
+        }
+        if(completion)completion(@{@"OK":@NO,@"Error":msg});
+        return;
+    }
+    if(self.windowsDriverSwitchInFlight) {
+        if(completion)completion(@{@"OK":@NO,@"Error":@"Driver mode switch is already in progress."});
+        return;
+    }
+    // Switching signed -> custom while UEFI Secure Boot is currently active in the guest:
+    // turn off SecureBootEnabled first, restart Windows once so OVMF_VARS.fd sets SecureBootEnable=0,
+    // and let statusDidChange complete the custom driver install automatically on reconnect.
+    if([track isEqualToString:@"custom"]&&(self.windowsAgent.guestSecureBootEnabled||self.ovmfSecureBootLaunched)) {
+        NSDictionary *cfg=self.machine.editableConfiguration;
+        NSString *prevTrack=[cfg[@"WindowsDriverTrack"] isKindOfClass:NSString.class]?[cfg[@"WindowsDriverTrack"] copy]:@"signed";
+        NSNumber *prevSB=[cfg[@"SecureBootEnabled"] isKindOfClass:NSNumber.class]?cfg[@"SecureBootEnabled"]:@(self.ovmfSecureBootLaunched);
+        NSError *saveErr=nil;
+        if(![self.machine saveSettings:@{@"WindowsDriverTrack":@"custom",@"SecureBootEnabled":@NO} error:&saveErr]) {
+            NSString *errMsg=saveErr.localizedDescription?:@"Could not save UEFI Secure Boot setting.";
+            if(interactive&&saveErr)VIMPresentError(saveErr,hostWindow);
+            if(completion)completion(@{@"OK":@NO,@"Track":@"custom",@"RebootRequired":@NO,@"ExitCode":@1,@"Error":errMsg});
+            return;
+        }
+        self.pendingAutoSwitchDriverTrack=@"custom";
+        [self.log writeData:[@"\n[Virtual Aero Glass] Turning off UEFI Secure Boot and restarting Windows before enabling Test Mode drivers\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        __weak VIMSession *weakRestart=self;
+        [self.windowsAgent requestRestartWithCompletion:^(BOOL ok,NSString *err){
+            VIMSession *live=weakRestart;
+            if(!ok&&live) {
+                live.pendingAutoSwitchDriverTrack=nil;
+                [live.machine saveSettings:@{@"WindowsDriverTrack":prevTrack,@"SecureBootEnabled":prevSB} error:nil];
+            }
+            if(completion)completion(@{@"OK":@(ok),@"Track":@"custom",@"DeferredForSecureBootOff":@(ok),@"RebootRequired":@(ok),@"ExitCode":@(ok?3010:1),@"Error":err?:@""});
+            if(!ok&&interactive&&err.length)VIMPresentError(VIMSessionError(err),hostWindow);
+        }];
+        return;
+    }
+    self.windowsDriverSwitchInFlight=YES;
+    __weak VIMSession *weakSelf=self;
+    [self mountGuestToolsWithCompletion:^(NSString *isoPath,NSUInteger slot,NSError *mountErr){
+        (void)isoPath;(void)slot;
+        VIMSession *s=weakSelf;
+        if(!s){if(completion)completion(@{@"OK":@NO,@"Error":@"Session closed."});return;}
+        if(mountErr) {
+            s.windowsDriverSwitchInFlight=NO;
+            if(interactive)VIMPresentError(mountErr,hostWindow);
+            if(completion)completion(@{@"OK":@NO,@"Error":mountErr.localizedDescription?:@"Could not mount Guest Tools ISO."});
+            return;
+        }
+        [s.windowsAgent switchDriverTrack:track isoRoot:nil reboot:reboot completion:^(BOOL ok,NSString *appliedTrack,BOOL rebootReq,NSInteger exitCode,NSString *err){
+            VIMSession *live=weakSelf;
+            if(live) {
+                live.windowsDriverSwitchInFlight=NO;
+                live.windowsToolsUpdateChecked=NO;
+                [live persistWindowsGuestToolsStatus];
+                [live.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] Switch driver track -> %@: ok=%d reboot=%d rc=%ld err=%@\n",
+                    appliedTrack?:track,ok,rebootReq,(long)exitCode,err?:@""] dataUsingEncoding:NSUTF8StringEncoding]];
+            }
+            if(!ok&&interactive) {
+                NSAlert *alert=[NSAlert new];
+                alert.alertStyle=NSAlertStyleWarning;
+                alert.messageText=VIMLocalized(@"session.driver-mode.failed-title", @"Could Not Switch Driver Mode");
+                alert.informativeText=err.length?err:VIMLocalized(@"session.driver-mode.failed-detail", @"Open the Guest Tools disc in Windows Explorer and run Setup.exe.");
+                [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+                VIMPresentAlert(alert,hostWindow,nil);
+            }
+            if(completion) {
+                completion(@{
+                    @"OK":@(ok),
+                    @"Track":appliedTrack?:track,
+                    @"RebootRequired":@(rebootReq),
+                    @"ExitCode":@(exitCode),
+                    @"Error":err?:@"",
+                });
+            }
+        }];
+    }];
+}
+- (void)performAutomatedDriverTrackSwitch:(NSString *)track
+                                   reboot:(BOOL)reboot
+                               completion:(void (^)(NSDictionary<NSString *, id> *result))completion {
+    NSMutableDictionary *settings=[NSMutableDictionary dictionaryWithObject:track forKey:@"WindowsDriverTrack"];
+    if([track isEqualToString:@"custom"])settings[@"SecureBootEnabled"]=@NO;
+    NSError *saveErr=nil;
+    if(![self.machine saveSettings:settings error:&saveErr]) {
+        completion(@{@"OK":@NO,@"Error":saveErr.localizedDescription?:@"Failed to save WindowsDriverTrack."});
+        return;
+    }
+    [self performLiveWindowsDriverTrackSwitch:track reboot:reboot interactive:NO window:self.window completion:completion];
+}
++ (void)switchWindowsDriverTrack:(NSString *)track
+                      forMachine:(VIMMachine *)machine
+                          window:(nullable NSWindow *)window
+                      completion:(void (^_Nullable)(void))completion {
+    NSAssert(NSThread.isMainThread,@"Session UI is main-thread owned");
+    if(!machine||!machine.supportsSignedDriverTrack) {
+        if(completion)completion();
+        return;
+    }
+    NSString *norm=[track.lowercaseString isEqualToString:@"custom"]?@"custom":@"signed";
+    VIMSession *session=sessions[SessionKey(machine)];
+    BOOL running=(session!=nil&&session.task.running);
+    NSString *currentTrack=nil;
+    if(running) {
+        currentTrack=session.activeWindowsDriverTrack;
+    } else {
+        id explicit=machine.editableConfiguration[@"WindowsDriverTrack"];
+        NSString *explicitLower=[explicit isKindOfClass:NSString.class]?[(NSString *)explicit lowercaseString]:nil;
+        if([explicitLower isEqualToString:@"signed"]||[explicitLower isEqualToString:@"custom"]) {
+            currentTrack=explicitLower;
+        } else {
+            NSDictionary *gt=[self guestToolsStatusForMachine:machine];
+            NSString *persistedTrack=[gt[@"DriverTrack"] isKindOfClass:NSString.class]?gt[@"DriverTrack"]:nil;
+            currentTrack=([persistedTrack isEqualToString:@"signed"]||[persistedTrack isEqualToString:@"custom"])?
+                persistedTrack:machine.windowsDriverTrack;
+        }
+    }
+    if([currentTrack isEqualToString:norm]) {
+        if(completion)completion();
+        return;
+    }
+    NSWindow *presentWindow=window?:session.window?:NSApp.mainWindow;
+    BOOL toCustom=[norm isEqualToString:@"custom"];
+    BOOL sbActive=machine.secureBootEnabled||(running&&(session.windowsAgent.guestSecureBootEnabled||session.ovmfSecureBootLaunched));
+
+    NSAlert *alert=[NSAlert new];
+    if(toCustom) {
+        alert.alertStyle=NSAlertStyleWarning;
+        alert.messageText=VIMLocalized(@"session.driver-mode.confirm-custom-title", @"Switch to Test Mode drivers?");
+        if(running) {
+            alert.informativeText=sbActive?
+                VIMLocalized(@"session.driver-mode.confirm-custom-running-sb", @"Enables Windows Test Mode (shows a desktop watermark) and turns off UEFI Secure Boot. Windows will restart."):
+                VIMLocalized(@"session.driver-mode.confirm-custom-running", @"Enables Windows Test Mode (shows a desktop watermark). Windows will restart.");
+        } else {
+            alert.informativeText=sbActive?
+                VIMLocalized(@"session.driver-mode.confirm-custom-stopped-sb", @"Turns off UEFI Secure Boot. Start Windows and run Setup.exe from Guest Tools to enable Test Mode drivers (shows a desktop watermark)."):
+                VIMLocalized(@"session.driver-mode.confirm-custom-stopped", @"Start Windows and run Setup.exe from Guest Tools to enable Test Mode drivers (shows a desktop watermark).");
+        }
+    } else {
+        alert.messageText=VIMLocalized(@"session.driver-mode.confirm-signed-title", @"Switch to Microsoft-signed drivers?");
+        alert.informativeText=running?
+            VIMLocalized(@"session.driver-mode.confirm-signed-running", @"Windows 11 will install Microsoft-signed drivers and restart. Standard Win32 apps keep hardware DirectX 9, OpenGL, and Vulkan via hybrid user-mode drivers, while strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12. Heavy DirectX 11 games may run slightly slower than in Test Mode."):
+            VIMLocalized(@"session.driver-mode.confirm-signed-stopped", @"Start Windows 11 and run Setup.exe from Guest Tools to apply Microsoft-signed drivers. Standard Win32 apps keep hardware DirectX 9, OpenGL, and Vulkan via hybrid user-mode drivers, while strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12. Heavy DirectX 11 games may run slightly slower than in Test Mode.");
+    }
+    [alert addButtonWithTitle:running?
+        VIMLocalized(@"session.driver-mode.switch-and-restart", @"Switch & Restart"):
+        VIMLocalized(@"common.switch", @"Switch")];
+    [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+    VIMPresentAlert(alert,presentWindow,^(NSModalResponse response){
+        if(response!=NSAlertFirstButtonReturn) {
+            if(completion)completion();
+            return;
+        }
+        NSMutableDictionary *changes=[NSMutableDictionary dictionaryWithObject:norm forKey:@"WindowsDriverTrack"];
+        if(toCustom)changes[@"SecureBootEnabled"]=@NO;
+        NSError *saveErr=nil;
+        if(![machine saveSettings:changes error:&saveErr]) {
+            if(saveErr)VIMPresentError(saveErr,presentWindow);
+            if(completion)completion();
+            return;
+        }
+        if(running&&session) {
+            [session performLiveWindowsDriverTrackSwitch:norm reboot:YES interactive:YES window:presentWindow completion:^(NSDictionary<NSString *,id> *res){
+                (void)res;
+                if(completion)completion();
+            }];
+        } else {
+            if(completion)completion();
+        }
+    });
+}
+- (IBAction)switchWindowsDriverTrackMenuAction:(NSMenuItem *)sender {
+    NSString *track=[sender.representedObject isKindOfClass:NSString.class]?sender.representedObject:nil;
+    if(!track.length)return;
+    [VIMSession switchWindowsDriverTrack:track forMachine:self.machine window:self.window completion:nil];
 }
 - (void)updateClipboardForBoot:(NSString *)boot {
     [self updateBridgeForBoot:boot displayPowerOnly:YES];

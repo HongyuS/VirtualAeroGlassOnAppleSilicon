@@ -54,6 +54,12 @@ REQUIRED_GRAPHICS_KEYS = (
     "settings.directx-backend.hint-ready-dx12",
     "settings.directx-backend.hint-missing",
     "settings.vram.title",
+    "settings.driver-mode.title",
+    "settings.driver-mode.signed",
+    "settings.driver-mode.custom",
+    "settings.driver-mode.tooltip",
+    "settings.security.secure-boot.enable",
+    "settings.security.secure-boot.requires-signed-drivers",
 )
 
 APPKIT_PROBE_OBJC = r"""
@@ -213,6 +219,64 @@ static NSDictionary *InspectGraphicsPane(NSString *guest, NSDictionary *extra, N
     };
 }
 
+static NSDictionary *InspectSecurityPane(NSString *label, NSString *guest, NSDictionary *extra, NSDictionary *persistedStatus, NSString *rootDir) {
+    NSMutableDictionary *cfg = [@{
+        @"Identifier": NSUUID.UUID.UUIDString,
+        @"Name": [NSString stringWithFormat:@"Sec-%@", label],
+        @"Guest": guest,
+        @"CPUCount": @4,
+        @"MemoryMiB": @4096,
+        @"Disk": @"Disks/System.qcow2",
+        @"InstallState": @"installed",
+    } mutableCopy];
+    if (extra) [cfg addEntriesFromDictionary:extra];
+
+    NSString *pkg = [rootDir stringByAppendingPathComponent:[cfg[@"Name"] stringByAppendingString:@".vintelmac"]];
+    NSString *stateDir = [pkg stringByAppendingPathComponent:@"State"];
+    [NSFileManager.defaultManager createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:nil error:nil];
+    if (persistedStatus) {
+        NSData *plist = [NSPropertyListSerialization dataWithPropertyList:persistedStatus format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+        [plist writeToFile:[stateDir stringByAppendingPathComponent:@"GuestToolsStatus.plist"] atomically:YES];
+    }
+
+    VIMMachine *machine = [VIMMachine new];
+    [machine setValue:[NSURL fileURLWithPath:pkg] forKey:@"URL"];
+    [machine setValue:[cfg copy] forKey:@"configuration"];
+
+    Class winCls = NSClassFromString(@"VIMConfigurationWindow");
+    NSWindowController *ctrl = [[winCls alloc] initWithMachine:machine];
+    ctrl.section = @"Hardware";
+    ctrl.selectedCategory = @"Security";
+    [ctrl render];
+    [ctrl.window.contentView layoutSubtreeIfNeeded];
+
+    NSMutableArray<NSView *> *all = [NSMutableArray new];
+    CollectViews(ctrl.window.contentView, all);
+    BOOL hasSBCheckbox = NO;
+    BOOL sbEnabled = NO;
+    BOOL sbChecked = NO;
+    NSMutableArray<NSString *> *texts = [NSMutableArray new];
+    for (NSView *v in all) {
+        if ([v isKindOfClass:NSButton.class] && [v.identifier isEqual:@"SecureBootEnabled"]) {
+            NSButton *b = (NSButton *)v;
+            hasSBCheckbox = YES;
+            sbEnabled = b.enabled;
+            sbChecked = (b.state == NSControlStateValueOn);
+        } else if ([v isKindOfClass:NSTextField.class]) {
+            NSTextField *tf = (NSTextField *)v;
+            if (tf.stringValue.length) [texts addObject:tf.stringValue];
+        }
+    }
+    [ctrl close];
+    return @{
+        @"label": label,
+        @"hasSBCheckbox": @(hasSBCheckbox),
+        @"sbEnabled": @(sbEnabled),
+        @"sbChecked": @(sbChecked),
+        @"texts": texts,
+    };
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -221,14 +285,22 @@ int main(int argc, const char *argv[]) {
         NSString *screenshotDir = shotEnv && shotEnv[0] ? @(shotEnv) : nil;
         const char *langEnv = getenv("VAG_GRAPHICS_UI_LANG_TAG");
         NSString *langTag = langEnv && langEnv[0] ? @(langEnv) : nil;
-        NSArray *results = @[
-            InspectGraphicsPane(@"win11", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, rootDir, screenshotDir, langTag),
+        NSArray *graphics = @[
+            InspectGraphicsPane(@"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"NeptuneBackend": @"dxmt"}, rootDir, screenshotDir, langTag),
+            InspectGraphicsPane(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"NeptuneBackend": @"dxmt"}, rootDir, screenshotDir, langTag),
             InspectGraphicsPane(@"win7", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, rootDir, screenshotDir, langTag),
             InspectGraphicsPane(@"vista", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, rootDir, screenshotDir, langTag),
             InspectGraphicsPane(@"winxp", @{@"GuestArch": @"x86"}, rootDir, screenshotDir, langTag),
             InspectGraphicsPane(@"mojave", @{}, rootDir, screenshotDir, langTag),
         ];
-        NSData *json = [NSJSONSerialization dataWithJSONObject:results options:0 error:nil];
+        NSArray *security = @[
+            InspectSecurityPane(@"win11-fresh", @"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64"}, nil, rootDir),
+            InspectSecurityPane(@"win11-legacy-custom", @"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64"}, @{@"InstalledOnce": @YES, @"DriverVersion": @"100.6.101.58200", @"TestSigningEnabled": @YES}, rootDir),
+            InspectSecurityPane(@"win11-verified-signed", @"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64"}, @{@"InstalledOnce": @YES, @"DriverTrack": @"signed", @"DriverVersion": @"100.6.101.58000", @"TestSigningEnabled": @NO}, rootDir),
+            InspectSecurityPane(@"win10-uefi", @"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"FirmwareSource": @"ovmf-x64"}, nil, rootDir),
+        ];
+        NSDictionary *payload = @{@"graphics": graphics, @"security": security};
+        NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         fwrite(json.bytes, 1, json.length, stdout);
         fputc('\n', stdout);
         fflush(stdout);
@@ -430,21 +502,31 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
                     text=True,
                     env=env,
                 )
-                by_guest = {item["guest"]: item for item in json.loads(proc.stdout)}
+                payload = json.loads(proc.stdout)
+                by_guest = {item["guest"]: item for item in payload["graphics"]}
+                sec_by_label = {item["label"]: item for item in payload["security"]}
 
                 expected_section_display = "显示" if lang == "zh-Hans" else "Display"
                 expected_section_3d = "3D图形" if lang == "zh-Hans" else "3D Graphics"
-                expected_3d_captions = (
+                expected_3d_captions_legacy = (
                     ["DirectX后端：", "显存："] if lang == "zh-Hans" else ["DirectX Backend:", "Video Memory:"]
+                )
+                expected_3d_captions_win11_x64 = (
+                    ["DirectX后端：", "显存：", "驱动模式："]
+                    if lang == "zh-Hans"
+                    else ["DirectX Backend:", "Video Memory:", "Driver Mode:"]
                 )
                 expected_xp_footer = (
                     "显示更改即时生效。" if lang == "zh-Hans" else "Display changes apply immediately."
                 )
 
-                # Vista, Win7, Win11 get 2 aligned grids (Display + 3D Graphics) with only
-                # actionable 3D controls (DirectX Backend + Video Memory) and zero clipping/truncation.
-                for guest in ("win11", "win7", "vista"):
+                # Vista, Win7, Win10, Win11 get 2 aligned grids (Display + 3D Graphics) with zero clipping/truncation;
+                # ONLY 64-bit Windows 11 (>= 22000) exposes Driver Mode while Win10/Win7/Vista omit it.
+                for guest in ("win11", "win10", "win7", "vista"):
                     info = by_guest[guest]
+                    expected_3d_captions = (
+                        expected_3d_captions_win11_x64 if guest == "win11" else expected_3d_captions_legacy
+                    )
                     self.assertAlmostEqual(info["windowWidth"], 720.0, places=1)
                     self.assertEqual(len(info["gridCaptionWidths"]), 2, f"{guest}/{lang}: expected 2 grids")
                     self.assertEqual(
@@ -455,7 +537,7 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
                     self.assertEqual(
                         info["gridRowCaptions"][1],
                         expected_3d_captions,
-                        f"{guest}/{lang}: 3D Graphics must contain only DirectX Backend and Video Memory rows",
+                        f"{guest}/{lang}: unexpected 3D Graphics rows",
                     )
                     self.assertIn(expected_section_display, info["texts"])
                     self.assertIn(expected_section_3d, info["texts"])
@@ -496,6 +578,15 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
                     [],
                     f"mojave/{lang}: unexpected truncation/clipping issues: {mojave['layoutIssues']}",
                 )
+
+                # Security pane Secure Boot checkbox gating (U-1 & 22000 cutoff)
+                self.assertTrue(sec_by_label["win11-fresh"]["hasSBCheckbox"])
+                self.assertTrue(sec_by_label["win11-fresh"]["sbEnabled"])
+                self.assertTrue(sec_by_label["win11-legacy-custom"]["hasSBCheckbox"])
+                self.assertFalse(sec_by_label["win11-legacy-custom"]["sbEnabled"])
+                self.assertTrue(sec_by_label["win11-verified-signed"]["hasSBCheckbox"])
+                self.assertTrue(sec_by_label["win11-verified-signed"]["sbEnabled"])
+                self.assertFalse(sec_by_label["win10-uefi"]["hasSBCheckbox"])
 
 
 if __name__ == "__main__":

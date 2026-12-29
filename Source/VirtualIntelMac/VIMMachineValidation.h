@@ -66,6 +66,8 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"NetworkConnected": flag,
             @"ModernHTTPSEnabled": flag,
             @"TPMEnabled": flag,
+            @"SecureBootEnabled": flag,
+            @"WindowsDriverTrack": SettingChoice(@[@"auto", @"signed", @"custom"]),
             @"MACAddress": ^BOOL(id value, NSString *guest) {
                 return [value isKindOfClass:NSString.class] && (![value length] || VIMNetworkMACAddressIsValid(value));
             },

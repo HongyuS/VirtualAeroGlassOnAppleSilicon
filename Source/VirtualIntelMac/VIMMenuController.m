@@ -227,6 +227,24 @@
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
         if(@available(macOS 27.0,*))tools.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
+        if(session.supportsSignedDriverTrack) {
+            NSMenuItem *drvMode=[actions addItemWithTitle:VIMLocalized(@"menu.driver-mode", @"Driver Mode") action:nil keyEquivalent:@""];
+            drvMode.image=[NSImage imageWithSystemSymbolName:@"checkmark.shield" accessibilityDescription:nil];
+            drvMode.submenu=[[NSMenu alloc] initWithTitle:drvMode.title];
+            drvMode.submenu.delegate=self;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+            if(@available(macOS 27.0,*))drvMode.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
+#endif
+            NSString *activeTrack=session.activeWindowsDriverTrack;
+            NSMenuItem *signedItem=[self add:VIMLocalized(@"menu.driver-mode.signed", @"Microsoft-Signed")
+                                      action:@selector(switchWindowsDriverTrackMenuAction:) key:@"" to:drvMode.submenu target:session];
+            signedItem.representedObject=@"signed";
+            signedItem.state=[activeTrack isEqual:@"signed"]?NSControlStateValueOn:NSControlStateValueOff;
+            NSMenuItem *customItem=[self add:VIMLocalized(@"menu.driver-mode.custom", @"Test Mode (Custom)…")
+                                      action:@selector(switchWindowsDriverTrackMenuAction:) key:@"" to:drvMode.submenu target:session];
+            customItem.representedObject=@"custom";
+            customItem.state=[activeTrack isEqual:@"custom"]?NSControlStateValueOn:NSControlStateValueOff;
+        }
     }
     [actions addItem:NSMenuItem.separatorItem];
     NSMenuItem *snapshots=nil;

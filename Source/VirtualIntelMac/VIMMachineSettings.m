@@ -711,13 +711,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Only rebuild panes whose layout or available choices depend on the edit.
     NSDictionary<NSString *, NSArray<NSString *> *> *paneKeys=@{
         kVIMSettingsCategoryCPUMemory:@[@"CPUBackend",@"X87Mode"],
-        kVIMSettingsCategoryGraphics:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend",@"WindowsVRAMMiB"],
+        kVIMSettingsCategoryGraphics:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend",@"WindowsVRAMMiB",@"WindowsDriverTrack"],
         kVIMSettingsCategoryInput:@[@"MouseRegionAccommodation",@"InputReleaseShortcut",@"WindowsKeyboardMapping"],
         kVIMSettingsCategoryNetwork:@[@"NetworkMode",@"NetworkConnected"],
         kVIMSettingsCategorySound:@[@"AudioInputDevice",@"AudioOutputDevice"],
         kVIMSettingsCategoryHardDisk:@[@"DiskGiB"],
         kVIMSettingsCategoryOptical:@[@"OpticalMedia",@"AdditionalMedia"],
-        kVIMSettingsCategorySecurity:@[@"TPMEnabled"],
+        kVIMSettingsCategorySecurity:@[@"TPMEnabled",@"SecureBootEnabled",@"WindowsDriverTrack"],
     };
     for(NSString *key in paneKeys[[self resolvedCategory]])
         if([keys containsObject:key]){[self render];return;}
@@ -1196,6 +1196,46 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 NSStackView *vramCol=VIMColumn(@[vramPopup,vramHint]);
                 vramCol.spacing=3;
                 [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.vram.title", @"Video Memory:")],vramCol]];
+
+                if(VIMWindowsSupportsSignedDriverTrack(self.machine.guest,c)) {
+                    NSDictionary<NSString *,id> *gtInfo=[VIMSession guestToolsStatusForMachine:self.machine]?:@{};
+                    NSString *explicitTrack=[c[@"WindowsDriverTrack"] isKindOfClass:NSString.class]?[(NSString *)c[@"WindowsDriverTrack"] lowercaseString]:nil;
+                    BOOL hasExplicitTrack=([explicitTrack isEqual:@"signed"]||[explicitTrack isEqual:@"custom"]);
+                    NSString *gtTrack=([gtInfo[@"DriverTrack"] isKindOfClass:NSString.class]&&
+                                       ([gtInfo[@"DriverTrack"] isEqual:@"signed"]||[gtInfo[@"DriverTrack"] isEqual:@"custom"]))
+                                      ?gtInfo[@"DriverTrack"]:nil;
+                    NSString *activeTrack=nil;
+                    if([gtInfo[@"Connected"] boolValue]&&gtTrack) {
+                        activeTrack=gtTrack;
+                    } else if(hasExplicitTrack) {
+                        activeTrack=explicitTrack;
+                    } else if(gtTrack) {
+                        activeTrack=gtTrack;
+                    } else {
+                        activeTrack=VIMWindowsEffectiveDriverTrack(self.machine.guest,c);
+                    }
+                    NSPopUpButton *driverPopup=[NSPopUpButton new];
+                    driverPopup.accessibilityLabel=VIMLocalized(@"settings.driver-mode.label", @"Driver Mode");
+                    driverPopup.toolTip=VIMLocalized(@"settings.driver-mode.tooltip", @"Microsoft-Signed mode supports UEFI Secure Boot on 64-bit Windows 11 with Microsoft-signed DirectX 10–12 drivers and hybrid user-mode DirectX 9, OpenGL, and Vulkan drivers for standard Win32 apps (strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12 only). Test Mode (Custom) offers faster DirectX 11 performance for heavy games with a Windows Test Mode watermark.");
+                    [driverPopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.signed", @"Microsoft-Signed")];
+                    driverPopup.lastItem.representedObject=@"signed";
+                    [driverPopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.custom", @"Test Mode (Custom)")];
+                    driverPopup.lastItem.representedObject=@"custom";
+                    for(NSMenuItem *item in driverPopup.itemArray)if([item.representedObject isEqual:activeTrack])[driverPopup selectItem:item];
+                    driverPopup.enabled=![gtInfo[@"InstallerRunning"] boolValue];
+                    driverPopup.target=self;driverPopup.action=@selector(windowsDriverTrackChanged:);
+                    if([activeTrack isEqual:@"custom"]) {
+                        NSTextField *testWarn=VIMText(VIMLocalized(@"settings.driver-mode.test-mode-warning", @"Windows Test Mode enabled (shows a desktop watermark)."),NO);
+                        testWarn.font=[NSFont systemFontOfSize:11];
+                        testWarn.textColor=NSColor.systemOrangeColor;
+                        [testWarn.widthAnchor constraintEqualToConstant:310].active=YES;
+                        NSStackView *drvCol=VIMColumn(@[driverPopup,testWarn]);
+                        drvCol.spacing=3;
+                        [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.driver-mode.title", @"Driver Mode:")],drvCol]];
+                    } else {
+                        [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.driver-mode.title", @"Driver Mode:")],driverPopup]];
+                    }
+                }
             }
         }
         NSPopUpButton *renderer=nil;
@@ -1614,28 +1654,54 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 
         NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
         NSTextField *sbTitle=VIMText(VIMLocalized(@"settings.security.secure-boot.title", @"UEFI Secure Boot"),YES);
-        NSImageView *sbIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"lock.shield" accessibilityDescription:nil]];
-        sbIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
-        sbIcon.contentTintColor=NSColor.secondaryLabelColor;
-        sbIcon.translatesAutoresizingMaskIntoConstraints=NO;
-        [sbIcon.widthAnchor constraintEqualToConstant:16].active=YES;
-        [sbIcon.heightAnchor constraintEqualToConstant:16].active=YES;
-        NSTextField *sbStatus=VIMText(isUEFI
-            ?VIMLocalized(@"settings.security.secure-boot.supported-off", @"Supported (Off)")
-            :VIMLocalized(@"settings.security.secure-boot.unavailable-bios", @"Unavailable"),NO);
-        sbStatus.font=[NSFont systemFontOfSize:12];
-        sbStatus.textColor=NSColor.labelColor;
-        NSStackView *sbStatusRow=[NSStackView stackViewWithViews:@[sbIcon,sbStatus]];
-        sbStatusRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
-        sbStatusRow.alignment=NSLayoutAttributeCenterY;
-        sbStatusRow.spacing=6;
-        NSTextField *sbNote=VIMText(isUEFI
-            ?VIMLocalized(@"settings.security.secure-boot.note", @"Kept off so Virtual Aero Glass drivers can load.")
-            :VIMLocalized(@"settings.security.secure-boot.bios-note", @"Requires 64-bit UEFI firmware."),NO);
-        sbNote.font=[NSFont systemFontOfSize:11.5];
-        NSStackView *sbSection=VIMColumn(@[sbTitle,sbStatusRow,sbNote]);
-        sbSection.spacing=6;
-        [sbNote.widthAnchor constraintEqualToAnchor:sbSection.widthAnchor].active=YES;
+        NSStackView *sbSection=nil;
+        BOOL supportsSignedDrivers=VIMWindowsSupportsSignedDriverTrack(self.machine.guest,c);
+        if(isUEFI&&supportsSignedDrivers) {
+            NSDictionary<NSString *,id> *gtInfo=[VIMSession guestToolsStatusForMachine:self.machine]?:@{};
+            NSString *effectiveTrack=VIMWindowsEffectiveDriverTrack(self.machine.guest,c);
+            BOOL sbEnabled=VIMWindowsSecureBootEnabled(self.machine.guest,c);
+            BOOL canEnableSB=VIMWindowsCanEnableSecureBootForGuestToolsStatus(self.machine.guest,c,gtInfo);
+            NSButton *sbCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.security.secure-boot.enable", @"Enable UEFI Secure Boot") target:self action:@selector(windowsSecureBootChanged:)];
+            sbCheck.identifier=@"SecureBootEnabled";
+            sbCheck.state=sbEnabled?NSControlStateValueOn:NSControlStateValueOff;
+            sbCheck.enabled=!busy&&(sbEnabled||canEnableSB);
+            self.fields[@"SecureBootEnabled"]=sbCheck;
+            NSString *sbHintText=[effectiveTrack isEqual:@"custom"]?
+                VIMLocalized(@"settings.security.secure-boot.unavailable-test-mode", @"Unavailable in Test Mode."):
+                ((!canEnableSB&&!sbEnabled)?
+                    VIMLocalized(@"settings.security.secure-boot.requires-signed-drivers", @"Switch Driver Mode to Microsoft-Signed and restart Windows before enabling Secure Boot."):
+                    (running?
+                        VIMLocalized(@"settings.security.secure-boot.stop-to-change", @"Shut down to change Secure Boot."):
+                        VIMLocalized(@"settings.security.tpm-bundle-note", @"Applies on next start.")));
+            NSTextField *sbNote=VIMText(sbHintText,NO);
+            sbNote.font=[NSFont systemFontOfSize:11.5];
+            sbSection=VIMColumn(@[sbTitle,sbCheck,sbNote]);
+            sbSection.spacing=6;
+            [sbNote.widthAnchor constraintEqualToAnchor:sbSection.widthAnchor].active=YES;
+        } else {
+            NSImageView *sbIcon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"lock.shield" accessibilityDescription:nil]];
+            sbIcon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
+            sbIcon.contentTintColor=NSColor.secondaryLabelColor;
+            sbIcon.translatesAutoresizingMaskIntoConstraints=NO;
+            [sbIcon.widthAnchor constraintEqualToConstant:16].active=YES;
+            [sbIcon.heightAnchor constraintEqualToConstant:16].active=YES;
+            NSTextField *sbStatus=VIMText(isUEFI
+                ?VIMLocalized(@"settings.security.secure-boot.supported-off", @"Supported (Off)")
+                :VIMLocalized(@"settings.security.secure-boot.unavailable-bios", @"Unavailable"),NO);
+            sbStatus.font=[NSFont systemFontOfSize:12];
+            sbStatus.textColor=NSColor.labelColor;
+            NSStackView *sbStatusRow=[NSStackView stackViewWithViews:@[sbIcon,sbStatus]];
+            sbStatusRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+            sbStatusRow.alignment=NSLayoutAttributeCenterY;
+            sbStatusRow.spacing=6;
+            NSTextField *sbNote=VIMText(isUEFI
+                ?VIMLocalized(@"settings.security.secure-boot.note", @"Kept off so Virtual Aero Glass drivers can load.")
+                :VIMLocalized(@"settings.security.secure-boot.bios-note", @"Requires 64-bit UEFI firmware."),NO);
+            sbNote.font=[NSFont systemFontOfSize:11.5];
+            sbSection=VIMColumn(@[sbTitle,sbStatusRow,sbNote]);
+            sbSection.spacing=6;
+            [sbNote.widthAnchor constraintEqualToAnchor:sbSection.widthAnchor].active=YES;
+        }
 
         NSStackView *column=VIMColumn(@[grid,divider,sbSection]);
         column.spacing=12;
@@ -3034,6 +3100,33 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     NSNumber *vram=sender.selectedItem.representedObject;
     if(![vram isKindOfClass:NSNumber.class])return;
     [self commitSettings:@{@"WindowsVRAMMiB":vram}];
+}
+- (void)windowsDriverTrackChanged:(NSPopUpButton *)sender {
+    NSString *track=sender.selectedItem.representedObject;
+    if(![track isKindOfClass:NSString.class])return;
+    __weak typeof(self) weakSelf=self;
+    [VIMSession switchWindowsDriverTrack:track forMachine:self.machine window:self.window completion:^{
+        [weakSelf render];
+    }];
+}
+- (void)windowsSecureBootChanged:(NSButton *)sender {
+    if([VIMSession isRunningMachine:self.machine]) {
+        self.feedback.stringValue=VIMLocalized(@"settings.security.secure-boot.stop-to-change", @"Shut down to change Secure Boot.");
+        [self render];
+        return;
+    }
+    BOOL wantEnable=(sender.state==NSControlStateValueOn);
+    if(wantEnable) {
+        NSDictionary<NSString *,id> *gtInfo=[VIMSession guestToolsStatusForMachine:self.machine]?:@{};
+        if(!VIMWindowsCanEnableSecureBootForGuestToolsStatus(self.machine.guest,self.machine.editableConfiguration,gtInfo)) {
+            self.feedback.stringValue=VIMLocalized(@"settings.security.secure-boot.requires-signed-drivers", @"Switch Driver Mode to Microsoft-Signed and restart Windows before enabling Secure Boot.");
+            [self render];
+            return;
+        }
+    }
+    if([self commitSettings:@{@"SecureBootEnabled":@(wantEnable)}]) {
+        [self render];
+    }
 }
 - (void)windowsTPMChanged:(NSButton *)sender {
     if([VIMSession isRunningMachine:self.machine]) {

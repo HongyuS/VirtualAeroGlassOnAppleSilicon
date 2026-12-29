@@ -75,6 +75,12 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 @property(nonatomic, readwrite, copy, nullable) NSString *guestHostname;
 @property(nonatomic, readwrite, copy, nullable) NSString *agentVersion;
 @property(nonatomic, readwrite, copy, nullable) NSString *driverVersion;
+@property(nonatomic, readwrite, copy, nullable) NSString *driverTrack;
+@property(nonatomic, readwrite, copy, nullable) NSString *viofsDriverVersion;
+@property(nonatomic, readwrite, copy, nullable) NSString *viofsDriverTrack;
+@property(nonatomic, readwrite) BOOL guestTestSigningEnabled;
+@property(nonatomic, readwrite) BOOL guestSecureBootEnabled;
+@property(nonatomic, readwrite, copy, nullable) NSString *desiredDriverTrack;
 @property(nonatomic, readwrite) NSInteger guestDPI;
 @property(nonatomic, readwrite) NSInteger guestActiveDPI;
 @property(nonatomic, readwrite, copy, nullable) NSString *guestOSVersion;
@@ -149,6 +155,9 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 @property uint64_t logoffSeq;
 @property(copy, nullable) void (^pendingTLSFixCompletion)(BOOL, BOOL, BOOL, NSString *_Nullable);
 @property uint64_t tlsFixSeq;
+@property(copy, nullable) void (^pendingSwitchDriverTrackCompletion)(BOOL, NSString *_Nullable, BOOL, NSInteger, NSString *_Nullable);
+@property(copy, nullable) NSString *pendingSwitchDriverTrackID;
+@property uint64_t switchDriverTrackSeq;
 @property NSMutableDictionary<NSString *, VIMPendingDrop *> *pendingDrops;
 @property NSMutableArray<VIMPendingDrop *> *inlineDropQueue;
 @property NSMutableDictionary<NSString *, VIMPendingDevRPC *> *pendingDevRPCs;
@@ -179,6 +188,12 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         @"GuestHostname": self.guestHostname ?: @"",
         @"AgentVersion": self.agentVersion ?: @"",
         @"DriverVersion": self.driverVersion ?: @"",
+        @"DriverTrack": self.driverTrack ?: @"",
+        @"VioFsDriverVersion": self.viofsDriverVersion ?: @"",
+        @"VioFsDriverTrack": self.viofsDriverTrack ?: @"",
+        @"TestSigningEnabled": @(self.guestTestSigningEnabled),
+        @"SecureBootEnabled": @(self.guestSecureBootEnabled),
+        @"DesiredDriverTrack": self.desiredDriverTrack ?: @"",
         @"GuestDPI": @(self.guestDPI),
         @"GuestActiveDPI": @(self.guestActiveDPI),
         @"GuestOSVersion": self.guestOSVersion ?: @"",
@@ -327,6 +342,12 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     self.awaitingPong = NO;
     self.agentVersion = nil;
     self.driverVersion = nil;
+    self.driverTrack = nil;
+    self.viofsDriverVersion = nil;
+    self.viofsDriverTrack = nil;
+    self.guestTestSigningEnabled = NO;
+    self.guestSecureBootEnabled = NO;
+    self.desiredDriverTrack = nil;
     self.guestDevRpcEnabled = NO;
     self.virtioFsState = nil;
     self.virtioFsReason = nil;
@@ -392,6 +413,12 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         void (^cb)(BOOL, BOOL, BOOL, NSString *) = self.pendingTLSFixCompletion;
         self.pendingTLSFixCompletion = nil;
         cb(NO, self.guestTLS12Enabled, NO, reason);
+    }
+    if (self.pendingSwitchDriverTrackCompletion) {
+        void (^cb)(BOOL, NSString *, BOOL, NSInteger, NSString *) = self.pendingSwitchDriverTrackCompletion;
+        self.pendingSwitchDriverTrackCompletion = nil;
+        self.pendingSwitchDriverTrackID = nil;
+        cb(NO, nil, NO, -1, reason);
     }
     NSArray<VIMPendingDrop *> *drops = self.pendingDrops.allValues;
     [self.pendingDrops removeAllObjects];
@@ -872,6 +899,54 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
                 void (^cb)(BOOL, BOOL, BOOL, NSString *) = s.pendingTLSFixCompletion;
                 s.pendingTLSFixCompletion = nil;
                 cb(NO, s.guestTLS12Enabled, NO, VIMLocalized(@"winagent.tls-fix-timeout", @"Modern HTTPS configuration timed out"));
+            }
+        });
+    }
+}
+
+- (void)switchDriverTrack:(NSString *)track
+                  isoRoot:(nullable NSString *)isoRoot
+                   reboot:(BOOL)reboot
+               completion:(void (^_Nullable)(BOOL, NSString *_Nullable, BOOL, NSInteger, NSString *_Nullable))completion {
+    if (!self.connected) {
+        if (completion) completion(NO, nil, NO, -1, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (self.pendingSwitchDriverTrackCompletion) {
+        if (completion) completion(NO, nil, NO, -1, VIMLocalized(@"winagent.driver-track-busy", @"Another Windows driver switch is already in progress."));
+        return;
+    }
+    NSString *normTrack = [track isKindOfClass:NSString.class] ? [track lowercaseString] : @"";
+    if (![normTrack isEqualToString:@"signed"] && ![normTrack isEqualToString:@"custom"] && ![normTrack isEqualToString:@"auto"]) {
+        if (completion) completion(NO, nil, NO, 1, VIMLocalized(@"winagent.driver-track-invalid", @"Unsupported driver mode."));
+        return;
+    }
+    uint64_t seq = ++self.switchDriverTrackSeq;
+    NSString *reqID = NSUUID.UUID.UUIDString;
+    self.pendingSwitchDriverTrackID = reqID;
+    self.pendingSwitchDriverTrackCompletion = completion;
+    NSMutableDictionary<NSString *, id> *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"type": @"switch-driver-track",
+        @"id": reqID,
+        @"track": normTrack,
+        @"reboot": @(reboot),
+    }];
+    if (isoRoot.length) payload[@"isoRoot"] = isoRoot;
+    if (![self sendMessage:payload]) {
+        self.pendingSwitchDriverTrackCompletion = nil;
+        self.pendingSwitchDriverTrackID = nil;
+        if (completion) completion(NO, nil, NO, -1, VIMLocalized(@"winagent.not-connected", @"Windows Guest Agent is not connected"));
+        return;
+    }
+    if (completion) {
+        __weak VIMWindowsGuestAgent *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            VIMWindowsGuestAgent *s = weakSelf;
+            if (s && s.switchDriverTrackSeq == seq && s.pendingSwitchDriverTrackCompletion) {
+                void (^cb)(BOOL, NSString *, BOOL, NSInteger, NSString *) = s.pendingSwitchDriverTrackCompletion;
+                s.pendingSwitchDriverTrackCompletion = nil;
+                s.pendingSwitchDriverTrackID = nil;
+                cb(NO, nil, NO, -1, VIMLocalized(@"winagent.driver-track-timeout", @"Timed out waiting for Windows driver switch to finish."));
             }
         });
     }
@@ -1388,6 +1463,28 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         NSString *drvVer = msg[@"driverVersion"];
         self.driverVersion = drvVer.length ? drvVer : nil;
     }
+    if ([msg[@"driverTrack"] isKindOfClass:NSString.class]) {
+        NSString *tr = [(NSString *)msg[@"driverTrack"] lowercaseString];
+        self.driverTrack = tr.length ? tr : nil;
+    }
+    if ([msg[@"viofsDriverVersion"] isKindOfClass:NSString.class]) {
+        NSString *vVer = msg[@"viofsDriverVersion"];
+        self.viofsDriverVersion = vVer.length ? vVer : nil;
+    }
+    if ([msg[@"viofsDriverTrack"] isKindOfClass:NSString.class]) {
+        NSString *vTr = [(NSString *)msg[@"viofsDriverTrack"] lowercaseString];
+        self.viofsDriverTrack = vTr.length ? vTr : nil;
+    }
+    if ([msg[@"testSigningEnabled"] isKindOfClass:NSNumber.class]) {
+        self.guestTestSigningEnabled = [msg[@"testSigningEnabled"] boolValue];
+    }
+    if ([msg[@"secureBootEnabled"] isKindOfClass:NSNumber.class]) {
+        self.guestSecureBootEnabled = [msg[@"secureBootEnabled"] boolValue];
+    }
+    if ([msg[@"desiredDriverTrack"] isKindOfClass:NSString.class]) {
+        NSString *dt = [(NSString *)msg[@"desiredDriverTrack"] lowercaseString];
+        self.desiredDriverTrack = dt.length ? dt : nil;
+    }
     if ([msg[@"osVersion"] isKindOfClass:NSString.class]) {
         NSString *osVer = msg[@"osVersion"];
         self.guestOSVersion = osVer.length ? osVer : nil;
@@ -1728,6 +1825,27 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
             void (^cb)(BOOL, BOOL, BOOL, NSString *) = self.pendingTLSFixCompletion;
             self.pendingTLSFixCompletion = nil;
             cb(ok, enabled, rebootRequired, err);
+        }
+        if (self.statusDidChange) self.statusDidChange();
+        return;
+    }
+
+    if ([type isEqualToString:@"driver-track-switch-result"]) {
+        NSString *replyID = [msg[@"id"] isKindOfClass:NSString.class] ? msg[@"id"] : nil;
+        if (replyID.length && self.pendingSwitchDriverTrackID.length && ![replyID isEqualToString:self.pendingSwitchDriverTrackID]) {
+            return;
+        }
+        BOOL ok = [msg[@"ok"] boolValue];
+        NSString *appliedTrack = [msg[@"track"] isKindOfClass:NSString.class] && [msg[@"track"] length] ? [(NSString *)msg[@"track"] lowercaseString] : nil;
+        BOOL rebootRequired = [msg[@"rebootRequired"] isKindOfClass:NSNumber.class] ? [msg[@"rebootRequired"] boolValue] : ok;
+        NSInteger exitCode = [msg[@"exitCode"] isKindOfClass:NSNumber.class] ? [msg[@"exitCode"] integerValue] : (ok ? 0 : 1);
+        NSString *err = [msg[@"error"] isKindOfClass:NSString.class] && [msg[@"error"] length] ? msg[@"error"] : nil;
+        [self applyCommonTelemetryFromMessage:msg];
+        if (self.pendingSwitchDriverTrackCompletion) {
+            void (^cb)(BOOL, NSString *, BOOL, NSInteger, NSString *) = self.pendingSwitchDriverTrackCompletion;
+            self.pendingSwitchDriverTrackCompletion = nil;
+            self.pendingSwitchDriverTrackID = nil;
+            cb(ok, appliedTrack, rebootRequired, exitCode, err);
         }
         if (self.statusDidChange) self.statusDidChange();
         return;

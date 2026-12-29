@@ -842,6 +842,8 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property NSButton *windowsTPMCheckbox;
 @property NSPopUpButton *windowsVRAMPopup;
 @property NSTextField *windowsVRAMHintLabel;
+@property NSPopUpButton *windowsDriverModePopup;
+@property NSTextField *windowsDriverModeWarningLabel;
 @property NSButton *windowsUpdatesCheckbox;
 @property NSTextField *windowsUpdatesStatusLabel;
 @property NSButton *windowsUpdatesImportButton;
@@ -853,6 +855,7 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property BOOL windowsUEFIUserPreference;
 @property BOOL windowsTPMUserPreference;
 @property NSUInteger windowsVRAMUserPreference;
+@property(copy, nullable) NSString *windowsDriverTrackPreference;
 @property BOOL configurationInitializedForSession;
 @property BOOL userEditedName;
 @property BOOL userEditedUsername;
@@ -865,6 +868,7 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property BOOL userEditedUEFI;
 @property BOOL userEditedTPM;
 @property BOOL userEditedVRAM;
+@property BOOL userEditedDriverTrack;
 @property BOOL windowsAdvancedExpanded;
 @property BOOL formattingProductKey;
 @property NSTextField *windowsUsernameErrorLabel;
@@ -969,7 +973,8 @@ typedef NS_ENUM(NSUInteger, VIMAdvancedFormRow) {
     kVIMAdvRowFirmware = 0,
     kVIMAdvRowTPM = 1,
     kVIMAdvRowVRAM = 2,
-    kVIMAdvRowProductKey = 3,
+    kVIMAdvRowDriverMode = 3,
+    kVIMAdvRowProductKey = 4,
 };
 
 @implementation VIMNewMachineWindow
@@ -990,10 +995,12 @@ static VIMNewMachineWindow *creationController;
     self.userEditedUEFI=NO;
     self.userEditedTPM=NO;
     self.userEditedVRAM=NO;
+    self.userEditedDriverTrack=NO;
     self.windowsExpressUserPreference=YES;
     self.windowsUEFIUserPreference=YES;
     self.windowsTPMUserPreference=NO;
     self.windowsVRAMUserPreference=2048;
+    self.windowsDriverTrackPreference=@"signed";
     self.windowsUpdatesUserPreference=YES;
     self.windowsAutoLogonPreference=YES;
     self.windowsAdvancedExpanded=NO;
@@ -1462,6 +1469,27 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         vramStack.spacing=10;vramStack.alignment=NSLayoutAttributeCenterY;
         vramStack.detachesHiddenViews=YES;
 
+        self.windowsDriverModePopup=[NSPopUpButton new];
+        self.windowsDriverModePopup.autoenablesItems=NO;
+        self.windowsDriverModePopup.accessibilityLabel=VIMLocalized(@"creation.label.driver-mode", @"Drivers");
+        self.windowsDriverModePopup.toolTip=VIMLocalized(@"settings.driver-mode.tooltip", @"Microsoft-Signed mode supports UEFI Secure Boot on 64-bit Windows 11 with Microsoft-signed DirectX 10–12 drivers and hybrid user-mode DirectX 9, OpenGL, and Vulkan drivers for standard Win32 apps (strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12 only). Test Mode (Custom) offers faster DirectX 11 performance for heavy games with a Windows Test Mode watermark.");
+        [self.windowsDriverModePopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.signed", @"Microsoft-Signed")];
+        self.windowsDriverModePopup.lastItem.representedObject=@"signed";
+        [self.windowsDriverModePopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.custom", @"Test Mode (Custom)")];
+        self.windowsDriverModePopup.lastItem.representedObject=@"custom";
+        [self.windowsDriverModePopup selectItemAtIndex:0];
+        self.windowsDriverModePopup.target=self;self.windowsDriverModePopup.action=@selector(windowsDriverModeChanged:);
+        self.windowsDriverModeWarningLabel=[NSTextField wrappingLabelWithString:VIMLocalized(@"creation.driver-mode.test-mode-warning", @"Enables Windows Test Mode (shows a desktop watermark).")];
+        self.windowsDriverModeWarningLabel.font=[NSFont systemFontOfSize:11];
+        self.windowsDriverModeWarningLabel.textColor=NSColor.systemOrangeColor;
+        self.windowsDriverModeWarningLabel.maximumNumberOfLines=2;
+        self.windowsDriverModeWarningLabel.hidden=YES;
+        NSStackView *driverModeStack=[NSStackView stackViewWithViews:@[self.windowsDriverModePopup,self.windowsDriverModeWarningLabel]];
+        driverModeStack.orientation=NSUserInterfaceLayoutOrientationVertical;
+        driverModeStack.alignment=NSLayoutAttributeLeading;
+        driverModeStack.detachesHiddenViews=YES;
+        driverModeStack.spacing=3;
+
         self.windowsProductKeyField=[NSTextField textFieldWithString:@""];
         self.windowsProductKeyField.font=[NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
         self.windowsProductKeyField.placeholderString=VIMLocalized(@"creation.windows-product-key-placeholder", @"XXXXX-XXXXX-XXXXX-XXXXX-XXXXX");
@@ -1480,6 +1508,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
             @[[self alignedFormLabel:@"Firmware" symbol:@"gearshape"],self.windowsUEFICheckbox],
             @[[self alignedFormLabel:@"Security" symbol:@"lock.shield"],self.windowsTPMCheckbox],
             @[[self alignedFormLabel:@"VRAM" symbol:@"display"],vramStack],
+            @[[self alignedFormLabel:@"Drivers" symbol:@"checkmark.shield"],driverModeStack],
             @[[self alignedFormLabel:@"ProductKey" symbol:@"key.horizontal"],productKeyStack],
         ]];
         advancedForm.rowSpacing=11;advancedForm.columnSpacing=14;advancedForm.yPlacement=NSGridCellPlacementCenter;
@@ -1690,6 +1719,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         @"Firmware":VIMLocalized(@"creation.label.firmware", @"Firmware"),
         @"Security":VIMLocalized(@"creation.label.security", @"Security"),
         @"VRAM":VIMLocalized(@"creation.label.vram", @"Video Memory"),
+        @"Drivers":VIMLocalized(@"creation.label.driver-mode", @"Drivers"),
         @"ProductKey":VIMLocalized(@"creation.label.product-key", @"Key")};
     NSImage *image=[[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]
         imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:NSFont.systemFontSize weight:NSFontWeightRegular]];
@@ -2695,6 +2725,11 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     } else {
         self.windowsExpressCheckbox.state=NSControlStateValueOn;
     }
+    NSString *prefTrack=(self.userEditedDriverTrack&&[self.windowsDriverTrackPreference isEqual:@"custom"])?@"custom":@"signed";
+    for(NSMenuItem *item in self.windowsDriverModePopup.itemArray) {
+        if([item.representedObject isEqual:prefTrack])[self.windowsDriverModePopup selectItem:item];
+    }
+    self.windowsDriverModeWarningLabel.hidden=![prefTrack isEqual:@"custom"];
 }
 - (void)syncWindowsVRAMControlForGuest:(NSString *)guest
                                   seed:(nullable NSDictionary<NSString *, id> *)seed
@@ -2751,6 +2786,16 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
             vramMiB=MIN(self.windowsVRAMUserPreference,maxVRAM);
         }
         seed[@"WindowsVRAMMiB"]=@(vramMiB);
+    }
+    if(VIMWindowsSupportsSignedDriverTrack(guest,seed)) {
+        NSString *selTrack=[self.windowsDriverModePopup.selectedItem.representedObject isKindOfClass:NSString.class]?
+            self.windowsDriverModePopup.selectedItem.representedObject:@"signed";
+        NSString *track=[selTrack isEqual:@"custom"]?@"custom":@"signed";
+        seed[@"WindowsDriverTrack"]=track;
+        seed[@"SecureBootEnabled"]=@(useUEFI&&[track isEqual:@"signed"]);
+    } else {
+        seed[@"WindowsDriverTrack"]=@"custom";
+        seed[@"SecureBootEnabled"]=@NO;
     }
     return seed;
 }
@@ -2931,6 +2976,14 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     self.userEditedVRAM=YES;
     self.windowsVRAMUserPreference=vram.unsignedIntegerValue;
 }
+- (void)windowsDriverModeChanged:(NSPopUpButton *)sender {
+    NSString *track=sender.selectedItem.representedObject;
+    if(![track isKindOfClass:NSString.class])return;
+    self.userEditedDriverTrack=YES;
+    self.windowsDriverTrackPreference=[track isEqual:@"custom"]?@"custom":@"signed";
+    self.windowsDriverModeWarningLabel.hidden=![self.windowsDriverTrackPreference isEqual:@"custom"];
+    if(self.window.contentView==self.configuration)[self sizeAssistantForConfiguration:YES];
+}
 - (void)windowsAutoLogonChanged:(NSButton *)sender {
     self.userEditedAutoLogon=YES;
     self.windowsAutoLogonPreference=(sender.state==NSControlStateValueOn);
@@ -3097,6 +3150,9 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     BOOL canUEFI=windows&&caps.supportsOVMF64&&[self windowsISOAllowsUEFI];
     BOOL canTPM=canUEFI&&caps.supportsTPM2;
     BOOL canVRAM=windows&&caps.hasWDDM;
+    BOOL canSignedDrivers=windows&&VIMWindowsSupportsSignedDriverTrack(guest,seed);
+    self.windowsDriverModePopup.enabled=!self.creating&&canSignedDrivers;
+    self.windowsDriverModeWarningLabel.hidden=!(canSignedDrivers&&[self.windowsDriverModePopup.selectedItem.representedObject isEqual:@"custom"]);
     self.windowsExpressCheckbox.hidden=!canExpress;
     self.windowsUEFICheckbox.hidden=!canUEFI;
     if(!canUEFI) {
@@ -3238,8 +3294,9 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     [self setGrid:self.windowsAdvancedForm row:kVIMAdvRowFirmware hidden:!canUEFI];
     [self setGrid:self.windowsAdvancedForm row:kVIMAdvRowTPM hidden:!canTPM];
     [self setGrid:self.windowsAdvancedForm row:kVIMAdvRowVRAM hidden:!canVRAM];
+    [self setGrid:self.windowsAdvancedForm row:kVIMAdvRowDriverMode hidden:!canSignedDrivers];
     [self setGrid:self.windowsAdvancedForm row:kVIMAdvRowProductKey hidden:!expressOn];
-    BOOL hasAnyAdvanced=(canUEFI||canTPM||canVRAM||expressOn);
+    BOOL hasAnyAdvanced=(canUEFI||canTPM||canVRAM||canSignedDrivers||expressOn);
     self.windowsAdvancedSection.hidden=!hasAnyAdvanced;
     self.windowsAdvancedCard.hidden=!(hasAnyAdvanced&&self.windowsAdvancedExpanded);
     self.windowsAdvancedToggle.title=self.windowsAdvancedExpanded
@@ -3614,6 +3671,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         self.windowsUEFICheckbox.enabled=enabled&&createCaps.supportsOVMF64&&[self windowsISOAllowsUEFI]&&!createCaps.requiresTPM2;
         self.windowsTPMCheckbox.enabled=enabled&&createCaps.supportsTPM2&&!createCaps.requiresTPM2&&(self.windowsUEFICheckbox.state==NSControlStateValueOn);
         self.windowsVRAMPopup.enabled=enabled&&createCaps.is64Bit&&createMaxVRAM>2048;
+        self.windowsDriverModePopup.enabled=enabled&&VIMWindowsSupportsSignedDriverTrack(guest,createOptions);
         self.windowsUpdatesCheckbox.enabled=enabled&&self.windowsUpdatesCompatible;
         self.windowsAutoLogonCheckbox.enabled=enabled&&(expressPass.length>0);
         self.createButton.enabled=enabled&&!self.inspectingISO;
@@ -3679,7 +3737,8 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                             hasTemplates);
                         tempExpressFile=[NSURL fileURLWithPath:[tmpPath stringByAppendingPathExtension:@"iso"]];
                         BOOL usedWinPEServicing=NO;
-                        if(VIMWindowsCreateExpressISOWithServicingOptions(xml,guest,edArch,edBuild,expressUser,keepAutoLogon,enableAero,guestToolsISO,stagedUpdates,nil,tempExpressFile,&usedWinPEServicing,&error)) {
+                        NSString *expressDriverTrack=VIMWindowsEffectiveDriverTrack(guest,createOptions);
+                        if(VIMWindowsCreateExpressISOWithDriverTrackOptions(xml,guest,edArch,edBuild,expressUser,keepAutoLogon,enableAero,expressDriverTrack,guestToolsISO,stagedUpdates,nil,tempExpressFile,&usedWinPEServicing,&error)) {
                             createOptions[@"ExpressSetupISOFile"]=tempExpressFile;
                             VIMExpressInstallState *initState=[VIMExpressInstallState initialStateForMachineURL:[NSURL fileURLWithPath:@"/"]
                                                                                                  expectsUpdates:(stagedUpdates.count>0&&!usedWinPEServicing)

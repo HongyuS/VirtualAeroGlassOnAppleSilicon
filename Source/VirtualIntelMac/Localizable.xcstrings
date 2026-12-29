@@ -1630,6 +1630,23 @@
         }
       }
     },
+    "common.switch" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换"
+          }
+        }
+      }
+    },
     "creation.2f-gb-downloaded" : {
       "comment" : "VIMNewMachineWindow.m: %.2f GB downloaded",
       "extractionState" : "manual",
@@ -2359,6 +2376,23 @@
         }
       }
     },
+    "creation.driver-mode.test-mode-warning" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables Windows Test Mode (shows a desktop watermark)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启Windows测试模式（桌面显示水印）。"
+          }
+        }
+      }
+    },
     "creation.enable-file-sharing" : {
       "comment" : "VIMNewMachineWindow.m: Enable File Sharing",
       "extractionState" : "manual",
@@ -2731,6 +2765,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "ISO映像：%@"
+          }
+        }
+      }
+    },
+    "creation.label.driver-mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drivers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动模式"
           }
         }
       }
@@ -11518,6 +11569,57 @@
         }
       }
     },
+    "menu.driver-mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Driver Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动模式"
+          }
+        }
+      }
+    },
+    "menu.driver-mode.custom" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Test Mode (Custom)…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "测试模式（自定义）…"
+          }
+        }
+      }
+    },
+    "menu.driver-mode.signed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft-Signed"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "微软签名"
+          }
+        }
+      }
+    },
     "menu.edit" : {
       "comment" : "VIMMenuController.m: Edit",
       "extractionState" : "manual",
@@ -13115,6 +13217,108 @@
         }
       }
     },
+    "ovmf.pk-cert-gen-failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not generate UEFI Platform Key certificate: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法生成UEFI平台密钥证书：%@"
+          }
+        }
+      }
+    },
+    "ovmf.vars-corrupt-record" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Corrupt variable record in OVMF_VARS.fd."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd中的变量记录已损坏。"
+          }
+        }
+      }
+    },
+    "ovmf.vars-invalid-fvh" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd has an unrecognized Firmware Volume header."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd固件卷标头无法识别。"
+          }
+        }
+      }
+    },
+    "ovmf.vars-invalid-store" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd does not contain a healthy UEFI Authenticated Variable Store."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd不包含有效的UEFI认证变量存储区。"
+          }
+        }
+      }
+    },
+    "ovmf.vars-store-full" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd variable store does not have enough space for UEFI Secure Boot keys."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd空间不足，无法写入UEFI安全启动密钥。"
+          }
+        }
+      }
+    },
+    "ovmf.vars-too-small" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd is too small."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd文件过小。"
+          }
+        }
+      }
+    },
     "qmpconnection.an-unexpected-control-response-was-received" : {
       "comment" : "VIMQMPConnection.m: An unexpected control response was received.",
       "extractionState" : "manual",
@@ -13956,6 +14160,212 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "请选择其他映像前，先断开此驱动器当前的映像。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.agent-not-connected" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mount Guest Tools and run Setup.exe inside Windows to switch driver modes."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请挂载增强工具并在Windows中运行Setup.exe以切换驱动模式。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-running" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables Windows Test Mode (shows a desktop watermark). Windows will restart."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将开启Windows测试模式（桌面显示水印），随后重启Windows。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-running-sb" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables Windows Test Mode (shows a desktop watermark) and turns off UEFI Secure Boot. Windows will restart."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将开启Windows测试模式（桌面显示水印）并关闭UEFI安全启动，随后重启Windows。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-stopped" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start Windows and run Setup.exe from Guest Tools to enable Test Mode drivers (shows a desktop watermark)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启动Windows并运行增强工具中的Setup.exe即可启用测试模式驱动（桌面显示水印）。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-stopped-sb" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turns off UEFI Secure Boot. Start Windows and run Setup.exe from Guest Tools to enable Test Mode drivers (shows a desktop watermark)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将关闭UEFI安全启动。启动Windows并运行增强工具中的Setup.exe即可启用测试模式驱动（桌面显示水印）。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch to Test Mode drivers?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换到测试模式驱动？"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-signed-running" : {
+      "comment" : "VIMSession.m: Switch to Microsoft-signed drivers (running)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 11 will install Microsoft-signed drivers and restart. Standard Win32 apps keep hardware DirectX 9, OpenGL, and Vulkan via hybrid user-mode drivers, while strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12. Heavy DirectX 11 games may run slightly slower than in Test Mode."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 11将安装微软签名驱动并重启。常规Win32应用通过混合用户态驱动保持硬件DirectX 9、OpenGL和Vulkan支持，严格签名校验或UWP应用使用微软签名DirectX 10–12。重度DirectX 11游戏的性能可能略低于测试模式。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-signed-stopped" : {
+      "comment" : "VIMSession.m: Switch to Microsoft-signed drivers (stopped)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start Windows 11 and run Setup.exe from Guest Tools to apply Microsoft-signed drivers. Standard Win32 apps keep hardware DirectX 9, OpenGL, and Vulkan via hybrid user-mode drivers, while strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12. Heavy DirectX 11 games may run slightly slower than in Test Mode."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启动Windows 11并运行增强工具中的Setup.exe即可应用微软签名驱动。常规Win32应用通过混合用户态驱动保持硬件DirectX 9、OpenGL和Vulkan支持，严格签名校验或UWP应用使用微软签名DirectX 10–12。重度DirectX 11游戏的性能可能略低于测试模式。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-signed-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch to Microsoft-signed drivers?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换到微软签名驱动？"
+          }
+        }
+      }
+    },
+    "session.driver-mode.failed-detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open the Guest Tools disc in Windows Explorer and run Setup.exe."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在Windows资源管理器中打开增强工具光盘并运行Setup.exe。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.failed-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could Not Switch Driver Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法切换驱动模式"
+          }
+        }
+      }
+    },
+    "session.driver-mode.switch-and-restart" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch & Restart"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换并重启"
           }
         }
       }
@@ -15246,6 +15656,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "请打开完整的Virtual Aero Glass应用以连接磁盘映像。"
+          }
+        }
+      }
+    },
+    "session.ovmf-secure-boot-sync-failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not configure UEFI Secure Boot NVRAM: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法配置UEFI安全启动NVRAM：%@"
           }
         }
       }
@@ -18273,6 +18700,109 @@
         }
       }
     },
+    "settings.driver-mode.custom" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Test Mode (Custom)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "测试模式（自定义）"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Driver Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动模式"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.signed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft-Signed"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "微软签名"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.test-mode-warning" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows Test Mode enabled (shows a desktop watermark)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已开启Windows测试模式（桌面显示水印）。"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Driver Mode:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动模式："
+          }
+        }
+      }
+    },
+    "settings.driver-mode.tooltip" : {
+      "comment" : "VIMMachineSettings.m / VIMNewMachineWindow.m: Driver Mode tooltip",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft-Signed mode supports UEFI Secure Boot on 64-bit Windows 11 with Microsoft-signed DirectX 10–12 drivers and hybrid user-mode DirectX 9, OpenGL, and Vulkan drivers for standard Win32 apps (strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12 only). Test Mode (Custom) offers faster DirectX 11 performance for heavy games with a Windows Test Mode watermark."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "微软签名模式在64位Windows 11上支持UEFI安全启动，提供微软签名的DirectX 10–12驱动，并为常规Win32应用提供混合用户态DirectX 9、OpenGL和Vulkan驱动（严格签名校验或UWP应用仅使用微软签名DirectX 10–12）。测试模式（自定义）在重度DirectX 11游戏中性能更高，但会显示Windows测试模式水印。"
+          }
+        }
+      }
+    },
     "settings.enter-a-local-port-from-1024-65535" : {
       "comment" : "VIMMachineSettings.m: Enter a local port from 1024–65535.",
       "extractionState" : "manual",
@@ -19218,6 +19748,75 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "缩放滤镜："
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.enable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable UEFI Secure Boot"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用UEFI安全启动"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.requires-signed-drivers" : {
+      "comment" : "VIMMachineSettings.m: Security pane Secure Boot prerequisite hint",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch Driver Mode to Microsoft-Signed and restart Windows before enabling Secure Boot."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先将驱动模式切换为微软签名并重启Windows，然后再启用安全启动。"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.stop-to-change" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down to change Secure Boot."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭虚拟机后方可更改安全启动。"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.unavailable-test-mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unavailable in Test Mode."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "测试模式下不可用。"
           }
         }
       }
@@ -29371,6 +29970,58 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "无法验证辅助程序连接，请重试。"
+          }
+        }
+      }
+    },
+    "winagent.driver-track-busy" : {
+      "comment" : "VIMWindowsGuestAgent.m: Concurrent driver track switch rejected",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Another Windows driver switch is already in progress."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已有另一个Windows驱动切换任务正在进行。"
+          }
+        }
+      }
+    },
+    "winagent.driver-track-invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsupported driver mode."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不支持的驱动模式。"
+          }
+        }
+      }
+    },
+    "winagent.driver-track-timeout" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Timed out waiting for Windows driver switch to finish."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "等待Windows切换驱动超时。"
           }
         }
       }

@@ -31,6 +31,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSUInteger activeRefreshRateHz;
 @property(nonatomic, readonly) NSUInteger detectedHostRefreshRateHz;
 @property(nonatomic, readonly) BOOL guestToolsUpdateAvailable;
+@property(nonatomic, readonly) BOOL supportsSignedDriverTrack;
+@property(nonatomic, readonly) NSString *activeWindowsDriverTrack;
 @property(nonatomic, readonly, getter=isPaused) BOOL paused;
 /// Live or cached (from State/GuestToolsStatus.plist) Guest Tools & Modern HTTPS status dictionary.
 /// Keys: @"Running" (NSNumber BOOL), @"Connected" (NSNumber BOOL), @"Installed" (NSNumber BOOL),
@@ -45,6 +47,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)applyModernHTTPSForMachine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable message))completion;
 + (void)restartGuestForMachine:(VIMMachine *)machine;
 + (void)installGuestToolsForMachine:(VIMMachine *)machine window:(NSWindow *)window;
++ (void)switchWindowsDriverTrack:(NSString *)track
+                      forMachine:(VIMMachine *)machine
+                          window:(nullable NSWindow *)window
+                      completion:(void (^_Nullable)(void))completion;
 + (nullable NSString *)guestToolsISOPath;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)previewMetalFXSharpness:(NSInteger)percent forMachine:(VIMMachine *)machine;
@@ -119,6 +125,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)toggleDeviceToolbar:(id)sender;
 - (IBAction)downloadApps:(id)sender;
 - (IBAction)installGuestTools:(id)sender;
+- (IBAction)switchWindowsDriverTrackMenuAction:(NSMenuItem *)sender;
 - (IBAction)chooseOpticalMedia:(id)sender;
 - (IBAction)ejectOpticalMedia:(id)sender;
 + (void)chooseOpticalMediaForMachine:(VIMMachine *)machine window:(NSWindow *)window;

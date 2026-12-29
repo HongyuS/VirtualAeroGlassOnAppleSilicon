@@ -11,6 +11,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy, nullable) NSString *guestHostname;
 @property(nonatomic, readonly, copy, nullable) NSString *agentVersion;
 @property(nonatomic, readonly, copy, nullable) NSString *driverVersion;
+/// Active display driver track reported by vag-agent v2.3+ (`"signed"`, `"custom"`, `"none"`, or nil).
+@property(nonatomic, readonly, copy, nullable) NSString *driverTrack;
+/// Active VirtIO-FS driver version reported by vag-agent v2.3+ (or nil).
+@property(nonatomic, readonly, copy, nullable) NSString *viofsDriverVersion;
+/// Active VirtIO-FS driver track reported by vag-agent v2.3+ (`"signed"`, `"custom"`, `"none"`, or nil).
+@property(nonatomic, readonly, copy, nullable) NSString *viofsDriverTrack;
+/// Whether Windows BCD TESTSIGNING is currently active in the guest (`testSigningEnabled`).
+@property(nonatomic, readonly) BOOL guestTestSigningEnabled;
+/// Whether UEFI Secure Boot is currently active in the guest (`secureBootEnabled`).
+@property(nonatomic, readonly) BOOL guestSecureBootEnabled;
+/// Desired driver track seen by the guest via SMBIOS `VAG_DRIVER_TRACK=` (`desiredDriverTrack`).
+@property(nonatomic, readonly, copy, nullable) NSString *desiredDriverTrack;
 /// Reported Windows registry DPI (LogPixels: 96 = 100%, 120 = 125%, 144 = 150%, 192 = 200%; 0 if unreported).
 @property(nonatomic, readonly) NSInteger guestDPI;
 /// Live Windows desktop session DPI (GetDeviceCaps LOGPIXELSX; 0 if unreported by older agents).
@@ -147,6 +159,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// Applies Schannel TLS 1.1/1.2 + WinHTTP DefaultSecureProtocols + bundled Root CAs in the guest.
 - (BOOL)sendApplyTLSFix;
 - (void)applyTLSFixWithCompletion:(void (^_Nullable)(BOOL ok, BOOL tls12Enabled, BOOL rebootRequired, NSString *_Nullable errorMessage))completion;
+
+/// Switches the active Windows driver track (`@"signed"` or `@"custom"`) inside the guest via VAGSwitchDriverTrack.
+- (void)switchDriverTrack:(NSString *)track
+                  isoRoot:(nullable NSString *)isoRoot
+                   reboot:(BOOL)reboot
+               completion:(void (^_Nullable)(BOOL ok,
+                                             NSString *_Nullable appliedTrack,
+                                             BOOL rebootRequired,
+                                             NSInteger exitCode,
+                                             NSString *_Nullable errorMessage))completion;
 
 /// Controls Windows "Enhance pointer precision" (`SPI_SETMOUSE`) over COM2.
 - (BOOL)sendSetMouseAccel:(BOOL)enabled;
