@@ -79,10 +79,28 @@ public enum RunOutcome: Equatable, Sendable {
     case fallback(rip: UInt64)
 }
 
+struct HostmemBlobEntry {
+    let offset4K: UInt64
+    let pages4K: UInt64
+    let mapIPA: UInt64
+    let mapBytes: UInt64
+}
+
+struct HostmemQuarantineEntry {
+    let mapIPA: UInt64
+    let mapBytes: UInt64
+    let flushGen: UInt64
+}
+
 /// Who is in the code cache. Resetting it needs them all out, each at an x86 boundary or out of the engine, and none back in until it is done.
 final class CodeCacheGate: @unchecked Sendable {
     let condition = NSCondition()
     let hvSyncLock = NSLock()
+    let hostmemLock = NSLock()
+    var hostmemBlobs: [UInt64: HostmemBlobEntry] = [:]
+    var hostmemQuarantine: [HostmemQuarantineEntry] = []
+    var hostmemQuarantineBytes: UInt64 = 0
+    var hostmemCursor: UInt64 = 0
     var inside = 0
     var flushing = false
     var engines: [Engine] = []
@@ -263,6 +281,8 @@ public final class Engine {
         ram = try options.hostRAM ?? anon(options.ramBytes)
         priv = try anon(kPrivSize)
         ctx = (priv + Int(kOffCtx)).bindMemory(to: EngineCtx.self, capacity: 1)
+        let initArena = hostmemBounceArena
+        engine_ctx_set_hostmem_arena(ctx, initArena.base, initArena.base + initArena.bytes)
         let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
         if splitAbove4G {
             try hvCheck("hv_vm_map ram below 4 GB") { hv_vm_map(ram, 0, Int(below), rwx) }
@@ -677,18 +697,24 @@ public final class Engine {
         let counted = severalVCPUs
         if counted { gate.enter() }
         defer { if counted { gate.leave() } }
+        var hostmemStage2Retries = 0
+        var lastStage2PC: UInt64 = 0
+        var lastStage2IPA: UInt64 = 0
         while true {
             // The hypervisor forgets a pending interrupt at each exit, so the line is held here until the monitor takes it.
             // Also catch any vector posted into apic_host_irr or boundary stop requested while this vCPU was outside hv_vcpu_run
             // (hv_vcpus_exit does not latch across a subsequent hv_vcpu_run entry).
-            if engine_ctx_take_host_kick(ctx) { irqLine = true }
+            if engine_ctx_take_host_kick(ctx) || engine_ctx_load_direct_flush(ctx) != 0 { irqLine = true }
             if irqLine { hv_vcpu_set_pending_interrupt(vcpu, HV_INTERRUPT_TYPE_IRQ, true) }
             inVCPURun = true
+            engine_ctx_set_in_vcpu_run(ctx, true)
             let entered = mach_absolute_time()
             let r = hv_vcpu_run(vcpu)
             let left = mach_absolute_time()
             ticksInVCPU &+= left &- entered
             inVCPURun = false
+            engine_ctx_set_in_vcpu_run(ctx, false)
+            _ = engine_ctx_bump_vcpu_exit_epoch(ctx)
             if r != HV_SUCCESS { throw EngineError.hypervisor("hv_vcpu_run", r) }
             if ctx.pointee.irq_ack_gen != lastIrqAckGen {
                 lastIrqAckGen = ctx.pointee.irq_ack_gen
@@ -699,11 +725,40 @@ public final class Engine {
             case HV_EXIT_REASON_EXCEPTION:
                 let syndrome = vcpuExit.pointee.exception.syndrome
                 let ec = syndrome >> 26
-                // Another vCPU's unmapDirect took this memory while this one's shadows still lead there. The kick path's IRQ drops them.
-                if ec == 0x24, ctx.pointee.direct_flush != 0 {
-                    irqLine = true
-                    continue
+                // Another thread's unmapDirect/unmapHostmemBlob took this memory while this vCPU's shadows still led there.
+                // Force a targeted hostmem-only (or pending full) flush IRQ into EL1 and retry.
+                if ec == 0x24 {
+                    var cpsr: UInt64 = 0
+                    let gotCPSR = hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &cpsr) == HV_SUCCESS
+                    let inEL0 = gotCPSR && (cpsr & 0x1F) == 0
+                    let faultIPA = vcpuExit.pointee.exception.physical_address
+                    let arena = hostmemBounceArena
+                    let isHostmemFault =
+                        engine_ctx_ipa_in_hostmem_window(firstContext, faultIPA) ||
+                        (arena.bytes > 0 && faultIPA >= arena.base && faultIPA < arena.base + arena.bytes)
+                    let pendingFlush = engine_ctx_load_direct_flush(ctx)
+                    if inEL0 && (pendingFlush != 0 || isHostmemFault) {
+                        var pc: UInt64 = 0
+                        _ = hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc)
+                        if pc != lastStage2PC || faultIPA != lastStage2IPA {
+                            lastStage2PC = pc
+                            lastStage2IPA = faultIPA
+                            hostmemStage2Retries = 0
+                        }
+                        if hostmemStage2Retries < 8 {
+                            hostmemStage2Retries += 1
+                            if pendingFlush == 0 {
+                                engine_ctx_set_direct_flush_flags(ctx, UInt32(DIRECT_FLUSH_HOSTMEM))
+                            }
+                            if (cpsr & 0x80) != 0 {
+                                _ = hv_vcpu_set_reg(vcpu, HV_REG_CPSR, cpsr & ~0x80)
+                            }
+                            irqLine = true
+                            continue
+                        }
+                    }
                 }
+                hostmemStage2Retries = 0
                 if ec != 0x16 {
                     var pc: UInt64 = 0
                     hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc)
@@ -1341,7 +1396,7 @@ public final class Engine {
         gate.condition.lock()
         for engine in gate.engines {
             engine.ctx.pointee.tr_flushed = 1
-            engine.ctx.pointee.direct_flush = 1 // the next run drops its shadows too
+            engine_ctx_set_direct_flush(engine.ctx) // the next run drops its shadows too
         }
         gate.condition.unlock()
         translatorLock.unlock()
@@ -1367,9 +1422,282 @@ public final class Engine {
             }
         }
         gate.condition.lock()
-        for engine in gate.engines { engine.ctx.pointee.direct_flush = 1 }
+        for engine in gate.engines { engine_ctx_set_direct_flush(engine.ctx) }
         gate.condition.unlock()
         hv_vm_unmap(gpa, Int(bytes))
+    }
+
+    private var hostmemBounceArena: (base: UInt64, bytes: UInt64) {
+        if useLargeIPA {
+            // 512..768 GiB (256 GiB arena >= MAX_RAM_BYTES, well below kPrivIPALarge at 960 GiB).
+            return (0x80_0000_0000, 0x40_0000_0000)
+        }
+        // 36-bit IPA fallback: carve above ramTop (at least 40 GiB) up to kPrivIPA (56 GiB) so guest RAM never overlaps.
+        let alignedRamTop = (ramTop + 0x3FFF) & ~0x3FFF
+        let base = max(UInt64(0x0A_0000_0000), alignedRamTop)
+        if base >= kPrivIPA {
+            return (kPrivIPA, 0)
+        }
+        return (base, kPrivIPA - base)
+    }
+
+    private static let hostmemQuarantineBatchCount = 64
+    private static let hostmemQuarantineBatchBytes: UInt64 = 64 << 20
+
+    /// Must be called with `gate.hostmemLock` held.
+    private func pruneHostmemQuarantineLocked() {
+        guard !gate.hostmemQuarantine.isEmpty else { return }
+        let doneGen = engine_ctx_load_hostmem_flush_done(firstContext)
+        guard doneGen != 0 else { return }
+        var remainingBytes: UInt64 = 0
+        gate.hostmemQuarantine.removeAll { entry in
+            if entry.flushGen <= doneGen {
+                return true
+            }
+            remainingBytes &+= entry.mapBytes
+            return false
+        }
+        gate.hostmemQuarantineBytes = remainingBytes
+    }
+
+    /// Asynchronously requests a targeted hostmem-only shadow zap on all vCPUs without stalling QEMU BQL.
+    private func kickHostmemFlushAllVCPUs() {
+        gate.condition.lock()
+        let engines = gate.engines
+        gate.condition.unlock()
+        for engine in engines {
+            engine_ctx_set_direct_flush_flags(engine.ctx, UInt32(DIRECT_FLUSH_HOSTMEM))
+        }
+        for engine in engines { engine.interruptRequested() }
+    }
+
+    private func flushAndDrainActiveVCPUs(reqGen: UInt64, flags: UInt32 = UInt32(DIRECT_FLUSH_ALL)) {
+        gate.condition.lock()
+        let engines = gate.engines
+        gate.condition.unlock()
+        var active: [(engine: Engine, startEpoch: UInt64)] = []
+        active.reserveCapacity(engines.count)
+        for engine in engines {
+            engine_ctx_set_direct_flush_flags(engine.ctx, flags)
+            if engine_ctx_is_in_vcpu_run(engine.ctx) {
+                active.append((engine, engine_ctx_load_vcpu_exit_epoch(engine.ctx)))
+            }
+        }
+        for engine in engines { engine.interruptRequested() }
+        // Wait only for vCPUs that were actively inside hv_vcpu_run() (never blocked on BQL/QEMU locks)
+        // so every in-flight monitor fill has exited before we return. Bounded to avoid any hang.
+        guard !active.isEmpty else { return }
+        let deadline = Date(timeIntervalSinceNow: 0.05)
+        var spins = 0
+        while Date() < deadline {
+            if reqGen != 0 && engine_ctx_load_hostmem_flush_done(firstContext) >= reqGen {
+                return
+            }
+            var anyStillInRun = false
+            for item in active {
+                let c = item.engine.ctx
+                if engine_ctx_is_in_vcpu_run(c) &&
+                   engine_ctx_load_vcpu_exit_epoch(c) == item.startEpoch &&
+                   engine_ctx_load_direct_flush(c) != 0 {
+                    anyStillInRun = true
+                    item.engine.interruptRequested()
+                }
+            }
+            if !anyStillInRun { return }
+            spins += 1
+            if spins < 32 {
+                sched_yield()
+            } else {
+                usleep(50)
+            }
+        }
+    }
+
+    public func registerHostmem(gpa: UInt64, bytes: UInt64) -> Bool {
+        guard bytes > 0, gpa >= ramTop, gpa &+ bytes > gpa else { return false }
+        let clamped = min(bytes, kHostmemRemapMaxBytes)
+        var reqGen: UInt64 = 0
+        gate.hostmemLock.lock()
+        let oldBase = firstContext.pointee.hostmem_remap_base
+        let oldEnd = firstContext.pointee.hostmem_remap_end
+        engine_ctx_set_hostmem_window(firstContext, gpa, gpa + clamped)
+        if oldEnd != 0 && (oldBase != gpa || oldEnd != gpa + clamped) {
+            reqGen = engine_ctx_bump_hostmem_flush_req(firstContext)
+        }
+        gate.hostmemLock.unlock()
+        if reqGen != 0 {
+            flushAndDrainActiveVCPUs(reqGen: reqGen, flags: UInt32(DIRECT_FLUSH_ALL))
+        }
+        return true
+    }
+
+    public func unregisterHostmem(gpa: UInt64, bytes: UInt64) {
+        var reqGen: UInt64 = 0
+        gate.hostmemLock.lock()
+        let curBase = firstContext.pointee.hostmem_remap_base
+        let curEnd = firstContext.pointee.hostmem_remap_end
+        if curEnd != 0 && curBase == gpa {
+            engine_ctx_set_hostmem_window(firstContext, 0, 0)
+            reqGen = engine_ctx_bump_hostmem_flush_req(firstContext)
+        }
+        gate.hostmemLock.unlock()
+        if reqGen != 0 {
+            flushAndDrainActiveVCPUs(reqGen: reqGen, flags: UInt32(DIRECT_FLUSH_ALL))
+        }
+    }
+
+    /// Must be called with `gate.hostmemLock` held.
+    private func allocateHostmemBounceIPA(mapBytes: UInt64) -> UInt64? {
+        let arena = hostmemBounceArena
+        guard mapBytes > 0, mapBytes <= arena.bytes else { return nil }
+        pruneHostmemQuarantineLocked()
+        let hostPage = max(UInt64(getpagesize()), 0x4000)
+        var cursor = (gate.hostmemCursor + hostPage - 1) & ~(hostPage - 1)
+        if cursor + mapBytes > arena.bytes {
+            cursor = 0
+        }
+        var scanned: UInt64 = 0
+        while scanned <= arena.bytes {
+            if cursor + mapBytes > arena.bytes {
+                scanned &+= (arena.bytes - cursor)
+                cursor = 0
+                if scanned > arena.bytes { break }
+            }
+            let candStart = arena.base + cursor
+            let candEnd = candStart + mapBytes
+            var conflictEnd: UInt64 = 0
+            for entry in gate.hostmemBlobs.values {
+                let eStart = entry.mapIPA
+                let eEnd = eStart + entry.mapBytes
+                if candStart < eEnd && candEnd > eStart {
+                    if eEnd > conflictEnd { conflictEnd = eEnd }
+                }
+            }
+            for q in gate.hostmemQuarantine {
+                let qStart = q.mapIPA
+                let qEnd = qStart + q.mapBytes
+                if candStart < qEnd && candEnd > qStart {
+                    if qEnd > conflictEnd { conflictEnd = qEnd }
+                }
+            }
+            if conflictEnd == 0 {
+                gate.hostmemCursor = cursor + mapBytes
+                return candStart
+            }
+            let nextCursor = ((conflictEnd - arena.base) + hostPage - 1) & ~(hostPage - 1)
+            scanned &+= (nextCursor >= cursor ? (nextCursor - cursor) : arena.bytes)
+            cursor = nextCursor
+        }
+        return nil
+    }
+
+    /// Evicts any existing hostmem blobs overlapping `[start4K, end4K)` under `gate.hostmemLock`.
+    /// Immediately clears hostmem_remap[] and calls hv_vm_unmap() so the caller may safely munmap
+    /// the host VMA on return, while quarantining bounce IPAs against reuse until shadow_drop_hostmem()
+    /// + tlbi_all() completes. Returns `(reqGen, shouldKickBatch)`.
+    private func evictOverlappingHostmemBlobsLocked(start4K: UInt64, end4K: UInt64) -> (reqGen: UInt64, shouldKick: Bool) {
+        var overlapKeys: [UInt64] = []
+        for (key, entry) in gate.hostmemBlobs {
+            let eStart = entry.offset4K
+            let eEnd = entry.offset4K + entry.pages4K
+            if eStart < end4K && eEnd > start4K {
+                overlapKeys.append(key)
+            }
+        }
+        guard !overlapKeys.isEmpty else { return (0, false) }
+        var unmapped: [HostmemBlobEntry] = []
+        unmapped.reserveCapacity(overlapKeys.count)
+        for key in overlapKeys {
+            if let prev = gate.hostmemBlobs.removeValue(forKey: key) {
+                engine_hostmem_remap_clear(priv, prev.offset4K, prev.pages4K)
+                unmapped.append(prev)
+            }
+        }
+        let reqGen = engine_ctx_bump_hostmem_flush_req(firstContext)
+        pruneHostmemQuarantineLocked()
+        for prev in unmapped {
+            _ = hv_vm_unmap(prev.mapIPA, Int(prev.mapBytes))
+            gate.hostmemQuarantine.append(
+                HostmemQuarantineEntry(mapIPA: prev.mapIPA, mapBytes: prev.mapBytes, flushGen: reqGen))
+            gate.hostmemQuarantineBytes &+= prev.mapBytes
+        }
+        let shouldKick =
+            gate.hostmemQuarantine.count >= Self.hostmemQuarantineBatchCount ||
+            gate.hostmemQuarantineBytes >= Self.hostmemQuarantineBatchBytes
+        return (reqGen, shouldKick)
+    }
+
+    public func mapHostmemBlob(offset: UInt64, host: UnsafeMutableRawPointer, bytes: UInt64) -> Bool {
+        guard bytes > 0, (offset & 0xFFF) == 0, offset < kHostmemRemapMaxBytes else { return false }
+        let rawHost = UInt64(UInt(bitPattern: host))
+        guard (rawHost & 0xFFF) == 0 else { return false }
+        let hostPage = UInt64(getpagesize())
+        let subOff = rawHost & (hostPage - 1)
+        guard let hostBase = UnsafeMutableRawPointer(bitPattern: UInt(rawHost - subOff)) else { return false }
+        let mapBytes = ((subOff + bytes) + hostPage - 1) & ~(hostPage - 1)
+        let offset4K = offset >> 12
+        let maxPages4K = (kHostmemRemapMaxBytes >> 12) - offset4K
+        let pages4K = min((bytes + 0xFFF) >> 12, maxPages4K)
+        guard pages4K > 0 else { return false }
+
+        gate.hostmemLock.lock()
+        var evict = evictOverlappingHostmemBlobsLocked(start4K: offset4K, end4K: offset4K + pages4K)
+        var maybeIPA = allocateHostmemBounceIPA(mapBytes: mapBytes)
+        if maybeIPA == nil, let maxQGen = gate.hostmemQuarantine.map(\.flushGen).max() {
+            gate.hostmemLock.unlock()
+            flushAndDrainActiveVCPUs(reqGen: max(evict.reqGen, maxQGen), flags: UInt32(DIRECT_FLUSH_HOSTMEM))
+            gate.hostmemLock.lock()
+            let extra = evictOverlappingHostmemBlobsLocked(start4K: offset4K, end4K: offset4K + pages4K)
+            if extra.reqGen > evict.reqGen { evict.reqGen = extra.reqGen }
+            evict.shouldKick = evict.shouldKick || extra.shouldKick
+            maybeIPA = allocateHostmemBounceIPA(mapBytes: mapBytes)
+        }
+        guard let mapIPA = maybeIPA else {
+            gate.hostmemLock.unlock()
+            if evict.shouldKick {
+                kickHostmemFlushAllVCPUs()
+            }
+            return false
+        }
+        let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
+        guard hv_vm_map(hostBase, mapIPA, Int(mapBytes), rwx) == HV_SUCCESS else {
+            gate.hostmemLock.unlock()
+            if evict.shouldKick {
+                kickHostmemFlushAllVCPUs()
+            }
+            return false
+        }
+        let firstPageIPA = mapIPA + subOff
+        let firstPFN = UInt32(truncatingIfNeeded: firstPageIPA >> 12)
+        engine_hostmem_remap_write(priv, offset4K, pages4K, firstPFN)
+        gate.hostmemBlobs[offset4K] = HostmemBlobEntry(
+            offset4K: offset4K, pages4K: pages4K, mapIPA: mapIPA, mapBytes: mapBytes)
+        gate.hostmemLock.unlock()
+        if evict.shouldKick {
+            kickHostmemFlushAllVCPUs()
+        }
+        return true
+    }
+
+    public func unmapHostmemBlob(offset: UInt64, bytes: UInt64) {
+        guard bytes > 0, offset < kHostmemRemapMaxBytes else { return }
+        let offset4K = offset >> 12
+        let maxPages4K = (kHostmemRemapMaxBytes >> 12) - offset4K
+        let pages4K = min((bytes + 0xFFF) >> 12, maxPages4K)
+        guard pages4K > 0 else { return }
+
+        gate.hostmemLock.lock()
+        let evict = evictOverlappingHostmemBlobsLocked(start4K: offset4K, end4K: offset4K + pages4K)
+        var shouldKick = evict.shouldKick
+        if evict.reqGen == 0 {
+            engine_hostmem_remap_clear(priv, offset4K, pages4K)
+            _ = engine_ctx_bump_hostmem_flush_req(firstContext)
+            shouldKick = true
+        }
+        gate.hostmemLock.unlock()
+        if shouldKick {
+            kickHostmemFlushAllVCPUs()
+        }
     }
 
     /// Before the first run: a device answers for this range, whatever RAM lies behind it.

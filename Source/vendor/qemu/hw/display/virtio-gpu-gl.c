@@ -104,6 +104,46 @@ static void virtio_gpu_gl_reset(VirtIODevice *vdev)
     }
 }
 
+#if !defined(CONFIG_WIN32)
+extern bool hvdbt_hostmem_4k_enabled(void) __attribute__((weak));
+extern void hvdbt_hostmem_rw(uint64_t offset, void *buf, uint64_t size, bool is_write)
+    __attribute__((weak));
+
+static uint64_t virtio_gpu_hvdbt_hostmem_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint64_t val = 0;
+    (void)opaque;
+    if (hvdbt_hostmem_rw) {
+        hvdbt_hostmem_rw(addr, &val, size, false);
+    }
+    return val;
+}
+
+static void virtio_gpu_hvdbt_hostmem_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    (void)opaque;
+    if (hvdbt_hostmem_rw) {
+        hvdbt_hostmem_rw(addr, &val, size, true);
+    }
+}
+
+static const MemoryRegionOps virtio_gpu_hvdbt_hostmem_ops = {
+    .read = virtio_gpu_hvdbt_hostmem_read,
+    .write = virtio_gpu_hvdbt_hostmem_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+        .unaligned = true,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+        .unaligned = true,
+    },
+};
+#endif
+
 static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
 {
     ERRP_GUARD();
@@ -144,19 +184,27 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
 
 #if !defined(CONFIG_WIN32)
     if (virtio_gpu_hostmem_enabled(b->conf)) {
-        map = qemu_ram_mmap(-1, b->conf.hostmem, qemu_real_host_page_size(),
-                            0, 0);
-        if (map == MAP_FAILED) {
-            error_setg_errno(errp, errno,
-                             "virgl hostmem region could not be initialized");
-            return;
-        }
+        if (hvdbt_hostmem_4k_enabled && hvdbt_hostmem_4k_enabled()) {
+            gl->hostmem_mmap = NULL;
+            memory_region_init_io(&gl->hostmem_background, NULL,
+                                  &virtio_gpu_hvdbt_hostmem_ops, gl,
+                                  "hostmem-background", b->conf.hostmem);
+            memory_region_add_subregion(&b->hostmem, 0, &gl->hostmem_background);
+        } else {
+            map = qemu_ram_mmap(-1, b->conf.hostmem, qemu_real_host_page_size(),
+                                0, 0);
+            if (map == MAP_FAILED) {
+                error_setg_errno(errp, errno,
+                                 "virgl hostmem region could not be initialized");
+                return;
+            }
 
-        gl->hostmem_mmap = map;
-        memory_region_init_ram_ptr(&gl->hostmem_background, NULL,
-                                   "hostmem-background", b->conf.hostmem,
-                                   gl->hostmem_mmap);
-        memory_region_add_subregion(&b->hostmem, 0, &gl->hostmem_background);
+            gl->hostmem_mmap = map;
+            memory_region_init_ram_ptr(&gl->hostmem_background, NULL,
+                                       "hostmem-background", b->conf.hostmem,
+                                       gl->hostmem_mmap);
+            memory_region_add_subregion(&b->hostmem, 0, &gl->hostmem_background);
+        }
     }
 #endif
 

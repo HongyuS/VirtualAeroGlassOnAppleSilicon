@@ -52,7 +52,17 @@ struct virtio_gpu_virgl_resource {
     struct virtio_gpu_simple_resource base;
     MemoryRegion *mr;
     void *map_fixed;
+    bool hvdbt_mapped;
+    uint64_t hvdbt_offset;
 };
+
+#if !defined(CONFIG_WIN32)
+extern bool hvdbt_hostmem_4k_enabled(void) __attribute__((weak));
+extern bool hvdbt_map_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
+    __attribute__((weak));
+extern void hvdbt_unmap_hostmem_blob(uint64_t offset, uint64_t size)
+    __attribute__((weak));
+#endif
 
 static struct virtio_gpu_virgl_resource *
 virtio_gpu_virgl_find_resource(VirtIOGPU *g, uint32_t resource_id)
@@ -176,6 +186,44 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
         return -EOPNOTSUPP;
     }
 
+#if !defined(CONFIG_WIN32)
+    if (hvdbt_hostmem_4k_enabled && hvdbt_hostmem_4k_enabled() &&
+        hvdbt_map_hostmem_blob) {
+        if (res->hvdbt_mapped || res->map_fixed || res->mr) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: failed to map(hvdbt) virgl resource: already mapped\n",
+                          __func__);
+            return -EBUSY;
+        }
+        if ((offset & 0xfffULL) != 0) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: unaligned 4K hostmem offset 0x%" PRIx64 "\n",
+                          __func__, offset);
+            return -EINVAL;
+        }
+        ret = virgl_renderer_resource_map(res->base.resource_id, &data, &size);
+        if (ret) {
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to map virgl resource: %s\n",
+                          __func__, strerror(-ret));
+            return ret;
+        }
+        if (size < res->base.blob_size) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: virgl map size 0x%" PRIx64 " smaller than blob_size 0x%" PRIx64 "\n",
+                          __func__, size, res->base.blob_size);
+            virgl_renderer_resource_unmap(res->base.resource_id);
+            return -EINVAL;
+        }
+        if (!hvdbt_map_hostmem_blob(offset, data, res->base.blob_size)) {
+            virgl_renderer_resource_unmap(res->base.resource_id);
+            return -EINVAL;
+        }
+        res->hvdbt_mapped = true;
+        res->hvdbt_offset = offset;
+        return 0;
+    }
+#endif
+
 #if VIRGL_HAS_MAP_FIXED
     /*
      * virgl_renderer_resource_map_fixed() allows to create multiple
@@ -194,13 +242,6 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
     switch (ret) {
     case 0:
         res->map_fixed = gl->hostmem_mmap + offset;
-        {
-            extern void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
-                __attribute__((weak));
-            if (hvdbt_remap_hostmem_blob) {
-                hvdbt_remap_hostmem_blob(offset, res->map_fixed, res->base.blob_size);
-            }
-        }
         return 0;
 
     case -EOPNOTSUPP:
@@ -255,9 +296,26 @@ virtio_gpu_virgl_unmap_resource_blob(VirtIOGPU *g,
     MemoryRegion *mr = res->mr;
     int ret;
 
+#if !defined(CONFIG_WIN32)
+    if (res->hvdbt_mapped) {
+        if (hvdbt_unmap_hostmem_blob) {
+            hvdbt_unmap_hostmem_blob(res->hvdbt_offset, res->base.blob_size);
+        }
+        res->hvdbt_mapped = false;
+        res->hvdbt_offset = 0;
+        ret = virgl_renderer_resource_unmap(res->base.resource_id);
+        if (ret) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: failed to unmap(hvdbt) virgl resource: %s\n",
+                          __func__, strerror(-ret));
+            return ret;
+        }
+        return 0;
+    }
+#endif
+
 #if VIRGL_HAS_MAP_FIXED
     if (res->map_fixed) {
-        VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
         if (mmap(res->map_fixed, res->base.blob_size, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
                  -1, 0) == MAP_FAILED) {
@@ -265,14 +323,6 @@ virtio_gpu_virgl_unmap_resource_blob(VirtIOGPU *g,
             error_report("%s: failed to unmap(fixed) virgl resource: %s",
                           __func__, strerror(-ret));
             return ret;
-        }
-        {
-            extern void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
-                __attribute__((weak));
-            if (hvdbt_remap_hostmem_blob && gl->hostmem_mmap) {
-                uint64_t off = (uint64_t)((uint8_t *)res->map_fixed - (uint8_t *)gl->hostmem_mmap);
-                hvdbt_remap_hostmem_blob(off, res->map_fixed, res->base.blob_size);
-            }
         }
 
         res->map_fixed = NULL;
@@ -1147,6 +1197,46 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
 }
 #endif
 
+static bool virgl_fence_is_ring(struct virtio_gpu_ctrl_command *cmd)
+{
+#if VIRGL_VERSION_MAJOR >= 1
+    return cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX;
+#else
+    return false;
+#endif
+}
+
+static bool virgl_cmd_is_sync_ctrl_inline_safe(uint32_t type)
+{
+    switch (type) {
+    case VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE:
+    case VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE:
+    case VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING:
+    case VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING:
+    case VIRTIO_GPU_CMD_RESOURCE_UNREF:
+    case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D:
+#if VIRGL_VERSION_MAJOR >= 1
+    case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
+    case VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool virgl_has_pending_global_fence(VirtIOGPU *g)
+{
+    struct virtio_gpu_ctrl_command *queued;
+
+    QTAILQ_FOREACH(queued, &g->fenceq, next) {
+        if (!virgl_fence_is_ring(queued)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                       struct virtio_gpu_ctrl_command *cmd)
 {
@@ -1253,6 +1343,23 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
         return;
     }
 
+    /*
+     * Synchronous ring-0 metadata/upload commands (e.g. from upstream WHCP
+     * viogpu3d.sys) have already completed inline inside virglrenderer above.
+     * When no ring-idx context fence is requested and no earlier global (ctx-0)
+     * fence is pending in g->fenceq, complete immediately without creating an
+     * unrelated ANGLE GL sync fence + waiting on the 1 ms fenceq poll timer.
+     * Strict fence monotonicity is preserved because any pending global fence
+     * forces this command onto the normal FIFO fenceq path.
+     */
+    if (!virgl_fence_is_ring(cmd) &&
+        virgl_cmd_is_sync_ctrl_inline_safe(cmd->cmd_hdr.type) &&
+        !virgl_has_pending_global_fence(g)) {
+        trace_virtio_gpu_fence_resp(cmd->cmd_hdr.fence_id);
+        virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+        return;
+    }
+
     trace_virtio_gpu_fence_ctrl(cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
 #if VIRGL_VERSION_MAJOR >= 1
     if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
@@ -1280,15 +1387,6 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                       "%s: virgl_renderer_create_fence error: %s",
                       __func__, strerror(ret));
     }
-}
-
-static bool virgl_fence_is_ring(struct virtio_gpu_ctrl_command *cmd)
-{
-#if VIRGL_VERSION_MAJOR >= 1
-    return cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX;
-#else
-    return false;
-#endif
 }
 
 static void virgl_write_fence(void *opaque, uint32_t fence)

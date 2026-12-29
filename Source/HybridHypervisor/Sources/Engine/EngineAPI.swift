@@ -202,6 +202,26 @@ public func engine_unmap_direct(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt
     handle(h).engine.unmapDirect(gpa: gpa, bytes: bytes)
 }
 
+@_cdecl("engine_register_hostmem")
+public func engine_register_hostmem(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) -> Bool {
+    handle(h).engine.registerHostmem(gpa: gpa, bytes: bytes)
+}
+
+@_cdecl("engine_unregister_hostmem")
+public func engine_unregister_hostmem(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) {
+    handle(h).engine.unregisterHostmem(gpa: gpa, bytes: bytes)
+}
+
+@_cdecl("engine_map_hostmem_blob")
+public func engine_map_hostmem_blob(_ h: OpaquePointer, _ offset: UInt64, _ host: UnsafeMutableRawPointer, _ bytes: UInt64) -> Bool {
+    handle(h).engine.mapHostmemBlob(offset: offset, host: host, bytes: bytes)
+}
+
+@_cdecl("engine_unmap_hostmem_blob")
+public func engine_unmap_hostmem_blob(_ h: OpaquePointer, _ offset: UInt64, _ bytes: UInt64) {
+    handle(h).engine.unmapHostmemBlob(offset: offset, bytes: bytes)
+}
+
 @_cdecl("engine_mark_device")
 public func engine_mark_device(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) { handle(h).engine.markDevice(gpa: gpa, bytes: bytes) }
 

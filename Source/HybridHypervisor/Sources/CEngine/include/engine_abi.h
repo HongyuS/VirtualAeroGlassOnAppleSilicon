@@ -146,6 +146,15 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define FLAG_DEOPT_BYTES (32ULL << 20)
 #define OFF_FLAG_DEOPT2 (7136ULL << 20)
 #define FLAG_DEOPT_BYTES_1 (16ULL << 20)
+// 4 KiB-granule BAR4 Stage-1 GPA->IPA remap table (7152..7168 MB, host/EL1 rw, lazily paged):
+// u32 IPA frame number (ipa >> 12) per 4 KiB BAR4 page up to 16 GiB (0 = unmapped).
+#define OFF_HOSTMEM_REMAP (7152ULL << 20)
+#define HOSTMEM_REMAP_MAX_BYTES (16ULL << 30)
+#define HOSTMEM_REMAP_ENTRIES (HOSTMEM_REMAP_MAX_BYTES >> 12)
+#define HOSTMEM_REMAP_TABLE_BYTES (HOSTMEM_REMAP_ENTRIES * 4ULL)
+// 1-bit-per-shadow-pool-page bitmap tracking L0 leaves that contain hostmem PTEs (32 KiB at 7168 MB).
+#define OFF_HOSTMEM_LEAF_BITS (7168ULL << 20)
+#define HOSTMEM_LEAF_BITS_BYTES ((SHADOW_POOL_BYTES / 4096ULL) / 8ULL)
 
 typedef struct {
     uint64_t rip; // 0 empty, 1 tombstone, else guest rip (atomic release/acquire)
@@ -651,7 +660,24 @@ typedef struct {
     uint32_t hv_stimer_adopt_pending_mask;
     uint32_t hv_stimer_adopt_pending_pad;
     uint64_t hv_stimer_adopt_pending_exp[4];
+    // 4 KiB-granule Stage-1 GPA->IPA remap window for 64-bit PCI BAR4 (c0 only, e.g. virtio-gpu hostmem). Append-only.
+    uint64_t hostmem_remap_base;
+    uint64_t hostmem_remap_end;
+    // Stage-2 bounce IPA arena bounds (c0 only) for targeted hostmem-only shadow zaps.
+    uint64_t hostmem_arena_base;
+    uint64_t hostmem_arena_end;
+    // Monotonic flush generations for synchronized hostmem bounce-IPA quarantine (c0 only).
+    uint64_t hostmem_flush_req_gen;
+    uint64_t hostmem_flush_done_gen;
+    // Per-vCPU host-side hv_vcpu_run active flag & exit epoch for deadlock-free active-vCPU drain.
+    uint32_t host_in_vcpu_run;
+    uint32_t host_in_vcpu_run_pad;
+    uint64_t host_vcpu_exit_epoch;
 } EngineCtx;
+
+// Bitmask flags for EngineCtx.direct_flush.
+#define DIRECT_FLUSH_ALL     1u
+#define DIRECT_FLUSH_HOSTMEM 2u
 
 #define MON_FP_RES_X87_BIT    1
 #define MON_FP_RELOAD_X87_BIT 3

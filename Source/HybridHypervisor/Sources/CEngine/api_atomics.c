@@ -439,6 +439,106 @@ bool engine_ctx_take_host_kick(void *ctx) {
     return false;
 }
 
+void engine_ctx_set_hostmem_window(void *ctx, uint64_t base, uint64_t end) {
+    EngineCtx *c = ctx;
+    if (end == 0) {
+        __atomic_store_n(&c->hostmem_remap_end, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->hostmem_remap_base, 0ULL, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&c->hostmem_remap_base, base, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->hostmem_remap_end, end, __ATOMIC_RELEASE);
+    }
+}
+
+void engine_ctx_set_hostmem_arena(void *ctx0, uint64_t base, uint64_t end) {
+    EngineCtx *c0 = ctx0;
+    if (end == 0) {
+        __atomic_store_n(&c0->hostmem_arena_end, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&c0->hostmem_arena_base, 0ULL, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&c0->hostmem_arena_base, base, __ATOMIC_RELEASE);
+        __atomic_store_n(&c0->hostmem_arena_end, end, __ATOMIC_RELEASE);
+    }
+}
+
+bool engine_ctx_ipa_in_hostmem_window(void *ctx0, uint64_t ipa) {
+    EngineCtx *c0 = ctx0;
+    uint64_t end = __atomic_load_n(&c0->hostmem_remap_end, __ATOMIC_ACQUIRE);
+    if (!end)
+        return false;
+    uint64_t base = __atomic_load_n(&c0->hostmem_remap_base, __ATOMIC_ACQUIRE);
+    return ipa >= base && ipa < end;
+}
+
+uint64_t engine_ctx_bump_hostmem_flush_req(void *ctx0) {
+    EngineCtx *c0 = ctx0;
+    return __atomic_add_fetch(&c0->hostmem_flush_req_gen, 1ULL, __ATOMIC_ACQ_REL);
+}
+
+uint64_t engine_ctx_load_hostmem_flush_done(void *ctx0) {
+    EngineCtx *c0 = ctx0;
+    return __atomic_load_n(&c0->hostmem_flush_done_gen, __ATOMIC_ACQUIRE);
+}
+
+void engine_ctx_set_direct_flush(void *ctx) {
+    EngineCtx *c = ctx;
+    __atomic_fetch_or(&c->direct_flush, DIRECT_FLUSH_ALL, __ATOMIC_RELEASE);
+}
+
+void engine_ctx_set_direct_flush_flags(void *ctx, uint32_t flags) {
+    EngineCtx *c = ctx;
+    __atomic_fetch_or(&c->direct_flush, flags, __ATOMIC_RELEASE);
+}
+
+uint32_t engine_ctx_load_direct_flush(void *ctx) {
+    EngineCtx *c = ctx;
+    return __atomic_load_n(&c->direct_flush, __ATOMIC_ACQUIRE);
+}
+
+void engine_ctx_set_in_vcpu_run(void *ctx, bool running) {
+    EngineCtx *c = ctx;
+    __atomic_store_n(&c->host_in_vcpu_run, running ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+bool engine_ctx_is_in_vcpu_run(void *ctx) {
+    EngineCtx *c = ctx;
+    return __atomic_load_n(&c->host_in_vcpu_run, __ATOMIC_ACQUIRE) != 0u;
+}
+
+uint64_t engine_ctx_bump_vcpu_exit_epoch(void *ctx) {
+    EngineCtx *c = ctx;
+    return __atomic_add_fetch(&c->host_vcpu_exit_epoch, 1ULL, __ATOMIC_ACQ_REL);
+}
+
+uint64_t engine_ctx_load_vcpu_exit_epoch(void *ctx) {
+    EngineCtx *c = ctx;
+    return __atomic_load_n(&c->host_vcpu_exit_epoch, __ATOMIC_ACQUIRE);
+}
+
+void engine_hostmem_remap_write(void *priv, uint64_t offset_4k, uint64_t pages_4k, uint32_t first_ipa_pfn) {
+    if (!priv || offset_4k >= HOSTMEM_REMAP_ENTRIES)
+        return;
+    uint32_t *tbl = (uint32_t *)((uint8_t *)priv + OFF_HOSTMEM_REMAP);
+    uint64_t limit = HOSTMEM_REMAP_ENTRIES - offset_4k;
+    if (pages_4k > limit)
+        pages_4k = limit;
+    for (uint64_t k = 0; k < pages_4k; k++) {
+        __atomic_store_n(&tbl[offset_4k + k], first_ipa_pfn + (uint32_t)k, __ATOMIC_RELEASE);
+    }
+}
+
+void engine_hostmem_remap_clear(void *priv, uint64_t offset_4k, uint64_t pages_4k) {
+    if (!priv || offset_4k >= HOSTMEM_REMAP_ENTRIES)
+        return;
+    uint32_t *tbl = (uint32_t *)((uint8_t *)priv + OFF_HOSTMEM_REMAP);
+    uint64_t limit = HOSTMEM_REMAP_ENTRIES - offset_4k;
+    if (pages_4k > limit)
+        pages_4k = limit;
+    for (uint64_t k = 0; k < pages_4k; k++) {
+        __atomic_store_n(&tbl[offset_4k + k], 0u, __ATOMIC_RELEASE);
+    }
+}
+
 // RAM mapped as QEMU's memory-backend-shm does it, for the hybrid test. shm_open is variadic, so Swift can't call it.
 void *engine_test_shared_ram(uint64_t bytes) {
     char name[] = "/lc-engine-test-ram";

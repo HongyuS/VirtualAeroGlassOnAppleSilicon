@@ -244,7 +244,9 @@ _Static_assert(OFF_RSTACKS + MAX_VCPUS * MAX_VIEWS * RSTACK_SLOT <= PRIV_SIZE, "
 _Static_assert(OFF_SHADOW_POOL + SHADOW_POOL_BYTES <= OFF_HASH, "shadow pool overlaps view hash tables");
 _Static_assert(OFF_PCMAP + PCMAP_BYTES <= OFF_BLOCKS2, "Part 0 pcmap overlaps Part 1 blocks");
 _Static_assert(OFF_PCMAP2 + PCMAP_BYTES_1 <= OFF_SHADOW_META, "code cache tables overlap shadow_meta");
-_Static_assert(OFF_FLAG_DEOPT2 + FLAG_DEOPT_BYTES_1 <= PRIV_SIZE, "flag_deopt overflows PRIV_SIZE");
+_Static_assert(OFF_FLAG_DEOPT2 + FLAG_DEOPT_BYTES_1 <= OFF_HOSTMEM_REMAP, "flag_deopt overlaps hostmem_remap");
+_Static_assert(OFF_HOSTMEM_REMAP + HOSTMEM_REMAP_TABLE_BYTES <= OFF_HOSTMEM_LEAF_BITS, "hostmem_remap overlaps hostmem_leaf_bits");
+_Static_assert(OFF_HOSTMEM_LEAF_BITS + HOSTMEM_LEAF_BITS_BYTES <= PRIV_SIZE, "hostmem_leaf_bits overflows PRIV_SIZE");
 _Static_assert(sizeof(FlagDeopt) == 16, "FlagDeopt size");
 _Static_assert(OFF_PAGEINFO + (MAX_RAM_BYTES >> 12) <= OFF_SHARED_HASH, "page_info overlaps shared_hash");
 typedef struct HvFastStimer HvFastStimer;
@@ -744,23 +746,69 @@ static u32 *const rmap2m_head = (u32 *)PRIV(RMAP2M_HEAD_OFF);
 static Rmap2mNode *const rmap2m_nodes = (Rmap2mNode *)PRIV(RMAP2M_NODES_OFF);
 static u32 *const pte_rmap = (u32 *)PRIV(OFF_PTE_RMAP);
 static u8 *const page_info = (u8 *)PRIV(OFF_PAGEINFO);
+static u32 *const hostmem_remap = (u32 *)PRIV(OFF_HOSTMEM_REMAP);
+#define HOSTMEM_LEAF_WORDS (POOL_PAGES / 64u)
+#define HOSTMEM_LEAF_L1_WORDS (HOSTMEM_LEAF_WORDS / 64u)
+_Static_assert((POOL_PAGES & 4095u) == 0, "POOL_PAGES must be a multiple of 4096 for 2-level hostmem leaf bitmap");
+static u64 *const hostmem_leaf_bits = (u64 *)PRIV(OFF_HOSTMEM_LEAF_BITS);
+static u64 hostmem_leaf_l1[HOSTMEM_LEAF_L1_WORDS];
 static u32 pool_next, pool_free_head, pool_free_count, rmap_next = 1, rmap_free, rmap_free_count;
 static u32 rmap2m_next = 1, rmap2m_free, rmap2m_free_count;
 static u64 hole_entry_priv, hole_entry_ram; // root-level descriptors for the private slots
 
 static inline u64 *pool_page(u32 idx) { return (u64 *)(POOL_VA + (u64)idx * 4096); }
 static inline u32 pool_index(const void *p) { return (u32)(((u64)p - POOL_VA) >> 12); }
+static inline void mark_hostmem_leaf(const void *slot) {
+    u32 idx = pool_index(slot);
+    u32 w = idx >> 6;
+    __atomic_fetch_or(&hostmem_leaf_bits[w], 1ULL << (idx & 63u), __ATOMIC_RELEASE);
+    __atomic_fetch_or(&hostmem_leaf_l1[w >> 6], 1ULL << (w & 63u), __ATOMIC_RELEASE);
+}
 // ram_size is the top of RAM: below it there can be holes, which belong to devices.
 static inline bool is_ram(u64 gpa) { return gpa < c->ram_size && (page_info[gpa >> 12] & PI_RAM); }
-static inline bool is_direct(u64 gpa) {
-    if (gpa < c->ram_size)
-        return (page_info[gpa >> 12] & PI_DIRECT) != 0;
+// Single atomic lookup for direct-mapped GPA -> Stage-2 IPA translation.
+// Never falls back to raw unmapped BAR4 GPA when a hostmem remap slot is cleared concurrently.
+static inline bool resolve_direct_ipa(u64 gpa, u64 *out_ipa, bool *out_is_hostmem) {
+    if (out_is_hostmem)
+        *out_is_hostmem = false;
+    if (gpa < c->ram_size) {
+        if ((page_info[gpa >> 12] & PI_DIRECT) != 0) {
+            if (out_ipa)
+                *out_ipa = gpa;
+            return true;
+        }
+        return false;
+    }
+    u64 hm_end = __atomic_load_n(&c0->hostmem_remap_end, __ATOMIC_ACQUIRE);
+    if (hm_end) {
+        u64 hm_base = __atomic_load_n(&c0->hostmem_remap_base, __ATOMIC_ACQUIRE);
+        if (gpa >= hm_base && gpa < hm_end) {
+            u64 off4k = (gpa - hm_base) >> 12;
+            if (off4k < HOSTMEM_REMAP_ENTRIES) {
+                u32 pfn = __atomic_load_n(&hostmem_remap[off4k], __ATOMIC_ACQUIRE);
+                if (pfn) {
+                    if (out_ipa)
+                        *out_ipa = ((u64)pfn << 12) | (gpa & 0xfffULL);
+                    if (out_is_hostmem)
+                        *out_is_hostmem = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
     for (u32 i = 0; i < 4; i++) {
         u64 end = __atomic_load_n(&c0->high_direct_end[i], __ATOMIC_ACQUIRE);
-        if (end && gpa >= c0->high_direct_base[i] && gpa < end)
+        if (end && gpa >= c0->high_direct_base[i] && gpa < end) {
+            if (out_ipa)
+                *out_ipa = gpa;
             return true;
+        }
     }
     return false;
+}
+static inline bool is_direct(u64 gpa) {
+    return resolve_direct_ipa(gpa, NULL, NULL);
 }
 
 
@@ -2248,8 +2296,71 @@ static void shadow_drop_all(void) {
                 zap_entry(r1, d1);
         }
     }
+    for (u32 g = 0; g < HOSTMEM_LEAF_L1_WORDS; g++) {
+        u64 l1 = hostmem_leaf_l1[g];
+        if (!l1)
+            continue;
+        hostmem_leaf_l1[g] = 0;
+        while (l1) {
+            u32 sub = (u32)__builtin_ctzll(l1);
+            l1 &= l1 - 1;
+            hostmem_leaf_bits[(g << 6) + sub] = 0;
+        }
+    }
     tlbi_all();
     reset_all_return_stacks();
+}
+
+// Targeted zap of ONLY shadow L0 PTEs pointing into the virtio-gpu hostmem bounce arena / BAR4 window.
+// Preserves all guest RAM shadow page tables, rmap tracking, and return stacks across all views.
+static void shadow_drop_hostmem(void) {
+    LOCK_REQUIRED();
+    u64 arena_end = __atomic_load_n(&c0->hostmem_arena_end, __ATOMIC_ACQUIRE);
+    u64 arena_base = arena_end ? __atomic_load_n(&c0->hostmem_arena_base, __ATOMIC_ACQUIRE) : 0;
+    u64 hm_end = __atomic_load_n(&c0->hostmem_remap_end, __ATOMIC_ACQUIRE);
+    u64 hm_base = hm_end ? __atomic_load_n(&c0->hostmem_remap_base, __ATOMIC_ACQUIRE) : 0;
+    bool zapped_any = false;
+    for (u32 g = 0; g < HOSTMEM_LEAF_L1_WORDS; g++) {
+        u64 l1 = hostmem_leaf_l1[g];
+        if (!l1)
+            continue;
+        hostmem_leaf_l1[g] = 0;
+        while (l1) {
+            u32 sub = (u32)__builtin_ctzll(l1);
+            l1 &= l1 - 1;
+            u32 w = (g << 6) + sub;
+            u64 bits = hostmem_leaf_bits[w];
+            if (!bits)
+                continue;
+            hostmem_leaf_bits[w] = 0;
+            while (bits) {
+                u32 bit = (u32)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                u32 idx = (w << 6) + bit;
+                if (idx >= pool_next)
+                    continue;
+                ShadowDesc *d = &desc[idx];
+                u64 *leaf = pool_page(idx);
+                if (d->level != 0 || !d->parent || !is_table_desc(*d->parent) ||
+                    (*d->parent & PTE_ADDR) != VA_TO_IPA((u64)leaf))
+                    continue;
+                for (u32 j = 0; j < 512; j++) {
+                    u64 v = leaf[j];
+                    if (!(v & 1))
+                        continue;
+                    u64 pa = v & PTE_ADDR;
+                    bool is_hm = (arena_end && pa >= arena_base && pa < arena_end) ||
+                                 (hm_end && pa >= hm_base && pa < hm_end);
+                    if (!is_hm)
+                        continue;
+                    leaf[j] = v & PTE_X_MARK;
+                    zapped_any = true;
+                }
+            }
+        }
+    }
+    if (zapped_any)
+        tlbi_all();
 }
 
 static void pool_reclaim(void) {
@@ -2858,22 +2969,35 @@ static u64 *shadow_install_slot(u64 va, u64 *slot, const Walk *w, bool want_writ
     if (!old && gpa < c->ram_size && !(c->hugepages_disabled & 2u) && !(pi & PI_DIRECT) && !(smp && me->tracked_new) &&
         try_install_cont_64k(w, va, slot, gpa, want_write))
         return slot;
-    u64 pte = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK);
+    u64 ipa = gpa;
+    bool is_hm = false;
+    if (!is_ram(gpa) && !resolve_direct_ipa(gpa, &ipa, &is_hm)) {
+        if (old & 1) {
+            if ((old & AP_RO) == AP_RW)
+                rmap_remove(old & PTE_ADDR, slot);
+            *slot = old & PTE_X_MARK;
+            tlbi_va(view_asid(desc[pool_index(slot)].view), va);
+        }
+        return NULL;
+    }
+    if (is_hm)
+        mark_hostmem_leaf(slot);
+    u64 pte = ipa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK);
     bool rmap_room = rmap_free != 0 || rmap_next + 4096 < RMAP_NODES;
     bool allow_write = w->write || (c->cpl == 0 && !(c->cr0 & (1ULL << 16)));
     bool writable = (want_write || rmap_room) && allow_write && w->dirty;
     if (writable && (pi & (PI_CODE | PI_PT)))
         writable = false;
     pte |= writable ? AP_RW : AP_RO;
-    if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != gpa))
+    if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != ipa))
         rmap_remove(old & PTE_ADDR, slot);
-    if ((old & 1) && (old & PTE_ADDR) != gpa) {
+    if ((old & 1) && (old & PTE_ADDR) != ipa) {
         // ARMv8 Break-Before-Make: changing a valid 4 KiB descriptor's output address
         // must break to invalid and broadcast TLBI before installing the new GPA.
         *slot = old & PTE_X_MARK;
         tlbi_va(view_asid(desc[pool_index(slot)].view), va);
     }
-    bool was_rw = (old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) == gpa;
+    bool was_rw = (old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) == ipa;
     *slot = pte;
     if (was_rw && !writable)
         tlbi_va(view_asid(desc[pool_index(slot)].view), va);
@@ -2925,8 +3049,12 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write) 
             if (j == idx || leaf[j])
                 continue;
             u64 gj = chunk_gpa + (u64)(j - base) * 4096;
-            if (!is_ram(gj) && !is_direct(gj))
+            u64 ipaj = gj;
+            bool is_hmj = false;
+            if (!is_ram(gj) && !resolve_direct_ipa(gj, &ipaj, &is_hmj))
                 continue;
+            if (is_hmj)
+                mark_hostmem_leaf(leaf);
             u8 pij = gj < ram_size ? __atomic_load_n(&page_info[gj >> 12], __ATOMIC_ACQUIRE) : 0;
             bool in8 = (j >= base8 && j < base8 + 8);
             bool rwj = in8 && can_rw && !(pij & (PI_CODE | PI_PT));
@@ -2936,7 +3064,7 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write) 
                 if (!rnode)
                     rwj = false;
             }
-            leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+            leaf[j] = ipaj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
             if (rnode) {
                 rmap_gpas[rmap_cnt] = gj;
                 rmap_js[rmap_cnt] = j;
@@ -2975,8 +3103,12 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write) 
             if (!in8 && allow_w)
                 continue; // never install AP_RO on writable outer pages (avoids dirty-upgrade storms)
             u64 gj = (u64)(ge & 0xfffff000u);
-            if (!is_ram(gj) && !is_direct(gj))
+            u64 ipaj = gj;
+            bool is_hmj = false;
+            if (!is_ram(gj) && !resolve_direct_ipa(gj, &ipaj, &is_hmj))
                 continue;
+            if (is_hmj)
+                mark_hostmem_leaf(leaf);
             u8 pij = gj < ram_size ? __atomic_load_n(&page_info[gj >> 12], __ATOMIC_ACQUIRE) : 0;
             bool rwj = in8 && allow_w && (ge & (u32)X_D) && rmap_room && !(pij & (PI_CODE | PI_PT));
             u32 rnode = 0;
@@ -2985,7 +3117,7 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write) 
                 if (!rnode)
                     rwj = false;
             }
-            leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+            leaf[j] = ipaj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
             if (rnode) {
                 rmap_gpas[rmap_cnt] = gj;
                 rmap_js[rmap_cnt] = j;
@@ -3025,8 +3157,12 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write) 
         if (!in8 && allow_w)
             continue; // never install AP_RO on writable outer pages (avoids dirty-upgrade storms)
         u64 gj = ge & X_ADDR;
-        if (!is_ram(gj) && !is_direct(gj))
+        u64 ipaj = gj;
+        bool is_hmj = false;
+        if (!is_ram(gj) && !resolve_direct_ipa(gj, &ipaj, &is_hmj))
             continue;
+        if (is_hmj)
+            mark_hostmem_leaf(leaf);
         u8 pij = gj < ram_size ? __atomic_load_n(&page_info[gj >> 12], __ATOMIC_ACQUIRE) : 0;
         bool rwj = in8 && allow_w && (ge & X_D) && rmap_room && !(pij & (PI_CODE | PI_PT));
         u32 rnode = 0;
@@ -3035,7 +3171,7 @@ static void shadow_prefill_neighbors(u64 *slot, const Walk *w, bool want_write) 
             if (!rnode)
                 rwj = false;
         }
-        leaf[j] = gj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
+        leaf[j] = ipaj | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (rwj ? AP_RW : AP_RO);
         if (rnode) {
             rmap_gpas[rmap_cnt] = gj;
             rmap_js[rmap_cnt] = j;
@@ -5804,7 +5940,18 @@ static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in
             rmap_node_free(rnode);
         did_cont = true;
     } else {
-        bool was_rw = (old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) == gpa;
+        u64 ipa = gpa;
+        bool is_hm = false;
+        if (!is_ram(gpa) && !resolve_direct_ipa(gpa, &ipa, &is_hm)) {
+            if (rnode)
+                rmap_node_free(rnode);
+            pt_locks_release_all();
+            mon_read_unlock();
+            return true; // concurrently unmapped; retry guest access
+        }
+        if (is_hm)
+            mark_hostmem_leaf(slot);
+        bool was_rw = (old & 1) && (old & AP_RO) == AP_RW && (old & PTE_ADDR) == ipa;
         if (need_rmap && !was_rw && !rnode) {
             rnode = rmap_node_alloc_try();
             if (!rnode) {
@@ -5813,10 +5960,10 @@ static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in
                 return false;
             }
         }
-        u64 pte = gpa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | (writable ? AP_RW : AP_RO);
-        if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != gpa))
+        u64 pte = ipa | PTE_VALID | PTE_AF | PTE_SH | PTE_NG | PTE_PXN | PTE_UXN | (old & PTE_X_MARK) | (writable ? AP_RW : AP_RO);
+        if ((old & 1) && (old & AP_RO) == AP_RW && (!writable || (old & PTE_ADDR) != ipa))
             rmap_remove(old & PTE_ADDR, slot);
-        if ((old & 1) && (old & PTE_ADDR) != gpa) {
+        if ((old & 1) && (old & PTE_ADDR) != ipa) {
             // ARMv8 Break-Before-Make on 4 KiB output-address change.
             *slot = old & PTE_X_MARK;
             tlbi_va(asid, far);
@@ -6733,7 +6880,8 @@ static void handle_data_abort(bool lower) {
         hostcall(HC_SMC);
         reset_all_return_stacks();
         u64 *smc_slot = shadow_install(v, far, &w, true);
-        tlbi_va(view_asid(c->view), is_block_desc(*smc_slot) ? (far & ~0x1fffffULL) : far);
+        if (smc_slot)
+            tlbi_va(view_asid(c->view), is_block_desc(*smc_slot) ? (far & ~0x1fffffULL) : far);
         if (smp)
             __atomic_store_n(&me->smc_held, gpa + 1, __ATOMIC_RELEASE);
         mon_unlock();
@@ -7039,6 +7187,10 @@ static void handle_data_abort(bool lower) {
                 }
                 me->tracked_new = false;
                 u64 *installed2 = shadow_install(v, far, &w, write);
+                if (!installed2) {
+                    mon_unlock();
+                    return;
+                }
                 if (me->tracked_new) {
                     u64 old = *installed2;
                     if (is_block_desc(old)) {
@@ -7120,6 +7272,10 @@ static void handle_data_abort(bool lower) {
             }
             me->tracked_new = false;
             installed = shadow_install(v, far, &w, write);
+            if (!installed) {
+                mon_unlock();
+                return;
+            }
             if (me->tracked_new) {
                 u64 old = *installed;
                 if (is_block_desc(old)) {
@@ -7141,6 +7297,10 @@ static void handle_data_abort(bool lower) {
         }
     } else {
         installed = shadow_install_slot(far, slot, &w, write);
+    }
+    if (!installed) {
+        mon_unlock();
+        return;
     }
     bool installed_is_2m = is_block_desc(*installed);
     bool installed_is_cont = !installed_is_2m && ((*installed & PTE_CONT) != 0);
@@ -7838,18 +7998,29 @@ again:
         }
     }
     step_off();
+    if (__atomic_load_n(&c->direct_flush, __ATOMIC_ACQUIRE)) {
+        mon_lock();
+        if (pt_step_slot)
+            shadow_write_finish();
+        u32 flush_flags = __atomic_exchange_n(&c->direct_flush, 0u, __ATOMIC_ACQ_REL);
+        u64 req_gen = __atomic_load_n(&c0->hostmem_flush_req_gen, __ATOMIC_ACQUIRE);
+        zap_why = KILL_DEVICE_MOVED;
+        if (flush_flags & DIRECT_FLUSH_ALL)
+            shadow_drop_all();
+        else if (flush_flags & DIRECT_FLUSH_HOSTMEM)
+            shadow_drop_hostmem();
+        if (req_gen) {
+            u64 done_gen = __atomic_load_n(&c0->hostmem_flush_done_gen, __ATOMIC_RELAXED);
+            if (req_gen > done_gen)
+                __atomic_store_n(&c0->hostmem_flush_done_gen, req_gen, __ATOMIC_RELEASE);
+        }
+        mon_unlock();
+    }
     if (pt_step_slot) {
         if (refresh_host_irq && !(c->hybrid && __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE)))
             sync_host_irq(false);
         step_on();
         return;
-    }
-    if (c->direct_flush) {
-        mon_lock();
-        c->direct_flush = 0;
-        zap_why = KILL_DEVICE_MOVED;
-        shadow_drop_all();
-        mon_unlock();
     }
     if (c->hybrid &&
         (__atomic_load_n(&c0->note_head, __ATOMIC_RELAXED) != __atomic_load_n(&c0->note_tail, __ATOMIC_RELAXED) ||
