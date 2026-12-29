@@ -42,8 +42,8 @@ Measured on `12 vCPU / 24 GiB RAM / 8 GiB VRAM` at `1920×1080` (except GTA V En
 
 | Title & Preset | Guest OS | API | Backend | Avg FPS / Score | 1% Low / 0.1% Low (FPS) | Notes & Comparison |
 |---|---|---|---|---:|---:|---|
-| **Unigine Superposition 1.1** (`1080p Medium`) | Win11 26H2 | DX11 | **DXMT Neptune** *(built-in)* | **`161.92–166.31 FPS`** *(PM)* | `121.68–123.68` / `18.47–19.61` | **+10.7% to +13.7%** vs VMPal x64 (`146.28 FPS`, `1%L 114.25`); spotless volumetric lighting & shadows |
-| **Unigine Superposition 1.1** (`1080p Medium`) | Win11 26H2 | DX11 | **Apple D3DMetal 4.0b4** | **`161.84–168.25 FPS`** *(PM)* | `122.51–125.14` / `18.86–19.24` | `0` dropped frames; `-27.5%` single-worker RSS after donor-heap fix |
+| **Unigine Superposition 1.1** (`1080p Medium`) | Win11 26H2 | DX11 | **DXMT Neptune** *(built-in)* | **`161.92–166.31 FPS`** *(PM)* | `121.68–123.68` / `18.47–19.61` | **+10.7% to +13.7%** vs VMPal x64 (`146.28 FPS`, `1%L 114.25`); note: pre-existing specular clipping & dark shadow contrast in some scenes under investigation |
+| **Unigine Superposition 1.1** (`1080p Medium`) | Win11 26H2 | DX11 | **Apple D3DMetal 4.0b4** | **`161.84–168.25 FPS`** *(PM)* | `122.51–125.14` / `18.86–19.24` | `0` dropped frames; `-27.5%` single-worker RSS after donor-heap fix *(visual caveat: Scenes 3–6 currently experience intermittent blackouts on D3DMetal 4.0b4 under investigation)* |
 | **GravityMark 1.89** (`1080p`, 200k asteroids, TAA) | Win11 26H2 | DX11 | **DXMT Neptune** *(built-in)* | **`10,890` / `65.2 FPS`** | `43.12` / `26.25` *(PM)* | Beats VMPal x64 DX11 (`9,600 / 57.5 FPS`, PM `52.66 FPS`, `0.1%L 4.45`); Win10 22H2: **`10,531` / `63.0 FPS`** |
 | **GravityMark 1.89** (`1080p`, 200k asteroids, TAA) | Win11 26H2 | **DX12** | **Apple D3DMetal 4.0b4** | **`33,302–34,260` / `199.4–205.1 FPS`**‡ | `38.92–40.73` *(PM flip)* | **~12.5× faster** than VMPal x64 DX12 (`2,655 / 15.9 FPS`) on identical 200k asteroid geometry |
 | **FFXIV: Dawntrail v1.1** (`1080p High Desktop`) | Win11 26H2 | DX11 | **DXMT Neptune** *(built-in)* | **`9,799` / `71.33 FPS`** | `32.37` / `17.26` *(PM)* | `(30000000)` DirectX error resolved across DXMT & D3DMetal |
@@ -57,6 +57,21 @@ Measured on `12 vCPU / 24 GiB RAM / 8 GiB VRAM` at `1920×1080` (except GTA V En
 | **Quake II Enhanced** *(live 3D attract demo)* | Win11 26H2 | DX11 | **DXMT Neptune** *(built-in)* | **`112.95 FPS`** *(PM)* | `54.77` / `26.73` | Visual smoke PASS (`12,572` frames, `0` dropped) |
 
 > ‡ **GravityMark DX12 Telemetry Note**: `gravitymark_times.txt` records `33,303–34,261` rendered frames over `167 s` (`199.4–205.1` native FPS), while PresentMon v2.6.1 ETW observes `~50.7–51.2` DWM `Composed: Flip` presentations/s (exact 4:1 ratio). Both numbers are disclosed transparently.
+
+### 1.2.1 Windows 11 Driver Mode Comparison: Microsoft-Signed (WHCP) vs. Custom (Test Mode)
+
+Measured on the same **Windows 11 26H2 x64** (`12 vCPU / 24 GiB RAM / 8 GiB VRAM`, AC power, clean performance mode) comparing the default **Microsoft-Signed (WHCP)** track (`viogpu3d.sys 100.6.101.58000`, `viofs.sys 100.103.104.30200`, UEFI Secure Boot **ON**, Test Mode **OFF**) against **Test Mode (Custom)** (`viogpu3d.sys 100.6.101.58234`, Test Mode **ON**):
+
+| Workload | Backend | Microsoft-Signed (WHCP, Secure Boot ON) | Test Mode (Custom) | Notes & Caveats |
+|---|---|---:|---:|---|
+| **GravityMark 1.89** (`1080p`, DX11) | **DXMT Neptune** | **`11,238` (`67.3 FPS`, 1%L `49.21`)** | **`11,048` (`66.1 FPS`, 1%L `42.17`)** | Near-parity after host sync-ctrl & targeted BAR4 shadow-zap optimizations |
+| **GravityMark 1.89** (`1080p`, DX11) | **Apple D3DMetal 4.0b4** | **`9,187` (`55.0 FPS`, 1%L `29.87`)** | **`8,986` (`53.8 FPS`, 1%L `29.27`)** | Near-parity across both tracks |
+| **GravityMark 1.89** (`1080p`, **DX12**) | **Apple D3DMetal 4.0b4** | **`34,247` (`205.1 FPS`, PM `51.44`)**‡ | `32,698–34,260` (`195.8–205.1 FPS`) | Full DX12 parity with Secure Boot ON |
+| **FFXIV: Dawntrail v1.1** (`1080p High`, DX11) | **DXMT Neptune** | `8,927` (`65.48 FPS`, 1%L `31.72`) | **`10,799` (`77.70 FPS`, 1%L `40.73`)** | Custom track is ~18–21% faster on CPU-heavy DX11 draw streams; 1-of-2 transient crash observed in upstream WHCP `neptune_umd.dll` (`58000`) |
+| **FFXIV: Dawntrail v1.1** (`1080p High`, DX11) | **Apple D3DMetal 4.0b4** | **`9,814` (`68.62 FPS`, 1%L `39.51`)** | — | Clean run (`0` crashes, `0` TDRs) |
+| **Shadow of the Tomb Raider** (`1080p High`, DX11, `TressFX=1`) | **DXMT Neptune** | **`44.5 FPS`** (`7,008` fr, 1%L `25.65`) | `44.5 FPS` (`1%L 24.29`) | Full PBR & TressFX hair restored on WHCP via Neptune boundary flag sanitization |
+| **FurMark 2.12** (`1080p`, `30 s`, Vulkan 1.4 / OpenGL 4.2) | **DXMT / D3DMetal** | VK **`1,512`** *(DXMT)* / **`1,855`** *(D3DM)* · GL 4.2 **`3,656`** (`121.87 FPS`, D3DM) | Supported natively | Hybrid user-mode Vulkan 1.4 & OpenGL 4.2 (`OpenGLOn12`) work with Secure Boot ON for standard Win32 apps; 32-bit `FurMark 1` GL works on DXMT (`38.90 FPS`) but hits an upstream WHCP `58000` x86 D3D12 FLS bug under D3DMetal |
+| **Conformance (`MTL_DEBUG_LAYER=1`)** | **DXMT Neptune** | `vag_dxtest` **18/18** x64 & **21/21** x86, **`0` Metal errs** | `vag_dxtest` **18/18** x64 & **21/21** x86, **`0` Metal errs** | Full conformance parity on both tracks |
 
 ---
 

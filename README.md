@@ -1,6 +1,6 @@
 # Virtual Aero Glass on Apple silicon
 
-Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native, and with **no Rosetta 2**. Enjoy real **Windows Vista & Windows 7 Aero Glass**, modern **3D games (DirectX 8–12, Vulkan 1.4, OpenGL)**, **one-click Windows installation**, **fast shared folders**, and **Windows 11 TPM 2.0** right out of the box.
+Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native, and with **no Rosetta 2**. Enjoy **Microsoft-signed Windows 11 drivers with UEFI Secure Boot and no Test Mode watermark**, real **Windows Vista & Windows 7 Aero Glass**, modern **3D games (DirectX 8–12, Vulkan 1.4, OpenGL)**, **one-click Windows installation**, **fast shared folders**, and **Windows 11 TPM 2.0** right out of the box.
 
 <p align="center">
   <a href="https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Aero Glass"></a>
@@ -8,12 +8,12 @@ Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native
 
 Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBuddy, Parallels Desktop, Microsoft, or Apple. Contributions are welcome!
 
-## Looking for an Alternative Without Windows Test Mode?
+## Related Apple Silicon Project
 
 > [!TIP]
-> Check out [**AotianNeo/VirtualIntelMacOnAppleSilicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon):
-> - **No Windows Test Signing Mode needed**: Virtual Aero Glass uses a custom test-signed graphics driver (which turns on Windows Test Mode). `AotianNeo`'s fork uses a standard signed driver route, avoiding the Test Mode watermark and certain anti-cheat blocks.
-> - **Major speed breakthroughs**: Many of the CPU and translator speedups in this project were inspired by `AotianNeo`'s pioneering work on Hybrid Hypervisor.
+> Also check out [**AotianNeo/VirtualIntelMacOnAppleSilicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon):
+> - **Major speed breakthroughs**: Many of the CPU and translator speedups in Virtual Aero Glass were inspired by `AotianNeo`'s pioneering work on Hybrid Hypervisor.
+> - **No Test Mode required on Windows 11**: Virtual Aero Glass now defaults to **Microsoft-signed (WHCP) drivers with UEFI Secure Boot enabled** on 64-bit Windows 11 — avoiding the Windows Test Mode watermark out of the box, with an optional switch to **Test Mode (Custom)** for maximum DirectX 11 throughput and full Windows XP–10 support. `AotianNeo`'s fork remains a great lightweight alternative focused exclusively on modern Windows.
 
 ## Showcase
 
@@ -40,33 +40,43 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 
 | Windows Version | 64-bit / 32-bit | What Works |
 |---|---|---|
-| **Windows 11** *(24H2 / 26H2)* | 64-bit | Built-in TPM 2.0 + UEFI + fast NVMe storage · DirectX 8–11, Vulkan 1.4, OpenGL 2.1 out of the box · **+ DirectX 12 & OpenGL 4.2** with optional Apple D3DMetal · Fast `Z:` shared folders |
-| **Windows 10** *(1507–22H2)* | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 out of the box · **+ DirectX 12 & OpenGL 4.2** on 22H2 with optional Apple D3DMetal · Fast `Z:` shared folders |
+| **Windows 11** *(24H2 / 26H2)* | 64-bit | **Microsoft-signed (WHCP) drivers + UEFI Secure Boot + no Test Mode watermark by default** · Built-in TPM 2.0 + fast NVMe storage · DirectX 8–11, Vulkan 1.4, OpenGL out of the box · **+ DirectX 12 & OpenGL 4.2** with optional Apple D3DMetal · Fast WHQL `Z:` shared folders · Optional switch to Custom (Test Mode) for peak DirectX 11 speed |
+| **Windows 10** *(1507–22H2)* | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 out of the box · **+ DirectX 12 & OpenGL 4.2** on 22H2 with optional Apple D3DMetal · Fast `Z:` shared folders *(uses Custom Test Mode drivers)* |
 | **Windows 8 / 8.1** | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Crisp Retina scaling · Fast `Z:` shared folders |
 | **Windows 7 SP1** | 64-bit & 32-bit | **Real Aero Glass** (no hacks, Windows Experience Index **7.9**) · DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Fast `Z:` shared folders · Optional modern HTTPS fix |
 | **Windows Vista SP2** | 64-bit & 32-bit | **Real Aero Glass** (WinSAT **5.9**) · DirectX 8–10 (+ DirectX 11 with Microsoft Platform Update) · `Z:` shared folders · Audio out of the box |
 | **Windows XP SP3** | 32-bit | 2D display acceleration · Hands-free Express Install · `Z:` shared folders |
 
-## How 3D Graphics Work
+## How 3D Graphics & Driver Modes Work
 
-Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate pieces so you get hardware 3D right after install — with an optional upgrade if you want DirectX 12 games:
+Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate pieces so you get hardware 3D right after install — with two selectable **DirectX backends** and (on 64-bit Windows 11) two selectable **driver modes**:
 
-| DirectX Setting (in VM Settings) | DirectX | Vulkan *(always built-in)* | OpenGL *(Mesa Gallium WGL)* | macOS Required |
+### DirectX Backend (Works in Both Driver Modes)
+
+| DirectX Backend (in VM Settings) | DirectX | Vulkan *(always built-in)* | OpenGL *(Mesa Gallium WGL)* | macOS Required |
 |---|---|---|---|---|
 | **Built-in DXMT** *(default)* | **DirectX 8, 9, 10, 11** (Vista–Win11) | **Vulkan 1.4** via LunarG KosmicKrisp *(no MoltenVK)* | **OpenGL 2.1** via hardware Zink over Vulkan *(software fallback: 3.3)* | macOS 26 or 27 |
 | **Optional Apple D3DMetal 4.0 beta 4+** *(bring your own)* | **DirectX 8–11 + DirectX 12** (Win10 22H2 & Win11) | **Vulkan 1.4** via LunarG KosmicKrisp | **OpenGL 4.2** via `OpenGLOn12` (runs on top of DirectX 12) | macOS 27+ |
 
+### Windows Driver Mode (Windows 11 64-bit, Build 22000+)
+
+| Driver Mode (Settings → Graphics) | Windows Versions | UEFI Secure Boot & Test Mode | 3D API Coverage & Trade-offs |
+|---|---|---|---|
+| **Microsoft-Signed (WHCP)** *(default on new Win11 VMs)* | Windows 11 64-bit (`build 22000+`) | **UEFI Secure Boot ON**, **Test Mode OFF** (no desktop watermark) | Unmodified Microsoft-signed `viogpu3d.sys` & `viofs.sys` for DirectX 10–12 + hybrid user-mode DirectX 9, Vulkan 1.4, and OpenGL for standard Win32 apps. Strictly sandboxed (CIG) or UWP apps use Microsoft-signed DirectX 10–12 only (and may fall back to GDI OpenGL 1.1). Heavy DirectX 11 games can run slightly slower than in Custom mode; 32-bit OpenGL-on-D3D12 apps require built-in DXMT or Custom mode. |
+| **Test Mode (Custom)** | Windows XP–11 (64-bit & 32-bit) | Secure Boot OFF, Windows Test Mode ON (desktop watermark) | Full multi-OS WDDM 1.0–2.2 & Aero Glass (Vista/Win7), maximum DirectX 11 throughput, and full Win32/UWP DirectX 8–12, Vulkan 1.4, and OpenGL support. |
+
 ## Quick Start (3 Easy Steps)
 
 1. **Download & install** `VirtualAeroGlass.dmg` (or `.zip`) from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases).
-2. **Drop in any Windows ISO** (XP SP3 through Windows 11 26H2): the app recognizes your Windows version automatically, lets you pick a username and disk size, and installs Windows hands-free with a live preview (you can click **Take Over** anytime if you want manual control).
+2. **Drop in any Windows ISO** (XP SP3 through Windows 11 26H2): the app recognizes your Windows version automatically, lets you pick a username and disk size, enables **Microsoft-signed drivers + UEFI Secure Boot** automatically for Windows 11, and installs Windows hands-free with a live preview (click **Take Over** anytime for manual control).
 3. **Wait for the desktop**: drivers, shared folders (`Z:`), clipboard sync, and Aero Glass (on Vista/Win7) are installed automatically — no manual driver hunting required.
-   - *Already have a VM?* Click **Actions → Install Guest Tools…** and run **`Setup.exe`** on the CD drive.
+   - *Already have a VM?* Click **Actions → Install Guest Tools…** and run **`Setup.exe`** on the CD drive. On Windows 11, you can switch between **Microsoft-Signed** and **Test Mode (Custom)** anytime in **Settings → Graphics → Driver Mode** (and toggle **UEFI Secure Boot** under **Settings → Security** once Microsoft-Signed drivers are active).
    - *Want DirectX 12 & OpenGL 4.2 on Windows 10/11?* On macOS 27+, open **Virtual Aero Glass → D3DMetal Setup…** to select your own copy of Apple's `D3DMetal.framework` (4.0 beta 4+), then switch **Settings → Graphics → DirectX Backend** to **Apple D3DMetal**.
    - *Need modern websites on Vista or Windows 7?* Turn on **Settings → Hardware → Network → Enable modern HTTPS**.
 
 ## Highlights
 
+- **No Test Mode Watermark on Windows 11**: New 64-bit Windows 11 VMs boot with **UEFI Secure Boot** and **Microsoft-signed (WHCP) graphics and VirtIO-FS drivers** by default, while keeping hardware DirectX 8–12, Vulkan 1.4, and OpenGL available for standard Win32 apps — and allowing one-click switching to Custom Test Mode whenever you want peak DirectX 11 performance.
 - **Hands-Free Windows Setup**: Works from Windows XP SP3 all the way to Windows 11 26H2, including optional automatic downloads of official Microsoft updates for Vista and Windows 7 (saved locally on your Mac, never bundled).
 - **Smooth Display & Gaming Feel**: ProMotion up to 144 Hz, sharp Retina scaling, automatic window resizing, 3D mouse lock (`⌘⇧M`), 5-button mouse support, and a pinnable **FPS / Performance HUD** (`⌘⌥P`).
 - **Fast Native Speed**: Translates modern x86/x64 Windows instructions directly to Apple silicon ARM64 (no Rosetta 2), supports up to 64 virtual CPU cores and 512 GB RAM, and uses fast NVMe disks on Windows 10/11.
@@ -85,6 +95,10 @@ Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate p
 ### Which Macs and macOS versions are supported?
 
 Any **Apple silicon Mac** (M1 / M2 / M3 / M4 series) running **macOS 26 Tahoe** or **macOS 27 Golden Gate**. Built-in DirectX 8–11, Vulkan 1.4, and OpenGL work on both macOS 26 and macOS 27. Optional **Apple D3DMetal 4.0 beta 4+** (for DirectX 12 and OpenGL 4.2) requires **macOS 27** or newer.
+
+### Does Windows 11 require Windows Test Mode?
+
+No. New 64-bit **Windows 11** (`build 22000+`) VMs default to **Microsoft-Signed (WHCP)** graphics (`viogpu3d.sys`) and shared-folder (`viofs.sys`) drivers with **UEFI Secure Boot enabled** and **Test Mode disabled** (no desktop watermark). Both built-in **DXMT** and optional **Apple D3DMetal 4.0 beta 4+** work in Microsoft-Signed mode, alongside hybrid user-mode DirectX 9, Vulkan 1.4, and OpenGL support for standard Win32 apps. You can switch an existing Windows 11 VM between **Microsoft-Signed** and **Test Mode (Custom)** anytime in **Settings → Graphics → Driver Mode**. Windows XP through Windows 10 (and 32-bit guests) continue to use the Custom multi-OS driver track.
 
 ### How fast is it?
 
@@ -111,7 +125,7 @@ Virtual Aero Glass is licensed under the [MIT License](LICENSE). It builds on up
 - [KosmicKrisp](https://github.com/LunarG/KosmicKrisp) (LunarG Vulkan SDK `1.4.370.0`, MIT, [`Mesa-LICENSE.txt`](Source/vendor/licenses/Mesa-LICENSE.txt)) provides native macOS Metal Vulkan 1.4 (`libvulkan_kosmickrisp.dylib`) for host Venus without MoltenVK.
 - [Khronos Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) & [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) (`1.4.370.0`, Apache-2.0) provide the guest `vulkan-1.dll` loader bundled in `VirtualAeroGlassTools.iso`.
 - [d3dmetal-native](https://github.com/utmapp/d3dmetal-native) (MIT, Copyright Turing Software LLC / UTM) provides the open-source pure-`arm64` bridge shim (`libd3dmetal-native.dylib`) for the optional Apple D3DMetal backend.
-- [viogpu-wddm](https://github.com/utmapp/viogpu-wddm) (BSD-3-Clause, Red Hat) and [Mesa](https://github.com/utmapp/mesa) (`neptune` / `triton` / `venus` / `OpenGLOn12` / `zink` / `softpipe`, MIT) power the multi-OS Windows WDDM, Vulkan 1.4, and tiered OpenGL drivers.
+- [viogpu-wddm](https://github.com/utmapp/viogpu-wddm) (BSD-2-Clause / BSD-3-Clause, Red Hat / Turing Software LLC, including Microsoft WHCP-signed `v0.6` Windows 11 binaries) and [Mesa](https://github.com/utmapp/mesa) (`neptune` / `triton` / `venus` / `OpenGLOn12` / `zink` / `softpipe`, MIT) power the multi-OS Windows WDDM, Vulkan 1.4, and tiered OpenGL drivers.
 - [swtpm](https://github.com/stefanberger/swtpm) (`v0.10.2`, BSD-3-Clause) and [libtpms](https://github.com/stefanberger/libtpms) (`v0.10.3`, BSD-3-Clause) provide local out-of-process vTPM 2.0 emulation for Windows 11.
 - [ANGLE](https://chromium.googlesource.com/angle/angle) (BSD-3-Clause) and [libepoxy](https://github.com/anholt/libepoxy) (MIT, [utmapp forks](https://github.com/utmapp)) provide host OpenGL ES / EGL interop for `virglrenderer`.
 - [EDK II](https://github.com/tianocore/edk2) (BSD-2-Clause-Patent) provides UEFI OVMF firmware alongside SeaBIOS.

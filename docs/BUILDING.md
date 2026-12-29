@@ -2,7 +2,7 @@
 
 This guide covers building the complete **Virtual Aero Glass** stack from source:
 
-1. **Multi-OS Windows Guest Drivers & Guest Agent** (Vista SP2 x64/x86 WDDM 1.0, Win7 SP1 x64/x86 WDDM 1.1, Win8/8.1 x64/x86 WDDM 1.2/1.3, Win10/11 x64/x86 WDDM 2.2, WinXP SP3 x86 XDDM 2D `vagvbe.sys`, VirtIO-FS `viofs.sys` + `virtiofs.exe` + official WinFsp v2.2 MSI, Mesa Venus Vulkan 1.4 ICD, Khronos `vulkan-1.dll`, Gallium WGL tiered OpenGL ICD, plus `vag-agent.exe`, `vag-agent-x86.exe`, and `Setup.exe`) on Windows.
+1. **Multi-OS Windows Guest Drivers & Guest Agent** (Microsoft WHCP-signed Windows 11 x64 `viogpu3d.sys` & WHQL-signed `viofs.sys` for Secure Boot mode without Test Mode; plus custom-built Vista SP2 x64/x86 WDDM 1.0, Win7 SP1 x64/x86 WDDM 1.1, Win8/8.1 x64/x86 WDDM 1.2/1.3, Win10/11 x64/x86 WDDM 2.2, WinXP SP3 x86 XDDM 2D `vagvbe.sys`, VirtIO-FS `viofs.sys` + `virtiofs.exe` + official WinFsp v2.2 MSI, Mesa Venus Vulkan 1.4 ICD, Khronos `vulkan-1.dll`, Gallium WGL tiered OpenGL ICD, plus `vag-agent.exe`, `vag-agent-x86.exe`, and `Setup.exe`).
 2. **macOS Host Runtime** (`ANGLE`, `libepoxy`, `DXMT Neptune`, `d3dmetal-native`, `KosmicKrisp`, `virglrenderer` with Neptune + Venus, `libtpms` + `swtpm` vTPM 2.0, `Zydis`, `HybridHypervisor`, `QEMU`, verified `OVMF` firmware) on Apple silicon.
 3. **Self-Contained `Virtual Aero Glass.app` + `VirtualAeroGlass.dmg` / `.zip` + `VirtualAeroGlassTools.iso`** release bundle.
 
@@ -23,11 +23,13 @@ All external GPU, vTPM, Vulkan, VirtIO-FS, and Windows driver components are pin
 | **d3dmetal-native** | [utmapp/d3dmetal-native](https://github.com/utmapp/d3dmetal-native) | [f799d73b73c](https://github.com/utmapp/d3dmetal-native/commit/f799d73b73c3617b0dc400c06a8aafb325d351c8) | `main` | MIT | [`d3dmetal-native-arm64-d3dm4.patch`](../Source/vendor/patches/d3dmetal-native-arm64-d3dm4.patch) |
 | **virglrenderer** | [utmapp/virglrenderer](https://github.com/utmapp/virglrenderer) | [dd0652b13e5](https://github.com/utmapp/virglrenderer/commit/dd0652b13e589c4c124ea79123a3adcd85173f4f) | `macos-next` | MIT | [`virglrenderer-metal-shared-shm.patch`](../Source/vendor/patches/virglrenderer-metal-shared-shm.patch) |
 | **KosmicKrisp** | [LunarG/KosmicKrisp](https://github.com/LunarG/KosmicKrisp) *(LunarG Vulkan SDK `1.4.370.0`)* | [adad2398e99](https://github.com/LunarG/KosmicKrisp/commit/adad2398e9916187715a8e79e698ad8d1da69eb6) | SDK `1.4.370.0` | MIT | Bundled `libvulkan_kosmickrisp.dylib` (SHA-256 verified) + [`Mesa-LICENSE.txt`](../Source/vendor/licenses/Mesa-LICENSE.txt) |
-| **WDDM KMD** | [utmapp/viogpu-wddm](https://github.com/utmapp/viogpu-wddm) | [d25bb08c4a9](https://github.com/utmapp/viogpu-wddm/commit/d25bb08c4a9cfb034f4db9ea9e2982a8be02e86b) | `neptune` | BSD-3-Clause | [`viogpu-wddm-win7-wddm11.patch`](../Source/vendor/patches/viogpu-wddm-win7-wddm11.patch) |
+| **WDDM KMD (Custom)** | [utmapp/viogpu-wddm](https://github.com/utmapp/viogpu-wddm) | [d25bb08c4a9](https://github.com/utmapp/viogpu-wddm/commit/d25bb08c4a9cfb034f4db9ea9e2982a8be02e86b) | `neptune` | BSD-3-Clause | [`viogpu-wddm-win7-wddm11.patch`](../Source/vendor/patches/viogpu-wddm-win7-wddm11.patch) |
+| **WDDM KMD/UMD (WHCP Signed, Win11 x64)** | [utmapp/viogpu-wddm](https://github.com/utmapp/viogpu-wddm/releases/tag/v0.6) | `100.6.101.58000` | `v0.6` | BSD-2-Clause / MIT | Unmodified Microsoft WHCP-signed `viogpu3d-x64-signed.zip` (archive + per-file SHA-256 & `--whcp` catalog verified via `fetch-signed-drivers.py`) |
 | **Mesa (Triton / Venus / Gallium WGL)** | [utmapp/mesa](https://github.com/utmapp/mesa) | [68b837cda82](https://github.com/utmapp/mesa/commit/68b837cda82b83e4778f60dc40b471b0545ea9c3) | `neptune` | MIT | [`mesa-triton-win7-ddi.patch`](../Source/vendor/patches/mesa-triton-win7-ddi.patch) |
 | **Vulkan-Headers** | [KhronosGroup/Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | [ca4ece43971](https://github.com/KhronosGroup/Vulkan-Headers/commit/ca4ece43971296ea761ab4d80425b2bdc142db71) | `vulkan-sdk-1.4.370.0` | Apache-2.0 | — |
 | **Vulkan-Loader** | [KhronosGroup/Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) | [664d675319b](https://github.com/KhronosGroup/Vulkan-Loader/commit/664d675319b3b59671709f9af46563ac65a51e6b) | `vulkan-sdk-1.4.370.0` | Apache-2.0 | Built into guest `vulkan-1.dll` (x64 & x86) |
-| **virtio-win (`viofs`)** | [virtio-win/kvm-guest-drivers-windows](https://github.com/virtio-win/kvm-guest-drivers-windows) | [df5e16eb708](https://github.com/virtio-win/kvm-guest-drivers-windows/commit/df5e16eb708f1424824d147de2f79a59490abaeb) | `master` | BSD-3-Clause | [`kvm-guest-drivers-viofs-win7.patch`](../Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch) |
+| **virtio-win (`viofs`, Custom)** | [virtio-win/kvm-guest-drivers-windows](https://github.com/virtio-win/kvm-guest-drivers-windows) | [df5e16eb708](https://github.com/virtio-win/kvm-guest-drivers-windows/commit/df5e16eb708f1424824d147de2f79a59490abaeb) | `master` | BSD-3-Clause | [`kvm-guest-drivers-viofs-win7.patch`](../Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch) |
+| **virtio-win (`viofs`, WHQL Signed, Win11 x64)** | [virtio-win `0.1.302-1`](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/) | `100.103.104.30200` | `0.1.302-1` | BSD-3-Clause | Unmodified Microsoft WHQL-signed `viofs/w11/amd64` (per-file SHA-256 & `--whcp` catalog verified via `fetch-signed-drivers.py`) |
 | **WinFsp** | [winfsp/winfsp](https://github.com/winfsp/winfsp) | `v2.2.26323` | `v2.2` | GPL-3.0 + FLOSS Exception | Official signed `winfsp-2.2.26323.msi` (SHA-256 verified) |
 | **Zydis** | [zyantific/zydis](https://github.com/zyantific/zydis) | [a2278f1d254](https://github.com/zyantific/zydis/commit/a2278f1d254e492f6a6b39f6cb5d1f5d515659dc) | `v4.1.1` | MIT | — |
 | **libtpms** | [stefanberger/libtpms](https://github.com/stefanberger/libtpms) | [e09759c53e2](https://github.com/stefanberger/libtpms/commit/e09759c53e2184f5a4865f21aa03ef7036e29bbb) | `v0.10.3` | BSD-3-Clause | Statically linked into out-of-process `swtpm` |
@@ -124,19 +126,39 @@ python3 Source/scripts/build-host-runtime.py --component vtpm --skip-fetch
 python3 Source/scripts/build-host-runtime.py --component qemu --skip-fetch
 ```
 
-### 3.2 Build `VirtualAeroGlassTools.iso`
-Copy the Windows build output directory (`build-manifest.json`, all `pkg*`, `xp-x86`, `viofs-*`, `virtiofs`, `redist`, `vulkan-loader`, and `agent/` directories) into `Source/Build/Win7-Drivers/` (if built on a separate Windows machine), then run [`Source/scripts/build-win7-guest-tools-iso.py`](../Source/scripts/build-win7-guest-tools-iso.py) with `--build-manifest` (identical to CI):
+### 3.2 Fetch & Verify Microsoft-Signed (WHCP) Windows 11 Drivers
+Before building a dual-track `VirtualAeroGlassTools.iso` that supports UEFI Secure Boot and Test-Mode-free Windows 11 64-bit (`build 22000+`), run [`Source/scripts/fetch-signed-drivers.py`](../Source/scripts/fetch-signed-drivers.py) to fetch, verify, and atomically stage the pinned WHCP packages from [`Source/vendor/upstream-sources.json`](../Source/vendor/upstream-sources.json):
+
+```bash
+python3 Source/scripts/fetch-signed-drivers.py \
+  --out-dir Source/Build/Signed-Drivers \
+  --cache-dir Source/Build/Signed-Drivers-Cache
+```
+
+What this script verifies fail-closed before staging `wddm-signed-x64/`, `viofs-signed-x64/`, and `virtio-win_license.txt`:
+1. Downloads the pinned `viogpu3d-x64-signed.zip` (`100.6.101.58000`) and `virtio-win-0.1.302.iso` (`100.103.104.30200`) archives (or accepts local files via `--viogpu3d-archive` and `--viofs-archive` for offline builds).
+2. Verifies the pinned `archive_sha256` (when present) and **every individual file's SHA-256** against `Source/vendor/upstream-sources.json`.
+3. Runs `win7_cert_validation.py --whcp` against both `viogpu3d.cat` and `viofs.cat` (confirming authentic Microsoft WHCP catalog chains) and `win7_pe_validation.py` against all extracted binaries.
+4. Atomically stages the verified directories into `--out-dir`. You can re-verify an already-staged directory offline anytime with:
+   ```bash
+   python3 Source/scripts/fetch-signed-drivers.py --out-dir Source/Build/Signed-Drivers --verify-only
+   ```
+
+### 3.3 Build Dual-Track `VirtualAeroGlassTools.iso`
+Copy the Windows build output directory (`build-manifest.json`, all `pkg*`, `xp-x86`, `viofs-*`, `virtiofs`, `redist`, `vulkan-loader`, and `agent/` directories) into `Source/Build/Win7-Drivers/` (if built on a separate Windows machine), then run [`Source/scripts/build-win7-guest-tools-iso.py`](../Source/scripts/build-win7-guest-tools-iso.py) with `--build-manifest` and the verified WHCP directories:
 
 ```bash
 python3 Source/scripts/build-win7-guest-tools-iso.py \
   --build-manifest Source/Build/Win7-Drivers/build-manifest.json \
+  --drivers-signed-x64 Source/Build/Signed-Drivers/wddm-signed-x64 \
+  --drivers-viofs-signed-x64 Source/Build/Signed-Drivers/viofs-signed-x64 \
   --version-json-out Source/Build/Win7-Drivers/VirtualAeroGlassTools.version.json \
   --output Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso
 ```
 
-The script automatically validates the X.509 certificate chain embedded across all staged `.cat` files via [`win7_cert_validation.py`](../Source/scripts/win7_cert_validation.py) (failing closed on malformed `CA:TRUE` leaf certs or signer mismatch across tracks), validates every staged Windows PE binary (`.dll`, `.exe`, `.sys`) against Windows 7 SP1 import/export/architecture rules via [`win7_pe_validation.py`](../Source/scripts/win7_pe_validation.py), stages the public driver certificate(s), bundles `Setup.exe`, `InstallTools.bat`, `InstallTLSFix.bat`, Khronos `vulkan-1.dll`, unmodified WinFsp v2.2 MSI, and trusted Root CA certificates (`certs/root_*.cer`, sourced from `--root-certs` or macOS `/etc/ssl/cert.pem`), and writes `GuestToolsVersion.json` metadata.
+The script automatically validates the X.509 certificate chain embedded across all Custom `.cat` files via [`win7_cert_validation.py`](../Source/scripts/win7_cert_validation.py) (failing closed on malformed `CA:TRUE` leaf certs or signer mismatch across tracks), validates the WHCP catalogs via `--whcp` and pinned SHA-256 digests against `Source/vendor/upstream-sources.json`, validates every staged Windows PE binary (`.dll`, `.exe`, `.sys`) via [`win7_pe_validation.py`](../Source/scripts/win7_pe_validation.py), stages the public driver certificate(s), bundles `Setup.exe`, `InstallTools.bat`, `InstallTLSFix.bat`, Khronos `vulkan-1.dll`, unmodified WinFsp v2.2 MSI, and trusted Root CA certificates (`certs/root_*.cer`, sourced from `--root-certs` or macOS `/etc/ssl/cert.pem`), and writes `GuestToolsVersion.json` (schema v2) recording both the `custom` and `signed` driver tracks.
 
-### 3.3 Build & Package `Virtual Aero Glass.app`
+### 3.4 Build & Package `Virtual Aero Glass.app`
 ```bash
 python3 Source/scripts/build-app --fresh-release \
   --guest-tools-iso Source/Build/Win7-Drivers/VirtualAeroGlassTools.iso \
@@ -153,7 +175,7 @@ python3 Source/scripts/build-app --configuration Release \
 
 `package-vag-runtime.py` relocates all Homebrew/local dylibs into `Contents/Resources/Runtime/lib/`, bundles only open-source runtime libraries (`libdxmt-native.dylib`, MIT `libd3dmetal-native.dylib`, `libvulkan_kosmickrisp.dylib`, `libvirglrenderer.1.dylib`, ANGLE, libepoxy, out-of-process `libexec/swtpm`), verifies bundled UEFI `OVMF_CODE.fd` + `OVMF_VARS.fd` against `BuildReceipt.plist` SHA-256 checksums (fail-closed), enforces a hard portability & compliance check rejecting any external `/opt/homebrew` / `/Users/` references, MoltenVK, or proprietary Apple `D3DMetal.framework` binaries, signs nested helpers and binaries inside-out (with `com.apple.security.hypervisor` + `com.apple.security.cs.allow-jit` entitlements on `qemu-system-x86_64`), and runs a clean-environment smoke check.
 
-### 3.4 Run Automated Host Tests (CI Parity)
+### 3.5 Run Automated Host Tests (CI Parity)
 After building the host runtime, run the same host unit, localization, and configuration test suites executed by GitHub Actions:
 
 ```bash
