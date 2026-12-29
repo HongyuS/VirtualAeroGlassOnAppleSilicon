@@ -32,16 +32,20 @@ index d3d1b66..0c28724 100644
      return addr;
  }
 diff --git a/common/helper.h b/common/helper.h
-index 53ffe3b..7d63f1f 100644
+index 53ffe3b..4e0bb68 100644
 --- a/common/helper.h
 +++ b/common/helper.h
-@@ -68,6 +68,65 @@ extern "C"
+@@ -68,6 +68,72 @@ extern "C"
  #include "trace.h"
  }
  
 +#include <intrin.h>
++// Gate synchronous COM1 (0x3F8) PIO trace writes to legacy WDDM 1.x bringup
++// builds (Vista/Win7/Win8) or explicit VIOGPU_ENABLE_COMLOG opt-in so modern
++// WDDM 2.x release builds incur zero serial-port PIO VM exits at runtime.
 +static inline void VioGpuComLog(const char *fmt, ...)
 +{
++#if defined(VIOGPU_VISTA) || defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8) || defined(VIOGPU_ENABLE_COMLOG)
 +    char buf[256];
 +    va_list ap;
 +    va_start(ap, fmt);
@@ -57,6 +61,9 @@ index 53ffe3b..7d63f1f 100644
 +            __outbyte(0x3F8, '\r');
 +        __outbyte(0x3F8, (unsigned char)buf[i]);
 +    }
++#else
++    UNREFERENCED_PARAMETER(fmt);
++#endif
 +}
 +
 +#if defined(VIOGPU_VISTA) || defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8)
