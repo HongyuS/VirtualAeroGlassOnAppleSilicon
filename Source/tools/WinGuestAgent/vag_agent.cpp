@@ -18,6 +18,7 @@
 #include <wincrypt.h>
 #include <sddl.h>
 #include <aclapi.h>
+#include <setupapi.h>
 #include <tlhelp32.h>
 #include <ntsecapi.h>
 #include <taskschd.h>
@@ -477,7 +478,7 @@ std::string CurrentMountedDrive() {
     return CurrentWebDavDrive();
 }
 
-static constexpr const char* kAgentVersion = "2.2";
+static constexpr const char* kAgentVersion = "2.3";
 
 // ---------------- DPI (U14), Mouse Accel & TLS 1.2 (U15) helpers ----------------
 
@@ -629,6 +630,17 @@ int ReadSmbiosDesiredMouseAccel() {
     if (valStr == "0") return 0;
     if (valStr == "1") return 1;
     return -1;
+}
+
+// Returns "signed", "custom", or "" when absent/unrecognized in SMBIOS Type 11.
+std::string ReadSmbiosDesiredDriverTrack() {
+    std::string valStr;
+    if (!ReadSmbiosOemStringValue("VAG_DRIVER_TRACK=", valStr)) return "";
+    for (char& c : valStr) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (valStr == "signed" || valStr == "custom") return valStr;
+    return "";
 }
 
 bool ApplyGuestMouseAccel(bool enableAccel) {
@@ -805,6 +817,10 @@ VOID WINAPI DpiServiceCtrlHandler(DWORD ctrlCode) {
     }
 }
 
+bool EnsureSignedTrackD3D9UmdRegistered(bool restartAdapterIfChanged,
+                                        bool& outAdapterRestartNeedsReboot,
+                                        std::wstring* optLog = nullptr);
+
 VOID WINAPI DpiServiceMain(DWORD, LPWSTR*) {
     g_dpiServiceStatusHandle = RegisterServiceCtrlHandlerW(L"VAGPreLogonDPI", DpiServiceCtrlHandler);
     if (!g_dpiServiceStatusHandle) return;
@@ -815,6 +831,11 @@ VOID WINAPI DpiServiceMain(DWORD, LPWSTR*) {
     SetServiceStatus(g_dpiServiceStatusHandle, &st);
 
     ApplyPreLogonDpiFromSmbios();
+    // Self-heal slot-0 D3D9 UMD registry registration at early boot without triggering a live
+    // DICS_PROPCHANGE display adapter restart mid-boot (dxgkrnl reads the registry on adapter start
+    // or next reboot; live refreshes happen only during explicit Setup / track-switch).
+    bool umdBootNeedsReboot = false;
+    EnsureSignedTrackD3D9UmdRegistered(/*restartAdapterIfChanged=*/false, umdBootNeedsReboot, nullptr);
 
     st.dwCurrentState = SERVICE_STOPPED;
     st.dwControlsAccepted = 0;
@@ -1001,6 +1022,10 @@ VOID WINAPI AgentServiceMain(DWORD, LPWSTR*) {
     SHCreateDirectoryExW(nullptr, dataDir.c_str(), nullptr);
     ApplyWellKnownProgramDataAcl(dataDir);
     ApplyPreLogonDpiFromSmbios();
+    {
+        bool umdBootNeedsReboot = false;
+        EnsureSignedTrackD3D9UmdRegistered(/*restartAdapterIfChanged=*/false, umdBootNeedsReboot, nullptr);
+    }
 
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     WSADATA wsa = {};
@@ -2299,6 +2324,10 @@ void AppendExpressStatusJsonFields(std::string& j, const ExpressProgressSnapshot
 }
 
 std::string ReadInstalledDisplayDriverVersion();
+bool IsUefiSecureBootEnabled();
+bool IsTestSigningActiveOnCurrentBoot();
+std::string ClassifyInstalledDisplayDriverTrack(const std::string& drvVer);
+void ReadInstalledVioFsDriverTelemetry(std::string& outVer, std::string& outTrack);
 
 std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     auto ips = CollectGuestIPv4s();
@@ -2307,6 +2336,12 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     int dpi = ReadGuestDpi();
     int activeDpi = ReadActiveSessionDpi();
     std::string drvVer = ReadInstalledDisplayDriverVersion();
+    std::string drvTrack = ClassifyInstalledDisplayDriverTrack(drvVer);
+    std::string viofsDrvVer, viofsDrvTrack;
+    ReadInstalledVioFsDriverTelemetry(viofsDrvVer, viofsDrvTrack);
+    bool testSignActive = IsTestSigningActiveOnCurrentBoot();
+    bool secureBootActive = IsUefiSecureBootEnabled();
+    std::string desiredTrack = ReadSmbiosDesiredDriverTrack();
     WindowsNTVersion nt = GetWindowsNTVersion();
     bool isVistaPlus = HasVistaKernel(nt);
     bool tls12 = isVistaPlus ? IsTls12Enabled() : false;
@@ -2355,7 +2390,8 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     for (const auto& ip : ips) { sig += ip; sig.push_back(','); }
     sig += "|" + std::to_string(w) + "x" + std::to_string(h) + "|" + drive +
            "|" + std::to_string(dpi) + "/" + std::to_string(activeDpi) +
-           "|" + drvVer +
+           "|" + drvVer + "/" + drvTrack + "|" + viofsDrvVer + "/" + viofsDrvTrack +
+           "|" + (testSignActive ? "1" : "0") + (secureBootActive ? "1" : "0") + "/" + desiredTrack +
            "|" + nt.versionString + "." + std::to_string(nt.build) + "/" + osArch +
            "|" + (tls12 ? "1" : "0") +
            "|" + (kb7 ? "1" : "0") + (kbVista ? "1" : "0") + (kb4474419 ? "1" : "0") + (kb4490628 ? "1" : "0") +
@@ -2386,6 +2422,12 @@ std::string BuildStatusJson(bool& outChanged, bool forceKbRefresh = false) {
     j += ",\"activeDpi\":" + std::to_string(activeDpi);
     j += ",\"agentVersion\":" + JsonEscape(kAgentVersion);
     j += ",\"driverVersion\":" + JsonEscape(drvVer);
+    j += ",\"driverTrack\":" + JsonEscape(drvTrack);
+    j += ",\"viofsDriverVersion\":" + JsonEscape(viofsDrvVer);
+    j += ",\"viofsDriverTrack\":" + JsonEscape(viofsDrvTrack);
+    j += ",\"testSigningEnabled\":" + std::string(testSignActive ? "true" : "false");
+    j += ",\"secureBootEnabled\":" + std::string(secureBootActive ? "true" : "false");
+    j += ",\"desiredDriverTrack\":" + JsonEscape(desiredTrack);
     j += ",\"os\":" + JsonEscape(FormatOsFriendlyName(nt));
     j += ",\"osVersion\":" + JsonEscape(nt.versionString);
     j += ",\"osMajor\":" + std::to_string(nt.major);
@@ -2727,6 +2769,193 @@ std::string ReadInstalledDisplayDriverVersion() {
     return bestVersion;
 }
 
+bool IsUefiSecureBootEnabled() {
+    const REGSAM regRead = KEY_READ | Native64RegFlag();
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
+                      0, regRead, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD val = 0, type = 0, cb = sizeof(val);
+    bool enabled = (RegQueryValueExW(hKey, L"UEFISecureBootEnabled", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+                    type == REG_DWORD && val == 1);
+    RegCloseKey(hKey);
+    return enabled;
+}
+
+bool IsTestSigningActiveOnCurrentBoot() {
+    // 1. Query kernel Code Integrity options directly via NtQuerySystemInformation(103).
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (hNtdll) {
+        typedef LONG(NTAPI* PFN_NtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+        auto fn = reinterpret_cast<PFN_NtQuerySystemInformation>(
+            GetProcAddress(hNtdll, "NtQuerySystemInformation"));
+        if (fn) {
+            struct SysCodeIntegrityInfo {
+                ULONG Length;
+                ULONG CodeIntegrityOptions;
+            };
+            SysCodeIntegrityInfo sci = { sizeof(sci), 0 };
+            ULONG retLen = 0;
+            if (fn(103u /* SystemCodeIntegrityInformation */, &sci, sizeof(sci), &retLen) >= 0) {
+                constexpr ULONG kCodeIntegrityOptionTestSign = 0x00000002u;
+                return (sci.CodeIntegrityOptions & kCodeIntegrityOptionTestSign) != 0;
+            }
+        }
+    }
+    // 2. Fallback: HKLM\SYSTEM\CurrentControlSet\Control\SystemStartOptions.
+    const REGSAM regRead = KEY_READ | Native64RegFlag();
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control",
+                      0, regRead, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0, bytes = 0;
+    bool active = false;
+    if (RegQueryValueExW(hKey, L"SystemStartOptions", nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ) && bytes >= sizeof(wchar_t) && bytes <= 8192) {
+        std::wstring buf(bytes / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(hKey, L"SystemStartOptions", nullptr, &type,
+                             reinterpret_cast<LPBYTE>(&buf[0]), &bytes) == ERROR_SUCCESS) {
+            for (auto& ch : buf) ch = static_cast<wchar_t>(towlower(ch));
+            active = (buf.find(L"testsigning") != std::wstring::npos);
+        }
+    }
+    RegCloseKey(hKey);
+    return active;
+}
+
+std::string ClassifyInstalledDisplayDriverTrack(const std::string& drvVer) {
+    if (drvVer.empty()) return "none";
+    const REGSAM regRead = KEY_READ | Native64RegFlag();
+    auto readStr = [](HKEY k, const wchar_t* name) -> std::wstring {
+        DWORD type = 0, bytes = 0;
+        if (RegQueryValueExW(k, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+            (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t) || bytes > 4096) {
+            return L"";
+        }
+        std::wstring b(bytes / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<LPBYTE>(&b[0]), &bytes) != ERROR_SUCCESS) {
+            return L"";
+        }
+        size_t nul = b.find(L'\0');
+        if (nul != std::wstring::npos) b.resize(nul);
+        return b;
+    };
+    auto lowerW = [](std::wstring s) -> std::wstring {
+        for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+        return s;
+    };
+
+    // Check VioGpu3D kernel service ImagePath: WHCP package runs out of %13% (DriverStore\FileRepository).
+    HKEY hSvc = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services\\VioGpu3D",
+                      0, regRead, &hSvc) == ERROR_SUCCESS) {
+        std::wstring img = lowerW(readStr(hSvc, L"ImagePath"));
+        RegCloseKey(hSvc);
+        if (img.find(L"driverstore\\filerepository") != std::wstring::npos) {
+            return "signed";
+        }
+    }
+
+    // Also inspect Display class ProviderName for the matching DriverVersion.
+    std::wstring targetVerW = Utf8ToWide(drvVer);
+    HKEY hClass = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+                      0, regRead, &hClass) == ERROR_SUCCESS) {
+        for (DWORD idx = 0; idx < 64; ++idx) {
+            wchar_t sub[64] = {};
+            DWORD subLen = 64;
+            LONG rc = RegEnumKeyExW(hClass, idx, sub, &subLen, nullptr, nullptr, nullptr, nullptr);
+            if (rc == ERROR_NO_MORE_ITEMS) break;
+            if (rc != ERROR_SUCCESS) continue;
+            HKEY hSub = nullptr;
+            if (RegOpenKeyExW(hClass, sub, 0, regRead, &hSub) != ERROR_SUCCESS) continue;
+            std::wstring ver = readStr(hSub, L"DriverVersion");
+            std::wstring prov = lowerW(readStr(hSub, L"ProviderName"));
+            RegCloseKey(hSub);
+            if (ver == targetVerW && prov.find(L"turing software") != std::wstring::npos) {
+                RegCloseKey(hClass);
+                return "signed";
+            }
+        }
+        RegCloseKey(hClass);
+    }
+    return "custom";
+}
+
+void ReadInstalledVioFsDriverTelemetry(std::string& outVer, std::string& outTrack) {
+    outVer.clear();
+    outTrack = "none";
+    const REGSAM regRead = KEY_READ | Native64RegFlag();
+    auto readStr = [](HKEY k, const wchar_t* name) -> std::wstring {
+        DWORD type = 0, bytes = 0;
+        if (RegQueryValueExW(k, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+            (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t) || bytes > 4096) {
+            return L"";
+        }
+        std::wstring b(bytes / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<LPBYTE>(&b[0]), &bytes) != ERROR_SUCCESS) {
+            return L"";
+        }
+        size_t nul = b.find(L'\0');
+        if (nul != std::wstring::npos) b.resize(nul);
+        return b;
+    };
+    auto lowerW = [](std::wstring s) -> std::wstring {
+        for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+        return s;
+    };
+
+    std::wstring imgPath;
+    HKEY hSvc = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services\\VirtioFsDrv",
+                      0, regRead, &hSvc) == ERROR_SUCCESS) {
+        imgPath = lowerW(readStr(hSvc, L"ImagePath"));
+        RegCloseKey(hSvc);
+    }
+
+    HKEY hEnum = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services\\VirtioFsDrv\\Enum",
+                      0, regRead, &hEnum) == ERROR_SUCCESS) {
+        std::wstring instId = readStr(hEnum, L"0");
+        RegCloseKey(hEnum);
+        if (!instId.empty()) {
+            HKEY hInst = nullptr;
+            std::wstring instKey = L"SYSTEM\\CurrentControlSet\\Enum\\" + instId;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, instKey.c_str(), 0, regRead, &hInst) == ERROR_SUCCESS) {
+                std::wstring drvKey = readStr(hInst, L"Driver");
+                RegCloseKey(hInst);
+                if (!drvKey.empty()) {
+                    HKEY hDrv = nullptr;
+                    std::wstring clsKey = L"SYSTEM\\CurrentControlSet\\Control\\Class\\" + drvKey;
+                    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, clsKey.c_str(), 0, regRead, &hDrv) == ERROR_SUCCESS) {
+                        outVer = WideToUtf8(readStr(hDrv, L"DriverVersion"));
+                        RegCloseKey(hDrv);
+                    }
+                }
+            }
+        }
+    }
+
+    if (outVer.empty() && imgPath.empty()) {
+        return;
+    }
+    if (imgPath.find(L"driverstore\\filerepository") != std::wstring::npos ||
+        outVer.rfind("100.103.", 0) == 0) {
+        outTrack = "signed";
+    } else {
+        outTrack = "custom";
+    }
+}
+
 void SendHelloAndStatus(bool forceKbRefresh = true) {
     ResetStatusSignature();
     wchar_t host[256] = {}, user[256] = {};
@@ -2741,6 +2970,12 @@ void SendHelloAndStatus(bool forceKbRefresh = true) {
     bool isVistaPlus = HasVistaKernel(nt);
 
     std::string drvVer = ReadInstalledDisplayDriverVersion();
+    std::string drvTrack = ClassifyInstalledDisplayDriverTrack(drvVer);
+    std::string viofsDrvVer, viofsDrvTrack;
+    ReadInstalledVioFsDriverTelemetry(viofsDrvVer, viofsDrvTrack);
+    bool testSignActive = IsTestSigningActiveOnCurrentBoot();
+    bool secureBootActive = IsUefiSecureBootEnabled();
+    std::string desiredTrack = ReadSmbiosDesiredDriverTrack();
     int dpi = ReadGuestDpi();
     int activeDpi = ReadActiveSessionDpi();
     bool tls12 = isVistaPlus ? IsTls12Enabled() : false;
@@ -2768,6 +3003,12 @@ void SendHelloAndStatus(bool forceKbRefresh = true) {
     std::string hello = "{\"type\":\"hello\",\"protocol\":1,\"version\":" +
         JsonEscape(kAgentVersion) + ",\"agentVersion\":" + JsonEscape(kAgentVersion) +
         ",\"driverVersion\":" + JsonEscape(drvVer) +
+        ",\"driverTrack\":" + JsonEscape(drvTrack) +
+        ",\"viofsDriverVersion\":" + JsonEscape(viofsDrvVer) +
+        ",\"viofsDriverTrack\":" + JsonEscape(viofsDrvTrack) +
+        ",\"testSigningEnabled\":" + std::string(testSignActive ? "true" : "false") +
+        ",\"secureBootEnabled\":" + std::string(secureBootActive ? "true" : "false") +
+        ",\"desiredDriverTrack\":" + JsonEscape(desiredTrack) +
         ",\"os\":" + JsonEscape(osName) +
         ",\"osVersion\":" + JsonEscape(nt.versionString) +
         ",\"osMajor\":" + std::to_string(nt.major) +
@@ -4276,7 +4517,7 @@ void HandleDropFilesWorker(std::string dropId, std::string baseUrlUtf8, std::vec
         ok = false;
         err = "Invalid drop baseUrl";
     } else {
-        HINTERNET hSession = WinHttpOpen(L"VAGGuestAgent/1.4", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        HINTERNET hSession = WinHttpOpen(L"VAGGuestAgent/2.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         HINTERNET hConnect = hSession ? WinHttpConnect(hSession, host, uc.nPort, 0) : nullptr;
         if (!hSession || !hConnect) {
@@ -5915,6 +6156,96 @@ bool DispatchIncomingLine(const std::string& line) {
         std::thread(HandleLogoffWorker).detach();
     } else if (type == "apply-tls-fix") {
         std::thread(HandleApplyTlsFixWorker).detach();
+    } else if (type == "switch-driver-track") {
+        std::string id = msg.Str("id");
+        std::string track = msg.Str("track", "signed");
+        std::string isoRoot = msg.Str("isoRoot");
+        bool autoReboot = msg.Bool("reboot", false);
+        std::thread([id, track, isoRoot, autoReboot]() {
+            std::wstring dataDir = GetProgramDataVagDir();
+            CreateDirectoryW(dataDir.c_str(), nullptr);
+            std::wstring reqPath = dataDir + L"\\switch_track_req.json";
+            std::wstring resPath = dataDir + L"\\switch_track_res.json";
+            DeleteFileW(resPath.c_str());
+
+            std::string reqJson = "{\"track\":" + JsonEscape(track) +
+                                  ",\"isoRoot\":" + JsonEscape(isoRoot) + "}";
+            {
+                HANDLE hf = CreateFileW(reqPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    DWORD wr = 0;
+                    WriteFile(hf, reqJson.data(), (DWORD)reqJson.size(), &wr, nullptr);
+                    CloseHandle(hf);
+                }
+            }
+
+            bool ok = false;
+            bool rebootRequired = false;
+            int exitCode = 1;
+            std::string resolvedTrack = track;
+            std::string errMsg;
+
+            auto parseRes = [&]() -> bool {
+                std::vector<uint8_t> rawBytes;
+                if (!ReadBinaryFile(resPath, rawBytes, 65536) || rawBytes.empty()) return false;
+                std::string raw(reinterpret_cast<const char*>(rawBytes.data()), rawBytes.size());
+                JsonValue rv;
+                JsonParser jp(raw);
+                if (!jp.Parse(rv) || rv.type != JsonValue::JObject) return false;
+                ok = rv.Bool("ok", false);
+                rebootRequired = rv.Bool("rebootRequired", false);
+                exitCode = (int)rv.Int("exitCode", 1);
+                resolvedTrack = rv.Str("track", track);
+                errMsg = rv.Str("error", "");
+                return true;
+            };
+
+            std::wstring schCmd = L"\"" + GetNativeSystem32Path(L"schtasks.exe") + L"\" /Run /TN \"VAGSwitchDriverTrack\"";
+            DWORD taskRc = 1;
+            if (RunHiddenProcessAndWait(schCmd, 8000, &taskRc) && taskRc == 0) {
+                for (int i = 0; i < 600; ++i) { // up to 120s for PnP driver swap
+                    Sleep(200);
+                    if (GetFileAttributesW(resPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        Sleep(50);
+                        parseRes();
+                        break;
+                    }
+                }
+                if (!ok && errMsg.empty() && GetFileAttributesW(resPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    errMsg = "VAGSwitchDriverTrack task timed out waiting for driver switch completion";
+                }
+            } else {
+                // Direct fallback when vag-agent is already running elevated as LocalSystem / Admin.
+                wchar_t selfPath[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+                std::wstring directCmd = L"\"" + std::wstring(selfPath) + L"\" --apply-driver-track-switch";
+                DWORD directRc = 1;
+                if (RunHiddenProcessAndWait(directCmd, 120000, &directRc) && parseRes()) {
+                    // Parsed direct result
+                } else {
+                    errMsg = "VAGSwitchDriverTrack scheduled task unavailable; run Setup.exe or reinstall Guest Tools";
+                }
+            }
+
+            std::string reply = "{\"type\":\"driver-track-switch-result\"";
+            if (!id.empty()) reply += ",\"id\":" + JsonEscape(id);
+            reply += ",\"ok\":" + std::string(ok ? "true" : "false") +
+                     ",\"track\":" + JsonEscape(resolvedTrack) +
+                     ",\"exitCode\":" + std::to_string(exitCode) +
+                     ",\"rebootRequired\":" + std::string(rebootRequired ? "true" : "false") +
+                     ",\"error\":" + JsonEscape(errMsg) + "}";
+            EnqueueMessage(reply);
+            bool changed = false;
+            std::string st = BuildStatusJson(changed, false);
+            if (changed) EnqueueMessage(st);
+
+            if (ok && autoReboot && rebootRequired) {
+                Sleep(400);
+                std::wstring shutCmd = L"\"" + GetNativeSystem32Path(L"shutdown.exe") + L"\" /r /t 1 /f";
+                RunHiddenProcessAndWait(shutCmd, 5000, nullptr);
+            }
+        }).detach();
     } else if (type == "drop-cancel") {
         HandleDropCancel(msg.Str("id"));
     } else if (type == "drop-files") {
@@ -8182,6 +8513,1690 @@ int RunRegisterSystemTaskCli(int argc, LPWSTR* argv) {
     return rc;
 }
 
+// ---------------- Bidirectional Driver Track Switcher (Signed WHCP <-> Custom Test-Signed) ----------------
+
+bool RunProcessCaptureCli(const std::wstring& cmdLine, DWORD timeoutMs, DWORD& outExitCode, std::wstring& outText) {
+    outExitCode = 1;
+    outText.clear();
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return false;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi = {};
+    std::wstring mutableCmd = cmdLine;
+    BOOL ok = CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                             nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+    if (!ok) {
+        CloseHandle(hRead);
+        return false;
+    }
+
+    std::string raw;
+    DWORD startTick = GetTickCount();
+    for (;;) {
+        DWORD avail = 0;
+        while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            char buf[4096];
+            DWORD toRead = (avail < sizeof(buf)) ? avail : (DWORD)sizeof(buf);
+            DWORD got = 0;
+            if (!ReadFile(hRead, buf, toRead, &got, nullptr) || got == 0) break;
+            if (raw.size() < 262144) raw.append(buf, got);
+        }
+        DWORD waitRc = WaitForSingleObject(pi.hProcess, 50);
+        if (waitRc == WAIT_OBJECT_0) {
+            while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                char buf[4096];
+                DWORD toRead = (avail < sizeof(buf)) ? avail : (DWORD)sizeof(buf);
+                DWORD got = 0;
+                if (!ReadFile(hRead, buf, toRead, &got, nullptr) || got == 0) break;
+                if (raw.size() < 262144) raw.append(buf, got);
+            }
+            break;
+        }
+        if (GetTickCount() - startTick >= timeoutMs) {
+            TerminateProcess(pi.hProcess, 1460);
+            WaitForSingleObject(pi.hProcess, 2000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            CloseHandle(hRead);
+            outExitCode = WAIT_TIMEOUT;
+            return false;
+        }
+    }
+    GetExitCodeProcess(pi.hProcess, &outExitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hRead);
+
+    if (!raw.empty()) {
+        int wlen = MultiByteToWideChar(CP_OEMCP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+        UINT cp = (wlen > 0) ? CP_OEMCP : CP_ACP;
+        if (wlen <= 0) wlen = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+        if (wlen > 0) {
+            outText.resize((size_t)wlen);
+            MultiByteToWideChar(cp, 0, raw.data(), (int)raw.size(), &outText[0], wlen);
+        }
+    }
+    return true;
+}
+
+void StopServiceAndWaitCli(const wchar_t* svcName, DWORD maxWaitMs) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, svcName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (svc) {
+        SERVICE_STATUS ss = {};
+        ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+        DWORD start = GetTickCount();
+        while (GetTickCount() - start < maxWaitMs) {
+            SERVICE_STATUS_PROCESS ssp = {};
+            DWORD needed = 0;
+            if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                                      reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+                break;
+            }
+            if (ssp.dwCurrentState == SERVICE_STOPPED) break;
+            Sleep(150);
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
+void StartServiceBestEffortCli(const wchar_t* svcName) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, svcName, SERVICE_START);
+    if (svc) {
+        StartServiceW(svc, 0, nullptr);
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
+bool ImportCertDirIntoLocalMachineStoreCli(const std::wstring& dirPath, const wchar_t* storeName,
+                                           int& outCount, std::wstring& outErr) {
+    outCount = 0;
+    WIN32_FIND_DATAW fd = {};
+    std::wstring pat = dirPath + L"\\*.cer";
+    HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return true;
+
+    // Do NOT pass CERT_STORE_OPEN_EXISTING_FLAG: on a fresh Windows 11 install,
+    // LocalMachine\TrustedPublisher does not exist yet until first creation.
+    HCERTSTORE hStore = CertOpenStore(
+        CERT_STORE_PROV_SYSTEM_W, 0, 0,
+        CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        storeName);
+    if (!hStore) {
+        DWORD err = GetLastError();
+        FindClose(hFind);
+        outErr = L"CertOpenStore(LocalMachine\\" + std::wstring(storeName) + L") failed (" + std::to_wstring(err) + L")";
+        return false;
+    }
+
+    bool allOk = true;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring certFile = dirPath + L"\\" + fd.cFileName;
+        auto raw = ReadFileBytesLimitedCli(certFile, 512 * 1024);
+        if (raw.empty()) {
+            allOk = false;
+            outErr = L"Empty or unreadable certificate file: " + certFile;
+            break;
+        }
+        DWORD certLen = (DWORD)raw.size();
+        const BYTE* certData = raw.data();
+        std::vector<BYTE> decoded;
+        // Support both DER and PEM .cer files seamlessly.
+        if (raw.size() > 20 && raw[0] == '-') {
+            DWORD binLen = 0;
+            if (CryptStringToBinaryA(reinterpret_cast<LPCSTR>(raw.data()), (DWORD)raw.size(),
+                                     CRYPT_STRING_BASE64HEADER, nullptr, &binLen, nullptr, nullptr) && binLen > 0) {
+                decoded.resize(binLen);
+                if (CryptStringToBinaryA(reinterpret_cast<LPCSTR>(raw.data()), (DWORD)raw.size(),
+                                         CRYPT_STRING_BASE64HEADER, decoded.data(), &binLen, nullptr, nullptr)) {
+                    decoded.resize(binLen);
+                    certData = decoded.data();
+                    certLen = binLen;
+                }
+            }
+        }
+        if (!CertAddEncodedCertificateToStore(hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                              certData, certLen, CERT_STORE_ADD_REPLACE_EXISTING, nullptr)) {
+            DWORD err = GetLastError();
+            allOk = false;
+            outErr = L"CertAddEncodedCertificateToStore failed for " + certFile + L" (" + std::to_wstring(err) + L")";
+            break;
+        }
+        ++outCount;
+    } while (FindNextFileW(hFind, &fd));
+
+    FindClose(hFind);
+    CertCloseStore(hStore, 0);
+    return allOk;
+}
+
+bool ImportAllDriverTestCertsFromRootCli(const std::wstring& rootDir, std::wstring& outLog, std::wstring& outErr) {
+    std::wstring certDir = rootDir + L"\\cert";
+    std::wstring rootSub = certDir + L"\\root";
+    std::wstring caSub = certDir + L"\\ca";
+    std::wstring pubSub = certDir + L"\\publisher";
+
+    auto dirExists = [](const std::wstring& p) -> bool {
+        DWORD a = GetFileAttributesW(p.c_str());
+        return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    };
+
+    if (dirExists(rootSub) || dirExists(pubSub) || dirExists(caSub)) {
+        int rCnt = 0, cCnt = 0, pCnt = 0;
+        if (!ImportCertDirIntoLocalMachineStoreCli(rootSub, L"Root", rCnt, outErr)) return false;
+        if (!ImportCertDirIntoLocalMachineStoreCli(caSub, L"CA", cCnt, outErr)) return false;
+        if (!ImportCertDirIntoLocalMachineStoreCli(pubSub, L"TrustedPublisher", pCnt, outErr)) return false;
+        if (rCnt == 0 || pCnt == 0) {
+            outErr = L"Incomplete test certificate chain under " + certDir;
+            return false;
+        }
+        outLog += L"      Imported test certificate chain (Root=" + std::to_wstring(rCnt) +
+                  L", CA=" + std::to_wstring(cCnt) + L", TrustedPublisher=" + std::to_wstring(pCnt) + L").\r\n";
+        return true;
+    }
+
+    int rCnt = 0, pCnt = 0;
+    if (!ImportCertDirIntoLocalMachineStoreCli(certDir, L"Root", rCnt, outErr)) return false;
+    if (!ImportCertDirIntoLocalMachineStoreCli(certDir, L"TrustedPublisher", pCnt, outErr)) return false;
+    if (rCnt == 0) {
+        outErr = L"No driver test certificate (.cer) found under " + certDir;
+        return false;
+    }
+    outLog += L"      Imported " + std::to_wstring(rCnt) + L" test certificate(s) into Root and TrustedPublisher.\r\n";
+    return true;
+}
+
+struct StagedOemInfEntry {
+    std::wstring oemName; // e.g. L"oem12.inf"
+    bool isVioGpu3d = false;
+    bool isVioFs = false;
+    bool isSignedTrack = false;
+    std::wstring driverVer;
+};
+
+std::vector<StagedOemInfEntry> ScanDriverStoreOemInfsCli() {
+    std::vector<StagedOemInfEntry> out;
+    wchar_t winDirBuf[MAX_PATH] = {};
+    std::wstring winDir = (GetWindowsDirectoryW(winDirBuf, MAX_PATH) > 0) ? std::wstring(winDirBuf) : L"C:\\Windows";
+    while (!winDir.empty() && (winDir.back() == L'\\' || winDir.back() == L'/')) winDir.pop_back();
+    std::wstring infDir = winDir + L"\\inf";
+
+    WIN32_FIND_DATAW fd = {};
+    std::wstring pat = infDir + L"\\oem*.inf";
+    HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring full = infDir + L"\\" + fd.cFileName;
+        auto raw = ReadFileBytesLimitedCli(full, 512 * 1024);
+        if (raw.empty()) continue;
+        std::wstring text = vag_driver_verify::DecodeInfBytesToWide(raw);
+        bool gpu = ContainsInsensitiveWide(text, L"ven_1af4&dev_1050") &&
+                   ContainsInsensitiveWide(text, L"viogpu3d");
+        bool vfs = ContainsInsensitiveWide(text, L"ven_1af4&dev_105a") &&
+                   ContainsInsensitiveWide(text, L"viofs.sys");
+        if (!gpu && !vfs) continue;
+
+        StagedOemInfEntry e;
+        e.oemName = fd.cFileName;
+        e.isVioGpu3d = gpu;
+        e.isVioFs = vfs;
+        e.driverVer = vag_driver_verify::ParseDriverVersionFromInfText(text);
+        if (gpu) {
+            e.isSignedTrack = ContainsInsensitiveWide(text, L"turing software") ||
+                              ContainsInsensitiveWide(text, L"%13%\\viogpu3d.sys");
+        } else {
+            e.isSignedTrack = ContainsInsensitiveWide(text, L"%13%\\viofs.sys") ||
+                              vag_driver_verify::StartsWithInsensitiveAscii(e.driverVer, L"100.103.");
+        }
+        out.push_back(std::move(e));
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    return out;
+}
+
+std::wstring AutoDiscoverMountedGuestToolsRootCli() {
+    // Prefer mounted optical media (VirtualAeroGlassTools.iso) over removable/fixed drives
+    // so a stale Guest Tools folder on C:\ never shadows a mounted ISO.
+    static const UINT kDriveTypeOrder[] = { DRIVE_CDROM, DRIVE_REMOVABLE, DRIVE_FIXED };
+    for (UINT wantType : kDriveTypeOrder) {
+        for (wchar_t drv = L'C'; drv <= L'Z'; ++drv) {
+            wchar_t rootBuf[8] = { drv, L':', L'\\', L'\0' };
+            if (GetDriveTypeW(rootBuf) != wantType) continue;
+            std::wstring root(rootBuf);
+            if (FileExistsNormal(root + L"VERSION.txt") &&
+                (FileExistsNormal(root + L"drivers\\wddm-signed-x64\\viogpu3d.inf") ||
+                 FileExistsNormal(root + L"drivers\\wddm-modern-x64\\viogpu3d.inf") ||
+                 FileExistsNormal(root + L"drivers\\viogpu3d\\viogpu3d.inf"))) {
+                return root;
+            }
+        }
+    }
+    return L"";
+}
+
+void CleanupCustomModernLeftoversForSignedTrackCli(std::wstring& outLog) {
+    const REGSAM regRw = KEY_READ | KEY_WRITE | Native64RegFlag();
+    // 1. Remove stale custom-only HKR values on VioGpu3D display class subkeys so dxgkrnl/OpenGL uses clean WHCP defaults.
+    HKEY hClass = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+                      0, regRw, &hClass) == ERROR_SUCCESS) {
+        for (DWORD idx = 0; idx < 64; ++idx) {
+            wchar_t sub[64] = {};
+            DWORD subLen = 64;
+            LONG rc = RegEnumKeyExW(hClass, idx, sub, &subLen, nullptr, nullptr, nullptr, nullptr);
+            if (rc == ERROR_NO_MORE_ITEMS) break;
+            if (rc != ERROR_SUCCESS) continue;
+            HKEY hSub = nullptr;
+            if (RegOpenKeyExW(hClass, sub, 0, regRw, &hSub) != ERROR_SUCCESS) continue;
+            std::wstring matchId = ReadRegStringCli(hSub, L"MatchingDeviceId");
+            std::wstring prov = ReadRegStringCli(hSub, L"ProviderName");
+            if (ContainsInsensitiveWide(matchId, L"ven_1af4&dev_1050") &&
+                ContainsInsensitiveWide(prov, L"turing software")) {
+                static const wchar_t* const kStaleVals[] = {
+                    L"InstalledDisplayDrivers",
+                    L"OpenGLDriverName",
+                    L"OpenGLDriverNameWow",
+                    L"OpenGLFlags",
+                    L"OpenGLFlagsWow",
+                    L"OpenGLVersion",
+                    L"OpenGLVersionWow",
+                    L"VulkanDriverNameWow",
+                };
+                for (const wchar_t* v : kStaleVals) {
+                    RegDeleteValueW(hSub, v);
+                }
+            }
+            RegCloseKey(hSub);
+        }
+        RegCloseKey(hClass);
+    }
+
+    // 2. Best-effort cleanup of stale System32/SysWOW64 files copied by custom %11%/%16425% INF
+    // (locked files still loaded in running processes fail DeleteFileW and are safely ignored).
+    auto tryRemoveStaleUserFile = [&](const std::wstring& p) {
+        if (!FileExistsNormal(p)) return;
+        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (DeleteFileW(p.c_str())) {
+            outLog += L"      Removed stale custom binary: " + p + L"\r\n";
+        }
+    };
+    tryRemoveStaleUserFile(GetNativeSystem32Path(L"vgpusrv.exe"));
+    tryRemoveStaleUserFile(GetNativeSystem32Path(L"viogpuap.exe"));
+    tryRemoveStaleUserFile(GetNativeSystem32Path(L"virtio_icd.json"));
+    // Custom modern INF installs virtio_icd_x86.json into %16425% (SysWOW64).
+    wchar_t winDirBuf[MAX_PATH] = {};
+    std::wstring winDir = (GetWindowsDirectoryW(winDirBuf, MAX_PATH) > 0) ? std::wstring(winDirBuf) : L"C:\\Windows";
+    while (!winDir.empty() && (winDir.back() == L'\\' || winDir.back() == L'/')) winDir.pop_back();
+    tryRemoveStaleUserFile(winDir + L"\\SysWOW64\\virtio_icd_x86.json");
+    tryRemoveStaleUserFile(GetNativeSystem32Path(L"virtio_icd_x86.json"));
+}
+
+bool SupportsSignedDriverTrackCurrentOs() {
+    if (!Is64BitWindows()) return false;
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    // Upstream WHCP viogpu3d.sys v0.6 sets PagingBufferSegmentId=0, which bugchecks 0x7E
+    // in dxgmms2.sys on Windows 10 (< 22000); strictly require Windows 11 x64 (build 22000+).
+    return (nt.major > 10) || (nt.major == 10 && nt.build >= 22000);
+}
+
+std::wstring GetNativeProgramFilesVagDir() {
+    wchar_t buf[MAX_PATH] = {};
+    if (Is64BitWindows() && GetEnvironmentVariableW(L"ProgramW6432", buf, MAX_PATH) > 0 && buf[0]) {
+        std::wstring base(buf);
+        while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+        return base + L"\\Virtual Aero Glass";
+    }
+    if (GetEnvironmentVariableW(L"ProgramFiles", buf, MAX_PATH) > 0 && buf[0]) {
+        std::wstring base(buf);
+        while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+        return base + L"\\Virtual Aero Glass";
+    }
+    return L"C:\\Program Files\\Virtual Aero Glass";
+}
+
+std::wstring GetSignedTrackD3D9UmdDir() {
+    return GetNativeProgramFilesVagDir() + L"\\umd";
+}
+
+bool AreFilesByteIdenticalCli(const std::wstring& pathA, const std::wstring& pathB) {
+    HANDLE hA = CreateFileW(pathA.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hA == INVALID_HANDLE_VALUE) return false;
+    HANDLE hB = CreateFileW(pathB.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hB == INVALID_HANDLE_VALUE) {
+        CloseHandle(hA);
+        return false;
+    }
+    LARGE_INTEGER szA = {}, szB = {};
+    bool same = false;
+    if (GetFileSizeEx(hA, &szA) && GetFileSizeEx(hB, &szB) && szA.QuadPart > 0 && szA.QuadPart == szB.QuadPart) {
+        same = true;
+        std::vector<uint8_t> bufA(65536), bufB(65536);
+        LONGLONG rem = szA.QuadPart;
+        while (rem > 0) {
+            DWORD chunk = (rem > 65536) ? 65536u : static_cast<DWORD>(rem);
+            DWORD gotA = 0, gotB = 0;
+            if (!ReadFile(hA, bufA.data(), chunk, &gotA, nullptr) ||
+                !ReadFile(hB, bufB.data(), chunk, &gotB, nullptr) ||
+                gotA != chunk || gotB != chunk ||
+                std::memcmp(bufA.data(), bufB.data(), chunk) != 0) {
+                same = false;
+                break;
+            }
+            rem -= chunk;
+        }
+    }
+    CloseHandle(hB);
+    CloseHandle(hA);
+    return same;
+}
+
+bool CopyFileReplaceInUseBestEffortCli(const std::wstring& src, const std::wstring& dst) {
+    if (!FileExistsNormal(src)) return false;
+    if (FileExistsNormal(dst) && AreFilesByteIdenticalCli(src, dst)) {
+        DWORD attr = GetFileAttributesW(dst.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY)) {
+            SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL);
+        }
+        return true;
+    }
+    DWORD attr = GetFileAttributesW(dst.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES &&
+        (attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
+        SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
+    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+        // If a running D3D9 process currently has the UMD mapped, rename aside and schedule reboot cleanup.
+        std::wstring oldPath = dst + L".old." + std::to_wstring(GetTickCount());
+        if (!MoveFileExW(dst.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            return false;
+        }
+        MoveFileExW(oldPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+            return false;
+        }
+    }
+    SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return true;
+}
+
+bool WriteUtf8FileIfDifferentCli(const std::wstring& path, const std::string& content) {
+    auto existing = ReadFileBytesLimitedCli(path, 65536);
+    if (existing.size() == content.size() &&
+        !existing.empty() &&
+        std::memcmp(existing.data(), content.data(), content.size()) == 0) {
+        return true;
+    }
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES &&
+        (attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    CloseHandle(h);
+    return ok && written == static_cast<DWORD>(content.size());
+}
+
+bool WriteRegDwordCli(HKEY hk, const wchar_t* name, DWORD value) {
+    return RegSetValueExW(hk, name, 0, REG_DWORD,
+                          reinterpret_cast<const BYTE*>(&value), sizeof(value)) == ERROR_SUCCESS;
+}
+
+bool ReadRegDwordCli(HKEY hk, const wchar_t* name, DWORD& outVal) {
+    DWORD type = 0, cb = sizeof(outVal), v = 0;
+    if (RegQueryValueExW(hk, name, nullptr, &type, reinterpret_cast<LPBYTE>(&v), &cb) != ERROR_SUCCESS ||
+        type != REG_DWORD || cb != sizeof(v)) {
+        return false;
+    }
+    outVal = v;
+    return true;
+}
+
+bool WriteRegStringCli(HKEY hk, const wchar_t* name, const std::wstring& val) {
+    return RegSetValueExW(hk, name, 0, REG_SZ,
+                          reinterpret_cast<const BYTE*>(val.c_str()),
+                          static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+void PurgeStaleOldFilesInDirCli(const std::wstring& dir, const wchar_t* pattern) {
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW((dir + L"\\" + pattern).c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            std::wstring stale = dir + L"\\" + fd.cFileName;
+            SetFileAttributesW(stale.c_str(), FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(stale.c_str());
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+}
+
+std::string BuildHybridVulkanIcdJson(const char* dllFileName) {
+    return std::string("{\r\n"
+                       "    \"file_format_version\": \"1.0.0\",\r\n"
+                       "    \"ICD\": {\r\n"
+                       "        \"library_path\": \".\\\\") +
+           dllFileName +
+           "\",\r\n"
+           "        \"api_version\": \"1.4.340\"\r\n"
+           "    }\r\n"
+           "}\r\n";
+}
+
+bool StageSignedTrackD3D9UmdFilesFromRootCli(const std::wstring& rootDir, std::wstring& outLog) {
+    if (!SupportsSignedDriverTrackCurrentOs()) return false;
+
+    std::wstring modernDir = rootDir + L"drivers\\wddm-modern-x64\\";
+    std::wstring fallbackDir = rootDir + L"drivers\\viogpu3d\\";
+    auto resolveSrc = [&](const wchar_t* fileName) -> std::wstring {
+        std::wstring p = modernDir + fileName;
+        if (FileExistsNormal(p)) return p;
+        p = fallbackDir + fileName;
+        return FileExistsNormal(p) ? p : L"";
+    };
+
+    std::wstring srcD3d9_64 = resolveSrc(L"neptune_umd.dll");
+    std::wstring srcD3d9_32 = resolveSrc(L"neptune_umd_x86.dll");
+    std::wstring srcVk_64 = resolveSrc(L"vulkan_virtio.dll");
+    std::wstring srcVk_32 = resolveSrc(L"vulkan_virtio_x86.dll");
+    std::wstring srcGl_64 = resolveSrc(L"libgallium_wgl.dll");
+    std::wstring srcGl_32 = resolveSrc(L"libgallium_wgl_x86.dll");
+    std::wstring srcDxil_64 = resolveSrc(L"dxil.dll");
+    std::wstring srcDxil_32 = resolveSrc(L"dxil_x86.dll");
+
+    if (srcD3d9_64.empty() && srcD3d9_32.empty() &&
+        srcVk_64.empty() && srcVk_32.empty() &&
+        srcGl_64.empty() && srcGl_32.empty()) {
+        return false;
+    }
+
+    std::wstring umdDir = GetSignedTrackD3D9UmdDir();
+    std::wstring gl64Dir = umdDir + L"\\gl64";
+    std::wstring gl86Dir = umdDir + L"\\gl86";
+    SHCreateDirectoryExW(nullptr, umdDir.c_str(), nullptr);
+    SHCreateDirectoryExW(nullptr, gl64Dir.c_str(), nullptr);
+    SHCreateDirectoryExW(nullptr, gl86Dir.c_str(), nullptr);
+
+    // Best-effort purge of unlocked .old.* files from prior in-use upgrades.
+    PurgeStaleOldFilesInDirCli(umdDir, L"vag_*.old.*");
+    PurgeStaleOldFilesInDirCli(gl64Dir, L"*.old.*");
+    PurgeStaleOldFilesInDirCli(gl86Dir, L"*.old.*");
+
+    bool anyOk = false;
+    auto stageOne = [&](const std::wstring& src, const std::wstring& dst, const wchar_t* label) -> bool {
+        if (src.empty()) return false;
+        if (CopyFileReplaceInUseBestEffortCli(src, dst)) {
+            outLog += L"      Staged " + std::wstring(label) + L" -> " + dst + L"\r\n";
+            anyOk = true;
+            return true;
+        }
+        outLog += L"      [WARN] Failed to stage " + std::wstring(label) + L" -> " + dst + L"\r\n";
+        return false;
+    };
+
+    // 1. Hybrid D3D9 UMD (slot 0 only; WHCP slots 1-3 remain untouched).
+    stageOne(srcD3d9_64, umdDir + L"\\vag_d3d9_umd.dll", L"D3D9 UMD (x64)");
+    stageOne(srcD3d9_32, umdDir + L"\\vag_d3d9_umd_x86.dll", L"D3D9 UMD (x86 WoW64)");
+
+    // 2. Hybrid Vulkan 1.4 ICD (x64 + x86 WoW64 with DXGI keyed-mutex WSI and Vulkan 1.1->1.2+ fix).
+    if (stageOne(srcVk_64, umdDir + L"\\vag_vulkan_virtio.dll", L"Vulkan ICD (x64)")) {
+        WriteUtf8FileIfDifferentCli(umdDir + L"\\vag_virtio_icd.json",
+                                    BuildHybridVulkanIcdJson("vag_vulkan_virtio.dll"));
+    }
+    if (stageOne(srcVk_32, umdDir + L"\\vag_vulkan_virtio_x86.dll", L"Vulkan ICD (x86 WoW64)")) {
+        WriteUtf8FileIfDifferentCli(umdDir + L"\\vag_virtio_icd_x86.json",
+                                    BuildHybridVulkanIcdJson("vag_vulkan_virtio_x86.dll"));
+    }
+
+    // 3. Hybrid OpenGL ICD (arch-isolated gl64/ and gl86/ so dxil_validator.cpp resolves
+    //    co-located Microsoft-signed x64/x86 dxil.dll with zero architecture collision).
+    stageOne(srcGl_64, gl64Dir + L"\\vag_gallium_wgl.dll", L"OpenGL ICD (x64)");
+    stageOne(srcDxil_64, gl64Dir + L"\\dxil.dll", L"Microsoft DXIL validator (x64)");
+    stageOne(srcGl_32, gl86Dir + L"\\vag_gallium_wgl_x86.dll", L"OpenGL ICD (x86 WoW64)");
+    stageOne(srcDxil_32, gl86Dir + L"\\dxil.dll", L"Microsoft DXIL validator (x86 WoW64)");
+
+    return anyOk;
+}
+
+void CleanupHybridSignedIcdRegistrationsForCustomTrackCli(std::wstring& outLog) {
+    const REGSAM reg64Rw = KEY_READ | KEY_WRITE | Native64RegFlag();
+    std::wstring umdDir = GetSignedTrackD3D9UmdDir();
+    std::wstring vkJson64 = umdDir + L"\\vag_virtio_icd.json";
+    std::wstring vkJson32 = umdDir + L"\\vag_virtio_icd_x86.json";
+
+    auto removeKhronosDriverValue = [&](const wchar_t* subKey, const std::wstring& valName, const wchar_t* archLabel) {
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey, 0, reg64Rw, &hk) == ERROR_SUCCESS) {
+            if (RegDeleteValueW(hk, valName.c_str()) == ERROR_SUCCESS) {
+                outLog += L"      Removed hybrid signed-track Vulkan ICD (" + std::wstring(archLabel) +
+                          L") from " + std::wstring(subKey) + L"\r\n";
+            }
+            RegCloseKey(hk);
+        }
+    };
+    removeKhronosDriverValue(L"SOFTWARE\\Khronos\\Vulkan\\Drivers", vkJson64, L"x64");
+    removeKhronosDriverValue(L"SOFTWARE\\WOW6432Node\\Khronos\\Vulkan\\Drivers", vkJson32, L"x86 WoW64");
+
+    // Clean any saved VagOrigVulkanDriverName backup markers on VioGpu3D display class subkeys.
+    HKEY hClass = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+                      0, reg64Rw, &hClass) == ERROR_SUCCESS) {
+        for (DWORD idx = 0; idx < 256; ++idx) {
+            wchar_t sub[64] = {};
+            DWORD subLen = 64;
+            LONG rc = RegEnumKeyExW(hClass, idx, sub, &subLen, nullptr, nullptr, nullptr, nullptr);
+            if (rc == ERROR_NO_MORE_ITEMS) break;
+            if (rc != ERROR_SUCCESS) continue;
+            HKEY hSub = nullptr;
+            if (RegOpenKeyExW(hClass, sub, 0, reg64Rw, &hSub) != ERROR_SUCCESS) continue;
+            std::wstring matchId = ReadRegStringCli(hSub, L"MatchingDeviceId");
+            if (ContainsInsensitiveWide(matchId, L"ven_1af4&dev_1050")) {
+                RegDeleteValueW(hSub, L"VagOrigVulkanDriverName");
+            }
+            RegCloseKey(hSub);
+        }
+        RegCloseKey(hClass);
+    }
+}
+
+bool ReadRegMultiSzCli(HKEY hk, const wchar_t* name, std::vector<std::wstring>& outVals) {
+    outVals.clear();
+    DWORD type = 0, bytes = 0;
+    if (RegQueryValueExW(hk, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+        type != REG_MULTI_SZ || bytes < sizeof(wchar_t) || bytes > 65536) {
+        return false;
+    }
+    std::vector<wchar_t> buf(bytes / sizeof(wchar_t) + 2, L'\0');
+    if (RegQueryValueExW(hk, name, nullptr, &type,
+                         reinterpret_cast<LPBYTE>(buf.data()), &bytes) != ERROR_SUCCESS ||
+        type != REG_MULTI_SZ) {
+        return false;
+    }
+    size_t countChars = bytes / sizeof(wchar_t);
+    size_t pos = 0;
+    while (pos < countChars && buf[pos] != L'\0') {
+        size_t end = pos;
+        while (end < countChars && buf[end] != L'\0') ++end;
+        outVals.emplace_back(buf.data() + pos, end - pos);
+        pos = end + 1;
+    }
+    return !outVals.empty();
+}
+
+bool WriteRegMultiSzCli(HKEY hk, const wchar_t* name, const std::vector<std::wstring>& vals) {
+    std::vector<wchar_t> raw;
+    for (const auto& s : vals) {
+        if (s.empty()) continue;
+        raw.insert(raw.end(), s.begin(), s.end());
+        raw.push_back(L'\0');
+    }
+    if (raw.empty()) raw.push_back(L'\0');
+    raw.push_back(L'\0');
+    return RegSetValueExW(hk, name, 0, REG_MULTI_SZ,
+                          reinterpret_cast<const BYTE*>(raw.data()),
+                          static_cast<DWORD>(raw.size() * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+void RestartStartedVirtioGpuAdaptersDynamicCli(bool& outNeedsReboot, std::wstring* optLog) {
+    outNeedsReboot = false;
+    typedef HANDLE(WINAPI* PFN_SetupDiGetClassDevsW)(const GUID*, PCWSTR, HWND, DWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiEnumDeviceInfo)(HANDLE, DWORD, PSP_DEVINFO_DATA);
+    typedef BOOL(WINAPI* PFN_SetupDiGetDeviceInstanceIdW)(HANDLE, PSP_DEVINFO_DATA, PWSTR, DWORD, PDWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiGetDeviceRegistryPropertyW)(
+        HANDLE, PSP_DEVINFO_DATA, DWORD, PDWORD, PBYTE, DWORD, PDWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiSetClassInstallParamsW)(
+        HANDLE, PSP_DEVINFO_DATA, PSP_CLASSINSTALL_HEADER, DWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiCallClassInstaller)(DI_FUNCTION, HANDLE, PSP_DEVINFO_DATA);
+    typedef BOOL(WINAPI* PFN_SetupDiGetDeviceInstallParamsW)(
+        HANDLE, PSP_DEVINFO_DATA, PSP_DEVINSTALL_PARAMS_W);
+    typedef BOOL(WINAPI* PFN_SetupDiDestroyDeviceInfoList)(HANDLE);
+    typedef DWORD(WINAPI* PFN_CM_Get_DevNode_Status)(PULONG, PULONG, DWORD, ULONG);
+
+    HMODULE hSetup = LoadLibraryW(L"setupapi.dll");
+    HMODULE hCfg = LoadLibraryW(L"cfgmgr32.dll");
+    auto fnGetClassDevs = hSetup ? reinterpret_cast<PFN_SetupDiGetClassDevsW>(
+                                       GetProcAddress(hSetup, "SetupDiGetClassDevsW")) : nullptr;
+    auto fnEnumDev = hSetup ? reinterpret_cast<PFN_SetupDiEnumDeviceInfo>(
+                                  GetProcAddress(hSetup, "SetupDiEnumDeviceInfo")) : nullptr;
+    auto fnGetInstId = hSetup ? reinterpret_cast<PFN_SetupDiGetDeviceInstanceIdW>(
+                                    GetProcAddress(hSetup, "SetupDiGetDeviceInstanceIdW")) : nullptr;
+    auto fnGetRegProp = hSetup ? reinterpret_cast<PFN_SetupDiGetDeviceRegistryPropertyW>(
+                                     GetProcAddress(hSetup, "SetupDiGetDeviceRegistryPropertyW")) : nullptr;
+    auto fnSetParams = hSetup ? reinterpret_cast<PFN_SetupDiSetClassInstallParamsW>(
+                                    GetProcAddress(hSetup, "SetupDiSetClassInstallParamsW")) : nullptr;
+    auto fnCallInst = hSetup ? reinterpret_cast<PFN_SetupDiCallClassInstaller>(
+                                   GetProcAddress(hSetup, "SetupDiCallClassInstaller")) : nullptr;
+    auto fnGetDevParams = hSetup ? reinterpret_cast<PFN_SetupDiGetDeviceInstallParamsW>(
+                                       GetProcAddress(hSetup, "SetupDiGetDeviceInstallParamsW")) : nullptr;
+    auto fnDestroyList = hSetup ? reinterpret_cast<PFN_SetupDiDestroyDeviceInfoList>(
+                                      GetProcAddress(hSetup, "SetupDiDestroyDeviceInfoList")) : nullptr;
+    auto fnGetStatus = hCfg ? reinterpret_cast<PFN_CM_Get_DevNode_Status>(
+                                  GetProcAddress(hCfg, "CM_Get_DevNode_Status")) : nullptr;
+
+    if (fnGetClassDevs && fnEnumDev && fnSetParams && fnCallInst && fnDestroyList) {
+        HANDLE hDevInfo = fnGetClassDevs(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+        if (hDevInfo != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA devData = {};
+            devData.cbSize = sizeof(devData);
+            for (DWORD idx = 0; fnEnumDev(hDevInfo, idx, &devData); ++idx) {
+                std::wstring instId;
+                if (fnGetInstId) {
+                    wchar_t instBuf[512] = {};
+                    if (fnGetInstId(hDevInfo, &devData, instBuf, 512, nullptr)) {
+                        instId = instBuf;
+                    }
+                }
+                bool matched = ContainsInsensitiveWide(instId, L"ven_1af4&dev_1050");
+                if (!matched && fnGetRegProp) {
+                    DWORD type = 0, needed = 0;
+                    fnGetRegProp(hDevInfo, &devData, SPDRP_HARDWAREID, &type, nullptr, 0, &needed);
+                    if (needed >= sizeof(wchar_t) && needed <= 65536) {
+                        std::vector<BYTE> buf(needed + 2 * sizeof(wchar_t), 0);
+                        if (fnGetRegProp(hDevInfo, &devData, SPDRP_HARDWAREID, &type, buf.data(), needed, &needed)) {
+                            const wchar_t* p = reinterpret_cast<const wchar_t*>(buf.data());
+                            while (*p) {
+                                if (ContainsInsensitiveWide(p, L"ven_1af4&dev_1050")) {
+                                    matched = true;
+                                    break;
+                                }
+                                p += wcslen(p) + 1;
+                            }
+                        }
+                    }
+                }
+                if (!matched) continue;
+
+                // Only cycle adapters currently started (DN_STARTED = 0x00000008), where dxgkrnl holds a live DXGADAPTER cache.
+                if (fnGetStatus) {
+                    ULONG dnStatus = 0, dnProblem = 0;
+                    if (fnGetStatus(&dnStatus, &dnProblem, devData.DevInst, 0) == 0 &&
+                        (dnStatus & 0x00000008u) == 0) {
+                        continue;
+                    }
+                }
+
+                SP_PROPCHANGE_PARAMS pcp = {};
+                pcp.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+                pcp.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+                pcp.StateChange = DICS_PROPCHANGE;
+                pcp.Scope = DICS_FLAG_GLOBAL;
+                pcp.HwProfile = 0;
+
+                BOOL setOk = fnSetParams(hDevInfo, &devData, &pcp.ClassInstallHeader, sizeof(pcp));
+                BOOL callOk = setOk ? fnCallInst(DIF_PROPERTYCHANGE, hDevInfo, &devData) : FALSE;
+                bool devNeedsReboot = (!callOk);
+                if (callOk && fnGetDevParams) {
+                    SP_DEVINSTALL_PARAMS_W dip = {};
+                    dip.cbSize = sizeof(dip);
+                    if (fnGetDevParams(hDevInfo, &devData, &dip) &&
+                        (dip.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART)) != 0) {
+                        devNeedsReboot = true;
+                    }
+                }
+                if (devNeedsReboot) {
+                    outNeedsReboot = true;
+                }
+                if (optLog) {
+                    *optLog += L"      Refreshed DXGADAPTER UMD cache on " +
+                               (instId.empty() ? std::wstring(L"PCI\\VEN_1AF4&DEV_1050") : instId) +
+                               L" (ok=" + (callOk ? L"1" : L"0") +
+                               L", needsReboot=" + (devNeedsReboot ? L"1" : L"0") + L").\r\n";
+                }
+            }
+            fnDestroyList(hDevInfo);
+        }
+    }
+
+    if (hCfg) FreeLibrary(hCfg);
+    if (hSetup) FreeLibrary(hSetup);
+}
+
+bool IsReadableNonEmptyFileCli(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz = {};
+    bool ok = (GetFileSizeEx(h, &sz) && sz.QuadPart > 0);
+    CloseHandle(h);
+    return ok;
+}
+
+// Hybrid user-mode graphics registration for the Microsoft WHCP-signed track (Windows 11 x64, build 22000+):
+// Upstream WHCP viogpu3d v0.6 sets UserModeDriverName slot 0 to "<>" (no D3D9 UMD), omits OpenGL ICD
+// registration, omits 32-bit Vulkan ICD, and ships a 64-bit Vulkan ICD with GDI-only WSI and a Vulkan 1.1
+// instance feature-query bug. While preserving WHCP viogpu3d.sys and UserModeDriverName slots 1-3 strictly
+// untouched (for UEFI Secure Boot ON + TestSigning OFF + CIG/UWP D3D10/11/12), we register Virtual Aero
+// Glass's staged user-mode ICDs under ProgramW6432\Virtual Aero Glass\umd\:
+//   1. D3D9 UMD (slot 0 ONLY): umd\vag_d3d9_umd{,_x86}.dll
+//   2. Vulkan 1.4 ICD (x64 + x86): umd\vag_virtio_icd{,_x86}.json in Khronos\Vulkan\Drivers and
+//      WOW6432Node\Khronos\Vulkan\Drivers, backing up and removing Display\0000\VulkanDriverName
+//      (to VagOrigVulkanDriverName) so vulkan-1.dll enumerates strictly 1 physical device.
+//   3. OpenGL ICD (x64 + x86): arch-isolated umd\gl64\{vag_gallium_wgl.dll,dxil.dll} and
+//      umd\gl86\{vag_gallium_wgl_x86.dll,dxil.dll} via OpenGLDriverName{,Wow} (REG_MULTI_SZ),
+//      OpenGLVersion{,Wow}=1, OpenGLFlags{,Wow}=3.
+//
+// KMD/UMD ABI invariant: VAG's user-mode DLLs are compiled with sizeof(VIOGPU_ESCAPE) == 124
+// (due to VIOGPU_LOG_REQ in wddm_hw.h), whereas upstream WHCP viogpu3d.sys v0.6 has sizeof(VIOGPU_ESCAPE) == 108.
+// Upstream VioGpuAdapter::Escape() validates `PrivateDriverDataSize < sizeof(VIOGPU_ESCAPE)` (not `!=`),
+// so 124 >= 108 succeeds for all standard escapes; tritonDDI9 and vulkan_virtio never rely on custom-only
+// KMD escapes (VIOGPU_LOG / VIOGPU_GET_ACTIVE_REFRESH / VIOGPU_3D_FLAG_KMD_PRIVATE).
+bool EnsureSignedTrackD3D9UmdRegistered(bool restartAdapterIfChanged,
+                                        bool& outAdapterRestartNeedsReboot,
+                                        std::wstring* optLog) {
+    outAdapterRestartNeedsReboot = false;
+    if (!SupportsSignedDriverTrackCurrentOs()) return false;
+
+    std::wstring umdDir = GetSignedTrackD3D9UmdDir();
+    std::wstring umd64Path = umdDir + L"\\vag_d3d9_umd.dll";
+    std::wstring umd32Path = umdDir + L"\\vag_d3d9_umd_x86.dll";
+    std::wstring vk64Dll = umdDir + L"\\vag_vulkan_virtio.dll";
+    std::wstring vk32Dll = umdDir + L"\\vag_vulkan_virtio_x86.dll";
+    std::wstring vk64Json = umdDir + L"\\vag_virtio_icd.json";
+    std::wstring vk32Json = umdDir + L"\\vag_virtio_icd_x86.json";
+    std::wstring gl64Path = umdDir + L"\\gl64\\vag_gallium_wgl.dll";
+    std::wstring gl32Path = umdDir + L"\\gl86\\vag_gallium_wgl_x86.dll";
+
+    const bool has64 = IsReadableNonEmptyFileCli(umd64Path);
+    const bool has32 = IsReadableNonEmptyFileCli(umd32Path);
+    const bool hasVk64 = IsReadableNonEmptyFileCli(vk64Dll);
+    const bool hasVk32 = IsReadableNonEmptyFileCli(vk32Dll);
+    const bool hasGl64 = IsReadableNonEmptyFileCli(gl64Path);
+    const bool hasGl32 = IsReadableNonEmptyFileCli(gl32Path);
+    if (!has64 && !has32 && !hasVk64 && !hasVk32 && !hasGl64 && !hasGl32) return false;
+
+    if (hasVk64) {
+        WriteUtf8FileIfDifferentCli(vk64Json, BuildHybridVulkanIcdJson("vag_vulkan_virtio.dll"));
+    }
+    if (hasVk32) {
+        WriteUtf8FileIfDifferentCli(vk32Json, BuildHybridVulkanIcdJson("vag_vulkan_virtio_x86.dll"));
+    }
+    const bool hasVk64Ready = hasVk64 && IsReadableNonEmptyFileCli(vk64Json);
+    const bool hasVk32Ready = hasVk32 && IsReadableNonEmptyFileCli(vk32Json);
+
+    const REGSAM regRw = KEY_READ | KEY_WRITE | Native64RegFlag();
+    HKEY hClass = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+                      0, regRw, &hClass) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    auto shouldUpdateSlot0 = [](const std::wstring& curSlot0, const std::wstring& targetPath) -> bool {
+        if (_wcsicmp(curSlot0.c_str(), targetPath.c_str()) == 0) return false;
+        // Only fill dxgkrnl's "<>" no-driver placeholder (or heal a moved vag_d3d9_umd path);
+        // never clobber a future upstream WHCP package that ships its own signed D3D9 UMD.
+        return curSlot0.empty() ||
+               curSlot0 == L"<>" ||
+               ContainsInsensitiveWide(curSlot0, L"vag_d3d9_umd");
+    };
+
+    auto applySlot0OnlyMutation = [&](HKEY hSub, const wchar_t* regValName,
+                                      const std::vector<std::wstring>& origSlots,
+                                      const std::wstring& targetPath,
+                                      const wchar_t* archLabel,
+                                      const wchar_t* subName) -> bool {
+        // Guard: require at least 4 WDDM UMD slots (D3D9, D3D10, D3D11, D3D12) or >=2 with non-empty WHCP tail,
+        // and mutate ONLY slot 0 while preserving slots 1..N verbatim.
+        if (origSlots.size() < 2) return false;
+        if (!shouldUpdateSlot0(origSlots[0], targetPath)) return false;
+        for (size_t i = 1; i < origSlots.size(); ++i) {
+            if (origSlots[i].empty()) return false;
+        }
+        std::vector<std::wstring> updated = origSlots;
+        updated[0] = targetPath;
+        if (updated.size() != origSlots.size()) return false;
+        for (size_t i = 1; i < origSlots.size(); ++i) {
+            if (updated[i] != origSlots[i]) return false;
+        }
+        if (WriteRegMultiSzCli(hSub, regValName, updated)) {
+            if (optLog) {
+                *optLog += L"      Registered signed-track D3D9 UMD (" + std::wstring(archLabel) +
+                           L") in Display\\" + std::wstring(subName) + L" -> " + targetPath + L"\r\n";
+            }
+            return true;
+        }
+        return false;
+    };
+
+    auto applyOpenGlHybrid = [&](HKEY hSub, const wchar_t* drvValName,
+                                 const wchar_t* verValName, const wchar_t* flagsValName,
+                                 const std::wstring& targetPath,
+                                 const wchar_t* archLabel, const wchar_t* subName) -> bool {
+        std::vector<std::wstring> curVals;
+        std::wstring curSingle;
+        bool hasMulti = ReadRegMultiSzCli(hSub, drvValName, curVals);
+        if (!hasMulti) {
+            curSingle = ReadRegStringCli(hSub, drvValName);
+        }
+        std::wstring first = hasMulti ? curVals[0] : curSingle;
+        // Never clobber a future upstream WHCP package that ships its own signed OpenGL ICD.
+        bool canReplace = first.empty() || ContainsInsensitiveWide(first, L"vag_gallium_wgl");
+        if (!canReplace) return false;
+
+        DWORD curVer = 0, curFlags = 0;
+        bool sameDrv = hasMulti && curVals.size() == 1 &&
+                       _wcsicmp(curVals[0].c_str(), targetPath.c_str()) == 0;
+        bool sameVer = ReadRegDwordCli(hSub, verValName, curVer) && curVer == 1u;
+        bool sameFlags = ReadRegDwordCli(hSub, flagsValName, curFlags) && curFlags == 3u;
+        if (sameDrv && sameVer && sameFlags) return false;
+
+        std::vector<std::wstring> desired = { targetPath };
+        bool ok = WriteRegMultiSzCli(hSub, drvValName, desired) &&
+                  WriteRegDwordCli(hSub, verValName, 1u) &&
+                  WriteRegDwordCli(hSub, flagsValName, 3u);
+        if (ok && optLog) {
+            *optLog += L"      Registered signed-track OpenGL ICD (" + std::wstring(archLabel) +
+                       L") in Display\\" + std::wstring(subName) + L" -> " + targetPath + L"\r\n";
+        }
+        return ok;
+    };
+
+    bool anySignedAdapterFound = false;
+    bool anyD3d9Changed = false;
+    bool anyOpenGlChanged = false;
+    bool anyVulkanChanged = false;
+    for (DWORD idx = 0; idx < 256; ++idx) {
+        wchar_t sub[64] = {};
+        DWORD subLen = 64;
+        LONG rc = RegEnumKeyExW(hClass, idx, sub, &subLen, nullptr, nullptr, nullptr, nullptr);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS) continue;
+        HKEY hSub = nullptr;
+        if (RegOpenKeyExW(hClass, sub, 0, regRw, &hSub) != ERROR_SUCCESS) continue;
+
+        std::wstring matchId = ReadRegStringCli(hSub, L"MatchingDeviceId");
+        if (ContainsInsensitiveWide(matchId, L"ven_1af4&dev_1050")) {
+            std::wstring prov = ReadRegStringCli(hSub, L"ProviderName");
+            std::vector<std::wstring> umd64, umd32;
+            bool got64 = ReadRegMultiSzCli(hSub, L"UserModeDriverName", umd64);
+            bool got32 = ReadRegMultiSzCli(hSub, L"UserModeDriverNameWow", umd32);
+            bool slot1InDriverStore =
+                (got64 && umd64.size() >= 2 &&
+                 ContainsInsensitiveWide(umd64[1], L"driverstore\\filerepository") &&
+                 ContainsInsensitiveWide(umd64[1], L"neptune_umd.dll"));
+            bool isSignedClassKey =
+                slot1InDriverStore ||
+                (got64 && umd64.size() >= 2 && ContainsInsensitiveWide(prov, L"turing software"));
+
+            if (isSignedClassKey) {
+                anySignedAdapterFound = true;
+                if (has64 && got64 &&
+                    applySlot0OnlyMutation(hSub, L"UserModeDriverName", umd64, umd64Path, L"x64", sub)) {
+                    anyD3d9Changed = true;
+                }
+                if (has32 && got32 &&
+                    applySlot0OnlyMutation(hSub, L"UserModeDriverNameWow", umd32, umd32Path, L"x86 WoW64", sub)) {
+                    anyD3d9Changed = true;
+                }
+
+                // Hybrid Vulkan single-device dedup: back up and remove WHCP Display\0000\VulkanDriverName
+                // (so Khronos vulkan-1.dll does not enumerate a duplicate physical device alongside
+                // HKLM\SOFTWARE[\WOW6432Node]\Khronos\Vulkan\Drivers).
+                if (hasVk64Ready) {
+                    std::wstring curVk = ReadRegStringCli(hSub, L"VulkanDriverName");
+                    if (!curVk.empty()) {
+                        std::wstring origBackup = ReadRegStringCli(hSub, L"VagOrigVulkanDriverName");
+                        if (origBackup.empty() && !ContainsInsensitiveWide(curVk, L"vag_virtio_icd")) {
+                            WriteRegStringCli(hSub, L"VagOrigVulkanDriverName", curVk);
+                        }
+                        if (RegDeleteValueW(hSub, L"VulkanDriverName") == ERROR_SUCCESS) {
+                            anyVulkanChanged = true;
+                            if (optLog) {
+                                *optLog += L"      Deduped WHCP Display\\" + std::wstring(sub) +
+                                           L"\\VulkanDriverName (backed up to VagOrigVulkanDriverName)\r\n";
+                            }
+                        }
+                    }
+                }
+                if (hasVk32Ready) {
+                    std::wstring curVkWow = ReadRegStringCli(hSub, L"VulkanDriverNameWow");
+                    if (!curVkWow.empty() && RegDeleteValueW(hSub, L"VulkanDriverNameWow") == ERROR_SUCCESS) {
+                        anyVulkanChanged = true;
+                    }
+                }
+
+                // Hybrid OpenGL ICD (Gallium WGL + co-located Microsoft-signed dxil.dll).
+                if (hasGl64 &&
+                    applyOpenGlHybrid(hSub, L"OpenGLDriverName", L"OpenGLVersion", L"OpenGLFlags",
+                                      gl64Path, L"x64", sub)) {
+                    anyOpenGlChanged = true;
+                }
+                if (hasGl32 &&
+                    applyOpenGlHybrid(hSub, L"OpenGLDriverNameWow", L"OpenGLVersionWow", L"OpenGLFlagsWow",
+                                      gl32Path, L"x86 WoW64", sub)) {
+                    anyOpenGlChanged = true;
+                }
+            }
+        }
+        RegCloseKey(hSub);
+    }
+    RegCloseKey(hClass);
+
+    if (anySignedAdapterFound) {
+        auto registerKhronosVulkanIcd = [&](const wchar_t* subKey, const std::wstring& jsonPath,
+                                            const wchar_t* archLabel) {
+            HKEY hk = nullptr;
+            DWORD disp = 0;
+            if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, subKey, 0, nullptr, 0, regRw, nullptr, &hk, &disp) == ERROR_SUCCESS) {
+                DWORD cur = 0xFFFFFFFFu;
+                if (!ReadRegDwordCli(hk, jsonPath.c_str(), cur) || cur != 0u) {
+                    if (WriteRegDwordCli(hk, jsonPath.c_str(), 0u)) {
+                        anyVulkanChanged = true;
+                        if (optLog) {
+                            *optLog += L"      Registered signed-track Vulkan ICD (" + std::wstring(archLabel) +
+                                       L") -> " + jsonPath + L"\r\n";
+                        }
+                    }
+                }
+                RegCloseKey(hk);
+            }
+        };
+        if (hasVk64Ready) {
+            registerKhronosVulkanIcd(L"SOFTWARE\\Khronos\\Vulkan\\Drivers", vk64Json, L"x64");
+        }
+        if (hasVk32Ready) {
+            registerKhronosVulkanIcd(L"SOFTWARE\\WOW6432Node\\Khronos\\Vulkan\\Drivers", vk32Json, L"x86 WoW64");
+        }
+    }
+
+    const bool anyChanged = anyD3d9Changed || anyVulkanChanged || anyOpenGlChanged;
+    if ((anyD3d9Changed || anyOpenGlChanged) && restartAdapterIfChanged) {
+        RestartStartedVirtioGpuAdaptersDynamicCli(outAdapterRestartNeedsReboot, optLog);
+    }
+    // win32k caches Display\0000\OpenGLDriverName until reboot; signal reboot when OpenGL ICD was newly bound.
+    if (anyOpenGlChanged && restartAdapterIfChanged) {
+        outAdapterRestartNeedsReboot = true;
+    }
+    return anyChanged;
+}
+
+std::vector<vag_driver_verify::VirtioFsDeviceInfo> InspectPresentVirtioFsDevicesCli() {
+    std::vector<vag_driver_verify::VirtioFsDeviceInfo> result;
+    const REGSAM regRead = KEY_READ | Native64RegFlag();
+
+    typedef HANDLE(WINAPI* PFN_SetupDiGetClassDevsW)(const GUID*, PCWSTR, HWND, DWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiEnumDeviceInfo)(HANDLE, DWORD, PSP_DEVINFO_DATA);
+    typedef BOOL(WINAPI* PFN_SetupDiGetDeviceInstanceIdW)(HANDLE, PSP_DEVINFO_DATA, PWSTR, DWORD, PDWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiGetDeviceRegistryPropertyW)(
+        HANDLE, PSP_DEVINFO_DATA, DWORD, PDWORD, PBYTE, DWORD, PDWORD);
+    typedef BOOL(WINAPI* PFN_SetupDiDestroyDeviceInfoList)(HANDLE);
+    typedef DWORD(WINAPI* PFN_CM_Get_DevNode_Status)(PULONG, PULONG, DWORD, ULONG);
+
+    HMODULE hSetup = LoadLibraryW(L"setupapi.dll");
+    HMODULE hCfg = LoadLibraryW(L"cfgmgr32.dll");
+    auto fnGetClassDevs = hSetup ? reinterpret_cast<PFN_SetupDiGetClassDevsW>(
+                                       GetProcAddress(hSetup, "SetupDiGetClassDevsW")) : nullptr;
+    auto fnEnumDev = hSetup ? reinterpret_cast<PFN_SetupDiEnumDeviceInfo>(
+                                  GetProcAddress(hSetup, "SetupDiEnumDeviceInfo")) : nullptr;
+    auto fnGetInstId = hSetup ? reinterpret_cast<PFN_SetupDiGetDeviceInstanceIdW>(
+                                    GetProcAddress(hSetup, "SetupDiGetDeviceInstanceIdW")) : nullptr;
+    auto fnGetRegProp = hSetup ? reinterpret_cast<PFN_SetupDiGetDeviceRegistryPropertyW>(
+                                     GetProcAddress(hSetup, "SetupDiGetDeviceRegistryPropertyW")) : nullptr;
+    auto fnDestroyList = hSetup ? reinterpret_cast<PFN_SetupDiDestroyDeviceInfoList>(
+                                      GetProcAddress(hSetup, "SetupDiDestroyDeviceInfoList")) : nullptr;
+    auto fnGetStatus = hCfg ? reinterpret_cast<PFN_CM_Get_DevNode_Status>(
+                                  GetProcAddress(hCfg, "CM_Get_DevNode_Status")) : nullptr;
+
+    std::wstring svcImgPath;
+    {
+        HKEY hSvc = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\VirtioFsDrv",
+                          0, regRead, &hSvc) == ERROR_SUCCESS) {
+            svcImgPath = ReadRegStringCli(hSvc, L"ImagePath");
+            RegCloseKey(hSvc);
+        }
+    }
+
+    if (fnGetClassDevs && fnEnumDev && fnDestroyList) {
+        HANDLE hDevInfo = fnGetClassDevs(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+        if (hDevInfo != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA devData = {};
+            devData.cbSize = sizeof(devData);
+            for (DWORD idx = 0; fnEnumDev(hDevInfo, idx, &devData); ++idx) {
+                std::wstring instId;
+                if (fnGetInstId) {
+                    wchar_t instBuf[512] = {};
+                    if (fnGetInstId(hDevInfo, &devData, instBuf, 512, nullptr)) {
+                        instId = instBuf;
+                    }
+                }
+                bool matched = ContainsInsensitiveWide(instId, L"ven_1af4&dev_105a");
+                if (!matched && fnGetRegProp) {
+                    DWORD type = 0, needed = 0;
+                    fnGetRegProp(hDevInfo, &devData, SPDRP_HARDWAREID, &type, nullptr, 0, &needed);
+                    if (needed >= sizeof(wchar_t) && needed <= 65536) {
+                        std::vector<BYTE> buf(needed + 2 * sizeof(wchar_t), 0);
+                        if (fnGetRegProp(hDevInfo, &devData, SPDRP_HARDWAREID, &type, buf.data(), needed, &needed)) {
+                            const wchar_t* p = reinterpret_cast<const wchar_t*>(buf.data());
+                            while (*p) {
+                                if (ContainsInsensitiveWide(p, L"ven_1af4&dev_105a")) {
+                                    matched = true;
+                                    break;
+                                }
+                                p += wcslen(p) + 1;
+                            }
+                        }
+                    }
+                }
+                if (!matched) continue;
+
+                vag_driver_verify::VirtioFsDeviceInfo info;
+                info.instanceId = instId;
+                if (fnGetStatus) {
+                    ULONG dnStatus = 0, dnProblem = 0;
+                    if (fnGetStatus(&dnStatus, &dnProblem, devData.DevInst, 0) == 0) {
+                        info.devNodeStatus = dnStatus;
+                        info.problemNumber = dnProblem;
+                        info.hasStatus = true;
+                    }
+                }
+                if (!instId.empty()) {
+                    HKEY hEnum = nullptr;
+                    std::wstring enumPath = L"SYSTEM\\CurrentControlSet\\Enum\\" + instId;
+                    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enumPath.c_str(), 0, regRead, &hEnum) == ERROR_SUCCESS) {
+                        info.service = ReadRegStringCli(hEnum, L"Service");
+                        std::wstring drvKey = ReadRegStringCli(hEnum, L"Driver");
+                        RegCloseKey(hEnum);
+                        if (!drvKey.empty()) {
+                            HKEY hCls = nullptr;
+                            std::wstring clsPath = L"SYSTEM\\CurrentControlSet\\Control\\Class\\" + drvKey;
+                            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, clsPath.c_str(), 0, regRead, &hCls) == ERROR_SUCCESS) {
+                                info.driverVersion = ReadRegStringCli(hCls, L"DriverVersion");
+                                RegCloseKey(hCls);
+                            }
+                        }
+                    }
+                }
+                if (info.driverVersion.empty() && svcImgPath.empty()) {
+                    info.track = L"none";
+                } else if (ContainsInsensitiveWide(svcImgPath, L"driverstore\\filerepository") ||
+                           vag_driver_verify::StartsWithInsensitiveAscii(info.driverVersion, L"100.103.")) {
+                    info.track = L"signed";
+                } else {
+                    info.track = L"custom";
+                }
+                result.push_back(std::move(info));
+            }
+            fnDestroyList(hDevInfo);
+        }
+    }
+
+    if (hCfg) FreeLibrary(hCfg);
+    if (hSetup) FreeLibrary(hSetup);
+    return result;
+}
+
+std::wstring ClassifyDeviceDisplayDriverTrackCli(const vag_driver_verify::VirtioGpuDeviceInfo& d) {
+    const REGSAM regRead = KEY_READ | Native64RegFlag();
+    if (!d.driverKey.empty()) {
+        HKEY hCls = nullptr;
+        std::wstring clsPath = L"SYSTEM\\CurrentControlSet\\Control\\Class\\" + d.driverKey;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, clsPath.c_str(), 0, regRead, &hCls) == ERROR_SUCCESS) {
+            std::wstring prov = ReadRegStringCli(hCls, L"ProviderName");
+            std::vector<std::wstring> umd64;
+            bool got64 = ReadRegMultiSzCli(hCls, L"UserModeDriverName", umd64);
+            RegCloseKey(hCls);
+            if (ContainsInsensitiveWide(prov, L"turing software") ||
+                (got64 && umd64.size() >= 2 && ContainsInsensitiveWide(umd64[1], L"driverstore\\filerepository"))) {
+                return L"signed";
+            }
+        }
+    }
+    HKEY hSvc = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\VioGpu3D",
+                      0, regRead, &hSvc) == ERROR_SUCCESS) {
+        std::wstring img = ReadRegStringCli(hSvc, L"ImagePath");
+        RegCloseKey(hSvc);
+        if (ContainsInsensitiveWide(img, L"driverstore\\filerepository")) {
+            return L"signed";
+        }
+    }
+    return d.driverVersion.empty() ? L"none" : L"custom";
+}
+
+int ExecuteDriverTrackSwitchCli(const std::wstring& requestedTrackArg,
+                                const std::wstring& rawRootArg,
+                                std::wstring& outResolvedTrack,
+                                std::wstring& outLog,
+                                std::wstring& outError,
+                                bool& outNeedsReboot) {
+    outNeedsReboot = false;
+    outError.clear();
+    outResolvedTrack.clear();
+
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    const bool is64 = Is64BitWindows();
+    const bool secureBoot = IsUefiSecureBootEnabled();
+    const bool testSignBoot = IsTestSigningActiveOnCurrentBoot();
+
+    std::wstring rootDir = rawRootArg;
+    while (!rootDir.empty() && (rootDir.back() == L'\\' || rootDir.back() == L'/')) {
+        if (rootDir.size() == 3 && rootDir[1] == L':') break;
+        rootDir.pop_back();
+    }
+    if (rootDir.empty() || vag_driver_verify::EqualsInsensitiveAscii(rootDir, L"auto")) {
+        rootDir = AutoDiscoverMountedGuestToolsRootCli();
+    }
+    if (rootDir.empty()) {
+        outError = L"Guest Tools installation media not found (mount VirtualAeroGlassTools.iso first).";
+        outLog += L"ERROR: " + outError + L"\r\n";
+        return 1;
+    }
+    if (rootDir.back() != L'\\') rootDir.push_back(L'\\');
+
+    std::wstring track = vag_driver_verify::TrimWide(requestedTrackArg);
+    for (auto& c : track) c = vag_driver_verify::AsciiLower(c);
+    const bool signedPkgPresent = FileExistsNormal(rootDir + L"drivers\\wddm-signed-x64\\viogpu3d.inf");
+    const bool signedEligible = is64 && (nt.major > 10 || (nt.major == 10 && nt.build >= 22000));
+
+    if (track.empty() || track == L"auto") {
+        std::string smbiosTrack = ReadSmbiosDesiredDriverTrack();
+        if (smbiosTrack == "signed" && signedEligible && signedPkgPresent) {
+            track = L"signed";
+        } else if (smbiosTrack == "custom") {
+            track = L"custom";
+        } else if (signedEligible && signedPkgPresent) {
+            track = L"signed";
+        } else {
+            track = L"custom";
+        }
+    }
+
+    if (track != L"signed" && track != L"custom") {
+        outError = L"Unrecognized driver track '" + track + L"' (expected 'signed', 'custom', or 'auto').";
+        outLog += L"ERROR: " + outError + L"\r\n";
+        return 1;
+    }
+    outResolvedTrack = track;
+
+    outLog += L"      Driver track target: " + track +
+              L" (NT " + std::to_wstring(nt.major) + L"." + std::to_wstring(nt.minor) +
+              L"." + std::to_wstring(nt.build) + (is64 ? L" x64" : L" x86") +
+              L", TestSigningBoot=" + (testSignBoot ? L"1" : L"0") +
+              L", SecureBoot=" + (secureBoot ? L"1" : L"0") + L")\r\n";
+
+    if (track == L"signed" && !signedEligible) {
+        outError = L"Microsoft-signed VirtIO 3D/FS drivers require 64-bit Windows 11 (build 22000+).";
+        outLog += L"ERROR: " + outError + L"\r\n";
+        return 41;
+    }
+    if (track == L"custom" && secureBoot) {
+        outError = L"UEFI Secure Boot is enabled; disable Secure Boot before switching to test-signed custom drivers.";
+        outLog += L"ERROR: " + outError + L"\r\n";
+        return 40;
+    }
+
+    auto resolveInfsForTrack = [&](const std::wstring& tr, std::wstring& outGpu, std::wstring& outVfs) {
+        outGpu.clear();
+        outVfs.clear();
+        if (tr == L"signed") {
+            outGpu = rootDir + L"drivers\\wddm-signed-x64\\viogpu3d.inf";
+            outVfs = rootDir + L"drivers\\viofs-signed-x64\\viofs.inf";
+        } else {
+            std::wstring archTag = is64 ? L"x64" : L"x86";
+            if (nt.major >= 10) {
+                outGpu = rootDir + L"drivers\\wddm-modern-" + archTag + L"\\viogpu3d.inf";
+                outVfs = rootDir + L"drivers\\viofs-modern-" + archTag + L"\\viofs.inf";
+            } else if (nt.major == 6 && nt.minor >= 2) {
+                outGpu = rootDir + L"drivers\\wddm-win8-" + archTag + L"\\viogpu3d.inf";
+                outVfs = rootDir + L"drivers\\viofs-modern-" + archTag + L"\\viofs.inf";
+            } else if (nt.major == 6 && nt.minor == 1) {
+                outGpu = rootDir + (is64 ? L"drivers\\viogpu3d\\viogpu3d.inf" : L"drivers\\viogpu3d-x86\\viogpu3d.inf");
+                outVfs = rootDir + L"drivers\\viofs-win7-" + archTag + L"\\viofs.inf";
+            } else if (nt.major == 6 && nt.minor == 0) {
+                outGpu = rootDir + L"drivers\\vista-" + archTag + L"\\viogpu3d.inf";
+            }
+        }
+    };
+
+    std::wstring wddmInf, viofsInf;
+    resolveInfsForTrack(track, wddmInf, viofsInf);
+
+    if (wddmInf.empty() || !FileExistsNormal(wddmInf)) {
+        outError = L"Display driver INF not found: " + wddmInf;
+        outLog += L"ERROR: " + outError + L"\r\n";
+        return 1;
+    }
+
+    // Snapshot previous track INFs so we can attempt clean rollback if opposite OEM deletion
+    // was already performed and target installation or strict verification fails.
+    std::string prevTrackUtf8 = ClassifyInstalledDisplayDriverTrack(ReadInstalledDisplayDriverVersion());
+    std::wstring prevTrackW = Utf8ToWide(prevTrackUtf8);
+    std::wstring prevWddmInf, prevViofsInf;
+    if (prevTrackW == L"signed" || prevTrackW == L"custom") {
+        resolveInfsForTrack(prevTrackW, prevWddmInf, prevViofsInf);
+    }
+
+    auto targetInfRaw = ReadFileBytesLimitedCli(wddmInf, 2 * 1024 * 1024);
+    std::wstring targetVer = vag_driver_verify::ParseDriverVersionFromInfText(
+        vag_driver_verify::DecodeInfBytesToWide(targetInfRaw));
+    vag_driver_verify::QuadVersion targetQuad = vag_driver_verify::ParseQuadVersion(targetVer);
+
+    const bool hasViofsInf = (!viofsInf.empty() && FileExistsNormal(viofsInf));
+    std::wstring targetViofsVer;
+    vag_driver_verify::QuadVersion targetViofsQuad;
+    if (hasViofsInf) {
+        auto vfsRaw = ReadFileBytesLimitedCli(viofsInf, 2 * 1024 * 1024);
+        targetViofsVer = vag_driver_verify::ParseDriverVersionFromInfText(
+            vag_driver_verify::DecodeInfBytesToWide(vfsRaw));
+        targetViofsQuad = vag_driver_verify::ParseQuadVersion(targetViofsVer);
+    }
+    const bool hasPresentViofsDev = !InspectPresentVirtioFsDevicesCli().empty();
+    if (track == L"signed" && hasPresentViofsDev && !hasViofsInf) {
+        outError = L"Signed VirtIO-FS driver INF not found: " + viofsInf;
+        outLog += L"ERROR: " + outError + L"\r\n";
+        return 1;
+    }
+
+    std::wstring pnpUtil = GetNativeSystem32Path(L"pnputil.exe");
+    std::wstring bcdEdit = GetNativeSystem32Path(L"bcdedit.exe");
+
+    auto deleteOppositeOems = [&](bool wantDeleteSigned) {
+        auto staged = ScanDriverStoreOemInfsCli();
+        std::vector<StagedOemInfEntry> activeInUse;
+        // Pass 1: Delete all inactive opposite-track OEM INFs without /uninstall or /force (~50 ms each,
+        // avoiding an O(N) storm of cascading WDDM device re-installs across historical DriverStore packages).
+        for (const auto& e : staged) {
+            if (e.isSignedTrack != wantDeleteSigned) continue;
+            DWORD delRc = 1;
+            std::wstring delOut;
+            std::wstring fastCmd = (nt.major >= 10)
+                ? (L"\"" + pnpUtil + L"\" /delete-driver " + e.oemName)
+                : (L"\"" + pnpUtil + L"\" -d " + e.oemName);
+            if (RunProcessCaptureCli(fastCmd, 30000, delRc, delOut) && delRc == 0) {
+                outLog += L"      Unstaged inactive opposite-track package " + e.oemName +
+                          L" (ver=" + e.driverVer + L").\r\n";
+            } else {
+                activeInUse.push_back(e);
+            }
+        }
+        // Pass 2: Force-uninstall only the active bound opposite-track OEM INF(s) (at most 1 GPU + 1 VioFS).
+        for (const auto& e : activeInUse) {
+            DWORD delRc = 1;
+            std::wstring delOut;
+            std::wstring cmd1 = L"\"" + pnpUtil + L"\" /delete-driver " + e.oemName + L" /uninstall /force";
+            if (!RunProcessCaptureCli(cmd1, 60000, delRc, delOut) || delRc != 0) {
+                std::wstring cmd2 = L"\"" + pnpUtil + L"\" /delete-driver " + e.oemName + L" /force";
+                if (!RunProcessCaptureCli(cmd2, 60000, delRc, delOut) || delRc != 0) {
+                    std::wstring cmd3 = L"\"" + pnpUtil + L"\" -f -d " + e.oemName;
+                    RunProcessCaptureCli(cmd3, 60000, delRc, delOut);
+                }
+            }
+            outLog += L"      Removed active opposite-track package " + e.oemName +
+                      L" (ver=" + e.driverVer + L", rc=" + std::to_wstring(delRc) + L").\r\n";
+        }
+    };
+
+    auto stageInfViaPnpUtil = [&](const std::wstring& inf, DWORD& outPnpRc) -> bool {
+        std::wstring outTxt;
+        std::wstring cmd = (nt.major >= 10)
+            ? (L"\"" + pnpUtil + L"\" /add-driver \"" + inf + L"\"")
+            : (L"\"" + pnpUtil + L"\" -a \"" + inf + L"\"");
+        bool launched = RunProcessCaptureCli(cmd, 60000, outPnpRc, outTxt);
+        outLog += L"      pnputil stage (" + inf + L") -> rc=" + std::to_wstring(outPnpRc) + L"\r\n";
+        if (!outTxt.empty()) outLog += outTxt + L"\r\n";
+        return launched && (outPnpRc == 0 || outPnpRc == 259 || outPnpRc == 3010);
+    };
+
+    auto installInfViaPnpUtil = [&](const std::wstring& inf, DWORD& outPnpRc) -> bool {
+        std::wstring outTxt;
+        std::wstring cmd = (nt.major >= 10)
+            ? (L"\"" + pnpUtil + L"\" /add-driver \"" + inf + L"\" /install")
+            : (L"\"" + pnpUtil + L"\" -i -a \"" + inf + L"\"");
+        bool launched = RunProcessCaptureCli(cmd, 90000, outPnpRc, outTxt);
+        outLog += L"      pnputil (" + inf + L") -> rc=" + std::to_wstring(outPnpRc) + L"\r\n";
+        if (!outTxt.empty()) outLog += outTxt + L"\r\n";
+        if (outPnpRc == 3010) outNeedsReboot = true;
+        return launched;
+    };
+
+    bool bcdEnabledTestSigningByUs = false;
+    auto rollbackPriorTrack = [&]() {
+        outLog += L"      Attempting rollback to prior driver track '" + prevTrackW + L"'...\r\n";
+        if (bcdEnabledTestSigningByUs && !testSignBoot && !secureBoot && FileExistsNormal(bcdEdit)) {
+            DWORD rbBcdRc = 1;
+            std::wstring rbBcdOut;
+            RunProcessCaptureCli(L"\"" + bcdEdit + L"\" /set testsigning off", 15000, rbBcdRc, rbBcdOut);
+            outLog += L"      Rollback bcdedit /set testsigning off -> rc=" + std::to_wstring(rbBcdRc) + L"\r\n";
+        }
+        if (prevTrackW != track && (prevTrackW == L"signed" || prevTrackW == L"custom")) {
+            if (!prevWddmInf.empty() && FileExistsNormal(prevWddmInf)) {
+                DWORD rbRc = 1;
+                installInfViaPnpUtil(prevWddmInf, rbRc);
+            }
+            if (!prevViofsInf.empty() && FileExistsNormal(prevViofsInf)) {
+                DWORD rbRc = 1;
+                installInfViaPnpUtil(prevViofsInf, rbRc);
+            }
+        }
+        StartServiceBestEffortCli(L"vgpusrv");
+        StartServiceBestEffortCli(L"VirtioFsSvc");
+    };
+
+    auto verifyViofsBinding = [&](bool allowCode52NeedsReboot, DWORD vfsRc) -> bool {
+        if (!hasViofsInf) return true;
+        if (vfsRc != 0 && vfsRc != 259 && vfsRc != 3010) {
+            outError = L"VirtIO-FS driver installation failed (pnputil=" + std::to_wstring(vfsRc) + L").";
+            outLog += L"ERROR: " + outError + L"\r\n";
+            return false;
+        }
+        auto vfsDevices = InspectPresentVirtioFsDevicesCli();
+        if (vfsDevices.empty()) return true;
+        for (const auto& vd : vfsDevices) {
+            auto vev = vag_driver_verify::EvaluateVirtioFsTrackSwitch(
+                vd, targetViofsQuad, track, /*testSigningActive=*/!allowCode52NeedsReboot);
+            if (vev.verdict == vag_driver_verify::BindingVerdict::NeedsReboot) {
+                outNeedsReboot = true;
+            } else if (vev.verdict != vag_driver_verify::BindingVerdict::Ok) {
+                outError = L"VirtIO-FS verification failed on " + vd.instanceId +
+                           L" (Service=" + vd.service + L", Track=" + vd.track +
+                           L", Ver=" + vd.driverVersion + L", Expected=" + targetViofsVer +
+                           L", Problem=" + std::to_wstring(vd.problemNumber) +
+                           L", pnputil=" + std::to_wstring(vfsRc) + L").";
+                outLog += L"ERROR: " + outError + L"\r\n";
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Release service handles on vgpusrv / VirtioFsSvc before swapping KMDs.
+    StopServiceAndWaitCli(L"vgpusrv", 5000);
+    StopServiceAndWaitCli(L"VirtioFsSvc", 5000);
+
+    if (track == L"signed") {
+        // Stage isolated D3D9/D3D9Ex-on-D3D11 user-mode driver DLLs for slot 0 before binding WHCP viogpu3d.
+        StageSignedTrackD3D9UmdFilesFromRootCli(rootDir, outLog);
+
+        // 1) Pre-stage BOTH WHCP packages into DriverStore BEFORE removing any opposite-track OEMs.
+        DWORD stageRc = 1;
+        if (!stageInfViaPnpUtil(wddmInf, stageRc)) {
+            outError = L"Failed to stage signed viogpu3d.inf into DriverStore (pnputil=" + std::to_wstring(stageRc) + L").";
+            outLog += L"ERROR: " + outError + L"\r\n";
+            return 1;
+        }
+        if (hasViofsInf) {
+            DWORD vfsStageRc = 1;
+            if (!stageInfViaPnpUtil(viofsInf, vfsStageRc)) {
+                outError = L"Failed to stage signed viofs.inf into DriverStore (pnputil=" + std::to_wstring(vfsStageRc) + L").";
+                outLog += L"ERROR: " + outError + L"\r\n";
+                return 1;
+            }
+        }
+
+        // 2) Remove opposite-track custom packages before binding so newer custom dates never shadow WHCP 58000.
+        deleteOppositeOems(/*wantDeleteSigned=*/false);
+
+        // 3) Install & bind WHCP viogpu3d + viofs.
+        DWORD gpuRc = 1;
+        if (!installInfViaPnpUtil(wddmInf, gpuRc)) {
+            outError = L"Failed to launch pnputil.exe for signed viogpu3d.inf.";
+            outLog += L"ERROR: " + outError + L"\r\n";
+            rollbackPriorTrack();
+            return 1;
+        }
+        DWORD vfsRc = 0;
+        if (hasViofsInf && !installInfViaPnpUtil(viofsInf, vfsRc)) {
+            outError = L"Failed to launch pnputil.exe for signed viofs.inf.";
+            outLog += L"ERROR: " + outError + L"\r\n";
+            rollbackPriorTrack();
+            return 1;
+        }
+
+        CleanupCustomModernLeftoversForSignedTrackCli(outLog);
+
+        // 4) Strictly verify BOTH WHCP viogpu3d (exact track + exact version; Code 52 NEVER tolerated)
+        //    and WHCP viofs bound cleanly BEFORE disabling BCD testsigning.
+        auto devices = InspectPresentVirtioGpuDevicesCli();
+        if (!devices.empty()) {
+            for (const auto& d : devices) {
+                std::wstring devTrack = ClassifyDeviceDisplayDriverTrackCli(d);
+                auto ev = vag_driver_verify::EvaluateVirtioGpuTrackSwitch(
+                    d, targetQuad, L"signed", devTrack, /*testSigningActive=*/true);
+                if (ev.verdict == vag_driver_verify::BindingVerdict::NeedsReboot) {
+                    outNeedsReboot = true;
+                } else if (ev.verdict != vag_driver_verify::BindingVerdict::Ok) {
+                    outError = L"Signed VioGpu3D verification failed on " + d.instanceId +
+                               L" (Service=" + d.service + L", Track=" + devTrack +
+                               L", Ver=" + d.driverVersion + L", Expected=" + targetVer +
+                               L", Problem=" + std::to_wstring(d.problemNumber) +
+                               L", pnputil=" + std::to_wstring(gpuRc) + L"). Keeping BCD signing policy unchanged.";
+                    outLog += L"ERROR: " + outError + L"\r\n";
+                    rollbackPriorTrack();
+                    return 1;
+                }
+            }
+        } else if (FindStagedVioGpu3dVersionCli(is64, targetQuad).empty()) {
+            outError = L"Signed VioGpu3D v" + targetVer + L" did not stage into DriverStore (pnputil=" + std::to_wstring(gpuRc) + L").";
+            outLog += L"ERROR: " + outError + L"\r\n";
+            rollbackPriorTrack();
+            return 1;
+        }
+
+        if (!verifyViofsBinding(/*allowCode52NeedsReboot=*/false, vfsRc)) {
+            rollbackPriorTrack();
+            return 1;
+        }
+
+        if (!secureBoot && FileExistsNormal(bcdEdit)) {
+            DWORD bcdRc = 1;
+            std::wstring bcdOut;
+            RunProcessCaptureCli(L"\"" + bcdEdit + L"\" /set testsigning off", 15000, bcdRc, bcdOut);
+            outLog += L"      bcdedit /set testsigning off -> rc=" + std::to_wstring(bcdRc) + L"\r\n";
+            if (bcdRc == 0 && testSignBoot) {
+                outNeedsReboot = true;
+            }
+        }
+
+        // 5) Populate slot 0 ("<>" -> vag_d3d9_umd{,_x86}.dll) for D3D8/D3D9/D3D9Ex acceleration on DXMT/D3D11,
+        //    and hot-refresh dxgkrnl's DXGADAPTER cache immediately when no reboot is pending.
+        bool umdRestartNeedsReboot = false;
+        EnsureSignedTrackD3D9UmdRegistered(/*restartAdapterIfChanged=*/!outNeedsReboot,
+                                           umdRestartNeedsReboot, &outLog);
+        if (umdRestartNeedsReboot) {
+            outNeedsReboot = true;
+        }
+    } else {
+        // Custom Test-Signed Track
+        std::wstring certErr;
+        if (!ImportAllDriverTestCertsFromRootCli(rootDir, outLog, certErr)) {
+            outError = certErr;
+            outLog += L"ERROR: " + outError + L"\r\n";
+            return 1;
+        }
+
+        // Pre-stage BOTH custom packages BEFORE touching BCD or removing WHCP packages so certificate/catalog
+        // errors abort cleanly with zero side effects.
+        DWORD stageRc = 1;
+        if (!stageInfViaPnpUtil(wddmInf, stageRc)) {
+            outError = L"Failed to stage custom viogpu3d.inf into DriverStore (pnputil=" + std::to_wstring(stageRc) + L").";
+            outLog += L"ERROR: " + outError + L"\r\n";
+            return 1;
+        }
+        if (hasViofsInf) {
+            DWORD vfsStageRc = 1;
+            if (!stageInfViaPnpUtil(viofsInf, vfsStageRc)) {
+                outError = L"Failed to stage custom viofs.inf into DriverStore (pnputil=" + std::to_wstring(vfsStageRc) + L").";
+                outLog += L"ERROR: " + outError + L"\r\n";
+                return 1;
+            }
+        }
+
+        if (FileExistsNormal(bcdEdit)) {
+            DWORD bcdRc = 1;
+            std::wstring bcdOut;
+            if (!RunProcessCaptureCli(L"\"" + bcdEdit + L"\" /set testsigning on", 15000, bcdRc, bcdOut) || bcdRc != 0) {
+                outError = L"bcdedit /set testsigning on failed (rc=" + std::to_wstring(bcdRc) + L"). " + bcdOut;
+                outLog += L"ERROR: " + outError + L"\r\n";
+                return 1;
+            }
+            bcdEnabledTestSigningByUs = true;
+            outLog += L"      bcdedit /set testsigning on -> rc=0\r\n";
+            if (!testSignBoot) {
+                outNeedsReboot = true;
+            }
+        }
+
+        // Remove higher-ranked WHCP packages FIRST so Windows PnP does not refuse custom drivers with rc=259.
+        deleteOppositeOems(/*wantDeleteSigned=*/true);
+
+        DWORD gpuRc = 1;
+        if (!installInfViaPnpUtil(wddmInf, gpuRc)) {
+            outError = L"Failed to launch pnputil.exe for custom viogpu3d.inf.";
+            outLog += L"ERROR: " + outError + L"\r\n";
+            rollbackPriorTrack();
+            return 1;
+        }
+        DWORD vfsRc = 0;
+        if (hasViofsInf && !installInfViaPnpUtil(viofsInf, vfsRc)) {
+            outError = L"Failed to launch pnputil.exe for custom viofs.inf.";
+            outLog += L"ERROR: " + outError + L"\r\n";
+            rollbackPriorTrack();
+            return 1;
+        }
+
+        auto devices = InspectPresentVirtioGpuDevicesCli();
+        if (!devices.empty()) {
+            for (const auto& d : devices) {
+                std::wstring devTrack = ClassifyDeviceDisplayDriverTrackCli(d);
+                auto ev = vag_driver_verify::EvaluateVirtioGpuTrackSwitch(
+                    d, targetQuad, L"custom", devTrack, testSignBoot);
+                if (ev.verdict == vag_driver_verify::BindingVerdict::NeedsReboot) {
+                    outNeedsReboot = true;
+                } else if (ev.verdict != vag_driver_verify::BindingVerdict::Ok) {
+                    outError = L"Custom VioGpu3D verification failed on " + d.instanceId +
+                               L" (Service=" + d.service + L", Track=" + devTrack +
+                               L", Ver=" + d.driverVersion + L", Expected=" + targetVer +
+                               L", Problem=" + std::to_wstring(d.problemNumber) +
+                               L", pnputil=" + std::to_wstring(gpuRc) + L").";
+                    outLog += L"ERROR: " + outError + L"\r\n";
+                    rollbackPriorTrack();
+                    return 1;
+                }
+            }
+        } else if (FindStagedVioGpu3dVersionCli(is64, targetQuad).empty()) {
+            outError = L"Custom VioGpu3D v" + targetVer + L" did not stage into DriverStore (pnputil=" + std::to_wstring(gpuRc) + L").";
+            outLog += L"ERROR: " + outError + L"\r\n";
+            rollbackPriorTrack();
+            return 1;
+        }
+
+        if (!verifyViofsBinding(/*allowCode52NeedsReboot=*/!testSignBoot, vfsRc)) {
+            rollbackPriorTrack();
+            return 1;
+        }
+
+        // Remove any prior signed-track hybrid Khronos\Vulkan\Drivers & VagOrigVulkanDriverName
+        // entries so the custom track exposes strictly 1 Vulkan physical device and zero stale keys.
+        CleanupHybridSignedIcdRegistrationsForCustomTrackCli(outLog);
+
+        if (signedEligible) {
+            StageSignedTrackD3D9UmdFilesFromRootCli(rootDir, outLog);
+        }
+    }
+
+    // Record active track metadata in HKLM\SOFTWARE\VirtualAeroGlass\GuestTools.
+    {
+        HKEY hGt = nullptr;
+        DWORD disp = 0;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\VirtualAeroGlass\\GuestTools",
+                            0, nullptr, 0, KEY_WRITE | Native64RegFlag(), nullptr, &hGt, &disp) == ERROR_SUCCESS) {
+            RegSetValueExW(hGt, L"InstalledDriverTrack", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(track.c_str()),
+                           (DWORD)((track.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hGt);
+        }
+    }
+
+    if (!outNeedsReboot) {
+        StartServiceBestEffortCli(L"vgpusrv");
+        StartServiceBestEffortCli(L"VirtioFsSvc");
+    }
+
+    outLog += L"      [OK] Driver track '" + track + L"' installed (needsReboot=" +
+              (outNeedsReboot ? L"1" : L"0") + L").\r\n";
+    return outNeedsReboot ? 3010 : 0;
+}
+
+int RunSwitchDriverTrackCli(int argc, LPWSTR* argv) {
+    // Args: --switch-driver-track <signed|custom|auto> <iso_root_or_auto> [out_log_path]
+    if (argc < 4) return 1;
+    std::wstring trackArg = argv[2] ? argv[2] : L"auto";
+    std::wstring rootArg = argv[3] ? argv[3] : L"auto";
+    const wchar_t* outPath = (argc >= 5 && argv[4] && argv[4][0]) ? argv[4] : nullptr;
+
+    std::wstring resolvedTrack, log, err;
+    bool needsReboot = false;
+    int rc = ExecuteDriverTrackSwitchCli(trackArg, rootArg, resolvedTrack, log, err, needsReboot);
+    WriteBytesToPathOrStdout(outPath, WideToCodePage(log, CP_ACP));
+    return rc;
+}
+
+int RunApplyDriverTrackSwitchFromSystem() {
+    std::wstring dataDir = GetProgramDataVagDir();
+    CreateDirectoryW(dataDir.c_str(), nullptr);
+    std::wstring reqPath = dataDir + L"\\switch_track_req.json";
+    std::wstring resPath = dataDir + L"\\switch_track_res.json";
+    std::wstring logPath = dataDir + L"\\switch_track.log";
+
+    std::wstring trackW = L"auto";
+    std::wstring rootW = L"auto";
+    auto rawReq = ReadFileBytesLimitedCli(reqPath, 16384);
+    if (!rawReq.empty()) {
+        std::string reqStr(reinterpret_cast<const char*>(rawReq.data()), rawReq.size());
+        JsonValue jv;
+        JsonParser jp(reqStr);
+        if (jp.Parse(jv) && jv.type == JsonValue::JObject) {
+            std::string t = jv.Str("track", "auto");
+            std::string r = jv.Str("isoRoot", "auto");
+            if (!t.empty()) trackW = Utf8ToWide(t);
+            if (!r.empty()) rootW = Utf8ToWide(r);
+        }
+    }
+
+    std::wstring resolvedTrack, log, err;
+    bool needsReboot = false;
+    int rc = ExecuteDriverTrackSwitchCli(trackW, rootW, resolvedTrack, log, err, needsReboot);
+    WriteBytesToPathOrStdout(logPath.c_str(), WideToUtf8(log));
+
+    bool ok = (rc == 0 || rc == 3010);
+    std::string resJson = "{\"ok\":" + std::string(ok ? "true" : "false") +
+                          ",\"exitCode\":" + std::to_string(rc) +
+                          ",\"track\":" + JsonEscape(WideToUtf8(resolvedTrack)) +
+                          ",\"rebootRequired\":" + std::string(needsReboot ? "true" : "false") +
+                          ",\"error\":" + JsonEscape(WideToUtf8(err)) + "}";
+    std::wstring tmpPath = resPath + L".tmp";
+    WriteBytesToPathOrStdout(tmpPath.c_str(), resJson);
+    MoveFileExW(tmpPath.c_str(), resPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    return ok ? 0 : rc;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
@@ -8303,6 +10318,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             bool ok = IsKB4474419Present(true);
             LocalFree(argv);
             return ok ? 0 : 1;
+        }
+        if (argc >= 4 && wcscmp(argv[1], L"--switch-driver-track") == 0) {
+            int rc = RunSwitchDriverTrackCli(argc, argv);
+            LocalFree(argv);
+            return rc;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--apply-driver-track-switch") == 0) {
+            int rc = RunApplyDriverTrackSwitchFromSystem();
+            LocalFree(argv);
+            return rc;
         }
         LocalFree(argv);
     }

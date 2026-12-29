@@ -173,6 +173,8 @@ enum class BindingVerdict {
     NeedsReboot,
     NotBound,
     VersionTooOld,
+    VersionMismatch,
+    TrackMismatch,
     UnsignedDriverInTestMode,
     FatalProblemCode,
 };
@@ -207,6 +209,145 @@ inline DeviceEvalResult EvaluateVirtioGpuDevice(const VirtioGpuDeviceInfo& d,
         }
     }
     return {BindingVerdict::Ok, d.problemNumber};
+}
+
+// Strict track-switch verification: requires BOTH exact target track match
+// (e.g. "signed" vs "custom") AND exact QuadVersion match so switching from
+// custom 100.6.101.58233 to WHCP 100.6.101.58000 can NEVER false-pass if the
+// newer custom version remained bound.
+inline DeviceEvalResult EvaluateVirtioGpuTrackSwitch(const VirtioGpuDeviceInfo& d,
+                                                     const QuadVersion& targetQuad,
+                                                     const std::wstring& targetTrack,
+                                                     const std::wstring& detectedTrack,
+                                                     bool testSigningActive) {
+    if (!IsVioGpu3dBoundDevice(d)) {
+        return {BindingVerdict::NotBound, d.problemNumber};
+    }
+    if (!targetTrack.empty() && !EqualsInsensitiveAscii(detectedTrack, targetTrack.c_str())) {
+        return {BindingVerdict::TrackMismatch, d.problemNumber};
+    }
+    QuadVersion boundQuad = ParseQuadVersion(d.driverVersion);
+    if (targetQuad.valid && CompareQuadVersion(boundQuad, targetQuad) != 0) {
+        return {BindingVerdict::VersionMismatch, d.problemNumber};
+    }
+    return EvaluateVirtioGpuDevice(d, targetQuad, testSigningActive);
+}
+
+struct VirtioFsDeviceInfo {
+    std::wstring instanceId;
+    std::wstring service;
+    std::wstring driverVersion;
+    std::wstring track; // "signed", "custom", or "none"
+    uint32_t devNodeStatus = 0;
+    uint32_t problemNumber = 0;
+    bool hasStatus = false;
+};
+
+inline DeviceEvalResult EvaluateVirtioFsTrackSwitch(const VirtioFsDeviceInfo& d,
+                                                    const QuadVersion& targetQuad,
+                                                    const std::wstring& targetTrack,
+                                                    bool testSigningActive) {
+    if (!EqualsInsensitiveAscii(d.service, L"VirtioFsDrv")) {
+        return {BindingVerdict::NotBound, d.problemNumber};
+    }
+    if (!targetTrack.empty() && !EqualsInsensitiveAscii(d.track, targetTrack.c_str())) {
+        return {BindingVerdict::TrackMismatch, d.problemNumber};
+    }
+    QuadVersion boundQuad = ParseQuadVersion(d.driverVersion);
+    if (!boundQuad.valid) {
+        return {BindingVerdict::NotBound, d.problemNumber};
+    }
+    if (targetQuad.valid && CompareQuadVersion(boundQuad, targetQuad) != 0) {
+        return {BindingVerdict::VersionMismatch, d.problemNumber};
+    }
+    if (d.hasStatus) {
+        if (d.problemNumber == kCmProbUnsignedDriver) {
+            if (!testSigningActive) {
+                return {BindingVerdict::NeedsReboot, d.problemNumber};
+            }
+            return {BindingVerdict::UnsignedDriverInTestMode, d.problemNumber};
+        }
+        if (d.problemNumber == kCmProbFailedInstall || d.problemNumber == kCmProbDriverBlocked) {
+            return {BindingVerdict::FatalProblemCode, d.problemNumber};
+        }
+        if ((d.devNodeStatus & kDnNeedRestart) != 0 || d.problemNumber == kCmProbNeedRestart) {
+            return {BindingVerdict::NeedsReboot, d.problemNumber};
+        }
+    }
+    return {BindingVerdict::Ok, d.problemNumber};
+}
+
+// Parse an SMBIOS Type 11 OEM string value from a raw GetSystemFirmwareTable('RSMB', 0) buffer.
+// Per SMBIOS 3.x §6.1.3, unformatted sections with 0 strings terminate with two NUL bytes (\0\0),
+// whereas non-empty string sets terminate with the final string's NUL followed by one extra NUL.
+inline bool ParseSmbiosOemStringValue(const uint8_t* buf, size_t bufSize,
+                                      const char* prefix, std::string& outVal) {
+    outVal.clear();
+    if (!buf || bufSize < 12 || !prefix || !*prefix) return false;
+    size_t prefixLen = 0;
+    while (prefix[prefixLen] != '\0') ++prefixLen;
+
+    uint32_t tableLen = static_cast<uint32_t>(buf[4]) |
+                        (static_cast<uint32_t>(buf[5]) << 8) |
+                        (static_cast<uint32_t>(buf[6]) << 16) |
+                        (static_cast<uint32_t>(buf[7]) << 24);
+    size_t tableEnd = 8 + static_cast<size_t>(tableLen);
+    if (tableEnd > bufSize) tableEnd = bufSize;
+
+    size_t pos = 8;
+    while (pos + 4 <= tableEnd) {
+        uint8_t type = buf[pos];
+        uint8_t len = buf[pos + 1];
+        if (len < 4 || pos + len > tableEnd) break;
+        size_t strPos = pos + len;
+        if (type == 11) {
+            bool hadStrings = false;
+            while (strPos < tableEnd && buf[strPos] != 0) {
+                hadStrings = true;
+                size_t sStart = strPos;
+                while (strPos < tableEnd && buf[strPos] != 0) ++strPos;
+                size_t sLen = strPos - sStart;
+                if (sLen > prefixLen) {
+                    bool match = true;
+                    for (size_t i = 0; i < prefixLen; ++i) {
+                        char a = static_cast<char>(buf[sStart + i]);
+                        char b = prefix[i];
+                        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                        if (a != b) { match = false; break; }
+                    }
+                    if (match) {
+                        outVal.assign(reinterpret_cast<const char*>(buf + sStart + prefixLen), sLen - prefixLen);
+                        return true;
+                    }
+                }
+                if (strPos < tableEnd && buf[strPos] == 0) ++strPos;
+            }
+            if (hadStrings) {
+                if (strPos < tableEnd && buf[strPos] == 0) ++strPos;
+            } else {
+                if (strPos + 1 < tableEnd && buf[strPos] == 0 && buf[strPos + 1] == 0) {
+                    strPos += 2;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            bool foundEnd = false;
+            while (strPos + 1 < tableEnd) {
+                if (buf[strPos] == 0 && buf[strPos + 1] == 0) {
+                    strPos += 2;
+                    foundEnd = true;
+                    break;
+                }
+                ++strPos;
+            }
+            if (!foundEnd) break;
+        }
+        if (type == 127) break;
+        pos = strPos;
+    }
+    return false;
 }
 
 } // namespace vag_driver_verify

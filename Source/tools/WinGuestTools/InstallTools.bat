@@ -12,6 +12,8 @@ set "TLSFIX=0"
 set "NOTLSFIX=0"
 set "NODRIVER=0"
 set "ENABLE_DEV_HARNESS=0"
+set "DRIVER_TRACK=auto"
+set "INSTALLED_SIGNED_TRACK=0"
 for %%A in (%*) do (
     if /I "%%~A"=="/quiet" set "QUIET=1"
     if /I "%%~A"=="-quiet" set "QUIET=1"
@@ -27,6 +29,12 @@ for %%A in (%*) do (
     if /I "%%~A"=="-nodriver" set "NODRIVER=1"
     if /I "%%~A"=="/enable-dev-harness" set "ENABLE_DEV_HARNESS=1"
     if /I "%%~A"=="-enable-dev-harness" set "ENABLE_DEV_HARNESS=1"
+    if /I "%%~A"=="/driver-track:signed" set "DRIVER_TRACK=signed"
+    if /I "%%~A"=="-driver-track:signed" set "DRIVER_TRACK=signed"
+    if /I "%%~A"=="/driver-track:custom" set "DRIVER_TRACK=custom"
+    if /I "%%~A"=="-driver-track:custom" set "DRIVER_TRACK=custom"
+    if /I "%%~A"=="/driver-track:auto" set "DRIVER_TRACK=auto"
+    if /I "%%~A"=="-driver-track:auto" set "DRIVER_TRACK=auto"
 )
 
 "%SYSNATIVE%\net.exe" session >nul 2>&1
@@ -58,6 +66,9 @@ if "%NODRIVER%"=="1" (
 )
 if "%ENABLE_DEV_HARNESS%"=="1" (
     if defined ARGS (set "ARGS=%ARGS% /enable-dev-harness") else (set "ARGS=/enable-dev-harness")
+)
+if not "%DRIVER_TRACK%"=="auto" (
+    if defined ARGS (set "ARGS=%ARGS% /driver-track:%DRIVER_TRACK%") else (set "ARGS=/driver-track:%DRIVER_TRACK%")
 )
 
 set "ELEV_SCRIPT_DIR=%~dp0"
@@ -252,10 +263,16 @@ if %WIN_BUILD_DEC% GEQ 7601 (
         if exist "%ROOT%drivers\viofs-modern-%ARCH%\viofs.inf" set "VIOFS_INF=%ROOT%drivers\viofs-modern-%ARCH%\viofs.inf"
     )
 )
-set "SKIP_DRIVER=%NODRIVER%"
-if not defined DRV_INF set "SKIP_DRIVER=1"
+set "CAN_USE_TRACK_SWITCHER=0"
+if /I "%ARCH%"=="x64" if %WIN_MAJOR_DEC% GEQ 10 if %WIN_BUILD_DEC% GEQ 22000 (
+    if exist "%ROOT%drivers\wddm-signed-x64\viogpu3d.inf" set "CAN_USE_TRACK_SWITCHER=1"
+)
+if /I "%DRIVER_TRACK%"=="signed" set "CAN_USE_TRACK_SWITCHER=1"
 
-if "%SKIP_DRIVER%"=="0" if not exist "%DRV_INF%" (
+set "SKIP_DRIVER=%NODRIVER%"
+if "%CAN_USE_TRACK_SWITCHER%"=="0" if not defined DRV_INF set "SKIP_DRIVER=1"
+
+if "%SKIP_DRIVER%"=="0" if "%CAN_USE_TRACK_SWITCHER%"=="0" if not exist "%DRV_INF%" (
     echo ERROR: Driver INF not found for %ARCH%: %DRV_INF%
     >> "%INSTALL_LOG%" echo ERROR: Driver INF not found for %ARCH%: %DRV_INF%
     goto :fail
@@ -268,6 +285,30 @@ if not exist "%AGENT_SRC%" (
 set "AGENT_HELPER=%AGENT_SRC%"
 
 if "%SKIP_DRIVER%"=="1" goto :skip_driver_steps
+if "%CAN_USE_TRACK_SWITCHER%"=="0" goto :legacy_driver_steps
+
+echo [1-3/5] Configuring Windows 11 driver track ^(%DRIVER_TRACK%^)...
+set "SW_OUT=%TEMP%\vag_switch_track_%RANDOM%_%RANDOM%.log"
+set "ROOT_ARG=%ROOT%"
+if "%ROOT_ARG:~-1%"=="\" set "ROOT_ARG=%ROOT_ARG:~0,-1%"
+"%AGENT_HELPER%" --switch-driver-track "%DRIVER_TRACK%" "%ROOT_ARG%" "%SW_OUT%" >nul 2>&1
+set "SW_RC=%errorlevel%"
+if exist "%SW_OUT%" type "%SW_OUT%" 2>nul
+if exist "%SW_OUT%" type "%SW_OUT%" >> "%INSTALL_LOG%" 2>nul
+if defined SW_OUT if exist "%SW_OUT%" del /f /q "%SW_OUT%" >nul 2>&1
+if "%SW_RC%"=="3010" set "NEEDS_REBOOT=1"
+if not "%SW_RC%"=="0" if not "%SW_RC%"=="3010" (
+    call :log_setupapi_tail
+    echo ERROR: Driver track configuration failed ^(exit code %SW_RC%^).
+    >> "%INSTALL_LOG%" echo ERROR: Driver track configuration failed ^(exit code %SW_RC%^).
+    goto :fail
+)
+"%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\VirtualAeroGlass\GuestTools" /v InstalledDriverTrack %REG64_FLAG% 2>nul | "%SYSNATIVE%\findstr.exe" /I "signed" >nul
+if not errorlevel 1 set "INSTALLED_SIGNED_TRACK=1"
+call :install_vulkan_loader "%ARCH%"
+goto :after_driver_steps
+
+:legacy_driver_steps
 
 rem --- Step 1: Driver test certificate(s) per ISO cert\ contract ---
 rem   Mode 2 (cert\root\, cert\publisher\, or cert\ca\ present):
@@ -467,6 +508,8 @@ if exist "%ROOT%certs" (
     if exist "%AGENT_DIR%\certs\*" "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\certs\*" >nul 2>&1
 )
 
+if /I "%ARCH%"=="x64" if %WIN_MAJOR_DEC% GEQ 10 if %WIN_BUILD_DEC% GEQ 22000 call :stage_signed_d3d9_umd
+
 call :register_logon_task "VAGGuestAgent" "%AGENT_DIR%\vag-agent.exe" "" 0 "PT0S" 1
 if not errorlevel 1 goto :tasks_ts2_ok
 
@@ -504,6 +547,13 @@ if errorlevel 1 (
     echo       [WARN] Could not register on-demand VAGInstallUpdates task; offline Windows update repair may require Administrator privileges.
 ) else (
     echo       Registered on-demand elevated task VAGInstallUpdates.
+)
+
+call :register_system_task "VAGSwitchDriverTrack" "%AGENT_DIR%\vag-agent.exe" "--apply-driver-track-switch" "PT10M"
+if errorlevel 1 (
+    echo       [WARN] Could not register on-demand VAGSwitchDriverTrack task; driver mode switching may require Administrator privileges.
+) else (
+    echo       Registered on-demand elevated task VAGSwitchDriverTrack.
 )
 
 :after_tasks
@@ -574,7 +624,7 @@ echo Installation completed successfully!
 if "%NEEDS_REBOOT%"=="1" (
     echo NOTE: A reboot is required so Windows activates all driver and system changes.
 )
-if "%SKIP_DRIVER%"=="0" if "%HAS_BCDEDIT%"=="1" (
+if "%SKIP_DRIVER%"=="0" if "%HAS_BCDEDIT%"=="1" if "%INSTALLED_SIGNED_TRACK%"=="0" (
     echo NOTE: The "Test Mode" corner watermark is expected because the open-source viogpu3d driver is test-signed.
 )
 if "%IS_LEGACY_TLS_OS%"=="1" if "%NOWINSAT%"=="0" (
@@ -910,6 +960,36 @@ if %A3% GTR %B3% endlocal & exit /b 0
 if %A3% LSS %B3% endlocal & exit /b 1
 if %A4% GEQ %B4% endlocal & exit /b 0
 endlocal & exit /b 1
+
+:stage_signed_d3d9_umd
+setlocal
+set "UMD_STAGE_DIR=%AGENT_DIR%\umd"
+set "UMD_GL64_DIR=%AGENT_DIR%\umd\gl64"
+set "UMD_GL86_DIR=%AGENT_DIR%\umd\gl86"
+set "UMD_MOD_DIR=%ROOT%drivers\wddm-modern-x64"
+if not exist "%UMD_MOD_DIR%\neptune_umd.dll" if not exist "%UMD_MOD_DIR%\vulkan_virtio.dll" if not exist "%UMD_MOD_DIR%\libgallium_wgl.dll" endlocal & exit /b 0
+if not exist "%UMD_STAGE_DIR%" mkdir "%UMD_STAGE_DIR%" >nul 2>&1
+if not exist "%UMD_GL64_DIR%" mkdir "%UMD_GL64_DIR%" >nul 2>&1
+if not exist "%UMD_GL86_DIR%" mkdir "%UMD_GL86_DIR%" >nul 2>&1
+call :copy_umd_file "%UMD_MOD_DIR%\neptune_umd.dll" "%UMD_STAGE_DIR%\vag_d3d9_umd.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\neptune_umd_x86.dll" "%UMD_STAGE_DIR%\vag_d3d9_umd_x86.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\vulkan_virtio.dll" "%UMD_STAGE_DIR%\vag_vulkan_virtio.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\vulkan_virtio_x86.dll" "%UMD_STAGE_DIR%\vag_vulkan_virtio_x86.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\libgallium_wgl.dll" "%UMD_GL64_DIR%\vag_gallium_wgl.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\dxil.dll" "%UMD_GL64_DIR%\dxil.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\libgallium_wgl_x86.dll" "%UMD_GL86_DIR%\vag_gallium_wgl_x86.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\dxil_x86.dll" "%UMD_GL86_DIR%\dxil.dll"
+endlocal & exit /b 0
+
+:copy_umd_file
+setlocal
+set "CUF_SRC=%~1"
+set "CUF_DST=%~2"
+if not exist "%CUF_SRC%" endlocal & exit /b 0
+if exist "%CUF_DST%" "%SYSNATIVE%\attrib.exe" -R "%CUF_DST%" >nul 2>&1
+copy /Y "%CUF_SRC%" "%CUF_DST%" >nul 2>&1
+if exist "%CUF_DST%" "%SYSNATIVE%\attrib.exe" -R "%CUF_DST%" >nul 2>&1
+endlocal & exit /b 0
 
 :fail
 echo.

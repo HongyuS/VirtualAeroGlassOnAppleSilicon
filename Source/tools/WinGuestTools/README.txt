@@ -4,24 +4,48 @@ Virtual Aero Glass - Windows Guest Tools
 Double-click Setup.exe to install or upgrade Virtual Aero Glass Guest Tools
 (automatically detects 64-bit and 32-bit Windows XP / Vista / 7 / 8 / 8.1 / 10 / 11):
 
-1. Driver test certificate(s) (cert\WDKTestCert.cer or cert\root + cert\publisher)
-2. Windows test-signing boot policy (bcdedit /set testsigning on)
-3. WDDM Aero Glass / 3D display driver (viogpu3d.sys + neptune_umd.dll) with
-   post-install PCI\VEN_1AF4&DEV_1050 binding verification
-4. High-speed VirtIO-FS Shared Folders (viofs.sys + VirtioFsSvc + WinFsp Core
-   on Windows 7 SP1 / 8 / 8.1 / 10 / 11, with automatic WebClient WebDAV
-   fallback on Windows XP / Vista / Win7 RTM or before KB4474419)
-5. Virtual Aero Glass Guest Agent (clipboard sync, drag-and-drop, DPI & clock
-   sync, IP reporting, graceful shutdown & restart, offline update helper)
-6. Modern HTTPS for Windows 7 / Vista (Schannel/WinHTTP TLS 1.2 + Root CAs)
-7. Optional one-time Aero Glass performance assessment (winsat formal)
+Driver Tracks:
+- Microsoft-Signed Track (64-bit Windows 11, Build 22000+, default on Win11):
+  Installs Microsoft WHCP-signed VirtIO 3D GPU (viogpu3d.sys v100.6.101.58000)
+  and VirtIO-FS (viofs.sys v100.103.104.30200) drivers with UEFI Secure Boot
+  compatibility and no Windows Test Mode watermark.
+  * Hybrid user-mode graphics ICDs: keeps Microsoft WHCP viogpu3d.sys and
+    D3D10/11/12 slots 1-3 untouched while staging Virtual Aero Glass's
+    user-mode ICDs under %ProgramFiles%\Virtual Aero Glass\umd\ for standard
+    Win32 apps without enabling kernel Test Mode:
+    - D3D8/D3D9/D3D9Ex (slot 0): vag_d3d9_umd{,_x86}.dll
+    - Vulkan 1.4 (x64 & x86, DXGI WSI): vag_vulkan_virtio{,_x86}.dll
+    - OpenGL (x64 & x86, GLon12 / softpipe): gl64/gl86\vag_gallium_wgl*.dll
+      with co-located Microsoft-signed dxil.dll
+  * Trade-offs vs. Custom track: CIG/UWP processes use WHCP D3D10/11/12 and
+    may fall back to GDI 1.1 for OpenGL; heavy DX11 workloads run faster on
+    the Custom track; D3D12 reports UMA=TRUE under Apple D3DMetal.
+- Custom Multi-OS Track (Windows XP / Vista / 7 / 8 / 8.1 / 10, and optional on Win11):
+  1. Driver test certificate(s) (cert\WDKTestCert.cer or cert\root + cert\publisher)
+  2. Windows test-signing boot policy (bcdedit /set testsigning on; requires
+     UEFI Secure Boot disabled)
+  3. Custom WDDM Aero Glass / 3D display driver (viogpu3d.sys + neptune_umd.dll)
+     with full D3D8-D3D12, OpenGL (OpenGLOn12 / Zink / softpipe), and x64+x86
+     Vulkan support, plus post-install PCI\VEN_1AF4&DEV_1050 binding verification
+
+Shared Guest Components:
+- High-speed VirtIO-FS Shared Folders (viofs.sys + VirtioFsSvc + WinFsp Core
+  on Windows 7 SP1 / 8 / 8.1 / 10 / 11, with automatic WebClient WebDAV
+  fallback on Windows XP / Vista / Win7 RTM or before KB4474419)
+- Virtual Aero Glass Guest Agent (clipboard sync, drag-and-drop, DPI & clock
+  sync, IP reporting, graceful shutdown & restart, driver track switcher,
+  offline update helper)
+- Modern HTTPS for Windows 7 / Vista (Schannel/WinHTTP TLS 1.2 + Root CAs)
+- Optional one-time Aero Glass performance assessment (winsat formal)
 
 Unattended / command-line options:
   Setup.exe /quiet /norestart
   Setup.exe /quiet /norestart /notlsfix /nowinsat
+  Setup.exe /quiet /norestart /driver-track:signed   (Windows 11 x64 only)
+  Setup.exe /quiet /norestart /driver-track:custom
 
 Fallback batch scripts (command-line / troubleshooting):
-  tools\InstallTools.bat [/quiet] [/norestart] [/notlsfix] [/nowinsat]
+  tools\InstallTools.bat [/quiet] [/norestart] [/notlsfix] [/nowinsat] [/driver-track:auto|signed|custom]
   tools\InstallTLSFix.bat [/quiet]
 
 Installation logs:
@@ -30,12 +54,20 @@ Installation logs:
 
 Third-Party Notices & Attributions
 ----------------------------------
+Full license texts for redistributed open-source drivers are included in LICENSES\.
+
 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
   https://github.com/winfsp/winfsp
   Distributed as an unmodified official binary installer (redist\winfsp-*.msi)
   under the GNU General Public License v3 with the WinFsp FLOSS License
   Exception.
 
+VirtIO-GPU WDDM 3D Driver (viogpu3d.sys, vgpusrv.exe, viogpuap.exe)
+  utmapp/viogpu-wddm (BSD-2-Clause; see LICENSES\viogpu-wddm-LICENSE.txt).
+
+Mesa Neptune / Triton / Venus User-Mode Drivers (neptune_umd*.dll, vulkan_virtio*.dll)
+  utmapp/mesa (MIT License; see LICENSES\Mesa-LICENSE.txt).
+
 VirtIO-FS Guest Driver & Service (viofs.sys, virtiofs.exe)
-  Derived from virtio-win/kvm-guest-drivers-windows (BSD-3-Clause).
+  virtio-win/kvm-guest-drivers-windows (BSD-3-Clause; see LICENSES\virtio-win-LICENSE.txt).
 

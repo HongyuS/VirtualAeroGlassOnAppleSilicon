@@ -73,6 +73,7 @@ set "VAG_GUEST=windows"
 set "VAG_ARCH=unknown"
 set "VAG_BUILD=0"
 set "VAG_GUEST_TOOLS=auto"
+set "VAG_DRIVER_TRACK=auto"
 set "VAG_WITH_HARNESS=0"
 set "VAG_DEV_PROFILE=1"
 set "VAG_COMPACT_OS=off"
@@ -91,7 +92,7 @@ if exist "%CFG_FILE%" (
     for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%CFG_FILE%") do (
         if not "%%A"=="" set "%%A=%%B"
     )
-    call :log "Loaded express.cfg (%CFG_FILE%): guest=!VAG_GUEST! arch=!VAG_ARCH! build=!VAG_BUILD! tools=!VAG_GUEST_TOOLS! harness=!VAG_WITH_HARNESS! keepAutoLogon=!VAG_KEEP_AUTOLOGON! enableAero=!VAG_ENABLE_AERO!"
+    call :log "Loaded express.cfg (%CFG_FILE%): guest=!VAG_GUEST! arch=!VAG_ARCH! build=!VAG_BUILD! tools=!VAG_GUEST_TOOLS! driverTrack=!VAG_DRIVER_TRACK! harness=!VAG_WITH_HARNESS! keepAutoLogon=!VAG_KEEP_AUTOLOGON! enableAero=!VAG_ENABLE_AERO!"
 )
 
 if /I "%VAG_ARCH%"=="unknown" set "VAG_ARCH=%RUNTIME_ARCH%"
@@ -307,8 +308,11 @@ if "%VAG_WITH_HARNESS%"=="1" set "HARNESS_FLAG=/enable-dev-harness"
 set "TLS_FLAG="
 if %NT_BUILD_NUM% LEQ 7601 set "TLS_FLAG=/tlsfix"
 
-call :log "Invoking Guest Tools: %TOOLS_BAT% /quiet /norestart /nowinsat %TLS_FLAG% %DRIVER_FLAG% %HARNESS_FLAG%"
-call "%TOOLS_BAT%" /quiet /norestart /nowinsat %TLS_FLAG% %DRIVER_FLAG% %HARNESS_FLAG% >>"%LOG%" 2>&1
+set "TRACK_FLAG="
+if defined VAG_DRIVER_TRACK if "%DRIVER_FLAG%"=="" set "TRACK_FLAG=/driver-track:%VAG_DRIVER_TRACK%"
+
+call :log "Invoking Guest Tools: %TOOLS_BAT% /quiet /norestart /nowinsat %TLS_FLAG% %DRIVER_FLAG% %TRACK_FLAG% %HARNESS_FLAG%"
+call "%TOOLS_BAT%" /quiet /norestart /nowinsat %TLS_FLAG% %DRIVER_FLAG% %TRACK_FLAG% %HARNESS_FLAG% >>"%LOG%" 2>&1
 set "TOOLS_RC=!ERRORLEVEL!"
 call :log "Guest Tools exited with rc=!TOOLS_RC!"
 if not "!TOOLS_RC!"=="0" if not "!TOOLS_RC!"=="3010" (
@@ -524,8 +528,11 @@ if /I "%VAG_GUEST_TOOLS%"=="nodriver" (
         set "DRIVER_FLAG=/nodriver"
     )
 ) else (
-    if not exist "%TOOLS_DIR%\drivers\wddm-modern-%RUNTIME_ARCH%\viogpu3d.inf" (
-        call :log "Modern WDDM driver package (drivers\wddm-modern-%RUNTIME_ARCH%\viogpu3d.inf) not present for build %NT_BUILD_NUM%; using /nodriver."
+    set "HAS_MODERN_WDDM=0"
+    if exist "%TOOLS_DIR%\drivers\wddm-modern-%RUNTIME_ARCH%\viogpu3d.inf" set "HAS_MODERN_WDDM=1"
+    if /I "%RUNTIME_ARCH%"=="x64" if %NT_BUILD_NUM% GEQ 22000 if exist "%TOOLS_DIR%\drivers\wddm-signed-x64\viogpu3d.inf" set "HAS_MODERN_WDDM=1"
+    if "!HAS_MODERN_WDDM!"=="0" (
+        call :log "Modern WDDM driver package not present for build %NT_BUILD_NUM% (%RUNTIME_ARCH%); using /nodriver."
         set "DRIVER_FLAG=/nodriver"
     )
 )

@@ -81,6 +81,10 @@ constexpr int IDC_BTN_SECONDARY = 1002;
 constexpr int IDC_CHK_TLS = 1010;
 constexpr int IDC_CHK_WINSAT = 1011;
 constexpr int IDC_CHK_REBOOT = 1012;
+constexpr int IDC_LBL_DRV_HEADER = 1013;
+constexpr int IDC_RAD_DRV_SIGNED = 1014;
+constexpr int IDC_RAD_DRV_CUSTOM = 1015;
+constexpr int IDC_LBL_DRV_WARN   = 1016;
 constexpr int IDC_LBL_HEADER_TITLE = 1020;
 constexpr int IDC_LBL_HEADER_SUB = 1021;
 constexpr int IDC_LBL_INTRO = 1030;
@@ -453,7 +457,56 @@ bool DirExists(const std::wstring& path) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-std::wstring ResolveDriverInfPath(const std::wstring& isoRoot, const WindowsNTVersion& nt, bool is64) {
+bool SupportsSignedDriverTrack(const std::wstring& isoRoot, const WindowsNTVersion& nt, bool is64) {
+    if (!is64) return false;
+    bool osOk = (nt.major > 10) || (nt.major == 10 && (nt.minor > 0 || nt.build >= 22000));
+    if (!osOk) return false;
+    return FileExists(isoRoot + L"\\drivers\\wddm-signed-x64\\viogpu3d.inf");
+}
+
+bool IsUefiSecureBootEnabled() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
+                      0, KEY_READ | Native64RegFlag(), &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0, val = 0, cb = sizeof(val);
+    bool enabled = (RegQueryValueExW(hk, L"UEFISecureBootEnabled", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+                    type == REG_DWORD && val == 1);
+    RegCloseKey(hk);
+    return enabled;
+}
+
+std::wstring ReadSmbiosDesiredDriverTrack() {
+    HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+    if (!hK32) return L"";
+    typedef UINT(WINAPI* PFN_GetSystemFirmwareTable)(DWORD, DWORD, PVOID, DWORD);
+    auto fn = reinterpret_cast<PFN_GetSystemFirmwareTable>(
+        GetProcAddress(hK32, "GetSystemFirmwareTable"));
+    if (!fn) return L"";
+    const DWORD kRsmb = 0x52534D42u; // 'RSMB'
+    UINT sz = fn(kRsmb, 0, nullptr, 0);
+    if (sz < 12 || sz > 4 * 1024 * 1024) return L"";
+    std::vector<uint8_t> buf(sz);
+    UINT got = fn(kRsmb, 0, buf.data(), sz);
+    if (got < 12 || got > sz) return L"";
+    std::string valStr;
+    if (!vag_driver_verify::ParseSmbiosOemStringValue(buf.data(), got, "VAG_DRIVER_TRACK=", valStr)) {
+        return L"";
+    }
+    std::string v = TrimAscii(valStr);
+    for (auto& c : v) c = (char)std::tolower((unsigned char)c);
+    if (v == "signed") return L"signed";
+    if (v == "custom") return L"custom";
+    return L"";
+}
+
+std::wstring ResolveDriverInfPath(const std::wstring& isoRoot, const WindowsNTVersion& nt, bool is64,
+                                  const std::wstring& track = L"custom") {
+    if (track == L"signed" && SupportsSignedDriverTrack(isoRoot, nt, is64)) {
+        return isoRoot + L"\\drivers\\wddm-signed-x64\\viogpu3d.inf";
+    }
     // Continuous NT (major, minor, build) driver routing:
     //   Win7 / Server 2008 R2 (6.1)       -> drivers\viogpu3d{-x86}\viogpu3d.inf (zero regression)
     //   XPDM (5.x or Longhorn pre-reset 6.0 < 5000) -> drivers\xp-{x86,x64}\viogpu_xp.inf (only if present)
@@ -1257,6 +1310,7 @@ struct InstallOptions {
     bool scheduleWinSat = true;
     bool noDriver = false;
     bool enableDevHarness = false;
+    std::wstring driverTrack = L"auto"; // "auto", "signed", "custom"
 };
 
 struct InstallOutcome {
@@ -1273,6 +1327,7 @@ struct InstallOutcome {
     bool virtioFsMissingKb4474419 = false;
     int certsImported = 0;
     int certsFailed = 0;
+    std::wstring installedDriverTrack;
     std::wstring verifiedDriverVersion;
     std::wstring errorMessage;
     std::wstring logFilePath;
@@ -1291,6 +1346,10 @@ std::wstring g_installedDriverVer;
 bool g_installedAgentPresent = false;
 bool g_isUpgrade = false;
 bool g_hasWinSatFormal = false;
+bool g_supportsSignedTrack = false;
+std::wstring g_selectedTrack = L"custom";
+std::wstring g_metaDrvVerX64;
+std::wstring g_metaDrvVerX86;
 InstallOptions g_opts;
 InstallOutcome g_outcome;
 
@@ -1316,6 +1375,10 @@ HWND g_chkTls = nullptr;
 HWND g_lblTlsNote = nullptr;
 HWND g_chkWinSat = nullptr;
 HWND g_lblWinSatNote = nullptr;
+HWND g_lblDrvHeader = nullptr;
+HWND g_radDrvSigned = nullptr;
+HWND g_radDrvCustom = nullptr;
+HWND g_lblDrvWarn = nullptr;
 HWND g_lblWinFspNotice = nullptr;
 HWND g_lblStep = nullptr;
 HWND g_progress = nullptr;
@@ -1476,6 +1539,33 @@ void LogSetupApiDevLogTail() {
     }
 }
 
+void RefreshSelectedDriverTrack() {
+    WindowsNTVersion ntMeta = GetWindowsNTVersion();
+    bool is64 = Is64BitOS();
+    g_supportsSignedTrack = SupportsSignedDriverTrack(g_isoRoot, ntMeta, is64);
+
+    if (g_opts.driverTrack == L"signed" && g_supportsSignedTrack) {
+        g_selectedTrack = L"signed";
+    } else if (g_opts.driverTrack == L"custom") {
+        g_selectedTrack = L"custom";
+    } else if (g_supportsSignedTrack) {
+        std::wstring smbiosTrack = ReadSmbiosDesiredDriverTrack();
+        g_selectedTrack = (smbiosTrack == L"custom") ? L"custom" : L"signed";
+    } else {
+        g_selectedTrack = L"custom";
+    }
+
+    std::wstring selectedInf = ResolveDriverInfPath(g_isoRoot, ntMeta, is64, g_selectedTrack);
+    std::wstring infVer = selectedInf.empty() ? L"" : ParseDriverVersionFromInf(selectedInf);
+    if (!infVer.empty()) {
+        g_isoMeta.driverVersion = infVer;
+    } else if (!selectedInf.empty()) {
+        g_isoMeta.driverVersion = (!is64 && !g_metaDrvVerX86.empty()) ? g_metaDrvVerX86 : g_metaDrvVerX64;
+    } else {
+        g_isoMeta.driverVersion.clear();
+    }
+}
+
 void LoadIsoMetadata() {
     wchar_t exePath[MAX_PATH] = {};
     if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
@@ -1486,8 +1576,8 @@ void LoadIsoMetadata() {
         g_isoRoot = L".";
     }
 
-    std::wstring drvVerX64;
-    std::wstring drvVerX86;
+    g_metaDrvVerX64.clear();
+    g_metaDrvVerX86.clear();
     std::string raw = ReadSmallUtf8File(g_isoRoot + L"\\VERSION.txt", 16384);
     size_t pos = 0;
     while (pos < raw.size()) {
@@ -1501,11 +1591,11 @@ void LoadIsoMetadata() {
             else if (k == "DriverVer") {
                 size_t comma = v.find(',');
                 std::string dotted = (comma != std::string::npos) ? TrimAscii(v.substr(comma + 1)) : v;
-                drvVerX64 = Utf8ToWide(dotted);
+                g_metaDrvVerX64 = Utf8ToWide(dotted);
             } else if (k == "DriverVerX86") {
                 size_t comma = v.find(',');
                 std::string dotted = (comma != std::string::npos) ? TrimAscii(v.substr(comma + 1)) : v;
-                drvVerX86 = Utf8ToWide(dotted);
+                g_metaDrvVerX86 = Utf8ToWide(dotted);
             } else if (k == "AgentVersion") {
                 g_isoMeta.agentVersion = Utf8ToWide(v);
             } else if (k == "RootCertBundleVersion") {
@@ -1518,17 +1608,8 @@ void LoadIsoMetadata() {
         pos = nl + 1;
     }
 
-    WindowsNTVersion ntMeta = GetWindowsNTVersion();
-    std::wstring selectedInf = ResolveDriverInfPath(g_isoRoot, ntMeta, Is64BitOS());
-    std::wstring infVer = selectedInf.empty() ? L"" : ParseDriverVersionFromInf(selectedInf);
-    if (!infVer.empty()) {
-        g_isoMeta.driverVersion = infVer;
-    } else if (!selectedInf.empty()) {
-        g_isoMeta.driverVersion = (!Is64BitOS() && !drvVerX86.empty()) ? drvVerX86 : drvVerX64;
-    } else {
-        g_isoMeta.driverVersion.clear();
-    }
-    if (g_isoMeta.agentVersion.empty()) g_isoMeta.agentVersion = L"1.4";
+    if (g_isoMeta.agentVersion.empty()) g_isoMeta.agentVersion = L"2.3";
+    RefreshSelectedDriverTrack();
 
     g_installedDriverVer = ReadInstalledDisplayDriverVersion();
     g_installedAgentPresent = FileExists(NativeProgramFiles() + L"\\Virtual Aero Glass\\vag-agent.exe");
@@ -1985,6 +2066,17 @@ bool CopyFileOverwriteWritable(const std::wstring& src, const std::wstring& dst)
     return true;
 }
 
+bool CopyFileReplaceInUseBestEffort(const std::wstring& src, const std::wstring& dst) {
+    if (!FileExists(src)) return false;
+    if (CopyFileOverwriteWritable(src, dst)) return true;
+    std::wstring oldPath = dst + L".old." + std::to_wstring(GetTickCount());
+    if (!MoveFileExW(dst.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        return false;
+    }
+    MoveFileExW(oldPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    return CopyFileOverwriteWritable(src, dst);
+}
+
 bool InstallVersionGuardedDll(const std::wstring& src, const std::wstring& dst, const wchar_t* label) {
     if (!FileExists(src)) {
         return true;
@@ -2082,7 +2174,8 @@ void RunInstallationWorker() {
     bool hasBcdEdit = FileExists(NativeSystemExe(L"bcdedit.exe"));
     bool hasPnpUtil = FileExists(NativeSystemExe(L"pnputil.exe"));
     bool hasIcacls = FileExists(NativeSystemExe(L"icacls.exe"));
-    std::wstring drvInf = ResolveDriverInfPath(g_isoRoot, nt, is64);
+    bool useTrackSwitcher = g_supportsSignedTrack || (g_opts.driverTrack == L"signed");
+    std::wstring drvInf = ResolveDriverInfPath(g_isoRoot, nt, is64, g_selectedTrack);
     std::wstring agentSrc = is64
         ? (g_isoRoot + L"\\agent\\vag-agent.exe")
         : (g_isoRoot + L"\\agent\\vag-agent-x86.exe");
@@ -2098,9 +2191,9 @@ void RunInstallationWorker() {
         if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_INSTALL_DONE, 0, 0);
     };
 
-    bool skipDriver = g_opts.noDriver || drvInf.empty();
+    bool skipDriver = g_opts.noDriver || (!useTrackSwitcher && drvInf.empty());
     g_outcome.driverSkipped = skipDriver;
-    if (!skipDriver && !FileExists(drvInf)) {
+    if (!skipDriver && !useTrackSwitcher && !FileExists(drvInf)) {
         failWith(L"Driver INF not found for " + arch + L": " + drvInf,
                  L"未找到适用于 " + arch + L" 的驱动 INF 文件: " + drvInf);
         return;
@@ -2111,6 +2204,61 @@ void RunInstallationWorker() {
         return;
     }
 
+    if (!skipDriver && useTrackSwitcher) {
+        std::wstring targetTrack = (g_opts.driverTrack == L"signed") ? L"signed" : g_selectedTrack;
+        ReportProgress(25, targetTrack == L"signed"
+            ? L(L"Step 1-3/9: Installing Microsoft-signed VirtIO drivers...",
+                L"步骤 1-3/9：正在安装微软签名 VirtIO 驱动...")
+            : L(L"Step 1-3/9: Enabling Test Mode and installing custom drivers...",
+                L"步骤 1-3/9：正在开启测试模式并安装自定义驱动..."));
+        SHCreateDirectoryExW(nullptr, dataDir.c_str(), nullptr);
+        std::wstring swLogPath = dataDir + L"\\setup_switch_track.log";
+        DeleteFileW(swLogPath.c_str());
+
+        DWORD swRc = 1;
+        std::wstring swOut;
+        std::wstring isoRootClean = g_isoRoot;
+        while (!isoRootClean.empty() && (isoRootClean.back() == L'\\' || isoRootClean.back() == L'/')) {
+            isoRootClean.pop_back();
+        }
+        std::wstring swCmd = L"\"" + agentSrc + L"\" --switch-driver-track " +
+                             targetTrack + L" \"" + isoRootClean + L"\" \"" + swLogPath + L"\"";
+        bool ran = RunHiddenCaptureOutput(swCmd, 180000, swRc, swOut);
+        std::string swLogBytes = ReadSmallUtf8File(swLogPath, 65536);
+        if (!swLogBytes.empty()) {
+            LogMultilineOutput(L"  [track-switch] ", ConsoleBytesToWide(swLogBytes));
+        } else if (!swOut.empty()) {
+            LogMultilineOutput(L"  [track-switch] ", swOut);
+        }
+        DeleteFileW(swLogPath.c_str());
+
+        if (!ran || (swRc != 0 && swRc != 3010)) {
+            if (swRc == 40) {
+                failWith(L"UEFI Secure Boot is enabled. Turn off Secure Boot in VM settings before switching to Test Mode custom drivers, or select Microsoft-signed drivers.",
+                         L"当前已开启 UEFI 安全启动。请先在虚拟机设置中关闭安全启动后再切换至测试模式驱动，或改选微软签名驱动。");
+                return;
+            }
+            if (swRc == 41) {
+                failWith(L"Microsoft-signed VirtIO drivers require 64-bit Windows 11 (build 22000+).",
+                         L"微软签名 VirtIO 驱动需要 64 位 Windows 11（Build 22000 及以上）。");
+                return;
+            }
+            LogSetupApiDevLogTail();
+            failWith(L"Driver package configuration failed (exit code " + std::to_wstring(swRc) + L").",
+                     L"驱动程序方案配置失败（退出码 " + std::to_wstring(swRc) + L"）。");
+            return;
+        }
+        if (swRc == 3010) {
+            g_outcome.needsReboot = true;
+        }
+        g_outcome.installedDriverTrack = targetTrack;
+        g_outcome.verifiedDriverVersion = ReadInstalledDisplayDriverVersion();
+        if (g_outcome.verifiedDriverVersion.empty() && !drvInf.empty()) {
+            g_outcome.verifiedDriverVersion = ParseDriverVersionFromInf(drvInf);
+            g_outcome.driverStagedOnly = InspectVirtioGpuDevices().empty();
+        }
+        InstallBundledVulkanLoader(g_isoRoot, nt, is64);
+    } else {
     // Step 1: Import driver test certificate(s) per ISO cert\ contract:
     //   Mode 2 (cert\root\ or cert\publisher\ exists):
     //     cert\root\*.cer      -> LocalMachine\ROOT ONLY (required >= 1)
@@ -2384,6 +2532,8 @@ void RunInstallationWorker() {
 
         // Install Khronos Vulkan Loader (vulkan-1.dll x64 + x86) with version guard on Win7+.
         InstallBundledVulkanLoader(g_isoRoot, nt, is64);
+        g_outcome.installedDriverTrack = L"custom";
+    }
     }
 
     // Step 4: Configure WebClient for Shared Folders
@@ -2430,6 +2580,33 @@ void RunInstallationWorker() {
     if (!FileExists(tlsBatSrc)) tlsBatSrc = g_isoRoot + L"\\InstallTLSFix.bat";
     if (FileExists(tlsBatSrc)) {
         CopyFileOverwriteWritable(tlsBatSrc, agentDir + L"\\InstallTLSFix.bat");
+    }
+
+    // Keep isolated D3D9, Vulkan 1.4, and OpenGL (with arch-isolated Microsoft-signed dxil.dll)
+    // user-mode graphics DLLs staged on 64-bit Windows 11 (build 22000+) so the signed WHCP track
+    // stays current across /nodriver upgrades and reboots.
+    if (is64 && (nt.major > 10 || (nt.major == 10 && nt.build >= 22000))) {
+        std::wstring modDir = g_isoRoot + L"\\drivers\\wddm-modern-x64\\";
+        std::wstring umdDir = agentDir + L"\\umd";
+        std::wstring gl64Dir = umdDir + L"\\gl64";
+        std::wstring gl86Dir = umdDir + L"\\gl86";
+        SHCreateDirectoryExW(nullptr, umdDir.c_str(), nullptr);
+        SHCreateDirectoryExW(nullptr, gl64Dir.c_str(), nullptr);
+        SHCreateDirectoryExW(nullptr, gl86Dir.c_str(), nullptr);
+        auto stageHybrid = [&](const wchar_t* srcName, const std::wstring& dstPath) {
+            std::wstring srcPath = modDir + srcName;
+            if (FileExists(srcPath)) {
+                CopyFileReplaceInUseBestEffort(srcPath, dstPath);
+            }
+        };
+        stageHybrid(L"neptune_umd.dll", umdDir + L"\\vag_d3d9_umd.dll");
+        stageHybrid(L"neptune_umd_x86.dll", umdDir + L"\\vag_d3d9_umd_x86.dll");
+        stageHybrid(L"vulkan_virtio.dll", umdDir + L"\\vag_vulkan_virtio.dll");
+        stageHybrid(L"vulkan_virtio_x86.dll", umdDir + L"\\vag_vulkan_virtio_x86.dll");
+        stageHybrid(L"libgallium_wgl.dll", gl64Dir + L"\\vag_gallium_wgl.dll");
+        stageHybrid(L"dxil.dll", gl64Dir + L"\\dxil.dll");
+        stageHybrid(L"libgallium_wgl_x86.dll", gl86Dir + L"\\vag_gallium_wgl_x86.dll");
+        stageHybrid(L"dxil_x86.dll", gl86Dir + L"\\dxil.dll");
     }
 
     // Ensure %ProgramData%\VirtualAeroGlass exists with Well-Known SID Users Modify ACL (Win2k/XP -> Win11+)
@@ -2490,6 +2667,13 @@ void RunInstallationWorker() {
             LogLine(L"  Registered on-demand SYSTEM task VAGInstallUpdates.");
         } else {
             LogLine(L"  [WARN] Could not register VAGInstallUpdates task.");
+        }
+
+        if (RegisterSystemOnDemandTask(taskSvc.Get(), rootFolder.Get(), L"VAGSwitchDriverTrack",
+                                       agentDst, L"--apply-driver-track-switch", L"PT10M")) {
+            LogLine(L"  Registered on-demand SYSTEM task VAGSwitchDriverTrack.");
+        } else {
+            LogLine(L"  [WARN] Could not register VAGSwitchDriverTrack task.");
         }
 
         if (g_opts.scheduleWinSat) {
@@ -2752,12 +2936,20 @@ std::wstring BuildCompletionSummary() {
         std::wstring drvVer = !g_outcome.verifiedDriverVersion.empty()
             ? g_outcome.verifiedDriverVersion
             : ReadInstalledDisplayDriverVersion();
+        std::wstring trackSuffix;
+        if (g_supportsSignedTrack) {
+            if (g_outcome.installedDriverTrack == L"signed") {
+                trackSuffix = L(L" (Microsoft-signed)", L"（微软签名）");
+            } else if (g_outcome.installedDriverTrack == L"custom") {
+                trackSuffix = L(L" (Test Mode)", L"（测试模式）");
+            }
+        }
         if (g_outcome.driverStagedOnly) {
             s += std::wstring(L(L"Staged in Driver Store (", L"已暂存至驱动存储（")) +
                  (drvVer.empty() ? L(L"ready", L"就绪") : drvVer) +
-                 L(L")", L"）") + L"\r\n";
+                 L(L")", L"）") + trackSuffix + L"\r\n";
         } else {
-            s += (drvVer.empty() ? L(L"Installed", L"已安装") : drvVer) + L"\r\n";
+            s += (drvVer.empty() ? L(L"Installed", L"已安装") : drvVer) + trackSuffix + L"\r\n";
         }
     }
     s += std::wstring(L(L"Guest Agent: v", L"客户机代理：v")) + g_isoMeta.agentVersion + L"\r\n";
@@ -2824,10 +3016,25 @@ void ShowWizardPage(WizardPage page) {
 
     show(g_lblIntro, p1);
     show(g_lblComponents, p1);
-    show(g_chkTls, p1);
-    show(g_lblTlsNote, p1);
-    show(g_chkWinSat, p1);
-    show(g_lblWinSatNote, p1);
+    if (g_supportsSignedTrack) {
+        show(g_chkTls, false);
+        show(g_lblTlsNote, false);
+        show(g_chkWinSat, false);
+        show(g_lblWinSatNote, false);
+        show(g_lblDrvHeader, p1);
+        show(g_radDrvSigned, p1);
+        show(g_radDrvCustom, p1);
+        show(g_lblDrvWarn, p1 && (g_selectedTrack == L"custom"));
+    } else {
+        show(g_lblDrvHeader, false);
+        show(g_radDrvSigned, false);
+        show(g_radDrvCustom, false);
+        show(g_lblDrvWarn, false);
+        show(g_chkTls, p1);
+        show(g_lblTlsNote, p1);
+        show(g_chkWinSat, p1);
+        show(g_lblWinSatNote, p1);
+    }
     show(g_lblWinFspNotice, p1);
 
     show(g_lblStep, p2);
@@ -3050,6 +3257,38 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
         S(38), S(270), S(462), S(28), hwnd, reinterpret_cast<HMENU>(IDC_LBL_WINSAT_NOTE), hInst, nullptr);
     setFont(g_lblWinSatNote, g_fontSmall);
 
+    g_lblDrvHeader = CreateWindowExW(0, L"STATIC",
+        L(L"Driver mode:", L"驱动模式："),
+        WS_CHILD | SS_LEFT | SS_NOPREFIX,
+        S(20), S(180), S(480), S(20), hwnd, reinterpret_cast<HMENU>(IDC_LBL_DRV_HEADER), hInst, nullptr);
+    setFont(g_lblDrvHeader, g_fontNormal);
+
+    g_radDrvSigned = CreateWindowExW(0, L"BUTTON",
+        L(L"Microsoft-signed drivers", L"微软签名驱动"),
+        WS_CHILD | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON,
+        S(28), S(204), S(468), S(22), hwnd, reinterpret_cast<HMENU>(IDC_RAD_DRV_SIGNED), hInst, nullptr);
+    setFont(g_radDrvSigned, g_fontNormal);
+
+    g_radDrvCustom = CreateWindowExW(0, L"BUTTON",
+        L(L"Test Mode custom drivers", L"测试模式自定义驱动"),
+        WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON,
+        S(28), S(230), S(468), S(22), hwnd, reinterpret_cast<HMENU>(IDC_RAD_DRV_CUSTOM), hInst, nullptr);
+    setFont(g_radDrvCustom, g_fontNormal);
+
+    SendMessageW(g_radDrvSigned, BM_SETCHECK, (g_selectedTrack == L"signed") ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_radDrvCustom, BM_SETCHECK, (g_selectedTrack == L"custom") ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    const bool sbEnabled = IsUefiSecureBootEnabled();
+    g_lblDrvWarn = CreateWindowExW(0, L"STATIC",
+        sbEnabled
+            ? L(L"Enables Windows Test Mode (shows a desktop watermark). Turn off UEFI Secure Boot in VM settings before installing.",
+                L"需开启 Windows 测试模式（桌面显示水印）。安装前请先在虚拟机设置中关闭 UEFI 安全启动。")
+            : L(L"Enables Windows Test Mode and displays a watermark on the desktop.",
+                L"将开启 Windows 测试模式，桌面右下角会显示测试模式水印。"),
+        WS_CHILD | SS_LEFT | SS_NOPREFIX,
+        S(46), S(256), S(454), S(38), hwnd, reinterpret_cast<HMENU>(IDC_LBL_DRV_WARN), hInst, nullptr);
+    setFont(g_lblDrvWarn, g_fontSmall);
+
     g_lblWinFspNotice = CreateWindowExW(0, L"STATIC",
         L(L"Includes WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp).",
           L"包含 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp)。"),
@@ -3167,6 +3406,8 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             if (ctrl == g_lblTlsNote || ctrl == g_lblWinSatNote || ctrl == g_lblWinFspNotice) {
                 SetTextColor(hdc, RGB(96, 96, 96));
+            } else if (ctrl == g_lblDrvWarn) {
+                SetTextColor(hdc, RGB(150, 75, 0));
             } else {
                 SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
             }
@@ -3190,13 +3431,30 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
                 return 0;
             }
+            if ((id == IDC_RAD_DRV_SIGNED || id == IDC_RAD_DRV_CUSTOM) && code == BN_CLICKED && g_page == WizardPage::Welcome) {
+                bool pickCustom = (SendMessageW(g_radDrvCustom, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                g_selectedTrack = pickCustom ? L"custom" : L"signed";
+                g_opts.driverTrack = g_selectedTrack;
+                RefreshSelectedDriverTrack();
+                if (g_lblHeaderSub) SetWindowTextW(g_lblHeaderSub, BuildHeaderSubtitle().c_str());
+                if (g_lblDrvWarn) ShowWindow(g_lblDrvWarn, pickCustom ? SW_SHOW : SW_HIDE);
+                return 0;
+            }
             if ((id == IDC_BTN_PRIMARY || id == IDOK) && code == BN_CLICKED) {
                 if (g_page == WizardPage::Installing) return 0;
                 if (g_page == WizardPage::Welcome) {
-                    g_opts.enableTlsFix = IsWin7OrVista() &&
-                        (SendMessageW(g_chkTls, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    g_opts.scheduleWinSat =
-                        (SendMessageW(g_chkWinSat, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    if (g_supportsSignedTrack) {
+                        bool pickCustom = (SendMessageW(g_radDrvCustom, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                        g_selectedTrack = pickCustom ? L"custom" : L"signed";
+                        g_opts.driverTrack = g_selectedTrack;
+                        g_opts.enableTlsFix = false;
+                        g_opts.scheduleWinSat = false;
+                    } else {
+                        g_opts.enableTlsFix = IsWin7OrVista() &&
+                            (SendMessageW(g_chkTls, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                        g_opts.scheduleWinSat =
+                            (SendMessageW(g_chkWinSat, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    }
                     ShowWizardPage(WizardPage::Installing);
                     std::thread(RunInstallationWorker).detach();
                 } else if (g_page == WizardPage::Complete) {
@@ -3293,10 +3551,16 @@ void ParseCommandLine() {
             g_opts.noDriver = true;
         } else if (arg == L"/enable-dev-harness" || arg == L"-enable-dev-harness") {
             g_opts.enableDevHarness = true;
+        } else if (arg.rfind(L"/driver-track:", 0) == 0 || arg.rfind(L"-driver-track:", 0) == 0) {
+            std::wstring val = TrimWide(arg.substr(14));
+            if (val == L"signed" || val == L"custom" || val == L"auto") {
+                g_opts.driverTrack = val;
+            }
         }
     }
     LocalFree(argv);
 
+    RefreshSelectedDriverTrack();
     g_opts.enableTlsFix = IsWin7OrVista() && !explicitNoTls;
     g_opts.scheduleWinSat = IsWin7OrVista() && !g_hasWinSatFormal && !explicitNoWinSat;
 }
