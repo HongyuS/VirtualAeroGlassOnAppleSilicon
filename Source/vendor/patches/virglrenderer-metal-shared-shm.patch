@@ -4202,10 +4202,22 @@ index d8fba93..c905485 100644
        npt_override_ID3D12Device_CreateGraphicsPipelineState,
     .CreateComputePipelineState =
 diff --git a/src/neptune/npt_overrides_shared_handle.c b/src/neptune/npt_overrides_shared_handle.c
-index e5999e1..f69abe0 100644
+index e5999e1..b3b6a33 100644
 --- a/src/neptune/npt_overrides_shared_handle.c
 +++ b/src/neptune/npt_overrides_shared_handle.c
-@@ -118,6 +118,91 @@ reject_ID3D11Device5_OpenSharedFence(
+@@ -21,6 +21,11 @@
+ 
+ #include "npt_overrides.h"
+ 
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#include <strings.h>
++
+ #include "neptune-protocol/npt_protocol_defs.h"
+ #include "neptune-protocol/npt_protocol_host_id3d11device.h"
+ #include "neptune-protocol/npt_protocol_host_id3d11fence.h"
+@@ -118,6 +123,166 @@ reject_ID3D11Device5_OpenSharedFence(
     return args->ret;
  }
  
@@ -4294,19 +4306,95 @@ index e5999e1..f69abe0 100644
 +   return original(args->_self, args->pResource, pDesc1, args->ppUAView1);
 +}
 +
++/* -------------------------------------------------------------------- */
++/* D3D11 input layout semantic sanitization                             */
++/*                                                                      */
++/* Windows WDDM D3D11 DDI strips semantic names to integer              */
++/* InputRegister indices.  When pairing a multi-attribute vertex        */
++/* layout with a simpler vertex shader (such as a depth-only shadow     */
++/* pass), guest UMDs reconstruct SemanticName from the VS ISGN chunk    */
++/* and emit empty SemanticName ("", SemanticIndex 0) for unused         */
++/* attributes.  When two or more attributes are unused, the resulting   */
++/* duplicate ("", 0) elements pass CreateInputLayout on D3DMetal 4.x    */
++/* (S_OK) but fail draw-time PSO compilation, silently turning every    */
++/* draw using that pipeline state into a no-op.                         */
++/*                                                                      */
++/* Assign each empty-string SemanticName a unique synthetic semantic    */
++/* ("_NPT_UNUSED", distinct SemanticIndex) in-place, preserving         */
++/* Format, InputSlot, AlignedByteOffset (including                      */
++/* D3D11_APPEND_ALIGNED_ELEMENT), InputSlotClass, and                   */
++/* InstanceDataStepRate.  Non-empty semantics (including invalid        */
++/* duplicates) and NULL pointers are passed through untouched so        */
++/* backend API validation remains strict.                               */
++/* -------------------------------------------------------------------- */
++
++static bool
++npt_semantic_is_unused_placeholder(const CHAR *name)
++{
++   return name && strcasecmp((const char *)name, "_NPT_UNUSED") == 0;
++}
++
++static HRESULT
++sanitize_ID3D11Device_CreateInputLayout(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateInputLayout *args,
++   PFN_ID3D11Device_CreateInputLayout original)
++{
++   const D3D11_INPUT_ELEMENT_DESC *pDescs = args->pInputElementDescs;
++   const UINT num = args->NumElements;
++   D3D11_INPUT_ELEMENT_DESC clean[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
++
++   if (pDescs && num > 0 && num <= D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT) {
++      bool has_empty = false;
++      uint64_t used_idx_mask = 0;
++
++      for (UINT i = 0; i < num; i++) {
++         const CHAR *name = pDescs[i].SemanticName;
++         if (name && name[0] == '\0') {
++            has_empty = true;
++         } else if (npt_semantic_is_unused_placeholder(name) &&
++                    pDescs[i].SemanticIndex < 64u) {
++            used_idx_mask |= (1ULL << pDescs[i].SemanticIndex);
++         }
++      }
++
++      if (has_empty) {
++         UINT next_idx = 0;
++         memcpy(clean, pDescs, (size_t)num * sizeof(*clean));
++         for (UINT i = 0; i < num; i++) {
++            if (clean[i].SemanticName && clean[i].SemanticName[0] == '\0') {
++               while (next_idx < 64u && (used_idx_mask & (1ULL << next_idx)))
++                  next_idx++;
++               clean[i].SemanticName = (const CHAR *)"_NPT_UNUSED";
++               clean[i].SemanticIndex = next_idx;
++               if (next_idx < 64u)
++                  used_idx_mask |= (1ULL << next_idx);
++               next_idx++;
++            }
++         }
++         pDescs = clean;
++      }
++   }
++
++   return original(args->_self, pDescs, num,
++                   args->pShaderBytecodeWithInputSignature,
++                   args->BytecodeLength, args->ppInputLayout);
++}
++
  /* -------------------------------------------------------------------- */
  /* Override tables                                                      */
  /* -------------------------------------------------------------------- */
-@@ -131,6 +216,8 @@ struct npt_dispatch_idxgiresource1_overrides npt_idxgiresource1_overrides = {
+@@ -131,6 +296,9 @@ struct npt_dispatch_idxgiresource1_overrides npt_idxgiresource1_overrides = {
  };
  
  struct npt_dispatch_id3d11device_overrides npt_id3d11device_overrides = {
++   .CreateInputLayout = sanitize_ID3D11Device_CreateInputLayout,
 +   .CreateShaderResourceView = sanitize_ID3D11Device_CreateShaderResourceView,
 +   .CreateUnorderedAccessView = sanitize_ID3D11Device_CreateUnorderedAccessView,
     .OpenSharedResource = reject_ID3D11Device_OpenSharedResource,
  };
  
-@@ -139,6 +226,11 @@ struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides = {
+@@ -139,6 +307,11 @@ struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides = {
     .OpenSharedResourceByName = reject_ID3D11Device1_OpenSharedResourceByName,
  };
  
@@ -9277,6 +9365,337 @@ index 814eb7e..09e6413 100644
  #endif
  
     uint64_t size;
+diff --git a/tests/test_neptune_input_layout.c b/tests/test_neptune_input_layout.c
+new file mode 100644
+index 0000000..f1c63be
+--- /dev/null
++++ b/tests/test_neptune_input_layout.c
+@@ -0,0 +1,325 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * Host unit tests for Neptune ID3D11Device::CreateInputLayout semantic
++ * sanitization (npt_overrides_shared_handle.c).
++ */
++
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include "npt_overrides.h"
++#include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_host_id3d11device.h"
++
++#define TEST_S_OK ((HRESULT)0)
++#define TEST_CHAR(s) ((const CHAR *)(s))
++
++struct mock_capture {
++   bool called;
++   void *self;
++   const D3D11_INPUT_ELEMENT_DESC *descs_ptr;
++   UINT num_elements;
++   D3D11_INPUT_ELEMENT_DESC descs[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
++   const void *bytecode;
++   SIZE_T bytecode_len;
++   ID3D11InputLayout **out_il;
++   HRESULT ret_value;
++};
++
++static struct mock_capture g_cap;
++
++static HRESULT NPT_STDMETHODCALLTYPE
++mock_CreateInputLayout(void *self,
++                       const D3D11_INPUT_ELEMENT_DESC *pInputElementDescs,
++                       UINT NumElements,
++                       const void *pShaderBytecodeWithInputSignature,
++                       SIZE_T BytecodeLength,
++                       ID3D11InputLayout **ppInputLayout)
++{
++   g_cap.called = true;
++   g_cap.self = self;
++   g_cap.descs_ptr = pInputElementDescs;
++   g_cap.num_elements = NumElements;
++   if (pInputElementDescs && NumElements > 0) {
++      UINT copy_n = NumElements;
++      if (copy_n > D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT)
++         copy_n = D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
++      memcpy(g_cap.descs, pInputElementDescs, copy_n * sizeof(*pInputElementDescs));
++   }
++   g_cap.bytecode = pShaderBytecodeWithInputSignature;
++   g_cap.bytecode_len = BytecodeLength;
++   g_cap.out_il = ppInputLayout;
++   if (ppInputLayout && g_cap.ret_value == TEST_S_OK)
++      *ppInputLayout = (ID3D11InputLayout *)(uintptr_t)0xdeadbeefULL;
++   return g_cap.ret_value;
++}
++
++static HRESULT
++invoke_override(const D3D11_INPUT_ELEMENT_DESC *descs,
++                UINT num,
++                const void *bc,
++                SIZE_T bc_len,
++                ID3D11InputLayout **out_il,
++                HRESULT mock_ret)
++{
++   memset(&g_cap, 0, sizeof(g_cap));
++   g_cap.ret_value = mock_ret;
++
++   assert(npt_id3d11device_overrides.CreateInputLayout != NULL);
++
++   struct npt_command_ID3D11Device_CreateInputLayout args;
++   memset(&args, 0, sizeof(args));
++   args._self = (void *)(uintptr_t)0x12345678ULL;
++   args.pInputElementDescs = descs;
++   args.NumElements = num;
++   args.pShaderBytecodeWithInputSignature = bc;
++   args.BytecodeLength = bc_len;
++   args.ppInputLayout = out_il;
++
++   return npt_id3d11device_overrides.CreateInputLayout(
++      NULL, &args, mock_CreateInputLayout);
++}
++
++static void
++assert_non_semantic_fields_equal(const D3D11_INPUT_ELEMENT_DESC *a,
++                                 const D3D11_INPUT_ELEMENT_DESC *b)
++{
++   assert(a->Format == b->Format);
++   assert(a->InputSlot == b->InputSlot);
++   assert(a->AlignedByteOffset == b->AlignedByteOffset);
++   assert(a->InputSlotClass == b->InputSlotClass);
++   assert(a->InstanceDataStepRate == b->InstanceDataStepRate);
++}
++
++static void
++test_clean_passthrough(void)
++{
++   static const uint8_t dummy_bc[16] = { 'D', 'X', 'B', 'C' };
++   const D3D11_INPUT_ELEMENT_DESC elems[] = {
++      { TEST_CHAR("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("NORMAL"),   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("TEXCOORD"), 0, DXGI_FORMAT_R32G32_FLOAT,    1, 0, D3D11_INPUT_PER_INSTANCE_DATA, 2 },
++   };
++   ID3D11InputLayout *il = NULL;
++
++   HRESULT hr = invoke_override(elems, 3, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.called);
++   assert(g_cap.self == (void *)(uintptr_t)0x12345678ULL);
++   assert(g_cap.descs_ptr == elems); /* zero-copy fast path */
++   assert(g_cap.num_elements == 3);
++   assert(g_cap.bytecode == dummy_bc);
++   assert(g_cap.bytecode_len == sizeof(dummy_bc));
++   assert(g_cap.out_il == &il);
++   assert(il == (ID3D11InputLayout *)(uintptr_t)0xdeadbeefULL);
++   printf("[PASS] test_clean_passthrough\n");
++}
++
++static void
++test_single_empty_semantic(void)
++{
++   static const uint8_t dummy_bc[8] = { 1, 2, 3, 4 };
++   const D3D11_INPUT_ELEMENT_DESC elems[] = {
++      { TEST_CHAR("ATTRIB"), 0, DXGI_FORMAT_R32G32B32_FLOAT,   0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),       0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   ID3D11InputLayout *il = NULL;
++
++   HRESULT hr = invoke_override(elems, 2, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.called);
++   assert(g_cap.descs_ptr != elems);
++   assert(g_cap.num_elements == 2);
++   assert(strcmp((const char *)g_cap.descs[0].SemanticName, "ATTRIB") == 0);
++   assert(g_cap.descs[0].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "_NPT_UNUSED") == 0);
++   assert(g_cap.descs[1].SemanticIndex == 0);
++   for (UINT i = 0; i < 2; i++)
++      assert_non_semantic_fields_equal(&g_cap.descs[i], &elems[i]);
++   printf("[PASS] test_single_empty_semantic\n");
++}
++
++static void
++test_duplicate_empty_shadow_layouts(void)
++{
++   static const uint8_t dummy_bc[8] = { 5, 6, 7, 8 };
++
++   /* 4-element depth-only shadow layout: ATTRIB[0], SV_InstanceID[0], ""[0], ""[0] */
++   const D3D11_INPUT_ELEMENT_DESC elems4[] = {
++      { TEST_CHAR("ATTRIB"),        0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("SV_InstanceID"), 0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   ID3D11InputLayout *il = NULL;
++
++   HRESULT hr = invoke_override(elems4, 4, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.num_elements == 4);
++   assert(strcmp((const char *)g_cap.descs[0].SemanticName, "ATTRIB") == 0 && g_cap.descs[0].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "SV_InstanceID") == 0 && g_cap.descs[1].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[2].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[2].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[3].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[3].SemanticIndex == 1);
++   for (UINT i = 0; i < 4; i++)
++      assert_non_semantic_fields_equal(&g_cap.descs[i], &elems4[i]);
++
++   /* 5-element multi-slot interleaved layout with APPEND_ALIGNED and per-instance slot */
++   const D3D11_INPUT_ELEMENT_DESC elems5[] = {
++      { TEST_CHAR("ATTRIB"),        0, DXGI_FORMAT_R32G32B32_FLOAT,    1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("SV_InstanceID"), 0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R16G16B16A16_SNORM, 1, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R32G32_FLOAT,       0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++
++   hr = invoke_override(elems5, 5, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.num_elements == 5);
++   assert(strcmp((const char *)g_cap.descs[0].SemanticName, "ATTRIB") == 0 && g_cap.descs[0].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "SV_InstanceID") == 0 && g_cap.descs[1].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[2].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[2].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[3].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[3].SemanticIndex == 1);
++   assert(strcmp((const char *)g_cap.descs[4].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[4].SemanticIndex == 2);
++   for (UINT i = 0; i < 5; i++)
++      assert_non_semantic_fields_equal(&g_cap.descs[i], &elems5[i]);
++
++   printf("[PASS] test_duplicate_empty_shadow_layouts\n");
++}
++
++static void
++test_collision_avoidance(void)
++{
++   static const uint8_t dummy_bc[8] = { 9, 10, 11, 12 };
++   const D3D11_INPUT_ELEMENT_DESC elems[] = {
++      { TEST_CHAR("_npt_unused"), 0,  DXGI_FORMAT_R32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),            0,  DXGI_FORMAT_R32_FLOAT, 0, 4,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("_NPT_UNUSED"), 2,  DXGI_FORMAT_R32_FLOAT, 0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),            0,  DXGI_FORMAT_R32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("_NPT_UNUSED"), 99, DXGI_FORMAT_R32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),            0,  DXGI_FORMAT_R32_FLOAT, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   ID3D11InputLayout *il = NULL;
++
++   HRESULT hr = invoke_override(elems, 6, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(strcasecmp((const char *)g_cap.descs[0].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[0].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[1].SemanticIndex == 1);
++   assert(strcmp((const char *)g_cap.descs[2].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[2].SemanticIndex == 2);
++   assert(strcmp((const char *)g_cap.descs[3].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[3].SemanticIndex == 3);
++   assert(strcmp((const char *)g_cap.descs[4].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[4].SemanticIndex == 99);
++   assert(strcmp((const char *)g_cap.descs[5].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[5].SemanticIndex == 4);
++   printf("[PASS] test_collision_avoidance\n");
++}
++
++static void
++test_max_32_elements(void)
++{
++   static const uint8_t dummy_bc[8] = { 13, 14, 15, 16 };
++   D3D11_INPUT_ELEMENT_DESC elems[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
++   ID3D11InputLayout *il = NULL;
++
++   /* Case A: 31 existing _NPT_UNUSED[0..30] + 1 empty -> gets index 31 */
++   for (UINT i = 0; i < 31; i++) {
++      elems[i] = (D3D11_INPUT_ELEMENT_DESC){
++         TEST_CHAR("_NPT_UNUSED"), i, DXGI_FORMAT_R32_FLOAT, 0, i * 4, D3D11_INPUT_PER_VERTEX_DATA, 0
++      };
++   }
++   elems[31] = (D3D11_INPUT_ELEMENT_DESC){
++      TEST_CHAR(""), 0, DXGI_FORMAT_R32_FLOAT, 0, 31 * 4, D3D11_INPUT_PER_VERTEX_DATA, 0
++   };
++
++   HRESULT hr = invoke_override(elems, 32, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.num_elements == 32);
++   assert(strcmp((const char *)g_cap.descs[31].SemanticName, "_NPT_UNUSED") == 0);
++   assert(g_cap.descs[31].SemanticIndex == 31);
++
++   /* Case B: all 32 elements empty -> get indices 0..31 */
++   for (UINT i = 0; i < 32; i++) {
++      elems[i].SemanticName = TEST_CHAR("");
++      elems[i].SemanticIndex = 0;
++   }
++   hr = invoke_override(elems, 32, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   for (UINT i = 0; i < 32; i++) {
++      assert(strcmp((const char *)g_cap.descs[i].SemanticName, "_NPT_UNUSED") == 0);
++      assert(g_cap.descs[i].SemanticIndex == i);
++   }
++   printf("[PASS] test_max_32_elements\n");
++}
++
++static void
++test_invalid_and_nonempty_duplicates_passthrough(void)
++{
++   static const uint8_t dummy_bc[8] = { 17, 18, 19, 20 };
++   ID3D11InputLayout *il = NULL;
++
++   /* NULL descs / 0 elements */
++   HRESULT hr = invoke_override(NULL, 0, dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.called && g_cap.descs_ptr == NULL && g_cap.num_elements == 0);
++
++   /* NumElements > 32 passed through untouched */
++   D3D11_INPUT_ELEMENT_DESC too_many[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT + 1];
++   for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT + 1; i++) {
++      too_many[i] = (D3D11_INPUT_ELEMENT_DESC){
++         TEST_CHAR(""), 0, DXGI_FORMAT_R32_FLOAT, 0, i * 4, D3D11_INPUT_PER_VERTEX_DATA, 0
++      };
++   }
++   hr = invoke_override(too_many, D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT + 1,
++                        dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.descs_ptr == too_many);
++
++   /* SemanticName == NULL preserved (not masked into valid semantic) */
++   const D3D11_INPUT_ELEMENT_DESC null_sem[] = {
++      { TEST_CHAR("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { NULL,                  0, DXGI_FORMAT_R32G32_FLOAT,    0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   hr = invoke_override(null_sem, 2, dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.descs_ptr == null_sem);
++   assert(g_cap.descs[1].SemanticName == NULL);
++
++   /* Mixed NULL + empty: NULL stays NULL, empty becomes _NPT_UNUSED[0] without crash */
++   const D3D11_INPUT_ELEMENT_DESC mixed_null[] = {
++      { NULL,          0, DXGI_FORMAT_R32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""), 0, DXGI_FORMAT_R32_FLOAT, 0, 4, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   hr = invoke_override(mixed_null, 2, dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.descs_ptr != mixed_null);
++   assert(g_cap.descs[0].SemanticName == NULL);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[1].SemanticIndex == 0);
++
++   /* Duplicate non-empty semantics preserved untouched for strict backend validation */
++   const D3D11_INPUT_ELEMENT_DESC dup_nonempty[] = {
++      { TEST_CHAR("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   hr = invoke_override(dup_nonempty, 2, dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.descs_ptr == dup_nonempty);
++
++   printf("[PASS] test_invalid_and_nonempty_duplicates_passthrough\n");
++}
++
++int
++main(void)
++{
++   test_clean_passthrough();
++   test_single_empty_semantic();
++   test_duplicate_empty_shadow_layouts();
++   test_collision_avoidance();
++   test_max_32_elements();
++   test_invalid_and_nonempty_duplicates_passthrough();
++   printf("ALL NEPTUNE INPUT LAYOUT OVERRIDE TESTS PASSED\n");
++   return 0;
++}
 diff --git a/tests/test_neptune_profile.c b/tests/test_neptune_profile.c
 new file mode 100644
 index 0000000..b1ce501
