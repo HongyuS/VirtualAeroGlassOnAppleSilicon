@@ -17,7 +17,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from win7_cert_validation import CertValidationError, ValidatedCertChain, validate_catalog_file
+from win7_cert_validation import (
+    CertValidationError,
+    ValidatedCertChain,
+    validate_catalog_file,
+    validate_microsoft_whcp_catalog_file,
+)
 from win7_pe_validation import validate_iso_staging_dir
 
 REQUIRED_DRIVER_FILES = (
@@ -75,6 +80,10 @@ MANIFEST_OPTIONAL_VIOFS_KEYS = (
     'modern_x86',
 )
 
+MANIFEST_SIGNED_OPTIONAL_VIOFS_KEYS = (
+    'signed_x64',
+)
+
 MANIFEST_REQUIRED_DRIVER_KEYS = (
     'win7_x64',
     'win7_x86',
@@ -88,6 +97,7 @@ MANIFEST_REQUIRED_DRIVER_KEYS = (
 MANIFEST_OPTIONAL_DRIVER_KEYS = (
     'vista_x64',
     'vista_x86',
+    'signed_x64',
 )
 
 MANIFEST_REQUIRED_AGENT_KEYS = ('x64', 'x86', 'setup')
@@ -185,6 +195,12 @@ def load_build_manifest(manifest_path: Path) -> dict[str, object]:
             if not p.is_dir():
                 raise FileNotFoundError(f'Build manifest viofs.{key} directory not found: {p}')
             resolved_viofs[key] = p
+        for key in MANIFEST_SIGNED_OPTIONAL_VIOFS_KEYS:
+            if key in viofs_obj and viofs_obj[key] is not None:
+                p = _resolve_manifest_rel_path(base_dir, viofs_obj[key], f'viofs.{key}')
+                if not p.is_dir():
+                    raise FileNotFoundError(f'Build manifest viofs.{key} directory not found: {p}')
+                resolved_viofs[key] = p
 
     resolved_virtiofs: dict[str, Path] = {}
     virtiofs_obj = raw.get('virtiofs')
@@ -473,6 +489,157 @@ def verify_winfsp_msi_sha256(msi_path: Path, expected_sha256: str, manifest_sha2
     return actual
 
 
+def load_pinned_signed_package_spec(source: Path, key: str) -> dict[str, object]:
+    """Load pinned Microsoft WHCP driver package file hashes & license metadata from upstream-sources.json."""
+    upstream_path = source / 'vendor/upstream-sources.json'
+    if not upstream_path.is_file():
+        raise FileNotFoundError(f'Missing upstream sources manifest: {upstream_path}')
+    data = json.loads(upstream_path.read_text(encoding='utf-8'))
+    spec = data.get(key)
+    if not isinstance(spec, dict):
+        raise ValueError(f'Missing {key!r} entry in {upstream_path}')
+    files_obj = spec.get('files')
+    if not isinstance(files_obj, dict) or not files_obj:
+        raise ValueError(f'Invalid {key}.files map in {upstream_path}')
+    files_norm = {str(fname): str(sha).strip().lower() for fname, sha in files_obj.items()}
+    for fname, sha in files_norm.items():
+        if len(sha) != 64:
+            raise ValueError(f'Invalid SHA-256 for {key}.files[{fname!r}] in {upstream_path}: {sha!r}')
+    lic_files: list[str] = []
+    if isinstance(spec.get('license_files'), list):
+        lic_files.extend(str(x).strip() for x in spec['license_files'] if str(x).strip())
+    elif isinstance(spec.get('license_file'), str) and spec['license_file'].strip():
+        lic_files.append(spec['license_file'].strip())
+    return {
+        'version': str(spec.get('version') or '').strip(),
+        'files': files_norm,
+        'license_files': lic_files,
+    }
+
+
+def verify_and_stage_signed_whcp_package(
+    pkg_dir: Path,
+    dest_dir: Path,
+    spec: dict[str, object],
+    cat_filename: str,
+    inf_filename: str,
+    label: str,
+) -> ValidatedCertChain:
+    """Verify every file against pinned SHA-256 + INF version + WHCP PKCS#7 catalog chain, then copy to dest_dir."""
+    expected_files: dict[str, str] = spec['files']  # type: ignore[assignment]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for fname, expected_sha in sorted(expected_files.items()):
+        src_file = pkg_dir / fname
+        if not src_file.is_file():
+            raise FileNotFoundError(f'Missing pinned {label} file: {src_file}')
+        actual_sha = hashlib.sha256(src_file.read_bytes()).hexdigest().lower()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f'{label} SHA-256 mismatch for {src_file}: expected {expected_sha}, got {actual_sha} '
+                f'(WHCP catalog integrity requires unmodified upstream signed binaries)'
+            )
+        shutil.copy2(src_file, dest_dir / fname)
+    extra_files = sorted(
+        p.name for p in pkg_dir.iterdir()
+        if p.is_file() and p.name not in expected_files
+    )
+    if extra_files:
+        raise ValueError(
+            f'Unpinned extra file(s) present in {label} directory {pkg_dir}: {", ".join(extra_files)}'
+        )
+    expected_ver = str(spec.get('version') or '').strip()
+    if expected_ver:
+        actual_ver = _dotted_driver_ver(parse_driver_version(dest_dir / inf_filename))
+        if actual_ver != expected_ver:
+            raise ValueError(
+                f'{label} INF version mismatch in {dest_dir / inf_filename}: '
+                f'expected {expected_ver!r} from upstream-sources.json, got {actual_ver!r}'
+            )
+    return validate_microsoft_whcp_catalog_file(dest_dir / cat_filename)
+
+
+def _dotted_driver_ver(raw: str) -> str:
+    s = raw.strip()
+    return s.split(',', 1)[1].strip() if ',' in s else s
+
+
+def build_guest_tools_version_metadata(kv: dict[str, str], root_cert_bundle_override: str = '') -> dict[str, object]:
+    """Construct schema_version 2 GuestToolsVersion.json dictionary from VERSION.txt key-values."""
+    dv = kv.get('DriverVer', '')
+    dotted = _dotted_driver_ver(dv)
+    bundle_ver = root_cert_bundle_override or kv.get('RootCertBundleVersion', '')
+    rc_raw = kv.get('RootCertCount', '')
+    meta: dict[str, object] = {
+        'schema_version': 2,
+        'product': kv.get('Product', 'Virtual Aero Glass Guest Tools'),
+        'driver_package': kv.get('DriverPackage', ''),
+        'driver_ver': dv,
+        'driver_version': dotted,
+        'agent_version': kv.get('AgentVersion', '1.0'),
+        'root_cert_count': int(rc_raw) if rc_raw.isdigit() else 0,
+        'root_cert_bundle_version': bundle_ver,
+    }
+    if kv.get('DriverCertMode'):
+        meta['driver_cert_mode'] = kv['DriverCertMode']
+    if kv.get('DriverCertThumbprint'):
+        meta['driver_cert_thumbprint'] = kv['DriverCertThumbprint']
+    if kv.get('WinFspVersion'):
+        meta['winfsp_version'] = kv['WinFspVersion']
+
+    custom_drivers: dict[str, str] = {}
+    for slot, ver_key in (
+        ('xp_x86', 'DriverVerXpX86'),
+        ('vista_x64', 'DriverVerVista'),
+        ('vista_x86', 'DriverVerVistaX86'),
+        ('win7_x64', 'DriverVer'),
+        ('win7_x86', 'DriverVerX86'),
+        ('win8_x64', 'DriverVerWin8'),
+        ('win8_x86', 'DriverVerWin8X86'),
+        ('modern_x64', 'DriverVerModern'),
+        ('modern_x86', 'DriverVerModernX86'),
+    ):
+        if kv.get(ver_key):
+            custom_drivers[slot] = _dotted_driver_ver(kv[ver_key])
+
+    custom_viofs: dict[str, str] = {}
+    for slot, ver_key in (
+        ('win7_x64', 'DriverVerVioFsWin7X64'),
+        ('win7_x86', 'DriverVerVioFsWin7X86'),
+        ('modern_x64', 'DriverVerVioFsModernX64'),
+        ('modern_x86', 'DriverVerVioFsModernX86'),
+    ):
+        if kv.get(ver_key):
+            custom_viofs[slot] = _dotted_driver_ver(kv[ver_key])
+
+    tracks: dict[str, object] = {
+        'custom': {
+            'display_name': 'Custom Multi-OS (Test Mode)',
+            'requires_test_signing': True,
+            'secure_boot_compatible': False,
+            'drivers': custom_drivers,
+            'viofs': custom_viofs,
+        },
+    }
+    if kv.get('DriverVerSignedX64'):
+        signed_viofs: dict[str, str] = {}
+        if kv.get('DriverVerVioFsSignedX64'):
+            signed_viofs['modern_x64'] = _dotted_driver_ver(kv['DriverVerVioFsSignedX64'])
+        tracks['signed'] = {
+            'display_name': 'Microsoft-Signed (WHCP)',
+            'min_nt_version': '10.0.22000',
+            'min_windows_build': 22000,
+            'architectures': ['x64'],
+            'requires_test_signing': False,
+            'secure_boot_compatible': True,
+            'drivers': {
+                'modern_x64': _dotted_driver_ver(kv['DriverVerSignedX64']),
+            },
+            'viofs': signed_viofs,
+        }
+    meta['tracks'] = tracks
+    return meta
+
+
 def _verify_required_files(pkg_dir: Path, required_files: tuple[str, ...], label: str) -> None:
     for name in required_files:
         p = pkg_dir / name
@@ -516,6 +683,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='Path to signed pkgNNNNN-modern x64 Win10+ WDDM 2.x driver directory')
     parser.add_argument('--drivers-modern-x86', type=Path, default=None,
                         help='Path to signed pkgNNNNN-modern-x86 x86 Win10+ WDDM 2.x driver directory')
+    parser.add_argument('--drivers-signed-x64', type=Path, default=None,
+                        help='Path to Microsoft WHCP-signed Win11 (build 22000+) x64 viogpu3d directory')
     parser.add_argument('--drivers-xp-x86', type=Path, default=None,
                         help='Path to XP SP3 x86 2D XDDM driver directory (vagvbe.sys + viogpu_xp.inf)')
     parser.add_argument('--drivers-viofs-win7-x64', type=Path, default=None,
@@ -526,6 +695,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='Path to signed Win8-11 x64 viofs driver directory')
     parser.add_argument('--drivers-viofs-modern-x86', type=Path, default=None,
                         help='Path to signed Win8-11 x86 viofs driver directory')
+    parser.add_argument('--drivers-viofs-signed-x64', type=Path, default=None,
+                        help='Path to Microsoft WHCP-signed Win11 (build 22000+) x64 viofs directory')
     parser.add_argument('--virtiofs-x64', type=Path, default=None,
                         help='Path to x64 virtiofs.exe service binary')
     parser.add_argument('--virtiofs-x86', type=Path, default=None,
@@ -633,6 +804,35 @@ def main(argv: list[str] | None = None) -> int:
     viofs_win7_x86 = resolve_optional_viofs(args.drivers_viofs_win7_x86, 'win7_x86', 'viofs-win7-x86', 'VioFS Win7 x86')
     viofs_modern_x64 = resolve_optional_viofs(args.drivers_viofs_modern_x64, 'modern_x64', 'viofs-modern-x64', 'VioFS Modern x64')
     viofs_modern_x86 = resolve_optional_viofs(args.drivers_viofs_modern_x86, 'modern_x86', 'viofs-modern-x86', 'VioFS Modern x86')
+
+    signed_build_dir = source / 'Build/Signed-Drivers'
+    driver_dir_signed_x64: Path | None = None
+    if args.drivers_signed_x64 is not None:
+        driver_dir_signed_x64 = args.drivers_signed_x64.resolve()
+    elif 'signed_x64' in manifest_drivers:
+        driver_dir_signed_x64 = manifest_drivers['signed_x64']
+    elif auto_discover_siblings:
+        for cand in (signed_build_dir / 'wddm-signed-x64', win7_dir / 'wddm-signed-x64'):
+            if cand.is_dir() and (cand / 'viogpu3d.cat').is_file():
+                driver_dir_signed_x64 = cand.resolve()
+                break
+
+    viofs_signed_x64: Path | None = None
+    if args.drivers_viofs_signed_x64 is not None:
+        viofs_signed_x64 = args.drivers_viofs_signed_x64.resolve()
+    elif 'signed_x64' in manifest_viofs:
+        viofs_signed_x64 = manifest_viofs['signed_x64']
+    elif auto_discover_siblings:
+        for cand in (signed_build_dir / 'viofs-signed-x64', win7_dir / 'viofs-signed-x64'):
+            if cand.is_dir() and (cand / 'viofs.cat').is_file():
+                viofs_signed_x64 = cand.resolve()
+                break
+
+    if (driver_dir_signed_x64 is None) != (viofs_signed_x64 is None):
+        raise ValueError(
+            'Microsoft WHCP signed driver track requires BOTH wddm-signed-x64 and viofs-signed-x64 '
+            f'(got wddm={driver_dir_signed_x64}, viofs={viofs_signed_x64})'
+        )
 
     virtiofs_exe_x64: Path | None = None
     if args.virtiofs_x64 is not None:
@@ -831,6 +1031,44 @@ def main(argv: list[str] | None = None) -> int:
                 if entry.is_file() and entry.suffix.lower() in ('.sys', '.inf', '.cat', '.txt'):
                     shutil.copy2(entry, stage / 'drivers/xp-x86' / entry.name)
 
+        repo_root = source.parent
+        staged_license_relpaths: list[str] = []
+        if driver_dir_signed_x64 is not None:
+            signed_gpu_spec = load_pinned_signed_package_spec(source, 'viogpu3d_signed_x64')
+            verify_and_stage_signed_whcp_package(
+                driver_dir_signed_x64,
+                stage / 'drivers/wddm-signed-x64',
+                signed_gpu_spec,
+                'viogpu3d.cat',
+                'viogpu3d.inf',
+                'WHCP VioGpu3D x64',
+            )
+            staged_license_relpaths.extend(signed_gpu_spec['license_files'])  # type: ignore[arg-type]
+
+        if viofs_signed_x64 is not None:
+            signed_viofs_spec = load_pinned_signed_package_spec(source, 'viofs_signed_x64')
+            verify_and_stage_signed_whcp_package(
+                viofs_signed_x64,
+                stage / 'drivers/viofs-signed-x64',
+                signed_viofs_spec,
+                'viofs.cat',
+                'viofs.inf',
+                'WHCP VioFS x64',
+            )
+            staged_license_relpaths.extend(signed_viofs_spec['license_files'])  # type: ignore[arg-type]
+
+        if staged_license_relpaths:
+            (stage / 'LICENSES').mkdir(parents=True, exist_ok=True)
+            seen_lics: set[str] = set()
+            for lic_rel in staged_license_relpaths:
+                if lic_rel in seen_lics:
+                    continue
+                seen_lics.add(lic_rel)
+                lic_src = repo_root / lic_rel
+                if not lic_src.is_file():
+                    raise FileNotFoundError(f'Missing required redistribution license file: {lic_src}')
+                write_crlf_file(lic_src, stage / 'LICENSES' / lic_src.name)
+
         for viofs_dir, rel_dst in (
             (viofs_win7_x64, 'drivers/viofs-win7-x64'),
             (viofs_win7_x86, 'drivers/viofs-win7-x86'),
@@ -1010,6 +1248,14 @@ def main(argv: list[str] | None = None) -> int:
             version_lines.append(f'DriverVerVioFsModernX64={parse_driver_version(viofs_modern_x64 / "viofs.inf")}')
         if viofs_modern_x86 is not None:
             version_lines.append(f'DriverVerVioFsModernX86={parse_driver_version(viofs_modern_x86 / "viofs.inf")}')
+        if driver_dir_signed_x64 is not None:
+            driver_ver_signed = parse_driver_version(driver_dir_signed_x64 / 'viogpu3d.inf')
+            version_lines.extend([
+                'DriverPackageSignedX64=wddm-signed-x64',
+                f'DriverVerSignedX64={driver_ver_signed}',
+            ])
+        if viofs_signed_x64 is not None:
+            version_lines.append(f'DriverVerVioFsSignedX64={parse_driver_version(viofs_signed_x64 / "viofs.inf")}')
         if virtiofs_exe_x64 is not None:
             version_lines.append('VirtioFsSvcX64=tools/virtiofs-x64/virtiofs.exe')
         if virtiofs_exe_x86 is not None:
@@ -1039,17 +1285,12 @@ def main(argv: list[str] | None = None) -> int:
         shutil.move(str(tmp_iso), str(output_iso))
 
     if args.version_json_out:
-        meta = {
-            'product': 'Virtual Aero Glass Guest Tools',
-            'driver_package': driver_dir.name,
-            'driver_ver': driver_ver,
-            'driver_version': driver_dotted,
-            'driver_cert_mode': cert_info.mode,
-            'driver_cert_thumbprint': cert_info.leaf.sha1_thumbprint,
-            'agent_version': args.agent_version,
-            'root_cert_count': root_cert_count,
-            'root_cert_bundle_version': root_cert_bundle_version,
-        }
+        kv_map: dict[str, str] = {}
+        for vline in version_lines:
+            if '=' in vline:
+                k, v = vline.split('=', 1)
+                kv_map[k.strip()] = v.strip()
+        meta = build_guest_tools_version_metadata(kv_map, root_cert_bundle_override=root_cert_bundle_version)
         vjson = args.version_json_out.resolve()
         vjson.parent.mkdir(parents=True, exist_ok=True)
         vjson.write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
@@ -1061,8 +1302,11 @@ def main(argv: list[str] | None = None) -> int:
         f'win8_64={"yes" if driver_dir_win8 else "no"}, '
         f'win8_86={"yes" if driver_dir_win8_x86 else "no"}, '
         f'modern64={"yes" if driver_dir_modern else "no"}, '
-        f'modern86={"yes" if driver_dir_modern_x86 else "no"}, xp86={"yes" if driver_dir_xp_x86 else "no"}, '
+        f'modern86={"yes" if driver_dir_modern_x86 else "no"}, '
+        f'signed64={"yes" if driver_dir_signed_x64 else "no"}, '
+        f'xp86={"yes" if driver_dir_xp_x86 else "no"}, '
         f'viofs={"yes" if (viofs_win7_x64 and viofs_modern_x64) else "no"}, '
+        f'viofs_signed64={"yes" if viofs_signed_x64 else "no"}, '
         f'winfsp={"yes" if winfsp_msi_path else "no"}, '
         f'setup={"yes" if setup_exe else "no"}, '
         f'driver_cert={cert_info.mode}:{cert_info.leaf.sha1_thumbprint[:12]}, '

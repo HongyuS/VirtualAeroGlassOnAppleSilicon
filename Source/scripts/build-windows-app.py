@@ -146,6 +146,7 @@ def main():
             "--enable-coreaudio",
             "--enable-libusb",
             "--enable-usb-redir",
+            "--enable-tpm",
             "--enable-tools",
             "--enable-hmp",
             "--disable-docs",

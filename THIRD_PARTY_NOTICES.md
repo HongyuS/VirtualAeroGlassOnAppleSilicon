@@ -20,11 +20,19 @@ Virtual Aero Glass (`Virtual Aero Glass.app`, `vag-agent.exe`, `Setup.exe`, and 
 
 - **Sources**:
   - <https://github.com/virtio-win/kvm-guest-drivers-windows>
+  - <https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/>
   - <https://github.com/utmapp/viogpu-wddm>
-- **License**: BSD-3-Clause (Red Hat, Inc. and contributors)
+- **Licenses**:
+  - `kvm-guest-drivers-windows` / Fedora `virtio-win`: BSD-3-Clause (Red Hat, Inc. and contributors; see [`Source/vendor/licenses/virtio-win-LICENSE.txt`](Source/vendor/licenses/virtio-win-LICENSE.txt))
+  - `utmapp/viogpu-wddm`: BSD-2-Clause (Red Hat, Inc. and contributors; see [`Source/vendor/licenses/viogpu-wddm-LICENSE.txt`](Source/vendor/licenses/viogpu-wddm-LICENSE.txt))
 - **Usage**:
-  - Windows guest VirtIO-FS kernel driver (`viofs.sys`) and resident service (`virtiofs.exe` / `virtiofs-x86.exe`), built from pinned upstream source with Virtual Aero Glass patches (`Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch`).
-  - Windows WDDM 1.0–2.2 kernel-mode graphics driver (`viogpu3d.sys`) and support utilities (`viogpuap.exe`, `vgpusrv.exe`), built from pinned upstream source with Virtual Aero Glass patches (`Source/vendor/patches/viogpu-wddm-win7-wddm11.patch`).
+  - **Microsoft-Signed Driver Track (64-bit Windows 11, Build 22000+ — UEFI Secure Boot compatible)**: `VirtualAeroGlassTools.iso` redistributes the unmodified Microsoft WHCP–signed `viogpu3d-x64-signed` (`utmapp/viogpu-wddm` `v0.6`, including BSD-2-Clause `viogpu3d.sys`/`vgpusrv.exe`/`viogpuap.exe` and MIT Mesa `neptune_umd{,_x86}.dll`/`vulkan_virtio.dll`) and `viofs` (`virtio-win` `0.1.302-1` `viofs/w11/amd64/viofs.{sys,inf,cat}`) packages under `drivers/wddm-signed-x64/` and `drivers/viofs-signed-x64/`, verified file-by-file against pinned SHA-256 digests and WHCP PKCS#7 catalog chains at build time, with full upstream license texts included in `LICENSES/` inside the ISO and in `Contents/Resources/Licenses/` inside the macOS app bundle.
+    - **Hybrid User-Mode ICDs (D3D9 / Vulkan / OpenGL) & Track Trade-offs**: While keeping Microsoft WHCP–signed `viogpu3d.sys` (`v100.6.101.58000`) and `UserModeDriverName` slots 1–3 (WHCP `neptune_umd{,_x86}.dll` for D3D10/11/12) strictly untouched so UEFI Secure Boot stays ON with `testsigning` OFF, Guest Tools stages Virtual Aero Glass's user-mode graphics ICDs under `%ProgramFiles%\Virtual Aero Glass\umd\`:
+      1. **D3D9 UMD (slot 0 only)**: `vag_d3d9_umd{,_x86}.dll` (Mesa Triton D3D8/D3D9/D3D9Ex-on-D3D11).
+      2. **Vulkan 1.4 ICD (x64 & x86 WoW64)**: `vag_vulkan_virtio{,_x86}.dll` + `vag_virtio_icd{,_x86}.json` (Mesa Venus with DXGI keyed-mutex WSI and Vulkan 1.1->1.2+ feature fix), deduplicating the adapter's `VulkanDriverName` entry so `vulkan-1.dll` exposes strictly one physical device.
+      3. **OpenGL ICD (x64 & x86 WoW64)**: `gl64\vag_gallium_wgl.dll` + Microsoft-signed `gl64\dxil.dll` and `gl86\vag_gallium_wgl_x86.dll` + Microsoft-signed `gl86\dxil.dll` (Mesa Gallium WGL `OpenGLOn12` / `softpipe`, with `dxil.dll` from Microsoft DirectX Shader Compiler, MIT/NCSA).
+      - **Known trade-offs vs. Custom Multi-OS track**: (1) processes enforcing strict Code Integrity Guard (CIG / Microsoft-signed-only binary policy, e.g. UWP/Store/protected processes) use WHCP D3D10/11/12 and may reject non-WHQL hybrid D3D9/OpenGL/Vulkan ICDs (falling back to Windows GDI Generic 1.1 for OpenGL); (2) heavy DX11 workloads are slower than the Custom track because upstream WHCP `neptune_umd.dll` `v0.6` lacks VAG's D3D11 ring staging, deferred InputLayout/VS caching, and `UpdateSubresource1` `copy_flags`; (3) under Apple D3DMetal, upstream WHCP `neptune_umd.dll` reports D3D12 `UMA=TRUE`. Windows 10 (builds `< 22000`) is unsupported on the signed track because upstream `viogpu3d.sys` `v0.6` requires Windows 11 WDDM paging semantics (`PagingBufferSegmentId = 0`).
+  - **Custom Multi-OS Driver Track (Windows XP–Windows 11)**: Windows guest VirtIO-FS kernel driver (`viofs.sys`) and resident user-mode service (`virtiofs.exe` / `virtiofs-x86.exe`, shared by both signed and custom tracks) built from pinned upstream source with Virtual Aero Glass patches (`Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch`), plus WDDM 1.0–2.2 kernel-mode graphics driver (`viogpu3d.sys`) and utilities (`viogpuap.exe`, `vgpusrv.exe`) built with `Source/vendor/patches/viogpu-wddm-win7-wddm11.patch`.
 
 ---
 

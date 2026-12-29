@@ -25,6 +25,7 @@ import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -42,7 +43,23 @@ OID_EXT_KEY_USAGE = '2.5.29.37'
 
 # EKU OIDs
 OID_EKU_CODE_SIGNING = '1.3.6.1.5.5.7.3.3'
+OID_EKU_WHQL = '1.3.6.1.4.1.311.10.3.5'
 OID_EKU_ANY = '2.5.29.37.0'
+
+# Authenticode / PKCS#7 / RFC 3161 OIDs
+OID_MS_CTL = '1.3.6.1.4.1.311.10.1'
+OID_PKCS9_MESSAGE_DIGEST = '1.2.840.113549.1.9.4'
+OID_MS_RFC3161_TIMESTAMP = '1.3.6.1.4.1.311.3.3.1'
+
+# Pinned authentic Microsoft WHCP Intermediate CA certificates:
+#   cert SHA-256 -> (expected SPKI SHA-256, human-readable CN)
+# Eliminates blind `-partial_chain` trust in an untrusted embedded intermediate CA.
+MICROSOFT_WHCP_PINNED_INTERMEDIATE_CAS: dict[str, tuple[str, str]] = {
+    'A0F259A07039908EEB943E223FDF996E5E1E131D9AA6A602FF4672F7B9298AEE': (
+        '327DE82C96EBE84051578D83458FD877B487FD330BDB3E3D25CEE339100CDC73',
+        'Microsoft Windows Third Party Component CA 2014',
+    ),
+}
 
 # Attribute type OIDs (for readable DN summaries)
 DN_OID_NAMES = {
@@ -897,6 +914,319 @@ def validate_catalog_file(
     )
 
 
+def _extract_cert_spki_sha256(cert_der: bytes) -> str:
+    """Extract DER SubjectPublicKeyInfo from an X.509 certificate and return uppercase SHA-256 hex."""
+    outer = _parse_tlv(cert_der, 0)
+    if outer.tag != 0x30:
+        raise CertValidationError('X.509 certificate must start with SEQUENCE')
+    top = _iter_children(cert_der, outer)
+    if len(top) < 3 or top[0].tag != 0x30:
+        raise CertValidationError('Malformed X.509 Certificate structure')
+    tbs = _iter_children(cert_der, top[0])
+    idx = 1 if (tbs and tbs[0].tag == 0xA0) else 0
+    spki_idx = idx + 5  # serial, sigAlg, issuer, validity, subject -> subjectPublicKeyInfo
+    if spki_idx >= len(tbs) or tbs[spki_idx].tag != 0x30:
+        raise CertValidationError('Missing X.509 SubjectPublicKeyInfo field')
+    return hashlib.sha256(tbs[spki_idx].raw(cert_der)).hexdigest().upper()
+
+
+def _verify_whcp_pkcs7_and_timestamp(
+    data: bytes,
+    cat_path: Path,
+    leaf: X509Certificate,
+    *,
+    verify_chain_crypto: bool,
+) -> None:
+    """Verify WHCP catalog PKCS#7 CTL messageDigest, primary RSA/ECDSA signature, and RFC 3161 timestamp."""
+    ci = _parse_tlv(data, 0)
+    if ci.tag != 0x30:
+        raise CertValidationError(f'WHCP catalog {cat_path} is not a DER SEQUENCE')
+    ci_kids = _iter_children(data, ci)
+    if len(ci_kids) < 2 or ci_kids[1].tag != 0xA0:
+        raise CertValidationError(f'WHCP catalog {cat_path} malformed PKCS#7 ContentInfo')
+    sd_children = _iter_children(data, ci_kids[1])
+    if not sd_children or sd_children[0].tag != 0x30:
+        raise CertValidationError(f'WHCP catalog {cat_path} missing SignedData SEQUENCE')
+    sd_kids = _iter_children(data, sd_children[0])
+    if len(sd_kids) < 4:
+        raise CertValidationError(f'WHCP catalog {cat_path} truncated SignedData')
+
+    # 1. Verify encapContentInfo is Microsoft CTL (1.3.6.1.4.1.311.10.1) and hash its content octets.
+    eci_kids = _iter_children(data, sd_kids[2])
+    if len(eci_kids) < 2 or eci_kids[0].tag != 0x06 or eci_kids[1].tag != 0xA0:
+        raise CertValidationError(f'WHCP catalog {cat_path} malformed encapContentInfo')
+    ec_oid = _decode_oid(eci_kids[0].content(data))
+    if ec_oid != OID_MS_CTL:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} unexpected content type OID {ec_oid!r} (expected CTL {OID_MS_CTL})'
+        )
+    ec_inner_list = _iter_children(data, eci_kids[1])
+    if not ec_inner_list:
+        raise CertValidationError(f'WHCP catalog {cat_path} empty CTL content')
+    ctl_content_bytes = ec_inner_list[0].content(data)
+    computed_ctl_sha256 = hashlib.sha256(ctl_content_bytes).digest()
+
+    # 2. Extract primary SignerInfo authenticatedAttributes, encryptedDigest, unauthenticatedAttributes.
+    si_set = sd_kids[-1]
+    if si_set.tag != 0x31:
+        raise CertValidationError(f'WHCP catalog {cat_path} missing SignerInfos SET')
+    si_list = _iter_children(data, si_set)
+    if not si_list:
+        raise CertValidationError(f'WHCP catalog {cat_path} empty SignerInfos')
+    si_kids = _iter_children(data, si_list[0])
+
+    auth_attrs_tlv: Asn1Tlv | None = None
+    unauth_attrs_tlv: Asn1Tlv | None = None
+    enc_digest: bytes | None = None
+    for child in si_kids:
+        if child.tag == 0xA0:
+            auth_attrs_tlv = child
+        elif child.tag == 0xA1:
+            unauth_attrs_tlv = child
+        elif child.tag == 0x04:
+            enc_digest = child.content(data)
+
+    if auth_attrs_tlv is None or not enc_digest:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} missing authenticatedAttributes or signature bytes'
+        )
+
+    # 3. Verify authenticatedAttributes messageDigest matches SHA-256(CTL content).
+    attr_msg_digest: bytes | None = None
+    for attr in _iter_children(data, auth_attrs_tlv):
+        if attr.tag != 0x30:
+            continue
+        ak = _iter_children(data, attr)
+        if len(ak) >= 2 and ak[0].tag == 0x06 and _decode_oid(ak[0].content(data)) == OID_PKCS9_MESSAGE_DIGEST:
+            vals = _iter_children(data, ak[1])
+            if vals and vals[0].tag == 0x04:
+                attr_msg_digest = vals[0].content(data)
+                break
+    if attr_msg_digest is None:
+        raise CertValidationError(f'WHCP catalog {cat_path} missing PKCS#9 messageDigest attribute')
+    if attr_msg_digest != computed_ctl_sha256:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} CTL content digest mismatch (tampered catalog payload)'
+        )
+
+    # 4. Require RFC 3161 Authenticode timestamp countersignature (1.3.6.1.4.1.311.3.3.1).
+    ts_der: bytes | None = None
+    if unauth_attrs_tlv is not None:
+        for attr in _iter_children(data, unauth_attrs_tlv):
+            if attr.tag != 0x30:
+                continue
+            ak = _iter_children(data, attr)
+            if len(ak) >= 2 and ak[0].tag == 0x06 and _decode_oid(ak[0].content(data)) == OID_MS_RFC3161_TIMESTAMP:
+                vals = _iter_children(data, ak[1])
+                if vals:
+                    ts_der = vals[0].raw(data)
+                    break
+    if not ts_der:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} missing RFC 3161 Authenticode timestamp ({OID_MS_RFC3161_TIMESTAMP})'
+        )
+    sig_sha256 = hashlib.sha256(enc_digest).digest()
+    if sig_sha256 not in ts_der:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} RFC 3161 timestamp imprint does not match catalog signature'
+        )
+    ts_p7 = parse_pkcs7_signed_data(ts_der)
+    if not ts_p7.signer_infos or not ts_p7.certificates:
+        raise CertValidationError(f'WHCP catalog {cat_path} malformed RFC 3161 timestamp SignedData')
+    ts_leaf = _match_signer_cert(ts_p7.certificates, ts_p7.signer_infos[0])
+    if ts_leaf is None or 'Microsoft' not in ts_leaf.subject_summary:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} unexpected RFC 3161 TSA signer: '
+            f'{ts_leaf.subject_summary if ts_leaf else None!r}'
+        )
+
+    if verify_chain_crypto:
+        openssl = shutil.which('openssl')
+        if not openssl:
+            raise CertValidationError(
+                f'openssl CLI is required for WHCP cryptographic verification of {cat_path}'
+            )
+        # Re-tag [0] IMPLICIT authenticatedAttributes to SET OF (0x31) per RFC 2315 §9.3.
+        auth_attrs_set_der = b'\x31' + auth_attrs_tlv.raw(data)[1:]
+        with tempfile.TemporaryDirectory(prefix='vag-whcp-p7-') as tmp:
+            td = Path(tmp)
+            leaf_pem = td / 'leaf.pem'
+            pub_pem = td / 'pub.pem'
+            sig_bin = td / 'sig.bin'
+            attrs_der = td / 'attrs.der'
+            ts_file = td / 'ts.der'
+            leaf_pem.write_text(leaf.pem, encoding='ascii')
+            pub_res = subprocess.run(
+                [openssl, 'x509', '-in', str(leaf_pem), '-pubkey', '-noout'],
+                capture_output=True,
+                check=False,
+            )
+            if pub_res.returncode != 0 or not pub_res.stdout:
+                raise CertValidationError(
+                    f'Failed to extract WHCP leaf public key for {cat_path}: '
+                    f'{pub_res.stderr.decode("utf-8", errors="replace").strip()}'
+                )
+            pub_pem.write_bytes(pub_res.stdout)
+            sig_bin.write_bytes(enc_digest)
+            attrs_der.write_bytes(auth_attrs_set_der)
+            sig_res = subprocess.run(
+                [openssl, 'dgst', '-sha256', '-verify', str(pub_pem),
+                 '-signature', str(sig_bin), str(attrs_der)],
+                capture_output=True,
+                text=True,
+            )
+            if sig_res.returncode != 0:
+                detail = (sig_res.stderr or sig_res.stdout).strip()
+                raise CertValidationError(
+                    f'WHCP PKCS#7 SignerInfo cryptographic signature verification failed for {cat_path}: {detail}'
+                )
+            ts_file.write_bytes(ts_der)
+            ts_res = subprocess.run(
+                [openssl, 'cms', '-verify', '-inform', 'DER', '-in', str(ts_file),
+                 '-noverify', '-out', os.devnull],
+                capture_output=True,
+                text=True,
+            )
+            if ts_res.returncode != 0:
+                detail = (ts_res.stderr or ts_res.stdout).strip()
+                raise CertValidationError(
+                    f'WHCP RFC 3161 timestamp cryptographic signature verification failed for {cat_path}: {detail}'
+                )
+
+
+def validate_microsoft_whcp_catalog_file(
+    cat_path: Path,
+    *,
+    verify_chain_crypto: bool = True,
+) -> ValidatedCertChain:
+    """Validate an unmodified Microsoft WHCP-signed Windows 11 driver catalog (.cat).
+
+    Enforces:
+    - SHA-256 PKCS#7 SignerInfo matching an embedded Microsoft WHCP leaf cert with Code Signing + WHQL EKUs.
+    - Issuing intermediate CA pinned by BOTH certificate SHA-256 and SPKI SHA-256 against authentic
+      Microsoft WHCP intermediate CA(s) (no blind trust in an untrusted embedded intermediate).
+    - Cryptographic leaf->intermediate chain check, PKCS#7 CTL content messageDigest + SignerInfo signature
+      verification, and RFC 3161 Authenticode timestamp verification.
+    """
+    if not cat_path.is_file():
+        raise CertValidationError(f'WHCP catalog file not found: {cat_path}')
+    data = cat_path.read_bytes()
+    if len(data) < 64:
+        raise CertValidationError(f'WHCP catalog file is too small to be signed: {cat_path}')
+
+    p7 = parse_pkcs7_signed_data(data)
+    if not p7.signer_infos:
+        raise CertValidationError(f'WHCP catalog file {cat_path} is unsigned (no PKCS#7 SignerInfo)')
+    if not p7.certificates:
+        raise CertValidationError(f'WHCP catalog file {cat_path} embeds no X.509 certificates')
+
+    primary_signer = p7.signer_infos[0]
+    if primary_signer.digest_alg_name != 'sha256':
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} must use sha256 digest, got {primary_signer.digest_alg_name!r}'
+        )
+
+    leaf = _match_signer_cert(p7.certificates, primary_signer)
+    if leaf is None:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} SignerInfo does not match any embedded certificate'
+        )
+    if 'CN=Microsoft Windows Hardware Compatibility Publisher' not in leaf.subject_summary:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} leaf signer is not Microsoft WHCP: {leaf.subject_summary!r}'
+        )
+    if leaf.basic_constraints is not None and leaf.basic_constraints.is_ca:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} leaf certificate unexpectedly asserts CA:TRUE'
+        )
+    eku_oids = set(leaf.extended_key_usage.oids) if leaf.extended_key_usage else set()
+    if OID_EKU_CODE_SIGNING not in eku_oids or OID_EKU_WHQL not in eku_oids:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} leaf certificate missing Code Signing / WHQL EKUs: {sorted(eku_oids)}'
+        )
+
+    inter_candidates = [
+        c for c in p7.certificates
+        if c.subject_der == leaf.issuer_der and c.sha256_thumbprint != leaf.sha256_thumbprint
+    ]
+    if not inter_candidates:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} missing issuing intermediate CA "{leaf.issuer_summary}"'
+        )
+    inter = inter_candidates[0]
+    if leaf.authority_key_id is not None:
+        for cand in inter_candidates:
+            if cand.subject_key_id == leaf.authority_key_id:
+                inter = cand
+                break
+    if inter.basic_constraints is None or not inter.basic_constraints.is_ca:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} intermediate CA "{inter.subject_summary}" missing CA:TRUE'
+        )
+    if 'CN=Microsoft Windows Third Party Component CA' not in inter.subject_summary:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} unexpected intermediate CA: {inter.subject_summary!r}'
+        )
+    if 'CN=Microsoft Root Certificate Authority' not in inter.issuer_summary:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} intermediate CA does not chain to Microsoft Root CA: {inter.issuer_summary!r}'
+        )
+
+    pinned_entry = MICROSOFT_WHCP_PINNED_INTERMEDIATE_CAS.get(inter.sha256_thumbprint.upper())
+    if pinned_entry is None:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} intermediate CA is not in pinned Microsoft WHCP trust anchors: '
+            f'SHA-256={inter.sha256_thumbprint} ({inter.subject_summary})'
+        )
+    expected_spki_sha256, _pinned_cn = pinned_entry
+    actual_spki_sha256 = _extract_cert_spki_sha256(inter.raw_der)
+    if actual_spki_sha256 != expected_spki_sha256:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} intermediate CA SPKI SHA-256 mismatch: '
+            f'expected {expected_spki_sha256}, got {actual_spki_sha256}'
+        )
+
+    if verify_chain_crypto:
+        openssl = shutil.which('openssl')
+        if not openssl:
+            raise CertValidationError(
+                f'openssl CLI is required for WHCP chain verification of {cat_path}'
+            )
+        with tempfile.TemporaryDirectory(prefix='vag-whcp-verify-') as tmp:
+            td = Path(tmp)
+            inter_pem = td / 'inter.pem'
+            leaf_pem = td / 'leaf.pem'
+            inter_pem.write_text(inter.pem, encoding='ascii')
+            leaf_pem.write_text(leaf.pem, encoding='ascii')
+            cmd = [
+                openssl, 'verify', '-purpose', 'any',
+                '-no_check_time', '-partial_chain',
+                '-CAfile', str(inter_pem), str(leaf_pem),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()
+                raise CertValidationError(
+                    f'WHCP cryptographic chain check failed for {cat_path}: {detail}'
+                )
+
+    _verify_whcp_pkcs7_and_timestamp(
+        data,
+        cat_path,
+        leaf,
+        verify_chain_crypto=verify_chain_crypto,
+    )
+
+    return ValidatedCertChain(
+        mode='whcp',
+        leaf=leaf,
+        intermediates=(inter,),
+        roots=(),
+        catalog_digest_alg=primary_signer.digest_alg_name,
+        warnings=(),
+    )
+
+
 def validate_cert_files(
     cert_paths: list[Path],
     *,
@@ -930,12 +1260,18 @@ def main() -> int:
     import argparse
     import sys
 
-    parser = argparse.ArgumentParser(description='Validate Windows 7 driver .cat or .cer/.crt certificate(s)')
+    parser = argparse.ArgumentParser(description='Validate Windows driver .cat or .cer/.crt certificate(s)')
+    parser.add_argument('--whcp', action='store_true',
+                        help='Validate a Microsoft WHCP-signed Windows 10/11 catalog (.cat)')
     parser.add_argument('files', nargs='+', type=Path, help='One .cat file or one/more .cer/.crt/.pem files')
     args = parser.parse_args()
 
     try:
-        if len(args.files) == 1 and args.files[0].suffix.lower() == '.cat':
+        if args.whcp:
+            if len(args.files) != 1 or args.files[0].suffix.lower() != '.cat':
+                raise CertValidationError('--whcp requires exactly one .cat file')
+            res = validate_microsoft_whcp_catalog_file(args.files[0])
+        elif len(args.files) == 1 and args.files[0].suffix.lower() == '.cat':
             res = validate_catalog_file(args.files[0])
         else:
             res = validate_cert_files(args.files)
