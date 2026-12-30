@@ -1795,6 +1795,220 @@ int main() {
         kmd_patch = (SOURCE / 'vendor' / 'patches' / 'viogpu-wddm-win7-wddm11.patch').read_text(encoding='utf-8', errors='replace')
         self.assertIn('#if defined(VIOGPU_VISTA) || defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8) || defined(VIOGPU_ENABLE_COMLOG)', kmd_patch)
 
+    def test_rebootless_gpu_hot_reload_logic_and_contracts(self) -> None:
+        """Verify VMPal-style move-aside + unconditional rollback + stale-DWM PID matching +
+        Win7 UxSms recovery + PendingFileRenameOperations binary REG_MULTI_SZ pair parsing."""
+        setup_txt = SETUP_CPP.read_text(encoding='utf-8')
+        for tok in (
+            'ShouldMoveAsideDisplayDriverFiles',
+            'MoveAsideLockedDisplayDriverFiles',
+            'FinalizeMovedDriverFiles',
+            'FindStaleProcessIds',
+            'QueryPendingDisplayDriverRenames',
+            'TryEnableDwmCompositionDynamic',
+            'SE_DEBUG_NAME',
+            'L"UxSms"',
+            'L"vgpusrv"',
+            'L".vag-old."',
+        ):
+            self.assertIn(tok, setup_txt, f'setup.cpp missing hot-reload token: {tok}')
+
+        # Ensure MOVEFILE_DELAY_UNTIL_REBOOT is ONLY invoked inside FinalizeMovedDriverFiles
+        # (never inside MoveAsideLockedDisplayDriverFiles before pnputil finishes!).
+        ma_start = setup_txt.index('MoveAsideLockedDisplayDriverFiles(bool is64)')
+        ma_end = setup_txt.index('bool RegisterGuestAgentService', ma_start)
+        self.assertNotIn(
+            'MOVEFILE_DELAY_UNTIL_REBOOT',
+            setup_txt[ma_start:ma_end],
+            'MoveAsideLockedDisplayDriverFiles must not schedule delete-on-reboot before pnputil succeeds',
+        )
+
+        bat_txt = INSTALL_BAT.read_text(encoding='ascii')
+        for tok in (
+            ':check_display_umd_upgrade',
+            ':move_aside_display_files',
+            ':finalize_moved_display_files',
+            ':recover_dwm_after_upgrade',
+            ':check_pending_driver_renames',
+            '.vag-old.',
+            'UxSms',
+        ):
+            self.assertIn(tok, bat_txt, f'InstallTools.bat missing hot-reload token: {tok}')
+
+        compiler = shutil.which('clang++') or shutil.which('c++')
+        if not compiler:
+            self.skipTest('No host C++ compiler available')
+
+        harness = r'''
+#include <cassert>
+#include <map>
+#include <string>
+#include <vector>
+#include "driver_verify_logic.h"
+
+using namespace vag_driver_verify;
+
+int main() {
+    // 1. ShouldMoveAsideDisplayDriverFiles gating
+    VirtioGpuDeviceInfo boundOld;
+    boundOld.service = L"VioGpu3D";
+    boundOld.infPath = L"oem11.inf";
+    boundOld.infSection = L"VioGpu3D_Inst";
+    boundOld.driverVersion = L"100.6.101.58224";
+
+    QuadVersion v58224 = ParseQuadVersion(L"100.6.101.58224");
+    QuadVersion v58233 = ParseQuadVersion(L"100.6.101.58233");
+    QuadVersion v58210 = ParseQuadVersion(L"100.6.101.58210");
+
+    // Upgrade on custom track -> move aside
+    assert(ShouldMoveAsideDisplayDriverFiles(&boundOld, v58233, false));
+    // Same version (idempotent reinstall -> pnputil rc=259) -> DO NOT move aside
+    assert(!ShouldMoveAsideDisplayDriverFiles(&boundOld, v58224, false));
+    // Older target -> DO NOT move aside
+    assert(!ShouldMoveAsideDisplayDriverFiles(&boundOld, v58210, false));
+    // Signed WHCP track (DIRID 13) -> NEVER move aside
+    assert(!ShouldMoveAsideDisplayDriverFiles(&boundOld, v58233, true));
+    // Unbound / fresh install -> DO NOT move aside
+    assert(!ShouldMoveAsideDisplayDriverFiles(nullptr, v58233, false));
+    VirtioGpuDeviceInfo vga = boundOld;
+    vga.service = L"BasicDisplay";
+    vga.infPath = L"basicdisplay.inf";
+    assert(!ShouldMoveAsideDisplayDriverFiles(&vga, v58233, false));
+
+    // 2. FinalizeMovedDriverFiles: happy upgrade (pnputil copied new file)
+    {
+        std::map<std::wstring, std::string> fs = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", "new58233"},
+            {L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.1", "old58224"},
+        };
+        std::vector<MovedDriverFile> plan = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.1"},
+        };
+        std::vector<std::wstring> restored, scheduled;
+        FinalizeMovedDriverFiles(
+            plan, true,
+            [&](const std::wstring& p) { return fs.count(p) > 0; },
+            [&](const std::wstring& s, const std::wstring& d) { fs[d] = fs[s]; fs.erase(s); return true; },
+            [&](const std::wstring& p) { scheduled.push_back(p); },
+            &restored, nullptr);
+        assert(restored.empty());
+        assert(scheduled.size() == 1 && scheduled[0] == L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.1");
+        assert(fs[L"C:\\Windows\\System32\\neptune_umd.dll"] == "new58233");
+    }
+
+    // 3. FinalizeMovedDriverFiles: pnputil rc=259 (succeeded=true, CopyFiles did NOT run -> orig missing!)
+    {
+        std::map<std::wstring, std::string> fs = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.2", "old58224"},
+        };
+        std::vector<MovedDriverFile> plan = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.2"},
+        };
+        std::vector<std::wstring> restored, scheduled;
+        FinalizeMovedDriverFiles(
+            plan, true,
+            [&](const std::wstring& p) { return fs.count(p) > 0; },
+            [&](const std::wstring& s, const std::wstring& d) { fs[d] = fs[s]; fs.erase(s); return true; },
+            [&](const std::wstring& p) { scheduled.push_back(p); },
+            &restored, nullptr);
+        assert(restored.size() == 1 && restored[0] == L"C:\\Windows\\System32\\neptune_umd.dll");
+        assert(scheduled.empty());
+        assert(fs[L"C:\\Windows\\System32\\neptune_umd.dll"] == "old58224");
+        assert(fs.count(L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.2") == 0);
+    }
+
+    // 4. FinalizeMovedDriverFiles: pnputil FAILED even after partial copy -> restore original!
+    {
+        std::map<std::wstring, std::string> fs = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", "partial"},
+            {L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.3", "old58224"},
+        };
+        std::vector<MovedDriverFile> plan = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.3"},
+        };
+        std::vector<std::wstring> restored, scheduled;
+        FinalizeMovedDriverFiles(
+            plan, false,
+            [&](const std::wstring& p) { return fs.count(p) > 0; },
+            [&](const std::wstring& s, const std::wstring& d) { fs[d] = fs[s]; fs.erase(s); return true; },
+            [&](const std::wstring& p) { scheduled.push_back(p); },
+            &restored, nullptr);
+        assert(restored.size() == 1);
+        assert(scheduled.empty());
+        assert(fs[L"C:\\Windows\\System32\\neptune_umd.dll"] == "old58224");
+    }
+
+    // 5. FindStaleProcessIds: only kill pre-pnputil PIDs, never freshly respawned dwm.exe
+    {
+        auto stale = FindStaleProcessIds({860u, 1200u}, {860u, 424u, 860u});
+        assert(stale.size() == 1 && stale[0] == 860u);
+        auto none = FindStaleProcessIds({860u}, {424u});
+        assert(none.empty());
+    }
+
+    // 6. FindPendingDriverRenames: handle embedded empty-dst delete entries BEFORE real renames!
+    {
+        std::vector<wchar_t> multiSz;
+        auto pushStr = [&](const std::wstring& s) {
+            multiSz.insert(multiSz.end(), s.begin(), s.end());
+            multiSz.push_back(L'\0');
+        };
+        // Pair 1: delete-on-reboot for our moved-aside file (empty dst!) -> MUST ignore & NOT stop parsing
+        pushStr(L"\\??\\C:\\Windows\\System32\\neptune_umd.dll.vag-old.123");
+        pushStr(L"");
+        // Pair 2: another delete-on-reboot for vgpusrv.exe (empty dst!) -> MUST ignore
+        pushStr(L"\\??\\C:\\Windows\\System32\\vgpusrv.exe.vag-old.123");
+        pushStr(L"");
+        // Pair 3: unrelated non-driver rename -> MUST ignore
+        pushStr(L"\\??\\C:\\Windows\\Temp\\foo.tmp");
+        pushStr(L"!\\??\\C:\\Windows\\System32\\unrelated.dll");
+        // Pair 4: real deferred neptune_umd.dll rename (duplicate) -> MUST detect once!
+        pushStr(L"\\??\\C:\\Windows\\System32\\SET5C78.tmp");
+        pushStr(L"!\\??\\C:\\Windows\\System32\\neptune_umd.dll");
+        pushStr(L"\\??\\C:\\Windows\\System32\\SET5C79.tmp");
+        pushStr(L"!\\??\\C:\\Windows\\system32\\NEPTUNE_UMD.DLL");
+        // Pair 5: real deferred viogpu3d.sys rename -> MUST detect!
+        pushStr(L"\\??\\C:\\Windows\\System32\\drivers\\SET1.tmp");
+        pushStr(L"!\\??\\C:\\Windows\\System32\\drivers\\viogpu3d.sys");
+        // Final REG_MULTI_SZ terminator
+        multiSz.push_back(L'\0');
+
+        auto hits = FindPendingDriverRenames(multiSz.data(), multiSz.size());
+        assert(hits.size() == 2);
+        assert(EqualsInsensitiveAscii(hits[0], L"C:\\Windows\\System32\\neptune_umd.dll"));
+        assert(EqualsInsensitiveAscii(hits[1], L"C:\\Windows\\System32\\drivers\\viogpu3d.sys"));
+    }
+
+    // 7. FindPendingDriverRenames: ONLY delete-on-reboot entries -> 0 hits!
+    {
+        std::vector<wchar_t> multiSz;
+        auto pushStr = [&](const std::wstring& s) {
+            multiSz.insert(multiSz.end(), s.begin(), s.end());
+            multiSz.push_back(L'\0');
+        };
+        pushStr(L"\\??\\C:\\Windows\\System32\\neptune_umd.dll.vag-old.999");
+        pushStr(L"");
+        pushStr(L"\\??\\C:\\Windows\\SysWOW64\\neptune_umd_x86.dll.vag-old.999");
+        pushStr(L"");
+        multiSz.push_back(L'\0');
+        auto hits = FindPendingDriverRenames(multiSz.data(), multiSz.size());
+        assert(hits.empty());
+    }
+
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='vag-hotreload-test-') as tmp:
+            src = Path(tmp) / 'test_hotreload.cpp'
+            exe = Path(tmp) / 'test_hotreload'
+            src.write_text(harness, encoding='utf-8')
+            subprocess.run(
+                [compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                 '-I', str(SETUP_DIR), str(src), '-o', str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True, timeout=15)
+
 
 if __name__ == '__main__':
     unittest.main()

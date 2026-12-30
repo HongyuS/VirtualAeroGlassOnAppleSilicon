@@ -822,10 +822,15 @@ using vag_driver_verify::CompareQuadVersion;
 using vag_driver_verify::DecodeInfBytesToWide;
 using vag_driver_verify::DeviceEvalResult;
 using vag_driver_verify::EvaluateVirtioGpuDevice;
+using vag_driver_verify::FinalizeMovedDriverFiles;
+using vag_driver_verify::FindPendingDriverRenames;
+using vag_driver_verify::FindStaleProcessIds;
 using vag_driver_verify::IsVioGpu3dBoundDevice;
+using vag_driver_verify::MovedDriverFile;
 using vag_driver_verify::ParseDriverVersionFromInfText;
 using vag_driver_verify::ParseQuadVersion;
 using vag_driver_verify::QuadVersion;
+using vag_driver_verify::ShouldMoveAsideDisplayDriverFiles;
 using vag_driver_verify::VirtioGpuDeviceInfo;
 
 std::wstring ParseDriverVersionFromInf(const std::wstring& infPath) {
@@ -1855,6 +1860,173 @@ void StopServiceIfRunning(const wchar_t* serviceName) {
     CloseServiceHandle(scm);
 }
 
+bool IsServiceRunning(const wchar_t* serviceName) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    bool running = false;
+    SC_HANDLE svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
+    if (svc) {
+        SERVICE_STATUS ss = {};
+        if (QueryServiceStatus(svc, &ss) &&
+            (ss.dwCurrentState == SERVICE_RUNNING || ss.dwCurrentState == SERVICE_START_PENDING)) {
+            running = true;
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return running;
+}
+
+bool StartServiceIfStopped(const wchar_t* serviceName, int maxWaitMs = 5000) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    bool ok = false;
+    SC_HANDLE svc = OpenServiceW(scm, serviceName, SERVICE_START | SERVICE_QUERY_STATUS);
+    if (svc) {
+        SERVICE_STATUS ss = {};
+        if (QueryServiceStatus(svc, &ss)) {
+            if (ss.dwCurrentState == SERVICE_RUNNING) {
+                ok = true;
+            } else if (StartServiceW(svc, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+                int waited = 0;
+                while (waited < maxWaitMs) {
+                    if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_RUNNING) {
+                        ok = true;
+                        break;
+                    }
+                    Sleep(150);
+                    waited += 150;
+                }
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+std::vector<uint32_t> CollectProcessPidsByName(const wchar_t* exeName) {
+    std::vector<uint32_t> pids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return pids;
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+    DWORD selfPid = GetCurrentProcessId();
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID != 0 && pe.th32ProcessID != selfPid &&
+                _wcsicmp(pe.szExeFile, exeName) == 0) {
+                pids.push_back(static_cast<uint32_t>(pe.th32ProcessID));
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pids;
+}
+
+bool TerminateProcessByPid(uint32_t pid) {
+    if (pid == 0 || pid == static_cast<uint32_t>(GetCurrentProcessId())) return false;
+    EnablePrivilegeByName(SE_DEBUG_NAME);
+    HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (hProc) {
+        BOOL ok = TerminateProcess(hProc, 1);
+        if (ok) {
+            WaitForSingleObject(hProc, 3000);
+        }
+        CloseHandle(hProc);
+        if (ok) return true;
+    }
+    DWORD tkRc = 1;
+    std::wstring tkOut;
+    std::wstring cmd = L"\"" + NativeSystemExe(L"taskkill.exe") + L"\" /F /PID " + std::to_wstring(pid);
+    return RunHiddenCaptureOutput(cmd, 8000, tkRc, tkOut) && tkRc == 0;
+}
+
+std::vector<std::wstring> QueryPendingDisplayDriverRenames() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+                      0, KEY_READ | Native64RegFlag(), &hk) != ERROR_SUCCESS) {
+        return {};
+    }
+    DWORD type = 0, bytes = 0;
+    LONG rc = RegQueryValueExW(hk, L"PendingFileRenameOperations", nullptr, &type, nullptr, &bytes);
+    if (rc != ERROR_SUCCESS || type != REG_MULTI_SZ || bytes < sizeof(wchar_t) || bytes > 2 * 1024 * 1024) {
+        RegCloseKey(hk);
+        return {};
+    }
+    std::vector<wchar_t> buf((bytes + sizeof(wchar_t) - 1) / sizeof(wchar_t) + 2, L'\0');
+    rc = RegQueryValueExW(hk, L"PendingFileRenameOperations", nullptr, &type,
+                          reinterpret_cast<LPBYTE>(buf.data()), &bytes);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS || type != REG_MULTI_SZ) {
+        return {};
+    }
+    return FindPendingDriverRenames(buf.data(), bytes / sizeof(wchar_t));
+}
+
+void TryEnableDwmCompositionDynamic() {
+    HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+    if (!hDwm) return;
+    typedef HRESULT(WINAPI* PFN_DwmEnableComposition)(UINT);
+    auto fn = reinterpret_cast<PFN_DwmEnableComposition>(GetProcAddress(hDwm, "DwmEnableComposition"));
+    if (fn) {
+        fn(1u /* DWM_EC_ENABLECOMPOSITION */);
+    }
+    FreeLibrary(hDwm);
+}
+
+std::vector<MovedDriverFile> MoveAsideLockedDisplayDriverFiles(bool is64) {
+    std::vector<MovedDriverFile> moved;
+    std::wstring tickStr = std::to_wstring(GetTickCount());
+    auto tryMoveOne = [&](const std::wstring& path) {
+        if (!FileExists(path)) return;
+        DWORD attr = GetFileAttributesW(path.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES &&
+            (attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
+            SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        }
+        std::wstring backup = path + L".vag-old." + tickStr;
+        if (MoveFileExW(path.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            moved.push_back({path, backup});
+            LogLine(L"  [hot-reload] Moved aside in-use driver file: " + PathFileNameOnly(path) +
+                    L" -> " + PathFileNameOnly(backup));
+        } else {
+            LogLine(L"  [hot-reload] Could not move aside " + path +
+                    L" (error " + std::to_wstring(GetLastError()) + L").");
+        }
+    };
+
+    std::wstring sysDir = NativeSystemDir();
+    static const wchar_t* const kSys32Files[] = {
+        L"neptune_umd.dll",
+        L"vgpusrv.exe",
+        L"viogpuap.exe",
+        L"libgallium_wgl.dll",
+        L"vulkan_virtio.dll",
+    };
+    for (const wchar_t* name : kSys32Files) {
+        tryMoveOne(sysDir + L"\\" + name);
+    }
+
+    if (is64) {
+        // Setup.exe is 32-bit; GetSystemDirectoryW resolves to SysWOW64 on 64-bit Windows.
+        wchar_t wowBuf[MAX_PATH] = {};
+        if (GetSystemDirectoryW(wowBuf, MAX_PATH) > 0) {
+            std::wstring wowDir(wowBuf);
+            static const wchar_t* const kWowFiles[] = {
+                L"neptune_umd_x86.dll",
+                L"libgallium_wgl_x86.dll",
+                L"vulkan_virtio_x86.dll",
+            };
+            for (const wchar_t* name : kWowFiles) {
+                tryMoveOne(wowDir + L"\\" + name);
+            }
+        }
+    }
+    return moved;
+}
+
 bool RegisterGuestAgentService(const std::wstring& agentExePath, bool startNow) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
     if (!scm) return false;
@@ -2383,6 +2555,40 @@ void RunInstallationWorker() {
         LogLine(L"  Target driver INF: " + drvInf +
                 (targetVerStr.empty() ? L"" : (L" (DriverVer " + targetVerStr + L")")));
 
+        // Snapshot live display state before pnputil so upgrades of an active
+        // DIRID-11 VioGpu3D installation can move locked UMDs aside (preventing
+        // PendingFileRenameOperations KMD/UMD version skew) and cleanly recover
+        // stale DWM/Aero without forcing a reboot.
+        auto preDevices = InspectVirtioGpuDevices();
+        const VirtioGpuDeviceInfo* preBound = nullptr;
+        for (const auto& d : preDevices) {
+            if (IsVioGpu3dBoundDevice(d)) {
+                preBound = &d;
+                break;
+            }
+        }
+        const bool isSignedTrackSelected = (g_selectedTrack == L"signed");
+        const bool shouldMoveAside = ShouldMoveAsideDisplayDriverFiles(preBound, targetQuad, isSignedTrackSelected);
+        std::vector<uint32_t> preDwmPids;
+        bool uxSmsWasRunning = false;
+        bool vgpuSrvWasRunning = false;
+        std::vector<MovedDriverFile> movedDriverFiles;
+        if (shouldMoveAside) {
+            preDwmPids = CollectProcessPidsByName(L"dwm.exe");
+            uxSmsWasRunning = (nt.major == 6 && nt.minor <= 1) && IsServiceRunning(L"UxSms");
+            vgpuSrvWasRunning = IsServiceRunning(L"vgpusrv");
+            LogLine(L"  [hot-reload] Upgrading active VioGpu3D v" + preBound->driverVersion +
+                    L" -> v" + targetVerStr + L" (pre-pnputil dwm PIDs=" +
+                    std::to_wstring(preDwmPids.size()) + L", UxSms=" +
+                    std::wstring(uxSmsWasRunning ? L"running" : L"stopped") + L").");
+            if (vgpuSrvWasRunning) {
+                StopServiceIfRunning(L"vgpusrv");
+            }
+            TerminateRunningProcessesByName(L"vgpusrv.exe");
+            TerminateRunningProcessesByName(L"viogpuap.exe");
+            movedDriverFiles = MoveAsideLockedDisplayDriverFiles(is64);
+        }
+
         DWORD rc = 1;
         std::wstring out;
         std::wstring cmd = L"\"" + NativeSystemExe(L"pnputil.exe") + L"\" -i -a \"" + drvInf + L"\"";
@@ -2394,7 +2600,39 @@ void RunInstallationWorker() {
         // Vista pnputil.exe (6.0.6002) maps ERROR_NO_MORE_ITEMS (0x103, already up-to-date) to exit code 1.
         // Allow rc=1 into strict binding/DriverStore verification on NT 6.0 (still fails closed if unbound/older).
         const bool isVistaPnputilAlreadyInstalled = (nt.major == 6 && nt.minor == 0 && rc == 1);
-        if (!ran || (rc != 0 && rc != 3010 && rc != 259 && !isVistaPnputilAlreadyInstalled)) {
+        const bool pnpFailed = !ran || (rc != 0 && rc != 3010 && rc != 259 && !isVistaPnputilAlreadyInstalled);
+        const bool pnpSucceeded = !pnpFailed;
+
+        // Unconditionally reconcile moved-aside driver files for ANY pnputil outcome
+        // (including rc=259 where CopyFiles did not run, or failure rollback).
+        if (!movedDriverFiles.empty()) {
+            std::vector<std::wstring> restored;
+            std::vector<std::wstring> deferredDeletes;
+            FinalizeMovedDriverFiles(
+                movedDriverFiles,
+                pnpSucceeded,
+                [](const std::wstring& p) { return FileExists(p); },
+                [](const std::wstring& src, const std::wstring& dst) {
+                    return MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+                },
+                [](const std::wstring& p) {
+                    MoveFileExW(p.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                },
+                &restored,
+                &deferredDeletes);
+            for (const auto& r : restored) {
+                LogLine(L"  [hot-reload] Restored moved-aside driver file: " + PathFileNameOnly(r));
+            }
+            if (!deferredDeletes.empty()) {
+                LogLine(L"  [hot-reload] Scheduled reboot cleanup for " +
+                        std::to_wstring(deferredDeletes.size()) + L" replaced .vag-old file(s).");
+            }
+        }
+        if (vgpuSrvWasRunning) {
+            StartServiceIfStopped(L"vgpusrv", 4000);
+        }
+
+        if (!pnpSucceeded) {
             LogSetupApiDevLogTail();
             failWith(L"pnputil failed while installing display driver (exit code " + std::to_wstring(rc) +
                          L"). See " + setupApiLog + L" for SetupAPI details.",
@@ -2405,6 +2643,70 @@ void RunInstallationWorker() {
         if (rc == 3010) {
             g_outcome.needsReboot = true;
             LogLine(L"  pnputil requested a reboot (exit code 3010).");
+        }
+
+        // Clean post-pnputil DWM / Aero recovery after an active VioGpu3D upgrade:
+        // - Windows 8+ (NT >= 6.2): terminate ONLY stale pre-pnputil dwm.exe PID(s)
+        //   still wedged on the pre-reset Neptune ring so Winlogon immediately spawns
+        //   a fresh dwm.exe loading the new neptune_umd.dll (<1.5s vs 67-110s stall).
+        // - Windows 7 / Vista (NT 6.0-6.1): restart UxSms if it was running so Aero
+        //   Glass recovers cleanly instead of falling back to Basic GDI.
+        if (shouldMoveAside && (rc == 0 || rc == 3010)) {
+            if (nt.major > 6 || (nt.major == 6 && nt.minor >= 2)) {
+                auto postDwmPids = CollectProcessPidsByName(L"dwm.exe");
+                auto stalePids = FindStaleProcessIds(preDwmPids, postDwmPids);
+                if (!stalePids.empty()) {
+                    for (uint32_t pid : stalePids) {
+                        bool killed = TerminateProcessByPid(pid);
+                        LogLine(L"  [hot-reload] Terminated stale pre-upgrade dwm.exe PID " +
+                                std::to_wstring(pid) + (killed ? L" (OK)." : L" (best-effort failed)."));
+                    }
+                    // Wait briefly for Winlogon to respawn a fresh dwm.exe with the new UMD.
+                    for (int i = 0; i < 30; ++i) {
+                        auto curPids = CollectProcessPidsByName(L"dwm.exe");
+                        bool hasFresh = false;
+                        for (uint32_t pid : curPids) {
+                            if (std::find(stalePids.begin(), stalePids.end(), pid) == stalePids.end()) {
+                                hasFresh = true;
+                                LogLine(L"  [hot-reload] Fresh dwm.exe PID " + std::to_wstring(pid) + L" active.");
+                                break;
+                            }
+                        }
+                        if (hasFresh) break;
+                        Sleep(100);
+                    }
+                } else {
+                    LogLine(L"  [hot-reload] dwm.exe already respawned during driver swap.");
+                }
+            } else if (nt.major == 6 && nt.minor <= 1 && uxSmsWasRunning) {
+                LogLine(L"  [hot-reload] Restarting UxSms service to restore Aero Glass...");
+                StopServiceIfRunning(L"UxSms");
+                auto remainingDwm = FindStaleProcessIds(preDwmPids, CollectProcessPidsByName(L"dwm.exe"));
+                for (uint32_t pid : remainingDwm) {
+                    TerminateProcessByPid(pid);
+                }
+                if (StartServiceIfStopped(L"UxSms", 5000)) {
+                    Sleep(300);
+                    TryEnableDwmCompositionDynamic();
+                    LogLine(L"  [hot-reload] UxSms restarted and DWM composition requested.");
+                } else {
+                    LogLine(L"  [hot-reload] [WARN] UxSms did not reach SERVICE_RUNNING within timeout.");
+                }
+            }
+            if (g_mainHwnd) {
+                InvalidateRect(g_mainHwnd, nullptr, TRUE);
+            }
+        }
+
+        // Honestly detect any display driver binary still deferred to reboot in
+        // PendingFileRenameOperations (ignoring empty-destination .vag-old deletes).
+        auto pendingDrvRenames = QueryPendingDisplayDriverRenames();
+        if (!pendingDrvRenames.empty()) {
+            g_outcome.needsReboot = true;
+            for (const auto& dst : pendingDrvRenames) {
+                LogLine(L"  [hot-reload] PendingFileRenameOperations still defers replacement of " + dst +
+                        L" until reboot (needsReboot=true).");
+            }
         }
 
         // Locale-independent verification: never blindly accept exit code 259 (or 0).
