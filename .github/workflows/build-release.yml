@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       driver_minor:
-        description: 'Optional Windows driver minor version (defaults to 58200 + run_number)'
+        description: 'Optional Windows driver minor override (defaults to custom_driver_minor in Source/vendor/upstream-sources.json; must be >= repo value and <= 65535)'
         required: false
         default: ''
       macos_runner:
@@ -210,7 +210,30 @@ jobs:
           WIN7_TEST_CERT_PFX_B64: ${{ secrets.WIN7_TEST_CERT_PFX_B64 }}
           WIN7_TEST_CERT_PASSWORD: ${{ secrets.WIN7_TEST_CERT_PASSWORD }}
         run: |
-          $minor = if ($env:INPUT_DRIVER_MINOR) { [int]$env:INPUT_DRIVER_MINOR } else { 58200 + [int]$env:GITHUB_RUN_NUMBER }
+          $manifestPath = Join-Path $env:GITHUB_WORKSPACE 'Source\vendor\upstream-sources.json'
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($null -eq $manifest.custom_driver_minor) {
+            throw "Missing custom_driver_minor in $manifestPath"
+          }
+          $repoMinor = [int]$manifest.custom_driver_minor
+          if ($repoMinor -lt 58235 -or $repoMinor -gt 65535) {
+            throw "Invalid custom_driver_minor=$repoMinor in $manifestPath (expected 58235..65535)"
+          }
+          $rawOverride = if ($env:INPUT_DRIVER_MINOR) { $env:INPUT_DRIVER_MINOR.Trim() } else { '' }
+          if ($rawOverride) {
+            $parsedMinor = 0
+            if (-not [int]::TryParse($rawOverride, [ref]$parsedMinor)) {
+              throw "Invalid driver_minor input '$rawOverride': expected integer in $repoMinor..65535"
+            }
+            if ($parsedMinor -lt $repoMinor -or $parsedMinor -gt 65535) {
+              throw "driver_minor override ($parsedMinor) must be >= repo custom_driver_minor ($repoMinor) and <= 65535"
+            }
+            $minor = $parsedMinor
+            Write-Host "Using workflow_dispatch driver_minor override=$minor (repo custom_driver_minor=$repoMinor)"
+          } else {
+            $minor = $repoMinor
+            Write-Host "Using custom_driver_minor=$minor from Source/vendor/upstream-sources.json"
+          }
           $pfxPath = ''
           if ($env:WIN7_TEST_CERT_PFX_B64) {
             $pfxPath = Join-Path $env:RUNNER_TEMP 'win7-test.pfx'

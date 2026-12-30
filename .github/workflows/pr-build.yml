@@ -183,7 +183,16 @@ jobs:
           WIN7_TEST_CERT_PFX_B64: ${{ secrets.WIN7_TEST_CERT_PFX_B64 }}
           WIN7_TEST_CERT_PASSWORD: ${{ secrets.WIN7_TEST_CERT_PASSWORD }}
         run: |
-          $minor = 58200 + [int]$env:GITHUB_RUN_NUMBER
+          $manifestPath = Join-Path $env:GITHUB_WORKSPACE 'Source\vendor\upstream-sources.json'
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($null -eq $manifest.custom_driver_minor) {
+            throw "Missing custom_driver_minor in $manifestPath"
+          }
+          $minor = [int]$manifest.custom_driver_minor
+          if ($minor -lt 58235 -or $minor -gt 65535) {
+            throw "Invalid custom_driver_minor=$minor in $manifestPath (expected 58235..65535)"
+          }
+          Write-Host "Using custom_driver_minor=$minor from Source/vendor/upstream-sources.json"
           $pfxPath = ''
           if ($env:WIN7_TEST_CERT_PFX_B64 -and $env:WIN7_TEST_CERT_PFX_B64.Trim()) {
             $pfxPath = Join-Path $env:RUNNER_TEMP 'win7-test.pfx'

@@ -53,12 +53,18 @@ All external GPU, vTPM, Vulkan, VirtIO-FS, and Windows driver components are pin
   ```
 - **Git for Windows**
 
-### Build Command
+### Build Command & Driver Versioning (`custom_driver_minor`)
+Custom multi-OS Windows driver versions (`xp_x86`, `vista`, `win7`, `win8`, `modern`, and `viofs`) are governed by a single top-level integer **`"custom_driver_minor"`** in [`Source/vendor/upstream-sources.json`](../Source/vendor/upstream-sources.json) (currently `58235`, valid range `58235..65535`). Local builds, PR CI, and release CI all read this same repository value:
+- Bump `"custom_driver_minor"` by `+1` **only** when Windows guest driver sources or patches change.
+- Never decrease `"custom_driver_minor"` below a previously published release (otherwise Windows `pnputil` skips upgrades on existing VMs).
+
 From an x64 or ARM64 PowerShell prompt at the repository root:
 
 ```powershell
-.\Source\scripts\build-win7-drivers.ps1 -Minor 58200 -BuildProbe
+.\Source\scripts\build-win7-drivers.ps1 -BuildProbe
 ```
+
+When `-Minor` is omitted, `build-win7-drivers.ps1` reads `"custom_driver_minor"` from `Source/vendor/upstream-sources.json` automatically (pass `-Minor <N>` only to test a higher local version).
 
 What this script does automatically:
 1. Clones `viogpu-wddm`, `mesa`, `kvm-guest-drivers-windows`, `Vulkan-Headers`, and `Vulkan-Loader` at their pinned commits and applies the canonical patches.
@@ -69,10 +75,10 @@ What this script does automatically:
 4. Compiles x64 and x86 Mesa user-mode drivers (`neptune_umd.dll`, `vulkan_virtio.dll`, and `libgallium_wgl.dll` with `d3d12,zink,softpipe`) via Meson + Ninja with static CRT (`-Db_vscrt=mt`), Windows 7 target (`-Dmin-windows-version=7`), and WDK headers, plus official Khronos `vulkan-1.dll` (x64 & x86) via CMake, validating every PE binary via [`win7_pe_validation.py`](../Source/scripts/win7_pe_validation.py) against stock Windows 7 SP1 import/export/architecture rules.
 5. Compiles `vag-agent.exe` (x64, subsystem `5.02`), `vag-agent-x86.exe` (x86, subsystem `5.01`), `Setup.exe` (x86, subsystem `5.01`), and optional `d3dprobe.exe` / `d3dprobe_x86.exe` (when `-BuildProbe` is passed) with static `/MT` + YY-Thunks XP/Vista thunking, validating every binary against Windows 7 SP1 and Windows XP SP3 import gates.
 6. Stages and signs **all 9 graphics driver tracks and 4 VirtIO-FS driver tracks** with the exact same validated certificate (`Win7DriverSigning.ps1`), preserves Microsoft's original Authenticode signature on SDK `dxil.dll` for Windows 10/11 packages, and writes a deterministic **`build-manifest.json`** (schema v1) consumed by `build-win7-guest-tools-iso.py`:
-   - `pkg58200-vista/` & `pkg58200-vista-x86/` — Windows Vista SP2 x64 / x86 (WDDM 1.0)
-   - `pkg58200/` & `pkg58200-x86/` — Windows 7 SP1 x64 / x86 (WDDM 1.1 + Venus Vulkan + Gallium WGL)
-   - `pkg58200-win8/` & `pkg58200-win8-x86/` — Windows 8.0 / 8.1 x64 / x86 (WDDM 1.2/1.3 + Venus Vulkan + Gallium WGL)
-   - `pkg58200-modern/` & `pkg58200-modern-x86/` — Windows 10 / 11 x64 / x86 (WDDM 2.2 + Venus Vulkan + Gallium WGL + SDK `dxil.dll`)
+   - `pkg<MINOR>-vista/` & `pkg<MINOR>-vista-x86/` — Windows Vista SP2 x64 / x86 (WDDM 1.0)
+   - `pkg<MINOR>/` & `pkg<MINOR>-x86/` — Windows 7 SP1 x64 / x86 (WDDM 1.1 + Venus Vulkan + Gallium WGL)
+   - `pkg<MINOR>-win8/` & `pkg<MINOR>-win8-x86/` — Windows 8.0 / 8.1 x64 / x86 (WDDM 1.2/1.3 + Venus Vulkan + Gallium WGL)
+   - `pkg<MINOR>-modern/` & `pkg<MINOR>-modern-x86/` — Windows 10 / 11 x64 / x86 (WDDM 2.2 + Venus Vulkan + Gallium WGL + SDK `dxil.dll`)
    - `xp-x86/` — Windows XP SP3 x86 (XDDM 2D `vagvbe.sys` + `viogpu_xp.inf` + optional `viogpu_xp.cat`)
    - `viofs-win7-x64/`, `viofs-win7-x86/`, `viofs-modern-x64/`, `viofs-modern-x86/` + `virtiofs/` + `redist/winfsp-2.2.26323.msi`
 
@@ -84,7 +90,7 @@ Optional signing and caching parameters:
 
 Output artifacts (under `Source/Build/Win7-Drivers/` by default, or `-OutDir`):
 - Manifest: `build-manifest.json`
-- Graphics driver tracks: `pkg58200-vista{,-x86}/`, `pkg58200{,-x86}/`, `pkg58200-win8{,-x86}/`, `pkg58200-modern{,-x86}/`, `xp-x86/`
+- Graphics driver tracks: `pkg<MINOR>-vista{,-x86}/`, `pkg<MINOR>{,-x86}/`, `pkg<MINOR>-win8{,-x86}/`, `pkg<MINOR>-modern{,-x86}/`, `xp-x86/`
 - VirtIO-FS & Vulkan loader: `viofs-{win7,modern}-{x64,x86}/`, `virtiofs/virtiofs{,-x86}.exe`, `redist/winfsp-2.2.26323.msi`, `vulkan-loader/{x64,x86}/vulkan-1.dll`
 - Guest tools & probes: `agent/vag-agent{,-x86}.exe`, `agent/Setup.exe`, and (with `-BuildProbe`) `probe/d3dprobe{,_x86}.exe`
 

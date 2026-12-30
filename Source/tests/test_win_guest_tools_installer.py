@@ -2009,6 +2009,82 @@ int main() {
             )
             subprocess.run([str(exe)], check=True, timeout=15)
 
+    def test_custom_driver_minor_manifest_and_release_verifier_enforcement(self) -> None:
+        """Verify upstream-sources.json custom_driver_minor single source of truth and
+        verify-release-build.py fail-closed downgrade rejection on GuestToolsVersion.json."""
+        import importlib.util
+        import json
+
+        manifest = json.loads((SOURCE / 'vendor' / 'upstream-sources.json').read_text(encoding='utf-8'))
+        repo_minor = manifest.get('custom_driver_minor')
+        self.assertIsInstance(repo_minor, int)
+        self.assertNotIsInstance(repo_minor, bool)
+        self.assertGreaterEqual(repo_minor, 58235)
+        self.assertLessEqual(repo_minor, 65535)
+
+        spec = importlib.util.spec_from_file_location(
+            'verify_release_build_mod',
+            SOURCE / 'scripts' / 'verify-release-build.py',
+        )
+        assert spec and spec.loader
+        vmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vmod)
+
+        with tempfile.TemporaryDirectory(prefix='vag-minor-verify-') as td:
+            app = Path(td) / 'Virtual Aero Glass.app'
+            runtime = app / 'Contents/Resources/Runtime'
+            licenses = app / 'Contents/Resources/Licenses'
+            runtime.mkdir(parents=True)
+            licenses.mkdir(parents=True)
+            for lic in vmod.REQUIRED_DRIVER_LICENSES:
+                (licenses / lic).write_text('license\n', encoding='utf-8')
+
+            def write_vjson(custom_minor: int, modern_minor: int | None = None) -> None:
+                mod = custom_minor if modern_minor is None else modern_minor
+                (runtime / 'GuestToolsVersion.json').write_text(
+                    json.dumps({
+                        'schema_version': 2,
+                        'driver_version': f'8.17.1.{custom_minor}',
+                        'tracks': {
+                            'custom': {
+                                'drivers': {
+                                    'xp_x86': f'1.0.0.{custom_minor}',
+                                    'win7_x64': f'8.17.1.{custom_minor}',
+                                    'win8_x64': f'100.6.101.{custom_minor}',
+                                    'modern_x64': f'100.6.101.{mod}',
+                                },
+                                'viofs': {
+                                    'win7_x64': f'100.6.101.{custom_minor}',
+                                    'modern_x64': f'100.6.101.{custom_minor}',
+                                },
+                            },
+                            'signed': {
+                                'drivers': {'modern_x64': '100.6.101.58000'},
+                                'viofs': {'modern_x64': '100.103.104.30200'},
+                            },
+                        },
+                    }),
+                    encoding='utf-8',
+                )
+
+            # Matching repo_minor passes cleanly.
+            write_vjson(repo_minor)
+            vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Higher workflow_dispatch override (<= 65535) passes cleanly.
+            write_vjson(min(repo_minor + 1, 65535))
+            vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Any custom driver version below repo_minor MUST fail closed.
+            write_vjson(repo_minor - 1)
+            with self.assertRaisesRegex(RuntimeError, 'outside allowed range'):
+                vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Mixed downgrade (e.g. modern_x64 downgraded below repo_minor) MUST fail closed.
+            write_vjson(repo_minor, modern_minor=repo_minor - 1)
+            with self.assertRaisesRegex(RuntimeError, 'modern_x64'):
+                vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
 
 if __name__ == '__main__':
     unittest.main()

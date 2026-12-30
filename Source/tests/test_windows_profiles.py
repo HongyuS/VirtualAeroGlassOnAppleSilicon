@@ -3201,6 +3201,50 @@ int main(int argc, const char *argv[]) {
             self.assertNotEqual(patch_v2["gpu_key"], patch_v1["gpu_key"])
             self.assertEqual(patch_v2["vtpm_key"], base_keys["vtpm_key"])
 
+            # Bumping custom_driver_minor must NOT bust macOS GPU/vTPM/USB or WHCP signed-driver caches.
+            m_data_orig = json.loads((REPO_ROOT / "Source/vendor/upstream-sources.json").read_text(encoding="utf-8"))
+            self.assertIn("custom_driver_minor", m_data_orig)
+            repo_minor = m_data_orig["custom_driver_minor"]
+            self.assertIsInstance(repo_minor, int)
+            self.assertNotIsInstance(repo_minor, bool)
+            self.assertGreaterEqual(repo_minor, 58235)
+            self.assertLessEqual(repo_minor, 65535)
+            m_data_bumped = dict(m_data_orig)
+            m_data_bumped["custom_driver_minor"] = repo_minor + 1
+            m_path.write_text(json.dumps(m_data_bumped, indent=2), encoding="utf-8")
+            bumped_keys = ck_mod.compute_cache_keys(root, "xcode-27")
+            self.assertEqual(bumped_keys["gpu_key"], base_keys["gpu_key"])
+            self.assertEqual(bumped_keys["vtpm_key"], base_keys["vtpm_key"])
+            self.assertEqual(bumped_keys["usb_key"], base_keys["usb_key"])
+            self.assertEqual(bumped_keys["signed_drivers_key"], base_keys["signed_drivers_key"])
+
+    def test_custom_driver_minor_single_source_of_truth_in_ci_workflows(self) -> None:
+        manifest = json.loads((REPO_ROOT / "Source/vendor/upstream-sources.json").read_text(encoding="utf-8"))
+        minor = manifest.get("custom_driver_minor")
+        self.assertIsInstance(minor, int)
+        self.assertNotIsInstance(minor, bool)
+        self.assertGreaterEqual(minor, 58235)
+        self.assertLessEqual(minor, 65535)
+
+        pr_yml = (REPO_ROOT / ".github/workflows/pr-build.yml").read_text(encoding="utf-8")
+        rel_yml = (REPO_ROOT / ".github/workflows/build-release.yml").read_text(encoding="utf-8")
+        ps1 = (REPO_ROOT / "Source/scripts/build-win7-drivers.ps1").read_text(encoding="utf-8")
+
+        for name, text in (("pr-build.yml", pr_yml), ("build-release.yml", rel_yml)):
+            self.assertNotIn("58200 +", text, f"{name} must not derive driver minor from 58200 + run_number")
+            self.assertIn("upstream-sources.json", text)
+            self.assertIn("custom_driver_minor", text)
+
+        # build-release.yml must fail closed if workflow_dispatch driver_minor < repoMinor or > 65535.
+        self.assertIn("$parsedMinor -lt $repoMinor -or $parsedMinor -gt 65535", rel_yml)
+        self.assertIn("[int]::TryParse($rawOverride", rel_yml)
+
+        # build-win7-drivers.ps1 must default -Minor to 0 (auto-resolve from upstream-sources.json)
+        # and fail closed if explicit -Minor < repo custom_driver_minor or > 65535.
+        self.assertIn("[int]$Minor = 0,", ps1)
+        self.assertIn("$Manifest.custom_driver_minor", ps1)
+        self.assertIn("$Minor -lt $RepoDriverMinor -or $Minor -gt 65535", ps1)
+
 
 if __name__ == "__main__":
     unittest.main()
