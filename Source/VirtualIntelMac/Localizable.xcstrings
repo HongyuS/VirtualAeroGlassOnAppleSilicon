@@ -2382,13 +2382,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enables Windows Test Mode (shows a desktop watermark)."
+            "value" : "Faster heavy DirectX 11 games. Turns off Secure Boot and shows a desktop watermark."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "开启Windows测试模式（桌面显示水印）。"
+            "value" : "重度DirectX 11游戏性能更高；关闭安全启动并显示桌面水印。"
           }
         }
       }
@@ -11592,13 +11592,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Test Mode (Custom)…"
+            "value" : "High Performance (Test Mode)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "测试模式（自定义）…"
+            "value" : "高性能（测试模式）"
           }
         }
       }
@@ -11609,13 +11609,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Microsoft-Signed"
+            "value" : "Standard (Microsoft-Signed)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "微软签名"
+            "value" : "标准（微软签名）"
           }
         }
       }
@@ -14170,13 +14170,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mount Guest Tools and run Setup.exe inside Windows to switch driver modes."
+            "value" : "Mount the Guest Tools disc and run Setup.exe inside Windows to switch driver modes."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请挂载增强工具并在Windows中运行Setup.exe以切换驱动模式。"
+            "value" : "请挂载客户机工具光盘并在Windows中运行Setup.exe以切换驱动模式。"
           }
         }
       }
@@ -14187,13 +14187,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enables Windows Test Mode (shows a desktop watermark). Windows will restart."
+            "value" : "Enables Windows Test Mode (shows a desktop watermark) for faster heavy DirectX 11 games. Windows will restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将开启Windows测试模式（桌面显示水印），随后重启Windows。"
+            "value" : "将开启Windows测试模式（桌面显示水印）以提升重度DirectX 11游戏性能。Windows将自动重启。"
           }
         }
       }
@@ -14204,13 +14204,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enables Windows Test Mode (shows a desktop watermark) and turns off UEFI Secure Boot. Windows will restart."
+            "value" : "Enables Windows Test Mode (shows a desktop watermark) and turns off UEFI Secure Boot for faster heavy DirectX 11 games. Windows will restart."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将开启Windows测试模式（桌面显示水印）并关闭UEFI安全启动，随后重启Windows。"
+            "value" : "将开启Windows测试模式（桌面显示水印）并关闭UEFI安全启动，以提升重度DirectX 11游戏性能。Windows将自动重启。"
           }
         }
       }
@@ -14221,13 +14221,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Start Windows and run Setup.exe from Guest Tools to enable Test Mode drivers (shows a desktop watermark)."
+            "value" : "After starting Windows, open Actions → Install Guest Tools… and run Setup.exe to enable High Performance (Test Mode) drivers (shows a desktop watermark)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启动Windows并运行增强工具中的Setup.exe即可启用测试模式驱动（桌面显示水印）。"
+            "value" : "启动Windows后，请点击“操作”→“安装客户机工具…”并运行Setup.exe以启用高性能（测试模式）驱动（桌面将显示水印）。"
           }
         }
       }
@@ -14238,13 +14238,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Turns off UEFI Secure Boot. Start Windows and run Setup.exe from Guest Tools to enable Test Mode drivers (shows a desktop watermark)."
+            "value" : "Turns off UEFI Secure Boot. After starting Windows, open Actions → Install Guest Tools… and run Setup.exe to switch drivers (shows a desktop watermark)."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将关闭UEFI安全启动。启动Windows并运行增强工具中的Setup.exe即可启用测试模式驱动（桌面显示水印）。"
+            "value" : "将关闭UEFI安全启动。启动Windows后，请点击“操作”→“安装客户机工具…”并运行Setup.exe以完成驱动切换（桌面将显示水印）。"
           }
         }
       }
@@ -14255,49 +14255,47 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Switch to Test Mode drivers?"
+            "value" : "Switch to High Performance (Test Mode)?"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "切换到测试模式驱动？"
+            "value" : "切换到高性能（测试模式）？"
           }
         }
       }
     },
     "session.driver-mode.confirm-signed-running" : {
-      "comment" : "VIMSession.m: Switch to Microsoft-signed drivers (running)",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows 11 will install Microsoft-signed drivers and restart. Standard Win32 apps keep hardware DirectX 9, OpenGL, and Vulkan via hybrid user-mode drivers, while strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12. Heavy DirectX 11 games may run slightly slower than in Test Mode."
+            "value" : "Windows 11 will install Microsoft-signed drivers, turn off Test Mode (removing the watermark), and restart. Standard apps keep hardware DirectX, OpenGL, and Vulkan; heavy DirectX 11 games may run slightly slower."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows 11将安装微软签名驱动并重启。常规Win32应用通过混合用户态驱动保持硬件DirectX 9、OpenGL和Vulkan支持，严格签名校验或UWP应用使用微软签名DirectX 10–12。重度DirectX 11游戏的性能可能略低于测试模式。"
+            "value" : "Windows 11将安装微软签名驱动、关闭测试模式（移除桌面水印）并重启。常规桌面应用仍支持DirectX、OpenGL和Vulkan硬件加速；重度DirectX 11游戏性能可能略低。"
           }
         }
       }
     },
     "session.driver-mode.confirm-signed-stopped" : {
-      "comment" : "VIMSession.m: Switch to Microsoft-signed drivers (stopped)",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Start Windows 11 and run Setup.exe from Guest Tools to apply Microsoft-signed drivers. Standard Win32 apps keep hardware DirectX 9, OpenGL, and Vulkan via hybrid user-mode drivers, while strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12. Heavy DirectX 11 games may run slightly slower than in Test Mode."
+            "value" : "After starting Windows 11, open Actions → Install Guest Tools… and run Setup.exe to install Microsoft-signed drivers and turn off Test Mode. Standard apps keep hardware DirectX, OpenGL, and Vulkan; heavy DirectX 11 games may run slightly slower."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启动Windows 11并运行增强工具中的Setup.exe即可应用微软签名驱动。常规Win32应用通过混合用户态驱动保持硬件DirectX 9、OpenGL和Vulkan支持，严格签名校验或UWP应用使用微软签名DirectX 10–12。重度DirectX 11游戏的性能可能略低于测试模式。"
+            "value" : "启动Windows 11后，请点击“操作”→“安装客户机工具…”并运行Setup.exe以安装微软签名驱动并关闭测试模式。常规桌面应用仍支持DirectX、OpenGL和Vulkan硬件加速；重度DirectX 11游戏性能可能略低。"
           }
         }
       }
@@ -14308,13 +14306,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Switch to Microsoft-signed drivers?"
+            "value" : "Switch to Standard (Microsoft-Signed)?"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "切换到微软签名驱动？"
+            "value" : "切换到标准（微软签名）？"
           }
         }
       }
@@ -14331,7 +14329,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请在Windows资源管理器中打开增强工具光盘并运行Setup.exe。"
+            "value" : "请在Windows资源管理器中打开客户机工具光盘并运行Setup.exe。"
           }
         }
       }
@@ -18706,13 +18704,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Test Mode (Custom)"
+            "value" : "High Performance (Test Mode)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "测试模式（自定义）"
+            "value" : "高性能（测试模式）"
           }
         }
       }
@@ -18740,13 +18738,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Microsoft-Signed"
+            "value" : "Standard (Microsoft-Signed)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "微软签名"
+            "value" : "标准（微软签名）"
           }
         }
       }
@@ -18757,13 +18755,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows Test Mode enabled (shows a desktop watermark)."
+            "value" : "Faster heavy DirectX 11 games. Shows a Test Mode watermark; Secure Boot is off."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已开启Windows测试模式（桌面显示水印）。"
+            "value" : "重度DirectX 11游戏性能更高；显示测试模式水印且关闭安全启动。"
           }
         }
       }
@@ -18786,19 +18784,18 @@
       }
     },
     "settings.driver-mode.tooltip" : {
-      "comment" : "VIMMachineSettings.m / VIMNewMachineWindow.m: Driver Mode tooltip",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Microsoft-Signed mode supports UEFI Secure Boot on 64-bit Windows 11 with Microsoft-signed DirectX 10–12 drivers and hybrid user-mode DirectX 9, OpenGL, and Vulkan drivers for standard Win32 apps (strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12 only). Test Mode (Custom) offers faster DirectX 11 performance for heavy games with a Windows Test Mode watermark."
+            "value" : "Standard (Microsoft-Signed) supports UEFI Secure Boot with no watermark and hardware DirectX, OpenGL, and Vulkan for standard apps (strictly signed or Microsoft Store apps use Microsoft-signed DirectX only). High Performance (Test Mode) can run heavy DirectX 11 games faster, with a Windows Test Mode watermark."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "微软签名模式在64位Windows 11上支持UEFI安全启动，提供微软签名的DirectX 10–12驱动，并为常规Win32应用提供混合用户态DirectX 9、OpenGL和Vulkan驱动（严格签名校验或UWP应用仅使用微软签名DirectX 10–12）。测试模式（自定义）在重度DirectX 11游戏中性能更高，但会显示Windows测试模式水印。"
+            "value" : "标准（微软签名）模式支持UEFI安全启动且无桌面水印，为常规桌面应用提供DirectX、OpenGL和Vulkan硬件加速（受严格签名限制或Microsoft Store应用仅使用微软签名DirectX）。高性能（测试模式）在重度DirectX 11游戏中性能更高，但会显示Windows测试模式水印。"
           }
         }
       }
@@ -19770,19 +19767,18 @@
       }
     },
     "settings.security.secure-boot.requires-signed-drivers" : {
-      "comment" : "VIMMachineSettings.m: Security pane Secure Boot prerequisite hint",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Switch Driver Mode to Microsoft-Signed and restart Windows before enabling Secure Boot."
+            "value" : "Start Windows and install Standard (Microsoft-Signed) drivers from Guest Tools before enabling Secure Boot."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请先将驱动模式切换为微软签名并重启Windows，然后再启用安全启动。"
+            "value" : "请先启动Windows并通过客户机工具安装标准（微软签名）驱动，再启用安全启动。"
           }
         }
       }
@@ -19810,13 +19806,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Unavailable in Test Mode."
+            "value" : "Unavailable in Test Mode. Switch Driver Mode to Standard in Graphics settings."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "测试模式下不可用。"
+            "value" : "测试模式下不可用。请在图形设置中将驱动模式切换为标准（微软签名）。"
           }
         }
       }
@@ -39166,6 +39162,159 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "USB请求无效。"
+          }
+        }
+      }
+    },
+    "creation.driver-mode.signed-hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables UEFI Secure Boot with no desktop watermark."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动启用UEFI安全启动，无桌面水印。"
+          }
+        }
+      }
+    },
+    "session.banner.short.eject-disc" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eject Installer Disc"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推出安装光盘"
+          }
+        }
+      }
+    },
+    "session.banner.short.notice" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notice"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "提示"
+          }
+        }
+      }
+    },
+    "session.banner.short.restart-required" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart Required"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要重启"
+          }
+        }
+      }
+    },
+    "session.banner.short.update-tools" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update Guest Tools"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新客户机工具"
+          }
+        }
+      }
+    },
+    "session.banner.short.win7-updates" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 7 Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 7更新"
+          }
+        }
+      }
+    },
+    "session.banner.short.win7-updating" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updating Windows 7…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在更新Windows 7…"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.hint-signed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No watermark. Supports UEFI Secure Boot and hardware 3D."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无桌面水印，支持UEFI安全启动与硬件3D加速。"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.pending-switch" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start Windows and run Setup.exe from Guest Tools to finish switching."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请启动Windows并运行客户机工具中的Setup.exe以完成切换。"
           }
         }
       }

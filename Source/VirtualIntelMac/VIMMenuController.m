@@ -236,11 +236,11 @@
             if(@available(macOS 27.0,*))drvMode.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
             NSString *activeTrack=session.activeWindowsDriverTrack;
-            NSMenuItem *signedItem=[self add:VIMLocalized(@"menu.driver-mode.signed", @"Microsoft-Signed")
+            NSMenuItem *signedItem=[self add:VIMLocalized(@"menu.driver-mode.signed", @"Standard (Microsoft-Signed)")
                                       action:@selector(switchWindowsDriverTrackMenuAction:) key:@"" to:drvMode.submenu target:session];
             signedItem.representedObject=@"signed";
             signedItem.state=[activeTrack isEqual:@"signed"]?NSControlStateValueOn:NSControlStateValueOff;
-            NSMenuItem *customItem=[self add:VIMLocalized(@"menu.driver-mode.custom", @"Test Mode (Custom)…")
+            NSMenuItem *customItem=[self add:VIMLocalized(@"menu.driver-mode.custom", @"High Performance (Test Mode)")
                                       action:@selector(switchWindowsDriverTrackMenuAction:) key:@"" to:drvMode.submenu target:session];
             customItem.representedObject=@"custom";
             customItem.state=[activeTrack isEqual:@"custom"]?NSControlStateValueOn:NSControlStateValueOff;

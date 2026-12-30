@@ -1472,18 +1472,18 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         self.windowsDriverModePopup=[NSPopUpButton new];
         self.windowsDriverModePopup.autoenablesItems=NO;
         self.windowsDriverModePopup.accessibilityLabel=VIMLocalized(@"creation.label.driver-mode", @"Drivers");
-        self.windowsDriverModePopup.toolTip=VIMLocalized(@"settings.driver-mode.tooltip", @"Microsoft-Signed mode supports UEFI Secure Boot on 64-bit Windows 11 with Microsoft-signed DirectX 10–12 drivers and hybrid user-mode DirectX 9, OpenGL, and Vulkan drivers for standard Win32 apps (strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12 only). Test Mode (Custom) offers faster DirectX 11 performance for heavy games with a Windows Test Mode watermark.");
-        [self.windowsDriverModePopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.signed", @"Microsoft-Signed")];
+        self.windowsDriverModePopup.toolTip=VIMLocalized(@"settings.driver-mode.tooltip", @"Standard (Microsoft-Signed) supports UEFI Secure Boot with no watermark and hardware DirectX, OpenGL, and Vulkan for standard apps (strictly signed or Microsoft Store apps use Microsoft-signed DirectX only). High Performance (Test Mode) can run heavy DirectX 11 games faster, with a Windows Test Mode watermark.");
+        [self.windowsDriverModePopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.signed", @"Standard (Microsoft-Signed)")];
         self.windowsDriverModePopup.lastItem.representedObject=@"signed";
-        [self.windowsDriverModePopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.custom", @"Test Mode (Custom)")];
+        [self.windowsDriverModePopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.custom", @"High Performance (Test Mode)")];
         self.windowsDriverModePopup.lastItem.representedObject=@"custom";
         [self.windowsDriverModePopup selectItemAtIndex:0];
         self.windowsDriverModePopup.target=self;self.windowsDriverModePopup.action=@selector(windowsDriverModeChanged:);
-        self.windowsDriverModeWarningLabel=[NSTextField wrappingLabelWithString:VIMLocalized(@"creation.driver-mode.test-mode-warning", @"Enables Windows Test Mode (shows a desktop watermark).")];
+        self.windowsDriverModeWarningLabel=[NSTextField wrappingLabelWithString:VIMLocalized(@"creation.driver-mode.signed-hint", @"Enables UEFI Secure Boot with no desktop watermark.")];
         self.windowsDriverModeWarningLabel.font=[NSFont systemFontOfSize:11];
-        self.windowsDriverModeWarningLabel.textColor=NSColor.systemOrangeColor;
+        self.windowsDriverModeWarningLabel.textColor=NSColor.secondaryLabelColor;
         self.windowsDriverModeWarningLabel.maximumNumberOfLines=2;
-        self.windowsDriverModeWarningLabel.hidden=YES;
+        [self.windowsDriverModeWarningLabel.widthAnchor constraintEqualToConstant:260].active=YES;
         NSStackView *driverModeStack=[NSStackView stackViewWithViews:@[self.windowsDriverModePopup,self.windowsDriverModeWarningLabel]];
         driverModeStack.orientation=NSUserInterfaceLayoutOrientationVertical;
         driverModeStack.alignment=NSLayoutAttributeLeading;
@@ -2729,7 +2729,15 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     for(NSMenuItem *item in self.windowsDriverModePopup.itemArray) {
         if([item.representedObject isEqual:prefTrack])[self.windowsDriverModePopup selectItem:item];
     }
-    self.windowsDriverModeWarningLabel.hidden=![prefTrack isEqual:@"custom"];
+    [self updateWindowsDriverModeHintForTrack:prefTrack visible:YES];
+}
+- (void)updateWindowsDriverModeHintForTrack:(NSString *)track visible:(BOOL)visible {
+    BOOL isCustom=[track isEqual:@"custom"];
+    self.windowsDriverModeWarningLabel.stringValue=isCustom
+        ?VIMLocalized(@"creation.driver-mode.test-mode-warning", @"Faster heavy DirectX 11 games. Turns off Secure Boot and shows a desktop watermark.")
+        :VIMLocalized(@"creation.driver-mode.signed-hint", @"Enables UEFI Secure Boot with no desktop watermark.");
+    self.windowsDriverModeWarningLabel.textColor=isCustom?NSColor.systemOrangeColor:NSColor.secondaryLabelColor;
+    self.windowsDriverModeWarningLabel.hidden=!visible;
 }
 - (void)syncWindowsVRAMControlForGuest:(NSString *)guest
                                   seed:(nullable NSDictionary<NSString *, id> *)seed
@@ -2981,7 +2989,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if(![track isKindOfClass:NSString.class])return;
     self.userEditedDriverTrack=YES;
     self.windowsDriverTrackPreference=[track isEqual:@"custom"]?@"custom":@"signed";
-    self.windowsDriverModeWarningLabel.hidden=![self.windowsDriverTrackPreference isEqual:@"custom"];
+    [self updateWindowsDriverModeHintForTrack:self.windowsDriverTrackPreference visible:YES];
     if(self.window.contentView==self.configuration)[self sizeAssistantForConfiguration:YES];
 }
 - (void)windowsAutoLogonChanged:(NSButton *)sender {
@@ -3152,7 +3160,9 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     BOOL canVRAM=windows&&caps.hasWDDM;
     BOOL canSignedDrivers=windows&&VIMWindowsSupportsSignedDriverTrack(guest,seed);
     self.windowsDriverModePopup.enabled=!self.creating&&canSignedDrivers;
-    self.windowsDriverModeWarningLabel.hidden=!(canSignedDrivers&&[self.windowsDriverModePopup.selectedItem.representedObject isEqual:@"custom"]);
+    NSString *selectedTrack=[self.windowsDriverModePopup.selectedItem.representedObject isKindOfClass:NSString.class]
+        ?self.windowsDriverModePopup.selectedItem.representedObject:@"signed";
+    [self updateWindowsDriverModeHintForTrack:selectedTrack visible:canSignedDrivers];
     self.windowsExpressCheckbox.hidden=!canExpress;
     self.windowsUEFICheckbox.hidden=!canUEFI;
     if(!canUEFI) {

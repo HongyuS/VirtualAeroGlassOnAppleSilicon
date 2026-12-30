@@ -174,6 +174,7 @@ static BOOL VIMSampleProcessTreeCPUAndFootprint(pid_t rootPid, uint64_t *outCPUN
 @property(nonatomic,copy) NSString *bannerID;
 @property(nonatomic) NSInteger priority;
 @property(nonatomic,copy) NSString *icon;
+@property(nonatomic,copy) NSString *shortTitle;
 @property(nonatomic,copy) NSString *title;
 @property(nonatomic,copy) NSString *detail;
 @property(nonatomic,copy,nullable) NSString *primaryTitle;
@@ -185,113 +186,145 @@ static BOOL VIMSampleProcessTreeCPUAndFootprint(pid_t rootPid, uint64_t *outCPUN
 @implementation VIMSessionBannerItem
 @end
 
-@interface VIMSessionBannerAccessoryController : NSTitlebarAccessoryViewController
+static NSString *VIMBannerShortTitle(NSString *bannerID, NSString *fallbackTitle) {
+    if([bannerID isEqualToString:@"guest-tools-update"])
+        return VIMLocalized(@"session.banner.short.update-tools", @"Update Guest Tools");
+    if([bannerID isEqualToString:@"guest-tools-firstrun"])
+        return VIMLocalized(@"session.guest-tools-banner.title", @"Install Guest Tools");
+    if([bannerID isEqualToString:@"tls-reboot"])
+        return VIMLocalized(@"session.banner.short.restart-required", @"Restart Required");
+    if([bannerID isEqualToString:@"installer-iso"])
+        return VIMLocalized(@"session.banner.short.eject-disc", @"Eject Installer Disc");
+    if([bannerID isEqualToString:@"virtiofs-kb4474419-progress"])
+        return VIMLocalized(@"session.banner.short.win7-updating", @"Updating Windows 7…");
+    if([bannerID isEqualToString:@"virtiofs-kb4474419-repair"])
+        return VIMLocalized(@"session.banner.short.win7-updates", @"Windows 7 Updates");
+    if([bannerID isEqualToString:@"express-manual"])
+        return VIMLocalized(@"express.banner.manual.title", @"Manual Control");
+    return fallbackTitle.length?fallbackTitle:VIMLocalized(@"session.banner.short.notice", @"Notice");
+}
+
+@interface VIMSessionBannerPopoverViewController : NSViewController
 @property(nonatomic,strong) VIMSessionBannerItem *item;
 @property(nonatomic,copy,nullable) dispatch_block_t onPrimary;
 @property(nonatomic,copy,nullable) dispatch_block_t onSecondary;
 @property(nonatomic,copy,nullable) dispatch_block_t onDismiss;
+@property(nonatomic,strong) NSImageView *iconView;
+@property(nonatomic,strong) NSTextField *titleField;
+@property(nonatomic,strong) NSTextField *detailField;
+@property(nonatomic,strong) NSStackView *actionRow;
 - (instancetype)initWithBannerItem:(VIMSessionBannerItem *)item;
+- (void)updateWithBannerItem:(VIMSessionBannerItem *)item;
 @end
-@implementation VIMSessionBannerAccessoryController
+@implementation VIMSessionBannerPopoverViewController
 - (instancetype)initWithBannerItem:(VIMSessionBannerItem *)item {
     if((self=[super init])) {
         _item=item;
-        self.layoutAttribute=NSLayoutAttributeBottom;
-        self.fullScreenMinHeight=0;
     }
     return self;
 }
 - (void)loadView {
-    NSView *root=[[NSView alloc] initWithFrame:NSMakeRect(0,0,640,40)];
-    root.autoresizingMask=NSViewWidthSizable;
+    NSView *root=[[NSView alloc] initWithFrame:NSMakeRect(0,0,320,120)];
+    root.translatesAutoresizingMaskIntoConstraints=NO;
 
-    NSImage *symbol=[NSImage imageWithSystemSymbolName:self.item.icon?:@"info.circle" accessibilityDescription:nil];
-    NSImageSymbolConfiguration *iconCfg=[NSImageSymbolConfiguration configurationWithPointSize:13.5 weight:NSFontWeightMedium];
-    NSImageView *iconView=[NSImageView imageViewWithImage:[symbol imageWithSymbolConfiguration:iconCfg]?:symbol];
-    iconView.contentTintColor=NSColor.controlAccentColor;
-    iconView.translatesAutoresizingMaskIntoConstraints=NO;
-    [iconView setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [iconView setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.iconView=[NSImageView new];
+    self.iconView.contentTintColor=NSColor.controlAccentColor;
+    self.iconView.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.iconView setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.iconView setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-    NSTextField *titleField=[NSTextField labelWithString:self.item.title?:@""];
-    titleField.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
-    titleField.textColor=NSColor.labelColor;
-    titleField.lineBreakMode=NSLineBreakByTruncatingTail;
-    titleField.usesSingleLineMode=YES;
-    [titleField setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [titleField setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.titleField=[NSTextField wrappingLabelWithString:@""];
+    self.titleField.font=[NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+    self.titleField.textColor=NSColor.labelColor;
+    self.titleField.maximumNumberOfLines=3;
+    self.titleField.preferredMaxLayoutWidth=264;
 
-    NSTextField *detailField=[NSTextField labelWithString:self.item.detail?:@""];
-    detailField.font=[NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
-    detailField.textColor=NSColor.secondaryLabelColor;
-    detailField.lineBreakMode=NSLineBreakByTruncatingTail;
-    detailField.usesSingleLineMode=YES;
-    detailField.toolTip=self.item.detail;
-    [detailField setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [detailField setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *headerRow=[NSStackView stackViewWithViews:@[self.iconView,self.titleField]];
+    headerRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    headerRow.alignment=NSLayoutAttributeTop;
+    headerRow.spacing=8;
+
+    self.detailField=[NSTextField wrappingLabelWithString:@""];
+    self.detailField.font=[NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+    self.detailField.textColor=NSColor.secondaryLabelColor;
+    self.detailField.maximumNumberOfLines=6;
+    self.detailField.preferredMaxLayoutWidth=292;
+
+    self.actionRow=[NSStackView new];
+    self.actionRow.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    self.actionRow.alignment=NSLayoutAttributeCenterY;
+    self.actionRow.spacing=8;
+
+    NSStackView *column=[NSStackView stackViewWithViews:@[headerRow,self.detailField,self.actionRow]];
+    column.orientation=NSUserInterfaceLayoutOrientationVertical;
+    column.alignment=NSLayoutAttributeLeading;
+    column.spacing=10;
+    column.detachesHiddenViews=YES;
+    column.translatesAutoresizingMaskIntoConstraints=NO;
+    [root addSubview:column];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [root.widthAnchor constraintEqualToConstant:320],
+        [column.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
+        [column.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
+        [column.topAnchor constraintEqualToAnchor:root.topAnchor constant:14],
+        [column.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-14],
+        [headerRow.widthAnchor constraintEqualToAnchor:column.widthAnchor],
+        [self.detailField.widthAnchor constraintEqualToAnchor:column.widthAnchor],
+        [self.actionRow.widthAnchor constraintEqualToAnchor:column.widthAnchor],
+        [self.iconView.widthAnchor constraintEqualToConstant:18],
+        [self.iconView.heightAnchor constraintEqualToConstant:18],
+    ]];
+
+    self.view=root;
+    [self updateWithBannerItem:self.item];
+}
+- (void)updateWithBannerItem:(VIMSessionBannerItem *)item {
+    self.item=item;
+    if(!self.isViewLoaded)return;
+    NSImage *symbol=[NSImage imageWithSystemSymbolName:item.icon?:@"info.circle" accessibilityDescription:nil];
+    NSImageSymbolConfiguration *iconCfg=[NSImageSymbolConfiguration configurationWithPointSize:15.0 weight:NSFontWeightMedium];
+    self.iconView.image=[symbol imageWithSymbolConfiguration:iconCfg]?:symbol;
+    self.titleField.stringValue=item.title?:@"";
+    self.detailField.stringValue=item.detail?:@"";
+    self.detailField.hidden=(item.detail.length==0);
+
+    for(NSView *v in [self.actionRow.arrangedSubviews copy]) {
+        [self.actionRow removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+
+    NSButton *dismissBtn=[NSButton buttonWithTitle:VIMLocalized(@"session.banner.dismiss", @"Dismiss") target:self action:@selector(handleDismiss:)];
+    dismissBtn.controlSize=NSControlSizeRegular;
+    dismissBtn.bezelStyle=NSBezelStyleRounded;
 
     NSView *spacer=[NSView new];
     [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [spacer setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-    NSMutableArray<NSView *> *items=[NSMutableArray arrayWithObjects:iconView,titleField,detailField,spacer,nil];
-
-    if(self.item.secondaryTitle.length) {
-        NSButton *sec=[NSButton buttonWithTitle:self.item.secondaryTitle target:self action:@selector(handleSecondary:)];
-        sec.controlSize=NSControlSizeSmall;
+    if(item.secondaryTitle.length) {
+        NSButton *sec=[NSButton buttonWithTitle:item.secondaryTitle target:self action:@selector(handleSecondary:)];
+        sec.controlSize=NSControlSizeRegular;
         sec.bezelStyle=NSBezelStyleRounded;
-        [sec setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [sec setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [items addObject:sec];
+        [self.actionRow addArrangedSubview:dismissBtn];
+        [self.actionRow addArrangedSubview:spacer];
+        [self.actionRow addArrangedSubview:sec];
+    } else {
+        [self.actionRow addArrangedSubview:spacer];
+        [self.actionRow addArrangedSubview:dismissBtn];
     }
-    if(self.item.primaryTitle.length) {
-        NSButton *pri=[NSButton buttonWithTitle:self.item.primaryTitle target:self action:@selector(handlePrimary:)];
-        pri.controlSize=NSControlSizeSmall;
+
+    if(item.primaryTitle.length) {
+        NSButton *pri=[NSButton buttonWithTitle:item.primaryTitle target:self action:@selector(handlePrimary:)];
+        pri.controlSize=NSControlSizeRegular;
         pri.bezelStyle=NSBezelStyleRounded;
         pri.bezelColor=NSColor.controlAccentColor;
-        [pri setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [pri setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [items addObject:pri];
+        pri.keyEquivalent=@"\r";
+        [self.actionRow addArrangedSubview:pri];
     }
 
-    NSImage *closeSym=[NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:VIMLocalized(@"session.banner.dismiss", @"Dismiss")];
-    NSImageSymbolConfiguration *closeCfg=[NSImageSymbolConfiguration configurationWithPointSize:11.0 weight:NSFontWeightMedium];
-    NSButton *closeBtn=[NSButton buttonWithImage:[closeSym imageWithSymbolConfiguration:closeCfg]?:closeSym target:self action:@selector(handleDismiss:)];
-    closeBtn.bordered=NO;
-    closeBtn.contentTintColor=NSColor.secondaryLabelColor;
-    closeBtn.toolTip=VIMLocalized(@"session.banner.dismiss", @"Dismiss");
-    [closeBtn setAccessibilityLabel:VIMLocalized(@"session.banner.dismiss", @"Dismiss")];
-    closeBtn.translatesAutoresizingMaskIntoConstraints=NO;
-    [closeBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [closeBtn setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [items addObject:closeBtn];
-
-    NSStackView *row=[NSStackView stackViewWithViews:items];
-    row.orientation=NSUserInterfaceLayoutOrientationHorizontal;
-    row.alignment=NSLayoutAttributeCenterY;
-    row.spacing=8;
-    row.translatesAutoresizingMaskIntoConstraints=NO;
-    [root addSubview:row];
-
-    NSBox *separator=[NSBox new];
-    separator.boxType=NSBoxSeparator;
-    separator.translatesAutoresizingMaskIntoConstraints=NO;
-    [root addSubview:separator];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [row.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
-        [row.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-12],
-        [row.centerYAnchor constraintEqualToAnchor:root.centerYAnchor constant:-0.5],
-        [iconView.widthAnchor constraintEqualToConstant:16],
-        [iconView.heightAnchor constraintEqualToConstant:16],
-        [closeBtn.widthAnchor constraintEqualToConstant:20],
-        [closeBtn.heightAnchor constraintEqualToConstant:20],
-        [separator.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-        [separator.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-        [separator.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
-        [separator.heightAnchor constraintEqualToConstant:1],
-    ]];
-    self.view=root;
+    [self.view layoutSubtreeIfNeeded];
+    self.preferredContentSize=self.view.fittingSize;
 }
 - (void)handlePrimary:(id)sender {
     (void)sender;
@@ -958,10 +991,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property VIMTransferHUDView *transferHUD;
 @property NSTimer *transferHUDHideTimer;
 @property NSUInteger transferHUDGeneration;
-@property(nullable) VIMSessionBannerAccessoryController *windowsBannerController;
+@property(nullable) NSToolbarItem *noticeToolbarItem;
+@property(nullable) NSButton *noticeToolbarButton;
+@property(nullable) NSPopover *bannerPopover;
+@property(nullable) VIMSessionBannerPopoverViewController *bannerPopoverController;
 @property(nullable) VIMSessionBannerItem *activeBannerItem;
 @property NSMutableArray<VIMSessionBannerItem *> *bannerQueue;
-@property BOOL suppressBannerResize;
 @property BOOL windowsInstallerEjectPrompted;
 @property NSTimer *windowsGuestToolsPromptTimer;
 @property BOOL windowsGuestToolsBannerDismissed;
@@ -1341,15 +1376,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
 }
 - (void)installWindowControls:(BOOL)running {
-    VIMSessionBannerAccessoryController *activeBanner=running?self.windowsBannerController:nil;
     if(!running)[self dismissAllWindowsBanners];
+    else [self closeBannerPopover];
     while(self.window.titlebarAccessoryViewControllers.count)[self.window removeTitlebarAccessoryViewControllerAtIndex:0];
+    self.noticeToolbarItem=nil;
+    self.noticeToolbarButton=nil;
     NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:running?@"GuestRunning":@"GuestStopped"];
     toolbar.delegate=self;toolbar.displayMode=NSToolbarDisplayModeIconOnly;toolbar.allowsUserCustomization=NO;
     self.window.toolbar=toolbar;VIMApplyToolbarAppearance(self.window);
-    if(activeBanner&&self.windowsBannerController==activeBanner) {
-        [self.window addTitlebarAccessoryViewController:activeBanner];
-    }
     if((self.window.styleMask&NSWindowStyleMaskFullScreen)&&[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]) {
         self.restoreToolbarAfterFullScreen=YES;self.window.toolbar.visible=NO;
     }
@@ -1361,14 +1395,26 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
     BOOL runningToolbar=[toolbar.identifier isEqual:@"GuestRunning"];
-    if(![self deviceToolbarExpanded])return runningToolbar?
-        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestPause",@"GuestExpand",@"GuestSettings"]:
-        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestExpand",@"GuestSettings"];
-    return runningToolbar?
-        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestPause",@"GuestDevices",@"GuestExpand",@"GuestSettings"]:
-        @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestDevices",@"GuestExpand",@"GuestSettings"];
+    if(!runningToolbar) {
+        return ![self deviceToolbarExpanded]?
+            @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestExpand",@"GuestSettings"]:
+            @[NSToolbarFlexibleSpaceItemIdentifier,@"GuestDevices",@"GuestExpand",@"GuestSettings"];
+    }
+    NSMutableArray<NSToolbarItemIdentifier> *ids=[NSMutableArray arrayWithObject:NSToolbarFlexibleSpaceItemIdentifier];
+    if(self.activeBannerItem)[ids addObject:@"GuestNotice"];
+    [ids addObject:@"GuestPause"];
+    if([self deviceToolbarExpanded])[ids addObject:@"GuestDevices"];
+    [ids addObject:@"GuestExpand"];
+    [ids addObject:@"GuestSettings"];
+    return ids;
 }
-- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {return [self toolbarDefaultItemIdentifiers:toolbar];}
+- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
+    NSArray<NSToolbarItemIdentifier> *defaults=[self toolbarDefaultItemIdentifiers:toolbar];
+    if([toolbar.identifier isEqual:@"GuestRunning"]&&![defaults containsObject:@"GuestNotice"]) {
+        return [defaults arrayByAddingObject:@"GuestNotice"];
+    }
+    return defaults;
+}
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)identifier willBeInsertedIntoToolbar:(BOOL)insert {
     NSToolbarItem *item=[self deviceToolbar:toolbar itemForIdentifier:identifier inserted:insert];
     if(@available(macOS 26.0,*))return item;
@@ -1428,9 +1474,54 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if([item.itemIdentifier isEqual:@"GuestMouse"]||item.action==@selector(toggleRelativeMouse:)) {
         return !self.expressInputLocked&&self.task.running&&!self.isPaused&&!self.startupCoordinationPending&&!self.pauseTransitionPending&&!self.preparing&&[self supportsRelativeMouse];
     }
+    if([item.itemIdentifier isEqual:@"GuestNotice"]||item.action==@selector(toggleActiveBannerPopover:)) {
+        return self.activeBannerItem!=nil;
+    }
     return YES;
 }
+- (void)configureNoticeToolbarItem:(NSToolbarItem *)item button:(NSButton *)button forBanner:(nullable VIMSessionBannerItem *)banner {
+    NSString *shortTitle=banner.shortTitle.length?banner.shortTitle:(banner.title?:@"");
+    NSString *tip=(banner.detail.length&&banner.title.length)
+        ?[NSString stringWithFormat:@"%@\n%@",banner.title,banner.detail]
+        :(banner.title?:shortTitle);
+    NSImage *symbol=[NSImage imageWithSystemSymbolName:banner.icon?:@"info.circle" accessibilityDescription:shortTitle];
+    NSImageSymbolConfiguration *cfg=[NSImageSymbolConfiguration configurationWithPointSize:12.5 weight:NSFontWeightMedium];
+    NSImage *img=[symbol imageWithSymbolConfiguration:cfg]?:symbol;
+    button.title=shortTitle;
+    button.image=img;
+    button.toolTip=tip;
+    button.accessibilityLabel=shortTitle;
+    [button sizeToFit];
+    item.label=shortTitle;
+    item.paletteLabel=shortTitle;
+    item.toolTip=tip;
+    NSMenuItem *overflow=[[NSMenuItem alloc] initWithTitle:shortTitle action:@selector(toggleActiveBannerPopover:) keyEquivalent:@""];
+    overflow.target=self;
+    overflow.image=img;
+    item.menuFormRepresentation=overflow;
+}
 - (NSToolbarItem *)deviceToolbar:(NSToolbar *)toolbar itemForIdentifier:(NSToolbarItemIdentifier)identifier inserted:(BOOL)insert {
+    if([identifier isEqual:@"GuestNotice"]) {
+        NSButton *button=[NSButton buttonWithTitle:@"" target:self action:@selector(toggleActiveBannerPopover:)];
+        button.bezelStyle=NSBezelStyleToolbar;
+        button.controlSize=NSControlSizeRegular;
+        button.imagePosition=NSImageLeading;
+        button.imageHugsTitle=YES;
+        button.font=[NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+        button.lineBreakMode=NSLineBreakByTruncatingTail;
+        button.usesSingleLineMode=YES;
+        button.contentTintColor=NSColor.controlAccentColor;
+        [button setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSToolbarItem *notice=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
+        notice.view=button;
+        notice.visibilityPriority=NSToolbarItemVisibilityPriorityHigh;
+        [self configureNoticeToolbarItem:notice button:button forBanner:self.activeBannerItem];
+        if(insert) {
+            self.noticeToolbarItem=notice;
+            self.noticeToolbarButton=button;
+        }
+        return notice;
+    }
     if([identifier isEqual:@"GuestDevices"]) {
         NSToolbarItemGroup *group=[[NSToolbarItemGroup alloc] initWithItemIdentifier:identifier];
         group.label=VIMLocalized(@"menu.devices", @"Devices");group.controlRepresentation=NSToolbarItemGroupControlRepresentationExpanded;group.bordered=YES;
@@ -7409,22 +7500,26 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     }
     return NO;
 }
-- (void)detachActiveBannerAccessory {
-    if(self.windowsBannerController&&self.window) {
-        NSUInteger idx=[self.window.titlebarAccessoryViewControllers indexOfObjectIdenticalTo:self.windowsBannerController];
-        if(idx!=NSNotFound) {
-            self.suppressBannerResize=YES;
-            [self.window removeTitlebarAccessoryViewControllerAtIndex:idx];
-            self.suppressBannerResize=NO;
+- (void)closeBannerPopover {
+    if(self.bannerPopover.shown)[self.bannerPopover close];
+    self.bannerPopover=nil;
+    self.bannerPopoverController=nil;
+}
+- (void)detachActiveBannerNotice {
+    [self closeBannerPopover];
+    NSToolbar *toolbar=self.window.toolbar;
+    if(toolbar) {
+        for(NSInteger i=(NSInteger)toolbar.items.count-1;i>=0;i--) {
+            if([toolbar.items[(NSUInteger)i].itemIdentifier isEqual:@"GuestNotice"]) {
+                [toolbar removeItemAtIndex:i];
+            }
         }
     }
-    self.windowsBannerController=nil;
+    self.noticeToolbarItem=nil;
+    self.noticeToolbarButton=nil;
     self.activeBannerItem=nil;
 }
-- (void)presentBannerItem:(VIMSessionBannerItem *)item {
-    if(!item||!self.window||!self.task.running||self.diagnosticDirectory.length)return;
-    [self detachActiveBannerAccessory];
-    VIMSessionBannerAccessoryController *controller=[[VIMSessionBannerAccessoryController alloc] initWithBannerItem:item];
+- (void)wireBannerPopoverController:(VIMSessionBannerPopoverViewController *)controller forItem:(VIMSessionBannerItem *)item {
     NSString *bannerID=item.bannerID;
     __weak VIMSession *weakSelf=self;
     controller.onPrimary=^{
@@ -7449,11 +7544,64 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [s dismissWindowsBannerWithID:bannerID invokeDismissBlock:YES];
         if(s.window.isKeyWindow&&s.displayView&&!s.window.attachedSheet&&!s.expressInputLocked)[s.window makeFirstResponder:s.displayView];
     };
+}
+- (IBAction)toggleActiveBannerPopover:(id)sender {
+    if(self.bannerPopover.shown) {
+        [self closeBannerPopover];
+        if(self.window.isKeyWindow&&self.displayView&&!self.window.attachedSheet&&!self.expressInputLocked)[self.window makeFirstResponder:self.displayView];
+        return;
+    }
+    VIMSessionBannerItem *item=self.activeBannerItem;
+    if(!item||!self.window)return;
+    VIMSessionBannerPopoverViewController *vc=[[VIMSessionBannerPopoverViewController alloc] initWithBannerItem:item];
+    [self wireBannerPopoverController:vc forItem:item];
+    NSPopover *popover=[NSPopover new];
+    popover.behavior=NSPopoverBehaviorTransient;
+    popover.animates=YES;
+    popover.contentViewController=vc;
+    self.bannerPopoverController=vc;
+    self.bannerPopover=popover;
+    NSView *anchor=nil;
+    if(self.noticeToolbarButton.window==self.window&&!self.noticeToolbarButton.hiddenOrHasHiddenAncestor) {
+        anchor=self.noticeToolbarButton;
+    } else if([sender isKindOfClass:NSView.class]&&((NSView *)sender).window==self.window) {
+        anchor=(NSView *)sender;
+    }
+    if(anchor) {
+        [popover showRelativeToRect:anchor.bounds ofView:anchor preferredEdge:NSRectEdgeMaxY];
+    } else if(self.window.contentView) {
+        NSRect bounds=self.window.contentView.bounds;
+        NSRect edge=NSMakeRect(NSMaxX(bounds)-24,NSMaxY(bounds)-1,1,1);
+        [popover showRelativeToRect:edge ofView:self.window.contentView preferredEdge:NSRectEdgeMinY];
+    }
+}
+- (void)presentBannerItem:(VIMSessionBannerItem *)item {
+    if(!item||!self.window||!self.task.running||self.diagnosticDirectory.length)return;
+    BOOL sameBanner=[self.activeBannerItem.bannerID isEqualToString:item.bannerID];
+    if(!sameBanner)[self closeBannerPopover];
     self.activeBannerItem=item;
-    self.windowsBannerController=controller;
-    self.suppressBannerResize=YES;
-    [self.window addTitlebarAccessoryViewController:controller];
-    self.suppressBannerResize=NO;
+    NSToolbar *toolbar=self.window.toolbar;
+    if(toolbar&&[toolbar.identifier isEqual:@"GuestRunning"]) {
+        NSToolbarItem *existing=nil;
+        NSInteger pauseIdx=NSNotFound;
+        for(NSUInteger i=0;i<toolbar.items.count;i++) {
+            NSToolbarItem *ti=toolbar.items[i];
+            if([ti.itemIdentifier isEqual:@"GuestNotice"])existing=ti;
+            if([ti.itemIdentifier isEqual:@"GuestPause"]&&pauseIdx==NSNotFound)pauseIdx=(NSInteger)i;
+        }
+        if(!existing) {
+            NSInteger insertAt=(pauseIdx!=NSNotFound)?pauseIdx:(toolbar.items.count>0?1:0);
+            [toolbar insertItemWithItemIdentifier:@"GuestNotice" atIndex:insertAt];
+        } else if([existing.view isKindOfClass:NSButton.class]) {
+            self.noticeToolbarItem=existing;
+            self.noticeToolbarButton=(NSButton *)existing.view;
+            [self configureNoticeToolbarItem:existing button:(NSButton *)existing.view forBanner:item];
+        }
+    }
+    if(sameBanner&&self.bannerPopover.shown&&self.bannerPopoverController) {
+        [self wireBannerPopoverController:self.bannerPopoverController forItem:item];
+        [self.bannerPopoverController updateWithBannerItem:item];
+    }
 }
 - (void)insertBannerIntoQueue:(VIMSessionBannerItem *)item {
     if(!self.bannerQueue)self.bannerQueue=[NSMutableArray new];
@@ -7467,7 +7615,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!bannerID.length)return;
     if([self.activeBannerItem.bannerID isEqualToString:bannerID]) {
         dispatch_block_t dismissBlock=invokeDismissBlock?self.activeBannerItem.dismissBlock:nil;
-        [self detachActiveBannerAccessory];
+        [self detachActiveBannerNotice];
         if(dismissBlock)dismissBlock();
         if(self.bannerQueue.count>0&&self.task.running&&!self.diagnosticDirectory.length) {
             VIMSessionBannerItem *next=self.bannerQueue.firstObject;
@@ -7484,7 +7632,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 }
 - (void)dismissAllWindowsBanners {
     [self.bannerQueue removeAllObjects];
-    [self detachActiveBannerAccessory];
+    [self detachActiveBannerNotice];
 }
 - (void)showWindowsBannerWithID:(NSString *)bannerID
                        priority:(NSInteger)priority
@@ -7502,6 +7650,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     item.bannerID=bannerID;
     item.priority=priority;
     item.icon=symbolName?:@"info.circle";
+    item.shortTitle=VIMBannerShortTitle(bannerID,title);
     item.title=title?:@"";
     item.detail=detail?:@"";
     item.primaryTitle=primaryTitle;
@@ -8102,6 +8251,7 @@ static void VIMResolveBundledTrackVersions(NSDictionary * _Nullable bundled,
         @"RootCertBundleVersion":rootCertVer?:@"",
         @"RootCertsOutdated":@(rootCertsOutdated),
         @"InstallerRunning":@(installerRunning),
+        @"DriverSwitchInFlight":@(running&&session.windowsDriverSwitchInFlight),
     };
 }
 + (void)applyModernHTTPSForMachine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^_Nullable)(BOOL ok, NSString *_Nullable message))completion {
@@ -9251,7 +9401,7 @@ static void VIMResolveBundledTrackVersions(NSDictionary * _Nullable bundled,
                                  completion:(void (^_Nullable)(NSDictionary<NSString *, id> *result))completion {
     NSWindow *hostWindow=presentWindow?:self.window?:NSApp.mainWindow;
     if(!self.task.running||!self.windowsAgent.isConnected) {
-        NSString *msg=VIMLocalized(@"session.driver-mode.agent-not-connected", @"Mount Guest Tools and run Setup.exe inside Windows to switch driver modes.");
+        NSString *msg=VIMLocalized(@"session.driver-mode.agent-not-connected", @"Mount the Guest Tools disc and run Setup.exe inside Windows to switch driver modes.");
         if(interactive) {
             NSAlert *alert=[NSAlert new];
             alert.messageText=VIMLocalized(@"session.tls.agent-not-connected.title", @"Windows Guest Agent Not Connected");
@@ -9271,7 +9421,16 @@ static void VIMResolveBundledTrackVersions(NSDictionary * _Nullable bundled,
         return;
     }
     if(self.windowsDriverSwitchInFlight) {
-        if(completion)completion(@{@"OK":@NO,@"Error":@"Driver mode switch is already in progress."});
+        NSString *busyMsg=VIMLocalized(@"winagent.driver-track-busy", @"Another Windows driver switch is already in progress.");
+        if(interactive) {
+            NSAlert *alert=[NSAlert new];
+            alert.alertStyle=NSAlertStyleInformational;
+            alert.messageText=VIMLocalized(@"session.driver-mode.failed-title", @"Could Not Switch Driver Mode");
+            alert.informativeText=busyMsg;
+            [alert addButtonWithTitle:VIMLocalized(@"common.ok", @"OK")];
+            VIMPresentAlert(alert,hostWindow,nil);
+        }
+        if(completion)completion(@{@"OK":@NO,@"Error":busyMsg});
         return;
     }
     // Switching signed -> custom while UEFI Secure Boot is currently active in the guest:
@@ -9393,21 +9552,21 @@ static void VIMResolveBundledTrackVersions(NSDictionary * _Nullable bundled,
     NSAlert *alert=[NSAlert new];
     if(toCustom) {
         alert.alertStyle=NSAlertStyleWarning;
-        alert.messageText=VIMLocalized(@"session.driver-mode.confirm-custom-title", @"Switch to Test Mode drivers?");
+        alert.messageText=VIMLocalized(@"session.driver-mode.confirm-custom-title", @"Switch to High Performance (Test Mode)?");
         if(running) {
             alert.informativeText=sbActive?
-                VIMLocalized(@"session.driver-mode.confirm-custom-running-sb", @"Enables Windows Test Mode (shows a desktop watermark) and turns off UEFI Secure Boot. Windows will restart."):
-                VIMLocalized(@"session.driver-mode.confirm-custom-running", @"Enables Windows Test Mode (shows a desktop watermark). Windows will restart.");
+                VIMLocalized(@"session.driver-mode.confirm-custom-running-sb", @"Enables Windows Test Mode (shows a desktop watermark) and turns off UEFI Secure Boot for faster heavy DirectX 11 games. Windows will restart."):
+                VIMLocalized(@"session.driver-mode.confirm-custom-running", @"Enables Windows Test Mode (shows a desktop watermark) for faster heavy DirectX 11 games. Windows will restart.");
         } else {
             alert.informativeText=sbActive?
-                VIMLocalized(@"session.driver-mode.confirm-custom-stopped-sb", @"Turns off UEFI Secure Boot. Start Windows and run Setup.exe from Guest Tools to enable Test Mode drivers (shows a desktop watermark)."):
-                VIMLocalized(@"session.driver-mode.confirm-custom-stopped", @"Start Windows and run Setup.exe from Guest Tools to enable Test Mode drivers (shows a desktop watermark).");
+                VIMLocalized(@"session.driver-mode.confirm-custom-stopped-sb", @"Turns off UEFI Secure Boot. After starting Windows, open Actions → Install Guest Tools… and run Setup.exe to switch drivers (shows a desktop watermark)."):
+                VIMLocalized(@"session.driver-mode.confirm-custom-stopped", @"After starting Windows, open Actions → Install Guest Tools… and run Setup.exe to enable High Performance (Test Mode) drivers (shows a desktop watermark).");
         }
     } else {
-        alert.messageText=VIMLocalized(@"session.driver-mode.confirm-signed-title", @"Switch to Microsoft-signed drivers?");
+        alert.messageText=VIMLocalized(@"session.driver-mode.confirm-signed-title", @"Switch to Standard (Microsoft-Signed)?");
         alert.informativeText=running?
-            VIMLocalized(@"session.driver-mode.confirm-signed-running", @"Windows 11 will install Microsoft-signed drivers and restart. Standard Win32 apps keep hardware DirectX 9, OpenGL, and Vulkan via hybrid user-mode drivers, while strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12. Heavy DirectX 11 games may run slightly slower than in Test Mode."):
-            VIMLocalized(@"session.driver-mode.confirm-signed-stopped", @"Start Windows 11 and run Setup.exe from Guest Tools to apply Microsoft-signed drivers. Standard Win32 apps keep hardware DirectX 9, OpenGL, and Vulkan via hybrid user-mode drivers, while strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12. Heavy DirectX 11 games may run slightly slower than in Test Mode.");
+            VIMLocalized(@"session.driver-mode.confirm-signed-running", @"Windows 11 will install Microsoft-signed drivers, turn off Test Mode (removing the watermark), and restart. Standard apps keep hardware DirectX, OpenGL, and Vulkan; heavy DirectX 11 games may run slightly slower."):
+            VIMLocalized(@"session.driver-mode.confirm-signed-stopped", @"After starting Windows 11, open Actions → Install Guest Tools… and run Setup.exe to install Microsoft-signed drivers and turn off Test Mode. Standard apps keep hardware DirectX, OpenGL, and Vulkan; heavy DirectX 11 games may run slightly slower.");
     }
     [alert addButtonWithTitle:running?
         VIMLocalized(@"session.driver-mode.switch-and-restart", @"Switch & Restart"):
@@ -10294,7 +10453,6 @@ static void VIMResolveBundledTrackVersions(NSDictionary * _Nullable bundled,
 - (void)windowDidDeminiaturize:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self updateVMActivity]; }
 - (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self.displayView refreshNativeCursor];[self updateVMActivity]; }
 - (void)windowDidResize:(NSNotification *)notification {
-    if(self.suppressBannerResize)return;
     if(self.machine.windowsGuest&&self.window.inLiveResize)return;
     self.preservingPersistedAutoFitTarget=NO;
     [self scheduleResize];

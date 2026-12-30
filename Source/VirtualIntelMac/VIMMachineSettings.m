@@ -1216,25 +1216,28 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                     }
                     NSPopUpButton *driverPopup=[NSPopUpButton new];
                     driverPopup.accessibilityLabel=VIMLocalized(@"settings.driver-mode.label", @"Driver Mode");
-                    driverPopup.toolTip=VIMLocalized(@"settings.driver-mode.tooltip", @"Microsoft-Signed mode supports UEFI Secure Boot on 64-bit Windows 11 with Microsoft-signed DirectX 10–12 drivers and hybrid user-mode DirectX 9, OpenGL, and Vulkan drivers for standard Win32 apps (strictly sandboxed or UWP apps use Microsoft-signed DirectX 10–12 only). Test Mode (Custom) offers faster DirectX 11 performance for heavy games with a Windows Test Mode watermark.");
-                    [driverPopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.signed", @"Microsoft-Signed")];
+                    driverPopup.toolTip=VIMLocalized(@"settings.driver-mode.tooltip", @"Standard (Microsoft-Signed) supports UEFI Secure Boot with no watermark and hardware DirectX, OpenGL, and Vulkan for standard apps (strictly signed or Microsoft Store apps use Microsoft-signed DirectX only). High Performance (Test Mode) can run heavy DirectX 11 games faster, with a Windows Test Mode watermark.");
+                    [driverPopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.signed", @"Standard (Microsoft-Signed)")];
                     driverPopup.lastItem.representedObject=@"signed";
-                    [driverPopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.custom", @"Test Mode (Custom)")];
+                    [driverPopup addItemWithTitle:VIMLocalized(@"settings.driver-mode.custom", @"High Performance (Test Mode)")];
                     driverPopup.lastItem.representedObject=@"custom";
                     for(NSMenuItem *item in driverPopup.itemArray)if([item.representedObject isEqual:activeTrack])[driverPopup selectItem:item];
-                    driverPopup.enabled=![gtInfo[@"InstallerRunning"] boolValue];
+                    driverPopup.enabled=![gtInfo[@"InstallerRunning"] boolValue]&&![gtInfo[@"DriverSwitchInFlight"] boolValue];
                     driverPopup.target=self;driverPopup.action=@selector(windowsDriverTrackChanged:);
-                    if([activeTrack isEqual:@"custom"]) {
-                        NSTextField *testWarn=VIMText(VIMLocalized(@"settings.driver-mode.test-mode-warning", @"Windows Test Mode enabled (shows a desktop watermark)."),NO);
-                        testWarn.font=[NSFont systemFontOfSize:11];
-                        testWarn.textColor=NSColor.systemOrangeColor;
-                        [testWarn.widthAnchor constraintEqualToConstant:310].active=YES;
-                        NSStackView *drvCol=VIMColumn(@[driverPopup,testWarn]);
-                        drvCol.spacing=3;
-                        [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.driver-mode.title", @"Driver Mode:")],drvCol]];
-                    } else {
-                        [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.driver-mode.title", @"Driver Mode:")],driverPopup]];
-                    }
+                    BOOL gtInstalled=[gtInfo[@"Installed"] boolValue];
+                    BOOL pendingSwitch=(![gtInfo[@"Running"] boolValue]&&gtInstalled&&gtTrack!=nil&&![activeTrack isEqualToString:gtTrack]);
+                    NSString *drvHintText=pendingSwitch
+                        ?VIMLocalized(@"settings.driver-mode.pending-switch", @"Start Windows and run Setup.exe from Guest Tools to finish switching.")
+                        :([activeTrack isEqual:@"custom"]
+                            ?VIMLocalized(@"settings.driver-mode.test-mode-warning", @"Faster heavy DirectX 11 games. Shows a Test Mode watermark; Secure Boot is off.")
+                            :VIMLocalized(@"settings.driver-mode.hint-signed", @"No watermark. Supports UEFI Secure Boot and hardware 3D."));
+                    NSTextField *drvHint=VIMText(drvHintText,NO);
+                    drvHint.font=[NSFont systemFontOfSize:11];
+                    drvHint.textColor=(pendingSwitch||[activeTrack isEqual:@"custom"])?NSColor.systemOrangeColor:NSColor.secondaryLabelColor;
+                    [drvHint.widthAnchor constraintEqualToConstant:310].active=YES;
+                    NSStackView *drvCol=VIMColumn(@[driverPopup,drvHint]);
+                    drvCol.spacing=3;
+                    [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.driver-mode.title", @"Driver Mode:")],drvCol]];
                 }
             }
         }
@@ -1667,9 +1670,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             sbCheck.enabled=!busy&&(sbEnabled||canEnableSB);
             self.fields[@"SecureBootEnabled"]=sbCheck;
             NSString *sbHintText=[effectiveTrack isEqual:@"custom"]?
-                VIMLocalized(@"settings.security.secure-boot.unavailable-test-mode", @"Unavailable in Test Mode."):
+                VIMLocalized(@"settings.security.secure-boot.unavailable-test-mode", @"Unavailable in Test Mode. Switch Driver Mode to Standard in Graphics settings."):
                 ((!canEnableSB&&!sbEnabled)?
-                    VIMLocalized(@"settings.security.secure-boot.requires-signed-drivers", @"Switch Driver Mode to Microsoft-Signed and restart Windows before enabling Secure Boot."):
+                    VIMLocalized(@"settings.security.secure-boot.requires-signed-drivers", @"Start Windows and install Standard (Microsoft-Signed) drivers from Guest Tools before enabling Secure Boot."):
                     (running?
                         VIMLocalized(@"settings.security.secure-boot.stop-to-change", @"Shut down to change Secure Boot."):
                         VIMLocalized(@"settings.security.tpm-bundle-note", @"Applies on next start.")));
@@ -3119,7 +3122,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if(wantEnable) {
         NSDictionary<NSString *,id> *gtInfo=[VIMSession guestToolsStatusForMachine:self.machine]?:@{};
         if(!VIMWindowsCanEnableSecureBootForGuestToolsStatus(self.machine.guest,self.machine.editableConfiguration,gtInfo)) {
-            self.feedback.stringValue=VIMLocalized(@"settings.security.secure-boot.requires-signed-drivers", @"Switch Driver Mode to Microsoft-Signed and restart Windows before enabling Secure Boot.");
+            self.feedback.stringValue=VIMLocalized(@"settings.security.secure-boot.requires-signed-drivers", @"Start Windows and install Standard (Microsoft-Signed) drivers from Guest Tools before enabling Secure Boot.");
             [self render];
             return;
         }
