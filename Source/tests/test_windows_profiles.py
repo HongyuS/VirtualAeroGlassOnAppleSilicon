@@ -3044,7 +3044,31 @@ int main(int argc, const char *argv[]) {
             if name.startswith(("Select compatible Xcode", "Install Homebrew", "Build host ")):
                 self.assertIn("cache-hit != 'true'", str(st.get("if", "")))
 
-        # 5. Parallel unittest runner includes all 15 host suites and every file exists.
+        # 4b. Signed driver staging & caching wired across PR, release, and cache-warmer workflows.
+        for wf_name, iso_steps in (
+            ("pr-build.yml", pr_doc["jobs"]["macos-pr-test-build"]["steps"]),
+            ("build-release.yml", rel_doc["jobs"]["macos-app-and-iso"]["steps"]),
+        ):
+            _, sck = step_by_id(iso_steps, "signed-cache-keys")
+            self.assertIn("Source/scripts/ci-cache-keys.py", sck["run"])
+            _, scache = step_by_id(iso_steps, "signed-drivers-cache")
+            self.assertEqual(scache["with"]["key"], "${{ steps.signed-cache-keys.outputs.signed_drivers_key }}")
+            _, sfetch = step_by_name_prefix(iso_steps, "Fetch or verify Microsoft-signed Windows 11 drivers")
+            self.assertIn("Source/scripts/fetch-signed-drivers.py --verify-only", sfetch["run"])
+            self.assertIn("Source/scripts/fetch-signed-drivers.py", sfetch["run"])
+            _, iso_step = step_by_name_prefix(iso_steps, "Build VirtualAeroGlassTools.iso")
+            self.assertIn("--drivers-signed-x64 Source/Build/Signed-Drivers/wddm-signed-x64", iso_step["run"])
+            self.assertIn("--drivers-viofs-signed-x64 Source/Build/Signed-Drivers/viofs-signed-x64", iso_step["run"])
+
+        warm_macos_steps = warm_doc["jobs"]["warm-macos-caches"]["steps"]
+        _, warm_scache = step_by_id(warm_macos_steps, "signed-drivers-cache")
+        self.assertEqual(warm_scache["with"]["key"], "${{ steps.cache-keys.outputs.signed_drivers_key }}")
+        _, warm_sfetch = step_by_name_prefix(warm_macos_steps, "Fetch Microsoft-signed Windows 11 drivers")
+        self.assertIn("cache-hit != 'true'", str(warm_sfetch.get("if", "")))
+        self.assertIn("Source/scripts/fetch-signed-drivers.py", warm_sfetch["run"])
+        self.assertIn("Source/scripts/fetch-signed-drivers.py", warm_on["push"]["paths"])
+
+        # 5. Parallel unittest runner includes all 17 host suites and every file exists.
         runner_path = REPO_ROOT / "Source/scripts/run-host-unit-tests.py"
         spec_r = importlib.util.spec_from_file_location("run_host_unit_tests", runner_path)
         assert spec_r and spec_r.loader
@@ -3052,6 +3076,8 @@ int main(int argc, const char *argv[]) {
         spec_r.loader.exec_module(runner_mod)
         expected_suites = {
             "Source/tests/test_win_guest_tools_installer.py",
+            "Source/tests/test_fetch_signed_drivers.py",
+            "Source/tests/test_graphics_settings_ui.py",
             "Source/tests/test_win7_driver_signing.py",
             "Source/tests/test_win7_pe_imports.py",
             "Source/tests/test_win7_kernel_stack_audit.py",
@@ -3087,6 +3113,7 @@ int main(int argc, const char *argv[]) {
             shutil.copytree(REPO_ROOT / "Source/vendor/usbredir", root / "Source/vendor/usbredir")
             shutil.copy2(REPO_ROOT / "Source/scripts/build-host-runtime.py", root / "Source/scripts/build-host-runtime.py")
             shutil.copy2(REPO_ROOT / "Source/scripts/prepare-zydis.py", root / "Source/scripts/prepare-zydis.py")
+            shutil.copy2(REPO_ROOT / "Source/scripts/fetch-signed-drivers.py", root / "Source/scripts/fetch-signed-drivers.py")
             for usb_script in (
                 "build-universal-dependencies.py",
                 "deployment_target.py",
@@ -3103,6 +3130,7 @@ int main(int argc, const char *argv[]) {
             self.assertTrue(base_keys["gpu_key"].startswith("xcode-27-gpu-v2-"))
             self.assertTrue(base_keys["vtpm_key"].startswith("xcode-27-vtpm-v2-"))
             self.assertTrue(base_keys["usb_key"].startswith("xcode-27-usb-v1-"))
+            self.assertTrue(base_keys["signed_drivers_key"].startswith("signed-drivers-v1-"))
             self.assertEqual(base_keys["win_wdk_key"], "windows-2022-wdk-22621-km-x86-kmdf19-v2")
             self.assertEqual(base_keys["win_winfsp_key"], "windows-2022-winfsp-2.2.26323")
             self.assertEqual(base_keys["win_yy_thunks_key"], "windows-2022-yy-thunks-v1.2.3")

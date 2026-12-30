@@ -2,6 +2,7 @@
 """Fail closed on incomplete runtime packaging or inconsistent host signing."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -153,6 +154,11 @@ REQUIRED_USB_LICENSES = (
     'usbredir-LGPL-2.1.txt',
     'QEMU-GPL-2.0.txt',
     'THIRD_PARTY_NOTICES.md',
+)
+REQUIRED_DRIVER_LICENSES = (
+    'viogpu-wddm-LICENSE.txt',
+    'virtio-win-LICENSE.txt',
+    'Mesa-LICENSE.txt',
 )
 
 
@@ -348,6 +354,33 @@ def verify_usb_runtime(app: Path, runtime: Path, *, require_helper: bool = False
             raise RuntimeError('Bundle omits USB helper binary but retains SMPrivilegedExecutables or VIMUSBHelperSourceHash')
 
 
+def verify_driver_licenses_and_guest_tools(app: Path, runtime: Path) -> None:
+    """Verify bundled driver redistribution licenses and schema v2 signed-track metadata."""
+    licenses_dir = app / 'Contents/Resources/Licenses'
+    for name in REQUIRED_DRIVER_LICENSES:
+        notice = licenses_dir / name
+        if not notice.is_file() or not notice.stat().st_size:
+            raise RuntimeError(f'Missing required driver redistribution license in bundle: {notice}')
+
+    vjson_path = runtime / 'GuestToolsVersion.json'
+    if vjson_path.is_file():
+        meta = json.loads(vjson_path.read_text(encoding='utf-8'))
+        schema_ver = meta.get('schema_version', 0)
+        if not isinstance(schema_ver, int) or schema_ver < 2:
+            raise RuntimeError(
+                f'Bundled GuestToolsVersion.json has unexpected schema_version={schema_ver!r} (expected >= 2)'
+            )
+        tracks = meta.get('tracks')
+        signed = tracks.get('signed') if isinstance(tracks, dict) else None
+        signed_gpu = (signed.get('drivers') or {}).get('modern_x64') if isinstance(signed, dict) else None
+        signed_viofs = (signed.get('viofs') or {}).get('modern_x64') if isinstance(signed, dict) else None
+        if not signed_gpu or not signed_viofs:
+            raise RuntimeError(
+                'Bundled GuestToolsVersion.json is missing Microsoft-signed Windows 11 track entries '
+                f'(tracks.signed.drivers.modern_x64={signed_gpu!r}, tracks.signed.viofs.modern_x64={signed_viofs!r})'
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, required=True)
@@ -391,6 +424,7 @@ def main():
         verify_usb_runtime(app, runtime,
                            require_helper=(args.usb_helper == 'require'),
                            forbid_helper=(args.usb_helper == 'skip'))
+        verify_driver_licenses_and_guest_tools(app, runtime)
         for path in app.rglob('*'):
             if path.is_file() and path.suffix.lower() in ('.p12', '.pfx', '.keychain', '.keychain-db'):
                 raise RuntimeError('Private credential file in app: ' + path.name)

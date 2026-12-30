@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -458,6 +459,8 @@ class Packaging(TemporaryTest):
         self.archive = archive_fixture(self.source)
         for name in ("qemu-system-x86_64", "qemu-img"):
             write(self.qemu / name)
+        for name in ("viogpu-wddm-LICENSE.txt", "virtio-win-LICENSE.txt", "Mesa-LICENSE.txt"):
+            write(self.source / "vendor/licenses" / name, f"{name} stub\n".encode("ascii"))
 
     def run_packager(self, cert, embed, *, usb_helper_mode="auto", seed_stale_helper=False):
         gpu = self.build / "GPU-arm64"
@@ -507,11 +510,14 @@ class Packaging(TemporaryTest):
                 calls.helper.assert_not_called()
             self.assertIn(mock.call(signing.codesign_flags(cert) + [str(self.app)], check=True), run.call_args_list)
 
-    def assert_licenses(self, libusb):
+    def assert_licenses(self, libusb, *, expect_driver_licenses=True):
         self.assertEqual((self.licenses / "libusb-LGPL-2.1.txt").read_bytes(), libusb)
         self.assertEqual((self.licenses / "usbredir-LGPL-2.1.txt").read_bytes(), b"usbredir license")
         self.assertEqual((self.licenses / "QEMU-GPL-2.0.txt").read_bytes(), b"QEMU GPLv2 license")
         self.assertEqual((self.licenses / "THIRD_PARTY_NOTICES.md").read_bytes(), b"# Third-Party Notices\n")
+        if expect_driver_licenses:
+            for name in ("viogpu-wddm-LICENSE.txt", "virtio-win-LICENSE.txt", "Mesa-LICENSE.txt"):
+                self.assertEqual((self.licenses / name).read_bytes(), f"{name} stub\n".encode("ascii"))
 
     def test_stale_complete_prefix_rebuilt_before_signing_helper(self):
         outputs(self.deps)
@@ -569,7 +575,7 @@ class Packaging(TemporaryTest):
                 fake_pkg.bundle_sdl3_if_needed.assert_called_once()
                 fake_pkg.verify_portability.assert_called()
                 fake_pkg.smoke_check_runtime.assert_called_once_with(self.app)
-                self.assert_licenses(b"installed license")
+                self.assert_licenses(b"installed license", expect_driver_licenses=False)
 
     def test_helper_embeds_reciprocal_trust_and_hashes_client_requirement(self):
         app_plist = write(self.app / "Contents/Info.plist", plistlib.dumps({"CFBundleIdentifier": APP_ID}))
@@ -879,7 +885,8 @@ class BuildIntegration(unittest.TestCase):
                   mock.patch.object(sys, "argv", argv),
                   mock.patch.object(verifier, "run", side_effect=fake_run),
                   mock.patch.object(verifier.subprocess, "run", side_effect=fake_subproc),
-                  mock.patch.object(verifier, "verify_usb_runtime")):
+                  mock.patch.object(verifier, "verify_usb_runtime"),
+                  mock.patch.object(verifier, "verify_driver_licenses_and_guest_tools")):
                 verifier.main()
 
             for expected_bin in ("virgl_render_server", "swtpm", verifier.USB_HELPER_LABEL):
@@ -895,8 +902,31 @@ class BuildIntegration(unittest.TestCase):
                   mock.patch.object(verifier, "run", side_effect=fake_run),
                   mock.patch.object(verifier.subprocess, "run", side_effect=bad_swtpm_ent),
                   mock.patch.object(verifier, "verify_usb_runtime"),
+                  mock.patch.object(verifier, "verify_driver_licenses_and_guest_tools"),
                   self.assertRaisesRegex(RuntimeError, "swtpm")):
                 verifier.main()
+
+            # Driver licenses and schema v2 tracks.signed metadata must be enforced.
+            for name in verifier.REQUIRED_DRIVER_LICENSES:
+                write(app / "Contents/Resources/Licenses" / name, b"driver license")
+            vjson = runtime / "GuestToolsVersion.json"
+            vjson.write_text(json.dumps({
+                "schema_version": 2,
+                "tracks": {
+                    "signed": {
+                        "drivers": {"modern_x64": "100.6.101.58000"},
+                        "viofs": {"modern_x64": "100.103.104.30200"},
+                    }
+                },
+            }), encoding="utf-8")
+            verifier.verify_driver_licenses_and_guest_tools(app, runtime)
+            vjson.write_text(json.dumps({"schema_version": 2, "tracks": {"custom": {}}}), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Microsoft-signed Windows 11 track"):
+                verifier.verify_driver_licenses_and_guest_tools(app, runtime)
+            vjson.unlink()
+            (app / "Contents/Resources/Licenses/Mesa-LICENSE.txt").unlink()
+            with self.assertRaisesRegex(RuntimeError, "driver redistribution license"):
+                verifier.verify_driver_licenses_and_guest_tools(app, runtime)
 
         # Legacy VIM branch must omit USB helper from hosts when --usb-helper skip is passed.
         src_text = (SCRIPTS / "verify-release-build.py").read_text(encoding="utf-8")

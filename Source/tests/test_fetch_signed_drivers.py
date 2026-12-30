@@ -445,6 +445,19 @@ class FetchSignedDriversTests(unittest.TestCase):
         self.assertIn('wddm-signed-x64 v100.6.101.58000', proc.stdout)
         self.assertIn('viofs-signed-x64 v100.103.104.30200', proc.stdout)
 
+        # Also verify under bare macOS system PATH (/usr/bin:/bin -> LibreSSL 3.3.6).
+        if sys.platform == 'darwin' and Path('/usr/bin/openssl').is_file():
+            bare_env = {'PATH': '/usr/bin:/bin'}
+            proc_bare = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / 'fetch-signed-drivers.py'), '--verify-only'],
+                capture_output=True,
+                text=True,
+                env=bare_env,
+            )
+            self.assertEqual(proc_bare.returncode, 0, msg=proc_bare.stderr + proc_bare.stdout)
+            self.assertIn('wddm-signed-x64 v100.6.101.58000', proc_bare.stdout)
+            self.assertIn('viofs-signed-x64 v100.103.104.30200', proc_bare.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

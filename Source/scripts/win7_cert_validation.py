@@ -1094,6 +1094,84 @@ def _verify_whcp_pkcs7_and_timestamp(
                 )
 
 
+def _verify_cert_signature_by_issuer(
+    leaf: X509Certificate,
+    issuer: X509Certificate,
+    cat_path: Path,
+) -> None:
+    """Cryptographically verify leaf.tbsCertificate signature using issuer's public key.
+
+    Uses `openssl x509 -pubkey` + `openssl dgst -verify` so verification works
+    identically on macOS LibreSSL 3.3.6 (`/usr/bin/openssl`, which lacks
+    `-partial_chain` and `-no_check_time`) as well as OpenSSL 1.1/3.x/4.x.
+    """
+    sig_digest_map = {
+        '1.2.840.113549.1.1.11': 'sha256',  # sha256WithRSAEncryption
+        '1.2.840.113549.1.1.12': 'sha384',  # sha384WithRSAEncryption
+        '1.2.840.113549.1.1.13': 'sha512',  # sha512WithRSAEncryption
+        '1.2.840.10045.4.3.2': 'sha256',    # ecdsa-with-SHA256
+        '1.2.840.10045.4.3.3': 'sha384',    # ecdsa-with-SHA384
+        '1.2.840.10045.4.3.4': 'sha512',    # ecdsa-with-SHA512
+    }
+    digest_flag = sig_digest_map.get(leaf.signature_alg_oid)
+    if not digest_flag:
+        raise CertValidationError(
+            f'WHCP catalog {cat_path} leaf certificate uses unsupported signature algorithm '
+            f'{leaf.signature_alg_name!r} ({leaf.signature_alg_oid})'
+        )
+
+    outer = _parse_tlv(leaf.raw_der, 0)
+    top = _iter_children(leaf.raw_der, outer)
+    if len(top) < 3 or top[0].tag != 0x30 or top[2].tag != 0x03:
+        raise CertValidationError(f'WHCP catalog {cat_path} malformed leaf X.509 certificate')
+    tbs_der = top[0].raw(leaf.raw_der)
+    sig_bits = top[2].content(leaf.raw_der)
+    if len(sig_bits) < 2 or sig_bits[0] != 0:
+        raise CertValidationError(f'WHCP catalog {cat_path} malformed leaf X.509 signatureValue')
+    sig_bytes = sig_bits[1:]
+
+    openssl = shutil.which('openssl')
+    if not openssl:
+        raise CertValidationError(
+            f'openssl CLI is required for WHCP chain verification of {cat_path}'
+        )
+    with tempfile.TemporaryDirectory(prefix='vag-whcp-verify-') as tmp:
+        td = Path(tmp)
+        inter_pem = td / 'inter.pem'
+        pub_pem = td / 'inter_pub.pem'
+        tbs_file = td / 'leaf_tbs.der'
+        sig_file = td / 'leaf_sig.bin'
+        inter_pem.write_text(issuer.pem, encoding='ascii')
+        pub_res = subprocess.run(
+            [openssl, 'x509', '-in', str(inter_pem), '-pubkey', '-noout'],
+            capture_output=True,
+            check=False,
+        )
+        if pub_res.returncode != 0 or not pub_res.stdout:
+            raise CertValidationError(
+                f'Failed to extract pinned WHCP intermediate CA public key for {cat_path}: '
+                f'{pub_res.stderr.decode("utf-8", errors="replace").strip()}'
+            )
+        pub_pem.write_bytes(pub_res.stdout)
+        tbs_file.write_bytes(tbs_der)
+        sig_file.write_bytes(sig_bytes)
+        res = subprocess.run(
+            [
+                openssl, 'dgst', f'-{digest_flag}',
+                '-verify', str(pub_pem),
+                '-signature', str(sig_file),
+                str(tbs_file),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise CertValidationError(
+                f'WHCP cryptographic chain check failed for {cat_path}: {detail}'
+            )
+
+
 def validate_microsoft_whcp_catalog_file(
     cat_path: Path,
     *,
@@ -1187,28 +1265,7 @@ def validate_microsoft_whcp_catalog_file(
         )
 
     if verify_chain_crypto:
-        openssl = shutil.which('openssl')
-        if not openssl:
-            raise CertValidationError(
-                f'openssl CLI is required for WHCP chain verification of {cat_path}'
-            )
-        with tempfile.TemporaryDirectory(prefix='vag-whcp-verify-') as tmp:
-            td = Path(tmp)
-            inter_pem = td / 'inter.pem'
-            leaf_pem = td / 'leaf.pem'
-            inter_pem.write_text(inter.pem, encoding='ascii')
-            leaf_pem.write_text(leaf.pem, encoding='ascii')
-            cmd = [
-                openssl, 'verify', '-purpose', 'any',
-                '-no_check_time', '-partial_chain',
-                '-CAfile', str(inter_pem), str(leaf_pem),
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                detail = (res.stderr or res.stdout).strip()
-                raise CertValidationError(
-                    f'WHCP cryptographic chain check failed for {cat_path}: {detail}'
-                )
+        _verify_cert_signature_by_issuer(leaf, inter, cat_path)
 
     _verify_whcp_pkcs7_and_timestamp(
         data,
