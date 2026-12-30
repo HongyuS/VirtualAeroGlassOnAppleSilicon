@@ -6,7 +6,7 @@ Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native
   <a href="https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Aero Glass"></a>
 </p>
 
-Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBuddy, Parallels Desktop, Microsoft, or Apple. Contributions are welcome!
+Virtual Aero Glass is a community fork and is not affiliated with or endorsed by UTM / Turing Software, LLC, Red Hat, Inc., VirtualBuddy, Parallels Desktop, Microsoft, or Apple. Contributions are welcome!
 
 ## Related Apple Silicon Project
 
@@ -125,11 +125,11 @@ Virtual Aero Glass is licensed under the [MIT License](LICENSE). It builds on up
 - [KosmicKrisp](https://github.com/LunarG/KosmicKrisp) (LunarG Vulkan SDK `1.4.370.0`, MIT, [`Mesa-LICENSE.txt`](Source/vendor/licenses/Mesa-LICENSE.txt)) provides native macOS Metal Vulkan 1.4 (`libvulkan_kosmickrisp.dylib`) for host Venus without MoltenVK.
 - [Khronos Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) & [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) (`1.4.370.0`, Apache-2.0) provide the guest `vulkan-1.dll` loader bundled in `VirtualAeroGlassTools.iso`.
 - [d3dmetal-native](https://github.com/utmapp/d3dmetal-native) (MIT, Copyright Turing Software LLC / UTM) provides the open-source pure-`arm64` bridge shim (`libd3dmetal-native.dylib`) for the optional Apple D3DMetal backend.
-- [viogpu-wddm](https://github.com/utmapp/viogpu-wddm) (BSD-2-Clause / BSD-3-Clause, Red Hat / Turing Software LLC, including Microsoft WHCP-signed `v0.6` Windows 11 binaries) and [Mesa](https://github.com/utmapp/mesa) (`neptune` / `triton` / `venus` / `OpenGLOn12` / `zink` / `softpipe`, MIT) power the multi-OS Windows WDDM, Vulkan 1.4, and tiered OpenGL drivers.
+- [viogpu-wddm](https://github.com/utmapp/viogpu-wddm) (BSD-2-Clause, Red Hat, Inc. and contributors; unmodified Microsoft WHCP-signed `v0.6` Windows 11 binaries published and EV-signed by **Turing Software, LLC / UTM**) and [Mesa](https://github.com/utmapp/mesa) (`neptune` / `triton` / `venus` / `OpenGLOn12` / `zink` / `softpipe`, MIT) power the multi-OS Windows WDDM, Vulkan 1.4, and tiered OpenGL drivers.
 - [swtpm](https://github.com/stefanberger/swtpm) (`v0.10.2`, BSD-3-Clause) and [libtpms](https://github.com/stefanberger/libtpms) (`v0.10.3`, BSD-3-Clause) provide local out-of-process vTPM 2.0 emulation for Windows 11.
 - [ANGLE](https://chromium.googlesource.com/angle/angle) (BSD-3-Clause) and [libepoxy](https://github.com/anholt/libepoxy) (MIT, [utmapp forks](https://github.com/utmapp)) provide host OpenGL ES / EGL interop for `virglrenderer`.
-- [EDK II](https://github.com/tianocore/edk2) (BSD-2-Clause-Patent) provides UEFI OVMF firmware alongside SeaBIOS.
+- [EDK II](https://github.com/tianocore/edk2) (BSD-2-Clause-Patent) provides UEFI OVMF firmware alongside SeaBIOS and the 2011 Microsoft UEFI Secure Boot CA certificates (`OvmfPkg/EnrollDefaultKeys/AuthData.c`), paired with Microsoft's public 2023 UEFI Secure Boot CA certificates ([microsoft/secureboot_objects](https://github.com/microsoft/secureboot_objects)).
 - [UTM](https://github.com/utmapp/UTM) provides references for VirtIO-GPU/DXMT/D3DMetal graphics, networking, and USB integration on macOS.
 - [libusb](https://libusb.info) (LGPL-2.1) and [usbredir](https://www.spice-space.org/usbredir.html) (LGPL-2.1) provide USB capture and redirection.
 - [YY-Thunks](https://github.com/Chuyu-Team/YY-Thunks) (`v1.2.3`, MIT) provides Windows XP / Vista / 7 ABI thunks for statically linked guest tools.
-- **WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos** ([github.com/winfsp/winfsp](https://github.com/winfsp/winfsp), GPLv3 + [WinFsp FLOSS License Exception](https://github.com/winfsp/winfsp/blob/master/License.txt)): redistributed as the unmodified official signed MSI inside `VirtualAeroGlassTools.iso` alongside BSD-3-Clause `viofs.sys` and `virtiofs.exe` ([virtio-win/kvm-guest-drivers-windows](https://github.com/virtio-win/kvm-guest-drivers-windows)).
+- **WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos** ([github.com/winfsp/winfsp](https://github.com/winfsp/winfsp), GPLv3 + [WinFsp FLOSS License Exception](https://github.com/winfsp/winfsp/blob/master/License.txt)): redistributed as the unmodified official signed MSI inside `VirtualAeroGlassTools.iso` alongside BSD-3-Clause `viofs.sys` and `virtiofs.exe` ([virtio-win/kvm-guest-drivers-windows](https://github.com/virtio-win/kvm-guest-drivers-windows), including unmodified Microsoft WHQL-signed `virtio-win` `0.1.302-1` binaries published by **Red Hat, Inc.**).

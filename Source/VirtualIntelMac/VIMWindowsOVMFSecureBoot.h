@@ -2,10 +2,14 @@
 // Host-side OVMF Authenticated Variable Store (OVMF_VARS.fd) reader & Microsoft
 // UEFI Secure Boot key enrollment / SecureBootEnable toggle helper.
 //
-// Embedded Microsoft KEK / UEFI CA / Windows Production PCA X.509 DER certificates
-// are derived from EDK2 OvmfPkg/EnrollDefaultKeys/AuthData.c:
-//   Copyright (C) 2014-2019, Red Hat, Inc.
-//   SPDX-License-Identifier: BSD-2-Clause-Patent
+// Embedded Microsoft UEFI Secure Boot public X.509 DER CA certificates:
+// - 2011 KEK, Windows Production PCA, and Microsoft UEFI CA certificates
+//   derived from TianoCore EDK II OvmfPkg/EnrollDefaultKeys/AuthData.c:
+//     Copyright (C) 2014-2019, Red Hat, Inc.
+//     SPDX-License-Identifier: BSD-2-Clause-Patent
+// - 2023 KEK, Microsoft UEFI CA, Option ROM UEFI CA, and Windows UEFI CA
+//   public certificates published by Microsoft Corporation:
+//     https://github.com/microsoft/secureboot_objects
 
 #import <Foundation/Foundation.h>
 #include <stdint.h>

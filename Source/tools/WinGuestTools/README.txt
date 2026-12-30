@@ -56,6 +56,8 @@ Installation logs:
 Third-Party Notices & Attributions
 ----------------------------------
 Full license texts for redistributed open-source drivers are included in LICENSES\.
+Virtual Aero Glass is not affiliated with or endorsed by Red Hat, Inc.,
+Turing Software, LLC, UTM, Microsoft Corporation, or Apple Inc.
 
 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
   https://github.com/winfsp/winfsp
@@ -64,11 +66,21 @@ WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
   Exception.
 
 VirtIO-GPU WDDM 3D Driver (viogpu3d.sys, vgpusrv.exe, viogpuap.exe)
-  utmapp/viogpu-wddm (BSD-2-Clause; see LICENSES\viogpu-wddm-LICENSE.txt).
+  utmapp/viogpu-wddm (BSD-2-Clause; Copyright Red Hat, Inc. and contributors;
+  see LICENSES\viogpu-wddm-LICENSE.txt). The unmodified Microsoft WHCP-signed
+  Windows 11 x64 driver package (drivers\wddm-signed-x64, v100.6.101.58000) is
+  redistributed from the official utmapp/viogpu-wddm v0.6 release published and
+  EV-signed by Turing Software, LLC (UTM).
 
-Mesa Neptune / Triton / Venus User-Mode Drivers (neptune_umd*.dll, vulkan_virtio*.dll)
-  utmapp/mesa (MIT License; see LICENSES\Mesa-LICENSE.txt).
+Mesa Neptune / Triton / Venus User-Mode Drivers (neptune_umd*.dll, vulkan_virtio*.dll, libgallium_wgl*.dll)
+  utmapp/mesa (MIT License; see LICENSES\Mesa-LICENSE.txt). Windows 10/11
+  OpenGLOn12 packages stage unmodified Microsoft-signed Windows SDK dxil.dll
+  with Microsoft's original Authenticode signature intact.
 
 VirtIO-FS Guest Driver & Service (viofs.sys, virtiofs.exe)
-  virtio-win/kvm-guest-drivers-windows (BSD-3-Clause; see LICENSES\virtio-win-LICENSE.txt).
+  virtio-win/kvm-guest-drivers-windows (BSD-3-Clause; Copyright Red Hat, Inc.
+  and contributors; see LICENSES\virtio-win-LICENSE.txt). The unmodified
+  Microsoft WHQL-signed Windows 11 x64 driver (drivers\viofs-signed-x64,
+  v100.103.104.30200) is redistributed from Fedora virtio-win 0.1.302-1
+  published by Red Hat, Inc.
 

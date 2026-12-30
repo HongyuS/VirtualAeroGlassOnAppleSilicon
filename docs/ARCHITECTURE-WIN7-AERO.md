@@ -50,11 +50,11 @@ macOS Host (pure arm64, zero Rosetta 2)
 On 64-bit Windows 11 (`build >= 22000`), `VirtualAeroGlassTools.iso` ships both **Standard (Microsoft-Signed)** (`signed` track, default for new VMs) and **High Performance (Test Mode)** (`custom` track), switchable without reinstalling Windows:
 
 1. **Unmodified WHCP Kernel Drivers & Catalog Integrity**:
-   - Graphics: Microsoft WHCP-signed `viogpu3d.sys` + `neptune_umd{,_x86}.dll` (`100.6.101.58000`, pinned from `utmapp/viogpu-wddm v0.6` in `Source/vendor/upstream-sources.json`).
-   - Shared Folders: Microsoft WHQL-signed `viofs.sys` (`100.103.104.30200`, pinned from `virtio-win 0.1.302`).
+   - Graphics: unmodified Microsoft WHCP-signed `viogpu3d.sys` + `neptune_umd{,_x86}.dll` (`100.6.101.58000`, published and EV-signed by Turing Software, LLC / UTM in `utmapp/viogpu-wddm v0.6`, BSD-2-Clause + MIT Mesa, pinned in `Source/vendor/upstream-sources.json`).
+   - Shared Folders: unmodified Microsoft WHQL-signed `viofs.sys` (`100.103.104.30200`, published by Red Hat, Inc. in Fedora `virtio-win 0.1.302-1`, BSD-3-Clause).
    - Every binary and `.cat` file is verified against pinned SHA-256 digests and Microsoft WHCP PKCS#7 chains (`win7_cert_validation.py --whcp`) before staging so Windows loads the drivers with `TestSigning=OFF` and UEFI Secure Boot active.
 2. **Host-Side UEFI Secure Boot (`OVMF_VARS.fd`) Enrollment**:
-   - `VIMWindowsOVMFSecureBoot.h` parses and updates the VM's persistent OVMF Authenticated Variable Store (`OVMF_VARS.fd`) directly on the host, enrolling Microsoft's standard UEFI Secure Boot keys (`PK`, `KEK`, and `db` entries for Windows Production PCA & Microsoft UEFI CA, derived from EDK II `OvmfPkg/EnrollDefaultKeys`) and toggling `SecureBootEnable` cleanly.
+   - `VIMWindowsOVMFSecureBoot.h` parses and updates the VM's persistent OVMF Authenticated Variable Store (`OVMF_VARS.fd`) directly on the host, enrolling Microsoft's standard 2011 and 2023 UEFI Secure Boot CA certificates (`PK`, `KEK`, and `db` entries derived from TianoCore EDK II `OvmfPkg/EnrollDefaultKeys/AuthData.c`, BSD-2-Clause-Patent, and Microsoft's public `secureboot_objects`) and toggling `SecureBootEnable` cleanly.
    - New Windows 11 64-bit VMs default to `signed` driver mode with Secure Boot enabled; switching to `custom` mode disables Secure Boot cleanly before enabling Test Mode, and switching back to `signed` verifies WHCP driver binding before re-enabling Secure Boot.
 3. **Hybrid User-Mode Graphics ICDs (`%ProgramFiles%\Virtual Aero Glass\umd\`)**:
    - To provide DirectX 8/9, Vulkan 1.4, and OpenGL on the Signed track **without** modifying WHCP `viogpu3d.sys` or `UserModeDriverName` DirectX 10/11/12 slots 1–3, `Setup.exe` / `InstallTools.bat` / `vag-agent.exe` stage Virtual Aero Glass's user-mode ICDs alongside the WHCP package for standard Win32 apps:

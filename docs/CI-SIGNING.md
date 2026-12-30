@@ -39,7 +39,7 @@ Every secret and variable in both workflows is **optional**. Fork maintainers an
 ## 2. Windows Driver Verification & Test-Signing Certificates
 
 ### Microsoft-Signed (WHCP) Windows 11 Track (No Secrets Required)
-On 64-bit Windows 11 (`build 22000+`), Virtual Aero Glass defaults to unmodified upstream Microsoft WHCP-signed kernel drivers (`viogpu3d.sys 100.6.101.58000` and `viofs.sys 100.103.104.30200`) so Windows runs with **UEFI Secure Boot enabled** and **Test Mode disabled** without requiring an organization EV certificate in CI.
+On 64-bit Windows 11 (`build 22000+`), Virtual Aero Glass defaults to unmodified upstream Microsoft-signed kernel drivers — `viogpu3d.sys 100.6.101.58000` (from `utmapp/viogpu-wddm v0.6`, published and EV-signed by Turing Software, LLC / UTM, BSD-2-Clause + MIT Mesa) and `viofs.sys 100.103.104.30200` (from Fedora `virtio-win 0.1.302-1`, published by Red Hat, Inc., BSD-3-Clause) — so Windows runs with **UEFI Secure Boot enabled** and **Test Mode disabled** without requiring an organization EV certificate in CI.
 
 [`Source/scripts/fetch-signed-drivers.py`](../Source/scripts/fetch-signed-drivers.py) and [`Source/scripts/build-win7-guest-tools-iso.py`](../Source/scripts/build-win7-guest-tools-iso.py) enforce three fail-closed gates on every WHCP package before packaging into `VirtualAeroGlassTools.iso`:
 1. **Pinned archive & per-file SHA-256 verification** against [`Source/vendor/upstream-sources.json`](../Source/vendor/upstream-sources.json) (`viogpu3d_signed_x64` and `viofs_signed_x64`).
