@@ -2207,10 +2207,10 @@ void RunInstallationWorker() {
     if (!skipDriver && useTrackSwitcher) {
         std::wstring targetTrack = (g_opts.driverTrack == L"signed") ? L"signed" : g_selectedTrack;
         ReportProgress(25, targetTrack == L"signed"
-            ? L(L"Step 1-3/9: Installing Microsoft-signed VirtIO drivers...",
-                L"步骤 1-3/9：正在安装微软签名 VirtIO 驱动...")
-            : L(L"Step 1-3/9: Enabling Test Mode and installing custom drivers...",
-                L"步骤 1-3/9：正在开启测试模式并安装自定义驱动..."));
+            ? L(L"Step 1-3/9: Installing Standard (Microsoft-Signed) drivers...",
+                L"步骤 1-3/9：正在安装标准（微软签名）驱动...")
+            : L(L"Step 1-3/9: Enabling Test Mode and installing High Performance drivers...",
+                L"步骤 1-3/9：正在开启测试模式并安装高性能驱动..."));
         SHCreateDirectoryExW(nullptr, dataDir.c_str(), nullptr);
         std::wstring swLogPath = dataDir + L"\\setup_switch_track.log";
         DeleteFileW(swLogPath.c_str());
@@ -2234,13 +2234,13 @@ void RunInstallationWorker() {
 
         if (!ran || (swRc != 0 && swRc != 3010)) {
             if (swRc == 40) {
-                failWith(L"UEFI Secure Boot is enabled. Turn off Secure Boot in VM settings before switching to Test Mode custom drivers, or select Microsoft-signed drivers.",
-                         L"当前已开启 UEFI 安全启动。请先在虚拟机设置中关闭安全启动后再切换至测试模式驱动，或改选微软签名驱动。");
+                failWith(L"UEFI Secure Boot is enabled. Turn off Secure Boot in VM settings before switching to High Performance (Test Mode), or select Standard (Microsoft-Signed).",
+                         L"当前已开启 UEFI 安全启动。请先在虚拟机设置中关闭安全启动后再切换至高性能（测试模式），或改选标准（微软签名）。");
                 return;
             }
             if (swRc == 41) {
-                failWith(L"Microsoft-signed VirtIO drivers require 64-bit Windows 11 (build 22000+).",
-                         L"微软签名 VirtIO 驱动需要 64 位 Windows 11（Build 22000 及以上）。");
+                failWith(L"Standard (Microsoft-Signed) drivers require 64-bit Windows 11 (build 22000+).",
+                         L"标准（微软签名）驱动需要 64 位 Windows 11（Build 22000 及以上）。");
                 return;
             }
             LogSetupApiDevLogTail();
@@ -2939,9 +2939,9 @@ std::wstring BuildCompletionSummary() {
         std::wstring trackSuffix;
         if (g_supportsSignedTrack) {
             if (g_outcome.installedDriverTrack == L"signed") {
-                trackSuffix = L(L" (Microsoft-signed)", L"（微软签名）");
+                trackSuffix = L(L" (Standard — Microsoft-Signed)", L"（标准 — 微软签名）");
             } else if (g_outcome.installedDriverTrack == L"custom") {
-                trackSuffix = L(L" (Test Mode)", L"（测试模式）");
+                trackSuffix = L(L" (High Performance — Test Mode)", L"（高性能 — 测试模式）");
             }
         }
         if (g_outcome.driverStagedOnly) {
@@ -3004,6 +3004,24 @@ std::wstring BuildCompletionSummary() {
     return s;
 }
 
+void UpdateDriverModeDescription() {
+    if (!g_lblDrvWarn) return;
+    if (g_selectedTrack == L"custom") {
+        const bool sbEnabled = IsUefiSecureBootEnabled();
+        SetWindowTextW(g_lblDrvWarn,
+            sbEnabled
+                ? L(L"Higher DirectX 11 game performance. Enables Test Mode watermark; turn off UEFI Secure Boot in VM settings first.",
+                    L"更高 DirectX 11 游戏性能；将开启测试模式水印，安装前需先在虚拟机设置中关闭 UEFI 安全启动。")
+                : L(L"Higher DirectX 11 game performance. Enables Windows Test Mode and shows a desktop watermark.",
+                    L"更高 DirectX 11 游戏性能；将开启 Windows 测试模式并在桌面显示水印。"));
+    } else {
+        SetWindowTextW(g_lblDrvWarn,
+            L(L"Works with UEFI Secure Boot and no desktop watermark. Supports DirectX, Vulkan, and OpenGL.",
+              L"支持 UEFI 安全启动且无桌面水印，兼容 DirectX、Vulkan 与 OpenGL。"));
+    }
+    InvalidateRect(g_lblDrvWarn, nullptr, TRUE);
+}
+
 void ShowWizardPage(WizardPage page) {
     g_page = page;
     auto show = [](HWND h, bool vis) {
@@ -3024,7 +3042,8 @@ void ShowWizardPage(WizardPage page) {
         show(g_lblDrvHeader, p1);
         show(g_radDrvSigned, p1);
         show(g_radDrvCustom, p1);
-        show(g_lblDrvWarn, p1 && (g_selectedTrack == L"custom"));
+        UpdateDriverModeDescription();
+        show(g_lblDrvWarn, p1);
     } else {
         show(g_lblDrvHeader, false);
         show(g_radDrvSigned, false);
@@ -3191,10 +3210,10 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
             L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
     } else if (ntComp.major >= 10) {
         compEn =
-            L"• WDDM 2.x 3D Display Driver (Direct3D 9Ex / 10.1 / 11)\r\n"
+            L"• 3D Display Driver (DirectX 9–12, Vulkan, OpenGL)\r\n"
             L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
         compZh =
-            L"• WDDM 2.x 3D 显卡驱动 (Direct3D 9Ex / 10.1 / 11)\r\n"
+            L"• 3D 显卡驱动（DirectX 9–12、Vulkan、OpenGL）\r\n"
             L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
     } else if (ntComp.major == 6 && ntComp.minor >= 2) {
         compEn =
@@ -3264,13 +3283,13 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
     setFont(g_lblDrvHeader, g_fontNormal);
 
     g_radDrvSigned = CreateWindowExW(0, L"BUTTON",
-        L(L"Microsoft-signed drivers", L"微软签名驱动"),
+        L(L"Standard (Microsoft-Signed) — Recommended", L"标准（微软签名）— 推荐"),
         WS_CHILD | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON,
         S(28), S(204), S(468), S(22), hwnd, reinterpret_cast<HMENU>(IDC_RAD_DRV_SIGNED), hInst, nullptr);
     setFont(g_radDrvSigned, g_fontNormal);
 
     g_radDrvCustom = CreateWindowExW(0, L"BUTTON",
-        L(L"Test Mode custom drivers", L"测试模式自定义驱动"),
+        L(L"High Performance (Test Mode)", L"高性能（测试模式）"),
         WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON,
         S(28), S(230), S(468), S(22), hwnd, reinterpret_cast<HMENU>(IDC_RAD_DRV_CUSTOM), hInst, nullptr);
     setFont(g_radDrvCustom, g_fontNormal);
@@ -3278,16 +3297,11 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
     SendMessageW(g_radDrvSigned, BM_SETCHECK, (g_selectedTrack == L"signed") ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_radDrvCustom, BM_SETCHECK, (g_selectedTrack == L"custom") ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    const bool sbEnabled = IsUefiSecureBootEnabled();
-    g_lblDrvWarn = CreateWindowExW(0, L"STATIC",
-        sbEnabled
-            ? L(L"Enables Windows Test Mode (shows a desktop watermark). Turn off UEFI Secure Boot in VM settings before installing.",
-                L"需开启 Windows 测试模式（桌面显示水印）。安装前请先在虚拟机设置中关闭 UEFI 安全启动。")
-            : L(L"Enables Windows Test Mode and displays a watermark on the desktop.",
-                L"将开启 Windows 测试模式，桌面右下角会显示测试模式水印。"),
+    g_lblDrvWarn = CreateWindowExW(0, L"STATIC", L"",
         WS_CHILD | SS_LEFT | SS_NOPREFIX,
         S(46), S(256), S(454), S(38), hwnd, reinterpret_cast<HMENU>(IDC_LBL_DRV_WARN), hInst, nullptr);
     setFont(g_lblDrvWarn, g_fontSmall);
+    UpdateDriverModeDescription();
 
     g_lblWinFspNotice = CreateWindowExW(0, L"STATIC",
         L(L"Includes WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos (https://github.com/winfsp/winfsp).",
@@ -3407,7 +3421,7 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (ctrl == g_lblTlsNote || ctrl == g_lblWinSatNote || ctrl == g_lblWinFspNotice) {
                 SetTextColor(hdc, RGB(96, 96, 96));
             } else if (ctrl == g_lblDrvWarn) {
-                SetTextColor(hdc, RGB(150, 75, 0));
+                SetTextColor(hdc, (g_selectedTrack == L"custom") ? RGB(150, 75, 0) : RGB(96, 96, 96));
             } else {
                 SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
             }
@@ -3437,7 +3451,8 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_opts.driverTrack = g_selectedTrack;
                 RefreshSelectedDriverTrack();
                 if (g_lblHeaderSub) SetWindowTextW(g_lblHeaderSub, BuildHeaderSubtitle().c_str());
-                if (g_lblDrvWarn) ShowWindow(g_lblDrvWarn, pickCustom ? SW_SHOW : SW_HIDE);
+                UpdateDriverModeDescription();
+                if (g_lblDrvWarn) ShowWindow(g_lblDrvWarn, SW_SHOW);
                 return 0;
             }
             if ((id == IDC_BTN_PRIMARY || id == IDOK) && code == BN_CLICKED) {

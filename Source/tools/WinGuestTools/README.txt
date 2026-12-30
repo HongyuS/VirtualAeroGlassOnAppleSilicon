@@ -4,27 +4,28 @@ Virtual Aero Glass - Windows Guest Tools
 Double-click Setup.exe to install or upgrade Virtual Aero Glass Guest Tools
 (automatically detects 64-bit and 32-bit Windows XP / Vista / 7 / 8 / 8.1 / 10 / 11):
 
-Driver Tracks:
-- Microsoft-Signed Track (64-bit Windows 11, Build 22000+, default on Win11):
+Driver Modes:
+- Standard (Microsoft-Signed) (64-bit Windows 11, Build 22000+, default on Win11):
   Installs Microsoft WHCP-signed VirtIO 3D GPU (viogpu3d.sys v100.6.101.58000)
   and VirtIO-FS (viofs.sys v100.103.104.30200) drivers with UEFI Secure Boot
   compatibility and no Windows Test Mode watermark.
-  * Hybrid user-mode graphics ICDs: keeps Microsoft WHCP viogpu3d.sys and
-    D3D10/11/12 slots 1-3 untouched while staging Virtual Aero Glass's
+  * Additional user-mode graphics drivers: keeps Microsoft WHCP viogpu3d.sys
+    and D3D10/11/12 slots 1-3 untouched while staging Virtual Aero Glass's
     user-mode ICDs under %ProgramFiles%\Virtual Aero Glass\umd\ for standard
-    Win32 apps without enabling kernel Test Mode:
+    desktop apps without enabling kernel Test Mode:
     - D3D8/D3D9/D3D9Ex (slot 0): vag_d3d9_umd{,_x86}.dll
     - Vulkan 1.4 (x64 & x86, DXGI WSI): vag_vulkan_virtio{,_x86}.dll
     - OpenGL (x64 & x86, GLon12 / softpipe): gl64/gl86\vag_gallium_wgl*.dll
       with co-located Microsoft-signed dxil.dll
-  * Trade-offs vs. Custom track: CIG/UWP processes use WHCP D3D10/11/12 and
-    may fall back to GDI 1.1 for OpenGL; heavy DX11 workloads run faster on
-    the Custom track; D3D12 reports UMA=TRUE under Apple D3DMetal.
-- Custom Multi-OS Track (Windows XP / Vista / 7 / 8 / 8.1 / 10, and optional on Win11):
+  * Trade-offs vs. High Performance (Test Mode): CIG/UWP processes use WHCP
+    D3D10/11/12 and may fall back to GDI 1.1 for OpenGL; heavy DX11 workloads
+    run faster in High Performance (Test Mode); D3D12 reports UMA=TRUE under
+    Apple D3DMetal.
+- High Performance (Test Mode) (Windows XP / Vista / 7 / 8 / 8.1 / 10, and optional on Win11):
   1. Driver test certificate(s) (cert\WDKTestCert.cer or cert\root + cert\publisher)
   2. Windows test-signing boot policy (bcdedit /set testsigning on; requires
      UEFI Secure Boot disabled)
-  3. Custom WDDM Aero Glass / 3D display driver (viogpu3d.sys + neptune_umd.dll)
+  3. Test-signed WDDM Aero Glass / 3D display driver (viogpu3d.sys + neptune_umd.dll)
      with full D3D8-D3D12, OpenGL (OpenGLOn12 / Zink / softpipe), and x64+x86
      Vulkan support, plus post-install PCI\VEN_1AF4&DEV_1050 binding verification
 
