@@ -43,11 +43,11 @@ macOS Host (pure arm64, zero Rosetta 2)
 | **Windows 7 SP1 (x64 & x86)** | **WDDM 1.1** (`1105`, `8.17.1.*`) | D3D8 / 9Ex / 10.0 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Zero-hack Aero Glass (`DxgkDdiRenderKm`, `WinSAT 7.9`); VirtIO-FS (`Z:`) + optional Modern HTTPS TLS 1.2 |
 | **Windows 8.0 / 8.1 (x64 & x86)** | **WDDM 1.2 / 1.3** (`100.6.101.*`) | D3D8 / 9Ex / 10 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Native DWM composition, Retina DPI scaling, VirtIO-FS (`Z:`) |
 | **Windows 10 (1507–22H2, x64 & x86)** | **WDDM 2.2** (`GpuMmu`, `100.6.101.*`) | D3D8–11 (DXMT) · **+ D3D12 FL 12_0 / SM 6_5** (D3DMetal) | Venus (DXGI WSI) | **OpenGLOn12 4.2** (when D3D12 enabled) / Zink 2.1 (over Venus) | `nvme` default on x64; D3D12 DDI 0075/0082 support |
-| **Windows 11 (24H2 / 26H2, x64)** | **Dual-Track WDDM 2.2** — Microsoft-Signed WHCP (`100.6.101.58000`, default) or Custom (`100.6.101.*`) | D3D8–11 (DXMT) · **+ D3D12 FL 12_1 / SM 6_6** (D3DMetal) | Venus (DXGI WSI) | **OpenGLOn12 4.2** (when D3D12 enabled) / Zink 2.1 (over Venus) | UEFI Secure Boot + local `swtpm` vTPM 2.0 + `nvme` + Raptor Lake non-AVX-512 ISA; Signed track requires `build >= 22000` and pairs WHCP `viogpu3d.sys` / `viofs.sys` with hybrid user-mode ICDs |
+| **Windows 11 (24H2 / 26H2, x64)** | **Dual-Track WDDM 2.2** — Standard (Microsoft-Signed WHCP, `100.6.101.58000`, default) or High Performance (Test Mode, `100.6.101.*`) | D3D8–11 (DXMT) · **+ D3D12 FL 12_1 / SM 6_6** (D3DMetal) | Venus (DXGI WSI) | **OpenGLOn12 4.2** (when D3D12 enabled) / Zink 2.1 (over Venus) | UEFI Secure Boot + local `swtpm` vTPM 2.0 + `nvme` + Raptor Lake non-AVX-512 ISA; Standard mode requires `build >= 22000` and pairs WHCP `viogpu3d.sys` / `viofs.sys` with hybrid user-mode ICDs |
 
 ### Dual-Track Windows 11 WHCP Drivers, UEFI Secure Boot & Hybrid User-Mode ICDs
 
-On 64-bit Windows 11 (`build >= 22000`), `VirtualAeroGlassTools.iso` ships both a **Microsoft-Signed (WHCP)** track (default for new VMs) and the **Custom (Test Mode)** track, switchable without reinstalling Windows:
+On 64-bit Windows 11 (`build >= 22000`), `VirtualAeroGlassTools.iso` ships both **Standard (Microsoft-Signed)** (`signed` track, default for new VMs) and **High Performance (Test Mode)** (`custom` track), switchable without reinstalling Windows:
 
 1. **Unmodified WHCP Kernel Drivers & Catalog Integrity**:
    - Graphics: Microsoft WHCP-signed `viogpu3d.sys` + `neptune_umd{,_x86}.dll` (`100.6.101.58000`, pinned from `utmapp/viogpu-wddm v0.6` in `Source/vendor/upstream-sources.json`).

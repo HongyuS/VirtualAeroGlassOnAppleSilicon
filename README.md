@@ -13,7 +13,7 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 > [!TIP]
 > Also check out [**AotianNeo/VirtualIntelMacOnAppleSilicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon):
 > - **Major speed breakthroughs**: Many of the CPU and translator speedups in Virtual Aero Glass were inspired by `AotianNeo`'s pioneering work on Hybrid Hypervisor.
-> - **No Test Mode required on Windows 11**: Virtual Aero Glass now defaults to **Microsoft-signed (WHCP) drivers with UEFI Secure Boot enabled** on 64-bit Windows 11 — avoiding the Windows Test Mode watermark out of the box, with an optional switch to **Test Mode (Custom)** for maximum DirectX 11 throughput and full Windows XP–10 support. `AotianNeo`'s fork remains a great lightweight alternative focused exclusively on modern Windows.
+> - **No Test Mode required on Windows 11**: Virtual Aero Glass now defaults to **Standard (Microsoft-Signed)** drivers with UEFI Secure Boot enabled on 64-bit Windows 11 — avoiding the Windows Test Mode watermark out of the box, with an optional switch to **High Performance (Test Mode)** for maximum DirectX 11 throughput and full Windows XP–10 support. `AotianNeo`'s fork remains a great lightweight alternative focused exclusively on modern Windows.
 
 ## Showcase
 
@@ -40,8 +40,8 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 
 | Windows Version | 64-bit / 32-bit | What Works |
 |---|---|---|
-| **Windows 11** *(24H2 / 26H2)* | 64-bit | **Microsoft-signed (WHCP) drivers + UEFI Secure Boot + no Test Mode watermark by default** · Built-in TPM 2.0 + fast NVMe storage · DirectX 8–11, Vulkan 1.4, OpenGL out of the box · **+ DirectX 12 & OpenGL 4.2** with optional Apple D3DMetal · Fast WHQL `Z:` shared folders · Optional switch to Custom (Test Mode) for peak DirectX 11 speed |
-| **Windows 10** *(1507–22H2)* | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 out of the box · **+ DirectX 12 & OpenGL 4.2** on 22H2 with optional Apple D3DMetal · Fast `Z:` shared folders *(uses Custom Test Mode drivers)* |
+| **Windows 11** *(24H2 / 26H2)* | 64-bit | **Standard (Microsoft-Signed) drivers + UEFI Secure Boot + no Test Mode watermark by default** · Built-in TPM 2.0 + fast NVMe storage · DirectX 8–11, Vulkan 1.4, OpenGL out of the box · **+ DirectX 12 & OpenGL 4.2** with optional Apple D3DMetal · Fast WHQL `Z:` shared folders · Optional switch to **High Performance (Test Mode)** for peak DirectX 11 speed |
+| **Windows 10** *(1507–22H2)* | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 out of the box · **+ DirectX 12 & OpenGL 4.2** on 22H2 with optional Apple D3DMetal · Fast `Z:` shared folders *(uses Test Mode drivers)* |
 | **Windows 8 / 8.1** | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Crisp Retina scaling · Fast `Z:` shared folders |
 | **Windows 7 SP1** | 64-bit & 32-bit | **Real Aero Glass** (no hacks, Windows Experience Index **7.9**) · DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Fast `Z:` shared folders · Optional modern HTTPS fix |
 | **Windows Vista SP2** | 64-bit & 32-bit | **Real Aero Glass** (WinSAT **5.9**) · DirectX 8–10 (+ DirectX 11 with Microsoft Platform Update) · `Z:` shared folders · Audio out of the box |
@@ -62,21 +62,21 @@ Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate p
 
 | Driver Mode (Settings → Graphics) | Windows Versions | UEFI Secure Boot & Test Mode | 3D API Coverage & Trade-offs |
 |---|---|---|---|
-| **Microsoft-Signed (WHCP)** *(default on new Win11 VMs)* | Windows 11 64-bit (`build 22000+`) | **UEFI Secure Boot ON**, **Test Mode OFF** (no desktop watermark) | Unmodified Microsoft-signed `viogpu3d.sys` & `viofs.sys` for DirectX 10–12 + hybrid user-mode DirectX 9, Vulkan 1.4, and OpenGL for standard Win32 apps. Strictly sandboxed (CIG) or UWP apps use Microsoft-signed DirectX 10–12 only (and may fall back to GDI OpenGL 1.1). Heavy DirectX 11 games can run slightly slower than in Custom mode; 32-bit OpenGL-on-D3D12 apps require built-in DXMT or Custom mode. |
-| **Test Mode (Custom)** | Windows XP–11 (64-bit & 32-bit) | Secure Boot OFF, Windows Test Mode ON (desktop watermark) | Full multi-OS WDDM 1.0–2.2 & Aero Glass (Vista/Win7), maximum DirectX 11 throughput, and full Win32/UWP DirectX 8–12, Vulkan 1.4, and OpenGL support. |
+| **Standard (Microsoft-Signed)** *(default on new Win11 VMs)* | Windows 11 64-bit (`build 22000+`) | **UEFI Secure Boot ON**, **Test Mode OFF** (no desktop watermark) | Unmodified Microsoft-signed `viogpu3d.sys` & `viofs.sys` for DirectX 10–12 + hybrid user-mode DirectX 9, Vulkan 1.4, and OpenGL for standard desktop apps. Strictly signed (CIG) or Microsoft Store (UWP) apps use Microsoft-signed DirectX 10–12 only (and may fall back to GDI OpenGL 1.1). Heavy DirectX 11 games can run slightly slower than in High Performance mode; 32-bit OpenGL-on-D3D12 apps require built-in DXMT or High Performance mode. |
+| **High Performance (Test Mode)** | Windows XP–11 (64-bit & 32-bit) | Secure Boot OFF, Windows Test Mode ON (desktop watermark) | Full multi-OS WDDM 1.0–2.2 & Aero Glass (Vista/Win7), maximum DirectX 11 throughput, and full desktop/Store DirectX 8–12, Vulkan 1.4, and OpenGL support. |
 
 ## Quick Start (3 Easy Steps)
 
 1. **Download & install** `VirtualAeroGlass.dmg` (or `.zip`) from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases).
-2. **Drop in any Windows ISO** (XP SP3 through Windows 11 26H2): the app recognizes your Windows version automatically, lets you pick a username and disk size, enables **Microsoft-signed drivers + UEFI Secure Boot** automatically for Windows 11, and installs Windows hands-free with a live preview (click **Take Over** anytime for manual control).
+2. **Drop in any Windows ISO** (XP SP3 through Windows 11 26H2): the app recognizes your Windows version automatically, lets you pick a username and disk size, enables **Standard (Microsoft-Signed) drivers + UEFI Secure Boot** automatically for Windows 11, and installs Windows hands-free with a live preview (click **Take Over** anytime for manual control).
 3. **Wait for the desktop**: drivers, shared folders (`Z:`), clipboard sync, and Aero Glass (on Vista/Win7) are installed automatically — no manual driver hunting required.
-   - *Already have a VM?* Click **Actions → Install Guest Tools…** and run **`Setup.exe`** on the CD drive. On Windows 11, you can switch between **Microsoft-Signed** and **Test Mode (Custom)** anytime in **Settings → Graphics → Driver Mode** (and toggle **UEFI Secure Boot** under **Settings → Security** once Microsoft-Signed drivers are active).
+   - *Already have a VM?* Click **Actions → Install Guest Tools…** and run **`Setup.exe`** on the CD drive. On Windows 11, you can switch between **Standard (Microsoft-Signed)** and **High Performance (Test Mode)** anytime in **Settings → Graphics → Driver Mode** (and toggle **UEFI Secure Boot** under **Settings → Security** once Microsoft-signed drivers are active).
    - *Want DirectX 12 & OpenGL 4.2 on Windows 10/11?* On macOS 27+, open **Virtual Aero Glass → D3DMetal Setup…** to select your own copy of Apple's `D3DMetal.framework` (4.0 beta 4+), then switch **Settings → Graphics → DirectX Backend** to **Apple D3DMetal**.
    - *Need modern websites on Vista or Windows 7?* Turn on **Settings → Hardware → Network → Enable modern HTTPS**.
 
 ## Highlights
 
-- **No Test Mode Watermark on Windows 11**: New 64-bit Windows 11 VMs boot with **UEFI Secure Boot** and **Microsoft-signed (WHCP) graphics and VirtIO-FS drivers** by default, while keeping hardware DirectX 8–12, Vulkan 1.4, and OpenGL available for standard Win32 apps — and allowing one-click switching to Custom Test Mode whenever you want peak DirectX 11 performance.
+- **No Test Mode Watermark on Windows 11**: New 64-bit Windows 11 VMs boot with **UEFI Secure Boot** and **Standard (Microsoft-Signed)** graphics and VirtIO-FS drivers by default, while keeping hardware DirectX 8–12, Vulkan 1.4, and OpenGL available for standard desktop apps — and allowing one-click switching to **High Performance (Test Mode)** whenever you want peak DirectX 11 performance.
 - **Hands-Free Windows Setup**: Works from Windows XP SP3 all the way to Windows 11 26H2, including optional automatic downloads of official Microsoft updates for Vista and Windows 7 (saved locally on your Mac, never bundled).
 - **Smooth Display & Gaming Feel**: ProMotion up to 144 Hz, sharp Retina scaling, automatic window resizing, 3D mouse lock (`⌘⇧M`), 5-button mouse support, and a pinnable **FPS / Performance HUD** (`⌘⌥P`).
 - **Fast Native Speed**: Translates modern x86/x64 Windows instructions directly to Apple silicon ARM64 (no Rosetta 2), supports up to 64 virtual CPU cores and 512 GB RAM, and uses fast NVMe disks on Windows 10/11.
@@ -98,7 +98,7 @@ Any **Apple silicon Mac** (M1 / M2 / M3 / M4 series) running **macOS 26 Tahoe** 
 
 ### Does Windows 11 require Windows Test Mode?
 
-No. New 64-bit **Windows 11** (`build 22000+`) VMs default to **Microsoft-Signed (WHCP)** graphics (`viogpu3d.sys`) and shared-folder (`viofs.sys`) drivers with **UEFI Secure Boot enabled** and **Test Mode disabled** (no desktop watermark). Both built-in **DXMT** and optional **Apple D3DMetal 4.0 beta 4+** work in Microsoft-Signed mode, alongside hybrid user-mode DirectX 9, Vulkan 1.4, and OpenGL support for standard Win32 apps. You can switch an existing Windows 11 VM between **Microsoft-Signed** and **Test Mode (Custom)** anytime in **Settings → Graphics → Driver Mode**. Windows XP through Windows 10 (and 32-bit guests) continue to use the Custom multi-OS driver track.
+No. New 64-bit **Windows 11** (`build 22000+`) VMs default to **Standard (Microsoft-Signed)** graphics (`viogpu3d.sys`) and shared-folder (`viofs.sys`) drivers with **UEFI Secure Boot enabled** and **Test Mode disabled** (no desktop watermark). Both built-in **DXMT** and optional **Apple D3DMetal 4.0 beta 4+** work in Standard mode, alongside hardware DirectX 9, Vulkan 1.4, and OpenGL support for standard desktop apps. You can switch an existing Windows 11 VM between **Standard (Microsoft-Signed)** and **High Performance (Test Mode)** anytime in **Settings → Graphics → Driver Mode**. Windows XP through Windows 10 (and 32-bit guests) continue to use the Test Mode multi-OS driver track.
 
 ### How fast is it?
 

@@ -46,7 +46,7 @@ On 64-bit Windows 11 (`build 22000+`), Virtual Aero Glass defaults to unmodified
 3. **PE binary verification** (`win7_pe_validation.py`) and atomic staging into `Source/Build/Signed-Drivers/{wddm-signed-x64,viofs-signed-x64}` (re-verifiable offline via `--verify-only`).
 
 ### Why a Persistent `.pfx` Still Matters for the Custom Multi-OS Track
-Windows XP through Windows 10, 32-bit guests, and Windows 11 VMs switched to **Test Mode (Custom)** load Virtual Aero Glass's custom-built kernel drivers (`viogpu3d.sys` and `viofs.sys`), which Windows loads when:
+Windows XP through Windows 10, 32-bit guests, and Windows 11 VMs switched to **High Performance (Test Mode)** load Virtual Aero Glass's custom-built kernel drivers (`viogpu3d.sys` and `viofs.sys`), which Windows loads when:
 1. `bcdedit /set testsigning on` is enabled, **and**
 2. The signing certificate's public key is installed into `LocalMachine\Root` and `LocalMachine\TrustedPublisher`.
 

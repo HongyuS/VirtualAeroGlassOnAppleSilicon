@@ -58,20 +58,20 @@ Measured on `12 vCPU / 24 GiB RAM / 8 GiB VRAM` at `1920×1080` (except GTA V En
 
 > ‡ **GravityMark DX12 Telemetry Note**: `gravitymark_times.txt` records `33,303–34,261` rendered frames over `167 s` (`199.4–205.1` native FPS), while PresentMon v2.6.1 ETW observes `~50.7–51.2` DWM `Composed: Flip` presentations/s (exact 4:1 ratio). Both numbers are disclosed transparently.
 
-### 1.2.1 Windows 11 Driver Mode Comparison: Microsoft-Signed (WHCP) vs. Custom (Test Mode)
+### 1.2.1 Windows 11 Driver Mode Comparison: Standard (Microsoft-Signed) vs. High Performance (Test Mode)
 
-Measured on the same **Windows 11 26H2 x64** (`12 vCPU / 24 GiB RAM / 8 GiB VRAM`, AC power, clean performance mode) comparing the default **Microsoft-Signed (WHCP)** track (`viogpu3d.sys 100.6.101.58000`, `viofs.sys 100.103.104.30200`, UEFI Secure Boot **ON**, Test Mode **OFF**) against **Test Mode (Custom)** (`viogpu3d.sys 100.6.101.58234`, Test Mode **ON**):
+Measured on the same **Windows 11 26H2 x64** (`12 vCPU / 24 GiB RAM / 8 GiB VRAM`, AC power, clean performance mode) comparing the default **Standard (Microsoft-Signed)** mode (`viogpu3d.sys 100.6.101.58000`, `viofs.sys 100.103.104.30200`, UEFI Secure Boot **ON**, Test Mode **OFF**) against **High Performance (Test Mode)** (`viogpu3d.sys 100.6.101.58234`, Test Mode **ON**):
 
-| Workload | Backend | Microsoft-Signed (WHCP, Secure Boot ON) | Test Mode (Custom) | Notes & Caveats |
+| Workload | Backend | Standard (Microsoft-Signed, Secure Boot ON) | High Performance (Test Mode) | Notes & Caveats |
 |---|---|---:|---:|---|
 | **GravityMark 1.89** (`1080p`, DX11) | **DXMT Neptune** | **`11,238` (`67.3 FPS`, 1%L `49.21`)** | **`11,048` (`66.1 FPS`, 1%L `42.17`)** | Near-parity after host sync-ctrl & targeted BAR4 shadow-zap optimizations |
-| **GravityMark 1.89** (`1080p`, DX11) | **Apple D3DMetal 4.0b4** | **`9,187` (`55.0 FPS`, 1%L `29.87`)** | **`8,986` (`53.8 FPS`, 1%L `29.27`)** | Near-parity across both tracks |
+| **GravityMark 1.89** (`1080p`, DX11) | **Apple D3DMetal 4.0b4** | **`9,187` (`55.0 FPS`, 1%L `29.87`)** | **`8,986` (`53.8 FPS`, 1%L `29.27`)** | Near-parity across both modes |
 | **GravityMark 1.89** (`1080p`, **DX12**) | **Apple D3DMetal 4.0b4** | **`34,247` (`205.1 FPS`, PM `51.44`)**‡ | `32,698–34,260` (`195.8–205.1 FPS`) | Full DX12 parity with Secure Boot ON |
-| **FFXIV: Dawntrail v1.1** (`1080p High`, DX11) | **DXMT Neptune** | `8,927` (`65.48 FPS`, 1%L `31.72`) | **`10,799` (`77.70 FPS`, 1%L `40.73`)** | Custom track is ~18–21% faster on CPU-heavy DX11 draw streams; 1-of-2 transient crash observed in upstream WHCP `neptune_umd.dll` (`58000`) |
+| **FFXIV: Dawntrail v1.1** (`1080p High`, DX11) | **DXMT Neptune** | `8,927` (`65.48 FPS`, 1%L `31.72`) | **`10,799` (`77.70 FPS`, 1%L `40.73`)** | High Performance mode is ~18–21% faster on CPU-heavy DX11 draw streams; 1-of-2 transient crash observed in upstream WHCP `neptune_umd.dll` (`58000`) |
 | **FFXIV: Dawntrail v1.1** (`1080p High`, DX11) | **Apple D3DMetal 4.0b4** | **`9,814` (`68.62 FPS`, 1%L `39.51`)** | — | Clean run (`0` crashes, `0` TDRs) |
 | **Shadow of the Tomb Raider** (`1080p High`, DX11, `TressFX=1`) | **DXMT Neptune** | **`44.5 FPS`** (`7,008` fr, 1%L `25.65`) | `44.5 FPS` (`1%L 24.29`) | Full PBR & TressFX hair restored on WHCP via Neptune boundary flag sanitization |
-| **FurMark 2.12** (`1080p`, `30 s`, Vulkan 1.4 / OpenGL 4.2) | **DXMT / D3DMetal** | VK **`1,512`** *(DXMT)* / **`1,855`** *(D3DM)* · GL 4.2 **`3,656`** (`121.87 FPS`, D3DM) | Supported natively | Hybrid user-mode Vulkan 1.4 & OpenGL 4.2 (`OpenGLOn12`) work with Secure Boot ON for standard Win32 apps; 32-bit `FurMark 1` GL works on DXMT (`38.90 FPS`) but hits an upstream WHCP `58000` x86 D3D12 FLS bug under D3DMetal |
-| **Conformance (`MTL_DEBUG_LAYER=1`)** | **DXMT Neptune** | `vag_dxtest` **18/18** x64 & **21/21** x86, **`0` Metal errs** | `vag_dxtest` **18/18** x64 & **21/21** x86, **`0` Metal errs** | Full conformance parity on both tracks |
+| **FurMark 2.12** (`1080p`, `30 s`, Vulkan 1.4 / OpenGL 4.2) | **DXMT / D3DMetal** | VK **`1,512`** *(DXMT)* / **`1,855`** *(D3DM)* · GL 4.2 **`3,656`** (`121.87 FPS`, D3DM) | Supported natively | Hybrid user-mode Vulkan 1.4 & OpenGL 4.2 (`OpenGLOn12`) work with Secure Boot ON for standard desktop apps; 32-bit `FurMark 1` GL works on DXMT (`38.90 FPS`) but hits an upstream WHCP `58000` x86 D3D12 FLS bug under D3DMetal |
+| **Conformance (`MTL_DEBUG_LAYER=1`)** | **DXMT Neptune** | `vag_dxtest` **18/18** x64 & **21/21** x86, **`0` Metal errs** | `vag_dxtest` **18/18** x64 & **21/21** x86, **`0` Metal errs** | Full conformance parity on both modes |
 
 ---
 
