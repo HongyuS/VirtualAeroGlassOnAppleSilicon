@@ -155,6 +155,9 @@ REQUIRED_USB_LICENSES = (
     'QEMU-GPL-2.0.txt',
     'THIRD_PARTY_NOTICES.md',
 )
+REQUIRED_APP_LICENSES = (
+    'VirtualAeroGlass-LICENSE.txt',
+)
 REQUIRED_DRIVER_LICENSES = (
     'viogpu-wddm-LICENSE.txt',
     'virtio-win-LICENSE.txt',
@@ -361,6 +364,15 @@ def _parse_driver_minor(version_str: str) -> int:
     return int(parts[3])
 
 
+def verify_app_licenses(app: Path) -> None:
+    """Verify the application's own MIT license text is staged in Contents/Resources/Licenses."""
+    licenses_dir = app / 'Contents/Resources/Licenses'
+    for name in REQUIRED_APP_LICENSES:
+        notice = licenses_dir / name
+        if not notice.is_file() or not notice.stat().st_size:
+            raise RuntimeError(f'Missing required application license in bundle: {notice}')
+
+
 def verify_driver_licenses_and_guest_tools(app: Path, runtime: Path, *, source: Path | None = None) -> None:
     """Verify bundled driver redistribution licenses and schema v2 signed/custom track metadata."""
     licenses_dir = app / 'Contents/Resources/Licenses'
@@ -461,6 +473,7 @@ def main():
         verify_usb_runtime(app, runtime,
                            require_helper=(args.usb_helper == 'require'),
                            forbid_helper=(args.usb_helper == 'skip'))
+        verify_app_licenses(app)
         verify_driver_licenses_and_guest_tools(app, runtime, source=args.source)
         for path in app.rglob('*'):
             if path.is_file() and path.suffix.lower() in ('.p12', '.pfx', '.keychain', '.keychain-db'):

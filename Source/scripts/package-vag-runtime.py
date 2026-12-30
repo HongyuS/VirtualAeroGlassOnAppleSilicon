@@ -582,9 +582,14 @@ def main() -> int:
 
     build_usb_deps.stage_usb_licenses(source, out_app, usb_deps_root)
 
-    # Also stage redistributed Windows driver license texts alongside app-bundle notices.
+    # Also stage Virtual Aero Glass's own MIT license and redistributed Windows driver
+    # license texts alongside app-bundle notices for the in-app Licenses viewer.
     bundle_licenses = out_app / 'Contents/Resources/Licenses'
     bundle_licenses.mkdir(parents=True, exist_ok=True)
+    app_license_src = source.parent / 'LICENSE'
+    if not app_license_src.is_file() or not app_license_src.stat().st_size:
+        raise FileNotFoundError(f'Missing required application license file: {app_license_src}')
+    shutil.copy2(app_license_src, bundle_licenses / 'VirtualAeroGlass-LICENSE.txt')
     for lic_name in ('viogpu-wddm-LICENSE.txt', 'virtio-win-LICENSE.txt', 'Mesa-LICENSE.txt'):
         lic_src = source / 'vendor/licenses' / lic_name
         if not lic_src.is_file() or not lic_src.stat().st_size:

@@ -461,6 +461,7 @@ class Packaging(TemporaryTest):
             write(self.qemu / name)
         for name in ("viogpu-wddm-LICENSE.txt", "virtio-win-LICENSE.txt", "Mesa-LICENSE.txt"):
             write(self.source / "vendor/licenses" / name, f"{name} stub\n".encode("ascii"))
+        write(self.root / "LICENSE", b"MIT License stub\n")
 
     def run_packager(self, cert, embed, *, usb_helper_mode="auto", seed_stale_helper=False):
         gpu = self.build / "GPU-arm64"
@@ -516,6 +517,7 @@ class Packaging(TemporaryTest):
         self.assertEqual((self.licenses / "QEMU-GPL-2.0.txt").read_bytes(), b"QEMU GPLv2 license")
         self.assertEqual((self.licenses / "THIRD_PARTY_NOTICES.md").read_bytes(), b"# Third-Party Notices\n")
         if expect_driver_licenses:
+            self.assertEqual((self.licenses / "VirtualAeroGlass-LICENSE.txt").read_bytes(), b"MIT License stub\n")
             for name in ("viogpu-wddm-LICENSE.txt", "virtio-win-LICENSE.txt", "Mesa-LICENSE.txt"):
                 self.assertEqual((self.licenses / name).read_bytes(), f"{name} stub\n".encode("ascii"))
 
@@ -886,6 +888,7 @@ class BuildIntegration(unittest.TestCase):
                   mock.patch.object(verifier, "run", side_effect=fake_run),
                   mock.patch.object(verifier.subprocess, "run", side_effect=fake_subproc),
                   mock.patch.object(verifier, "verify_usb_runtime"),
+                  mock.patch.object(verifier, "verify_app_licenses"),
                   mock.patch.object(verifier, "verify_driver_licenses_and_guest_tools")):
                 verifier.main()
 
@@ -902,9 +905,18 @@ class BuildIntegration(unittest.TestCase):
                   mock.patch.object(verifier, "run", side_effect=fake_run),
                   mock.patch.object(verifier.subprocess, "run", side_effect=bad_swtpm_ent),
                   mock.patch.object(verifier, "verify_usb_runtime"),
+                  mock.patch.object(verifier, "verify_app_licenses"),
                   mock.patch.object(verifier, "verify_driver_licenses_and_guest_tools"),
                   self.assertRaisesRegex(RuntimeError, "swtpm")):
                 verifier.main()
+
+            # Application MIT license must be enforced.
+            for name in verifier.REQUIRED_APP_LICENSES:
+                write(app / "Contents/Resources/Licenses" / name, b"MIT license")
+            verifier.verify_app_licenses(app)
+            (app / "Contents/Resources/Licenses/VirtualAeroGlass-LICENSE.txt").unlink()
+            with self.assertRaisesRegex(RuntimeError, "application license"):
+                verifier.verify_app_licenses(app)
 
             # Driver licenses and schema v2 tracks.signed metadata must be enforced.
             for name in verifier.REQUIRED_DRIVER_LICENSES:

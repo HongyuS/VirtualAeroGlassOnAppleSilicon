@@ -3068,7 +3068,7 @@ int main(int argc, const char *argv[]) {
         self.assertIn("Source/scripts/fetch-signed-drivers.py", warm_sfetch["run"])
         self.assertIn("Source/scripts/fetch-signed-drivers.py", warm_on["push"]["paths"])
 
-        # 5. Parallel unittest runner includes all 17 host suites and every file exists.
+        # 5. Parallel unittest runner includes all 18 host suites and every file exists.
         runner_path = REPO_ROOT / "Source/scripts/run-host-unit-tests.py"
         spec_r = importlib.util.spec_from_file_location("run_host_unit_tests", runner_path)
         assert spec_r and spec_r.loader
@@ -3078,6 +3078,7 @@ int main(int argc, const char *argv[]) {
             "Source/tests/test_win_guest_tools_installer.py",
             "Source/tests/test_fetch_signed_drivers.py",
             "Source/tests/test_graphics_settings_ui.py",
+            "Source/tests/test_about_window_ui.py",
             "Source/tests/test_win7_driver_signing.py",
             "Source/tests/test_win7_pe_imports.py",
             "Source/tests/test_win7_kernel_stack_audit.py",
