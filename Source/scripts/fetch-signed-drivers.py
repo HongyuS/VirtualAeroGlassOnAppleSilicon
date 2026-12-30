@@ -79,6 +79,10 @@ def load_signed_package_spec(upstream_path: Path, key: str) -> dict[str, object]
     url = str(spec.get('url') or '').strip()
     version = str(spec.get('version') or '').strip()
     iso_subpath = str(spec.get('iso_subpath') or '').strip().strip('/')
+    zip_subpath = str(spec.get('zip_subpath') or '').strip().strip('/')
+    for sp_name, sp_val in (('iso_subpath', iso_subpath), ('zip_subpath', zip_subpath)):
+        if sp_val and any(seg in ('.', '..') for seg in sp_val.replace('\\', '/').split('/')):
+            raise ValueError(f'Invalid {key}.{sp_name} in {upstream_path}: {sp_val!r}')
     archive_sha256 = str(spec.get('archive_sha256') or '').strip().lower()
     if archive_sha256 and not HEX64_RE.match(archive_sha256):
         raise ValueError(f'Invalid {key}.archive_sha256 in {upstream_path}: {archive_sha256!r}')
@@ -101,6 +105,7 @@ def load_signed_package_spec(upstream_path: Path, key: str) -> dict[str, object]
         'url': url,
         'version': version,
         'iso_subpath': iso_subpath,
+        'zip_subpath': zip_subpath,
         'archive_sha256': archive_sha256,
         'files': files,
     }
@@ -196,11 +201,13 @@ def extract_zip_package(
     dest_dir: Path,
     *,
     subpath: str = '',
+    only_files: set[str] | None = None,
     license_dest: Path | None = None,
 ) -> Path | None:
     """Extract a driver package from a ZIP archive safely into dest_dir."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     sub_parts = [p.lower() for p in subpath.strip('/').split('/') if p] if subpath else []
+    allowed_map = {name.lower(): name for name in only_files} if only_files is not None else None
     extracted_license: Path | None = None
 
     with zipfile.ZipFile(zip_path, 'r') as zf:
@@ -219,40 +226,81 @@ def extract_zip_package(
         if not file_infos:
             raise ValueError(f'Archive {zip_path} contains no files')
 
-        # If no subpath is specified, allow either flat files or a single wrapper folder.
-        strip_prefix: str | None = None
-        if not sub_parts:
-            first_segments = {parts[0] for _, parts in file_infos if len(parts) > 1}
-            root_files = [parts for _, parts in file_infos if len(parts) == 1]
-            if not root_files and len(first_segments) == 1:
-                strip_prefix = next(iter(first_segments))
-
-        seen_names: set[str] = set()
+        # Partition optional top-level license file from driver package members.
+        pkg_infos: list[tuple[zipfile.ZipInfo, list[str]]] = []
         for info, parts in file_infos:
             lower_parts = [p.lower() for p in parts]
             if license_dest is not None and len(parts) == 1 and lower_parts[0] == 'virtio-win_license.txt':
                 license_dest.write_bytes(zf.read(info))
                 extracted_license = license_dest
                 continue
+            pkg_infos.append((info, parts))
 
+        if not pkg_infos:
+            raise ValueError(f'Archive {zip_path} contains no driver package files')
+
+        # Without an explicit subpath, allow flat files or any single common leaf
+        # directory prefix (e.g. `viogpu3d-x64-signed/` or `drivers/viogpu3d/`),
+        # failing closed if files span multiple directories or nested subtrees.
+        common_parent: tuple[str, ...] | None = None
+        if not sub_parts:
+            parent_dirs = {tuple(p.lower() for p in parts[:-1]) for _, parts in pkg_infos}
+            if len(parent_dirs) == 1:
+                common_parent = next(iter(parent_dirs))
+
+        seen_names: set[str] = set()
+        for info, parts in pkg_infos:
+            lower_parts = [p.lower() for p in parts]
             if sub_parts:
-                if len(parts) != len(sub_parts) + 1 or lower_parts[:len(sub_parts)] != sub_parts:
+                if lower_parts[:len(sub_parts)] != sub_parts:
                     continue
+                if len(parts) != len(sub_parts) + 1:
+                    raise ValueError(
+                        f'Unexpected nested path inside subpath {subpath!r} in archive {zip_path}: '
+                        f'{info.filename!r}'
+                    )
                 rel_name = parts[-1]
             else:
-                trimmed = parts[1:] if (strip_prefix and parts[0] == strip_prefix) else parts
-                if len(trimmed) != 1:
+                if common_parent is None:
                     raise ValueError(
                         f'Unexpected nested path in archive {zip_path}: {info.filename!r}'
                     )
-                rel_name = trimmed[0]
+                rel_name = parts[-1]
+
+            if allowed_map is not None:
+                canonical = allowed_map.get(rel_name.lower())
+                if canonical is None:
+                    continue
+                rel_name = canonical
 
             if rel_name.lower() in seen_names:
                 raise ValueError(f'Duplicate file {rel_name!r} in archive {zip_path}')
             seen_names.add(rel_name.lower())
             (dest_dir / rel_name).write_bytes(zf.read(info))
 
+        if sub_parts and not seen_names:
+            raise FileNotFoundError(f'Subpath {subpath!r} not found in ZIP archive {zip_path}')
+
     return extracted_license
+
+
+def _resolve_hardlink_target(
+    member: str,
+    hardlink_targets: dict[str, str],
+    symlinks: set[str],
+    iso_path: Path,
+) -> str:
+    resolved = member
+    seen: set[str] = {resolved}
+    while resolved in hardlink_targets:
+        nxt = hardlink_targets[resolved]
+        if nxt in seen:
+            raise ValueError(f'Hard-link cycle in ISO archive {iso_path}: {member!r}')
+        seen.add(nxt)
+        resolved = nxt
+    if resolved in symlinks:
+        raise ValueError(f'Refusing symlink in ISO archive {iso_path}: {member!r}')
+    return resolved
 
 
 def _extract_iso_with_bsdtar(
@@ -260,6 +308,8 @@ def _extract_iso_with_bsdtar(
     dest_dir: Path,
     subpath: str,
     license_dest: Path | None,
+    *,
+    only_files: set[str] | None = None,
 ) -> Path | None:
     bsdtar = shutil.which('bsdtar')
     if not bsdtar:
@@ -271,35 +321,95 @@ def _extract_iso_with_bsdtar(
         capture_output=True,
         text=True,
     ).stdout.splitlines()
+    verbose_listing = subprocess.run(
+        [bsdtar, '-tvf', str(iso_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    if len(listing) != len(verbose_listing):
+        raise RuntimeError(
+            f'bsdtar -tf ({len(listing)}) and -tvf ({len(verbose_listing)}) line count mismatch '
+            f'for {iso_path}'
+        )
+
+    # Fedora virtio-win ISOs deduplicate identical ISO9660 extents across OS
+    # directories (e.g. viofs/w11/amd64/* -> viofs/2k25/amd64/*). libarchive
+    # exposes those duplicate extents as tar hard-links, so extracting only the
+    # link path fails unless we resolve and extract the canonical target extent.
+    hardlink_targets: dict[str, str] = {}
+    symlinks: set[str] = set()
+    directories: set[str] = set()
+    for raw, vline in zip(listing, verbose_listing):
+        entry = raw.strip()
+        if not entry:
+            continue
+        if vline.startswith('d'):
+            directories.add(entry)
+            continue
+        if vline.startswith('l'):
+            symlinks.add(entry)
+            continue
+        marker = f' {entry} link to '
+        idx = vline.find(marker)
+        if idx != -1:
+            target = vline[idx + len(marker):].strip()
+            _normalize_member_parts(target)
+            hardlink_targets[entry] = target
 
     sub_parts = [p.lower() for p in subpath.strip('/').split('/') if p]
+    allowed_map = {name.lower(): name for name in only_files} if only_files is not None else None
     pkg_members: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
     license_member: str | None = None
 
     for raw in listing:
         entry = raw.strip()
-        if not entry or entry.endswith('/'):
+        if not entry or entry.endswith('/') or entry in directories:
             continue
         parts = _normalize_member_parts(entry)
         if not parts:
             continue
         lower_parts = [p.lower() for p in parts]
         if license_dest is not None and len(parts) == 1 and lower_parts[0] == 'virtio-win_license.txt':
-            license_member = entry
+            if entry in symlinks:
+                raise ValueError(f'Refusing symlink in ISO archive {iso_path}: {entry!r}')
+            license_member = _resolve_hardlink_target(entry, hardlink_targets, symlinks, iso_path)
         elif len(parts) == len(sub_parts) + 1 and lower_parts[:len(sub_parts)] == sub_parts:
-            pkg_members.append((entry, parts[-1]))
+            out_name = parts[-1]
+            if allowed_map is not None:
+                canonical = allowed_map.get(out_name.lower())
+                if canonical is None:
+                    continue
+                out_name = canonical
+            if entry in symlinks:
+                raise ValueError(f'Refusing symlink in ISO archive {iso_path}: {entry!r}')
+            if out_name.lower() in seen_names:
+                raise ValueError(f'Duplicate file {out_name!r} in ISO archive {iso_path}')
+            seen_names.add(out_name.lower())
+            resolved_member = _resolve_hardlink_target(entry, hardlink_targets, symlinks, iso_path)
+            pkg_members.append((resolved_member, out_name))
 
     if not pkg_members:
         raise FileNotFoundError(f'Subpath {subpath!r} not found in ISO {iso_path}')
 
-    members_to_extract = [m for m, _ in pkg_members]
-    if license_member:
+    members_to_extract: list[str] = []
+    seen_extract: set[str] = set()
+    for member, _ in pkg_members:
+        if member not in seen_extract:
+            seen_extract.add(member)
+            members_to_extract.append(member)
+    if license_member and license_member not in seen_extract:
+        seen_extract.add(license_member)
         members_to_extract.append(license_member)
 
     with tempfile.TemporaryDirectory(prefix='vag-iso-extract-') as raw_dir:
         raw_root = Path(raw_dir)
         subprocess.run(
-            [bsdtar, '-xf', str(iso_path), '-C', str(raw_root), '--', *members_to_extract],
+            [
+                bsdtar, '-xf', str(iso_path), '--no-same-permissions',
+                '-C', str(raw_root), '--', *members_to_extract,
+            ],
             check=True,
             capture_output=True,
             text=True,
@@ -307,14 +417,14 @@ def _extract_iso_with_bsdtar(
         dest_dir.mkdir(parents=True, exist_ok=True)
         for member, basename in pkg_members:
             src = raw_root / Path(*_normalize_member_parts(member))
-            if not src.is_file():
+            if not src.is_file() or src.is_symlink():
                 raise FileNotFoundError(f'Failed to extract {member!r} from {iso_path}')
-            shutil.copy2(src, dest_dir / basename)
+            shutil.copyfile(src, dest_dir / basename)
 
         if license_member and license_dest is not None:
             lic_src = raw_root / Path(*_normalize_member_parts(license_member))
-            if lic_src.is_file():
-                shutil.copy2(lic_src, license_dest)
+            if lic_src.is_file() and not lic_src.is_symlink():
+                shutil.copyfile(lic_src, license_dest)
                 return license_dest
     return None
 
@@ -324,6 +434,8 @@ def _copy_extracted_subpath(
     dest_dir: Path,
     subpath: str,
     license_dest: Path | None,
+    *,
+    only_files: set[str] | None = None,
 ) -> Path | None:
     cur = root
     for seg in [p for p in subpath.strip('/').split('/') if p]:
@@ -331,14 +443,22 @@ def _copy_extracted_subpath(
         if not matches:
             raise FileNotFoundError(f'Subpath {subpath!r} not found under {root}')
         cur = matches[0]
+    allowed_map = {name.lower(): name for name in only_files} if only_files is not None else None
     dest_dir.mkdir(parents=True, exist_ok=True)
     for child in sorted(cur.iterdir()):
-        if child.is_file() and not child.is_symlink():
-            shutil.copy2(child, dest_dir / child.name)
+        if not child.is_file() or child.is_symlink():
+            continue
+        out_name = child.name
+        if allowed_map is not None:
+            canonical = allowed_map.get(out_name.lower())
+            if canonical is None:
+                continue
+            out_name = canonical
+        shutil.copyfile(child, dest_dir / out_name)
     if license_dest is not None:
         for child in root.iterdir():
-            if child.is_file() and child.name.lower() == 'virtio-win_license.txt':
-                shutil.copy2(child, license_dest)
+            if child.is_file() and not child.is_symlink() and child.name.lower() == 'virtio-win_license.txt':
+                shutil.copyfile(child, license_dest)
                 return license_dest
     return None
 
@@ -348,11 +468,14 @@ def extract_iso_package(
     dest_dir: Path,
     *,
     subpath: str,
+    only_files: set[str] | None = None,
     license_dest: Path | None = None,
 ) -> Path | None:
     """Extract subpath (and optional virtio-win_license.txt) from an ISO without root."""
     if shutil.which('bsdtar'):
-        return _extract_iso_with_bsdtar(iso_path, dest_dir, subpath, license_dest)
+        return _extract_iso_with_bsdtar(
+            iso_path, dest_dir, subpath, license_dest, only_files=only_files
+        )
 
     sevenz = shutil.which('7z')
     if sevenz:
@@ -367,7 +490,9 @@ def extract_iso_package(
                 capture_output=True,
                 text=True,
             )
-            return _copy_extracted_subpath(raw_root, dest_dir, subpath, license_dest)
+            return _copy_extracted_subpath(
+                raw_root, dest_dir, subpath, license_dest, only_files=only_files
+            )
 
     xorriso = shutil.which('xorriso')
     if xorriso:
@@ -389,7 +514,9 @@ def extract_iso_package(
                     capture_output=True,
                     text=True,
                 )
-            return _copy_extracted_subpath(raw_root, dest_dir, subpath, license_dest)
+            return _copy_extracted_subpath(
+                raw_root, dest_dir, subpath, license_dest, only_files=only_files
+            )
 
     hdiutil = shutil.which('hdiutil')
     if hdiutil and sys.platform == 'darwin':
@@ -401,7 +528,9 @@ def extract_iso_package(
                 text=True,
             )
             try:
-                return _copy_extracted_subpath(Path(mnt_dir), dest_dir, subpath, license_dest)
+                return _copy_extracted_subpath(
+                    Path(mnt_dir), dest_dir, subpath, license_dest, only_files=only_files
+                )
             finally:
                 subprocess.run(
                     [hdiutil, 'detach', '-force', mnt_dir],
@@ -420,13 +549,18 @@ def extract_package_archive(
     dest_dir: Path,
     *,
     subpath: str = '',
+    only_files: set[str] | None = None,
     license_dest: Path | None = None,
 ) -> Path | None:
     """Dispatch archive extraction by file signature / extension (.zip vs .iso)."""
     if zipfile.is_zipfile(archive_path):
-        return extract_zip_package(archive_path, dest_dir, subpath=subpath, license_dest=license_dest)
+        return extract_zip_package(
+            archive_path, dest_dir, subpath=subpath, only_files=only_files, license_dest=license_dest
+        )
     if archive_path.suffix.lower() == '.iso' or subpath:
-        return extract_iso_package(archive_path, dest_dir, subpath=subpath, license_dest=license_dest)
+        return extract_iso_package(
+            archive_path, dest_dir, subpath=subpath, only_files=only_files, license_dest=license_dest
+        )
     raise ValueError(f'Unsupported archive format for {archive_path}')
 
 
@@ -567,11 +701,16 @@ def run_fetch_or_verify(args: argparse.Namespace) -> dict[str, dict[str, object]
         viofs_stage = staging_root / 'viofs-signed-x64'
         license_stage = staging_root / 'virtio-win_license.txt'
 
-        extract_package_archive(wddm_archive, wddm_stage)
+        extract_package_archive(
+            wddm_archive,
+            wddm_stage,
+            subpath=str(wddm_spec['zip_subpath']),
+        )
         extracted_license = extract_package_archive(
             viofs_archive,
             viofs_stage,
             subpath=str(viofs_spec['iso_subpath']),
+            only_files=set(viofs_spec['files'].keys()),  # type: ignore[union-attr]
             license_dest=license_stage,
         )
 

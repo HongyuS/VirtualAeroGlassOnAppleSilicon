@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -196,6 +198,7 @@ def _write_manifest(
     viofs_archive_sha256: str = '',
     wddm_version: str = '100.6.101.58000',
     viofs_version: str = '100.103.104.30200',
+    wddm_zip_subpath: str = '',
 ) -> Path:
     doc = {
         'viogpu3d_signed_x64': {
@@ -211,6 +214,8 @@ def _write_manifest(
             'files': {k: _sha256_bytes(v) for k, v in viofs_files.items()},
         },
     }
+    if wddm_zip_subpath:
+        doc['viogpu3d_signed_x64']['zip_subpath'] = wddm_zip_subpath
     if viofs_archive_sha256:
         doc['viofs_signed_x64']['archive_sha256'] = viofs_archive_sha256
     manifest_path.write_text(json.dumps(doc, indent=2), encoding='utf-8')
@@ -403,6 +408,175 @@ class FetchSignedDriversTests(unittest.TestCase):
         abs_zip = _write_zip(self.td / 'abs.zip', {'/etc/passwd': b'pwn'})
         with self.assertRaisesRegex(ValueError, 'absolute'):
             FETCH_MOD.extract_zip_package(abs_zip, self.td / 'extract_abs')
+
+    def test_nested_multi_segment_zip_and_subpath_guards(self) -> None:
+        """Real upstream viogpu3d-x64-signed.zip wraps all 9 files under drivers/viogpu3d/."""
+        nested_zip = _write_zip(
+            self.td / 'nested-real-layout.zip',
+            {f'drivers/viogpu3d/{k}': v for k, v in self.wddm_files.items()},
+        )
+        nested_sha = FETCH_MOD.sha256_file(nested_zip)
+
+        # 1. Explicit zip_subpath='drivers/viogpu3d' (matching upstream-sources.json) succeeds.
+        manifest_sub = _write_manifest(
+            self.td / 'manifest-zip-subpath.json',
+            wddm_files=self.wddm_files,
+            viofs_files=self.viofs_files,
+            wddm_archive_sha256=nested_sha,
+            viofs_archive_sha256=self.viofs_archive_sha,
+            wddm_zip_subpath='drivers/viogpu3d',
+        )
+        out_sub = self.td / 'out_subpath'
+        with mock.patch.object(
+            win7_cert_validation, 'validate_microsoft_whcp_catalog_file', side_effect=_fake_whcp_chain
+        ):
+            rc = FETCH_MOD.main([
+                '--upstream-sources', str(manifest_sub),
+                '--out-dir', str(out_sub),
+                '--viogpu3d-archive', str(nested_zip),
+                '--viofs-archive', str(self.viofs_archive),
+            ])
+        self.assertEqual(rc, 0)
+        for fname, content in self.wddm_files.items():
+            self.assertEqual((out_sub / 'wddm-signed-x64' / fname).read_bytes(), content)
+
+        # 2. Without zip_subpath, single-leaf multi-segment prefix still strips cleanly.
+        manifest_auto = _write_manifest(
+            self.td / 'manifest-zip-auto.json',
+            wddm_files=self.wddm_files,
+            viofs_files=self.viofs_files,
+            wddm_archive_sha256=nested_sha,
+            viofs_archive_sha256=self.viofs_archive_sha,
+        )
+        out_auto = self.td / 'out_auto'
+        with mock.patch.object(
+            win7_cert_validation, 'validate_microsoft_whcp_catalog_file', side_effect=_fake_whcp_chain
+        ):
+            rc = FETCH_MOD.main([
+                '--upstream-sources', str(manifest_auto),
+                '--out-dir', str(out_auto),
+                '--viogpu3d-archive', str(nested_zip),
+                '--viofs-archive', str(self.viofs_archive),
+            ])
+        self.assertEqual(rc, 0)
+
+        # 3. Mixed / extra nested subdirectories MUST still fail closed!
+        mixed_entries = {f'drivers/viogpu3d/{k}': v for k, v in self.wddm_files.items()}
+        mixed_entries['drivers/viogpu3d/extra/sneaky.dll'] = b'unexpected'
+        mixed_zip = _write_zip(self.td / 'mixed-nested.zip', mixed_entries)
+        with self.assertRaisesRegex(ValueError, 'Unexpected nested path'):
+            FETCH_MOD.extract_zip_package(mixed_zip, self.td / 'extract_mixed_no_sub')
+        with self.assertRaisesRegex(ValueError, 'Unexpected nested path inside subpath'):
+            FETCH_MOD.extract_zip_package(
+                mixed_zip, self.td / 'extract_mixed_with_sub', subpath='drivers/viogpu3d'
+            )
+
+        # 4. Sibling subtree without zip_subpath MUST fail closed!
+        sibling_entries = {f'drivers/viogpu3d/{k}': v for k, v in self.wddm_files.items()}
+        sibling_entries['drivers/other/extra.dll'] = b'unexpected'
+        sibling_zip = _write_zip(self.td / 'sibling-tree.zip', sibling_entries)
+        with self.assertRaisesRegex(ValueError, 'Unexpected nested path'):
+            FETCH_MOD.extract_zip_package(sibling_zip, self.td / 'extract_sibling')
+
+        # 5. Missing zip_subpath MUST fail closed!
+        with self.assertRaisesRegex(FileNotFoundError, 'not found in ZIP archive'):
+            FETCH_MOD.extract_zip_package(
+                nested_zip, self.td / 'extract_missing_sub', subpath='drivers/nonexistent'
+            )
+
+    def test_iso_hardlink_dedup_unpinned_siblings_and_symlink_rejection(self) -> None:
+        """Real Fedora virtio-win ISOs have ISO9660 hard-linked extents + unpinned PDB/EXE files."""
+        # 1. Real ISO with unpinned sibling files (viofs.pdb, virtiofs.exe, virtiofs.pdb)
+        #    matching Fedora virtio-win-0.1.302.iso viofs/w11/amd64/ layout.
+        viofs_with_extras = dict(self.viofs_files)
+        viofs_with_extras['viofs.pdb'] = b'synthetic-viofs-pdb'
+        viofs_with_extras['virtiofs.exe'] = b'synthetic-upstream-virtiofs-exe'
+        viofs_with_extras['virtiofs.pdb'] = b'synthetic-virtiofs-pdb'
+        iso_with_extras = _write_viofs_iso_or_zip(self.td / 'extras_iso', viofs_with_extras, self.license_bytes)
+        manifest_extras = _write_manifest(
+            self.td / 'manifest-iso-extras.json',
+            wddm_files=self.wddm_files,
+            viofs_files=self.viofs_files,
+            wddm_archive_sha256=self.wddm_archive_sha,
+            viofs_archive_sha256=FETCH_MOD.sha256_file(iso_with_extras),
+        )
+        out_extras = self.td / 'out_iso_extras'
+        with mock.patch.object(
+            win7_cert_validation, 'validate_microsoft_whcp_catalog_file', side_effect=_fake_whcp_chain
+        ):
+            rc = FETCH_MOD.main([
+                '--upstream-sources', str(manifest_extras),
+                '--out-dir', str(out_extras),
+                '--viogpu3d-archive', str(self.wddm_zip),
+                '--viofs-archive', str(iso_with_extras),
+            ])
+        self.assertEqual(rc, 0)
+        staged_names = sorted(p.name for p in (out_extras / 'viofs-signed-x64').iterdir())
+        self.assertEqual(staged_names, sorted(self.viofs_files.keys()))
+        self.assertEqual((out_extras / 'virtio-win_license.txt').read_bytes(), self.license_bytes)
+
+        # Adding an unpinned file to staged viofs-signed-x64/ MUST still fail --verify-only.
+        (out_extras / 'viofs-signed-x64/viofs.pdb').write_bytes(b'sneaky')
+        with mock.patch.object(
+            win7_cert_validation, 'validate_microsoft_whcp_catalog_file', side_effect=_fake_whcp_chain
+        ):
+            rc_tampered = FETCH_MOD.main([
+                '--upstream-sources', str(manifest_extras),
+                '--out-dir', str(out_extras),
+                '--verify-only',
+            ])
+        self.assertEqual(rc_tampered, 1)
+
+        # 2. Real bsdtar archive with hard-link deduplication
+        #    (viofs/w11/amd64/* -> viofs/2k25/amd64/*) + unpinned siblings + symlink rejection.
+        if shutil.which('bsdtar'):
+            hl_archive = self.td / 'virtio-win-hardlinks.tar'
+            with tarfile.open(hl_archive, 'w') as tf:
+                lic_info = tarfile.TarInfo('virtio-win_license.txt')
+                lic_info.size = len(self.license_bytes)
+                lic_info.mode = 0o444
+                tf.addfile(lic_info, io.BytesIO(self.license_bytes))
+                for fname, content in viofs_with_extras.items():
+                    base_info = tarfile.TarInfo(f'viofs/2k25/amd64/{fname}')
+                    base_info.size = len(content)
+                    base_info.mode = 0o555
+                    tf.addfile(base_info, io.BytesIO(content))
+                    link_info = tarfile.TarInfo(f'viofs/w11/amd64/{fname}')
+                    link_info.type = tarfile.LNKTYPE
+                    link_info.linkname = f'viofs/2k25/amd64/{fname}'
+                    link_info.mode = 0o555
+                    tf.addfile(link_info)
+
+            hl_dest = self.td / 'hl_extracted'
+            hl_lic = self.td / 'hl_license.txt'
+            got_lic = FETCH_MOD._extract_iso_with_bsdtar(
+                hl_archive,
+                hl_dest,
+                'viofs/w11/amd64',
+                hl_lic,
+                only_files=set(self.viofs_files.keys()),
+            )
+            self.assertEqual(got_lic, hl_lic)
+            self.assertEqual(hl_lic.read_bytes(), self.license_bytes)
+            self.assertEqual(sorted(p.name for p in hl_dest.iterdir()), sorted(self.viofs_files.keys()))
+            for fname, content in self.viofs_files.items():
+                self.assertEqual((hl_dest / fname).read_bytes(), content)
+
+            # Symlink inside subpath MUST fail closed!
+            sym_archive = self.td / 'virtio-win-symlink.tar'
+            with tarfile.open(sym_archive, 'w') as tf:
+                sym_info = tarfile.TarInfo('viofs/w11/amd64/viofs.sys')
+                sym_info.type = tarfile.SYMTYPE
+                sym_info.linkname = '/etc/passwd'
+                tf.addfile(sym_info)
+            with self.assertRaisesRegex(ValueError, 'Refusing symlink'):
+                FETCH_MOD._extract_iso_with_bsdtar(
+                    sym_archive,
+                    self.td / 'sym_extracted',
+                    'viofs/w11/amd64',
+                    None,
+                    only_files=set(self.viofs_files.keys()),
+                )
 
     def test_cache_dir_reuses_valid_archives_and_rejects_corrupted_cache(self) -> None:
         cache_dir = self.td / 'cache'

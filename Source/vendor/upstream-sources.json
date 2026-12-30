@@ -129,6 +129,7 @@
   },
   "viogpu3d_signed_x64": {
     "url": "https://github.com/utmapp/viogpu-wddm/releases/download/v0.6/viogpu3d-x64-signed.zip",
+    "zip_subpath": "drivers/viogpu3d",
     "version": "100.6.101.58000",
     "release_tag": "v0.6",
     "viogpu_wddm_commit": "d25bb08c4a",
@@ -160,6 +161,7 @@
     "iso_subpath": "viofs/w11/amd64",
     "version": "100.103.104.30200",
     "release_tag": "virtio-win-0.1.302-1",
+    "archive_sha256": "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d",
     "min_windows_build": 22000,
     "license": "BSD-3-Clause",
     "license_file": "Source/vendor/licenses/virtio-win-LICENSE.txt",
