@@ -28,6 +28,7 @@ HARNESS_OBJC = r"""
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <servers/bootstrap.h>
 #include <stdbool.h>
@@ -71,9 +72,11 @@ struct VIMSurfaceReleaseMessage {
     uint32_t slot, status;
 };
 
-static void dummy_release_cb(void *opaque, uint64_t ack_ns) {
-    (void)opaque;
+static void surface_release_cb(void *opaque, uint64_t ack_ns) {
     (void)ack_ns;
+    if (opaque) {
+        dispatch_semaphore_signal((__bridge dispatch_semaphore_t)opaque);
+    }
 }
 
 static int g_failures = 0;
@@ -464,6 +467,12 @@ int main(void) {
                           "failed to create race-guard textures fmt=%d", f);
                 }
 
+                /* Static storage keeps the semaphore alive for the detached reaper thread
+                 * even if a failure path destroys rx_port before draining in-flight slots. */
+                static dispatch_semaphore_t s_rel_sem = nil;
+                s_rel_sem = dispatch_semaphore_create(0);
+                CHECK(s_rel_sem != nil, "failed to create release semaphore");
+
                 for (int iter = 0; iter < 16; iter++) {
                     int f = iter % 4;
                     bool is_rgba = (f < 2);
@@ -482,7 +491,7 @@ int main(void) {
                     }
                     bool busy = false;
                     bool submitted = vim_metal_surface_submit((__bridge void *)src_tex,
-                        0, 0, rw, rh, dummy_release_cb, NULL, &busy);
+                        0, 0, rw, rh, surface_release_cb, (__bridge void *)s_rel_sem, &busy);
                     CHECK(submitted && !busy, "surface_submit iter %d failed (busy=%d)", iter, (int)busy);
                     if (linear_mode) {
                         /* Linear shared buffer copied synchronously before submit
@@ -502,7 +511,7 @@ int main(void) {
                     } pkt;
                     memset(&pkt, 0, sizeof(pkt));
                     kern_return_t rkr = mach_msg(&pkt.m.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
-                                                 0, sizeof(pkt), rx_port, 2000, MACH_PORT_NULL);
+                                                 0, sizeof(pkt), rx_port, 5000, MACH_PORT_NULL);
                     CHECK(rkr == KERN_SUCCESS, "iter %d mach_msg recv failed: %d", iter, (int)rkr);
                     if (rkr == KERN_SUCCESS) {
                         IOSurfaceRef got_surf = IOSurfaceLookupFromMachPort(pkt.m.surface.name);
@@ -535,7 +544,8 @@ int main(void) {
                             }
                             CFRelease(got_surf);
                         }
-                        /* Ack release back to reaper so slot returns to pool. */
+                        /* Ack release back to reaper and wait for release_cb so the slot
+                         * is deterministically returned to the 3-slot pool before iter+1. */
                         struct VIMSurfaceReleaseMessage rel;
                         memset(&rel, 0, sizeof(rel));
                         rel.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
@@ -546,9 +556,15 @@ int main(void) {
                         rel.ticket = pkt.m.ticket;
                         rel.slot = pkt.m.slot;
                         rel.status = 0;
-                        mach_msg(&rel.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
-                                 sizeof(rel), 0, MACH_PORT_NULL, 500, MACH_PORT_NULL);
+                        kern_return_t skr = mach_msg(&rel.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                                                     sizeof(rel), 0, MACH_PORT_NULL, 2000, MACH_PORT_NULL);
+                        CHECK(skr == KERN_SUCCESS, "iter %d release mach_msg send failed: %d", iter, (int)skr);
                         mach_port_deallocate(mach_task_self(), pkt.m.surface.name);
+                        if (skr == KERN_SUCCESS) {
+                            long w = dispatch_semaphore_wait(
+                                s_rel_sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+                            CHECK(w == 0, "iter %d timed out waiting for reaper release_cb", iter);
+                        }
                     }
                 }
                 free(zero_pat);
@@ -631,7 +647,7 @@ class VimDisplayMetalScanoutTests(unittest.TestCase):
             env = os.environ.copy()
             env["MTL_DEBUG_LAYER"] = "1"
             result = subprocess.run(
-                (str(probe_bin),), capture_output=True, text=True, env=env, timeout=30
+                (str(probe_bin),), capture_output=True, text=True, env=env, timeout=60
             )
             if result.returncode == 77 and "NO_METAL_DEVICE" in result.stderr:
                 self.skipTest("No Metal GPU device available on this host")
