@@ -32,6 +32,39 @@
 #include "qemu/module.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/rcu.h"
+
+#if !defined(CONFIG_WIN32)
+extern void *hvdbt_hostmem_dma_resolve(uint64_t offset, hwaddr *plen)
+    __attribute__((weak));
+extern bool hvdbt_hostmem_dma_unmap(void *ptr) __attribute__((weak));
+
+static void *virtio_gpu_try_map_hvdbt_hostmem(VirtIOGPU *g,
+                                              hwaddr addr, hwaddr *plen)
+{
+    if (!hvdbt_hostmem_dma_resolve || !plen || *plen == 0) {
+        return NULL;
+    }
+    RCU_READ_LOCK_GUARD();
+    hwaddr xlat = 0;
+    hwaddr mr_len = *plen;
+    MemoryRegion *mr = address_space_translate(VIRTIO_DEVICE(g)->dma_as, addr,
+                                               &xlat, &mr_len, false,
+                                               MEMTXATTRS_UNSPECIFIED);
+    if (!mr || memory_region_is_ram(mr)) {
+        return NULL;
+    }
+    const char *name = memory_region_name(mr);
+    if (!name || strcmp(name, "hostmem-background") != 0) {
+        return NULL;
+    }
+    void *ptr = hvdbt_hostmem_dma_resolve(xlat, &mr_len);
+    if (ptr) {
+        *plen = mr_len;
+    }
+    return ptr;
+}
+#endif
 
 #define VIRTIO_GPU_VM_VERSION 1
 
@@ -993,9 +1026,15 @@ int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
         /* TODO: a common DMA map SG helper */
         do {
             len = l;
-            map = dma_memory_map(VIRTIO_DEVICE(g)->dma_as, a, &len,
-                                 DMA_DIRECTION_TO_DEVICE,
-                                 MEMTXATTRS_UNSPECIFIED);
+            map = NULL;
+#if !defined(CONFIG_WIN32)
+            map = virtio_gpu_try_map_hvdbt_hostmem(g, a, &len);
+#endif
+            if (!map) {
+                map = dma_memory_map(VIRTIO_DEVICE(g)->dma_as, a, &len,
+                                     DMA_DIRECTION_TO_DEVICE,
+                                     MEMTXATTRS_UNSPECIFIED);
+            }
             if (!map) {
                 qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to map MMIO memory for"
                               " element %d\n", __func__, e);
@@ -1006,8 +1045,13 @@ int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
                 struct iovec *new_iov;
                 new_iov = g_try_renew(struct iovec, *iov, v + 16);
                 if (!new_iov) {
-                    dma_memory_unmap(VIRTIO_DEVICE(g)->dma_as, map, len,
-                                     DMA_DIRECTION_TO_DEVICE, len);
+#if !defined(CONFIG_WIN32)
+                    if (!hvdbt_hostmem_dma_unmap || !hvdbt_hostmem_dma_unmap(map))
+#endif
+                    {
+                        dma_memory_unmap(VIRTIO_DEVICE(g)->dma_as, map, len,
+                                         DMA_DIRECTION_TO_DEVICE, len);
+                    }
                     goto err;
                 }
                 *iov = new_iov;
@@ -1015,8 +1059,13 @@ int virtio_gpu_create_mapping_iov(VirtIOGPU *g,
                     uint64_t *new_addr;
                     new_addr = g_try_renew(uint64_t, *addr, v + 16);
                     if (!new_addr) {
-                        dma_memory_unmap(VIRTIO_DEVICE(g)->dma_as, map, len,
-                                         DMA_DIRECTION_TO_DEVICE, len);
+#if !defined(CONFIG_WIN32)
+                        if (!hvdbt_hostmem_dma_unmap || !hvdbt_hostmem_dma_unmap(map))
+#endif
+                        {
+                            dma_memory_unmap(VIRTIO_DEVICE(g)->dma_as, map, len,
+                                             DMA_DIRECTION_TO_DEVICE, len);
+                        }
                         goto err;
                     }
                     *addr = new_addr;
@@ -1054,6 +1103,11 @@ void virtio_gpu_cleanup_mapping_iov(VirtIOGPU *g,
     int i;
 
     for (i = 0; i < count; i++) {
+#if !defined(CONFIG_WIN32)
+        if (hvdbt_hostmem_dma_unmap && hvdbt_hostmem_dma_unmap(iov[i].iov_base)) {
+            continue;
+        }
+#endif
         dma_memory_unmap(VIRTIO_DEVICE(g)->dma_as,
                          iov[i].iov_base, iov[i].iov_len,
                          DMA_DIRECTION_TO_DEVICE,

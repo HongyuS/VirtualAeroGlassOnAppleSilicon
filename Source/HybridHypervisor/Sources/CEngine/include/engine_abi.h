@@ -673,6 +673,11 @@ typedef struct {
     uint32_t host_in_vcpu_run;
     uint32_t host_in_vcpu_run_pad;
     uint64_t host_vcpu_exit_epoch;
+    // Non-zero when Stage-2 maps anonymous demand-paged background RAM at [hostmem_remap_base, hostmem_remap_end) (c0 only).
+    uint32_t hostmem_bg_mapped;
+    // Dekker flag (c0 only): set SEQ_CST by EL1 before installing a background BAR4 PTE;
+    // exchanged to 0 SEQ_CST by host mapHostmemBlob() after writing hostmem_remap[].
+    uint32_t hostmem_bg_installed;
 } EngineCtx;
 
 // Bitmask flags for EngineCtx.direct_flush.

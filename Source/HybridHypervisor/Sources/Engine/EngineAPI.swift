@@ -203,8 +203,8 @@ public func engine_unmap_direct(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt
 }
 
 @_cdecl("engine_register_hostmem")
-public func engine_register_hostmem(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) -> Bool {
-    handle(h).engine.registerHostmem(gpa: gpa, bytes: bytes)
+public func engine_register_hostmem(_ h: OpaquePointer, _ gpa: UInt64, _ backgroundHost: UnsafeMutableRawPointer?, _ bytes: UInt64) -> Bool {
+    handle(h).engine.registerHostmem(gpa: gpa, backgroundHost: backgroundHost, bytes: bytes)
 }
 
 @_cdecl("engine_unregister_hostmem")

@@ -101,6 +101,9 @@ final class CodeCacheGate: @unchecked Sendable {
     var hostmemQuarantine: [HostmemQuarantineEntry] = []
     var hostmemQuarantineBytes: UInt64 = 0
     var hostmemCursor: UInt64 = 0
+    var hostmemBgMapped: Bool = false
+    var hostmemBgGPA: UInt64 = 0
+    var hostmemBgBytes: UInt64 = 0
     var inside = 0
     var flushing = false
     var engines: [Engine] = []
@@ -1513,13 +1516,46 @@ public final class Engine {
         }
     }
 
-    public func registerHostmem(gpa: UInt64, bytes: UInt64) -> Bool {
+    public func registerHostmem(gpa: UInt64, backgroundHost: UnsafeMutableRawPointer? = nil, bytes: UInt64) -> Bool {
         guard bytes > 0, gpa >= ramTop, gpa &+ bytes > gpa else { return false }
         let clamped = min(bytes, kHostmemRemapMaxBytes)
+        let hostPage = UInt64(getpagesize())
+        let arena = hostmemBounceArena
+        let privBase: UInt64 = useLargeIPA ? kPrivIPALarge : kPrivIPA
         var reqGen: UInt64 = 0
         gate.hostmemLock.lock()
+        if gate.hostmemBgMapped {
+            let oldBgGPA = gate.hostmemBgGPA
+            let oldBgBytes = gate.hostmemBgBytes
+            gate.hostmemBgMapped = false
+            gate.hostmemBgGPA = 0
+            gate.hostmemBgBytes = 0
+            engine_ctx_set_hostmem_bg_mapped(firstContext, false)
+            _ = engine_ctx_take_hostmem_bg_installed(firstContext)
+            engine_ctx_set_hostmem_window(firstContext, 0, 0)
+            let relocGen = engine_ctx_bump_hostmem_flush_req(firstContext)
+            gate.hostmemLock.unlock()
+            flushAndDrainActiveVCPUs(reqGen: relocGen, flags: UInt32(DIRECT_FLUSH_ALL))
+            _ = hv_vm_unmap(oldBgGPA, Int(oldBgBytes))
+            gate.hostmemLock.lock()
+        }
         let oldBase = firstContext.pointee.hostmem_remap_base
         let oldEnd = firstContext.pointee.hostmem_remap_end
+        if let bg = backgroundHost {
+            let bgAddr = UInt64(UInt(bitPattern: bg))
+            let aligned = ((gpa | clamped | bgAddr) & (hostPage - 1)) == 0
+            let noArenaOverlap = (arena.bytes == 0) || (gpa + clamped <= arena.base) || (gpa >= arena.base + arena.bytes)
+            let belowPriv = (gpa + clamped <= privBase)
+            if aligned && noArenaOverlap && belowPriv {
+                let rwx = hv_memory_flags_t(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
+                if hv_vm_map(bg, gpa, Int(clamped), rwx) == HV_SUCCESS {
+                    gate.hostmemBgMapped = true
+                    gate.hostmemBgGPA = gpa
+                    gate.hostmemBgBytes = clamped
+                    engine_ctx_set_hostmem_bg_mapped(firstContext, true)
+                }
+            }
+        }
         engine_ctx_set_hostmem_window(firstContext, gpa, gpa + clamped)
         if oldEnd != 0 && (oldBase != gpa || oldEnd != gpa + clamped) {
             reqGen = engine_ctx_bump_hostmem_flush_req(firstContext)
@@ -1533,16 +1569,32 @@ public final class Engine {
 
     public func unregisterHostmem(gpa: UInt64, bytes: UInt64) {
         var reqGen: UInt64 = 0
+        var unmapBg: (gpa: UInt64, bytes: UInt64)?
         gate.hostmemLock.lock()
         let curBase = firstContext.pointee.hostmem_remap_base
         let curEnd = firstContext.pointee.hostmem_remap_end
         if curEnd != 0 && curBase == gpa {
+            engine_ctx_set_hostmem_bg_mapped(firstContext, false)
+            _ = engine_ctx_take_hostmem_bg_installed(firstContext)
             engine_ctx_set_hostmem_window(firstContext, 0, 0)
             reqGen = engine_ctx_bump_hostmem_flush_req(firstContext)
+        }
+        if gate.hostmemBgMapped && gate.hostmemBgGPA == gpa {
+            unmapBg = (gate.hostmemBgGPA, gate.hostmemBgBytes)
+            gate.hostmemBgMapped = false
+            gate.hostmemBgGPA = 0
+            gate.hostmemBgBytes = 0
+            if reqGen == 0 {
+                engine_ctx_set_hostmem_bg_mapped(firstContext, false)
+                reqGen = engine_ctx_bump_hostmem_flush_req(firstContext)
+            }
         }
         gate.hostmemLock.unlock()
         if reqGen != 0 {
             flushAndDrainActiveVCPUs(reqGen: reqGen, flags: UInt32(DIRECT_FLUSH_ALL))
+        }
+        if let bg = unmapBg {
+            _ = hv_vm_unmap(bg.gpa, Int(bg.bytes))
         }
     }
 
@@ -1672,8 +1724,14 @@ public final class Engine {
         engine_hostmem_remap_write(priv, offset4K, pages4K, firstPFN)
         gate.hostmemBlobs[offset4K] = HostmemBlobEntry(
             offset4K: offset4K, pages4K: pages4K, mapIPA: mapIPA, mapBytes: mapBytes)
+        var bgFlushGen: UInt64 = 0
+        if engine_ctx_take_hostmem_bg_installed(firstContext) {
+            bgFlushGen = engine_ctx_bump_hostmem_flush_req(firstContext)
+        }
         gate.hostmemLock.unlock()
-        if evict.shouldKick {
+        if bgFlushGen != 0 {
+            flushAndDrainActiveVCPUs(reqGen: max(evict.reqGen, bgFlushGen), flags: UInt32(DIRECT_FLUSH_HOSTMEM))
+        } else if evict.shouldKick {
             kickHostmemFlushAllVCPUs()
         }
         return true

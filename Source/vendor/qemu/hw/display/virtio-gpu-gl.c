@@ -106,6 +106,8 @@ static void virtio_gpu_gl_reset(VirtIODevice *vdev)
 
 #if !defined(CONFIG_WIN32)
 extern bool hvdbt_hostmem_4k_enabled(void) __attribute__((weak));
+extern void hvdbt_set_hostmem_bg(void *host_ptr, uint64_t size)
+    __attribute__((weak));
 extern void hvdbt_hostmem_rw(uint64_t offset, void *buf, uint64_t size, bool is_write)
     __attribute__((weak));
 
@@ -184,22 +186,24 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
 
 #if !defined(CONFIG_WIN32)
     if (virtio_gpu_hostmem_enabled(b->conf)) {
+        map = qemu_ram_mmap(-1, b->conf.hostmem, qemu_real_host_page_size(),
+                            0, 0);
+        if (map == MAP_FAILED) {
+            error_setg_errno(errp, errno,
+                             "virgl hostmem region could not be initialized");
+            return;
+        }
+
+        gl->hostmem_mmap = map;
         if (hvdbt_hostmem_4k_enabled && hvdbt_hostmem_4k_enabled()) {
-            gl->hostmem_mmap = NULL;
+            if (hvdbt_set_hostmem_bg) {
+                hvdbt_set_hostmem_bg(gl->hostmem_mmap, b->conf.hostmem);
+            }
             memory_region_init_io(&gl->hostmem_background, NULL,
                                   &virtio_gpu_hvdbt_hostmem_ops, gl,
                                   "hostmem-background", b->conf.hostmem);
             memory_region_add_subregion(&b->hostmem, 0, &gl->hostmem_background);
         } else {
-            map = qemu_ram_mmap(-1, b->conf.hostmem, qemu_real_host_page_size(),
-                                0, 0);
-            if (map == MAP_FAILED) {
-                error_setg_errno(errp, errno,
-                                 "virgl hostmem region could not be initialized");
-                return;
-            }
-
-            gl->hostmem_mmap = map;
             memory_region_init_ram_ptr(&gl->hostmem_background, NULL,
                                        "hostmem-background", b->conf.hostmem,
                                        gl->hostmem_mmap);
@@ -244,6 +248,17 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
     }
 
     gl->renderer_state = RS_START;
+
+#if !defined(CONFIG_WIN32)
+    if (gl->hostmem_mmap &&
+        hvdbt_hostmem_4k_enabled && hvdbt_hostmem_4k_enabled()) {
+        if (hvdbt_set_hostmem_bg) {
+            hvdbt_set_hostmem_bg(NULL, 0);
+        }
+        qemu_ram_munmap(-1, gl->hostmem_mmap, g->parent_obj.conf.hostmem);
+        gl->hostmem_mmap = NULL;
+    }
+#endif
 
     g_array_unref(g->capset_ids);
 

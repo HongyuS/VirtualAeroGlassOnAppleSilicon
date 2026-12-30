@@ -793,6 +793,29 @@ static inline bool resolve_direct_ipa(u64 gpa, u64 *out_ipa, bool *out_is_hostme
                         *out_is_hostmem = true;
                     return true;
                 }
+                if (__atomic_load_n(&c0->hostmem_bg_mapped, __ATOMIC_ACQUIRE)) {
+                    if (out_ipa) {
+                        // Dekker protocol paired with host mapHostmemBlob():
+                        // publish hostmem_bg_installed=1 (SEQ_CST), then re-read
+                        // hostmem_remap[off4k] (SEQ_CST) so a concurrent blob map
+                        // either becomes visible here or observes bg_installed=1
+                        // and flushes stale background PTEs before returning.
+                        __atomic_store_n(&c0->hostmem_bg_installed, 1u, __ATOMIC_SEQ_CST);
+                        pfn = __atomic_load_n(&hostmem_remap[off4k], __ATOMIC_SEQ_CST);
+                        if (pfn) {
+                            *out_ipa = ((u64)pfn << 12) | (gpa & 0xfffULL);
+                            if (out_is_hostmem)
+                                *out_is_hostmem = true;
+                            return true;
+                        }
+                        if (!__atomic_load_n(&c0->hostmem_bg_mapped, __ATOMIC_ACQUIRE))
+                            return false;
+                        *out_ipa = gpa;
+                    }
+                    if (out_is_hostmem)
+                        *out_is_hostmem = true;
+                    return true;
+                }
             }
             return false;
         }

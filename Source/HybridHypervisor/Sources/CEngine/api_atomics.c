@@ -450,6 +450,16 @@ void engine_ctx_set_hostmem_window(void *ctx, uint64_t base, uint64_t end) {
     }
 }
 
+void engine_ctx_set_hostmem_bg_mapped(void *ctx0, bool mapped) {
+    EngineCtx *c0 = ctx0;
+    __atomic_store_n(&c0->hostmem_bg_mapped, mapped ? 1u : 0u, __ATOMIC_SEQ_CST);
+}
+
+bool engine_ctx_take_hostmem_bg_installed(void *ctx0) {
+    EngineCtx *c0 = ctx0;
+    return __atomic_exchange_n(&c0->hostmem_bg_installed, 0u, __ATOMIC_SEQ_CST) != 0u;
+}
+
 void engine_ctx_set_hostmem_arena(void *ctx0, uint64_t base, uint64_t end) {
     EngineCtx *c0 = ctx0;
     if (end == 0) {
@@ -525,6 +535,9 @@ void engine_hostmem_remap_write(void *priv, uint64_t offset_4k, uint64_t pages_4
     for (uint64_t k = 0; k < pages_4k; k++) {
         __atomic_store_n(&tbl[offset_4k + k], first_ipa_pfn + (uint32_t)k, __ATOMIC_RELEASE);
     }
+    // Pair SEQ_CST with monitor resolve_direct_ipa() Dekker re-read so a concurrent
+    // background PTE install either observes the new remap entry or triggers a flush.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
 void engine_hostmem_remap_clear(void *priv, uint64_t offset_4k, uint64_t pages_4k) {

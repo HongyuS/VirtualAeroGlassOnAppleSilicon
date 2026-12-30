@@ -126,7 +126,9 @@ bool engine_remap_direct(EngineHandle *engine, uint64_t gpa, void *host, uint64_
 // Takes it out again, while no guest code is running on the vCPU.
 void engine_unmap_direct(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 // 4 KiB-granule PCI BAR4 (virtio-gpu hostmem) window + blob remapping onto 16 KiB Stage-2 IPAs.
-bool engine_register_hostmem(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
+// When background_host is non-NULL, Stage-2 maps it at [gpa, gpa + bytes) so non-blob BAR4 accesses
+// (e.g. Windows 7 WDDM 1.1 GDI primaries) work natively until overlaid by map_hostmem_blob().
+bool engine_register_hostmem(EngineHandle *engine, uint64_t gpa, void *background_host, uint64_t bytes);
 void engine_unregister_hostmem(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 bool engine_map_hostmem_blob(EngineHandle *engine, uint64_t offset, void *host, uint64_t bytes);
 void engine_unmap_hostmem_blob(EngineHandle *engine, uint64_t offset, uint64_t bytes);
@@ -302,6 +304,8 @@ bool engine_ctx_has_host_kick(void *ctx);
 void engine_ctx_set_host_kick(void *ctx);
 bool engine_ctx_take_host_kick(void *ctx);
 void engine_ctx_set_hostmem_window(void *ctx, uint64_t base, uint64_t end);
+void engine_ctx_set_hostmem_bg_mapped(void *ctx0, bool mapped);
+bool engine_ctx_take_hostmem_bg_installed(void *ctx0);
 void engine_ctx_set_hostmem_arena(void *ctx0, uint64_t base, uint64_t end);
 bool engine_ctx_ipa_in_hostmem_window(void *ctx0, uint64_t ipa);
 uint64_t engine_ctx_bump_hostmem_flush_req(void *ctx0);
