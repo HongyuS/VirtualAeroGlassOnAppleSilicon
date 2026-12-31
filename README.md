@@ -1,19 +1,12 @@
 # Virtual Aero Glass on Apple silicon
 
-Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native, and with **no Rosetta 2**. Enjoy **Microsoft-signed Windows 11 drivers with UEFI Secure Boot and no Test Mode watermark**, real **Windows Vista & Windows 7 Aero Glass**, modern **3D games (DirectX 8–12, Vulkan 1.4, OpenGL)**, **one-click Windows installation**, **fast shared folders**, and **Windows 11 TPM 2.0** right out of the box.
+Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native, and with **no Rosetta 2**. Windows 11 works right out of the box with **official Microsoft-signed drivers, Secure Boot, and no Test Mode watermark**. You also get real **Windows Vista & Windows 7 Aero Glass**, modern **3D games (DirectX 8–12, Vulkan, OpenGL)**, **one-click Windows install**, and **fast file sharing** between Mac and Windows.
 
 <p align="center">
   <a href="https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Aero Glass"></a>
 </p>
 
 Virtual Aero Glass is a community fork and is not affiliated with or endorsed by UTM / Turing Software, LLC, Red Hat, Inc., VirtualBuddy, Parallels Desktop, Microsoft, or Apple. Contributions are welcome!
-
-## Related Apple Silicon Project
-
-> [!TIP]
-> Also check out [**AotianNeo/VirtualIntelMacOnAppleSilicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon):
-> - **Major speed breakthroughs**: Many of the CPU and translator speedups in Virtual Aero Glass were inspired by `AotianNeo`'s pioneering work on Hybrid Hypervisor.
-> - **No Test Mode required on Windows 11**: Virtual Aero Glass now defaults to **Standard (Microsoft-Signed)** drivers with UEFI Secure Boot enabled on 64-bit Windows 11 — avoiding the Windows Test Mode watermark out of the box, with an optional switch to **High Performance (Test Mode)** for maximum DirectX 11 throughput and full Windows XP–10 support. `AotianNeo`'s fork remains a great lightweight alternative focused exclusively on modern Windows.
 
 ## Showcase
 
@@ -40,8 +33,8 @@ Virtual Aero Glass is a community fork and is not affiliated with or endorsed by
 
 | Windows Version | 64-bit / 32-bit | What Works |
 |---|---|---|
-| **Windows 11** *(24H2 / 26H2)* | 64-bit | **Standard (Microsoft-Signed) drivers + UEFI Secure Boot + no Test Mode watermark by default** · Built-in TPM 2.0 + fast NVMe storage · DirectX 8–11, Vulkan 1.4, OpenGL out of the box · **+ DirectX 12 & OpenGL 4.2** with optional Apple D3DMetal · Fast WHQL `Z:` shared folders · Optional switch to **High Performance (Test Mode)** for peak DirectX 11 speed |
-| **Windows 10** *(1507–22H2)* | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 out of the box · **+ DirectX 12 & OpenGL 4.2** on 22H2 with optional Apple D3DMetal · Fast `Z:` shared folders *(uses Test Mode drivers)* |
+| **Windows 11** *(24H2 / 26H2)* | 64-bit | **Official Microsoft-signed drivers, Secure Boot & no watermark by default** · Built-in TPM 2.0 + fast NVMe storage · DirectX 8–11, Vulkan 1.4, OpenGL out of the box · **+ DirectX 12 & OpenGL 4.2** with optional Apple D3DMetal · Fast `Z:` shared folders |
+| **Windows 10** *(1507–22H2)* | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 out of the box · **+ DirectX 12 & OpenGL 4.2** on 22H2 with optional Apple D3DMetal · Fast `Z:` shared folders *(uses Test Mode)* |
 | **Windows 8 / 8.1** | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Crisp Retina scaling · Fast `Z:` shared folders |
 | **Windows 7 SP1** | 64-bit & 32-bit | **Real Aero Glass** (no hacks, Windows Experience Index **7.9**) · DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Fast `Z:` shared folders · Optional modern HTTPS fix |
 | **Windows Vista SP2** | 64-bit & 32-bit | **Real Aero Glass** (WinSAT **5.9**) · DirectX 8–10 (+ DirectX 11 with Microsoft Platform Update) · `Z:` shared folders · Audio out of the box |
@@ -49,7 +42,7 @@ Virtual Aero Glass is a community fork and is not affiliated with or endorsed by
 
 ## How 3D Graphics & Driver Modes Work
 
-Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate pieces so you get hardware 3D right after install — with two selectable **DirectX backends** and (on 64-bit Windows 11) two selectable **driver modes**:
+Virtual Aero Glass gives you hardware 3D right after install. In **Settings → Graphics**, you can choose your **DirectX backend** — and on Windows 11, you can choose between **Microsoft-signed drivers** or **High Performance mode**:
 
 ### DirectX Backend (Works in Both Driver Modes)
 
@@ -58,25 +51,25 @@ Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate p
 | **Built-in DXMT** *(default)* | **DirectX 8, 9, 10, 11** (Vista–Win11) | **Vulkan 1.4** via LunarG KosmicKrisp *(no MoltenVK)* | **OpenGL 2.1** via hardware Zink over Vulkan *(software fallback: 3.3)* | macOS 26 or 27 |
 | **Optional Apple D3DMetal 4.0 beta 4+** *(bring your own)* | **DirectX 8–11 + DirectX 12** (Win10 22H2 & Win11) | **Vulkan 1.4** via LunarG KosmicKrisp | **OpenGL 4.2** via `OpenGLOn12` (runs on top of DirectX 12) | macOS 27+ |
 
-### Windows Driver Mode (Windows 11 64-bit, Build 22000+)
+### Windows Driver Mode (Windows 11)
 
-| Driver Mode (Settings → Graphics) | Windows Versions | UEFI Secure Boot & Test Mode | 3D API Coverage & Trade-offs |
+| Driver Mode (Settings → Graphics) | Windows Versions | Secure Boot & Watermark | What You Get |
 |---|---|---|---|
-| **Standard (Microsoft-Signed)** *(default on new Win11 VMs)* | Windows 11 64-bit (`build 22000+`) | **UEFI Secure Boot ON**, **Test Mode OFF** (no desktop watermark) | Unmodified Microsoft-signed `viogpu3d.sys` & `viofs.sys` for DirectX 10–12 + hybrid user-mode DirectX 9, Vulkan 1.4, and OpenGL for standard desktop apps. Strictly signed (CIG) or Microsoft Store (UWP) apps use Microsoft-signed DirectX 10–12 only (and may fall back to GDI OpenGL 1.1). Heavy DirectX 11 games can run slightly slower than in High Performance mode; 32-bit OpenGL-on-D3D12 apps require built-in DXMT or High Performance mode. |
-| **High Performance (Test Mode)** | Windows XP–11 (64-bit & 32-bit) | Secure Boot OFF, Windows Test Mode ON (desktop watermark) | Full multi-OS WDDM 1.0–2.2 & Aero Glass (Vista/Win7), maximum DirectX 11 throughput, and full desktop/Store DirectX 8–12, Vulkan 1.4, and OpenGL support. |
+| **Standard (Microsoft-Signed)** *(default on Windows 11)* | Windows 11 (64-bit) | **Secure Boot ON**, **no watermark** | Uses official Microsoft-signed drivers so Windows 11 stays clean and protected, while still running DirectX 8–12, Vulkan 1.4, and OpenGL games and apps. *(A few locked-down Microsoft Store apps only use DirectX, and heavy DirectX 11 games can run slightly faster in High Performance mode.)* |
+| **High Performance (Test Mode)** | Windows XP–11 (64-bit & 32-bit) | Secure Boot OFF, small "Test Mode" watermark in the corner | **Fastest DirectX 11 gaming speed** and full support for older Windows versions (XP through 10, including Vista & Windows 7 Aero Glass) as well as all desktop and Microsoft Store apps. |
 
 ## Quick Start (3 Easy Steps)
 
 1. **Download & install** `VirtualAeroGlass.dmg` (or `.zip`) from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases).
-2. **Drop in any Windows ISO** (XP SP3 through Windows 11 26H2): the app recognizes your Windows version automatically, lets you pick a username and disk size, enables **Standard (Microsoft-Signed) drivers + UEFI Secure Boot** automatically for Windows 11, and installs Windows hands-free with a live preview (click **Take Over** anytime for manual control).
+2. **Drop in any Windows ISO** (XP SP3 through Windows 11 26H2): the app spots your Windows version automatically, lets you pick a username and disk size, turns on Microsoft-signed drivers and Secure Boot automatically for Windows 11, and installs Windows hands-free with a live preview (click **Take Over** anytime for manual control).
 3. **Wait for the desktop**: drivers, shared folders (`Z:`), clipboard sync, and Aero Glass (on Vista/Win7) are installed automatically — no manual driver hunting required.
-   - *Already have a VM?* Click **Actions → Install Guest Tools…** and run **`Setup.exe`** on the CD drive. On Windows 11, you can switch between **Standard (Microsoft-Signed)** and **High Performance (Test Mode)** anytime in **Settings → Graphics → Driver Mode** (and toggle **UEFI Secure Boot** under **Settings → Security** once Microsoft-signed drivers are active).
+   - *Already have a VM?* Click **Actions → Install Guest Tools…** and run **`Setup.exe`** on the CD drive. On Windows 11, you can switch driver modes anytime in **Settings → Graphics → Driver Mode** (and toggle **Secure Boot** under **Settings → Security**).
    - *Want DirectX 12 & OpenGL 4.2 on Windows 10/11?* On macOS 27+, open **Virtual Aero Glass → D3DMetal Setup…** to select your own copy of Apple's `D3DMetal.framework` (4.0 beta 4+), then switch **Settings → Graphics → DirectX Backend** to **Apple D3DMetal**.
    - *Need modern websites on Vista or Windows 7?* Turn on **Settings → Hardware → Network → Enable modern HTTPS**.
 
 ## Highlights
 
-- **No Test Mode Watermark on Windows 11**: New 64-bit Windows 11 VMs boot with **UEFI Secure Boot** and **Standard (Microsoft-Signed)** graphics and VirtIO-FS drivers by default, while keeping hardware DirectX 8–12, Vulkan 1.4, and OpenGL available for standard desktop apps — and allowing one-click switching to **High Performance (Test Mode)** whenever you want peak DirectX 11 performance.
+- **Clean Windows 11 Experience (No Watermark)**: New Windows 11 VMs boot with Secure Boot and official Microsoft-signed drivers by default, with a one-click switch to High Performance mode whenever you want top DirectX 11 speed.
 - **Hands-Free Windows Setup**: Works from Windows XP SP3 all the way to Windows 11 26H2, including optional automatic downloads of official Microsoft updates for Vista and Windows 7 (saved locally on your Mac, never bundled).
 - **Smooth Display & Gaming Feel**: ProMotion up to 144 Hz, sharp Retina scaling, automatic window resizing, 3D mouse lock (`⌘⇧M`), 5-button mouse support, and a pinnable **FPS / Performance HUD** (`⌘⌥P`).
 - **Fast Native Speed**: Translates modern x86/x64 Windows instructions directly to Apple silicon ARM64 (no Rosetta 2), supports up to 64 virtual CPU cores and 512 GB RAM, and uses fast NVMe disks on Windows 10/11.
@@ -98,7 +91,7 @@ Any **Apple silicon Mac** (M1 / M2 / M3 / M4 series) running **macOS 26 Tahoe** 
 
 ### Does Windows 11 require Windows Test Mode?
 
-No. New 64-bit **Windows 11** (`build 22000+`) VMs default to **Standard (Microsoft-Signed)** graphics (`viogpu3d.sys`) and shared-folder (`viofs.sys`) drivers with **UEFI Secure Boot enabled** and **Test Mode disabled** (no desktop watermark). Both built-in **DXMT** and optional **Apple D3DMetal 4.0 beta 4+** work in Standard mode, alongside hardware DirectX 9, Vulkan 1.4, and OpenGL support for standard desktop apps. You can switch an existing Windows 11 VM between **Standard (Microsoft-Signed)** and **High Performance (Test Mode)** anytime in **Settings → Graphics → Driver Mode**. Windows XP through Windows 10 (and 32-bit guests) continue to use the Test Mode multi-OS driver track.
+No. New 64-bit **Windows 11** VMs use **Standard (Microsoft-Signed)** drivers with **Secure Boot enabled** and **no desktop watermark** — and both built-in DXMT and optional Apple D3DMetal work in this mode. If you want maximum DirectX 11 gaming speed, you can switch to **High Performance (Test Mode)** anytime in **Settings → Graphics → Driver Mode**. Older Windows versions (XP through 10) still use Test Mode.
 
 ### How fast is it?
 
@@ -112,6 +105,14 @@ Full numbers and settings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 1. Check **Virtual Aero Glass → Check for Updates…** (or [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases)) and temporarily disable macOS injection tweaks such as [Ammonia](https://github.com/CoreBedtime/ammonia).
 2. [Open a GitHub issue](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/issues?q=is%3Aissue) with what happened, a screenshot, and the zip file from **Settings → Export Diagnostics**.
+
+## Related Project
+
+Also check out [**ChimeraVM**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon) by `AotianNeo` — a sister fork built on the same Hybrid Hypervisor engine, with its own strengths:
+
+- **Top-tier CPU speed & battery life**: Pushes raw x86/x64 translation speed hard (many of the CPU speedups in Virtual Aero Glass started from `AotianNeo`'s work) and smartly throttles background VMs to save power.
+- **Snappy desktop & Mac trackpad feel**: Offers 1000 Hz mouse polling, native Windows Precision Touchpad support, smooth high-refresh VSync when focused, and a clean stock VMware Tools setup.
+- **Easy to try side by side**: Uses its own app ID and separate VM folder so you can install it right next to Virtual Aero Glass with zero conflicts, with fresh builds on every push in GitHub Actions and built-in debug hooks for AI coding agents.
 
 ## Credits & Third-Party Licenses
 
