@@ -1630,6 +1630,23 @@
         }
       }
     },
+    "common.switch" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换"
+          }
+        }
+      }
+    },
     "creation.2f-gb-downloaded" : {
       "comment" : "VIMNewMachineWindow.m: %.2f GB downloaded",
       "extractionState" : "manual",
@@ -2359,6 +2376,23 @@
         }
       }
     },
+    "creation.driver-mode.test-mode-warning" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Faster heavy DirectX 11 games. Turns off Secure Boot and shows a desktop watermark."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重度DirectX 11游戏性能更高；关闭安全启动并显示桌面水印。"
+          }
+        }
+      }
+    },
     "creation.enable-file-sharing" : {
       "comment" : "VIMNewMachineWindow.m: Enable File Sharing",
       "extractionState" : "manual",
@@ -2731,6 +2765,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "ISO映像：%@"
+          }
+        }
+      }
+    },
+    "creation.label.driver-mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drivers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动模式"
           }
         }
       }
@@ -11518,6 +11569,57 @@
         }
       }
     },
+    "menu.driver-mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Driver Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动模式"
+          }
+        }
+      }
+    },
+    "menu.driver-mode.custom" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "High Performance (Test Mode)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高性能（测试模式）"
+          }
+        }
+      }
+    },
+    "menu.driver-mode.signed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard (Microsoft-Signed)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准（微软签名）"
+          }
+        }
+      }
+    },
     "menu.edit" : {
       "comment" : "VIMMenuController.m: Edit",
       "extractionState" : "manual",
@@ -13115,6 +13217,108 @@
         }
       }
     },
+    "ovmf.pk-cert-gen-failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not generate UEFI Platform Key certificate: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法生成UEFI平台密钥证书：%@"
+          }
+        }
+      }
+    },
+    "ovmf.vars-corrupt-record" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Corrupt variable record in OVMF_VARS.fd."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd中的变量记录已损坏。"
+          }
+        }
+      }
+    },
+    "ovmf.vars-invalid-fvh" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd has an unrecognized Firmware Volume header."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd固件卷标头无法识别。"
+          }
+        }
+      }
+    },
+    "ovmf.vars-invalid-store" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd does not contain a healthy UEFI Authenticated Variable Store."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd不包含有效的UEFI认证变量存储区。"
+          }
+        }
+      }
+    },
+    "ovmf.vars-store-full" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd variable store does not have enough space for UEFI Secure Boot keys."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd空间不足，无法写入UEFI安全启动密钥。"
+          }
+        }
+      }
+    },
+    "ovmf.vars-too-small" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd is too small."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OVMF_VARS.fd文件过小。"
+          }
+        }
+      }
+    },
     "qmpconnection.an-unexpected-control-response-was-received" : {
       "comment" : "VIMQMPConnection.m: An unexpected control response was received.",
       "extractionState" : "manual",
@@ -13956,6 +14160,210 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "请选择其他映像前，先断开此驱动器当前的映像。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.agent-not-connected" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mount the Guest Tools disc and run Setup.exe inside Windows to switch driver modes."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请挂载客户机工具光盘并在Windows中运行Setup.exe以切换驱动模式。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-running" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables Windows Test Mode (shows a desktop watermark) for faster heavy DirectX 11 games. Windows will restart."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将开启Windows测试模式（桌面显示水印）以提升重度DirectX 11游戏性能。Windows将自动重启。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-running-sb" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables Windows Test Mode (shows a desktop watermark) and turns off UEFI Secure Boot for faster heavy DirectX 11 games. Windows will restart."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将开启Windows测试模式（桌面显示水印）并关闭UEFI安全启动，以提升重度DirectX 11游戏性能。Windows将自动重启。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-stopped" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "After starting Windows, open Actions → Install Guest Tools… and run Setup.exe to enable High Performance (Test Mode) drivers (shows a desktop watermark)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启动Windows后，请点击“操作”→“安装客户机工具…”并运行Setup.exe以启用高性能（测试模式）驱动（桌面将显示水印）。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-stopped-sb" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turns off UEFI Secure Boot. After starting Windows, open Actions → Install Guest Tools… and run Setup.exe to switch drivers (shows a desktop watermark)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将关闭UEFI安全启动。启动Windows后，请点击“操作”→“安装客户机工具…”并运行Setup.exe以完成驱动切换（桌面将显示水印）。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-custom-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch to High Performance (Test Mode)?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换到高性能（测试模式）？"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-signed-running" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 11 will install Microsoft-signed drivers, turn off Test Mode (removing the watermark), and restart. Standard apps keep hardware DirectX, OpenGL, and Vulkan; heavy DirectX 11 games may run slightly slower."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 11将安装微软签名驱动、关闭测试模式（移除桌面水印）并重启。常规桌面应用仍支持DirectX、OpenGL和Vulkan硬件加速；重度DirectX 11游戏性能可能略低。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-signed-stopped" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "After starting Windows 11, open Actions → Install Guest Tools… and run Setup.exe to install Microsoft-signed drivers and turn off Test Mode. Standard apps keep hardware DirectX, OpenGL, and Vulkan; heavy DirectX 11 games may run slightly slower."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启动Windows 11后，请点击“操作”→“安装客户机工具…”并运行Setup.exe以安装微软签名驱动并关闭测试模式。常规桌面应用仍支持DirectX、OpenGL和Vulkan硬件加速；重度DirectX 11游戏性能可能略低。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.confirm-signed-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch to Standard (Microsoft-Signed)?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换到标准（微软签名）？"
+          }
+        }
+      }
+    },
+    "session.driver-mode.failed-detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open the Guest Tools disc in Windows Explorer and run Setup.exe."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在Windows资源管理器中打开客户机工具光盘并运行Setup.exe。"
+          }
+        }
+      }
+    },
+    "session.driver-mode.failed-title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could Not Switch Driver Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法切换驱动模式"
+          }
+        }
+      }
+    },
+    "session.driver-mode.switch-and-restart" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch & Restart"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换并重启"
           }
         }
       }
@@ -15246,6 +15654,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "请打开完整的Virtual Aero Glass应用以连接磁盘映像。"
+          }
+        }
+      }
+    },
+    "session.ovmf-secure-boot-sync-failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not configure UEFI Secure Boot NVRAM: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法配置UEFI安全启动NVRAM：%@"
           }
         }
       }
@@ -18273,6 +18698,108 @@
         }
       }
     },
+    "settings.driver-mode.custom" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "High Performance (Test Mode)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高性能（测试模式）"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Driver Mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动模式"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.signed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard (Microsoft-Signed)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准（微软签名）"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.test-mode-warning" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Faster heavy DirectX 11 games. Shows a Test Mode watermark; Secure Boot is off."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重度DirectX 11游戏性能更高；显示测试模式水印且关闭安全启动。"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Driver Mode:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "驱动模式："
+          }
+        }
+      }
+    },
+    "settings.driver-mode.tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard (Microsoft-Signed) supports UEFI Secure Boot with no watermark and hardware DirectX, OpenGL, and Vulkan for standard apps (strictly signed or Microsoft Store apps use Microsoft-signed DirectX only). High Performance (Test Mode) can run heavy DirectX 11 games faster, with a Windows Test Mode watermark."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准（微软签名）模式支持UEFI安全启动且无桌面水印，为常规桌面应用提供DirectX、OpenGL和Vulkan硬件加速（受严格签名限制或Microsoft Store应用仅使用微软签名DirectX）。高性能（测试模式）在重度DirectX 11游戏中性能更高，但会显示Windows测试模式水印。"
+          }
+        }
+      }
+    },
     "settings.enter-a-local-port-from-1024-65535" : {
       "comment" : "VIMMachineSettings.m: Enter a local port from 1024–65535.",
       "extractionState" : "manual",
@@ -19218,6 +19745,74 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "缩放滤镜："
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.enable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable UEFI Secure Boot"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用UEFI安全启动"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.requires-signed-drivers" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start Windows and install Standard (Microsoft-Signed) drivers from Guest Tools before enabling Secure Boot."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先启动Windows并通过客户机工具安装标准（微软签名）驱动，再启用安全启动。"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.stop-to-change" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down to change Secure Boot."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭虚拟机后方可更改安全启动。"
+          }
+        }
+      }
+    },
+    "settings.security.secure-boot.unavailable-test-mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unavailable in Test Mode. Switch Driver Mode to Standard in Graphics settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "测试模式下不可用。请在图形设置中将驱动模式切换为标准（微软签名）。"
           }
         }
       }
@@ -29375,6 +29970,58 @@
         }
       }
     },
+    "winagent.driver-track-busy" : {
+      "comment" : "VIMWindowsGuestAgent.m: Concurrent driver track switch rejected",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Another Windows driver switch is already in progress."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已有另一个Windows驱动切换任务正在进行。"
+          }
+        }
+      }
+    },
+    "winagent.driver-track-invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unsupported driver mode."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不支持的驱动模式。"
+          }
+        }
+      }
+    },
+    "winagent.driver-track-timeout" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Timed out waiting for Windows driver switch to finish."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "等待Windows切换驱动超时。"
+          }
+        }
+      }
+    },
     "winagent.stopped" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -34943,24 +35590,6 @@
         }
       }
     },
-    "appdelegate.about-credits-winfsp" : {
-      "comment" : "AppDelegate.m: About panel credits with WinFsp",
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, KosmicKrisp, virglrenderer, viogpu-wddm, swtpm, and WinFsp\n%@\n%@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Virtual Aero Glass由HongyuS开发\n基于nfzerox的Virtual Intel Mac与Sam Henri Gold的融合式硬件加速虚拟化\n%@\n由DXMT、KosmicKrisp、virglrenderer、viogpu-wddm、swtpm与WinFsp驱动\n%@\n%@"
-          }
-        }
-      }
-    },
     "settings.vram.label" : {
       "comment" : "VIMMachineSettings.m: Video memory popup accessibility label",
       "extractionState" : "manual",
@@ -38515,6 +39144,879 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "USB请求无效。"
+          }
+        }
+      }
+    },
+    "creation.driver-mode.signed-hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enables UEFI Secure Boot with no desktop watermark."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动启用UEFI安全启动，无桌面水印。"
+          }
+        }
+      }
+    },
+    "session.banner.short.eject-disc" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eject Installer Disc"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "推出安装光盘"
+          }
+        }
+      }
+    },
+    "session.banner.short.notice" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notice"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "提示"
+          }
+        }
+      }
+    },
+    "session.banner.short.restart-required" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart Required"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要重启"
+          }
+        }
+      }
+    },
+    "session.banner.short.update-tools" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update Guest Tools"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新客户机工具"
+          }
+        }
+      }
+    },
+    "session.banner.short.win7-updates" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 7 Updates"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows 7更新"
+          }
+        }
+      }
+    },
+    "session.banner.short.win7-updating" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updating Windows 7…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在更新Windows 7…"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.hint-signed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No watermark. Supports UEFI Secure Boot and hardware 3D."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无桌面水印，支持UEFI安全启动与硬件3D加速。"
+          }
+        }
+      }
+    },
+    "settings.driver-mode.pending-switch" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start Windows and run Setup.exe from Guest Tools to finish switching."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请启动Windows并运行客户机工具中的Setup.exe以完成切换。"
+          }
+        }
+      }
+    },
+    "about.window-title" : {
+      "comment" : "VIMAboutWindowController.m: About window title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "About Virtual Aero Glass"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关于Virtual Aero Glass"
+          }
+        }
+      }
+    },
+    "about.version-build" : {
+      "comment" : "VIMAboutWindowController.m: Version and build label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version %@ (Build %@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版本%@（构建%@）"
+          }
+        }
+      }
+    },
+    "about.version-only" : {
+      "comment" : "VIMAboutWindowController.m: Version only label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "版本%@"
+          }
+        }
+      }
+    },
+    "about.version-development" : {
+      "comment" : "VIMAboutWindowController.m: Development build fallback label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Development Build"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开发构建"
+          }
+        }
+      }
+    },
+    "about.tagline" : {
+      "comment" : "VIMAboutWindowController.m: Header tagline",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hardware-accelerated x86/x64 Windows virtual machines on Apple silicon."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在Apple芯片上硬件加速运行x86/x64 Windows虚拟机。"
+          }
+        }
+      }
+    },
+    "about.tab.overview" : {
+      "comment" : "VIMAboutWindowController.m: Overview tab label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Overview"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "概览"
+          }
+        }
+      }
+    },
+    "about.tab.contributors" : {
+      "comment" : "VIMAboutWindowController.m: Contributors tab label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contributors"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "贡献者"
+          }
+        }
+      }
+    },
+    "about.tab.licenses" : {
+      "comment" : "VIMAboutWindowController.m: Licenses tab label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Licenses"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "许可协议"
+          }
+        }
+      }
+    },
+    "about.overview.author-line" : {
+      "comment" : "VIMAboutWindowController.m: Project and upstream foundations credit",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Created by HongyuS. Based on VirtualIntelMacOnAppleSilicon by nfzerox and Hybrid Hypervisor by Sam Henri Gold."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "由HongyuS开发。基于nfzerox的VirtualIntelMacOnAppleSilicon与Sam Henri Gold的Hybrid Hypervisor。"
+          }
+        }
+      }
+    },
+    "about.overview.highlights" : {
+      "comment" : "VIMAboutWindowController.m: Stack highlights summary",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supports Windows XP through Windows 11 with Hybrid Hypervisor, DirectX 8–12 (built-in DXMT and optional Apple D3DMetal), Vulkan 1.4 (KosmicKrisp), tiered OpenGL, VirtIO-FS shared folders, virtual TPM 2.0, and USB passthrough."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "支持Windows XP至Windows 11，集成Hybrid Hypervisor、DirectX 8–12（内置DXMT与可选Apple D3DMetal）、Vulkan 1.4（KosmicKrisp）、分层OpenGL、VirtIO-FS共享文件夹、虚拟TPM 2.0与USB直通。"
+          }
+        }
+      }
+    },
+    "about.overview.license-summary" : {
+      "comment" : "VIMAboutWindowController.m: Overview license summary",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Licensed under the MIT License. Bundled open-source components and redistributed signed Windows drivers are subject to their respective licenses."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本项目采用MIT许可协议。随附的开源组件与再分发的已签名Windows驱动遵循各自的许可条款。"
+          }
+        }
+      }
+    },
+    "about.overview.disclaimer" : {
+      "comment" : "VIMAboutWindowController.m: Non-endorsement disclaimer",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Independent open-source project. Not affiliated with or endorsed by Apple Inc., Microsoft Corporation, Red Hat, Inc., Turing Software, LLC, or UTM."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本项目为独立开源项目，与Apple Inc.、Microsoft Corporation、Red Hat, Inc.、Turing Software, LLC或UTM无隶属或背书关系。"
+          }
+        }
+      }
+    },
+    "about.action.github" : {
+      "comment" : "VIMAboutWindowController.m: GitHub action button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GitHub"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GitHub"
+          }
+        }
+      }
+    },
+    "about.action.report-issue" : {
+      "comment" : "VIMAboutWindowController.m: Report Issue action button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Report Issue"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "报告问题"
+          }
+        }
+      }
+    },
+    "about.action.releases" : {
+      "comment" : "VIMAboutWindowController.m: Releases action button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Releases"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "发布版本"
+          }
+        }
+      }
+    },
+    "about.contributors.section.project" : {
+      "comment" : "VIMAboutWindowController.m: Virtual Aero Glass contributors section heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass"
+          }
+        }
+      }
+    },
+    "about.contributors.role.hongyu" : {
+      "comment" : "VIMAboutWindowController.m: Hongyu Shi role",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Creator & Lead Maintainer"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "创始人与主要维护者"
+          }
+        }
+      }
+    },
+    "about.contributors.role.aotianneo" : {
+      "comment" : "VIMAboutWindowController.m: AotianNeo role",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hypervisor, USB passthrough, display, and power optimization"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟化引擎、USB直通、显示与功耗优化"
+          }
+        }
+      }
+    },
+    "about.contributors.role.spencer" : {
+      "comment" : "VIMAboutWindowController.m: Spencer Maqa role",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VM process accounting, resource sampling, and HVDBT regression tests"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "虚拟机进程统计、资源采样与HVDBT回归测试"
+          }
+        }
+      }
+    },
+    "about.contributors.section.upstream" : {
+      "comment" : "VIMAboutWindowController.m: Upstream & Foundations contributors section heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Upstream & Foundations"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上游与基础贡献者"
+          }
+        }
+      }
+    },
+    "about.contributors.upstream-note" : {
+      "comment" : "VIMAboutWindowController.m: Upstream contributors description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contributors to VirtualIntelMacOnAppleSilicon, Hybrid Hypervisor, Virtualx86onAppleSilicon, and upstream forks integrated into this repository:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以下为合入本仓库的VirtualIntelMacOnAppleSilicon、Hybrid Hypervisor、Virtualx86onAppleSilicon及相关上游分支贡献者："
+          }
+        }
+      }
+    },
+    "about.contributors.section.projects" : {
+      "comment" : "VIMAboutWindowController.m: Open-source projects & signed driver publishers section heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open-Source Projects & Signed Driver Publishers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开源项目与已签名驱动发布方"
+          }
+        }
+      }
+    },
+    "about.projects.dxmt" : {
+      "comment" : "VIMAboutWindowController.m: DXMT project description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Direct3D 10/11 on Metal (LGPL-2.1-or-later)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "基于Metal的Direct3D 10/11转换层（LGPL-2.1-or-later）"
+          }
+        }
+      }
+    },
+    "about.projects.mesa" : {
+      "comment" : "VIMAboutWindowController.m: KosmicKrisp and Mesa description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vulkan 1.4 on Metal and Windows WDDM/OpenGL user-mode drivers (MIT)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "基于Metal的Vulkan 1.4驱动及Windows WDDM/OpenGL用户态驱动（MIT）"
+          }
+        }
+      }
+    },
+    "about.projects.qemu" : {
+      "comment" : "VIMAboutWindowController.m: QEMU description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x86/x64 machine emulation, devices, and in-process VirtIO-FS (GPL-2.0)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x86/x64整机模拟、虚拟设备与进程内VirtIO-FS（GPL-2.0）"
+          }
+        }
+      }
+    },
+    "about.projects.virgl" : {
+      "comment" : "VIMAboutWindowController.m: virglrenderer description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VirtIO-GPU Neptune and Venus host 3D bridge (MIT)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VirtIO-GPU Neptune与Venus宿主机3D桥接层（MIT）"
+          }
+        }
+      }
+    },
+    "about.projects.utm" : {
+      "comment" : "VIMAboutWindowController.m: Turing Software LLC / UTM description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft WHCP-signed viogpu-wddm v0.6 drivers (BSD-2-Clause / MIT) and d3dmetal-native"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "经Microsoft WHCP签名的viogpu-wddm v0.6驱动（BSD-2-Clause/MIT）及d3dmetal-native"
+          }
+        }
+      }
+    },
+    "about.projects.virtiowin" : {
+      "comment" : "VIMAboutWindowController.m: Red Hat / Fedora virtio-win description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microsoft WHQL-signed virtio-win 0.1.302-1 VirtIO-FS driver (BSD-3-Clause)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "经Microsoft WHQL签名的virtio-win 0.1.302-1 VirtIO-FS驱动（BSD-3-Clause）"
+          }
+        }
+      }
+    },
+    "about.projects.winfsp" : {
+      "comment" : "VIMAboutWindowController.m: WinFsp description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Windows File System Proxy for VirtIO-FS shared folders (GPLv3 + FLOSS Exception)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于VirtIO-FS共享文件夹的Windows文件系统代理（GPLv3+FLOSS例外条款）"
+          }
+        }
+      }
+    },
+    "about.projects.swtpm" : {
+      "comment" : "VIMAboutWindowController.m: swtpm & libtpms description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Local virtual TPM 2.0 emulation for Windows 11 (BSD-3-Clause)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "面向Windows 11的本地虚拟TPM 2.0模拟（BSD-3-Clause）"
+          }
+        }
+      }
+    },
+    "about.projects.edk2" : {
+      "comment" : "VIMAboutWindowController.m: EDK II OVMF description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI firmware and Secure Boot default key definitions (BSD-2-Clause-Patent)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UEFI固件与安全启动默认密钥定义（BSD-2-Clause-Patent）"
+          }
+        }
+      }
+    },
+    "about.projects.zydis" : {
+      "comment" : "VIMAboutWindowController.m: Zydis description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "x86/x64 instruction decoder used by Hybrid Hypervisor (MIT)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "供Hybrid Hypervisor使用的x86/x64指令解码器（MIT）"
+          }
+        }
+      }
+    },
+    "about.projects.usb" : {
+      "comment" : "VIMAboutWindowController.m: libusb and usbredir description",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB device capture and redirection (LGPL-2.1)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "USB设备捕获与重定向支持（LGPL-2.1）"
+          }
+        }
+      }
+    },
+    "about.licenses.reveal" : {
+      "comment" : "VIMAboutWindowController.m: Reveal Licenses folder in Finder button",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reveal in Finder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在访达中显示"
+          }
+        }
+      }
+    },
+    "about.license.third-party-notices" : {
+      "comment" : "VIMAboutWindowController.m: Third-Party Notices document title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Third-Party Notices"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "第三方声明"
+          }
+        }
+      }
+    },
+    "about.license.subtitle.summary" : {
+      "comment" : "VIMAboutWindowController.m: Third-Party Notices subtitle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Summary & Attributions"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "摘要与署名说明"
+          }
+        }
+      }
+    },
+    "about.license.vag" : {
+      "comment" : "VIMAboutWindowController.m: Virtual Aero Glass license title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Aero Glass"
+          }
+        }
+      }
+    },
+    "about.licenses.empty-title" : {
+      "comment" : "VIMAboutWindowController.m: Missing license files heading",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No License Files Found"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未找到许可协议文件"
+          }
+        }
+      }
+    },
+    "about.licenses.empty-detail" : {
+      "comment" : "VIMAboutWindowController.m: Missing license files message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bundled license files are included in packaged Virtual Aero Glass builds."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打包后的Virtual Aero Glass应用内附带完整许可协议文件。"
+          }
+        }
+      }
+    },
+    "about.licenses.read-error" : {
+      "comment" : "VIMAboutWindowController.m: License read error message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to read license file: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取许可协议文件：%@"
           }
         }
       }

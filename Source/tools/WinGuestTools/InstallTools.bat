@@ -12,6 +12,8 @@ set "TLSFIX=0"
 set "NOTLSFIX=0"
 set "NODRIVER=0"
 set "ENABLE_DEV_HARNESS=0"
+set "DRIVER_TRACK=auto"
+set "INSTALLED_SIGNED_TRACK=0"
 for %%A in (%*) do (
     if /I "%%~A"=="/quiet" set "QUIET=1"
     if /I "%%~A"=="-quiet" set "QUIET=1"
@@ -27,6 +29,12 @@ for %%A in (%*) do (
     if /I "%%~A"=="-nodriver" set "NODRIVER=1"
     if /I "%%~A"=="/enable-dev-harness" set "ENABLE_DEV_HARNESS=1"
     if /I "%%~A"=="-enable-dev-harness" set "ENABLE_DEV_HARNESS=1"
+    if /I "%%~A"=="/driver-track:signed" set "DRIVER_TRACK=signed"
+    if /I "%%~A"=="-driver-track:signed" set "DRIVER_TRACK=signed"
+    if /I "%%~A"=="/driver-track:custom" set "DRIVER_TRACK=custom"
+    if /I "%%~A"=="-driver-track:custom" set "DRIVER_TRACK=custom"
+    if /I "%%~A"=="/driver-track:auto" set "DRIVER_TRACK=auto"
+    if /I "%%~A"=="-driver-track:auto" set "DRIVER_TRACK=auto"
 )
 
 "%SYSNATIVE%\net.exe" session >nul 2>&1
@@ -58,6 +66,9 @@ if "%NODRIVER%"=="1" (
 )
 if "%ENABLE_DEV_HARNESS%"=="1" (
     if defined ARGS (set "ARGS=%ARGS% /enable-dev-harness") else (set "ARGS=/enable-dev-harness")
+)
+if not "%DRIVER_TRACK%"=="auto" (
+    if defined ARGS (set "ARGS=%ARGS% /driver-track:%DRIVER_TRACK%") else (set "ARGS=/driver-track:%DRIVER_TRACK%")
 )
 
 set "ELEV_SCRIPT_DIR=%~dp0"
@@ -252,10 +263,16 @@ if %WIN_BUILD_DEC% GEQ 7601 (
         if exist "%ROOT%drivers\viofs-modern-%ARCH%\viofs.inf" set "VIOFS_INF=%ROOT%drivers\viofs-modern-%ARCH%\viofs.inf"
     )
 )
-set "SKIP_DRIVER=%NODRIVER%"
-if not defined DRV_INF set "SKIP_DRIVER=1"
+set "CAN_USE_TRACK_SWITCHER=0"
+if /I "%ARCH%"=="x64" if %WIN_MAJOR_DEC% GEQ 10 if %WIN_BUILD_DEC% GEQ 22000 (
+    if exist "%ROOT%drivers\wddm-signed-x64\viogpu3d.inf" set "CAN_USE_TRACK_SWITCHER=1"
+)
+if /I "%DRIVER_TRACK%"=="signed" set "CAN_USE_TRACK_SWITCHER=1"
 
-if "%SKIP_DRIVER%"=="0" if not exist "%DRV_INF%" (
+set "SKIP_DRIVER=%NODRIVER%"
+if "%CAN_USE_TRACK_SWITCHER%"=="0" if not defined DRV_INF set "SKIP_DRIVER=1"
+
+if "%SKIP_DRIVER%"=="0" if "%CAN_USE_TRACK_SWITCHER%"=="0" if not exist "%DRV_INF%" (
     echo ERROR: Driver INF not found for %ARCH%: %DRV_INF%
     >> "%INSTALL_LOG%" echo ERROR: Driver INF not found for %ARCH%: %DRV_INF%
     goto :fail
@@ -268,6 +285,30 @@ if not exist "%AGENT_SRC%" (
 set "AGENT_HELPER=%AGENT_SRC%"
 
 if "%SKIP_DRIVER%"=="1" goto :skip_driver_steps
+if "%CAN_USE_TRACK_SWITCHER%"=="0" goto :legacy_driver_steps
+
+echo [1-3/5] Configuring Windows 11 driver track ^(%DRIVER_TRACK%^)...
+set "SW_OUT=%TEMP%\vag_switch_track_%RANDOM%_%RANDOM%.log"
+set "ROOT_ARG=%ROOT%"
+if "%ROOT_ARG:~-1%"=="\" set "ROOT_ARG=%ROOT_ARG:~0,-1%"
+"%AGENT_HELPER%" --switch-driver-track "%DRIVER_TRACK%" "%ROOT_ARG%" "%SW_OUT%" >nul 2>&1
+set "SW_RC=%errorlevel%"
+if exist "%SW_OUT%" type "%SW_OUT%" 2>nul
+if exist "%SW_OUT%" type "%SW_OUT%" >> "%INSTALL_LOG%" 2>nul
+if defined SW_OUT if exist "%SW_OUT%" del /f /q "%SW_OUT%" >nul 2>&1
+if "%SW_RC%"=="3010" set "NEEDS_REBOOT=1"
+if not "%SW_RC%"=="0" if not "%SW_RC%"=="3010" (
+    call :log_setupapi_tail
+    echo ERROR: Driver track configuration failed ^(exit code %SW_RC%^).
+    >> "%INSTALL_LOG%" echo ERROR: Driver track configuration failed ^(exit code %SW_RC%^).
+    goto :fail
+)
+"%SYSNATIVE%\reg.exe" query "HKLM\SOFTWARE\VirtualAeroGlass\GuestTools" /v InstalledDriverTrack %REG64_FLAG% 2>nul | "%SYSNATIVE%\findstr.exe" /I "signed" >nul
+if not errorlevel 1 set "INSTALLED_SIGNED_TRACK=1"
+call :install_vulkan_loader "%ARCH%"
+goto :after_driver_steps
+
+:legacy_driver_steps
 
 rem --- Step 1: Driver test certificate(s) per ISO cert\ contract ---
 rem   Mode 2 (cert\root\, cert\publisher\, or cert\ca\ present):
@@ -370,6 +411,32 @@ if "%TESTSIGNING_ACTIVE%"=="1" (
 
 :step3_pnp
 echo [3/5] Installing WDDM display driver ^(%ARCH%^)...
+set "HOT_RELOAD_UPGRADE=0"
+set "UXSMS_WAS_RUNNING=0"
+set "VGPUSRV_WAS_RUNNING=0"
+set "MOVE_TAG=%RANDOM%_%RANDOM%"
+set "PRE_DWM_FILE=%TEMP%\vag_pre_dwm_%MOVE_TAG%.txt"
+set "MOVED_LIST_FILE=%TEMP%\vag_moved_drv_%MOVE_TAG%.txt"
+if defined PRE_DWM_FILE if exist "%PRE_DWM_FILE%" del /f /q "%PRE_DWM_FILE%" >nul 2>&1
+if defined MOVED_LIST_FILE if exist "%MOVED_LIST_FILE%" del /f /q "%MOVED_LIST_FILE%" >nul 2>&1
+
+call :check_display_umd_upgrade "%DRV_INF%" HOT_RELOAD_UPGRADE
+if "%HOT_RELOAD_UPGRADE%"=="1" (
+    "%SYSNATIVE%\tasklist.exe" /FI "IMAGENAME eq dwm.exe" /FO CSV /NH > "%PRE_DWM_FILE%" 2>nul
+    if %WIN_MAJOR_DEC% EQU 6 if %WIN_MINOR_DEC% LEQ 1 (
+        "%SYSNATIVE%\sc.exe" query UxSms 2>nul | "%SYSNATIVE%\findstr.exe" /I "RUNNING" >nul
+        if not errorlevel 1 set "UXSMS_WAS_RUNNING=1"
+    )
+    "%SYSNATIVE%\sc.exe" query vgpusrv 2>nul | "%SYSNATIVE%\findstr.exe" /I "RUNNING" >nul
+    if not errorlevel 1 (
+        set "VGPUSRV_WAS_RUNNING=1"
+        "%SYSNATIVE%\sc.exe" stop vgpusrv >nul 2>&1
+    )
+    "%SYSNATIVE%\taskkill.exe" /F /IM vgpusrv.exe >nul 2>&1
+    "%SYSNATIVE%\taskkill.exe" /F /IM viogpuap.exe >nul 2>&1
+    call :move_aside_display_files "%ARCH%" "%MOVE_TAG%" "%MOVED_LIST_FILE%"
+)
+
 set "PNP_OUT=%TEMP%\vag_pnputil_%RANDOM%_%RANDOM%.log"
 "%SYSNATIVE%\pnputil.exe" -i -a "%DRV_INF%" > "%PNP_OUT%" 2>&1
 set "PNPRC=%errorlevel%"
@@ -385,12 +452,32 @@ if "%PNPRC%"=="259" set "PNPUTIL_OK=1"
 rem Vista pnputil.exe (6.0.6002) maps ERROR_NO_MORE_ITEMS (0x103, already up-to-date) to exit code 1.
 rem Allow rc=1 into strict :verify_viogpu3d_driver on NT 6.0 (still fails closed if unbound/older/Code 52).
 if "%WIN_VER%"=="6.0" if "%PNPRC%"=="1" set "PNPUTIL_OK=1"
+
+if defined MOVED_LIST_FILE if exist "%MOVED_LIST_FILE%" (
+    call :finalize_moved_display_files "%MOVED_LIST_FILE%" "%PNPUTIL_OK%"
+    if defined MOVED_LIST_FILE if exist "%MOVED_LIST_FILE%" del /f /q "%MOVED_LIST_FILE%" >nul 2>&1
+)
+if "%VGPUSRV_WAS_RUNNING%"=="1" "%SYSNATIVE%\sc.exe" start vgpusrv >nul 2>&1
+
 if "%PNPUTIL_OK%"=="0" (
+    if defined PRE_DWM_FILE if exist "%PRE_DWM_FILE%" del /f /q "%PRE_DWM_FILE%" >nul 2>&1
     call :log_setupapi_tail
     echo ERROR: pnputil failed with exit code %PNPRC%.
     echo        See %SETUPAPI_LOG% and %INSTALL_LOG% for SetupAPI details.
     >> "%INSTALL_LOG%" echo ERROR: pnputil failed with exit code %PNPRC%.
     goto :fail
+)
+
+if "%HOT_RELOAD_UPGRADE%"=="1" (
+    if "%PNPRC%"=="0" call :recover_dwm_after_upgrade "%WIN_MAJOR_DEC%" "%WIN_MINOR_DEC%" "%UXSMS_WAS_RUNNING%" "%PRE_DWM_FILE%"
+    if "%PNPRC%"=="3010" call :recover_dwm_after_upgrade "%WIN_MAJOR_DEC%" "%WIN_MINOR_DEC%" "%UXSMS_WAS_RUNNING%" "%PRE_DWM_FILE%"
+)
+if defined PRE_DWM_FILE if exist "%PRE_DWM_FILE%" del /f /q "%PRE_DWM_FILE%" >nul 2>&1
+
+call :check_pending_driver_renames
+if errorlevel 1 (
+    set "NEEDS_REBOOT=1"
+    >> "%INSTALL_LOG%" echo [hot-reload] PendingFileRenameOperations still defers display driver file replacement ^(NEEDS_REBOOT=1^)
 )
 
 rem Always verify actual PCI\VEN_1AF4&DEV_1050 driver binding (never blindly accept exit code 259 or 0).
@@ -467,6 +554,8 @@ if exist "%ROOT%certs" (
     if exist "%AGENT_DIR%\certs\*" "%SYSNATIVE%\attrib.exe" -R "%AGENT_DIR%\certs\*" >nul 2>&1
 )
 
+if /I "%ARCH%"=="x64" if %WIN_MAJOR_DEC% GEQ 10 if %WIN_BUILD_DEC% GEQ 22000 call :stage_signed_d3d9_umd
+
 call :register_logon_task "VAGGuestAgent" "%AGENT_DIR%\vag-agent.exe" "" 0 "PT0S" 1
 if not errorlevel 1 goto :tasks_ts2_ok
 
@@ -504,6 +593,13 @@ if errorlevel 1 (
     echo       [WARN] Could not register on-demand VAGInstallUpdates task; offline Windows update repair may require Administrator privileges.
 ) else (
     echo       Registered on-demand elevated task VAGInstallUpdates.
+)
+
+call :register_system_task "VAGSwitchDriverTrack" "%AGENT_DIR%\vag-agent.exe" "--apply-driver-track-switch" "PT10M"
+if errorlevel 1 (
+    echo       [WARN] Could not register on-demand VAGSwitchDriverTrack task; driver mode switching may require Administrator privileges.
+) else (
+    echo       Registered on-demand elevated task VAGSwitchDriverTrack.
 )
 
 :after_tasks
@@ -574,7 +670,7 @@ echo Installation completed successfully!
 if "%NEEDS_REBOOT%"=="1" (
     echo NOTE: A reboot is required so Windows activates all driver and system changes.
 )
-if "%SKIP_DRIVER%"=="0" if "%HAS_BCDEDIT%"=="1" (
+if "%SKIP_DRIVER%"=="0" if "%HAS_BCDEDIT%"=="1" if "%INSTALLED_SIGNED_TRACK%"=="0" (
     echo NOTE: The "Test Mode" corner watermark is expected because the open-source viogpu3d driver is test-signed.
 )
 if "%IS_LEGACY_TLS_OS%"=="1" if "%NOWINSAT%"=="0" (
@@ -910,6 +1006,157 @@ if %A3% GTR %B3% endlocal & exit /b 0
 if %A3% LSS %B3% endlocal & exit /b 1
 if %A4% GEQ %B4% endlocal & exit /b 0
 endlocal & exit /b 1
+
+:stage_signed_d3d9_umd
+setlocal
+set "UMD_STAGE_DIR=%AGENT_DIR%\umd"
+set "UMD_GL64_DIR=%AGENT_DIR%\umd\gl64"
+set "UMD_GL86_DIR=%AGENT_DIR%\umd\gl86"
+set "UMD_MOD_DIR=%ROOT%drivers\wddm-modern-x64"
+if not exist "%UMD_MOD_DIR%\neptune_umd.dll" if not exist "%UMD_MOD_DIR%\vulkan_virtio.dll" if not exist "%UMD_MOD_DIR%\libgallium_wgl.dll" endlocal & exit /b 0
+if not exist "%UMD_STAGE_DIR%" mkdir "%UMD_STAGE_DIR%" >nul 2>&1
+if not exist "%UMD_GL64_DIR%" mkdir "%UMD_GL64_DIR%" >nul 2>&1
+if not exist "%UMD_GL86_DIR%" mkdir "%UMD_GL86_DIR%" >nul 2>&1
+call :copy_umd_file "%UMD_MOD_DIR%\neptune_umd.dll" "%UMD_STAGE_DIR%\vag_d3d9_umd.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\neptune_umd_x86.dll" "%UMD_STAGE_DIR%\vag_d3d9_umd_x86.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\vulkan_virtio.dll" "%UMD_STAGE_DIR%\vag_vulkan_virtio.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\vulkan_virtio_x86.dll" "%UMD_STAGE_DIR%\vag_vulkan_virtio_x86.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\libgallium_wgl.dll" "%UMD_GL64_DIR%\vag_gallium_wgl.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\dxil.dll" "%UMD_GL64_DIR%\dxil.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\libgallium_wgl_x86.dll" "%UMD_GL86_DIR%\vag_gallium_wgl_x86.dll"
+call :copy_umd_file "%UMD_MOD_DIR%\dxil_x86.dll" "%UMD_GL86_DIR%\dxil.dll"
+endlocal & exit /b 0
+
+:copy_umd_file
+setlocal
+set "CUF_SRC=%~1"
+set "CUF_DST=%~2"
+if not exist "%CUF_SRC%" endlocal & exit /b 0
+if exist "%CUF_DST%" "%SYSNATIVE%\attrib.exe" -R "%CUF_DST%" >nul 2>&1
+copy /Y "%CUF_SRC%" "%CUF_DST%" >nul 2>&1
+if exist "%CUF_DST%" "%SYSNATIVE%\attrib.exe" -R "%CUF_DST%" >nul 2>&1
+endlocal & exit /b 0
+
+:check_display_umd_upgrade
+setlocal
+set "CDU_INF=%~1"
+set "CDU_OUTVAR=%~2"
+set "CDU_UPGRADE=0"
+for %%I in ("%CDU_INF%") do set "CDU_DIR=%%~dpI"
+set "CDU_NEW=%CDU_DIR%neptune_umd.dll"
+set "CDU_OLD=%SYSNATIVE%\neptune_umd.dll"
+if not exist "%CDU_NEW%" endlocal & set "%CDU_OUTVAR%=0" & exit /b 0
+if not exist "%CDU_OLD%" endlocal & set "%CDU_OUTVAR%=0" & exit /b 0
+set "CDU_NF=%TEMP%\vag_cdu_new_%RANDOM%_%RANDOM%.txt"
+set "CDU_OF=%TEMP%\vag_cdu_old_%RANDOM%_%RANDOM%.txt"
+set "CDU_NV="
+set "CDU_OV="
+"%AGENT_HELPER%" --file-version "%CDU_NEW%" "%CDU_NF%" >nul 2>&1
+if exist "%CDU_NF%" for /f "usebackq tokens=1" %%V in ("%CDU_NF%") do if not defined CDU_NV set "CDU_NV=%%V"
+if defined CDU_NF if exist "%CDU_NF%" del /f /q "%CDU_NF%" >nul 2>&1
+"%AGENT_HELPER%" --file-version "%CDU_OLD%" "%CDU_OF%" >nul 2>&1
+if exist "%CDU_OF%" for /f "usebackq tokens=1" %%V in ("%CDU_OF%") do if not defined CDU_OV set "CDU_OV=%%V"
+if defined CDU_OF if exist "%CDU_OF%" del /f /q "%CDU_OF%" >nul 2>&1
+if defined CDU_NV if defined CDU_OV (
+    call :compare_quad_ver "%CDU_OV%" "%CDU_NV%"
+    if errorlevel 1 set "CDU_UPGRADE=1"
+)
+endlocal & set "%CDU_OUTVAR%=%CDU_UPGRADE%" & exit /b 0
+
+:move_aside_display_files
+setlocal
+set "MAD_ARCH=%~1"
+set "MAD_TAG=%~2"
+set "MAD_LIST=%~3"
+for %%F in (neptune_umd.dll vgpusrv.exe viogpuap.exe libgallium_wgl.dll vulkan_virtio.dll) do (
+    call :move_aside_one "%SYSNATIVE%\%%F" "%MAD_TAG%" "%MAD_LIST%"
+)
+if /I "%MAD_ARCH%"=="x64" if exist "%SystemRoot%\SysWOW64\kernel32.dll" (
+    for %%F in (neptune_umd_x86.dll libgallium_wgl_x86.dll vulkan_virtio_x86.dll) do (
+        call :move_aside_one "%SystemRoot%\SysWOW64\%%F" "%MAD_TAG%" "%MAD_LIST%"
+    )
+)
+endlocal & exit /b 0
+
+:move_aside_one
+setlocal
+set "MAO_SRC=%~1"
+set "MAO_TAG=%~2"
+set "MAO_LIST=%~3"
+if not exist "%MAO_SRC%" endlocal & exit /b 0
+set "MAO_DST=%MAO_SRC%.vag-old.%MAO_TAG%"
+"%SYSNATIVE%\attrib.exe" -R "%MAO_SRC%" >nul 2>&1
+move /Y "%MAO_SRC%" "%MAO_DST%" >nul 2>&1
+if not errorlevel 1 (
+    >> "%MAO_LIST%" echo %MAO_SRC%^|%MAO_DST%
+    >> "%INSTALL_LOG%" echo   [hot-reload] Moved aside %MAO_SRC% -^> %MAO_DST%
+)
+endlocal & exit /b 0
+
+:finalize_moved_display_files
+setlocal
+set "FMD_LIST=%~1"
+set "FMD_OK=%~2"
+if not exist "%FMD_LIST%" endlocal & exit /b 0
+for /f "usebackq tokens=1,2 delims=|" %%A in ("%FMD_LIST%") do (
+    if "%FMD_OK%"=="0" (
+        if exist "%%B" move /Y "%%B" "%%A" >nul 2>&1
+        >> "%INSTALL_LOG%" echo   [hot-reload] Restored %%A after pnputil failure
+    ) else if not exist "%%A" (
+        if exist "%%B" move /Y "%%B" "%%A" >nul 2>&1
+        >> "%INSTALL_LOG%" echo   [hot-reload] Restored %%A ^(not recreated by pnputil^)
+    ) else (
+        del /f /q "%%B" >nul 2>&1
+    )
+)
+endlocal & exit /b 0
+
+:recover_dwm_after_upgrade
+setlocal
+set "RDA_MAJ=%~1"
+set "RDA_MIN=%~2"
+set "RDA_UXSMS=%~3"
+set "RDA_PRE=%~4"
+set "RDA_IS_WIN8PLUS=0"
+if %RDA_MAJ% GTR 6 set "RDA_IS_WIN8PLUS=1"
+if %RDA_MAJ% EQU 6 if %RDA_MIN% GEQ 2 set "RDA_IS_WIN8PLUS=1"
+if not "%RDA_IS_WIN8PLUS%"=="1" goto :rda_win7
+set "RDA_POST=%TEMP%\vag_post_dwm_%RANDOM%_%RANDOM%.txt"
+"%SYSNATIVE%\tasklist.exe" /FI "IMAGENAME eq dwm.exe" /FO CSV /NH > "%RDA_POST%" 2>nul
+if exist "%RDA_PRE%" if exist "%RDA_POST%" (
+    for /f "usebackq tokens=1,2 delims=," %%A in ("%RDA_PRE%") do (
+        if /I "%%~A"=="dwm.exe" (
+            "%SYSNATIVE%\findstr.exe" /C:",\"%%~B\"," "%RDA_POST%" >nul 2>&1
+            if not errorlevel 1 (
+                "%SYSNATIVE%\taskkill.exe" /F /PID %%~B >nul 2>&1
+                >> "%INSTALL_LOG%" echo   [hot-reload] Terminated stale pre-upgrade dwm.exe PID %%~B
+            )
+        )
+    )
+)
+if defined RDA_POST if exist "%RDA_POST%" del /f /q "%RDA_POST%" >nul 2>&1
+endlocal & exit /b 0
+:rda_win7
+if %RDA_MAJ% EQU 6 if %RDA_MIN% LEQ 1 if "%RDA_UXSMS%"=="1" (
+    "%SYSNATIVE%\net.exe" stop UxSms >nul 2>&1
+    "%SYSNATIVE%\net.exe" start UxSms >nul 2>&1
+    >> "%INSTALL_LOG%" echo   [hot-reload] Restarted UxSms service for Aero Glass recovery
+)
+endlocal & exit /b 0
+
+:check_pending_driver_renames
+setlocal
+set "PFR_OUT=%TEMP%\vag_pfr_%RANDOM%_%RANDOM%.txt"
+set "PFR_FOUND=0"
+"%SYSNATIVE%\reg.exe" query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager" /v PendingFileRenameOperations %REG64_FLAG% > "%PFR_OUT%" 2>nul
+if exist "%PFR_OUT%" (
+    for %%N in (neptune_umd.dll neptune_umd_x86.dll viogpu3d.sys vgpusrv.exe viogpuap.exe) do (
+        "%SYSNATIVE%\findstr.exe" /I /R "!\?\?\\.*\\%%N" "%PFR_OUT%" >nul 2>&1
+        if not errorlevel 1 set "PFR_FOUND=1"
+    )
+)
+if defined PFR_OUT if exist "%PFR_OUT%" del /f /q "%PFR_OUT%" >nul 2>&1
+endlocal & exit /b %PFR_FOUND%
 
 :fail
 echo.

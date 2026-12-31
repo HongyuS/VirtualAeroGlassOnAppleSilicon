@@ -21,6 +21,7 @@ on:
       - 'Source/scripts/usb_dependency_state.py'
       - 'Source/scripts/prepare-zydis.py'
       - 'Source/scripts/build-win7-drivers.ps1'
+      - 'Source/scripts/fetch-signed-drivers.py'
       - 'Source/scripts/ci-cache-keys.py'
       - '.github/workflows/warm-ci-caches.yml'
       - '.github/workflows/pr-build.yml'
@@ -277,6 +278,16 @@ jobs:
             Source/Build/USBDeps-arm64/.usb-inputs-sha256
           key: ${{ steps.cache-keys.outputs.usb_key }}
 
+      - name: Restore Microsoft-signed Windows 11 drivers cache
+        id: signed-drivers-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            Source/Build/Signed-Drivers/wddm-signed-x64
+            Source/Build/Signed-Drivers/viofs-signed-x64
+            Source/Build/Signed-Drivers/virtio-win_license.txt
+          key: ${{ steps.cache-keys.outputs.signed_drivers_key }}
+
       - name: Select compatible Xcode toolchain (Xcode 26+)
         if: steps.gpu-cache.outputs.cache-hit != 'true' || steps.vtpm-cache.outputs.cache-hit != 'true' || steps.usb-cache.outputs.cache-hit != 'true'
         run: |
@@ -349,3 +360,8 @@ jobs:
         run: |
           python3 Source/scripts/build-host-runtime.py --component usb
           test -s Source/Build/USBDeps-arm64/arm64/share/licenses/libusb-LGPL-2.1.txt
+
+      - name: Fetch Microsoft-signed Windows 11 drivers cache on miss
+        if: steps.signed-drivers-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 Source/scripts/fetch-signed-drivers.py

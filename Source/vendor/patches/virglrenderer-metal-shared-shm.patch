@@ -1009,7 +1009,7 @@ index f098cb0..8a5fb7c 100644
  
  /* uint16_t (not enum) so the protocol generator can emit new tags
 diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
-index eec0f73..23c36ed 100644
+index eec0f73..8c7984d 100644
 --- a/src/neptune/npt_context.c
 +++ b/src/neptune/npt_context.c
 @@ -43,12 +43,23 @@ equal_uint32(const void *a, const void *b)
@@ -1168,7 +1168,30 @@ index eec0f73..23c36ed 100644
  
     if (free_now) {
        npt_log("last pin on destroyed res %u dropped; completing deferred "
-@@ -178,13 +281,19 @@ struct npt_object {
+@@ -147,6 +250,7 @@ npt_context_init_dispatch(struct npt_context *ctx)
+    d->idxgiresource1_dispatch_overrides = &npt_idxgiresource1_overrides;
+    d->id3d11device_dispatch_overrides = &npt_id3d11device_overrides;
+    d->id3d11device1_dispatch_overrides = &npt_id3d11device1_overrides;
++   d->id3d11device3_dispatch_overrides = &npt_id3d11device3_overrides;
+    d->id3d11device5_dispatch_overrides = &npt_id3d11device5_overrides;
+    d->id3d11fence_dispatch_overrides = &npt_id3d11fence_overrides;
+    d->id3d12device_dispatch_overrides = &npt_id3d12device_overrides;
+@@ -167,6 +271,9 @@ npt_context_init_dispatch(struct npt_context *ctx)
+  * has no host_ptr and no identity, and neither does a pending one: an
+  * asynchronous Create (`pending`, see npt_context_create_async) that has
+  * not run yet. */
++#define NPT_OBJECT_FREELIST_CAP 256u
++#define NPT_IDENTITY_INLINE_IDS 2u
++
+ struct npt_object {
+    uint64_t id;
+    npt_object_type type;
+@@ -174,19 +281,94 @@ struct npt_object {
+    void *identity;
+    uint32_t regs;
+    struct npt_async_create *pending;
++   struct npt_object *next_free;
+ };
  
  /* Every id registered for one host object, keyed by its IUnknown.  The
   * primary is the id QueryInterface(IID_IUnknown) answers with: the
@@ -1182,14 +1205,84 @@ index eec0f73..23c36ed 100644
     void *unknown;
     uint64_t primary_id;
     uint64_t *ids;
++   uint64_t inline_ids[NPT_IDENTITY_INLINE_IDS];
     uint32_t count;
     uint32_t cap;
 +   uint32_t unlisted;
 +   bool maybe_heap;
++   struct npt_identity *next_free;
  };
  
++/* Caller holds object_mutex. */
++static inline struct npt_object *
++npt_object_alloc_locked(struct npt_context *ctx)
++{
++   struct npt_object *e = ctx->free_objects;
++   if (e) {
++      ctx->free_objects = e->next_free;
++      ctx->free_object_count--;
++      memset(e, 0, sizeof(*e));
++      return e;
++   }
++   return calloc(1, sizeof(*e));
++}
++
++/* Caller holds object_mutex. */
++static inline void
++npt_object_free_locked(struct npt_context *ctx, struct npt_object *e)
++{
++   if (!e)
++      return;
++   if (ctx->free_object_count < NPT_OBJECT_FREELIST_CAP) {
++      e->next_free = ctx->free_objects;
++      ctx->free_objects = e;
++      ctx->free_object_count++;
++      return;
++   }
++   free(e);
++}
++
++/* Caller holds object_mutex. */
++static inline struct npt_identity *
++npt_identity_alloc_locked(struct npt_context *ctx)
++{
++   struct npt_identity *ident = ctx->free_identities;
++   if (ident) {
++      ctx->free_identities = ident->next_free;
++      ctx->free_identity_count--;
++      memset(ident, 0, sizeof(*ident));
++   } else {
++      ident = calloc(1, sizeof(*ident));
++   }
++   if (ident) {
++      ident->ids = ident->inline_ids;
++      ident->cap = NPT_IDENTITY_INLINE_IDS;
++   }
++   return ident;
++}
++
++/* Caller holds object_mutex. */
++static inline void
++npt_identity_free_locked(struct npt_context *ctx, struct npt_identity *ident)
++{
++   if (!ident)
++      return;
++   if (ident->ids && ident->ids != ident->inline_ids)
++      free(ident->ids);
++   ident->ids = NULL;
++   if (ctx->free_identity_count < NPT_OBJECT_FREELIST_CAP) {
++      ident->next_free = ctx->free_identities;
++      ctx->free_identities = ident;
++      ctx->free_identity_count++;
++      return;
++   }
++   free(ident);
++}
++
  /* The object behind an interface pointer, as COM defines it. */
-@@ -208,10 +317,27 @@ npt_identity_find_locked(struct npt_context *ctx, void *unknown)
+ static void *
+ npt_object_identity_of(void *obj)
+@@ -208,25 +390,54 @@ npt_identity_find_locked(struct npt_context *ctx, void *unknown)
     return entry ? entry->data : NULL;
  }
  
@@ -1220,15 +1313,27 @@ index eec0f73..23c36ed 100644
  {
     struct npt_identity *ident = npt_identity_find_locked(ctx, unknown);
     if (!ident) {
-@@ -222,11 +348,16 @@ npt_identity_add_locked(struct npt_context *ctx, void *unknown, uint64_t id)
+-      ident = calloc(1, sizeof(*ident));
++      ident = npt_identity_alloc_locked(ctx);
+       if (!ident)
+          return;
+       ident->unknown = unknown;
        ident->primary_id = id;
        _mesa_hash_table_insert(ctx->identity_table, ident->unknown, ident);
     }
 +   ident->maybe_heap |= npt_object_type_may_be_descriptor_heap(type);
     if (ident->count == ident->cap) {
        const uint32_t cap = ident->cap ? ident->cap * 2 : 4;
-       uint64_t *ids = realloc(ident->ids, cap * sizeof(*ids));
+-      uint64_t *ids = realloc(ident->ids, cap * sizeof(*ids));
 -      if (!ids)
++      uint64_t *ids;
++      if (ident->ids == ident->inline_ids) {
++         ids = malloc(cap * sizeof(*ids));
++         if (ids && ident->count)
++            memcpy(ids, ident->inline_ids, ident->count * sizeof(*ids));
++      } else {
++         ids = realloc(ident->ids, cap * sizeof(*ids));
++      }
 +      if (!ids) {
 +         /* Still a registration: the record must not count down to its
 +          * last one while this id lives. */
@@ -1238,7 +1343,7 @@ index eec0f73..23c36ed 100644
        ident->ids = ids;
        ident->cap = cap;
     }
-@@ -241,17 +372,29 @@ npt_identity_remove_locked(struct npt_context *ctx, const struct npt_object *e)
+@@ -241,26 +452,37 @@ npt_identity_remove_locked(struct npt_context *ctx, const struct npt_object *e)
     if (!e->identity)
        return;
     struct npt_identity *ident = npt_identity_find_locked(ctx, e->identity);
@@ -1270,8 +1375,10 @@ index eec0f73..23c36ed 100644
        struct hash_entry *entry =
           _mesa_hash_table_search(ctx->identity_table, ident->unknown);
        if (entry)
-@@ -260,7 +403,7 @@ npt_identity_remove_locked(struct npt_context *ctx, const struct npt_object *e)
-       free(ident);
+          _mesa_hash_table_remove(ctx->identity_table, entry);
+-      free(ident->ids);
+-      free(ident);
++      npt_identity_free_locked(ctx, ident);
        return;
     }
 -   if (ident->primary_id == e->id)
@@ -1279,7 +1386,7 @@ index eec0f73..23c36ed 100644
        ident->primary_id = ident->ids[0];
  }
  
-@@ -269,7 +412,8 @@ npt_identity_primary_locked(struct npt_context *ctx, const struct npt_object *e)
+@@ -269,7 +491,8 @@ npt_identity_primary_locked(struct npt_context *ctx, const struct npt_object *e)
  {
     struct npt_identity *ident =
        e->identity ? npt_identity_find_locked(ctx, e->identity) : NULL;
@@ -1289,7 +1396,7 @@ index eec0f73..23c36ed 100644
  }
  
  static bool
-@@ -307,15 +451,77 @@ npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
+@@ -307,15 +530,77 @@ npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
     return false;
  }
  
@@ -1374,7 +1481,7 @@ index eec0f73..23c36ed 100644
  }
  
  /* Caller holds object_mutex.  Raises an entry's type to `type` when
-@@ -330,8 +536,7 @@ npt_object_upgrade_type_locked(struct npt_context *ctx, struct npt_object *e,
+@@ -330,8 +615,7 @@ npt_object_upgrade_type_locked(struct npt_context *ctx, struct npt_object *e,
     if (e->type == NPT_OBJECT_TYPE_IUNKNOWN ||
         npt_object_type_has_ancestor(type, e->type)) {
        e->type = type;
@@ -1384,7 +1491,16 @@ index eec0f73..23c36ed 100644
     } else if (type != NPT_OBJECT_TYPE_IUNKNOWN &&
                !npt_object_type_has_ancestor(e->type, type)) {
        npt_log("object table: id 0x%016" PRIx64
-@@ -356,7 +561,7 @@ npt_object_insert_locked(struct npt_context *ctx, uint64_t id, void *obj,
+@@ -345,7 +629,7 @@ static struct npt_object *
+ npt_object_insert_locked(struct npt_context *ctx, uint64_t id, void *obj,
+                          void *identity, npt_object_type type)
+ {
+-   struct npt_object *e = calloc(1, sizeof(*e));
++   struct npt_object *e = npt_object_alloc_locked(ctx);
+    if (!e)
+       return NULL;
+    e->id = id;
+@@ -356,7 +640,7 @@ npt_object_insert_locked(struct npt_context *ctx, uint64_t id, void *obj,
  
     /* Key points into e->id so the hash key stays valid for e's lifetime. */
     _mesa_hash_table_insert(ctx->object_table, &e->id, e);
@@ -1393,7 +1509,7 @@ index eec0f73..23c36ed 100644
     if (ctx->object_waiters)
        cnd_broadcast(&ctx->object_cond);
     return e;
-@@ -373,13 +578,14 @@ npt_context_register_object(struct npt_context *ctx,
+@@ -373,13 +657,14 @@ npt_context_register_object(struct npt_context *ctx,
  
     void *identity = npt_object_identity_of(obj);
  
@@ -1410,7 +1526,7 @@ index eec0f73..23c36ed 100644
  }
  
  /* Caller holds object_mutex.  The id already registered for `ident`'s
-@@ -441,7 +647,8 @@ npt_context_register_canonical_as(struct npt_context *ctx,
+@@ -441,7 +726,8 @@ npt_context_register_canonical_as(struct npt_context *ctx,
     if (!identity)
        identity = npt_object_identity_of(obj);
  
@@ -1420,7 +1536,7 @@ index eec0f73..23c36ed 100644
     struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
     struct npt_object *e = entry ? entry->data : NULL;
     if (e) {
-@@ -473,7 +680,7 @@ npt_context_register_canonical_as(struct npt_context *ctx,
+@@ -473,7 +759,7 @@ npt_context_register_canonical_as(struct npt_context *ctx,
        ref->primary_id = npt_identity_primary_locked(ctx, e);
        ref->type = (uint32_t)e->type;
     }
@@ -1429,7 +1545,7 @@ index eec0f73..23c36ed 100644
  
     if (drop)
        npt_com_release(drop);
-@@ -498,9 +705,10 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
+@@ -498,19 +784,20 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
     /* An id already in the table has its own outcome: in particular a
      * Create handed to a worker (npt_context_create_async) registers the
      * id first and reports a failure itself. */
@@ -1441,8 +1557,11 @@ index eec0f73..23c36ed 100644
 +      npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
        return;
     }
-    struct npt_object *e = calloc(1, sizeof(*e));
-@@ -510,7 +718,7 @@ npt_context_register_failed_object(struct npt_context *ctx, uint64_t id)
+-   struct npt_object *e = calloc(1, sizeof(*e));
++   struct npt_object *e = npt_object_alloc_locked(ctx);
+    if (e) {
+       e->id = id;
+       _mesa_hash_table_insert(ctx->object_table, &e->id, e);
        if (ctx->object_waiters)
           cnd_broadcast(&ctx->object_cond);
     }
@@ -1451,7 +1570,7 @@ index eec0f73..23c36ed 100644
     npt_log("object table: Create for id 0x%016" PRIx64 " failed on the "
             "host; its calls will be dropped", id);
  }
-@@ -524,7 +732,8 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+@@ -524,7 +811,8 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
     const bool failed = !obj;
     void *identity = obj ? npt_object_identity_of(obj) : NULL;
  
@@ -1461,7 +1580,7 @@ index eec0f73..23c36ed 100644
     struct hash_entry *entry =
        _mesa_hash_table_search(ctx->object_table, &job->guest_id);
     /* Every path that removes an id settles it first, so the entry is
-@@ -536,13 +745,13 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+@@ -536,13 +824,13 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
        if (obj) {
           e->host_ptr = obj;
           e->identity = identity;
@@ -1477,7 +1596,7 @@ index eec0f73..23c36ed 100644
  
     if (obj)
        npt_com_release(obj);
-@@ -557,22 +766,29 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+@@ -557,22 +845,29 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
   * (a use is waiting, so it jumps the queue), otherwise wait for the
   * worker.  Returns the entry for the same id, now settled. */
  static struct npt_object *
@@ -1510,7 +1629,7 @@ index eec0f73..23c36ed 100644
        struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
        e = entry ? entry->data : NULL;
     }
-@@ -617,10 +833,11 @@ npt_context_create_async(struct npt_context *ctx,
+@@ -617,10 +912,11 @@ npt_context_create_async(struct npt_context *ctx,
     if (!job->guest_id || !ctx->object_table)
        return false;
  
@@ -1524,16 +1643,19 @@ index eec0f73..23c36ed 100644
        return false;
     }
     while (ctx->async_create.thread_count < NPT_ASYNC_CREATE_THREADS) {
-@@ -632,7 +849,7 @@ npt_context_create_async(struct npt_context *ctx,
+@@ -630,9 +926,9 @@ npt_context_create_async(struct npt_context *ctx,
+       ctx->async_create.thread_count++;
+    }
     struct npt_object *e = ctx->async_create.thread_count ?
-                           calloc(1, sizeof(*e)) : NULL;
+-                          calloc(1, sizeof(*e)) : NULL;
++                          npt_object_alloc_locked(ctx) : NULL;
     if (!e) {
 -      mtx_unlock(&ctx->object_mutex);
 +      npt_profile_mtx_unlock(&ctx->object_mutex, &ls);
        return false;
     }
     e->id = job->guest_id;
-@@ -645,7 +862,7 @@ npt_context_create_async(struct npt_context *ctx,
+@@ -645,7 +941,7 @@ npt_context_create_async(struct npt_context *ctx,
     cnd_signal(&ctx->async_create.cond);
     if (ctx->object_waiters)
        cnd_broadcast(&ctx->object_cond);
@@ -1542,7 +1664,7 @@ index eec0f73..23c36ed 100644
     return true;
  }
  
-@@ -675,7 +892,8 @@ npt_async_create_fini(struct npt_context *ctx)
+@@ -675,7 +971,8 @@ npt_async_create_fini(struct npt_context *ctx)
   * and will be decoded unless that ring is wedged.  Returns the entry,
   * or NULL after the timeout / on fatal. */
  static struct npt_object *
@@ -1552,7 +1674,7 @@ index eec0f73..23c36ed 100644
  {
     const uint64_t slice_ns = 10ull * 1000 * 1000;
     /* Longer than any legitimate cross-ring lag by orders of magnitude,
-@@ -685,6 +903,7 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
+@@ -685,6 +982,7 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
     const uint64_t give_up_ns = 1000ull * 1000 * 1000;
     uint64_t waited_ns = 0;
     const struct npt_ring *self = npt_ring_current();
@@ -1560,7 +1682,7 @@ index eec0f73..23c36ed 100644
  
     ctx->object_waiters++;
     for (;;) {
-@@ -701,7 +920,9 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
+@@ -701,7 +999,9 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
                   waited_ns / 1000000);
           return NULL;
        }
@@ -1570,9 +1692,12 @@ index eec0f73..23c36ed 100644
        waited_ns += slice_ns;
     }
  }
-@@ -715,10 +936,15 @@ npt_context_unregister_locked(struct npt_context *ctx, struct hash_entry *entry)
+@@ -713,12 +1013,17 @@ npt_context_unregister_locked(struct npt_context *ctx, struct hash_entry *entry)
+    struct npt_object *e = entry->data;
+    const uint64_t id = e->id;
     npt_identity_remove_locked(ctx, e);
-    free(e);
+-   free(e);
++   npt_object_free_locked(ctx, e);
     _mesa_hash_table_remove(ctx->object_table, entry);
 -   /* Invalidate this id's slot in every decoder's lookup cache before
 +   /* Invalidate this id's set in every decoder's lookup cache before
@@ -1589,7 +1714,7 @@ index eec0f73..23c36ed 100644
  }
  
  void
-@@ -727,11 +953,12 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+@@ -727,11 +1032,12 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
     if (!id || !ctx || !ctx->object_table)
        return;
  
@@ -1604,7 +1729,7 @@ index eec0f73..23c36ed 100644
  }
  
  /* Accept on exact match, downcast (registered is a descendant of
-@@ -741,17 +968,24 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
+@@ -741,17 +1047,24 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
   * in the chain.  D3D/DXGI single-inheritance ABI places the derived
   * vtable at the same physical pointer as the base, so dispatch is
   * still well defined; unrelated chains still fail. */
@@ -1636,7 +1761,7 @@ index eec0f73..23c36ed 100644
  }
  
  /* Callers pick an API family with this for an id that is legitimately
-@@ -763,94 +997,265 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
+@@ -763,94 +1076,265 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
  {
     if (!id)
        return false;
@@ -1958,7 +2083,7 @@ index eec0f73..23c36ed 100644
        return host_ptr;
  
     if (obj) {
-@@ -868,17 +1273,260 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
+@@ -868,17 +1352,260 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
     return NULL;
  }
  
@@ -2223,7 +2348,7 @@ index eec0f73..23c36ed 100644
  }
  
  void
-@@ -890,13 +1538,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+@@ -890,13 +1617,14 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
     /* Permissive: stray RELEASE on an unregistered id (e.g. racing a
      * host-failed QI) is silent; the guest-side wrapper dtor emits
      * COM_RELEASE unconditionally. */
@@ -2241,7 +2366,7 @@ index eec0f73..23c36ed 100644
        return;
     }
     entry = _mesa_hash_table_search(ctx->object_table, &guest_id);
-@@ -905,28 +1554,29 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+@@ -905,28 +1633,29 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
        /* A surplus registration: the id stays, with the state keyed by
         * it (feedback, heap pins), and only its host-library ref goes. */
        e->regs--;
@@ -2279,7 +2404,7 @@ index eec0f73..23c36ed 100644
  }
  
  HRESULT
-@@ -941,18 +1591,19 @@ npt_context_query_interface(struct npt_context *ctx,
+@@ -941,18 +1670,19 @@ npt_context_query_interface(struct npt_context *ctx,
      * has not reached the Create yet, so wait for it explicitly. */
     void *src = NULL;
     void *identity = NULL;
@@ -2303,7 +2428,7 @@ index eec0f73..23c36ed 100644
     if (!src || !new_guest_id)
        return NPT_E_NOINTERFACE;
  
-@@ -973,22 +1624,39 @@ npt_context_query_interface(struct npt_context *ctx,
+@@ -973,22 +1703,39 @@ npt_context_query_interface(struct npt_context *ctx,
  
  /* Out-of-line because npt_cs.h must not include npt_context.h
   * (header cycle through the generated dispatch types). */
@@ -2351,7 +2476,7 @@ index eec0f73..23c36ed 100644
  void
  npt_cs_handle_register_guest_id(struct npt_dispatch_context *dispatch,
                                  uint64_t guest_id,
-@@ -1142,6 +1810,9 @@ npt_context_create(uint32_t ctx_id,
+@@ -1142,6 +1889,9 @@ npt_context_create(uint32_t ctx_id,
  
     if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
        goto err_resource_mutex;
@@ -2361,7 +2486,7 @@ index eec0f73..23c36ed 100644
  
     ctx->resource_table = _mesa_hash_table_create(NULL, hash_uint32, equal_uint32);
     if (!ctx->resource_table)
-@@ -1177,12 +1848,15 @@ npt_context_create(uint32_t ctx_id,
+@@ -1177,12 +1927,15 @@ npt_context_create(uint32_t ctx_id,
     if (cnd_init(&ctx->async_create.cond) != thrd_success)
        goto err_async_create_cond;
     list_inithead(&ctx->async_create.queue);
@@ -2379,7 +2504,7 @@ index eec0f73..23c36ed 100644
  
     ctx->object_table =
        _mesa_hash_table_create(NULL, hash_uint64, equal_uint64);
-@@ -1192,11 +1866,15 @@ npt_context_create(uint32_t ctx_id,
+@@ -1192,11 +1945,15 @@ npt_context_create(uint32_t ctx_id,
     if (!ctx->identity_table)
        goto err_identity_table;
  
@@ -2395,7 +2520,7 @@ index eec0f73..23c36ed 100644
  
     npt_feedback_init(ctx);
  
-@@ -1212,6 +1890,8 @@ npt_context_create(uint32_t ctx_id,
+@@ -1212,6 +1969,8 @@ npt_context_create(uint32_t ctx_id,
  err_decoder:
     npt_cs_encoder_fini(&ctx->encoder);
  err_encoder:
@@ -2404,7 +2529,7 @@ index eec0f73..23c36ed 100644
     _mesa_hash_table_destroy(ctx->identity_table, NULL);
  err_identity_table:
     _mesa_hash_table_destroy(ctx->object_table, NULL);
-@@ -1238,6 +1918,8 @@ err_pending_blob_table:
+@@ -1238,6 +1997,8 @@ err_pending_blob_table:
  err_pending_blob_mutex:
     _mesa_hash_table_destroy(ctx->resource_table, NULL);
  err_resource_table:
@@ -2413,7 +2538,7 @@ index eec0f73..23c36ed 100644
     mtx_destroy(&ctx->resource_mutex);
  err_resource_mutex:
     cnd_destroy(&ctx->wait_ring.cond);
-@@ -1268,6 +1950,11 @@ npt_context_destroy(struct npt_context *ctx)
+@@ -1268,6 +2029,11 @@ npt_context_destroy(struct npt_context *ctx)
        npt_ring_stop(ring);
        npt_ring_destroy(ring);
     }
@@ -2425,7 +2550,28 @@ index eec0f73..23c36ed 100644
  
     for (uint32_t i = 0; i < ARRAY_SIZE(ctx->sync_queues); i++) {
        if (ctx->sync_queues[i]) {
-@@ -1306,6 +1993,7 @@ npt_context_destroy(struct npt_context *ctx)
+@@ -1299,13 +2065,27 @@ npt_context_destroy(struct npt_context *ctx)
+    _mesa_hash_table_destroy(ctx->object_table, NULL);
+    hash_table_foreach(ctx->identity_table, entry) {
+       struct npt_identity *ident = entry->data;
+-      free(ident->ids);
++      if (ident->ids && ident->ids != ident->inline_ids)
++         free(ident->ids);
+       free(ident);
+    }
+    _mesa_hash_table_destroy(ctx->identity_table, NULL);
++   while (ctx->free_objects) {
++      struct npt_object *next = ctx->free_objects->next_free;
++      free(ctx->free_objects);
++      ctx->free_objects = next;
++   }
++   ctx->free_object_count = 0;
++   while (ctx->free_identities) {
++      struct npt_identity *next = ctx->free_identities->next_free;
++      free(ctx->free_identities);
++      ctx->free_identities = next;
++   }
++   ctx->free_identity_count = 0;
     cnd_destroy(&ctx->async_create.cond);
     cnd_destroy(&ctx->object_cond);
     mtx_destroy(&ctx->object_mutex);
@@ -2433,7 +2579,7 @@ index eec0f73..23c36ed 100644
  
     npt_feedback_fini(ctx);
  
-@@ -1319,6 +2007,7 @@ npt_context_destroy(struct npt_context *ctx)
+@@ -1319,6 +2099,7 @@ npt_context_destroy(struct npt_context *ctx)
     mtx_destroy(&ctx->heap_import_mutex);
  
     _mesa_hash_table_destroy(ctx->resource_table, npt_context_free_resource);
@@ -2441,7 +2587,7 @@ index eec0f73..23c36ed 100644
     mtx_destroy(&ctx->resource_mutex);
  
     if (ctx->sync_maps.count)
-@@ -1560,30 +2249,57 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
+@@ -1560,30 +2341,57 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
                                   struct npt_cs_decoder *dec,
                                   struct npt_cs_encoder *enc)
  {
@@ -2513,7 +2659,7 @@ index eec0f73..23c36ed 100644
  
     return !npt_cs_decoder_get_fatal(dec);
  }
-@@ -1604,14 +2320,17 @@ npt_context_submit_cmd(struct npt_context *ctx, const void *buffer, size_t size)
+@@ -1604,14 +2412,17 @@ npt_context_submit_cmd(struct npt_context *ctx, const void *buffer, size_t size)
     struct npt_cs_decoder *dec = &ctx->decoder;
     npt_cs_decoder_set_buffer_stream(dec, buffer, size);
  
@@ -2531,7 +2677,7 @@ index eec0f73..23c36ed 100644
  
     npt_cs_decoder_reset(dec);
     return true;
-@@ -1670,12 +2389,14 @@ npt_context_pair_event_fence(struct npt_context *ctx,
+@@ -1670,12 +2481,14 @@ npt_context_pair_event_fence(struct npt_context *ctx,
     int sync_fd = paired->fd;
     /* No vkGetDeviceQueue2 equivalent: create the sync queue on
      * first use for a given ring_idx. */
@@ -2548,7 +2694,7 @@ index eec0f73..23c36ed 100644
           npt_log("pair_event_fence: failed to create sync queue for "
                   "ring_idx %u", ring_idx);
           close(sync_fd);
-@@ -1687,7 +2408,7 @@ npt_context_pair_event_fence(struct npt_context *ctx,
+@@ -1687,7 +2500,7 @@ npt_context_pair_event_fence(struct npt_context *ctx,
        }
        ctx->sync_queues[ring_idx] = queue;
     }
@@ -2557,7 +2703,7 @@ index eec0f73..23c36ed 100644
  
     if (!npt_queue_sync_submit(queue, ring_idx, fence_id, paired)) {
        /* The submit released the paired wait source, so nothing is left
-@@ -1774,6 +2495,8 @@ npt_context_create_resource(struct npt_context *ctx,
+@@ -1774,6 +2587,8 @@ npt_context_create_resource(struct npt_context *ctx,
           return false;
        }
        _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
@@ -2566,7 +2712,7 @@ index eec0f73..23c36ed 100644
        mtx_unlock(&ctx->resource_mutex);
  
        /* CACHED, not WC: the host maps these pages write-back, so a WC
-@@ -1867,15 +2590,11 @@ npt_context_import_resource(struct npt_context *ctx,
+@@ -1867,15 +2682,11 @@ npt_context_import_resource(struct npt_context *ctx,
     res->size = size;
  
     /* Defer fd ownership until the hash-table insert succeeds: on
@@ -2585,7 +2731,7 @@ index eec0f73..23c36ed 100644
     case VIRGL_RESOURCE_FD_DMABUF:
     case VIRGL_RESOURCE_FD_OPAQUE:
        break;
-@@ -1888,17 +2607,16 @@ npt_context_import_resource(struct npt_context *ctx,
+@@ -1888,17 +2699,16 @@ npt_context_import_resource(struct npt_context *ctx,
     if (_mesa_hash_table_search(ctx->resource_table, &res->res_id)) {
        mtx_unlock(&ctx->resource_mutex);
        npt_log("import_resource: duplicate res_id %u", res_id);
@@ -2608,7 +2754,7 @@ index eec0f73..23c36ed 100644
  
     return true;
 diff --git a/src/neptune/npt_context.h b/src/neptune/npt_context.h
-index 86b0f00..8accdbf 100644
+index 86b0f00..ab37c07 100644
 --- a/src/neptune/npt_context.h
 +++ b/src/neptune/npt_context.h
 @@ -10,6 +10,7 @@
@@ -2639,7 +2785,21 @@ index 86b0f00..8accdbf 100644
     struct hash_table *resource_table;
  
     /* Active sync maps, keyed (resource_id, subresource); see
-@@ -183,19 +190,35 @@ struct npt_context {
+@@ -160,6 +167,13 @@ struct npt_context {
+    mtx_t object_mutex;
+    struct hash_table *object_table;
+    struct hash_table *identity_table;
++   /* Per-context freelists for npt_object and npt_identity, guarded by
++    * object_mutex, avoiding repeated heap alloc/free under object_mutex
++    * during high-frequency object create/release bursts. */
++   struct npt_object *free_objects;
++   uint32_t free_object_count;
++   struct npt_identity *free_identities;
++   uint32_t free_identity_count;
+    /* Ring threads blocked in a lookup on an id another ring has yet to
+     * register; registration broadcasts when nonzero.  Both under
+     * object_mutex. */
+@@ -183,19 +197,35 @@ struct npt_context {
      * time, and runs on the ring thread that settles its last watch. */
     mtx_t deferred_mutex;
     struct list_head deferred_releases;
@@ -2684,7 +2844,7 @@ index 86b0f00..8accdbf 100644
     /* Shmem-imported D3D12 heaps: heap guest id -> backing SHM
      * npt_resource, consulted on COM_RELEASE to drop that resource's
      * import pin. */
-@@ -262,6 +285,30 @@ npt_context_destroy(struct npt_context *ctx);
+@@ -262,6 +292,30 @@ npt_context_destroy(struct npt_context *ctx);
  bool
  npt_context_submit_cmd(struct npt_context *ctx, const void *buffer, size_t size);
  
@@ -2715,7 +2875,7 @@ index 86b0f00..8accdbf 100644
  /* Peek one command header, route to transport dispatch (group 0) or
   * the generated protocol dispatcher otherwise.  Shared by context and
   * ring submit_cmd loops.  Returns false on group-0 with no handler
-@@ -323,16 +370,19 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
+@@ -323,16 +377,19 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
  void
  npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res);
  
@@ -2745,7 +2905,7 @@ index 86b0f00..8accdbf 100644
  
  /* Takes ownership of the fd. */
  bool
-@@ -483,6 +533,18 @@ bool
+@@ -483,6 +540,18 @@ bool
  npt_context_object_is(struct npt_context *ctx, uint64_t id,
                        npt_object_type want);
  
@@ -2764,7 +2924,7 @@ index 86b0f00..8accdbf 100644
  /* Returns the pointer when the registered type is compatible with
   * `expected` (exact match, or either is an ancestor of the other;
   * IUNKNOWN matches anything).  On miss / type-mismatch logs the
-@@ -498,6 +560,17 @@ npt_context_lookup_object(struct npt_context *ctx,
+@@ -498,6 +567,17 @@ npt_context_lookup_object(struct npt_context *ctx,
                            uint64_t id,
                            npt_object_type expected);
  
@@ -3979,6 +4139,18 @@ index c8ba978..98c7f4e 100644
  #else
  #define NPT_D3D11_LIBRARY_DEFAULT "libd3d11.so"
  #define NPT_DXGI_LIBRARY_DEFAULT  "libdxgi.so"
+diff --git a/src/neptune/npt_overrides.h b/src/neptune/npt_overrides.h
+index 9f2809f..0c1bbc4 100644
+--- a/src/neptune/npt_overrides.h
++++ b/src/neptune/npt_overrides.h
+@@ -18,6 +18,7 @@ extern struct npt_dispatch_idxgiresource_overrides npt_idxgiresource_overrides;
+ extern struct npt_dispatch_idxgiresource1_overrides npt_idxgiresource1_overrides;
+ extern struct npt_dispatch_id3d11device_overrides npt_id3d11device_overrides;
+ extern struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides;
++extern struct npt_dispatch_id3d11device3_overrides npt_id3d11device3_overrides;
+ extern struct npt_dispatch_id3d11device5_overrides npt_id3d11device5_overrides;
+ extern struct npt_dispatch_id3d11fence_overrides npt_id3d11fence_overrides;
+ 
 diff --git a/src/neptune/npt_overrides_d3d12_device.c b/src/neptune/npt_overrides_d3d12_device.c
 index d8fba93..c905485 100644
 --- a/src/neptune/npt_overrides_d3d12_device.c
@@ -4029,6 +4201,211 @@ index d8fba93..c905485 100644
     .CreateGraphicsPipelineState =
        npt_override_ID3D12Device_CreateGraphicsPipelineState,
     .CreateComputePipelineState =
+diff --git a/src/neptune/npt_overrides_shared_handle.c b/src/neptune/npt_overrides_shared_handle.c
+index e5999e1..b3b6a33 100644
+--- a/src/neptune/npt_overrides_shared_handle.c
++++ b/src/neptune/npt_overrides_shared_handle.c
+@@ -21,6 +21,11 @@
+ 
+ #include "npt_overrides.h"
+ 
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#include <strings.h>
++
+ #include "neptune-protocol/npt_protocol_defs.h"
+ #include "neptune-protocol/npt_protocol_host_id3d11device.h"
+ #include "neptune-protocol/npt_protocol_host_id3d11fence.h"
+@@ -118,6 +123,166 @@ reject_ID3D11Device5_OpenSharedFence(
+    return args->ret;
+ }
+ 
++/* -------------------------------------------------------------------- */
++/* D3D11 buffer view flag sanitization                                  */
++/*                                                                      */
++/* Windows 11 d3d11.dll can leave uninitialized upper bits set in       */
++/* D3D11DDIARG_BUFFEREX_SHADERRESOURCEVIEW.Flags (and similarly in      */
++/* buffer UAV Flags), and older/upstream guest UMDs forward them        */
++/* unmasked over Neptune.  Strict host backends reject non-zero         */
++/* undefined upper bits with E_INVALIDARG, causing subsequent           */
++/* *SetShaderResources batches referencing that SRV ID to be dropped.   */
++/* Mask to the defined D3D11 flag bits at the Neptune wire boundary     */
++/* while keeping host backend API validation strict.                    */
++/* -------------------------------------------------------------------- */
++
++static HRESULT
++sanitize_ID3D11Device_CreateShaderResourceView(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateShaderResourceView *args,
++   PFN_ID3D11Device_CreateShaderResourceView original)
++{
++   D3D11_SHADER_RESOURCE_VIEW_DESC clean;
++   const D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc = args->pDesc;
++   if (pDesc && pDesc->ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX &&
++       (pDesc->BufferEx.Flags & ~(UINT)D3D11_BUFFEREX_SRV_FLAG_RAW)) {
++      clean = *pDesc;
++      clean.BufferEx.Flags &= (UINT)D3D11_BUFFEREX_SRV_FLAG_RAW;
++      pDesc = &clean;
++   }
++   return original(args->_self, args->pResource, pDesc, args->ppSRView);
++}
++
++static HRESULT
++sanitize_ID3D11Device3_CreateShaderResourceView1(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device3_CreateShaderResourceView1 *args,
++   PFN_ID3D11Device3_CreateShaderResourceView1 original)
++{
++   D3D11_SHADER_RESOURCE_VIEW_DESC1 clean;
++   const D3D11_SHADER_RESOURCE_VIEW_DESC1 *pDesc1 = args->pDesc1;
++   if (pDesc1 && pDesc1->ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX &&
++       (pDesc1->BufferEx.Flags & ~(UINT)D3D11_BUFFEREX_SRV_FLAG_RAW)) {
++      clean = *pDesc1;
++      clean.BufferEx.Flags &= (UINT)D3D11_BUFFEREX_SRV_FLAG_RAW;
++      pDesc1 = &clean;
++   }
++   return original(args->_self, args->pResource, pDesc1, args->ppSRView1);
++}
++
++#define NPT_VALID_D3D11_BUFFER_UAV_FLAGS \
++   ((UINT)D3D11_BUFFER_UAV_FLAG_RAW | (UINT)D3D11_BUFFER_UAV_FLAG_APPEND | \
++    (UINT)D3D11_BUFFER_UAV_FLAG_COUNTER)
++
++static HRESULT
++sanitize_ID3D11Device_CreateUnorderedAccessView(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateUnorderedAccessView *args,
++   PFN_ID3D11Device_CreateUnorderedAccessView original)
++{
++   D3D11_UNORDERED_ACCESS_VIEW_DESC clean;
++   const D3D11_UNORDERED_ACCESS_VIEW_DESC *pDesc = args->pDesc;
++   if (pDesc && pDesc->ViewDimension == D3D11_UAV_DIMENSION_BUFFER &&
++       (pDesc->Buffer.Flags & ~NPT_VALID_D3D11_BUFFER_UAV_FLAGS)) {
++      clean = *pDesc;
++      clean.Buffer.Flags &= NPT_VALID_D3D11_BUFFER_UAV_FLAGS;
++      pDesc = &clean;
++   }
++   return original(args->_self, args->pResource, pDesc, args->ppUAView);
++}
++
++static HRESULT
++sanitize_ID3D11Device3_CreateUnorderedAccessView1(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device3_CreateUnorderedAccessView1 *args,
++   PFN_ID3D11Device3_CreateUnorderedAccessView1 original)
++{
++   D3D11_UNORDERED_ACCESS_VIEW_DESC1 clean;
++   const D3D11_UNORDERED_ACCESS_VIEW_DESC1 *pDesc1 = args->pDesc1;
++   if (pDesc1 && pDesc1->ViewDimension == D3D11_UAV_DIMENSION_BUFFER &&
++       (pDesc1->Buffer.Flags & ~NPT_VALID_D3D11_BUFFER_UAV_FLAGS)) {
++      clean = *pDesc1;
++      clean.Buffer.Flags &= NPT_VALID_D3D11_BUFFER_UAV_FLAGS;
++      pDesc1 = &clean;
++   }
++   return original(args->_self, args->pResource, pDesc1, args->ppUAView1);
++}
++
++/* -------------------------------------------------------------------- */
++/* D3D11 input layout semantic sanitization                             */
++/*                                                                      */
++/* Windows WDDM D3D11 DDI strips semantic names to integer              */
++/* InputRegister indices.  When pairing a multi-attribute vertex        */
++/* layout with a simpler vertex shader (such as a depth-only shadow     */
++/* pass), guest UMDs reconstruct SemanticName from the VS ISGN chunk    */
++/* and emit empty SemanticName ("", SemanticIndex 0) for unused         */
++/* attributes.  When two or more attributes are unused, the resulting   */
++/* duplicate ("", 0) elements pass CreateInputLayout on D3DMetal 4.x    */
++/* (S_OK) but fail draw-time PSO compilation, silently turning every    */
++/* draw using that pipeline state into a no-op.                         */
++/*                                                                      */
++/* Assign each empty-string SemanticName a unique synthetic semantic    */
++/* ("_NPT_UNUSED", distinct SemanticIndex) in-place, preserving         */
++/* Format, InputSlot, AlignedByteOffset (including                      */
++/* D3D11_APPEND_ALIGNED_ELEMENT), InputSlotClass, and                   */
++/* InstanceDataStepRate.  Non-empty semantics (including invalid        */
++/* duplicates) and NULL pointers are passed through untouched so        */
++/* backend API validation remains strict.                               */
++/* -------------------------------------------------------------------- */
++
++static bool
++npt_semantic_is_unused_placeholder(const CHAR *name)
++{
++   return name && strcasecmp((const char *)name, "_NPT_UNUSED") == 0;
++}
++
++static HRESULT
++sanitize_ID3D11Device_CreateInputLayout(
++   UNUSED struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateInputLayout *args,
++   PFN_ID3D11Device_CreateInputLayout original)
++{
++   const D3D11_INPUT_ELEMENT_DESC *pDescs = args->pInputElementDescs;
++   const UINT num = args->NumElements;
++   D3D11_INPUT_ELEMENT_DESC clean[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
++
++   if (pDescs && num > 0 && num <= D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT) {
++      bool has_empty = false;
++      uint64_t used_idx_mask = 0;
++
++      for (UINT i = 0; i < num; i++) {
++         const CHAR *name = pDescs[i].SemanticName;
++         if (name && name[0] == '\0') {
++            has_empty = true;
++         } else if (npt_semantic_is_unused_placeholder(name) &&
++                    pDescs[i].SemanticIndex < 64u) {
++            used_idx_mask |= (1ULL << pDescs[i].SemanticIndex);
++         }
++      }
++
++      if (has_empty) {
++         UINT next_idx = 0;
++         memcpy(clean, pDescs, (size_t)num * sizeof(*clean));
++         for (UINT i = 0; i < num; i++) {
++            if (clean[i].SemanticName && clean[i].SemanticName[0] == '\0') {
++               while (next_idx < 64u && (used_idx_mask & (1ULL << next_idx)))
++                  next_idx++;
++               clean[i].SemanticName = (const CHAR *)"_NPT_UNUSED";
++               clean[i].SemanticIndex = next_idx;
++               if (next_idx < 64u)
++                  used_idx_mask |= (1ULL << next_idx);
++               next_idx++;
++            }
++         }
++         pDescs = clean;
++      }
++   }
++
++   return original(args->_self, pDescs, num,
++                   args->pShaderBytecodeWithInputSignature,
++                   args->BytecodeLength, args->ppInputLayout);
++}
++
+ /* -------------------------------------------------------------------- */
+ /* Override tables                                                      */
+ /* -------------------------------------------------------------------- */
+@@ -131,6 +296,9 @@ struct npt_dispatch_idxgiresource1_overrides npt_idxgiresource1_overrides = {
+ };
+ 
+ struct npt_dispatch_id3d11device_overrides npt_id3d11device_overrides = {
++   .CreateInputLayout = sanitize_ID3D11Device_CreateInputLayout,
++   .CreateShaderResourceView = sanitize_ID3D11Device_CreateShaderResourceView,
++   .CreateUnorderedAccessView = sanitize_ID3D11Device_CreateUnorderedAccessView,
+    .OpenSharedResource = reject_ID3D11Device_OpenSharedResource,
+ };
+ 
+@@ -139,6 +307,11 @@ struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides = {
+    .OpenSharedResourceByName = reject_ID3D11Device1_OpenSharedResourceByName,
+ };
+ 
++struct npt_dispatch_id3d11device3_overrides npt_id3d11device3_overrides = {
++   .CreateShaderResourceView1 = sanitize_ID3D11Device3_CreateShaderResourceView1,
++   .CreateUnorderedAccessView1 = sanitize_ID3D11Device3_CreateUnorderedAccessView1,
++};
++
+ struct npt_dispatch_id3d11device5_overrides npt_id3d11device5_overrides = {
+    .OpenSharedFence = reject_ID3D11Device5_OpenSharedFence,
+ };
 diff --git a/src/neptune/npt_profile.c b/src/neptune/npt_profile.c
 index 2f78948..1303cfb 100644
 --- a/src/neptune/npt_profile.c
@@ -8988,6 +9365,337 @@ index 814eb7e..09e6413 100644
  #endif
  
     uint64_t size;
+diff --git a/tests/test_neptune_input_layout.c b/tests/test_neptune_input_layout.c
+new file mode 100644
+index 0000000..f1c63be
+--- /dev/null
++++ b/tests/test_neptune_input_layout.c
+@@ -0,0 +1,325 @@
++/*
++ * Copyright 2026 Turing Software LLC
++ * SPDX-License-Identifier: MIT
++ *
++ * Host unit tests for Neptune ID3D11Device::CreateInputLayout semantic
++ * sanitization (npt_overrides_shared_handle.c).
++ */
++
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include "npt_overrides.h"
++#include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_host_id3d11device.h"
++
++#define TEST_S_OK ((HRESULT)0)
++#define TEST_CHAR(s) ((const CHAR *)(s))
++
++struct mock_capture {
++   bool called;
++   void *self;
++   const D3D11_INPUT_ELEMENT_DESC *descs_ptr;
++   UINT num_elements;
++   D3D11_INPUT_ELEMENT_DESC descs[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
++   const void *bytecode;
++   SIZE_T bytecode_len;
++   ID3D11InputLayout **out_il;
++   HRESULT ret_value;
++};
++
++static struct mock_capture g_cap;
++
++static HRESULT NPT_STDMETHODCALLTYPE
++mock_CreateInputLayout(void *self,
++                       const D3D11_INPUT_ELEMENT_DESC *pInputElementDescs,
++                       UINT NumElements,
++                       const void *pShaderBytecodeWithInputSignature,
++                       SIZE_T BytecodeLength,
++                       ID3D11InputLayout **ppInputLayout)
++{
++   g_cap.called = true;
++   g_cap.self = self;
++   g_cap.descs_ptr = pInputElementDescs;
++   g_cap.num_elements = NumElements;
++   if (pInputElementDescs && NumElements > 0) {
++      UINT copy_n = NumElements;
++      if (copy_n > D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT)
++         copy_n = D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT;
++      memcpy(g_cap.descs, pInputElementDescs, copy_n * sizeof(*pInputElementDescs));
++   }
++   g_cap.bytecode = pShaderBytecodeWithInputSignature;
++   g_cap.bytecode_len = BytecodeLength;
++   g_cap.out_il = ppInputLayout;
++   if (ppInputLayout && g_cap.ret_value == TEST_S_OK)
++      *ppInputLayout = (ID3D11InputLayout *)(uintptr_t)0xdeadbeefULL;
++   return g_cap.ret_value;
++}
++
++static HRESULT
++invoke_override(const D3D11_INPUT_ELEMENT_DESC *descs,
++                UINT num,
++                const void *bc,
++                SIZE_T bc_len,
++                ID3D11InputLayout **out_il,
++                HRESULT mock_ret)
++{
++   memset(&g_cap, 0, sizeof(g_cap));
++   g_cap.ret_value = mock_ret;
++
++   assert(npt_id3d11device_overrides.CreateInputLayout != NULL);
++
++   struct npt_command_ID3D11Device_CreateInputLayout args;
++   memset(&args, 0, sizeof(args));
++   args._self = (void *)(uintptr_t)0x12345678ULL;
++   args.pInputElementDescs = descs;
++   args.NumElements = num;
++   args.pShaderBytecodeWithInputSignature = bc;
++   args.BytecodeLength = bc_len;
++   args.ppInputLayout = out_il;
++
++   return npt_id3d11device_overrides.CreateInputLayout(
++      NULL, &args, mock_CreateInputLayout);
++}
++
++static void
++assert_non_semantic_fields_equal(const D3D11_INPUT_ELEMENT_DESC *a,
++                                 const D3D11_INPUT_ELEMENT_DESC *b)
++{
++   assert(a->Format == b->Format);
++   assert(a->InputSlot == b->InputSlot);
++   assert(a->AlignedByteOffset == b->AlignedByteOffset);
++   assert(a->InputSlotClass == b->InputSlotClass);
++   assert(a->InstanceDataStepRate == b->InstanceDataStepRate);
++}
++
++static void
++test_clean_passthrough(void)
++{
++   static const uint8_t dummy_bc[16] = { 'D', 'X', 'B', 'C' };
++   const D3D11_INPUT_ELEMENT_DESC elems[] = {
++      { TEST_CHAR("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("NORMAL"),   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("TEXCOORD"), 0, DXGI_FORMAT_R32G32_FLOAT,    1, 0, D3D11_INPUT_PER_INSTANCE_DATA, 2 },
++   };
++   ID3D11InputLayout *il = NULL;
++
++   HRESULT hr = invoke_override(elems, 3, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.called);
++   assert(g_cap.self == (void *)(uintptr_t)0x12345678ULL);
++   assert(g_cap.descs_ptr == elems); /* zero-copy fast path */
++   assert(g_cap.num_elements == 3);
++   assert(g_cap.bytecode == dummy_bc);
++   assert(g_cap.bytecode_len == sizeof(dummy_bc));
++   assert(g_cap.out_il == &il);
++   assert(il == (ID3D11InputLayout *)(uintptr_t)0xdeadbeefULL);
++   printf("[PASS] test_clean_passthrough\n");
++}
++
++static void
++test_single_empty_semantic(void)
++{
++   static const uint8_t dummy_bc[8] = { 1, 2, 3, 4 };
++   const D3D11_INPUT_ELEMENT_DESC elems[] = {
++      { TEST_CHAR("ATTRIB"), 0, DXGI_FORMAT_R32G32B32_FLOAT,   0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),       0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   ID3D11InputLayout *il = NULL;
++
++   HRESULT hr = invoke_override(elems, 2, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.called);
++   assert(g_cap.descs_ptr != elems);
++   assert(g_cap.num_elements == 2);
++   assert(strcmp((const char *)g_cap.descs[0].SemanticName, "ATTRIB") == 0);
++   assert(g_cap.descs[0].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "_NPT_UNUSED") == 0);
++   assert(g_cap.descs[1].SemanticIndex == 0);
++   for (UINT i = 0; i < 2; i++)
++      assert_non_semantic_fields_equal(&g_cap.descs[i], &elems[i]);
++   printf("[PASS] test_single_empty_semantic\n");
++}
++
++static void
++test_duplicate_empty_shadow_layouts(void)
++{
++   static const uint8_t dummy_bc[8] = { 5, 6, 7, 8 };
++
++   /* 4-element depth-only shadow layout: ATTRIB[0], SV_InstanceID[0], ""[0], ""[0] */
++   const D3D11_INPUT_ELEMENT_DESC elems4[] = {
++      { TEST_CHAR("ATTRIB"),        0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("SV_InstanceID"), 0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   ID3D11InputLayout *il = NULL;
++
++   HRESULT hr = invoke_override(elems4, 4, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.num_elements == 4);
++   assert(strcmp((const char *)g_cap.descs[0].SemanticName, "ATTRIB") == 0 && g_cap.descs[0].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "SV_InstanceID") == 0 && g_cap.descs[1].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[2].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[2].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[3].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[3].SemanticIndex == 1);
++   for (UINT i = 0; i < 4; i++)
++      assert_non_semantic_fields_equal(&g_cap.descs[i], &elems4[i]);
++
++   /* 5-element multi-slot interleaved layout with APPEND_ALIGNED and per-instance slot */
++   const D3D11_INPUT_ELEMENT_DESC elems5[] = {
++      { TEST_CHAR("ATTRIB"),        0, DXGI_FORMAT_R32G32B32_FLOAT,    1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("SV_InstanceID"), 0, DXGI_FORMAT_R16G16B16A16_SNORM, 0, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R16G16B16A16_SNORM, 1, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R32G32_FLOAT,       0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_INSTANCE_DATA, 1 },
++      { TEST_CHAR(""),              0, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++
++   hr = invoke_override(elems5, 5, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.num_elements == 5);
++   assert(strcmp((const char *)g_cap.descs[0].SemanticName, "ATTRIB") == 0 && g_cap.descs[0].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "SV_InstanceID") == 0 && g_cap.descs[1].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[2].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[2].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[3].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[3].SemanticIndex == 1);
++   assert(strcmp((const char *)g_cap.descs[4].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[4].SemanticIndex == 2);
++   for (UINT i = 0; i < 5; i++)
++      assert_non_semantic_fields_equal(&g_cap.descs[i], &elems5[i]);
++
++   printf("[PASS] test_duplicate_empty_shadow_layouts\n");
++}
++
++static void
++test_collision_avoidance(void)
++{
++   static const uint8_t dummy_bc[8] = { 9, 10, 11, 12 };
++   const D3D11_INPUT_ELEMENT_DESC elems[] = {
++      { TEST_CHAR("_npt_unused"), 0,  DXGI_FORMAT_R32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),            0,  DXGI_FORMAT_R32_FLOAT, 0, 4,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("_NPT_UNUSED"), 2,  DXGI_FORMAT_R32_FLOAT, 0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),            0,  DXGI_FORMAT_R32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("_NPT_UNUSED"), 99, DXGI_FORMAT_R32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""),            0,  DXGI_FORMAT_R32_FLOAT, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   ID3D11InputLayout *il = NULL;
++
++   HRESULT hr = invoke_override(elems, 6, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(strcasecmp((const char *)g_cap.descs[0].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[0].SemanticIndex == 0);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[1].SemanticIndex == 1);
++   assert(strcmp((const char *)g_cap.descs[2].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[2].SemanticIndex == 2);
++   assert(strcmp((const char *)g_cap.descs[3].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[3].SemanticIndex == 3);
++   assert(strcmp((const char *)g_cap.descs[4].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[4].SemanticIndex == 99);
++   assert(strcmp((const char *)g_cap.descs[5].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[5].SemanticIndex == 4);
++   printf("[PASS] test_collision_avoidance\n");
++}
++
++static void
++test_max_32_elements(void)
++{
++   static const uint8_t dummy_bc[8] = { 13, 14, 15, 16 };
++   D3D11_INPUT_ELEMENT_DESC elems[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
++   ID3D11InputLayout *il = NULL;
++
++   /* Case A: 31 existing _NPT_UNUSED[0..30] + 1 empty -> gets index 31 */
++   for (UINT i = 0; i < 31; i++) {
++      elems[i] = (D3D11_INPUT_ELEMENT_DESC){
++         TEST_CHAR("_NPT_UNUSED"), i, DXGI_FORMAT_R32_FLOAT, 0, i * 4, D3D11_INPUT_PER_VERTEX_DATA, 0
++      };
++   }
++   elems[31] = (D3D11_INPUT_ELEMENT_DESC){
++      TEST_CHAR(""), 0, DXGI_FORMAT_R32_FLOAT, 0, 31 * 4, D3D11_INPUT_PER_VERTEX_DATA, 0
++   };
++
++   HRESULT hr = invoke_override(elems, 32, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   assert(g_cap.num_elements == 32);
++   assert(strcmp((const char *)g_cap.descs[31].SemanticName, "_NPT_UNUSED") == 0);
++   assert(g_cap.descs[31].SemanticIndex == 31);
++
++   /* Case B: all 32 elements empty -> get indices 0..31 */
++   for (UINT i = 0; i < 32; i++) {
++      elems[i].SemanticName = TEST_CHAR("");
++      elems[i].SemanticIndex = 0;
++   }
++   hr = invoke_override(elems, 32, dummy_bc, sizeof(dummy_bc), &il, TEST_S_OK);
++   assert(hr == TEST_S_OK);
++   for (UINT i = 0; i < 32; i++) {
++      assert(strcmp((const char *)g_cap.descs[i].SemanticName, "_NPT_UNUSED") == 0);
++      assert(g_cap.descs[i].SemanticIndex == i);
++   }
++   printf("[PASS] test_max_32_elements\n");
++}
++
++static void
++test_invalid_and_nonempty_duplicates_passthrough(void)
++{
++   static const uint8_t dummy_bc[8] = { 17, 18, 19, 20 };
++   ID3D11InputLayout *il = NULL;
++
++   /* NULL descs / 0 elements */
++   HRESULT hr = invoke_override(NULL, 0, dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.called && g_cap.descs_ptr == NULL && g_cap.num_elements == 0);
++
++   /* NumElements > 32 passed through untouched */
++   D3D11_INPUT_ELEMENT_DESC too_many[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT + 1];
++   for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT + 1; i++) {
++      too_many[i] = (D3D11_INPUT_ELEMENT_DESC){
++         TEST_CHAR(""), 0, DXGI_FORMAT_R32_FLOAT, 0, i * 4, D3D11_INPUT_PER_VERTEX_DATA, 0
++      };
++   }
++   hr = invoke_override(too_many, D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT + 1,
++                        dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.descs_ptr == too_many);
++
++   /* SemanticName == NULL preserved (not masked into valid semantic) */
++   const D3D11_INPUT_ELEMENT_DESC null_sem[] = {
++      { TEST_CHAR("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { NULL,                  0, DXGI_FORMAT_R32G32_FLOAT,    0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   hr = invoke_override(null_sem, 2, dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.descs_ptr == null_sem);
++   assert(g_cap.descs[1].SemanticName == NULL);
++
++   /* Mixed NULL + empty: NULL stays NULL, empty becomes _NPT_UNUSED[0] without crash */
++   const D3D11_INPUT_ELEMENT_DESC mixed_null[] = {
++      { NULL,          0, DXGI_FORMAT_R32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR(""), 0, DXGI_FORMAT_R32_FLOAT, 0, 4, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   hr = invoke_override(mixed_null, 2, dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.descs_ptr != mixed_null);
++   assert(g_cap.descs[0].SemanticName == NULL);
++   assert(strcmp((const char *)g_cap.descs[1].SemanticName, "_NPT_UNUSED") == 0 && g_cap.descs[1].SemanticIndex == 0);
++
++   /* Duplicate non-empty semantics preserved untouched for strict backend validation */
++   const D3D11_INPUT_ELEMENT_DESC dup_nonempty[] = {
++      { TEST_CHAR("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
++      { TEST_CHAR("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
++   };
++   hr = invoke_override(dup_nonempty, 2, dummy_bc, sizeof(dummy_bc), &il, NPT_E_INVALIDARG);
++   assert(hr == NPT_E_INVALIDARG);
++   assert(g_cap.descs_ptr == dup_nonempty);
++
++   printf("[PASS] test_invalid_and_nonempty_duplicates_passthrough\n");
++}
++
++int
++main(void)
++{
++   test_clean_passthrough();
++   test_single_empty_semantic();
++   test_duplicate_empty_shadow_layouts();
++   test_collision_avoidance();
++   test_max_32_elements();
++   test_invalid_and_nonempty_duplicates_passthrough();
++   printf("ALL NEPTUNE INPUT LAYOUT OVERRIDE TESTS PASSED\n");
++   return 0;
++}
 diff --git a/tests/test_neptune_profile.c b/tests/test_neptune_profile.c
 new file mode 100644
 index 0000000..b1ce501

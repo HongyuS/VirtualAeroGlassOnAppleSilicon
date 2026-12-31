@@ -61,6 +61,12 @@ typedef NS_ENUM(NSUInteger, VIMSettingsState) {
 @property(nonatomic, readonly) BOOL tpmEnabled;
 /// YES iff `<VM>.vintelmac/State/tpm/tpm2-00.permall` exists as a non-empty regular file.
 @property(nonatomic, readonly) BOOL hasInitializedTPMState;
+/// YES when this Windows VM supports Microsoft WHCP-signed drivers (64-bit Windows 11, build >= 22000).
+@property(nonatomic, readonly) BOOL supportsSignedDriverTrack;
+/// Effective Windows driver track (`@"signed"` or `@"custom"`).
+@property(nonatomic, readonly) NSString *windowsDriverTrack;
+/// YES when UEFI Secure Boot is enabled for this Windows VM.
+@property(nonatomic, readonly) BOOL secureBootEnabled;
 /// Whether Relative Mouse mode uses raw unaccelerated mouse input via GCMouse (default YES).
 @property(nonatomic, readonly) BOOL relativeMouseRawInputEnabled;
 /// Per-VM dismissed Guest Tools update signature, or nil if none dismissed.

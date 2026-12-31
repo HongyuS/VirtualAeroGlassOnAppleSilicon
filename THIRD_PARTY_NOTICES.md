@@ -1,6 +1,6 @@
 # Third-Party Software Notices and Licenses
 
-Virtual Aero Glass (`Virtual Aero Glass.app`, `vag-agent.exe`, `Setup.exe`, and host tooling) is licensed under the **MIT License** (see [LICENSE](LICENSE)). The application packages and interoperates with the following open-source projects, each governed by its respective license. Pinned upstream commits and checksums are tracked in [`Source/vendor/upstream-sources.json`](Source/vendor/upstream-sources.json).
+Virtual Aero Glass (`Virtual Aero Glass.app`, `vag-agent.exe`, `Setup.exe`, and host tooling) is licensed under the **MIT License** (see [LICENSE](LICENSE)). Virtual Aero Glass is an independent community project and is not affiliated with or endorsed by Red Hat, Inc., Turing Software, LLC, UTM, Microsoft Corporation, or Apple Inc. The application packages and interoperates with the following third-party software, each governed by its respective license. Pinned upstream commits and checksums are tracked in [`Source/vendor/upstream-sources.json`](Source/vendor/upstream-sources.json).
 
 ---
 
@@ -20,11 +20,21 @@ Virtual Aero Glass (`Virtual Aero Glass.app`, `vag-agent.exe`, `Setup.exe`, and 
 
 - **Sources**:
   - <https://github.com/virtio-win/kvm-guest-drivers-windows>
+  - <https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/>
   - <https://github.com/utmapp/viogpu-wddm>
-- **License**: BSD-3-Clause (Red Hat, Inc. and contributors)
+- **Licenses**:
+  - `kvm-guest-drivers-windows` / Fedora `virtio-win`: BSD-3-Clause (Red Hat, Inc. and contributors; see [`Source/vendor/licenses/virtio-win-LICENSE.txt`](Source/vendor/licenses/virtio-win-LICENSE.txt))
+  - `utmapp/viogpu-wddm`: BSD-2-Clause (Red Hat, Inc. and contributors; see [`Source/vendor/licenses/viogpu-wddm-LICENSE.txt`](Source/vendor/licenses/viogpu-wddm-LICENSE.txt))
 - **Usage**:
-  - Windows guest VirtIO-FS kernel driver (`viofs.sys`) and resident service (`virtiofs.exe` / `virtiofs-x86.exe`), built from pinned upstream source with Virtual Aero Glass patches (`Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch`).
-  - Windows WDDM 1.0–2.2 kernel-mode graphics driver (`viogpu3d.sys`) and support utilities (`viogpuap.exe`, `vgpusrv.exe`), built from pinned upstream source with Virtual Aero Glass patches (`Source/vendor/patches/viogpu-wddm-win7-wddm11.patch`).
+  - **Standard (Microsoft-Signed) Mode (64-bit Windows 11, Build 22000+ — UEFI Secure Boot compatible)**: `VirtualAeroGlassTools.iso` redistributes two unmodified upstream Microsoft-signed driver packages under `drivers/wddm-signed-x64/` and `drivers/viofs-signed-x64/`, verified file-by-file against pinned SHA-256 digests and WHCP PKCS#7 catalog chains at build time, with full upstream license texts included in `LICENSES/` inside the ISO and in `Contents/Resources/Licenses/` inside the macOS app bundle:
+    - **VirtIO-GPU 3D WDDM (`viogpu3d` `100.6.101.58000`)**: unmodified official `v0.6` binary release (`viogpu3d-x64-signed.zip`) published and EV-signed by **Turing Software, LLC (UTM)** and Microsoft WHCP–signed, built from BSD-2-Clause `utmapp/viogpu-wddm@d25bb08c4a` (`viogpu3d.sys`, `vgpusrv.exe`, `viogpuap.exe`) and MIT `utmapp/mesa@68b837cda8` (`neptune_umd{,_x86}.dll`, `vulkan_virtio.dll`).
+    - **VirtIO-FS (`viofs` `100.103.104.30200`)**: unmodified official `virtio-win` `0.1.302-1` (`viofs/w11/amd64/viofs.{sys,inf,cat}`) binary package published by **Red Hat, Inc. / Fedora `virtio-win`** and Microsoft WHQL–signed, built from BSD-3-Clause `virtio-win/kvm-guest-drivers-windows`.
+    - **Co-staged User-Mode ICDs (D3D9 / Vulkan / OpenGL) & Mode Trade-offs**: While keeping Microsoft WHCP–signed `viogpu3d.sys` (`v100.6.101.58000`) and `UserModeDriverName` slots 1–3 (WHCP `neptune_umd{,_x86}.dll` for D3D10/11/12) strictly untouched so UEFI Secure Boot stays ON with `testsigning` OFF, Guest Tools stages Virtual Aero Glass's user-mode graphics ICDs under `%ProgramFiles%\Virtual Aero Glass\umd\`:
+      1. **D3D9 UMD (slot 0 only)**: `vag_d3d9_umd{,_x86}.dll` (Mesa Triton D3D8/D3D9/D3D9Ex-on-D3D11).
+      2. **Vulkan 1.4 ICD (x64 & x86 WoW64)**: `vag_vulkan_virtio{,_x86}.dll` + `vag_virtio_icd{,_x86}.json` (Mesa Venus with DXGI keyed-mutex WSI and Vulkan 1.1->1.2+ feature fix), deduplicating the adapter's `VulkanDriverName` entry so `vulkan-1.dll` exposes strictly one physical device.
+      3. **OpenGL ICD (x64 & x86 WoW64)**: `gl64\vag_gallium_wgl.dll` + unmodified Microsoft-signed Windows SDK `gl64\dxil.dll` and `gl86\vag_gallium_wgl_x86.dll` + unmodified Microsoft-signed Windows SDK `gl86\dxil.dll` (Mesa Gallium WGL `OpenGLOn12` / `softpipe`; see *Proprietary Third-Party Software Non-Redistribution Boundaries* below regarding Windows SDK `dxil.dll`).
+      - **Known trade-offs vs. High Performance (Test Mode)**: (1) processes enforcing strict Code Integrity Guard (CIG / Microsoft-signed-only binary policy, e.g. UWP/Store/protected processes) use WHCP D3D10/11/12 and may reject non-WHQL user-mode D3D9/OpenGL/Vulkan ICDs (falling back to Windows GDI Generic 1.1 for OpenGL); (2) heavy DX11 workloads are slower than High Performance (Test Mode) because upstream WHCP `neptune_umd.dll` `v0.6` lacks VAG's D3D11 ring staging, deferred InputLayout/VS caching, and `UpdateSubresource1` `copy_flags`; (3) under Apple D3DMetal, upstream WHCP `neptune_umd.dll` reports D3D12 `UMA=TRUE`. Windows 10 (builds `< 22000`) is unsupported on the Microsoft-signed mode because upstream `viogpu3d.sys` `v0.6` requires Windows 11 WDDM paging semantics (`PagingBufferSegmentId = 0`).
+  - **High Performance (Test Mode) (Windows XP–Windows 11)**: Windows guest VirtIO-FS kernel driver (`viofs.sys`) and resident user-mode service (`virtiofs.exe` / `virtiofs-x86.exe`, shared by both driver modes) built from pinned upstream source with Virtual Aero Glass patches (`Source/vendor/patches/kvm-guest-drivers-viofs-win7.patch`), plus WDDM 1.0–2.2 kernel-mode graphics driver (`viogpu3d.sys`) and utilities (`viogpuap.exe`, `vgpusrv.exe`) built with `Source/vendor/patches/viogpu-wddm-win7-wddm11.patch`.
 
 ---
 
@@ -83,7 +93,7 @@ Virtual Aero Glass (`Virtual Aero Glass.app`, `vag-agent.exe`, `Setup.exe`, and 
 ## Mesa (`neptune` / `triton` / `venus` / `zink` / `d3d12` / `OpenGLOn12` / `softpipe`)
 
 - **Source**: <https://github.com/utmapp/mesa> (fork of <https://gitlab.freedesktop.org/mesa/mesa>)
-- **License**: MIT License
+- **License**: MIT License (see [`Source/vendor/licenses/Mesa-LICENSE.txt`](Source/vendor/licenses/Mesa-LICENSE.txt))
 - **Usage**: Built with `Source/vendor/patches/mesa-triton-win7-ddi.patch` into the Windows guest graphics user-mode drivers (x64 & x86):
   - `neptune_umd.dll` / `neptune_umd_x86.dll` — Triton D3D8/D3D9Ex-on-D3D11, D3D10/10.1, D3D11, and D3D12 (DDI 0075/0082) user-mode driver.
   - `vulkan_virtio.dll` / `vulkan_virtio_x86.dll` — VirtIO Venus Vulkan 1.4 ICD with DXGI keyed-mutex WSI (Win10/11) and GDI WSI (Win7/8).
@@ -107,11 +117,13 @@ Virtual Aero Glass (`Virtual Aero Glass.app`, `vag-agent.exe`, `Setup.exe`, and 
 
 ---
 
-## EDK II (OVMF)
+## EDK II (OVMF) & Microsoft Public UEFI Secure Boot CA Certificates
 
-- **Source**: <https://github.com/tianocore/edk2>
-- **License**: BSD-2-Clause-Patent
-- **Usage**: Bundled UEFI firmware images (`OVMF_CODE.fd`, `OVMF_VARS.fd`, SHA-256 verified against `BuildReceipt.plist`) for modern Windows UEFI booting.
+- **Sources**:
+  - <https://github.com/tianocore/edk2> (TianoCore EDK II OVMF firmware & `OvmfPkg/EnrollDefaultKeys/AuthData.c`, Copyright (C) 2014–2019 Red Hat, Inc.)
+  - <https://github.com/microsoft/secureboot_objects> (Microsoft Corporation public 2023 UEFI Secure Boot CA X.509 certificates)
+- **License**: BSD-2-Clause-Patent (EDK II); public X.509 CA certificates published by Microsoft Corporation for UEFI Secure Boot enrollment
+- **Usage**: Bundled UEFI firmware images (`OVMF_CODE.fd`, `OVMF_VARS.fd`, SHA-256 verified against `BuildReceipt.plist`) for modern Windows UEFI booting, and host-side Secure Boot key enrollment in [`Source/VirtualIntelMac/VIMWindowsOVMFSecureBoot.h`](Source/VirtualIntelMac/VIMWindowsOVMFSecureBoot.h) (enrolling Microsoft's 2011 and 2023 KEK / Windows Production PCA / UEFI CA / Option ROM CA certificates into per-VM `OVMF_VARS.fd`).
 
 ---
 

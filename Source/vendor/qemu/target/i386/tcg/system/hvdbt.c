@@ -310,13 +310,23 @@ static void hvdbt_after_device(CPUState *cs)
  * Device memory that is plain RAM to QEMU goes straight into the VM. By name, as each must be known to stay coherent this way. vmsvga reads its FIFO and scanout
  * from these pointers, and only legacy VGA mode watches a dirty log, which log_sync feeds. A PVG guest has neither region, and nothing here touches it.
  */
+static bool hvdbt_hostmem_section(MemoryRegionSection *section)
+{
+    const char *name = memory_region_name(section->mr);
+    if (!name || strcmp(name, "hostmem-background") != 0) {
+        return false;
+    }
+    return section->offset_within_region == 0 &&
+           section->offset_within_address_space >= (1ULL << 20) &&
+           int128_get64(section->size) == memory_region_size(section->mr);
+}
+
 static bool hvdbt_direct_section(MemoryRegionSection *section)
 {
     const char *name = memory_region_name(section->mr);
 
     if (!name || (strcmp(name, "vga.vram") && strcmp(name, "vmsvga.fifo") &&
-                  strcmp(name, "vim-gl-headless-mailbox") &&
-                  strcmp(name, "hostmem-background")) || !memory_region_is_ram(section->mr)) {
+                  strcmp(name, "vim-gl-headless-mailbox")) || !memory_region_is_ram(section->mr)) {
         return false;
     }
     /* Whole, aligned and at its BAR: the low VGA window is an alias of the same RAM, and it keeps its device path. */
@@ -325,31 +335,364 @@ static bool hvdbt_direct_section(MemoryRegionSection *section)
            QEMU_IS_ALIGNED(section->offset_within_address_space | int128_get64(section->size), qemu_real_host_page_size());
 }
 
+#define HVDBT_HOSTMEM_MAX_BYTES (16ULL << 30)
+#define HVDBT_HOSTMEM_MAX_PAGES (HVDBT_HOSTMEM_MAX_BYTES >> 12)
+
+typedef struct HvHostmemBlobNode {
+    uint64_t offset;
+    uint64_t size;
+    void *host_ptr;
+    struct HvHostmemBlobNode *next;
+} HvHostmemBlobNode;
+
+static pthread_rwlock_t hv_hostmem_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+static uint8_t **hv_hostmem_pages;
+static uint8_t *hv_hostmem_bg;
+static uint64_t hv_hostmem_bg_size;
+static void **hv_hostmem_dma_blob_ptrs;
+static size_t hv_hostmem_dma_blob_count;
+static size_t hv_hostmem_dma_blob_cap;
+static HvHostmemBlobNode *hv_hostmem_blobs;
 static uint64_t hv_hostmem_gpa;
 
-void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size);
-void hvdbt_remap_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
+void hvdbt_set_hostmem_bg(void *host_ptr, uint64_t size);
+void hvdbt_set_hostmem_bg(void *host_ptr, uint64_t size)
 {
-    if (!hv.engine || !hv_hostmem_gpa || !host_ptr || !size) {
+    pthread_rwlock_wrlock(&hv_hostmem_rwlock);
+    hv_hostmem_bg = (uint8_t *)host_ptr;
+    hv_hostmem_bg_size = host_ptr ? size : 0;
+    pthread_rwlock_unlock(&hv_hostmem_rwlock);
+}
+
+/*
+ * 4 KiB-granule virtio-gpu hostmem blob remapping:
+ * - Under HVDBT (LC_HVDBT=1, without LC_HVDBT_NO_DIRECT): maps 4 KiB guest BAR4
+ *   offsets onto 16 KiB Stage-2 bounce IPAs via Engine's Stage-1 remap table,
+ *   with rwlock-synchronized MMIO fallback (hvdbt_hostmem_rw) for TCG fallback.
+ * - Under pure QEMU TCG on 16 KiB-page hosts (Apple Silicon): mmap(MAP_FIXED)
+ *   fails with EINVAL on 4 KiB-aligned blobs (e.g. WHCP-signed viogpu3d.sys),
+ *   so rwlock-synchronized MMIO emulation keeps 4 KiB blobs working safely.
+ */
+bool hvdbt_hostmem_4k_enabled(void);
+bool hvdbt_hostmem_4k_enabled(void)
+{
+    const char *hvdbt_on = getenv("LC_HVDBT");
+    bool hvdbt_active = hvdbt_on && strcmp(hvdbt_on, "1") == 0;
+    if (hvdbt_active) {
+        return getenv("LC_HVDBT_NO_DIRECT") == NULL;
+    }
+    return qemu_real_host_page_size() > 4096;
+}
+
+static void hvdbt_hostmem_evict_overlapping_locked(uint64_t start_off4k, uint64_t end_off4k)
+{
+    HvHostmemBlobNode **pp = &hv_hostmem_blobs;
+    while (*pp) {
+        HvHostmemBlobNode *cur = *pp;
+        uint64_t cur_start = cur->offset >> 12;
+        uint64_t cur_pages = (cur->size + 0xfffULL) >> 12;
+        uint64_t cur_max = HVDBT_HOSTMEM_MAX_PAGES - cur_start;
+        if (cur_pages > cur_max) {
+            cur_pages = cur_max;
+        }
+        uint64_t cur_end = cur_start + cur_pages;
+        if (cur_start < end_off4k && cur_end > start_off4k) {
+            if (hv_hostmem_pages) {
+                for (uint64_t k = 0; k < cur_pages; k++) {
+                    hv_hostmem_pages[cur_start + k] = NULL;
+                }
+            }
+            *pp = cur->next;
+            g_free(cur);
+            continue;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+bool hvdbt_map_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size);
+bool hvdbt_map_hostmem_blob(uint64_t offset, void *host_ptr, uint64_t size)
+{
+    if (!host_ptr || !size || (offset & 0xfffULL) != 0 ||
+        ((uintptr_t)host_ptr & 0xfffULL) != 0 || offset >= HVDBT_HOSTMEM_MAX_BYTES) {
+        return false;
+    }
+    uint64_t off4k = offset >> 12;
+    uint64_t max4k = HVDBT_HOSTMEM_MAX_PAGES - off4k;
+    uint64_t pages4k = (size + 0xfffULL) >> 12;
+    if (pages4k == 0) {
+        return false;
+    }
+    if (pages4k > max4k) {
+        pages4k = max4k;
+    }
+
+    EngineHandle *eng = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    if (eng) {
+        if (!engine_map_hostmem_blob(eng, offset, host_ptr, size)) {
+            fprintf(stderr, "hvdbt: map hostmem blob off=0x%llx size=0x%llx failed\n",
+                    (unsigned long long)offset, (unsigned long long)size);
+            return false;
+        }
+    }
+
+    pthread_rwlock_wrlock(&hv_hostmem_rwlock);
+    if (!hv_hostmem_pages) {
+        hv_hostmem_pages = mmap(NULL, HVDBT_HOSTMEM_MAX_PAGES * sizeof(uint8_t *),
+                                PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (hv_hostmem_pages == MAP_FAILED) {
+            hv_hostmem_pages = NULL;
+        }
+    }
+    hvdbt_hostmem_evict_overlapping_locked(off4k, off4k + pages4k);
+    if (hv_hostmem_pages) {
+        for (uint64_t k = 0; k < pages4k; k++) {
+            hv_hostmem_pages[off4k + k] = (uint8_t *)host_ptr + (k << 12);
+        }
+    }
+    HvHostmemBlobNode *node = g_new0(HvHostmemBlobNode, 1);
+    node->offset = offset;
+    node->size = size;
+    node->host_ptr = host_ptr;
+    node->next = hv_hostmem_blobs;
+    hv_hostmem_blobs = node;
+    pthread_rwlock_unlock(&hv_hostmem_rwlock);
+    return true;
+}
+
+void hvdbt_unmap_hostmem_blob(uint64_t offset, uint64_t size);
+void hvdbt_unmap_hostmem_blob(uint64_t offset, uint64_t size)
+{
+    if (!size || offset >= HVDBT_HOSTMEM_MAX_BYTES) {
         return;
     }
-    uint64_t page = qemu_real_host_page_size();
-    uint64_t aligned = (size + page - 1) & ~(page - 1);
-    bool ok = engine_remap_direct(hv.engine, hv_hostmem_gpa + offset, host_ptr, aligned);
-    if (!ok) {
-        fprintf(stderr, "hvdbt: remap hostmem blob gpa=0x%llx size=0x%llx failed\n",
-                (unsigned long long)(hv_hostmem_gpa + offset), (unsigned long long)aligned);
+    uint64_t off4k = offset >> 12;
+    uint64_t max4k = HVDBT_HOSTMEM_MAX_PAGES - off4k;
+    uint64_t pages4k = (size + 0xfffULL) >> 12;
+    if (pages4k > max4k) {
+        pages4k = max4k;
     }
+
+    /*
+     * Write-lock guarantees all concurrent hvdbt_hostmem_rw() readers/writers have
+     * finished memcpy before we clear page pointers and return to
+     * virgl_renderer_resource_unmap() (which unmaps the host pages).
+     */
+    pthread_rwlock_wrlock(&hv_hostmem_rwlock);
+    hvdbt_hostmem_evict_overlapping_locked(off4k, off4k + pages4k);
+    if (hv_hostmem_pages) {
+        for (uint64_t k = 0; k < pages4k; k++) {
+            hv_hostmem_pages[off4k + k] = NULL;
+        }
+    }
+    pthread_rwlock_unlock(&hv_hostmem_rwlock);
+
+    EngineHandle *eng = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    if (eng) {
+        engine_unmap_hostmem_blob(eng, offset, size);
+    }
+}
+
+void hvdbt_hostmem_rw(uint64_t offset, void *buf, uint64_t size, bool is_write);
+void hvdbt_hostmem_rw(uint64_t offset, void *buf, uint64_t size, bool is_write)
+{
+    uint8_t *p = buf;
+    if (!p || !size) {
+        return;
+    }
+    pthread_rwlock_rdlock(&hv_hostmem_rwlock);
+    if (!hv_hostmem_pages && !hv_hostmem_bg) {
+        pthread_rwlock_unlock(&hv_hostmem_rwlock);
+        if (!is_write) {
+            memset(p, 0, size);
+        }
+        return;
+    }
+    uint64_t done = 0;
+    while (done < size) {
+        uint64_t cur = offset + done;
+        uint64_t page_off = cur & 0xfffULL;
+        uint64_t chunk = MIN(0x1000ULL - page_off, size - done);
+        uint64_t idx = cur >> 12;
+        uint8_t *base = (hv_hostmem_pages && idx < HVDBT_HOSTMEM_MAX_PAGES)
+                        ? hv_hostmem_pages[idx] : NULL;
+        if (!base && hv_hostmem_bg && cur < hv_hostmem_bg_size) {
+            if (chunk > hv_hostmem_bg_size - cur) {
+                chunk = hv_hostmem_bg_size - cur;
+            }
+            base = hv_hostmem_bg + (cur & ~0xfffULL);
+        }
+        if (base) {
+            if (is_write) {
+                memcpy(base + page_off, p + done, chunk);
+            } else {
+                memcpy(p + done, base + page_off, chunk);
+            }
+        } else if (!is_write) {
+            memset(p + done, 0, chunk);
+        }
+        done += chunk;
+    }
+    pthread_rwlock_unlock(&hv_hostmem_rwlock);
+}
+
+static uint64_t hvdbt_hostmem_bg_span_locked(uint64_t offset, uint64_t want)
+{
+    uint64_t avail = MIN(want, hv_hostmem_bg_size - offset);
+    if (hv_hostmem_pages) {
+        uint64_t idx = offset >> 12;
+        uint64_t end_off = offset + avail;
+        uint64_t end_idx = (end_off + 0xfffULL) >> 12;
+        if (end_idx > HVDBT_HOSTMEM_MAX_PAGES) {
+            end_idx = HVDBT_HOSTMEM_MAX_PAGES;
+        }
+        for (uint64_t k = idx + 1; k < end_idx; k++) {
+            if (hv_hostmem_pages[k]) {
+                avail = (k << 12) - offset;
+                break;
+            }
+        }
+    }
+    return avail;
+}
+
+void *hvdbt_hostmem_dma_resolve(uint64_t offset, hwaddr *plen);
+void *hvdbt_hostmem_dma_resolve(uint64_t offset, hwaddr *plen)
+{
+    if (!plen || *plen == 0 || offset >= HVDBT_HOSTMEM_MAX_BYTES) {
+        return NULL;
+    }
+    uint64_t want = *plen;
+    uint64_t idx = offset >> 12;
+    uint64_t page_off = offset & 0xfffULL;
+
+    pthread_rwlock_rdlock(&hv_hostmem_rwlock);
+    uint8_t *blob_base = (hv_hostmem_pages && idx < HVDBT_HOSTMEM_MAX_PAGES)
+                         ? hv_hostmem_pages[idx] : NULL;
+    if (!blob_base) {
+        if (!hv_hostmem_bg || offset >= hv_hostmem_bg_size) {
+            pthread_rwlock_unlock(&hv_hostmem_rwlock);
+            return NULL;
+        }
+        uint64_t avail = hvdbt_hostmem_bg_span_locked(offset, want);
+        uint8_t *ret = hv_hostmem_bg + offset;
+        pthread_rwlock_unlock(&hv_hostmem_rwlock);
+        *plen = avail;
+        return ret;
+    }
+    pthread_rwlock_unlock(&hv_hostmem_rwlock);
+
+    pthread_rwlock_wrlock(&hv_hostmem_rwlock);
+    blob_base = (hv_hostmem_pages && idx < HVDBT_HOSTMEM_MAX_PAGES)
+                ? hv_hostmem_pages[idx] : NULL;
+    if (!blob_base) {
+        if (!hv_hostmem_bg || offset >= hv_hostmem_bg_size) {
+            pthread_rwlock_unlock(&hv_hostmem_rwlock);
+            return NULL;
+        }
+        uint64_t avail = hvdbt_hostmem_bg_span_locked(offset, want);
+        uint8_t *ret = hv_hostmem_bg + offset;
+        pthread_rwlock_unlock(&hv_hostmem_rwlock);
+        *plen = avail;
+        return ret;
+    }
+    uint64_t avail = 0x1000ULL - page_off;
+    uint64_t k = 1;
+    while (avail < want && (idx + k) < HVDBT_HOSTMEM_MAX_PAGES &&
+           hv_hostmem_pages[idx + k] == blob_base + (k << 12)) {
+        avail += 0x1000ULL;
+        k++;
+    }
+    if (avail > want) {
+        avail = want;
+    }
+    void *ret = blob_base + page_off;
+    if (hv_hostmem_dma_blob_count == hv_hostmem_dma_blob_cap) {
+        size_t new_cap = hv_hostmem_dma_blob_cap ? hv_hostmem_dma_blob_cap * 2 : 16;
+        hv_hostmem_dma_blob_ptrs = g_renew(void *, hv_hostmem_dma_blob_ptrs, new_cap);
+        hv_hostmem_dma_blob_cap = new_cap;
+    }
+    hv_hostmem_dma_blob_ptrs[hv_hostmem_dma_blob_count++] = ret;
+    pthread_rwlock_unlock(&hv_hostmem_rwlock);
+    *plen = avail;
+    return ret;
+}
+
+bool hvdbt_hostmem_dma_unmap(void *ptr);
+bool hvdbt_hostmem_dma_unmap(void *ptr)
+{
+    if (!ptr) {
+        return false;
+    }
+    pthread_rwlock_rdlock(&hv_hostmem_rwlock);
+    if (hv_hostmem_bg &&
+        (uint8_t *)ptr >= hv_hostmem_bg &&
+        (uint8_t *)ptr < hv_hostmem_bg + hv_hostmem_bg_size) {
+        pthread_rwlock_unlock(&hv_hostmem_rwlock);
+        return true;
+    }
+    if (hv_hostmem_dma_blob_count == 0) {
+        pthread_rwlock_unlock(&hv_hostmem_rwlock);
+        return false;
+    }
+    pthread_rwlock_unlock(&hv_hostmem_rwlock);
+
+    pthread_rwlock_wrlock(&hv_hostmem_rwlock);
+    for (size_t i = 0; i < hv_hostmem_dma_blob_count; i++) {
+        if (hv_hostmem_dma_blob_ptrs[i] == ptr) {
+            hv_hostmem_dma_blob_ptrs[i] =
+                hv_hostmem_dma_blob_ptrs[--hv_hostmem_dma_blob_count];
+            pthread_rwlock_unlock(&hv_hostmem_rwlock);
+            return true;
+        }
+    }
+    pthread_rwlock_unlock(&hv_hostmem_rwlock);
+    return false;
 }
 
 static void hvdbt_direct_add(MemoryListener *listener, MemoryRegionSection *section)
 {
+    if (hvdbt_hostmem_section(section)) {
+        uint64_t gpa = section->offset_within_address_space;
+        uint64_t sz = int128_get64(section->size);
+        void *bg = NULL;
+        pthread_rwlock_rdlock(&hv_hostmem_rwlock);
+        if (hv_hostmem_bg && hv_hostmem_bg_size >= sz) {
+            bg = hv_hostmem_bg;
+        }
+        pthread_rwlock_unlock(&hv_hostmem_rwlock);
+        bool done = engine_register_hostmem(hv.engine, gpa, bg, sz);
+        if (done) {
+            hv_hostmem_gpa = gpa;
+            /* Snapshot blob descriptors under rdlock; never call engine_* while holding hv_hostmem_rwlock. */
+            size_t count = 0;
+            HvHostmemBlobNode *snapshot = NULL;
+            pthread_rwlock_rdlock(&hv_hostmem_rwlock);
+            for (HvHostmemBlobNode *n = hv_hostmem_blobs; n; n = n->next) {
+                count++;
+            }
+            if (count > 0) {
+                snapshot = g_new(HvHostmemBlobNode, count);
+                size_t i = 0;
+                for (HvHostmemBlobNode *n = hv_hostmem_blobs; n; n = n->next) {
+                    snapshot[i++] = *n;
+                }
+            }
+            pthread_rwlock_unlock(&hv_hostmem_rwlock);
+            for (size_t i = 0; i < count; i++) {
+                engine_map_hostmem_blob(hv.engine, snapshot[i].offset, snapshot[i].host_ptr, snapshot[i].size);
+            }
+            g_free(snapshot);
+        }
+        char line[120];
+        snprintf(line, sizeof(line), "hostmem 4K remap window at 0x%llx (%llu MB): %s",
+                 (unsigned long long)gpa, (unsigned long long)(sz >> 20), done ? "done" : "refused");
+        engine_tally_note(hv.engine, line);
+        return;
+    }
     if (hvdbt_direct_section(section)) {
         bool done = engine_map_direct(hv.engine, section->offset_within_address_space,
                                       memory_region_get_ram_ptr(section->mr), int128_get64(section->size));
-        if (done && strcmp(memory_region_name(section->mr), "hostmem-background") == 0) {
-            hv_hostmem_gpa = section->offset_within_address_space;
-        }
         char line[120];
         snprintf(line, sizeof(line), "direct map of '%s' at 0x%llx: %s", memory_region_name(section->mr),
                  (unsigned long long)section->offset_within_address_space, done ? "done" : "refused");
@@ -359,6 +702,10 @@ static void hvdbt_direct_add(MemoryListener *listener, MemoryRegionSection *sect
 
 static void hvdbt_direct_del(MemoryListener *listener, MemoryRegionSection *section)
 {
+    if (hvdbt_hostmem_section(section)) {
+        engine_unregister_hostmem(hv.engine, section->offset_within_address_space, int128_get64(section->size));
+        return;
+    }
     if (hvdbt_direct_section(section)) {
         engine_unmap_direct(hv.engine, section->offset_within_address_space, int128_get64(section->size));
     }
@@ -367,8 +714,7 @@ static void hvdbt_direct_del(MemoryListener *listener, MemoryRegionSection *sect
 /* shortcut: everything counts as written at each sync, so legacy VGA redraws whole frames. It is only the boot screens; narrow it with write protection if they ever matter. */
 static void hvdbt_direct_sync(MemoryListener *listener, MemoryRegionSection *section)
 {
-    if (hvdbt_direct_section(section) &&
-        strcmp(memory_region_name(section->mr), "hostmem-background") != 0) {
+    if (hvdbt_direct_section(section)) {
         physical_memory_set_dirty_range(memory_region_get_ram_addr(section->mr), int128_get64(section->size),
                                         1 << DIRTY_MEMORY_VGA);
     }

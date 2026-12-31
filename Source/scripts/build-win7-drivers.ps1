@@ -1,5 +1,5 @@
 param(
-  [int]$Minor = 58200,
+  [int]$Minor = 0,
   [string]$Date = (Get-Date).ToUniversalTime().ToString('MM/dd/yyyy'),
   [string]$WorkDir = '',
   [string]$OutDir = '',
@@ -43,6 +43,20 @@ if (-not (Test-Path -LiteralPath $ManifestPath)) {
   throw "Manifest not found: $ManifestPath"
 }
 $Manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+
+if ($null -eq $Manifest.custom_driver_minor) {
+  throw "Missing custom_driver_minor in $ManifestPath"
+}
+$RepoDriverMinor = [int]$Manifest.custom_driver_minor
+if ($RepoDriverMinor -lt 58235 -or $RepoDriverMinor -gt 65535) {
+  throw "Invalid custom_driver_minor=$RepoDriverMinor in $ManifestPath (expected 58235..65535)"
+}
+if ($Minor -le 0) {
+  $Minor = $RepoDriverMinor
+  Write-Host ("Using custom_driver_minor={0} from Source/vendor/upstream-sources.json" -f $Minor)
+} elseif ($Minor -lt $RepoDriverMinor -or $Minor -gt 65535) {
+  throw ("Requested -Minor {0} must be >= repo custom_driver_minor ({1}) and <= 65535" -f $Minor, $RepoDriverMinor)
+}
 
 function Invoke-Checked {
   param(

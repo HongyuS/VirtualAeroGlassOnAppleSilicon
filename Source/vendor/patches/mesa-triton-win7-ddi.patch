@@ -15799,7 +15799,7 @@ index 0000000..506b09d
 +    f->pfnDeletePixelShader      = tr9_DeletePixelShader;
 +}
 diff --git a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
-index 43541ff..131f846 100644
+index 43541ff..9ca7844 100644
 --- a/src/virtio/neptune/triton/tritonDxgi.c
 +++ b/src/virtio/neptune/triton/tritonDxgi.c
 @@ -22,6 +22,9 @@
@@ -16300,7 +16300,7 @@ index 43541ff..131f846 100644
           if (cb->pfnStatePsSrvCb)
              cb->pfnStatePsSrvCb(pD->hRTCoreLayer, 0, 1);
           if (cb->pfnStatePsSamplerCb)
-@@ -1110,6 +1272,27 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
+@@ -1110,6 +1272,32 @@ tritonDxgiBltStretch(PTRITON_DEVICE pD,
     return S_OK;
  }
  
@@ -16313,7 +16313,12 @@ index 43541ff..131f846 100644
 +tritonDxgiBltFinishPresent(PTRITON_DEVICE pD,
 +                           PTRITON_RESOURCE dst, PTRITON_RESOURCE src)
 +{
-+   tritonPresentFlushAndGate(pD, TRUE /* arm */, !dst->IsPresentable /* wait */,
++   /* On WDDM 2.x (virtual context, !pKMCmdBuf), keep Blt-presents pipelined
++    * with bounded maxAhead pacing (wait=FALSE) instead of stalling the CPU
++    * thread synchronously on frame N's GPU completion; Win7/Win8 WDDM 1.x
++    * keeps wait=!dst->IsPresentable for Aero DWM synchronization. */
++   BOOL syncWait = (pD->pKMCmdBuf != NULL) ? !dst->IsPresentable : FALSE;
++   tritonPresentFlushAndGate(pD, TRUE /* arm */, syncWait,
 +                             FALSE /* allowPacketGate */);
 +   if (!dst->IsPresentable) {
 +      pD->pendingPresentBltDst =
@@ -16328,7 +16333,7 @@ index 43541ff..131f846 100644
  /* Shared body for Blt and Blt1.  Blt has no explicit source rectangle
   * (the whole source subresource is the implied src); Blt1 passes one. */
  static HRESULT
-@@ -1140,7 +1323,7 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
+@@ -1140,7 +1328,7 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
                                                (DXGI_FORMAT)dst->Format);
        tritonPresentUnlock(pD);
        if (Flags.Present)
@@ -16337,7 +16342,7 @@ index 43541ff..131f846 100644
        InterlockedDecrement(&pD->presentInFlight);
        return S_OK;
     }
-@@ -1177,7 +1360,7 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
+@@ -1177,7 +1365,7 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
                                              src, SrcSubresource, &box);
           if (SUCCEEDED(shr)) {
              if (Flags.Present)
@@ -16346,7 +16351,7 @@ index 43541ff..131f846 100644
              InterlockedDecrement(&pD->presentInFlight);
              return S_OK;
           }
-@@ -1205,9 +1388,11 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
+@@ -1205,9 +1393,11 @@ tritonDxgiBltCommon(DXGI_DDI_HDEVICE hDevice,
                                                src->pResource, SrcSubresource,
                                                &box);
     tritonPresentUnlock(pD);
@@ -16360,7 +16365,7 @@ index 43541ff..131f846 100644
     InterlockedDecrement(&pD->presentInFlight);
     return S_OK;
  }
-@@ -1320,12 +1505,14 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1320,12 +1510,14 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
     InterlockedIncrement(&pD->presentInFlight);   /* see tritonDxgiPresent */
     if (!pD->hKMContext)
        tritonPresentEnsureKernelContext(pD);
@@ -16377,7 +16382,7 @@ index 43541ff..131f846 100644
        InterlockedDecrement(&pD->presentInFlight);
        return S_OK;
     }
-@@ -1338,15 +1525,24 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1338,15 +1530,24 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
        tritonResourceSyncPresentCompanion(pD, src);
        tritonPresentUnlock(pD);
     }
@@ -16405,7 +16410,7 @@ index 43541ff..131f846 100644
     tritonPresentAmortize(pD);
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
-@@ -1514,25 +1710,26 @@ tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
+@@ -1514,25 +1715,26 @@ tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
      * where the runtime actually supplies a 1.5 or 1.6.1 struct). */
     if (IS_DXGI1_6_1_BASE_FUNCTIONS(pArgs->Interface, pArgs->Version)) {
        triton_fill_1_6_1(pArgs->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1);

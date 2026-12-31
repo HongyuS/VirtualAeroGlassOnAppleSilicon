@@ -20,6 +20,7 @@ GPU_MANIFEST_KEYS = (
     "zydis",
 )
 VTPM_MANIFEST_KEYS = ("libtpms", "swtpm")
+SIGNED_DRIVERS_MANIFEST_KEYS = ("viogpu3d_signed_x64", "viofs_signed_x64")
 
 GPU_RUNTIME_FUNCS = (
     "run",
@@ -179,7 +180,13 @@ def compute_cache_keys(repo_root: Path, runner: str) -> dict[str, str]:
 
     usb_fp = build_usb_deps.compute_usb_deps_fingerprint(repo_root / "Source")
 
-    # 4. Windows driver build dependency keys
+    # 4. Microsoft WHCP-signed Windows 11 x64 drivers (runner-independent staged package cache)
+    h_signed = hashlib.sha256()
+    signed_slice = {k: manifest[k] for k in SIGNED_DRIVERS_MANIFEST_KEYS if k in manifest}
+    h_signed.update(json.dumps(signed_slice, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    _hash_files(h_signed, repo_root, ["Source/scripts/fetch-signed-drivers.py"])
+
+    # 5. Windows driver build dependency keys
     winfsp_ver = str(manifest["winfsp_msi"]["version"]).strip()
     if not winfsp_ver:
         raise ValueError("Missing winfsp_msi.version in Source/vendor/upstream-sources.json")
@@ -188,6 +195,7 @@ def compute_cache_keys(repo_root: Path, runner: str) -> dict[str, str]:
         "gpu_key": f"{runner}-gpu-v2-{h_gpu.hexdigest()}",
         "vtpm_key": f"{runner}-vtpm-v2-{h_vtpm.hexdigest()}",
         "usb_key": f"{runner}-usb-v1-{usb_fp}",
+        "signed_drivers_key": f"signed-drivers-v1-{h_signed.hexdigest()}",
         "win_wdk_key": WIN_WDK_CACHE_KEY,
         "win_winfsp_key": f"windows-2022-winfsp-{winfsp_ver}",
         "win_yy_thunks_key": WIN_YY_THUNKS_CACHE_KEY,

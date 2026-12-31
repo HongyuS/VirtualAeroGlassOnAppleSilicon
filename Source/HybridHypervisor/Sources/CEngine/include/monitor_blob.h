@@ -18,3 +18,4 @@ static const uint64_t kOffMonCPU = OFF_MON_CPU, kCtxSlot = CTX_SLOT, kOffConst =
 static const uint64_t kOffL1Cache = OFF_L1_CACHE, kL1CacheTotalBytes = L1_CACHE_TOTAL_BYTES;
 static const uint64_t kMaxVcpus = MAX_VCPUS;
 static const uint64_t kRStackBytes = RSTACK_BYTES, kRStackSlot = RSTACK_SLOT, kMaxViews = MAX_VIEWS, kPtStaticBytes = PT_STATIC_BYTES;
+static const uint64_t kOffHostmemRemap = OFF_HOSTMEM_REMAP, kHostmemRemapMaxBytes = HOSTMEM_REMAP_MAX_BYTES, kHostmemRemapTableBytes = HOSTMEM_REMAP_TABLE_BYTES;

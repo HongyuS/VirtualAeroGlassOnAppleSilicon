@@ -1,4 +1,5 @@
 {
+  "custom_driver_minor": 58235,
   "webkit_angle": {
     "url": "https://github.com/utmapp/WebKit.git",
     "commit": "ed78ab6e1a37f4f11583a0bd038f22ec91f3ff10",
@@ -125,5 +126,49 @@
     "version": "2.2.26323",
     "filename": "winfsp-2.2.26323.msi",
     "sha256": "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19"
+  },
+  "viogpu3d_signed_x64": {
+    "url": "https://github.com/utmapp/viogpu-wddm/releases/download/v0.6/viogpu3d-x64-signed.zip",
+    "zip_subpath": "drivers/viogpu3d",
+    "version": "100.6.101.58000",
+    "release_tag": "v0.6",
+    "viogpu_wddm_commit": "d25bb08c4a",
+    "mesa_commit": "68b837cda8",
+    "archive_sha256": "0e7aa5d17daeba5a8c2d0859c2651e8146fefe358680ca4686a747ae8afdb717",
+    "min_windows_build": 22000,
+    "licenses": [
+      "BSD-2-Clause",
+      "MIT"
+    ],
+    "license_files": [
+      "Source/vendor/licenses/viogpu-wddm-LICENSE.txt",
+      "Source/vendor/licenses/Mesa-LICENSE.txt"
+    ],
+    "files": {
+      "neptune_umd.dll": "5b703d763ee433bafd53245489ec62e8f7f5637cb61aec477023574e5c69833e",
+      "neptune_umd_x86.dll": "69ae0925d23524c2729e47a3e4d7abe388ea1b227c8cb1dc29e88474fc52655c",
+      "vgpusrv.exe": "dc46ab1d857f1506c5fffa4ef45c4f76b81b56a89859e46bb4fc084503af75c7",
+      "viogpu3d.cat": "ea998e6a2db0b7c4de8b2da1f1c06f869090b40b4a6691d0c86109b7e4561959",
+      "viogpu3d.inf": "4ca6f7e9b5936cb60def005c95b0a09da90a7fa2276b7c398baa2819cc12be55",
+      "viogpu3d.sys": "fd745079c69b3a4aa5d50b009ca3e403a52b9cc1cff2ce33571a95b59ff14aad",
+      "viogpuap.exe": "94fafae0abeba0236cb1a77f15712354f20ef78acd238a23dd3f0af2e094ce2e",
+      "virtio_icd.json": "4f3e176091710d854581222e72f9e7d25f52eb660e3da1e8475580131c243ed2",
+      "vulkan_virtio.dll": "1f19c624e5384aaa9c1db9488caf9a7121928ac704dba93765ea3faf7cc55b50"
+    }
+  },
+  "viofs_signed_x64": {
+    "url": "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso",
+    "iso_subpath": "viofs/w11/amd64",
+    "version": "100.103.104.30200",
+    "release_tag": "virtio-win-0.1.302-1",
+    "archive_sha256": "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d",
+    "min_windows_build": 22000,
+    "license": "BSD-3-Clause",
+    "license_file": "Source/vendor/licenses/virtio-win-LICENSE.txt",
+    "files": {
+      "viofs.cat": "af4ba356fd012970006b99d90d6b0e709213a8806d9f9c36fdd39702efc8470a",
+      "viofs.inf": "3ecef3ce023fbb3dfea38eaedeb11706d3f5bbc5227e6c7ad207ba7f86db9208",
+      "viofs.sys": "d2bae0e61fb1927dd5a349a056dc663f04a1e680922ae60e0a61522e3a6b12ad"
+    }
   }
 }

@@ -183,7 +183,16 @@ jobs:
           WIN7_TEST_CERT_PFX_B64: ${{ secrets.WIN7_TEST_CERT_PFX_B64 }}
           WIN7_TEST_CERT_PASSWORD: ${{ secrets.WIN7_TEST_CERT_PASSWORD }}
         run: |
-          $minor = 58200 + [int]$env:GITHUB_RUN_NUMBER
+          $manifestPath = Join-Path $env:GITHUB_WORKSPACE 'Source\vendor\upstream-sources.json'
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($null -eq $manifest.custom_driver_minor) {
+            throw "Missing custom_driver_minor in $manifestPath"
+          }
+          $minor = [int]$manifest.custom_driver_minor
+          if ($minor -lt 58235 -or $minor -gt 65535) {
+            throw "Invalid custom_driver_minor=$minor in $manifestPath (expected 58235..65535)"
+          }
+          Write-Host "Using custom_driver_minor=$minor from Source/vendor/upstream-sources.json"
           $pfxPath = ''
           if ($env:WIN7_TEST_CERT_PFX_B64 -and $env:WIN7_TEST_CERT_PFX_B64.Trim()) {
             $pfxPath = Join-Path $env:RUNNER_TEMP 'win7-test.pfx'
@@ -614,6 +623,29 @@ jobs:
           name: pr-${{ github.event.pull_request.number }}-win7-drivers
           path: out-win7
 
+      - name: Compute signed driver cache key
+        id: signed-cache-keys
+        run: |
+          python3 Source/scripts/ci-cache-keys.py --runner xcode-27 >> "$GITHUB_OUTPUT"
+
+      - name: Cache Microsoft-signed Windows 11 drivers
+        id: signed-drivers-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            Source/Build/Signed-Drivers/wddm-signed-x64
+            Source/Build/Signed-Drivers/viofs-signed-x64
+            Source/Build/Signed-Drivers/virtio-win_license.txt
+          key: ${{ steps.signed-cache-keys.outputs.signed_drivers_key }}
+
+      - name: Fetch or verify Microsoft-signed Windows 11 drivers
+        run: |
+          if [ "${{ steps.signed-drivers-cache.outputs.cache-hit }}" = "true" ]; then
+            python3 Source/scripts/fetch-signed-drivers.py --verify-only
+          else
+            python3 Source/scripts/fetch-signed-drivers.py
+          fi
+
       - name: Build VirtualAeroGlassTools.iso (multi-OS manifest)
         run: |
           mkdir -p pr-out
@@ -623,6 +655,8 @@ jobs:
           fi
           python3 Source/scripts/build-win7-guest-tools-iso.py \
             --build-manifest out-win7/build-manifest.json \
+            --drivers-signed-x64 Source/Build/Signed-Drivers/wddm-signed-x64 \
+            --drivers-viofs-signed-x64 Source/Build/Signed-Drivers/viofs-signed-x64 \
             --version-json-out pr-out/VirtualAeroGlassTools.version.json \
             --output pr-out/VirtualAeroGlassTools.iso
 

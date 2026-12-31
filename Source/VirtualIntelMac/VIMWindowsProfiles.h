@@ -51,6 +51,7 @@ static const NSUInteger VIMWindowsBuildWin81HiDPI = 9600;            // Native 2
 static const NSUInteger VIMWindowsBuildWin10RTM = 10240;             // Windows 10 RTM (modern Intel non-AVX-512 ISA baseline)
 static const NSUInteger VIMWindowsBuildWin10RS5HV = 17763;           // hv_stimer_direct, hv_tlbflush_ext, 8G/6c tier
 static const NSUInteger VIMWindowsBuildWin11 = 21996;                // Windows 11 (TPM 2.0 + UEFI + Raptor Lake CPUID)
+static const NSUInteger VIMWindowsBuildWin11SignedDrivers = 22000;   // Windows 11 21H2+ x64 (WHCP signed viogpu3d v0.6 + viofs; < 22000 BSODs 0x7E in dxgmms2)
 
 typedef struct VIMWindowsNTVersion {
     NSUInteger major;
@@ -626,6 +627,124 @@ static inline BOOL VIMWindowsTPMEnabled(NSString * _Nullable guest, NSDictionary
         }
     }
     return caps.requiresTPM2;
+}
+
+/// Returns YES when this Windows guest supports the Microsoft WHCP-signed driver
+/// track (`64-bit Windows 11 build >= 22000`). Windows 10 builds (`< 22000`) bugcheck
+/// `0x7E` in `dxgmms2.sys` with upstream WHCP `viogpu3d.sys` v0.6 (`PagingBufferSegmentId = 0`).
+static inline BOOL VIMWindowsSupportsSignedDriverTrack(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    return caps.is64Bit && VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin11SignedDrivers);
+}
+
+/// Effective driver track (`@"signed"` or `@"custom"`).
+/// Eligible VMs (`VIMWindowsSupportsSignedDriverTrack`) default to `@"signed"`
+/// unless `WindowsDriverTrack` is explicitly set to `@"custom"`.
+static inline NSString *VIMWindowsEffectiveDriverTrack(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    if (!VIMWindowsSupportsSignedDriverTrack(guest, config)) {
+        return @"custom";
+    }
+    id configured = config[@"WindowsDriverTrack"];
+    if ([configured isKindOfClass:NSString.class]) {
+        NSString *lower = [(NSString *)configured lowercaseString];
+        if ([lower isEqualToString:@"custom"]) return @"custom";
+        if ([lower isEqualToString:@"signed"]) return @"signed";
+    }
+    return @"signed";
+}
+
+/// Returns YES when UEFI Secure Boot (`SecureBootEnable=1` with Microsoft KEK/db)
+/// should be active in `State/OVMF_VARS.fd`.
+/// Requires 64-bit UEFI, signed-driver eligibility, effective track `@"signed"`,
+/// and explicit `SecureBootEnabled = @YES` in `Machine.plist` (defaults to NO when
+/// omitted so existing VMs with older test-signed drivers are not blocked before
+/// updating Guest Tools).
+static inline BOOL VIMWindowsSecureBootEnabled(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    if (!VIMWindowsUsesUEFI(guest, config) ||
+        !VIMWindowsSupportsSignedDriverTrack(guest, config) ||
+        ![VIMWindowsEffectiveDriverTrack(guest, config) isEqualToString:@"signed"]) {
+        return NO;
+    }
+    id configured = config[@"SecureBootEnabled"];
+    if ([configured isKindOfClass:NSNumber.class]) {
+        double v = [(NSNumber *)configured doubleValue];
+        if (v == 0.0 || v == 1.0) {
+            return v != 0.0;
+        }
+    }
+    return NO;
+}
+
+/// Returns YES when the UI may safely allow turning UEFI Secure Boot ON.
+/// - Requires 64-bit UEFI, signed-driver eligibility (Windows 11 x64 build >= 22000),
+///   and configured effective track `@"signed"`.
+/// - For brand-new VMs not yet installed (`Installed == NO`), allows enabling Secure Boot
+///   when configured for `@"signed"`.
+/// - Once Guest Tools have been installed (`Installed == YES`), requires verified signed-track
+///   state (`TestSigningEnabled == NO` and live/persisted `ReportedDriverTrack == @"signed"`, or
+///   exact bundled signed version match via `DriverTrackVerified == YES`). This prevents bricking
+///   legacy/unmigrated custom-driver VMs whose `Machine.plist` omits `WindowsDriverTrack`.
+static inline BOOL VIMWindowsCanEnableSecureBootForGuestToolsStatus(NSString * _Nullable guest,
+                                                                    NSDictionary * _Nullable config,
+                                                                    NSDictionary<NSString *, id> * _Nullable guestToolsStatus) {
+    if (!VIMWindowsUsesUEFI(guest, config) ||
+        !VIMWindowsSupportsSignedDriverTrack(guest, config) ||
+        ![VIMWindowsEffectiveDriverTrack(guest, config) isEqualToString:@"signed"]) {
+        return NO;
+    }
+    if (![guestToolsStatus[@"Installed"] boolValue]) {
+        return YES;
+    }
+    if ([guestToolsStatus[@"TestSigningEnabled"] boolValue]) {
+        return NO;
+    }
+    NSString *reportedTrack = [guestToolsStatus[@"ReportedDriverTrack"] isKindOfClass:NSString.class]
+        ? [(NSString *)guestToolsStatus[@"ReportedDriverTrack"] lowercaseString]
+        : @"";
+    if (reportedTrack.length) {
+        return [reportedTrack isEqualToString:@"signed"];
+    }
+    NSString *effectiveTrack = [guestToolsStatus[@"DriverTrack"] isKindOfClass:NSString.class]
+        ? [(NSString *)guestToolsStatus[@"DriverTrack"] lowercaseString]
+        : @"";
+    if ([guestToolsStatus[@"DriverTrackVerified"] isKindOfClass:NSNumber.class]) {
+        return [guestToolsStatus[@"DriverTrackVerified"] boolValue] &&
+               [effectiveTrack isEqualToString:@"signed"];
+    }
+    return NO;
+}
+
+/// Maps a Windows VM + optional live guest build/arch to the `GuestToolsVersion.json`
+/// v2 driver slot (`modern_x64`, `win7_x64`, etc.) and VirtIO-FS slot.
+static inline void VIMWindowsResolveGuestToolsSlots(NSString * _Nullable guest,
+                                                    NSDictionary * _Nullable config,
+                                                    NSInteger reportedOSBuild,
+                                                    NSString * _Nonnull * _Nullable outDriverSlot,
+                                                    NSString * _Nonnull * _Nullable outViofsSlot) {
+    NSString *arch = VIMWindowsCanonicalArch(guest, config);
+    NSUInteger build = (reportedOSBuild > 0)
+        ? (NSUInteger)reportedOSBuild
+        : VIMWindowsBuildNumber(guest, config);
+    NSString *drvSlot = @"";
+    NSString *vfsSlot = @"";
+    if (build < VIMWindowsBuildVistaRTM) {
+        drvSlot = [arch isEqualToString:@"x86"] ? @"xp_x86" : @"";
+    } else if (build < 7000) {
+        drvSlot = [NSString stringWithFormat:@"vista_%@", arch];
+    } else if (build < 7850) {
+        drvSlot = [NSString stringWithFormat:@"win7_%@", arch];
+        if (build >= VIMWindowsBuildWin7SP1) {
+            vfsSlot = [NSString stringWithFormat:@"win7_%@", arch];
+        }
+    } else if (build < VIMWindowsBuildWin10RTM) {
+        drvSlot = [NSString stringWithFormat:@"win8_%@", arch];
+        vfsSlot = [NSString stringWithFormat:@"modern_%@", arch];
+    } else {
+        drvSlot = [NSString stringWithFormat:@"modern_%@", arch];
+        vfsSlot = [NSString stringWithFormat:@"modern_%@", arch];
+    }
+    if (outDriverSlot) *outDriverSlot = drvSlot;
+    if (outViofsSlot) *outViofsSlot = vfsSlot;
 }
 
 /// Base `-cpu` model string (without Hyper-V enlightenments), derived continuously
@@ -2716,19 +2835,20 @@ static inline NSString * _Nullable VIMWindowsInjectServicingIntoAutounattendXML(
 /// `0700` staging directory, `0600` file permissions BEFORE move into `outputISOURL`,
 /// `NSURLIsExcludedFromBackupKey = @YES`, `VAG_KEEP_AUTOLOGON` / `VAG_ENABLE_AERO`,
 /// and automatic Win7 SP1 WinPE `<servicing>` injection (with seamless online fallback).
-static inline BOOL VIMWindowsCreateExpressISOWithServicingOptions(NSString *xml,
-                                                                  NSString *guest,
-                                                                  NSString *arch,
-                                                                  NSUInteger build,
-                                                                  NSString * _Nullable username,
-                                                                  BOOL keepAutoLogon,
-                                                                  BOOL enableAero,
-                                                                  NSString * _Nullable guestToolsISOPath,
-                                                                  NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates,
-                                                                  NSString * _Nullable templatesDirOverride,
-                                                                  NSURL *outputISOURL,
-                                                                  BOOL * _Nullable outUsedWinPEServicing,
-                                                                  NSError * _Nullable * _Nullable error) {
+static inline BOOL VIMWindowsCreateExpressISOWithDriverTrackOptions(NSString *xml,
+                                                                    NSString *guest,
+                                                                    NSString *arch,
+                                                                    NSUInteger build,
+                                                                    NSString * _Nullable username,
+                                                                    BOOL keepAutoLogon,
+                                                                    BOOL enableAero,
+                                                                    NSString * _Nullable driverTrack,
+                                                                    NSString * _Nullable guestToolsISOPath,
+                                                                    NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates,
+                                                                    NSString * _Nullable templatesDirOverride,
+                                                                    NSURL *outputISOURL,
+                                                                    BOOL * _Nullable outUsedWinPEServicing,
+                                                                    NSError * _Nullable * _Nullable error) {
     if (outUsedWinPEServicing) *outUsedWinPEServicing = NO;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"vag-express-" stringByAppendingString:NSUUID.UUID.UUIDString]];
@@ -2905,6 +3025,13 @@ static inline BOOL VIMWindowsCreateExpressISOWithServicingOptions(NSString *xml,
             }
             NSString *trimmedUser = [cleanUser stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
             NSString *safeUser = trimmedUser.length ? trimmedUser : @"User";
+            NSString *safeTrack = @"auto";
+            if ([driverTrack isKindOfClass:NSString.class]) {
+                NSString *lowTrack = [driverTrack lowercaseString];
+                if ([lowTrack isEqualToString:@"signed"] || [lowTrack isEqualToString:@"custom"]) {
+                    safeTrack = lowTrack;
+                }
+            }
             BOOL hasUpdates = stagedUpdates.count > 0;
             NSString *cfg = [NSString stringWithFormat:
                 @"# Virtual Aero Glass Express Post-Install Configuration\r\n"
@@ -2912,6 +3039,7 @@ static inline BOOL VIMWindowsCreateExpressISOWithServicingOptions(NSString *xml,
                  "VAG_ARCH=%@\r\n"
                  "VAG_BUILD=%lu\r\n"
                  "VAG_GUEST_TOOLS=%@\r\n"
+                 "VAG_DRIVER_TRACK=%@\r\n"
                  "VAG_WITH_HARNESS=0\r\n"
                  "VAG_DEV_PROFILE=0\r\n"
                  "VAG_COMPACT_OS=off\r\n"
@@ -2924,6 +3052,7 @@ static inline BOOL VIMWindowsCreateExpressISOWithServicingOptions(NSString *xml,
                  "VAG_USERNAME=%@\r\n",
                 guest ?: @"win7", arch ?: @"x64", (unsigned long)build,
                 guestToolsISOPath.length ? @"auto" : @"skip",
+                safeTrack,
                 hasUpdates ? 1 : 0,
                 usedWinPEServicing ? 1 : 0,
                 keepAutoLogon ? 1 : 0,
@@ -3017,6 +3146,26 @@ static inline BOOL VIMWindowsCreateExpressISOWithServicingOptions(NSString *xml,
         [fm removeItemAtPath:tmpRoot error:nil];
     }
     return ok;
+}
+
+static inline BOOL VIMWindowsCreateExpressISOWithServicingOptions(NSString *xml,
+                                                                  NSString *guest,
+                                                                  NSString *arch,
+                                                                  NSUInteger build,
+                                                                  NSString * _Nullable username,
+                                                                  BOOL keepAutoLogon,
+                                                                  BOOL enableAero,
+                                                                  NSString * _Nullable guestToolsISOPath,
+                                                                  NSArray<NSDictionary<NSString *, id> *> * _Nullable stagedUpdates,
+                                                                  NSString * _Nullable templatesDirOverride,
+                                                                  NSURL *outputISOURL,
+                                                                  BOOL * _Nullable outUsedWinPEServicing,
+                                                                  NSError * _Nullable * _Nullable error) {
+    return VIMWindowsCreateExpressISOWithDriverTrackOptions(xml, guest, arch, build, username,
+                                                            keepAutoLogon, enableAero, nil,
+                                                            guestToolsISOPath, stagedUpdates,
+                                                            templatesDirOverride, outputISOURL,
+                                                            outUsedWinPEServicing, error);
 }
 
 static inline BOOL VIMWindowsCreateExpressISOWithOptions(NSString *xml,

@@ -18,6 +18,7 @@
 #import "VIMUSBClient.h"
 #import "VIMNetworkClient.h"
 #import "VIMD3DMetalSetupWindow.h"
+#import "VIMAboutWindowController.h"
 #import "VIMWindowsUpdateCatalog.h"
 #include <sys/sysctl.h>
 #include <errno.h>
@@ -252,7 +253,27 @@
             });
         }
     }
-    if([arguments containsObject:@"--about"])[self showAbout:nil];
+    if([arguments containsObject:@"--about"]) {
+        [self showAbout:nil];
+        NSUInteger aboutTab=[arguments indexOfObject:@"--about-tab"];
+        if(aboutTab!=NSNotFound&&aboutTab+1<arguments.count) {
+            NSString *tabName=[arguments[aboutTab+1] lowercaseString];
+            if([tabName isEqual:@"contributors"])[[VIMAboutWindowController sharedController] selectTabIndex:VIMAboutTabContributors];
+            else if([tabName isEqual:@"licenses"])[[VIMAboutWindowController sharedController] selectTabIndex:VIMAboutTabLicenses];
+            else [[VIMAboutWindowController sharedController] selectTabIndex:VIMAboutTabOverview];
+        }
+        NSUInteger aboutCapture=[arguments indexOfObject:@"--about-capture"];
+        if(aboutCapture!=NSNotFound&&aboutCapture+1<arguments.count&&[arguments[aboutCapture+1] isAbsolutePath]) {
+            NSString *path=arguments[aboutCapture+1];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                NSWindow *panel=[VIMAboutWindowController sharedController].aboutPanel;
+                NSView *view=panel.contentView;[view layoutSubtreeIfNeeded];
+                NSBitmapImageRep *image=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
+                [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];
+                [[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+            });
+        }
+    }
     if([arguments containsObject:@"--d3dmetal-setup"])[self showD3DMetalSetup:nil];
     NSUInteger backendOption=[arguments indexOfObject:@"--neptune-backend"];
     if(backendOption!=NSNotFound) {
@@ -761,36 +782,7 @@
 }
 - (void)exportDiagnostics:(id)sender {[VIMDiagnostics exportFromWindow:self.settingsWindow];}
 - (void)showAbout:(id)sender {
-    NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];paragraph.alignment=NSTextAlignmentCenter;paragraph.paragraphSpacing=5;
-    NSArray *developers=@[@[@"AotianNeo",@"https://github.com/AotianNeo"],
-        @[@"Damon Lu",@"https://github.com/WhatDamon"],
-        @[@"Ely Wright",@"https://github.com/KiwiOnGit"],
-        @[@"Nihaal Sharma",@"https://github.com/neon443"],
-        @[@"UrkiMimi",@"https://github.com/UrkiMimi"],
-        @[@"Zach Bennoui",@"https://github.com/ZachB100"],
-        @[@"いえなが",@"https://github.com/ienaga045"]];
-    NSString *contributorLine=[NSString stringWithFormat:VIMLocalized(@"appdelegate.contributors", @"Contributors: %@, %@, %@, %@, %@, %@, and %@"),
-        developers[0][0],developers[1][0],developers[2][0],developers[3][0],developers[4][0],developers[5][0],developers[6][0]];
-    NSString *projectLink=VIMLocalized(@"app.project-on-github", @"Project on GitHub");
-    NSString *winfspNotice=@"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
-    NSString *creditText=[NSString stringWithFormat:VIMLocalized(@"appdelegate.about-credits-winfsp", @"Virtual Aero Glass by HongyuS\nBased on Virtual Intel Mac by nfzerox and Hybrid Hypervisor by Sam Henri Gold\n%@\nPowered by DXMT, KosmicKrisp, virglrenderer, viogpu-wddm, swtpm, and WinFsp\n%@\n%@"),contributorLine,winfspNotice,projectLink];
-    NSMutableAttributedString *credits=[[NSMutableAttributedString alloc] initWithString:creditText
-        attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:paragraph,NSUnderlineStyleAttributeName:@0}];
-    NSArray *links=@[@[@"HongyuS",@"https://github.com/HongyuS"],
-        @[@"nfzerox",@"https://github.com/nfzerox"],
-        @[@"Sam Henri Gold",@"https://github.com/samhenrigold"],
-        @[@"DXMT",@"https://github.com/HongyuS/dxmt"],
-        @[@"KosmicKrisp",@"https://github.com/LunarG/KosmicKrisp"],
-        @[@"virglrenderer",@"https://gitlab.freedesktop.org/virgl/virglrenderer"],
-        @[@"viogpu-wddm",@"https://github.com/virtio-win/kvm-guest-drivers-windows"],
-        @[@"swtpm",@"https://github.com/stefanberger/swtpm"],
-        @[winfspNotice,@"https://github.com/winfsp/winfsp"],
-        @[projectLink,@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon"]];
-    for(NSArray *entry in [links arrayByAddingObjectsFromArray:developers]) {
-        NSRange range=[credits.string rangeOfString:entry[0]];
-        if(range.location!=NSNotFound)[credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:entry[1]] range:range];
-    }
-    [NSApp orderFrontStandardAboutPanelWithOptions:@{NSAboutPanelOptionApplicationName:@"Virtual Aero Glass",NSAboutPanelOptionCredits:credits}];
+    [VIMAboutWindowController showAbout];
 }
 - (void)updateResultChanged:(NSNotification *)notification {
     self.updateResult.stringValue=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLastUpdateResult"]?:@"";

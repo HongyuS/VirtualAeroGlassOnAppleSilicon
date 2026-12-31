@@ -322,24 +322,34 @@ def extract_guest_tools_metadata_from_iso(iso_path: Path, out_json: Path) -> Non
             if '=' in line:
                 k, v = line.split('=', 1)
                 kv[k.strip()] = v.strip()
-        dv = kv.get('DriverVer', '')
-        dotted = dv.split(',', 1)[1].strip() if ',' in dv else dv
         bundle_ver = kv.get('RootCertBundleVersion', '')
         if not bundle_ver and (mount_point / 'certs/BUNDLE_VERSION.txt').is_file():
             bundle_ver = (mount_point / 'certs/BUNDLE_VERSION.txt').read_text(encoding='utf-8', errors='replace').strip()
-        meta: dict[str, object] = {
-            'product': kv.get('Product', 'Virtual Aero Glass Guest Tools'),
-            'driver_package': kv.get('DriverPackage', ''),
-            'driver_ver': dv,
-            'driver_version': dotted,
-            'agent_version': kv.get('AgentVersion', '1.0'),
-            'root_cert_count': int(kv['RootCertCount']) if kv.get('RootCertCount', '').isdigit() else 0,
-            'root_cert_bundle_version': bundle_ver,
-        }
-        if kv.get('DriverCertMode'):
-            meta['driver_cert_mode'] = kv['DriverCertMode']
-        if kv.get('DriverCertThumbprint'):
-            meta['driver_cert_thumbprint'] = kv['DriverCertThumbprint']
+        import importlib.util
+        iso_builder_path = Path(__file__).resolve().parent / 'build-win7-guest-tools-iso.py'
+        spec = importlib.util.spec_from_file_location('vag_iso_builder', iso_builder_path)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules['vag_iso_builder'] = mod
+            spec.loader.exec_module(mod)
+            meta = mod.build_guest_tools_version_metadata(kv, root_cert_bundle_override=bundle_ver)
+        else:
+            dv = kv.get('DriverVer', '')
+            dotted = dv.split(',', 1)[1].strip() if ',' in dv else dv
+            meta = {
+                'schema_version': 2,
+                'product': kv.get('Product', 'Virtual Aero Glass Guest Tools'),
+                'driver_package': kv.get('DriverPackage', ''),
+                'driver_ver': dv,
+                'driver_version': dotted,
+                'agent_version': kv.get('AgentVersion', '1.0'),
+                'root_cert_count': int(kv['RootCertCount']) if kv.get('RootCertCount', '').isdigit() else 0,
+                'root_cert_bundle_version': bundle_ver,
+            }
+            if kv.get('DriverCertMode'):
+                meta['driver_cert_mode'] = kv['DriverCertMode']
+            if kv.get('DriverCertThumbprint'):
+                meta['driver_cert_thumbprint'] = kv['DriverCertThumbprint']
         out_json.write_text(
             json.dumps(meta, indent=2) + '\n',
             encoding='utf-8',
@@ -571,6 +581,20 @@ def main() -> int:
         print('Note: ad-hoc signing ("-") selected; skipping SMJobBless USB helper (pass --signing-identity local or a Developer ID to enable USB passthrough).', flush=True)
 
     build_usb_deps.stage_usb_licenses(source, out_app, usb_deps_root)
+
+    # Also stage Virtual Aero Glass's own MIT license and redistributed Windows driver
+    # license texts alongside app-bundle notices for the in-app Licenses viewer.
+    bundle_licenses = out_app / 'Contents/Resources/Licenses'
+    bundle_licenses.mkdir(parents=True, exist_ok=True)
+    app_license_src = source.parent / 'LICENSE'
+    if not app_license_src.is_file() or not app_license_src.stat().st_size:
+        raise FileNotFoundError(f'Missing required application license file: {app_license_src}')
+    shutil.copy2(app_license_src, bundle_licenses / 'VirtualAeroGlass-LICENSE.txt')
+    for lic_name in ('viogpu-wddm-LICENSE.txt', 'virtio-win-LICENSE.txt', 'Mesa-LICENSE.txt'):
+        lic_src = source / 'vendor/licenses' / lic_name
+        if not lic_src.is_file() or not lic_src.stat().st_size:
+            raise FileNotFoundError(f'Missing required driver redistribution license file: {lic_src}')
+        shutil.copy2(lic_src, bundle_licenses / lic_name)
 
     helpers_dir = out_app / 'Contents/Helpers'
     if helpers_dir.is_dir():

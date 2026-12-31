@@ -7,6 +7,8 @@
 #import "VIMNetworkDefaults.h"
 #import "VIMAutomaticSetup.h"
 #import "VIMWindowsArchProbe.h"
+#import "VIMWindowsProfiles.h"
+#import "VIMWindowsOVMFSecureBoot.h"
 #include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -155,6 +157,8 @@ static void TestMachineValidation(void) {
         @"PassthroughOpenGLEnabled":@NO, @"PassPowerStatus":@YES,
         @"DismissedGuestToolsVersion":@"1.2|100.90.104",
         @"GuestToolsFirstRunPromptDismissed":@YES,
+        @"WindowsDriverTrack":@"signed",
+        @"SecureBootEnabled":@YES,
     };
     NSCAssert([EditableSettingKeys() isEqualToSet:[NSSet setWithArray:samples.allKeys]],
               @"Every editable setting requires a tested value rule");
@@ -192,6 +196,11 @@ static void TestMachineValidation(void) {
     CheckSettingValue(windows, @"GuestToolsFirstRunPromptDismissed", @NO, YES);
     CheckSettingValue(windows, @"TPMEnabled", @NO, YES);
     CheckSettingValue(windows, @"TPMEnabled", @YES, YES);
+    CheckSettingValue(windows, @"SecureBootEnabled", @NO, YES);
+    CheckSettingValue(windows, @"SecureBootEnabled", @YES, YES);
+    CheckSettingValue(windows, @"WindowsDriverTrack", @"auto", YES);
+    CheckSettingValue(windows, @"WindowsDriverTrack", @"signed", YES);
+    CheckSettingValue(windows, @"WindowsDriverTrack", @"custom", YES);
     CheckSettingValue(windows, @"SharedFolderBackend", @"virtiofs", YES);
     CheckSettingValue(windows, @"SharedFolderBackend", @"webdav", YES);
     CheckSettingValue(windows, @"WindowsVRAMMiB", @2048, YES);
@@ -204,6 +213,8 @@ static void TestMachineValidation(void) {
         @"WindowsVRAMMiB":@[@0, @1024, @3072, @6144, @16384, @4096.5, @"4096", @YES],
         @"ModernHTTPSEnabled":@[@2, @"true"],
         @"TPMEnabled":@[@2, @"true", @0.5],
+        @"SecureBootEnabled":@[@2, @"true", @0.5],
+        @"WindowsDriverTrack":@[@"whql", @"test", @"", @1, @YES],
         @"RelativeMouseRawInput":@[@2, @"true", @0.5],
         @"GuestToolsFirstRunPromptDismissed":@[@-1, @"yes"],
         @"AutoDisplayScalingEnabled":@[@2, @"yes"],
@@ -1141,6 +1152,178 @@ static void CheckNewWindowsSettingsMoveResizeAndArchProbe(NSURL *root) {
     NSCAssert(VIMWindowsSharedArchitecture(@"x64", @"fffff78000000264: 0x00000001 0x00000000 0x00000006 0x00000001\n") == nil, @"Reject ProductTypeIsValid=0");
     puts("PASS: Windows config accessors and VIMWindowsArchProbe register/KUSER_SHARED_DATA parsing");
 }
+static NSData *BuildSyntheticOVMFVarsStore(NSUInteger totalSize, NSUInteger varStoreSize) {
+    NSMutableData *data = [NSMutableData dataWithLength:totalSize];
+    memset(data.mutableBytes, 0xFF, totalSize);
+    uint8_t *b = (uint8_t *)data.mutableBytes;
+    // Minimal Firmware Volume header (0x48 bytes): length at +0x20, "_FVH" at +0x28, headerLen at +0x30.
+    memset(b, 0, 0x48);
+    uint64_t fvLen = (uint64_t)totalSize;
+    uint16_t fvHdrLen = 0x48;
+    memcpy(b + 0x20, &fvLen, sizeof(fvLen));
+    memcpy(b + 0x28, "_FVH", 4);
+    memcpy(b + 0x30, &fvHdrLen, sizeof(fvHdrLen));
+    VIMOVMFVariableStoreHeader vsHdr;
+    memset(&vsHdr, 0, sizeof(vsHdr));
+    vsHdr.signature = kVIMOVMFAuthVarStoreGuid;
+    vsHdr.size = (uint32_t)varStoreSize;
+    vsHdr.format = kVIMOVMFStoreFormat;
+    vsHdr.state = kVIMOVMFStoreHealthy;
+    memcpy(b + fvHdrLen, &vsHdr, sizeof(vsHdr));
+    return data;
+}
+
+static void TestWindowsSignedDriverTrackAndSecureBootPolicy(void) {
+    NSCAssert(VIMWindowsBuildWin11SignedDrivers == 22000, @"Signed driver track cutoff must be Windows 11 build 22000");
+
+    // Build / architecture eligibility (Windows 11 x64 build >= 22000 only; Win10 < 22000 BSODs 0x7E).
+    NSCAssert(!VIMWindowsSupportsSignedDriverTrack(@"win10", @{@"GuestArch": @"x64"}), @"Win10 default (19045) must not support signed track");
+    NSCAssert(!VIMWindowsSupportsSignedDriverTrack(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"16299"}), @"Win10 1709 (16299) must not support signed track");
+    NSCAssert(!VIMWindowsSupportsSignedDriverTrack(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045"}), @"Win10 22H2 (19045) must not support signed track");
+    NSCAssert(!VIMWindowsSupportsSignedDriverTrack(@"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"21996"}), @"Pre-RTM Win11 21996 must not support signed track");
+    NSCAssert(VIMWindowsSupportsSignedDriverTrack(@"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"22000"}), @"Win11 21H2 (22000) x64 must support signed track");
+    NSCAssert(VIMWindowsSupportsSignedDriverTrack(@"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100"}), @"Win11 24H2 (26100) x64 must support signed track");
+    NSCAssert(VIMWindowsSupportsSignedDriverTrack(@"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26300"}), @"Win11 26H2 (26300) x64 must support signed track");
+    NSCAssert(VIMWindowsSupportsSignedDriverTrack(@"win11", @{@"GuestArch": @"x64"}), @"Win11 default x64 must support signed track");
+    NSCAssert(!VIMWindowsSupportsSignedDriverTrack(@"win11", @{@"GuestArch": @"x86", @"GuestBuild": @"26100"}), @"32-bit Win11 must not support signed track");
+    NSCAssert(!VIMWindowsSupportsSignedDriverTrack(@"win7", @{@"GuestArch": @"x64"}), @"Win7 x64 must not support signed track");
+
+    // Effective track resolution.
+    NSCAssert([VIMWindowsEffectiveDriverTrack(@"win10", @{@"GuestArch": @"x64", @"WindowsDriverTrack": @"signed"}) isEqualToString:@"custom"],
+              @"Win10 must clamp explicit WindowsDriverTrack=signed to custom");
+    NSCAssert([VIMWindowsEffectiveDriverTrack(@"win11", @{@"GuestArch": @"x64"}) isEqualToString:@"signed"],
+              @"Win11 x64 defaults to signed when omitted");
+    NSCAssert([VIMWindowsEffectiveDriverTrack(@"win11", @{@"GuestArch": @"x64", @"WindowsDriverTrack": @"custom"}) isEqualToString:@"custom"],
+              @"Win11 x64 honors explicit custom");
+
+    // Config-level Secure Boot eligibility.
+    NSDictionary *w11UefiSigned = @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64", @"WindowsDriverTrack": @"signed"};
+    NSDictionary *w11UefiSignedSB = @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64", @"WindowsDriverTrack": @"signed", @"SecureBootEnabled": @YES};
+    NSDictionary *w11UefiCustomSB = @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64", @"WindowsDriverTrack": @"custom", @"SecureBootEnabled": @YES};
+    NSDictionary *w11BiosSignedSB = @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"seabios", @"WindowsDriverTrack": @"signed", @"SecureBootEnabled": @YES};
+    NSDictionary *w10UefiSignedSB = @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"FirmwareSource": @"ovmf-x64", @"WindowsDriverTrack": @"signed", @"SecureBootEnabled": @YES};
+    NSCAssert(!VIMWindowsSecureBootEnabled(@"win11", w11UefiSigned), @"Omitted SecureBootEnabled must default to NO");
+    NSCAssert(VIMWindowsSecureBootEnabled(@"win11", w11UefiSignedSB), @"Win11 UEFI signed + SecureBootEnabled=YES must be YES");
+    NSCAssert(!VIMWindowsSecureBootEnabled(@"win11", w11UefiCustomSB), @"Custom track must disable Secure Boot");
+    NSCAssert(!VIMWindowsSecureBootEnabled(@"win11", w11BiosSignedSB), @"SeaBIOS must disable Secure Boot");
+    NSCAssert(!VIMWindowsSecureBootEnabled(@"win10", w10UefiSignedSB), @"Win10 must disable Secure Boot");
+
+    // UI Secure Boot gating against GuestToolsStatus (U-1).
+    NSDictionary *w11LegacyOmitted = @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64"};
+    NSCAssert(VIMWindowsCanEnableSecureBootForGuestToolsStatus(@"win11", w11UefiSigned, @{@"Installed": @NO}),
+              @"Fresh uninstalled Win11 signed VM may enable Secure Boot");
+    NSCAssert(!VIMWindowsCanEnableSecureBootForGuestToolsStatus(@"win11", w11LegacyOmitted, @{@"Installed": @YES, @"DriverTrack": @"custom", @"ReportedDriverTrack": @"", @"DriverTrackVerified": @NO, @"TestSigningEnabled": @YES}),
+              @"Legacy unmigrated custom-driver Win11 VM must block enabling Secure Boot");
+    NSCAssert(!VIMWindowsCanEnableSecureBootForGuestToolsStatus(@"win11", w11UefiSigned, @{@"Installed": @YES, @"DriverTrack": @"signed", @"ReportedDriverTrack": @"signed", @"DriverTrackVerified": @YES, @"TestSigningEnabled": @YES}),
+              @"Active TestSigning must block enabling Secure Boot even if DriverTrack reports signed");
+    NSCAssert(!VIMWindowsCanEnableSecureBootForGuestToolsStatus(@"win11", w11LegacyOmitted, @{@"Installed": @YES, @"DriverTrack": @"signed", @"ReportedDriverTrack": @"", @"DriverTrackVerified": @NO, @"TestSigningEnabled": @NO}),
+              @"Unverified legacy agent telemetry must block enabling Secure Boot");
+    NSCAssert(VIMWindowsCanEnableSecureBootForGuestToolsStatus(@"win11", w11UefiSigned, @{@"Installed": @YES, @"DriverTrack": @"signed", @"ReportedDriverTrack": @"signed", @"DriverTrackVerified": @YES, @"TestSigningEnabled": @NO}),
+              @"Verified signed Win11 VM with TestSigning=NO may enable Secure Boot");
+    NSCAssert(VIMWindowsCanEnableSecureBootForGuestToolsStatus(@"win11", w11LegacyOmitted, @{@"Installed": @YES, @"DriverTrack": @"signed", @"ReportedDriverTrack": @"", @"DriverTrackVerified": @YES, @"TestSigningEnabled": @NO}),
+              @"Exact bundled signed version match with TestSigning=NO may enable Secure Boot");
+    NSCAssert(!VIMWindowsCanEnableSecureBootForGuestToolsStatus(@"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64", @"WindowsDriverTrack": @"custom"}, @{@"Installed": @NO}),
+              @"Custom track must block enabling Secure Boot");
+
+    // GuestToolsVersion.json v2 slot resolution.
+    NSString *drv = nil, *vfs = nil;
+    VIMWindowsResolveGuestToolsSlots(@"winxp", @{@"GuestArch": @"x86"}, 0, &drv, &vfs);
+    NSCAssert([drv isEqualToString:@"xp_x86"] && [vfs isEqualToString:@""], @"XP x86 slot");
+    VIMWindowsResolveGuestToolsSlots(@"win7", @{@"GuestArch": @"x64"}, 7601, &drv, &vfs);
+    NSCAssert([drv isEqualToString:@"win7_x64"] && [vfs isEqualToString:@"win7_x64"], @"Win7 SP1 x64 slot");
+    VIMWindowsResolveGuestToolsSlots(@"win81", @{@"GuestArch": @"x86"}, 9600, &drv, &vfs);
+    NSCAssert([drv isEqualToString:@"win8_x86"] && [vfs isEqualToString:@"modern_x86"], @"Win8.1 x86 slot");
+    VIMWindowsResolveGuestToolsSlots(@"win11", @{@"GuestArch": @"x64"}, 26100, &drv, &vfs);
+    NSCAssert([drv isEqualToString:@"modern_x64"] && [vfs isEqualToString:@"modern_x64"], @"Win11 x64 slot");
+    puts("PASS: Windows 11 (>=22000) signed driver track, Secure Boot UI gating, and GuestTools slot resolution");
+}
+
+static void TestOVMFSecureBootVarsHelper(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"vag-ovmf-test-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSError *err = nil;
+    NSCAssert([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err], @"create temp dir: %@", err);
+    NSString *varsPath = [dir stringByAppendingPathComponent:@"OVMF_VARS.fd"];
+    NSData *fresh = BuildSyntheticOVMFVarsStore(540672, 0x3FFB8);
+    NSCAssert([fresh writeToFile:varsPath options:NSDataWritingAtomic error:&err], @"write fresh OVMF_VARS: %@", err);
+
+    BOOL hasPK = YES, enabled = YES;
+    NSCAssert(VIMOVMFVarsReadSecureBootState(varsPath, &hasPK, &enabled) && !hasPK && !enabled, @"Fresh store has no PK and SB off");
+    NSCAssert(VIMOVMFVarsSetSecureBootEnabled(varsPath, NO, &err), @"Disable on fresh store succeeds: %@", err);
+    NSCAssert(VIMOVMFVarsSetSecureBootEnabled(varsPath, YES, &err), @"Enroll + enable Secure Boot succeeds: %@", err);
+    NSCAssert(VIMOVMFVarsReadSecureBootState(varsPath, &hasPK, &enabled) && hasPK && enabled, @"Enrolled store has PK and SB on");
+    NSCAssert(VIMOVMFVarsSetSecureBootEnabled(varsPath, NO, &err), @"Toggle Secure Boot off succeeds: %@", err);
+    NSCAssert(VIMOVMFVarsReadSecureBootState(varsPath, &hasPK, &enabled) && hasPK && !enabled, @"Toggle off retains PK and disables SB");
+    NSCAssert(VIMOVMFVarsSetSecureBootEnabled(varsPath, YES, &err), @"Toggle Secure Boot back on succeeds: %@", err);
+    NSCAssert(VIMOVMFVarsReadSecureBootState(varsPath, &hasPK, &enabled) && hasPK && enabled, @"Toggle back on restores SB");
+
+    // S-1: Append a custom 0x3E (VAR_ADDED & VAR_IN_DELETED_TRANSITION) record without a 0x3F successor,
+    // a superseded 0x3E record WITH a 0x3F successor, and a trailing 0x7F (VAR_HEADER_VALID_ONLY) interrupted write.
+    NSMutableData *mut = [[NSData dataWithContentsOfFile:varsPath] mutableCopy];
+    NSUInteger start = 0, end = 0;
+    NSCAssert(VIMOVMFParseStoreBounds(mut, &start, &end, &err), @"parse enrolled store: %@", err);
+    uint8_t *b = (uint8_t *)mut.mutableBytes;
+    NSUInteger off = start;
+    while (off + sizeof(VIMOVMFAuthVariableHeader) <= end) {
+        VIMOVMFAuthVariableHeader h;
+        memcpy(&h, b + off, sizeof(h));
+        if (h.startId != kVIMOVMFVarStartId) break;
+        off = (off + sizeof(h) + h.nameSize + h.dataSize + 3u) & ~3u;
+    }
+    NSMutableData *extra = [NSMutableData data];
+    const uint8_t orphanVal = 0x42;
+    NSUInteger orphanPos = extra.length;
+    VIMOVMFAppendVariableRecord(extra, @"VAGOrphanTransition", kVIMOVMFPlatformOwnerGuid, kVIMOVMFAttrNV | kVIMOVMFAttrBS, NO, &orphanVal, 1);
+    ((uint8_t *)extra.mutableBytes)[orphanPos + offsetof(VIMOVMFAuthVariableHeader, state)] = kVIMOVMFVarInDeletedTransition;
+
+    const uint8_t oldVal = 0x11, newVal = 0x22;
+    NSUInteger supOldPos = extra.length;
+    VIMOVMFAppendVariableRecord(extra, @"VAGSuperseded", kVIMOVMFPlatformOwnerGuid, kVIMOVMFAttrNV | kVIMOVMFAttrBS, NO, &oldVal, 1);
+    ((uint8_t *)extra.mutableBytes)[supOldPos + offsetof(VIMOVMFAuthVariableHeader, state)] = kVIMOVMFVarInDeletedTransition;
+    VIMOVMFAppendVariableRecord(extra, @"VAGSuperseded", kVIMOVMFPlatformOwnerGuid, kVIMOVMFAttrNV | kVIMOVMFAttrBS, NO, &newVal, 1);
+
+    NSCAssert(off + extra.length + sizeof(VIMOVMFAuthVariableHeader) <= end, @"room for synthetic transition records");
+    memcpy(b + off, extra.bytes, extra.length);
+    off += extra.length;
+    // Interrupted flash write at tail: startId=0x55AA, state=0x7F, rest 0xFF (nameSize=dataSize=0xFFFFFFFF).
+    b[off] = 0xAA; b[off + 1] = 0x55; b[off + 2] = kVIMOVMFVarHeaderValidOnly;
+    NSCAssert([mut writeToFile:varsPath options:NSDataWritingAtomic error:&err], @"write transition+0x7F store: %@", err);
+
+    err = nil;
+    NSCAssert(VIMOVMFVarsReadSecureBootState(varsPath, &hasPK, &enabled) && hasPK && enabled, @"Read handles 0x7F tail cleanly");
+    NSCAssert(VIMOVMFVarsSetSecureBootEnabled(varsPath, NO, &err), @"SetSecureBootEnabled(NO) must recover 0x7F tail cleanly: %@", err);
+    NSCAssert(VIMOVMFVarsReadSecureBootState(varsPath, &hasPK, &enabled) && hasPK && !enabled, @"After 0x7F recovery, SB is OFF");
+
+    // Verify VAGOrphanTransition was preserved and promoted to 0x3F, and VAGSuperseded has only newVal (0x22).
+    NSData *after = [NSData dataWithContentsOfFile:varsPath];
+    const uint8_t *ab = (const uint8_t *)after.bytes;
+    BOOL sawOrphan = NO;
+    int supersededCount = 0;
+    uint8_t supersededVal = 0;
+    off = start;
+    while (off + sizeof(VIMOVMFAuthVariableHeader) <= end) {
+        VIMOVMFAuthVariableHeader h;
+        memcpy(&h, ab + off, sizeof(h));
+        if (h.startId != kVIMOVMFVarStartId) break;
+        NSString *name = [[NSString alloc] initWithBytes:ab + off + sizeof(h) length:h.nameSize - 2 encoding:NSUTF16LittleEndianStringEncoding];
+        const uint8_t *vp = ab + off + sizeof(h) + h.nameSize;
+        if ([name isEqualToString:@"VAGOrphanTransition"] && h.state == kVIMOVMFVarAdded && h.dataSize == 1 && vp[0] == 0x42) sawOrphan = YES;
+        if ([name isEqualToString:@"VAGSuperseded"]) { supersededCount++; if (h.dataSize == 1) supersededVal = vp[0]; }
+        off = (off + sizeof(h) + h.nameSize + h.dataSize + 3u) & ~3u;
+    }
+    NSCAssert(sawOrphan, @"Orphan 0x3E record must be preserved and promoted to 0x3F");
+    NSCAssert(supersededCount == 1 && supersededVal == 0x22, @"Superseded 0x3E must be dropped in favor of 0x3F (count=%d val=0x%x)", supersededCount, supersededVal);
+
+    // Tiny store must fail with code 4 (store full) rather than corrupting memory.
+    NSString *tinyPath = [dir stringByAppendingPathComponent:@"OVMF_VARS_tiny.fd"];
+    NSData *tiny = BuildSyntheticOVMFVarsStore(4096, 512);
+    NSCAssert([tiny writeToFile:tinyPath options:NSDataWritingAtomic error:&err], @"write tiny store");
+    err = nil;
+    NSCAssert(!VIMOVMFVarsSetSecureBootEnabled(tinyPath, YES, &err) && err.code == 4, @"Tiny store must fail with code 4 (got %@)", err);
+
+    [fm removeItemAtPath:dir error:nil];
+    puts("PASS: OVMF_VARS Secure Boot enroll, toggle, 0x7F half-write recovery, 0x3E preservation, and store-full checks");
+}
 int main(int argc,const char **argv) {@autoreleasepool {
     id previousKeep=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMKeepInstallers"];
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"VIMKeepInstallers"];
@@ -1156,6 +1339,8 @@ int main(int argc,const char **argv) {@autoreleasepool {
         return 0;
     }
     TestMachineValidation();
+    TestWindowsSignedDriverTrackAndSecureBootPolicy();
+    TestOVMFSecureBootVarsHelper();
     TestMachineLifecycle(root);
     TestMachineCollections(root);
     TestSettingsNotifications();

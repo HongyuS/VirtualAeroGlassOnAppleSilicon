@@ -104,6 +104,48 @@ static void virtio_gpu_gl_reset(VirtIODevice *vdev)
     }
 }
 
+#if !defined(CONFIG_WIN32)
+extern bool hvdbt_hostmem_4k_enabled(void) __attribute__((weak));
+extern void hvdbt_set_hostmem_bg(void *host_ptr, uint64_t size)
+    __attribute__((weak));
+extern void hvdbt_hostmem_rw(uint64_t offset, void *buf, uint64_t size, bool is_write)
+    __attribute__((weak));
+
+static uint64_t virtio_gpu_hvdbt_hostmem_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint64_t val = 0;
+    (void)opaque;
+    if (hvdbt_hostmem_rw) {
+        hvdbt_hostmem_rw(addr, &val, size, false);
+    }
+    return val;
+}
+
+static void virtio_gpu_hvdbt_hostmem_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    (void)opaque;
+    if (hvdbt_hostmem_rw) {
+        hvdbt_hostmem_rw(addr, &val, size, true);
+    }
+}
+
+static const MemoryRegionOps virtio_gpu_hvdbt_hostmem_ops = {
+    .read = virtio_gpu_hvdbt_hostmem_read,
+    .write = virtio_gpu_hvdbt_hostmem_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+        .unaligned = true,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+        .unaligned = true,
+    },
+};
+#endif
+
 static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
 {
     ERRP_GUARD();
@@ -153,10 +195,20 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
         }
 
         gl->hostmem_mmap = map;
-        memory_region_init_ram_ptr(&gl->hostmem_background, NULL,
-                                   "hostmem-background", b->conf.hostmem,
-                                   gl->hostmem_mmap);
-        memory_region_add_subregion(&b->hostmem, 0, &gl->hostmem_background);
+        if (hvdbt_hostmem_4k_enabled && hvdbt_hostmem_4k_enabled()) {
+            if (hvdbt_set_hostmem_bg) {
+                hvdbt_set_hostmem_bg(gl->hostmem_mmap, b->conf.hostmem);
+            }
+            memory_region_init_io(&gl->hostmem_background, NULL,
+                                  &virtio_gpu_hvdbt_hostmem_ops, gl,
+                                  "hostmem-background", b->conf.hostmem);
+            memory_region_add_subregion(&b->hostmem, 0, &gl->hostmem_background);
+        } else {
+            memory_region_init_ram_ptr(&gl->hostmem_background, NULL,
+                                       "hostmem-background", b->conf.hostmem,
+                                       gl->hostmem_mmap);
+            memory_region_add_subregion(&b->hostmem, 0, &gl->hostmem_background);
+        }
     }
 #endif
 
@@ -196,6 +248,17 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
     }
 
     gl->renderer_state = RS_START;
+
+#if !defined(CONFIG_WIN32)
+    if (gl->hostmem_mmap &&
+        hvdbt_hostmem_4k_enabled && hvdbt_hostmem_4k_enabled()) {
+        if (hvdbt_set_hostmem_bg) {
+            hvdbt_set_hostmem_bg(NULL, 0);
+        }
+        qemu_ram_munmap(-1, gl->hostmem_mmap, g->parent_obj.conf.hostmem);
+        gl->hostmem_mmap = NULL;
+    }
+#endif
 
     g_array_unref(g->capset_ids);
 

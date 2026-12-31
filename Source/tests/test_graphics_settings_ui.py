@@ -54,12 +54,44 @@ REQUIRED_GRAPHICS_KEYS = (
     "settings.directx-backend.hint-ready-dx12",
     "settings.directx-backend.hint-missing",
     "settings.vram.title",
+    "settings.driver-mode.title",
+    "settings.driver-mode.signed",
+    "settings.driver-mode.custom",
+    "settings.driver-mode.hint-signed",
+    "settings.driver-mode.test-mode-warning",
+    "settings.driver-mode.pending-switch",
+    "settings.driver-mode.tooltip",
+    "creation.driver-mode.signed-hint",
+    "creation.driver-mode.test-mode-warning",
+    "settings.security.secure-boot.enable",
+    "settings.security.secure-boot.unavailable-test-mode",
+    "settings.security.secure-boot.requires-signed-drivers",
 )
 
 APPKIT_PROBE_OBJC = r"""
 #import <Cocoa/Cocoa.h>
 #import "VIMMachine.h"
 #import "VIMMachineSettings.h"
+#import "VIMSession.h"
+
+@interface VIMSession (BannerToolbarProbe)
+@property(nullable) NSTask *task;
+@property(nullable) NSPopover *bannerPopover;
+@property(nullable) NSButton *noticeToolbarButton;
+- (void)installWindowControls:(BOOL)running;
+- (void)showWindowsBannerWithID:(NSString *)bannerID
+                       priority:(NSInteger)priority
+                           icon:(NSString *)symbolName
+                          title:(NSString *)title
+                         detail:(NSString *)detail
+                   primaryTitle:(nullable NSString *)primaryTitle
+                  primaryAction:(nullable dispatch_block_t)primaryAction
+                 secondaryTitle:(nullable NSString *)secondaryTitle
+                secondaryAction:(nullable dispatch_block_t)secondaryAction
+                  dismissAction:(nullable dispatch_block_t)dismissAction;
+- (void)dismissWindowsBannerWithID:(NSString *)bannerID invokeDismissBlock:(BOOL)invokeDismissBlock;
+- (IBAction)toggleActiveBannerPopover:(id)sender;
+@end
 
 @interface NSWindowController (GraphicsProbe)
 @property NSString *section;
@@ -85,7 +117,7 @@ static void CollectViews(NSView *root, NSMutableArray<NSView *> *out) {
     }
 }
 
-static NSDictionary *InspectGraphicsPane(NSString *guest, NSDictionary *extra, NSString *rootDir, NSString *screenshotDir, NSString *langTag) {
+static NSDictionary *InspectGraphicsPane(NSString *guest, NSDictionary *extra, NSDictionary *persistedStatus, NSString *rootDir, NSString *screenshotDir, NSString *langTag) {
     NSMutableDictionary *cfg = [@{
         @"Identifier": NSUUID.UUID.UUIDString,
         @"Name": [NSString stringWithFormat:@"Test-%@", guest],
@@ -99,6 +131,12 @@ static NSDictionary *InspectGraphicsPane(NSString *guest, NSDictionary *extra, N
 
     VIMMachine *machine = [VIMMachine new];
     NSString *pkg = [rootDir stringByAppendingPathComponent:[cfg[@"Name"] stringByAppendingString:@".vintelmac"]];
+    if (persistedStatus) {
+        NSString *stateDir = [pkg stringByAppendingPathComponent:@"State"];
+        [NSFileManager.defaultManager createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSData *plist = [NSPropertyListSerialization dataWithPropertyList:persistedStatus format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+        [plist writeToFile:[stateDir stringByAppendingPathComponent:@"GuestToolsStatus.plist"] atomically:YES];
+    }
     [machine setValue:[NSURL fileURLWithPath:pkg] forKey:@"URL"];
     [machine setValue:[cfg copy] forKey:@"configuration"];
 
@@ -202,6 +240,7 @@ static NSDictionary *InspectGraphicsPane(NSString *guest, NSDictionary *extra, N
 
     return @{
         @"guest": guest,
+        @"name": cfg[@"Name"],
         @"windowWidth": @(windowWidth),
         @"paneHeight": @(paneHeight),
         @"gridCaptionWidths": gridCaptionWidths,
@@ -213,6 +252,162 @@ static NSDictionary *InspectGraphicsPane(NSString *guest, NSDictionary *extra, N
     };
 }
 
+static NSDictionary *InspectSecurityPane(NSString *label, NSString *guest, NSDictionary *extra, NSDictionary *persistedStatus, NSString *rootDir) {
+    NSMutableDictionary *cfg = [@{
+        @"Identifier": NSUUID.UUID.UUIDString,
+        @"Name": [NSString stringWithFormat:@"Sec-%@", label],
+        @"Guest": guest,
+        @"CPUCount": @4,
+        @"MemoryMiB": @4096,
+        @"Disk": @"Disks/System.qcow2",
+        @"InstallState": @"installed",
+    } mutableCopy];
+    if (extra) [cfg addEntriesFromDictionary:extra];
+
+    NSString *pkg = [rootDir stringByAppendingPathComponent:[cfg[@"Name"] stringByAppendingString:@".vintelmac"]];
+    NSString *stateDir = [pkg stringByAppendingPathComponent:@"State"];
+    [NSFileManager.defaultManager createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:nil error:nil];
+    if (persistedStatus) {
+        NSData *plist = [NSPropertyListSerialization dataWithPropertyList:persistedStatus format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+        [plist writeToFile:[stateDir stringByAppendingPathComponent:@"GuestToolsStatus.plist"] atomically:YES];
+    }
+
+    VIMMachine *machine = [VIMMachine new];
+    [machine setValue:[NSURL fileURLWithPath:pkg] forKey:@"URL"];
+    [machine setValue:[cfg copy] forKey:@"configuration"];
+
+    Class winCls = NSClassFromString(@"VIMConfigurationWindow");
+    NSWindowController *ctrl = [[winCls alloc] initWithMachine:machine];
+    ctrl.section = @"Hardware";
+    ctrl.selectedCategory = @"Security";
+    [ctrl render];
+    [ctrl.window.contentView layoutSubtreeIfNeeded];
+
+    NSMutableArray<NSView *> *all = [NSMutableArray new];
+    CollectViews(ctrl.window.contentView, all);
+    BOOL hasSBCheckbox = NO;
+    BOOL sbEnabled = NO;
+    BOOL sbChecked = NO;
+    NSMutableArray<NSString *> *texts = [NSMutableArray new];
+    for (NSView *v in all) {
+        if ([v isKindOfClass:NSButton.class] && [v.identifier isEqual:@"SecureBootEnabled"]) {
+            NSButton *b = (NSButton *)v;
+            hasSBCheckbox = YES;
+            sbEnabled = b.enabled;
+            sbChecked = (b.state == NSControlStateValueOn);
+        } else if ([v isKindOfClass:NSTextField.class]) {
+            NSTextField *tf = (NSTextField *)v;
+            if (tf.stringValue.length) [texts addObject:tf.stringValue];
+        }
+    }
+    [ctrl close];
+    return @{
+        @"label": label,
+        @"hasSBCheckbox": @(hasSBCheckbox),
+        @"sbEnabled": @(sbEnabled),
+        @"sbChecked": @(sbChecked),
+        @"texts": texts,
+    };
+}
+
+static NSDictionary *InspectSessionToolbarBanner(NSString *label, NSSize contentSize, NSString *rootDir) {
+    NSDictionary *cfg = @{
+        @"Identifier": NSUUID.UUID.UUIDString,
+        @"Name": [NSString stringWithFormat:@"Banner-%@", label],
+        @"Guest": @"win11",
+        @"GuestArch": @"x64",
+        @"GuestBuild": @"26100",
+        @"CPUCount": @4,
+        @"MemoryMiB": @4096,
+        @"Disk": @"Disks/System.qcow2",
+        @"InstallState": @"installed",
+    };
+    VIMMachine *machine = [VIMMachine new];
+    NSString *pkg = [rootDir stringByAppendingPathComponent:[cfg[@"Name"] stringByAppendingString:@".vintelmac"]];
+    [machine setValue:[NSURL fileURLWithPath:pkg] forKey:@"URL"];
+    [machine setValue:cfg forKey:@"configuration"];
+
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, contentSize.width, contentSize.height)
+                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    win.releasedWhenClosed = NO;
+    VIMSession *session = [[VIMSession alloc] initWithWindow:win];
+    [session setValue:machine forKey:@"machine"];
+
+    NSTask *dummyTask = [NSTask new];
+    dummyTask.executableURL = [NSURL fileURLWithPath:@"/bin/sleep"];
+    dummyTask.arguments = @[@"10"];
+    [dummyTask launchAndReturnError:nil];
+    session.task = dummyTask;
+
+    [session installWindowControls:YES];
+    [win layoutIfNeeded];
+
+    NSMutableArray<NSString *> *baseIDs = [NSMutableArray new];
+    for (NSToolbarItem *ti in win.toolbar.items) [baseIDs addObject:ti.itemIdentifier];
+    NSRect baseContent = win.contentView.bounds;
+    NSRect baseLayout = win.contentLayoutRect;
+    NSUInteger baseAccessories = win.titlebarAccessoryViewControllers.count;
+
+    [session showWindowsBannerWithID:@"guest-tools-update"
+                            priority:50
+                                icon:@"arrow.down.circle"
+                               title:@"Guest Tools Update Available"
+                              detail:@"Guest Tools 2.3 (driver 100.6.101.58234) is ready to install."
+                        primaryTitle:@"Update Guest Tools…"
+                       primaryAction:nil
+                      secondaryTitle:nil
+                     secondaryAction:nil
+                       dismissAction:nil];
+    [win layoutIfNeeded];
+
+    NSMutableArray<NSString *> *shownIDs = [NSMutableArray new];
+    for (NSToolbarItem *ti in win.toolbar.items) [shownIDs addObject:ti.itemIdentifier];
+    NSRect shownContent = win.contentView.bounds;
+    NSRect shownLayout = win.contentLayoutRect;
+    NSUInteger shownAccessories = win.titlebarAccessoryViewControllers.count;
+    NSString *noticeTitle = session.noticeToolbarButton.title ?: @"";
+
+    [session toggleActiveBannerPopover:session.noticeToolbarButton];
+    [win layoutIfNeeded];
+    BOOL popoverShown = session.bannerPopover.shown;
+    NSRect popContent = win.contentView.bounds;
+    NSRect popLayout = win.contentLayoutRect;
+
+    [session dismissWindowsBannerWithID:@"guest-tools-update" invokeDismissBlock:NO];
+    [win layoutIfNeeded];
+
+    NSMutableArray<NSString *> *afterIDs = [NSMutableArray new];
+    for (NSToolbarItem *ti in win.toolbar.items) [afterIDs addObject:ti.itemIdentifier];
+    NSRect afterContent = win.contentView.bounds;
+    NSRect afterLayout = win.contentLayoutRect;
+    BOOL popoverAfterDismiss = session.bannerPopover.shown;
+
+    [dummyTask terminate];
+    [dummyTask waitUntilExit];
+    session.task = nil;
+    [win close];
+
+    return @{
+        @"label": label,
+        @"baseIDs": baseIDs,
+        @"shownIDs": shownIDs,
+        @"afterIDs": afterIDs,
+        @"baseAccessories": @(baseAccessories),
+        @"shownAccessories": @(shownAccessories),
+        @"noticeTitle": noticeTitle,
+        @"popoverShown": @(popoverShown),
+        @"popoverAfterDismiss": @(popoverAfterDismiss),
+        @"contentStableOnShow": @(NSEqualRects(baseContent, shownContent)),
+        @"layoutStableOnShow": @(NSEqualRects(baseLayout, shownLayout)),
+        @"contentStableOnPopover": @(NSEqualRects(baseContent, popContent)),
+        @"layoutStableOnPopover": @(NSEqualRects(baseLayout, popLayout)),
+        @"contentStableOnDismiss": @(NSEqualRects(baseContent, afterContent)),
+        @"layoutStableOnDismiss": @(NSEqualRects(baseLayout, afterLayout)),
+    };
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -221,14 +416,28 @@ int main(int argc, const char *argv[]) {
         NSString *screenshotDir = shotEnv && shotEnv[0] ? @(shotEnv) : nil;
         const char *langEnv = getenv("VAG_GRAPHICS_UI_LANG_TAG");
         NSString *langTag = langEnv && langEnv[0] ? @(langEnv) : nil;
-        NSArray *results = @[
-            InspectGraphicsPane(@"win11", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, rootDir, screenshotDir, langTag),
-            InspectGraphicsPane(@"win7", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, rootDir, screenshotDir, langTag),
-            InspectGraphicsPane(@"vista", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, rootDir, screenshotDir, langTag),
-            InspectGraphicsPane(@"winxp", @{@"GuestArch": @"x86"}, rootDir, screenshotDir, langTag),
-            InspectGraphicsPane(@"mojave", @{}, rootDir, screenshotDir, langTag),
+        NSArray *graphics = @[
+            InspectGraphicsPane(@"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"NeptuneBackend": @"dxmt"}, nil, rootDir, screenshotDir, langTag),
+            InspectGraphicsPane(@"win11", @{@"Name": @"Test-win11-custom", @"GuestArch": @"x64", @"GuestBuild": @"26100", @"NeptuneBackend": @"dxmt", @"WindowsDriverTrack": @"custom"}, nil, rootDir, nil, langTag),
+            InspectGraphicsPane(@"win11", @{@"Name": @"Test-win11-pending", @"GuestArch": @"x64", @"GuestBuild": @"26100", @"NeptuneBackend": @"dxmt", @"WindowsDriverTrack": @"signed"}, @{@"InstalledOnce": @YES, @"DriverTrack": @"custom", @"DriverVersion": @"100.6.101.58234", @"TestSigningEnabled": @YES}, rootDir, nil, langTag),
+            InspectGraphicsPane(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"NeptuneBackend": @"dxmt"}, nil, rootDir, screenshotDir, langTag),
+            InspectGraphicsPane(@"win7", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, nil, rootDir, screenshotDir, langTag),
+            InspectGraphicsPane(@"vista", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, nil, rootDir, screenshotDir, langTag),
+            InspectGraphicsPane(@"winxp", @{@"GuestArch": @"x86"}, nil, rootDir, screenshotDir, langTag),
+            InspectGraphicsPane(@"mojave", @{}, nil, rootDir, screenshotDir, langTag),
         ];
-        NSData *json = [NSJSONSerialization dataWithJSONObject:results options:0 error:nil];
+        NSArray *security = @[
+            InspectSecurityPane(@"win11-fresh", @"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64"}, nil, rootDir),
+            InspectSecurityPane(@"win11-legacy-custom", @"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64"}, @{@"InstalledOnce": @YES, @"DriverVersion": @"100.6.101.58200", @"TestSigningEnabled": @YES}, rootDir),
+            InspectSecurityPane(@"win11-verified-signed", @"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64"}, @{@"InstalledOnce": @YES, @"DriverTrack": @"signed", @"DriverVersion": @"100.6.101.58000", @"TestSigningEnabled": @NO}, rootDir),
+            InspectSecurityPane(@"win10-uefi", @"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"FirmwareSource": @"ovmf-x64"}, nil, rootDir),
+        ];
+        NSArray *banners = @[
+            InspectSessionToolbarBanner(@"standard", NSMakeSize(1280, 800), rootDir),
+            InspectSessionToolbarBanner(@"narrow", NSMakeSize(520, 400), rootDir),
+        ];
+        NSDictionary *payload = @{@"graphics": graphics, @"security": security, @"banners": banners};
+        NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         fwrite(json.bytes, 1, json.length, stdout);
         fputc('\n', stdout);
         fflush(stdout);
@@ -254,10 +463,9 @@ def _find_derived_data() -> tuple[Path, str] | None:
     env_dd = os.environ.get("VAG_TEST_DERIVED_DATA", "").strip()
     candidates = [Path(env_dd)] if env_dd else [SOURCE / "Build/App"]
     arch = platform.machine()
-    src_mtime = max(
-        (APP_SRC / "VIMMachineSettings.m").stat().st_mtime,
-        CATALOG.stat().st_mtime,
-    )
+    settings_src_mtime = (APP_SRC / "VIMMachineSettings.m").stat().st_mtime
+    session_src_mtime = (APP_SRC / "VIMSession.m").stat().st_mtime
+    catalog_src_mtime = CATALOG.stat().st_mtime
     for dd in candidates:
         if not dd.is_dir():
             continue
@@ -271,10 +479,15 @@ def _find_derived_data() -> tuple[Path, str] | None:
             )
             app_dir = dd / "Build/Products" / config / "Virtual Aero Glass.app"
             settings_obj = obj_dir / "VIMMachineSettings.o"
+            session_obj = obj_dir / "VIMSession.o"
             en_strings = app_dir / "Contents/Resources/en.lproj/Localizable.strings"
-            if not (settings_obj.is_file() and en_strings.is_file()):
+            if not (settings_obj.is_file() and session_obj.is_file() and en_strings.is_file()):
                 continue
-            if min(settings_obj.stat().st_mtime, en_strings.stat().st_mtime) < src_mtime:
+            if (
+                settings_obj.stat().st_mtime < settings_src_mtime
+                or session_obj.stat().st_mtime < session_src_mtime
+                or en_strings.stat().st_mtime < catalog_src_mtime
+            ):
                 continue
             return dd, config
     return None
@@ -430,21 +643,39 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
                     text=True,
                     env=env,
                 )
-                by_guest = {item["guest"]: item for item in json.loads(proc.stdout)}
+                payload = json.loads(proc.stdout)
+                by_name = {item["name"]: item for item in payload["graphics"]}
+                by_guest = {
+                    "win11": by_name["Test-win11"],
+                    "win10": by_name["Test-win10"],
+                    "win7": by_name["Test-win7"],
+                    "vista": by_name["Test-vista"],
+                    "winxp": by_name["Test-winxp"],
+                    "mojave": by_name["Test-mojave"],
+                }
+                sec_by_label = {item["label"]: item for item in payload["security"]}
 
                 expected_section_display = "显示" if lang == "zh-Hans" else "Display"
                 expected_section_3d = "3D图形" if lang == "zh-Hans" else "3D Graphics"
-                expected_3d_captions = (
+                expected_3d_captions_legacy = (
                     ["DirectX后端：", "显存："] if lang == "zh-Hans" else ["DirectX Backend:", "Video Memory:"]
+                )
+                expected_3d_captions_win11_x64 = (
+                    ["DirectX后端：", "显存：", "驱动模式："]
+                    if lang == "zh-Hans"
+                    else ["DirectX Backend:", "Video Memory:", "Driver Mode:"]
                 )
                 expected_xp_footer = (
                     "显示更改即时生效。" if lang == "zh-Hans" else "Display changes apply immediately."
                 )
 
-                # Vista, Win7, Win11 get 2 aligned grids (Display + 3D Graphics) with only
-                # actionable 3D controls (DirectX Backend + Video Memory) and zero clipping/truncation.
-                for guest in ("win11", "win7", "vista"):
+                # Vista, Win7, Win10, Win11 get 2 aligned grids (Display + 3D Graphics) with zero clipping/truncation;
+                # ONLY 64-bit Windows 11 (>= 22000) exposes Driver Mode while Win10/Win7/Vista omit it.
+                for guest in ("win11", "win10", "win7", "vista"):
                     info = by_guest[guest]
+                    expected_3d_captions = (
+                        expected_3d_captions_win11_x64 if guest == "win11" else expected_3d_captions_legacy
+                    )
                     self.assertAlmostEqual(info["windowWidth"], 720.0, places=1)
                     self.assertEqual(len(info["gridCaptionWidths"]), 2, f"{guest}/{lang}: expected 2 grids")
                     self.assertEqual(
@@ -455,7 +686,7 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
                     self.assertEqual(
                         info["gridRowCaptions"][1],
                         expected_3d_captions,
-                        f"{guest}/{lang}: 3D Graphics must contain only DirectX Backend and Video Memory rows",
+                        f"{guest}/{lang}: unexpected 3D Graphics rows",
                     )
                     self.assertIn(expected_section_display, info["texts"])
                     self.assertIn(expected_section_3d, info["texts"])
@@ -496,6 +727,62 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
                     [],
                     f"mojave/{lang}: unexpected truncation/clipping issues: {mojave['layoutIssues']}",
                 )
+
+                # Win11 Driver Mode inline captions across signed, custom, and stopped pending-switch states
+                expected_signed_hint = (
+                    "无桌面水印，支持UEFI安全启动与硬件3D加速。"
+                    if lang == "zh-Hans"
+                    else "No watermark. Supports UEFI Secure Boot and hardware 3D."
+                )
+                expected_custom_hint = (
+                    "重度DirectX 11游戏性能更高；显示测试模式水印且关闭安全启动。"
+                    if lang == "zh-Hans"
+                    else "Faster heavy DirectX 11 games. Shows a Test Mode watermark; Secure Boot is off."
+                )
+                expected_pending_hint = (
+                    "请启动Windows并运行客户机工具中的Setup.exe以完成切换。"
+                    if lang == "zh-Hans"
+                    else "Start Windows and run Setup.exe from Guest Tools to finish switching."
+                )
+                self.assertIn(expected_signed_hint, by_name["Test-win11"]["texts"])
+                self.assertIn(expected_custom_hint, by_name["Test-win11-custom"]["texts"])
+                self.assertEqual(by_name["Test-win11-custom"]["layoutIssues"], [])
+                self.assertIn(expected_pending_hint, by_name["Test-win11-pending"]["texts"])
+                self.assertEqual(by_name["Test-win11-pending"]["layoutIssues"], [])
+
+                # Security pane Secure Boot checkbox gating & actionable hints
+                self.assertTrue(sec_by_label["win11-fresh"]["hasSBCheckbox"])
+                self.assertTrue(sec_by_label["win11-fresh"]["sbEnabled"])
+                self.assertTrue(sec_by_label["win11-legacy-custom"]["hasSBCheckbox"])
+                self.assertFalse(sec_by_label["win11-legacy-custom"]["sbEnabled"])
+                expected_sb_requires = (
+                    "请先启动Windows并通过客户机工具安装标准（微软签名）驱动，再启用安全启动。"
+                    if lang == "zh-Hans"
+                    else "Start Windows and install Standard (Microsoft-Signed) drivers from Guest Tools before enabling Secure Boot."
+                )
+                self.assertIn(expected_sb_requires, sec_by_label["win11-legacy-custom"]["texts"])
+                self.assertTrue(sec_by_label["win11-verified-signed"]["hasSBCheckbox"])
+                self.assertTrue(sec_by_label["win11-verified-signed"]["sbEnabled"])
+                self.assertFalse(sec_by_label["win10-uefi"]["hasSBCheckbox"])
+
+                # Session toolbar notification banner (zero contentView/contentLayoutRect resize!)
+                expected_notice_title = "更新客户机工具" if lang == "zh-Hans" else "Update Guest Tools"
+                for b in payload["banners"]:
+                    self.assertNotIn("GuestNotice", b["baseIDs"])
+                    self.assertIn("GuestPause", b["baseIDs"])
+                    self.assertIn("GuestNotice", b["shownIDs"])
+                    self.assertLess(b["shownIDs"].index("GuestNotice"), b["shownIDs"].index("GuestPause"))
+                    self.assertNotIn("GuestNotice", b["afterIDs"])
+                    self.assertEqual(b["baseAccessories"], 0)
+                    self.assertEqual(b["shownAccessories"], 0)
+                    self.assertEqual(b["noticeTitle"], expected_notice_title)
+                    self.assertTrue(b["contentStableOnShow"], f"{b['label']}/{lang}: contentView resized on banner show")
+                    self.assertTrue(b["layoutStableOnShow"], f"{b['label']}/{lang}: contentLayoutRect resized on banner show")
+                    self.assertTrue(b["contentStableOnPopover"], f"{b['label']}/{lang}: contentView resized on popover")
+                    self.assertTrue(b["layoutStableOnPopover"], f"{b['label']}/{lang}: contentLayoutRect resized on popover")
+                    self.assertTrue(b["contentStableOnDismiss"], f"{b['label']}/{lang}: contentView resized on dismiss")
+                    self.assertTrue(b["layoutStableOnDismiss"], f"{b['label']}/{lang}: contentLayoutRect resized on dismiss")
+                    self.assertFalse(b["popoverAfterDismiss"])
 
 
 if __name__ == "__main__":

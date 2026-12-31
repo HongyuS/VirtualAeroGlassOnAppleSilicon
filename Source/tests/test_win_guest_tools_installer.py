@@ -846,7 +846,7 @@ int main(int argc, char** argv) {
 
     def test_vag_agent_express_telemetry_aero_and_finalize_contracts(self) -> None:
         src = AGENT_CPP.read_text(encoding='ascii')
-        self.assertIn('static constexpr const char* kAgentVersion = "2.2";', src)
+        self.assertIn('static constexpr const char* kAgentVersion = "2.3";', src)
 
         # CLI helper dispatch modes (must run before single-instance mutex in wWinMain).
         for flag in (
@@ -856,6 +856,8 @@ int main(int argc, char** argv) {
             'L"--check-oobe-ready"',
             'L"--launch-interactive-agent"',
             'L"--finalize-express"',
+            'L"--switch-driver-track"',
+            'L"--apply-driver-track-switch"',
         ):
             self.assertIn(flag, src, f'Missing CLI mode {flag} in vag_agent.cpp')
 
@@ -1350,6 +1352,738 @@ int main(int argc, char** argv) {
         for key in ('vulkan_headers', 'vulkan_loader'):
             self.assertIn(key, manifest)
             self.assertEqual(len(manifest[key]['commit']), 40)
+
+    def test_signed_track_d3d9_umd_registration_contracts(self) -> None:
+        agent_txt = AGENT_CPP.read_text(encoding='ascii')
+        setup_txt = SETUP_CPP.read_text(encoding='utf-8')
+        bat_txt = INSTALL_BAT.read_text(encoding='ascii')
+
+        # 1. vag_agent.cpp stages isolated vag_d3d9_umd{,_x86}.dll under ProgramW6432\Virtual Aero Glass\umd,
+        #    patches slot 0 ("<>") of UserModeDriverName / UserModeDriverNameWow on signed WHCP class keys,
+        #    refreshes DXGADAPTER dynamically via setupapi.dll (no static setupapi.lib link), and self-heals at boot.
+        self.assertNotIn('setupapi.lib', agent_txt.lower())
+        self.assertNotIn('cfgmgr32.lib', agent_txt.lower())
+        for token in (
+            'StageSignedTrackD3D9UmdFilesFromRootCli',
+            'EnsureSignedTrackD3D9UmdRegistered',
+            'RestartStartedVirtioGpuAdaptersDynamicCli',
+            'L"\\\\vag_d3d9_umd.dll"',
+            'L"\\\\vag_d3d9_umd_x86.dll"',
+            'L"UserModeDriverName"',
+            'L"UserModeDriverNameWow"',
+            'curSlot0 == L"<>"',
+            'DIF_PROPERTYCHANGE',
+            'DICS_PROPCHANGE',
+            '"SetupDiCallClassInstaller"',
+            '"SetupDiSetClassInstallParamsW"',
+            '"SetupDiGetDeviceInstallParamsW"',
+        ):
+            self.assertIn(token, agent_txt, f'vag_agent.cpp missing signed-track D3D9 UMD token: {token}')
+
+        dpi_start = agent_txt.index('VOID WINAPI DpiServiceMain(')
+        dpi_end = agent_txt.index('\n}\n', dpi_start)
+        dpi_body = agent_txt[dpi_start:dpi_end]
+        self.assertIn('EnsureSignedTrackD3D9UmdRegistered', dpi_body)
+        # Early-boot DpiServiceMain must NOT force a live DICS_PROPCHANGE adapter restart mid-boot.
+        self.assertIn('/*restartAdapterIfChanged=*/false', dpi_body)
+
+        svc_start = agent_txt.index('VOID WINAPI AgentServiceMain(')
+        svc_end = agent_txt.index('\n}\n', svc_start)
+        svc_body = agent_txt[svc_start:svc_end]
+        self.assertIn('EnsureSignedTrackD3D9UmdRegistered', svc_body)
+        self.assertIn('/*restartAdapterIfChanged=*/false', svc_body)
+
+        # 2. Both InstallTools.bat and Setup.exe also refresh staged umd\vag_d3d9_umd{,_x86}.dll during Step 5.
+        self.assertIn(':stage_signed_d3d9_umd', bat_txt)
+        self.assertIn(r'vag_d3d9_umd.dll', bat_txt)
+        self.assertIn(r'vag_d3d9_umd_x86.dll', bat_txt)
+        self.assertIn('L"\\\\vag_d3d9_umd.dll"', setup_txt)
+        self.assertIn('L"\\\\vag_d3d9_umd_x86.dll"', setup_txt)
+
+    def test_signed_track_win11_cutoff_trusted_publisher_and_version_contracts(self) -> None:
+        import json
+
+        agent_txt = AGENT_CPP.read_text(encoding='ascii')
+        setup_txt = SETUP_CPP.read_text(encoding='utf-8')
+        bat_txt = INSTALL_BAT.read_text(encoding='ascii')
+        post_txt = (SOURCE / 'tools' / 'ExpressInstall' / 'post-install.cmd').read_text(encoding='ascii')
+        setup_rc = (SOURCE / 'tools' / 'WinGuestTools' / 'Setup' / 'setup.rc').read_text(encoding='ascii')
+        setup_manifest = (SOURCE / 'tools' / 'WinGuestTools' / 'Setup' / 'setup.manifest').read_text(encoding='utf-8')
+        pkg_runtime = (SOURCE / 'scripts' / 'package-vag-runtime.py').read_text(encoding='utf-8')
+        upstream = json.loads((SOURCE / 'vendor' / 'upstream-sources.json').read_text(encoding='utf-8'))
+
+        # 1. Signed track strictly requires Windows 11 x64 (build 22000+), never Windows 10 (16299).
+        self.assertEqual(upstream['viogpu3d_signed_x64']['min_windows_build'], 22000)
+        self.assertEqual(upstream['viofs_signed_x64']['min_windows_build'], 22000)
+        for name, txt in (
+            ('vag_agent.cpp', agent_txt),
+            ('setup.cpp', setup_txt),
+            ('InstallTools.bat', bat_txt),
+            ('post-install.cmd', post_txt),
+        ):
+            self.assertNotIn('16299', txt, f'Stale Win10 16299 signed-track cutoff still present in {name}')
+            self.assertIn('22000', txt, f'Missing Win11 22000 signed-track cutoff in {name}')
+
+        # 2. LocalMachine\TrustedPublisher must be opened WITHOUT CERT_STORE_OPEN_EXISTING_FLAG so
+        #    signed -> custom switching works on a fresh Windows 11 install.
+        self.assertNotIn('CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG', agent_txt)
+        imp_start = agent_txt.index('ImportCertDirIntoLocalMachineStoreCli(')
+        imp_end = agent_txt.index('\n}\n', imp_start)
+        self.assertNotIn('| CERT_STORE_OPEN_EXISTING_FLAG', agent_txt[imp_start:imp_end])
+
+        # 3. InstallTools.bat evaluates CAN_USE_TRACK_SWITCHER before setting SKIP_DRIVER.
+        self.assertLess(
+            bat_txt.index('set "CAN_USE_TRACK_SWITCHER=0"'),
+            bat_txt.index('set "SKIP_DRIVER=%NODRIVER%"'),
+        )
+
+        # 4. Version alignment (2.3.0.0 / 2.3), SysWOW64 cleanup, CDROM priority, bundle licenses.
+        self.assertIn('FILEVERSION 2,3,0,0', setup_rc)
+        self.assertIn('VALUE "FileVersion", "2.3.0.0"', setup_rc)
+        self.assertIn('VALUE "ProductVersion", "2.3"', setup_rc)
+        self.assertIn('version="2.3.0.0"', setup_manifest)
+        self.assertIn('L"VAGGuestAgent/2.3"', agent_txt)
+        self.assertIn(r'SysWOW64\\virtio_icd_x86.json', agent_txt)
+        self.assertIn('{ DRIVE_CDROM, DRIVE_REMOVABLE, DRIVE_FIXED }', agent_txt)
+        for lic in ('viogpu-wddm-LICENSE.txt', 'virtio-win-LICENSE.txt', 'Mesa-LICENSE.txt'):
+            self.assertIn(lic, pkg_runtime)
+
+    def test_track_switch_and_smbios_cpp_unit_suite(self) -> None:
+        """Compile & execute host C++ tests for EvaluateVirtioGpuTrackSwitch, EvaluateVirtioFsTrackSwitch,
+        and ParseSmbiosOemStringValue (specifically covering zero-string SMBIOS tables preceding Type 11)."""
+        cxx = shutil.which('clang++') or shutil.which('g++') or shutil.which('c++')
+        if not cxx:
+            self.skipTest('No host C++ compiler available')
+
+        harness_src = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+#include "driver_verify_logic.h"
+
+using namespace vag_driver_verify;
+
+static void appendSmbiosStruct(std::vector<uint8_t>& out, uint8_t type, uint8_t formattedLen,
+                               const std::vector<std::string>& strings) {
+    assert(formattedLen >= 4);
+    out.push_back(type);
+    out.push_back(formattedLen);
+    out.push_back(0x01); // handle lo
+    out.push_back(0x00); // handle hi
+    for (uint8_t i = 4; i < formattedLen; ++i) out.push_back(0x00);
+    if (strings.empty()) {
+        // Per SMBIOS spec section 6.1.3: 0 strings -> two NUL bytes (\0\0).
+        out.push_back(0x00);
+        out.push_back(0x00);
+    } else {
+        for (const auto& s : strings) {
+            out.insert(out.end(), s.begin(), s.end());
+            out.push_back(0x00);
+        }
+        out.push_back(0x00);
+    }
+}
+
+int main() {
+    // 1. Custom -> Signed false-pass regression guard: 58233 >= 58000 MUST NOT pass!
+    VirtioGpuDeviceInfo gpu{};
+    gpu.service = L"VioGpu3D";
+    gpu.infPath = L"oem9.inf";
+    gpu.infSection = L"VioGpu3D_Inst";
+    gpu.driverVersion = L"100.6.101.58233";
+    gpu.hasStatus = true;
+    gpu.problemNumber = 0;
+
+    QuadVersion signedTarget = ParseQuadVersion(L"100.6.101.58000");
+    // Still custom track -> TrackMismatch
+    auto r1 = EvaluateVirtioGpuTrackSwitch(gpu, signedTarget, L"signed", L"custom", /*testSigningActive=*/true);
+    assert(r1.verdict == BindingVerdict::TrackMismatch);
+    // Even if track misreported as signed, version 58233 != 58000 -> VersionMismatch
+    auto r2 = EvaluateVirtioGpuTrackSwitch(gpu, signedTarget, L"signed", L"signed", /*testSigningActive=*/true);
+    assert(r2.verdict == BindingVerdict::VersionMismatch);
+    // Exact signed track + exact 58000 -> Ok
+    gpu.driverVersion = L"100.6.101.58000";
+    auto r3 = EvaluateVirtioGpuTrackSwitch(gpu, signedTarget, L"signed", L"signed", /*testSigningActive=*/true);
+    assert(r3.verdict == BindingVerdict::Ok);
+    // Code 52 on signed track -> NEVER tolerated (UnsignedDriverInTestMode)
+    gpu.problemNumber = kCmProbUnsignedDriver;
+    auto r4 = EvaluateVirtioGpuTrackSwitch(gpu, signedTarget, L"signed", L"signed", /*testSigningActive=*/true);
+    assert(r4.verdict == BindingVerdict::UnsignedDriverInTestMode);
+
+    // 2. VioFS track switch verification
+    VirtioFsDeviceInfo vfs{};
+    vfs.service = L"VirtioFsDrv";
+    vfs.driverVersion = L"100.103.104.30200";
+    vfs.track = L"signed";
+    vfs.hasStatus = true;
+    vfs.problemNumber = 0;
+    QuadVersion vfsSignedTarget = ParseQuadVersion(L"100.103.104.30200");
+    QuadVersion vfsCustomTarget = ParseQuadVersion(L"100.6.101.58233");
+    assert(EvaluateVirtioFsTrackSwitch(vfs, vfsSignedTarget, L"signed", true).verdict == BindingVerdict::Ok);
+    assert(EvaluateVirtioFsTrackSwitch(vfs, vfsCustomTarget, L"custom", false).verdict == BindingVerdict::TrackMismatch);
+    vfs.track = L"custom";
+    vfs.driverVersion = L"100.6.101.58233";
+    vfs.problemNumber = kCmProbUnsignedDriver;
+    assert(EvaluateVirtioFsTrackSwitch(vfs, vfsCustomTarget, L"custom", /*testSigningActive=*/false).verdict == BindingVerdict::NeedsReboot);
+    assert(EvaluateVirtioFsTrackSwitch(vfs, vfsCustomTarget, L"custom", /*testSigningActive=*/true).verdict == BindingVerdict::UnsignedDriverInTestMode);
+
+    // 3. SMBIOS RSMB parser: stringless Type 16 & Type 32 tables preceding Type 11 MUST NOT desync!
+    std::vector<uint8_t> smbiosBody;
+    appendSmbiosStruct(smbiosBody, 16, 15, {});                     // Type 16 Physical Memory Array (0 strings -> \0\0)
+    appendSmbiosStruct(smbiosBody, 19, 15, {});                     // Type 19 Memory Array Mapped Addr (0 strings -> \0\0)
+    appendSmbiosStruct(smbiosBody, 1, 8, {"QEMU", "Standard PC"});  // Type 1 with strings
+    appendSmbiosStruct(smbiosBody, 32, 11, {});                     // Type 32 System Boot Info (0 strings -> \0\0)
+    appendSmbiosStruct(smbiosBody, 11, 5, {"VAG_DPI=144", "VAG_DRIVER_TRACK=custom"});
+    appendSmbiosStruct(smbiosBody, 127, 4, {});                     // End-of-table
+
+    std::vector<uint8_t> rsmb(8, 0);
+    uint32_t bodyLen = static_cast<uint32_t>(smbiosBody.size());
+    std::memcpy(rsmb.data() + 4, &bodyLen, sizeof(bodyLen));
+    rsmb.insert(rsmb.end(), smbiosBody.begin(), smbiosBody.end());
+
+    std::string val;
+    assert(ParseSmbiosOemStringValue(rsmb.data(), rsmb.size(), "VAG_DRIVER_TRACK=", val));
+    assert(val == "custom");
+    assert(ParseSmbiosOemStringValue(rsmb.data(), rsmb.size(), "VAG_DPI=", val));
+    assert(val == "144");
+    assert(!ParseSmbiosOemStringValue(rsmb.data(), rsmb.size(), "VAG_NONEXISTENT=", val));
+
+    std::cout << "TRACK_SWITCH_AND_SMBIOS_OK\n";
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            src_path = Path(td) / 'test_track_smbios.cpp'
+            bin_path = Path(td) / 'test_track_smbios'
+            src_path.write_text(harness_src, encoding='utf-8')
+            comp = subprocess.run(
+                [cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                 f'-I{SETUP_CPP.parent}', str(src_path), '-o', str(bin_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(comp.returncode, 0, f'C++ compile failed:\n{comp.stderr}')
+            run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, f'C++ test failed:\n{run.stdout}\n{run.stderr}')
+            self.assertIn('TRACK_SWITCH_AND_SMBIOS_OK', run.stdout)
+
+    def test_whcp_catalog_crypto_validation_and_iso_builder_guards(self) -> None:
+        """Verify hardened WHCP catalog validation (positive + tampered/spoofed negative),
+        schema v2 metadata, INF version check, and signed package pairing."""
+        import importlib.util
+        import sys
+
+        scripts_dir = SOURCE / 'scripts'
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+
+        import win7_cert_validation as cv
+
+        iso_builder_path = scripts_dir / 'build-win7-guest-tools-iso.py'
+        spec = importlib.util.spec_from_file_location('vag_iso_builder_test', iso_builder_path)
+        assert spec and spec.loader
+        iso_mod = importlib.util.module_from_spec(spec)
+        sys.modules['vag_iso_builder_test'] = iso_mod
+        spec.loader.exec_module(iso_mod)
+
+        # 1. Schema v2 metadata strictly emits min_windows_build == 22000.
+        meta = iso_mod.build_guest_tools_version_metadata({
+            'DriverPackage': 'pkg58233',
+            'DriverVer': '12/24/2026,8.17.1.58233',
+            'AgentVersion': '2.3',
+            'RootCertCount': '123',
+            'RootCertBundleVersion': 'abc123',
+            'DriverVerSignedX64': '11/17/2026,100.6.101.58000',
+            'DriverVerVioFsSignedX64': '07/22/2026,100.103.104.30200',
+        })
+        self.assertEqual(meta['schema_version'], 2)
+        self.assertEqual(meta['tracks']['signed']['min_windows_build'], 22000)
+        self.assertEqual(meta['tracks']['signed']['min_nt_version'], '10.0.22000')
+        self.assertEqual(meta['tracks']['signed']['drivers']['modern_x64'], '100.6.101.58000')
+        self.assertEqual(meta['tracks']['signed']['viofs']['modern_x64'], '100.103.104.30200')
+
+        # 2. Real WHCP catalog validation (positive + tampered payload negative + spoofed CA negative).
+        signed_root = SOURCE / 'Build' / 'Signed-Drivers'
+        gpu_cat = signed_root / 'wddm-signed-x64' / 'viogpu3d.cat'
+        vfs_cat = signed_root / 'viofs-signed-x64' / 'viofs.cat'
+        if gpu_cat.is_file() and vfs_cat.is_file():
+            for cat in (gpu_cat, vfs_cat):
+                res = cv.validate_microsoft_whcp_catalog_file(cat)
+                self.assertEqual(res.mode, 'whcp')
+                self.assertEqual(res.catalog_digest_alg, 'sha256')
+
+            # Tamper a single byte inside the CTL payload of viogpu3d.cat -> MUST FAIL.
+            with tempfile.TemporaryDirectory() as td:
+                tampered = bytearray(gpu_cat.read_bytes())
+                marker = 'v\x00i\x00o\x00g\x00p\x00u\x003\x00d\x00.\x00s\x00y\x00s\x00'.encode('latin1')
+                pos = tampered.find(marker)
+                self.assertGreater(pos, 0)
+                tampered[pos] ^= 0x01
+                tampered_cat = Path(td) / 'tampered.cat'
+                tampered_cat.write_bytes(bytes(tampered))
+                with self.assertRaises(cv.CertValidationError):
+                    cv.validate_microsoft_whcp_catalog_file(tampered_cat)
+
+                # Verify verify_and_stage_signed_whcp_package rejects INF version drift and extra files.
+                pkg_copy = Path(td) / 'pkg'
+                shutil.copytree(signed_root / 'viofs-signed-x64', pkg_copy)
+                vfs_spec = iso_mod.load_pinned_signed_package_spec(SOURCE, 'viofs_signed_x64')
+                bad_ver_spec = dict(vfs_spec, version='100.103.104.99999')
+                with self.assertRaises(ValueError):
+                    iso_mod.verify_and_stage_signed_whcp_package(
+                        pkg_copy, Path(td) / 'out_badver', bad_ver_spec, 'viofs.cat', 'viofs.inf', 'test-vfs'
+                    )
+                (pkg_copy / 'unpinned.txt').write_text('x', encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    iso_mod.verify_and_stage_signed_whcp_package(
+                        pkg_copy, Path(td) / 'out_extra', vfs_spec, 'viofs.cat', 'viofs.inf', 'test-vfs'
+                    )
+
+        # 3. Spoofed intermediate CA claiming CN=Microsoft Windows Third Party Component CA MUST FAIL.
+        openssl = shutil.which('openssl')
+        if openssl:
+            with tempfile.TemporaryDirectory() as td:
+                tdp = Path(td)
+                ca_cfg = tdp / 'ca.cnf'
+                ca_cfg.write_text(
+                    '[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n'
+                    '[dn]\nC=US\nO=Microsoft Corporation\nCN=Microsoft Windows Third Party Component CA 2099\n'
+                    '[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n'
+                    'subjectKeyIdentifier=hash\n',
+                    encoding='ascii',
+                )
+                leaf_cfg = tdp / 'leaf.cnf'
+                leaf_cfg.write_text(
+                    '[req]\ndistinguished_name=dn\nprompt=no\n'
+                    '[dn]\nC=US\nO=Microsoft Corporation\nCN=Microsoft Windows Hardware Compatibility Publisher\n'
+                    '[ext]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n'
+                    'extendedKeyUsage=1.3.6.1.5.5.7.3.3,1.3.6.1.4.1.311.10.3.5\n'
+                    'authorityKeyIdentifier=keyid:always\n',
+                    encoding='ascii',
+                )
+                subprocess.run([openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                                '-keyout', str(tdp / 'ca.key'), '-out', str(tdp / 'ca.pem'),
+                                '-days', '10', '-config', str(ca_cfg)],
+                               check=True, capture_output=True)
+                subprocess.run([openssl, 'req', '-new', '-newkey', 'rsa:2048', '-nodes',
+                                '-keyout', str(tdp / 'leaf.key'), '-out', str(tdp / 'leaf.csr'),
+                                '-config', str(leaf_cfg)],
+                               check=True, capture_output=True)
+                subprocess.run([openssl, 'x509', '-req', '-in', str(tdp / 'leaf.csr'),
+                                '-CA', str(tdp / 'ca.pem'), '-CAkey', str(tdp / 'ca.key'),
+                                '-CAcreateserial', '-out', str(tdp / 'leaf.pem'),
+                                '-days', '10', '-extfile', str(leaf_cfg), '-extensions', 'ext'],
+                               check=True, capture_output=True)
+                payload = tdp / 'payload.bin'
+                payload.write_bytes(b'fake-ctl-payload')
+                spoof_cat = tdp / 'spoof.cat'
+                subprocess.run([openssl, 'cms', '-sign', '-binary', '-nodetach', '-in', str(payload),
+                                '-signer', str(tdp / 'leaf.pem'), '-inkey', str(tdp / 'leaf.key'),
+                                '-certfile', str(tdp / 'ca.pem'), '-md', 'sha256',
+                                '-outform', 'DER', '-out', str(spoof_cat)],
+                               check=True, capture_output=True)
+                with self.assertRaises(cv.CertValidationError):
+                    cv.validate_microsoft_whcp_catalog_file(spoof_cat)
+
+    def test_virtiofs_proactive_whql_zero_copy_probe_and_read_fallback_contracts(self) -> None:
+        """Upstream WHQL viofs.sys (100.103.104.30200) lacks VirtFsEvtIoInCallerContext
+        pre-locking on IOCTL_VIRTFS_FUSE_REQUEST_READ and rejects IOCTL_VIRTFS_FUSE_REQUEST_WRITE
+        with STATUS_INVALID_DEVICE_REQUEST. Verify virtiofs.cpp probes proactively at device open
+        and routes both reads and writes to standard METHOD_OUT_DIRECT IOCTL_VIRTFS_FUSE_REQUEST."""
+        patch_path = SOURCE / 'vendor' / 'patches' / 'kvm-guest-drivers-viofs-win7.patch'
+        patch_raw = patch_path.read_bytes()
+        self.assertTrue(all(b < 128 for b in patch_raw), 'viofs patch must stay 100% pure ASCII')
+        patch_txt = patch_raw.decode('ascii')
+
+        for token in (
+            'struct ThreadIoBuffer',
+            'GetThreadIoBuffer(',
+            'std::atomic<bool> ZeroCopyReadUnsupported{false};',
+            'std::atomic<bool> ZeroCopyWriteUnsupported{false};',
+            'VOID VIRTFS::ProbeZeroCopyIoctlSupport()',
+            'ERROR_INSUFFICIENT_BUFFER',
+            'ERROR_INVALID_PARAMETER',
+            'ZeroCopyReadUnsupported.store(!supported, std::memory_order_release);',
+            'ZeroCopyWriteUnsupported.store(!supported, std::memory_order_release);',
+            'bool usedLegacyRead = VirtFs->ZeroCopyReadUnsupported.load(std::memory_order_acquire);',
+            'memcpy(Buf, legacyReadOut->buf, OutSize);',
+        ):
+            self.assertIn(token, patch_txt, f'Missing WHQL viofs fallback contract token: {token}')
+
+        # Verify ConnectDeviceAndInitLocked invokes ProbeZeroCopyIoctlSupport BEFORE SubmitInitRequest.
+        conn_start = patch_txt.index('+DWORD VIRTFS::ConnectDeviceAndInitLocked()')
+        conn_end = patch_txt.index('+DWORD VIRTFS::ConnectDeviceAndInit()', conn_start)
+        conn_body = patch_txt[conn_start:conn_end]
+        probe_idx = conn_body.index('ProbeZeroCopyIoctlSupport();')
+        init_idx = conn_body.index('SubmitInitRequest();')
+        self.assertLess(
+            probe_idx,
+            init_idx,
+            'ProbeZeroCopyIoctlSupport() must run before SubmitInitRequest() at device open',
+        )
+
+        # Verify Read() fallback uses standard IOCTL_VIRTFS_FUSE_REQUEST and stays within
+        # upstream viofs.sys 1024-descriptor SG capacity (FUSE_MAX_IO_CHUNK = 1 MiB = 256 pages).
+        self.assertIn('+#define FUSE_MAX_IO_CHUNK              (1024 * 1024)', patch_txt)
+        read_start = patch_txt.index('+static NTSTATUS Read(FSP_FILE_SYSTEM *FileSystem,')
+        read_end = patch_txt.index('+static NTSTATUS Write(FSP_FILE_SYSTEM *FileSystem,', read_start)
+        read_body = patch_txt[read_start:read_end]
+        self.assertIn('IOCTL_VIRTFS_FUSE_REQUEST);', read_body)
+        self.assertIn('legacyReadOut->hdr.len = 0;', read_body)
+        self.assertIn('legacyReadOut->hdr.error = 0;', read_body)
+        self.assertIn('GetThreadIoBuffer(outBufSize)', read_body)
+
+    def test_signed_track_hybrid_vulkan_opengl_and_custom_blt_comlog_contracts(self) -> None:
+        """Verify Phase 5 Fix A2+A3 (hybrid Vulkan single-device dedup, arch-isolated
+        gl64/gl86 OpenGL + Microsoft-signed dxil.dll, clean signed->custom cleanup) and
+        Fix A5 (WDDM 2.x async Blt-present pacing + release VioGpuComLog gating)."""
+        agent_raw = AGENT_CPP.read_bytes()
+        self.assertTrue(all(b < 128 for b in agent_raw), 'vag_agent.cpp must stay 100% pure ASCII')
+        agent_txt = agent_raw.decode('ascii')
+
+        for token in (
+            'BuildHybridVulkanIcdJson',
+            'vag_vulkan_virtio.dll',
+            'vag_vulkan_virtio_x86.dll',
+            'vag_virtio_icd.json',
+            'vag_virtio_icd_x86.json',
+            '"api_version\\": \\"1.4.340\\"',
+            'VagOrigVulkanDriverName',
+            'RegDeleteValueW(hSub, L"VulkanDriverName")',
+            'SOFTWARE\\\\Khronos\\\\Vulkan\\\\Drivers',
+            'SOFTWARE\\\\WOW6432Node\\\\Khronos\\\\Vulkan\\\\Drivers',
+            'gl64\\\\vag_gallium_wgl.dll',
+            'gl86\\\\vag_gallium_wgl_x86.dll',
+            'gl64Dir + L"\\\\dxil.dll"',
+            'gl86Dir + L"\\\\dxil.dll"',
+            'OpenGLDriverName',
+            'OpenGLDriverNameWow',
+            'OpenGLVersion',
+            'OpenGLFlags',
+            'CleanupHybridSignedIcdRegistrationsForCustomTrackCli',
+        ):
+            self.assertIn(token, agent_txt, f'Missing hybrid Vulkan/OpenGL contract in vag_agent.cpp: {token}')
+
+        # Verify CleanupHybridSignedIcdRegistrationsForCustomTrackCli is invoked in the custom branch.
+        sw_start = agent_txt.index('int ExecuteDriverTrackSwitchCli(')
+        sw_body = agent_txt[sw_start:]
+        custom_start = sw_body.index('// Custom Test-Signed Track')
+        self.assertIn(
+            'CleanupHybridSignedIcdRegistrationsForCustomTrackCli(outLog);',
+            sw_body[custom_start:],
+            'Custom track switch must clean up prior signed-track hybrid Vulkan/OpenGL entries',
+        )
+
+        # Verify InstallTools.bat and Setup.cpp stage arch-isolated gl64/dxil.dll and gl86/dxil.dll.
+        bat_txt = INSTALL_BAT.read_text(encoding='ascii')
+        for tok in ('vag_vulkan_virtio.dll', 'vag_vulkan_virtio_x86.dll',
+                    'UMD_GL64_DIR', 'UMD_GL86_DIR', 'vag_gallium_wgl.dll', 'vag_gallium_wgl_x86.dll'):
+            self.assertIn(tok, bat_txt, f'InstallTools.bat missing hybrid staging token: {tok}')
+
+        setup_txt = SETUP_CPP.read_text(encoding='utf-8')
+        for tok in ('vag_vulkan_virtio.dll', 'vag_vulkan_virtio_x86.dll',
+                    'gl64Dir + L"\\\\vag_gallium_wgl.dll"', 'gl64Dir + L"\\\\dxil.dll"',
+                    'gl86Dir + L"\\\\vag_gallium_wgl_x86.dll"', 'gl86Dir + L"\\\\dxil.dll"'):
+            self.assertIn(tok, setup_txt, f'setup.cpp missing hybrid staging token: {tok}')
+
+        # Verify Fix A5 in mesa-triton-win7-ddi.patch and viogpu-wddm-win7-wddm11.patch.
+        mesa_patch = (SOURCE / 'vendor' / 'patches' / 'mesa-triton-win7-ddi.patch').read_text(encoding='utf-8', errors='replace')
+        self.assertIn('BOOL syncWait = (pD->pKMCmdBuf != NULL) ? !dst->IsPresentable : FALSE;', mesa_patch)
+
+        kmd_patch = (SOURCE / 'vendor' / 'patches' / 'viogpu-wddm-win7-wddm11.patch').read_text(encoding='utf-8', errors='replace')
+        self.assertIn('#if defined(VIOGPU_VISTA) || defined(VIOGPU_WIN7) || defined(VIOGPU_WIN8) || defined(VIOGPU_ENABLE_COMLOG)', kmd_patch)
+
+    def test_rebootless_gpu_hot_reload_logic_and_contracts(self) -> None:
+        """Verify VMPal-style move-aside + unconditional rollback + stale-DWM PID matching +
+        Win7 UxSms recovery + PendingFileRenameOperations binary REG_MULTI_SZ pair parsing."""
+        setup_txt = SETUP_CPP.read_text(encoding='utf-8')
+        for tok in (
+            'ShouldMoveAsideDisplayDriverFiles',
+            'MoveAsideLockedDisplayDriverFiles',
+            'FinalizeMovedDriverFiles',
+            'FindStaleProcessIds',
+            'QueryPendingDisplayDriverRenames',
+            'TryEnableDwmCompositionDynamic',
+            'SE_DEBUG_NAME',
+            'L"UxSms"',
+            'L"vgpusrv"',
+            'L".vag-old."',
+        ):
+            self.assertIn(tok, setup_txt, f'setup.cpp missing hot-reload token: {tok}')
+
+        # Ensure MOVEFILE_DELAY_UNTIL_REBOOT is ONLY invoked inside FinalizeMovedDriverFiles
+        # (never inside MoveAsideLockedDisplayDriverFiles before pnputil finishes!).
+        ma_start = setup_txt.index('MoveAsideLockedDisplayDriverFiles(bool is64)')
+        ma_end = setup_txt.index('bool RegisterGuestAgentService', ma_start)
+        self.assertNotIn(
+            'MOVEFILE_DELAY_UNTIL_REBOOT',
+            setup_txt[ma_start:ma_end],
+            'MoveAsideLockedDisplayDriverFiles must not schedule delete-on-reboot before pnputil succeeds',
+        )
+
+        bat_txt = INSTALL_BAT.read_text(encoding='ascii')
+        for tok in (
+            ':check_display_umd_upgrade',
+            ':move_aside_display_files',
+            ':finalize_moved_display_files',
+            ':recover_dwm_after_upgrade',
+            ':check_pending_driver_renames',
+            '.vag-old.',
+            'UxSms',
+        ):
+            self.assertIn(tok, bat_txt, f'InstallTools.bat missing hot-reload token: {tok}')
+
+        compiler = shutil.which('clang++') or shutil.which('c++')
+        if not compiler:
+            self.skipTest('No host C++ compiler available')
+
+        harness = r'''
+#include <cassert>
+#include <map>
+#include <string>
+#include <vector>
+#include "driver_verify_logic.h"
+
+using namespace vag_driver_verify;
+
+int main() {
+    // 1. ShouldMoveAsideDisplayDriverFiles gating
+    VirtioGpuDeviceInfo boundOld;
+    boundOld.service = L"VioGpu3D";
+    boundOld.infPath = L"oem11.inf";
+    boundOld.infSection = L"VioGpu3D_Inst";
+    boundOld.driverVersion = L"100.6.101.58224";
+
+    QuadVersion v58224 = ParseQuadVersion(L"100.6.101.58224");
+    QuadVersion v58233 = ParseQuadVersion(L"100.6.101.58233");
+    QuadVersion v58210 = ParseQuadVersion(L"100.6.101.58210");
+
+    // Upgrade on custom track -> move aside
+    assert(ShouldMoveAsideDisplayDriverFiles(&boundOld, v58233, false));
+    // Same version (idempotent reinstall -> pnputil rc=259) -> DO NOT move aside
+    assert(!ShouldMoveAsideDisplayDriverFiles(&boundOld, v58224, false));
+    // Older target -> DO NOT move aside
+    assert(!ShouldMoveAsideDisplayDriverFiles(&boundOld, v58210, false));
+    // Signed WHCP track (DIRID 13) -> NEVER move aside
+    assert(!ShouldMoveAsideDisplayDriverFiles(&boundOld, v58233, true));
+    // Unbound / fresh install -> DO NOT move aside
+    assert(!ShouldMoveAsideDisplayDriverFiles(nullptr, v58233, false));
+    VirtioGpuDeviceInfo vga = boundOld;
+    vga.service = L"BasicDisplay";
+    vga.infPath = L"basicdisplay.inf";
+    assert(!ShouldMoveAsideDisplayDriverFiles(&vga, v58233, false));
+
+    // 2. FinalizeMovedDriverFiles: happy upgrade (pnputil copied new file)
+    {
+        std::map<std::wstring, std::string> fs = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", "new58233"},
+            {L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.1", "old58224"},
+        };
+        std::vector<MovedDriverFile> plan = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.1"},
+        };
+        std::vector<std::wstring> restored, scheduled;
+        FinalizeMovedDriverFiles(
+            plan, true,
+            [&](const std::wstring& p) { return fs.count(p) > 0; },
+            [&](const std::wstring& s, const std::wstring& d) { fs[d] = fs[s]; fs.erase(s); return true; },
+            [&](const std::wstring& p) { scheduled.push_back(p); },
+            &restored, nullptr);
+        assert(restored.empty());
+        assert(scheduled.size() == 1 && scheduled[0] == L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.1");
+        assert(fs[L"C:\\Windows\\System32\\neptune_umd.dll"] == "new58233");
+    }
+
+    // 3. FinalizeMovedDriverFiles: pnputil rc=259 (succeeded=true, CopyFiles did NOT run -> orig missing!)
+    {
+        std::map<std::wstring, std::string> fs = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.2", "old58224"},
+        };
+        std::vector<MovedDriverFile> plan = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.2"},
+        };
+        std::vector<std::wstring> restored, scheduled;
+        FinalizeMovedDriverFiles(
+            plan, true,
+            [&](const std::wstring& p) { return fs.count(p) > 0; },
+            [&](const std::wstring& s, const std::wstring& d) { fs[d] = fs[s]; fs.erase(s); return true; },
+            [&](const std::wstring& p) { scheduled.push_back(p); },
+            &restored, nullptr);
+        assert(restored.size() == 1 && restored[0] == L"C:\\Windows\\System32\\neptune_umd.dll");
+        assert(scheduled.empty());
+        assert(fs[L"C:\\Windows\\System32\\neptune_umd.dll"] == "old58224");
+        assert(fs.count(L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.2") == 0);
+    }
+
+    // 4. FinalizeMovedDriverFiles: pnputil FAILED even after partial copy -> restore original!
+    {
+        std::map<std::wstring, std::string> fs = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", "partial"},
+            {L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.3", "old58224"},
+        };
+        std::vector<MovedDriverFile> plan = {
+            {L"C:\\Windows\\System32\\neptune_umd.dll", L"C:\\Windows\\System32\\neptune_umd.dll.vag-old.3"},
+        };
+        std::vector<std::wstring> restored, scheduled;
+        FinalizeMovedDriverFiles(
+            plan, false,
+            [&](const std::wstring& p) { return fs.count(p) > 0; },
+            [&](const std::wstring& s, const std::wstring& d) { fs[d] = fs[s]; fs.erase(s); return true; },
+            [&](const std::wstring& p) { scheduled.push_back(p); },
+            &restored, nullptr);
+        assert(restored.size() == 1);
+        assert(scheduled.empty());
+        assert(fs[L"C:\\Windows\\System32\\neptune_umd.dll"] == "old58224");
+    }
+
+    // 5. FindStaleProcessIds: only kill pre-pnputil PIDs, never freshly respawned dwm.exe
+    {
+        auto stale = FindStaleProcessIds({860u, 1200u}, {860u, 424u, 860u});
+        assert(stale.size() == 1 && stale[0] == 860u);
+        auto none = FindStaleProcessIds({860u}, {424u});
+        assert(none.empty());
+    }
+
+    // 6. FindPendingDriverRenames: handle embedded empty-dst delete entries BEFORE real renames!
+    {
+        std::vector<wchar_t> multiSz;
+        auto pushStr = [&](const std::wstring& s) {
+            multiSz.insert(multiSz.end(), s.begin(), s.end());
+            multiSz.push_back(L'\0');
+        };
+        // Pair 1: delete-on-reboot for our moved-aside file (empty dst!) -> MUST ignore & NOT stop parsing
+        pushStr(L"\\??\\C:\\Windows\\System32\\neptune_umd.dll.vag-old.123");
+        pushStr(L"");
+        // Pair 2: another delete-on-reboot for vgpusrv.exe (empty dst!) -> MUST ignore
+        pushStr(L"\\??\\C:\\Windows\\System32\\vgpusrv.exe.vag-old.123");
+        pushStr(L"");
+        // Pair 3: unrelated non-driver rename -> MUST ignore
+        pushStr(L"\\??\\C:\\Windows\\Temp\\foo.tmp");
+        pushStr(L"!\\??\\C:\\Windows\\System32\\unrelated.dll");
+        // Pair 4: real deferred neptune_umd.dll rename (duplicate) -> MUST detect once!
+        pushStr(L"\\??\\C:\\Windows\\System32\\SET5C78.tmp");
+        pushStr(L"!\\??\\C:\\Windows\\System32\\neptune_umd.dll");
+        pushStr(L"\\??\\C:\\Windows\\System32\\SET5C79.tmp");
+        pushStr(L"!\\??\\C:\\Windows\\system32\\NEPTUNE_UMD.DLL");
+        // Pair 5: real deferred viogpu3d.sys rename -> MUST detect!
+        pushStr(L"\\??\\C:\\Windows\\System32\\drivers\\SET1.tmp");
+        pushStr(L"!\\??\\C:\\Windows\\System32\\drivers\\viogpu3d.sys");
+        // Final REG_MULTI_SZ terminator
+        multiSz.push_back(L'\0');
+
+        auto hits = FindPendingDriverRenames(multiSz.data(), multiSz.size());
+        assert(hits.size() == 2);
+        assert(EqualsInsensitiveAscii(hits[0], L"C:\\Windows\\System32\\neptune_umd.dll"));
+        assert(EqualsInsensitiveAscii(hits[1], L"C:\\Windows\\System32\\drivers\\viogpu3d.sys"));
+    }
+
+    // 7. FindPendingDriverRenames: ONLY delete-on-reboot entries -> 0 hits!
+    {
+        std::vector<wchar_t> multiSz;
+        auto pushStr = [&](const std::wstring& s) {
+            multiSz.insert(multiSz.end(), s.begin(), s.end());
+            multiSz.push_back(L'\0');
+        };
+        pushStr(L"\\??\\C:\\Windows\\System32\\neptune_umd.dll.vag-old.999");
+        pushStr(L"");
+        pushStr(L"\\??\\C:\\Windows\\SysWOW64\\neptune_umd_x86.dll.vag-old.999");
+        pushStr(L"");
+        multiSz.push_back(L'\0');
+        auto hits = FindPendingDriverRenames(multiSz.data(), multiSz.size());
+        assert(hits.empty());
+    }
+
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='vag-hotreload-test-') as tmp:
+            src = Path(tmp) / 'test_hotreload.cpp'
+            exe = Path(tmp) / 'test_hotreload'
+            src.write_text(harness, encoding='utf-8')
+            subprocess.run(
+                [compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                 '-I', str(SETUP_DIR), str(src), '-o', str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True, timeout=15)
+
+    def test_custom_driver_minor_manifest_and_release_verifier_enforcement(self) -> None:
+        """Verify upstream-sources.json custom_driver_minor single source of truth and
+        verify-release-build.py fail-closed downgrade rejection on GuestToolsVersion.json."""
+        import importlib.util
+        import json
+
+        manifest = json.loads((SOURCE / 'vendor' / 'upstream-sources.json').read_text(encoding='utf-8'))
+        repo_minor = manifest.get('custom_driver_minor')
+        self.assertIsInstance(repo_minor, int)
+        self.assertNotIsInstance(repo_minor, bool)
+        self.assertGreaterEqual(repo_minor, 58235)
+        self.assertLessEqual(repo_minor, 65535)
+
+        spec = importlib.util.spec_from_file_location(
+            'verify_release_build_mod',
+            SOURCE / 'scripts' / 'verify-release-build.py',
+        )
+        assert spec and spec.loader
+        vmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vmod)
+
+        with tempfile.TemporaryDirectory(prefix='vag-minor-verify-') as td:
+            app = Path(td) / 'Virtual Aero Glass.app'
+            runtime = app / 'Contents/Resources/Runtime'
+            licenses = app / 'Contents/Resources/Licenses'
+            runtime.mkdir(parents=True)
+            licenses.mkdir(parents=True)
+            for lic in vmod.REQUIRED_DRIVER_LICENSES:
+                (licenses / lic).write_text('license\n', encoding='utf-8')
+
+            def write_vjson(custom_minor: int, modern_minor: int | None = None) -> None:
+                mod = custom_minor if modern_minor is None else modern_minor
+                (runtime / 'GuestToolsVersion.json').write_text(
+                    json.dumps({
+                        'schema_version': 2,
+                        'driver_version': f'8.17.1.{custom_minor}',
+                        'tracks': {
+                            'custom': {
+                                'drivers': {
+                                    'xp_x86': f'1.0.0.{custom_minor}',
+                                    'win7_x64': f'8.17.1.{custom_minor}',
+                                    'win8_x64': f'100.6.101.{custom_minor}',
+                                    'modern_x64': f'100.6.101.{mod}',
+                                },
+                                'viofs': {
+                                    'win7_x64': f'100.6.101.{custom_minor}',
+                                    'modern_x64': f'100.6.101.{custom_minor}',
+                                },
+                            },
+                            'signed': {
+                                'drivers': {'modern_x64': '100.6.101.58000'},
+                                'viofs': {'modern_x64': '100.103.104.30200'},
+                            },
+                        },
+                    }),
+                    encoding='utf-8',
+                )
+
+            # Matching repo_minor passes cleanly.
+            write_vjson(repo_minor)
+            vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Higher workflow_dispatch override (<= 65535) passes cleanly.
+            write_vjson(min(repo_minor + 1, 65535))
+            vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Any custom driver version below repo_minor MUST fail closed.
+            write_vjson(repo_minor - 1)
+            with self.assertRaisesRegex(RuntimeError, 'outside allowed range'):
+                vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Mixed downgrade (e.g. modern_x64 downgraded below repo_minor) MUST fail closed.
+            write_vjson(repo_minor, modern_minor=repo_minor - 1)
+            with self.assertRaisesRegex(RuntimeError, 'modern_x64'):
+                vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
 
 
 if __name__ == '__main__':

@@ -561,6 +561,15 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     if(lstat(self.tpmStateFileURL.fileSystemRepresentation,&st)!=0)return NO;
     return S_ISREG(st.st_mode)&&st.st_size>0;
 }
+- (BOOL)supportsSignedDriverTrack {
+    return self.windowsGuest&&VIMWindowsSupportsSignedDriverTrack(self.guest,self.editableConfiguration);
+}
+- (NSString *)windowsDriverTrack {
+    return VIMWindowsEffectiveDriverTrack(self.guest,self.editableConfiguration);
+}
+- (BOOL)secureBootEnabled {
+    return self.windowsGuest&&VIMWindowsSecureBootEnabled(self.guest,self.editableConfiguration);
+}
 - (BOOL)relativeMouseRawInputEnabled {
     id value=self.editableConfiguration[@"RelativeMouseRawInput"];
     return [value isKindOfClass:NSNumber.class]?[value boolValue]:YES;
@@ -2030,7 +2039,8 @@ static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable ol
     NSMutableDictionary *seed=[NSMutableDictionary new];
     for(NSString *k in @[@"GuestArch",@"GuestVersion",@"GuestBuild",@"MachineChipset",@"StorageBus",
                          @"NetworkAdapter",@"AudioDevice",@"WindowsGPU",@"FirmwareSource",
-                         @"WindowsVRAMMiB",@"SharedFolderBackend",@"TPMEnabled"]) {
+                         @"WindowsVRAMMiB",@"SharedFolderBackend",@"TPMEnabled",
+                         @"WindowsDriverTrack",@"SecureBootEnabled"]) {
         if(options[k])seed[k]=options[k];
     }
     VIMWindowsCapabilities defaultCaps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
@@ -2086,6 +2096,8 @@ static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable ol
         @"DiskGiB":@(diskGiB),
         @"FirmwareSource":VIMWindowsFirmwareSource(guest,seed),
         @"TPMEnabled":@(VIMWindowsTPMEnabled(guest,seed)),
+        @"WindowsDriverTrack":VIMWindowsEffectiveDriverTrack(guest,seed),
+        @"SecureBootEnabled":@(VIMWindowsSecureBootEnabled(guest,seed)),
         @"InstallState":@"installed",
         @"DisplayMode":defaultRetina?@"space":@"scaled",
         @"RetinaEnabled":@(defaultRetina),

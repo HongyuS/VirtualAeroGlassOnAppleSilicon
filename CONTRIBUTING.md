@@ -89,3 +89,12 @@ on the native EL1 fast path.
 
 Signed-off-by: Your Name <your.email@example.com>
 ```
+
+## Windows Driver Versioning
+
+Custom Windows guest driver minor versions are pinned in a single
+top-level `"custom_driver_minor"` field in
+`Source/vendor/upstream-sources.json` (shared by local builds, PR CI,
+and release CI). Bump `"custom_driver_minor"` by `+1` only when Windows
+guest driver sources or patches change, and never lower it below a
+published release.

@@ -125,6 +125,13 @@ bool engine_map_direct(EngineHandle *engine, uint64_t gpa, void *host, uint64_t 
 bool engine_remap_direct(EngineHandle *engine, uint64_t gpa, void *host, uint64_t bytes);
 // Takes it out again, while no guest code is running on the vCPU.
 void engine_unmap_direct(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
+// 4 KiB-granule PCI BAR4 (virtio-gpu hostmem) window + blob remapping onto 16 KiB Stage-2 IPAs.
+// When background_host is non-NULL, Stage-2 maps it at [gpa, gpa + bytes) so non-blob BAR4 accesses
+// (e.g. Windows 7 WDDM 1.1 GDI primaries) work natively until overlaid by map_hostmem_blob().
+bool engine_register_hostmem(EngineHandle *engine, uint64_t gpa, void *background_host, uint64_t bytes);
+void engine_unregister_hostmem(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
+bool engine_map_hostmem_blob(EngineHandle *engine, uint64_t offset, void *host, uint64_t bytes);
+void engine_unmap_hostmem_blob(EngineHandle *engine, uint64_t offset, uint64_t bytes);
 void engine_mark_device(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 // Runs until something needs the host's attention. The first call starts at state.rip after engine_set_state.
 EngineRunResult engine_run(EngineHandle *engine);
@@ -296,6 +303,22 @@ bool engine_ctx_has_host_kick(void *ctx);
 // Edge-latched kick flag so apicWake()/requestBoundary() arriving while outside hv_vcpu_run is never dropped and never loops during step_on().
 void engine_ctx_set_host_kick(void *ctx);
 bool engine_ctx_take_host_kick(void *ctx);
+void engine_ctx_set_hostmem_window(void *ctx, uint64_t base, uint64_t end);
+void engine_ctx_set_hostmem_bg_mapped(void *ctx0, bool mapped);
+bool engine_ctx_take_hostmem_bg_installed(void *ctx0);
+void engine_ctx_set_hostmem_arena(void *ctx0, uint64_t base, uint64_t end);
+bool engine_ctx_ipa_in_hostmem_window(void *ctx0, uint64_t ipa);
+uint64_t engine_ctx_bump_hostmem_flush_req(void *ctx0);
+uint64_t engine_ctx_load_hostmem_flush_done(void *ctx0);
+void engine_ctx_set_direct_flush(void *ctx);
+void engine_ctx_set_direct_flush_flags(void *ctx, uint32_t flags);
+uint32_t engine_ctx_load_direct_flush(void *ctx);
+void engine_ctx_set_in_vcpu_run(void *ctx, bool running);
+bool engine_ctx_is_in_vcpu_run(void *ctx);
+uint64_t engine_ctx_bump_vcpu_exit_epoch(void *ctx);
+uint64_t engine_ctx_load_vcpu_exit_epoch(void *ctx);
+void engine_hostmem_remap_write(void *priv, uint64_t offset_4k, uint64_t pages_4k, uint32_t first_ipa_pfn);
+void engine_hostmem_remap_clear(void *priv, uint64_t offset_4k, uint64_t pages_4k);
 void *engine_test_shared_ram(uint64_t bytes);
 
 #ifdef __cplusplus
