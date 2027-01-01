@@ -1,12 +1,16 @@
 Virtual Aero Glass - Windows Guest Tools
 ==========================================
 
-Windows XP SP3 x86 with a VirtIO GPU in Neptune mode:
+Windows XP SP3 x86 with VirtIO Neptune 3D (no Test Mode required):
 Use the installer opened by AutoRun. To launch it manually, run SetupFull.exe
 if present, or Setup.exe on standard media. Restart after installation. This installs
-the XPDM display miniport, Neptune transport, native DirectDraw and Direct3D
-(original API through Direct3D 9), and the system OpenGL ICD. Targeted tests
-cover the DirectX 2/3 and 5/6 interfaces, Direct3D 7/8/9, and OpenGL 1.1-1.5.
+the native XPDM display miniport and HAL, Neptune transport, native DirectDraw
+and Direct3D (original API through Direct3D 9), and the system OpenGL ICD
+without enabling Windows Test Mode. Targeted tests cover the DirectX 2/3 and
+5/6 interfaces, Direct3D 7/8/9, and OpenGL 1.1-1.5.
+Existing Standard VGA Windows XP SP3 VMs can switch to Neptune 3D (or back to
+Standard VGA 2D) in Virtual Aero Glass Settings -> Graphics, then restart
+Windows and run Setup.exe to install the matching driver.
 Normal applications use Windows' existing system DirectX and OpenGL DLLs.
 For optional application-local compatibility testing only, copy the four DLLs
 from %ProgramFiles%\Virtual Aero Glass\app-local beside the application's EXE.
@@ -43,7 +47,7 @@ Driver Modes:
     D3D10/11/12 and may fall back to GDI 1.1 for OpenGL; heavy DX11 workloads
     run faster in High Performance (Test Mode); D3D12 reports UMA=TRUE under
     Apple D3DMetal.
-- High Performance (Test Mode) (Windows XP / Vista / 7 / 8 / 8.1 / 10, and optional on Win11):
+- High Performance (Test Mode) (Windows Vista / 7 / 8 / 8.1 / 10, and optional on Win11):
   1. Driver test certificate(s) (cert\WDKTestCert.cer or cert\root + cert\publisher)
   2. Windows test-signing boot policy (bcdedit /set testsigning on; requires
      UEFI Secure Boot disabled)

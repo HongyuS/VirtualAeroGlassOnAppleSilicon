@@ -147,6 +147,22 @@ Measured on Apple M4 Max (`12` vCPUs, `X87Mode=balanced`, `0` fault markers):
 
 ---
 
+## 3.1 Windows XP SP3 x86 (Native XPDM 3D, No Test Mode)
+
+Measured on **Apple M4 Max** (`4 vCPU / 3 GB RAM / 512 MB VRAM`, built-in **DXMT Neptune**, native XPDM `vagvbe.sys` + `vagdisp.dll` + `xpnpt.sys` with Windows Test Mode disabled, clean performance runs). Separate `MTL_DEBUG_LAYER=1` runs across the native XP conformance suite (`d3d9-memory-probe`, `d3d9-mode-restore-probe`, `sm2probe`, `vag_dxtest_x86` DX8 3/3 + DX9 6/6) verified **0 Metal validation errors** and **0 driver resource leaks**.
+
+| Benchmark & Settings | Driver Version | Score | Key Subscores / Sampled FPS & Notes |
+|---|---|---|---|
+| **3DMark2000** (`1024×768×16`, DX7) | `0.6.0.17` | **`15,081`** | Clean full pass (1 host Metal pipeline warning logged) |
+| **3DMark2001 SE** (`1024×768×32`, DX8.1) | `0.6.0.17` | **`50,391`** | Clean full pass (Advanced Pixel Shader visual mismatch remains a known caveat) |
+| **3DMark03** (`1024×768`, DX9, GT1–4 + CPU) | `0.6.0.18` | **`73,325`** | GT2 `994 FPS`, GT3 `414 FPS`, GT4 `855 FPS` sampled (zero software fallbacks or leaked surfaces; 3 host Metal pipeline warnings logged with no visible artifact in sampled frames) |
+| **3DMark05** (`1024×768`, DX9, GT1–3 + CPU) | `0.6.0.18` | **`36,828`** | Full run with SystemInfo (`36,804` with `-nosysteminfo`); GT1 `204 FPS`, GT2 `85 FPS`, GT3 `312 FPS` sampled (zero host Metal pipeline warnings, software fallbacks, or leaked surfaces) |
+| **3DMark06** (`1280×1024`, DX9 SM2/SM3/HDR) | `0.6.0.18` | **`27,198`** | **SM2.0 `11,058`**, **HDR/SM3.0 `12,187`**, **CPU `7,987`**; GT1 `178 FPS`, HDR2 `83 FPS` sampled (zero host Metal pipeline warnings, software fallbacks, or leaked surfaces) |
+
+> **Scope note**: `0.6.0.18` did not modify Direct3D 7 or Direct3D 8 rendering paths relative to `0.6.0.17`; it added live Neptune VRAM aperture reporting (`GetAvailableTextureMem() = 512 MiB` on `512 MB` VRAM) and shutdown/mode-restore scanout invalidation. Native XP OpenGL support covers tested OpenGL 1.1–1.5 paths (OpenGL 2.x is not supported).
+
+---
+
 ## 4. Key CPU & GPU Optimizations
 
 - **Modern Intel ISA, Multi-REX, SHA-NI 4-Round Fusion & SMP Hyper-V Enlightenments**:

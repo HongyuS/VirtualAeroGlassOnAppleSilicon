@@ -38,13 +38,14 @@ root in cmd.exe (use a WDK install path without spaces):
     Source\drivers\xp-neptune\build-package.cmd C:\vag-xp-build
 
 The destination must **not** already exist. This builds the display DDI with
-native Triton shaders, miniports, system ICD, private backend and four optional
-app-local libraries from source into `driver\` and `app-local\`. Intermediate
-objects and maps stay in `work\`. The same command is called by
-`Source/scripts/build-win7-drivers.ps1` if WDK 7.1 is available. It accepts a
-prebuilt package via `-XpNeptunePackageDir` as before; the main Windows build
-pipeline applies its own signing and versioning. Legacy XP 2D-only fallback
-remains available when WDK 7.1 is unavailable.
+native Triton shaders, miniports, system ICD, private backend, `vagxpdisplay.exe`
+companion, and four optional app-local libraries from source into `driver\` and
+`app-local\`. Intermediate objects and maps stay in `work\`. The same command is
+called automatically by `Source/scripts/build-win7-drivers.ps1`, which requires
+WDK 7.1 (`-Wdk7Path` / `WDK7_PATH`, provisionable via
+`Source/scripts/ensure-wdk71.ps1`) or a prebuilt `-XpNeptunePackageDir` and
+fails closed if unavailable. The main Windows build pipeline applies its own
+signing and versioning.
 
 For a separate signed XP package and XP-compatible Setup front end:
 
@@ -96,6 +97,11 @@ Guest Tools ISO takes precedence over the default output directory; don't
 modify an existing signed application bundle in place.
 
 ## Install and verify
+
+New Windows XP SP3 x86 VMs enable Neptune 3D acceleration automatically with no
+Test Mode required. Owners of existing Standard VGA XP SP3 VMs can switch to
+Neptune 3D (or back to Standard VGA 2D) in **Settings → Graphics**, reboot
+Windows, and run Guest Tools **`Setup.exe`**.
 
 Attach the ISO to an XP SP3 x86 guest configured for the VirtIO Neptune GPU,
 and use AutoRun or launch the full installer as administrator. On separately

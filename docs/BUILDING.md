@@ -55,14 +55,14 @@ All external GPU, vTPM, Vulkan, VirtIO-FS, and Windows driver components are pin
 - **Git for Windows**
 
 ### Build Command & Driver Versioning (`custom_driver_minor`)
-Custom multi-OS Windows driver versions (`xp_x86`, `vista`, `win7`, `win8`, `modern`, and `viofs`) are governed by a single top-level integer **`"custom_driver_minor"`** in [`Source/vendor/upstream-sources.json`](../Source/vendor/upstream-sources.json) (currently `58235`, valid range `58235..65535`). Local builds, PR CI, and release CI all read this same repository value:
-- Bump `"custom_driver_minor"` by `+1` **only** when Windows guest driver sources or patches change.
+Custom WDDM and VirtIO-FS Windows driver minor versions (`vista`, `win7`, `win8`, `modern`, and `viofs`) are governed by a single top-level integer **`"custom_driver_minor"`** in [`Source/vendor/upstream-sources.json`](../Source/vendor/upstream-sources.json) (currently `58235`, valid range `58235..65535`); the Windows XP SP3 x86 XPDM driver package tracks its own semantic version (`0.6.0.x`) in `Source/drivers/xp-neptune/xpnpt.inf` and `Source/drivers/xp-vbe/vagxp-version.rc`. Local builds, PR CI, and release CI all read `"custom_driver_minor"` automatically:
+- Bump `"custom_driver_minor"` by `+1` **only** when Windows WDDM or VirtIO-FS driver sources or patches change.
 - Never decrease `"custom_driver_minor"` below a previously published release (otherwise Windows `pnputil` skips upgrades on existing VMs).
 
-From an x64 or ARM64 PowerShell prompt at the repository root:
+From an x64 or ARM64 PowerShell prompt at the repository root (after provisioning WDK 7.1 via `Source\scripts\ensure-wdk71.ps1 -InstallDir C:\wdk-7.1`):
 
 ```powershell
-.\Source\scripts\build-win7-drivers.ps1 -BuildProbe
+.\Source\scripts\build-win7-drivers.ps1 -Wdk7Path C:\wdk-7.1 -BuildProbe
 ```
 
 When `-Minor` is omitted, `build-win7-drivers.ps1` reads `"custom_driver_minor"` from `Source/vendor/upstream-sources.json` automatically (pass `-Minor <N>` only to test a higher local version).
@@ -200,7 +200,7 @@ python3 Source/scripts/run-host-unit-tests.py -j 4
 - **Missing `libvulkan_kosmickrisp.dylib` on macOS**: Install LunarG Vulkan SDK `1.4.370.0` (`com.lunarg.vulkan.core`) and point `VULKAN_SDK` or `--vulkan-sdk` to the SDK root; `build-host-runtime.py` rejects MoltenVK and verifies system-only dylib linkage.
 - **Missing UCRT on Windows 7 SP1**: Stock Windows 7 lacks Windows 10 Universal CRT (`api-ms-win-crt-*.dll`). Every Windows guest binary (`neptune_umd.dll`, `vulkan_virtio.dll`, `libgallium_wgl.dll`, `vulkan-1.dll`, `vag-agent.exe`, `Setup.exe`, `d3dprobe.exe`) **must** be linked with `/MT` (`-Db_vscrt=mt` in Meson).
 - **Missing `WakeByAddressAll` / `api-ms-win-core-synch-l1-2-0.dll` on Windows 7 SP1**: Upstream Mesa defaults `min-windows-version` to `8`, which links `synchronization.lib`. Any Meson configuration for Windows 7 SP1 **must** pass `-Dmin-windows-version=7` (enforced fail-closed by `win7_pe_validation.py`).
-- **`Inf2Cat` date rejection**: `Inf2Cat.exe` fails if `DriverVer` in `viogpu3d.inf` is ahead of the build host's UTC clock. `build-win7-drivers.ps1` defaults to the current UTC date.
+- **`Inf2Cat` date rejection**: `Inf2Cat.exe` fails if `DriverVer` in `viogpu3d.inf` or `xpnpt.inf` is ahead of the build host's UTC clock. `build-win7-drivers.ps1` defaults to the current UTC date and clamps any future `xpnpt.inf` date to UTC while preserving its `0.6.0.x` version.
 - **Ad-hoc signed `.app` Gatekeeper prompt**: Builds signed with `--signing-identity -` (without a Developer ID certificate) may trigger macOS quarantine warnings when downloaded. Clear quarantine attributes once with:
   ```bash
   xattr -cr "/Applications/Virtual Aero Glass.app"

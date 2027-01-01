@@ -42,13 +42,11 @@ Virtual Aero Glass is a community fork and is not affiliated with or endorsed by
 | **Windows 8 / 8.1** | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Crisp Retina scaling · Fast `Z:` shared folders |
 | **Windows 7 SP1** | 64-bit & 32-bit | **Real Aero Glass** (no hacks, Windows Experience Index **7.9**) · DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Fast `Z:` shared folders · Optional modern HTTPS fix |
 | **Windows Vista SP2** | 64-bit & 32-bit | **Real Aero Glass** (WinSAT **5.9**) · DirectX 8–10 (+ DirectX 11 with Microsoft Platform Update) · `Z:` shared folders · Audio out of the box |
-| **Windows XP SP3** | 32-bit | Native XPDM DirectDraw and Direct3D (original API through D3D9) · OpenGL 1.1–1.5 (tested) · Hands-free Express Install · `Z:` shared folders |
+| **Windows XP SP3** | 32-bit | **Native 3D acceleration with no Test Mode required** · DirectDraw, Direct3D (original API through D3D9), and OpenGL 1.1–1.5 · Hands-free Express Install · `Z:` shared folders |
 
 ## How 3D Graphics & Driver Modes Work
 
-**Windows XP graphics:** The XP SP3 x86 Guest Tools package installs the XPDM miniport and display HAL, Neptune transport, and a system OpenGL ICD. XPDM accelerates DirectDraw and Direct3D from the original API through Direct3D 9 using the Windows XP runtime and the built-in DXMT/Metal backend. Targeted native probes cover the original execute-buffer interface introduced with DirectX 2 and used by DirectX 3, the DirectX 5/6 COM interfaces, and Direct3D 7/8/9. DirectX 1 predates Direct3D, and DirectX 4 was never released. OpenGL Extensions Viewer passed the 1.1–1.5 rendering tests, and an offline Counter-Strike 1.6 timedemo ran successfully. The graphics tests cover selected API paths and workloads.
-See the [XP build and installation guide](Source/tools/WinGuestTools/XP-BUILD.md)
-and [native DirectX validation](Source/drivers/xp-vbe/DX-PATH-VALIDATION.md).
+**Windows XP SP3 (32-bit) graphics:** New Windows XP SP3 x86 VMs enable native Neptune 3D acceleration automatically — with **no Test Mode required**. Guest Tools installs the native XPDM display driver, Neptune transport, and system OpenGL ICD, accelerating DirectDraw, Direct3D (from the original DirectX 2/3 execute-buffer and DirectX 5/6 COM interfaces through Direct3D 7, 8, and 9 with SM2.0/SM3.0), and OpenGL 1.1–1.5 on top of the built-in DXMT/Metal backend using Windows XP's own system DirectX runtime. Existing Standard VGA XP SP3 VMs can switch to **Neptune 3D** (or back to **Standard VGA (2D)**) anytime in **Settings → Graphics**, then reboot Windows and run Guest Tools **`Setup.exe`** to install the matching driver. Validation covers selected native API paths and workloads (OpenGL 2.x is not supported). See the [XP build and installation guide](Source/tools/WinGuestTools/XP-BUILD.md) and [native DirectX validation](Source/drivers/xp-vbe/DX-PATH-VALIDATION.md).
 
 Virtual Aero Glass gives you hardware 3D right after install. In **Settings → Graphics**, you can choose your **DirectX backend** — and on Windows 11, you can choose between **Microsoft-signed drivers** or **High Performance mode**:
 
@@ -71,7 +69,7 @@ Virtual Aero Glass gives you hardware 3D right after install. In **Settings → 
 1. **Download & install** `VirtualAeroGlass.dmg` (or `.zip`) from [Releases](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases).
 2. **Drop in any Windows ISO** (XP SP3 through Windows 11 26H2): the app spots your Windows version automatically, lets you pick a username and disk size, turns on Microsoft-signed drivers and Secure Boot automatically for Windows 11, and installs Windows hands-free with a live preview (click **Take Over** anytime for manual control).
 3. **Wait for the desktop**: drivers, shared folders (`Z:`), clipboard sync, and Aero Glass (on Vista/Win7) are installed automatically — no manual driver hunting required.
-   - *Already have a VM?* Click **Actions → Install Guest Tools…** and run **`Setup.exe`** on the CD drive. On Windows 11, you can switch driver modes anytime in **Settings → Graphics → Driver Mode** (and toggle **Secure Boot** under **Settings → Security**).
+   - *Already have a VM?* Click **Actions → Install Guest Tools…** and run **`Setup.exe`** on the CD drive. On **Windows 11**, you can switch between **Standard (Microsoft-Signed)** and **High Performance (Test Mode)** anytime in **Settings → Graphics → Driver Mode** (and toggle **Secure Boot** under **Settings → Security**). On existing **Windows XP SP3 (32-bit)** Standard VGA VMs, switch to **Neptune 3D** in **Settings → Graphics**, reboot Windows, and run **`Setup.exe`** (you can switch back to **Standard VGA (2D)** anytime).
    - *Want DirectX 12 & OpenGL 4.2 on Windows 10/11?* On macOS 27+, open **Virtual Aero Glass → D3DMetal Setup…** to select your own copy of Apple's `D3DMetal.framework` (4.0 beta 4+), then switch **Settings → Graphics → DirectX Backend** to **Apple D3DMetal**.
    - *Need modern websites on Vista or Windows 7?* Turn on **Settings → Hardware → Network → Enable modern HTTPS**.
 
@@ -103,12 +101,10 @@ No. New 64-bit **Windows 11** VMs use **Standard (Microsoft-Signed)** drivers wi
 
 ### How fast is it?
 
-On an Apple M4 Max (`12 vCPU / 24 GB RAM`):
-- **Windows 11 26H2**: Cinebench R23 **`13,725` MT / `1,251` ST**, *Shadow of the Tomb Raider* DX12 **`110–114 FPS`**, *GTA V Enhanced* (`2880×1620` High, DX12) **`114–128 FPS`**, *Black Myth: Wukong* Benchmark (`1080p High`, DX12) **`45 FPS`**, *Final Fantasy XIV* (`1080p High`, built-in DXMT) **`71–75 FPS`**, Unigine Superposition (`1080p Medium`, built-in DXMT) **`162–166 FPS`**.
-- **Windows 7 SP1**: Windows Experience Index **`7.9`**, 3DMark 11 **`P26,379`**, 3DMark Vantage **`P74,211`**, Unigine Heaven **`108.9 FPS`**, and `Z:` shared-folder reads up to **`95.5k IOPS`**.
-
-On an Apple M1 (`4 vCPU / 1 GB RAM`):
-- **Windows XP SP3**: 3DMark03 **`65,538`** (`1384×818`), 3DMark06 **SM2.0 `8,331`** / **HDR/SM3.0 `8,046`** (`1280×800`), 3DMark2001 SE *Nature* up to **`916 FPS`**, 3DMark2000 **`47.64 FPS`** (live scene), and OpenGL Extensions Viewer **1.1–1.5 Passed** (**`181–237 FPS`**, `1376×818`).
+On an Apple M4 Max:
+- **Windows 11 26H2** (`12 vCPU / 24 GB RAM`): Cinebench R23 **`13,725` MT / `1,251` ST**, *Shadow of the Tomb Raider* DX12 **`110–114 FPS`**, *GTA V Enhanced* (`2880×1620` High, DX12) **`114–128 FPS`**, *Black Myth: Wukong* Benchmark (`1080p High`, DX12) **`45 FPS`**, *Final Fantasy XIV* (`1080p High`, built-in DXMT) **`71–75 FPS`**, Unigine Superposition (`1080p Medium`, built-in DXMT) **`162–166 FPS`**.
+- **Windows 7 SP1** (`12 vCPU / 24 GB RAM`): Windows Experience Index **`7.9`**, 3DMark 11 **`P26,379`**, 3DMark Vantage **`P74,211`**, Unigine Heaven **`108.9 FPS`**, and `Z:` shared-folder reads up to **`95.5k IOPS`**.
+- **Windows XP SP3** (`4 vCPU / 3 GB RAM / 512 MB VRAM`, built-in DXMT, no Test Mode): 3DMark2000 **`15,081`**, 3DMark2001 SE **`50,391`**, 3DMark03 **`73,325`**, 3DMark05 **`36,828`**, and 3DMark06 **`27,198`** (**SM2.0 `11,058`** / **HDR/SM3.0 `12,187`** / **CPU `7,987`**, `1280×1024`).
 
 
 Full numbers and settings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
