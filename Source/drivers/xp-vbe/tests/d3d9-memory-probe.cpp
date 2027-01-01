@@ -15,6 +15,13 @@ static const GUID dd7 = {0x15e65ec0,0x3b9c,0x11d2,{0xb9,0x2f,0x00,0x60,0x97,0x97
 static const unsigned Capacity = 5000;
 static IUnknown *resources[Capacity];
 
+static ULONGLONG AvailVirtualMiB()
+{
+    MEMORYSTATUSEX m = {0};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (m.ullAvailVirtual >> 20) : 0;
+}
+
 static void Memory(const char *label)
 {
     MEMORYSTATUSEX m = {0};
@@ -58,10 +65,13 @@ static void Stats(const char *label)
                label,v[14],v[30],v[31],v[35],v[38],v[33]);
 }
 
-static bool Pass(IDirect3DDevice9 *dev, bool verts, D3DPOOL pool)
+static bool Pass(IDirect3DDevice9 *dev, bool verts, D3DPOOL pool,
+                 UINT *outBefore, UINT *outLive, UINT *outAfter,
+                 ULONGLONG *outVirtRetained)
 {
     unsigned i = 0;
     HRESULT hr = S_OK;
+    const ULONGLONG virtBefore = AvailVirtualMiB();
     const UINT before = dev->GetAvailableTextureMem();
     for (; i < Capacity; ++i) {
         if (verts) {
@@ -79,11 +89,18 @@ static bool Pass(IDirect3DDevice9 *dev, bool verts, D3DPOOL pool)
     const UINT live = dev->GetAvailableTextureMem();
     Stats("while-live");
     for (unsigned n = i; n; --n) { resources[n-1]->Release(); resources[n-1] = NULL; }
+    const UINT after = dev->GetAvailableTextureMem();
+    const ULONGLONG virtAfter = AvailVirtualMiB();
+    const ULONGLONG retained = virtBefore > virtAfter ? virtBefore - virtAfter : 0;
     printf("%s pool=%u count=%u/%u firstFailure=%08lx available(before/live/released)=%u/%u/%u\n",
            verts ? "VB 64KiB" : "texture 16KiB", (unsigned)pool, i, Capacity,
-           (unsigned long)hr, before, live, dev->GetAvailableTextureMem());
+           (unsigned long)hr, before, live, after);
     Memory("post-release");
     Stats("after-resources");
+    if (outBefore) *outBefore = before;
+    if (outLive) *outLive = live;
+    if (outAfter) *outAfter = after;
+    if (outVirtRetained) *outVirtRetained = retained;
     return i == Capacity;
 }
 
@@ -121,10 +138,23 @@ int main(int argc, char **)
         Memory("initial");
         Budget(dev,dd,"initial");
         if (argc > 1) {
-            const bool vb = Pass(dev,true,D3DPOOL_DEFAULT);
-            const bool t = Pass(dev,false,D3DPOOL_DEFAULT);
-            const bool m = Pass(dev,false,D3DPOOL_MANAGED);
-            ok = vb && t && m;
+            UINT texBefore = 0, texLive = 0, texAfter = 0;
+            ULONGLONG texRetained = 0;
+            const bool vb = Pass(dev,true,D3DPOOL_DEFAULT,NULL,NULL,NULL,NULL);
+            const bool t = Pass(dev,false,D3DPOOL_DEFAULT,&texBefore,&texLive,&texAfter,&texRetained);
+            const bool m = Pass(dev,false,D3DPOOL_MANAGED,NULL,NULL,NULL,NULL);
+            IDirect3DVertexBuffer9 *dynVb = NULL;
+            HRESULT dynHr = dev->CreateVertexBuffer(8*1024*1024,
+                                                    D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+                                                    0, D3DPOOL_DEFAULT, &dynVb, NULL);
+            if (dynVb) dynVb->Release();
+            /* Verify driver-owned D3DPOOL_DEFAULT textures decrement and restore
+             * GetAvailableTextureMem() and release EngAllocPrivateUserMem VA. */
+            const bool budgetTracked = (texBefore < 128U*1024U*1024U) ||
+                                       (texLive < texBefore && texAfter == texBefore);
+            printf("dynamic-8MiB-VB hr=%08lx texVirtRetained=%I64u MiB budgetTracked=%d\n",
+                   (unsigned long)dynHr, texRetained, budgetTracked ? 1 : 0);
+            ok = vb && t && m && SUCCEEDED(dynHr) && texRetained <= 16 && budgetTracked;
         }
         Budget(dev,dd,"final");
     }

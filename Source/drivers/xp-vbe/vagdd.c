@@ -8,6 +8,7 @@
 #include <ddrawint.h>
 #include <d3dnthal.h>
 #include <ntddvdeo.h>
+#include "vagdisplaymode.h"
 #include "vagkernelnpt.h"
 #include "vagnptring.h"
 #include "vagregistryhash.h"
@@ -600,7 +601,7 @@ typedef struct {
     ULONG attached, sysDrop, owned, ownedKiB, peakKiB, allocFail;
     ULONG tokens, ctxLive, destroyFail, shaderReleases, liveSurfaces;
 } VAG_DETAIL;
-static VAG_DETAIL g_detail = { 0x11459UL };
+static VAG_DETAIL g_detail = { 0x1145AUL };
 ULONG g_snapEx[32] = {0};
 ULONG g_ffSkip[8] = {0};
 ULONG g_hudDiag[8] = {0};
@@ -846,6 +847,7 @@ static ULONG g_privateMipBytes;
 #define VAG_SURFACE_ALLOC_MAX (128UL * 1024UL * 1024UL)
 #define VAG_SURFACE_ALLOC_BUDGET (512UL * 1024UL * 1024UL)
 static ULONG g_surfaceAllocBytes;
+static ULONG g_driverPoolTotal;
 
 /* An owner-scope lease serializes registry users in the application's
  * process, including distinct DDLcl objects that may alias a virtual address.
@@ -1647,24 +1649,34 @@ static VOID VagMetalShutdown(VAG_D3D_CTX *ctx)
                 ZeroBytes(cr, sizeof(*cr));
             }
         }
-        for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
-            if (ctx->nptRing.rtPool[pi].rtValid && ctx->nptRing.rtPool[pi].rtDirty &&
-                ctx->nptRing.rtPool[pi].rtHandle && !ctx->nptRing.rtPool[pi].rtSrvId) {
-                VAG_SURF_ENTRY *rt2 = FindSurface(ctx->ddlcl, ctx->nptRing.rtPool[pi].rtHandle);
-                if (rt2 && rt2->ownerProcess == ctx->ownerProcess &&
-                    rt2->gen == ctx->nptRing.rtPool[pi].rtGen && VagRtCpuPtr(rt2) &&
-                    (ULONG_PTR)VagRtCpuPtr(rt2) == ctx->nptRing.rtPool[pi].rtFpVidMem) {
-                    VagSwapRtPool(&ctx->nptRing, pi);
-                    (VOID)VagMetalSyncToPtr(ctx, VagRtCpuPtr(rt2), rt2->pitch, VAG_READ_DESTROY);
+        /* Never read back into a cached scanout (fpVidMem == 0) or a foreign
+         * process's user VA during context shutdown: on process exit or crash
+         * after a fullscreen mode switch, the desktop BAR0 may already have
+         * been restored to a different pitch or unmapped by DisableSurface.
+         * Only flush process-owned offscreen render targets (fpVidMem >= 0x10000)
+         * in the owning process context. */
+        if (EngGetCurrentProcessId() == ctx->ownerProcess) {
+            for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
+                if (ctx->nptRing.rtPool[pi].rtValid && ctx->nptRing.rtPool[pi].rtDirty &&
+                    ctx->nptRing.rtPool[pi].rtHandle && !ctx->nptRing.rtPool[pi].rtSrvId) {
+                    VAG_SURF_ENTRY *rt2 = FindSurface(ctx->ddlcl, ctx->nptRing.rtPool[pi].rtHandle);
+                    if (rt2 && rt2->ownerProcess == ctx->ownerProcess &&
+                        rt2->gen == ctx->nptRing.rtPool[pi].rtGen &&
+                        rt2->fpVidMem >= 0x10000UL && VagRtCpuPtr(rt2) &&
+                        (ULONG_PTR)VagRtCpuPtr(rt2) == ctx->nptRing.rtPool[pi].rtFpVidMem) {
+                        VagSwapRtPool(&ctx->nptRing, pi);
+                        (VOID)VagMetalSyncToPtr(ctx, VagRtCpuPtr(rt2), rt2->pitch, VAG_READ_DESTROY);
+                    }
                 }
             }
-        }
-        if (ctx->nptRing.rtValid && ctx->nptRing.rtDirty &&
-            ctx->nptRing.rtHandle && !ctx->nptRing.rtSrvId) {
-            VAG_SURF_ENTRY *rt = FindSurface(ctx->ddlcl, ctx->nptRing.rtHandle);
-            if (rt && rt->ownerProcess == ctx->ownerProcess && rt->gen == ctx->nptRing.rtGen &&
-                VagRtCpuPtr(rt) && (ULONG_PTR)VagRtCpuPtr(rt) == ctx->nptRing.rtFpVidMem) {
-                (VOID)VagMetalSyncToPtr(ctx, VagRtCpuPtr(rt), rt->pitch, VAG_READ_DESTROY);
+            if (ctx->nptRing.rtValid && ctx->nptRing.rtDirty &&
+                ctx->nptRing.rtHandle && !ctx->nptRing.rtSrvId) {
+                VAG_SURF_ENTRY *rt = FindSurface(ctx->ddlcl, ctx->nptRing.rtHandle);
+                if (rt && rt->ownerProcess == ctx->ownerProcess && rt->gen == ctx->nptRing.rtGen &&
+                    rt->fpVidMem >= 0x10000UL && VagRtCpuPtr(rt) &&
+                    (ULONG_PTR)VagRtCpuPtr(rt) == ctx->nptRing.rtFpVidMem) {
+                    (VOID)VagMetalSyncToPtr(ctx, VagRtCpuPtr(rt), rt->pitch, VAG_READ_DESTROY);
+                }
             }
         }
     }
@@ -2990,19 +3002,37 @@ static VOID VagReleaseOwnedBytes(ULONG n)
     EngReleaseSemaphore(g_registryLock);
 }
 
+static VOID VagNoteOwnedAlloc(ULONG bytes)
+{
+    ULONG kb = (bytes + 1023UL) >> 10;
+    EngAcquireSemaphore(g_registryLock);
+    ++g_detail.owned;
+    g_detail.ownedKiB += kb;
+    if (g_detail.ownedKiB > g_detail.peakKiB) g_detail.peakKiB = g_detail.ownedKiB;
+    EngReleaseSemaphore(g_registryLock);
+}
+
+static VOID VagNoteOwnedFree(ULONG bytes)
+{
+    ULONG kb = (bytes + 1023UL) >> 10;
+    EngAcquireSemaphore(g_registryLock);
+    if (g_detail.owned) --g_detail.owned;
+    g_detail.ownedKiB = kb < g_detail.ownedKiB ? g_detail.ownedKiB - kb : 0;
+    EngReleaseSemaphore(g_registryLock);
+}
+
 static VOID VagFreeOwned(PDD_SURFACE_LOCAL lcl)
 {
     DD_SURFACE_GLOBAL *g = lcl ? lcl->lpGbl : NULL;
-    ULONG kb;
+    ULONG size;
     if (!g || !g->dwReserved1) return;
-    kb = (g->dwUserMemSize + 1023UL) >> 10;
+    size = g->dwUserMemSize;
     EngFreePrivateUserMem(lcl, (PVOID)g->dwReserved1);
-    VagReleaseOwnedBytes(g->dwUserMemSize);
+    VagReleaseOwnedBytes(size);
     g->dwReserved1 = 0;
     g->fpVidMem = 0;
     g->dwUserMemSize = 0;
-    if (g_detail.owned) --g_detail.owned;
-    g_detail.ownedKiB = kb < g_detail.ownedKiB ? g_detail.ownedKiB - kb : 0;
+    VagNoteOwnedFree(size);
 }
 
 static DWORD APIENTRY VagDD_CreateSurfaceScoped(PDD_CREATESURFACEDATA d)
@@ -3054,9 +3084,7 @@ static DWORD APIENTRY VagDD_CreateSurfaceScoped(PDD_CREATESURFACEDATA d)
         g->fpVidMem = (FLATPTR)mem;
         g->dwReserved1 = (ULONG_PTR)mem;
         batch[made++] = lcl;
-        ++g_detail.owned;
-        g_detail.ownedKiB += (size + 1023UL) >> 10;
-        if (g_detail.ownedKiB > g_detail.peakKiB) g_detail.peakKiB = g_detail.ownedKiB;
+        VagNoteOwnedAlloc(size);
         if (!i && d->lpDDSurfaceDesc) {
             if (d->lpDDSurfaceDesc->dwFlags & DDSD_LINEARSIZE)
                 d->lpDDSurfaceDesc->dwLinearSize = size;
@@ -3095,14 +3123,13 @@ static VOID VagReleaseMipBytes(ULONG bytes)
 
 static VOID VagDropMipChain(VAG_SURF_ENTRY *se)
 {
-    ULONG kb;
+    ULONG bytes;
     if (!se || !se->mipData) return;
-    kb=(se->mipBytes+1023UL)>>10;
+    bytes = se->mipBytes;
     EngFreeMem(se->mipData);
-    VagReleaseMipBytes(se->mipBytes);
+    VagReleaseMipBytes(bytes);
     se->mipData=NULL; se->mipCount=se->mipBytes=0;
-    if (g_detail.owned) --g_detail.owned;
-    g_detail.ownedKiB=kb<g_detail.ownedKiB?g_detail.ownedKiB-kb:0;
+    VagNoteOwnedFree(bytes);
 }
 
 /* A destroyed surface cannot remain an eligible readback destination. */
@@ -4377,6 +4404,26 @@ static DWORD APIENTRY VagDD_GetScanLine(PDD_GETSCANLINEDATA d)
 {
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
     d->dwScanLine = 0;
+    d->ddRVal = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD APIENTRY VagDD_GetAvailDriverMemory(PDD_GETAVAILDRIVERMEMORYDATA d)
+{
+    ULONG total, used;
+    if (!d) return DDHAL_DRIVER_NOTHANDLED;
+    if (d->DDSCaps.dwCaps & (DDSCAPS_NONLOCALVIDMEM | DDSCAPS_OVERLAY | DDSCAPS_PRIMARYSURFACE)) {
+        d->dwTotal = 0;
+        d->dwFree = 0;
+        d->ddRVal = DD_OK;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    EngAcquireSemaphore(g_registryLock);
+    total = g_driverPoolTotal;
+    used = g_surfaceAllocBytes;
+    EngReleaseSemaphore(g_registryLock);
+    d->dwTotal = total;
+    d->dwFree = used < total ? total - used : 0;
     d->ddRVal = DD_OK;
     return DDHAL_DRIVER_HANDLED;
 }
@@ -9587,8 +9634,7 @@ static BOOL VagCopyMipChain(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *dst, VAG_SURF_ENTR
     }
     VagDropMipChain(dst);
     dst->mipData=copy;dst->mipCount=n;dst->mipBytes=total;
-    ++g_detail.owned;g_detail.ownedKiB+=(total+1023UL)>>10;
-    if(g_detail.ownedKiB>g_detail.peakKiB)g_detail.peakKiB=g_detail.ownedKiB;
+    VagNoteOwnedAlloc(total);
     if(!++dst->mipVersion)++dst->mipVersion;
     return TRUE;
 failed:
@@ -12000,10 +12046,22 @@ static DWORD APIENTRY VagDD_GetDriverInfo(PDD_GETDRIVERINFODATA d)
     }
     if (GuidEq(&d->guidInfo, &GUID_UpdateNonLocalHeap))
         return DDHAL_DRIVER_NOTHANDLED;
-    /* The linear BAR0 heap below belongs to the DirectDraw runtime. A
-     * DdGetAvailDriverMemory callback on the same bytes counts it twice.
-     * We have no private local or AGP heap; BAR4 is a transport aperture
-     * and the private user-memory shadows are not physical VRAM. */
+    /* Report the driver-managed offscreen surface pool (EngAllocPrivateUserMem
+     * backed by host Neptune VRAM, capped at VAG_SURFACE_ALLOC_BUDGET minus the
+     * DirectDraw-managed BAR0 heap so dxg.sys never double-counts BAR0). */
+    if (GuidEq(&d->guidInfo, &GUID_MiscellaneousCallbacks)) {
+        PDD_MISCELLANEOUSCALLBACKS mc = (PDD_MISCELLANEOUSCALLBACKS)d->lpvData;
+        if (mc && d->dwExpectedSize >= sizeof(*mc)) {
+            ZeroBytes(mc, sizeof(*mc));
+            mc->dwSize = sizeof(*mc);
+            mc->dwFlags = DDHAL_MISCCB32_GETAVAILDRIVERMEMORY;
+            mc->GetAvailDriverMemory = VagDD_GetAvailDriverMemory;
+            d->dwActualSize = sizeof(*mc);
+            d->ddRVal = DD_OK;
+            return DDHAL_DRIVER_HANDLED;
+        }
+        return DDHAL_DRIVER_NOTHANDLED;
+    }
     if (GuidEq(&d->guidInfo, &GUID_Miscellaneous2Callbacks)) {
         DD_MISCELLANEOUS2CALLBACKS *mc2 = (DD_MISCELLANEOUS2CALLBACKS *)d->lpvData;
         if (mc2 && d->dwExpectedSize >= sizeof(*mc2)) {
@@ -12090,8 +12148,24 @@ BOOL APIENTRY VagGetDirectDrawInfo(DHPDEV dhpdev, DD_HALINFO *pHalInfo,
                                       DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY |
                                       DDSCAPS_LOCALVIDMEM |
                                       DDSCAPS_3DDEVICE | DDSCAPS_ZBUFFER;
-    pHalInfo->ddCaps.dwVidMemTotal = heapBytes;
-    pHalInfo->ddCaps.dwVidMemFree = heapBytes;
+    {
+        ULONG aperture = 0, returned = 0, poolCap = 0, used, drvFree;
+        if (pdev->miniport &&
+            EngDeviceIoControl(pdev->miniport, VAG_QUERY_APERTURE_IOCTL,
+                               NULL, 0, &aperture, sizeof(aperture),
+                               &returned) == 0 &&
+            returned == sizeof(aperture) && aperture) {
+            poolCap = aperture > VAG_SURFACE_ALLOC_BUDGET
+                ? VAG_SURFACE_ALLOC_BUDGET : aperture;
+        }
+        EngAcquireSemaphore(g_registryLock);
+        g_driverPoolTotal = poolCap > heapBytes ? poolCap - heapBytes : 0;
+        used = g_surfaceAllocBytes;
+        drvFree = used < g_driverPoolTotal ? g_driverPoolTotal - used : 0;
+        pHalInfo->ddCaps.dwVidMemTotal = heapBytes + g_driverPoolTotal;
+        pHalInfo->ddCaps.dwVidMemFree = heapBytes + drvFree;
+        EngReleaseSemaphore(g_registryLock);
+    }
     pHalInfo->lpD3DGlobalDriverData = &g_d3dGlobal;
     pHalInfo->lpD3DHALCallbacks = &g_d3dCallbacks;
     pHalInfo->lpD3DBufCallbacks = &g_d3dBufferCallbacks;
@@ -12175,6 +12249,60 @@ BOOL APIENTRY VagEnableDirectDraw(DHPDEV dhpdev,
     return TRUE;
 }
 
+VOID APIENTRY VagDD_InvalidatePdevScanouts(DHPDEV dhpdev)
+{
+    VAG_PDEV_DD *pdev = (VAG_PDEV_DD *)dhpdev;
+    ULONG_PTR fbVa;
+    ULONG i, k, stripe;
+    if (!pdev || !g_registryLock) return;
+    fbVa = (ULONG_PTR)pdev->memory.FrameBufferBase;
+    {
+        HANDLE thread = EngGetCurrentThreadId();
+        EngAcquireSemaphore(g_registryLock);
+        for (i = 0; i < VAG_OWNER_STRIPES; ++i) {
+            if (g_scopeThread[i] == thread) {
+                ++g_scopeRundownReentry;
+                EngReleaseSemaphore(g_registryLock);
+                return;
+            }
+        }
+        EngReleaseSemaphore(g_registryLock);
+    }
+    for (stripe = 0; stripe < VAG_OWNER_STRIPES; ++stripe) {
+        HSEMAPHORE h = VagEnterStripe(stripe, NULL);
+        if (!h) return;
+        for (i = 0; i < VAG_MAX_SURFACES; ++i) {
+            VAG_SURF_ENTRY *se = &g_surfaces[i];
+            if (se->active && VagOwnerStripe(se->ownerProcess) == stripe &&
+                se->pdev == pdev) {
+                se->scanout = NULL;
+            }
+        }
+        for (i = 0; i < VAG_MAX_D3D_CTX; ++i) {
+            VAG_D3D_CTX *ctx = &g_contexts[i];
+            VAG_NPT_RING *r = &ctx->nptRing;
+            if (!ctx->active || VagOwnerStripe(ctx->ownerProcess) != stripe ||
+                ctx->pdev != pdev) continue;
+            if (r->open) VagDiscardFlipSlots(r);
+            if (fbVa) {
+                if (r->rtValid && r->rtFpVidMem == fbVa) {
+                    r->rtValid = FALSE;
+                    r->rtDirty = FALSE;
+                    r->rtFpVidMem = 0;
+                }
+                for (k = 0; k < VAG_NPT_RT_POOL; ++k) {
+                    if (r->rtPool[k].rtValid && r->rtPool[k].rtFpVidMem == fbVa) {
+                        r->rtPool[k].rtValid = FALSE;
+                        r->rtPool[k].rtDirty = FALSE;
+                        r->rtPool[k].rtFpVidMem = 0;
+                    }
+                }
+            }
+        }
+        VagLeaveOwner(h);
+    }
+}
+
 VOID APIENTRY VagDisableDirectDraw(DHPDEV dhpdev)
 {
     ULONG i, stripe;
@@ -12199,6 +12327,13 @@ VOID APIENTRY VagDisableDirectDraw(DHPDEV dhpdev)
     for (stripe=0; stripe<VAG_OWNER_STRIPES; ++stripe) {
         HSEMAPHORE h = VagEnterStripe(stripe,NULL);
         if (!h) return;
+        for (i=0; i<VAG_MAX_SURFACES; ++i) {
+            VAG_SURF_ENTRY *se = &g_surfaces[i];
+            if (se->active && VagOwnerStripe(se->ownerProcess) == stripe &&
+                se->pdev == (VAG_PDEV_DD *)dhpdev) {
+                se->scanout = NULL;
+            }
+        }
         for (i=0; i<VAG_MAX_D3D_CTX; ++i) {
             VAG_D3D_CTX *ctx = &g_contexts[i];
             if (ctx->active && VagOwnerStripe(ctx->ownerProcess) == stripe &&

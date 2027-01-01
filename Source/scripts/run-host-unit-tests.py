@@ -22,6 +22,7 @@ DEFAULT_SUITES: tuple[str, ...] = (
     "Source/tests/test_xp_review_polish.py",
     "Source/tests/test_xp_dp2_bounds.py",
     "Source/tests/test_xp_readback_errors.py",
+    "Source/tests/test_xp_memory_and_scanout.py",
     "Source/tests/test_fetch_signed_drivers.py",
     "Source/tests/test_graphics_settings_ui.py",
     "Source/tests/test_about_window_ui.py",

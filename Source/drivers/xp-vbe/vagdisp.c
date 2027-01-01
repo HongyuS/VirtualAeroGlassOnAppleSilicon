@@ -356,12 +356,15 @@ static DHPDEV ScreenWrite(SURFOBJ *d)
 static BOOL APIENTRY VAGAlpha(SURFOBJ*d,SURFOBJ*s,CLIPOBJ*c,XLATEOBJ*x,RECTL*dr,RECTL*sr,BLENDOBJ*b){DHPDEV p=ScreenWrite(d);BOOL ok=EngAlphaBlend(d,s,c,x,dr,sr,b);if(p)VagPresentSync(p,4UL);return ok;}
 static BOOL APIENTRY VAGCopy(SURFOBJ*d,SURFOBJ*s,CLIPOBJ*c,XLATEOBJ*x,RECTL*r,POINTL*q){DHPDEV p=ScreenWrite(d);BOOL ok=EngCopyBits(d,s,c,x,r,q);if(p)VagPresentSync(p,4UL);return ok;}
 static BOOL APIENTRY VAGBlt(SURFOBJ*d,SURFOBJ*s,SURFOBJ*m,CLIPOBJ*c,XLATEOBJ*x,RECTL*r,POINTL*q,POINTL*mp,BRUSHOBJ*b,POINTL*bp,ROP4 rop){DHPDEV p=ScreenWrite(d);BOOL ok=EngBitBlt(d,s,m,c,x,r,q,mp,b,bp,rop);if(p)VagPresentSync(p,4UL);return ok;}
+extern VOID APIENTRY VagDD_InvalidatePdevScanouts(DHPDEV);
+
 static VOID APIENTRY DisableSurface(DHPDEV handle)
 {
     VAG_PDEV *pdev = (VAG_PDEV *)handle;
     VIDEO_MEMORY request;
 
     ClearPointer(pdev);
+    VagDD_InvalidatePdevScanouts(handle);
     if(pdev->presentSync){VagPresentSync(handle,5UL);pdev->presentSync=FALSE;}
     if (pdev->surface) {
         EngDeleteSurface(pdev->surface);
@@ -414,6 +417,7 @@ static BOOL APIENTRY AssertMode(DHPDEV handle, BOOL enable)
     VAG_PDEV *pdev = (VAG_PDEV *)handle;
     if (enable) return SetMode(pdev, TRUE);
     ClearPointer(pdev);
+    VagDD_InvalidatePdevScanouts(handle);
     return VideoIo(pdev->miniport, IOCTL_VIDEO_RESET_DEVICE, NULL, 0, NULL, 0);
 }
 

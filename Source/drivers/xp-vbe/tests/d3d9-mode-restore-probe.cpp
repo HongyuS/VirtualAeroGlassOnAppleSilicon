@@ -63,6 +63,12 @@ static int Fullscreen(bool abrupt)
         }
         if (SUCCEEDED(hr)) hr=dev->Present(NULL,NULL,NULL,NULL);
     }
+    /* Leave the fullscreen render target dirty (unpresented) with a sentinel
+     * color before abrupt exit so a shutdown readback into the restored desktop
+     * scanout would be immediately visible. */
+    if (abrupt && SUCCEEDED(hr)) {
+        hr=dev->Clear(0,NULL,D3DCLEAR_TARGET,D3DCOLOR_XRGB(255,0,255),1.f,0);
+    }
     DEVMODEA d;
     bool inMode=ReadMode(&d)&&d.dmPelsWidth==1024&&d.dmPelsHeight==768&&d.dmBitsPerPel==32;
     printf("fullscreen HAL hr=%08lx mode=%lux%lux%lu\n",
@@ -119,6 +125,27 @@ int main(int argc,char **argv)
         if (restored) break;
         Sleep(30);
     } while (GetTickCount()-start<5000);
+    /* Before forcing a desktop repaint, verify that no unpresented magenta
+     * sentinel pixels from the aborted 1024x768 fullscreen render target
+     * leaked into the restored desktop scanout. */
+    Sleep(200);
+    unsigned leaked=0;
+    HDC preScreen=GetDC(NULL);
+    if (preScreen && restored) {
+        const COLORREF sentinel=RGB(255,0,255);
+        for (unsigned ry=0; ry<4; ++ry) {
+            for (unsigned rx=0; rx<4; ++rx) {
+                int sx=(int)(prev.dmPelsWidth*(rx*2+1)/8);
+                int sy=(int)(prev.dmPelsHeight*(ry*2+1)/12);
+                COLORREF got=GetPixel(preScreen,sx,sy);
+                if (got==sentinel) {
+                    ++leaked;
+                    printf("pre-redraw leak at (%d,%d) got=%08lx\n",sx,sy,(unsigned long)got);
+                }
+            }
+        }
+    }
+    if (preScreen) ReleaseDC(NULL,preScreen);
     SetWindowPos(w,HWND_TOPMOST,0,0,prev.dmPelsWidth,prev.dmPelsHeight,SWP_SHOWWINDOW);
     RedrawWindow(w,NULL,NULL,RDW_INVALIDATE|RDW_UPDATENOW);
     HDC screen=GetDC(NULL);
@@ -130,9 +157,9 @@ int main(int argc,char **argv)
         else printf("quadrant %u got=%08lx want=%08lx\n",i,(unsigned long)got,(unsigned long)palette[i]);
     }
     if (screen) ReleaseDC(NULL,screen);
-    bool ok=exited&&code==0&&restored&&match==4;
-    printf("restore mode=%lux%lux%lu child=%lu samples=%u/4 %s\n",
-           now.dmPelsWidth,now.dmPelsHeight,now.dmBitsPerPel,code,match,ok?"PASS":"FAIL");
+    bool ok=exited&&code==0&&restored&&leaked==0&&match==4;
+    printf("restore mode=%lux%lux%lu child=%lu preRedrawLeaks=%u samples=%u/4 %s\n",
+           now.dmPelsWidth,now.dmPelsHeight,now.dmBitsPerPel,code,leaked,match,ok?"PASS":"FAIL");
     fflush(stdout);
     Sleep(850); /* allow the host test harness to inspect scanout */
     DestroyWindow(w);

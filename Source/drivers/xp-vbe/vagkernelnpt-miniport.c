@@ -54,7 +54,8 @@ static NTSTATUS NTAPI VagGuardVideoDeviceControl(PDEVICE_OBJECT device, PIRP irp
     ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
     if (code == VAG_USERMEM_COPY_IOCTL) return VagCopyUserMemory(irp, stack);
     if ((code == VAG_NPT_VIDEO_IOCTL || code == VAG_CURSOR_VIDEO_IOCTL ||
-         code == VAG_PRESENT_SYNC_IOCTL) && irp->RequestorMode != KernelMode) {
+         code == VAG_PRESENT_SYNC_IOCTL || code == VAG_QUERY_APERTURE_IOCTL) &&
+        irp->RequestorMode != KernelMode) {
         irp->IoStatus.Status = STATUS_ACCESS_DENIED;
         irp->IoStatus.Information = 0;
         IoCompleteRequest(irp, IO_NO_INCREMENT);

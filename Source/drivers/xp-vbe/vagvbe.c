@@ -774,6 +774,16 @@ static BOOLEAN VAG_STDCALL VagVbeStartIO(
         }
         break;
 
+    case VAG_QUERY_APERTURE_IOCTL:
+        if (!RequestPacket->OutputBuffer || RequestPacket->OutputBufferLength < sizeof(ULONG)) {
+            Status = ERROR_INSUFFICIENT_BUFFER;
+        } else {
+            *(PULONG)RequestPacket->OutputBuffer = Ext->SharedApertureSize;
+            Info = sizeof(ULONG);
+            Status = NO_ERROR;
+        }
+        break;
+
     case IOCTL_VIDEO_VAGVBE_SET_CUSTOM_MODE:
         if (RequestPacket->InputBufferLength < sizeof(ULONG)*3) {
             Status = ERROR_INSUFFICIENT_BUFFER;
