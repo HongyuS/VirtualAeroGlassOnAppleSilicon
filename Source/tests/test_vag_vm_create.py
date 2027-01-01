@@ -892,7 +892,8 @@ class TestSyntheticMultilingualParsingAndXML(unittest.TestCase):
         self.assertIn("S-1-5-32-544", xp_text_full)
         self.assertIn("AutoAdminLogon", xp_text_full)
         self.assertIn("VAG_USERNAME", xp_text_full)
-        self.assertLess(xp_text_full.index("install-harness-xp.cmd"), xp_text_full.index('"%TOOLS_DIR%\\Setup.exe"'))
+        self.assertIn(r'if exist "%TOOLS_DIR%\SetupFull.exe" set "TOOLS_SETUP=SetupFull.exe"', xp_text_full)
+        self.assertLess(xp_text_full.index("install-harness-xp.cmd"), xp_text_full.index('"%TOOLS_DIR%\\!TOOLS_SETUP!"'))
         xp_exec_lines = "\n".join(
             line.strip().lower()
             for line in xp_text_full.splitlines()

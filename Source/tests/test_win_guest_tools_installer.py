@@ -254,6 +254,40 @@ class SetupCppLogicAndBuildTests(unittest.TestCase):
             self.assertIn('api-ms-win-', text)
             self.assertTrue(text.rstrip().endswith('exit /b 0'))
 
+    def test_xp_neptune_driver_requires_a_present_and_bound_device(self) -> None:
+        cpp_text = SETUP_CPP.read_text(encoding='utf-8')
+        select = cpp_text.split('std::wstring ResolveDriverInfPath(', 1)[1].split(
+            'std::wstring ResolveVioFsInfPath(', 1)[0]
+        self.assertIn('FileExists(xpUnified) && !CollectXpNeptuneHardwareIds().empty()', select)
+        collect = cpp_text.split('std::vector<std::wstring> CollectXpNeptuneHardwareIds() {', 1)[1].split(
+            'void WriteInstalledDisplayDriversReg(', 1)[0]
+        self.assertIn('DIGCF_ALLCLASSES | DIGCF_PRESENT', collect)
+        self.assertIn('if (IsXpNeptuneHardwareId(id)) appendUnique(ids, id);', collect)
+        self.assertNotIn('if (out.empty())', collect)
+        install = cpp_text.split('bool InstallLegacyPnPDisplayDriver(', 1)[1].split(
+            'bool CopyFileOverwriteWritable(', 1)[0]
+        self.assertIn('if (bound && unified) {\n        if (!InstallXpNeptuneUnifiedPostInstall', install)
+        self.assertIn('if (hadError || !anyNoDevInst || !staged) return false;', install)
+
+        driver = (SETUP_DIR / 'setup-xp.c').read_text(encoding='utf-8')
+        full = (SETUP_DIR / 'setup-full-xp.c').read_text(encoding='utf-8-sig')
+        self.assertIn('if (error == ERROR_NO_MORE_ITEMS)', driver)
+        self.assertIn('result = ERROR_NOT_FOUND;', driver)
+        self.assertIn('Good(driverCode)||driverCode==ERROR_NOT_FOUND', full)
+        self.assertIn('driverOnly&&driverCode==ERROR_NOT_FOUND', full)
+
+    def test_xp_system_icd_does_not_search_for_its_backend(self) -> None:
+        source = (SOURCE / 'drivers' / 'xp-neptune' / 'xpopengl32.cpp').read_text(encoding='utf-8')
+        loader = source.split('static HMODULE load_local_d3d9() {', 1)[1].split(
+            '/* ---- Math helpers', 1)[0]
+        self.assertIn('GetSystemDirectoryW(path, MAX_PATH)', loader)
+        self.assertIn('vagd3d9.dll', loader)
+        self.assertIn('if (!length || length >= MAX_PATH) return NULL;', loader)
+        self.assertIn('if (prefix > MAX_PATH - sizeof(backend) / sizeof(backend[0])) return NULL;', loader)
+        self.assertEqual(loader.count('LoadLibraryW(path)'), 1)
+        self.assertNotIn('LoadLibraryA', loader)
+        self.assertNotIn('xpnpt', loader)
+
     def test_driver_verify_logic_cpp_unit_suite(self) -> None:
         compiler = shutil.which('clang++') or shutil.which('c++')
         if not compiler:

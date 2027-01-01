@@ -16,7 +16,7 @@ final class HvfHostmemBgOverlayTest {
     nonisolated(unsafe) static var current: HvfHostmemBgOverlayTest?
 
     let ramBytes: UInt64 = 16 << 20
-    let bar4GPA: UInt64 = 0x1_0000_0000   // 4 GiB (above 16 MiB RAM, 16 KiB aligned)
+    let bar4GPA: UInt64 = CommandLine.arguments.contains("--low-bar") ? 0xe0000000 : 0x1_0000_0000
     let bar4Bytes: UInt64 = 0x20_0000     // 2 MiB
     var ram: UnsafeMutableRawPointer!
     var bgBuf: UnsafeMutableRawPointer!
@@ -105,14 +105,14 @@ final class HvfHostmemBgOverlayTest {
         blobBuf.storeBytes(of: blobPat1, toByteOffset: 0x0000, as: UInt64.self)
         blobBuf.storeBytes(of: blobPat2, toByteOffset: 0x1000, as: UInt64.self)
 
-        // Page tables: identity-map 0..16 MiB (2 MiB pages) and BAR4 0x1_0000_0000..+64 KiB (4 KiB pages)
+        // Page tables: identity-map RAM (2 MiB pages) and either low or high BAR4 (4 KiB pages).
         storeU64(pml4GPA, pdptGPA | 0x3)
         storeU64(pdptGPA + 0 * 8, pdRamGPA | 0x3)
-        storeU64(pdptGPA + 4 * 8, pdBar4GPA | 0x3) // 4 * 1 GiB = 0x1_0000_0000
+        storeU64(pdptGPA + ((bar4GPA >> 30) & 0x1ff) * 8, pdBar4GPA | 0x3)
         for i in 0..<8 {
             storeU64(pdRamGPA + UInt64(i * 8), UInt64(i << 21) | 0x83)
         }
-        storeU64(pdBar4GPA, ptBar4GPA | 0x3)
+        storeU64(pdBar4GPA + ((bar4GPA >> 21) & 0x1ff) * 8, ptBar4GPA | 0x3)
         for i in 0..<16 {
             storeU64(ptBar4GPA + UInt64(i * 8), (bar4GPA + UInt64(i * 0x1000)) | 0x63)
         }
@@ -260,6 +260,26 @@ final class HvfHostmemBgOverlayTest {
         engine_prepare_count(h0, 2)
         engine_set_tsc(h0, 0, 0, 0, 1)
 
+        guard !engine_register_hostmem(h0, 0x200000, bgBuf, bar4Bytes),
+              !engine_register_hostmem(h0, 0xfee00000, bgBuf, bar4Bytes),
+              !engine_register_hostmem(h0, bar4GPA + 1, bgBuf, bar4Bytes),
+              !engine_register_hostmem(h0, bar4GPA, bgBuf, bar4Bytes - 1),
+              !engine_register_hostmem(h0, UInt64.max - 0xfff, bgBuf, bar4Bytes) else {
+            fputs("FAIL unsafe BAR4 registration accepted\n", stderr)
+            return 3
+        }
+        let occupiedPCI: UInt64 = 0xd0000000
+        guard engine_map_direct(h0, occupiedPCI, bgBuf, bar4Bytes) else {
+            fputs("FAIL could not establish occupied test PCI mapping\n", stderr)
+            return 4
+        }
+        let overlappingAccepted = engine_register_hostmem(h0, occupiedPCI, bgBuf, bar4Bytes)
+        engine_unmap_direct(h0, occupiedPCI, bar4Bytes)
+        guard !overlappingAccepted else {
+            fputs("FAIL overlapping direct BAR4 registration accepted\n", stderr)
+            return 5
+        }
+        print("PASS invalid/overlapping BAR4 registrations rejected")
         // Register BAR4 hostmem with demand-paged background RAM backing
         guard engine_register_hostmem(h0, bar4GPA, bgBuf, bar4Bytes) else {
             fputs("FAIL engine_register_hostmem returned false\n", stderr)
