@@ -66,6 +66,20 @@ REQUIRED_DRIVER_FILES_XP_X86 = (
     'vagvbe.sys',
     'viogpu_xp.inf',
 )
+REQUIRED_DRIVER_FILES_XP_X86_UNIFIED = (
+    'vagvbe.sys',
+    'vagdisp.dll',
+    'xpnpt.sys',
+    'xpnpt.inf',
+    'vaggl.dll',
+    'vagd3d9.dll',
+)
+REQUIRED_APP_LOCAL_FILES_XP_X86 = (
+    'd3d9.dll',
+    'd3d8.dll',
+    'ddraw.dll',
+    'opengl32.dll',
+)
 
 REQUIRED_VIOFS_FILES = (
     'viofs.sys',
@@ -583,6 +597,10 @@ def build_guest_tools_version_metadata(kv: dict[str, str], root_cert_bundle_over
         meta['driver_cert_mode'] = kv['DriverCertMode']
     if kv.get('DriverCertThumbprint'):
         meta['driver_cert_thumbprint'] = kv['DriverCertThumbprint']
+    if kv.get('DriverVerXpX86'):
+        xp_ver = kv['DriverVerXpX86']
+        meta['driver_ver_xp_x86'] = xp_ver
+        meta['driver_version_xp_x86'] = _dotted_driver_ver(xp_ver)
     if kv.get('WinFspVersion'):
         meta['winfsp_version'] = kv['WinFspVersion']
 
@@ -647,6 +665,32 @@ def _verify_required_files(pkg_dir: Path, required_files: tuple[str, ...], label
             raise FileNotFoundError(f'Missing required {label} driver file: {p}')
 
 
+def verify_xp_x86_package(pkg_dir: Path, label: str = 'XP x86') -> str:
+    """Accept either the unified XP Neptune 2D/3D package or the legacy 2D-only package."""
+    unified_missing = [n for n in REQUIRED_DRIVER_FILES_XP_X86_UNIFIED if not (pkg_dir / n).is_file()]
+    legacy_missing = [n for n in REQUIRED_DRIVER_FILES_XP_X86 if not (pkg_dir / n).is_file()]
+    if not unified_missing:
+        app_local = pkg_dir / 'app-local'
+        app_missing = [n for n in REQUIRED_APP_LOCAL_FILES_XP_X86 if not (app_local / n).is_file()]
+        if app_missing:
+            raise FileNotFoundError(
+                f'Missing required {label} app-local file(s): '
+                + ', '.join(str(app_local / n) for n in app_missing)
+            )
+        return 'unified'
+    if not legacy_missing:
+        return 'legacy'
+    raise FileNotFoundError(
+        f'Incomplete {label} driver package: unified missing={unified_missing}, '
+        f'legacy missing={legacy_missing}'
+    )
+
+
+def xp_x86_inf_path(pkg_dir: Path) -> Path:
+    unified_inf = pkg_dir / 'xpnpt.inf'
+    return unified_inf if unified_inf.is_file() else (pkg_dir / 'viogpu_xp.inf')
+
+
 def verify_no_proprietary_updates(stage: Path) -> None:
     """Fail-closed check ensuring ZERO proprietary .msu/.cab archives enter VirtualAeroGlassTools.iso."""
     forbidden_updates = [
@@ -686,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--drivers-signed-x64', type=Path, default=None,
                         help='Path to Microsoft WHCP-signed Win11 (build 22000+) x64 viogpu3d directory')
     parser.add_argument('--drivers-xp-x86', type=Path, default=None,
-                        help='Path to XP SP3 x86 2D XDDM driver directory (vagvbe.sys + viogpu_xp.inf)')
+                        help='Path to XP SP3 x86 signed unified Neptune package (or legacy 2D XDDM package)')
     parser.add_argument('--drivers-viofs-win7-x64', type=Path, default=None,
                         help='Path to signed Win7 SP1 x64 viofs driver directory')
     parser.add_argument('--drivers-viofs-win7-x86', type=Path, default=None,
@@ -709,6 +753,10 @@ def main(argv: list[str] | None = None) -> int:
                         help='Path to x86 vag-agent-x86.exe (defaults to manifest or Source/Build/Win7-Drivers/agent/vag-agent-x86.exe)')
     parser.add_argument('--setup', type=Path, default=None,
                         help='Path to Setup.exe GUI installer (defaults to manifest or sibling/default Setup.exe if present)')
+    parser.add_argument('--xp-full-setup', type=Path,
+                        help='Optional WDK7 XP full setup GUI; delegates other systems to the original SetupCore.exe')
+    parser.add_argument('--xp-setup', type=Path,
+                        help='WDK 7.1 setup-xp executable for a separately test-signed unified XP package')
     parser.add_argument('--agent-version', default=detect_default_agent_version(source),
                         help='Agent semantic version recorded in VERSION.txt')
     parser.add_argument('--version-json-out', type=Path,
@@ -774,16 +822,21 @@ def main(argv: list[str] | None = None) -> int:
     driver_dir_modern_x86 = resolve_optional_track(args.drivers_modern_x86, 'modern_x86', '-modern-x86', REQUIRED_DRIVER_FILES_X86, 'Modern x86')
 
     driver_dir_xp_x86: Path | None = None
+    xp_x86_mode = ''
     if args.drivers_xp_x86 is not None:
         driver_dir_xp_x86 = args.drivers_xp_x86.resolve()
-        _verify_required_files(driver_dir_xp_x86, REQUIRED_DRIVER_FILES_XP_X86, 'XP x86')
+        xp_x86_mode = verify_xp_x86_package(driver_dir_xp_x86, 'XP x86')
     elif 'xp_x86' in manifest_drivers:
         driver_dir_xp_x86 = manifest_drivers['xp_x86']
-        _verify_required_files(driver_dir_xp_x86, REQUIRED_DRIVER_FILES_XP_X86, 'XP x86')
+        xp_x86_mode = verify_xp_x86_package(driver_dir_xp_x86, 'XP x86')
     elif auto_discover_siblings:
         default_xp_dir = win7_dir / 'xp-x86'
-        if default_xp_dir.is_dir() and all((default_xp_dir / f).is_file() for f in REQUIRED_DRIVER_FILES_XP_X86):
-            driver_dir_xp_x86 = default_xp_dir.resolve()
+        if default_xp_dir.is_dir():
+            try:
+                xp_x86_mode = verify_xp_x86_package(default_xp_dir, 'XP x86')
+                driver_dir_xp_x86 = default_xp_dir.resolve()
+            except FileNotFoundError:
+                driver_dir_xp_x86 = None
 
     def resolve_optional_viofs(explicit: Path | None, key: str, default_subdir: str, label: str) -> Path | None:
         if explicit is not None:
@@ -930,6 +983,24 @@ def main(argv: list[str] | None = None) -> int:
             if default_setup.is_file():
                 setup_exe = default_setup
 
+    xp_cert: ValidatedCertChain | None = None
+    if args.xp_full_setup is not None:
+        if args.xp_setup is None or driver_dir_xp_x86 is None or xp_x86_mode != 'unified':
+            parser.error('--xp-full-setup requires --xp-setup and a unified XP package')
+        if not args.xp_full_setup.is_file():
+            raise FileNotFoundError(f'Missing XP full setup executable: {args.xp_full_setup}')
+        _verify_required_files(driver_dir_xp_x86, ('vagxpdisplay.exe',), 'XP display companion')
+    if args.xp_setup is not None:
+        if setup_exe is None or xp_x86_mode != 'unified' or driver_dir_xp_x86 is None:
+            parser.error('--xp-setup requires the full Setup.exe and a unified XP package')
+        if not args.xp_setup.is_file():
+            raise FileNotFoundError(f'Missing XP setup executable: {args.xp_setup}')
+        xp_cert = validate_catalog_file(
+            driver_dir_xp_x86 / 'xpnpt.cat', expected_digest_alg='sha1', strict_digest_alg=True
+        )
+        if xp_cert.mode != 'self-signed':
+            raise CertValidationError('--xp-setup requires a self-signed XP driver catalog')
+
     tools_src = source / 'tools/WinGuestTools'
     install_bat = tools_src / 'InstallTools.bat'
     tls_fix_bat = tools_src / 'InstallTLSFix.bat'
@@ -1027,9 +1098,20 @@ def main(argv: list[str] | None = None) -> int:
                     shutil.copy2(driver_dir_modern_x86 / name, stage / 'drivers/wddm-modern-x86' / name)
 
         if driver_dir_xp_x86 is not None:
-            for entry in sorted(driver_dir_xp_x86.iterdir()):
-                if entry.is_file() and entry.suffix.lower() in ('.sys', '.inf', '.cat', '.txt'):
-                    shutil.copy2(entry, stage / 'drivers/xp-x86' / entry.name)
+            if xp_x86_mode == 'unified':
+                xp_files = REQUIRED_DRIVER_FILES_XP_X86_UNIFIED + ('xpnpt.cat', 'vagxpdisplay.exe')
+            else:
+                xp_files = REQUIRED_DRIVER_FILES_XP_X86 + ('viogpu_xp.cat',)
+            for name in xp_files:
+                entry = driver_dir_xp_x86 / name
+                if entry.is_file():
+                    shutil.copy2(entry, stage / 'drivers/xp-x86' / name)
+            if xp_x86_mode == 'unified':
+                app_local_src = driver_dir_xp_x86 / 'app-local'
+                app_local_dst = stage / 'drivers/xp-x86/app-local'
+                app_local_dst.mkdir(parents=True, exist_ok=True)
+                for name in REQUIRED_APP_LOCAL_FILES_XP_X86:
+                    shutil.copy2(app_local_src / name, app_local_dst / name)
 
         repo_root = source.parent
         staged_license_relpaths: list[str] = []
@@ -1103,9 +1185,23 @@ def main(argv: list[str] | None = None) -> int:
             shutil.copy2(agent_exe_x86, stage / 'agent/vag-agent-x86.exe')
 
         if setup_exe is not None:
-            shutil.copy2(setup_exe, stage / 'Setup.exe')
+            if xp_cert is not None:
+                if args.xp_full_setup is not None:
+                    shutil.copy2(setup_exe, stage / 'SetupCore.exe')
+                    shutil.copy2(args.xp_full_setup, stage / 'SetupFull.exe')
+                else:
+                    shutil.copy2(setup_exe, stage / 'SetupFull.exe')
+                shutil.copy2(args.xp_setup, stage / 'Setup.exe')
+                _write_der_cert_checked(xp_cert.leaf.raw_der, stage / 'drivers/xp-x86/xpnpt.cer')
+            else:
+                shutil.copy2(setup_exe, stage / 'Setup.exe')
             if autorun_inf.is_file():
-                write_crlf_file(autorun_inf, stage / 'autorun.inf')
+                if xp_cert is not None:
+                    # Setup.exe is the display-only helper on separately signed XP media.
+                    autorun_text = autorun_inf.read_text(encoding='utf-8')
+                    write_crlf_file(None, stage / 'autorun.inf', autorun_text.replace('Setup.exe', 'SetupFull.exe'))
+                else:
+                    write_crlf_file(autorun_inf, stage / 'autorun.inf')
 
         write_crlf_file(install_bat, stage / 'tools/InstallTools.bat')
         if tls_fix_bat.is_file():
@@ -1126,8 +1222,10 @@ def main(argv: list[str] | None = None) -> int:
             extra_cats.append(('modern_x64', driver_dir_modern / 'viogpu3d.cat', 'sha256'))
         if driver_dir_modern_x86 is not None:
             extra_cats.append(('modern_x86', driver_dir_modern_x86 / 'viogpu3d.cat', 'sha256'))
-        if driver_dir_xp_x86 is not None and (driver_dir_xp_x86 / 'viogpu_xp.cat').is_file():
-            extra_cats.append(('xp_x86', driver_dir_xp_x86 / 'viogpu_xp.cat', 'sha1'))
+        if driver_dir_xp_x86 is not None and xp_cert is None:
+            xp_cat = driver_dir_xp_x86 / ('xpnpt.cat' if xp_x86_mode == 'unified' else 'viogpu_xp.cat')
+            if xp_cat.is_file():
+                extra_cats.append(('xp_x86', xp_cat, 'sha1'))
         if viofs_win7_x64 is not None:
             extra_cats.append(('viofs_win7_x64', viofs_win7_x64 / 'viofs.cat', 'sha1'))
         if viofs_win7_x86 is not None:
@@ -1183,6 +1281,10 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if setup_exe is not None:
             version_lines.append('Setup=Setup.exe')
+            if xp_cert is not None:
+                version_lines.append('SetupFull=SetupFull.exe')
+                if args.xp_full_setup is not None:
+                    version_lines.append('SetupCore=SetupCore.exe')
         version_lines.append('Installer=tools/InstallTools.bat')
         if tls_fix_bat.is_file():
             version_lines.append('TLSFix=tools/InstallTLSFix.bat')
@@ -1233,11 +1335,14 @@ def main(argv: list[str] | None = None) -> int:
                 f'DriverVerModernX86={driver_ver_mod_x86}',
             ])
         if driver_dir_xp_x86 is not None:
-            driver_ver_xp = parse_driver_version(driver_dir_xp_x86 / 'viogpu_xp.inf')
+            driver_ver_xp = parse_driver_version(xp_x86_inf_path(driver_dir_xp_x86))
             version_lines.extend([
                 'DriverPackageXpX86=xp-x86',
                 f'DriverVerXpX86={driver_ver_xp}',
+                f'DriverModeXpX86={xp_x86_mode}',
             ])
+            if xp_cert is not None:
+                version_lines.append(f'DriverCertThumbprintXpX86={xp_cert.leaf.sha1_thumbprint}')
         if agent_exe_x86 is not None:
             version_lines.append('AgentX86=vag-agent-x86.exe')
         if viofs_win7_x64 is not None:

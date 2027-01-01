@@ -203,6 +203,13 @@ goto :have_nt_version
 if not defined WIN_MINOR_DEC set "WIN_MINOR_DEC=0"
 set "WIN_VER=%WIN_MAJOR_DEC%.%WIN_MINOR_DEC%"
 :have_nt_version
+set "WIN_CSD_DEC=0"
+if "%WIN_VER%"=="5.1" (
+    "%SYSNATIVE%\reg.exe" query "HKLM\SYSTEM\CurrentControlSet\Control\Windows" /v CSDVersion > "%REG_OUT%" 2>nul
+    for /f "usebackq tokens=1,2,3" %%A in ("%REG_OUT%") do (
+        if /I "%%A"=="CSDVersion" set /a WIN_CSD_DEC=%%C 2>nul
+    )
+)
 if defined REG_OUT if exist "%REG_OUT%" del /f /q "%REG_OUT%" >nul 2>&1
 if not defined WIN_MAJOR_DEC set "WIN_MAJOR_DEC=0"
 if not defined WIN_MINOR_DEC set "WIN_MINOR_DEC=0"
@@ -240,7 +247,8 @@ if "%WIN_VER%"=="6.1" (
         set "DRV_INF=%ROOT%drivers\viogpu3d\viogpu3d.inf"
     )
 ) else if "%IS_PRE_VISTA%"=="1" (
-    if exist "%ROOT%drivers\xp-%ARCH%\viogpu_xp.inf" set "DRV_INF=%ROOT%drivers\xp-%ARCH%\viogpu_xp.inf"
+    if /I "%ARCH%"=="x86" if "%WIN_VER%"=="5.1" if "%WIN_BUILD_DEC%"=="2600" if %WIN_CSD_DEC% GEQ 768 if exist "%ROOT%drivers\xp-x86\xpnpt.inf" set "DRV_INF=%ROOT%drivers\xp-x86\xpnpt.inf"
+    if not defined DRV_INF if exist "%ROOT%drivers\xp-%ARCH%\viogpu_xp.inf" set "DRV_INF=%ROOT%drivers\xp-%ARCH%\viogpu_xp.inf"
 ) else if "%WIN_VER%"=="6.0" (
     if exist "%ROOT%drivers\vista-%ARCH%\viogpu3d.inf" set "DRV_INF=%ROOT%drivers\vista-%ARCH%\viogpu3d.inf"
 ) else if %WIN_MAJOR_DEC% GEQ 10 (
@@ -365,19 +373,7 @@ goto :after_cert
 
 :after_cert
 
-if "%HAS_PNPUTIL%"=="0" (
-    echo [2/5] Skipping BCD test-signing ^(bcdedit/pnputil absent on NT %WIN_VER%.%WIN_BUILD_DEC%^).
-    echo [3/5] Installing legacy display driver ^(%ARCH%^)...
-    "%SYSNATIVE%\rundll32.exe" setupapi.dll,InstallHinfSection DefaultInstall 132 "%DRV_INF%"
-    if errorlevel 1 (
-        echo ERROR: Legacy display driver install failed.
-        >> "%INSTALL_LOG%" echo ERROR: Legacy display driver install failed.
-        goto :fail
-    )
-    set "NEEDS_REBOOT=1"
-    >> "%INSTALL_LOG%" echo [OK] Installed legacy display driver INF
-    goto :after_driver_steps
-)
+if "%HAS_PNPUTIL%"=="0" goto :install_legacy_xp
 
 echo [2/5] Enabling Windows test-signing mode...
 set "TESTSIGNING_ACTIVE=0"
@@ -1157,6 +1153,36 @@ if exist "%PFR_OUT%" (
 )
 if defined PFR_OUT if exist "%PFR_OUT%" del /f /q "%PFR_OUT%" >nul 2>&1
 endlocal & exit /b %PFR_FOUND%
+
+:install_legacy_xp
+echo [2/5] Skipping BCD test-signing ^(bcdedit/pnputil absent on NT %WIN_VER%.%WIN_BUILD_DEC%^).
+if /I "%DRV_INF%"=="%ROOT%drivers\xp-x86\xpnpt.inf" if exist "%ROOT%Setup.exe" goto :install_xp_unified
+echo [3/5] Installing legacy display driver ^(%ARCH%^)...
+"%SYSNATIVE%\rundll32.exe" setupapi.dll,InstallHinfSection DefaultInstall 132 "%DRV_INF%"
+if errorlevel 1 (
+    echo ERROR: Legacy display driver install failed.
+    >> "%INSTALL_LOG%" echo ERROR: Legacy display driver install failed.
+    goto :fail
+)
+set "NEEDS_REBOOT=1"
+>> "%INSTALL_LOG%" echo [OK] Installed legacy display driver INF
+goto :after_driver_steps
+
+:install_xp_unified
+echo [3/5] Installing XP Neptune 2D/3D display driver ^(xpnpt.inf^)...
+>> "%INSTALL_LOG%" echo [3/5] Installing XP Neptune 2D/3D display driver via Setup.exe /xpdriveronly
+"%ROOT%Setup.exe" /quiet /norestart /xpdriveronly
+set "XPDRV_RC=%errorlevel%"
+if "%XPDRV_RC%"=="3010" set "NEEDS_REBOOT=1"
+if "%XPDRV_RC%"=="0" goto :xp_unified_ok
+if "%XPDRV_RC%"=="3010" goto :xp_unified_ok
+echo ERROR: XP Neptune display driver install failed ^(exit code %XPDRV_RC%^).
+>> "%INSTALL_LOG%" echo ERROR: XP Neptune display driver install failed ^(exit code %XPDRV_RC%^).
+goto :fail
+:xp_unified_ok
+set "NEEDS_REBOOT=1"
+>> "%INSTALL_LOG%" echo [OK] Installed XP Neptune 2D/3D display driver
+goto :after_driver_steps
 
 :fail
 echo.
