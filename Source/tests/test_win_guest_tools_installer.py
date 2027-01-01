@@ -195,6 +195,10 @@ class InstallToolsBatchTests(unittest.TestCase):
         ):
             self.assertIn(expected, self.bat_text)
 
+        agent_txt = (SOURCE / 'tools' / 'WinGuestAgent' / 'vag_agent.cpp').read_text(encoding='utf-8')
+        self.assertIn(r'lowSvc == L"xpnpt"', agent_txt)
+        self.assertIn(r'containsInsensitive(infPath, L"xpnpt")', agent_txt)
+
         # Ensure batch/cmd scripts remain pure ASCII for legacy cmd.exe codepage safety
         for script_path in (INSTALL_BAT, SETUP_CMD, AGENT_CMD):
             raw = script_path.read_bytes()

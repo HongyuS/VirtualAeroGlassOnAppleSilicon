@@ -2,7 +2,7 @@
 
 This guide covers building the complete **Virtual Aero Glass** stack from source:
 
-1. **Multi-OS Windows Guest Drivers & Guest Agent** (Microsoft WHCP-signed Windows 11 x64 `viogpu3d.sys` & WHQL-signed `viofs.sys` for Secure Boot mode without Test Mode; plus custom-built Vista SP2 x64/x86 WDDM 1.0, Win7 SP1 x64/x86 WDDM 1.1, Win8/8.1 x64/x86 WDDM 1.2/1.3, Win10/11 x64/x86 WDDM 2.2, WinXP SP3 x86 XDDM 2D `vagvbe.sys`, VirtIO-FS `viofs.sys` + `virtiofs.exe` + official WinFsp v2.2 MSI, Mesa Venus Vulkan 1.4 ICD, Khronos `vulkan-1.dll`, Gallium WGL tiered OpenGL ICD, plus `vag-agent.exe`, `vag-agent-x86.exe`, and `Setup.exe`).
+1. **Multi-OS Windows Guest Drivers & Guest Agent** (Microsoft WHCP-signed Windows 11 x64 `viogpu3d.sys` & WHQL-signed `viofs.sys` for Secure Boot mode without Test Mode; plus custom-built Vista SP2 x64/x86 WDDM 1.0, Win7 SP1 x64/x86 WDDM 1.1, Win8/8.1 x64/x86 WDDM 1.2/1.3, Win10/11 x64/x86 WDDM 2.2, WinXP SP3 x86 unified XPDM 2D/3D Neptune driver built with WDK 7.1, VirtIO-FS `viofs.sys` + `virtiofs.exe` + official WinFsp v2.2 MSI, Mesa Venus Vulkan 1.4 ICD, Khronos `vulkan-1.dll`, Gallium WGL tiered OpenGL ICD, plus `vag-agent.exe`, `vag-agent-x86.exe`, and `Setup.exe`).
 2. **macOS Host Runtime** (`ANGLE`, `libepoxy`, `DXMT Neptune`, `d3dmetal-native`, `KosmicKrisp`, `virglrenderer` with Neptune + Venus, `libtpms` + `swtpm` vTPM 2.0, `Zydis`, `HybridHypervisor`, `QEMU`, verified `OVMF` firmware) on Apple silicon.
 3. **Self-Contained `Virtual Aero Glass.app` + `VirtualAeroGlass.dmg` / `.zip` + `VirtualAeroGlassTools.iso`** release bundle.
 
@@ -43,6 +43,7 @@ All external GPU, vTPM, Vulkan, VirtIO-FS, and Windows driver components are pin
 ### Prerequisites (Windows x64 or Windows ARM64)
 - **Visual Studio 2022** with *Desktop development with C++* (x64 & x86 MSVC build tools + CMake tools for building Khronos `Vulkan-Loader`)
 - **Windows Driver Kit (WDK)** `10.0.26100` (providing `d3d10umddi.h`, `d3dkmthk.h`, `Inf2Cat.exe`, `signtool.exe`, and Microsoft-signed Windows SDK `dxil.dll` for Windows 10/11 `OpenGLOn12`)
+- **Windows Driver Kit (WDK) 7.1.0 (`7600.16385.1`)** for building the unified Windows XP SP3 x86 XPDM 2D/3D driver package (`Source/scripts/ensure-wdk71.ps1 -InstallDir C:\wdk-7.1` provisions a self-contained x86+amd64 WDK 7.1 tree from Microsoft's official ISO with SHA-256 verification and the `.NET 4.x` `Inf2Cat.exe.config` shim)
 - **WinFlexBison** (`win_flex` and `win_bison` on `PATH`, required by Meson for Mesa's GLSL lexer/parser when building OpenGL):
   ```powershell
   choco install -y winflexbison3
@@ -71,7 +72,7 @@ What this script does automatically:
 2. Resolves or automatically downloads and SHA-256 verifies:
    - MIT **[YY-Thunks `v1.2.3`](https://github.com/Chuyu-Team/YY-Thunks)** (pass `-YyThunksDir <dir>` or set `YY_THUNKS_DIR` to reuse a cached directory).
    - Official signed **[WinFsp `v2.2.26323`](https://github.com/winfsp/winfsp)** MSI (pass `-WinFspCacheDir <dir>` or set `WINFSP_CACHE_DIR` to reuse a cached directory), extracting its SDK headers/libs to link `virtiofs.exe` / `virtiofs-x86.exe`.
-3. Compiles **both x64 and x86 (Win32)** `viogpu3d.sys` (Vista WDDM 1.0, Win7 WDDM 1.1, Win8/8.1 WDDM 1.2/1.3, Win10/11 WDDM 2.2), `viogpuap.exe`, `vgpusrv.exe`, `viofs.sys` + `virtiofs.exe` / `virtiofs-x86.exe`, and Windows XP SP3 x86 `vagvbe.sys` (XDDM 2D) via MSBuild. For 32-bit KMD and KMDF 1.9 linkage on WDK 26100+, the script resolves or extracts WDK `10.0.22621.0` `km\x86` and KMDF 1.9 libraries side-by-side (or accepts `-Wdk22621KmX86` / `-Wdk22621Kmdf19`).
+3. Compiles **both x64 and x86 (Win32)** `viogpu3d.sys` (Vista WDDM 1.0, Win7 WDDM 1.1, Win8/8.1 WDDM 1.2/1.3, Win10/11 WDDM 2.2), `viogpuap.exe`, `vgpusrv.exe`, and `viofs.sys` + `virtiofs.exe` / `virtiofs-x86.exe` via MSBuild, plus the unified Windows XP SP3 x86 XPDM 2D/3D driver package (`vagvbe.sys`, `vagdisp.dll`, `xpnpt.sys`, `vaggl.dll`, `vagd3d9.dll`, `vagxpdisplay.exe`, and `app-local/*.dll`) via WDK 7.1 (`-Wdk7Path` / `WDK7_PATH`). For 32-bit KMD and KMDF 1.9 linkage on WDK 26100+, the script resolves or extracts WDK `10.0.22621.0` `km\x86` and KMDF 1.9 libraries side-by-side (or accepts `-Wdk22621KmX86` / `-Wdk22621Kmdf19`).
 4. Compiles x64 and x86 Mesa user-mode drivers (`neptune_umd.dll`, `vulkan_virtio.dll`, and `libgallium_wgl.dll` with `d3d12,zink,softpipe`) via Meson + Ninja with static CRT (`-Db_vscrt=mt`), Windows 7 target (`-Dmin-windows-version=7`), and WDK headers, plus official Khronos `vulkan-1.dll` (x64 & x86) via CMake, validating every PE binary via [`win7_pe_validation.py`](../Source/scripts/win7_pe_validation.py) against stock Windows 7 SP1 import/export/architecture rules.
 5. Compiles `vag-agent.exe` (x64, subsystem `5.02`), `vag-agent-x86.exe` (x86, subsystem `5.01`), `Setup.exe` (x86, subsystem `5.01`), and optional `d3dprobe.exe` / `d3dprobe_x86.exe` (when `-BuildProbe` is passed) with static `/MT` + YY-Thunks XP/Vista thunking, validating every binary against Windows 7 SP1 and Windows XP SP3 import gates.
 6. Stages and signs **all 9 graphics driver tracks and 4 VirtIO-FS driver tracks** with the exact same validated certificate (`Win7DriverSigning.ps1`), preserves Microsoft's original Authenticode signature on SDK `dxil.dll` for Windows 10/11 packages, and writes a deterministic **`build-manifest.json`** (schema v1) consumed by `build-win7-guest-tools-iso.py`:
@@ -79,12 +80,13 @@ What this script does automatically:
    - `pkg<MINOR>/` & `pkg<MINOR>-x86/` — Windows 7 SP1 x64 / x86 (WDDM 1.1 + Venus Vulkan + Gallium WGL)
    - `pkg<MINOR>-win8/` & `pkg<MINOR>-win8-x86/` — Windows 8.0 / 8.1 x64 / x86 (WDDM 1.2/1.3 + Venus Vulkan + Gallium WGL)
    - `pkg<MINOR>-modern/` & `pkg<MINOR>-modern-x86/` — Windows 10 / 11 x64 / x86 (WDDM 2.2 + Venus Vulkan + Gallium WGL + SDK `dxil.dll`)
-   - `xp-x86/` — Windows XP SP3 x86 (XDDM 2D `vagvbe.sys` + `viogpu_xp.inf` + optional `viogpu_xp.cat`)
+   - `xp-x86/` — Windows XP SP3 x86 unified XPDM 2D/3D package (`xpnpt.inf`, SHA-1 signed `xpnpt.cat`, `vagvbe.sys`, `vagdisp.dll`, `xpnpt.sys`, `vaggl.dll`, `vagd3d9.dll`, `vagxpdisplay.exe`, and `app-local/{d3d9,d3d8,ddraw,opengl32}.dll`)
    - `viofs-win7-x64/`, `viofs-win7-x86/`, `viofs-modern-x64/`, `viofs-modern-x86/` + `virtiofs/` + `redist/winfsp-2.2.26323.msi`
 
 Optional signing and caching parameters:
 - `-PfxPath C:\path\to\cert.pfx -PfxPassword "..."`: sign with a persistent test-signing `.pfx` (fails closed if invalid or malformed; see [CI-SIGNING.md](./CI-SIGNING.md)).
 - `-CertThumbprint <SHA1>`: sign with a validated certificate already in `Cert:\CurrentUser\My`.
+- `-Wdk7Path <dir>`: path to a space-free WDK 7.1.0 directory (defaults to `WDK7_PATH` or `C:\WinDDK\7600.16385.1`; provision with `Source\scripts\ensure-wdk71.ps1`).
 - `-YyThunksDir <dir>` / `-WinFspCacheDir <dir>`: reuse pre-cached `YY-Thunks v1.2.3` and `winfsp-2.2.26323.msi`.
 - If signing flags are omitted, the script uses an existing valid `WDKTestCert` in `Cert:\CurrentUser\My` or creates a compliant local `CN=Virtual Aero Glass Test Signing` self-signed end-entity code-signing certificate (`CA:FALSE`, `DigitalSignature`, `Code Signing`, `SHA1`).
 

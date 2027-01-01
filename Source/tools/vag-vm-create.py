@@ -482,13 +482,15 @@ def default_hardware_profile(
     else:
         audio_device = "ich9-intel-hda" if chipset == "q35" else "intel-hda"
 
-    # Canonical Tier 2 UX defaults (isomorphic to VIMWindowsProfiles.h):
-    # - WindowsGPU: neptune for all WDDM guests (>= 6000; boots WinPE on BIOS VBE & OVMF GOP),
-    #   vga (Bochs VBE / vagvbe.sys) for pre-WDDM (< 6000).
+    # Canonical UX defaults (isomorphic to VIMWindowsProfiles.h):
+    # - WindowsGPU: neptune for all WDDM guests (>= 6000; boots WinPE on BIOS VBE & OVMF GOP)
+    #   and for Windows XP x86 (5.1.2600, unified XPDM 2D/3D Neptune driver);
+    #   vga for older pre-WDDM guests (Win2k, XP x64, Server 2003).
     # - Retina & 200% Auto Display Scaling: ON for 200%-capable Win8.1+ (>= 9600), OFF for < 9600.
     # - DisplayRefreshRate: 60 Hz for < 8102 (XP/Vista/Win7 pacing), auto (host ProMotion) for >= 8102.
     # - ModernHTTPSEnabled: Vista/Win7 only (6000..7601).
-    windows_gpu = "neptune" if caps.has_wddm else "vga"
+    supports_xpdm_3d = (not caps.is_64bit) and nt_ver.major == 5 and nt_ver.minor == 1 and nt_ver.build == 2600
+    windows_gpu = "neptune" if (caps.has_wddm or supports_xpdm_3d) else "vga"
 
     if not caps.is_64bit and not version_at_least_build(nt_ver, BUILD_INBOX_AHCI):
         cpu_count, memory_mib, disk_gib = 2, 2048, 32

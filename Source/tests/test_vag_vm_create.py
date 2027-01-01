@@ -243,7 +243,9 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
         # Mirror #178 Canonical Windows UX Defaults Matrix across all eras
         cases = [
             # (guest, arch, ver, exp_gpu, exp_retina, exp_mode, exp_auto_dpi, exp_hz, exp_https, exp_auto_off, exp_auto_on)
-            ("winxp", "x86", "5.1.2600", "vga", False, "scaled", False, "60", False, "nearest", "nearest"),
+            ("win2k", "x86", "5.0.2195", "vga", False, "scaled", False, "60", False, "nearest", "nearest"),
+            ("winxp", "x86", "5.1.2600", "neptune", False, "scaled", False, "60", False, "nearest", "nearest"),
+            ("winxp", "x64", "5.2.3790", "vga", False, "scaled", False, "60", False, "nearest", "nearest"),
             ("vista", "x64", "6.0.6002", "neptune", False, "scaled", False, "60", True, "nearest", "metalfx"),
             ("win7", "x64", "6.1.7601", "neptune", False, "scaled", False, "60", True, "nearest", "metalfx"),
             ("win8", "x64", "6.2.9200", "neptune", False, "scaled", False, "auto", False, "nearest", "metalfx"),
@@ -293,6 +295,24 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                 self.assertTrue(pl["ClipboardEnabled"])
                 self.assertTrue(pl["RelativeMouseRawInput"])
                 self.assertTrue(pl["DynamicResolutionEnabled"])
+
+        # Explicit --gpu override preserves caller choice on XP x86 (defaults to neptune)
+        xp_prof = cli.default_hardware_profile("winxp", "x86", "5.1.2600")
+        self.assertEqual(xp_prof.windows_gpu, "neptune")
+        xp_vga_prof = cli.WindowsHardwareProfile(**{**xp_prof.__dict__, "windows_gpu": "vga"})
+        xp_vga_pl = cli._create_machine_plist(
+            identifier="TEST-XP-VGA",
+            profile=xp_vga_prof,
+            disk_gib=xp_vga_prof.disk_gib,
+            ssh_port=2222,
+            smb_port=1445,
+            optical_media=None,
+            express_setup_iso=None,
+            express_floppy=None,
+            install_state="uninstalled",
+        )
+        self.assertEqual(xp_vga_pl["WindowsGPU"], "vga")
+        self.assertEqual(cli.default_hardware_profile("winxp", "x86", "5.1.2419").windows_gpu, "vga")
 
     def test_host_memory_vram_defaults_and_caps(self) -> None:
         live_host = cli.host_physical_memory_mib()

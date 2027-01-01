@@ -2503,9 +2503,9 @@ std::string ReadInstalledDisplayDriverVersion() {
         if (isInboxFallbackDriver(svc, infPath)) return false;
         std::wstring lowSvc = toLowerCopy(svc);
         std::wstring lowSec = toLowerCopy(infSec);
-        if (lowSvc == L"viogpu3d" || lowSvc == L"vagvbe") return true;
-        if (lowSec.rfind(L"viogpu3d_inst", 0) == 0 || lowSec.rfind(L"vagvbe", 0) == 0) return true;
-        if (containsInsensitive(infPath, L"viogpu3d") || containsInsensitive(infPath, L"viogpu_xp")) return true;
+        if (lowSvc == L"viogpu3d" || lowSvc == L"vagvbe" || lowSvc == L"xpnpt") return true;
+        if (lowSec.rfind(L"viogpu3d_inst", 0) == 0 || lowSec.rfind(L"vagvbe", 0) == 0 || lowSec.rfind(L"vagxpdm", 0) == 0) return true;
+        if (containsInsensitive(infPath, L"viogpu3d") || containsInsensitive(infPath, L"xpnpt") || containsInsensitive(infPath, L"viogpu_xp")) return true;
         if (containsInsensitive(matchId, L"ven_1af4&dev_1050")) return true;
         if (containsInsensitive(desc, L"virtio") || containsInsensitive(desc, L"virtual aero glass")) return true;
         return false;

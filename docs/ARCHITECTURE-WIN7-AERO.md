@@ -39,7 +39,7 @@ macOS Host (pure arm64, zero Rosetta 2)
 
 ## 2. Multi-OS WDDM & XPDM Driver Tracks (XP through WDDM 2.2)
 
-`build-win7-drivers.ps1` compiles and signs dedicated driver packages for each Windows WDDM generation from a unified `viogpu-wddm` + `mesa` source base; Windows XP SP3 (x86) ships a dedicated native XPDM 3D driver built with WDK 7.1 (`vagvbe.sys` + `vagdisp.dll`):
+`build-win7-drivers.ps1` compiles and signs dedicated driver packages for each Windows WDDM generation from a unified `viogpu-wddm` + `mesa` source base; Windows XP SP3 (x86) ships a dedicated native XPDM 2D/3D driver package built with WDK 7.1 (`xpnpt.inf`, `xpnpt.cat`, `vagvbe.sys`, `vagdisp.dll`, `xpnpt.sys`, `vaggl.dll`, `vagd3d9.dll`, `vagxpdisplay.exe`, and `app-local/*.dll`):
 
 | Windows Track | Driver Model | Direct3D | Vulkan 1.4 | OpenGL | Notes |
 |---|---|---|---|---|---|
