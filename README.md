@@ -1,6 +1,6 @@
 # Virtual Aero Glass on Apple silicon
 
-Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native, and with **no Rosetta 2**. Windows 11 works right out of the box with **official Microsoft-signed drivers, Secure Boot, and no Test Mode watermark**. You also get real **Windows Vista & Windows 7 Aero Glass**, modern **3D games (DirectX 8–12, Vulkan, OpenGL)**, **one-click Windows install**, and **fast file sharing** between Mac and Windows.
+Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native, and with **no Rosetta 2**. Windows 11 works right out of the box with **official Microsoft-signed drivers, Secure Boot, and no Test Mode watermark**. You also get real **Windows Vista & Windows 7 Aero Glass**, native **Windows XP 3D acceleration**, modern **3D games (DirectX 8–12, Vulkan, OpenGL)**, **one-click Windows install**, and **fast file sharing** between Mac and Windows.
 
 <p align="center">
   <a href="https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Aero Glass"></a>
@@ -17,6 +17,10 @@ Virtual Aero Glass is a community fork and is not affiliated with or endorsed by
 <p align="center">
   <a href="Source/screenshots/showcase_win81_desktop.png"><img src="Source/screenshots/showcase_win81_desktop.png" alt="Windows 8.1 — Crisp Retina desktop with Z: shared folder" width="48%"></a>
   <a href="Source/screenshots/showcase_win10_1507.png"><img src="Source/screenshots/showcase_win10_1507.png" alt="Windows 10 1507 — Classic Windows 10 desktop" width="48%"></a>
+</p>
+<p align="center">
+  <a href="Source/screenshots/showcase_winxp.png"><img src="Source/screenshots/showcase_winxp.png" alt="Windows XP SP3 — Desktop with dxdiag and Virtual Aero Glass XP Neptune Display" width="48%"></a>
+  <a href="Source/screenshots/showcase_winxp_3dmark06_test3.png"><img src="Source/screenshots/showcase_winxp_3dmark06_test3.png" alt="Windows XP SP3 — 3DMark06 HDR1 Canyon Flight (DirectX 9.0c)" width="48%"></a>
 </p>
 <p align="center">
   <a href="Source/screenshots/showcase_win10_22h2_ffxiv.png"><img src="Source/screenshots/showcase_win10_22h2_ffxiv.png" alt="Windows 10 22H2 — Final Fantasy XIV benchmark (DirectX 11)" width="48%"></a>
@@ -38,9 +42,13 @@ Virtual Aero Glass is a community fork and is not affiliated with or endorsed by
 | **Windows 8 / 8.1** | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Crisp Retina scaling · Fast `Z:` shared folders |
 | **Windows 7 SP1** | 64-bit & 32-bit | **Real Aero Glass** (no hacks, Windows Experience Index **7.9**) · DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Fast `Z:` shared folders · Optional modern HTTPS fix |
 | **Windows Vista SP2** | 64-bit & 32-bit | **Real Aero Glass** (WinSAT **5.9**) · DirectX 8–10 (+ DirectX 11 with Microsoft Platform Update) · `Z:` shared folders · Audio out of the box |
-| **Windows XP SP3** | 32-bit | 2D display acceleration · Hands-free Express Install · `Z:` shared folders |
+| **Windows XP SP3** | 32-bit | Native XPDM DirectDraw and Direct3D (original API through D3D9) · OpenGL 1.1–1.5 (tested) · Hands-free Express Install · `Z:` shared folders |
 
 ## How 3D Graphics & Driver Modes Work
+
+**Windows XP graphics:** The XP SP3 x86 Guest Tools package installs the XPDM miniport and display HAL, Neptune transport, and a system OpenGL ICD. XPDM accelerates DirectDraw and Direct3D from the original API through Direct3D 9 using the Windows XP runtime and the built-in DXMT/Metal backend. Targeted native probes cover the original execute-buffer interface introduced with DirectX 2 and used by DirectX 3, the DirectX 5/6 COM interfaces, and Direct3D 7/8/9. DirectX 1 predates Direct3D, and DirectX 4 was never released. OpenGL Extensions Viewer passed the 1.1–1.5 rendering tests, and an offline Counter-Strike 1.6 timedemo ran successfully. The graphics tests cover selected API paths and workloads.
+See the [XP build and installation guide](Source/tools/WinGuestTools/XP-BUILD.md)
+and [native DirectX validation](Source/drivers/xp-vbe/DX-PATH-VALIDATION.md).
 
 Virtual Aero Glass gives you hardware 3D right after install. In **Settings → Graphics**, you can choose your **DirectX backend** — and on Windows 11, you can choose between **Microsoft-signed drivers** or **High Performance mode**:
 
@@ -56,7 +64,7 @@ Virtual Aero Glass gives you hardware 3D right after install. In **Settings → 
 | Driver Mode (Settings → Graphics) | Windows Versions | Secure Boot & Watermark | What You Get |
 |---|---|---|---|
 | **Standard (Microsoft-Signed)** *(default on Windows 11)* | Windows 11 (64-bit) | **Secure Boot ON**, **no watermark** | Uses official Microsoft-signed drivers so Windows 11 stays clean and protected, while still running DirectX 8–12, Vulkan 1.4, and OpenGL games and apps. *(A few locked-down Microsoft Store apps only use DirectX, and heavy DirectX 11 games can run slightly faster in High Performance mode.)* |
-| **High Performance (Test Mode)** | Windows XP–11 (64-bit & 32-bit) | Secure Boot OFF, small "Test Mode" watermark in the corner | **Fastest DirectX 11 gaming speed** and full support for older Windows versions (XP through 10, including Vista & Windows 7 Aero Glass) as well as all desktop and Microsoft Store apps. |
+| **High Performance (Test Mode)** | Windows Vista–11 (64-bit & 32-bit) | Secure Boot OFF, small "Test Mode" watermark in the corner | **Fastest DirectX 11 gaming speed** and full support for older Windows versions (Vista through 10, including Vista & Windows 7 Aero Glass) as well as all desktop and Microsoft Store apps. |
 
 ## Quick Start (3 Easy Steps)
 
@@ -91,13 +99,17 @@ Any **Apple silicon Mac** (M1 / M2 / M3 / M4 series) running **macOS 26 Tahoe** 
 
 ### Does Windows 11 require Windows Test Mode?
 
-No. New 64-bit **Windows 11** VMs use **Standard (Microsoft-Signed)** drivers with **Secure Boot enabled** and **no desktop watermark** — and both built-in DXMT and optional Apple D3DMetal work in this mode. If you want maximum DirectX 11 gaming speed, you can switch to **High Performance (Test Mode)** anytime in **Settings → Graphics → Driver Mode**. Older Windows versions (XP through 10) still use Test Mode.
+No. New 64-bit **Windows 11** VMs use **Standard (Microsoft-Signed)** drivers with **Secure Boot enabled** and **no desktop watermark** — and both built-in DXMT and optional Apple D3DMetal work in this mode. If you want maximum DirectX 11 gaming speed, you can switch to **High Performance (Test Mode)** anytime in **Settings → Graphics → Driver Mode**. Vista through Windows 10 use the custom driver track. Windows XP SP3 x86 uses dedicated XPDM drivers without a Test Mode watermark.
 
 ### How fast is it?
 
 On an Apple M4 Max (`12 vCPU / 24 GB RAM`):
 - **Windows 11 26H2**: Cinebench R23 **`13,725` MT / `1,251` ST**, *Shadow of the Tomb Raider* DX12 **`110–114 FPS`**, *GTA V Enhanced* (`2880×1620` High, DX12) **`114–128 FPS`**, *Black Myth: Wukong* Benchmark (`1080p High`, DX12) **`45 FPS`**, *Final Fantasy XIV* (`1080p High`, built-in DXMT) **`71–75 FPS`**, Unigine Superposition (`1080p Medium`, built-in DXMT) **`162–166 FPS`**.
 - **Windows 7 SP1**: Windows Experience Index **`7.9`**, 3DMark 11 **`P26,379`**, 3DMark Vantage **`P74,211`**, Unigine Heaven **`108.9 FPS`**, and `Z:` shared-folder reads up to **`95.5k IOPS`**.
+
+On an Apple M1 (`4 vCPU / 1 GB RAM`):
+- **Windows XP SP3**: 3DMark03 **`65,538`** (`1384×818`), 3DMark06 **SM2.0 `8,331`** / **HDR/SM3.0 `8,046`** (`1280×800`), 3DMark2001 SE *Nature* up to **`916 FPS`**, 3DMark2000 **`47.64 FPS`** (live scene), and OpenGL Extensions Viewer **1.1–1.5 Passed** (**`181–237 FPS`**, `1376×818`).
+
 
 Full numbers and settings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
