@@ -132,7 +132,7 @@ set "MEDIA_TOOLS=%MEDIA%\tools"
 set "AGENT_NAME=vag-agent-x86.exe"
 if /I "%RUNTIME_ARCH%"=="x64" set "AGENT_NAME=vag-agent.exe"
 
-if not exist "%MEDIA_TOOLS%\Setup.exe" if not exist "%MEDIA_TOOLS%\agent\%AGENT_NAME%" if not exist "%MEDIA_TOOLS%\%AGENT_NAME%" (
+if not exist "%MEDIA_TOOLS%\Setup.exe" if not exist "%MEDIA_TOOLS%\SetupFull.exe" if not exist "%MEDIA_TOOLS%\agent\%AGENT_NAME%" if not exist "%MEDIA_TOOLS%\%AGENT_NAME%" (
     call :log "No compatible Guest Tools binary found under %MEDIA_TOOLS% (arch=%RUNTIME_ARCH%); skipping."
     goto :after_tools
 )
@@ -145,12 +145,16 @@ attrib -R "%TOOLS_DIR%\*" /S >nul 2>&1
 
 set "HARNESS_FLAG="
 if "%VAG_WITH_HARNESS%"=="1" set "HARNESS_FLAG=/enable-dev-harness"
+set "DRIVER_FLAG="
+if /I "%VAG_GUEST_TOOLS%"=="nodriver" set "DRIVER_FLAG=/nodriver"
 
-if exist "%TOOLS_DIR%\Setup.exe" (
-    call :log "Running staged Setup.exe /quiet /norestart /nodriver %HARNESS_FLAG%"
-    "%TOOLS_DIR%\Setup.exe" /quiet /norestart /nodriver %HARNESS_FLAG% >>"%LOG%" 2>&1
+set "TOOLS_SETUP=Setup.exe"
+if exist "%TOOLS_DIR%\SetupFull.exe" set "TOOLS_SETUP=SetupFull.exe"
+if exist "%TOOLS_DIR%\!TOOLS_SETUP!" (
+    call :log "Running staged !TOOLS_SETUP! /quiet /norestart %DRIVER_FLAG% %HARNESS_FLAG%"
+    "%TOOLS_DIR%\!TOOLS_SETUP!" /quiet /norestart %DRIVER_FLAG% %HARNESS_FLAG% >>"%LOG%" 2>&1
     set "TOOLS_RC=!ERRORLEVEL!"
-    call :log "Setup.exe exited with rc=!TOOLS_RC!"
+    call :log "!TOOLS_SETUP! exited with rc=!TOOLS_RC!"
     if "!TOOLS_RC!"=="3010" set "NEEDS_REBOOT=1"
     goto :after_tools
 )

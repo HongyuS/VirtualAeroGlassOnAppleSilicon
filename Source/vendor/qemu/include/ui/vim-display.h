@@ -5,6 +5,8 @@
 #include <stdint.h>
 typedef struct QemuConsole QemuConsole;
 void vim_display_init(void);
+bool vim_display_xp_write_sync_supported(QemuConsole *con);
+void vim_display_xp_write_sync(QemuConsole *con, uint32_t op);
 bool vim_display_set_metal_scanout(QemuConsole *con,
                                    void *mtl_texture,
                                    void (*release_cb)(void *),

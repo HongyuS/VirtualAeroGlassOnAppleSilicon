@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef VAG_CURSOR_H
+#define VAG_CURSOR_H
+
+#define VAG_CURSOR_DEVICE L"\\Device\\VagXpCursor"
+#define VAG_CURSOR_VIDEO_IOCTL CTL_CODE(FILE_DEVICE_VIDEO, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define VAG_CURSOR_KERNEL_IOCTL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define VAG_CURSOR_SIZE 64
+
+#define VAG_CURSOR_MOVE  1
+#define VAG_CURSOR_SHAPE 2
+#define VAG_CURSOR_HIDE  3
+#define VAG_CURSOR_CLEAR 4
+
+typedef struct {
+    ULONG operation;
+    ULONG adapter;
+    LONG x, y;
+    ULONG hotX, hotY;
+} VAG_CURSOR_COMMAND;
+
+typedef struct {
+    VAG_CURSOR_COMMAND command;
+    ULONG pixels[VAG_CURSOR_SIZE][VAG_CURSOR_SIZE];
+} VAG_CURSOR_SHAPE_DATA;
+
+#endif

@@ -1,8 +1,30 @@
 Virtual Aero Glass - Windows Guest Tools
 ==========================================
 
+Windows XP SP3 x86 with a VirtIO GPU in Neptune mode:
+Use the installer opened by AutoRun. To launch it manually, run SetupFull.exe
+if present, or Setup.exe on standard media. Restart after installation. This installs
+the XPDM display miniport, Neptune transport, native DirectDraw and Direct3D
+(original API through Direct3D 9), and the system OpenGL ICD. Targeted tests
+cover the DirectX 2/3 and 5/6 interfaces, Direct3D 7/8/9, and OpenGL 1.1-1.5.
+Normal applications use Windows' existing system DirectX and OpenGL DLLs.
+For optional application-local compatibility testing only, copy the four DLLs
+from %ProgramFiles%\Virtual Aero Glass\app-local beside the application's EXE.
+Do not replace the Windows system DLLs. XP display-only Setup returns 3010
+(reboot required); /quiet /norestart works for unattended installation.
+XP installation log: %TEMP%\VAG-XP-Display.log.
+The full installer updates the normal COM2 Guest Agent and installs the native
+display package. Aero and TLS 1.2 are disabled on XP. DxDiag reports the driver
+version and the configured Neptune shared-memory aperture, not the physical
+VGA framebuffer size.
+The XP display companion starts after sign-in and uses an independent COM3
+link with the updated Virtual Aero Glass host to resize the guest desktop at
+1x to the window.
+
+On Vista and later, Setup.exe delegates to the full Guest Tools installer:
+
 Double-click Setup.exe to install or upgrade Virtual Aero Glass Guest Tools
-(automatically detects 64-bit and 32-bit Windows XP / Vista / 7 / 8 / 8.1 / 10 / 11):
+(automatically detects 64-bit and 32-bit Windows Vista / 7 / 8 / 8.1 / 10 / 11):
 
 Driver Modes:
 - Standard (Microsoft-Signed) (64-bit Windows 11, Build 22000+, default on Win11):

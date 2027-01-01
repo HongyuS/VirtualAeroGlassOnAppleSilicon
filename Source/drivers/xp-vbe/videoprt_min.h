@@ -21,7 +21,7 @@
 #define VAG_IMPORT  __attribute__((dllimport))
 #endif
 
-typedef void                VOID, *PVOID;
+typedef void                VOID, *PVOID, *HANDLE;
 typedef unsigned char       UCHAR, *PUCHAR, BOOLEAN, *PBOOLEAN;
 typedef char                CHAR, *PCHAR;
 typedef unsigned short      USHORT, *PUSHORT, WCHAR, *PWSTR;
@@ -120,6 +120,21 @@ typedef enum _DMA_SPEED {
 #define IOCTL_VIDEO_MAP_VIDEO_MEMORY         CTL_CODE(FILE_DEVICE_VIDEO, 0x116, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VIDEO_UNMAP_VIDEO_MEMORY       CTL_CODE(FILE_DEVICE_VIDEO, 0x117, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VIDEO_QUERY_COLOR_CAPABILITIES CTL_CODE(FILE_DEVICE_VIDEO, 0x11A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VIDEO_SHARE_VIDEO_MEMORY       CTL_CODE(FILE_DEVICE_VIDEO, 0x11D, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY     CTL_CODE(FILE_DEVICE_VIDEO, 0x11E, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _VIDEO_SHARE_MEMORY {
+    HANDLE ProcessHandle;
+    ULONG  ViewOffset;
+    ULONG  ViewSize;
+    PVOID  RequestedVirtualAddress;
+} VIDEO_SHARE_MEMORY, *PVIDEO_SHARE_MEMORY;
+
+typedef struct _VIDEO_SHARE_MEMORY_INFORMATION {
+    ULONG SharedViewOffset;
+    ULONG SharedViewSize;
+    PVOID VirtualAddress;
+} VIDEO_SHARE_MEMORY_INFORMATION, *PVIDEO_SHARE_MEMORY_INFORMATION;
 
 typedef struct _VIDEO_ACCESS_RANGE {
     PHYSICAL_ADDRESS RangeStart;
@@ -408,6 +423,8 @@ VAG_IMPORT VP_STATUS VAG_STDCALL VideoPortUnmapMemory(
     PVOID VirtualAddress,
     PVOID ProcessHandle);
 
+VAG_IMPORT ULONG VAG_STDCALL VideoPortReadRegisterUlong(PULONG Register);
+VAG_IMPORT VOID VAG_STDCALL VideoPortWriteRegisterUlong(PULONG Register, ULONG Value);
 VAG_IMPORT USHORT VAG_STDCALL VideoPortReadRegisterUshort(
     PUSHORT Register);
 

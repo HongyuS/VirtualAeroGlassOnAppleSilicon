@@ -31,6 +31,9 @@
 #include "vga_int.h"
 #include "ui/pixel_ops.h"
 #include "ui/console.h"
+#ifdef __APPLE__
+#include "ui/vim-display.h"
+#endif
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "hw/core/loader.h"
@@ -147,13 +150,31 @@ static const MemoryRegionOps pci_vga_bochs_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+#ifdef __APPLE__
+static bool pci_vga_xp_neptune_scanout_control(void)
+{
+    const char *marker = getenv("VIM_DISPLAY_XP_REFRESH_ONLY_MARKER");
+    return marker && *marker;
+}
+#endif
+
 static uint64_t pci_vga_qext_read(void *ptr, hwaddr addr, unsigned size)
 {
     VGACommonState *s = ptr;
 
     switch (addr) {
     case PCI_VGA_QEXT_REG_SIZE:
+#ifdef __APPLE__
+        return pci_vga_xp_neptune_scanout_control() ? 20 : PCI_VGA_QEXT_SIZE;
+#else
         return PCI_VGA_QEXT_SIZE;
+#endif
+#ifdef __APPLE__
+    case 8:
+        return vim_display_xp_write_sync_supported(s->con) ? 0x58505331 : 0;
+    case 16: /* XP Neptune: detach primary scanout without resetting queues. */
+        return pci_vga_xp_neptune_scanout_control() ? 0x58505344 : 0;
+#endif
     case PCI_VGA_QEXT_REG_BYTEORDER:
         return s->big_endian_fb ?
             PCI_VGA_QEXT_BIG_ENDIAN : PCI_VGA_QEXT_LITTLE_ENDIAN;
@@ -168,6 +189,11 @@ static void pci_vga_qext_write(void *ptr, hwaddr addr,
     VGACommonState *s = ptr;
 
     switch (addr) {
+#ifdef __APPLE__
+    case 12:
+        vim_display_xp_write_sync(s->con, (uint32_t)val);
+        break;
+#endif
     case PCI_VGA_QEXT_REG_BYTEORDER:
         if (val == PCI_VGA_QEXT_BIG_ENDIAN) {
             s->big_endian_fb = true;
@@ -221,7 +247,12 @@ void pci_std_vga_mmio_region_init(VGACommonState *s,
 
     if (qext) {
         memory_region_init_io(&subs[2], owner, &pci_vga_qext_ops, s,
-                              "qemu extended regs", PCI_VGA_QEXT_SIZE);
+                              "qemu extended regs",
+#ifdef __APPLE__
+                              pci_vga_xp_neptune_scanout_control() ? 20 : PCI_VGA_QEXT_SIZE);
+#else
+                              PCI_VGA_QEXT_SIZE);
+#endif
         memory_region_add_subregion(parent, PCI_VGA_QEXT_OFFSET,
                                     &subs[2]);
     }

@@ -1431,8 +1431,9 @@ static void VIMRawMouseUnregisterCount(void) {
         return NSCursor.arrowCursor;
     // Software cursor guests draw the cursor into the framebuffer. Whenever
     // mouseMoved: is driving the guest pointer inside the active guest content
-    // frame, hide the host cursor regardless of keyboard capture/responder state.
-    if(self.softwareCursor&&!self.displaySleeping)return [self ensureHiddenCursor];
+    // frame, hide the host cursor unless the guest has uploaded a VirtIO-GPU
+    // hardware cursor glyph (e.g. XPDM vagdisp.dll on queue 1) that is visible.
+    if(self.softwareCursor&&!self.displaySleeping&&(!self.guestCursor||!self.guestCursorVisible))return [self ensureHiddenCursor];
     if(self.inputCaptured&&!self.guestCursorVisible)return [self ensureHiddenCursor];
     return self.guestCursor?:NSCursor.arrowCursor;
 }

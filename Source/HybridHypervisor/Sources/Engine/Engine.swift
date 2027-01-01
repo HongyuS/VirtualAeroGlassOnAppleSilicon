@@ -1517,8 +1517,20 @@ public final class Engine {
     }
 
     public func registerHostmem(gpa: UInt64, backgroundHost: UnsafeMutableRawPointer? = nil, bytes: UInt64) -> Bool {
-        guard bytes > 0, gpa >= ramTop, gpa &+ bytes > gpa else { return false }
+        guard bytes > 0, gpa &+ bytes > gpa, ((gpa | bytes) & 0xfff) == 0 else { return false }
         let clamped = min(bytes, kHostmemRemapMaxBytes)
+        // Hybrid tracks pages through a synthetic 4 GiB floor even if the
+        // PCI aperture is below 4 GiB and above all installed low RAM.
+        // Admit only entire PCI-hole ranges, not real RAM/direct mappings.
+        // The QEMU listener registers the named, whole BAR4 background only;
+        // reserve legacy low memory and the fixed IOAPIC/HPET/APIC/ROM area.
+        if gpa < ramTop {
+            guard gpa >= (1 << 20), gpa + clamped <= ramTop,
+                  gpa + clamped <= 0xfec00000 else { return false }
+            let pageInfo = (priv + Int(kOffPageInfo)).assumingMemoryBound(to: UInt8.self)
+            for frame in (gpa >> 12)..<((gpa + clamped) >> 12)
+                where pageInfo[Int(frame)] & UInt8(PI_RAM | PI_DIRECT) != 0 { return false }
+        }
         let hostPage = UInt64(getpagesize())
         let arena = hostmemBounceArena
         let privBase: UInt64 = useLargeIPA ? kPrivIPALarge : kPrivIPA

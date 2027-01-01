@@ -87,10 +87,11 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             },
             @"SharedFolderBackend": SettingChoice(@[@"auto", @"virtiofs", @"webdav"]),
             @"WindowsVRAMMiB": ^BOOL(id value, NSString *guest) {
-                (void)guest;
                 NSUInteger v = 0;
-                return VIMWindowsExtractIntegerNumber(value, 2048, 8192, &v) &&
-                       (v == 2048 || v == 4096 || v == 8192);
+                if (!VIMWindowsExtractIntegerNumber(value, 64, 8192, &v)) return NO;
+                if (v == 2048 || v == 4096 || v == 8192) return YES;
+                return !VIMWindowsCapabilitiesForConfiguration(guest,nil).hasWDDM &&
+                       (v == 64 || v == 256 || v == 512 || v == 1024);
             },
             @"DisplayMode": SettingChoice(@[@"retina", @"scaled", @"space"]),
             @"DisplayScalingFilter": SettingChoice(@[@"auto", @"linear", @"nearest", @"metalfx", @"fsr1"]),

@@ -21,6 +21,8 @@ void * __stdcall VideoPortGetDeviceBase(void *a, PHYS b, ULONG c, UCHAR d) { (vo
 void __stdcall VideoPortFreeDeviceBase(void *a, void *b) { (void)a; (void)b; }
 LONG __stdcall VideoPortMapMemory(void *a, PHYS b, ULONG *c, ULONG *d, void **e) { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
 LONG __stdcall VideoPortUnmapMemory(void *a, void *b, void *c) { (void)a; (void)b; (void)c; return 0; }
+ULONG __stdcall VideoPortReadRegisterUlong(ULONG *a) { (void)a; return 0; }
+void __stdcall VideoPortWriteRegisterUlong(ULONG *a, ULONG b) { (void)a; (void)b; }
 USHORT __stdcall VideoPortReadRegisterUshort(USHORT *a) { (void)a; return 0; }
 void __stdcall VideoPortWriteRegisterUshort(USHORT *a, USHORT b) { (void)a; (void)b; }
 USHORT __stdcall VideoPortReadPortUshort(USHORT *a) { (void)a; return 0; }

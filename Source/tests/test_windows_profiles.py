@@ -168,6 +168,19 @@ int main(int argc, const char *argv[]) {
         EXPECT([xp[@"NetworkAdapter"] isEqual:@"rtl8139"], "XP rtl8139");
         EXPECT([xp[@"AudioDevice"] isEqual:@"ac97"], "XP ac97");
         EXPECT([xp[@"WindowsGPU"] isEqual:@"vga"], "XP vga");
+        EXPECT(VIMWindowsSupportsXPDM3D(@"winxp",@{@"GuestArch":@"x86"}), "XP 32-bit NT5.1 XPDM capability");
+        EXPECT(!VIMWindowsSupportsXPDM3D(@"winxp",@{@"GuestArch":@"x64",@"GuestBuild":@"3790"}), "XP x64 not XPDM 3D qualified");
+        EXPECT([VIMWindowsCreationGPUModel(@"winxp",@{@"GuestArch":@"x86"}) isEqual:@"neptune"], "new XP x86 uses native Neptune");
+        EXPECT([VIMWindowsCreationGPUModel(@"winxp",@{@"GuestArch":@"x86",@"WindowsGPU":@"vga"}) isEqual:@"vga"], "existing explicit VGA preserved");
+        EXPECT([VIMWindowsCreationGPUModel(@"winxp",@{@"GuestArch":@"x64",@"GuestBuild":@"3790"}) isEqual:@"vga"], "new XP x64 remains VGA");
+        EXPECT(!VIMWindowsSupportsXPDM3D(@"win2k",nil), "Windows 2000 not qualified XPDM 3D");
+        NSDictionary *xpNew=@{@"GuestArch":@"x86",@"WindowsGPU":@"neptune",@"MemoryMiB":@1024};
+        EXPECT(VIMWindowsCreationDefaultVRAMMiB(@"winxp",xpNew,8192)==256, "new XP default 256 MiB");
+        EXPECT(([VIMWindowsVRAMTiers(@"winxp",xpNew,8192) isEqual:@[@64,@256,@512,@1024]]), "XP 1 GiB RAM selectable safe aperture tiers");
+        EXPECT(([VIMWindowsVRAMTiers(@"winxp",@{@"MemoryMiB":@3072},8192) isEqual:@[@64,@256,@512]]), "XP 3 GiB RAM caps aperture 512 MiB");
+        EXPECT(([VIMWindowsVRAMTiers(@"winxp",@{@"MemoryMiB":@3520},8192) isEqual:@[@64,@256]]), "XP high RAM caps aperture 256 MiB");
+        EXPECT(([VIMWindowsVRAMTiers(@"win7",@{@"GuestArch":@"x86"},8192) isEqual:@[@2048]]), "Win7 x86 fixed VRAM stays unchanged");
+
         EXPECT([xp[@"CPUModel"] isEqual:@"coreduo,vendor=GenuineIntel,+sse2,+nx,-monitor"], "XP x86 coreduo+nx");
         EXPECT([xp[@"HyperVFlags"] isEqual:@""], "XP no HV");
         EXPECT(![xp[@"UsesUSB3"] boolValue], "XP no USB3");
@@ -547,6 +560,7 @@ int main(int argc, const char *argv[]) {
         EXPECT(!VIMWindowsDefaultRetinaEnabled(@"winxp", @{}), "XP Retina OFF");
         EXPECT(!VIMWindowsDefaultAutoDisplayScalingEnabled(@"winxp", @{}), "XP AutoScale OFF");
         EXPECT([VIMWindowsDefaultDisplayRefreshRate(@"winxp", @{}) isEqual:@"60"], "XP 60Hz");
+        EXPECT([VIMWindowsDefaultDisplayRefreshRate(@"winxp", @{@"WindowsGPU":@"neptune",@"GuestArch":@"x86"}) isEqual:@"auto"], "XP Neptune auto host nominal Hz");
         EXPECT(VIMWindowsMaxRetinaScaleForConfiguration(@"winxp", @{}) == 1.0, "XP max 1.0x");
         EXPECT(VIMWindowsDesiredDPIForConfiguration(@"winxp", @{}, YES, 2.0) == 96u, "XP DPI always 96");
         EXPECT([VIMAutomaticDisplayScalingFilter(@{@"Guest": @"winxp", @"RetinaEnabled": @NO}, YES) isEqual:@"nearest"], "XP Retina OFF -> nearest");
@@ -644,7 +658,7 @@ int main(int argc, const char *argv[]) {
             EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64"}, hm) == 2048, "Vista x64 default VRAM capped at 2048");
             EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @4096}, hm) == 2048, "Vista x64 explicit 4096 VRAM clamped to 2048");
             EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @8192}, hm) == 2048, "Vista x64 explicit 8192 VRAM clamped to 2048");
-            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"winxp", @{@"GuestArch": @"x64", @"GuestBuild": @"3790"}, hm) == 2048, "XP x64 max VRAM capped at 2048");
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"winxp", @{@"GuestArch": @"x64", @"GuestBuild": @"3790"}, hm) == 64, "XP x64 retains its existing 64 MiB aperture");
             EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"GuestBuild": @"7000"}, hm) == expMax64, "Win7 Beta 7000 x64 unlocks high VRAM");
 
             // 64-bit Win7+ max & default depend ONLY on host physical RAM (NOT guest MemoryMiB!).
@@ -678,6 +692,20 @@ int main(int argc, const char *argv[]) {
         EXPECT([rpVRAM[@"MaxVRAMMiB"] unsignedIntegerValue] == VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "ResolvedProfile MaxVRAMMiB matches host memory");
         EXPECT([rpVRAM[@"EffectiveVRAMMiB"] unsignedIntegerValue] == VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64"}), "ResolvedProfile EffectiveVRAMMiB matches live effective VRAM");
         EXPECT([VIMWindowsHostMemArgument(2048) isEqual:@"2G"], "hostmem 2G");
+        EXPECT([VIMWindowsHostMemArgument(64) isEqual:@"64M"], "legacy default hostmem");
+        EXPECT([VIMWindowsHostMemArgument(256) isEqual:@"256M"], "legacy hostmem 256M");
+        EXPECT([VIMWindowsHostMemArgument(512) isEqual:@"512M"], "legacy hostmem 512M");
+        EXPECT([VIMWindowsHostMemArgument(1024) isEqual:@"1G"], "legacy hostmem 1G");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @1024, @"WindowsVRAMMiB": @2048}, 8192) == 64,
+               "old XP 2G setting retains its launch aperture");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @1024, @"WindowsVRAMMiB": @256}, 8192) == 256,
+               "XP uses selected 256 MiB aperture");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @2048, @"WindowsVRAMMiB": @1024}, 8192) == 1024,
+               "2 GiB XP guest can use 1 GiB aperture");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @3072, @"WindowsVRAMMiB": @1024}, 8192) == 512,
+               "3 GiB XP guest preserves below-4G space for the control BAR");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @3520, @"WindowsVRAMMiB": @1024}, 8192) == 256,
+               "near-max XP RAM caps the aperture at 256 MiB");
         EXPECT([VIMWindowsHostMemArgument(4096) isEqual:@"4G"], "hostmem 4G");
         EXPECT([VIMWindowsHostMemArgument(8192) isEqual:@"8G"], "hostmem 8G");
         NSArray *g2 = @[@"-global", @"i440FX-pcihost.pci-hole64-size=4G"];
@@ -2536,6 +2564,16 @@ int main(int argc, const char *argv[]) {
         NSData *isoData = [NSData dataWithContentsOfURL:expressISO];
         EXPECT(isoData.length >= 32768, "Express ISO non-trivial size");
 
+        NSString *xpTemplates = [root stringByAppendingPathComponent:@"xp-templates"];
+        EXPECT([fm createDirectoryAtPath:xpTemplates withIntermediateDirectories:YES attributes:nil error:nil],
+               "create XP Express templates directory");
+        EXPECT([@"@echo off\r\n" writeToFile:[xpTemplates stringByAppendingPathComponent:@"xp-post-install.cmd"]
+                                       atomically:YES encoding:NSASCIIStringEncoding error:nil], "write XP Express template");
+        NSURL *xpExpressISO = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"xp-express.iso"]];
+        EXPECT(VIMWindowsCreateExpressISOWithDriverTrackOptions(nil, @"winxp", @"x86", 2600, @"Administrator",
+                   NO, NO, nil, nil, nil, xpTemplates, xpExpressISO, NULL, &isoErr),
+               "XP Express companion ISO builds without Autounattend.xml");
+
         // 6. XP WINNT.SIF + 1.44 MiB FAT12 floppy image + 4 KiB LBA 2048 MBR pre-alignment.
         NSString *sif = VIMWindowsRenderXPWinntSIF(@"Tester", @"", @"zh-CN");
         EXPECT([sif containsString:@"UnattendMode=DefaultHide"] && [sif containsString:@"SystemLocale=00000804"], "WINNT.SIF zh-CN uses DefaultHide without product key");
@@ -3068,13 +3106,16 @@ int main(int argc, const char *argv[]) {
         self.assertIn("Source/scripts/fetch-signed-drivers.py", warm_sfetch["run"])
         self.assertIn("Source/scripts/fetch-signed-drivers.py", warm_on["push"]["paths"])
 
-        # 5. Parallel unittest runner includes all 18 host suites and every file exists.
+        # 5. Parallel unittest runner includes all registered host suites.
         runner_path = REPO_ROOT / "Source/scripts/run-host-unit-tests.py"
         spec_r = importlib.util.spec_from_file_location("run_host_unit_tests", runner_path)
         assert spec_r and spec_r.loader
         runner_mod = importlib.util.module_from_spec(spec_r)
         spec_r.loader.exec_module(runner_mod)
         expected_suites = {
+            "Source/tests/test_xp_review_polish.py",
+            "Source/tests/test_xp_dp2_bounds.py",
+            "Source/tests/test_xp_readback_errors.py",
             "Source/tests/test_win_guest_tools_installer.py",
             "Source/tests/test_fetch_signed_drivers.py",
             "Source/tests/test_graphics_settings_ui.py",

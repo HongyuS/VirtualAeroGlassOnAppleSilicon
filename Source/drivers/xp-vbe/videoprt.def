@@ -6,6 +6,8 @@ EXPORTS
     VideoPortFreeDeviceBase
     VideoPortMapMemory
     VideoPortUnmapMemory
+    VideoPortReadRegisterUlong
+    VideoPortWriteRegisterUlong
     VideoPortReadRegisterUshort
     VideoPortWriteRegisterUshort
     VideoPortReadPortUshort

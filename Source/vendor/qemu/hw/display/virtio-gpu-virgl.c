@@ -706,6 +706,17 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         if (g->parent_obj.enable) {
             virtio_gpu_disable_scanout(g, ss.scanout_id);
         }
+#ifdef __APPLE__
+        /* A single-GPU XP guest composites its desktop on the VGA LFB.
+         * Releasing its fullscreen Metal scanout must re-enable that LFB
+         * without a virtio reset, which would destroy other clients' rings. */
+        const char *marker = getenv("VIM_DISPLAY_XP_REFRESH_ONLY_MARKER");
+        if (ss.scanout_id == 0 && g->parent_obj.conf.max_outputs == 1 &&
+            virtio_gpu_neptune_enabled(g->parent_obj.conf) && marker && *marker) {
+            g->parent_obj.enable = 0;
+            qemu_console_hw_invalidate(g->parent_obj.scanout[0].con);
+        }
+#endif
         return;
     }
 

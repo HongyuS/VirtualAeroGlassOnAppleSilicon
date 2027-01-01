@@ -90,6 +90,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// MUST only be enabled by sessions launched with explicit `--guest-diagnostics`
 /// or `--guest-diagnostics-root` flags.
 @property(nonatomic, assign) BOOL devRpcAllowed;
+/// XP display companion: only status, heartbeat and resize messages.
+@property(nonatomic, assign) BOOL displayOnly;
 /// Extra host-side wait margin (seconds) added on top of the guest RPC timeout so
 /// the guest's JobObject timeout fires first and returns partial output. Default 15.0 s.
 @property(nonatomic, assign) NSTimeInterval devRPCTimeoutGraceInterval;
@@ -107,6 +109,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) void (^onClockSynced)(BOOL ok, int64_t driftMs, NSString *_Nullable errorMessage);
 /// Called on the main thread when the guest updates LogPixels DPI.
 @property(nonatomic, copy, nullable) void (^onDPIUpdated)(NSInteger dpi, BOOL signOutRequired);
+/// Actual display mode result, correlated with the host request ID.
+@property(nonatomic, copy, nullable) void (^onDisplayModeResult)(NSDictionary<NSString *, id> *result);
 /// Called on the main thread when a one-shot or resident `{"type":"express-event",...}` arrives over COM2.
 /// Receiving an `express-event` does NOT set `connected = YES`.
 @property(nonatomic, copy, nullable) void (^onExpressEvent)(NSDictionary<NSString *, id> *event);
@@ -174,6 +178,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)sendSetMouseAccel:(BOOL)enabled;
 /// Requests a guest display mode switch (`ChangeDisplaySettingsExW`) over COM2 (e.g. XP `vagvbe.sys`).
 - (BOOL)sendSetDisplayModeWidth:(NSInteger)width height:(NSInteger)height bpp:(NSInteger)bpp;
+- (BOOL)sendSetDisplayModeWidth:(NSInteger)width height:(NSInteger)height bpp:(NSInteger)bpp requestID:(NSString *)requestID;
+- (BOOL)sendSetDisplayModeWidth:(NSInteger)width height:(NSInteger)height bpp:(NSInteger)bpp requestID:(NSString *)requestID refreshHz:(NSInteger)refreshHz;
 
 /// Dev Harness RPC (`dev-exec`): executes a command inside the Windows guest over COM2.
 /// Refused unless `devRpcAllowed` is YES and the guest agent is connected.

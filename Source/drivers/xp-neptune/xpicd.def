@@ -1,0 +1,19 @@
+LIBRARY vaggl
+EXPORTS
+    DrvCopyContext
+    DrvCreateContext
+    DrvCreateLayerContext
+    DrvDeleteContext
+    DrvDescribeLayerPlane
+    DrvDescribePixelFormat
+    DrvGetLayerPaletteEntries
+    DrvGetProcAddress
+    DrvRealizeLayerPalette
+    DrvReleaseContext
+    DrvSetContext
+    DrvSetLayerPaletteEntries
+    DrvSetPixelFormat
+    DrvShareLists
+    DrvSwapBuffers
+    DrvSwapLayerBuffers
+    DrvValidateVersion

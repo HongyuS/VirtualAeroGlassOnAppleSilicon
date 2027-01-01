@@ -69,6 +69,15 @@ typedef struct VIMDisplay {
     void (*metal_release)(void *);
     uint32_t metal_x, metal_y, metal_w, metal_h;
     uint32_t req_width, req_height, req_scale, req_refresh_mhz;
+    bool xp_refresh_host_only;
+    QEMUTimer *xp_sync_timer;
+    unsigned xp_sync_gdi_depth, xp_sync_present_depth;
+    bool xp_sync_disabled, xp_sync_protocol_fault, xp_sync_trace;
+    bool xp_sync_gdi_since_present, xp_sync_await_post_gdi;
+    uint64_t xp_sync_generation;
+    bool xp_sync_pending;
+    uint64_t xp_sync_first, xp_sync_last, xp_sync_last_published, xp_sync_active_since;
+    uint64_t xp_sync_defer, xp_sync_watchdog, xp_sync_max_delay, xp_sync_present, xp_sync_gdi, xp_sync_recovered;
 #ifdef CONFIG_OPENGL
     EGLDisplay egl_dpy;
     EGLConfig egl_cfg;
@@ -167,6 +176,227 @@ static void vim_metal_surface_released(void *opaque, uint64_t ack_ns)
     }
 }
 
+/* Guest XP write fence, negotiated only for the CPU framebuffer.  A windowed
+ * primary Present and synchronous GDI save/recompose writes are separate
+ * callbacks; retain the prior immutable frame until that write burst settles.
+ * No pixel-based filtering and no wait in the guest. */
+bool vim_display_xp_write_sync_supported(QemuConsole *con)
+{
+    VIMDisplay *s = g_vim_display;
+    return s && s->xp_refresh_host_only && s->dcl.con == con &&
+           g_strcmp0(getenv("VIM_XP_WRITE_SYNC"), "0") != 0 &&
+           !vim_has_push_scanout(s);
+}
+#define VIM_XP_SYNC_QUIET_NS 4000000ULL
+#define VIM_XP_SYNC_WATCHDOG_NS 50000000ULL
+#define VIM_XP_SYNC_MAX_DEPTH 1024U
+
+static unsigned vim_xp_sync_depth(const VIMDisplay *s)
+{
+    return s->xp_sync_gdi_depth + s->xp_sync_present_depth;
+}
+
+static void vim_xp_sync_reset(VIMDisplay *s)
+{
+    s->xp_sync_pending = false;
+    s->xp_sync_gdi_depth = s->xp_sync_present_depth = 0;
+    s->xp_sync_active_since = 0;
+    s->xp_sync_gdi_since_present = s->xp_sync_await_post_gdi = false;
+    if (s->xp_sync_timer) {
+        timer_del(s->xp_sync_timer);
+    }
+}
+
+void vim_display_xp_write_sync(QemuConsole *con, uint32_t op)
+{
+    VIMDisplay *s = g_vim_display;
+    if (!vim_display_xp_write_sync_supported(con) || op < 1 || op > 5) {
+        return;
+    }
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    if (s->xp_sync_disabled && op != 5) {
+        /* Quarantine after a timeout: fail open without discarding the
+         * outstanding operation counts. New and late old notifications
+         * are counted until both classes drain. Missing ends keep this
+         * mode fail-open; overflow loses pairing information and likewise
+         * requires a mode reset. This avoids an ABA reset of active slots. */
+        if (s->xp_sync_protocol_fault) {
+            return;
+        }
+        unsigned *depth = (op == 1 || op == 2) ?
+            &s->xp_sync_present_depth : &s->xp_sync_gdi_depth;
+        if (op == 1 || op == 3) {
+            if (*depth >= VIM_XP_SYNC_MAX_DEPTH) {
+                s->xp_sync_protocol_fault = true;
+                return;
+            }
+            (*depth)++;
+        } else if (*depth) {
+            (*depth)--;
+        }
+        if (s->xp_sync_trace) {
+            fprintf(stderr, "XPST quarantine %" PRIu64 " %u %u\n",
+                    now, op, vim_xp_sync_depth(s));
+        }
+        if (!vim_xp_sync_depth(s)) {
+            s->xp_sync_disabled = false;
+            s->xp_sync_active_since = 0;
+            s->xp_sync_recovered++;
+            if (s->xp_sync_trace) {
+                fprintf(stderr, "XPST recovered %" PRIu64 "\n", now);
+            }
+        }
+        return;
+    }
+    qatomic_inc(&s->xp_sync_generation);
+    if (s->xp_sync_trace) {
+        fprintf(stderr, "XPST e %" PRIu64 " %u %u\n",
+                now, op, vim_xp_sync_depth(s));
+    }
+    if ((op == 1 && s->xp_sync_present_depth >= VIM_XP_SYNC_MAX_DEPTH) ||
+        (op == 3 && s->xp_sync_gdi_depth >= VIM_XP_SYNC_MAX_DEPTH)) {
+        /* Overflow loses pairing information. Fail open until a mode reset. */
+        vim_xp_sync_reset(s);
+        s->xp_sync_disabled = true;
+        s->xp_sync_protocol_fault = true;
+        return;
+    }
+    switch(op) {
+    case 1: /* primary Present begins */
+        s->xp_sync_present++;
+        if (!s->xp_sync_pending) {
+            s->xp_sync_pending = true; s->xp_sync_first = now;
+            s->xp_sync_gdi_since_present = s->xp_sync_await_post_gdi = false;
+        }
+        if (s->xp_sync_gdi_since_present) {
+            s->xp_sync_await_post_gdi = true;
+            s->xp_sync_gdi_since_present = false;
+        }
+        if (!vim_xp_sync_depth(s)) {
+            s->xp_sync_active_since = now;
+        }
+        s->xp_sync_present_depth++;
+        s->xp_sync_last = now;
+        break;
+    case 3: /* screen GDI write begins */
+        s->xp_sync_gdi++;
+        if (!s->xp_sync_pending) {
+            s->xp_sync_pending = true; s->xp_sync_first = now;
+            s->xp_sync_gdi_since_present = s->xp_sync_await_post_gdi = false;
+        }
+        if (!s->xp_sync_present_depth) {
+            s->xp_sync_await_post_gdi = false;
+            s->xp_sync_gdi_since_present = true;
+        }
+        if (!vim_xp_sync_depth(s)) {
+            s->xp_sync_active_since = now;
+        }
+        s->xp_sync_gdi_depth++;
+        s->xp_sync_last = now;
+        break;
+    case 2:
+    case 4:
+        /* An unmatched or late end for one class must not reduce the other. */
+        if (op == 2) {
+            if (!s->xp_sync_present_depth) {
+                return;
+            }
+            s->xp_sync_present_depth--;
+        } else {
+            if (!s->xp_sync_gdi_depth) {
+                return;
+            }
+            s->xp_sync_gdi_depth--;
+        }
+        if (!vim_xp_sync_depth(s)) {
+            s->xp_sync_active_since = 0;
+        }
+        if (s->xp_sync_pending) {
+            s->xp_sync_last = now;
+            if (!s->xp_sync_await_post_gdi && s->xp_sync_timer &&
+                timer_pending(s->xp_sync_timer)) {
+                uint64_t retry = now + VIM_XP_SYNC_QUIET_NS;
+                if (timer_expire_time_ns(s->xp_sync_timer) > retry)
+                    timer_mod(s->xp_sync_timer, retry);
+            }
+        }
+        break;
+    case 5: /* mode invalidation */
+        vim_xp_sync_reset(s);
+        s->xp_sync_disabled = false;
+        s->xp_sync_protocol_fault = false;
+        break;
+    }
+}
+static bool vim_xp_sync_defer(VIMDisplay *s)
+{
+    /* This mode flag is set only during init. Non-XP listeners never
+     * negotiate the fence or arm its timer. */
+    if (!s->xp_refresh_host_only) {
+        return false;
+    }
+    if (vim_has_push_scanout(s)) {
+        if (vim_xp_sync_depth(s)) {
+            s->xp_sync_disabled = true;
+            s->xp_sync_protocol_fault = true;
+        }
+        vim_xp_sync_reset(s);
+        s->xp_sync_last_published = 0;
+        return false;
+    }
+    if (!s->xp_sync_pending || !s->xp_sync_timer) return false;
+    const uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    /* Measured XP layered redraws have up to 3.24ms gap between GDI and Present.
+     * A short quiescence window is tied to real begin/end notifications; a
+     * bounded refresh deadline prevents stale frames if composition is busy. */
+    const uint64_t quiet = VIM_XP_SYNC_QUIET_NS;
+    const uint64_t interval = s->active_interval_ns ? s->active_interval_ns : 16666666ULL;
+    uint64_t deadline = s->xp_sync_first + interval;
+    /* XP can need an additional sample interval to repaint layered-window
+     * damage. Earlier unrelated GDI writes must not consume the only budget.
+     * Permit one skipped nominal sample relative to the last published
+     * immutable CPU frame, never an unbounded idle wait. */
+    if (s->xp_sync_last_published &&
+        s->xp_sync_last_published <= s->xp_sync_first &&
+        s->xp_sync_first - s->xp_sync_last_published < interval) {
+        deadline = MAX(deadline, s->xp_sync_last_published + 2 * interval);
+    }
+    uint64_t settle = s->xp_sync_last + quiet;
+    /* A delayed host refresh with all writes completed is not a guest
+     * protocol failure. Only an uninterrupted active operation can time out. */
+    if (vim_xp_sync_depth(s) && s->xp_sync_active_since &&
+        now >= s->xp_sync_active_since + VIM_XP_SYNC_WATCHDOG_NS) {
+        s->xp_sync_watchdog++;
+        s->xp_sync_pending = false;
+        s->xp_sync_gdi_since_present = s->xp_sync_await_post_gdi = false;
+        s->xp_sync_disabled = true;
+        timer_del(s->xp_sync_timer);
+        if (s->xp_sync_trace) {
+            fprintf(stderr, "XPST timeout %" PRIu64 " %u\n",
+                    now, vim_xp_sync_depth(s));
+        }
+        return false;
+    }
+    if (vim_xp_sync_depth(s) || ((s->xp_sync_await_post_gdi || now < settle) && now < deadline)) {
+        /* A GDI burst followed by a primary Present can be the pre-clear
+         * phase of a layered redraw. Do not declare it complete solely
+         * because of a scheduling gap before its subsequent GDI writes.
+         * This is an observed ordering hint, bounded by the same deadline. */
+        uint64_t retry = vim_xp_sync_depth(s) ? now + 250000ULL :
+            s->xp_sync_await_post_gdi ? deadline : MIN(settle,deadline);
+        timer_mod(s->xp_sync_timer, retry);
+        s->xp_sync_defer++;
+        return true;
+    }
+    s->xp_sync_max_delay=MAX(s->xp_sync_max_delay,now - s->xp_sync_first);
+    if (s->xp_sync_trace) {
+        fprintf(stderr, "XPST r %" PRIu64 " %u %" PRIu64 " %" PRIu64 "\n",
+                now, vim_xp_sync_depth(s), now - s->xp_sync_last,
+                now - s->xp_sync_first);
+    }
+    s->xp_sync_pending=false; s->xp_sync_gdi_since_present=s->xp_sync_await_post_gdi=false; timer_del(s->xp_sync_timer);
+    return false;
+}
 static void vim_kick(VIMDisplay *s)
 {
     /* Coalesce notifications; an owned shared frame is never overwritten.
@@ -356,7 +586,7 @@ static void vim_read(void *opaque)
                 s->active_interval_ns = 1000000000000ULL / s->req_refresh_mhz;
                 vim_apply_refresh_interval(s, vim_target_refresh_ns(s,
                     qemu_clock_get_ns(QEMU_CLOCK_REALTIME)));
-                if (qemu_console_ui_info_supported(s->dcl.con)) {
+                if (!s->xp_refresh_host_only && qemu_console_ui_info_supported(s->dcl.con)) {
                     uint32_t w = s->req_width;
                     uint32_t h = s->req_height;
                     if ((!w || !h) && s->metal_handle && s->metal_w && s->metal_h) {
@@ -491,7 +721,9 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
     if (s->window_occluded) {
         return;
     }
-    qemu_console_hw_update(dcl->con);
+    uint64_t xp_copy_generation = qatomic_read(&s->xp_sync_generation);
+    bool xp_defer = vim_xp_sync_defer(s);
+    if (!xp_defer) qemu_console_hw_update(dcl->con);
     /* Latest cursor shape/state coalesce while the app is backpressured.
      * Complete any partial message before another header; never block TCG. */
     if (s->output) {
@@ -532,6 +764,7 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
             return;
         }
     }
+    if (xp_defer) return;
     if (!s->dirty || s->busy) {
         if (s->timing && s->dirty && s->busy) {
             s->busy_refreshes++;
@@ -681,16 +914,26 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
     pixman_image_composite32(PIXMAN_OP_SRC, surface->image, NULL, dest,
                             0, 0, 0, 0, 0, 0, w, h);
     pixman_image_unref(dest);
+    if (xp_copy_generation != qatomic_read(&s->xp_sync_generation)) {
+        s->dirty = true;
+        timer_mod(s->xp_sync_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 250000ULL);
+        return;
+    }
     if (s->timing) {
         s->copy_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - started;
     }
     AppleGFXAppMessage message = {.magic = APPLE_GFX_APP_MAGIC,
         .operation = APPLE_GFX_APP_FRAME, .sequence = ++s->sequence,
         .width = w, .height = h, .stride = stride};
+    if (s->xp_sync_trace) {
+        fprintf(stderr, "XPST p %" PRIu64 " %" PRIu64 "\n",
+                qemu_clock_get_ns(QEMU_CLOCK_REALTIME), s->sequence);
+    }
     /* Tiny metadata-only write. Never block the emulator on presentation. */
     vim_send(s, &message, NULL, 0);
     s->busy = true;
     s->dirty = false;
+    s->xp_sync_last_published = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     if (s->timing) {
         s->frames++;
         s->frame_sent = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -741,6 +984,11 @@ static void vim_refresh(DisplayChangeListener *dcl)
         /* Aggregate at most once per two seconds. Includes actual callback
          * gaps, not an assumed refresh rate. ACK time also includes host
          * scheduling and QEMU servicing delays; it is not GPU time alone. */
+        if (s->xp_sync_defer || s->xp_sync_watchdog || s->xp_sync_present || s->xp_sync_gdi || s->xp_sync_recovered) {
+            fprintf(stderr, "VIM XP sync deferrals=%" PRIu64 " watchdog=%" PRIu64 " max-delay-ms=%.3f present=%" PRIu64 " gdi=%" PRIu64 " recovered=%" PRIu64 " depth=%u\n",
+                    s->xp_sync_defer,s->xp_sync_watchdog,s->xp_sync_max_delay/1e6,s->xp_sync_present,s->xp_sync_gdi,s->xp_sync_recovered,vim_xp_sync_depth(s));
+            s->xp_sync_defer=s->xp_sync_watchdog=s->xp_sync_max_delay=s->xp_sync_present=s->xp_sync_gdi=s->xp_sync_recovered=0;
+        }
         fprintf(stderr, "VIM display timing: seconds=%.3f refreshes=%" PRIu64
                 " frames=%" PRIu64 " updates=%" PRIu64 " update-MiB=%.3f"
                 " busy=%" PRIu64 " gap-ms=%.3f max-gap-ms=%.3f"
@@ -761,6 +1009,11 @@ static void vim_refresh(DisplayChangeListener *dcl)
     }
 }
 
+static void vim_xp_sync_retry(void *opaque)
+{
+    VIMDisplay *s = opaque;
+    if (!s->window_occluded) vim_refresh_work(&s->dcl);
+}
 static void vim_event_refresh(void *opaque)
 {
     VIMDisplay *s = opaque;
@@ -983,6 +1236,14 @@ void vim_display_init(void)
         return;
     }
     VIMDisplay *s = g_new0(VIMDisplay, 1);
+    /* Legacy XP handles mode/rate metadata through its separate guest
+     * display agent. A refresh request changes only the host publisher
+     * interval; never reannounce VirtIO UI-info (config interrupt). */
+    const char *xp_refresh_marker = getenv("VIM_DISPLAY_XP_REFRESH_ONLY_MARKER");
+    if (xp_refresh_marker && *xp_refresh_marker &&
+        g_file_set_contents(xp_refresh_marker, "1\n", 2, NULL)) {
+        s->xp_refresh_host_only = true;
+    }
     s->timing = g_strcmp0(getenv("VIM_DISPLAY_TIMING"), "1") == 0;
     s->event_driven = g_strcmp0(getenv("VIM_DISPLAY_EVENT_DRIVEN"), "1") == 0;
     s->idle_throttle = g_strcmp0(getenv("VIM_DISPLAY_IDLE_THROTTLE"), "0") != 0;
@@ -990,6 +1251,8 @@ void vim_display_init(void)
     if (s->event_driven) {
         s->event_bh = qemu_bh_new(vim_event_refresh, s);
     }
+    s->xp_sync_trace = getenv("VIM_XP_SYNC_TRACE") != NULL;
+    s->xp_sync_timer = timer_new_ns(QEMU_CLOCK_REALTIME, vim_xp_sync_retry, s);
     s->wake_fallback_timer = timer_new_ns(QEMU_CLOCK_REALTIME,
                                           vim_wake_fallback_cb, s);
     struct sockaddr_un address = {.sun_family = AF_UNIX};
