@@ -711,7 +711,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Only rebuild panes whose layout or available choices depend on the edit.
     NSDictionary<NSString *, NSArray<NSString *> *> *paneKeys=@{
         kVIMSettingsCategoryCPUMemory:@[@"CPUBackend",@"X87Mode"],
-        kVIMSettingsCategoryGraphics:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"NeptuneBackend",@"WindowsVRAMMiB",@"WindowsDriverTrack"],
+        kVIMSettingsCategoryGraphics:@[@"DisplayMode",@"RetinaEnabled",@"AutoDisplayScalingEnabled",@"DisplayScalingFilter",@"DisplayRefreshRate",@"DynamicResolutionEnabled",@"WindowsGPU",@"NeptuneBackend",@"WindowsVRAMMiB",@"WindowsDriverTrack"],
         kVIMSettingsCategoryInput:@[@"MouseRegionAccommodation",@"InputReleaseShortcut",@"WindowsKeyboardMapping"],
         kVIMSettingsCategoryNetwork:@[@"NetworkMode",@"NetworkConnected"],
         kVIMSettingsCategorySound:@[@"AudioInputDevice",@"AudioOutputDevice"],
@@ -1103,10 +1103,41 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             refreshPopup.target=self;refreshPopup.action=@selector(refreshRateChanged:);
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refreshPopup]];
 
+            BOOL xp3DSupported=VIMWindowsSupportsXPDM3D(self.machine.guest,c);
             BOOL usesNeptuneGPU=[VIMWindowsGPUModel(self.machine.guest,c) isEqual:@"neptune"];
-            if(usesNeptuneGPU) {
-                BOOL xp3D=VIMWindowsSupportsXPDM3D(self.machine.guest,c);
+            if(usesNeptuneGPU||xp3DSupported) {
                 gpuRows=[NSMutableArray new];
+
+                if(xp3DSupported) {
+                    BOOL vmRunning=[VIMSession isRunningMachine:self.machine];
+                    NSPopUpButton *gpuPopup=[NSPopUpButton new];
+                    gpuPopup.identifier=@"WindowsGPU";
+                    gpuPopup.accessibilityLabel=VIMLocalized(@"settings.graphics-adapter.label", @"Graphics Adapter");
+                    [gpuPopup addItemWithTitle:VIMLocalized(@"settings.graphics-adapter.neptune", @"Neptune 3D Acceleration")];
+                    gpuPopup.lastItem.representedObject=@"neptune";
+                    [gpuPopup addItemWithTitle:VIMLocalized(@"settings.graphics-adapter.vga", @"Standard VGA (2D)")];
+                    gpuPopup.lastItem.representedObject=@"vga";
+                    NSString *currentGPU=usesNeptuneGPU?@"neptune":@"vga";
+                    for(NSMenuItem *item in gpuPopup.itemArray)if([item.representedObject isEqual:currentGPU])[gpuPopup selectItem:item];
+                    gpuPopup.enabled=!vmRunning;
+                    gpuPopup.target=self;gpuPopup.action=@selector(windowsGPUChanged:);
+                    gpuPopup.toolTip=VIMLocalized(@"settings.graphics-adapter.tooltip", @"Choose Neptune 3D for hardware Direct3D and OpenGL acceleration on Windows XP SP3 x86, or Standard VGA for basic 2D compatibility.");
+                    NSString *gpuHintText=vmRunning
+                        ?VIMLocalized(@"settings.graphics-adapter.stop-to-change", @"Shut down Windows to switch the graphics adapter.")
+                        :(usesNeptuneGPU
+                            ?VIMLocalized(@"settings.graphics-adapter.hint-neptune", @"Requires Windows XP SP3 x86 and applies on next boot. After switching, run Setup.exe from Guest Tools in Windows to install the matching driver.")
+                            :VIMLocalized(@"settings.graphics-adapter.hint-vga", @"Basic 2D fallback. Switch to Neptune 3D on Windows XP SP3 x86, then reboot and run Setup.exe from Guest Tools to install the 3D driver."));
+                    NSTextField *gpuHint=VIMText(gpuHintText,NO);
+                    gpuHint.font=[NSFont systemFontOfSize:11];
+                    gpuHint.textColor=NSColor.secondaryLabelColor;
+                    [gpuHint.widthAnchor constraintEqualToConstant:310].active=YES;
+                    NSStackView *gpuCol=VIMColumn(@[gpuPopup,gpuHint]);
+                    gpuCol.spacing=3;
+                    [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.graphics-adapter.title", @"Graphics Adapter:")],gpuCol]];
+                }
+
+                if(usesNeptuneGPU) {
+                BOOL xp3D=xp3DSupported;
 
                 NSPopUpButton *backendPopup=[NSPopUpButton new];
                 backendPopup.accessibilityLabel=VIMLocalized(@"settings.directx-backend.label", @"DirectX Backend");
@@ -1244,6 +1275,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                     NSStackView *drvCol=VIMColumn(@[driverPopup,drvHint]);
                     drvCol.spacing=3;
                     [gpuRows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.driver-mode.title", @"Driver Mode:")],drvCol]];
+                }
                 }
             }
         }
@@ -3099,6 +3131,33 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 - (void)dynamicResolutionChanged:(NSButton *)sender {
     if([self commitSettings:@{@"DynamicResolutionEnabled":@(sender.state==NSControlStateValueOn)}])
         [VIMSession dynamicResolutionPreferencesChangedForMachine:self.machine];
+}
+- (void)windowsGPUChanged:(NSPopUpButton *)sender {
+    if([VIMSession isRunningMachine:self.machine]) {
+        self.feedback.stringValue=VIMLocalized(@"settings.graphics-adapter.stop-to-change", @"Shut down Windows to switch the graphics adapter.");
+        [self render];
+        return;
+    }
+    NSString *gpu=sender.selectedItem.representedObject;
+    if(![gpu isKindOfClass:NSString.class]||!([gpu isEqual:@"neptune"]||[gpu isEqual:@"vga"]))return;
+    NSDictionary *c=self.machine.configuration?:@{};
+    if(!VIMWindowsSupportsXPDM3D(self.machine.guest,c))return;
+    NSMutableDictionary *updates=[@{@"WindowsGPU":gpu} mutableCopy];
+    if([gpu isEqual:@"neptune"]) {
+        NSMutableDictionary *nextCfg=[c mutableCopy];
+        nextCfg[@"WindowsGPU"]=@"neptune";
+        NSUInteger hostMemMiB=VIMWindowsHostPhysicalMemoryMiB();
+        NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(self.machine.guest,nextCfg,hostMemMiB);
+        NSUInteger configuredVRAM=0;
+        BOOL hasValidVRAM=VIMWindowsExtractIntegerNumber(c[@"WindowsVRAMMiB"],64,1024,&configuredVRAM)&&
+                          (configuredVRAM==64||configuredVRAM==256||configuredVRAM==512||configuredVRAM==1024);
+        if(!hasValidVRAM) {
+            updates[@"WindowsVRAMMiB"]=@(VIMWindowsCreationDefaultVRAMMiB(self.machine.guest,nextCfg,hostMemMiB));
+        } else if(configuredVRAM>maxVRAM) {
+            updates[@"WindowsVRAMMiB"]=@(maxVRAM);
+        }
+    }
+    [self commitSettings:updates];
 }
 - (void)neptuneBackendChanged:(NSPopUpButton *)sender {
     NSString *backend=sender.selectedItem.representedObject;

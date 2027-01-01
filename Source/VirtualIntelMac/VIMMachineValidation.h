@@ -102,6 +102,7 @@ static NSDictionary<NSString *, VIMSettingRule> *EditableSettingRules(void) {
             @"AutoFitWidth": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 8192); },
             @"AutoFitHeight": ^BOOL(id value, NSString *guest) { return ValidSettingInteger(value, 0, 8192); },
             @"DisplayRefreshRate": SettingChoice(@[@"auto", @"60", @"75", @"90", @"120", @"144"]),
+            @"WindowsGPU": SettingChoice(@[@"neptune", @"vga"]),
             @"NeptuneBackend": SettingChoice(@[@"dxmt", @"d3dmetal"]),
             @"AudioOutputDevice": SettingText(1024), @"AudioInputDevice": SettingText(1024),
             @"AudioEnabled": flag, @"RetinaEnabled": flag, @"ClipboardEnabled": flag,
@@ -246,6 +247,16 @@ static NSDictionary *ValidatedSettings(NSDictionary *request, NSDictionary *base
     if ([changes[@"PassPowerStatus"] boolValue] && !VIMGuestSupportsBatteryPassthrough(guest)) {
         SettingError(error, @"PassPowerStatus", VIMLocalized(@"vimmachine.battery-passthrough-is-not-supported-for-this-guest", @"Battery status passthrough is only available for Windows virtual machines."));
         return nil;
+    }
+    if (changes[@"WindowsGPU"]) {
+        if (!VIMWindowsSupportsXPDM3D(guest, base)) {
+            SettingError(error, @"WindowsGPU", VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
+            return nil;
+        }
+        if (!([changes[@"WindowsGPU"] isEqual:@"neptune"] || [changes[@"WindowsGPU"] isEqual:@"vga"])) {
+            SettingError(error, @"WindowsGPU", [NSString stringWithFormat:VIMLocalized(@"vimmachine.invalid-setting", @"Invalid value for %@."), @"WindowsGPU"]);
+            return nil;
+        }
     }
     if (checkForwarding && !ForwardingValid(base, pending, changes, error)) return nil;
     return changes;

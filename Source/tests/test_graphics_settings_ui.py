@@ -44,6 +44,14 @@ CJK_LATIN_SPACE = re.compile(
 REQUIRED_GRAPHICS_KEYS = (
     "settings.graphics.section-display",
     "settings.graphics.section-3d",
+    "settings.graphics-adapter.title",
+    "settings.graphics-adapter.label",
+    "settings.graphics-adapter.neptune",
+    "settings.graphics-adapter.vga",
+    "settings.graphics-adapter.tooltip",
+    "settings.graphics-adapter.hint-neptune",
+    "settings.graphics-adapter.hint-vga",
+    "settings.graphics-adapter.stop-to-change",
     "settings.graphics.windows-auto-scaling",
     "settings.graphics.windows-footer",
     "settings.graphics.windows-footer-display-only",
@@ -98,6 +106,7 @@ APPKIT_PROBE_OBJC = r"""
 @property(nonatomic, copy) NSString *selectedCategory;
 - (instancetype)initWithMachine:(VIMMachine *)machine;
 - (void)render;
+- (void)windowsGPUChanged:(NSPopUpButton *)sender;
 @end
 
 static void CollectViews(NSView *root, NSMutableArray<NSView *> *out) {
@@ -249,6 +258,81 @@ static NSDictionary *InspectGraphicsPane(NSString *guest, NSDictionary *extra, N
         @"buttonTitles": buttonTitles,
         @"popupLabels": popupLabels,
         @"layoutIssues": layoutIssues,
+    };
+}
+
+static NSDictionary *InspectXPGPUSwitchFlow(NSString *label, NSDictionary *initialExtra, NSString *targetGPU, NSString *rootDir) {
+    NSMutableDictionary *cfg = [@{
+        @"FormatVersion": @1,
+        @"Identifier": NSUUID.UUID.UUIDString,
+        @"Name": [NSString stringWithFormat:@"Switch-%@", label],
+        @"Guest": @"winxp",
+        @"GuestArch": @"x86",
+        @"CPUCount": @4,
+        @"MemoryMiB": @3072,
+        @"Disk": @"Disks/System.qcow2",
+        @"InstallState": @"installed",
+    } mutableCopy];
+    if (initialExtra) [cfg addEntriesFromDictionary:initialExtra];
+
+    NSString *pkg = [rootDir stringByAppendingPathComponent:[cfg[@"Name"] stringByAppendingString:@".vintelmac"]];
+    NSString *stateDir = [pkg stringByAppendingPathComponent:@"State"];
+    NSString *disksDir = [pkg stringByAppendingPathComponent:@"Disks"];
+    [NSFileManager.defaultManager createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:disksDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSData data] writeToFile:[disksDir stringByAppendingPathComponent:@"System.qcow2"] atomically:YES];
+    NSString *plistPath = [pkg stringByAppendingPathComponent:@"Machine.plist"];
+    NSData *initialPlist = [NSPropertyListSerialization dataWithPropertyList:cfg format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+    [initialPlist writeToFile:plistPath atomically:YES];
+
+    NSError *loadErr = nil;
+    NSURL *pkgURL = [[NSURL fileURLWithPath:pkg] URLByResolvingSymlinksInPath];
+    VIMMachine *machine = [VIMMachine loadURL:pkgURL error:&loadErr];
+    if (!machine) {
+        return @{@"label": label, @"loadError": loadErr.localizedDescription ?: @"load failed"};
+    }
+
+    Class winCls = NSClassFromString(@"VIMConfigurationWindow");
+    NSWindowController *ctrl = [[winCls alloc] initWithMachine:machine];
+    ctrl.section = @"Hardware";
+    ctrl.selectedCategory = @"Graphics";
+    [ctrl render];
+    [ctrl.window.contentView layoutSubtreeIfNeeded];
+
+    NSDictionary *beforeDisk = [NSDictionary dictionaryWithContentsOfFile:plistPath] ?: @{};
+    NSMutableArray<NSView *> *all = [NSMutableArray new];
+    CollectViews(ctrl.window.contentView, all);
+    NSPopUpButton *gpuPopup = nil;
+    for (NSView *v in all) {
+        if ([v isKindOfClass:NSPopUpButton.class] && [v.identifier isEqual:@"WindowsGPU"]) {
+            gpuPopup = (NSPopUpButton *)v;
+            break;
+        }
+    }
+    BOOL foundPopup = (gpuPopup != nil);
+    BOOL enabledBefore = gpuPopup ? gpuPopup.enabled : NO;
+    NSString *selectedBefore = (gpuPopup && [gpuPopup.selectedItem.representedObject isKindOfClass:NSString.class]) ? gpuPopup.selectedItem.representedObject : @"";
+    if (gpuPopup && targetGPU.length) {
+        for (NSMenuItem *item in gpuPopup.itemArray) {
+            if ([item.representedObject isEqual:targetGPU]) {
+                [gpuPopup selectItem:item];
+                [ctrl windowsGPUChanged:gpuPopup];
+                break;
+            }
+        }
+    }
+    [ctrl.window.contentView layoutSubtreeIfNeeded];
+    NSDictionary *afterDisk = [NSDictionary dictionaryWithContentsOfFile:plistPath] ?: @{};
+    [ctrl close];
+
+    return @{
+        @"label": label,
+        @"foundPopup": @(foundPopup),
+        @"enabledBefore": @(enabledBefore),
+        @"selectedBefore": selectedBefore,
+        @"beforeHadWindowsGPU": @(beforeDisk[@"WindowsGPU"] != nil),
+        @"afterWindowsGPU": afterDisk[@"WindowsGPU"] ?: @"",
+        @"afterWindowsVRAMMiB": afterDisk[@"WindowsVRAMMiB"] ?: @0,
     };
 }
 
@@ -423,8 +507,17 @@ int main(int argc, const char *argv[]) {
             InspectGraphicsPane(@"win10", @{@"GuestArch": @"x64", @"GuestBuild": @"19045", @"NeptuneBackend": @"dxmt"}, nil, rootDir, screenshotDir, langTag),
             InspectGraphicsPane(@"win7", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, nil, rootDir, screenshotDir, langTag),
             InspectGraphicsPane(@"vista", @{@"GuestArch": @"x64", @"NeptuneBackend": @"dxmt"}, nil, rootDir, screenshotDir, langTag),
-            InspectGraphicsPane(@"winxp", @{@"GuestArch": @"x86"}, nil, rootDir, screenshotDir, langTag),
+            InspectGraphicsPane(@"winxp", @{@"GuestArch": @"x86", @"MemoryMiB": @3072}, nil, rootDir, screenshotDir, langTag),
+            InspectGraphicsPane(@"winxp", @{@"Name": @"Test-winxp-neptune", @"GuestArch": @"x86", @"MemoryMiB": @3072, @"WindowsGPU": @"neptune", @"WindowsVRAMMiB": @512, @"NeptuneBackend": @"dxmt"}, nil, rootDir, nil, langTag),
+            InspectGraphicsPane(@"win2k", @{@"GuestArch": @"x86", @"MemoryMiB": @1024}, nil, rootDir, nil, langTag),
+            InspectGraphicsPane(@"winxp", @{@"Name": @"Test-winxp-x64", @"GuestArch": @"x64", @"GuestVersion": @"5.2", @"GuestBuild": @"3790", @"MemoryMiB": @2048}, nil, rootDir, nil, langTag),
+            InspectGraphicsPane(@"windows", @{@"Name": @"Test-win2003", @"GuestArch": @"x86", @"GuestVersion": @"5.2", @"GuestBuild": @"3790", @"MemoryMiB": @2048}, nil, rootDir, nil, langTag),
             InspectGraphicsPane(@"mojave", @{}, nil, rootDir, screenshotDir, langTag),
+        ];
+        NSArray *xpSwitches = @[
+            InspectXPGPUSwitchFlow(@"vga-to-neptune-4g", @{@"MemoryMiB": @4096}, @"neptune", rootDir),
+            InspectXPGPUSwitchFlow(@"vga-to-neptune-clamp-3g", @{@"MemoryMiB": @3072, @"WindowsGPU": @"vga", @"WindowsVRAMMiB": @1024}, @"neptune", rootDir),
+            InspectXPGPUSwitchFlow(@"neptune-to-vga", @{@"MemoryMiB": @3072, @"WindowsGPU": @"neptune", @"WindowsVRAMMiB": @512}, @"vga", rootDir),
         ];
         NSArray *security = @[
             InspectSecurityPane(@"win11-fresh", @"win11", @{@"GuestArch": @"x64", @"GuestBuild": @"26100", @"FirmwareSource": @"ovmf-x64"}, nil, rootDir),
@@ -436,7 +529,7 @@ int main(int argc, const char *argv[]) {
             InspectSessionToolbarBanner(@"standard", NSMakeSize(1280, 800), rootDir),
             InspectSessionToolbarBanner(@"narrow", NSMakeSize(520, 400), rootDir),
         ];
-        NSDictionary *payload = @{@"graphics": graphics, @"security": security, @"banners": banners};
+        NSDictionary *payload = @{@"graphics": graphics, @"xpSwitches": xpSwitches, @"security": security, @"banners": banners};
         NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         fwrite(json.bytes, 1, json.length, stdout);
         fputc('\n', stdout);
@@ -668,6 +761,14 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
                 expected_xp_footer = (
                     "显示更改即时生效。" if lang == "zh-Hans" else "Display changes apply immediately."
                 )
+                expected_xp_vga_captions = (
+                    ["图形适配器："] if lang == "zh-Hans" else ["Graphics Adapter:"]
+                )
+                expected_xp_neptune_captions = (
+                    ["图形适配器：", "DirectX后端：", "显存："]
+                    if lang == "zh-Hans"
+                    else ["Graphics Adapter:", "DirectX Backend:", "Video Memory:"]
+                )
 
                 # Vista, Win7, Win10, Win11 get 2 aligned grids (Display + 3D Graphics) with zero clipping/truncation;
                 # ONLY 64-bit Windows 11 (>= 22000) exposes Driver Mode while Win10/Win7/Vista omit it.
@@ -704,11 +805,16 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
                         self.assertNotIn("Vulkan", label, f"{guest}/{lang}: unexpected Vulkan popup {label!r}")
                         self.assertNotIn("OpenGL", label, f"{guest}/{lang}: unexpected OpenGL popup {label!r}")
 
-                # Windows XP (pre-WDDM) omits 3D Graphics controls completely
+                # Windows XP SP3 x86 exposes Graphics Adapter switch even on Standard VGA (unset/vga)
                 xp = by_guest["winxp"]
-                self.assertEqual(len(xp["gridCaptionWidths"]), 1)
-                self.assertNotIn(expected_section_3d, xp["texts"])
-                self.assertIn(expected_xp_footer, xp["texts"])
+                self.assertEqual(len(xp["gridCaptionWidths"]), 2, f"winxp/{lang}: expected Display + 3D Graphics grids")
+                self.assertEqual(
+                    xp["gridCaptionWidths"][0],
+                    xp["gridCaptionWidths"][1],
+                    f"winxp/{lang}: Display and 3D Graphics caption columns must align",
+                )
+                self.assertEqual(xp["gridRowCaptions"][1], expected_xp_vga_captions)
+                self.assertIn(expected_section_3d, xp["texts"])
                 self.assertEqual(
                     xp["layoutIssues"],
                     [],
@@ -716,7 +822,48 @@ class GraphicsSettingsAppKitLayoutTests(unittest.TestCase):
                 )
                 for text in xp["texts"]:
                     self.assertNotIn("Vulkan", text, f"winxp/{lang}: unexpected Vulkan text {text!r}")
-                    self.assertNotIn("OpenGL", text, f"winxp/{lang}: unexpected OpenGL text {text!r}")
+
+                # Windows XP SP3 x86 on Neptune 3D shows Adapter + DirectX Backend + Video Memory
+                xp_npt = by_name["Test-winxp-neptune"]
+                self.assertEqual(len(xp_npt["gridCaptionWidths"]), 2)
+                self.assertEqual(xp_npt["gridCaptionWidths"][0], xp_npt["gridCaptionWidths"][1])
+                self.assertEqual(xp_npt["gridRowCaptions"][1], expected_xp_neptune_captions)
+                self.assertEqual(
+                    xp_npt["layoutIssues"],
+                    [],
+                    f"winxp-neptune/{lang}: unexpected truncation/clipping issues: {xp_npt['layoutIssues']}",
+                )
+
+                # Windows 2000, XP x64, and Server 2003 NEVER expose Neptune 3D / Graphics Adapter
+                for legacy_name in ("Test-win2k", "Test-winxp-x64", "Test-win2003"):
+                    legacy = by_name[legacy_name]
+                    self.assertEqual(len(legacy["gridCaptionWidths"]), 1, f"{legacy_name}/{lang}: must omit 3D Graphics")
+                    self.assertNotIn(expected_section_3d, legacy["texts"])
+                    self.assertIn(expected_xp_footer, legacy["texts"])
+                    self.assertEqual(legacy["layoutIssues"], [])
+                    for text in legacy["texts"]:
+                        self.assertNotIn("Vulkan", text)
+                        self.assertNotIn("OpenGL", text)
+
+                # Verify XP SP3 x86 VGA <-> Neptune switching persistence & 32-bit PCI VRAM clamping
+                sw_by_label = {item["label"]: item for item in payload["xpSwitches"]}
+                sw_4g = sw_by_label["vga-to-neptune-4g"]
+                self.assertTrue(sw_4g["foundPopup"])
+                self.assertTrue(sw_4g["enabledBefore"])
+                self.assertEqual(sw_4g["selectedBefore"], "vga")
+                self.assertFalse(sw_4g["beforeHadWindowsGPU"])
+                self.assertEqual(sw_4g["afterWindowsGPU"], "neptune")
+                self.assertEqual(sw_4g["afterWindowsVRAMMiB"], 256)
+
+                sw_clamp = sw_by_label["vga-to-neptune-clamp-3g"]
+                self.assertEqual(sw_clamp["selectedBefore"], "vga")
+                self.assertEqual(sw_clamp["afterWindowsGPU"], "neptune")
+                self.assertEqual(sw_clamp["afterWindowsVRAMMiB"], 512)
+
+                sw_back = sw_by_label["neptune-to-vga"]
+                self.assertEqual(sw_back["selectedBefore"], "neptune")
+                self.assertEqual(sw_back["afterWindowsGPU"], "vga")
+                self.assertEqual(sw_back["afterWindowsVRAMMiB"], 512)
 
                 # macOS Mojave stays untouched (1 grid, no Windows 3D section)
                 mojave = by_guest["mojave"]

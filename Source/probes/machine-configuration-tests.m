@@ -149,7 +149,7 @@ static void TestMachineValidation(void) {
         @"SharedFolderBackend":@"auto",
         @"DisplayMode":@"space", @"DisplayScalingFilter":@"nearest", @"DisplayMetalFXSharpness":@40, @"DisplayFSRSharpness":@50, @"DynamicResolutionEnabled":@0,
         @"AutoDisplayScalingEnabled":@YES, @"AutoFitWidth":@1920, @"AutoFitHeight":@1080,
-        @"DisplayRefreshRate":@"60", @"NeptuneBackend":@"d3dmetal",
+        @"DisplayRefreshRate":@"60", @"WindowsGPU":@"neptune", @"NeptuneBackend":@"d3dmetal",
         @"WindowsVRAMMiB":@4096,
         @"AudioOutputDevice":@"", @"AudioInputDevice":@"",
         @"AudioEnabled":@1.0, @"RetinaEnabled":@YES, @"ClipboardEnabled":@1,
@@ -162,12 +162,13 @@ static void TestMachineValidation(void) {
     };
     NSCAssert([EditableSettingKeys() isEqualToSet:[NSSet setWithArray:samples.allKeys]],
               @"Every editable setting requires a tested value rule");
+    NSDictionary *xp = @{@"Guest":@"winxp", @"GuestArch":@"x86", @"CPUCount":@2, @"MemoryMiB":@2048};
     for (NSString *key in samples) {
-        NSDictionary *base = [key isEqual:@"PassthroughOpenGLEnabled"] ? mac : windows;
+        NSDictionary *base = [key isEqual:@"PassthroughOpenGLEnabled"] ? mac : ([key isEqual:@"WindowsGPU"] ? xp : windows);
         CheckSettingValue(base, key, samples[key], YES);
         CheckSettingValue(base, key, NSNull.null, NO);
     }
-    NSDictionary *package = @{@"FirmwareSource":@"seabios", @"NetworkAdapter":@"rtl8139", @"WindowsGPU":@"vga"};
+    NSDictionary *package = @{@"FirmwareSource":@"seabios", @"NetworkAdapter":@"rtl8139"};
     for (NSString *key in package) {
         NSMutableDictionary *candidate = [windows mutableCopy];
         candidate[key] = package[key];
@@ -249,6 +250,19 @@ static void TestMachineValidation(void) {
     legacy[@"PassthroughOpenGLEnabled"] = @NO;
     NSCAssert(SettingsValid(legacy) && !ValidatedSettings(@{@"PassthroughOpenGLEnabled":@NO}, windows, nil, NULL),
               @"Legacy package reads retain renderer values. Writes require Mojave");
+    legacy = [windows mutableCopy];
+    legacy[@"WindowsGPU"] = @"vga";
+    NSCAssert(SettingsValid(legacy) && !ValidatedSettings(@{@"WindowsGPU":@"vga"}, windows, nil, NULL),
+              @"Legacy package reads retain WindowsGPU values. Writes require Windows XP x86");
+    NSDictionary *xp64 = @{@"Guest":@"winxp", @"GuestArch":@"x64", @"GuestVersion":@"5.2", @"GuestBuild":@"3790", @"CPUCount":@2, @"MemoryMiB":@2048};
+    NSCAssert(!ValidatedSettings(@{@"WindowsGPU":@"neptune"}, xp64, nil, NULL),
+              @"Windows XP x64 must reject editable WindowsGPU writes");
+    CheckSettingValue(xp, @"WindowsGPU", @"neptune", YES);
+    CheckSettingValue(xp, @"WindowsGPU", @"vga", YES);
+    legacy = [xp mutableCopy];
+    legacy[@"WindowsGPU"] = @"vmware-svga";
+    NSCAssert(SettingsValid(legacy) && !ValidatedSettings(@{@"WindowsGPU":@"vmware-svga"}, xp, nil, NULL),
+              @"XP x86 package reads retain legacy WindowsGPU values while editable writes allow only neptune/vga");
 
     machineValidationTrace = [NSMutableArray array];
     NSDictionary *scoped = ValidatedSettings(@{@"NeptuneBackend":@"d3dmetal"}, windows, @{@"SSHEnabled":@[]}, NULL);

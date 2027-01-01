@@ -31980,6 +31980,142 @@
         }
       }
     },
+    "settings.graphics-adapter.hint-neptune" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires Windows XP SP3 x86 and applies on next boot. After switching, run Setup.exe from Guest Tools in Windows to install the matching driver."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要Windows XP SP3 x86，下次启动生效。切换后请在Windows中运行客户机工具中的Setup.exe以安装匹配驱动。"
+          }
+        }
+      }
+    },
+    "settings.graphics-adapter.hint-vga" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Basic 2D fallback. Switch to Neptune 3D on Windows XP SP3 x86, then reboot and run Setup.exe from Guest Tools to install the 3D driver."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "基础2D兼容模式。在Windows XP SP3 x86上切换为Neptune 3D后，请重启并运行客户机工具中的Setup.exe安装3D驱动。"
+          }
+        }
+      }
+    },
+    "settings.graphics-adapter.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Graphics Adapter"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图形适配器"
+          }
+        }
+      }
+    },
+    "settings.graphics-adapter.neptune" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neptune 3D Acceleration"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neptune 3D加速"
+          }
+        }
+      }
+    },
+    "settings.graphics-adapter.stop-to-change" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shut down Windows to switch the graphics adapter."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先关闭Windows以切换图形适配器。"
+          }
+        }
+      }
+    },
+    "settings.graphics-adapter.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Graphics Adapter:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图形适配器："
+          }
+        }
+      }
+    },
+    "settings.graphics-adapter.tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose Neptune 3D for hardware Direct3D and OpenGL acceleration on Windows XP SP3 x86, or Standard VGA for basic 2D compatibility."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在Windows XP SP3 x86上选择Neptune 3D以启用硬件Direct3D与OpenGL加速，或选择标准VGA以获得基础2D兼容模式。"
+          }
+        }
+      }
+    },
+    "settings.graphics-adapter.vga" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard VGA (2D)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准VGA（2D）"
+          }
+        }
+      }
+    },
     "settings.graphics.retina-full-resolution" : {
       "comment" : "VIMMachineSettings.m: Use Retina display resolution",
       "extractionState" : "manual",
