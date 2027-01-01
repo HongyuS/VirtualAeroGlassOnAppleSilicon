@@ -751,7 +751,7 @@ jobs:
           fi
           MARKETING_VER="${RAW_TAG#v}"
           if [ -z "$MARKETING_VER" ]; then
-            MARKETING_VER="3.0.0-dev.${{ github.run_number }}"
+            MARKETING_VER="3.1.0-dev.${{ github.run_number }}"
           fi
           PRE_INPUT="${{ github.event.inputs.prerelease }}"
           if [ "$PRE_INPUT" = "true" ]; then
@@ -767,7 +767,7 @@ jobs:
           echo "MARKETING_VERSION=$MARKETING_VER" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=${{ github.run_number }}" >> "$GITHUB_ENV"
           echo "RELEASE_PRERELEASE=$IS_PRE" >> "$GITHUB_ENV"
-          echo "Resolved version: $MARKETING_VERSION (build ${{ github.run_number }}, tag: ${RAW_TAG:-<none>}, prerelease: $IS_PRE)"
+          echo "Resolved version: $MARKETING_VER (build ${{ github.run_number }}, tag: ${RAW_TAG:-<none>}, prerelease: $IS_PRE)"
 
       - name: Configure macOS signing identity (optional)
         env:
