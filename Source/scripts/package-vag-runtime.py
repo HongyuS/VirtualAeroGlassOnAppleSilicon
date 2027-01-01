@@ -350,6 +350,10 @@ def extract_guest_tools_metadata_from_iso(iso_path: Path, out_json: Path) -> Non
                 meta['driver_cert_mode'] = kv['DriverCertMode']
             if kv.get('DriverCertThumbprint'):
                 meta['driver_cert_thumbprint'] = kv['DriverCertThumbprint']
+            if kv.get('DriverVerXpX86'):
+                xp_ver = kv['DriverVerXpX86']
+                meta['driver_ver_xp_x86'] = xp_ver
+                meta['driver_version_xp_x86'] = xp_ver.split(',', 1)[1].strip() if ',' in xp_ver else xp_ver
         out_json.write_text(
             json.dumps(meta, indent=2) + '\n',
             encoding='utf-8',

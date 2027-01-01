@@ -777,7 +777,10 @@ static inline bool resolve_direct_ipa(u64 gpa, u64 *out_ipa, bool *out_is_hostme
                 *out_ipa = gpa;
             return true;
         }
-        return false;
+        // Low PCI BARs can lie inside synthetic ram_size, outside RAM.
+        // True RAM must continue through its ordinary shadow path.
+        if (page_info[gpa >> 12] & PI_RAM)
+            return false;
     }
     u64 hm_end = __atomic_load_n(&c0->hostmem_remap_end, __ATOMIC_ACQUIRE);
     if (hm_end) {
