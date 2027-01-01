@@ -180,7 +180,7 @@ class InstallToolsBatchTests(unittest.TestCase):
             r'drivers\viogpu3d-x86\viogpu3d.inf',
             r'drivers\wddm-win8-%ARCH%\viogpu3d.inf',
             r'drivers\wddm-modern-%ARCH%\viogpu3d.inf',
-            r'drivers\xp-%ARCH%\viogpu_xp.inf',
+            r'drivers\xp-x86\xpnpt.inf',
             r'drivers\vista-%ARCH%\viogpu3d.inf',
             '/nodriver',
             '/enable-dev-harness',
@@ -188,7 +188,7 @@ class InstallToolsBatchTests(unittest.TestCase):
             'HAS_PNPUTIL',
             'HAS_ICACLS',
             'HAS_CERTUTIL',
-            'InstallHinfSection DefaultInstall 132',
+            '/xpdriveronly',
             r'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
             'VAGGuestAgentService',
             r'"%SYSNATIVE%\sc.exe" start VAGGuestAgentService',
@@ -1282,14 +1282,15 @@ int main(int argc, char** argv) {
         cmd_cpp = patch_section('viogpu3d/viogpu_command.cpp')
         self.assertNotIn('+    UCHAR xferBuf[16 * (sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_TRANSFER_CMD))];', cmd_cpp)
 
-        # 5. MSVC emits .map files for viogpu3d.sys and vagvbe.sys into local build output
-        #    AFTER Inf2Cat/SignTool, and build-win7-guest-tools-iso.py never stages .map files.
+        # 5. MSVC emits .map files for viogpu3d.sys into local build output AFTER Inf2Cat/SignTool,
+        #    build-win7-guest-tools-iso.py never stages .map files, and XP builds fail closed on WDK 7.1.
         vcxproj = patch_section('viogpu3d/viogpu3d.vcxproj')
         self.assertIn('+<GenerateMapFile>true</GenerateMapFile>', vcxproj.replace(' ', ''))
         build_ps1 = (SOURCE / 'scripts' / 'build-win7-drivers.ps1').read_text(encoding='utf-8')
-        self.assertIn('/MAP:"$XpVbeMap"', build_ps1)
         self.assertIn("Copy-Item -Force $KmdMap86 (Join-Path $PkgDir86 'viogpu3d.map')", build_ps1)
-        self.assertIn("Copy-Item -Force $XpVbeMap (Join-Path $PkgDirXp86 'vagvbe.map')", build_ps1)
+        self.assertNotIn('viogpu_xp.inf', build_ps1)
+        self.assertIn("Invoke-Checked $Wdk.Inf2Cat @('/os:XP_X86', \"/driver:$PkgDirXp86\")", build_ps1)
+        self.assertIn("xp_mode = 'unified'", build_ps1)
         iso_py = (SOURCE / 'scripts' / 'build-win7-guest-tools-iso.py').read_text(encoding='utf-8')
         self.assertNotIn('.map', iso_py)
 

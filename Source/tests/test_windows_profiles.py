@@ -3069,9 +3069,70 @@ int main(int argc, const char *argv[]) {
                     "${{ steps.cache-keys.outputs.win_wdk_key }}",
                     "${{ steps.cache-keys.outputs.win_winfsp_key }}",
                     "${{ steps.cache-keys.outputs.win_yy_thunks_key }}",
+                    "${{ steps.cache-keys.outputs.win_wdk71_key }}",
                 ],
                 f"Windows cache key mismatch in {wf_name}",
             )
+
+        # 3b. WDK 7.1 provisioning & fail-closed unified XP assertions across CI workflows.
+        self.assertIn("Source/scripts/ensure-wdk71.ps1", warm_on["push"]["paths"])
+        _, warm_wdk71 = step_by_name_prefix(warm_doc["jobs"]["warm-windows-caches"]["steps"], "Populate WDK 7.1.0")
+        self.assertIn("cache-hit != 'true'", str(warm_wdk71.get("if", "")))
+        self.assertIn("ensure-wdk71.ps1", warm_wdk71["run"])
+        self.assertEqual(warm_wdk71["env"].get("WDK71_MIRROR_URL"), "${{ secrets.WDK71_MIRROR_URL }}")
+        self.assertEqual(warm_wdk71["env"].get("WDK71_MIRROR_AUTH_HEADER"), "${{ secrets.WDK71_MIRROR_AUTH_HEADER }}")
+        self.assertEqual(warm_wdk71["env"].get("WDK71_MIRROR_ARCHIVE_SHA256"), "${{ secrets.WDK71_MIRROR_ARCHIVE_SHA256 }}")
+
+        for wf_name, wf_doc, iso_job in (
+            ("pr-build.yml", pr_doc, "macos-pr-test-build"),
+            ("build-release.yml", rel_doc, "macos-app-and-iso"),
+        ):
+            win_steps = wf_doc["jobs"]["win7-drivers"]["steps"]
+            _, ensure_wdk71 = step_by_name_prefix(win_steps, "Ensure WDK 7.1.0")
+            self.assertIn("ensure-wdk71.ps1", ensure_wdk71["run"])
+            self.assertIn("-WriteGithubEnv", ensure_wdk71["run"])
+            self.assertEqual(ensure_wdk71["env"].get("WDK71_MIRROR_URL"), "${{ secrets.WDK71_MIRROR_URL }}")
+
+            _, build_step = step_by_name_prefix(win_steps, "Build and sign multi-OS Windows driver packages")
+            run_txt = build_step["run"]
+            self.assertIn("Wdk7Path", run_txt)
+            self.assertNotIn("viogpu_xp.inf", run_txt)
+            for req_xp in (
+                r"xp-x86\xpnpt.inf",
+                r"xp-x86\xpnpt.cat",
+                r"xp-x86\vagvbe.sys",
+                r"xp-x86\vagdisp.dll",
+                r"xp-x86\xpnpt.sys",
+                r"xp-x86\vaggl.dll",
+                r"xp-x86\vagd3d9.dll",
+                r"xp-x86\vagxpdisplay.exe",
+                r"xp-x86\app-local\d3d9.dll",
+                r"xp-x86\app-local\d3d8.dll",
+                r"xp-x86\app-local\ddraw.dll",
+                r"xp-x86\app-local\opengl32.dll",
+                "$manifest.xp_mode -ne 'unified'",
+                "$manifest.xp_cat_status -ne 'signed-sha1'",
+            ):
+                self.assertIn(req_xp, run_txt, f"Missing {req_xp} check in {wf_name}")
+
+            _, iso_step = step_by_name_prefix(wf_doc["jobs"][iso_job]["steps"], "Build VirtualAeroGlassTools.iso")
+            self.assertNotIn("--xp-setup", iso_step["run"])
+
+        # 3c. ensure-wdk71.ps1 integrity, selective extraction, and .NET 4.x shim contracts.
+        ensure_ps1 = (REPO_ROOT / "Source/scripts/ensure-wdk71.ps1").read_text(encoding="utf-8")
+        for token in (
+            "649877504L",
+            "5edc723b50ea28a070cad361dd0927df402b7a861a036bbcf11d27ebba77657d",
+            "$ProgressPreference = 'SilentlyContinue'",
+            "$InstallDir -match '\\s'",
+            "UTF8Encoding($false)",
+            "useLegacyV2RuntimeActivationPolicy",
+            "WDK\\${stem}_cab*.cab",
+            "Mount-DiskImage",
+            '"$DestPath.part"',
+            "WDK7_PATH=$InstallDir",
+        ):
+            self.assertIn(token, ensure_ps1)
 
         # 4. warm-ci-caches fast-exit guards: every heavy step is conditioned on cache-hit != 'true'.
         for st in warm_doc["jobs"]["warm-windows-caches"]["steps"]:
@@ -3174,6 +3235,7 @@ int main(int argc, const char *argv[]) {
             self.assertTrue(base_keys["usb_key"].startswith("xcode-27-usb-v1-"))
             self.assertTrue(base_keys["signed_drivers_key"].startswith("signed-drivers-v1-"))
             self.assertEqual(base_keys["win_wdk_key"], "windows-2022-wdk-22621-km-x86-kmdf19-v2")
+            self.assertEqual(base_keys["win_wdk71_key"], "wdk-7.1.0-7600.16385.1-x86-amd64-v1")
             self.assertEqual(base_keys["win_winfsp_key"], "windows-2022-winfsp-2.2.26323")
             self.assertEqual(base_keys["win_yy_thunks_key"], "windows-2022-yy-thunks-v1.2.3")
 

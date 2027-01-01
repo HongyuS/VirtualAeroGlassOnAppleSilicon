@@ -54,6 +54,7 @@ VTPM_RUNTIME_FUNCS = (
 VTPM_MAIN_IF_VARS = ("want_vtpm",)
 
 WIN_WDK_CACHE_KEY = "windows-2022-wdk-22621-km-x86-kmdf19-v2"
+WIN_WDK71_CACHE_KEY = "wdk-7.1.0-7600.16385.1-x86-amd64-v1"
 WIN_YY_THUNKS_CACHE_KEY = "windows-2022-yy-thunks-v1.2.3"
 
 
@@ -197,6 +198,7 @@ def compute_cache_keys(repo_root: Path, runner: str) -> dict[str, str]:
         "usb_key": f"{runner}-usb-v1-{usb_fp}",
         "signed_drivers_key": f"signed-drivers-v1-{h_signed.hexdigest()}",
         "win_wdk_key": WIN_WDK_CACHE_KEY,
+        "win_wdk71_key": WIN_WDK71_CACHE_KEY,
         "win_winfsp_key": f"windows-2022-winfsp-{winfsp_ver}",
         "win_yy_thunks_key": WIN_YY_THUNKS_CACHE_KEY,
     }

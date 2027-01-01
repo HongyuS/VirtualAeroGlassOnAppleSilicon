@@ -514,7 +514,7 @@ std::wstring ResolveDriverInfPath(const std::wstring& isoRoot, const WindowsNTVe
     }
     // Continuous NT (major, minor, build) driver routing:
     //   Win7 / Server 2008 R2 (6.1)       -> drivers\viogpu3d{-x86}\viogpu3d.inf (zero regression)
-    //   XPDM (5.x or Longhorn pre-reset 6.0 < 5000) -> drivers\xp-{x86,x64}\viogpu_xp.inf (only if present)
+    //   XPDM (XP SP3 x86 with Neptune GPU) -> drivers\xp-x86\xpnpt.inf (only when Neptune PCI ID present; existing -vga std guests skip cleanly)
     //   WDDM 1.0 (Longhorn post-reset / Vista 6.0 >= 5000) -> drivers\vista-{x86,x64}\viogpu3d.inf (only if present)
     //   WDDM 1.2/1.3 (Win8.0 6.2 / Win8.1 6.3) -> drivers\wddm-win8-{x86,x64}\viogpu3d.inf (only if present)
     //   WDDM 2.0/2.2 (Win10/Win11 >= 10.0) -> drivers\wddm-modern-{x86,x64}\viogpu3d.inf (only if present)
@@ -530,8 +530,7 @@ std::wstring ResolveDriverInfPath(const std::wstring& isoRoot, const WindowsNTVe
             // Never select it solely because the media contains xpnpt.inf.
             if (FileExists(xpUnified) && !CollectXpNeptuneHardwareIds().empty()) return xpUnified;
         }
-        std::wstring xpInf = isoRoot + (is64 ? L"\\drivers\\xp-x64\\viogpu_xp.inf" : L"\\drivers\\xp-x86\\viogpu_xp.inf");
-        return FileExists(xpInf) ? xpInf : L"";
+        return L"";
     }
     if (nt.major == 6 && nt.minor == 0) {
         std::wstring vistaInf = isoRoot + (is64 ? L"\\drivers\\vista-x64\\viogpu3d.inf" : L"\\drivers\\vista-x86\\viogpu3d.inf");
@@ -2652,8 +2651,8 @@ void RunInstallationWorker() {
     bool skipDriver = g_opts.noDriver || (!useTrackSwitcher && drvInf.empty());
     g_outcome.driverSkipped = skipDriver;
     if (g_opts.xpDriverOnly && skipDriver) {
-        failWith(L"XP driver-only mode requires an XP display driver INF (xpnpt.inf/viogpu_xp.inf).",
-                 L"XP 驱动单独安装模式需要可用的 XP 显卡驱动 INF（xpnpt.inf/viogpu_xp.inf）。");
+        failWith(L"XP driver-only mode requires a unified XP Neptune display driver INF (xpnpt.inf) and compatible Neptune GPU.",
+                 L"XP 驱动单独安装模式需要可用的 XP Neptune 统一显卡驱动 INF（xpnpt.inf）及兼容的 Neptune 显卡。");
         return;
     }
     if (!skipDriver && !useTrackSwitcher && !FileExists(drvInf)) {

@@ -235,7 +235,7 @@ if %WIN_MAJOR_DEC% EQU 6 if %WIN_MINOR_DEC% GEQ 1 if /I "%ARCH%"=="x64" set "REG
 
 rem Continuous NT (major, minor, build) driver routing:
 rem   Win7 / Server 2008 R2 (6.1)            -> drivers\viogpu3d{-x86}\viogpu3d.inf (zero Win7 regression)
-rem   XPDM (5.x or Longhorn pre-reset <5000) -> drivers\xp-%ARCH%\viogpu_xp.inf (only if present)
+rem   XPDM (XP SP3 x86)                      -> drivers\xp-x86\xpnpt.inf (only if present)
 rem   WDDM 1.0 (Longhorn post/Vista >=5000)  -> drivers\vista-%ARCH%\viogpu3d.inf (only if present)
 rem   WDDM 1.2/1.3 (Win8.0 6.2 / Win8.1 6.3) -> drivers\wddm-win8-%ARCH%\viogpu3d.inf (only if present)
 rem   WDDM 2.0/2.2 (Win10/Win11 >=10.0)      -> drivers\wddm-modern-%ARCH%\viogpu3d.inf (only if present)
@@ -248,7 +248,6 @@ if "%WIN_VER%"=="6.1" (
     )
 ) else if "%IS_PRE_VISTA%"=="1" (
     if /I "%ARCH%"=="x86" if "%WIN_VER%"=="5.1" if "%WIN_BUILD_DEC%"=="2600" if %WIN_CSD_DEC% GEQ 768 if exist "%ROOT%drivers\xp-x86\xpnpt.inf" set "DRV_INF=%ROOT%drivers\xp-x86\xpnpt.inf"
-    if not defined DRV_INF if exist "%ROOT%drivers\xp-%ARCH%\viogpu_xp.inf" set "DRV_INF=%ROOT%drivers\xp-%ARCH%\viogpu_xp.inf"
 ) else if "%WIN_VER%"=="6.0" (
     if exist "%ROOT%drivers\vista-%ARCH%\viogpu3d.inf" set "DRV_INF=%ROOT%drivers\vista-%ARCH%\viogpu3d.inf"
 ) else if %WIN_MAJOR_DEC% GEQ 10 (
@@ -1157,15 +1156,8 @@ endlocal & exit /b %PFR_FOUND%
 :install_legacy_xp
 echo [2/5] Skipping BCD test-signing ^(bcdedit/pnputil absent on NT %WIN_VER%.%WIN_BUILD_DEC%^).
 if /I "%DRV_INF%"=="%ROOT%drivers\xp-x86\xpnpt.inf" if exist "%ROOT%Setup.exe" goto :install_xp_unified
-echo [3/5] Installing legacy display driver ^(%ARCH%^)...
-"%SYSNATIVE%\rundll32.exe" setupapi.dll,InstallHinfSection DefaultInstall 132 "%DRV_INF%"
-if errorlevel 1 (
-    echo ERROR: Legacy display driver install failed.
-    >> "%INSTALL_LOG%" echo ERROR: Legacy display driver install failed.
-    goto :fail
-)
-set "NEEDS_REBOOT=1"
->> "%INSTALL_LOG%" echo [OK] Installed legacy display driver INF
+echo [3/5] Skipping display driver install on NT %WIN_VER%.%WIN_BUILD_DEC% ^(unified XP Neptune installer unavailable^).
+>> "%INSTALL_LOG%" echo [WARN] Skipped XP display driver install ^(Setup.exe or xpnpt.inf unavailable^)
 goto :after_driver_steps
 
 :install_xp_unified

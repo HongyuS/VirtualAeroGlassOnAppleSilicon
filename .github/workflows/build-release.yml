@@ -93,6 +93,13 @@ jobs:
           path: ${{ runner.temp }}/yy-thunks-v1.2.3
           key: ${{ steps.cache-keys.outputs.win_yy_thunks_key }}
 
+      - name: Cache WDK 7.1.0 (x86 + amd64 for Windows XP driver build)
+        id: wdk71-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/wdk-7.1
+          key: ${{ steps.cache-keys.outputs.win_wdk71_key }}
+
       - name: Ensure Windows Driver Kit (WDK) and 22621 km\x86 + KMDF 1.9 libs are installed
         shell: pwsh
         run: |
@@ -203,6 +210,20 @@ jobs:
           "WDK22621_KM_X86=$kmX86Ready" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WDK22621_KMDF19=$kmdf19Ready" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Ensure WDK 7.1.0 (x86 + amd64) is provisioned
+        shell: pwsh
+        env:
+          WDK71_MIRROR_URL: ${{ secrets.WDK71_MIRROR_URL }}
+          WDK71_MIRROR_AUTH_HEADER: ${{ secrets.WDK71_MIRROR_AUTH_HEADER }}
+          WDK71_MIRROR_ARCHIVE_SHA256: ${{ secrets.WDK71_MIRROR_ARCHIVE_SHA256 }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\Source\scripts\ensure-wdk71.ps1" `
+            -InstallDir (Join-Path $env:RUNNER_TEMP 'wdk-7.1') `
+            -MirrorUrl $env:WDK71_MIRROR_URL `
+            -MirrorAuthHeader $env:WDK71_MIRROR_AUTH_HEADER `
+            -MirrorArchiveSha256 $env:WDK71_MIRROR_ARCHIVE_SHA256 `
+            -WriteGithubEnv
+
       - name: Build and sign multi-OS Windows driver packages & Guest Agent
         shell: pwsh
         env:
@@ -246,6 +267,7 @@ jobs:
             OutDir         = $outDir
             Wdk22621KmX86  = $env:WDK22621_KM_X86
             Wdk22621Kmdf19 = $env:WDK22621_KMDF19
+            Wdk7Path       = $env:WDK7_PATH
             WinFspCacheDir = (Join-Path $env:RUNNER_TEMP 'winfsp-v2.2')
             YyThunksDir    = (Join-Path $env:RUNNER_TEMP 'yy-thunks-v1.2.3')
             BuildProbe     = $true
@@ -266,8 +288,18 @@ jobs:
             (Join-Path $outDir "pkg$minor-win8-x86\viogpu3d.cat"),
             (Join-Path $outDir "pkg$minor-modern\viogpu3d.cat"),
             (Join-Path $outDir "pkg$minor-modern-x86\viogpu3d.cat"),
-            (Join-Path $outDir 'xp-x86\viogpu_xp.inf'),
+            (Join-Path $outDir 'xp-x86\xpnpt.inf'),
+            (Join-Path $outDir 'xp-x86\xpnpt.cat'),
             (Join-Path $outDir 'xp-x86\vagvbe.sys'),
+            (Join-Path $outDir 'xp-x86\vagdisp.dll'),
+            (Join-Path $outDir 'xp-x86\xpnpt.sys'),
+            (Join-Path $outDir 'xp-x86\vaggl.dll'),
+            (Join-Path $outDir 'xp-x86\vagd3d9.dll'),
+            (Join-Path $outDir 'xp-x86\vagxpdisplay.exe'),
+            (Join-Path $outDir 'xp-x86\app-local\d3d9.dll'),
+            (Join-Path $outDir 'xp-x86\app-local\d3d8.dll'),
+            (Join-Path $outDir 'xp-x86\app-local\ddraw.dll'),
+            (Join-Path $outDir 'xp-x86\app-local\opengl32.dll'),
             (Join-Path $outDir 'viofs-win7-x64\viofs.cat'),
             (Join-Path $outDir 'viofs-win7-x86\viofs.cat'),
             (Join-Path $outDir 'viofs-modern-x64\viofs.cat'),
@@ -288,6 +320,12 @@ jobs:
           $manifest = Get-Content -LiteralPath (Join-Path $outDir 'build-manifest.json') -Raw | ConvertFrom-Json
           if ($manifest.schema_version -ne 1) {
             throw "Unexpected build-manifest.json schema_version: $($manifest.schema_version)"
+          }
+          if ($manifest.xp_mode -ne 'unified') {
+            throw "Unexpected build-manifest.json xp_mode: $($manifest.xp_mode) (expected 'unified')"
+          }
+          if ($manifest.xp_cat_status -ne 'signed-sha1') {
+            throw "Unexpected build-manifest.json xp_cat_status: $($manifest.xp_cat_status) (expected 'signed-sha1')"
           }
 
       - name: Clean up temporary Windows signing certificate

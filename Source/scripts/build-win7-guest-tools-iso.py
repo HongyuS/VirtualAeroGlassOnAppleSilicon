@@ -62,17 +62,15 @@ OPTIONAL_GRAPHICS_ICD_FILES_X86 = (
     'dxil.dll',
 )
 
-REQUIRED_DRIVER_FILES_XP_X86 = (
-    'vagvbe.sys',
-    'viogpu_xp.inf',
-)
 REQUIRED_DRIVER_FILES_XP_X86_UNIFIED = (
     'vagvbe.sys',
     'vagdisp.dll',
     'xpnpt.sys',
     'xpnpt.inf',
+    'xpnpt.cat',
     'vaggl.dll',
     'vagd3d9.dll',
+    'vagxpdisplay.exe',
 )
 REQUIRED_APP_LOCAL_FILES_XP_X86 = (
     'd3d9.dll',
@@ -255,6 +253,10 @@ def load_build_manifest(manifest_path: Path) -> dict[str, object]:
                     raise FileNotFoundError(f'Build manifest vulkan_loader.{key} file not found: {p}')
                 resolved_vulkan_loader[key] = p
 
+    xp_mode = str(raw.get('xp_mode') or '').strip()
+    if xp_mode and xp_mode != 'unified':
+        raise ValueError(f'Unsupported build manifest xp_mode {xp_mode!r} in {mpath} (expected "unified")')
+
     return {
         'raw': raw,
         'base_dir': base_dir,
@@ -266,6 +268,7 @@ def load_build_manifest(manifest_path: Path) -> dict[str, object]:
         'vulkan_loader': resolved_vulkan_loader,
         'driver_cert_thumbprint': str(raw.get('driver_cert_thumbprint') or '').strip().upper(),
         'driver_cert_mode': str(raw.get('driver_cert_mode') or '').strip(),
+        'xp_mode': xp_mode,
     }
 
 
@@ -335,7 +338,7 @@ def stage_driver_certs_from_cat(
             print(f'[WARN] [x86] {warn}', file=sys.stderr)
 
     for label, extra_path, expected_digest in (extra_cats or ()):
-        strict_digest = label.startswith('vista_')
+        strict_digest = label.startswith('vista_') or label == 'xp_x86'
         validated_extra = validate_catalog_file(
             extra_path,
             expected_digest_alg=expected_digest,
@@ -666,29 +669,24 @@ def _verify_required_files(pkg_dir: Path, required_files: tuple[str, ...], label
 
 
 def verify_xp_x86_package(pkg_dir: Path, label: str = 'XP x86') -> str:
-    """Accept either the unified XP Neptune 2D/3D package or the legacy 2D-only package."""
+    """Require a complete signed unified XP Neptune 2D/3D driver package."""
     unified_missing = [n for n in REQUIRED_DRIVER_FILES_XP_X86_UNIFIED if not (pkg_dir / n).is_file()]
-    legacy_missing = [n for n in REQUIRED_DRIVER_FILES_XP_X86 if not (pkg_dir / n).is_file()]
-    if not unified_missing:
-        app_local = pkg_dir / 'app-local'
-        app_missing = [n for n in REQUIRED_APP_LOCAL_FILES_XP_X86 if not (app_local / n).is_file()]
-        if app_missing:
-            raise FileNotFoundError(
-                f'Missing required {label} app-local file(s): '
-                + ', '.join(str(app_local / n) for n in app_missing)
-            )
-        return 'unified'
-    if not legacy_missing:
-        return 'legacy'
-    raise FileNotFoundError(
-        f'Incomplete {label} driver package: unified missing={unified_missing}, '
-        f'legacy missing={legacy_missing}'
-    )
+    if unified_missing:
+        raise FileNotFoundError(
+            f'Incomplete unified {label} driver package at {pkg_dir}: missing={unified_missing}'
+        )
+    app_local = pkg_dir / 'app-local'
+    app_missing = [n for n in REQUIRED_APP_LOCAL_FILES_XP_X86 if not (app_local / n).is_file()]
+    if app_missing:
+        raise FileNotFoundError(
+            f'Missing required {label} app-local file(s): '
+            + ', '.join(str(app_local / n) for n in app_missing)
+        )
+    return 'unified'
 
 
 def xp_x86_inf_path(pkg_dir: Path) -> Path:
-    unified_inf = pkg_dir / 'xpnpt.inf'
-    return unified_inf if unified_inf.is_file() else (pkg_dir / 'viogpu_xp.inf')
+    return pkg_dir / 'xpnpt.inf'
 
 
 def verify_no_proprietary_updates(stage: Path) -> None:
@@ -730,7 +728,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--drivers-signed-x64', type=Path, default=None,
                         help='Path to Microsoft WHCP-signed Win11 (build 22000+) x64 viogpu3d directory')
     parser.add_argument('--drivers-xp-x86', type=Path, default=None,
-                        help='Path to XP SP3 x86 signed unified Neptune package (or legacy 2D XDDM package)')
+                        help='Path to XP SP3 x86 signed unified Neptune package')
     parser.add_argument('--drivers-viofs-win7-x64', type=Path, default=None,
                         help='Path to signed Win7 SP1 x64 viofs driver directory')
     parser.add_argument('--drivers-viofs-win7-x86', type=Path, default=None,
@@ -1098,20 +1096,13 @@ def main(argv: list[str] | None = None) -> int:
                     shutil.copy2(driver_dir_modern_x86 / name, stage / 'drivers/wddm-modern-x86' / name)
 
         if driver_dir_xp_x86 is not None:
-            if xp_x86_mode == 'unified':
-                xp_files = REQUIRED_DRIVER_FILES_XP_X86_UNIFIED + ('xpnpt.cat', 'vagxpdisplay.exe')
-            else:
-                xp_files = REQUIRED_DRIVER_FILES_XP_X86 + ('viogpu_xp.cat',)
-            for name in xp_files:
-                entry = driver_dir_xp_x86 / name
-                if entry.is_file():
-                    shutil.copy2(entry, stage / 'drivers/xp-x86' / name)
-            if xp_x86_mode == 'unified':
-                app_local_src = driver_dir_xp_x86 / 'app-local'
-                app_local_dst = stage / 'drivers/xp-x86/app-local'
-                app_local_dst.mkdir(parents=True, exist_ok=True)
-                for name in REQUIRED_APP_LOCAL_FILES_XP_X86:
-                    shutil.copy2(app_local_src / name, app_local_dst / name)
+            for name in REQUIRED_DRIVER_FILES_XP_X86_UNIFIED:
+                shutil.copy2(driver_dir_xp_x86 / name, stage / 'drivers/xp-x86' / name)
+            app_local_src = driver_dir_xp_x86 / 'app-local'
+            app_local_dst = stage / 'drivers/xp-x86/app-local'
+            app_local_dst.mkdir(parents=True, exist_ok=True)
+            for name in REQUIRED_APP_LOCAL_FILES_XP_X86:
+                shutil.copy2(app_local_src / name, app_local_dst / name)
 
         repo_root = source.parent
         staged_license_relpaths: list[str] = []
@@ -1223,9 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
         if driver_dir_modern_x86 is not None:
             extra_cats.append(('modern_x86', driver_dir_modern_x86 / 'viogpu3d.cat', 'sha256'))
         if driver_dir_xp_x86 is not None and xp_cert is None:
-            xp_cat = driver_dir_xp_x86 / ('xpnpt.cat' if xp_x86_mode == 'unified' else 'viogpu_xp.cat')
-            if xp_cat.is_file():
-                extra_cats.append(('xp_x86', xp_cat, 'sha1'))
+            extra_cats.append(('xp_x86', driver_dir_xp_x86 / 'xpnpt.cat', 'sha1'))
         if viofs_win7_x64 is not None:
             extra_cats.append(('viofs_win7_x64', viofs_win7_x64 / 'viofs.cat', 'sha1'))
         if viofs_win7_x86 is not None:

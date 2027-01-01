@@ -21,6 +21,7 @@ on:
       - 'Source/scripts/usb_dependency_state.py'
       - 'Source/scripts/prepare-zydis.py'
       - 'Source/scripts/build-win7-drivers.ps1'
+      - 'Source/scripts/ensure-wdk71.ps1'
       - 'Source/scripts/fetch-signed-drivers.py'
       - 'Source/scripts/ci-cache-keys.py'
       - '.github/workflows/warm-ci-caches.yml'
@@ -46,7 +47,7 @@ concurrency:
 
 jobs:
   warm-windows-caches:
-    name: Warm Windows WDK / WinFsp / YY-Thunks Caches
+    name: Warm Windows WDK / WDK 7.1 / WinFsp / YY-Thunks Caches
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -83,6 +84,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/yy-thunks-v1.2.3
           key: ${{ steps.cache-keys.outputs.win_yy_thunks_key }}
+
+      - name: Restore WDK 7.1.0 (x86 + amd64) cache
+        id: wdk71-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/wdk-7.1
+          key: ${{ steps.cache-keys.outputs.win_wdk71_key }}
 
       - name: Populate WDK 22621 km\x86 + KMDF 1.9 cache on miss
         if: steps.wdk-cache.outputs.cache-hit != 'true'
@@ -173,6 +181,20 @@ jobs:
             throw 'Failed to populate WDK 22621 km\x86 + KMDF 1.9 cache.'
           }
           Write-Host "Warmed WDK 22621 cache: km\x86=$kmX86Ready, kmdf19=$kmdf19Ready"
+
+      - name: Populate WDK 7.1.0 (x86 + amd64) cache on miss
+        if: steps.wdk71-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          WDK71_MIRROR_URL: ${{ secrets.WDK71_MIRROR_URL }}
+          WDK71_MIRROR_AUTH_HEADER: ${{ secrets.WDK71_MIRROR_AUTH_HEADER }}
+          WDK71_MIRROR_ARCHIVE_SHA256: ${{ secrets.WDK71_MIRROR_ARCHIVE_SHA256 }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\Source\scripts\ensure-wdk71.ps1" `
+            -InstallDir (Join-Path $env:RUNNER_TEMP 'wdk-7.1') `
+            -MirrorUrl $env:WDK71_MIRROR_URL `
+            -MirrorAuthHeader $env:WDK71_MIRROR_AUTH_HEADER `
+            -MirrorArchiveSha256 $env:WDK71_MIRROR_ARCHIVE_SHA256
 
       - name: Populate official WinFsp MSI cache on miss
         if: steps.winfsp-cache.outputs.cache-hit != 'true'

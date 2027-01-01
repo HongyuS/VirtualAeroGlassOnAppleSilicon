@@ -856,20 +856,109 @@ class Win7DriverSigningTests(unittest.TestCase):
             make_wddm_pkg(out_win7 / 'pkg58201-modern', cat_sha256, False, (10, 0), ['ExAllocatePoolWithTag', 'MmMapIoSpaceEx'])
             make_wddm_pkg(out_win7 / 'pkg58201-modern-x86', cat_sha256, True, (10, 0), ['ExAllocatePoolWithTag', 'MmMapIoSpaceEx'])
 
-            xp_dir = out_win7 / 'xp-x86'
-            xp_dir.mkdir(parents=True, exist_ok=True)
-            (xp_dir / 'viogpu_xp.inf').write_text('[Version]\nDriverVer=12/18/2026,1.0.0.58201\n', encoding='ascii')
-            (xp_dir / 'vagvbe.sys').write_bytes(
-                PE_TEST_MOD.build_synthetic_pe(
+            def make_unified_xp_pkg(xp_dir: Path, cat_src: Path, drv_ver: str) -> None:
+                xp_dir.mkdir(parents=True, exist_ok=True)
+                (xp_dir / 'xpnpt.inf').write_text(f'[Version]\nDriverVer={drv_ver}\n', encoding='ascii')
+                (xp_dir / 'vagvbe.sys').write_bytes(
+                    PE_TEST_MOD.build_synthetic_pe(
+                        arch='x86',
+                        subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                        subsystem_version=(5, 1),
+                        os_version=(5, 1),
+                        checksum=0x12345678,
+                        imports={'VIDEOPRT.SYS': ['VideoPortInitialize'], 'ntoskrnl.exe': ['DbgPrint']},
+                    )
+                )
+                (xp_dir / 'vagdisp.dll').write_bytes(
+                    PE_TEST_MOD.build_synthetic_pe(
+                        arch='x86',
+                        subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                        subsystem_version=(5, 1),
+                        os_version=(5, 1),
+                        checksum=0x23456789,
+                        imports={'WIN32K.SYS': ['EngAllocMem']},
+                        exports=['DrvEnableDriver'],
+                    )
+                )
+                (xp_dir / 'xpnpt.sys').write_bytes(
+                    PE_TEST_MOD.build_synthetic_pe(
+                        arch='x86',
+                        subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                        subsystem_version=(5, 1),
+                        os_version=(5, 1),
+                        checksum=0x3456789A,
+                        imports={'ntoskrnl.exe': ['IoCreateDevice'], 'HAL.dll': ['KeStallExecutionProcessor']},
+                    )
+                )
+                (xp_dir / 'vaggl.dll').write_bytes(
+                    PE_TEST_MOD.build_synthetic_pe(
+                        arch='x86',
+                        subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                        subsystem_version=(5, 1),
+                        os_version=(5, 1),
+                        imports={'KERNEL32.dll': ['LoadLibraryW'], 'GDI32.dll': ['SetPixelFormat']},
+                        exports=['DrvCreateContext'],
+                    )
+                )
+                d3d9_bytes = PE_TEST_MOD.build_synthetic_pe(
                     arch='x86',
-                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
                     subsystem_version=(5, 1),
                     os_version=(5, 1),
-                    checksum=0x12345678,
-                    imports={'VIDEOPRT.SYS': ['VideoPortInitialize']},
+                    imports={'KERNEL32.dll': ['CreateFileW'], 'USER32.dll': ['GetClientRect'], 'GDI32.dll': ['CreateCompatibleDC']},
+                    exports=['Direct3DCreate9'],
                 )
-            )
-            shutil.copy2(cat_sha1, xp_dir / 'viogpu_xp.cat')
+                (xp_dir / 'vagd3d9.dll').write_bytes(d3d9_bytes)
+                (xp_dir / 'vagxpdisplay.exe').write_bytes(
+                    PE_TEST_MOD.build_synthetic_pe(
+                        arch='x86',
+                        subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                        subsystem_version=(5, 1),
+                        os_version=(5, 1),
+                        imports={
+                            'KERNEL32.dll': ['CreateFileW'],
+                            'USER32.dll': ['EnumDisplaySettingsW'],
+                            'GDI32.dll': ['CreateDCW'],
+                            'SHELL32.dll': ['CommandLineToArgvW'],
+                        },
+                    )
+                )
+                app_local = xp_dir / 'app-local'
+                app_local.mkdir(parents=True, exist_ok=True)
+                (app_local / 'd3d9.dll').write_bytes(d3d9_bytes)
+                (app_local / 'd3d8.dll').write_bytes(
+                    PE_TEST_MOD.build_synthetic_pe(
+                        arch='x86',
+                        subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                        subsystem_version=(5, 1),
+                        os_version=(5, 1),
+                        imports={'KERNEL32.dll': ['LoadLibraryW']},
+                        exports=['Direct3DCreate8'],
+                    )
+                )
+                (app_local / 'ddraw.dll').write_bytes(
+                    PE_TEST_MOD.build_synthetic_pe(
+                        arch='x86',
+                        subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                        subsystem_version=(5, 1),
+                        os_version=(5, 1),
+                        imports={'KERNEL32.dll': ['LoadLibraryW']},
+                        exports=['DirectDrawCreate', 'DirectDrawCreateEx'],
+                    )
+                )
+                (app_local / 'opengl32.dll').write_bytes(
+                    PE_TEST_MOD.build_synthetic_pe(
+                        arch='x86',
+                        subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                        subsystem_version=(5, 1),
+                        os_version=(5, 1),
+                        imports={'KERNEL32.dll': ['LoadLibraryW'], 'USER32.dll': ['GetDC']},
+                        exports=['glBegin', 'glClear'],
+                    )
+                )
+                shutil.copy2(cat_src, xp_dir / 'xpnpt.cat')
+
+            make_unified_xp_pkg(out_win7 / 'xp-x86', cat_sha1, '01/01/2027,0.6.0.17')
 
             agent_dir = out_win7 / 'agent'
             agent_dir.mkdir(parents=True, exist_ok=True)
@@ -910,6 +999,7 @@ class Win7DriverSigningTests(unittest.TestCase):
                 'umd_version': '8.17.1.58201',
                 'driver_cert_mode': 'chain',
                 'driver_cert_thumbprint': leaf_sha1_thumb,
+                'xp_mode': 'unified',
                 'xp_cat_status': 'signed-sha1',
                 'drivers': {
                     'win7_x64': 'pkg58201',
@@ -957,7 +1047,17 @@ class Win7DriverSigningTests(unittest.TestCase):
                 'drivers/wddm-modern-x64/viogpu3d.sys',
                 'drivers/wddm-modern-x86/viogpu3d.sys',
                 'drivers/xp-x86/vagvbe.sys',
-                'drivers/xp-x86/viogpu_xp.cat',
+                'drivers/xp-x86/vagdisp.dll',
+                'drivers/xp-x86/xpnpt.sys',
+                'drivers/xp-x86/xpnpt.inf',
+                'drivers/xp-x86/xpnpt.cat',
+                'drivers/xp-x86/vaggl.dll',
+                'drivers/xp-x86/vagd3d9.dll',
+                'drivers/xp-x86/vagxpdisplay.exe',
+                'drivers/xp-x86/app-local/d3d9.dll',
+                'drivers/xp-x86/app-local/d3d8.dll',
+                'drivers/xp-x86/app-local/ddraw.dll',
+                'drivers/xp-x86/app-local/opengl32.dll',
             ):
                 self.assertIn(expected, entries)
             ver_txt = subprocess.check_output(['tar', '-xOf', str(iso_out), 'VERSION.txt'], text=True)
@@ -969,9 +1069,48 @@ class Win7DriverSigningTests(unittest.TestCase):
                 'DriverPackageModern=pkg58201-modern',
                 'DriverPackageModernX86=pkg58201-modern-x86',
                 'DriverPackageXpX86=xp-x86',
+                'DriverVerXpX86=01/01/2027,0.6.0.17',
+                'DriverModeXpX86=unified',
                 'DriverCertMode=chain',
             ):
                 self.assertIn(marker, ver_txt)
+
+            # Fail closed if build-manifest.json declares unsupported xp_mode='legacy'
+            legacy_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            legacy_manifest['xp_mode'] = 'legacy'
+            legacy_manifest_path = out_win7 / 'build-manifest-legacy-xp.json'
+            legacy_manifest_path.write_text(json.dumps(legacy_manifest), encoding='utf-8')
+            res_legacy = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT_DIR / 'build-win7-guest-tools-iso.py'),
+                    '--build-manifest', str(legacy_manifest_path),
+                    '--no-root-certs',
+                    '--output', str(td / 'should_fail_legacy_xp.iso'),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_legacy.returncode, 0)
+            self.assertIn('xp_mode', res_legacy.stderr)
+
+            # Fail closed if unified XP package is missing required xpnpt.cat or vagxpdisplay.exe
+            for missing_name in ('xpnpt.cat', 'vagxpdisplay.exe'):
+                xp_file = out_win7 / 'xp-x86' / missing_name
+                saved_bytes = xp_file.read_bytes()
+                try:
+                    xp_file.unlink()
+                    res_miss = subprocess.run(
+                        [
+                            sys.executable, str(SCRIPT_DIR / 'build-win7-guest-tools-iso.py'),
+                            '--build-manifest', str(manifest_path),
+                            '--no-root-certs',
+                            '--output', str(td / f'should_fail_missing_{missing_name}.iso'),
+                        ],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(res_miss.returncode, 0, f'Expected failure when {missing_name} is missing')
+                    self.assertIn(missing_name, res_miss.stderr)
+                finally:
+                    xp_file.write_bytes(saved_bytes)
 
             # Fail closed when win8_x64 catalog is signed with a different certificate
             ok2, oc2 = _make_self_signed(
@@ -1099,7 +1238,7 @@ class Win7DriverSigningTests(unittest.TestCase):
 
             xp_dir = out_win7 / 'xp-x86'
             xp_dir.mkdir(parents=True)
-            (xp_dir / 'viogpu_xp.inf').write_text('[Version]\nDriverVer=12/20/2026,1.0.0.58300\n', encoding='ascii')
+            (xp_dir / 'xpnpt.inf').write_text('[Version]\nDriverVer=01/01/2027,0.6.0.17\n', encoding='ascii')
             (xp_dir / 'vagvbe.sys').write_bytes(
                 PE_TEST_MOD.build_synthetic_pe(
                     arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
@@ -1107,7 +1246,64 @@ class Win7DriverSigningTests(unittest.TestCase):
                     imports={'VIDEOPRT.SYS': ['VideoPortInitialize']},
                 )
             )
-            shutil.copy2(cat_sha1, xp_dir / 'viogpu_xp.cat')
+            (xp_dir / 'vagdisp.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                    subsystem_version=(5, 1), os_version=(5, 1), checksum=0x2345,
+                    imports={'WIN32K.SYS': ['EngAllocMem']}, exports=['DrvEnableDriver'],
+                )
+            )
+            (xp_dir / 'xpnpt.sys').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                    subsystem_version=(5, 1), os_version=(5, 1), checksum=0x3456,
+                    imports={'ntoskrnl.exe': ['IoCreateDevice'], 'HAL.dll': ['KeStallExecutionProcessor']},
+                )
+            )
+            (xp_dir / 'vaggl.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1), os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['LoadLibraryW']}, exports=['DrvCreateContext'],
+                )
+            )
+            d3d9_xp = PE_TEST_MOD.build_synthetic_pe(
+                arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(5, 1), os_version=(5, 1),
+                imports={'KERNEL32.dll': ['CreateFileW']}, exports=['Direct3DCreate9'],
+            )
+            (xp_dir / 'vagd3d9.dll').write_bytes(d3d9_xp)
+            (xp_dir / 'vagxpdisplay.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1), os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['CreateFileW'], 'USER32.dll': ['EnumDisplaySettingsW'], 'GDI32.dll': ['CreateDCW'], 'SHELL32.dll': ['CommandLineToArgvW']},
+                )
+            )
+            (xp_dir / 'app-local').mkdir(parents=True)
+            (xp_dir / 'app-local' / 'd3d9.dll').write_bytes(d3d9_xp)
+            (xp_dir / 'app-local' / 'd3d8.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1), os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['LoadLibraryW']}, exports=['Direct3DCreate8'],
+                )
+            )
+            (xp_dir / 'app-local' / 'ddraw.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1), os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['LoadLibraryW']}, exports=['DirectDrawCreate', 'DirectDrawCreateEx'],
+                )
+            )
+            (xp_dir / 'app-local' / 'opengl32.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86', subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1), os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['LoadLibraryW']}, exports=['glBegin', 'glClear'],
+                )
+            )
+            shutil.copy2(cat_sha1, xp_dir / 'xpnpt.cat')
 
             for rel_dir, arch, cat_src in (
                 ('viofs-win7-x64', 'x64', cat_sha1),
@@ -1387,7 +1583,7 @@ class Win7DriverSigningTests(unittest.TestCase):
 
             xp_dir = out_win7 / 'xp-x86'
             xp_dir.mkdir(parents=True)
-            (xp_dir / 'viogpu_xp.inf').write_text('[Version]\nDriverVer=12/20/2026,1.0.0.58214\n', encoding='ascii')
+            (xp_dir / 'xpnpt.inf').write_text('[Version]\nDriverVer=01/01/2027,0.6.0.17\n', encoding='ascii')
             (xp_dir / 'vagvbe.sys').write_bytes(
                 PE_TEST_MOD.build_synthetic_pe(
                     arch='x86',
@@ -1398,7 +1594,88 @@ class Win7DriverSigningTests(unittest.TestCase):
                     imports={'VIDEOPRT.SYS': ['VideoPortInitialize']},
                 )
             )
-            shutil.copy2(cat_sha1, xp_dir / 'viogpu_xp.cat')
+            (xp_dir / 'vagdisp.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    checksum=0x23456789,
+                    imports={'WIN32K.SYS': ['EngAllocMem']},
+                    exports=['DrvEnableDriver'],
+                )
+            )
+            (xp_dir / 'xpnpt.sys').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_NATIVE,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    checksum=0x3456789A,
+                    imports={'ntoskrnl.exe': ['IoCreateDevice'], 'HAL.dll': ['KeStallExecutionProcessor']},
+                )
+            )
+            (xp_dir / 'vaggl.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['LoadLibraryW']},
+                    exports=['DrvCreateContext'],
+                )
+            )
+            d3d9_xp2 = PE_TEST_MOD.build_synthetic_pe(
+                arch='x86',
+                subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(5, 1),
+                os_version=(5, 1),
+                imports={'KERNEL32.dll': ['CreateFileW']},
+                exports=['Direct3DCreate9'],
+            )
+            (xp_dir / 'vagd3d9.dll').write_bytes(d3d9_xp2)
+            (xp_dir / 'vagxpdisplay.exe').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['CreateFileW'], 'USER32.dll': ['EnumDisplaySettingsW'], 'GDI32.dll': ['CreateDCW'], 'SHELL32.dll': ['CommandLineToArgvW']},
+                )
+            )
+            (xp_dir / 'app-local').mkdir(parents=True)
+            (xp_dir / 'app-local' / 'd3d9.dll').write_bytes(d3d9_xp2)
+            (xp_dir / 'app-local' / 'd3d8.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['LoadLibraryW']},
+                    exports=['Direct3DCreate8'],
+                )
+            )
+            (xp_dir / 'app-local' / 'ddraw.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['LoadLibraryW']},
+                    exports=['DirectDrawCreate', 'DirectDrawCreateEx'],
+                )
+            )
+            (xp_dir / 'app-local' / 'opengl32.dll').write_bytes(
+                PE_TEST_MOD.build_synthetic_pe(
+                    arch='x86',
+                    subsystem=PE_TEST_MOD.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                    subsystem_version=(5, 1),
+                    os_version=(5, 1),
+                    imports={'KERNEL32.dll': ['LoadLibraryW']},
+                    exports=['glBegin', 'glClear'],
+                )
+            )
+            shutil.copy2(cat_sha1, xp_dir / 'xpnpt.cat')
 
             agent_dir = out_win7 / 'agent'
             agent_dir.mkdir(parents=True)

@@ -858,7 +858,7 @@ class TestWin7PEValidation(unittest.TestCase):
         with self.assertRaisesRegex(Win7PEValidationError, 'ExAllocatePool2'):
             validate_pe_file(mod_bad, role='viogpu3d_modern_sys', arch='x64')
 
-        # 3. XP SP3 XDDM miniport: x86 Native 5.1, nonzero checksum, undecorated VIDEOPRT.SYS only
+        # 3. XP SP3 unified XDDM miniport: x86 Native 5.1, nonzero checksum, undecorated VIDEOPRT/ntoskrnl/HAL
         xp_ok = self._write_pe(
             'xp_ok.sys',
             build_synthetic_pe(
@@ -867,21 +867,49 @@ class TestWin7PEValidation(unittest.TestCase):
                 subsystem_version=(5, 1),
                 os_version=(5, 1),
                 checksum=0x00012345,
-                imports={'VIDEOPRT.SYS': ['VideoPortInitialize', 'VideoPortMapMemory']},
+                imports={'VIDEOPRT.SYS': ['VideoPortInitialize', 'VideoPortMapMemory'], 'ntoskrnl.exe': ['DbgPrint'], 'HAL.dll': ['KeStallExecutionProcessor']},
             ),
         )
-        self.assertEqual(validate_pe_file(xp_ok, role='vagvbe_xp_sys', arch='x86')['os_version'], '5.1')
+        self.assertEqual(validate_pe_file(xp_ok, role='xp_neptune_vagvbe_sys', arch='x86')['os_version'], '5.1')
 
         for label, kw in (
             ('zero_checksum', {'subsystem_version': (5, 1), 'os_version': (5, 1), 'checksum': 0, 'imports': {'VIDEOPRT.SYS': ['VideoPortInitialize']}}),
             ('decorated', {'subsystem_version': (5, 1), 'os_version': (5, 1), 'checksum': 1, 'imports': {'VIDEOPRT.SYS': ['VideoPortInitialize@16']}}),
-            ('ntoskrnl', {'subsystem_version': (5, 1), 'os_version': (5, 1), 'checksum': 1, 'imports': {'VIDEOPRT.SYS': ['VideoPortInitialize'], 'ntoskrnl.exe': ['DbgPrint']}}),
+            ('disallowed_win32k', {'subsystem_version': (5, 1), 'os_version': (5, 1), 'checksum': 1, 'imports': {'VIDEOPRT.SYS': ['VideoPortInitialize'], 'WIN32K.SYS': ['EngAllocMem']}}),
             ('os_5_2', {'subsystem_version': (5, 1), 'os_version': (5, 2), 'checksum': 1, 'imports': {'VIDEOPRT.SYS': ['VideoPortInitialize']}}),
         ):
             with self.subTest(xp_bad=label):
                 p = self._write_pe(f'xp_bad_{label}.sys', build_synthetic_pe(arch='x86', subsystem=IMAGE_SUBSYSTEM_NATIVE, **kw))
                 with self.assertRaises(Win7PEValidationError):
-                    validate_pe_file(p, role='vagvbe_xp_sys', arch='x86')
+                    validate_pe_file(p, role='xp_neptune_vagvbe_sys', arch='x86')
+
+        # 3b. XP SP3 display companion (vagxpdisplay.exe): tight GUI 5.1 role
+        xp_disp_ok = self._write_pe(
+            'vagxpdisplay_ok.exe',
+            build_synthetic_pe(
+                arch='x86',
+                subsystem=IMAGE_SUBSYSTEM_WINDOWS_GUI,
+                subsystem_version=(5, 1),
+                os_version=(5, 1),
+                imports={
+                    'KERNEL32.dll': ['CreateFileW'],
+                    'USER32.dll': ['EnumDisplaySettingsW'],
+                    'GDI32.dll': ['CreateDCW'],
+                    'SHELL32.dll': ['CommandLineToArgvW'],
+                },
+            ),
+        )
+        self.assertEqual(validate_pe_file(xp_disp_ok, role='xp_display_agent', arch='x86')['os_version'], '5.1')
+
+        for label, kw in (
+            ('disallowed_setupapi', {'subsystem': IMAGE_SUBSYSTEM_WINDOWS_GUI, 'subsystem_version': (5, 1), 'os_version': (5, 1), 'imports': {'KERNEL32.dll': ['CreateFileW'], 'SETUPAPI.dll': ['SetupDiGetClassDevsW']}}),
+            ('wrong_cui_subsystem', {'subsystem': IMAGE_SUBSYSTEM_WINDOWS_CUI, 'subsystem_version': (5, 1), 'os_version': (5, 1), 'imports': {'KERNEL32.dll': ['CreateFileW']}}),
+            ('os_5_2', {'subsystem': IMAGE_SUBSYSTEM_WINDOWS_GUI, 'subsystem_version': (5, 1), 'os_version': (5, 2), 'imports': {'KERNEL32.dll': ['CreateFileW']}}),
+        ):
+            with self.subTest(xp_disp_bad=label):
+                p = self._write_pe(f'xp_disp_bad_{label}.exe', build_synthetic_pe(arch='x86', **kw))
+                with self.assertRaises(Win7PEValidationError):
+                    validate_pe_file(p, role='xp_display_agent', arch='x86')
 
         # 4. Probe (with GDI32+ole32) and vag_dxtest (x64 & x86) pass cleanly
         for arch in ('x64', 'x86'):

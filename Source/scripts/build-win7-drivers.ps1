@@ -1,6 +1,6 @@
 param(
   [int]$Minor = 0,
-  [string]$Date = (Get-Date).ToUniversalTime().ToString('MM/dd/yyyy'),
+  [string]$Date = (Get-Date).ToUniversalTime().ToString('MM/dd/yyyy', [System.Globalization.CultureInfo]::InvariantCulture),
   [string]$WorkDir = '',
   [string]$OutDir = '',
   [string]$PfxPath = '',
@@ -794,17 +794,6 @@ function Verify-Win7PeBinary {
   $impFile = "$WrapperPath.imp"
   $expFile = "$WrapperPath.exp"
   $isUmd = ($Role -eq 'neptune_umd' -or $Role -eq 'neptune_umd_x86')
-  if ($Role -eq 'vagvbe_xp_sys') {
-    $summaryIdx = $impScanText.IndexOf('Summary', [StringComparison]::OrdinalIgnoreCase)
-    $impSection = if ($summaryIdx -ge 0) { $impScanText.Substring(0, $summaryIdx) } else { $impScanText }
-    $impModules = @([regex]::Matches($impSection, '(?im)^\s*([A-Za-z0-9._-]+\.(?:dll|sys|exe))\s*$') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
-    if ($impModules.Count -ne 1 -or $impModules[0] -ine 'VIDEOPRT.SYS') {
-      throw "XP miniport import gate FAILED for ${BinaryPath}: expected ONLY VIDEOPRT.SYS, got [$($impModules -join ', ')]`n$impText"
-    }
-    if ($impSection -match '(?m)^\s+[0-9A-Fa-f]+\s+[^\r\n]*@') {
-      throw "XP miniport import gate FAILED for ${BinaryPath}: decorated @stdcall import detected`n$impText"
-    }
-  }
   if ($isUmd) {
     $script = @"
 dumpbin /nologo /imports "$BinaryPath" > "$impFile"
@@ -830,17 +819,6 @@ if errorlevel 1 exit /b 1
   }
   if ($impScanText -match $forbiddenPattern) {
     throw "Forbidden import detected in $BinaryPath (role=$Role, arch=$Arch): matched '$($Matches[0])'`n$impText"
-  }
-  if ($Role -eq 'vagvbe_xp_sys') {
-    $summaryIdx = $impScanText.IndexOf('Summary', [StringComparison]::OrdinalIgnoreCase)
-    $impSection = if ($summaryIdx -ge 0) { $impScanText.Substring(0, $summaryIdx) } else { $impScanText }
-    $impModules = @([regex]::Matches($impSection, '(?im)^\s*([A-Za-z0-9._-]+\.(?:dll|sys|exe))\s*$') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
-    if ($impModules.Count -ne 1 -or $impModules[0] -ine 'VIDEOPRT.SYS') {
-      throw "XP miniport import gate FAILED for ${BinaryPath}: expected ONLY VIDEOPRT.SYS, got [$($impModules -join ', ')]`n$impText"
-    }
-    if ($impSection -match '(?m)^\s+[0-9A-Fa-f]+\s+[^\r\n]*@') {
-      throw "XP miniport import gate FAILED for ${BinaryPath}: decorated @stdcall import detected`n$impText"
-    }
   }
   if ($isUmd) {
     $expText = Get-Content -LiteralPath $expFile -Raw
@@ -1566,28 +1544,6 @@ if (-not (Test-Path -LiteralPath $KmdWin8Map86)) { throw "Missing Win8 x86 WDDM 
 Verify-Win7PeBinary -BinaryPath $KmdWin8Sys86 -Role 'viogpu3d_win8_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-kmd-win8-x86.cmd')
 Verify-KmdExactVersion -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -SysPath $KmdWin8Sys86 -WrapperPath (Join-Path $BuildRoot 'verify-kmd-win8-ver-x86.cmd') -Track 'Win8' -Arch 'x86'
 
-# 1e. Build Windows XP SP3 x86 2D XDDM Bochs VBE miniport (vagvbe.sys, 100% native MSVC)
-$XpVbeSrcDir = Join-Path $SourceDir 'drivers\xp-vbe'
-$XpVbeBuildDir = Join-Path $BuildRoot 'xp-vbe-x86'
-$XpVbeSys = Join-Path $XpVbeBuildDir 'vagvbe.sys'
-$XpVbeMap = Join-Path $XpVbeBuildDir 'vagvbe.map'
-if (-not (Test-Path -LiteralPath (Join-Path $XpVbeSrcDir 'vagvbe.c'))) {
-  throw "Missing XP Bochs VBE miniport source: $XpVbeSrcDir\vagvbe.c"
-}
-New-Item -ItemType Directory -Force -Path $XpVbeBuildDir | Out-Null
-Invoke-VcCmd -VcVarsAll $VS.VcVarsAll -VcArch $VcX86 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'build-xp-vbe-x86.cmd') -Body @"
-cl /nologo /utf-8 /c /O2 /Os /W4 /WX /GS- /Zl /TC "$XpVbeSrcDir\videoprt_stub.c" /Fo:"$XpVbeBuildDir\videoprt_stub.obj"
-if errorlevel 1 exit /b 1
-link /NOLOGO /DLL /NOENTRY /NODEFAULTLIB /MACHINE:X86 /DEF:"$XpVbeSrcDir\videoprt.def" /OUT:"$XpVbeBuildDir\VIDEOPRT.SYS" /IMPLIB:"$XpVbeBuildDir\videoprt.lib" "$XpVbeBuildDir\videoprt_stub.obj"
-if errorlevel 1 exit /b 1
-cl /nologo /utf-8 /c /O2 /Os /W4 /WX /GS- /Zl /TC /I"$XpVbeSrcDir" "$XpVbeSrcDir\vagvbe.c" /Fo:"$XpVbeBuildDir\vagvbe.obj"
-if errorlevel 1 exit /b 1
-link /NOLOGO /DRIVER /SUBSYSTEM:NATIVE,5.01 /OSVERSION:5.01 /ENTRY:DriverEntry@8 /NODEFAULTLIB /INCREMENTAL:NO /RELEASE /OPT:REF /OPT:ICF /BASE:0x10000 /MACHINE:X86 /MAP:"$XpVbeMap" /OUT:"$XpVbeSys" "$XpVbeBuildDir\vagvbe.obj" "$XpVbeBuildDir\videoprt.lib"
-"@
-if (-not (Test-Path -LiteralPath $XpVbeSys)) { throw "Missing XP Bochs VBE miniport artifact: $XpVbeSys" }
-if (-not (Test-Path -LiteralPath $XpVbeMap)) { throw "Missing XP Bochs VBE miniport map artifact: $XpVbeMap" }
-Verify-Win7PeBinary -BinaryPath $XpVbeSys -Role 'vagvbe_xp_sys' -Arch 'x86' -StrictOsVersion -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot 'verify-xp-vbe-x86.cmd')
-
 # 2. Build Neptune/Triton UMD + VirtIO Venus Vulkan ICD + Gallium WGL OpenGL ICD x64 & x86
 # (static /MT, Windows 7 SP1 target).
 # Mesa defaults min-windows-version to 8, which links synchronization.lib and emits
@@ -2153,16 +2109,14 @@ if ($sig64.Thumbprint -ne $sigWin864.Thumbprint -or
   throw ("Win8 and Win7 catalogs were signed with different certificates: win7={0}, win8_64={1}, win8_86={2}" -f $sig64.Thumbprint, $sigWin864.Thumbprint, $sigWin886.Thumbprint)
 }
 
-# 5e. Windows XP SP3 x86 XDDM package (xp-x86):
-#   Preferred: unified XP Neptune 2D/3D package (xpnpt.inf + vagdisp.dll + vagvbe.sys + xpnpt.sys +
-#   vaggl.dll + vagd3d9.dll + app-local/*.dll), supplied via -XpNeptunePackageDir (contains driver\ and app-local\)
-#   or auto-built with WDK 7.1 via drivers/xp-neptune/build-package.cmd.
-#   Fallback: legacy 2D-only package (vagvbe.sys + viogpu_xp.inf) when WDK 7.1 / package is unavailable.
+# 5e. Windows XP SP3 x86 unified XPDM 2D/3D package (xp-x86):
+#   Built from source with WDK 7.1 via drivers/xp-neptune/build-package.cmd (or supplied via
+#   -XpNeptunePackageDir containing driver\ and app-local\). Fails closed if WDK 7.1 or
+#   Inf2Cat /os:XP_X86 is unavailable.
 $PkgDirXp86 = Join-Path $OutDir 'xp-x86'
 if (Test-Path -LiteralPath $PkgDirXp86) { Remove-Item -Recurse -Force -LiteralPath $PkgDirXp86 }
 New-Item -ItemType Directory -Force -Path $PkgDirXp86 | Out-Null
 
-$XpDrvVer = "1.0.0.$Minor"
 $XpNeptunePkg = ''
 if ($XpNeptunePackageDir) {
   $cand = $XpNeptunePackageDir.TrimEnd('\', '/')
@@ -2170,15 +2124,30 @@ if ($XpNeptunePackageDir) {
     throw "XpNeptunePackageDir does not contain driver\vagdisp.dll: $XpNeptunePackageDir"
   }
   $XpNeptunePkg = $cand
-} elseif ((Test-Path -LiteralPath (Join-Path $Wdk7Path 'bin\setenv.bat')) -and
-          (Test-Path -LiteralPath (Join-Path $SourceDir 'drivers\xp-neptune\build-package.cmd'))) {
-  Write-Host "Building XP Neptune 2D/3D package with WDK 7.1 ($Wdk7Path)..."
+} else {
   $xpBuildCmd = Join-Path $SourceDir 'drivers\xp-neptune\build-package.cmd'
+  if (-not (Test-Path -LiteralPath $xpBuildCmd)) {
+    throw "Missing unified XP driver build script: $xpBuildCmd"
+  }
+  if ([string]::IsNullOrWhiteSpace($Wdk7Path) -or ($Wdk7Path -match '\s') -or
+      -not (Test-Path -LiteralPath (Join-Path $Wdk7Path 'bin\setenv.bat'))) {
+    throw ("WDK 7.1.0 (7600.16385.1) is required to build the unified Windows XP x86 driver package. " +
+           "Provision WDK 7.1 via Source\scripts\ensure-wdk71.ps1 and pass -Wdk7Path <space-free-path> (or set WDK7_PATH). " +
+           "Current Wdk7Path='$Wdk7Path'")
+  }
+  Write-Host "Building XP Neptune 2D/3D package with WDK 7.1 ($Wdk7Path)..."
   $autoPkg = Join-Path $BuildRoot ('xp-neptune-' + [Guid]::NewGuid().ToString('N'))
+  # On Windows on ARM, unmodified WDK 7.1 setenv.bat rejects native ARM64 PROCESSOR_ARCHITECTURE
+  # and silently exits 0. Launch 32-bit WOW64 cmd.exe so setenv.bat runs cleanly on both x64 and ARM64.
+  $xpCmdExe = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+    Join-Path $env:SystemRoot 'SysWOW64\cmd.exe'
+  } else {
+    'cmd.exe'
+  }
   $oldKit = $env:KIT
   try {
     $env:KIT = $Wdk7Path
-    & cmd.exe /d /s /c ('""{0}" "{1}""' -f $xpBuildCmd, $autoPkg)
+    & $xpCmdExe /d /s /c ('""{0}" "{1}""' -f $xpBuildCmd, $autoPkg)
     if ($LASTEXITCODE -ne 0) { throw "XP Neptune build-package.cmd failed with exit code $LASTEXITCODE" }
   } finally {
     if ($null -eq $oldKit) { Remove-Item Env:KIT -ErrorAction SilentlyContinue } else { $env:KIT = $oldKit }
@@ -2191,86 +2160,82 @@ if ($XpNeptunePackageDir) {
 
 $XpInfDst = Join-Path $PkgDirXp86 'xpnpt.inf'
 $XpCatName = 'xpnpt.cat'
-$XpUnified = $false
-if ($XpNeptunePkg) {
-  $XpUnified = $true
-  $xpDriverSrc = Join-Path $XpNeptunePkg 'driver'
-  $xpAppLocalSrc = Join-Path $XpNeptunePkg 'app-local'
-  foreach ($f in @('vagdisp.dll', 'vagvbe.sys', 'xpnpt.sys', 'xpnpt.inf', 'vaggl.dll', 'vagd3d9.dll')) {
-    $src = Join-Path $xpDriverSrc $f
-    if (-not (Test-Path -LiteralPath $src)) { throw "XP Neptune package missing driver file: $src" }
-    Copy-Item -Force $src (Join-Path $PkgDirXp86 $f)
-  }
-  $xpAppLocalDst = Join-Path $PkgDirXp86 'app-local'
-  New-Item -ItemType Directory -Force -Path $xpAppLocalDst | Out-Null
-  foreach ($f in @('d3d9.dll', 'd3d8.dll', 'ddraw.dll', 'opengl32.dll')) {
-    $src = Join-Path $xpAppLocalSrc $f
-    if (-not (Test-Path -LiteralPath $src)) { throw "XP Neptune package missing app-local file: $src" }
-    Copy-Item -Force $src (Join-Path $xpAppLocalDst $f)
-  }
-  # Unified source packages embed the version resource matching their INF.
-  # Keep that source version; only the legacy 2D-only track is re-versioned.
-  $xpDisplayAgentSrc = Join-Path $xpDriverSrc 'vagxpdisplay.exe'
-  if (Test-Path -LiteralPath $xpDisplayAgentSrc) {
-    Copy-Item -Force $xpDisplayAgentSrc (Join-Path $PkgDirXp86 'vagxpdisplay.exe')
-  }
-  $xpRoleMap = [ordered]@{
-    'vagdisp.dll'          = 'xp_vagdisp_dll'
-    'vagvbe.sys'           = 'xp_neptune_vagvbe_sys'
-    'xpnpt.sys'            = 'xp_xpnpt_sys'
-    'vaggl.dll'            = 'xp_vaggl_dll'
-    'vagd3d9.dll'          = 'xp_d3d9_dll'
-    'app-local\d3d9.dll'   = 'xp_d3d9_dll'
-    'app-local\d3d8.dll'   = 'xp_d3d8_dll'
-    'app-local\ddraw.dll'  = 'xp_ddraw_dll'
-    'app-local\opengl32.dll' = 'xp_opengl32_dll'
-  }
-  if (Test-Path -LiteralPath (Join-Path $PkgDirXp86 'vagxpdisplay.exe')) { $xpRoleMap['vagxpdisplay.exe'] = 'setup' }
-  foreach ($rel in $xpRoleMap.Keys) {
-    $pePath = Join-Path $PkgDirXp86 $rel
-    [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath $pePath)
-    Verify-Win7PeBinary -BinaryPath $pePath -Role $xpRoleMap[$rel] -Arch 'x86' -StrictOsVersion `
-      -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 `
-      -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot ("verify-xp-" + ($rel -replace '[\\/]', '-')))
-  }
-  Write-Host "XP Neptune unified 2D/3D package staged (xpnpt.inf + vagdisp.dll + vagvbe.sys + xpnpt.sys + vaggl.dll + vagd3d9.dll + app-local/*.dll)."
-} else {
-  Write-Host "Note: WDK 7.1 / XP Neptune package not available; staging legacy 2D-only XP package (viogpu_xp.inf + vagvbe.sys)."
-  $XpInfDst = Join-Path $PkgDirXp86 'viogpu_xp.inf'
-  $XpCatName = 'viogpu_xp.cat'
-  $XpInfSrc = Join-Path $SourceDir 'drivers\xp-vbe\viogpu_xp.inf'
-  Copy-Item -Force $XpInfSrc $XpInfDst
-  (Get-Content -LiteralPath $XpInfDst) |
-    ForEach-Object { if ($_ -match '^DriverVer=') { "DriverVer=$Date,$XpDrvVer" } else { $_ } } |
-    Set-Content -LiteralPath $XpInfDst -Encoding ascii
-  $XpSysDst = Join-Path $PkgDirXp86 'vagvbe.sys'
-  Copy-Item -Force $XpVbeSys $XpSysDst
-  [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath $XpSysDst)
-  Copy-Item -Force $XpVbeMap (Join-Path $PkgDirXp86 'vagvbe.map')
+$xpDriverSrc = Join-Path $XpNeptunePkg 'driver'
+$xpAppLocalSrc = Join-Path $XpNeptunePkg 'app-local'
+foreach ($f in @('vagdisp.dll', 'vagvbe.sys', 'xpnpt.sys', 'xpnpt.inf', 'vaggl.dll', 'vagd3d9.dll', 'vagxpdisplay.exe')) {
+  $src = Join-Path $xpDriverSrc $f
+  if (-not (Test-Path -LiteralPath $src)) { throw "XP Neptune package missing required driver file: $src" }
+  Copy-Item -Force $src (Join-Path $PkgDirXp86 $f)
+}
+$xpAppLocalDst = Join-Path $PkgDirXp86 'app-local'
+New-Item -ItemType Directory -Force -Path $xpAppLocalDst | Out-Null
+foreach ($f in @('d3d9.dll', 'd3d8.dll', 'ddraw.dll', 'opengl32.dll')) {
+  $src = Join-Path $xpAppLocalSrc $f
+  if (-not (Test-Path -LiteralPath $src)) { throw "XP Neptune package missing required app-local file: $src" }
+  Copy-Item -Force $src (Join-Path $xpAppLocalDst $f)
 }
 
-$XpCatStatus = 'none'
-$xpCatExit = 1
-$prevEap = $ErrorActionPreference
-try {
-  $ErrorActionPreference = 'Continue'
-  & $Wdk.Inf2Cat '/os:XP_X86' "/driver:$PkgDirXp86" 2>&1 | Out-Host
-  $xpCatExit = $LASTEXITCODE
-} finally {
-  $ErrorActionPreference = $prevEap
+# Preserve the source DriverVer version (0.6.0.x), but clamp any future date in staged xpnpt.inf
+# to UTC $Date so Inf2Cat /os:XP_X86 never fails with 22.9.9 across timezone boundaries.
+$utcTargetDate = [DateTime]::UtcNow.Date
+if ($Date -match '^(\d{1,2})/(\d{1,2})/(\d{4})$') {
+  $utcTargetDate = New-Object DateTime ([int]$Matches[3]), ([int]$Matches[1]), ([int]$Matches[2])
 }
-if ($xpCatExit -eq 0 -and (Test-Path -LiteralPath (Join-Path $PkgDirXp86 $XpCatName))) {
-  $sigXp = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath (Join-Path $PkgDirXp86 $XpCatName) -DigestAlg 'sha1'
-  if ($sigXp.Thumbprint -ne $sig64.Thumbprint) {
-    throw ("XP catalog signed with different certificate: win7={0}, xp={1}" -f $sig64.Thumbprint, $sigXp.Thumbprint)
+$infLines = Get-Content -LiteralPath $XpInfDst
+$clampedInfDate = $false
+$updatedInfLines = @()
+foreach ($line in $infLines) {
+  if ($line -match '^(\s*DriverVer\s*=\s*)(\d{1,2})/(\d{1,2})/(\d{4})(\s*,\s*.+)$') {
+    $prefix = $Matches[1]
+    $infMonth = [int]$Matches[2]
+    $infDay = [int]$Matches[3]
+    $infYear = [int]$Matches[4]
+    $verSuffix = $Matches[5]
+    $parsedInfDate = New-Object DateTime $infYear, $infMonth, $infDay
+    if ($parsedInfDate -gt $utcTargetDate) {
+      Write-Host ("Clamping future xpnpt.inf DriverVer date {0:D2}/{1:D2}/{2:D4} -> {3} (UTC) for Inf2Cat compliance." -f $infMonth, $infDay, $infYear, $Date)
+      $clampedInfDate = $true
+      $updatedInfLines += "$prefix$Date$verSuffix"
+      continue
+    }
   }
-  $XpCatStatus = 'signed-sha1'
-} else {
-  Write-Host "Note: Inf2Cat /os:XP_X86 unsupported on this WDK; stripping CatalogFile from staged $($XpInfDst | Split-Path -Leaf) (PE binaries remain Authenticode-signed)."
-  (Get-Content -LiteralPath $XpInfDst) |
-    Where-Object { $_ -notmatch '^CatalogFile=' } |
-    Set-Content -LiteralPath $XpInfDst -Encoding ascii
+  $updatedInfLines += $line
 }
+if ($clampedInfDate) {
+  Set-Content -LiteralPath $XpInfDst -Value $updatedInfLines -Encoding ascii
+}
+
+$xpRoleMap = [ordered]@{
+  'vagdisp.dll'            = 'xp_vagdisp_dll'
+  'vagvbe.sys'             = 'xp_neptune_vagvbe_sys'
+  'xpnpt.sys'              = 'xp_xpnpt_sys'
+  'vaggl.dll'              = 'xp_vaggl_dll'
+  'vagd3d9.dll'            = 'xp_d3d9_dll'
+  'vagxpdisplay.exe'       = 'xp_display_agent'
+  'app-local\d3d9.dll'     = 'xp_d3d9_dll'
+  'app-local\d3d8.dll'     = 'xp_d3d8_dll'
+  'app-local\ddraw.dll'    = 'xp_ddraw_dll'
+  'app-local\opengl32.dll' = 'xp_opengl32_dll'
+}
+foreach ($rel in $xpRoleMap.Keys) {
+  $pePath = Join-Path $PkgDirXp86 $rel
+  [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath $pePath)
+  Verify-Win7PeBinary -BinaryPath $pePath -Role $xpRoleMap[$rel] -Arch 'x86' -StrictOsVersion `
+    -Python3 $Python3 -PeValidatorScript $PeValidatorScript -VcVarsAll $VS.VcVarsAll -VcArch $VcX64 `
+    -Wdk $Wdk -WrapperPath (Join-Path $BuildRoot ("verify-xp-" + ($rel -replace '[\\/]', '-') + '.cmd'))
+}
+Write-Host "XP Neptune unified 2D/3D package staged (xpnpt.inf + vagdisp.dll + vagvbe.sys + xpnpt.sys + vaggl.dll + vagd3d9.dll + vagxpdisplay.exe + app-local/*.dll)."
+
+Invoke-Checked $Wdk.Inf2Cat @('/os:XP_X86', "/driver:$PkgDirXp86")
+$XpCatPath = Join-Path $PkgDirXp86 $XpCatName
+if (-not (Test-Path -LiteralPath $XpCatPath)) {
+  throw "Inf2Cat /os:XP_X86 did not produce expected catalog: $XpCatPath"
+}
+$sigXp = Sign-CatalogFile -Wdk $Wdk -SignContext $SignContext -CatPath $XpCatPath -DigestAlg 'sha1'
+if ($sigXp.Thumbprint -ne $sig64.Thumbprint) {
+  throw ("XP catalog signed with different certificate: win7={0}, xp={1}" -f $sig64.Thumbprint, $sigXp.Thumbprint)
+}
+$XpCatStatus = 'signed-sha1'
 
 # 5f. VirtIO-FS KMDF 1.9 driver packages (Win7 SHA-1 & Modern Win8/8.1/10/11 SHA-256, x64 + x86)
 $VioFsVi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($VioFsSys64)
@@ -2313,6 +2278,7 @@ $BuildManifestObj = [ordered]@{
   umd_version = $UmdVer
   driver_cert_mode = $sig64.Mode
   driver_cert_thumbprint = $sig64.Thumbprint
+  xp_mode = 'unified'
   xp_cat_status = $XpCatStatus
   drivers = [ordered]@{
     vista_x64  = "pkg$Minor-vista"

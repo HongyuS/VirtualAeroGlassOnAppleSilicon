@@ -355,20 +355,6 @@ ROLE_SPECS: dict[str, RoleSpec] = {
         target_label='Windows 10+ (WDDM 2.x)',
         strict_os_version_always=True,
     ),
-    'vagvbe_xp_sys': RoleSpec(
-        name='vagvbe_xp_sys',
-        default_arch='x86',
-        allowed_dlls=frozenset(('videoprt.sys',)),
-        allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_NATIVE,)),
-        max_subsys_version=MAX_XP_SUBSYSTEM_VERSION,
-        max_os_version=MAX_XP_OS_VERSION,
-        forbidden_symbols=FORBIDDEN_WIN8PLUS_SYMBOLS,
-        target_label='Windows XP SP3 (XDDM)',
-        strict_os_version_always=True,
-        require_nonzero_checksum=True,
-        forbid_decorated_imports=True,
-        require_nonempty_imports=True,
-    ),
     'xp_neptune_vagvbe_sys': RoleSpec(
         name='xp_neptune_vagvbe_sys',
         default_arch='x86',
@@ -465,6 +451,18 @@ ROLE_SPECS: dict[str, RoleSpec] = {
         forbidden_symbols=FORBIDDEN_WIN8PLUS_SYMBOLS,
         target_label='Windows XP SP3 (application-local OpenGL)',
         strict_os_version_always=True,
+    ),
+    'xp_display_agent': RoleSpec(
+        name='xp_display_agent',
+        default_arch='x86',
+        allowed_dlls=frozenset(('kernel32.dll', 'user32.dll', 'gdi32.dll', 'shell32.dll')),
+        allowed_subsystems=frozenset((IMAGE_SUBSYSTEM_WINDOWS_GUI,)),
+        max_subsys_version=MAX_XP_SUBSYSTEM_VERSION,
+        max_os_version=MAX_XP_OS_VERSION,
+        forbidden_symbols=FORBIDDEN_WIN8PLUS_SYMBOLS,
+        target_label='Windows XP SP3 (display mode companion)',
+        strict_os_version_always=True,
+        require_nonempty_imports=True,
     ),
     'viogpuap': RoleSpec(
         name='viogpuap',
@@ -778,7 +776,7 @@ ISO_STAGING_PE_MAP: dict[str, tuple[str, str]] = {
     'setup.exe': ('setup', 'x86'),
     'setupfull.exe': ('setup', 'x86'),
     'setupcore.exe': ('setup', 'x86'),
-    'drivers/xp-x86/vagxpdisplay.exe': ('setup', 'x86'),
+    'drivers/xp-x86/vagxpdisplay.exe': ('xp_display_agent', 'x86'),
     'agent/vag-agent.exe': ('vag_agent', 'x64'),
     'agent/vag-agent-x86.exe': ('vag_agent', 'x86'),
     'drivers/viogpu3d/neptune_umd.dll': ('neptune_umd', 'x64'),
@@ -852,7 +850,7 @@ ISO_STAGING_PE_MAP: dict[str, tuple[str, str]] = {
     # Bundled Khronos Vulkan Loader (Win7 SP1+ x64 & x86)
     'redist/vulkan/x64/vulkan-1.dll': ('vulkan_loader', 'x64'),
     'redist/vulkan/x86/vulkan-1.dll': ('vulkan_loader_x86', 'x86'),
-    # Windows XP SP3 x86 XDDM 2D/3D track (legacy 2D package and unified Neptune package)
+    # Windows XP SP3 x86 unified XPDM 2D/3D track (WDK 7.1 build)
     'drivers/xp-x86/vagvbe.sys': ('xp_neptune_vagvbe_sys', 'x86'),
     'drivers/xp-x86/vagdisp.dll': ('xp_vagdisp_dll', 'x86'),
     'drivers/xp-x86/xpnpt.sys': ('xp_xpnpt_sys', 'x86'),
