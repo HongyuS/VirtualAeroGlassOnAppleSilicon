@@ -11,10 +11,22 @@
  */
 
 #include "videoprt_min.h"
+#include "vagdisplaymode.h"
+#ifdef VAG_XP_CURSOR
+#define FILE_READ_ACCESS  1U
+#define FILE_WRITE_ACCESS 2U
+#include "vagcursor.h"
+#include "vagkernelnpt.h"
+LONG VagForwardCursor(ULONG adapter, PVOID buffer, ULONG bytes);
+LONG VagForwardNeptune(PVOID inBuf, ULONG inLen, PVOID outBuf, ULONG outLen, PULONG outInfo);
+VOID VagInstallVideoIoctlGuard(PVOID driverObject);
+#endif
 
-/* QEMU standard VGA PCI IDs (-vga std) */
+/* QEMU standard VGA PCI IDs (-vga std) and VirtIO-VGA-GL single-GPU IDs */
 #define VAGVBE_PCI_VENDOR_ID            0x1234
 #define VAGVBE_PCI_DEVICE_ID            0x1111
+#define VAGVBE_VIRTIO_VENDOR_ID         0x1AF4
+#define VAGVBE_VIRTIO_DEVICE_ID         0x1050
 
 /* Bochs VBE DISPI registers */
 #define VBE_DISPI_IOPORT_INDEX          0x01CE
@@ -52,12 +64,14 @@ typedef struct _VAGVBE_CUSTOM_MODE_REQ {
     ULONG Width;
     ULONG Height;
     ULONG BitsPerPel;
+    ULONG RefreshHz; /* present only for the extended request */
 } VAGVBE_CUSTOM_MODE_REQ, *PVAGVBE_CUSTOM_MODE_REQ;
 
 typedef struct _VAGVBE_MODE_ENTRY {
     USHORT Width;
     USHORT Height;
     USHORT Bpp;
+    USHORT Frequency; /* nominal mode metadata; DISPI has no Hz register */
 } VAGVBE_MODE_ENTRY;
 
 #define VAGVBE_MAX_ACCESS_RANGES        6
@@ -66,18 +80,24 @@ typedef struct _VAGVBE_MODE_ENTRY {
 typedef struct _VAGVBE_DEVICE_EXTENSION {
     PHYSICAL_ADDRESS FbPhysAddr;
     ULONG FbBarLength;
-    ULONG VramSize;
+    ULONG VramSize;           /* actual VGA LFB, never the shared aperture */
+    ULONG SharedApertureSize; /* reported adapter memory only */
 
     PVOID MmioBase;          /* Mapped PCI BAR2 (4 KiB), or NULL if I/O fallback */
     PVOID IoBase;            /* Mapped I/O port 0x01CE (2 ports), or NULL */
     BOOLEAN UseMmio;
+    BOOLEAN PresentSync;
+    PVOID SyncMmioBase; /* optional QEXT in actual BAR2, separate from DISPI fallback */
 
     ULONG ModeCount;
-    BOOLEAN HasCustomMode;
+    ULONG DefaultModeCount;
     VAGVBE_MODE_ENTRY Modes[VAGVBE_MAX_MODES];
 
     ULONG CurrentModeIndex;
     BOOLEAN ModeSet;
+    /* Separate from the mutable custom-mode slots and ModeSet. RESET
+     * disables scanout without changing the layout of the BAR0 bytes. */
+    USHORT LastWidth, LastHeight, LastBpp;
 } VAGVBE_DEVICE_EXTENSION, *PVAGVBE_DEVICE_EXTENSION;
 
 /* All widths are multiples of 8 (QEMU Bochs VBE DISPI requirement). */
@@ -156,9 +176,9 @@ static VOID VagVbeBuildModeList(PVAGVBE_DEVICE_EXTENSION Ext)
     ULONG i;
     ULONG count = (ULONG)(sizeof(g_DefaultModes) / sizeof(g_DefaultModes[0]));
     Ext->ModeCount = 0;
-    Ext->HasCustomMode = FALSE;
+    Ext->DefaultModeCount = 0;
 
-    for (i = 0; i < count && Ext->ModeCount < (VAGVBE_MAX_MODES - 1); i++) {
+    for (i = 0; i < count && Ext->ModeCount < (VAGVBE_MAX_MODES - 2); i++) {
         ULONG bytes = VagVbeModeBytes(g_DefaultModes[i].Width,
                                       g_DefaultModes[i].Height,
                                       g_DefaultModes[i].Bpp);
@@ -167,8 +187,10 @@ static VOID VagVbeBuildModeList(PVAGVBE_DEVICE_EXTENSION Ext)
             Ext->Modes[dst].Width = g_DefaultModes[i].Width;
             Ext->Modes[dst].Height = g_DefaultModes[i].Height;
             Ext->Modes[dst].Bpp = g_DefaultModes[i].Bpp;
+            Ext->Modes[dst].Frequency = 60;
         }
     }
+    Ext->DefaultModeCount = Ext->ModeCount;
 }
 
 static VOID VagVbeFillModeInfo(const VAGVBE_DEVICE_EXTENSION *Ext,
@@ -187,7 +209,7 @@ static VOID VagVbeFillModeInfo(const VAGVBE_DEVICE_EXTENSION *Ext,
     Info->ScreenStride = stride;
     Info->NumberOfPlanes = 1;
     Info->BitsPerPlane = bpp;
-    Info->Frequency = 60;
+    Info->Frequency = m->Frequency ? m->Frequency : 60;
     /* Nominal 96 DPI physical dimensions in mm */
     Info->XMillimeter = ((ULONG)m->Width * 254U) / 960U;
     Info->YMillimeter = ((ULONG)m->Height * 254U) / 960U;
@@ -219,7 +241,12 @@ static VOID VagVbeProgramMode(PVAGVBE_DEVICE_EXTENSION Ext,
                               BOOLEAN NoClearMem)
 {
     USHORT enableFlags = VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED | VBE_DISPI_8BIT_DAC;
-    if (NoClearMem) {
+    /* AssertMode(TRUE) requests preservation on ordinary reasserts, but
+     * bytes written by a fullscreen 3D mode cannot be reinterpreted at
+     * a different desktop pitch or pixel format after mode restore. In
+     * that case DISPI clears the new visible extent before scanout. */
+    if (NoClearMem && Ext->LastWidth == Mode->Width &&
+        Ext->LastHeight == Mode->Height && Ext->LastBpp == Mode->Bpp) {
         enableFlags |= VBE_DISPI_NOCLEARMEM;
     }
 
@@ -231,10 +258,15 @@ static VOID VagVbeProgramMode(PVAGVBE_DEVICE_EXTENSION Ext,
     VagVbeWriteReg(Ext, VBE_DISPI_INDEX_X_OFFSET, 0);
     VagVbeWriteReg(Ext, VBE_DISPI_INDEX_Y_OFFSET, 0);
     VagVbeWriteReg(Ext, VBE_DISPI_INDEX_ENABLE, enableFlags);
+    Ext->LastWidth = Mode->Width;
+    Ext->LastHeight = Mode->Height;
+    Ext->LastBpp = Mode->Bpp;
 }
 
 static VOID VagVbeFreeMappedBases(PVAGVBE_DEVICE_EXTENSION Ext)
 {
+    if (Ext->SyncMmioBase && Ext->SyncMmioBase != Ext->MmioBase) VideoPortFreeDeviceBase(Ext,Ext->SyncMmioBase);
+    Ext->SyncMmioBase=NULL; Ext->PresentSync=FALSE;
     if (Ext->MmioBase != NULL) {
         VideoPortFreeDeviceBase(Ext, Ext->MmioBase);
         Ext->MmioBase = NULL;
@@ -262,8 +294,9 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
     ULONG i;
     BOOLEAN FoundFb = FALSE;
     BOOLEAN FoundMmio = FALSE;
-    PHYSICAL_ADDRESS MmioPhys;
-    ULONG MmioLen = 0;
+    BOOLEAN IsVirtioVga = FALSE;
+    PHYSICAL_ADDRESS MmioPhys, SyncPhys;
+    ULONG MmioLen = 0, SyncMatches=0;
     USHORT DispiId;
     ULONG Vram64k;
 
@@ -277,6 +310,7 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
     VideoPortZeroMemory(Ext, sizeof(VAGVBE_DEVICE_EXTENSION));
     VideoPortZeroMemory(AccessRanges, sizeof(AccessRanges));
     MmioPhys.QuadPart = 0;
+    SyncPhys.QuadPart=0;
 
     Status = VideoPortGetAccessRanges(
         Ext,
@@ -288,16 +322,83 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
         &DeviceId,
         &Slot);
     if (Status != NO_ERROR) {
+        VideoPortZeroMemory(AccessRanges, sizeof(AccessRanges));
+        VendorId = VAGVBE_VIRTIO_VENDOR_ID;
+        DeviceId = VAGVBE_VIRTIO_DEVICE_ID;
+        Slot = 0;
+        Status = VideoPortGetAccessRanges(
+            Ext,
+            0,
+            NULL,
+            VAGVBE_MAX_ACCESS_RANGES,
+            AccessRanges,
+            &VendorId,
+            &DeviceId,
+            &Slot);
+        if (Status == NO_ERROR) {
+            IsVirtioVga = TRUE;
+        }
+    }
+    if (Status != NO_ERROR) {
         VideoPortDebugPrint(Error, "vagvbe: VideoPortGetAccessRanges failed (%u)\n", Status);
         return Status;
     }
 
+    /* On XP PnP, VideoPortGetAccessRanges ignores VendorId/DeviceId and returns
+     * the PDO's BARs on the first call. Detect virtio-vga-gl by counting large
+     * (>= 1 MiB) memory BARs: -vga std has 1 (BAR0 LFB), whereas virtio-vga-gl
+     * has >= 2 (BAR0 LFB + BAR4 VirtIO hostmem). */
+    {
+        ULONG LargeMemBars = 0;
+        for (i = 0; i < VAGVBE_MAX_ACCESS_RANGES; i++) {
+            if (!AccessRanges[i].RangeInIoSpace &&
+                AccessRanges[i].RangeLength >= 0x100000U) {
+                LargeMemBars++;
+            }
+        }
+        if (LargeMemBars >= 2) {
+            IsVirtioVga = TRUE;
+        }
+    }
+
+    Ext->SharedApertureSize = 0;
+    if (IsVirtioVga) {
+        ULONG candidate = 0;
+        ULONG matches = 0;
+        for (i = 0; i < VAGVBE_MAX_ACCESS_RANGES; i++) {
+            ULONG size = AccessRanges[i].RangeLength;
+            if (!AccessRanges[i].RangeInIoSpace &&
+                (size == 0x04000000UL || size == 0x08000000UL || size == 0x10000000UL ||
+                 size == 0x20000000UL || size == 0x40000000UL)) {
+                candidate = size;
+                matches++;
+            }
+        }
+        if (matches == 1) Ext->SharedApertureSize = candidate;
+    }
     for (i = 0; i < VAGVBE_MAX_ACCESS_RANGES; i++) {
         if (AccessRanges[i].RangeLength == 0 || AccessRanges[i].RangeInIoSpace) {
             continue;
         }
-        /* BAR0: Linear framebuffer (>= 1 MiB); pick the largest memory BAR. */
-        if (AccessRanges[i].RangeLength >= 0x100000U) {
+        if (IsVirtioVga) {
+            if(AccessRanges[i].RangeLength == 0x4000UL){SyncPhys=AccessRanges[i].RangeStart;++SyncMatches;}
+            /* Single-GPU virtio-vga-gl: BAR0 is 1..32 MiB VGA LFB (8 MiB),
+             * BAR1 is 4 KiB Bochs VGA MMIO (+0x500 DISPI), BAR2 is 16 KiB
+             * VirtIO PCI caps (skip!), BAR4 is 64 MiB+ VirtIO hostmem (skip!). */
+            if (!FoundFb &&
+                AccessRanges[i].RangeLength >= 0x100000U &&
+                AccessRanges[i].RangeLength <= 0x2000000U) {
+                Ext->FbPhysAddr = AccessRanges[i].RangeStart;
+                Ext->FbBarLength = AccessRanges[i].RangeLength;
+                FoundFb = TRUE;
+            } else if (!FoundMmio &&
+                       AccessRanges[i].RangeLength == 0x1000U) {
+                MmioPhys = AccessRanges[i].RangeStart;
+                MmioLen = AccessRanges[i].RangeLength;
+                FoundMmio = TRUE;
+            }
+        } else if (AccessRanges[i].RangeLength >= 0x100000U) {
+            /* BAR0: Linear framebuffer (>= 1 MiB); pick the largest memory BAR. */
             if (!FoundFb || AccessRanges[i].RangeLength > Ext->FbBarLength) {
                 Ext->FbPhysAddr = AccessRanges[i].RangeStart;
                 Ext->FbBarLength = AccessRanges[i].RangeLength;
@@ -349,11 +450,43 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
         VagVbeWriteReg(Ext, VBE_DISPI_INDEX_ID, VBE_DISPI_ID5);
         DispiId = VagVbeReadReg(Ext, VBE_DISPI_INDEX_ID);
     }
+    if ((DispiId < VBE_DISPI_ID0 || DispiId > VBE_DISPI_ID5) && Ext->UseMmio) {
+        PHYSICAL_ADDRESS ioAddr;
+        /* Defense-in-depth: if BAR2 was not Bochs MMIO, fall back to DISPI I/O ports. */
+        if (Ext->MmioBase != NULL) {
+            VideoPortFreeDeviceBase(Ext, Ext->MmioBase);
+            Ext->MmioBase = NULL;
+        }
+        Ext->UseMmio = FALSE;
+        ioAddr.QuadPart = VBE_DISPI_IOPORT_INDEX;
+        Ext->IoBase = VideoPortGetDeviceBase(
+            Ext,
+            ioAddr,
+            4,
+            VIDEO_MEMORY_SPACE_IO);
+        if (Ext->IoBase != NULL) {
+            DispiId = VagVbeReadReg(Ext, VBE_DISPI_INDEX_ID);
+            if (DispiId < VBE_DISPI_ID0 || DispiId > VBE_DISPI_ID5) {
+                VagVbeWriteReg(Ext, VBE_DISPI_INDEX_ID, VBE_DISPI_ID5);
+                DispiId = VagVbeReadReg(Ext, VBE_DISPI_INDEX_ID);
+            }
+        }
+    }
     if (DispiId < VBE_DISPI_ID0 || DispiId > VBE_DISPI_ID5) {
         VideoPortDebugPrint(Error, "vagvbe: unexpected Bochs DISPI ID 0x%04x\n", (ULONG)DispiId);
         VagVbeFreeMappedBases(Ext);
         return ERROR_DEV_NOT_EXIST;
     }
+
+    /* Virtio-vga's 4KiB BAR1 is MSI-X, and old DISPI fallback may use ports.
+     * Its 16KiB modern BAR2 includes QEXT at +0x600; map only the first page,
+     * accept only the explicit negotiated magic, otherwise keep old behavior. */
+    if(IsVirtioVga && SyncMatches==1UL){
+        Ext->SyncMmioBase=VideoPortGetDeviceBase(Ext,SyncPhys,0x1000UL,VIDEO_MEMORY_SPACE_MEMORY);
+        if(Ext->SyncMmioBase && VideoPortReadRegisterUlong((PULONG)((PUCHAR)Ext->SyncMmioBase+0x608))!=VAG_PRESENT_SYNC_MAGIC){
+            VideoPortFreeDeviceBase(Ext,Ext->SyncMmioBase);Ext->SyncMmioBase=NULL;
+        }
+    } else if(!IsVirtioVga && Ext->UseMmio) Ext->SyncMmioBase=Ext->MmioBase;
 
     Vram64k = (ULONG)VagVbeReadReg(Ext, VBE_DISPI_INDEX_VIDEO_MEMORY_64K);
     if (Vram64k > 0) {
@@ -383,7 +516,10 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
         static WCHAR ChipStr[] = L"QEMU Bochs VBE DISPI";
         static WCHAR DacStr[] = L"Internal 32-bit DAC";
         static WCHAR BiosStr[] = L"SeaBIOS VBE";
-        ULONG memBytes = Ext->VramSize;
+        /* DxDiag adapter memory is the configured Neptune shared-memory aperture,
+         * not the physical VGA scanout LFB. Do not use this for allocation, mode
+         * limits or VIDEOMEMORY heap bounds. */
+        ULONG memBytes = Ext->SharedApertureSize ? Ext->SharedApertureSize : Ext->VramSize;
 
         VideoPortSetRegistryParameters(Ext, L"HardwareInformation.AdapterString",
                                        AdapterStr, sizeof(AdapterStr));
@@ -421,6 +557,22 @@ static BOOLEAN VAG_STDCALL VagVbeStartIO(
     ULONG_PTR Info = 0;
 
     switch (RequestPacket->IoControlCode) {
+#ifdef VAG_XP_CURSOR
+    case VAG_CURSOR_VIDEO_IOCTL:
+        if (!Ext->FbPhysAddr.u.HighPart && Ext->FbPhysAddr.u.LowPart) {
+            Status = VagForwardCursor(Ext->FbPhysAddr.u.LowPart, RequestPacket->InputBuffer,
+                                      RequestPacket->InputBufferLength);
+        }
+        break;
+    case VAG_NPT_VIDEO_IOCTL: {
+        ULONG outInfo = 0;
+        Status = VagForwardNeptune(RequestPacket->InputBuffer, RequestPacket->InputBufferLength,
+                                    RequestPacket->OutputBuffer, RequestPacket->OutputBufferLength,
+                                    &outInfo);
+        Info = outInfo;
+        break;
+    }
+#endif
     case IOCTL_VIDEO_QUERY_NUM_AVAIL_MODES:
         if (RequestPacket->OutputBufferLength < sizeof(VIDEO_NUM_MODES)) {
             Status = ERROR_INSUFFICIENT_BUFFER;
@@ -513,6 +665,56 @@ static BOOLEAN VAG_STDCALL VagVbeStartIO(
         }
         break;
 
+    case IOCTL_VIDEO_SHARE_VIDEO_MEMORY:
+        if (RequestPacket->InputBufferLength < sizeof(VIDEO_SHARE_MEMORY) ||
+            RequestPacket->OutputBufferLength < sizeof(VIDEO_SHARE_MEMORY_INFORMATION)) {
+            Status = ERROR_INSUFFICIENT_BUFFER;
+        } else {
+            PVIDEO_SHARE_MEMORY vsm = (PVIDEO_SHARE_MEMORY)RequestPacket->InputBuffer;
+            PVIDEO_SHARE_MEMORY_INFORMATION vsmi = (PVIDEO_SHARE_MEMORY_INFORMATION)RequestPacket->OutputBuffer;
+            if (vsm->ViewOffset >= Ext->VramSize) {
+                Status = ERROR_INVALID_PARAMETER;
+            } else {
+                ULONG maxLen = Ext->VramSize - vsm->ViewOffset;
+                ULONG mapLen = vsm->ViewSize ? vsm->ViewSize : maxLen;
+                if (mapLen > maxLen) {
+                    Status = ERROR_INVALID_PARAMETER;
+                } else {
+                    PHYSICAL_ADDRESS phys = Ext->FbPhysAddr;
+                    ULONG inIoSpace = VIDEO_MEMORY_SPACE_MEMORY |
+                                      VIDEO_MEMORY_SPACE_USER_MODE |
+                                      VIDEO_MEMORY_SPACE_P6CACHE;
+                    /* VideoPortMapMemory reads the target process handle from *VirtualAddress. */
+                    PVOID virtAddr = vsm->ProcessHandle;
+                    phys.QuadPart += (LONGLONG)vsm->ViewOffset;
+                    Status = VideoPortMapMemory(Ext, phys, &mapLen, &inIoSpace, &virtAddr);
+                    if (Status != NO_ERROR) {
+                        mapLen = vsm->ViewSize ? vsm->ViewSize : maxLen;
+                        inIoSpace = VIDEO_MEMORY_SPACE_MEMORY |
+                                    VIDEO_MEMORY_SPACE_USER_MODE;
+                        virtAddr = vsm->ProcessHandle;
+                        Status = VideoPortMapMemory(Ext, phys, &mapLen, &inIoSpace, &virtAddr);
+                    }
+                    if (Status == NO_ERROR) {
+                        vsmi->SharedViewOffset = vsm->ViewOffset;
+                        vsmi->SharedViewSize = mapLen;
+                        vsmi->VirtualAddress = virtAddr;
+                        Info = sizeof(VIDEO_SHARE_MEMORY_INFORMATION);
+                    }
+                }
+            }
+        }
+        break;
+
+    case IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY:
+        if (RequestPacket->InputBufferLength < sizeof(VIDEO_SHARE_MEMORY)) {
+            Status = ERROR_INSUFFICIENT_BUFFER;
+        } else {
+            PVIDEO_SHARE_MEMORY vsm = (PVIDEO_SHARE_MEMORY)RequestPacket->InputBuffer;
+            Status = VideoPortUnmapMemory(Ext, vsm->RequestedVirtualAddress, vsm->ProcessHandle);
+        }
+        break;
+
     case IOCTL_VIDEO_RESET_DEVICE:
         VagVbeWriteReg(Ext, VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
         Ext->ModeSet = FALSE;
@@ -553,31 +755,65 @@ static BOOLEAN VAG_STDCALL VagVbeStartIO(
         Status = NO_ERROR;
         break;
 
+    case VAG_PRESENT_SYNC_IOCTL:
+        if (RequestPacket->InputBufferLength < sizeof(ULONG) || !Ext->SyncMmioBase) {
+            Status = ERROR_INVALID_PARAMETER;
+        } else {
+            ULONG op = *(PULONG)RequestPacket->InputBuffer;
+            PULONG cap = (PULONG)((PUCHAR)Ext->SyncMmioBase + 0x608);
+            if (!op) Ext->PresentSync = VideoPortReadRegisterUlong(cap) == VAG_PRESENT_SYNC_MAGIC;
+            if (!Ext->PresentSync || op > 5UL) {
+                Status = ERROR_INVALID_PARAMETER;
+            } else if (!op) {
+                if (RequestPacket->OutputBufferLength < sizeof(ULONG)) Status = ERROR_INSUFFICIENT_BUFFER;
+                else { *(PULONG)RequestPacket->OutputBuffer = VAG_PRESENT_SYNC_MAGIC; Info=sizeof(ULONG); Status=NO_ERROR; }
+            } else {
+                VideoPortWriteRegisterUlong((PULONG)((PUCHAR)Ext->SyncMmioBase + 0x60c),op);
+                Status=NO_ERROR;
+            }
+        }
+        break;
+
     case IOCTL_VIDEO_VAGVBE_SET_CUSTOM_MODE:
-        if (RequestPacket->InputBufferLength < sizeof(VAGVBE_CUSTOM_MODE_REQ)) {
+        if (RequestPacket->InputBufferLength < sizeof(ULONG)*3) {
             Status = ERROR_INSUFFICIENT_BUFFER;
         } else {
             PVAGVBE_CUSTOM_MODE_REQ custom = (PVAGVBE_CUSTOM_MODE_REQ)RequestPacket->InputBuffer;
             ULONG w = custom->Width & ~7U;
             ULONG h = custom->Height;
-            ULONG bpp = (custom->BitsPerPel == 16) ? 16U : 32U;
-            if (w < 640 || h < 480 || w > 4096 || h > 2160) {
+            ULONG bpp = custom->BitsPerPel;
+            ULONG hz = RequestPacket->InputBufferLength >= sizeof(*custom) ? custom->RefreshHz : 60;
+            if (w < 640 || h < 480 || w > 4096 || h > 2160 ||
+                (bpp != 16 && bpp != 32) || hz < 24 || hz > 240) {
                 Status = ERROR_INVALID_PARAMETER;
             } else if (VagVbeModeBytes((USHORT)w, (USHORT)h, (USHORT)bpp) > Ext->VramSize) {
                 Status = ERROR_NOT_ENOUGH_MEMORY;
             } else {
-                ULONG slot;
-                if (Ext->HasCustomMode) {
-                    slot = Ext->ModeCount - 1;
-                } else if (Ext->ModeCount < VAGVBE_MAX_MODES) {
-                    slot = Ext->ModeCount++;
-                    Ext->HasCustomMode = TRUE;
-                } else {
-                    slot = VAGVBE_MAX_MODES - 1;
+                ULONG slot, i;
+                /* Return an existing mode without replacing the active mode. */
+                slot = Ext->ModeCount;
+                for (i = 0; i < Ext->ModeCount; ++i) {
+                    if (Ext->Modes[i].Width == w && Ext->Modes[i].Height == h &&
+                        Ext->Modes[i].Bpp == bpp && Ext->Modes[i].Frequency == hz) {
+                        slot = i;
+                        break;
+                    }
                 }
-                Ext->Modes[slot].Width = (USHORT)w;
-                Ext->Modes[slot].Height = (USHORT)h;
-                Ext->Modes[slot].Bpp = (USHORT)bpp;
+                if (slot == Ext->ModeCount) {
+                    if (Ext->ModeCount < Ext->DefaultModeCount + 2 &&
+                        Ext->ModeCount < VAGVBE_MAX_MODES) {
+                        slot = Ext->ModeCount++;
+                    } else {
+                        /* Two reserved slots. Never overwrite the current mode,
+                         * even if the requested new mode subsequently fails. */
+                        slot = Ext->DefaultModeCount;
+                        if (slot == Ext->CurrentModeIndex) ++slot;
+                    }
+                    Ext->Modes[slot].Width = (USHORT)w;
+                    Ext->Modes[slot].Height = (USHORT)h;
+                    Ext->Modes[slot].Bpp = (USHORT)bpp;
+                    Ext->Modes[slot].Frequency = (USHORT)hz;
+                }
                 Status = NO_ERROR;
             }
         }
@@ -678,6 +914,7 @@ static VP_STATUS VAG_STDCALL VagVbeGetVideoChildDescriptor(
 ULONG VAG_STDCALL DriverEntry(PVOID Context1, PVOID Context2)
 {
     VIDEO_HW_INITIALIZATION_DATA HwInitData;
+    ULONG status;
 
     VideoPortZeroMemory(&HwInitData, sizeof(HwInitData));
     HwInitData.HwInitDataSize = sizeof(VIDEO_HW_INITIALIZATION_DATA);
@@ -691,5 +928,9 @@ ULONG VAG_STDCALL DriverEntry(PVOID Context1, PVOID Context2)
     HwInitData.HwGetVideoChildDescriptor = VagVbeGetVideoChildDescriptor;
     HwInitData.HwDeviceExtensionSize = sizeof(VAGVBE_DEVICE_EXTENSION);
 
-    return VideoPortInitialize(Context1, Context2, &HwInitData, NULL);
+    status = VideoPortInitialize(Context1, Context2, &HwInitData, NULL);
+#ifdef VAG_XP_CURSOR
+    if (status == NO_ERROR) VagInstallVideoIoctlGuard(Context1);
+#endif
+    return status;
 }

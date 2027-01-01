@@ -1,0 +1,96 @@
+; SPDX-License-Identifier: MIT
+; Unified single-GPU XP x86 Display driver stack for VirtIO-VGA-GL (1AF4:1050):
+;   Display driver:  vagdisp.dll (XPDM + VirtIO-GPU cursor queue 1), framebuf.dll rollback
+;   Function driver: vagvbe.sys (Bochs VBE DISPI I/O)
+;   Lower filter:    xpnpt.sys  (VirtIO-GPU Neptune v2 transport on \\.\XpNeptune0)
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%Vendor%
+DriverVer=01/01/2027,0.6.0.17
+CatalogFile=xpnpt.cat
+
+[DestinationDirs]
+DefaultDestDir = 11
+DriverFiles = 12
+
+[SourceDisksNames]
+1=%Title%,,,
+
+[SourceDisksFiles]
+vagvbe.sys=1
+xpnpt.sys=1
+vagdisp.dll=1
+vaggl.dll=1
+vagd3d9.dll=1
+
+[Manufacturer]
+%Vendor%=VagXpdm,NTx86.5.1
+
+[VagXpdm.NTx86.5.1]
+%Title%=VagXpdm_Install,PCI\VEN_1AF4&DEV_1050&CC_0300
+%Title%=VagXpdm_Install,PCI\VEN_1AF4&DEV_1050
+%TitleNonVga%=VagXpdm_Install,PCI\VEN_1AF4&DEV_1050&CC_0380
+
+[VagXpdm_Install]
+CopyFiles=DriverFiles,DisplayFiles
+AddReg=VagVbe_OpenGL_AddReg
+
+[DriverFiles]
+vagvbe.sys,,,2
+xpnpt.sys,,,2
+
+[DisplayFiles]
+vagdisp.dll,,,2
+vaggl.dll,,,2
+vagd3d9.dll,,,2
+
+[VagVbe_OpenGL_AddReg]
+HKLM, "SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\vaggl", "Dll", 0x00000000, "vaggl"
+HKLM, "SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\vaggl", "DriverVersion", 0x00010001, 1
+HKLM, "SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\vaggl", "Flags", 0x00010001, 1
+HKLM, "SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\vaggl", "Version", 0x00010001, 2
+
+[VagXpdm_Install.SoftwareSettings]
+AddReg=VagVbe_SoftwareDeviceSettings
+
+[VagVbe_SoftwareDeviceSettings]
+HKR,, InstalledDisplayDrivers, 0x00010000, vagdisp
+HKR,, VgaCompatible,           0x00010001, 0
+HKR,, DefaultSettings.XResolution, 0x00010001, 1280
+HKR,, DefaultSettings.YResolution, 0x00010001, 800
+HKR,, DefaultSettings.BitsPerPel,  0x00010001, 32
+HKR,, DefaultSettings.VRefresh,    0x00010001, 60
+
+[VagXpdm_Install.HW]
+AddReg=VagXpdm_HW_AddReg
+
+[VagXpdm_HW_AddReg]
+HKR,, LowerFilters, 0x00010008, xpnpt
+
+[VagXpdm_Install.Services]
+AddService=vagvbe,0x00000002,VagVbe_Service
+AddService=xpnpt,0x00000000,XpNpt_Service
+
+[VagVbe_Service]
+DisplayName=%VagVbeDesc%
+ServiceType=1
+StartType=3
+ErrorControl=0
+LoadOrderGroup=Video
+ServiceBinary=%12%\vagvbe.sys
+
+[XpNpt_Service]
+DisplayName=%XpNptDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\xpnpt.sys
+
+[Strings]
+Vendor="Virtual Aero Glass"
+Title="Virtual Aero Glass XP Neptune Display (Single GPU)"
+TitleNonVga="Virtual Aero Glass XP Neptune Display (Non-VGA)"
+VagVbeDesc="Virtual Aero Glass Bochs VBE Display"
+XpNptDesc="XP Neptune transport lower filter"
