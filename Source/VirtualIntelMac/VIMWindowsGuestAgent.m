@@ -293,7 +293,9 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
     // announced itself: OVMF TerminalDxe / serial consoles (UEFI Boot Manager,
     // UEFI Shell, GRUB, WinPE) attach ISA COM2 to ConIn and turn host probes
     // into phantom keystrokes. Resident vag-agent pushes hello+status on open.
-    if (self.hasSeenResidentAgent) {
+    // XP display-only COM3 has no firmware/installer console and the
+    // companion may already be running when the host connects.
+    if (self.displayOnly || self.hasSeenResidentAgent) {
         [self sendMessage:@{@"type": @"query-status"}];
     }
     return YES;
@@ -558,6 +560,7 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 }
 
 - (BOOL)sendMessage:(NSDictionary *)message {
+    if (self.displayOnly && ![@[@"query-status", @"ping", @"set-display-mode"] containsObject:message[@"type"] ?: @""]) return NO;
     if (![self enqueueMessage:message]) return NO;
     [self flush];
     return YES;
@@ -868,15 +871,24 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 }
 
 - (BOOL)sendSetDisplayModeWidth:(NSInteger)width height:(NSInteger)height bpp:(NSInteger)bpp {
+    return [self sendSetDisplayModeWidth:width height:height bpp:bpp requestID:NSUUID.UUID.UUIDString];
+}
+
+- (BOOL)sendSetDisplayModeWidth:(NSInteger)width height:(NSInteger)height bpp:(NSInteger)bpp requestID:(NSString *)requestID {
+    return [self sendSetDisplayModeWidth:width height:height bpp:bpp requestID:requestID refreshHz:0];
+}
+- (BOOL)sendSetDisplayModeWidth:(NSInteger)width height:(NSInteger)height bpp:(NSInteger)bpp requestID:(NSString *)requestID refreshHz:(NSInteger)refreshHz {
     if (!self.connected || width < 640 || width > 8192 || height < 480 || height > 8192) return NO;
     NSInteger resolvedBpp = (bpp == 16 || bpp == 24 || bpp == 32) ? bpp : 32;
-    return [self sendMessage:@{
+    NSMutableDictionary *message=[@{
         @"type": @"set-display-mode",
-        @"id": NSUUID.UUID.UUIDString,
+        @"id": requestID,
         @"width": @(width),
         @"height": @(height),
         @"bpp": @(resolvedBpp),
-    }];
+    } mutableCopy];
+    if(refreshHz>=24&&refreshHz<=240)message[@"refreshHz"]=@(refreshHz);
+    return [self sendMessage:message];
 }
 
 - (void)applyTLSFixWithCompletion:(void (^_Nullable)(BOOL, BOOL, BOOL, NSString *_Nullable))completion {
@@ -1391,7 +1403,7 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         // this VM session (e.g. to recover after pause/sleep ping timeout or
         // socket reconnect). Keeping COM2 silent prior to hello/status prevents
         // OVMF and WinPE serial consoles from typing {"type":"query-status"}.
-        if (self.hasSeenResidentAgent && (now - self.lastStatusProbeUptime) >= 2.0) {
+        if ((self.displayOnly || self.hasSeenResidentAgent) && (now - self.lastStatusProbeUptime) >= 2.0) {
             self.lastStatusProbeUptime = now;
             if (self.outgoing.length == 0) {
                 [self sendMessage:@{@"type": @"query-status"}];
@@ -1594,6 +1606,7 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
 
 - (void)receiveMessage:(NSDictionary *)msg {
     NSString *type = [msg[@"type"] isKindOfClass:NSString.class] ? msg[@"type"] : nil;
+    if (self.displayOnly && ![@[@"hello", @"status", @"pong", @"display-mode-result"] containsObject:type ?: @""]) return;
     if (!type.length) return;
 
     if ([type isEqualToString:@"express-event"]) {
@@ -1777,6 +1790,10 @@ typedef NS_ENUM(NSInteger, VIMDevRPCKind) {
         return;
     }
 
+    if ([type isEqualToString:@"display-mode-result"]) {
+        if (self.onDisplayModeResult) self.onDisplayModeResult(msg);
+        return;
+    }
     if ([type isEqualToString:@"dpi-updated"]) {
         BOOL ok = [msg[@"ok"] isKindOfClass:NSNumber.class] ? [msg[@"ok"] boolValue] : YES;
         NSInteger dpi = [msg[@"dpi"] isKindOfClass:NSNumber.class] ? [msg[@"dpi"] integerValue] : self.guestDPI;

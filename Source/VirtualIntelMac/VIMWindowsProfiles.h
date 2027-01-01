@@ -922,6 +922,20 @@ static inline NSString *VIMWindowsGPUModel(NSString * _Nullable guest, NSDiction
     return caps.hasWDDM ? @"neptune" : @"vga";
 }
 
+/// This is the tested 32-bit NT 5.1 XPDM path, not a WDDM capability.
+static inline BOOL VIMWindowsSupportsXPDM3D(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,config);
+    return !caps.is64Bit && caps.version.major==5 && caps.version.minor==1 && caps.version.build==2600;
+}
+
+/// Opt new XP x86 machines into Neptune; preserve explicit settings and the
+/// historical fallback for existing configs, NT 5.0, and XP x64.
+static inline NSString *VIMWindowsCreationGPUModel(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    if (config[@"WindowsGPU"] || [NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"] length])
+        return VIMWindowsGPUModel(guest,config);
+    return VIMWindowsSupportsXPDM3D(guest,config)?@"neptune":VIMWindowsGPUModel(guest,config);
+}
+
 /// Requested Windows shared folder backend (`@"auto"`, `@"virtiofs"`, or `@"webdav"`).
 static inline NSString *VIMWindowsSharedFolderBackend(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     (void)guest;
@@ -969,6 +983,15 @@ static inline NSUInteger VIMWindowsMaxVRAMMiBForHostMemory(NSString * _Nullable 
                                                            NSDictionary * _Nullable config,
                                                            NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.hasWDDM) {
+        // Legacy Neptune's PCI register and shared-memory BARs must fit below
+        // 4 GiB. Keep headroom for VGA and the chipset's reserved ranges.
+        if (caps.is64Bit) return 64; // Keep the unqualified legacy x64 launch unchanged.
+        NSUInteger ram = [config[@"MemoryMiB"] unsignedIntegerValue];
+        if (ram > 3072) return 256;
+        if (ram > 2048) return 512;
+        return 1024;
+    }
     if (!caps.is64Bit || !VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin7HighVRAM)) {
         return 2048;
     }
@@ -977,21 +1000,39 @@ static inline NSUInteger VIMWindowsMaxVRAMMiBForHostMemory(NSString * _Nullable 
 
 /// Default Windows Neptune VRAM (MiB) derived from guest architecture, build,
 /// and host physical memory (independent of guest RAM):
-/// - All 32-bit x86 guests and Windows Vista / earlier (`build < 7000`) default to 2048 MiB.
+/// - Pre-WDDM Windows defaults to a 64 MiB aperture.
+/// - WDDM x86 and Windows Vista / earlier WDDM builds default to 2048 MiB.
 /// - 64-bit Windows 7+ guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) default to 2048 MiB.
 /// - 64-bit Windows 7+ guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) default to 4096 MiB.
 static inline NSUInteger VIMWindowsDefaultVRAMMiBForHostMemory(NSString * _Nullable guest,
                                                                NSDictionary * _Nullable config,
                                                                NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.hasWDDM) return 64;  // Keep the historical legacy aperture.
     if (!caps.is64Bit || !VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin7HighVRAM)) {
         return 2048;
     }
     return (hostMemoryMiB <= 8192) ? 2048 : 4096;
 }
 
-/// Effective Windows Neptune VRAM (MiB) for a given host physical memory: `2048`,
-/// `4096`, or `8192`.
+/// Shared choices for existing settings and creation. New XP Neptune uses a
+/// conservative, tested 256 MiB default, independent of ordinary guest RAM.
+static inline NSArray<NSNumber *> *VIMWindowsVRAMTiers(NSString * _Nullable guest, NSDictionary * _Nullable config, NSUInteger hostMemoryMiB) {
+    VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,config);
+    NSUInteger maximum=VIMWindowsMaxVRAMMiBForHostMemory(guest,config,hostMemoryMiB);
+    NSMutableArray<NSNumber *> *choices=[NSMutableArray new];
+    for(NSNumber *tier in (caps.hasWDDM?@[@2048,@4096,@8192]:@[@64,@256,@512,@1024]))
+        if(tier.unsignedIntegerValue<=maximum)[choices addObject:tier];
+    return choices;
+}
+static inline NSUInteger VIMWindowsCreationDefaultVRAMMiB(NSString * _Nullable guest, NSDictionary * _Nullable config, NSUInteger hostMemoryMiB) {
+    if(VIMWindowsSupportsXPDM3D(guest,config)&&[VIMWindowsCreationGPUModel(guest,config) isEqual:@"neptune"])
+        return MIN((NSUInteger)256,VIMWindowsMaxVRAMMiBForHostMemory(guest,config,hostMemoryMiB));
+    return VIMWindowsDefaultVRAMMiBForHostMemory(guest,config,hostMemoryMiB);
+}
+
+/// Effective Windows Neptune aperture in MiB.
+/// - Pre-WDDM Windows uses 64, 256, 512 or 1024 MiB subject to guest RAM.
 /// - Always enforces 2048 MiB ceiling on 32-bit x86 guests regardless of config/env.
 /// - Explicit `VIM_WINDOWS_VRAM_MIB` developer env override (`2048`/`4096`/`8192`)
 ///   is honored on 64-bit guests (clamped only by 32-bit `2048` / `8192` max).
@@ -1002,6 +1043,15 @@ static inline NSUInteger VIMWindowsEffectiveVRAMMiBForHostMemory(NSString * _Nul
                                                                  NSDictionary * _Nullable config,
                                                                  NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.hasWDDM) {
+        NSUInteger configured = 0;
+        if (VIMWindowsExtractIntegerNumber(config[@"WindowsVRAMMiB"], 64, 1024, &configured) &&
+            (configured == 64 || configured == 256 || configured == 512 || configured == 1024)) {
+            return MIN(configured, VIMWindowsMaxVRAMMiBForHostMemory(guest, config, hostMemoryMiB));
+        }
+        // Earlier builds stored 2048 but launched XP with a 64 MiB aperture.
+        return VIMWindowsDefaultVRAMMiBForHostMemory(guest, config, hostMemoryMiB);
+    }
     if (!caps.is64Bit) {
         return 2048;
     }
@@ -1027,10 +1077,15 @@ static inline NSUInteger VIMWindowsEffectiveVRAMMiB(NSString * _Nullable guest, 
     return VIMWindowsEffectiveVRAMMiBForHostMemory(guest, config, VIMWindowsHostPhysicalMemoryMiB());
 }
 
-/// Returns QEMU `hostmem=` token (`@"2G"`, `@"4G"`, or `@"8G"`).
+/// Formats the selected VirtIO-GPU aperture for QEMU.
 static inline NSString *VIMWindowsHostMemArgument(NSUInteger vramMiB) {
-    NSUInteger gib = (vramMiB == 8192) ? 8 : ((vramMiB == 4096) ? 4 : 2);
-    return [NSString stringWithFormat:@"%luG", (unsigned long)gib];
+    if (vramMiB < 1024) return [NSString stringWithFormat:@"%luM", (unsigned long)vramMiB];
+    return [NSString stringWithFormat:@"%luG", (unsigned long)(vramMiB / 1024)];
+}
+
+static inline NSString *VIMWindowsVRAMLabel(NSUInteger vramMiB) {
+    if (vramMiB < 1024) return [NSString stringWithFormat:@"%lu MB", (unsigned long)vramMiB];
+    return [NSString stringWithFormat:@"%lu GB", (unsigned long)(vramMiB / 1024)];
 }
 
 /// Computes the i440FX (`pc`) 64-bit PCI hole size in GiB (`next_pow2(hostmem) * 2`,
@@ -1185,10 +1240,15 @@ static inline BOOL VIMWindowsDefaultAutoDisplayScalingEnabled(NSString * _Nullab
 }
 
 /// Out-of-the-box default `DisplayRefreshRate` for Windows guests:
-/// - `< 8102` (XP / Vista / Win7): `"60"` (matches VBE 60 Hz & Win7 DWM pacing)
+/// - XP x86 Neptune: `"auto"` (nominal host refresh); other pre-WDDM: `"60"`
+/// - Vista / Win7: `"60"` (matches Win7 DWM pacing)
 /// - `>= 8102` (Win8.0 / Win8.1 / Win10 / Win11+): `"auto"` (tracks host ProMotion)
 static inline NSString *VIMWindowsDefaultDisplayRefreshRate(NSString * _Nullable guest, NSDictionary * _Nullable config) {
-    return VIMWindowsCapabilitiesForConfiguration(guest, config).hasInboxXHCI ? @"auto" : @"60";
+    VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.is64Bit && caps.version.major == 5 && caps.version.minor == 1 &&
+        caps.version.build == 2600 && [VIMWindowsGPUModel(guest,config) isEqual:@"neptune"])
+        return @"auto";
+    return caps.hasInboxXHCI ? @"auto" : @"60";
 }
 
 /// Canonical `DisplayScalingFilter = "auto"` resolution for Windows guests:
@@ -2835,7 +2895,7 @@ static inline NSString * _Nullable VIMWindowsInjectServicingIntoAutounattendXML(
 /// `0700` staging directory, `0600` file permissions BEFORE move into `outputISOURL`,
 /// `NSURLIsExcludedFromBackupKey = @YES`, `VAG_KEEP_AUTOLOGON` / `VAG_ENABLE_AERO`,
 /// and automatic Win7 SP1 WinPE `<servicing>` injection (with seamless online fallback).
-static inline BOOL VIMWindowsCreateExpressISOWithDriverTrackOptions(NSString *xml,
+static inline BOOL VIMWindowsCreateExpressISOWithDriverTrackOptions(NSString * _Nullable xml,
                                                                     NSString *guest,
                                                                     NSString *arch,
                                                                     NSUInteger build,
@@ -2993,10 +3053,20 @@ static inline BOOL VIMWindowsCreateExpressISOWithDriverTrackOptions(NSString *xm
             if (![manifestData writeToFile:[updatesDir stringByAppendingPathComponent:@"manifest.json"] options:NSDataWritingAtomic error:error]) return NO;
         }
 
-        NSString *xmlPath = [tmpDir stringByAppendingPathComponent:@"Autounattend.xml"];
-        if (![effectiveXML writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:error]) return NO;
+        BOOL nt5Media = effectiveXML == nil;
+        if (!nt5Media) {
+            NSString *xmlPath = [tmpDir stringByAppendingPathComponent:@"Autounattend.xml"];
+            if (![effectiveXML writeToFile:xmlPath atomically:YES encoding:NSUTF8StringEncoding error:error]) return NO;
+        }
 
         NSString *templatesDir = templatesDirOverride.length ? templatesDirOverride : VIMWindowsExpressTemplatesDirectory();
+        if (nt5Media && (!templatesDir.length || ![fm isReadableFileAtPath:[templatesDir stringByAppendingPathComponent:@"xp-post-install.cmd"]])) {
+            if (error) {
+                *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT
+                                         userInfo:@{NSLocalizedDescriptionKey: @"The XP Express post-install script is missing."}];
+            }
+            return NO;
+        }
         if (templatesDir.length) {
             NSString *expressDir = [tmpDir stringByAppendingPathComponent:@"express"];
             if (![fm createDirectoryAtPath:expressDir withIntermediateDirectories:YES attributes:privateDirAttrs error:error]) return NO;
@@ -3005,7 +3075,8 @@ static inline BOOL VIMWindowsCreateExpressISOWithDriverTrackOptions(NSString *xm
                 guest ?: @"win7", arch ?: @"x64", (unsigned long)build];
             if (![tagText writeToFile:[tmpDir stringByAppendingPathComponent:@"VAG_EXPRESS.TAG"]
                            atomically:YES encoding:NSASCIIStringEncoding error:error]) return NO;
-            for (NSString *tpl in @[@"stage-express.cmd", @"post-install.cmd"]) {
+            NSArray<NSString *> *templates = nt5Media ? @[@"xp-post-install.cmd"] : @[@"stage-express.cmd", @"post-install.cmd"];
+            for (NSString *tpl in templates) {
                 NSString *src = [templatesDir stringByAppendingPathComponent:tpl];
                 if (![fm isReadableFileAtPath:src]) continue;
                 NSString *content = [NSString stringWithContentsOfFile:src encoding:NSUTF8StringEncoding error:error];
@@ -3024,7 +3095,8 @@ static inline BOOL VIMWindowsCreateExpressISOWithDriverTrackOptions(NSString *xm
                 }
             }
             NSString *trimmedUser = [cleanUser stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            NSString *safeUser = trimmedUser.length ? trimmedUser : @"User";
+            // NT 5.x account and password are already set on the WINNT.SIF floppy.
+            NSString *safeUser = nt5Media ? @"" : (trimmedUser.length ? trimmedUser : @"User");
             NSString *safeTrack = @"auto";
             if ([driverTrack isKindOfClass:NSString.class]) {
                 NSString *lowTrack = [driverTrack lowercaseString];

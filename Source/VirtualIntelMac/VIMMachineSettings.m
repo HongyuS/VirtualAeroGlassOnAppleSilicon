@@ -949,6 +949,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSMutableArray *rows=[NSMutableArray new];
         if(self.machine.windowsGuest) {
             VIMWindowsCapabilities winCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
+            BOOL xp3D=VIMWindowsSupportsXPDM3D(self.machine.guest,c)&&[VIMWindowsGPUModel(self.machine.guest,c) isEqual:@"neptune"];
             BOOL retinaOn=VIMWindowsRetinaEnabled(c);
             NSButton *retinaCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.retina-full-resolution", @"Use Retina display resolution") target:self action:@selector(windowsRetinaChanged:)];
             retinaCheck.identifier=@"RetinaEnabled";
@@ -963,7 +964,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             autoScaleCheck.enabled=winCaps.hasWDDM;
             self.fields[@"AutoDisplayScalingEnabled"]=autoScaleCheck;
 
-            NSString *scaleNoteText=!winCaps.hasWDDM?
+            NSString *scaleNoteText=xp3D?VIMLocalized(@"settings.graphics.xp-display-note", @"XPDM 3D: 1x (96 DPI) recommended. Retina is not supported."):
+                !winCaps.hasWDDM?
                 VIMLocalized(@"settings.graphics.windows-auto-scaling-note-legacy", @"Requires Windows Vista or later."):
                 (winCaps.supports200PercentHiDPI?
                     VIMLocalized(@"settings.graphics.windows-auto-scaling-note-200", @"Matches Retina scaling (up to 200%). Applies after sign-in or restart."):
@@ -1101,8 +1103,9 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             refreshPopup.target=self;refreshPopup.action=@selector(refreshRateChanged:);
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refreshPopup]];
 
-            BOOL usesNeptuneGPU=winCaps.hasWDDM&&[VIMWindowsGPUModel(self.machine.guest,c) isEqual:@"neptune"];
+            BOOL usesNeptuneGPU=[VIMWindowsGPUModel(self.machine.guest,c) isEqual:@"neptune"];
             if(usesNeptuneGPU) {
+                BOOL xp3D=VIMWindowsSupportsXPDM3D(self.machine.guest,c);
                 gpuRows=[NSMutableArray new];
 
                 NSPopUpButton *backendPopup=[NSPopUpButton new];
@@ -1134,7 +1137,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                         hintColor=NSColor.systemOrangeColor;
                     }
                 } else {
-                    hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in DirectX 9–11 backend.");
+                    hintText=xp3D?VIMLocalized(@"settings.directx-backend.hint-dxmt-xp", @"Native XPDM acceleration for Direct3D and OpenGL."):
+                        VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in DirectX 9–11 backend.");
                 }
                 NSTextField *backendHint=VIMText(hintText,NO);
                 backendHint.font=[NSFont systemFontOfSize:11];
@@ -1155,10 +1159,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiB(self.machine.guest,c);
                 NSPopUpButton *vramPopup=[NSPopUpButton new];
                 vramPopup.accessibilityLabel=VIMLocalized(@"settings.vram.label", @"Video Memory");
-                for(NSNumber *mib in @[@2048,@4096,@8192]) {
+                NSArray<NSNumber *> *tiers=VIMWindowsVRAMTiers(self.machine.guest,c,hostMemMiB);
+                for(NSNumber *mib in tiers) {
                     if(mib.unsignedIntegerValue>maxVRAM)continue;
-                    NSUInteger gb=mib.unsignedIntegerValue/1024;
-                    [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)gb]];
+                    [vramPopup addItemWithTitle:VIMWindowsVRAMLabel(mib.unsignedIntegerValue)];
                     vramPopup.lastItem.representedObject=mib;
                 }
                 vramPopup.autoenablesItems=NO;
@@ -1180,9 +1184,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                         [vramPopup selectItemAtIndex:vramPopup.numberOfItems-1];
                     }
                 }
-                vramPopup.enabled=winCaps.is64Bit&&maxVRAM>2048;
+                vramPopup.enabled=vramPopup.numberOfItems>1;
                 vramPopup.target=self;vramPopup.action=@selector(windowsVRAMChanged:);
-                NSString *vramHintText=!winCaps.is64Bit
+                NSString *vramHintText=!winCaps.hasWDDM
+                    ?VIMLocalized(@"settings.vram.hint-pre-wddm", @"VirtIO-GPU shared-memory aperture. Available sizes depend on guest RAM and the 32-bit PCI address window.")
+                    :!winCaps.is64Bit
                     ?VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.")
                     :(maxVRAM<=2048
                         ?VIMLocalized(@"settings.vram.hint-vista", @"Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility.")

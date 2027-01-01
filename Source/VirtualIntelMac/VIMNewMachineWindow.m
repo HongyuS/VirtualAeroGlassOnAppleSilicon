@@ -855,6 +855,8 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property BOOL windowsUEFIUserPreference;
 @property BOOL windowsTPMUserPreference;
 @property NSUInteger windowsVRAMUserPreference;
+@property NSUInteger windowsXPVRAMUserPreference;
+@property BOOL userEditedXPVRAM;
 @property(copy, nullable) NSString *windowsDriverTrackPreference;
 @property BOOL configurationInitializedForSession;
 @property BOOL userEditedName;
@@ -1000,6 +1002,7 @@ static VIMNewMachineWindow *creationController;
     self.windowsUEFIUserPreference=YES;
     self.windowsTPMUserPreference=NO;
     self.windowsVRAMUserPreference=2048;
+    self.windowsXPVRAMUserPreference=256;self.userEditedXPVRAM=NO;
     self.windowsDriverTrackPreference=@"signed";
     self.windowsUpdatesUserPreference=YES;
     self.windowsAutoLogonPreference=YES;
@@ -1151,7 +1154,10 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         window.collectionBehavior=NSWindowCollectionBehaviorFullScreenNone;
         window.contentMinSize=NSMakeSize(740,556);
         window.contentMaxSize=NSMakeSize(740,556);
-        VIMAssistantPage *configPage=[VIMAssistantPage new];
+        VIMAssistantPage *configPage=[[VIMAssistantPage alloc] initWithFrame:NSMakeRect(0,0,740,556)];
+        // The detached page otherwise resolves to its tiny intrinsic fitting
+        // width before NSWindow is able to reapply the fixed wizard width.
+        [configPage.widthAnchor constraintGreaterThanOrEqualToConstant:740].active=YES;
         __weak typeof(self) weakConfigSelf=self;
         configPage.onDropISO=^(NSURL *isoURL){[weakConfigSelf handleDroppedWindowsISO:isoURL advanceToConfiguration:NO];};
         window.contentView=configPage;
@@ -1461,8 +1467,10 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         }
         [self.windowsVRAMPopup.widthAnchor constraintEqualToConstant:108].active=YES;
         self.windowsVRAMPopup.target=self;self.windowsVRAMPopup.action=@selector(windowsVRAMChanged:);
-        self.windowsVRAMHintLabel=[NSTextField labelWithString:VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.")];
+        self.windowsVRAMHintLabel=[NSTextField wrappingLabelWithString:VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.")];
         self.windowsVRAMHintLabel.font=[NSFont systemFontOfSize:11];
+        self.windowsVRAMHintLabel.preferredMaxLayoutWidth=380;
+        [self.windowsVRAMHintLabel.widthAnchor constraintLessThanOrEqualToConstant:380].active=YES;
         self.windowsVRAMHintLabel.textColor=NSColor.secondaryLabelColor;
         self.windowsVRAMHintLabel.hidden=YES;
         NSStackView *vramStack=[NSStackView stackViewWithViews:@[self.windowsVRAMPopup,self.windowsVRAMHintLabel]];
@@ -1891,12 +1899,16 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     CGFloat width=740;
     CGFloat height=556;
     if(configuration) {
+        NSRect pageFrame=self.configuration.frame;pageFrame.size.width=width;
+        self.configuration.frame=pageFrame;
         [self.configuration layoutSubtreeIfNeeded];
         CGFloat fitted=ceil(self.configurationStack.fittingSize.height)+36.0+18.0+68.0;
         height=MAX(456.0,MIN(780.0,fitted));
     }
     NSSize size=NSMakeSize(width,height);
-    self.window.contentMinSize=NSZeroSize;self.window.contentMaxSize=size;self.window.contentMinSize=size;
+    self.window.contentMinSize=NSZeroSize;self.window.contentMaxSize=size;
+    [self.window setContentSize:size];
+    self.window.contentMinSize=size;
     NSRect oldFrame=self.window.frame;
     NSRect newFrame=[self.window frameRectForContentRect:NSMakeRect(0,0,size.width,size.height)];
     if(self.window.visible&&oldFrame.size.width>0&&oldFrame.size.height>0) {
@@ -2080,12 +2092,12 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         AddAssistantView(page,supportedHeading);
 
         NSArray<NSDictionary<NSString *, id> *> *eraItems=@[
+            @{@"guest":@"winxp", @"title":@"Windows XP",      @"muted":@NO, @"tip":VIMLocalized(@"creation.hero.xp-note", @"Windows XP SP3 x86 (XPDM 3D)")},
             @{@"guest":@"vista", @"title":@"Windows Vista",   @"muted":@NO},
             @{@"guest":@"win7",  @"title":@"Windows 7",       @"muted":@NO},
             @{@"guest":@"win81", @"title":@"Windows 8 / 8.1", @"muted":@NO},
             @{@"guest":@"win10", @"title":@"Windows 10",      @"muted":@NO},
             @{@"guest":@"win11", @"title":@"Windows 11",      @"muted":@NO},
-            @{@"guest":@"winxp", @"title":@"Windows XP",      @"muted":@YES, @"tag":@"2D", @"tip":VIMLocalized(@"creation.hero.xp-note", @"Windows XP SP3 (2D)")},
         ];
         NSMutableArray<NSView *> *eraViews=[NSMutableArray arrayWithCapacity:eraItems.count];
         for(NSDictionary<NSString *, id> *item in eraItems) {
@@ -2241,9 +2253,9 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 - (NSDictionary<NSString *, NSString *> *)guestInfoDetailsForGuest:(NSString *)guest {
     NSDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *catalog=@{
         @"winxp": @{
-            @"summary": VIMLocalized(@"creation.info.winxp.summary", @"32-bit Windows XP (SP3 recommended) for legacy apps and basic desktop use."),
-            @"graphics": VIMLocalized(@"creation.info.winxp.graphics", @"2D graphics (no 3D acceleration)"),
-            @"display": VIMLocalized(@"creation.info.winxp.display", @"Standard 1x (96 DPI) · 60 Hz"),
+            @"summary": VIMLocalized(@"creation.info.winxp.summary", @"32-bit Windows XP (SP3 recommended) for classic applications and 3D games."),
+            @"graphics": VIMLocalized(@"creation.info.winxp.graphics", @"XPDM 3D · Direct3D 7–9 · OpenGL 1.1–1.5 (tested)"),
+            @"display": VIMLocalized(@"creation.info.winxp.display", @"1x (96 DPI) recommended · Auto refresh · No Retina"),
             @"firmware": VIMLocalized(@"creation.firmware.bios", @"BIOS"),
         },
         @"vista": @{
@@ -2613,6 +2625,8 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     self.status=self.configurationStatus;
     self.progress=self.configurationProgress;
     self.configurationProgressStack.hidden=YES;
+    // Restore the page geometry before reattaching it to the native window.
+    self.configuration.frame=NSMakeRect(0,0,740,556);
     self.window.contentView=self.configuration;
     [self sizeAssistantForConfiguration:YES];
     [self focusConfigurationEditor];
@@ -2739,27 +2753,51 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     self.windowsDriverModeWarningLabel.textColor=isCustom?NSColor.systemOrangeColor:NSColor.secondaryLabelColor;
     self.windowsDriverModeWarningLabel.hidden=!visible;
 }
+// Resolve VRAM with the RAM selected in this wizard; the actual creation
+// path clamps the same x86 PCI aperture if guest RAM is increased.
+- (NSDictionary *)windowsVRAMSeedForGuest:(NSString *)guest seed:(NSDictionary *)seed {
+    NSMutableDictionary *resolved=[seed mutableCopy]?:[NSMutableDictionary new];
+    resolved[@"WindowsGPU"]=VIMWindowsCreationGPUModel(guest,resolved);
+    NSInteger gib=self.memoryField.integerValue;
+    if(gib>0 && gib<=self.memorySlider.maxValue)resolved[@"MemoryMiB"]=@((NSUInteger)gib*1024);
+    return resolved;
+}
+- (NSUInteger)selectedWindowsVRAMForGuest:(NSString *)guest seed:(NSDictionary *)seed hostMemoryMiB:(NSUInteger)hostMemoryMiB {
+    VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
+    BOOL xp=VIMWindowsSupportsXPDM3D(guest,seed)&&[VIMWindowsGPUModel(guest,seed) isEqual:@"neptune"];
+    NSArray<NSNumber *> *choices=VIMWindowsVRAMTiers(guest,seed,hostMemoryMiB);
+    NSUInteger requested=VIMWindowsCreationDefaultVRAMMiB(guest,seed,hostMemoryMiB);
+    if(xp&&self.userEditedXPVRAM)requested=self.windowsXPVRAMUserPreference;
+    else if(caps.is64Bit&&self.userEditedVRAM)requested=self.windowsVRAMUserPreference;
+    if(![choices containsObject:@(requested)]) {
+        // Preferences from a larger RAM/host tier remain remembered, but only
+        // offer the highest valid aperture no larger than that preference.
+        NSUInteger safe=choices.firstObject.unsignedIntegerValue;
+        for(NSNumber *tier in choices)if(tier.unsignedIntegerValue<=requested)safe=tier.unsignedIntegerValue;
+        requested=safe;
+    }
+    return requested;
+}
 - (void)syncWindowsVRAMControlForGuest:(NSString *)guest
                                   seed:(nullable NSDictionary<NSString *, id> *)seed
                          hostMemoryMiB:(NSUInteger)hostMemoryMiB {
+    seed=[self windowsVRAMSeedForGuest:guest seed:seed];
     VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
+    BOOL xp=VIMWindowsSupportsXPDM3D(guest,seed)&&[VIMWindowsGPUModel(guest,seed) isEqual:@"neptune"];
     NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(guest,seed,hostMemoryMiB);
-    NSUInteger targetVRAM=VIMWindowsDefaultVRAMMiBForHostMemory(guest,seed,hostMemoryMiB);
-    if(caps.is64Bit&&self.userEditedVRAM&&
-       (self.windowsVRAMUserPreference==2048||self.windowsVRAMUserPreference==4096||self.windowsVRAMUserPreference==8192)) {
-        targetVRAM=MIN(self.windowsVRAMUserPreference,maxVRAM);
-    }
+    NSUInteger targetVRAM=[self selectedWindowsVRAMForGuest:guest seed:seed hostMemoryMiB:hostMemoryMiB];
     [self.windowsVRAMPopup removeAllItems];
-    for(NSNumber *mib in @[@2048,@4096,@8192]) {
-        if(mib.unsignedIntegerValue>maxVRAM)continue;
-        NSUInteger gb=mib.unsignedIntegerValue/1024;
-        [self.windowsVRAMPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)gb]];
+    for(NSNumber *mib in VIMWindowsVRAMTiers(guest,seed,hostMemoryMiB)) {
+        [self.windowsVRAMPopup addItemWithTitle:VIMWindowsVRAMLabel(mib.unsignedIntegerValue)];
         self.windowsVRAMPopup.lastItem.representedObject=mib;
         self.windowsVRAMPopup.lastItem.enabled=YES;
         if(mib.unsignedIntegerValue==targetVRAM)[self.windowsVRAMPopup selectItem:self.windowsVRAMPopup.lastItem];
     }
-    self.windowsVRAMPopup.enabled=caps.is64Bit&&maxVRAM>2048&&!self.creating;
-    if(!caps.is64Bit) {
+    self.windowsVRAMPopup.enabled=(xp||caps.is64Bit)&&self.windowsVRAMPopup.numberOfItems>1&&!self.creating;
+    if(xp) {
+        self.windowsVRAMHintLabel.stringValue=VIMLocalized(@"settings.vram.hint-pre-wddm", @"VirtIO-GPU shared-memory aperture. Available sizes depend on guest RAM and the 32-bit PCI address window.");
+        self.windowsVRAMHintLabel.hidden=NO;
+    } else if(!caps.is64Bit) {
         self.windowsVRAMHintLabel.stringValue=VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.");
         self.windowsVRAMHintLabel.hidden=NO;
     } else if(maxVRAM<=2048) {
@@ -2785,15 +2823,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     seed[@"FirmwareSource"]=useUEFI?@"ovmf-x64":@"seabios";
     BOOL useTPM=useUEFI&&caps.supportsTPM2&&(caps.requiresTPM2||self.windowsTPMCheckbox.state==NSControlStateValueOn);
     seed[@"TPMEnabled"]=@(useTPM);
-    if(caps.hasWDDM) {
-        NSUInteger hostMemoryMiB=VIMWindowsHostPhysicalMemoryMiB();
-        NSUInteger maxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(guest,seed,hostMemoryMiB);
-        NSUInteger vramMiB=VIMWindowsDefaultVRAMMiBForHostMemory(guest,seed,hostMemoryMiB);
-        if(caps.is64Bit&&self.userEditedVRAM&&
-           (self.windowsVRAMUserPreference==2048||self.windowsVRAMUserPreference==4096||self.windowsVRAMUserPreference==8192)) {
-            vramMiB=MIN(self.windowsVRAMUserPreference,maxVRAM);
-        }
-        seed[@"WindowsVRAMMiB"]=@(vramMiB);
+    seed=[[self windowsVRAMSeedForGuest:guest seed:seed] mutableCopy];
+    BOOL xp=VIMWindowsSupportsXPDM3D(guest,seed)&&[VIMWindowsGPUModel(guest,seed) isEqual:@"neptune"];
+    if(caps.hasWDDM||xp) {
+        seed[@"WindowsVRAMMiB"]=@([self selectedWindowsVRAMForGuest:guest seed:seed hostMemoryMiB:VIMWindowsHostPhysicalMemoryMiB()]);
     }
     if(VIMWindowsSupportsSignedDriverTrack(guest,seed)) {
         NSString *selTrack=[self.windowsDriverModePopup.selectedItem.representedObject isKindOfClass:NSString.class]?
@@ -2981,8 +3014,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
 - (void)windowsVRAMChanged:(NSPopUpButton *)sender {
     NSNumber *vram=sender.selectedItem.representedObject;
     if(![vram isKindOfClass:NSNumber.class])return;
-    self.userEditedVRAM=YES;
-    self.windowsVRAMUserPreference=vram.unsignedIntegerValue;
+    NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
+    NSDictionary *seed=[self effectiveWindowsSeedConfigForGuest:guest];
+    if(VIMWindowsSupportsXPDM3D(guest,seed)) {self.userEditedXPVRAM=YES;self.windowsXPVRAMUserPreference=vram.unsignedIntegerValue;}
+    else {self.userEditedVRAM=YES;self.windowsVRAMUserPreference=vram.unsignedIntegerValue;}
 }
 - (void)windowsDriverModeChanged:(NSPopUpButton *)sender {
     NSString *track=sender.selectedItem.representedObject;
@@ -3157,7 +3192,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     BOOL canExpress=windows&&self.installer!=nil&&[self.inspectedWindowsISO[@"Supported"] boolValue];
     BOOL canUEFI=windows&&caps.supportsOVMF64&&[self windowsISOAllowsUEFI];
     BOOL canTPM=canUEFI&&caps.supportsTPM2;
-    BOOL canVRAM=windows&&caps.hasWDDM;
+    BOOL canVRAM=windows&&(caps.hasWDDM||(VIMWindowsSupportsXPDM3D(guest,seed)&&[VIMWindowsGPUModel(guest,seed) isEqual:@"neptune"]));
     BOOL canSignedDrivers=windows&&VIMWindowsSupportsSignedDriverTrack(guest,seed);
     self.windowsDriverModePopup.enabled=!self.creating&&canSignedDrivers;
     NSString *selectedTrack=[self.windowsDriverModePopup.selectedItem.representedObject isKindOfClass:NSString.class]
@@ -3515,8 +3550,13 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
             self.nameField.stringValue=windows?VIMSystemTitleForGuest(guest):CreationNames()[self.system.indexOfSelectedItem];
     }
 }
-- (void)memoryChanged:(NSSlider *)sender {self.userEditedMemory=YES;self.memoryField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.memoryField.integerValue;}
-- (void)memoryFieldChanged:(id)sender {(void)sender;self.userEditedMemory=YES;self.memorySlider.doubleValue=self.memoryField.doubleValue;}
+- (void)memoryChanged:(NSSlider *)sender {self.userEditedMemory=YES;self.memoryField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.memoryField.integerValue;[self refreshXPVRAMAfterMemoryChange];}
+- (void)memoryFieldChanged:(id)sender {(void)sender;self.userEditedMemory=YES;self.memorySlider.doubleValue=self.memoryField.doubleValue;[self refreshXPVRAMAfterMemoryChange];}
+- (void)refreshXPVRAMAfterMemoryChange {
+    NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
+    NSDictionary *seed=[self effectiveWindowsSeedConfigForGuest:guest];
+    if(VIMWindowsSupportsXPDM3D(guest,seed))[self syncWindowsVRAMControlForGuest:guest seed:seed];
+}
 - (void)cpuChanged:(NSSlider *)sender {self.userEditedCPU=YES;self.cpuField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.cpuField.integerValue;}
 - (void)cpuFieldChanged:(id)sender {self.userEditedCPU=YES;self.cpuSlider.doubleValue=self.cpuField.doubleValue;}
 - (void)choose:(id)sender {
@@ -3671,7 +3711,6 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     }
 
     VIMWindowsCapabilities createCaps=VIMWindowsCapabilitiesForConfiguration(guest,createOptions);
-    NSUInteger createMaxVRAM=VIMWindowsMaxVRAMMiBForHostMemory(guest,createOptions,VIMWindowsHostPhysicalMemoryMiB());
     void (^setControlsEnabled)(BOOL)=^(BOOL enabled){
         self.chooseButton.enabled=self.backButton.enabled=self.changeISOButton.enabled=self.clearISOButton.enabled=
         self.locationPopup.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=
@@ -3680,7 +3719,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         self.windowsUpdatesImportButton.enabled=self.windowsAdvancedToggle.enabled=self.windowsProductKeyField.enabled=enabled;
         self.windowsUEFICheckbox.enabled=enabled&&createCaps.supportsOVMF64&&[self windowsISOAllowsUEFI]&&!createCaps.requiresTPM2;
         self.windowsTPMCheckbox.enabled=enabled&&createCaps.supportsTPM2&&!createCaps.requiresTPM2&&(self.windowsUEFICheckbox.state==NSControlStateValueOn);
-        self.windowsVRAMPopup.enabled=enabled&&createCaps.is64Bit&&createMaxVRAM>2048;
+        self.windowsVRAMPopup.enabled=enabled&&(createCaps.is64Bit||VIMWindowsSupportsXPDM3D(guest,createOptions))&&self.windowsVRAMPopup.numberOfItems>1;
         self.windowsDriverModePopup.enabled=enabled&&VIMWindowsSupportsSignedDriverTrack(guest,createOptions);
         self.windowsUpdatesCheckbox.enabled=enabled&&self.windowsUpdatesCompatible;
         self.windowsAutoLogonCheckbox.enabled=enabled&&(expressPass.length>0);
@@ -3703,21 +3742,31 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
             NSError *error=nil;
             NSURL *tempExpressFile=nil;
+            NSURL *tempExpressFloppy=nil;
             VIMMachine *machine=nil;
             @try {
                 if(wantExpress&&selectedEd) {
                     NSString *tmpPath=[NSTemporaryDirectory() stringByAppendingPathComponent:[@"vag-exp-" stringByAppendingString:NSUUID.UUID.UUIDString]];
                     if(isNT5) {
+                        BOOL installXPTools=guestToolsISO.length && VIMWindowsSupportsXPDM3D(guest,createOptions);
                         NSString *sif=VIMWindowsRenderXPWinntSIFWithProductKey(expressUser,expressPass,selectedEd[@"Language"],expressProductKey);
+                        if(installXPTools) {
+                            sif=[sif stringByAppendingString:@"\r\n[GuiRunOnce]\r\n"
+                                "Command0=\"cmd /c for %d in (D E F G H I) do @if exist %d:\\VAG_EXPRESS.TAG "
+                                "%d:\\express\\xp-post-install.cmd %d:\"\r\n"];
+                        }
                         NSData *flp=VIMWindowsBuildFAT12FloppyWithWinntSIF(sif);
-                        tempExpressFile=[NSURL fileURLWithPath:[tmpPath stringByAppendingPathExtension:@"img"]];
+                        tempExpressFloppy=[NSURL fileURLWithPath:[tmpPath stringByAppendingPathExtension:@"img"]];
                         if(!flp) {
-                            tempExpressFile=nil;
                             error=[NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"creation.express-floppy-failed", @"Could not build the Windows XP Express Install floppy image.")}];
-                        } else if(!VIMWindowsWriteProtectedFile(flp,tempExpressFile,&error)) {
-                            tempExpressFile=nil;
-                        } else {
-                            createOptions[@"ExpressFloppyFile"]=tempExpressFile;
+                        } else if(VIMWindowsWriteProtectedFile(flp,tempExpressFloppy,&error)) {
+                            createOptions[@"ExpressFloppyFile"]=tempExpressFloppy;
+                            if(installXPTools) {
+                                tempExpressFile=[NSURL fileURLWithPath:[tmpPath stringByAppendingPathExtension:@"iso"]];
+                                if(VIMWindowsCreateExpressISOWithDriverTrackOptions(nil,guest,@"x86",2600,expressUser,keepAutoLogon,NO,nil,guestToolsISO,nil,nil,tempExpressFile,NULL,&error)) {
+                                    createOptions[@"ExpressSetupISOFile"]=tempExpressFile;
+                                }
+                            }
                         }
                     } else {
                         BOOL uefiGPT=[createOptions[@"FirmwareSource"] isEqual:@"ovmf-x64"];
@@ -3770,6 +3819,7 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
                 }
             } @finally {
                 if(tempExpressFile)[NSFileManager.defaultManager removeItemAtURL:tempExpressFile error:nil];
+                if(tempExpressFloppy)[NSFileManager.defaultManager removeItemAtURL:tempExpressFloppy error:nil];
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.creating=NO;

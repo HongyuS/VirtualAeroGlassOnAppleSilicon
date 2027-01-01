@@ -251,6 +251,26 @@ static inline uint64_t VIMScreenRefreshPeriodNs(NSScreen *screen, uint32_t *outM
     return periodNs;
 }
 
+// XP Neptune should use the active fixed display mode rather than the
+// panel maximum when those differ. ProMotion has no fixed mode rate, so
+// use the stable nominal period / supported maximum, never claim the
+// instantaneous adaptive rate. Fall back to 60 Hz for unknown displays.
+static inline uint32_t VIMXpScreenRefreshMHz(NSScreen *screen) {
+    NSScreen *target=screen?:NSScreen.mainScreen;
+    NSNumber *number=target.deviceDescription[@"NSScreenNumber"];
+    if([number isKindOfClass:NSNumber.class]) {
+        CGDisplayModeRef mode=CGDisplayCopyDisplayMode(number.unsignedIntValue);
+        if(mode) {
+            double hz=CGDisplayModeGetRefreshRate(mode);
+            CGDisplayModeRelease(mode);
+            if(isfinite(hz)&&hz>=24.0&&hz<=240.0)return (uint32_t)llround(hz*1000.0);
+        }
+    }
+    uint32_t mhz=60000;
+    VIMScreenRefreshPeriodNs(target,&mhz);
+    return mhz;
+}
+
 static inline NSString *VIMDefaultDisplayRefreshRate(NSDictionary *configuration) {
     if([configuration isKindOfClass:NSDictionary.class]&&VIMIsWindowsGuest(configuration[@"Guest"])) {
         return VIMWindowsDefaultDisplayRefreshRate(configuration[@"Guest"],configuration);
@@ -273,4 +293,11 @@ static inline uint32_t VIMConfiguredRefreshRateMHz(NSDictionary *configuration, 
     uint32_t mhz=60000u;
     VIMScreenRefreshPeriodNs(screen,&mhz);
     return mhz;
+}
+static inline uint32_t VIMXpConfiguredRefreshRateMHz(NSDictionary *configuration,NSScreen *screen) {
+    uint32_t active=VIMXpScreenRefreshMHz(screen);
+    NSString *pref=VIMDisplayRefreshRatePreference(configuration);
+    NSInteger hz=pref.integerValue;
+    if(![pref isEqual:@"auto"]&&hz>=24&&hz<=240)return MIN(active,(uint32_t)hz*1000u);
+    return active;
 }

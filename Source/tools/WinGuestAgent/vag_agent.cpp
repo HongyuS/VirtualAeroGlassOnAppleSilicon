@@ -5603,6 +5603,18 @@ void DevExecServicePipeLoop() {
 }
 
 void HandleSetDisplayMode(const std::string& id, int width, int height, int bpp) {
+    WindowsNTVersion nt = GetWindowsNTVersion();
+    const bool xp = nt.major == 5 && nt.minor == 1 && nt.build == 2600;
+    // Serialize XP display resets, even for older hosts which don't wait for
+    // display-mode-result. The separate native XP companion uses the same ABI.
+    static std::mutex xpDisplayMutex;
+    std::unique_lock<std::mutex> lock(xpDisplayMutex, std::defer_lock);
+    if (xp) {
+        lock.lock();
+        width &= ~7;
+        if (height > 2160) height = 2160;
+    }
+
     if (width < 640 || width > 4096 || height < 480 || height > 2560) {
         EnqueueMessage("{\"type\":\"display-mode-result\",\"id\":" + JsonEscape(id) +
                        ",\"ok\":false,\"error\":\"Resolution out of range\"}");
@@ -5622,6 +5634,22 @@ void HandleSetDisplayMode(const std::string& id, int width, int height, int bpp)
             break;
         }
     }
+    if (!matched && xp && (bpp == 16 || bpp == 32)) {
+        const ULONG escape = 0x56414711UL;
+        ULONG req[3] = {(ULONG)width, (ULONG)height, (ULONG)bpp};
+        HDC dc = CreateDCW(L"DISPLAY", nullptr, nullptr, nullptr);
+        if (dc) {
+            LONG registered = ExtEscape(dc, (int)escape, sizeof(req), reinterpret_cast<LPCSTR>(req), 0, nullptr);
+            DeleteDC(dc);
+            if (registered > 0) {
+                ZeroMemory(&cand, sizeof(cand)); cand.dmSize = sizeof(cand);
+                for (DWORD i = 0; EnumDisplaySettingsW(nullptr, i, &cand); ++i) {
+                    if ((int)cand.dmPelsWidth == width && (int)cand.dmPelsHeight == height &&
+                        (int)cand.dmBitsPerPel == bpp) {dm = cand; matched = true; break;}
+                }
+            }
+        }
+    }
     if (!matched) {
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
         dm.dmPelsWidth = (DWORD)width;
@@ -5630,6 +5658,14 @@ void HandleSetDisplayMode(const std::string& id, int width, int height, int bpp)
     }
     LONG rc = ChangeDisplaySettingsExW(nullptr, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
     bool ok = (rc == DISP_CHANGE_SUCCESSFUL);
+    if (xp) {
+        DEVMODEW actual = {}; actual.dmSize = sizeof(actual);
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &actual)) {
+            if (ok && (actual.dmPelsWidth != (DWORD)width || actual.dmPelsHeight != (DWORD)height ||
+                       actual.dmBitsPerPel != (DWORD)bpp)) ok = false;
+            width = (int)actual.dmPelsWidth; height = (int)actual.dmPelsHeight; bpp = (int)actual.dmBitsPerPel;
+        } else ok = false;
+    }
     EnqueueMessage("{\"type\":\"display-mode-result\",\"id\":" + JsonEscape(id) +
                    ",\"ok\":" + std::string(ok ? "true" : "false") +
                    ",\"width\":" + std::to_string(width) +
