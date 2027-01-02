@@ -296,9 +296,10 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                 self.assertTrue(pl["RelativeMouseRawInput"])
                 self.assertTrue(pl["DynamicResolutionEnabled"])
 
-        # Explicit --gpu override preserves caller choice on XP x86 (defaults to neptune)
+        # Explicit --gpu override preserves caller choice on XP x86 (defaults to neptune + 256 MiB VRAM)
         xp_prof = cli.default_hardware_profile("winxp", "x86", "5.1.2600")
         self.assertEqual(xp_prof.windows_gpu, "neptune")
+        self.assertEqual(xp_prof.vram_mib, 256)
         xp_vga_prof = cli.WindowsHardwareProfile(**{**xp_prof.__dict__, "windows_gpu": "vga"})
         xp_vga_pl = cli._create_machine_plist(
             identifier="TEST-XP-VGA",
@@ -312,7 +313,18 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
             install_state="uninstalled",
         )
         self.assertEqual(xp_vga_pl["WindowsGPU"], "vga")
+        self.assertEqual(
+            cli.default_vram_mib("x86", build=2600, memory_mib=2048, windows_gpu="vga"),
+            64,
+        )
+        self.assertEqual(
+            cli.default_vram_mib("x86", build=2600, memory_mib=2048, windows_gpu="virtio-vga-gl"),
+            256,
+        )
         self.assertEqual(cli.default_hardware_profile("winxp", "x86", "5.1.2419").windows_gpu, "vga")
+        self.assertEqual(cli.default_hardware_profile("winxp", "x86", "5.1.2419").vram_mib, 64)
+        self.assertEqual(cli.default_hardware_profile("win2k", "x86", "5.0.2195").vram_mib, 64)
+        self.assertEqual(cli.default_hardware_profile("winxp", "x64", "5.2.3790").vram_mib, 64)
 
     def test_host_memory_vram_defaults_and_caps(self) -> None:
         live_host = cli.host_physical_memory_mib()
@@ -354,6 +366,35 @@ class TestContinuousNTVersionAndCrossEraProfiles(unittest.TestCase):
                     cli.validate_vram_mib(arch, 4096, host_mib, build=6002)
                 with self.assertRaises(ValueError):
                     cli.validate_vram_mib(arch, 8192, host_mib, build=6002)
+                # WDDM rejects pre-WDDM VRAM tiers
+                with self.assertRaises(ValueError):
+                    cli.validate_vram_mib(arch, 256, host_mib, build=7601)
+
+        # Pre-WDDM VRAM tiers, creation defaults, and RAM-based caps (aligned with VIMWindowsProfiles.h)
+        self.assertEqual(cli.default_hardware_profile("winxp", "x86", "5.1.2600").vram_mib, 256)
+        self.assertEqual(cli.default_hardware_profile("win2k", "x86", "5.0.2195").vram_mib, 64)
+        self.assertEqual(cli.default_hardware_profile("winxp", "x64", "5.2.3790").vram_mib, 64)
+        self.assertEqual(cli.default_hardware_profile("longhorn", "x86", "6.0.4074").vram_mib, 64)
+        for mem_mib, exp_max in ((1024, 1024), (2048, 1024), (3072, 512), (3520, 256)):
+            with self.subTest(xp_mem_mib=mem_mib):
+                self.assertEqual(cli.max_vram_mib("x86", build=2600, memory_mib=mem_mib), exp_max)
+                self.assertEqual(
+                    cli.default_vram_mib("x86", build=2600, memory_mib=mem_mib, windows_gpu="neptune"),
+                    256,
+                )
+                self.assertEqual(
+                    cli.default_vram_mib("x86", build=2600, memory_mib=mem_mib, windows_gpu="vga"),
+                    64,
+                )
+                cli.validate_vram_mib("x86", exp_max, build=2600, memory_mib=mem_mib)
+                for bad_vram in (v for v in cli.VALID_VRAM_MIBS if v > exp_max):
+                    with self.assertRaises(ValueError):
+                        cli.validate_vram_mib("x86", bad_vram, build=2600, memory_mib=mem_mib)
+        self.assertEqual(cli.max_vram_mib("x64", build=3790), 64)
+        cli.validate_vram_mib("x64", 64, build=3790)
+        for bad_vram in (256, 512, 1024, 2048):
+            with self.assertRaises(ValueError):
+                cli.validate_vram_mib("x64", bad_vram, build=3790)
 
 
 class TestSyntheticISOFallbacksAIOAndWin11(unittest.TestCase):
@@ -1068,20 +1109,70 @@ class TestHardwareGuardsAndAtomicOverwrite(unittest.TestCase):
             self.assertNotEqual(r4.returncode, 0)
             self.assertIn("8..2048", r4.stderr)
 
-            # x86 VRAM > 2048 MiB strictly rejected
+            # x86 WDDM VRAM > 2048 MiB and pre-WDDM tiers strictly rejected
             r5 = _run_cli("create", "--guest", "win7", "--arch", "x86", "--vram-mib", "4096", "--library", str(tmp_dir))
             self.assertNotEqual(r5.returncode, 0)
             self.assertIn("2048", r5.stderr)
+
+            r5b = _run_cli("create", "--guest", "win7", "--arch", "x64", "--vram-mib", "256", "--library", str(tmp_dir))
+            self.assertNotEqual(r5b.returncode, 0)
+            self.assertIn("2048, 4096, 8192", r5b.stderr)
+
+            # XP x86 rejects WDDM VRAM tiers and RAM-exceeding tiers
+            r5c = _run_cli("create", "--guest", "winxp", "--arch", "x86", "--vram-mib", "2048", "--library", str(tmp_dir))
+            self.assertNotEqual(r5c.returncode, 0)
+            self.assertIn("64, 256, 512, 1024", r5c.stderr)
+
+            r5d = _run_cli(
+                "create", "--guest", "winxp", "--arch", "x86", "--memory", "3072", "--vram-mib", "1024", "--library", str(tmp_dir)
+            )
+            self.assertNotEqual(r5d.returncode, 0)
+            self.assertIn("512", r5d.stderr)
+
+            r5e = _run_cli(
+                "create", "--guest", "winxp", "--arch", "x86", "--memory", "3520", "--vram-mib", "512", "--library", str(tmp_dir)
+            )
+            self.assertNotEqual(r5e.returncode, 0)
+            self.assertIn("256", r5e.stderr)
 
             # Win7 RTM (7600) lacks has_virtiofs while Win7 SP1 (7601) has it
             self.assertFalse(cli.default_hardware_profile("win7", "x64", "6.1.7600").capabilities.has_virtiofs)
             self.assertTrue(cli.default_hardware_profile("win7", "x64", "6.1.7601").capabilities.has_virtiofs)
 
             if QEMU_IMG.is_file():
-                # 8 GiB Win2k VM succeeds!
+                # 8 GiB Win2k VM succeeds with pre-WDDM 64 MiB default VRAM
                 r_ok = _run_cli("create", "--guest", "win2k", "--arch", "x86", "--disk-gb", "8", "--name", "GuardVM", "--library", str(tmp_dir), "--json")
                 self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
                 bundle = Path(json.loads(r_ok.stdout)["vm_bundle"])
+                with (bundle / "Machine.plist").open("rb") as f:
+                    self.assertEqual(plistlib.load(f)["WindowsVRAMMiB"], 64)
+
+                # CLI-created WinXP SP3 x86 VM writes 256 MiB default (and honors --vram-mib 512 with 3072 MiB RAM)
+                r_xp = _run_cli("create", "--guest", "winxp", "--arch", "x86", "--disk-gb", "8", "--name", "XPDefaultVRAM", "--library", str(tmp_dir), "--json")
+                self.assertEqual(r_xp.returncode, 0, r_xp.stderr)
+                xp_bundle = Path(json.loads(r_xp.stdout)["vm_bundle"])
+                with (xp_bundle / "Machine.plist").open("rb") as f:
+                    xp_pl = plistlib.load(f)
+                self.assertEqual(xp_pl["WindowsGPU"], "neptune")
+                self.assertEqual(xp_pl["WindowsVRAMMiB"], 256)
+
+                r_xp_512 = _run_cli(
+                    "create", "--guest", "winxp", "--arch", "x86", "--disk-gb", "8",
+                    "--memory", "3072", "--vram-mib", "512", "--name", "XP512VRAM", "--library", str(tmp_dir), "--json",
+                )
+                self.assertEqual(r_xp_512.returncode, 0, r_xp_512.stderr)
+                xp_512_bundle = Path(json.loads(r_xp_512.stdout)["vm_bundle"])
+                with (xp_512_bundle / "Machine.plist").open("rb") as f:
+                    self.assertEqual(plistlib.load(f)["WindowsVRAMMiB"], 512)
+
+                r_xp_vga = _run_cli(
+                    "create", "--guest", "winxp", "--arch", "x86", "--disk-gb", "8",
+                    "--gpu", "vga", "--name", "XPVgaVRAM", "--library", str(tmp_dir), "--json",
+                )
+                self.assertEqual(r_xp_vga.returncode, 0, r_xp_vga.stderr)
+                xp_vga_bundle = Path(json.loads(r_xp_vga.stdout)["vm_bundle"])
+                with (xp_vga_bundle / "Machine.plist").open("rb") as f:
+                    self.assertEqual(plistlib.load(f)["WindowsVRAMMiB"], 64)
                 sentinel = bundle / "State" / "KEEP_ME.txt"
                 sentinel.write_text("precious-user-data", encoding="utf-8")
 

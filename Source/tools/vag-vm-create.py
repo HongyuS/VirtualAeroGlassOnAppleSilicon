@@ -91,7 +91,9 @@ VALID_AUDIO_DEVICES = ("ac97", "es1370", "usb-audio", "intel-hda", "ich9-intel-h
 VALID_WINDOWS_GPUS = ("neptune", "virtio-vga-gl", "vga", "vmware-svga")
 VALID_FIRMWARE_SOURCES = ("seabios", "ovmf-x64")
 VALID_SHARED_FOLDER_BACKENDS = ("auto", "virtiofs", "webdav")
-VALID_VRAM_MIBS = (2048, 4096, 8192)
+PRE_WDDM_VRAM_MIBS = (64, 256, 512, 1024)
+WDDM_VRAM_MIBS = (2048, 4096, 8192)
+VALID_VRAM_MIBS = PRE_WDDM_VRAM_MIBS + WDDM_VRAM_MIBS
 VALID_WINDOWS_UPDATES_MODES = ("auto", "require", "offline", "skip")
 
 X86_MAX_MEMORY_MIB_EXCLUSIVE = 3584
@@ -364,21 +366,81 @@ def host_physical_memory_mib() -> int:
 BUILD_WIN7_HIGH_VRAM = 7000  # Vista WDDM 1.0 WinSAT wraps at 4 GiB (0x1_0000_0000); cap < 7000 to 2048 MiB
 
 
-def max_vram_mib(arch: str, host_memory_mib: Optional[int] = None, build: Optional[int] = None) -> int:
+def _vram_capability_flags(
+    arch: str,
+    build: Optional[int] = None,
+    nt_version: Optional[NTVersion] = None,
+) -> Tuple[bool, bool, bool, bool]:
+    """Return (is_64bit, has_wddm, has_high_vram, supports_xpdm_3d) for VRAM policy."""
+    is_64bit = arch.strip().lower() == "x64"
+    if nt_version is not None:
+        has_wddm = version_at_least_build(nt_version, BUILD_WDDM)
+        has_high_vram = version_at_least_build(nt_version, BUILD_WIN7_HIGH_VRAM)
+        supports_xpdm_3d = (
+            (not is_64bit)
+            and nt_version.major == 5
+            and nt_version.minor == 1
+            and nt_version.build == 2600
+        )
+        return is_64bit, has_wddm, has_high_vram, supports_xpdm_3d
+    if build is not None:
+        b = int(build)
+        return is_64bit, (b >= BUILD_WDDM), (b >= BUILD_WIN7_HIGH_VRAM), ((not is_64bit) and b == 2600)
+    return is_64bit, True, True, False
+
+
+def max_vram_mib(
+    arch: str,
+    host_memory_mib: Optional[int] = None,
+    build: Optional[int] = None,
+    *,
+    memory_mib: Optional[int] = None,
+    nt_version: Optional[NTVersion] = None,
+) -> int:
     """Compute maximum Windows Neptune VRAM (MiB), isomorphic to VIMWindowsMaxVRAMMiBForHostMemory."""
-    if arch.strip().lower() != "x64":
-        return 2048
-    if build is not None and int(build) < BUILD_WIN7_HIGH_VRAM:
+    is_64bit, has_wddm, has_high_vram, _ = _vram_capability_flags(arch, build=build, nt_version=nt_version)
+    if not has_wddm:
+        if is_64bit:
+            return 64
+        ram = 0 if memory_mib is None else int(memory_mib)
+        if ram > 3072:
+            return 256
+        if ram > 2048:
+            return 512
+        return 1024
+    if not is_64bit or not has_high_vram:
         return 2048
     host_mib = host_physical_memory_mib() if host_memory_mib is None else int(host_memory_mib)
     return 4096 if host_mib <= 8192 else 8192
 
 
-def default_vram_mib(arch: str, host_memory_mib: Optional[int] = None, build: Optional[int] = None) -> int:
-    """Compute default Windows Neptune VRAM (MiB), isomorphic to VIMWindowsDefaultVRAMMiBForHostMemory."""
-    if arch.strip().lower() != "x64":
-        return 2048
-    if build is not None and int(build) < BUILD_WIN7_HIGH_VRAM:
+def default_vram_mib(
+    arch: str,
+    host_memory_mib: Optional[int] = None,
+    build: Optional[int] = None,
+    *,
+    memory_mib: Optional[int] = None,
+    windows_gpu: Optional[str] = None,
+    nt_version: Optional[NTVersion] = None,
+) -> int:
+    """Compute default Windows Neptune VRAM (MiB), isomorphic to VIMWindowsCreationDefaultVRAMMiB."""
+    is_64bit, has_wddm, has_high_vram, supports_xpdm_3d = _vram_capability_flags(
+        arch, build=build, nt_version=nt_version
+    )
+    if not has_wddm:
+        if windows_gpu in ("neptune", "virtio-vga-gl"):
+            effective_gpu = "neptune"
+        elif windows_gpu is not None:
+            effective_gpu = windows_gpu
+        else:
+            effective_gpu = "neptune" if supports_xpdm_3d else "vga"
+        if supports_xpdm_3d and effective_gpu == "neptune":
+            return min(
+                256,
+                max_vram_mib(arch, host_memory_mib, build=build, memory_mib=memory_mib, nt_version=nt_version),
+            )
+        return 64
+    if not is_64bit or not has_high_vram:
         return 2048
     host_mib = host_physical_memory_mib() if host_memory_mib is None else int(host_memory_mib)
     return 2048 if host_mib <= 8192 else 4096
@@ -389,21 +451,47 @@ def validate_vram_mib(
     vram_mib: int,
     host_memory_mib: Optional[int] = None,
     build: Optional[int] = None,
+    *,
+    memory_mib: Optional[int] = None,
+    nt_version: Optional[NTVersion] = None,
 ) -> None:
-    if vram_mib not in VALID_VRAM_MIBS:
-        raise ValueError(f"WindowsVRAMMiB ({vram_mib}) must be one of {', '.join(str(v) for v in VALID_VRAM_MIBS)}")
-    if arch.strip().lower() != "x64" and vram_mib > 2048:
+    is_64bit, has_wddm, has_high_vram, _ = _vram_capability_flags(arch, build=build, nt_version=nt_version)
+    if not has_wddm:
+        if vram_mib not in PRE_WDDM_VRAM_MIBS:
+            raise ValueError(
+                f"Pre-WDDM Windows requires WindowsVRAMMiB to be one of "
+                f"{', '.join(str(v) for v in PRE_WDDM_VRAM_MIBS)} MiB (got {vram_mib} MiB)."
+            )
+        max_mib = max_vram_mib(arch, host_memory_mib, build=build, memory_mib=memory_mib, nt_version=nt_version)
+        if vram_mib > max_mib:
+            if is_64bit:
+                raise ValueError(
+                    f"Pre-WDDM 64-bit Windows requires WindowsVRAMMiB == 64 MiB (got {vram_mib} MiB)."
+                )
+            ram_desc = f" with MemoryMiB={int(memory_mib)} MiB" if memory_mib is not None else ""
+            raise ValueError(
+                f"WindowsVRAMMiB ({vram_mib} MiB) exceeds maximum {max_mib} MiB allowed for "
+                f"pre-WDDM 32-bit Windows{ram_desc} (PCI BARs must fit below 4 GiB)."
+            )
+        return
+    if vram_mib not in WDDM_VRAM_MIBS:
+        raise ValueError(
+            f"WDDM Windows requires WindowsVRAMMiB to be one of "
+            f"{', '.join(str(v) for v in WDDM_VRAM_MIBS)} MiB (got {vram_mib} MiB)."
+        )
+    if not is_64bit and vram_mib > 2048:
         raise ValueError(
             f"32-bit x86 Windows requires WindowsVRAMMiB == 2048 MiB (got {vram_mib} MiB; "
             "4/8 GB BAR4 exceeds 32-bit physical address space)."
         )
-    if build is not None and int(build) < BUILD_WIN7_HIGH_VRAM and vram_mib > 2048:
+    if not has_high_vram and vram_mib > 2048:
+        build_num = nt_version.build if nt_version is not None else int(build)
         raise ValueError(
-            f"Windows build {int(build)} (< {BUILD_WIN7_HIGH_VRAM}, Vista/earlier) requires "
+            f"Windows build {build_num} (< {BUILD_WIN7_HIGH_VRAM}, Vista/earlier) requires "
             f"WindowsVRAMMiB == 2048 MiB (got {vram_mib} MiB; Vista WinSAT wraps at 4 GiB VRAM "
             "and disables Aero Glass)."
         )
-    max_mib = max_vram_mib(arch, host_memory_mib, build=build)
+    max_mib = max_vram_mib(arch, host_memory_mib, build=build, memory_mib=memory_mib, nt_version=nt_version)
     if vram_mib > max_mib:
         host_mib = host_physical_memory_mib() if host_memory_mib is None else int(host_memory_mib)
         raise ValueError(
@@ -506,7 +594,14 @@ def default_hardware_profile(
     retina_enabled = caps.supports_200_hidpi
     auto_display_scaling = retina_enabled
     display_mode = "space" if retina_enabled else "scaled"
-    vram_mib = default_vram_mib(a, host_memory_mib, build=b)
+    vram_mib = default_vram_mib(
+        a,
+        host_memory_mib,
+        build=b,
+        memory_mib=memory_mib,
+        windows_gpu=windows_gpu,
+        nt_version=nt_ver,
+    )
     firmware_source = "ovmf-x64" if (caps.supports_ovmf64 and has_efi_boot_x64) else "seabios"
     tpm_enabled = default_tpm_enabled(caps, firmware_source)
 
@@ -3339,9 +3434,23 @@ def create_vm_from_args(
     vram_mib = (
         int(vram_override)
         if vram_override is not None
-        else default_vram_mib(arch, host_mem_mib, build=base_prof.nt_version.build)
+        else default_vram_mib(
+            arch,
+            host_mem_mib,
+            build=base_prof.nt_version.build,
+            memory_mib=memory_mib,
+            windows_gpu=windows_gpu,
+            nt_version=base_prof.nt_version,
+        )
     )
-    validate_vram_mib(arch, vram_mib, host_mem_mib, build=base_prof.nt_version.build)
+    validate_vram_mib(
+        arch,
+        vram_mib,
+        host_mem_mib,
+        build=base_prof.nt_version.build,
+        memory_mib=memory_mib,
+        nt_version=base_prof.nt_version,
+    )
 
     shared_folder_backend = getattr(args, "shared_folder_backend", None) or "auto"
     if shared_folder_backend not in VALID_SHARED_FOLDER_BACKENDS:
@@ -4260,7 +4369,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         choices=VALID_VRAM_MIBS,
         default=None,
-        help="Neptune WindowsVRAMMiB override (2048, 4096, 8192; 32-bit x86 strictly locked to 2048; <= 8 GB Macs capped at 4096)",
+        help=(
+            "Neptune WindowsVRAMMiB override (pre-WDDM: 64, 256, 512, 1024 subject to guest RAM; "
+            "WDDM: 2048, 4096, 8192 with x86/Vista locked to 2048 and <= 8 GB Macs capped at 4096)"
+        ),
     )
     p_cr.add_argument(
         "--shared-folder-backend",

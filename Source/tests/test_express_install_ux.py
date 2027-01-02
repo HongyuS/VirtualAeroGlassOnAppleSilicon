@@ -1721,6 +1721,22 @@ class ExpressInstallUXPythonParityTests(unittest.TestCase):
             vag_create.validate_vram_mib("x86", 4096, 65536)
         with self.assertRaises(ValueError):
             vag_create.validate_vram_mib("x64", 4096, 65536, build=6002)
+        with self.assertRaises(ValueError):
+            vag_create.validate_vram_mib("x64", 256, 65536, build=7601)
+
+        # Pre-WDDM parity with VIMWindowsCreationDefaultVRAMMiB / VIMWindowsMaxVRAMMiBForHostMemory
+        self.assertEqual(vag_create.default_hardware_profile("winxp", "x86", "5.1.2600").vram_mib, 256)
+        self.assertEqual(vag_create.default_hardware_profile("win2k", "x86", "5.0.2195").vram_mib, 64)
+        self.assertEqual(vag_create.default_hardware_profile("winxp", "x64", "5.2.3790").vram_mib, 64)
+        self.assertEqual(vag_create.max_vram_mib("x86", build=2600, memory_mib=2048), 1024)
+        self.assertEqual(vag_create.max_vram_mib("x86", build=2600, memory_mib=3072), 512)
+        self.assertEqual(vag_create.max_vram_mib("x86", build=2600, memory_mib=3520), 256)
+        vag_create.validate_vram_mib("x86", 256, build=2600, memory_mib=2048)
+        vag_create.validate_vram_mib("x86", 512, build=2600, memory_mib=3072)
+        with self.assertRaises(ValueError):
+            vag_create.validate_vram_mib("x86", 2048, build=2600, memory_mib=2048)
+        with self.assertRaises(ValueError):
+            vag_create.validate_vram_mib("x86", 1024, build=2600, memory_mib=3072)
 
 
 if __name__ == "__main__":
