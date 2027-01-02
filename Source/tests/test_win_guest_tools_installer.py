@@ -2069,6 +2069,9 @@ int main() {
         vmod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(vmod)
 
+        expected_xp_ver = vmod._load_expected_xp_driver_version(SOURCE)
+        self.assertRegex(expected_xp_ver, r'^0\.6\.0\.\d+$')
+
         with tempfile.TemporaryDirectory(prefix='vag-minor-verify-') as td:
             app = Path(td) / 'Virtual Aero Glass.app'
             runtime = app / 'Contents/Resources/Runtime'
@@ -2078,44 +2081,92 @@ int main() {
             for lic in vmod.REQUIRED_DRIVER_LICENSES:
                 (licenses / lic).write_text('license\n', encoding='utf-8')
 
-            def write_vjson(custom_minor: int, modern_minor: int | None = None) -> None:
+            def write_vjson(
+                custom_minor: int,
+                modern_minor: int | None = None,
+                xp_ver: str | None = None,
+                top_xp_ver: str | None = None,
+                include_xp: bool = True,
+                extra_top: dict[str, object] | None = None,
+            ) -> None:
                 mod = custom_minor if modern_minor is None else modern_minor
-                (runtime / 'GuestToolsVersion.json').write_text(
-                    json.dumps({
-                        'schema_version': 2,
-                        'driver_version': f'8.17.1.{custom_minor}',
-                        'tracks': {
-                            'custom': {
-                                'drivers': {
-                                    'xp_x86': f'1.0.0.{custom_minor}',
-                                    'win7_x64': f'8.17.1.{custom_minor}',
-                                    'win8_x64': f'100.6.101.{custom_minor}',
-                                    'modern_x64': f'100.6.101.{mod}',
-                                },
-                                'viofs': {
-                                    'win7_x64': f'100.6.101.{custom_minor}',
-                                    'modern_x64': f'100.6.101.{custom_minor}',
-                                },
-                            },
-                            'signed': {
-                                'drivers': {'modern_x64': '100.6.101.58000'},
-                                'viofs': {'modern_x64': '100.103.104.30200'},
+                xp = expected_xp_ver if xp_ver is None else xp_ver
+                top_xp = expected_xp_ver if top_xp_ver is None else top_xp_ver
+                custom_drivers: dict[str, str] = {
+                    'win7_x64': f'8.17.1.{custom_minor}',
+                    'win8_x64': f'100.6.101.{custom_minor}',
+                    'modern_x64': f'100.6.101.{mod}',
+                }
+                if include_xp:
+                    custom_drivers['xp_x86'] = xp
+                payload: dict[str, object] = {
+                    'schema_version': 2,
+                    'driver_version': f'8.17.1.{custom_minor}',
+                    'driver_version_xp_x86': top_xp,
+                    'tracks': {
+                        'custom': {
+                            'drivers': custom_drivers,
+                            'viofs': {
+                                'win7_x64': f'100.6.101.{custom_minor}',
+                                'modern_x64': f'100.6.101.{custom_minor}',
                             },
                         },
-                    }),
+                        'signed': {
+                            'drivers': {'modern_x64': '100.6.101.58000'},
+                            'viofs': {'modern_x64': '100.103.104.30200'},
+                        },
+                    },
+                }
+                if extra_top:
+                    payload.update(extra_top)
+                (runtime / 'GuestToolsVersion.json').write_text(
+                    json.dumps(payload),
                     encoding='utf-8',
                 )
 
-            # Matching repo_minor passes cleanly.
+            # Matching repo_minor + unified XP xpnpt.inf version passes cleanly.
             write_vjson(repo_minor)
             vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
 
-            # Higher workflow_dispatch override (<= 65535) passes cleanly.
+            # Explicit unified XP mode metadata passes cleanly.
+            write_vjson(repo_minor, extra_top={'driver_mode_xp_x86': 'unified'})
+            vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Higher workflow_dispatch override (<= 65535) passes cleanly while XP stays on xpnpt.inf.
             write_vjson(min(repo_minor + 1, 65535))
             vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
 
-            # Any custom driver version below repo_minor MUST fail closed.
+            # Mismatched unified XP version (stale 0.6.0.17 or legacy 1.0.0.<minor>) MUST fail closed.
+            write_vjson(repo_minor, xp_ver='0.6.0.17')
+            with self.assertRaisesRegex(RuntimeError, 'xp_x86'):
+                vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            write_vjson(repo_minor, xp_ver=f'1.0.0.{repo_minor}')
+            with self.assertRaisesRegex(RuntimeError, 'xp_x86'):
+                vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Top-level driver_version_xp_x86 mismatch MUST fail closed.
+            write_vjson(repo_minor, top_xp_ver='0.6.0.17')
+            with self.assertRaisesRegex(RuntimeError, 'driver_version_xp_x86'):
+                vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Missing xp_x86 entry in custom.drivers MUST fail closed.
+            write_vjson(repo_minor, include_xp=False)
+            with self.assertRaisesRegex(RuntimeError, 'missing required xp_x86'):
+                vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Legacy XP mode field MUST fail closed.
+            for mode_key in ('driver_mode_xp_x86', 'xp_mode'):
+                write_vjson(repo_minor, extra_top={mode_key: 'legacy'})
+                with self.assertRaisesRegex(RuntimeError, mode_key):
+                    vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            # Any WDDM/VioFS custom driver version below repo_minor or > 65535 MUST fail closed.
             write_vjson(repo_minor - 1)
+            with self.assertRaisesRegex(RuntimeError, 'outside allowed range'):
+                vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
+
+            write_vjson(65536)
             with self.assertRaisesRegex(RuntimeError, 'outside allowed range'):
                 vmod.verify_driver_licenses_and_guest_tools(app, runtime, source=SOURCE)
 

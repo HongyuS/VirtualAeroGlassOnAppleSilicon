@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import runpy
 import struct
 import subprocess
@@ -364,6 +365,25 @@ def _parse_driver_minor(version_str: str) -> int:
     return int(parts[3])
 
 
+def _load_expected_xp_driver_version(source: Path) -> str:
+    inf_path = source / 'drivers/xp-neptune/xpnpt.inf'
+    if not inf_path.is_file():
+        raise RuntimeError(
+            f'Missing unified Windows XP INF required to verify GuestToolsVersion.json: {inf_path}'
+        )
+    text = inf_path.read_text(encoding='ascii', errors='replace')
+    match = re.search(
+        r'^\s*DriverVer\s*=\s*[^,\r\n]+,\s*([0-9]+(?:\.[0-9]+){3})\s*$',
+        text,
+        re.MULTILINE | re.IGNORECASE,
+    )
+    if not match:
+        raise RuntimeError(f'Failed to parse 4-part DriverVer version from {inf_path}')
+    version = match.group(1).strip()
+    _parse_driver_minor(version)
+    return version
+
+
 def verify_app_licenses(app: Path) -> None:
     """Verify the application's own MIT license text is staged in Contents/Resources/Licenses."""
     licenses_dir = app / 'Contents/Resources/Licenses'
@@ -389,6 +409,14 @@ def verify_driver_licenses_and_guest_tools(app: Path, runtime: Path, *, source: 
             raise RuntimeError(
                 f'Bundled GuestToolsVersion.json has unexpected schema_version={schema_ver!r} (expected >= 2)'
             )
+        for mode_key in ('driver_mode_xp_x86', 'xp_mode'):
+            mode_val = meta.get(mode_key)
+            if mode_val is not None:
+                if not isinstance(mode_val, str) or mode_val.strip() != 'unified':
+                    raise RuntimeError(
+                        f'Bundled GuestToolsVersion.json has unsupported {mode_key}={mode_val!r} '
+                        '(expected "unified")'
+                    )
         tracks = meta.get('tracks')
         signed = tracks.get('signed') if isinstance(tracks, dict) else None
         signed_gpu = (signed.get('drivers') or {}).get('modern_x64') if isinstance(signed, dict) else None
@@ -400,18 +428,49 @@ def verify_driver_licenses_and_guest_tools(app: Path, runtime: Path, *, source: 
             )
 
         if source is not None:
+            expected_xp_ver = _load_expected_xp_driver_version(source)
+            top_xp_ver = meta.get('driver_version_xp_x86')
+            if top_xp_ver is not None:
+                if not isinstance(top_xp_ver, str) or not top_xp_ver.strip():
+                    raise RuntimeError(
+                        f'Bundled GuestToolsVersion.json has invalid driver_version_xp_x86={top_xp_ver!r}'
+                    )
+                _parse_driver_minor(top_xp_ver)
+                if top_xp_ver.strip() != expected_xp_ver:
+                    raise RuntimeError(
+                        f'Bundled GuestToolsVersion.json driver_version_xp_x86={top_xp_ver!r} '
+                        f'does not match unified XP INF version {expected_xp_ver!r} in xpnpt.inf'
+                    )
+
+            custom = tracks.get('custom') if isinstance(tracks, dict) else None
+            if isinstance(custom, dict):
+                custom_drivers = custom.get('drivers')
+                if isinstance(custom_drivers, dict) and custom_drivers:
+                    if 'xp_x86' not in custom_drivers:
+                        raise RuntimeError(
+                            'Bundled GuestToolsVersion.json custom.drivers is missing required xp_x86 entry'
+                        )
+                    xp_ver = custom_drivers['xp_x86']
+                    _parse_driver_minor(xp_ver)
+                    if str(xp_ver).strip() != expected_xp_ver:
+                        raise RuntimeError(
+                            f'Bundled GuestToolsVersion.json custom drivers.xp_x86={xp_ver!r} '
+                            f'does not match unified XP INF version {expected_xp_ver!r} in xpnpt.inf'
+                        )
+
             manifest_path = source / 'vendor/upstream-sources.json'
             if manifest_path.is_file():
                 manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
                 repo_minor = manifest.get('custom_driver_minor')
                 if isinstance(repo_minor, int) and not isinstance(repo_minor, bool):
-                    custom = tracks.get('custom') if isinstance(tracks, dict) else None
                     if isinstance(custom, dict):
                         for section in ('drivers', 'viofs'):
                             entries = custom.get(section)
                             if not isinstance(entries, dict):
                                 continue
                             for key, ver in entries.items():
+                                if section == 'drivers' and key == 'xp_x86':
+                                    continue
                                 minor = _parse_driver_minor(ver)
                                 if minor < repo_minor or minor > 65535:
                                     raise RuntimeError(
